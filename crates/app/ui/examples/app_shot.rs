@@ -424,6 +424,33 @@ fn sample_console() -> kontra_protocol::mixer::ConsoleMixer {
                     },
                     InsertSlot {
                         slot: 2,
+                        name: "Delay".into(),
+                        empty: false,
+                        bypassed: false,
+                        rack: None,
+                        from: String::new(),
+                        params: Vec::new(),
+                    },
+                    InsertSlot {
+                        slot: 3,
+                        name: "Reverb".into(),
+                        empty: false,
+                        bypassed: true,
+                        rack: None,
+                        from: String::new(),
+                        params: Vec::new(),
+                    },
+                    InsertSlot {
+                        slot: 4,
+                        name: "Limiter".into(),
+                        empty: false,
+                        bypassed: false,
+                        rack: None,
+                        from: String::new(),
+                        params: Vec::new(),
+                    },
+                    InsertSlot {
+                        slot: 5,
                         empty: true,
                         ..InsertSlot::default()
                     },
@@ -436,7 +463,8 @@ fn sample_console() -> kontra_protocol::mixer::ConsoleMixer {
                 visible: true,
                 volume_db: -3.0,
                 pan: 0.25,
-                route: ChannelRoute::Master,
+                route: ChannelRoute::Direct,
+                mode: kontra_protocol::mixer::ChannelMode::Mono,
                 inserts: vec![
                     InsertSlot {
                         slot: 0,
@@ -609,6 +637,7 @@ fn parts() -> Vec<Part> {
                         meter_bus: Some(1),
                         volume_db: -2.0,
                         pan: -0.25,
+                        mode: kontra_protocol::mixer::ChannelMode::Mono,
                         inserts: vec![
                             kontra_protocol::mixer::InsertSlot {
                                 slot: 0,

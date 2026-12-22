@@ -512,6 +512,21 @@ pub enum Action {
         bus: u16,
         output: u8,
     },
+    /// Auto-assigns all eligible sub-buses of `part` to sequential stems (`st.1..`), keeping Bus 0 on stem `0`.
+    BusAutoAssign {
+        part: usize,
+        skip_aux: bool,
+    },
+    /// Resets all sub-buses of `part` back to stem `0` in one batched swap.
+    BusResetOutputs {
+        part: usize,
+    },
+    /// Toggles mono collapse (`0.5 * (L + R)` pre-rack) vs stereo on IR bus `bus`.
+    BusMode {
+        part: usize,
+        bus: u16,
+        mono: bool,
+    },
     /// Bypass, or an instrument send level, on slot `slot` of `rack`.
     SlotEdit {
         part: usize,
@@ -549,6 +564,10 @@ pub enum Action {
     ConsoleRoute {
         channel: u8,
         route: kontra_protocol::mixer::ChannelRoute,
+    },
+    ConsoleMode {
+        channel: u8,
+        mode: kontra_protocol::mixer::ChannelMode,
     },
     ConsoleFxSwap {
         target: kontra_protocol::mixer::ConsoleTarget,
@@ -762,9 +781,11 @@ pub fn view(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
     let rack_w = app.width - width;
     let work = main(ui, app, &mut out).grow(1).min_w(0).min_h(0);
     let mut column = vec![work];
-    if let Some((edge, dock)) = mixer::dock(ui, app, &mut out) {
+    let mut mixer_overlays = Vec::new();
+    if let Some((edge, dock, extras)) = mixer::dock(ui, app, &mut out) {
         column.push(edge);
         column.push(dock);
+        mixer_overlays = extras;
     }
     let fx_just_opened = app.view.open_fx.is_some() && app.view.open_fx != prev_open_fx;
     let fx_floating = if modal {
@@ -845,12 +866,18 @@ pub fn view(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
         stack![base, scrim].w(Len::Pct(100.)).h(Len::Pct(100.))
     } else {
         settings::close_shell(ui, app);
-        match fx_floating {
-            Some((fx_card, Some(swap_pop))) => stack![base, fx_card, swap_pop]
-                .w(Len::Pct(100.))
-                .h(Len::Pct(100.)),
-            Some((fx_card, None)) => stack![base, fx_card].w(Len::Pct(100.)).h(Len::Pct(100.)),
-            None => base,
+        let mut layers = vec![base];
+        if let Some((fx_card, swap_pop)) = fx_floating {
+            layers.push(fx_card);
+            if let Some(pop) = swap_pop {
+                layers.push(pop);
+            }
+        }
+        layers.extend(mixer_overlays);
+        if layers.len() == 1 {
+            layers.pop().unwrap_or_else(spacer)
+        } else {
+            stack(layers).w(Len::Pct(100.)).h(Len::Pct(100.))
         }
     };
     Response {

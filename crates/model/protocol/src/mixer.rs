@@ -92,6 +92,16 @@ pub struct MixerSend {
     pub post_fader: bool,
 }
 
+/// Channel processing width for a mixer strip or console channel.
+/// VST3/CLAP host bus layouts remain fixed stereo pairs; Mono collapses
+/// `0.5 * (L + R)` before FX/fader/balance and renders a single-bar meter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ChannelMode {
+    #[default]
+    Stereo,
+    Mono,
+}
+
 /// One channel strip inside a patch's [`MixerModel`].
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MixerStrip {
@@ -114,6 +124,12 @@ pub struct MixerStrip {
     pub solo: bool,
     /// Destination stereo output pair (0 = instrument main / automatic, 1..=16 = stem).
     pub output: u8,
+    /// Whether this bus sums to the instrument's main/stem output (false for send-only buses).
+    #[serde(default)]
+    pub to_main: bool,
+    /// Stereo or mono-collapsed processing mode.
+    #[serde(default)]
+    pub mode: ChannelMode,
     /// Every effect unit on this strip's audio: its own rack's slots, then
     /// those of each group chain feeding its bus.
     pub inserts: Vec<InsertSlot>,
@@ -200,6 +216,9 @@ pub struct ConsoleChannel {
     pub solo: bool,
     /// Output routing (`Master` vs `Direct` to `st.(index + 1)`).
     pub route: ChannelRoute,
+    /// Stereo or mono-collapsed processing mode.
+    #[serde(default)]
+    pub mode: ChannelMode,
     /// Insert FX slots (occupied slots + trailing empty slot when under 8).
     pub inserts: Vec<InsertSlot>,
 }
@@ -215,6 +234,7 @@ impl Default for ConsoleChannel {
             mute: false,
             solo: false,
             route: ChannelRoute::Direct,
+            mode: ChannelMode::Stereo,
             inserts: Vec::new(),
         }
     }

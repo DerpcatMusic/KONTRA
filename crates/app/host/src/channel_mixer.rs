@@ -6,7 +6,8 @@
 use kontra_engine::{EffectRack, ir};
 use kontra_protocol::MIXER_CHANNELS;
 use kontra_protocol::mixer::{
-    ChannelRoute, ConsoleChannel, ConsoleMixer, ConsoleTarget, FxParam, InsertSlot, SlotChoice,
+    ChannelMode, ChannelRoute, ConsoleChannel, ConsoleMixer, ConsoleTarget, FxParam, InsertSlot,
+    SlotChoice,
 };
 
 use crate::mixer::MAX_INSERTS;
@@ -51,6 +52,7 @@ pub struct ChannelMixUpdate {
     pub pan: f32,
     pub silent: bool,
     pub route: ChannelRoute,
+    pub mode: ChannelMode,
 }
 
 #[derive(Clone, Debug)]
@@ -63,6 +65,7 @@ struct ChannelState {
     mute: bool,
     solo: bool,
     route: ChannelRoute,
+    mode: ChannelMode,
     effects: Vec<Option<ir::Effect>>,
 }
 
@@ -86,6 +89,7 @@ impl ChannelState {
             } else {
                 ChannelRoute::Direct
             },
+            mode: ChannelMode::Stereo,
             effects: Vec::new(),
         }
     }
@@ -100,6 +104,7 @@ impl ChannelState {
             mute: false,
             solo: false,
             route: ChannelRoute::Master,
+            mode: ChannelMode::Stereo,
             effects: Vec::new(),
         }
     }
@@ -123,6 +128,7 @@ impl ChannelState {
             && !self.mute
             && !self.solo
             && self.route == default_route
+            && self.mode == ChannelMode::Stereo
             && self.effects.iter().all(Option::is_none)
     }
 
@@ -176,6 +182,7 @@ impl ChannelState {
             mute: self.mute,
             solo: self.solo,
             route: self.route,
+            mode: self.mode,
             inserts,
         }
     }
@@ -216,6 +223,7 @@ impl ChannelState {
             mute: self.mute,
             solo: self.solo,
             route: self.route,
+            mode: self.mode,
             slots,
         }
     }
@@ -234,6 +242,7 @@ impl ChannelState {
         } else {
             saved.route
         };
+        self.mode = saved.mode;
         self.effects.clear();
         for s in &saved.slots {
             let slot_idx = usize::from(s.slot);
@@ -424,6 +433,16 @@ impl ConsoleState {
         Some(upd)
     }
 
+    pub fn set_mode(&mut self, idx: u8, mode: ChannelMode) -> Option<ChannelMixUpdate> {
+        let any_solo = self.any_solo();
+        let ch = self.channels.get_mut(usize::from(idx))?;
+        ch.mode = mode;
+        ch.visible = true;
+        let upd = Self::mix_update(ch, any_solo);
+        self.bump();
+        Some(upd)
+    }
+
     /// Inserts, replaces, or removes an FX slot and builds the new [`EffectRack`] off-thread.
     pub fn swap_fx(
         &mut self,
@@ -515,6 +534,7 @@ impl ConsoleState {
             pan: ch.pan,
             silent: ch.mute || (any_solo && !ch.solo),
             route: ch.route,
+            mode: ch.mode,
         }
     }
 

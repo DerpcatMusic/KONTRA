@@ -1356,6 +1356,8 @@ pub struct Bus {
     pub solo_safe: bool,
     /// A disabled bus starts no voices (purged mic): it costs no CPU.
     pub enabled: bool,
+    /// Collapse `0.5 * (L + R)` to mono before rack/fader/balance processing.
+    pub mono: bool,
     /// Routes moving its inserts ([`ir::Bus::mods`]) and the blends they read.
     pub mods: Vec<ir::ModRoute>,
     pub blends: Vec<ir::Blend>,
@@ -1616,6 +1618,7 @@ impl Plan {
                 solo: false,
                 solo_safe: false,
                 enabled: true,
+                mono: false,
                 mods: Vec::new(),
                 blends: Vec::new(),
                 lfos: Vec::new(),

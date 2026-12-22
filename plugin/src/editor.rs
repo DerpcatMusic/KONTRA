@@ -1419,6 +1419,7 @@ pub fn apply(rack: &mut Rack, edit: Edit) {
             Action::ConsoleMute { channel, mute } => rack.set_console_mute(channel, mute),
             Action::ConsoleSolo { channel, solo } => rack.set_console_solo(channel, solo),
             Action::ConsoleRoute { channel, route } => rack.set_console_route(channel, route),
+            Action::ConsoleMode { channel, mode } => rack.set_console_mode(channel, mode),
             Action::ConsoleFxSwap { target, slot, ty } => rack.swap_console_fx(target, slot, ty),
             Action::ConsoleFxBypass {
                 target,
@@ -1522,6 +1523,17 @@ pub fn apply(rack: &mut Rack, edit: Edit) {
             );
         }
         Action::BusOutput { bus, output, .. } => return rack.route_bus(slot, bus, output),
+        Action::BusAutoAssign { skip_aux, .. } => {
+            let _ = rack.auto_assign_buses(slot, skip_aux);
+            return;
+        }
+        Action::BusResetOutputs { .. } => {
+            let _ = rack.reset_bus_outputs(slot);
+            return;
+        }
+        Action::BusMode { bus, mono, .. } => {
+            return rack.set_bus_mode_with_seq(slot, bus, mono, seq);
+        }
         Action::SlotEdit {
             rack: at,
             slot: n,
@@ -1678,6 +1690,9 @@ fn part_of(action: &Action) -> Option<usize> {
         | Action::BusMute { part: n, .. }
         | Action::BusSend { part: n, .. }
         | Action::BusOutput { part: n, .. }
+        | Action::BusAutoAssign { part: n, .. }
+        | Action::BusResetOutputs { part: n, .. }
+        | Action::BusMode { part: n, .. }
         | Action::SlotEdit { part: n, .. }
         | Action::SlotSwap { part: n, .. }
         | Action::Remove(n)
@@ -2365,6 +2380,7 @@ impl morf::host::View for KontraView {
                     | Action::ConsoleMute { .. }
                     | Action::ConsoleSolo { .. }
                     | Action::ConsoleRoute { .. }
+                    | Action::ConsoleMode { .. }
                     | Action::ConsoleFxSwap { .. }
                     | Action::ConsoleFxBypass { .. }
                     | Action::ConsoleFxParam { .. }

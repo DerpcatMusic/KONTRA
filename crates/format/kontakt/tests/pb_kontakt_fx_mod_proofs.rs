@@ -836,6 +836,7 @@ fn main_bus(inserts: Vec<Option<ir::Effect>>, mods: Vec<ir::ModRoute>) -> Bus {
         solo: false,
         solo_safe: false,
         enabled: true,
+        mono: false,
         mods,
         blends: Vec::new(),
         lfos: Vec::new(),

@@ -151,6 +151,14 @@ pub enum Command {
         bus: usize,
         muted: bool,
     },
+    /// Live mono-sum toggle (`0.5 * (L + R)` pre-rack) for one IR bus.
+    BusMono {
+        part: usize,
+        generation: u64,
+        ui_seq: u64,
+        bus: usize,
+        mono: bool,
+    },
     /// Toggle play-only-for-note-length (forced 0-release) on one part.
     NoteLength {
         part: usize,
@@ -180,13 +188,14 @@ pub enum Command {
     SwapGroup(Box<GroupSwap>),
     /// Atomic structural swap of one recompiled script slot VM + updated Plan.
     SwapScript(Box<ScriptSwap>),
-    /// Updates one rack mixer channel's smoothed gain, pan, mute/solo silence, and route.
+    /// Updates one rack mixer channel's smoothed gain, pan, mute/solo silence, route, and mode.
     ConsoleMix {
         channel: u8,
         gain: f32,
         pan: f32,
         silent: bool,
         route: kontra_protocol::mixer::ChannelRoute,
+        mode: kontra_protocol::mixer::ChannelMode,
     },
     /// Swaps the insert FX rack on a rack mixer channel or Master (old rack retired off-thread).
     ConsoleFxSwap {

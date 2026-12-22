@@ -628,6 +628,66 @@ pub fn pan_wedges(ui: &mut Ui, id: impl Into<Id>, value: &mut f64) -> Response {
     }
 }
 
+/// Flat square horizontal bipolar pan bar (`-1.0..=1.0`, centre `0.0`), backed by
+/// `morf_kit_controls::pan_bar`.
+pub fn pan_bar(ui: &mut Ui, id: impl Into<Id>, value: &mut f64, (w, h): (f32, f32)) -> Response {
+    let readout = if value.abs() < 0.01 {
+        "C".to_owned()
+    } else if *value < 0.0 {
+        format!("L{:.0}", (-*value * 100.0).round())
+    } else {
+        format!("R{:.0}", (*value * 100.0).round())
+    };
+    let t = kit();
+    let mut v = Num::new(id, "Pan", value, -1.0..=1.0, (0.0, &readout));
+    let el = morf_kit_controls::pan_bar(ui, &t, &mut v)
+        .el()
+        .w(w)
+        .h(h)
+        .cursor(Cursor::EwResize)
+        .tip(format!("Pan {readout} · double-click to centre"))
+        .shrink(0);
+    Response {
+        changed: v.changed,
+        el,
+    }
+}
+
+/// Flat square horizontal send level fill bar, backed by `morf_kit_controls::send_bar`.
+#[allow(clippy::too_many_arguments)]
+pub fn send_bar(
+    ui: &mut Ui,
+    id: impl Into<Id>,
+    name: &str,
+    readout: &str,
+    value: &mut f64,
+    range: RangeInclusive<f64>,
+    default: f64,
+    (w, h): (f32, f32),
+) -> Response {
+    let t = kit();
+    let mut v = Num::new(id, name, value, range, (default, readout));
+    let el = morf_kit_controls::send_bar(ui, &t, &mut v)
+        .el()
+        .w(w)
+        .h(h)
+        .cursor(Cursor::EwResize)
+        .tip(format!("Send to {name}: {readout} · double-click to reset"))
+        .shrink(0);
+    Response {
+        changed: v.changed,
+        el,
+    }
+}
+
+/// Centered bottom-to-top vertical label along a rail, backed by `morf_kit::vertical_label_centered`.
+#[must_use]
+pub fn vertical_label_centered(text: &str, dim: bool) -> El {
+    let t = kit();
+    let tone = if dim { Tone::Dim } else { Tone::Ink };
+    morf_kit::vertical_label_centered(&t, text, morf_kit::Face::Body, tone)
+}
+
 /// Integrated vertical channel fader riding directly over calibrated stereo L/R dB gradient bars,
 /// backed by `morf_kit_controls::fader_meter`.
 #[allow(clippy::too_many_arguments)]
@@ -642,17 +702,62 @@ pub fn fader_meter(
     levels: [f32; 2],
     (w, h): (f32, f32),
 ) -> Response {
+    fader_meter_strip(
+        ui,
+        id,
+        name,
+        readout,
+        value,
+        range,
+        default,
+        levels,
+        false,
+        (w, h),
+    )
+}
+
+/// Flush borderless mixer strip fader/meter with mono 1-bar or stereo 2-bar mode,
+/// unified `-60..=+12 dB` scale, and subtle peak-hold/clip indicators.
+#[allow(clippy::too_many_arguments)]
+pub fn fader_meter_strip(
+    ui: &mut Ui,
+    id: impl Into<Id>,
+    name: &str,
+    readout: &str,
+    value: &mut f64,
+    range: RangeInclusive<f64>,
+    default: f64,
+    levels: [f32; 2],
+    mono: bool,
+    (w, h): (f32, f32),
+) -> Response {
     let t = kit();
     let (lo, hi) = (*range.start(), *range.end());
     let span = (hi - lo).max(1.0);
     let norm_db = |v_db: f64| ((v_db - lo) / span).clamp(0.0, 1.0) as f32;
-    let peaks = levels.map(|p| {
-        if p <= 1e-4 {
+    let peaks = if mono {
+        let m = levels[0].max(levels[1]);
+        let n = if m <= 1e-4 {
             0.0
         } else {
-            norm_db(20.0 * f64::from(p).log10())
-        }
-    });
+            norm_db(20.0 * f64::from(m).log10())
+        };
+        [n, n]
+    } else {
+        levels.map(|p| {
+            if p <= 1e-4 {
+                0.0
+            } else {
+                norm_db(20.0 * f64::from(p).log10())
+            }
+        })
+    };
+    let clip = if mono {
+        let c = levels[0].max(levels[1]) > 1.0;
+        [c, c]
+    } else {
+        [levels[0] > 1.0, levels[1] > 1.0]
+    };
     let zero_t = norm_db(0.0);
     let ticks = [-48.0, -24.0, -12.0].map(norm_db);
 
@@ -660,11 +765,15 @@ pub fn fader_meter(
     let el = morf_kit_controls::fader_meter(ui, &t, &mut v, peaks)
         .zero_at(zero_t)
         .ticks(&ticks)
+        .mono(mono)
+        .cap_flush(true)
+        .border(false)
+        .clip(clip)
         .el()
         .w(w)
         .h(h)
         .cursor(Cursor::NsResize)
-        .tip(format!("{name}: {readout}"))
+        .tip(format!("{name}: {readout} · double-click to reset"))
         .shrink(0);
     Response {
         changed: v.changed,

@@ -23,7 +23,7 @@ impl Engine {
 
     /// Mixer mute: a gain multiplier, voices play on (the host resolves solo).
     pub fn set_bus_muted(&mut self, bus: usize, muted: bool) {
-        if let Some(held) = Reroute::held_mute(&mut self.reroute, bus) {
+        if let Some(held) = Reroute::held_mute(&mut self.buses, bus) {
             *held = muted;
         } else if let Some(b) = self.buses.get_mut(bus) {
             b.muted = muted;
@@ -32,6 +32,13 @@ impl Engine {
         }
         if self.running.context.is_none() {
             self.fire_ui_update();
+        }
+    }
+
+    /// Toggles mono collapse (`0.5 * (L + R)` pre-rack) on bus `bus`.
+    pub fn set_bus_mono(&mut self, bus: usize, mono: bool) {
+        if let Some(b) = self.buses.get_mut(bus) {
+            b.mono = mono;
         }
     }
 

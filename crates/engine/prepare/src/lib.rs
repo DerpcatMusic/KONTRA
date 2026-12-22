@@ -338,6 +338,7 @@ fn build_buses(buses: &[ir::Bus]) -> Vec<Bus> {
             solo: b.solo,
             solo_safe: b.solo_safe,
             enabled: true,
+            mono: false,
             mods: b.mods.clone(),
             blends: b.blends.clone(),
             lfos: b.lfos.clone(),

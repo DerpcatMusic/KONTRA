@@ -11,8 +11,8 @@ use crate::state::{MixerEdit, SavedRack};
 use kontra_engine::{Plan, ir};
 use kontra_protocol::BUSES;
 use kontra_protocol::mixer::{
-    InsertSlot, MixerModel, MixerRack, MixerSend, MixerStrip, SendTarget, SlotChoice, SlotEdit,
-    StripKind,
+    ChannelMode, InsertSlot, MixerModel, MixerRack, MixerSend, MixerStrip, SendTarget, SlotChoice,
+    SlotEdit, StripKind,
 };
 
 /// Insert slots a strip's own rack grows to when the player adds effects
@@ -139,13 +139,20 @@ fn put_one(plan: &mut Plan, edit: &MixerEdit) -> bool {
             plan.buses.get_mut(usize::from(b)).is_some()
         }
         E::Output { bus: b, output } => match plan.buses.get_mut(usize::from(b)) {
-            Some(b) if output < Plan::STEMS => {
+            Some(b)
+                if output < Plan::STEMS
+                    && !matches!(b.output, ir::Bus::DIRECT_MAIN | ir::Bus::BYPASS_INSERTS) =>
+            {
                 b.output = output;
-                b.to_main = true;
                 true
             }
             _ => false,
         },
+        E::Mode { bus: b, mono } => plan
+            .buses
+            .get_mut(usize::from(b))
+            .map(|b| b.mono = mono)
+            .is_some(),
         E::Bypass { rack, slot, on } => match plan.slot_mut(crate::state::live(rack), slot) {
             Some(Some(e)) => {
                 e.bypass = on;
@@ -235,6 +242,15 @@ fn show(model: &mut MixerModel, edit: &MixerEdit) {
         E::Output { bus, output } => {
             if let Some(s) = strip(model, bus) {
                 s.output = output;
+            }
+        }
+        E::Mode { bus, mono } => {
+            if let Some(s) = strip(model, bus) {
+                s.mode = if mono {
+                    ChannelMode::Mono
+                } else {
+                    ChannelMode::Stereo
+                };
             }
         }
         E::Mute { bus, on } => {
@@ -489,9 +505,54 @@ impl Mixer {
     /// and shows it. Edits of the effect it held go with it.
     /// Bus `bus` plays on stem `output` from now on.
     pub fn route(&mut self, bus: u16, output: u8) {
+        if output >= Plan::STEMS {
+            return;
+        }
+        if self.model.strips.iter().any(|s| {
+            s.bus == Some(bus) && matches!(s.output, ir::Bus::DIRECT_MAIN | ir::Bus::BYPASS_INSERTS)
+        }) {
+            return;
+        }
         self.record(MixerEdit::Output { bus, output });
         if let Some(s) = self.model.strips.iter_mut().find(|s| s.bus == Some(bus)) {
             s.output = output;
+        }
+        self.revision = self.revision.saturating_add(1);
+    }
+
+    /// Routes several buses to stems in a single revision bump.
+    pub fn route_many(&mut self, pairs: &[(u16, u8)]) {
+        let mut changed = false;
+        for &(bus, output) in pairs {
+            if output >= Plan::STEMS {
+                continue;
+            }
+            if self.model.strips.iter().any(|s| {
+                s.bus == Some(bus)
+                    && matches!(s.output, ir::Bus::DIRECT_MAIN | ir::Bus::BYPASS_INSERTS)
+            }) {
+                continue;
+            }
+            self.record(MixerEdit::Output { bus, output });
+            if let Some(s) = self.model.strips.iter_mut().find(|s| s.bus == Some(bus)) {
+                s.output = output;
+            }
+            changed = true;
+        }
+        if changed {
+            self.revision = self.revision.saturating_add(1);
+        }
+    }
+
+    /// Switches bus `bus` between mono-collapse (`mono = true`) and stereo.
+    pub fn set_mode(&mut self, bus: u16, mono: bool) {
+        self.record(MixerEdit::Mode { bus, mono });
+        if let Some(s) = self.model.strips.iter_mut().find(|s| s.bus == Some(bus)) {
+            s.mode = if mono {
+                ChannelMode::Mono
+            } else {
+                ChannelMode::Stereo
+            };
         }
         self.revision = self.revision.saturating_add(1);
     }
@@ -769,6 +830,12 @@ pub fn derive(plan: &Plan) -> MixerModel {
             mute: bus.muted,
             solo: bus.solo,
             output: bus.output,
+            to_main: bus.to_main,
+            mode: if bus.mono {
+                ChannelMode::Mono
+            } else {
+                ChannelMode::Stereo
+            },
             inserts,
             sends,
             read_only_reason: None,
@@ -825,6 +892,8 @@ fn rack_strip(
         mute: false,
         solo: false,
         output: 0,
+        to_main: false,
+        mode: ChannelMode::Stereo,
         inserts,
         sends,
         read_only_reason: Some("instrument effect rack (no bus fader)".to_owned()),

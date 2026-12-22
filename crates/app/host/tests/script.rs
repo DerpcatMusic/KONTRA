@@ -1669,6 +1669,7 @@ fn a_script_moves_a_group_onto_a_bus() {
             solo: false,
             solo_safe: false,
             enabled: true,
+            mono: false,
             mods: Vec::new(),
             blends: Vec::new(),
             lfos: Vec::new(),

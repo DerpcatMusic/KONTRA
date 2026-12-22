@@ -686,6 +686,7 @@ fn w4_sidechain_level_17_targets_produce_real_dynamics_gain_reduction_deltas() {
                 solo_safe: false,
                 enabled: true,
                 output: 0,
+                mono: false,
             },
             Bus {
                 name: String::from("Prog"),
@@ -721,6 +722,7 @@ fn w4_sidechain_level_17_targets_produce_real_dynamics_gain_reduction_deltas() {
                 solo_safe: false,
                 enabled: true,
                 output: 0,
+                mono: false,
             },
         ];
         let mut eng = Engine::new(Arc::new(plan), store.client(), RATE);

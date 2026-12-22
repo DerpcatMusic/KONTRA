@@ -20,19 +20,17 @@ use crate::group_racks;
 use crate::rack::{Live, Rack};
 use crate::voice_rack::{self, Unit};
 
-/// A bus moving to another stem: the graph its plan lowers to, built off
-/// the audio thread ([`Reroute::new`]). The bus's own fader takes it down,
-/// the graph swaps in at silence and the fader brings it back, so neither
-/// port steps. After the swap it holds the graph it replaced, which leaves
-/// the audio thread with the next route or the engine.
+/// Moving one or more buses to another stem: the graph their plan lowers to,
+/// built off the audio thread ([`Reroute::new`] / [`Reroute::new_many`]). Each
+/// moving bus's fader takes it down together, the graph swaps in once at
+/// silence between blocks, any `bus_outputs` overrides clear atomically at
+/// swap time, and the faders bring the buses back up without stepping.
 pub struct Reroute {
-    bus: usize,
+    buses: Box<[usize]>,
     graph: GraphRuntime,
     /// Frames left until the swap.
     left: u32,
     swapped: bool,
-    /// The bus's own mute, given back after the swap.
-    muted: bool,
 }
 
 /// How long a moving bus fades before its graph swaps: eight time constants
@@ -40,50 +38,62 @@ pub struct Reroute {
 const ROUTE_FADE_S: f64 = 0.03;
 
 impl Reroute {
+    /// Plan bus indices faded and swapped by this reroute.
+    #[must_use]
+    pub fn buses(&self) -> &[usize] {
+        &self.buses
+    }
+
     /// Builds the lowered graph for `plan` at `rate` so plan bus `bus` can
     /// move to its new stem off the audio thread. Not real-time.
     #[must_use]
-    pub const fn bus(&self) -> usize {
-        self.bus
+    pub fn new(plan: &plan::Plan, rate: u32, bus: usize) -> Box<Self> {
+        Self::new_many(plan, rate, &[bus])
     }
 
+    /// Builds one lowered graph for `plan` at `rate` moving all `buses`
+    /// atomically in a single fade-and-swap. Not real-time.
     #[must_use]
-    pub fn new(plan: &plan::Plan, rate: u32, bus: usize) -> Box<Self> {
+    pub fn new_many(plan: &plan::Plan, rate: u32, buses: &[usize]) -> Box<Self> {
+        let mut sorted: Vec<usize> = buses.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
         let span = MAX_SPAN as usize;
         Box::new(Self {
-            bus,
+            buses: sorted.into_boxed_slice(),
             graph: GraphRuntime::lowered(plan, rate, span, &plan.impulses),
             left: 0,
             swapped: false,
-            muted: false,
         })
     }
 
-    /// Starts the route in `next`, handing back the one it replaces (a route
-    /// still fading gives its bus's mute back first). Allocates nothing.
+    /// Starts the route in `next`, keeping any superseded fading buses muted
+    /// and pending-clear on `BusState` so they never pop back onto their old
+    /// stem before the new graph swaps in (works for any bus count).
+    /// Allocates nothing.
     pub fn take(
         slot: &mut Option<Box<Self>>,
         next: &mut Option<Box<Self>>,
         buses: &mut [BusState],
         rate: u32,
     ) {
-        if let Some(r) = slot.as_deref()
-            && !r.swapped
-            && let Some(b) = buses.get_mut(r.bus)
-        {
-            b.muted = r.muted;
-        }
         std::mem::swap(slot, next);
         let left = (ROUTE_FADE_S * f64::from(rate)) as u32;
-        if let Some(r) = slot.as_deref_mut()
-            && let Some(b) = buses.get_mut(r.bus)
-        {
-            (r.left, r.muted) = (left, b.muted);
-            b.muted = true;
+        if let Some(r) = slot.as_deref_mut() {
+            r.left = left;
+            for &bi in r.buses.iter() {
+                if let Some(b) = buses.get_mut(bi) {
+                    if b.reroute_saved_mute.is_none() {
+                        b.reroute_saved_mute = Some(b.muted);
+                    }
+                    b.muted = true;
+                    b.reroute_pending_clear = true;
+                }
+            }
         }
     }
 
-    /// Counts a moving bus's fade down by `len` frames. Allocates nothing.
+    /// Counts moving buses' fade down by `len` frames. Allocates nothing.
     pub fn step(slot: &mut Option<Box<Self>>, len: usize) {
         if let Some(r) = slot.as_deref_mut()
             && !r.swapped
@@ -94,12 +104,17 @@ impl Reroute {
         }
     }
 
-    /// At the end of a block whose fade is over, the new graph takes over and
-    /// the bus's own mute comes back. Only between blocks: the host sizes a
-    /// block's stems from `Engine::output_count` before it renders, so a graph
-    /// swapped mid-block would play the new stem's first frames nowhere while
-    /// the bus comes back up. Allocates nothing.
-    pub fn finish(slot: &mut Option<Box<Self>>, graph: &mut GraphRuntime, buses: &mut [BusState]) {
+    /// At the end of a block whose fade is over, the new graph takes over,
+    /// `bus_outputs` overrides for moved (and superseded) buses clear
+    /// atomically at swap time, and each bus's own mute comes back. Only
+    /// between blocks: the host sizes a block's stems from
+    /// `Engine::output_count` before it renders. Allocates nothing.
+    pub fn finish(
+        slot: &mut Option<Box<Self>>,
+        graph: &mut GraphRuntime,
+        buses: &mut [BusState],
+        bus_outputs: &mut [Option<u8>],
+    ) {
         let Some(r) = slot.as_deref_mut() else {
             return;
         };
@@ -108,17 +123,23 @@ impl Reroute {
         }
         std::mem::swap(graph, &mut r.graph);
         r.swapped = true;
-        if let Some(b) = buses.get_mut(r.bus) {
-            b.muted = r.muted;
+        for (bi, b) in buses.iter_mut().enumerate() {
+            if b.reroute_pending_clear {
+                b.reroute_pending_clear = false;
+                if let Some(ov) = bus_outputs.get_mut(bi) {
+                    *ov = None;
+                }
+            }
+            if let Some(muted) = b.reroute_saved_mute.take() {
+                b.muted = muted;
+            }
         }
     }
 
     /// Whether bus `bus` is fading to another stem: its mute is held for the
     /// route and set after it.
-    pub fn held_mute(slot: &mut Option<Box<Self>>, bus: usize) -> Option<&mut bool> {
-        slot.as_deref_mut()
-            .filter(|r| !r.swapped && r.bus == bus)
-            .map(|r| &mut r.muted)
+    pub fn held_mute(buses: &mut [BusState], bus: usize) -> Option<&mut bool> {
+        buses.get_mut(bus)?.reroute_saved_mute.as_mut()
     }
 }
 
@@ -129,6 +150,12 @@ pub struct BusState {
     /// without touching `gain` or purging voices via `enabled`).
     pub muted: bool,
     pub enabled: bool,
+    /// Collapse `0.5 * (L + R)` to mono pre-rack / pre-fader / pre-balance.
+    pub mono: bool,
+    /// Original mute held while a reroute (or superseded reroute) fades out.
+    pub reroute_saved_mute: Option<bool>,
+    /// Clear `bus_outputs[bi]` atomically on the next graph swap.
+    pub reroute_pending_clear: bool,
     /// Its rack, on what it carries.
     pub rack: Rack,
     /// -1..=1 balance after the rack.
@@ -335,6 +362,9 @@ impl BusState {
             gain: b.gain,
             muted: false,
             enabled: b.enabled,
+            mono: b.mono,
+            reroute_saved_mute: None,
+            reroute_pending_clear: false,
             rack: Rack::routed(
                 &b.inserts,
                 rate,
@@ -409,6 +439,14 @@ pub fn run(
     let Some((bus, later)) = rest.split_first_mut() else {
         return;
     };
+    if bus.mono
+        && let Some(mix) = bus.mix.get_mut(..len)
+    {
+        for s in mix.iter_mut() {
+            let m = 0.5 * (s[0] + s[1]);
+            *s = [m, m];
+        }
+    }
     let mut scales = std::mem::take(&mut bus.scales);
     let has_pre_fx = bus.sends.iter().any(|s| s.pre_fx);
     if has_pre_fx {
@@ -785,6 +823,14 @@ impl PreparedRacks {
     #[must_use]
     pub fn route(mut self, plan: &plan::Plan, rate: u32, bus: usize) -> Self {
         self.route = Some(Reroute::new(plan, rate, bus));
+        self
+    }
+
+    #[must_use]
+    pub fn route_many(mut self, plan: &plan::Plan, rate: u32, buses: &[usize]) -> Self {
+        if !buses.is_empty() {
+            self.route = Some(Reroute::new_many(plan, rate, buses));
+        }
         self
     }
 

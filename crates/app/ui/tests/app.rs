@@ -1643,8 +1643,12 @@ fn the_rack_mixer_docks_above_the_keyboard_and_resizes() {
         "master strip {master:?} sits to the right of part strips {part1_vol:?}"
     );
     assert!(
-        (master_vol.1 - part1_vol.1).abs() < 2.,
-        "master fader {master_vol:?} aligns vertically with part fader {part1_vol:?}"
+        ((master_vol.1 + master_vol.3) - (part1_vol.1 + part1_vol.3)).abs() < 0.5,
+        "master fader bottom {master_vol:?} aligns with part fader bottom {part1_vol:?}"
+    );
+    assert!(
+        part1_vol.3 > master_vol.3,
+        "0-FX part fader {part1_vol:?} grows taller than master with +FX row {master_vol:?}"
     );
     app.master = -6.0;
     settle(&mut ui, &mut app);
@@ -1916,19 +1920,28 @@ fn patch_strip_inserts_and_sends_emit_slot_actions() {
     };
     settle(&mut ui, &mut app);
     click(&mut ui, &mut app, "mix-0-expand");
-    // Effects above a patch fader keep every fader in the dock level.
-    let tops: Vec<f32> = [
+    // Every strip bottom stays level while fewer-FX strips grow taller meters.
+    let bottoms: Vec<f32> = [
         "mix-0-volume",
         "mix-0-bus-0-volume",
         "mix-0-bus-1-volume",
         "mix-master-volume",
     ]
     .iter()
-    .map(|id| surface(&ui, id).unwrap_or_else(|| panic!("{id} drawn")).1)
+    .map(|id| {
+        let r = surface(&ui, id).unwrap_or_else(|| panic!("{id} drawn"));
+        r.1 + r.3
+    })
     .collect();
     assert!(
-        tops.iter().all(|y| (y - tops[0]).abs() < 0.5),
-        "faders line up: {tops:?}"
+        bottoms.iter().all(|y| (y - bottoms[0]).abs() < 0.5),
+        "fader bottoms line up: {bottoms:?}"
+    );
+    let parent_h = surface(&ui, "mix-0-volume").unwrap().3;
+    let bus1_h = surface(&ui, "mix-0-bus-1-volume").unwrap().3;
+    assert!(
+        parent_h > bus1_h,
+        "0-FX parent meter reclaims space above bus strip with FX: parent={parent_h} bus1={bus1_h}"
     );
     let fx = "mix-0-bus-1-fx-0";
     let mut pick = |row: &str, item: usize| {
@@ -2332,22 +2345,26 @@ fn console_mixer_channels_and_small_fx_ui_knobs_emit_actions_and_pass_audit() {
         );
     }
 
-    // 2. Every fader (part, console channels, Master) lines up horizontally.
+    // 2. Every fader bottom lines up horizontally while each strip's meter grows
+    //    independently to fill its own unused FX space.
     // Two frames at default size (900x600) so `app.width` and `Pin` settle after 2124x1404.
     frame(&mut ui, &mut app, Input::default());
     settle(&mut ui, &mut app);
-    let tops: Vec<f32> = [
+    let bottoms: Vec<f32> = [
         "mix-0-volume",
         "mix-ch-0-volume",
         "mix-ch-1-volume",
         "mix-master-volume",
     ]
     .iter()
-    .map(|id| surface(&ui, id).unwrap_or_else(|| panic!("{id} drawn")).1)
+    .map(|id| {
+        let r = surface(&ui, id).unwrap_or_else(|| panic!("{id} drawn"));
+        r.1 + r.3
+    })
     .collect();
     assert!(
-        tops.iter().all(|y| (y - tops[0]).abs() < 0.5),
-        "console faders must align: {tops:?}"
+        bottoms.iter().all(|y| (y - bottoms[0]).abs() < 0.5),
+        "console fader bottoms must align: {bottoms:?}"
     );
 
     // 3. Double-clicking a Small FX UI knob resets to default, emits ConsoleFxParam, and keeps popup open.
@@ -2459,5 +2476,302 @@ fn console_mixer_channels_and_small_fx_ui_knobs_emit_actions_and_pass_audit() {
     assert!(
         ui.rect("fx-micro-panel").is_none(),
         "dismissed popup disappears immediately"
+    );
+}
+
+#[test]
+fn mixer_stepped_layout_mono_toggle_overflow_context_menu_and_live_db() {
+    use kontra_protocol::mixer::{
+        ChannelMode, ChannelRoute, ConsoleChannel, ConsoleMixer, InsertSlot, MixerModel, MixerRack,
+        MixerStrip, SlotChoice, StripKind,
+    };
+
+    let kinds = vec![
+        SlotChoice {
+            ty: 0,
+            name: "Empty".into(),
+            empty: true,
+        },
+        SlotChoice {
+            ty: 1,
+            name: "EQ".into(),
+            empty: false,
+        },
+        SlotChoice {
+            ty: 2,
+            name: "Compressor".into(),
+            empty: false,
+        },
+    ];
+    let slot = |s: u8, name: &str| InsertSlot {
+        slot: s,
+        name: name.into(),
+        empty: name.is_empty(),
+        ..InsertSlot::default()
+    };
+    let mut ui = kontra_ui::ui();
+    let mut app = one_part();
+    app.view.mixer_open = true;
+    app.parts[0].mixer_expanded = true;
+    app.parts[0].mixer = MixerModel {
+        strips: vec![
+            MixerStrip {
+                name: "Main".into(),
+                kind: StripKind::Main,
+                bus: Some(0),
+                rack: Some(MixerRack::Bus(0)),
+                ..Default::default()
+            },
+            MixerStrip {
+                name: "Kick".into(),
+                kind: StripKind::Bus,
+                bus: Some(1),
+                rack: Some(MixerRack::Bus(1)),
+                ..Default::default()
+            },
+        ],
+        kinds: kinds.clone(),
+        stems: 8,
+    };
+    app.console = ConsoleMixer {
+        channels: vec![ConsoleChannel {
+            index: 0,
+            name: "Ch 1".into(),
+            visible: true,
+            route: ChannelRoute::Master,
+            inserts: vec![
+                slot(0, "EQ"),
+                slot(1, "Compressor"),
+                slot(2, "EQ"),
+                slot(3, "Compressor"),
+                slot(4, "EQ"),
+                slot(5, ""),
+            ],
+            ..ConsoleChannel::default()
+        }],
+        master: ConsoleChannel {
+            index: 0,
+            name: "Master".into(),
+            visible: true,
+            route: ChannelRoute::Master,
+            ..ConsoleChannel::default()
+        },
+        kinds,
+    };
+    settle(&mut ui, &mut app);
+
+    // 1. Physical step-down: child strip top edge sits visibly lower than parent,
+    //    while every fader meter bottom edge aligns within 0.5 px and 0-FX strips
+    //    reclaim unused FX space as taller meters.
+    let parent_r = ui.rect("mix-0-strip").expect("parent strip");
+    let child_r = ui.rect("mix-0-bus-1-strip").expect("child strip");
+    assert!(
+        child_r.y > parent_r.y + 8.0,
+        "child strip must step down below parent: parent={parent_r:?} child={child_r:?}"
+    );
+    let bottoms: Vec<f32> = [
+        "mix-0-volume",
+        "mix-0-bus-0-volume",
+        "mix-0-bus-1-volume",
+        "mix-ch-0-volume",
+        "mix-master-volume",
+    ]
+    .iter()
+    .map(|id| {
+        let r = surface(&ui, id).unwrap_or_else(|| panic!("{id} drawn"));
+        r.1 + r.3
+    })
+    .collect();
+    assert!(
+        bottoms.iter().all(|y| (y - bottoms[0]).abs() < 0.5),
+        "all mixer fader bottoms must align: {bottoms:?}"
+    );
+    let parent_meter_h = surface(&ui, "mix-0-volume").unwrap().3;
+    let ch0_meter_h = surface(&ui, "mix-ch-0-volume").unwrap().3;
+    let master_meter_h = surface(&ui, "mix-master-volume").unwrap().3;
+    assert!(
+        parent_meter_h > master_meter_h && master_meter_h > ch0_meter_h,
+        "fewer-FX strips get taller meters: parent={parent_meter_h} master={master_meter_h} ch0={ch0_meter_h}"
+    );
+
+    // 2. Inline Mono/Stereo toggles emit BusMode and ConsoleMode.
+    let bus_mode = click(&mut ui, &mut app, "mix-0-bus-1-mode");
+    assert!(
+        bus_mode.contains(&Action::BusMode {
+            part: 0,
+            bus: 1,
+            mono: true
+        }),
+        "{bus_mode:?}"
+    );
+    let ch_mode = click(&mut ui, &mut app, "mix-ch-0-mode");
+    assert!(
+        ch_mode.contains(&Action::ConsoleMode {
+            channel: 0,
+            mode: ChannelMode::Mono
+        }),
+        "{ch_mode:?}"
+    );
+
+    // 3. 5+ FX slots collapse into `+N` overflow button + square popover listing all slots.
+    assert!(
+        ui.rect("mix-ch-0-fx-more").is_some(),
+        "5 inserts trigger +N overflow"
+    );
+    click(&mut ui, &mut app, "mix-ch-0-fx-more");
+    settle(&mut ui, &mut app);
+    assert!(
+        ui.rect("mix-ch-0-fx-more-popup").is_some(),
+        "overflow popover opens"
+    );
+    assert!(
+        ui.rect("mix-ch-0-fx-ov-4-ui").is_some(),
+        "5th insert listed inside overflow popover"
+    );
+    click(&mut ui, &mut app, "mix-ch-0-fx-more");
+
+    // 4. Right-clicking parent strip opens context menu with Auto-assign sub-channels.
+    let pr = ui.rect("mix-0-strip").expect("parent strip");
+    let pos = pt(pr.x + pr.w * 0.5, pr.y + pr.h * 0.35);
+    let _ = frame(
+        &mut ui,
+        &mut app,
+        Input {
+            pointer: PointerInput {
+                pos: Some(pos),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    let _ = frame(
+        &mut ui,
+        &mut app,
+        Input {
+            pointer: PointerInput {
+                pos: Some(pos),
+                down: Buttons::SECONDARY,
+                pressed: Some(morf::Button::Secondary),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    let _ = frame(
+        &mut ui,
+        &mut app,
+        Input {
+            pointer: PointerInput {
+                pos: Some(pos),
+                down: Buttons::default(),
+                released: Some(morf::Button::Secondary),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    settle(&mut ui, &mut app);
+    assert!(
+        ui.rect("mix-0-ctx-popup").is_some(),
+        "right-click context menu opens"
+    );
+    let picked = click(&mut ui, &mut app, "mix-0-ctx-popup/1");
+    assert!(
+        picked.contains(&Action::BusAutoAssign {
+            part: 0,
+            skip_aux: true
+        }),
+        "auto-assign item emits BusAutoAssign: {picked:?}"
+    );
+
+    // 5. Dragging Master fader displays live dB badge above the meter, hidden after release.
+    let mv = surface(&ui, "mix-master-volume").expect("master fader");
+    let cx = mv.0 + mv.2 * 0.5;
+    let _ = frame(
+        &mut ui,
+        &mut app,
+        Input {
+            pointer: PointerInput {
+                pos: Some(pt(cx, mv.1 + mv.3 * 0.3)),
+                down: Buttons::PRIMARY,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    let _ = frame(
+        &mut ui,
+        &mut app,
+        Input {
+            pointer: PointerInput {
+                pos: Some(pt(cx, mv.1 + mv.3 * 0.45)),
+                down: Buttons::PRIMARY,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    assert!(
+        ui.rect("mix-live-db").is_some(),
+        "live dB badge shown while dragging fader"
+    );
+    let _ = frame(
+        &mut ui,
+        &mut app,
+        Input {
+            pointer: PointerInput {
+                pos: Some(pt(cx, mv.1 + mv.3 * 0.45)),
+                down: Buttons::default(),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    settle(&mut ui, &mut app);
+    assert!(
+        ui.rect("mix-live-db").is_none(),
+        "live dB badge hidden after release"
+    );
+
+    // 6. Per-strip dynamic meter height: adding FX rows to Ch 1 (1 -> 2 -> 4)
+    //    shrinks Ch 1's own meter while keeping dock height and Master's meter constant.
+    let dock_4 = ui.rect("mixer-dock").expect("dock with 4 fx rows").h;
+    let ch0_4 = ui
+        .rect("mix-ch-0-volume")
+        .expect("ch0 meter with 4 fx rows")
+        .h;
+    let master_4 = ui
+        .rect("mix-master-volume")
+        .expect("master meter with 4 fx rows")
+        .h;
+    app.console.channels[0].inserts = vec![slot(0, "EQ"), slot(1, "")];
+    settle(&mut ui, &mut app);
+    let dock_2 = ui.rect("mixer-dock").expect("dock with 2 fx rows").h;
+    let ch0_2 = ui
+        .rect("mix-ch-0-volume")
+        .expect("ch0 meter with 2 fx rows")
+        .h;
+    app.console.channels[0].inserts = vec![slot(0, "")];
+    settle(&mut ui, &mut app);
+    let dock_1 = ui.rect("mixer-dock").expect("dock with 1 fx row").h;
+    let ch0_1 = ui
+        .rect("mix-ch-0-volume")
+        .expect("ch0 meter with 1 fx row")
+        .h;
+    let master_1 = ui
+        .rect("mix-master-volume")
+        .expect("master meter unchanged")
+        .h;
+    assert!(
+        ch0_1 > ch0_2 && ch0_2 > ch0_4,
+        "Ch 1 meter must shrink dynamically as its FX rows grow: 1={ch0_1} 2={ch0_2} 4={ch0_4}"
+    );
+    assert!(
+        (master_1 - master_4).abs() <= 0.5,
+        "Master meter must stay tall regardless of Ch 1 FX: 1={master_1} 4={master_4}"
+    );
+    assert!(
+        (dock_1 - dock_2).abs() <= 0.5 && (dock_2 - dock_4).abs() <= 0.5,
+        "default dock height must stay constant as FX rows grow: 1={dock_1} 2={dock_2} 4={dock_4}"
     );
 }

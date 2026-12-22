@@ -786,6 +786,20 @@ fn same_pending_target(a: &Command, b: &Command) -> bool {
                 bus: b2,
                 ..
             },
+        )
+        | (
+            Command::BusMono {
+                part: p1,
+                generation: g1,
+                bus: b1,
+                ..
+            },
+            Command::BusMono {
+                part: p2,
+                generation: g2,
+                bus: b2,
+                ..
+            },
         ) => (p1, g1, b1) == (p2, g2, b2),
         (
             Command::NoteLength {
@@ -866,7 +880,8 @@ fn command_ui_seq_mut(cmd: &mut Command) -> Option<&mut u64> {
         | Command::SetParam { ui_seq, .. }
         | Command::SetMacro { ui_seq, .. }
         | Command::SlotEdit { ui_seq, .. }
-        | Command::BusMute { ui_seq, .. } => Some(ui_seq),
+        | Command::BusMute { ui_seq, .. }
+        | Command::BusMono { ui_seq, .. } => Some(ui_seq),
         _ => None,
     }
 }
@@ -879,7 +894,8 @@ fn command_ui_seq(cmd: &Command) -> u64 {
         | Command::SetParam { ui_seq, .. }
         | Command::SetMacro { ui_seq, .. }
         | Command::SlotEdit { ui_seq, .. }
-        | Command::BusMute { ui_seq, .. } => ui_seq,
+        | Command::BusMute { ui_seq, .. }
+        | Command::BusMono { ui_seq, .. } => ui_seq,
         _ => 0,
     }
 }
@@ -910,6 +926,7 @@ fn is_evictable_pending(cmd: &Command) -> bool {
         | Command::SetMacro { .. }
         | Command::SlotEdit { .. }
         | Command::BusMute { .. }
+        | Command::BusMono { .. }
         | Command::NoteLength { .. }
         | Command::Mix { .. }
         | Command::LiveEdit { .. }
@@ -992,6 +1009,7 @@ fn is_coalesceable_pending(cmd: &Command) -> bool {
         | Command::SetMacro { .. }
         | Command::SlotEdit { .. }
         | Command::BusMute { .. }
+        | Command::BusMono { .. }
         | Command::NoteLength { .. }
         | Command::Mix { .. }
         | Command::Macro { .. }
@@ -3177,13 +3195,20 @@ impl Rack {
         if output >= p.mixer.model().stems {
             return;
         }
+        let base_out = usize::from(p.mix.output);
+        if base_out + usize::from(output) >= OUTPUTS {
+            return;
+        }
         let Some(mut plan) = p.plan.as_deref().cloned() else {
             return;
         };
         let b = usize::from(bus);
-        if plan.buses.get(b).is_none_or(|x| x.output == output) {
+        if plan.buses.get(b).is_none_or(|x| {
+            x.output == output || matches!(x.output, ir::Bus::DIRECT_MAIN | ir::Bus::BYPASS_INSERTS)
+        }) {
             return;
         }
+        let dest_channel = p.mix.output.saturating_add(output);
         p.mixer.route(bus, output);
         p.modified = true;
         crate::mixer::put(&mut plan, p.mixer.edits());
@@ -3191,7 +3216,158 @@ impl Rack {
             kontra_engine::PreparedRacks::build(&plan, rate, false, &[], &[]).route(&plan, rate, b);
         let plan = Arc::new(plan);
         p.plan = Some(Arc::clone(&plan));
+        self.console.ensure_visible(dest_channel);
         self.send_plan_swap(part, generation, plan, Box::default(), Some(racks));
+    }
+
+    /// Sequentially assigns `part`'s sub-buses (`bus > 0`, `to_main == true`,
+    /// non-sentinel) to consecutive output stems starting at stem `1`, keeping
+    /// Bus 0 on stem `0` (preserving instrument rack/sends/main/output). When
+    /// `skip_aux` is true, `StripKind::Aux` return buses are left unchanged.
+    /// Executes as one atomic batched `Reroute` swap and reveals every mapped
+    /// console channel. Returns the number of buses moved.
+    pub fn auto_assign_buses(&mut self, part: usize, skip_aux: bool) -> usize {
+        let Some(generation) = self.part_generation(part) else {
+            return 0;
+        };
+        let rate = self.rate;
+        let Some(Some(p)) = self.parts.get_mut(part) else {
+            return 0;
+        };
+        let stems = p.mixer.model().stems;
+        if stems <= 1 {
+            return 0;
+        }
+        let base_out = usize::from(p.mix.output);
+        let Some(mut plan) = p.plan.as_deref().cloned() else {
+            return 0;
+        };
+        let mut next_stem: u8 = 1;
+        let mut pairs: Vec<(u16, u8)> = Vec::new();
+        let mut moved: Vec<usize> = Vec::new();
+        let mut reveal: Vec<u8> = Vec::new();
+        for (b, bus) in plan.buses.iter().enumerate().skip(1) {
+            if !bus.to_main || matches!(bus.output, ir::Bus::DIRECT_MAIN | ir::Bus::BYPASS_INSERTS)
+            {
+                continue;
+            }
+            let Ok(bus_u16) = u16::try_from(b) else {
+                break;
+            };
+            if skip_aux
+                && p.mixer.model().strips.iter().any(|s| {
+                    s.bus == Some(bus_u16) && s.kind == kontra_protocol::mixer::StripKind::Aux
+                })
+            {
+                continue;
+            }
+            if next_stem >= stems || base_out + usize::from(next_stem) >= OUTPUTS {
+                break;
+            }
+            reveal.push(p.mix.output.saturating_add(next_stem));
+            if bus.output != next_stem {
+                pairs.push((bus_u16, next_stem));
+                moved.push(b);
+            }
+            next_stem = next_stem.saturating_add(1);
+        }
+        for ch in reveal {
+            self.console.ensure_visible(ch);
+        }
+        if moved.is_empty() {
+            return 0;
+        }
+        let count = moved.len();
+        p.mixer.route_many(&pairs);
+        p.modified = true;
+        crate::mixer::put(&mut plan, p.mixer.edits());
+        let racks = kontra_engine::PreparedRacks::build(&plan, rate, false, &[], &[])
+            .route_many(&plan, rate, &moved);
+        let plan = Arc::new(plan);
+        p.plan = Some(Arc::clone(&plan));
+        self.send_plan_swap(part, generation, plan, Box::default(), Some(racks));
+        count
+    }
+
+    /// Resets all non-sentinel sub-buses (`bus > 0`) of `part` back to stem `0`
+    /// in a single atomic batched `Reroute` swap. Returns the count moved.
+    pub fn reset_bus_outputs(&mut self, part: usize) -> usize {
+        let Some(generation) = self.part_generation(part) else {
+            return 0;
+        };
+        let rate = self.rate;
+        let Some(Some(p)) = self.parts.get_mut(part) else {
+            return 0;
+        };
+        if p.mixer.model().stems <= 1 {
+            return 0;
+        }
+        let Some(mut plan) = p.plan.as_deref().cloned() else {
+            return 0;
+        };
+        let mut pairs: Vec<(u16, u8)> = Vec::new();
+        let mut moved: Vec<usize> = Vec::new();
+        for (b, bus) in plan.buses.iter().enumerate().skip(1) {
+            if !bus.to_main
+                || matches!(bus.output, ir::Bus::DIRECT_MAIN | ir::Bus::BYPASS_INSERTS)
+                || bus.output == 0
+            {
+                continue;
+            }
+            if let Ok(bus_u16) = u16::try_from(b) {
+                pairs.push((bus_u16, 0));
+                moved.push(b);
+            }
+        }
+        if moved.is_empty() {
+            return 0;
+        }
+        let count = moved.len();
+        p.mixer.route_many(&pairs);
+        p.modified = true;
+        crate::mixer::put(&mut plan, p.mixer.edits());
+        let racks = kontra_engine::PreparedRacks::build(&plan, rate, false, &[], &[])
+            .route_many(&plan, rate, &moved);
+        let plan = Arc::new(plan);
+        p.plan = Some(Arc::clone(&plan));
+        self.send_plan_swap(part, generation, plan, Box::default(), Some(racks));
+        count
+    }
+
+    /// Sets mono-collapse (`0.5 * (L + R)` pre-rack) vs stereo on IR bus `bus`
+    /// with zero audio-thread allocation and no plan rebuild.
+    pub fn set_bus_mode(&mut self, part: usize, bus: u16, mono: bool) {
+        self.set_bus_mode_with_seq(part, bus, mono, 0);
+    }
+
+    pub fn set_bus_mode_with_seq(&mut self, part: usize, bus: u16, mono: bool, ui_seq: u64) {
+        let Some(generation) = self.part_generation(part) else {
+            return;
+        };
+        let b = usize::from(bus);
+        let Some(Some(p)) = self.parts.get_mut(part) else {
+            return;
+        };
+        let Some(plan_ref) = p.plan.as_deref() else {
+            return;
+        };
+        if plan_ref.buses.get(b).is_none() {
+            return;
+        }
+        let mut plan = plan_ref.clone();
+        p.mixer.set_mode(bus, mono);
+        p.modified = true;
+        if let Some(pb) = plan.buses.get_mut(b) {
+            pb.mono = mono;
+        }
+        p.plan = Some(Arc::new(plan));
+        self.send_coalesced(Command::BusMono {
+            part,
+            generation,
+            ui_seq,
+            bus: b,
+            mono,
+        });
     }
 
     /// The player added an effect past the end of rack `at`: the engine's
@@ -3276,17 +3452,22 @@ impl Rack {
         self.console.add_channel()
     }
 
+    fn send_console_mix(&mut self, u: crate::channel_mixer::ChannelMixUpdate) {
+        self.send_coalesced(Command::ConsoleMix {
+            channel: u.channel,
+            gain: u.gain,
+            pan: u.pan,
+            silent: u.silent,
+            route: u.route,
+            mode: u.mode,
+        });
+    }
+
     /// Hides and resets mixer channel `channel` (`channel > 0`).
     pub fn remove_console_channel(&mut self, channel: u8) {
         if let Some((updates, rack)) = self.console.remove_channel(channel) {
             for u in updates {
-                self.send_coalesced(Command::ConsoleMix {
-                    channel: u.channel,
-                    gain: u.gain,
-                    pan: u.pan,
-                    silent: u.silent,
-                    route: u.route,
-                });
+                self.send_console_mix(u);
             }
             self.send(Command::ConsoleFxSwap {
                 target: kontra_protocol::mixer::ConsoleTarget::Channel(channel),
@@ -3298,65 +3479,42 @@ impl Rack {
     /// Sets volume (dB) on rack mixer channel `channel`.
     pub fn set_console_volume(&mut self, channel: u8, db: f32) {
         if let Some(u) = self.console.set_volume(channel, db) {
-            self.send_coalesced(Command::ConsoleMix {
-                channel: u.channel,
-                gain: u.gain,
-                pan: u.pan,
-                silent: u.silent,
-                route: u.route,
-            });
+            self.send_console_mix(u);
         }
     }
 
     /// Sets stereo pan (`-1..=1`) on rack mixer channel `channel`.
     pub fn set_console_pan(&mut self, channel: u8, pan: f32) {
         if let Some(u) = self.console.set_pan(channel, pan) {
-            self.send_coalesced(Command::ConsoleMix {
-                channel: u.channel,
-                gain: u.gain,
-                pan: u.pan,
-                silent: u.silent,
-                route: u.route,
-            });
+            self.send_console_mix(u);
         }
     }
 
     /// Sets mute on rack mixer channel `channel`.
     pub fn set_console_mute(&mut self, channel: u8, mute: bool) {
         for u in self.console.set_mute(channel, mute) {
-            self.send_coalesced(Command::ConsoleMix {
-                channel: u.channel,
-                gain: u.gain,
-                pan: u.pan,
-                silent: u.silent,
-                route: u.route,
-            });
+            self.send_console_mix(u);
         }
     }
 
     /// Sets solo on rack mixer channel `channel` (resolving solo-in-place across channels).
     pub fn set_console_solo(&mut self, channel: u8, solo: bool) {
         for u in self.console.set_solo(channel, solo) {
-            self.send_coalesced(Command::ConsoleMix {
-                channel: u.channel,
-                gain: u.gain,
-                pan: u.pan,
-                silent: u.silent,
-                route: u.route,
-            });
+            self.send_console_mix(u);
         }
     }
 
     /// Sets routing destination (`Direct` vs `Master`) on rack mixer channel `channel`.
     pub fn set_console_route(&mut self, channel: u8, route: kontra_protocol::mixer::ChannelRoute) {
         if let Some(u) = self.console.set_route(channel, route) {
-            self.send_coalesced(Command::ConsoleMix {
-                channel: u.channel,
-                gain: u.gain,
-                pan: u.pan,
-                silent: u.silent,
-                route: u.route,
-            });
+            self.send_console_mix(u);
+        }
+    }
+
+    /// Sets mono/stereo processing mode on rack mixer channel `channel`.
+    pub fn set_console_mode(&mut self, channel: u8, mode: kontra_protocol::mixer::ChannelMode) {
+        if let Some(u) = self.console.set_mode(channel, mode) {
+            self.send_console_mix(u);
         }
     }
 
@@ -3429,13 +3587,7 @@ impl Rack {
         self.console.restore(channels, master);
         let rate = self.rate;
         for u in self.console.all_mix_updates() {
-            self.send_coalesced(Command::ConsoleMix {
-                channel: u.channel,
-                gain: u.gain,
-                pan: u.pan,
-                silent: u.silent,
-                route: u.route,
-            });
+            self.send_console_mix(u);
         }
         for i in 0..OUTPUTS {
             let target = kontra_protocol::mixer::ConsoleTarget::Channel(i as u8);

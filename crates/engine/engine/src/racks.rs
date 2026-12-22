@@ -17,10 +17,7 @@ use std::sync::Arc;
 impl Engine {
     /// Atomically swaps off-thread pre-built racks into the live engine (zero RT allocations).
     pub fn swap_racks(&mut self, racks: &mut PreparedRacks) {
-        if let Some(r) = racks.route.as_deref() {
-            if let Some(ov) = self.bus_outputs.get_mut(r.bus()) {
-                *ov = None;
-            }
+        if racks.route.is_some() {
             crate::buses::Reroute::take(
                 &mut self.reroute,
                 &mut racks.route,

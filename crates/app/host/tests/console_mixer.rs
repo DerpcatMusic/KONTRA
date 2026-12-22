@@ -729,3 +729,277 @@ fn write_test_wav(path: &std::path::Path, rate: u32, frames: usize) {
     }
     std::fs::write(path, buf).unwrap();
 }
+
+#[test]
+fn direct_daw_outputs_bypass_master_fader_and_meter() {
+    let (mut rack, mut audio) = new_rack();
+    rack.load_ir(0, saw_instrument("Saw"), None).unwrap();
+    rack.set_mix(
+        0,
+        Mix {
+            channel: 0,
+            output: 1, // Ch 2 / st.2 (Direct by default)
+            gain: 1.0,
+            pan: 0.0,
+            silent: false,
+        },
+    );
+    audio.set_active_outputs(u16::MAX);
+    rack.set_master(0.0); // Master fully muted (-inf dB)
+    let _ = render_blocks(&mut audio, 0, 12, &[note_on(60)]);
+    audio.process(BLOCK, &[]);
+    assert!(
+        rms(audio.output(1, BLOCK)) > 0.1,
+        "Direct DAW output st.2 must bypass Master fader gain"
+    );
+    assert!(
+        rms(audio.output(0, BLOCK)) < 1e-6,
+        "Master st.1 stays silent"
+    );
+    let meters = rack.meters();
+    assert!(
+        meters.channels[1][0] > 0.1,
+        "Direct channel meter populated: {:?}",
+        meters.channels[1]
+    );
+    assert!(
+        meters.master[0] < 1e-6 && meters.master[1] < 1e-6,
+        "Direct DAW output must NOT pollute Master peak meter: {:?}",
+        meters.master
+    );
+}
+
+#[test]
+fn console_channel_mono_collapses_stereo_and_persists() {
+    use kontra_protocol::mixer::ChannelMode;
+    let mut inst = saw_instrument("HardLeft");
+    inst.groups[0].zones[0].pan = -1.0;
+
+    let (mut rack, mut audio) = new_rack();
+    rack.load_ir(0, inst.clone(), None).unwrap();
+    let _ = render_blocks(&mut audio, 0, 4, &[note_on(60)]);
+    let stereo = render_blocks(&mut audio, 0, 4, &[]);
+    let l_st = stereo.iter().map(|s| s[0].abs()).fold(0.0f32, f32::max);
+    let r_st = stereo.iter().map(|s| s[1].abs()).fold(0.0f32, f32::max);
+    assert!(
+        l_st > 0.1 && r_st < 1e-4,
+        "hard-left baseline: L={l_st} R={r_st}"
+    );
+
+    rack.set_console_mode(0, ChannelMode::Mono);
+    let mono = render_blocks(&mut audio, 0, 4, &[]);
+    let mut max_diff = 0.0f32;
+    let mut l_mo = 0.0f32;
+    for s in &mono {
+        l_mo = l_mo.max(s[0].abs());
+        max_diff = max_diff.max((s[0] - s[1]).abs());
+    }
+    assert!(
+        l_mo > 0.05 && max_diff < 1e-5,
+        "mono L=R expected: L={l_mo} diff={max_diff}"
+    );
+    assert!(
+        (l_mo / l_st - 0.5).abs() < 0.08,
+        "mono collapse should average 0.5*(L+R): stereo={l_st} mono={l_mo}"
+    );
+
+    let json = rack.save().write();
+    let parsed = Saved::parse(&json).expect("saved JSON parses");
+    let (mut restored, _) = new_rack();
+    restored.restore(&parsed);
+    assert_eq!(restored.console_mixer().channels[0].mode, ChannelMode::Mono);
+}
+
+#[test]
+fn auto_assign_buses_batches_swap_skips_aux_and_preserves_to_main() {
+    let mut inst = saw_instrument("DrumKit");
+    let mut aux = ir::Bus::new("Hall");
+    aux.to_main = true;
+    let mut send_only = ir::Bus::new("SendOnly");
+    send_only.to_main = false;
+    let mut kick = ir::Bus::new("Kick");
+    kick.sends.push(ir::BusSend {
+        bus: 3, // feeds Hall -> Aux
+        level: 0.5,
+        post_fader: true,
+        ..ir::BusSend::DEFAULT
+    });
+    let snare = ir::Bus::new("Snare");
+    inst.buses = vec![ir::Bus::new("Main"), kick, snare, aux, send_only];
+    let base_grp = inst.groups[0].clone();
+    let mut g_kick = base_grp.clone();
+    g_kick.name = "Kick".into();
+    g_kick.bus = 1;
+    let mut g_snare = base_grp.clone();
+    g_snare.name = "Snare".into();
+    g_snare.bus = 2;
+    inst.groups = vec![g_kick, g_snare];
+
+    let (mut rack, mut audio) = new_rack();
+    rack.load_ir(0, inst, None).unwrap();
+    audio.set_active_outputs(u16::MAX);
+
+    let moved = rack.auto_assign_buses(0, true);
+    assert_eq!(
+        moved, 2,
+        "only Kick and Snare move when skipping Aux/send-only"
+    );
+    let m = rack.parts()[0].as_ref().unwrap().mixer.model();
+    assert_eq!(m.strips[0].output, 0, "Bus 0 stays on st.1");
+    assert_eq!(m.strips[1].output, 1, "Kick -> stem 1");
+    assert_eq!(m.strips[2].output, 2, "Snare -> stem 2");
+    assert_eq!(m.strips[3].output, 0, "Aux Hall skipped");
+    assert!(
+        !m.strips[4].to_main && m.strips[4].output == 0,
+        "SendOnly preserved"
+    );
+    let con = rack.console_mixer();
+    assert!(
+        con.channels[1].visible && con.channels[2].visible,
+        "mapped console channels revealed"
+    );
+
+    // E::Output on send-only bus preserves to_main == false.
+    let mut plan = rack.parts()[0]
+        .as_ref()
+        .unwrap()
+        .plan
+        .as_deref()
+        .cloned()
+        .unwrap();
+    kontra_host::mixer::put(
+        &mut plan,
+        &[kontra_host::state::MixerEdit::Output { bus: 4, output: 3 }],
+    );
+    assert!(
+        !plan.buses[4].to_main,
+        "MixerEdit::Output must not force to_main = true"
+    );
+
+    // Reset moves Kick & Snare back to stem 0 in one batched swap.
+    let reset = rack.reset_bus_outputs(0);
+    assert_eq!(reset, 2);
+    let m2 = rack.parts()[0].as_ref().unwrap().mixer.model();
+    assert_eq!(m2.strips[1].output, 0);
+    assert_eq!(m2.strips[2].output, 0);
+}
+
+#[test]
+fn rapid_route_bus_swaps_do_not_drop_earlier_bus() {
+    let mut inst = saw_instrument("Dual");
+    inst.buses = vec![ir::Bus::new("Main"), ir::Bus::new("A"), ir::Bus::new("B")];
+    let g_base = inst.groups[0].clone();
+    let mut ga = g_base.clone();
+    ga.bus = 1;
+    let mut gb = g_base;
+    gb.bus = 2;
+    inst.groups = vec![ga, gb];
+
+    let (mut rack, mut audio) = new_rack();
+    rack.load_ir(0, inst, None).unwrap();
+    audio.set_active_outputs(u16::MAX);
+    audio.process(BLOCK, &[note_on(60)]);
+    // Issue two reroutes back-to-back inside the 30 ms fade window.
+    rack.route_bus(0, 1, 1);
+    audio.process(BLOCK, &[]);
+    rack.route_bus(0, 2, 2);
+    // Still inside B's 30 ms fade window: stem 0 must decay monotonically
+    // (if superseded Bus A ever unmuted on its old stem, peak would jump up).
+    let mut prev_peak = f32::INFINITY;
+    for b in 0..4 {
+        rack.tick();
+        audio.process(BLOCK, &[]);
+        let peak = audio
+            .output(0, BLOCK)
+            .iter()
+            .map(|s| s[0].abs().max(s[1].abs()))
+            .fold(0.0f32, f32::max);
+        assert!(
+            peak <= prev_peak + 1e-4,
+            "old stem jumped at block {b}: prev={prev_peak} peak={peak}"
+        );
+        prev_peak = peak;
+    }
+    assert!(
+        prev_peak < 0.05,
+        "superseded Bus A must stay muted on old stem until swap B: peak={prev_peak}"
+    );
+    for _ in 0..20 {
+        rack.tick();
+        audio.process(BLOCK, &[]);
+    }
+    assert!(
+        rms(audio.output(1, BLOCK)) > 0.05,
+        "Bus A must play on st.2"
+    );
+    assert!(
+        rms(audio.output(2, BLOCK)) > 0.05,
+        "Bus B must play on st.3"
+    );
+}
+
+#[test]
+fn bus_mono_collapses_stereo_and_persists() {
+    use kontra_protocol::mixer::ChannelMode;
+    let mut inst = saw_instrument("BusMono");
+    inst.buses = vec![ir::Bus::new("Main"), ir::Bus::new("Side")];
+    inst.groups[0].bus = 1;
+    inst.groups[0].zones[0].pan = -1.0;
+
+    let (mut rack, mut audio) = new_rack();
+    rack.load_ir(0, inst, None).unwrap();
+    let _ = render_blocks(&mut audio, 0, 4, &[note_on(60)]);
+    let stereo = render_blocks(&mut audio, 0, 4, &[]);
+    let l_st = stereo.iter().map(|s| s[0].abs()).fold(0.0f32, f32::max);
+    let r_st = stereo.iter().map(|s| s[1].abs()).fold(0.0f32, f32::max);
+    assert!(
+        l_st > 0.1 && r_st < 1e-4,
+        "hard-left bus baseline: L={l_st} R={r_st}"
+    );
+
+    rack.set_bus_mode(0, 1, true);
+    let mono = render_blocks(&mut audio, 0, 4, &[]);
+    let mut max_diff = 0.0f32;
+    let mut l_mo = 0.0f32;
+    for s in &mono {
+        l_mo = l_mo.max(s[0].abs());
+        max_diff = max_diff.max((s[0] - s[1]).abs());
+    }
+    assert!(
+        l_mo > 0.05 && max_diff < 1e-5,
+        "bus mono L=R expected: L={l_mo} diff={max_diff}"
+    );
+    assert!(
+        (l_mo / l_st - 0.5).abs() < 0.08,
+        "bus mono collapse should average 0.5*(L+R): stereo={l_st} mono={l_mo}"
+    );
+    assert_eq!(
+        rack.parts()[0].as_ref().unwrap().mixer.model().strips[1].mode,
+        ChannelMode::Mono
+    );
+
+    let edits = rack.parts()[0].as_ref().unwrap().mixer.edits().to_vec();
+    assert!(
+        edits.iter().any(|e| matches!(
+            e,
+            kontra_host::state::MixerEdit::Mode { bus: 1, mono: true }
+        )),
+        "mixer edits should record bus mono mode: {edits:?}"
+    );
+    let json = serde_json::to_string(&edits).expect("serialize MixerEdit");
+    let round_trip: Vec<kontra_host::state::MixerEdit> =
+        serde_json::from_str(&json).expect("deserialize MixerEdit");
+    let mut plan = rack.parts()[0]
+        .as_ref()
+        .unwrap()
+        .plan
+        .as_deref()
+        .cloned()
+        .unwrap();
+    plan.buses[1].mono = false;
+    kontra_host::mixer::put(&mut plan, &round_trip);
+    assert!(
+        plan.buses[1].mono,
+        "replayed MixerEdit::Mode must set plan.buses[1].mono"
+    );
+}

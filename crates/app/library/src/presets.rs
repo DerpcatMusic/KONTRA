@@ -70,6 +70,11 @@ pub enum MixerEdit {
         bus: u16,
         output: u8,
     },
+    /// IR bus `bus` mono-sum processing mode (`true` = mono, `false` = stereo).
+    Mode {
+        bus: u16,
+        mono: bool,
+    },
     Bypass {
         rack: SavedRack,
         slot: u8,
@@ -126,7 +131,8 @@ impl MixerEdit {
             | (E::Pan { bus: a, .. }, E::Pan { bus: b, .. })
             | (E::Mute { bus: a, .. }, E::Mute { bus: b, .. })
             | (E::Solo { bus: a, .. }, E::Solo { bus: b, .. })
-            | (E::Output { bus: a, .. }, E::Output { bus: b, .. }) => a == b,
+            | (E::Output { bus: a, .. }, E::Output { bus: b, .. })
+            | (E::Mode { bus: a, .. }, E::Mode { bus: b, .. }) => a == b,
             (
                 E::BusSend {
                     bus: a, send: x, ..

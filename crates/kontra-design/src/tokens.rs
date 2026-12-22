@@ -96,6 +96,89 @@ pub const MIXER_FX_KNOB_CELL_W: f32 = TEXT * 4.5;
 /// Compact rotary knob diameter inside the Small FX UI.
 pub const MIXER_FX_KNOB_SIZE: f32 = TEXT * 2.25;
 
+// Ultra-thin stepped mixer console tokens (all derived from TEXT/CONTROL/spacing).
+/// Parent instrument strip width (narrow).
+pub const MIXER_PARENT_W: f32 = TEXT * 4.5 + TIGHT;
+/// Child sub-mixer strip width (narrow, stepped slimmer than parent).
+pub const MIXER_CHILD_W: f32 = TEXT * 4.5;
+/// Rack console channel (`Ch 1`..`Ch 16`) width (narrow).
+pub const MIXER_CONSOLE_W: f32 = TEXT * 4.5 + TIGHT;
+/// Master strip width (narrow; vertical name + dB tick rail + meter).
+pub const MIXER_MASTER_W: f32 = TEXT * 6.0 + TIGHT;
+/// Extra width added to every strip in Wide mode.
+pub const MIXER_WIDE_EXTRA: f32 = TEXT * 1.5;
+/// Compact top strip cap (parent chevron + count, console remove, master tag).
+pub const MIXER_HEADER_H: f32 = TEXT + NOTCH;
+/// Physical height step-down for child strips beneath their parent's top edge.
+pub const MIXER_CHILD_STEP: f32 = MIXER_HEADER_H;
+/// Maximum visible FX/send slot rows before collapsing into `+N` overflow.
+pub const MIXER_FX_MAX_ROWS: usize = 4;
+/// Height of one compact square FX/send slot row.
+pub const MIXER_FX_SLOT_H: f32 = TEXT + TIGHT;
+/// Compact flat square bipolar pan bar height.
+pub const MIXER_PAN_H: f32 = TEXT;
+/// Combined default height for FX bay + calibrated meter (`fx_h + fader_h`).
+/// Kept constant at the default dock height so adding FX rows (1..=4) dynamically
+/// shrinks the meters instead of jumping the dock.
+pub const MIXER_CONTENT_DEFAULT_H: f32 = TEXT * 11.0;
+/// Minimum calibrated meter/fader height when dragged compact.
+pub const MIXER_METER_MIN_H: f32 = TEXT * 4.0 + TIGHT;
+/// Narrow child meter well width (same outer width for Mono and Stereo).
+pub const MIXER_METER_W_CHILD: f32 = TEXT * 2.5 + TIGHT;
+/// Narrow parent/console/master meter well width.
+pub const MIXER_METER_W_STRIP: f32 = TEXT * 3.0 + NOTCH;
+/// Vertical bottom-to-top channel name rail width.
+pub const MIXER_VLABEL_W: f32 = TEXT + NOTCH;
+/// Master calibrated dB tick label column width (`0`, `-12`, `-24`, `-48`).
+pub const MIXER_DB_SCALE_W: f32 = TEXT + SPACE - NOTCH;
+/// Height of the `S | M` row.
+pub const MIXER_SM_H: f32 = TEXT + TIGHT;
+/// Height of the bottom output route / mode chip row.
+pub const MIXER_ROUTE_H: f32 = TEXT + TIGHT;
+/// Width of the inline send label beside a compact horizontal send bar.
+pub const MIXER_SEND_LABEL_W: f32 = TEXT * 2.0;
+/// Width of the inline square Mono/Stereo mode toggle button.
+pub const MIXER_MODE_BTN_W: f32 = TEXT - HAIR;
+/// Width of the inline square FX overflow `+` / `+N` trigger button.
+pub const MIXER_OVERFLOW_BTN_W: f32 = TEXT * 1.5;
+/// Width of the hoisted FX/send overflow popover.
+pub const MIXER_OVERFLOW_POPUP_W: f32 = TEXT * 15.0;
+/// Square LED pip side inside an insert slot.
+pub const MIXER_LED_SIZE: f32 = TIGHT + HAIR;
+/// Square LED slot container width inside an insert slot.
+pub const MIXER_LED_BOX_W: f32 = MIXER_LED_SIZE + NOTCH;
+/// Square menu chevron button width inside an insert slot.
+pub const MIXER_FX_CHEV_W: f32 = SPACE;
+/// Height of vertical dividers inside the mixer toolbar.
+pub const MIXER_TOOLBAR_RULE_H: f32 = CONTROL * 0.55;
+/// Minimum vertical room kept for the rack/report work area above the dock.
+pub const MIXER_WORK_MIN: f32 = CONTROL * 7.0;
+/// Maximum scrollable height for the floating Small FX UI knob grid.
+pub const MIXER_FX_POPUP_MAX_KNOBS_H: f32 = CONTROL * 8.5;
+/// Live drag dB readout badge padding (horizontal).
+pub const MIXER_LIVE_DB_PAD_X: f32 = TIGHT;
+/// Live drag dB readout badge padding (vertical).
+pub const MIXER_LIVE_DB_PAD_Y: f32 = NOTCH;
+/// Vertical slot gap inside the compact FX bay.
+pub const MIXER_FX_GAP: f32 = HAIR;
+/// Fixed vertical dock chrome excluding FX bay height and meter height:
+/// toolbar (`CONTROL`) + rule (`HAIR`) + dock pad (`2*TIGHT`) + strip pad
+/// (`2*NOTCH`) + header cap + pan bar + S|M + route + internal `NOTCH` gaps.
+pub const MIXER_CHROME_BASE: f32 = CONTROL
+    + HAIR
+    + TIGHT * 2.0
+    + NOTCH * 2.0
+    + MIXER_HEADER_H
+    + MIXER_PAN_H
+    + MIXER_SM_H
+    + MIXER_ROUTE_H
+    + NOTCH * 5.0;
+/// Minimum horizontal inner width of a docked strip container when reading font/ticks.
+pub const MIXER_EMPTY_FX_PAD_X: f32 = SPACE;
+pub const MIXER_EMPTY_FX_PAD_Y: f32 = SPACE * 1.5;
+/// Compact width for Master dB scale label rows.
+pub const MIXER_DB_TICK_H: f32 = MICRO;
+
 /// Padding on all four edges `(top, right, bottom, left)`.
 #[must_use]
 pub const fn edges(top: f32, right: f32, bottom: f32, left: f32) -> Padding {
@@ -708,6 +791,66 @@ pub fn lift(steps: i32) -> Fill {
 #[must_use]
 pub fn part_color(slot: usize) -> Color {
     Color::oklch(0.7, 0.1, part_hue(slot))
+}
+
+fn patch_tinted(slot: usize, dl_dark: f32, dl_light: f32, chroma: f32) -> Fill {
+    let g = palette(LookSet::Kontra).ground.0.l;
+    let l = if g < 0.5 {
+        (g + dl_dark).clamp(0.05, 0.96)
+    } else {
+        (g + dl_light).clamp(0.05, 0.96)
+    };
+    Fill::from(Color::oklch(l, chroma.min(0.025), part_hue(slot)))
+}
+
+/// Subtle low-chroma patch-tinted background for a parent instrument strip.
+#[must_use]
+pub fn patch_parent_bg(slot: usize) -> Fill {
+    patch_tinted(slot, 0.055, -0.050, 0.018)
+}
+
+/// One tonal step darker low-chroma tint for child sub-mixer strips under patch `slot`.
+#[must_use]
+pub fn patch_child_bg(slot: usize) -> Fill {
+    patch_tinted(slot, 0.028, -0.026, 0.015)
+}
+
+/// Deeper low-chroma tint for Aux return strips under patch `slot`.
+#[must_use]
+pub fn patch_aux_bg(slot: usize) -> Fill {
+    patch_tinted(slot, 0.016, -0.018, 0.012)
+}
+
+/// Recessed slot well background tinted softly to patch `slot`.
+#[must_use]
+pub fn patch_slot_bg(slot: usize) -> Fill {
+    patch_tinted(slot, -0.008, -0.070, 0.013)
+}
+
+/// Soft active/hover slot background tinted to patch `slot`.
+#[must_use]
+pub fn patch_slot_active_bg(slot: usize) -> Fill {
+    patch_tinted(slot, 0.095, -0.095, 0.024)
+}
+
+/// Subtle control surface background (S/M/route) tinted to patch `slot`.
+#[must_use]
+pub fn patch_ctrl_bg(slot: usize) -> Fill {
+    patch_tinted(slot, 0.044, -0.040, 0.016)
+}
+
+/// Subtle hairline border tint for active/focused patch controls.
+#[must_use]
+pub fn patch_edge(slot: usize) -> Fill {
+    patch_tinted(slot, 0.16, -0.18, 0.025)
+}
+
+/// Distinct hue tint for an FX/strip dock floor, one step deeper than `surface()`.
+#[must_use]
+pub fn mixer_floor() -> Fill {
+    let g = palette(LookSet::Kontra).ground;
+    let dl = if g.0.l < 0.5 { -0.015 } else { -0.02 };
+    Fill::from(Color::oklch((g.0.l + dl).clamp(0.04, 0.96), g.0.c, g.0.h))
 }
 
 fn part_hue(slot: usize) -> f32 {

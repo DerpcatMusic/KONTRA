@@ -1468,6 +1468,7 @@ fn a_controller_moves_a_bus_eq_band_while_it_plays() {
         solo: false,
         solo_safe: false,
         enabled: true,
+        mono: false,
         // CC 7 pulls the 1 kHz band down 20 dB at full travel.
         mods: vec![ir::ModRoute::new(
             ir::Source::Controller(7),

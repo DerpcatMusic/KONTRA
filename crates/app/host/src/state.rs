@@ -69,6 +69,8 @@ pub struct SavedConsoleChannel {
     pub solo: bool,
     #[serde(default)]
     pub route: kontra_protocol::mixer::ChannelRoute,
+    #[serde(default)]
+    pub mode: kontra_protocol::mixer::ChannelMode,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub slots: Vec<SavedConsoleSlot>,
 }

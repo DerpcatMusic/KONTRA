@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use kontra_engine::{
     EffectRack, Engine, EnginePar, MultiBridge, Play, RenderMode, SampleTime, Text, Timed, ir,
 };
-use kontra_protocol::mixer::{ChannelRoute, ConsoleTarget};
+use kontra_protocol::mixer::{ChannelMode, ChannelRoute, ConsoleTarget};
 use kontra_protocol::{
     MAX_PARTS, Meters, PERF_STAGES, PerfCollector, PerfStage, Ring, Slowest, Stats,
 };
@@ -565,6 +565,7 @@ struct ConsoleChannelDsp {
     pan: f32,
     silent: bool,
     route: ChannelRoute,
+    mode: ChannelMode,
     cur_l: f32,
     cur_r: f32,
     fx: Option<Box<EffectRack>>,
@@ -581,6 +582,7 @@ impl ConsoleChannelDsp {
             } else {
                 ChannelRoute::Direct
             },
+            mode: ChannelMode::Stereo,
             cur_l: 1.0,
             cur_r: 1.0,
             fx: None,
@@ -1737,6 +1739,12 @@ impl RackAudio {
             if !has_in {
                 buf.fill([0.0; 2]);
             }
+            if ch.mode == ChannelMode::Mono {
+                for s in buf.iter_mut() {
+                    let m = 0.5 * (s[0] + s[1]);
+                    *s = [m, m];
+                }
+            }
             if let Some(rack) = ch.fx.as_mut() {
                 rack.process_chunked(buf, tempo_bpm);
             }
@@ -1793,22 +1801,7 @@ impl RackAudio {
                     buf.fill([0.0; 2]);
                 }
             } else {
-                if !master_unity {
-                    if master_settled {
-                        for s in buf.iter_mut() {
-                            s[0] *= master_tgt;
-                            s[1] *= master_tgt;
-                        }
-                    } else {
-                        let mut mg = master_start;
-                        for s in buf.iter_mut() {
-                            mg += (master_tgt - mg) * alpha;
-                            s[0] *= mg;
-                            s[1] *= mg;
-                        }
-                    }
-                }
-                stereo_peak(buf, &mut self.meters.master);
+                // Direct DAW outputs bypass Master fader and Master peak meter.
                 final_outputs |= 1u16 << idx;
             }
         }
@@ -1909,6 +1902,7 @@ impl RackAudio {
             | Command::SetMacro { part, .. }
             | Command::SlotEdit { part, .. }
             | Command::BusMute { part, .. }
+            | Command::BusMono { part, .. }
             | Command::NoteLength { part, .. }
             | Command::LiveEdit { part, .. } => Some(part),
             Command::SwapGroup(ref s) => Some(s.part),
@@ -1993,6 +1987,7 @@ impl RackAudio {
             | Command::SetMacro { .. }
             | Command::SlotEdit { .. }
             | Command::BusMute { .. }
+            | Command::BusMono { .. }
             | Command::NoteLength { .. }
             | Command::LiveEdit { .. }
             | Command::Mix { .. }
@@ -2252,6 +2247,7 @@ impl RackAudio {
                 pan,
                 silent,
                 route,
+                mode,
             } => {
                 if let Some(ch) = self.console_channels.get_mut(usize::from(channel)) {
                     ch.gain = if gain.is_finite() {
@@ -2270,6 +2266,7 @@ impl RackAudio {
                     } else {
                         route
                     };
+                    ch.mode = mode;
                 }
             }
             Command::ConsoleFxSwap { target, rack } => {
@@ -2497,6 +2494,15 @@ impl RackAudio {
                 muted,
             } => self.run_ui_cmd(part, generation, Some(ui_seq), false, |p| {
                 p.engine.set_bus_muted(bus, muted);
+            }),
+            Command::BusMono {
+                part,
+                generation,
+                ui_seq,
+                bus,
+                mono,
+            } => self.run_ui_cmd(part, generation, Some(ui_seq), false, |p| {
+                p.engine.set_bus_mono(bus, mono);
             }),
             Command::SlotEdit {
                 part,

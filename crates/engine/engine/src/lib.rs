@@ -1375,7 +1375,12 @@ impl Engine {
             }
             self.now = until;
         }
-        Reroute::finish(&mut self.reroute, &mut self.graph, &mut self.buses);
+        Reroute::finish(
+            &mut self.reroute,
+            &mut self.graph,
+            &mut self.buses,
+            &mut self.bus_outputs,
+        );
         if self.extras.leap.has_active_audio_fx()
             && let Some(main_out) = outputs.first_mut().and_then(|o| o.get_mut(..frames))
         {
