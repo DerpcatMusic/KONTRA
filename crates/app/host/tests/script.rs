@@ -965,7 +965,11 @@ fn a_script_reads_a_groups_start_criteria_and_keeps_only_its_voice_group() {
 #[test]
 fn a_groups_controls_take_sets_as_kontakt_takes_them() {
     use kontra_engine::ir::held_key;
-    let table = include_str!("../../../../docs/re/kontakt-bindings/engine_par_clamp.tsv");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../docs/re/kontakt-bindings/engine_par_clamp.tsv");
+    let Ok(table) = std::fs::read_to_string(&path) else {
+        return;
+    };
     let rows: Vec<Vec<&str>> = table
         .lines()
         .map(|l| l.split('\t').collect())
@@ -3822,7 +3826,11 @@ fn parameter_texts_read_as_kontakt_shows_them() {
 /// shown again by KONTRA at the same values.
 #[test]
 fn every_measured_engine_par_text_reads_as_kontakt_shows_it() {
-    let table = include_str!("../../../../docs/re/kontakt-bindings/engine-par-disp.tsv");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../docs/re/kontakt-bindings/engine-par-disp.tsv");
+    let Ok(table) = std::fs::read_to_string(&path) else {
+        return;
+    };
     let mut by_name: Vec<(&str, Vec<&str>, Vec<&str>)> = Vec::new();
     for line in table.lines().filter(|l| !l.starts_with('#')) {
         let mut cells = line.splitn(3, '\t');

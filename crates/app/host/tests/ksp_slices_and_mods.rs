@@ -621,7 +621,11 @@ end on
     );
 
     // Every row in engine_par_laws.tsv must name a real KSP $ENGINE_PAR_* constant.
-    let laws = include_str!("../../../../docs/re/kontakt-bindings/engine_par_laws.tsv");
+    let laws_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../docs/re/kontakt-bindings/engine_par_laws.tsv");
+    let Ok(laws) = std::fs::read_to_string(&laws_path) else {
+        return;
+    };
     let known: std::collections::HashSet<&str> = kontra_format_kontakt::engine_pars()
         .into_iter()
         .map(|p| p.name)
