@@ -325,29 +325,31 @@ fn voice_polyphony_suite() {
         |_, _| {},
     );
 
-    bench_polyphony(
-        "sinc_exact_detuned (step=1.37)",
-        &client,
-        300,
-        256,
-        60,
-        |_| VoiceStart {
-            region: region_loop.clone(),
-            loop_shift: [0.0; 2],
-            mix: None,
-            read: None,
-            oscillator: None,
-            granular: None,
-            step: 1.37,
-            gain: [[0.5, 0.0], [0.0, 0.5]],
-            lag: [kontra_voice::Lag::NONE; kontra_voice::LAGS],
-            envelope: env_sustain,
-            fade: None,
-            speed: 1.0,
-        },
-        |_, _| {},
-    );
-
+    // Straddle both the unity and upper bank boundaries at fixed voice count.
+    for step in [0.9999, 1.0, 1.0001, 1.37, 2.0, 4.0, 8.0, 16.0, 16.01] {
+        bench_polyphony(
+            &format!("sustained pitch (step={step})"),
+            &client,
+            300,
+            256,
+            60,
+            |_| VoiceStart {
+                region: region_loop.clone(),
+                loop_shift: [0.0; 2],
+                mix: None,
+                read: None,
+                oscillator: None,
+                granular: None,
+                step,
+                gain: [[0.5, 0.0], [0.0, 0.5]],
+                lag: [kontra_voice::Lag::NONE; kontra_voice::LAGS],
+                envelope: env_sustain,
+                fade: None,
+                speed: 1.0,
+            },
+            |_, _| {},
+        );
+    }
     bench_polyphony(
         "sinc_ramped_vibrato (step 1.2->1.4)",
         &client,

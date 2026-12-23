@@ -225,7 +225,126 @@ fn clock_time(l: &ir::Lfo, age: Age) -> f32 {
 
 type Shared = Option<((u64, u64, u8, u64, u32, u32), Option<f32>)>;
 
+/// Prepared alongside immutable blends. Mutable script shapers never enter here.
+#[derive(Clone, Debug, Default)]
+pub struct BlendKeys {
+    starts: Box<[usize]>,
+    keys: Box<[u64]>,
+}
+
+impl BlendKeys {
+    #[must_use]
+    pub fn new(blends: &[ir::Blend]) -> Self {
+        let mut keys = Vec::new();
+        let mut starts = Vec::new();
+        let mut any = false;
+        for blend in blends {
+            starts.push(keys.len());
+            for term in &blend.terms {
+                for t in std::iter::once(&term.input).chain(term.factors.iter().map(|f| &f.input)) {
+                    keys.push(
+                        if t.smooth_s > 0.0 && matches!(t.source, ir::Source::Lfo(_)) {
+                            any = true;
+                            curve_hash(&t.table) ^ (u64::from(t.stepped) << 63)
+                        } else {
+                            0
+                        },
+                    );
+                }
+            }
+        }
+        if any {
+            Self {
+                starts: starts.into(),
+                keys: keys.into(),
+            }
+        } else {
+            Self::default()
+        }
+    }
+
+    /// Both consumers visit the same transfers in exactly the preparation order.
+    #[inline]
+    pub fn evaluate(
+        bank: Option<&Self>,
+        blends: &[ir::Blend],
+        n: u8,
+        mut read: impl FnMut(&ir::Transfer, Option<u64>) -> Option<f32>,
+    ) -> Option<f32> {
+        let i = usize::from(n);
+        let b = blends.get(i)?;
+        let mut keys = bank
+            .and_then(|k| k.keys.get(*k.starts.get(i)?..))
+            .unwrap_or_default()
+            .iter()
+            .copied();
+        let mut sum = b.base;
+        for t in &b.terms {
+            let mut x = t.amount * read(&t.input, keys.next())?;
+            for f in &t.factors {
+                x *= f.at(read(&f.input, keys.next())?);
+            }
+            sum += x;
+        }
+        Some(sum)
+    }
+}
+
+// A 64-step curve with 16 points per step and its endpoint.
+const CURVE_POINTS: usize = 1025;
+struct CurveSnapshot {
+    points: [f32; CURVE_POINTS],
+    len: usize,
+    hash: u64,
+}
+
+fn curve_hash(points: &[f32]) -> u64 {
+    points.iter().fold(
+        0xcbf2_9ce4_8422_2325_u64 ^ points.len() as u64,
+        |hash, v| (hash ^ u64::from(v.to_bits())).wrapping_mul(0x0100_0000_01b3),
+    )
+}
+
+fn curve_key(points: &[f32], stepped: bool) -> u64 {
+    // Addresses select a slot only. Scripts can edit a curve in place, and
+    // plans may reuse addresses. Compare all bits, including signed zero.
+    let hash = if (32..=CURVE_POINTS).contains(&points.len()) {
+        CURVES.with(|slots| {
+            let index = (points.as_ptr().addr() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 60;
+            let Some(slot) = slots.get(index as usize) else {
+                return curve_hash(points);
+            };
+            let mut slot = slot.borrow_mut();
+            if slot.len == points.len()
+                && points
+                    .iter()
+                    .zip(&slot.points)
+                    .fold(0u32, |diff, (a, b)| diff | (a.to_bits() ^ b.to_bits()))
+                    == 0
+            {
+                return slot.hash;
+            }
+            let hash = curve_hash(points);
+            if let Some(dst) = slot.points.get_mut(..points.len()) {
+                dst.copy_from_slice(points);
+                slot.len = points.len();
+                slot.hash = hash;
+            }
+            hash
+        })
+    } else {
+        curve_hash(points)
+    };
+    // The odd multiplier preserves an XOR of the high bit through every round.
+    hash ^ (u64::from(stepped) << 63)
+}
+
 thread_local! {
+    static CURVES: [std::cell::RefCell<CurveSnapshot>; 16] = const {
+        [const { std::cell::RefCell::new(CurveSnapshot {
+            points: [0.0; CURVE_POINTS], len: 0, hash: 0,
+        }) }; 16]
+    };
     /// [`smoothed_shared`]'s results by their inputs.
     static SMOOTHED: [std::cell::Cell<Shared>; 1024] =
         const { [const { std::cell::Cell::new(None) }; 1024] };
@@ -239,6 +358,7 @@ thread_local! {
 /// runs `eval`, which must be pure in those inputs.
 pub fn smoothed_shared(
     t: &ir::Transfer,
+    prepared: Option<u64>,
     l: &ir::Lfo,
     age: Age,
     tempo: f32,
@@ -256,10 +376,8 @@ pub fn smoothed_shared(
     if l.fade_ms > 0.0 || t.smooth_s <= 0.0 {
         return eval();
     }
-    let mut table = 0xcbf2_9ce4_8422_2325_u64 ^ t.table.len() as u64 ^ u64::from(t.stepped) << 63;
-    for v in &t.table {
-        table = (table ^ u64::from(v.to_bits())).wrapping_mul(0x0100_0000_01b3);
-    }
+    let table = prepared.unwrap_or_else(|| curve_key(&t.table, t.stepped));
+    let tag = tag | (u8::from(l.clock.is_oneshot()) << 3);
     let key = (
         u64::from(clock_time(l, age).to_bits()) << 32 | u64::from(l.phase.to_bits()),
         u64::from(hz(l, tempo).to_bits()) << 32 | u64::from(width),
@@ -268,12 +386,15 @@ pub fn smoothed_shared(
         t.smooth_s.to_bits(),
         extra,
     );
-    let hash = (key.0.wrapping_mul(0x9e37_79b9_7f4a_7c15)
-        ^ key.1.wrapping_mul(0xc2b2_ae3d_27d4_eb4f)
-        ^ key.3.wrapping_mul(0x1656_67b1_9e37_79f9))
-        ^ u64::from(key.4 ^ key.5.rotate_left(13));
+    // Fold both halves before selecting a slot. Rack and voice scales, wave
+    // tags and smoothing times used to collide on every alternating read.
+    let hash = key.0.rotate_left(17).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ key.1.rotate_left(13).wrapping_mul(0xc2b2_ae3d_27d4_eb4f)
+        ^ key.3.wrapping_mul(0x1656_67b1_9e37_79f9)
+        ^ (u64::from(key.4 ^ key.5.rotate_left(13)) | (u64::from(tag) << 32))
+            .wrapping_mul(0xd6e8_feb8_6659_fd93);
     SMOOTHED.with(|cache| {
-        let slot = cache.get((hash >> 40) as usize % cache.len());
+        let slot = cache.get((hash >> 54) as usize);
         if let Some(Some((k, v))) = slot.map(std::cell::Cell::get)
             && k == key
         {
@@ -616,8 +737,13 @@ pub fn sin_turns_f32(p: f32) -> f32 {
 
 /// The oscillator's output at `age`, −1..=1, faded in.
 pub fn lfo(l: &ir::Lfo, age: Age, seed: u32, tempo: f32) -> f32 {
-    let t = clock_time(l, age);
-    let hz = hz(l, tempo);
+    lfo_at(l, clock_time(l, age), age.held, seed, hz(l, tempo))
+}
+
+/// Oscillator with resolved frequency and clock, also used by smoothing windows.
+#[inline]
+#[must_use]
+pub fn lfo_at(l: &ir::Lfo, t: f32, held: f32, seed: u32, hz: f32) -> f32 {
     let cycles = f64::from(l.phase) + f64::from(hz) * f64::from(t);
     // One-shot oscillators clamp at the end of their first cycle instead of wrapping.
     let fraction = if l.clock.is_oneshot() {
@@ -675,7 +801,7 @@ pub fn lfo(l: &ir::Lfo, age: Age, seed: u32, tempo: f32) -> f32 {
         }
     };
     let fade = if l.fade_ms > 0.0 {
-        crate::par_laws::LFO_FADE_IN.eval_unclamped((age.held * 1000.0 / l.fade_ms).min(1.0))
+        crate::par_laws::LFO_FADE_IN.eval_unclamped((held * 1000.0 / l.fade_ms).min(1.0))
     } else {
         1.0
     };
@@ -830,6 +956,8 @@ struct Bucket {
 /// `timed_target_bits`, and CC routing, plus flat L1-dense target buckets.
 #[derive(Clone, Debug)]
 pub struct GroupModIndex {
+    pub blend_keys: BlendKeys,
+    shaper_keys: Box<[u64]>,
     mods_ptr: usize,
     mods_len: usize,
     shapers_ptr: usize,
@@ -857,6 +985,9 @@ pub struct GroupModIndex {
     pub cc_follows: u128,
     pub cc_pitch_follows: u128,
     has_lfo_param: bool,
+    // Hz, division and phase are folded by warp/onset, never at read time.
+    lfo_reads: [u64; 4],
+    pulse_reads: [u64; 4],
     has_intensity: bool,
 }
 
@@ -1006,6 +1137,8 @@ impl GroupModIndex {
         let mut lfo_param: [Vec<u16>; INDEXED_MODS] = std::array::from_fn(|_| Vec::new());
         let mut lfo_param_overflow = Vec::new();
         let mut route_lfo_deps = Vec::with_capacity(g.mods.len());
+        let mut lfo_reads = [0u64; 4];
+        let mut pulse_reads = [0u64; 4];
         let mut timed_routes = Vec::new();
         let mut cc_follows = 0u128;
         let mut cc_pitch_follows = 0u128;
@@ -1013,6 +1146,20 @@ impl GroupModIndex {
         for (i, m) in g.mods.iter().enumerate() {
             let r = m.route;
             route_lfo_deps.push(source_lfo_deps(g, r.source));
+            if let ir::ParamAddr::LfoParam { lfo, param } = r.target {
+                let word = usize::from(lfo / 64);
+                let bit = 1u64 << (lfo % 64);
+                if matches!(param, ir::LfoParam::Rate | ir::LfoParam::PulseWidth)
+                    && let Some(mask) = lfo_reads.get_mut(word)
+                {
+                    *mask |= bit;
+                }
+                if param == ir::LfoParam::PulseWidth
+                    && let Some(mask) = pulse_reads.get_mut(word)
+                {
+                    *mask |= bit;
+                }
+            }
             let Ok(idx) = u16::try_from(i) else {
                 continue;
             };
@@ -1145,6 +1292,18 @@ impl GroupModIndex {
             shapers_ptr: g.shapers.as_ptr() as usize,
             shapers_len: g.shapers.len(),
             blends_ptr: g.blends.as_ptr() as usize,
+            blend_keys: BlendKeys::new(&g.blends),
+            shaper_keys: g
+                .shapers
+                .iter()
+                .map(|t| {
+                    if !t.stepped && t.smooth_s > 0.0 {
+                        curve_hash(&t.table)
+                    } else {
+                        0
+                    }
+                })
+                .collect(),
             blends_len: g.blends.len(),
             pool: pool.into_boxed_slice(),
             vol,
@@ -1167,6 +1326,8 @@ impl GroupModIndex {
             cc_follows,
             cc_pitch_follows,
             has_lfo_param,
+            lfo_reads,
+            pulse_reads,
             has_intensity,
         }
     }
@@ -1191,6 +1352,16 @@ impl GroupModIndex {
     }
 
     #[inline(always)]
+    #[must_use]
+    pub fn shaper_key(&self, n: u8) -> Option<u64> {
+        // Group::step_mod_indices permits in-place writes only to stepped tables.
+        self.shaper_keys
+            .get(usize::from(n))
+            .copied()
+            .filter(|&k| k != 0)
+    }
+
+    #[inline]
     #[must_use]
     pub fn vol_mods(&self) -> &[u16] {
         self.slice(self.vol)
@@ -1280,6 +1451,22 @@ impl GroupModIndex {
     }
 
     #[inline(always)]
+    #[must_use]
+    pub fn lfo_needs_read_routes(&self, n: u8) -> bool {
+        self.lfo_reads
+            .get(usize::from(n / 64))
+            .is_some_and(|m| m & (1 << (n % 64)) != 0)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn has_pulse_route(&self, n: u8) -> bool {
+        self.pulse_reads
+            .get(usize::from(n / 64))
+            .is_some_and(|m| m & (1 << (n % 64)) != 0)
+    }
+
+    #[inline]
     #[must_use]
     pub const fn has_intensity(&self) -> bool {
         self.has_intensity
@@ -1915,6 +2102,182 @@ impl Memo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn smooth_curve(len: usize, stepped: bool) -> ir::Transfer {
+        ir::Transfer {
+            source: ir::Source::Lfo(0),
+            table: (0..len).map(|i| i as f32 / len as f32).collect(),
+            smooth_s: 0.012,
+            stepped,
+        }
+    }
+
+    #[test]
+    fn prepared_keys_follow_blend_order_and_exclude_editable_shapers() {
+        let mut group = Group::standard();
+        group.shapers = vec![smooth_curve(257, false), smooth_curve(33, true)];
+        group.blends = vec![
+            ir::Blend {
+                base: 0.125,
+                terms: vec![],
+            },
+            ir::Blend {
+                base: 0.25,
+                terms: vec![
+                    ir::Term {
+                        input: ir::Transfer::default(),
+                        amount: 1.0,
+                        factors: vec![],
+                    },
+                    ir::Term {
+                        input: smooth_curve(1025, true),
+                        amount: 0.25,
+                        factors: vec![
+                            ir::Factor {
+                                input: smooth_curve(257, false),
+                                depth: -0.5,
+                            },
+                            ir::Factor {
+                                input: smooth_curve(33, true),
+                                depth: 1.0,
+                            },
+                        ],
+                    },
+                ],
+            },
+        ];
+        let idx = GroupModIndex::of(&group);
+        assert_eq!(
+            idx.shaper_key(0),
+            Some(curve_key(&group.shapers[0].table, false))
+        );
+        group.shapers[1].table[4] = 0.75;
+        assert_eq!(idx.shaper_key(1), None);
+        let mut count = 0;
+        let result = BlendKeys::evaluate(Some(&idx.blend_keys), &group.blends, 1, |t, key| {
+            if t.smooth_s > 0.0 {
+                assert_eq!(key, Some(curve_key(&t.table, t.stepped)));
+                count += 1;
+            }
+            Some(0.5)
+        });
+        assert_eq!(count, 3);
+        assert_eq!(result, Some(0.796875));
+    }
+
+    #[test]
+    #[ignore = "release timing fixture for prepared and live modulation"]
+    fn layered_curve_cost() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        let l = ir::Lfo {
+            wave: ir::Wave::Saw,
+            phase: 0.03,
+            fade_ms: 0.0,
+            rate: ir::Rate::Hz(3.5),
+            clock: ir::Clock::Voice,
+        };
+        for len in [257, 1025, 4097, 16385] {
+            let mut group = Group::standard();
+            group.shapers = vec![smooth_curve(len, false); 64];
+            let idx = GroupModIndex::of(&group);
+            for prepared in [false, true] {
+                let mut sum = 0.0;
+                let start = Instant::now();
+                for span in 0..512 {
+                    let age = Age {
+                        held: span as f32 / 750.0,
+                        ..Age::START
+                    };
+                    for (n, t) in group.shapers.iter().enumerate() {
+                        let key = if prepared {
+                            black_box(&idx).shaper_key(n as u8)
+                        } else {
+                            None
+                        };
+                        let v = smoothed_shared(
+                            black_box(t),
+                            key,
+                            &l,
+                            age,
+                            120.0,
+                            1f32.to_bits(),
+                            || {
+                                t.smoothed(|back| {
+                                    let past = Age {
+                                        held: age.held - back,
+                                        ..age
+                                    };
+                                    Some(t.apply((lfo(&l, past, 0, 120.0) + 1.0) * 0.5))
+                                })
+                            },
+                        );
+                        sum += v.unwrap();
+                    }
+                }
+                eprintln!(
+                    "points={len} prepared={prepared} ns/read={:.2} sum={sum}",
+                    start.elapsed().as_secs_f64() * 1e9 / 32768.0
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn curve_keys_follow_in_place_edits_and_length_changes() {
+        let mut points = vec![0.0; CURVE_POINTS + 1];
+        for len in [CURVE_POINTS + 1, CURVE_POINTS, 257, 32, 31, 1] {
+            points.truncate(len);
+            for value in [0.0, -0.0, f32::NAN, 0.375, 0.375] {
+                points[len - 1] = value;
+                for stepped in [false, true] {
+                    let mut expected =
+                        0xcbf2_9ce4_8422_2325_u64 ^ len as u64 ^ u64::from(stepped) << 63;
+                    for v in &points {
+                        expected =
+                            (expected ^ u64::from(v.to_bits())).wrapping_mul(0x0100_0000_01b3);
+                    }
+                    assert_eq!(curve_key(&points, stepped), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn smoothed_clocks_distinguish_wrapping_from_one_shot() {
+        let t = ir::Transfer {
+            smooth_s: 0.01,
+            ..Default::default()
+        };
+        let age = Age {
+            held: 1.25,
+            ..Age::START
+        };
+        for clock in [ir::Clock::Voice, ir::Clock::VoiceOneShot] {
+            let l = ir::Lfo {
+                wave: ir::Wave::Saw,
+                phase: 0.0,
+                fade_ms: 0.0,
+                rate: ir::Rate::Hz(1.0),
+                clock,
+            };
+            let eval = || {
+                t.smoothed(|back| {
+                    Some(lfo(
+                        &l,
+                        Age {
+                            held: age.held - back,
+                            ..age
+                        },
+                        0,
+                        120.0,
+                    ))
+                })
+            };
+            assert_eq!(smoothed_shared(&t, None, &l, age, 120.0, 0, eval), eval());
+        }
+    }
+
     #[test]
     fn a_curved_segment_bows_but_keeps_its_ends() {
         assert!((segment(0.0, 1.0, 0.0, 3.0)).abs() < 1e-6);

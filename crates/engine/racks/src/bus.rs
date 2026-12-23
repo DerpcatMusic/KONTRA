@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use kontra_behaviour::pool as rt_pool;
 use kontra_effects::matrix::balance;
-use kontra_effects::processors::Responses;
+use kontra_effects::processors::{OversamplingDelays, Responses};
 use kontra_effects::summed::{sounds, summed};
 use kontra_effects::{MAX_SPAN, Response};
 use kontra_ir as ir;
@@ -186,6 +186,7 @@ pub struct BusState {
     compensate: StereoDelay,
     /// Latency target every parallel bus is aligned to.
     latency_target: usize,
+    delays: Option<OversamplingDelays>,
 }
 
 /// A stereo bus delay built on the shared `DelayLine` primitive, with a
@@ -237,22 +238,22 @@ impl StereoDelay {
 }
 
 /// Whole-frame processing latency of a bus's active insert rack.
-fn rack_latency(inserts: &[Option<ir::Effect>], rate: u32) -> usize {
+fn rack_latency(inserts: &[Option<ir::Effect>], delays: OversamplingDelays) -> usize {
     inserts
         .iter()
         .flatten()
         .filter(|e| !e.bypass && e.output != 0.0)
-        .map(|e| kontra_effects::processors::latency(&e.kind, rate) as usize)
+        .map(|e| delays.latency(&e.kind) as usize)
         .sum()
 }
 
 /// Largest latency the rack can have while live bypasses or parameter edits
 /// toggle its slots on and off.
-fn rack_max_latency(inserts: &[Option<ir::Effect>], rate: u32) -> usize {
+fn rack_max_latency(inserts: &[Option<ir::Effect>], delays: OversamplingDelays) -> usize {
     inserts
         .iter()
         .flatten()
-        .map(|e| kontra_effects::processors::latency(&e.kind, rate) as usize)
+        .map(|e| delays.latency(&e.kind) as usize)
         .sum()
 }
 
@@ -327,37 +328,38 @@ impl BusState {
     /// ([`plan::Plan::silenced_buses`]).
     #[must_use]
     pub fn all(plan: &plan::Plan, rate: u32) -> Vec<Self> {
-        let latencies: Vec<usize> = plan
-            .buses
-            .iter()
-            .map(|b| rack_latency(&b.inserts, rate))
-            .collect();
+        let delays = OversamplingDelays::measure(rate);
         let max = plan
             .buses
             .iter()
-            .map(|b| rack_max_latency(&b.inserts, rate))
+            .map(|b| rack_max_latency(&b.inserts, delays))
             .max()
-            .unwrap_or(0)
-            .max(latencies.iter().copied().max().unwrap_or(0));
+            .unwrap_or(0);
         plan.buses
             .iter()
             .zip(plan.silenced_buses())
-            .zip(latencies)
-            .map(|((b, muted), latency)| Self {
+            .map(|(b, muted)| Self {
                 muted,
-                ..Self::new_with_delay(b, rate, max - latency, max)
+                ..Self::new_with_delay(b, rate, (max > 0).then_some(delays), max)
             })
             .collect()
     }
 
     #[must_use]
     pub fn new(b: &plan::Bus, rate: u32) -> Self {
-        Self::new_with_delay(b, rate, 0, 0)
+        Self::new_with_delay(b, rate, None, 0)
     }
 
-    fn new_with_delay(b: &plan::Bus, rate: u32, delay: usize, target: usize) -> Self {
+    fn new_with_delay(
+        b: &plan::Bus,
+        rate: u32,
+        delays: Option<OversamplingDelays>,
+        target: usize,
+    ) -> Self {
         let mut compensate = StereoDelay::new(target);
-        compensate.set_delay(delay);
+        if let Some(d) = delays {
+            compensate.set_delay(target.saturating_sub(rack_latency(&b.inserts, d)));
+        }
         Self {
             gain: b.gain,
             muted: false,
@@ -388,6 +390,7 @@ impl BusState {
             settle: (SETTLE_S * rate as f32) as u32,
             compensate,
             latency_target: target,
+            delays,
         }
     }
 
@@ -490,17 +493,10 @@ pub fn run(
         if !has_pre_fx {
             bus.rack.follow(live);
         }
-        if bus.latency_target > 0 {
+        if let Some(delays) = bus.delays {
             // Live bypass / output edits change the active rack delay; keep
             // the bus aligned to the same global target without reallocating.
-            let active = bus
-                .rack
-                .slots
-                .iter()
-                .flatten()
-                .filter(|e| !e.bypass && e.output != 0.0)
-                .map(|e| kontra_effects::processors::latency(&e.kind, rate) as usize)
-                .sum::<usize>();
+            let active = rack_latency(&bus.rack.slots, delays);
             bus.compensate
                 .set_delay(bus.latency_target.saturating_sub(active));
         }
@@ -1100,14 +1096,32 @@ mod tests {
         plan.buses.push(second);
         plan.buses[0].inserts = Vec::new();
         plan.buses[1].inserts = vec![Some(shaper)];
-        let latency = rack_latency(&plan.buses[1].inserts, rate);
+        let delays = OversamplingDelays::measure(rate);
+        let latency = rack_latency(&plan.buses[1].inserts, delays);
         assert!(latency >= 2, "the oversampler has its group delay");
-        let buses = BusState::all(&plan, rate);
+        let mut buses = BusState::all(&plan, rate);
         assert_eq!(buses[0].compensate.delay, latency);
         assert_eq!(buses[1].compensate.delay, 0);
         // The bypassed/active slots can toggle; all buses keep capacity for the target.
         assert_eq!(buses[0].latency_target, latency);
         assert_eq!(buses[1].latency_target, latency);
+        let behaviour = kontra_behaviour::Behaviour::new(&plan);
+        let live = Live {
+            behaviour: &behaviour,
+            scripts: &[],
+            now: kontra_time::SampleTime(0),
+            seconds: 0.0,
+            tempo: 120.0,
+        };
+        for (bypass, output, expected) in
+            [(true, 1.0, latency), (false, 0.0, latency), (false, 1.0, 0)]
+        {
+            let slot = buses[1].rack.slots[0].as_mut().unwrap();
+            slot.bypass = bypass;
+            slot.output = output;
+            run(&mut buses, 1, &live, &mut [], rate, 16);
+            assert_eq!(buses[1].compensate.delay, expected);
+        }
 
         // A short disabled Strip (MIX 0: its Out section is zero) does not
         // add wet latency to the dry buses it sits on.
@@ -1156,6 +1170,6 @@ mod tests {
             output: 1.0,
             dry: 1.0,
         };
-        assert_eq!(rack_latency(&[Some(strip)], rate), 0);
+        assert_eq!(rack_latency(&[Some(strip)], delays), 0);
     }
 }

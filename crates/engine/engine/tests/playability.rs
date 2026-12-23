@@ -167,6 +167,107 @@ fn play(
     out
 }
 
+// An unrelated group cap forces the exhaustive path before each layer
+// without changing the selected voices or their policy.
+fn layered(
+    store: &Store,
+    base: &Zone,
+    layers: usize,
+    limit: usize,
+    steal: kontra_ir::Steal,
+    release: bool,
+    exhaustive: bool,
+) -> Engine {
+    let zones = (0..layers)
+        .map(|i| {
+            let mut z = base.clone();
+            z.keys = 0..=127;
+            z.gain = 0.1 * (1 + i % 5) as f32;
+            z
+        })
+        .collect();
+    let mut plan = Plan::new(zones, limit);
+    plan.steal.steal = steal;
+    plan.steal.release = release;
+    plan.steal.prefer_released = true;
+    plan.steal_whole_groups = false;
+    for group in &mut plan.groups {
+        group.envelope.release = 2_000;
+    }
+    if exhaustive {
+        plan.polyphony.push((u32::MAX, 1));
+    }
+    Engine::new(Arc::new(plan), store.client(), RATE)
+}
+
+#[test]
+fn layered_steals_match_exhaustive_search_including_fade_cuts() {
+    use kontra_ir::Steal::*;
+    let gate = Arc::new(AtomicBool::new(true));
+    let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+    let _opens = Opens(Arc::clone(&gate));
+    let base = zone(&mut store, &gate, 60, 0.0, false).unwrap();
+    for policy in [Oldest, Newest, Highest, Lowest, Quietest] {
+        for release in [false, true] {
+            let make = |slow| layered(&store, &base, 7, 11, policy, release, slow);
+            let (mut fast, mut slow) = (make(false), make(true));
+            for (block, key) in [60, 40, 61, 60, 90, 50, 41, 72].into_iter().enumerate() {
+                let at = block as u64 * 8;
+                let events = [off(at, 60), on(at, key)];
+                let render = |e: &mut Engine| {
+                    let mut out = [[0.0; 2]; 8];
+                    e.process(&mut out, &events);
+                    let voices = e
+                        .inspect_voices()
+                        .map(|v| (v.zone, v.id, v.position, v.fading, v.released))
+                        .collect::<Vec<_>>();
+                    (out, voices, e.stats().voices_stolen, e.stats().voices_cut)
+                };
+                assert_eq!(
+                    render(&mut fast),
+                    render(&mut slow),
+                    "{policy:?} {release} {block}"
+                );
+            }
+            assert!(fast.stats().voices_cut > 0);
+        }
+    }
+}
+
+#[test]
+#[ignore = "release slot allocation benchmark"]
+fn layered_slot_cost() {
+    let gate = Arc::new(AtomicBool::new(true));
+    let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+    let _opens = Opens(Arc::clone(&gate));
+    let base = zone(&mut store, &gate, 60, 0.0, false).unwrap();
+    for slow in [true, false, false, true] {
+        let mut engine = layered(
+            &store,
+            &base,
+            256,
+            512,
+            kontra_ir::Steal::Quietest,
+            false,
+            slow,
+        );
+        engine.dispatch_ns = Some([0; 5]);
+        let mut costs = Vec::new();
+        for block in 0..36 {
+            engine.process(&mut [[0.0; 2]; 8], &[on(block * 8, 60)]);
+            if block >= 4 {
+                costs.push(engine.dispatch_ns.unwrap()[3]);
+            }
+        }
+        costs.sort_unstable();
+        assert!(engine.stats().voices_cut > 0);
+        eprintln!(
+            "exhaustive={slow} median slot ns per 256 layers {}",
+            costs.get(16).unwrap()
+        );
+    }
+}
+
 /// Zone `n`'s key: 60 warm and cold, 48 cold keys around it, then 90
 /// for the repeats.
 fn key(n: usize) -> u8 {

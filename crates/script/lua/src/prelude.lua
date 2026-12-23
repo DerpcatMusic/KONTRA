@@ -2778,6 +2778,9 @@ function findLayer(name)
 end
 
 -- Engine groups a `layer` (index, string name, or layer userdata) plays.
+-- Snapshot every time so layer edits take effect on the next call. A nested
+-- read from a custom __index cannot clobber the outer snapshot.
+local group_scratch = {}
 local function layer_groups(layer)
 	local l
 	if type(layer) == "userdata" then
@@ -2788,13 +2791,45 @@ local function layer_groups(layer)
 	elseif type(layer) == "number" then
 		l = Program.layers[math.floor(layer)]
 	end
-	local groups = {}
-	for _, kg in ipairs(l and l.keygroups or {}) do
-		if kg.group then
-			table.insert(groups, kg.group)
+	local groups = group_scratch or {}
+	group_scratch = nil
+	for _, kg in ipairs(l and l.keygroups or EMPTY) do
+		local meta = getmetatable(kg)
+		local group
+		if meta and meta.__index == element_index and type(meta.__newindex) == "table" then
+			group = meta.__newindex.group
+			if group == nil then group = kg.group end
+		else
+			group = kg.group
+		end
+		if group then
+			groups[#groups + 1] = group
 		end
 	end
 	return groups
+end
+
+local function set_layer_groups(id, layer, allow)
+	local groups = layer_groups(layer)
+	local batch = __host and __group_run and type(id) == "number"
+		and id >= -2147483648 and id <= 2147483647 and id % 1 == 0
+	local i = 1
+	while i <= #groups do
+		local first, count = groups[i], 1
+		if batch and type(first) == "number" and first >= 0 and first <= 2147483647 and first % 1 == 0 then
+			while count < 128 and groups[i + count] == first + count do
+				count = count + 1
+			end
+		end
+		if count > 1 then
+			__group_run(id, allow == 1, first, count)
+		else
+			host_call("SetEventParArr", id, ALLOW_GROUP, allow, first)
+		end
+		i = i + count
+	end
+	table.clear(groups)
+	group_scratch = groups
 end
 
 -- Moves script modulation `id` to `value` over `ramp` ms, for one voice or all.
@@ -3012,9 +3047,7 @@ function removeLayerFromActiveIds(voiceId, layer)
 	if layer ~= nil then
 		local vid = tonumber(voiceId)
 		if vid and vid > 0 then
-			for _, g in ipairs(layer_groups(layer)) do
-				host_call("SetEventParArr", vid, ALLOW_GROUP, 0, g)
-			end
+			set_layer_groups(vid, layer, 0)
 			local li = resolve_layer_index(layer)
 			if li ~= nil and voice_layer[vid] == li then
 				voice_layer[vid] = nil
@@ -3105,15 +3138,11 @@ function playNote(note, velocity, duration, layer, channel, input, vol, pan, tun
 		local li = resolve_layer_index(layer)
 		host_call("SetEventParArr", id, ALLOW_GROUP, 0, ALL_GROUPS)
 		if not (li ~= nil and inactive_layers[li]) then
-			for _, g in ipairs(layer_groups(layer)) do
-				host_call("SetEventParArr", id, ALLOW_GROUP, 1, g)
-			end
+			set_layer_groups(id, layer, 1)
 		end
 	elseif has_inactive_layers then
 		for li in pairs(inactive_layers) do
-			for _, g in ipairs(layer_groups(li)) do
-				host_call("SetEventParArr", id, ALLOW_GROUP, 0, g)
-			end
+			set_layer_groups(id, li, 0)
 		end
 	end
 	if vol and vol ~= 1 then

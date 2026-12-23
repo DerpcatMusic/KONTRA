@@ -884,6 +884,30 @@ pub(crate) struct EngineHost<'a, 'b, 'c> {
 }
 
 impl HostApi for EngineHost<'_, '_, '_> {
+    #[cfg(not(feature = "trace"))]
+    fn group_run(&mut self, id: i32, first: u32, count: u8, allow: bool) -> bool {
+        if id <= 0 || id & event::BY_MARKS != 0 {
+            return false;
+        }
+        let Some(note) = NoteRef::from_event_id(id) else {
+            return false;
+        };
+        if self.engine.notes.get(note).is_none() {
+            return false;
+        }
+        if let Some(n) = self
+            .engine
+            .called
+            .get_mut(usize::from(Action::SetEventParArr.id()))
+        {
+            *n += u32::from(count);
+        }
+        self.engine
+            .masks
+            .set_run(note.slot(), first as usize, usize::from(count), allow);
+        true
+    }
+
     fn groups(&self) -> i64 {
         self.engine.groups_fast()
     }

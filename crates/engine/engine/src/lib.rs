@@ -270,6 +270,8 @@ pub struct Engine {
     notes: Ledger,
     behaviour: Behaviour,
     voices: Vec<Slot>,
+    slot_queues: admit::Queues,
+    group_slots: refresh::GroupSlots,
     /// One past the last slot that may be playing: slots start lowest free
     /// first, so the per-span loops stop here (`render_span` lowers it).
     live_end: usize,
@@ -284,6 +286,7 @@ pub struct Engine {
     sostenuto: [bool; kontra_behaviour::CHANNELS],
     /// Scratch for ledger queries, capacity = note table size.
     hits: Vec<NoteRef>,
+    admission: Box<[admit::Mark]>,
     ended: Vec<HostNote>,
     stats: Stats,
     /// Each script slot's state; taken out while its callback runs.
@@ -397,8 +400,9 @@ pub struct Engine {
     knobs: racks::Rack,
     /// The loaded and last [scale, add] sums for each routed knob.
     knob_reads: Box<[[[f32; 2]; 2]]>,
-    /// Pre-allocated scratch for `follow_knobs` (zero audio-thread allocations).
-    knob_read_scratch: Box<[f32]>,
+    /// Dense destination for each route, with targets in first occurrence order.
+    knob_targets: Box<[usize]>,
+    knob_sums: Box<[(u8, i32, [f32; 2])]>,
     knob_moved_scratch: Vec<(u8, i32, f64, f64)>,
     /// One single-slot rack per send slot, its input, then the main rack.
     sends: Box<[racks::Rack]>,
@@ -499,6 +503,8 @@ pub struct Engine {
     /// `[0]` Script/Events, `[1]` Mod/Control, `[2]` Voice Render,
     /// `[3]` Voice Filters, `[4]` Groups/Chains, `[5]` Bus/Master FX.
     pub stage_ns: [u64; 6],
+    /// Opt-in inclusive timers for VM, zone starts, limits, slot search and rack setup.
+    pub dispatch_ns: Option<[u64; 5]>,
     /// Global key root (`0..12`, `set_global_key`) and scale index (`set_global_scale`).
     global_key: u8,
     global_scale: i32,
@@ -744,6 +750,9 @@ impl Engine {
         rate: u32,
         _trace_capacity: Option<usize>,
     ) -> Self {
+        // Standalone callers use the global fallback. First access reads
+        // the environment and may start threads, so do it before playback.
+        let _ = racks::pool::RtPool::global();
         let out = plan.output;
         let mut shared: Box<[Group]> = plan.groups.clone().into();
         // Pre-reserve envelope breakpoints (max 31 stages) and stepped tables
@@ -774,9 +783,22 @@ impl Engine {
             .collect();
         let main = racks::Rack::new(&plan.main, rate, &[]);
         let knobs = racks::Rack::reader(&plan.knob_blends, &plan.knob_lfos, rate);
-        let knob_reads = vec![[[0.0; 2]; 2]; plan.knob_mods.len()].into();
-        let knob_read_scratch = vec![0.0; plan.knob_mods.len()].into();
-        let knob_moved_scratch = Vec::with_capacity(plan.knob_mods.len());
+        let mut indices = std::collections::HashMap::new();
+        let mut sums = Vec::new();
+        let knob_targets = plan
+            .knob_mods
+            .iter()
+            .map(|k| {
+                *indices.entry((k.slot, k.id)).or_insert_with(|| {
+                    let i = sums.len();
+                    sums.push((k.slot, k.id, [0.0; 2]));
+                    i
+                })
+            })
+            .collect();
+        let knob_reads = vec![[[0.0; 2]; 2]; sums.len()].into();
+        let knob_moved_scratch = Vec::with_capacity(sums.len());
+        let knob_sums = sums.into_boxed_slice();
         // A voice that ends early (stolen, choked or faded by a script)
         // fades for FADE_SECONDS in a spare slot. A chord on a full pool
         // steals one voice per note at once, up to the whole limit, so with
@@ -951,6 +973,7 @@ impl Engine {
             ramping_until: 0,
             queue: EventQueue::new(plan.queue),
             hits: Vec::with_capacity(notes.capacity()),
+            admission: vec![admit::Mark::default(); capacity].into_boxed_slice(),
             ended: Vec::with_capacity(notes.capacity()),
             behaviour: Behaviour::new(&plan),
             notes,
@@ -1068,13 +1091,16 @@ impl Engine {
             main,
             knobs,
             knob_reads,
-            knob_read_scratch,
+            knob_targets,
+            knob_sums,
             knob_moved_scratch,
             chains: Vec::new(),
             group_chain: Box::new([]),
             group_private: Box::new([]),
             group_moved: Box::new([]),
             live_end: 0,
+            slot_queues: admit::Queues::new(pool),
+            group_slots: refresh::GroupSlots::new(groups, pool),
             groups_moved: false,
             voice_units: Box::new([]),
             group_split: Box::new([]),
@@ -1090,6 +1116,7 @@ impl Engine {
             graph_redirected: false,
             stage_timing: false,
             stage_ns: [0; 6],
+            dispatch_ns: None,
             global_key: 0,
             global_scale: 0,
             async_subs: Vec::with_capacity(16),
@@ -1288,6 +1315,9 @@ impl Engine {
         mut bridge: Option<&mut (dyn MultiBridge + 'b)>,
     ) {
         let timing = self.stage_timing;
+        if let Some(times) = &mut self.dispatch_ns {
+            times.fill(0);
+        }
         if timing {
             self.stage_ns = [0; 6];
         }

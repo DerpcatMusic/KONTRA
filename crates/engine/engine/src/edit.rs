@@ -46,6 +46,7 @@ impl Engine {
             return false;
         };
         std::mem::swap(&mut self.plan, plan);
+        self.group_slots.invalidate();
         std::mem::swap(dst, vm);
         if let Some(frames) = self.co_frames.get_mut(idx) {
             frames.fill(None);

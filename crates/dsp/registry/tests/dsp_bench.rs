@@ -300,24 +300,40 @@ fn dsp_kernel_suite() {
     });
 
     // Dynamics
-    let mut comp = Compressor::new(
-        CompressorSettings {
-            threshold_db: -18.0,
-            ratio: 4.0,
-            knee_db: 6.0,
-            attack_ms: 5.0,
-            release_ms: 60.0,
-            makeup_db: 3.0,
-            link: true,
-            mix: 1.0,
-            detector: Detector::Input,
-            sidechain_hz: None,
-        },
-        RATE,
-    );
-    bench_kernel("dynamics::Compressor (FF linked)", 2000, |io| {
-        comp.process(io);
-    });
+    for (name, detector, link) in [
+        ("FF linked", Detector::Input, true),
+        ("FF independent", Detector::Input, false),
+        ("feedback", Detector::Output, true),
+        ("trigger", Detector::Trigger, true),
+        ("enhanced", Detector::Enhanced, true),
+        (
+            "bus manual",
+            Detector::Bus {
+                auto_release: false,
+            },
+            true,
+        ),
+        ("bus auto", Detector::Bus { auto_release: true }, true),
+    ] {
+        let mut comp = Compressor::new(
+            CompressorSettings {
+                threshold_db: -18.0,
+                ratio: 4.0,
+                knee_db: 6.0,
+                attack_ms: 5.0,
+                release_ms: 60.0,
+                makeup_db: 3.0,
+                link,
+                mix: 1.0,
+                detector,
+                sidechain_hz: None,
+            },
+            RATE,
+        );
+        bench_kernel(&format!("dynamics::Compressor ({name})"), 2000, |io| {
+            comp.process(io);
+        });
+    }
 
     let mut limiter = Limiter::new(
         LimiterSettings {

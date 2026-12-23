@@ -60,7 +60,13 @@ impl Engine {
             return;
         }
         let now_secs = self.now.0 as f32 / self.rate as f32;
+        let timing = self.dispatch_ns.is_some();
+        let zone_start = timing.then(std::time::Instant::now);
         let now_us = self.now.0 * 1_000_000 / u64::from(self.rate.max(1));
+        let mut batch = admit::Batch::default();
+        // Start criteria cannot change during a zone walk. Computing this
+        // for every candidate multiplied the group scan by the layer count.
+        let mut rr_length = None;
         for at in 0..count {
             let index = match listed.and_then(|l| l.get(at)) {
                 Some(&zone) => zone as usize,
@@ -103,7 +109,7 @@ impl Engine {
             } else if let Some((criteria, true)) =
                 self.extras.group_start_criteria.get(zone.group as usize)
             {
-                let rr_length = self.extras.max_rr_length();
+                let rr_length = *rr_length.get_or_insert_with(|| self.extras.max_rr_length());
                 kontra_behaviour::start_criteria::eval_group_criteria(
                     &mut self.behaviour,
                     criteria,
@@ -128,10 +134,18 @@ impl Engine {
                 continue;
             }
             // Before the limits steal the note it may slide from.
+            let limits = timing.then(std::time::Instant::now);
+            // Mono retargeting, chokes and group caps can alter other slots.
+            if vg.is_some() || !plan.polyphony.is_empty() {
+                batch = admit::Batch::default();
+            }
             let slide = self.slide_for(zone.group, note, n.key);
             if let Some(vg) = vg
                 && self.mono_line(vg, note, slide)
             {
+                if let Some(times) = &mut self.dispatch_ns {
+                    filters::add_ns(&mut times[2], limits);
+                }
                 continue;
             }
             if let Some(vg) = vg {
@@ -140,6 +154,9 @@ impl Engine {
             self.limit_group(zone.group);
             if let Some(vg) = vg {
                 self.limit_voice_group(vg, note);
+            }
+            if let Some(times) = &mut self.dispatch_ns {
+                filters::add_ns(&mut times[2], limits);
             }
             let factor = if zone.trigger == Trigger::Release {
                 crate::ir::common::DB_GAIN.eval_unclamped(-zone.release_decay_db * held_seconds)
@@ -257,10 +274,12 @@ impl Engine {
                 speed,
             };
             let now = self.now;
-            let Some(i) = self
-                .free_slot()
-                .inspect(|&i| self.live_end = self.live_end.max(i + 1))
-            else {
+            let slot_start = timing.then(std::time::Instant::now);
+            let slot_index = self.free_slot(&mut batch);
+            if let Some(times) = &mut self.dispatch_ns {
+                filters::add_ns(&mut times[3], slot_start);
+            }
+            let Some(i) = slot_index.inspect(|&i| self.live_end = self.live_end.max(i + 1)) else {
                 std::hint::cold_path();
                 #[cfg(feature = "trace")]
                 if let Some(trace) = &self.trace {
@@ -314,9 +333,15 @@ impl Engine {
                 }
             }
             self.behaviour.started(zone.group, now_us);
+            let legato = self.groups.get(zone.group as usize).is_some_and(|g| {
+                g.held.iter().any(|&(slot, key, value)| {
+                    slot == -1 && key == kontra_behaviour::source_mode::KEY_TM_LEGATO && value != 0
+                })
+            });
             let prev_ph = self
                 .voices
                 .iter()
+                .take(if legato { self.live_end } else { 0 })
                 .find(|s| {
                     s.voice.is_active()
                         && self
@@ -400,6 +425,7 @@ impl Engine {
             }
             slot.note = Some(note);
             slot.zone = index;
+            self.group_slots.invalidate();
             slot.started = now;
             slot.factor = factor;
             slot.bend = bend.lagging.map(|(st, _)| [st; 2]);
@@ -418,17 +444,25 @@ impl Engine {
             if let Some(trace) = &self.trace {
                 trace.routes.begin_onset(index);
             }
+            let rack = timing.then(std::time::Instant::now);
             self.start_rack(i, zone, &n, onset);
+            if let Some(times) = &mut self.dispatch_ns {
+                filters::add_ns(&mut times[4], rack);
+            }
             if let Some(slot) = self.voices.get_mut(i) {
                 std::mem::swap(&mut slot.lfo_phase, &mut lfo_phase);
                 std::mem::swap(&mut slot.stretch, &mut stretch);
             }
             self.lfo_phase_scratch = lfo_phase;
             self.stretch_scratch = stretch;
+            self.record_start(&mut batch, i);
             #[cfg(feature = "trace")]
             if let Some(trace) = &self.trace {
                 trace.routes.finish_onset(Some(i));
             }
+        }
+        if let Some(times) = &mut self.dispatch_ns {
+            filters::add_ns(&mut times[1], zone_start);
         }
     }
 }

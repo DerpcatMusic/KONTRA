@@ -1347,14 +1347,16 @@ fn dsp_primitives_are_not_duplicated_and_no_dead_oracle_cores() {
     // in `crates/dsp` (41,874), SIMD wavetable/window dispatch in `crates/engine/voice` (6,105),
     // and lock-free `RtPool` + parallel voice/bus dispatch + compiled mod index in `crates/engine/engine` (18,680).
     // Wave 2–3 Kontakt Parity & Real DSP:
-    // - `crates/dsp` (42,866): Wave 3/5 FIR Cabinet, SpectralMorph, Raum/Replika/Dirt/WowFlutter/Delight,
-    //   zero-DC-step Kolor/Dirt saturation, monotonic CaptureRing silence advance, and finite_clamp hardening.
-    const DSP_CAP: usize = 43_000;
-    const VOICE_CAP: usize = 9_300;
-    // Reconciled after GGD/OKW fixes: +42 for UI XY mouse event phase propagation
-    // and mode-1 array file names, plus script group-mask fast path, group-output
-    // chain retargeting and MIDI import validation.
-    const ENGINE_CAP: usize = 19_400;
+    // - `crates/dsp` (43,041): Wave 3/5 FIR Cabinet, SpectralMorph, Raum/Replika/Dirt/WowFlutter/Delight,
+    //   zero-DC-step Kolor/Dirt saturation, monotonic CaptureRing silence advance, finite_clamp hardening,
+    //   plus zero-resonance Huovilainen ladder fast-path and shared linked-compressor recurrence.
+    const DSP_CAP: usize = 43_060;
+    // - `crates/engine/voice` (9,368): bounded continuous linear/cubic spans and cached extreme-pitch sinc coefficients.
+    const VOICE_CAP: usize = 9_380;
+    // Reconciled after DSP callback hotspot optimizations (19,731): preallocated heapified steal queues
+    // and generation-checked overflow marks in admit.rs, group-indexed script refresh, compiled knob
+    // destination routes, and immutable blend curve / stationary LFO modulation caching.
+    const ENGINE_CAP: usize = 19_750;
     assert!(
         dsp_prod <= DSP_CAP,
         "crates/dsp production lines regressed: {dsp_prod} > {DSP_CAP}"

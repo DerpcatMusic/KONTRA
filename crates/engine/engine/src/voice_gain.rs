@@ -130,7 +130,9 @@ impl Engine {
                 let t = g.shapers.get(usize::from(n));
                 (
                     intensity * t.map_or(1.0, |t| self.scale(zone, t.source, note, age)),
-                    t.and_then(|t| self.through(zone, t, note, age, false)),
+                    t.and_then(|t| {
+                        self.through_indexed(zone, None, t, note, age, self.shaper_key(zone, n, t))
+                    }),
                 )
             }
             _ => (
@@ -930,8 +932,9 @@ impl Engine {
                 ir::Clock::Free | ir::Clock::FreeOneShot => ir::Clock::FreeOneShot,
             };
         }
-        let _active = self.evaluation.enter(Dependency::LfoMotion, n)?;
-        if g.has_mod(mod_bits::LFO_PARAM) {
+        let idx = self.group_mod_index(group_idx, g);
+        if g.has_mod(mod_bits::LFO_PARAM) && idx.is_none_or(|i| i.lfo_needs_read_routes(n)) {
+            let _active = self.evaluation.enter(Dependency::LfoMotion, n)?;
             let onset = Age::at_start(age.start_frame);
             let mut apply_lfo_mod = |m: &ir::Mod| {
                 let r = m.route;
@@ -972,7 +975,7 @@ impl Engine {
                     _ => {}
                 }
             };
-            if let Some(idx) = self.group_mod_index(group_idx, g) {
+            if let Some(idx) = idx {
                 let (bucket, _) = idx.lfo_param_mods(n);
                 for &ri in bucket {
                     if let Some(m) = g.mods.get(usize::from(ri)).filter(|m| !m.bypass) {
@@ -988,6 +991,9 @@ impl Engine {
                     apply_lfo_mod(m);
                 }
             }
+        } else if self.evaluation.depth.get() != 0 {
+            // Preserve recursion and work budgets even for leaf nodes.
+            let _active = self.evaluation.enter(Dependency::LfoMotion, n)?;
         }
         lfo.phase += age.lfo_phase.get(usize::from(n)).copied().unwrap_or(0.0);
         lfo.phase += age.warp.get(usize::from(n)).copied().unwrap_or(0.0);
@@ -1038,14 +1044,8 @@ impl Engine {
         match source {
             ir::Source::Shaped(n) => {
                 let eval = || {
-                    self.through_indexed(
-                        zone,
-                        Some(n),
-                        self.group(zone)?.shapers.get(usize::from(n))?,
-                        note,
-                        age,
-                        true,
-                    )
+                    let t = self.group(zone)?.shapers.get(usize::from(n))?;
+                    self.through_indexed(zone, Some(n), t, note, age, self.shaper_key(zone, n, t))
                 };
                 if top {
                     self.memo.cached(modulators::MemoKind::Shaped, n, age, eval)
@@ -1055,16 +1055,13 @@ impl Engine {
             }
             ir::Source::Blend(n) => {
                 let eval = || {
-                    let b = self.group(zone)?.blends.get(usize::from(n))?;
-                    let mut sum = b.base;
-                    for t in &b.terms {
-                        let mut x = t.amount * self.through(zone, &t.input, note, age, false)?;
-                        for f in &t.factors {
-                            x *= f.at(self.through(zone, &f.input, note, age, false)?);
-                        }
-                        sum += x;
-                    }
-                    Some(sum)
+                    let g = self.group(zone)?;
+                    let bank = self
+                        .group_mod_index(zone.group as usize, g)
+                        .map(|idx| &idx.blend_keys);
+                    kontra_plan::modulation::BlendKeys::evaluate(bank, &g.blends, n, |t, key| {
+                        self.through_indexed(zone, None, t, note, age, key)
+                    })
                 };
                 if top {
                     self.memo.cached(modulators::MemoKind::Blend, n, age, eval)
@@ -1155,19 +1152,17 @@ impl Engine {
         (self.behaviour.bend(channel) + own as f32).clamp(-1.0, 1.0)
     }
 
-    /// `t`'s source through its table. A shaper may read a blend; a blend's
-    /// inputs read neither (`None`: no recursion).
-    fn through(
-        &self,
-        zone: &Zone,
-        t: &ir::Transfer,
-        note: &Note,
-        age: Age,
-        shaper: bool,
-    ) -> Option<f32> {
-        self.through_indexed(zone, None, t, note, age, shaper)
+    #[inline]
+    fn shaper_key(&self, zone: &Zone, n: u8, t: &ir::Transfer) -> Option<u64> {
+        if t.stepped || t.smooth_s <= 0.0 {
+            return None;
+        }
+        self.group_mod_index(zone.group as usize, self.group(zone)?)?
+            .shaper_key(n)
     }
 
+    /// `t`'s source through its table. A shaper may read a blend; a blend's
+    /// inputs read neither (`None`: no recursion).
     fn through_indexed(
         &self,
         zone: &Zone,
@@ -1175,8 +1170,9 @@ impl Engine {
         t: &ir::Transfer,
         note: &Note,
         age: Age,
-        shaper: bool,
+        key: Option<u64>,
     ) -> Option<f32> {
+        let shaper = shaper_idx.is_some();
         if t.smooth_s > 0.0
             && let ir::Source::Lfo(n) = t.source
         {
@@ -1196,9 +1192,53 @@ impl Engine {
             };
             return match self.moved_lfo(zone, n, note, age) {
                 Some(lfo) => {
-                    modulators::smoothed_shared(t, &lfo, age, self.tempo, scale.to_bits(), || {
-                        t.smoothed(smoothed)
-                    })
+                    // Pulse width can itself read a time-dependent source. Such
+                    // windows are not a pure function of the current oscillator.
+                    let g = self.group(zone)?;
+                    if self.is_tracing()
+                        || (g.has_mod(mod_bits::LFO_PARAM)
+                            && self
+                                .group_mod_index(zone.group as usize, g)
+                                .is_none_or(|idx| idx.has_pulse_route(n)))
+                        || matches!(lfo.wave, ir::Wave::Chaos { .. })
+                    {
+                        return t.smoothed(smoothed);
+                    }
+                    modulators::smoothed_shared(
+                        t,
+                        key,
+                        &lfo,
+                        age,
+                        self.tempo,
+                        scale.to_bits(),
+                        || {
+                            // A nested hit reuses a resolved window. On a miss
+                            // keep the original dependency and work-budget checks.
+                            if self.evaluation.depth.get() != 0 {
+                                return t.smoothed(smoothed);
+                            }
+                            let (at, seed) = match lfo.clock {
+                                ir::Clock::Voice | ir::Clock::VoiceOneShot => {
+                                    (age.held, note.draw.seed())
+                                }
+                                ir::Clock::Free | ir::Clock::FreeOneShot => (
+                                    age.now,
+                                    zone.group.wrapping_mul(32).wrapping_add(u32::from(n)),
+                                ),
+                            };
+                            let hz = kontra_plan::modulation::hz(&lfo, self.tempo);
+                            t.smoothed(|back| {
+                                let x = kontra_plan::modulation::lfo_at(
+                                    &lfo,
+                                    at - back,
+                                    age.held - back,
+                                    seed,
+                                    hz,
+                                );
+                                Some(t.apply((x * scale + 1.0) / 2.0))
+                            })
+                        },
+                    )
                 }
                 None => t.smoothed(smoothed),
             };
@@ -1920,7 +1960,7 @@ mod tests {
             .unit(&zone, shaper.source, &note, Age::START)
             .unwrap();
         let t_zero = engine
-            .through(&zone, &shaper, &note, Age::START, false)
+            .through_indexed(&zone, None, &shaper, &note, Age::START, None)
             .unwrap();
         assert!(
             (u_zero - 0.5).abs() < 1e-6,
@@ -1934,7 +1974,7 @@ mod tests {
             .unit(&zone, shaper.source, &note, Age::START)
             .unwrap();
         let t_neg = engine
-            .through(&zone, &shaper, &note, Age::START, false)
+            .through_indexed(&zone, None, &shaper, &note, Age::START, None)
             .unwrap();
         assert!(
             (u_neg - 0.25).abs() < 1e-6,

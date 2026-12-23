@@ -34,6 +34,22 @@ pub(crate) const ABSENT: u32 = 0;
 pub(crate) const REQUESTED: u32 = 1;
 pub(crate) const RESIDENT: u32 = 2;
 
+thread_local! {
+    static MISSES: std::cell::Cell<[u64; 4]> = const { std::cell::Cell::new([0; 4]) };
+}
+
+#[cold]
+fn miss(kind: usize, frames: usize) -> bool {
+    MISSES.with(|counts| {
+        let mut next = counts.get();
+        if let Some(n) = next.get_mut(kind) {
+            *n += frames as u64;
+        }
+        counts.set(next);
+    });
+    false
+}
+
 /// A pinned page: packed PCM, or the codec's blocks as stored, decoded on
 /// read (`[count: u32][start: u32; count + 1][blocks]`).
 #[derive(Clone)]
@@ -201,6 +217,12 @@ pub struct Read {
 }
 
 impl Sample {
+    /// Failed source frames on this thread since the last call, including
+    /// speculative reads. Absent, requested, cache race, pinned decode.
+    pub fn take_misses() -> [u64; 4] {
+        MISSES.with(|counts| counts.take())
+    }
+
     #[must_use]
     pub fn frames(&self) -> u64 {
         self.frames
@@ -545,7 +567,8 @@ impl Sample {
                 return true;
             }
             Some(Page::Blocks(bytes)) => {
-                return self.read_blocks(bytes, page, offset, out, mix, decoded);
+                return self.read_blocks(bytes, page, offset, out, mix, decoded)
+                    || miss(3, out.len());
             }
             _ => {}
         }
@@ -561,11 +584,11 @@ impl Sample {
                 offset,
                 out,
                 mix,
-            );
+            ) || miss(2, out.len());
         }
         std::hint::cold_path();
         out.fill([0.0; 2]);
-        false
+        miss(usize::from(entry == REQUESTED), out.len())
     }
 
     /// [`Self::read_page`] from a page of stored blocks. When `decoded` is
@@ -689,7 +712,7 @@ impl Sample {
     /// when `descending`) at sample time `due` and moves `step` source frames
     /// per output frame, so each page is due when the voice gets to it: the
     /// store reads the most urgent first. Pages already pinned, resident or
-    /// requested cost one load each. A full request ring is counted and the
+    /// requested skip the queue. A full request ring is counted and the
     /// page is asked for again on the next call.
     #[inline]
     pub fn prefetch(
@@ -719,7 +742,14 @@ impl Sample {
             };
             // Fast read-only check avoids atomic RMW cache-line bouncing on
             // already-resident or already-requested pages.
-            if entry.load(Ordering::Relaxed) != ABSENT {
+            let state = entry.load(Ordering::Relaxed);
+            if state != ABSENT {
+                // Give imminent reads a second chance, without retaining
+                // the entire speculative tail of every retriggered voice.
+                let distance = if descending { p1 - page } else { page - p0 };
+                if state >= RESIDENT && distance <= 1 {
+                    client.cache().renew(state - RESIDENT);
+                }
                 continue;
             }
             std::hint::cold_path();

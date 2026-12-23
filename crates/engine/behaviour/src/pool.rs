@@ -197,6 +197,11 @@ impl RtPool {
     #[must_use]
     pub fn new(workers: usize) -> Self {
         let workers = workers.min(MAX_WORKERS);
+        if workers != 0 {
+            // Nested renders on workers use this serial pool. Initialize
+            // it before dispatch so the first nested job cannot allocate.
+            let _ = Self::inline_singleton();
+        }
         let slots = (0..workers)
             .map(|_| {
                 CacheAligned(WorkerSlot {

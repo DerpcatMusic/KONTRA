@@ -315,14 +315,17 @@ impl Engine {
             }
         }
         let mut new_live_end = 0;
+        let mut playing = 0;
         for (i, s) in self.voices.iter_mut().take(live_end).enumerate() {
             if s.voice.is_active() {
+                playing += 1;
                 new_live_end = i + 1;
             } else {
                 s.note = None;
             }
         }
         self.live_end = new_live_end;
+        self.stream.set_voice_count(playing);
         let t_chain = timing.then(std::time::Instant::now);
         self.mix_chains(len);
         add_ns(&mut self.stage_ns[4], t_chain);
@@ -349,6 +352,11 @@ impl Engine {
         if self.trace.is_some() {
             return false;
         }
+        // An inline pool cannot split voices. Avoid a second walk through
+        // the entire slot array on every serial span.
+        if !pool::with_active_pool(|p| p.workers() != 0) {
+            return false;
+        }
         let mut first_active = live_end;
         let mut active_count = 0usize;
         for (i, slot) in self.voices.iter().take(live_end).enumerate() {
@@ -357,6 +365,9 @@ impl Engine {
                     first_active = i;
                 }
                 active_count += 1;
+                if active_count == VOICE_PARALLEL_THRESHOLD {
+                    break;
+                }
             }
         }
         if active_count < VOICE_PARALLEL_THRESHOLD {
@@ -1013,7 +1024,7 @@ impl Engine {
 }
 
 #[inline]
-fn add_ns(slot: &mut u64, t: Option<std::time::Instant>) {
+pub(super) fn add_ns(slot: &mut u64, t: Option<std::time::Instant>) {
     if let Some(t) = t {
         *slot += u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
     }

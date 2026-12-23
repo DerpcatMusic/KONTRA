@@ -364,6 +364,9 @@ struct Entry {
 /// Fixed capacity. Queries fill a caller's list up to its capacity and never allocate.
 pub struct Ledger {
     entries: Vec<Entry>,
+    // One bit per occupied slot. Traversal must preserve slot order, as
+    // event IDs, child releases and equal-time ties depend on it.
+    occupied: Box<[u64]>,
     /// Bumped by every call that may change a note: a cache of a query
     /// over the notes is good while it is the same.
     version: u64,
@@ -377,6 +380,7 @@ impl Ledger {
     /// event ids). Not real-time.
     pub fn new(capacity: usize) -> Self {
         Self {
+            occupied: vec![0; capacity.min(MAX_NOTES).div_ceil(64)].into_boxed_slice(),
             version: 0,
             entries: (0..capacity.min(MAX_NOTES))
                 .map(|_| Entry {
@@ -401,11 +405,15 @@ impl Ledger {
     /// Stores `note` in a free slot; `None` when every slot is taken.
     pub fn insert(&mut self, note: Note) -> Option<NoteRef> {
         self.version += 1;
-        let (index, entry) = self
-            .entries
+        let (word, mask) = self
+            .occupied
             .iter_mut()
             .enumerate()
-            .find(|(_, e)| e.note.is_none())?;
+            .find(|(_, w)| **w != u64::MAX)?;
+        let bit = mask.trailing_ones();
+        let index = word * 64 + bit as usize;
+        let entry = self.entries.get_mut(index)?;
+        *mask |= 1 << bit;
         // event_id carries 13 bits and 0 is invalid: stay in 1..=GENERATIONS.
         entry.generation = entry.generation % GENERATIONS + 1;
         entry.note = Some(note);
@@ -417,9 +425,8 @@ impl Ledger {
 
     /// The most recently started live note on `key`, if any.
     pub fn newest(&self, key: u8) -> Option<&Note> {
-        self.entries
-            .iter()
-            .filter_map(|e| e.note.as_ref())
+        self.live()
+            .map(|(_, n)| n)
             .filter(|n| n.key == key)
             .max_by_key(|n| n.at.0)
     }
@@ -446,19 +453,21 @@ impl Ledger {
     /// Ends the note `r` names and gives it back; `None` once it ended.
     pub fn remove(&mut self, r: NoteRef) -> Option<Note> {
         self.version += 1;
-        self.entries
+        let mask = self.occupied.get_mut(r.slot() / 64)?;
+        let note = self
+            .entries
             .get_mut(r.index as usize)
             .filter(|e| e.generation == r.generation)?
             .note
-            .take()
+            .take()?;
+        *mask &= !(1 << (r.slot() % 64));
+        Some(note)
     }
 
     /// Whether a live note is released with `parent`.
     pub fn parents(&self, parent: NoteRef) -> bool {
         let child = Origin::Child(parent);
-        self.entries
-            .iter()
-            .any(|e| e.note.is_some_and(|n| n.origin == child))
+        self.live().any(|(_, n)| n.origin == child)
     }
 
     /// Fills `out` with the live notes `keep` accepts, oldest slot first.
@@ -466,15 +475,12 @@ impl Ledger {
     /// it never grows `out`, so a list with no room gets none.
     pub fn select(&self, out: &mut Vec<NoteRef>, keep: impl Fn(&Note) -> bool) {
         out.clear();
-        for (index, e) in self.entries.iter().enumerate() {
+        for (r, note) in self.live() {
             if out.len() == out.capacity() {
                 break;
             }
-            if e.note.as_ref().is_some_and(&keep) {
-                out.push(NoteRef {
-                    index: index as u32,
-                    generation: e.generation,
-                });
+            if keep(note) {
+                out.push(r);
             }
         }
     }
@@ -482,14 +488,8 @@ impl Ledger {
     /// The first child of `parent` from slot `from` on, not yet released:
     /// walked a slot at a time, so the walk may release and insert notes.
     pub fn next_child(&self, parent: NoteRef, from: usize) -> Option<NoteRef> {
-        let mut entries = self.entries.get(from..)?.iter().enumerate();
-        entries.find_map(|(offset, e)| {
-            let n = e.note.as_ref()?;
-            (n.origin == Origin::Child(parent) && !n.released).then_some(NoteRef {
-                index: (from + offset) as u32,
-                generation: e.generation,
-            })
-        })
+        self.live_from(from)
+            .find_map(|(r, n)| (n.origin == Origin::Child(parent) && !n.released).then_some(r))
     }
 
     /// Marks every live note released: a pending end of one then starts no
@@ -506,32 +506,107 @@ impl Ledger {
 
     /// Every live note with its reference.
     pub fn live(&self) -> impl Iterator<Item = (NoteRef, &Note)> {
-        self.entries.iter().enumerate().filter_map(|(index, e)| {
-            let r = NoteRef {
-                index: index as u32,
-                generation: e.generation,
-            };
-            e.note.as_ref().map(|n| (r, n))
-        })
+        self.live_from(0)
+    }
+
+    fn live_from(&self, from: usize) -> impl Iterator<Item = (NoteRef, &Note)> {
+        self.occupied
+            .iter()
+            .enumerate()
+            .skip(from / 64)
+            .flat_map(move |(i, &word)| {
+                let mut bits = if i == from / 64 {
+                    word & (u64::MAX << (from % 64))
+                } else {
+                    word
+                };
+                std::iter::from_fn(move || {
+                    if bits == 0 {
+                        return None;
+                    }
+                    let index = i * 64 + bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    Some(index)
+                })
+            })
+            .filter_map(|index| {
+                let e = self.entries.get(index)?;
+                let r = NoteRef {
+                    index: index as u32,
+                    generation: e.generation,
+                };
+                e.note.as_ref().map(|n| (r, n))
+            })
     }
 
     /// How many live notes `keep` accepts.
     pub fn count(&self, keep: impl Fn(&Note) -> bool) -> usize {
-        self.entries
-            .iter()
-            .filter(|e| e.note.as_ref().is_some_and(&keep))
-            .count()
+        self.live().filter(|(_, n)| keep(n)).count()
     }
 
     /// Whether any live note `keep` accepts exists; stops at the first.
     pub fn any(&self, keep: impl Fn(&Note) -> bool) -> bool {
-        self.entries
-            .iter()
-            .any(|e| e.note.as_ref().is_some_and(&keep))
+        self.live().any(|(_, n)| keep(n))
     }
 
     /// Host notes the pattern addresses; script notes answer only to the script.
     pub fn matching(&self, pattern: HostPattern, out: &mut Vec<NoteRef>) {
         self.select(out, |n| n.origin == Origin::Host && pattern.matches(n.host));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_words_match_linear_order_and_reject_stale_removals() {
+        let host = HostNote {
+            port: 0,
+            channel: 0,
+            key: 60,
+            id: -1,
+            clap: true,
+        };
+        let mut note = Note::new(host, 1.0, 0.0, SampleTime(0), RrDraw::default());
+        for size in [0, 1, 63, 64, 65, 129, 1025] {
+            let mut ledger = Ledger::new(size);
+            note.origin = Origin::Host;
+            let original: Vec<_> = (0..size).filter_map(|_| ledger.insert(note)).collect();
+            assert_eq!(original.len(), size);
+            assert!(ledger.insert(note).is_none());
+            let Some(&parent) = original.first() else {
+                continue;
+            };
+            for &r in original.iter().skip(1).step_by(3) {
+                assert!(ledger.remove(r).is_some());
+            }
+            note.origin = Origin::Child(parent);
+            for &r in original.iter().skip(1).step_by(6) {
+                assert!(ledger.insert(note).is_some());
+                assert!(ledger.remove(r).is_none());
+            }
+            let expected: Vec<_> = ledger
+                .entries
+                .iter()
+                .enumerate()
+                .filter_map(|(i, entry)| {
+                    entry.note.map(|_| NoteRef {
+                        index: i as u32,
+                        generation: entry.generation,
+                    })
+                })
+                .collect();
+            assert_eq!(ledger.live().map(|(r, _)| r).collect::<Vec<_>>(), expected);
+            for from in [0, 1, 63, 64, 65, 1024, usize::MAX] {
+                let child = expected.iter().copied().find(|r| {
+                    r.slot() >= from
+                        && ledger
+                            .get(*r)
+                            .is_some_and(|n| n.origin == Origin::Child(parent))
+                });
+                assert_eq!(ledger.next_child(parent, from), child);
+            }
+        }
     }
 }

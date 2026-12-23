@@ -177,6 +177,22 @@ impl Cache {
         s.generation.store(g.wrapping_add(2), Ordering::Release);
     }
 
+    /// A stale page-table lookup can only grant an extra chance to a new owner.
+    pub(crate) fn renew(&self, slot: u32) {
+        if let Some(s) = self.slots.get(slot as usize)
+            && !s.touched.load(Ordering::Relaxed)
+        {
+            s.touched.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// I/O thread. Age a slot before the victim hand reaches it.
+    pub(crate) fn age(&self, slot: usize) {
+        if let Some(s) = self.slots.get(slot) {
+            s.touched.store(false, Ordering::Relaxed);
+        }
+    }
+
     /// I/O thread. Clears and returns the touched bit (clock eviction).
     pub(crate) fn take_touched(&self, slot: u32) -> bool {
         self.slots

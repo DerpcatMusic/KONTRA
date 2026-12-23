@@ -4,7 +4,60 @@
 use crate::script::Kind;
 use crate::{Engine, NoteRef, Slot, Zone, voice_gain};
 
+// A slot joins a group only at start or on a plan edit. Kills can leave
+// holes until the next rebuild since refresh always checks is_active.
+pub(super) struct GroupSlots {
+    heads: Box<[usize]>,
+    links: Box<[usize]>,
+    valid: bool,
+}
+
+impl GroupSlots {
+    pub(super) fn new(groups: usize, pool: usize) -> Self {
+        Self {
+            heads: vec![usize::MAX; groups].into(),
+            links: vec![usize::MAX; pool].into(),
+            valid: false,
+        }
+    }
+
+    pub(super) fn invalidate(&mut self) {
+        self.valid = false;
+    }
+
+    pub(super) fn next(&self, slot: usize) -> usize {
+        self.links.get(slot).copied().unwrap_or(usize::MAX)
+    }
+}
+
 impl Engine {
+    pub(super) fn first_group_slot(&mut self, group: usize) -> usize {
+        let index = &mut self.group_slots;
+        if !index.valid {
+            index.heads.fill(usize::MAX);
+            for (i, (s, link)) in self
+                .voices
+                .iter()
+                .zip(&mut index.links)
+                .take(self.live_end)
+                .enumerate()
+                .rev()
+            {
+                if s.voice.is_active()
+                    && let Some(z) = self.plan.zones.get(s.zone)
+                    && let Some(head) = index.heads.get_mut(z.group as usize)
+                {
+                    *link = std::mem::replace(head, i);
+                }
+            }
+            index.valid = true;
+        }
+        index.heads.get(group).copied().unwrap_or(usize::MAX)
+    }
+
+    pub(super) fn refresh_group_voices(&mut self, group: usize) {
+        self.refresh_voices_inner(None, 0, Some(group), |_, zone| zone.group as usize == group);
+    }
     /// Recomputes pitch and gain of a note's voices; with `cc`, only the gain
     /// of voices whose zone crossfades on that controller.
     pub(crate) fn refresh_note(&mut self, note: NoteRef, cc: Option<u8>) {
@@ -16,30 +69,41 @@ impl Engine {
     /// Each voice's result reads only its own note, zone and group, so the
     /// order the voices are visited in does not matter.
     pub(crate) fn refresh_voices(&mut self, cc: Option<u8>, pick: impl Fn(&Slot, &Zone) -> bool) {
-        self.refresh_voices_inner(cc, 0, pick);
+        self.refresh_voices_inner(cc, 0, None, pick);
     }
 
     /// Recomputes every sounding voice that follows any controller bit in `cc_mask`
     /// in a single coalesced pass.
     pub(crate) fn refresh_voices_cc_mask(&mut self, cc_mask: u128) {
-        self.refresh_voices_inner(None, cc_mask, |_, _| true);
+        self.refresh_voices_inner(None, cc_mask, None, |_, _| true);
     }
 
     fn refresh_voices_inner(
         &mut self,
         cc: Option<u8>,
         cc_mask: u128,
+        group: Option<usize>,
         pick: impl Fn(&Slot, &Zone) -> bool,
     ) {
         let end = self.live_end.min(self.voices.len());
         if end == 0 {
             return;
         }
+        let mut next = group.map_or(0, |g| self.first_group_slot(g));
+        if next >= end {
+            return;
+        }
         let plan = self.plan.clone();
         let tracing = self.is_tracing();
         let mut cache = std::mem::take(&mut self.group_span);
         cache.begin();
-        for i in 0..end {
+        while next < end {
+            let i = next;
+            next = if group.is_some() {
+                self.group_slots.next(i)
+            } else {
+                i + 1
+            };
             let Some(slot) = self.voices.get(i) else {
                 continue;
             };
@@ -206,5 +270,107 @@ impl Engine {
             }
         }
         self.group_span = cache;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Event, HostNote, Plan, Region, SampleTime, Timed};
+    use kontra_stream::{BlobKey, Encoding, MemSource, SampleFmt, Store, StoreConfig};
+    use std::sync::Arc;
+
+    #[test]
+    fn group_links_match_slot_order_after_steals_and_plan_swap() {
+        let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+        let fmt = SampleFmt {
+            encoding: Encoding::F32,
+            channels: 1,
+        };
+        let key = BlobKey {
+            file: "groups".into(),
+            offset: 0,
+            fmt,
+        };
+        let sample = store
+            .load(
+                &key,
+                Arc::new(MemSource::new(fmt, vec![0; 4096])),
+                1024,
+                std::slice::from_ref(&(0..1024)),
+            )
+            .unwrap();
+        let make = |shift: u32| {
+            let zones = (0u32..6)
+                .map(|i| Zone {
+                    group: (i + shift) % 3,
+                    ..Zone::new(
+                        Region {
+                            sample: sample.clone(),
+                            start: 0,
+                            end: 1024,
+                            reverse: false,
+                            loops: None,
+                            mix: None,
+                            table: None,
+                        },
+                        60,
+                        48_000,
+                    )
+                })
+                .collect();
+            Arc::new(Plan::new(zones, 8))
+        };
+        let mut e = Engine::new(make(0), store.client(), 48_000);
+        let check = |e: &mut Engine| {
+            for g in 0..3 {
+                let expected: Vec<_> = e
+                    .voices
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| {
+                        s.voice.is_active()
+                            && e.plan
+                                .zones
+                                .get(s.zone)
+                                .is_some_and(|z| z.group as usize == g)
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                let mut got = Vec::new();
+                let mut i = e.first_group_slot(g);
+                while i < e.live_end {
+                    got.push(i);
+                    i = e.group_slots.next(i);
+                    assert!(got.len() <= e.live_end);
+                }
+                assert_eq!(got, expected);
+            }
+        };
+        check(&mut e);
+        for id in 0..5 {
+            let note = HostNote {
+                port: 0,
+                channel: 0,
+                key: 60,
+                id,
+                clap: true,
+            };
+            e.process(
+                &mut [[0.0; 2]; 8],
+                &[Timed {
+                    at: SampleTime(id as u64 * 8),
+                    body: Event::NoteOn {
+                        note,
+                        velocity: 0.8,
+                        tune: 0.0,
+                    },
+                }],
+            );
+            check(&mut e);
+        }
+        assert!(e.stats().voices_stolen > 0);
+        e.swap_plan(&mut make(1), &[]);
+        check(&mut e);
     }
 }

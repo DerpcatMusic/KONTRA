@@ -286,6 +286,7 @@ impl Engine {
                 }
             }
             std::mem::swap(&mut self.plan, plan);
+            self.group_slots.invalidate();
             self.set_group_evicted(p.group, true);
             if let Some(g) = self.groups.get_mut(p.group as usize) {
                 g.purged = true;
@@ -347,6 +348,7 @@ impl Engine {
             // recall's too (it runs on the audio thread).
             if writable && Arc::make_mut(&mut self.plan).edit_zone(zone, par, value) {
                 self.zones_edited = true;
+                self.group_slots.invalidate();
             }
             return -1;
         }
@@ -418,6 +420,7 @@ impl Engine {
                 }
             }
             std::mem::swap(&mut self.plan, plan);
+            self.group_slots.invalidate();
             Arc::make_mut(&mut self.zone_index).refresh(&self.plan.zones);
             self.release_zones = self
                 .plan

@@ -100,18 +100,34 @@ impl Engine {
     }
 
     pub(crate) fn start_rack(&mut self, i: usize, zone: &Zone, note: &Note, age: Age) {
-        let template = self.voice_units.get(zone.group as usize).cloned();
+        let template = self
+            .voice_units
+            .get(zone.group as usize)
+            .map_or(&[][..], AsRef::as_ref);
         let seed = self.now.0 as u32 ^ (i as u32).wrapping_mul(0x9e37_79b9);
         if let Some(slot) = self.voices.get_mut(i) {
             slot.rack.clear();
-            slot.rack
-                .extend_from_slice(template.as_deref().unwrap_or_default());
+            if template.is_empty() {
+                return;
+            }
+            slot.rack.extend_from_slice(template);
+            let mut lines_needed = 0;
             for u in &mut slot.rack {
-                if let Kind::Crush(c) = &mut u.kind {
-                    c.reseed(seed);
+                match &mut u.kind {
+                    Kind::Crush(c) => c.reseed(seed),
+                    Kind::Comb(_) => lines_needed += 1,
+                    _ => {}
                 }
             }
-            start(&mut slot.rack, &mut slot.comb_lines);
+            // Slots reserve space for the largest group. Only clear the
+            // contiguous lines assigned to this template on reuse.
+            if lines_needed != 0
+                && let Some(lines) = slot
+                    .comb_lines
+                    .get_mut(..lines_needed * comb_line(self.rate))
+            {
+                start(&mut slot.rack, lines);
+            }
         }
         self.retune_rack(i, zone, note, age);
     }

@@ -16,6 +16,15 @@ How a change gets from a pull request into the notes:
 [CONTRIBUTING.md](CONTRIBUTING.md#pull-requests-commits-and-releases).
 The hand-written notes of the 0.3 series (the previous engine) live in git history (`docs/history/CHANGELOG-0.3.md`).
 
+## 1.2.1 — 2026-12-23
+
+- optimization: Keep upcoming sample audio available during dense retriggers on heavily layered instruments.
+- optimization: Reduce CPU use in parallel effects buses, layered script controls, and pitched sample playback.
+- optimization: Reduce repeated work in layered instruments with smoothed modulation, moving sends, pitch shifting, script-driven parameter changes, and linked compression.
+- optimization: Avoid a first-use allocation on dense notes, reduce repeated CPU work during serial playback, and reduce voice selection work when large stacks of layers hit the polyphony limit.
+- fix: Reduce extra work when triggering layered sounds and reading loop boundaries, fix false missing-frame reports on streamed loops, and hold one-shot modulation at its final value when a matching looping oscillator is active.
+- improvement: Welded sidebar settings, aligned mixer baselines, and responsive rack header layout polish.
+
 ## 1.2.0 — 2026-12-22
 
 - **Reworked mixer console** — Rebuilt the docked mixer with per-strip dynamic level meters, stepped sub-channel expansion, mono/stereo routing toggles, batch rerouting across selected strips, and full right-click context menus.

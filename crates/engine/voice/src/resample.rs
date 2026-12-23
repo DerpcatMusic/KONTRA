@@ -119,7 +119,9 @@ impl SincBank {
     /// The bank covering `1.0 < step <= 2^BANK_OCTAVES` (`None` past [`BANK_OCTAVES`]).
     #[inline]
     pub(crate) fn of(step: f64) -> Option<&'static Self> {
-        if step <= 1.0 || step.is_nan() {
+        // Reject far-out ratios without a log2 per frame. Keep the
+        // original epsilon at the upper bank boundary.
+        if step <= 1.0 || step.is_nan() || step > (1u64 << BANK_OCTAVES as u32) as f64 + 1e-6 {
             return None;
         }
         let x = step.log2() * BANKS_PER_OCTAVE;
@@ -194,6 +196,63 @@ pub(crate) fn sinc_params(step: f64) -> (usize, f64) {
     (ideal_half.min(MAX_SINC_HALF), ideal_scale)
 }
 
+// The phase bin selects storage only. Reuse requires identical coefficient
+// inputs, so collisions, glides and rate changes cannot quantize pitch.
+#[derive(Clone)]
+pub(crate) struct ExactRow {
+    key: (u32, u32, usize),
+    weights: [f32; 2 * MAX_SINC_HALF + 1],
+    sum: f32,
+}
+
+impl ExactRow {
+    pub(crate) fn allocate() -> Box<[Self]> {
+        vec![
+            Self {
+                key: (0, 0, 0),
+                weights: [0.0; 2 * MAX_SINC_HALF + 1],
+                sum: 0.0,
+            };
+            BANK_PHASES
+        ]
+        .into_boxed_slice()
+    }
+
+    pub(crate) fn filter(
+        rows: &mut [Self],
+        taps: &[[f32; 2]],
+        scale: f64,
+        frac: f32,
+    ) -> Option<[f32; 2]> {
+        let k = (SINC_TABLE_LEN as f64 / SINC_LOBES as f64 * scale) as f32;
+        let bin = ((frac + 0.5) * BANK_PHASES as f32) as usize;
+        let row = rows.get_mut(bin.min(BANK_PHASES - 1))?;
+        let key = (k.to_bits(), frac.to_bits(), taps.len());
+        let weights = row.weights.get_mut(..taps.len())?;
+        if row.key != key {
+            let half = (taps.len() / 2) as f32;
+            let table = &*SINC_TABLE;
+            let mut sum = 0.0;
+            for (j, w) in weights.iter_mut().enumerate() {
+                *w = sinc_at(table, k, (j as f32 - half - frac).abs());
+                sum += *w;
+            }
+            row.sum = sum;
+            row.key = key;
+        }
+        let (mut l, mut r) = (0.0, 0.0);
+        for (t, &w) in taps.iter().zip(weights.iter()) {
+            l += t[0] * w;
+            r += t[1] * w;
+        }
+        Some(if row.sum.abs() > 1e-12 {
+            [l / row.sum, r / row.sum]
+        } else {
+            [0.0; 2]
+        })
+    }
+}
+
 /// 4-point, 3rd-order Hermite between `y1` and `y2` (used for `step <= 1.0`;
 /// upward shifts `step > 1.0` use the band-limited Kaiser-windowed sinc kernel).
 #[inline(always)]
@@ -232,6 +291,30 @@ pub(crate) fn hermite_stereo(
 #[cfg(test)]
 mod sinc_quality_tests {
     use super::*;
+
+    #[test]
+    fn exact_rows_match_scalar_across_collisions_and_pitch_changes() {
+        let mut rows = ExactRow::allocate();
+        let taps =
+            std::array::from_fn::<_, 65, _>(|i| [(i as f32 * 0.71).sin(), (i as f32 * 0.13).cos()]);
+        for step in [16.01, 16.01, 32.0, 64.0, 16.01] {
+            let (half, scale) = sinc_params(step);
+            let k = (SINC_TABLE_LEN as f64 / SINC_LOBES as f64 * scale) as f32;
+            for frac in [-0.5, 0.001, 0.001, 0.00101, 0.001, 0.499, 0.5] {
+                let (mut l, mut r, mut sum) = (0.0, 0.0, 0.0);
+                for (i, t) in taps.iter().enumerate() {
+                    let w = sinc_at(&SINC_TABLE, k, (i as f32 - half as f32 - frac).abs());
+                    l += t[0] * w;
+                    r += t[1] * w;
+                    sum += w;
+                }
+                assert_eq!(
+                    ExactRow::filter(&mut rows, &taps, scale, frac),
+                    Some([l / sum, r / sum])
+                );
+            }
+        }
+    }
 
     /// Verifies that the 24-bank-per-octave SincBank covers arbitrary detuned upward
     /// steps with flat passband (< 0.05 dB up to 16 kHz) and > 60 dB alias rejection.

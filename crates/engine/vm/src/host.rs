@@ -42,6 +42,12 @@ pub enum HostValue {
 pub trait HostApi {
     fn call(&mut self, call: HostCall<'_>) -> HostValue;
 
+    /// Offer a consecutive run of ALLOW_GROUP writes. False leaves the
+    /// caller responsible for replaying the original individual actions.
+    fn group_run(&mut self, _id: i32, _first: u32, _count: u8, _allow: bool) -> bool {
+        false
+    }
+
     /// A read-only answer the host keeps ready (a count, a flag): no call
     /// record, no text or cell access. `None` sends the action to [`Self::call`].
     fn query(&mut self, _action: Action, _ints: &[i64]) -> Option<i32> {

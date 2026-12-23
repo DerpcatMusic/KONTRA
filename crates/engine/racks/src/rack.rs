@@ -9,7 +9,7 @@ use kontra_effects::summed as filters;
 use kontra_ir as ir;
 use kontra_ledger::ledger::{self, Ramp};
 use kontra_plan::Response;
-use kontra_plan::modulation::{Age, lfo};
+use kontra_plan::modulation::{Age, BlendKeys, lfo};
 use kontra_time::SampleTime;
 
 use kontra_behaviour::Behaviour;
@@ -24,6 +24,7 @@ pub struct Rack {
     /// and each route's amount for this span.
     mods: Box<[ir::ModRoute]>,
     blends: Box<[ir::Blend]>,
+    blend_keys: BlendKeys,
     /// The oscillators `Source::Lfo` reads, free-running.
     lfos: Box<[ir::Lfo]>,
     /// Per oscillator, the time it is read at this span's start (a synced
@@ -123,6 +124,7 @@ fn send_live_mask(mods: &[ir::ModRoute], live: &[bool]) -> (u64, bool) {
 /// The oscillators a rack's routes read, each at its own time plus `offset`.
 #[derive(Clone, Copy)]
 struct Clock<'a> {
+    keys: &'a BlendKeys,
     lfos: &'a [ir::Lfo],
     t: &'a [f32],
     offset: f32,
@@ -166,57 +168,45 @@ impl Live<'_> {
                 };
                 lfo(clock.lfos.get(usize::from(n))?, age, 0, self.tempo)
             }
-            ir::Source::Blend(n) => {
-                let b = blends.get(usize::from(n))?;
-                let mut sum = b.base;
-                for t in &b.terms {
-                    let mut x = t.amount * self.through(&t.input, clock)?;
-                    for f in &t.factors {
-                        x *= f.at(self.through(&f.input, clock)?);
-                    }
-                    sum += x;
-                }
-                sum
-            }
+            ir::Source::Blend(n) => BlendKeys::evaluate(Some(clock.keys), blends, n, |t, key| {
+                self.through(t, clock, key)
+            })?,
             _ => return None,
         })
     }
 
     /// `t`'s source through its table; a bipolar source spans a table as
     /// `(x + 1)/2`. No blend: no recursion.
-    fn through(&self, t: &ir::Transfer, clock: Clock) -> Option<f32> {
-        if t.smooth_s > 0.0 && matches!(t.source, ir::Source::Lfo(_)) {
-            let smoothed = |back| {
-                let past = Clock {
-                    offset: clock.offset - back,
-                    ..clock
-                };
-                Some(t.apply((self.read(t.source, &[], past)? + 1.0) / 2.0))
+    fn through(&self, t: &ir::Transfer, clock: Clock, key: Option<u64>) -> Option<f32> {
+        if t.smooth_s > 0.0
+            && let ir::Source::Lfo(n) = t.source
+        {
+            let i = usize::from(n);
+            let l = clock.lfos.get(i)?;
+            let base = clock.t.get(i).copied().unwrap_or(self.seconds);
+            let at = base + clock.offset;
+            let age = Age {
+                held: at,
+                now: at,
+                ..Age::START
             };
-            // Every rack that reads the same wave and table at the same time
-            // reads the same value (a voice's rack, a bus's): evaluate once.
-            if let ir::Source::Lfo(n) = t.source
-                && let Some(l) = clock.lfos.get(usize::from(n))
-            {
-                let at =
-                    clock.t.get(usize::from(n)).copied().unwrap_or(self.seconds) + clock.offset;
-                let age = Age {
-                    held: at,
-                    now: at,
-                    ..Age::START
-                };
-                // A rack scales by nothing: a NaN pattern no voice's scale can be,
-                // so a voice at scale 0 (or 1) never shares this key.
-                return kontra_plan::modulation::smoothed_shared(
-                    t,
-                    l,
-                    age,
-                    self.tempo,
-                    u32::MAX,
-                    || t.smoothed(smoothed),
-                );
-            }
-            return t.smoothed(smoothed);
+            return kontra_plan::modulation::smoothed_shared(
+                t,
+                key,
+                l,
+                age,
+                self.tempo,
+                u32::MAX,
+                || {
+                    let hz = kontra_plan::modulation::hz(l, self.tempo);
+                    t.smoothed(|back| {
+                        // Preserve the original clock's rounding at discontinuities.
+                        let past = base + (clock.offset - back);
+                        let x = kontra_plan::modulation::lfo_at(l, past, past, 0, hz);
+                        Some(t.apply((x + 1.0) / 2.0))
+                    })
+                },
+            );
         }
         let x = self.read(t.source, &[], clock)?;
         // An LFO is always read on 0..=1; pitch bend only through a table.
@@ -257,6 +247,7 @@ impl Rack {
             dsp,
             mods: mods.into(),
             blends: blends.into(),
+            blend_keys: BlendKeys::new(blends),
             lfos: Box::default(),
             lfo_t: Box::default(),
             lfo_cycles: Box::default(),
@@ -378,6 +369,7 @@ impl Rack {
                     && let Some(p) = places.get_mut(usize::from(lfo))
                 {
                     let clock = Clock {
+                        keys: &self.blend_keys,
                         lfos: &self.lfos,
                         t: &self.lfo_t,
                         offset: 0.0,
@@ -415,6 +407,7 @@ impl Rack {
             return;
         }
         let clock = Clock {
+            keys: &self.blend_keys,
             lfos: &self.lfos,
             t: &self.lfo_t,
             offset: 0.0,
@@ -493,6 +486,7 @@ impl Rack {
 
     fn clock(&self, offset: f32) -> Clock<'_> {
         Clock {
+            keys: &self.blend_keys,
             lfos: &self.lfos,
             t: &self.lfo_t,
             offset,

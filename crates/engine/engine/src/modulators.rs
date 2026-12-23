@@ -110,9 +110,6 @@ impl Engine {
             };
             #[cfg(feature = "trace")]
             let pending = slot.pending_trace_cc.replace(0);
-            let Some(n) = slot.note.and_then(|n| self.notes.get(n).copied()) else {
-                continue;
-            };
             let zone_idx = slot.zone;
             let Some(zone_peek) = self.plan.zones.get(zone_idx) else {
                 continue;
@@ -163,6 +160,9 @@ impl Engine {
             {
                 continue;
             }
+            let Some(n) = slot.note.and_then(|n| self.notes.get(n).copied()) else {
+                continue;
+            };
             let has_memo = has_zone_env
                 || group.is_some_and(|g| {
                     !g.lfos.is_empty()
@@ -277,11 +277,10 @@ impl Engine {
                 if let Some(read) = read {
                     slot.voice.set_read(read);
                 }
-                let no_machine = slot
-                    .note
-                    .is_some_and(|nr| self.extras.is_no_machine_event(nr.event_id()));
-                if !no_machine
-                    && let Some(mut deltas) = source_deltas
+                if let Some(mut deltas) = source_deltas
+                    && !slot
+                        .note
+                        .is_some_and(|nr| self.extras.is_no_machine_event(nr.event_id()))
                     && let Some(g) = self.groups.get(zone.group as usize)
                 {
                     let unit = self

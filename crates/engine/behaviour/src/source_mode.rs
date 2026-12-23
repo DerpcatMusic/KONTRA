@@ -751,10 +751,108 @@ fn render_sampler_hqi(
         .and_then(|ls| ls.first())
         .filter(|l| l.end > l.start);
     let mut pos = d[0];
+    // Integral unity reads need no interpolation taps. Stay inside both
+    // bounds so loop crossings and partial final blocks use the usual path.
+    if step_inc == 0.0
+        && step_start * spd == 1.0
+        && pos.fract() == 0.0
+        && pos >= region.start as f64
+        && pos < region.end as f64
+        && !out.is_empty()
+    {
+        let last = pos + dir * out.len().saturating_sub(1) as f64;
+        let lo = pos.min(last);
+        let hi = pos.max(last);
+        if lo >= region.start as f64
+            && hi < region.end as f64
+            && active_loop.is_none_or(|lp| {
+                if region.reverse {
+                    lo >= lp.start as f64
+                } else {
+                    hi < lp.end as f64
+                }
+            })
+        {
+            let read = region
+                .sample
+                .read_cached(client, lo as u64, out, mix, Some(decoded));
+            if region.reverse {
+                out.reverse();
+            }
+            d[0] = pos + dir * out.len() as f64;
+            return (read.missing, out.len(), false);
+        }
+    }
     let mut missing = 0u32;
     let mut rendered = 0usize;
     let mut ended = false;
+    // A linear step ramp reaches its maximum at an endpoint. Keep both
+    // four-frame margins and two guard frames for fractional positions.
+    // A full scratch read would repeatedly decode the next compressed block
+    // and evict the current one from this voice's one-block cache.
+    let win = if cfg.hqi == HqiMode::Perfect {
+        win
+    } else {
+        let travel = out.len().saturating_sub(1) as f64;
+        let peak = step_start.max(step_start + step_inc * travel).max(0.0) * spd;
+        let needed = ((peak * travel).ceil() as usize).saturating_add(10).max(16);
+        let len = win.len().min(needed);
+        win.split_at_mut(len).0
+    };
     let win_len = win.len() as i64;
+    // Monotone playback needs only one bounds and loop decision per span.
+    // Generate the positions by addition, preserving fractional pitch ramps
+    // exactly even for long samples. The scalar path handles all boundaries.
+    if cfg.hqi != HqiMode::Perfect
+        && out.len() <= 64
+        && pos < (1u64 << 52) as f64
+        && pos >= region.start as f64
+        && pos < region.end as f64
+    {
+        let mut positions = [0.0; 64];
+        let mut next = pos;
+        let mut last = pos;
+        let first = if region.reverse {
+            pos.floor() as i64 + 6 - win_len
+        } else {
+            pos.floor() as i64 - 4
+        };
+        for (i, x) in positions.iter_mut().take(out.len()).enumerate() {
+            last = next;
+            *x = next - first as f64;
+            next += dir * ((step_start + step_inc * i as f64) * spd).max(1e-6);
+        }
+        let (lo, hi) = (pos.min(last), pos.max(last));
+        if lo >= region.start as f64
+            && hi < region.end as f64
+            && lo >= (first + 4) as f64
+            && hi < (first + win_len - 5) as f64
+            && active_loop.is_none_or(|lp| {
+                if region.reverse {
+                    lo >= lp.start as f64
+                } else {
+                    hi < lp.end as f64
+                }
+            })
+        {
+            let missing = fill_window_looped(region, active_loop, client, mix, decoded, first, win);
+            if cfg.hqi == HqiMode::Standard {
+                for (frame, x) in out.iter_mut().zip(positions) {
+                    let i = x as usize;
+                    let t = (x - i as f64) as f32;
+                    if let Some([a, b]) = win.get(i..).and_then(|w| w.first_chunk::<2>()) {
+                        *frame = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+                    }
+                }
+            } else {
+                for (frame, x) in out.iter_mut().zip(positions) {
+                    *frame = kontra_voice::resample_frame(win, x, None);
+                }
+            }
+            d[0] = next;
+            return (missing, out.len(), false);
+        }
+    }
     let mut win_first = i64::MIN;
 
     for (i, frame) in out.iter_mut().enumerate() {
@@ -859,56 +957,43 @@ fn fill_window_looped(
     first: i64,
     win: &mut [[f32; 2]],
 ) -> u32 {
-    let mut missing = fill_window(region, client, mix, decoded, first, win);
-    let Some(lp) = active_loop else {
-        return missing;
+    let Some(lp) = active_loop.filter(|lp| lp.end > lp.start && lp.end <= i64::MAX as u64) else {
+        return fill_window(region, client, mix, decoded, first, win);
     };
-    let lp_start = i64::try_from(lp.start).unwrap_or(0);
-    let lp_end = i64::try_from(lp.end).unwrap_or(0);
-    let lp_len = lp_end - lp_start;
-    if lp_len <= 0 {
-        return missing;
-    }
-    let win_end = first.saturating_add(win.len() as i64);
-    if !region.reverse && win_end > lp_end && first < lp_end {
-        let split = usize::try_from(lp_end - first).unwrap_or(0).min(win.len());
-        let mut rem = win.get_mut(split..).unwrap_or_default();
-        let mut src_off = 0i64;
-        while !rem.is_empty() {
-            let chunk = usize::try_from(lp_len - src_off)
-                .unwrap_or(0)
-                .min(rem.len());
-            if chunk == 0 {
-                break;
-            }
-            let (head, tail) = rem.split_at_mut(chunk);
-            missing += region
-                .sample
-                .read_cached(
-                    client,
-                    (lp_start + src_off) as u64,
-                    head,
-                    mix,
-                    Some(decoded),
-                )
-                .missing;
-            rem = tail;
-            src_off = (src_off + chunk as i64) % lp_len;
-        }
-    } else if region.reverse && first < lp_start && win_end > lp_start {
-        let prefix = usize::try_from(lp_start - first)
-            .unwrap_or(0)
-            .min(win.len());
-        for (i, dst) in win.iter_mut().take(prefix).enumerate() {
-            let pos = first + i as i64;
-            let wrapped = lp_start + (pos - lp_start).rem_euclid(lp_len);
-            let mut one = [[0.0f32; 2]; 1];
-            missing += region
-                .sample
-                .read_cached(client, wrapped as u64, &mut one, mix, Some(decoded))
-                .missing;
-            *dst = one[0];
-        }
+    let start = lp.start as i64;
+    let end = lp.end as i64;
+    let len = end - start;
+    let last = first.saturating_add(win.len() as i64);
+    // Never decode a page only to overwrite it with wrapped taps. In
+    // particular, the streamer need not make post-loop pages resident.
+    let (mut wrapped, mut offset, mut missing) = if !region.reverse && first < end && end < last {
+        let (body, tail) = win.split_at_mut((end - first) as usize);
+        (
+            tail,
+            0,
+            fill_window(region, client, mix, decoded, first, body),
+        )
+    } else if region.reverse && first < start && start < last {
+        let (head, body) = win.split_at_mut((start - first) as usize);
+        (
+            head,
+            (first - start).rem_euclid(len),
+            fill_window(region, client, mix, decoded, start, body),
+        )
+    } else {
+        return fill_window(region, client, mix, decoded, first, win);
+    };
+    while !wrapped.is_empty() {
+        let n = usize::try_from(len - offset)
+            .unwrap_or(usize::MAX)
+            .min(wrapped.len());
+        let (head, tail) = wrapped.split_at_mut(n);
+        missing += region
+            .sample
+            .read_cached(client, lp.start + offset as u64, head, mix, Some(decoded))
+            .missing;
+        wrapped = tail;
+        offset = 0;
     }
     missing
 }
@@ -1047,6 +1132,137 @@ pub fn fold_sidechain_mods(
                 }
             }
             None => *pgm_gain *= factor,
+        }
+    }
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+    use kontra_stream::{BlobKey, Encoding, MemSource, SampleFmt, Store, StoreConfig};
+    use std::sync::Arc;
+
+    #[test]
+    fn loops_do_not_read_discarded_pages() {
+        let fmt = SampleFmt {
+            encoding: Encoding::F32,
+            channels: 1,
+        };
+        let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+        let key = BlobKey {
+            file: "window".into(),
+            offset: 0,
+            fmt,
+        };
+        let bytes = (0..3072)
+            .flat_map(|n| (n as f32 / 4096.0).to_le_bytes())
+            .collect();
+        let sample = store
+            .load(
+                &key,
+                Arc::new(MemSource::new(fmt, bytes)),
+                3072,
+                std::slice::from_ref(&(1024..2048)),
+            )
+            .unwrap();
+        let mut region = Region {
+            sample,
+            start: 0,
+            end: 3072,
+            loops: None,
+            reverse: false,
+            mix: None,
+            table: None,
+        };
+        let mut decoded = Decoded::new();
+        for reverse in [false, true] {
+            region.reverse = reverse;
+            for hqi in [HqiMode::Standard, HqiMode::High] {
+                let cfg = SourceConfig {
+                    hqi,
+                    ..Default::default()
+                };
+                for (step, inc) in [(0.73, 0.0), (1.29, -0.004), (1.1, 0.006)] {
+                    let mut state = [0.0; 6];
+                    state[0] = 1500.375;
+                    let mut out = [[0.0; 2]; 64];
+                    let status = render_sampler_hqi(
+                        &cfg,
+                        &mut state,
+                        &region,
+                        &store.client(),
+                        None,
+                        &mut decoded,
+                        &mut [[0.0; 2]; 512],
+                        1.0,
+                        step,
+                        inc,
+                        &mut out,
+                    );
+                    assert_eq!(status, (0, 64, false));
+                    let mut pos = 1500.375;
+                    for (i, frame) in out.iter().enumerate() {
+                        assert!((frame[0] - (pos / 4096.0) as f32).abs() < 1e-6);
+                        assert_eq!(frame[0], frame[1]);
+                        pos += (if reverse { -1.0 } else { 1.0 }) * (step + inc * i as f64);
+                    }
+                    assert_eq!(state[0], pos);
+                }
+            }
+        }
+        for reverse in [false, true] {
+            region.reverse = reverse;
+            for hqi in [HqiMode::Standard, HqiMode::High, HqiMode::Perfect] {
+                let cfg = SourceConfig {
+                    hqi,
+                    ..Default::default()
+                };
+                let mut state = [0.0; 6];
+                state[0] = if reverse { 2047.0 } else { 1024.0 };
+                let mut out = [[0.0; 2]; 64];
+                let status = render_sampler_hqi(
+                    &cfg,
+                    &mut state,
+                    &region,
+                    &store.client(),
+                    None,
+                    &mut decoded,
+                    &mut [[0.0; 2]; 512],
+                    1.0,
+                    1.0,
+                    0.0,
+                    &mut out,
+                );
+                assert_eq!(status, (0, 64, false));
+                assert_eq!(state[0], if reverse { 1983.0 } else { 1088.0 });
+                for (i, frame) in out.iter().enumerate() {
+                    let pos = if reverse { 2047 - i } else { 1024 + i };
+                    assert_eq!(*frame, [pos as f32 / 4096.0; 2]);
+                }
+            }
+        }
+        for (reverse, start, first) in [(false, 2040, 2044), (true, 1024, 1004)] {
+            region.reverse = reverse;
+            let lp = kontra_voice::Loop {
+                start,
+                end: start + 8,
+                ..Default::default()
+            };
+            let mut win = [[0.0; 2]; 24];
+            let missing = fill_window_looped(
+                &region,
+                Some(&lp),
+                &store.client(),
+                None,
+                &mut decoded,
+                first,
+                &mut win,
+            );
+            for (i, frame) in win.iter().enumerate() {
+                let position = start as i64 + (first + i as i64 - start as i64).rem_euclid(8);
+                assert_eq!(*frame, [position as f32 / 4096.0; 2]);
+            }
+            assert_eq!(missing, 0);
         }
     }
 }

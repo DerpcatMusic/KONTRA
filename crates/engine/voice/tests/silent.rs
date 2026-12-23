@@ -243,6 +243,21 @@ fn a_silent_voice_stays_active_and_counts_as_playing() {
 /// one never asks.
 #[test]
 fn a_silent_voice_does_not_read_its_source() {
+    struct OfflineTail(u64);
+
+    impl kontra_stream::Source for OfflineTail {
+        fn read(&self, first: u64, out: &mut [u8]) -> std::io::Result<()> {
+            if first < self.0 {
+                out.fill(0);
+                Ok(())
+            } else {
+                // Keep streamed pages absent deterministically so the I/O
+                // thread cannot race ahead of `full` under parallel CI load.
+                Err(std::io::Error::other("tail intentionally unstreamable"))
+            }
+        }
+    }
+
     let mut store = Store::new(StoreConfig {
         request_capacity: 1,
         ..StoreConfig::DEFAULT
@@ -250,18 +265,30 @@ fn a_silent_voice_does_not_read_its_source() {
     .unwrap();
     let client = store.client();
     let frames = 8 * PAGE_FRAMES;
-    let mut skipped = voice(
-        region(&mut store, frames, PAGE_FRAMES, Vec::new()).unwrap(),
-        1.0,
-        ZERO,
-        Ahdsr::GATE,
-    );
-    let mut full = voice(
-        region(&mut store, frames, PAGE_FRAMES, Vec::new()).unwrap(),
-        1.0,
-        ZERO,
-        Ahdsr::GATE,
-    );
+    let key = BlobKey {
+        file: "silent-offline-tail".into(),
+        offset: 0,
+        fmt: FMT,
+    };
+    let sample = store
+        .load(
+            &key,
+            Arc::new(OfflineTail(PAGE_FRAMES)),
+            frames,
+            std::slice::from_ref(&(0..PAGE_FRAMES)),
+        )
+        .unwrap();
+    let make_region = || Region {
+        mix: None,
+        table: None,
+        sample: sample.clone(),
+        start: 0,
+        end: frames,
+        loops: Region::pack_loops(Vec::new()),
+        reverse: false,
+    };
+    let mut skipped = voice(make_region(), 1.0, ZERO, Ahdsr::GATE);
+    let mut full = voice(make_region(), 1.0, ZERO, Ahdsr::GATE);
     let mut out = vec![[0.0; 2]; 3 * PAGE_FRAMES as usize];
     skipped.render(&mut Scratch::allocate(), &client, 0, &mut out);
     full.render_through_stages(&mut Scratch::allocate(), &client, 0, &mut out, |_, _| {});

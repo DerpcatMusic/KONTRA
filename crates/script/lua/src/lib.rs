@@ -415,6 +415,35 @@ impl Compiled {
         if let Some(g) = &entries.globals {
             let _ = g.raw_set("__host", false);
             let _ = g.raw_set("__editing", false);
+            // One bridge crossing per run. Keep individual host calls for
+            // tracing, statistics and hosts with custom group semantics.
+            let groups = lend.clone();
+            if let Ok(batch) =
+                lua.create_function(move |_, (id, allow, first, count): (i32, bool, i32, u8)| {
+                    let mut out = Text::EMPTY;
+                    groups.with(|lent| {
+                        let count = count.min(128);
+                        if first >= 0 && lent.host.group_run(id, first as u32, count, allow) {
+                            return;
+                        }
+                        for offset in 0..count {
+                            let group = i64::from(first) + i64::from(offset);
+                            let _ = lent.host.call(HostCall {
+                                action: Action::SetEventParArr,
+                                context: lent.context,
+                                ints: &[i64::from(id), 10, i64::from(allow), group],
+                                texts: &[],
+                                cells: &mut [],
+                                text_cells: &mut [],
+                                text_out: &mut out,
+                            });
+                        }
+                    });
+                    Ok(())
+                })
+            {
+                let _ = g.raw_set("__group_run", batch);
+            }
             let lend_begin = lend.clone();
             let checkpoints_begin = Arc::clone(&checkpoints);
             if let Ok(begin_run) = lua.create_function(move |_, thread: Thread| {
@@ -2559,6 +2588,29 @@ mod tests {
         assert_eq!(finish!(m, co, &mut log), Step::Done);
         assert_eq!(m.faults().bad_code, 0);
         log
+    }
+
+    #[test]
+    fn layer_runs_follow_edits_and_preserve_duplicate_writes() {
+        let log = run(
+            "function onNote(e)
+                assert(__group_run)
+                local kg = Program.layers[2].keygroups
+                playNote{e.note, 90, 0, layer=2}
+                kg[1].group = 9
+                kg[2].group = 9
+                kg[3].group = 10
+                removeLayerFromActiveIds(7, 2)
+            end",
+            Callbacks::NOTE,
+        );
+        let writes: Vec<_> = log
+            .0
+            .iter()
+            .filter(|(a, _)| *a == Action::SetEventParArr)
+            .map(|(_, args)| (args[2], args[3]))
+            .collect();
+        assert_eq!(writes, [(0, -1), (1, 3), (1, 4), (0, 9), (0, 9), (0, 10)]);
     }
 
     #[test]

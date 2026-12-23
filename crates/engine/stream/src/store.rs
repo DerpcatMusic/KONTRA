@@ -86,9 +86,23 @@ struct Shared {
 pub struct StreamClient {
     shared: Arc<Shared>,
     stats: Arc<InstanceStats>,
+    ahead_pages: usize,
 }
 
 impl StreamClient {
+    /// Share the speculative half of the cache among this engine's readers.
+    /// Called once between spans before the client is lent to voice workers.
+    pub fn set_voice_count(&mut self, voices: usize) {
+        self.ahead_pages = (self.shared.cache.len() / 2 / voices.max(1)).max(1);
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn lookahead_limit(&self, sample: &Sample) -> usize {
+        self.ahead_pages
+            .saturating_mul(sample.page_frames() as usize)
+    }
+
     pub(crate) fn cache(&self) -> &Cache {
         &self.shared.cache
     }
@@ -316,6 +330,7 @@ impl Store {
         StreamClient {
             shared: Arc::clone(&self.core.shared),
             stats: Arc::clone(&self.stats),
+            ahead_pages: usize::MAX,
         }
     }
 
@@ -1074,9 +1089,12 @@ impl<'a> Scheduler<'a> {
 fn clock(cache: &Cache, hand: &mut usize) -> u32 {
     let len = cache.len();
     let mut step = || {
-        let slot = (*hand % len) as u32;
+        let slot = *hand % len;
+        // Spread aging across fills. A full cache of freshly loaded pages
+        // otherwise loses every reference bit in one burst on first eviction.
+        cache.age((slot + len / 2) % len);
         *hand = hand.wrapping_add(1);
-        slot
+        slot as u32
     };
     (0..2 * len)
         .find_map(|_| {
@@ -1097,6 +1115,36 @@ mod tests {
     use crate::fmt::Encoding;
     use crate::sample::PAGE_FRAMES;
     use crate::source::MemSource;
+
+    #[test]
+    fn renewed_page_survives_first_cache_wrap() {
+        let cache = Cache::new(8, 8);
+        let mut hand = 0;
+        for i in 0..8 {
+            let slot = clock(&cache, &mut hand);
+            assert_eq!(slot, i);
+            cache.write(slot, u64::from(i), &[0; 8]);
+        }
+        cache.renew(0);
+        assert_eq!(clock(&cache, &mut hand), 1);
+        assert_eq!(hand, 10);
+    }
+
+    #[test]
+    fn lookahead_shares_are_local_to_each_engine_and_recover_after_release() {
+        let store = Store::new(StoreConfig {
+            cache_bytes: 96 * PAGE_FRAMES as usize * 8,
+            ..StoreConfig::DEFAULT
+        })
+        .unwrap();
+        let mut client = store.client();
+        let other = client.clone();
+        for (voices, pages) in [(0, 48), (16, 3), (1024, 1), (1, 48)] {
+            client.set_voice_count(voices);
+            assert_eq!(client.ahead_pages, pages);
+            assert_eq!(other.ahead_pages, usize::MAX);
+        }
+    }
 
     /// Registering samples one batch at a time must not walk the whole table
     /// per batch, yet dead entries must still be reclaimed.

@@ -1751,9 +1751,9 @@ fn routes_onto_one_script_knob_move_it_once_with_their_sums() {
     plan.knob_blends[3].base = 0.25;
     plan.knob_mods = vec![
         knob(7, 0, false),
+        knob(8, 3, false),
         knob(7, 1, false),
         knob(7, 2, true),
-        knob(8, 3, false),
     ];
     let mut engine = Engine::new(Arc::new(plan), store.client(), RATE);
     let mut all: Vec<(i32, f64, f64)> = Vec::new();

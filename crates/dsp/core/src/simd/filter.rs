@@ -526,10 +526,16 @@ fn huovilainen_block_avx2(
     });
 
     macro_rules! run_steps {
-        ($lp4:expr) => {{
+        ($lp4:expr, $resonant:expr) => {{
             let mut step = |frame: [f32; 2]| -> [f32; 2] {
                 let x = unsafe { load_stereo_ps(frame) };
-                let u = _mm_fmsub_ps(vlift, x, _mm_mul_ps(vk, s4));
+                // At zero resonance the saturator can run ahead of all four
+                // poles. Still store the final tap for the next cutoff edit.
+                let u = if $resonant {
+                    _mm_fmsub_ps(vlift, x, _mm_mul_ps(vk, s4))
+                } else {
+                    _mm_mul_ps(vlift, x)
+                };
                 let inv_q = _mm_rcp_ps(_mm_add_ps(_mm_mul_ps(u, u), v3));
                 let t = _mm_mul_ps(u, _mm_fmadd_ps(v_8thirds, inv_q, v_ninth));
                 let y0 = _mm_fmadd_ps(t, vg1, s0);
@@ -571,10 +577,11 @@ fn huovilainen_block_avx2(
         }};
     }
 
-    if lp4_only {
-        run_steps!(true);
-    } else {
-        run_steps!(false);
+    match (lp4_only, feedback == 0.0) {
+        (true, true) => run_steps!(true, false),
+        (false, true) => run_steps!(false, false),
+        (true, false) => run_steps!(true, true),
+        (false, false) => run_steps!(false, true),
     }
 
     let a = [s0, s1, s2, s3, s4].map(|v| unsafe { store_stereo_ps(v) });

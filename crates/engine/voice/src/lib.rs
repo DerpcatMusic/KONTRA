@@ -319,9 +319,10 @@ pub struct Voice {
     sample_rate: f32,
 }
 
-/// The buffers a voice renders through, one set for every voice an engine
-/// renders in turn: none holds anything between one chunk and the next.
+/// Buffers reused by voices rendered in turn. Only interpolation
+/// coefficients, independent of the sample and voice, persist across reads.
 pub struct Scratch {
+    exact_rows: Box<[resample::ExactRow]>,
     /// Source frames read before interpolation.
     window: Box<[[f32; 2]]>,
     /// The frames a loop crossfade blends in.
@@ -338,6 +339,7 @@ impl Scratch {
     pub fn allocate() -> Self {
         let buffer = || vec![[0.0; 2]; SCRATCH].into_boxed_slice();
         Self {
+            exact_rows: resample::ExactRow::allocate(),
             window: buffer(),
             // A crossfade may span a whole read ahead.
             partner: vec![[0.0; 2]; AHEAD].into_boxed_slice(),
@@ -1167,15 +1169,16 @@ impl Voice {
                 };
                 if let Some(sp) = sample_pos {
                     if !region.sample.is_all_pinned()
-                        && (self.missing > 0
-                            || self.last_prefetch_released.is_some()
+                        && (self.last_prefetch_released.is_some()
                             || pos_i64 < self.last_prefetch_pos
                             || pos_i64 >= self.last_prefetch_pos.saturating_add(512))
                     {
                         region.runs_with(
                             &self.loops,
                             pos_i64,
-                            LOOKAHEAD as usize,
+                            (LOOKAHEAD as usize)
+                                .min(client.lookahead_limit(&region.sample))
+                                .max(AHEAD),
                             None,
                             |off, run| {
                                 prefetch_run(&region.sample, client, run, now + off as u64, 1.0);
@@ -1192,6 +1195,9 @@ impl Voice {
                             .mix_scaled_cached(sp, out, gl, gr, &mut self.decoded[0])
                     {
                         self.missing += u64::from(read.missing);
+                        if read.missing != 0 {
+                            self.last_prefetch_pos = i64::MIN;
+                        }
                         self.env.skip_sustain(out.len());
                         self.silent_tail = 0;
                         self.elapsed += n;
@@ -1224,12 +1230,17 @@ impl Voice {
             let from_i64 = from as i64;
             let need_prefetch = stretched
                 || self.mode == RenderMode::Offline
-                || self.missing > 0
                 || self.last_prefetch_released != released
                 || from_i64 < self.last_prefetch_pos
                 || from_i64 >= self.last_prefetch_pos.saturating_add(512);
             if need_prefetch {
-                let ahead = (LOOKAHEAD * step) as usize + (cur - from) as usize;
+                // At slow pitches, reach the next 512-frame prefetch check
+                // plus interpolation and decode margin before advancing.
+                let urgent = AHEAD.max(512 + (step * 128.0).ceil() as usize);
+                let ahead = ((LOOKAHEAD * step) as usize)
+                    .min(client.lookahead_limit(sample))
+                    .max(urgent)
+                    + (cur - from) as usize;
                 let inv_step = 1.0 / step;
                 region.runs_with(&self.loops, from_i64, ahead, released, |offset, run| {
                     // The voice reaches this run `offset` source frames from now.
@@ -1495,6 +1506,11 @@ impl Voice {
                 self.read_window(scratch, client, &region, n, cursor, ramp)
             };
             let chunk_missing = self.missing != missing_before;
+            if chunk_missing {
+                // Retry on the next span only. A historical miss must not
+                // force a full lookahead walk for the rest of this note.
+                self.last_prefetch_pos = i64::MIN;
+            }
             let limit = filled.min(out.len().saturating_sub(done));
             if limit > 0
                 && !silent
@@ -1953,7 +1969,16 @@ impl Voice {
             return 0;
         };
         let window = Self::window_slice(&self.ahead, &scratch.window, buf, span);
-        interpolate_window(window, &mut scratch.raw, lo, n, cursor, ramp, bank)
+        interpolate_window(
+            window,
+            &mut scratch.raw,
+            lo,
+            n,
+            cursor,
+            ramp,
+            bank,
+            &mut scratch.exact_rows,
+        )
     }
 }
 

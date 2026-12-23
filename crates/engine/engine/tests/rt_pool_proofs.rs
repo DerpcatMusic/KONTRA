@@ -414,6 +414,39 @@ fn multi_bus_with_outgoing_sends_and_dependent_target_bus_is_bit_exact() {
 }
 
 #[test]
+fn saturated_layer_queues_never_allocate_in_process() {
+    let reader = TEST_ISOLATION.read().unwrap_or_else(|e| e.into_inner());
+    let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+    let zone = Zone::new(
+        Region {
+            sample: load_sine_sample(&mut store, 220.0),
+            start: 0,
+            end: 48_000,
+            loops: None,
+            mix: None,
+            table: None,
+            reverse: false,
+        },
+        60,
+        RATE,
+    );
+    let mut plan = Plan::new(vec![zone; 128], 32);
+    plan.steal_whole_groups = false;
+    let mut engine = Engine::new(Arc::new(plan), store.client(), RATE);
+    let mut out = [[0.0; 2]; 8];
+    engine.process(&mut out, &[]);
+    drop(reader);
+    let ((), allocations) = count_all_thread_allocs(|| {
+        for block in 1..=16 {
+            engine.process(&mut out, &[note_on(block * 8, 60, block as i32)]);
+        }
+    });
+    assert!(engine.stats().voices_stolen > 1000);
+    assert!(engine.stats().voices_cut > 1000);
+    assert_eq!(allocations, 0);
+}
+
+#[test]
 fn parallel_voice_chunks_on_real_engine_voices_deterministic_and_zero_alloc() {
     const VOICE_ENGINES: usize = 32;
     let reader = TEST_ISOLATION.read().unwrap_or_else(|e| e.into_inner());

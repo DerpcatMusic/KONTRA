@@ -645,7 +645,7 @@ impl Engine {
     pub(crate) fn refresh_moved_routes(&mut self) {
         match self.routes_moved.take() {
             Some((_, true)) => self.refresh_all(None),
-            Some((g, false)) => self.refresh_voices(None, |_, zone| zone.group as usize == g),
+            Some((g, false)) => self.refresh_group_voices(g),
             None => {}
         }
     }
@@ -710,7 +710,12 @@ impl Engine {
                         && let Ok(gi) = usize::try_from(group)
                         && let Some(g) = self.groups.get(gi)
                     {
-                        for s in self.voices.iter_mut().filter(|s| s.voice.is_active()) {
+                        for s in self
+                            .voices
+                            .iter_mut()
+                            .take(self.live_end)
+                            .filter(|s| s.voice.is_active())
+                        {
                             if let Some(z) = self
                                 .plan
                                 .zones
@@ -748,7 +753,7 @@ impl Engine {
                 kontra_behaviour::source_mode::source_par_set(&mut g.held, orig, sp, value);
                 if let Some(g) = self.groups.get(gi) {
                     let unit = self.extras.group_speed_unit.get(gi).copied().unwrap_or(0);
-                    for s in self.voices.iter_mut().filter(|s| {
+                    for s in self.voices.iter_mut().take(self.live_end).filter(|s| {
                         s.voice.is_active()
                             && !s
                                 .note
@@ -968,7 +973,7 @@ impl Engine {
             }
         };
         if set && let Ok(g) = u32::try_from(group) {
-            self.refresh_voices(None, |_, zone| zone.group == g);
+            self.refresh_group_voices(g as usize);
         }
         set
     }
@@ -1187,7 +1192,7 @@ impl Engine {
                 if par == EnginePar::EnvAhd || par.env_unit_index().is_some() {
                     self.refresh_group_envelopes(gid);
                 } else {
-                    self.refresh_voices(None, |_, zone| zone.group == gid);
+                    self.refresh_group_voices(gid as usize);
                 }
             }
             return handled;
@@ -1221,7 +1226,10 @@ impl Engine {
     }
 
     fn refresh_group_envelopes(&mut self, group_id: u32) {
-        for i in 0..self.voices.len() {
+        let mut next = self.first_group_slot(group_id as usize);
+        while next < self.live_end {
+            let i = next;
+            next = self.group_slots.next(i);
             let target = self.voices.get(i).and_then(|slot| {
                 let zone = slot
                     .voice

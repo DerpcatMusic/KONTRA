@@ -221,12 +221,6 @@ impl DspUnit {
                     (Self::Tremolo(u, rate), K::Tremolo(k)) => u.set(tremolo(*k, tempo), *rate),
                     (Self::MultibandComp(u, rate), K::MultibandComp(k)) => u.set(multiband_comp(*k), *rate),
                     (Self::SurroundPanner(u, rate), K::SurroundPanner(k)) => u.set(surround_panner(*k), *rate),
-                    (Self::ReverbDelight(u), K::ReverbDelight(k)) => u.set(reverb_delight(*k, tempo)),
-                    (Self::Superfast100(u), K::Superfast100(k)) => u.set(superfast100(*k)),
-                    (Self::Chainsaw(u), K::Chainsaw(k)) => u.set(chainsaw(*k)),
-                    (Self::EpPreamps(u), K::EpPreamps(k)) => u.set(ep_preamps(*k, tempo)),
-                    (Self::Fuzz(u), K::Fuzz(k)) => u.set(fuzz(*k)),
-                    (Self::BigFuzz(u), K::BigFuzz(k)) => u.set(big_fuzz(*k)),
                     (Self::Strip(c, s, rate, mode), K::Strip(ir::Strip { compressor: ck, shaper: sk })) => {
                         *mode = ck.link_mode;
                         c.set(compressor(*ck), *rate);
@@ -267,6 +261,10 @@ impl DspUnit {
                 Rotary / Rotary => rotary,
                 StereoDetune / StereoDetune => stereo_detune,
                 ReverseGrain / ReverseGrain => reverse_grain,
+                Superfast100 / Superfast100 => superfast100,
+                Chainsaw / Chainsaw => chainsaw,
+                Fuzz / Fuzz => fuzz,
+                BigFuzz / BigFuzz => big_fuzz,
             ]
             tempo: [
                 Notches / Notches => notches,
@@ -278,6 +276,8 @@ impl DspUnit {
                 BeatMasher / BeatMasher => beat_masher,
                 BeatSlicer / BeatSlicer => beat_slicer,
                 TransposeStretch / TransposeStretch => transpose_stretch,
+                ReverbDelight / ReverbDelight => reverb_delight,
+                EpPreamps / EpPreamps => ep_preamps,
             ]
         }
     }
@@ -303,22 +303,10 @@ impl DspUnit {
             $(Self::$V(u) => u.written(),)*
             _ => 0.0,
         } }; }
-        wr!(
-            Space,
-            Notches,
-            ModDelay,
-            WowFlutter,
-            DualDelay,
-            Shifter,
-            Ensemble,
-            CombBank,
-            Rotary,
-            Gater,
-            BeatMasher,
-            BeatSlicer,
-            ReverseGrain,
-            TransposeStretch
-        )
+        wr! {
+            Space, Notches, ModDelay, WowFlutter, DualDelay, Shifter, Ensemble, CombBank, Rotary,
+            Gater, BeatMasher, BeatSlicer, ReverseGrain, TransposeStretch
+        }
     }
 
     pub fn idle(&mut self, silence: &mut [[f32; 2]]) {
@@ -330,19 +318,10 @@ impl DspUnit {
             $(Self::$V(u) => u.idle(len),)*
             _ => {}
         } }; }
-        idl!(
-            Notches,
-            ModDelay,
-            WowFlutter,
-            DualDelay,
-            CombBank,
-            Rotary,
-            Gater,
-            BeatMasher,
-            BeatSlicer,
-            ReverseGrain,
-            TransposeStretch
-        );
+        idl! {
+            Notches, ModDelay, WowFlutter, DualDelay, CombBank, Rotary, Gater, BeatMasher,
+            BeatSlicer, ReverseGrain, TransposeStretch
+        };
     }
 
     #[must_use]
@@ -878,12 +857,6 @@ pub fn processor(slot: Option<&ir::Effect>, rate: u32, impulses: &Responses<'_>)
                 Some(K::Tremolo(t)) => wet(DspUnit::Tremolo(Box::new(Tremolo::new(tremolo(*t, 120.0), rate)), rate)),
                 Some(K::MultibandComp(m)) => wet(DspUnit::MultibandComp(Box::new(MultibandComp::new(multiband_comp(*m), rate)), rate)),
                 Some(K::SurroundPanner(s)) => wet(DspUnit::SurroundPanner(Box::new(SurroundPanner::new(surround_panner(*s), rate)), rate)),
-                Some(K::ReverbDelight(r)) => wet(DspUnit::ReverbDelight(Box::new(ReverbDelight::new(reverb_delight(*r, 120.0), rate)))),
-                Some(K::Superfast100(s)) => wet(DspUnit::Superfast100(Box::new(Superfast100::new(superfast100(*s), rate)))),
-                Some(K::Chainsaw(c)) => wet(DspUnit::Chainsaw(Box::new(Chainsaw::new(chainsaw(*c), rate)))),
-                Some(K::EpPreamps(e)) => wet(DspUnit::EpPreamps(Box::new(EpPreamps::new(ep_preamps(*e, 120.0), rate)))),
-                Some(K::Fuzz(f)) => wet(DspUnit::Fuzz(Box::new(Fuzz::new(fuzz(*f), rate)))),
-                Some(K::BigFuzz(f)) => wet(DspUnit::BigFuzz(Box::new(BigFuzz::new(big_fuzz(*f), rate)))),
                 Some(K::SpectralMorph(m)) => {
                     let mut u = SpectralMorph::new(spectral_morph(m), rate);
                     if let Some(fp) = &m.fingerprints {
@@ -901,11 +874,13 @@ pub fn processor(slot: Option<&ir::Effect>, rate: u32, impulses: &Responses<'_>)
     make_wet! {
         plain: [
             Scanner => scanner, Cascade => cascade, Rotary => rotary, ReverseGrain => reverse_grain,
-            StereoDetune => stereo_detune, Wah => wah,
+            StereoDetune => stereo_detune, Wah => wah, Superfast100 => superfast100,
+            Chainsaw => chainsaw, Fuzz => fuzz, BigFuzz => big_fuzz,
         ]
         tempo: [
             Shifter => shifter, Phaser => phaser, Notches => notches, Gater => gater,
             BeatMasher => beat_masher, BeatSlicer => beat_slicer, TransposeStretch => transpose_stretch,
+            ReverbDelight => reverb_delight, EpPreamps => ep_preamps,
         ]
         drive: [ AmpStack => amp_stack, Cabinet => cabinet, ColorSat => color_sat ]
     }
@@ -933,24 +908,46 @@ fn shaper_silent(s: &ir::Shaper) -> bool {
         .any(|(stage, section)| stage == ir::Stage::Out && section.num == [0.0; 3])
 }
 
-/// Frames of delay a slot's oversampled stages add; aligns parallel buses so a
-/// saturated one (Pop Punk's Supercharger GT) does not comb-filter the dry ones.
-#[must_use]
-pub fn latency(kind: &ir::EffectKind, rate: u32) -> u32 {
-    use ir::EffectKind as K;
-    let halfband2 = kontra_dsp::core::simd::drive::Halfband2x::latency(rate);
-    let halfband = kontra_dsp::core::Halfband::latency(rate);
-    match kind {
-        K::Shaper(s) if shaper_silent(s) => 0,
-        K::Strip(s) if shaper_silent(&s.shaper) => 0,
-        K::ColorSat(c) if c.mix <= 0.0 => 0,
-        K::Shaper(_) | K::Strip(_) | K::ColorSat(_) => halfband2,
-        K::AmpStack(_) | K::Superfast100(_) | K::Chainsaw(_) => halfband,
-        K::EpPreamps(_) | K::Fuzz(_) | K::BigFuzz(_) => halfband,
-        // The converter's 8-frame dry ring: 4 host frames inside the 2x halfband up to 48 kHz.
-        K::Crush(c) if c.converter.is_some() && rate <= 48_000 => halfband + 4,
-        K::Crush(c) if c.converter.is_some() => 8,
-        _ => 0,
+/// Identity delays measured once when preparing the parallel bus graph.
+#[derive(Clone, Copy)]
+pub struct OversamplingDelays {
+    rate: u32,
+    halfband: u32,
+    halfband2: u32,
+}
+
+impl OversamplingDelays {
+    #[must_use]
+    pub fn measure(rate: u32) -> Self {
+        Self {
+            rate,
+            halfband: kontra_dsp::core::Halfband::latency(rate),
+            halfband2: kontra_dsp::core::simd::drive::Halfband2x::latency(rate),
+        }
+    }
+
+    /// Frames of delay a slot's oversampled stages add; aligns parallel buses so a
+    /// saturated one (Pop Punk's Supercharger GT) does not comb-filter the dry ones.
+    #[must_use]
+    pub fn latency(self, kind: &ir::EffectKind) -> u32 {
+        use ir::EffectKind as K;
+        let Self {
+            rate,
+            halfband,
+            halfband2,
+        } = self;
+        match kind {
+            K::Shaper(s) if shaper_silent(s) => 0,
+            K::Strip(s) if shaper_silent(&s.shaper) => 0,
+            K::ColorSat(c) if c.mix <= 0.0 => 0,
+            K::Shaper(_) | K::Strip(_) | K::ColorSat(_) => halfband2,
+            K::AmpStack(_) | K::Superfast100(_) | K::Chainsaw(_) => halfband,
+            K::EpPreamps(_) | K::Fuzz(_) | K::BigFuzz(_) => halfband,
+            // The converter's 8-frame dry ring: 4 host frames inside the 2x halfband up to 48 kHz.
+            K::Crush(c) if c.converter.is_some() && rate <= 48_000 => halfband + 4,
+            K::Crush(c) if c.converter.is_some() => 8,
+            _ => 0,
+        }
     }
 }
 

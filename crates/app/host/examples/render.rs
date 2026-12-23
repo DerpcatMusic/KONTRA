@@ -87,7 +87,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let t = std::time::Instant::now();
-    let mut store = Store::new(StoreConfig::DEFAULT)?;
+    let mut config = StoreConfig::DEFAULT;
+    // Offline diagnostic reference for distinguishing cache pressure from DSP.
+    if let Ok(mib) = std::env::var("KONTRA_CACHE_MIB") {
+        config.cache_bytes = mib.parse::<usize>()?.clamp(1, 1024) << 20;
+    }
+    let mut store = Store::new(config)?;
     let mut ir = kontra_host::instrument::read(&path)?;
     // KONTRA_SCRIPT_SOURCE=<dir>: script n's source is replaced by <dir>/n.ksp
     // when that file exists (edit a dump, add messages, render again).
@@ -324,8 +329,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     // A quarter second after load before the first note, as a player gives
     // a program: a script may wait while it loads (UVI `onLoad`).
-    let mut silent = vec![[0.0f32; 2]; 512];
-    for _ in 0..RATE as usize / 4 / 512 {
+    let frames: usize = match std::env::var("KONTRA_BLOCK").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("512") => 512,
+        Ok("256") => 256,
+        Ok("128") => 128,
+        Ok("64") => 64,
+        Ok("32") => 32,
+        _ => return Err("KONTRA_BLOCK must be 32, 64, 128, 256 or 512".into()),
+    };
+    let mut silent = vec![[0.0f32; 2]; frames];
+    for _ in 0..RATE as usize / 4 / frames {
         engine.process(&mut silent, &[]);
         install_requests(&mut engine, &plan, &stream);
     }
@@ -350,12 +363,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         };
         if at > 0.0 {
-            timed_controls.push(((at * RATE as f32) as usize / 512, slot, id, value));
+            timed_controls.push(((at * RATE as f32) as usize / frames, slot, id, value));
             continue;
         }
         println!("control {name} (script {slot}, id {id}) := {value}");
         engine.set_control(slot, id, value);
-        for _ in 0..RATE as usize / 4 / 512 {
+        for _ in 0..RATE as usize / 4 / frames {
             engine.process(&mut silent, &[]);
             install_requests(&mut engine, &plan, &stream);
         }
@@ -382,7 +395,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         println!("widget {name} (script {slot}, number {n}) := {value}");
         engine.set_widget(slot, n, value, None);
-        for _ in 0..RATE as usize / 4 / 512 {
+        for _ in 0..RATE as usize / 4 / frames {
             engine.process(&mut silent, &[]);
             install_requests(&mut engine, &plan, &stream);
         }
@@ -402,7 +415,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let env = |name: &str| std::env::var(name).ok()?.parse::<f32>().ok();
     let velocity = env("KONTRA_VELOCITY").unwrap_or(100.0) / 127.0;
     let hold_s = env("KONTRA_HOLD").unwrap_or(1.5);
-    let hold = (hold_s * RATE as f32) as usize / 512;
+    let hold = (hold_s * RATE as f32) as usize / frames;
     let on = Timed {
         at: SampleTime(0),
         body: Event::NoteOn {
@@ -430,7 +443,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .filter_map(|c| c.trim().parse().ok())
         .collect();
     let mut audio = Vec::new();
-    let mut block = vec![[0.0f32; 2]; 512];
+    let mut block = vec![[0.0f32; 2]; frames];
     // Time inside `Engine::process` alone (not disk waits): the render's CPU.
     let mut busy = std::time::Duration::ZERO;
     // The slowest block and its index: the Peak readout's worst case.
@@ -532,26 +545,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // with KONTRA_LIVE=1 and a cold page cache, late pages show as missing).
     let cc_off: Vec<_> = cc.iter().copied().chain([off]).collect();
     let chords = std::env::var_os("KONTRA_CHORDS").is_some();
-    let hold = if chords { 64 * 12 + 24 } else { hold };
+    let chord_blocks = 6144 / frames;
+    let hold = if chords { 66 * chord_blocks } else { hold };
     let keys = |step: usize| (0..4).map(move |i| 36 + ((step * 7 + i * 5) % 60) as u8);
     // KONTRA_TAIL: seconds rendered after the key-up (2); the voices left
     // at the end are printed with their state.
     let tail = env("KONTRA_TAIL").unwrap_or(2.0);
-    let tail_blocks = (tail * RATE as f32 / 512.0) as usize;
+    let tail_blocks = (tail * RATE as f32 / frames as f32) as usize;
+    // KONTRA_PROFILE=1 records each callback including note-on and release.
+    let profile = std::env::var_os("KONTRA_PROFILE").is_some();
+    engine.set_stage_timing(profile);
+    let detail = profile && std::env::var_os("KONTRA_DETAIL").is_some();
+    engine.dispatch_ns = detail.then_some([0; 5]);
+    let mut details = Vec::with_capacity(if detail { hold + tail_blocks } else { 0 });
+    if detail {
+        let _ = kontra_lua::probe::take();
+        let _ = kontra_stream::Sample::take_misses();
+    }
+    let mut callbacks = Vec::with_capacity(if profile { hold + tail_blocks } else { 0 });
     for n in 0..(hold + tail_blocks) {
-        let step = n / 12;
-        let chord: Vec<Timed<Event>> = if chords && n % 12 == 0 && step < 64 {
+        let step = n / chord_blocks;
+        let chord: Vec<Timed<Event>> = if chords && n.is_multiple_of(chord_blocks) && step < 66 {
             let offs = (step.checked_sub(2).into_iter().flat_map(keys)).map(|k| {
                 Event::NoteOff(HostPattern {
                     key: i32::from(k),
                     ..pattern
                 })
             });
-            let ons = keys(step).map(|key| Event::NoteOn {
-                note: HostNote { key, ..host },
-                velocity: velocity.into(),
-                tune: 0.0,
-            });
+            let ons = keys(step)
+                .take(if step < 64 { 4 } else { 0 })
+                .map(|key| Event::NoteOn {
+                    note: HostNote { key, ..host },
+                    velocity: velocity.into(),
+                    tune: 0.0,
+                });
             (offs.chain(ons))
                 .map(|body| Timed {
                     at: SampleTime(0),
@@ -565,16 +592,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ if chords => &chord,
             0 => &first,
             // A one-second hold lands on the controllers' block: send both.
-            n if n == RATE as usize / 512 && n == hold => cc_off.as_slice(),
-            n if n == RATE as usize / 512 => cc.as_slice(),
+            n if n == RATE as usize / frames && n == hold => cc_off.as_slice(),
+            n if n == RATE as usize / frames => cc.as_slice(),
             n if n == hold => std::slice::from_ref(&off),
             _ => &[],
         };
         let now = engine.now().0;
         let ridden: Vec<Timed<Event>> = (rides.iter())
-            .filter(|r| r.0 > 0 && r.0 / 512 == n)
+            .filter(|r| r.0 > 0 && r.0 / frames == n)
             .map(|&(frame, body)| Timed {
-                at: SampleTime(now + (frame % 512) as u64),
+                at: SampleTime(now + (frame % frames) as u64),
                 body,
             })
             .chain(input.iter().copied())
@@ -591,17 +618,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let processing = std::time::Instant::now();
         engine.process(&mut block, input);
-        busy += processing.elapsed();
-        slowest = slowest.max((processing.elapsed(), n));
+        let elapsed = processing.elapsed();
+        busy += elapsed;
+        slowest = slowest.max((elapsed, n));
+        if let Some(times) = engine.dispatch_ns {
+            details.push((
+                times,
+                kontra_lua::probe::take(),
+                kontra_stream::Sample::take_misses(),
+            ));
+        }
+        if profile {
+            callbacks.push((
+                elapsed,
+                n,
+                input.len(),
+                engine.active_voices(),
+                engine.last_stage_ns(),
+            ));
+        }
         if timed_controls.iter().any(|c| c.0 + 1 == n) {
-            let us = processing.elapsed().as_secs_f64() * 1e6;
+            let us = elapsed.as_secs_f64() * 1e6;
             println!("  block {n} after a control's edits: {us:.1} µs");
         }
         install_requests(&mut engine, &plan, &stream);
-        // KONTRA_TRACE_VOICES=1: every voice in the first 15 blocks (160 ms):
+        // KONTRA_TRACE_VOICES=1: every voice in the first 15 blocks:
         // zone, group, envelope stage and level, gain and last peak.
         if n < 15 && std::env::var_os("KONTRA_TRACE_VOICES").is_some() {
-            let t = (n + 1) as f64 * 512.0 / f64::from(RATE);
+            let t = (n + 1) as f64 * frames as f64 / f64::from(RATE);
             for v in engine.inspect_voices() {
                 let group = plan.zones.get(v.zone).map(|z| z.group);
                 println!(
@@ -614,12 +658,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // (`pos  seconds  zone  frames`); the slope is its pitch, for sounds
         // too noisy to pitch-track.
         if std::env::var_os("KONTRA_POSITIONS").is_some() {
-            let t = (n + 1) as f64 * 512.0 / f64::from(RATE);
+            let t = (n + 1) as f64 * frames as f64 / f64::from(RATE);
             for (zone, at, _) in engine.voices() {
                 println!("pos\t{t:.5}\t{zone}\t{at:.3}");
             }
         }
-        if n == 0 || n == 3 * RATE as usize / 512 {
+        if n == 0 || n == 3 * RATE as usize / frames {
             let during: Vec<_> = engine
                 .action_calls()
                 .into_iter()
@@ -630,7 +674,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .collect();
             println!("  calls by block {n}: {during:?}");
         }
-        if n == 1 || n == RATE as usize / 512 + 1 || n == 2 * RATE as usize / 512 + 20 {
+        if n == 1 || n == RATE as usize / frames + 1 || n == 2 * RATE as usize / frames + 20 {
             println!(
                 "  block {n}: {} voices, {} playing, controllers {:?}",
                 engine.active_voices(),
@@ -649,7 +693,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         if live {
-            let period = std::time::Duration::from_secs_f64(512.0 / f64::from(RATE));
+            let period = std::time::Duration::from_secs_f64(frames as f64 / f64::from(RATE));
             std::thread::sleep(period.saturating_sub(started.elapsed()));
         }
         audio.extend_from_slice(&block);
@@ -663,7 +707,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         (s.iter().flatten().map(|x| x * x).sum::<f32>() / (2 * s.len().max(1)) as f32).sqrt()
     };
     // The last half second held, and 0.1..0.6 s after the key-up.
-    let (r, up) = (RATE as usize, hold * 512);
+    let (r, up) = (RATE as usize, hold * frames);
     let at = |frame: usize| frame as f32 / RATE as f32;
     let (held, gone) = (up.saturating_sub(r / 2), up + r / 10);
     println!(
@@ -677,6 +721,51 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         rms(gone, gone + r / 2)
     );
     println!("peak {peak:.3}, {:?}", engine.stats());
+    if detail {
+        println!("stream {:?}", stream.stats());
+        println!(
+            "detail block vm_us zones_us limits_us slot_us rack_us lua_us gc_us absent requested raced decode"
+        );
+        for (index, (times, lua, [absent, requested, raced, decode])) in details.iter().enumerate()
+        {
+            let [vm, zones, limits, slot, rack] = times.map(|ns| ns as f64 / 1000.0);
+            let lua_us = lua.run_ns as f64 / 1000.0;
+            let gc_us = lua.gc_ns as f64 / 1000.0;
+            println!(
+                "detail {index} {vm:.2} {zones:.2} {limits:.2} {slot:.2} {rack:.2} {lua_us:.2} {gc_us:.2} {absent} {requested} {raced} {decode}"
+            );
+        }
+    }
+    if !callbacks.is_empty() {
+        let deadline = block.len() as f64 / f64::from(RATE);
+        let misses = callbacks
+            .iter()
+            .filter(|c| c.0.as_secs_f64() > deadline)
+            .count();
+        println!(
+            "callback_us block events voices script_us mod_us voice_us voice_fx_us group_us bus_us"
+        );
+        for &(time, index, events, voices, stages) in &callbacks {
+            let [script, modulation, voice, fx, group, bus] = stages.map(|ns| ns as f64 / 1000.0);
+            let us = time.as_secs_f64() * 1e6;
+            println!(
+                "{us:.2} {index} {events} {voices} {script:.2} {modulation:.2} {voice:.2} {fx:.2} {group:.2} {bus:.2}"
+            );
+        }
+        callbacks.sort_unstable_by_key(|c| c.0);
+        let percentile = |p: usize| {
+            callbacks
+                .get((callbacks.len() * p).div_ceil(100) - 1)
+                .map_or(0.0, |c| c.0.as_secs_f64() * 1e6)
+        };
+        println!(
+            "callbacks {} p50 {:.1} us p95 {:.1} us p99 {:.1} us over budget {misses}",
+            callbacks.len(),
+            percentile(50usize),
+            percentile(95),
+            percentile(99)
+        );
+    }
     let seconds = audio.len() as f64 / f64::from(RATE);
     println!(
         "render cpu {:.1} ms for {seconds:.1} s of audio: rtf {:.5}",

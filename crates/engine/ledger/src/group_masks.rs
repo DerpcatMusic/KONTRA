@@ -58,6 +58,26 @@ impl GroupMasks {
         }
     }
 
+    /// Update one contiguous range without changing padding or adjacent notes.
+    pub fn set_run(&mut self, slot: usize, first: usize, count: usize, allowed: bool) {
+        let end = first.saturating_add(count).min(self.groups);
+        if first >= end {
+            return;
+        }
+        let row = self.row(slot);
+        for i in first / 64..=(end - 1) / 64 {
+            let Some(word) = row.get_mut(i) else { break };
+            let low = first.saturating_sub(i * 64);
+            let high = (end - i * 64).min(64);
+            let mask = (u64::MAX << low) & (u64::MAX >> (64 - high));
+            if allowed {
+                *word |= mask;
+            } else {
+                *word &= !mask;
+            }
+        }
+    }
+
     pub fn allows(&self, slot: usize, group: u32) -> bool {
         let g = group as usize;
         self.bits
@@ -70,6 +90,23 @@ impl GroupMasks {
 mod tests {
     use super::*;
     use kontra_vm::event;
+
+    #[test]
+    fn runs_match_individual_writes_across_words_and_rows() {
+        for first in [0, 1, 63, 64, 65, 127, 128, 130, 131] {
+            for count in [0, 1, 2, 63, 64, 65, 128] {
+                let mut a = GroupMasks::new(3, 130);
+                let mut b = GroupMasks::new(3, 130);
+                for allowed in [false, true] {
+                    a.set_run(1, first, count, allowed);
+                    for n in first..first + count {
+                        b.set(1, n as i32, allowed);
+                    }
+                    assert_eq!(a.bits, b.bits);
+                }
+            }
+        }
+    }
 
     #[test]
     fn group_masks() {

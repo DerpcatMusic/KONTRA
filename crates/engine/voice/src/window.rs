@@ -3,8 +3,7 @@
 use kontra_stream::{Mix, StreamClient};
 
 use crate::resample::{
-    BANK_PHASES, SINC_LOBES, SINC_TABLE, SINC_TABLE_LEN, SincBank, hermite_stereo, sinc_at,
-    sinc_half_for, sinc_params,
+    BANK_PHASES, ExactRow, SincBank, hermite_stereo, sinc_half_for, sinc_params,
 };
 use crate::zone::{Loops, Region};
 use crate::{SCRATCH, Scratch};
@@ -200,6 +199,7 @@ pub(crate) fn window_frames(
 
 /// Interpolates `n` frames from `window` (starting at unrolled position `lo`)
 /// into `raw` along the cursor `(base, frames, first_step)` and `ramp`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn interpolate_window(
     window: &[[f32; 2]],
     raw_buf: &mut [[f32; 2]],
@@ -208,6 +208,7 @@ pub(crate) fn interpolate_window(
     (base, frames, first_step): (f64, u64, f64),
     ramp: Ramp,
     cached_bank: Option<&'static SincBank>,
+    rows: &mut [ExactRow],
 ) -> usize {
     // Fast paths for constant step (`ramp.per_frame == 0.0`): unity copy,
     // SIMD Hermite (`step <= 1.0`), or SIMD banked sinc (`step > 1.0`).
@@ -334,21 +335,11 @@ pub(crate) fn interpolate_window(
             else {
                 break;
             };
-            let k = (SINC_TABLE_LEN as f64 / SINC_LOBES as f64 * scale) as f32;
-            let (frac, half) = (frac as f32, half as f32);
-            let (mut acc_l, mut acc_r, mut w_sum) = (0.0f32, 0.0f32, 0.0f32);
-            for (j, t) in taps.iter().enumerate() {
-                let w = sinc_at(&SINC_TABLE, k, (j as f32 - half - frac).abs());
-                acc_l += t[0] * w;
-                acc_r += t[1] * w;
-                w_sum += w;
-            }
+            let Some(value) = ExactRow::filter(rows, taps, scale, frac as f32) else {
+                break;
+            };
             if let Some(frame) = raw_buf.get_mut(i) {
-                *frame = if w_sum.abs() > 1e-12 {
-                    [acc_l / w_sum, acc_r / w_sum]
-                } else {
-                    [0.0, 0.0]
-                };
+                *frame = value;
             }
         } else {
             // Maximal contiguous sub-run with `step <= 1.0` -> AVX-512 / AVX2 ramped Hermite.
@@ -409,6 +400,7 @@ mod tests {
     /// the position lands on a whole source frame and rounds either way.
     #[test]
     fn a_window_holds_every_frame_it_was_read_for() {
+        let mut rows = ExactRow::allocate();
         let mut raw = vec![[0.0; 2]; 64];
         let mut short = Vec::new();
         let glide = |frames| Ramp {
@@ -423,7 +415,9 @@ mod tests {
                         let cursor = (base, first + chunk * n as u64, step);
                         let (lo, span) = window_span(n, cursor, ramp);
                         let window = vec![[0.5; 2]; span];
-                        let got = interpolate_window(&window, &mut raw, lo, n, cursor, ramp, None);
+                        let got = interpolate_window(
+                            &window, &mut raw, lo, n, cursor, ramp, None, &mut rows,
+                        );
                         if got != n {
                             short.push((key, ramp.frames, cursor, n, got));
                         }

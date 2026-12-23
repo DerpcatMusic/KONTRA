@@ -168,12 +168,19 @@ impl Compressor {
             key: 0.0,
             keyed: [[0.0; 2]; 2],
         };
-        c.set(s, rate);
+        c.configure(s, rate);
         c
     }
 
     /// Changes the settings while it plays; the reduction carries over.
     pub fn set(&mut self, s: Settings, rate: u32) {
+        if self.rate == rate.max(1) && self.s == s {
+            return;
+        }
+        self.configure(s, rate);
+    }
+
+    fn configure(&mut self, s: Settings, rate: u32) {
         let rate_u32 = rate.max(1);
         let rate = rate_u32 as f32;
         if self.rate != rate_u32 {
@@ -331,6 +338,40 @@ impl Compressor {
                 wet_makeup,
             );
             self.reduction = [red, red];
+            return;
+        }
+
+        // A linked detector with equal history has one recurrence. In
+        // feedback mode the last output gain is the next detector gain.
+        // Keep independent histories when a link change left them unequal.
+        if self.s.link && self.reduction[0] == self.reduction[1] {
+            let mut red = self.reduction[0];
+            let mut previous = if is_fb && red != 0.0 {
+                db_to_gain_f32(-red)
+            } else {
+                1.0
+            };
+            for (i, frame) in io.iter_mut().enumerate() {
+                let [a, b] = self.detect_frame(*frame, sidechain, i, has_hp);
+                let level = (a * previous).abs().max((b * previous).abs());
+                let target = target_red(level);
+                red += (target - red) * if target > red { attack } else { release };
+                if red < 1e-6 {
+                    red = 0.0;
+                }
+                let gr = if red == 0.0 {
+                    1.0
+                } else {
+                    db_to_gain_f32(-red)
+                };
+                if is_fb {
+                    previous = gr;
+                }
+                let g = dry + wet_makeup * gr;
+                frame[0] *= g;
+                frame[1] *= g;
+            }
+            self.reduction = [red; 2];
             return;
         }
 
@@ -543,3 +584,51 @@ const REARM: f32 = 0.985;
 /// Below the first, a hold that has outrun its envelope restarts at
 /// `envelope·second + (second − 1)`, `second = 1/0.985`.
 const CATCH: (f32, f32) = (0.97, 1.015_228_4);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linked_feedback_matches_two_independent_equal_detectors() {
+        for external in [false, true] {
+            let mut s = Settings {
+                threshold_db: -23.0,
+                ratio: 4.0,
+                knee_db: 6.0,
+                attack_ms: 1.0,
+                release_ms: 70.0,
+                makeup_db: 3.0,
+                link: true,
+                mix: 0.8,
+                detector: Detector::Output,
+                sidechain_hz: Some(63.0),
+            };
+            let mut linked = Compressor::new(s, 48_000);
+            let mut independent = Compressor::new(Settings { link: false, ..s }, 48_000);
+            for (block, rate) in [48_000, 48_000, 96_000, 96_000].into_iter().enumerate() {
+                if block == 3 {
+                    s.attack_ms = 0.0;
+                }
+                linked.set(s, rate);
+                independent.configure(Settings { link: false, ..s }, rate);
+                let mut a = std::array::from_fn::<_, 127, _>(|i| {
+                    let x = ((i + block * 127) as f32 * 0.17).sin();
+                    [x, -x]
+                });
+                let mut b = a;
+                let key = [[-0.5, 0.5]; 61];
+                if external {
+                    linked.process_sidechain(&mut a, &key);
+                    independent.process_sidechain(&mut b, &key);
+                } else {
+                    linked.process(&mut a);
+                    independent.process(&mut b);
+                }
+                assert_eq!(a, b);
+                assert_eq!(linked.reduction, independent.reduction);
+                assert_eq!(linked.keyed, independent.keyed);
+            }
+        }
+    }
+}

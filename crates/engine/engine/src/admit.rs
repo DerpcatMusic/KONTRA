@@ -5,28 +5,117 @@
 use crate::ledger::{Note, NoteRef, Origin};
 use crate::{Engine, Slot};
 use kontra_voice::{FadeCurve, FadeTarget};
+use std::{cmp::Reverse, collections::BinaryHeap};
+
+type Priority = (bool, i64, u64);
+type Queue = BinaryHeap<Reverse<(Priority, usize)>>;
+
+pub(super) struct Queues {
+    live: Queue,
+    ending: Queue,
+}
+
+impl Queues {
+    pub(super) fn new(pool: usize) -> Self {
+        Self {
+            live: Queue::with_capacity(pool),
+            ending: Queue::with_capacity(pool),
+        }
+    }
+}
+
+// Only valid between consecutive starts within a single note. The queues
+// own storage, this stack token alone authorizes reuse of their contents.
+#[derive(Default)]
+pub(super) struct Batch {
+    playing: Option<usize>,
+    cursor: usize,
+    scanned: bool,
+    indexed: bool,
+    full: bool,
+}
+
+fn cut_order(slot: &Slot) -> Priority {
+    let peak = slot
+        .voice
+        .current_gain()
+        .as_flattened()
+        .iter()
+        .fold(0.0f32, |a, &b| a.max(b.abs()));
+    let bits = if peak.is_finite() {
+        peak.max(0.0).to_bits()
+    } else {
+        0
+    };
+    (!slot.voice.is_ending(), i64::from(bits), slot.started.0)
+}
+
+// Heapify in linear time, reusing the backing allocation. Each slot
+// contributes at most once to a queue, even when a fade is cut and reused.
+fn rebuild(queue: &mut Queue, entries: impl Iterator<Item = Reverse<(Priority, usize)>>) {
+    let mut storage = std::mem::take(queue).into_vec();
+    storage.clear();
+    for entry in entries {
+        storage.push(entry);
+    }
+    *queue = BinaryHeap::from(storage);
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Mark {
+    playing: bool,
+    children: u32,
+}
+
+// Rebuild only for live generations. During retirement a child can be
+// removed before its parent is visited, so a boolean parent bit won't do.
+fn mark_notes(notes: &crate::Ledger, playing: impl Iterator<Item = NoteRef>, marks: &mut [Mark]) {
+    marks.fill(Mark::default());
+    for r in playing {
+        if notes.get(r).is_some()
+            && let Some(m) = marks.get_mut(r.slot())
+        {
+            m.playing = true;
+        }
+    }
+    for (_, n) in notes.live() {
+        if let Origin::Child(r) = n.origin
+            && notes.get(r).is_some()
+            && let Some(m) = marks.get_mut(r.slot())
+        {
+            m.children += 1;
+        }
+    }
+}
+
+fn victim(
+    notes: &crate::Ledger,
+    playing: impl Iterator<Item = NoteRef>,
+    marks: &mut [Mark],
+) -> Option<NoteRef> {
+    mark_notes(notes, playing, marks);
+    notes
+        .live()
+        .filter_map(|(r, n)| {
+            let mark = *marks.get(r.slot())?;
+            let protected = mark.playing || (n.origin == Origin::Host && !n.is_up());
+            (mark.children == 0).then_some((r, (protected, !n.released, n.at)))
+        })
+        .min_by_key(|&(_, priority)| priority)
+        .map(|(r, _)| r)
+}
 
 impl Engine {
     pub(crate) fn admit(&mut self, note: Note) -> Option<NoteRef> {
         if let Some(r) = self.notes.insert(note) {
             return Some(r);
         }
-        let victim = self
-            .notes
-            .live()
-            .filter(|&(r, _)| !self.notes.parents(r))
-            .min_by_key(|&(r, n)| {
-                let sounding = self
-                    .voices
-                    .iter()
-                    .any(|s| s.note == Some(r) && s.voice.is_active() && !s.voice.is_ending());
-                (
-                    sounding || (n.origin == Origin::Host && !n.is_up()),
-                    !n.released,
-                    n.at,
-                )
-            })
-            .map(|(r, _)| r)?;
+        let playing = self
+            .voices
+            .iter()
+            .filter(|s| s.voice.is_active() && !s.voice.is_ending())
+            .filter_map(|s| s.note);
+        let victim = victim(&self.notes, playing, &mut self.admission)?;
         let fade = self.fade_frames();
         self.steal_where(fade, |s| s.note == Some(victim));
         if let Some(n) = self.notes.remove(victim) {
@@ -45,50 +134,117 @@ impl Engine {
             .max(1)
     }
 
-    pub(crate) fn free_slot(&mut self) -> Option<usize> {
-        let limit = self.effective_voice_limit();
-        while self.playing_voices() >= limit {
-            let rule = self.plan.steal;
-            let group = |e: &Self, s: &Slot| e.plan.zones.get(s.zone).map(|z| z.group);
-            let Some((v, note, of)) = self
-                .voices
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| s.voice.is_active() && !s.voice.is_ending())
-                .min_by_key(|(_, s)| self.steal_order(&rule, s))
-                .map(|(i, s)| (i, s.note, group(self, s)))
-            else {
-                break;
-            };
-            self.stop_by(v, &rule);
-            if self.plan.steal_whole_groups && note.is_some() {
-                for i in 0..self.voices.len() {
-                    if self.voices.get(i).is_some_and(|s| {
-                        s.note == note && group(self, s) == of && !s.voice.is_ending()
-                    }) {
-                        self.stop_by(i, &rule);
-                    }
-                }
+    pub(super) fn record_start(&mut self, batch: &mut Batch, i: usize) {
+        let Some(slot) = self.voices.get(i) else {
+            return;
+        };
+        if slot.voice.is_ending() {
+            if batch.full {
+                self.slot_queues.ending.push(Reverse((cut_order(slot), i)));
+            }
+        } else {
+            if let Some(count) = &mut batch.playing {
+                *count += 1;
+            }
+            if batch.indexed {
+                let key = self.steal_order(&self.plan.steal, slot);
+                self.slot_queues.live.push(Reverse((key, i)));
             }
         }
-        let index = match self.voices.iter().position(|s| !s.voice.is_active()) {
-            Some(i) => i,
-            None => {
-                let (i, _) = self.voices.iter().enumerate().min_by_key(|(_, s)| {
-                    let peak = s
-                        .voice
-                        .current_gain()
-                        .as_flattened()
-                        .iter()
-                        .fold(0.0f32, |a, &b| a.max(b.abs()));
-                    let bits = if peak.is_finite() {
-                        peak.max(0.0).to_bits()
-                    } else {
-                        0
-                    };
-                    (!s.voice.is_ending(), bits, s.started)
-                })?;
-                self.stats.voices_cut += 1;
+    }
+
+    fn candidates(&self) -> impl Iterator<Item = Reverse<(Priority, usize)>> + '_ {
+        self.voices
+            .iter()
+            .take(self.live_end)
+            .enumerate()
+            .filter(|(_, s)| s.voice.is_active() && !s.voice.is_ending())
+            .map(|(i, s)| Reverse((self.steal_order(&self.plan.steal, s), i)))
+    }
+
+    fn next_victim(&mut self, batch: &mut Batch) -> Option<usize> {
+        // Keep one-off steals on the scan path. Group steals can retire
+        // multiple candidates, so their ordering must always be rebuilt.
+        if !batch.scanned || self.plan.steal_whole_groups {
+            batch.scanned = true;
+            return self.candidates().max().map(|Reverse((_, i))| i);
+        }
+        if !batch.indexed {
+            let mut queue = std::mem::take(&mut self.slot_queues.live);
+            rebuild(&mut queue, self.candidates());
+            self.slot_queues.live = queue;
+            batch.indexed = true;
+        }
+        self.slot_queues.live.pop().map(|Reverse((_, i))| i)
+    }
+
+    pub(super) fn free_slot(&mut self, batch: &mut Batch) -> Option<usize> {
+        let limit = self.effective_voice_limit();
+        // Below the high-water bound no voice count is needed.
+        if self.live_end >= limit {
+            let mut playing = batch.playing.unwrap_or_else(|| self.playing_voices());
+            while playing >= limit {
+                let rule = self.plan.steal;
+                let v = self.next_victim(batch)?;
+                self.stop_by(v, &rule);
+                playing -= 1;
+                if self.plan.steal_whole_groups {
+                    let group = |s: &Slot| self.plan.zones.get(s.zone).map(|z| z.group);
+                    let slot = self.voices.get(v)?;
+                    if let Some(note) = slot.note {
+                        let of = group(slot);
+                        for i in 0..self.voices.len() {
+                            if self.voices.get(i).is_some_and(|s| {
+                                s.note == Some(note)
+                                    && self.plan.zones.get(s.zone).map(|z| z.group) == of
+                                    && !s.voice.is_ending()
+                            }) {
+                                self.stop_by(i, &rule);
+                            }
+                        }
+                        playing = self.playing_voices();
+                    }
+                } else if batch.full {
+                    self.slot_queues
+                        .ending
+                        .push(Reverse((cut_order(self.voices.get(v)?), v)));
+                }
+            }
+            batch.playing = Some(playing);
+        }
+        let free = self
+            .voices
+            .get(batch.cursor..)?
+            .iter()
+            .position(|s| !s.voice.is_active());
+        let index = if let Some(offset) = free {
+            let i = batch.cursor + offset;
+            batch.cursor = i + 1;
+            i
+        } else {
+            batch.cursor = self.voices.len();
+            self.stats.voices_cut += 1;
+            if self.plan.steal_whole_groups || !batch.scanned {
+                self.voices
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, s)| cut_order(s))?
+                    .0
+            } else {
+                // The pool is larger than the playing cap. At capacity an
+                // ending voice always wins over every still-playing voice.
+                if !batch.full {
+                    rebuild(
+                        &mut self.slot_queues.ending,
+                        self.voices
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, s)| s.voice.is_ending())
+                            .map(|(i, s)| Reverse((cut_order(s), i))),
+                    );
+                    batch.full = true;
+                }
+                let Reverse((_, i)) = self.slot_queues.ending.pop()?;
                 i
             }
         };
@@ -170,24 +326,13 @@ impl Engine {
         if live_end == 0 && self.notes.live().next().is_none() {
             return;
         }
-        // Single O(live_end) pass marking live sounding notes in a stack bitset (0 alloc).
-        let (mut bits, mut has_high) = ([0u64; 16], false);
-        if let Some(live) = self.voices.get_mut(..live_end) {
-            for s in live {
-                if !s.voice.is_active() {
-                    s.note = None;
-                } else if let Some(n) = s.note
-                    && self.notes.get(n).is_some()
-                {
-                    let idx = n.slot();
-                    if let Some(w) = bits.get_mut(idx >> 6) {
-                        *w |= 1u64 << (idx & 63);
-                    } else {
-                        has_high = true;
-                    }
-                }
+        let sounding = self.voices.iter_mut().take(live_end).filter_map(|s| {
+            if !s.voice.is_active() {
+                s.note = None;
             }
-        }
+            s.note
+        });
+        mark_notes(&self.notes, sounding, &mut self.admission);
         let release_triggers = self.release_zones
             || self
                 .plan
@@ -197,30 +342,27 @@ impl Engine {
         let mut hits = std::mem::take(&mut self.hits);
         self.notes.select(&mut hits, |_| true);
         for &note in &hits {
-            let idx = note.slot();
-            let sounding = match bits.get(idx >> 6) {
-                Some(&w) => (w & (1u64 << (idx & 63))) != 0,
-                None => {
-                    has_high
-                        && self
-                            .voices
-                            .get(..live_end)
-                            .unwrap_or_default()
-                            .iter()
-                            .any(|s| s.note == Some(note) && s.voice.is_active())
-                }
+            let Some(mark) = self.admission.get(note.slot()) else {
+                continue;
             };
+            if mark.playing || mark.children != 0 {
+                continue;
+            }
             let waiting = release_triggers
                 && self.notes.get(note).is_some_and(|n| {
                     n.origin == Origin::Host && (!n.is_up() || n.pedal_held || n.sostenuto_held)
                 });
-            if !sounding
-                && !waiting
-                && !self.notes.parents(note)
+            if !waiting
                 && !self.has_callback(note)
                 && !self.waits_in_line(note)
                 && let Some(n) = self.notes.remove(note)
             {
+                if let Origin::Child(parent) = n.origin
+                    && self.notes.get(parent).is_some()
+                    && let Some(m) = self.admission.get_mut(parent.slot())
+                {
+                    m.children -= 1;
+                }
                 self.ended.push(n.host);
             }
         }
@@ -234,5 +376,55 @@ impl Engine {
             .iter()
             .flatten()
             .any(|vm| vm.is_running(|context| context as u32 == id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admission_matches_nested_scan_after_slot_reuse() {
+        let mut notes = crate::Ledger::new(4);
+        let host = crate::HostNote {
+            port: 0,
+            channel: 0,
+            key: 60,
+            id: -1,
+            clap: true,
+        };
+        let mut n = Note::new(host, 1.0, 0.0, crate::SampleTime(0), Default::default());
+        n.origin = Origin::Script;
+        let stale = notes.insert(n).unwrap();
+        notes.remove(stale);
+        let a = notes.insert(n).unwrap();
+        n.origin = Origin::Child(stale);
+        let b = notes.insert(n).unwrap();
+        n.origin = Origin::Child(b);
+        let c = notes.insert(n).unwrap();
+        n.origin = Origin::Host;
+        let d = notes.insert(n).unwrap();
+        let mut marks = [Mark::default(); 4];
+        for mask in 0..256 {
+            let mut playing = vec![stale];
+            for (i, r) in [a, b, c, d].into_iter().enumerate() {
+                if mask & (1 << i) != 0 {
+                    playing.push(r);
+                }
+                notes.get_mut(r).unwrap().released = mask & (16 << i) != 0;
+            }
+            let expected = notes
+                .live()
+                .filter(|&(r, _)| !notes.parents(r))
+                .min_by_key(|&(r, n)| {
+                    (
+                        playing.contains(&r) || (n.origin == Origin::Host && !n.is_up()),
+                        !n.released,
+                        n.at,
+                    )
+                })
+                .map(|(r, _)| r);
+            assert_eq!(victim(&notes, playing.into_iter(), &mut marks), expected);
+        }
     }
 }

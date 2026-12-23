@@ -281,53 +281,42 @@ impl Engine {
             tempo: self.tempo,
         };
         self.knobs.follow(&live);
-        for (dst, k) in self.knob_read_scratch.iter_mut().zip(&self.plan.knob_mods) {
-            *dst = self.knobs.read(&live, k.source).unwrap_or(0.0);
+        // Fold in plan order before running any script. Interleaved destinations
+        // retain both floating point addition order and first-seen callback order.
+        for (k, &target) in self.plan.knob_mods.iter().zip(&self.knob_targets) {
+            let value = self.knobs.read(&live, k.source).unwrap_or(0.0);
+            if let Some((_, _, [scale, add])) = self.knob_sums.get_mut(target) {
+                if k.scale {
+                    *scale += value;
+                } else {
+                    *add += value;
+                }
+            }
         }
         let mut moved = std::mem::take(&mut self.knob_moved_scratch);
         moved.clear();
-        for (n, k) in self.plan.knob_mods.iter().enumerate() {
-            let same = |o: &crate::KnobModPlan| (o.slot, o.id) == (k.slot, k.id);
-            if self.plan.knob_mods.iter().position(same) != Some(n) {
-                continue;
-            }
-            let (mut scale, mut add) = (0.0f32, 0.0f32);
-            for (o, &m) in self
-                .plan
-                .knob_mods
-                .iter()
-                .zip(self.knob_read_scratch.iter())
-                .skip(n)
-            {
-                if same(o) {
-                    if o.scale {
-                        scale += m;
-                    } else {
-                        add += m;
-                    }
-                }
-            }
+        for ((slot, id, sums), [initial, last]) in
+            self.knob_sums.iter_mut().zip(&mut self.knob_reads)
+        {
+            let reading = std::mem::take(sums);
             let has_route_base = loading
                 && self
                     .vms
-                    .get_mut(usize::from(k.slot))
+                    .get_mut(usize::from(*slot))
                     .and_then(Option::as_mut)
-                    .is_none_or(|vm| vm.control_has_route_base(k.id));
-            if let Some([initial, last]) = self.knob_reads.get_mut(n) {
-                let reading = [scale, add];
-                if has_route_base {
-                    *initial = reading;
-                    *last = reading;
-                } else if reading != *last {
-                    *last = reading;
-                    if moved.len() < moved.capacity() {
-                        moved.push((
-                            k.slot,
-                            k.id,
-                            f64::from(scale) - f64::from(initial[0]),
-                            f64::from(add) - f64::from(initial[1]),
-                        ));
-                    }
+                    .is_none_or(|vm| vm.control_has_route_base(*id));
+            if has_route_base {
+                *initial = reading;
+                *last = reading;
+            } else if reading != *last {
+                *last = reading;
+                if moved.len() < moved.capacity() {
+                    moved.push((
+                        *slot,
+                        *id,
+                        f64::from(reading[0]) - f64::from(initial[0]),
+                        f64::from(reading[1]) - f64::from(initial[1]),
+                    ));
                 }
             }
         }
@@ -600,6 +589,7 @@ impl Engine {
         };
         vm.set_fuel(std::mem::take(&mut self.fuel));
         let prev_co = self.running_co.replace(co);
+        let started = self.dispatch_ns.is_some().then(std::time::Instant::now);
         let step = {
             let mut host = EngineHost {
                 engine: self,
@@ -607,6 +597,9 @@ impl Engine {
             };
             vm.run(&script.program, co, &mut host)
         };
+        if let Some(times) = &mut self.dispatch_ns {
+            crate::filters::add_ns(&mut times[0], started);
+        }
         self.running_co = prev_co;
         self.stats.script_turns += u64::from(vm.last_turns());
         match step {
