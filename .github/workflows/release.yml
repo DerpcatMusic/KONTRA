@@ -62,6 +62,8 @@ jobs:
       # Official KONTRA builds report crashes, hangs and errors to Matari support.
       # Self-built copies stay silent (no endpoint compiled in).
       MOOSE_DEFAULT_DIAGNOSTICS_ENDPOINT: https://matari-audio.com/api/support/mui
+      MOOSE_DEFAULT_UPDATE_ENDPOINT: https://matari-audio.com/api/updates/latest
+      MOOSE_DEFAULT_UPDATE_KEYS: bcea90ce3bf19dc08a7cfb3c80165efd5ea7e8e6f332e3430dd391dccdfca4e7
     strategy:
       fail-fast: false
       matrix:
