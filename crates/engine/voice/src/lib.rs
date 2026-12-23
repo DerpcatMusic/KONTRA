@@ -18,9 +18,7 @@ mod wavetable;
 mod window;
 mod zone;
 
-use window::{
-    Ramp, WindowBuf, fill_window, interpolate_window, window_frames, window_span_with_bank,
-};
+use window::{Ramp, WindowBuf, fill_window, interpolate_window, window_span_with_bank};
 
 use kontra_stream::{Mix, Sample, StreamClient};
 
@@ -1267,7 +1265,7 @@ impl Voice {
             && self.step == 1.0
             && self.loop_tune == 1.0
         {
-            SCRATCH - 4
+            fit_frames(1.0)
         } else {
             0
         };
@@ -1336,8 +1334,9 @@ impl Voice {
             // the decoded window into the amp/mix stage with zero `scratch.raw` copy.
             let mut unity_src: Option<(WindowBuf, usize)> = None;
             let filled = if silent {
-                let (cursor, ramp) = self.scaled_cursor_ramp();
-                window_frames(scratch, n, cursor, ramp)
+                // Nothing is read, so no window cuts the chunk short: the
+                // envelope moves as many frames as the cursor.
+                n
             } else if let Some(mut osc) = self.osc.take() {
                 let raw = scratch.raw.get_mut(..n).unwrap_or_default();
                 let sr = self.sample_rate;
