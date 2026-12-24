@@ -1,4 +1,4 @@
-//! Replika (module 0x5a, saved v0x12), all five modes (Modern, Analogue,
+//! Replika (module 0x5a, saved v0x10..=0x12), all five modes (Modern, Analogue,
 //! Tape, Vintage, Diffuse) and all 30 script parameters onto [`ir::Delay`].
 
 use kontra_ir as ir;
@@ -76,16 +76,22 @@ pub(crate) const INIT: Replika = Replika {
     ducking_amount: 0.0,
 };
 
-/// Decodes the v0x12 114-byte Replika record.
+/// Decodes a saved Replika. Each version appends fields to the one before;
+/// those a record lacks keep their INIT value.
 pub(crate) fn saved(version: u16, public: &[u8]) -> Option<Replika> {
-    if version != 0x12 {
-        return None;
-    }
+    let public = public.get(
+        ..match version {
+            0x10 => 60,
+            0x11 => 77,
+            0x12 => 114,
+            _ => return None,
+        },
+    )?;
     let f = |n: usize| {
         Some(f32::from_le_bytes(public.get(n..n + 4)?.try_into().ok()?)).filter(|v| v.is_finite())
     };
     let flag = |n: usize| public.get(n).map(|&b| b != 0);
-    Some(Replika {
+    let base = Replika {
         mode: i32::from_le_bytes(public.get(..4)?.try_into().ok()?),
         ms: f(4)?,
         feedback: f(8)?,
@@ -101,11 +107,23 @@ pub(crate) fn saved(version: u16, public: &[u8]) -> Option<Replika> {
         noise: flag(45)?,
         pingpong: flag(46)?,
         beats: Some(f(47)?).filter(|&b| b >= 0.0),
+        ..INIT
+    };
+    if version < 0x11 {
+        return Some(base);
+    }
+    let diffusion = Replika {
         bbdtype: f(60)?,
         amount: f(64)?,
         size: f(68)?,
         modulation: f(72)?,
         dense: flag(76)?,
+        ..base
+    };
+    if version < 0x12 {
+        return Some(diffusion);
+    }
+    Some(Replika {
         shuffle: f(77)?,
         feel: f(81)?,
         accent: f(85)?,
@@ -116,6 +134,7 @@ pub(crate) fn saved(version: u16, public: &[u8]) -> Option<Replika> {
         ducking_release: f(105)?,
         ducking_amount: f(109)?,
         flip: flag(113)?,
+        ..diffusion
     })
 }
 
@@ -500,7 +519,7 @@ pub(crate) fn delay(r: Replika) -> Option<ir::Delay> {
 pub(crate) static MODULE: Module = Module {
     id: ids::REPLIKA,
     module_id: 0x5a,
-    versions: (0x12, 0x12),
+    versions: (0x10, 0x12),
     name: "Replika",
     script_type: 40,
     mix: MixMode::WetDry,
@@ -800,6 +819,28 @@ mod tests {
     #[test]
     fn the_init_record_reads_as_kontakts_defaults() {
         assert_eq!(saved(0x12, &bytes(INIT_RECORD)), Some(INIT));
+    }
+
+    #[test]
+    fn older_records_are_a_prefix_and_the_rest_is_init() {
+        let mut record = bytes(INIT_RECORD);
+        record[8..12].copy_from_slice(&0.25f32.to_le_bytes());
+        record[68..72].copy_from_slice(&0.75f32.to_le_bytes());
+        record[77..81].copy_from_slice(&0.5f32.to_le_bytes());
+        let v10 = Replika {
+            feedback: 0.25,
+            ..INIT
+        };
+        let v11 = Replika { size: 0.75, ..v10 };
+        let v12 = Replika {
+            shuffle: 0.5,
+            ..v11
+        };
+        for (version, len, want) in [(0x10, 60, v10), (0x11, 77, v11), (0x12, 114, v12)] {
+            assert_eq!(saved(version, &record[..len]), Some(want), "{version:#x}");
+            assert_eq!(saved(version, &record[..len - 1]), None, "{version:#x}");
+        }
+        assert_eq!(saved(0x13, &record), None);
     }
 
     #[test]
