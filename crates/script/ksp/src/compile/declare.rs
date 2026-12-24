@@ -401,11 +401,13 @@ impl<'a> Compiler<'a> {
     pub(super) fn control_params(&mut self, d: &Declare<'a>, control: u32) -> Result<(), Error> {
         let kind = self.controls.get(control as usize).map(|c| c.kind);
         for (i, p) in d.params.iter().enumerate() {
-            if self.fold_int(p).is_ok() {
+            let table_range = kind == Some(ControlKind::Table) && i == 2;
+            // A table's stored 0 defers to the runtime range, so a declared 0 is written too.
+            if self.fold_int(p).is_ok_and(|n| n != 0 || !table_range) {
                 continue;
             }
             let par = match kind {
-                Some(ControlKind::Table) if i == 2 => Some(&RANGE_PARS[1]),
+                _ if table_range => Some(&RANGE_PARS[1]),
                 Some(kind) if ranged(kind) => RANGE_PARS.get(i),
                 _ => None,
             };
