@@ -83,7 +83,7 @@ fn settings_tabs(
     app: &mut App,
     out: &mut Vec<Action>,
     floating: &mut Option<El>,
-) -> Vec<SettingsTab> {
+) -> Vec<SettingsTab<'static>> {
     let lib_el = library(ui, t, app, out, floating);
     let iface_el = vgroup([
         interface(ui, app, out, floating),
@@ -102,7 +102,7 @@ fn settings_tabs(
     ]
 }
 
-fn settings_spec(tabs: Vec<SettingsTab>) -> SettingsSpec<'static> {
+fn settings_spec(tabs: Vec<SettingsTab<'static>>) -> SettingsSpec<'static> {
     let mut spec = SettingsSpec::new("settings");
     spec.layout = SettingsLayout::Sidebar;
     spec.welded_sidebar = true;
