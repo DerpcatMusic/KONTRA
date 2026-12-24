@@ -262,9 +262,7 @@ fn shelf_chip(
     }
     parts.extend(count.map(count_badge));
     let bar = if active {
-        morf_kit::panel(&kontra_design::kit(), Tone::Accent, [])
-            .pad(0.0)
-            .h(HAIR)
+        kit::tone_box(Len::Fit, HAIR, Tone::Accent)
     } else {
         row![].h(HAIR)
     }
@@ -276,9 +274,7 @@ fn shelf_chip(
         .h(CONTROL)
         .shrink(0);
     let el = if active { on_raised(inner) } else { inner }
-        .focusable()
-        .a11y(a11y_button(tip.clone()))
-        .cursor(Cursor::Pointer)
+        .control(a11y_button(tip.clone()))
         .tip(tip)
         .id(id.to_owned());
     (el, changed)
@@ -311,9 +307,7 @@ fn format_chip(
     } else {
         kit::on_plane(SurfaceRole::Group, body)
     }
-    .focusable()
-    .a11y(a11y_button(named))
-    .cursor(Cursor::Pointer)
+    .control(a11y_button(named))
     .id(id.to_owned());
     (el, hit)
 }
@@ -948,15 +942,17 @@ fn library_grid_content(ui: &mut Ui, app: &mut App, starred_only: bool) -> Optio
             } else {
                 0.16
             };
-            el = el
-                .shadow(
+            el = morf_kit::rim(
+                el.shadow(
                     0.,
                     2.,
                     4.,
                     0.5,
                     fade_color(palette(LookSet::Kontra).scrim, 0.55),
-                )
-                .inset_shadow(0., 0., 0., HAIR, fade(Role::Ink, rim));
+                ),
+                HAIR,
+                fade(Role::Ink, rim),
+            );
         }
         grid_cells.push(el);
     }

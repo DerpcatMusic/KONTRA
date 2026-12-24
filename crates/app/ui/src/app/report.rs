@@ -289,9 +289,7 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
             col(lines)
                 .w(Len::Pct(100.))
                 .pad((0.0_f32, SPACE))
-                .cursor(Cursor::Pointer)
-                .focusable()
-                .a11y(a11y_button(first))
+                .control(a11y_button(first))
                 .id(id),
         );
     }

@@ -94,9 +94,7 @@ pub(crate) fn control_chrome(ui: &mut Ui, id: Id, el: El, emphasis: Emphasis, a1
             .hover(h)
             .press(p)
             .apply(&t, el)
-            .focusable()
-            .a11y(a11y)
-            .cursor(Cursor::Pointer)
+            .control(a11y)
             .shrink(0)
             .id(id),
         focused,
@@ -197,7 +195,7 @@ pub fn tab(ui: &mut Ui, id: impl Into<Id>, label_text: &str, current: bool) -> R
     let t = kit();
     let tone = control_tone(ui, id.as_str(), current);
     let bar = if current {
-        morf_kit::panel(&t, Tone::Accent, []).pad(0.0).h(HAIR)
+        morf_kit::plate(t.tone(Tone::Accent), []).h(HAIR)
     } else {
         row![].h(HAIR)
     }

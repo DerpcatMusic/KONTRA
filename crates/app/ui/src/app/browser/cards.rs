@@ -2,8 +2,8 @@ use super::super::*;
 use super::*;
 
 use crate::kit::{
-    Role, Tone, Type, color_box, dim, hstrip, htight, ink_cap, on_plane, on_raised, tinted, txt,
-    vgroup, vhair, vtight,
+    Role, Type, color_box, dim, hstrip, htight, ink_cap, on_plane, on_raised, tinted, txt, vgroup,
+    vhair, vtight,
 };
 
 fn amber() -> Color {
@@ -24,14 +24,10 @@ fn selection_mark(width: f32, on: bool) -> El {
 }
 
 fn card_pill(inner: El, radius: f32) -> El {
-    morf_kit::panel(
-        &kontra_design::kit_with_ink(palette(LookSet::Kontra).card_pill),
-        Tone::Ink,
-        [inner],
-    )
-    .pad((NOTCH, TIGHT))
-    .radius(radius)
-    .shrink(0)
+    morf_kit::plate(palette(LookSet::Kontra).card_pill, [inner])
+        .pad((NOTCH, TIGHT))
+        .radius(radius)
+        .shrink(0)
 }
 
 /// A list row that highlights search hits in both its label and library detail.
@@ -53,9 +49,7 @@ pub(super) fn searchable_row(
     .h(CONTROL)
     .w(Len::Pct(100.));
     let el = if selected { on_raised(body) } else { body };
-    el.focusable()
-        .a11y(a11y_button(label_text.to_owned()))
-        .cursor(Cursor::Pointer)
+    el.control(a11y_button(label_text.to_owned()))
         .tip(format!("{label_text} · {detail}"))
         .id(id.to_owned())
 }
@@ -162,9 +156,7 @@ pub(super) fn card(
     stack![content]
         .w(Len::Pct(100.))
         .h(height)
-        .cursor(Cursor::Pointer)
-        .focusable()
-        .a11y(a11y_button(a11y_name))
+        .control(a11y_button(a11y_name))
         .id(id.to_owned())
         .shrink(0)
 }
@@ -684,9 +676,7 @@ fn folder_row(id: &str, name: &str, path: &[String], count: usize) -> El {
     .h(FOLDER)
     .w(Len::Pct(100.))
     .pad((SPACE, 0.0))
-    .focusable()
-    .cursor(Cursor::Pointer)
-    .a11y(a11y_button(name.to_owned()))
+    .control(a11y_button(name.to_owned()))
     .tip(path.join(" \u{203a} "))
     .id(id.to_owned())
 }
@@ -718,9 +708,7 @@ fn back_row(id: &str, library: &str, path: &[String]) -> El {
         Role::Group,
         htight(parts).h(FOLDER).w(Len::Pct(100.)).pad((SPACE, 0.0)),
     )
-    .focusable()
-    .cursor(Cursor::Pointer)
-    .a11y(a11y_button(format!("Back to {parent}")))
+    .control(a11y_button(format!("Back to {parent}")))
     .tip(whole)
     .id(id.to_owned())
 }
@@ -735,9 +723,7 @@ fn preset_row(id: &str, (name, path, detail): (&str, &str, &str), query: &str, o
     .h(CONTROL)
     .w(Len::Pct(100.));
     let el = if on { on_raised(body) } else { body };
-    el.focusable()
-        .a11y(a11y_button(name.to_owned()))
-        .cursor(Cursor::Pointer)
+    el.control(a11y_button(name.to_owned()))
         .tip(path.to_owned())
         .id(id.to_owned())
 }

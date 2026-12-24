@@ -2,14 +2,16 @@
 //! helpers built purely from MORF 2 kit primitives and KONTRA tokens.
 
 use morf::prelude::*;
-use morf_kit::{Emphasis, Face, Role, Skin, Tone, Type, container, ink_text, label, panel};
+use morf_kit::{
+    Emphasis, Face, Ring, Role, Skin, Tone, Type, apply_ring, container, ink_text, label, plate,
+};
 
 use crate::controls::icon_button;
 use crate::icons::Icon;
 use crate::tokens::{
-    CONTROL, HAIR, HEADING, INSET, LookSet, NOTCH, RADIUS_NONE, SMALL, SPACE, TEXT, TIGHT,
-    WEIGHT_SEMIBOLD, banner_wash_gradient, card_fallback_gradient, card_scrim_gradient, kit,
-    kit_hair, kit_scrim, kit_tight, kit_with_ink, palette, resolve_fill,
+    CONTROL, HAIR, HEADING, INSET, LookSet, MICRO, NOTCH, RADIUS_NONE, SMALL, SPACE, TEXT, TIGHT,
+    WEIGHT_SEMIBOLD, banner_wash_gradient, card_fallback_gradient, card_scrim_gradient, ink, kit,
+    kit_hair, kit_scrim, kit_tight, palette, resolve_fill, secondary,
 };
 
 pub use morf_kit::activated;
@@ -25,6 +27,18 @@ impl<T> IntoEl for Response<T> {
     fn into_el(self) -> El {
         self.el
     }
+}
+
+/// One line of the smallest text, in `color`.
+#[must_use]
+pub fn micro(s: impl Into<String>, color: impl Into<Fill>) -> El {
+    caption(s.into()).text_size(MICRO).fill(color).lines(1)
+}
+
+/// The ink of something that lights up: full while `lit`, else the secondary ink.
+#[must_use]
+pub fn lit_ink(lit: bool) -> Fill {
+    if lit { ink() } else { secondary() }
 }
 
 /// Body-sized primary-ink text (`TEXT`, `Tone::Ink`).
@@ -111,34 +125,29 @@ pub fn on_raised(el: El) -> El {
     Skin::control(Emphasis::Tonal).apply(&kit(), el)
 }
 
-/// Flat borderless colour strip/block backed by `morf_kit::panel` (zero `.fill()`).
+/// Flat borderless colour strip/block.
 #[must_use]
 pub fn color_box(w: impl Into<Len>, h: impl Into<Len>, color: Color) -> El {
-    panel(&kit_with_ink(color), Tone::Ink, [])
-        .pad(0.0)
-        .w(w)
-        .h(h)
+    plate(color, []).w(w).h(h)
 }
 
-/// Flat borderless tone strip/block backed by `morf_kit::panel`.
+/// Flat borderless tone strip/block.
 #[must_use]
 pub fn tone_box(w: impl Into<Len>, h: impl Into<Len>, tone: Tone) -> El {
-    panel(&kit(), tone, []).pad(0.0).w(w).h(h)
+    plate(kit().tone(tone), []).w(w).h(h)
 }
 
 /// Translucent modal scrim backdrop wrapping `content`.
 #[must_use]
 pub fn scrim_backdrop(content: El) -> El {
-    panel(
-        &kit_scrim(),
-        Tone::Canvas,
+    plate(
+        kit_scrim().tone(Tone::Canvas),
         [row![content]
             .center()
             .pad(INSET)
             .w(Len::Pct(100.))
             .h(Len::Pct(100.))],
     )
-    .pad(0.0)
     .w(Len::Pct(100.))
     .h(Len::Pct(100.))
 }
@@ -194,7 +203,7 @@ pub fn rule() -> El {
 /// Vertical hairline separator.
 #[must_use]
 pub fn vrule() -> El {
-    panel(&kit(), Tone::Hairline, []).pad(0.0).w(HAIR).shrink(0)
+    plate(kit().tone(Tone::Hairline), []).w(HAIR).shrink(0)
 }
 
 /// Small sentence-case section caption label.
@@ -255,14 +264,7 @@ pub fn focus_ring(el: El, visible: bool) -> El {
     if !visible {
         return el;
     }
-    let t = kit();
-    el.inset_shadow(
-        0.0,
-        0.0,
-        0.0,
-        t.chrome.focus_width,
-        t.tone(t.chrome.focus_ring),
-    )
+    apply_ring(el, &kit(), Ring::Inset)
 }
 
 /// Smooth 135° dark moody fallback gradient for a library card without artwork.
@@ -324,9 +326,7 @@ pub fn code_view(id: &str, source: &str, diagnostics: &[(u32, String)]) -> El {
             }
             let r = hstrip(cells).pad((TIGHT, HAIR)).align_self(Align::Stretch);
             let r = if diag.is_some() {
-                panel(&kit_with_ink(pal.code_error_bg), Tone::Ink, [r])
-                    .pad(0.0)
-                    .align_self(Align::Stretch)
+                plate(pal.code_error_bg, [r]).align_self(Align::Stretch)
             } else {
                 r
             };
@@ -376,6 +376,7 @@ pub fn pointer_local(ui: &Ui, id: &str) -> Option<(f32, f32)> {
 mod tests {
     use super::place_at;
     use morf::prelude::*;
+    use morf::raw::Focus as _;
 
     #[test]
     fn place_at_supports_negative_coordinates_via_nudge() {

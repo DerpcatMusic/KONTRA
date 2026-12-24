@@ -444,9 +444,7 @@ pub fn keyboard(
 
     let mut bed = on_plane(Role::Canvas, stack![visual].w(Len::Pct(100.0)).h(height))
         .clip()
-        .cursor(Cursor::Pointer)
-        .focusable()
-        .a11y(a11y_role("Keyboard", "group", under.map(note_name)))
+        .control(a11y_role("Keyboard", "group", under.map(note_name)))
         .id(id);
     if let Some(t) = tip_text {
         bed = bed.tip(t);
@@ -549,17 +547,14 @@ pub fn mapping_grid_ranged(
         let y1 = (1.0 - f32::from(z.vel_lo.saturating_sub(1)) / 127.0).clamp(y0, 1.0);
         let is_sel = selected == Some(z.index);
         let zone_fill = resolve_fill(&fade_color(tint, if is_sel { 0.55 } else { 0.35 }));
-        let box_el = color_box(Len::Fill, Len::Fill, zone_fill)
-            .min_w(MARK)
-            .min_h(MARK)
-            .inset_shadow(
-                0.0,
-                0.0,
-                0.0,
-                if is_sel { NOTCH } else { HAIR },
-                if is_sel { pal.ink } else { tint },
-            )
-            .pass_through();
+        let box_el = morf_kit::rim(
+            color_box(Len::Fill, Len::Fill, zone_fill)
+                .min_w(MARK)
+                .min_h(MARK),
+            if is_sel { NOTCH } else { HAIR },
+            if is_sel { pal.ink } else { tint },
+        )
+        .pass_through();
         layers.push(
             col![
                 spacer().flex(y0),
@@ -585,9 +580,7 @@ pub fn mapping_grid_ranged(
         .w(Len::Fill)
         .h(height)
         .clip()
-        .cursor(Cursor::Pointer)
-        .focusable()
-        .a11y(a11y_role("Mapping grid", "group", None))
+        .control(a11y_role("Mapping grid", "group", None))
         .id(id);
     (grid, clicked)
 }

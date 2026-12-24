@@ -1738,9 +1738,7 @@ fn render_planned_page(
             el
         } else if takes_input(wd) {
             el.id(id)
-                .focusable()
-                .cursor(Cursor::Pointer)
-                .a11y(a11y_button(wd.name.clone()))
+                .control(a11y_button(wd.name.clone()))
                 .when(!wd.tooltip.is_empty(), |e| e.tip(wd.tooltip.clone()))
         } else {
             el

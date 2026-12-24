@@ -324,9 +324,7 @@ pub(super) fn view(
                 on_plane(SurfaceRole::Group, body)
             }
             .id(row_id)
-            .focusable()
-            .cursor(Cursor::Pointer)
-            .a11y(a11y_button(format!("Select zone {}", z.sample_name)))
+            .control(a11y_button(format!("Select zone {}", z.sample_name)))
         })
         .collect();
     items.push(

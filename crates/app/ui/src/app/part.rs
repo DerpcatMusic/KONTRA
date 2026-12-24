@@ -572,9 +572,7 @@ fn swap_tray(
                 };
                 badges.push(
                     swap_badge(label.clone(), true, tip, btn_id)
-                        .focusable()
-                        .cursor(Cursor::Pointer)
-                        .a11y(a11y_button(format!("Audition {label}"))),
+                        .control(a11y_button(format!("Audition {label}"))),
                 );
             }
         }
@@ -754,9 +752,7 @@ fn articulations(ui: &mut Ui, p: &mut Part, n: usize, v: &mut View, out: &mut Ve
             } else {
                 row_body
             }
-            .focusable()
-            .a11y(a11y_button(name.clone()))
-            .cursor(Cursor::Pointer)
+            .control(a11y_button(name.clone()))
             .id(id),
         );
     }

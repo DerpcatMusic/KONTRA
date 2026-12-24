@@ -103,7 +103,7 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
                 cover,
                 rows,
             )
-            .when(over, |e| e.inset_shadow(0., 0., 0., HAIR, ink()))
+            .when(over, |e| morf_kit::rim(e, HAIR, ink()))
             .id(id),
         );
         if open && let Some(p) = app.parts.get_mut(n) {
@@ -774,10 +774,7 @@ fn foot(ui: &mut Ui, app: &mut App) -> El {
     } else {
         body
     };
-    el.focusable()
-        .a11y(a11y_button(label))
-        .cursor(Cursor::Pointer)
-        .id(id)
+    el.control(a11y_button(label)).id(id)
 }
 
 #[cfg(test)]

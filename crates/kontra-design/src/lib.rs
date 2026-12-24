@@ -19,9 +19,9 @@ pub use icons::{Icon, glyph};
 pub use layout::{
     Response, a11y_button, a11y_role, accent_cap, activated, badge, banner_wash, card_fallback,
     card_scrim, code_view, color_box, dim, dim_body, empty_state, focus_ring, hhair, hstrip,
-    htight, htight_wrap, ink_cap, mono_cap, mono_dim, mono_warn_cap, on_plane, on_raised, place_at,
-    pointer_local, rule, scrim_backdrop, section, sheet, strip, tinted, tone_box, txt, vgroup,
-    vhair, vrule, vtight, warn_cap,
+    htight, htight_wrap, ink_cap, lit_ink, micro, mono_cap, mono_dim, mono_warn_cap, on_plane,
+    on_raised, place_at, pointer_local, rule, scrim_backdrop, section, sheet, strip, tinted,
+    tone_box, txt, vgroup, vhair, vrule, vtight, warn_cap,
 };
 pub use menus::{
     dropdown, dropdown_floating, list_row, menu, popup, sectioned_menu, select, toggle_menu,

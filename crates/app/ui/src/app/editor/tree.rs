@@ -171,9 +171,7 @@ pub(super) fn view(
             dim("None · Click to add")
                 .pad(edges(TIGHT, SPACE, TIGHT, SPACE))
                 .id(add_id)
-                .focusable()
-                .cursor(Cursor::Pointer)
-                .a11y(a11y_button("Open script editor")),
+                .control(a11y_button("Open script editor")),
         );
     } else {
         for s in &snap.scripts {
@@ -204,9 +202,7 @@ pub(super) fn view(
                     on_plane(SurfaceRole::Group, row_body)
                 }
                 .id(sid)
-                .focusable()
-                .cursor(Cursor::Pointer)
-                .a11y(a11y_button(format!("Script slot {}", s.slot + 1))),
+                .control(a11y_button(format!("Script slot {}", s.slot + 1))),
             );
         }
     }

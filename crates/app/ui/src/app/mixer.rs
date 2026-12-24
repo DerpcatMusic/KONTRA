@@ -6,8 +6,8 @@
 //! context menus, and a flat square anchored Small FX UI popup.
 
 use kontra_design::{
-    a11y_button, a11y_role, activated, edges, fade, mixer_floor, patch_aux_bg, patch_child_bg,
-    patch_ctrl_bg, patch_parent_bg, patch_slot_active_bg, patch_slot_bg, place_at,
+    a11y_button, a11y_role, activated, edges, fade, lit_ink, micro, mixer_floor, patch_aux_bg,
+    patch_child_bg, patch_ctrl_bg, patch_parent_bg, patch_slot_active_bg, patch_slot_bg, place_at,
 };
 use kontra_protocol::mixer::{
     ChannelMode, ChannelRoute, ConsoleChannel, ConsoleTarget, FxParam, InsertSlot, MixerRack,
@@ -119,6 +119,24 @@ impl StripStyle {
         match self {
             Self::Neutral => well(),
             Self::PatchParent(p) | Self::PatchChild(p, _) => patch_slot_bg(p),
+        }
+    }
+
+    /// A slot's fill: raised while `lit`.
+    fn slot(self, lit: bool) -> Fill {
+        if lit {
+            self.slot_active()
+        } else {
+            self.slot_bg()
+        }
+    }
+
+    /// A small control's fill: raised while `lit`.
+    fn ctrl(self, lit: bool) -> Fill {
+        if lit {
+            self.slot_active()
+        } else {
+            self.ctrl_bg()
         }
     }
 
@@ -456,28 +474,20 @@ fn master_channel(
         overlays.push(live_db_badge(vol_id, &db(app.master)));
     }
 
-    let header = row![
-        mode_dots(false, secondary()),
-        caption("OUT").text_size(MICRO).fill(secondary()).lines(1),
-    ]
-    .gap(NOTCH)
-    .align(Align::Center)
-    .justify(Justify::Center)
-    .w(Len::Pct(100.))
-    .h(MIXER_HEADER_H)
-    .shrink(0);
+    let header = row![mode_dots(false, secondary()), micro("OUT", secondary()),]
+        .gap(NOTCH)
+        .align(Align::Center)
+        .justify(Justify::Center)
+        .w(Len::Pct(100.))
+        .h(MIXER_HEADER_H)
+        .shrink(0);
 
-    let pan_spacer = row![
-        caption("L  ·  R")
-            .text_size(MICRO)
-            .fill(secondary())
-            .lines(1),
-    ]
-    .align(Align::Center)
-    .justify(Justify::Center)
-    .w(Len::Pct(100.))
-    .h(MIXER_PAN_H)
-    .shrink(0);
+    let pan_spacer = row![micro("L  ·  R", secondary()),]
+        .align(Align::Center)
+        .justify(Justify::Center)
+        .w(Len::Pct(100.))
+        .h(MIXER_PAN_H)
+        .shrink(0);
 
     let meter_row = row![
         tipped(
@@ -512,7 +522,7 @@ fn master_channel(
     .fill(style.ctrl_bg())
     .shrink(0);
 
-    let route_row = row![caption("1–2").text_size(MICRO).fill(secondary()).lines(1),]
+    let route_row = row![micro("1–2", secondary()),]
         .align(Align::Center)
         .justify(Justify::Center)
         .w(Len::Pct(100.))
@@ -591,18 +601,12 @@ fn db_scale_rail(fader_h: f32) -> El {
             let y = (HAIR + inner_h * (1.0 - norm) - MIXER_DB_TICK_H * 0.5)
                 .clamp(0.0, (fader_h - MIXER_DB_TICK_H).max(0.0));
             place_at(
-                row![
-                    caption(text)
-                        .text_size(MICRO)
-                        .fill(secondary())
-                        .lines(1)
-                        .shrink(0),
-                ]
-                .justify(Justify::End)
-                .align(Align::Center)
-                .w(MIXER_DB_SCALE_W)
-                .h(MIXER_DB_TICK_H)
-                .pass_through(),
+                row![micro(text, secondary()).shrink(0),]
+                    .justify(Justify::End)
+                    .align(Align::Center)
+                    .w(MIXER_DB_SCALE_W)
+                    .h(MIXER_DB_TICK_H)
+                    .pass_through(),
                 0.0,
                 y,
             )
@@ -663,26 +667,15 @@ fn channel(
         format!("Output: st.{part_out}. Click to choose its output.")
     };
     let output_el = tipped(
-        row![
-            caption(out_label)
-                .text_size(MICRO)
-                .fill(if out_hov { ink() } else { secondary() })
-                .lines(1),
-        ]
-        .align(Align::Center)
-        .justify(Justify::Center)
-        .h(MIXER_ROUTE_H)
-        .grow(1)
-        .min_w(0)
-        .radius(RADIUS_NONE)
-        .fill(if out_hov {
-            style.slot_active()
-        } else {
-            style.ctrl_bg()
-        })
-        .focusable()
-        .a11y(a11y_button("Output"))
-        .cursor(Cursor::Pointer),
+        row![micro(out_label, lit_ink(out_hov)),]
+            .align(Align::Center)
+            .justify(Justify::Center)
+            .h(MIXER_ROUTE_H)
+            .grow(1)
+            .min_w(0)
+            .radius(RADIUS_NONE)
+            .fill(style.ctrl(out_hov))
+            .control(a11y_button("Output")),
         out_id.clone(),
         out_tip,
     );
@@ -703,17 +696,10 @@ fn channel(
             p.mixer_expanded = !p.mixer_expanded;
         }
         let icon = if expanded { Icon::Down } else { Icon::Right };
-        let fg = if expanded || hovered {
-            ink()
-        } else {
-            secondary()
-        };
+        let fg = lit_ink(expanded || hovered);
         row![
             kit::glyph(icon, MICRO, fg.clone(), false),
-            caption(strip_count.to_string())
-                .text_size(MICRO)
-                .fill(fg)
-                .lines(1),
+            micro(strip_count.to_string(), fg),
         ]
         .gap(HAIR)
         .align(Align::Center)
@@ -723,9 +709,7 @@ fn channel(
         .radius(RADIUS_NONE)
         .when(hovered || expanded, |e| e.fill(style.slot_active()))
         .when(!hovered && !expanded, |e| e.fill(style.slot_bg()))
-        .focusable()
-        .a11y(a11y_button("Expand patch mixer"))
-        .cursor(Cursor::Pointer)
+        .control(a11y_button("Expand patch mixer"))
         .tip(tip)
         .shrink(0)
         .id(expand_id.clone())
@@ -1050,7 +1034,7 @@ fn bus_channel(
 
     let sm_row = if let Some(reason) = &strip.read_only_reason {
         row![tipped(
-            caption("R/O").text_size(MICRO).fill(secondary()).lines(1),
+            micro("R/O", secondary()),
             ro_id.clone(),
             reason.clone(),
         )]
@@ -1106,27 +1090,14 @@ fn bus_channel(
     let routable = editable && stems > 1;
     let reachable_stems = stems.min(16u8.saturating_sub(part_output).saturating_add(1));
     let route_hovered = ui.hovered(&out_id);
-    let route_face = row![
-        caption(route_label)
-            .text_size(MICRO)
-            .fill(if routable && route_hovered {
-                ink()
-            } else {
-                secondary()
-            })
-            .lines(1),
-    ]
-    .align(Align::Center)
-    .justify(Justify::Center)
-    .h(MIXER_ROUTE_H)
-    .grow(1)
-    .min_w(0)
-    .radius(RADIUS_NONE)
-    .fill(if routable && route_hovered {
-        style.slot_active()
-    } else {
-        style.ctrl_bg()
-    });
+    let route_face = row![micro(route_label, lit_ink(routable && route_hovered)),]
+        .align(Align::Center)
+        .justify(Justify::Center)
+        .h(MIXER_ROUTE_H)
+        .grow(1)
+        .min_w(0)
+        .radius(RADIUS_NONE)
+        .fill(style.ctrl(routable && route_hovered));
     let route_btn = if routable
         && reachable_stems > 1
         && let Some(bus) = bus_id
@@ -1152,10 +1123,7 @@ fn bus_channel(
             overlays.push(m.el.overlay());
         }
         tipped(
-            route_face
-                .focusable()
-                .a11y(a11y_button(format!("Output of {}", strip.name)))
-                .cursor(Cursor::Pointer),
+            route_face.control(a11y_button(format!("Output of {}", strip.name))),
             out_id.clone(),
             format!("{where_}. Click to choose its output."),
         )
@@ -1177,34 +1145,22 @@ fn bus_channel(
                 mono: strip.mode == ChannelMode::Mono,
             });
         }
-        stack![
-            mode_dots(
-                strip.mode == ChannelMode::Mono,
-                if m_hov { ink() } else { secondary() }
-            )
-            .centered()
-        ]
-        .w(MIXER_MODE_BTN_W)
-        .h(MIXER_ROUTE_H)
-        .fill(if m_hov {
-            style.slot_active()
-        } else {
-            style.ctrl_bg()
-        })
-        .focusable()
-        .a11y(a11y_button(if is_mono {
-            "Switch bus to stereo"
-        } else {
-            "Switch bus to mono"
-        }))
-        .cursor(Cursor::Pointer)
-        .tip(if is_mono {
-            "Mono (0.5·(L+R) pre-rack). Click for Stereo."
-        } else {
-            "Stereo. Click for Mono."
-        })
-        .shrink(0)
-        .id(mode_id.clone())
+        stack![mode_dots(strip.mode == ChannelMode::Mono, lit_ink(m_hov)).centered()]
+            .w(MIXER_MODE_BTN_W)
+            .h(MIXER_ROUTE_H)
+            .fill(style.ctrl(m_hov))
+            .control(a11y_button(if is_mono {
+                "Switch bus to stereo"
+            } else {
+                "Switch bus to mono"
+            }))
+            .tip(if is_mono {
+                "Mono (0.5·(L+R) pre-rack). Click for Stereo."
+            } else {
+                "Stereo. Click for Mono."
+            })
+            .shrink(0)
+            .id(mode_id.clone())
     } else {
         stack![mode_dots(is_mono, secondary()).centered()]
             .w(MIXER_MODE_BTN_W)
@@ -1396,45 +1352,31 @@ fn console_channel(
         stack![
             caption("\u{d7}")
                 .text_size(SMALL)
-                .fill(if hovered { ink() } else { secondary() })
+                .fill(lit_ink(hovered))
                 .centered()
         ]
         .w(MIXER_HEADER_H)
         .h(MIXER_HEADER_H)
         .when(hovered, |e| e.fill(style.slot_active()))
-        .focusable()
-        .a11y(a11y_button(format!("Remove {}", ch.name)))
-        .cursor(Cursor::Pointer)
+        .control(a11y_button(format!("Remove {}", ch.name)))
         .tip("Remove mixer channel")
         .shrink(0)
         .id(rm_id.clone())
     });
 
     let header = match remove_btn {
-        Some(rm) => row![
-            caption(format!("{}", idx + 1))
-                .text_size(MICRO)
-                .fill(secondary())
-                .lines(1),
-            spacer(),
-            rm,
-        ]
-        .pad(edges(0.0, 0.0, 0.0, NOTCH))
-        .align(Align::Center)
-        .w(Len::Pct(100.))
-        .h(MIXER_HEADER_H)
-        .shrink(0),
-        None => row![
-            caption(format!("{}", idx + 1))
-                .text_size(MICRO)
-                .fill(secondary())
-                .lines(1),
-        ]
-        .align(Align::Center)
-        .justify(Justify::Center)
-        .w(Len::Pct(100.))
-        .h(MIXER_HEADER_H)
-        .shrink(0),
+        Some(rm) => row![micro(format!("{}", idx + 1), secondary()), spacer(), rm,]
+            .pad(edges(0.0, 0.0, 0.0, NOTCH))
+            .align(Align::Center)
+            .w(Len::Pct(100.))
+            .h(MIXER_HEADER_H)
+            .shrink(0),
+        None => row![micro(format!("{}", idx + 1), secondary()),]
+            .align(Align::Center)
+            .justify(Justify::Center)
+            .w(Len::Pct(100.))
+            .h(MIXER_HEADER_H)
+            .shrink(0),
     };
 
     let (fx_h, fader_h) = lay.fx_and_fader();
@@ -1542,34 +1484,22 @@ fn console_channel(
             mode: ch.mode,
         });
     }
-    let mode_btn = stack![
-        mode_dots(
-            ch.mode == ChannelMode::Mono,
-            if mode_hov { ink() } else { secondary() }
-        )
-        .centered()
-    ]
-    .w(MIXER_MODE_BTN_W)
-    .h(MIXER_ROUTE_H)
-    .fill(if mode_hov {
-        style.slot_active()
-    } else {
-        style.ctrl_bg()
-    })
-    .focusable()
-    .a11y(a11y_button(if is_mono {
-        "Switch channel to stereo"
-    } else {
-        "Switch channel to mono"
-    }))
-    .cursor(Cursor::Pointer)
-    .tip(if is_mono {
-        "Mono (0.5·(L+R) pre-FX). Click for Stereo."
-    } else {
-        "Stereo. Click for Mono."
-    })
-    .shrink(0)
-    .id(mode_id.clone());
+    let mode_btn = stack![mode_dots(ch.mode == ChannelMode::Mono, lit_ink(mode_hov)).centered()]
+        .w(MIXER_MODE_BTN_W)
+        .h(MIXER_ROUTE_H)
+        .fill(style.ctrl(mode_hov))
+        .control(a11y_button(if is_mono {
+            "Switch channel to stereo"
+        } else {
+            "Switch channel to mono"
+        }))
+        .tip(if is_mono {
+            "Mono (0.5·(L+R) pre-FX). Click for Stereo."
+        } else {
+            "Stereo. Click for Mono."
+        })
+        .shrink(0)
+        .id(mode_id.clone());
 
     let route_label = if idx == 0 || ch.route == ChannelRoute::Master {
         "Mstr".to_owned()
@@ -1578,18 +1508,13 @@ fn console_channel(
     };
     let route_el = if idx == 0 {
         tipped(
-            row![
-                caption(route_label)
-                    .text_size(MICRO)
-                    .fill(secondary())
-                    .lines(1)
-            ]
-            .align(Align::Center)
-            .justify(Justify::Center)
-            .h(MIXER_ROUTE_H)
-            .grow(1)
-            .min_w(0)
-            .fill(style.ctrl_bg()),
+            row![micro(route_label, secondary())]
+                .align(Align::Center)
+                .justify(Justify::Center)
+                .h(MIXER_ROUTE_H)
+                .grow(1)
+                .min_w(0)
+                .fill(style.ctrl_bg()),
             route_id.clone(),
             "Channel 1 feeds the Master bus (st.1)",
         )
@@ -1611,27 +1536,16 @@ fn console_channel(
                 "Direct DAW output (bypasses Master fader/meter). Click to route to Master."
             }
         };
-        row![
-            caption(route_label)
-                .text_size(MICRO)
-                .fill(if hovered { ink() } else { secondary() })
-                .lines(1),
-        ]
-        .align(Align::Center)
-        .justify(Justify::Center)
-        .h(MIXER_ROUTE_H)
-        .grow(1)
-        .min_w(0)
-        .fill(if hovered {
-            style.slot_active()
-        } else {
-            style.ctrl_bg()
-        })
-        .focusable()
-        .a11y(a11y_button(format!("Route {}", ch.name)))
-        .cursor(Cursor::Pointer)
-        .tip(tip)
-        .id(route_id.clone())
+        row![micro(route_label, lit_ink(hovered)),]
+            .align(Align::Center)
+            .justify(Justify::Center)
+            .h(MIXER_ROUTE_H)
+            .grow(1)
+            .min_w(0)
+            .fill(style.ctrl(hovered))
+            .control(a11y_button(format!("Route {}", ch.name)))
+            .tip(tip)
+            .id(route_id.clone())
     };
     let route_row = row![mode_btn, route_el]
         .gap(HAIR)
@@ -1903,27 +1817,16 @@ fn console_effects(
         let add_id = format!("{prefix}-fx-add");
         let more_hov = ui.hovered(&more_id);
         let mut foot = vec![
-            row![
-                caption(format!("+{hidden_count}"))
-                    .text_size(MICRO)
-                    .fill(if more_hov { ink() } else { secondary() })
-                    .lines(1),
-            ]
-            .align(Align::Center)
-            .justify(Justify::Center)
-            .h(MIXER_FX_SLOT_H)
-            .grow(1)
-            .min_w(0)
-            .fill(if more_hov {
-                style.slot_active()
-            } else {
-                style.slot_bg()
-            })
-            .focusable()
-            .a11y(a11y_button(format!("Show {hidden_count} more effects")))
-            .cursor(Cursor::Pointer)
-            .tip(format!("Show all {occupied_count} inserts"))
-            .id(more_id.clone()),
+            row![micro(format!("+{hidden_count}"), lit_ink(more_hov)),]
+                .align(Align::Center)
+                .justify(Justify::Center)
+                .h(MIXER_FX_SLOT_H)
+                .grow(1)
+                .min_w(0)
+                .fill(style.slot(more_hov))
+                .control(a11y_button(format!("Show {hidden_count} more effects")))
+                .tip(format!("Show all {occupied_count} inserts"))
+                .id(more_id.clone()),
         ];
         if let Some(slot) = empty_slot
             && can_add
@@ -2207,30 +2110,19 @@ fn patch_effects(
         let add_id = format!("{prefix}-fx-add");
         let more_hov = ui.hovered(&more_id);
         let mut foot = vec![
-            row![
-                caption(format!("+{hidden_count}"))
-                    .text_size(MICRO)
-                    .fill(if more_hov { ink() } else { secondary() })
-                    .lines(1),
-            ]
-            .align(Align::Center)
-            .justify(Justify::Center)
-            .h(MIXER_FX_SLOT_H)
-            .grow(1)
-            .min_w(0)
-            .fill(if more_hov {
-                style.slot_active()
-            } else {
-                style.slot_bg()
-            })
-            .focusable()
-            .a11y(a11y_button(format!("Show {hidden_count} more effects")))
-            .cursor(Cursor::Pointer)
-            .tip(format!(
-                "Show all {} inserts and {} sends",
-                occupied_count, send_count
-            ))
-            .id(more_id.clone()),
+            row![micro(format!("+{hidden_count}"), lit_ink(more_hov)),]
+                .align(Align::Center)
+                .justify(Justify::Center)
+                .h(MIXER_FX_SLOT_H)
+                .grow(1)
+                .min_w(0)
+                .fill(style.slot(more_hov))
+                .control(a11y_button(format!("Show {hidden_count} more effects")))
+                .tip(format!(
+                    "Show all {} inserts and {} sends",
+                    occupied_count, send_count
+                ))
+                .id(more_id.clone()),
         ];
         if let (Some(slot), Some(rack)) = (empty_slot, rack) {
             let hov = ui.hovered(&add_id);
@@ -2429,10 +2321,7 @@ fn send_row(
     let name_id = format!("{id}-name");
     row![
         tipped(
-            caption(send.name.clone())
-                .text_size(MICRO)
-                .fill(secondary())
-                .lines(1)
+            micro(send.name.clone(), secondary())
                 .w(MIXER_SEND_LABEL_W)
                 .shrink(0),
             name_id,
@@ -2747,13 +2636,11 @@ pub(super) fn fx_popup(
     .w(CONTROL * 0.75)
     .h(CONTROL * 0.75)
     .when(byp_hovered, |e| e.fill(fade(Role::Ink, 0.1)))
-    .focusable()
-    .a11y(a11y_button(if bypassed {
+    .control(a11y_button(if bypassed {
         "Enable effect"
     } else {
         "Bypass effect"
     }))
-    .cursor(Cursor::Pointer)
     .tip(if bypassed {
         "Bypassed — click to enable"
     } else {
@@ -2774,15 +2661,13 @@ pub(super) fn fx_popup(
     let close_btn = stack![
         caption("\u{d7}")
             .text_size(TEXT)
-            .fill(if close_hovered { ink() } else { secondary() })
+            .fill(lit_ink(close_hovered))
             .centered()
     ]
     .w(CONTROL * 0.75)
     .h(CONTROL * 0.75)
     .when(close_hovered, |e| e.fill(fade(Role::Ink, 0.1)))
-    .focusable()
-    .a11y(a11y_button("Close FX panel"))
-    .cursor(Cursor::Pointer)
+    .control(a11y_button("Close FX panel"))
     .tip("Close FX knobs")
     .shrink(0)
     .id(close_id);
@@ -2794,11 +2679,7 @@ pub(super) fn fx_popup(
             .axes(&[("wght", kontra_design::WEIGHT_SEMIBOLD)])
             .lines(1)
             .min_w(0),
-        caption(subtitle)
-            .text_size(MICRO)
-            .fill(secondary())
-            .lines(1)
-            .min_w(0),
+        micro(subtitle, secondary()).min_w(0),
     ]
     .gap(HAIR)
     .grow(1)
@@ -2894,15 +2775,12 @@ pub(super) fn fx_popup(
         }
         knob_cells.push(
             col![
-                caption(p.name.clone())
-                    .text_size(MICRO)
-                    .fill(secondary())
-                    .lines(1),
+                micro(p.name.clone(), secondary()),
                 r.el,
-                caption(p.display.clone())
-                    .text_size(MICRO)
-                    .fill(if bypassed { secondary() } else { ink() })
-                    .lines(1),
+                micro(
+                    p.display.clone(),
+                    if bypassed { secondary() } else { ink() }
+                ),
             ]
             .gap(NOTCH)
             .align(Align::Center)
@@ -3048,9 +2926,7 @@ fn insert_pill(
     .h(MIXER_FX_SLOT_H)
     .when(editable && byp_hovered, |e| e.fill(style.slot_active()))
     .when(editable, |e| {
-        e.focusable()
-            .a11y(a11y_button(format!("Bypass {name}")))
-            .cursor(Cursor::Pointer)
+        e.control(a11y_button(format!("Bypass {name}")))
             .tip(if bypassed {
                 "Click to enable"
             } else {
@@ -3060,37 +2936,22 @@ fn insert_pill(
     .shrink(0)
     .id(byp_id.to_owned());
 
-    let label = row![
-        caption(name.to_owned())
-            .text_size(MICRO)
-            .fill(fg)
-            .lines(1)
-            .min_w(0)
-            .grow(1),
-    ]
-    .align(Align::Center)
-    .h(MIXER_FX_SLOT_H)
-    .grow(1)
-    .min_w(0)
-    .when(editable, |e| {
-        e.focusable()
-            .a11y(a11y_button(format!("Edit {name} knobs")))
-            .cursor(Cursor::Pointer)
-    })
-    .tip(tip.to_owned())
-    .id(ui_id.to_owned());
+    let label = row![micro(name.to_owned(), fg).min_w(0).grow(1),]
+        .align(Align::Center)
+        .h(MIXER_FX_SLOT_H)
+        .grow(1)
+        .min_w(0)
+        .when(editable, |e| {
+            e.control(a11y_button(format!("Edit {name} knobs")))
+        })
+        .tip(tip.to_owned())
+        .id(ui_id.to_owned());
 
     let mut items = vec![led, label];
     if let Some(menu_id) = menu_id {
         let show_chev = ui_hovered || byp_hovered || menu_hovered || open;
         let chevron = stack![if show_chev {
-            kit::glyph(
-                Icon::Down,
-                MICRO,
-                if menu_hovered { ink() } else { secondary() },
-                false,
-            )
-            .centered()
+            kit::glyph(Icon::Down, MICRO, lit_ink(menu_hovered), false).centered()
         } else {
             spacer()
         }]
@@ -3098,9 +2959,7 @@ fn insert_pill(
         .h(MIXER_FX_SLOT_H)
         .when(editable && menu_hovered, |e| e.fill(style.slot_active()))
         .when(editable, |e| {
-            e.focusable()
-                .a11y(a11y_button(format!("{name} menu")))
-                .cursor(Cursor::Pointer)
+            e.control(a11y_button(format!("{name} menu")))
                 .tip(format!("{name}: Bypass, Remove, or Replace"))
         })
         .shrink(0)
@@ -3108,11 +2967,7 @@ fn insert_pill(
         items.push(chevron);
     }
 
-    let bg = if open || ui_hovered {
-        style.slot_active()
-    } else {
-        style.slot_bg()
-    };
+    let bg = style.slot(open || ui_hovered);
     row(items)
         .gap(HAIR)
         .align(Align::Center)
@@ -3125,47 +2980,30 @@ fn insert_pill(
 
 /// Clean flat square `+` trigger button beside `+N` overflow.
 fn compact_plus_btn(id: &str, tip: &str, hovered: bool, style: StripStyle) -> El {
-    row![
-        caption("+")
-            .text_size(MICRO)
-            .fill(if hovered { ink() } else { secondary() })
-            .lines(1),
-    ]
-    .align(Align::Center)
-    .justify(Justify::Center)
-    .w(MIXER_OVERFLOW_BTN_W)
-    .h(MIXER_FX_SLOT_H)
-    .radius(RADIUS_NONE)
-    .fill(if hovered {
-        style.slot_active()
-    } else {
-        style.slot_bg()
-    })
-    .focusable()
-    .a11y(a11y_button(tip.to_owned()))
-    .cursor(Cursor::Pointer)
-    .tip(tip.to_owned())
-    .shrink(0)
-    .id(id.to_owned())
+    row![micro("+", lit_ink(hovered)),]
+        .align(Align::Center)
+        .justify(Justify::Center)
+        .w(MIXER_OVERFLOW_BTN_W)
+        .h(MIXER_FX_SLOT_H)
+        .radius(RADIUS_NONE)
+        .fill(style.slot(hovered))
+        .control(a11y_button(tip.to_owned()))
+        .tip(tip.to_owned())
+        .shrink(0)
+        .id(id.to_owned())
 }
 
 /// Clean flat square `+ FX` / `+ Effect` row (no broken vertical tick block!).
 fn add_slot_face(id: &str, name: &str, tip: &str, hovered: bool, style: StripStyle) -> El {
-    let fg = if hovered { ink() } else { secondary() };
-    row![caption(name.to_owned()).text_size(MICRO).fill(fg).lines(1)]
+    let fg = lit_ink(hovered);
+    row![micro(name.to_owned(), fg)]
         .align(Align::Center)
         .justify(Justify::Center)
         .h(MIXER_FX_SLOT_H)
         .w(Len::Pct(100.))
         .radius(RADIUS_NONE)
-        .fill(if hovered {
-            style.slot_active()
-        } else {
-            style.slot_bg()
-        })
-        .focusable()
-        .a11y(a11y_button(name.to_owned()))
-        .cursor(Cursor::Pointer)
+        .fill(style.slot(hovered))
+        .control(a11y_button(name.to_owned()))
         .tip(tip.to_owned())
         .id(id.to_owned())
 }
