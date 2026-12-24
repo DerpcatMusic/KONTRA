@@ -365,19 +365,23 @@ impl<'a> Compiler<'a> {
     }
 
     /// Every knob, slider and value edit's constant range, set as `on init` starts.
+    /// So is a table's constant 0, as its stored 0 defers to the runtime range.
     pub(super) fn declared_ranges(&mut self) {
         let bounds: Vec<(u32, usize, i32)> = self
             .controls
             .iter()
             .zip(&self.constant_params)
-            .filter(|(c, _)| ranged(c.kind))
             .flat_map(|(c, &constant)| {
                 c.params
                     .iter()
-                    .take(2)
+                    .take(3)
                     .enumerate()
                     .filter(move |&(i, _)| constant & (1 << i) != 0)
-                    .map(|(i, &v)| (c.variable, i, v))
+                    .filter_map(|(i, &v)| match (c.kind, i) {
+                        (ControlKind::Table, 2) if v == 0 => Some((c.variable, 1, v)),
+                        (kind, 0 | 1) if ranged(kind) => Some((c.variable, i, v)),
+                        _ => None,
+                    })
             })
             .collect();
         if bounds.is_empty() {
@@ -401,13 +405,11 @@ impl<'a> Compiler<'a> {
     pub(super) fn control_params(&mut self, d: &Declare<'a>, control: u32) -> Result<(), Error> {
         let kind = self.controls.get(control as usize).map(|c| c.kind);
         for (i, p) in d.params.iter().enumerate() {
-            let table_range = kind == Some(ControlKind::Table) && i == 2;
-            // A table's stored 0 defers to the runtime range, so a declared 0 is written too.
-            if self.fold_int(p).is_ok_and(|n| n != 0 || !table_range) {
+            if self.fold_int(p).is_ok() {
                 continue;
             }
             let par = match kind {
-                _ if table_range => Some(&RANGE_PARS[1]),
+                Some(ControlKind::Table) if i == 2 => Some(&RANGE_PARS[1]),
                 Some(kind) if ranged(kind) => RANGE_PARS.get(i),
                 _ => None,
             };
