@@ -29,6 +29,12 @@ pub struct BParSrcMode {
     pub bytes: u16,
 }
 
+/// Some snapshots saved the inharmonic switch and amount unset: the switch is
+/// neither 0 nor 1 and the amount's bits are a subnormal float.
+pub(super) fn unset_inharmonic(enabled: u8, amount: f32) -> bool {
+    enabled > 1 && amount.is_subnormal()
+}
+
 impl BParSrcMode {
     /// Read exactly one source record, leaving the group's private trailer.
     pub fn read(mut r: impl ReadBytesExt) -> Result<Self, Error> {
@@ -101,8 +107,21 @@ impl BParSrcMode {
                     out.field(&mut r, start, "form_type", 1)?;
                     out.field(&mut r, start, "quality", 1)?;
                     if version >= 0x104 {
-                        out.field(&mut r, start, "inharmonic_enabled", 2)?;
-                        out.field(&mut r, start, "inharmonic", 0)?;
+                        let offset = (r.stream_position()? - start) as u16;
+                        let (enabled, amount) = (r.read_u8()?, r.read_f32_le()?);
+                        if enabled > 1 && !unset_inharmonic(enabled, amount) {
+                            return Err(Error::Static("Invalid source flag"));
+                        }
+                        out.fields.push(SourceField {
+                            offset,
+                            name: "inharmonic_enabled",
+                            value: SourceValue::Flag(enabled == 1),
+                        });
+                        out.fields.push(SourceField {
+                            offset: offset + 1,
+                            name: "inharmonic",
+                            value: SourceValue::Float(amount),
+                        });
                     }
                     if version >= 0x105 {
                         out.field(&mut r, start, "form2", 0)?;
@@ -146,8 +165,6 @@ impl BParSrcMode {
             _ => SourceValue::Flag(match r.read_u8()? {
                 0 => false,
                 1 => true,
-                // Saved unset by some snapshots.
-                _ if name == "inharmonic_enabled" => false,
                 _ => return Err(Error::Static("Invalid source flag")),
             }),
         };

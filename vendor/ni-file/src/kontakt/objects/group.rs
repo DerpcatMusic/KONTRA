@@ -74,9 +74,10 @@ impl WavetableSource {
         let version = result.version();
         if version >= 0x104 {
             let (enabled, amount) = (reader.read_u8()?, reader.read_f32_le()?);
-            // Some snapshots saved this pair unset: neither 0 nor 1, and no real amount.
-            if enabled <= 1 {
-                (result.inharmonic_enabled, result.inharmonic) = (enabled == 1, amount);
+            match enabled {
+                0 | 1 => (result.inharmonic_enabled, result.inharmonic) = (enabled == 1, amount),
+                _ if super::src_mode::unset_inharmonic(enabled, amount) => {}
+                _ => return Err(Error::Static("Invalid wavetable inharmonic flag")),
             }
         }
         if version >= 0x105 {
@@ -94,6 +95,24 @@ impl WavetableSource {
 
     fn version(&self) -> u16 {
         u16::from_le_bytes([self.common[1], self.common[2]])
+    }
+
+    fn fits_version(&self) -> Result<(), Error> {
+        let version = self.version();
+        let inharmonic = self.inharmonic_enabled || self.inharmonic != 0.5;
+        let extended = self.form2 != 0.0
+            || self.form2_type != 1
+            || self.mod_wave != 0
+            || self.mod_type != 0
+            || self.mod_amount != 0.0
+            || self.mod_tune != 0.0
+            || self.unknown_tail != [0; 16];
+        if (version < 0x104 && inharmonic) || (version < 0x105 && extended) {
+            return Err(Error::Static(
+                "Wavetable record version cannot store this edit",
+            ));
+        }
+        Ok(())
     }
 
     fn validate(&self) -> Result<(), Error> {
@@ -117,6 +136,7 @@ impl WavetableSource {
     /// bytes. This edits source metadata; it does not implement native DSP.
     pub fn write(&self, mut writer: impl Write) -> Result<(), Error> {
         self.validate()?;
+        self.fits_version()?;
         writer.write_all(&self.common)?;
         for value in [self.position, self.form1, self.phase, self.phase_random] {
             writer.write_all(&value.to_le_bytes())?;
@@ -410,6 +430,33 @@ mod tests {
         assert_eq!(usize::from(record.bytes), bytes.len());
         bytes[11] = 0xf0;
         assert!(BParSrcMode::read(Cursor::new(&bytes)).is_err());
+        bytes[11] = 0;
+        bytes[55..59].copy_from_slice(&0.25f32.to_le_bytes());
+        assert!(WavetableSource::read(Cursor::new(&bytes)).is_err());
+        assert!(BParSrcMode::read(Cursor::new(&bytes)).is_err());
+    }
+
+    #[test]
+    fn a_wavetable_edit_its_version_cannot_store_is_an_error() {
+        let edits: [(u8, fn(&mut WavetableSource)); 9] = [
+            (3, |s| s.inharmonic_enabled = true),
+            (3, |s| s.inharmonic = 0.25),
+            (4, |s| s.form2 = 0.25),
+            (4, |s| s.form2_type = 2),
+            (4, |s| s.mod_wave = 1),
+            (4, |s| s.mod_type = 1),
+            (4, |s| s.mod_amount = 0.25),
+            (4, |s| s.mod_tune = 0.25),
+            (4, |s| s.unknown_tail[0] = 1),
+        ];
+        for (at, (version, edit)) in edits.into_iter().enumerate() {
+            let bytes = old_wavetable_record(version);
+            let mut source = WavetableSource::read(Cursor::new(&bytes)).unwrap();
+            edit(&mut source);
+            let mut written = Vec::new();
+            assert!(source.write(&mut written).is_err(), "edit {at}");
+            assert!(written.is_empty());
+        }
     }
 
     #[test]
