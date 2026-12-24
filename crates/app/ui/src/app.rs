@@ -18,11 +18,13 @@ mod tidy;
 
 pub use kontra_ui_model::Presentation;
 pub use preset::{PresetEdit, USER};
-pub use settings::{OVERLAY_SCRIM_ID, PopupOutput, Release, changelog, popup_view, sync_popup_app};
+pub use settings::{Release, changelog, mirror, page};
 pub use sound::{Envelope, Filter, Lower, Param, Pass, Sound};
 
 use kontra_ui_model::Interface;
 use morf::{col, dsl::*, fits, row, runtime::*, stack};
+
+use morf_kit_shell::{Shell, ShellModal};
 
 use crate::Pictures;
 use crate::keyboard::{self, Keys, note_name};
@@ -114,13 +116,22 @@ pub struct App {
     pub bpm_text: String,
     /// Whether this instance owns its tempo (standalone runner).
     pub bpm_editable: bool,
-    /// Persistent UI state for `morf_kit_shell::settings_panel` (includes
-    /// the opt-out anonymous diagnostics preference, enabled by default).
-    pub settings_state: morf_kit_shell::SettingsState,
-    /// Persistent UI state for `morf_kit_shell::about_modal` (clipboard latch).
-    pub about_state: morf_kit_shell::AboutState,
-    /// Persistent UI state for `morf_kit_shell::diagnostics_panel` (clipboard latch).
-    pub diagnostics_state: morf_kit_shell::DiagnosticsState,
+    /// Settings, About and Diagnostics.
+    pub shell: Shell,
+    pub surfaces: Surfaces,
+}
+
+/// Where the surfaces of [`App::shell`] show.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Surfaces {
+    /// Over the editor, drawn by [`view`].
+    #[default]
+    Here,
+    /// Where the program around the editor puts them; it closes [`App::shell`] when it takes over.
+    Host {
+        /// Whether one lies over the editor.
+        over: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -405,12 +416,6 @@ pub struct View {
     pub face_scale: usize,
     pub face_look: Presentation,
     pub editor_selection: kontra_protocol::edit::EditorSelection,
-    /// Unified active-modal coordinator for Settings, About, and Diagnostics.
-    pub shell: morf_kit_shell::PluginShellOverlay,
-    /// When `true`, `Settings`, `About`, and `Diagnostics` are hosted in native OS
-    /// floating popup windows by the plugin shell rather than embedded inside the
-    /// main window's [`morf_kit_shell::PluginShellOverlay`].
-    pub native_popups: bool,
 }
 
 impl View {
@@ -421,7 +426,6 @@ impl View {
             return true;
         }
         if self.sheet.take().is_some() {
-            self.shell.close();
             self.esc_consumed = true;
             return true;
         }
@@ -445,9 +449,6 @@ pub enum OpenFx {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Sheet {
-    Settings,
-    About,
-    Diagnostics,
     SavePreset(usize),
     RenamePreset(usize),
     DeletePreset(usize),
@@ -743,10 +744,6 @@ pub enum Action {
         widget: usize,
         area_idx: i32,
     },
-    /// Updates whether anonymous diagnostics auto-upload is enabled (opt-out toggle).
-    DiagnosticsEnabled(bool),
-    /// Opens an external `http(s)://` URL in the user's browser off the UI thread.
-    OpenUrl(String),
     /// Reveals a file or directory in the platform's file manager off the UI thread.
     RevealPath(String),
 }
@@ -789,12 +786,11 @@ pub fn view(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
         );
         middle.push(edge(ui));
     }
-    let native_sheet = app.view.native_popups
-        && matches!(
-            app.view.sheet,
-            Some(Sheet::Settings | Sheet::About | Sheet::Diagnostics)
-        );
-    let modal = app.pick.is_some() || (app.view.sheet.is_some() && !native_sheet);
+    let surface = match app.surfaces {
+        Surfaces::Here => app.shell.is_open(),
+        Surfaces::Host { over } => over,
+    };
+    let modal = app.pick.is_some() || app.view.sheet.is_some() || surface;
     let prev_open_fx = app.view.open_fx;
     let had_menu = app.view.menu.is_some() || std::mem::take(&mut app.view.esc_consumed);
     let rack_w = app.width - width;
@@ -847,38 +843,23 @@ pub fn view(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
     .when(modal, |e| e.disabled());
 
     let el = if let Some(pick) = app.pick.clone() {
-        settings::close_shell(ui, app);
         let panel = pick::sheet(ui, app, pick, &mut out);
         stack![base, scrim_backdrop(panel).overlay()]
             .w(Len::Pct(100.))
             .h(Len::Pct(100.))
-    } else if matches!(
-        app.view.sheet,
-        Some(Sheet::Settings | Sheet::About | Sheet::Diagnostics)
-    ) {
-        if app.view.native_popups {
-            settings::close_shell(ui, app);
-            base
-        } else {
-            match settings::shell_overlay(ui, app, had_menu, &mut out) {
-                Some(scrim) => stack![base, scrim].w(Len::Pct(100.)).h(Len::Pct(100.)),
-                None => base,
-            }
-        }
     } else if let Some(s) = app.view.sheet {
-        settings::close_shell(ui, app);
-        let (panel, floating) = settings::sheet(ui, app, s, &mut out);
-        let backdrop = scrim_backdrop(panel);
-        let scrim = match floating {
-            Some(pop) => stack![backdrop, pop]
-                .w(Len::Pct(100.))
-                .h(Len::Pct(100.))
-                .overlay(),
-            None => backdrop.overlay(),
-        };
-        stack![base, scrim].w(Len::Pct(100.)).h(Len::Pct(100.))
+        let panel = settings::sheet(ui, app, s, &mut out);
+        stack![base, scrim_backdrop(panel).overlay()]
+            .w(Len::Pct(100.))
+            .h(Len::Pct(100.))
+    } else if surface {
+        let over = (app.surfaces == Surfaces::Here)
+            .then(|| settings::surface(ui, app, &mut out))
+            .flatten();
+        stack(std::iter::once(base).chain(over))
+            .w(Len::Pct(100.))
+            .h(Len::Pct(100.))
     } else {
-        settings::close_shell(ui, app);
         let mut layers = vec![base];
         if let Some((fx_card, swap_pop)) = fx_floating {
             layers.push(fx_card);
@@ -1282,10 +1263,15 @@ fn header(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
             None,
         );
         if let Some(n) = picked.changed {
-            app.view.sheet = [Sheet::Settings, Sheet::About, Sheet::Diagnostics]
-                .get(n)
-                .copied();
             app.view.menu = None;
+            let surfaces = [
+                ShellModal::Settings,
+                ShellModal::About,
+                ShellModal::Diagnostics,
+            ];
+            if let Some(&modal) = surfaces.get(n) {
+                app.shell.open(modal);
+            }
         }
         header.push(picked.el);
     }

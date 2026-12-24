@@ -6,6 +6,7 @@ use kontra_ui::app::{
     self, Action, App, Envelope, Face, Format, Library, Param, Part, PartTab, Sound,
 };
 use morf::prelude::{Buttons, Input, Key, KeyPress, Mods, PointerInput, Size, Ui, Vec2};
+use morf_kit_shell::ShellModal;
 
 mod common;
 use common::{about_app, click, clicks, frame, frame_at, settle};
@@ -587,10 +588,10 @@ fn morf_audit_passes_across_sizes_and_views() {
     // 4. Settings and About sheets (modal over main view).
     app.view.tab = app::Tab::Rack;
     for (name, sheet) in [
-        ("Settings", app::Sheet::Settings),
-        ("About", app::Sheet::About),
+        ("Settings", ShellModal::Settings),
+        ("About", ShellModal::About),
     ] {
-        app.view.sheet = Some(sheet);
+        app.shell.open(sheet);
         let findings = morf::audit::audit(
             &mut ui,
             [Size::new(900., 600.), Size::new(1180., 780.)],
@@ -608,7 +609,7 @@ fn morf_audit_passes_across_sizes_and_views() {
     }
 
     // 5. Part sub-tabs (Sound, Mapping, Articulations, Info) & collapsed browser.
-    app.view.sheet = None;
+    app.shell.close();
     app.view.browser_hidden = true;
     for tab in [
         PartTab::Sound,
@@ -1283,7 +1284,7 @@ fn settings_and_about_draw_no_empty_glyph_boxes() {
         Vec::new()
     }));
     let mut app = about_app();
-    app.view.sheet = Some(app::Sheet::Settings);
+    app.shell.open(ShellModal::Settings);
     settle(&mut ui, &mut app);
     for id in [
         "scale",
@@ -1311,7 +1312,7 @@ fn settings_and_about_draw_no_empty_glyph_boxes() {
         click(&mut ui, &mut app, id);
         settle(&mut ui, &mut app);
     }
-    app.view.sheet = Some(app::Sheet::About);
+    app.shell.open(ShellModal::About);
     settle(&mut ui, &mut app);
     for id in ["about", "about.changelog"] {
         assert!(
@@ -1338,7 +1339,8 @@ fn settings_folders_stay_in_the_sheet_one_block_each() {
             ..app::LibraryFolder::default()
         })
         .collect();
-    app.view.sheet = Some(app::Sheet::Settings);
+    app.shell.open(ShellModal::Settings);
+    app.shell.settings.active_tab = 1;
     let mut ui = kontra_ui::ui();
     settle(&mut ui, &mut app);
     let rect = |id: &str| ui.rect(id).expect(id);

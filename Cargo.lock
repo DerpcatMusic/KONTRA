@@ -1875,6 +1875,8 @@ dependencies = [
  "moose-test",
  "moose-vst3",
  "morf",
+ "morf-kit",
+ "morf-kit-shell",
  "morf-native-dialog",
  "objc2",
  "png",
@@ -2662,6 +2664,7 @@ name = "morf-kit-shell"
 version = "2.0.0"
 source = "git+https://github.com/Matari-Audio/MORF?branch=v2#277da0c004c7b558870d5daebdbb4bc628e98a22"
 dependencies = [
+ "moose-morf",
  "morf",
  "morf-kit",
  "morf-kit-controls",

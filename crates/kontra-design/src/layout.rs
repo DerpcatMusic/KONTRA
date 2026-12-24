@@ -69,21 +69,6 @@ pub fn mono_warn_cap(s: impl Into<String>) -> El {
         .el()
 }
 
-/// Root surface for a native OS floating popup dialog (overlay plane, no scrim or outer box).
-#[must_use]
-pub fn dialog_frame(body: El) -> El {
-    let t = kit();
-    let inner = container::group(&t, [body])
-        .pad(t.space.l)
-        .w(Len::Pct(100.0))
-        .h(Len::Pct(100.0))
-        .min_w(0.0)
-        .min_h(0.0)
-        .align(Align::Stretch)
-        .id("shell.dialog");
-    Skin::new(Role::Modal).apply(&t, inner)
-}
-
 /// Caption-sized secondary/dim text (`SMALL`, `Tone::Dim`).
 #[must_use]
 pub fn dim(s: impl Into<String>) -> El {

@@ -126,7 +126,6 @@ pub fn saved(app: &App, slots: &[usize]) -> SavedView {
 /// `app`'s view as `s` saved it; the parts are put back by [`parts`] as
 /// they load.
 pub fn apply(app: &mut App, s: &SavedView) {
-    let native_popups = app.view.native_popups;
     app.view = View {
         tab: tab_of(s.tab),
         browser_hidden: s.browser_hidden,
@@ -155,7 +154,6 @@ pub fn apply(app: &mut App, s: &SavedView) {
         split: f64::from(s.split),
         browser_width: f64::from(s.browser_width),
         face_look: look_of(s.look),
-        native_popups,
         ..View::default()
     };
 }

@@ -6,13 +6,14 @@
 
 use kontra_ui::Pictures;
 use kontra_ui::app::{
-    self, App, Build, Face, FilePick, Format, Library, LibraryFolder, Part, PartTab, Sheet, Shelf,
-    Tab, Zone,
+    self, App, Build, Face, FilePick, Format, Library, LibraryFolder, Part, PartTab, Shelf, Tab,
+    Zone,
 };
 use kontra_ui_model::{
     self as model, Interface, Kind, MenuItem, Page, PageRef, Range, Rect, Size as ModelSize, Widget,
 };
 use morf::prelude::{Button, Buttons, Input, Mods, PointerInput, Size, Ui, Vec2};
+use morf_kit_shell::ShellModal;
 
 const WIN: Size = Size::new(1180., 780.);
 
@@ -345,7 +346,8 @@ fn settings_about_report_mixer_mapping_pick_and_menus_scroll_with_wheel() {
             .collect(),
         ..App::default()
     };
-    app.view.sheet = Some(Sheet::Settings);
+    app.shell.open(ShellModal::Settings);
+    app.shell.settings.active_tab = 1;
     settle(&mut ui, &mut app);
     let pos = center(&ui, "settings-folder-list");
     wheel_at(&mut ui, &mut app, pos, Vec2::new(0., 80.), Mods::default());
@@ -371,7 +373,7 @@ fn settings_about_report_mixer_mapping_pick_and_menus_scroll_with_wheel() {
         formats: "CLAP",
         changelog,
     };
-    app.view.sheet = Some(Sheet::About);
+    app.shell.open(ShellModal::About);
     settle(&mut ui, &mut app);
     let pos = center(&ui, "about.changelog");
     wheel_at(&mut ui, &mut app, pos, Vec2::new(0., 80.), Mods::default());
@@ -380,7 +382,7 @@ fn settings_about_report_mixer_mapping_pick_and_menus_scroll_with_wheel() {
         "about.changelog must scroll inside sheet: {}",
         surface_info(&ui, "about.changelog")
     );
-    app.view.sheet = None;
+    app.shell.close();
 
     // Report list
     app.report = (0..40)
@@ -504,7 +506,7 @@ fn settings_about_report_mixer_mapping_pick_and_menus_scroll_with_wheel() {
             ..Library::default()
         })
         .collect();
-    app.view.sheet = Some(Sheet::Settings);
+    app.shell.open(ShellModal::Settings);
     settle(&mut ui, &mut app);
     let bg_lib_before = ui.scroll_y("library-list");
     let bg_tile = center(&ui, "library-0");

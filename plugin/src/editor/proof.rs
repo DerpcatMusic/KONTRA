@@ -57,12 +57,12 @@ const DEPARTURES: &[(&str, &[&str], &str)] = &[
             "theme-secondary",
             "theme-warning",
         ],
-        "migrated onto morf_kit_shell::PluginShellOverlay + welded sidebar settings_panel (id `settings`, close `settings.close`) with Library, Interface & Theme, MIDI & Output, and Privacy tabs",
+        "runs on morf_kit_shell::Shell, with General, Library, and MIDI & Output tabs",
     ),
     (
         "sheet-about",
         &["sheet", "sheet-close"],
-        "migrated onto morf_kit_shell::PluginShellOverlay + about_modal (id `about`, close `about.close`) with Copy info latch and changelog links",
+        "runs on morf_kit_shell::Shell",
     ),
     (
         "sheet-save-preset",
@@ -247,6 +247,7 @@ impl Harness {
     }
 
     fn show(&mut self, case: &views::Case) {
+        self.ed.driver_mut().view_mut().surfaces.shell().close();
         views::reset(self.app());
         (case.set)(self.app());
         self.settle();
@@ -484,12 +485,10 @@ fn every_view_renders_at_1x_and_2x_and_keeps_origin_mains_controls() {
             for id in [
                 "settings",
                 "settings.close",
-                "settings.body.library",
+                "settings.body.common",
                 "settings.tab.library",
-                "settings.tab.interface",
+                "settings.tab.common",
                 "settings.tab.midi",
-                "settings.tab.privacy",
-                "settings-folder-list",
             ] {
                 match ui.rect(id) {
                     Some(r) if inside(r, window) => {}

@@ -640,18 +640,26 @@ pub fn sync(ui: &mut Ui) {
     ui.set_color_tokens(&derived_tokens(LookSet::Kontra));
 }
 
-/// Creates a MORF 2 [`Ui`] configured with KONTRA's derived 5-plane
-/// [`ColorTokens`], studio UI font (Google Sans Flex Body), and Noto Sans
-/// fallback for non-Latin library and sample names.
-#[must_use]
-pub fn ui() -> Ui {
-    let mut ui = Ui::new(morf::Look::HighContrast);
+/// Gives `ui` KONTRA's typeface, and its fallback for non-Latin names, once.
+pub fn use_fonts(ui: &mut Ui) {
+    if std::mem::replace(ui.local::<bool>("kontra.fonts"), true) {
+        return;
+    }
     if let Some(font) = default_font() {
         ui.set_default_font(font);
     }
     if let Some(fb) = fallback_font() {
         ui.fallback_font(fb);
     }
+}
+
+/// Creates a MORF 2 [`Ui`] configured with KONTRA's derived 5-plane
+/// [`ColorTokens`], studio UI font (Google Sans Flex Body), and Noto Sans
+/// fallback for non-Latin library and sample names.
+#[must_use]
+pub fn ui() -> Ui {
+    let mut ui = Ui::new(morf::Look::HighContrast);
+    use_fonts(&mut ui);
     sync(&mut ui);
     ui
 }

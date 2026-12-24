@@ -6,7 +6,8 @@
 
 mod common;
 use common::{about_app, click, settle};
-use kontra_ui::app::{self, Action};
+use kontra_ui::app::Action;
+use morf_kit_shell::ShellModal;
 
 /// A preset picked in Settings applies on the next frame and asks the host
 /// to save its tokens; Reset brings back the neutral default.
@@ -15,9 +16,7 @@ fn a_theme_preset_applies_at_once_and_is_saved() {
     use kontra_ui::theme::{self, Look};
     let mut ui = kontra_ui::ui();
     let mut app = about_app();
-    app.view.sheet = Some(app::Sheet::Settings);
-    settle(&mut ui, &mut app);
-    click(&mut ui, &mut app, "settings.tab.interface");
+    app.shell.open(ShellModal::Settings);
     settle(&mut ui, &mut app);
     click(&mut ui, &mut app, "theme-preset");
     settle(&mut ui, &mut app);
