@@ -4,7 +4,6 @@
 use std::hash::{Hash, Hasher};
 
 use morf::prelude::*;
-use morf::widgets::{BinSpectrum, FreqScale, NUM_BINS};
 use morf_kit::{Ink, Role, Shape, Tone, Type, art, container};
 
 use crate::layout::{
@@ -603,22 +602,18 @@ pub struct WaveMarkers {
     pub loop_end: Option<u64>,
 }
 
-/// Waveform & loop preview built from MORF 2 `BinSpectrum` + `morf_kit_data::bars`.
+const WAVE_BARS: usize = 48;
+
+/// Waveform and loop preview: `morf_kit_data::bars` and the loop region under it.
 #[must_use]
 pub fn wave_loop(_ui: &mut Ui, id: &str, peaks: &[f32], markers: WaveMarkers, height: f32) -> El {
     let pal = palette(LookSet::Kontra);
-    let mut spec = BinSpectrum::new(FreqScale::Linear);
-    if !peaks.is_empty() {
-        let len = peaks.len();
-        for (i, slot) in spec.bins.iter_mut().enumerate() {
-            let src = (i * len) / NUM_BINS;
-            *slot = peaks.get(src).copied().unwrap_or(0.0).abs().clamp(0.0, 1.0);
-        }
-    }
-    let levels: Vec<(f32, Color)> = spec
-        .coalesce_to_pixels(48)
-        .iter()
-        .map(|bar| (bar.amplitude, pal.accent))
+    // One bar per slice of the file, at the slice's loudest sample.
+    let slice = peaks.len().div_ceil(WAVE_BARS).max(1);
+    let levels: Vec<(f32, Color)> = peaks
+        .chunks(slice)
+        .map(|s| s.iter().fold(0.0_f32, |max, v| max.max(v.abs())).min(1.0))
+        .map(|level| (level, pal.accent))
         .collect();
     let t = kit();
     let total = markers.frames.max(1) as f32;

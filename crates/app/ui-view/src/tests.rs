@@ -2139,12 +2139,12 @@ fn negative_y_wallpaper_reuses_cached_crop_and_zero_new_images_after_frame_one()
         for cmd in &scene.commands {
             match cmd {
                 morf::PaintCmd::Image { image, .. } => ids.push(image.texels().id()),
-                morf::PaintCmd::Draw(morf::prelude::Draw::Image { image, .. }) => {
+                morf::PaintCmd::Draw(morf::raw::Draw::Image { image, .. }) => {
                     ids.push(image.texels().id())
                 }
                 morf::PaintCmd::Draws { draws, .. } => {
                     for d in draws.iter() {
-                        if let morf::prelude::Draw::Image { image, .. } = d {
+                        if let morf::raw::Draw::Image { image, .. } = d {
                             ids.push(image.texels().id());
                         }
                     }

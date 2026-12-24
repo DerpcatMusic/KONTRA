@@ -2115,7 +2115,7 @@ fn host_bounds_for_scale(pct: u32) -> morf::HostBounds {
     };
     let pct = percent(pct);
     let default = (SIZE.0 * pct / 100, SIZE.1 * pct / 100);
-    morf::HostBounds::new(default, min).with_policy(morf::ResizePolicy::Reflow)
+    morf::HostBounds::new(default, min)
 }
 
 fn scaled_min(pct: u32) -> (u32, u32) {
@@ -4715,10 +4715,7 @@ mod tests {
         );
         let zoom = Arc::new(AtomicU32::new(100));
         let mut view = KontraView::new(&params, ctx, Arc::clone(&zoom));
-        assert_eq!(
-            view.host_bounds(),
-            Some(morf::HostBounds::new(SIZE, MIN).with_policy(morf::ResizePolicy::Reflow))
-        );
+        assert_eq!(view.host_bounds(), Some(morf::HostBounds::new(SIZE, MIN)));
         assert_eq!(view.user_scale_override(), Some(1.0));
         zoom.store(150, Ordering::Release);
         assert_eq!(view.user_scale_override(), Some(1.5));

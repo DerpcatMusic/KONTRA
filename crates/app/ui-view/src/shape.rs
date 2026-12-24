@@ -4,6 +4,7 @@
 use kontra_ui_model as model;
 use morf::geometry::Point;
 use morf::prelude::*;
+use morf::raw::*;
 
 /// Draws `shape` at `w × h` view points, optionally rotated clockwise by
 /// `rotation` degrees around its center and translated by `shift` view points.
