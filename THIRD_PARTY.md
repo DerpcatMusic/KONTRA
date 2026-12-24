@@ -79,7 +79,6 @@ question, not a conclusion that matching format facts require GPL.
 | ncw 0.4.0 | `vendor/ncw` | MIT OR Apache-2.0 | monomadic/ncw `75af0c0`. Test data in `vendor/ncw/tests/data` is part of that crate. |
 | Noto Sans | `assets/NotoSans.ttf` | SIL Open Font License 1.1 | Full text in `assets/OFL.txt`. |
 | Retired v2 BUFFR support integration | `v2-final` tag | ISC | Adapted from owner-maintained BUFFR commit `fd2fdba92f3f71cee24c0c72a39aa190fc9ee414`; retained notice and integration scope in `licenses/BUFFR/LICENSE` and `licenses/BUFFR/SOURCE.md`. |
-| buffr-durable-file, derpcat-flight-recorder | `vendor/buffr-durable-file`, `vendor/derpcat-flight-recorder` | ISC | Same BUFFR source checkpoint; each crate retains its own license. |
 
 ### The Truce License rider
 
@@ -122,7 +121,7 @@ separate entries. Source-specific components are described above.
 | BSD-3-Clause | tiny-skia, tiny-skia-path |
 | BSL-1.0 | clipboard-win, error-code |
 | BSD-2-Clause | arrayref |
-| ISC | libloading, buffr-durable-file, derpcat-flight-recorder, rustls-webpki, untrusted |
+| ISC | libloading, rustls-webpki, untrusted |
 | CDLA-Permissive-2.0 | webpki-roots 1.0.9 trust-anchor data; complete agreement is included in generated dependency notices |
 | CC0-1.0 | hexf-parse |
 
