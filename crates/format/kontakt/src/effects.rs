@@ -2272,6 +2272,46 @@ mod tests {
         );
     }
 
+    /// Kontakt's manual: only a feedback above 100 % swells. 0.7 on the knob is 84 %.
+    #[test]
+    fn replika_echoes_fade_at_any_saturation() {
+        let mut imp = vec![[0.0f32; 2]; 96_000];
+        imp[0] = [0.05, 0.05];
+        for (n, character) in (0..50u8).flat_map(|n| [(n, 0.0), (n, 1.0)]) {
+            let (mode, pingpong) = (i32::from(n % 5), n >= 25);
+            let saturation = [0.0, 0.1, 0.2, 0.5, 1.0][usize::from(n / 5 % 5)];
+            let r = crate::replika::Replika {
+                mode,
+                ms: 50.0,
+                feedback: 0.7,
+                high_cut: 1.0,
+                saturation,
+                pingpong,
+                bbdtype: character,
+                tape_age: character,
+                quality: character,
+                ..crate::replika::INIT
+            };
+            let out = render_slot(
+                ir::EffectKind::Delay(crate::replika::delay(r).unwrap()),
+                1.0,
+                0.0,
+                &imp,
+            );
+            let peak = |range: std::ops::Range<usize>| {
+                out[range]
+                    .iter()
+                    .flatten()
+                    .fold(0.0f32, |m, v| m.max(v.abs()))
+            };
+            let (first, late) = (peak(1200..6000), peak(84_000..96_000));
+            assert!(
+                first > 0.0 && late < 0.5 * first,
+                "{r:?}: {first} then {late}"
+            );
+        }
+    }
+
     /// Distortion (0x1e) against `docs/re/engine/fx-measured/distortion-family.md`:
     /// Tube static peaks + 36.8 Hz Butterworth DC blocker + Trans drive.
     #[test]
