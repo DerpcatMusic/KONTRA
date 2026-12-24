@@ -1002,7 +1002,9 @@ fn playing_loop(region: &Region) -> Option<&kontra_voice::Loop> {
     region.loops_slice().first().filter(|l| {
         l.end > l.start
             && if region.reverse {
-                l.start < region.end && l.start >= region.start
+                l.start < region.end
+                    && l.start >= region.start
+                    && l.end <= region.sample.frames().max(region.end)
             } else {
                 l.end > region.start && l.end <= region.end
             }
@@ -1035,7 +1037,8 @@ fn wrap_loop(anchor: &mut f64, reverse: bool, active_loop: Option<&kontra_voice:
         if !reverse && *anchor >= l_hi {
             *anchor = l_lo + (*anchor - l_lo) % l_span;
         } else if reverse && *anchor < l_lo {
-            *anchor = l_hi - (l_lo - *anchor) % l_span;
+            let past = (l_lo - *anchor) % l_span;
+            *anchor = if past == 0.0 { l_lo } else { l_hi - past };
         }
     }
 }
@@ -1415,6 +1418,24 @@ mod window_tests {
                     assert_eq!(frame[0] * 4096.0, want as f32, "reverse {reverse}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_reverse_loop_past_the_samples_end_does_not_play() {
+        let (store, region) = region_with_loop(1000, 1500, (1024, 4024), true);
+        for hqi in QUALITIES {
+            let heard = play(&store, &region, hqi, 1.0, 2560);
+            assert_eq!(heard.len(), 500, "{hqi:?}");
+        }
+    }
+
+    #[test]
+    fn a_reverse_step_of_a_whole_loop_lands_on_its_start() {
+        let (store, region) = region_with_loop(0, 1025, (1024, 1026), true);
+        for hqi in QUALITIES {
+            let heard = play(&store, &region, hqi, 2.0, 256);
+            assert_eq!(heard.len(), 256, "{hqi:?} ended");
         }
     }
 
