@@ -25,6 +25,15 @@ pub(super) fn text(engine: &dyn Looks, slot: u8, cells: Cells) -> Option<&str> {
     }
 }
 
+/// A table's declared range (negative is bipolar). The compiler leaves 0 for one
+/// a variable gives, which `on init` sets as the maximum.
+pub(super) fn table_range(params: &[i32], p: &Props<'_>) -> i32 {
+    match params.get(2) {
+        Some(0) => p.int("$CONTROL_PAR_MAX_VALUE").unwrap_or(0),
+        range => range.copied().unwrap_or(100),
+    }
+}
+
 /// The oracle's screen pixels per page point: the drag facts below were
 /// measured at its 144 DPI. A drag sweeps the same page points at every
 /// zoom (Kontakt 8, `tools/ksp-ui` widgets page driven at 100 % and 150 %:
@@ -138,7 +147,7 @@ pub(super) fn widget(
         },
         ControlKind::Table => {
             // declare ui_table %t[columns](width, height, range); negative is bipolar.
-            let r = param(2).unwrap_or(100);
+            let r = table_range(params, p);
             let (base, len) = array.unwrap_or((0, 0));
             let cells = (base..base + len)
                 .map(|c| engine.script_cell_in(slot, c as usize).unwrap_or(0) as f64)

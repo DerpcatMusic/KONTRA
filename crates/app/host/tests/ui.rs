@@ -514,6 +514,32 @@ fn a_declared_range_from_variables_ignores_later_writes() {
     assert_eq!((range.min, range.max, range.default), (5., 80., 5.));
 }
 
+/// Session Percussionist ranges its output tables by `$NUM_OUTPUT_CHANNELS`.
+#[test]
+fn a_table_takes_its_range_from_a_variable() {
+    let ui = tree(
+        "on init
+            declare $bipolar := -24
+            declare ui_table %outs[5] (1, 1, $NUM_OUTPUT_CHANNELS)
+            declare ui_table %pan[5] (1, 1, $bipolar)
+            declare ui_table %fixed[5] (1, 1, 12)
+            %outs[1] := 3
+        end on",
+    );
+    let table = |name: &str| match &widget(&ui, name).kind {
+        ui::Kind::Table {
+            range,
+            bipolar,
+            cells,
+            ..
+        } => (range.min, range.max, *bipolar, cells[1]),
+        _ => panic!("a table"),
+    };
+    assert_eq!(table("%outs"), (0., 16., false, 3.));
+    assert_eq!(table("%pan"), (-24., 24., true, 0.));
+    assert_eq!(table("%fixed"), (0., 12., false, 0.));
+}
+
 /// `get_ui_wf_property` reads back what `set_ui_wf_property` stored.
 #[test]
 fn a_waveform_property_reads_back_as_set() {

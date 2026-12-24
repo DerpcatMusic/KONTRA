@@ -396,18 +396,20 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    /// A knob, slider or value edit whose range comes from variables gets it
-    /// set where the declaration runs.
+    /// A knob, slider, value edit or table whose range comes from variables
+    /// gets it set where the declaration runs.
     pub(super) fn control_params(&mut self, d: &Declare<'a>, control: u32) -> Result<(), Error> {
-        let is_ranged = self
-            .controls
-            .get(control as usize)
-            .is_some_and(|c| ranged(c.kind));
+        let kind = self.controls.get(control as usize).map(|c| c.kind);
         for (i, p) in d.params.iter().enumerate() {
             if self.fold_int(p).is_ok() {
                 continue;
             }
-            let Some(par) = RANGE_PARS.get(i).filter(|_| is_ranged) else {
+            let par = match kind {
+                Some(ControlKind::Table) if i == 2 => Some(&RANGE_PARS[1]),
+                Some(kind) if ranged(kind) => RANGE_PARS.get(i),
+                _ => None,
+            };
+            let Some(par) = par else {
                 return Err(Error::new(p.span, "expected a constant"));
             };
             let par = self.symbol(par);
