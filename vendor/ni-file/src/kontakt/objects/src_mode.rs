@@ -146,6 +146,8 @@ impl BParSrcMode {
             _ => SourceValue::Flag(match r.read_u8()? {
                 0 => false,
                 1 => true,
+                // Saved unset by some snapshots.
+                _ if name == "inharmonic_enabled" => false,
                 _ => return Err(Error::Static("Invalid source flag")),
             }),
         };
