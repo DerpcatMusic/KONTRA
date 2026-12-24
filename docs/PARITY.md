@@ -98,7 +98,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | tested | `kontakt.ksp.var.MARK_1` | mark_1 | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1529](https://github.com/DerpcatMusic/KONTRA/pull/1529) | 2026-11-14 | Built-in Variables and Constants |
 | tested | `kontakt.ksp.var.NI_ASYNC_EXIT_STATUS` | ni_async_exit_status | [rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/rack.rs) | [KONTRA#1262](https://github.com/DerpcatMusic/KONTRA/pull/1262) | 2026-10-30 | Built-in Variables and Constants |
 | tested | `kontakt.ksp.var.NI_ASYNC_ID` | ni_async_id | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) |  | 2026-10-28 | Built-in Variables and Constants |
-| tested | `kontakt.ksp.var.NI_BAR_START_POSITION` | ni_bar_start_position | [ksp_w1_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/tests/ksp_w1_parity.rs) |  |  | Built-in Variables and Constants |
+| tested | `kontakt.ksp.var.NI_BAR_START_POSITION` | ni_bar_start_position | [ksp_w1_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/tests/ksp_w1_parity.rs) |  | 2026-12-13 | Built-in Variables and Constants |
 | tested | `kontakt.ksp.var.NI_BEATMASHER_LENGTH_16TH` | ni_beatmasher_length_16th | [slicing_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/slicing_dsp_parity.rs) | #349 | 2026-11-26 | Engine Parameters |
 | done | `kontakt.ksp.var.NI_BEATMASHER_LENGTH_32ND` | ni_beatmasher_length_32nd |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.var.NI_BEATMASHER_LENGTH_8TH` | ni_beatmasher_length_8th |  |  |  | Engine Parameters |
@@ -775,7 +775,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | done | `kontakt.ksp.const.NOTE_HELD` | $NOTE_HELD | [builtins.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/ksp/src/builtins.rs) |  | 2026-10-27 | Built-in Variables and Constants |
 | tested | `kontakt.ksp.const.OUTPUT_TYPE_AUX_OUT` | $OUTPUT_TYPE_AUX_OUT | [audio_click_audit.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/tests/audio_click_audit.rs) | #878 | 2026-12-13 | Event Commands |
 | tested | `kontakt.ksp.const.OUTPUT_TYPE_BUS_OUT` | $OUTPUT_TYPE_BUS_OUT | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1529](https://github.com/DerpcatMusic/KONTRA/pull/1529) | 2026-11-14 | Event Commands |
-| tested | `kontakt.ksp.const.OUTPUT_TYPE_MASTER_OUT` | $OUTPUT_TYPE_MASTER_OUT | [ksp_w1_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/tests/ksp_w1_parity.rs) |  |  | Event Commands |
+| tested | `kontakt.ksp.const.OUTPUT_TYPE_MASTER_OUT` | $OUTPUT_TYPE_MASTER_OUT | [ksp_w1_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/tests/ksp_w1_parity.rs) |  | 2026-12-13 | Event Commands |
 | done | `kontakt.ksp.const.PLAYED_VOICES_INST` | $PLAYED_VOICES_INST | [builtins.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/ksp/src/builtins.rs) |  | 2026-10-27 | Built-in Variables and Constants |
 | done | `kontakt.ksp.const.PLAYED_VOICES_TOTAL` | $PLAYED_VOICES_TOTAL | [builtins.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/ksp/src/builtins.rs) |  | 2026-10-27 | Built-in Variables and Constants |
 | done | `kontakt.ksp.const.POLY_AT_NUM` | $POLY_AT_NUM | [builtins.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/ksp/src/builtins.rs) |  | 2026-10-27 | Built-in Variables and Constants |
@@ -804,7 +804,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | tested | `kontakt.ksp.const.UI_WF_PROP_TABLE_VAL` | $UI_WF_PROP_TABLE_VAL | [wf_props.kspp](https://github.com/DerpcatMusic/KONTRA/blob/main/tools/kontakt-oracle/probes/ksp/wf_props.kspp) | #240 | 2026-11-25 | Control Parameters |
 | tested | `kontakt.ksp.const.VCC_MONO_AT` | $VCC_MONO_AT | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1517](https://github.com/DerpcatMusic/KONTRA/pull/1517) | 2026-11-14 | General Commands |
 | tested | `kontakt.ksp.const.VCC_PITCH_BEND` | $VCC_PITCH_BEND | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1517](https://github.com/DerpcatMusic/KONTRA/pull/1517) | 2026-11-14 | General Commands |
-| tested | `kontakt.ksp.const.VNC_PITCH_BEND` | $VNC_PITCH_BEND | [ksp_w1_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/tests/ksp_w1_parity.rs) |  |  | General Commands |
+| tested | `kontakt.ksp.const.VNC_PITCH_BEND` | $VNC_PITCH_BEND | [ksp_w1_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/tests/ksp_w1_parity.rs) |  | 2026-12-13 | General Commands |
 | done | `kontakt.ksp.const.NI_MATH_E` | ~NI_MATH_E | [consts.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/ksp/src/consts.rs) |  | 2026-10-27 | Built-in Variables and Constants |
 | done | `kontakt.ksp.const.NI_MATH_PI` | ~NI_MATH_PI | [consts.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/ksp/src/consts.rs) |  | 2026-10-27 | Built-in Variables and Constants |
 
@@ -2590,14 +2590,14 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | tested | `uvi.api.browseForFile` | browseForFile | [rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/rack.rs) | [KONTRA#1453](https://github.com/DerpcatMusic/KONTRA/pull/1453) | 2026-11-13 | https://lua.uvi.net/group___async.html |
 | tested | `uvi.api.createMidiFile` | createMidiFile | [pb_uvi_lua_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/pb_uvi_lua_proofs.rs) | #777 | 2026-12-08 | https://lua.uvi.net/group___async.html |
 | tested | `uvi.api.listFiles` | listFiles | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/group___async.html |
-| tested | `uvi.api.loadData` | loadData | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  |  | https://lua.uvi.net/group___async.html |
+| tested | `uvi.api.loadData` | loadData | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___async.html |
 | tested | `uvi.api.loadImpulse` | loadImpulse | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1572](https://github.com/DerpcatMusic/KONTRA/pull/1572) | 2026-11-15 | https://lua.uvi.net/group___async.html |
 | tested | `uvi.api.loadMidi` | loadMidi | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/group___async.html |
 | tested | `uvi.api.loadSample` | loadSample | [uvi_runtime_swap.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_runtime_swap.rs) | #361 | 2026-11-26 | https://lua.uvi.net/group___async.html |
 | tested | `uvi.api.loadState` | loadState | [pb_uvi_lua_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/pb_uvi_lua_proofs.rs) | #777 | 2026-12-08 | https://lua.uvi.net/group___async.html |
 | tested | `uvi.api.loadTextData` | loadTextData | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/group___async.html |
 | tested | `uvi.api.purge` | purge | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/group___async.html |
-| tested | `uvi.api.saveData` | saveData | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  |  | https://lua.uvi.net/group___async.html |
+| tested | `uvi.api.saveData` | saveData | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___async.html |
 | tested | `uvi.api.saveMidi` | saveMidi | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/group___async.html |
 | tested | `uvi.api.saveState` | saveState | [pb_uvi_lua_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/pb_uvi_lua_proofs.rs) | #777 | 2026-12-08 | https://lua.uvi.net/group___async.html |
 | tested | `uvi.api.saveTextData` | saveTextData | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/group___async.html |
@@ -2640,27 +2640,27 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
-| tested | `uvi.api.getBarDuration` | getBarDuration | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  |  | https://lua.uvi.net/group___context.html |
-| tested | `uvi.api.getBeatDuration` | getBeatDuration | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  |  | https://lua.uvi.net/group___context.html |
-| tested | `uvi.api.getBeatTime` | getBeatTime | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  |  | https://lua.uvi.net/group___context.html |
-| tested | `uvi.api.getCC` | getCC | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  |  | https://lua.uvi.net/group___context.html |
-| tested | `uvi.api.getNoteDuration` | getNoteDuration | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  |  | https://lua.uvi.net/group___context.html |
-| tested | `uvi.api.getRunningBeatTime` | getRunningBeatTime | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  |  | https://lua.uvi.net/group___context.html |
-| tested | `uvi.api.getSamplingRate` | getSamplingRate | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  |  | https://lua.uvi.net/group___context.html |
-| tested | `uvi.api.getTempo` | getTempo | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  |  | https://lua.uvi.net/group___context.html |
+| tested | `uvi.api.getBarDuration` | getBarDuration | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___context.html |
+| tested | `uvi.api.getBeatDuration` | getBeatDuration | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___context.html |
+| tested | `uvi.api.getBeatTime` | getBeatTime | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___context.html |
+| tested | `uvi.api.getCC` | getCC | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___context.html |
+| tested | `uvi.api.getNoteDuration` | getNoteDuration | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___context.html |
+| tested | `uvi.api.getRunningBeatTime` | getRunningBeatTime | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___context.html |
+| tested | `uvi.api.getSamplingRate` | getSamplingRate | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___context.html |
+| tested | `uvi.api.getTempo` | getTempo | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___context.html |
 | tested | `uvi.api.getTime` | getTime | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1331](https://github.com/DerpcatMusic/KONTRA/pull/1331) | 2026-11-12 | https://lua.uvi.net/group___context.html |
-| tested | `uvi.api.getTimeSignature` | getTimeSignature | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  |  | https://lua.uvi.net/group___context.html |
-| tested | `uvi.api.isKeyDown` | isKeyDown | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  |  | https://lua.uvi.net/group___context.html |
-| tested | `uvi.api.isNoteHeld` | isNoteHeld | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  |  | https://lua.uvi.net/group___context.html |
-| tested | `uvi.api.isOctaveKeyDown` | isOctaveKeyDown | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  |  | https://lua.uvi.net/group___context.html |
+| tested | `uvi.api.getTimeSignature` | getTimeSignature | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___context.html |
+| tested | `uvi.api.isKeyDown` | isKeyDown | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___context.html |
+| tested | `uvi.api.isNoteHeld` | isNoteHeld | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___context.html |
+| tested | `uvi.api.isOctaveKeyDown` | isOctaveKeyDown | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___context.html |
 ### Conversions (4 tested, 0 done, 0 partial, 0 unseen, 0 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
-| tested | `uvi.api.beat2ms` | beat2ms | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  |  | https://lua.uvi.net/group___conversions.html |
-| tested | `uvi.api.ms2beat` | ms2beat | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  |  | https://lua.uvi.net/group___conversions.html |
-| tested | `uvi.api.ms2samples` | ms2samples | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  |  | https://lua.uvi.net/group___conversions.html |
-| tested | `uvi.api.samples2ms` | samples2ms | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  |  | https://lua.uvi.net/group___conversions.html |
+| tested | `uvi.api.beat2ms` | beat2ms | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___conversions.html |
+| tested | `uvi.api.ms2beat` | ms2beat | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___conversions.html |
+| tested | `uvi.api.ms2samples` | ms2samples | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___conversions.html |
+| tested | `uvi.api.samples2ms` | samples2ms | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___conversions.html |
 ### Element (9 tested, 0 done, 0 partial, 0 unseen, 0 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
@@ -2685,7 +2685,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 |---|---|---|---|---|---|---|
 | tested | `uvi.api.onAfterTouch` | onAfterTouch | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1517](https://github.com/DerpcatMusic/KONTRA/pull/1517) | 2026-11-14 | https://lua.uvi.net/group___event_callbacks.html |
 | tested | `uvi.api.onController` | onController | [edit_tab_pro_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/edit_tab_pro_proofs.rs) | #777 | 2026-12-08 | https://lua.uvi.net/group___event_callbacks.html |
-| tested | `uvi.api.onEvent` | onEvent | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  |  | https://lua.uvi.net/group___event_callbacks.html |
+| tested | `uvi.api.onEvent` | onEvent | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___event_callbacks.html |
 | tested | `uvi.api.onInit` | onInit | [pb_uvi_lua_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/pb_uvi_lua_proofs.rs) | #777 | 2026-12-08 | https://lua.uvi.net/group___event_callbacks.html |
 | tested | `uvi.api.onLoad` | onLoad | [rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/rack.rs) | [KONTRA#1128](https://github.com/DerpcatMusic/KONTRA/pull/1128) | 2026-10-29 | https://lua.uvi.net/group___event_callbacks.html |
 | tested | `uvi.api.onNote` | onNote | [pb_uvi_format_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/pb_uvi_format_proofs.rs) | #777 | 2026-12-08 | https://lua.uvi.net/group___event_callbacks.html |
@@ -2711,15 +2711,15 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
-| tested | `uvi.api.afterTouch` | afterTouch | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  |  | https://lua.uvi.net/group___m_i_d_i.html |
+| tested | `uvi.api.afterTouch` | afterTouch | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___m_i_d_i.html |
 | tested | `uvi.api.controlChange` | controlChange | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/group___m_i_d_i.html |
-| tested | `uvi.api.enable_data_entry_as_cc` | enable_data_entry_as_cc | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  |  | https://lua.uvi.net/group___m_i_d_i.html |
-| tested | `uvi.api.enable_nrpn_as_cc` | enable_nrpn_as_cc | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  |  | https://lua.uvi.net/group___m_i_d_i.html |
-| tested | `uvi.api.enable_rpn_as_cc` | enable_rpn_as_cc | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  |  | https://lua.uvi.net/group___m_i_d_i.html |
-| tested | `uvi.api.pitchBend` | pitchBend | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  |  | https://lua.uvi.net/group___m_i_d_i.html |
+| tested | `uvi.api.enable_data_entry_as_cc` | enable_data_entry_as_cc | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___m_i_d_i.html |
+| tested | `uvi.api.enable_nrpn_as_cc` | enable_nrpn_as_cc | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___m_i_d_i.html |
+| tested | `uvi.api.enable_rpn_as_cc` | enable_rpn_as_cc | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___m_i_d_i.html |
+| tested | `uvi.api.pitchBend` | pitchBend | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___m_i_d_i.html |
 | tested | `uvi.api.polyAfterTouch` | polyAfterTouch | [pb_uvi_lua_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/pb_uvi_lua_proofs.rs) | #777 | 2026-12-08 | https://lua.uvi.net/group___m_i_d_i.html |
-| tested | `uvi.api.postMidiEvent` | postMidiEvent | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  |  | https://lua.uvi.net/group___m_i_d_i.html |
-| tested | `uvi.api.programChange` | programChange | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  |  | https://lua.uvi.net/group___m_i_d_i.html |
+| tested | `uvi.api.postMidiEvent` | postMidiEvent | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___m_i_d_i.html |
+| tested | `uvi.api.programChange` | programChange | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___m_i_d_i.html |
 ### MidiEvent (1 tested, 0 done, 0 partial, 0 unseen, 0 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
@@ -2785,23 +2785,23 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | tested | `uvi.api.run` | run | [ksp_conformance.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_conformance.rs) | #212 | 2026-11-25 | https://lua.uvi.net/group___time.html |
 | tested | `uvi.api.spawn` | spawn | [rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/rack.rs) | [KONTRA#969](https://github.com/DerpcatMusic/KONTRA/pull/969) | 2026-10-29 | https://lua.uvi.net/group___time.html |
 | tested | `uvi.api.wait` | wait | [ksp_runtime_correctness.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_runtime_correctness.rs) | #353 | 2026-11-26 | https://lua.uvi.net/group___time.html |
-| tested | `uvi.api.waitBeat` | waitBeat | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  |  | https://lua.uvi.net/group___time.html |
+| tested | `uvi.api.waitBeat` | waitBeat | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___time.html |
 | tested | `uvi.api.waitForRelease` | waitForRelease | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | #342 | 2026-11-25 | https://lua.uvi.net/group___time.html |
 ### Voice (11 tested, 0 done, 0 partial, 0 unseen, 0 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
-| tested | `uvi.api.changePan` | changePan | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  |  | https://lua.uvi.net/group___voice.html |
-| tested | `uvi.api.changeTune` | changeTune | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  |  | https://lua.uvi.net/group___voice.html |
-| tested | `uvi.api.changeVolume` | changeVolume | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  |  | https://lua.uvi.net/group___voice.html |
-| tested | `uvi.api.changeVolumedB` | changeVolumedB | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  |  | https://lua.uvi.net/group___voice.html |
+| tested | `uvi.api.changePan` | changePan | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___voice.html |
+| tested | `uvi.api.changeTune` | changeTune | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___voice.html |
+| tested | `uvi.api.changeVolume` | changeVolume | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___voice.html |
+| tested | `uvi.api.changeVolumedB` | changeVolumedB | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___voice.html |
 | tested | `uvi.api.fade` | fade | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/group___voice.html |
-| tested | `uvi.api.fade2` | fade2 | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  |  | https://lua.uvi.net/group___voice.html |
+| tested | `uvi.api.fade2` | fade2 | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___voice.html |
 | tested | `uvi.api.fadein` | fadein | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  |  | https://lua.uvi.net/group___voice.html |
 | tested | `uvi.api.fadeout` | fadeout | [pb_uvi_lua_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/pb_uvi_lua_proofs.rs) | #777 | 2026-12-08 | https://lua.uvi.net/group___voice.html |
 | tested | `uvi.api.sendScriptModulation` | sendScriptModulation | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#849](https://github.com/DerpcatMusic/KONTRA/pull/849) | 2026-10-28 | https://lua.uvi.net/group___voice.html |
 | tested | `uvi.api.sendScriptModulation2` | sendScriptModulation2 | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#849](https://github.com/DerpcatMusic/KONTRA/pull/849) | 2026-10-28 | https://lua.uvi.net/group___voice.html |
-| tested | `uvi.api.setSampleOffset` | setSampleOffset | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  |  | https://lua.uvi.net/group___voice.html |
+| tested | `uvi.api.setSampleOffset` | setSampleOffset | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___voice.html |
 
 ## Instrument panels: widgets
 
@@ -5804,7 +5804,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | done | `uvi.par.Drunk.Bypass` | Drunk.Bypass | [lib.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/lib.rs) | #878 | 2026-12-13 | law ✓ range ✗ acts ✓ |
 | missing | `uvi.par.Drunk.InitialValue` | Drunk.InitialValue |  |  |  | law ✗ range ✗ acts ✗ |
 | tested | `uvi.par.Drunk.Rate` | Drunk.Rate | [ignored.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/ignored.rs) |  |  | law ✓ range ✓ acts ✓ |
-| tested | `uvi.par.Drunk.Step` | Drunk.Step | [macro_page.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/macro_page.rs) |  |  | law ✓ range ✓ acts ✓ |
+| tested | `uvi.par.Drunk.Step` | Drunk.Step | [macro_page.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/macro_page.rs) |  | 2026-12-13 | law ✓ range ✓ acts ✓ |
 | done | `uvi.par.Drunk.TriggerMode` | Drunk.TriggerMode | [event_proc.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/event_proc.rs) | #777 | 2026-12-08 | law ✓ range ✗ acts ✓ |
 | done | `uvi.par.InterpolationRandom.Bipolar` | InterpolationRandom.Bipolar | [lib.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/lib.rs) | #777 | 2026-12-08 | law ✓ range ✗ acts ✓ |
 | done | `uvi.par.InterpolationRandom.Bypass` | InterpolationRandom.Bypass | [lib.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/lib.rs) | #878 | 2026-12-13 | law ✓ range ✗ acts ✓ |
