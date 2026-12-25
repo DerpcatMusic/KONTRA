@@ -7,10 +7,13 @@ use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 
 use super::recall::PresetHint;
-use super::{Bank, BankEntry, Built, Rack, ir};
+#[cfg(feature = "compat")]
+use super::{Bank, BankEntry};
+use super::{Built, Rack, ir};
 use crate::instrument::Preset;
 use crate::state::{LiveSlots, Saved, SavedId, SavedPart};
 
+#[cfg(feature = "compat")]
 pub(crate) struct BuiltMultiSlot {
     pub at: usize,
     pub own: PathBuf,
@@ -20,6 +23,7 @@ pub(crate) struct BuiltMultiSlot {
     pub output: u8,
 }
 
+#[cfg(feature = "compat")]
 pub(crate) struct PreparedMulti {
     pub path: PathBuf,
     pub outputs: Vec<kontra_format_kontakt::OutputStrip>,
@@ -44,6 +48,7 @@ pub(crate) type MissingOffers = Vec<(String, Option<(PathBuf, PathBuf)>)>;
 pub(crate) enum JobKind {
     Load {
         restore: Option<Box<(SavedPart, Vec<SavedId>)>>,
+        #[cfg(feature = "compat")]
         bases: Vec<Arc<kontra_format_kontakt::SnapshotBase>>,
         preset_hint: Option<Box<PresetHint>>,
     },
@@ -57,9 +62,8 @@ pub(crate) enum JobKind {
         saved: Saved,
         current_multi: Option<PathBuf>,
     },
-    MultiScripts {
-        multi_gen: u64,
-    },
+    #[cfg(feature = "compat")]
+    MultiScripts { multi_gen: u64 },
     ResolvePending {
         awaiting: Vec<(SavedPart, Vec<SavedId>)>,
     },
@@ -75,6 +79,7 @@ pub(crate) struct Job {
     moved: Vec<(PathBuf, PathBuf)>,
     saves: Option<PathBuf>,
     libraries: Vec<(String, PathBuf, bool)>,
+    #[cfg(feature = "compat")]
     snapshot: Option<Arc<kontra_format_kontakt::SnapshotBase>>,
     /// Saved slots/overrides discovered on the loader thread (e.g. non-recall user preset).
     resolved_slots: Option<LiveSlots>,
@@ -89,6 +94,7 @@ impl Job {
             path,
             kind: JobKind::Load {
                 restore: None,
+                #[cfg(feature = "compat")]
                 bases: Vec::new(),
                 preset_hint: None,
             },
@@ -97,6 +103,7 @@ impl Job {
             moved: Vec::new(),
             saves: None,
             libraries: Vec::new(),
+            #[cfg(feature = "compat")]
             snapshot: None,
             resolved_slots: None,
             resolved_overrides: BTreeMap::new(),
@@ -111,8 +118,10 @@ pub(crate) enum Outcome {
         preset: Preset,
         hint_generation: Option<u64>,
     },
+    #[cfg(feature = "compat")]
     Multi(Result<PreparedMulti, crate::Error>),
     Restore(PreparedRestore),
+    #[cfg(feature = "compat")]
     MultiScripts {
         multi_gen: u64,
         path: PathBuf,
@@ -149,6 +158,7 @@ fn compute_offers(diagnostics: &[ir::Diagnostic], roots: &[PathBuf]) -> MissingO
         .collect()
 }
 
+#[cfg(feature = "compat")]
 fn snapshot(
     job: &mut Job,
     resolved: &std::path::Path,
@@ -194,7 +204,7 @@ struct ReadSpec<'a> {
 fn read_instrument(
     job: &mut Job,
     spec: ReadSpec<'_>,
-    bases: &mut Vec<Arc<kontra_format_kontakt::SnapshotBase>>,
+    #[cfg(feature = "compat")] bases: &mut Vec<Arc<kontra_format_kontakt::SnapshotBase>>,
     rate: u32,
     store: &mut super::Store,
 ) -> Result<Built, crate::Error> {
@@ -204,11 +214,14 @@ fn read_instrument(
         scripts_override,
         overrides_override,
     } = spec;
+    #[cfg(feature = "compat")]
     let snap = if scripts_override.is_none() {
         snapshot(job, resolved, bases, restore.is_some())
     } else {
         None
     };
+    #[cfg(not(feature = "compat"))]
+    let snap: Option<Result<kontra_engine::ir::Instrument, crate::Error>> = None;
     let scripts =
         scripts_override.unwrap_or_else(|| restore.map_or(&[][..], |(p, _)| &p.scripts[..]));
     let overrides = overrides_override
@@ -280,6 +293,7 @@ fn read_instrument(
     Ok(built)
 }
 
+#[cfg(feature = "compat")]
 fn read_multi(
     job: &Job,
     resolved: PathBuf,
@@ -440,6 +454,7 @@ fn run_job(job: &mut Job, rate: u32, store: &mut super::Store) -> Outcome {
         &mut job.kind,
         JobKind::Load {
             restore: None,
+            #[cfg(feature = "compat")]
             bases: Vec::new(),
             preset_hint: None,
         },
@@ -447,6 +462,7 @@ fn run_job(job: &mut Job, rate: u32, store: &mut super::Store) -> Outcome {
     match kind {
         JobKind::Load {
             restore,
+            #[cfg(feature = "compat")]
             mut bases,
             preset_hint,
         } => {
@@ -493,6 +509,7 @@ fn run_job(job: &mut Job, rate: u32, store: &mut super::Store) -> Outcome {
                             scripts_override: Some(&user.scripts),
                             overrides_override: Some(&overrides),
                         },
+                        #[cfg(feature = "compat")]
                         &mut bases,
                         rate,
                         store,
@@ -501,6 +518,7 @@ fn run_job(job: &mut Job, rate: u32, store: &mut super::Store) -> Outcome {
                     job.resolved_overrides = overrides;
                     return Outcome::Built(Box::new(built));
                 }
+                #[cfg(feature = "compat")]
                 if kontra_format_kontakt::is_multi(&resolved) {
                     return Outcome::Multi(read_multi(job, resolved, rate, store));
                 }
@@ -513,12 +531,14 @@ fn run_job(job: &mut Job, rate: u32, store: &mut super::Store) -> Outcome {
                     scripts_override: None,
                     overrides_override: None,
                 },
+                #[cfg(feature = "compat")]
                 &mut bases,
                 rate,
                 store,
             );
             job.kind = JobKind::Load {
                 restore,
+                #[cfg(feature = "compat")]
                 bases: Vec::new(),
                 preset_hint: None,
             };
@@ -531,6 +551,7 @@ fn run_job(job: &mut Job, rate: u32, store: &mut super::Store) -> Outcome {
         } => {
             let resolved = crate::relink::resolve(&job.libraries, &job.path, &[]);
             job.path.clone_from(&resolved);
+            #[cfg(feature = "compat")]
             let mut no_bases = Vec::new();
             let built = read_instrument(
                 job,
@@ -540,6 +561,7 @@ fn run_job(job: &mut Job, rate: u32, store: &mut super::Store) -> Outcome {
                     scripts_override: Some(&scripts),
                     overrides_override: Some(&overrides),
                 },
+                #[cfg(feature = "compat")]
                 &mut no_bases,
                 rate,
                 store,
@@ -555,6 +577,7 @@ fn run_job(job: &mut Job, rate: u32, store: &mut super::Store) -> Outcome {
         } => {
             let resolved = resolve_saved(&job.libraries, &saved);
             let multi_changed = resolved.multi.as_deref() != current_multi.as_deref();
+            #[cfg(feature = "compat")]
             let (multi_engine, multi_notices) = if multi_changed {
                 if let Some(ref mp) = resolved.multi {
                     let (scripts, mut notices) = match kontra_format_kontakt::multi_scripts(mp) {
@@ -571,6 +594,8 @@ fn run_job(job: &mut Job, rate: u32, store: &mut super::Store) -> Outcome {
             } else {
                 (None, Vec::new())
             };
+            #[cfg(not(feature = "compat"))]
+            let (multi_engine, multi_notices) = (None, Vec::new());
             let multi_path = resolved.multi.clone();
             Outcome::Restore(PreparedRestore {
                 restore_gen,
@@ -581,6 +606,7 @@ fn run_job(job: &mut Job, rate: u32, store: &mut super::Store) -> Outcome {
                 multi_notices,
             })
         }
+        #[cfg(feature = "compat")]
         JobKind::MultiScripts { multi_gen } => {
             let resolved = crate::relink::resolve(&job.libraries, &job.path, &[]);
             let (scripts, mut notices) = match kontra_format_kontakt::multi_scripts(&resolved) {
@@ -695,6 +721,7 @@ impl Rack {
         }
     }
 
+    #[cfg(feature = "compat")]
     pub(crate) fn post_multi_scripts(&mut self, path: PathBuf) -> bool {
         if self.loads.thread.is_none() {
             return false;
@@ -786,6 +813,7 @@ impl Rack {
                 }
                 Ok(())
             }
+            #[cfg(feature = "compat")]
             Outcome::MultiScripts {
                 multi_gen,
                 path,
@@ -833,6 +861,7 @@ impl Rack {
                     let mut fallback = Job::new(job.part, path);
                     fallback.kind = JobKind::Load {
                         restore: None,
+                        #[cfg(feature = "compat")]
                         bases: Vec::new(),
                         preset_hint: None,
                     };
@@ -840,6 +869,7 @@ impl Rack {
                 }
                 Ok(())
             }
+            #[cfg(feature = "compat")]
             Outcome::Multi(prepared) => {
                 self.loads
                     .running
@@ -892,11 +922,14 @@ impl Rack {
             flag.store(false, std::sync::atomic::Ordering::Release);
         }
         self.install_built(job.part, built?, Some(job.path), &slots, overrides)?;
+        #[cfg(feature = "compat")]
         if let (Some(base), Some(slot)) = (job.snapshot, self.snapshot_bases.get_mut(job.part)) {
             *slot = Some(base);
         }
         if let Some((p, _)) = restore {
             self.restored(p);
+        } else {
+            let _ = self.load_companion_delta(job.part);
         }
         Ok(())
     }

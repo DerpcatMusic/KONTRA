@@ -473,6 +473,46 @@ pub fn target_route(
         ));
     }
     match param {
+        "ahdsr_attack" | "ahdsr_hold" | "ahdsr_decay" | "ahdsr_release" => {
+            let stage = match param {
+                "ahdsr_attack" => ir::EnvStage::Attack,
+                "ahdsr_hold" => ir::EnvStage::Hold,
+                "ahdsr_decay" => ir::EnvStage::Decay,
+                _ => ir::EnvStage::Release,
+            };
+            let scale = crate::laws::time_scale(source, true);
+            Some(
+                ir::ModRoute::new(
+                    source,
+                    ir::ParamAddr::EnvelopeStage {
+                        envelope: slot,
+                        stage,
+                    },
+                    intensity,
+                )
+                .law(ir::RouteLaw::Time(scale)),
+            )
+        }
+        "ahdsr_sustain" => Some(
+            ir::ModRoute::new(
+                source,
+                ir::ParamAddr::EnvelopeStage {
+                    envelope: slot,
+                    stage: ir::EnvStage::Sustain,
+                },
+                intensity,
+            )
+            .law(ir::RouteLaw::Gain(ir::Curve::Depth { power: 3 })),
+        ),
+        "frequency" => Some(crate::laws::lfo_rate(source, idx, intensity)),
+        "startPhase" => Some(ir::ModRoute::new(
+            source,
+            ir::ParamAddr::LfoParam {
+                lfo: idx,
+                param: ir::LfoParam::Phase,
+            },
+            intensity,
+        )),
         "pulseWidth" => Some(ir::ModRoute::new(
             source,
             ir::ParamAddr::LfoParam {

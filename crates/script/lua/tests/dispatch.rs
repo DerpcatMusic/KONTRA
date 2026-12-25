@@ -6,8 +6,11 @@
 
 use std::time::Instant;
 
-use kontra_lua::{Callbacks, compile, probe};
+use kontra_lua::{Callbacks, alloc, compile, probe};
 use kontra_vm::{Foreign, HostApi, HostCall, HostValue, Machine, Step};
+
+#[global_allocator]
+static ROUTED: alloc::Routed = alloc::Routed;
 
 struct Host;
 

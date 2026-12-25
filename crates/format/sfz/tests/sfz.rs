@@ -593,3 +593,213 @@ fn large_region_group_dedup_is_linear_and_exact() {
     );
     assert!(inst.groups.iter().all(|g| g.zones.len() == 2));
 }
+
+#[test]
+fn keyswitches_translate_ranges_default_and_labels() {
+    let dir = scratch("keyswitches");
+    wav(&dir.join("sus.wav"), 1000).expect("wav");
+    wav(&dir.join("vib.wav"), 1000).expect("wav");
+    wav(&dir.join("stac.wav"), 1000).expect("wav");
+    // Mirrors VCSL keyswitch patches + note-name syntax + non-lowest sw_default.
+    let text = "\
+<global> sw_lokey=c3 sw_hikey=51 sw_default=c#3
+<group> sw_last=48 sw_label=Sustain ampeg_release=0.3
+<region> sample=sus.wav lokey=60 hikey=64
+<region> sample=sus.wav lokey=65 hikey=72
+<group> sw_last=c#3 sw_label=SusVib ampeg_release=0.3
+<region> sample=vib.wav lokey=60 hikey=72
+<group> sw_last=50 sw_label=Staccato ampeg_release=0.1
+<region> sample=stac.wav lokey=60 hikey=72
+";
+    let inst = parse(text, &dir);
+    assert!(inst.diagnostics.is_empty(), "{:?}", inst.diagnostics);
+    assert!(ir::validate(&inst).is_empty());
+    assert_eq!(inst.default_keyswitch, Some(49), "sw_default=c#3 -> 49");
+    assert_eq!(
+        inst.groups.len(),
+        3,
+        "distinct sw_last/sw_label must not merge"
+    );
+
+    let g0 = &inst.groups[0];
+    let g1 = &inst.groups[1];
+    let g2 = &inst.groups[2];
+    assert_eq!(g0.name, "Sustain");
+    assert_eq!(g0.zones.len(), 2, "regions sharing sw_last=48 deduplicate");
+    assert_eq!(
+        g0.start,
+        vec![(ir::Join::And, StartRule::Keyswitch { range: 48..=48 })]
+    );
+    assert_eq!(g1.name, "SusVib");
+    assert_eq!(
+        g1.start,
+        vec![(ir::Join::And, StartRule::Keyswitch { range: 49..=49 })]
+    );
+    assert_eq!(g2.name, "Staccato");
+    assert_eq!(
+        g2.start,
+        vec![(ir::Join::And, StartRule::Keyswitch { range: 50..=50 })]
+    );
+}
+
+#[test]
+fn keyswitch_out_of_range_and_inverted_bounds_report_diagnostics() {
+    let dir = scratch("keyswitches_bad");
+    wav(&dir.join("a.wav"), 1000).expect("wav");
+    let text = "\
+<region> sample=a.wav sw_lokey=48 sw_hikey=50 sw_default=55 sw_last=52 key=60
+<region> sample=a.wav sw_lokey=60 sw_hikey=48 sw_last=50 key=62
+";
+    let inst = parse(text, &dir);
+    let features: Vec<&str> = inst
+        .diagnostics
+        .iter()
+        .map(|d| d.feature.as_str())
+        .collect();
+    assert!(features.contains(&"keyswitch default"), "{features:?}");
+    assert!(features.contains(&"keyswitch out of range"), "{features:?}");
+    assert!(features.contains(&"keyswitch range"), "{features:?}");
+    assert_eq!(inst.default_keyswitch, None);
+}
+
+#[test]
+fn rt_decay_sets_release_decay_db_and_separates_groups() {
+    let dir = scratch("rt_decay");
+    wav(&dir.join("atk.wav"), 1000).expect("wav");
+    wav(&dir.join("rel.wav"), 1000).expect("wav");
+    let text = "\
+<group> trigger=attack rt_decay=5
+<region> sample=atk.wav key=60
+<group> trigger=release rt_decay=3.5
+<region> sample=rel.wav key=60
+<group> trigger=release_key rt_decay=250
+<region> sample=rel.wav key=62
+<group> trigger=release rt_decay=-4
+<region> sample=rel.wav key=64
+";
+    let inst = parse(text, &dir);
+    assert!(inst.diagnostics.is_empty(), "{:?}", inst.diagnostics);
+    assert!(ir::validate(&inst).is_empty());
+    assert_eq!(inst.groups.len(), 4);
+
+    // Non-release region ignores rt_decay.
+    assert_eq!(inst.groups[0].trigger, ir::Trigger::Attack);
+    assert!(near(inst.groups[0].release_decay_db, 0.0));
+
+    // Release triggers preserve rt_decay clamped to 0..=200 dB/s.
+    assert_eq!(inst.groups[1].trigger, ir::Trigger::Release);
+    assert!(near(inst.groups[1].release_decay_db, 3.5));
+
+    assert_eq!(inst.groups[2].trigger, ir::Trigger::Release);
+    assert!(near(inst.groups[2].release_decay_db, 200.0));
+
+    assert_eq!(inst.groups[3].trigger, ir::Trigger::Release);
+    assert!(near(inst.groups[3].release_decay_db, 0.0));
+}
+
+#[test]
+fn on_locc_and_on_hicc_translate_pedal_triggers_to_native_cc_relays() {
+    let dir = scratch("on_cc");
+    wav(&dir.join("note.wav"), 1000).expect("wav");
+    wav(&dir.join("ped_on1.wav"), 1000).expect("wav");
+    wav(&dir.join("ped_on2.wav"), 1000).expect("wav");
+    wav(&dir.join("ped_off.wav"), 1000).expect("wav");
+    let text = "\
+<control> set_cc64=0
+<group> trigger=attack
+<region> sample=note.wav lokey=21 hikey=108
+<group> lokey=127 hikey=0 on_locc64=65 on_hicc64=127 pitch_keytrack=0 amp_veltrack=0 seq_length=2
+<region> sample=ped_on1.wav seq_position=1
+<region> sample=ped_on2.wav seq_position=2
+<group> key=-1 on_locc64=0 on_hicc64=64 pitch_keycenter=62 pitch_keytrack=0 amp_veltrack=0
+<region> sample=ped_off.wav
+";
+    let inst = parse(text, &dir);
+    assert!(inst.diagnostics.is_empty(), "{:?}", inst.diagnostics);
+    assert!(ir::validate(&inst).is_empty());
+    // 1 attack group + 2 pedal-on RR groups + 1 pedal-off group.
+    assert_eq!(inst.groups.len(), 4);
+    assert_eq!(inst.groups[0].zones[0].keys, 21..=108);
+    assert_eq!(inst.groups[1].zones[0].keys, 60..=60);
+    assert_eq!(inst.groups[2].zones[0].keys, 60..=60);
+    assert_eq!(inst.groups[3].zones[0].keys, 62..=62);
+    assert_eq!(inst.groups[3].zones[0].root, 62);
+
+    assert!(
+        inst.scripts.is_empty(),
+        "on_locc/on_hicc must use native ir::RelayOn::Cc with zero KSP scripts"
+    );
+    assert!(inst.groups[0].relays.is_empty());
+    assert_eq!(
+        inst.groups[1].relays,
+        vec![ir::Relay {
+            on: ir::RelayOn::Cc {
+                cc: 64,
+                low: 65,
+                high: 127,
+                initial: Some(0),
+                group: Some(1),
+            },
+            key: 60,
+            velocity: Some(127),
+            velocity_scale: None,
+        }]
+    );
+    assert_eq!(
+        inst.groups[2].relays,
+        vec![ir::Relay {
+            on: ir::RelayOn::Cc {
+                cc: 64,
+                low: 65,
+                high: 127,
+                initial: Some(0),
+                group: Some(2),
+            },
+            key: 60,
+            velocity: Some(127),
+            velocity_scale: None,
+        }]
+    );
+    assert_eq!(
+        inst.groups[3].relays,
+        vec![ir::Relay {
+            on: ir::RelayOn::Cc {
+                cc: 64,
+                low: 0,
+                high: 64,
+                initial: Some(0),
+                group: Some(3),
+            },
+            key: 62,
+            velocity: Some(127),
+            velocity_scale: None,
+        }]
+    );
+    assert!(inst.groups[1].zones[0].one_shot);
+    assert!(inst.groups[2].zones[0].one_shot);
+    assert!(inst.groups[3].zones[0].one_shot);
+}
+
+#[test]
+fn on_cc_edge_cases_unassigned_release_and_inverted() {
+    let dir = scratch("on_cc_edges");
+    wav(&dir.join("a.wav"), 1000).expect("wav");
+    let text = "\
+<region> sample=a.wav key=60 on_locc64=-1 on_hicc64=-1
+<region> sample=a.wav key=62 trigger=release on_locc64=65 on_hicc64=127
+<region> sample=a.wav key=64 on_locc1=100 on_hicc1=20
+";
+    let inst = parse(text, &dir);
+    assert!(
+        inst.scripts.is_empty(),
+        "unassigned -1, release-disregarded, and inverted on_cc produce no script"
+    );
+    assert_eq!(inst.groups[0].zones[0].keys, 60..=60);
+    assert_eq!(inst.groups[1].trigger, ir::Trigger::Release);
+    let features: Vec<&str> = inst
+        .diagnostics
+        .iter()
+        .map(|d| d.feature.as_str())
+        .collect();
+    assert_eq!(features, ["on_cc range"]);
+}

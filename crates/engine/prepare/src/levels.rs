@@ -2,8 +2,7 @@
 
 use kontra_stream::{Sample, StreamClient};
 use kontra_voice::{CYCLE, LEVELS, Read, SIZE, TOP, Table};
-use realfft::RealFftPlanner;
-use realfft::num_complex::Complex;
+use moose_dsp::fft::{Complex, real_forward, real_inverse};
 
 /// A level whose dropped harmonics all stay under this share of the
 /// cycle's loudest (−90 dB) keeps the next level's frames instead: the two
@@ -22,8 +21,7 @@ pub(crate) fn table(
     read: Read,
 ) -> Option<Table> {
     let cycles = end.checked_sub(first)? / CYCLE;
-    let mut planner = RealFftPlanner::<f32>::new();
-    let forward = planner.plan_fft_forward(CYCLE as usize);
+    let forward = real_forward::<f32>(CYCLE as usize);
     let mut frames = vec![[0.0f32; 2]; CYCLE as usize];
     let mut cycle = forward.make_input_vec();
     let mut spectrum = forward.make_output_vec();
@@ -58,8 +56,8 @@ pub(crate) fn table(
                 _ => {
                     let span = (u32::try_from(data.len()).ok()?, size);
                     let size = size as usize;
-                    data.extend(resynth(&mut planner, &spectrum, (harmonics, size), false)?);
-                    quad.extend(resynth(&mut planner, &spectrum, (harmonics, size), true)?);
+                    data.extend(resynth(&spectrum, (harmonics, size), false)?);
+                    quad.extend(resynth(&spectrum, (harmonics, size), true)?);
                     kept = Some((harmonics, span));
                     span
                 }
@@ -86,12 +84,11 @@ pub(crate) fn table(
 /// `harmonics`, as one cycle of `size` frames; with `quadrature`, each a
 /// quarter cycle on and no DC.
 fn resynth(
-    planner: &mut RealFftPlanner<f32>,
     spectrum: &[Complex<f32>],
     (harmonics, size): (usize, usize),
     quadrature: bool,
 ) -> Option<Vec<f32>> {
-    let inverse = planner.plan_fft_inverse(size);
+    let inverse = real_inverse::<f32>(size);
     let mut bins = inverse.make_input_vec();
     let turn = if quadrature {
         Complex::new(0.0, -1.0)
@@ -116,19 +113,17 @@ fn resynth(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use realfft::RealFftPlanner;
 
     /// A saw's first 300 harmonics: each level keeps exactly its own.
     #[test]
     fn each_level_keeps_its_harmonics() {
-        let mut planner = RealFftPlanner::<f32>::new();
         let mut spectrum = vec![Complex::new(0.0, 0.0); CYCLE as usize / 2 + 1];
         for (h, bin) in spectrum.iter_mut().enumerate().skip(1).take(300) {
             *bin = Complex::new(0.0, -(CYCLE as f32) / h as f32);
         }
         // Level 11 keeps 80 harmonics in 512 frames.
-        let level = resynth(&mut planner, &spectrum, (80, 512), false).unwrap();
-        let fft = planner.plan_fft_forward(512);
+        let level = resynth(&spectrum, (80, 512), false).unwrap();
+        let fft = real_forward::<f32>(512);
         let mut back = fft.make_output_vec();
         fft.process(&mut level.clone(), &mut back).unwrap();
         for (h, bin) in back.iter().enumerate().skip(1) {

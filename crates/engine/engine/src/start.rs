@@ -78,6 +78,15 @@ impl Engine {
             let Some(zone) = plan.zones.get(index) else {
                 continue;
             };
+            if !plan.relays.is_empty()
+                && !ir::RelayOn::allows_group(
+                    self.relay_cc,
+                    zone.group,
+                    plan.relays.iter().map(|r| r.on),
+                )
+            {
+                continue;
+            }
             let vg = self.zone_voice_group(zone);
             let selected = accept(zone.trigger)
                 && self.masks.allows(note.slot(), zone.group)

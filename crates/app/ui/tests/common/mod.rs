@@ -46,6 +46,40 @@ pub fn click(ui: &mut Ui, app: &mut App, id: &str) -> Vec<Action> {
     clicks(ui, app, id, 1)
 }
 
+/// Right-clicks the center of `id` (`Button::Secondary`) and settles.
+pub fn right_click(ui: &mut Ui, app: &mut App, id: &str) -> Vec<Action> {
+    let Some(r) = ui.rect(id) else {
+        return Vec::new();
+    };
+    let at = Vec2::new(r.x + r.w / 2., r.y + r.h / 2.);
+    let mut out = Vec::new();
+    for (down, pressed, released) in [
+        (Buttons::SECONDARY, Some(Button::Secondary), None),
+        (Buttons::default(), None, Some(Button::Secondary)),
+    ] {
+        let pointer = PointerInput {
+            pos: Some(at),
+            down,
+            pressed,
+            released,
+            ..Default::default()
+        };
+        out.extend(
+            frame(
+                ui,
+                app,
+                Input {
+                    pointer,
+                    ..Default::default()
+                },
+            )
+            .0,
+        );
+    }
+    out.extend(settle(ui, app));
+    out
+}
+
 /// `n` clicks on `id` in quick succession (2: a double-click).
 pub fn clicks(ui: &mut Ui, app: &mut App, id: &str, n: usize) -> Vec<Action> {
     // A missing target clicks nothing, and the asserts after it say so.

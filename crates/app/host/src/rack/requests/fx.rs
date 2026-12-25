@@ -15,6 +15,7 @@ fn base_filter(ladder: ir::Ladder) -> ir::EffectKind {
 }
 
 pub(super) fn build_uvi_effect(effect_type: &str) -> (ir::Effect, Option<ir::KnobModel>) {
+    #[cfg(feature = "compat")]
     if let Some(pair) = kontra_format_uvi::build_effect_by_type(effect_type) {
         return pair;
     }
@@ -189,20 +190,28 @@ fn set_model_param(
     value: f32,
     effect: &mut ir::Effect,
 ) -> bool {
-    let Some(idx) = kontra_format_uvi::attr_index_for(model, name) else {
-        return false;
-    };
-    let mut saved = model.saved.to_vec();
-    let Some(slot) = saved.get_mut(idx) else {
-        return false;
-    };
-    *slot = value;
-    let Some(built) = ir::model(model.id).and_then(|m| m.build_effect(&saved, effect)) else {
-        return false;
-    };
-    model.saved = saved.into();
-    *effect = built;
-    true
+    #[cfg(feature = "compat")]
+    {
+        let Some(idx) = kontra_format_uvi::attr_index_for(model, name) else {
+            return false;
+        };
+        let mut saved = model.saved.to_vec();
+        let Some(slot) = saved.get_mut(idx) else {
+            return false;
+        };
+        *slot = value;
+        let Some(built) = ir::model(model.id).and_then(|m| m.build_effect(&saved, effect)) else {
+            return false;
+        };
+        model.saved = saved.into();
+        *effect = built;
+        true
+    }
+    #[cfg(not(feature = "compat"))]
+    {
+        let _ = (model, name, value, effect);
+        false
+    }
 }
 
 pub(super) fn apply_effect_param(

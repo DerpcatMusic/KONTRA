@@ -13,6 +13,7 @@ use std::sync::LazyLock;
 
 use kontra_dsp_core::{flush_f32 as flush32, math::fast_tanh_f32};
 use kontra_stream::{Decoded, Mix, StreamClient};
+use moose_dsp::fft::{Complex, RealFft};
 
 use crate::{Loop, Region};
 
@@ -80,8 +81,13 @@ impl BeatMachineSpec {
     }
 }
 
+#[inline]
+fn grain_frames(ms: f32, lo: f32, hi: f32, rate: u32, min_f: f64) -> f64 {
+    (f64::from(ms.clamp(lo, hi)) * 0.001 * f64::from(rate)).clamp(min_f, 8192.0)
+}
+
 /// Configuration for classic Time Machine 1 (fixed-grain OLA).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct TimeMachine1Spec {
     pub speed: f64,
     pub grain_ms: f32,
@@ -90,7 +96,7 @@ pub struct TimeMachine1Spec {
 }
 
 /// Configuration for Time Machine 2 (transient-preserving WSOLA).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct TimeMachine2Spec {
     pub speed: f64,
     pub grain_ms: f32,
@@ -109,7 +115,7 @@ pub struct TimeMachineProSpec {
 }
 
 /// Configuration for Tone Machine (pitch-locked harmonic formant voicing + DC filter).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ToneMachineSpec {
     pub speed: f64,
     pub formant: f32,
@@ -119,16 +125,17 @@ pub struct ToneMachineSpec {
 }
 
 /// Vintage sampler DAC model.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum VintageModel {
     /// 26.04 kHz variable-clock 12-bit DAC + 4-pole resonant SSM2044 reconstruction LP.
+    #[default]
     S1200,
     /// 40 kHz 12-bit DAC + warm analog soft saturation + 4-pole reconstruction LP.
     Mp60,
 }
 
 /// Configuration for vintage variable-clock DAC & resonant reconstruction filter modes.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct VintageDacSpec {
     pub model: VintageModel,
     /// Filter mode (`1` = bypass, `2` = Low, `3` = Mid-Low, `4` = Mid, `5` = High).
@@ -206,44 +213,36 @@ fn sample_cubic(buf: &[[f32; 2]], x: f64) -> [f32; 2] {
     }
     let max_i = (buf.len() - 1) as i64;
     let i1 = x.floor() as i64;
-    let t = (x - i1 as f64) as f32;
     let get = |idx: i64| {
         buf.get(idx.clamp(0, max_i) as usize)
             .copied()
             .unwrap_or([0.0; 2])
     };
-    let (y0, y1, y2, y3) = (get(i1 - 1), get(i1), get(i1 + 1), get(i1 + 2));
-    let interp = |a: f32, b: f32, c: f32, d: f32| -> f32 {
-        let c0 = b;
-        let c1 = 0.5 * (c - a);
-        let c2 = a - 2.5 * b + 2.0 * c - 0.5 * d;
-        let c3 = 0.5 * (d - a) + 1.5 * (b - c);
-        ((c3 * t + c2) * t + c1) * t + c0
-    };
-    [
-        interp(y0[0], y1[0], y2[0], y3[0]),
-        interp(y0[1], y1[1], y2[1], y3[1]),
-    ]
+    crate::resample::hermite_stereo(
+        get(i1 - 1),
+        get(i1),
+        get(i1 + 1),
+        get(i1 + 2),
+        (x - i1 as f64) as f32,
+    )
 }
 
 #[inline]
-fn read_source_bandlimited(
+fn read_source_with_bank(
     ctx: &mut ModeRenderCtx<'_>,
     pos: f64,
     stride: f64,
+    bank: Option<&crate::resample::SincBank>,
     out: &mut [[f32; 2]],
 ) -> u32 {
-    let abs = stride.abs();
-    let Some(bank) = (abs > 1.0 + 1e-6)
-        .then(|| crate::resample::SincBank::of(abs))
-        .flatten()
-    else {
-        return read_source_at(ctx, pos, stride, out);
-    };
     if out.is_empty() {
         return 0;
     }
-    let (before, after) = (bank.half, bank.padded_frames - bank.half);
+    let (before, after) = bank.map_or((2, 3), |b| (b.half, b.padded_frames - b.half));
+    let sample_at = |sub: &[[f32; 2]], x: f64| match bank {
+        Some(b) => crate::granular::read_at(sub, x, Some(b)),
+        None => sample_cubic(sub, x),
+    };
     let win_len = ctx.win.len();
     let end_pos = pos + stride * (out.len() - 1) as f64;
     let lo = pos.min(end_pos).floor() as i64 - before as i64;
@@ -254,9 +253,8 @@ fn read_source_bandlimited(
         && let Some(sub) = ctx.win.get_mut(..need)
     {
         let miss = read_region_span(ctx.region, ctx.client, ctx.mix, ctx.decoded, lo, sub);
-        let origin = lo as f64;
         for (k, frame) in out.iter_mut().enumerate() {
-            *frame = crate::granular::read_at(sub, pos + stride * k as f64 - origin, Some(bank));
+            *frame = sample_at(sub, pos + stride * k as f64 - lo as f64);
         }
         return miss;
     }
@@ -267,7 +265,7 @@ fn read_source_bandlimited(
         let first = p.floor() as i64 - before as i64;
         if let Some(sub) = ctx.win.get_mut(..span) {
             miss += read_region_span(ctx.region, ctx.client, ctx.mix, ctx.decoded, first, sub);
-            *frame = crate::granular::read_at(sub, p - first as f64, Some(bank));
+            *frame = sample_at(sub, p - first as f64);
         }
         p += stride;
     }
@@ -275,94 +273,17 @@ fn read_source_bandlimited(
 }
 
 #[inline]
-fn read_source_at(ctx: &mut ModeRenderCtx<'_>, pos: f64, stride: f64, out: &mut [[f32; 2]]) -> u32 {
-    if out.is_empty() {
-        return 0;
-    }
-    let end_pos = pos + stride * out.len() as f64;
-    let lo = pos.min(end_pos).floor() as i64 - 2;
-    let hi = pos.max(end_pos).ceil() as i64 + 3;
-    let need = usize::try_from(hi - lo).unwrap_or(0);
-    let win_len = ctx.win.len();
-    if need == 0 || need > win_len {
-        // Chunked fallback for very large pitch ratios.
-        let mut miss = 0u32;
-        let mut p = pos;
-        for frame in out.iter_mut() {
-            let base = p.floor() as i64 - 1;
-            let span = 4.min(win_len);
-            if let Some(sub) = ctx.win.get_mut(..span) {
-                miss += read_region_span(ctx.region, ctx.client, ctx.mix, ctx.decoded, base, sub);
-                *frame = sample_cubic(sub, p - base as f64);
-            }
-            p += stride;
-        }
-        return miss;
-    }
-    let Some(sub) = ctx.win.get_mut(..need) else {
-        return 0;
-    };
-    let miss = read_region_span(ctx.region, ctx.client, ctx.mix, ctx.decoded, lo, sub);
-    let origin = lo as f64;
-    for (k, frame) in out.iter_mut().enumerate() {
-        *frame = sample_cubic(sub, pos + stride * k as f64 - origin);
-    }
-    miss
-}
-
-/// In-place radix-2 Cooley-Tukey complex FFT (`N = 512`, zero heap allocation).
-fn fft_512(re: &mut [f32; STFT_N], im: &mut [f32; STFT_N], inverse: bool) {
-    let mut j = 0usize;
-    for i in 1..STFT_N {
-        let mut bit = STFT_N >> 1;
-        while (j & bit) != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j ^= bit;
-        if i < j {
-            re.swap(i, j);
-            im.swap(i, j);
-        }
-    }
-    let sign = if inverse { 1.0f32 } else { -1.0f32 };
-    let mut len = 2usize;
-    while len <= STFT_N {
-        let half = len >> 1;
-        let ang = sign * TAU / len as f32;
-        let (w_sin, w_cos) = ang.sin_cos();
-        for (re_blk, im_blk) in re.chunks_exact_mut(len).zip(im.chunks_exact_mut(len)) {
-            let (re_lo, re_hi) = re_blk.split_at_mut(half);
-            let (im_lo, im_hi) = im_blk.split_at_mut(half);
-            let (mut wr, mut wi) = (1.0f32, 0.0f32);
-            for (((ur, ui), vr_slot), vi_slot) in re_lo
-                .iter_mut()
-                .zip(im_lo.iter_mut())
-                .zip(re_hi.iter_mut())
-                .zip(im_hi.iter_mut())
-            {
-                let (rb, ib) = (*vr_slot, *vi_slot);
-                let vr = rb * wr - ib * wi;
-                let vi = rb * wi + ib * wr;
-                let (ra, ia) = (*ur, *ui);
-                *ur = ra + vr;
-                *ui = ia + vi;
-                *vr_slot = ra - vr;
-                *vi_slot = ia - vi;
-                let next_wr = wr * w_cos - wi * w_sin;
-                wi = wr * w_sin + wi * w_cos;
-                wr = next_wr;
-            }
-        }
-        len <<= 1;
-    }
-    if inverse {
-        let inv_n = 1.0 / STFT_N as f32;
-        for (r, x) in re.iter_mut().zip(im.iter_mut()) {
-            *r *= inv_n;
-            *x *= inv_n;
-        }
-    }
+fn read_source_bandlimited(
+    ctx: &mut ModeRenderCtx<'_>,
+    pos: f64,
+    stride: f64,
+    out: &mut [[f32; 2]],
+) -> u32 {
+    let abs = stride.abs();
+    let bank = (abs > 1.0 + 1e-6)
+        .then(|| crate::resample::SincBank::of(abs))
+        .flatten();
+    read_source_with_bank(ctx, pos, stride, bank, out)
 }
 
 #[inline]
@@ -373,26 +294,14 @@ fn princarg(phase: f32) -> f32 {
 
 /// Extracts smoothed cepstral log-magnitude spectral envelope (`0..=256` bins).
 fn cepstral_envelope_512(
+    fft: &mut RealFft<f32>,
     mag: &[f32; STFT_BINS],
     lifter: usize,
     out_log_env: &mut [f32; STFT_BINS],
 ) {
-    let mut re = [0.0f32; STFT_N];
-    let mut im = [0.0f32; STFT_N];
-    for (k, &m) in mag.iter().enumerate() {
-        let lm = m.max(1e-5).ln();
-        if let Some(slot) = re.get_mut(k) {
-            *slot = lm;
-        }
-        if k > 0
-            && k < STFT_HALF
-            && let Some(mirror) = re.get_mut(STFT_N - k)
-        {
-            *mirror = lm;
-        }
-    }
-    fft_512(&mut re, &mut im, true);
-    im.fill(0.0);
+    let mut time = [0.0f32; STFT_N];
+    let mut bins = mag.map(|m| Complex::new(m.max(1e-5).ln(), 0.0));
+    fft.inverse(&mut bins, &mut time);
     let cut = lifter.clamp(6, 64);
     for k in 1..STFT_HALF {
         let w = if k < cut {
@@ -405,20 +314,16 @@ fn cepstral_envelope_512(
         } else {
             0.0
         };
-        if let Some(v) = re.get_mut(k) {
+        if let Some(v) = time.get_mut(k) {
             *v *= w;
         }
-        if let Some(v) = re.get_mut(STFT_N - k) {
+        if let Some(v) = time.get_mut(STFT_N - k) {
             *v *= w;
         }
     }
-    if let Some(nyq) = re.get_mut(STFT_HALF) {
-        *nyq = 0.0;
-    }
-    fft_512(&mut re, &mut im, false);
-    if let Some(src) = re.get(..STFT_BINS) {
-        out_log_env.copy_from_slice(src);
-    }
+    time[STFT_HALF] = 0.0;
+    fft.forward(&mut time, &mut bins);
+    *out_log_env = bins.map(|bin| bin.re);
 }
 
 /// Snaps a granular reset target to the nearest rising zero-crossing within ±64 samples
@@ -426,7 +331,7 @@ fn cepstral_envelope_512(
 fn snap_rising_zero(ctx: &mut ModeRenderCtx<'_>, target: f64) -> f64 {
     let mut buf = [[0.0f32; 2]; 128];
     let start = (target.floor() - 64.0).max(ctx.region.start as f64);
-    let _ = read_source_at(ctx, start, 1.0, &mut buf);
+    let _ = read_source_with_bank(ctx, start, 1.0, None, &mut buf);
     let mid = (target - start).round().clamp(1.0, 126.0) as usize;
     let mut best_dist = usize::MAX;
     let mut best = target;
@@ -503,18 +408,7 @@ impl BeatMachineState {
     }
 
     fn reset_in_place(&mut self, spec: &BeatMachineSpec) {
-        self.spec = *spec;
-        self.beat_pos = 0.0;
-        self.next_slice = 0;
-        self.active_slice = None;
-        self.active_pos = 0.0;
-        self.active_elapsed = 0;
-        self.prev_pos = 0.0;
-        self.prev_end = 0;
-        self.xfade_left = 0;
-        self.xfade_total = ((spec.out_rate as f32 * 0.0015).round() as u32).max(4);
-        self.done = false;
-        self.init_selected();
+        *self = Self::new(*spec);
     }
 
     fn init_selected(&mut self) {
@@ -698,20 +592,19 @@ impl TimeMachineProState {
 
     fn reset_in_place(&mut self, spec: TimeMachineProSpec) {
         self.spec = spec;
-        self.read_pos = 0.0;
-        self.started = false;
-        self.tail_drained = false;
-        self.prev_ana_phase[0].fill(0.0);
-        self.prev_ana_phase[1].fill(0.0);
-        self.synth_phase[0].fill(0.0);
-        self.synth_phase[1].fill(0.0);
+        (self.read_pos, self.started, self.tail_drained) = (0.0, false, false);
+        self.prev_ana_phase.as_flattened_mut().fill(0.0);
+        self.synth_phase.as_flattened_mut().fill(0.0);
         self.ola.fill([0.0; 2]);
-        self.ola_read = 0;
-        self.ready = 0;
-        self.done = false;
+        (self.ola_read, self.ready, self.done) = (0, 0, false);
     }
 
-    fn synthesize_hop(&mut self, ctx: &mut ModeRenderCtx<'_>, step: f64) -> u32 {
+    fn synthesize_hop(
+        &mut self,
+        ctx: &mut ModeRenderCtx<'_>,
+        fft: &mut RealFft<f32>,
+        step: f64,
+    ) -> u32 {
         let hann = &*HANN_512;
         let eff_speed = (self.spec.speed * ctx.speed).clamp(0.05, 8.0);
         let rate_ratio = ctx.rate_ratio.max(0.05);
@@ -740,18 +633,18 @@ impl TimeMachineProState {
         let cola_norm = 1.0f32 / 1.5; // 4 overlapping Hann^2 windows at 75% overlap sum to 1.5
 
         for ch in 0..2 {
-            let mut re = [0.0f32; STFT_N];
-            let mut im = [0.0f32; STFT_N];
-            for ((dst, src), &w) in re.iter_mut().zip(&frame_b).zip(hann) {
+            let mut time = [0.0f32; STFT_N];
+            let mut bins = [Complex::new(0.0f32, 0.0); STFT_BINS];
+            for ((dst, src), &w) in time.iter_mut().zip(&frame_b).zip(hann) {
                 *dst = src.get(ch).copied().unwrap_or(0.0) * w;
             }
-            fft_512(&mut re, &mut im, false);
+            fft.forward(&mut time, &mut bins);
 
             let mut mag_b = [0.0f32; STFT_BINS];
             let mut ph_b = [0.0f32; STFT_BINS];
-            for (((m, p), &r), &i_v) in mag_b.iter_mut().zip(&mut ph_b).zip(&re).zip(&im) {
-                *m = r.hypot(i_v);
-                *p = i_v.atan2(r);
+            for ((m, p), bin) in mag_b.iter_mut().zip(&mut ph_b).zip(&bins) {
+                *m = bin.re.hypot(bin.im);
+                *p = bin.im.atan2(bin.re);
             }
 
             // Nearest-peak Identity Phase Locking (Laroche & Dolson): lock both the
@@ -831,20 +724,15 @@ impl TimeMachineProState {
 
             // Cepstral formant preservation & independent formant shifting.
             if apply_formant {
-                let mut re_a = [0.0f32; STFT_N];
-                let mut im_a = [0.0f32; STFT_N];
-                for ((dst, src), &w) in re_a.iter_mut().zip(&frame_a).zip(hann) {
+                for ((dst, src), &w) in time.iter_mut().zip(&frame_a).zip(hann) {
                     *dst = src.get(ch).copied().unwrap_or(0.0) * w;
                 }
-                fft_512(&mut re_a, &mut im_a, false);
-                let mut mag_a = [0.0f32; STFT_BINS];
-                for ((m, &r), &i_v) in mag_a.iter_mut().zip(&re_a).zip(&im_a) {
-                    *m = r.hypot(i_v);
-                }
+                fft.forward(&mut time, &mut bins);
+                let mag_a = bins.map(|bin| bin.re.hypot(bin.im));
                 let mut env_a = [0.0f32; STFT_BINS];
                 let mut env_b = [0.0f32; STFT_BINS];
-                cepstral_envelope_512(&mag_a, lifter, &mut env_a);
-                cepstral_envelope_512(&mag_b, lifter, &mut env_b);
+                cepstral_envelope_512(fft, &mag_a, lifter, &mut env_a);
+                cepstral_envelope_512(fft, &mag_b, lifter, &mut env_b);
                 for (k, (m_b, &e_b)) in mag_b.iter_mut().zip(&env_b).enumerate() {
                     let src_bin = if self.spec.keep_formants {
                         (k as f32 / formant_ratio).clamp(0.0, STFT_HALF as f32)
@@ -866,30 +754,14 @@ impl TimeMachineProState {
                 }
             }
 
-            // Reconstruct Hermitian-symmetric complex spectrum & IFFT.
-            for (k, (&m, &ph)) in mag_b.iter().zip(&new_synth).enumerate() {
-                let (s, c) = ph.sin_cos();
-                let (rv, iv) = (m * c, m * s);
-                if let (Some(rk), Some(ik)) = (re.get_mut(k), im.get_mut(k)) {
-                    *rk = rv;
-                    *ik = iv;
-                }
-                if k > 0
-                    && k < STFT_HALF
-                    && let (Some(rm), Some(im_m)) = (re.get_mut(STFT_N - k), im.get_mut(STFT_N - k))
-                {
-                    *rm = rv;
-                    *im_m = -iv;
-                }
+            for ((bin, &m), &ph) in bins.iter_mut().zip(&mag_b).zip(&new_synth) {
+                let (sin, cos) = ph.sin_cos();
+                *bin = Complex::new(m * cos, m * sin);
             }
-            im[0] = 0.0;
-            if let Some(nyq_im) = im.get_mut(STFT_HALF) {
-                *nyq_im = 0.0;
-            }
-            fft_512(&mut re, &mut im, true);
+            fft.inverse(&mut bins, &mut time);
 
             // Overlap-add into circular output buffer.
-            for (i, (&r_val, &w)) in re.iter().zip(hann).enumerate() {
+            for (i, (&r_val, &w)) in time.iter().zip(hann).enumerate() {
                 let idx = (self.ola_read + i) & (STFT_N - 1);
                 if let Some(slot) = self.ola.get_mut(idx).and_then(|f| f.get_mut(ch)) {
                     *slot += r_val * w * cola_norm;
@@ -903,13 +775,18 @@ impl TimeMachineProState {
         miss
     }
 
-    fn render(&mut self, ctx: &mut ModeRenderCtx<'_>, out: &mut [[f32; 2]]) -> (u32, usize, bool) {
+    fn render(
+        &mut self,
+        ctx: &mut ModeRenderCtx<'_>,
+        fft: &mut RealFft<f32>,
+        out: &mut [[f32; 2]],
+    ) -> (u32, usize, bool) {
         if self.done {
             out.fill([0.0; 2]);
             return (0, 0, true);
         }
         if !self.started {
-            self.read_pos = ctx.region.start as f64;
+            self.read_pos = self.read_pos.max(ctx.region.start as f64);
         }
         let mut miss = 0u32;
         let mut written = 0usize;
@@ -928,7 +805,7 @@ impl TimeMachineProState {
                     }
                 } else {
                     let step = (ctx.step + ctx.step_inc * i as f64).max(0.05);
-                    miss += self.synthesize_hop(ctx, step);
+                    miss += self.synthesize_hop(ctx, fft, step);
                 }
             }
             let s = self
@@ -948,6 +825,7 @@ impl TimeMachineProState {
 // 3. Time Machine 2 (Transient-Preserving WSOLA) & Time Machine 1 (Classic OLA)
 // ---------------------------------------------------------------------------
 
+#[derive(Default)]
 struct TimeMachine2State {
     spec: TimeMachine2Spec,
     cursor: f64,
@@ -966,16 +844,8 @@ impl TimeMachine2State {
     fn new(spec: TimeMachine2Spec) -> Self {
         Self {
             spec,
-            cursor: 0.0,
-            grain_pos: [0.0; 2],
-            grain_phase: 0.0,
-            transient_lock_left: 0,
-            transient_cooldown: 0,
-            transient_pos: 0.0,
-            fast_energy: 0.0,
             bg_energy: 0.05,
-            init: false,
-            done: false,
+            ..Default::default()
         }
     }
 
@@ -997,8 +867,14 @@ impl TimeMachine2State {
         ) else {
             return cand_center;
         };
-        let _ = read_source_at(ctx, ref_pos, step, ref_slice);
-        let _ = read_source_at(ctx, cand_center - search as f64 * step, step, cand_slice);
+        let _ = read_source_with_bank(ctx, ref_pos, step, None, ref_slice);
+        let _ = read_source_with_bank(
+            ctx,
+            cand_center - search as f64 * step,
+            step,
+            None,
+            cand_slice,
+        );
         let mut ref_energy = 0.0f32;
         for rf in ref_slice.iter() {
             let a = 0.5 * (rf[0] + rf[1]);
@@ -1047,10 +923,7 @@ impl TimeMachine2State {
             self.init = true;
         }
         let eff_speed = (self.spec.speed * ctx.speed).clamp(0.05, 8.0);
-        let grain_len = (f64::from(self.spec.grain_ms.clamp(8.0, 160.0))
-            * 0.001
-            * f64::from(self.spec.out_rate))
-        .clamp(256.0, 8192.0);
+        let grain_len = grain_frames(self.spec.grain_ms, 8.0, 160.0, self.spec.out_rate, 256.0);
         let half_grain = grain_len * 0.5;
         let lock_len = ((f64::from(self.spec.out_rate) * 0.016).round() as u32).max(64);
         let fast_decay = (-1.0 / (0.0012 * f64::from(self.spec.out_rate))).exp() as f32;
@@ -1088,11 +961,10 @@ impl TimeMachine2State {
                 continue;
             }
 
-            if self.grain_pos[0] >= end {
-                self.grain_pos[0] = self.cursor;
-            }
-            if self.grain_pos[1] >= end {
-                self.grain_pos[1] = self.cursor;
+            for gp in &mut self.grain_pos {
+                if *gp >= end {
+                    *gp = self.cursor;
+                }
             }
             let mut s0 = [[0.0f32; 2]; 1];
             let mut s1 = [[0.0f32; 2]; 1];
@@ -1157,6 +1029,7 @@ impl TimeMachine2State {
     }
 }
 
+#[derive(Default)]
 struct TimeMachine1State {
     spec: TimeMachine1Spec,
     cursor: f64,
@@ -1170,11 +1043,7 @@ impl TimeMachine1State {
     fn new(spec: TimeMachine1Spec) -> Self {
         Self {
             spec,
-            cursor: 0.0,
-            grain_pos: [0.0; 2],
-            grain_phase: 0.0,
-            init: false,
-            done: false,
+            ..Default::default()
         }
     }
 
@@ -1190,10 +1059,7 @@ impl TimeMachine1State {
             self.init = true;
         }
         let eff_speed = (self.spec.speed * ctx.speed).clamp(0.05, 8.0);
-        let grain_len = (f64::from(self.spec.grain_ms.clamp(4.0, 200.0))
-            * 0.001
-            * f64::from(self.spec.out_rate))
-        .clamp(128.0, 8192.0);
+        let grain_len = grain_frames(self.spec.grain_ms, 4.0, 200.0, self.spec.out_rate, 128.0);
         let half_grain = grain_len * 0.5;
         let smooth = self.spec.smooth.clamp(0.0, 1.0);
         let end = ctx.region.end as f64;
@@ -1206,11 +1072,10 @@ impl TimeMachine1State {
                 break;
             }
             let step = (ctx.step + ctx.step_inc * i as f64).max(0.05);
-            if self.grain_pos[0] >= end {
-                self.grain_pos[0] = self.cursor;
-            }
-            if self.grain_pos[1] >= end {
-                self.grain_pos[1] = self.cursor;
+            for gp in &mut self.grain_pos {
+                if *gp >= end {
+                    *gp = self.cursor;
+                }
             }
             let mut s0 = [[0.0f32; 2]; 1];
             let mut s1 = [[0.0f32; 2]; 1];
@@ -1246,6 +1111,7 @@ impl TimeMachine1State {
 // 4. Tone Machine (Pitch-Locked Harmonic Formant Voicing + DC Filter)
 // ---------------------------------------------------------------------------
 
+#[derive(Default)]
 struct ToneMachineState {
     spec: ToneMachineSpec,
     cursor: f64,
@@ -1263,15 +1129,7 @@ impl ToneMachineState {
     fn new(spec: ToneMachineSpec) -> Self {
         Self {
             spec,
-            cursor: 0.0,
-            grain_pos: [0.0; 2],
-            grain_phase: 0.0,
-            svf_ic1: [[0.0; 3]; 2],
-            svf_ic2: [[0.0; 3]; 2],
-            dc_x1: [0.0; 2],
-            dc_y1: [0.0; 2],
-            init: false,
-            done: false,
+            ..Default::default()
         }
     }
 
@@ -1320,11 +1178,10 @@ impl ToneMachineState {
             let step = (ctx.step + ctx.step_inc * i as f64).max(0.05);
             let stride =
                 (grain_stride * (step / ctx.rate_ratio.max(0.05)).powf(0.15)).clamp(0.05, 8.0);
-            if self.grain_pos[0] >= end {
-                self.grain_pos[0] = self.cursor;
-            }
-            if self.grain_pos[1] >= end {
-                self.grain_pos[1] = self.cursor;
+            for gp in &mut self.grain_pos {
+                if *gp >= end {
+                    *gp = self.cursor;
+                }
             }
             let mut s0 = [[0.0f32; 2]; 1];
             let mut s1 = [[0.0f32; 2]; 1];
@@ -1379,6 +1236,7 @@ impl ToneMachineState {
 // 5. Vintage S1200 & MP60 (Variable-Clock 12-bit DAC + 4-Pole Resonant LP)
 // ---------------------------------------------------------------------------
 
+#[derive(Default)]
 struct VintageSamplerState {
     spec: VintageDacSpec,
     pos: f64,
@@ -1394,12 +1252,8 @@ impl VintageSamplerState {
     fn new(spec: VintageDacSpec) -> Self {
         Self {
             spec,
-            pos: 0.0,
             dac_phase: 1.0,
-            hold: [0.0; 2],
-            stages: [[0.0; 4]; 2],
-            init: false,
-            done: false,
+            ..Default::default()
         }
     }
 
@@ -1456,7 +1310,7 @@ impl VintageSamplerState {
             if self.dac_phase >= 1.0 {
                 self.dac_phase -= self.dac_phase.floor();
                 let mut one = [[0.0f32; 2]; 1];
-                miss += read_source_at(ctx, self.pos, step, &mut one);
+                miss += read_source_with_bank(ctx, self.pos, step, None, &mut one);
                 for (h_ch, &raw_ch) in self.hold.iter_mut().zip(&one[0]) {
                     let pre = if self.spec.model == VintageModel::Mp60 {
                         fast_tanh_f32(raw_ch * 1.15)
@@ -1514,6 +1368,7 @@ enum ModeInner {
 /// the audio thread without any heap allocation or deallocation.
 pub struct SourceModeEngine {
     inner: ModeInner,
+    fft: RealFft<f32>,
 }
 
 impl SourceModeEngine {
@@ -1523,6 +1378,7 @@ impl SourceModeEngine {
         init_tables();
         Box::new(Self {
             inner: ModeInner::None,
+            fft: RealFft::new(STFT_N),
         })
     }
 
@@ -1532,6 +1388,7 @@ impl SourceModeEngine {
         init_tables();
         let mut eng = Self {
             inner: ModeInner::None,
+            fft: RealFft::new(STFT_N),
         };
         eng.configure(Some(&spec));
         eng
@@ -1549,28 +1406,19 @@ impl SourceModeEngine {
     /// Reconfigures this pre-allocated engine in place with zero heap allocation
     /// or deallocation on the audio thread.
     pub fn configure(&mut self, spec: Option<&SourceModeSpec>) {
+        use ModeInner as M;
+        use SourceModeSpec as S;
         match spec {
-            None => self.inner = ModeInner::None,
-            Some(SourceModeSpec::BeatMachine(s)) => self.configure_beat_machine(s),
-            Some(SourceModeSpec::TimeMachine1(s)) => {
-                self.inner = ModeInner::TimeMachine1(TimeMachine1State::new(*s));
-            }
-            Some(SourceModeSpec::TimeMachine2(s)) => {
-                self.inner = ModeInner::TimeMachine2(TimeMachine2State::new(*s));
-            }
-            Some(SourceModeSpec::TimeMachinePro(s)) => {
-                if let ModeInner::TimeMachinePro(st) = &mut self.inner {
-                    st.reset_in_place(*s);
-                } else {
-                    self.inner = ModeInner::TimeMachinePro(TimeMachineProState::new(*s));
-                }
-            }
-            Some(SourceModeSpec::ToneMachine(s)) => {
-                self.inner = ModeInner::ToneMachine(ToneMachineState::new(*s));
-            }
-            Some(SourceModeSpec::Vintage(s)) => {
-                self.inner = ModeInner::Vintage(VintageSamplerState::new(*s));
-            }
+            None => self.inner = M::None,
+            Some(S::BeatMachine(s)) => self.configure_beat_machine(s),
+            Some(S::TimeMachine1(s)) => self.inner = M::TimeMachine1(TimeMachine1State::new(*s)),
+            Some(S::TimeMachine2(s)) => self.inner = M::TimeMachine2(TimeMachine2State::new(*s)),
+            Some(S::TimeMachinePro(s)) => match &mut self.inner {
+                M::TimeMachinePro(st) => st.reset_in_place(*s),
+                _ => self.inner = M::TimeMachinePro(TimeMachineProState::new(*s)),
+            },
+            Some(S::ToneMachine(s)) => self.inner = M::ToneMachine(ToneMachineState::new(*s)),
+            Some(S::Vintage(s)) => self.inner = M::Vintage(VintageSamplerState::new(*s)),
         }
     }
 
@@ -1598,26 +1446,16 @@ impl SourceModeEngine {
     /// if the engine is already running the same mode; otherwise reconfigures.
     pub fn update_params(&mut self, spec: Option<&SourceModeSpec>) {
         match (spec, &mut self.inner) {
-            (Some(SourceModeSpec::BeatMachine(s)), ModeInner::BeatMachine(st)) => {
-                st.spec.tempo_bpm = s.tempo_bpm.clamp(20.0, 300.0);
-                st.spec.attack_ms = s.attack_ms;
-                st.spec.release_ms = s.release_ms;
+            (Some(SourceModeSpec::BeatMachine(s)), ModeInner::BeatMachine(_)) => {
+                self.update_beat_machine(s);
             }
-            (Some(SourceModeSpec::TimeMachine1(s)), ModeInner::TimeMachine1(st)) => {
-                st.spec = *s;
-            }
-            (Some(SourceModeSpec::TimeMachine2(s)), ModeInner::TimeMachine2(st)) => {
-                st.spec = *s;
-            }
+            (Some(SourceModeSpec::TimeMachine1(s)), ModeInner::TimeMachine1(st)) => st.spec = *s,
+            (Some(SourceModeSpec::TimeMachine2(s)), ModeInner::TimeMachine2(st)) => st.spec = *s,
             (Some(SourceModeSpec::TimeMachinePro(s)), ModeInner::TimeMachinePro(st)) => {
                 st.spec = *s;
             }
-            (Some(SourceModeSpec::ToneMachine(s)), ModeInner::ToneMachine(st)) => {
-                st.spec = *s;
-            }
-            (Some(SourceModeSpec::Vintage(s)), ModeInner::Vintage(st)) => {
-                st.spec = *s;
-            }
+            (Some(SourceModeSpec::ToneMachine(s)), ModeInner::ToneMachine(st)) => st.spec = *s,
+            (Some(SourceModeSpec::Vintage(s)), ModeInner::Vintage(st)) => st.spec = *s,
             _ => self.configure(spec),
         }
     }
@@ -1627,17 +1465,11 @@ impl SourceModeEngine {
     pub fn grain_phase(&self) -> f64 {
         match &self.inner {
             ModeInner::TimeMachine1(st) => {
-                let len = (f64::from(st.spec.grain_ms.clamp(4.0, 200.0))
-                    * 0.001
-                    * f64::from(st.spec.out_rate))
-                .clamp(128.0, 8192.0);
+                let len = grain_frames(st.spec.grain_ms, 4.0, 200.0, st.spec.out_rate, 128.0);
                 (st.grain_phase / len).rem_euclid(1.0)
             }
             ModeInner::TimeMachine2(st) => {
-                let len = (f64::from(st.spec.grain_ms.clamp(8.0, 160.0))
-                    * 0.001
-                    * f64::from(st.spec.out_rate))
-                .clamp(256.0, 8192.0);
+                let len = grain_frames(st.spec.grain_ms, 8.0, 160.0, st.spec.out_rate, 256.0);
                 (st.grain_phase / len).rem_euclid(1.0)
             }
             ModeInner::ToneMachine(st) => (st.grain_phase / 512.0).rem_euclid(1.0),
@@ -1651,22 +1483,14 @@ impl SourceModeEngine {
         let p = phase.rem_euclid(1.0);
         match &mut self.inner {
             ModeInner::TimeMachine1(st) => {
-                let len = (f64::from(st.spec.grain_ms.clamp(4.0, 200.0))
-                    * 0.001
-                    * f64::from(st.spec.out_rate))
-                .clamp(128.0, 8192.0);
-                st.grain_phase = p * len;
+                st.grain_phase =
+                    p * grain_frames(st.spec.grain_ms, 4.0, 200.0, st.spec.out_rate, 128.0);
             }
             ModeInner::TimeMachine2(st) => {
-                let len = (f64::from(st.spec.grain_ms.clamp(8.0, 160.0))
-                    * 0.001
-                    * f64::from(st.spec.out_rate))
-                .clamp(256.0, 8192.0);
-                st.grain_phase = p * len;
+                st.grain_phase =
+                    p * grain_frames(st.spec.grain_ms, 8.0, 160.0, st.spec.out_rate, 256.0);
             }
-            ModeInner::ToneMachine(st) => {
-                st.grain_phase = p * 512.0;
-            }
+            ModeInner::ToneMachine(st) => st.grain_phase = p * 512.0,
             _ => {}
         }
     }
@@ -1690,6 +1514,92 @@ impl SourceModeEngine {
         }
     }
 
+    /// Advances a silent-culled mode cursor without decoding audio; returns `true` when finished.
+    pub(crate) fn advance_silent(
+        &mut self,
+        region: &Region,
+        loops: &[Loop],
+        released: bool,
+        frames: usize,
+        (delta_pos, speed, rate_ratio): (f64, f64, f64),
+    ) -> bool {
+        let (start, end, n) = (region.start as f64, region.end as f64, frames as f64);
+        let step_tm =
+            |init: &mut bool, cur: &mut f64, gp: &mut [f64; 2], done: &mut bool, s: f64| {
+                if !std::mem::replace(init, true) {
+                    *cur = start;
+                }
+                *cur += (s * speed).clamp(0.05, 8.0) * rate_ratio * n;
+                *gp = [*cur; 2];
+                *done |= *cur >= end;
+                *done
+            };
+        match &mut self.inner {
+            ModeInner::None => true,
+            ModeInner::BeatMachine(st) => {
+                if st.done || st.spec.slice_count == 0 {
+                    st.done = true;
+                } else if let Some(sel) = st.spec.selected_slice {
+                    st.active_pos += delta_pos;
+                    let slice_end = st.spec.slices.get(sel).map_or(0.0, |s| s.end_frame as f64);
+                    st.done |= st.active_pos >= slice_end;
+                } else if !loops
+                    .iter()
+                    .any(|l| l.end > l.start && l.count != 1 && !(l.until_release && released))
+                {
+                    let sr = f64::from(st.spec.out_rate).max(1.0);
+                    let bps = st.spec.tempo_bpm.clamp(20.0, 300.0) / (60.0 * sr);
+                    st.beat_pos += n * bps;
+                    let last = st
+                        .spec
+                        .slices
+                        .get(st.spec.slice_count - 1)
+                        .copied()
+                        .unwrap_or_default();
+                    let last_end = last.beat_offset.max(0.0)
+                        + last.end_frame.saturating_sub(last.start_frame) as f64 * bps;
+                    st.done |= st.beat_pos >= st.loop_end_beats(sr).max(last_end);
+                }
+                st.done
+            }
+            ModeInner::TimeMachine1(s) => step_tm(
+                &mut s.init,
+                &mut s.cursor,
+                &mut s.grain_pos,
+                &mut s.done,
+                s.spec.speed,
+            ),
+            ModeInner::TimeMachine2(s) => step_tm(
+                &mut s.init,
+                &mut s.cursor,
+                &mut s.grain_pos,
+                &mut s.done,
+                s.spec.speed,
+            ),
+            ModeInner::ToneMachine(s) => step_tm(
+                &mut s.init,
+                &mut s.cursor,
+                &mut s.grain_pos,
+                &mut s.done,
+                s.spec.speed,
+            ),
+            ModeInner::TimeMachinePro(s) => {
+                s.read_pos = s.read_pos.max(start)
+                    + (s.spec.speed * speed).clamp(0.05, 8.0) * rate_ratio * n;
+                s.done |= s.read_pos >= end;
+                s.done
+            }
+            ModeInner::Vintage(s) => {
+                if !std::mem::replace(&mut s.init, true) {
+                    s.pos = start;
+                }
+                s.pos += delta_pos;
+                s.done |= s.pos >= end;
+                s.done
+            }
+        }
+    }
+
     /// Renders `out.len()` stereo frames using the configured sampler source mode.
     pub fn render(
         &mut self,
@@ -1704,7 +1614,7 @@ impl SourceModeEngine {
             ModeInner::BeatMachine(st) => st.render(ctx, out),
             ModeInner::TimeMachine1(st) => st.render(ctx, out),
             ModeInner::TimeMachine2(st) => st.render(ctx, out),
-            ModeInner::TimeMachinePro(st) => st.render(ctx, out),
+            ModeInner::TimeMachinePro(st) => st.render(ctx, &mut self.fft, out),
             ModeInner::ToneMachine(st) => st.render(ctx, out),
             ModeInner::Vintage(st) => st.render(ctx, out),
         }

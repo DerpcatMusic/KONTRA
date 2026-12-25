@@ -206,6 +206,7 @@ pub struct MultiOutputStrip {
 /// 4 port maps (e.g. identity is `[0..16]` on all 4 ports), whereas `>= 0x77`
 /// stores flat `0..64` logical channels. When ports `1..4` contain only `0..16`
 /// entries, normalize each entry by adding `port * 16`.
+#[cfg(feature = "compat")]
 fn encode_midi_port_table(ports: &[Vec<u32>; 4]) -> [u8; 64] {
     let mut table: [u8; 64] = std::array::from_fn(|i| i as u8);
     let port_local = ports.get(1..).is_some_and(|rest| {
@@ -313,6 +314,7 @@ pub struct Part {
     pub recall: kontra_engine::Recall,
     pub name: String,
     pub diagnostics: Vec<ir::Diagnostic>,
+    #[cfg(feature = "compat")]
     pub faces: Vec<Option<crate::ui::Face>>,
     pub mix: Mix,
     pub solo: bool,
@@ -485,6 +487,7 @@ pub struct Rack {
     interfaces: Interfaces,
     edit_open: bool,
     native: Vec<native::Native>,
+    #[cfg(feature = "compat")]
     snapshot_bases: Vec<Option<Arc<kontra_format_kontakt::SnapshotBase>>>,
     base_plans: Vec<Option<(Option<PathBuf>, Arc<Plan>)>>,
     lua_runtime: Vec<requests::PartLuaRuntime>,
@@ -520,7 +523,9 @@ pub(crate) struct Built {
     saved: Vec<Vec<String>>,
     source: Option<PathBuf>,
     slots: Vec<usize>,
+    #[cfg(feature = "compat")]
     waves: crate::ui::Waves,
+    #[cfg(feature = "compat")]
     ample_face: Option<kontra_ui_model::Interface>,
     /// A saved project's group levels; empty for a fresh load.
     levels: Vec<kontra_engine::Level>,
@@ -528,6 +533,7 @@ pub(crate) struct Built {
     offers: Option<loader::MissingOffers>,
 }
 
+#[cfg(feature = "compat")]
 fn is_ample_source(path: &Path) -> bool {
     use kontra_format::{Confidence, Format as _};
     if path.is_dir() {
@@ -1120,6 +1126,7 @@ impl Rack {
             edit_open: false,
             generation: 0,
             native: Vec::new(),
+            #[cfg(feature = "compat")]
             snapshot_bases: (0..MAX_PARTS).map(|_| None).collect(),
             base_plans: (0..MAX_PARTS).map(|_| None).collect(),
             lua_runtime: (0..MAX_PARTS)
@@ -1287,15 +1294,18 @@ impl Rack {
             progress.begin();
         }
         if self.background_loads() {
-            let own = self.snapshot_bases.get(part).cloned().flatten();
-            let bases = own
-                .into_iter()
-                .chain(self.snapshot_bases.iter().flatten().cloned())
-                .collect();
+            #[cfg(feature = "compat")]
+            let bases = {
+                let own = self.snapshot_bases.get(part).cloned().flatten();
+                own.into_iter()
+                    .chain(self.snapshot_bases.iter().flatten().cloned())
+                    .collect()
+            };
             let preset_hint = self.preset_hint(part).map(Box::new);
             let mut job = loader::Job::new(part, path.to_owned());
             job.kind = loader::JobKind::Load {
                 restore: None,
+                #[cfg(feature = "compat")]
                 bases,
                 preset_hint,
             };
@@ -1305,17 +1315,21 @@ impl Rack {
         if let Some(done) = self.load_preset(part, path) {
             return done;
         }
+        #[cfg(feature = "compat")]
         if kontra_format_kontakt::is_multi(path) {
             return self.load_multi(part, path);
         }
         let mut job = loader::Job::new(part, path.to_owned());
-        let own = self.snapshot_bases.get(part).cloned().flatten();
-        let bases = own
-            .into_iter()
-            .chain(self.snapshot_bases.iter().flatten().cloned())
-            .collect();
+        #[cfg(feature = "compat")]
+        let bases = {
+            let own = self.snapshot_bases.get(part).cloned().flatten();
+            own.into_iter()
+                .chain(self.snapshot_bases.iter().flatten().cloned())
+                .collect()
+        };
         job.kind = loader::JobKind::Load {
             restore: None,
+            #[cfg(feature = "compat")]
             bases,
             preset_hint: None,
         };
@@ -1323,6 +1337,7 @@ impl Rack {
     }
 
     /// Returns a cached open Kontakt [`SnapshotBase`] matching `base`.
+    #[cfg(feature = "compat")]
     pub(super) fn snapshot_base_for(
         &self,
         part: usize,
@@ -1337,6 +1352,7 @@ impl Rack {
             .map(Arc::clone)
     }
 
+    #[cfg(feature = "compat")]
     fn load_multi(&mut self, part: usize, path: &Path) -> Result<(), crate::Error> {
         let mut loaded =
             kontra_format_kontakt::multi_load(path, None, &kontra_library::kontakt::candidates())?;
@@ -1472,6 +1488,7 @@ impl Rack {
         Ok(())
     }
 
+    #[cfg(feature = "compat")]
     fn apply_multi_metadata(
         &mut self,
         outputs: &[kontra_format_kontakt::OutputStrip],
@@ -1521,6 +1538,7 @@ impl Rack {
     }
 
     /// Applies multi output strips and MIDI port mappings directly (used by `.nkm` loads and tests).
+    #[cfg(feature = "compat")]
     pub fn set_multi_routing(
         &mut self,
         outputs: &[kontra_format_kontakt::OutputStrip],
@@ -1896,6 +1914,7 @@ impl Rack {
         self.multi.as_deref()
     }
 
+    #[cfg(feature = "compat")]
     fn install_prepared_multi(
         &mut self,
         prepared: loader::PreparedMulti,
@@ -1947,27 +1966,36 @@ impl Rack {
         if self.multi.as_deref() == path {
             return;
         }
-        if let Some(p) = path
-            && self.background_loads()
+        #[cfg(feature = "compat")]
         {
-            self.multi = Some(p.to_owned());
-            let _ = self.post_multi_scripts(p.to_owned());
-            return;
-        }
-        let scripts = match path.map(kontra_format_kontakt::multi_scripts) {
-            Some(Ok(scripts)) => scripts,
-            Some(Err(e)) => {
-                self.notices.push(format!("multi script: {e}"));
-                Vec::new()
+            if let Some(p) = path
+                && self.background_loads()
+            {
+                self.multi = Some(p.to_owned());
+                let _ = self.post_multi_scripts(p.to_owned());
+                return;
             }
-            None => Vec::new(),
-        };
-        let _ = self.next_multi_gen();
-        self.install_multi_scripts(path, scripts);
+            let scripts = match path.map(kontra_format_kontakt::multi_scripts) {
+                Some(Ok(scripts)) => scripts,
+                Some(Err(e)) => {
+                    self.notices.push(format!("multi script: {e}"));
+                    Vec::new()
+                }
+                None => Vec::new(),
+            };
+            let _ = self.next_multi_gen();
+            self.install_multi_scripts(path, scripts);
+        }
+        #[cfg(not(feature = "compat"))]
+        {
+            let _ = self.next_multi_gen();
+            self.install_built_multi_scripts(path, None, Vec::new());
+        }
     }
 
     /// Installs compiled KSP multi-script sources directly into the rack's multi slot
     /// (wired via [`kontra_engine::MultiBridge`] to real rack parts, buses, and auxes).
+    #[cfg(feature = "compat")]
     pub fn set_multi_ksp(&mut self, sources: &[&str]) {
         let scripts = sources
             .iter()
@@ -1988,6 +2016,7 @@ impl Rack {
         self.install_multi_scripts(None, scripts);
     }
 
+    #[cfg(feature = "compat")]
     pub(crate) fn build_multi_engine(
         rate: u32,
         store: &mut Store,
@@ -2024,6 +2053,7 @@ impl Rack {
         self.send(Command::Multi(engine));
     }
 
+    #[cfg(feature = "compat")]
     fn install_multi_scripts(&mut self, path: Option<&Path>, scripts: Vec<ir::Script>) {
         let (engine, notices) = Self::build_multi_engine(self.rate, &mut self.store, scripts);
         self.install_built_multi_scripts(path, engine, notices);
@@ -2182,21 +2212,29 @@ impl Rack {
     /// # Errors
     /// When `part` did not load a Kontakt snapshot, or the save fails.
     pub fn save_snapshot(&self, part: usize, to: &Path) -> Result<(), crate::Error> {
-        let p = self.part(part);
-        let from = p
-            .and_then(|p| p.path.as_deref())
-            .filter(|p| {
-                p.extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("nksn"))
-            })
-            .ok_or(crate::Error::NotSnapshotPart)?;
-        let slots = p.map_or(&[][..], |p| &p.script.slots);
-        let held: Vec<(usize, Vec<String>)> = slots
-            .iter()
-            .copied()
-            .zip(self.saved_scripts(part))
-            .collect();
-        Ok(kontra_format_kontakt::save_snapshot(from, to, &held)?)
+        #[cfg(feature = "compat")]
+        {
+            let p = self.part(part);
+            let from = p
+                .and_then(|p| p.path.as_deref())
+                .filter(|p| {
+                    p.extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("nksn"))
+                })
+                .ok_or(crate::Error::NotSnapshotPart)?;
+            let slots = p.map_or(&[][..], |p| &p.script.slots);
+            let held: Vec<(usize, Vec<String>)> = slots
+                .iter()
+                .copied()
+                .zip(self.saved_scripts(part))
+                .collect();
+            Ok(kontra_format_kontakt::save_snapshot(from, to, &held)?)
+        }
+        #[cfg(not(feature = "compat"))]
+        {
+            let _ = (part, to);
+            Err(crate::Error::NotSnapshotPart)
+        }
     }
 
     /// [`Rack::load`] for an instrument already read into the IR.
@@ -2316,10 +2354,14 @@ impl Rack {
         let source = instrument.source_path.clone();
         let data = files::data_folder(source.as_deref());
         let slots = instrument.scripts.iter().map(|s| s.slot).collect();
+        #[cfg(feature = "compat")]
         let waves = crate::ui::Waves::of(&instrument);
+        #[cfg(feature = "compat")]
         let ample_face = (instrument.scripts.is_empty()
             && source.as_deref().is_some_and(is_ample_source))
         .then(|| crate::ui::ample::interface(&instrument, overrides));
+        #[cfg(not(feature = "compat"))]
+        let _ = overrides;
         let mut loaded = crate::instrument::build(instrument, rate, store);
         schedule_memory_trim();
         if let Some(heads) = store.take_heads() {
@@ -2352,7 +2394,9 @@ impl Rack {
             saved,
             source,
             slots,
+            #[cfg(feature = "compat")]
             waves,
+            #[cfg(feature = "compat")]
             ample_face,
             levels: Vec::new(),
             offers: None,
@@ -2374,7 +2418,9 @@ impl Rack {
             saved,
             source,
             slots,
+            #[cfg(feature = "compat")]
             waves,
+            #[cfg(feature = "compat")]
             ample_face,
             levels,
             offers,
@@ -2422,6 +2468,7 @@ impl Rack {
         engine.restore_group_levels(&levels);
         requests::init_tables(&mut engine, &self.store.client());
         let near = source.as_deref().or(path.as_deref());
+        #[cfg(feature = "compat")]
         let view = crate::view::View::of(&loaded.faces, &loaded.pages, &engine, near)
             .map(|view| view.with_waves(waves))
             .or_else(|| {
@@ -2443,6 +2490,8 @@ impl Rack {
                 Some(crate::view::View::direct(tree))
             })
             .or_else(|| ample_face.map(crate::view::View::direct));
+        #[cfg(not(feature = "compat"))]
+        let view = crate::view::View::of(&loaded.pages, &engine, near);
         let sounds = crate::sound::Sounds::new(self.rate, engine.group_sounds());
         let mixer = crate::mixer::Mixer::with_edits(engine.plan(), edits);
         let lua_runtimes = std::mem::take(&mut loaded.lua_runtimes);
@@ -2470,6 +2519,7 @@ impl Rack {
             path,
             name: loaded.name,
             diagnostics: loaded.diagnostics,
+            #[cfg(feature = "compat")]
             faces: loaded.faces,
             mix: self.mix_of(part),
             solo: false,
@@ -2518,19 +2568,22 @@ impl Rack {
         let Some(slot) = self.parts.get_mut(part) else {
             return;
         };
-        if let Some(loaded) = info.path.as_deref() {
-            for cached in &mut self.snapshot_bases {
-                if cached.as_deref().is_some_and(|b| b.path() == loaded) {
-                    *cached = None;
+        #[cfg(feature = "compat")]
+        {
+            if let Some(loaded) = info.path.as_deref() {
+                for cached in &mut self.snapshot_bases {
+                    if cached.as_deref().is_some_and(|b| b.path() == loaded) {
+                        *cached = None;
+                    }
                 }
             }
-        }
-        if let Some(cached) = self.snapshot_bases.get_mut(part)
-            && cached
-                .as_deref()
-                .is_some_and(|b| info.source.as_deref() != Some(b.path()))
-        {
-            *cached = None;
+            if let Some(cached) = self.snapshot_bases.get_mut(part)
+                && cached
+                    .as_deref()
+                    .is_some_and(|b| info.source.as_deref() != Some(b.path()))
+            {
+                *cached = None;
+            }
         }
         if let Some(base_slot) = self.base_plans.get_mut(part) {
             let keep = base_slot
@@ -2642,6 +2695,7 @@ impl Rack {
         if let Some(slot) = self.parts.get_mut(part) {
             let generation = slot.as_ref().map(|p| p.script.generation);
             *slot = None;
+            #[cfg(feature = "compat")]
             if let Some(base) = self.snapshot_bases.get_mut(part) {
                 *base = None;
             }
@@ -3001,12 +3055,15 @@ impl Rack {
         let w = view.tree().widgets.get(widget);
         let picker =
             w.is_some_and(|w| matches!(w.kind, kontra_ui_model::Kind::FileSelector { .. }));
+        #[cfg(feature = "compat")]
         let cell = p
             .faces
             .get(usize::from(slot))
             .and_then(Option::as_ref)
             .zip(w)
             .and_then(|(f, w)| f.text_cell(&w.name));
+        #[cfg(not(feature = "compat"))]
+        let cell: Option<u32> = None;
         if cell.is_none() && !picker {
             return;
         }
@@ -3806,8 +3863,13 @@ impl Rack {
             if p.script.generation == frame.generation {
                 let whole = frame.is_whole();
                 let ui_epoch = frame.ui_epoch;
-                let near = p.source.as_deref().or(p.path.as_deref());
-                let resync = view.refresh(&p.faces, near, frame);
+                #[cfg(feature = "compat")]
+                let resync = {
+                    let near = p.source.as_deref().or(p.path.as_deref());
+                    view.refresh(&p.faces, near, frame)
+                };
+                #[cfg(not(feature = "compat"))]
+                let resync = view.refresh(frame);
                 if whole {
                     p.script.ui_epoch_seen = p.script.ui_epoch_seen.max(ui_epoch);
                 }
@@ -4006,6 +4068,7 @@ mod tests {
         super::Rack::new(48_000, store, 64).0
     }
 
+    #[cfg(feature = "compat")]
     #[test]
     fn suspended_audio_coalesces_duplicate_pending_controls_and_bounds_queue() {
         let store = kontra_stream::Store::new(kontra_stream::StoreConfig::DEFAULT).unwrap();
@@ -4140,6 +4203,7 @@ mod tests {
 
     /// `set_multi` could not read the multi but kept its path; the load that
     /// later reads it still installs its scripts.
+    #[cfg(feature = "compat")]
     #[test]
     fn a_multi_read_afresh_installs_its_scripts_at_the_path_already_held() {
         let mut rack = rack();
@@ -4168,6 +4232,7 @@ mod tests {
     }
 
     /// Loading a base `.nki` itself drops every part's decoded copy of it.
+    #[cfg(feature = "compat")]
     #[test]
     fn reloading_a_base_nki_drops_the_snapshot_bases_decoded_from_it() {
         let nki = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -4181,6 +4246,7 @@ mod tests {
         assert!(rack.snapshot_base_for(0, &nki).is_none());
     }
 
+    #[cfg(feature = "compat")]
     #[test]
     fn encode_midi_port_table_handles_port_local_and_flat_64_maps() {
         // Kontakt < 0x77: each of the 4 ports carries local 0..16 indices.
@@ -4209,6 +4275,7 @@ mod tests {
         assert_eq!(encoded_flat[0], 0);
     }
 
+    #[cfg(feature = "compat")]
     #[test]
     fn coalescer_preserves_momentary_taps_causal_barriers_and_midi_note_offs() {
         let store = super::Store::new(super::StoreConfig::DEFAULT).unwrap();
@@ -4429,24 +4496,27 @@ mod tests {
         assert!(rack.parts()[0].is_some(), "user preset installed");
 
         // 3. `set_multi` also dispatches off the rack lock instead of reading synchronously.
-        let missing_multi = dir.join("missing.nkm");
-        rack.set_multi(Some(&missing_multi));
-        assert!(
-            rack.in_flight() > 0,
-            "set_multi must resolve/parse on background loader thread"
-        );
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline && rack.in_flight() > 0 {
-            let _ = rx.recv_timeout(Duration::from_millis(50));
-            let _ = rack.finish_loads();
+        #[cfg(feature = "compat")]
+        {
+            let missing_multi = dir.join("missing.nkm");
+            rack.set_multi(Some(&missing_multi));
+            assert!(
+                rack.in_flight() > 0,
+                "set_multi must resolve/parse on background loader thread"
+            );
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline && rack.in_flight() > 0 {
+                let _ = rx.recv_timeout(Duration::from_millis(50));
+                let _ = rack.finish_loads();
+            }
+            assert_eq!(rack.in_flight(), 0);
+            assert!(
+                rack.take_notices()
+                    .iter()
+                    .any(|n| n.starts_with("multi script:")),
+                "multi_scripts error notice delivered after background job landed"
+            );
         }
-        assert_eq!(rack.in_flight(), 0);
-        assert!(
-            rack.take_notices()
-                .iter()
-                .any(|n| n.starts_with("multi script:")),
-            "multi_scripts error notice delivered after background job landed"
-        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

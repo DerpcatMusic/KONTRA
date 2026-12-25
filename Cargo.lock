@@ -3,6 +3,39 @@
 version = 4
 
 [[package]]
+name = "accesskit"
+version = "0.25.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4e883d1d28c5fd5568c79ed2d2bd48d9f2fd3945c8974ed0f53690ceddb051be"
+dependencies = [
+ "uuid",
+]
+
+[[package]]
+name = "accesskit_consumer"
+version = "0.39.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d3c24cf7f7bebc256ccf27aa3a1e41a3bac8c3ceb8f6a6a61ec987f9f0fca43d"
+dependencies = [
+ "accesskit",
+ "hashbrown",
+]
+
+[[package]]
+name = "accesskit_windows"
+version = "0.35.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2cf48dbd04039df6029473f97881c7302010896ff48fa1d967422f312f44a12c"
+dependencies = [
+ "accesskit",
+ "accesskit_consumer",
+ "hashbrown",
+ "static_assertions",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
+]
+
+[[package]]
 name = "addr2line"
 version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -26,19 +59,6 @@ dependencies = [
  "cfg-if",
  "cipher",
  "cpufeatures 0.2.17",
-]
-
-[[package]]
-name = "ahash"
-version = "0.8.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5a15f179cd60c4584b8a8c596927aadc462e27f2ca70c04e0071964a73ba7a75"
-dependencies = [
- "cfg-if",
- "const-random",
- "once_cell",
- "version_check",
- "zerocopy",
 ]
 
 [[package]]
@@ -92,12 +112,6 @@ name = "arrayvec"
 version = "0.7.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
-
-[[package]]
-name = "as-raw-xcb-connection"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "175571dd1d178ced59193a6fc02dde1b972eb0bc56c892cde9beeceac5bf0f6b"
 
 [[package]]
 name = "ash"
@@ -452,26 +466,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b396d1f76d455557e1218ec8066ae14bba60b4b36ecd55577ba979f5db7ecaa"
 
 [[package]]
-name = "const-random"
-version = "0.1.18"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "87e00182fe74b066627d63b85fd550ac2998d4b0bd86bfed477a0ae4c7c71359"
-dependencies = [
- "const-random-macro",
-]
-
-[[package]]
-name = "const-random-macro"
-version = "0.1.16"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f9d839f2a20b0aee515dc581a6172f2321f96cab76c1a38a4c584a194955390e"
-dependencies = [
- "getrandom 0.2.17",
- "once_cell",
- "tiny-keccak",
-]
-
-[[package]]
 name = "constant_time_eq"
 version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -608,12 +602,6 @@ name = "crossbeam-utils"
 version = "0.8.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
-
-[[package]]
-name = "crunchy"
-version = "0.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
 
 [[package]]
 name = "crypto-common"
@@ -762,12 +750,6 @@ name = "downcast-rs"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "75b325c5dbd37f80359721ad39aca5a29fb04c89279657cffdda8736d0c0b9d2"
-
-[[package]]
-name = "dpi"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d8b14ccef22fc6f5a8f4d7d768562a182c04ce9a3b3157b91390b52ddfdf1a76"
 
 [[package]]
 name = "ed25519"
@@ -956,6 +938,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "98de4bbd547a563b716d8dfa9aad1cb19bfab00f4fa09a6a4ed21dbcf44ce9c4"
 
 [[package]]
+name = "foldhash"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
+
+[[package]]
 name = "font-types"
 version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1074,15 +1062,12 @@ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 
 [[package]]
 name = "hashbrown"
-version = "0.14.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e5274423e17b7c9fc20b6e7e208532f9b19825d82dfd615708b70edd83df41f1"
-
-[[package]]
-name = "hashbrown"
 version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
+dependencies = [
+ "foldhash",
+]
 
 [[package]]
 name = "hermit-abi"
@@ -1279,7 +1264,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855"
 dependencies = [
  "equivalent",
- "hashbrown 0.17.1",
+ "hashbrown",
 ]
 
 [[package]]
@@ -1394,11 +1379,13 @@ dependencies = [
 name = "kontra-design"
 version = "0.0.0"
 dependencies = [
+ "moose-dsp",
  "morf",
  "morf-kit",
  "morf-kit-controls",
  "morf-kit-data",
  "morf-kit-entry",
+ "morf-kit-overlay",
 ]
 
 [[package]]
@@ -1420,6 +1407,7 @@ version = "0.0.0"
 dependencies = [
  "kontra-law",
  "moose-dsp",
+ "moose-simd",
 ]
 
 [[package]]
@@ -1437,6 +1425,7 @@ version = "0.0.0"
 dependencies = [
  "kontra-dsp-core",
  "kontra-law",
+ "moose-dsp",
 ]
 
 [[package]]
@@ -1518,7 +1507,9 @@ name = "kontra-face"
 version = "0.0.0"
 dependencies = [
  "kontra-engine",
+ "kontra-format-decentsampler",
  "kontra-format-kontakt",
+ "kontra-format-sfz",
  "kontra-format-toontrack",
  "kontra-format-uvi",
  "kontra-ksp",
@@ -1528,8 +1519,10 @@ dependencies = [
  "kontra-ui-model",
  "kontra-ui-pictures",
  "kontra-ui-view",
+ "moose-dsp",
  "png",
  "serde_json",
+ "skrifa",
 ]
 
 [[package]]
@@ -1593,6 +1586,7 @@ dependencies = [
  "kontra-law",
  "kontra-params",
  "kontra-stream",
+ "ncw",
  "ni-file",
  "roxmltree",
  "thiserror 2.0.21",
@@ -1655,6 +1649,7 @@ dependencies = [
  "kontra-ir",
  "kontra-law",
  "kontra-stream",
+ "moose-core",
  "roxmltree",
  "thiserror 2.0.21",
  "uvi-file",
@@ -1687,6 +1682,7 @@ dependencies = [
  "kontra-protocol",
  "kontra-stream",
  "kontra-ui-model",
+ "moose-core",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -1766,6 +1762,7 @@ version = "0.0.0"
 dependencies = [
  "dirs",
  "kontra-format",
+ "moose-core",
  "serde",
  "serde_json",
 ]
@@ -1805,6 +1802,7 @@ dependencies = [
  "kontra-stream",
  "kontra-vm",
  "kontra-voice",
+ "moose-dsp",
 ]
 
 [[package]]
@@ -1820,6 +1818,7 @@ dependencies = [
  "kontra-host",
  "kontra-ksp",
  "kontra-library",
+ "kontra-lua",
  "kontra-protocol",
  "kontra-stream",
  "kontra-ui",
@@ -1833,6 +1832,8 @@ dependencies = [
  "moose-test",
  "moose-vst3",
  "morf",
+ "morf-kit",
+ "morf-kit-shell",
  "morf-native-dialog",
  "objc2",
  "png",
@@ -1849,7 +1850,7 @@ dependencies = [
  "kontra-ir",
  "kontra-stream",
  "kontra-voice",
- "realfft",
+ "moose-dsp",
 ]
 
 [[package]]
@@ -1889,7 +1890,6 @@ dependencies = [
  "bytemuck",
  "crossbeam-queue",
  "kontra-ir",
- "ncw",
  "rustix",
  "symphonia",
 ]
@@ -1922,6 +1922,11 @@ dependencies = [
  "kontra-ui-view",
  "morf",
  "morf-kit",
+ "morf-kit-controls",
+ "morf-kit-curve",
+ "morf-kit-data",
+ "morf-kit-entry",
+ "morf-kit-mod",
  "morf-kit-overlay",
  "morf-kit-shell",
  "png",
@@ -1932,6 +1937,9 @@ name = "kontra-ui-model"
 version = "0.0.0"
 dependencies = [
  "kontra-ir",
+ "moose-dsp",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1942,6 +1950,7 @@ dependencies = [
  "image-webp",
  "kontra-library",
  "kontra-ui-model",
+ "moose-core",
  "morf",
  "png",
  "resvg",
@@ -1960,6 +1969,8 @@ dependencies = [
  "kontra-ui-model",
  "kontra-ui-pictures",
  "morf",
+ "morf-kit",
+ "morf-kit-controls",
  "png",
 ]
 
@@ -1971,8 +1982,10 @@ version = "0.0.0"
 name = "kontra-voice"
 version = "0.0.0"
 dependencies = [
+ "crossbeam-queue",
  "kontra-dsp-core",
  "kontra-stream",
+ "moose-dsp",
  "moose-grain",
  "smallvec",
 ]
@@ -2084,7 +2097,7 @@ dependencies = [
 [[package]]
 name = "matari-audio-drag-and-drop"
 version = "0.1.6"
-source = "git+https://github.com/Matari-Audio/matari-audio-drag-and-drop#623edb14ac8c9925a33e055879e7c13d3a8be06b"
+source = "git+https://github.com/Matari-Audio/matari-audio-drag-and-drop#bf1f15c31d89fc73199cea1d44ca1b64bc13e20f"
 dependencies = [
  "libc",
  "objc2",
@@ -2203,7 +2216,7 @@ dependencies = [
 [[package]]
 name = "moose"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#4ce00306466479f9ffb4c0b5b5ab7ac55e8baf14"
+source = "git+https://github.com/Matari-Audio/moose#8301a1cde27d506f1aef2fd16265be0bd08f8153"
 dependencies = [
  "moose-aax",
  "moose-au",
@@ -2220,7 +2233,7 @@ dependencies = [
 [[package]]
 name = "moose-aax"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#4ce00306466479f9ffb4c0b5b5ab7ac55e8baf14"
+source = "git+https://github.com/Matari-Audio/moose#8301a1cde27d506f1aef2fd16265be0bd08f8153"
 dependencies = [
  "moose-core",
  "moose-params",
@@ -2229,7 +2242,7 @@ dependencies = [
 [[package]]
 name = "moose-au"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#4ce00306466479f9ffb4c0b5b5ab7ac55e8baf14"
+source = "git+https://github.com/Matari-Audio/moose#8301a1cde27d506f1aef2fd16265be0bd08f8153"
 dependencies = [
  "cc",
  "crossbeam-queue",
@@ -2239,44 +2252,9 @@ dependencies = [
 ]
 
 [[package]]
-name = "moose-baseview"
-version = "0.4.1-moose.1"
-source = "git+https://github.com/Matari-Audio/moose#4ce00306466479f9ffb4c0b5b5ab7ac55e8baf14"
-dependencies = [
- "block2",
- "bytemuck",
- "calloop",
- "calloop-wayland-source",
- "dispatch2",
- "dpi",
- "keyboard-types",
- "libc",
- "matari-audio-drag-and-drop",
- "objc2",
- "objc2-app-kit",
- "objc2-core-foundation",
- "objc2-foundation",
- "objc2-quartz-core",
- "percent-encoding",
- "raw-window-handle",
- "smithay-client-toolkit",
- "wayland-backend",
- "wayland-client",
- "wayland-protocols",
- "wayland-scanner",
- "windows 0.62.2",
- "windows-core 0.62.2",
- "windows-sys 0.61.2",
- "x11-dl",
- "x11rb",
- "xkbcommon-dl",
- "zed-xim",
-]
-
-[[package]]
 name = "moose-build"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#4ce00306466479f9ffb4c0b5b5ab7ac55e8baf14"
+source = "git+https://github.com/Matari-Audio/moose#8301a1cde27d506f1aef2fd16265be0bd08f8153"
 dependencies = [
  "base64",
  "moose-utils",
@@ -2287,7 +2265,7 @@ dependencies = [
 [[package]]
 name = "moose-clap"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#4ce00306466479f9ffb4c0b5b5ab7ac55e8baf14"
+source = "git+https://github.com/Matari-Audio/moose#8301a1cde27d506f1aef2fd16265be0bd08f8153"
 dependencies = [
  "clap-sys",
  "crossbeam-queue",
@@ -2300,7 +2278,7 @@ dependencies = [
 [[package]]
 name = "moose-core"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#4ce00306466479f9ffb4c0b5b5ab7ac55e8baf14"
+source = "git+https://github.com/Matari-Audio/moose#8301a1cde27d506f1aef2fd16265be0bd08f8153"
 dependencies = [
  "backtrace",
  "bitflags 2.13.2",
@@ -2317,7 +2295,7 @@ dependencies = [
 [[package]]
 name = "moose-derive"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#4ce00306466479f9ffb4c0b5b5ab7ac55e8baf14"
+source = "git+https://github.com/Matari-Audio/moose#8301a1cde27d506f1aef2fd16265be0bd08f8153"
 dependencies = [
  "moose-build",
  "moose-params",
@@ -2330,7 +2308,7 @@ dependencies = [
 [[package]]
 name = "moose-driver"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#4ce00306466479f9ffb4c0b5b5ab7ac55e8baf14"
+source = "git+https://github.com/Matari-Audio/moose#8301a1cde27d506f1aef2fd16265be0bd08f8153"
 dependencies = [
  "moose-core",
  "moose-params",
@@ -2339,23 +2317,24 @@ dependencies = [
 [[package]]
 name = "moose-dsp"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#4ce00306466479f9ffb4c0b5b5ab7ac55e8baf14"
+source = "git+https://github.com/Matari-Audio/moose#8301a1cde27d506f1aef2fd16265be0bd08f8153"
 dependencies = [
  "bytemuck",
  "moose-simd",
  "num-complex",
+ "realfft",
  "rustfft",
 ]
 
 [[package]]
 name = "moose-grain"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#4ce00306466479f9ffb4c0b5b5ab7ac55e8baf14"
+source = "git+https://github.com/Matari-Audio/moose#8301a1cde27d506f1aef2fd16265be0bd08f8153"
 
 [[package]]
 name = "moose-install"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#4ce00306466479f9ffb4c0b5b5ab7ac55e8baf14"
+source = "git+https://github.com/Matari-Audio/moose#8301a1cde27d506f1aef2fd16265be0bd08f8153"
 dependencies = [
  "ed25519-dalek",
  "moose-core",
@@ -2367,7 +2346,7 @@ dependencies = [
 [[package]]
 name = "moose-loader"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#4ce00306466479f9ffb4c0b5b5ab7ac55e8baf14"
+source = "git+https://github.com/Matari-Audio/moose#8301a1cde27d506f1aef2fd16265be0bd08f8153"
 dependencies = [
  "moose-core",
  "moose-params",
@@ -2377,7 +2356,7 @@ dependencies = [
 [[package]]
 name = "moose-morf"
 version = "2.0.0"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#07d17b00b8b74ee0ebf879d670922c35f527bd5e"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#fe3d05ee89cd4be0001c7855148f48f0e39e9906"
 dependencies = [
  "moose-core",
  "moose-install",
@@ -2390,7 +2369,7 @@ dependencies = [
 [[package]]
 name = "moose-params"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#4ce00306466479f9ffb4c0b5b5ab7ac55e8baf14"
+source = "git+https://github.com/Matari-Audio/moose#8301a1cde27d506f1aef2fd16265be0bd08f8153"
 dependencies = [
  "bitflags 2.13.2",
 ]
@@ -2398,7 +2377,7 @@ dependencies = [
 [[package]]
 name = "moose-plugin"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#4ce00306466479f9ffb4c0b5b5ab7ac55e8baf14"
+source = "git+https://github.com/Matari-Audio/moose#8301a1cde27d506f1aef2fd16265be0bd08f8153"
 dependencies = [
  "moose-core",
  "moose-params",
@@ -2407,38 +2386,35 @@ dependencies = [
 [[package]]
 name = "moose-shim-types"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#4ce00306466479f9ffb4c0b5b5ab7ac55e8baf14"
+source = "git+https://github.com/Matari-Audio/moose#8301a1cde27d506f1aef2fd16265be0bd08f8153"
 
 [[package]]
 name = "moose-simd"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#4ce00306466479f9ffb4c0b5b5ab7ac55e8baf14"
+source = "git+https://github.com/Matari-Audio/moose#8301a1cde27d506f1aef2fd16265be0bd08f8153"
 
 [[package]]
 name = "moose-standalone"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#4ce00306466479f9ffb4c0b5b5ab7ac55e8baf14"
+source = "git+https://github.com/Matari-Audio/moose#8301a1cde27d506f1aef2fd16265be0bd08f8153"
 dependencies = [
  "cpal",
  "crossbeam-queue",
  "keyboard-types",
  "midir",
- "moose-baseview",
  "moose-core",
  "moose-params",
  "moose-utils",
  "objc2",
  "pico-args",
- "raw-window-handle",
  "rfd 0.15.4",
  "windows-sys 0.61.2",
- "x11-dl",
 ]
 
 [[package]]
 name = "moose-test"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#4ce00306466479f9ffb4c0b5b5ab7ac55e8baf14"
+source = "git+https://github.com/Matari-Audio/moose#8301a1cde27d506f1aef2fd16265be0bd08f8153"
 dependencies = [
  "moose-build",
  "moose-core",
@@ -2451,14 +2427,13 @@ dependencies = [
 [[package]]
 name = "moose-utils"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#4ce00306466479f9ffb4c0b5b5ab7ac55e8baf14"
+source = "git+https://github.com/Matari-Audio/moose#8301a1cde27d506f1aef2fd16265be0bd08f8153"
 
 [[package]]
 name = "moose-vst3"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#4ce00306466479f9ffb4c0b5b5ab7ac55e8baf14"
+source = "git+https://github.com/Matari-Audio/moose#8301a1cde27d506f1aef2fd16265be0bd08f8153"
 dependencies = [
- "crossbeam-queue",
  "libc",
  "moose-core",
  "moose-params",
@@ -2468,7 +2443,7 @@ dependencies = [
 [[package]]
 name = "morf"
 version = "2.0.0"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#07d17b00b8b74ee0ebf879d670922c35f527bd5e"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#fe3d05ee89cd4be0001c7855148f48f0e39e9906"
 dependencies = [
  "morf-core",
  "morf-font",
@@ -2481,26 +2456,26 @@ dependencies = [
  "morf-text",
  "morf-theme",
  "morf-weld",
- "morf-widgets",
 ]
 
 [[package]]
 name = "morf-core"
 version = "2.0.0"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#07d17b00b8b74ee0ebf879d670922c35f527bd5e"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#fe3d05ee89cd4be0001c7855148f48f0e39e9906"
 
 [[package]]
 name = "morf-font"
 version = "2.0.0"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#07d17b00b8b74ee0ebf879d670922c35f527bd5e"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#fe3d05ee89cd4be0001c7855148f48f0e39e9906"
 dependencies = [
+ "morf-text",
  "skrifa",
 ]
 
 [[package]]
 name = "morf-geometry"
 version = "2.0.0"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#07d17b00b8b74ee0ebf879d670922c35f527bd5e"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#fe3d05ee89cd4be0001c7855148f48f0e39e9906"
 dependencies = [
  "png",
 ]
@@ -2508,7 +2483,7 @@ dependencies = [
 [[package]]
 name = "morf-gpu"
 version = "2.0.0"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#07d17b00b8b74ee0ebf879d670922c35f527bd5e"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#fe3d05ee89cd4be0001c7855148f48f0e39e9906"
 dependencies = [
  "morf-core",
  "morf-geometry",
@@ -2518,7 +2493,7 @@ dependencies = [
 [[package]]
 name = "morf-hal-core"
 version = "2.0.0"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#07d17b00b8b74ee0ebf879d670922c35f527bd5e"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#fe3d05ee89cd4be0001c7855148f48f0e39e9906"
 dependencies = [
  "morf-core",
  "morf-gpu",
@@ -2527,7 +2502,7 @@ dependencies = [
 [[package]]
 name = "morf-hal-d3d11"
 version = "2.0.0"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#07d17b00b8b74ee0ebf879d670922c35f527bd5e"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#fe3d05ee89cd4be0001c7855148f48f0e39e9906"
 dependencies = [
  "morf-core",
  "morf-gpu",
@@ -2539,7 +2514,7 @@ dependencies = [
 [[package]]
 name = "morf-hal-metal"
 version = "2.0.0"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#07d17b00b8b74ee0ebf879d670922c35f527bd5e"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#fe3d05ee89cd4be0001c7855148f48f0e39e9906"
 dependencies = [
  "morf-core",
  "morf-gpu",
@@ -2554,7 +2529,7 @@ dependencies = [
 [[package]]
 name = "morf-hal-native"
 version = "2.0.0"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#07d17b00b8b74ee0ebf879d670922c35f527bd5e"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#fe3d05ee89cd4be0001c7855148f48f0e39e9906"
 dependencies = [
  "ash",
  "morf-core",
@@ -2567,12 +2542,12 @@ dependencies = [
 [[package]]
 name = "morf-interact"
 version = "2.0.0"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#07d17b00b8b74ee0ebf879d670922c35f527bd5e"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#fe3d05ee89cd4be0001c7855148f48f0e39e9906"
 
 [[package]]
 name = "morf-kit"
 version = "2.0.0"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#07d17b00b8b74ee0ebf879d670922c35f527bd5e"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#fe3d05ee89cd4be0001c7855148f48f0e39e9906"
 dependencies = [
  "morf",
 ]
@@ -2580,7 +2555,7 @@ dependencies = [
 [[package]]
 name = "morf-kit-controls"
 version = "2.0.0"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#07d17b00b8b74ee0ebf879d670922c35f527bd5e"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#fe3d05ee89cd4be0001c7855148f48f0e39e9906"
 dependencies = [
  "morf",
  "morf-kit",
@@ -2588,9 +2563,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "morf-kit-curve"
+version = "2.0.0"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#fe3d05ee89cd4be0001c7855148f48f0e39e9906"
+dependencies = [
+ "morf",
+ "morf-kit",
+]
+
+[[package]]
 name = "morf-kit-data"
 version = "2.0.0"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#07d17b00b8b74ee0ebf879d670922c35f527bd5e"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#fe3d05ee89cd4be0001c7855148f48f0e39e9906"
 dependencies = [
  "morf",
  "morf-kit",
@@ -2599,7 +2583,7 @@ dependencies = [
 [[package]]
 name = "morf-kit-entry"
 version = "2.0.0"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#07d17b00b8b74ee0ebf879d670922c35f527bd5e"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#fe3d05ee89cd4be0001c7855148f48f0e39e9906"
 dependencies = [
  "morf",
  "morf-kit",
@@ -2607,9 +2591,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "morf-kit-mod"
+version = "2.0.0"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#fe3d05ee89cd4be0001c7855148f48f0e39e9906"
+dependencies = [
+ "morf",
+ "morf-kit",
+]
+
+[[package]]
 name = "morf-kit-overlay"
 version = "2.0.0"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#07d17b00b8b74ee0ebf879d670922c35f527bd5e"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#fe3d05ee89cd4be0001c7855148f48f0e39e9906"
 dependencies = [
  "morf",
  "morf-kit",
@@ -2618,8 +2611,10 @@ dependencies = [
 [[package]]
 name = "morf-kit-shell"
 version = "2.0.0"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#07d17b00b8b74ee0ebf879d670922c35f527bd5e"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#fe3d05ee89cd4be0001c7855148f48f0e39e9906"
 dependencies = [
+ "moose-core",
+ "moose-morf",
  "morf",
  "morf-kit",
  "morf-kit-controls",
@@ -2630,16 +2625,15 @@ dependencies = [
 [[package]]
 name = "morf-layout"
 version = "2.0.0"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#07d17b00b8b74ee0ebf879d670922c35f527bd5e"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#fe3d05ee89cd4be0001c7855148f48f0e39e9906"
 dependencies = [
  "morf-core",
- "morf-text",
 ]
 
 [[package]]
 name = "morf-native-dialog"
 version = "2.0.0"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#07d17b00b8b74ee0ebf879d670922c35f527bd5e"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#fe3d05ee89cd4be0001c7855148f48f0e39e9906"
 dependencies = [
  "async-channel",
  "futures-lite",
@@ -2652,9 +2646,12 @@ dependencies = [
 [[package]]
 name = "morf-os"
 version = "2.0.0"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#07d17b00b8b74ee0ebf879d670922c35f527bd5e"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#fe3d05ee89cd4be0001c7855148f48f0e39e9906"
 dependencies = [
+ "accesskit",
+ "accesskit_windows",
  "matari-audio-drag-and-drop",
+ "morf-core",
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",
@@ -2672,25 +2669,20 @@ dependencies = [
 [[package]]
 name = "morf-text"
 version = "2.0.0"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#07d17b00b8b74ee0ebf879d670922c35f527bd5e"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#fe3d05ee89cd4be0001c7855148f48f0e39e9906"
 
 [[package]]
 name = "morf-theme"
 version = "2.0.0"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#07d17b00b8b74ee0ebf879d670922c35f527bd5e"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#fe3d05ee89cd4be0001c7855148f48f0e39e9906"
 
 [[package]]
 name = "morf-weld"
 version = "2.0.0"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#07d17b00b8b74ee0ebf879d670922c35f527bd5e"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#fe3d05ee89cd4be0001c7855148f48f0e39e9906"
 dependencies = [
  "morf-geometry",
 ]
-
-[[package]]
-name = "morf-widgets"
-version = "2.0.0"
-source = "git+https://github.com/Matari-Audio/MORF?branch=v2#07d17b00b8b74ee0ebf879d670922c35f527bd5e"
 
 [[package]]
 name = "multiversion_no_op"
@@ -3349,12 +3341,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "scoped-tls"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e1cf6437eb19a8f4a6cc0f7dca544973b0b78843adbfeb3683d1a94a0024a294"
-
-[[package]]
 name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3542,13 +3528,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "74dc9ee14b0fdcb535f9556141bacac070c994a977d2240ee455d7438a617f00"
 dependencies = [
  "bitflags 2.13.2",
- "bytemuck",
  "calloop",
  "calloop-wayland-source",
  "cursor-icon",
  "log",
  "memmap2",
- "pkg-config",
  "rustix",
  "thiserror 2.0.21",
  "wayland-client",
@@ -3559,7 +3543,6 @@ dependencies = [
  "wayland-protocols-misc",
  "wayland-protocols-wlr",
  "wayland-scanner",
- "xkbcommon",
  "xkeysym",
 ]
 
@@ -3578,6 +3561,12 @@ name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
+
+[[package]]
+name = "static_assertions"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "strength_reduce"
@@ -3618,6 +3607,7 @@ checksum = "5773a4c030a19d9bfaa090f49746ff35c75dfddfa700df7a5939d5e076a57039"
 dependencies = [
  "lazy_static",
  "symphonia-bundle-flac",
+ "symphonia-bundle-mp3",
  "symphonia-codec-vorbis",
  "symphonia-core",
  "symphonia-format-ogg",
@@ -3632,6 +3622,18 @@ dependencies = [
  "symphonia-core",
  "symphonia-metadata",
  "symphonia-utils-xiph",
+]
+
+[[package]]
+name = "symphonia-bundle-mp3"
+version = "0.5.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4872dd6bb56bf5eac799e3e957aa1981086c3e613b27e0ac23b176054f7c57ed"
+dependencies = [
+ "lazy_static",
+ "log",
+ "symphonia-core",
+ "symphonia-metadata",
 ]
 
 [[package]]
@@ -3827,15 +3829,6 @@ name = "time-core"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e1c906769ad99c88eaa54e728060edef082f8e358ff32030cb7c7d315e81109"
-
-[[package]]
-name = "tiny-keccak"
-version = "2.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2c9d3793400a45f954c52e73d068316d76b6f4e36977e3fcebb13a2721e80237"
-dependencies = [
- "crunchy",
-]
 
 [[package]]
 name = "tiny-skia"
@@ -4219,7 +4212,6 @@ dependencies = [
  "cc",
  "downcast-rs",
  "rustix",
- "scoped-tls",
  "smallvec",
  "wayland-sys",
 ]
@@ -4326,8 +4318,7 @@ version = "0.31.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d8eab23fefc9e41f8e841df4a9c707e8a8c4ed26e944ef69297184de2785e3be"
 dependencies = [
- "dlib",
- "log",
+ "once_cell",
  "pkg-config",
 ]
 
@@ -4749,30 +4740,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1e9df38ee2d2c3c5948ea468a8406ff0db0b29ae1ffde1bcf20ef305bcc95c51"
 
 [[package]]
-name = "x11-dl"
-version = "2.21.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "38735924fedd5314a6e548792904ed8c6de6636285cb9fec04d5b1db85c1516f"
-dependencies = [
- "libc",
- "once_cell",
- "pkg-config",
-]
-
-[[package]]
 name = "x11rb"
 version = "0.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9993aa5be5a26815fe2c3eacfc1fde061fc1a1f094bf1ad2a18bf9c495dd7414"
 dependencies = [
- "as-raw-xcb-connection",
  "gethostname",
- "libc",
- "libloading",
- "once_cell",
  "rustix",
  "x11rb-protocol",
- "xcursor",
 ]
 
 [[package]]
@@ -4786,33 +4761,6 @@ name = "xcursor"
 version = "0.3.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "163b33ed8786455e2fa5d72f554057ce3f3182425434f756cd39c99839d88e23"
-
-[[package]]
-name = "xim-ctext"
-version = "0.3.0"
-source = "git+https://github.com/Matari-Audio/moose#4ce00306466479f9ffb4c0b5b5ab7ac55e8baf14"
-dependencies = [
- "encoding_rs",
-]
-
-[[package]]
-name = "xim-parser"
-version = "0.2.1"
-source = "git+https://github.com/Matari-Audio/moose#4ce00306466479f9ffb4c0b5b5ab7ac55e8baf14"
-dependencies = [
- "bitflags 2.13.2",
-]
-
-[[package]]
-name = "xkbcommon"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8d66ca9352cbd4eecbbc40871d8a11b4ac8107cfc528a6e14d7c19c69d0e1ac9"
-dependencies = [
- "libc",
- "memmap2",
- "xkeysym",
-]
 
 [[package]]
 name = "xkbcommon-dl"
@@ -4832,9 +4780,6 @@ name = "xkeysym"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b9cc00251562a284751c9973bace760d86c0276c471b4be569fe6b068ee97a56"
-dependencies = [
- "bytemuck",
-]
 
 [[package]]
 name = "xtask"
@@ -4932,39 +4877,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d1afec51604565183aeb5c54c20aeab286120d4e4460f7f76e3e8bb8c0d99473"
 dependencies = [
  "serde",
-]
-
-[[package]]
-name = "zed-xim"
-version = "0.4.0-zed"
-source = "git+https://github.com/Matari-Audio/moose#4ce00306466479f9ffb4c0b5b5ab7ac55e8baf14"
-dependencies = [
- "ahash",
- "hashbrown 0.14.5",
- "log",
- "x11rb",
- "xim-ctext",
- "xim-parser",
-]
-
-[[package]]
-name = "zerocopy"
-version = "0.8.59"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6df92bf3d9227be3d53173901ddbffac2babc27ae50f397776ffd6dc33f800cb"
-dependencies = [
- "zerocopy-derive",
-]
-
-[[package]]
-name = "zerocopy-derive"
-version = "0.8.59"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac4f328cf2f05d084e496c3e9c3f33ed0a183656a16e1fcec4d464d8373aec82"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
 ]
 
 [[package]]

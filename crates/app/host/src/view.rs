@@ -9,13 +9,15 @@ use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::Arc;
 
-use kontra_engine::{
-    ControlLook, Engine, FIRST_FONT, Key, MenuItem, Page, PageGeom, Text, WidgetGeom, WidgetLook,
-};
+#[cfg(feature = "compat")]
+use kontra_engine::{ControlLook, FIRST_FONT};
+use kontra_engine::{Engine, Key, MenuItem, Page, PageGeom, Text, WidgetGeom, WidgetLook};
 use kontra_ui_model as model;
 
+use crate::ui::Library;
 use crate::ui::lua::Page as _;
-use crate::ui::{Changes, Face, Library, Live, Looks, Waves};
+#[cfg(feature = "compat")]
+use crate::ui::{Changes, Face, Live, Looks, Waves};
 
 const MAX_PATCHES: usize = 64;
 const ROOM: usize = 2;
@@ -176,18 +178,22 @@ pub struct View {
     pub applied_seq: u64,
     patches: VecDeque<Arc<TreePatch>>,
     pub(crate) frame: Option<Box<LookFrame>>,
+    #[cfg(feature = "compat")]
     library: Option<Library>,
+    #[cfg(feature = "compat")]
     pub(crate) waves: Waves,
     last_notes_mask: u128,
     last_cc4: Option<u8>,
 }
 
 enum Shown {
+    #[cfg(feature = "compat")]
     Ksp(Box<Live>),
     Lua(Box<model::Interface>),
     Direct(Box<model::Interface>),
 }
 
+#[cfg(feature = "compat")]
 fn nui_modifiers(keys: model::UiModifiers) -> kontra_lua::nui::Modifiers {
     kontra_lua::nui::Modifiers {
         shift: keys.shift,
@@ -204,6 +210,7 @@ fn lua_own_page(engine: &Engine, at: u8) -> Option<Box<kontra_lua::Ui>> {
         .and_then(|p| p.downcast::<kontra_lua::Ui>().ok())
 }
 
+#[cfg(feature = "compat")]
 fn performs(
     faces: &[Option<Face>],
     pages: &[Option<kontra_lua::Ui>],
@@ -222,6 +229,18 @@ fn performs(
         .is_some_and(|page| page.performance)
 }
 
+#[cfg(not(feature = "compat"))]
+fn performs(pages: &[Option<kontra_lua::Ui>], engine: &Engine, slot: usize) -> bool {
+    let Ok(at) = u8::try_from(slot) else {
+        return false;
+    };
+    let now = lua_own_page(engine, at);
+    now.as_deref()
+        .or_else(|| pages.get(slot)?.as_ref())
+        .is_some_and(|page| page.performance)
+}
+
+#[cfg(feature = "compat")]
 fn rank(
     faces: &[Option<Face>],
     pages: &[Option<kontra_lua::Ui>],
@@ -234,6 +253,11 @@ fn rank(
         (true, true) => 1,
         (false, _) => 2,
     }
+}
+
+#[cfg(not(feature = "compat"))]
+fn rank(pages: &[Option<kontra_lua::Ui>], engine: &Engine, slot: usize) -> u8 {
+    if performs(pages, engine, slot) { 0 } else { 2 }
 }
 
 fn candidates(count: usize, rank: impl Fn(usize) -> u8) -> Vec<usize> {
@@ -255,6 +279,7 @@ fn open_library(path: &Path) -> Library {
 
 impl View {
     /// The script's page the editor shows, read from `engine` as its init left it.
+    #[cfg(feature = "compat")]
     #[must_use]
     pub fn of(
         faces: &[Option<Face>],
@@ -270,6 +295,25 @@ impl View {
             .find_map(|slot| Self::at_slot(slot, faces, pages, engine, &meta))
         {
             view.library = library.map(RefCell::into_inner);
+            return Some(view);
+        }
+        Self::direct_for_format(path?, &meta)
+    }
+
+    /// The script's page the editor shows, read from `engine` as its init left it.
+    #[cfg(not(feature = "compat"))]
+    #[must_use]
+    pub fn of(
+        pages: &[Option<kontra_lua::Ui>],
+        engine: &Engine,
+        path: Option<&Path>,
+    ) -> Option<Self> {
+        let library = path.map(|p| RefCell::new(open_library(p)));
+        let meta = |p: &str| library.as_ref()?.borrow_mut().meta(p);
+        if let Some(view) = candidates(pages.len(), |slot| rank(pages, engine, slot))
+            .into_iter()
+            .find_map(|slot| Self::at_slot(slot, pages, engine, &meta))
+        {
             return Some(view);
         }
         Self::direct_for_format(path?, &meta)
@@ -310,15 +354,7 @@ impl View {
         title: &str,
         controls: &[kontra_format_sfz::ControlSpec],
     ) -> model::Interface {
-        let face_controls: Vec<kontra_face::sfz::SfzControl> = controls
-            .iter()
-            .map(|c| kontra_face::sfz::SfzControl {
-                cc: c.cc,
-                label: c.label.clone(),
-                initial: c.initial,
-            })
-            .collect();
-        kontra_face::sfz::build(title, &face_controls)
+        kontra_face::sfz::from_controls(title, controls)
     }
 
     /// Converts a parsed DecentSampler `<ui>` specification into a [`model::Interface`].
@@ -327,117 +363,10 @@ impl View {
         spec: &kontra_format_decentsampler::ui::UiSpec,
         meta: &dyn Fn(&str) -> Option<model::ImageMeta>,
     ) -> model::Interface {
-        use kontra_face::decentsampler as ds_face;
-        use kontra_format_decentsampler::ui as ds_ui;
-
-        let map_binding = |bindings: &[ds_ui::UiBinding]| -> Option<model::ParamBinding> {
-            let resolved = bindings.iter().find_map(|b| b.resolved)?;
-            let map = match resolved.map {
-                ds_ui::BindingMap::Direct => model::ParamMap::Direct,
-                ds_ui::BindingMap::Linear { min, max } => model::ParamMap::Linear { min, max },
-                ds_ui::BindingMap::Exponential { min, max } => {
-                    model::ParamMap::Exponential { min, max }
-                }
-            };
-            Some(model::ParamBinding::with_map(
-                resolved.scope,
-                resolved.addr,
-                map,
-            ))
-        };
-
-        let face_spec = ds_face::FaceSpec {
-            width: spec.width,
-            height: spec.height,
-            bg_image: spec.bg_image.clone(),
-            bg_color: spec.bg_color.clone(),
-            tabs: spec
-                .tabs
-                .iter()
-                .map(|tab| ds_face::FaceTab {
-                    name: tab.name.clone(),
-                    bg_image: tab.bg_image.clone(),
-                    bg_color: tab.bg_color.clone(),
-                    controls: tab
-                        .controls
-                        .iter()
-                        .map(|c| {
-                            let (kind, fallback_binding) = match &c.kind {
-                                ds_ui::ControlKind::LabeledKnob => {
-                                    (ds_face::FaceKind::LabeledKnob, None)
-                                }
-                                ds_ui::ControlKind::Knob => (ds_face::FaceKind::Knob, None),
-                                ds_ui::ControlKind::Slider { vertical } => (
-                                    ds_face::FaceKind::Slider {
-                                        vertical: *vertical,
-                                    },
-                                    None,
-                                ),
-                                ds_ui::ControlKind::Button { states } => {
-                                    let fb = states.iter().find_map(|s| map_binding(&s.bindings));
-                                    let f_states = states
-                                        .iter()
-                                        .map(|s| ds_face::FaceButtonState {
-                                            name: s.name.clone(),
-                                            main_image: s.main_image.clone(),
-                                            hover_image: s.hover_image.clone(),
-                                            click_image: s.click_image.clone(),
-                                        })
-                                        .collect();
-                                    (ds_face::FaceKind::Button { states: f_states }, fb)
-                                }
-                                ds_ui::ControlKind::Menu { options } => {
-                                    let fb = options.iter().find_map(|o| map_binding(&o.bindings));
-                                    let names = options.iter().map(|o| o.name.clone()).collect();
-                                    (ds_face::FaceKind::Menu { options: names }, fb)
-                                }
-                                ds_ui::ControlKind::Label => (ds_face::FaceKind::Label, None),
-                                ds_ui::ControlKind::Image => (ds_face::FaceKind::Image, None),
-                            };
-                            let unit = match c.value_type {
-                                ds_ui::ValueType::Percent => "Percent".to_owned(),
-                                ds_ui::ValueType::Note => "MidiKey".to_owned(),
-                                _ => String::new(),
-                            };
-                            ds_face::FaceControl {
-                                id: c.id.clone(),
-                                label: c.label.clone(),
-                                kind,
-                                rect: c.rect,
-                                min: c.min,
-                                max: c.max,
-                                value: c.value,
-                                integer: c.value_type == ds_ui::ValueType::Integer,
-                                unit,
-                                text_color: c.text_color.clone(),
-                                text_size: c.text_size,
-                                h_align: c.h_align.clone(),
-                                track_fg: c.track_fg.clone(),
-                                track_bg: c.track_bg.clone(),
-                                image: c.image.clone(),
-                                hover_image: c.hover_image.clone(),
-                                click_image: c.click_image.clone(),
-                                skin_frames: c.skin_frames,
-                                skin_horizontal: c.skin_horizontal,
-                                binding: map_binding(&c.bindings).or(fallback_binding),
-                            }
-                        })
-                        .collect(),
-                })
-                .collect(),
-            keyboard: spec
-                .keyboard
-                .iter()
-                .map(|k| ds_face::FaceKeyColor {
-                    lo_note: k.lo_note,
-                    hi_note: k.hi_note,
-                    color: k.color.clone(),
-                })
-                .collect(),
-        };
-        ds_face::build(&face_spec, meta)
+        kontra_face::decentsampler::from_ui_spec(spec, meta)
     }
 
+    #[cfg(feature = "compat")]
     #[must_use]
     pub fn with_waves(mut self, mut waves: Waves) -> Self {
         if let Shown::Ksp(live) = &mut self.shown {
@@ -449,12 +378,13 @@ impl View {
 
     fn at_slot(
         slot: usize,
-        faces: &[Option<Face>],
+        #[cfg(feature = "compat")] faces: &[Option<Face>],
         pages: &[Option<kontra_lua::Ui>],
         engine: &Engine,
         meta: &dyn Fn(&str) -> Option<model::ImageMeta>,
     ) -> Option<Self> {
         let at = u8::try_from(slot).ok()?;
+        #[cfg(feature = "compat")]
         if let Some(Some(face)) = faces.get(slot) {
             let live = Live::new(face, at, engine, meta).ok()?;
             let frame = LookFrame::new(at, &live, face, engine);
@@ -490,7 +420,9 @@ impl View {
             applied_seq: 0,
             patches: VecDeque::new(),
             frame,
+            #[cfg(feature = "compat")]
             library: None,
+            #[cfg(feature = "compat")]
             waves: Waves::default(),
             last_notes_mask: 0,
             last_cc4: None,
@@ -541,6 +473,7 @@ impl View {
     #[must_use]
     pub fn tree(&self) -> &model::Interface {
         match &self.shown {
+            #[cfg(feature = "compat")]
             Shown::Ksp(live) => &live.tree,
             Shown::Lua(tree) | Shown::Direct(tree) => tree,
         }
@@ -548,6 +481,7 @@ impl View {
 
     fn tree_mut(&mut self) -> &mut model::Interface {
         match &mut self.shown {
+            #[cfg(feature = "compat")]
             Shown::Ksp(live) => &mut live.tree,
             Shown::Lua(tree) | Shown::Direct(tree) => tree,
         }
@@ -558,8 +492,8 @@ impl View {
     /// visible) so the caller should schedule one immediate follow-up `Look` refresh.
     pub(crate) fn refresh(
         &mut self,
-        faces: &[Option<Face>],
-        path: Option<&Path>,
+        #[cfg(feature = "compat")] faces: &[Option<Face>],
+        #[cfg(feature = "compat")] path: Option<&Path>,
         mut frame: Box<LookFrame>,
     ) -> bool {
         let whole = frame.state == Filled::Whole;
@@ -601,6 +535,7 @@ impl View {
                         )
                     })
             }),
+            #[cfg(feature = "compat")]
             Shown::Ksp(live) => {
                 let Some(face) = faces.get(usize::from(self.slot)).and_then(Option::as_ref) else {
                     return false;
@@ -676,21 +611,29 @@ impl View {
     }
 
     pub fn tap_writes(&mut self, widget: usize, value: f64) -> Option<Vec<(u8, i32, u32, i64)>> {
-        let Shown::Ksp(live) = &mut self.shown else {
-            return None;
-        };
-        let slot = self.slot;
-        let set = live.tap_writes(widget, value)?;
-        if let Some(w) = live.tree.widgets.get(widget).cloned() {
-            self.bump_single_widget(widget, w);
-        } else {
-            self.revision += 1;
+        #[cfg(feature = "compat")]
+        {
+            let Shown::Ksp(live) = &mut self.shown else {
+                return None;
+            };
+            let slot = self.slot;
+            let set = live.tap_writes(widget, value)?;
+            if let Some(w) = live.tree.widgets.get(widget).cloned() {
+                self.bump_single_widget(widget, w);
+            } else {
+                self.revision += 1;
+            }
+            Some(
+                set.into_iter()
+                    .map(|(id, cell, v)| (slot, id, cell, v))
+                    .collect(),
+            )
         }
-        Some(
-            set.into_iter()
-                .map(|(id, cell, v)| (slot, id, cell, v))
-                .collect(),
-        )
+        #[cfg(not(feature = "compat"))]
+        {
+            let _ = (widget, value);
+            None
+        }
     }
 
     pub fn double_tap(
@@ -699,16 +642,24 @@ impl View {
         position: [f64; 2],
         keys: model::UiModifiers,
     ) -> Option<Vec<(u8, i32, u32, i64)>> {
-        let Shown::Ksp(live) = &mut self.shown else {
-            return None;
-        };
-        let slot = self.slot;
-        let set = live.double_tap(widget, position, nui_modifiers(keys))?;
-        Some(
-            set.into_iter()
-                .map(|(id, cell, v)| (slot, id, cell, v))
-                .collect(),
-        )
+        #[cfg(feature = "compat")]
+        {
+            let Shown::Ksp(live) = &mut self.shown else {
+                return None;
+            };
+            let slot = self.slot;
+            let set = live.double_tap(widget, position, nui_modifiers(keys))?;
+            Some(
+                set.into_iter()
+                    .map(|(id, cell, v)| (slot, id, cell, v))
+                    .collect(),
+            )
+        }
+        #[cfg(not(feature = "compat"))]
+        {
+            let _ = (widget, position, keys);
+            None
+        }
     }
 
     pub fn drag(
@@ -720,28 +671,43 @@ impl View {
         delta: [f64; 2],
         keys: model::UiModifiers,
     ) -> Option<Vec<(u8, i32, u32, i64)>> {
-        let Shown::Ksp(live) = &mut self.shown else {
-            return None;
-        };
-        let slot = self.slot;
-        let set = live.drag(
-            widget,
-            phase,
-            position,
-            start_position,
-            delta,
-            nui_modifiers(keys),
-        )?;
-        Some(
-            set.into_iter()
-                .map(|(id, cell, v)| (slot, id, cell, v))
-                .collect(),
-        )
+        #[cfg(feature = "compat")]
+        {
+            let Shown::Ksp(live) = &mut self.shown else {
+                return None;
+            };
+            let slot = self.slot;
+            let set = live.drag(
+                widget,
+                phase,
+                position,
+                start_position,
+                delta,
+                nui_modifiers(keys),
+            )?;
+            Some(
+                set.into_iter()
+                    .map(|(id, cell, v)| (slot, id, cell, v))
+                    .collect(),
+            )
+        }
+        #[cfg(not(feature = "compat"))]
+        {
+            let _ = (widget, phase, position, start_position, delta, keys);
+            None
+        }
     }
 
     #[must_use]
     pub fn has_nui_meters(&self) -> bool {
-        matches!(&self.shown, Shown::Ksp(live) if live.has_meters())
+        #[cfg(feature = "compat")]
+        {
+            matches!(&self.shown, Shown::Ksp(live) if live.has_meters())
+        }
+        #[cfg(not(feature = "compat"))]
+        {
+            false
+        }
     }
 
     /// Feeds live active MIDI notes into direct faces that visualize note state
@@ -754,34 +720,37 @@ impl View {
             self.tree_mut().key_pressed = next_pressed;
             changed = true;
         }
-        let mut dirty_widgets = Vec::new();
-        if let Some(idx) = kontra_face::ample::update_fretboard(self.tree_mut(), notes) {
-            dirty_widgets.push(idx);
-        }
-        dirty_widgets.extend(kontra_face::toontrack::animate_kit(
-            self.tree_mut(),
-            notes,
-            None,
-        ));
-        if !dirty_widgets.is_empty() {
-            let from = self.revision;
-            self.revision += 1;
-            let updates = dirty_widgets
-                .into_iter()
-                .filter_map(|i| Some((i, self.tree().widgets.get(i)?.clone())))
-                .collect();
-            let keys = changed.then(|| KeyState::from_tree(self.tree()));
-            self.push_patch(TreePatch {
-                from_revision: from,
-                to_revision: self.revision,
-                page: None,
-                paint_order: None,
-                keys,
-                assets: Vec::new(),
-                styles: Vec::new(),
-                widgets: WidgetPatch::InPlace(updates),
-            });
-            return true;
+        #[cfg(feature = "compat")]
+        {
+            let mut dirty_widgets = Vec::new();
+            if let Some(idx) = kontra_face::ample::update_fretboard(self.tree_mut(), notes) {
+                dirty_widgets.push(idx);
+            }
+            dirty_widgets.extend(kontra_face::toontrack::animate_kit(
+                self.tree_mut(),
+                notes,
+                None,
+            ));
+            if !dirty_widgets.is_empty() {
+                let from = self.revision;
+                self.revision += 1;
+                let updates = dirty_widgets
+                    .into_iter()
+                    .filter_map(|i| Some((i, self.tree().widgets.get(i)?.clone())))
+                    .collect();
+                let keys = changed.then(|| KeyState::from_tree(self.tree()));
+                self.push_patch(TreePatch {
+                    from_revision: from,
+                    to_revision: self.revision,
+                    page: None,
+                    paint_order: None,
+                    keys,
+                    assets: Vec::new(),
+                    styles: Vec::new(),
+                    widgets: WidgetPatch::InPlace(updates),
+                });
+                return true;
+            }
         }
         if changed {
             let from = self.revision;
@@ -833,80 +802,97 @@ impl View {
     /// Drives continuous state-animation strips on a Toontrack/SD3 kit view
     /// (e.g. hi-hat CC4 openness in `0.0..=1.0`), pushing an incremental patch.
     pub fn set_kit_state(&mut self, cc4_openness: f64) -> bool {
-        let dirty = kontra_face::toontrack::animate_kit(self.tree_mut(), &[], Some(cc4_openness));
-        if dirty.is_empty() {
-            return false;
+        #[cfg(feature = "compat")]
+        {
+            let dirty =
+                kontra_face::toontrack::animate_kit(self.tree_mut(), &[], Some(cc4_openness));
+            if dirty.is_empty() {
+                return false;
+            }
+            let from = self.revision;
+            self.revision += 1;
+            let updates = dirty
+                .into_iter()
+                .filter_map(|i| Some((i, self.tree().widgets.get(i)?.clone())))
+                .collect();
+            self.push_patch(TreePatch {
+                from_revision: from,
+                to_revision: self.revision,
+                page: None,
+                paint_order: None,
+                keys: None,
+                assets: Vec::new(),
+                styles: Vec::new(),
+                widgets: WidgetPatch::InPlace(updates),
+            });
+            true
         }
-        let from = self.revision;
-        self.revision += 1;
-        let updates = dirty
-            .into_iter()
-            .filter_map(|i| Some((i, self.tree().widgets.get(i)?.clone())))
-            .collect();
-        self.push_patch(TreePatch {
-            from_revision: from,
-            to_revision: self.revision,
-            page: None,
-            paint_order: None,
-            keys: None,
-            assets: Vec::new(),
-            styles: Vec::new(),
-            widgets: WidgetPatch::InPlace(updates),
-        });
-        true
+        #[cfg(not(feature = "compat"))]
+        {
+            let _ = cc4_openness;
+            false
+        }
     }
 
     /// Feeds live `[L, R]` audio peak levels (index 0 = Main, 1.. = buses) into a
     /// `native_ui` page, pushing an incremental [`TreePatch`] only if any widget changed.
     pub fn set_meters(&mut self, levels: &[[f64; 2]], path: Option<&Path>) -> bool {
-        let Shown::Ksp(live) = &mut self.shown else {
-            return false;
-        };
-        if !live.has_meters() {
-            return false;
+        #[cfg(feature = "compat")]
+        {
+            let Shown::Ksp(live) = &mut self.shown else {
+                return false;
+            };
+            if !live.has_meters() {
+                return false;
+            }
+            let library = RefCell::new(self.library.take());
+            let meta = |p: &str| {
+                let path = path?;
+                library
+                    .borrow_mut()
+                    .get_or_insert_with(|| open_library(path))
+                    .meta(p)
+            };
+            let (old_len, old_assets, old_styles, old_order_len) = (
+                live.tree.widgets.len(),
+                live.tree.assets.len(),
+                live.tree.styles.len(),
+                live.tree.paint_order.as_ref().map(Vec::len),
+            );
+            let dirty = live.set_meters(levels, &meta);
+            self.library = library.into_inner();
+            if dirty.is_empty() {
+                return false;
+            }
+            let from = self.revision;
+            self.revision += 1;
+            let mut indices: Vec<usize> = dirty.into_iter().map(|w| w.0).collect();
+            indices.sort_unstable();
+            indices.dedup();
+            let same_len = live.tree.widgets.len() == old_len;
+            let paint_order = (live.tree.paint_order.as_ref().map(Vec::len) != old_order_len
+                || !same_len)
+                .then(|| live.tree.paint_order.clone());
+            let patch = TreePatch::from_diff(
+                from,
+                self.revision,
+                &live.tree,
+                indices,
+                same_len,
+                old_assets,
+                old_styles,
+                None,
+                paint_order,
+                None,
+            );
+            self.push_patch(patch);
+            true
         }
-        let library = RefCell::new(self.library.take());
-        let meta = |p: &str| {
-            let path = path?;
-            library
-                .borrow_mut()
-                .get_or_insert_with(|| open_library(path))
-                .meta(p)
-        };
-        let (old_len, old_assets, old_styles, old_order_len) = (
-            live.tree.widgets.len(),
-            live.tree.assets.len(),
-            live.tree.styles.len(),
-            live.tree.paint_order.as_ref().map(Vec::len),
-        );
-        let dirty = live.set_meters(levels, &meta);
-        self.library = library.into_inner();
-        if dirty.is_empty() {
-            return false;
+        #[cfg(not(feature = "compat"))]
+        {
+            let _ = (levels, path);
+            false
         }
-        let from = self.revision;
-        self.revision += 1;
-        let mut indices: Vec<usize> = dirty.into_iter().map(|w| w.0).collect();
-        indices.sort_unstable();
-        indices.dedup();
-        let same_len = live.tree.widgets.len() == old_len;
-        let paint_order = (live.tree.paint_order.as_ref().map(Vec::len) != old_order_len
-            || !same_len)
-            .then(|| live.tree.paint_order.clone());
-        let patch = TreePatch::from_diff(
-            from,
-            self.revision,
-            &live.tree,
-            indices,
-            same_len,
-            old_assets,
-            old_styles,
-            None,
-            paint_order,
-            None,
-        );
-        self.push_patch(patch);
-        true
     }
 
     #[must_use]
@@ -1215,6 +1201,7 @@ impl LookFrame {
         self.state == Filled::Whole
     }
 
+    #[cfg(feature = "compat")]
     fn new(slot: u8, live: &Live, face: &Face, now: &dyn Looks) -> Box<Self> {
         let (mut ids, mut cells, mut strings) = live.reads(face);
         sort_dedup(&mut ids);
@@ -1431,7 +1418,7 @@ impl LookFrame {
         }
         self.page = engine.page(self.slot).copied();
         whole &= copy(&mut self.keys, engine.keys());
-        self.pressed_support = engine.pressed_support();
+        self.pressed_support = engine.key_pressed_support();
         self.message = Text::from_str_cut(engine.last_message()).0;
         let (lua_rev, lua_geom_rev, lua_page_rev) =
             vm.map_or((0, 0, 0), kontra_engine::Vm::ui_revisions);
@@ -1591,6 +1578,7 @@ impl LookFrame {
         (self.applied_seq, self.ui_epoch, self.state) = (0, 0, Filled::No);
     }
 
+    #[cfg(feature = "compat")]
     fn lookup<'a, T>(&self, slot: u8, list: &'a [(u32, T)], n: usize) -> Option<&'a T> {
         let key = u32::try_from(n).ok().filter(|_| slot == self.slot)?;
         let at = list.binary_search_by_key(&key, |c| c.0).ok()?;
@@ -1625,6 +1613,7 @@ fn copy<T: Copy>(to: &mut Vec<T>, from: &[T]) -> bool {
     true
 }
 
+#[cfg(feature = "compat")]
 impl Looks for LookFrame {
     fn control_look(&self, slot: u8, id: i32) -> Option<ControlLook<'_>> {
         if slot != self.slot {
@@ -1945,6 +1934,7 @@ mod tests {
         assert_eq!(paint_order_diff(sig2, &updated.paint_order, true), None);
     }
 
+    #[cfg(feature = "compat")]
     #[test]
     fn falcon_macro_page_direct_view_updates_widget_and_returns_macro_id() {
         let xml = r#"<Program Name="Pad">
@@ -1962,6 +1952,7 @@ mod tests {
         assert!(view.revision > rev_before);
     }
 
+    #[cfg(feature = "compat")]
     #[test]
     fn falcon_infopage_nested_and_layer_macros_route_through_apply_direct_macro() {
         let xml = r#"<Program Name="Pad">
@@ -2030,8 +2021,12 @@ mod tests {
         );
         let engine = Engine::new(Arc::new(plan), store.client(), 48_000);
 
+        #[cfg(feature = "compat")]
         let mut ds_view =
             View::of(&[], &[], &engine, Some(&ds_path)).expect("DecentSampler View::direct");
+        #[cfg(not(feature = "compat"))]
+        let mut ds_view =
+            View::of(&[], &engine, Some(&ds_path)).expect("DecentSampler View::direct");
         assert!(ds_view.tree().performance);
         assert_eq!(ds_view.tree().widgets.len(), 1);
         let (scope, addr, hz) = ds_view
@@ -2044,7 +2039,10 @@ mod tests {
         );
         assert!((hz - 10_000.0).abs() < 1.0);
 
+        #[cfg(feature = "compat")]
         let sfz_view = View::of(&[], &[], &engine, Some(&sfz_path)).expect("SFZ View::direct");
+        #[cfg(not(feature = "compat"))]
+        let sfz_view = View::of(&[], &engine, Some(&sfz_path)).expect("SFZ View::direct");
         assert!(sfz_view.tree().performance);
         assert!(
             sfz_view

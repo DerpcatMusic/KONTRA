@@ -1,40 +1,40 @@
-//! The sheets: Settings (library folders, interface, appearance, MIDI, privacy),
-//! About (the build and the changelog), and Diagnostics — coordinated via
-//! [`morf_kit_shell::PluginShellOverlay`] and [`morf_kit_shell`].
+//! What Settings, About and Diagnostics show. [`morf_kit_shell::Shell`] runs them.
+
+use std::borrow::Cow;
 
 use morf::prelude::*;
-use morf_kit_overlay::{FilePathAction, FilePathMenuActions, clamped_modal_bounds, file_path_menu};
-pub use morf_kit_shell::OVERLAY_SCRIM_ID;
-
+use morf_kit_overlay::{FilePathAction, FilePathMenuActions, file_path_menu};
 use morf_kit_shell::{
-    AboutBrand, AboutLink, AboutSpec, ActivityItem, ActivitySeverity, BuildInfo, DiagnosticsAction,
-    DiagnosticsMetrics, DiagnosticsSpec, ReportTarget, SettingsLayout, SettingsSpec, SettingsTab,
-    ShellModal, about_modal, diagnostics_opt_out_row, diagnostics_panel, modal_card,
-    settings_panel,
+    AboutModal, ActivityItem, ActivitySeverity, DiagnosticsMetrics, DiagnosticsModal, ReportTarget,
+    SettingsSpec, SettingsTab, ShellModal, ShellPage, matari, settings_row,
 };
 
 use super::{Action, App, Presentation, SCALES, Sheet};
 use crate::kit::{
-    self, Icon, button, color_picker_popup, color_swatch, dialog_frame, dim, hstrip, htight,
-    icon_button, mono_cap, switch_toggle, txt, vgroup,
+    self, BoolVal, Icon, button, color_picker_popup, color_swatch, dim, hstrip, htight,
+    icon_button, mono_cap,
 };
-use crate::theme::{self, CONTROL, HAIR, INSET, Look, SPACE, TEXT, TOKENS};
+use crate::theme::{CONTROL, Look, SPACE, TEXT, TOKENS};
 use kontra_design::activated;
 
+#[cfg(any(feature = "matari", not(feature = "compat")))]
+const REPO_URL: &str = "https://github.com/Matari-Audio/KONTRA";
+#[cfg(all(feature = "compat", not(feature = "matari")))]
 const REPO_URL: &str = "https://github.com/DerpcatMusic/KONTRA";
+
+#[cfg(any(feature = "matari", not(feature = "compat")))]
+const CHANGELOG_URL: &str = "https://github.com/Matari-Audio/KONTRA/blob/main/CHANGELOG.md";
+#[cfg(all(feature = "compat", not(feature = "matari")))]
 const CHANGELOG_URL: &str = "https://github.com/DerpcatMusic/KONTRA/blob/main/CHANGELOG.md";
-const BRAND_URL: &str = "https://github.com/Matari-Audio";
+
+#[cfg(feature = "compat")]
+const ABOUT_TAGLINE: &str =
+    "One engine that plays Kontakt, UVI and SFZ libraries as they were written.";
+#[cfg(not(feature = "compat"))]
+const ABOUT_TAGLINE: &str = "Open-source Matari Audio sampler for .kontra, SFZ, DecentSampler, SoundFont, and Hydrogen instruments.";
 
 fn line(label_text: &str, control: El) -> El {
-    hstrip([
-        txt(label_text)
-            .text_size(TEXT + HAIR)
-            .lines(1)
-            .min_w(0)
-            .grow(1),
-        control,
-    ])
-    .min_h(CONTROL)
+    settings_row(&kontra_design::kit(), label_text, control)
 }
 
 fn group(title: &str, rows: Vec<El>) -> El {
@@ -62,52 +62,18 @@ fn setting_dropdown(
     (el, changed)
 }
 
-fn modal_bounds(ui: &Ui, pref: (f32, f32), min: (f32, f32)) -> (f32, f32) {
-    let (w, h) = ui.viewport().host_logical;
-    let vp = if w > 0.0 && h > 0.0 { (w, h) } else { pref };
-    clamped_modal_bounds(vp, pref, min, INSET)
-}
-
-const fn modal_for_sheet(sheet: Sheet) -> Option<ShellModal> {
-    match sheet {
-        Sheet::Settings => Some(ShellModal::Settings),
-        Sheet::About => Some(ShellModal::About),
-        Sheet::Diagnostics => Some(ShellModal::Diagnostics),
-        Sheet::SavePreset(_) | Sheet::RenamePreset(_) | Sheet::DeletePreset(_) => None,
-    }
-}
-
-fn settings_tabs(
-    ui: &mut Ui,
-    t: &morf_kit::Tokens,
-    app: &mut App,
-    out: &mut Vec<Action>,
-    floating: &mut Option<El>,
-) -> Vec<SettingsTab> {
-    let lib_el = library(ui, t, app, out, floating);
-    let iface_el = vgroup([
-        interface(ui, app, out, floating),
-        block(0., SPACE).shrink(0),
-        appearance(ui, t, app, out, floating),
-    ])
-    .align(Align::Stretch)
-    .min_w(0);
-    let midi_el = midi(ui, app, out);
-    let privacy_el = privacy(ui, t, app, out);
-    vec![
-        SettingsTab::new("library", "Library", lib_el),
-        SettingsTab::new("interface", "Interface & Theme", iface_el),
-        SettingsTab::new("midi", "MIDI & Output", midi_el),
-        SettingsTab::new("privacy", "Privacy", privacy_el),
-    ]
-}
-
-fn settings_spec(tabs: Vec<SettingsTab>) -> SettingsSpec<'static> {
-    let mut spec = SettingsSpec::new("settings");
-    spec.layout = SettingsLayout::Sidebar;
-    spec.welded_sidebar = true;
-    spec.show_common_tab = false;
-    spec.custom_tabs = tabs;
+fn settings(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> SettingsSpec<'static> {
+    let t = kontra_design::kit();
+    let mut popup = None;
+    let mut spec = SettingsSpec::new("settings")
+        .welded_sidebar(true)
+        .section("Size and look", interface(ui, app, out, &mut popup))
+        .section("Appearance", appearance(ui, &t, app, out, &mut popup));
+    spec.custom_tabs = vec![
+        SettingsTab::new("library", "Library", library(ui, &t, app, out, &mut popup)),
+        SettingsTab::new("midi", "MIDI & Output", midi(ui, app, out)),
+    ];
+    spec.popup = popup;
     spec
 }
 
@@ -195,7 +161,12 @@ fn library(
     group("Library", rows)
 }
 
-fn interface(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>, floating: &mut Option<El>) -> El {
+fn interface(
+    ui: &mut Ui,
+    app: &mut App,
+    out: &mut Vec<Action>,
+    floating: &mut Option<El>,
+) -> Vec<El> {
     let labels: Vec<String> = SCALES.iter().map(|s| format!("{s}%")).collect();
     let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
     let percent = if app.view.scale == 0 {
@@ -257,14 +228,11 @@ fn interface(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>, floating: &mut O
     if let Some(&l) = look_changed.and_then(|a| Presentation::ALL.get(a)) {
         app.view.face_look = l;
     }
-    group(
-        "Interface",
-        vec![
-            line("Interface scale", size_el),
-            line("Library view size", face_el),
-            line("Library look", look_el),
-        ],
-    )
+    vec![
+        line("Interface scale", size_el),
+        line("Library view size", face_el),
+        line("Library look", look_el),
+    ]
 }
 
 fn appearance(
@@ -273,8 +241,8 @@ fn appearance(
     app: &mut App,
     out: &mut Vec<Action>,
     floating: &mut Option<El>,
-) -> El {
-    let before = theme::look();
+) -> Vec<El> {
+    let before = app.look;
     let mut look = before;
     let names: Vec<&str> = Look::PRESETS.iter().map(|(n, _)| *n).collect();
     let at = Look::PRESETS.iter().position(|(_, l)| *l == look);
@@ -339,43 +307,55 @@ fn appearance(
         rows.push(line(label_text, swatch));
     }
     if look != before {
-        theme::set_look(look);
-        theme::sync(ui);
+        app.look = look;
+        look.sync(ui);
         out.push(Action::Theme(look.tokens()));
     }
-    group("Appearance", rows)
+    rows
+}
+
+fn switch_toggle(ui: &mut Ui, id: &str, label_text: &str, name: &str, on: bool) -> (El, bool) {
+    let mut v = BoolVal::new(id, name, on);
+    let el = morf_kit_controls::toggle(ui, &kontra_design::kit(), &mut v)
+        .label(label_text)
+        .style(morf_kit_controls::ToggleStyle::neutral())
+        .w(CONTROL * 2.0)
+        .el()
+        .tip(name.to_owned())
+        .shrink(0);
+    (el, v.changed)
 }
 
 fn midi(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     let on = |b: bool| if b { "On" } else { "Off" };
-    let thru = switch_toggle(
+    let (thru_el, thru_hit) = switch_toggle(
         ui,
         "settings-thru",
         on(app.midi_thru),
         "Pass MIDI through to the host",
         app.midi_thru,
     );
-    if thru.changed {
+    if thru_hit {
         app.midi_thru = !app.midi_thru;
         out.push(Action::MidiThru(app.midi_thru));
     }
-    let next = switch_toggle(
+    let (next_el, next_hit) = switch_toggle(
         ui,
         "settings-next-channel",
         on(app.next_channel),
         "A new part listens on the lowest MIDI channel no other part has",
         app.next_channel,
     );
-    let own = switch_toggle(
+    let (own_el, own_hit) = switch_toggle(
         ui,
         "settings-own-output",
         on(app.own_output),
         "A new part plays into its own output pair",
         app.own_output,
     );
-    if next.changed || own.changed {
-        app.next_channel ^= next.changed;
-        app.own_output ^= own.changed;
+    if next_hit || own_hit {
+        app.next_channel ^= next_hit;
+        app.own_output ^= own_hit;
         out.push(Action::NewParts {
             next_channel: app.next_channel,
             own_output: app.own_output,
@@ -384,24 +364,11 @@ fn midi(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     group(
         "MIDI & Output",
         vec![
-            line("MIDI thru", thru.el),
-            line("New parts: next free channel", next.el),
-            line("New parts: own output", own.el),
+            line("MIDI thru", thru_el),
+            line("New parts: next free channel", next_el),
+            line("New parts: own output", own_el),
         ],
     )
-}
-
-fn privacy(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App, out: &mut Vec<Action>) -> El {
-    let (diag_row, diag_toggled) = diagnostics_opt_out_row(
-        ui,
-        t,
-        "settings-diagnostics-opt-out",
-        &mut app.settings_state.common.diagnostics_opt_in,
-    );
-    if let Some(enabled) = diag_toggled {
-        out.push(Action::DiagnosticsEnabled(enabled));
-    }
-    group("Privacy", vec![diag_row])
 }
 
 /// One release in the changelog: its heading and its lines.
@@ -448,19 +415,8 @@ fn activity_items(app: &App) -> Vec<ActivityItem> {
         .collect()
 }
 
-/// Output produced by [`popup_view`] for a native OS floating popup window.
-#[derive(Debug)]
-pub struct PopupOutput {
-    pub el: El,
-    pub actions: Vec<Action>,
-    pub close_requested: bool,
-    pub next_sheet: Option<Sheet>,
-}
-
-/// Copies only the host-owned state read by `Settings`, `About`, and `Diagnostics`
-/// into a lightweight popup `App` mirror without cloning parts, libraries, or artwork
-/// and without clobbering popup-owned menu/scroll/copy-latch state.
-pub fn sync_popup_app(dst: &mut App, src: &App) {
+/// Copies what [`page`] reads from `src`, and nothing large: no parts, libraries or artwork.
+pub fn mirror(dst: &mut App, src: &App) {
     if dst.folders != src.folders {
         dst.folders.clone_from(&src.folders);
     }
@@ -474,6 +430,7 @@ pub fn sync_popup_app(dst: &mut App, src: &App) {
     dst.view.face_scale = src.view.face_scale;
     dst.view.face_look = src.view.face_look;
     dst.view.report_developer = src.view.report_developer;
+    dst.look = src.look;
     dst.build = src.build;
     dst.stats = src.stats;
     dst.perf = src.perf;
@@ -483,294 +440,96 @@ pub fn sync_popup_app(dst: &mut App, src: &App) {
     if dst.report_latent != src.report_latent {
         dst.report_latent.clone_from(&src.report_latent);
     }
-    dst.settings_state.common.diagnostics_opt_in = src.settings_state.common.diagnostics_opt_in;
 }
 
-/// Renders `Settings`, `About`, or `Diagnostics` for a native OS floating popup window
-/// (no scrim, no duplicate Settings title bar since the OS window title bar names it).
-pub fn popup_view(ui: &mut Ui, app: &mut App, part_count: usize, sheet: Sheet) -> PopupOutput {
-    let mut actions = Vec::new();
-    let mut floating = None;
-    let mut close_requested = false;
-    let t = kontra_design::kit();
-    app.view.sheet = Some(sheet);
-
-    let esc = ui.shortcuts().iter().any(|k| k.key == Key::Escape);
-    if esc {
-        if app.view.menu.take().is_some() {
-            app.view.esc_consumed = true;
-        } else {
-            close_requested = true;
-        }
-    }
-
-    let body = match sheet {
-        Sheet::Settings => {
-            let tabs = settings_tabs(ui, &t, app, &mut actions, &mut floating);
-            let res = settings_panel(ui, &t, &mut app.settings_state, settings_spec(tabs));
-            if res.floating.is_some() {
-                floating = res.floating;
-            }
-            if !res.open {
-                close_requested = true;
-            }
-            res.el.w(Len::Pct(100.0)).grow(1.0).min_w(0.0).min_h(0.0)
-        }
-        Sheet::About => {
-            let opt = |s: &str| (!s.is_empty()).then(|| s.into());
-            let build = BuildInfo {
-                app_name: "KONTRA".into(),
-                version: app.build.version.into(),
-                revision: opt(app.build.revision),
-                built_at: opt(app.build.built),
-                target: opt(app.build.target),
-                formats: opt(app.build.formats),
-                edition: None,
-            };
-            let brand = AboutBrand {
-                name: "Matari Audio".into(),
-                tagline: None,
-                url: Some(BRAND_URL.into()),
-            };
-            let links = [AboutLink {
-                label: "GitHub".into(),
-                url: REPO_URL.into(),
-            }];
-            let res = about_modal(
-                ui,
-                &t,
-                &mut app.about_state,
-                AboutSpec {
-                    id: "about",
-                    build: &build,
-                    summary: Some(
-                        "One engine that plays Kontakt, UVI and SFZ libraries as they were written.",
-                    ),
-                    changelog_md: Some(app.build.changelog),
-                    full_changelog_url: Some(CHANGELOG_URL),
-                    brand: Some(&brand),
-                    links: &links,
-                    logo: None,
-                },
-            );
-            if let Some(url) = res.open_url {
-                actions.push(Action::OpenUrl(url));
-            }
-            if !res.open {
-                close_requested = true;
-            }
-            res.el.w(Len::Pct(100.0)).grow(1.0).min_w(0.0).min_h(0.0)
-        }
-        Sheet::Diagnostics => {
-            let sys_info = format!(
-                "KONTRA {} ({}) | {} | {} | Parts: {} | RAM: {} MB",
-                app.build.version,
-                app.build.revision,
-                app.build.target,
-                app.build.formats,
-                part_count,
-                app.stats.ram_mb,
-            );
-            let metrics = DiagnosticsMetrics {
-                cpu_pct: Some(app.perf.total_cpu_pct),
-                peak_pct: Some(app.perf.peak_cpu_pct),
-                voices: Some(if app.perf.blocks > 0 {
-                    app.perf.voices
-                } else {
-                    app.stats.voices
-                }),
-                xruns: Some(app.perf.xrun_count),
-                ..DiagnosticsMetrics::default()
-            };
-            let activity = activity_items(app);
-            let target = ReportTarget::GitHubIssue {
-                repo_url: REPO_URL.into(),
-                label: Some("Open Issue".into()),
-            };
-            let spec = DiagnosticsSpec {
-                id: "diagnostics.panel",
-                sys_info: &sys_info,
-                metrics: &metrics,
-                activity: &activity,
-                report_target: &target,
-            };
-            let res = diagnostics_panel(ui, &t, &mut app.diagnostics_state, &spec);
-            match res.action {
-                Some(DiagnosticsAction::CopySysInfo(_)) => actions.push(Action::CopyDiagnostics),
-                Some(DiagnosticsAction::OpenIssue { url, .. }) => {
-                    actions.push(Action::OpenUrl(url))
-                }
-                Some(DiagnosticsAction::SubmitReport { .. }) | None => {}
-            }
-            res.el.w(Len::Pct(100.0)).grow(1.0).min_w(0.0).min_h(0.0)
-        }
-        Sheet::SavePreset(_) | Sheet::RenamePreset(_) | Sheet::DeletePreset(_) => El::empty(),
-    };
-
-    let next_sheet = app
-        .view
-        .sheet
-        .filter(|&s| s != sheet && modal_for_sheet(s).is_some());
-    if next_sheet.is_some() {
-        app.view.menu = None;
-        floating = None;
-        close_requested = false;
-    }
-
-    let frame = dialog_frame(body);
-    let el = match floating {
-        Some(pop) => stack![frame, pop].w(Len::Pct(100.0)).h(Len::Pct(100.0)),
-        None => frame,
-    };
-
-    PopupOutput {
-        el,
-        actions,
-        close_requested,
-        next_sheet,
-    }
-}
-
-/// Closes any active [`morf_kit_shell::PluginShellOverlay`] modal and resets
-/// `morf-kit-shell`'s internal overlay memory.
-pub(super) fn close_shell(ui: &mut Ui, app: &mut App) {
-    if app.view.shell.is_open() {
-        app.view.shell.close();
-        let t = kontra_design::kit();
-        let mut shell = app.view.shell;
-        let _ = shell.render_with(ui, &t, true, |_, _| (El::empty(), None, false));
-        app.view.shell = shell;
-    }
-}
-
-/// Renders the active `Settings`, `About`, or `Diagnostics` modal through
-/// [`morf_kit_shell::PluginShellOverlay`].
-pub(super) fn shell_overlay(
+/// What `modal` shows. `parts` is how many parts are loaded: a [`mirror`] does not have them.
+pub fn page(
     ui: &mut Ui,
     app: &mut App,
-    had_menu: bool,
+    parts: usize,
+    modal: ShellModal,
     out: &mut Vec<Action>,
-) -> Option<El> {
-    let active_sheet = app.view.sheet?;
-    let active_modal = modal_for_sheet(active_sheet)?;
-
-    if app.view.shell.active() != active_modal {
-        app.view.shell.open(active_modal);
-    }
-
-    let mut shell = app.view.shell;
-    let t = kontra_design::kit();
-    let scrim = shell.render_with(ui, &t, true, |ui, modal| {
-        let mut floating = None;
-        let (card, open, close_id) = match modal {
-            ShellModal::Settings => {
-                let tabs = settings_tabs(ui, &t, app, out, &mut floating);
-                let res = settings_panel(ui, &t, &mut app.settings_state, settings_spec(tabs));
-                if res.floating.is_some() {
-                    floating = res.floating;
-                }
-                let (cw, ch) = modal_bounds(ui, (TEXT * 62., TEXT * 46.), (TEXT * 30., TEXT * 20.));
-                (res.el.max_w(cw).max_h(ch), res.open, "settings.close")
-            }
-            ShellModal::About => {
-                let opt = |s: &str| (!s.is_empty()).then(|| s.into());
-                let build = BuildInfo {
-                    app_name: "KONTRA".into(),
-                    version: app.build.version.into(),
-                    revision: opt(app.build.revision),
-                    built_at: opt(app.build.built),
-                    target: opt(app.build.target),
-                    formats: opt(app.build.formats),
-                    edition: None,
-                };
-                let brand = AboutBrand { name: "Matari Audio".into(), tagline: None, url: Some(BRAND_URL.into()) };
-                let links = [AboutLink { label: "GitHub".into(), url: REPO_URL.into() }];
-                let res = about_modal(
-                    ui,
-                    &t,
-                    &mut app.about_state,
-                    AboutSpec {
-                        id: "about",
-                        build: &build,
-                        summary: Some("One engine that plays Kontakt, UVI and SFZ libraries as they were written."),
-                        changelog_md: Some(app.build.changelog),
-                        full_changelog_url: Some(CHANGELOG_URL),
-                        brand: Some(&brand),
-                        links: &links,
-                        logo: None,
-                    },
-                );
-                if let Some(url) = res.open_url {
-                    out.push(Action::OpenUrl(url));
-                }
-                let (cw, ch) = modal_bounds(ui, (TEXT * 64., TEXT * 46.), (TEXT * 30., TEXT * 20.));
-                (res.el.max_w(cw).max_h(ch), res.open, "about.close")
-            }
+) -> ShellPage<'static> {
+    kontra_design::with_look(app.look, || {
+        app.look.sync(ui);
+        if ui.keys().iter().any(|k| k.key == Key::Escape) && app.view.menu.take().is_some() {
+            morf_kit::behavior::consume_escape(ui);
+        }
+        match modal {
+            ShellModal::Settings => settings(ui, app, out).into(),
             ShellModal::Diagnostics => {
-                let close = button(ui, "diagnostics.close", "Close", false);
-                let sys_info = format!(
-                    "KONTRA {} ({}) | {} | {} | Parts: {} | RAM: {} MB",
-                    app.build.version, app.build.revision, app.build.target, app.build.formats, app.parts.len(), app.stats.ram_mb,
-                );
-                let metrics = DiagnosticsMetrics {
-                    cpu_pct: Some(app.perf.total_cpu_pct),
-                    peak_pct: Some(app.perf.peak_cpu_pct),
-                    voices: Some(if app.perf.blocks > 0 { app.perf.voices } else { app.stats.voices }),
-                    xruns: Some(app.perf.xrun_count),
-                    ..DiagnosticsMetrics::default()
-                };
-                let activity = activity_items(app);
-                let target = ReportTarget::GitHubIssue { repo_url: REPO_URL.into(), label: Some("Open Issue".into()) };
-                let spec = DiagnosticsSpec {
-                    id: "diagnostics.panel",
-                    sys_info: &sys_info,
-                    metrics: &metrics,
-                    activity: &activity,
-                    report_target: &target,
-                };
-                let res = diagnostics_panel(ui, &t, &mut app.diagnostics_state, &spec);
-                match res.action {
-                    Some(DiagnosticsAction::CopySysInfo(_)) => out.push(Action::CopyDiagnostics),
-                    Some(DiagnosticsAction::OpenIssue { url, .. }) => out.push(Action::OpenUrl(url)),
-                    Some(DiagnosticsAction::SubmitReport { .. }) | None => {}
+                // The full report takes the place of the short one the panel copies.
+                if activated(ui, "diagnostics.panel.copy_sysinfo") {
+                    out.push(Action::CopyDiagnostics);
                 }
-                let (cw, ch) = modal_bounds(ui, (TEXT * 58., TEXT * 42.), (TEXT * 28., TEXT * 18.));
-                (modal_card(&t, "diagnostics", "Diagnostics", Some(close.el), res.el, cw, ch), !close.changed, "diagnostics.close")
+                diagnostics(app, parts).into()
             }
-            ShellModal::None | ShellModal::License => (El::empty(), false, ""),
-        };
-
-        let keep_open = open || (had_menu && !activated(ui, close_id));
-        (card, floating, keep_open)
-    });
-    app.view.shell = shell;
-
-    if !app.view.shell.is_open() {
-        app.view.sheet = None;
-        app.view.menu = None;
-    }
-    scrim
+            _ => about(app).into(),
+        }
+    })
 }
 
-/// The open preset dialog sheet (Save, Rename, Delete), plus any hoisted floating popup.
-pub(super) fn sheet(
-    ui: &mut Ui,
-    app: &mut App,
-    which: Sheet,
-    out: &mut Vec<Action>,
-) -> (El, Option<El>) {
-    let had_menu = app.view.menu.is_some();
-    let (title, content) = match which {
-        Sheet::SavePreset(n) | Sheet::RenamePreset(n) | Sheet::DeletePreset(n) => {
-            super::preset::sheet(ui, app, n, which, out)
-        }
-        Sheet::Settings | Sheet::About | Sheet::Diagnostics => return (El::empty(), None),
+fn about(app: &App) -> AboutModal {
+    let build = &app.build;
+    // The box leaves out a fact that this build does not know.
+    matari::about_unlisted("KONTRA", build.version, ABOUT_TAGLINE)
+        .revision(build.revision)
+        .built_at(build.built)
+        .target(build.target)
+        .formats(build.formats)
+        .link("GitHub", REPO_URL)
+        .changelog(build.changelog)
+        .full_changelog_url(CHANGELOG_URL)
+}
+
+fn diagnostics(app: &App, parts: usize) -> DiagnosticsModal<'static> {
+    let (build, perf) = (&app.build, &app.perf);
+    let voices = if perf.blocks > 0 {
+        perf.voices
+    } else {
+        app.stats.voices
     };
+    DiagnosticsModal::new("Diagnostics", None, Cow::Owned(activity_items(app)))
+        .id("diagnostics.panel")
+        .card_id("diagnostics")
+        .sys_info(format!(
+            "KONTRA {} ({}) | {} | {} | Parts: {parts} | RAM: {} MB",
+            build.version, build.revision, build.target, build.formats, app.stats.ram_mb,
+        ))
+        .metrics(DiagnosticsMetrics {
+            cpu_pct: Some(perf.total_cpu_pct),
+            peak_pct: Some(perf.peak_cpu_pct),
+            voices: Some(voices),
+            xruns: Some(perf.xrun_count),
+            ..DiagnosticsMetrics::default()
+        })
+        .report_target(ReportTarget::GitHubIssue {
+            repo_url: REPO_URL.into(),
+            label: Some("Open Issue".into()),
+        })
+}
+
+/// The open surface over the editor.
+pub(super) fn surface(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> Option<El> {
+    let mut shell = std::mem::take(&mut app.shell);
+    shell.settings.common.ui_scale_choices.clear();
+    let parts = app.parts.len();
+    let t = app.look.kit();
+    let el = shell.show(ui, &t, |ui, modal| page(ui, app, parts, modal, out));
+    app.shell = shell;
+    el
+}
+
+/// The open preset sheet: Save, Rename or Delete.
+pub(super) fn sheet(ui: &mut Ui, app: &mut App, which: Sheet, out: &mut Vec<Action>) -> El {
+    let had_menu = app.view.menu.is_some();
+    let (Sheet::SavePreset(n) | Sheet::RenamePreset(n) | Sheet::DeletePreset(n)) = which;
+    let (title, content) = super::preset::sheet(ui, app, n, which, out);
     let r = kit::sheet(ui, "sheet", title, content);
-    if r.changed && (!had_menu || kontra_design::activated(ui, "sheet-close")) {
+    if r.changed && (!had_menu || activated(ui, "sheet-close")) {
         app.view.sheet = None;
     }
-    (r.el, None)
+    r.el
 }
 
 #[cfg(test)]

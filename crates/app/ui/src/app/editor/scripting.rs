@@ -1,276 +1,667 @@
-//! Scripting mode: Multi-slot KSP / Luau / Native script editor with live
-//! slot tabs, Bypass toggle, telemetry, editable buffer, diagnostics, and Recompile.
+//! Script editor: callbacks and API | numbered code | console and watch, as three flush panes.
+//!
+//! Edits go to a draft per slot. `Compile` sends it (`SetScriptSource` + `RecompileScript`);
+//! `Revert` drops it.
 
-use std::cell::RefCell;
-use std::collections::HashMap;
-
-use kontra_design::kit;
+use kontra_design::{seam, tally};
 use kontra_protocol::edit::{EditOp, EditScope, EditorSelection, EditorSnapshot};
 use morf::prelude::*;
+use morf_kit::container::strip_nowrap;
+use morf_kit::{Face, Role, Skin, Tokens, Tone, Type, activated, label};
+use morf_kit_controls::{ToggleStyle, segmented};
+use morf_kit_entry::{EntryOpts, entry};
 
 use super::super::Action;
-use super::{emit_edit, script_dot};
-use crate::kit::{
-    Role as SurfaceRole, accent_button, button, container, dim, dim_body, edges, entry, htight,
-    htight_wrap, ink_cap, latch, on_plane, section, tab, txt, vgroup, warn_cap,
+use super::mapping_wave::{caption, flush_well, head, mono, panes, stacked, stage_height};
+use super::widgets::{
+    WorkbenchUiState, emit_edit, kit_btn_danger, kit_btn_ghost, kit_btn_primary, kit_btn_soft,
+    kit_toggle,
 };
-use crate::kit_editor::{code_view, cpu_bar};
-use crate::theme::{CONTROL, NOTCH, SPACE, TEXT, TIGHT};
 
-const STARTER_KSP: &str = "on init\n  make_perfview\n  message(\"KONTRA Script Active\")\nend on\n\non ui_update\n  message(\"Synced with Edit Tab\")\nend on\n";
+const SLOT_LABELS: [&str; 5] = ["1", "2", "3", "4", "5"];
+#[cfg(feature = "compat")]
+const SCRIPT_LANGUAGES: [&str; 2] = ["KSP", "Luau"];
 
-struct ScriptDraft {
-    snapshot_base: String,
-    edited: String,
-    editing_open: bool,
+struct CallbackTemplate {
+    name: &'static str,
+    luau: &'static str,
+    ksp: &'static str,
 }
 
-thread_local! {
-    static DRAFTS: RefCell<HashMap<(usize, u8), ScriptDraft>> = RefCell::new(HashMap::new());
+const CALLBACK_TEMPLATES: [CallbackTemplate; 5] = [
+    CallbackTemplate {
+        name: "on_init",
+        luau: "function on_init()\n  local gain = 1.0\n  message(\"Initialized\")\nend",
+        ksp: "on init\n  declare $gain := 500000\n  message(\"Initialized\")\nend on",
+    },
+    CallbackTemplate {
+        name: "on_note",
+        luau: "function on_note(e)\n  play_note(e.note, e.velocity, 0, -1)\nend",
+        ksp: "on note\n  play_note($EVENT_NOTE, $EVENT_VELOCITY, 0, -1)\nend on",
+    },
+    CallbackTemplate {
+        name: "on_release",
+        luau: "function on_release(e)\n  fade_out(e.id, 45)\nend",
+        ksp: "on release\n  fade_out($EVENT_ID, 45000, 1)\nend on",
+    },
+    CallbackTemplate {
+        name: "on_controller",
+        luau: "function on_controller(cc, val)\n  if cc == 1 then set_engine_par(\"cutoff\", val, 0) end\nend",
+        ksp: "on controller\n  if ($CC_NUM = 1)\n    set_engine_par($ENGINE_PAR_CUTOFF, %CC[1] * 7874, 0, -1, -1)\n  end if\nend on",
+    },
+    CallbackTemplate {
+        name: "on_ui_control",
+        luau: "function on_ui_control(id, val)\n  set_engine_par(id, val, 0)\nend",
+        ksp: "on ui_control($ctrl)\n  set_engine_par($ENGINE_PAR_VOLUME, $ctrl, 0, -1, -1)\nend on",
+    },
+];
+
+struct ApiSnippet {
+    label: &'static str,
+    luau: &'static str,
+    ksp: &'static str,
 }
 
-fn with_draft<R>(part: usize, slot: u8, f: impl FnOnce(&mut ScriptDraft) -> R) -> Option<R> {
-    DRAFTS.with(|cell| cell.borrow_mut().get_mut(&(part, slot)).map(f))
+const API_SNIPPETS: [ApiSnippet; 5] = [
+    ApiSnippet {
+        label: "play_note",
+        luau: "  play_note(e.note, e.velocity, 0, -1)",
+        ksp: "  play_note($EVENT_NOTE, $EVENT_VELOCITY, 0, -1)",
+    },
+    ApiSnippet {
+        label: "fade_out",
+        luau: "  fade_out(e.id, 38)",
+        ksp: "  fade_out($EVENT_ID, 38000, 1)",
+    },
+    ApiSnippet {
+        label: "set_engine_par",
+        luau: "  set_engine_par(\"cutoff\", 0.72, 0)",
+        ksp: "  set_engine_par($ENGINE_PAR_CUTOFF, 500000, 0, -1, -1)",
+    },
+    ApiSnippet {
+        label: "change_tune",
+        luau: "  change_tune(e.id, 0)",
+        ksp: "  change_tune($EVENT_ID, 0, 1)",
+    },
+    ApiSnippet {
+        label: "message",
+        luau: "  message(\"Ready\")",
+        ksp: "  message(\"Ready\")",
+    },
+];
+
+const fn default_script_language() -> &'static str {
+    #[cfg(feature = "compat")]
+    {
+        "KSP"
+    }
+    #[cfg(not(feature = "compat"))]
+    {
+        "Luau"
+    }
 }
 
-fn draft_for(part: usize, slot: u8, snapshot_source: &str) -> (String, bool) {
-    DRAFTS.with(|cell| {
-        let mut map = cell.borrow_mut();
-        let e = map.entry((part, slot)).or_insert_with(|| ScriptDraft {
-            snapshot_base: snapshot_source.to_owned(),
-            edited: snapshot_source.to_owned(),
-            editing_open: false,
-        });
-        if e.snapshot_base != snapshot_source {
-            e.snapshot_base = snapshot_source.to_owned();
-            e.edited.clone_from(&e.snapshot_base);
+fn is_luau(language: &str) -> bool {
+    language.eq_ignore_ascii_case("Luau") || language.eq_ignore_ascii_case("Lua")
+}
+
+fn line_tone(line: &str, is_luau_lang: bool) -> Tone {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Tone::Dim;
+    }
+    if (is_luau_lang && trimmed.starts_with("--"))
+        || (!is_luau_lang && (trimmed.starts_with('{') || trimmed.starts_with("//")))
+    {
+        return Tone::Dim;
+    }
+    if trimmed.starts_with("on ")
+        || trimmed.starts_with("end")
+        || trimmed.starts_with("function ")
+        || trimmed.starts_with("if ")
+        || trimmed.starts_with("declare ")
+        || trimmed.starts_with("local ")
+    {
+        return Tone::Accent;
+    }
+    Tone::Ink
+}
+
+/// Extracts declared persistent/local variable names & initializers from the script draft
+/// for the live `Watch` panel.
+fn extract_watch_vars(source: &str) -> Vec<(String, String)> {
+    let mut vars = Vec::new();
+    for raw in source.lines() {
+        let line = raw.trim();
+        if let Some(rest) = line.strip_prefix("declare ") {
+            let cleaned = rest
+                .trim_start_matches("ui_knob ")
+                .trim_start_matches("ui_slider ")
+                .trim_start_matches("ui_button ")
+                .trim_start_matches("pers ")
+                .trim_start_matches("const ");
+            if let Some((lhs, rhs)) = cleaned.split_once(":=") {
+                vars.push((lhs.trim().to_owned(), rhs.trim().to_owned()));
+            } else if let Some(name) = cleaned.split_whitespace().next() {
+                vars.push((name.to_owned(), "declared".to_owned()));
+            }
+        } else if let Some(rest) = line.strip_prefix("local ") {
+            if let Some((lhs, rhs)) = rest.split_once('=') {
+                vars.push((lhs.trim().to_owned(), rhs.trim().to_owned()));
+            } else if let Some(name) = rest.split_whitespace().next() {
+                vars.push((name.to_owned(), "nil".to_owned()));
+            }
         }
-        (e.edited.clone(), e.editing_open)
-    })
+        if vars.len() >= 8 {
+            break;
+        }
+    }
+    vars
 }
 
+#[allow(clippy::too_many_lines)]
 pub(super) fn view(
     ui: &mut Ui,
+    t: &Tokens,
     snap: &EditorSnapshot,
     part: usize,
     selection: &mut EditorSelection,
+    state: &mut WorkbenchUiState,
     out: &mut Vec<Action>,
 ) -> El {
     let part_u8 = u8::try_from(part).unwrap_or(0);
-    let active_slot = match selection.scope {
-        EditScope::Script { slot, .. } => slot,
-        _ => selection.script_slot,
-    };
-
-    if snap.scripts.is_empty() {
-        let add_r = accent_button(ui, format!("ed-{part}-scr-create"), "+ Add Script Slot 1");
-        if add_r.changed {
-            emit_edit(
-                out,
-                part,
-                0,
-                EditOp::SetScriptSource {
-                    slot: 0,
-                    source: STARTER_KSP.to_owned(),
-                },
-            );
-            emit_edit(out, part, 0, EditOp::RecompileScript { slot: 0 });
-        }
-        return container::card(
-            &kit(),
-            [
-                section("Script Processor Slots (0 / 5)"),
-                dim_body(
-                    "This instrument has no scripts loaded. Attach a live script to modulate notes, DSP parameters, and UI controls.",
-                ),
-                row![add_r.el],
-            ],
-        );
+    let mut slot_idx = usize::from(selection.script_slot.min(4));
+    let slot_seg = segmented(
+        ui,
+        t,
+        &format!("ed-{part}-scr-slots"),
+        &mut slot_idx,
+        &SLOT_LABELS,
+    )
+    .neutral();
+    if slot_seg.changed() {
+        selection.script_slot = u8::try_from(slot_idx).unwrap_or(0);
+        selection.scope = EditScope::Script {
+            part: part_u8,
+            slot: selection.script_slot,
+        };
     }
 
-    let slot_tabs: Vec<El> = snap
-        .scripts
-        .iter()
-        .map(|s| {
-            let label = if s.diagnostics.is_empty() {
-                format!("{}: {}", s.slot + 1, s.name)
-            } else {
-                format!("{}: {} ({})", s.slot + 1, s.name, s.diagnostics.len())
-            };
-            let r = tab(
-                ui,
-                format!("ed-{part}-scr-slot-{}", s.slot),
-                &label,
-                s.slot == active_slot,
-            );
-            if r.changed {
-                selection.script_slot = s.slot;
-                selection.scope = EditScope::Script {
-                    part: part_u8,
-                    slot: s.slot,
-                };
-            }
-            r.el
-        })
-        .collect();
-
-    let Some(script) = snap
-        .scripts
-        .iter()
-        .find(|s| s.slot == active_slot)
-        .or_else(|| snap.scripts.first())
-    else {
-        return col![].w(Len::Pct(100.));
-    };
-
-    let (mut source, editing_open) = draft_for(part, script.slot, &script.source);
-    let edit_toggle = latch(
-        ui,
-        format!("ed-{part}-scr-{}-toggle-edit", script.slot),
-        "Edit",
-        "Toggle inline source editor",
-        editing_open,
-    );
-    if edit_toggle.changed {
-        with_draft(part, script.slot, |d| d.editing_open = !d.editing_open);
-    }
-
-    let byp_r = latch(
-        ui,
-        format!("ed-{part}-scr-{}-byp", script.slot),
-        if script.bypassed {
-            "Bypassed"
+    let (new_scr_el, new_scr_hit) = kit_btn_soft(ui, t, format!("ed-{part}-scr-new"), "+ New");
+    if new_scr_hit {
+        let target_slot = (0u8..5)
+            .find(|&s| {
+                snap.scripts
+                    .iter()
+                    .find(|item| item.slot == s)
+                    .is_none_or(|item| item.source.trim().is_empty())
+            })
+            .unwrap_or_else(|| selection.script_slot.min(4));
+        selection.script_slot = target_slot;
+        selection.scope = EditScope::Script {
+            part: part_u8,
+            slot: target_slot,
+        };
+        let starter = if is_luau(default_script_language()) {
+            "function on_init()\n  message(\"New Luau script\")\nend\n\nfunction on_note(e)\n  play_note(e.note, e.velocity, 0, -1)\nend"
         } else {
-            "Active"
-        },
-        "Bypass script slot on the audio engine",
-        !script.bypassed,
+            "on init\n  message(\"New KSP script\")\nend on\n\non note\n  play_note($EVENT_NOTE, $EVENT_VELOCITY, 0, -1)\nend on"
+        };
+        state.script_drafts.insert(target_slot, starter.to_owned());
+        state.script_dirty.insert(target_slot, true);
+        state.script_active_line.insert(target_slot, 0);
+    }
+
+    let slot_u8 = selection.script_slot.min(4);
+    let active_script = snap.scripts.iter().find(|s| s.slot == slot_u8);
+    let snap_source = active_script.map_or("", |s| s.source.as_str());
+    let is_bypassed = active_script.is_some_and(|s| s.bypassed);
+    let runs = active_script.map_or(0, |s| s.runs);
+    let faults = active_script.map_or(0, |s| s.faults);
+    let cpu_us = active_script.map_or(0.0, |s| s.cpu_us);
+    let default_lang = default_script_language();
+    let language = active_script.map_or(default_lang, |s| {
+        if s.language.is_empty() {
+            default_lang
+        } else {
+            s.language.as_str()
+        }
+    });
+    let luau_mode = is_luau(language);
+    let script_name = active_script.map_or("Empty", |s| {
+        if s.name.is_empty() {
+            "Untitled"
+        } else {
+            s.name.as_str()
+        }
+    });
+
+    // Sync local draft from snapshot only if not dirty or on first open / snapshot revision change
+    let dirty = state.script_dirty.get(&slot_u8).copied().unwrap_or(false);
+    let synced_rev = state.script_synced_rev.get(&slot_u8).copied();
+    if !dirty && synced_rev != Some(snap.revision) {
+        state.script_drafts.insert(slot_u8, snap_source.to_owned());
+        state.script_synced_rev.insert(slot_u8, snap.revision);
+    }
+    let draft = state
+        .script_drafts
+        .entry(slot_u8)
+        .or_insert_with(|| snap_source.to_owned());
+
+    // Toolbar controls
+    let (byp_el, byp_hit) = kit_toggle(
+        ui,
+        t,
+        format!("ed-{part}-scr-{slot_u8}-byp"),
+        "On",
+        !is_bypassed,
+        ToggleStyle::latch(Tone::Accent),
     );
-    if byp_r.changed {
+    if byp_hit {
         emit_edit(
             out,
             part,
             0,
             EditOp::SetScriptBypass {
-                slot: script.slot,
-                bypassed: !script.bypassed,
+                slot: slot_u8,
+                bypassed: !is_bypassed,
             },
         );
     }
 
-    let compile_r = button(
-        ui,
-        format!("ed-{part}-scr-{}-compile", script.slot),
-        "Recompile & Apply",
-        false,
-    );
-    if compile_r.changed {
-        if source != script.source {
-            emit_edit(
-                out,
-                part,
-                0,
-                EditOp::SetScriptSource {
-                    slot: script.slot,
-                    source: source.clone(),
-                },
-            );
-        }
-        emit_edit(out, part, 0, EditOp::RecompileScript { slot: script.slot });
+    let (revert_el, revert_hit) =
+        kit_btn_ghost(ui, t, format!("ed-{part}-scr-{slot_u8}-revert"), "Revert");
+    if revert_hit {
+        *draft = snap_source.to_owned();
+        state.script_dirty.insert(slot_u8, false);
+        state.script_synced_rev.insert(slot_u8, snap.revision);
     }
 
-    let t = kit();
-    let header = container::bar(
-        &t,
-        [htight_wrap(slot_tabs)],
-        [
-            script_dot(script.bypassed, script.faults),
-            dim(format!(
-                "{} · {} runs · {} faults",
-                script.language, script.runs, script.faults
-            ))
-            .lines(1)
-            .shrink(0),
-            cpu_bar(
-                ui,
-                format!("ed-{part}-scr-{}-cpu", script.slot),
-                script.cpu_us,
-            ),
-            edit_toggle.el,
-            byp_r.el,
-            compile_r.el,
-        ],
-    );
-
-    let mut rows = vec![header];
-    if !script.last_message.is_empty() {
-        rows.push(container::well(
-            &t,
-            [htight([
-                dim("MSG").shrink(0),
-                ink_cap(script.last_message.clone())
-                    .lines(1)
-                    .grow(1.)
-                    .min_w(0),
-            ])],
-        ));
-    }
-    if editing_open {
-        let edit_r = entry(
-            ui,
-            format!("ed-{part}-scr-{}-edit", script.slot),
-            "Edit script source and click Recompile & Apply...",
-            &mut source,
+    // Lit only while the draft has something to send.
+    let compile_btn = if dirty { kit_btn_primary } else { kit_btn_soft };
+    let (compile_el, compile_hit) =
+        compile_btn(ui, t, format!("ed-{part}-scr-{slot_u8}-compile"), "Compile");
+    if compile_hit {
+        emit_edit(
+            out,
+            part,
+            0,
+            EditOp::SetScriptSource {
+                slot: slot_u8,
+                source: draft.clone(),
+            },
         );
-        if edit_r.changed {
-            with_draft(part, script.slot, |d| d.edited = source.clone());
+        emit_edit(out, part, 0, EditOp::RecompileScript { slot: slot_u8 });
+        state.script_dirty.insert(slot_u8, false);
+    }
+
+    #[cfg(feature = "compat")]
+    let lang_el = {
+        let mut lang_idx = usize::from(luau_mode);
+        let lang_seg = segmented(
+            ui,
+            t,
+            &format!("ed-{part}-scr-{slot_u8}-lang"),
+            &mut lang_idx,
+            &SCRIPT_LANGUAGES,
+        )
+        .neutral();
+        if lang_seg.changed() {
+            let next_lang = SCRIPT_LANGUAGES.get(lang_idx).copied().unwrap_or("KSP");
             emit_edit(
                 out,
                 part,
                 0,
-                EditOp::SetScriptSource {
-                    slot: script.slot,
-                    source: source.clone(),
+                EditOp::SetScriptLanguage {
+                    slot: slot_u8,
+                    language: next_lang.to_owned(),
                 },
             );
         }
-        rows.push(on_plane(
-            SurfaceRole::Inset,
-            edit_r
-                .el
-                .w(Len::Pct(100.))
-                .min_h(CONTROL * 4.)
-                .h(CONTROL * 5.0)
-                .pad(SPACE)
-                .radius(TIGHT),
-        ));
+        lang_seg.el()
+    };
+    #[cfg(not(feature = "compat"))]
+    let lang_el = caption(t, "Luau", Tone::Dim);
+
+    // Multi-line-safe line-list editor: single-line `morf_kit_entry::entry` edits ONLY
+    // the currently selected line so newlines in `draft` are NEVER dropped or flattened!
+    let mut lines: Vec<String> = if draft.is_empty() {
+        vec![String::new()]
+    } else {
+        draft.split('\n').map(str::to_owned).collect()
+    };
+    let active_line_entry = state.script_active_line.entry(slot_u8).or_insert(0);
+    if *active_line_entry >= lines.len() {
+        *active_line_entry = lines.len().saturating_sub(1);
+    }
+    let mut active_line = *active_line_entry;
+    let mut draft_mutated = false;
+
+    let mut cb_buttons: Vec<El> = Vec::with_capacity(CALLBACK_TEMPLATES.len());
+    for cb in &CALLBACK_TEMPLATES {
+        let (row_el, hit) = insert_row(
+            ui,
+            t,
+            format!("ed-{part}-scr-{slot_u8}-cb-{}", cb.name),
+            cb.name,
+        );
+        if hit {
+            let snippet = if luau_mode { cb.luau } else { cb.ksp };
+            if lines.len() == 1 && lines.first().is_some_and(|l| l.trim().is_empty()) {
+                lines.clear();
+            } else {
+                lines.push(String::new());
+            }
+            let start_idx = lines.len();
+            lines.extend(snippet.split('\n').map(str::to_owned));
+            active_line = start_idx;
+            draft_mutated = true;
+        }
+        cb_buttons.push(row_el);
     }
 
-    rows.push(code_view(
-        &format!("ed-{part}-scr-{}-code", script.slot),
-        &source,
-        &script.diagnostics,
-    ));
-    let mut diag_rows = vec![section(format!(
-        "Diagnostics ({})",
-        script.diagnostics.len()
-    ))];
-    if script.diagnostics.is_empty() {
-        diag_rows.push(dim(
-            "No compiler diagnostics — live script synced with engine.",
+    let mut api_buttons: Vec<El> = Vec::with_capacity(API_SNIPPETS.len());
+    for api in &API_SNIPPETS {
+        let (row_el, hit) = insert_row(
+            ui,
+            t,
+            format!("ed-{part}-scr-{slot_u8}-api-{}", api.label),
+            api.label,
+        );
+        if hit {
+            let snippet = if luau_mode { api.luau } else { api.ksp };
+            let insert_at = (active_line + 1).min(lines.len());
+            lines.insert(insert_at, snippet.to_owned());
+            active_line = insert_at;
+            draft_mutated = true;
+        }
+        api_buttons.push(row_el);
+    }
+
+    let left_pane = stacked(
+        t,
+        [
+            head(t, [caption(t, "Callbacks", Tone::Dim)], []),
+            col(cb_buttons).align(Align::Stretch),
+            head(t, [caption(t, "API", Tone::Dim)], []),
+            col(api_buttons).align(Align::Stretch),
+        ],
+    )
+    .w(t.size.control * 6.0)
+    .shrink(0);
+
+    let edit_opts = EntryOpts {
+        face: Face::Mono,
+        ..EntryOpts::default()
+    };
+    let mut active_text = lines.get(active_line).cloned().unwrap_or_default();
+    let src_r = entry(
+        ui,
+        t,
+        &format!("ed-{part}-scr-{slot_u8}-src"),
+        &mut active_text,
+        &edit_opts,
+    );
+    if src_r.changed {
+        if let Some(cell) = lines.get_mut(active_line) {
+            *cell = active_text;
+        }
+        draft_mutated = true;
+    }
+
+    let (add_line_el, add_line_hit) =
+        kit_btn_soft(ui, t, format!("ed-{part}-scr-{slot_u8}-line-add"), "+ Line");
+    let (del_line_el, del_line_hit) =
+        kit_btn_danger(ui, t, format!("ed-{part}-scr-{slot_u8}-line-del"), "Del");
+    if add_line_hit || src_r.submitted {
+        let insert_at = (active_line + 1).min(lines.len());
+        lines.insert(insert_at, String::new());
+        active_line = insert_at;
+        draft_mutated = true;
+    } else if del_line_hit {
+        if lines.len() > 1 {
+            lines.remove(active_line);
+            active_line = active_line.min(lines.len().saturating_sub(1));
+        } else if let Some(first) = lines.first_mut() {
+            first.clear();
+        }
+        draft_mutated = true;
+    }
+
+    // Clickable multi-line numbered code view
+    let mut code_lines: Vec<El> = Vec::with_capacity(lines.len());
+    for (idx, line) in lines.iter().enumerate() {
+        let line_id = format!("ed-{part}-scr-{slot_u8}-line-{idx}");
+        if activated(ui, &line_id) {
+            active_line = idx;
+        }
+        let is_cur = idx == active_line;
+        let has_diag = active_script
+            .is_some_and(|s| s.diagnostics.iter().any(|(ln, _)| *ln as usize == idx + 1));
+        let row = strip_nowrap(
+            t,
+            [
+                tally(
+                    (idx + 1).to_string(),
+                    "0000",
+                    if has_diag {
+                        Tone::Danger
+                    } else if is_cur {
+                        Tone::Ink
+                    } else {
+                        Tone::Dim
+                    },
+                ),
+                label(t, if line.is_empty() { " " } else { line.as_str() })
+                    .ty(Type::Caption)
+                    .face(Face::Mono)
+                    .tone(line_tone(line, luau_mode))
+                    .el(),
+            ],
+        )
+        .pad((t.space.s, 0.0));
+        let styled_row = if is_cur {
+            Skin::new(Role::Control).apply(t, row)
+        } else {
+            row
+        }
+        .id(&line_id)
+        .control(A11y::new(
+            format!("Select script line {}", idx + 1),
+            "button",
         ));
-    } else {
-        for (line_no, msg) in &script.diagnostics {
+        code_lines.push(styled_row);
+    }
+
+    let mut diag_rows: Vec<El> = Vec::new();
+    if let Some(s) = active_script {
+        if !s.last_message.is_empty() {
+            diag_rows.push(console_line(t, &s.last_message, Tone::Ink));
+        }
+        for (di, (line_no, msg)) in s.diagnostics.iter().enumerate() {
+            let jump_id = format!("ed-{part}-scr-{slot_u8}-diag-{di}");
+            if activated(ui, &jump_id) && *line_no > 0 {
+                active_line = (*line_no as usize)
+                    .saturating_sub(1)
+                    .min(lines.len().saturating_sub(1));
+            }
             diag_rows.push(
-                htight([
-                    warn_cap(format!("L{line_no}")).w(TEXT * 3.).shrink(0),
-                    txt(msg.clone()).lines(1).min_w(0).grow(1.).tip(msg.clone()),
-                ])
-                .pad(edges(NOTCH, SPACE, NOTCH, SPACE))
-                .w(Len::Pct(100.)),
+                console_line(t, &format!("L{line_no}: {msg}"), Tone::Danger)
+                    .id(&jump_id)
+                    .control(A11y::new(
+                        format!("Jump to diagnostic line {line_no}"),
+                        "button",
+                    )),
             );
         }
     }
-    rows.push(container::card(&t, diag_rows));
-    vgroup(rows).w(Len::Pct(100.))
+    state.script_active_line.insert(slot_u8, active_line);
+    if draft_mutated {
+        *draft = lines.join("\n");
+        state.script_dirty.insert(slot_u8, true);
+    }
+
+    let watch_vars = extract_watch_vars(draft);
+    let mut watch_rows: Vec<El> = Vec::new();
+    for (v_name, v_val) in &watch_vars {
+        watch_rows.push(watch_row(t, v_name, v_val));
+    }
+    for m in &snap.macros {
+        let value = format!("{:.0}%", m.value * 100.0);
+        watch_rows.push(watch_row(t, &m.name, &value));
+    }
+
+    let line_bar = row![
+        strip_nowrap(t, [tally((active_line + 1).to_string(), "0000", Tone::Ink)])
+            .align(Align::Center)
+            .pad((t.space.s, 0.0))
+            .shrink(0),
+        src_r.el.flex(1.0).min_w(0),
+        seam(),
+        add_line_el,
+        seam(),
+        del_line_el
+    ]
+    .align(Align::Stretch);
+    let body_h = stage_height(ui, t, part);
+    let code_h = (body_h - t.size.control - t.stroke.hairline).max(t.size.control * 6.0);
+    let center_pane = stacked(
+        t,
+        [
+            line_bar,
+            flush_well(t, code_lines)
+                .h(code_h)
+                .scroll_y()
+                .id(format!("ed-{part}-scr-{slot_u8}-preview")),
+        ],
+    )
+    .grow(1.0)
+    .min_w(0);
+
+    let fault_tone = if faults > 0 { Tone::Danger } else { Tone::Ink };
+    let mut right = vec![
+        panes([
+            stat(t, "Runs", runs.to_string(), Tone::Ink).flex(1.0),
+            stat(t, "Faults", faults.to_string(), fault_tone).flex(1.0),
+        ]),
+        stat(t, "CPU", format!("{cpu_us:.1} µs"), Tone::Ink),
+        head(t, [caption(t, "Console", Tone::Dim)], []),
+    ];
+    if !diag_rows.is_empty() {
+        right.push(flush_well(t, diag_rows));
+    }
+    right.push(head(t, [caption(t, "Watch", Tone::Dim)], []));
+    if !watch_rows.is_empty() {
+        right.push(flush_well(t, watch_rows));
+    }
+    let right_pane = stacked(t, right).w(t.size.control * 9.0).shrink(0);
+
+    stacked(
+        t,
+        [
+            head(
+                t,
+                [
+                    slot_seg.el(),
+                    caption(t, script_name, Tone::Ink).tip(language.to_owned()),
+                    new_scr_el,
+                ],
+                [
+                    lang_el,
+                    byp_el.tip("Run this script"),
+                    revert_el,
+                    compile_el,
+                ],
+            ),
+            panes([left_pane, center_pane, right_pane]).min_h(body_h),
+        ],
+    )
+}
+
+/// A list line that inserts a snippet, lit under the pointer.
+fn insert_row(ui: &mut Ui, t: &Tokens, id: String, name: &str) -> (El, bool) {
+    let hit = activated(ui, &id);
+    let line = strip_nowrap(t, [mono(t, name, Tone::Ink)])
+        .align(Align::Center)
+        .pad((t.space.s, 0.0))
+        .h(t.size.control);
+    let line = if ui.hovered(&id) {
+        Skin::new(Role::Control).apply(t, line)
+    } else {
+        line
+    };
+    let line = line
+        .id(id)
+        .cursor(Cursor::Pointer)
+        .control(A11y::new(format!("Insert {name}"), "button"));
+    (line, hit)
+}
+
+fn console_line(t: &Tokens, text: &str, tone: Tone) -> El {
+    row![
+        label(t, text)
+            .ty(Type::Caption)
+            .face(Face::Mono)
+            .tone(tone)
+            .el()
+    ]
+    .pad((t.space.s, t.space.xxs))
+}
+
+fn watch_row(t: &Tokens, name: &str, value: &str) -> El {
+    strip_nowrap(
+        t,
+        [
+            mono(t, name, Tone::Dim).min_w(0),
+            spacer(),
+            mono(t, value, Tone::Ink).min_w(0),
+        ],
+    )
+    .align(Align::Center)
+    .pad((t.space.s, 0.0))
+    .h(t.size.control)
+}
+
+fn stat(t: &Tokens, name: &str, value: String, tone: Tone) -> El {
+    strip_nowrap(
+        t,
+        [caption(t, name, Tone::Dim), spacer(), mono(t, value, tone)],
+    )
+    .align(Align::Center)
+    .pad((t.space.s, 0.0))
+    .h(t.size.control)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watch_extractor_parses_both_ksp_and_luau_declarations() {
+        let ksp =
+            "on init\n  declare $gain := 500000\n  declare ui_knob $cutoff (0, 100, 1)\nend on";
+        let kv = extract_watch_vars(ksp);
+        assert_eq!(kv.len(), 2);
+        assert_eq!(kv[0], ("$gain".to_owned(), "500000".to_owned()));
+        assert_eq!(kv[1].0, "$cutoff");
+
+        let luau = "function on_init()\n  local depth = 0.42\n  local active\nend";
+        let lv = extract_watch_vars(luau);
+        assert_eq!(
+            lv,
+            vec![
+                ("depth".to_owned(), "0.42".to_owned()),
+                ("active".to_owned(), "nil".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn syntax_line_tones_distinguish_comments_keywords_and_code() {
+        assert_eq!(line_tone("-- comment", true), Tone::Dim);
+        assert_eq!(line_tone("function on_note(e)", true), Tone::Accent);
+        assert_eq!(line_tone("  play_note(60, 100, 0, -1)", true), Tone::Ink);
+        assert_eq!(line_tone("{ ksp comment }", false), Tone::Dim);
+        assert_eq!(line_tone("on init", false), Tone::Accent);
+    }
 }

@@ -3,7 +3,7 @@ use std::collections::hash_map::Entry;
 use super::*;
 
 /// How pointer hit-testing tests a widget that draws an image.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum HitShape {
     /// The widget's bounding rectangle.
     #[default]
@@ -13,7 +13,7 @@ pub enum HitShape {
 }
 
 /// How an image scales within its drawn bounding rectangle.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ImageFit {
     /// Stretch non-uniformly to fill the target rectangle.
     #[default]
@@ -27,7 +27,7 @@ pub enum ImageFit {
 }
 
 /// A bitmap a widget is drawn with, and what it is for.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ImageUse {
     pub asset: AssetRef,
     pub role: Role,
@@ -65,7 +65,7 @@ impl ImageUse {
 }
 
 /// What an image does for its widget; decides what [`Presentation::Kontra`] keeps.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Role {
     /// Static artwork kept in both presentations (panel/label background, logo).
     Background,
@@ -88,14 +88,14 @@ impl Role {
 }
 
 /// A file the interface draws with, loaded on demand by the renderer.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Asset {
     /// Library-relative resource path, e.g. `"pictures/knob_big.png"`.
     pub path: String,
     pub kind: AssetKind,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum AssetKind {
     Image(ImageMeta),
     BitmapFont,
@@ -103,7 +103,7 @@ pub enum AssetKind {
 }
 
 /// Layout of an image, from source metadata.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ImageMeta {
     pub frames: u32,
     pub axis: Orientation,
@@ -142,7 +142,7 @@ pub fn kontakt_picture_frame(on: bool, held: bool, hovered: bool, frames: usize)
 }
 
 /// Fixed edges of a stretchable image, in pixels.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Margins {
     pub top: u32,
     pub bottom: u32,
@@ -150,7 +150,7 @@ pub struct Margins {
     pub right: u32,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TextStyle {
     pub font: Font,
     /// Pixel size; `None` for the font's own.
@@ -163,7 +163,7 @@ pub struct TextStyle {
     pub align: Align,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum Font {
     /// The renderer's interface face.
     #[default]
@@ -177,7 +177,7 @@ pub enum Font {
     File(AssetRef),
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Align {
     Left,
     #[default]
@@ -185,7 +185,7 @@ pub enum Align {
     Right,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Rgba {
     pub r: u8,
     pub g: u8,
@@ -205,7 +205,7 @@ impl Rgba {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Size {
     pub width: f64,
     pub height: f64,
@@ -217,7 +217,7 @@ impl Size {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Rect {
     pub x: f64,
     pub y: f64,
@@ -252,21 +252,21 @@ impl Rect {
 }
 
 /// Source UI meaning with no IR representation, e.g. an unknown control property.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Unsupported {
     pub widget: Option<WidgetRef>,
     pub feature: String,
     pub value: String,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MenuItem {
     pub text: String,
     pub value: i32,
     pub visible: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MenuNode {
     pub label: String,
     pub item_index: Option<usize>,
@@ -367,7 +367,7 @@ pub fn menu_hierarchy(items: &[MenuItem]) -> Result<Vec<MenuNode>, MenuHierarchy
 }
 
 /// How a click inside a note trigger derives its MIDI velocity (`1..=127`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum VelocityFrom {
     /// Fixed MIDI velocity (clamped to `1..=127`).
     Fixed(u8),
@@ -407,7 +407,7 @@ impl VelocityFrom {
 }
 
 /// What a widget shows and edits.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum Binding {
     #[default]
     None,
@@ -435,10 +435,14 @@ pub enum Binding {
     Cc {
         cc: u8,
     },
+    /// Switches the active interface page (native multi-page Performance UIs).
+    SwitchPage(PageRef),
+    /// Drives a native `.kontra` performance macro (`0..`).
+    Macro(u16),
 }
 
 /// Which files a file selector lists.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Files {
     #[default]
     Any,
@@ -470,7 +474,7 @@ impl Files {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Orientation {
     #[default]
     Vertical,

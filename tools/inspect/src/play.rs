@@ -47,12 +47,7 @@ fn run_events(
 ) -> Result<(Value, String)> {
     let end = events.last().map_or(0, |e| e.frame);
     ensure!(end <= u64::from(RATE) * 3600, "scenario exceeds one hour");
-    let last_off = events
-        .iter()
-        .filter(|e| e.description.get("type").and_then(Value::as_str) == Some("note_off"))
-        .map(|e| e.frame)
-        .max()
-        .context("scenario needs a note-off")?;
+    let last_off = scenario_tail_anchor(&events)?;
     let stop = end.max(last_off + TAIL_SECONDS * u64::from(RATE));
     let load_start = std::time::Instant::now();
     let mut ir = kontra_host::instrument::read(path)
@@ -89,9 +84,17 @@ fn run_events(
         .iter()
         .map(|g| g.zones.iter().map(|z| z.sample).collect())
         .collect();
-    // KSP sources by slot, to name the array a runtime fault hit.
-    let sources: Vec<Option<String>> = (ir.scripts.iter())
-        .map(|s| (s.dialect == kontra_engine::ir::Dialect::Ksp).then(|| s.source.clone()))
+    // KSP sources and optional `.nckp` performance views by slot, so fault PCs
+    // compile identically to the host and name variables/arrays accurately.
+    let sources: Vec<Option<KspSource>> = (ir.scripts.iter())
+        .map(|s| {
+            (s.dialect == kontra_engine::ir::Dialect::Ksp).then(|| KspSource {
+                source: s.source.clone(),
+                view: kontra_host::perf_view::find(&s.data).map(|(_, v)| v),
+                player: s.player,
+                container: s.container.clone(),
+            })
+        })
         .collect();
     let mut store = Store::new(StoreConfig::DEFAULT).context("creating sample store")?;
     let loaded = kontra_host::instrument::build(ir, RATE, &mut store);
@@ -749,51 +752,219 @@ fn thread_faults() -> (i64, i64) {
     (0, 0)
 }
 
-/// Each script's runtime faults; the first out-of-range array by name.
-fn faults(all: &[kontra_engine::Faults], sources: &[Option<String>]) -> Vec<Value> {
-    let compiled: Vec<Option<kontra_ksp::Script>> = (sources.iter())
-        .map(|s| kontra_ksp::compile(s.as_deref()?, &[]).ok())
-        .collect();
-    let name = |script: &kontra_ksp::Script, cell: u32, text: bool| -> Option<String> {
-        script.variables.iter().find_map(|v| {
-            let (b, len, t) = match v.cells {
-                kontra_ksp::Cells::Int { base, len } | kontra_ksp::Cells::Real { base, len } => {
-                    (base, len, false)
-                }
-                kontra_ksp::Cells::Text { base, len } => (base, len, true),
-                _ => return None,
-            };
-            (t == text && (b..b + len.max(1)).contains(&cell)).then(|| format!("{}[{len}]", v.name))
-        })
+/// Frame from which the render tail is measured: the last `note_off` when
+/// present, otherwise the last event frame (for pure-CC or one-shot scenarios).
+fn scenario_tail_anchor(events: &[scenario::Input]) -> Result<u64> {
+    let last_event = events
+        .iter()
+        .map(|e| e.frame)
+        .max()
+        .context("scenario has no events")?;
+    let last_off = events
+        .iter()
+        .filter(|e| e.description.get("type").and_then(Value::as_str) == Some("note_off"))
+        .map(|e| e.frame)
+        .max();
+    Ok(last_off.unwrap_or(last_event))
+}
+
+struct KspSource {
+    source: String,
+    view: Option<kontra_host::perf_view::View>,
+    player: bool,
+    container: Option<std::path::PathBuf>,
+}
+
+fn cell_name(script: &kontra_ksp::Script, cell: u32, text: bool) -> Option<String> {
+    script.variables.iter().find_map(|v| {
+        let (b, len, t) = match v.cells {
+            kontra_ksp::Cells::Int { base, len } | kontra_ksp::Cells::Real { base, len } => {
+                (base, len, false)
+            }
+            kontra_ksp::Cells::Text { base, len } => (base, len, true),
+            _ => return None,
+        };
+        (t == text && (b..b + len.max(1)).contains(&cell)).then(|| format!("{}[{len}]", v.name))
+    })
+}
+
+fn poly_name(script: &kontra_ksp::Script, idx: u16) -> Option<String> {
+    script.variables.iter().find_map(|v| match v.cells {
+        kontra_ksp::Cells::Poly(p) if p == idx => Some(v.name.to_string()),
+        _ => None,
+    })
+}
+
+/// Resolves a fused VM operand (`Src::Cell(n)` / `Src::Poly(n)`) to its KSP variable name.
+fn format_src(script: &kontra_ksp::Script, src: &impl std::fmt::Debug) -> String {
+    let raw = format!("{src:?}");
+    if let Some(cell) = raw
+        .strip_prefix("Cell(")
+        .and_then(|s| s.strip_suffix(')'))
+        .and_then(|s| s.parse::<u32>().ok())
+    {
+        return cell_name(script, cell, false).unwrap_or(raw);
+    }
+    if let Some(poly) = raw
+        .strip_prefix("Poly(")
+        .and_then(|s| s.strip_suffix(')'))
+        .and_then(|s| s.parse::<u16>().ok())
+    {
+        return poly_name(script, poly).unwrap_or(raw);
+    }
+    raw
+}
+
+/// Formats one VM instruction with KSP variable and array names resolved across
+/// both plain and fused ops.
+fn format_op(script: &kontra_ksp::Script, op: &kontra_engine::Op) -> String {
+    use kontra_engine::Op;
+    let arr = |base: u32, text: bool| {
+        cell_name(script, base, text).unwrap_or_else(|| format!("Cell({base})"))
     };
+    match op {
+        Op::Load(n) => cell_name(script, *n, false).unwrap_or_else(|| format!("{op:?}")),
+        Op::Store(n) => cell_name(script, *n, false)
+            .map_or_else(|| format!("{op:?}"), |v| format!("Store({v})")),
+        Op::LoadAt { base, .. } => {
+            cell_name(script, *base, false).map_or_else(|| format!("{op:?}"), |n| format!("{n}[]"))
+        }
+        Op::StoreAt { base, .. } => cell_name(script, *base, false)
+            .map_or_else(|| format!("{op:?}"), |n| format!("StoreAt({n}[])")),
+        Op::LoadPoly(n) => poly_name(script, *n).unwrap_or_else(|| format!("{op:?}")),
+        Op::StorePoly(n) => {
+            poly_name(script, *n).map_or_else(|| format!("{op:?}"), |v| format!("StorePoly({v})"))
+        }
+        Op::StorePolyDefault(n) => poly_name(script, *n)
+            .map_or_else(|| format!("{op:?}"), |v| format!("StorePolyDefault({v})")),
+        Op::TLoad(n) => cell_name(script, *n, true).unwrap_or_else(|| format!("{op:?}")),
+        Op::TStore(n) => cell_name(script, *n, true)
+            .map_or_else(|| format!("{op:?}"), |v| format!("TStore({v})")),
+        Op::TLoadAt { base, .. } => {
+            cell_name(script, *base, true).map_or_else(|| format!("{op:?}"), |n| format!("{n}[]"))
+        }
+        Op::TStoreAt { base, .. } => cell_name(script, *base, true)
+            .map_or_else(|| format!("{op:?}"), |n| format!("TStoreAt({n}[])")),
+        Op::BinTop { bin, b } => format!("BinTop({bin:?}, {})", format_src(script, b)),
+        Op::Bin { bin, a, b } => format!(
+            "Bin({bin:?}, {}, {})",
+            format_src(script, a),
+            format_src(script, b)
+        ),
+        Op::BinTo { bin, a, b, to } => format!(
+            "BinTo({bin:?}, {}, {} -> {})",
+            format_src(script, a),
+            format_src(script, b),
+            format_src(script, to)
+        ),
+        Op::Branch { cmp, a, b, to } => format!(
+            "Branch({cmp:?}, {}, {} -> {to})",
+            format_src(script, a),
+            format_src(script, b)
+        ),
+        Op::BranchTop { cmp, b, to } => {
+            format!("BranchTop({cmp:?}, {} -> {to})", format_src(script, b))
+        }
+        Op::LoadAtCell { base, i, .. } => format!(
+            "LoadAtCell({}[{}])",
+            arr(*base, false),
+            cell_name(script, *i, false).unwrap_or_else(|| format!("Cell({i})"))
+        ),
+        Op::LoadAtBin {
+            base, bin, a, b, ..
+        } => format!(
+            "LoadAtBin({}[], {bin:?}, {}, {})",
+            arr(*base, false),
+            format_src(script, a),
+            format_src(script, b)
+        ),
+        Op::LoadAtTop { base, bin, b, .. } => format!(
+            "LoadAtTop({}[], {bin:?}, {})",
+            arr(*base, false),
+            format_src(script, b)
+        ),
+        Op::BinStore { bin, to } => format!("BinStore({bin:?} -> {})", format_src(script, to)),
+        Op::NextTurn { x, by, top, .. } => {
+            format!("NextTurn({}, {by:+} -> {top})", format_src(script, x))
+        }
+        Op::CmpTop { cmp, b } => format!("CmpTop({cmp:?}, {})", format_src(script, b)),
+        Op::CmpTopAnd { cmp, b } => format!("CmpTopAnd({cmp:?}, {})", format_src(script, b)),
+        Op::AndTopJump { b, to } => format!("AndTopJump({} -> {to})", format_src(script, b)),
+        Op::StoreAtSrc { base, v, .. } => {
+            format!(
+                "StoreAtSrc({}[], {})",
+                arr(*base, false),
+                format_src(script, v)
+            )
+        }
+        _ => format!("{op:?}"),
+    }
+}
+
+/// Disassembles the window leading up to and including `pc`, marking the
+/// faulting instruction with `=>`.
+fn disassemble_at_pc(script: &kontra_ksp::Script, pc: u32) -> Option<String> {
+    let ops: Vec<String> = (pc.saturating_sub(8)..=pc)
+        .filter_map(|p| {
+            let op = script.program.code.get(p as usize)?;
+            let formatted = format_op(script, op);
+            Some(if p == pc {
+                format!("=> {formatted}")
+            } else {
+                formatted
+            })
+        })
+        .collect();
+    (!ops.is_empty()).then(|| ops.join(" "))
+}
+
+fn has_faults(f: &kontra_engine::Faults) -> bool {
+    f.divide_by_zero
+        + f.out_of_range
+        + f.stack_overflow
+        + f.loop_limits
+        + f.no_coroutine
+        + f.bad_code
+        > 0
+}
+
+/// Each script's runtime faults; the first out-of-range array and divide-by-zero
+/// instruction window with variable names resolved.
+fn faults(all: &[kontra_engine::Faults], sources: &[Option<KspSource>]) -> Vec<Value> {
+    if !all.iter().any(has_faults) {
+        return Vec::new();
+    }
+    let mut conditions = Vec::<String>::new();
+    let mut origin: Option<(bool, Option<&std::path::Path>)> = None;
+    let compiled: Vec<Option<kontra_ksp::Script>> = sources
+        .iter()
+        .map(|slot| {
+            let s = slot.as_ref()?;
+            let scope = (s.player, s.container.as_deref());
+            if origin.as_ref() != Some(&scope) {
+                conditions.clear();
+                origin = Some(scope);
+            }
+            let set: Vec<&str> = conditions.iter().map(String::as_str).collect();
+            let view: Vec<_> = s
+                .view
+                .iter()
+                .flat_map(|v| &v.controls)
+                .map(|c| (c.name.as_str(), c.kind, c.params.as_slice()))
+                .collect();
+            let script = kontra_ksp::compile_with_view(&s.source, &set, &view).ok()?;
+            conditions.clone_from(&script.conditions);
+            Some(script)
+        })
+        .collect();
     let array =
-        |slot: usize, base: u32, text: bool| name(compiled.get(slot)?.as_ref()?, base, text);
-    // The ops that pushed the divisor, their cells named.
+        |slot: usize, base: u32, text: bool| cell_name(compiled.get(slot)?.as_ref()?, base, text);
     let divisor = |slot: usize, pc: u32| -> Option<String> {
         let script = compiled.get(slot)?.as_ref()?;
-        let ops: Vec<String> = (pc.saturating_sub(8)..pc)
-            .filter_map(|p| script.program.code.get(p as usize))
-            .map(|op| match op {
-                kontra_engine::Op::Load(n) => {
-                    name(script, *n, false).unwrap_or_else(|| format!("{op:?}"))
-                }
-                kontra_engine::Op::LoadAt { base, .. } => name(script, *base, false)
-                    .map_or_else(|| format!("{op:?}"), |n| format!("{n}[]")),
-                _ => format!("{op:?}"),
-            })
-            .collect();
-        Some(ops.join(" "))
+        disassemble_at_pc(script, pc)
     };
     (all.iter().enumerate())
-        .filter(|(_, f)| {
-            f.divide_by_zero
-                + f.out_of_range
-                + f.stack_overflow
-                + f.loop_limits
-                + f.no_coroutine
-                + f.bad_code
-                > 0
-        })
+        .filter(|(_, f)| has_faults(f))
         .map(|(slot, f)| {
             let first = f.first_out_of_range.map(
                 |(base, text, index)| json!({"array": array(slot, base, text), "index": index}),
@@ -889,5 +1060,159 @@ mod tests {
         assert!(!has_wallpaper(&tree(w / 2. - 1., h, false)));
         assert!(!has_wallpaper(&tree(w, h / 2. - 1., false)));
         assert!(!has_wallpaper(&tree(w, h, true)));
+    }
+
+    #[test]
+    fn scenario_tail_anchor_supports_pure_cc_and_note_off_scenarios() {
+        use super::{scenario, scenario_tail_anchor};
+        use kontra_engine::{Event, HostPattern};
+        use serde_json::json;
+
+        // Pure-CC scenario (e.g. SFZ `on_locc64` pedal triggers): falls back to last event frame.
+        let pure_cc = vec![
+            scenario::Input {
+                frame: 0,
+                event: Event::midi1(0xB0, 64, 127),
+                description: json!({"type": "cc", "cc": 64, "value": 127}),
+            },
+            scenario::Input {
+                frame: 24_000,
+                event: Event::midi1(0xB0, 64, 0),
+                description: json!({"type": "cc", "cc": 64, "value": 0}),
+            },
+        ];
+        assert_eq!(scenario_tail_anchor(&pure_cc).ok(), Some(24_000));
+
+        // Note scenario with note_off followed by trailing CC: anchors at last note_off.
+        let with_note_off = vec![
+            scenario::Input {
+                frame: 12_000,
+                event: Event::NoteOff(HostPattern {
+                    port: 0,
+                    channel: 0,
+                    key: 60,
+                    id: -1,
+                    clap: true,
+                }),
+                description: json!({"type": "note_off", "key": 60, "velocity": 100}),
+            },
+            scenario::Input {
+                frame: 48_000,
+                event: Event::midi1(0xB0, 1, 64),
+                description: json!({"type": "cc", "cc": 1, "value": 64}),
+            },
+        ];
+        assert_eq!(scenario_tail_anchor(&with_note_off).ok(), Some(12_000));
+
+        // Empty scenario still fails cleanly.
+        assert!(scenario_tail_anchor(&[]).is_err());
+    }
+
+    #[test]
+    fn faults_marks_pc_op_and_resolves_fused_src_cells_and_perf_view() {
+        use super::{KspSource, faults};
+        use kontra_engine::{Faults, Op};
+        use kontra_host::perf_view::{View, ViewControl};
+
+        // Mirrors the board#42 expression where `BinTop { bin: Mul, b: Cell(n) }`
+        // precedes `IDiv`, plus a `.nckp` performance view control variable and
+        // a fused `LoadAtBin` array expression.
+        let source = r#"
+on init
+  load_performance_view("test")
+  declare %lut[4] := (0, 1, 2, 3)
+  declare $idx := 1
+  declare $ve_splits := 2
+  declare $result
+  $result := 100 / (128 / $ve_splits * $pv_switch)
+  $result := 100 / %lut[$idx + $ve_splits]
+end on
+"#;
+        let view = View {
+            controls: vec![ViewControl {
+                name: "$pv_switch".into(),
+                kind: kontra_ksp::ControlKind::Switch,
+                params: Vec::new(),
+                ints: Vec::new(),
+                texts: Vec::new(),
+                parent: None,
+                menu: Vec::new(),
+            }],
+            ..View::default()
+        };
+        let compiled = kontra_ksp::compile_with_view(
+            source,
+            &[],
+            &[("$pv_switch", kontra_ksp::ControlKind::Switch, &[])],
+        );
+        assert!(compiled.is_ok(), "test KSP script should compile");
+        let Ok(script) = compiled else {
+            return;
+        };
+        let idiv_pcs: Vec<u32> = script
+            .program
+            .code
+            .iter()
+            .enumerate()
+            .filter_map(|(i, op)| matches!(op, Op::IDiv).then(|| u32::try_from(i).ok())?)
+            .collect();
+        // Expect 3 IDivs: `128 / $ve_splits`, `100 / (...)`, and `100 / %lut[...]`.
+        assert!(
+            idiv_pcs.len() >= 3,
+            "expected at least 3 IDiv ops, got {idiv_pcs:?}"
+        );
+
+        let check_pc = |pc: u32| -> String {
+            let f = Faults {
+                divide_by_zero: 1,
+                first_divide_by_zero: Some(pc),
+                ..Faults::default()
+            };
+            let report = faults(
+                &[f],
+                &[Some(KspSource {
+                    source: source.into(),
+                    view: Some(view.clone()),
+                    player: false,
+                    container: None,
+                })],
+            );
+            report
+                .first()
+                .and_then(|v| v.get("divisor"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_owned()
+        };
+
+        // Second IDiv: outer division after fused `BinTop(Mul, $pv_switch[1])`.
+        let outer_div = idiv_pcs.get(1).copied().map(check_pc).unwrap_or_default();
+        assert!(
+            outer_div.ends_with("=> IDiv"),
+            "expected faulting instruction marked with `=> IDiv`, got: {outer_div}"
+        );
+        assert!(
+            outer_div.contains("$pv_switch"),
+            "expected fused Src::Cell variable `$pv_switch` resolved via perf view, got: {outer_div}"
+        );
+        assert!(
+            !outer_div.contains("Cell("),
+            "expected no raw Cell(...) left unresolved, got: {outer_div}"
+        );
+
+        // Third IDiv: division by fused `LoadAtBin(%lut[4][], Add, $idx[1], $ve_splits[1])`.
+        let lut_div = idiv_pcs.get(2).copied().map(check_pc).unwrap_or_default();
+        assert!(
+            lut_div.ends_with("=> IDiv"),
+            "expected faulting instruction marked with `=> IDiv`, got: {lut_div}"
+        );
+        assert!(
+            lut_div.contains("%lut") && lut_div.contains("$idx") && lut_div.contains("$ve_splits"),
+            "expected LoadAtBin array & Src::Cell operands resolved, got: {lut_div}"
+        );
+        assert!(
+            !lut_div.contains("Cell("),
+            "expected no raw Cell(...) left unresolved, got: {lut_div}"
+        );
     }
 }

@@ -61,9 +61,10 @@ jobs:
           else
             python3 tools/plan/plan.py scope "$task" --base "origin/$BASE_REF"
           fi
-      - name: Debt ratchet and size limits
+      - name: Debt ratchet, dependency DAG, zero-DRM gate, and size limits
         run: |
           cargo run -p xtask -- debt --check
+          cargo run -p xtask -- deps-check
           cargo run -p xtask -- size --check
 
   merged:

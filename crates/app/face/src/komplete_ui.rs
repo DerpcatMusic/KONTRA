@@ -815,22 +815,7 @@ fn default_size(kind: &str) -> (f64, f64) {
 }
 
 fn parse_color(s: &str) -> Option<ui::Rgba> {
-    let hex = s
-        .trim()
-        .strip_prefix('#')
-        .or_else(|| s.trim().strip_prefix("0x"))
-        .or_else(|| s.trim().strip_prefix("0X"))?;
-    let v = u32::from_str_radix(hex, 16).ok()?;
-    if hex.len() == 8 {
-        Some(ui::Rgba {
-            r: ((v >> 16) & 0xFF) as u8,
-            g: ((v >> 8) & 0xFF) as u8,
-            b: (v & 0xFF) as u8,
-            a: ((v >> 24) & 0xFF) as u8,
-        })
-    } else {
-        Some(ui::Rgba::rgb(v & 0xFF_FFFF))
-    }
+    crate::color::parse_color_prefixed(s)
 }
 
 #[cfg(test)]

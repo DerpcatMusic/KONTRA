@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use kontra_host::state::{Saved, SavedPart};
 use kontra_ui::app::{App, FilePick, PartTab, Sheet, Tab};
 use kontra_ui_model::Presentation;
+use morf_kit_shell::ShellModal;
 
 /// The KSP UI probe instruments the rack loads: every control type, and
 /// skins, frames and wallpapers.
@@ -117,9 +118,15 @@ pub(crate) fn cases() -> Vec<Case> {
             }
         }));
     }
+    for (modal, name) in [
+        (ShellModal::Settings, "settings"),
+        (ShellModal::About, "about"),
+    ] {
+        all.push(case(format!("sheet-{name}"), move |app| {
+            app.shell.open(modal)
+        }));
+    }
     for (sheet, name) in [
-        (Sheet::Settings, "settings"),
-        (Sheet::About, "about"),
         (Sheet::SavePreset(0), "save-preset"),
         (Sheet::RenamePreset(0), "rename-preset"),
         (Sheet::DeletePreset(0), "delete-preset"),

@@ -3,9 +3,8 @@
 //! `.kontra` files inside the presets directory.
 
 use std::collections::BTreeMap;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -230,37 +229,6 @@ fn library_dir(folder: &Path, library: &str) -> io::Result<PathBuf> {
     }
 }
 
-/// Exclusively creates `path`, writes and syncs `bytes`, removing `path` on error.
-fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut file = std::fs::File::create_new(path)?;
-    let done = file.write_all(bytes).and_then(|()| file.sync_all());
-    if done.is_err() {
-        drop(file);
-        let _ = std::fs::remove_file(path);
-    }
-    done
-}
-
-fn written(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<PathBuf> {
-    static SAVES: AtomicU64 = AtomicU64::new(0);
-    let n = SAVES.fetch_add(1, Ordering::Relaxed);
-    let temp = dir.join(format!(".{name}.{}.{n}.tmp", std::process::id()));
-    write_new(&temp, bytes).map(|()| temp)
-}
-
-/// Hard-links `temp` to `path`, falling back to exclusive creation on filesystems without links.
-fn created(
-    temp: &Path,
-    path: &Path,
-    bytes: &[u8],
-    link: impl Fn(&Path, &Path) -> io::Result<()>,
-) -> io::Result<()> {
-    match link(temp, path) {
-        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => write_new(path, bytes),
-        linked => linked,
-    }
-}
-
 /// Writes `preset` as `name` of `library`; returns its path.
 ///
 /// # Errors
@@ -278,19 +246,12 @@ pub fn save(
     if u64::try_from(bytes.len()).map_or(true, |n| n > LIMIT) {
         return Err(invalid("preset larger than a preset file may be"));
     }
-    std::fs::create_dir_all(&dir)?;
     let path = dir.join(format!("{name}.{EXTENSION}"));
-    let temp = written(&dir, name, &bytes)?;
-    let placed = match overwrite {
-        Overwrite::Create => created(&temp, &path, &bytes, |from, to| {
-            std::fs::hard_link(from, to)
-        }),
-        Overwrite::Replace => std::fs::rename(&temp, &path),
-    };
-    if overwrite == Overwrite::Create || placed.is_err() {
-        let _ = std::fs::remove_file(&temp);
+    match overwrite {
+        Overwrite::Create => moose_core::file::create_new(&path, bytes)?,
+        Overwrite::Replace => moose_core::file::write(&path, bytes)?,
     }
-    placed.map(|()| path)
+    Ok(path)
 }
 
 /// The user preset at `path`; None for any other file.
@@ -361,12 +322,14 @@ pub fn list(folder: &Path, library: &str) -> Vec<PathBuf> {
 }
 
 /// Kontakt's `User Content` snapshot folder.
+#[cfg(feature = "compat")]
 #[must_use]
 pub fn kontakt_folder() -> Option<PathBuf> {
     Some(dirs::document_dir()?.join("Native Instruments/User Content"))
 }
 
 /// Kontakt user snapshots (`<folder>/<instrument>/*.nksn`) for `instruments`, sorted.
+#[cfg(feature = "compat")]
 #[must_use]
 pub fn snapshots<'a>(
     folder: &Path,
@@ -404,6 +367,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "compat")]
     #[test]
     fn kontakts_user_snapshots_list_by_instrument_name() {
         let root =
@@ -492,25 +456,5 @@ mod tests {
         assert!(delete(&folder, &path).is_ok() && delete(&folder, &bright).is_ok());
         assert!(list(&folder, "Una/Corda").is_empty() && outside.exists());
         assert!(ours(Path::new("a.KONTRA")) && !ours(Path::new("a.nki")));
-    }
-
-    /// Without hard links the file is created in place, and a name that is
-    /// taken is still refused.
-    #[test]
-    fn a_new_preset_is_created_where_files_cannot_be_linked() {
-        let root =
-            Scratch(std::env::temp_dir().join(format!("kontra-nolink-{}", std::process::id())));
-        std::fs::create_dir_all(&root.0).unwrap();
-        let (temp, path) = (root.0.join("t.tmp"), root.0.join("New.kontra"));
-        std::fs::write(&temp, b"new").unwrap();
-        let unlinkable = |_: &Path, _: &Path| Err(io::Error::from(io::ErrorKind::Unsupported));
-        created(&temp, &path, b"new", unlinkable).unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), b"new");
-        let taken = created(&temp, &path, b"other", unlinkable);
-        assert_eq!(
-            taken.map_err(|e| e.kind()),
-            Err(io::ErrorKind::AlreadyExists)
-        );
-        assert_eq!(std::fs::read(&path).unwrap(), b"new");
     }
 }

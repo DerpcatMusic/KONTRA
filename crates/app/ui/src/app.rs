@@ -18,22 +18,29 @@ mod tidy;
 
 pub use kontra_ui_model::Presentation;
 pub use preset::{PresetEdit, USER};
-pub use settings::{OVERLAY_SCRIM_ID, PopupOutput, Release, changelog, popup_view, sync_popup_app};
+pub use settings::{Release, changelog, mirror, page};
 pub use sound::{Envelope, Filter, Lower, Param, Pass, Sound};
 
 use kontra_ui_model::Interface;
 use morf::{col, dsl::*, fits, row, runtime::*, stack};
 
+use morf_kit::behavior::{Cx, DragValue};
+use morf_kit_shell::{Shell, ShellModal};
+
 use crate::Pictures;
 use crate::keyboard::{self, Keys, note_name};
 use crate::kit::{
-    self, Icon, Response, Role, Tone, button, dim, hstrip, htight, icon_button, mono_cap, on_plane,
-    rule, scrim_backdrop, section, strip, tab, tone_box,
+    self, Icon, Response, Role, Tone, button, dim, hhair, hstrip, htight, icon_button, mono_cap,
+    on_plane, rule, scrim_backdrop, section, tab,
 };
 use crate::theme::{CONTROL, HAIR, MARK, SIDEBAR, SPACE, TEXT, TIGHT, secondary};
-use kontra_design::{a11y_role, activated};
+use kontra_design::{a11y_role, activated, seam, tally};
 
 const DESIGN_WIDTH: f64 = 1180.;
+/// The header strip.
+const BAR: f32 = CONTROL + 2. * TIGHT;
+/// The piano strip under the work area.
+const KEYBED: f32 = CONTROL * 2.;
 const BROWSER_SHARE: f64 = 0.25;
 
 /// Interface scales on offer, in percent.
@@ -89,6 +96,7 @@ pub struct App {
     pub build: Build,
     pub folders: Vec<LibraryFolder>,
     pub scan: Option<ScanProgress>,
+    pub scan_summary: Option<ScanSummary>,
     pub scan_issues: Vec<String>,
     pub snapshot_folder: (String, Option<bool>),
     pub width: f64,
@@ -114,13 +122,24 @@ pub struct App {
     pub bpm_text: String,
     /// Whether this instance owns its tempo (standalone runner).
     pub bpm_editable: bool,
-    /// Persistent UI state for `morf_kit_shell::settings_panel` (includes
-    /// the opt-out anonymous diagnostics preference, enabled by default).
-    pub settings_state: morf_kit_shell::SettingsState,
-    /// Persistent UI state for `morf_kit_shell::about_modal` (clipboard latch).
-    pub about_state: morf_kit_shell::AboutState,
-    /// Persistent UI state for `morf_kit_shell::diagnostics_panel` (clipboard latch).
-    pub diagnostics_state: morf_kit_shell::DiagnosticsState,
+    /// Settings, About and Diagnostics.
+    pub shell: Shell,
+    pub surfaces: Surfaces,
+    /// Per-instance UI colour look (never shared via process-global state).
+    pub look: crate::theme::Look,
+}
+
+/// Where the surfaces of [`App::shell`] show.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Surfaces {
+    /// Over the editor, drawn by [`view`].
+    #[default]
+    Here,
+    /// Where the program around the editor puts them; it closes [`App::shell`] when it takes over.
+    Host {
+        /// Whether one lies over the editor.
+        over: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,9 +151,11 @@ pub enum Loading {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Library {
     pub name: String,
+    pub dir: String,
     pub format: Format,
     pub protection: Protection,
     pub presets: Vec<String>,
+    pub preset_paths: Vec<String>,
     pub recalls: Vec<usize>,
     pub starred: bool,
     pub favorites: Vec<usize>,
@@ -160,18 +181,76 @@ impl Protection {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Format {
+    Kontra,
+    Sfz,
+    Sf2,
+    DecentSampler,
+    Hydrogen,
+    Samples,
     #[default]
     Kontakt,
     Uvi,
     Toontrack,
+    Ample,
+}
+
+impl Format {
+    /// All formats in canonical filter chip order.
+    pub const ALL: [Self; 10] = [
+        Self::Kontakt,
+        Self::Uvi,
+        Self::Ample,
+        Self::Toontrack,
+        Self::Kontra,
+        Self::Sfz,
+        Self::Sf2,
+        Self::DecentSampler,
+        Self::Hydrogen,
+        Self::Samples,
+    ];
+
+    /// Human-readable label for chips, scan summaries, and menus.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Kontra => "KONTRA",
+            Self::Sfz => "SFZ",
+            Self::Sf2 => "SoundFont",
+            Self::DecentSampler => "Decent Sampler",
+            Self::Hydrogen => "Hydrogen",
+            Self::Samples => "Samples",
+            Self::Kontakt => "Kontakt",
+            Self::Uvi => "UVI",
+            Self::Toontrack => "Toontrack",
+            Self::Ample => "Ample",
+        }
+    }
+
+    /// Short compact pill tag for unified library rows/cards.
+    #[must_use]
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::Kontra => "KTR",
+            Self::Sfz => "SFZ",
+            Self::Sf2 => "SF2",
+            Self::DecentSampler => "DS",
+            Self::Hydrogen => "H2",
+            Self::Samples => "WAV",
+            Self::Kontakt => "NK",
+            Self::Uvi => "UVI",
+            Self::Toontrack => "SD",
+            Self::Ample => "AMP",
+        }
+    }
 }
 
 #[derive(Debug, Default)]
 pub struct Part {
     pub name: String,
     pub library: String,
+    pub file_path: Option<String>,
     pub preset: Option<usize>,
     pub modified: bool,
     pub channel: u8,
@@ -286,6 +365,41 @@ pub struct ScanProgress {
     pub machine: bool,
 }
 
+/// Structured per-format summary shown in the dismissible browser scan banner.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScanSummary {
+    pub id: u64,
+    pub root_name: String,
+    pub total_libraries: usize,
+    pub total_patches: usize,
+    /// Per-format `(format, libraries, patches)` breakdown.
+    pub by_format: Vec<(Format, usize, usize)>,
+}
+
+impl ScanSummary {
+    /// Formats a concise one-line scan summary for the browser banner.
+    #[must_use]
+    pub fn format_banner(&self) -> String {
+        if self.by_format.is_empty() {
+            return format!("Scanned {} \u{2014} 0 libraries found", self.root_name);
+        }
+        let breakdown = self
+            .by_format
+            .iter()
+            .map(|(fmt, libs, patches)| {
+                let lbl = fmt.label();
+                if *patches > 0 {
+                    format!("{libs} {lbl} ({patches})")
+                } else {
+                    format!("{libs} {lbl}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" \u{b7} ");
+        format!("Scanned {} \u{2014} {breakdown}", self.root_name)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Stats {
     pub cpu: f64,
@@ -307,6 +421,7 @@ pub enum Tab {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Tiles {
     #[default]
+    Compact,
     Grid,
     Cards,
 }
@@ -363,6 +478,7 @@ pub struct View {
     pub last: Vec<(usize, usize)>,
     pub reveal: bool,
     pub folder: Vec<String>,
+    pub dismissed_scan_summary: Option<u64>,
     pub sheet: Option<Sheet>,
     pub preset_name: String,
     pub select_name: bool,
@@ -383,7 +499,8 @@ pub struct View {
     pub report_search: String,
     pub report_open: Option<usize>,
     pub report_developer: bool,
-    pub grip: Option<(String, usize)>,
+    /// Where the held articulation is now.
+    pub grip: usize,
     pub picked: Option<(usize, usize)>,
     pub clicked: Option<std::time::Instant>,
     pub mapping_group: Option<usize>,
@@ -405,12 +522,6 @@ pub struct View {
     pub face_scale: usize,
     pub face_look: Presentation,
     pub editor_selection: kontra_protocol::edit::EditorSelection,
-    /// Unified active-modal coordinator for Settings, About, and Diagnostics.
-    pub shell: morf_kit_shell::PluginShellOverlay,
-    /// When `true`, `Settings`, `About`, and `Diagnostics` are hosted in native OS
-    /// floating popup windows by the plugin shell rather than embedded inside the
-    /// main window's [`morf_kit_shell::PluginShellOverlay`].
-    pub native_popups: bool,
 }
 
 impl View {
@@ -421,7 +532,6 @@ impl View {
             return true;
         }
         if self.sheet.take().is_some() {
-            self.shell.close();
             self.esc_consumed = true;
             return true;
         }
@@ -445,9 +555,6 @@ pub enum OpenFx {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Sheet {
-    Settings,
-    About,
-    Diagnostics,
     SavePreset(usize),
     RenamePreset(usize),
     DeletePreset(usize),
@@ -743,18 +850,18 @@ pub enum Action {
         widget: usize,
         area_idx: i32,
     },
-    /// Updates whether anonymous diagnostics auto-upload is enabled (opt-out toggle).
-    DiagnosticsEnabled(bool),
-    /// Opens an external `http(s)://` URL in the user's browser off the UI thread.
-    OpenUrl(String),
     /// Reveals a file or directory in the platform's file manager off the UI thread.
     RevealPath(String),
 }
 
 /// The editor for `app`, and what the user did.
 pub fn view(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
+    kontra_design::with_look(app.look, || view_inner(ui, app))
+}
+
+fn view_inner(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
     let mut out = Vec::new();
-    crate::theme::sync(ui);
+    app.look.sync(ui);
     match ui
         .rect("kontra-root")
         .map(|r| f64::from(r.w))
@@ -789,12 +896,11 @@ pub fn view(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
         );
         middle.push(edge(ui));
     }
-    let native_sheet = app.view.native_popups
-        && matches!(
-            app.view.sheet,
-            Some(Sheet::Settings | Sheet::About | Sheet::Diagnostics)
-        );
-    let modal = app.pick.is_some() || (app.view.sheet.is_some() && !native_sheet);
+    let surface = match app.surfaces {
+        Surfaces::Here => app.shell.is_open(),
+        Surfaces::Host { over } => over,
+    };
+    let modal = app.pick.is_some() || app.view.sheet.is_some() || surface;
     let prev_open_fx = app.view.open_fx;
     let had_menu = app.view.menu.is_some() || std::mem::take(&mut app.view.esc_consumed);
     let rack_w = app.width - width;
@@ -812,11 +918,14 @@ pub fn view(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
     } else {
         mixer::fx_popup(ui, app, fx_just_opened, had_menu, &mut out)
     };
-    let show_keyboard = !app.single || app.single_keyboard;
+    let pinned_keyboard = app.single && app.single_keyboard;
+    let show_keyboard = pinned_keyboard || (!app.single && !app.view.keyboard_hidden);
     if show_keyboard {
-        let keyboard = keys(ui, app, rack_w, &mut out, app.single && app.single_keyboard);
-        column.push(rule());
-        column.push(on_plane(Role::Group, keyboard.shrink(0)).id("keyboard-bar"));
+        let keyboard = keys(ui, app, rack_w, &mut out, pinned_keyboard);
+        if pinned_keyboard || !app.view.keyboard_hidden {
+            column.push(rule());
+            column.push(on_plane(Role::Group, keyboard.shrink(0)).id("keyboard-bar"));
+        }
     }
     middle.push(
         col(column)
@@ -847,38 +956,23 @@ pub fn view(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
     .when(modal, |e| e.disabled());
 
     let el = if let Some(pick) = app.pick.clone() {
-        settings::close_shell(ui, app);
         let panel = pick::sheet(ui, app, pick, &mut out);
         stack![base, scrim_backdrop(panel).overlay()]
             .w(Len::Pct(100.))
             .h(Len::Pct(100.))
-    } else if matches!(
-        app.view.sheet,
-        Some(Sheet::Settings | Sheet::About | Sheet::Diagnostics)
-    ) {
-        if app.view.native_popups {
-            settings::close_shell(ui, app);
-            base
-        } else {
-            match settings::shell_overlay(ui, app, had_menu, &mut out) {
-                Some(scrim) => stack![base, scrim].w(Len::Pct(100.)).h(Len::Pct(100.)),
-                None => base,
-            }
-        }
     } else if let Some(s) = app.view.sheet {
-        settings::close_shell(ui, app);
-        let (panel, floating) = settings::sheet(ui, app, s, &mut out);
-        let backdrop = scrim_backdrop(panel);
-        let scrim = match floating {
-            Some(pop) => stack![backdrop, pop]
-                .w(Len::Pct(100.))
-                .h(Len::Pct(100.))
-                .overlay(),
-            None => backdrop.overlay(),
-        };
-        stack![base, scrim].w(Len::Pct(100.)).h(Len::Pct(100.))
+        let panel = settings::sheet(ui, app, s, &mut out);
+        stack![base, scrim_backdrop(panel).overlay()]
+            .w(Len::Pct(100.))
+            .h(Len::Pct(100.))
+    } else if surface {
+        let over = (app.surfaces == Surfaces::Here)
+            .then(|| settings::surface(ui, app, &mut out))
+            .flatten();
+        stack(std::iter::once(base).chain(over))
+            .w(Len::Pct(100.))
+            .h(Len::Pct(100.))
     } else {
-        settings::close_shell(ui, app);
         let mut layers = vec![base];
         if let Some((fx_card, swap_pop)) = fx_floating {
             layers.push(fx_card);
@@ -887,6 +981,12 @@ pub fn view(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
             }
         }
         layers.extend(mixer_overlays);
+        if let Some(menu) = browser::context_menu_overlay(ui, app, &mut out) {
+            layers.push(menu);
+        }
+        if let Some(menu) = part::header_context_menu(ui, app, &mut out) {
+            layers.push(menu);
+        }
         if layers.len() == 1 {
             layers.pop().unwrap_or_else(spacer)
         } else {
@@ -913,7 +1013,7 @@ pub fn single_window_size(app: &App) -> Option<(u32, u32)> {
     let row = f64::from(CONTROL + 2. * TIGHT);
     let width = page.size.width + 4. * f64::from(SPACE);
     let keyboard = if app.single_keyboard {
-        f64::from(CONTROL * 1.75 + 2. * TIGHT + HAIR)
+        f64::from(KEYBED + HAIR)
     } else {
         0.
     };
@@ -938,20 +1038,31 @@ pub fn browser_width(view: &View, window: f64) -> f64 {
     wanted.clamp(sidebar, max)
 }
 
-fn browser_edge(ui: &mut Ui, app: &mut App) -> f64 {
-    let delta = ui.drag_delta_px("browser-edge");
-    let now = browser_width(&app.view, app.width);
-    if ui.active("browser-edge") && delta.x.abs() > 0.0 {
-        app.view.browser_width = browser_width(
-            &View {
-                browser_width: now + f64::from(delta.x),
-                ..View::default()
-            },
-            app.width,
-        );
+/// Drags the divider `id` between `lo` and `hi` px. Returns its new place, or 0 on a double click:
+/// the view's own size.
+fn divider(
+    ui: &mut Ui,
+    id: &'static str,
+    drag: DragValue<'_>,
+    now: f64,
+    (lo, hi): (f64, f64),
+) -> Option<f64> {
+    let span = (hi - lo).max(1.);
+    let mut at = ((now - lo) / span).clamp(0., 1.);
+    let drag = drag.throw(span as f32).default(at).no_wheel();
+    let moved = Cx::new(ui).run(id, &drag, &mut at).changed();
+    if ui.double_click(id) {
+        return Some(0.);
     }
-    if ui.double_click("browser-edge") {
-        app.view.browser_width = 0.;
+    moved.then(|| (lo + at * span).min(hi))
+}
+
+fn browser_edge(ui: &mut Ui, app: &mut App) -> f64 {
+    let now = browser_width(&app.view, app.width);
+    let sidebar = f64::from(SIDEBAR);
+    let range = (sidebar, (app.width * 0.5).max(sidebar));
+    if let Some(width) = divider(ui, "browser-edge", DragValue::horizontal(), now, range) {
+        app.view.browser_width = width;
     }
     browser_width(&app.view, app.width)
 }
@@ -962,22 +1073,49 @@ fn edge(ui: &mut Ui) -> El {
     } else {
         Tone::Hairline
     };
-    row![tone_box(HAIR, Len::Pct(100.), tone)]
-        .justify(Justify::Center)
-        .w(2. * TIGHT + HAIR)
-        .h(Len::Pct(100.))
-        .shrink(0)
-        .cursor(Cursor::EwResize)
-        .tip("Drag to widen the browser, double-click to reset")
-        .a11y(a11y_role("Resize the browser", "separator", None))
-        .id("browser-edge")
+    // The room to aim at is the browser's own surface; the seam is flush with the work.
+    on_plane(
+        Role::Group,
+        row![
+            morf_kit::plate(kontra_design::kit().tone(tone), [])
+                .w(HAIR)
+                .h(Len::Pct(100.))
+        ],
+    )
+    .justify(Justify::End)
+    .w(TIGHT + HAIR)
+    .h(Len::Pct(100.))
+    .shrink(0)
+    .cursor(Cursor::EwResize)
+    .tip("Drag to widen the browser, double-click to reset")
+    .a11y(a11y_role("Resize the browser", "separator", None))
+    .id("browser-edge")
+}
+
+fn master_level_bar(level: f32) -> El {
+    let pal = kontra_design::palette(kontra_design::LookSet::Kontra);
+    let norm = level.clamp(0.0, 1.0);
+    let color = if norm > 0.99 { pal.danger } else { pal.accent };
+    on_plane(
+        Role::Inset,
+        row![
+            morf_kit::plate(color, []).w(0.0).h(Len::Fill).flex(norm),
+            spacer().flex(1.0 - norm),
+        ]
+        .align(Align::Stretch),
+    )
+    .pass_through()
+    .size(TEXT * 4., MARK)
+    .id("master-level")
 }
 
 fn loading_bar(app: &App) -> El {
     if app.loading.is_none() {
         return rule();
     }
-    tone_box(Len::Pct(100.), HAIR, Tone::Ink)
+    morf_kit::plate(kontra_design::kit().tone(Tone::Ink), [])
+        .w(Len::Pct(100.))
+        .h(HAIR)
         .shrink(0)
         .a11y(a11y_role("Loading", "progressbar", None))
 }
@@ -986,27 +1124,28 @@ fn main(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     if app.single {
         return rack::view(ui, app, out).w(Len::Pct(100.)).h(Len::Pct(100.));
     }
-    let mut tabs = vec![block(SPACE, HAIR).shrink(0)];
-    for (which, label, id) in [
+    match app.view.tab {
+        Tab::Rack => rack::view(ui, app, out),
+        Tab::Report => report::view(ui, app, out),
+    }
+    .w(Len::Pct(100.))
+    .h(Len::Pct(100.))
+}
+
+/// The work area's pages, standing on the header's bottom seam.
+fn pages(ui: &mut Ui, app: &mut App) -> El {
+    let tabs = [
         (Tab::Rack, "Rack", "tab-Rack"),
-        (Tab::Report, "Load Report", "tab-Report"),
-    ] {
+        (Tab::Report, "Report", "tab-Report"),
+    ]
+    .map(|(which, label, id)| {
         let t = tab(ui, id, label, app.view.tab == which);
         if t.changed {
             app.view.tab = which;
         }
-        tabs.push(t.el);
-    }
-    let shown = match app.view.tab {
-        Tab::Rack => rack::view(ui, app, out),
-        Tab::Report => report::view(ui, app, out),
-    };
-    col![
-        on_plane(Role::Group, htight(tabs).shrink(0)),
-        shown.grow(1).min_h(0).w(Len::Pct(100.))
-    ]
-    .w(Len::Pct(100.))
-    .h(Len::Pct(100.))
+        t.el.h(BAR)
+    });
+    row(tabs).shrink(0)
 }
 
 /// The playback-tempo readout/field: editable in the standalone runner, a
@@ -1079,7 +1218,7 @@ pub(crate) fn tempo(ui: &mut Ui, app: &mut App, id: &str, out: &mut Vec<Action>)
     } else if response.changed {
         ui.request_frame();
     }
-    response.el = response.el.w(TEXT * 4.5).h(CONTROL * 0.85).shrink(0);
+    response.el = response.el.w(TEXT * 3.5).h(CONTROL * 0.85).shrink(0);
     htight([
         kit::glyph(Icon::Clock, TEXT, secondary(), false),
         response.el,
@@ -1095,9 +1234,9 @@ fn header(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         "browser",
         Icon::Sidebar,
         "Browser",
-        !app.view.browser_hidden && !app.single,
+        !app.view.browser_hidden,
     );
-    if side.changed && !app.single {
+    if side.changed {
         app.view.browser_hidden = !app.view.browser_hidden;
     }
     let s = app.stats;
@@ -1120,7 +1259,7 @@ fn header(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     const HEADER_STATS_MEMO: u64 = 0x6b6f_6e74_7261_0001;
     let load = ui.memo(HEADER_STATS_MEMO, stats_key, |_| {
         let stat = |label: &str, value: String, widest: &str, tip: String| {
-            htight([section(label), mono_cap(value).reserve(widest)])
+            htight([section(label), mono_cap(value).lines(1).reserve(widest)])
                 .shrink(0)
                 .tip(tip)
                 .id(format!("stat-{label}"))
@@ -1160,14 +1299,23 @@ fn header(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
             ),
         ]);
         fits![
-            full.justify(Justify::Center).w(Len::Pct(100.)),
+            full.justify(Justify::End).w(Len::Pct(100.)),
             hstrip([
                 cpu().id("stat-CPU-short"),
                 voices().id("stat-Voices-short"),
                 memory().id("stat-RAM-short"),
             ])
-            .justify(Justify::Center)
+            .justify(Justify::End)
             .w(Len::Pct(100.)),
+            hstrip([
+                cpu().id("stat-CPU-slim"),
+                voices().id("stat-Voices-slim"),
+            ])
+            .justify(Justify::End)
+            .w(Len::Pct(100.)),
+            hstrip([cpu().id("stat-CPU-only")])
+                .justify(Justify::End)
+                .w(Len::Pct(100.)),
             spacer(),
         ]
         .grow(1)
@@ -1201,7 +1349,7 @@ fn header(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     if keyboard.changed {
         app.view.keyboard_hidden = !app.view.keyboard_hidden;
     }
-    let thru = button(ui, "midi-thru", "MIDI Thru", app.midi_thru);
+    let thru = button(ui, "midi-thru", "Thru", app.midi_thru);
     if thru.changed {
         app.midi_thru = !app.midi_thru;
         out.push(Action::MidiThru(app.midi_thru));
@@ -1210,18 +1358,9 @@ fn header(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     if panic.changed {
         out.push(Action::Panic);
     }
-    let brand = if app.single && !app.title.is_empty() {
-        app.title.as_str()
-    } else {
-        "KONTRA"
-    };
     let mut items = vec![
-        if app.single {
-            spacer().w(0.).shrink(0)
-        } else {
-            side.el
-        },
-        morf_kit::label(&kontra_design::kit(), brand)
+        side.el,
+        morf_kit::label(&kontra_design::kit(), "KONTRA")
             .ty(morf_kit::Type::Label)
             .face(morf_kit::Face::Brand)
             .tone(Tone::Ink)
@@ -1230,18 +1369,16 @@ fn header(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
             .text_size(TEXT + HAIR)
             .lines(1)
             .shrink(0),
+        pages(ui, app),
         load,
-        spacer().w(SPACE).shrink(0),
+        seam(),
         tempo(ui, app, "tempo", out),
-        spacer().w(SPACE).shrink(0),
+        seam(),
         section("Master").shrink(0),
         gain.el,
-        mono_cap(kit::wedge_text(app.master))
-            .reserve("188% · -88.8 dB")
-            .lines(1)
-            .shrink(0),
-        kontra_design::bar_meter(ui, "master-level", app.level as f32, TEXT * 4., MARK).shrink(0),
-        spacer().w(SPACE).shrink(0),
+        tally(db(app.master), "-88.8 dB", Tone::Ink),
+        master_level_bar(app.level as f32).shrink(0),
+        seam(),
         mixer.el,
         keyboard.el,
         thru.el.tip("Pass MIDI through to the host"),
@@ -1264,7 +1401,7 @@ fn header(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         items.push(warn.el);
     }
     let hit = activated(ui, "app-menu");
-    let open = kit::toggle(ui, &mut app.view.menu, "app-menu", hit);
+    let open = kit::toggle(&mut app.view.menu, "app-menu", hit);
     let more = icon_button(
         ui,
         "app-menu",
@@ -1272,20 +1409,32 @@ fn header(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         if open { "" } else { "Menu" },
         open,
     );
-    let mut header = vec![strip(items).grow(1).shrink(1).min_w(0), more.el];
+    let mut header = vec![
+        hstrip(items)
+            .pad((SPACE, 0.))
+            .h(BAR)
+            .grow(1)
+            .shrink(1)
+            .min_w(0),
+        more.el,
+    ];
     if open {
-        let picked = kit::menu(
+        let picked = kit::named_menu(
             ui,
+            &mut app.view.menu,
             "app-menu",
             &["Settings", "About", "Diagnostics"],
-            1,
             None,
         );
         if let Some(n) = picked.changed {
-            app.view.sheet = [Sheet::Settings, Sheet::About, Sheet::Diagnostics]
-                .get(n)
-                .copied();
-            app.view.menu = None;
+            let surfaces = [
+                ShellModal::Settings,
+                ShellModal::About,
+                ShellModal::Diagnostics,
+            ];
+            if let Some(&modal) = surfaces.get(n) {
+                app.shell.open(modal);
+            }
         }
         header.push(picked.el);
     }
@@ -1314,8 +1463,7 @@ fn keys(ui: &mut Ui, app: &mut App, width: f64, out: &mut Vec<Action>, pinned: b
     if !pinned && v.keyboard_hidden {
         return spacer().h(0);
     }
-    let low = 12 * v.octave.clamp(0, 5) as u8;
-    let range = (low, (low + 12 * octaves - 1).min(127));
+    let range = keyboard_range(v.octave, octaves);
     let span = format!("{} – {}", note_name(range.0), note_name(range.1));
     let focused = browser::focused(&app.parts).and_then(|n| app.parts.get(n));
     let face = focused.and_then(|p| p.face.as_ref());
@@ -1330,6 +1478,7 @@ fn keys(ui: &mut Ui, app: &mut App, width: f64, out: &mut Vec<Action>, pinned: b
         None => row![down.el, up.el],
     };
     let side = col![controls, note.lines(1).min_w(0).id("keys-range")]
+        .align(Align::Center)
         .w(CONTROL * 3.)
         .shrink(0);
 
@@ -1374,7 +1523,7 @@ fn keys(ui: &mut Ui, app: &mut App, width: f64, out: &mut Vec<Action>, pinned: b
         names: face.map(|f| f.tree.key_names.clone()).unwrap_or_default(),
     };
 
-    let height = CONTROL * 1.75;
+    let height = KEYBED;
     let mut pitch = v.pitch;
     let bend = kit::slider(
         ui,
@@ -1408,7 +1557,16 @@ fn keys(ui: &mut Ui, app: &mut App, width: f64, out: &mut Vec<Action>, pinned: b
     }
     let bed = keyboard::keyboard(ui, "keybed", &shown, &mut app.view.playing, height);
     out.extend(bed.changed.into_iter().map(|(n, on)| Action::Note(n, on)));
-    htight([bend.el, wheel.el, bed.el, side]).pad((SPACE, TIGHT))
+    hhair([bend.el, wheel.el, bed.el, side])
+}
+
+fn keyboard_range(octave: i8, octaves: u8) -> (u8, u8) {
+    let span = u16::from(octaves.clamp(1, 10)) * 12;
+    let max_low = ((128u16.saturating_sub(span)) / 12) * 12;
+    let wanted_low = u16::from(octave.clamp(0, 5) as u8) * 12;
+    let low = wanted_low.min(max_low);
+    let high = (low + span - 1).min(127);
+    (low as u8, high as u8)
 }
 
 fn db(v: f64) -> String {
@@ -1416,5 +1574,57 @@ fn db(v: f64) -> String {
         "-inf dB".into()
     } else {
         format!("{v:.1} dB")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use morf::{Input, Size as ViewSize};
+
+    #[test]
+    fn keyboard_range_shifts_low_left_on_ultrawide_without_truncating_above_127() {
+        // 10 octaves on an ultrawide monitor at high octave offset must shift `low` left
+        // to keep all 120 keys instead of truncating at 127.
+        for octave in 0..=5 {
+            for octaves in 3..=10 {
+                let (lo, hi) = keyboard_range(octave, octaves);
+                assert_eq!(
+                    lo % 12,
+                    0,
+                    "low note must stay C-aligned for ({octave}, {octaves})"
+                );
+                assert!(hi <= 127, "high note {hi} must stay within MIDI 0..=127");
+                assert_eq!(
+                    u16::from(hi) - u16::from(lo) + 1,
+                    u16::from(octaves) * 12,
+                    "ultrawide keyboard ({octave}, {octaves}) must preserve full octave span"
+                );
+            }
+        }
+        assert_eq!(keyboard_range(5, 10), (0, 119));
+        assert_eq!(keyboard_range(5, 6), (48, 119));
+    }
+
+    #[test]
+    fn hidden_keyboard_omits_keyboard_bar_from_tree() {
+        let mut ui = crate::ui();
+        let mut app = App {
+            width: 1180.,
+            ..App::default()
+        };
+        app.view.keyboard_hidden = true;
+        let r = view(&mut ui, &mut app);
+        ui.frame(
+            r.el,
+            Some(ViewSize::new(1180., 780.)),
+            Input::default(),
+            1. / 60.,
+        )
+        .expect("frame renders");
+        assert!(
+            ui.rect("keyboard-bar").is_none(),
+            "keyboard-bar must not be emitted when keyboard_hidden is true"
+        );
     }
 }

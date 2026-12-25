@@ -63,6 +63,7 @@ pub(super) fn digital_eq(
             }
         };
         let width = num(node, &at("Bandwidth"), 1.0)?.max(1e-3) as f32;
+        let q_attr = num(node, &at("Q"), f64::from(std::f32::consts::FRAC_1_SQRT_2))? as f32;
         const SLOPES: [usize; 8] = [1, 2, 3, 4, 6, 8, 12, 16];
         let order = SLOPES
             .get((slope as usize).min(SLOPES.len() - 1))
@@ -70,9 +71,16 @@ pub(super) fn digital_eq(
             .unwrap_or(2);
         let stages = (order / 2).max(1);
         let q = match shape {
+            ir::Shape::Peak
+                if node.attribute(&*at("Bandwidth")).is_none()
+                    && node.attribute(&*at("Q")).is_some() =>
+            {
+                q_attr.clamp(0.05, 24.0)
+            }
             ir::Shape::Peak => 1.0 / ((width / 2.0).exp2() - (-width / 2.0).exp2()),
-            ir::Shape::LowPass | ir::Shape::HighPass => std::f32::consts::FRAC_1_SQRT_2,
-            ir::Shape::LowShelf | ir::Shape::HighShelf => 1.0,
+            ir::Shape::LowPass | ir::Shape::HighPass => q_attr.clamp(0.05, 24.0),
+            // RBJ shelf slope S = 2·Q² (1.0 at Butterworth Q = 1/√2, 0.5 at Q = 0.5).
+            ir::Shape::LowShelf | ir::Shape::HighShelf => (2.0 * q_attr * q_attr).clamp(0.01, 1.0),
         };
         let gain = num(node, &at("Gain"), 0.0)? as f32;
         let stage_gain = if matches!(shape, ir::Shape::LowPass | ir::Shape::HighPass) {

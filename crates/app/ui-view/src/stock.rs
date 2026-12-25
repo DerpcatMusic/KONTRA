@@ -7,7 +7,10 @@
 use kontra_design::{place_at, srgb, srgba};
 use kontra_ui_model::{self as model, Interface, Kind, StockSkin, TextStyle, Widget};
 use kontra_ui_pictures::Image;
+use morf::dsl::{CanvasKey, canvas_keyed};
+use morf::geometry::vector::{Cap, Draw, Join, Paint, Path, StrokeStyle};
 use morf::prelude::*;
+use morf_kit_controls::{knob_face, slider_face};
 use std::sync::Arc;
 
 /// A stock knob's own size: the knob, its title and value boxes.
@@ -18,42 +21,75 @@ const DARK: u32 = 0x18_1818;
 /// before applying the script's colour and alpha.
 const FIELD_ATLAS_COVERAGE: u16 = 191;
 
+/// Which stock fallback style renders an unpictured control.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Skin {
+    Classic,
+    Minimal,
+}
+
 /// What a stock control shows; the memo key of its drawing.
 #[derive(Hash)]
 pub(super) enum Look {
     Button {
+        skin: Skin,
         on: bool,
         caption: String,
         shift: bool,
     },
     Field {
+        skin: Skin,
         title: String,
         value: String,
     },
     Menu {
+        skin: Skin,
         caption: String,
         /// Its picture draws the body and no arrow; the words stay stock.
         pictured: bool,
     },
     Knob {
+        skin: Skin,
         title: String,
         value: String,
         turn: u16,
         frame: u8,
     },
     /// A slider its library draws as a knob ([`rotary`]): KONTRA's dial.
-    Dial {
-        turn: u16,
-    },
+    Dial { turn: u16 },
 }
 
 impl Look {
+    pub(super) const fn is_minimal(&self) -> bool {
+        matches!(
+            self,
+            Self::Button {
+                skin: Skin::Minimal,
+                ..
+            } | Self::Field {
+                skin: Skin::Minimal,
+                ..
+            } | Self::Menu {
+                skin: Skin::Minimal,
+                ..
+            } | Self::Knob {
+                skin: Skin::Minimal,
+                ..
+            }
+        )
+    }
+
     pub(super) fn pictures(
         &self,
         store: &mut kontra_ui_pictures::Pictures,
         scale: f64,
     ) -> Option<[Arc<Image>; 3]> {
-        let Self::Knob { frame, .. } = self else {
+        let Self::Knob {
+            skin: Skin::Classic,
+            frame,
+            ..
+        } = self
+        else {
             return None;
         };
         let frame = usize::from(*frame);
@@ -72,7 +108,7 @@ impl Look {
         ])
     }
 
-    /// The stock look of `w` at `t` (0..1 of its range), when Kontakt draws one.
+    /// The stock look of `w` at `t` (0..1 of its range), when a stock skin draws one.
     pub(super) fn of(
         tree: &Interface,
         w: &Widget,
@@ -84,8 +120,14 @@ impl Look {
         if pictured && !matches!(w.kind, Kind::Menu { .. }) {
             return None;
         }
+        let skin = if !bare && tree.stock_skin == StockSkin::Minimal {
+            Skin::Minimal
+        } else {
+            Skin::Classic
+        };
         Some(match &w.kind {
             Kind::Button { .. } | Kind::Switch => Self::Button {
+                skin,
                 on: t >= 1.,
                 caption: if w.label_in_image() {
                     String::new()
@@ -95,10 +137,12 @@ impl Look {
                 shift,
             },
             Kind::Menu { .. } => Self::Menu {
+                skin,
                 caption: super::caption(w),
                 pictured,
             },
             Kind::ValueEdit { .. } => Self::Field {
+                skin,
                 title: if w.hide.title {
                     String::new()
                 } else {
@@ -107,6 +151,7 @@ impl Look {
                 value: super::readout(w),
             },
             Kind::Knob { display, .. } => Self::Knob {
+                skin,
                 title: super::knob_name(w),
                 value: {
                     let shown = super::readout(w);
@@ -129,10 +174,14 @@ impl Look {
         })
     }
 
-    /// The area it draws on: a knob takes its own size.
+    /// The area it draws on: a Classic Kontakt knob takes its fixed 87×40 size,
+    /// whereas Minimal knobs preserve their authored widget rectangle.
     pub(super) fn size(&self, w: f64, h: f64, scale: f64) -> (f64, f64) {
         match self {
-            Self::Knob { .. } => (KNOB.0 * scale, KNOB.1 * scale),
+            Self::Knob {
+                skin: Skin::Classic,
+                ..
+            } => (KNOB.0 * scale, KNOB.1 * scale),
             _ => (w, h),
         }
     }
@@ -154,11 +203,22 @@ impl Look {
         let align = style.map_or(model::Align::Left, |s| s.align);
         let default_rgba = style.map_or(model::Rgba::rgb(0xfe_fefe), |s| s.color);
         match self {
-            Self::Button { on, caption, shift } => {
+            Self::Button {
+                skin: Skin::Minimal,
+                on,
+                caption,
+                ..
+            } => minimal_button(wd, *on, caption, style, (w, h, scale), bg),
+            Self::Button {
+                skin: Skin::Classic,
+                on,
+                caption,
+                shift,
+            } => {
                 let mut parts = Vec::new();
                 if bg {
                     if *on && let Some(button) = button {
-                        parts.push(block(w, h).fill(rgb(0xff_ffff)));
+                        parts.push(morf_kit::plate(rgb(0xff_ffff), []).w(w).h(h));
                         let meta = model::ImageMeta {
                             size: Some(model::Size {
                                 width: 85.,
@@ -181,8 +241,7 @@ impl Look {
                             model::ImageFit::Fill,
                         ));
                     } else if *on {
-                        let fill = Fill::from(rgb(0xef_efef));
-                        parts.push(boxed(w, h, scale, fill, 0x2d_2d2d));
+                        parts.push(boxed(w, h, scale, rgb(0xef_efef), 0x2d_2d2d));
                     } else {
                         parts.push(dark_box(w, h, scale));
                     }
@@ -229,14 +288,23 @@ impl Look {
                 });
                 parts
             }
-            Self::Field { title, value } => {
+            Self::Field {
+                skin: Skin::Minimal,
+                title,
+                value,
+            } => minimal_field(wd, title, value, style, (w, h, scale), bg),
+            Self::Field {
+                skin: Skin::Classic,
+                title,
+                value,
+            } => {
                 let mut parts = Vec::new();
                 if bg {
                     let height = (h - 2. * scale).max(0.);
                     let el = button
                         .and_then(|image| field_skin(image, w, height, scale))
                         .map_or_else(
-                            || boxed(w, height, scale, rgb(0x3f_3f3f).into(), 0x2c_2c2c),
+                            || boxed(w, height, scale, rgb(0x3f_3f3f), 0x2c_2c2c),
                             |field| super::image(&field, w, height),
                         );
                     parts.push(place_at(el, 0.0, scale as f32));
@@ -275,17 +343,25 @@ impl Look {
                 }
                 parts
             }
-            Self::Menu { caption, pictured } => {
+            Self::Menu {
+                skin: Skin::Minimal,
+                caption,
+                pictured,
+            } => minimal_menu(wd, caption, *pictured, style, (w, h, scale), bg),
+            Self::Menu {
+                skin: Skin::Classic,
+                caption,
+                pictured,
+            } => {
                 let mut parts = Vec::new();
                 if bg && !pictured {
                     parts.push(dark_box(w, h, scale));
                     if let Some(outline) = wd.colors.outline {
-                        parts.push(
-                            block(w, h)
-                                .radius(0.)
-                                .fill(srgba(0., 0., 0., 0.))
-                                .stroke(super::color(outline), scale.max(1.)),
-                        );
+                        parts.push(morf_kit::rim(
+                            block(w, h).radius(0.),
+                            scale.max(1.) as f32,
+                            super::color(outline),
+                        ));
                     }
                 }
                 let text_ink = ink(0xfe_fefe);
@@ -311,7 +387,18 @@ impl Look {
                 parts
             }
             Self::Knob {
-                title, value, turn, ..
+                skin: Skin::Minimal,
+                title,
+                value,
+                turn,
+                ..
+            } => minimal_knob(wd, title, value, *turn, (w, h, scale)),
+            Self::Knob {
+                skin: Skin::Classic,
+                title,
+                value,
+                turn,
+                ..
             } => {
                 if let Some(art) = artwork.filter(|_| !wd.hide.title && !wd.hide.value) {
                     bitmap_knob(wd, title, value, scale, art, glyphs)
@@ -328,18 +415,19 @@ impl Look {
                 let py = (r - stroke * 2.5).mul_add(-a.cos(), r) - stroke;
                 vec![
                     place_at(
-                        block(side - stroke, side - stroke)
-                            .pill()
-                            .fill(srgba(0., 0., 0., 0.))
-                            .stroke(
-                                wd.colors.outline.map_or(rgb(0xc8_c8c3), super::color),
-                                stroke,
-                            ),
-                        (x + stroke / 2.) as f32,
-                        (y + stroke / 2.) as f32,
+                        morf_kit::rim(
+                            block(side, side).pill(),
+                            stroke as f32,
+                            wd.colors.outline.map_or(rgb(0xc8_c8c3), super::color),
+                        ),
+                        x as f32,
+                        y as f32,
                     ),
                     place_at(
-                        block(stroke * 2., stroke * 2.).pill().fill(rgb(0xfe_fefe)),
+                        morf_kit::plate(rgb(0xfe_fefe), [])
+                            .w(stroke * 2.)
+                            .h(stroke * 2.)
+                            .pill(),
                         (x + px) as f32,
                         (y + py) as f32,
                     ),
@@ -389,7 +477,7 @@ fn dark_box(w: f64, h: f64, scale: f64) -> El {
             (w - 2. * scale).max(0.),
             (h - 2. * scale).max(0.),
             scale,
-            rgb(0x5f_5f5f).into(),
+            rgb(0x5f_5f5f),
             0x2d_2d2d,
         ),
         0.0,
@@ -808,29 +896,32 @@ pub(super) fn rotary(tree: &Interface, w: &Widget) -> bool {
 }
 
 fn knob(wd: &Widget, title: &str, value: &str, turn: u16, s: f64, bare: bool) -> Vec<El> {
-    let ring: Fill = if bare {
-        rgb(0x2e_2e2e).into()
-    } else {
-        rgb(0x3a_3a3a).into()
-    };
+    let ring = if bare { rgb(0x2e_2e2e) } else { rgb(0x3a_3a3a) };
     let a = (f64::from(turn) / 1000.).mul_add(270., -135.).to_radians();
     let (x, y) = (19. + 7. * a.sin(), 20. - 7. * a.cos());
     let mut parts = vec![
         place_at(
-            block(38. * s, 38. * s)
-                .pill()
-                .fill(ring)
-                .stroke(rgb(0x14_1414), s),
+            morf_kit::rim(
+                morf_kit::plate(ring, []).w(38. * s).h(38. * s).pill(),
+                s as f32,
+                rgb(0x14_1414),
+            ),
             0.0,
             s as f32,
         ),
         place_at(
-            block(22. * s, 22. * s).pill().fill(rgb(0xe8_e8e5)),
+            morf_kit::plate(rgb(0xe8_e8e5), [])
+                .w(22. * s)
+                .h(22. * s)
+                .pill(),
             (8. * s) as f32,
             (9. * s) as f32,
         ),
         place_at(
-            block(3. * s, 3. * s).pill().fill(rgb(0x2a_2a2a)),
+            morf_kit::plate(rgb(0x2a_2a2a), [])
+                .w(3. * s)
+                .h(3. * s)
+                .pill(),
             ((x - 1.5) * s) as f32,
             ((y - 1.5) * s) as f32,
         ),
@@ -838,11 +929,13 @@ fn knob(wd: &Widget, title: &str, value: &str, turn: u16, s: f64, bare: bool) ->
     let side = (KNOB.0 - 36.) * s;
     let label_box = |text: &str, ink: u32, bh: f64, bg: u32, by: f64| {
         place_at(
-            stack([words(text, rgb(ink), model::Align::Left, side, bh * s, s)])
-                .w(side)
-                .h(bh * s)
-                .radius((3. * s) as f32)
-                .fill(rgb(bg)),
+            morf_kit::plate(
+                rgb(bg),
+                [words(text, rgb(ink), model::Align::Left, side, bh * s, s)],
+            )
+            .w(side)
+            .h(bh * s)
+            .radius((3. * s) as f32),
             (36. * s) as f32,
             (by * s) as f32,
         )
@@ -875,7 +968,10 @@ fn arrow(ink: Color, w: f64, h: f64, s: f64) -> Vec<El> {
         .map(|row| {
             let r = f64::from(row);
             place_at(
-                block((6. - 2. * r) * s, s).radius(0.).fill(ink),
+                morf_kit::plate(ink, [])
+                    .w((6. - 2. * r) * s)
+                    .h(s)
+                    .radius(0.),
                 (x + r * s) as f32,
                 (y + r * s) as f32,
             )
@@ -899,7 +995,7 @@ pub(super) fn steps(w: f64, h: f64, s: f64) -> El {
             .chain(down)
             .map(|(width, y)| {
                 place_at(
-                    block(width * s, s).radius(0.).fill(ink),
+                    morf_kit::plate(ink, []).w(width * s).h(s).radius(0.),
                     (w - (9.5 + width / 2.) * s) as f32,
                     (y * s) as f32,
                 )
@@ -908,11 +1004,12 @@ pub(super) fn steps(w: f64, h: f64, s: f64) -> El {
     )
 }
 
-fn boxed(w: f64, h: f64, s: f64, fill: Fill, edge: u32) -> El {
-    block(w, h)
-        .radius((2. * s) as f32)
-        .fill(fill)
-        .stroke(rgb(edge), s)
+fn boxed(w: f64, h: f64, s: f64, fill: Color, edge: u32) -> El {
+    morf_kit::rim(
+        morf_kit::plate(fill, []).w(w).h(h).radius((2. * s) as f32),
+        s as f32,
+        rgb(edge),
+    )
 }
 
 fn label_words(
@@ -973,11 +1070,16 @@ fn words(text: &str, ink: Color, align: model::Align, w: f64, h: f64, s: f64) ->
 }
 
 fn text_el(t: &str, size: f64, ink: Color) -> El {
-    text(t.to_owned())
-        .text_size(size)
-        .fill(Fill::from(ink))
-        .lines(1)
-        .min_w(0.)
+    morf_kit::ink_text(
+        &kontra_design::kit(),
+        t.to_owned(),
+        morf_kit::Type::Caption,
+        morf_kit::Face::Body,
+        ink,
+    )
+    .text_size(size)
+    .lines(1)
+    .min_w(0.)
 }
 
 fn rgb(c: u32) -> Color {
@@ -987,9 +1089,11 @@ fn rgb(c: u32) -> Color {
 const FIELD: f32 = 0.16;
 const EDGE: f32 = 0.32;
 const VALUE: f32 = 0.85;
+const THUMB_RIM: f32 = 1.5;
+const EDGE_RIM: f32 = 1.0;
 
-fn grey(l: f32) -> Fill {
-    Fill::from(srgb(l, l, l))
+fn grey_color(l: f32) -> Color {
+    srgb(l, l, l)
 }
 
 pub(super) fn shows(tree: &Interface, w: &Widget, bare: bool) -> bool {
@@ -1004,29 +1108,291 @@ pub(super) fn label_face(
     w: &Widget,
     (width, height, s): (f64, f64, f64),
 ) -> Option<El> {
-    (matches!(w.kind, Kind::Label)
-        && w.source_id.is_some()
-        && !w.hide.background
-        && unpictured(tree, w))
-    .then(|| {
-        place_at(
-            block((width - 2. * s).max(0.), (height - 2. * s).max(0.))
-                .radius(0.)
-                .fill(srgba(0., 0., 0., 129. / 255.)),
-            s as f32,
-            s as f32,
-        )
-    })
+    if !matches!(w.kind, Kind::Label) || w.hide.background || !unpictured(tree, w) {
+        return None;
+    }
+    match tree.stock_skin {
+        StockSkin::Classic => w.source_id.is_some().then(|| {
+            place_at(
+                morf_kit::plate(srgba(0., 0., 0., 129. / 255.), [])
+                    .w((width - 2. * s).max(0.))
+                    .h((height - 2. * s).max(0.))
+                    .radius(0.),
+                s as f32,
+                s as f32,
+            )
+        }),
+        StockSkin::Minimal => {
+            let wants_plate = w.source_id.is_some()
+                || w.colors.background.is_some()
+                || w.colors.outline.is_some();
+            wants_plate.then(|| {
+                let fill = w
+                    .colors
+                    .background
+                    .map_or(rgb(MINIMAL_SURFACE), super::color);
+                let edge = w.colors.outline.map_or(rgb(MINIMAL_BORDER), super::color);
+                morf_kit::rim(
+                    morf_kit::plate(fill, [])
+                        .w(width.max(0.))
+                        .h(height.max(0.))
+                        .radius((3. * s) as f32),
+                    s.max(1.) as f32,
+                    edge,
+                )
+            })
+        }
+        StockSkin::None => None,
+    }
 }
 
 fn unpictured(tree: &Interface, w: &Widget) -> bool {
-    tree.stock_skin == StockSkin::Kontakt
+    matches!(tree.stock_skin, StockSkin::Classic | StockSkin::Minimal)
         && !w.images.first().is_some_and(|u| {
             tree.assets.get(u.asset.0).is_some_and(|a| match a.kind {
                 model::AssetKind::Image(m) => m.size.is_some(),
                 _ => true,
             })
         })
+}
+
+const MINIMAL_SURFACE: u32 = 0x1F_232B;
+const MINIMAL_WELL: u32 = 0x15_1920;
+const MINIMAL_BORDER: u32 = 0x3A_4354;
+const MINIMAL_ACCENT: u32 = 0x4F_C3F7;
+const MINIMAL_INK: u32 = 0xEC_EFF4;
+const MINIMAL_MUTED: u32 = 0x98_A2B3;
+const MINIMAL_DARK_INK: u32 = 0x12_151C;
+
+fn minimal_is_light(c: model::Rgba) -> bool {
+    // Perceived luma (ITU-R BT.709) to pick crisp dark vs light foreground ink.
+    let luma = 0.2126 * f32::from(c.r) + 0.7152 * f32::from(c.g) + 0.0722 * f32::from(c.b);
+    luma >= 140.0
+}
+
+fn minimal_button(
+    wd: &Widget,
+    on: bool,
+    caption: &str,
+    style: Option<&TextStyle>,
+    (w, h, s): (f64, f64, f64),
+    bg: bool,
+) -> Vec<El> {
+    let mut parts = Vec::new();
+    let fill_rgba = if on {
+        wd.colors
+            .on
+            .or(wd.colors.background)
+            .unwrap_or(model::Rgba::rgb(MINIMAL_ACCENT))
+    } else {
+        wd.colors
+            .off
+            .or(wd.colors.background)
+            .unwrap_or(model::Rgba::rgb(MINIMAL_SURFACE))
+    };
+    let edge_rgba = wd.colors.outline.unwrap_or(if on {
+        fill_rgba
+    } else {
+        model::Rgba::rgb(MINIMAL_BORDER)
+    });
+    if bg {
+        parts.push(morf_kit::rim(
+            morf_kit::plate(super::color(fill_rgba), [])
+                .w(w.max(0.))
+                .h(h.max(0.))
+                .radius((4. * s).min(h * 0.35) as f32),
+            s.max(1.) as f32,
+            super::color(edge_rgba),
+        ));
+    }
+    if !caption.is_empty() {
+        let ink = if on && minimal_is_light(fill_rgba) {
+            rgb(MINIMAL_DARK_INK)
+        } else {
+            style.map_or(rgb(MINIMAL_INK), |st| super::color(st.color))
+        };
+        let align = style.map_or(model::Align::Center, |st| st.align);
+        let size = style.and_then(|st| st.size);
+        parts.push(words_at(caption, ink, align, (w, h, s), wd.text_y, size));
+    }
+    parts
+}
+
+fn minimal_field(
+    wd: &Widget,
+    title: &str,
+    value: &str,
+    style: Option<&TextStyle>,
+    (w, h, s): (f64, f64, f64),
+    bg: bool,
+) -> Vec<El> {
+    let mut parts = Vec::new();
+    if bg {
+        let fill = wd.colors.background.map_or(rgb(MINIMAL_WELL), super::color);
+        let edge = wd.colors.outline.map_or(rgb(MINIMAL_BORDER), super::color);
+        parts.push(morf_kit::rim(
+            morf_kit::plate(fill, [])
+                .w(w.max(0.))
+                .h(h.max(0.))
+                .radius((3. * s).min(h * 0.35) as f32),
+            s.max(1.) as f32,
+            edge,
+        ));
+    }
+    let size = style.and_then(|st| st.size);
+    let title_ink = rgb(MINIMAL_MUTED);
+    let val_ink = style.map_or(rgb(MINIMAL_INK), |st| super::color(st.color));
+    if !title.is_empty() {
+        parts.push(words_at(
+            title,
+            title_ink,
+            model::Align::Left,
+            (w, h, s),
+            wd.text_y,
+            size,
+        ));
+    }
+    if !wd.hide.value && !value.is_empty() {
+        parts.push(words_at(
+            value,
+            val_ink,
+            model::Align::Right,
+            (w, h, s),
+            wd.value_y.or(wd.text_y),
+            size,
+        ));
+    }
+    parts
+}
+
+fn minimal_menu(
+    wd: &Widget,
+    caption: &str,
+    pictured: bool,
+    style: Option<&TextStyle>,
+    (w, h, s): (f64, f64, f64),
+    bg: bool,
+) -> Vec<El> {
+    let mut parts = Vec::new();
+    if bg && !pictured {
+        let fill = wd.colors.background.map_or(rgb(MINIMAL_WELL), super::color);
+        let edge = wd.colors.outline.map_or(rgb(MINIMAL_BORDER), super::color);
+        parts.push(morf_kit::rim(
+            morf_kit::plate(fill, [])
+                .w(w.max(0.))
+                .h(h.max(0.))
+                .radius((3. * s).min(h * 0.35) as f32),
+            s.max(1.) as f32,
+            edge,
+        ));
+    }
+    let ink = style.map_or(rgb(MINIMAL_INK), |st| super::color(st.color));
+    let align = style.map_or(model::Align::Left, |st| st.align);
+    let size = style.and_then(|st| st.size);
+    if !caption.is_empty() {
+        let text_w = if wd.menu_arrow && !pictured {
+            (w - 14. * s).max(0.)
+        } else {
+            w
+        };
+        parts.push(words_at(
+            caption,
+            ink,
+            align,
+            (text_w, h, s),
+            wd.text_y,
+            size,
+        ));
+    }
+    if wd.menu_arrow && !pictured {
+        let arrow_ink = wd.colors.arrow.map_or(ink, super::color);
+        parts.extend(arrow(arrow_ink, w, h, s));
+    }
+    parts
+}
+
+fn minimal_knob(
+    wd: &Widget,
+    title: &str,
+    value: &str,
+    turn: u16,
+    (w, h, s): (f64, f64, f64),
+) -> Vec<El> {
+    let show_title = !wd.hide.title && !title.is_empty() && h >= 42. * s;
+    let show_value = !wd.hide.value && !value.is_empty() && h >= 64. * s;
+    let title_h = if show_title { 14. * s } else { 0. };
+    let value_h = if show_value { 13. * s } else { 0. };
+    let dial_area_h = (h - title_h - value_h).max(16. * s);
+    let side = w.min(dial_area_h).max(16. * s);
+    let dial_x = (w - side) * 0.5;
+    let dial_y = if show_title && !show_value {
+        (dial_area_h - side).max(0.) * 0.5
+    } else {
+        title_h + (dial_area_h - side).max(0.) * 0.5
+    };
+
+    let t = (f64::from(turn) / 1000.).clamp(0., 1.) as f32;
+    let accent_rgba = wd
+        .colors
+        .on
+        .or(wd.colors.bar)
+        .unwrap_or(model::Rgba::rgb(MINIMAL_ACCENT));
+    let well_rgba = wd
+        .colors
+        .background
+        .unwrap_or(model::Rgba::rgb(MINIMAL_WELL));
+    let rim_rgba = wd
+        .colors
+        .outline
+        .unwrap_or(model::Rgba::rgb(MINIMAL_BORDER));
+    let kit = kontra_design::kit();
+    let dial = knob_face(&kit, t)
+        .ring_color(super::color(accent_rgba))
+        .size(side as f32)
+        .el();
+    let backdrop = morf_kit::rim(
+        morf_kit::plate(super::color(well_rgba), [])
+            .w(side)
+            .h(side)
+            .pill(),
+        s.max(1.) as f32,
+        super::color(rim_rgba),
+    );
+    let mut parts = vec![
+        place_at(backdrop, dial_x as f32, dial_y as f32),
+        place_at(dial, dial_x as f32, dial_y as f32),
+    ];
+
+    if show_title {
+        let ty = if show_value { 0.0 } else { dial_y + side };
+        parts.push(place_at(
+            words_at(
+                title,
+                rgb(MINIMAL_MUTED),
+                model::Align::Center,
+                (w, title_h, s),
+                None,
+                Some(10.5),
+            ),
+            0.0,
+            ty as f32,
+        ));
+    }
+    if show_value {
+        parts.push(place_at(
+            words_at(
+                value,
+                rgb(MINIMAL_INK),
+                model::Align::Center,
+                (w, value_h, s),
+                None,
+                Some(10.0),
+            ),
+            0.0,
+            (h - value_h).max(0.) as f32,
+        ));
+    }
+    parts
 }
 
 pub(super) fn face(
@@ -1044,6 +1410,15 @@ pub(super) fn face(
             } else {
                 height > width
             };
+            if !bare && background.is_none() && bar.is_none() && w.colors.on.is_none() {
+                let kit = kontra_design::kit();
+                let across = if vertical { width } else { height };
+                let mut face = slider_face(&kit, t as f32).thickness(across as f32);
+                if vertical {
+                    face = face.vertical();
+                }
+                return face.el().w(width).h(height);
+            }
             let (len, across) = if vertical {
                 (height, width)
             } else {
@@ -1051,33 +1426,28 @@ pub(super) fn face(
             };
             let thumb = (across * 0.6).clamp(4., 12.).min(len / 3.);
             let (at, mid) = (thumb / 2. + t * (len - thumb), (across / 2.).round());
-            let box_at = |along: f64, off: f64, l: f64, th: f64, fill: Fill, stroked: bool| {
+            let box_at = |along: f64, off: f64, l: f64, th: f64, color: Color, stroked: bool| {
                 let (x, y, bw, bh) = if vertical {
                     (off, len - along - l, th, l)
                 } else {
                     (along, off, l, th)
                 };
-                let b = block(bw.max(0.), bh.max(0.)).radius(0.);
                 let b = if stroked {
-                    b.stroke(fill, 1.5)
+                    morf_kit::rim(block(bw.max(0.), bh.max(0.)).radius(0.), THUMB_RIM, color)
                 } else {
-                    b.fill(fill)
+                    morf_kit::plate(color, [])
+                        .w(bw.max(0.))
+                        .h(bh.max(0.))
+                        .radius(0.)
                 };
                 place_at(b, x.max(0.) as f32, y.max(0.) as f32)
             };
-            let track = background.map_or(grey(EDGE), |c| Fill::from(super::color(c)));
-            let active = bar.map_or(grey(VALUE), |c| Fill::from(super::color(c)));
+            let track = background.map_or(grey_color(EDGE), super::color);
+            let active = bar.or(w.colors.on).map_or(grey_color(VALUE), super::color);
             let th = (across - 2.).min(thumb * 1.4).max(2.);
             stack([
                 box_at(thumb / 2., mid - 1., len - thumb, 2., track, false),
-                box_at(
-                    thumb / 2.,
-                    mid - 1.,
-                    at - thumb / 2.,
-                    2.,
-                    active.clone(),
-                    false,
-                ),
+                box_at(thumb / 2., mid - 1., at - thumb / 2., 2., active, false),
                 box_at(at - thumb / 2., mid - th / 2., thumb, th, active, bare),
             ])
             .w(width)
@@ -1093,10 +1463,14 @@ pub(super) fn face(
         )
         .unwrap_or_else(|| stack(Vec::<El>::new()).w(width).h(height)),
         Kind::Canvas(paints) => canvas_el(paints, page_width, (width, height)),
-        _ => block(width, height)
-            .radius(0.)
-            .fill(grey(FIELD))
-            .stroke(grey(EDGE), 1.0),
+        _ => morf_kit::rim(
+            morf_kit::plate(grey_color(FIELD), [])
+                .w(width)
+                .h(height)
+                .radius(0.),
+            EDGE_RIM,
+            grey_color(EDGE),
+        ),
     }
 }
 
@@ -1230,31 +1604,21 @@ pub(super) fn table(
     let edges = w.table_inner_edge.is_none_or(|edge| edge.visible);
     let zero = norm(0.);
     let mut layers = Vec::new();
-    let put = |x: f64, y: f64, bw: f64, bh: f64, fill: Fill| {
+    let put = |x: f64, y: f64, bw: f64, bh: f64, fill: Color| {
         place_at(
-            block(bw.max(0.), bh.max(0.)).radius(0.).fill(fill),
+            morf_kit::plate(fill, [])
+                .w(bw.max(0.))
+                .h(bh.max(0.))
+                .radius(0.),
             x.max(0.) as f32,
             y.max(0.) as f32,
         )
     };
     let inset = if style.frame_rim {
         if draw_bg {
-            layers.push(put(
-                1.,
-                1.,
-                width - 2.,
-                height - 2.,
-                Fill::from(rgb(0x2c_2c2c)),
-            ));
-            layers.push(put(
-                2.,
-                2.,
-                width - 4.,
-                height - 4.,
-                Fill::from(rgb(0x39_3939)),
-            ));
-            let bg_fill =
-                background.map_or(Fill::from(rgb(0x3f_3f3f)), |c| Fill::from(super::color(c)));
+            layers.push(put(1., 1., width - 2., height - 2., rgb(0x2c_2c2c)));
+            layers.push(put(2., 2., width - 4., height - 4., rgb(0x39_3939)));
+            let bg_fill = background.map_or(rgb(0x3f_3f3f), super::color);
             layers.push(put(3., 3., width - 6., height - 6., bg_fill));
         }
         3.
@@ -1291,17 +1655,17 @@ pub(super) fn table(
             && !style.frame_rim
             && let Some(c) = background
         {
-            let fill = Fill::from(super::color(c));
+            let fill = super::color(c);
             if per_cell_bg {
                 for n in 0..shown {
-                    layers.push(put(ix + n as f64 * bw, iy, cell_bg_w, ih, fill.clone()));
+                    layers.push(put(ix + n as f64 * bw, iy, cell_bg_w, ih, fill));
                 }
             } else {
                 layers.push(put(ix, iy, iw, ih, fill));
             }
         }
         let bar = bar.or(style.frame_rim.then(|| model::Rgba::rgb(0xd9_dee0)));
-        let ink = bar.map_or(grey(VALUE), |c| Fill::from(super::color(c)));
+        let ink = bar.map_or(grey_color(VALUE), super::color);
         let column = |n: usize| {
             if style.frame_rim {
                 let (a, b) = ((n as f64 * bw).floor(), ((n + 1) as f64 * bw).floor());
@@ -1313,10 +1677,10 @@ pub(super) fn table(
         if style.frame_rim
             && let Some(c) = bar
         {
-            let dim = Fill::from(super::color(model::Rgba { a: c.a / 4, ..c }));
+            let dim = super::color(model::Rgba { a: c.a / 4, ..c });
             for n in 0..shown {
                 let (x, cw) = column(n);
-                layers.push(put(x, iy, cw, ih, dim.clone()));
+                layers.push(put(x, iy, cw, ih, dim));
             }
         }
         let is_bipolar = bipolar && zero > 0. && zero < 1.;
@@ -1342,19 +1706,19 @@ pub(super) fn table(
                 (iy + ih - bh, bh)
             };
             if bh > 0. {
-                layers.push(put(x, top, cw, bh, ink.clone()));
+                layers.push(put(x, top, cw, bh, ink));
             }
         }
         if edges && let Some(edge_color) = w.table_inner_edge.and_then(|e| e.color) {
-            let edge_fill = Fill::from(super::color(edge_color));
+            let edge_fill = super::color(edge_color);
             for n in 1..shown {
                 let x = ix + n as f64 * bw - 1.;
-                layers.push(put(x, iy, 1., ih, edge_fill.clone()));
+                layers.push(put(x, iy, 1., ih, edge_fill));
             }
         }
         if style.draw_zero_line && is_bipolar {
             let line = zero_line.or(style.frame_rim.then(|| model::Rgba::rgb(0xee_eeee)));
-            let line_fill = line.map_or(grey(EDGE), |c| Fill::from(super::color(c)));
+            let line_fill = line.map_or(grey_color(EDGE), super::color);
             let ly = base.round().clamp(iy, (iy + ih - 1.).max(iy));
             layers.push(put(ix, ly, iw, 1., line_fill));
         }

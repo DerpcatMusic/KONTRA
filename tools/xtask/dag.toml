@@ -24,7 +24,7 @@ kontra-prepare = ["kontra-engine", "kontra-ir", "kontra-stream", "kontra-voice"]
 kontra-ir = ["kontra-law", "kontra-params"]
 kontra-format = ["kontra-ir"]
 kontra-format-ample = ["kontra-format", "kontra-ir", "kontra-law", "kontra-params"]
-kontra-format-kontakt = ["kontra-fastlz", "kontra-format", "kontra-ir", "kontra-kontakt-effects", "kontra-law", "kontra-params", "ni-file"]
+kontra-format-kontakt = ["kontra-fastlz", "kontra-format", "kontra-ir", "kontra-kontakt-effects", "kontra-law", "kontra-params", "kontra-stream", "ni-file"]
 kontra-kontakt-effects = ["kontra-ir", "kontra-law"]
 kontra-format-decentsampler = ["kontra-format", "kontra-ir", "kontra-law", "kontra-params"]
 kontra-format-hydrogen = ["kontra-format", "kontra-ir", "kontra-law", "kontra-params"]
@@ -33,18 +33,18 @@ kontra-format-sf2 = ["kontra-format", "kontra-ir", "kontra-law", "kontra-params"
 kontra-format-sfz = ["kontra-format", "kontra-ir", "kontra-law", "kontra-params"]
 kontra-format-toontrack = ["kontra-format", "kontra-ir", "kontra-kontakt-effects", "kontra-law", "kontra-params"]
 kontra-format-uvi = ["kontra-format", "kontra-ir", "kontra-law", "kontra-params", "uvi-file"]
-kontra-face = ["kontra-engine", "kontra-format-kontakt", "kontra-format-toontrack", "kontra-format-uvi", "kontra-ksp", "kontra-lua", "kontra-protocol", "kontra-stream", "kontra-ui-model"]
+kontra-face = ["kontra-engine", "kontra-format-decentsampler", "kontra-format-kontakt", "kontra-format-sfz", "kontra-format-toontrack", "kontra-format-uvi", "kontra-ksp", "kontra-lua", "kontra-protocol", "kontra-stream", "kontra-ui-model"]
 kontra-host = ["kontra-align", "kontra-engine", "kontra-face", "kontra-format", "kontra-format-ample", "kontra-format-decentsampler", "kontra-format-hydrogen", "kontra-format-kontakt", "kontra-format-native", "kontra-format-sf2", "kontra-format-sfz", "kontra-format-toontrack", "kontra-format-uvi", "kontra-ksp", "kontra-library", "kontra-lua", "kontra-prepare", "kontra-protocol", "kontra-stream", "kontra-ui-model"]
 kontra-ksp = ["kontra-events", "kontra-ui-model", "kontra-vm"]
 kontra-lua = ["kontra-events", "kontra-ui-model", "kontra-vm"]
 kontra-native-host = ["morf"]
-kontra-plugin = ["kontra-align", "kontra-design", "kontra-host", "kontra-library", "kontra-protocol", "kontra-ui", "kontra-ui-model", "moose-clap", "moose-vst3"]
+kontra-plugin = ["kontra-align", "kontra-design", "kontra-host", "kontra-library", "kontra-lua", "kontra-protocol", "kontra-ui", "kontra-ui-model", "moose-clap", "moose-vst3"]
 kontra-params = ["kontra-law", "kontra-macros"]
 kontra-inspect = ["kontra-engine", "kontra-format-kontakt", "kontra-format-uvi", "kontra-host", "kontra-ksp", "kontra-law", "kontra-library", "kontra-lua", "kontra-prepare", "kontra-stream", "kontra-ui-model"]
 kontra-library = ["kontra-format"]
 kontra-protocol = ["kontra-events", "kontra-ui-model"]
 kontra-script-ui = ["kontra-law", "kontra-vm"]
-kontra-stream = ["kontra-ir", "kontra-time", "ncw"]
+kontra-stream = ["kontra-ir", "kontra-time"]
 kontra-ui = ["kontra-design", "kontra-protocol", "kontra-ui-model", "kontra-ui-pictures", "kontra-ui-view", "morf"]
 kontra-ui-pictures = ["kontra-library", "kontra-ui-model", "morf"]
 kontra-ui-view = ["kontra-design", "kontra-library", "kontra-ui-model", "kontra-ui-pictures", "morf"]
@@ -115,3 +115,33 @@ kontra-voice = ["kontra-dsp-core", "kontra-simd", "kontra-stream", "kontra-time"
 # `roots`: package directories, relative to the repo root. `crates`: names; a trailing * is a prefix.
 roots = ["crates/base/**", "crates/model/**", "crates/dsp/**", "crates/engine/**", "crates/script/**", "crates/format/**"]
 crates = ["wgpu*", "naga", "ash", "x11rb", "zbus"]
+
+[zero_drm]
+# Zero-DRM open-source build profiles checked by `cargo xtask deps-check`.
+# None of these proprietary/DRM crates may appear anywhere in the resolved
+# normal dependency tree (`cargo tree --no-default-features ... --edges normal`).
+crates = [
+    "kontra-format-kontakt",
+    "kontra-format-uvi",
+    "kontra-format-ample",
+    "kontra-format-toontrack",
+    "kontra-kontakt-effects",
+    "kontra-ksp",
+    "ni-file",
+    "uvi-file",
+    "ncw",
+    "kontra-fastlz",
+    "aes",
+]
+
+[[zero_drm.checks]]
+package = "kontra-plugin"
+features = ["clap", "vst3", "matari"]
+
+[[zero_drm.checks]]
+package = "kontra-plugin"
+features = ["standalone", "matari"]
+
+[[zero_drm.checks]]
+package = "kontra-host"
+features = []

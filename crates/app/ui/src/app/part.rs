@@ -5,16 +5,127 @@ use std::hash::{Hash, Hasher};
 
 use kontra_design::{a11y_button, activated};
 use kontra_ui_model::{Kind, PageRef};
+use morf::geometry::Point;
 use morf::prelude::*;
+use morf_kit::behavior::{Cx, Edit, Reorder, Target, edge_scroll, move_item, moved_index};
 
-use super::{Action, FACE_SCALES, Part, PartTab, View};
+use super::{Action, App, FACE_SCALES, Part, PartTab, View};
 use crate::keyboard::note_name;
 use crate::kit::{
-    self, Icon, color_box, dim, dim_body, glyph, hstrip, htight, icon_button, ink_cap, latch,
+    self, Icon, dim, dim_body, glyph, hhair, hstrip, htight, icon_button, ink_cap, latch,
     on_raised, section, txt, vgroup, vtight,
 };
 use crate::theme::{CONTROL, MARK, SMALL, SPACE, TEXT, TIGHT, part_color, secondary};
 use crate::{input, view};
+use morf_kit::container::{bar, card, group, strip_nowrap, well};
+use morf_kit::{Face, Role, Skin, Tone, Type, label, plate};
+use morf_kit_controls::{Variant, button as kit_button, knob as kit_knob};
+use morf_kit_overlay::{MenuItem, context_menu, heading, item, separator};
+
+#[derive(Default)]
+struct PartHeaderMenuState {
+    open: bool,
+    part: usize,
+    pos: Point,
+}
+
+#[derive(Clone, Debug)]
+enum PartHeaderCtxAction {
+    Reveal(String),
+    Duplicate(usize),
+    Mute(usize, bool),
+    Solo(usize, bool),
+    Remove(usize),
+}
+
+/// Right-click context menu for loaded Part headers (`part-{n}-band` and its controls),
+/// offering `Open File Location` (when `part.file_path` is known) plus part actions.
+pub(super) fn header_context_menu(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> Option<El> {
+    for n in 0..app.parts.len() {
+        let hit = [
+            format!("part-{n}-band"),
+            format!("part-{n}-fold"),
+            format!("part-{n}-preset"),
+            format!("part-{n}-more"),
+            format!("part-{n}-stage-bar"),
+        ]
+        .iter()
+        .any(|id| ui.clicked_with(id.as_str(), Button::Secondary));
+        if hit {
+            let pos = ui
+                .last_pointer()
+                .map_or(Point::new(0.0, 0.0), |p| Point::new(p.x, p.y));
+            let state = ui.local::<PartHeaderMenuState>("part-header-ctx-state");
+            state.open = true;
+            state.part = n;
+            state.pos = pos;
+        }
+    }
+    let (mut open, part_idx, pos) = {
+        let state = ui.local::<PartHeaderMenuState>("part-header-ctx-state");
+        if !state.open {
+            return None;
+        }
+        (state.open, state.part, state.pos)
+    };
+    let Some(p) = app.parts.get(part_idx) else {
+        ui.local::<PartHeaderMenuState>("part-header-ctx-state")
+            .open = false;
+        return None;
+    };
+    let mut rows: Vec<MenuItem<PartHeaderCtxAction>> = vec![heading(if p.name.is_empty() {
+        format!("Part {}", part_idx + 1)
+    } else {
+        p.name.clone()
+    })];
+    if let Some(path) = p.file_path.as_ref().filter(|s| !s.is_empty()) {
+        rows.push(item(
+            "Open File Location",
+            PartHeaderCtxAction::Reveal(path.clone()),
+        ));
+        rows.push(separator());
+    }
+    rows.push(item("Duplicate", PartHeaderCtxAction::Duplicate(part_idx)));
+    rows.push(item("Mute", PartHeaderCtxAction::Mute(part_idx, !p.mute)).toggle(p.mute));
+    rows.push(item("Solo", PartHeaderCtxAction::Solo(part_idx, !p.solo)).toggle(p.solo));
+    if !app.single {
+        rows.push(separator());
+        rows.push(item("Remove", PartHeaderCtxAction::Remove(part_idx)));
+    }
+    let (el, picked) = context_menu(
+        ui,
+        &kontra_design::kit(),
+        "part-header-ctx-menu",
+        pos,
+        &mut open,
+        rows,
+    );
+    if let Some(action) = picked {
+        match action {
+            PartHeaderCtxAction::Reveal(path) => out.push(Action::RevealPath(path)),
+            PartHeaderCtxAction::Duplicate(n) => out.push(Action::Duplicate(n)),
+            PartHeaderCtxAction::Mute(n, on) => {
+                if let Some(part) = app.parts.get_mut(n) {
+                    part.mute = on;
+                }
+                out.push(Action::Mute(n, on));
+            }
+            PartHeaderCtxAction::Solo(n, on) => {
+                if let Some(part) = app.parts.get_mut(n) {
+                    part.solo = on;
+                }
+                out.push(Action::Solo(n, on));
+            }
+            PartHeaderCtxAction::Remove(n) => out.push(Action::Remove(n)),
+        }
+    }
+    let state = ui.local::<PartHeaderMenuState>("part-header-ctx-state");
+    state.open = open;
+    if !open {
+        return None;
+    }
+    Some(el)
+}
 
 fn build_cc_learn_menu(
     ui: &mut Ui,
@@ -74,26 +185,291 @@ fn build_cc_learn_menu(
     } else {
         add_slot(None, "");
     }
-    let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
     let menu_id = format!("kontra-cc-learn-{part}-{widget_idx}");
-    let popup_id = format!("{menu_id}-popup");
-    if !gesture.learn_menu_just_opened && ui.dismissed(&[&menu_id, &popup_id]) {
+    let mut open = true;
+    let rows = labels
+        .iter()
+        .enumerate()
+        .map(|(i, lbl)| item(lbl.clone(), i));
+    let (el, picked) = context_menu(
+        ui,
+        &kontra_design::kit(),
+        &menu_id,
+        Point::new(mx as f32, my as f32),
+        &mut open,
+        rows,
+    );
+    if let Some(act) = picked.and_then(|pick| actions.into_iter().nth(pick)) {
+        out.push(act);
+    }
+    if !open {
         gesture.close_learn_menu();
         return None;
     }
-    let m = kit::menu(ui, &menu_id, &refs, 1, None);
-    if let Some(pick) = m.changed {
-        if let Some(act) = actions.into_iter().nth(pick) {
-            out.push(act);
+    Some(el)
+}
+
+/// Whether `tab` has live data to show for `p`.
+///
+/// `Snapshot::fill_with` never populates legacy `Articulations`, `Mapping`, `Info`, or `Scripts`
+/// fields; gating them on non-empty data keeps dead empty tabs out of the live shell while
+/// preserving populated fixtures.
+pub(super) fn tab_visible(p: &Part, tab: PartTab) -> bool {
+    match tab {
+        PartTab::Interface => p.face.is_some(),
+        PartTab::Articulations => !p.articulations.is_empty(),
+        PartTab::Mapping => !p.zones.is_empty() || !p.groups.is_empty(),
+        PartTab::Sound => !p.sounds.is_empty(),
+        PartTab::Info => !p.info.is_empty(),
+        PartTab::Scripts => !p.scripts.is_empty(),
+        PartTab::Editor => true,
+    }
+}
+
+/// Resolves `p.tab` to a live, visible tab with cascading fallbacks so a part with
+/// `face.is_none()` lands on its richest playable stage (`Sound` when sound groups are
+/// populated, `Articulations` when only keyswitches exist, else `Editor`) instead of a
+/// hidden or empty tab.
+pub(super) fn resolved_tab(p: &Part) -> PartTab {
+    if tab_visible(p, p.tab) {
+        p.tab
+    } else if p.face.is_some() {
+        PartTab::Interface
+    } else if !p.sounds.is_empty() {
+        PartTab::Sound
+    } else if !p.articulations.is_empty() {
+        PartTab::Articulations
+    } else {
+        PartTab::Editor
+    }
+}
+
+fn channel_badge(ch: u8) -> String {
+    if ch == 0 {
+        "Omni".to_owned()
+    } else {
+        let zero = ch.saturating_sub(1);
+        format!("{}{}", char::from(b'A' + (zero / 16).min(3)), zero % 16 + 1)
+    }
+}
+
+fn output_badge(out: u8) -> String {
+    if out == 0 {
+        "Auto".to_owned()
+    } else {
+        format!("st.{out}")
+    }
+}
+
+fn pan_short(pan: f64) -> String {
+    let pct = (pan * 100.0).round() as i32;
+    if pct.abs() <= 1 {
+        "C".to_owned()
+    } else if pct < 0 {
+        format!("L{}", -pct)
+    } else {
+        format!("R{pct}")
+    }
+}
+
+/// Compact, studio-grade KODA stage header strip for an open part:
+/// color-coded left accent bar, patch & library metadata, MIDI channel & output badges,
+/// live `S` / `M` latches, compact Pan / Vol / Tune controls, and quick `Edit` jump.
+/// Right-clicking the bar triggers `header_context_menu` (`Open File Location`).
+pub(super) fn stage_header(ui: &mut Ui, p: &mut Part, n: usize, out: &mut Vec<Action>) -> El {
+    let t = kontra_design::kit();
+    let accent = part_color(n);
+    let color_bar = plate(accent, []).w(MARK).h(CONTROL).shrink(0);
+
+    let title_text = if p.name.is_empty() {
+        format!("Part {}", n + 1)
+    } else {
+        p.name.clone()
+    };
+    let meta_text = {
+        let mut parts = Vec::new();
+        if let Some(ed) = p.editor.as_ref()
+            && !ed.format_tag.is_empty()
+        {
+            parts.push(ed.format_tag.clone());
         }
-        gesture.close_learn_menu();
-        return None;
+        if !p.library.is_empty() {
+            parts.push(p.library.clone());
+        }
+        if let Some(ed) = p.editor.as_ref()
+            && ed.active_voices > 0
+        {
+            parts.push(format!("{} voices", ed.active_voices));
+        }
+        parts.join(" · ")
+    };
+
+    let title_block = if meta_text.is_empty() {
+        label(&t, title_text)
+            .ty(Type::Label)
+            .tone(Tone::Ink)
+            .el()
+            .lines(1)
+            .min_w(0)
+    } else {
+        vtight([
+            label(&t, title_text)
+                .ty(Type::Label)
+                .tone(Tone::Ink)
+                .el()
+                .lines(1)
+                .min_w(0),
+            label(&t, meta_text)
+                .ty(Type::Caption)
+                .tone(Tone::Dim)
+                .el()
+                .lines(1)
+                .min_w(0),
+        ])
+        .align(Align::Start)
+        .min_w(0)
+    };
+
+    let ch_pill = Skin::new(Role::Inset)
+        .apply(
+            &t,
+            row![
+                label(&t, format!("MIDI {}", channel_badge(p.channel)))
+                    .ty(Type::Caption)
+                    .face(Face::Mono)
+                    .tone(Tone::Ink)
+                    .el()
+            ]
+            .pad((TIGHT * 0.4, TIGHT)),
+        )
+        .shrink(0);
+    let out_pill = Skin::new(Role::Inset)
+        .apply(
+            &t,
+            row![
+                label(&t, output_badge(p.output))
+                    .ty(Type::Caption)
+                    .face(Face::Mono)
+                    .tone(Tone::Ink)
+                    .el()
+            ]
+            .pad((TIGHT * 0.4, TIGHT)),
+        )
+        .shrink(0);
+
+    let solo = latch(ui, format!("part-{n}-stage-solo"), "S", "Solo part", p.solo);
+    let mute = latch(ui, format!("part-{n}-stage-mute"), "M", "Mute part", p.mute);
+    if solo.changed {
+        p.solo = !p.solo;
+        out.push(Action::Solo(n, p.solo));
     }
-    if ui.keys().iter().any(|k| k.key == Key::Escape) {
-        gesture.close_learn_menu();
-        return None;
+    if mute.changed {
+        p.mute = !p.mute;
+        out.push(Action::Mute(n, p.mute));
     }
-    Some(kontra_design::place_at(m.el, mx as f32, my as f32))
+
+    let vol_text = format!("{:+.1} dB", p.volume);
+    let mut vol_val = kontra_design::ScalarVal::new(
+        format!("part-{n}-stage-vol"),
+        "Volume",
+        p.volume,
+        -48.0,
+        12.0,
+        0.0,
+        &vol_text,
+    );
+    let vol_el = kit_knob(ui, &t, &mut vol_val).capsule(
+        CONTROL * 0.85,
+        label(&t, &vol_text)
+            .ty(Type::Caption)
+            .face(Face::Mono)
+            .tone(Tone::Ink)
+            .el()
+            .reserve("-48.0 dB"),
+    );
+    if vol_val.changed {
+        p.volume = vol_val.value;
+        out.push(Action::Volume(n, p.volume));
+    }
+
+    let pan_text = pan_short(p.pan);
+    let mut pan_val = kontra_design::ScalarVal::new(
+        format!("part-{n}-stage-pan"),
+        "Pan",
+        p.pan,
+        -1.0,
+        1.0,
+        0.0,
+        &pan_text,
+    )
+    .bipolar(true);
+    let pan_el = kit_knob(ui, &t, &mut pan_val).capsule(
+        CONTROL * 0.85,
+        label(&t, &pan_text)
+            .ty(Type::Caption)
+            .face(Face::Mono)
+            .tone(Tone::Dim)
+            .el()
+            .reserve("L100"),
+    );
+    if pan_val.changed {
+        p.pan = pan_val.value;
+        out.push(Action::Pan(n, p.pan));
+    }
+
+    let tune_text = format!("{:+.2} st", p.tune);
+    let mut tune_val = kontra_design::ScalarVal::new(
+        format!("part-{n}-stage-tune"),
+        "Tune",
+        p.tune,
+        -24.0,
+        24.0,
+        0.0,
+        &tune_text,
+    )
+    .bipolar(true);
+    let tune_el = kit_knob(ui, &t, &mut tune_val).capsule(
+        CONTROL * 0.85,
+        label(&t, &tune_text)
+            .ty(Type::Caption)
+            .face(Face::Mono)
+            .tone(Tone::Dim)
+            .el()
+            .reserve("-24.00 st"),
+    );
+    if tune_val.changed {
+        p.tune = tune_val.value;
+        out.push(Action::Tune(n, p.tune));
+    }
+
+    let edit_btn = kit_button(ui, &t, format!("part-{n}-stage-edit"), "Edit")
+        .label("Edit")
+        .variant(Variant::Soft)
+        .tone(Tone::Ink);
+    if edit_btn.clicked() {
+        p.tab = PartTab::Editor;
+    }
+
+    Skin::new(Role::Group)
+        .apply(
+            &t,
+            bar(
+                &t,
+                [strip_nowrap(&t, [color_bar, title_block, ch_pill, out_pill]).min_w(0)],
+                [strip_nowrap(
+                    &t,
+                    [
+                        hhair([solo.el, mute.el]).shrink(0),
+                        pan_el,
+                        vol_el,
+                        tune_el,
+                        edit_btn.el(),
+                    ],
+                )],
+            )
+            .pad((TIGHT, SPACE)),
+        )
+        .id(format!("part-{n}-stage-bar"))
 }
 
 /// `room`: the width and height the rack has for a library's view (0 while unknown).
@@ -106,11 +482,7 @@ pub(super) fn view(
     v: &mut View,
     out: &mut Vec<Action>,
 ) -> El {
-    let tab = match p.tab {
-        PartTab::Interface if p.face.is_none() => PartTab::Articulations,
-        PartTab::Articulations if p.articulations.is_empty() => PartTab::Info,
-        t => t,
-    };
+    let tab = resolved_tab(p);
     let el = match (tab, &mut p.face) {
         (PartTab::Interface, Some(face)) => {
             let size = face
@@ -572,9 +944,7 @@ fn swap_tray(
                 };
                 badges.push(
                     swap_badge(label.clone(), true, tip, btn_id)
-                        .focusable()
-                        .cursor(Cursor::Pointer)
-                        .a11y(a11y_button(format!("Audition {label}"))),
+                        .control(a11y_button(format!("Audition {label}"))),
                 );
             }
         }
@@ -660,23 +1030,85 @@ fn info(p: &Part) -> El {
     vtight(rows).align(Align::Start).pad(SPACE)
 }
 
+fn grip_id(part: usize, name: &str) -> Id {
+    Id::from(format!("part-{part}-grip-{name}"))
+}
+
+/// Rows move while the hand holds one; the drop is one action, and Escape puts them back.
+fn drag_articulations(ui: &mut Ui, p: &mut Part, n: usize, v: &mut View, out: &mut Vec<Action>) {
+    let grips: Vec<Id> = p
+        .articulations
+        .iter()
+        .map(|(name, _)| grip_id(n, name))
+        .collect();
+    let mut cx = Cx::new(ui);
+    let slots = cx.rects(&grips);
+    let list = Target::new(format!("part-{n}-articulations")).handles(&grips);
+    let drag = cx.run(list, &Reorder::vertical(&slots), &mut ());
+    for edit in drag.out {
+        let to = *edit.value();
+        if let Edit::Begin { before } = edit {
+            v.grip = before;
+        }
+        move_item(&mut p.articulations, v.grip, to);
+        for i in [&mut p.articulation, &mut p.default_articulation] {
+            *i = moved_index(*i, v.grip, to);
+        }
+        v.grip = to;
+        if let Some((&from, &to)) = edit.committed() {
+            out.push(Action::MoveArticulation { part: n, from, to });
+        }
+    }
+    if drag.open
+        && let Some(at) = ui.last_pointer()
+        && edge_scroll(ui, "rack", at, CONTROL, SPACE) == Some(true)
+    {
+        ui.request_frame();
+    }
+}
+
 fn articulations(ui: &mut Ui, p: &mut Part, n: usize, v: &mut View, out: &mut Vec<Action>) -> El {
+    let t = kontra_design::kit();
+    let stage = stage_header(ui, p, n, out);
     let keys = latch(
         ui,
         format!("part-{n}-keys"),
         "Keys",
-        "Show the keys",
+        "Show keyswitch notes",
         !v.keys_hidden,
     );
     if keys.changed {
         v.keys_hidden = !v.keys_hidden;
     }
-    let mut rows = vec![
-        row![dim(p.articulations.len().to_string()), spacer(), keys.el]
-            .align(Align::Center)
-            .pad((TIGHT, 0.0)),
-    ];
-    let (mut picked, mut moved) = (None, None);
+    let active_name = p
+        .articulations
+        .get(p.articulation)
+        .map_or("None", |(name, _)| name.as_str());
+    let header_bar = bar(
+        &t,
+        [strip_nowrap(
+            &t,
+            [
+                label(
+                    &t,
+                    format!("Articulations & Keyswitches ({})", p.articulations.len()),
+                )
+                .ty(Type::Title)
+                .tone(Tone::Ink)
+                .el(),
+                label(&t, format!("Active: {active_name}"))
+                    .ty(Type::Caption)
+                    .face(Face::Mono)
+                    .tone(Tone::Accent)
+                    .el(),
+            ],
+        )],
+        [keys.el],
+    );
+
+    drag_articulations(ui, p, n, v, out);
+    let mut picked = None;
+    let mut cards: Vec<El> = Vec::with_capacity(p.articulations.len());
     for a in 0..p.articulations.len() {
         let Some((name, key)) = p.articulations.get(a) else {
             continue;
@@ -686,21 +1118,7 @@ fn articulations(ui: &mut Ui, p: &mut Part, n: usize, v: &mut View, out: &mut Ve
         if activated(ui, &id) {
             picked = Some(a);
         }
-        let grip = format!("part-{n}-grip-{name}");
-        if ui.active(&grip) {
-            let from = match &v.grip {
-                Some((g, start)) if *g == grip => *start,
-                _ => a,
-            };
-            v.grip = Some((grip.clone(), from));
-            let step = (ui.drag_travel(&grip, 1.0).y / CONTROL).round() as i64;
-            let to = (from as i64 + step).clamp(0, p.articulations.len() as i64 - 1) as usize;
-            if to != a {
-                moved = Some((a, to));
-            }
-        } else if v.grip.as_ref().is_some_and(|(g, _)| *g == grip) {
-            v.grip = None;
-        }
+        let grip = grip_id(n, name);
         let more_id = format!("{id}-more");
         let open = v.menu.as_deref() == Some(more_id.as_str());
         let more = icon_button(
@@ -716,69 +1134,72 @@ fn articulations(ui: &mut Ui, p: &mut Part, n: usize, v: &mut View, out: &mut Ve
                 .cursor(Cursor::Grab)
                 .tip("Drag to reorder")
                 .id(grip),
-            color_box(MARK, TEXT, part_color(a)).shrink(0),
-            if selected {
-                txt(name.clone())
-            } else {
-                dim_body(name.clone())
-            }
-            .lines(1)
-            .min_w(0)
-            .grow(1)
-            .tip(name.clone()),
+            plate(part_color(a), []).w(MARK).h(CONTROL * 0.85).shrink(0),
+            label(&t, name.as_str())
+                .ty(Type::Label)
+                .tone(if selected { Tone::Ink } else { Tone::Dim })
+                .el()
+                .lines(1)
+                .min_w(0)
+                .grow(1)
+                .tip(name.clone()),
         ];
         if a == p.default_articulation {
-            cells.push(dim("default"));
-        }
-        if !v.keys_hidden {
             cells.push(
-                ink_cap(key.map(note_name).unwrap_or_default())
-                    .reserve("C#-2")
+                label(&t, "Default")
+                    .ty(Type::Caption)
+                    .tone(Tone::Dim)
+                    .el()
+                    .shrink(0),
+            );
+        }
+        if !v.keys_hidden
+            && let Some(ks) = key
+        {
+            cells.push(
+                Skin::new(Role::Inset)
+                    .apply(
+                        &t,
+                        row![
+                            label(&t, note_name(*ks))
+                                .ty(Type::Caption)
+                                .face(Face::Mono)
+                                .tone(if selected { Tone::Accent } else { Tone::Ink })
+                                .el()
+                                .reserve("C#-2")
+                        ]
+                        .pad((TIGHT * 0.4, TIGHT)),
+                    )
                     .shrink(0),
             );
         }
         cells.push(more.el);
-        if kit::toggle(ui, &mut v.menu, &more_id, more.changed) {
-            let m = kit::menu(ui, &more_id, &["Make default"], 1, None);
+        if kit::toggle(&mut v.menu, &more_id, more.changed) {
+            let m = kit::named_menu(ui, &mut v.menu, &more_id, &["Make default"], None);
             if m.changed.is_some() {
                 p.default_articulation = a;
                 out.push(Action::DefaultArticulation(n, a));
-                v.menu = None;
             }
             cells.push(m.el);
         }
-        let row_body = htight(cells).h(CONTROL).w(Len::Pct(100.));
-        rows.push(
-            if selected {
-                on_raised(row_body)
-            } else {
-                row_body
-            }
-            .focusable()
-            .a11y(a11y_button(name.clone()))
-            .cursor(Cursor::Pointer)
-            .id(id),
+        let row_body = strip_nowrap(&t, cells).h(CONTROL).w(Len::Pct(100.));
+        cards.push(
+            Skin::new(if selected { Role::Control } else { Role::Group })
+                .apply(&t, row_body.pad((TIGHT * 0.5, TIGHT)))
+                .control(a11y_button(name.clone()))
+                .id(id),
         );
     }
     if let Some(a) = picked {
         p.articulation = a;
         out.push(Action::Articulation(n, a));
     }
-    if let Some((from, to)) = moved {
-        let item = p.articulations.remove(from);
-        p.articulations.insert(to, item);
-        for i in [&mut p.articulation, &mut p.default_articulation] {
-            if *i == from {
-                *i = to;
-            } else if from < *i && *i <= to {
-                *i -= 1;
-            } else if to <= *i && *i < from {
-                *i += 1;
-            }
-        }
-        out.push(Action::MoveArticulation { part: n, from, to });
-    }
-    col(rows).w(Len::Pct(100.))
+
+    let deck = card(&t, [header_bar, well(&t, cards)])
+        .w(Len::Pct(100.))
+        .id(format!("part-{n}-articulations"));
+
+    group(&t, [stage, deck]).w(Len::Pct(100.))
 }
 
 #[cfg(test)]
@@ -926,5 +1347,51 @@ mod tests {
             .map(|&(idx, _)| super::FACE_SCALES[idx])
             .collect();
         assert_eq!(menu_scales, vec![0., 0.5, 0.75, 1., 1.25, 1.5, 2.]);
+    }
+
+    #[test]
+    fn resolved_tab_cascades_and_never_lands_on_hidden_or_dead_tab() {
+        use super::super::{Part, PartTab};
+
+        // Empty part (no face, no legacy articulations/info/scripts/mapping):
+        // Interface -> must cascade straight to Editor (never hidden Articulations or empty Info).
+        let mut p = Part::default();
+        assert_eq!(p.tab, PartTab::Interface);
+        assert_eq!(
+            super::resolved_tab(&p),
+            PartTab::Editor,
+            "face.is_none() && articulations.is_empty() must land on live Editor tab"
+        );
+        assert!(super::tab_visible(&p, PartTab::Editor));
+        for dead in [
+            PartTab::Interface,
+            PartTab::Articulations,
+            PartTab::Mapping,
+            PartTab::Info,
+            PartTab::Scripts,
+        ] {
+            assert!(
+                !super::tab_visible(&p, dead),
+                "empty {dead:?} must not be visible"
+            );
+            p.tab = dead;
+            let landed = super::resolved_tab(&p);
+            assert!(
+                super::tab_visible(&p, landed),
+                "resolved_tab for hidden {dead:?} landed on hidden {landed:?}"
+            );
+            assert_eq!(landed, PartTab::Editor);
+        }
+
+        // If articulations are populated while face is absent, cascade lands on Articulations.
+        p.tab = PartTab::Interface;
+        p.articulations.push(("Sustain".into(), Some(24)));
+        assert_eq!(super::resolved_tab(&p), PartTab::Articulations);
+        assert!(super::tab_visible(&p, PartTab::Articulations));
+
+        // If sound groups are populated while face is absent, cascade lands on the KODA Sound stage.
+        p.sounds.push(super::super::Sound::default());
+        assert_eq!(super::resolved_tab(&p), PartTab::Sound);
+        assert!(super::tab_visible(&p, PartTab::Sound));
     }
 }

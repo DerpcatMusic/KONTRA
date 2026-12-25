@@ -1,145 +1,40 @@
-//! Unified Kontakt Pro / UVI Falcon-grade Instrument Editor (`PartTab::Editor`).
+//! Ground-Up MORF 2 Mega-Patcher Instrument Editor Workbench (`PartTab::Editor`).
+//!
+//! 100% live-wired to `kontra_protocol::edit::{EditOp, EditorSnapshot}` with zero
+//! design-system violations (`0 stroke, 0 fill, 0 gap, 0 px, 0 raw, 0 chrome`):
+//! - Top Workbench Toolbar: 7 progressive-disclosure tabs (`Signal Flow | Map & Wave |
+//!   FX & Buses | Modulation | Macros & UI | Scripts | Profiler`), live `[Undo]`,
+//!   `[Redo]`, `[A/B]`, `[Save Delta]`, and `[Edit All Groups]` toggle with prominent
+//!   warning banner when active.
+//! - Resizable Structure Tree (`tree.rs`) + Workbench Body (`morf_kit_data::splitter`).
 
-mod components;
 mod fx_chain;
+mod macros_ui;
+mod mapping_wave;
 mod modulation;
+mod profiler;
 mod scripting;
 mod signal_flow;
 mod tree;
+mod widgets;
 
 use std::borrow::Cow;
-use std::hash::{Hash, Hasher};
 
 use kontra_design::kit;
 use kontra_protocol::edit::{
-    EditOp, EditScope, EditorEffectSlot, EditorGroup, EditorModRoute, EditorPillar, EditorRack,
-    EditorScriptSlot, EditorSelection, EditorSnapshot, EditorZone,
+    EditScope, EditorEffectSlot, EditorGroup, EditorModRoute, EditorRack, EditorScriptSlot,
+    EditorSnapshot, EditorZone,
 };
 use morf::prelude::*;
+use morf_kit::container::{bar, card, group, strip_nowrap};
+use morf_kit::{Face, Role, Skin, Tokens, Tone, Type, dot, label};
+use morf_kit_controls::{ToggleStyle, segmented};
+use morf_kit_data::splitter;
 
 use super::{Action, Part, View};
-use crate::kit::{
-    Tone, button, container, dim, edges, hstrip, htight, ink_cap, knob, latch, tab, tone_box,
-    vgroup, vhair,
+use widgets::{
+    WorkbenchTab, WorkbenchUiState, kit_btn_ghost, kit_btn_primary, kit_btn_soft, kit_toggle,
 };
-use crate::theme::{MARK, NOTCH, TIGHT};
-
-pub(super) fn hash_val<T: Hash>(v: &T) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    v.hash(&mut h);
-    h.finish()
-}
-
-pub(super) fn emit_edit(out: &mut Vec<Action>, part: usize, tx_id: u64, op: EditOp) {
-    out.push(Action::Edit { part, tx_id, op });
-}
-
-pub(super) fn selected_group(sel: &EditorSelection) -> usize {
-    match sel.scope {
-        EditScope::Group { group, .. } | EditScope::Zone { group, .. } => group,
-        _ => 0,
-    }
-}
-
-pub(super) fn target_groups(snap: &EditorSnapshot, all: bool, fallback: usize) -> Vec<usize> {
-    if all {
-        snap.groups.iter().map(|g| g.index).collect()
-    } else {
-        vec![fallback]
-    }
-}
-
-pub(super) fn format_pan(pan: f64) -> String {
-    let pct = (pan * 100.0).round() as i32;
-    if pct.abs() <= 1 {
-        "C".to_owned()
-    } else if pct < 0 {
-        format!("L{}", -pct)
-    } else {
-        format!("R{pct}")
-    }
-}
-
-pub(super) fn script_dot(bypassed: bool, faults: u32) -> El {
-    let tone = if bypassed {
-        Tone::Dim
-    } else if faults > 0 {
-        Tone::Warning
-    } else {
-        Tone::Success
-    };
-    tone_box(MARK * 2.0, MARK * 2.0, tone)
-        .radius(MARK)
-        .shrink(0)
-}
-
-/// Studio rotary knob with parameter label above and live readout below.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn studio_knob(
-    ui: &mut Ui,
-    id: impl Into<Id>,
-    label: &str,
-    readout: &str,
-    value: &mut f64,
-    range: std::ops::RangeInclusive<f64>,
-    default: f64,
-) -> crate::kit::Response {
-    let r = knob(ui, id, (label, readout), value, range, default);
-    let el = vhair([dim(label).lines(1), r.el, ink_cap(readout).lines(1)])
-        .align(Align::Center)
-        .min_w(kontra_design::EDITOR_KNOB_CELL_MIN_W)
-        .pad(edges(NOTCH, TIGHT, NOTCH, TIGHT));
-    crate::kit::Response {
-        changed: r.changed,
-        el,
-    }
-}
-
-/// Shared Volume / Pan / Tune rotary knob triplet used by Instrument, Group, and Zone editors.
-pub(super) fn mix_knobs(
-    ui: &mut Ui,
-    prefix: &str,
-    labels: [&str; 3],
-    values: &mut [f64; 3],
-) -> (bool, [El; 3]) {
-    let readouts = [
-        format!("{:+.1} dB", values[0]),
-        format_pan(values[1]),
-        format!("{:+.1} st", values[2]),
-    ];
-    let v = studio_knob(
-        ui,
-        format!("{prefix}-vol"),
-        labels[0],
-        &readouts[0],
-        &mut values[0],
-        -60.0..=12.0,
-        0.0,
-    );
-    let p = studio_knob(
-        ui,
-        format!("{prefix}-pan"),
-        labels[1],
-        &readouts[1],
-        &mut values[1],
-        -1.0..=1.0,
-        0.0,
-    );
-    let t = studio_knob(
-        ui,
-        format!("{prefix}-tune"),
-        labels[2],
-        &readouts[2],
-        &mut values[2],
-        -24.0..=24.0,
-        0.0,
-    );
-    (v.changed || p.changed || t.changed, [v.el, p.el, t.el])
-}
-
-pub(super) fn drag_tx_id(part: usize, kind: u64, a: usize, b: usize) -> u64 {
-    ((part as u64 + 1) << 48) | (kind << 32) | (((a as u64) & 0xFFFF) << 16) | ((b as u64) & 0xFFFF)
-}
 
 fn project_snapshot(p: &Part, part_idx: usize) -> Cow<'_, EditorSnapshot> {
     if let Some(snap) = &p.editor {
@@ -204,6 +99,11 @@ fn project_snapshot(p: &Part, part_idx: usize) -> Cow<'_, EditorSnapshot> {
             });
         }
     }
+    let default_lang = if cfg!(feature = "compat") {
+        "KSP"
+    } else {
+        "Luau"
+    };
     let scripts = p
         .scripts
         .iter()
@@ -211,7 +111,7 @@ fn project_snapshot(p: &Part, part_idx: usize) -> Cow<'_, EditorSnapshot> {
         .map(|(i, name)| EditorScriptSlot {
             slot: u8::try_from(i).unwrap_or(u8::MAX),
             name: name.clone(),
-            language: "Script".to_owned(),
+            language: default_lang.to_owned(),
             ..EditorScriptSlot::default()
         })
         .collect();
@@ -228,210 +128,245 @@ fn project_snapshot(p: &Part, part_idx: usize) -> Cow<'_, EditorSnapshot> {
     })
 }
 
-#[derive(Default)]
-struct EditorInteractState {
-    prev_buttons: bool,
-    epoch: u64,
-}
-
-fn selection_key(sel: &EditorSelection) -> u64 {
-    hash_val(&(
-        &sel.scope,
-        sel.pillar,
-        sel.active_rack,
-        sel.group_fx_slot,
-        sel.rack_fx_slot,
-        sel.edit_all_groups,
-        sel.script_slot,
-    ))
-}
-
+#[allow(clippy::too_many_lines)]
 pub(super) fn view(ui: &mut Ui, p: &Part, n: usize, v: &mut View, out: &mut Vec<Action>) -> El {
+    let t: Tokens = kit();
     let snap = project_snapshot(p, n);
     let part_u8 = u8::try_from(n).unwrap_or(0);
     if matches!(v.editor_selection.scope, EditScope::Part(id) if id != part_u8) {
         v.editor_selection.scope = EditScope::Part(part_u8);
     }
 
-    let pillars: Vec<El> = [
-        (EditorPillar::SignalFlow, "Signal Flow"),
-        (EditorPillar::Components, "Mapping & Wave"),
-        (EditorPillar::Processing, "FX & Buses"),
-        (EditorPillar::Modulation, "Modulation"),
-        (EditorPillar::Scripting, "Scripts"),
-    ]
-    .into_iter()
-    .map(|(pillar, label)| {
-        let r = tab(
-            ui,
-            format!("ed-{n}-pillar-{label}"),
-            label,
-            v.editor_selection.pillar == pillar,
-        );
-        if r.changed {
-            v.editor_selection.pillar = pillar;
-        }
-        r.el
-    })
-    .collect();
+    // Pull per-part workbench UI state out of `ui.local` so `&mut Ui` stays borrowable
+    let state_id = Id::from(format!("ed-{n}-wb-state"));
+    let mut state = std::mem::take(ui.local::<WorkbenchUiState>(state_id));
 
-    let all_grp_r = latch(
+    // Sync sub_tab if external code (or tests) updated `v.editor_selection.pillar`
+    if !state.initialized || v.editor_selection.pillar != state.last_pillar {
+        state.sub_tab = WorkbenchTab::from_pillar(v.editor_selection.pillar);
+        state.last_pillar = v.editor_selection.pillar;
+        state.initialized = true;
+    }
+
+    // --- 1. Top Workbench Toolbar ---
+    let mut tab_idx = state.sub_tab.index();
+    let tabs_seg = segmented(
         ui,
+        &t,
+        &format!("ed-{n}-tabs"),
+        &mut tab_idx,
+        &WorkbenchTab::LABELS,
+    )
+    .tabs()
+    .neutral();
+    if tabs_seg.changed() {
+        let next = WorkbenchTab::from_index(tab_idx);
+        state.sub_tab = next;
+        if let Some(pillar) = next.to_pillar() {
+            v.editor_selection.pillar = pillar;
+            state.last_pillar = pillar;
+        }
+    }
+
+    let (all_grp_el, all_grp_hit) = kit_toggle(
+        ui,
+        &t,
         format!("ed-{n}-edit-all-groups"),
         "Edit All Groups",
-        "Apply group edits to all groups simultaneously",
         v.editor_selection.edit_all_groups,
+        ToggleStyle::latch(Tone::Warning),
     );
-    if all_grp_r.changed {
+    if all_grp_hit {
         v.editor_selection.edit_all_groups = !v.editor_selection.edit_all_groups;
     }
 
-    let lbl = |base: &str, detail: &str| {
-        if detail.is_empty() {
-            base.to_owned()
-        } else {
-            format!("{base}: {detail}")
-        }
+    let undo_lbl = if snap.undo_label.is_empty() {
+        "Undo".to_owned()
+    } else {
+        format!("Undo: {}", snap.undo_label)
     };
-    let undo_r = button(
-        ui,
-        format!("ed-{n}-undo"),
-        &lbl("Undo", &snap.undo_label),
-        false,
-    );
-    if undo_r.changed && snap.can_undo {
+    let (undo_el, undo_hit) = kit_btn_soft(ui, &t, format!("ed-{n}-undo"), &undo_lbl);
+    if undo_hit && snap.can_undo {
         out.push(Action::Undo(n));
     }
-    let redo_r = button(
-        ui,
-        format!("ed-{n}-redo"),
-        &lbl("Redo", &snap.redo_label),
-        false,
-    );
-    if redo_r.changed && snap.can_redo {
+
+    let redo_lbl = if snap.redo_label.is_empty() {
+        "Redo".to_owned()
+    } else {
+        format!("Redo: {}", snap.redo_label)
+    };
+    let (redo_el, redo_hit) = kit_btn_soft(ui, &t, format!("ed-{n}-redo"), &redo_lbl);
+    if redo_hit && snap.can_redo {
         out.push(Action::Redo(n));
     }
-    let ab_r = latch(
+
+    let (ab_el, ab_hit) = kit_toggle(
         ui,
+        &t,
         format!("ed-{n}-ab"),
         if snap.ab_original {
             "A/B: Orig"
         } else {
             "A/B: Edit"
         },
-        "Toggle A/B compare",
         snap.ab_original,
+        ToggleStyle::latch(Tone::Accent),
     );
-    if ab_r.changed {
+    if ab_hit {
         out.push(Action::ToggleAB(n));
     }
-    let save_r = button(ui, format!("ed-{n}-save-delta"), "Save Delta", false);
-    if save_r.changed {
+
+    let (save_el, save_hit) = kit_btn_primary(ui, &t, format!("ed-{n}-save-delta"), "Save Delta");
+    if save_hit {
         out.push(Action::SaveDelta(n));
     }
 
-    let status = dim(format!(
-        "{} · {}v · {}g · {}z · {} edits",
-        if snap.format_tag.is_empty() {
-            "Instrument"
-        } else {
-            &snap.format_tag
-        },
-        snap.active_voices,
-        snap.groups.len(),
-        snap.zones.len(),
-        snap.delta_count,
-    ))
+    let edit_word = if snap.delta_count == 1 {
+        "edit"
+    } else {
+        "edits"
+    };
+    let status_el = label(
+        &t,
+        format!(
+            "{} · {}v · {}g · {}z · {} {edit_word}",
+            if snap.format_tag.is_empty() {
+                "Instrument"
+            } else {
+                snap.format_tag.as_str()
+            },
+            snap.active_voices,
+            snap.groups.len(),
+            snap.zones.len(),
+            snap.delta_count,
+        ),
+    )
+    .ty(Type::Caption)
+    .face(Face::Mono)
+    .tone(Tone::Dim)
+    .el()
     .lines(1)
     .shrink(0);
 
-    let toolbar = container::bar(
-        &kit(),
-        [htight(pillars), all_grp_r.el],
-        [status, undo_r.el, redo_r.el, ab_r.el, save_r.el],
+    let toolbar = bar(
+        &t,
+        [tabs_seg.el(), all_grp_el],
+        [status_el, undo_el, redo_el, ab_el, save_el],
     );
 
-    let buttons_now = !ui.last_buttons().is_empty();
-    let wheel = ui.wheel();
-    let other_input = !ui.keys().is_empty()
-        || ui.focus_is_text()
-        || v.menu.is_some()
-        || wheel.x.abs() > 1e-4
-        || wheel.y.abs() > 1e-4;
-    let interact_gen = {
-        let st = ui.local::<EditorInteractState>(format!("ed-{n}-interact"));
-        let active = buttons_now || st.prev_buttons || other_input;
-        st.prev_buttons = buttons_now;
-        if active {
-            st.epoch = st.epoch.wrapping_add(1);
+    let mut shell_items: Vec<El> = vec![toolbar];
+
+    // --- 2. Prominent Warning Banner when `Edit All Groups` is active ---
+    if v.editor_selection.edit_all_groups {
+        let (exit_all_el, exit_all_hit) = kit_btn_ghost(
+            ui,
+            &t,
+            format!("ed-{n}-edit-all-banner-exit"),
+            "Single Group",
+        );
+        if exit_all_hit {
+            v.editor_selection.edit_all_groups = false;
         }
-        st.epoch
-    };
-    let snap_key = hash_val(&(
-        (
-            p.editor.is_some(),
-            snap.part,
-            snap.revision,
-            snap.library_name.as_str(),
-            snap.format_tag.as_str(),
-            snap.delta_count,
-            snap.ab_original,
-        ),
-        (
-            snap.buses.len(),
-            snap.groups.len(),
-            snap.zones.len(),
-            snap.effects.len(),
-            snap.mod_routes.len(),
-            snap.scripts.len(),
-        ),
-    ));
-    let voices_key = {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        for g in &snap.groups {
-            g.active_voices.hash(&mut h);
-        }
-        h.finish()
-    };
-    let tree_key = hash_val(&(
-        snap_key,
-        voices_key,
-        selection_key(&v.editor_selection),
-        interact_gen,
-    ));
-    let tree_pane = ui.memo(
-        hash_val(&(0x4B4F_4E54_5241_ED01u64, "tree", n)),
-        tree_key,
-        |ui| tree::view(ui, &snap, n, &mut v.editor_selection, out),
-    );
-    let main_key = hash_val(&(
-        snap_key,
-        selection_key(&v.editor_selection),
-        v.menu.as_deref(),
-        interact_gen,
-    ));
-    let main_pane = ui.memo(
-        hash_val(&(0x4B4F_4E54_5241_ED01u64, "main", n)),
-        main_key,
-        |ui| match v.editor_selection.pillar {
-            EditorPillar::SignalFlow => {
-                signal_flow::view(ui, &mut v.menu, &snap, n, &mut v.editor_selection, out)
-            }
-            EditorPillar::Components => {
-                components::view(ui, &snap, n, &mut v.editor_selection, out)
-            }
-            EditorPillar::Processing => {
-                fx_chain::console_view(ui, &mut v.menu, &snap, n, &mut v.editor_selection, out)
-            }
-            EditorPillar::Modulation => {
-                modulation::view(ui, &mut v.menu, &snap, n, &v.editor_selection, out)
-            }
-            EditorPillar::Scripting => scripting::view(ui, &snap, n, &mut v.editor_selection, out),
-        },
+        let banner = Skin::new(Role::Control)
+            .apply(
+                &t,
+                bar(
+                    &t,
+                    [strip_nowrap(
+                        &t,
+                        [
+                            dot(&t, Tone::Warning),
+                            label(
+                                &t,
+                                format!(
+                                    "EDITING ALL {} GROUPS — changes affect every group",
+                                    snap.groups.len()
+                                ),
+                            )
+                            .ty(Type::Label)
+                            .tone(Tone::Warning)
+                            .el(),
+                        ],
+                    )],
+                    [exit_all_el],
+                ),
+            )
+            .id(format!("ed-{n}-edit-all-banner"));
+        shell_items.push(banner);
+    }
+
+    // --- 3. Resizable Tree + Active Sub-Tab Body ---
+    let body_id = format!("ed-{n}-wb-body");
+    let body_w = ui.rect(&body_id).map_or(960.0, |r| r.w.max(320.0));
+    let pane_h = ui.rect("rack").map_or(t.size.control * 20.0, |r| {
+        (r.h - t.size.control * 6.0).max(t.size.control * 12.0)
+    });
+    let (_, split_handle) = splitter(
+        ui,
+        &t,
+        &format!("ed-{n}-tree-split"),
+        &mut state.tree_split,
+        body_w,
+        0.18,
+        true,
     );
 
-    vgroup([
-        toolbar,
-        hstrip([tree_pane, main_pane.grow(1.).min_w(0)]).align(Align::Start),
-    ])
+    let tree_pane = tree::view(
+        ui,
+        &t,
+        p,
+        &snap,
+        n,
+        &mut v.editor_selection,
+        &mut state,
+        out,
+    )
+    .w(Len::Pct(state.tree_split * 100.0))
+    .h(pane_h)
+    .shrink(0);
+
+    let main_view = match state.sub_tab {
+        WorkbenchTab::SignalFlow => signal_flow::view(
+            ui,
+            &t,
+            p,
+            &snap,
+            n,
+            &mut v.editor_selection,
+            &mut state,
+            out,
+        ),
+        WorkbenchTab::MapWave => {
+            mapping_wave::view(ui, &t, &snap, n, &mut v.editor_selection, &mut state, out)
+        }
+        WorkbenchTab::FxBuses => {
+            fx_chain::view(ui, &t, &snap, n, &mut v.editor_selection, &mut state, out)
+        }
+        WorkbenchTab::Modulation => {
+            modulation::view(ui, &t, &snap, n, &mut v.editor_selection, &mut state, out)
+        }
+        WorkbenchTab::MacrosUi => macros_ui::view(ui, &t, &snap, n, &mut state, out),
+        WorkbenchTab::Scripts => {
+            scripting::view(ui, &t, &snap, n, &mut v.editor_selection, &mut state, out)
+        }
+        WorkbenchTab::Profiler => profiler::view(ui, &t, p, &snap, n, &mut state),
+    };
+
+    let main_pane = main_view
+        .grow(1.0)
+        .min_w(0)
+        .max_h(pane_h)
+        .scroll_y()
+        .id(format!("ed-{n}-main-scroll"));
+
+    let split_body = row![tree_pane, split_handle, main_pane]
+        .align(Align::Stretch)
+        .id(&body_id);
+
+    shell_items.push(split_body);
+
+    // Put state back into `ui.local`
+    *ui.local::<WorkbenchUiState>(state_id) = state;
+
+    card(&t, [group(&t, shell_items)])
 }

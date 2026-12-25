@@ -9,23 +9,27 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kontra_design::{
-    LookSet, a11y_button, a11y_role, activated, card_fallback, card_scrim, fade, fade_color,
-    palette, resolve_fill,
+    LookSet, a11y_button, a11y_role, activated, card_fallback, card_scrim, fade, palette,
+    resolve_fill, tally,
 };
 use kontra_ui_model::{AssetRef, ImageMeta};
+use morf::geometry::Point;
 use morf::prelude::*;
+use morf_kit::behavior::DragValue;
+use morf_kit_overlay::{MenuItem, context_menu, heading, item, separator};
 
 use super::find::{self, found};
 use super::{Action, App, Format, LibraryFilter, LibrarySort, LibraryView, Shelf, Tiles, tidy};
 use crate::Pictures;
 use crate::kit::{
-    self, Icon, Role as SurfaceRole, Tone, Type, button, dim, field, glyph, hhair, hstrip, htight,
-    htight_wrap, icon_button, ink_cap, on_raised, rule, tinted, tone_box, vgroup, vhair, vtight,
-    warn_cap,
+    self, Icon, Tone, Type, button, dim, field, glyph, hhair, hstrip, htight, icon_button, ink_cap,
+    on_raised, rule, tinted, vgroup, vhair, vtight,
 };
 use crate::theme::{
-    CONTROL, HAIR, MARK, NOTCH, SIDEBAR, SMALL, SPACE, TEXT, TIGHT, accent, ink, secondary, warning,
+    CONTROL, HAIR, MARK, MICRO, NOTCH, SIDEBAR, SMALL, SPACE, TEXT, TIGHT, accent, ink, secondary,
+    warning,
 };
+use morf_kit::{Space, container, label, plate};
 
 const SPLIT: f64 = 0.55;
 const SPLIT_MIN: f64 = 0.14;
@@ -93,32 +97,34 @@ fn shared(split: f64) -> f64 {
 /// Draggable divider between libraries and presets; double-click resets.
 fn split(ui: &mut Ui, app: &mut App) -> El {
     let id = "browser-split";
-    let delta = ui.drag_delta_px(id);
     let height = column_height(ui).unwrap_or(600.).max(1.);
-    if ui.active(id) && delta.y.abs() > 0.0 {
-        let at = if app.view.split <= 0. {
-            ui.rect(id)
-                .zip(ui.rect("browser-column"))
-                .map_or(shared(app.view.split), |(edge, top)| {
-                    f64::from(edge.y - top.y) / height
-                })
-        } else {
-            shared(app.view.split)
-        };
-        app.view.split = (at + f64::from(delta.y) / height).clamp(SPLIT_MIN, SPLIT_MAX);
-    }
-    if ui.double_click(id) {
-        app.view.split = 0.;
-    }
-    let bar = if ui.hovered(id) || ui.active(id) {
-        tone_box(Len::Pct(100.), HAIR, Tone::Accent)
+    let at = if app.view.split <= 0. {
+        ui.rect(id)
+            .zip(ui.rect("browser-column"))
+            .map_or(shared(app.view.split), |(edge, top)| {
+                f64::from(edge.y - top.y) / height
+            })
     } else {
-        tone_box(Len::Pct(100.), HAIR, Tone::Hairline)
+        shared(app.view.split)
     };
-    col![bar]
-        .justify(Justify::Center)
+    // Down gives the libraries more, so the drag runs from the bottom.
+    let range = ((1. - SPLIT_MAX) * height, (1. - SPLIT_MIN) * height);
+    let below = (1. - at) * height;
+    if let Some(px) = super::divider(ui, id, DragValue::vertical(), below, range) {
+        app.view.split = if px > 0. { 1. - px / height } else { 0. };
+    }
+    let tone = if ui.hovered(id) || ui.active(id) {
+        Tone::Accent
+    } else {
+        Tone::Hairline
+    };
+    let bar = plate(kontra_design::kit().tone(tone), [])
         .w(Len::Pct(100.))
-        .h(2. * TIGHT + HAIR)
+        .h(HAIR);
+    // The seam is flush under the list; the room to aim at is the header's own space.
+    col![bar]
+        .w(Len::Pct(100.))
+        .h(TIGHT + HAIR)
         .shrink(0)
         .cursor(Cursor::NsResize)
         .tip("Drag to share out the height, double-click to reset")
@@ -224,15 +230,261 @@ fn passes_filter(library: &super::Library, filter: LibraryFilter) -> bool {
 }
 
 const fn format_tag(format: Format) -> &'static str {
-    match format {
-        Format::Kontakt => "NK",
-        Format::Uvi => "UVI",
-        Format::Toontrack => "SD",
+    format.tag()
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum BrowserContextTarget {
+    Library(usize),
+    Folder {
+        library: usize,
+        crumbs: Vec<String>,
+        disk_path: Option<String>,
+    },
+    Preset {
+        library: usize,
+        preset: usize,
+    },
+}
+
+#[derive(Default)]
+struct BrowserContextState {
+    open: bool,
+    pos: Point,
+    target: Option<BrowserContextTarget>,
+}
+
+#[derive(Clone, Debug)]
+enum BrowserCtxAction {
+    Reveal(String),
+    StarLibrary(usize, bool),
+    Locate(usize),
+    OpenFolder(usize, Vec<String>),
+    LoadPreset(usize, usize),
+    StarPreset(usize, usize, bool),
+}
+
+pub(super) fn open_browser_context_menu(ui: &mut Ui, target: BrowserContextTarget) {
+    let pos = ui
+        .last_pointer()
+        .map_or(Point::new(0.0, 0.0), |p| Point::new(p.x, p.y));
+    let state = ui.local::<BrowserContextState>("browser-ctx-state");
+    state.open = true;
+    state.pos = pos;
+    state.target = Some(target);
+}
+
+pub(super) fn preset_disk_path(library: &super::Library, preset: usize) -> Option<String> {
+    if let Some(full) = library.preset_paths.get(preset).filter(|s| !s.is_empty()) {
+        return Some(full.clone());
+    }
+    let rel = library.presets.get(preset)?;
+    if library.dir.is_empty() {
+        (!rel.is_empty()).then(|| rel.clone())
+    } else {
+        Some(
+            std::path::Path::new(&library.dir)
+                .join(rel)
+                .display()
+                .to_string(),
+        )
     }
 }
 
+pub(super) fn folder_disk_path(
+    library: &super::Library,
+    crumbs: &[String],
+    shown: &[tidy::Shown],
+) -> Option<String> {
+    let leaf = crumbs.last().map(String::as_str);
+    if let Some(first_path) = shown
+        .iter()
+        .enumerate()
+        .find(|(_, s)| s.crumbs.starts_with(crumbs))
+        .and_then(|(idx, _)| preset_disk_path(library, idx))
+    {
+        let lib_dir = std::path::Path::new(&library.dir);
+        let parent = std::path::Path::new(&first_path).parent();
+        if let (Some(parent), Some(want)) = (parent, leaf) {
+            let mut cur = Some(parent);
+            while let Some(dir) = cur {
+                if dir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case(want))
+                {
+                    return Some(dir.display().to_string());
+                }
+                if !library.dir.is_empty() && dir == lib_dir {
+                    break;
+                }
+                cur = dir.parent();
+            }
+            return Some(parent.display().to_string());
+        }
+    }
+    if !library.dir.is_empty() {
+        let joined = crumbs.iter().fold(
+            std::path::Path::new(&library.dir).to_path_buf(),
+            |acc, seg| acc.join(seg),
+        );
+        return Some(joined.display().to_string());
+    }
+    None
+}
+
+/// Renders the unclipped right-click context menu for browser libraries, folders, and presets.
+pub(super) fn context_menu_overlay(
+    ui: &mut Ui,
+    app: &mut App,
+    out: &mut Vec<Action>,
+) -> Option<El> {
+    let (mut open, pos, target) = {
+        let state = ui.local::<BrowserContextState>("browser-ctx-state");
+        if !state.open {
+            return None;
+        }
+        (state.open, state.pos, state.target.clone())
+    };
+    let target = target?;
+    let loading = app.loading.is_some();
+    let into = focused(&app.parts);
+    let items: Vec<MenuItem<BrowserCtxAction>> = match &target {
+        BrowserContextTarget::Library(lib_idx) => {
+            let Some(l) = app.libraries.get(*lib_idx) else {
+                ui.local::<BrowserContextState>("browser-ctx-state").open = false;
+                return None;
+            };
+            let mut rows = vec![heading(tidy::library(&l.name))];
+            if !l.dir.is_empty() {
+                rows.push(item(
+                    "Open File Location",
+                    BrowserCtxAction::Reveal(l.dir.clone()),
+                ));
+            }
+            rows.push(item(
+                if l.starred {
+                    "Unstar Library"
+                } else {
+                    "Star Library"
+                },
+                BrowserCtxAction::StarLibrary(*lib_idx, !l.starred),
+            ));
+            if l.offline.is_some() {
+                rows.push(separator());
+                rows.push(item("Locate\u{2026}", BrowserCtxAction::Locate(*lib_idx)));
+            }
+            rows
+        }
+        BrowserContextTarget::Folder {
+            library,
+            crumbs,
+            disk_path,
+        } => {
+            let title = crumbs
+                .last()
+                .cloned()
+                .unwrap_or_else(|| "Folder".to_owned());
+            let mut rows = vec![
+                heading(title),
+                item(
+                    "Open Folder",
+                    BrowserCtxAction::OpenFolder(*library, crumbs.clone()),
+                ),
+            ];
+            if let Some(path) = disk_path.as_ref().filter(|p| !p.is_empty()) {
+                rows.push(item(
+                    "Open Folder Location",
+                    BrowserCtxAction::Reveal(path.clone()),
+                ));
+            }
+            rows
+        }
+        BrowserContextTarget::Preset { library, preset } => {
+            let Some(l) = app.libraries.get(*library) else {
+                ui.local::<BrowserContextState>("browser-ctx-state").open = false;
+                return None;
+            };
+            let Some(raw) = l.presets.get(*preset) else {
+                ui.local::<BrowserContextState>("browser-ctx-state").open = false;
+                return None;
+            };
+            let title = clean_patch_name(tidy::name(&l.name, raw));
+            let fav = l.favorites.contains(preset);
+            let mut rows = vec![
+                heading(title),
+                item(
+                    "Load Preset",
+                    BrowserCtxAction::LoadPreset(*library, *preset),
+                )
+                .disabled(loading),
+                item(
+                    if fav { "Unstar Preset" } else { "Star Preset" },
+                    BrowserCtxAction::StarPreset(*library, *preset, !fav),
+                ),
+            ];
+            if let Some(path) = preset_disk_path(l, *preset) {
+                rows.push(separator());
+                rows.push(item("Open File Location", BrowserCtxAction::Reveal(path)));
+            }
+            rows
+        }
+    };
+    let (el, picked) = context_menu(
+        ui,
+        &kontra_design::kit(),
+        "browser-ctx-menu",
+        pos,
+        &mut open,
+        items,
+    );
+    if let Some(action) = picked {
+        match action {
+            BrowserCtxAction::Reveal(path) => out.push(Action::RevealPath(path)),
+            BrowserCtxAction::StarLibrary(lib_idx, on) => {
+                if let Some(l) = app.libraries.get_mut(lib_idx) {
+                    l.starred = on;
+                }
+                out.push(Action::Star(lib_idx, on));
+            }
+            BrowserCtxAction::Locate(lib_idx) => out.push(Action::Locate(lib_idx)),
+            BrowserCtxAction::OpenFolder(lib_idx, crumbs) => {
+                app.view.library = Some(lib_idx);
+                app.view.folder = crumbs;
+                app.view.preset_search.clear();
+            }
+            BrowserCtxAction::LoadPreset(lib_idx, preset_idx) => {
+                if !loading {
+                    app.view.picked = Some((lib_idx, preset_idx));
+                    out.push(Action::Load {
+                        library: lib_idx,
+                        preset: preset_idx,
+                        into,
+                    });
+                }
+            }
+            BrowserCtxAction::StarPreset(lib_idx, preset_idx, on) => {
+                if let Some(l) = app.libraries.get_mut(lib_idx) {
+                    l.favorites.retain(|&f| f != preset_idx);
+                    if on {
+                        l.favorites.push(preset_idx);
+                    }
+                }
+                out.push(Action::StarPreset(lib_idx, preset_idx, on));
+            }
+        }
+    }
+    let state = ui.local::<BrowserContextState>("browser-ctx-state");
+    state.open = open;
+    if !open {
+        state.target = None;
+        return None;
+    }
+    Some(el)
+}
+
 fn count_badge(n: usize) -> El {
-    dim(n.to_string()).text_size(SMALL * 0.9).lines(1)
+    tally(n.to_string(), "", Tone::Dim).text_size(MICRO)
 }
 
 fn shelf_chip(
@@ -262,8 +514,8 @@ fn shelf_chip(
     }
     parts.extend(count.map(count_badge));
     let bar = if active {
-        morf_kit::panel(&kontra_design::kit(), Tone::Accent, [])
-            .pad(0.0)
+        plate(kontra_design::kit().tone(Tone::Accent), [])
+            .w(Len::Fit)
             .h(HAIR)
     } else {
         row![].h(HAIR)
@@ -276,9 +528,7 @@ fn shelf_chip(
         .h(CONTROL)
         .shrink(0);
     let el = if active { on_raised(inner) } else { inner }
-        .focusable()
-        .a11y(a11y_button(tip.clone()))
-        .cursor(Cursor::Pointer)
+        .control(a11y_button(tip.clone()))
         .tip(tip)
         .id(id.to_owned());
     (el, changed)
@@ -302,19 +552,11 @@ fn format_chip(
     ];
     parts.extend(count.map(count_badge));
     let named = count.map_or_else(|| label_text.to_owned(), |n| format!("{label_text} ({n})"));
-    let body = htight(parts)
-        .pad((TIGHT * 1.5, TIGHT))
-        .radius(NOTCH)
-        .shrink(0);
-    let el = if current {
-        on_raised(body)
-    } else {
-        kit::on_plane(SurfaceRole::Group, body)
-    }
-    .focusable()
-    .a11y(a11y_button(named))
-    .cursor(Cursor::Pointer)
-    .id(id.to_owned());
+    let body = htight(parts).pad((TIGHT * 1.5, NOTCH)).shrink(0);
+    let lit = current || ui.hovered(id);
+    let el = if lit { on_raised(body) } else { body }
+        .control(a11y_button(named))
+        .id(id.to_owned());
     (el, hit)
 }
 
@@ -334,7 +576,7 @@ fn libraries(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         .count();
 
     let v = &mut app.view;
-    let search = field(ui, "search", "Search libraries and presets", &mut v.search);
+    let search = field(ui, "search", "Search libraries", &mut v.search);
     let add = icon_button(ui, "browser-add", Icon::Plus, "Add a library folder", false);
     if add.changed {
         out.push(Action::AddFolder);
@@ -343,7 +585,7 @@ fn libraries(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     let machine = icon_button(
         ui,
         "browser-scan-machine",
-        Icon::Search,
+        Icon::Scan,
         "Scan my machine: find every library on this computer's drives",
         scanning.as_ref().is_some_and(|s| s.machine),
     );
@@ -444,47 +686,93 @@ fn libraries(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     }
 
     let (tile_icon, tile_lit, tile_tip, next_tiles) = match v.tiles {
+        Tiles::Compact => (
+            Icon::Unified,
+            true,
+            "Compact rack · click for 2-column grid",
+            Tiles::Grid,
+        ),
         Tiles::Grid => (
             Icon::Grid,
-            true,
+            false,
             "2-column grid · click for large cards",
             Tiles::Cards,
         ),
         Tiles::Cards => (
             Icon::Cards,
             false,
-            "Large cards · click for 2-column grid",
-            Tiles::Grid,
+            "Large cards · click for compact rack",
+            Tiles::Compact,
         ),
     };
     let tiles = icon_button(ui, "browser-tiles", tile_icon, tile_tip, tile_lit);
     if tiles.changed {
         v.tiles = next_tiles;
     }
-    shelf_row.extend([spacer(), options.el, tiles.el]);
+    shelf_row.extend([spacer(), options.el]);
 
-    let format_bar = {
-        let unified = v.library_view == LibraryView::Unified;
-        let (all, hit) = format_chip(ui, "format-All", "All", None, unified);
-        if hit {
-            v.library_view = LibraryView::Unified;
-        }
-        let mut chips = vec![all];
-        for (format, lbl) in [
-            (Format::Kontakt, "Kontakt"),
-            (Format::Uvi, "Falcon / UVI"),
-            (Format::Toontrack, "Toontrack"),
-        ] {
+    let present_formats: Vec<(Format, usize)> = Format::ALL
+        .into_iter()
+        .filter_map(|format| {
             let count = app.libraries.iter().filter(|l| l.format == format).count();
-            let current = !unified && v.format == format;
-            let (chip, hit) = format_chip(ui, &format!("format-{lbl}"), lbl, Some(count), current);
-            if hit && !current {
-                (v.library_view, v.format, v.library) = (LibraryView::Separated, format, None);
+            let keep =
+                count > 0 || (v.library_view == LibraryView::Separated && v.format == format);
+            keep.then_some((format, count))
+        })
+        .collect();
+    let format_bar =
+        (present_formats.len() > 1 || v.library_view == LibraryView::Separated).then(|| {
+            let unified = v.library_view == LibraryView::Unified;
+            let (all, hit) = format_chip(ui, "format-All", "All", None, unified);
+            if hit {
+                v.library_view = LibraryView::Unified;
             }
-            chips.push(chip);
-        }
-        htight_wrap(chips)
-    };
+            let mut chips = vec![all];
+            for (format, count) in present_formats {
+                let lbl = format.label();
+                let current = !unified && v.format == format;
+                let (chip, hit) =
+                    format_chip(ui, &format!("format-{lbl}"), lbl, Some(count), current);
+                if hit && !current {
+                    (v.library_view, v.format, v.library) = (LibraryView::Separated, format, None);
+                }
+                chips.push(chip);
+            }
+            let mut t = kontra_design::kit();
+            t.space = Space::on(HAIR);
+            container::strip(&t, chips)
+        });
+
+    let scan_banner = app
+        .scan_summary
+        .as_ref()
+        .filter(|s| app.view.dismissed_scan_summary != Some(s.id))
+        .map(|summary| {
+            let dismiss = icon_button(
+                ui,
+                "scan-summary-dismiss",
+                Icon::Close,
+                "Dismiss scan summary",
+                false,
+            );
+            let banner_id = summary.id;
+            let text = summary.format_banner();
+            (dismiss, banner_id, text)
+        })
+        .map(|(dismiss, banner_id, text)| {
+            if dismiss.changed {
+                app.view.dismissed_scan_summary = Some(banner_id);
+            }
+            on_raised(
+                htight([
+                    dim(text.clone()).lines(1).min_w(0).grow(1).tip(text),
+                    dismiss.el,
+                ])
+                .pad(kit::edges(0., SPACE, 0., SPACE))
+                .h(CONTROL),
+            )
+            .id("scan-summary-banner")
+        });
 
     let list = match app.view.shelf {
         Shelf::Recent => recent(ui, app, out),
@@ -508,16 +796,32 @@ fn libraries(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         ])
         .pad((SPACE, TIGHT))
     });
-    let head = vtight([
-        htight([search.el.grow(1).min_w(0), machine.el, add.el, hide.el]),
+    let mut head_rows = vec![
+        htight([
+            search.el.grow(1).min_w(0),
+            machine.el,
+            add.el,
+            tiles.el,
+            hide.el,
+        ]),
         htight(shelf_row),
-        format_bar,
-    ])
-    .pad(SPACE)
-    .shrink(0);
+    ];
+    if let Some(bar) = format_bar {
+        head_rows.push(bar);
+    }
+    let head = vtight(head_rows)
+        .pad(kit::edges(SPACE, SPACE, TIGHT, SPACE))
+        .shrink(0);
+    let mut banners = Vec::new();
+    if let Some(prog) = progress {
+        banners.push(prog);
+    }
+    if let Some(banner) = scan_banner {
+        banners.push(banner);
+    }
     col![
         head,
-        col(progress.into_iter().collect::<Vec<_>>()).align(Align::Stretch),
+        col(banners).align(Align::Stretch).shrink(0),
         list.grow(1).min_h(0),
     ]
     .align(Align::Stretch)
@@ -571,7 +875,13 @@ pub(super) fn scan_folder(f: &super::LibraryFolder, control: Option<El>) -> El {
         lines.push(if f.problem {
             htight([
                 glyph(Icon::Warning, TEXT, Fill::from(warning()), false).shrink(0),
-                warn_cap(f.status.clone()).wrap_text().min_w(0).grow(1),
+                label(&kontra_design::kit(), f.status.clone())
+                    .ty(Type::Caption)
+                    .tone(Tone::Warning)
+                    .el()
+                    .wrap_text()
+                    .min_w(0)
+                    .grow(1),
             ])
         } else {
             row![dim(f.status.clone()).wrap_text().min_w(0).grow(1)]
@@ -848,17 +1158,36 @@ fn library_grid_content(ui: &mut Ui, app: &mut App, starred_only: bool) -> Optio
         return None;
     }
 
-    let (fit, ratio) = match tiles_mode {
-        Tiles::Grid => (2usize, TILE),
-        Tiles::Cards => (1usize, CARD),
-    };
     let list_w = super::browser_width(&app.view, app.width);
-    let (gap, pad) = (f64::from(GRID_GAP), f64::from(GRID_PAD));
+    // Rows run edge to edge; tiles keep a notch around them.
+    let edge_pad = if tiles_mode == Tiles::Compact {
+        0.
+    } else {
+        GRID_PAD
+    };
+    let (gap, pad) = (f64::from(GRID_GAP), f64::from(edge_pad));
     let inner_w = (list_w - 2. * pad).max(1.);
-    let per_row =
-        (((inner_w + gap) / (f64::from(SIDEBAR) / fit as f64 + gap)).floor() as usize).max(fit);
-    let cell_w = (inner_w - gap * (per_row.saturating_sub(1)) as f64) / per_row as f64;
-    let height = (cell_w / ratio).max(f64::from(CONTROL) * 2.5);
+    let (per_row, cell_w, height) = match tiles_mode {
+        Tiles::Compact => (1usize, inner_w, f64::from(cards::LIBRARY_ROW)),
+        Tiles::Grid => {
+            let fit = 2usize;
+            let per_row = (((inner_w + gap) / (f64::from(SIDEBAR) / fit as f64 + gap)).floor()
+                as usize)
+                .max(fit);
+            let cell_w = (inner_w - gap * (per_row.saturating_sub(1)) as f64) / per_row as f64;
+            let height = (cell_w / TILE).max(f64::from(CONTROL) * 2.5);
+            (per_row, cell_w, height)
+        }
+        Tiles::Cards => {
+            let fit = 1usize;
+            let per_row = (((inner_w + gap) / (f64::from(SIDEBAR) / fit as f64 + gap)).floor()
+                as usize)
+                .max(fit);
+            let cell_w = (inner_w - gap * (per_row.saturating_sub(1)) as f64) / per_row as f64;
+            let height = (cell_w / CARD).max(f64::from(CONTROL) * 2.5);
+            (per_row, cell_w, height)
+        }
+    };
 
     let total_rows = ordered.len().div_ceil(per_row);
     let row_stride = height + gap;
@@ -891,6 +1220,10 @@ fn library_grid_content(ui: &mut Ui, app: &mut App, starred_only: bool) -> Optio
         let id = format!("library-{n}");
         let clicked = ui.clicked(id.as_str());
         let key_act = activated(ui, id.as_str()) && !clicked;
+        if ui.clicked_with(id.as_str(), Button::Secondary) {
+            picked = Some(n);
+            open_browser_context_menu(ui, BrowserContextTarget::Library(n));
+        }
         if clicked || key_act {
             picked = Some(n);
         }
@@ -899,7 +1232,9 @@ fn library_grid_content(ui: &mut Ui, app: &mut App, starred_only: bool) -> Optio
         }
         for key in focused_keys(ui, id.as_str()) {
             match (key.key, tiles_mode) {
-                (Key::Right, Tiles::Cards) => (picked, into_presets) = (Some(n), true),
+                (Key::Right, Tiles::Compact | Tiles::Cards) => {
+                    (picked, into_presets) = (Some(n), true)
+                }
                 (Key::Right, Tiles::Grid) => focus = Some(k + 1),
                 (Key::Left, Tiles::Grid) => focus = k.checked_sub(1),
                 (Key::Down, _) => focus = Some(k + per_row),
@@ -917,6 +1252,7 @@ fn library_grid_content(ui: &mut Ui, app: &mut App, starred_only: bool) -> Optio
         let name = tidy::library(&l.name);
         let format_badge = show_format_badge.then(|| format_tag(l.format));
         let card_key = hash_key(&(
+            tiles_mode as u8,
             name,
             count.as_str(),
             format_badge,
@@ -927,20 +1263,41 @@ fn library_grid_content(ui: &mut Ui, app: &mut App, starred_only: bool) -> Optio
             cell_w.to_bits(),
             query.as_str(),
         ));
-        let mut el = ui.memo(browser_memo_id("library-card", n), card_key, |_| {
-            card(
-                &id,
-                (name, &count),
-                &l.protection,
-                format_badge,
-                image,
-                CardState { chosen, height },
-                &query,
-            )
-            .w(cell_w)
-            .shrink(0)
-        });
-        if chosen || hovered {
+        let mut el = ui.memo(
+            browser_memo_id("library-card", n),
+            card_key,
+            |_| match tiles_mode {
+                Tiles::Compact => compact_library_row(
+                    &id,
+                    (name, &count),
+                    &l.protection,
+                    format_badge,
+                    image,
+                    chosen,
+                    &query,
+                )
+                .w(Len::Pct(100.))
+                .shrink(0),
+                Tiles::Grid | Tiles::Cards => card(
+                    &id,
+                    (name, &count),
+                    &l.protection,
+                    format_badge,
+                    image,
+                    CardState { chosen, height },
+                    &query,
+                )
+                .w(cell_w)
+                .shrink(0),
+            },
+        );
+        if tiles_mode == Tiles::Compact {
+            el = if hovered && !chosen {
+                on_raised(el)
+            } else {
+                el
+            };
+        } else if chosen || hovered {
             let rim = if chosen && hovered {
                 0.28
             } else if chosen {
@@ -948,15 +1305,7 @@ fn library_grid_content(ui: &mut Ui, app: &mut App, starred_only: bool) -> Optio
             } else {
                 0.16
             };
-            el = el
-                .shadow(
-                    0.,
-                    2.,
-                    4.,
-                    0.5,
-                    fade_color(palette(LookSet::Kontra).scrim, 0.55),
-                )
-                .inset_shadow(0., 0., 0., HAIR, fade(Role::Ink, rim));
+            el = morf_kit::rim(crate::kit::on_raised(el), HAIR, fade(Role::Ink, rim));
         }
         grid_cells.push(el);
     }
@@ -1007,7 +1356,7 @@ fn library_grid_content(ui: &mut Ui, app: &mut App, starred_only: bool) -> Optio
         );
     }
     Some((
-        vhair(rows).pad(GRID_PAD).w(Len::Pct(100.)).shrink(0),
+        vhair(rows).pad(edge_pad).w(Len::Pct(100.)).shrink(0),
         order_key,
     ))
 }
@@ -1027,7 +1376,9 @@ fn favorites(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> Vec<El> {
 }
 
 mod cards;
-use cards::{CardState, card, preset_ref_rows, presets, recent};
+use cards::{
+    CardState, card, clean_patch_name, compact_library_row, preset_ref_rows, presets, recent,
+};
 pub(super) use cards::{Carried, cover, focused};
 
 #[cfg(test)]

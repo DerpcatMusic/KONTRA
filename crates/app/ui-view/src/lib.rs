@@ -10,6 +10,7 @@ use kontra_design::{a11y_button, place_at, srgb, srgba};
 use kontra_ui_model::{self as model, Interface, Kind, PageRef, Presentation, Role};
 use kontra_ui_pictures::Font;
 use kontra_ui_pictures::Pictures;
+use morf::dsl::{CanvasKey, canvas_keyed};
 use morf::prelude::*;
 
 pub mod files;
@@ -206,16 +207,6 @@ pub fn takes_input(w: &model::Widget) -> bool {
                 | Kind::FileSelector { .. }
                 | Kind::Label if !matches!(w.kind, Kind::Label) || w.active_index.is_some()
         )
-}
-
-/// `note`'s name with middle C as C3.
-#[must_use]
-pub fn note_name(note: u8) -> String {
-    const NAMES: [&str; 12] = [
-        "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
-    ];
-    let name = NAMES.get(usize::from(note % 12)).copied().unwrap_or("?");
-    format!("{name}{}", i32::from(note / 12) - 2)
 }
 
 #[must_use]
@@ -424,6 +415,7 @@ fn resolve_button_art(
     device: f64,
 ) -> Option<Arc<kontra_ui_pictures::Image>> {
     match look? {
+        look if look.is_minimal() => None,
         stock::Look::Button { on: true, .. } => pictures.frame(
             model::AssetRef(usize::MAX - 5),
             "@stock/button",
@@ -454,6 +446,9 @@ fn resolve_stock_glyphs(
     has_button_art: bool,
     pictures: &mut Pictures,
 ) -> Option<kontra_ui_pictures::Glyphs> {
+    if look.is_some_and(stock::Look::is_minimal) {
+        return None;
+    }
     let primary = match look {
         Some(stock::Look::Field { .. })
             if style.is_some_and(|s| s.font == model::Font::Stock(13)) =>
@@ -760,17 +755,15 @@ fn render_planned_page(
     let p = plan.source;
     let mut built = 0;
     let (w, h) = (plan.size.width, plan.size.height);
-    let bg_fill = p
-        .background
-        .color
-        .map_or(Fill::from(srgb(0., 0., 0.)), |c| Fill::from(color(c)));
+    let bg_color = p.background.color.map_or(srgb(0., 0., 0.), color);
     let alpha_tip = hovered_alpha
         .and_then(|idx| tree.widgets.get(idx.0))
         .map(|w| w.tooltip.as_str())
         .unwrap_or("");
-    let bg_block = block(w, h)
+    let bg_block = morf_kit::plate(bg_color, [])
+        .w(w)
+        .h(h)
         .radius(0.)
-        .fill(bg_fill)
         .when(any_alpha, |e| e.id(page_surface(face)))
         .when(hovered_alpha.is_some(), |e| e.cursor(Cursor::Pointer))
         .when(!alpha_tip.is_empty(), |e| e.tip(alpha_tip.to_owned()));
@@ -919,7 +912,7 @@ fn render_planned_page(
                 bus,
             } => {
                 let inverted = wd.meter_range.is_some_and(|[min, max]| max < min);
-                if let Some(req) = wd.uvi_meter_request {
+                if let Some(req) = wd.meter_request {
                     let bus_idx = if req.bus_id > 0 {
                         usize::try_from(req.bus_id).unwrap_or(0)
                     } else {
@@ -1173,23 +1166,23 @@ fn render_planned_page(
 
         let uvi_key = {
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            wd.uvi_meter_request.hash(&mut h);
-            if let Some(req) = &wd.uvi_wave_view_request {
+            wd.meter_request.hash(&mut h);
+            if let Some(req) = &wd.wave_view_request {
                 match &req.sample {
-                    model::UviWaveViewSample::Unspecified => 0u8.hash(&mut h),
-                    model::UviWaveViewSample::Cleared => 1u8.hash(&mut h),
-                    model::UviWaveViewSample::Manual(s) => (2u8, s).hash(&mut h),
-                    model::UviWaveViewSample::Unsupported { type_name } => {
+                    model::WaveViewSample::Unspecified => 0u8.hash(&mut h),
+                    model::WaveViewSample::Cleared => 1u8.hash(&mut h),
+                    model::WaveViewSample::Manual(s) => (2u8, s).hash(&mut h),
+                    model::WaveViewSample::Unsupported { type_name } => {
                         (3u8, type_name).hash(&mut h);
                     }
                 }
                 match &req.binding {
-                    model::UviWaveViewBinding::Unspecified => 0u8.hash(&mut h),
-                    model::UviWaveViewBinding::Oscillator {
+                    model::WaveViewBinding::Unspecified => 0u8.hash(&mut h),
+                    model::WaveViewBinding::Oscillator {
                         element_id,
                         element_node,
                     } => (1u8, element_id, element_node).hash(&mut h),
-                    model::UviWaveViewBinding::Unsupported { type_name } => {
+                    model::WaveViewBinding::Unsupported { type_name } => {
                         (2u8, type_name).hash(&mut h);
                     }
                 }
@@ -1473,12 +1466,10 @@ fn render_planned_page(
                 }
             } else if let Some((rot, rx, ry, draw_w, draw_h)) = &rotated_picture {
                 parts.push(
-                    canvas(vec![Draw::image(
+                    stack([place_at(
+                        image(rot, *draw_w, *draw_h),
                         (*rx + shift_x) as f32,
                         (*ry + shift_y) as f32,
-                        *draw_w as f32,
-                        *draw_h as f32,
-                        rot.morf(),
                     )])
                     .w(box_w)
                     .h(box_h),
@@ -1640,13 +1631,13 @@ fn render_planned_page(
                 parts.push(pic);
                 if matches!(wd.kind, Kind::Waveform) {
                     let uvi_cursor = wd
-                        .uvi_wave_view_request
+                        .wave_view_request
                         .as_ref()
                         .and_then(|req| req.colors.playback_cursor);
                     parts.extend(wave::cursor(v, &wd.colors, uvi_cursor, (w, h, scale)));
                 }
             }
-            if let Some(req) = wd.uvi_wave_view_request.as_ref() {
+            if let Some(req) = wd.wave_view_request.as_ref() {
                 parts.extend(wave::uvi_overlay(
                     req,
                     wd.colors.background,
@@ -1737,9 +1728,7 @@ fn render_planned_page(
             el
         } else if takes_input(wd) {
             el.id(id)
-                .focusable()
-                .cursor(Cursor::Pointer)
-                .a11y(a11y_button(wd.name.clone()))
+                .control(a11y_button(wd.name.clone()))
                 .when(!wd.tooltip.is_empty(), |e| e.tip(wd.tooltip.clone()))
         } else {
             el
@@ -1894,7 +1883,7 @@ fn meter(
         .into_iter()
         .filter(|&(a, b, _)| b > a)
         .map(|(a, b, ink)| {
-            let el = block(0., 0.).radius(0.).fill(Fill::from(ink));
+            let el = morf_kit::plate(ink, []).radius(0.);
             if vertical {
                 place_at(el.w(w).h(px(b) - px(a)), 0.0, px(a) as f32)
             } else {
@@ -1946,7 +1935,7 @@ pub fn readout(w: &model::Widget) -> String {
     }
     match &w.kind {
         Kind::ValueEdit { display, .. } if display.ratio == 0. => {
-            note_name(w.number().clamp(0., 127.) as u8)
+            kontra_design::note_name(w.number().clamp(0., 127.) as u8)
         }
         Kind::Knob { display, .. } | Kind::ValueEdit { display, .. } => {
             display.format_value(w.number(), true)
@@ -2060,7 +2049,14 @@ fn words_el(
     let justify = justify_for(geometry.align);
     let room = (width - inset.0 - inset.1).max(0.);
     let styled_text = |s: &str, sz: f64| {
-        let el = text(s.to_owned()).text_size(sz).fill(Fill::from(ink));
+        let el = morf_kit::ink_text(
+            &kontra_design::kit(),
+            s.to_owned(),
+            morf_kit::Type::Caption,
+            morf_kit::Face::Body,
+            ink,
+        )
+        .text_size(sz);
         let el = match wght {
             Some(v) => el.axes(&[("wght", v)]),
             None => el,
@@ -2102,13 +2098,18 @@ fn words_el(
             }
             axes.push(("wdth", wdth));
             (
-                text(words.to_owned())
-                    .text_size(size)
-                    .fill(Fill::from(ink))
-                    .axes(&axes)
-                    .font(f.morf())
-                    .lines(1)
-                    .min_w(0.),
+                morf_kit::ink_text(
+                    &kontra_design::kit(),
+                    words.to_owned(),
+                    morf_kit::Type::Caption,
+                    morf_kit::Face::Body,
+                    ink,
+                )
+                .text_size(size)
+                .axes(&axes)
+                .font(f.morf())
+                .lines(1)
+                .min_w(0.),
                 0.0,
             )
         } else {
@@ -2957,6 +2958,7 @@ mod lifecycle_memo_tests {
             }),
             stroke: Some((model::Rgba::rgb(0x80_8080), 1.5)),
         };
+        use morf::geometry::vector::{Cap, Draw, Join};
         let draws = stock::canvas_draws(std::slice::from_ref(&paint_a), 50.0, 100.0);
         assert_eq!(draws.len(), 2, "expected both fill and stroke draws");
         assert!(matches!(draws.first(), Some(Draw::Fill { .. })));

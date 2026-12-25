@@ -3,12 +3,10 @@
 //! waits on a load, and it hands what the user does back as [`Edit`]s for
 //! the tick to carry out.
 
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use kontra_host::browser::Browser;
@@ -20,11 +18,14 @@ use kontra_ui::app::{self, Action, App, Face, Part};
 use kontra_ui::input::{self, Set};
 use kontra_ui::{Pictures, layout};
 use kontra_ui_model::Interface;
+use moose::core::EditorGate;
 use moose::core::editor::{Editor, PluginContext, RawWindowHandle};
 use moose::prelude::*;
+use morf_kit_shell::{Chord, Pages, ShellHost, ShellModal, ShellPage, ShellWindows, Shortcuts};
 
+use crate::lock;
 use crate::readout::Readout;
-use crate::{KontraParams, P, Request, lock};
+use crate::{KontraParams, P, Request};
 
 /// Report lines kept; older ones scroll away.
 const REPORT: usize = 200;
@@ -115,6 +116,7 @@ impl PartView {
                 let _ = patch.apply(&mut tree);
             }
         }
+        #[cfg(test)]
         RESOLVES.fetch_add(1, Ordering::Relaxed);
         let all = 0..tree.widgets.len();
         layout::resolve(&mut tree, all);
@@ -480,6 +482,8 @@ pub struct Snapshot {
     folders: Vec<app::LibraryFolder>,
     /// A running library scan, read every tick.
     scan: Option<app::ScanProgress>,
+    /// Most recent completed folder scan summary for the browser banner.
+    scan_summary: Option<app::ScanSummary>,
     /// What the last scan could not read, for the report.
     scan_issues: Vec<String>,
     snapshot_folder: (String, Option<bool>),
@@ -526,6 +530,7 @@ pub(crate) struct BrowserExtract {
     libraries: Option<Arc<Vec<app::Library>>>,
     recent: Vec<(usize, usize)>,
     folders: Vec<app::LibraryFolder>,
+    scan_summary: Option<app::ScanSummary>,
     scan_issues: Vec<String>,
     new_parts: (bool, bool),
     snapshot_folder: (String, Option<bool>),
@@ -535,44 +540,57 @@ pub(crate) struct BrowserExtract {
 impl BrowserExtract {
     pub(crate) fn from_browser(prev: &Snapshot, browser: &Browser) -> Self {
         let rescanned = prev.libraries.0 != browser.generation;
-        let (libraries, recent, folders, scan_issues, new_parts, snapshot_folder) = if rescanned {
-            (
-                Some(Arc::new(libraries(browser))),
-                browser.recent(),
-                browser
-                    .folders()
-                    .into_iter()
-                    .map(|f| app::LibraryFolder {
-                        path: f.path.display().to_string(),
-                        auto: f.auto,
-                        status: f.summary,
-                        hint: f.hint,
-                        problem: f.problem,
-                    })
-                    .collect(),
-                browser
-                    .catalog
-                    .issues
-                    .iter()
-                    .take(SCAN_ISSUES)
-                    .map(|i| format!("{}: {}", i.path.display(), i.reason))
-                    .collect(),
-                (browser.prefs.next_channel, browser.prefs.own_output),
-                match browser.kontakt() {
-                    Some(f) => (f.display().to_string(), Some(f.is_dir())),
-                    None => (String::new(), None),
-                },
-            )
-        } else {
-            (
-                None,
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                (false, false),
-                (String::new(), None),
-            )
-        };
+        let (libraries, recent, folders, scan_summary, scan_issues, new_parts, snapshot_folder) =
+            if rescanned {
+                (
+                    Some(Arc::new(libraries(browser))),
+                    browser.recent(),
+                    browser
+                        .folders()
+                        .into_iter()
+                        .map(|f| app::LibraryFolder {
+                            path: f.path.display().to_string(),
+                            auto: f.auto,
+                            status: f.summary,
+                            hint: f.hint,
+                            problem: f.problem,
+                        })
+                        .collect(),
+                    browser.scan_summary().map(|s| app::ScanSummary {
+                        id: s.id,
+                        root_name: s.root_name.clone(),
+                        total_libraries: s.total_libraries,
+                        total_patches: s.total_patches,
+                        by_format: s
+                            .by_format
+                            .iter()
+                            .map(|&(fmt, libs, patches)| (ui_format(fmt), libs, patches))
+                            .collect(),
+                    }),
+                    browser
+                        .catalog
+                        .issues
+                        .iter()
+                        .take(SCAN_ISSUES)
+                        .map(|i| format!("{}: {}", i.path.display(), i.reason))
+                        .collect(),
+                    (browser.prefs.next_channel, browser.prefs.own_output),
+                    match browser.kontakt() {
+                        Some(f) => (f.display().to_string(), Some(f.is_dir())),
+                        None => (String::new(), None),
+                    },
+                )
+            } else {
+                (
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                    Vec::new(),
+                    (false, false),
+                    (String::new(), None),
+                )
+            };
         let scan = browser
             .progress()
             .map(|(folder, files, found, machine)| app::ScanProgress {
@@ -586,6 +604,7 @@ impl BrowserExtract {
             libraries,
             recent,
             folders,
+            scan_summary,
             scan_issues,
             new_parts,
             snapshot_folder,
@@ -811,6 +830,7 @@ impl Snapshot {
             self.libraries = (browser.generation, libraries);
             self.recent = browser.recent;
             self.folders = browser.folders;
+            self.scan_summary = browser.scan_summary;
             self.scan_issues = browser.scan_issues;
             self.new_parts = browser.new_parts;
             self.snapshot_folder = browser.snapshot_folder;
@@ -948,6 +968,7 @@ impl Snapshot {
             .as_ref()
             .map(|s| (&s.folder, s.files, s.found, s.machine))
             .hash(&mut h);
+        self.scan_summary.as_ref().map(|s| s.id).hash(&mut h);
         h.finish()
     }
 
@@ -1026,6 +1047,7 @@ impl Snapshot {
             app.libraries = fresh.clone();
             app.recent.clone_from(&self.recent);
             app.folders.clone_from(&self.folders);
+            app.scan_summary.clone_from(&self.scan_summary);
             app.scan_issues.clone_from(&self.scan_issues);
             app.snapshot_folder.clone_from(&self.snapshot_folder);
             (app.next_channel, app.own_output) = self.new_parts;
@@ -1186,6 +1208,11 @@ impl Snapshot {
                 face,
                 name: p.name.clone(),
                 library: p.library.clone(),
+                file_path: p
+                    .path
+                    .as_ref()
+                    .or(p.source.as_ref())
+                    .map(|path| path.display().to_string()),
                 preset: p.preset,
                 modified: p.modified,
                 channel,
@@ -1383,6 +1410,43 @@ fn edit_preset(
     Ok(())
 }
 
+pub(crate) fn ui_format(format: kontra_library::Format) -> app::Format {
+    match format {
+        kontra_library::Format::Kontra => app::Format::Kontra,
+        kontra_library::Format::Sfz => app::Format::Sfz,
+        kontra_library::Format::Sf2 => app::Format::Sf2,
+        kontra_library::Format::DecentSampler => app::Format::DecentSampler,
+        kontra_library::Format::Hydrogen => app::Format::Hydrogen,
+        kontra_library::Format::Samples => app::Format::Samples,
+        kontra_library::Format::Kontakt => app::Format::Kontakt,
+        kontra_library::Format::Uvi => app::Format::Uvi,
+        kontra_library::Format::Toontrack => app::Format::Toontrack,
+        kontra_library::Format::Ample => app::Format::Ample,
+        _ => app::Format::Kontakt,
+    }
+}
+
+/// Resolves a real or virtual archive/container path (such as
+/// `.../Bank.ufs/Presets/Patch.uvip`, `.../Lib.nkx::sample.ncw`, or
+/// `.../SL-Avatar/Configs/Kit`) to the closest existing real file or directory
+/// on disk so the OS file manager can reveal it.
+pub(crate) fn resolve_reveal_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    let base = trimmed
+        .split_once("::")
+        .map_or(trimmed, |(container, _)| container);
+    let candidate = Path::new(base);
+    if candidate.exists() {
+        return candidate.to_path_buf();
+    }
+    for ancestor in candidate.ancestors().skip(1) {
+        if !ancestor.as_os_str().is_empty() && ancestor.exists() {
+            return ancestor.to_path_buf();
+        }
+    }
+    candidate.to_path_buf()
+}
+
 /// The catalog as the browser lists it: presets by path inside their
 /// library, without the extension.
 pub(crate) fn libraries(browser: &Browser) -> Vec<app::Library> {
@@ -1392,11 +1456,8 @@ pub(crate) fn libraries(browser: &Browser) -> Vec<app::Library> {
     (browser.catalog.libraries.iter())
         .map(|l| app::Library {
             name: l.name.clone(),
-            format: match l.format {
-                kontra_library::Format::Kontakt => app::Format::Kontakt,
-                kontra_library::Format::Uvi => app::Format::Uvi,
-                kontra_library::Format::Toontrack => app::Format::Toontrack,
-            },
+            dir: l.dir.display().to_string(),
+            format: ui_format(l.format),
             protection: match &l.protection {
                 kontra_library::ProtectionStatus::Open => app::Protection::Open,
                 kontra_library::ProtectionStatus::Protected { system, detail } => {
@@ -1427,6 +1488,7 @@ pub(crate) fn libraries(browser: &Browser) -> Vec<app::Library> {
                     },
                 )
                 .collect(),
+            preset_paths: l.presets.iter().map(|p| p.display().to_string()).collect(),
             starred: browser.prefs.starred(&l.dir),
             favorites: (l.presets.iter().enumerate())
                 .filter_map(|(n, p)| browser.prefs.starred(p).then_some(n))
@@ -1489,7 +1551,10 @@ fn cover_thumb(image: &kontra_ui::pictures::Image) -> Option<kontra_ui::pictures
 /// The bytes of the cover picture `key` names (see [`art`]).
 pub(crate) fn cover(key: &str) -> Option<Vec<u8>> {
     match key.split_once('\0') {
+        #[cfg(feature = "compat")]
         Some((bank, "")) => kontra_host::bank_cover(bank.as_ref()),
+        #[cfg(not(feature = "compat"))]
+        Some((_, "")) => None,
         Some((container, name)) => Library::open(AsRef::<Path>::as_ref(container)).read(name),
         None => {
             let file = std::fs::File::open(key).ok()?;
@@ -1673,6 +1738,7 @@ fn face_resolved(
     path: Option<PathBuf>,
     wake: Option<&Arc<dyn Fn() + Send + Sync>>,
 ) -> Face {
+    #[cfg(test)]
     FACES.fetch_add(1, Ordering::Relaxed);
     Face {
         tree,
@@ -1683,7 +1749,9 @@ fn face_resolved(
 }
 
 /// Library faces built and trees laid out in this process, for probes.
+#[cfg(test)]
 static FACES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
 static RESOLVES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// `tree` laid out.
@@ -2035,14 +2103,21 @@ impl Kept {
     /// What the last editor of `params` left, or a fresh state.
     fn take(params: &Arc<KontraParams>) -> Self {
         let kept = lock(&params.shared.editor).take();
-        let mut kept = kept.unwrap_or_else(|| Self {
-            app: App {
-                build: crate::BUILD,
-                ..App::default()
-            },
-            shown: Shown::default(),
-            mine: Mine::default(),
-            home: None,
+        let mut kept = kept.unwrap_or_else(|| {
+            let look = lock(&params.shared.browser)
+                .as_ref()
+                .map(|b| kontra_ui::theme::Look::from_tokens(&b.theme()))
+                .unwrap_or_default();
+            Self {
+                app: App {
+                    build: crate::BUILD,
+                    look,
+                    ..App::default()
+                },
+                shown: Shown::default(),
+                mine: Mine::default(),
+                home: None,
+            }
         });
         // A press the last window saw never ends in this one.
         for face in kept.app.parts.iter_mut().filter_map(|p| p.face.as_mut()) {
@@ -2103,9 +2178,33 @@ fn percent(scale: u32) -> u32 {
     }
 }
 
-fn host_bounds() -> morf::HostBounds {
-    host_bounds_for_scale(100)
+/// Sane monitor work-area ceiling for scaled minimum window sizes so high UI
+/// scales (e.g. 200%) stay comfortably within a 1080p work area.
+const MAX_SCALED_MIN: (u32, u32) = (1720, 980);
+
+/// Keyboard commands owned by [`KontraView`]; idle Space passes through to the DAW transport.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EditorCommand {
+    Dismiss,
+    Undo,
+    Redo,
+    Delete,
+    NavUp,
+    NavDown,
+    NavLeft,
+    NavRight,
 }
+
+const SHORTCUTS: Shortcuts<EditorCommand> = Shortcuts::new(&[
+    (morf::Key::Escape, Chord::Any, EditorCommand::Dismiss),
+    (morf::Key::Delete, Chord::Plain, EditorCommand::Delete),
+    (morf::Key::Backspace, Chord::Plain, EditorCommand::Delete),
+    (morf::Key::Up, Chord::Plain, EditorCommand::NavUp),
+    (morf::Key::Down, Chord::Plain, EditorCommand::NavDown),
+    (morf::Key::Left, Chord::Plain, EditorCommand::NavLeft),
+    (morf::Key::Right, Chord::Plain, EditorCommand::NavRight),
+])
+.history(EditorCommand::Undo, EditorCommand::Redo);
 
 fn host_bounds_for_scale(pct: u32) -> morf::HostBounds {
     let min = if crate::single::active().is_some() {
@@ -2115,15 +2214,28 @@ fn host_bounds_for_scale(pct: u32) -> morf::HostBounds {
     };
     let pct = percent(pct);
     let default = (SIZE.0 * pct / 100, SIZE.1 * pct / 100);
-    morf::HostBounds::new(default, min).with_policy(morf::ResizePolicy::Reflow)
+    morf::HostBounds::new(default, min)
+}
+
+fn scaled_min_for(base: (u32, u32), pct: u32) -> (u32, u32) {
+    let s = f64::from(percent(pct)) / 100.;
+    (
+        ((f64::from(base.0) * s).ceil() as u32)
+            .max(base.0)
+            .min(MAX_SCALED_MIN.0),
+        ((f64::from(base.1) * s).ceil() as u32)
+            .max(base.1)
+            .min(MAX_SCALED_MIN.1),
+    )
 }
 
 fn scaled_min(pct: u32) -> (u32, u32) {
-    let s = f64::from(percent(pct)) / 100.;
-    (
-        ((f64::from(MIN.0) * s).ceil() as u32).max(MIN.0),
-        ((f64::from(MIN.1) * s).ceil() as u32).max(MIN.1),
-    )
+    let base = if crate::single::active().is_some() {
+        SINGLE_MIN
+    } else {
+        MIN
+    };
+    scaled_min_for(base, pct)
 }
 
 fn saved_scale_percent(params: &KontraParams) -> u32 {
@@ -2187,138 +2299,39 @@ impl Gestures {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum PopupKey {
-    Shell,
-}
-
-const fn popup_sheet_title(sheet: app::Sheet) -> Option<&'static str> {
-    match sheet {
-        app::Sheet::Settings => Some("KONTRA — Settings"),
-        app::Sheet::About => Some("KONTRA — About"),
-        app::Sheet::Diagnostics => Some("KONTRA — Diagnostics"),
-        app::Sheet::SavePreset(_) | app::Sheet::RenamePreset(_) | app::Sheet::DeletePreset(_) => {
-            None
-        }
-    }
-}
-
-fn popup_window_spec(sheet: app::Sheet) -> Option<moose_morf::PopupWindowSpec> {
-    let title = popup_sheet_title(sheet)?;
-    let (size, min) = match sheet {
-        app::Sheet::Settings => ((744, 552), (460, 340)),
-        app::Sheet::About => ((768, 552), (460, 340)),
-        app::Sheet::Diagnostics => ((696, 504), (420, 320)),
-        app::Sheet::SavePreset(_) | app::Sheet::RenamePreset(_) | app::Sheet::DeletePreset(_) => {
-            return None;
-        }
-    };
-    Some(
-        moose_morf::PopupWindowSpec::new(title, size)
-            .min_size(min)
-            .resizable(true)
-            .placement(moose_morf::Placement::Centered)
-            .backdrop(moose_morf::Backdrop::Opaque),
-    )
-}
-
+/// Settings, About and Diagnostics, whichever window they are in.
 #[derive(Default)]
-struct PopupBridge {
-    active: Option<app::Sheet>,
+struct Dialog {
+    /// The part of the editor's state that they read and change.
     app: App,
-    part_count: usize,
-    pending_actions: Vec<Action>,
-    close_requested: bool,
-    state_dirty: bool,
-    snapshot_gen: u64,
+    parts: usize,
+    actions: Vec<Action>,
+    /// Whether a surface was open when `app` was last filled; if not, it has nothing to give back.
+    open: bool,
 }
 
-struct KontraPopupView {
-    params: Arc<KontraParams>,
-    bridge: Rc<RefCell<PopupBridge>>,
-    zoom: Arc<AtomicU32>,
-    font_set: bool,
-    seen_gen: u64,
-    last_active: Option<app::Sheet>,
-}
-
-impl morf::host::View for KontraPopupView {
-    fn build(&mut self, ui: &mut morf::Ui) -> morf::El {
-        if !std::mem::replace(&mut self.font_set, true) {
-            if let Some(font) = kontra_design::default_font() {
-                ui.set_default_font(font);
-            }
-            if let Some(fb) = kontra_design::fallback_font() {
-                ui.fallback_font(fb);
-            }
-        }
-        kontra_design::sync(ui);
-        let mut b = self.bridge.borrow_mut();
-        let Some(sheet) = b.active else {
-            self.seen_gen = b.snapshot_gen;
-            self.last_active = None;
-            return kontra_design::dialog_frame(morf::prelude::spacer());
-        };
-        let prev_face_scale = b.app.view.face_scale;
-        let prev_face_look = b.app.view.face_look;
-        let prev_midi_thru = b.app.midi_thru;
-        let prev_next_channel = b.app.next_channel;
-        let prev_own_output = b.app.own_output;
-        let prev_diag_opt_in = b.app.settings_state.common.diagnostics_opt_in;
-        let part_count = b.part_count;
-        let out = app::popup_view(ui, &mut b.app, part_count, sheet);
-        let mut wake = false;
-        if !out.actions.is_empty() {
-            b.pending_actions.extend(out.actions);
-            wake = true;
-        }
-        if b.app.view.face_scale != prev_face_scale
-            || b.app.view.face_look != prev_face_look
-            || b.app.midi_thru != prev_midi_thru
-            || b.app.next_channel != prev_next_channel
-            || b.app.own_output != prev_own_output
-            || b.app.settings_state.common.diagnostics_opt_in != prev_diag_opt_in
-        {
-            b.state_dirty = true;
-            wake = true;
-        }
-        if let Some(next) = out.next_sheet {
-            b.active = Some(next);
-            b.state_dirty = true;
-            wake = true;
-        } else if out.close_requested {
-            b.close_requested = true;
-            wake = true;
-        }
-        self.seen_gen = b.snapshot_gen;
-        self.last_active = b.active;
-        drop(b);
-        if wake {
-            self.params.shared.wake_editor();
-        }
-        out.el
+impl Pages for Dialog {
+    fn tokens(&mut self, ui: &mut morf::Ui) -> morf_kit::Tokens {
+        kontra_design::use_fonts(ui);
+        self.app.look.sync(ui);
+        self.app.look.kit()
     }
 
-    fn changed(&mut self) -> bool {
-        let b = self.bridge.borrow();
-        b.snapshot_gen != self.seen_gen || b.active != self.last_active
+    fn page<'a>(
+        &'a mut self,
+        ui: &mut morf::Ui,
+        _: &morf_kit::Tokens,
+        modal: ShellModal,
+    ) -> ShellPage<'a> {
+        app::page(ui, &mut self.app, self.parts, modal, &mut self.actions)
     }
 
-    fn wants_frame(&self) -> bool {
-        let b = self.bridge.borrow();
-        b.app.about_state.is_copied() || b.app.diagnostics_state.is_copied()
-    }
-
-    fn claims_key(&self, key: &morf::Key, _mods: morf::Mods) -> bool {
-        matches!(key, morf::Key::Escape)
-    }
-
-    fn user_scale_override(&self) -> Option<f32> {
-        Some(percent(self.zoom.load(Ordering::Acquire)) as f32 / 100.)
-    }
-
-    fn min_size(&self) -> morf::Size {
-        morf::Size::new(420.0, 320.0)
+    fn window(&self, modal: ShellModal) -> Option<(u32, u32)> {
+        Some(match modal {
+            ShellModal::About => (768, 552),
+            ShellModal::Diagnostics => (696, 504),
+            _ => (744, 552),
+        })
     }
 }
 
@@ -2349,8 +2362,6 @@ pub(crate) struct KontraView {
     bounds: moose_morf::EditorBoundsHandle,
     picture_wake: Arc<dyn Fn() + Send + Sync>,
     gestures: Gestures,
-    /// Whether KONTRA's typeface is on the Ui yet.
-    font_set: bool,
     /// Whether `self.look` should be recomputed and persisted after `build()`.
     look_dirty: bool,
     /// The single-library window size last asked of the host.
@@ -2362,11 +2373,19 @@ pub(crate) struct KontraView {
     player_gen: u64,
     /// Whether this view has handed `ctx.tasks::<Tick>()` to `Shared` yet.
     tasks_installed: bool,
-    /// Native OS child window host for floating Settings/About/Diagnostics dialogs.
-    wins: moose_morf::EditorWindows,
-    popups: moose_morf::PopupWindowHost<PopupKey>,
-    popup_bridge: Rc<RefCell<PopupBridge>>,
-    last_popup_sheet: Option<app::Sheet>,
+    surfaces: ShellWindows<Dialog>,
+    /// Tracks whether a text field held focus on the previous frame for `View::claims_key`.
+    text_focused: bool,
+    /// Standalone dirty-patch close confirmation sheet is showing.
+    confirm_close: bool,
+    /// User explicitly confirmed discarding unsaved edits on close.
+    close_confirmed: bool,
+    /// Resting gate wired to the host editor waker for event-driven 0-Hz idle.
+    gate: Arc<EditorGate>,
+    /// Last progress watermark observed while loading/scanning with suspended audio.
+    last_progress: Option<u64>,
+    /// Throttle timestamp for waking background ticks during active loads/scans.
+    last_pump: Option<Instant>,
 }
 
 impl KontraView {
@@ -2394,15 +2413,18 @@ impl KontraView {
             let p = Arc::clone(params);
             Arc::new(move || p.shared.wake_editor())
         };
+        let gate = {
+            let p = Arc::clone(params);
+            Arc::new(EditorGate::new(move || p.shared.wake_editor()))
+        };
         let pct = percent(zoom.load(Ordering::Acquire));
         let bounds = moose_morf::EditorBoundsHandle::with_min_size(MIN);
         bounds.set_user_scale_override(Some(pct as f32 / 100.));
         let mut kept = Kept::take(params);
-        kept.app.settings_state.common.diagnostics_opt_in =
-            moose_morf::kit::sync_diagnostics_setting(None);
-        let native = moose_morf::supports_native_popups(&wins);
-        kept.app.view.native_popups = native;
-        let popups = moose_morf::PopupWindowHost::new(native);
+        kept.app.surfaces = app::Surfaces::Host { over: false };
+        let surfaces = ShellWindows::new("KONTRA", wins, ShellHost::PLUGIN, Dialog::default());
+        // The scale goes through the host, from KONTRA's own row.
+        surfaces.shell().settings.common.ui_scale_choices.clear();
         let snapshot = params
             .shared
             .view
@@ -2424,162 +2446,115 @@ impl KontraView {
             bounds,
             picture_wake,
             gestures: Gestures::default(),
-            font_set: false,
             look_dirty: true,
             single_resized: None,
             snapshot,
             player: None,
             player_gen: 0,
             tasks_installed: false,
-            wins,
-            popups,
-            popup_bridge: Rc::new(RefCell::new(PopupBridge::default())),
-            last_popup_sheet: None,
+            surfaces,
+            text_focused: false,
+            confirm_close: false,
+            close_confirmed: false,
+            gate,
+            last_progress: None,
+            last_pump: None,
         }
     }
 
-    fn native_popups_active(&self) -> bool {
-        moose_morf::supports_native_popups(&self.wins) && self.popups.is_native_active()
+    /// Whether any loaded part has unsaved preset modifications or live Editor edits.
+    fn has_unsaved_edits(&self) -> bool {
+        self.kept.app.parts.iter().any(|part| {
+            part.modified
+                || part.editor.as_ref().is_some_and(|ed| {
+                    !ed.delta_saved && (ed.delta_count > 0 || ed.override_count > 0)
+                })
+        })
     }
 
-    fn drain_popup_closes(&mut self) -> bool {
-        if self.popups.take_closed().contains(&PopupKey::Shell) {
-            self.popup_bridge.borrow_mut().active = None;
-            self.popup_bridge.borrow_mut().close_requested = false;
-            self.popup_bridge.borrow_mut().app.view.menu = None;
-            if matches!(
-                self.kept.app.view.sheet,
-                Some(app::Sheet::Settings | app::Sheet::About | app::Sheet::Diagnostics)
-            ) {
-                self.kept.app.view.sheet = None;
-                self.kept.app.view.shell.close();
+    fn confirm_close_sheet(&mut self, ui: &mut morf::Ui) -> morf::El {
+        kontra_design::with_look(self.kept.app.look, || {
+            let t = self.kept.app.look.kit();
+            let keep = kontra_design::button(ui, "confirm-close-keep", "Keep Editing", false);
+            let discard_hit = kontra_design::activated(ui, "confirm-close-discard");
+            let discard =
+                kontra_design::kit_button(ui, &t, "confirm-close-discard", "Discard & Close")
+                    .variant(kontra_design::Variant::Solid)
+                    .tone(kontra_design::Tone::Accent)
+                    .el();
+            if keep.changed {
+                self.confirm_close = false;
             }
-            return true;
-        }
-        false
+            if discard_hit {
+                self.close_confirmed = true;
+                self.confirm_close = false;
+            }
+            let body = kontra_design::vgroup([
+                kontra_design::dim_body(
+                    "One or more loaded patches have unsaved edits. Keep editing, or discard changes and close?",
+                ),
+                kontra_design::hstrip([morf::prelude::spacer(), keep.el, discard]),
+            ]);
+            let sheet = kontra_design::sheet(ui, "confirm-close", "Unsaved changes", body);
+            if sheet.changed {
+                self.confirm_close = false;
+            }
+            kontra_design::scrim_backdrop(sheet.el).overlay()
+        })
     }
 
-    fn absorb_popup_feedback(&mut self) -> Vec<Action> {
-        let mut b = self.popup_bridge.borrow_mut();
-        let actions = std::mem::take(&mut b.pending_actions);
-        if b.close_requested {
-            b.close_requested = false;
-            b.active = None;
-            b.app.view.menu = None;
-            if matches!(
-                self.kept.app.view.sheet,
-                Some(app::Sheet::Settings | app::Sheet::About | app::Sheet::Diagnostics)
-            ) {
-                self.kept.app.view.sheet = None;
-                self.kept.app.view.shell.close();
+    /// Takes over what was changed in Settings, and what it asks for.
+    fn absorb_dialog(&mut self) -> Vec<Action> {
+        let mut dialog = self.surfaces.pages();
+        if dialog.open {
+            let (from, to) = (&dialog.app, &mut self.kept.app);
+            let changed = to.view.face_scale != from.view.face_scale
+                || to.view.face_look != from.view.face_look
+                || to.midi_thru != from.midi_thru
+                || to.next_channel != from.next_channel
+                || to.own_output != from.own_output
+                || to.look != from.look;
+            if changed {
+                to.view.face_scale = from.view.face_scale;
+                to.view.face_look = from.view.face_look;
+                to.midi_thru = from.midi_thru;
+                to.next_channel = from.next_channel;
+                to.own_output = from.own_output;
+                to.look = from.look;
+                self.look_dirty = true;
             }
-            self.look_dirty = true;
         }
-        if b.state_dirty {
-            b.state_dirty = false;
-            self.kept.app.view.face_scale = b.app.view.face_scale;
-            self.kept.app.view.face_look = b.app.view.face_look;
-            self.kept.app.midi_thru = b.app.midi_thru;
-            self.kept.app.next_channel = b.app.next_channel;
-            self.kept.app.own_output = b.app.own_output;
-            self.kept.app.settings_state.common.diagnostics_opt_in =
-                b.app.settings_state.common.diagnostics_opt_in;
-            if let Some(next) = b.active
-                && popup_sheet_title(next).is_some()
-            {
-                self.kept.app.view.sheet = Some(next);
-            }
-            self.look_dirty = true;
-        }
-        actions
+        std::mem::take(&mut dialog.actions)
     }
 
-    fn sync_popups(&mut self) {
-        let native_active = self.native_popups_active();
-        let desired_sheet = self
-            .kept
-            .app
-            .view
-            .sheet
-            .filter(|&s| popup_sheet_title(s).is_some());
-        if native_active && let Some(sheet) = desired_sheet {
-            let Some(spec) = popup_window_spec(sheet) else {
-                return;
-            };
-            {
-                let mut b = self.popup_bridge.borrow_mut();
-                let before_active = b.active;
-                let before_parts = b.part_count;
-                let before_folders = b.app.folders.len();
-                let before_snap = b.app.snapshot_folder.clone();
-                let before_midi = (b.app.midi_thru, b.app.next_channel, b.app.own_output);
-                let before_scale = (
-                    b.app.view.scale,
-                    b.app.view.face_scale,
-                    b.app.view.face_look,
-                );
-                let before_diag = b.app.settings_state.common.diagnostics_opt_in;
-                let before_report_len = b.app.report.len() + b.app.report_latent.len();
-                let before_stats = (b.app.stats.ram_mb, b.app.stats.voices, b.app.perf.blocks);
-                app::sync_popup_app(&mut b.app, &self.kept.app);
-                b.part_count = self.kept.app.parts.len();
-                b.active = Some(sheet);
-                let changed = before_active != b.active
-                    || before_parts != b.part_count
-                    || before_folders != b.app.folders.len()
-                    || before_snap != b.app.snapshot_folder
-                    || before_midi != (b.app.midi_thru, b.app.next_channel, b.app.own_output)
-                    || before_scale
-                        != (
-                            b.app.view.scale,
-                            b.app.view.face_scale,
-                            b.app.view.face_look,
-                        )
-                    || before_diag != b.app.settings_state.common.diagnostics_opt_in
-                    || before_report_len != b.app.report.len() + b.app.report_latent.len()
-                    || before_stats != (b.app.stats.ram_mb, b.app.stats.voices, b.app.perf.blocks);
-                if changed {
-                    b.snapshot_gen = b.snapshot_gen.wrapping_add(1);
-                }
-            }
-            let bridge = Rc::clone(&self.popup_bridge);
-            let params = Arc::clone(&self.p);
-            let zoom = Arc::clone(&self.zoom);
-            let active = self
-                .popups
-                .sync(&self.wins, &[(PopupKey::Shell, spec)], move |_| {
-                    Box::new(KontraPopupView {
-                        params: Arc::clone(&params),
-                        bridge: Rc::clone(&bridge),
-                        zoom: Arc::clone(&zoom),
-                        font_set: false,
-                        seen_gen: 0,
-                        last_active: None,
-                    })
-                });
-            if !active {
-                self.kept.app.view.native_popups = false;
-                self.popup_bridge.borrow_mut().active = None;
-                self.p.shared.wake_editor();
-            } else {
-                self.kept.app.view.native_popups = true;
-            }
-            self.last_popup_sheet = self.popup_bridge.borrow().active;
-            return;
+    /// The open surface, if it lies over the editor.
+    fn show_dialog(&mut self, ui: &mut morf::Ui) -> Option<morf::El> {
+        let app = &mut self.kept.app;
+        if app.shell.is_open() {
+            self.surfaces.shell().open(app.shell.active());
+            app.shell.close();
         }
-        self.kept.app.view.native_popups = native_active;
-        self.popup_bridge.borrow_mut().active = None;
-        let _ = self.popups.sync(&self.wins, &[], |_| {
-            Box::new(KontraPopupView {
-                params: Arc::clone(&self.p),
-                bridge: Rc::clone(&self.popup_bridge),
-                zoom: Arc::clone(&self.zoom),
-                font_set: false,
-                seen_gen: 0,
-                last_active: None,
-            })
-        });
-        self.last_popup_sheet = None;
+        let open = self.surfaces.active().is_open();
+        {
+            let mut dialog = self.surfaces.pages();
+            app::mirror(&mut dialog.app, app);
+            dialog.parts = app.parts.len();
+            dialog.open = open;
+            if !open {
+                dialog.app.view.menu = None;
+            }
+        }
+        let pct = percent(self.zoom.load(Ordering::Acquire));
+        self.surfaces.shell().settings.common.ui_scale_pct = pct as u16;
+        let t = app.look.kit();
+        let el = kontra_design::with_look(app.look, || self.surfaces.show(ui, &t));
+        let over = app::Surfaces::Host {
+            over: self.surfaces.covers(),
+        };
+        if std::mem::replace(&mut app.surfaces, over) != over {
+            self.p.shared.wake_editor();
+        }
+        el
     }
 
     fn with_bounds_handle(mut self, bounds: moose_morf::EditorBoundsHandle) -> Self {
@@ -2626,22 +2601,38 @@ impl morf::host::View for KontraView {
     fn build(&mut self, ui: &mut morf::Ui) -> morf::El {
         let p = Arc::clone(&self.p);
         let start = Instant::now();
-        // The host's Ui starts on MORF's face: draw with KONTRA's studio fonts + Noto fallback.
-        if !std::mem::replace(&mut self.font_set, true) {
-            if let Some(font) = kontra_design::default_font() {
-                ui.set_default_font(font);
+        kontra_design::use_fonts(ui);
+        let dialog_actions = self.absorb_dialog();
+        let mut shortcut_actions = Vec::new();
+        for cmd in SHORTCUTS.pressed(ui) {
+            match cmd {
+                EditorCommand::Dismiss => {
+                    if self.confirm_close {
+                        self.confirm_close = false;
+                    } else if !self.surfaces.covers() {
+                        self.kept.app.view.dismiss();
+                    }
+                }
+                EditorCommand::Undo if !self.surfaces.covers() && !self.confirm_close => {
+                    if let Some(idx) = self.kept.app.parts.iter().position(|part| {
+                        part.open
+                            && part.tab == app::PartTab::Editor
+                            && part.editor.as_ref().is_some_and(|ed| ed.can_undo)
+                    }) {
+                        shortcut_actions.push(Action::Undo(idx));
+                    }
+                }
+                EditorCommand::Redo if !self.surfaces.covers() && !self.confirm_close => {
+                    if let Some(idx) = self.kept.app.parts.iter().position(|part| {
+                        part.open
+                            && part.tab == app::PartTab::Editor
+                            && part.editor.as_ref().is_some_and(|ed| ed.can_redo)
+                    }) {
+                        shortcut_actions.push(Action::Redo(idx));
+                    }
+                }
+                _ => {}
             }
-            if let Some(fb) = kontra_design::fallback_font() {
-                ui.fallback_font(fb);
-            }
-        }
-        let _ = self.popups.poll(&self.wins);
-        let _ = self.drain_popup_closes();
-        let popup_actions = self.absorb_popup_feedback();
-        self.kept.app.view.native_popups = self.native_popups_active();
-        // Escape closes the open menu or sheet when no field holds it.
-        if ui.shortcuts().iter().any(|k| k.key == morf::Key::Escape) {
-            self.kept.app.view.dismiss();
         }
         if std::mem::take(&mut self.cancelled) {
             for part in &mut self.kept.app.parts {
@@ -2664,8 +2655,6 @@ impl morf::host::View for KontraView {
             self.tasks_installed = true;
         }
         if !p.shared.shown.load(Ordering::Acquire) {
-            self.kept.app.settings_state.common.diagnostics_opt_in =
-                moose_morf::kit::sync_diagnostics_setting(None);
             p.shared.open_editor();
         }
         // On opening, and whenever the host loads a state: its view.
@@ -2706,7 +2695,18 @@ impl morf::host::View for KontraView {
         // An older tick may still publish while the editor reopens.
         // Build no interactive rows until a tick for this opening finishes.
         if !p.shared.shown.load(Ordering::Acquire) || self.snapshot.ready_epoch != current_open {
-            return kontra_design::empty_state("Refreshing rack…", "");
+            let t = self.kept.app.look.kit();
+            return morf::col![
+                morf_kit::label(&t, "Refreshing rack…")
+                    .ty(morf_kit::Type::Body)
+                    .tone(morf_kit::Tone::Ink)
+                    .weight(kontra_design::WEIGHT_SEMIBOLD)
+                    .el(),
+            ]
+            .center()
+            .pad(kontra_design::INSET)
+            .grow(1.0)
+            .align_self(morf::prelude::Align::Stretch);
         }
         let exported_midi = p
             .shared
@@ -2787,7 +2787,8 @@ impl morf::host::View for KontraView {
         let held = ui.last_buttons();
         let buttons_changed = self.buttons.replace(held) != Some(held);
         let mut all_actions = response.changed;
-        all_actions.extend(popup_actions);
+        all_actions.extend(dialog_actions);
+        all_actions.extend(shortcut_actions);
         let actions_non_empty = !all_actions.is_empty();
         if buttons_changed || actions_non_empty {
             p.shared.wake_editor();
@@ -2876,13 +2877,9 @@ impl morf::host::View for KontraView {
                     }
                 }
                 Action::LogFolder => open_log_folder(&p),
-                Action::DiagnosticsEnabled(enabled) => {
-                    app.settings_state.common.diagnostics_opt_in =
-                        moose_morf::kit::sync_diagnostics_setting(Some(enabled));
-                }
-                Action::OpenUrl(url) => moose_morf::kit::open_url(&url),
                 Action::RevealPath(path) => {
-                    if !moose_morf::kit::reveal_in_file_manager(path.as_ref()) {
+                    let resolved = resolve_reveal_path(&path);
+                    if !moose_morf::kit::reveal_in_file_manager(&resolved) {
                         p.shared
                             .request(Request::Notice(format!("Could not reveal folder {path}.")));
                     }
@@ -3069,30 +3066,52 @@ impl morf::host::View for KontraView {
                 self.look = now;
             }
         }
-        self.sync_popups();
-        response.el
+        let root = match self.show_dialog(ui) {
+            Some(over) => morf::stack![response.el, over].full(),
+            None => response.el,
+        };
+        self.text_focused = ui.focus_is_text();
+        if self.confirm_close {
+            if !self.has_unsaved_edits() {
+                self.confirm_close = false;
+                return root;
+            }
+            let prompt = self.confirm_close_sheet(ui);
+            return morf::stack![root.disabled(), prompt].full();
+        }
+        root
     }
 
-    // Only events draw: a change the tick or the view marked, or a picture
-    // that arrived. Nothing polled asks for frames, so nothing stuck spins them.
+    // Only events draw: a change the tick or the view marked, a picture that
+    // arrived, or live progress while an active load/scan is running.
+    // Idle open editors genuinely sit at 0 Hz with zero background polling threads.
     fn changed(&mut self) -> bool {
-        let popup_poll = self.popups.poll(&self.wins);
-        let popup_closed = self.drain_popup_closes();
-        let (popup_dirty, popup_active) = {
-            let b = self.popup_bridge.borrow();
-            (
-                !b.pending_actions.is_empty() || b.state_dirty || b.close_requested,
-                b.active,
-            )
-        };
-        let sheet_changed = popup_active != self.last_popup_sheet;
-        self.last_popup_sheet = popup_active;
-        self.p.shared.dirty.swap(false, Ordering::AcqRel)
+        let shared = &self.p.shared;
+        let active_bg = shared.loading() || shared.scanning.load(Ordering::Acquire);
+        if active_bg {
+            let now = Instant::now();
+            if self
+                .last_pump
+                .is_none_or(|prev| now.duration_since(prev) >= ACTIVE_PUMP_INTERVAL)
+            {
+                self.last_pump = Some(now);
+                pump_suspended_work(shared, &mut self.last_progress);
+            }
+        } else {
+            self.last_progress = None;
+            self.last_pump = None;
+        }
+        shared.dirty.swap(false, Ordering::AcqRel)
             | kontra_ui::pictures::arrived()
-            | popup_poll
-            | popup_closed
-            | popup_dirty
-            | sheet_changed
+            | self.surfaces.changed()
+    }
+
+    fn wants_frame(&self) -> bool {
+        self.p.shared.loading() || self.p.shared.scanning.load(Ordering::Acquire)
+    }
+
+    fn after_frame(&mut self, _ui: &mut morf::Ui) {
+        self.gate.rest(!self.wants_frame());
     }
 
     // When hidden, skip all pure pointer hover completely.
@@ -3109,6 +3128,8 @@ impl morf::host::View for KontraView {
         }
         let app = &self.kept.app;
         if app.view.menu.is_some()
+            || self.surfaces.covers()
+            || self.confirm_close
             || ui.files().is_some()
             || self.dragging.is_some()
             || !ui.last_buttons().is_empty()
@@ -3133,10 +3154,44 @@ impl morf::host::View for KontraView {
         self.p.shared.wake_editor();
     }
 
+    fn claims_key(&self, key: &morf::Key, mods: morf::Mods) -> bool {
+        if self.text_focused {
+            return matches!(
+                key,
+                morf::Key::Char(_)
+                    | morf::Key::Space
+                    | morf::Key::Backspace
+                    | morf::Key::Delete
+                    | morf::Key::Enter
+                    | morf::Key::Escape
+                    | morf::Key::Left
+                    | morf::Key::Right
+                    | morf::Key::Up
+                    | morf::Key::Down
+                    | morf::Key::Home
+                    | morf::Key::End
+            );
+        }
+        SHORTCUTS.command(*key, mods).is_some()
+    }
+
+    fn on_close_requested(&mut self) -> bool {
+        if !self.p.shared.standalone.load(Ordering::Acquire) {
+            return true;
+        }
+        if self.close_confirmed || !self.has_unsaved_edits() {
+            self.confirm_close = false;
+            return true;
+        }
+        self.confirm_close = true;
+        self.p.shared.wake_editor();
+        false
+    }
+
     // A resized window reflows: the browser and rack share the room, and
     // text and controls keep the interface scale.
     fn host_bounds(&self) -> Option<morf::HostBounds> {
-        Some(host_bounds())
+        Some(host_bounds_for_scale(self.zoom.load(Ordering::Acquire)))
     }
 
     fn user_scale_override(&self) -> Option<f32> {
@@ -3148,98 +3203,35 @@ impl morf::host::View for KontraView {
     }
 }
 
-/// Keeps scans, loads and UI requests moving while the host has audio
-/// suspended (no ticks): every [`IDLE_POLL`] it wakes the tick when work is
-/// waiting, and the editor when a load's progress shows a new number.
-const IDLE_POLL: Duration = Duration::from_millis(250);
+/// Minimum interval between suspended-audio tick nudges while a load or scan
+/// is actively running; zero wakeups occur while idle.
+const ACTIVE_PUMP_INTERVAL: Duration = Duration::from_millis(100);
 
-/// Atomic + condvar stop handle for `kontra-editor-poll` so
-/// `KontraEditor::close()` cancels and joins immediately without blocking on
-/// a synchronous `Tick::run`.
-pub(crate) struct PollStop {
-    stopping: AtomicBool,
-    state: Mutex<bool>,
-    cv: Condvar,
-}
-
-impl PollStop {
-    pub(crate) fn new() -> Self {
-        Self {
-            stopping: AtomicBool::new(false),
-            state: Mutex::new(false),
-            cv: Condvar::new(),
+/// Event/push-driven wakeup for suspended-audio hosts: nudges the coalescing
+/// task pool only when work is queued, a scan is active, or a load is running,
+/// and wakes the editor only when visible load progress advances.
+fn pump_suspended_work(shared: &crate::Shared, last_progress: &mut Option<u64>) {
+    let loading = shared.loading();
+    let scanning = shared.scanning.load(Ordering::Acquire);
+    let pending = shared.pending_tick.load(Ordering::Acquire) || shared.has_pending_work();
+    if pending || scanning || loading {
+        if shared.has_tasks.load(Ordering::Acquire) {
+            shared.wake_tick();
+        } else {
+            shared.pending_tick.store(true, Ordering::Release);
         }
     }
-
-    pub(crate) fn stop(&self) {
-        self.stopping.store(true, Ordering::Release);
-        *lock(&self.state) = true;
-        self.cv.notify_all();
-    }
-
-    pub(crate) fn is_stopping(&self) -> bool {
-        self.stopping.load(Ordering::Acquire)
-    }
-
-    fn wait_timeout(&self, timeout: Duration) -> bool {
-        if self.is_stopping() {
-            return true;
+    if loading {
+        let progress = shared.progress.snapshot();
+        let visible = ((progress.stage as u64) << 56)
+            | (u64::from(progress.percent) << 48)
+            | (progress.bytes / 1_000_000).min((1 << 48) - 1);
+        if last_progress.replace(visible) != Some(visible) {
+            shared.wake_editor();
         }
-        let guard = lock(&self.state);
-        if *guard || self.is_stopping() {
-            return true;
-        }
-        let (guard, _) = self
-            .cv
-            .wait_timeout_while(guard, timeout, |stopped| !*stopped)
-            .unwrap_or_else(PoisonError::into_inner);
-        *guard || self.is_stopping()
+    } else {
+        *last_progress = None;
     }
-}
-
-/// `None` when the OS refuses a thread: the editor still opens, and only
-/// moves on with the host's ticks. Never invokes `Tick::run` directly — only
-/// wakes the serialized task pool (or leaves `pending_tick` latched until a
-/// spawner arrives).
-fn idle_poll(params: Arc<KontraParams>) -> Option<(Arc<PollStop>, std::thread::JoinHandle<()>)> {
-    let stop = Arc::new(PollStop::new());
-    let worker_stop = Arc::clone(&stop);
-    let thread = std::thread::Builder::new()
-        .name("kontra-editor-poll".into())
-        .spawn(move || {
-            let mut previous = u64::MAX;
-            let mut wait = Duration::from_millis(20);
-            while !worker_stop.wait_timeout(wait) {
-                wait = IDLE_POLL;
-                if worker_stop.is_stopping() {
-                    break;
-                }
-                let shared = &params.shared;
-                if shared.pending_tick.load(Ordering::Acquire)
-                    || shared.has_pending_work()
-                    || shared.scanning.load(Ordering::Acquire)
-                    || shared.loading()
-                {
-                    if shared.has_tasks.load(Ordering::Acquire) {
-                        shared.wake_tick();
-                    } else {
-                        shared.pending_tick.store(true, Ordering::Release);
-                    }
-                }
-                if worker_stop.is_stopping() {
-                    break;
-                }
-                let progress = shared.progress.snapshot();
-                let visible = ((progress.stage as u64) << 56)
-                    | (u64::from(progress.percent) << 48)
-                    | (progress.bytes / 1_000_000).min((1 << 48) - 1);
-                if shared.loading() && std::mem::replace(&mut previous, visible) != visible {
-                    shared.wake_editor();
-                }
-            }
-        })
-        .ok()?;
-    Some((stop, thread))
 }
 
 /// KONTRA's moose editor: a [`moose_morf::PluginEditor`] running
@@ -3266,17 +3258,17 @@ fn face_needs_hover(tree: &kontra_ui_model::Interface) -> bool {
 }
 
 /// [`KontraView`], plus what the window's life means to the plugin (the
-/// folder picker's parent and the idle poll).
+/// folder picker's parent and event-driven wakeups for suspended-audio hosts).
 pub(crate) struct KontraEditor<E: Editor = moose_morf::PluginEditor> {
     inner: E,
     params: Arc<KontraParams>,
-    poll: Option<(Arc<PollStop>, std::thread::JoinHandle<()>)>,
+    last_progress: Option<u64>,
 }
 
 impl<E: Editor> KontraEditor<E> {
-    fn ensure_poll(&mut self, opened: bool) -> bool {
-        if opened && self.poll.is_none() {
-            self.poll = idle_poll(Arc::clone(&self.params));
+    fn pump_on_open(&mut self, opened: bool) -> bool {
+        if opened {
+            pump_suspended_work(&self.params.shared, &mut self.last_progress);
         }
         opened
     }
@@ -3329,11 +3321,19 @@ impl<E: Editor> Editor for KontraEditor<E> {
         fn set_wayland_sync(&mut self, sync: bool);
         fn set_wayland_transient(&mut self, handle: &str) -> bool;
         fn set_wayland_activation_token(&mut self, token: &str) -> bool;
-        fn on_timer(&mut self);
         fn on_host_key(&mut self, event: moose::core::HostKeyEvent) -> bool;
-        fn idle(&mut self);
         fn state_changed(&mut self);
         fn screenshot(&mut self, params: Arc<dyn Params>) -> Option<(Vec<u8>, u32, u32)>;
+    }
+
+    fn on_timer(&mut self) {
+        pump_suspended_work(&self.params.shared, &mut self.last_progress);
+        self.inner.on_timer();
+    }
+
+    fn idle(&mut self) {
+        pump_suspended_work(&self.params.shared, &mut self.last_progress);
+        self.inner.idle();
     }
 
     fn open_floating_x11(
@@ -3343,7 +3343,7 @@ impl<E: Editor> Editor for KontraEditor<E> {
         closed: Arc<dyn Fn() + Send + Sync>,
     ) -> bool {
         let opened = self.inner.open_floating_x11(context, title, closed);
-        self.ensure_poll(opened)
+        self.pump_on_open(opened)
     }
 
     fn open_floating_wayland(
@@ -3353,7 +3353,7 @@ impl<E: Editor> Editor for KontraEditor<E> {
         closed: Arc<dyn Fn() + Send + Sync>,
     ) -> bool {
         let opened = self.inner.open_floating_wayland(context, title, closed);
-        self.ensure_poll(opened)
+        self.pump_on_open(opened)
     }
 
     fn open(&mut self, parent: RawWindowHandle, context: PluginContext) {
@@ -3369,15 +3369,12 @@ impl<E: Editor> Editor for KontraEditor<E> {
             _ => {}
         }
         self.inner.open(parent, context);
-        self.ensure_poll(self.inner.is_open());
+        self.pump_on_open(self.inner.is_open());
     }
 
     fn close(&mut self) {
         self.params.shared.folder.cancel_for_editor_close();
-        if let Some((stop, thread)) = self.poll.take() {
-            stop.stop();
-            drop(thread.join());
-        }
+        self.last_progress = None;
         self.inner.close();
     }
 }
@@ -3434,7 +3431,7 @@ pub fn editor(params: Arc<KontraParams>) -> Box<dyn Editor> {
     Box::new(KontraEditor {
         inner,
         params,
-        poll: None,
+        last_progress: None,
     })
 }
 
@@ -4715,14 +4712,20 @@ mod tests {
         );
         let zoom = Arc::new(AtomicU32::new(100));
         let mut view = KontraView::new(&params, ctx, Arc::clone(&zoom));
-        assert_eq!(
-            view.host_bounds(),
-            Some(morf::HostBounds::new(SIZE, MIN).with_policy(morf::ResizePolicy::Reflow))
-        );
+        assert_eq!(view.host_bounds(), Some(morf::HostBounds::new(SIZE, MIN)));
         assert_eq!(view.user_scale_override(), Some(1.0));
         zoom.store(150, Ordering::Release);
         assert_eq!(view.user_scale_override(), Some(1.5));
         zoom.store(100, Ordering::Release);
+
+        // Settings gives back what it changed, and nothing before it was ever open.
+        view.kept.app.midi_thru = true;
+        assert!(view.absorb_dialog().is_empty());
+        assert!(view.kept.app.midi_thru);
+        view.surfaces.pages().open = true;
+        assert!(view.absorb_dialog().is_empty());
+        assert!(!view.kept.app.midi_thru);
+
         let ui = kontra_ui::ui();
         assert!(
             !view.still(&ui),
@@ -4933,7 +4936,7 @@ mod tests {
         let mut editor = KontraEditor {
             inner: SpyEditor::default(),
             params: Arc::clone(&params),
-            poll: None,
+            last_progress: None,
         };
         {
             let dyn_ed: &mut dyn Editor = &mut editor;
@@ -5018,23 +5021,6 @@ mod tests {
     }
 
     #[test]
-    fn diagnostics_setting_syncs_through_moose_morf_kit() {
-        struct Restore(bool);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                let _ = moose_morf::kit::sync_diagnostics_setting(Some(self.0));
-            }
-        }
-        let original = moose_morf::kit::sync_diagnostics_setting(None);
-        let _restore = Restore(original);
-
-        assert!(!moose_morf::kit::sync_diagnostics_setting(Some(false)));
-        assert!(!moose_morf::kit::sync_diagnostics_setting(None));
-        assert!(moose_morf::kit::sync_diagnostics_setting(Some(true)));
-        assert!(moose_morf::kit::sync_diagnostics_setting(None));
-    }
-
-    #[test]
     fn close_returns_promptly_while_rack_is_held_and_no_task_spawner_exists() {
         #[derive(Default)]
         struct MinimalEditor {
@@ -5086,13 +5072,10 @@ mod tests {
         let mut editor = KontraEditor {
             inner: MinimalEditor::default(),
             params: Arc::clone(&params),
-            poll: None,
+            last_progress: None,
         };
         editor.open(RawWindowHandle::Win32(std::ptr::null_mut()), ctx);
-        assert!(editor.poll.is_some());
-        // Give `kontra-editor-poll` time to pass its initial 20 ms wait and hit
-        // the pending-work branch while `rack` is still locked.
-        std::thread::sleep(Duration::from_millis(45));
+        editor.on_timer();
 
         let t0 = Instant::now();
         editor.close();
@@ -5104,192 +5087,8 @@ mod tests {
         assert!(!editor.inner.open);
         assert!(
             params.shared.pending_tick.load(Ordering::Acquire),
-            "poll thread must latch pending_tick instead of running Tick synchronously"
+            "suspended-work pump must latch pending_tick instead of running Tick synchronously"
         );
-    }
-
-    #[test]
-    fn native_popup_host_opens_switches_closes_and_falls_back_cleanly() {
-        use moose_morf::{
-            Backdrop, EditorWindows, NativeEvent, NativeWindow, ParentWindow, PluginWindowManager,
-            WindowCaps, WindowId,
-        };
-        use morf::host::View as _;
-
-        let first_open_id = |mgr: &PluginWindowManager| {
-            (1..=64u32)
-                .filter_map(WindowId::new)
-                .find(|&id| mgr.is_open(id))
-        };
-        let make_ctx = |params: &Arc<KontraParams>| {
-            let store: Arc<dyn Params> = Arc::clone(params) as _;
-            PluginContext::from_closures(
-                moose::core::editor::ClosureBridge {
-                    begin_edit: Box::new(|_| {}),
-                    set_param: Box::new(|_, _| {}),
-                    end_edit: Box::new(|_| {}),
-                    request_resize: Box::new(|_, _| false),
-                    get_param: Box::new(|_| 0.),
-                    get_param_plain: Box::new(|_| 0.),
-                    format_param: Box::new(|_| String::new()),
-                    get_meter: Box::new(|_| 0.),
-                    get_state: Box::new(Vec::new),
-                    set_state: Box::new(|_| {}),
-                    transport: Box::new(|| None),
-                },
-                store,
-            )
-        };
-        let build_frame = |view: &mut KontraView, ui: &mut morf::Ui| {
-            ui.begin_frame(
-                morf::Input::default(),
-                morf::Size::new(1180.0, 780.0),
-                1.0 / 60.0,
-            );
-            let el = view.build(ui);
-            let _ = ui.end_frame(el);
-        };
-
-        // 1. Unsupported caps (windows: false) falls back to embedded PluginShellOverlay.
-        let p_fb = Arc::new(KontraParams::new());
-        p_fb.shared.shown.store(true, Ordering::Release);
-        let ep_fb = p_fb.shared.view.open_epoch();
-        p_fb.shared.view.publish_for(
-            ep_fb,
-            Arc::new(Snapshot {
-                ready_epoch: ep_fb,
-                open_epoch: ep_fb,
-                ..Snapshot::default()
-            }),
-        );
-        let zoom_fb = Arc::new(AtomicU32::new(100));
-        let mut v_fb = KontraView::new_with_windows(
-            &p_fb,
-            make_ctx(&p_fb),
-            zoom_fb,
-            EditorWindows::headless(WindowCaps::default()),
-        );
-        let mut ui_fb = kontra_design::ui();
-        assert!(!v_fb.native_popups_active());
-        build_frame(&mut v_fb, &mut ui_fb);
-        v_fb.kept.app.view.sheet = Some(app::Sheet::Settings);
-        build_frame(&mut v_fb, &mut ui_fb);
-        assert!(!v_fb.kept.app.view.native_popups);
-        assert!(
-            ui_fb.rect("settings").is_some(),
-            "embedded settings card must render"
-        );
-        assert!(
-            ui_fb.rect(app::OVERLAY_SCRIM_ID).is_some(),
-            "embedded scrim must render when windows: false"
-        );
-
-        // 2. Supported caps (windows: true) opens native OS floating popup window.
-        let caps = WindowCaps {
-            windows: true,
-            transient: true,
-            positioning: true,
-            backdrop: Backdrop::Opaque,
-        };
-        let mut owner = NativeWindow::open(ParentWindow::Headless, 1180, 780, "KONTRA")
-            .expect("open headless owner");
-        owner.set_work_area(Some((0, 0, 1920, 1080)));
-        owner.set_window_caps(caps);
-        let mut mgr = PluginWindowManager::new(caps);
-        let wins = EditorWindows::headless(caps);
-
-        let p = Arc::new(KontraParams::new());
-        p.shared.shown.store(true, Ordering::Release);
-        let ep = p.shared.view.open_epoch();
-        p.shared.view.publish_for(
-            ep,
-            Arc::new(Snapshot {
-                ready_epoch: ep,
-                open_epoch: ep,
-                ..Snapshot::default()
-            }),
-        );
-        let zoom = Arc::new(AtomicU32::new(100));
-        let mut v = KontraView::new_with_windows(&p, make_ctx(&p), zoom, wins.clone());
-        let mut ui = kontra_design::ui();
-        assert!(v.native_popups_active());
-        build_frame(&mut v, &mut ui);
-
-        v.kept.app.view.sheet = Some(app::Sheet::Settings);
-        build_frame(&mut v, &mut ui);
-        assert!(wins.flush_into(&mut mgr, &owner));
-        assert_eq!(mgr.count(), 1);
-        assert!(
-            ui.rect(app::OVERLAY_SCRIM_ID).is_none(),
-            "native popup mode must not render embedded modal scrim"
-        );
-        let id = first_open_id(&mgr).expect("settings popup window open");
-        assert_eq!(
-            mgr.window(id).and_then(NativeWindow::headless_title),
-            Some("KONTRA — Settings")
-        );
-
-        // Verify the native Settings popup body renders with no duplicate modal title header.
-        let mut popup_ui = kontra_design::ui();
-        let mut popup_app = App::default();
-        popup_ui.begin_frame(
-            morf::Input::default(),
-            morf::Size::new(744.0, 552.0),
-            1.0 / 60.0,
-        );
-        let popup_out = app::popup_view(&mut popup_ui, &mut popup_app, 0, app::Sheet::Settings);
-        let _ = popup_ui.end_frame(popup_out.el);
-        assert!(popup_ui.rect("shell.dialog").is_some());
-        assert!(popup_ui.rect("settings.body.library").is_some());
-        for tab_id in [
-            "settings.tab.library",
-            "settings.tab.interface",
-            "settings.tab.midi",
-            "settings.tab.privacy",
-        ] {
-            assert!(
-                popup_ui.rect(tab_id).is_some(),
-                "native Settings popup missing sidebar tab {tab_id}"
-            );
-        }
-        assert!(
-            popup_ui.rect("settings.title").is_none(),
-            "native Settings popup must not render a duplicate inner title header"
-        );
-
-        // Switch to About -> title updates live on the same native window id.
-        build_frame(&mut v, &mut ui);
-        v.kept.app.view.sheet = Some(app::Sheet::About);
-        build_frame(&mut v, &mut ui);
-        assert!(wins.flush_into(&mut mgr, &owner));
-        assert_eq!(mgr.count(), 1);
-        assert_eq!(first_open_id(&mgr), Some(id));
-        assert_eq!(
-            mgr.window(id).and_then(NativeWindow::headless_title),
-            Some("KONTRA — About")
-        );
-
-        // Switch to Diagnostics -> title updates live again.
-        v.kept.app.view.sheet = Some(app::Sheet::Diagnostics);
-        build_frame(&mut v, &mut ui);
-        assert!(wins.flush_into(&mut mgr, &owner));
-        assert_eq!(
-            mgr.window(id).and_then(NativeWindow::headless_title),
-            Some("KONTRA — Diagnostics")
-        );
-
-        // OS close button clears sheet and does not reopen.
-        mgr.window_mut(id)
-            .expect("open child window")
-            .push_event(NativeEvent::CloseRequested);
-        let _ = mgr.tick_all(1.0 / 60.0);
-        assert!(!mgr.is_open(id));
-        assert!(wins.sync_from(&mut mgr));
-        assert!(v.changed());
-        build_frame(&mut v, &mut ui);
-        assert_eq!(v.kept.app.view.sheet, None);
-        assert!(!wins.flush_into(&mut mgr, &owner));
-        assert_eq!(mgr.count(), 0);
     }
 
     #[test]
@@ -5543,6 +5342,227 @@ mod tests {
                 changed: true,
                 structural: true
             }
+        );
+    }
+
+    fn make_test_view(zoom_pct: u32) -> (Arc<KontraParams>, Arc<AtomicU32>, KontraView) {
+        let params = Arc::new(KontraParams::new());
+        let store: Arc<dyn Params> = Arc::clone(&params) as _;
+        let ctx = PluginContext::from_closures(
+            moose::core::editor::ClosureBridge {
+                begin_edit: Box::new(|_| {}),
+                set_param: Box::new(|_, _| {}),
+                end_edit: Box::new(|_| {}),
+                request_resize: Box::new(|_, _| false),
+                get_param: Box::new(|_| 0.),
+                get_param_plain: Box::new(|_| 0.),
+                format_param: Box::new(|_| String::new()),
+                get_meter: Box::new(|_| 0.),
+                get_state: Box::new(Vec::new),
+                set_state: Box::new(|_| {}),
+                transport: Box::new(|| None),
+            },
+            store,
+        );
+        let zoom = Arc::new(AtomicU32::new(zoom_pct));
+        let view = KontraView::new(&params, ctx, Arc::clone(&zoom));
+        (params, zoom, view)
+    }
+
+    #[test]
+    fn claims_key_claims_editor_shortcuts_and_passes_idle_space_to_daw() {
+        use morf::host::View as _;
+
+        let (_params, _zoom, mut view) = make_test_view(100);
+        let plain = morf::Mods::default();
+        let ctrl = morf::Mods {
+            ctrl: true,
+            ..morf::Mods::default()
+        };
+        let ctrl_shift = morf::Mods {
+            ctrl: true,
+            shift: true,
+            ..morf::Mods::default()
+        };
+
+        // Editor shortcuts must be claimed.
+        assert!(view.claims_key(&morf::Key::Escape, plain));
+        assert!(view.claims_key(&morf::Key::Char('z'), ctrl));
+        assert!(view.claims_key(&morf::Key::Char('z'), ctrl_shift));
+        assert!(view.claims_key(&morf::Key::Char('y'), ctrl));
+        assert!(view.claims_key(&morf::Key::Delete, plain));
+        assert!(view.claims_key(&morf::Key::Backspace, plain));
+        assert!(view.claims_key(&morf::Key::Up, plain));
+        assert!(view.claims_key(&morf::Key::Down, plain));
+        assert!(view.claims_key(&morf::Key::Left, plain));
+        assert!(view.claims_key(&morf::Key::Right, plain));
+
+        // Idle Spacebar MUST pass through to DAW transport.
+        assert!(
+            !view.claims_key(&morf::Key::Space, plain),
+            "idle Spacebar must pass through to DAW transport"
+        );
+        assert!(
+            !view.claims_key(&morf::Key::Char('a'), plain),
+            "unfocused plain letter must not be stolen from DAW"
+        );
+
+        // Focused text input claims Space and printable characters.
+        view.text_focused = true;
+        assert!(view.claims_key(&morf::Key::Space, plain));
+        assert!(view.claims_key(&morf::Key::Char('a'), plain));
+    }
+
+    #[test]
+    fn on_close_requested_vetoes_when_standalone_dirty_and_allows_when_clean_or_confirmed() {
+        use morf::host::View as _;
+
+        let (params, _zoom, mut view) = make_test_view(100);
+
+        // Clean standalone allows close immediately.
+        params.shared.standalone.store(true, Ordering::Release);
+        assert!(
+            view.on_close_requested(),
+            "clean standalone editor must allow close"
+        );
+
+        // Dirty patch (`part.modified = true`) vetoes close and arms confirmation prompt.
+        view.kept.app.parts.push(Part {
+            name: "Piano".into(),
+            modified: true,
+            ..Part::default()
+        });
+        assert!(
+            !view.on_close_requested(),
+            "dirty standalone patch must veto close"
+        );
+        assert!(view.confirm_close, "veto must show confirmation sheet");
+
+        // Live Editor delta edits also count as dirty.
+        view.kept.app.parts[0].modified = false;
+        view.kept.app.parts[0].editor = Some(kontra_protocol::edit::EditorSnapshot {
+            delta_count: 1,
+            ..Default::default()
+        });
+        view.confirm_close = false;
+        assert!(
+            !view.on_close_requested(),
+            "standalone Editor delta edits must veto close"
+        );
+
+        // Once SaveDelta persists the delta (`delta_saved = true`) and clears `modified`,
+        // standalone close is allowed again without prompting.
+        view.kept.app.parts[0].editor = Some(kontra_protocol::edit::EditorSnapshot {
+            delta_count: 1,
+            delta_saved: true,
+            ..Default::default()
+        });
+        view.confirm_close = false;
+        assert!(
+            view.on_close_requested(),
+            "saved delta overlay must clear standalone close prompt"
+        );
+
+        // Re-dirtying (another edit after SaveDelta) vetoes close again until confirmed.
+        view.kept.app.parts[0].editor = Some(kontra_protocol::edit::EditorSnapshot {
+            delta_count: 2,
+            delta_saved: false,
+            ..Default::default()
+        });
+        view.confirm_close = false;
+        assert!(
+            !view.on_close_requested(),
+            "new unsaved edit after SaveDelta must veto close again"
+        );
+
+        // Confirming discard allows close.
+        view.close_confirmed = true;
+        assert!(
+            view.on_close_requested(),
+            "confirmed discard must allow close"
+        );
+
+        // DAW plugin mode (`standalone == false`) never vetoes GUI window close.
+        view.close_confirmed = false;
+        view.confirm_close = false;
+        params.shared.standalone.store(false, Ordering::Release);
+        assert!(
+            view.on_close_requested(),
+            "DAW plugin window close must not be vetoed"
+        );
+    }
+
+    #[test]
+    fn scaled_min_clamps_within_1080p_and_host_bounds_uses_active_scale() {
+        use morf::host::View as _;
+
+        let min_200 = scaled_min(200);
+        assert!(
+            min_200.1 < 1080 && min_200.0 <= MAX_SCALED_MIN.0 && min_200.1 <= MAX_SCALED_MIN.1,
+            "scaled_min(200) must clamp within 1080p work area, got {min_200:?}"
+        );
+        assert_eq!(scaled_min_for(SINGLE_MIN, 100), SINGLE_MIN);
+        assert!(
+            scaled_min_for(SINGLE_MIN, 200).1 < 1080,
+            "single-kit 200% min must fit within 1080p"
+        );
+
+        let (_params, zoom, view) = make_test_view(150);
+        assert_eq!(
+            view.host_bounds(),
+            Some(host_bounds_for_scale(150)),
+            "KontraView::host_bounds must use active scale pct"
+        );
+        zoom.store(125, Ordering::Release);
+        assert_eq!(view.host_bounds(), Some(host_bounds_for_scale(125)));
+    }
+
+    #[test]
+    fn idle_view_sits_at_zero_hz_and_absorb_dialog_only_dirties_on_real_changes() {
+        use morf::host::View as _;
+
+        let (params, _zoom, mut view) = make_test_view(100);
+        // Idle open view must not spin `wants_frame()` or `changed()`.
+        params.shared.dirty.store(false, Ordering::Release);
+        assert!(!view.wants_frame(), "idle view must sit at 0 Hz");
+        assert!(
+            !view.changed(),
+            "idle view must not report spurious changes"
+        );
+        let mut ui = kontra_ui::ui();
+        view.after_frame(&mut ui);
+        assert!(view.gate.is_resting(), "idle view must rest EditorGate");
+
+        // Active scan requests frames only while scanning, then returns to 0 Hz.
+        params.shared.scanning.store(true, Ordering::Release);
+        assert!(view.wants_frame());
+        params.shared.scanning.store(false, Ordering::Release);
+        assert!(!view.wants_frame());
+
+        // `absorb_dialog()` must NOT mark `look_dirty` on unchanged frames while open.
+        view.look_dirty = false;
+        {
+            let mut dialog = view.surfaces.pages();
+            dialog.open = true;
+            dialog.app.view.face_scale = view.kept.app.view.face_scale;
+            dialog.app.view.face_look = view.kept.app.view.face_look;
+            dialog.app.midi_thru = view.kept.app.midi_thru;
+            dialog.app.next_channel = view.kept.app.next_channel;
+            dialog.app.own_output = view.kept.app.own_output;
+        }
+        let _ = view.absorb_dialog();
+        assert!(
+            !view.look_dirty,
+            "unchanged open ShellWindows must not set look_dirty every frame"
+        );
+        {
+            let mut dialog = view.surfaces.pages();
+            dialog.app.midi_thru = !view.kept.app.midi_thru;
+        }
+        let _ = view.absorb_dialog();
+        assert!(
+            view.look_dirty,
+            "actual Settings change must set look_dirty"
         );
     }
 }

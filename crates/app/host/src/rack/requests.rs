@@ -6,7 +6,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use kontra_engine::{Engine, Loop, Prepared, PreparedRacks, Region, Zone, ZoneEdit, ir};
+use kontra_engine::{
+    Dormant, Engine, Loop, Prepared, PreparedRacks, Purge, Region, Zone, ZoneEdit, ZoneIndex,
+    drain_retired, evict_group_from_plan, ir,
+};
 #[allow(unused_imports)]
 use kontra_format::io::{ReadAt, SliceReader, TransformedReader};
 #[allow(unused_imports)]
@@ -18,6 +21,16 @@ use kontra_protocol::Ring;
 use kontra_stream::{BlobKey, Files, LoadRequest, Sample, StreamClient};
 
 use super::{Command, Plan, Rack};
+
+#[cfg(feature = "compat")]
+use kontra_format_uvi::RuntimeSample;
+
+#[cfg(not(feature = "compat"))]
+#[derive(Clone, Debug)]
+struct RuntimeSample {
+    sample: ir::Sample,
+    loops: Vec<ir::Loop>,
+}
 
 /// Cached runtime-loaded sample and metadata for one `(file, offset)` member.
 #[derive(Clone)]
@@ -33,9 +46,12 @@ pub(super) struct CachedSample {
 #[derive(Default)]
 pub(super) struct PartLuaRuntime {
     channels: Vec<(Arc<RuntimeChannel>, String)>,
+    #[cfg(feature = "compat")]
     library: Option<kontra_format_uvi::RuntimeLibrary>,
     sample_cache: HashMap<(PathBuf, u64), CachedSample>,
     slot_sample: HashMap<(u32, u16), (PathBuf, u64)>,
+    mapping_samples: HashMap<(u32, u16), Vec<(PathBuf, u64)>>,
+    woken_dormant: HashMap<u32, Dormant>,
     pending_replies: Vec<(usize, RuntimeReply)>,
     midi_flags: Option<Arc<AtomicU8>>,
 }
@@ -44,9 +60,14 @@ impl PartLuaRuntime {
     pub(super) fn reset(&mut self) {
         self.channels.iter().for_each(|(ch, _)| ch.disconnect());
         self.channels.clear();
-        self.library = None;
+        #[cfg(feature = "compat")]
+        {
+            self.library = None;
+        }
         self.sample_cache.clear();
         self.slot_sample.clear();
+        self.mapping_samples.clear();
+        self.woken_dormant.clear();
         self.pending_replies.clear();
         if let Some(flags) = &self.midi_flags {
             flags.store(0, Ordering::Release);
@@ -126,13 +147,20 @@ impl PartLuaRuntime {
 }
 
 /// A part's plan with its scripts' zone edits applied, each with whether it
-/// took. It comes back from the audio side holding the plan it replaced.
+/// took. It comes back from the audio side holding the plan (and zone index)
+/// it replaced so every `Arc` drops off the audio thread.
 pub struct ZoneSwap {
     pub plan: Arc<Plan>,
+    /// Off-thread pre-built zone lookup index for [`Engine::swap_plan_with_index`];
+    /// `None` for in-place purge evictions that keep identical zone layouts.
+    pub zone_index: Option<Arc<ZoneIndex>>,
     pub edits: Box<[(ZoneEdit, bool)]>,
     /// Optional off-thread pre-built rack/chain replacements swapped in
     /// atomically alongside `plan`.
     pub racks: Option<PreparedRacks>,
+    /// Optional runtime `purge_group(g, 0)` completion to finalize via
+    /// [`Engine::complete_purge`].
+    pub purge: Option<(Purge, bool)>,
 }
 
 /// One or more purged groups whose heads were read in a batch.
@@ -146,6 +174,8 @@ pub struct Woken {
 pub struct ZoneRings {
     /// Zone edits the parts' scripts made: (part, its load, edit).
     pub edits: Ring<(usize, u64, ZoneEdit)>,
+    /// Runtime `purge_group(g, 0)` requests waiting for off-thread head eviction.
+    pub purges: Ring<(usize, u64, Purge)>,
     /// Swaps done or refused, to free here.
     pub done: Ring<Box<ZoneSwap>>,
 }
@@ -155,7 +185,8 @@ impl ZoneRings {
         Self {
             // A callback's edits arrive in one block: an engine queues 1024.
             edits: Ring::new(1024 * parts),
-            done: Ring::new(4 * parts),
+            purges: Ring::new(64 * parts),
+            done: Ring::new(64 * parts),
         }
     }
 }
@@ -229,8 +260,11 @@ impl SampleOpts {
 impl Rack {
     /// Builds what scripts asked for since the last tick and sends it in.
     pub(super) fn script_requests(&mut self) {
+        // Reclaim retired audio-thread voice payloads promptly on every control tick.
+        drain_retired();
         self.effect_requests();
         self.zone_edits();
+        self.purges();
         self.unpurges();
         self.user_zones();
         self.lua_runtime_requests();
@@ -266,7 +300,14 @@ impl Rack {
         edits: Box<[(ZoneEdit, bool)]>,
         racks: Option<PreparedRacks>,
     ) {
-        let swap = Box::new(ZoneSwap { plan, edits, racks });
+        let zone_index = Some(Arc::new(ZoneIndex::new(&plan.zones)));
+        let swap = Box::new(ZoneSwap {
+            plan,
+            zone_index,
+            edits,
+            racks,
+            purge: None,
+        });
         self.send(Command::Zones {
             part,
             generation,
@@ -296,7 +337,7 @@ impl Rack {
         if drained.is_empty() {
             return;
         }
-        let Some((generation, source_path, base_plan)) =
+        let Some((generation, _source_path, base_plan)) =
             self.parts.get(part).and_then(Option::as_ref).and_then(|p| {
                 Some((
                     p.script.generation,
@@ -310,8 +351,9 @@ impl Rack {
         let Some(rt) = self.lua_runtime.get_mut(part) else {
             return;
         };
+        #[cfg(feature = "compat")]
         if rt.library.is_none()
-            && let Some(path) = source_path.as_deref()
+            && let Some(path) = _source_path.as_deref()
         {
             rt.library = kontra_format_uvi::RuntimeLibrary::open(path);
         }
@@ -340,10 +382,8 @@ impl Rack {
         }
 
         // Step 1 & 2: Resolve unique winning LoadSample paths and pre-cache missing samples.
-        let mut resolved_samples: HashMap<
-            (usize, String),
-            Result<kontra_format_uvi::RuntimeSample, String>,
-        > = HashMap::new();
+        let mut resolved_samples: HashMap<(usize, String), Result<RuntimeSample, String>> =
+            HashMap::new();
         let mut to_load: Vec<(PathBuf, u64, ir::Sample, Vec<ir::Loop>)> = Vec::new();
         let mut to_load_seen: HashSet<(PathBuf, u64)> = HashSet::new();
         for (i, (rt_idx, req)) in drained.iter().enumerate() {
@@ -367,12 +407,20 @@ impl Rack {
             }
             let key = (*rt_idx, path.as_str().to_owned());
             let dir = rt.script_dir(*rt_idx);
-            let res = resolved_samples
-                .entry(key)
-                .or_insert_with(|| match &rt.library {
-                    Some(lib) => lib.sample(dir, path.as_str()),
-                    None => resolve_disk_fallback(path.as_str()),
-                });
+            let res = resolved_samples.entry(key).or_insert_with(|| {
+                #[cfg(feature = "compat")]
+                {
+                    match &rt.library {
+                        Some(lib) => lib.sample(dir, path.as_str()),
+                        None => resolve_disk_fallback(path.as_str()),
+                    }
+                }
+                #[cfg(not(feature = "compat"))]
+                {
+                    let _ = dir;
+                    resolve_disk_fallback(path.as_str())
+                }
+            });
             let Ok(rs) = res else {
                 continue;
             };
@@ -487,6 +535,7 @@ impl Rack {
                     apply_load_sample(plan, group, slot, &cached, opts);
                     start_changed = true;
                     rt.slot_sample.insert((group, slot), sample_key);
+                    rt.mapping_samples.remove(&(group, slot));
                     replies.push((
                         rt_idx,
                         make_reply(id, true, cached.frames, cached.rate, 1, &cached.slices),
@@ -502,7 +551,10 @@ impl Rack {
                         continue;
                     }
                     let dir = rt.script_dir(rt_idx).to_owned();
+                    #[cfg(feature = "compat")]
                     let mapped = resolve_mapping(rt.library.as_ref(), &dir, path.as_str());
+                    #[cfg(not(feature = "compat"))]
+                    let mapped = resolve_mapping(&dir, path.as_str());
                     let mut missing = Vec::new();
                     let mut seen = HashSet::new();
                     for m in &mapped {
@@ -533,6 +585,15 @@ impl Rack {
                         apply_load_mapping(plan, group, slot, &loaded);
                         start_changed = true;
                         rt.slot_sample.remove(&(group, slot));
+                        rt.mapping_samples.insert(
+                            (group, slot),
+                            loaded
+                                .iter()
+                                .map(|(m, _)| {
+                                    (m.sample.sample.file.clone(), m.sample.sample.offset)
+                                })
+                                .collect(),
+                        );
                         replies.push((rt_idx, RuntimeReply::simple(id, true, frames, rate, count)));
                     } else {
                         replies.push((rt_idx, RuntimeReply::simple(id, false, 0, 0, 0)));
@@ -707,19 +768,187 @@ impl Rack {
         }
     }
 
+    /// Runtime `purge_group(g, 0)` requests: evict each group's sample head
+    /// buffers off the audio thread and swap the evicted plan in via
+    /// [`Engine::complete_purge`] so old `Arc<Sample>` handles drop here.
+    fn purges(&mut self) {
+        while self.channels.zones.done.recv().is_some() {}
+        for (part, generation, requests) in drain_by_part(&self.channels.zones.purges, |p| p) {
+            let Some(mut plan) = self.parts.get(part).and_then(|slot| {
+                let p = slot.as_ref()?;
+                p.plan
+                    .as_deref()
+                    .filter(|_| p.script.generation == generation)
+                    .cloned()
+            }) else {
+                continue;
+            };
+            let mut swaps = Vec::with_capacity(requests.len());
+            for purge in requests {
+                evict_group_from_plan(&mut plan, purge.group);
+                // Also evict the purged group from `base_plans[part]` so the snapshot
+                // recall base never keeps evicted `Arc<Sample>` head buffers pinned in RAM.
+                if let Some(Some((_, base_plan))) = self.base_plans.get_mut(part) {
+                    let base_mut = Arc::make_mut(base_plan);
+                    evict_group_from_plan(base_mut, purge.group);
+                    if let Some(rt) = self.lua_runtime.get(part)
+                        && let Some(dormant) = rt.woken_dormant.get(&purge.group)
+                        && !base_mut.dormant.iter().any(|d| d.group == purge.group)
+                    {
+                        let mut next = (*base_mut.dormant).clone();
+                        next.push(dormant.clone());
+                        base_mut.dormant = Arc::new(next);
+                    }
+                }
+                if let Some(rt) = self.lua_runtime.get_mut(part) {
+                    if let Some(dormant) = rt.woken_dormant.get(&purge.group)
+                        && !plan.dormant.iter().any(|d| d.group == purge.group)
+                    {
+                        let mut next = (*plan.dormant).clone();
+                        next.push(dormant.clone());
+                        plan.dormant = Arc::new(next);
+                    }
+                    let mut evicted_keys: HashSet<(PathBuf, u64)> = HashSet::new();
+                    for ((g, _), key) in &rt.slot_sample {
+                        if *g == purge.group {
+                            evicted_keys.insert(key.clone());
+                        }
+                    }
+                    for ((g, _), keys) in &rt.mapping_samples {
+                        if *g == purge.group {
+                            evicted_keys.extend(keys.iter().cloned());
+                        }
+                    }
+                    if !evicted_keys.is_empty() {
+                        for ((g, _), key) in &rt.slot_sample {
+                            if *g != purge.group {
+                                evicted_keys.remove(key);
+                            }
+                        }
+                        for ((g, _), keys) in &rt.mapping_samples {
+                            if *g != purge.group {
+                                for k in keys {
+                                    evicted_keys.remove(k);
+                                }
+                            }
+                        }
+                        for key in evicted_keys {
+                            rt.sample_cache.remove(&key);
+                        }
+                    }
+                }
+                let arc = Arc::new(plan.clone());
+                swaps.push((
+                    Arc::clone(&arc),
+                    Box::new(ZoneSwap {
+                        plan: arc,
+                        zone_index: None,
+                        edits: Box::default(),
+                        racks: None,
+                        purge: Some((purge, true)),
+                    }),
+                ));
+            }
+            if let Some(Some(p)) = self.parts.get_mut(part) {
+                if let Some((last_plan, _)) = swaps.last() {
+                    p.plan = Some(Arc::clone(last_plan));
+                }
+                p.script.capture_needed = true;
+            }
+            for (_, swap) in swaps {
+                self.send(Command::Zones {
+                    part,
+                    generation,
+                    swap,
+                });
+            }
+        }
+    }
+
+    /// Reloads sample handles for an evicted UVI/Lua group from its recorded
+    /// `mapping_samples` / `slot_sample` paths on disk. Returns `true` if any
+    /// zone in `plan` was restored.
+    fn reload_evicted_lua_group(&mut self, part: usize, group: u32, plan: &mut Plan) -> bool {
+        let Some(rt) = self.lua_runtime.get_mut(part) else {
+            return false;
+        };
+        let mut slot_lists: Vec<(u16, Vec<(PathBuf, u64)>)> = Vec::new();
+        for ((g, slot), keys) in &rt.mapping_samples {
+            if *g == group {
+                slot_lists.push((*slot, keys.clone()));
+            }
+        }
+        for ((g, slot), key) in &rt.slot_sample {
+            if *g == group && !slot_lists.iter().any(|(s, _)| s == slot) {
+                slot_lists.push((*slot, vec![key.clone()]));
+            }
+        }
+        if slot_lists.is_empty() {
+            return false;
+        }
+        let mut missing = Vec::new();
+        let mut seen = HashSet::new();
+        for (_, keys) in &slot_lists {
+            for key in keys {
+                if rt.sample_cache.contains_key(key) || !seen.insert(key.clone()) {
+                    continue;
+                }
+                let path_str = key.0.to_string_lossy();
+                let resolved = resolve_disk_fallback(&path_str).ok();
+                if let Some(rs) = resolved {
+                    missing.push((key.0.clone(), key.1, rs.sample, rs.loops));
+                }
+            }
+        }
+        if !missing.is_empty() {
+            load_samples_into_cache(&mut self.store, &missing, &mut rt.sample_cache);
+        }
+        let mut restored = false;
+        for (slot, keys) in &slot_lists {
+            let zone_indices: Vec<usize> = plan
+                .zones
+                .iter()
+                .enumerate()
+                .filter_map(|(i, z)| (z.group == group && z.slot == *slot).then_some(i))
+                .collect();
+            if keys.len() == 1 {
+                if let Some(first_key) = keys.first()
+                    && let Some(cached) = rt.sample_cache.get(first_key)
+                {
+                    for idx in zone_indices {
+                        if let Some(z) = plan.zones.get_mut(idx) {
+                            z.region.sample = Arc::clone(&cached.sample);
+                            restored = true;
+                        }
+                    }
+                }
+            } else {
+                for (idx, key) in zone_indices.into_iter().zip(keys.iter()) {
+                    if let Some(cached) = rt.sample_cache.get(key)
+                        && let Some(z) = plan.zones.get_mut(idx)
+                    {
+                        z.region.sample = Arc::clone(&cached.sample);
+                        restored = true;
+                    }
+                }
+            }
+        }
+        restored
+    }
+
     /// Purged groups scripts asked for: pending unpurges for each part are
     /// batched into a single `Command::Zones` swap and a single background
     /// head-reading job instead of one-by-one roundtrips.
     fn unpurges(&mut self) {
         for (part, generation, requests) in drain_by_part(&self.channels.unpurges, |u| u) {
-            let Some(Some(p)) = self.parts.get_mut(part) else {
-                continue;
-            };
-            let Some(base_plan) = p
-                .plan
-                .as_deref()
-                .filter(|_| p.script.generation == generation)
-            else {
+            let Some((base_plan, part_name)) = self.parts.get(part).and_then(|slot| {
+                let p = slot.as_ref()?;
+                let plan = p
+                    .plan
+                    .as_ref()
+                    .filter(|_| p.script.generation == generation)?;
+                Some((Arc::clone(plan), p.name.clone()))
+            }) else {
                 continue;
             };
             let mut wanted_groups: Vec<u32> = requests.iter().map(|u| u.group).collect();
@@ -735,60 +964,94 @@ impl Rack {
 
             let (mut grown_plan, mut woken_groups) = (None::<Plan>, Vec::new());
             let (mut pending_woken, mut ready_now) = (Vec::new(), Vec::new());
+            let mut new_diags = Vec::new();
+            let mut reloaded_lua = false;
             for u in requests {
-                let current = grown_plan.as_ref().unwrap_or(base_plan);
-                if let Some((grown, diagnostics, _)) =
-                    kontra_prepare::wake(current, u.group, &mut self.store, &|s| files.open(s))
-                {
-                    self.notices.extend(
-                        diagnostics
-                            .iter()
-                            .filter(|d| d.impact != ir::Impact::Latent)
-                            .map(|d| {
-                                format!(
-                                    "part {} ({}): {}: {}",
-                                    part + 1,
-                                    p.name,
-                                    d.feature,
-                                    d.detail
-                                )
-                            }),
-                    );
-                    p.diagnostics.extend(diagnostics);
-                    grown_plan = Some(grown);
-                    woken_groups.push(u.group);
-                    pending_woken.push(u);
+                let dormant_src = grown_plan
+                    .as_ref()
+                    .unwrap_or(base_plan.as_ref())
+                    .dormant
+                    .iter()
+                    .find(|d| d.group == u.group)
+                    .cloned();
+                if let Some(d_src) = dormant_src {
+                    if let Some(rt) = self.lua_runtime.get_mut(part) {
+                        rt.woken_dormant.entry(u.group).or_insert(d_src);
+                    }
+                    let mut current_clean =
+                        grown_plan.take().unwrap_or_else(|| (*base_plan).clone());
+                    // Strip any in-place evicted sentinel zones for this group before waking.
+                    current_clean.zones.retain(|z| z.group != u.group);
+                    if let Some((grown, diagnostics, _)) =
+                        kontra_prepare::wake(&current_clean, u.group, &mut self.store, &|s| {
+                            files.open(s)
+                        })
+                    {
+                        self.notices.extend(
+                            diagnostics
+                                .iter()
+                                .filter(|d| d.impact != ir::Impact::Latent)
+                                .map(|d| {
+                                    format!(
+                                        "part {} ({}): {}: {}",
+                                        part + 1,
+                                        part_name,
+                                        d.feature,
+                                        d.detail
+                                    )
+                                }),
+                        );
+                        new_diags.extend(diagnostics);
+                        grown_plan = Some(grown);
+                        woken_groups.push(u.group);
+                        pending_woken.push(u);
+                    } else {
+                        grown_plan = Some(current_clean);
+                        ready_now.push(u);
+                    }
                 } else if woken_groups.contains(&u.group) {
                     pending_woken.push(u);
                 } else {
+                    let mut candidate = grown_plan.take().unwrap_or_else(|| (*base_plan).clone());
+                    if self.reload_evicted_lua_group(part, u.group, &mut candidate) {
+                        grown_plan = Some(candidate);
+                        reloaded_lua = true;
+                    } else if reloaded_lua || !woken_groups.is_empty() {
+                        grown_plan = Some(candidate);
+                    }
                     ready_now.push(u);
                 }
             }
 
-            // A group that loads changes what the part saves: read it again
-            // once the load lands (the script that asked has already run).
-            p.script.capture_needed = true;
-            if let Some(grown) = grown_plan {
-                let grown = Arc::new(grown);
-                p.plan = Some(Arc::clone(&grown));
-                self.send_plan_swap(part, generation, grown, Box::default(), None);
-                let (done, heads) = (self.woken.0.clone(), self.store.take_heads());
-                let lanes = std::thread::available_parallelism().map_or(4, |n| n.get() * 3);
-                let fallback = pending_woken.clone();
-                let spawn = std::thread::Builder::new()
-                    .name("kontra-unpurge".into())
-                    .spawn(move || {
-                        if let Some(heads) = heads {
-                            heads.load(lanes);
+            if let Some(Some(p)) = self.parts.get_mut(part) {
+                p.diagnostics.extend(new_diags);
+                // A group that loads changes what the part saves: read it again
+                // once the load lands (the script that asked has already run).
+                p.script.capture_needed = true;
+                if let Some(grown) = grown_plan {
+                    let grown = Arc::new(grown);
+                    p.plan = Some(Arc::clone(&grown));
+                    self.send_plan_swap(part, generation, grown, Box::default(), None);
+                    if !pending_woken.is_empty() {
+                        let (done, heads) = (self.woken.0.clone(), self.store.take_heads());
+                        let lanes = std::thread::available_parallelism().map_or(4, |n| n.get() * 3);
+                        let fallback = pending_woken.clone();
+                        let spawn = std::thread::Builder::new()
+                            .name("kontra-unpurge".into())
+                            .spawn(move || {
+                                if let Some(heads) = heads {
+                                    heads.load(lanes);
+                                }
+                                let _ = done.send(Woken {
+                                    part,
+                                    generation,
+                                    unpurges: pending_woken,
+                                });
+                            });
+                        if spawn.is_err() {
+                            ready_now.extend(fallback);
                         }
-                        let _ = done.send(Woken {
-                            part,
-                            generation,
-                            unpurges: pending_woken,
-                        });
-                    });
-                if spawn.is_err() {
-                    ready_now.extend(fallback);
+                    }
                 }
             }
             for unpurge in ready_now {
@@ -920,7 +1183,7 @@ pub(super) fn init_tables(engine: &mut Engine, client: &StreamClient) {
 }
 
 struct MappingZoneSpec {
-    sample: kontra_format_uvi::RuntimeSample,
+    sample: RuntimeSample,
     keys: (u8, u8),
     velocities: (u8, u8),
     root: u8,
@@ -970,7 +1233,7 @@ fn make_reply(
     }
 }
 
-fn resolve_disk_fallback(reference: &str) -> Result<kontra_format_uvi::RuntimeSample, String> {
+fn resolve_disk_fallback(reference: &str) -> Result<RuntimeSample, String> {
     let path = PathBuf::from(reference);
     if !path.is_file() {
         return Err(format!("{reference}: file not found"));
@@ -983,7 +1246,7 @@ fn resolve_disk_fallback(reference: &str) -> Result<kontra_format_uvi::RuntimeSa
         return Err(format!("{reference}: sample has no frames"));
     }
     let loops = hdr.loops.into_iter().map(|l| l.to_ir_loop(false)).collect();
-    Ok(kontra_format_uvi::RuntimeSample {
+    Ok(RuntimeSample {
         sample: ir::Sample {
             name: reference.to_owned(),
             file: path,
@@ -1000,7 +1263,7 @@ fn resolve_disk_fallback(reference: &str) -> Result<kontra_format_uvi::RuntimeSa
 }
 
 fn resolve_mapping(
-    lib: Option<&kontra_format_uvi::RuntimeLibrary>,
+    #[cfg(feature = "compat")] lib: Option<&kontra_format_uvi::RuntimeLibrary>,
     script_dir: &str,
     reference: &str,
 ) -> Vec<MappingZoneSpec> {
@@ -1021,72 +1284,81 @@ fn resolve_mapping(
         reverse: false,
     };
     if is_audio {
+        #[cfg(feature = "compat")]
         let res = lib.map_or_else(
             || resolve_disk_fallback(reference),
             |l| l.sample(script_dir, reference),
         );
+        #[cfg(not(feature = "compat"))]
+        let res = {
+            let _ = script_dir;
+            resolve_disk_fallback(reference)
+        };
         return res.into_iter().map(plain).collect();
     }
-    let member = match lib {
-        Some(l) => l.read_member(script_dir, reference),
-        None => {
-            let p = PathBuf::from(reference);
-            std::fs::read(&p).ok().map(|b| {
-                let dir = p
-                    .parent()
-                    .map(|d| d.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                (dir, b)
-            })
-        }
-    };
-    if let Some((base_dir, bytes)) = member
-        && let Some(text) = kontra_format_uvi::decode_program_text(&bytes)
+    #[cfg(feature = "compat")]
     {
-        let zones: Vec<MappingZoneSpec> = kontra_format_uvi::parse_mapping_xml(&text)
-            .into_iter()
-            .filter_map(|e| {
-                let sample = match lib {
-                    Some(l) => l
-                        .sample(&base_dir, &e.sample_path)
-                        .or_else(|_| l.sample(script_dir, &e.sample_path))
-                        .or_else(|_| l.sample("", &e.sample_path))
-                        .ok()?,
-                    None => {
-                        let joined = if base_dir.is_empty() {
-                            e.sample_path.clone()
-                        } else {
-                            format!("{base_dir}/{}", e.sample_path)
-                        };
-                        resolve_disk_fallback(&joined)
-                            .or_else(|_| resolve_disk_fallback(&e.sample_path))
-                            .ok()?
-                    }
-                };
-                let start = e.start.min(sample.sample.frames);
-                Some(MappingZoneSpec {
-                    sample,
-                    keys: (e.low_key, e.high_key),
-                    velocities: (e.low_velocity, e.high_velocity),
-                    root: e.base_note,
-                    tune: e.tune,
-                    gain: e.gain,
-                    start,
-                    reverse: e.reverse,
+        let member = match lib {
+            Some(l) => l.read_member(script_dir, reference),
+            None => {
+                let p = PathBuf::from(reference);
+                std::fs::read(&p).ok().map(|b| {
+                    let dir = p
+                        .parent()
+                        .map(|d| d.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    (dir, b)
                 })
-            })
-            .collect();
-        if !zones.is_empty() {
-            return zones;
+            }
+        };
+        if let Some((base_dir, bytes)) = member
+            && let Some(text) = kontra_format_uvi::decode_program_text(&bytes)
+        {
+            let zones: Vec<MappingZoneSpec> = kontra_format_uvi::parse_mapping_xml(&text)
+                .into_iter()
+                .filter_map(|e| {
+                    let sample = match lib {
+                        Some(l) => l
+                            .sample(&base_dir, &e.sample_path)
+                            .or_else(|_| l.sample(script_dir, &e.sample_path))
+                            .or_else(|_| l.sample("", &e.sample_path))
+                            .ok()?,
+                        None => {
+                            let joined = if base_dir.is_empty() {
+                                e.sample_path.clone()
+                            } else {
+                                format!("{base_dir}/{}", e.sample_path)
+                            };
+                            resolve_disk_fallback(&joined)
+                                .or_else(|_| resolve_disk_fallback(&e.sample_path))
+                                .ok()?
+                        }
+                    };
+                    let start = e.start.min(sample.sample.frames);
+                    Some(MappingZoneSpec {
+                        sample,
+                        keys: (e.low_key, e.high_key),
+                        velocities: (e.low_velocity, e.high_velocity),
+                        root: e.base_note,
+                        tune: e.tune,
+                        gain: e.gain,
+                        start,
+                        reverse: e.reverse,
+                    })
+                })
+                .collect();
+            if !zones.is_empty() {
+                return zones;
+            }
         }
-    }
-    if let Some(l) = lib {
-        let mut files = l.audio_under(script_dir, reference);
-        files.sort();
-        return files
-            .into_iter()
-            .filter_map(|p| Some(plain(l.sample("", &p).ok()?)))
-            .collect();
+        if let Some(l) = lib {
+            let mut files = l.audio_under(script_dir, reference);
+            files.sort();
+            return files
+                .into_iter()
+                .filter_map(|p| Some(plain(l.sample("", &p).ok()?)))
+                .collect();
+        }
     }
     Vec::new()
 }

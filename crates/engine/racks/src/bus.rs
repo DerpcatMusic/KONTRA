@@ -743,10 +743,16 @@ impl PreparedGroupRacks {
     }
 }
 
+/// One pre-allocated stereo send-tap scratch buffer (`MAX_SPAN` frames).
+pub type TapBuffer = Box<[[f32; 2]]>;
+
 /// Off-thread pre-built rack replacements swapped into the live engine with zero RT allocs.
 #[derive(Default)]
 pub struct PreparedRacks {
     pub program: Option<Rack>,
+    pub sends: Option<Box<[Rack]>>,
+    pub taps: Option<Box<[TapBuffer]>>,
+    pub main: Option<Rack>,
     pub buses: Vec<(usize, Rack)>,
     pub groups: Option<PreparedGroupRacks>,
     pub knobs: Option<Vec<(ir::RackAt, u8, kontra_behaviour::Positions)>>,
@@ -808,12 +814,50 @@ impl PreparedRacks {
         );
         Self {
             program: prog_rack,
+            sends: None,
+            taps: None,
+            main: None,
             buses: bus_racks,
             groups,
             knobs: Some(knobs),
             dirty_knobs,
             route: None,
         }
+    }
+
+    /// Rebuilds the instrument send-FX rack array and matching tap buffers off the audio thread.
+    #[must_use]
+    pub fn with_sends(mut self, plan: &plan::Plan, rate: u32) -> Self {
+        let rate = rate.max(1);
+        let impulses = Responses(&plan.impulses, &[]);
+        let mut sends: Box<[Rack]> = plan
+            .sends
+            .iter()
+            .map(|slot| Rack::new(std::slice::from_ref(slot), rate, &plan.impulses))
+            .collect();
+        for send in sends.iter_mut().take(4) {
+            send.ensure_aux_lane(rate, impulses);
+        }
+        let taps: Box<[TapBuffer]> = (0..sends.len())
+            .map(|_| vec![[0.0; 2]; MAX_SPAN as usize].into_boxed_slice())
+            .collect();
+        if !self.dirty_knobs.contains(&ir::RackAt::Sends) {
+            self.dirty_knobs.push(ir::RackAt::Sends);
+        }
+        self.sends = Some(sends);
+        self.taps = Some(taps);
+        self
+    }
+
+    /// Rebuilds the instrument master/main FX rack off the audio thread.
+    #[must_use]
+    pub fn with_main(mut self, plan: &plan::Plan, rate: u32) -> Self {
+        let rate = rate.max(1);
+        if !self.dirty_knobs.contains(&ir::RackAt::Main) {
+            self.dirty_knobs.push(ir::RackAt::Main);
+        }
+        self.main = Some(Rack::new(&plan.main, rate, &plan.impulses));
+        self
     }
 
     #[must_use]
@@ -833,6 +877,8 @@ impl PreparedRacks {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.program.is_none()
+            && self.sends.is_none()
+            && self.main.is_none()
             && self.buses.is_empty()
             && self.groups.is_none()
             && self.route.is_none()
@@ -884,6 +930,7 @@ fn rack_is_parallel_safe(rack: &Rack) -> bool {
             ir::EffectKind::Compressor(c) if c.sidechain_bus.is_some() => return false,
             ir::EffectKind::Gate(g) if g.sidechain_bus.is_some() => return false,
             ir::EffectKind::MultibandComp(m) if m.sidechain_bus.is_some() => return false,
+            ir::EffectKind::Transient(t) if t.sidechain_bus.is_some() => return false,
             _ => {}
         }
     }
@@ -1171,5 +1218,113 @@ mod tests {
             dry: 1.0,
         };
         assert_eq!(rack_latency(&[Some(strip)], delays), 0);
+    }
+
+    #[test]
+    fn prepared_racks_with_sends_and_main_builds_sends_taps_and_main() {
+        let rate = 48_000;
+        let mut plan = plan::Plan::new(Vec::new(), 4);
+        let gain_fx = ir::Effect {
+            kind: ir::EffectKind::Gain(0.5),
+            bypass: false,
+            output: 1.0,
+            dry: 0.0,
+        };
+        plan.sends = vec![Some(gain_fx.clone()), None, Some(gain_fx.clone())];
+        plan.main = vec![Some(gain_fx)];
+        let racks = PreparedRacks::build(&plan, rate, false, &[], &[])
+            .with_sends(&plan, rate)
+            .with_main(&plan, rate);
+        assert!(!racks.is_empty());
+        assert_eq!(racks.sends.as_ref().map(|s| s.len()), Some(3));
+        assert_eq!(racks.taps.as_ref().map(|t| t.len()), Some(3));
+        assert!(racks.main.as_ref().is_some_and(|m| m.slots.len() == 1));
+        assert!(racks.dirty_knobs.contains(&ir::RackAt::Sends));
+        assert!(racks.dirty_knobs.contains(&ir::RackAt::Main));
+    }
+
+    #[test]
+    fn transient_sidechain_bus_routes_earlier_bus_key() {
+        let rate = 48_000;
+        let len = MAX_SPAN as usize;
+        let transient_fx = ir::Effect {
+            kind: ir::EffectKind::Transient(ir::Transient {
+                attack: 120.0,
+                sustain: 0.0,
+                gain_db: 0.0,
+                clip: false,
+                sidechain_bus: Some(0),
+            }),
+            bypass: false,
+            output: 1.0,
+            dry: 0.0,
+        };
+        let make_bus = |name: &str, inserts: Vec<Option<ir::Effect>>| plan::Bus {
+            name: name.into(),
+            gain: 1.0,
+            pan: 0.0,
+            inserts,
+            sends: Vec::new(),
+            to_main: true,
+            output: 0,
+            muted: false,
+            solo: false,
+            solo_safe: false,
+            enabled: true,
+            mono: false,
+            mods: Vec::new(),
+            blends: Vec::new(),
+            lfos: Vec::new(),
+        };
+        let bus_key = make_bus("Key", Vec::new());
+        let bus_main = make_bus("Main", vec![Some(transient_fx)]);
+        let main_state = BusState::new(&bus_main, rate);
+        assert!(
+            !rack_is_parallel_safe(&main_state.rack),
+            "bus with Transient sidechain_bus must serialize after its key bus"
+        );
+
+        let run_case = |key_active: bool| -> f32 {
+            let mut buses = [
+                BusState::new(&bus_key, rate),
+                BusState::new(&bus_main, rate),
+            ];
+            let mut peak = 0.0f32;
+            let mut taps: [Box<[[f32; 2]]>; 0] = [];
+            for block in 0..32 {
+                for i in 0..len {
+                    let t = block * len + i;
+                    let main_s = 0.2 * ((t as f32 * 0.13).sin());
+                    let key_s = if key_active && (512..1536).contains(&t) {
+                        let env = 0.85 * (1.0 - (t - 512) as f32 / 1024.0);
+                        env * ((t as f32 * 0.25).sin())
+                    } else {
+                        0.0
+                    };
+                    buses[0].mix[i] = [key_s, key_s];
+                    buses[1].mix[i] = [main_s, main_s];
+                }
+                let (earlier, rest) = buses.split_at_mut(1);
+                rest[0].rack.process_with_sidechain_buses(
+                    &mut rest[0].mix[..len],
+                    earlier,
+                    &mut taps,
+                    120.0,
+                );
+                if (8..20).contains(&block) {
+                    for &[l, _] in &rest[0].mix[..len] {
+                        peak = peak.max(l.abs());
+                    }
+                }
+            }
+            peak
+        };
+
+        let quiet_key_peak = run_case(false);
+        let burst_key_peak = run_case(true);
+        assert!(
+            burst_key_peak > quiet_key_peak * 1.4,
+            "Transient sidechain_bus=Some(0) must modulate bus 1 from bus 0: quiet={quiet_key_peak}, burst={burst_key_peak}"
+        );
     }
 }

@@ -42,18 +42,25 @@ pub struct Keyring {
 }
 
 impl Keyring {
-    /// Scans `roots` (up to depth 3) for `.nicnt` files and builds a keyring.
+    /// Scans `roots` (up to depth 3) for `.nicnt` files and builds a keyring,
+    /// resolving keyless `.nicnt` files via the cached `roots` and host OS keystores.
     #[must_use]
     pub fn scan(roots: &[PathBuf]) -> Self {
         let mut keyring = Self::default();
         let mut visited = BTreeSet::new();
         for root in roots {
-            keyring.walk(root, 0, &mut visited);
+            keyring.walk(root, 0, roots, &mut visited);
         }
         keyring
     }
 
-    fn walk(&mut self, dir: &Path, depth: usize, visited: &mut BTreeSet<PathBuf>) {
+    fn walk(
+        &mut self,
+        dir: &Path,
+        depth: usize,
+        roots: &[PathBuf],
+        visited: &mut BTreeSet<PathBuf>,
+    ) {
         if depth > 3 {
             return;
         }
@@ -76,7 +83,7 @@ impl Keyring {
                     snpid,
                     name,
                     keystream,
-                }) = access::read_nicnt(&path)
+                }) = access::read_nicnt_with_roots(&path, roots)
                 {
                     let Some(parent) = path.parent() else {
                         continue;
@@ -106,7 +113,7 @@ impl Keyring {
                         || n.eq_ignore_ascii_case("resources")
                 });
                 if !skip {
-                    self.walk(&path, depth + 1, visited);
+                    self.walk(&path, depth + 1, roots, visited);
                 }
             }
         }
@@ -552,6 +559,38 @@ mod tests {
             .expect("SNPID lookup is case-insensitive");
         assert_eq!(rec.name.as_deref(), Some("Test Library"));
         assert_eq!(rec.dir, lib);
+        assert!(rec.keystream.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keyring_resolves_keyless_nicnt_from_roots_service_center() {
+        let dir =
+            std::env::temp_dir().join(format!("kontra-keyring-roots-sc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = dir.join("KeylessLib");
+        let sc = dir.join("Service Center");
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::create_dir_all(&sc).unwrap();
+        let hex32 = "ef".repeat(32);
+        let hex16 = "12".repeat(16);
+        std::fs::write(
+            lib.join("Keyless.nicnt"),
+            "<ProductHints><Name>Keyless Session Lib</Name><SNPID>k42</SNPID></ProductHints>",
+        )
+        .unwrap();
+        std::fs::write(
+            sc.join("Keyless.xml"),
+            format!(
+                "<ProductHints><Product><SNPID>k42</SNPID><JDX>{hex32}</JDX><HU>{hex16}</HU></Product></ProductHints>"
+            ),
+        )
+        .unwrap();
+        access::clear_caches();
+        let keyring = Keyring::scan(std::slice::from_ref(&dir));
+        let rec = keyring
+            .get("K42")
+            .expect("keyless .nicnt must resolve via roots Service Center store");
         assert!(rec.keystream.is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }

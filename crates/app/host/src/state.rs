@@ -17,6 +17,23 @@ use crate::rack::{Delays, Mix, Rack};
 /// nothing rather than something wrong.
 pub const VERSION: u32 = 1;
 
+/// Virtual path prefix identifying an in-memory scratch instrument built via
+/// [`Rack::create_empty_instrument`] so DAW state saves and restores it cleanly
+/// without requiring an external file on disk.
+pub const SCRATCH_PATH_PREFIX: &str = "kontra-scratch://";
+
+/// Returns the scratch instrument name when `path` encodes an in-memory scratch part.
+#[must_use]
+pub fn scratch_name(path: &std::path::Path) -> Option<&str> {
+    path.to_str()?.strip_prefix(SCRATCH_PATH_PREFIX)
+}
+
+/// Returns `true` when `path` encodes an in-memory scratch part.
+#[must_use]
+pub fn is_scratch_path(path: &std::path::Path) -> bool {
+    scratch_name(path).is_some()
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Saved {
     pub version: u32,
@@ -469,8 +486,9 @@ struct PrebuiltMulti {
 }
 
 impl Rack {
-    /// The rack as a project saves it. Parts built in memory (no file) are
-    /// left out: there is nothing to load them from.
+    /// The rack as a project saves it. In-memory scratch instruments are saved
+    /// under [`SCRATCH_PATH_PREFIX`] with their full `editor_ops` so they reload
+    /// losslessly.
     #[must_use]
     pub fn save(&self) -> Saved {
         if let Some(pending) = self.pending_restore() {
@@ -484,9 +502,19 @@ impl Rack {
                 // with no library scan to find it, and names the preset.
                 let user = (p.path.as_deref())
                     .filter(|f| p.source.is_some() && crate::instrument::is_preset(f));
+                let file_path = if user.is_some() { &p.source } else { &p.path }.clone();
+                let path = match file_path {
+                    Some(path) => path,
+                    None if p.editor_state.format_tag == "KONTRA"
+                        || !p.editor_state.history.committed_ops().is_empty() =>
+                    {
+                        PathBuf::from(format!("{SCRATCH_PATH_PREFIX}{}", p.name))
+                    }
+                    None => return None,
+                };
                 Some(SavedPart {
                     part,
-                    path: if user.is_some() { &p.source } else { &p.path }.clone()?,
+                    path,
                     preset: user.map(std::path::Path::to_owned),
                     channel: p.mix.channel,
                     output: p.mix.output,
@@ -503,7 +531,7 @@ impl Rack {
                     modified: p.modified,
                     note_length: p.note_length,
                     sound_edits: p.editor_state.sound_edits.clone(),
-                    editor_ops: p.editor_state.history.active_ops(),
+                    editor_ops: p.editor_state.history.committed_ops(),
                     direct_controls: p.editor_state.direct_controls.clone(),
                     groups_purged: self.saved_purges(part),
                     group_levels: self.saved_levels(part),
@@ -524,7 +552,8 @@ impl Rack {
         };
         let named = (saved.parts.iter())
             .flat_map(|p| std::iter::once(&p.path).chain(&p.preset))
-            .chain(&saved.multi);
+            .chain(&saved.multi)
+            .filter(|p| !is_scratch_path(p));
         saved.ids = named
             .filter_map(|p| crate::relink::identify(&self.libraries, p))
             .collect();
@@ -534,7 +563,13 @@ impl Rack {
     /// `saved` with each file it names where it is now: a library that
     /// moved is found by its identity ([`crate::relink::resolve`]).
     fn resolved(&self, saved: &Saved) -> Saved {
-        let at = |p: &PathBuf| crate::relink::resolve(&self.libraries, p, &saved.ids);
+        let at = |p: &PathBuf| {
+            if is_scratch_path(p) {
+                p.clone()
+            } else {
+                crate::relink::resolve(&self.libraries, p, &saved.ids)
+            }
+        };
         let mut out = saved.clone();
         for p in &mut out.parts {
             p.path = at(&p.path);
@@ -675,9 +710,15 @@ impl Rack {
         p: &SavedPart,
         ids: &[SavedId],
     ) -> Result<(), crate::Error> {
+        if let Some(name) = scratch_name(&p.path) {
+            self.create_empty_instrument(p.part, name)?;
+            self.restored(p);
+            return Ok(());
+        }
         let mut job = crate::rack::loader::Job::new(p.part, p.path.clone());
         job.kind = crate::rack::loader::JobKind::Load {
             restore: Some(Box::new((p.clone(), ids.to_vec()))),
+            #[cfg(feature = "compat")]
             bases: Vec::new(),
             preset_hint: None,
         };
@@ -734,7 +775,7 @@ impl Rack {
             }
         }
         for op in &p.editor_ops {
-            let _ = self.apply_edit(p.part, 0, op.clone(), op.clone());
+            let _ = self.apply_editor_op(p.part, 0, op.clone());
         }
         for edit in &p.sound_edits {
             self.set_sound(p.part, edit.group, edit.param, edit.value);

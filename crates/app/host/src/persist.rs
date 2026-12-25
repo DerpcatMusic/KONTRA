@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 
 use kontra_engine::{Engine, Level, Saved, Text};
+#[cfg(feature = "compat")]
 use kontra_ksp::{Cells, FIRST_UI_ID, Persistence, Script};
 
 use crate::ui::lua::Page as _;
@@ -32,6 +33,7 @@ pub struct Var {
 }
 
 impl Vars {
+    #[cfg(feature = "compat")]
     #[must_use]
     pub fn of(script: usize, compiled: &Script) -> Self {
         let control = |n: usize| {
@@ -100,22 +102,30 @@ impl Vars {
 
     #[must_use]
     pub fn recall(&self, saved: &[String]) -> kontra_engine::Saved {
-        let restore = kontra_ksp::restore(saved, |key| {
-            let var = self.vars.iter().find(|v| kontra_ksp::named(&v.name, key))?;
-            let (base, len) = (var.base, var.len);
-            Some(match (var.text, var.real) {
-                (true, _) => Cells::Text { base, len },
-                (false, true) => Cells::Real { base, len },
-                (false, false) => Cells::Int { base, len },
-            })
-        });
-        kontra_engine::Saved {
-            ints: restore.ints,
-            texts: restore
-                .texts
-                .iter()
-                .map(|(c, t)| (*c, Text::from_str_cut(t).0))
-                .collect(),
+        #[cfg(feature = "compat")]
+        {
+            let restore = kontra_ksp::restore(saved, |key| {
+                let var = self.vars.iter().find(|v| kontra_ksp::named(&v.name, key))?;
+                let (base, len) = (var.base, var.len);
+                Some(match (var.text, var.real) {
+                    (true, _) => Cells::Text { base, len },
+                    (false, true) => Cells::Real { base, len },
+                    (false, false) => Cells::Int { base, len },
+                })
+            });
+            kontra_engine::Saved {
+                ints: restore.ints,
+                texts: restore
+                    .texts
+                    .iter()
+                    .map(|(c, t)| (*c, Text::from_str_cut(t).0))
+                    .collect(),
+            }
+        }
+        #[cfg(not(feature = "compat"))]
+        {
+            let _ = saved;
+            kontra_engine::Saved::default()
         }
     }
 }
@@ -741,6 +751,7 @@ mod tests {
 
     /// Non-snapshot scalar runtime state is captured for a type-1 native
     /// recall rebuild but never written into a preset or project.
+    #[cfg(feature = "compat")]
     #[test]
     fn scalar_runtime_state_is_kept_for_recall_but_not_saved() {
         let script = kontra_ksp::compile(
@@ -783,6 +794,7 @@ mod tests {
         assert_eq!(runtime[0].ints, [(base("$runtime"), 42)]);
     }
 
+    #[cfg(feature = "compat")]
     #[test]
     fn captured_values_replace_the_loaded_ones_in_kontakts_form() {
         let script = kontra_ksp::compile(

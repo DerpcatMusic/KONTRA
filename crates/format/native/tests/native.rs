@@ -406,27 +406,48 @@ fn native_round_trips_granular_pcm_and_graph_filter_and_rejects_unsupported_expo
     // Both Gain (with output & dry) and Filter preserved losslessly.
     assert_eq!(rt.graph, inst.graph);
 
-    // Unsupported wavetable override or unsupported graph effect errors explicitly.
-    let mut bad_gen = inst.clone();
-    bad_gen.groups[0].generator = Some(ir::Generator::Wavetable(ir::Wavetable {
-        position: 0.0,
-        phase: 0.0,
-        phase_random: 0.0,
+    // In `.kontra` v2, Wavetable generators and Convolution effects export losslessly.
+    let mut wt_inst = inst.clone();
+    wt_inst.groups[0].generator = Some(ir::Generator::Wavetable(ir::Wavetable {
+        position: 0.25,
+        phase: 0.1,
+        phase_random: 0.05,
         gain: 1.0,
         inharmonic: ir::Inharmonic::OFF,
         modosc: ir::ModOsc::OFF,
         quality: ir::Quality::High,
         warps: [ir::Warp::OFF; 2],
     }));
+    let wt_spec = from_ir(&wt_inst, Some(&dir)).unwrap();
+    let wt_rt = parse_toml(&to_toml(&wt_spec).unwrap(), &dir).unwrap();
+    assert_eq!(wt_rt.groups[0].generator, wt_inst.groups[0].generator);
+
+    let mut conv_inst = inst.clone();
+    conv_inst.impulses.push(ir::Impulse {
+        sample: 1,
+        ..ir::Impulse::PLAIN
+    });
+    conv_inst.graph.as_mut().unwrap().effects[0].kind = ir::EffectKind::Convolution { impulse: 0 };
+    let conv_spec = from_ir(&conv_inst, Some(&dir)).unwrap();
+    let conv_rt = parse_toml(&to_toml(&conv_spec).unwrap(), &dir).unwrap();
+    assert_eq!(conv_rt.graph, conv_inst.graph);
+
+    // Prepare-only `InstrumentBus` graph nodes and out-of-bounds sample indices still error explicitly.
+    let mut bad_node = inst.clone();
+    bad_node
+        .graph
+        .as_mut()
+        .unwrap()
+        .push_node(ir::GraphNodeKind::InstrumentBus { bus: 0 });
     assert!(matches!(
-        from_ir(&bad_gen, Some(&dir)),
+        from_ir(&bad_node, Some(&dir)),
         Err(kontra_format_native::Error::UnsupportedExport(_))
     ));
 
-    let mut bad_fx = inst;
-    bad_fx.graph.as_mut().unwrap().effects[0].kind = ir::EffectKind::Convolution { impulse: 0 };
+    let mut bad_sample = inst;
+    bad_sample.groups[0].zones[0].sample = 99;
     assert!(matches!(
-        from_ir(&bad_fx, Some(&dir)),
+        from_ir(&bad_sample, Some(&dir)),
         Err(kontra_format_native::Error::UnsupportedExport(_))
     ));
 }

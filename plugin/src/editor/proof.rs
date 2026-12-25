@@ -57,12 +57,12 @@ const DEPARTURES: &[(&str, &[&str], &str)] = &[
             "theme-secondary",
             "theme-warning",
         ],
-        "migrated onto morf_kit_shell::PluginShellOverlay + welded sidebar settings_panel (id `settings`, close `settings.close`) with Library, Interface & Theme, MIDI & Output, and Privacy tabs",
+        "runs on morf_kit_shell::Shell, with General, Library, and MIDI & Output tabs",
     ),
     (
         "sheet-about",
         &["sheet", "sheet-close"],
-        "migrated onto morf_kit_shell::PluginShellOverlay + about_modal (id `about`, close `about.close`) with Copy info latch and changelog links",
+        "runs on morf_kit_shell::Shell",
     ),
     (
         "sheet-save-preset",
@@ -104,6 +104,102 @@ const DEPARTURES: &[(&str, &[&str], &str)] = &[
         "*",
         &["part-0-prev", "part-0-tune", "part-1-prev", "part-1-tune"],
         "rack header tightly groups [prev, preset, next] and places secondary controls (ch/output/pan/tune) inside responsive fits![] tiers left of vol_pair so remove never clips at 940px",
+    ),
+    (
+        "*",
+        &[
+            "format-All",
+            "format-Kontakt",
+            "format-Toontrack",
+            "empty-scan-machine",
+            "empty-add-folder",
+            "browser-split",
+        ],
+        "dynamic format filter chips hide when 0–1 formats are present, tightening empty-browser header height by 44pt",
+    ),
+    (
+        "*",
+        &[
+            "part-0-tab-Mapping",
+            "part-0-tab-Info",
+            "part-0-tab-Scripts",
+            "part-0-tab-Sound",
+            "part-0-tab-Editor",
+            "part-0-look",
+        ],
+        "dead unpopulated PartTab buttons (Mapping/Info/Scripts/Articulations) are hidden when empty, collapsing the tab bar left onto [Interface | Sound | Editor | Mixer]",
+    ),
+    (
+        "part-articulations",
+        &[
+            "part-1-fold",
+            "part-1-preset",
+            "part-1-next",
+            "part-1-channel",
+            "part-1-output",
+            "part-1-pan",
+            "part-1-volume",
+            "part-1-sm-solo",
+            "part-1-sm-mute",
+            "part-1-more",
+            "part-1-remove",
+            "rack-drop",
+        ],
+        "unpopulated Articulations tab falls back via cascading resolved_tab to the live Interface face, shifting part-1 down",
+    ),
+    (
+        "part-mapping",
+        &[
+            "part-1-fold",
+            "part-1-preset",
+            "part-1-next",
+            "part-1-channel",
+            "part-1-output",
+            "part-1-pan",
+            "part-1-volume",
+            "part-1-sm-solo",
+            "part-1-sm-mute",
+            "part-1-more",
+            "part-1-remove",
+            "rack-drop",
+        ],
+        "unpopulated Mapping tab falls back via cascading resolved_tab to the live Interface face, shifting part-1 down",
+    ),
+    (
+        "part-info",
+        &[
+            "part-1-fold",
+            "part-1-preset",
+            "part-1-next",
+            "part-1-channel",
+            "part-1-output",
+            "part-1-pan",
+            "part-1-volume",
+            "part-1-sm-solo",
+            "part-1-sm-mute",
+            "part-1-more",
+            "part-1-remove",
+            "rack-drop",
+        ],
+        "unpopulated Info tab falls back via cascading resolved_tab to the live Interface face, shifting part-1 down",
+    ),
+    (
+        "part-scripts",
+        &[
+            "part-1-fold",
+            "part-1-preset",
+            "part-1-next",
+            "part-1-channel",
+            "part-1-output",
+            "part-1-pan",
+            "part-1-volume",
+            "part-1-sm-solo",
+            "part-1-sm-mute",
+            "part-1-more",
+            "part-1-remove",
+            "rack-drop",
+        ],
+        "unpopulated Scripts tab falls back via cascading resolved_tab to the live Interface face, shifting part-1 down",
     ),
 ];
 
@@ -247,6 +343,7 @@ impl Harness {
     }
 
     fn show(&mut self, case: &views::Case) {
+        self.ed.driver_mut().view_mut().surfaces.shell().close();
         views::reset(self.app());
         (case.set)(self.app());
         self.settle();
@@ -484,12 +581,10 @@ fn every_view_renders_at_1x_and_2x_and_keeps_origin_mains_controls() {
             for id in [
                 "settings",
                 "settings.close",
-                "settings.body.library",
+                "settings.body.common",
                 "settings.tab.library",
-                "settings.tab.interface",
+                "settings.tab.common",
                 "settings.tab.midi",
-                "settings.tab.privacy",
-                "settings-folder-list",
             ] {
                 match ui.rect(id) {
                     Some(r) if inside(r, window) => {}
@@ -514,32 +609,28 @@ fn every_view_renders_at_1x_and_2x_and_keeps_origin_mains_controls() {
             }
         }
         if case.name == "part-editor" {
-            match (ui.rect("ed-0-sf-env-0-r"), ui.rect("ed-0-sf-scope-Inserts")) {
-                (Some(env_r), Some(ins)) => {
-                    if env_r.y + env_r.h > ins.y + 0.5 {
+            match (ui.rect("ed-0-sf-env-0-r"), ui.rect("ed-0-sf-lfo-add-0")) {
+                (Some(env_r), Some(lfo_add)) => {
+                    if env_r.y + env_r.h > lfo_add.y + 0.5 {
                         failures.push(format!(
-                            "part-editor: ed-0-sf-env-0-r bottom ({:.1}) overlaps ed-0-sf-scope-Inserts top ({:.1})",
+                            "part-editor: ed-0-sf-env-0-r bottom ({:.1}) overlaps ed-0-sf-lfo-add-0 top ({:.1})",
                             env_r.y + env_r.h,
-                            ins.y
+                            lfo_add.y
                         ));
                     }
-                }
-                (env_r, ins) => failures.push(format!(
-                    "part-editor: missing non-overlap targets (env-r={}, inserts={})",
-                    env_r.is_some(),
-                    ins.is_some()
-                )),
-            }
-            match ui.rect("ed-0-sf-mtx-0-add-btn") {
-                Some(add) => {
-                    if add.w <= 0. || add.x < -0.5 || add.x + add.w > window.0 + 0.5 {
+                    if lfo_add.w <= 0. || lfo_add.x < -0.5 || lfo_add.x + lfo_add.w > window.0 + 0.5
+                    {
                         failures.push(format!(
-                            "part-editor: ed-0-sf-mtx-0-add-btn@({:.0},{:.0} {:.0}x{:.0}) clips window width {:.0}",
-                            add.x, add.y, add.w, add.h, window.0
+                            "part-editor: ed-0-sf-lfo-add-0@({:.0},{:.0} {:.0}x{:.0}) clips window width {:.0}",
+                            lfo_add.x, lfo_add.y, lfo_add.w, lfo_add.h, window.0
                         ));
                     }
                 }
-                None => failures.push("part-editor: missing ed-0-sf-mtx-0-add-btn".to_owned()),
+                (env_r, lfo_add) => failures.push(format!(
+                    "part-editor: missing non-overlap targets (env-r={}, lfo-add={})",
+                    env_r.is_some(),
+                    lfo_add.is_some()
+                )),
             }
         }
     }

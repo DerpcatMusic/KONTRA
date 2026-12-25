@@ -28,9 +28,14 @@ pub fn keybed(keys: &[Key]) -> Vec<(u8, ui::Rgba)> {
 /// Resolves a script-authored asset path against `script_dir` (from `__dir.lua`).
 /// Bank-rooted paths (`$/...`, `/...`) resolve from bank root; relative paths
 /// (`../art/k.png`, `./k.png`, `art/k.png`) join onto `script_dir` when present.
+/// Empty or whitespace-only paths resolve to `""` rather than `script_dir`.
 #[must_use]
 pub fn resolve_asset_path(script_dir: Option<&str>, raw: &str) -> String {
-    let cleaned = raw.replace('\\', "/");
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let cleaned = trimmed.replace('\\', "/");
     if let Some(rooted) = cleaned
         .strip_prefix("$/")
         .or_else(|| cleaned.strip_prefix('$'))
@@ -104,8 +109,12 @@ pub fn tree(page: &Ui, picture: &dyn Fn(&str) -> Option<ui::ImageMeta>) -> ui::I
                      raw_path: &str,
                      frames: u32,
                      horizontal: bool,
-                     stretch: [bool; 2]| {
+                     stretch: [bool; 2]|
+     -> Option<(ui::AssetRef, Option<ui::Size>)> {
         let path = resolve_asset_path(script_dir, raw_path);
+        if path.is_empty() {
+            return None;
+        }
         let frames = frames.max(1);
         let at = *assets
             .entry((path.clone(), frames, horizontal, stretch))
@@ -142,10 +151,13 @@ pub fn tree(page: &Ui, picture: &dyn Fn(&str) -> Option<ui::ImageMeta>) -> ui::I
             Some(ui::AssetKind::Image(m)) => m.size,
             _ => None,
         };
-        (ui::AssetRef(at), size)
+        Some((ui::AssetRef(at), size))
     };
-    let background =
-        (page.background.as_deref()).map(|p| asset(&mut tree, p, 1, false, [true; 2]).0);
+    let background = page
+        .background
+        .as_deref()
+        .and_then(|p| asset(&mut tree, p, 1, false, [true; 2]))
+        .map(|(a, _)| a);
     tree.pages.push(ui::Page {
         name: "Performance".into(),
         size: ui::Size {
@@ -185,8 +197,12 @@ pub fn tree(page: &Ui, picture: &dyn Fn(&str) -> Option<ui::ImageMeta>) -> ui::I
                 w.svg
                     .as_deref()
                     .or_else(|| prop(w, "svg"))
-                    .or_else(|| prop(w, "path"))
-                    .filter(|p| !p.is_empty())
+                    .or_else(|| {
+                        matches!(w.kind.as_str(), "Image" | "SVG" | "Path")
+                            .then(|| prop(w, "path"))
+                            .flatten()
+                    })
+                    .filter(|p| !p.trim().is_empty())
                     .map(|p| (p, 1, false)),
                 ui::Role::Background,
             ),
@@ -212,8 +228,9 @@ pub fn tree(page: &Ui, picture: &dyn Fn(&str) -> Option<ui::ImageMeta>) -> ui::I
         let mut own = None;
         let stretch = stretch_for(w);
         for (path, role) in roles {
-            if let Some((path, frames, horizontal)) = path {
-                let (at, size) = asset(&mut tree, path, frames, horizontal, stretch);
+            if let Some((path, frames, horizontal)) = path
+                && let Some((at, size)) = asset(&mut tree, path, frames, horizontal, stretch)
+            {
                 // A handle is smaller than the track it moves along.
                 own = own.or(size.filter(|_| role != ui::Role::Handle));
                 let mut img = ui::ImageUse::new(at, role);
@@ -249,23 +266,31 @@ pub fn tree(page: &Ui, picture: &dyn Fn(&str) -> Option<ui::ImageMeta>) -> ui::I
         }
         if w.font.is_some() || w.font_size.is_some() || w.align.is_some() || w.colours[1].is_some()
         {
-            let font = w.font.as_ref().map_or(ui::Font::Default, |path| {
-                if path.to_ascii_lowercase().ends_with(".ttf")
-                    || path.to_ascii_lowercase().ends_with(".otf")
-                {
-                    let resolved = resolve_asset_path(script_dir, path);
-                    let at = *fonts.entry(resolved.clone()).or_insert_with(|| {
-                        tree.assets.push(ui::Asset {
-                            path: resolved,
-                            kind: ui::AssetKind::TrueTypeFont,
-                        });
-                        tree.assets.len() - 1
-                    });
-                    ui::Font::File(ui::AssetRef(at))
-                } else {
-                    ui::Font::Named(path.clone())
-                }
-            });
+            let font = w
+                .font
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map_or(ui::Font::Default, |path| {
+                    let lower = path.to_ascii_lowercase();
+                    if lower.ends_with(".ttf") || lower.ends_with(".otf") {
+                        let resolved = resolve_asset_path(script_dir, path);
+                        if resolved.is_empty() {
+                            ui::Font::Default
+                        } else {
+                            let at = *fonts.entry(resolved.clone()).or_insert_with(|| {
+                                tree.assets.push(ui::Asset {
+                                    path: resolved,
+                                    kind: ui::AssetKind::TrueTypeFont,
+                                });
+                                tree.assets.len() - 1
+                            });
+                            ui::Font::File(ui::AssetRef(at))
+                        }
+                    } else {
+                        ui::Font::Named(path.to_owned())
+                    }
+                });
             // A label's words start at its left edge unless it says otherwise
             // (UVI's labels are JUCE's: centred-left): V Winds sets "Max
             // length:" in the 64 points before its number box.
@@ -598,7 +623,7 @@ fn widget(
         let bus_id = prop(w, "busId")
             .and_then(|s| s.parse::<u32>().ok())
             .unwrap_or(0);
-        out.uvi_meter_request = Some(ui::UviMeterRequest {
+        out.meter_request = Some(ui::MeterRequest {
             element_id: ordinal,
             element_node: ordinal,
             scope,
@@ -657,7 +682,7 @@ fn widget(
         out.colors.zero_line = out.colors.zero_line.or(colors.axis);
         out.colors.slice_markers = out.colors.slice_markers.or(colors.channel_separator);
         out.colors.background = out.colors.background.or(colors.sample_name_background);
-        out.uvi_wave_view_request = Some(ui::UviWaveViewRequest {
+        out.wave_view_request = Some(ui::WaveViewRequest {
             sample,
             script_directory: script_dir.map(str::to_owned),
             binding,
@@ -792,16 +817,25 @@ pub fn picture(tree: &mut ui::Interface, n: usize, path: &str) -> bool {
 }
 
 /// Like [`picture`], resolving `path` relative to `script_dir` when present.
+/// An empty path clears any existing background picture on widget `n`.
 pub fn picture_in(
     tree: &mut ui::Interface,
     n: usize,
     script_dir: Option<&str>,
     path: &str,
 ) -> bool {
+    let resolved = resolve_asset_path(script_dir, path);
+    if resolved.is_empty() {
+        let Some(w) = tree.widgets.get_mut(n) else {
+            return false;
+        };
+        let before = w.images.len();
+        w.images.retain(|i| i.role != ui::Role::Background);
+        return w.images.len() != before;
+    }
     let Some(w) = tree.widgets.get(n) else {
         return false;
     };
-    let resolved = resolve_asset_path(script_dir, path);
     let existing_slot = w.images.iter().position(|i| i.role == ui::Role::Background);
     let old = existing_slot
         .and_then(|at| w.images.get(at))
@@ -1195,7 +1229,7 @@ pub fn apply_widget(tree: &mut ui::Interface, n: usize, src: &Widget) -> bool {
             w.colors.slice_markers = colors.channel_separator;
             changed = true;
         }
-        if let Some(req) = w.uvi_wave_view_request.as_mut()
+        if let Some(req) = w.wave_view_request.as_mut()
             && req.colors != colors
         {
             req.colors = colors;
@@ -1250,8 +1284,11 @@ pub fn apply_page(
 ) -> (Vec<usize>, bool) {
     let mut page_changed = false;
     let script_dir = page.script_dir.as_deref();
-    let new_bg_asset = page.background.as_deref().map(|raw| {
+    let new_bg_asset = page.background.as_deref().and_then(|raw| {
         let resolved = resolve_asset_path(script_dir, raw);
+        if resolved.is_empty() {
+            return None;
+        }
         let at = tree
             .assets
             .iter()
@@ -1270,7 +1307,7 @@ pub fn apply_page(
                 });
                 tree.assets.len() - 1
             });
-        ui::AssetRef(at)
+        Some(ui::AssetRef(at))
     });
     if let Some(p) = tree.pages.first_mut() {
         let new_size = ui::Size {
@@ -1308,6 +1345,7 @@ pub fn apply_page(
 /// Infers filmstrip `(frames, horizontal)` for a Falcon XML macro-page control:
 /// prefers explicit XML `Frames`, then sidecar `ImageMeta::frames`, then integer
 /// strip aspect ratio for interactive controls (e.g. `64x2048` -> 32 vertical frames).
+#[cfg(feature = "compat")]
 fn infer_macro_strip(
     ctrl: &kontra_format_uvi::MacroControl,
     probe: Option<ui::ImageMeta>,
@@ -1404,6 +1442,7 @@ fn dnd_takes(w: &Widget) -> [u16; 3] {
 /// Builds a [`ui::Interface`] for a Falcon XML Info/Macro page (programs without
 /// a Lua `<ScriptProcessor>` performance view).
 #[must_use]
+#[cfg(feature = "compat")]
 pub fn macro_page(
     page: &kontra_format_uvi::MacroPage,
     picture_meta: &dyn Fn(&str) -> Option<ui::ImageMeta>,
@@ -1425,8 +1464,12 @@ pub fn macro_page(
                      raw_path: &str,
                      frames: u32,
                      horizontal: bool,
-                     stretch: [bool; 2]| {
+                     stretch: [bool; 2]|
+     -> Option<(ui::AssetRef, Option<ui::Size>)> {
         let path = resolve_asset_path(None, raw_path);
+        if path.is_empty() {
+            return None;
+        }
         let frames = frames.max(1);
         let at = *assets
             .entry((path.clone(), frames, horizontal, stretch))
@@ -1462,12 +1505,13 @@ pub fn macro_page(
             Some(ui::AssetKind::Image(m)) => m.size,
             _ => None,
         };
-        (ui::AssetRef(at), size)
+        Some((ui::AssetRef(at), size))
     };
     let background = page
         .background
         .as_deref()
-        .map(|p| asset(&mut tree, p, 1, false, [true; 2]).0);
+        .and_then(|p| asset(&mut tree, p, 1, false, [true; 2]))
+        .map(|(a, _)| a);
     tree.pages.push(ui::Page {
         name: page.name.clone(),
         size: ui::Size {
@@ -1541,46 +1585,49 @@ pub fn macro_page(
         w.value = value_of(&w.kind, ctrl.value);
         if let Some(img_path) = ctrl.image.as_deref() {
             let resolved = resolve_asset_path(None, img_path);
-            let probe = picture_meta(&resolved);
-            let interactive_strip = matches!(
-                ctrl.style,
-                MacroStyle::Knob
-                    | MacroStyle::Slider
-                    | MacroStyle::Button
-                    | MacroStyle::OnOffButton
-            );
-            let (frames, horizontal) = infer_macro_strip(ctrl, probe, interactive_strip);
-            let stretch = ctrl
-                .placement
-                .map(stretch_from_placement)
-                .unwrap_or([!interactive_strip; 2]);
-            let (at, size) = asset(&mut tree, img_path, frames, horizontal, stretch);
-            if let Some(size) = size {
-                if !ctrl.sized[0] {
-                    w.rect.width = size.width;
-                }
-                if !ctrl.sized[1] {
-                    w.rect.height = size.height;
-                }
-            } else {
-                if !ctrl.sized[0] && w.rect.width <= 0.0 {
-                    w.rect.width = 72.0;
-                }
-                if !ctrl.sized[1] && w.rect.height <= 0.0 {
-                    w.rect.height = 72.0;
-                }
-            }
-            if interactive_strip && frames > 1 {
-                let mut use_ = ui::ImageUse::new(at, ui::Role::Strip);
-                use_.strip_mode = match ctrl.style {
-                    MacroStyle::Button | MacroStyle::OnOffButton if frames == 2 => {
-                        ui::StripMode::TwoStateToggle
+            if !resolved.is_empty() {
+                let probe = picture_meta(&resolved);
+                let interactive_strip = matches!(
+                    ctrl.style,
+                    MacroStyle::Knob
+                        | MacroStyle::Slider
+                        | MacroStyle::Button
+                        | MacroStyle::OnOffButton
+                );
+                let (frames, horizontal) = infer_macro_strip(ctrl, probe, interactive_strip);
+                let stretch = ctrl
+                    .placement
+                    .map(stretch_from_placement)
+                    .unwrap_or([!interactive_strip; 2]);
+                if let Some((at, size)) = asset(&mut tree, img_path, frames, horizontal, stretch) {
+                    if let Some(size) = size {
+                        if !ctrl.sized[0] {
+                            w.rect.width = size.width;
+                        }
+                        if !ctrl.sized[1] {
+                            w.rect.height = size.height;
+                        }
+                    } else {
+                        if !ctrl.sized[0] && w.rect.width <= 0.0 {
+                            w.rect.width = 72.0;
+                        }
+                        if !ctrl.sized[1] && w.rect.height <= 0.0 {
+                            w.rect.height = 72.0;
+                        }
                     }
-                    _ => ui::StripMode::Value,
-                };
-                w.images.push(use_);
-            } else {
-                w.images.push(ui::ImageUse::new(at, ui::Role::Background));
+                    if interactive_strip && frames > 1 {
+                        let mut use_ = ui::ImageUse::new(at, ui::Role::Strip);
+                        use_.strip_mode = match ctrl.style {
+                            MacroStyle::Button | MacroStyle::OnOffButton if frames == 2 => {
+                                ui::StripMode::TwoStateToggle
+                            }
+                            _ => ui::StripMode::Value,
+                        };
+                        w.images.push(use_);
+                    } else {
+                        w.images.push(ui::ImageUse::new(at, ui::Role::Background));
+                    }
+                }
             }
         }
         tree.widgets.push(w);
@@ -1592,67 +1639,7 @@ pub fn macro_page(
 /// `"transparent"`, ...), `RRGGBB`/`AARRGGBB` (with optional `#` or `0x`), or
 /// a 32-bit decimal ARGB integer stringified from Lua (e.g. `0xFF1A1F24`).
 fn colour(raw: &str) -> Option<ui::Rgba> {
-    let s = raw.trim();
-    if s.is_empty() {
-        return None;
-    }
-    let named = match s.to_ascii_lowercase().as_str() {
-        "black" => Some(0xFF00_0000u32),
-        "white" => Some(0xFFFF_FFFF),
-        "red" => Some(0xFFFF_0000),
-        "darkred" => Some(0xFF8B_0000),
-        "green" => Some(0xFF00_FF00),
-        "darkgreen" => Some(0xFF00_6400),
-        "blue" => Some(0xFF00_00FF),
-        "darkblue" => Some(0xFF00_008B),
-        "yellow" => Some(0xFFFF_FF00),
-        "orange" => Some(0xFFFF_A500),
-        "cyan" => Some(0xFF00_FFFF),
-        "magenta" => Some(0xFFFF_00FF),
-        "purple" => Some(0xFF80_0080),
-        "grey" | "gray" => Some(0xFF80_8080),
-        "darkgrey" | "darkgray" => Some(0xFF40_4040),
-        "lightgrey" | "lightgray" => Some(0xFFD3_D3D3),
-        "transparent" | "none" => Some(0x0000_0000),
-        _ => None,
-    };
-    if let Some(argb) = named {
-        return Some(ui::Rgba {
-            a: (argb >> 24) as u8,
-            ..ui::Rgba::rgb(argb & 0xFF_FFFF)
-        });
-    }
-    let prefixed = s
-        .strip_prefix('#')
-        .or_else(|| s.strip_prefix("0x"))
-        .or_else(|| s.strip_prefix("0X"));
-    let hex = prefixed.unwrap_or(s);
-    if matches!(hex.len(), 6 | 8)
-        && let Ok(n) = u32::from_str_radix(hex, 16)
-    {
-        return match hex.len() {
-            6 => Some(ui::Rgba::rgb(n)),
-            8 => Some(ui::Rgba {
-                a: (n >> 24) as u8,
-                ..ui::Rgba::rgb(n & 0xFF_FFFF)
-            }),
-            _ => None,
-        };
-    }
-    // Lua numeric colour (`0xFF1A1F24`) stringified to decimal (`"4279901988"`).
-    if prefixed.is_none()
-        && let Ok(n) = s.parse::<u32>()
-    {
-        return if n <= 0xFF_FFFF {
-            Some(ui::Rgba::rgb(n))
-        } else {
-            Some(ui::Rgba {
-                a: (n >> 24) as u8,
-                ..ui::Rgba::rgb(n & 0xFF_FFFF)
-            })
-        };
-    }
-    None
+    crate::color::parse_color_with_decimal(raw)
 }
 
 /// What the editor and a project save read of a script's own page (a Lua
@@ -1981,11 +1968,11 @@ mod tests {
         ));
         let meter = &tree.widgets[9];
         assert_eq!(
-            meter.uvi_meter_request,
-            Some(ui::UviMeterRequest {
+            meter.meter_request,
+            Some(ui::MeterRequest {
                 element_id: 0,
                 element_node: 0,
-                scope: ui::UviMeterScope::Oscillator,
+                scope: ui::MeterScope::Oscillator,
                 bus_id: 2,
                 use_output: true,
                 display_as_mono: true,
@@ -1993,13 +1980,10 @@ mod tests {
         );
         let wv = &tree.widgets[10];
         assert_eq!(wv.kind, ui::Kind::Waveform);
-        let req = wv
-            .uvi_wave_view_request
-            .as_ref()
-            .expect("wave view request");
+        let req = wv.wave_view_request.as_ref().expect("wave view request");
         assert_eq!(
             req.binding,
-            ui::UviWaveViewBinding::Oscillator {
+            ui::WaveViewBinding::Oscillator {
                 element_id: 1,
                 element_node: 1
             }
@@ -2158,6 +2142,7 @@ mod tests {
         t.validate().unwrap();
     }
 
+    #[cfg(feature = "compat")]
     #[test]
     fn macro_page_builds_validated_ui_interface() {
         let xml = r#"<UVI4>
@@ -2182,6 +2167,7 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "compat")]
     #[test]
     fn macro_page_slices_filmstrips_maps_juce_placement_and_preserves_infopage_ids() {
         let xml = r#"<UVI4>
@@ -2347,5 +2333,99 @@ mod tests {
             }
         ));
         assert_eq!(ui_tree.widgets[5].text, "kick.wav");
+    }
+
+    #[test]
+    fn empty_image_and_background_paths_never_emit_script_dir_assets() {
+        // Mirrors VWinds `hornScript3.lua:1960` (`virtualSpacePanel:Image{""}`)
+        // under `__dir.lua` returning `"Script"`.
+        assert_eq!(resolve_asset_path(Some("Script"), ""), "");
+        assert_eq!(resolve_asset_path(Some("Script"), "   "), "");
+        assert_eq!(resolve_asset_path(Some("Script"), "$/"), "");
+        assert_eq!(resolve_asset_path(Some("Script"), "."), "Script");
+
+        let compiled = kontra_lua::compile(
+            r#"
+            setBackground("")
+            local p = Panel{"P", bounds = {0, 0, 720, 480}}
+            local empty_img = p:Image{""}
+            local valid_img = p:Image{"../artwork/header.png", size = {720, 33}, pos = {0, 0}}
+            local btn = p:OnOffButton{"B", false, normalImage = "", pressedImage = "   ", font = ""}
+            local non_img_with_path = p:Panel{"Holder", path = "Script"}
+        "#,
+            &[("__dir.lua".into(), r#"return "Script""#.into())],
+            &[],
+        )
+        .unwrap();
+
+        let mut ui_tree = tree(&compiled.ui, &|_| None);
+        ui_tree.validate().unwrap();
+        assert!(ui_tree.pages[0].background.image.is_none());
+        let asset_paths: Vec<&str> = ui_tree.assets.iter().map(|a| a.path.as_str()).collect();
+        assert_eq!(asset_paths, ["artwork/header.png"]);
+        assert!(
+            ui_tree.widgets[1].images.is_empty(),
+            "Image{{\"\"}}, must emit no background asset"
+        );
+        assert!(
+            ui_tree.widgets[3].images.is_empty(),
+            "empty button image fields must emit no assets"
+        );
+        assert!(
+            ui_tree.widgets[4].images.is_empty(),
+            "non-image widget `path` prop must not emit an Image asset"
+        );
+
+        // Runtime `apply_page` / `picture_in` with an empty path must not recreate
+        // a phantom `"Script"` asset, and clearing an existing image removes it.
+        assert!(!picture_in(&mut ui_tree, 1, Some("Script"), ""));
+        assert_eq!(ui_tree.assets.len(), 1);
+        assert!(picture_in(&mut ui_tree, 2, Some("Script"), ""));
+        assert!(ui_tree.widgets[2].images.is_empty());
+        assert_eq!(ui_tree.assets.len(), 1);
+        let (changed, page_changed) = apply_page(&mut ui_tree, &compiled.ui, &|_| None);
+        assert!(!page_changed);
+        assert!(
+            !changed.contains(&1),
+            "empty Image widget must stay clean on apply_page"
+        );
+        let after_paths: Vec<&str> = ui_tree.assets.iter().map(|a| a.path.as_str()).collect();
+        assert_eq!(after_paths, ["artwork/header.png"]);
+    }
+
+    #[test]
+    fn augmented_orchestra_relative_truetype_font_paths_resolve_to_artwork_dir() {
+        // Mirrors Augmented Orchestra `Scripts/Main.lua` (`local artworks = "./../Artwork/"`)
+        // under `__dir.lua` returning `"Scripts"`.
+        let compiled = kontra_lua::compile(
+            r#"
+            local artworks = "./../Artwork/"
+            OnOffButton{"MainPanelSwitch", false, bounds = {0, 0, 60, 20}, displayName = "Main", font = artworks .. "Assistant-Regular.ttf", fontSize = 18}
+            Label{"LayerLabel", bounds = {0, 24, 120, 16}, font = artworks .. "DIN-Medium.ttf", fontSize = 11}
+        "#,
+            &[("__dir.lua".into(), r#"return "Scripts""#.into())],
+            &[],
+        )
+        .unwrap();
+
+        let ui_tree = tree(&compiled.ui, &|_| None);
+        ui_tree.validate().unwrap();
+        let font_assets: Vec<(&str, bool)> = ui_tree
+            .assets
+            .iter()
+            .map(|a| {
+                (
+                    a.path.as_str(),
+                    matches!(a.kind, ui::AssetKind::TrueTypeFont),
+                )
+            })
+            .collect();
+        assert_eq!(
+            font_assets,
+            [
+                ("Artwork/Assistant-Regular.ttf", true),
+                ("Artwork/DIN-Medium.ttf", true),
+            ]
+        );
     }
 }

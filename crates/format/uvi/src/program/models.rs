@@ -514,8 +514,10 @@ fn digital_eq_report(node: Node, notes: &mut Notes) -> Result<(), String> {
 }
 
 /// DigitalEq (one 4-band chunk):
-/// `[GainScale, f0, g0, bw0, f1, g1, bw1, f2, g2, bw2, f3, g3, bw3, s0, s1, s2, s3, e0, e1, e2, e3]`
-/// where `s_i`: `0 = flat, 1 = LowShelf, 2 = HighShelf, 3 = Peak, 4 = LowPass, 5 = HighPass`,
+/// `[GainScale, f0, g0, wq0, f1, g1, wq1, f2, g2, wq2, f3, g3, wq3, s0, s1, s2, s3, e0, e1, e2, e3]`
+/// where `wq_i` is octave `Bandwidth` for `Peak` (`s_i == 3`) and `Q` for
+/// `LowShelf`/`HighShelf`/`LowPass`/`HighPass`,
+/// `s_i`: `0 = flat, 1 = LowShelf, 2 = HighShelf, 3 = Peak, 4 = LowPass, 5 = HighPass`,
 /// and `e_i`: `> 0.5` enabled (defaults to enabled when `p.len() == 17`).
 pub static DIGITAL_EQ: UviModule = UviModule {
     id: ids::DIGITAL_EQ,
@@ -532,7 +534,7 @@ pub static DIGITAL_EQ: UviModule = UviModule {
                 return ir::Bell::FLAT;
             }
             let b = 1 + 3 * i;
-            let (hz, gain, bw) = (
+            let (hz, gain, wq) = (
                 p.get(b).copied().unwrap_or(1000.0),
                 p.get(b + 1).copied().unwrap_or(0.0),
                 p.get(b + 2).copied().unwrap_or(1.0),
@@ -547,11 +549,11 @@ pub static DIGITAL_EQ: UviModule = UviModule {
             };
             let q = match shape {
                 ir::Shape::Peak => {
-                    let w = bw.max(1e-3);
+                    let w = wq.max(1e-3);
                     1.0 / ((w / 2.0).exp2() - (-w / 2.0).exp2())
                 }
-                ir::Shape::LowPass | ir::Shape::HighPass => std::f32::consts::FRAC_1_SQRT_2,
-                ir::Shape::LowShelf | ir::Shape::HighShelf => 1.0,
+                ir::Shape::LowPass | ir::Shape::HighPass => wq.clamp(0.05, 24.0),
+                ir::Shape::LowShelf | ir::Shape::HighShelf => (2.0 * wq * wq).clamp(0.01, 1.0),
             };
             ir::Bell {
                 shape,
@@ -828,6 +830,9 @@ pub static TRACK_DELAY: UviModule = UviModule {
 };
 
 fn gain_matrix_report(node: Node, notes: &mut Notes) -> Result<(), String> {
+    if flag(node, "Bypass") {
+        return Ok(());
+    }
     for i in 3..=12u8 {
         if num(node, &format!("Gain_{i}_1"), 0.0)? != 0.0
             || num(node, &format!("Gain_{i}_2"), 0.0)? != 0.0
@@ -1191,7 +1196,18 @@ pub(super) fn decode_model(
                             *slot = stage_gain;
                         }
                         if let Some(slot) = saved.get_mut(base + 2) {
-                            *slot = val(&format!("Bandwidth{n}"), 1.0);
+                            let (bw, qn) = (format!("Bandwidth{n}"), format!("Q{n}"));
+                            let q_def = f64::from(std::f32::consts::FRAC_1_SQRT_2);
+                            *slot = if kind != 6 {
+                                val(&qn, q_def)
+                            } else if node.attribute(&*bw).is_some()
+                                || node.attribute(&*qn).is_none()
+                            {
+                                val(&bw, 1.0)
+                            } else {
+                                let qv = val(&qn, q_def).clamp(0.05, 24.0);
+                                (2.0 * (0.5 / qv).asinh() / std::f32::consts::LN_2).max(1e-3)
+                            };
                         }
                         if let Some(slot) = saved.get_mut(13 + b) {
                             *slot = shape_code;
@@ -1204,9 +1220,12 @@ pub(super) fn decode_model(
                         {
                             map.push((format!("Freq{n}"), idx));
                             map.push((format!("Gain{n}"), idx + 1));
-                            if kind == 6 {
-                                map.push((format!("Bandwidth{n}"), idx + 2));
-                            }
+                            let wq_attr = if kind == 6 {
+                                format!("Bandwidth{n}")
+                            } else {
+                                format!("Q{n}")
+                            };
+                            map.push((wq_attr, idx + 2));
                             if let Ok(en_idx) = u8::try_from(17 + b) {
                                 map.push((format!("Enabled{n}"), en_idx));
                             }

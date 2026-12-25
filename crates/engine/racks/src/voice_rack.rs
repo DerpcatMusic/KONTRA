@@ -1056,12 +1056,14 @@ mod tests {
                     sustain: 0.0,
                     gain_db: 0.0,
                     clip: false,
+                    sidechain_bus: None,
                 }),
                 ir::EffectKind::Transient(ir::Transient {
                     attack: 0.9,
                     sustain: 0.5,
                     gain_db: 6.0,
                     clip: false,
+                    sidechain_bus: None,
                 }),
             ),
             (

@@ -60,7 +60,7 @@ impl<L: Library> Unfinished<'_, L> {
             let mut loaded = 0usize;
             let mut missing: Vec<(bool, String)> = Vec::new();
             for swap in list {
-                let path = format!("{dir}/{}", swap.path);
+                let path = resolve_script_sample_path(self.program_dir, &dir, &swap.path);
                 let Sampled { sample, loops } =
                     match lookup(&mut self.lookups, self.library, self.program_dir, &path) {
                         Ok(sampled) => sampled,
@@ -106,6 +106,39 @@ impl<L: Library> Unfinished<'_, L> {
                 self.notes.add(impact, "script sample", err);
             }
         }
+    }
+}
+
+/// Lexically resolves a script `loadSample` `swap_path` relative to `script_dir`
+/// (which itself may be bank-rooted via `$/`/`/` or relative to `program_dir`),
+/// collapsing `.` and `..` segments without escaping the UFS archive root.
+pub(super) fn resolve_script_sample_path(
+    program_dir: &str,
+    script_dir: &str,
+    swap_path: &str,
+) -> String {
+    let strip = |raw: &str| {
+        let s = raw.trim().replace(['\\', '|'], "/");
+        match s.strip_prefix('$').or_else(|| s.strip_prefix('/')) {
+            Some(r) => (true, r.trim_start_matches('/').to_owned()),
+            None => (false, s),
+        }
+    };
+    let (swap_root, swap) = strip(swap_path);
+    let combined = if swap_root {
+        swap
+    } else {
+        match strip(script_dir) {
+            (true, dir) | (false, dir) if program_dir.is_empty() => format!("{dir}/{swap}"),
+            (true, dir) => format!("{dir}/{swap}"),
+            (false, dir) => format!("{program_dir}/{dir}/{swap}"),
+        }
+    };
+    let norm = crate::bank::normalize(&combined);
+    if norm.is_empty() {
+        norm
+    } else {
+        format!("$/{norm}")
     }
 }
 
@@ -164,7 +197,7 @@ pub(super) fn lua_literal(json: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::lua_literal;
+    use super::{lua_literal, resolve_script_sample_path};
 
     #[test]
     fn saved_json_becomes_a_lua_table() {
@@ -172,5 +205,38 @@ mod tests {
             lua_literal(r#"[{"loadedLayer":"A\/B \"x\""},{"n":1.5,"u":"\u00e9"},null]"#),
             r#"return {{["loadedLayer"]="A/B \"x\""},{["n"]=1.5,["u"]="\u{00e9}"},nil}"#
         );
+    }
+
+    #[test]
+    fn script_sample_paths_collapse_dot_dot_without_escaping_archive_root() {
+        assert_eq!(
+            resolve_script_sample_path(
+                "Presets/00 Orchestra/05 FX",
+                "./../../../Scripts",
+                "./../Samples/Orchestral FX/FX Riser Cluster Fast/FX Riser Cluster Fast-C2.wav",
+            ),
+            "$/Samples/Orchestral FX/FX Riser Cluster Fast/FX Riser Cluster Fast-C2.wav"
+        );
+        assert_eq!(
+            resolve_script_sample_path(
+                "Presets",
+                "./../../../../Scripts",
+                "../../../../../../Samples/a.wav",
+            ),
+            "$/Samples/a.wav"
+        );
+        assert_eq!(
+            resolve_script_sample_path("Presets/Sub", "$/Scripts", r".\..\Samples\Sub\hit.flac",),
+            "$/Samples/Sub/hit.flac"
+        );
+        assert_eq!(
+            resolve_script_sample_path("Presets", "./../../../Scripts", "$/Samples/root.wav"),
+            "$/Samples/root.wav"
+        );
+        assert_eq!(
+            resolve_script_sample_path("Presets", "./../../../Scripts", "/Samples/abs.wav"),
+            "$/Samples/abs.wav"
+        );
+        assert_eq!(resolve_script_sample_path("Presets", ".", "../../.."), "");
     }
 }

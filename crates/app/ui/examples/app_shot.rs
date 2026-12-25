@@ -15,6 +15,7 @@ use kontra_ui::app::{
     Zone,
 };
 use morf::prelude::{Button, Buttons, Input, PointerInput, Size, Ui, Vec2};
+use morf_kit_shell::ShellModal;
 
 /// This thread's CPU time where Linux reports it, else the wall clock: a
 /// frame's cost on a busy machine is what it ran, not what it waited.
@@ -199,13 +200,9 @@ fn specimen() -> App {
     let library = |name: &str, format, presets: &[&str], starred| Library {
         name: name.into(),
         format,
-        protection: Default::default(),
         presets: presets.iter().map(|p| (*p).to_owned()).collect(),
-        recalls: Vec::new(),
         starred,
-        favorites: Vec::new(),
-        art: Vec::new(),
-        offline: None,
+        ..Library::default()
     };
     let mut app = App {
         libraries: vec![
@@ -985,18 +982,18 @@ fn main() -> Result<(), Box<dyn Error>> {
         s.click("tab-Rack")?;
         s.click("app-menu")?;
         s.save("app-menu")?;
-        s.click("app-menu-popup/0")?;
+        s.click("app-menu:0")?;
         s.save("settings")?;
         s.click("theme-accent")?;
         s.save("settings-accent-picker")?;
         s.click("theme-accent")?;
         s.click("theme-preset")?;
         s.save("settings-presets")?;
-        s.click("theme-preset/list/1")?;
+        s.click("theme-preset:1")?;
         s.save("settings-midnight")?;
         s.click("theme-reset")?;
         // Below the fold of a long folder list: open it as its button does.
-        s.app.view.sheet = Some(app::Sheet::About);
+        s.app.shell.open(ShellModal::About);
         s.settle()?;
         s.save("about")?;
         s.scroll("about.changelog")?;

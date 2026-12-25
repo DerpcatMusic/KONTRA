@@ -10,8 +10,10 @@ use std::collections::HashMap;
 use std::fmt;
 
 pub use kontra_ir as ir;
+use serde::{Deserialize, Serialize};
 
 mod canvas;
+mod ir_serde;
 mod preset_name;
 mod scroll;
 mod value;
@@ -23,7 +25,7 @@ pub use preset_name::{
 macro_rules! reference {
     ($($(#[$doc:meta])* $name:ident),* $(,)?) => {$(
         $(#[$doc])*
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
         pub struct $name(pub usize);
     )*};
 }
@@ -34,7 +36,7 @@ macro_rules! opt_rgba_struct {
         pub struct $name:ident { $($field:ident),+ $(,)? }
     ) => {
         $(#[$meta])*
-        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
         pub struct $name {
             $(pub $field: Option<Rgba>,)+
         }
@@ -46,14 +48,14 @@ macro_rules! define_widget {
         $(#[$meta:meta])*
         pub struct $name:ident {
             required: { $($rf:ident : $rt:ty),+ $(,)? }
-            defaults: { $($df:ident : $dt:ty $(= $dv:expr)?),+ $(,)? }
+            defaults: { $($(#[$fmeta:meta])* $df:ident : $dt:ty $(= $dv:expr)?),+ $(,)? }
         }
     ) => {
         $(#[$meta])*
-        #[derive(Clone, Debug, PartialEq)]
+        #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
         pub struct $name {
             $(pub $rf: $rt,)+
-            $(pub $df: $dt,)+
+            $($(#[$fmeta])* pub $df: $dt,)+
         }
 
         impl $name {
@@ -118,10 +120,10 @@ reference! {
 }
 
 /// Stable identity of a headless control owned by the engine's control service.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ControlId(pub u128);
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Interface {
     pub source: Source,
     pub performance: bool,
@@ -135,6 +137,7 @@ pub struct Interface {
     pub paint_order: Option<Vec<WidgetRef>>,
     pub assets: Vec<Asset>,
     /// Optional per-asset [`ImageFit`] overrides (non-breaking side table).
+    #[serde(default, with = "ir_serde::image_fits")]
     pub image_fits: HashMap<AssetRef, ImageFit>,
     pub styles: Vec<TextStyle>,
     pub icon: Option<AssetRef>,
@@ -147,13 +150,13 @@ pub struct Interface {
     pub unsupported: Vec<Unsupported>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativeUi {
     pub entry: String,
 }
 
 /// Diagnostic / telemetry tag identifying which frontend produced the interface.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Source {
     #[default]
     Generated,
@@ -166,7 +169,7 @@ pub enum Source {
 }
 
 /// How [`Widget::z`] orders widgets across container panels.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ZOrder {
     #[default]
     SiblingLocal,
@@ -174,7 +177,7 @@ pub enum ZOrder {
 }
 
 /// How an unstretched image's intrinsic size interacts with a widget's rect.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PictureSizing {
     #[default]
     IntrinsicWhenUnstretched,
@@ -182,16 +185,25 @@ pub enum PictureSizing {
 }
 
 /// Stock fallback appearance for controls that lack authored pictures.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum StockSkin {
     #[default]
     None,
-    Kontakt,
+    /// Classic hardware-style stock control skin (legacy KSP/Kontakt control chrome).
+    #[serde(alias = "Kontakt")]
+    Classic,
+    /// Crisp vector minimal skin for SFZ, DecentSampler, Ample, Toontrack, and native `.kontra` UIs.
     Minimal,
 }
 
+impl StockSkin {
+    /// Compatibility alias for [`StockSkin::Classic`].
+    #[allow(non_upper_case_globals)]
+    pub const Kontakt: Self = Self::Classic;
+}
+
 /// How a multi-line label pitches consecutive lines relative to its font size.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum LinePitch {
     Ratio(f64),
     FontLineHeight,
@@ -204,7 +216,7 @@ impl Default for LinePitch {
 }
 
 /// Default vertical anchor for single-line text when [`Widget::text_y`] is unset.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum VerticalAlign {
     #[default]
     Top,
@@ -212,7 +224,7 @@ pub enum VerticalAlign {
 }
 
 /// How single-line text fits when wider than its widget's room.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum TextFit {
     #[default]
     StepDown,
@@ -223,7 +235,7 @@ pub enum TextFit {
 }
 
 /// Interface-level typography layout, inset, and fitting policy.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TextPolicy {
     pub line_pitch: LinePitch,
     pub vertical_align: VerticalAlign,
@@ -263,7 +275,7 @@ impl Default for TextPolicy {
 }
 
 /// How [`Display::format_value`] renders numeric readouts.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ValueFormat {
     #[default]
     FixedPrecision,
@@ -271,7 +283,7 @@ pub enum ValueFormat {
 }
 
 /// How a widget selects a frame from a strip [`ImageUse`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum StripMode {
     #[default]
     Value,
@@ -281,7 +293,7 @@ pub enum StripMode {
 }
 
 /// How [`Kind::Table`] separates adjacent columns.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum TableGap {
     Adaptive,
     CellEdges {
@@ -291,7 +303,7 @@ pub enum TableGap {
 }
 
 /// Visual rendering policy for [`Kind::Table`] widgets.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TableStyle {
     pub frame_rim: bool,
     pub inner_edge: TableGap,
@@ -325,7 +337,7 @@ impl Default for TableStyle {
 }
 
 /// Curve mapping a widget's value range onto a physical IR parameter range.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum ParamMap {
     #[default]
     Direct,
@@ -378,9 +390,11 @@ impl ParamMap {
 }
 
 /// Direct, script-free binding from a UI widget to a format-neutral engine parameter.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ParamBinding {
+    #[serde(with = "ir_serde::scope")]
     pub scope: ir::Scope,
+    #[serde(with = "ir_serde::param_addr")]
     pub addr: ir::ParamAddr,
     pub map: ParamMap,
 }
@@ -460,7 +474,7 @@ impl ParamBinding {
 }
 
 /// One screen of the interface.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Page {
     pub name: String,
     pub size: Size,
@@ -485,7 +499,7 @@ impl Background {
 }
 
 /// What is drawn behind every widget on a page.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Background {
     pub color: Option<Rgba>,
     pub image: Option<AssetRef>,
@@ -589,9 +603,11 @@ define_widget! {
             active_index: Option<i32>,
             value: Option<Value>,
             waveform: Option<Waveform>,
-            uvi_wave_view_request: Option<UviWaveViewRequest>,
+            #[serde(default, alias = "uvi_wave_view_request")]
+            wave_view_request: Option<WaveViewRequest>,
             meter: Option<MeterAddress>,
-            uvi_meter_request: Option<UviMeterRequest>,
+            #[serde(default, alias = "uvi_meter_request")]
+            meter_request: Option<MeterRequest>,
             meter_range: Option<[i32; 2]>,
         }
     }
@@ -630,7 +646,7 @@ impl Widget {
 }
 
 /// How a widget's position is given.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Placement {
     #[default]
     Pixels,
@@ -641,7 +657,7 @@ pub enum Placement {
 }
 
 /// How the host sees a control.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Automation {
     pub name: Option<String>,
     pub short_name: Option<String>,
@@ -661,7 +677,7 @@ impl Default for Automation {
 }
 
 /// Source-owned widget state; arrays and strings retain their authored types.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Value {
     Integer(i32),
     Real(f64),
@@ -671,7 +687,7 @@ pub enum Value {
     DropPath { kind: DropKind, path: String },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DropKind {
     Audio,
     Midi,
@@ -679,7 +695,7 @@ pub enum DropKind {
 }
 
 /// A physical meter tap, using the source's group, effect slot and bus identities.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct MeterAddress {
     pub group: i32,
     pub slot: i32,
@@ -687,27 +703,33 @@ pub struct MeterAddress {
     pub bus: Option<i32>,
 }
 
-/// Authored element identity, independent of DSP packing or UI order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum UviMeterScope {
+/// Authored element identity for a meter tap, independent of DSP packing or UI order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MeterScope {
     Program,
     Layer { ordinal: u32 },
     Keygroup,
     Oscillator,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct UviMeterRequest {
+/// Compatibility alias for [`MeterScope`].
+pub type UviMeterScope = MeterScope;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct MeterRequest {
     pub element_id: u32,
     pub element_node: u32,
-    pub scope: UviMeterScope,
+    pub scope: MeterScope,
     pub bus_id: u32,
     pub use_output: bool,
     pub display_as_mono: bool,
 }
 
+/// Compatibility alias for [`MeterRequest`].
+pub type UviMeterRequest = MeterRequest;
+
 /// Attached source zone and waveform properties.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Waveform {
     pub zone: i32,
     pub flags: u32,
@@ -730,16 +752,19 @@ pub const WAVE_BINS: usize = 64;
 pub const FRAME_POINTS: usize = 256;
 
 /// Exact authored WaveView display request.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct UviWaveViewRequest {
-    pub sample: UviWaveViewSample,
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaveViewRequest {
+    pub sample: WaveViewSample,
     pub script_directory: Option<String>,
-    pub binding: UviWaveViewBinding,
-    pub colors: UviWaveViewColors,
+    pub binding: WaveViewBinding,
+    pub colors: WaveViewColors,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub enum UviWaveViewSample {
+/// Compatibility alias for [`WaveViewRequest`].
+pub type UviWaveViewRequest = WaveViewRequest;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WaveViewSample {
     #[default]
     Unspecified,
     Cleared,
@@ -749,8 +774,11 @@ pub enum UviWaveViewSample {
     },
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub enum UviWaveViewBinding {
+/// Compatibility alias for [`WaveViewSample`].
+pub type UviWaveViewSample = WaveViewSample;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WaveViewBinding {
     #[default]
     Unspecified,
     Oscillator {
@@ -762,23 +790,29 @@ pub enum UviWaveViewBinding {
     },
 }
 
+/// Compatibility alias for [`WaveViewBinding`].
+pub type UviWaveViewBinding = WaveViewBinding;
+
 opt_rgba_struct! {
     /// Authored WaveView color requests.
-    pub struct UviWaveViewColors {
+    pub struct WaveViewColors {
         playback_cursor, high_wave, low_wave, axis,
         channel_separator, sample_name, sample_name_background,
     }
 }
 
+/// Compatibility alias for [`WaveViewColors`].
+pub type UviWaveViewColors = WaveViewColors;
+
 /// The drag gesture of a continuous control.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Drag {
     pub axis: Orientation,
     pub sweep: Sweep,
 }
 
 /// How far a drag travels to sweep a control's whole range, in view points at 100%.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Sweep {
     Points(f64),
     Lengths(f64),
@@ -793,20 +827,20 @@ opt_rgba_struct! {
 }
 
 /// Table separator policy.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TableInnerEdge {
     pub visible: bool,
     pub color: Option<Rgba>,
 }
 
 /// Supported authored table background/bar drawing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TableFill {
     Solid,
 }
 
 /// Parts of a control hidden individually.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Parts {
     pub background: bool,
     pub value: bool,
@@ -815,7 +849,7 @@ pub struct Parts {
 }
 
 /// What a widget is, with the data only that kind has.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Kind {
     Panel,
     Knob {
@@ -878,7 +912,7 @@ pub enum Kind {
 }
 
 /// A [`Kind::Shape`]'s outline.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Shape {
     Rect {
         radius: f64,
@@ -898,7 +932,7 @@ impl Kind {
 }
 
 /// A numeric value range, in the control's own units.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Range {
     pub min: f64,
     pub max: f64,
@@ -907,7 +941,7 @@ pub struct Range {
 }
 
 /// How a numeric value reads as text.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Display {
     pub ratio: f64,
     pub unit: String,
@@ -941,9 +975,6 @@ impl Display {
 }
 
 fn format_compact(unit: &str, value: f64, integer: bool) -> String {
-    const NOTE_NAMES: [&str; 12] = [
-        "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
-    ];
     let number = |v: f64, int: bool| {
         if int {
             format!("{v:.0}")
@@ -973,7 +1004,7 @@ fn format_compact(unit: &str, value: f64, integer: bool) -> String {
         "Megabyte" => (value, "MB"),
         "MidiKey" => {
             let key = value.round() as i32;
-            let name = NOTE_NAMES
+            let name = moose_dsp::note::NAMES
                 .get(key.rem_euclid(12) as usize)
                 .copied()
                 .unwrap_or_default();
@@ -990,7 +1021,7 @@ pub use geometry::*;
 
 /// How a library's interface is drawn: its two looks. Both lay out the
 /// same controls in the same places on the same pages.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Presentation {
     /// The library's own pictures, as its sampler draws them.
     #[default]
@@ -1270,6 +1301,9 @@ impl Interface {
             let at = WidgetRef(n);
             ensure!(w.rect.valid(), Error::WidgetGeometry(at));
             ensure!(w.page.0 < self.pages.len(), Error::MissingPage(at));
+            if let Binding::SwitchPage(target) = w.binding {
+                ensure!(target.0 < self.pages.len(), Error::MissingPage(at));
+            }
             ensure!(
                 w.style.is_none_or(|s| s.0 < self.styles.len()),
                 Error::MissingStyle(at)
@@ -1944,7 +1978,130 @@ mod tests {
             assert!(!expected.contains(&WidgetRef(2)));
         }
     }
-}
 
-mod publication;
-pub use publication::InterfacePatch;
+    #[test]
+    fn native_interface_with_macro_switch_page_and_param_roundtrips_json() {
+        let mut iface = Interface {
+            source: Source::Generated,
+            performance: true,
+            stock_skin: StockSkin::Minimal,
+            text_policy: TextPolicy::FALCON_LUA,
+            pages: vec![
+                Page {
+                    name: "Main".into(),
+                    size: Size {
+                        width: 640.0,
+                        height: 360.0,
+                    },
+                    ..Default::default()
+                },
+                Page {
+                    name: "FX".into(),
+                    size: Size {
+                        width: 640.0,
+                        height: 360.0,
+                    },
+                    ..Default::default()
+                },
+            ],
+            assets: vec![Asset {
+                path: "bg.png".into(),
+                kind: AssetKind::Image(ImageMeta::default()),
+            }],
+            ..Default::default()
+        };
+        iface.set_image_fit(AssetRef(0), ImageFit::Contain);
+
+        let mut macro_knob = Widget::new(
+            "macro_0",
+            PageRef(0),
+            Rect::new(24, 48, 64, 64),
+            Kind::Knob {
+                range: Range {
+                    min: 0.0,
+                    max: 1.0,
+                    default: 0.5,
+                    step: Some(0.01),
+                },
+                display: Display::default(),
+            },
+        );
+        macro_knob.binding = Binding::Macro(0);
+        iface.widgets.push(macro_knob);
+
+        let mut page_btn = Widget::new(
+            "fx_tab",
+            PageRef(0),
+            Rect::new(100, 8, 80, 24),
+            Kind::Button { momentary: false },
+        );
+        page_btn.binding = Binding::SwitchPage(PageRef(1));
+        iface.widgets.push(page_btn);
+
+        let mut param_slider = Widget::new(
+            "cutoff",
+            PageRef(1),
+            Rect::new(24, 48, 120, 24),
+            Kind::Slider {
+                range: Range {
+                    min: 20.0,
+                    max: 20_000.0,
+                    default: 1000.0,
+                    step: None,
+                },
+                orientation: Orientation::Horizontal,
+            },
+        );
+        param_slider.binding = Binding::Param(ParamBinding::with_map(
+            ir::Scope::Group(0),
+            ir::ParamAddr::FilterCutoff { insert: 0 },
+            ParamMap::Exponential {
+                min: 20.0,
+                max: 20_000.0,
+            },
+        ));
+        param_slider.wave_view_request = Some(WaveViewRequest {
+            sample: WaveViewSample::Manual("piano.wav".into()),
+            ..Default::default()
+        });
+        param_slider.meter_request = Some(MeterRequest {
+            element_id: 1,
+            element_node: 2,
+            scope: MeterScope::Program,
+            bus_id: 0,
+            use_output: true,
+            display_as_mono: false,
+        });
+        iface.widgets.push(param_slider);
+
+        assert_eq!(iface.validate(), Ok(()));
+        let json = serde_json::to_string(&iface).unwrap();
+        let decoded: Interface = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, iface);
+        assert_eq!(StockSkin::Kontakt, StockSkin::Classic);
+    }
+
+    #[test]
+    fn validate_rejects_switch_page_out_of_bounds() {
+        let mut iface = Interface {
+            pages: vec![Page {
+                name: "Only".into(),
+                size: Size {
+                    width: 400.0,
+                    height: 200.0,
+                },
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut btn = Widget::new(
+            "bad_tab",
+            PageRef(0),
+            Rect::new(0, 0, 50, 20),
+            Kind::Button { momentary: false },
+        );
+        btn.binding = Binding::SwitchPage(PageRef(2));
+        iface.widgets.push(btn);
+        assert_eq!(iface.validate(), Err(Error::MissingPage(WidgetRef(0))));
+    }
+}

@@ -1,6 +1,5 @@
 //! The waveshaper: base-rate filters (an optional one-pole low-pass and
-use kontra_dsp_core::simd::drive::Halfband2x;
-use kontra_dsp_core::{Biquad, Biquad32, Section, Sections, Stage};
+use kontra_dsp_core::{Biquad, Biquad32, Halfband, Section, Sections, Stage};
 use std::borrow::Cow;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Curve {
@@ -349,7 +348,7 @@ impl Outer {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Core {
     curve: Prepared,
-    halfband: Halfband2x,
+    halfband: Halfband,
     inner: [Biquad32; INNER],
     counts: [u8; 2],
 }
@@ -368,7 +367,7 @@ impl Core {
         let post = fill(rest, staged(Stage::Post));
         Self {
             curve: Prepared::new(curve),
-            halfband: Halfband2x::new(rate),
+            halfband: Halfband::new(rate),
             inner,
             counts: [pre, post],
         }
@@ -398,7 +397,7 @@ impl Core {
         match tag {
             1 => {
                 let [c0, c1, c2, c3] = cores;
-                Halfband2x::process_identity_batch_4(
+                Halfband::process_identity_batch_4(
                     [
                         &mut c0.halfband,
                         &mut c1.halfband,
@@ -414,7 +413,7 @@ impl Core {
                     _ => 0.0,
                 });
                 let [c0, c1, c2, c3] = cores;
-                Halfband2x::process_clip_batch_4(
+                Halfband::process_clip_batch_4(
                     [
                         &mut c0.halfband,
                         &mut c1.halfband,
@@ -431,7 +430,7 @@ impl Core {
                     _ => 0.0,
                 });
                 let [c0, c1, c2, c3] = cores;
-                Halfband2x::process_tanh_batch_4(
+                Halfband::process_tanh_batch_4(
                     [
                         &mut c0.halfband,
                         &mut c1.halfband,
@@ -461,7 +460,7 @@ impl Core {
         match tag {
             1 => {
                 let [c0, c1, c2, c3, c4, c5, c6, c7] = cores;
-                Halfband2x::process_identity_batch_8(
+                Halfband::process_identity_batch_8(
                     [
                         &mut c0.halfband,
                         &mut c1.halfband,
@@ -481,7 +480,7 @@ impl Core {
                     _ => 0.0,
                 });
                 let [c0, c1, c2, c3, c4, c5, c6, c7] = cores;
-                Halfband2x::process_clip_batch_8(
+                Halfband::process_clip_batch_8(
                     [
                         &mut c0.halfband,
                         &mut c1.halfband,
@@ -502,7 +501,7 @@ impl Core {
                     _ => 0.0,
                 });
                 let [c0, c1, c2, c3, c4, c5, c6, c7] = cores;
-                Halfband2x::process_tanh_batch_8(
+                Halfband::process_tanh_batch_8(
                     [
                         &mut c0.halfband,
                         &mut c1.halfband,

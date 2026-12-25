@@ -2139,12 +2139,12 @@ fn negative_y_wallpaper_reuses_cached_crop_and_zero_new_images_after_frame_one()
         for cmd in &scene.commands {
             match cmd {
                 morf::PaintCmd::Image { image, .. } => ids.push(image.texels().id()),
-                morf::PaintCmd::Draw(morf::prelude::Draw::Image { image, .. }) => {
+                morf::PaintCmd::Draw(morf::raw::Draw::Image { image, .. }) => {
                     ids.push(image.texels().id())
                 }
                 morf::PaintCmd::Draws { draws, .. } => {
                     for d in draws.iter() {
-                        if let morf::prelude::Draw::Image { image, .. } = d {
+                        if let morf::raw::Draw::Image { image, .. } = d {
                             ids.push(image.texels().id());
                         }
                     }
@@ -2194,5 +2194,183 @@ fn negative_y_wallpaper_reuses_cached_crop_and_zero_new_images_after_frame_one()
     assert!(
         avg < std::time::Duration::from_millis(5),
         "10 steady negative-y wallpaper frames averaged {avg:?}/frame (must be < 5 ms)"
+    );
+}
+
+/// Regression proof: `StockSkin::Minimal` (used by SFZ, DecentSampler, Ample,
+/// Toontrack, and native `.kontra` instruments) must emit visible vector control
+/// bodies in default `Presentation::Original` for Knob, Slider, Button, Switch,
+/// ValueEdit, Label, and Menu — without distorting Knob bounds to Kontakt's 87×40
+/// or fetching Kontakt `@stock/*` bitmaps.
+#[test]
+fn stock_skin_minimal_emits_visible_bodies_for_all_core_controls() {
+    let mut tree = Interface {
+        source: model::Source::Generated,
+        performance: true,
+        stock_skin: model::StockSkin::Minimal,
+        pages: vec![Page {
+            name: "Minimal".into(),
+            size: Size {
+                width: 600.0,
+                height: 240.0,
+            },
+            ..Default::default()
+        }],
+        ..Interface::default()
+    };
+
+    let mut knob = Widget::new(
+        "cutoff",
+        PageRef(0),
+        Rect::new(16, 16, 64, 80),
+        Kind::Knob {
+            range: model::Range {
+                min: 0.0,
+                max: 1.0,
+                default: 0.5,
+                step: None,
+            },
+            display: model::Display::default(),
+        },
+    );
+    knob.text = "Cutoff".into();
+    knob.value = Some(model::Value::Real(0.65));
+
+    let mut slider = Widget::new(
+        "level",
+        PageRef(0),
+        Rect::new(96, 16, 120, 24),
+        Kind::Slider {
+            range: model::Range {
+                min: 0.0,
+                max: 1.0,
+                default: 0.5,
+                step: None,
+            },
+            orientation: model::Orientation::Horizontal,
+        },
+    );
+    slider.value = Some(model::Value::Real(0.5));
+
+    let mut button = Widget::new(
+        "bypass",
+        PageRef(0),
+        Rect::new(96, 52, 80, 28),
+        Kind::Button { momentary: false },
+    );
+    button.text = "Bypass".into();
+    button.value = Some(model::Value::Integer(1));
+
+    let mut switch = Widget::new("mono", PageRef(0), Rect::new(186, 52, 80, 28), Kind::Switch);
+    switch.text = "Mono".into();
+    switch.value = Some(model::Value::Integer(0));
+
+    let mut value_edit = Widget::new(
+        "tune",
+        PageRef(0),
+        Rect::new(280, 16, 110, 26),
+        Kind::ValueEdit {
+            range: model::Range {
+                min: -12.0,
+                max: 12.0,
+                default: 0.0,
+                step: Some(1.0),
+            },
+            display: model::Display::default(),
+            arrows: true,
+        },
+    );
+    value_edit.text = "Tune".into();
+    value_edit.value = Some(model::Value::Real(3.0));
+
+    let mut label = Widget::new(
+        "status",
+        PageRef(0),
+        Rect::new(280, 52, 110, 26),
+        Kind::Label,
+    );
+    label.text = "Ready".into();
+    label.colors.background = Some(model::Rgba::rgb(0x1F_232B));
+
+    let mut menu = Widget::new(
+        "mode",
+        PageRef(0),
+        Rect::new(404, 16, 120, 26),
+        Kind::Menu {
+            items: vec![model::MenuItem {
+                text: "Poly".into(),
+                value: 0,
+                visible: true,
+            }],
+        },
+    );
+    menu.value = Some(model::Value::Integer(0));
+
+    tree.widgets = vec![knob, slider, button, switch, value_edit, label, menu];
+    assert_eq!(tree.validate(), Ok(()));
+
+    // 1. Unit assertions on stock look resolution & sizing
+    let knob_look = crate::stock::Look::of(&tree, &tree.widgets[0], 0.65, false, false)
+        .expect("Minimal Knob must resolve to a stock Look");
+    assert!(knob_look.is_minimal());
+    assert_eq!(
+        knob_look.size(64.0, 80.0, 1.0),
+        (64.0, 80.0),
+        "Minimal Knob must preserve its authored rect instead of Kontakt 87x40"
+    );
+    assert!(
+        crate::stock::shows(&tree, &tree.widgets[1], false),
+        "Minimal Slider must be drawn by stock::face"
+    );
+    assert!(
+        crate::stock::Look::of(&tree, &tree.widgets[2], 1.0, false, false)
+            .is_some_and(|l| l.is_minimal()),
+        "Minimal Button must resolve to a minimal stock Look"
+    );
+    assert!(
+        crate::stock::Look::of(&tree, &tree.widgets[3], 0.0, false, false)
+            .is_some_and(|l| l.is_minimal()),
+        "Minimal Switch must resolve to a minimal stock Look"
+    );
+    assert!(
+        crate::stock::Look::of(&tree, &tree.widgets[4], 0.625, false, false)
+            .is_some_and(|l| l.is_minimal()),
+        "Minimal ValueEdit must resolve to a minimal stock Look"
+    );
+    assert!(
+        crate::stock::label_face(&tree, &tree.widgets[5], (110.0, 26.0, 1.0)).is_some(),
+        "Minimal Label with plate color must emit a visible label body"
+    );
+    assert!(
+        crate::stock::Look::of(&tree, &tree.widgets[6], 0.0, false, false)
+            .is_some_and(|l| l.is_minimal()),
+        "Minimal Menu must resolve to a minimal stock Look"
+    );
+
+    // 2. Render proof: compare rendered scene command count against StockSkin::None.
+    let render_commands = |skin: model::StockSkin| -> usize {
+        let mut t = tree.clone();
+        t.stock_skin = skin;
+        let mut ui = crate::ui();
+        let mut store = Pictures::new(Box::new(|_| None));
+        let (el, built) = crate::page(&mut ui, 0, &t, PageRef(0), &mut store, (1.0, &[]));
+        assert_eq!(built, t.widgets.len());
+        let frame = ui
+            .frame(
+                el,
+                Some(ViewSize::new(600.0, 240.0)),
+                Input::default(),
+                1. / 60.,
+            )
+            .expect("frame renders");
+        frame.scene.commands.len()
+    };
+
+    let minimal_cmds = render_commands(model::StockSkin::Minimal);
+    let none_cmds = render_commands(model::StockSkin::None);
+    assert!(
+        minimal_cmds >= none_cmds + 10,
+        "StockSkin::Minimal must emit visible vector control bodies across all 7 controls \
+         (minimal_cmds={minimal_cmds}, none_cmds={none_cmds})"
     );
 }

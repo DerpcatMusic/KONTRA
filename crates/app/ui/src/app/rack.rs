@@ -4,19 +4,20 @@
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use kontra_design::{a11y_button, a11y_role, activated};
+use kontra_design::{a11y_button, a11y_role, activated, tally};
 use morf::prelude::*;
 
 use super::browser::Carried;
 use super::{Action, App, Part, PartTab, Presentation, db, part};
 use crate::kit::{
-    self, Icon, Response, Role as SurfaceRole, Tone, button, color_box, dim, hhair, hstrip, htight,
-    icon_button, ink_cap, knob, latch, nudge, on_plane, rule, tab, tone_box, txt, vgroup, vtight,
+    self, Icon, Response, Role as SurfaceRole, Tone, button, dim, hhair, hstrip, htight,
+    icon_button, ink_cap, knob, latch, nudge, on_plane, rule, tab, txt, vgroup, vtight,
 };
 use crate::theme::{CONTROL, HAIR, MARK, SMALL, SPACE, TEXT, TIGHT, ink, part_color};
+use morf_kit::plate;
 
 const ROW: f32 = CONTROL + 2. * TIGHT;
-const FOOT: f32 = CONTROL + 2. * SPACE;
+const TABS: f32 = CONTROL + TIGHT;
 const BANNER: f32 = crate::artwork::BANNER.0 as f32;
 
 fn dropped_on_rack(ui: &mut Ui, out: &mut Vec<Action>) {
@@ -72,7 +73,7 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         if app.single {
             (h - f64::from(ROW) - f64::from(HAIR)).max(0.)
         } else {
-            (h - 2. * f64::from(ROW) - f64::from(TIGHT + SPACE + FOOT) - 2.).max(0.)
+            (h - f64::from(ROW + TABS) - f64::from(TIGHT + SPACE + ROW) - 2.).max(0.)
         }
     });
     let mut strips = Vec::new();
@@ -91,19 +92,19 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         let head = header(ui, app, n, out).h(ROW).shrink(1).min_w(0);
         let shows_tabs = open && !app.single;
         let head = if shows_tabs {
-            col![head, tabs(ui, app, n, out).h(ROW).shrink(1).min_w(0)]
+            col![head, tabs(ui, app, n, out).h(TABS).shrink(1).min_w(0)]
         } else {
             head
         };
-        let edge = color_box(MARK, Len::Pct(100.), part_color(n)).shrink(0);
-        let rows = if shows_tabs { 2 } else { 1 };
+        let edge = plate(part_color(n), []).w(MARK).h(Len::Pct(100.)).shrink(0);
+        let tall = if shows_tabs { ROW + TABS } else { ROW };
         strips.push(
             band(
                 htight([edge, head.grow(1).min_w(0)]).align(Align::Stretch),
                 cover,
-                rows,
+                tall,
             )
-            .when(over, |e| e.inset_shadow(0., 0., 0., HAIR, ink()))
+            .when(over, |e| morf_kit::rim(e, HAIR, ink()))
             .id(id),
         );
         if open && let Some(p) = app.parts.get_mut(n) {
@@ -121,8 +122,11 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     }
     dropped_on_rack(ui, out);
     if app.loading == Some(super::Loading::New) {
-        let stripe = tone_box(MARK, Len::Pct(100.), Tone::Raised).shrink(0);
-        strips.push(band(hstrip([stripe, chip(app.load_progress)]), None, 1));
+        let stripe = plate(kontra_design::kit().tone(Tone::Raised), [])
+            .w(MARK)
+            .h(Len::Pct(100.))
+            .shrink(0);
+        strips.push(band(hstrip([stripe, chip(app.load_progress)]), None, ROW));
         strips.push(rule());
     }
     if !app.single {
@@ -132,7 +136,9 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
 }
 
 fn chip(progress: kontra_protocol::LoadSnapshot) -> El {
-    let done = tone_box(Len::Pct(f32::from(progress.percent)), MARK * 2., Tone::Ink);
+    let done = plate(kontra_design::kit().tone(Tone::Ink), [])
+        .w(Len::Pct(f32::from(progress.percent)))
+        .h(MARK * 2.);
     let bar = on_plane(
         SurfaceRole::Inset,
         row![done].w(Len::Pct(100.)).h(MARK * 2.),
@@ -158,7 +164,7 @@ fn art(app: &mut App, n: usize) -> Option<Arc<kontra_ui_pictures::Image>> {
     super::browser::cover(app.banners.as_mut()?, lib, art)
 }
 
-fn band(content: El, art: Option<Arc<kontra_ui_pictures::Image>>, rows: u8) -> El {
+fn band(content: El, art: Option<Arc<kontra_ui_pictures::Image>>, tall: f32) -> El {
     let mut layers = Vec::new();
     if let Some(img) = art {
         layers.push(
@@ -169,19 +175,17 @@ fn band(content: El, art: Option<Arc<kontra_ui_pictures::Image>>, rows: u8) -> E
                 .h(ROW * 2.),
         );
         layers.push(
-            kontra_design::banner_wash()
+            block(Len::Fill, Len::Fill)
+                .fill_gradient(kontra_design::banner_wash_gradient())
                 .w(BANNER * 0.75)
                 .h(ROW * 2.)
                 .pass_through(),
         );
     }
     layers.push(content.w(Len::Pct(100.)).h(Len::Pct(100.)));
-    on_plane(
-        SurfaceRole::Group,
-        stack(layers).w(Len::Pct(100.)).h(ROW * f32::from(rows)),
-    )
-    .clip()
-    .shrink(0)
+    on_plane(SurfaceRole::Group, stack(layers).w(Len::Pct(100.)).h(tall))
+        .clip()
+        .shrink(0)
 }
 
 /// The pan a part sits at, for its readout: C, or a side and how far.
@@ -482,13 +486,13 @@ fn header(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
         p.tune = (value * 100.).round() / 100.;
         out.push(Action::Tune(n, p.tune));
     }
-    let vol_readout = ink_cap(format!("{:.1}", p.volume)).reserve("-00.0");
+    let vol_readout = tally(format!("{:.1}", p.volume), "-00.0", Tone::Ink);
     let solo_mute = solo_mute(ui, p, n, &id("sm"), out);
     let playing = p.level.first().is_some_and(|l| l.iter().any(|&l| l > 0.));
     let dot = if playing {
-        color_box(MARK * 2., MARK * 2., part_color(n))
+        plate(part_color(n), []).size(MARK * 2., MARK * 2.)
     } else {
-        tone_box(MARK * 2., MARK * 2., Tone::Raised)
+        plate(kontra_design::kit().tone(Tone::Raised), []).size(MARK * 2., MARK * 2.)
     }
     .pill()
     .shrink(0)
@@ -571,34 +575,34 @@ fn header(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
         items.push(learn_btn.el);
     }
     let vol_pair = htight([vol.el, vol_readout]).shrink(0);
+    // Same cell for every channel and output name: columns hold from part to part.
+    let cell = |el: El, room: f32| row![el].justify(Justify::Center).min_w(room).shrink(0);
+    let (channel, output) = (cell(ch.el, TEXT * 5.5), cell(output, TEXT * 6.));
     if let Some(tempo_el) = tempo_el {
         items.extend([tempo_el, output, vol_pair]);
     } else {
         let secondary_wide =
-            htight([ch.el.clone(), output.clone(), pan.el.clone(), tune.el]).shrink(0);
-        let secondary_med = htight([ch.el.clone(), output.clone(), pan.el]).shrink(0);
-        let secondary_compact = htight([ch.el, output]).shrink(0);
+            htight([channel.clone(), output.clone(), pan.el.clone(), tune.el]).shrink(0);
+        let secondary_med = htight([channel.clone(), output.clone(), pan.el]).shrink(0);
+        let secondary_compact = htight([channel, output]).shrink(0);
         let secondary = fits![secondary_wide, secondary_med, secondary_compact, spacer()]
             .shrink(1)
             .min_w(0);
         items.extend([secondary, vol_pair, solo_mute, dot, more.el, close.el]);
     }
-    if !app.single && kit::toggle(ui, menu, &id("more"), more.changed) {
+    if !app.single && kit::toggle(menu, &id("more"), more.changed) {
         let mut more_items: Vec<&str> = edits.to_vec();
         if !p.cc_bindings.is_empty() {
             more_items.push("Clear MIDI CCs");
         }
         more_items.extend(["Duplicate", "Remove"]);
-        let m = kit::menu(ui, &id("more"), &more_items, 1, None);
+        let m = kit::named_menu(ui, menu, &id("more"), &more_items, None);
         match m.changed.and_then(|i| more_items.get(i)).copied() {
             Some("Clear MIDI CCs") => out.push(Action::CcClearAll(n)),
             Some("Duplicate") => out.push(Action::Duplicate(n)),
             Some("Remove") => out.push(Action::Remove(n)),
             Some(pick) => edit = Some((pick, named.as_deref().unwrap_or(&p.name).to_owned())),
             None => {}
-        }
-        if m.changed.is_some() {
-            *menu = None;
         }
         items.push(m.el);
     }
@@ -614,34 +618,43 @@ fn header(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
 }
 
 fn tabs(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
-    let menu = &mut app.view.menu;
+    let view = &mut app.view;
     let Some(p) = app.parts.get_mut(n) else {
         return spacer();
     };
-    let mut items = vec![block(CONTROL, 0).shrink(0)];
-    for (which, label, there) in [
-        (PartTab::Interface, "Interface", p.face.is_some()),
-        (
-            PartTab::Articulations,
-            "Articulations",
-            !p.articulations.is_empty(),
-        ),
-        (PartTab::Mapping, "Mapping", true),
-        (PartTab::Sound, "Sound", true),
-        (PartTab::Info, "Info", true),
-        (PartTab::Scripts, "Scripts", true),
-        (PartTab::Editor, "Editor", true),
+    let active_tab = part::resolved_tab(p);
+    // Lines the first tab's label up with the part's name.
+    let mut items = vec![block(CONTROL - SPACE, 0).shrink(0)];
+    for (which, label) in [
+        (PartTab::Interface, "Interface"),
+        (PartTab::Articulations, "Articulations"),
+        (PartTab::Mapping, "Mapping"),
+        (PartTab::Sound, "Sound"),
+        (PartTab::Info, "Info"),
+        (PartTab::Scripts, "Scripts"),
+        (PartTab::Editor, "Editor"),
     ] {
-        if there {
-            let t = tab(ui, format!("part-{n}-tab-{label}"), label, p.tab == which);
+        if part::tab_visible(p, which) {
+            let t = tab(
+                ui,
+                format!("part-{n}-tab-{label}"),
+                label,
+                active_tab == which,
+            );
             if t.changed {
                 p.tab = which;
             }
             items.push(t.el);
         }
     }
-    if p.face.is_some() && p.tab == PartTab::Interface {
-        let now = p.look.unwrap_or(app.view.face_look);
+    let mixer_tab = tab(ui, format!("part-{n}-tab-Mixer"), "Mixer", view.mixer_open);
+    if mixer_tab.changed {
+        view.mixer_open = !view.mixer_open;
+    }
+    items.push(mixer_tab.el);
+    let menu = &mut view.menu;
+    if p.face.is_some() && active_tab == PartTab::Interface {
+        let now = p.look.unwrap_or(view.face_look);
         let at = Presentation::ALL.iter().position(|l| *l == now);
         let label = at
             .and_then(|a| Presentation::LABELS.get(a))
@@ -686,14 +699,13 @@ fn tabs(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
             false,
         );
         items.push(r.el);
-        if kit::toggle(ui, menu, &id, r.changed) {
+        if kit::toggle_popup(ui, menu, &id, r.changed) {
             let lines: Vec<El> = p
                 .needs
                 .iter()
                 .map(|l| ink_cap(l.clone()).wrap_text().w(TEXT * 22.))
                 .collect();
             items.push(kit::popup(
-                ui,
                 &id,
                 vtight(lines)
                     .pad(TIGHT)
@@ -767,17 +779,14 @@ fn foot(ui: &mut Ui, app: &mut App) -> El {
         text,
     ])
     .justify(Justify::Center)
-    .h(FOOT)
+    .h(ROW)
     .w(Len::Pct(100.));
     let el = if dragging {
         on_plane(SurfaceRole::Group, body)
     } else {
         body
     };
-    el.focusable()
-        .a11y(a11y_button(label))
-        .cursor(Cursor::Pointer)
-        .id(id)
+    el.control(a11y_button(label)).id(id)
 }
 
 #[cfg(test)]

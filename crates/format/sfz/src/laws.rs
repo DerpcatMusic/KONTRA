@@ -99,6 +99,12 @@ pub fn trigger(name: &str) -> Option<ir::Trigger> {
     })
 }
 
+/// `rt_decay` (sfzformat.com): release-trigger attenuation in dB per second
+/// the key was held (`0..=200`).
+pub fn rt_decay(db_per_sec: f64) -> f32 {
+    db_per_sec.clamp(0.0, 200.0) as f32
+}
+
 /// Whether `loop_mode` loops. `one_shot` and `no_loop` play once;
 /// `loop_continuous` and `loop_sustain` loop. `None` is unknown.
 pub fn loops(mode: &str) -> Option<bool> {

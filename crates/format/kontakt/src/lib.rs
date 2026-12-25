@@ -27,10 +27,12 @@ mod legacy_xml;
 mod links;
 mod modulation;
 mod multi;
+mod ncw_codec;
 pub use multi::{
     Multi, OutputStrip, Slot, is_multi, load as multi_load, scripts as multi_scripts,
     slots as multi,
 };
+pub use ncw_codec::register_codecs;
 #[cfg(test)]
 mod fit;
 mod held;
@@ -194,6 +196,7 @@ pub fn load_chunks(
 
 /// As [`load`], resolving a snapshot's base against `known` when needed.
 pub fn load_known(path: &Path, known: &[std::path::PathBuf]) -> Result<ir::Instrument, Error> {
+    register_codecs();
     if path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("nksn"))

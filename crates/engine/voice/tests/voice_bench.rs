@@ -5,20 +5,17 @@
 
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
+mod common;
+
 use std::hint::black_box;
 use std::sync::Arc;
 use std::time::Instant;
 
-use kontra_stream::{BlobKey, Encoding, MemSource, SampleFmt, Store, StoreConfig, StreamClient};
+use common::{RATE, STEREO_FMT as STEREO_F32};
+use kontra_stream::{BlobKey, MemSource, Store, StoreConfig, StreamClient};
 use kontra_voice::{
     Ahdsr, Granular, GranularSpec, LEVELS, Loop, ModOsc, OscWave, Oscillator, Quality, Read,
     Region, SIZE, Scratch, Table, Voice, VoiceStart, Warp,
-};
-
-const RATE: u32 = 48_000;
-const STEREO_F32: SampleFmt = SampleFmt {
-    encoding: Encoding::F32,
-    channels: 2,
 };
 
 fn stereo_sine_region(store: &mut Store, name: &str, frames: u64, looped: bool) -> Region {

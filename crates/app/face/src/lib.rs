@@ -1,52 +1,104 @@
 //! A KSP script's performance view as a `kontra_ui_model` tree, built once
 //! per load from declarations and the control store after `on init`.
 
+#[cfg(feature = "compat")]
 use std::collections::{HashMap, HashSet};
 
+#[cfg(feature = "compat")]
 use kontra_engine::{ControlLook, Page};
+#[cfg(feature = "compat")]
 use kontra_ksp::{Cells, Control, ControlKind, FIRST_UI_ID, SYMBOL_BASE, Script};
 
+#[cfg(feature = "compat")]
 use crate::perf_view::{View, ViewControl};
 
+pub mod color;
+pub mod native;
+#[cfg(feature = "compat")]
 pub mod perf_view;
+pub mod registry;
 
+#[cfg(feature = "compat")]
 pub mod ample;
 pub mod decentsampler;
+#[cfg(feature = "compat")]
 mod keybed;
+#[cfg(feature = "compat")]
 pub mod komplete_ui;
+#[cfg(feature = "compat")]
 mod looks;
 pub mod lua;
+#[cfg(feature = "compat")]
 pub mod nks;
+#[cfg(feature = "compat")]
 mod nui;
 mod picture;
 pub mod sfz;
+#[cfg(feature = "compat")]
 pub mod toontrack;
+#[cfg(feature = "compat")]
 mod waves;
+#[cfg(feature = "compat")]
 mod widget;
+
+/// Open/native core instrument faces (`native` Auto-Macro, `sfz`, `decentsampler`).
+pub mod core {
+    pub use crate::{decentsampler, native, sfz};
+}
+
+/// Third-party compatibility instrument faces (`kontakt`/`perf_view`/`komplete_ui`/`nks`, `lua`, `ample`, `toontrack`).
+#[cfg(feature = "compat")]
+pub mod compat {
+    pub use crate::{ample, komplete_ui, lua, nks, perf_view, toontrack};
+}
+
+#[cfg(feature = "compat")]
 pub use komplete_ui::{KompleteUiError, KuiNode, KuiValue, build_komplete_ui, parse_komplete_ui};
+#[cfg(feature = "compat")]
 use kontra_ui_model as ui;
+#[cfg(feature = "compat")]
 pub use looks::{LOOK, Looks};
+#[cfg(feature = "compat")]
 pub use nks::{
     NksControlMeta, NksNavPageView, NksNavSlotView, NksNavSnapshot, NksParamStyle, NksParamType,
 };
 pub use picture::{Library, meta as picture_meta};
+pub use registry::{
+    CompatFaceDescriptor, DecentSamplerFaceProvider, FaceProvider, FaceRendererRegistry,
+    FaceRequest, FaceTier, NativeFaceProvider, SfzFaceProvider,
+};
+#[cfg(feature = "compat")]
 pub use waves::Waves;
+#[cfg(feature = "compat")]
 use widget::{Decl, widget};
 
+#[cfg(feature = "compat")]
 const DEFAULT_WIDTH: u32 = 633;
+#[cfg(feature = "compat")]
 const MAX_KONTAKT_WIDTH: u32 = 1000;
+#[cfg(feature = "compat")]
 const MIN_KONTAKT_HEIGHT: u32 = 50;
+#[cfg(feature = "compat")]
 const MAX_KONTAKT_HEIGHT: u32 = 750;
+#[cfg(feature = "compat")]
 const MAX_KONTAKT_ROWS: i32 = 8;
+#[cfg(feature = "compat")]
 const HEADER: u32 = 68;
+#[cfg(feature = "compat")]
 const HIDE_PART_BG: i32 = 1;
+#[cfg(feature = "compat")]
 const HIDE_PART_TITLE: i32 = 2;
+#[cfg(feature = "compat")]
 const HIDE_PART_VALUE: i32 = 4;
+#[cfg(feature = "compat")]
 const HIDE_PART_MOD_LIGHT: i32 = 8;
+#[cfg(feature = "compat")]
 const HIDE_WHOLE_CONTROL: i32 = 16;
+#[cfg(feature = "compat")]
 const HIDE_PART_CURSOR: i32 = 32;
 
 /// Kontakt's 27 factory fonts: `(rgb, size, weight)`.
+#[cfg(feature = "compat")]
 const FACTORY_FONTS: [(u32, f32, Option<f32>); 27] = [
     (0xfefefe, 10.0, None),       // 0
     (0xfefefe, 12.6, Some(700.)), // 1
@@ -78,6 +130,7 @@ const FACTORY_FONTS: [(u32, f32, Option<f32>); 27] = [
 ];
 
 /// What the tree needs from a compiled script once its program is in the plan.
+#[cfg(feature = "compat")]
 #[derive(Clone, Debug)]
 pub struct Face {
     controls: Vec<(Control, Box<str>, Cells)>,
@@ -90,6 +143,7 @@ pub struct Face {
     pub player: bool,
 }
 
+#[cfg(feature = "compat")]
 impl Face {
     /// Builds a [`Face`] from `script` and its library `data` files.
     #[must_use]
@@ -173,7 +227,9 @@ impl Face {
     }
 }
 
+#[cfg(feature = "compat")]
 type ColorSlot = fn(&mut ui::Colors) -> &mut Option<ui::Rgba>;
+#[cfg(feature = "compat")]
 const COLORS: [(&str, ColorSlot); 13] = [
     ("$CONTROL_PAR_BG_COLOR", |c| &mut c.background),
     ("$CONTROL_PAR_ON_COLOR", |c| &mut c.on),
@@ -190,6 +246,7 @@ const COLORS: [(&str, ColorSlot); 13] = [
     ("$CONTROL_PAR_WAVETABLE_END_COLOR", |c| &mut c.wavetable_end),
 ];
 
+#[cfg(feature = "compat")]
 const CARRIED: &[&str] = &[
     "$CONTROL_PAR_CUSTOM_ID",
     "$CONTROL_PAR_NUM_ITEMS",
@@ -203,6 +260,7 @@ const CARRIED: &[&str] = &[
     "$CONTROL_PAR_NONE",
 ];
 
+#[cfg(feature = "compat")]
 const MAPPED: &[&str] = &[
     "$CONTROL_PAR_VALUE",
     "$CONTROL_PAR_TEXT",
@@ -276,6 +334,7 @@ const MAPPED: &[&str] = &[
     "wf_drag_note",
 ];
 
+#[cfg(feature = "compat")]
 const STATE_FONTS: [&str; 6] = [
     "$CONTROL_PAR_FONT_TYPE",
     "$CONTROL_PAR_FONT_TYPE_ON",
@@ -286,6 +345,7 @@ const STATE_FONTS: [&str; 6] = [
 ];
 
 /// Whether KSP parameter `par` is carried or intentionally ignored (case-insensitive).
+#[cfg(feature = "compat")]
 pub fn mapped(par: &str) -> bool {
     let has = |list: &[&str]| list.iter().any(|p| p.eq_ignore_ascii_case(par));
     has(MAPPED)
@@ -295,6 +355,7 @@ pub fn mapped(par: &str) -> bool {
         || nks::is_nks_param(par)
 }
 
+#[cfg(feature = "compat")]
 struct Props<'a> {
     ints: HashMap<&'a str, i32>,
     texts: HashMap<&'a str, &'a str>,
@@ -302,6 +363,7 @@ struct Props<'a> {
     face: &'a Face,
 }
 
+#[cfg(feature = "compat")]
 impl Props<'_> {
     fn int(&self, name: &str) -> Option<i32> {
         self.ints.get(name).copied()
@@ -320,8 +382,10 @@ impl Props<'_> {
     }
 }
 
+#[cfg(feature = "compat")]
 type StyleKey = (i32, i32, Option<String>);
 
+#[cfg(feature = "compat")]
 struct Builder<'p> {
     ui: ui::Interface,
     assets: HashMap<String, ui::AssetRef>,
@@ -330,6 +394,7 @@ struct Builder<'p> {
     nui: Vec<nui::Slot>,
 }
 
+#[cfg(feature = "compat")]
 impl Builder<'_> {
     fn register_asset(
         &mut self,
@@ -444,21 +509,19 @@ impl Builder<'_> {
 }
 
 /// Library-relative path of a KSP picture name.
+#[cfg(feature = "compat")]
 #[must_use]
 pub fn picture_path(name: &str) -> String {
     format!("Resources/pictures/{name}.png")
 }
 
 /// KSP colours are `0xRRGGBB`, or `0xAARRGGBB` when the top byte is set.
+#[cfg(feature = "compat")]
 fn color(v: i32) -> ui::Rgba {
-    let v = v as u32;
-    let a = (v >> 24) as u8;
-    ui::Rgba {
-        a: if a == 0 { 255 } else { a },
-        ..ui::Rgba::rgb(v & 0xFF_FFFF)
-    }
+    crate::color::from_ksp_argb(v)
 }
 
+#[cfg(feature = "compat")]
 fn unit(n: i32) -> &'static str {
     const UNITS: [&str; 7] = ["", "dB", "Hz", "%", "ms", "oct", "st"];
     usize::try_from(n)
@@ -467,6 +530,7 @@ fn unit(n: i32) -> &'static str {
         .unwrap_or("")
 }
 
+#[cfg(feature = "compat")]
 #[derive(Clone, Copy, Debug)]
 struct Key {
     id: i32,
@@ -474,6 +538,7 @@ struct Key {
     view: Option<usize>,
 }
 
+#[cfg(feature = "compat")]
 fn keys(face: &Face) -> Vec<Key> {
     let script: HashMap<String, usize> = face
         .controls
@@ -515,6 +580,7 @@ fn keys(face: &Face) -> Vec<Key> {
     keys
 }
 
+#[cfg(feature = "compat")]
 const UNTOUCHED: ControlLook<'static> = ControlLook {
     value: None,
     pars: &[],
@@ -523,6 +589,7 @@ const UNTOUCHED: ControlLook<'static> = ControlLook {
     generation: 0,
 };
 
+#[cfg(feature = "compat")]
 fn decl<'a>(face: &'a Face, slot: u8, engine: &'a dyn Looks, key: Key) -> Option<Decl<'a>> {
     let view = key.view.and_then(|v| face.view.as_ref()?.controls.get(v));
     let control = key.control.and_then(|n| face.controls.get(n));
@@ -543,10 +610,12 @@ fn decl<'a>(face: &'a Face, slot: u8, engine: &'a dyn Looks, key: Key) -> Option
     })
 }
 
+#[cfg(feature = "compat")]
 fn fnv_step(h: u64, v: u64) -> u64 {
     (h ^ v).wrapping_mul(0x100_0000_01b3)
 }
 
+#[cfg(feature = "compat")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Seen {
     generation: u32,
@@ -554,6 +623,7 @@ struct Seen {
     cells: u64,
 }
 
+#[cfg(feature = "compat")]
 impl Seen {
     fn of(d: &Decl<'_>, slot: u8, engine: &dyn Looks) -> Self {
         const FNV: u64 = 0xcbf2_9ce4_8422_2325;
@@ -581,6 +651,7 @@ impl Seen {
 }
 
 /// A script's UI tree kept current across incremental [`Live::refresh`] calls.
+#[cfg(feature = "compat")]
 pub struct Live {
     pub tree: ui::Interface,
     keys: Vec<Key>,
@@ -600,6 +671,7 @@ pub struct Live {
 ///
 /// # Errors
 /// When the script built a tree the model rejects (bad nesting).
+#[cfg(feature = "compat")]
 pub fn interface(
     face: &Face,
     slot: u8,
@@ -609,6 +681,7 @@ pub fn interface(
     Live::new(face, slot, engine, picture).map(|l| l.tree)
 }
 
+#[cfg(feature = "compat")]
 impl Live {
     /// Builds the tree, as [`interface`].
     ///
@@ -758,7 +831,7 @@ impl Live {
                     &page,
                     face.view.as_ref(),
                     face.wallpaper.as_deref(),
-                    face.native.is_some(),
+                    self.native.is_some(),
                 );
             }
         }
@@ -898,6 +971,7 @@ impl Live {
 }
 
 /// What one [`Live::refresh`] changed.
+#[cfg(feature = "compat")]
 #[derive(Debug, Default, PartialEq)]
 pub struct Changes {
     pub page: bool,
@@ -905,6 +979,7 @@ pub struct Changes {
     pub widgets: Vec<ui::WidgetRef>,
 }
 
+#[cfg(feature = "compat")]
 impl Changes {
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -912,6 +987,7 @@ impl Changes {
     }
 }
 
+#[cfg(feature = "compat")]
 type Built = (
     Option<nui::Shown>,
     HashMap<i32, usize>,
@@ -923,6 +999,7 @@ type Built = (
 
 /// Effective Z-layer of widget `i`: an ancestor panel's explicit `Z_LAYER`
 /// overrides its descendants (measured in Kontakt 8, `host/tests/ui.rs`).
+#[cfg(feature = "compat")]
 fn effective_z(tree_z: &[(Option<ui::WidgetRef>, i32)], own_layer: &[bool], i: usize) -> i32 {
     let Some(&(mut at, mut eff_z)) = tree_z.get(i) else {
         return 0;
@@ -941,6 +1018,7 @@ fn effective_z(tree_z: &[(Option<ui::WidgetRef>, i32)], own_layer: &[bool], i: u
 
 /// Applies mixed single-axis grid/pixel margins and auto-grid fallback once
 /// `w.parent` is resolved.
+#[cfg(feature = "compat")]
 fn apply_placement(
     w: &mut ui::Widget,
     d: &Decl<'_>,
@@ -975,6 +1053,7 @@ fn apply_placement(
     }
 }
 
+#[cfg(feature = "compat")]
 fn build(
     bld: &mut Builder<'_>,
     face: &Face,
@@ -1100,6 +1179,19 @@ fn build(
         .native
         .as_ref()
         .and_then(|n| nui::face(bld, face, n, decls));
+    if face.native.is_some()
+        && native.is_none()
+        && let Some(page) = engine.page(slot)
+    {
+        bld.ui.pages.clear();
+        page_of(
+            bld,
+            page,
+            face.view.as_ref(),
+            face.wallpaper.as_deref(),
+            false,
+        );
+    }
     for skipped in face.view.iter().flat_map(|v| &v.skipped) {
         bld.unsupported(None, "performance view control", skipped.clone());
     }
@@ -1107,6 +1199,7 @@ fn build(
     Ok((native, by_id, own_layer, base_z, auto_grid, nks))
 }
 
+#[cfg(feature = "compat")]
 fn page_of(
     bld: &mut Builder<'_>,
     page: &Page,
@@ -1121,18 +1214,23 @@ fn page_of(
             .or_else(|| view.cloned())
             .unwrap_or_default()
     };
-    let mut wallpaper = or_view(
-        page.wallpaper.as_str(),
-        view.and_then(|v| v.wallpaper.as_ref()),
-    );
-    if wallpaper.is_empty()
-        && let Some(wp) = face_wallpaper
-    {
-        wallpaper = wp.to_owned();
-    }
+    let image = (!has_native)
+        .then(|| {
+            let mut wallpaper = or_view(
+                page.wallpaper.as_str(),
+                view.and_then(|v| v.wallpaper.as_ref()),
+            );
+            if wallpaper.is_empty()
+                && let Some(wp) = face_wallpaper
+            {
+                wallpaper = wp.to_owned();
+            }
+            bld.asset(&wallpaper)
+        })
+        .flatten();
     let icon = or_view(page.icon.as_str(), view.and_then(|v| v.icon.as_ref()));
     let background = ui::Background {
-        image: bld.asset(&wallpaper),
+        image,
         offset_y: page.skin_offset,
         origin_y: if has_native { 0 } else { HEADER },
         above: if has_native || view.is_some() { 0 } else { 4 },
@@ -1198,6 +1296,7 @@ fn page_of(
     });
 }
 
+#[cfg(feature = "compat")]
 fn props<'a>(face: &'a Face, d: &'a Decl<'a>) -> Props<'a> {
     let view = d.view.into_iter();
     let look = &d.look;
@@ -1235,6 +1334,7 @@ fn props<'a>(face: &'a Face, d: &'a Decl<'a>) -> Props<'a> {
 }
 
 #[cfg(test)]
+#[cfg(feature = "compat")]
 mod tests {
     use super::*;
 

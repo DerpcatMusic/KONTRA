@@ -9,6 +9,7 @@ use kontra_dsp_core::{
     Biquad, DelayLine, Side, finite_clamp, flush_f32 as flush32, high_pass, math::db_to_gain_f32,
     peak, shelf, simd::reverb::fir_head_256_block,
 };
+use moose_dsp::fft::{Complex, RealFft};
 use std::f32::consts::{PI, TAU};
 /// Number of FIR taps in each speaker cabinet impulse response kernel.
 pub const CABINET_FIR_TAPS: usize = 256;
@@ -89,60 +90,6 @@ const AIR_TAPS: [(f32, [f32; 2]); 6] = [
     (24.3, [-0.16, -0.12]),
     (31.1, [0.11, -0.14]),
 ];
-/// In-place radix-2 Cooley-Tukey complex FFT on fixed-size stack arrays (`N = 1024`).
-fn fft_1024(re: &mut [f32; CEPSTRUM_N], im: &mut [f32; CEPSTRUM_N], inverse: bool) {
-    let mut j = 0usize;
-    for i in 1..CEPSTRUM_N {
-        let mut bit = CEPSTRUM_N >> 1;
-        while (j & bit) != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j ^= bit;
-        if i < j {
-            re.swap(i, j);
-            im.swap(i, j);
-        }
-    }
-    let sign = if inverse { 1.0f32 } else { -1.0f32 };
-    let mut len = 2usize;
-    while len <= CEPSTRUM_N {
-        let half = len >> 1;
-        let ang = sign * TAU / len as f32;
-        let (w_sin, w_cos) = ang.sin_cos();
-        for (re_blk, im_blk) in re.chunks_exact_mut(len).zip(im.chunks_exact_mut(len)) {
-            let (re_lo, re_hi) = re_blk.split_at_mut(half);
-            let (im_lo, im_hi) = im_blk.split_at_mut(half);
-            let (mut wr, mut wi) = (1.0f32, 0.0f32);
-            for (((ur, ui), vr_slot), vi_slot) in re_lo
-                .iter_mut()
-                .zip(im_lo.iter_mut())
-                .zip(re_hi.iter_mut())
-                .zip(im_hi.iter_mut())
-            {
-                let (rb, ib) = (*vr_slot, *vi_slot);
-                let vr = rb * wr - ib * wi;
-                let vi = rb * wi + ib * wr;
-                let (ra, ia) = (*ur, *ui);
-                *ur = ra + vr;
-                *ui = ia + vi;
-                *vr_slot = ra - vr;
-                *vi_slot = ia - vi;
-                let next_wr = wr * w_cos - wi * w_sin;
-                wi = wr * w_sin + wi * w_cos;
-                wr = next_wr;
-            }
-        }
-        len <<= 1;
-    }
-    if inverse {
-        let inv_n = 1.0 / CEPSTRUM_N as f32;
-        for (r, x) in re.iter_mut().zip(im.iter_mut()) {
-            *r *= inv_n;
-            *x *= inv_n;
-        }
-    }
-}
 /// Squared magnitude response of a biquad `(b0, b1, b2, a1, a2)` at normalized
 /// angular frequency `w` (`0..=PI`).
 #[inline]
@@ -230,6 +177,7 @@ pub struct Cabinet {
     air_cur: f32,
     air_damp: f32,
     smooth: f32,
+    fft: RealFft<f32>,
 }
 impl Cabinet {
     #[must_use]
@@ -271,6 +219,7 @@ impl Cabinet {
             air_cur: finite_clamp(s.air, 0.0, 1.0, 0.25),
             air_damp,
             smooth: 1.0 - (-1.0 / (0.010 * rate as f32)).exp(),
+            fft: RealFft::new(CEPSTRUM_N),
         };
         cab.retune_low(s);
         cab.retune_fir(s, false);
@@ -377,36 +326,30 @@ impl Cabinet {
             coeff_high_shelf(1450.0, treble_db, 0.65, rf),
         ];
         let trim_sq = db_to_gain_f32(trim_db).powi(2);
-        let (mut re, mut im, half) = ([0.0f32; CEPSTRUM_N], [0.0f32; CEPSTRUM_N], CEPSTRUM_N / 2);
-        for k in 0..=half {
+        const HALF: usize = CEPSTRUM_N / 2;
+        let mut time = [0.0f32; CEPSTRUM_N];
+        let mut bins = [Complex::new(0.0f32, 0.0); HALF + 1];
+        for (k, bin) in bins.iter_mut().enumerate() {
             let cos_w = (TAU * k as f32 / CEPSTRUM_N as f32).cos();
             let cos_2w = 2.0 * cos_w * cos_w - 1.0;
             let m2 = sections.iter().fold(trim_sq, |acc, &(b, a)| {
                 acc * eval_biquad_mag_sq(b, a, cos_w, cos_2w)
             });
-            let lm = 0.5 * m2.max(1e-12).ln();
-            if let Some(slot) = re.get_mut(k) {
-                *slot = lm;
-            }
-            if (1..half).contains(&k)
-                && let Some(mirror) = re.get_mut(CEPSTRUM_N - k)
-            {
-                *mirror = lm;
-            }
+            bin.re = 0.5 * m2.max(1e-12).ln();
         }
-        fft_1024(&mut re, &mut im, true);
-        im.fill(0.0);
-        re.iter_mut().take(half).skip(1).for_each(|v| *v *= 2.0);
-        re.iter_mut().skip(half + 1).for_each(|v| *v = 0.0);
-        fft_1024(&mut re, &mut im, false);
-        for (r_bin, i_bin) in re.iter_mut().zip(im.iter_mut()) {
-            let (mag, (s_ph, c_ph)) = (r_bin.clamp(-24.0, 24.0).exp(), i_bin.sin_cos());
-            (*r_bin, *i_bin) = (mag * c_ph, mag * s_ph);
+        // Folding the cepstrum onto its first half gives the phase of the minimum-phase filter.
+        self.fft.inverse(&mut bins, &mut time);
+        time.iter_mut().take(HALF).skip(1).for_each(|v| *v *= 2.0);
+        time.iter_mut().skip(HALF + 1).for_each(|v| *v = 0.0);
+        self.fft.forward(&mut time, &mut bins);
+        for bin in &mut bins {
+            let (sin, cos) = bin.im.sin_cos();
+            *bin = Complex::new(cos, sin) * bin.re.clamp(-24.0, 24.0).exp();
         }
-        fft_1024(&mut re, &mut im, true);
+        self.fft.inverse(&mut bins, &mut time);
         let (cone_len, mut base) = (self.fir_len.min(512), [0.0f32; 512]);
         let taper = (cone_len / 8).max(32);
-        if let (Some(dst), Some(src)) = (base.get_mut(..cone_len), re.get(..cone_len)) {
+        if let (Some(dst), Some(src)) = (base.get_mut(..cone_len), time.get(..cone_len)) {
             dst.copy_from_slice(src);
         }
         if let Some(tail) = base.get_mut(cone_len - taper..cone_len) {

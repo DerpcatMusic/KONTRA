@@ -110,6 +110,17 @@ pub struct FolderStatus {
     pub problem: bool,
 }
 
+/// Structured per-format summary of a completed folder scan.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScanSummary {
+    pub id: u64,
+    pub root_name: String,
+    pub total_libraries: usize,
+    pub total_patches: usize,
+    /// Per-format `(format, libraries, patches)` breakdown.
+    pub by_format: Vec<(kontra_library::Format, usize, usize)>,
+}
+
 pub struct Browser {
     pub prefs: Prefs,
     pub catalog: Catalog,
@@ -125,6 +136,9 @@ pub struct Browser {
     index_path: Option<PathBuf>,
     watch: (Option<mpsc::Receiver<bool>>, Instant),
     locating: Option<String>,
+    last_added_root: Option<PathBuf>,
+    scan_summary: Option<ScanSummary>,
+    scan_summary_seq: u64,
     paused: bool,
     kept: Instant,
     scans: u64,
@@ -182,6 +196,9 @@ impl Browser {
             index_path,
             watch: (None, now),
             locating: None,
+            last_added_root: None,
+            scan_summary: None,
+            scan_summary_seq: 0,
             paused: false,
             kept: now,
             scans: 0,
@@ -285,6 +302,12 @@ impl Browser {
                 }
             })
             .collect()
+    }
+
+    /// Most recent completed folder scan summary for the browser banner.
+    #[must_use]
+    pub fn scan_summary(&self) -> Option<&ScanSummary> {
+        self.scan_summary.as_ref()
     }
 
     pub fn rescan(&mut self) {
@@ -417,6 +440,7 @@ impl Browser {
                 scanning.found.store(0, Ordering::Relaxed);
                 let roots = discover::merge(&user, &all, &hidden);
                 let mut cache = cache_path.as_deref().map(Cache::load).unwrap_or_default();
+                #[cfg(feature = "compat")]
                 cache.invalidate_protected(kontra_format_uvi::has_cached_key);
                 let Some(mut catalog) = kontra_library::scan_incremental(
                     &roots,
@@ -514,7 +538,66 @@ impl Browser {
         }
         let mut catalog = scanned.catalog;
         self.with_user(&mut catalog);
-        if catalog == self.catalog {
+        let added_root = self.last_added_root.take();
+        let summary_updated = if let Some(root_path) = added_root {
+            let root_name = root_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| root_path.display().to_string());
+            let (total_libraries, by_format) =
+                if let Some(status) = catalog.roots.iter().find(|r| r.path == root_path) {
+                    (status.libraries, status.format_counts.clone())
+                } else {
+                    let matching: Vec<Library> = catalog
+                        .libraries
+                        .iter()
+                        .filter(|l| l.dir.starts_with(&root_path))
+                        .cloned()
+                        .collect();
+                    (matching.len(), kontra_library::format_counts(&matching))
+                };
+            let total_patches = by_format.iter().map(|(_, _, p)| *p).sum();
+            self.scan_summary_seq += 1;
+            self.scan_summary = Some(ScanSummary {
+                id: self.scan_summary_seq,
+                root_name,
+                total_libraries,
+                total_patches,
+                by_format,
+            });
+            true
+        } else if !catalog.roots.is_empty() && catalog != self.catalog {
+            let (root_name, total_libraries, by_format) = if let [only] = catalog.roots.as_slice() {
+                let name = only
+                    .path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| only.path.display().to_string());
+                (name, only.libraries, only.format_counts.clone())
+            } else {
+                let by_fmt = kontra_library::format_counts(&catalog.libraries);
+                (
+                    format!("{} folders", catalog.roots.len()),
+                    catalog.libraries.len(),
+                    by_fmt,
+                )
+            };
+            let total_patches = by_format.iter().map(|(_, _, p)| *p).sum();
+            self.scan_summary_seq += 1;
+            self.scan_summary = Some(ScanSummary {
+                id: self.scan_summary_seq,
+                root_name,
+                total_libraries,
+                total_patches,
+                by_format,
+            });
+            true
+        } else {
+            false
+        };
+        if catalog == self.catalog && !summary_updated {
             return false;
         }
         self.catalog = catalog;
@@ -564,6 +647,7 @@ impl Browser {
             if let Some(user) = &self.user {
                 l.presets.extend(crate::presets::list(user, &l.name));
             }
+            #[cfg(feature = "compat")]
             if let Some(kontakt) = &kontakt {
                 let instruments = l.presets.iter().filter(|p| nki(p)).map(PathBuf::as_path);
                 l.presets
@@ -574,11 +658,18 @@ impl Browser {
 
     #[must_use]
     pub fn kontakt(&self) -> Option<PathBuf> {
-        self.prefs.kontakt_snapshots.clone().or_else(|| {
-            self.user
-                .as_ref()
-                .and_then(|_| kontra_library::presets::kontakt_folder())
-        })
+        #[cfg(feature = "compat")]
+        {
+            self.prefs.kontakt_snapshots.clone().or_else(|| {
+                self.user
+                    .as_ref()
+                    .and_then(|_| kontra_library::presets::kontakt_folder())
+            })
+        }
+        #[cfg(not(feature = "compat"))]
+        {
+            self.prefs.kontakt_snapshots.clone()
+        }
     }
 
     #[must_use]
@@ -727,6 +818,7 @@ impl Browser {
     }
 
     pub fn add_root(&mut self, path: PathBuf) {
+        self.last_added_root = Some(path.clone());
         self.push_root(path, false);
     }
 
@@ -821,68 +913,30 @@ fn inspect_bank(b: &Path) -> Result<kontra_library::BankListing, kontra_library:
             })
             .map_err(|e| kontra_library::BankError::failed(e.to_string()));
     }
-    kontra_format_uvi::inspect_programs(b)
-        .map(|(presets, protection)| kontra_library::BankListing {
-            presets,
-            protection,
-        })
-        .map_err(|e| match e.protection() {
-            Some(status) => kontra_library::BankError::protected(status.clone()),
-            None => kontra_library::BankError::failed(e.to_string()),
-        })
-}
-
-fn save(path: &Path, value: &impl serde::Serialize) {
-    use std::sync::atomic::AtomicU64;
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let Ok(json) = serde_json::to_vec_pretty(value) else {
-        return;
-    };
-    let _ = path.parent().map(std::fs::create_dir_all);
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("prefs.json");
-    let tmp = path.with_file_name(format!("{file_name}.tmp.{}.{seq}", std::process::id()));
-    let ok = std::fs::write(&tmp, json)
-        .and_then(|()| replace_file(&tmp, path))
-        .is_ok();
-    if !ok {
-        let _ = std::fs::remove_file(&tmp);
+    #[cfg(feature = "compat")]
+    {
+        kontra_format_uvi::inspect_programs(b)
+            .map(|(presets, protection)| kontra_library::BankListing {
+                presets,
+                protection,
+            })
+            .map_err(|e| match e.protection() {
+                Some(status) => kontra_library::BankError::protected(status.clone()),
+                None => kontra_library::BankError::failed(e.to_string()),
+            })
+    }
+    #[cfg(not(feature = "compat"))]
+    {
+        Err(kontra_library::BankError::failed(format!(
+            "{}: unsupported bank format in core mode",
+            b.display()
+        )))
     }
 }
 
-fn replace_file(tmp: &Path, target: &Path) -> std::io::Result<()> {
-    match std::fs::rename(tmp, target) {
-        Ok(()) => Ok(()),
-        #[cfg(windows)]
-        Err(first_err) => {
-            for _ in 0..3 {
-                std::thread::sleep(std::time::Duration::from_millis(15));
-                if std::fs::rename(tmp, target).is_ok() {
-                    return Ok(());
-                }
-            }
-            if !target.exists() {
-                return Err(first_err);
-            }
-            let bak = target.with_extension(format!("bak.{}", std::process::id()));
-            let _ = std::fs::remove_file(&bak);
-            std::fs::rename(target, &bak)?;
-            match std::fs::rename(tmp, target) {
-                Ok(()) => {
-                    let _ = std::fs::remove_file(&bak);
-                    Ok(())
-                }
-                Err(err) => {
-                    let _ = std::fs::rename(&bak, target);
-                    Err(err)
-                }
-            }
-        }
-        #[cfg(not(windows))]
-        Err(err) => Err(err),
+fn save(path: &Path, value: &impl serde::Serialize) {
+    if let Ok(json) = serde_json::to_vec_pretty(value) {
+        let _ = moose_core::file::write(path, json);
     }
 }
 
@@ -1364,5 +1418,53 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn add_root_populates_per_format_scan_summary() {
+        let dir = std::env::temp_dir().join(format!(
+            "kontra-browser-summary-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let libs = dir.join("Libraries");
+        let sfz = libs.join("SFZ/VCSL/Strings");
+        let ample = libs.join("Ample/AGM");
+        std::fs::create_dir_all(&sfz).unwrap();
+        std::fs::create_dir_all(&ample).unwrap();
+        std::fs::write(sfz.join("Violin.sfz"), "<region> sample=*sine key=60\n").unwrap();
+        std::fs::write(sfz.join("Cello.sfz"), "<region> sample=*sine key=48\n").unwrap();
+        std::fs::write(ample.join("AGM_DBConfig.cf"), "<DBConfigs/>").unwrap();
+
+        let mut b = Browser::open(Some(&dir.join("cfg")), None);
+        b.add_root(libs.clone());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while b.scanning() && Instant::now() < deadline {
+            b.poll();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        b.poll();
+        let summary = b
+            .scan_summary()
+            .expect("add_root completion must populate scan_summary");
+        assert_eq!(summary.root_name, "Libraries");
+        assert_eq!(summary.total_libraries, 2);
+        assert_eq!(summary.total_patches, 3);
+        assert!(
+            summary
+                .by_format
+                .contains(&(kontra_library::Format::Sfz, 1, 2)),
+            "expected SFZ (1 lib, 2 patches) in {:?}",
+            summary.by_format
+        );
+        assert!(
+            summary
+                .by_format
+                .contains(&(kontra_library::Format::Ample, 1, 1)),
+            "expected Ample (1 lib, 1 patch) in {:?}",
+            summary.by_format
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

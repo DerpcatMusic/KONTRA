@@ -1,5 +1,6 @@
 //! A decoded artwork cache, indexed by executable identity and content hash.
 use crate::Image;
+use moose_core::file;
 use std::hash::{Hash, Hasher};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -121,10 +122,7 @@ fn save_at(root: &Path, path: &Path, hash: &str, images: &Art) {
     let present = extra.into_iter().filter_map(|(i, image)| Some((i, image?)));
     for (i, image) in images.main.iter().enumerate().chain(present) {
         let target = dir.join(format!("{i}.rgba"));
-        let temporary = dir.join(format!("{i}.{}.tmp", std::process::id()));
-        if std::fs::write(&temporary, &image.rgba).is_err()
-            || std::fs::rename(temporary, target).is_err()
-        {
+        if file::write(&target, &image.rgba).is_err() {
             return;
         }
     }
@@ -135,9 +133,7 @@ fn save_at(root: &Path, path: &Path, hash: &str, images: &Art) {
     for (name, font) in faces {
         let Some(font) = font else { continue };
         let target = dir.join(format!("{name}.ttf"));
-        let temporary = dir.join(format!("{name}.{}.tmp", std::process::id()));
-        if std::fs::write(&temporary, font).is_err()
-            || std::fs::rename(temporary, target).is_err()
+        if file::write(&target, font).is_err()
             || std::fs::write(dir.join(format!("{name}-expected")), b"1").is_err()
         {
             return;
@@ -148,10 +144,7 @@ fn save_at(root: &Path, path: &Path, hash: &str, images: &Art) {
 
 fn write_index(root: &Path, path: &Path, value: &str) {
     if let Some(index) = index(root, path) {
-        let temporary = index.with_extension(format!("{}.tmp", std::process::id()));
-        if std::fs::write(&temporary, value).is_ok() {
-            let _ = std::fs::rename(temporary, index);
-        }
+        let _ = file::write(&index, value);
     }
 }
 

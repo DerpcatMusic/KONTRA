@@ -6,6 +6,7 @@
 use kontra_design::activated;
 use kontra_ui_model::{self as model, Interface, Kind, Orientation, PageRef, Sweep, WidgetRef};
 use morf::prelude::*;
+use morf_kit_overlay::{MenuItem, action_menu, item, submenu};
 
 use crate::kit;
 use crate::theme::TEXT;
@@ -126,13 +127,11 @@ pub struct Gesture {
     pub menu: Option<usize>,
     /// Active MIDI CC Learn right-click popover `(widget_index, local_xy)` on this face.
     pub learn_menu: Option<(usize, [f64; 2])>,
-    pub learn_menu_just_opened: bool,
     learn_menu_of: Option<Ident>,
     entry: Option<Entry>,
     arrow: Option<(usize, f64, f64)>,
     xy: Option<(usize, u32, (f64, f64))>,
     files: Vec<(usize, String, Vec<u32>)>,
-    branch: Vec<usize>,
     hovered: Vec<[i64; 4]>,
     dragged_over: Option<WidgetRef>,
     menu_of: Option<Ident>,
@@ -405,7 +404,6 @@ impl Gesture {
     /// Closes the active MIDI CC Learn popover and clears its widget identity.
     pub fn close_learn_menu(&mut self) {
         self.learn_menu = None;
-        self.learn_menu_just_opened = false;
         self.learn_menu_of = None;
     }
 
@@ -417,7 +415,6 @@ impl Gesture {
         pos: [f64; 2],
     ) {
         self.learn_menu = Some((n.0, pos));
-        self.learn_menu_just_opened = true;
         self.learn_menu_of = Some(ident(tree, n, w));
     }
 
@@ -456,13 +453,9 @@ impl Gesture {
                 .or_else(|| tree.widgets.get(m).map(|w| ident(tree, WidgetRef(m), w)));
             self.menu = of.as_ref().and_then(|of| find(tree, m, of));
             self.menu_of = of.filter(|_| self.menu.is_some());
-            if self.menu.is_none() {
-                self.branch.clear();
-            }
         } else {
             self.menu_of = None;
         }
-        self.learn_menu_just_opened = false;
         if let Some((lm, pos)) = self.learn_menu {
             let of = self
                 .learn_menu_of
@@ -924,7 +917,6 @@ fn read_impl(
             ));
         }
     }
-    let mut opened_menu = false;
     if let Some(pics) = pictures
         && any_alpha
     {
@@ -952,9 +944,7 @@ fn read_impl(
                 if let Some(m) = w.context_menu {
                     g.menu = Some(m.0);
                     g.menu_of = tree.widgets.get(m.0).map(|mw| ident(tree, m, mw));
-                    g.branch.clear();
                     g.close_learn_menu();
-                    opened_menu = true;
                 } else if cc_learnable(w) {
                     g.open_learn_menu(tree, hit_w, w, [f64::from(local.x), f64::from(local.y)]);
                 }
@@ -1241,7 +1231,6 @@ fn read_impl(
                 } else {
                     g.menu = (g.menu != Some(n.0)).then_some(n.0);
                     g.menu_of = g.menu.map(|_| ident(tree, n, w));
-                    g.branch.clear();
                 }
             }
             Kind::TextEdit if ui.double_click(&id) => {
@@ -1275,8 +1264,8 @@ fn read_impl(
         }
     }
     g.hovered = over;
-    let popup = menu(ui, face, tree, g, opened_menu, &mut edits)
-        .or_else(|| entry(ui, face, tree, g, &mut edits));
+    let popup =
+        menu(ui, face, tree, g, &mut edits).or_else(|| entry(ui, face, tree, g, &mut edits));
     (edits, popup)
 }
 
@@ -1548,7 +1537,6 @@ fn menu(
     face: usize,
     tree: &Interface,
     g: &mut Gesture,
-    just_opened: bool,
     edits: &mut Vec<Edit>,
 ) -> Option<El> {
     let m = g.menu?;
@@ -1557,20 +1545,20 @@ fn menu(
         return None;
     };
     let id = surface(face, m);
-    if !just_opened && ui.dismissed(&[&id, &format!("{id}-popup")]) {
-        g.menu = None;
-        return None;
-    }
     if let Some(hierarchy) = &w.menu_hierarchy {
         return sub_menu(ui, &id, (m, hierarchy, items), g, edits);
     }
     let shown: Vec<&model::MenuItem> = items.iter().filter(|i| i.visible).collect();
     let labels: Vec<&str> = shown.iter().map(|i| i.text.as_str()).collect();
     let current = shown.iter().position(|i| i.value == w.number() as i32);
-    let menu = kit::menu(ui, &id, &labels, 1, current);
+    let mut open = true;
+    let menu = kit::menu(ui, &mut open, &id, &labels, current);
     if let Some(item) = menu.changed.and_then(|k| shown.get(k)) {
         edits.push(plain_edit(WidgetRef(m), menu_pick_set(w, item)));
+    }
+    if !open {
         g.menu = None;
+        return None;
     }
     Some(menu.el)
 }
@@ -1688,36 +1676,28 @@ fn sub_menu(
     g: &mut Gesture,
     edits: &mut Vec<Edit>,
 ) -> Option<El> {
-    let mut level = nodes;
-    for &k in &g.branch {
-        level = level.get(k).map_or(level, |n| &n.children);
-    }
-    let back = usize::from(!g.branch.is_empty());
-    let mut labels: Vec<String> = (back == 1).then(|| "‹ Back".into()).into_iter().collect();
-    labels.extend(level.iter().map(|n| {
-        if n.children.is_empty() {
-            n.label.clone()
-        } else {
-            format!("{} ›", n.label)
-        }
-    }));
-    let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-    let menu = kit::menu(ui, id, &refs, 1, None);
-    if let Some(k) = menu.changed {
-        match k.checked_sub(back).and_then(|i| level.get(i)) {
-            None => {
-                g.branch.pop();
-            }
-            Some(n) if !n.children.is_empty() => g.branch.push(k - back),
-            Some(n) => {
-                if let Some(item) = n.item_index.and_then(|i| items.get(i)) {
-                    edits.push(plain_edit(WidgetRef(m), Set::Value(f64::from(item.value))));
+    fn rows(nodes: &[model::MenuNode]) -> Vec<MenuItem<Option<usize>>> {
+        nodes
+            .iter()
+            .map(|n| {
+                if n.children.is_empty() {
+                    item(n.label.as_str(), n.item_index)
+                } else {
+                    submenu(n.label.as_str(), rows(&n.children))
                 }
-                g.menu = None;
-            }
-        }
+            })
+            .collect()
     }
-    Some(menu.el)
+    let mut open = true;
+    let (el, picked) = action_menu(ui, &kontra_design::kit(), id, &mut open, rows(nodes));
+    if let Some(item) = picked.flatten().and_then(|i| items.get(i)) {
+        edits.push(plain_edit(WidgetRef(m), Set::Value(f64::from(item.value))));
+    }
+    if !open {
+        g.menu = None;
+        return None;
+    }
+    Some(el)
 }
 
 fn type_into(
@@ -1782,7 +1762,8 @@ fn entry(
             if ui.focused(&field) {
                 let text = &entry.text;
                 let byte = |c: usize| text.char_indices().nth(c).map_or(text.len(), |(b, _)| b);
-                kit::entry_select(ui, &field, byte(from), byte(to));
+                let st = ui.local::<morf_kit_entry::EntryState>(&field);
+                (st.anchor, st.caret) = (byte(from), byte(to));
                 entry.pending = None;
             } else {
                 ui.focus(&field);
@@ -1790,7 +1771,7 @@ fn entry(
         }
         if !typed.submitted {
             g.entry = Some(entry);
-            return Some(kit::popup(ui, &id, row![typed.el.w(TEXT * 6.0)]).id(popup));
+            return Some(kit::popup(&id, row![typed.el.w(TEXT * 6.0)]).id(popup));
         }
     }
     ui.blur();

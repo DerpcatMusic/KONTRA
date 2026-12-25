@@ -3,6 +3,7 @@
 
 pub mod discover;
 pub mod index;
+#[cfg(feature = "compat")]
 pub mod kontakt;
 pub mod presets;
 pub mod selector;
@@ -14,7 +15,7 @@ mod prefs;
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 pub use cache::Cache;
@@ -36,16 +37,110 @@ pub struct Root {
     pub auto: bool,
 }
 
-/// Which player a library was made for.
+/// Which format family a discovered library belongs to.
+#[non_exhaustive]
 #[derive(
-    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
 )]
 pub enum Format {
+    /// KONTRA native `.kontra` instruments.
+    Kontra,
+    /// Open SFZ (`.sfz`) instrument libraries.
+    Sfz,
+    /// Open SoundFont 2/3 (`.sf2`, `.sf3`, `.sf2p`) banks and instruments.
+    Sf2,
+    /// Open Decent Sampler (`.dspreset`) libraries.
+    DecentSampler,
+    /// Open Hydrogen (`drumkit.xml`, `.h2drumkit`) drum kits.
+    Hydrogen,
+    /// Audio sample folders (WAV/FLAC/AIFF/OGG one-shots, loops, stems).
+    Samples,
+    /// Third-party compatibility: Kontakt (`.nki`/`.nkm`/`.nkb`/`.nksn`, `.nicnt`).
     #[default]
     Kontakt,
+    /// Third-party compatibility: UVI (`.ufs`, `.uvip`/`.uvim`/`.m5p`).
     Uvi,
-    /// Superior Drummer / EZdrummer (SDX folders, `.s20`/`.sd3p` presets).
+    /// Third-party compatibility: Superior Drummer / EZdrummer (SDX folders, `.s20`/`.sd3p`).
     Toontrack,
+    /// Third-party compatibility: Ample Sound (`*_DBConfig.cf`, `.ascf`, `.acpf`).
+    Ample,
+}
+
+impl Format {
+    /// Short lowercase identifier for logs, caches, and filters.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Kontra => "kontra",
+            Self::Sfz => "sfz",
+            Self::Sf2 => "sf2",
+            Self::DecentSampler => "decentsampler",
+            Self::Hydrogen => "hydrogen",
+            Self::Samples => "samples",
+            Self::Kontakt => "kontakt",
+            Self::Uvi => "uvi",
+            Self::Toontrack => "toontrack",
+            Self::Ample => "ample",
+        }
+    }
+
+    /// Concise human-readable label for browser tabs, banners, and badges.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Kontra => "KONTRA",
+            Self::Sfz => "SFZ",
+            Self::Sf2 => "SoundFont",
+            Self::DecentSampler => "Decent Sampler",
+            Self::Hydrogen => "Hydrogen",
+            Self::Samples => "Samples",
+            Self::Kontakt => "Kontakt",
+            Self::Uvi => "UVI",
+            Self::Toontrack => "Toontrack",
+            Self::Ample => "Ample",
+        }
+    }
+
+    /// Human-readable label for browser tabs and badges.
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Kontra => "KONTRA",
+            Self::Sfz => "SFZ",
+            Self::Sf2 => "SoundFont 2",
+            Self::DecentSampler => "Decent Sampler",
+            Self::Hydrogen => "Hydrogen",
+            Self::Samples => "Samples",
+            Self::Kontakt => "Kontakt",
+            Self::Uvi => "UVI",
+            Self::Toontrack => "Toontrack",
+            Self::Ample => "Ample",
+        }
+    }
+
+    /// True when this format belongs to KONTRA's open/native core (not proprietary compat).
+    #[must_use]
+    pub const fn is_core(self) -> bool {
+        matches!(
+            self,
+            Self::Kontra
+                | Self::Sfz
+                | Self::Sf2
+                | Self::DecentSampler
+                | Self::Hydrogen
+                | Self::Samples
+        )
+    }
 }
 
 /// One library found.
@@ -111,6 +206,8 @@ pub struct RootStatus {
     pub files: usize,
     /// Presets catalogued from it, by format, largest first.
     pub recognized: Vec<(&'static str, usize)>,
+    /// Per-format `(format, libraries, patches)` breakdown for libraries under this root.
+    pub format_counts: Vec<(Format, usize, usize)>,
     /// What was passed over, by reason.
     pub skipped: Vec<(&'static str, usize)>,
 }
@@ -302,9 +399,21 @@ pub(crate) const PRESETS: &[&str] = &[
     "s3m",
     "ezd",
     "ezp",
+    "acpf",
+    "aspreset",
+    "amp",
 ];
+/// Preset extensions belonging to open/native core formats (no proprietary compat).
+pub(crate) const CORE_PRESETS: &[&str] = &["kontra", "sfz", "dspreset", "h2drumkit"];
+/// Bank extensions belonging to open/native core formats.
+pub(crate) const CORE_BANKS: &[&str] = &["sf2", "sf3"];
+/// Open audio extensions scanned for [`Format::Samples`] folders (excludes proprietary `.ncw`).
+pub(crate) const CORE_AUDIO: &[&str] = &["wav", "aif", "aiff", "flac", "ogg"];
+
 /// Toontrack preset extensions, among [`PRESETS`].
 const TOONTRACK_PRESETS: &[&str] = &["s20", "sd3p", "s3p", "s3m", "ezd", "ezp"];
+/// Ample Sound preset extensions, among [`PRESETS`].
+const AMPLE_PRESETS: &[&str] = &["acpf", "aspreset", "amp"];
 pub(crate) const BANKS: &[&str] = &["ufs", "sf2", "sf3"];
 pub(crate) const MONOLITHS: &[&str] = &["nkx", "nkc", "nkr"];
 pub(crate) const AUDIO: &[&str] = &["wav", "ncw", "aif", "aiff", "flac", "ogg"];
@@ -345,54 +454,6 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 pub(crate) fn load_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
-}
-
-/// Writes `bytes` to `path` via a unique sibling temporary file and atomic rename.
-pub(crate) fn write_atomic(path: &Path, suffix: &str, bytes: &[u8]) -> std::io::Result<()> {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("{suffix}.{}.{seq}", std::process::id()));
-    let written = std::fs::write(&tmp, bytes).and_then(|()| replace_file(&tmp, path));
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    written
-}
-
-fn replace_file(tmp: &Path, target: &Path) -> std::io::Result<()> {
-    match std::fs::rename(tmp, target) {
-        Ok(()) => Ok(()),
-        #[cfg(windows)]
-        Err(first_err) => {
-            for _ in 0..3 {
-                std::thread::sleep(std::time::Duration::from_millis(15));
-                if std::fs::rename(tmp, target).is_ok() {
-                    return Ok(());
-                }
-            }
-            if !target.exists() {
-                return Err(first_err);
-            }
-            let bak = target.with_extension(format!("bak.{}", std::process::id()));
-            let _ = std::fs::remove_file(&bak);
-            std::fs::rename(target, &bak)?;
-            match std::fs::rename(tmp, target) {
-                Ok(()) => {
-                    let _ = std::fs::remove_file(&bak);
-                    Ok(())
-                }
-                Err(err) => {
-                    let _ = std::fs::rename(&bak, target);
-                    Err(err)
-                }
-            }
-        }
-        #[cfg(not(windows))]
-        Err(err) => Err(err),
-    }
 }
 
 pub(crate) fn unescape_xml(s: &str) -> String {
@@ -514,13 +575,15 @@ pub fn scan_incremental(
                 .filter(|i| Some(*i) != error.as_ref() && keep(i))
                 .count()
         };
+        let root_libs = libraries.get(before.1..).unwrap_or_default();
         statuses.push(RootStatus {
             path: root.path.clone(),
             auto: root.auto,
             libraries: libraries.len() - before.1,
             stamp: index::mtime(&root.path),
             files: files_now - files,
-            recognized: recognized(libraries.get(before.1..).unwrap_or_default()),
+            recognized: recognized(root_libs),
+            format_counts: format_counts(root_libs),
             skipped: [
                 ("other file types", other_now - other),
                 (
@@ -551,6 +614,25 @@ pub fn scan_incremental(
     })
 }
 
+/// Per-format `(format, libraries, patches)` counts for `libraries`, sorted by
+/// most libraries first, then most patches, then format order.
+#[must_use]
+pub fn format_counts(libraries: &[Library]) -> Vec<(Format, usize, usize)> {
+    let mut counts: Vec<(Format, usize, usize)> = Vec::new();
+    for lib in libraries {
+        let patches = lib.presets.len();
+        match counts.iter_mut().find(|(f, _, _)| *f == lib.format) {
+            Some((_, libs, ps)) => {
+                *libs += 1;
+                *ps += patches;
+            }
+            None => counts.push((lib.format, 1, patches)),
+        }
+    }
+    counts.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)).then(a.0.cmp(&b.0)));
+    counts
+}
+
 /// The presets of `libraries` by format, largest first.
 fn recognized(libraries: &[Library]) -> Vec<(&'static str, usize)> {
     let mut counts: Vec<(&'static str, usize)> = Vec::new();
@@ -559,14 +641,17 @@ fn recognized(libraries: &[Library]) -> Vec<(&'static str, usize)> {
             "Toontrack"
         } else if is_hydrogen_preset_path(preset) {
             "Hydrogen"
+        } else if is_ample_preset_path(preset) || is_ample_container_path(preset) {
+            "Ample"
         } else {
             match ext(preset).as_str() {
                 "nki" | "nkm" | "nkb" | "nksn" => "Kontakt",
                 "uvip" | "uvim" | "m5p" => "UVI",
                 "sfz" => "SFZ",
-                "sf2p" => "SoundFont",
+                "sf2" | "sf3" | "sf2p" => "SoundFont",
                 "dspreset" => "DecentSampler",
                 "kontra" => "KONTRA",
+                e if CORE_AUDIO.contains(&e) => "Samples",
                 _ => "other",
             }
         };
@@ -620,6 +705,10 @@ struct Listing {
     nicnt: Option<PathBuf>,
     /// A `Name` file and a `Sounds` folder: maybe a Toontrack library.
     sdx_hint: (bool, bool),
+    /// An Ample Sound `*_DBConfig.cf` perspective config file.
+    ample_dbconfig: bool,
+    /// An Ample Sound `.ascf` compact sample container file.
+    ample_ascf: bool,
     instruments: bool,
     samples: bool,
     monolith: bool,
@@ -696,6 +785,20 @@ fn is_hydrogen_preset_path(path: &Path) -> bool {
             .file_name()
             .and_then(|n| n.to_str())
             .is_some_and(|n| n.eq_ignore_ascii_case("drumkit.xml"))
+}
+
+pub(crate) fn is_ample_dbconfig_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.to_ascii_lowercase().ends_with("_dbconfig.cf"))
+}
+
+fn is_ample_preset_path(path: &Path) -> bool {
+    is_ample_dbconfig_path(path) || AMPLE_PRESETS.contains(&ext(path).as_str())
+}
+
+pub(crate) fn is_ample_container_path(path: &Path) -> bool {
+    ext(path) == "ascf"
 }
 
 /// Parses block names opened at brace depth 0 (when `inside_block` is `None`,
@@ -983,6 +1086,15 @@ fn list(dir: &Path, issues: &mut Vec<Issue>) -> Listing {
             out.presets += 1;
             continue;
         }
+        if is_ample_dbconfig_path(&path) {
+            out.ample_dbconfig = true;
+            out.presets += 1;
+            continue;
+        }
+        if is_ample_container_path(&path) {
+            out.ample_ascf = true;
+            continue;
+        }
         match ext(&path).as_str() {
             "nicnt" => out.nicnt = out.nicnt.take().or(Some(path)),
             e if MONOLITHS.contains(&e) => out.monolith = true,
@@ -1169,6 +1281,7 @@ fn search(
         let sdx = l.sdx_hint == (true, true) && toontrack_title(&v.dir).is_some();
         let strong = sdx
             || l.nicnt.is_some()
+            || l.ample_dbconfig
             || l.instruments
             || (non_bank_presets > 0 && (l.samples || l.monolith));
         let dir_name = file_name(&v.dir);
@@ -1186,13 +1299,14 @@ fn search(
                         || is_bank_container(&dir_lower)
                         || has_non_skip_subdirs)));
         let library = if v.within {
-            l.nicnt.is_some()
+            l.nicnt.is_some() || sdx || l.ample_dbconfig
         } else if emit_banks {
             false
         } else {
             strong
                 || (non_bank_presets > 0
                     && (v.depth > 0 || (!has_non_skip_subdirs && l.banks.is_empty())))
+                || (l.ample_ascf && non_bank_presets == 0 && (v.depth > 0 || !has_non_skip_subdirs))
                 || (v.depth > 0 && !l.banks.is_empty())
         };
         {
@@ -1284,7 +1398,13 @@ fn unchanged_libraries<'a>(dir: &Path, previous: &'a [Library]) -> Option<Vec<&'
 fn is_bank_container(lower: &str) -> bool {
     matches!(
         lower,
-        "uvisoundbanks" | "uvi soundbanks" | "uvi" | "soundbanks" | "soundbank"
+        "uvisoundbanks"
+            | "uvi soundbanks"
+            | "uvi"
+            | "soundbanks"
+            | "soundbank"
+            | "soundfonts"
+            | "soundfont"
     )
 }
 
@@ -1361,6 +1481,38 @@ fn catalog(
         .iter()
         .filter(|p| matches!(ext(p).as_str(), "nkm" | "uvim"))
         .count();
+    let sample_folder = presets.is_empty() && !bank && !protection.is_protected();
+    if sample_folder {
+        let mut samples = collect_sample_files(&found.dir);
+        if !samples.is_empty() {
+            samples.sort_by_cached_key(|p| {
+                let inside = p.strip_prefix(&found.dir).unwrap_or(p);
+                (natural(&inside.to_string_lossy()), p.clone())
+            });
+            let stem = file_name(&found.dir);
+            let (folder_name, bracket) = clean_name(&stem);
+            let vendor = [bracket, found.vendor.unwrap_or_default()]
+                .into_iter()
+                .find(|v| !v.is_empty())
+                .unwrap_or_default();
+            let id = identity(&found.dir, None, &samples);
+            return Some(Library {
+                id,
+                offline: None,
+                moved_from: Vec::new(),
+                stamps,
+                name: folder_name,
+                vendor,
+                format: Format::Samples,
+                registered: false,
+                protection: ProtectionStatus::Open,
+                multis: 0,
+                presets: samples,
+                art,
+                dir: found.dir,
+            });
+        }
+    }
     if presets.is_empty() && !protection.is_protected() {
         return None;
     }
@@ -1379,10 +1531,6 @@ fn catalog(
         file_name(&found.dir)
     };
     let (folder_name, bracket) = clean_name(&stem);
-    let toontrack = presets
-        .iter()
-        .filter(|p| is_toontrack_preset_path(p))
-        .count();
     let (name, company) = found
         .nicnt
         .as_deref()
@@ -1405,10 +1553,8 @@ fn catalog(
     .unwrap_or_default();
     let uvi_bank = (bank && ext(&found.dir) == "ufs")
         || (presets.is_empty() && art.iter().any(|p| ext(p) == "ufs"));
-    let uvi = presets
-        .iter()
-        .filter(|p| matches!(ext(p).as_str(), "uvip" | "uvim" | "m5p"))
-        .count();
+    let sf2_bank = bank && matches!(ext(&found.dir).as_str(), "sf2" | "sf3");
+    let format = classify_library_format(&presets, uvi_bank, sf2_bank, found.nicnt.is_some());
     let id = identity(&found.dir, product.as_deref(), &presets);
     Some(Library {
         id,
@@ -1421,13 +1567,7 @@ fn catalog(
             (true, None) => folder_name,
         },
         vendor,
-        format: if toontrack * 2 > presets.len() {
-            Format::Toontrack
-        } else if uvi_bank || uvi * 2 > presets.len() {
-            Format::Uvi
-        } else {
-            Format::Kontakt
-        },
+        format,
         registered: found.nicnt.is_some(),
         protection,
         multis,
@@ -1435,6 +1575,135 @@ fn catalog(
         art,
         dir: found.dir,
     })
+}
+
+/// Scans an audio sample folder (`WAV`/`FLAC`/`AIFF`/`OGG`) into a [`Format::Samples`] library.
+#[must_use]
+pub fn scan_sample_folder(dir: &Path) -> Option<Library> {
+    if !dir.is_dir() {
+        return None;
+    }
+    let mut samples = collect_sample_files(dir);
+    if samples.is_empty() {
+        return None;
+    }
+    samples.sort_by_cached_key(|p| {
+        let inside = p.strip_prefix(dir).unwrap_or(p);
+        (natural(&inside.to_string_lossy()), p.clone())
+    });
+    let (name, vendor) = clean_name(&file_name(dir));
+    let stamps = index::mtime(dir)
+        .map(|t| vec![(dir.to_path_buf(), t)])
+        .unwrap_or_default();
+    let id = identity(dir, None, &samples);
+    Some(Library {
+        id,
+        offline: None,
+        moved_from: Vec::new(),
+        stamps,
+        dir: dir.to_path_buf(),
+        name,
+        vendor,
+        format: Format::Samples,
+        registered: false,
+        protection: ProtectionStatus::Open,
+        presets: samples,
+        multis: 0,
+        art: Vec::new(),
+    })
+}
+
+fn collect_sample_files(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        if !visited.insert(path_identity(&cur)) {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        let mut subdirs = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            if name.starts_with('.') {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            if meta.is_dir() {
+                subdirs.push(path);
+            } else if meta.is_file() && CORE_AUDIO.contains(&ext(&path).as_str()) {
+                out.push(path);
+            }
+        }
+        subdirs.sort();
+        stack.extend(subdirs.into_iter().rev());
+    }
+    out
+}
+
+fn classify_library_format(
+    presets: &[PathBuf],
+    uvi_bank: bool,
+    sf2_bank: bool,
+    has_nicnt: bool,
+) -> Format {
+    if uvi_bank {
+        return Format::Uvi;
+    }
+    if sf2_bank {
+        return Format::Sf2;
+    }
+    if presets.is_empty() {
+        return Format::Kontakt;
+    }
+    let mut counts = [
+        (Format::Kontra, 0usize),
+        (Format::Sfz, 0usize),
+        (Format::Sf2, 0usize),
+        (Format::DecentSampler, 0usize),
+        (Format::Hydrogen, 0usize),
+        (Format::Toontrack, 0usize),
+        (Format::Ample, 0usize),
+        (Format::Uvi, 0usize),
+        (Format::Kontakt, 0usize),
+        (Format::Samples, 0usize),
+    ];
+    for p in presets {
+        let fmt = if is_toontrack_preset_path(p) {
+            Format::Toontrack
+        } else if is_hydrogen_preset_path(p) {
+            Format::Hydrogen
+        } else if is_ample_preset_path(p) || is_ample_container_path(p) {
+            Format::Ample
+        } else {
+            match ext(p).as_str() {
+                "kontra" => Format::Kontra,
+                "sfz" => Format::Sfz,
+                "sf2" | "sf3" | "sf2p" => Format::Sf2,
+                "dspreset" => Format::DecentSampler,
+                "uvip" | "uvim" | "m5p" => Format::Uvi,
+                "nki" | "nkm" | "nkb" | "nksn" => Format::Kontakt,
+                e if CORE_AUDIO.contains(&e) => Format::Samples,
+                _ => Format::Kontakt,
+            }
+        };
+        if let Some((_, n)) = counts.iter_mut().find(|(f, _)| *f == fmt) {
+            *n += 1;
+        }
+    }
+    if let Some((best, count)) = counts
+        .into_iter()
+        .max_by_key(|&(fmt, n)| (n, usize::from(fmt == Format::Kontakt && has_nicnt)))
+        && count > 0
+    {
+        return best;
+    }
+    Format::Kontakt
 }
 
 struct Walk<'a> {
@@ -1468,6 +1737,7 @@ fn walk(dir: &Path, state: &mut Walk<'_>, presets: &mut Vec<PathBuf>, art: &mut 
     let mut visited: HashMap<PathBuf, bool> = HashMap::new();
     let mut files: HashMap<PathBuf, (bool, PathBuf)> = HashMap::new();
     let mut compound_files: HashMap<PathBuf, (bool, PathBuf)> = HashMap::new();
+    let mut ample_containers: HashMap<PathBuf, (bool, PathBuf)> = HashMap::new();
     let mut artwork: HashMap<PathBuf, (bool, PathBuf)> = HashMap::new();
     let mut stack = vec![(dir.to_path_buf(), false)];
     while let Some((dir, through_symlink)) = stack.pop() {
@@ -1527,8 +1797,12 @@ fn walk(dir: &Path, state: &mut Walk<'_>, presets: &mut Vec<PathBuf>, art: &mut 
                 continue;
             }
             state.progress.files.fetch_add(1, Ordering::Relaxed);
-            if name == "drumkit.xml" {
+            if name == "drumkit.xml" || is_ample_dbconfig_path(&path) {
                 record_best(&mut files, path, alias);
+                continue;
+            }
+            if is_ample_container_path(&path) {
+                record_best(&mut ample_containers, path, alias);
                 continue;
             }
             if is_toontrack_compound_file(&path) {
@@ -1590,6 +1864,14 @@ fn walk(dir: &Path, state: &mut Walk<'_>, presets: &mut Vec<PathBuf>, art: &mut 
                 .extend(index::mtime(&path).map(|t| (path.clone(), t)));
             art.push(path);
         }
+    }
+    if presets.is_empty() && !ample_containers.is_empty() {
+        let mut containers: Vec<PathBuf> = ample_containers
+            .into_values()
+            .map(|(_, path)| path)
+            .collect();
+        containers.sort();
+        presets.extend(containers);
     }
 }
 

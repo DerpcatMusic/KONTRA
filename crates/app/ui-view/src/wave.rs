@@ -109,7 +109,7 @@ pub(super) struct Look {
 impl Look {
     pub(super) fn of(w: &model::Widget) -> Self {
         let c = &w.colors;
-        let uvi = w.uvi_wave_view_request.as_ref().map(|r| &r.colors);
+        let uvi = w.wave_view_request.as_ref().map(|r| &r.colors);
         Self {
             table: match w.kind {
                 model::Kind::Wavetable { three_d, parallax } => Some((three_d, parallax)),
@@ -420,7 +420,7 @@ pub(super) fn cursor(
             .unwrap_or(model::Rgba::rgb(CURSOR)),
     );
     Some(place_at(
-        block(s, h).radius(0.).fill(Fill::from(ink)),
+        morf_kit::plate(ink, []).w(s).h(h).radius(0.),
         (at * w).min(w - s) as f32,
         0.0,
     ))
@@ -429,30 +429,31 @@ pub(super) fn cursor(
 /// Renders UVI `WaveView` chrome (background/axis when no peaks are loaded yet,
 /// plus optional manual sample name caption) from `req`.
 pub(super) fn uvi_overlay(
-    req: &model::UviWaveViewRequest,
+    req: &model::WaveViewRequest,
     bg: Option<model::Rgba>,
     has_peaks: bool,
     (w, h, scale): (f64, f64, f64),
 ) -> Vec<El> {
     let mut els = Vec::new();
-    if matches!(req.sample, model::UviWaveViewSample::Cleared) {
+    if matches!(req.sample, model::WaveViewSample::Cleared) {
         return els;
     }
     if !has_peaks {
         if let Some(fill) = bg.or(req.colors.sample_name_background) {
-            els.push(block(w, h).radius(0.).fill(Fill::from(super::color(fill))));
+            els.push(morf_kit::plate(super::color(fill), []).w(w).h(h).radius(0.));
         }
         let axis = req.colors.axis.unwrap_or(model::Rgba::rgb(0x4A_4A4A));
         let line_h = scale.max(1.0);
         els.push(place_at(
-            block(w, line_h)
-                .radius(0.)
-                .fill(Fill::from(super::color(axis))),
+            morf_kit::plate(super::color(axis), [])
+                .w(w)
+                .h(line_h)
+                .radius(0.),
             0.0,
             ((h - line_h) * 0.5).max(0.0) as f32,
         ));
     }
-    if let model::UviWaveViewSample::Manual(path) = &req.sample
+    if let model::WaveViewSample::Manual(path) = &req.sample
         && !path.is_empty()
     {
         let label = path.rsplit(['/', '\\']).next().unwrap_or(path);
@@ -463,16 +464,22 @@ pub(super) fn uvi_overlay(
         let tag_h = (14.0 * scale).min(h);
         if let Some(tag_bg) = req.colors.sample_name_background {
             els.push(
-                block(w, tag_h)
-                    .radius(0.)
-                    .fill(Fill::from(super::color(tag_bg))),
+                morf_kit::plate(super::color(tag_bg), [])
+                    .w(w)
+                    .h(tag_h)
+                    .radius(0.),
             );
         }
         els.push(place_at(
-            text(label.to_owned())
-                .text_size((10.0 * scale).max(7.0))
-                .fill(Fill::from(super::color(fg)))
-                .lines(1),
+            morf_kit::ink_text(
+                &kontra_design::kit(),
+                label.to_owned(),
+                morf_kit::Type::Caption,
+                morf_kit::Face::Body,
+                super::color(fg),
+            )
+            .text_size((10.0 * scale).max(7.0))
+            .lines(1),
             (4.0 * scale) as f32,
             (2.0 * scale) as f32,
         ));

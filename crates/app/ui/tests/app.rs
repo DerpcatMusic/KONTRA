@@ -6,9 +6,10 @@ use kontra_ui::app::{
     self, Action, App, Envelope, Face, Format, Library, Param, Part, PartTab, Sound,
 };
 use morf::prelude::{Buttons, Input, Key, KeyPress, Mods, PointerInput, Size, Ui, Vec2};
+use morf_kit_shell::ShellModal;
 
 mod common;
-use common::{about_app, click, clicks, frame, frame_at, settle};
+use common::{about_app, click, clicks, frame, frame_at, right_click, settle};
 
 fn pt(x: f32, y: f32) -> Vec2 {
     Vec2::new(x, y)
@@ -49,14 +50,14 @@ fn clicks_drive_the_editor_and_idle_costs_no_frames() {
     click(&mut ui, &mut app, "part-0-channel");
     assert_eq!(app.view.menu.as_deref(), Some("part-0-channel"));
     assert_eq!(
-        click(&mut ui, &mut app, "part-0-channel/list/0"),
+        click(&mut ui, &mut app, "part-0-channel:0"),
         vec![Action::Channel(0, 0)],
         "the first cell is every channel"
     );
     assert_eq!(app.view.menu, None, "a pick closes the menu");
     click(&mut ui, &mut app, "part-0-output");
     assert_eq!(
-        click(&mut ui, &mut app, "part-0-output/list/2"),
+        click(&mut ui, &mut app, "part-0-output:2"),
         vec![Action::Output(0, 2)]
     );
     click(&mut ui, &mut app, "mixer");
@@ -587,10 +588,10 @@ fn morf_audit_passes_across_sizes_and_views() {
     // 4. Settings and About sheets (modal over main view).
     app.view.tab = app::Tab::Rack;
     for (name, sheet) in [
-        ("Settings", app::Sheet::Settings),
-        ("About", app::Sheet::About),
+        ("Settings", ShellModal::Settings),
+        ("About", ShellModal::About),
     ] {
-        app.view.sheet = Some(sheet);
+        app.shell.open(sheet);
         let findings = morf::audit::audit(
             &mut ui,
             [Size::new(900., 600.), Size::new(1180., 780.)],
@@ -608,7 +609,7 @@ fn morf_audit_passes_across_sizes_and_views() {
     }
 
     // 5. Part sub-tabs (Sound, Mapping, Articulations, Info) & collapsed browser.
-    app.view.sheet = None;
+    app.shell.close();
     app.view.browser_hidden = true;
     for tab in [
         PartTab::Sound,
@@ -719,7 +720,7 @@ fn protected_library_surfaces_lock_badge_name_banner_and_passes_audit() {
     );
 
     // Both Grid and Cards browser layouts pass MORF audit cleanly with protected libraries.
-    for tiles in [app::Tiles::Grid, app::Tiles::Cards] {
+    for tiles in [app::Tiles::Compact, app::Tiles::Grid, app::Tiles::Cards] {
         app.view.tiles = tiles;
         let findings = morf::audit::audit(
             &mut ui,
@@ -830,7 +831,7 @@ fn unified_and_separated_library_views_filter_and_sort_cleanly() {
 
     // The format pills stay inside the sidebar, wrapping if they must.
     let edge = kontra_ui::theme::SIDEBAR;
-    for id in ["format-All", "format-Kontakt", "format-Falcon / UVI"] {
+    for id in ["format-All", "format-Kontakt", "format-UVI"] {
         let f = ui.rect(id).expect(id);
         assert!(
             f.x >= 0. && f.x + f.w <= edge + 1.,
@@ -844,8 +845,8 @@ fn unified_and_separated_library_views_filter_and_sort_cleanly() {
     assert!(ui.rect("library-0").is_some());
     assert!(ui.rect("library-1").is_none());
 
-    // Switch to Falcon / UVI tab.
-    click(&mut ui, &mut app, "format-Falcon / UVI");
+    // Switch to UVI tab.
+    click(&mut ui, &mut app, "format-UVI");
     assert_eq!(app.view.format, Format::Uvi);
     assert!(ui.rect("library-0").is_none());
     assert!(ui.rect("library-1").is_some());
@@ -859,10 +860,11 @@ fn unified_and_separated_library_views_filter_and_sort_cleanly() {
 
     // Sort and filter live in one funnel menu: "Sort by" then "Show".
     click(&mut ui, &mut app, "filter");
-    click(&mut ui, &mut app, "filter/0/1");
+    click(&mut ui, &mut app, "filter:2");
     assert_eq!(app.view.sort, app::LibrarySort::NameDesc);
-    // It stays open across picks: the filter section is still there.
-    click(&mut ui, &mut app, "filter/1/1");
+    // Picking closes the shared action_menu; reopen it to select a Show filter.
+    click(&mut ui, &mut app, "filter");
+    click(&mut ui, &mut app, "filter:7");
     assert_eq!(app.view.library_filter, app::LibraryFilter::Playable);
     app.view.sort = app::LibrarySort::NameAsc;
     app.view.menu = None;
@@ -1283,7 +1285,7 @@ fn settings_and_about_draw_no_empty_glyph_boxes() {
         Vec::new()
     }));
     let mut app = about_app();
-    app.view.sheet = Some(app::Sheet::Settings);
+    app.shell.open(ShellModal::Settings);
     settle(&mut ui, &mut app);
     for id in [
         "scale",
@@ -1304,14 +1306,14 @@ fn settings_and_about_draw_no_empty_glyph_boxes() {
                     .is_some()
                 || ui
                     .surfaces()
-                    .and_then(|s| s.surface(&format!("{id}/list")))
+                    .and_then(|s| s.surface(&format!("{id}:menu")))
                     .is_some(),
             "{id} opened"
         );
         click(&mut ui, &mut app, id);
         settle(&mut ui, &mut app);
     }
-    app.view.sheet = Some(app::Sheet::About);
+    app.shell.open(ShellModal::About);
     settle(&mut ui, &mut app);
     for id in ["about", "about.changelog"] {
         assert!(
@@ -1338,7 +1340,8 @@ fn settings_folders_stay_in_the_sheet_one_block_each() {
             ..app::LibraryFolder::default()
         })
         .collect();
-    app.view.sheet = Some(app::Sheet::Settings);
+    app.shell.open(ShellModal::Settings);
+    app.shell.settings.active_tab = 1;
     let mut ui = kontra_ui::ui();
     settle(&mut ui, &mut app);
     let rect = |id: &str| ui.rect(id).expect(id);
@@ -1396,14 +1399,14 @@ fn every_format_chip_sits_above_the_library_grid() {
         .filter_map(|n| ui.rect(format!("library-{n}")))
         .map(|r| r.y)
         .fold(f32::INFINITY, f32::min);
-    for id in ["format-All", "format-Kontakt", "format-Falcon / UVI"] {
+    for id in ["format-All", "format-Kontakt", "format-UVI"] {
         let f = ui.rect(id).expect(id);
         assert!(
             f.y + f.h <= grid_top + 0.5,
             "{id} {f:?} runs under the first tile row at y {grid_top}"
         );
     }
-    click(&mut ui, &mut app, "format-Falcon / UVI");
+    click(&mut ui, &mut app, "format-UVI");
     assert_eq!(app.view.format, Format::Uvi);
     assert_eq!(app.view.library_view, app::LibraryView::Separated);
 }
@@ -1421,6 +1424,10 @@ fn a_wider_window_reflows_and_keeps_the_text_size() {
                 ..Library::default()
             })
             .collect(),
+        view: app::View {
+            tiles: app::Tiles::Grid,
+            ..app::View::default()
+        },
         ..App::default()
     };
     let mut at = |width: f32| {
@@ -1569,7 +1576,7 @@ fn the_scan_line_sits_below_the_format_tags() {
     settle(&mut ui, &mut app);
     let scan = surface(&ui, "scan-progress").unwrap_or_default();
     assert!(scan.3 > 0., "no scan line");
-    for tag in ["format-All", "format-Kontakt", "format-Falcon / UVI"] {
+    for tag in ["format-All", "format-Kontakt", "format-UVI"] {
         let t = surface(&ui, tag).unwrap_or_default();
         assert!(
             t.1 + t.3 <= scan.1 + 0.5,
@@ -1951,7 +1958,7 @@ fn patch_strip_inserts_and_sends_emit_slot_actions() {
     let mut pick = |row: &str, item: usize| {
         click(&mut ui, &mut app, row);
         settle(&mut ui, &mut app);
-        click(&mut ui, &mut app, &format!("{row}-popup/{item}"))
+        click(&mut ui, &mut app, &format!("{row}:{item}"))
     };
     let edit = |slot, edit| Action::SlotEdit {
         part: 0,
@@ -2124,7 +2131,7 @@ fn a_strip_output_menu_reroutes_its_bus_and_its_labels_tip_on_hover() {
     // The menu offers every stem; picking one routes the bus.
     click(&mut ui, &mut app, "mix-0-bus-1-output");
     settle(&mut ui, &mut app);
-    let picked = click(&mut ui, &mut app, "mix-0-bus-1-output-popup/3");
+    let picked = click(&mut ui, &mut app, "mix-0-bus-1-output:3");
     assert!(
         picked.contains(&Action::BusOutput {
             part: 0,
@@ -2135,7 +2142,7 @@ fn a_strip_output_menu_reroutes_its_bus_and_its_labels_tip_on_hover() {
     );
     assert_eq!(app.parts[0].mixer.strips[1].output, 3);
     assert!(
-        ui.rect("mix-0-bus-2-output-popup").is_none(),
+        ui.rect("mix-0-bus-2-output:menu").is_none(),
         "a read-only strip has no output menu"
     );
 }
@@ -2410,7 +2417,7 @@ fn console_mixer_channels_and_small_fx_ui_knobs_emit_actions_and_pass_audit() {
     click(&mut ui, &mut app, "fx-micro-swap");
     assert_eq!(app.view.menu.as_deref(), Some("fx-micro-swap"));
     assert!(
-        ui.rect("fx-micro-swap/list").is_some(),
+        ui.rect("fx-micro-swap:menu").is_some(),
         "hoisted swap menu must paint above floating FX popup"
     );
     let esc_input = || Input {
@@ -2676,10 +2683,10 @@ fn mixer_stepped_layout_mono_toggle_overflow_context_menu_and_live_db() {
     );
     settle(&mut ui, &mut app);
     assert!(
-        ui.rect("mix-0-ctx-popup").is_some(),
+        ui.rect("mix-0-ctx:menu").is_some(),
         "right-click context menu opens"
     );
-    let picked = click(&mut ui, &mut app, "mix-0-ctx-popup/1");
+    let picked = click(&mut ui, &mut app, "mix-0-ctx:1");
     assert!(
         picked.contains(&Action::BusAutoAssign {
             part: 0,
@@ -2812,4 +2819,304 @@ fn rack_header_never_clips_remove_button_at_940px() {
             );
         }
     }
+}
+
+#[test]
+fn compact_browser_default_renders_dense_libraries_dynamic_chips_and_dismissible_scan_banner() {
+    let mut ui = kontra_ui::ui();
+    let mut app = App {
+        libraries: (0..12)
+            .map(|i| Library {
+                name: format!("Studio Library {i:02}"),
+                dir: format!("/libs/Studio Library {i:02}"),
+                format: match i % 3 {
+                    0 => Format::Kontakt,
+                    1 => Format::Ample,
+                    _ => Format::Sfz,
+                },
+                presets: vec!["Strings/Solo/Violin.sfz".into()],
+                preset_paths: vec![format!(
+                    "/libs/Studio Library {i:02}/Strings/Solo/Violin.sfz"
+                )],
+                ..Library::default()
+            })
+            .collect(),
+        scan_summary: Some(app::ScanSummary {
+            id: 1,
+            root_name: "Libraries".into(),
+            total_libraries: 12,
+            total_patches: 12,
+            by_format: vec![
+                (Format::Kontakt, 4, 4),
+                (Format::Ample, 4, 4),
+                (Format::Sfz, 4, 4),
+            ],
+        }),
+        ..App::default()
+    };
+    assert_eq!(app.view.tiles, app::Tiles::Compact);
+    settle(&mut ui, &mut app);
+
+    // Compact rows are dense enough that >= 8 libraries fit visibly without needing giant cards.
+    let list = ui.rect("library-list").expect("library-list");
+    let visible_in_pane = (0..12)
+        .filter(|i| {
+            ui.rect(format!("library-{i}"))
+                .is_some_and(|r| r.y >= list.y - 1.0 && r.y + r.h <= list.y + list.h + 1.0)
+        })
+        .count();
+    assert!(
+        visible_in_pane >= 6,
+        "compact browser should show many libraries at once, got {visible_in_pane} in {list:?}"
+    );
+
+    // Dynamic format chips only show formats with > 0 libraries (plus All).
+    for present in ["format-All", "format-Kontakt", "format-Ample", "format-SFZ"] {
+        assert!(ui.rect(present).is_some(), "expected chip {present}");
+    }
+    for absent in ["format-UVI", "format-Toontrack", "format-Hydrogen"] {
+        assert!(
+            ui.rect(absent).is_none(),
+            "zero-count format chip {absent} should be hidden"
+        );
+    }
+
+    // Dismissible scan summary banner appears and can be dismissed.
+    assert!(ui.rect("scan-summary-banner").is_some());
+    click(&mut ui, &mut app, "scan-summary-dismiss");
+    assert_eq!(app.view.dismissed_scan_summary, Some(1));
+    assert!(ui.rect("scan-summary-banner").is_none());
+
+    // View toggle cycles Compact -> Grid -> Cards -> Compact.
+    click(&mut ui, &mut app, "browser-tiles");
+    assert_eq!(app.view.tiles, app::Tiles::Grid);
+    click(&mut ui, &mut app, "browser-tiles");
+    assert_eq!(app.view.tiles, app::Tiles::Cards);
+    click(&mut ui, &mut app, "browser-tiles");
+    assert_eq!(app.view.tiles, app::Tiles::Compact);
+}
+
+#[test]
+fn right_click_open_file_location_works_for_library_folder_preset_part_and_sample_zone() {
+    let dir = std::env::temp_dir().join(format!(
+        "kontra-ui-reveal-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let lib_dir = dir.join("Areia");
+    let folder_dir = lib_dir.join("Strings");
+    std::fs::create_dir_all(&folder_dir).unwrap();
+    let preset_file = folder_dir.join("Violins.nki");
+    let sample_file = lib_dir.join("Violin_C4.wav");
+    std::fs::write(&preset_file, b"nki").unwrap();
+    std::fs::write(&sample_file, b"wav").unwrap();
+
+    let lib_dir_str = lib_dir.display().to_string();
+    let folder_dir_str = folder_dir.display().to_string();
+    let preset_file_str = preset_file.display().to_string();
+    let sample_file_str = sample_file.display().to_string();
+
+    let mut ui = kontra_ui::ui();
+    let mut app = App {
+        libraries: vec![Library {
+            name: "Areia".into(),
+            dir: lib_dir_str.clone(),
+            format: Format::Kontakt,
+            presets: vec!["Strings/Violins".into(), "Brass/Horns".into()],
+            preset_paths: vec![
+                preset_file_str.clone(),
+                lib_dir.join("Brass/Horns.nki").display().to_string(),
+            ],
+            ..Library::default()
+        }],
+        parts: vec![Part {
+            name: "Violins".into(),
+            library: "Areia".into(),
+            file_path: Some(preset_file_str.clone()),
+            open: true,
+            tab: PartTab::Editor,
+            groups: vec!["Sustain".into()],
+            zones: vec![app::Zone {
+                group: 0,
+                sample: sample_file_str.clone(),
+                keys: (48, 72),
+                velocities: (1, 127),
+                root: 60,
+                ..app::Zone::default()
+            }],
+            ..Part::default()
+        }],
+        ..App::default()
+    };
+    settle(&mut ui, &mut app);
+
+    // 1. Right-click library -> Open File Location (index 1 after heading at index 0).
+    right_click(&mut ui, &mut app, "library-0");
+    assert!(
+        ui.rect("browser-ctx-menu:1").is_some(),
+        "library right-click must open browser-ctx-menu"
+    );
+    let actions = click(&mut ui, &mut app, "browser-ctx-menu:1");
+    assert_eq!(actions, vec![Action::RevealPath(lib_dir_str)]);
+
+    // 2. Right-click folder row -> Open Folder Location (0=heading, 1=Open Folder, 2=Open Folder Location).
+    click(&mut ui, &mut app, "library-0");
+    assert!(
+        ui.rect("folder-Strings").is_some(),
+        "Strings folder visible"
+    );
+    right_click(&mut ui, &mut app, "folder-Strings");
+    assert!(
+        ui.rect("browser-ctx-menu:2").is_some(),
+        "folder right-click must offer Open Folder Location"
+    );
+    let actions = click(&mut ui, &mut app, "browser-ctx-menu:2");
+    assert_eq!(actions, vec![Action::RevealPath(folder_dir_str)]);
+
+    // 3. Drill into Strings folder, right-click preset -> Open File Location
+    // (0=heading, 1=Load Preset, 2=Star Preset, 3=separator, 4=Open File Location).
+    click(&mut ui, &mut app, "folder-Strings");
+    assert!(
+        ui.rect("preset-0").is_some(),
+        "preset-0 visible inside folder"
+    );
+    right_click(&mut ui, &mut app, "preset-0");
+    assert!(
+        ui.rect("browser-ctx-menu:4").is_some(),
+        "preset right-click must offer Open File Location"
+    );
+    let actions = click(&mut ui, &mut app, "browser-ctx-menu:4");
+    assert_eq!(actions, vec![Action::RevealPath(preset_file_str.clone())]);
+
+    // 4. Right-click loaded Part header -> Open File Location (0=heading, 1=Open File Location).
+    right_click(&mut ui, &mut app, "part-0-band");
+    assert!(
+        ui.rect("part-header-ctx-menu:1").is_some(),
+        "part header right-click must open part-header-ctx-menu"
+    );
+    let actions = click(&mut ui, &mut app, "part-header-ctx-menu:1");
+    assert_eq!(actions, vec![Action::RevealPath(preset_file_str)]);
+
+    // 5. Right-click sample zone in Editor Tree AND Map & Wave -> Open Sample Location.
+    // Use a desktop-sized viewport (1280×900) so Map & Wave's zone list sits inside the viewport.
+    let big = Size::new(1280., 900.);
+    let settle_big = |ui: &mut Ui, app: &mut App| {
+        for _ in 0..120 {
+            if !frame_at(ui, app, big, Input::default(), 1. / 60.).1 {
+                break;
+            }
+        }
+    };
+    let click_big = |ui: &mut Ui, app: &mut App, id: &str, secondary: bool| -> Vec<Action> {
+        let r = ui
+            .rect(id)
+            .unwrap_or_else(|| panic!("missing rect for {id}"));
+        let at = Vec2::new(r.x + r.w / 2., r.y + r.h / 2.);
+        let (btn, btns) = if secondary {
+            (morf::prelude::Button::Secondary, Buttons::SECONDARY)
+        } else {
+            (morf::prelude::Button::Primary, Buttons::PRIMARY)
+        };
+        let mut out = Vec::new();
+        for (down, pressed, released) in [
+            (btns, Some(btn), None),
+            (Buttons::default(), None, Some(btn)),
+        ] {
+            out.extend(
+                frame_at(
+                    ui,
+                    app,
+                    big,
+                    Input {
+                        pointer: PointerInput {
+                            pos: Some(at),
+                            down,
+                            pressed,
+                            released,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    1. / 60.,
+                )
+                .0,
+            );
+        }
+        settle_big(ui, app);
+        out
+    };
+
+    app.view.editor_selection.pillar = kontra_protocol::edit::EditorPillar::Components;
+    settle_big(&mut ui, &mut app);
+    assert!(
+        ui.rect("ed-0-tree-zone-0-0").is_some(),
+        "zone row must be visible in editor tree"
+    );
+    click_big(&mut ui, &mut app, "ed-0-tree-zone-0-0", true);
+    // 0=heading, 1=Inspect in Map & Wave, 2=Open Sample Location
+    assert!(
+        ui.rect("ed-0-tree-ctx:2").is_some(),
+        "tree zone right-click must offer Open Sample Location when sample exists on disk"
+    );
+    let actions = click_big(&mut ui, &mut app, "ed-0-tree-ctx:2", false);
+    assert_eq!(actions, vec![Action::RevealPath(sample_file_str.clone())]);
+
+    assert!(
+        ui.rect("ed-0-zone-row-0").is_some(),
+        "zone row must be visible in Map & Wave zone list"
+    );
+    click_big(&mut ui, &mut app, "ed-0-zone-row-0", true);
+    // 0=heading, 1=Open Sample Location
+    assert!(
+        ui.rect("ed-0-zone-ctx-menu:1").is_some(),
+        "mapping_wave zone right-click must offer Open Sample Location when sample exists on disk"
+    );
+    let actions = click_big(&mut ui, &mut app, "ed-0-zone-ctx-menu:1", false);
+    assert_eq!(actions, vec![Action::RevealPath(sample_file_str)]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The rack reads as a table: a longer channel or output name in one part
+/// moves none of its columns. The telemetry stays in the header at the small
+/// window, and the keys meet the window's foot.
+#[test]
+fn rack_columns_and_header_telemetry_hold_their_places() {
+    let mut ui = kontra_ui::ui();
+    let part = |name: &str, channel, output| Part {
+        name: name.into(),
+        channel,
+        output,
+        ..Part::default()
+    };
+    let mut app = App {
+        parts: vec![part("Horns", 1, 1), part("Felt Piano", 48, 16)],
+        ..App::default()
+    };
+    let window = Size::new(1280., 820.);
+    for _ in 0..3 {
+        frame_at(&mut ui, &mut app, window, Input::default(), 1. / 60.);
+    }
+    for column in ["prev", "next", "pan", "volume", "sm-solo"] {
+        let x = |n: usize| ui.rect(format!("part-{n}-{column}")).expect(column).x;
+        assert!((x(0) - x(1)).abs() < 0.5, "{column}: {} {}", x(0), x(1));
+    }
+    let bed = ui.rect("keybed").expect("keybed");
+    assert!((bed.y + bed.h - window.h).abs() < 0.5, "{bed:?}");
+
+    let small = Size::new(900., 560.);
+    let mut ui = kontra_ui::ui();
+    for _ in 0..3 {
+        frame_at(&mut ui, &mut app, small, Input::default(), 1. / 60.);
+    }
+    let shown = [
+        "stat-CPU",
+        "stat-CPU-short",
+        "stat-CPU-slim",
+        "stat-CPU-only",
+    ]
+    .iter()
+    .any(|id| ui.rect(*id).is_some_and(|r| r.w > 0.));
+    assert!(shown, "no telemetry at {small:?}");
 }

@@ -24,7 +24,8 @@ use roxmltree::Node;
 use super::{Attr, DELAY_BASE, DUAL_DELAY_MAX_S, UviModule, eff, ids, num};
 
 /// DualDelay: `[DelayTime, HighCut, LowCut, ModRate, Mix, Feedback, FeedbackRatio,
-/// InputWidth, InputRotation, Rotation, OutputWidth, OutputRotation, SyncToHost]`.
+/// InputWidth, InputRotation, Rotation, OutputWidth, OutputRotation, SyncToHost,
+/// PeakFreq, PeakGain, PeakQ, ModDepth, ModChannelOffset, DelayRatio, Interpolation]`.
 pub static DUAL_DELAY: UviModule = UviModule {
     id: ids::DUAL_DELAY,
     tag: "DualDelay",
@@ -42,11 +43,18 @@ pub static DUAL_DELAY: UviModule = UviModule {
         Attr::num("OutputWidth", 1.0),
         Attr::num("OutputRotation", 0.0),
         Attr::flag("SyncToHost"),
+        Attr::num("PeakFreq", 1000.0),
+        Attr::num("PeakGain", 0.0),
+        Attr::num("PeakQ", 1.0),
+        Attr::num("ModDepth", 0.0),
+        Attr::num("ModChannelOffset", 0.0),
+        Attr::num("DelayRatio", 0.0),
+        Attr::num("Interpolation", 1.0),
     ],
     report: dual_delay_report,
     build_effect: |p, current| {
         #[rustfmt::skip]
-        let [time, high_cut, low_cut, mod_rate, mix, feedback, ratio, in_width, in_rot, rot_deg, out_width, out_rot, synced] = *p else { return None };
+        let [time, high_cut, low_cut, mod_rate, mix, feedback, ratio, in_width, in_rot, rot_deg, out_width, out_rot, synced, _peak_freq, _peak_gain, _peak_q, mod_depth, mod_offset, _delay_ratio, _interp] = *p else { return None };
         let rot = |rad: f32| -> ir::Matrix {
             let (s, c) = rad.sin_cos();
             [[c, -s], [s, c]]
@@ -71,6 +79,11 @@ pub static DUAL_DELAY: UviModule = UviModule {
         let scale = |[top, bottom]: ir::Matrix| [top.map(|x| x * fb0), bottom.map(|x| x * fb1)];
         let time = f64::from(time).max(0.0);
         let mix = mix.clamp(0.0, 1.0);
+        let phase = if mod_depth > 0.0 {
+            mod_offset.clamp(0.0, 1.0) * 0.5
+        } else {
+            0.0
+        };
         let delay = ir::Delay {
             time: if synced > 0.5 {
                 ir::DelayTime::Beats(time as f32)
@@ -83,6 +96,7 @@ pub static DUAL_DELAY: UviModule = UviModule {
             damping_hz: high_cut,
             low_cut_hz: low_cut.max(0.0),
             rate: ir::Rate::Hz(mod_rate),
+            phase,
             ..DELAY_BASE
         };
         Some(eff(
@@ -94,10 +108,15 @@ pub static DUAL_DELAY: UviModule = UviModule {
     },
 };
 
-/// Parameters every corpus program leaves at rest (DelayRatio, ModDepth,
-/// PeakGain) are reported when set.
+/// Parameters every corpus program leaves at rest (`DelayRatio`, `ModDepth`,
+/// `PeakGain`) and non-linear `Interpolation` are reported when set.
 fn dual_delay_report(node: Node, notes: &mut Notes) -> Result<(), String> {
-    for (name, rest) in [("DelayRatio", 0.0), ("ModDepth", 0.0), ("PeakGain", 0.0)] {
+    for (name, rest) in [
+        ("DelayRatio", 0.0),
+        ("ModDepth", 0.0),
+        ("PeakGain", 0.0),
+        ("Interpolation", 1.0),
+    ] {
         if num(node, name, rest)? != rest {
             notes.add(ir::Impact::Audible, &format!("dual delay {name}"), "");
         }
@@ -162,5 +181,37 @@ mod tests {
         );
         assert!(near(d.feedback, [[0.5, 0.0], [0.0, 0.25]]));
         assert!(near(d.output, [[0.5, 0.5], [0.5, 0.5]]));
+    }
+
+    #[test]
+    fn corpus_dual_delay_attrs_are_consumed_and_mod_offset_sets_phase_when_modulated() {
+        let xml = r#"<DualDelay SyncToHost="1" DelayTime="0.5" LowCut="27.361252" HighCut="2630"
+            PeakFreq="1000" PeakGain="0" PeakQ="1" Feedback="0.41065004" Mix="1" Rotation="90"
+            InputWidth="1" OutputWidth="1" DelayRatio="0" FeedbackRatio="0" InputRotation="1"
+            OutputRotation="0" ModDepth="0" ModRate="1" ModChannelOffset="1" Interpolation="1"/>"#;
+        let doc = roxmltree::Document::parse(xml).unwrap();
+        let mut notes = Notes::default();
+        let e = load_one(doc.root_element(), &mut notes).unwrap();
+        assert!(notes.finish().is_empty());
+        let ir::EffectKind::Delay(d) = e.kind else {
+            panic!("{e:?}")
+        };
+        assert_eq!(d.phase, 0.0);
+
+        let mod_xml = r#"<DualDelay DelayTime="0.25" ModDepth="0.5" ModRate="2" ModChannelOffset="1" Interpolation="0"/>"#;
+        let mod_doc = roxmltree::Document::parse(mod_xml).unwrap();
+        let mut mod_notes = Notes::default();
+        let mod_e = load_one(mod_doc.root_element(), &mut mod_notes).unwrap();
+        let ir::EffectKind::Delay(mod_d) = mod_e.kind else {
+            panic!("{mod_e:?}")
+        };
+        assert!((mod_d.phase - 0.5).abs() < 1e-6, "{}", mod_d.phase);
+        let diags = mod_notes.finish();
+        assert!(diags.iter().any(|d| d.feature == "dual delay ModDepth"));
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.feature == "dual delay Interpolation")
+        );
     }
 }

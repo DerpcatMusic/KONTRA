@@ -49,6 +49,12 @@ const MAPPED: &[&str] = &[
     "loop_end",
     "loopend",
     "trigger",
+    "rt_decay",
+    "sw_lokey",
+    "sw_hikey",
+    "sw_last",
+    "sw_default",
+    "sw_label",
     "seq_length",
     "seq_position",
     "lorand",
@@ -75,9 +81,11 @@ const MAPPED: &[&str] = &[
 ];
 
 const XF_CC_PREFIXES: [&str; 4] = ["xfin_locc", "xfin_hicc", "xfout_locc", "xfout_hicc"];
-const CC_PREFIXES: [&str; 9] = [
+const CC_PREFIXES: [&str; 11] = [
     "locc",
     "hicc",
+    "on_locc",
+    "on_hicc",
     "xfin_locc",
     "xfin_hicc",
     "xfout_locc",
@@ -140,6 +148,9 @@ pub(crate) fn instrument(doc: &Document, base: &Path) -> ir::Instrument {
         build.notes.add(ir::Impact::Audible, feature, detail);
     }
     unmapped(&mut build.notes, &doc.control, "control");
+    for spec in controls(doc) {
+        build.cc_initials.insert(spec.cc, midi(spec.initial));
+    }
     let default_path = normalize(doc.control.get("default_path").map_or("", String::as_str));
     let dir = base.join(default_path);
     for region in &doc.regions {
@@ -160,6 +171,10 @@ fn bits_f64(v: f64) -> u64 {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum StartRuleKey {
+    Keyswitch {
+        lo: u8,
+        hi: u8,
+    },
     RoundRobin {
         scope: ir::RrScope,
         position: u8,
@@ -180,6 +195,7 @@ enum StartRuleKey {
 /// Hashable exact key for deduplicating SFZ groups in `O(1)` amortized time.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct GroupKey {
+    name: String,
     number: u32,
     off_by: Option<u32>,
     polyphony: Option<u16>,
@@ -187,8 +203,11 @@ struct GroupKey {
     veltrack: Option<u32>,
     keytrack: u64,
     trigger: Discriminant<ir::Trigger>,
+    release_decay_db: u32,
     one_shot: bool,
     start: Vec<StartRuleKey>,
+    on_cc: Vec<(u8, u8, u8)>,
+    cc_trigger_key: Option<u8>,
     #[allow(
         clippy::type_complexity,
         reason = "a filter identity key: kind, cutoff, resonance, bands, gain bits"
@@ -198,7 +217,13 @@ struct GroupKey {
 }
 
 impl GroupKey {
-    fn of(number: u32, off_by: Option<u32>, settings: &ir::Group) -> Self {
+    fn of(
+        number: u32,
+        off_by: Option<u32>,
+        settings: &ir::Group,
+        on_cc: &[(u8, u8, u8)],
+        cc_trigger_key: Option<u8>,
+    ) -> Self {
         let env = settings.envelope;
         let veltrack = settings.mods.first().and_then(|m| match m.route {
             ir::ModRoute {
@@ -212,6 +237,10 @@ impl GroupKey {
             .start
             .iter()
             .filter_map(|(_, rule)| match *rule {
+                ir::StartRule::Keyswitch { ref range } => Some(StartRuleKey::Keyswitch {
+                    lo: *range.start(),
+                    hi: *range.end(),
+                }),
                 ir::StartRule::RoundRobin {
                     scope,
                     position,
@@ -252,6 +281,7 @@ impl GroupKey {
             _ => None,
         });
         Self {
+            name: settings.name.clone(),
             number,
             off_by,
             polyphony: settings.polyphony,
@@ -267,8 +297,11 @@ impl GroupKey {
             veltrack,
             keytrack: bits_f64(settings.keytrack),
             trigger: discriminant(&settings.trigger),
+            release_decay_db: bits_f32(settings.release_decay_db),
             one_shot: settings.one_shot,
             start,
+            on_cc: on_cc.to_vec(),
+            cc_trigger_key,
             filter,
             oscillator,
         }
@@ -281,6 +314,8 @@ struct Entry {
     number: u32,
     off_by: Option<u32>,
     settings: ir::Group,
+    on_cc: Vec<(u8, u8, u8)>,
+    cc_trigger_key: Option<u8>,
     zones: Vec<ir::Zone>,
 }
 
@@ -292,6 +327,8 @@ struct Build {
     /// The voice rules of each group number that has one (its polyphony,
     /// key limit or off mode); with off_by targets, each becomes a voice group.
     limits: BTreeMap<u32, ir::VoiceGroup>,
+    default_keyswitch: Option<u8>,
+    cc_initials: BTreeMap<u8, u8>,
     notes: Notes,
 }
 
@@ -324,20 +361,47 @@ impl Build {
             (idx, hdr.map_or(0, |h| h.frames))
         };
 
-        let key = self.read(ops, &["key"], parse_midi_note);
+        // `key=-1` is the standard SFZ idiom for a region that notes cannot
+        // trigger directly (used alongside `on_loccN`/`on_hiccN`).
+        let key_disabled = raw(ops, &["key"]) == Some("-1");
+        let key = if key_disabled {
+            None
+        } else {
+            self.read(ops, &["key"], parse_midi_note)
+        };
+        let root = self
+            .read(ops, &["pitch_keycenter"], parse_midi_note)
+            .or(key)
+            .unwrap_or(60);
+
+        let trigger = self
+            .read(ops, &["trigger"], laws::trigger)
+            .unwrap_or_default();
+        let parsed_on_cc = self.on_cc_triggers(ops);
+        // SFZ / ARIA: `on_loccN`/`on_hiccN` are disregarded on release regions.
+        let on_cc = if trigger == ir::Trigger::Release {
+            Vec::new()
+        } else {
+            parsed_on_cc
+        };
+        let cc_trigger_key = (!on_cc.is_empty()).then_some(root);
+
         let lo = self
             .read(ops, &["lokey"], parse_midi_note)
             .or(key)
-            .unwrap_or(0);
+            .unwrap_or(if key_disabled { 127 } else { 0 });
         let hi = self
             .read(ops, &["hikey"], parse_midi_note)
             .or(key)
-            .unwrap_or(127);
+            .unwrap_or(if key_disabled { 0 } else { 127 });
         let [xfin_lokey, xfin_hikey, xfout_lokey, xfout_hikey] =
             ["xfin_lokey", "xfin_hikey", "xfout_lokey", "xfout_hikey"]
                 .map(|k| self.read(ops, &[k], parse_midi_note));
-        let (keys, key_fade) =
-            laws::span(lo, hi, xfin_lokey.unwrap_or(lo), xfout_hikey.unwrap_or(hi));
+        let (keys, key_fade) = if let Some(trigger_key) = cc_trigger_key {
+            (trigger_key..=trigger_key, (0, 0))
+        } else {
+            laws::span(lo, hi, xfin_lokey.unwrap_or(lo), xfout_hikey.unwrap_or(hi))
+        };
 
         let vlo = self.number(ops, &["lovel"]).map_or(0, midi);
         let vhi = self.number(ops, &["hivel"]).map_or(127, midi);
@@ -393,10 +457,7 @@ impl Build {
             velocity_fade,
             key_fade,
             crossfades,
-            root: self
-                .read(ops, &["pitch_keycenter"], parse_midi_note)
-                .or(key)
-                .unwrap_or(60),
+            root,
             tune: self.number(ops, &["transpose"]).unwrap_or(0.0)
                 + self.number(ops, &["tune"]).unwrap_or(0.0) / 100.0,
             volume_db: self.number(ops, &["volume"]).unwrap_or(0.0) as f32
@@ -407,14 +468,14 @@ impl Build {
             start: start.min(end),
             end,
             start_mod: 0,
+            one_shot: !on_cc.is_empty() && loops.is_empty(),
             loops,
-            one_shot: false,
             reverse: raw(ops, &["direction"]) == Some("reverse"),
             slot: 0,
             envelopes: Vec::new(),
         };
 
-        let mut settings = self.settings(ops);
+        let mut settings = self.settings(ops, trigger);
         if let Some(wave) = builtin_wave {
             settings.generator = Some(ir::Generator::Oscillator {
                 wave,
@@ -432,7 +493,7 @@ impl Build {
             settings.polyphony = polyphony;
         }
         self.voice_rules(ops, number, grouped.and(polyphony));
-        let index = self.entry(number, off_by, settings);
+        let index = self.entry(number, off_by, settings, on_cc, cc_trigger_key);
         if let Some(entry) = self.entries.get_mut(index) {
             entry.zones.push(zone);
         }
@@ -440,8 +501,9 @@ impl Build {
     }
 
     /// The group-level settings of a region: envelope, keytrack, trigger,
-    /// velocity tracking, round robin, controller conditions.
-    fn settings(&mut self, ops: &Opcodes) -> ir::Group {
+    /// release decay, velocity tracking, keyswitches, round robin, controller
+    /// conditions.
+    fn settings(&mut self, ops: &Opcodes, trigger: ir::Trigger) -> ir::Group {
         let mut envelope = laws::ENVELOPE;
         for (name, field) in [
             ("ampeg_delay", &mut envelope.delay),
@@ -457,15 +519,26 @@ impl Build {
         if let Some(v) = self.number(ops, &["ampeg_sustain"]) {
             envelope.sustain = laws::sustain(v);
         }
+        let rt_decay = self.number(ops, &["rt_decay"]);
+        let release_decay_db = if trigger == ir::Trigger::Release {
+            rt_decay.map_or(0.0, laws::rt_decay)
+        } else {
+            0.0
+        };
+        let name = raw(ops, &["sw_label"])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_default()
+            .to_owned();
         ir::Group {
+            name,
             envelope,
             mods: laws::velocity_track(self.number(ops, &["amp_veltrack"]).unwrap_or(100.0))
                 .into_iter()
                 .collect(),
             keytrack: self.number(ops, &["pitch_keytrack"]).unwrap_or(100.0) / 100.0,
-            trigger: self
-                .read(ops, &["trigger"], laws::trigger)
-                .unwrap_or_default(),
+            trigger,
+            release_decay_db,
             one_shot: raw(ops, &["loop_mode", "loopmode"]) == Some("one_shot"),
             start: self.start_rules(ops),
             inserts: self.filter(ops).into_iter().map(Some).collect(),
@@ -473,9 +546,51 @@ impl Build {
         }
     }
 
-    /// `seq_length` / `seq_position` and the `locc`/`hicc` pairs, all ANDed.
+    /// `sw_lokey`/`sw_hikey`/`sw_last`/`sw_default`, `seq_length`/`seq_position`,
+    /// `locc`/`hicc` pairs, and `lorand`/`hirand`, all ANDed.
     fn start_rules(&mut self, ops: &Opcodes) -> Vec<(ir::Join, ir::StartRule)> {
         let mut rules = Vec::new();
+        let sw_lo = self.read(ops, &["sw_lokey"], parse_midi_note);
+        let sw_hi = self.read(ops, &["sw_hikey"], parse_midi_note);
+        let sw_range = match (sw_lo, sw_hi) {
+            (Some(lo), Some(hi)) if lo > hi => {
+                self.notes.add(
+                    ir::Impact::Audible,
+                    "keyswitch range",
+                    format!("{lo}..{hi}"),
+                );
+                None
+            }
+            (Some(lo), Some(hi)) => Some(lo..=hi),
+            (Some(lo), None) => Some(lo..=127),
+            (None, Some(hi)) => Some(0..=hi),
+            (None, None) => None,
+        };
+        if let Some(def) = self.read(ops, &["sw_default"], parse_midi_note) {
+            if sw_range.as_ref().is_none_or(|r| r.contains(&def)) {
+                self.default_keyswitch = Some(def);
+            } else if let Some(ref r) = sw_range {
+                self.notes.add(
+                    ir::Impact::Audible,
+                    "keyswitch default",
+                    format!("{def} outside {}..={}", r.start(), r.end()),
+                );
+            }
+        }
+        if let Some(last) = self.read(ops, &["sw_last"], parse_midi_note) {
+            if sw_range.as_ref().is_none_or(|r| r.contains(&last)) {
+                rules.push((
+                    ir::Join::And,
+                    ir::StartRule::Keyswitch { range: last..=last },
+                ));
+            } else if let Some(ref r) = sw_range {
+                self.notes.add(
+                    ir::Impact::Audible,
+                    "keyswitch out of range",
+                    format!("{last} outside {}..={}", r.start(), r.end()),
+                );
+            }
+        }
         let length = self.number(ops, &["seq_length"]).map_or(1, whole);
         if length > 1 {
             let position = self
@@ -673,9 +788,44 @@ impl Build {
         }
     }
 
+    /// Parses `on_loccN`/`on_hiccN` CC-trigger ranges on a region.
+    /// `-1` is SFZ's sentinel for unassigned.
+    fn on_cc_triggers(&mut self, ops: &Opcodes) -> Vec<(u8, u8, u8)> {
+        let ccs: BTreeSet<u8> = ops
+            .keys()
+            .filter_map(|k| cc_number(k, "on_locc").or_else(|| cc_number(k, "on_hicc")))
+            .collect();
+        let mut triggers = Vec::new();
+        for cc in ccs {
+            let raw_lo = self.number(ops, &[&format!("on_locc{cc}")]);
+            let raw_hi = self.number(ops, &[&format!("on_hicc{cc}")]);
+            let active_lo = raw_lo.filter(|&v| v >= 0.0);
+            let active_hi = raw_hi.filter(|&v| v >= 0.0);
+            if active_lo.is_none() && active_hi.is_none() {
+                continue;
+            }
+            let lo = active_lo.map_or(0, midi);
+            let hi = active_hi.map_or(127, midi);
+            if lo <= hi {
+                triggers.push((cc, lo, hi));
+            } else {
+                self.notes
+                    .add(ir::Impact::Audible, "on_cc range", format!("cc{cc}"));
+            }
+        }
+        triggers
+    }
+
     /// The index of the group with these settings, made when new (`O(1)` lookup).
-    fn entry(&mut self, number: u32, off_by: Option<u32>, settings: ir::Group) -> usize {
-        let key = GroupKey::of(number, off_by, &settings);
+    fn entry(
+        &mut self,
+        number: u32,
+        off_by: Option<u32>,
+        settings: ir::Group,
+        on_cc: Vec<(u8, u8, u8)>,
+        cc_trigger_key: Option<u8>,
+    ) -> usize {
+        let key = GroupKey::of(number, off_by, &settings, &on_cc, cc_trigger_key);
         if let Some(&idx) = self.entry_index.get(&key) {
             return idx;
         }
@@ -684,6 +834,8 @@ impl Build {
             number,
             off_by,
             settings,
+            on_cc,
+            cc_trigger_key,
             zones: Vec::new(),
         });
         self.entry_index.insert(key, idx);
@@ -728,19 +880,43 @@ impl Build {
         }
         let numbers: Vec<u32> = limits.keys().copied().collect();
         let index = |n: u32| numbers.iter().position(|&x| x == n);
+        let cc_initials = &self.cc_initials;
         let groups = self
             .entries
             .into_iter()
-            .map(|e| ir::Group {
-                off_by: e.off_by.and_then(index).into_iter().collect(),
-                voice_group: index(e.number),
-                zones: e.zones,
-                ..e.settings
+            .enumerate()
+            .map(|(gi, e)| {
+                let key = e.cc_trigger_key.unwrap_or(60);
+                let group = u32::try_from(gi).ok();
+                let relays = e
+                    .on_cc
+                    .into_iter()
+                    .map(|(cc, low, high)| ir::Relay {
+                        on: ir::RelayOn::Cc {
+                            cc,
+                            low,
+                            high,
+                            initial: cc_initials.get(&cc).copied(),
+                            group,
+                        },
+                        key,
+                        velocity: Some(127),
+                        velocity_scale: None,
+                    })
+                    .collect();
+                ir::Group {
+                    off_by: e.off_by.and_then(index).into_iter().collect(),
+                    voice_group: index(e.number),
+                    relays,
+                    zones: e.zones,
+                    ..e.settings
+                }
             })
             .collect();
         let mut out = ir::Instrument {
             samples: self.samples.into_samples(),
             groups,
+            default_keyswitch: self.default_keyswitch,
             voice_groups: limits.into_values().collect(),
             diagnostics: self.notes.finish(),
             ..ir::Instrument::DEFAULT
@@ -852,6 +1028,8 @@ mod tests {
             number: 0,
             off_by: None,
             settings: ir::Group::DEFAULT,
+            on_cc: Vec::new(),
+            cc_trigger_key: None,
             zones: vec![dangling_zone()],
         });
         build.notes.add(ir::Impact::Cosmetic, "kept", "");

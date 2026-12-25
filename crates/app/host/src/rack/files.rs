@@ -150,7 +150,10 @@ fn read(
 /// ([`kontra_format_kontakt::RESOURCE_LIMIT`]); nothing for a larger file,
 /// a device or a pipe, so a script cannot make the host read without end.
 pub(super) fn bounded(path: &Path) -> Option<Vec<u8>> {
+    #[cfg(feature = "compat")]
     const LIMIT: u64 = kontra_format_kontakt::RESOURCE_LIMIT;
+    #[cfg(not(feature = "compat"))]
+    const LIMIT: u64 = 32 << 20;
     if !std::fs::metadata(path).ok()?.is_file() {
         return None;
     }

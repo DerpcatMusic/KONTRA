@@ -372,10 +372,13 @@ impl Rack {
         let slots = p.slots();
         let engine = (self.store.client(), self.rate);
         // Its library's resources are found near the instrument file.
+        #[cfg(feature = "compat")]
         let face = (
             p.faces.as_slice(),
             p.source.as_deref().or(p.path.as_deref()),
         );
+        #[cfg(not(feature = "compat"))]
+        let face = p.source.as_deref().or(p.path.as_deref());
         let started = started(plan.clone(), &slots, saved, engine, face);
         self.restarted(part, started, loaded);
     }
@@ -433,8 +436,10 @@ impl Rack {
                 },
             view,
             diagnostics,
+            #[cfg(feature = "compat")]
             snapshot_base,
         } = started;
+        #[cfg(feature = "compat")]
         if let Some(base) = snapshot_base
             && let Some(slot) = self.snapshot_bases.get_mut(part)
         {
@@ -448,8 +453,11 @@ impl Rack {
             .retain(|d| !diagnostics.iter().any(|n| same(d, n)));
         old.diagnostics.extend(diagnostics);
         // Its waveform displays keep the zone samples they show.
-        let waves = old.view.as_mut().map(|v| std::mem::take(&mut v.waves));
-        let view = view.map(|v| v.with_waves(waves.unwrap_or_default()));
+        #[cfg(feature = "compat")]
+        let view = {
+            let waves = old.view.as_mut().map(|v| std::mem::take(&mut v.waves));
+            view.map(|v| v.with_waves(waves.unwrap_or_default()))
+        };
         old.editor_state.clear_for_recall();
         let info = Part {
             recall: engine.recall_law(),
@@ -484,6 +492,7 @@ pub(super) struct Started {
     slots: crate::state::LiveSlots,
     view: Option<crate::view::View>,
     pub(super) diagnostics: Vec<ir::Diagnostic>,
+    #[cfg(feature = "compat")]
     pub(super) snapshot_base: Option<Arc<kontra_format_kontakt::SnapshotBase>>,
 }
 
@@ -496,7 +505,8 @@ pub(super) fn started(
     slots: &crate::state::LiveSlots,
     saved: Vec<Saved>,
     (client, rate): (kontra_stream::StreamClient, u32),
-    (faces, path): (&[Option<crate::ui::Face>], Option<&Path>),
+    #[cfg(feature = "compat")] (faces, path): (&[Option<crate::ui::Face>], Option<&Path>),
+    #[cfg(not(feature = "compat"))] path: Option<&Path>,
 ) -> Started {
     let slots = put_slots(&mut plan, slots, rate);
     for (script, saved) in plan.scripts.iter_mut().zip(saved) {
@@ -504,13 +514,19 @@ pub(super) fn started(
     }
     let mut engine = Box::new(Engine::new(Arc::new(plan), client.clone(), rate));
     super::requests::init_tables(&mut engine, &client);
-    let pages: Vec<Option<kontra_lua::Ui>> = faces.iter().map(|_| None).collect();
-    let view = crate::view::View::of(faces, &pages, &engine, path);
+    #[cfg(feature = "compat")]
+    let view = {
+        let pages: Vec<Option<kontra_lua::Ui>> = faces.iter().map(|_| None).collect();
+        crate::view::View::of(faces, &pages, &engine, path)
+    };
+    #[cfg(not(feature = "compat"))]
+    let view = crate::view::View::of(&[], &engine, path);
     Started {
         engine,
         slots,
         view,
         diagnostics: Vec::new(),
+        #[cfg(feature = "compat")]
         snapshot_base: None,
     }
 }

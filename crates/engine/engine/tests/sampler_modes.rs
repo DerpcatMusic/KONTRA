@@ -1,49 +1,71 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+//! Engine-level integration proofs for sampler source modes:
+//! Vintage S1200/MP60, Beat Machine, Time Machine 1/2/Pro, Tone Machine,
+//! HQI interpolation quality, and Wavetable Mod Oscillator shapes.
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    reason = "integration tests assert loudly on fixture setup"
+)]
+
+mod common;
 
 use std::f32::consts::TAU;
 use std::sync::Arc;
 
+use common::{RATE, make_sample, spectral_centroid_hz};
 use kontra_behaviour::source_mode;
-use kontra_engine::{Engine, Event, Group, Plan, Region, Timed, Zone};
-use kontra_events::HostNote;
-use kontra_ir::{self as ir, held_key};
-use kontra_stream::{BlobKey, Encoding, LoadRequest, MemSource, SampleFmt, Store, StoreConfig};
-use kontra_time::SampleTime;
-use kontra_voice::{
-    Inharmonic, ModOsc, ModOscKind, PERIOD, Quality, Read, SIZE, Shape, Shaper, Side, Table, Unit,
-    Warp,
+use kontra_engine::{
+    Engine, Event, Group, HostNote, Plan, SampleTime, Timed, Zone,
+    ir::{self, held_key},
 };
-
-const RATE: u32 = 48_000;
+use kontra_stream::{Sample, Store, StoreConfig};
+use kontra_voice::{
+    Inharmonic, ModOsc, ModOscKind, PERIOD, Quality, Read, Region, SIZE, Shape, Shaper, Side,
+    Table, Unit, Warp,
+};
 
 fn make_tone_sample(
     store: &mut Store,
     frames: usize,
-    f: impl Fn(usize) -> f32,
-) -> Arc<kontra_stream::Sample> {
-    let fmt = SampleFmt {
-        encoding: Encoding::F32,
-        channels: 1,
-    };
-    let mut bytes = Vec::with_capacity(frames * 4);
-    for i in 0..frames {
-        bytes.extend_from_slice(&f(i).to_le_bytes());
+    sample_fn: impl Fn(usize) -> f32,
+) -> Arc<Sample> {
+    make_sample(store, "<mode-test>", frames, sample_fn)
+}
+
+fn rms(x: &[f32]) -> f32 {
+    let s: f64 = x.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+    (s / x.len().max(1) as f64).sqrt() as f32
+}
+
+#[test]
+fn source_mode_held_hashes_match_ir_held_key() {
+    let table = [
+        (source_mode::KEY_SOURCE_MODE, "$ENGINE_PAR_SOURCE_MODE"),
+        (source_mode::KEY_HQI_MODE, "$ENGINE_PAR_HQI_MODE"),
+        (source_mode::KEY_TM_LEGATO, "$ENGINE_PAR_TM_LEGATO"),
+        (
+            source_mode::KEY_TMPRO_KEEP_FORMANTS,
+            "$ENGINE_PAR_TMPRO_KEEP_FORMANTS",
+        ),
+        (source_mode::KEY_SMOOTH, "$ENGINE_PAR_SMOOTH"),
+        (source_mode::KEY_FORMANT, "$ENGINE_PAR_FORMANT"),
+        (source_mode::KEY_GRAIN_LENGTH, "$ENGINE_PAR_GRAIN_LENGTH"),
+        (
+            source_mode::KEY_ENVELOPE_ORDER,
+            "$ENGINE_PAR_ENVELOPE_ORDER",
+        ),
+        (source_mode::KEY_FORMANT_SHIFT, "$ENGINE_PAR_FORMANT_SHIFT"),
+        (source_mode::KEY_SLICE_ATTACK, "$ENGINE_PAR_SLICE_ATTACK"),
+        (source_mode::KEY_SLICE_RELEASE, "$ENGINE_PAR_SLICE_RELEASE"),
+        (
+            source_mode::KEY_S1200_FILTER_MODE,
+            "$ENGINE_PAR_S1200_FILTER_MODE",
+        ),
+    ];
+    for (constant, name) in table {
+        assert_eq!(constant, held_key(name), "hash mismatch for {name}");
     }
-    store
-        .load_many_now(vec![LoadRequest {
-            key: BlobKey {
-                file: "<mode-test>".into(),
-                offset: 0,
-                fmt,
-            },
-            source: Arc::new(MemSource::new(fmt, bytes)),
-            frames: frames as u64,
-            pin: std::iter::once(0..frames as u64).collect(),
-        }])
-        .into_iter()
-        .next()
-        .unwrap()
-        .unwrap()
 }
 
 fn note_on(key: u8) -> Timed<Event> {
@@ -187,77 +209,6 @@ fn render_with_store(
         engine.process(&mut out[start..end], &[]);
     }
     out.into_iter().map(|f| f[0]).collect()
-}
-
-fn rms(x: &[f32]) -> f32 {
-    let s: f64 = x.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
-    (s / x.len().max(1) as f64).sqrt() as f32
-}
-
-fn spectral_centroid_hz(x: &[f32], rate: u32) -> f64 {
-    let n = x.len().min(2048);
-    let mut num = 0.0;
-    let mut den = 0.0;
-    for k in 1..n / 2 {
-        let mut re = 0.0;
-        let mut im = 0.0;
-        let w = std::f64::consts::TAU * k as f64 / n as f64;
-        for (i, &v) in x.iter().take(n).enumerate() {
-            let hann = 0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / n as f64).cos();
-            let sample = f64::from(v) * hann;
-            let (s, c) = (w * i as f64).sin_cos();
-            re += sample * c;
-            im -= sample * s;
-        }
-        let mag = (re * re + im * im).sqrt();
-        let hz = k as f64 * f64::from(rate) / n as f64;
-        num += hz * mag;
-        den += mag;
-    }
-    if den > 0.0 { num / den } else { 0.0 }
-}
-
-#[test]
-fn source_mode_held_hashes_match_ir_held_key() {
-    assert_eq!(
-        source_mode::KEY_SOURCE_MODE,
-        held_key("$ENGINE_PAR_SOURCE_MODE")
-    );
-    assert_eq!(source_mode::KEY_HQI_MODE, held_key("$ENGINE_PAR_HQI_MODE"));
-    assert_eq!(
-        source_mode::KEY_TM_LEGATO,
-        held_key("$ENGINE_PAR_TM_LEGATO")
-    );
-    assert_eq!(
-        source_mode::KEY_TMPRO_KEEP_FORMANTS,
-        held_key("$ENGINE_PAR_TMPRO_KEEP_FORMANTS")
-    );
-    assert_eq!(source_mode::KEY_SMOOTH, held_key("$ENGINE_PAR_SMOOTH"));
-    assert_eq!(source_mode::KEY_FORMANT, held_key("$ENGINE_PAR_FORMANT"));
-    assert_eq!(
-        source_mode::KEY_GRAIN_LENGTH,
-        held_key("$ENGINE_PAR_GRAIN_LENGTH")
-    );
-    assert_eq!(
-        source_mode::KEY_ENVELOPE_ORDER,
-        held_key("$ENGINE_PAR_ENVELOPE_ORDER")
-    );
-    assert_eq!(
-        source_mode::KEY_FORMANT_SHIFT,
-        held_key("$ENGINE_PAR_FORMANT_SHIFT")
-    );
-    assert_eq!(
-        source_mode::KEY_SLICE_ATTACK,
-        held_key("$ENGINE_PAR_SLICE_ATTACK")
-    );
-    assert_eq!(
-        source_mode::KEY_SLICE_RELEASE,
-        held_key("$ENGINE_PAR_SLICE_RELEASE")
-    );
-    assert_eq!(
-        source_mode::KEY_S1200_FILTER_MODE,
-        held_key("$ENGINE_PAR_S1200_FILTER_MODE")
-    );
 }
 
 #[test]
@@ -909,4 +860,87 @@ fn wavetable_mod_oscillator_plays_all_wave_shapes_not_sine_only() {
         }
         let _ = ir::ModOscKind::Off;
     }
+}
+
+mod hqi_interpolation {
+    use std::f64::consts::TAU;
+
+    use crate::common::{
+        RATE, build_prepared_engine as build_engine, on_ch as note_on,
+        render_blocks_pos as render_blocks, sine_sample, zone_for,
+    };
+    use kontra_engine::ir;
+
+    #[test]
+    fn hqi_selector_produces_distinct_standard_high_perfect_interpolation() {
+        let frames = 4096usize;
+        // 7 kHz sine transposed up +7 semitones (~10.5 kHz, well below Nyquist so
+        // exact analytical ground truth exists, yet steep enough that Linear,
+        // 4-pt Cubic Hermite, and 8-pt Windowed Sinc differ sharply).
+        let base_hz = 7_000.0;
+        let sample = sine_sample(0, base_hz, 0.8, frames);
+
+        let render_hqi = |quality: ir::Interpolation| {
+            let mut group = ir::Group {
+                envelope: ir::Envelope::GATE,
+                zones: vec![zone_for(0, 0..=127, 60, frames as u64)],
+                ..ir::Group::DEFAULT
+            };
+            group.set_interpolation(quality);
+            let inst = ir::Instrument {
+                samples: vec![sample.ir.clone()],
+                groups: vec![group],
+                ..ir::Instrument::DEFAULT
+            };
+            let (mut engine, _store) = build_engine(&inst, std::slice::from_ref(&sample.source));
+            render_blocks(&mut engine, 1024, 256, &[note_on(0, 0, 67, 1.0)])
+        };
+
+        let out_std = render_hqi(ir::Interpolation::Standard);
+        let out_high = render_hqi(ir::Interpolation::High);
+        let out_perf = render_hqi(ir::Interpolation::Perfect);
+
+        // Compare against the exact analytical transposed sine wave in the steady region.
+        let step = (7.0f64 / 12.0).exp2();
+        let rms_err = |buf: &[[f32; 2]]| -> f64 {
+            let slice = &buf[128..896];
+            let sum: f64 = slice
+                .iter()
+                .enumerate()
+                .map(|(i, f)| {
+                    let n = (i + 128) as f64;
+                    let expected = (TAU * base_hz * step * n / f64::from(RATE)).sin() * 0.8;
+                    (f64::from(f[0]) - expected).powi(2)
+                })
+                .sum();
+            (sum / slice.len() as f64).sqrt()
+        };
+
+        let err_std = rms_err(&out_std);
+        let err_high = rms_err(&out_high);
+        let err_perf = rms_err(&out_perf);
+
+        let diff = |a: &[[f32; 2]], b: &[[f32; 2]]| -> f32 {
+            a[128..896]
+                .iter()
+                .zip(&b[128..896])
+                .fold(0.0f32, |m, (x, y)| m.max((x[0] - y[0]).abs()))
+        };
+        assert!(
+            diff(&out_std, &out_high) > 1e-3,
+            "Standard vs High must differ: err_std={err_std}, err_high={err_high}"
+        );
+        assert!(
+            diff(&out_high, &out_perf) > 1e-4,
+            "High vs Perfect must differ: err_high={err_high}, err_perf={err_perf}"
+        );
+        assert!(
+            err_perf < err_high && err_high < err_std,
+            "Expected strictly decreasing interpolation error Perfect < High < Standard, got perf={err_perf:.6}, high={err_high:.6}, std={err_std:.6}"
+        );
+    }
+
+    // ============================================================================
+    // 2. CC #64 Sustain Pedal Modes, All Notes/Sounds Off, Per-Group MIDI Ch, Seq Only
+    // ============================================================================
 }

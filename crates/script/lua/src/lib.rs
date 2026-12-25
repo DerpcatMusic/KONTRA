@@ -4,10 +4,11 @@
 //! only while a callback runs (an `mlua` scope borrowing the host), so no
 //! unsafe code holds the engine.
 //!
-//! The Luau heap lives in [`alloc`]'s arena: mlua 0.12 allocates through the
-//! Rust global allocator, so this crate installs [`alloc::Routed`] as that
-//! allocator. A binary linking this crate takes it; a second
-//! `#[global_allocator]` fails to link.
+//! The Luau heap may live in [`alloc`]'s arena: mlua 0.12 allocates through
+//! the Rust global allocator, so binaries/cdylibs that want arena routing
+//! install [`alloc::Routed`] as their `#[global_allocator]` (or enable the
+//! opt-in `routed-allocator` feature). As a library crate, `kontra-lua` never
+//! hijacks the embedder's global allocator by default.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -33,11 +34,28 @@ pub use runtime::{
 };
 pub use ui::{Ui, UiRevisions, Widget};
 
-// With `system-allocator` (the host's heap-profile example) the binary brings
-// its own measuring allocator and Luau uses the system heap.
-#[cfg(not(feature = "system-allocator"))]
+// Never hijack an embedder's global allocator by default: install `Routed`
+// only when explicitly opted in via `routed-allocator` or inside this crate's
+// own unit tests (unless `system-allocator` is also active).
+#[cfg(all(
+    any(feature = "routed-allocator", test),
+    not(feature = "system-allocator")
+))]
 #[global_allocator]
 static ROUTED: alloc::Routed = alloc::Routed;
+
+/// Zero-sized static error returned when an audio-mode interrupt aborts a
+/// runaway script inside a non-yieldable C call (avoids `format!` / `String`).
+#[derive(Debug)]
+struct AudioScriptTimeout;
+
+impl std::fmt::Display for AudioScriptTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("script ran too long")
+    }
+}
+
+impl std::error::Error for AudioScriptTimeout {}
 
 const PRELUDE: &str = include_str!("prelude.lua");
 /// The UI widget classes beyond the generic widget (`widgets.lua`).
@@ -505,7 +523,8 @@ impl Compiled {
                 )| {
                     RUN_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
                     let raw_sliced = SLICED.with(std::cell::Cell::take);
-                    let child_sliced = suspended && raw_sliced;
+                    let timed_out = interrupt::is_audio_timed_out();
+                    let child_sliced = suspended && raw_sliced && !timed_out;
                     let _ = lend_end.with(|lent| {
                         lent.active_cb_id = prev_cb;
                         lent.context = if prev_cb == 0 {
@@ -516,7 +535,7 @@ impl Compiled {
                         if let Some(slot) = lent.slots.get_mut(usize::from(slot_idx)).filter(|s| {
                             s.generation == slot_gen && !matches!(s.running, Running::Idle)
                         }) {
-                            if suspended {
+                            if suspended && !timed_out {
                                 if child_sliced {
                                     let spent = checkpoints_end
                                         .load(Ordering::Relaxed)
@@ -590,7 +609,12 @@ impl Compiled {
             // bytes so OOM stays deterministic without spilling to System.
             machine.arena.reserve(HEADROOM.max(2 * live));
             let free = machine.arena.free_bytes();
-            let arena_ceiling = live.saturating_add(free.saturating_sub(1 << 20));
+            // Keep Luau's soft memory_limit strictly below half the arena's
+            // free bytes (minus 512 KiB) so mlua's catchable MemoryError fires
+            // before TLSF padding/fragmentation could return null and trigger
+            // mlua 0.12.2's `handle_alloc_error` abort.
+            let headroom = (free / 2).saturating_sub(512 << 10);
+            let arena_ceiling = live.saturating_add(headroom);
             let limit = MEMORY
                 .max(3 * live)
                 .min(arena_ceiling.max(live + (256 << 10)));
@@ -843,9 +867,13 @@ fn sandbox() -> mlua::Result<(Lua, Arc<AtomicU32>, Arc<AtomicU32>)> {
     let count = Arc::clone(&checkpoints);
     let limit = Arc::new(AtomicU32::new(LOAD_CHECKPOINTS));
     let current_limit = Arc::clone(&limit);
+    let audio_timeout = mlua::Error::ExternalError(Arc::new(AudioScriptTimeout));
     lua.set_interrupt(move |lua| {
         let used = count.fetch_add(interrupt::stride(), Ordering::Relaxed);
         if used > current_limit.load(Ordering::Relaxed) {
+            if alloc::is_audio_mode() {
+                return Err(audio_timeout.clone());
+            }
             let mut at = format!("script ran too long ({used} checkpoints), at");
             for level in 0..6 {
                 let here = lua.inspect_stack(level, |d| {
@@ -986,6 +1014,7 @@ struct RunMode;
 impl Drop for RunMode {
     fn drop(&mut self) {
         DEADLINE.with(|d| d.set(None));
+        interrupt::end_audio_budget();
         interrupt::set_past(false);
         interrupt::set_stride(interrupt::STRIDE);
     }
@@ -1274,7 +1303,15 @@ impl LuaMachine {
     /// start order across deferred `spawn()` threads and pre-registered `run()`
     /// slots suspended on their first yield.
     fn collect_spawned(&mut self, context: u64, ui: bool) {
-        let Some(queued) = self.entries.spawned.clone().filter(|q| q.raw_len() > 0) else {
+        if self
+            .entries
+            .spawned
+            .as_ref()
+            .is_none_or(|q| q.raw_len() == 0)
+        {
+            return;
+        }
+        let Some(queued) = self.entries.spawned.take() else {
             return;
         };
         for n in 1..=queued.raw_len() {
@@ -1349,6 +1386,7 @@ impl LuaMachine {
             }
         }
         let _ = queued.clear();
+        self.entries.spawned = Some(queued);
     }
 
     /// Abandoned Lua frames never unwind their widget ownership.
@@ -1428,6 +1466,7 @@ impl Machine for LuaMachine {
         let began = std::time::Instant::now();
         DEADLINE.with(|d| d.set(ui.then(|| began + self.block_left.max(MIN_SLICE))));
         let _mode = RunMode;
+        interrupt::begin_audio_budget(from, UI_CHECKPOINTS);
         interrupt::set_past(false);
         interrupt::set_stride(if ui { SLICE_STRIDE } else { interrupt::STRIDE });
         let (Some(call), Some(globals)) = (&self.host, &self.entries.globals) else {
@@ -1461,32 +1500,44 @@ impl Machine for LuaMachine {
         DEADLINE.with(|d| d.set(None));
         RUN_DEPTH.with(|d| d.set(0));
         let sliced = SLICED.with(std::cell::Cell::take);
+        let audio_timed_out = interrupt::take_audio_timeout();
         self.sync_midi_flags();
         self.collect_spawned(context, ui);
-        let step = match (resumed, thread.status()) {
-            (Ok(Value::Nil), ThreadStatus::Resumable) if sliced => {
-                let spent = self.checkpoints.load(Ordering::Relaxed);
-                if let Some(slot) = self.slot(co) {
-                    slot.used = spent;
-                }
-                Step::Yield
+        let step = if audio_timed_out {
+            if let Some(scopes) = &self.entries.route_scopes {
+                Self::clear_route_scope(scopes, &thread);
             }
-            (Ok(waited), ThreadStatus::Resumable) => {
-                if let Some(slot) = self.slot(co).filter(|_| ui) {
-                    slot.used = 1;
+            self.faults.bad_code += 1;
+            use std::fmt::Write;
+            self.faults.last_error.clear();
+            let _ = self.faults.last_error.write_str("script ran too long");
+            Step::Done
+        } else {
+            match (resumed, thread.status()) {
+                (Ok(Value::Nil), ThreadStatus::Resumable) if sliced => {
+                    let spent = self.checkpoints.load(Ordering::Relaxed);
+                    if let Some(slot) = self.slot(co) {
+                        slot.used = spent;
+                    }
+                    Step::Yield
                 }
-                Step::Wait(number(&waited).unwrap_or(0.0).max(0.0) as u64)
-            }
-            (Ok(_), _) => Step::Done,
-            (Err(e), _) => {
-                if let Some(scopes) = &self.entries.route_scopes {
-                    Self::clear_route_scope(scopes, &thread);
+                (Ok(waited), ThreadStatus::Resumable) => {
+                    if let Some(slot) = self.slot(co).filter(|_| ui) {
+                        slot.used = 1;
+                    }
+                    Step::Wait(number(&waited).unwrap_or(0.0).max(0.0) as u64)
                 }
-                self.faults.bad_code += 1;
-                use std::fmt::Write;
-                self.faults.last_error.clear();
-                let _ = write!(self.faults.last_error, "{e}");
-                Step::Done
+                (Ok(_), _) => Step::Done,
+                (Err(e), _) => {
+                    if let Some(scopes) = &self.entries.route_scopes {
+                        Self::clear_route_scope(scopes, &thread);
+                    }
+                    self.faults.bad_code += 1;
+                    use std::fmt::Write;
+                    self.faults.last_error.clear();
+                    let _ = write!(self.faults.last_error, "{e}");
+                    Step::Done
+                }
             }
         };
         if let Some(slot) = self.slots.get_mut(usize::from(co.index())) {
@@ -1519,14 +1570,17 @@ impl Machine for LuaMachine {
 
     fn cancel(&mut self, co: CoId) {
         let _arena = self.arena.audio();
-        let scopes = self.entries.route_scopes.clone();
-        if let Some(slot) = self.slot(co) {
+        if let Some(slot) = self
+            .slots
+            .get_mut(usize::from(co.index()))
+            .filter(|s| s.generation == co.generation() && !matches!(s.running, Running::Idle))
+        {
             let thread = match &slot.running {
                 Running::Resident => slot.resident.as_ref(),
                 Running::Spawned(thread) => Some(thread),
                 Running::Idle => None,
             };
-            if let (Some(scopes), Some(thread)) = (&scopes, thread) {
+            if let (Some(scopes), Some(thread)) = (&self.entries.route_scopes, thread) {
                 Self::clear_route_scope(scopes, thread);
             }
             slot.running = Running::Idle;

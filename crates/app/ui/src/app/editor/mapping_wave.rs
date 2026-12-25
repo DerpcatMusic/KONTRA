@@ -1,0 +1,2433 @@
+//! Mapping and lane editing: flush square panes, split by single hairlines.
+//!
+//! - Toolbar: `MAPPING | LANE EDIT`, key zoom (or fold all lanes) and `Auto-Map`.
+//! - `MAPPING`: Key×Velocity grid with a 1:1 piano beneath it, then the selected zone's
+//!   waveform with loop, crossfade and slice markers.
+//! - `LANE EDIT`: one waveform lane per zone on a shared time ruler and `PanZoom`.
+//! - Inspector: the zone's properties as a two-column table, then the zone list. A right-click on
+//!   a zone offers **"Open Sample Location"** (`Action::RevealPath`).
+//!
+//! The pane helpers at the end of this file ([`panes`], [`stacked`], [`head`], [`flush_well`]) are
+//! what the FX, parameter and script views are built from too.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use kontra_design::{
+    Keys, ScalarVal as EditorVal, ZoneBox, keyboard, mapping_grid_ranged, seam, tally,
+};
+use kontra_protocol::edit::{
+    EditOp, EditScope, EditorSelection, EditorSnapshot, EditorZone, LoopMode,
+};
+use morf::geometry::Point;
+use morf::prelude::*;
+use morf_kit::AxisScale;
+use morf_kit::behavior::{Cx, DragValue, PanZoom, Span as PanSpan, View as PanView};
+use morf_kit::container::{cells, strip, strip_nowrap};
+use morf_kit::{Face, Role, Skin, Tokens, Tone, Type, activated, label, rule};
+use morf_kit_controls::{ToggleStyle, Variant, bar_slider, button, segmented};
+use morf_kit_data::signal_plot::{Plot, PlotSignal, PlotView, RULER, signal_plot};
+use morf_kit_data::{axis, guide_line, nodes, ruler, shade, splitter, tiles};
+use morf_kit_entry::{EntryOpts, entry};
+use morf_kit_overlay::{MenuItem, context_menu, heading, item, separator};
+
+use super::super::Action;
+use super::tree::existing_sample_path;
+use super::widgets::{
+    WorkbenchUiState, drag_tx_id, emit_edit, format_pan, kit_btn_danger, kit_btn_ghost,
+    kit_btn_primary, kit_btn_soft, kit_toggle, plot_style, selected_group,
+};
+use crate::keyboard::note_name;
+
+const ENVELOPE_POINTS: usize = 512;
+const MODE_LABELS: [&str; 2] = ["MAPPING", "LANE EDIT"];
+const LOOP_MODES: [&str; 4] = ["Off", "Fwd", "Ping", "1-Shot"];
+const ZOOM_MODES: [&str; 3] = ["Fit", "Tight", "Full"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum ViewMode {
+    #[default]
+    Mapping,
+    LaneEdit,
+}
+
+impl ViewMode {
+    const fn index(self) -> usize {
+        match self {
+            Self::Mapping => 0,
+            Self::LaneEdit => 1,
+        }
+    }
+
+    const fn from_index(i: usize) -> Self {
+        if i == 1 {
+            Self::LaneEdit
+        } else {
+            Self::Mapping
+        }
+    }
+}
+
+struct MappingWaveLocal {
+    mode: ViewMode,
+    inspector_split: f32,
+    map_zoom_mode: usize,
+    drag_accum_x: f32,
+    drag_accum_y: f32,
+    collapsed_lanes: HashSet<usize>,
+    piano_playing: Option<u8>,
+}
+
+impl Default for MappingWaveLocal {
+    fn default() -> Self {
+        Self {
+            mode: ViewMode::Mapping,
+            inspector_split: 0.7,
+            map_zoom_mode: 0,
+            drag_accum_x: 0.0,
+            drag_accum_y: 0.0,
+            collapsed_lanes: HashSet::new(),
+            piano_playing: None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct ZoneListMenuState {
+    open: bool,
+    zone: usize,
+    pos: Point,
+}
+
+#[derive(Clone, Debug)]
+enum ZoneListCtxAction {
+    RevealSample(String),
+    TogglePurge(usize, bool),
+    RemoveZone(usize),
+}
+
+#[derive(Clone, Debug)]
+struct KeyswitchInfo {
+    note: u8,
+    group_name: String,
+    is_active_group: bool,
+}
+
+#[allow(clippy::too_many_lines)]
+pub(super) fn view(
+    ui: &mut Ui,
+    t: &Tokens,
+    snap: &EditorSnapshot,
+    part: usize,
+    selection: &mut EditorSelection,
+    state: &mut WorkbenchUiState,
+    out: &mut Vec<Action>,
+) -> El {
+    let part_u8 = u8::try_from(part).unwrap_or(0);
+    let grp = selected_group(selection);
+    let group_zones: Vec<&EditorZone> = snap.zones.iter().filter(|z| z.group == grp).collect();
+    let selected_zone_idx = match selection.scope {
+        EditScope::Zone { group, zone, .. }
+            if group == grp && group_zones.iter().any(|z| z.index == zone) =>
+        {
+            Some(zone)
+        }
+        _ => group_zones.first().map(|z| z.index),
+    };
+    let selected_zone =
+        selected_zone_idx.and_then(|zi| group_zones.iter().copied().find(|z| z.index == zi));
+
+    // Pull per-part local workbench view state out so `&mut Ui` stays freely borrowable.
+    let local_id = Id::from(format!("ed-{part}-mw-local"));
+    let mut local = std::mem::take(ui.local::<MappingWaveLocal>(local_id));
+
+    // --- Inbound OS File Drop on Mapping Grid ---
+    let drop_id = format!("ed-{part}-map-grid");
+    if let Some(dropped) = ui.dropped_files(&drop_id) {
+        let paths: Vec<String> = dropped
+            .into_iter()
+            .filter_map(|p| p.to_str().map(str::to_owned))
+            .collect();
+        if paths.len() == 1 {
+            if let Some(path) = paths.into_iter().next() {
+                emit_edit(
+                    out,
+                    part,
+                    0,
+                    EditOp::AddZone {
+                        group: grp,
+                        path,
+                        key_lo: 36,
+                        key_hi: 84,
+                        root: 60,
+                        vel_lo: 1,
+                        vel_hi: 127,
+                    },
+                );
+            }
+        } else if paths.len() > 1 {
+            state.automap_paths = paths;
+            state.automap_open = true;
+        }
+    }
+
+    // Reset waveform PanZoom viewport when switching group/zone.
+    if let Some(z) = selected_zone {
+        let zone_key = (grp, z.index);
+        if state.wave_view_zone != Some(zone_key) {
+            state.wave_view = PanView::default();
+            state.wave_view_zone = Some(zone_key);
+        }
+    }
+
+    // Compute active octave range and extract keyswitch notes from all groups.
+    let keyswitches = extract_keyswitches(snap, grp);
+    let (view_lo, view_hi) = compute_octave_span(&group_zones, &keyswitches, local.map_zoom_mode);
+
+    // --- 1. Top Compact Mode & Action Toolbar ---
+    let mut mode_idx = local.mode.index();
+    let mode_seg = segmented(
+        ui,
+        t,
+        &format!("ed-{part}-mw-mode"),
+        &mut mode_idx,
+        &MODE_LABELS,
+    )
+    .neutral()
+    .el();
+    local.mode = ViewMode::from_index(mode_idx);
+
+    let path_entry_id = format!("ed-{part}-zone-add-path");
+    let (automap_el, automap_hit) =
+        kit_btn_primary(ui, t, format!("ed-{part}-automap"), "Auto-Map");
+    if automap_hit {
+        state.automap_open = !state.automap_open;
+        if state.automap_open && state.automap_paths.is_empty() {
+            state.automap_paths = group_zones
+                .iter()
+                .filter(|z| !z.sample_name.is_empty())
+                .map(|z| z.sample_name.clone())
+                .collect();
+        }
+    }
+
+    let mode_aux_el = match local.mode {
+        ViewMode::Mapping => {
+            let zoom_lbl = format!(
+                "{} {}–{}",
+                ZOOM_MODES
+                    .get(local.map_zoom_mode)
+                    .copied()
+                    .unwrap_or("Fit"),
+                note_name(view_lo),
+                note_name(view_hi),
+            );
+            let (z_el, z_hit) = kit_btn_ghost(ui, t, format!("ed-{part}-mw-zoom"), &zoom_lbl);
+            if z_hit {
+                local.map_zoom_mode = (local.map_zoom_mode + 1) % ZOOM_MODES.len();
+            }
+            z_el
+        }
+        ViewMode::LaneEdit => {
+            let all_collapsed = !group_zones.is_empty()
+                && group_zones
+                    .iter()
+                    .all(|z| local.collapsed_lanes.contains(&z.index));
+            let lbl = if all_collapsed { "Unfold" } else { "Fold" };
+            let (c_el, c_hit) = kit_btn_ghost(ui, t, format!("ed-{part}-mw-lanes-toggle"), lbl);
+            if c_hit {
+                if all_collapsed {
+                    local.collapsed_lanes.clear();
+                } else {
+                    for z in &group_zones {
+                        local.collapsed_lanes.insert(z.index);
+                    }
+                }
+            }
+            c_el
+        }
+    };
+
+    let toolbar = head(t, [mode_seg, mode_aux_el], [automap_el]);
+
+    // --- 2. Optional Auto-Map preview ---
+    let automap_el_opt = state
+        .automap_open
+        .then(|| automap_modal(ui, t, part, grp, state, out))
+        // `Map` and `Cancel` close it: leave this frame's layout without it.
+        .filter(|_| state.automap_open);
+    let automap_id = format!("ed-{part}-automap-pane");
+    let automap_h = match &automap_el_opt {
+        Some(_) => ui.rect(&automap_id).map_or(0.0, |r| r.h),
+        None => 0.0,
+    };
+    let stage_h = stage_height(ui, t, part) - automap_h;
+
+    // --- 3. Stage | inspector ---
+    let split_body_id = format!("ed-{part}-mw-split-body");
+    let body_w = ui.rect(&split_body_id).map_or(880.0, |r| r.w.max(360.0));
+    let (_, split_handle) = splitter(
+        ui,
+        t,
+        &format!("ed-{part}-mw-split"),
+        &mut local.inspector_split,
+        body_w,
+        0.24,
+        true,
+    );
+
+    let ctx_state_key = format!("ed-{part}-zone-ctx-state");
+
+    let center_view = match local.mode {
+        ViewMode::Mapping => build_mapping_stage(
+            ui,
+            t,
+            part,
+            part_u8,
+            grp,
+            &drop_id,
+            &group_zones,
+            selected_zone,
+            (view_lo, view_hi),
+            &keyswitches,
+            stage_h,
+            selection,
+            state,
+            &mut local,
+            out,
+        ),
+        ViewMode::LaneEdit => build_lane_edit_stage(
+            ui,
+            t,
+            part,
+            part_u8,
+            grp,
+            &group_zones,
+            selected_zone,
+            (view_lo, view_hi),
+            &keyswitches,
+            &ctx_state_key,
+            stage_h,
+            selection,
+            state,
+            &mut local,
+            out,
+        ),
+    };
+
+    let right_inspector = build_right_inspector(
+        ui,
+        t,
+        part,
+        part_u8,
+        grp,
+        &path_entry_id,
+        &ctx_state_key,
+        &group_zones,
+        selected_zone,
+        stage_h,
+        selection,
+        state,
+        out,
+    );
+
+    // Shared right-click context menu for Zone List & Lane Edit headers ("Open Sample Location").
+    let zone_menu_el = build_zone_context_menu(ui, t, part, grp, &ctx_state_key, &group_zones, out);
+
+    let center_pane = center_view.grow(1.0).min_w(0);
+    let right_pane = right_inspector
+        .w(Len::Pct(
+            ((1.0 - local.inspector_split) * 100.0).clamp(24.0, 44.0),
+        ))
+        .min_w(t.size.control * 11.0)
+        .shrink(0);
+
+    let split_body = row![center_pane, split_handle, right_pane]
+        .align(Align::Stretch)
+        .id(&split_body_id);
+
+    // Persist local workbench state back into `ui.local`.
+    *ui.local::<MappingWaveLocal>(local_id) = local;
+
+    let mut page_items: Vec<El> = vec![toolbar];
+    if let Some(modal) = automap_el_opt {
+        page_items.push(modal.id(automap_id));
+    }
+    page_items.push(split_body);
+
+    match zone_menu_el {
+        Some(menu_el) => stack![stacked(t, page_items), menu_el],
+        None => stacked(t, page_items),
+    }
+}
+
+fn try_add_zone(
+    ui: &mut Ui,
+    path_entry_id: &str,
+    part: usize,
+    grp: usize,
+    zone_count: usize,
+    state: &mut WorkbenchUiState,
+    out: &mut Vec<Action>,
+) {
+    let trimmed = state.add_zone_path.trim();
+    if trimmed.is_empty() {
+        ui.focus(path_entry_id);
+        state.add_zone_hint = Some("Enter a path or drop files on the grid".into());
+    } else {
+        let next_key = u8::try_from((36 + zone_count * 4).min(115)).unwrap_or(60);
+        emit_edit(
+            out,
+            part,
+            0,
+            EditOp::AddZone {
+                group: grp,
+                path: trimmed.to_owned(),
+                key_lo: next_key,
+                key_hi: next_key.saturating_add(11).min(127),
+                root: next_key,
+                vel_lo: 1,
+                vel_hi: 127,
+            },
+        );
+        state.add_zone_path.clear();
+        state.add_zone_hint = None;
+    }
+}
+
+/// Extracts keyswitch MIDI notes declared in group `start_rule_summary` strings (e.g. `"KS C1"`).
+fn extract_keyswitches(snap: &EditorSnapshot, active_grp: usize) -> Vec<KeyswitchInfo> {
+    let mut out = Vec::new();
+    for g in &snap.groups {
+        let upper = g.start_rule_summary.to_ascii_uppercase();
+        if (upper.contains("KS") || upper.contains("KEY"))
+            && let Some(note) = parse_note_hint(&g.start_rule_summary)
+        {
+            out.push(KeyswitchInfo {
+                note,
+                group_name: g.name.clone(),
+                is_active_group: g.index == active_grp,
+            });
+        }
+    }
+    out
+}
+
+/// Computes an octave-snapped `(lo, hi)` MIDI range matching KODA's zoomed mapping view.
+fn compute_octave_span(
+    zones: &[&EditorZone],
+    keyswitches: &[KeyswitchInfo],
+    zoom_mode: usize,
+) -> (u8, u8) {
+    if zoom_mode >= 2 {
+        return (0, 127);
+    }
+    let mut lo = zones.iter().map(|z| z.key_lo).min().unwrap_or(36);
+    let mut hi = zones.iter().map(|z| z.key_hi).max().unwrap_or(96);
+    if zoom_mode == 0 {
+        for ks in keyswitches {
+            if ks.note < lo && lo.saturating_sub(ks.note) <= 36 {
+                lo = ks.note;
+            }
+            if ks.note > hi && ks.note.saturating_sub(hi) <= 24 {
+                hi = ks.note;
+            }
+        }
+    }
+    let mut oct_lo = lo - (lo % 12);
+    let mut oct_hi = (hi - (hi % 12) + 11).min(127);
+    // Guarantee at least 3 full octaves so tiles and keyboard remain readable.
+    while oct_hi.saturating_sub(oct_lo) < 35 {
+        if oct_lo >= 12 {
+            oct_lo -= 12;
+        } else if oct_hi + 12 <= 127 {
+            oct_hi = (oct_hi + 12).min(127);
+        } else {
+            break;
+        }
+    }
+    (oct_lo, oct_hi)
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn build_mapping_stage(
+    ui: &mut Ui,
+    t: &Tokens,
+    part: usize,
+    part_u8: u8,
+    grp: usize,
+    grid_id: &str,
+    zones: &[&EditorZone],
+    selected_zone: Option<&EditorZone>,
+    (view_lo, view_hi): (u8, u8),
+    keyswitches: &[KeyswitchInfo],
+    stage_h: f32,
+    selection: &mut EditorSelection,
+    state: &mut WorkbenchUiState,
+    local: &mut MappingWaveLocal,
+    out: &mut Vec<Action>,
+) -> El {
+    let selected_idx = selected_zone.map(|z| z.index);
+    let key_span = f32::from(view_hi.saturating_sub(view_lo) + 1).max(1.0);
+    let piano_h = t.size.control * 2.0;
+    let wave_h = (stage_h * 0.22).clamp(t.size.control * 3.5, t.size.control * 7.0);
+    let slice_rows = selected_zone.map_or(0.0, |z| if z.slices.is_empty() { 1.0 } else { 2.0 });
+    let grid_h = (stage_h
+        - t.size.line
+        - piano_h
+        - wave_h
+        - slice_rows * (head_h(t) + t.stroke.hairline)
+        - t.space.xxs)
+        .max(t.size.control * 6.0);
+
+    // 1. Interactive 2D Key × Velocity Grid (`kontra_design::mapping_grid_ranged`)
+    let zone_boxes: Vec<(ZoneBox, Color)> = zones
+        .iter()
+        .map(|z| {
+            let tint = t.tone(if z.purged { Tone::Dim } else { Tone::Accent });
+            let tint = if Some(z.index) == selected_idx {
+                tint
+            } else {
+                tint.mix(t.tone(Tone::Well), 0.4)
+            };
+            (
+                ZoneBox {
+                    index: z.index,
+                    key_lo: z.key_lo,
+                    key_hi: z.key_hi,
+                    vel_lo: z.vel_lo,
+                    vel_hi: z.vel_hi,
+                },
+                tint,
+            )
+        })
+        .collect();
+
+    let (base_grid, clicked_zone) = mapping_grid_ranged(
+        ui,
+        grid_id,
+        &zone_boxes,
+        (view_lo, view_hi),
+        selected_idx,
+        grid_h,
+    );
+    if let Some(hit) = clicked_zone {
+        selection.scope = EditScope::Zone {
+            part: part_u8,
+            group: grp,
+            zone: hit,
+        };
+    }
+
+    // Live drag-to-reposition selected zone directly on the Mapping Grid.
+    if ui.active(grid_id) {
+        let delta = ui.drag_delta_px(grid_id);
+        if (delta.x != 0.0 || delta.y != 0.0)
+            && let (Some(z), Some(rect)) = (selected_zone, ui.rect(grid_id))
+            && rect.w > 1.0
+            && rect.h > 1.0
+        {
+            local.drag_accum_x += delta.x;
+            local.drag_accum_y += delta.y;
+            let px_per_key = rect.w / key_span;
+            let px_per_vel = rect.h / 127.0;
+
+            if px_per_key > 0.5 && local.drag_accum_x.abs() >= px_per_key {
+                let step = (local.drag_accum_x / px_per_key).trunc() as i16;
+                local.drag_accum_x -= f32::from(step) * px_per_key;
+                let span_k = z.key_hi.saturating_sub(z.key_lo);
+                let next_lo = (i16::from(z.key_lo) + step)
+                    .clamp(0, i16::from(127u8.saturating_sub(span_k)))
+                    as u8;
+                let next_hi = next_lo.saturating_add(span_k).min(127);
+                let next_root = (i16::from(z.root) + step).clamp(0, 127) as u8;
+                if next_lo != z.key_lo || next_hi != z.key_hi {
+                    emit_edit(
+                        out,
+                        part,
+                        drag_tx_id(part, 10, grp, z.index),
+                        EditOp::SetZoneKeyRange {
+                            group: grp,
+                            zone: z.index,
+                            lo: next_lo,
+                            hi: next_hi,
+                            root: next_root,
+                        },
+                    );
+                }
+            }
+
+            if px_per_vel > 0.25 && local.drag_accum_y.abs() >= px_per_vel * 2.0 {
+                let step = -(local.drag_accum_y / px_per_vel).trunc() as i16;
+                local.drag_accum_y += f32::from(step) * px_per_vel;
+                let span_v = z.vel_hi.saturating_sub(z.vel_lo);
+                let next_lo = (i16::from(z.vel_lo) + step)
+                    .clamp(1, i16::from(127u8.saturating_sub(span_v)))
+                    as u8;
+                let next_hi = next_lo.saturating_add(span_v).min(127);
+                if next_lo != z.vel_lo || next_hi != z.vel_hi {
+                    emit_edit(
+                        out,
+                        part,
+                        drag_tx_id(part, 11, grp, z.index),
+                        EditOp::SetZoneVelRange {
+                            group: grp,
+                            zone: z.index,
+                            lo: next_lo,
+                            hi: next_hi,
+                        },
+                    );
+                }
+            }
+        }
+    } else {
+        local.drag_accum_x = 0.0;
+        local.drag_accum_y = 0.0;
+    }
+
+    // Horizontal velocity gridlines (v=96, 64, 32) + keyswitch strip + selected root-note dot.
+    let mut grid_layers: Vec<El> = vec![base_grid];
+    let hair_c = t.tone(Tone::Hairline);
+    for vel in [96u8, 64, 32] {
+        let y = 1.0 - f32::from(vel) / 127.0;
+        grid_layers.push(guide_line(
+            Arc::from([(0.0, y), (1.0, y)]),
+            hair_c,
+            t.stroke.hairline,
+            true,
+        ));
+    }
+
+    // Keyswitch vertical bands at the bottom edge of the mapping grid.
+    let ks_tiles: Vec<[f32; 4]> = keyswitches
+        .iter()
+        .filter(|ks| ks.note >= view_lo && ks.note <= view_hi)
+        .map(|ks| {
+            let x0 = f32::from(ks.note - view_lo) / key_span;
+            let x1 = f32::from(ks.note - view_lo + 1) / key_span;
+            [x0, x1, 0.94, 1.0]
+        })
+        .collect();
+    if !ks_tiles.is_empty() {
+        grid_layers.push(tiles(t, Arc::from(ks_tiles), Tone::Danger).pass_through());
+    }
+
+    // Root-note dot on the selected zone (matching KODA's unobstructed mapping canvas).
+    if let Some(z) = selected_zone
+        && z.root >= view_lo
+        && z.root <= view_hi
+    {
+        let rx = (f32::from(z.root - view_lo) + 0.5) / key_span;
+        let ry = (1.0 - f32::from(z.vel_lo).max(4.0) / 127.0).clamp(0.06, 0.94);
+        grid_layers.push(nodes(t, vec![(rx, ry)], Tone::Ink, Some(0)));
+    }
+
+    let grid_stack = stack(grid_layers).h(grid_h);
+
+    // 2. Top Chromatic Pitch Ruler aligned 1:1 with the Mapping Grid.
+    let show_half_oct = (view_hi - view_lo) <= 48;
+    let mut key_ticks: Vec<(f32, String)> = Vec::new();
+    for k in view_lo..=view_hi {
+        let pc = k % 12;
+        if pc == 0 || (show_half_oct && pc == 6) {
+            let pos = f32::from(k - view_lo) / key_span;
+            key_ticks.push((pos, note_name(k)));
+        }
+    }
+    let key_ruler = ruler(t, key_ticks).h(t.size.line);
+
+    // 3. 1:1 Aligned Octave Piano Strip directly underneath the Mapping Grid!
+    let piano_el = build_aligned_piano(
+        ui,
+        t,
+        &format!("ed-{part}-map-piano"),
+        zones,
+        selected_zone,
+        (view_lo, view_hi),
+        keyswitches,
+        part_u8,
+        grp,
+        selection,
+        &mut local.piano_playing,
+        piano_h,
+    );
+
+    // Left Velocity Axis (`127..1`) precisely aligned to `grid_h` between ruler & piano spacers.
+    let vel_ticks: Vec<(f32, String)> = [127u8, 96, 64, 32, 1]
+        .into_iter()
+        .map(|v| (1.0 - f32::from(v) / 127.0, v.to_string()))
+        .collect();
+    let vel_col = col![
+        spacer().h(t.size.line),
+        axis(t, vel_ticks, true).h(grid_h),
+        spacer().h(piano_h),
+    ]
+    .align(Align::End)
+    .shrink(0);
+
+    let aligned_map_col = col![key_ruler, grid_stack, piano_el]
+        .align(Align::Stretch)
+        .grow(1.0)
+        .min_w(0);
+
+    let mut items = vec![flush_well(
+        t,
+        [row![vel_col, aligned_map_col].align(Align::Start)],
+    )];
+    if let Some(zone) = selected_zone {
+        items.extend(build_pinned_waveform_strip(
+            ui, t, part, grp, zone, wave_h, state, out,
+        ));
+    }
+    stacked(t, items)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_aligned_piano(
+    ui: &mut Ui,
+    t: &Tokens,
+    id: &str,
+    zones: &[&EditorZone],
+    selected_zone: Option<&EditorZone>,
+    (view_lo, view_hi): (u8, u8),
+    keyswitches: &[KeyswitchInfo],
+    part_u8: u8,
+    grp: usize,
+    selection: &mut EditorSelection,
+    piano_playing: &mut Option<u8>,
+    height: f32,
+) -> El {
+    let mut spans: Vec<(Vec<(u8, u8)>, Color)> = Vec::new();
+    if let Some(z) = selected_zone {
+        spans.push((vec![(z.key_lo, z.key_hi)], t.tone(Tone::Ink)));
+    }
+    let all_ranges: Vec<(u8, u8)> = zones.iter().map(|z| (z.key_lo, z.key_hi)).collect();
+    if !all_ranges.is_empty() {
+        spans.push((all_ranges, t.tone(Tone::Accent)));
+    }
+
+    let switches: Vec<(u8, Color)> = keyswitches
+        .iter()
+        .map(|ks| {
+            let col = if ks.is_active_group {
+                t.tone(Tone::Danger)
+            } else {
+                t.tone(Tone::Dim)
+            };
+            (ks.note, col)
+        })
+        .collect();
+
+    let mut names: Vec<(u8, String)> = keyswitches
+        .iter()
+        .map(|ks| (ks.note, format!("Keyswitch · {}", ks.group_name)))
+        .collect();
+    if let Some(z) = selected_zone {
+        names.push((
+            z.root,
+            format!("Root · {}", short_sample_name(&z.sample_name, z.index)),
+        ));
+    }
+
+    let mut held = Vec::new();
+    if let Some(n) = *piano_playing {
+        held.push(n);
+    }
+
+    let keys = Keys {
+        range: (view_lo, view_hi),
+        held,
+        spans,
+        switches,
+        names,
+        ..Keys::default()
+    };
+
+    let resp = keyboard(ui, id, &keys, piano_playing, height);
+    for (note, down) in resp.changed {
+        if down && let Some(hit) = zones.iter().find(|z| note >= z.key_lo && note <= z.key_hi) {
+            selection.scope = EditScope::Zone {
+                part: part_u8,
+                group: grp,
+                zone: hit.index,
+            };
+        }
+    }
+    resp.el.h(height).shrink(0)
+}
+
+/// The selected zone's rows under the map: name and slice actions, waveform, slice list.
+#[allow(clippy::too_many_arguments)]
+fn build_pinned_waveform_strip(
+    ui: &mut Ui,
+    t: &Tokens,
+    part: usize,
+    grp: usize,
+    zone: &EditorZone,
+    plot_h: f32,
+    state: &mut WorkbenchUiState,
+    out: &mut Vec<Action>,
+) -> Vec<El> {
+    let plot_id = format!("ed-{part}-wave-plot-{}", zone.index);
+    let pan_zoom = PanZoom::timeline(PanSpan::UNIT).min_span(0.02);
+    let _ = Cx::new(ui).run(plot_id.as_str(), &pan_zoom, &mut state.wave_view);
+
+    let mut rows = slice_rows(ui, t, part, grp, zone, state, out);
+    let plot_el = build_zone_waveform_plot(
+        t,
+        &plot_id,
+        zone,
+        wave_window(state),
+        Some(state.wave_slice_norm),
+        plot_h,
+    );
+    rows.insert(1, flush_well(t, [plot_el]));
+    rows
+}
+
+/// The visible part of the sample, `0..=1`.
+fn wave_window(state: &WorkbenchUiState) -> [f32; 2] {
+    let lo = state.wave_view.x.lo.clamp(0.0, 1.0);
+    let hi = state.wave_view.x.hi.clamp(lo + 1e-4, 1.0);
+    [lo as f32, hi as f32]
+}
+
+/// Zone name with its zoom and slice actions, then one button per slice.
+fn slice_rows(
+    ui: &mut Ui,
+    t: &Tokens,
+    part: usize,
+    grp: usize,
+    zone: &EditorZone,
+    state: &mut WorkbenchUiState,
+    out: &mut Vec<Action>,
+) -> Vec<El> {
+    let frames = zone.end.max(zone.loop_end).max(1);
+    let (mut actions, chips) = build_slice_controls(ui, t, part, grp, zone, frames, state, out);
+
+    let [lo, hi] = wave_window(state);
+    let zoom = 1.0 / (hi - lo).max(0.02);
+    if zoom > 1.02 {
+        let (fit_el, fit_hit) = kit_btn_ghost(
+            ui,
+            t,
+            format!("ed-{part}-wave-fit-{}", zone.index),
+            &format!("Fit {}×", format_zoom(zoom)),
+        );
+        if fit_hit {
+            state.wave_view = PanView::default();
+        }
+        actions.insert(0, fit_el);
+    }
+
+    let name = caption(
+        t,
+        short_sample_name(&zone.sample_name, zone.index),
+        Tone::Ink,
+    )
+    .shrink(1.0)
+    .tip(zone.sample_name.clone());
+    let mut rows = vec![head(t, [name], actions)];
+    if !chips.is_empty() {
+        rows.push(strip(t, chips).pad((t.space.s, t.space.xxs)));
+    }
+    rows
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn build_lane_edit_stage(
+    ui: &mut Ui,
+    t: &Tokens,
+    part: usize,
+    part_u8: u8,
+    grp: usize,
+    zones: &[&EditorZone],
+    selected_zone: Option<&EditorZone>,
+    (view_lo_key, view_hi_key): (u8, u8),
+    keyswitches: &[KeyswitchInfo],
+    ctx_state_key: &str,
+    stage_h: f32,
+    selection: &mut EditorSelection,
+    state: &mut WorkbenchUiState,
+    local: &mut MappingWaveLocal,
+    out: &mut Vec<Action>,
+) -> El {
+    let selected_idx = selected_zone.map(|z| z.index);
+    let max_frames = zones
+        .iter()
+        .map(|z| z.end.max(z.loop_end))
+        .max()
+        .unwrap_or(48_000)
+        .max(1);
+
+    // Synchronized horizontal PanZoom across all zone lanes (anchored on selected lane + any hovered lane).
+    let pan_zoom = PanZoom::timeline(PanSpan::UNIT).min_span(0.02);
+    for z in zones {
+        let lid = format!("ed-{part}-wave-plot-{}", z.index);
+        let _ = Cx::new(ui).run(lid.as_str(), &pan_zoom, &mut state.wave_view);
+    }
+
+    let [view_lo, view_hi] = wave_window(state);
+    let track_w = t.size.control * 9.0;
+
+    // Shared DAW Timeline Ruler (ms assuming 48 kHz display units).
+    let total_ms = f64::from(max_frames) / 48.0;
+    let time_ticks: Vec<(f32, String)> = (0..=6)
+        .map(|i| {
+            let u = i as f32 / 6.0;
+            let norm = view_lo + u * (view_hi - view_lo);
+            let ms = (f64::from(norm) * total_ms).round() as u32;
+            (u, format!("{ms} ms"))
+        })
+        .collect();
+    let time_ruler = ruler(t, time_ticks).h(t.size.line);
+
+    let ruler_row = row![
+        spacer().w(track_w).fixed(),
+        seam(),
+        time_ruler.grow(1.0).min_w(0)
+    ]
+    .align(Align::Stretch);
+
+    // Stacked Collapsible Per-Zone DAW Waveform Lanes.
+    let mut lane_rows: Vec<El> = Vec::with_capacity(zones.len());
+    for z in zones {
+        let is_sel = selected_idx == Some(z.index);
+        let collapsed = local.collapsed_lanes.contains(&z.index);
+        let lane_hdr_id = format!("ed-{part}-lane-hdr-{}", z.index);
+
+        if activated(ui, &lane_hdr_id) {
+            selection.scope = EditScope::Zone {
+                part: part_u8,
+                group: grp,
+                zone: z.index,
+            };
+        }
+        if ui.clicked_with(&lane_hdr_id, Button::Secondary) {
+            selection.scope = EditScope::Zone {
+                part: part_u8,
+                group: grp,
+                zone: z.index,
+            };
+            let pos = ui
+                .last_pointer()
+                .map_or(Point::new(0.0, 0.0), |p| Point::new(p.x, p.y));
+            let ctx = ui.local::<ZoneListMenuState>(ctx_state_key);
+            ctx.open = true;
+            ctx.zone = z.index;
+            ctx.pos = pos;
+        }
+
+        let (fold_el, fold_hit) = kit_btn_ghost(
+            ui,
+            t,
+            format!("ed-{part}-lane-fold-{}", z.index),
+            if collapsed { "+" } else { "-" },
+        );
+        if fold_hit {
+            if collapsed {
+                local.collapsed_lanes.remove(&z.index);
+            } else {
+                local.collapsed_lanes.insert(z.index);
+            }
+        }
+
+        let (purge_el, purge_hit) = kit_toggle(
+            ui,
+            t,
+            format!("ed-{part}-lane-{}-purge", z.index),
+            "P",
+            z.purged,
+            ToggleStyle::neutral(),
+        );
+        if purge_hit {
+            emit_edit(
+                out,
+                part,
+                0,
+                EditOp::SetZonePurged {
+                    group: grp,
+                    zone: z.index,
+                    purged: !z.purged,
+                },
+            );
+        }
+
+        let short = short_sample_name(&z.sample_name, z.index);
+        let range = format!(
+            "{} {}–{} {}–{}",
+            note_name(z.root),
+            note_name(z.key_lo),
+            note_name(z.key_hi),
+            z.vel_lo,
+            z.vel_hi,
+        );
+        let name_el =
+            row![caption(t, short, if z.purged { Tone::Dim } else { Tone::Ink },).shrink(1.0)]
+                .align(Align::Center)
+                .grow(1.0)
+                .min_w(0)
+                .id(&lane_hdr_id)
+                .control(A11y::new(
+                    format!("Select lane zone {}", z.index + 1),
+                    "button",
+                ))
+                .tip(z.sample_name.clone());
+        let title = cells(t, [fold_el, name_el, purge_el]).align(Align::Center);
+        let title = if is_sel {
+            Skin::new(Role::Control).apply(t, title)
+        } else {
+            title
+        };
+
+        if collapsed {
+            let range_el = mono(t, range, Tone::Dim);
+            lane_rows.push(
+                row![
+                    title.w(track_w).fixed(),
+                    seam(),
+                    strip_nowrap(t, [range_el]).pad((t.space.s, 0.0))
+                ]
+                .align(Align::Stretch),
+            );
+            continue;
+        }
+
+        // Collapsible DAW Lane Body: left mini mix controls + right live `signal_plot` with loop overlay.
+        let (vol_el, vol_v, vol_c) = compact_drag(
+            ui,
+            t,
+            format!("ed-{part}-lane-{}-vol", z.index),
+            "Vol",
+            f64::from(z.volume_db),
+            (-60.0, 12.0, 0.0, 0),
+            &format!("{:+.1}", z.volume_db),
+        );
+        let (pan_el, pan_v, pan_c) = compact_drag(
+            ui,
+            t,
+            format!("ed-{part}-lane-{}-pan", z.index),
+            "Pan",
+            f64::from(z.pan),
+            (-1.0, 1.0, 0.0, 0),
+            &format_pan(f64::from(z.pan)),
+        );
+        if vol_c || pan_c {
+            emit_edit(
+                out,
+                part,
+                drag_tx_id(part, 14, grp, z.index),
+                EditOp::SetZoneMix {
+                    group: grp,
+                    zone: z.index,
+                    volume_db: vol_v as f32,
+                    pan: pan_v as f32,
+                    tune_semitones: z.tune_semitones,
+                    reverse: z.reverse,
+                },
+            );
+        }
+
+        let track = col![
+            title,
+            strip_nowrap(t, [mono(t, range, Tone::Dim)])
+                .pad((t.space.s, 0.0))
+                .h(t.size.control),
+            rule(t),
+            vol_el,
+            rule(t),
+            pan_el
+        ]
+        .align(Align::Stretch)
+        .w(track_w)
+        .fixed();
+
+        let plot_id = format!("ed-{part}-wave-plot-{}", z.index);
+        let plot_h = t.size.control * 4.0 + 2.0 * t.stroke.hairline;
+        let plot_el = build_zone_waveform_plot(
+            t,
+            &plot_id,
+            z,
+            [view_lo, view_hi],
+            is_sel.then_some(state.wave_slice_norm),
+            plot_h,
+        )
+        .grow(1.0)
+        .min_w(0);
+
+        lane_rows.push(
+            row![track, seam(), flush_well(t, [plot_el]).grow(1.0).min_w(0)].align(Align::Stretch),
+        );
+    }
+
+    let slices =
+        selected_zone.map_or_else(Vec::new, |z| slice_rows(ui, t, part, grp, z, state, out));
+    let piano_h = t.size.control * 2.0;
+    let lanes_h = stage_h
+        - t.size.line
+        - piano_h
+        - slices.len() as f32 * (head_h(t) + t.stroke.hairline)
+        - t.space.xs;
+
+    let piano_el = build_aligned_piano(
+        ui,
+        t,
+        &format!("ed-{part}-lane-piano"),
+        zones,
+        selected_zone,
+        (view_lo_key, view_hi_key),
+        keyswitches,
+        part_u8,
+        grp,
+        selection,
+        &mut local.piano_playing,
+        piano_h,
+    );
+    let lanes = beside_thumb(t, stacked(t, lane_rows))
+        .max_h(lanes_h.max(t.size.control * 6.0))
+        .scroll_y()
+        .id(format!("ed-{part}-lanes-scroll"));
+
+    let rows = [beside_thumb(t, ruler_row), lanes]
+        .into_iter()
+        .chain(slices)
+        .chain([piano_el]);
+    stacked(t, rows)
+}
+
+/// The upper edge of the peak envelope inside `[lo, hi]`, in plot fractions: `x` across, `y` down
+/// from `mid` by at most `reach`. Never more than [`ENVELOPE_POINTS`] points, each the loudest of
+/// the peaks it covers.
+fn envelope(peaks: &[f32], [lo, hi]: [f32; 2], mid: f32, reach: f32) -> Arc<[(f32, f32)]> {
+    let Some(last) = peaks.len().checked_sub(1).filter(|&l| l > 0) else {
+        return Arc::from([]);
+    };
+    let first = (lo * last as f32).floor() as usize;
+    let end = ((hi * last as f32).ceil() as usize).min(last);
+    let step = (end - first).div_ceil(ENVELOPE_POINTS).max(1);
+    let span = (hi - lo).max(1e-4);
+    (first..=end)
+        .step_by(step)
+        .map(|i| {
+            let loudest = peaks
+                .iter()
+                .skip(i)
+                .take(step)
+                .fold(0.0_f32, |a, p| a.max(p.abs()))
+                .min(1.0);
+            let x = (i as f32 / last as f32 - lo) / span;
+            (x.clamp(0.0, 1.0), mid - loudest * reach)
+        })
+        .collect()
+}
+
+/// Builds a live `signal_plot` with `zone.peaks`, translucent amber Loop Region & Crossfade ramp,
+/// Sample Start/End markers, and dashed Slice markers — preserving explicit height in scroll panes.
+fn build_zone_waveform_plot(
+    t: &Tokens,
+    plot_id: &str,
+    zone: &EditorZone,
+    view_range: [f32; 2],
+    head: Option<f32>,
+    plot_h: f32,
+) -> El {
+    let frames = zone.end.max(zone.loop_end).max(1);
+    let time_axis = AxisScale::linear(0.0, f64::from(frames));
+    let [view_lo, view_hi] = view_range;
+    let span = (view_hi - view_lo).max(1e-4);
+    let to_screen_x = |norm: f32| (norm - view_lo) / span;
+
+    let start_norm = time_axis.place(f64::from(zone.start)) as f32;
+    let end_norm = time_axis.place(f64::from(zone.end)) as f32;
+    let loop_s_norm = time_axis.place(f64::from(zone.loop_start)) as f32;
+    let loop_e_norm = time_axis.place(f64::from(zone.loop_end)) as f32;
+
+    let mut x_ticks = vec![(start_norm, "S".to_owned()), (end_norm, "E".to_owned())];
+    if zone.loop_end > zone.loop_start {
+        x_ticks.push((loop_s_norm, "LS".to_owned()));
+        x_ticks.push((loop_e_norm, "LE".to_owned()));
+    }
+
+    let plot = Plot {
+        view: PlotView {
+            time: [view_lo, view_hi],
+            ..PlotView::default()
+        },
+        points: Vec::new(),
+        evaluate: Box::new(|_| 0.5),
+        signal: Some(PlotSignal::Wave {
+            samples: Arc::new(Vec::new()),
+            side: None,
+            duration: 1.0,
+            reference: None,
+        }),
+        x_ticks,
+        y_ticks: Vec::new(),
+        head,
+        ..Plot::default()
+    };
+
+    let base_plot = signal_plot(plot_id, plot_style(t, Tone::Accent), plot)
+        .min_h(plot_h)
+        .h(plot_h)
+        .shrink(0);
+
+    // Marks span the plot below its ruler.
+    let top_y = (RULER / plot_h).min(0.5);
+    let bot_y = 1.0_f32;
+    let mut layers = vec![base_plot];
+    let mid = f32::midpoint(top_y, bot_y);
+    let upper = envelope(&zone.peaks, view_range, mid, (bot_y - top_y) * 0.45);
+    if upper.len() > 1 {
+        let lower: Arc<[(f32, f32)]> = upper.iter().map(|&(x, y)| (x, 2.0 * mid - y)).collect();
+        for half in [upper, lower] {
+            layers.push(shade(t, half, mid, Tone::Accent, 0.55));
+        }
+    }
+
+    // 1. Loop Region + Crossfade ramp + crisp top bar & edge handles.
+    if zone.loop_end > zone.loop_start && !matches!(zone.loop_mode, LoopMode::OneShot) {
+        let lx0 = to_screen_x(loop_s_norm).clamp(0.0, 1.0);
+        let lx1 = to_screen_x(loop_e_norm).clamp(0.0, 1.0);
+        if lx1 > lx0 + 1e-3 {
+            let active_loop = matches!(zone.loop_mode, LoopMode::Forward | LoopMode::PingPong);
+            let fill_alpha = if active_loop { 0.12 } else { 0.06 };
+            let xfade_alpha = if active_loop { 0.14 } else { 0.08 };
+            layers.push(shade(
+                t,
+                Arc::from([(lx0, top_y), (lx1, top_y)]),
+                bot_y,
+                Tone::Accent,
+                fill_alpha,
+            ));
+            // Bar along the top of the loop.
+            layers.push(
+                tiles(
+                    t,
+                    Arc::from([[lx0, lx1, top_y, top_y + t.space.xxs / plot_h]]),
+                    Tone::Accent,
+                )
+                .pass_through(),
+            );
+            // Crossfade diagonal ramp wedge when loop crossfade > 0.
+            if zone.loop_crossfade > 0 {
+                let xf_norm = time_axis.place(f64::from(zone.loop_crossfade)) as f32;
+                let xf_w = (xf_norm / span).min(lx1 - lx0);
+                if xf_w > 0.005 {
+                    let xf_start = (lx1 - xf_w).max(lx0);
+                    layers.push(shade(
+                        t,
+                        Arc::from([(xf_start, bot_y), (lx1, top_y)]),
+                        bot_y,
+                        Tone::Accent,
+                        xfade_alpha,
+                    ));
+                    layers.push(guide_line(
+                        Arc::from([(xf_start, bot_y), (lx1, top_y)]),
+                        t.tone(Tone::Accent),
+                        t.stroke.hairline,
+                        true,
+                    ));
+                }
+            }
+            // Crisp Loop Start & Loop End vertical rails.
+            let edge = t.tone(Tone::Accent);
+            layers.push(guide_line(
+                Arc::from([(lx0, top_y), (lx0, bot_y)]),
+                edge,
+                t.stroke.regular,
+                false,
+            ));
+            layers.push(guide_line(
+                Arc::from([(lx1, top_y), (lx1, bot_y)]),
+                edge,
+                t.stroke.regular,
+                false,
+            ));
+        }
+    }
+
+    // 2. Sample Start / End vertical markers.
+    let sx = to_screen_x(start_norm);
+    if (0.0..=1.0).contains(&sx) {
+        layers.push(guide_line(
+            Arc::from([(sx, top_y), (sx, bot_y)]),
+            t.tone(Tone::Ink),
+            t.stroke.regular,
+            false,
+        ));
+    }
+    let ex = to_screen_x(end_norm);
+    if (0.0..=1.0).contains(&ex) {
+        layers.push(guide_line(
+            Arc::from([(ex, top_y), (ex, bot_y)]),
+            t.tone(Tone::Dim),
+            t.stroke.hairline,
+            false,
+        ));
+    }
+
+    // 3. Slice markers (dashed lines).
+    let slice_ink = t.tone(Tone::Ink);
+    for &sl in &zone.slices {
+        let sl_norm = time_axis.place(f64::from(sl)) as f32;
+        let x = to_screen_x(sl_norm);
+        if (0.0..=1.0).contains(&x) {
+            layers.push(guide_line(
+                Arc::from([(x, top_y), (x, bot_y)]),
+                slice_ink,
+                t.stroke.hairline,
+                true,
+            ));
+        }
+    }
+
+    stack(layers).min_h(plot_h).h(plot_h).shrink(0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_slice_controls(
+    ui: &mut Ui,
+    t: &Tokens,
+    part: usize,
+    grp: usize,
+    zone: &EditorZone,
+    frames: u32,
+    state: &WorkbenchUiState,
+    out: &mut Vec<Action>,
+) -> (Vec<El>, Vec<El>) {
+    let frames_f = f64::from(frames);
+    let z = zone.index;
+    let mut act = |suffix: &str, name: &str, shown: &str| {
+        icon_btn(
+            ui,
+            t,
+            format!("ed-{part}-z-{z}-slice-{suffix}"),
+            name,
+            shown,
+        )
+    };
+    let (add_slice_el, add_slice_hit) = act("add", "Add slice", "+ Slice");
+    let (auto4_el, auto4_hit) = act("4", "Four equal slices", "4");
+    let (auto8_el, auto8_hit) = act("8", "Eight equal slices", "8");
+    let (clr_slice_el, clr_slice_hit) = act("clr", "Clear slices", "×");
+
+    if add_slice_hit {
+        let mut next = zone.slices.clone();
+        let raw_fr = (f64::from(state.wave_slice_norm) * frames_f).round() as u32;
+        let fr = if state.wave_zero_cross_snap {
+            snap_to_zero_crossing(&zone.peaks, raw_fr, frames)
+        } else {
+            raw_fr
+        };
+        if !next.contains(&fr) {
+            next.push(fr);
+            next.sort_unstable();
+            emit_edit(
+                out,
+                part,
+                0,
+                EditOp::SetZoneSlice {
+                    group: grp,
+                    zone: zone.index,
+                    slices: next,
+                },
+            );
+        }
+    }
+    if auto4_hit || auto8_hit {
+        let count = if auto8_hit { 8u32 } else { 4u32 };
+        let slices: Vec<u32> = (1..count)
+            .map(|i| {
+                let raw = frames.saturating_mul(i) / count;
+                if state.wave_zero_cross_snap {
+                    snap_to_zero_crossing(&zone.peaks, raw, frames)
+                } else {
+                    raw
+                }
+            })
+            .collect();
+        emit_edit(
+            out,
+            part,
+            0,
+            EditOp::SetZoneSlice {
+                group: grp,
+                zone: zone.index,
+                slices,
+            },
+        );
+    }
+    if clr_slice_hit && !zone.slices.is_empty() {
+        emit_edit(
+            out,
+            part,
+            0,
+            EditOp::SetZoneSlice {
+                group: grp,
+                zone: zone.index,
+                slices: Vec::new(),
+            },
+        );
+    }
+
+    let mut slice_chips = Vec::with_capacity(zone.slices.len());
+    for (si, &fr) in zone.slices.iter().enumerate() {
+        let (chip_el, chip_hit) = icon_btn(
+            ui,
+            t,
+            format!("ed-{part}-z-{}-sl-{si}", zone.index),
+            &format!("Remove slice {}", si + 1),
+            &format!("{fr} ×"),
+        );
+        if chip_hit {
+            let mut next = zone.slices.clone();
+            if si < next.len() {
+                next.remove(si);
+                emit_edit(
+                    out,
+                    part,
+                    0,
+                    EditOp::SetZoneSlice {
+                        group: grp,
+                        zone: zone.index,
+                        slices: next,
+                    },
+                );
+            }
+        }
+        slice_chips.push(chip_el);
+    }
+
+    (
+        vec![add_slice_el, auto4_el, auto8_el, clr_slice_el],
+        slice_chips,
+    )
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn build_right_inspector(
+    ui: &mut Ui,
+    t: &Tokens,
+    part: usize,
+    part_u8: u8,
+    grp: usize,
+    path_entry_id: &str,
+    ctx_state_key: &str,
+    zones: &[&EditorZone],
+    selected_zone: Option<&EditorZone>,
+    stage_h: f32,
+    selection: &mut EditorSelection,
+    state: &mut WorkbenchUiState,
+    out: &mut Vec<Action>,
+) -> El {
+    let mut blocks: Vec<El> = Vec::new();
+
+    if let Some(zone) = selected_zone {
+        let z = zone.index;
+        let frames = zone.end.max(zone.loop_end).max(1);
+        let frames_f = f64::from(frames);
+
+        // --- A. Zone Header & Reverse Toggle ---
+        let (rev_el, rev_hit) = kit_toggle(
+            ui,
+            t,
+            format!("ed-{part}-z-{z}-rev"),
+            "Rev",
+            zone.reverse,
+            ToggleStyle::latch(Tone::Accent),
+        );
+        // --- B. Zone Properties (KODA compact 2-column `drag_value` grid) ---
+        let (vol_el, vol_v, vol_c) = compact_drag(
+            ui,
+            t,
+            format!("ed-{part}-z-{z}-vol"),
+            "Vol",
+            f64::from(zone.volume_db),
+            (-60.0, 12.0, 0.0, 0),
+            &format!("{:+.1} dB", zone.volume_db),
+        );
+        let (pan_el, pan_v, pan_c) = compact_drag(
+            ui,
+            t,
+            format!("ed-{part}-z-{z}-pan"),
+            "Pan",
+            f64::from(zone.pan),
+            (-1.0, 1.0, 0.0, 0),
+            &format_pan(f64::from(zone.pan)),
+        );
+        let (tune_el, tune_v, tune_c) = compact_drag(
+            ui,
+            t,
+            format!("ed-{part}-z-{z}-tune"),
+            "Tune",
+            f64::from(zone.tune_semitones),
+            (-24.0, 24.0, 0.0, 0),
+            &format!("{:+.1} st", zone.tune_semitones),
+        );
+        if vol_c || pan_c || tune_c || rev_hit {
+            emit_edit(
+                out,
+                part,
+                drag_tx_id(part, 14, grp, z),
+                EditOp::SetZoneMix {
+                    group: grp,
+                    zone: z,
+                    volume_db: vol_v as f32,
+                    pan: pan_v as f32,
+                    tune_semitones: tune_v as f32,
+                    reverse: if rev_hit { !zone.reverse } else { zone.reverse },
+                },
+            );
+        }
+
+        let (root_el, root_v, root_c) = compact_drag(
+            ui,
+            t,
+            format!("ed-{part}-z-{z}-root"),
+            "Root",
+            f64::from(zone.root),
+            (0.0, 127.0, 60.0, 127),
+            &note_name(zone.root),
+        );
+        let (klo_el, klo_v, klo_c) = compact_drag(
+            ui,
+            t,
+            format!("ed-{part}-z-{z}-klo"),
+            "Key lo",
+            f64::from(zone.key_lo),
+            (0.0, 127.0, 0.0, 127),
+            &note_name(zone.key_lo),
+        );
+        let (khi_el, khi_v, khi_c) = compact_drag(
+            ui,
+            t,
+            format!("ed-{part}-z-{z}-khi"),
+            "Key hi",
+            f64::from(zone.key_hi),
+            (0.0, 127.0, 127.0, 127),
+            &note_name(zone.key_hi),
+        );
+        if klo_c || khi_c || root_c {
+            let lo = (klo_v.round() as u8).min(127);
+            let hi = (khi_v.round() as u8).max(lo).min(127);
+            emit_edit(
+                out,
+                part,
+                drag_tx_id(part, 10, grp, z),
+                EditOp::SetZoneKeyRange {
+                    group: grp,
+                    zone: z,
+                    lo,
+                    hi,
+                    root: (root_v.round() as u8).min(127),
+                },
+            );
+        }
+
+        let (vlo_el, vlo_v, vlo_c) = compact_drag(
+            ui,
+            t,
+            format!("ed-{part}-z-{z}-vlo"),
+            "Vel lo",
+            f64::from(zone.vel_lo),
+            (1.0, 127.0, 1.0, 126),
+            &format!("{}", zone.vel_lo),
+        );
+        let (vhi_el, vhi_v, vhi_c) = compact_drag(
+            ui,
+            t,
+            format!("ed-{part}-z-{z}-vhi"),
+            "Vel hi",
+            f64::from(zone.vel_hi),
+            (1.0, 127.0, 127.0, 126),
+            &format!("{}", zone.vel_hi),
+        );
+        if vlo_c || vhi_c {
+            let lo = (vlo_v.round() as u8).clamp(1, 127);
+            let hi = (vhi_v.round() as u8).clamp(lo, 127);
+            emit_edit(
+                out,
+                part,
+                drag_tx_id(part, 11, grp, z),
+                EditOp::SetZoneVelRange {
+                    group: grp,
+                    zone: z,
+                    lo,
+                    hi,
+                },
+            );
+        }
+
+        let (xf_ki, xf_ko, xf_vi, xf_vo) = zone.crossfade;
+        let (ki_el, ki_v, ki_c) = compact_drag(
+            ui,
+            t,
+            format!("ed-{part}-z-{z}-xfki"),
+            "Fade key in",
+            f64::from(xf_ki),
+            (0.0, 24.0, 0.0, 24),
+            &format!("{xf_ki} st"),
+        );
+        let (ko_el, ko_v, ko_c) = compact_drag(
+            ui,
+            t,
+            format!("ed-{part}-z-{z}-xfko"),
+            "Fade key out",
+            f64::from(xf_ko),
+            (0.0, 24.0, 0.0, 24),
+            &format!("{xf_ko} st"),
+        );
+        let (vi_el, vi_v, vi_c) = compact_drag(
+            ui,
+            t,
+            format!("ed-{part}-z-{z}-xfvi"),
+            "Fade vel in",
+            f64::from(xf_vi),
+            (0.0, 64.0, 0.0, 64),
+            &format!("{xf_vi}"),
+        );
+        let (vo_el, vo_v, vo_c) = compact_drag(
+            ui,
+            t,
+            format!("ed-{part}-z-{z}-xfvo"),
+            "Fade vel out",
+            f64::from(xf_vo),
+            (0.0, 64.0, 0.0, 64),
+            &format!("{xf_vo}"),
+        );
+        if ki_c || ko_c || vi_c || vo_c {
+            emit_edit(
+                out,
+                part,
+                drag_tx_id(part, 15, grp, z),
+                EditOp::SetZoneCrossfade {
+                    group: grp,
+                    zone: z,
+                    key_in: ki_v.round().clamp(0.0, 24.0) as u8,
+                    key_out: ko_v.round().clamp(0.0, 24.0) as u8,
+                    vel_in: vi_v.round().clamp(0.0, 64.0) as u8,
+                    vel_out: vo_v.round().clamp(0.0, 64.0) as u8,
+                },
+            );
+        }
+
+        // --- C. Loop & Sample Bounds ---
+        if state.wave_loop_zone != Some((grp, z)) {
+            state.wave_loop_mode = zone.loop_mode.index();
+            state.wave_loop_zone = Some((grp, z));
+        }
+        let prev_mode = state.wave_loop_mode;
+        let mode_seg = segmented(
+            ui,
+            t,
+            &format!("ed-{part}-z-{z}-loop-mode"),
+            &mut state.wave_loop_mode,
+            &LOOP_MODES,
+        )
+        .neutral()
+        .fill()
+        .el();
+
+        let (start_el, s_val, s_chg) = frame_drag(
+            ui,
+            t,
+            format!("ed-{part}-z-{z}-start"),
+            "Start",
+            zone.start,
+            (0.0, frames_f, 0.0),
+        );
+        let (end_el, e_val, e_chg) = frame_drag(
+            ui,
+            t,
+            format!("ed-{part}-z-{z}-end"),
+            "End",
+            zone.end,
+            (1.0, frames_f.max(1.0), frames_f.max(1.0)),
+        );
+        if s_chg || e_chg {
+            let s = (s_val.round().max(0.0) as u32).min(frames);
+            let e = (e_val.round().max(1.0) as u32).max(s + 1);
+            emit_edit(
+                out,
+                part,
+                drag_tx_id(part, 12, grp, z),
+                EditOp::SetZoneSampleStart {
+                    group: grp,
+                    zone: z,
+                    start: s,
+                    end: e,
+                },
+            );
+        }
+
+        let (ls_el, ls_val, ls_chg) = frame_drag(
+            ui,
+            t,
+            format!("ed-{part}-z-{z}-lstart"),
+            "Loop start",
+            zone.loop_start,
+            (0.0, frames_f, 0.0),
+        );
+        let (le_el, le_val, le_chg) = frame_drag(
+            ui,
+            t,
+            format!("ed-{part}-z-{z}-lend"),
+            "Loop end",
+            zone.loop_end,
+            (0.0, frames_f, 0.0),
+        );
+        let (lx_el, lx_val, lx_chg) = frame_drag(
+            ui,
+            t,
+            format!("ed-{part}-z-{z}-lxfade"),
+            "Xfade",
+            zone.loop_crossfade,
+            (0.0, (frames_f * 0.25).max(16.0), 0.0),
+        );
+        let (zcross_el, zcross_hit) = kit_toggle(
+            ui,
+            t,
+            format!("ed-{part}-z-{z}-zcross"),
+            "Snap",
+            state.wave_zero_cross_snap,
+            ToggleStyle::latch(Tone::Accent),
+        );
+        if zcross_hit {
+            state.wave_zero_cross_snap = !state.wave_zero_cross_snap;
+        }
+
+        if ls_chg || le_chg || lx_chg || zcross_hit || state.wave_loop_mode != prev_mode {
+            let mode = LoopMode::from_index(state.wave_loop_mode);
+            let (mut ls, mut le) = match mode {
+                LoopMode::Off | LoopMode::OneShot => (0u32, 0u32),
+                LoopMode::Forward | LoopMode::PingPong => {
+                    let s = (ls_val.round().max(0.0) as u32).min(frames);
+                    let e = (le_val.round().max(0.0) as u32)
+                        .max(if le_val <= 0.0 { frames } else { s })
+                        .min(frames);
+                    (s, e)
+                }
+            };
+            if state.wave_zero_cross_snap && le > ls {
+                ls = snap_to_zero_crossing(&zone.peaks, ls, frames);
+                le = snap_to_zero_crossing(&zone.peaks, le, frames)
+                    .max(ls + 1)
+                    .min(frames);
+            }
+            emit_edit(
+                out,
+                part,
+                drag_tx_id(part, 13, grp, z),
+                EditOp::SetZoneLoop {
+                    group: grp,
+                    zone: z,
+                    start: ls,
+                    end: le,
+                    crossfade: lx_val.round().max(0.0) as u32,
+                    zero_crossing_snap: state.wave_zero_cross_snap,
+                    mode,
+                },
+            );
+        }
+
+        let (slice_pos_el, sp_val, sp_chg) = compact_drag(
+            ui,
+            t,
+            format!("ed-{part}-z-{z}-slice-pos"),
+            "Slice",
+            f64::from(state.wave_slice_norm),
+            (0.01, 0.99, 0.5, 0),
+            &format!("{:.0}%", state.wave_slice_norm * 100.0),
+        );
+        if sp_chg {
+            state.wave_slice_norm = sp_val as f32;
+        }
+
+        blocks.extend([
+            head(
+                t,
+                [caption(t, format!("Zone {}", z + 1), Tone::Ink)],
+                [
+                    zcross_el.tip("Snap loop points and slices to zero crossings"),
+                    rev_el.tip("Play the sample in reverse"),
+                ],
+            ),
+            panes([vol_el, pan_el]),
+            panes([tune_el, root_el]),
+            panes([klo_el, khi_el]),
+            panes([vlo_el, vhi_el]),
+            panes([ki_el, ko_el]),
+            panes([vi_el, vo_el]),
+            mode_seg,
+            panes([start_el, end_el]),
+            panes([ls_el, le_el]),
+            panes([lx_el, slice_pos_el]),
+        ]);
+    }
+
+    // --- D. Compact Zone List & Sample Path Input (zero `.take` cap + right-click Reveal) ---
+    let path_opts = EntryOpts {
+        placeholder: "Sample path".to_owned(),
+        ..EntryOpts::default()
+    };
+    let path_entry = entry(ui, t, path_entry_id, &mut state.add_zone_path, &path_opts);
+    if path_entry.changed && !state.add_zone_path.trim().is_empty() {
+        state.add_zone_hint = None;
+    }
+    let (add_el, add_hit) = kit_btn_soft(ui, t, format!("ed-{part}-zone-add"), "+ Zone");
+    if add_hit || path_entry.submitted {
+        try_add_zone(ui, path_entry_id, part, grp, zones.len(), state, out);
+    }
+
+    let selected_idx = selected_zone.map(|z| z.index);
+    let mut zone_rows: Vec<El> = Vec::with_capacity(zones.len());
+    for z in zones {
+        let row_id = format!("ed-{part}-zone-row-{}", z.index);
+        if activated(ui, &row_id) {
+            selection.scope = EditScope::Zone {
+                part: part_u8,
+                group: grp,
+                zone: z.index,
+            };
+        }
+        if ui.clicked_with(&row_id, Button::Secondary) {
+            selection.scope = EditScope::Zone {
+                part: part_u8,
+                group: grp,
+                zone: z.index,
+            };
+            let pos = ui
+                .last_pointer()
+                .map_or(Point::new(0.0, 0.0), |p| Point::new(p.x, p.y));
+            let ctx = ui.local::<ZoneListMenuState>(ctx_state_key);
+            ctx.open = true;
+            ctx.zone = z.index;
+            ctx.pos = pos;
+        }
+
+        let (purge_el, purge_hit) = kit_toggle(
+            ui,
+            t,
+            format!("ed-{part}-zone-{}-purge", z.index),
+            "P",
+            z.purged,
+            ToggleStyle::neutral(),
+        );
+        if purge_hit {
+            emit_edit(
+                out,
+                part,
+                0,
+                EditOp::SetZonePurged {
+                    group: grp,
+                    zone: z.index,
+                    purged: !z.purged,
+                },
+            );
+        }
+
+        let (del_el, del_hit) =
+            kit_btn_danger(ui, t, format!("ed-{part}-zone-{}-remove", z.index), "×");
+        if del_hit {
+            emit_edit(
+                out,
+                part,
+                0,
+                EditOp::RemoveZone {
+                    group: grp,
+                    zone: z.index,
+                },
+            );
+        }
+
+        let name = short_sample_name(&z.sample_name, z.index);
+        let is_sel = selected_idx == Some(z.index);
+        let lead = cells(
+            t,
+            [
+                caption(t, name, if z.purged { Tone::Dim } else { Tone::Ink })
+                    .shrink(1.0)
+                    .grow(1.0),
+                tally(
+                    format!("{}–{}", note_name(z.key_lo), note_name(z.key_hi)),
+                    "G#2–G#2",
+                    Tone::Dim,
+                ),
+                tally(format!("{}–{}", z.vel_lo, z.vel_hi), "127–127", Tone::Dim),
+            ],
+        )
+        .align(Align::Center)
+        .grow(1.0)
+        .min_w(0)
+        .id(&row_id)
+        .control(A11y::new(format!("Select zone {}", z.index + 1), "button"))
+        .tip(z.sample_name.clone());
+
+        let line = cells(t, [lead, purge_el, del_el])
+            .align(Align::Center)
+            .pad((t.space.s, 0.0))
+            .h(t.size.control)
+            .shrink(0);
+        zone_rows.push(if is_sel {
+            Skin::new(Role::Control).apply(t, line)
+        } else {
+            line
+        });
+    }
+
+    blocks.push(
+        row![path_entry.el.grow(1.0).min_w(0), seam(), add_el]
+            .align(Align::Stretch)
+            .shrink(0),
+    );
+    if let Some(hint) = &state.add_zone_hint {
+        blocks.push(
+            row![caption(t, hint, Tone::Danger)]
+                .pad((t.space.s, t.space.xxs))
+                .id(format!("ed-{part}-zone-add-hint")),
+        );
+    }
+    let above = blocks.len() as f32 * (t.size.control + t.stroke.hairline) + t.space.m;
+    blocks.push(
+        col(zone_rows)
+            .align(Align::Stretch)
+            .max_h((stage_h - above).max(t.size.control * 4.0))
+            .scroll_y()
+            .id(format!("ed-{part}-zone-list-scroll")),
+    );
+    stacked(t, blocks)
+}
+
+fn build_zone_context_menu(
+    ui: &mut Ui,
+    t: &Tokens,
+    part: usize,
+    grp: usize,
+    ctx_state_key: &str,
+    zones: &[&EditorZone],
+    out: &mut Vec<Action>,
+) -> Option<El> {
+    let (mut menu_open, menu_zone, menu_pos) = {
+        let ctx = ui.local::<ZoneListMenuState>(ctx_state_key);
+        (ctx.open, ctx.zone, ctx.pos)
+    };
+    let items: Vec<MenuItem<ZoneListCtxAction>> = if menu_open {
+        if let Some(z) = zones.iter().copied().find(|z| z.index == menu_zone) {
+            let mut items: Vec<MenuItem<ZoneListCtxAction>> =
+                vec![heading(format!("Zone {}: {}", z.index + 1, z.sample_name))];
+            if let Some(path) = existing_sample_path(&z.sample_name) {
+                items.push(item(
+                    "Open Sample Location",
+                    ZoneListCtxAction::RevealSample(path),
+                ));
+            }
+            items.push(
+                item(
+                    "Purge Sample",
+                    ZoneListCtxAction::TogglePurge(z.index, !z.purged),
+                )
+                .toggle(z.purged),
+            );
+            items.push(separator());
+            items.push(item("Remove Zone", ZoneListCtxAction::RemoveZone(z.index)));
+            items
+        } else {
+            menu_open = false;
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+    let menu_id = format!("ed-{part}-zone-ctx-menu");
+    let (el, picked) = context_menu(ui, t, &menu_id, menu_pos, &mut menu_open, items);
+    if let Some(act) = picked {
+        match act {
+            ZoneListCtxAction::RevealSample(path) => out.push(Action::RevealPath(path)),
+            ZoneListCtxAction::TogglePurge(zone, purged) => {
+                emit_edit(
+                    out,
+                    part,
+                    0,
+                    EditOp::SetZonePurged {
+                        group: grp,
+                        zone,
+                        purged,
+                    },
+                );
+            }
+            ZoneListCtxAction::RemoveZone(zone) => {
+                emit_edit(out, part, 0, EditOp::RemoveZone { group: grp, zone });
+            }
+        }
+    }
+    ui.local::<ZoneListMenuState>(ctx_state_key).open = menu_open;
+    menu_open.then_some(el)
+}
+
+/// One bar of a property table: name at the left, value at the right, both inside. Bars in a row
+/// share its width equally, so a changing value moves nothing.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn compact_drag(
+    ui: &mut Ui,
+    t: &Tokens,
+    id: impl Into<Id>,
+    title: &str,
+    val: f64,
+    (lo, hi, default, steps): (f64, f64, f64, usize),
+    readout: &str,
+) -> (El, f64, bool) {
+    let mut v = EditorVal::new(id, title, val, lo, hi, default, readout).steps(steps);
+    let el = bar_slider(&mut v).spread().el(ui, t).flex(1.0).min_w(0);
+    (el, v.value, v.changed)
+}
+
+/// [`compact_drag`] for a position in a sample, where a click must not move the point.
+fn frame_drag(
+    ui: &mut Ui,
+    t: &Tokens,
+    id: String,
+    title: &str,
+    frame: u32,
+    (lo, hi, default): (f64, f64, f64),
+) -> (El, f64, bool) {
+    let readout = frame.to_string();
+    let mut v = EditorVal::new(id, title, f64::from(frame), lo, hi, default, &readout);
+    let el = bar_slider(&mut v)
+        .spread()
+        .drag(DragValue::horizontal())
+        .el(ui, t)
+        .flex(1.0)
+        .min_w(0);
+    (el, v.value, v.changed)
+}
+
+fn short_sample_name(raw: &str, zone_index: usize) -> String {
+    if raw.is_empty() {
+        return format!("Zone {}", zone_index + 1);
+    }
+    let tail = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+    let after_container = tail.rsplit("::").next().unwrap_or(tail);
+    after_container.to_owned()
+}
+
+fn format_zoom(z: f32) -> String {
+    if z >= 10.0 {
+        format!("{z:.0}")
+    } else {
+        format!("{z:.1}")
+    }
+}
+
+fn automap_modal(
+    ui: &mut Ui,
+    t: &Tokens,
+    part: usize,
+    grp: usize,
+    state: &mut WorkbenchUiState,
+    out: &mut Vec<Action>,
+) -> El {
+    let opts = EntryOpts {
+        placeholder: "Sample path".to_owned(),
+        ..EntryOpts::default()
+    };
+    let draft_r = entry(
+        ui,
+        t,
+        &format!("ed-{part}-automap-draft"),
+        &mut state.automap_draft,
+        &opts,
+    );
+    let (add_el, add_hit) = kit_btn_soft(ui, t, format!("ed-{part}-automap-add"), "+ Path");
+    if (add_hit || draft_r.submitted) && !state.automap_draft.trim().is_empty() {
+        state
+            .automap_paths
+            .push(state.automap_draft.trim().to_owned());
+        state.automap_draft.clear();
+    }
+
+    let count = state.automap_paths.len();
+    let mut preview_rows: Vec<El> = Vec::with_capacity(count);
+    for (idx, path) in state.automap_paths.iter().enumerate() {
+        let (lo, hi, root) = preview_automap_span(path, idx, count);
+        preview_rows.push(head(
+            t,
+            [caption(t, path, Tone::Ink).shrink(1.0)],
+            [
+                tally(note_name(root), "G#2", Tone::Ink),
+                tally(
+                    format!("{}–{}", note_name(lo), note_name(hi)),
+                    "G#2–G#2",
+                    Tone::Dim,
+                ),
+            ],
+        ));
+    }
+
+    let (apply_el, apply_hit) = kit_btn_primary(
+        ui,
+        t,
+        format!("ed-{part}-automap-apply"),
+        &format!("Map {count}"),
+    );
+    if apply_hit && !state.automap_paths.is_empty() {
+        emit_edit(
+            out,
+            part,
+            0,
+            EditOp::AutoMapZones {
+                group: grp,
+                paths: state.automap_paths.clone(),
+            },
+        );
+        state.automap_open = false;
+    }
+
+    let (cancel_el, cancel_hit) =
+        kit_btn_ghost(ui, t, format!("ed-{part}-automap-cancel"), "Cancel");
+    if cancel_hit {
+        state.automap_open = false;
+    }
+
+    let mut rows = vec![
+        row![
+            draft_r.el.grow(1.0).min_w(0),
+            seam(),
+            add_el,
+            seam(),
+            cancel_el,
+            seam(),
+            apply_el
+        ]
+        .align(Align::Stretch),
+    ];
+    if !preview_rows.is_empty() {
+        rows.push(flush_well(t, preview_rows));
+    }
+    stacked(t, rows)
+}
+
+fn preview_automap_span(path: &str, idx: usize, total: usize) -> (u8, u8, u8) {
+    if let Some(root) = parse_note_hint(path) {
+        return (
+            root.saturating_sub(2),
+            root.saturating_add(2).min(127),
+            root,
+        );
+    }
+    let span = 72u32 / (total.max(1) as u32);
+    let lo = (36 + (idx as u32) * span).min(127) as u8;
+    let hi = (u32::from(lo) + span.saturating_sub(1)).min(127) as u8;
+    (lo, hi, lo.midpoint(hi))
+}
+
+fn parse_note_hint(path: &str) -> Option<u8> {
+    let upper = path.to_ascii_uppercase();
+    let bytes = upper.as_bytes();
+    for i in 0..bytes.len() {
+        let base = match bytes.get(i).copied() {
+            Some(b'C') => 0i32,
+            Some(b'D') => 2,
+            Some(b'E') => 4,
+            Some(b'F') => 5,
+            Some(b'G') => 7,
+            Some(b'A') => 9,
+            Some(b'B') => 11,
+            _ => continue,
+        };
+        let mut cursor = i + 1;
+        let sharp = if bytes.get(cursor).copied() == Some(b'#') {
+            cursor += 1;
+            1
+        } else {
+            0
+        };
+        if let Some(&oct_b) = bytes.get(cursor)
+            && oct_b.is_ascii_digit()
+        {
+            let oct = i32::from(oct_b - b'0');
+            let midi = (oct + 1) * 12 + base + sharp;
+            if (0..=127).contains(&midi) {
+                return u8::try_from(midi).ok();
+            }
+        }
+    }
+    None
+}
+
+/// Snaps `frame` to the nearest local amplitude minimum / zero-crossing in `peaks`.
+fn snap_to_zero_crossing(peaks: &[f32], frame: u32, total_frames: u32) -> u32 {
+    if peaks.len() < 3 || total_frames == 0 {
+        return frame;
+    }
+    let norm = (f64::from(frame) / f64::from(total_frames)).clamp(0.0, 1.0);
+    let center = ((norm * (peaks.len() - 1) as f64).round() as usize).min(peaks.len() - 1);
+    let lo = center.saturating_sub(6);
+    let hi = (center + 6).min(peaks.len() - 1);
+    let mut best_idx = center;
+    let mut best_abs = peaks.get(center).copied().unwrap_or(1.0).abs();
+    for idx in lo..=hi {
+        let cur = peaks.get(idx).copied().unwrap_or(1.0);
+        if cur.abs() < best_abs {
+            best_abs = cur.abs();
+            best_idx = idx;
+        }
+        if let Some(&prev) = idx.checked_sub(1).and_then(|p| peaks.get(p))
+            && (prev <= 0.0 && cur >= 0.0 || prev >= 0.0 && cur <= 0.0)
+        {
+            best_idx = idx;
+            break;
+        }
+    }
+    ((best_idx as f64 / (peaks.len() - 1) as f64) * f64::from(total_frames)).round() as u32
+}
+
+// --- Flush panes, shared by the mapping, FX, parameter and script views ---
+
+/// `items` side by side with one hairline between neighbours and no other space.
+#[must_use]
+pub(super) fn panes(items: impl IntoIterator<Item = El>) -> El {
+    let mut cells = Vec::new();
+    for el in items {
+        if !cells.is_empty() {
+            cells.push(seam());
+        }
+        cells.push(el);
+    }
+    row(cells).align(Align::Stretch)
+}
+
+/// `items` on top of each other with one hairline between neighbours and no other space.
+#[must_use]
+pub(super) fn stacked(t: &Tokens, items: impl IntoIterator<Item = El>) -> El {
+    let mut rows = Vec::new();
+    for el in items {
+        if !rows.is_empty() {
+            rows.push(rule(t).shrink(0));
+        }
+        rows.push(el);
+    }
+    col(rows).align(Align::Stretch)
+}
+
+/// What the workbench pane leaves under a view's toolbar, so a stage fills it without scrolling.
+#[must_use]
+pub(super) fn stage_height(ui: &Ui, t: &Tokens, part: usize) -> f32 {
+    ui.rect(format!("ed-{part}-main-scroll"))
+        .map_or(t.size.control * 22.0, |r| r.h)
+        - head_h(t)
+        - t.stroke.hairline
+}
+
+/// Equal columns, two to a row; an odd last item takes the whole row.
+#[must_use]
+pub(super) fn pairs(t: &Tokens, items: impl IntoIterator<Item = El>) -> El {
+    let mut items = items.into_iter();
+    let mut rows = Vec::new();
+    while let Some(a) = items.next() {
+        let pair = [Some(a), items.next()];
+        rows.push(panes(
+            pair.into_iter().flatten().map(|el| el.flex(1.0).min_w(0)),
+        ));
+    }
+    stacked(t, rows)
+}
+
+/// Equal columns, `per_row` to a row; a short last row keeps the column width.
+#[must_use]
+pub(super) fn tabular(t: &Tokens, per_row: usize, items: Vec<El>) -> El {
+    let mut items = items.into_iter().peekable();
+    let mut rows = Vec::new();
+    while items.peek().is_some() {
+        let cells = (0..per_row).map(|_| items.next().unwrap_or_else(|| row![]));
+        rows.push(panes(cells.map(|el| el.flex(1.0).min_w(0))));
+    }
+    stacked(t, rows)
+}
+
+/// Equal columns that fill the strip `id` and scroll sideways once they reach `min_w`.
+#[must_use]
+pub(super) fn columns(ui: &Ui, t: &Tokens, id: String, min_w: f32, items: Vec<El>) -> El {
+    let n = items.len().max(1) as f32;
+    let room = ui.rect(&id).map_or(0.0, |r| r.w) - (n - 1.0) * t.stroke.hairline;
+    let w = (room / n).max(min_w);
+    panes(items.into_iter().map(|el| {
+        row![el.flex(1.0).min_w(0)]
+            .align(Align::Stretch)
+            .w(w)
+            .shrink(0)
+    }))
+    .min_w(0)
+    .scroll_x()
+    .id(id)
+}
+
+/// `rows` with room at the right edge for the scroll thumb, so it never covers a value.
+#[must_use]
+pub(super) fn beside_thumb(t: &Tokens, rows: El) -> El {
+    row![rows.flex(1.0).min_w(0), row![].w(t.space.s).shrink(0)].align(Align::Stretch)
+}
+
+/// Text that acts when clicked and keeps its column's left edge, unlike a padded button.
+pub(super) fn link(
+    ui: &mut Ui,
+    t: &Tokens,
+    id: impl Into<Id>,
+    name: impl Into<String>,
+    shown: &str,
+) -> (El, bool) {
+    let id = id.into();
+    let hit = activated(ui, id);
+    let tone = if ui.hovered(id) { Tone::Ink } else { Tone::Dim };
+    let el = caption(t, shown, tone)
+        .id(id)
+        .cursor(Cursor::Pointer)
+        .control(A11y::new(name, "button"));
+    (el, hit)
+}
+
+/// Height of a [`head`] row.
+#[must_use]
+pub(super) fn head_h(t: &Tokens) -> f32 {
+    t.size.control + 2.0 * t.space.xxs
+}
+
+/// A pane's one control row: `start` on the left, `end` on the right.
+#[must_use]
+pub(super) fn head(
+    t: &Tokens,
+    start: impl IntoIterator<Item = El>,
+    end: impl IntoIterator<Item = El>,
+) -> El {
+    strip_nowrap(t, start.into_iter().chain([spacer()]).chain(end))
+        .pad((t.space.s, t.space.xxs))
+        .h(head_h(t))
+        .shrink(0)
+}
+
+/// The recessed plane plots, code and lists sit on, edge to edge.
+#[must_use]
+pub(super) fn flush_well(t: &Tokens, children: impl IntoIterator<Item = El>) -> El {
+    Skin::new(Role::Inset).apply(t, col(children).align(Align::Stretch))
+}
+
+/// One line of caption text.
+#[must_use]
+pub(super) fn caption(t: &Tokens, s: impl Into<String>, tone: Tone) -> El {
+    label(t, s)
+        .ty(Type::Caption)
+        .tone(tone)
+        .el()
+        .lines(1)
+        .min_w(0)
+}
+
+/// One line of caption-sized tabular text.
+#[must_use]
+pub(super) fn mono(t: &Tokens, s: impl Into<String>, tone: Tone) -> El {
+    label(t, s)
+        .ty(Type::Caption)
+        .face(Face::Mono)
+        .tone(tone)
+        .el()
+        .lines(1)
+}
+
+/// A quiet button that shows `shown` and is announced as `name`.
+pub(super) fn icon_btn(
+    ui: &mut Ui,
+    t: &Tokens,
+    id: impl Into<Id>,
+    name: &str,
+    shown: &str,
+) -> (El, bool) {
+    let b = button(ui, t, id, name)
+        .label(shown)
+        .variant(Variant::Ghost)
+        .tone(Tone::Ink);
+    let hit = b.clicked();
+    (b.el().tip(name), hit)
+}
+
+#[cfg(test)]
+mod tests {
+    use kontra_protocol::edit::EditorGroup;
+
+    use super::*;
+
+    #[test]
+    fn envelope_keeps_every_transient_and_stays_inside_the_view() {
+        let mut peaks = vec![0.1_f32; ENVELOPE_POINTS * 5];
+        let spike = peaks.len() / 3;
+        peaks[spike] = -0.9;
+        let (mid, reach) = (0.6, 0.3);
+        let env = envelope(&peaks, [0.0, 1.0], mid, reach);
+        assert!(env.len() <= ENVELOPE_POINTS + 1);
+        let top = env.iter().map(|p| p.1).fold(f32::MAX, f32::min);
+        assert!(
+            (top - (mid - 0.9 * reach)).abs() < 1e-5,
+            "spike lost: {top}"
+        );
+        for window in [[0.0, 1.0], [0.3, 0.35], [0.98, 1.0]] {
+            let env = envelope(&peaks, window, mid, reach);
+            assert!(env.iter().all(|p| (0.0..=1.0).contains(&p.0)));
+            assert!(env.windows(2).all(|w| w[0].0 <= w[1].0));
+        }
+        assert!(envelope(&[], [0.0, 1.0], mid, reach).is_empty());
+    }
+
+    #[test]
+    fn octave_span_includes_nearby_keyswitches_in_fit_and_excludes_in_tight() {
+        let z1 = EditorZone {
+            key_lo: 55,
+            key_hi: 84,
+            ..EditorZone::default()
+        };
+        let z2 = EditorZone {
+            key_lo: 72,
+            key_hi: 96,
+            ..EditorZone::default()
+        };
+        let snap = EditorSnapshot {
+            groups: vec![EditorGroup {
+                index: 0,
+                name: "1st Violins Sus".into(),
+                start_rule_summary: "KS C1 (Sustained)".into(),
+                ..EditorGroup::default()
+            }],
+            ..EditorSnapshot::default()
+        };
+        let ks = extract_keyswitches(&snap, 0);
+        assert_eq!(ks.len(), 1);
+        assert_eq!(ks[0].note, 24);
+        assert!(ks[0].is_active_group);
+
+        // Mode 0 (Fit): expands down to C0/C1 octave (24) to show keyswitch on aligned piano.
+        assert_eq!(compute_octave_span(&[&z1, &z2], &ks, 0), (24, 107));
+        // Mode 1 (Tight): snaps purely to mapped zones (55..=96 -> 48..=107).
+        assert_eq!(compute_octave_span(&[&z1, &z2], &ks, 1), (48, 107));
+        // Mode 2 (Full): full MIDI range.
+        assert_eq!(compute_octave_span(&[&z1, &z2], &ks, 2), (0, 127));
+    }
+
+    #[test]
+    fn short_sample_name_strips_paths_and_virtual_containers() {
+        assert_eq!(
+            short_sample_name("/data/Libs/Dolce.nkx::Dolce_Vln1_C4.ncw", 0),
+            "Dolce_Vln1_C4.ncw"
+        );
+        assert_eq!(
+            short_sample_name(r"C:\Samples\Piano_C3.wav", 1),
+            "Piano_C3.wav"
+        );
+        assert_eq!(short_sample_name("", 2), "Zone 3");
+    }
+
+    #[test]
+    fn zero_crossing_snap_picks_sign_flip_over_peak() {
+        let peaks = [0.8, 0.5, 0.2, -0.05, -0.6, -0.9, -0.4];
+        let snapped = snap_to_zero_crossing(&peaks, 100, 600);
+        // Index 3 is the sign flip (0.2 -> -0.05), at frame 300.
+        assert_eq!(snapped, 300);
+    }
+}

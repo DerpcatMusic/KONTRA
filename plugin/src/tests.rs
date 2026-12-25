@@ -6,6 +6,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use kontra_host::state::{Saved, SavedPart};
+#[cfg(feature = "compat")]
 use moose::core::{ExactEvent, ExactEventBody, ExactNoteAddress};
 use moose::prelude::*;
 
@@ -30,14 +31,103 @@ fn plugin_contract() {
     moose_test::assert_corrupt_state_no_crash::<crate::PluginShell>();
 }
 
-/// Preserve the v3 plugin identifiers when changing its display name.
+/// Preserve the v3 plugin identifiers when changing its display name,
+/// and verify Matari Audio branding + edition URL across both `compat` and `matari` builds.
 #[test]
 fn v3_has_its_own_identity() {
     let info = <crate::PluginShell as moose::core::plugin::PluginRuntime>::info();
     assert_eq!(info.name, "KONTRA");
+    assert_eq!(info.vendor, "Matari Audio");
+    assert_eq!(info.url, "https://github.com/Matari-Audio");
     assert_eq!(info.clap_id, "audio.matari.kontra-v3");
     assert_eq!(info.vst3_id, "audio.matari.kontra-v3");
     assert_eq!(&info.fourcc, b"Knt3");
+    assert_eq!(crate::VENDOR, "Matari Audio");
+    assert_eq!(crate::NAME, "KONTRA");
+    if cfg!(any(feature = "matari", not(feature = "compat"))) {
+        assert_eq!(crate::URL, "https://github.com/Matari-Audio/KONTRA");
+    } else {
+        assert_eq!(crate::URL, "https://github.com/DerpcatMusic/KONTRA");
+    }
+    if cfg!(feature = "compat") {
+        assert_eq!(crate::EDITION, "Compat");
+    } else {
+        assert_eq!(crate::EDITION, "Matari Audio Open Source");
+    }
+}
+
+/// Shipped plugin builds (every non-`rt-paranoid` configuration) MUST install
+/// `kontra_lua::alloc::Routed` as the crate's real `#[global_allocator]`, so
+/// Luau audio callbacks allocate strictly inside per-state TLSF arenas with
+/// zero `System.alloc` calls and zero spills.
+#[cfg(not(feature = "rt-paranoid"))]
+#[test]
+fn shipped_plugin_routes_lua_audio_allocations_through_tlsf_arena() {
+    use kontra_lua::{alloc, compile};
+
+    // 1. Direct proof that `kontra-plugin`'s real crate `#[global_allocator]` is `Routed`:
+    // allocations inside `Claim::audio()` land in the TLSF arena; outside land on System.
+    let arena = alloc::Claim::arena();
+    arena.reserve(4 << 20);
+    let outside = vec![0xAAu8; 256];
+    assert!(
+        !alloc::is_arena_ptr(outside.as_ptr()),
+        "allocations outside a Lua scope must go to the system heap"
+    );
+    let sys_before = alloc::audio_system_allocs();
+    let spills_before = alloc::spills();
+    let inside = {
+        let _audio = arena.audio();
+        let v = vec![0x55u8; 4096];
+        assert!(
+            alloc::is_arena_ptr(v.as_ptr()),
+            "kontra-plugin must route audio-scope allocations through Routed's TLSF arena"
+        );
+        v
+    };
+    assert!(alloc::is_arena_ptr(inside.as_ptr()));
+    drop(inside);
+    assert_eq!(alloc::audio_system_allocs(), sys_before);
+    assert_eq!(alloc::spills(), spills_before);
+
+    // 2. End-to-end Luau script execution inside a live `kontra_engine::Engine`:
+    // `onNote` allocates tables/strings on the audio thread with 0 system allocs and 0 spills.
+    let source = "function onNote(e) local t = {} for i = 1, 64 do t[i] = {i, tostring(i)} end end";
+    let compiled = compile(source, &[], &[]).expect("compile Luau script");
+    let mut plan = kontra_engine::Plan::new(Vec::new(), 16);
+    plan.scripts = vec![kontra_host::script::lua_plan(compiled)];
+    let store = kontra_stream::Store::new(kontra_stream::StoreConfig::DEFAULT).expect("store");
+    let mut engine = kontra_engine::Engine::new(std::sync::Arc::new(plan), store.client(), 48_000);
+    let mut out = vec![[0.0f32; 2]; 64];
+    let note_on = kontra_engine::Timed {
+        at: kontra_engine::SampleTime(0),
+        body: kontra_engine::Event::NoteOn {
+            note: kontra_engine::HostNote {
+                port: 0,
+                channel: 0,
+                key: 60,
+                id: 1,
+                clap: true,
+            },
+            velocity: 0.8,
+            tune: 0.0,
+        },
+    };
+    let sys_before = alloc::audio_system_allocs();
+    let spills_before = alloc::spills();
+    for _ in 0..32 {
+        engine.process(&mut out, &[note_on]);
+    }
+    assert_eq!(
+        alloc::audio_system_allocs(),
+        sys_before,
+        "Luau audio callbacks in kontra-plugin must perform zero System.alloc calls"
+    );
+    assert_eq!(
+        alloc::spills(),
+        spills_before,
+        "Luau audio callbacks in kontra-plugin must stay inside their TLSF arena"
+    );
 }
 
 /// A plugin as a host has it after loading `saved` and activating.
@@ -1048,6 +1138,7 @@ fn users_own_preset(params: &KontraParams, library: usize, preset: usize) {
 
 /// Sets Shreddage's console control `name` to `value`, as its UI would,
 /// and lets the scripts and the effects they load settle.
+#[cfg(feature = "compat")]
 fn console(params: &KontraParams, dsp: &mut Dsp, name: &str, value: i64) {
     {
         let mut guard = crate::lock(&params.shared.rack);
@@ -1069,6 +1160,7 @@ fn console(params: &KontraParams, dsp: &mut Dsp, name: &str, value: i64) {
 /// that band's gain cut fully (a boost clips); the plugin. The first
 /// channel (Neck) is saved at volume 0 (`%_channel_data` 1 1 0 …), so an
 /// EQ there is silent in Kontakt too.
+#[cfg(feature = "compat")]
 fn shreddage_eq() -> Option<(KontraParams, Dsp, f32)> {
     let path = std::env::var_os("KONTRA_SHREDDAGE_NKI")
         .map(PathBuf::from)
@@ -1112,6 +1204,7 @@ fn shreddage_eq() -> Option<(KontraParams, Dsp, f32)> {
 /// Part 0's effect types loaded after init, as `[(rack, slot, type)]`.
 /// The effect types part 0's scripts loaded after `on init`, as (rack,
 /// slot, Kontakt type id, subtype).
+#[cfg(feature = "compat")]
 fn slot_types(params: &KontraParams) -> String {
     let guard = crate::lock(&params.shared.rack);
     let part = guard.as_ref().and_then(|r| r.parts()[0].as_ref());
@@ -1127,6 +1220,7 @@ fn slot_types(params: &KontraParams) -> String {
     format!("{loaded:?}")
 }
 
+#[cfg(feature = "compat")]
 #[test]
 fn shreddage_loads_an_eq_from_its_console_and_a_reload_keeps_it() {
     let Some((live, mut live_dsp, _)) = shreddage_eq() else {
@@ -1166,6 +1260,7 @@ fn shreddage_loads_an_eq_from_its_console_and_a_reload_keeps_it() {
 
 /// A user preset carries the effect types its scripts loaded after init:
 /// picked into a fresh part, the EQ is back in its slot.
+#[cfg(feature = "compat")]
 #[test]
 fn a_user_preset_keeps_an_effect_its_script_loaded() {
     let Some((live, mut live_dsp, _)) = shreddage_eq() else {
@@ -1193,6 +1288,7 @@ fn a_user_preset_keeps_an_effect_its_script_loaded() {
     assert_eq!(slot_types(&fresh), slot_types(&live));
 }
 
+#[cfg(feature = "compat")]
 #[test]
 fn shreddage_eq_band_gain_is_audible_and_survives_reload() {
     let Some((live, mut live_dsp, dry)) = shreddage_eq() else {
@@ -1219,6 +1315,7 @@ fn shreddage_eq_band_gain_is_audible_and_survives_reload() {
 /// Six notes of C4 (past Shreddage's round robins): the energy between
 /// about 1 and 2 kHz against all of it, in dB. A round robin moves it a
 /// little; an EQ band there at full boost or cut moves it a lot.
+#[cfg(feature = "compat")]
 fn band(params: &KontraParams, dsp: &mut Dsp) -> f32 {
     let blocks = |s: f64| (s * RATE) as usize / BLOCK;
     let k = |hz: f64| 1.0 - (-2.0 * std::f64::consts::PI * hz / RATE).exp();
@@ -2224,11 +2321,13 @@ fn a_host_macro_learns_a_touched_control_and_drives_it() {
 }
 
 /// One 64-frame block with `events`: part 0's left channel.
+#[cfg(feature = "compat")]
 fn block_64(params: &KontraParams, dsp: &mut Dsp, events: &[moose::prelude::Event]) -> Vec<f32> {
     block_64_exact(params, dsp, events, &[])
 }
 
 /// [`block_64`] with host-native events too.
+#[cfg(feature = "compat")]
 fn block_64_exact(
     params: &KontraParams,
     dsp: &mut Dsp,
@@ -2258,6 +2357,7 @@ fn block_64_exact(
 /// Installs a part in the rack whose one zone plays a constant level on
 /// every key, run by KSP `source`; the store its sample lives in, and the
 /// last message the script's init sent.
+#[cfg(feature = "compat")]
 fn dc_part(params: &KontraParams, source: &str) -> (kontra_stream::Store, String) {
     use std::sync::Arc;
 
@@ -2333,10 +2433,12 @@ fn dc_part(params: &KontraParams, source: &str) -> (kontra_stream::Store, String
 }
 
 /// The first frame of `out` that sounds.
+#[cfg(feature = "compat")]
 fn first_sound(out: &[f32]) -> Option<usize> {
     out.iter().position(|x| *x != 0.0)
 }
 
+#[cfg(feature = "compat")]
 #[test]
 fn a_host_macro_move_inside_a_block_lands_on_its_frame() {
     use kontra_host::rack::{Control, MacroTarget, Scale};
@@ -2385,6 +2487,7 @@ fn a_host_macro_move_inside_a_block_lands_on_its_frame() {
     );
 }
 
+#[cfg(feature = "compat")]
 #[test]
 fn the_host_transport_starting_inside_a_block_reaches_the_script_at_its_frame() {
     let (params, mut dsp) = activate(&Saved::new(Vec::new()).write());
@@ -2417,6 +2520,7 @@ fn the_host_transport_starting_inside_a_block_reaches_the_script_at_its_frame() 
     );
 }
 
+#[cfg(feature = "compat")]
 #[test]
 fn a_clap_pressure_expression_reaches_the_scripts_poly_at_at_its_frame() {
     let (params, mut dsp) = activate(&Saved::new(Vec::new()).write());
@@ -3462,6 +3566,7 @@ fn kit_click_sustains_while_held_and_stops_on_release_with_note_length_on() {
         recall: kontra_engine::Recall::Restart,
         name: "Kit".into(),
         diagnostics: vec![],
+        #[cfg(feature = "compat")]
         faces: vec![],
         mix: Mix::DEFAULT,
         solo: false,
@@ -4850,9 +4955,10 @@ fn overlay_preserves_edit_undo_redo_and_toggle_ab_while_rack_locked() {
     params.shared.request(crate::Request::ToggleAb(0));
     params.capture();
     let after_ab_orig = Saved::parse(&params.saved.read().unwrap()).expect("valid JSON");
-    assert!(
-        after_ab_orig.parts[0].editor_ops.is_empty(),
-        "ToggleAb to Original must hide active editor_ops"
+    assert_eq!(
+        after_ab_orig.parts[0].editor_ops,
+        vec![op2.clone()],
+        "ToggleAb to Original must NEVER erase committed editor_ops from DAW state"
     );
 
     params.shared.request(crate::Request::ToggleAb(0));
@@ -4866,5 +4972,97 @@ fn overlay_preserves_edit_undo_redo_and_toggle_ab_while_rack_locked() {
 
     params.shared.gate.set_holding(false);
     drop(held);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn resolve_reveal_path_resolves_virtual_containers_and_libraries_preserve_all_formats() {
+    let dir = std::env::temp_dir().join(format!(
+        "kontra-plugin-reveal-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let sdx_dir = dir.join("SL-Avatar");
+    std::fs::create_dir_all(&sdx_dir).unwrap();
+    let ufs_file = dir.join("Bank.ufs");
+    let nkx_file = dir.join("Lib.nkx");
+    let real_nki = dir.join("Strings.nki");
+    std::fs::write(&ufs_file, b"ufs").unwrap();
+    std::fs::write(&nkx_file, b"nkx").unwrap();
+    std::fs::write(&real_nki, b"nki").unwrap();
+
+    // Real file resolves to itself.
+    assert_eq!(
+        crate::editor::resolve_reveal_path(&real_nki.display().to_string()),
+        real_nki
+    );
+    // Virtual UFS slash path resolves to Bank.ufs on disk.
+    let virtual_ufs = format!("{}/Presets/Pads/Foo.uvip", ufs_file.display());
+    assert_eq!(crate::editor::resolve_reveal_path(&virtual_ufs), ufs_file);
+    // Virtual :: container paths resolve to container file on disk.
+    let virtual_ufs_colon = format!("{}::Presets/Foo.uvip", ufs_file.display());
+    assert_eq!(
+        crate::editor::resolve_reveal_path(&virtual_ufs_colon),
+        ufs_file
+    );
+    let virtual_nkx = format!("{}::Samples/kick.ncw", nkx_file.display());
+    assert_eq!(crate::editor::resolve_reveal_path(&virtual_nkx), nkx_file);
+    // Virtual Toontrack preset inside real directory resolves to SL-Avatar directory.
+    let virtual_sdx = format!("{}/virtual.s20", sdx_dir.display());
+    assert_eq!(crate::editor::resolve_reveal_path(&virtual_sdx), sdx_dir);
+
+    // Every kontra_library::Format maps faithfully into app::Format without squashing to Kontakt.
+    let all_pairs = [
+        (
+            kontra_library::Format::Kontra,
+            kontra_ui::app::Format::Kontra,
+        ),
+        (kontra_library::Format::Sfz, kontra_ui::app::Format::Sfz),
+        (kontra_library::Format::Sf2, kontra_ui::app::Format::Sf2),
+        (
+            kontra_library::Format::DecentSampler,
+            kontra_ui::app::Format::DecentSampler,
+        ),
+        (
+            kontra_library::Format::Hydrogen,
+            kontra_ui::app::Format::Hydrogen,
+        ),
+        (
+            kontra_library::Format::Samples,
+            kontra_ui::app::Format::Samples,
+        ),
+        (
+            kontra_library::Format::Kontakt,
+            kontra_ui::app::Format::Kontakt,
+        ),
+        (kontra_library::Format::Uvi, kontra_ui::app::Format::Uvi),
+        (
+            kontra_library::Format::Toontrack,
+            kontra_ui::app::Format::Toontrack,
+        ),
+        (kontra_library::Format::Ample, kontra_ui::app::Format::Ample),
+    ];
+    let mut browser = kontra_host::browser::Browser::open(None, None);
+    browser.catalog.libraries = all_pairs
+        .iter()
+        .enumerate()
+        .map(|(i, &(fmt, _))| kontra_library::Library {
+            id: format!("id-{i}"),
+            dir: dir.join(format!("Lib{i}")),
+            name: format!("Lib{i}"),
+            format: fmt,
+            presets: vec![dir.join(format!("Lib{i}/Patch{i}.sfz"))],
+            ..kontra_library::Library::default()
+        })
+        .collect();
+    let ui_libs = crate::editor::libraries(&browser);
+    assert_eq!(ui_libs.len(), all_pairs.len());
+    for (ui_lib, &(_, expected_fmt)) in ui_libs.iter().zip(&all_pairs) {
+        assert_eq!(ui_lib.format, expected_fmt);
+        assert!(!ui_lib.dir.is_empty());
+        assert_eq!(ui_lib.preset_paths.len(), 1);
+    }
+
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -998,8 +998,8 @@ impl Engine {
             });
         };
         let group = self.groups.get(g)?;
-        if let Some(direct) = group.direct_out.filter(|&d| d > 0) {
-            return Some(i32::from(direct));
+        if let Some(direct) = group.direct_out {
+            return Some(if direct == 0 { -2 } else { i32::from(direct) });
         }
         match group.bus {
             0 => Some(-1),
@@ -1041,11 +1041,20 @@ impl Engine {
             }
             return false;
         };
+        // Kontakt `$ENGINE_PAR_OUTPUT_CHANNEL` for a group:
+        // - `-1` or `0`: default / main instrument output (`bus = 0`).
+        // - `-2`: bypass instrument insert FX (`direct_out = Some(0)`).
+        // - `$NI_BUS_OFFSET + 0..15`: instrument bus `0..15` (`buses[1..=16]`).
+        // - `$NI_BUS_OFFSET + (-1)` (`BUS_OFFSET - 1`) or any out-of-range bus index
+        //   (`>= BUS_OFFSET` beyond `self.buses.len()`): fall back to default
+        //   instrument output (`bus = 0`), matching Kontakt's group routing fallback.
+        // - `1..Plan::STEMS`: direct stereo output stem `n` (Kontakt "Out 2"…).
         let bus = match value {
-            v if v >= BUS_OFFSET => usize::try_from(v - (BUS_OFFSET - 1))
+            v if v >= BUS_OFFSET - 1 => usize::try_from(v - (BUS_OFFSET - 1))
                 .ok()
-                .filter(|&b| b < self.buses.len()),
-            -1 => Some(0),
+                .filter(|&b| b < self.buses.len())
+                .or(Some(0)),
+            -1 | 0 => Some(0),
             _ => None,
         };
         if let Some(bus) = bus {
@@ -1059,13 +1068,12 @@ impl Engine {
                 None => false,
             };
         }
-        // Group output channel n (1..15) is output stem n (Kontakt "Out 2"…):
-        // route the group directly to that stereo stem. 0 is the main output.
-        if value == 0 {
+        if value == -2 {
             if let Some(group) = self.groups.get_mut(g) {
+                group.direct_out = Some(0);
                 group.bus = 0;
-                group.direct_out = None;
-                self.retarget_group_chain(g, None, 0);
+                self.has_direct_out = true;
+                self.retarget_group_chain(g, Some(0), 0);
                 return true;
             }
             return false;

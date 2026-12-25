@@ -1162,6 +1162,7 @@ pub fn effect(slot: &EffectSlot) -> Option<(ir::Effect, Option<String>)> {
                 sustain: val(1) * (115.0 / 24.0),
                 gain_db: 0.0,
                 clip: false,
+                sidechain_bus: None,
             }),
             1.0,
             0.0,

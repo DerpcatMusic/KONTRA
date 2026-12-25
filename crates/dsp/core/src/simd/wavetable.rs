@@ -1,6 +1,24 @@
-//! Runtime-dispatched AVX2+FMA SIMD kernels for 8-frame wavetable Hermite
-//! synthesis (morph + mip blend + 5-tap FIR + stereo output) and 4-frame
-//! unrolled banked windowed-sinc resampling (constant and ramped pitch).
+//! Runtime-dispatched SIMD kernels for KONTRA's wavetable synthesizer and
+//! stereo sample resamplers.
+//!
+//! Unified via `moose_simd::vectorize` (one lane-generic, zero-`unsafe` kernel
+//! compiled per CPU tier — AVX-512, AVX2+FMA, SSE4.2, SSE2, and AArch64 NEON):
+//! 1. Constant-step wavetable Hermite + morph + mip blend + 5-tap FIR
+//!    (`wavetable_fast_const_simd`)
+//! 2. Ramped-parameter wavetable Hermite renderer (`wavetable_ramped_const_simd`)
+//!
+//! Retained per-ISA x86_64 intrinsic kernels (auto-vectorization did not meet
+//! the <=5% speed gate across AVX2 and AVX-512 at block sizes 64..512):
+//! 3. Banked windowed-sinc stereo resamplers (`sinc_const_stereo_fast`,
+//!    `sinc_ramped_bank_stereo_fast`)
+//! 4. Stereo 4-point Hermite resamplers (`hermite_const_stereo_fast`,
+//!    `hermite_ramped_stereo_fast`)
+//! 5. Full warped + ModOsc + SSB quadrature wavetable renderer
+//!    (`wavetable_warped_mod_simd`)
+
+#[cfg(target_arch = "x86_64")]
+use moose_simd::Tier;
+use moose_simd::{Vectorize, vectorize};
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -39,15 +57,486 @@ fn has_avx512_slow() -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// 1. 8-Frame-at-a-Time AVX2+FMA Wavetable Hermite + Morph + Blend + 5-Tap FIR
+// Shared lane math primitives (safe, zero-unsafe, auto-vectorizable)
+// ---------------------------------------------------------------------------
+
+/// `2^23`: adding an exact non-negative integer `n` in `[0, 2^22)` places `n`
+/// in the low 23 bits of the IEEE-754 `f32` representation.
+const MAGIC_U23: f32 = 8_388_608.0;
+
+/// Sub-block size for the separated 5-tap FIR pass (fits in L1D, multiple of 16).
+const FIR_SUB: usize = 64;
+
+/// Multiply-add that contracts to hardware FMA on AVX-512, AVX2+FMA, and
+/// AArch64 NEON, and stays fast mul+add (never `libm::fmaf`) on SSE2/SSE4.2.
+#[inline(always)]
+fn fmadd(a: f32, b: f32, c: f32) -> f32 {
+    a.algebraic_mul(b).algebraic_add(c)
+}
+
+#[inline(always)]
+fn fnmadd(a: f32, b: f32, c: f32) -> f32 {
+    c.algebraic_sub(a.algebraic_mul(b))
+}
+
+#[inline(always)]
+fn fmadd64(a: f64, b: f64, c: f64) -> f64 {
+    a.algebraic_mul(b).algebraic_add(c)
+}
+
+/// Converts an already-floored non-negative `f32` integer in `[0, 2^22)` to `usize`
+/// masked by `mask` (always safe even for hostile NaN/inf inputs).
+#[inline(always)]
+fn floored_f32_to_masked(fl: f32, mask: usize) -> usize {
+    ((fl + MAGIC_U23).to_bits() as usize) & mask
+}
+
+/// Evaluates `N` lanes of 4-point cubic Hermite interpolation.
+#[inline(always)]
+fn hermite_lanes<const N: usize>(
+    y0: [f32; N],
+    y1: [f32; N],
+    y2: [f32; N],
+    y3: [f32; N],
+    t: [f32; N],
+) -> [f32; N] {
+    let mut out = [0.0f32; N];
+    for k in 0..N {
+        let a = y0[k];
+        let b = y1[k];
+        let c = y2[k];
+        let d = y3[k];
+        let tk = t[k];
+        let c1 = 0.5 * (c - a);
+        let c2 = fnmadd(0.5, d, fmadd(2.0, c, fnmadd(2.5, b, a)));
+        let c3 = fmadd(1.5, b - c, 0.5 * (d - a));
+        out[k] = fmadd(fmadd(fmadd(c3, tk, c2), tk, c1), tk, b);
+    }
+    out
+}
+
+/// Branchlessly loads 4 consecutive `i16` Hermite taps `[i-1, i, i+1, i+2]` with
+/// ring-seam bitmask wrap for `N` frames into 4 lane arrays.
+/// Caller guarantees `s.len() == mask + 1` (power of two).
+#[inline(always)]
+fn load_wt_taps<const N: usize>(
+    s: &[i16],
+    mask: usize,
+    idx: [usize; N],
+) -> ([f32; N], [f32; N], [f32; N], [f32; N]) {
+    let mut y0 = [0.0f32; N];
+    let mut y1 = [0.0f32; N];
+    let mut y2 = [0.0f32; N];
+    let mut y3 = [0.0f32; N];
+    // Re-slice to `mask + 1` so LLVM proves every `& mask` index is in bounds.
+    let s = &s[..=mask];
+    for k in 0..N {
+        let i = idx[k] & mask;
+        y0[k] = f32::from(s[i.wrapping_sub(1) & mask]);
+        y1[k] = f32::from(s[i]);
+        y2[k] = f32::from(s[i.wrapping_add(1) & mask]);
+        y3[k] = f32::from(s[i.wrapping_add(2) & mask]);
+    }
+    (y0, y1, y2, y3)
+}
+
+#[inline(always)]
+fn eval_wt_level<const N: usize, const HAS_MORPH: bool>(
+    s0: &[i16],
+    s1: &[i16],
+    len_f: f32,
+    mask: usize,
+    vp: [f32; N],
+    v_morph: [f32; N],
+) -> [f32; N] {
+    let mut idx = [0usize; N];
+    let mut vf = [0.0f32; N];
+    for k in 0..N {
+        let at = vp[k] * len_f;
+        let fl = at.floor();
+        vf[k] = at - fl;
+        idx[k] = floored_f32_to_masked(fl, mask);
+    }
+    let (mut y0, mut y1, mut y2, mut y3) = load_wt_taps(s0, mask, idx);
+    if HAS_MORPH {
+        let (b0, b1, b2, b3) = load_wt_taps(s1, mask, idx);
+        for k in 0..N {
+            let m = v_morph[k];
+            y0[k] = fmadd(m, b0[k] - y0[k], y0[k]);
+            y1[k] = fmadd(m, b1[k] - y1[k], y1[k]);
+            y2[k] = fmadd(m, b2[k] - y2[k], y2[k]);
+            y3[k] = fmadd(m, b3[k] - y3[k], y3[k]);
+        }
+    }
+    hermite_lanes(y0, y1, y2, y3, vf)
+}
+
+/// Separated 5-tap symmetric FIR `[fc, fa, center, fa, fc]` over an L1-resident
+/// sub-block buffer `pre[0..4 + len]` (`pre[0..4] = [tail[3], tail[2], tail[1], tail[0]]`),
+/// writing stereo frames to `dst[..len]` and updating `tail`.
+#[inline(always)]
+fn finish_subblock_fir(
+    pre: &mut [f32; FIR_SUB + 4],
+    len: usize,
+    fa: f32,
+    fc: f32,
+    center: f32,
+    tail: &mut [f32; 4],
+    dst: &mut [[f32; 2]],
+) {
+    pre[0] = tail[3];
+    pre[1] = tail[2];
+    pre[2] = tail[1];
+    pre[3] = tail[0];
+    let b4 = &pre[..len];
+    let b3 = &pre[1..1 + len];
+    let b2 = &pre[2..2 + len];
+    let b1 = &pre[3..3 + len];
+    let b0 = &pre[4..4 + len];
+    for k in 0..len {
+        let y = fmadd(fc, b0[k] + b4[k], fmadd(fa, b1[k] + b3[k], center * b2[k]));
+        dst[k] = [y, y];
+    }
+    let end = 4 + len;
+    *tail = [pre[end - 1], pre[end - 2], pre[end - 3], pre[end - 4]];
+}
+
+/// Shared `Vectorize` payload for both constant-step (`RAMPED = false`) and
+/// linearly/quadratically ramped (`RAMPED = true`) wavetable synthesis.
+struct WtBasicWork<'a, const N: usize, const RAMPED: bool> {
+    s00: &'a [i16],
+    s01: &'a [i16],
+    s10: &'a [i16],
+    s11: &'a [i16],
+    morph0: f32,
+    morph_step: f32,
+    blend: f32,
+    start_p: f64,
+    step_p: f64,
+    step_p_inc: f64,
+    scale0: f32,
+    scale_step: f32,
+    fir: Option<(f32, f32)>,
+    tail: &'a mut [f32; 4],
+    last: &'a mut f32,
+    out: &'a mut [[f32; 2]],
+}
+
+impl<const N: usize, const RAMPED: bool> Vectorize for WtBasicWork<'_, N, RAMPED> {
+    type Output = ();
+    #[inline(always)]
+    fn run(self) {
+        let has_morph = self.morph0 != 0.0 || (RAMPED && self.morph_step != 0.0);
+        let (has_fir, fa, fc) = self.fir.map_or((false, 0.0, 0.0), |(a, c)| (true, a, c));
+        macro_rules! go {
+            ($hm:expr, $hb:expr, $hf:expr) => {
+                wt_basic_loop::<N, RAMPED, $hm, $hb, $hf>(
+                    self.s00,
+                    self.s01,
+                    self.s10,
+                    self.s11,
+                    self.morph0,
+                    self.morph_step,
+                    self.blend,
+                    self.start_p,
+                    self.step_p,
+                    self.step_p_inc,
+                    self.scale0,
+                    self.scale_step,
+                    fa,
+                    fc,
+                    self.tail,
+                    self.last,
+                    self.out,
+                )
+            };
+        }
+        match (has_morph, self.blend != 0.0, has_fir) {
+            (true, true, true) => go!(true, true, true),
+            (true, true, false) => go!(true, true, false),
+            (true, false, true) => go!(true, false, true),
+            (true, false, false) => go!(true, false, false),
+            (false, true, true) => go!(false, true, true),
+            (false, true, false) => go!(false, true, false),
+            (false, false, true) => go!(false, false, true),
+            (false, false, false) => go!(false, false, false),
+        }
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn dispatch_wt_basic<const RAMPED: bool>(
+    s00: &[i16],
+    s01: &[i16],
+    s10: &[i16],
+    s11: &[i16],
+    morph0: f32,
+    morph_step: f32,
+    blend: f32,
+    start_p: f64,
+    step_p: f64,
+    step_p_inc: f64,
+    scale0: f32,
+    scale_step: f32,
+    fir: Option<(f32, f32)>,
+    tail: &mut [f32; 4],
+    last: &mut f32,
+    out: &mut [[f32; 2]],
+) {
+    macro_rules! run {
+        ($n:literal) => {
+            vectorize(WtBasicWork::<$n, RAMPED> {
+                s00,
+                s01,
+                s10,
+                s11,
+                morph0,
+                morph_step,
+                blend,
+                start_p,
+                step_p,
+                step_p_inc,
+                scale0,
+                scale_step,
+                fir,
+                tail,
+                last,
+                out,
+            })
+        };
+    }
+    #[cfg(target_arch = "x86_64")]
+    match moose_simd::tier() {
+        Tier::Avx512 => run!(16),
+        Tier::Avx2 => run!(8),
+        Tier::Sse42 | Tier::Baseline => run!(4),
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    run!(4);
+}
+
+/// Synthesizes `mono.len()` pre-FIR samples using `N`-wide SIMD chunks followed
+/// by a scalar tail, returning the last written sample.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn wt_basic_synth_mono<
+    const N: usize,
+    const RAMPED: bool,
+    const HAS_MORPH: bool,
+    const HAS_BLEND: bool,
+>(
+    s00: &[i16],
+    s01: &[i16],
+    s10: &[i16],
+    s11: &[i16],
+    morph0: f32,
+    morph_step: f32,
+    blend: f32,
+    start_p: f64,
+    step_p: f64,
+    step_p_inc: f64,
+    scale0: f32,
+    scale_step: f32,
+    mono: &mut [f32],
+) -> f32 {
+    let len0_f = s00.len() as f32;
+    let mask0 = s00.len() - 1;
+    let len1_f = s01.len() as f32;
+    let mask1 = s01.len().saturating_sub(1);
+    let half_ddp = step_p_inc * 0.5;
+    let has_accel = RAMPED && step_p_inc != 0.0;
+
+    let (chunks, rem) = mono.as_chunks_mut::<N>();
+    let mut cur_last = 0.0f32;
+    if !chunks.is_empty() {
+        let mut v_morph = if RAMPED {
+            std::array::from_fn::<f32, N, _>(|k| fmadd(morph_step, k as f32, morph0))
+        } else {
+            [morph0; N]
+        };
+        let mut v_scale = if RAMPED {
+            std::array::from_fn::<f32, N, _>(|k| fmadd(scale_step, k as f32, scale0))
+        } else {
+            [scale0; N]
+        };
+        let mi = morph_step * N as f32;
+        let si = scale_step * N as f32;
+        let mut idx = std::array::from_fn::<f64, N, _>(|k| k as f64);
+        for dst in chunks.iter_mut() {
+            let mut vp = [0.0f32; N];
+            for k in 0..N {
+                let ik = idx[k];
+                let mut r = fmadd64(step_p, ik, start_p);
+                if has_accel {
+                    r = fmadd64(half_ddp, ik * (ik - 1.0), r);
+                }
+                vp[k] = (r - r.floor()) as f32;
+                idx[k] = ik + N as f64;
+            }
+            let mut u = eval_wt_level::<N, HAS_MORPH>(s00, s10, len0_f, mask0, vp, v_morph);
+            if HAS_BLEND {
+                let a1 = eval_wt_level::<N, HAS_MORPH>(s01, s11, len1_f, mask1, vp, v_morph);
+                for k in 0..N {
+                    u[k] = fmadd(blend, a1[k] - u[k], u[k]);
+                }
+            }
+            for k in 0..N {
+                dst[k] = u[k] * if RAMPED { v_scale[k] } else { scale0 };
+                if RAMPED {
+                    if HAS_MORPH {
+                        v_morph[k] += mi;
+                    }
+                    v_scale[k] += si;
+                }
+            }
+            cur_last = dst[N - 1];
+        }
+    }
+    if !rem.is_empty() {
+        let done = chunks.len() * N;
+        let df = done as f64;
+        let rem_start = if RAMPED {
+            start_p + step_p * df + 0.5 * step_p_inc * df * (df - 1.0)
+        } else {
+            start_p + step_p * df
+        };
+        let rem_start = rem_start - rem_start.floor();
+        let rem_step = if RAMPED {
+            step_p + step_p_inc * df
+        } else {
+            step_p
+        };
+        let fd = done as f32;
+        let m0 = if RAMPED {
+            morph0 + morph_step * fd
+        } else {
+            morph0
+        };
+        let sc0 = if RAMPED {
+            scale0 + scale_step * fd
+        } else {
+            scale0
+        };
+        for (i, slot) in rem.iter_mut().enumerate() {
+            let fi = i as f32;
+            let ik = i as f64;
+            let mut r = fmadd64(rem_step, ik, rem_start);
+            if has_accel {
+                r = fmadd64(half_ddp, ik * (ik - 1.0), r);
+            }
+            let p = (r - r.floor()) as f32;
+            let m = if RAMPED {
+                fmadd(morph_step, fi, m0)
+            } else {
+                morph0
+            };
+            let mut u = eval_wt_level::<1, HAS_MORPH>(s00, s10, len0_f, mask0, [p], [m])[0];
+            if HAS_BLEND {
+                let a1 = eval_wt_level::<1, HAS_MORPH>(s01, s11, len1_f, mask1, [p], [m])[0];
+                u = fmadd(blend, a1 - u, u);
+            }
+            let sc = if RAMPED {
+                fmadd(scale_step, fi, sc0)
+            } else {
+                scale0
+            };
+            cur_last = u * sc;
+            *slot = cur_last;
+        }
+    }
+    cur_last
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn wt_basic_loop<
+    const N: usize,
+    const RAMPED: bool,
+    const HAS_MORPH: bool,
+    const HAS_BLEND: bool,
+    const HAS_FIR: bool,
+>(
+    s00: &[i16],
+    s01: &[i16],
+    s10: &[i16],
+    s11: &[i16],
+    morph0: f32,
+    morph_step: f32,
+    blend: f32,
+    start_p: f64,
+    step_p: f64,
+    step_p_inc: f64,
+    scale0: f32,
+    scale_step: f32,
+    fa: f32,
+    fc: f32,
+    tail: &mut [f32; 4],
+    last: &mut f32,
+    out: &mut [[f32; 2]],
+) {
+    let center = 1.0 - 2.0 * (fa + fc);
+    let mut pre = [0.0f32; FIR_SUB + 4];
+    let mut offset = 0usize;
+    for sub in out.chunks_mut(FIR_SUB) {
+        let sub_len = sub.len();
+        let df = offset as f64;
+        let fd = offset as f32;
+        let sub_start = if RAMPED {
+            start_p + step_p * df + 0.5 * step_p_inc * df * (df - 1.0)
+        } else {
+            start_p + step_p * df
+        };
+        let sub_start = sub_start - sub_start.floor();
+        let sub_step = if RAMPED {
+            step_p + step_p_inc * df
+        } else {
+            step_p
+        };
+        *last = wt_basic_synth_mono::<N, RAMPED, HAS_MORPH, HAS_BLEND>(
+            s00,
+            s01,
+            s10,
+            s11,
+            if RAMPED {
+                morph0 + morph_step * fd
+            } else {
+                morph0
+            },
+            morph_step,
+            blend,
+            sub_start,
+            sub_step,
+            step_p_inc,
+            if RAMPED {
+                scale0 + scale_step * fd
+            } else {
+                scale0
+            },
+            scale_step,
+            &mut pre[4..4 + sub_len],
+        );
+        if HAS_FIR {
+            finish_subblock_fir(&mut pre, sub_len, fa, fc, center, tail, sub);
+        } else {
+            for (frame, &y) in sub.iter_mut().zip(&pre[4..4 + sub_len]) {
+                *frame = [y, y];
+            }
+        }
+        offset += sub_len;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Constant-Step Wavetable Hermite + Morph + Blend + 5-Tap FIR
 // ---------------------------------------------------------------------------
 
 /// Constant-step wavetable renderer for standard playback (no ModOsc/warps/quad).
 ///
-/// Processes 8 output frames per AVX2+FMA iteration (dual `__m256d` `f64` phases,
-/// fused morph + 4-point Hermite in `__m256`, optional mip-level blend, 8-wide
-/// 5-tap symmetric FIR for High/Best quality, and dual 32-byte stereo stores),
-/// with a portable scalar fallback.
+/// Processes `N` output frames per SIMD iteration (16 on AVX-512, 8 on AVX2,
+/// 4 on SSE4.2/SSE2/AArch64 NEON), with fused morph + 4-point Hermite, optional
+/// mip-level blend, separated 5-tap symmetric FIR for High/Best quality, and
+/// stereo stores.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub fn wavetable_fast_const_simd(
@@ -73,52 +562,72 @@ pub fn wavetable_fast_const_simd(
         out.fill([0.0; 2]);
         return;
     }
-    #[cfg(target_arch = "x86_64")]
-    if detect_tier() >= 2
-        && !lofi
+    if !lofi
         && !s00.is_empty()
         && s00.len().is_power_of_two()
         && s10.len() == s00.len()
         && (blend == 0.0
             || (!s01.is_empty() && s01.len().is_power_of_two() && s11.len() == s01.len()))
     {
-        // SAFETY: runtime CPU features verified (`has_avx512` or `detect_tier() >= 2`),
-        // and all active level slices are non-empty power-of-two lengths.
-        unsafe {
-            if has_avx512() {
-                wavetable_const_dispatch_avx512(
-                    s00,
-                    s01,
-                    s10,
-                    s11,
-                    morph,
-                    blend,
-                    start_p,
-                    step_p,
-                    total_scale,
-                    fir,
-                    tail,
-                    last,
-                    out,
-                );
-            } else {
-                wavetable_const_dispatch_avx2(
-                    s00,
-                    s01,
-                    s10,
-                    s11,
-                    morph,
-                    blend,
-                    start_p,
-                    step_p,
-                    total_scale,
-                    fir,
-                    tail,
-                    last,
-                    out,
-                );
+        if out.len() < 4 {
+            let (has_fir, fa, fc) = fir.map_or((false, 0.0, 0.0), |(a, c)| (true, a, c));
+            let center = 1.0 - 2.0 * (fa + fc);
+            let (len0_f, mask0) = (s00.len() as f32, s00.len() - 1);
+            let (len1_f, mask1) = (s01.len() as f32, s01.len().saturating_sub(1));
+            let (has_morph, has_blend) = (morph != 0.0, blend != 0.0);
+            let [mut x1, mut x2, mut x3, mut x4] = *tail;
+            let mut cur_last = *last;
+            for (i, frame) in out.iter_mut().enumerate() {
+                let raw = fmadd64(step_p, i as f64, start_p);
+                let p = (raw - raw.floor()) as f32;
+                let mut u = if has_morph {
+                    eval_wt_level::<1, true>(s00, s10, len0_f, mask0, [p], [morph])[0]
+                } else {
+                    eval_wt_level::<1, false>(s00, s10, len0_f, mask0, [p], [morph])[0]
+                };
+                if has_blend {
+                    let a1 = if has_morph {
+                        eval_wt_level::<1, true>(s01, s11, len1_f, mask1, [p], [morph])[0]
+                    } else {
+                        eval_wt_level::<1, false>(s01, s11, len1_f, mask1, [p], [morph])[0]
+                    };
+                    u = fmadd(blend, a1 - u, u);
+                }
+                let s = u * total_scale;
+                cur_last = s;
+                let y = if has_fir {
+                    let y = fmadd(fc, s + x4, fmadd(fa, x1 + x3, center * x2));
+                    (x4, x3, x2, x1) = (x3, x2, x1, s);
+                    y
+                } else {
+                    s
+                };
+                *frame = [y, y];
             }
+            if has_fir {
+                *tail = [x1, x2, x3, x4];
+            }
+            *last = cur_last;
+            return;
         }
+        dispatch_wt_basic::<false>(
+            s00,
+            s01,
+            s10,
+            s11,
+            morph,
+            0.0,
+            blend,
+            start_p,
+            step_p,
+            0.0,
+            total_scale,
+            0.0,
+            fir,
+            tail,
+            last,
+            out,
+        );
         return;
     }
     super::wavetable_fast_const(
@@ -137,596 +646,6 @@ pub fn wavetable_fast_const_simd(
         last,
         out,
     );
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn wavetable_const_dispatch_avx2(
-    s00: &[i16],
-    s01: &[i16],
-    s10: &[i16],
-    s11: &[i16],
-    morph: f32,
-    blend: f32,
-    start_p: f64,
-    step_p: f64,
-    total_scale: f32,
-    fir: Option<(f32, f32)>,
-    tail: &mut [f32; 4],
-    last: &mut f32,
-    out: &mut [[f32; 2]],
-) {
-    let has_morph = morph != 0.0;
-    let has_blend = blend != 0.0;
-    let (has_fir, fa, fc) = match fir {
-        Some((a, c)) => (true, a, c),
-        None => (false, 0.0, 0.0),
-    };
-    macro_rules! run {
-        ($hm:expr, $hb:expr, $hf:expr) => {
-            unsafe {
-                wt_const_loop_avx2::<$hm, $hb, $hf>(
-                    s00,
-                    s01,
-                    s10,
-                    s11,
-                    morph,
-                    blend,
-                    start_p,
-                    step_p,
-                    total_scale,
-                    fa,
-                    fc,
-                    tail,
-                    last,
-                    out,
-                )
-            }
-        };
-    }
-    match (has_morph, has_blend, has_fir) {
-        (true, true, true) => run!(true, true, true),
-        (true, true, false) => run!(true, true, false),
-        (true, false, true) => run!(true, false, true),
-        (true, false, false) => run!(true, false, false),
-        (false, true, true) => run!(false, true, true),
-        (false, true, false) => run!(false, true, false),
-        (false, false, true) => run!(false, false, true),
-        (false, false, false) => run!(false, false, false),
-    }
-}
-
-/// Loads 4 consecutive `i16` Hermite taps `[i-1, i, i+1, i+2]` as `__m128` (`f32x4`).
-/// Uses a single 64-bit load + `pmovsxwd` + `cvtdq2ps` when not wrapping the ring seam.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-#[inline]
-unsafe fn load4_taps_m128(ptr: *const i16, mask: usize, i: usize) -> std::arch::x86_64::__m128 {
-    use std::arch::x86_64::{
-        __m128i, _mm_cvtepi16_epi32, _mm_cvtepi32_ps, _mm_loadl_epi64, _mm_setr_ps,
-    };
-    // SAFETY: Caller proved `len == mask + 1` (power of two).
-    unsafe {
-        if i >= 1 && i + 2 <= mask {
-            let v16 = _mm_loadl_epi64(ptr.add(i - 1).cast::<__m128i>());
-            _mm_cvtepi32_ps(_mm_cvtepi16_epi32(v16))
-        } else {
-            _mm_setr_ps(
-                f32::from(*ptr.add(i.wrapping_sub(1) & mask)),
-                f32::from(*ptr.add(i & mask)),
-                f32::from(*ptr.add(i.wrapping_add(1) & mask)),
-                f32::from(*ptr.add(i.wrapping_add(2) & mask)),
-            )
-        }
-    }
-}
-
-/// Loads 4 Hermite taps `(y0, y1, y2, y3)` for 8 frames using 64-bit vector loads
-/// and an in-register AVX2 4x4 dual-lane transpose (zero stack spills).
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-#[inline]
-unsafe fn load_hermite_taps8(
-    ptr: *const i16,
-    mask: usize,
-    ii: [i32; 8],
-) -> (
-    std::arch::x86_64::__m256,
-    std::arch::x86_64::__m256,
-    std::arch::x86_64::__m256,
-    std::arch::x86_64::__m256,
-) {
-    use std::arch::x86_64::{
-        _mm256_castps128_ps256, _mm256_insertf128_ps, _mm256_shuffle_ps, _mm256_unpackhi_ps,
-        _mm256_unpacklo_ps,
-    };
-    // SAFETY: Caller proved `len == mask + 1`.
-    unsafe {
-        let r0 = _mm256_insertf128_ps::<1>(
-            _mm256_castps128_ps256(load4_taps_m128(ptr, mask, ii[0] as usize)),
-            load4_taps_m128(ptr, mask, ii[4] as usize),
-        );
-        let r1 = _mm256_insertf128_ps::<1>(
-            _mm256_castps128_ps256(load4_taps_m128(ptr, mask, ii[1] as usize)),
-            load4_taps_m128(ptr, mask, ii[5] as usize),
-        );
-        let r2 = _mm256_insertf128_ps::<1>(
-            _mm256_castps128_ps256(load4_taps_m128(ptr, mask, ii[2] as usize)),
-            load4_taps_m128(ptr, mask, ii[6] as usize),
-        );
-        let r3 = _mm256_insertf128_ps::<1>(
-            _mm256_castps128_ps256(load4_taps_m128(ptr, mask, ii[3] as usize)),
-            load4_taps_m128(ptr, mask, ii[7] as usize),
-        );
-        // Dual 4x4 in-lane transpose: rows = frames (0..3 | 4..7), cols = taps (y0,y1,y2,y3).
-        let t0 = _mm256_unpacklo_ps(r0, r1);
-        let t1 = _mm256_unpackhi_ps(r0, r1);
-        let t2 = _mm256_unpacklo_ps(r2, r3);
-        let t3 = _mm256_unpackhi_ps(r2, r3);
-        let y0 = _mm256_shuffle_ps::<0x44>(t0, t2);
-        let y1 = _mm256_shuffle_ps::<0xEE>(t0, t2);
-        let y2 = _mm256_shuffle_ps::<0x44>(t1, t3);
-        let y3 = _mm256_shuffle_ps::<0xEE>(t1, t3);
-        (y0, y1, y2, y3)
-    }
-}
-
-/// Evaluates 8 frames of 4-point cubic Hermite interpolation in AVX2+FMA.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-#[inline]
-fn hermite8_avx2(
-    y0: std::arch::x86_64::__m256,
-    y1: std::arch::x86_64::__m256,
-    y2: std::arch::x86_64::__m256,
-    y3: std::arch::x86_64::__m256,
-    t: std::arch::x86_64::__m256,
-) -> std::arch::x86_64::__m256 {
-    use std::arch::x86_64::{
-        _mm256_fmadd_ps, _mm256_fnmadd_ps, _mm256_mul_ps, _mm256_set1_ps, _mm256_sub_ps,
-    };
-    let v_half = _mm256_set1_ps(0.5);
-    let v_1p5 = _mm256_set1_ps(1.5);
-    let v_2 = _mm256_set1_ps(2.0);
-    let v_2p5 = _mm256_set1_ps(2.5);
-    let c1 = _mm256_mul_ps(v_half, _mm256_sub_ps(y2, y0));
-    let c2 = _mm256_fnmadd_ps(
-        v_half,
-        y3,
-        _mm256_fmadd_ps(v_2, y2, _mm256_fnmadd_ps(v_2p5, y1, y0)),
-    );
-    let c3 = _mm256_fmadd_ps(
-        v_1p5,
-        _mm256_sub_ps(y1, y2),
-        _mm256_mul_ps(v_half, _mm256_sub_ps(y3, y0)),
-    );
-    _mm256_fmadd_ps(_mm256_fmadd_ps(_mm256_fmadd_ps(c3, t, c2), t, c1), t, y1)
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-#[inline]
-unsafe fn eval_wt_level8<const HAS_MORPH: bool>(
-    p0: *const i16,
-    p1: *const i16,
-    len_f: f32,
-    mask: usize,
-    vp: std::arch::x86_64::__m256,
-    v_morph: std::arch::x86_64::__m256,
-) -> std::arch::x86_64::__m256 {
-    use std::arch::x86_64::{
-        _mm256_cvtepi32_ps, _mm256_cvttps_epi32, _mm256_fmadd_ps, _mm256_mul_ps, _mm256_set1_ps,
-        _mm256_sub_ps,
-    };
-    let v_at = _mm256_mul_ps(vp, _mm256_set1_ps(len_f));
-    let v_ii = _mm256_cvttps_epi32(v_at);
-    let vf = _mm256_sub_ps(v_at, _mm256_cvtepi32_ps(v_ii));
-    // SAFETY: `__m256i` and `[i32; 8]` have identical 32-byte layout.
-    let ii: [i32; 8] = unsafe { std::mem::transmute(v_ii) };
-    // SAFETY: Caller proved `p0` (and `p1` when `HAS_MORPH`) have length `mask + 1`.
-    let (mut y0, mut y1, mut y2, mut y3) = unsafe { load_hermite_taps8(p0, mask, ii) };
-    if HAS_MORPH {
-        let (b0, b1, b2, b3) = unsafe { load_hermite_taps8(p1, mask, ii) };
-        y0 = _mm256_fmadd_ps(v_morph, _mm256_sub_ps(b0, y0), y0);
-        y1 = _mm256_fmadd_ps(v_morph, _mm256_sub_ps(b1, y1), y1);
-        y2 = _mm256_fmadd_ps(v_morph, _mm256_sub_ps(b2, y2), y2);
-        y3 = _mm256_fmadd_ps(v_morph, _mm256_sub_ps(b3, y3), y3);
-    }
-    hermite8_avx2(y0, y1, y2, y3, vf)
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn wt_const_loop_avx2<const HAS_MORPH: bool, const HAS_BLEND: bool, const HAS_FIR: bool>(
-    s00: &[i16],
-    s01: &[i16],
-    s10: &[i16],
-    s11: &[i16],
-    morph: f32,
-    blend: f32,
-    start_p: f64,
-    step_p: f64,
-    total_scale: f32,
-    fa: f32,
-    fc: f32,
-    tail: &mut [f32; 4],
-    last: &mut f32,
-    out: &mut [[f32; 2]],
-) {
-    use std::arch::x86_64::*;
-
-    let p00 = s00.as_ptr();
-    let p10 = s10.as_ptr();
-    let len0_f = s00.len() as f32;
-    let mask0 = s00.len() - 1;
-
-    let p01 = s01.as_ptr();
-    let p11 = s11.as_ptr();
-    let len1_f = s01.len() as f32;
-    let mask1 = s01.len().saturating_sub(1);
-
-    let v_morph = _mm256_set1_ps(morph);
-    let v_blend = _mm256_set1_ps(blend);
-    let v_scale = _mm256_set1_ps(total_scale);
-    let center = 1.0 - 2.0 * (fa + fc);
-    let v_fa = _mm256_set1_ps(fa);
-    let v_fc = _mm256_set1_ps(fc);
-    let v_center = _mm256_set1_ps(center);
-
-    let v_start = _mm256_set1_pd(start_p);
-    let v_step = _mm256_set1_pd(step_p);
-    let v_idx_lo_init = _mm256_setr_pd(0.0, 1.0, 2.0, 3.0);
-    let v_idx_hi_init = _mm256_setr_pd(4.0, 5.0, 6.0, 7.0);
-    let v_eight = _mm256_set1_pd(8.0);
-    let mut v_idx_lo = v_idx_lo_init;
-    let mut v_idx_hi = v_idx_hi_init;
-
-    let mut cur_last = *last;
-    let mut fir_buf = [0.0f32; 12];
-    let (chunks8, rem) = out.as_chunks_mut::<8>();
-    for dst8 in chunks8.iter_mut() {
-        let raw0 = _mm256_fmadd_pd(v_step, v_idx_lo, v_start);
-        let raw1 = _mm256_fmadd_pd(v_step, v_idx_hi, v_start);
-        let p0 = _mm256_cvtpd_ps(_mm256_sub_pd(raw0, _mm256_floor_pd(raw0)));
-        let p1 = _mm256_cvtpd_ps(_mm256_sub_pd(raw1, _mm256_floor_pd(raw1)));
-        let vp = _mm256_insertf128_ps::<1>(_mm256_castps128_ps256(p0), p1);
-        v_idx_lo = _mm256_fmadd_pd(v_eight, _mm256_set1_pd(1.0), v_idx_lo);
-        v_idx_hi = _mm256_fmadd_pd(v_eight, _mm256_set1_pd(1.0), v_idx_hi);
-        let mut unscaled =
-            unsafe { eval_wt_level8::<HAS_MORPH>(p00, p10, len0_f, mask0, vp, v_morph) };
-        if HAS_BLEND {
-            let a1 = unsafe { eval_wt_level8::<HAS_MORPH>(p01, p11, len1_f, mask1, vp, v_morph) };
-            unscaled = _mm256_fmadd_ps(v_blend, _mm256_sub_ps(a1, unscaled), unscaled);
-        }
-        let vs = _mm256_mul_ps(unscaled, v_scale);
-        cur_last = unsafe { std::mem::transmute::<__m256, [f32; 8]>(vs) }[7];
-        let vy = if HAS_FIR {
-            unsafe { apply_fir8_avx2(vs, v_fa, v_fc, v_center, tail, &mut fir_buf) }
-        } else {
-            vs
-        };
-        unsafe { store_stereo8_avx2(vy, dst8) };
-    }
-    *last = cur_last;
-
-    if !rem.is_empty() {
-        let done = chunks8.len() * 8;
-        let rem_start = start_p + step_p * done as f64;
-        let rem_start = rem_start - rem_start.floor();
-        let fir_opt = HAS_FIR.then_some((fa, fc));
-        super::wavetable_fast_const(
-            s00,
-            s01,
-            s10,
-            s11,
-            morph,
-            blend,
-            false,
-            rem_start,
-            step_p,
-            total_scale,
-            fir_opt,
-            tail,
-            last,
-            rem,
-        );
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
-#[inline]
-fn hermite16_avx512(
-    y0: std::arch::x86_64::__m512,
-    y1: std::arch::x86_64::__m512,
-    y2: std::arch::x86_64::__m512,
-    y3: std::arch::x86_64::__m512,
-    f: std::arch::x86_64::__m512,
-) -> std::arch::x86_64::__m512 {
-    use std::arch::x86_64::*;
-    let v_half = _mm512_set1_ps(0.5);
-    let v_nhalf = _mm512_set1_ps(-0.5);
-    let v_1p5 = _mm512_set1_ps(1.5);
-    let v_2p0 = _mm512_set1_ps(2.0);
-    let v_n2p5 = _mm512_set1_ps(-2.5);
-    let c1 = _mm512_mul_ps(v_half, _mm512_sub_ps(y2, y0));
-    let c2 = _mm512_fmadd_ps(
-        v_nhalf,
-        y3,
-        _mm512_fmadd_ps(v_2p0, y2, _mm512_fmadd_ps(v_n2p5, y1, y0)),
-    );
-    let c3 = _mm512_fmadd_ps(
-        v_1p5,
-        _mm512_sub_ps(y1, y2),
-        _mm512_mul_ps(v_half, _mm512_sub_ps(y3, y0)),
-    );
-    _mm512_fmadd_ps(_mm512_fmadd_ps(_mm512_fmadd_ps(c3, f, c2), f, c1), f, y1)
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
-#[inline]
-unsafe fn load_hermite_taps16(
-    ptr: *const i16,
-    mask: usize,
-    ii: &[i32; 16],
-) -> (
-    std::arch::x86_64::__m512,
-    std::arch::x86_64::__m512,
-    std::arch::x86_64::__m512,
-    std::arch::x86_64::__m512,
-) {
-    use std::arch::x86_64::*;
-    let lo_i: [i32; 8] = [ii[0], ii[1], ii[2], ii[3], ii[4], ii[5], ii[6], ii[7]];
-    let hi_i: [i32; 8] = [ii[8], ii[9], ii[10], ii[11], ii[12], ii[13], ii[14], ii[15]];
-    let (a0, a1, a2, a3) = unsafe { load_hermite_taps8(ptr, mask, lo_i) };
-    let (b0, b1, b2, b3) = unsafe { load_hermite_taps8(ptr, mask, hi_i) };
-    (
-        _mm512_insertf32x8::<1>(_mm512_castps256_ps512(a0), b0),
-        _mm512_insertf32x8::<1>(_mm512_castps256_ps512(a1), b1),
-        _mm512_insertf32x8::<1>(_mm512_castps256_ps512(a2), b2),
-        _mm512_insertf32x8::<1>(_mm512_castps256_ps512(a3), b3),
-    )
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
-#[inline]
-unsafe fn eval_wt_level16<const HAS_MORPH: bool>(
-    p0: *const i16,
-    p1: *const i16,
-    len_f: f32,
-    mask: usize,
-    vp: std::arch::x86_64::__m512,
-    v_morph: std::arch::x86_64::__m512,
-) -> std::arch::x86_64::__m512 {
-    use std::arch::x86_64::*;
-    let v_at = _mm512_mul_ps(vp, _mm512_set1_ps(len_f));
-    let v_ii = _mm512_cvttps_epi32(v_at);
-    let vf = _mm512_sub_ps(v_at, _mm512_cvtepi32_ps(v_ii));
-    let ii: [i32; 16] = unsafe { std::mem::transmute(v_ii) };
-    let (mut y0, mut y1, mut y2, mut y3) = unsafe { load_hermite_taps16(p0, mask, &ii) };
-    if HAS_MORPH {
-        let (b0, b1, b2, b3) = unsafe { load_hermite_taps16(p1, mask, &ii) };
-        y0 = _mm512_fmadd_ps(v_morph, _mm512_sub_ps(b0, y0), y0);
-        y1 = _mm512_fmadd_ps(v_morph, _mm512_sub_ps(b1, y1), y1);
-        y2 = _mm512_fmadd_ps(v_morph, _mm512_sub_ps(b2, y2), y2);
-        y3 = _mm512_fmadd_ps(v_morph, _mm512_sub_ps(b3, y3), y3);
-    }
-    hermite16_avx512(y0, y1, y2, y3, vf)
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
-#[inline]
-unsafe fn apply_fir16_avx512(
-    vs: std::arch::x86_64::__m512,
-    v_fa: std::arch::x86_64::__m512,
-    v_fc: std::arch::x86_64::__m512,
-    v_center: std::arch::x86_64::__m512,
-    tail: &mut [f32; 4],
-    fir_buf: &mut [f32; 20],
-) -> std::arch::x86_64::__m512 {
-    use std::arch::x86_64::*;
-    fir_buf[0] = tail[3];
-    fir_buf[1] = tail[2];
-    fir_buf[2] = tail[1];
-    fir_buf[3] = tail[0];
-    unsafe { _mm512_storeu_ps(fir_buf.as_mut_ptr().add(4), vs) };
-    *tail = [fir_buf[19], fir_buf[18], fir_buf[17], fir_buf[16]];
-    unsafe {
-        let fp = fir_buf.as_ptr();
-        let (b4, b3, b2, b1) = (
-            _mm512_loadu_ps(fp),
-            _mm512_loadu_ps(fp.add(1)),
-            _mm512_loadu_ps(fp.add(2)),
-            _mm512_loadu_ps(fp.add(3)),
-        );
-        _mm512_fmadd_ps(
-            v_fc,
-            _mm512_add_ps(vs, b4),
-            _mm512_fmadd_ps(v_fa, _mm512_add_ps(b1, b3), _mm512_mul_ps(v_center, b2)),
-        )
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
-#[inline]
-unsafe fn store_stereo16_avx512(
-    vy: std::arch::x86_64::__m512,
-    v_lo_idx: std::arch::x86_64::__m512i,
-    v_hi_idx: std::arch::x86_64::__m512i,
-    dst16: &mut [[f32; 2]; 16],
-) {
-    use std::arch::x86_64::*;
-    let dp = dst16.as_mut_ptr().cast::<f32>();
-    let out_lo = _mm512_permutexvar_ps(v_lo_idx, vy);
-    let out_hi = _mm512_permutexvar_ps(v_hi_idx, vy);
-    // SAFETY: `dst16` is 32 contiguous `f32` values.
-    unsafe {
-        _mm512_storeu_ps(dp, out_lo);
-        _mm512_storeu_ps(dp.add(16), out_hi);
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn wavetable_const_dispatch_avx512(
-    s00: &[i16],
-    s01: &[i16],
-    s10: &[i16],
-    s11: &[i16],
-    morph: f32,
-    blend: f32,
-    start_p: f64,
-    step_p: f64,
-    total_scale: f32,
-    fir: Option<(f32, f32)>,
-    tail: &mut [f32; 4],
-    last: &mut f32,
-    out: &mut [[f32; 2]],
-) {
-    let has_morph = morph != 0.0;
-    let has_blend = blend != 0.0;
-    let (has_fir, fa, fc) = match fir {
-        Some((a, c)) => (true, a, c),
-        None => (false, 0.0, 0.0),
-    };
-    macro_rules! run {
-        ($hm:expr, $hb:expr, $hf:expr) => {
-            unsafe {
-                wt_const_loop_avx512::<$hm, $hb, $hf>(
-                    s00,
-                    s01,
-                    s10,
-                    s11,
-                    morph,
-                    blend,
-                    start_p,
-                    step_p,
-                    total_scale,
-                    fa,
-                    fc,
-                    tail,
-                    last,
-                    out,
-                )
-            }
-        };
-    }
-    match (has_morph, has_blend, has_fir) {
-        (true, true, true) => run!(true, true, true),
-        (true, true, false) => run!(true, true, false),
-        (true, false, true) => run!(true, false, true),
-        (true, false, false) => run!(true, false, false),
-        (false, true, true) => run!(false, true, true),
-        (false, true, false) => run!(false, true, false),
-        (false, false, true) => run!(false, false, true),
-        (false, false, false) => run!(false, false, false),
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn wt_const_loop_avx512<
-    const HAS_MORPH: bool,
-    const HAS_BLEND: bool,
-    const HAS_FIR: bool,
->(
-    s00: &[i16],
-    s01: &[i16],
-    s10: &[i16],
-    s11: &[i16],
-    morph: f32,
-    blend: f32,
-    start_p: f64,
-    step_p: f64,
-    total_scale: f32,
-    fa: f32,
-    fc: f32,
-    tail: &mut [f32; 4],
-    last: &mut f32,
-    out: &mut [[f32; 2]],
-) {
-    use std::arch::x86_64::*;
-    let (p00, p10, len0_f, mask0) = (s00.as_ptr(), s10.as_ptr(), s00.len() as f32, s00.len() - 1);
-    let (p01, p11, len1_f, mask1) = (
-        s01.as_ptr(),
-        s11.as_ptr(),
-        s01.len() as f32,
-        s01.len().saturating_sub(1),
-    );
-    let v_morph = _mm512_set1_ps(morph);
-    let v_blend = _mm512_set1_ps(blend);
-    let v_scale = _mm512_set1_ps(total_scale);
-    let v_fa = _mm512_set1_ps(fa);
-    let v_fc = _mm512_set1_ps(fc);
-    let v_center = _mm512_set1_ps(1.0 - 2.0 * (fa + fc));
-    let v_start = _mm512_set1_pd(start_p);
-    let v_step = _mm512_set1_pd(step_p);
-    let v_sixteen = _mm512_set1_pd(16.0);
-    let mut v_lo = _mm512_setr_pd(0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0);
-    let mut v_hi = _mm512_setr_pd(8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0);
-    let v_lo_idx = _mm512_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7);
-    let v_hi_idx = _mm512_setr_epi32(8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15);
-    let mut fir_buf = [0.0f32; 20];
-    let mut cur_last = *last;
-
-    let (chunks16, rem) = out.as_chunks_mut::<16>();
-    for dst16 in chunks16.iter_mut() {
-        let r0 = _mm512_fmadd_pd(v_step, v_lo, v_start);
-        let r1 = _mm512_fmadd_pd(v_step, v_hi, v_start);
-        let f0 = _mm512_cvtpd_ps(_mm512_sub_pd(r0, _mm512_roundscale_pd::<0x09>(r0)));
-        let f1 = _mm512_cvtpd_ps(_mm512_sub_pd(r1, _mm512_roundscale_pd::<0x09>(r1)));
-        let vp = _mm512_insertf32x8::<1>(_mm512_castps256_ps512(f0), f1);
-        v_lo = _mm512_add_pd(v_lo, v_sixteen);
-        v_hi = _mm512_add_pd(v_hi, v_sixteen);
-
-        let mut u = unsafe { eval_wt_level16::<HAS_MORPH>(p00, p10, len0_f, mask0, vp, v_morph) };
-        if HAS_BLEND {
-            let a1 = unsafe { eval_wt_level16::<HAS_MORPH>(p01, p11, len1_f, mask1, vp, v_morph) };
-            u = _mm512_fmadd_ps(v_blend, _mm512_sub_ps(a1, u), u);
-        }
-        let vs = _mm512_mul_ps(u, v_scale);
-        let vy = if HAS_FIR {
-            let y = unsafe { apply_fir16_avx512(vs, v_fa, v_fc, v_center, tail, &mut fir_buf) };
-            cur_last = tail[0];
-            y
-        } else {
-            let s_arr: [f32; 16] = unsafe { std::mem::transmute(vs) };
-            cur_last = s_arr[15];
-            vs
-        };
-        unsafe { store_stereo16_avx512(vy, v_lo_idx, v_hi_idx, dst16) };
-    }
-    *last = cur_last;
-    if !rem.is_empty() {
-        let done = chunks16.len() * 16;
-        let rem_start = start_p + step_p * done as f64;
-        unsafe {
-            wt_const_loop_avx2::<HAS_MORPH, HAS_BLEND, HAS_FIR>(
-                s00,
-                s01,
-                s10,
-                s11,
-                morph,
-                blend,
-                rem_start - rem_start.floor(),
-                step_p,
-                total_scale,
-                fa,
-                fc,
-                tail,
-                last,
-                rem,
-            );
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2356,7 +2275,7 @@ pub struct WtQuadParams<'a> {
 }
 
 /// Constant- or quadratic-phase wavetable renderer with per-sample linearly ramped
-/// `morph`, `phase`, and `total_scale` (AVX-512 16-wide + AVX2 8-wide + scalar).
+/// `morph`, `phase`, and `total_scale`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub fn wavetable_ramped_const_simd(
@@ -2384,50 +2303,16 @@ pub fn wavetable_ramped_const_simd(
         out.fill([0.0; 2]);
         return;
     }
-    #[cfg(target_arch = "x86_64")]
-    if detect_tier() >= 2
-        && !s00.is_empty()
+    if !s00.is_empty()
         && s00.len().is_power_of_two()
         && s10.len() == s00.len()
         && (blend == 0.0
             || (!s01.is_empty() && s01.len().is_power_of_two() && s11.len() == s01.len()))
     {
-        let (has_fir, fa, fc) = fir.map_or((false, 0.0, 0.0), |(a, c)| (true, a, c));
-        if has_avx512() {
-            macro_rules! run512 {
-                ($hb:expr, $hf:expr) => {
-                    unsafe {
-                        wt_ramped_loop_avx512::<$hb, $hf>(
-                            s00, s01, s10, s11, morph0, morph_step, blend, start_p, step_p,
-                            step_p_inc, scale0, scale_step, fa, fc, tail, last, out,
-                        )
-                    }
-                };
-            }
-            match (blend != 0.0, has_fir) {
-                (true, true) => run512!(true, true),
-                (true, false) => run512!(true, false),
-                (false, true) => run512!(false, true),
-                (false, false) => run512!(false, false),
-            }
-        } else {
-            macro_rules! run {
-                ($hb:expr, $hf:expr) => {
-                    unsafe {
-                        wt_ramped_loop_avx2::<$hb, $hf>(
-                            s00, s01, s10, s11, morph0, morph_step, blend, start_p, step_p,
-                            step_p_inc, scale0, scale_step, fa, fc, tail, last, out,
-                        )
-                    }
-                };
-            }
-            match (blend != 0.0, has_fir) {
-                (true, true) => run!(true, true),
-                (true, false) => run!(true, false),
-                (false, true) => run!(false, true),
-                (false, false) => run!(false, false),
-            }
-        }
+        dispatch_wt_basic::<true>(
+            s00, s01, s10, s11, morph0, morph_step, blend, start_p, step_p, step_p_inc, scale0,
+            scale_step, fir, tail, last, out,
+        );
         return;
     }
     let (mut mp, mut off) = (0.0, 0.0);
@@ -2456,6 +2341,282 @@ pub fn wavetable_ramped_const_simd(
         last,
         out,
     );
+}
+
+/// Loads 4 consecutive `i16` Hermite taps `[i-1, i, i+1, i+2]` as `__m128` (`f32x4`).
+/// Uses a single 64-bit load + `pmovsxwd` + `cvtdq2ps` when not wrapping the ring seam.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn load4_taps_m128(ptr: *const i16, mask: usize, i: usize) -> std::arch::x86_64::__m128 {
+    use std::arch::x86_64::{
+        __m128i, _mm_cvtepi16_epi32, _mm_cvtepi32_ps, _mm_loadl_epi64, _mm_setr_ps,
+    };
+    // SAFETY: Caller proved `len == mask + 1` (power of two).
+    unsafe {
+        if i >= 1 && i + 2 <= mask {
+            let v16 = _mm_loadl_epi64(ptr.add(i - 1).cast::<__m128i>());
+            _mm_cvtepi32_ps(_mm_cvtepi16_epi32(v16))
+        } else {
+            _mm_setr_ps(
+                f32::from(*ptr.add(i.wrapping_sub(1) & mask)),
+                f32::from(*ptr.add(i & mask)),
+                f32::from(*ptr.add(i.wrapping_add(1) & mask)),
+                f32::from(*ptr.add(i.wrapping_add(2) & mask)),
+            )
+        }
+    }
+}
+
+/// Loads 4 Hermite taps `(y0, y1, y2, y3)` for 8 frames using 64-bit vector loads
+/// and an in-register AVX2 4x4 dual-lane transpose (zero stack spills).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn load_hermite_taps8(
+    ptr: *const i16,
+    mask: usize,
+    ii: [i32; 8],
+) -> (
+    std::arch::x86_64::__m256,
+    std::arch::x86_64::__m256,
+    std::arch::x86_64::__m256,
+    std::arch::x86_64::__m256,
+) {
+    use std::arch::x86_64::{
+        _mm256_castps128_ps256, _mm256_insertf128_ps, _mm256_shuffle_ps, _mm256_unpackhi_ps,
+        _mm256_unpacklo_ps,
+    };
+    // SAFETY: Caller proved `len == mask + 1`.
+    unsafe {
+        let r0 = _mm256_insertf128_ps::<1>(
+            _mm256_castps128_ps256(load4_taps_m128(ptr, mask, ii[0] as usize)),
+            load4_taps_m128(ptr, mask, ii[4] as usize),
+        );
+        let r1 = _mm256_insertf128_ps::<1>(
+            _mm256_castps128_ps256(load4_taps_m128(ptr, mask, ii[1] as usize)),
+            load4_taps_m128(ptr, mask, ii[5] as usize),
+        );
+        let r2 = _mm256_insertf128_ps::<1>(
+            _mm256_castps128_ps256(load4_taps_m128(ptr, mask, ii[2] as usize)),
+            load4_taps_m128(ptr, mask, ii[6] as usize),
+        );
+        let r3 = _mm256_insertf128_ps::<1>(
+            _mm256_castps128_ps256(load4_taps_m128(ptr, mask, ii[3] as usize)),
+            load4_taps_m128(ptr, mask, ii[7] as usize),
+        );
+        // Dual 4x4 in-lane transpose: rows = frames (0..3 | 4..7), cols = taps (y0,y1,y2,y3).
+        let t0 = _mm256_unpacklo_ps(r0, r1);
+        let t1 = _mm256_unpackhi_ps(r0, r1);
+        let t2 = _mm256_unpacklo_ps(r2, r3);
+        let t3 = _mm256_unpackhi_ps(r2, r3);
+        let y0 = _mm256_shuffle_ps::<0x44>(t0, t2);
+        let y1 = _mm256_shuffle_ps::<0xEE>(t0, t2);
+        let y2 = _mm256_shuffle_ps::<0x44>(t1, t3);
+        let y3 = _mm256_shuffle_ps::<0xEE>(t1, t3);
+        (y0, y1, y2, y3)
+    }
+}
+
+/// Evaluates 8 frames of 4-point cubic Hermite interpolation in AVX2+FMA.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+fn hermite8_avx2(
+    y0: std::arch::x86_64::__m256,
+    y1: std::arch::x86_64::__m256,
+    y2: std::arch::x86_64::__m256,
+    y3: std::arch::x86_64::__m256,
+    t: std::arch::x86_64::__m256,
+) -> std::arch::x86_64::__m256 {
+    use std::arch::x86_64::{
+        _mm256_fmadd_ps, _mm256_fnmadd_ps, _mm256_mul_ps, _mm256_set1_ps, _mm256_sub_ps,
+    };
+    let v_half = _mm256_set1_ps(0.5);
+    let v_1p5 = _mm256_set1_ps(1.5);
+    let v_2 = _mm256_set1_ps(2.0);
+    let v_2p5 = _mm256_set1_ps(2.5);
+    let c1 = _mm256_mul_ps(v_half, _mm256_sub_ps(y2, y0));
+    let c2 = _mm256_fnmadd_ps(
+        v_half,
+        y3,
+        _mm256_fmadd_ps(v_2, y2, _mm256_fnmadd_ps(v_2p5, y1, y0)),
+    );
+    let c3 = _mm256_fmadd_ps(
+        v_1p5,
+        _mm256_sub_ps(y1, y2),
+        _mm256_mul_ps(v_half, _mm256_sub_ps(y3, y0)),
+    );
+    _mm256_fmadd_ps(_mm256_fmadd_ps(_mm256_fmadd_ps(c3, t, c2), t, c1), t, y1)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn eval_wt_level8<const HAS_MORPH: bool>(
+    p0: *const i16,
+    p1: *const i16,
+    len_f: f32,
+    mask: usize,
+    vp: std::arch::x86_64::__m256,
+    v_morph: std::arch::x86_64::__m256,
+) -> std::arch::x86_64::__m256 {
+    use std::arch::x86_64::{
+        _mm256_cvtepi32_ps, _mm256_cvttps_epi32, _mm256_fmadd_ps, _mm256_mul_ps, _mm256_set1_ps,
+        _mm256_sub_ps,
+    };
+    let v_at = _mm256_mul_ps(vp, _mm256_set1_ps(len_f));
+    let v_ii = _mm256_cvttps_epi32(v_at);
+    let vf = _mm256_sub_ps(v_at, _mm256_cvtepi32_ps(v_ii));
+    // SAFETY: `__m256i` and `[i32; 8]` have identical 32-byte layout.
+    let ii: [i32; 8] = unsafe { std::mem::transmute(v_ii) };
+    // SAFETY: Caller proved `p0` (and `p1` when `HAS_MORPH`) have length `mask + 1`.
+    let (mut y0, mut y1, mut y2, mut y3) = unsafe { load_hermite_taps8(p0, mask, ii) };
+    if HAS_MORPH {
+        let (b0, b1, b2, b3) = unsafe { load_hermite_taps8(p1, mask, ii) };
+        y0 = _mm256_fmadd_ps(v_morph, _mm256_sub_ps(b0, y0), y0);
+        y1 = _mm256_fmadd_ps(v_morph, _mm256_sub_ps(b1, y1), y1);
+        y2 = _mm256_fmadd_ps(v_morph, _mm256_sub_ps(b2, y2), y2);
+        y3 = _mm256_fmadd_ps(v_morph, _mm256_sub_ps(b3, y3), y3);
+    }
+    hermite8_avx2(y0, y1, y2, y3, vf)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
+#[inline]
+fn hermite16_avx512(
+    y0: std::arch::x86_64::__m512,
+    y1: std::arch::x86_64::__m512,
+    y2: std::arch::x86_64::__m512,
+    y3: std::arch::x86_64::__m512,
+    f: std::arch::x86_64::__m512,
+) -> std::arch::x86_64::__m512 {
+    use std::arch::x86_64::*;
+    let v_half = _mm512_set1_ps(0.5);
+    let v_nhalf = _mm512_set1_ps(-0.5);
+    let v_1p5 = _mm512_set1_ps(1.5);
+    let v_2p0 = _mm512_set1_ps(2.0);
+    let v_n2p5 = _mm512_set1_ps(-2.5);
+    let c1 = _mm512_mul_ps(v_half, _mm512_sub_ps(y2, y0));
+    let c2 = _mm512_fmadd_ps(
+        v_nhalf,
+        y3,
+        _mm512_fmadd_ps(v_2p0, y2, _mm512_fmadd_ps(v_n2p5, y1, y0)),
+    );
+    let c3 = _mm512_fmadd_ps(
+        v_1p5,
+        _mm512_sub_ps(y1, y2),
+        _mm512_mul_ps(v_half, _mm512_sub_ps(y3, y0)),
+    );
+    _mm512_fmadd_ps(_mm512_fmadd_ps(_mm512_fmadd_ps(c3, f, c2), f, c1), f, y1)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
+#[inline]
+unsafe fn load_hermite_taps16(
+    ptr: *const i16,
+    mask: usize,
+    ii: &[i32; 16],
+) -> (
+    std::arch::x86_64::__m512,
+    std::arch::x86_64::__m512,
+    std::arch::x86_64::__m512,
+    std::arch::x86_64::__m512,
+) {
+    use std::arch::x86_64::*;
+    let lo_i: [i32; 8] = [ii[0], ii[1], ii[2], ii[3], ii[4], ii[5], ii[6], ii[7]];
+    let hi_i: [i32; 8] = [ii[8], ii[9], ii[10], ii[11], ii[12], ii[13], ii[14], ii[15]];
+    let (a0, a1, a2, a3) = unsafe { load_hermite_taps8(ptr, mask, lo_i) };
+    let (b0, b1, b2, b3) = unsafe { load_hermite_taps8(ptr, mask, hi_i) };
+    (
+        _mm512_insertf32x8::<1>(_mm512_castps256_ps512(a0), b0),
+        _mm512_insertf32x8::<1>(_mm512_castps256_ps512(a1), b1),
+        _mm512_insertf32x8::<1>(_mm512_castps256_ps512(a2), b2),
+        _mm512_insertf32x8::<1>(_mm512_castps256_ps512(a3), b3),
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
+#[inline]
+unsafe fn eval_wt_level16<const HAS_MORPH: bool>(
+    p0: *const i16,
+    p1: *const i16,
+    len_f: f32,
+    mask: usize,
+    vp: std::arch::x86_64::__m512,
+    v_morph: std::arch::x86_64::__m512,
+) -> std::arch::x86_64::__m512 {
+    use std::arch::x86_64::*;
+    let v_at = _mm512_mul_ps(vp, _mm512_set1_ps(len_f));
+    let v_ii = _mm512_cvttps_epi32(v_at);
+    let vf = _mm512_sub_ps(v_at, _mm512_cvtepi32_ps(v_ii));
+    let ii: [i32; 16] = unsafe { std::mem::transmute(v_ii) };
+    let (mut y0, mut y1, mut y2, mut y3) = unsafe { load_hermite_taps16(p0, mask, &ii) };
+    if HAS_MORPH {
+        let (b0, b1, b2, b3) = unsafe { load_hermite_taps16(p1, mask, &ii) };
+        y0 = _mm512_fmadd_ps(v_morph, _mm512_sub_ps(b0, y0), y0);
+        y1 = _mm512_fmadd_ps(v_morph, _mm512_sub_ps(b1, y1), y1);
+        y2 = _mm512_fmadd_ps(v_morph, _mm512_sub_ps(b2, y2), y2);
+        y3 = _mm512_fmadd_ps(v_morph, _mm512_sub_ps(b3, y3), y3);
+    }
+    hermite16_avx512(y0, y1, y2, y3, vf)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
+#[inline]
+unsafe fn apply_fir16_avx512(
+    vs: std::arch::x86_64::__m512,
+    v_fa: std::arch::x86_64::__m512,
+    v_fc: std::arch::x86_64::__m512,
+    v_center: std::arch::x86_64::__m512,
+    tail: &mut [f32; 4],
+    fir_buf: &mut [f32; 20],
+) -> std::arch::x86_64::__m512 {
+    use std::arch::x86_64::*;
+    fir_buf[0] = tail[3];
+    fir_buf[1] = tail[2];
+    fir_buf[2] = tail[1];
+    fir_buf[3] = tail[0];
+    unsafe { _mm512_storeu_ps(fir_buf.as_mut_ptr().add(4), vs) };
+    *tail = [fir_buf[19], fir_buf[18], fir_buf[17], fir_buf[16]];
+    unsafe {
+        let fp = fir_buf.as_ptr();
+        let (b4, b3, b2, b1) = (
+            _mm512_loadu_ps(fp),
+            _mm512_loadu_ps(fp.add(1)),
+            _mm512_loadu_ps(fp.add(2)),
+            _mm512_loadu_ps(fp.add(3)),
+        );
+        _mm512_fmadd_ps(
+            v_fc,
+            _mm512_add_ps(vs, b4),
+            _mm512_fmadd_ps(v_fa, _mm512_add_ps(b1, b3), _mm512_mul_ps(v_center, b2)),
+        )
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
+#[inline]
+unsafe fn store_stereo16_avx512(
+    vy: std::arch::x86_64::__m512,
+    v_lo_idx: std::arch::x86_64::__m512i,
+    v_hi_idx: std::arch::x86_64::__m512i,
+    dst16: &mut [[f32; 2]; 16],
+) {
+    use std::arch::x86_64::*;
+    let dp = dst16.as_mut_ptr().cast::<f32>();
+    let out_lo = _mm512_permutexvar_ps(v_lo_idx, vy);
+    let out_hi = _mm512_permutexvar_ps(v_hi_idx, vy);
+    // SAFETY: `dst16` is 32 contiguous `f32` values.
+    unsafe {
+        _mm512_storeu_ps(dp, out_lo);
+        _mm512_storeu_ps(dp.add(16), out_hi);
+    }
 }
 
 /// Full-coverage AVX-512 (16-wide) + AVX2 (8-wide) warped + modulation-oscillator +
@@ -3488,271 +3649,6 @@ fn shape16_avx512(
             )
         }
         _ => vs,
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn wt_ramped_loop_avx2<const HAS_BLEND: bool, const HAS_FIR: bool>(
-    s00: &[i16],
-    s01: &[i16],
-    s10: &[i16],
-    s11: &[i16],
-    morph0: f32,
-    morph_step: f32,
-    blend: f32,
-    start_p: f64,
-    step_p: f64,
-    step_p_inc: f64,
-    scale0: f32,
-    scale_step: f32,
-    fa: f32,
-    fc: f32,
-    tail: &mut [f32; 4],
-    last: &mut f32,
-    out: &mut [[f32; 2]],
-) {
-    use std::arch::x86_64::*;
-    let (p00, p10, len0_f, mask0) = (s00.as_ptr(), s10.as_ptr(), s00.len() as f32, s00.len() - 1);
-    let (p01, p11, len1_f, mask1) = (
-        s01.as_ptr(),
-        s11.as_ptr(),
-        s01.len() as f32,
-        s01.len().saturating_sub(1),
-    );
-    let v_lane = _mm256_setr_ps(0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0);
-    let mut v_morph = _mm256_fmadd_ps(_mm256_set1_ps(morph_step), v_lane, _mm256_set1_ps(morph0));
-    let mut v_scale = _mm256_fmadd_ps(_mm256_set1_ps(scale_step), v_lane, _mm256_set1_ps(scale0));
-    let (v_mi, v_si, v_blend) = (
-        _mm256_set1_ps(morph_step * 8.0),
-        _mm256_set1_ps(scale_step * 8.0),
-        _mm256_set1_ps(blend),
-    );
-    let (v_fa, v_fc, v_center) = (
-        _mm256_set1_ps(fa),
-        _mm256_set1_ps(fc),
-        _mm256_set1_ps(1.0 - 2.0 * (fa + fc)),
-    );
-    let (v_start, v_step, v_half_ddp, v_one, v_eight) = (
-        _mm256_set1_pd(start_p),
-        _mm256_set1_pd(step_p),
-        _mm256_set1_pd(step_p_inc * 0.5),
-        _mm256_set1_pd(1.0),
-        _mm256_set1_pd(8.0),
-    );
-    let has_accel = step_p_inc != 0.0;
-    let (mut v_lo, mut v_hi) = (
-        _mm256_setr_pd(0.0, 1.0, 2.0, 3.0),
-        _mm256_setr_pd(4.0, 5.0, 6.0, 7.0),
-    );
-    let mut fir_buf = [0.0f32; 12];
-    let mut cur_last = *last;
-
-    let (chunks8, rem) = out.as_chunks_mut::<8>();
-    for dst8 in chunks8.iter_mut() {
-        let (mut r0, mut r1) = (
-            _mm256_fmadd_pd(v_step, v_lo, v_start),
-            _mm256_fmadd_pd(v_step, v_hi, v_start),
-        );
-        if has_accel {
-            r0 = _mm256_fmadd_pd(
-                v_half_ddp,
-                _mm256_mul_pd(v_lo, _mm256_sub_pd(v_lo, v_one)),
-                r0,
-            );
-            r1 = _mm256_fmadd_pd(
-                v_half_ddp,
-                _mm256_mul_pd(v_hi, _mm256_sub_pd(v_hi, v_one)),
-                r1,
-            );
-        }
-        let p0 = _mm256_cvtpd_ps(_mm256_sub_pd(r0, _mm256_floor_pd(r0)));
-        let p1 = _mm256_cvtpd_ps(_mm256_sub_pd(r1, _mm256_floor_pd(r1)));
-        let vp = _mm256_insertf128_ps::<1>(_mm256_castps128_ps256(p0), p1);
-        v_lo = _mm256_add_pd(v_lo, v_eight);
-        v_hi = _mm256_add_pd(v_hi, v_eight);
-        let mut u = unsafe { eval_wt_level8::<true>(p00, p10, len0_f, mask0, vp, v_morph) };
-        if HAS_BLEND {
-            let a1 = unsafe { eval_wt_level8::<true>(p01, p11, len1_f, mask1, vp, v_morph) };
-            u = _mm256_fmadd_ps(v_blend, _mm256_sub_ps(a1, u), u);
-        }
-        let vs = _mm256_mul_ps(u, v_scale);
-        v_morph = _mm256_add_ps(v_morph, v_mi);
-        v_scale = _mm256_add_ps(v_scale, v_si);
-        let s_arr: [f32; 8] = unsafe { std::mem::transmute(vs) };
-        cur_last = s_arr[7];
-        let vy = if HAS_FIR {
-            unsafe { apply_fir8_avx2(vs, v_fa, v_fc, v_center, tail, &mut fir_buf) }
-        } else {
-            vs
-        };
-        unsafe { store_stereo8_avx2(vy, dst8) };
-    }
-    *last = cur_last;
-    if !rem.is_empty() {
-        let done = chunks8.len() * 8;
-        let df = done as f64;
-        let rem_start = start_p + step_p * df + 0.5 * step_p_inc * df * (df - 1.0);
-        let rem_step = step_p + step_p_inc * df;
-        let (mut mp, mut off) = (0.0, 0.0);
-        wavetable_warped_mod_scalar(
-            s00,
-            s01,
-            s10,
-            s11,
-            morph0 + morph_step * done as f32,
-            morph_step,
-            blend,
-            rem_start - rem_start.floor(),
-            rem_step,
-            step_p_inc,
-            1.0,
-            scale0 + scale_step * done as f32,
-            scale_step,
-            WtWarpSpec::OFF,
-            WtWarpSpec::OFF,
-            WtModParams::OFF,
-            None,
-            HAS_FIR.then_some((fa, fc)),
-            &mut mp,
-            &mut off,
-            tail,
-            last,
-            rem,
-        );
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn wt_ramped_loop_avx512<const HAS_BLEND: bool, const HAS_FIR: bool>(
-    s00: &[i16],
-    s01: &[i16],
-    s10: &[i16],
-    s11: &[i16],
-    morph0: f32,
-    morph_step: f32,
-    blend: f32,
-    start_p: f64,
-    step_p: f64,
-    step_p_inc: f64,
-    scale0: f32,
-    scale_step: f32,
-    fa: f32,
-    fc: f32,
-    tail: &mut [f32; 4],
-    last: &mut f32,
-    out: &mut [[f32; 2]],
-) {
-    use std::arch::x86_64::*;
-    let (p00, p10, len0_f, mask0) = (s00.as_ptr(), s10.as_ptr(), s00.len() as f32, s00.len() - 1);
-    let (p01, p11, len1_f, mask1) = (
-        s01.as_ptr(),
-        s11.as_ptr(),
-        s01.len() as f32,
-        s01.len().saturating_sub(1),
-    );
-    let v_lane = _mm512_setr_ps(
-        0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0,
-    );
-    let mut v_morph = _mm512_fmadd_ps(_mm512_set1_ps(morph_step), v_lane, _mm512_set1_ps(morph0));
-    let mut v_scale = _mm512_fmadd_ps(_mm512_set1_ps(scale_step), v_lane, _mm512_set1_ps(scale0));
-    let (v_mi, v_si, v_blend) = (
-        _mm512_set1_ps(morph_step * 16.0),
-        _mm512_set1_ps(scale_step * 16.0),
-        _mm512_set1_ps(blend),
-    );
-    let (v_fa, v_fc, v_center) = (
-        _mm512_set1_ps(fa),
-        _mm512_set1_ps(fc),
-        _mm512_set1_ps(1.0 - 2.0 * (fa + fc)),
-    );
-    let (v_start, v_step, v_half_ddp, v_one, v_sixteen) = (
-        _mm512_set1_pd(start_p),
-        _mm512_set1_pd(step_p),
-        _mm512_set1_pd(step_p_inc * 0.5),
-        _mm512_set1_pd(1.0),
-        _mm512_set1_pd(16.0),
-    );
-    let has_accel = step_p_inc != 0.0;
-    let mut v_lo = _mm512_setr_pd(0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0);
-    let mut v_hi = _mm512_setr_pd(8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0);
-    let v_lo_idx = _mm512_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7);
-    let v_hi_idx = _mm512_setr_epi32(8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15);
-    let mut fir_buf = [0.0f32; 20];
-    let mut cur_last = *last;
-
-    let (chunks16, rem) = out.as_chunks_mut::<16>();
-    for dst16 in chunks16.iter_mut() {
-        let (mut r0, mut r1) = (
-            _mm512_fmadd_pd(v_step, v_lo, v_start),
-            _mm512_fmadd_pd(v_step, v_hi, v_start),
-        );
-        if has_accel {
-            r0 = _mm512_fmadd_pd(
-                v_half_ddp,
-                _mm512_mul_pd(v_lo, _mm512_sub_pd(v_lo, v_one)),
-                r0,
-            );
-            r1 = _mm512_fmadd_pd(
-                v_half_ddp,
-                _mm512_mul_pd(v_hi, _mm512_sub_pd(v_hi, v_one)),
-                r1,
-            );
-        }
-        let p0 = _mm512_cvtpd_ps(_mm512_sub_pd(r0, _mm512_roundscale_pd::<0x09>(r0)));
-        let p1 = _mm512_cvtpd_ps(_mm512_sub_pd(r1, _mm512_roundscale_pd::<0x09>(r1)));
-        let vp = _mm512_insertf32x8::<1>(_mm512_castps256_ps512(p0), p1);
-        v_lo = _mm512_add_pd(v_lo, v_sixteen);
-        v_hi = _mm512_add_pd(v_hi, v_sixteen);
-        let mut u = unsafe { eval_wt_level16::<true>(p00, p10, len0_f, mask0, vp, v_morph) };
-        if HAS_BLEND {
-            let a1 = unsafe { eval_wt_level16::<true>(p01, p11, len1_f, mask1, vp, v_morph) };
-            u = _mm512_fmadd_ps(v_blend, _mm512_sub_ps(a1, u), u);
-        }
-        let vs = _mm512_mul_ps(u, v_scale);
-        v_morph = _mm512_add_ps(v_morph, v_mi);
-        v_scale = _mm512_add_ps(v_scale, v_si);
-        let vy = if HAS_FIR {
-            let y = unsafe { apply_fir16_avx512(vs, v_fa, v_fc, v_center, tail, &mut fir_buf) };
-            cur_last = tail[0];
-            y
-        } else {
-            let s_arr: [f32; 16] = unsafe { std::mem::transmute(vs) };
-            cur_last = s_arr[15];
-            vs
-        };
-        unsafe { store_stereo16_avx512(vy, v_lo_idx, v_hi_idx, dst16) };
-    }
-    *last = cur_last;
-    if !rem.is_empty() {
-        let done = chunks16.len() * 16;
-        let df = done as f64;
-        let rem_start = start_p + step_p * df + 0.5 * step_p_inc * df * (df - 1.0);
-        let rem_step = step_p + step_p_inc * df;
-        unsafe {
-            wt_ramped_loop_avx2::<HAS_BLEND, HAS_FIR>(
-                s00,
-                s01,
-                s10,
-                s11,
-                morph0 + morph_step * done as f32,
-                morph_step,
-                blend,
-                rem_start - rem_start.floor(),
-                rem_step,
-                step_p_inc,
-                scale0 + scale_step * done as f32,
-                scale_step,
-                fa,
-                fc,
-                tail,
-                last,
-                rem,
-            );
-        }
     }
 }
 

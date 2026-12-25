@@ -1159,3 +1159,180 @@ fn combined_presets_ignores_png_artwork_and_loads_sd3p_as_regular_preset() {
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn distinguishes_open_formats_kontra_sfz_sf2_decentsampler_hydrogen_and_sample_folders() {
+    let dir = tree(
+        "open-formats",
+        &[
+            ("NativeLib/Pad.kontra", ""),
+            ("SfzStrings/Violins.sfz", "<region>"),
+            ("SfzStrings/Samples/vln.wav", "RIFF"),
+            ("Grand.sf2", "000:000 Grand Piano.sf2p"),
+            ("DecentPiano/Piano.dspreset", "<DecentSampler/>"),
+            ("H2Kit/drumkit.xml", "<drumkit_info/>"),
+            ("DrumOneShots/Kick.wav", "RIFF"),
+            ("DrumOneShots/Snare.flac", "fLaC"),
+        ],
+    );
+    let catalog = run(&[root(&dir)], &mut Cache::default());
+    let format_of = |rel: &str| {
+        catalog
+            .libraries
+            .iter()
+            .find(|l| l.dir == dir.join(rel))
+            .map(|l| l.format)
+    };
+    assert_eq!(format_of("NativeLib"), Some(Format::Kontra));
+    assert_eq!(format_of("SfzStrings"), Some(Format::Sfz));
+    assert_eq!(format_of("Grand.sf2"), Some(Format::Sf2));
+    assert_eq!(format_of("DecentPiano"), Some(Format::DecentSampler));
+    assert_eq!(format_of("H2Kit"), Some(Format::Hydrogen));
+
+    // Sample-only folders scan cleanly via scan_sample_folder and single-root add.
+    let samples = kontra_library::scan_sample_folder(&dir.join("DrumOneShots"))
+        .expect("sample folder must scan");
+    assert_eq!(samples.format, Format::Samples);
+    assert!(samples.format.is_core());
+    assert_eq!(samples.presets.len(), 2);
+
+    let single_catalog = run(
+        &[Root {
+            path: dir.join("DrumOneShots"),
+            single: true,
+            auto: false,
+        }],
+        &mut Cache::default(),
+    );
+    assert_eq!(single_catalog.libraries.len(), 1);
+    assert_eq!(single_catalog.libraries[0].format, Format::Samples);
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Adding one parent folder (`Libraries`) recursively discovers deeply nested
+/// libraries across all 9 formats (including Ample `*_DBConfig.cf`/`.ascf`/`.acpf`,
+/// deep SFZ, and deep Toontrack SDX) and produces exact per-format counts.
+#[test]
+fn recursive_multi_format_parent_folder_scan_discovers_all_formats_with_exact_counts() {
+    assert_eq!(Format::Ample.as_str(), "ample");
+    assert_eq!(Format::Ample.label(), "Ample");
+    assert!(!Format::Ample.is_core());
+
+    let dir = tree(
+        "recursive_all_formats",
+        &[
+            // Kontakt (2 libraries, 3 presets)
+            ("Kontakt/LibA/LibA.nicnt", ""),
+            ("Kontakt/LibA/Instruments/Brass.nki", ""),
+            ("Kontakt/LibA/Instruments/Strings.nki", ""),
+            ("Kontakt/Deep/Nested/LibB/LibB.nicnt", ""),
+            ("Kontakt/Deep/Nested/LibB/Instruments/Pad.nki", ""),
+            // UVI (2 banks, 3 presets)
+            ("UVI/Bank1.ufs", "Pads/Warm.uvip\nLeads/Saw.uvip"),
+            ("UVI/Sub/Bank2.ufs", "Keys/Grand.uvip"),
+            // Ample Sound (2 libraries: DBConfig+acpf+ascf and standalone ascf)
+            ("Ample/AGM_Library/AGMFg_DBConfig.cf", "<DBConfigs/>"),
+            ("Ample/AGM_Library/AGMPk_DBConfig.cf", "<DBConfigs/>"),
+            ("Ample/AGM_Library/AGM-1.ascf", "aswv"),
+            ("Ample/AGM_Library/Presets/Strum.acpf", "<AmplePreset/>"),
+            ("Ample/SoloAscf/Solo-1.ascf", "aswv"),
+            // Deeply nested SFZ (1 library, 2 presets)
+            ("SFZ/VCSL-1.2.2-RC/Strings/Solo/Violin.sfz", ""),
+            ("SFZ/VCSL-1.2.2-RC/Strings/Solo/Cello.sfz", ""),
+            // SoundFont (1 bank, 2 presets)
+            (
+                "SoundFont/GM.sf2",
+                "000:000 Piano.sf2p\n000:001 Rhodes.sf2p",
+            ),
+            // DecentSampler (1 library, 1 preset)
+            ("DecentSampler/Felt/Felt Piano.dspreset", ""),
+            // Hydrogen (1 library, 1 preset)
+            ("Hydrogen/TR808/drumkit.xml", "<drumkit_info/>"),
+            // Deeply nested Toontrack SDX (1 library, 2 presets)
+            (
+                "Superior Drummer/EZDrummer/SL-Avatar/Name",
+                "\"N.Y. - AVATAR\" SL-AVATAR\n",
+            ),
+            ("Superior Drummer/EZDrummer/SL-Avatar/Sounds/kit.obw", ""),
+            ("Superior Drummer/EZDrummer/SL-Avatar/Presets/Rock.s20", ""),
+            ("Superior Drummer/EZDrummer/SL-Avatar/Presets/Jazz.s20", ""),
+            // Native KONTRA (1 library, 1 preset)
+            ("KONTRA/MySynth/Lead.kontra", "{}"),
+        ],
+    );
+
+    let catalog = run(&[root(&dir)], &mut Cache::default());
+    assert_eq!(catalog.roots.len(), 1);
+
+    let status = &catalog.roots[0];
+    assert_eq!(
+        status.libraries,
+        12,
+        "expected all 12 nested libraries, got {:?}",
+        catalog
+            .libraries
+            .iter()
+            .map(|l| (&l.name, l.format, l.presets.len()))
+            .collect::<Vec<_>>()
+    );
+
+    let by_fmt = |fmt: Format| {
+        status
+            .format_counts
+            .iter()
+            .find(|(f, _, _)| *f == fmt)
+            .map(|&(_, libs, patches)| (libs, patches))
+    };
+    assert_eq!(by_fmt(Format::Kontakt), Some((2, 3)), "Kontakt counts");
+    assert_eq!(by_fmt(Format::Uvi), Some((2, 3)), "UVI counts");
+    assert_eq!(
+        by_fmt(Format::Ample),
+        Some((2, 4)),
+        "Ample counts (2 cf + 1 acpf in AGM, 1 solo ascf)"
+    );
+    assert_eq!(by_fmt(Format::Sfz), Some((1, 2)), "SFZ counts");
+    assert_eq!(by_fmt(Format::Sf2), Some((1, 2)), "SoundFont counts");
+    assert_eq!(
+        by_fmt(Format::DecentSampler),
+        Some((1, 1)),
+        "DecentSampler counts"
+    );
+    assert_eq!(by_fmt(Format::Hydrogen), Some((1, 1)), "Hydrogen counts");
+    assert_eq!(by_fmt(Format::Toontrack), Some((1, 2)), "Toontrack counts");
+    assert_eq!(by_fmt(Format::Kontra), Some((1, 1)), "KONTRA counts");
+
+    let rec = |label: &str| {
+        status
+            .recognized
+            .iter()
+            .find(|&&(k, _)| k == label)
+            .map(|&(_, n)| n)
+    };
+    assert_eq!(rec("Kontakt"), Some(3));
+    assert_eq!(rec("UVI"), Some(3));
+    assert_eq!(rec("Ample"), Some(4));
+    assert_eq!(rec("SFZ"), Some(2));
+    assert_eq!(rec("SoundFont"), Some(2));
+    assert_eq!(rec("DecentSampler"), Some(1));
+    assert_eq!(rec("Hydrogen"), Some(1));
+    assert_eq!(rec("Toontrack"), Some(2));
+    assert_eq!(rec("KONTRA"), Some(1));
+
+    // Verify AGM_Library did not pollute presets with its .ascf container when DBConfigs exist.
+    let agm = catalog
+        .libraries
+        .iter()
+        .find(|l| l.dir == dir.join("Ample/AGM_Library"))
+        .expect("AGM_Library discovered");
+    assert_eq!(agm.format, Format::Ample);
+    assert_eq!(agm.presets.len(), 3, "AGM presets: {:?}", agm.presets);
+    assert!(
+        agm.presets.iter().all(|p| p
+            .extension()
+            .is_none_or(|e| !e.eq_ignore_ascii_case("ascf"))),
+        "container .ascf should not appear when DBConfig/acpf presets exist"
+    );
+
+    std::fs::remove_dir_all(dir).unwrap();
+}

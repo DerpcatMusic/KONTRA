@@ -1,10 +1,11 @@
 //! Ten-character harmonic saturator with bass-preserving crossover and 3-band EQ.
 use crate::stage::{DcBlocker, ToneStack3};
+use kontra_dsp_core::Halfband;
 use kontra_dsp_core::math::{
     db_to_gain_f32 as db_to_lin, fast_exp_f32, fast_exp2_f32, fast_powf_pos_f32,
     fast_sin_cos_cycles_f32, fast_tanh_f32,
 };
-use kontra_dsp_core::simd::drive::{Halfband2x, blend_stereo_settled};
+use kontra_dsp_core::simd::drive::blend_stereo_settled;
 use kontra_dsp_core::{Biquad, finite_clamp, flush_f32 as flush32, high_pass, low_pass};
 const DC_R: f32 = 0.998;
 const MIX_CHUNK: usize = 256;
@@ -190,7 +191,7 @@ pub struct ColorSat {
     saver_cur: f32,
     smooth: f32,
     smooth_os: f32,
-    oversample: Halfband2x,
+    oversample: Halfband,
 }
 impl ColorSat {
     fn make_stage(dual: bool, rate: u32) -> SatStage {
@@ -228,7 +229,7 @@ impl ColorSat {
             saver_cur: finite_clamp(s.bass_saver, 0.0, 1.0, 0.0),
             smooth,
             smooth_os,
-            oversample: Halfband2x::new(rate),
+            oversample: Halfband::new(rate),
         };
         sat.retune(s);
         sat

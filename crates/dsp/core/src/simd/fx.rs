@@ -2,25 +2,15 @@
 
 #![allow(unsafe_code)]
 
-#[cfg(target_arch = "x86_64")]
-use std::sync::atomic::{AtomicU8, Ordering};
-
 use super::detect_tier;
+#[cfg(target_arch = "x86_64")]
+use moose_simd::Tier;
+use moose_simd::{Vectorize, vectorize};
 
 #[cfg(target_arch = "x86_64")]
-#[inline]
+#[inline(always)]
 fn has_avx512() -> bool {
-    static AVX512: AtomicU8 = AtomicU8::new(0);
-    let c = AVX512.load(Ordering::Relaxed);
-    if c != 0 {
-        return c == 2;
-    }
-    let ok = std::arch::is_x86_feature_detected!("avx512f")
-        && std::arch::is_x86_feature_detected!("avx512vl")
-        && std::arch::is_x86_feature_detected!("avx512dq")
-        && std::arch::is_x86_feature_detected!("avx512bw");
-    AVX512.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
-    ok
+    moose_simd::tier() == Tier::Avx512
 }
 
 /// Flushes subnormals below `1e-20` to `0.0`.
@@ -2046,94 +2036,53 @@ fn comb_bank_4voice_scalar<const HAS_MIRROR: bool, const HAS_TZ: bool>(
 // ============================================================================
 
 /// Bit-exact 4-wide `sin(2pi * cycles)` matching `delay::sine` bit-for-bit (no FMA).
-#[inline]
-pub fn sine_4_f64(cycles: [f64; 4]) -> [f64; 4] {
-    #[cfg(target_arch = "x86_64")]
-    if detect_tier() >= 2 {
-        // SAFETY: `detect_tier() >= 2` verified avx2 at runtime.
-        return unsafe { sine_4_f64_avx2(cycles) };
-    }
-    cycles.map(sine_scalar_exact)
-}
-
 #[inline(always)]
-fn sine_scalar_exact(cycles: f64) -> f64 {
-    let whole = if cycles.abs() < 4_503_599_627_370_496.0 {
-        (cycles as i64 as f64).copysign(cycles)
-    } else {
-        cycles
-    };
-    let rest = cycles - whole;
-    let r = if rest >= 0.5 {
-        whole + 1.0
-    } else if rest <= -0.5 {
-        whole - 1.0
-    } else {
-        whole
-    };
-    let mut t = cycles - r;
-    if t > 0.25 {
-        t = 0.5 - t;
-    } else if t < -0.25 {
-        t = -0.5 - t;
+fn sine_4_f64_inner(cycles: [f64; 4]) -> [f64; 4] {
+    let mut out = [0.0f64; 4];
+    for i in 0..4 {
+        let ci = cycles[i];
+        let whole = ci.trunc();
+        let rest = ci - whole;
+        let r0 = if rest >= 0.5 { whole + 1.0 } else { whole };
+        let r = if rest <= -0.5 { whole - 1.0 } else { r0 };
+        let t0 = ci - r;
+        let t1 = if t0 > 0.25 { 0.5 - t0 } else { t0 };
+        let t = if t0 < -0.25 { -0.5 - t0 } else { t1 };
+        let x = std::f64::consts::TAU * t;
+        let x2 = x * x;
+        let p = -1.0 / 39_916_800.0 * x2 + 1.0 / 362_880.0;
+        let p = p * x2 - 1.0 / 5_040.0;
+        let p = p * x2 + 1.0 / 120.0;
+        let p = p * x2 - 1.0 / 6.0;
+        out[i] = x * (p * x2 + 1.0);
     }
-    let x = std::f64::consts::TAU * t;
-    let x2 = x * x;
-    let p = -1.0 / 39_916_800.0 * x2 + 1.0 / 362_880.0;
-    let p = p * x2 - 1.0 / 5_040.0;
-    let p = p * x2 + 1.0 / 120.0;
-    let p = p * x2 - 1.0 / 6.0;
-    x * (p * x2 + 1.0)
+    out
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-fn sine_4_f64_avx2(cycles: [f64; 4]) -> [f64; 4] {
-    use std::arch::x86_64::{
-        __m256d, _CMP_GE_OQ, _CMP_GT_OQ, _CMP_LE_OQ, _CMP_LT_OQ, _MM_FROUND_NO_EXC,
-        _MM_FROUND_TO_ZERO, _mm256_add_pd, _mm256_blendv_pd, _mm256_cmp_pd, _mm256_mul_pd,
-        _mm256_round_pd, _mm256_set1_pd, _mm256_sub_pd,
-    };
-    let c: __m256d = unsafe { std::mem::transmute(cycles) };
-    let whole = _mm256_round_pd::<{ _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC }>(c);
-    let rest = _mm256_sub_pd(c, whole);
-    let (half, nhalf, one) = (
-        _mm256_set1_pd(0.5),
-        _mm256_set1_pd(-0.5),
-        _mm256_set1_pd(1.0),
-    );
-    let r0 = _mm256_blendv_pd(
-        whole,
-        _mm256_add_pd(whole, one),
-        _mm256_cmp_pd::<_CMP_GE_OQ>(rest, half),
-    );
-    let r = _mm256_blendv_pd(
-        r0,
-        _mm256_sub_pd(whole, one),
-        _mm256_cmp_pd::<_CMP_LE_OQ>(rest, nhalf),
-    );
-    let t0 = _mm256_sub_pd(c, r);
-    let (qtr, nqtr) = (_mm256_set1_pd(0.25), _mm256_set1_pd(-0.25));
-    let t1 = _mm256_blendv_pd(
-        t0,
-        _mm256_sub_pd(half, t0),
-        _mm256_cmp_pd::<_CMP_GT_OQ>(t0, qtr),
-    );
-    let t = _mm256_blendv_pd(
-        t1,
-        _mm256_sub_pd(nhalf, t0),
-        _mm256_cmp_pd::<_CMP_LT_OQ>(t0, nqtr),
-    );
-    let x = _mm256_mul_pd(_mm256_set1_pd(std::f64::consts::TAU), t);
-    let x2 = _mm256_mul_pd(x, x);
-    let p = _mm256_add_pd(
-        _mm256_mul_pd(_mm256_set1_pd(-1.0 / 39_916_800.0), x2),
-        _mm256_set1_pd(1.0 / 362_880.0),
-    );
-    let p = _mm256_sub_pd(_mm256_mul_pd(p, x2), _mm256_set1_pd(1.0 / 5_040.0));
-    let p = _mm256_add_pd(_mm256_mul_pd(p, x2), _mm256_set1_pd(1.0 / 120.0));
-    let p = _mm256_sub_pd(_mm256_mul_pd(p, x2), _mm256_set1_pd(1.0 / 6.0));
-    unsafe { std::mem::transmute(_mm256_mul_pd(x, _mm256_add_pd(_mm256_mul_pd(p, x2), one))) }
+fn sine_4_f64_avx2_auto(cycles: [f64; 4]) -> [f64; 4] {
+    sine_4_f64_inner(cycles)
+}
+
+#[inline]
+pub fn sine_4_f64(cycles: [f64; 4]) -> [f64; 4] {
+    // 4×f64 fits one 256-bit YMM register and must stay FMA-free for bit-exactness.
+    // Dispatching at `avx2` (without FMA/AVX-512) avoids EVEX overhead on AVX-512 CPUs.
+    #[cfg(target_arch = "x86_64")]
+    if moose_simd::tier() >= Tier::Avx2 {
+        // SAFETY: `moose_simd::tier() >= Tier::Avx2` verified AVX2 at runtime.
+        return unsafe { sine_4_f64_avx2_auto(cycles) };
+    }
+    struct Work([f64; 4]);
+    impl Vectorize for Work {
+        type Output = [f64; 4];
+        #[inline(always)]
+        fn run(self) -> [f64; 4] {
+            sine_4_f64_inner(self.0)
+        }
+    }
+    vectorize(Work(cycles))
 }
 
 /// Bit-exact stereo first-order allpass cascade for `Phaser` (AVX2 `__m128` register stages, no FMA).

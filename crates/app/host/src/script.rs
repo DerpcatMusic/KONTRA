@@ -1,20 +1,24 @@
 //! A compiled KSP script as the engine's [`ScriptPlan`].
 
-use kontra_engine::{
-    Callbacks, Controls, EnginePar, EnginePars, LookPars, ParLaw, ParRead, ParWrite, ScriptPlan,
-    Text, ir,
-};
+use kontra_engine::{Callbacks, Controls, EnginePars, ScriptPlan, ir};
+#[cfg(feature = "compat")]
+use kontra_engine::{EnginePar, LookPars, ParLaw, ParRead, ParWrite, Text};
+#[cfg(feature = "compat")]
 use kontra_face::LOOK;
+#[cfg(feature = "compat")]
 use kontra_ksp::ControlKind;
+#[cfg(feature = "compat")]
 use kontra_ksp::{CallbackKind, Cells, FIRST_UI_ID, SYMBOL_BASE, Script};
 
 /// The log kinds `disable_logging` takes (KONTRA shows no script log); the
 /// control parameters the engine only carries are [`crate::ui::mapped`].
+#[cfg(feature = "compat")]
 const CARRIED: [&str; 3] = ["$NI_LOG_MESSAGE", "$NI_LOG_WARNING", "$NI_LOG_WATCHING"];
 
 /// Whether the engine or the UI tree understands catalog name `name`
 /// (every other one is an opaque symbol nothing acts on), for coverage
 /// reports.
+#[cfg(feature = "compat")]
 #[must_use]
 pub fn understood(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
@@ -27,6 +31,7 @@ pub fn understood(name: &str) -> bool {
 
 /// What `name` drives, and its text law: a knob row is
 /// [`EnginePar::Knob`] by its place among the table's knob rows.
+#[cfg(feature = "compat")]
 fn engine_par<'a>(
     pars: &'a [ir::ScriptPar],
     name: &str,
@@ -47,12 +52,14 @@ fn engine_par<'a>(
     kontra_format_kontakt::held(name).then(|| (EnginePar::Held(ir::held_key(name)), None))
 }
 
+#[cfg(feature = "compat")]
 const CONTROL_VALUE: &str = "$CONTROL_PAR_VALUE";
 
-/// Callbacks a KSP instrument may have running or waiting at once.
+/// Callbacks a script may have running or waiting at once.
 const COROUTINES: usize = 64;
 
 /// The script's arrays, by first cell, for the array files it names.
+#[cfg(feature = "compat")]
 fn arrays(script: &Script) -> Vec<(u32, bool, Box<str>)> {
     let array = |v: &kontra_ksp::Variable| match v.cells {
         Cells::Int { base, .. } | Cells::Real { base, .. } => Some((base, false)),
@@ -68,6 +75,7 @@ fn arrays(script: &Script) -> Vec<(u32, bool, Box<str>)> {
 /// The engine's view of `script` with `saved` persistent values restored and
 /// the library `data` files it loads. UI metadata stays with the caller.
 #[must_use]
+#[cfg(feature = "compat")]
 pub fn plan(script: &Script, saved: &[String], data: &[(String, Vec<u8>)]) -> ScriptPlan {
     let entry = |kind| script.callback(kind, None);
     let restore = script.restore(saved);
@@ -175,12 +183,14 @@ pub fn plan(script: &Script, saved: &[String], data: &[(String, Vec<u8>)]) -> Sc
 }
 
 /// The folder of a source file, prepared for script access.
+#[cfg(feature = "compat")]
 pub(crate) fn source_folder(path: Option<&std::path::Path>) -> Option<Text> {
     let path = std::path::absolute(path?).ok()?;
     folder(path.parent())
 }
 
 /// A folder with a trailing slash, when it fits a text cell.
+#[cfg(feature = "compat")]
 pub(crate) fn folder(path: Option<&std::path::Path>) -> Option<Text> {
     let path = std::path::absolute(path?).ok()?;
     let folder = path.to_str()?;
@@ -200,204 +210,215 @@ pub(crate) fn folder(path: Option<&std::path::Path>) -> Option<Text> {
 
 /// The control a saved MIDI link names: the `n`th knob, slider or switch
 /// the script declares, if it declares that many.
-pub fn linked<'a>(
-    script: &'a Script,
-    l: &kontra_engine::ir::CcLink,
-) -> Option<&'a kontra_ksp::Control> {
-    use kontra_engine::ir::Linked;
-    let (kind, n) = match l.control {
-        Linked::Knob(n) => (ControlKind::Knob, n),
-        Linked::Slider(n) => (ControlKind::Slider, n),
-        Linked::Switch(n) => (ControlKind::Switch, n),
-    };
-    script
-        .controls
-        .iter()
-        .filter(|c| c.kind == kind)
-        .nth(usize::from(n))
-}
+#[cfg(feature = "compat")]
+mod ksp_support {
+    use super::*;
 
-/// `links` as the engine applies them: each on its control's UI id and
-/// declared range (a switch's is 0..=1); a link to a control the script
-/// lacks is dropped.
-#[must_use]
-pub fn links(script: &Script, links: &[kontra_engine::ir::CcLink]) -> Vec<kontra_engine::CcLink> {
-    links
-        .iter()
-        .filter_map(|l| {
-            let c = linked(script, l)?;
-            let kind = c.kind;
-            let (lo, hi) = match (kind, c.params.as_slice()) {
-                (ControlKind::Switch, _) => (0, 1),
-                (_, [lo, hi, ..]) => (i64::from(*lo), i64::from(*hi)),
-                _ => return None,
-            };
-            Some(kontra_engine::CcLink {
-                cc: l.cc,
-                id: FIRST_UI_ID + i32::try_from(c.variable).ok()?,
-                lo,
-                hi,
-                from: l.from,
-                to: l.to,
-            })
-        })
-        .collect()
-}
-
-/// A data file (`.nka`: a name line, then one value per line) as the cells of
-/// the number array it names. A short file fills a prefix; extra lines are
-/// ignored, as in Kontakt.
-fn data_array(script: &Script, name: &str, bytes: &[u8]) -> Option<(u32, Vec<i64>)> {
-    let var = script.variables.iter().find(|v| {
-        v.name
-            .get(1..)
-            .is_some_and(|n| n.eq_ignore_ascii_case(name))
-    })?;
-    let (base, len, real) = match var.cells {
-        Cells::Int { base, len } => (base, len, false),
-        Cells::Real { base, len } => (base, len, true),
-        _ => return None,
-    };
-    let text = String::from_utf8_lossy(bytes);
-    let values = text
-        .lines()
-        .skip(1)
-        .take(len as usize)
-        .map_while(|line| {
-            let line = line.trim();
-            if real {
-                line.parse::<f64>().ok().map(|v| v.to_bits() as i64)
-            } else {
-                line.parse::<i32>().ok().map(i64::from)
-            }
-        })
-        .collect();
-    Some((base, values))
-}
-
-/// A resource NKA's string values, prepared before script execution.
-fn text_data_array(script: &Script, name: &str, bytes: &[u8]) -> Option<(u32, Vec<Text>)> {
-    let var = script.variables.iter().find(|v| {
-        v.name
-            .get(1..)
-            .is_some_and(|n| n.eq_ignore_ascii_case(name))
-    })?;
-    let Cells::Text { base, len } = var.cells else {
-        return None;
-    };
-    let text = std::str::from_utf8(bytes).ok()?;
-    let mut lines = text.lines();
-    if lines.next()?.trim() != &*var.name {
-        return None;
-    }
-    let values = lines
-        .take(len as usize)
-        .map(|line| Text::from_str_cut(line).0)
-        .collect();
-    Some((base, values))
-}
-
-/// Control ids, the value parameter's symbol and, by variable (a UI id
-/// counts every variable), each control's value cell.
-fn controls(script: &Script) -> Controls {
-    let value_par = symbol(script, CONTROL_VALUE);
-    let mut cells = vec![None; script.variables.len()];
-    let mut steps = vec![0; script.variables.len()];
-    let mut entries = vec![0; script.variables.len()];
-    for c in &script.controls {
-        // A pad's cursors are x/y pairs of its real array.
-        if let (ControlKind::Xy, Some(Cells::Real { len, .. }), Some(e)) = (
-            c.kind,
-            script.variables.get(c.variable as usize).map(|v| v.cells),
-            entries.get_mut(c.variable as usize),
-        ) {
-            *e = len / 2;
-        }
-        let (value, len) = match script.variables.get(c.variable as usize).map(|v| v.cells) {
-            Some(Cells::Int { base, len }) => (Some(base), len),
-            Some(Cells::Real { base, len }) => (Some(base), len),
-            _ => (None, 0),
+    pub fn linked<'a>(
+        script: &'a Script,
+        l: &kontra_engine::ir::CcLink,
+    ) -> Option<&'a kontra_ksp::Control> {
+        use kontra_engine::ir::Linked;
+        let (kind, n) = match l.control {
+            Linked::Knob(n) => (ControlKind::Knob, n),
+            Linked::Slider(n) => (ControlKind::Slider, n),
+            Linked::Switch(n) => (ControlKind::Switch, n),
         };
-        if let Some(cell) = cells.get_mut(c.variable as usize) {
-            *cell = value;
-        }
-        if let Some(n) = steps.get_mut(c.variable as usize) {
-            *n = len;
-        }
-    }
-    let mut by_cell: Vec<(u32, u32)> = (cells.iter().zip(0u32..))
-        .filter_map(|(c, n)| Some(((*c)?, n)))
-        .collect();
-    // The first control on a cell wins, as the scan it replaces found it.
-    by_cell.sort_unstable();
-    by_cell.dedup_by_key(|&mut (c, _)| c);
-    let mut menus: Vec<u32> = (script.controls.iter())
-        .filter(|c| c.kind == ControlKind::Menu)
-        .map(|c| c.variable)
-        .collect();
-    menus.sort_unstable();
-    let mut kinds = vec![0; script.variables.len()];
-    let mut declared_grid = vec![[0; 2]; script.variables.len()];
-    for c in &script.controls {
-        if let Some(k) = kinds.get_mut(c.variable as usize) {
-            *k = c.kind as u8;
-        }
-        if matches!(
-            c.kind,
-            ControlKind::Label | ControlKind::Table | ControlKind::Wavetable | ControlKind::Xy
-        ) && let (Some(&w), Some(&h), Some(slot)) = (
-            c.params.first(),
-            c.params.get(1),
-            declared_grid.get_mut(c.variable as usize),
-        ) && w > 0
-            && h > 0
-        {
-            *slot = [w, h];
-        }
-    }
-    let names = (script.variables.iter().zip(&kinds))
-        .map(|(v, &k)| {
-            if k == 0 {
-                "".into()
-            } else {
-                v.name.get(1..).unwrap_or("").into()
-            }
-        })
-        .collect();
-    Controls {
-        first: FIRST_UI_ID,
-        by_cell,
-        menus,
-        value_par,
-        num_items_par: symbol(script, "$CONTROL_PAR_NUM_ITEMS"),
-        selected_item_par: symbol(script, "$CONTROL_PAR_SELECTED_ITEM_IDX"),
-        cells,
-        steps,
-        entries,
-        look: look(script),
-        key_pars: [
-            "$CONTROL_PAR_KEY_SHIFT",
-            "$CONTROL_PAR_KEY_ALT",
-            "$CONTROL_PAR_KEY_CONTROL",
-        ]
-        .map(|name| symbol(script, name)),
-        kinds,
-        declared_grid,
-        shape_pars: [
-            symbol(script, "$CONTROL_PAR_TYPE"),
-            look_par(script, "$CONTROL_PAR_WIDTH"),
-            look_par(script, "$CONTROL_PAR_HEIGHT"),
-        ],
-        laws: laws(script),
-        names,
-        named: NAMED
+        script
+            .controls
             .iter()
-            .map(|&(name, kind)| (symbol(script, name), kind.map_or(0, |k| k as u8)))
-            .collect(),
+            .filter(|c| c.kind == kind)
+            .nth(usize::from(n))
     }
-}
 
-/// Control parameters that read something other than 0 before a script sets
+    /// `links` as the engine applies them: each on its control's UI id and
+    /// declared range (a switch's is 0..=1); a link to a control the script
+    /// lacks is dropped.
+    #[must_use]
+    pub fn links(
+        script: &Script,
+        links: &[kontra_engine::ir::CcLink],
+    ) -> Vec<kontra_engine::CcLink> {
+        links
+            .iter()
+            .filter_map(|l| {
+                let c = linked(script, l)?;
+                let kind = c.kind;
+                let (lo, hi) = match (kind, c.params.as_slice()) {
+                    (ControlKind::Switch, _) => (0, 1),
+                    (_, [lo, hi, ..]) => (i64::from(*lo), i64::from(*hi)),
+                    _ => return None,
+                };
+                Some(kontra_engine::CcLink {
+                    cc: l.cc,
+                    id: FIRST_UI_ID + i32::try_from(c.variable).ok()?,
+                    lo,
+                    hi,
+                    from: l.from,
+                    to: l.to,
+                })
+            })
+            .collect()
+    }
+
+    /// A data file (`.nka`: a name line, then one value per line) as the cells of
+    /// the number array it names. A short file fills a prefix; extra lines are
+    /// ignored, as in Kontakt.
+    pub(super) fn data_array(script: &Script, name: &str, bytes: &[u8]) -> Option<(u32, Vec<i64>)> {
+        let var = script.variables.iter().find(|v| {
+            v.name
+                .get(1..)
+                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+        })?;
+        let (base, len, real) = match var.cells {
+            Cells::Int { base, len } => (base, len, false),
+            Cells::Real { base, len } => (base, len, true),
+            _ => return None,
+        };
+        let text = String::from_utf8_lossy(bytes);
+        let values = text
+            .lines()
+            .skip(1)
+            .take(len as usize)
+            .map_while(|line| {
+                let line = line.trim();
+                if real {
+                    line.parse::<f64>().ok().map(|v| v.to_bits() as i64)
+                } else {
+                    line.parse::<i32>().ok().map(i64::from)
+                }
+            })
+            .collect();
+        Some((base, values))
+    }
+
+    /// A resource NKA's string values, prepared before script execution.
+    pub(super) fn text_data_array(
+        script: &Script,
+        name: &str,
+        bytes: &[u8],
+    ) -> Option<(u32, Vec<Text>)> {
+        let var = script.variables.iter().find(|v| {
+            v.name
+                .get(1..)
+                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+        })?;
+        let Cells::Text { base, len } = var.cells else {
+            return None;
+        };
+        let text = std::str::from_utf8(bytes).ok()?;
+        let mut lines = text.lines();
+        if lines.next()?.trim() != &*var.name {
+            return None;
+        }
+        let values = lines
+            .take(len as usize)
+            .map(|line| Text::from_str_cut(line).0)
+            .collect();
+        Some((base, values))
+    }
+
+    /// Control ids, the value parameter's symbol and, by variable (a UI id
+    /// counts every variable), each control's value cell.
+    pub(super) fn controls(script: &Script) -> Controls {
+        let value_par = symbol(script, CONTROL_VALUE);
+        let mut cells = vec![None; script.variables.len()];
+        let mut steps = vec![0; script.variables.len()];
+        let mut entries = vec![0; script.variables.len()];
+        for c in &script.controls {
+            // A pad's cursors are x/y pairs of its real array.
+            if let (ControlKind::Xy, Some(Cells::Real { len, .. }), Some(e)) = (
+                c.kind,
+                script.variables.get(c.variable as usize).map(|v| v.cells),
+                entries.get_mut(c.variable as usize),
+            ) {
+                *e = len / 2;
+            }
+            let (value, len) = match script.variables.get(c.variable as usize).map(|v| v.cells) {
+                Some(Cells::Int { base, len }) => (Some(base), len),
+                Some(Cells::Real { base, len }) => (Some(base), len),
+                _ => (None, 0),
+            };
+            if let Some(cell) = cells.get_mut(c.variable as usize) {
+                *cell = value;
+            }
+            if let Some(n) = steps.get_mut(c.variable as usize) {
+                *n = len;
+            }
+        }
+        let mut by_cell: Vec<(u32, u32)> = (cells.iter().zip(0u32..))
+            .filter_map(|(c, n)| Some(((*c)?, n)))
+            .collect();
+        // The first control on a cell wins, as the scan it replaces found it.
+        by_cell.sort_unstable();
+        by_cell.dedup_by_key(|&mut (c, _)| c);
+        let mut menus: Vec<u32> = (script.controls.iter())
+            .filter(|c| c.kind == ControlKind::Menu)
+            .map(|c| c.variable)
+            .collect();
+        menus.sort_unstable();
+        let mut kinds = vec![0; script.variables.len()];
+        let mut declared_grid = vec![[0; 2]; script.variables.len()];
+        for c in &script.controls {
+            if let Some(k) = kinds.get_mut(c.variable as usize) {
+                *k = c.kind as u8;
+            }
+            if matches!(
+                c.kind,
+                ControlKind::Label | ControlKind::Table | ControlKind::Wavetable | ControlKind::Xy
+            ) && let (Some(&w), Some(&h), Some(slot)) = (
+                c.params.first(),
+                c.params.get(1),
+                declared_grid.get_mut(c.variable as usize),
+            ) && w > 0
+                && h > 0
+            {
+                *slot = [w, h];
+            }
+        }
+        let names = (script.variables.iter().zip(&kinds))
+            .map(|(v, &k)| {
+                if k == 0 {
+                    "".into()
+                } else {
+                    v.name.get(1..).unwrap_or("").into()
+                }
+            })
+            .collect();
+        Controls {
+            first: FIRST_UI_ID,
+            by_cell,
+            menus,
+            value_par,
+            num_items_par: symbol(script, "$CONTROL_PAR_NUM_ITEMS"),
+            selected_item_par: symbol(script, "$CONTROL_PAR_SELECTED_ITEM_IDX"),
+            cells,
+            steps,
+            entries,
+            look: look(script),
+            key_pars: [
+                "$CONTROL_PAR_KEY_SHIFT",
+                "$CONTROL_PAR_KEY_ALT",
+                "$CONTROL_PAR_KEY_CONTROL",
+            ]
+            .map(|name| symbol(script, name)),
+            kinds,
+            declared_grid,
+            shape_pars: [
+                symbol(script, "$CONTROL_PAR_TYPE"),
+                look_par(script, "$CONTROL_PAR_WIDTH"),
+                look_par(script, "$CONTROL_PAR_HEIGHT"),
+            ],
+            laws: laws(script),
+            names,
+            named: NAMED
+                .iter()
+                .map(|&(name, kind)| (symbol(script, name), kind.map_or(0, |k| k as u8)))
+                .collect(),
+        }
+    }
+
+    /// Control parameters that read something other than 0 before a script sets
 /// them, do not keep every write, or read other than as kept, by control type
 /// (`None`: every type; the first row that fits wins), as Kontakt 8.13
 /// answers `get_control_par` (oracle,
@@ -507,135 +528,141 @@ const LAWS: &[(&str, Option<ControlKind>, i32, ParWrite, Read)] = {
     ]
 };
 
-/// Text parameters that read the control's declared name until set, by
-/// control type (`None`: every type), as Kontakt 8.13 answers
-/// `get_control_par_str` (control_pars_7); a text edit's text reads empty.
-const NAMED: &[(&str, Option<ControlKind>)] = {
-    use ControlKind::{Button, Knob, Label, Switch, ValueEdit};
-    &[
-        ("$CONTROL_PAR_IDENTIFIER", None),
-        ("$CONTROL_PAR_TEXT", Some(Knob)),
-        ("$CONTROL_PAR_TEXT", Some(Button)),
-        ("$CONTROL_PAR_TEXT", Some(Switch)),
-        ("$CONTROL_PAR_TEXT", Some(Label)),
-        ("$CONTROL_PAR_TEXT", Some(ValueEdit)),
-        ("$CONTROL_PAR_AUTOMATION_NAME", Some(Knob)),
-    ]
-};
-
-/// [`LAWS`] keyed by the ids `script` uses. A name neither the script nor
-/// the look uses takes an id of its own past both, which no call can pass.
-fn laws(script: &Script) -> Vec<ParLaw> {
-    let names: Vec<&str> = LAWS.iter().map(|l| l.0).collect();
-    let id = |name: &str| match symbol(script, name) {
-        i32::MIN if !LOOK.contains(&name) => {
-            let k = names.iter().position(|n| *n == name).unwrap_or(0);
-            SYMBOL_BASE + (script.symbols.len() + LOOK.len() + 1 + k) as i32
-        }
-        _ => look_par(script, name),
+    /// Text parameters that read the control's declared name until set, by
+    /// control type (`None`: every type), as Kontakt 8.13 answers
+    /// `get_control_par_str` (control_pars_7); a text edit's text reads empty.
+    const NAMED: &[(&str, Option<ControlKind>)] = {
+        use ControlKind::{Button, Knob, Label, Switch, ValueEdit};
+        &[
+            ("$CONTROL_PAR_IDENTIFIER", None),
+            ("$CONTROL_PAR_TEXT", Some(Knob)),
+            ("$CONTROL_PAR_TEXT", Some(Button)),
+            ("$CONTROL_PAR_TEXT", Some(Switch)),
+            ("$CONTROL_PAR_TEXT", Some(Label)),
+            ("$CONTROL_PAR_TEXT", Some(ValueEdit)),
+            ("$CONTROL_PAR_AUTOMATION_NAME", Some(Knob)),
+        ]
     };
-    (LAWS.iter())
-        .map(|&(name, kind, unset, write, read)| ParLaw {
-            par: id(name),
-            kind: kind.map_or(0, |k| k as u8),
-            unset,
-            write,
-            read: match read {
-                Read::Stored => ParRead::Stored,
-                Read::Unset => ParRead::Unset,
-                Read::Opaque => ParRead::Opaque,
-                Read::Cell => ParRead::Cell,
-                Read::Inherit(from, or, opaque) => ParRead::Inherit {
-                    from: id(from),
-                    or: id(or),
-                    opaque,
+
+    /// [`LAWS`] keyed by the ids `script` uses. A name neither the script nor
+    /// the look uses takes an id of its own past both, which no call can pass.
+    fn laws(script: &Script) -> Vec<ParLaw> {
+        let names: Vec<&str> = LAWS.iter().map(|l| l.0).collect();
+        let id = |name: &str| match symbol(script, name) {
+            i32::MIN if !LOOK.contains(&name) => {
+                let k = names.iter().position(|n| *n == name).unwrap_or(0);
+                SYMBOL_BASE + (script.symbols.len() + LOOK.len() + 1 + k) as i32
+            }
+            _ => look_par(script, name),
+        };
+        (LAWS.iter())
+            .map(|&(name, kind, unset, write, read)| ParLaw {
+                par: id(name),
+                kind: kind.map_or(0, |k| k as u8),
+                unset,
+                write,
+                read: match read {
+                    Read::Stored => ParRead::Stored,
+                    Read::Unset => ParRead::Unset,
+                    Read::Opaque => ParRead::Opaque,
+                    Read::Cell => ParRead::Cell,
+                    Read::Inherit(from, or, opaque) => ParRead::Inherit {
+                        from: id(from),
+                        or: id(or),
+                        opaque,
+                    },
                 },
-            },
-        })
-        .collect()
-}
+            })
+            .collect()
+    }
 
-/// [`ParRead`] by parameter name.
-#[derive(Clone, Copy)]
-enum Read {
-    Stored,
-    Unset,
-    Opaque,
-    Cell,
-    Inherit(&'static str, &'static str, bool),
-}
+    /// [`ParRead`] by parameter name.
+    #[derive(Clone, Copy)]
+    enum Read {
+        Stored,
+        Unset,
+        Opaque,
+        Cell,
+        Inherit(&'static str, &'static str, bool),
+    }
 
-/// The id the look parameter `name` is stored under.
-pub(crate) fn look_par(script: &Script, name: &str) -> i32 {
-    match symbol(script, name) {
-        i32::MIN => {
-            let k = LOOK.iter().position(|l| *l == name).unwrap_or_else(|| {
-                debug_assert!(false, "LookPars entry missing from LOOK table: {name}");
-                LOOK.len()
-            });
-            SYMBOL_BASE + (script.symbols.len() + k) as i32
+    /// The id the look parameter `name` is stored under.
+    pub(crate) fn look_par(script: &Script, name: &str) -> i32 {
+        match symbol(script, name) {
+            i32::MIN => {
+                let k = LOOK.iter().position(|l| *l == name).unwrap_or_else(|| {
+                    debug_assert!(false, "LookPars entry missing from LOOK table: {name}");
+                    LOOK.len()
+                });
+                SYMBOL_BASE + (script.symbols.len() + k) as i32
+            }
+            id => id,
         }
-        id => id,
+    }
+
+    fn look(script: &Script) -> LookPars {
+        let par = |name| look_par(script, name);
+        let id = |name| kontra_ksp::constant(name).unwrap_or(i32::MIN);
+        LookPars {
+            text: par("$CONTROL_PAR_TEXT"),
+            label: par("$CONTROL_PAR_LABEL"),
+            help: par("$CONTROL_PAR_HELP"),
+            unit: par("$CONTROL_PAR_UNIT"),
+            default: par("$CONTROL_PAR_DEFAULT_VALUE"),
+            pos_x: par("$CONTROL_PAR_POS_X"),
+            pos_y: par("$CONTROL_PAR_POS_Y"),
+            pos_x_px: par("pos_x_px"),
+            pos_y_px: par("pos_y_px"),
+            hide: par("$CONTROL_PAR_HIDE"),
+            grid_x: par("$CONTROL_PAR_GRID_X"),
+            grid_y: par("$CONTROL_PAR_GRID_Y"),
+            grid_width: par("$CONTROL_PAR_GRID_WIDTH"),
+            grid_height: par("$CONTROL_PAR_GRID_HEIGHT"),
+            steps_shown: par("table_steps_shown"),
+            meter: par("level_meter"),
+            meter_group: par("level_meter_group"),
+            meter_generic: par("level_meter_generic"),
+            picture: par("$CONTROL_PAR_PICTURE"),
+            picture_state: par("$CONTROL_PAR_PICTURE_STATE"),
+            textline: symbol(script, "$CONTROL_PAR_TEXTLINE"),
+            wf_zone: par("$CONTROL_PAR_WT_ZONE"),
+            wf_flags: par("wf_flags"),
+            wf_cursor: par("wf_cursor"),
+            wf_prop_cursor: par("$UI_WF_PROP_PLAY_CURSOR"),
+            wf_prop_flags: par("$UI_WF_PROP_FLAGS"),
+            wf_highlight: par("wf_highlight"),
+            wf_drag_note: par("wf_drag_note"),
+            wf_prop_table: par("$UI_WF_PROP_TABLE_VAL"),
+            wf_prop_highlight: par("$UI_WF_PROP_TABLE_IDX_HIGHLIGHT"),
+            wf_prop_drag_note: par("$UI_WF_PROP_MIDI_DRAG_START_NOTE"),
+            filepath: par("$CONTROL_PAR_FILEPATH"),
+            file_type: par("$CONTROL_PAR_FILE_TYPE"),
+            basepath: par("$CONTROL_PAR_BASEPATH"),
+            wallpaper: id("$INST_WALLPAPER_ID"),
+            icon: id("$INST_ICON_ID"),
+        }
+    }
+
+    /// The value a catalog constant has in `script`; `i32::MIN` (matches nothing)
+    /// when the script never names it.
+    fn symbol(script: &Script, name: &str) -> i32 {
+        // A measured constant is its number in every script; only an opaque name is an id.
+        if let Some(value) = kontra_ksp::constant(name) {
+            return value;
+        }
+        script
+            .symbols
+            .iter()
+            .position(|s| s.eq_ignore_ascii_case(name))
+            .and_then(|n| i32::try_from(n).ok())
+            .map_or(i32::MIN, |n| SYMBOL_BASE + n)
     }
 }
 
-fn look(script: &Script) -> LookPars {
-    let par = |name| look_par(script, name);
-    let id = |name| kontra_ksp::constant(name).unwrap_or(i32::MIN);
-    LookPars {
-        text: par("$CONTROL_PAR_TEXT"),
-        label: par("$CONTROL_PAR_LABEL"),
-        help: par("$CONTROL_PAR_HELP"),
-        unit: par("$CONTROL_PAR_UNIT"),
-        default: par("$CONTROL_PAR_DEFAULT_VALUE"),
-        pos_x: par("$CONTROL_PAR_POS_X"),
-        pos_y: par("$CONTROL_PAR_POS_Y"),
-        pos_x_px: par("pos_x_px"),
-        pos_y_px: par("pos_y_px"),
-        hide: par("$CONTROL_PAR_HIDE"),
-        grid_x: par("$CONTROL_PAR_GRID_X"),
-        grid_y: par("$CONTROL_PAR_GRID_Y"),
-        grid_width: par("$CONTROL_PAR_GRID_WIDTH"),
-        grid_height: par("$CONTROL_PAR_GRID_HEIGHT"),
-        steps_shown: par("table_steps_shown"),
-        meter: par("level_meter"),
-        meter_group: par("level_meter_group"),
-        meter_generic: par("level_meter_generic"),
-        picture: par("$CONTROL_PAR_PICTURE"),
-        picture_state: par("$CONTROL_PAR_PICTURE_STATE"),
-        textline: symbol(script, "$CONTROL_PAR_TEXTLINE"),
-        wf_zone: par("$CONTROL_PAR_WT_ZONE"),
-        wf_flags: par("wf_flags"),
-        wf_cursor: par("wf_cursor"),
-        wf_prop_cursor: par("$UI_WF_PROP_PLAY_CURSOR"),
-        wf_prop_flags: par("$UI_WF_PROP_FLAGS"),
-        wf_highlight: par("wf_highlight"),
-        wf_drag_note: par("wf_drag_note"),
-        wf_prop_table: par("$UI_WF_PROP_TABLE_VAL"),
-        wf_prop_highlight: par("$UI_WF_PROP_TABLE_IDX_HIGHLIGHT"),
-        wf_prop_drag_note: par("$UI_WF_PROP_MIDI_DRAG_START_NOTE"),
-        filepath: par("$CONTROL_PAR_FILEPATH"),
-        file_type: par("$CONTROL_PAR_FILE_TYPE"),
-        basepath: par("$CONTROL_PAR_BASEPATH"),
-        wallpaper: id("$INST_WALLPAPER_ID"),
-        icon: id("$INST_ICON_ID"),
-    }
-}
-
-/// The value a catalog constant has in `script`; `i32::MIN` (matches nothing)
-/// when the script never names it.
-fn symbol(script: &Script, name: &str) -> i32 {
-    // A measured constant is its number in every script; only an opaque name is an id.
-    if let Some(value) = kontra_ksp::constant(name) {
-        return value;
-    }
-    script
-        .symbols
-        .iter()
-        .position(|s| s.eq_ignore_ascii_case(name))
-        .and_then(|n| i32::try_from(n).ok())
-        .map_or(i32::MIN, |n| SYMBOL_BASE + n)
-}
+#[cfg(feature = "compat")]
+use ksp_support::{controls, data_array, text_data_array};
+#[cfg(feature = "compat")]
+pub use ksp_support::{linked, links};
 
 /// The engine's view of a UVI (Lua) script: its own machine runs it, so the
 /// bytecode program stays empty.
@@ -706,6 +733,7 @@ pub fn lua_plan(compiled: kontra_lua::Compiled) -> ScriptPlan {
 }
 
 #[cfg(test)]
+#[cfg(feature = "compat")]
 mod folder_tests {
     use std::path::Path;
 
@@ -723,6 +751,7 @@ mod folder_tests {
         );
     }
 
+    #[cfg(feature = "compat")]
     #[test]
     fn look_pars_have_distinct_ids_even_when_unreferenced_in_script() {
         let script = kontra_ksp::compile("on init\n  declare ui_label $l(6, 2)\nend on", &[])

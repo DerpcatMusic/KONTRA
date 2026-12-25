@@ -5,6 +5,9 @@ use super::detect_tier;
 #[cfg(target_arch = "x86_64")]
 use super::reverb::transpose8x8_avx2;
 use crate::flush_f32;
+#[cfg(target_arch = "x86_64")]
+use moose_simd::Tier;
+use moose_simd::{Vectorize, vectorize};
 
 // ---------------------------------------------------------------------------
 // 3. Network Reverb & Hadamard AVX2+FMA Span Kernels
@@ -167,45 +170,37 @@ fn network_damp8_avx2(
 #[inline]
 pub fn hadamard32_span(t: &mut [[f32; 64]; 32], n: usize) {
     let n = n.min(64);
-    #[cfg(target_arch = "x86_64")]
-    if detect_tier() >= 2 {
-        // SAFETY: `detect_tier() >= 2` verified avx2 + fma at runtime.
-        unsafe { hadamard32_span_avx2(t, n) };
+    if n == 0 {
         return;
     }
-    for h in [1, 2, 4, 8, 16] {
-        for pair in t.chunks_exact_mut(2 * h) {
-            let (lo, hi) = pair.split_at_mut(h);
-            for (a, b) in lo.iter_mut().zip(hi.iter_mut()) {
-                for (av, bv) in a.iter_mut().zip(b.iter_mut()).take(n) {
-                    (*av, *bv) = (*av + *bv, *av - *bv);
+    struct Work<'a> {
+        t: &'a mut [[f32; 64]; 32],
+        n: usize,
+    }
+    impl Vectorize for Work<'_> {
+        type Output = ();
+        #[inline(always)]
+        fn run(self) {
+            let Self { t, n } = self;
+            let len = n.next_multiple_of(8).min(64);
+            for h in [1usize, 2, 4, 8, 16] {
+                for pair in t.chunks_exact_mut(2 * h) {
+                    let (lo, hi) = pair.split_at_mut(h);
+                    for (a, b) in lo.iter_mut().zip(hi.iter_mut()) {
+                        let a = &mut a[..len];
+                        let b = &mut b[..len];
+                        for f in 0..len {
+                            let x = a[f];
+                            let y = b[f];
+                            a[f] = x.algebraic_add(y);
+                            b[f] = x.algebraic_sub(y);
+                        }
+                    }
                 }
             }
         }
     }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-fn hadamard32_span_avx2(t: &mut [[f32; 64]; 32], n: usize) {
-    use std::arch::x86_64::{__m256, _mm256_add_ps, _mm256_sub_ps};
-    let vecs = n.div_ceil(8);
-    for h in [1, 2, 4, 8, 16] {
-        for pair in t.chunks_exact_mut(2 * h) {
-            let (lo, hi) = pair.split_at_mut(h);
-            for (a, b) in lo.iter_mut().zip(hi.iter_mut()) {
-                let (ac, _) = a.as_chunks_mut::<8>();
-                let (bc, _) = b.as_chunks_mut::<8>();
-                for (av, bv) in ac.iter_mut().zip(bc.iter_mut()).take(vecs) {
-                    // SAFETY: `[f32; 8]` and `__m256` have identical 32-byte layout.
-                    let va: __m256 = unsafe { std::mem::transmute(*av) };
-                    let vb: __m256 = unsafe { std::mem::transmute(*bv) };
-                    *av = unsafe { std::mem::transmute::<__m256, [f32; 8]>(_mm256_add_ps(va, vb)) };
-                    *bv = unsafe { std::mem::transmute::<__m256, [f32; 8]>(_mm256_sub_ps(va, vb)) };
-                }
-            }
-        }
-    }
+    vectorize(Work { t, n });
 }
 
 /// Computes `out[f] = flush(mean * sum[f] + half * t_row[f])` for `f in 0..n`
@@ -459,76 +454,109 @@ fn network_unit_ahead_avx2(
     p.into_iter().fold(0.0f32, f32::max)
 }
 
-/// Unnormalised fast Walsh-Hadamard transform in place (accelerated for 8, 16, 32).
-#[inline]
-pub fn fwht_inplace(y: &mut [f32]) {
-    #[cfg(target_arch = "x86_64")]
-    if detect_tier() >= 2 && matches!(y.len(), 8 | 16 | 32) {
-        // SAFETY: `detect_tier() >= 2` verified avx2 + fma at runtime.
-        unsafe { fwht_inplace_avx2(y) };
-        return;
-    }
-    let mut h = 1;
-    while h < y.len() {
-        for pair in y.chunks_exact_mut(2 * h) {
-            let (a, b) = pair.split_at_mut(h);
-            for (av, bv) in a.iter_mut().zip(b.iter_mut()) {
-                (*av, *bv) = (*av + *bv, *av - *bv);
+#[inline(always)]
+fn fwht8_array(v: [f32; 8]) -> [f32; 8] {
+    let [a0, a1, a2, a3, a4, a5, a6, a7] = v;
+    let b0 = a0.algebraic_add(a1);
+    let b1 = a0.algebraic_sub(a1);
+    let b2 = a2.algebraic_add(a3);
+    let b3 = a2.algebraic_sub(a3);
+    let b4 = a4.algebraic_add(a5);
+    let b5 = a4.algebraic_sub(a5);
+    let b6 = a6.algebraic_add(a7);
+    let b7 = a6.algebraic_sub(a7);
+    let c0 = b0.algebraic_add(b2);
+    let c2 = b0.algebraic_sub(b2);
+    let c1 = b1.algebraic_add(b3);
+    let c3 = b1.algebraic_sub(b3);
+    let c4 = b4.algebraic_add(b6);
+    let c6 = b4.algebraic_sub(b6);
+    let c5 = b5.algebraic_add(b7);
+    let c7 = b5.algebraic_sub(b7);
+    [
+        c0.algebraic_add(c4),
+        c1.algebraic_add(c5),
+        c2.algebraic_add(c6),
+        c3.algebraic_add(c7),
+        c0.algebraic_sub(c4),
+        c1.algebraic_sub(c5),
+        c2.algebraic_sub(c6),
+        c3.algebraic_sub(c7),
+    ]
+}
+
+#[inline(always)]
+fn fwht_inplace_inner(y: &mut [f32]) {
+    match y.len() {
+        8 => {
+            let v = fwht8_array([y[0], y[1], y[2], y[3], y[4], y[5], y[6], y[7]]);
+            y.copy_from_slice(&v);
+        }
+        16 => {
+            let lo = fwht8_array([y[0], y[1], y[2], y[3], y[4], y[5], y[6], y[7]]);
+            let hi = fwht8_array([y[8], y[9], y[10], y[11], y[12], y[13], y[14], y[15]]);
+            for i in 0..8 {
+                y[i] = lo[i].algebraic_add(hi[i]);
+                y[i + 8] = lo[i].algebraic_sub(hi[i]);
             }
         }
-        h *= 2;
+        32 => {
+            let v0 = fwht8_array([y[0], y[1], y[2], y[3], y[4], y[5], y[6], y[7]]);
+            let v1 = fwht8_array([y[8], y[9], y[10], y[11], y[12], y[13], y[14], y[15]]);
+            let v2 = fwht8_array([y[16], y[17], y[18], y[19], y[20], y[21], y[22], y[23]]);
+            let v3 = fwht8_array([y[24], y[25], y[26], y[27], y[28], y[29], y[30], y[31]]);
+            for i in 0..8 {
+                let a0 = v0[i].algebraic_add(v1[i]);
+                let a1 = v0[i].algebraic_sub(v1[i]);
+                let a2 = v2[i].algebraic_add(v3[i]);
+                let a3 = v2[i].algebraic_sub(v3[i]);
+                y[i] = a0.algebraic_add(a2);
+                y[i + 8] = a1.algebraic_add(a3);
+                y[i + 16] = a0.algebraic_sub(a2);
+                y[i + 24] = a1.algebraic_sub(a3);
+            }
+        }
+        _ => {
+            let mut h = 1;
+            while h < y.len() {
+                for pair in y.chunks_exact_mut(2 * h) {
+                    let (a, b) = pair.split_at_mut(h);
+                    for (av, bv) in a.iter_mut().zip(b.iter_mut()) {
+                        (*av, *bv) = (*av + *bv, *av - *bv);
+                    }
+                }
+                h *= 2;
+            }
+        }
     }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-fn fwht_inplace_avx2(y: &mut [f32]) {
-    use std::arch::x86_64::{
-        __m256, _mm256_add_ps, _mm256_fmadd_ps, _mm256_permute_ps, _mm256_permute2f128_ps,
-        _mm256_setr_ps, _mm256_sub_ps,
-    };
-    let v_sign1 = _mm256_setr_ps(1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0);
-    let v_sign2 = _mm256_setr_ps(1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0);
-    let v_sign3 = _mm256_setr_ps(1.0, 1.0, 1.0, 1.0, -1.0, -1.0, -1.0, -1.0);
-    let fwht8 = |v: __m256| -> __m256 {
-        let s1 = _mm256_permute_ps::<0xB1>(v);
-        let b = _mm256_fmadd_ps(v, v_sign1, s1);
-        let s2 = _mm256_permute_ps::<0x4E>(b);
-        let c = _mm256_fmadd_ps(b, v_sign2, s2);
-        let s3 = _mm256_permute2f128_ps::<0x01>(c, c);
-        _mm256_fmadd_ps(c, v_sign3, s3)
-    };
-    let (chunks, _) = y.as_chunks_mut::<8>();
-    for c in chunks.iter_mut() {
-        // SAFETY: `[f32; 8]` and `__m256` have identical 32-byte layout.
-        let v: __m256 = unsafe { std::mem::transmute(*c) };
-        *c = unsafe { std::mem::transmute::<__m256, [f32; 8]>(fwht8(v)) };
+fn fwht_inplace_avx2_auto(y: &mut [f32]) {
+    fwht_inplace_inner(y);
+}
+
+/// Unnormalised fast Walsh-Hadamard transform in place (accelerated for 8, 16, 32).
+#[inline]
+pub fn fwht_inplace(y: &mut [f32]) {
+    // 8-lane butterflies map cleanly to 256-bit YMM; capping x86_64 dispatch at
+    // `avx2,fma` avoids AVX-512 EVEX shuffle overhead measured at +11% on Zen 4.
+    #[cfg(target_arch = "x86_64")]
+    if moose_simd::tier() >= Tier::Avx2 {
+        // SAFETY: `moose_simd::tier() >= Tier::Avx2` verified AVX2+FMA at runtime.
+        unsafe { fwht_inplace_avx2_auto(y) };
+        return;
     }
-    if chunks.len() == 2 {
-        let (a, b) = chunks.split_at_mut(1);
-        if let (Some(c0), Some(c1)) = (a.first_mut(), b.first_mut()) {
-            let v0: __m256 = unsafe { std::mem::transmute(*c0) };
-            let v1: __m256 = unsafe { std::mem::transmute(*c1) };
-            *c0 = unsafe { std::mem::transmute::<__m256, [f32; 8]>(_mm256_add_ps(v0, v1)) };
-            *c1 = unsafe { std::mem::transmute::<__m256, [f32; 8]>(_mm256_sub_ps(v0, v1)) };
+    struct Work<'a>(&'a mut [f32]);
+    impl Vectorize for Work<'_> {
+        type Output = ();
+        #[inline(always)]
+        fn run(self) {
+            fwht_inplace_inner(self.0);
         }
-    } else if chunks.len() == 4 {
-        // Stage 4: (0,1), (2,3); Stage 5: (0,2), (1,3)
-        let [c0, c1, c2, c3] = match chunks {
-            [c0, c1, c2, c3] => [c0, c1, c2, c3],
-            _ => return,
-        };
-        let v0: __m256 = unsafe { std::mem::transmute(*c0) };
-        let v1: __m256 = unsafe { std::mem::transmute(*c1) };
-        let v2: __m256 = unsafe { std::mem::transmute(*c2) };
-        let v3: __m256 = unsafe { std::mem::transmute(*c3) };
-        let (a0, a1) = (_mm256_add_ps(v0, v1), _mm256_sub_ps(v0, v1));
-        let (a2, a3) = (_mm256_add_ps(v2, v3), _mm256_sub_ps(v2, v3));
-        *c0 = unsafe { std::mem::transmute::<__m256, [f32; 8]>(_mm256_add_ps(a0, a2)) };
-        *c1 = unsafe { std::mem::transmute::<__m256, [f32; 8]>(_mm256_add_ps(a1, a3)) };
-        *c2 = unsafe { std::mem::transmute::<__m256, [f32; 8]>(_mm256_sub_ps(a0, a2)) };
-        *c3 = unsafe { std::mem::transmute::<__m256, [f32; 8]>(_mm256_sub_ps(a1, a3)) };
     }
+    vectorize(Work(y));
 }
 
 /// Fused 16-line low-shelf + uniform high-shelf + per-line gain + 16-point

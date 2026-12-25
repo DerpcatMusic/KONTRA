@@ -10,3 +10,8 @@ workspace = true
 
 [dependencies]
 kontra-ir = { path = "../ir" }
+moose-dsp = { workspace = true }
+serde = { workspace = true }
+
+[dev-dependencies]
+serde_json = "1"

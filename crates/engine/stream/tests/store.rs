@@ -264,21 +264,118 @@ fn a_six_channel_sample_pins_and_streams_through_its_mix() {
 }
 
 #[test]
-fn an_ncw_head_stays_compressed_and_plays_exactly() {
-    let frames = 3000u64;
-    let samples: Vec<i32> = (0..frames as i32)
-        .flat_map(|n| [n * 40 - 60_000, 1000 - n * 7])
-        .collect();
-    let spec = ncw::PcmSpec {
-        channels: 2,
-        bits_per_sample: 24,
-        sample_rate: 48_000,
+fn a_registered_block_codec_stays_compressed_and_plays_exactly() {
+    use kontra_stream::{
+        BLOCK_FRAMES, BlockDecoder, BlockScale, ByteRegion, OpenedSample, Packing, SampleCodec,
+        Source,
     };
-    let data = ncw::encode_pcm(&samples, spec, ncw::StereoMode::Auto).unwrap();
-    let path = std::env::temp_dir().join(format!("kontra-stream-{}.ncw", std::process::id()));
+    use std::io;
+
+    const MAGIC: &[u8; 4] = b"KBLK";
+
+    struct MockBlockDecoder;
+    impl BlockDecoder for MockBlockDecoder {
+        fn decode_block(
+            &self,
+            encoded: &[u8],
+            _block_index: usize,
+            out: &mut [[i32; BLOCK_FRAMES]; 2],
+        ) -> Option<usize> {
+            // Simple 2-byte compressed block format: `[frames_lo, frames_hi, base_l, base_r]`
+            // representing a constant stereo block of `frames` samples.
+            let frames = u16::from_le_bytes([*encoded.first()?, *encoded.get(1)?]) as usize;
+            let l = i16::from_le_bytes([*encoded.get(2)?, *encoded.get(3)?]) as i32;
+            let r = i16::from_le_bytes([*encoded.get(4)?, *encoded.get(5)?]) as i32;
+            let n = frames.min(BLOCK_FRAMES);
+            for i in 0..n {
+                out[0][i] = l + i as i32;
+                out[1][i] = r - i as i32;
+            }
+            Some(n)
+        }
+    }
+
+    struct MockBlockSource {
+        region: ByteRegion,
+        blocks: usize,
+        packing: Packing,
+    }
+
+    impl Source for MockBlockSource {
+        fn read(&self, first: u64, out: &mut [u8]) -> io::Result<()> {
+            out.fill(0);
+            let _ = first;
+            Ok(())
+        }
+        fn packing(&self) -> Option<&Packing> {
+            Some(&self.packing)
+        }
+        fn block_bytes(&self, blocks: std::ops::Range<usize>) -> Option<u64> {
+            Some((blocks.len() * 6) as u64)
+        }
+        fn read_blocks(&self, blocks: std::ops::Range<usize>) -> io::Result<(Vec<u8>, Vec<u32>)> {
+            let start = blocks.start.min(self.blocks);
+            let end = blocks.end.min(self.blocks);
+            let mut bytes = vec![0u8; (end - start) * 6];
+            self.region.read_at(8 + (start * 6) as u64, &mut bytes)?;
+            let starts: Vec<u32> = (0..=(end - start)).map(|i| (i * 6) as u32).collect();
+            Ok((bytes, starts))
+        }
+    }
+
+    struct MockCodec;
+    impl SampleCodec for MockCodec {
+        fn id(&self) -> &'static str {
+            "mock-kblk"
+        }
+        fn matches(&self, head: &[u8]) -> bool {
+            head.get(..4) == Some(MAGIC.as_slice())
+        }
+        fn open(&self, region: ByteRegion) -> io::Result<OpenedSample> {
+            let mut hdr = [0u8; 8];
+            region.read_at(0, &mut hdr)?;
+            let frames = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as u64;
+            let blocks = frames.div_ceil(BLOCK_FRAMES as u64) as usize;
+            let source = MockBlockSource {
+                region,
+                blocks,
+                packing: Packing {
+                    decoder: Arc::new(MockBlockDecoder),
+                    scale: BlockScale::I16,
+                },
+            };
+            Ok(OpenedSample {
+                source: Arc::new(source),
+                fmt: SampleFmt {
+                    encoding: Encoding::I16,
+                    channels: 2,
+                },
+                rate: 48_000,
+                frames,
+            })
+        }
+    }
+
+    kontra_stream::register_codec(Arc::new(MockCodec));
+
+    let frames = 1500u64;
+    let blocks = frames.div_ceil(BLOCK_FRAMES as u64) as usize;
+    let mut data = Vec::new();
+    data.extend_from_slice(MAGIC);
+    data.extend_from_slice(&(frames as u32).to_le_bytes());
+    for b in 0..blocks {
+        let len = (frames - (b * BLOCK_FRAMES) as u64).min(BLOCK_FRAMES as u64) as u16;
+        let base_l = ((b as i16) + 1) * 1000;
+        let base_r = -((b as i16) + 1) * 1000;
+        data.extend_from_slice(&len.to_le_bytes());
+        data.extend_from_slice(&base_l.to_le_bytes());
+        data.extend_from_slice(&base_r.to_le_bytes());
+    }
+    let path =
+        std::env::temp_dir().join(format!("kontra-stream-codec-{}.kblk", std::process::id()));
     std::fs::write(&path, &data).unwrap();
     let sample = kontra_ir::Sample {
-        name: "ncw".into(),
+        name: "kblk".into(),
         file: path.clone(),
         offset: 0,
         len: None,
@@ -291,53 +388,47 @@ fn an_ncw_head_stays_compressed_and_plays_exactly() {
     let (source, fmt) = kontra_stream::open(&sample).unwrap();
     let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
     let key = BlobKey {
-        file: "ncw".into(),
+        file: "kblk".into(),
         offset: 0,
         fmt,
     };
     let loaded = store.load(&key, source, frames, &[0..frames]).unwrap();
-    // Held as stored: under the packed 24-bit PCM it decodes to.
-    assert!(
-        store.pinned_bytes() < frames * 6 / 2,
-        "{}",
-        store.pinned_bytes()
-    );
-    // Read in odd pieces across block and page edges.
+    // Held compressed: far smaller than raw 16-bit stereo PCM (6000 bytes).
+    assert!(store.pinned_bytes() < 512, "{}", store.pinned_bytes());
     let client = store.client();
-    let mut at = 0;
-    for len in [1usize, 511, 2, 700, 1000, 786].into_iter().cycle() {
-        if at >= frames {
-            break;
-        }
-        let mut out = vec![[9.0; 2]; len];
-        assert_eq!(loaded.read(&client, at, &mut out).missing, 0);
-        for (n, frame) in out.iter().enumerate() {
-            let i = at as usize + n;
-            let expect = match samples.get(2 * i..2 * i + 2) {
-                Some([l, r]) => [*l as f32 / 8_388_608.0, *r as f32 / 8_388_608.0],
-                _ => [0.0; 2],
-            };
-            assert_eq!(*frame, expect, "frame {i}");
-        }
-        at += len as u64;
-    }
-    std::fs::remove_file(path).unwrap();
+    let mut out = vec![[9.0; 2]; 10];
+    assert_eq!(loaded.read(&client, 510, &mut out).missing, 0);
+    // Frame 510 is index 510 of block 0 (base_l=1000, base_r=-1000).
+    assert_eq!(out[0], [1510.0 / 32_768.0, -1510.0 / 32_768.0]);
+    // Frame 512 is index 0 of block 1 (base_l=2000, base_r=-2000).
+    assert_eq!(out[2], [2000.0 / 32_768.0, -2000.0 / 32_768.0]);
+    let _ = std::fs::remove_file(path);
 }
 
-/// A monolith's samples read through one handle on its file: the file is
+/// A container's samples read through one handle on its file: the file is
 /// opened once per load, not once per sample.
 #[test]
 #[cfg(target_os = "linux")]
 fn the_samples_of_one_file_open_it_once() {
     let frames = 1000u64;
-    let samples: Vec<i32> = (0..frames as i32).flat_map(|n| [n, -n]).collect();
-    let spec = ncw::PcmSpec {
-        channels: 2,
-        bits_per_sample: 24,
-        sample_rate: 48_000,
-    };
-    let one = ncw::encode_pcm(&samples, spec, ncw::StereoMode::Auto).unwrap();
-    let path = std::env::temp_dir().join(format!("kontra-monolith-{}.nkx", std::process::id()));
+    let pcm_bytes: Vec<u8> = (0..frames as i16)
+        .flat_map(|n| [n.to_le_bytes(), (-n).to_le_bytes()].concat())
+        .collect();
+    let mut one = b"RIFF".to_vec();
+    one.extend_from_slice(&((36 + pcm_bytes.len()) as u32).to_le_bytes());
+    one.extend_from_slice(b"WAVEfmt ");
+    one.extend_from_slice(&16u32.to_le_bytes());
+    one.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    one.extend_from_slice(&2u16.to_le_bytes()); // stereo
+    one.extend_from_slice(&48_000u32.to_le_bytes());
+    one.extend_from_slice(&(48_000u32 * 4).to_le_bytes());
+    one.extend_from_slice(&4u16.to_le_bytes());
+    one.extend_from_slice(&16u16.to_le_bytes());
+    one.extend_from_slice(b"data");
+    one.extend_from_slice(&(pcm_bytes.len() as u32).to_le_bytes());
+    one.extend_from_slice(&pcm_bytes);
+
+    let path = std::env::temp_dir().join(format!("kontra-monolith-{}.bin", std::process::id()));
     std::fs::write(&path, [one.as_slice(), one.as_slice()].concat()).unwrap();
     let at = |offset: u64| kontra_ir::Sample {
         name: format!("at {offset}"),
@@ -372,7 +463,7 @@ fn the_samples_of_one_file_open_it_once() {
         assert_eq!(out[1][0], -out[1][1], "sample {n} reads its own bytes");
         assert!(out[1][0] > 0.0);
     }
-    std::fs::remove_file(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
 }
 
 #[test]

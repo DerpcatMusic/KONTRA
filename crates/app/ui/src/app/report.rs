@@ -7,11 +7,11 @@ use morf::prelude::*;
 
 use super::{Action, App};
 use crate::kit::{
-    self, Icon, Tone, button, color_box, container, dim, field, glyph, hhair, hstrip, htight,
-    ink_cap, mono_cap, mono_dim, mono_warn_cap, on_raised, section, strip, tone_box, txt, vhair,
-    vtight,
+    self, Icon, Tone, Type, button, container, dim, field, glyph, hhair, hstrip, htight, ink_cap,
+    mono_cap, on_raised, section, strip, txt, vhair, vtight,
 };
 use crate::theme::{CONTROL, HAIR, MARK, SPACE, TEXT, TIGHT, accent, secondary, warning};
+use morf_kit::{Face, label, plate};
 
 fn stage_color(stage: PerfStage) -> Color {
     kontra_design::stage_color(match stage {
@@ -25,16 +25,25 @@ fn stage_color(stage: PerfStage) -> Color {
     })
 }
 
-fn counter_pill(label: &str, value: String, alert: bool) -> El {
+fn mono_tone(t: &morf_kit::Tokens, s: impl Into<String>, tone: Tone) -> El {
+    label(t, s)
+        .ty(Type::Caption)
+        .face(Face::Mono)
+        .tone(tone)
+        .el()
+}
+
+fn counter_pill(t: &morf_kit::Tokens, label_text: &str, value: String, alert: bool) -> El {
     let val = if alert {
-        mono_warn_cap(value)
+        mono_tone(t, value, Tone::Warning)
     } else {
         mono_cap(value)
     };
-    on_raised(htight([section(label), val]).pad((SPACE, TIGHT))).shrink(0)
+    on_raised(htight([section(label_text), val]).pad((SPACE, TIGHT))).shrink(0)
 }
 
 fn profiler_view(perf: &PerfSnapshot, fallback_voices: u32) -> El {
+    let t = theme_kit();
     let voices = if perf.blocks > 0 {
         perf.voices
     } else {
@@ -42,19 +51,27 @@ fn profiler_view(perf: &PerfSnapshot, fallback_voices: u32) -> El {
     };
     let counters = htight([
         counter_pill(
+            &t,
             "CPU",
             format!("{:.1}%", perf.total_cpu_pct),
             perf.total_cpu_pct >= 80.,
         ),
         counter_pill(
+            &t,
             "Peak",
             format!("{:.1}%", perf.peak_cpu_pct),
             perf.peak_cpu_pct >= 100.,
         ),
-        counter_pill("Budget", format!("{:.0} µs", perf.budget_us), false),
-        counter_pill("Voices", voices.to_string(), false),
-        counter_pill("XRUNs", perf.xrun_count.to_string(), perf.xrun_count > 0),
+        counter_pill(&t, "Budget", format!("{:.0} µs", perf.budget_us), false),
+        counter_pill(&t, "Voices", voices.to_string(), false),
         counter_pill(
+            &t,
+            "XRUNs",
+            perf.xrun_count.to_string(),
+            perf.xrun_count > 0,
+        ),
+        counter_pill(
+            &t,
             "Clicks",
             format!("{} (d={:.2})", perf.click_count, perf.max_delta),
             perf.click_count > 0,
@@ -69,17 +86,19 @@ fn profiler_view(perf: &PerfSnapshot, fallback_voices: u32) -> El {
             let sp = perf.stages.get(stage.index()).copied().unwrap_or_default();
             let w_pct = (sp.budget_pct.max(0.) / scale * 100.).clamp(0., 100.);
             (w_pct > 0.).then(|| {
-                color_box(Len::Pct(w_pct), Len::Pct(100.), stage_color(stage)).tip(format!(
-                    "{}: avg {:.1} µs · peak {:.1} µs ({:.1}%)",
-                    stage.name(),
-                    sp.avg_us,
-                    sp.peak_us,
-                    sp.budget_pct
-                ))
+                plate(stage_color(stage), [])
+                    .w(Len::Pct(w_pct))
+                    .h(Len::Pct(100.))
+                    .tip(format!(
+                        "{}: avg {:.1} µs · peak {:.1} µs ({:.1}%)",
+                        stage.name(),
+                        sp.avg_us,
+                        sp.peak_us,
+                        sp.budget_pct
+                    ))
             })
         })
         .collect();
-    let t = theme_kit();
     let stacked_bar = container::well(&t, [row(bar_segs).w(Len::Pct(100.)).h(TEXT)])
         .pad(0.0)
         .w(Len::Pct(100.))
@@ -94,12 +113,12 @@ fn profiler_view(perf: &PerfSnapshot, fallback_voices: u32) -> El {
         .map(|stage| {
             let sp = perf.stages.get(stage.index()).copied().unwrap_or_default();
             hstrip([
-                color_box(SPACE, SPACE, stage_color(stage)).shrink(0),
+                plate(stage_color(stage), []).size(SPACE, SPACE).shrink(0),
                 ink_cap(stage.name()).w(TEXT * 11.).shrink(0),
-                mono_dim(format!("avg {:>6.1} µs", sp.avg_us))
+                mono_tone(&t, format!("avg {:>6.1} µs", sp.avg_us), Tone::Dim)
                     .w(TEXT * 8.)
                     .shrink(0),
-                mono_dim(format!("peak {:>6.1} µs", sp.peak_us))
+                mono_tone(&t, format!("peak {:>6.1} µs", sp.peak_us), Tone::Dim)
                     .w(TEXT * 8.)
                     .shrink(0),
                 mono_cap(format!("{:>5.1}%", sp.budget_pct))
@@ -114,10 +133,13 @@ fn profiler_view(perf: &PerfSnapshot, fallback_voices: u32) -> El {
     let mut hist_bars = Vec::with_capacity(PERF_HISTORY_LEN);
     for _ in 0..empty_slots {
         hist_bars.push(
-            col![spacer(), tone_box(Len::Pct(100.), HAIR, Tone::Hairline)]
-                .grow(1)
-                .min_w(0)
-                .h(Len::Pct(100.)),
+            col![
+                spacer(),
+                plate(t.tone(Tone::Hairline), []).w(Len::Pct(100.)).h(HAIR)
+            ]
+            .grow(1)
+            .min_w(0)
+            .h(Len::Pct(100.)),
         );
     }
     let danger = palette(LookSet::Kontra).danger;
@@ -134,11 +156,10 @@ fn profiler_view(perf: &PerfSnapshot, fallback_voices: u32) -> El {
         hist_bars.push(
             col![
                 spacer(),
-                color_box(Len::Pct(100.), Len::Pct(h_pct), color).tip(format!(
-                    "Block -{}: {:.1}% CPU",
-                    len - i,
-                    pct
-                ))
+                plate(color, [])
+                    .w(Len::Pct(100.))
+                    .h(Len::Pct(h_pct))
+                    .tip(format!("Block -{}: {:.1}% CPU", len - i, pct))
             ]
             .grow(1)
             .min_w(0)
@@ -149,10 +170,14 @@ fn profiler_view(perf: &PerfSnapshot, fallback_voices: u32) -> El {
         row![
             section("64-block CPU history"),
             spacer(),
-            mono_dim(format!(
-                "avg {:.1} µs ({:.1}%) · peak {:.1} µs ({:.1}%)",
-                perf.total_avg_us, perf.total_cpu_pct, perf.total_peak_us, perf.peak_cpu_pct
-            )),
+            mono_tone(
+                &t,
+                format!(
+                    "avg {:.1} µs ({:.1}%) · peak {:.1} µs ({:.1}%)",
+                    perf.total_avg_us, perf.total_cpu_pct, perf.total_peak_us, perf.peak_cpu_pct
+                ),
+                Tone::Dim,
+            ),
         ]
         .align(Align::Center)
         .w(Len::Pct(100.)),
@@ -289,9 +314,7 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
             col(lines)
                 .w(Len::Pct(100.))
                 .pad((0.0_f32, SPACE))
-                .cursor(Cursor::Pointer)
-                .focusable()
-                .a11y(a11y_button(first))
+                .control(a11y_button(first))
                 .id(id),
         );
     }

@@ -8,12 +8,18 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+default = ["compat"]
+compat = ["kontra-library/compat", "kontra-ui-pictures/compat"]
+
 [dependencies]
 kontra-design = { path = "../../kontra-design" }
-kontra-library = { path = "../library" }
+kontra-library = { path = "../library", default-features = false }
 kontra-ui-model = { path = "../../model/ui-model" }
-kontra-ui-pictures = { path = "../ui-pictures" }
+kontra-ui-pictures = { path = "../ui-pictures", default-features = false }
 morf = { workspace = true }
+morf-kit = { workspace = true }
+morf-kit-controls = { workspace = true }
 
 [dev-dependencies]
 png = "0.18"

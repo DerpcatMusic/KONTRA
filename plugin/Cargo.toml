@@ -20,10 +20,14 @@ workspace = true
 
 [features]
 # Counting allocator for the real-time tests: `cargo test --features rt-paranoid`.
-# Luau then allocates from the system heap through the counting allocator,
-# instead of installing kontra-lua's own arena allocator (two can't link).
+# Without `rt-paranoid`, `kontra-plugin` installs `kontra_lua::alloc::Routed`
+# as its `#[global_allocator]` so Luau audio callbacks run in per-state TLSF arenas.
+# With `rt-paranoid`, moose installs its counting allocator instead (only one can link).
 rt-paranoid = ["moose/rt-paranoid", "kontra-host/heap-profile"]
-default = ["clap", "vst3"]
+default = ["clap", "vst3", "compat"]
+compat = ["kontra-host/compat", "kontra-ui/compat", "kontra-library/compat"]
+# Matari Audio open-source edition branding (use with `--no-default-features --features clap,vst3,matari`).
+matari = ["kontra-ui/matari"]
 clap = ["dep:moose-clap", "dep:clap-sys", "moose/clap"]
 vst3 = ["dep:moose-vst3", "moose/vst3"]
 au = ["dep:moose-au", "moose/au"]
@@ -32,16 +36,19 @@ standalone = ["dep:moose-standalone"]
 
 [dependencies]
 kontra-align = { path = "../crates/app/align" }
-kontra-host = { path = "../crates/app/host", features = ["align"] }
+kontra-host = { path = "../crates/app/host", default-features = false, features = ["align"] }
+kontra-lua = { path = "../crates/script/lua" }
 kontra-protocol = { path = "../crates/model/protocol" }
-kontra-ui = { path = "../crates/app/ui" }
+kontra-ui = { path = "../crates/app/ui", default-features = false }
 kontra-design = { path = "../crates/kontra-design" }
 kontra-ui-model = { path = "../crates/model/ui-model" }
 dirs = "5"
 serde_json = "1"
-kontra-library = { path = "../crates/app/library" }
+kontra-library = { path = "../crates/app/library", default-features = false }
 moose = { workspace = true }
 morf = { workspace = true }
+morf-kit = { workspace = true }
+morf-kit-shell = { workspace = true, features = ["moose"] }
 moose-morf = { workspace = true }
 moose-clap = { workspace = true, features = ["mpe-input"], optional = true }
 moose-vst3 = { workspace = true, optional = true }

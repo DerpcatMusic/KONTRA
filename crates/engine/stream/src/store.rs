@@ -16,10 +16,13 @@ use crossbeam_queue::ArrayQueue;
 
 use crate::cache::{Cache, tag};
 use crate::fmt::{MAX_CHANNELS, SampleFmt};
-use crate::sample::{
-    ABSENT, Page, REQUESTED, RESIDENT, Sample, SampleId, page_count, page_of, page_shift,
-};
-use crate::source::Source;
+use crate::sample::{ABSENT, Page, REQUESTED, RESIDENT, Sample, SampleId, page_of, page_shift};
+use crate::source::{BLOCK_FRAMES, Source};
+
+/// Upper bound on pages per sample (~2M pages = >12 hours at 48 kHz stereo),
+/// preventing hostile or corrupt audio headers (e.g. `frames = u64::MAX`) from
+/// triggering an unbounded page-table allocation / OOM abort.
+pub const MAX_PAGES: usize = 1 << 21;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StoreConfig {
@@ -563,7 +566,17 @@ fn plan_request(
             format!("unsupported sample layout {:?}", r.key.fmt),
         ));
     }
-    let mut pages: Vec<Option<Page>> = vec![None; page_count(r.frames, shift)];
+    let count_u64 = r.frames.div_ceil(1u64 << shift);
+    let Some(count) = usize::try_from(count_u64).ok().filter(|&n| n <= MAX_PAGES) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "sample frame count {} ({count_u64} pages) exceeds maximum {MAX_PAGES} pages",
+                r.frames
+            ),
+        ));
+    };
+    let mut pages: Vec<Option<Page>> = vec![None; count];
     let mut wanted = vec![false; pages.len()];
     for range in &r.pin {
         let end = range.end.min(r.frames);
@@ -612,7 +625,7 @@ fn plan_request(
 fn estimate_run_bytes(r: &LoadRequest, run: &Range<usize>, max_frame_bytes: usize) -> Option<u64> {
     let size = 1u64 << page_shift(r.key.fmt.bytes_per_frame(), max_frame_bytes);
     if let Some(per) = blocks_per_page(&*r.source, size) {
-        let total = r.frames.div_ceil(ncw::SAMPLES_PER_BLOCK as u64) as usize;
+        let total = r.frames.div_ceil(BLOCK_FRAMES as u64) as usize;
         let (start, end) = (run.start * per, (run.end * per).min(total));
         let blocks = end.saturating_sub(start);
         let table = 4 * (blocks + 2 * blocks.div_ceil(per));
@@ -712,7 +725,7 @@ impl Heads {
 
 fn blocks_per_page(source: &dyn Source, size: u64) -> Option<usize> {
     source.packing()?;
-    let block = ncw::SAMPLES_PER_BLOCK as u64;
+    let block = BLOCK_FRAMES as u64;
     (size >= block && size.is_multiple_of(block)).then_some((size / block) as usize)
 }
 
@@ -722,7 +735,7 @@ fn read_blocks(
     run: &Range<usize>,
     per: usize,
 ) -> io::Result<Vec<Page>> {
-    let total = frames.div_ceil(ncw::SAMPLES_PER_BLOCK as u64) as usize;
+    let total = frames.div_ceil(BLOCK_FRAMES as u64) as usize;
     let (bytes, starts) = source.read_blocks(run.start * per..(run.end * per).min(total))?;
     let blocks = starts.len().saturating_sub(1);
     Ok((0..blocks.div_ceil(per))
@@ -1313,5 +1326,30 @@ mod tests {
         assert_eq!(s2.read(&c2, PAGE_FRAMES, &mut out).missing, 0);
         drop(reopened);
         assert_eq!(Store::default_pool_strong_count(), 0);
+    }
+
+    #[test]
+    fn hostile_huge_frame_count_returns_err_without_oom() {
+        let mut store = Store::new(StoreConfig::DEFAULT).expect("store");
+        let fmt = SampleFmt {
+            encoding: Encoding::F32,
+            channels: 2,
+        };
+        let key = BlobKey {
+            file: "hostile-oom".into(),
+            offset: 0,
+            fmt,
+        };
+        let src: Arc<dyn Source> = Arc::new(MemSource::new(fmt, vec![0u8; 32]));
+        let err = store
+            .load(&key, Arc::clone(&src), u64::MAX, &[])
+            .err()
+            .expect("u64::MAX frames must return Err, not OOM");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let err2 = store
+            .load(&key, src, ((MAX_PAGES as u64) + 1) * PAGE_FRAMES, &[])
+            .err()
+            .expect("frame count above MAX_PAGES must return Err");
+        assert_eq!(err2.kind(), io::ErrorKind::InvalidData);
     }
 }

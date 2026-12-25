@@ -12,18 +12,18 @@ workspace = true
 kontra-engine = { path = "../../engine/engine" }
 kontra-prepare = { path = "../../engine/prepare" }
 kontra-format = { path = "../../format/common" }
-kontra-format-ample = { path = "../../format/ample" }
+kontra-format-ample = { path = "../../format/ample", optional = true }
 kontra-format-decentsampler = { path = "../../format/decentsampler" }
 kontra-format-hydrogen = { path = "../../format/hydrogen" }
-kontra-format-kontakt = { path = "../../format/kontakt" }
+kontra-format-kontakt = { path = "../../format/kontakt", optional = true }
 kontra-format-native = { path = "../../format/native" }
 kontra-format-sf2 = { path = "../../format/sf2" }
 kontra-format-sfz = { path = "../../format/sfz" }
-kontra-format-toontrack = { path = "../../format/toontrack" }
-kontra-format-uvi = { path = "../../format/uvi" }
-kontra-ksp = { path = "../../script/ksp" }
-kontra-face = { path = "../face" }
-kontra-library = { path = "../library" }
+kontra-format-toontrack = { path = "../../format/toontrack", optional = true }
+kontra-format-uvi = { path = "../../format/uvi", optional = true }
+kontra-ksp = { path = "../../script/ksp", optional = true }
+kontra-face = { path = "../face", default-features = false }
+kontra-library = { path = "../library", default-features = false }
 kontra-lua = { path = "../../script/lua" }
 kontra-protocol = { path = "../../model/protocol" }
 kontra-stream = { path = "../../engine/stream" }
@@ -32,9 +32,20 @@ dirs = "5"
 serde.workspace = true
 serde_json = "1"
 thiserror.workspace = true
+moose-core.workspace = true
 kontra-align = { path = "../align", optional = true }
 
 [features]
+default = ["compat"]
+compat = [
+    "dep:kontra-format-ample",
+    "dep:kontra-format-kontakt",
+    "dep:kontra-format-toontrack",
+    "dep:kontra-format-uvi",
+    "dep:kontra-ksp",
+    "kontra-face/compat",
+    "kontra-library/compat",
+]
 align = ["dep:kontra-align"]
 heap-profile = ["kontra-lua/system-allocator"]
 
@@ -43,12 +54,84 @@ name = "align"
 required-features = ["align"]
 
 [[example]]
+name = "coverage"
+required-features = ["compat"]
+
+[[example]]
 name = "fuzz"
-required-features = ["heap-profile"]
+required-features = ["heap-profile", "compat"]
 
 [[example]]
 name = "heap"
 required-features = ["heap-profile"]
+
+[[example]]
+name = "ksp_status"
+required-features = ["compat"]
+
+[[example]]
+name = "library"
+required-features = ["compat"]
+
+[[example]]
+name = "render"
+required-features = ["compat"]
+
+[[example]]
+name = "ui_tree"
+required-features = ["compat"]
+
+[[example]]
+name = "uvi_programs"
+required-features = ["compat"]
+
+[[test]]
+name = "formats"
+required-features = ["compat"]
+
+[[test]]
+name = "ksp_callbacks"
+required-features = ["compat"]
+
+[[test]]
+name = "ksp_dsp_parity"
+required-features = ["compat"]
+
+[[test]]
+name = "ksp_objects_and_recall"
+required-features = ["compat"]
+
+[[test]]
+name = "ksp_params"
+required-features = ["compat"]
+
+[[test]]
+name = "rack_routing_and_audio"
+required-features = ["compat"]
+
+[[test]]
+name = "rack_state_and_presets"
+required-features = ["compat"]
+
+[[test]]
+name = "reference_oracle"
+required-features = ["compat"]
+
+[[test]]
+name = "ui_and_edit_tab"
+required-features = ["compat"]
+
+[[test]]
+name = "uvi_format_and_swap"
+required-features = ["compat"]
+
+[[test]]
+name = "uvi_lua_core"
+required-features = ["compat"]
+
+[[test]]
+name = "uvi_lua_rack"
+required-features = ["compat"]
 
 [dev-dependencies]
 kontra-kontakt-effects = { path = "../../format/kontakt-effects" }

@@ -11,33 +11,32 @@
     reason = "test and bench helpers outside #[test] fns; clippy.toml allows these in tests"
 )]
 
+mod common;
+
 use std::hint::black_box;
 use std::sync::Arc;
 use std::time::Instant;
 
+use common::{
+    FMT as MONO_F32, RATE, cc_at as cc_event, off_at as note_off, on_at as note_on,
+    synthetic_ir_response as shared_ir_response,
+};
 use kontra_effects::Response;
 use kontra_engine::ir;
 use kontra_engine::{Bus, Control, Crossfade, Engine, Group, Plan, Timed, Zone};
-use kontra_events::{Event, HostNote, HostPattern};
+use kontra_events::Event;
 use kontra_kontakt_effects as kfx;
-use kontra_stream::{BlobKey, Encoding, MemSource, SampleFmt, Store, StoreConfig};
-use kontra_time::SampleTime;
+use kontra_stream::{BlobKey, MemSource, Store, StoreConfig};
 use kontra_voice::{Ahdsr, Loop, Region};
 use kontra_voice::{
     Inharmonic, LEVELS, ModOsc, ModOscKind, PERIOD, Quality, Read, Shape, Shaper, Side, Table,
     Unit, Warp,
 };
 
-const RATE: u32 = 48_000;
 const BLOCK: usize = 256;
 const BUDGET_US: f64 = (BLOCK as f64 / RATE as f64) * 1_000_000.0; // 5333.333... us
 const WARMUP_BLOCKS: usize = 32;
 const MEASURED_BLOCKS: usize = 240;
-
-const MONO_F32: SampleFmt = SampleFmt {
-    encoding: Encoding::F32,
-    channels: 1,
-};
 
 struct BenchMetrics {
     name: &'static str,
@@ -80,47 +79,6 @@ impl BenchMetrics {
             self.max_click_interior,
             ratio,
         );
-    }
-}
-
-fn host_note(key: u8) -> HostNote {
-    HostNote {
-        port: 0,
-        channel: 0,
-        key,
-        id: -1,
-        clap: true,
-    }
-}
-
-fn note_on(at: u64, key: u8, velocity: f64) -> Timed<Event> {
-    Timed {
-        at: SampleTime(at),
-        body: Event::NoteOn {
-            note: host_note(key),
-            velocity,
-            tune: 0.0,
-        },
-    }
-}
-
-fn note_off(at: u64, key: u8) -> Timed<Event> {
-    Timed {
-        at: SampleTime(at),
-        body: Event::NoteOff(HostPattern {
-            port: 0,
-            channel: 0,
-            key: i32::from(key),
-            id: -1,
-            clap: true,
-        }),
-    }
-}
-
-fn cc_event(at: u64, controller: u8, value: u8) -> Timed<Event> {
-    Timed {
-        at: SampleTime(at),
-        body: Event::midi1(0xB0, controller, value),
     }
 }
 
@@ -291,22 +249,7 @@ fn raum_fdn_effect() -> ir::Effect {
 }
 
 fn synthetic_ir_response(seconds: f32) -> Response {
-    let frames = (RATE as f32 * seconds) as usize;
-    let mut left = Vec::with_capacity(frames);
-    let mut right = Vec::with_capacity(frames);
-    let mut seed_l = 0x1234_5678_u32;
-    let mut seed_r = 0x9abc_def1_u32;
-    for i in 0..frames {
-        let t = i as f32 / RATE as f32;
-        let env = (-3.5 * t).exp() * 0.08;
-        seed_l = seed_l.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        seed_r = seed_r.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        let nl = (seed_l as f32 / u32::MAX as f32) * 2.0 - 1.0;
-        let nr = (seed_r as f32 / u32::MAX as f32) * 2.0 - 1.0;
-        left.push(nl * env);
-        right.push(nr * env);
-    }
-    Response { left, right }
+    shared_ir_response(seconds, 0)
 }
 
 fn plain_bus(name: &str, gain: f32, pan: f32, inserts: Vec<Option<ir::Effect>>) -> Bus {

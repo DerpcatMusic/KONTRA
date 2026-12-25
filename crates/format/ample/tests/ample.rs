@@ -565,3 +565,308 @@ fn acpf_plain_and_juce_base64_presets_sniff_scan_and_load() -> TestResult {
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[test]
+fn six_string_fretboard_single_string_selection_and_fx_isolation() -> TestResult {
+    let dir = make_temp_dir("fretboard_isolation")?;
+    let ascf_path = dir.join("AG_Multi.ascf");
+    let block = encode_aswv_block(1, &[vec![100_000], vec![200_000], vec![300_000], vec![0]]);
+    fs::write(&ascf_path, &block)?;
+
+    // Build a 6-string guitar whose strings all overlap heavily at MIDI 60 (strings 2..6),
+    // plus PH/Pop articulations, 6 FretNoise groups (FR1..FR6), BodyHit, StrumNoise,
+    // and 2-cycle round-robin on Sus2.
+    let mut samples_xml = String::new();
+    let mut groups_xml = String::new();
+    let mut cycles_xml = String::new();
+    let mut sample_id = 1u32;
+    let mut group_id = 0u32;
+    let mut cycle_id = 0u32;
+
+    let open_notes = [64u8, 59, 55, 50, 45, 40];
+    for (idx, &open) in open_notes.iter().enumerate() {
+        let s = idx + 1;
+        // Sus1..Sus6 (each covers open..=open+20; Sus2 has 2 RR cycles)
+        let sus_name = format!("Sus{s}");
+        groups_xml.push_str(&format!(
+            r#"<group GroupID="{group_id}" Name="{sus_name}" Attack="0.005" Decay="0.5" Sustain="0" Release="0.05"/>"#
+        ));
+        let num_cyc = if s == 2 { 2u32 } else { 1u32 };
+        for note in open..=(open + 20) {
+            cycles_xml.push_str(&format!(
+                r#"<cycle CycleGroupID="{cycle_id}" NumCycles="{num_cyc}" OwnerGroupID="{group_id}" RootNote="{note}" NoteRangeL="{note}" NoteRangeR="{note}" VelBottom="1" VelTop="127" VelLayer="0"/>"#
+            ));
+            for cyc in 1..=num_cyc {
+                samples_xml.push_str(&format!(
+                    r#"<sample SampleID="{sample_id}" GroupName="{sus_name}" CompactFileName="AG_Multi.ascf" Offset="0" RootNote="{note}" NoteRangeLeft="{note}" NoteRangeRight="{note}" VelBottom="1" VelTop="127" VelLayer="0" StartSamplePos="0" EndSamplePos="0" UseLoop="0" LoopStartPos="0" LoopEndPos="0" CueStartPos="0" Tune="0" Gain="1" UseCue="0" CueOffset="0" CueNumFrames="0" CycleGroupID="{cycle_id}" Cycle="{cyc}" IsDounblingEnabled="0" IsTuningEnabled="0"/>"#
+                ));
+                sample_id += 1;
+            }
+            cycle_id += 1;
+        }
+        group_id += 1;
+
+        // PH1..PH6 and Pop1..Pop6 at MIDI 60 if covered
+        for prefix in ["PH", "Pop"] {
+            let gname = format!("{prefix}{s}");
+            groups_xml.push_str(&format!(
+                r#"<group GroupID="{group_id}" Name="{gname}" Attack="0.005" Decay="0.5" Sustain="0" Release="0.05"/>"#
+            ));
+            if (open..=(open + 20)).contains(&60) {
+                cycles_xml.push_str(&format!(
+                    r#"<cycle CycleGroupID="{cycle_id}" NumCycles="1" OwnerGroupID="{group_id}" RootNote="60" NoteRangeL="60" NoteRangeR="60" VelBottom="1" VelTop="127" VelLayer="0"/>"#
+                ));
+                samples_xml.push_str(&format!(
+                    r#"<sample SampleID="{sample_id}" GroupName="{gname}" CompactFileName="AG_Multi.ascf" Offset="0" RootNote="60" NoteRangeLeft="60" NoteRangeRight="60" VelBottom="1" VelTop="127" VelLayer="0" StartSamplePos="0" EndSamplePos="0" UseLoop="0" LoopStartPos="0" LoopEndPos="0" CueStartPos="0" Tune="0" Gain="1" UseCue="0" CueOffset="0" CueNumFrames="0" CycleGroupID="{cycle_id}" Cycle="1" IsDounblingEnabled="0" IsTuningEnabled="0"/>"#
+                ));
+                sample_id += 1;
+                cycle_id += 1;
+            }
+            group_id += 1;
+        }
+
+        // FR1..FR6 (wildcard 0..127 with 8 RR cycles in real AGM)
+        let fr_name = format!("FR{s}");
+        groups_xml.push_str(&format!(
+            r#"<group GroupID="{group_id}" Name="{fr_name}" Attack="0" Decay="0.5" Sustain="0" Release="20"/>"#
+        ));
+        cycles_xml.push_str(&format!(
+            r#"<cycle CycleGroupID="{cycle_id}" NumCycles="4" OwnerGroupID="{group_id}" RootNote="0" NoteRangeL="0" NoteRangeR="127" VelBottom="1" VelTop="127" VelLayer="0"/>"#
+        ));
+        for cyc in 1..=4u32 {
+            samples_xml.push_str(&format!(
+                r#"<sample SampleID="{sample_id}" GroupName="{fr_name}" CompactFileName="AG_Multi.ascf" Offset="0" RootNote="0" NoteRangeLeft="0" NoteRangeRight="127" VelBottom="1" VelTop="127" VelLayer="0" StartSamplePos="0" EndSamplePos="0" UseLoop="0" LoopStartPos="0" LoopEndPos="0" CueStartPos="0" Tune="0" Gain="1" UseCue="0" CueOffset="0" CueNumFrames="0" CycleGroupID="{cycle_id}" Cycle="{cyc}" IsDounblingEnabled="0" IsTuningEnabled="0"/>"#
+            ));
+            sample_id += 1;
+        }
+        cycle_id += 1;
+        group_id += 1;
+    }
+
+    // Add unpitched FX / percussion / strum noise wildcard 0..127 groups
+    for fx_name in ["HitTopOpen", "HitTopMute", "Pre", "StrD1", "StrM1", "ScrD"] {
+        groups_xml.push_str(&format!(
+            r#"<group GroupID="{group_id}" Name="{fx_name}" Attack="0" Decay="0.5" Sustain="0" Release="20"/>"#
+        ));
+        cycles_xml.push_str(&format!(
+            r#"<cycle CycleGroupID="{cycle_id}" NumCycles="2" OwnerGroupID="{group_id}" RootNote="0" NoteRangeL="0" NoteRangeR="127" VelBottom="1" VelTop="127" VelLayer="0"/>"#
+        ));
+        for cyc in 1..=2u32 {
+            samples_xml.push_str(&format!(
+                r#"<sample SampleID="{sample_id}" GroupName="{fx_name}" CompactFileName="AG_Multi.ascf" Offset="0" RootNote="0" NoteRangeLeft="0" NoteRangeRight="127" VelBottom="1" VelTop="127" VelLayer="0" StartSamplePos="0" EndSamplePos="0" UseLoop="0" LoopStartPos="0" LoopEndPos="0" CueStartPos="0" Tune="0" Gain="1" UseCue="0" CueOffset="0" CueNumFrames="0" CycleGroupID="{cycle_id}" Cycle="{cyc}" IsDounblingEnabled="0" IsTuningEnabled="0"/>"#
+            ));
+            sample_id += 1;
+        }
+        cycle_id += 1;
+        group_id += 1;
+    }
+
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<DBConfigs DBName="AGTest">
+  <SampleConfigs>{samples_xml}</SampleConfigs>
+  <GroupConfigs>{groups_xml}</GroupConfigs>
+  <CycleConfigs>{cycles_xml}</CycleConfigs>
+  <CompactConfigs CompactFileName1="AG_Multi.ascf"/>
+</DBConfigs>"#
+    );
+    let cf_path = dir.join("AGTest_DBConfig.cf");
+    fs::write(&cf_path, juce_b64::encode(xml.as_bytes()))?;
+
+    let inst = kontra_format_ample::load(&cf_path)?;
+    assert!(ir::validate(&inst).is_empty());
+    let default_ks = inst.default_keyswitch.ok_or("missing default_keyswitch")?;
+    assert_eq!(default_ks, 24);
+
+    // Helper: count active attack zones matching `(key, vel=100, ks=default_ks, rr_step=0)`.
+    let matching_groups = |key: u8, ks: u8, rr_step: u8| -> Vec<&str> {
+        inst.groups
+            .iter()
+            .filter(|g| !g.muted && g.trigger == ir::Trigger::Attack)
+            .filter(|g| {
+                g.start.iter().all(|(_, rule)| match rule {
+                    ir::StartRule::Keyswitch { range } => range.contains(&ks),
+                    ir::StartRule::RoundRobin {
+                        scope,
+                        position,
+                        length,
+                        ..
+                    } => {
+                        assert_eq!(
+                            *scope,
+                            ir::RrScope::Key,
+                            "RR must use RrScope::Key so ZoneRules::apply preserves position"
+                        );
+                        (rr_step % (*length).max(1)) == *position
+                    }
+                    _ => true,
+                })
+            })
+            .filter(|g| {
+                g.zones
+                    .iter()
+                    .any(|z| z.keys.contains(&key) && z.velocities.contains(&100))
+            })
+            .map(|g| g.name.as_str())
+            .collect()
+    };
+
+    // 1. Every playable note 40..=84 fires EXACTLY ONE Sus string under default Sustain keyswitch,
+    //    and ZERO FR1..FR6, Hit*, Pre, Str*, Scr*, PH*, or Pop* groups!
+    for key in 40u8..=84 {
+        let hits = matching_groups(key, default_ks, 0);
+        assert_eq!(
+            hits.len(),
+            1,
+            "note {key} under default Sustain must trigger exactly 1 voice, got {hits:?}"
+        );
+        let expected_string = if key >= 64 {
+            "Sus1"
+        } else if key >= 59 {
+            "Sus2"
+        } else if key >= 55 {
+            "Sus3"
+        } else if key >= 50 {
+            "Sus4"
+        } else if key >= 45 {
+            "Sus5"
+        } else {
+            "Sus6"
+        };
+        let first_hit = hits.first().copied().ok_or("missing expected hit")?;
+        assert!(
+            first_hit.contains(expected_string),
+            "note {key} expected {expected_string}, got {first_hit:?}"
+        );
+    }
+
+    // 2. Round-robin on Sus2 (note 60) alternates cleanly between Sus2#1 and Sus2#2.
+    assert_eq!(matching_groups(60, default_ks, 0), vec!["AGTest:Sus2#1"]);
+    assert_eq!(matching_groups(60, default_ks, 1), vec!["AGTest:Sus2#2"]);
+
+    // 3. PinchHarmonic and Pop only fire when their dedicated keyswitches are selected,
+    //    and each still selects only a single string (string 2 for MIDI 60).
+    let ph_ks = default_ks + KeyswitchSlot::PinchHarmonic.offset();
+    let pop_ks = default_ks + KeyswitchSlot::Pop.offset();
+    assert_eq!(matching_groups(60, ph_ks, 0), vec!["AGTest:PH2"]);
+    assert_eq!(matching_groups(60, pop_ks, 0), vec!["AGTest:Pop2"]);
+
+    // 4. FR1..FR6 and all other FX groups sit strictly above the playable range (>= 89)
+    //    and FR1..FR6 occupy 6 distinct non-stacking keys.
+    let mut fr_keys = std::collections::BTreeSet::new();
+    for g in &inst.groups {
+        if g.name.contains(":FR") {
+            for z in &g.zones {
+                assert!(
+                    *z.keys.start() >= 89,
+                    "{} must be mapped >= 89, got {:?}",
+                    g.name,
+                    z.keys
+                );
+                assert_eq!(z.keys.start(), z.keys.end());
+                fr_keys.insert(*z.keys.start());
+            }
+        }
+    }
+    assert_eq!(
+        fr_keys.len(),
+        6,
+        "FR1..FR6 must map to 6 distinct high-octave FX keys, got {fr_keys:?}"
+    );
+
+    // 5. No FX/noise keyswitch expands the low keyswitch span into the playable fretboard.
+    for g in &inst.groups {
+        for (_, rule) in &g.start {
+            if let ir::StartRule::Keyswitch { range } = rule {
+                assert!(
+                    *range.end() < 40,
+                    "keyswitch {:?} in {} collides with playable guitar range",
+                    range,
+                    g.name
+                );
+            }
+        }
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn exclusive_playing_mode_libraries_mute_siblings_and_balance_multi_pickups() -> TestResult {
+    let dir_modes = make_temp_dir("playing_modes")?;
+    let ascf_path = dir_modes.join("AG_Sus1.ascf");
+    let block = encode_aswv_block(1, &[vec![100_000], vec![200_000]]);
+    fs::write(&ascf_path, &block)?;
+
+    let make_xml = |db_name: &str| {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<DBConfigs DBName="{db_name}">
+  <SampleConfigs>
+    <sample SampleID="1" GroupName="Sus1" CompactFileName="AG_Sus1.ascf" Offset="0" RootNote="64" NoteRangeLeft="64" NoteRangeRight="64" VelBottom="1" VelTop="127" VelLayer="0" StartSamplePos="0" EndSamplePos="0" UseLoop="0" LoopStartPos="0" LoopEndPos="0" CueStartPos="0" Tune="0" Gain="1" UseCue="0" CueOffset="0" CueNumFrames="0" CycleGroupID="0" Cycle="1" IsDounblingEnabled="0" IsTuningEnabled="0"/>
+  </SampleConfigs>
+  <GroupConfigs><group GroupID="75" Name="Sus1" Attack="0" Decay="0" Sustain="0" Release="0.05"/></GroupConfigs>
+  <CycleConfigs/>
+  <CompactConfigs CompactFileName1="AG_Sus1.ascf"/>
+</DBConfigs>"#
+        )
+    };
+
+    for db in ["AGMFg", "AGMPk", "AGMSt"] {
+        fs::write(
+            dir_modes.join(format!("{db}_DBConfig.cf")),
+            juce_b64::encode(make_xml(db).as_bytes()),
+        )?;
+    }
+
+    let inst_modes = kontra_format_ample::load(&dir_modes)?;
+    assert_eq!(inst_modes.buses.len(), 3);
+    let active_buses: Vec<&str> = inst_modes
+        .buses
+        .iter()
+        .filter(|b| !b.muted)
+        .map(|b| b.name.as_str())
+        .collect();
+    assert_eq!(
+        active_buses.len(),
+        1,
+        "only one playing-mode library (Pick/Finger/Strum) should be unmuted, got {active_buses:?}"
+    );
+    let first_bus = active_buses
+        .first()
+        .copied()
+        .ok_or("missing active playing-mode bus")?;
+    assert!(first_bus.contains("AGMPk"));
+    let active_groups: Vec<&str> = inst_modes
+        .groups
+        .iter()
+        .filter(|g| !g.muted)
+        .map(|g| g.name.as_str())
+        .collect();
+    assert_eq!(active_groups, vec!["AGMPk:Sus1"]);
+    let _ = fs::remove_dir_all(&dir_modes);
+
+    // Multi-pickup directory (Bridge + Neck) keeps both pickups active with equal-level trim.
+    let dir_pickups = make_temp_dir("multi_pickups")?;
+    fs::write(dir_pickups.join("AG_Sus1.ascf"), &block)?;
+    for db in ["AGVCBg", "AGVCNk"] {
+        fs::write(
+            dir_pickups.join(format!("{db}_DBConfig.cf")),
+            juce_b64::encode(make_xml(db).as_bytes()),
+        )?;
+    }
+    let inst_pickups = kontra_format_ample::load(&dir_pickups)?;
+    assert_eq!(inst_pickups.buses.len(), 2);
+    for b in &inst_pickups.buses {
+        assert!(!b.muted);
+        assert!(
+            (b.volume_db - (-6.0206)).abs() < 0.05,
+            "dual pickup bus {} expected ~-6.02 dB blend trim, got {}",
+            b.name,
+            b.volume_db
+        );
+    }
+    let _ = fs::remove_dir_all(&dir_pickups);
+    Ok(())
+}

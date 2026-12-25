@@ -21,7 +21,8 @@ use roxmltree::Node;
 
 use super::{Attr, SPEED_OF_SOUND, UviModule, eff, ids, num};
 
-/// SparkVerb: the 21 parameters above, in knob order.
+/// SparkVerb: the 22 parameters above, in knob order (`Mode` selects delay-line
+/// interpolation: 0 nearest, 1 linear, 2 cubic).
 pub static SPARK_VERB: UviModule = UviModule {
     id: ids::SPARK_VERB,
     tag: "SparkVerb",
@@ -47,11 +48,12 @@ pub static SPARK_VERB: UviModule = UviModule {
         Attr::flag("LowCut"),
         Attr::flag("HiCut"),
         Attr::flag("Freeze"),
+        Attr::num("Mode", 1.0),
     ],
     report: spark_verb_report,
     build_effect: |p, current| {
         #[rustfmt::skip]
-        let [room, decay, predelay, rolloff, width, mix, mix_mode, diffusion, mod_rate, mod_depth, quality, shape, diff_on, diff_start, decay_low, decay_high, freq_low, freq_high, low_cut, hi_cut, freeze] = *p else { return None };
+        let [room, decay, predelay, rolloff, width, mix, mix_mode, diffusion, mod_rate, mod_depth, quality, shape, diff_on, diff_start, decay_low, decay_high, freq_low, freq_high, low_cut, hi_cut, freeze, _mode] = *p else { return None };
         let room = f64::from(room).max(1.0);
         let seconds = f64::from(decay).max(0.01) * room / 10.0;
         let crossing = room / SPEED_OF_SOUND;

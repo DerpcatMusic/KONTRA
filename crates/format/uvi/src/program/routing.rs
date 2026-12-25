@@ -46,6 +46,26 @@ const BUS_DIRECT_TAGS: [&str; 5] = [
     "FeedbackMachine",
 ];
 
+/// Whether `kg` has an oscillator whose zones consume its placement
+/// [`GainMatrix`](super::placement) via [`Translator::player`].
+fn uses_placement(kg: Node) -> bool {
+    children(kg, "Oscillators", "").any(|o| match o.tag_name().name() {
+        "SamplePlayer"
+        | "SampleMappingOscillator"
+        | "TimeAndPitchOscillator"
+        | "PhaseVocoderOscillator"
+        | "LoopLabOscillator"
+        | "GranularOscillator"
+        | "MultiGrainOscillator"
+        | "NewGranularOscillator"
+        | "OmegaOscillator"
+        | "SuperVPScrub"
+        | "TextureOscillator" => true,
+        "WaveTableOscillator" => o.attribute("SamplePath").is_some_and(|p| !p.is_empty()),
+        _ => false,
+    })
+}
+
 /// Whether `node` is an effect this module carries.
 pub(super) fn carried(node: Node) -> bool {
     let Some(owner) = node
@@ -255,8 +275,20 @@ impl<L: Library> Translator<'_, '_, L> {
     /// A keygroup's inserts its voices run, by slot; the rest are empty.
     pub(super) fn voice_slots(&mut self, kg: Node) -> Result<Vec<Option<ir::Effect>>, String> {
         let group = u32::try_from(self.out.groups.len()).ok();
+        let placed_matrix = uses_placement(kg)
+            .then(|| super::placement(kg))
+            .flatten()
+            .map(|n| n.id());
         let mut slots = Vec::new();
         for (n, node) in children(kg, "Inserts", "").enumerate() {
+            // A keygroup's placement GainMatrix already translates all 1..=12
+            // sample/bundle channels and their live macro crossfades into
+            // `zone.mix`; emitting it again as a 2×2 voice insert would both
+            // double-apply the top-left 2×2 matrix and falsely flag channels >2.
+            if placed_matrix == Some(node.id()) {
+                slots.push(None);
+                continue;
+            }
             let per_voice = PER_VOICE.iter().any(|t| node.has_tag_name(*t));
             let place = group
                 .zip(u8::try_from(n).ok())

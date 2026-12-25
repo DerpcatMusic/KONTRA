@@ -8,19 +8,40 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+default = ["compat"]
+compat = [
+    "dep:kontra-format-kontakt",
+    "dep:kontra-format-toontrack",
+    "dep:kontra-format-uvi",
+    "dep:kontra-ksp",
+]
+
 [dependencies]
 kontra-engine = { path = "../../engine/engine" }
-kontra-format-kontakt = { path = "../../format/kontakt" }
-kontra-format-toontrack = { path = "../../format/toontrack" }
-kontra-format-uvi = { path = "../../format/uvi" }
-kontra-ksp = { path = "../../script/ksp" }
+kontra-format-decentsampler = { path = "../../format/decentsampler" }
+kontra-format-kontakt = { path = "../../format/kontakt", optional = true }
+kontra-format-sfz = { path = "../../format/sfz" }
+kontra-format-toontrack = { path = "../../format/toontrack", optional = true }
+kontra-format-uvi = { path = "../../format/uvi", optional = true }
+kontra-ksp = { path = "../../script/ksp", optional = true }
 kontra-lua = { path = "../../script/lua" }
 kontra-protocol = { path = "../../model/protocol" }
 kontra-stream = { path = "../../engine/stream" }
 kontra-ui-model = { path = "../../model/ui-model" }
+moose-dsp = { workspace = true }
 png = "0.18"
 serde_json = "1"
 
 [dev-dependencies]
-kontra-ui-pictures = { path = "../ui-pictures" }
-kontra-ui-view = { path = "../ui-view" }
+kontra-ui-pictures = { path = "../ui-pictures", default-features = false }
+kontra-ui-view = { path = "../ui-view", default-features = false }
+skrifa = "0.46.2"
+
+[[test]]
+name = "conflux_nui_proofs"
+required-features = ["compat"]
+
+[[test]]
+name = "pb_ui_fidelity_proofs"
+required-features = ["compat"]

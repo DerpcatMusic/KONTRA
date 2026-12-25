@@ -34,6 +34,26 @@ use kontra_host::view::Interfaces;
 use moose::core::{BusActivation, BusRouting, LosslessEventRef};
 use moose::prelude::*;
 
+/// Plugin vendor identity (matches `moose.toml` `[vendor]`).
+pub const VENDOR: &str = "Matari Audio";
+
+/// Plugin display name (matches `moose.toml` `[[plugin]].name`).
+pub const NAME: &str = "KONTRA";
+
+/// Homepage URL for this build edition (`matari` / zero-DRM open-source vs default `compat`).
+#[cfg(any(feature = "matari", not(feature = "compat")))]
+pub const URL: &str = "https://github.com/Matari-Audio/KONTRA";
+/// Homepage URL for this build edition (`matari` / zero-DRM open-source vs default `compat`).
+#[cfg(all(feature = "compat", not(feature = "matari")))]
+pub const URL: &str = "https://github.com/DerpcatMusic/KONTRA";
+
+/// Human-readable edition label (`Matari Audio Open Source` when built without `compat`).
+#[cfg(not(feature = "compat"))]
+pub const EDITION: &str = "Matari Audio Open Source";
+/// Human-readable edition label (`Compat` when proprietary format adapters are enabled).
+#[cfg(feature = "compat")]
+pub const EDITION: &str = "Compat";
+
 /// The build as About shows it (stamped by build.rs), with the changelog.
 pub const BUILD: kontra_ui::app::Build = kontra_ui::app::Build {
     version: env!("CARGO_PKG_VERSION"),
@@ -539,11 +559,8 @@ fn overlay_edit_state_mut<'a>(
 
 fn sync_overlay_editor_ops(saved: &mut Saved, part: usize, state: &OverlayEditState) {
     if let Some(p) = ensure_saved_part(saved, part) {
-        p.editor_ops = if state.ab_original {
-            Vec::new()
-        } else {
-            state.undo.iter().map(|(_, op)| op.clone()).collect()
-        };
+        // Never wipe committed `editor_ops` when A/B is toggled to Original.
+        p.editor_ops = state.undo.iter().map(|(_, op)| op.clone()).collect();
     }
 }
 
@@ -990,15 +1007,7 @@ pub(crate) fn save_manual_bpm(bpm: f32) {
     let Some(path) = manual_bpm_file() else {
         return;
     };
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
-    if std::fs::write(&temp, format!("{bpm:.0}\n")).is_ok()
-        && std::fs::rename(&temp, &path).is_err()
-    {
-        let _ = std::fs::remove_file(&temp);
-    }
+    let _ = moose::core::file::write(&path, format!("{bpm:.0}\n"));
 }
 
 /// Fingerprint of rack part script/view revisions for gating `macros::declare`.
@@ -1394,8 +1403,7 @@ impl KontraParams {
                         }
                     }
                     Request::Edit { part, tx_id, op } => {
-                        let inverse = op.clone();
-                        let _ = rack.apply_edit(part, tx_id, op, inverse);
+                        let _ = rack.apply_editor_op(part, tx_id, op);
                     }
                     Request::UndoEdit(part) => {
                         let _ = rack.undo_edit(part);
@@ -1448,6 +1456,83 @@ impl KontraParams {
             drop(journal);
             drop(requests);
         }
+    }
+
+    /// Binds an Editor Mode or performance Macro semantic parameter ID
+    /// (e.g. `"editor:group.0.volume_db"`, `"editor:fx.inserts.0.param.0"`,
+    /// `"macro:0"`) to a DAW host automation slot in [`Self::slots`] (`0..512`).
+    /// Returns the claimed Moose host parameter ID, or `None` when all 512 slots
+    /// are occupied or the ID does not start with `"editor:"` / `"macro:"`.
+    pub fn bind_editor_automation(
+        &self,
+        part: usize,
+        semantic_id: &str,
+        label: &str,
+        min: f64,
+        max: f64,
+        initial: f64,
+    ) -> Option<u32> {
+        if !(semantic_id.starts_with("editor:") || semantic_id.starts_with("macro:"))
+            || !min.is_finite()
+            || !max.is_finite()
+            || (max - min).abs() < f64::EPSILON
+        {
+            return None;
+        }
+        let mut table = self.macros.write().unwrap_or_else(PoisonError::into_inner);
+        let mut list = macros::read(&table);
+        let slot_idx = list
+            .iter()
+            .position(|m| {
+                m.as_ref()
+                    .is_some_and(|x| x.part == part && x.widget == semantic_id)
+            })
+            .or_else(|| list.iter().position(Option::is_none))?;
+        let display = if label.is_empty() {
+            format!("Part {}: {semantic_id}", part + 1)
+        } else {
+            label.to_owned()
+        };
+        let norm = ((initial - min) / (max - min)).clamp(0.0, 1.0);
+        if let Some(cell) = list.get_mut(slot_idx) {
+            *cell = Some(macros::Macro {
+                part,
+                widget: semantic_id.to_owned(),
+                cell: None,
+                min,
+                max,
+                steps: Vec::new(),
+                path: String::new(),
+                label: display,
+            });
+        }
+        *table = macros::write(&list);
+        drop(table);
+        if let Some(param) = self.slots.get(slot_idx) {
+            param.set_value(norm);
+        }
+        if let Some(last) = self.shared.macro_values.get(slot_idx) {
+            last.store(norm.to_bits(), Ordering::Relaxed);
+        }
+        macros::renamed(self);
+        Some(macros::id(slot_idx))
+    }
+
+    /// Releases a DAW host automation slot previously bound via
+    /// [`Self::bind_editor_automation`].
+    pub fn unbind_editor_automation(&self, host_param_id: u32) -> bool {
+        let Some(slot_idx) = macros::index(host_param_id) else {
+            return false;
+        };
+        let mut table = self.macros.write().unwrap_or_else(PoisonError::into_inner);
+        let mut list = macros::read(&table);
+        let removed = list.get_mut(slot_idx).and_then(Option::take).is_some();
+        if removed {
+            *table = macros::write(&list);
+            drop(table);
+            macros::renamed(self);
+        }
+        removed
     }
 
     /// A learnt macro's host name, "Part: Control".
@@ -1542,8 +1627,6 @@ fn browse(shared: &Shared) -> kontra_host::browser::Browser {
     if let Some(user) = config.and_then(|_| kontra_host::presets::folder()) {
         browser.set_user(user);
     }
-    // The saved colours, for every editor in this process.
-    kontra_ui::theme::set_look(kontra_ui::theme::Look::from_tokens(&browser.theme()));
     browser
 }
 
@@ -1934,8 +2017,7 @@ impl BackgroundTask for Tick {
                 Request::Browse(action) => editor::browse(rack, browser, action, &mut report),
                 Request::AddRoot(path) => browser.add_root(path),
                 Request::Edit { part, tx_id, op } => {
-                    let inverse = op.clone();
-                    let _ = rack.apply_edit(part, tx_id, op, inverse);
+                    let _ = rack.apply_editor_op(part, tx_id, op);
                 }
                 Request::UndoEdit(part) => {
                     let _ = rack.undo_edit(part);
@@ -1946,22 +2028,13 @@ impl BackgroundTask for Tick {
                 Request::ToggleAb(part) => {
                     let _ = rack.toggle_ab(part);
                 }
-                Request::SaveDelta(part) => match rack.save_delta_toml(part) {
-                    Some(Ok(toml)) => {
-                        let name = rack
-                            .parts()
-                            .get(part)
-                            .and_then(Option::as_ref)
-                            .map_or("part", |p| p.name.as_str());
-                        report.push(format!(
-                            "Saved delta overlay for {name} ({} bytes)",
-                            toml.len()
-                        ));
+                Request::SaveDelta(part) => match rack.save_delta(part, None) {
+                    Ok(path) => {
+                        report.push(format!("Saved delta overlay to {}", path.display()));
                     }
-                    Some(Err(err)) => {
+                    Err(err) => {
                         report.push(format!("Could not save delta overlay: {err}"));
                     }
-                    None => {}
                 },
             }
             applied_revs.extend(revs);
@@ -2086,6 +2159,10 @@ impl BackgroundTask for Tick {
         }
         macros::send_targets(p, rack);
         for (part, name, cell, value) in macros::moved(p) {
+            if name.starts_with("editor:") || name.starts_with("macro:") {
+                let _ = rack.apply_semantic_param(part, &name, value as f32);
+                continue;
+            }
             let tree = rack.parts().get(part).and_then(Option::as_ref);
             let tree = tree.and_then(|p| p.view.as_ref()).map(|v| v.tree());
             let widget = tree.and_then(|t| t.widgets.iter().position(|w| w.name == name));
@@ -2730,8 +2807,7 @@ fn build_rack(
                     applied_revs.push(q.rev);
                 }
                 Request::Edit { part, tx_id, op } => {
-                    let inverse = op.clone();
-                    let _ = r.apply_edit(part, tx_id, op, inverse);
+                    let _ = r.apply_editor_op(part, tx_id, op);
                     applied_revs.push(q.rev);
                 }
                 Request::UndoEdit(part) => {
@@ -2806,6 +2882,13 @@ fn build_rack(
     }
     Some(audio)
 }
+
+// Shipped plugin and standalone builds route Luau's allocations through per-state
+// TLSF arenas (`kontra_lua::alloc::Routed`). Under `rt-paranoid`, moose installs
+// its counting allocator instead (only one `#[global_allocator]` may link).
+#[cfg(not(feature = "rt-paranoid"))]
+#[global_allocator]
+static ROUTED: kontra_lua::alloc::Routed = kontra_lua::alloc::Routed;
 
 moose::enable_rt_paranoid!();
 
@@ -3179,6 +3262,36 @@ mod headless_restore_tests {
         );
         <Kontra as Plugin>::deactivate(dsp);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bind_editor_automation_claims_presents_and_releases_host_slot() {
+        let params = KontraParams::default();
+        assert_eq!(
+            params.bind_editor_automation(0, "invalid:foo", "Bad", 0.0, 1.0, 0.5),
+            None
+        );
+        let host_id = params
+            .bind_editor_automation(0, "editor:group.0.volume_db", "Lead Vol", -48.0, 12.0, -6.0)
+            .expect("bind editor semantic param");
+        let pres = params
+            .macro_presentation(host_id)
+            .expect("host presentation");
+        assert_eq!(pres.name, "Lead Vol");
+        // Re-binding same semantic ID reuses the same slot.
+        let host_id2 = params
+            .bind_editor_automation(0, "editor:group.0.volume_db", "Lead Gain", -48.0, 12.0, 0.0)
+            .expect("rebind editor semantic param");
+        assert_eq!(host_id, host_id2);
+        assert_eq!(
+            params
+                .macro_presentation(host_id)
+                .expect("updated label")
+                .name,
+            "Lead Gain"
+        );
+        assert!(params.unbind_editor_automation(host_id));
+        assert!(params.macro_presentation(host_id).is_none());
     }
 }
 
