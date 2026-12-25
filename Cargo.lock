@@ -2207,7 +2207,7 @@ dependencies = [
 [[package]]
 name = "moose"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#b59f69325164505d909d3b2cae7f75e3b040db19"
+source = "git+https://github.com/Matari-Audio/moose#308388ed00b31b857002f9566cd6e1e7c69e6b4b"
 dependencies = [
  "moose-aax",
  "moose-au",
@@ -2224,7 +2224,7 @@ dependencies = [
 [[package]]
 name = "moose-aax"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#b59f69325164505d909d3b2cae7f75e3b040db19"
+source = "git+https://github.com/Matari-Audio/moose#308388ed00b31b857002f9566cd6e1e7c69e6b4b"
 dependencies = [
  "moose-core",
  "moose-params",
@@ -2233,7 +2233,7 @@ dependencies = [
 [[package]]
 name = "moose-au"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#b59f69325164505d909d3b2cae7f75e3b040db19"
+source = "git+https://github.com/Matari-Audio/moose#308388ed00b31b857002f9566cd6e1e7c69e6b4b"
 dependencies = [
  "cc",
  "crossbeam-queue",
@@ -2245,7 +2245,7 @@ dependencies = [
 [[package]]
 name = "moose-build"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#b59f69325164505d909d3b2cae7f75e3b040db19"
+source = "git+https://github.com/Matari-Audio/moose#308388ed00b31b857002f9566cd6e1e7c69e6b4b"
 dependencies = [
  "base64",
  "moose-utils",
@@ -2256,7 +2256,7 @@ dependencies = [
 [[package]]
 name = "moose-clap"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#b59f69325164505d909d3b2cae7f75e3b040db19"
+source = "git+https://github.com/Matari-Audio/moose#308388ed00b31b857002f9566cd6e1e7c69e6b4b"
 dependencies = [
  "clap-sys",
  "crossbeam-queue",
@@ -2269,7 +2269,7 @@ dependencies = [
 [[package]]
 name = "moose-core"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#b59f69325164505d909d3b2cae7f75e3b040db19"
+source = "git+https://github.com/Matari-Audio/moose#308388ed00b31b857002f9566cd6e1e7c69e6b4b"
 dependencies = [
  "backtrace",
  "bitflags 2.13.2",
@@ -2286,7 +2286,7 @@ dependencies = [
 [[package]]
 name = "moose-derive"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#b59f69325164505d909d3b2cae7f75e3b040db19"
+source = "git+https://github.com/Matari-Audio/moose#308388ed00b31b857002f9566cd6e1e7c69e6b4b"
 dependencies = [
  "moose-build",
  "moose-params",
@@ -2299,7 +2299,7 @@ dependencies = [
 [[package]]
 name = "moose-driver"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#b59f69325164505d909d3b2cae7f75e3b040db19"
+source = "git+https://github.com/Matari-Audio/moose#308388ed00b31b857002f9566cd6e1e7c69e6b4b"
 dependencies = [
  "moose-core",
  "moose-params",
@@ -2308,7 +2308,7 @@ dependencies = [
 [[package]]
 name = "moose-dsp"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#b59f69325164505d909d3b2cae7f75e3b040db19"
+source = "git+https://github.com/Matari-Audio/moose#308388ed00b31b857002f9566cd6e1e7c69e6b4b"
 dependencies = [
  "bytemuck",
  "moose-simd",
@@ -2320,12 +2320,12 @@ dependencies = [
 [[package]]
 name = "moose-grain"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#b59f69325164505d909d3b2cae7f75e3b040db19"
+source = "git+https://github.com/Matari-Audio/moose#308388ed00b31b857002f9566cd6e1e7c69e6b4b"
 
 [[package]]
 name = "moose-install"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#b59f69325164505d909d3b2cae7f75e3b040db19"
+source = "git+https://github.com/Matari-Audio/moose#308388ed00b31b857002f9566cd6e1e7c69e6b4b"
 dependencies = [
  "ed25519-dalek",
  "moose-core",
@@ -2337,7 +2337,7 @@ dependencies = [
 [[package]]
 name = "moose-loader"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#b59f69325164505d909d3b2cae7f75e3b040db19"
+source = "git+https://github.com/Matari-Audio/moose#308388ed00b31b857002f9566cd6e1e7c69e6b4b"
 dependencies = [
  "moose-core",
  "moose-params",
@@ -2360,7 +2360,7 @@ dependencies = [
 [[package]]
 name = "moose-params"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#b59f69325164505d909d3b2cae7f75e3b040db19"
+source = "git+https://github.com/Matari-Audio/moose#308388ed00b31b857002f9566cd6e1e7c69e6b4b"
 dependencies = [
  "bitflags 2.13.2",
 ]
@@ -2368,7 +2368,7 @@ dependencies = [
 [[package]]
 name = "moose-plugin"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#b59f69325164505d909d3b2cae7f75e3b040db19"
+source = "git+https://github.com/Matari-Audio/moose#308388ed00b31b857002f9566cd6e1e7c69e6b4b"
 dependencies = [
  "moose-core",
  "moose-params",
@@ -2377,17 +2377,17 @@ dependencies = [
 [[package]]
 name = "moose-shim-types"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#b59f69325164505d909d3b2cae7f75e3b040db19"
+source = "git+https://github.com/Matari-Audio/moose#308388ed00b31b857002f9566cd6e1e7c69e6b4b"
 
 [[package]]
 name = "moose-simd"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#b59f69325164505d909d3b2cae7f75e3b040db19"
+source = "git+https://github.com/Matari-Audio/moose#308388ed00b31b857002f9566cd6e1e7c69e6b4b"
 
 [[package]]
 name = "moose-standalone"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#b59f69325164505d909d3b2cae7f75e3b040db19"
+source = "git+https://github.com/Matari-Audio/moose#308388ed00b31b857002f9566cd6e1e7c69e6b4b"
 dependencies = [
  "cpal",
  "crossbeam-queue",
@@ -2405,7 +2405,7 @@ dependencies = [
 [[package]]
 name = "moose-test"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#b59f69325164505d909d3b2cae7f75e3b040db19"
+source = "git+https://github.com/Matari-Audio/moose#308388ed00b31b857002f9566cd6e1e7c69e6b4b"
 dependencies = [
  "moose-build",
  "moose-core",
@@ -2418,12 +2418,12 @@ dependencies = [
 [[package]]
 name = "moose-utils"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#b59f69325164505d909d3b2cae7f75e3b040db19"
+source = "git+https://github.com/Matari-Audio/moose#308388ed00b31b857002f9566cd6e1e7c69e6b4b"
 
 [[package]]
 name = "moose-vst3"
 version = "7.1.0"
-source = "git+https://github.com/Matari-Audio/moose#b59f69325164505d909d3b2cae7f75e3b040db19"
+source = "git+https://github.com/Matari-Audio/moose#308388ed00b31b857002f9566cd6e1e7c69e6b4b"
 dependencies = [
  "libc",
  "moose-core",
