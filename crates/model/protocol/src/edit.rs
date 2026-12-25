@@ -91,6 +91,44 @@ impl Default for EditorSelection {
     }
 }
 
+/// Playback loop mode for a sample zone (`EditOp::SetZoneLoop`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LoopMode {
+    /// No loop; plays through sample end and stops.
+    #[default]
+    Off,
+    /// Loops forward from `start..end`.
+    Forward,
+    /// Loops alternating forward and backward (`ping-pong`) between `start..end`.
+    PingPong,
+    /// One-shot playback (ignores note-off, plays sample to end without looping).
+    OneShot,
+}
+
+impl LoopMode {
+    /// Converts a segmented UI control index (`0..=3`) to a [`LoopMode`].
+    #[must_use]
+    pub const fn from_index(index: usize) -> Self {
+        match index {
+            1 => Self::Forward,
+            2 => Self::PingPong,
+            3 => Self::OneShot,
+            _ => Self::Off,
+        }
+    }
+
+    /// Converts this [`LoopMode`] to a segmented UI control index (`0..=3`).
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Off => 0,
+            Self::Forward => 1,
+            Self::PingPong => 2,
+            Self::OneShot => 3,
+        }
+    }
+}
+
 /// One atomic, invertible mutation across any loaded instrument.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum EditOp {
@@ -251,6 +289,8 @@ pub enum EditOp {
         end: u32,
         crossfade: u32,
         zero_crossing_snap: bool,
+        #[serde(default)]
+        mode: LoopMode,
     },
     SetZoneSampleStart {
         group: usize,
@@ -330,11 +370,20 @@ pub enum EditOp {
         min: f32,
         max: f32,
     },
+    SetMacroValue {
+        macro_index: usize,
+        /// Normalized `0.0..=1.0` macro knob position.
+        value: f32,
+    },
 
     // --- Scripting ---
     SetScriptSource {
         slot: u8,
         source: String,
+    },
+    SetScriptLanguage {
+        slot: u8,
+        language: String,
     },
     SetScriptBypass {
         slot: u8,
@@ -398,7 +447,9 @@ impl EditOp {
             Self::SetMpeCurve { .. } => "MPE Curve",
             Self::AddMacro { .. } => "Add Macro",
             Self::BindMacro { .. } => "Bind Macro",
+            Self::SetMacroValue { .. } => "Macro Value",
             Self::SetScriptSource { .. } => "Edit Script",
+            Self::SetScriptLanguage { .. } => "Script Language",
             Self::SetScriptBypass { .. } => "Bypass Script",
             Self::RecompileScript { .. } => "Compile Script",
             Self::PinOverride { .. } => "Pin Override",
@@ -427,6 +478,7 @@ impl EditOp {
                 | Self::SetModRouteDepth { .. }
                 | Self::SetModRouteBypass { .. }
                 | Self::SetMpeCurve { .. }
+                | Self::SetMacroValue { .. }
                 | Self::SetScriptBypass { .. }
         )
     }
@@ -554,6 +606,7 @@ pub struct EditorZone {
     pub loop_start: u32,
     pub loop_end: u32,
     pub loop_crossfade: u32,
+    pub loop_mode: LoopMode,
     pub purged: bool,
     /// `(key_in, key_out, vel_in, vel_out)` crossfade spans in semitones / velocity units.
     pub crossfade: (u8, u8, u8, u8),
@@ -647,6 +700,9 @@ pub struct EditorSnapshot {
     pub redo_label: String,
     pub ab_original: bool,
     pub delta_count: usize,
+    /// `true` once the current edit state has been persisted via `SaveDelta`
+    /// (cleared automatically on any subsequent edit, undo, or redo).
+    pub delta_saved: bool,
     pub override_count: usize,
     pub ram_bytes: u64,
     pub disk_bytes: u64,
@@ -679,6 +735,7 @@ impl Default for EditorSnapshot {
             redo_label: String::new(),
             ab_original: false,
             delta_count: 0,
+            delta_saved: false,
             override_count: 0,
             ram_bytes: 0,
             disk_bytes: 0,

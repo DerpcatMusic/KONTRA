@@ -62,10 +62,22 @@ pub enum BeforeSnapshot {
         prev_mods: Vec<(usize, Vec<ir::Mod>)>,
     },
     /// Exact loop array (preserving `count`, `alternating`, `until_release`,
-    /// `tune_ratio`, and secondary loops) before `SetZoneLoop`.
+    /// `tune_ratio`, and secondary loops) and `one_shot` flag before `SetZoneLoop`.
     ZoneLoop {
         zone: usize,
         previous: Option<Arc<[kontra_engine::Loop]>>,
+        prev_one_shot: bool,
+    },
+    /// Exact LFO struct (preserving tempo-synced [`ir::Rate`] variants) before `SetGroupLfo`.
+    GroupLfo {
+        group: usize,
+        lfo_index: usize,
+        lfo: ir::Lfo,
+    },
+    /// Exact MPE curve points plus group shapers and mod routes before `SetMpeCurve`.
+    MpeCurve {
+        prev_curve: [f32; 5],
+        prev_groups: Vec<(Vec<ir::Transfer>, Vec<ir::Mod>)>,
     },
     /// Index of a newly appended modulation route before `AddModRoute`.
     AddedModRoute { group: usize, route_index: usize },
@@ -108,11 +120,13 @@ pub enum BeforeSnapshot {
     },
     /// Index of a newly appended bus before `AddBus`.
     AddedBus { bus_index: usize },
-    /// Removed bus and every group's previous bus index before `RemoveBus`.
+    /// Removed bus, every group's previous bus index, and every bus's previous
+    /// outgoing sends before `RemoveBus`.
     RemovedBus {
         bus_index: usize,
         bus: Box<kontra_engine::Bus>,
         group_buses: Vec<usize>,
+        bus_sends: Vec<Vec<ir::BusSend>>,
     },
     /// Index of a newly appended LFO before `AddLfo`.
     AddedLfo { group: usize, lfo_index: usize },
@@ -153,10 +167,30 @@ impl fmt::Debug for BeforeSnapshot {
                 .field("from", from)
                 .field("to", to)
                 .finish(),
-            Self::ZoneLoop { zone, previous } => f
+            Self::ZoneLoop {
+                zone,
+                previous,
+                prev_one_shot,
+            } => f
                 .debug_struct("ZoneLoop")
                 .field("zone", zone)
                 .field("loops", &previous.as_ref().map(|l| l.len()))
+                .field("prev_one_shot", prev_one_shot)
+                .finish(),
+            Self::GroupLfo {
+                group, lfo_index, ..
+            } => f
+                .debug_struct("GroupLfo")
+                .field("group", group)
+                .field("lfo_index", lfo_index)
+                .finish(),
+            Self::MpeCurve {
+                prev_curve,
+                prev_groups,
+            } => f
+                .debug_struct("MpeCurve")
+                .field("prev_curve", prev_curve)
+                .field("groups", &prev_groups.len())
                 .finish(),
             Self::AddedModRoute { group, route_index } => f
                 .debug_struct("AddedModRoute")
@@ -256,7 +290,21 @@ impl BeforeSnapshot {
                     .as_ref()
                     .map_or(0, |l| l.len() * size_of::<kontra_engine::Loop>())
             }
-            Self::RemovedModRoute { .. } | Self::RemovedLfo { .. } => base + 128,
+            Self::GroupLfo { .. } | Self::RemovedModRoute { .. } | Self::RemovedLfo { .. } => {
+                base + 128
+            }
+            Self::MpeCurve { prev_groups, .. } => {
+                base + prev_groups
+                    .iter()
+                    .map(|(shapers, mods)| {
+                        shapers
+                            .iter()
+                            .map(|s| size_of::<ir::Transfer>() + s.table.len() * size_of::<f32>())
+                            .sum::<usize>()
+                            + mods.len() * size_of::<ir::Mod>()
+                    })
+                    .sum::<usize>()
+            }
             Self::ScriptCompile {
                 prev_diagnostics, ..
             } => base + 2048 + prev_diagnostics.len() * 64,
@@ -276,8 +324,17 @@ impl BeforeSnapshot {
                     + sample_name.len()
                     + slices.len() * size_of::<u32>()
             }
-            Self::RemovedBus { group_buses, .. } => {
-                base + size_of::<kontra_engine::Bus>() + group_buses.len() * size_of::<usize>()
+            Self::RemovedBus {
+                group_buses,
+                bus_sends,
+                ..
+            } => {
+                base + size_of::<kontra_engine::Bus>()
+                    + group_buses.len() * size_of::<usize>()
+                    + bus_sends
+                        .iter()
+                        .map(|s| s.len() * size_of::<ir::BusSend>())
+                        .sum::<usize>()
             }
             Self::MacroState { previous, .. } => {
                 base + previous.name.len() + previous.bindings.len() * 64
@@ -1005,6 +1062,9 @@ pub struct PartEditorState {
     pub edit_epoch_seen: u64,
     /// Set when an edit landed and a fresh readback should be requested.
     pub edit_dirty: bool,
+    /// `true` once the current edit state has been persisted via `SaveDelta`
+    /// (cleared on any subsequent edit, undo, or redo).
+    pub delta_saved: bool,
     /// Sound-tab envelope & filter/EQ edits recorded for session persistence.
     pub sound_edits: Vec<crate::state::SavedSoundEdit>,
     /// Touched direct-bound face controls (`Binding::Param` / `Cc` / `Macro`) for session persistence.
@@ -1040,6 +1100,7 @@ impl Default for PartEditorState {
             edit_spare: None,
             edit_epoch_seen: 0,
             edit_dirty: false,
+            delta_saved: false,
             sound_edits: Vec::new(),
             direct_controls: Vec::new(),
         }
@@ -1092,6 +1153,7 @@ impl PartEditorState {
         self.zone_slices.clear();
         self.macros.clear();
         self.pinned_overrides.clear();
+        self.delta_saved = false;
     }
 
     /// Records and coalesces a direct-bound face widget edit (`Binding::Param` / `Cc` / `Macro`).
@@ -1188,9 +1250,17 @@ impl PartEditorState {
         }
         let rt = forward.is_rt_param_lane();
         self.history.push_delta(tx_id, forward, before);
+        self.delta_saved = false;
         self.revision = self.revision.wrapping_add(1);
         let rev = (!rt).then_some(self.revision);
         (rt, rev)
+    }
+
+    /// Marks the current edit state as persisted via `SaveDelta` and bumps the
+    /// snapshot revision so standalone dirty checks clear immediately.
+    pub fn mark_delta_saved(&mut self) {
+        self.delta_saved = true;
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// Applies an edit operation with a pure `EditOp` inverse.

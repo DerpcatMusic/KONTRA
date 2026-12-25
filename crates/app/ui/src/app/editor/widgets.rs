@@ -123,8 +123,10 @@ pub(super) struct WorkbenchUiState {
     pub(super) automap_paths: Vec<String>,
     pub(super) automap_draft: String,
     pub(super) add_zone_path: String,
+    pub(super) add_zone_hint: Option<String>,
     pub(super) wave_zero_cross_snap: bool,
     pub(super) wave_loop_mode: usize,
+    pub(super) wave_loop_zone: Option<(usize, usize)>,
     pub(super) wave_slice_norm: f32,
     pub(super) wave_view: PanView,
     pub(super) wave_view_zone: Option<(usize, usize)>,
@@ -163,6 +165,7 @@ pub(super) struct WorkbenchUiState {
     pub(super) script_drafts: HashMap<u8, String>,
     pub(super) script_synced_rev: HashMap<u8, u64>,
     pub(super) script_dirty: HashMap<u8, bool>,
+    pub(super) script_active_line: HashMap<u8, usize>,
 
     // Profiler
     pub(super) report_copied: bool,
@@ -188,8 +191,10 @@ impl Default for WorkbenchUiState {
             automap_paths: Vec::new(),
             automap_draft: String::new(),
             add_zone_path: String::new(),
+            add_zone_hint: None,
             wave_zero_cross_snap: true,
             wave_loop_mode: 1,
+            wave_loop_zone: None,
             wave_slice_norm: 0.5,
             wave_view: PanView::default(),
             wave_view_zone: None,
@@ -218,6 +223,7 @@ impl Default for WorkbenchUiState {
             script_drafts: HashMap::new(),
             script_synced_rev: HashMap::new(),
             script_dirty: HashMap::new(),
+            script_active_line: HashMap::new(),
             report_copied: false,
         }
     }

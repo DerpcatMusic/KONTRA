@@ -7,7 +7,7 @@ use std::sync::Arc;
 use kontra_protocol::edit::{
     EditOp, EditScope, EditorBus, EditorEffectSlot, EditorEnvelope, EditorGroup, EditorLfo,
     EditorMacro, EditorMacroBinding, EditorModRoute, EditorParam, EditorPillar, EditorRack,
-    EditorScriptSlot, EditorSnapshot, EditorZone,
+    EditorScriptSlot, EditorSnapshot, EditorZone, LoopMode,
 };
 use kontra_ui::app::{self, Action, App, Part, PartTab};
 use morf::prelude::*;
@@ -127,6 +127,7 @@ fn sample_snapshot() -> EditorSnapshot {
                 loop_start: 12_000,
                 loop_end: 36_000,
                 loop_crossfade: 512,
+                loop_mode: LoopMode::Forward,
                 purged: false,
                 crossfade: (2, 2, 10, 10),
                 slices: vec![12_000, 24_000],
@@ -150,6 +151,7 @@ fn sample_snapshot() -> EditorSnapshot {
                 loop_start: 0,
                 loop_end: 0,
                 loop_crossfade: 0,
+                loop_mode: LoopMode::Off,
                 purged: true,
                 crossfade: (0, 0, 0, 0),
                 slices: Vec::new(),
@@ -193,7 +195,7 @@ fn sample_snapshot() -> EditorSnapshot {
             value: 0.6,
             default_value: 0.5,
             bindings: vec![EditorMacroBinding {
-                target_id: "fx.0.cutoff".into(),
+                target_id: "editor:fx.group.0.0.param.0".into(),
                 min: 0.2,
                 max: 0.9,
             }],
@@ -217,6 +219,7 @@ fn sample_snapshot() -> EditorSnapshot {
         redo_label: "Add Zone".into(),
         ab_original: false,
         delta_count: 3,
+        delta_saved: false,
         override_count: 1,
         ram_bytes: 16 * 1024 * 1024,
         disk_bytes: 256 * 1024 * 1024,
@@ -388,15 +391,43 @@ fn mapping_wave_crud_automap_modal_slices_and_os_file_drop() {
     app.view.editor_selection.pillar = EditorPillar::Components;
     settle(&mut bench, &mut app);
 
-    // + Zone emits AddZone
+    // + Zone with EMPTY path must NOT invent fake sample_gN_zN.wav — focuses path entry & shows hint!
+    let acts = click_id(&mut bench, &mut app, "ed-0-zone-add");
+    assert!(
+        !acts.iter().any(|a| matches!(
+            a,
+            Action::Edit {
+                op: EditOp::AddZone { .. },
+                ..
+            }
+        )),
+        "+ Zone with empty path must not emit fake AddZone"
+    );
+    settle(&mut bench, &mut app);
+    assert!(
+        bench.ui.rect("ed-0-zone-add-hint").is_some(),
+        "empty + Zone click must surface an inline hint"
+    );
+
+    // Typing a real audio path and clicking + Zone emits AddZone with that exact path
+    let _ = click_id(&mut bench, &mut app, "ed-0-zone-add-path");
+    let _ = pump(
+        &mut bench,
+        &mut app,
+        Input {
+            text: "/samples/Violin_D4.wav".into(),
+            ..Input::default()
+        },
+    );
+    settle(&mut bench, &mut app);
     let acts = click_id(&mut bench, &mut app, "ed-0-zone-add");
     assert!(acts.iter().any(|a| matches!(
         a,
         Action::Edit {
             part: 0,
-            op: EditOp::AddZone { group: 0, .. },
+            op: EditOp::AddZone { group: 0, path, .. },
             ..
-        }
+        } if path == "/samples/Violin_D4.wav"
     )));
 
     // Purge emits SetZonePurged
@@ -428,7 +459,7 @@ fn mapping_wave_crud_automap_modal_slices_and_os_file_drop() {
         } if !paths.is_empty()
     )));
 
-    // Scroll main workbench pane so the Wave/Loop/Slice toolbar is in view, then click 4 Slices
+    // Scroll main workbench pane so the Wave/Loop/Slice toolbar is in view, then test LoopMode + 4 Slices
     if let (Some(sr), Some(btn_r)) = (
         bench.ui.rect("ed-0-main-scroll"),
         bench.ui.rect("ed-0-z-0-slice-4"),
@@ -438,6 +469,35 @@ fn mapping_wave_crud_automap_modal_slices_and_os_file_drop() {
         bench.ui.set_scroll_y("ed-0-main-scroll", dy);
         settle(&mut bench, &mut app);
     }
+    // Click Ping-Pong (index 2) and One-Shot (index 3) on Loop Mode segmented control
+    let acts = click_id(&mut bench, &mut app, "ed-0-z-0-loop-mode:2");
+    assert!(acts.iter().any(|a| matches!(
+        a,
+        Action::Edit {
+            part: 0,
+            op: EditOp::SetZoneLoop {
+                group: 0,
+                zone: 0,
+                mode: LoopMode::PingPong,
+                ..
+            },
+            ..
+        }
+    )));
+    let acts = click_id(&mut bench, &mut app, "ed-0-z-0-loop-mode:3");
+    assert!(acts.iter().any(|a| matches!(
+        a,
+        Action::Edit {
+            part: 0,
+            op: EditOp::SetZoneLoop {
+                group: 0,
+                zone: 0,
+                mode: LoopMode::OneShot,
+                ..
+            },
+            ..
+        }
+    )));
     let acts = click_id(&mut bench, &mut app, "ed-0-z-0-slice-4");
     assert!(acts.iter().any(|a| matches!(
         a,
@@ -519,22 +579,66 @@ fn modulation_dual_mode_macros_and_explicit_script_compile() {
         a,
         Action::Edit {
             part: 0,
-            op: EditOp::BindMacro { macro_index: 0, .. },
+            op: EditOp::BindMacro {
+                macro_index: 0,
+                target_id,
+                ..
+            },
             ..
-        }
+        } if target_id.starts_with("editor:")
     )));
 
-    // Switch to Scripts tab (index 5): explicit Compile & Apply emits SetScriptSource + RecompileScript
+    // Dragging the live macro knob MUST emit EditOp::SetMacroValue (not only local UI state!)
+    let knob_r = bench.rect("ed-0-macro-live-0");
+    let start = centre(knob_r);
+    let end = morf::Vec2::new(start.x, start.y - 40.0);
+    let mut drag_acts = Vec::new();
+    bench.hover(start, &mut |ui| {
+        let resp = app::view(ui, &mut app);
+        drag_acts.extend(resp.changed);
+        resp.el
+    });
+    bench.press(start, &mut |ui| {
+        let resp = app::view(ui, &mut app);
+        drag_acts.extend(resp.changed);
+        resp.el
+    });
+    bench.move_held(end, false, &mut |ui| {
+        let resp = app::view(ui, &mut app);
+        drag_acts.extend(resp.changed);
+        resp.el
+    });
+    bench.release(end, &mut |ui| {
+        let resp = app::view(ui, &mut app);
+        drag_acts.extend(resp.changed);
+        resp.el
+    });
+    assert!(
+        drag_acts.iter().any(|a| matches!(
+            a,
+            Action::Edit {
+                part: 0,
+                op: EditOp::SetMacroValue { macro_index: 0, .. },
+                ..
+            }
+        )),
+        "dragging live macro knob must emit EditOp::SetMacroValue"
+    );
+
+    // Switch to Scripts tab (index 5): multi-line script editing preserves `\n` on Compile & Apply!
     let _ = click_id(&mut bench, &mut app, "ed-0-tabs:5");
+    settle(&mut bench, &mut app);
+    // Insert a line via + Line and verify Compile & Apply preserves all newlines
+    let _ = click_id(&mut bench, &mut app, "ed-0-scr-0-line-add");
     settle(&mut bench, &mut app);
     let acts = click_id(&mut bench, &mut app, "ed-0-scr-0-compile");
     assert!(acts.iter().any(|a| matches!(
         a,
         Action::Edit {
             part: 0,
-            op: EditOp::SetScriptSource { slot: 0, .. },
+            op: EditOp::SetScriptSource { slot: 0, source },
             ..
-        }
+        } if source.contains('\n') && source.split('\n').count() >= 4
     )));
     assert!(acts.iter().any(|a| matches!(
         a,

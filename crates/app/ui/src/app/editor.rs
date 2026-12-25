@@ -99,6 +99,11 @@ fn project_snapshot(p: &Part, part_idx: usize) -> Cow<'_, EditorSnapshot> {
             });
         }
     }
+    let default_lang = if cfg!(feature = "compat") {
+        "KSP"
+    } else {
+        "Luau"
+    };
     let scripts = p
         .scripts
         .iter()
@@ -106,7 +111,7 @@ fn project_snapshot(p: &Part, part_idx: usize) -> Cow<'_, EditorSnapshot> {
         .map(|(i, name)| EditorScriptSlot {
             slot: u8::try_from(i).unwrap_or(u8::MAX),
             name: name.clone(),
-            language: "KSP".to_owned(),
+            language: default_lang.to_owned(),
             ..EditorScriptSlot::default()
         })
         .collect();

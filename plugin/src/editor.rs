@@ -2406,10 +2406,9 @@ impl KontraView {
     fn has_unsaved_edits(&self) -> bool {
         self.kept.app.parts.iter().any(|part| {
             part.modified
-                || part
-                    .editor
-                    .as_ref()
-                    .is_some_and(|ed| ed.delta_count > 0 || ed.override_count > 0)
+                || part.editor.as_ref().is_some_and(|ed| {
+                    !ed.delta_saved && (ed.delta_count > 0 || ed.override_count > 0)
+                })
         })
     }
 
@@ -5388,6 +5387,31 @@ mod tests {
         assert!(
             !view.on_close_requested(),
             "standalone Editor delta edits must veto close"
+        );
+
+        // Once SaveDelta persists the delta (`delta_saved = true`) and clears `modified`,
+        // standalone close is allowed again without prompting.
+        view.kept.app.parts[0].editor = Some(kontra_protocol::edit::EditorSnapshot {
+            delta_count: 1,
+            delta_saved: true,
+            ..Default::default()
+        });
+        view.confirm_close = false;
+        assert!(
+            view.on_close_requested(),
+            "saved delta overlay must clear standalone close prompt"
+        );
+
+        // Re-dirtying (another edit after SaveDelta) vetoes close again until confirmed.
+        view.kept.app.parts[0].editor = Some(kontra_protocol::edit::EditorSnapshot {
+            delta_count: 2,
+            delta_saved: false,
+            ..Default::default()
+        });
+        view.confirm_close = false;
+        assert!(
+            !view.on_close_requested(),
+            "new unsaved edit after SaveDelta must veto close again"
         );
 
         // Confirming discard allows close.

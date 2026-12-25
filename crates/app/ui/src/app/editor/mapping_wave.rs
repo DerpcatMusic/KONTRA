@@ -12,7 +12,9 @@
 
 use std::sync::Arc;
 
-use kontra_protocol::edit::{EditOp, EditScope, EditorSelection, EditorSnapshot, EditorZone};
+use kontra_protocol::edit::{
+    EditOp, EditScope, EditorSelection, EditorSnapshot, EditorZone, LoopMode,
+};
 use morf::prelude::*;
 use morf_kit::AxisScale;
 use morf_kit::behavior::{Cx, PanZoom, Span as PanSpan, View as PanView};
@@ -92,29 +94,44 @@ pub(super) fn view(
     }
 
     // --- Top Mapping Header & CRUD Actions ---
+    let path_entry_id = format!("ed-{part}-zone-add-path");
+    let path_opts = EntryOpts {
+        placeholder: "Sample path for + Zone (or drop audio files onto grid)".to_owned(),
+        ..EntryOpts::default()
+    };
+    let path_entry = entry(ui, t, &path_entry_id, &mut state.add_zone_path, &path_opts);
+    if path_entry.changed && !state.add_zone_path.trim().is_empty() {
+        state.add_zone_hint = None;
+    }
+
     let (add_zone_el, add_zone_hit) = kit_btn_soft(ui, t, format!("ed-{part}-zone-add"), "+ Zone");
-    if add_zone_hit {
-        let path = if state.add_zone_path.trim().is_empty() {
-            format!("sample_g{}_z{}.wav", grp + 1, group_zones.len() + 1)
+    if add_zone_hit || path_entry.submitted {
+        let trimmed = state.add_zone_path.trim();
+        if trimmed.is_empty() {
+            ui.focus(&path_entry_id);
+            state.add_zone_hint = Some(
+                "Enter an audio file path (.wav/.flac/.aiff) or drop files onto the grid."
+                    .to_owned(),
+            );
         } else {
-            state.add_zone_path.trim().to_owned()
-        };
-        let next_key = u8::try_from((36 + group_zones.len() * 4).min(115)).unwrap_or(60);
-        emit_edit(
-            out,
-            part,
-            0,
-            EditOp::AddZone {
-                group: grp,
-                path,
-                key_lo: next_key,
-                key_hi: next_key.saturating_add(11).min(127),
-                root: next_key,
-                vel_lo: 1,
-                vel_hi: 127,
-            },
-        );
-        state.add_zone_path.clear();
+            let next_key = u8::try_from((36 + group_zones.len() * 4).min(115)).unwrap_or(60);
+            emit_edit(
+                out,
+                part,
+                0,
+                EditOp::AddZone {
+                    group: grp,
+                    path: trimmed.to_owned(),
+                    key_lo: next_key,
+                    key_hi: next_key.saturating_add(11).min(127),
+                    root: next_key,
+                    vel_lo: 1,
+                    vel_hi: 127,
+                },
+            );
+            state.add_zone_path.clear();
+            state.add_zone_hint = None;
+        }
     }
 
     let (automap_el, automap_hit) =
@@ -129,18 +146,6 @@ pub(super) fn view(
                 .collect();
         }
     }
-
-    let path_opts = EntryOpts {
-        placeholder: "Sample path for + Zone (or drop audio files onto grid)".to_owned(),
-        ..EntryOpts::default()
-    };
-    let path_entry = entry(
-        ui,
-        t,
-        &format!("ed-{part}-zone-add-path"),
-        &mut state.add_zone_path,
-        &path_opts,
-    );
 
     let header = bar(
         t,
@@ -159,6 +164,15 @@ pub(super) fn view(
     );
 
     let mut page_items: Vec<El> = vec![header, path_entry.el];
+    if let Some(hint) = &state.add_zone_hint {
+        page_items.push(
+            label(t, hint)
+                .ty(Type::Caption)
+                .tone(Tone::Warning)
+                .el()
+                .id(format!("ed-{part}-zone-add-hint")),
+        );
+    }
 
     // --- Live-Preview Auto-Map Modal ---
     if state.automap_open {
@@ -556,6 +570,10 @@ fn build_wave_loop_slice_editor(
     }
 
     // 4. Loop Mode + Zero-Crossing Snap + Loop Start / End / Crossfade -> `SetZoneLoop`
+    if state.wave_loop_zone != Some((grp, z)) {
+        state.wave_loop_mode = zone.loop_mode.index();
+        state.wave_loop_zone = Some((grp, z));
+    }
     let prev_mode = state.wave_loop_mode;
     let mode_seg = segmented(
         ui,
@@ -608,18 +626,16 @@ fn build_wave_loop_slice_editor(
     );
 
     if ls_chg || le_chg || lx_chg || zcross_hit || state.wave_loop_mode != prev_mode {
-        let (mut ls, mut le) = if state.wave_loop_mode == 0 {
-            (0u32, 0u32)
-        } else {
-            let s = (ls_val.round().max(0.0) as u32).min(frames);
-            let e = (le_val.round().max(0.0) as u32)
-                .max(if state.wave_loop_mode != 0 && le_val <= 0.0 {
-                    frames
-                } else {
-                    s
-                })
-                .min(frames);
-            (s, e)
+        let mode = LoopMode::from_index(state.wave_loop_mode);
+        let (mut ls, mut le) = match mode {
+            LoopMode::Off | LoopMode::OneShot => (0u32, 0u32),
+            LoopMode::Forward | LoopMode::PingPong => {
+                let s = (ls_val.round().max(0.0) as u32).min(frames);
+                let e = (le_val.round().max(0.0) as u32)
+                    .max(if le_val <= 0.0 { frames } else { s })
+                    .min(frames);
+                (s, e)
+            }
         };
         if state.wave_zero_cross_snap && le > ls {
             ls = snap_to_zero_crossing(&zone.peaks, ls, frames);
@@ -638,6 +654,7 @@ fn build_wave_loop_slice_editor(
                 end: le,
                 crossfade: lx_val.round().max(0.0) as u32,
                 zero_crossing_snap: state.wave_zero_cross_snap,
+                mode,
             },
         );
     }

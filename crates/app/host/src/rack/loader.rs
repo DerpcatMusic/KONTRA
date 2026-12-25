@@ -928,6 +928,8 @@ impl Rack {
         }
         if let Some((p, _)) = restore {
             self.restored(p);
+        } else {
+            let _ = self.load_companion_delta(job.part);
         }
         Ok(())
     }

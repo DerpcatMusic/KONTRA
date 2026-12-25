@@ -15,11 +15,14 @@ use kontra_engine::edit::{
     MAX_EFFECT_PARAMS, ParamUnit, apply_effect_param_norm, apply_group_live_edit, code_to_wave,
     db_to_gain, effect_kind_name, gain_to_db, reflect_effect_params,
 };
-use kontra_engine::{Ahdsr, EffectRequest, Engine, Prepared, PreparedRacks, Region, Vm, Zone, ir};
+use kontra_engine::{
+    Ahdsr, Callbacks, Controls, EffectRequest, Engine, EnginePars, Prepared, PreparedRacks,
+    Program, Region, ScriptPlan, Vm, Zone, ir,
+};
 use kontra_protocol::edit::{
     EditOp, EditScope, EditorBus, EditorEffectSlot, EditorEnvelope, EditorGroup, EditorLfo,
     EditorMacro, EditorMacroBinding, EditorModRoute, EditorParam, EditorRack, EditorScriptSlot,
-    EditorSnapshot, EditorZone,
+    EditorSnapshot, EditorZone, LoopMode,
 };
 use kontra_stream::BlobKey;
 
@@ -93,61 +96,156 @@ fn remap_mod_addr_insert(addr: &mut ir::ParamAddr, from: u8, to: u8) {
     }
 }
 
-fn parse_mod_source(name: &str) -> ir::Source {
-    match name {
-        "Velocity" => ir::Source::Velocity,
-        "Mod Wheel (CC1)" | "CC1" => ir::Source::Controller(1),
-        "Aftertouch" => ir::Source::Pressure,
-        "LFO 1" => ir::Source::Lfo(0),
-        "LFO 2" => ir::Source::Lfo(1),
-        "Envelope 1" => ir::Source::Envelope(0),
-        "Key Track" => ir::Source::Key,
-        "Pitch Bend" => ir::Source::PitchBend,
-        "Slide (CC74)" | "NoteExpr::Slide" => ir::Source::Controller(74),
-        _ => ir::Source::Controller(1),
+const fn default_script_language() -> &'static str {
+    #[cfg(feature = "compat")]
+    {
+        "KSP"
+    }
+    #[cfg(not(feature = "compat"))]
+    {
+        "Luau"
     }
 }
 
-fn parse_mod_target(name: &str) -> (ir::ParamAddr, ir::RouteLaw, f32) {
-    match name {
-        "Volume" => (ir::ParamAddr::Volume, ir::RouteLaw::Linear, 1.0),
-        "Pitch" => (ir::ParamAddr::Pitch, ir::RouteLaw::Linear, 12.0),
-        "Pan" => (ir::ParamAddr::Pan, ir::RouteLaw::Linear, 1.0),
-        "Filter Cutoff" | "FilterCutoff" => (
+fn empty_inert_script_plan() -> ScriptPlan {
+    ScriptPlan {
+        program: Program::default(),
+        callbacks: Callbacks::default(),
+        coroutines: 0,
+        data: Vec::new(),
+        text_data: Vec::new(),
+        source_folder: None,
+        library_folder: None,
+        rc_folder: None,
+        factory_folder: None,
+        restore: Vec::new(),
+        restore_texts: Vec::new(),
+        controls: Controls::default(),
+        module_pars: EnginePars::default(),
+        view: None,
+        reverb_laws: ir::ReverbControls::from_fn(|_| ir::Law::Linear { lo: 0.0, hi: 1.0 }),
+        reverb_networks: Vec::new(),
+        lfo_units: Vec::new(),
+        warp_modes: Vec::new(),
+        mod_kinds: Vec::new(),
+        knobs: Vec::new(),
+        foreign: None,
+        files: None,
+        arrays: Vec::new(),
+        hears_own_releases: false,
+        held_release_ends_children: false,
+        links: Vec::new(),
+        midi_channel: None,
+    }
+}
+
+fn mpe_curve_table(points: [f32; 5]) -> Vec<f32> {
+    const TABLE_LEN: usize = 65;
+    let mut table = Vec::with_capacity(TABLE_LEN);
+    for i in 0..TABLE_LEN {
+        let u = i as f32 / (TABLE_LEN - 1) as f32;
+        let scaled = u * 4.0;
+        let seg = (scaled.floor() as usize).min(3);
+        let frac = scaled - seg as f32;
+        let p0 = points.get(seg).copied().unwrap_or(0.0);
+        let p1 = points.get(seg + 1).copied().unwrap_or(p0);
+        let v = p0 + (p1 - p0) * frac;
+        table.push(v.clamp(0.0, 1.0));
+    }
+    table
+}
+
+fn parse_mod_source(name: &str) -> Option<ir::Source> {
+    let trimmed = name.trim();
+    match trimmed {
+        "Velocity" => Some(ir::Source::Velocity),
+        "Release Vel" | "Release Velocity" => Some(ir::Source::ReleaseVelocity),
+        "Mod Wheel (CC1)" | "CC1" | "CC 1" => Some(ir::Source::Controller(1)),
+        "Aftertouch" | "Pressure" => Some(ir::Source::Pressure),
+        "LFO 1" => Some(ir::Source::Lfo(0)),
+        "LFO 2" => Some(ir::Source::Lfo(1)),
+        "Amp Env" | "Envelope 1" => Some(ir::Source::Envelope(0)),
+        "Key Position" | "Key Track" => Some(ir::Source::Key),
+        "Pitch Bend" => Some(ir::Source::PitchBend),
+        "MPE Slide (CC74)" | "Slide (CC74)" | "NoteExpr::Slide" | "NoteExpr::Brightness" => {
+            Some(ir::Source::NoteExpr(ir::NoteExpr::Brightness))
+        }
+        "Random" => Some(ir::Source::Random { bipolar: false }),
+        "Constant" => Some(ir::Source::Constant),
+        _ => {
+            if let Some(rest) = trimmed.strip_prefix("LFO ") {
+                let n: u8 = rest.trim().parse().ok()?;
+                return n.checked_sub(1).map(ir::Source::Lfo);
+            }
+            if let Some(rest) = trimmed.strip_prefix("Envelope ") {
+                let n: u8 = rest.trim().parse().ok()?;
+                return n.checked_sub(1).map(ir::Source::Envelope);
+            }
+            if let Some(rest) = trimmed
+                .strip_prefix("CC ")
+                .or_else(|| trimmed.strip_prefix("CC"))
+            {
+                let cc: u8 = rest.trim().parse().ok()?;
+                return (cc <= 127).then_some(ir::Source::Controller(cc));
+            }
+            None
+        }
+    }
+}
+
+fn parse_mod_target(name: &str) -> Option<(ir::ParamAddr, ir::RouteLaw, f32)> {
+    match name.trim() {
+        "Volume" => Some((
+            ir::ParamAddr::Volume,
+            ir::RouteLaw::Gain(ir::Curve::Depth { power: 1 }),
+            1.0,
+        )),
+        "Pitch" => Some((ir::ParamAddr::Pitch, ir::RouteLaw::Linear, 12.0)),
+        "Pan" => Some((ir::ParamAddr::Pan, ir::RouteLaw::Linear, 1.0)),
+        "Filter Cutoff" | "FilterCutoff" | "Filter 1 Cutoff" => Some((
             ir::ParamAddr::FilterCutoff { insert: 0 },
             ir::RouteLaw::Linear,
             1.0,
-        ),
-        "Filter Reso" => (
+        )),
+        "Filter Resonance" | "Filter Reso" | "Filter 1 Reso" => Some((
             ir::ParamAddr::FilterResonance { insert: 0 },
             ir::RouteLaw::Linear,
             1.0,
-        ),
-        "Amp Attack" => (
+        )),
+        "Sample Start" => Some((ir::ParamAddr::SampleStart, ir::RouteLaw::Linear, 1.0)),
+        "Attack Time" | "Amp Attack" => Some((
             ir::ParamAddr::EnvelopeStage {
                 envelope: None,
                 stage: ir::EnvStage::Attack,
             },
-            ir::RouteLaw::Linear,
+            ir::RouteLaw::Time(ir::TimeScale::Linear { power: 1 }),
             1.0,
-        ),
-        "Amp Decay" => (
+        )),
+        "Decay Time" | "Amp Decay" => Some((
             ir::ParamAddr::EnvelopeStage {
                 envelope: None,
                 stage: ir::EnvStage::Decay,
             },
-            ir::RouteLaw::Linear,
+            ir::RouteLaw::Time(ir::TimeScale::Linear { power: 1 }),
             1.0,
-        ),
-        "Amp Release" => (
+        )),
+        "Release Time" | "Amp Release" => Some((
             ir::ParamAddr::EnvelopeStage {
                 envelope: None,
                 stage: ir::EnvStage::Release,
             },
-            ir::RouteLaw::Linear,
+            ir::RouteLaw::Time(ir::TimeScale::Linear { power: 1 }),
             1.0,
-        ),
-        _ => (ir::ParamAddr::Volume, ir::RouteLaw::Linear, 1.0),
+        )),
+        "LFO Rate" | "LFO 1 Rate" => Some((
+            ir::ParamAddr::LfoParam {
+                lfo: 0,
+                param: ir::LfoParam::Rate,
+            },
+            ir::RouteLaw::Range([0.05, 50.0]),
+            4.0,
+        )),
+        _ => None,
     }
 }
 
@@ -155,17 +253,20 @@ fn format_mod_source(src: &ir::Source) -> String {
     match src {
         ir::Source::Velocity => "Velocity".to_owned(),
         ir::Source::ReleaseVelocity => "Release Vel".to_owned(),
-        ir::Source::Key => "Key Track".to_owned(),
+        ir::Source::Key => "Key Position".to_owned(),
         ir::Source::PitchBend => "Pitch Bend".to_owned(),
-        ir::Source::Pressure => "Aftertouch".to_owned(),
+        ir::Source::Pressure | ir::Source::NoteExpr(ir::NoteExpr::Pressure) => {
+            "Aftertouch".to_owned()
+        }
         ir::Source::Controller(1) | ir::Source::ControllerFrom { cc: 1, .. } => {
             "Mod Wheel (CC1)".to_owned()
         }
-        ir::Source::Controller(74) | ir::Source::ControllerFrom { cc: 74, .. } => {
-            "Slide (CC74)".to_owned()
-        }
+        ir::Source::Controller(74)
+        | ir::Source::ControllerFrom { cc: 74, .. }
+        | ir::Source::NoteExpr(ir::NoteExpr::Brightness) => "MPE Slide (CC74)".to_owned(),
         ir::Source::Controller(cc) | ir::Source::ControllerFrom { cc, .. } => format!("CC {cc}"),
         ir::Source::Lfo(n) => format!("LFO {}", n + 1),
+        ir::Source::Envelope(0) => "Amp Env".to_owned(),
         ir::Source::Envelope(n) => format!("Envelope {}", n + 1),
         ir::Source::Random { .. } => "Random".to_owned(),
         ir::Source::Script(n) => format!("Script Mod {}", n + 1),
@@ -184,9 +285,27 @@ fn format_mod_target(addr: &ir::ParamAddr) -> String {
         ir::ParamAddr::Pan => "Pan".to_owned(),
         ir::ParamAddr::SampleStart => "Sample Start".to_owned(),
         ir::ParamAddr::LoopShift { .. } => "Loop Shift".to_owned(),
+        ir::ParamAddr::EnvelopeStage {
+            stage: ir::EnvStage::Attack,
+            ..
+        } => "Attack Time".to_owned(),
+        ir::ParamAddr::EnvelopeStage {
+            stage: ir::EnvStage::Decay,
+            ..
+        } => "Decay Time".to_owned(),
+        ir::ParamAddr::EnvelopeStage {
+            stage: ir::EnvStage::Release,
+            ..
+        } => "Release Time".to_owned(),
         ir::ParamAddr::EnvelopeStage { stage, .. } => format!("Env {stage:?}"),
+        ir::ParamAddr::LfoParam {
+            lfo: 0,
+            param: ir::LfoParam::Rate,
+        } => "LFO Rate".to_owned(),
         ir::ParamAddr::LfoParam { lfo, param } => format!("LFO {} {param:?}", lfo + 1),
+        ir::ParamAddr::FilterCutoff { insert: 0 } => "Filter Cutoff".to_owned(),
         ir::ParamAddr::FilterCutoff { insert } => format!("Filter {} Cutoff", insert + 1),
+        ir::ParamAddr::FilterResonance { insert: 0 } => "Filter Resonance".to_owned(),
         ir::ParamAddr::FilterResonance { insert } => format!("Filter {} Reso", insert + 1),
         ir::ParamAddr::EqBandGain { insert, band } => {
             format!("EQ {} Band {}", insert + 1, band + 1)
@@ -369,30 +488,41 @@ impl Rack {
     ///
     /// # Errors
     /// Returns an error if the part is empty or serialization/file I/O fails.
-    pub fn save_delta(&self, part: usize, explicit_path: Option<&Path>) -> Result<PathBuf, String> {
-        let p = self
-            .parts
-            .get(part)
-            .and_then(Option::as_ref)
-            .ok_or_else(|| format!("part {} is empty", part + 1))?;
-        let dest = match explicit_path {
-            Some(path) => path.to_path_buf(),
-            None => default_delta_path(p.path.as_deref().or(p.source.as_deref()), &p.name),
+    pub fn save_delta(
+        &mut self,
+        part: usize,
+        explicit_path: Option<&Path>,
+    ) -> Result<PathBuf, String> {
+        let (dest, patch) = {
+            let p = self
+                .parts
+                .get(part)
+                .and_then(Option::as_ref)
+                .ok_or_else(|| format!("part {} is empty", part + 1))?;
+            let dest = match explicit_path {
+                Some(path) => path.to_path_buf(),
+                None => default_delta_path(p.path.as_deref().or(p.source.as_deref()), &p.name),
+            };
+            let base_path = if p.editor_state.base_path.is_empty() {
+                p.path
+                    .as_deref()
+                    .or(p.source.as_deref())
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| format!("kontra-scratch://{}", p.name))
+            } else {
+                p.editor_state.base_path.clone()
+            };
+            let patch = p
+                .editor_state
+                .history
+                .to_delta_patch(base_path, &p.editor_state.base_hash);
+            (dest, patch)
         };
-        let base_path = if p.editor_state.base_path.is_empty() {
-            p.path
-                .as_deref()
-                .or(p.source.as_deref())
-                .map(|path| path.to_string_lossy().into_owned())
-                .unwrap_or_else(|| format!("kontra-scratch://{}", p.name))
-        } else {
-            p.editor_state.base_path.clone()
-        };
-        let patch = p
-            .editor_state
-            .history
-            .to_delta_patch(base_path, &p.editor_state.base_hash);
         write_delta_patch(&dest, &patch)?;
+        if let Some(Some(p)) = self.parts.get_mut(part) {
+            p.modified = false;
+            p.editor_state.mark_delta_saved();
+        }
         Ok(dest)
     }
 
@@ -410,7 +540,24 @@ impl Rack {
         for op in patch.ops {
             let _ = self.apply_editor_op(part, 0, op);
         }
+        if let Some(Some(p)) = self.parts.get_mut(part) {
+            p.modified = false;
+            p.editor_state.mark_delta_saved();
+        }
         Ok(count)
+    }
+
+    /// Automatically replays a companion `.kontra.delta` overlay next to `part`'s
+    /// base instrument file when one exists on disk (no-op if absent).
+    pub(super) fn load_companion_delta(&mut self, part: usize) -> usize {
+        let Some(companion) = self.parts.get(part).and_then(Option::as_ref).and_then(|p| {
+            let base = p.path.as_deref().or(p.source.as_deref())?;
+            let path = default_delta_path(Some(base), &p.name);
+            path.is_file().then_some(path)
+        }) else {
+            return 0;
+        };
+        self.load_delta(part, &companion).unwrap_or(0)
     }
 
     /// Captures the complete current state of `part` for A/B compare.
@@ -635,10 +782,12 @@ impl Rack {
                     && let Some(removed) = plan.buses.get(*bus).cloned()
                 {
                     let group_buses = plan.groups.iter().map(|g| g.bus).collect();
+                    let bus_sends = plan.buses.iter().map(|b| b.sends.clone()).collect();
                     BeforeSnapshot::RemovedBus {
                         bus_index: *bus,
                         bus: Box::new(removed),
                         group_buses,
+                        bus_sends,
                     }
                 } else {
                     BeforeSnapshot::Op(forward.clone())
@@ -749,18 +898,13 @@ impl Rack {
                 .groups
                 .get(*group)
                 .and_then(|g| g.lfos.get(*lfo))
+                .copied()
                 .map_or_else(
                     || BeforeSnapshot::Op(forward.clone()),
-                    |l| {
-                        BeforeSnapshot::Op(EditOp::SetGroupLfo {
-                            group: *group,
-                            lfo: *lfo,
-                            wave: kontra_engine::edit::wave_to_code(&l.wave),
-                            rate_hz: kontra_engine::edit::rate_to_hz(l.rate, 120.0),
-                            fade_ms: l.fade_ms,
-                            phase: l.phase,
-                            free_clock: matches!(l.clock, ir::Clock::Free),
-                        })
+                    |prev| BeforeSnapshot::GroupLfo {
+                        group: *group,
+                        lfo_index: *lfo,
+                        lfo: prev,
                     },
                 ),
             EditOp::AddLfo { group, .. } => BeforeSnapshot::AddedLfo {
@@ -856,6 +1000,7 @@ impl Rack {
             EditOp::SetZoneLoop { zone, .. } => BeforeSnapshot::ZoneLoop {
                 zone: *zone,
                 previous: plan.zones.get(*zone).and_then(|z| z.region.loops.clone()),
+                prev_one_shot: plan.zones.get(*zone).is_some_and(|z| z.one_shot),
             },
             EditOp::SetZoneSampleStart { group, zone, .. } => plan.zones.get(*zone).map_or_else(
                 || BeforeSnapshot::Op(forward.clone()),
@@ -1011,9 +1156,14 @@ impl Rack {
                         route: prev,
                     },
                 ),
-            EditOp::SetMpeCurve { .. } => BeforeSnapshot::Op(EditOp::SetMpeCurve {
-                points: es.mpe_curve,
-            }),
+            EditOp::SetMpeCurve { .. } => BeforeSnapshot::MpeCurve {
+                prev_curve: es.mpe_curve,
+                prev_groups: plan
+                    .groups
+                    .iter()
+                    .map(|g| (g.shapers.clone(), g.mods.clone()))
+                    .collect(),
+            },
             EditOp::AddMacro { .. } => BeforeSnapshot::AddedMacro {
                 macro_index: es.macros.len(),
             },
@@ -1026,6 +1176,13 @@ impl Rack {
                     },
                 )
             }
+            EditOp::SetMacroValue { macro_index, .. } => {
+                let prev = es.macros.get(*macro_index).map_or(0.0, |m| m.value);
+                BeforeSnapshot::Op(EditOp::SetMacroValue {
+                    macro_index: *macro_index,
+                    value: prev,
+                })
+            }
             EditOp::SetScriptSource { slot, .. } => BeforeSnapshot::Op(EditOp::SetScriptSource {
                 slot: *slot,
                 source: es
@@ -1034,6 +1191,16 @@ impl Rack {
                     .cloned()
                     .unwrap_or_default(),
             }),
+            EditOp::SetScriptLanguage { slot, .. } => {
+                BeforeSnapshot::Op(EditOp::SetScriptLanguage {
+                    slot: *slot,
+                    language: es
+                        .script_languages
+                        .get(usize::from(*slot))
+                        .cloned()
+                        .unwrap_or_else(|| default_script_language().to_owned()),
+                })
+            }
             EditOp::SetScriptBypass { slot, .. } => BeforeSnapshot::Op(EditOp::SetScriptBypass {
                 slot: *slot,
                 bypassed: es
@@ -1066,7 +1233,9 @@ impl Rack {
             return;
         };
         match before {
-            BeforeSnapshot::Op(op) => self.execute_edit_op(part, op),
+            BeforeSnapshot::Op(op) => {
+                let _ = self.execute_edit_op(part, op);
+            }
             BeforeSnapshot::EffectSlot {
                 at,
                 slot,
@@ -1104,13 +1273,56 @@ impl Rack {
                     });
                 }
             }
-            BeforeSnapshot::ZoneLoop { zone, previous } => {
+            BeforeSnapshot::ZoneLoop {
+                zone,
+                previous,
+                prev_one_shot,
+            } => {
                 let prev = previous.clone();
+                let prev_os = *prev_one_shot;
                 self.mutate_plan_structural(part, generation, |plan| {
                     if let Some(z) = plan.zones.get_mut(*zone) {
                         z.region.loops = prev;
+                        z.one_shot = prev_os;
                     }
                 });
+            }
+            BeforeSnapshot::GroupLfo {
+                group,
+                lfo_index,
+                lfo,
+            } => {
+                let prev_lfo = *lfo;
+                self.mutate_group_structural(part, generation, *group, |g| {
+                    if let Some(slot) = g.lfos.get_mut(*lfo_index) {
+                        *slot = prev_lfo;
+                    }
+                });
+            }
+            BeforeSnapshot::MpeCurve {
+                prev_curve,
+                prev_groups,
+            } => {
+                if let Some(Some(p)) = self.parts.get_mut(part) {
+                    p.editor_state.mpe_curve = *prev_curve;
+                }
+                let group_count = self
+                    .parts
+                    .get(part)
+                    .and_then(Option::as_ref)
+                    .and_then(|p| p.plan.as_deref())
+                    .map_or(0, |pl| pl.groups.len());
+                for (gi, (shapers, mods)) in prev_groups.iter().enumerate() {
+                    if gi < group_count {
+                        let sh = shapers.clone();
+                        let md = mods.clone();
+                        self.mutate_group_structural(part, generation, gi, |g| {
+                            g.shapers = sh;
+                            g.mods = md;
+                            g.refresh_mod_mask();
+                        });
+                    }
+                }
             }
             BeforeSnapshot::AddedModRoute { group, route_index } => {
                 let mut touches_start = false;
@@ -1153,6 +1365,7 @@ impl Rack {
                     .and_then(Option::as_ref)
                     .and_then(|p| p.plan.as_deref().cloned());
                 if let Some(mut plan) = plan_opt.take() {
+                    let prev_len = plan.scripts.len();
                     let vm = if let Some(sp) = prev_plan.as_deref().cloned() {
                         let vm = Vm::new(&sp.program, sp.coroutines, sp.foreign.as_ref());
                         if let Some(cell) = plan.scripts.get_mut(idx) {
@@ -1167,6 +1380,7 @@ impl Rack {
                         }
                         None
                     };
+                    let len_changed = plan.scripts.len() != prev_len;
                     let plan_arc = Arc::new(plan);
                     if let Some(Some(p)) = self.parts.get_mut(part) {
                         p.plan = Some(Arc::clone(&plan_arc));
@@ -1174,13 +1388,17 @@ impl Rack {
                             *d = prev_diagnostics.clone();
                         }
                     }
-                    self.send(Command::SwapScript(Box::new(ScriptSwap {
-                        part,
-                        generation,
-                        slot: *slot,
-                        plan: plan_arc,
-                        vm,
-                    })));
+                    if len_changed {
+                        self.reinstall_part_plan(part, plan_arc);
+                    } else {
+                        self.send(Command::SwapScript(Box::new(ScriptSwap {
+                            part,
+                            generation,
+                            slot: *slot,
+                            plan: plan_arc,
+                            vm,
+                        })));
+                    }
                 }
             }
             BeforeSnapshot::AutoMappedZones {
@@ -1359,6 +1577,7 @@ impl Rack {
                 bus_index,
                 bus,
                 group_buses,
+                bus_sends,
             } => {
                 let Some(mut plan) = self
                     .parts
@@ -1372,6 +1591,9 @@ impl Rack {
                 plan.buses.insert(pos, (**bus).clone());
                 for (g, &prev_bus) in plan.groups.iter_mut().zip(group_buses) {
                     g.bus = prev_bus.min(plan.buses.len().saturating_sub(1));
+                }
+                for (b, prev_sends) in plan.buses.iter_mut().zip(bus_sends) {
+                    b.sends = prev_sends.clone();
                 }
                 self.reinstall_part_plan(part, Arc::new(plan));
             }
@@ -1448,7 +1670,9 @@ impl Rack {
         }
 
         let before = self.capture_before_snapshot(part, &forward);
-        self.execute_edit_op(part, &forward);
+        if !self.execute_edit_op(part, &forward) {
+            return None;
+        }
         let p = self.parts.get_mut(part)?.as_mut()?;
         p.modified = true;
         p.editor_state.edit_dirty = true;
@@ -1483,6 +1707,8 @@ impl Rack {
             .undo_delta()?;
         self.apply_before_snapshot(part, &delta.before);
         if let Some(Some(p)) = self.parts.get_mut(part) {
+            p.modified = p.editor_state.history.delta_count() > 0;
+            p.editor_state.delta_saved = false;
             p.editor_state.edit_dirty = true;
             p.editor_state.revision = p.editor_state.revision.wrapping_add(1);
         }
@@ -1502,8 +1728,10 @@ impl Rack {
             .editor_state
             .history
             .redo_delta()?;
-        self.execute_edit_op(part, &delta.forward);
+        let _ = self.execute_edit_op(part, &delta.forward);
         if let Some(Some(p)) = self.parts.get_mut(part) {
+            p.modified = true;
+            p.editor_state.delta_saved = false;
             p.editor_state.edit_dirty = true;
             p.editor_state.revision = p.editor_state.revision.wrapping_add(1);
         }
@@ -1559,7 +1787,7 @@ impl Rack {
             };
             let norm = value.clamp(0.0, 1.0);
             for b in bindings {
-                let mapped = b.min + norm * (b.max - b.min);
+                let mapped = (b.min + norm * (b.max - b.min)).clamp(0.0, 1.0);
                 let _ = self.apply_semantic_param(part, &b.target_id, mapped);
             }
             return true;
@@ -1568,10 +1796,12 @@ impl Rack {
         let Some(rest) = semantic_id.strip_prefix("editor:") else {
             return false;
         };
-        let Some(op) = self.resolve_semantic_edit_op(part, rest, value) else {
+        let Some(op) = self.resolve_semantic_edit_op(part, rest, value.clamp(0.0, 1.0)) else {
             return false;
         };
-        self.execute_edit_op(part, &op);
+        if !self.execute_edit_op(part, &op) {
+            return false;
+        }
         if let Some(Some(p)) = self.parts.get_mut(part) {
             p.editor_state.edit_dirty = true;
             p.editor_state.revision = p.editor_state.revision.wrapping_add(1);
@@ -1580,26 +1810,32 @@ impl Rack {
         true
     }
 
-    fn resolve_semantic_edit_op(&self, part: usize, id: &str, value: f32) -> Option<EditOp> {
+    fn resolve_semantic_edit_op(&self, part: usize, id: &str, norm: f32) -> Option<EditOp> {
+        let norm = norm.clamp(0.0, 1.0);
         let p = self.parts.get(part)?.as_ref()?;
         let plan = p.plan.as_deref()?;
         let es = &p.editor_state;
+        let norm_to_db = |n: f32| -60.0 + n * 72.0; // -60 dB .. +12 dB
+        let norm_to_pan = |n: f32| -1.0 + n * 2.0; // -1.0 .. +1.0
+        let norm_to_tune = |n: f32| -24.0 + n * 48.0; // -24 .. +24 semitones
+        let norm_to_env_ms = |n: f32| n * n * 5000.0; // 0 .. 5000 ms perceptual curve
+        let norm_to_rel_ms = |n: f32| 5.0 + n * n * 9995.0; // 5 .. 10000 ms perceptual curve
         let parts: Vec<&str> = id.split('.').collect();
         match parts.as_slice() {
             ["instrument", "volume_db"] => Some(EditOp::SetInstrumentMix {
-                volume_db: value,
+                volume_db: norm_to_db(norm),
                 pan: es.instrument_mix.1,
                 tune_semitones: es.instrument_mix.2,
             }),
             ["instrument", "pan"] => Some(EditOp::SetInstrumentMix {
                 volume_db: gain_to_db(es.instrument_mix.0),
-                pan: value.clamp(-1.0, 1.0),
+                pan: norm_to_pan(norm),
                 tune_semitones: es.instrument_mix.2,
             }),
             ["instrument", "tune"] => Some(EditOp::SetInstrumentMix {
                 volume_db: gain_to_db(es.instrument_mix.0),
                 pan: es.instrument_mix.1,
-                tune_semitones: value.clamp(-36.0, 36.0),
+                tune_semitones: norm_to_tune(norm),
             }),
             ["bus", b_s, field] => {
                 let bus = b_s.parse::<usize>().ok()?;
@@ -1607,21 +1843,21 @@ impl Rack {
                 match *field {
                     "volume_db" => Some(EditOp::SetBusMix {
                         bus,
-                        volume_db: value,
+                        volume_db: norm_to_db(norm),
                         pan: b.pan,
                     }),
                     "pan" => Some(EditOp::SetBusMix {
                         bus,
                         volume_db: gain_to_db(b.gain),
-                        pan: value.clamp(-1.0, 1.0),
+                        pan: norm_to_pan(norm),
                     }),
                     "mute" => Some(EditOp::SetBusMute {
                         bus,
-                        muted: value >= 0.5,
+                        muted: norm >= 0.5,
                     }),
                     "solo" => Some(EditOp::SetBusSolo {
                         bus,
-                        solo: value >= 0.5,
+                        solo: norm >= 0.5,
                     }),
                     _ => None,
                 }
@@ -1632,25 +1868,25 @@ impl Rack {
                 match *field {
                     "volume_db" => Some(EditOp::SetGroupGainPanTune {
                         group,
-                        volume_db: value,
+                        volume_db: norm_to_db(norm),
                         pan: g.level.pan,
                         tune_semitones: g.level.tune as f32,
                     }),
                     "pan" => Some(EditOp::SetGroupGainPanTune {
                         group,
                         volume_db: gain_to_db(g.level.gain),
-                        pan: value.clamp(-1.0, 1.0),
+                        pan: norm_to_pan(norm),
                         tune_semitones: g.level.tune as f32,
                     }),
                     "tune" => Some(EditOp::SetGroupGainPanTune {
                         group,
                         volume_db: gain_to_db(g.level.gain),
                         pan: g.level.pan,
-                        tune_semitones: value.clamp(-36.0, 36.0),
+                        tune_semitones: norm_to_tune(norm),
                     }),
                     "mute" => Some(EditOp::SetGroupMute {
                         group,
-                        muted: value >= 0.5,
+                        muted: norm >= 0.5,
                     }),
                     _ => None,
                 }
@@ -1666,11 +1902,11 @@ impl Rack {
                 let mut sustain = g.envelope.sustain;
                 let mut release_ms = to_ms(g.envelope.release);
                 match *stage {
-                    "attack_ms" => attack_ms = value.max(0.0),
-                    "hold_ms" => hold_ms = value.max(0.0),
-                    "decay_ms" => decay_ms = value.max(0.0),
-                    "sustain" => sustain = value.clamp(0.0, 1.0),
-                    "release_ms" => release_ms = value.max(0.0),
+                    "attack_ms" => attack_ms = norm_to_env_ms(norm),
+                    "hold_ms" => hold_ms = norm_to_env_ms(norm),
+                    "decay_ms" => decay_ms = norm_to_env_ms(norm),
+                    "sustain" => sustain = norm,
+                    "release_ms" => release_ms = norm_to_rel_ms(norm),
                     _ => return None,
                 }
                 Some(EditOp::SetGroupEnvelope {
@@ -1685,7 +1921,7 @@ impl Rack {
             ["mod", g_s, r_s, "depth"] => Some(EditOp::SetModRouteDepth {
                 group: g_s.parse().ok()?,
                 route: r_s.parse().ok()?,
-                depth: value.clamp(-1.0, 1.0),
+                depth: norm_to_pan(norm),
             }),
             ["fx", rack_kind, slot_s, "param", param_s] => {
                 let part_u8 = u8::try_from(part).ok()?;
@@ -1702,7 +1938,7 @@ impl Rack {
                     },
                     slot: slot_s.parse().ok()?,
                     param: param_s.parse().ok()?,
-                    value: value.clamp(0.0, 1.0),
+                    value: norm,
                 })
             }
             ["fx", rack_kind, owner_s, slot_s, "param", param_s] => {
@@ -1720,7 +1956,7 @@ impl Rack {
                     },
                     slot: slot_s.parse().ok()?,
                     param: param_s.parse().ok()?,
-                    value: value.clamp(0.0, 1.0),
+                    value: norm,
                 })
             }
             _ => None,
@@ -1731,10 +1967,13 @@ impl Rack {
     /// (preventing split-brain drift on subsequent `SwapGroup` / `Zones`) AND
     /// the live audio thread (`Command::LiveEdit` / `Command::Zones` /
     /// `Command::Effect` / `Command::SwapGroup` / `Command::Install`).
-    pub(super) fn execute_edit_op(&mut self, part: usize, op: &EditOp) {
+    ///
+    /// Returns `true` when the edit applied, or `false` if validation/loading failed
+    /// (so callers do not record a bogus undo step).
+    pub(super) fn execute_edit_op(&mut self, part: usize, op: &EditOp) -> bool {
         use kontra_engine::edit::LiveEdit as L;
         let Some(generation) = self.part_generation(part) else {
-            return;
+            return false;
         };
         let rate = self.rate.max(1);
         match op.clone() {
@@ -1853,7 +2092,7 @@ impl Rack {
                     .and_then(Option::as_ref)
                     .and_then(|p| p.plan.as_deref().cloned())
                 else {
-                    return;
+                    return false;
                 };
                 let bus_name = if name.is_empty() {
                     format!("Bus {}", plan.buses.len() + 1)
@@ -1881,7 +2120,7 @@ impl Rack {
             }
             EditOp::RemoveBus { bus } => {
                 if bus == 0 {
-                    return;
+                    return false;
                 }
                 let Some(mut plan) = self
                     .parts
@@ -1889,10 +2128,10 @@ impl Rack {
                     .and_then(Option::as_ref)
                     .and_then(|p| p.plan.as_deref().cloned())
                 else {
-                    return;
+                    return false;
                 };
                 if bus >= plan.buses.len() {
-                    return;
+                    return false;
                 }
                 plan.buses.remove(bus);
                 for g in &mut plan.groups {
@@ -1921,10 +2160,10 @@ impl Rack {
                     .and_then(Option::as_ref)
                     .and_then(|p| p.plan.as_deref().cloned())
                 else {
-                    return;
+                    return false;
                 };
                 let Some(b) = plan.buses.get_mut(bus) else {
-                    return;
+                    return false;
                 };
                 b.output = out;
                 b.to_main = true;
@@ -1954,7 +2193,7 @@ impl Rack {
                     .and_then(Option::as_ref)
                     .and_then(|p| p.plan.as_deref().cloned())
                 else {
-                    return;
+                    return false;
                 };
                 let mut g = kontra_engine::Group::standard();
                 g.name = if name.is_empty() {
@@ -1976,10 +2215,10 @@ impl Rack {
                     .and_then(Option::as_ref)
                     .and_then(|p| p.plan.as_deref().cloned())
                 else {
-                    return;
+                    return false;
                 };
                 if group >= plan.groups.len() {
-                    return;
+                    return false;
                 }
                 plan.groups.remove(group);
                 let mut keep_indices = Vec::with_capacity(plan.zones.len());
@@ -2222,7 +2461,7 @@ impl Rack {
                 bypassed,
             } => {
                 let Some(at) = scope_to_rack_at(scope) else {
-                    return;
+                    return false;
                 };
                 if let Some(Some(p)) = self.parts.get_mut(part)
                     && let Some(plan_arc) = p.plan.as_mut()
@@ -2245,7 +2484,7 @@ impl Rack {
                 value,
             } => {
                 let Some(at) = scope_to_rack_at(scope) else {
-                    return;
+                    return false;
                 };
                 if let Some(Some(p)) = self.parts.get_mut(part)
                     && let Some(plan_arc) = p.plan.as_mut()
@@ -2272,16 +2511,16 @@ impl Rack {
                 effect_kind,
             } => {
                 let Some(at) = scope_to_rack_at(scope) else {
-                    return;
+                    return false;
                 };
                 let Some(effect) = crate::kinds::unit(&effect_kind, at) else {
-                    return;
+                    return false;
                 };
                 self.replace_rack_effect(part, generation, at, slot, Some(effect));
             }
             EditOp::RemoveEffect { scope, slot } => {
                 let Some(at) = scope_to_rack_at(scope) else {
-                    return;
+                    return false;
                 };
                 self.replace_rack_effect(part, generation, at, slot, None);
                 if let ir::RackAt::Group(g) = at {
@@ -2297,7 +2536,7 @@ impl Rack {
             }
             EditOp::MoveEffect { scope, from, to } => {
                 let Some(at) = scope_to_rack_at(scope) else {
-                    return;
+                    return false;
                 };
                 self.swap_rack_slots(part, generation, at, from, to, true);
             }
@@ -2359,8 +2598,12 @@ impl Rack {
                 target,
                 depth,
             } => {
-                let src = parse_mod_source(&source);
-                let (addr, law, span) = parse_mod_target(&target);
+                let Some(src) = parse_mod_source(&source) else {
+                    return false;
+                };
+                let Some((addr, law, span)) = parse_mod_target(&target) else {
+                    return false;
+                };
                 self.mutate_group_structural(part, generation, group, |g| {
                     let slot = g.mods.len() as u16;
                     g.mods.push(ir::Mod {
@@ -2412,10 +2655,13 @@ impl Rack {
                 vel_lo,
                 vel_hi,
             } => {
+                if path.trim().is_empty() {
+                    return false;
+                }
                 let Some((sample, sample_rate, frames, display_name)) =
                     self.load_sample_from_path(Path::new(&path))
                 else {
-                    return;
+                    return false;
                 };
                 let lo = key_lo.min(127);
                 let hi = key_hi.clamp(lo, 127);
@@ -2443,6 +2689,14 @@ impl Rack {
                     }
                     let g_idx = group.min(plan.groups.len().saturating_sub(1));
                     zone.group = g_idx as u32;
+                    let next_id = plan
+                        .zones
+                        .iter()
+                        .map(|z| z.id)
+                        .max()
+                        .unwrap_or(0)
+                        .saturating_add(1);
+                    zone.id = next_id;
                     added_idx = Some(plan.zones.len());
                     plan.zones.push(zone);
                 });
@@ -2469,10 +2723,10 @@ impl Rack {
                     .and_then(Option::as_ref)
                     .and_then(|p| p.plan.as_deref().cloned())
                 else {
-                    return;
+                    return false;
                 };
                 if zone >= plan.zones.len() {
-                    return;
+                    return false;
                 }
                 plan.zones.remove(zone);
                 if let Some(Some(p)) = self.parts.get_mut(part) {
@@ -2543,18 +2797,57 @@ impl Rack {
                 });
             }
             EditOp::SetZoneSlice { zone, slices, .. } => {
-                if let Some(Some(p)) = self.parts.get_mut(part) {
+                let mut sorted = slices;
+                sorted.sort_unstable();
+                sorted.dedup();
+                let all_slices = {
+                    let Some(Some(p)) = self.parts.get_mut(part) else {
+                        return false;
+                    };
                     let es = &mut p.editor_state;
                     if zone >= es.zone_slices.len() {
                         es.zone_slices.resize(zone + 1, Vec::new());
                     }
                     if let Some(cell) = es.zone_slices.get_mut(zone) {
-                        let mut sorted = slices;
-                        sorted.sort_unstable();
-                        sorted.dedup();
-                        *cell = sorted;
+                        *cell = sorted.clone();
                     }
-                }
+                    es.zone_slices.clone()
+                };
+                self.mutate_plan_structural(part, generation, |plan| {
+                    let Some(target_zone_id) = plan.zones.get(zone).map(|z| z.id) else {
+                        return;
+                    };
+                    // Ensure every zone has a unique non-zero id if zone_table needs seeding
+                    let needs_table = plan.zone_table.len() < plan.zones.len()
+                        || plan.zone_table.row_of(target_zone_id).is_none();
+                    if needs_table {
+                        let mut next_id = plan
+                            .zones
+                            .iter()
+                            .map(|z| z.id)
+                            .max()
+                            .unwrap_or(0)
+                            .saturating_add(1);
+                        let mut seen = std::collections::HashSet::with_capacity(plan.zones.len());
+                        for z in &mut plan.zones {
+                            if z.id == 0 || !seen.insert(z.id) {
+                                z.id = next_id;
+                                next_id = next_id.saturating_add(1);
+                                seen.insert(z.id);
+                            }
+                        }
+                        let mut table = kontra_engine::ZoneTable::from_zones(&plan.zones);
+                        for (zi, sl) in all_slices.iter().enumerate() {
+                            if zi < table.len() && !sl.is_empty() {
+                                table.set_slices(zi, sl);
+                            }
+                        }
+                        plan.zone_table = Arc::new(table);
+                    }
+                    if let Some(zid) = plan.zones.get(zone).map(|z| z.id) {
+                        plan.set_zone_slices(zid, &sorted);
+                    }
+                });
             }
             EditOp::SetZoneMix {
                 zone,
@@ -2593,56 +2886,73 @@ impl Rack {
                 end,
                 crossfade,
                 zero_crossing_snap,
+                mode,
                 ..
             } => {
                 let client = self.store.client();
                 self.mutate_plan_structural(part, generation, |plan| {
                     if let Some(z) = plan.zones.get_mut(zone) {
-                        let max_frames = z.region.sample.frames();
-                        let mut s = u64::from(start).min(max_frames);
-                        let mut e = u64::from(end).min(max_frames);
-                        if e > s {
-                            if zero_crossing_snap && max_frames >= 2 {
-                                s = snap_to_zero_crossing(
-                                    &z.region.sample,
-                                    &client,
-                                    s,
-                                    0,
-                                    e.saturating_sub(1),
-                                    512,
-                                );
-                                e = snap_to_zero_crossing(
-                                    &z.region.sample,
-                                    &client,
-                                    e,
-                                    s.saturating_add(1).min(max_frames),
-                                    max_frames,
-                                    512,
-                                );
+                        match mode {
+                            LoopMode::Off => {
+                                z.one_shot = false;
+                                z.region.loops = None;
                             }
-                            let xfade = u64::from(crossfade).min(e.saturating_sub(s));
-                            let mut loops = z
-                                .region
-                                .loops
-                                .as_deref()
-                                .map(<[kontra_engine::Loop]>::to_vec)
-                                .unwrap_or_default();
-                            if let Some(first) = loops.first_mut() {
-                                // Preserve existing count, alternating, until_release, tune_ratio!
-                                first.start = s;
-                                first.end = e;
-                                first.crossfade = xfade;
-                            } else {
-                                loops.push(kontra_engine::Loop {
-                                    start: s,
-                                    end: e,
-                                    crossfade: xfade,
-                                    ..kontra_engine::Loop::default()
-                                });
+                            LoopMode::OneShot => {
+                                z.one_shot = true;
+                                z.region.loops = None;
                             }
-                            z.region.loops = Some(loops.into());
-                        } else {
-                            z.region.loops = None;
+                            LoopMode::Forward | LoopMode::PingPong => {
+                                z.one_shot = false;
+                                let alternating = mode == LoopMode::PingPong;
+                                let max_frames = z.region.sample.frames();
+                                let mut s = u64::from(start).min(max_frames);
+                                let mut e = u64::from(end).min(max_frames);
+                                if e > s {
+                                    if zero_crossing_snap && max_frames >= 2 {
+                                        s = snap_to_zero_crossing(
+                                            &z.region.sample,
+                                            &client,
+                                            s,
+                                            0,
+                                            e.saturating_sub(1),
+                                            512,
+                                        );
+                                        e = snap_to_zero_crossing(
+                                            &z.region.sample,
+                                            &client,
+                                            e,
+                                            s.saturating_add(1).min(max_frames),
+                                            max_frames,
+                                            512,
+                                        );
+                                    }
+                                    let xfade = u64::from(crossfade).min(e.saturating_sub(s));
+                                    let mut loops = z
+                                        .region
+                                        .loops
+                                        .as_deref()
+                                        .map(<[kontra_engine::Loop]>::to_vec)
+                                        .unwrap_or_default();
+                                    if let Some(first) = loops.first_mut() {
+                                        // Preserve existing count, until_release, tune_ratio!
+                                        first.start = s;
+                                        first.end = e;
+                                        first.crossfade = xfade;
+                                        first.alternating = alternating;
+                                    } else {
+                                        loops.push(kontra_engine::Loop {
+                                            start: s,
+                                            end: e,
+                                            crossfade: xfade,
+                                            alternating,
+                                            ..kontra_engine::Loop::default()
+                                        });
+                                    }
+                                    z.region.loops = Some(loops.into());
+                                } else {
+                                    z.region.loops = None;
+                                }
+                            }
                         }
                     }
                 });
@@ -2650,7 +2960,7 @@ impl Rack {
             EditOp::SetZonePurged { zone, purged, .. } => {
                 let restore_vel = {
                     let Some(Some(p)) = self.parts.get_mut(part) else {
-                        return;
+                        return false;
                     };
                     let es = &mut p.editor_state;
                     if zone >= es.zone_purged.len() {
@@ -2707,7 +3017,7 @@ impl Rack {
                     }
                 }
                 if built.is_empty() {
-                    return;
+                    return false;
                 }
                 let mut names_to_add = Vec::with_capacity(built.len());
                 let mut base_len = 0usize;
@@ -2744,8 +3054,65 @@ impl Rack {
                 }
             }
             EditOp::SetMpeCurve { points } => {
-                if let Some(Some(p)) = self.parts.get_mut(part) {
+                let group_count = {
+                    let Some(Some(p)) = self.parts.get_mut(part) else {
+                        return false;
+                    };
                     p.editor_state.mpe_curve = points;
+                    p.plan.as_deref().map_or(0, |pl| pl.groups.len())
+                };
+                let table = mpe_curve_table(points);
+                for gi in 0..group_count {
+                    let tbl = table.clone();
+                    self.mutate_group_structural(part, generation, gi, |g| {
+                        let upsert_shaper = |shapers: &mut Vec<ir::Transfer>, src: ir::Source| {
+                            if let Some((idx, slot)) = shapers
+                                .iter_mut()
+                                .enumerate()
+                                .find(|(_, s)| s.source == src)
+                            {
+                                slot.table = tbl.clone();
+                                idx
+                            } else {
+                                let idx = shapers.len();
+                                shapers.push(ir::Transfer {
+                                    source: src,
+                                    table: tbl.clone(),
+                                    smooth_s: 0.0,
+                                    stepped: false,
+                                });
+                                idx
+                            }
+                        };
+                        let pressure_idx = upsert_shaper(&mut g.shapers, ir::Source::Pressure);
+                        let slide_idx = upsert_shaper(
+                            &mut g.shapers,
+                            ir::Source::NoteExpr(ir::NoteExpr::Brightness),
+                        );
+                        if let Ok(p_u8) = u8::try_from(pressure_idx) {
+                            for m in &mut g.mods {
+                                if matches!(
+                                    m.route.source,
+                                    ir::Source::Pressure
+                                        | ir::Source::NoteExpr(ir::NoteExpr::Pressure)
+                                ) {
+                                    m.route.source = ir::Source::Shaped(p_u8);
+                                }
+                            }
+                        }
+                        if let Ok(s_u8) = u8::try_from(slide_idx) {
+                            for m in &mut g.mods {
+                                if matches!(
+                                    m.route.source,
+                                    ir::Source::Controller(74)
+                                        | ir::Source::NoteExpr(ir::NoteExpr::Brightness)
+                                ) {
+                                    m.route.source = ir::Source::Shaped(s_u8);
+                                }
+                            }
+                        }
+                        g.refresh_mod_mask();
+                    });
                 }
             }
             EditOp::AddMacro {
@@ -2789,7 +3156,12 @@ impl Rack {
                             max,
                         });
                     }
+                } else {
+                    return false;
                 }
+            }
+            EditOp::SetMacroValue { macro_index, value } => {
+                return self.apply_semantic_param(part, &format!("macro:{macro_index}"), value);
             }
             EditOp::SetScriptSource { slot, source } => {
                 if let Some(Some(p)) = self.parts.get_mut(part) {
@@ -2798,13 +3170,46 @@ impl Rack {
                     while es.script_sources.len() <= idx {
                         let n = es.script_sources.len() + 1;
                         es.script_names.push(format!("Slot {n}"));
-                        es.script_languages.push("KSP".to_owned());
+                        es.script_languages
+                            .push(default_script_language().to_owned());
                         es.script_sources.push(String::new());
                         es.script_bypassed.push(false);
                         es.script_diagnostics.push(Vec::new());
                     }
                     if let Some(cell) = es.script_sources.get_mut(idx) {
                         *cell = source;
+                    }
+                }
+            }
+            EditOp::SetScriptLanguage { slot, language } => {
+                let norm_lang = if language.eq_ignore_ascii_case("Luau")
+                    || language.eq_ignore_ascii_case("Lua")
+                {
+                    "Luau".to_owned()
+                } else {
+                    #[cfg(feature = "compat")]
+                    {
+                        "KSP".to_owned()
+                    }
+                    #[cfg(not(feature = "compat"))]
+                    {
+                        "Luau".to_owned()
+                    }
+                };
+                if let Some(Some(p)) = self.parts.get_mut(part) {
+                    let idx = usize::from(slot);
+                    let es = &mut p.editor_state;
+                    while es.script_languages.len() <= idx {
+                        let n = es.script_languages.len() + 1;
+                        es.script_names.push(format!("Slot {n}"));
+                        es.script_languages
+                            .push(default_script_language().to_owned());
+                        es.script_sources.push(String::new());
+                        es.script_bypassed.push(false);
+                        es.script_diagnostics.push(Vec::new());
+                    }
+                    if let Some(cell) = es.script_languages.get_mut(idx) {
+                        *cell = norm_lang;
                     }
                 }
             }
@@ -2837,6 +3242,7 @@ impl Rack {
                 }
             }
         }
+        true
     }
 
     /// Applies a group-scoped `LiveEdit` directly to the control-thread
@@ -3111,7 +3517,7 @@ impl Rack {
                 .script_languages
                 .get(idx)
                 .cloned()
-                .unwrap_or_else(|| "KSP".to_owned());
+                .unwrap_or_else(|| default_script_language().to_owned());
             let source = p
                 .editor_state
                 .script_sources
@@ -3168,17 +3574,12 @@ impl Rack {
 
         match compiled_result {
             Ok((planned, vm)) => {
+                let is_new_slot = idx >= plan.scripts.len();
                 if let Some(cell) = plan.scripts.get_mut(idx) {
                     *cell = planned;
                 } else {
                     while plan.scripts.len() < idx {
-                        #[cfg(feature = "compat")]
-                        let empty = kontra_ksp::compile("on init\nend on\n", &[])
-                            .map(|c| crate::script::plan(&c, &[], &[]))
-                            .unwrap_or_else(|_| planned.clone());
-                        #[cfg(not(feature = "compat"))]
-                        let empty = planned.clone();
-                        plan.scripts.push(empty);
+                        plan.scripts.push(empty_inert_script_plan());
                     }
                     plan.scripts.push(planned);
                 }
@@ -3197,16 +3598,21 @@ impl Rack {
                     ) {
                         rt.replace_slot_channel(usize::from(slot), rt_ch, Arc::clone(flags));
                     }
-                    self.send(Command::SwapScript(Box::new(ScriptSwap {
-                        part,
-                        generation,
-                        slot,
-                        plan: plan_arc,
-                        vm: Some(vm),
-                    })));
+                    if is_new_slot {
+                        self.reinstall_part_plan(part, plan_arc);
+                    } else {
+                        self.send(Command::SwapScript(Box::new(ScriptSwap {
+                            part,
+                            generation,
+                            slot,
+                            plan: plan_arc,
+                            vm: Some(vm),
+                        })));
+                    }
+                    let next_gen = self.part_generation(part).unwrap_or(generation);
                     self.send(Command::Widget {
                         part,
-                        generation,
+                        generation: next_gen,
                         ui_seq: 0,
                         slot,
                         n: kontra_lua::LOAD_INTO_SLOT_WIDGET,
@@ -3219,13 +3625,17 @@ impl Rack {
                     if let Some(rt) = self.lua_runtime.get_mut(part) {
                         rt.remove_slot_channel(usize::from(slot));
                     }
-                    self.send(Command::SwapScript(Box::new(ScriptSwap {
-                        part,
-                        generation,
-                        slot,
-                        plan: plan_arc,
-                        vm: Some(vm),
-                    })));
+                    if is_new_slot {
+                        self.reinstall_part_plan(part, plan_arc);
+                    } else {
+                        self.send(Command::SwapScript(Box::new(ScriptSwap {
+                            part,
+                            generation,
+                            slot,
+                            plan: plan_arc,
+                            vm: Some(vm),
+                        })));
+                    }
                 }
             }
             Err(diags) => {
@@ -3339,6 +3749,7 @@ impl Rack {
             redo_label: h.redo_label().to_owned(),
             ab_original: es.ab.second(),
             delta_count: h.delta_count(),
+            delta_saved: es.delta_saved,
             override_count: es.override_count(),
             revision: es.revision,
             ..EditorSnapshot::default()
@@ -3559,6 +3970,17 @@ impl Rack {
                         loop_start: lp.map_or(0, |l| l.start as u32),
                         loop_end: lp.map_or(0, |l| l.end as u32),
                         loop_crossfade: lp.map_or(0, |l| l.crossfade as u32),
+                        loop_mode: if z.one_shot {
+                            LoopMode::OneShot
+                        } else if let Some(l) = lp.filter(|l| l.end > l.start) {
+                            if l.alternating {
+                                LoopMode::PingPong
+                            } else {
+                                LoopMode::Forward
+                            }
+                        } else {
+                            LoopMode::Off
+                        },
                         purged,
                         crossfade: (z.fades[1].0, z.fades[1].1, z.fades[0].0, z.fades[0].1),
                         slices: es.zone_slices.get(zi).cloned().unwrap_or_default(),
@@ -3667,7 +4089,13 @@ impl Rack {
                     snap.mod_routes.push(EditorModRoute {
                         index: ri,
                         group: gi,
-                        source: format_mod_source(&m.route.source),
+                        source: match m.route.source {
+                            ir::Source::Shaped(n) => g.shapers.get(usize::from(n)).map_or_else(
+                                || format_mod_source(&m.route.source),
+                                |sh| format_mod_source(&sh.source),
+                            ),
+                            other => format_mod_source(&other),
+                        },
                         target: format_mod_target(&m.route.target),
                         depth: live.map_or(m.route.depth, |l| l.depth),
                         bypassed: live.map_or(m.bypass, |l| l.bypassed),
@@ -3681,10 +4109,13 @@ impl Rack {
             let script_len = plan.scripts.len().max(es.script_sources.len());
             for si in 0..script_len {
                 let live = frame.and_then(|f| f.scripts.get(si));
-                let default_lang = plan
-                    .scripts
-                    .get(si)
-                    .map_or("KSP", |s| if s.foreign.is_some() { "Luau" } else { "KSP" });
+                let default_lang = plan.scripts.get(si).map_or(default_script_language(), |s| {
+                    if s.foreign.is_some() {
+                        "Luau"
+                    } else {
+                        default_script_language()
+                    }
+                });
                 snap.scripts.push(EditorScriptSlot {
                     slot: si as u8,
                     name: es
@@ -4300,6 +4731,7 @@ mod lane_d_tests {
                 end: 99_999,
                 crossfade: 32,
                 zero_crossing_snap: true,
+                mode: LoopMode::PingPong,
             },
         );
         pump(&mut rack, &mut audio, 3);
@@ -4506,7 +4938,7 @@ mod lane_d_tests {
             EditOp::BindMacro {
                 macro_index: 0,
                 target_id: "editor:instrument.pan".to_owned(),
-                min: -1.0,
+                min: 0.0,
                 max: 1.0,
             },
         );
@@ -4689,6 +5121,763 @@ mod lane_d_tests {
         assert_eq!(after_full_redo.groups.len(), 1);
         assert_eq!(after_full_redo.buses.len(), 1);
         assert_eq!(after_full_redo.override_count, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn all_16_modulation_sources_and_targets_route_losslessly_with_zero_fallbacks() {
+        let (mut rack, mut audio) = build_rack_with_sine("mod_16");
+        pump(&mut rack, &mut audio, 2);
+
+        let ui_sources: [(&str, ir::Source); 8] = [
+            ("LFO 1", ir::Source::Lfo(0)),
+            ("LFO 2", ir::Source::Lfo(1)),
+            ("Amp Env", ir::Source::Envelope(0)),
+            ("Velocity", ir::Source::Velocity),
+            ("Mod Wheel (CC1)", ir::Source::Controller(1)),
+            ("Aftertouch", ir::Source::Pressure),
+            ("Key Position", ir::Source::Key),
+            (
+                "MPE Slide (CC74)",
+                ir::Source::NoteExpr(ir::NoteExpr::Brightness),
+            ),
+        ];
+
+        let ui_targets: [(&str, ir::ParamAddr); 8] = [
+            ("Volume", ir::ParamAddr::Volume),
+            ("Pan", ir::ParamAddr::Pan),
+            ("Pitch", ir::ParamAddr::Pitch),
+            ("Filter Cutoff", ir::ParamAddr::FilterCutoff { insert: 0 }),
+            (
+                "Filter Resonance",
+                ir::ParamAddr::FilterResonance { insert: 0 },
+            ),
+            ("Sample Start", ir::ParamAddr::SampleStart),
+            (
+                "Attack Time",
+                ir::ParamAddr::EnvelopeStage {
+                    envelope: None,
+                    stage: ir::EnvStage::Attack,
+                },
+            ),
+            (
+                "LFO Rate",
+                ir::ParamAddr::LfoParam {
+                    lfo: 0,
+                    param: ir::LfoParam::Rate,
+                },
+            ),
+        ];
+
+        for (idx, ((src_label, want_src), (tgt_label, want_tgt))) in
+            ui_sources.iter().zip(ui_targets.iter()).enumerate()
+        {
+            let res = rack.apply_editor_op(
+                0,
+                0,
+                EditOp::AddModRoute {
+                    group: 0,
+                    source: (*src_label).to_owned(),
+                    target: (*tgt_label).to_owned(),
+                    depth: 0.5,
+                },
+            );
+            assert!(
+                res.is_some(),
+                "AddModRoute failed for {src_label} -> {tgt_label}"
+            );
+            let plan = rack.parts[0].as_ref().unwrap().plan.as_ref().unwrap();
+            let added = &plan.groups[0].mods[idx];
+            assert_eq!(
+                added.route.source, *want_src,
+                "source {src_label:?} silently fell back or misrouted!"
+            );
+            assert_eq!(
+                added.route.target, *want_tgt,
+                "target {tgt_label:?} silently fell back or misrouted!"
+            );
+            match *want_tgt {
+                ir::ParamAddr::Volume => assert!(
+                    matches!(added.route.law, ir::RouteLaw::Gain(_)),
+                    "Volume route must use RouteLaw::Gain so audio engine evaluates it"
+                ),
+                ir::ParamAddr::EnvelopeStage { .. } => assert!(
+                    matches!(added.route.law, ir::RouteLaw::Time(_)),
+                    "Attack Time route must use RouteLaw::Time so audio engine evaluates it"
+                ),
+                ir::ParamAddr::LfoParam {
+                    param: ir::LfoParam::Rate,
+                    ..
+                } => assert!(
+                    matches!(added.route.law, ir::RouteLaw::Range(_)),
+                    "LFO Rate route must use RouteLaw::Range so audio engine evaluates it"
+                ),
+                _ => {}
+            }
+        }
+
+        // Unrecognized source or target MUST be rejected with NO fallback and NO bogus undo step!
+        let count_before = rack.parts[0]
+            .as_ref()
+            .unwrap()
+            .plan
+            .as_ref()
+            .unwrap()
+            .groups[0]
+            .mods
+            .len();
+        let undo_before = rack.editor_snapshot(0).unwrap().delta_count;
+        assert!(
+            rack.apply_editor_op(
+                0,
+                0,
+                EditOp::AddModRoute {
+                    group: 0,
+                    source: "Nonexistent Source".to_owned(),
+                    target: "Volume".to_owned(),
+                    depth: 0.5,
+                },
+            )
+            .is_none(),
+            "unknown mod source must be rejected instead of falling back to CC1"
+        );
+        assert!(
+            rack.apply_editor_op(
+                0,
+                0,
+                EditOp::AddModRoute {
+                    group: 0,
+                    source: "Velocity".to_owned(),
+                    target: "Nonexistent Target".to_owned(),
+                    depth: 0.5,
+                },
+            )
+            .is_none(),
+            "unknown mod target must be rejected instead of falling back to Volume"
+        );
+        assert_eq!(
+            rack.parts[0]
+                .as_ref()
+                .unwrap()
+                .plan
+                .as_ref()
+                .unwrap()
+                .groups[0]
+                .mods
+                .len(),
+            count_before
+        );
+        assert_eq!(
+            rack.editor_snapshot(0).unwrap().delta_count,
+            undo_before,
+            "rejected AddModRoute must not push a bogus Undo step"
+        );
+    }
+
+    #[test]
+    fn live_macros_scale_0_to_1_into_domain_units_and_update_live_engine() {
+        let (mut rack, mut audio) = build_rack_with_sine("macros_live");
+        pump(&mut rack, &mut audio, 2);
+
+        // Insert an available effect on Group 0 Slot 0 and Inserts Slot 0 so FX macro targets exist.
+        let fx_kind = rack
+            .editor_snapshot(0)
+            .expect("snap")
+            .available_effects
+            .first()
+            .cloned()
+            .expect("at least one effect kind available");
+        assert!(
+            rack.apply_editor_op(
+                0,
+                0,
+                EditOp::InsertEffect {
+                    scope: EditScope::Rack {
+                        part: 0,
+                        rack: EditorRack::Group(0),
+                    },
+                    slot: 0,
+                    effect_kind: fx_kind.clone(),
+                },
+            )
+            .is_some()
+        );
+        assert!(
+            rack.apply_editor_op(
+                0,
+                0,
+                EditOp::InsertEffect {
+                    scope: EditScope::Rack {
+                        part: 0,
+                        rack: EditorRack::Inserts,
+                    },
+                    slot: 0,
+                    effect_kind: fx_kind,
+                },
+            )
+            .is_some()
+        );
+
+        assert!(
+            rack.apply_editor_op(
+                0,
+                0,
+                EditOp::AddMacro {
+                    name: "Master Sweep".to_owned(),
+                    default_value: 0.5,
+                },
+            )
+            .is_some()
+        );
+
+        // Bind all canonical UI editor:* target IDs across 0.0..=1.0
+        for target_id in [
+            "editor:instrument.volume_db",
+            "editor:instrument.pan",
+            "editor:instrument.tune",
+            "editor:group.0.volume_db",
+            "editor:group.0.tune",
+            "editor:group.0.env.attack_ms",
+            "editor:group.0.env.release_ms",
+            "editor:fx.group.0.0.param.0",
+            "editor:fx.group.0.0.param.1",
+            "editor:fx.inserts.0.param.0",
+        ] {
+            assert!(
+                rack.apply_editor_op(
+                    0,
+                    0,
+                    EditOp::BindMacro {
+                        macro_index: 0,
+                        target_id: target_id.to_owned(),
+                        min: 0.0,
+                        max: 1.0,
+                    },
+                )
+                .is_some(),
+                "BindMacro failed for {target_id}"
+            );
+        }
+
+        // Sweep macro to 0.25 via EditOp::SetMacroValue -> verify domain scaling in Plan & Engine!
+        assert!(
+            rack.apply_editor_op(
+                0,
+                0,
+                EditOp::SetMacroValue {
+                    macro_index: 0,
+                    value: 0.25,
+                },
+            )
+            .is_some()
+        );
+        pump(&mut rack, &mut audio, 3);
+        let snap = rack.editor_snapshot(0).expect("snap");
+        assert!((snap.macros[0].value - 0.25).abs() < 1e-4);
+        assert!(
+            (snap.instrument_volume_db - (-42.0)).abs() < 0.2,
+            "0.25 must scale to -42 dB (-60..+12), got {}",
+            snap.instrument_volume_db
+        );
+        assert!(
+            (snap.instrument_pan - (-0.5)).abs() < 1e-3,
+            "0.25 must scale to -0.5 pan (-1..+1), got {}",
+            snap.instrument_pan
+        );
+        assert!(
+            (snap.instrument_tune_semitones - (-12.0)).abs() < 1e-2,
+            "0.25 must scale to -12 st (-24..+24), got {}",
+            snap.instrument_tune_semitones
+        );
+        assert!(
+            (snap.groups[0].envelope.attack_ms - 312.5).abs() < 1.0,
+            "0.25 must scale to 312.5 ms attack, got {}",
+            snap.groups[0].envelope.attack_ms
+        );
+
+        // Sweep 0.0 -> 1.0 full range
+        assert!(
+            rack.apply_editor_op(
+                0,
+                0,
+                EditOp::SetMacroValue {
+                    macro_index: 0,
+                    value: 0.0,
+                },
+            )
+            .is_some()
+        );
+        pump(&mut rack, &mut audio, 2);
+        let snap_lo = rack.editor_snapshot(0).expect("snap_lo");
+        assert!((snap_lo.instrument_volume_db - (-60.0)).abs() < 0.2);
+        assert!((snap_lo.instrument_pan - (-1.0)).abs() < 1e-3);
+
+        assert!(
+            rack.apply_editor_op(
+                0,
+                0,
+                EditOp::SetMacroValue {
+                    macro_index: 0,
+                    value: 1.0,
+                },
+            )
+            .is_some()
+        );
+        pump(&mut rack, &mut audio, 2);
+        let snap_hi = rack.editor_snapshot(0).expect("snap_hi");
+        assert!((snap_hi.instrument_volume_db - 12.0).abs() < 0.2);
+        assert!((snap_hi.instrument_pan - 1.0).abs() < 1e-3);
+        assert!((snap_hi.instrument_tune_semitones - 24.0).abs() < 1e-2);
+
+        // Undo restores prior macro value (0.0 -> -60 dB, -1.0 pan)
+        assert!(rack.undo_edit(0).is_some());
+        pump(&mut rack, &mut audio, 2);
+        let snap_undone = rack.editor_snapshot(0).expect("snap_undone");
+        assert!((snap_undone.macros[0].value - 0.0).abs() < 1e-4);
+        assert!((snap_undone.instrument_pan - (-1.0)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn script_authoring_runs_new_slot_uses_inert_gaps_and_defaults_luau_when_no_compat() {
+        let store = Store::new(StoreConfig::DEFAULT).expect("store");
+        let (mut rack, mut audio) = Rack::new(RATE, store, BLOCK);
+        rack.set_edit_open(true);
+        rack.create_empty_instrument(0, "Script Scratch")
+            .expect("create empty");
+        pump(&mut rack, &mut audio, 2);
+        assert_eq!(
+            rack.parts[0]
+                .as_ref()
+                .unwrap()
+                .plan
+                .as_ref()
+                .unwrap()
+                .scripts
+                .len(),
+            0
+        );
+
+        // Author a real multi-line Luau script in Slot 2 (leaving gaps at slots 0 and 1!)
+        let luau_src = "function onNote(e)\n  playNote(e)\nend\n";
+        assert!(
+            rack.apply_editor_op(
+                0,
+                0,
+                EditOp::SetScriptLanguage {
+                    slot: 2,
+                    language: "Luau".to_owned(),
+                },
+            )
+            .is_some()
+        );
+        assert!(
+            rack.apply_editor_op(
+                0,
+                0,
+                EditOp::SetScriptSource {
+                    slot: 2,
+                    source: luau_src.to_owned(),
+                },
+            )
+            .is_some()
+        );
+        assert!(
+            rack.apply_editor_op(0, 0, EditOp::RecompileScript { slot: 2 })
+                .is_some()
+        );
+        pump(&mut rack, &mut audio, 3);
+
+        // Verify gap slots 0 and 1 are empty inert placeholders (NEVER cloned from slot 2!)
+        {
+            let plan = rack.parts[0].as_ref().unwrap().plan.as_ref().unwrap();
+            assert_eq!(plan.scripts.len(), 3);
+            assert!(
+                plan.scripts[0].foreign.is_none() && plan.scripts[0].callbacks.note.is_none(),
+                "gap slot 0 must be inert, not cloned from slot 2"
+            );
+            assert!(
+                plan.scripts[1].foreign.is_none() && plan.scripts[1].callbacks.note.is_none(),
+                "gap slot 1 must be inert, not cloned from slot 2"
+            );
+            assert!(
+                plan.scripts[2].foreign.is_some() && plan.scripts[2].callbacks.note.is_some(),
+                "slot 2 must hold the compiled Luau script"
+            );
+        }
+
+        // Send a MIDI note and verify the newly added Slot 2 ACTUALLY RUNS on the live Engine!
+        rack.play(note_on(60));
+        pump(&mut rack, &mut audio, 3);
+        let snap = rack.editor_snapshot(0).expect("snap");
+        assert!(
+            snap.scripts[2].diagnostics.is_empty(),
+            "Luau script must compile cleanly: {:?}",
+            snap.scripts[2].diagnostics
+        );
+        assert!(
+            snap.scripts[2].runs > 0,
+            "newly added script slot 2 must actually execute in Engine (reinstall_part_plan), got runs={}",
+            snap.scripts[2].runs
+        );
+
+        // Open-source default language check: slot 3 without explicit SetScriptLanguage uses default
+        assert!(
+            rack.apply_editor_op(
+                0,
+                0,
+                EditOp::SetScriptSource {
+                    slot: 3,
+                    source: luau_src.to_owned(),
+                },
+            )
+            .is_some()
+        );
+        let expected_default = default_script_language();
+        assert_eq!(
+            rack.editor_snapshot(0).unwrap().scripts[3].language,
+            expected_default
+        );
+        #[cfg(not(feature = "compat"))]
+        {
+            assert_eq!(expected_default, "Luau");
+            assert!(
+                rack.apply_editor_op(0, 0, EditOp::RecompileScript { slot: 3 })
+                    .is_some()
+            );
+            pump(&mut rack, &mut audio, 2);
+            assert!(
+                rack.editor_snapshot(0).unwrap().scripts[3]
+                    .diagnostics
+                    .is_empty(),
+                "open-source build must default to Luau and compile cleanly"
+            );
+        }
+    }
+
+    #[test]
+    fn loop_modes_empty_add_zone_savedelta_slices_mpe_audio_and_undo_fidelity() {
+        let dir = std::env::temp_dir().join(format!(
+            "kontra-opus-fix-b-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let base_file = dir.join("test_patch.kontra");
+        std::fs::write(&base_file, b"").expect("touch base");
+
+        let (mut rack, mut audio) = build_rack_with_sine("workbench_p1");
+        if let Some(Some(p)) = rack.parts.get_mut(0) {
+            p.path = Some(base_file.clone());
+            p.modified = false;
+        }
+        pump(&mut rack, &mut audio, 2);
+
+        // 1. Empty / missing AddZone is rejected with ZERO bogus undo steps and modified=false
+        let undo_before = rack.editor_snapshot(0).unwrap().delta_count;
+        assert!(
+            rack.apply_editor_op(
+                0,
+                0,
+                EditOp::AddZone {
+                    group: 0,
+                    path: String::new(),
+                    key_lo: 36,
+                    key_hi: 84,
+                    root: 60,
+                    vel_lo: 1,
+                    vel_hi: 127,
+                },
+            )
+            .is_none()
+        );
+        assert!(
+            rack.apply_editor_op(
+                0,
+                0,
+                EditOp::AddZone {
+                    group: 0,
+                    path: "/nonexistent/kontra_missing_sample.wav".to_owned(),
+                    key_lo: 36,
+                    key_hi: 84,
+                    root: 60,
+                    vel_lo: 1,
+                    vel_hi: 127,
+                },
+            )
+            .is_none()
+        );
+        assert_eq!(rack.editor_snapshot(0).unwrap().delta_count, undo_before);
+        assert!(!rack.parts[0].as_ref().unwrap().modified);
+
+        // 2. SetZoneLoop supports all 4 LoopMode variants + lossless Undo of one_shot & loops
+        for (mode, want_alt, want_os, want_has_loop) in [
+            (LoopMode::Forward, false, false, true),
+            (LoopMode::PingPong, true, false, true),
+            (LoopMode::OneShot, false, true, false),
+            (LoopMode::Off, false, false, false),
+        ] {
+            assert!(
+                rack.apply_editor_op(
+                    0,
+                    0,
+                    EditOp::SetZoneLoop {
+                        group: 0,
+                        zone: 0,
+                        start: 100,
+                        end: 4000,
+                        crossfade: 32,
+                        zero_crossing_snap: false,
+                        mode,
+                    },
+                )
+                .is_some()
+            );
+            let z = &rack.parts[0].as_ref().unwrap().plan.as_ref().unwrap().zones[0];
+            assert_eq!(z.one_shot, want_os, "mode {mode:?}");
+            assert_eq!(z.region.loops.is_some(), want_has_loop, "mode {mode:?}");
+            if let Some(lp) = z.region.loops.as_deref().and_then(|l| l.first()) {
+                assert_eq!(lp.alternating, want_alt, "mode {mode:?}");
+            }
+            assert_eq!(rack.editor_snapshot(0).unwrap().zones[0].loop_mode, mode);
+        }
+        // Undo Off -> restores OneShot!
+        assert!(rack.undo_edit(0).is_some());
+        assert!(rack.parts[0].as_ref().unwrap().plan.as_ref().unwrap().zones[0].one_shot);
+        assert_eq!(
+            rack.editor_snapshot(0).unwrap().zones[0].loop_mode,
+            LoopMode::OneShot
+        );
+
+        // 3. SetZoneSlice propagates into Part.plan.zone_table
+        assert!(
+            rack.apply_editor_op(
+                0,
+                0,
+                EditOp::SetZoneSlice {
+                    group: 0,
+                    zone: 0,
+                    slices: vec![0, 4000, 8000, 12_000],
+                },
+            )
+            .is_some()
+        );
+        {
+            let plan = rack.parts[0].as_ref().unwrap().plan.as_ref().unwrap();
+            let zid = plan.zones[0].id;
+            assert_eq!(plan.zone_num_slices(zid), 3);
+            let row = plan.zone_table.row_of(zid).expect("zone row");
+            assert_eq!(plan.zone_table.slices_at(row), &[0, 4000, 8000, 12_000]);
+        }
+
+        // 4. SetMpeCurve propagates into Part.plan group shapers and genuinely alters live audio!
+        assert!(
+            rack.apply_editor_op(
+                0,
+                0,
+                EditOp::AddModRoute {
+                    group: 0,
+                    source: "Aftertouch".to_owned(),
+                    target: "Volume".to_owned(),
+                    depth: 1.0,
+                },
+            )
+            .is_some()
+        );
+        // Play at channel pressure 32/127 (~0.252) with default linear curve
+        rack.play(Event::midi1(0xD0, 32, 0));
+        rack.play(note_on(60));
+        let linear_audio = pump(&mut rack, &mut audio, 4);
+        let linear_rms = rms(&linear_audio);
+        rack.play(Event::midi1(0x80, 60, 0));
+        pump(&mut rack, &mut audio, 4);
+
+        // Boost MPE curve at x=0.25 from 0.25 -> 0.95 via SetMpeCurve
+        assert!(
+            rack.apply_editor_op(
+                0,
+                0,
+                EditOp::SetMpeCurve {
+                    points: [0.0, 0.95, 0.98, 0.99, 1.0],
+                },
+            )
+            .is_some()
+        );
+        {
+            let g = &rack.parts[0]
+                .as_ref()
+                .unwrap()
+                .plan
+                .as_ref()
+                .unwrap()
+                .groups[0];
+            assert!(
+                g.shapers.iter().any(|s| s.source == ir::Source::Pressure),
+                "SetMpeCurve must populate Pressure shaper in Part.plan"
+            );
+        }
+        rack.play(Event::midi1(0xD0, 32, 0));
+        rack.play(note_on(60));
+        let boosted_audio = pump(&mut rack, &mut audio, 4);
+        let boosted_rms = rms(&boosted_audio);
+        assert!(
+            boosted_rms > linear_rms * 1.8,
+            "SetMpeCurve must genuinely alter audio: linear_rms={linear_rms}, boosted_rms={boosted_rms}"
+        );
+        // Undo SetMpeCurve restores exact prior mpe_curve & raw Pressure source
+        assert!(rack.undo_edit(0).is_some());
+        assert_eq!(
+            rack.editor_snapshot(0).unwrap().mpe_curve,
+            [0.0, 0.25, 0.5, 0.75, 1.0]
+        );
+
+        // 5. Undo fidelity: RemoveBus restores incoming sends from other buses
+        assert!(
+            rack.apply_editor_op(
+                0,
+                0,
+                EditOp::AddBus {
+                    name: "FX Bus 1".to_owned(),
+                },
+            )
+            .is_some()
+        );
+        assert!(
+            rack.apply_editor_op(
+                0,
+                0,
+                EditOp::AddBus {
+                    name: "FX Bus 2".to_owned(),
+                },
+            )
+            .is_some()
+        );
+        {
+            let p = rack.parts[0].as_mut().unwrap();
+            let mut plan = (**p.plan.as_ref().unwrap()).clone();
+            plan.buses[0].sends = vec![
+                ir::BusSend {
+                    bus: 1,
+                    level: 0.7,
+                    post_fader: true,
+                    pre_fx: false,
+                    pan: 0.0,
+                },
+                ir::BusSend {
+                    bus: 2,
+                    level: 0.4,
+                    post_fader: true,
+                    pre_fx: false,
+                    pan: 0.0,
+                },
+            ];
+            p.plan = Some(Arc::new(plan));
+        }
+        assert!(
+            rack.apply_editor_op(0, 0, EditOp::RemoveBus { bus: 1 })
+                .is_some()
+        );
+        {
+            let sends = &rack.parts[0].as_ref().unwrap().plan.as_ref().unwrap().buses[0].sends;
+            assert_eq!(sends.len(), 1);
+            assert_eq!(sends[0].bus, 1);
+        }
+        assert!(rack.undo_edit(0).is_some());
+        {
+            let sends = &rack.parts[0].as_ref().unwrap().plan.as_ref().unwrap().buses[0].sends;
+            assert_eq!(
+                sends.len(),
+                2,
+                "RemoveBus Undo must restore incoming sends!"
+            );
+            assert_eq!(sends[0].bus, 1);
+            assert!((sends[0].level - 0.7).abs() < 1e-6);
+            assert_eq!(sends[1].bus, 2);
+            assert!((sends[1].level - 0.4).abs() < 1e-6);
+        }
+
+        // 6. Undo fidelity: Tempo-synced LFO restores exact ir::Rate::Beats (NOT fixed Hz!)
+        assert!(
+            rack.apply_editor_op(
+                0,
+                0,
+                EditOp::AddLfo {
+                    group: 0,
+                    wave: 0,
+                    rate_hz: 2.0,
+                },
+            )
+            .is_some()
+        );
+        {
+            let p = rack.parts[0].as_mut().unwrap();
+            let mut plan = (**p.plan.as_ref().unwrap()).clone();
+            plan.groups[0].lfos[0].rate = ir::Rate::Beats(0.5);
+            p.plan = Some(Arc::new(plan));
+        }
+        assert!(
+            rack.apply_editor_op(
+                0,
+                0,
+                EditOp::SetGroupLfo {
+                    group: 0,
+                    lfo: 0,
+                    wave: 1,
+                    rate_hz: 7.5,
+                    fade_ms: 10.0,
+                    phase: 0.25,
+                    free_clock: true,
+                },
+            )
+            .is_some()
+        );
+        assert!(rack.undo_edit(0).is_some());
+        assert_eq!(
+            rack.parts[0]
+                .as_ref()
+                .unwrap()
+                .plan
+                .as_ref()
+                .unwrap()
+                .groups[0]
+                .lfos[0]
+                .rate,
+            ir::Rate::Beats(0.5),
+            "tempo-synced LFO Undo must preserve exact ir::Rate::Beats"
+        );
+
+        // 7. SaveDelta clears modified/dirty state, and companion .kontra.delta recalls on fresh load!
+        assert!(rack.parts[0].as_ref().unwrap().modified);
+        assert!(!rack.editor_snapshot(0).unwrap().delta_saved);
+        let saved_path = rack.save_delta(0, None).expect("save companion delta");
+        assert!(saved_path.is_file());
+        assert!(
+            !rack.parts[0].as_ref().unwrap().modified,
+            "SaveDelta must clear Part.modified"
+        );
+        assert!(
+            rack.editor_snapshot(0).unwrap().delta_saved,
+            "SaveDelta must mark EditorSnapshot.delta_saved = true"
+        );
+
+        // Companion recall onto a clean instrument with the same base path replays edits & stays clean!
+        let (mut rack2, mut audio2) = build_rack_with_sine("workbench_p1_recall");
+        if let Some(Some(p)) = rack2.parts.get_mut(0) {
+            p.path = Some(base_file);
+            p.modified = false;
+        }
+        let replayed = rack2.load_companion_delta(0);
+        pump(&mut rack2, &mut audio2, 2);
+        assert!(replayed > 0, "companion .kontra.delta must replay on load");
+        assert!(!rack2.parts[0].as_ref().unwrap().modified);
+        assert!(rack2.editor_snapshot(0).unwrap().delta_saved);
+        assert_eq!(
+            rack2.editor_snapshot(0).unwrap().zones[0].slices,
+            vec![0, 4000, 8000, 12_000]
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

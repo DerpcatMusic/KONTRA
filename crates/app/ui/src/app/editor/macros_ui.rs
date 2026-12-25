@@ -12,21 +12,43 @@ use morf_kit_entry::{EntryOpts, entry};
 
 use super::super::Action;
 use super::widgets::{
-    WorkbenchUiState, emit_edit, kit_btn_primary, kit_btn_soft, kit_knob_val, kit_slider_val,
+    WorkbenchUiState, drag_tx_id, emit_edit, kit_btn_primary, kit_btn_soft, kit_knob_val,
+    kit_slider_val,
 };
 
-const MACRO_TARGETS: [&str; 10] = [
-    "inst.volume",
-    "inst.pan",
-    "inst.tune",
-    "group.0.volume",
-    "group.0.tune",
-    "group.0.env.attack",
-    "group.0.env.release",
-    "fx.0.cutoff",
-    "fx.0.resonance",
-    "fx.0.mix",
+const MACRO_TARGET_LABELS: [&str; 10] = [
+    "Instrument Volume (dB)",
+    "Instrument Pan",
+    "Instrument Tune (st)",
+    "Group 1 Volume (dB)",
+    "Group 1 Tune (st)",
+    "Group 1 Env Attack (ms)",
+    "Group 1 Env Release (ms)",
+    "Group 1 FX 1 Cutoff / P1",
+    "Group 1 FX 1 Reso / P2",
+    "Insert FX 1 Mix / P1",
 ];
+
+const MACRO_TARGET_IDS: [&str; 10] = [
+    "editor:instrument.volume_db",
+    "editor:instrument.pan",
+    "editor:instrument.tune",
+    "editor:group.0.volume_db",
+    "editor:group.0.tune",
+    "editor:group.0.env.attack_ms",
+    "editor:group.0.env.release_ms",
+    "editor:fx.group.0.0.param.0",
+    "editor:fx.group.0.0.param.1",
+    "editor:fx.inserts.0.param.0",
+];
+
+fn display_macro_target(target_id: &str) -> &str {
+    MACRO_TARGET_IDS
+        .iter()
+        .position(|&id| id == target_id)
+        .and_then(|idx| MACRO_TARGET_LABELS.get(idx).copied())
+        .unwrap_or(target_id)
+}
 
 #[allow(clippy::too_many_lines)]
 pub(super) fn view(
@@ -87,7 +109,7 @@ pub(super) fn view(
     let mut page: Vec<El> = vec![header];
 
     // --- 2. Live Preview of Auto-Macro Performance View ---
-    page.push(performance_preview(ui, t, snap, part, state));
+    page.push(performance_preview(ui, t, snap, part, state, out));
 
     // --- 3. Selected Macro 1-to-N Binding Editor ---
     if let Some(m) = snap
@@ -109,6 +131,7 @@ fn performance_preview(
     snap: &EditorSnapshot,
     part: usize,
     state: &mut WorkbenchUiState,
+    out: &mut Vec<Action>,
 ) -> El {
     if snap.macros.is_empty() {
         return section(
@@ -146,7 +169,17 @@ fn performance_preview(
             None,
         );
         if mv_chg {
-            state.macro_live_vals.insert(m.index, mv_val as f32);
+            let val = mv_val as f32;
+            state.macro_live_vals.insert(m.index, val);
+            emit_edit(
+                out,
+                part,
+                drag_tx_id(part, 20, m.index, 0),
+                EditOp::SetMacroValue {
+                    macro_index: m.index,
+                    value: val,
+                },
+            );
         }
 
         let sel_id = format!("ed-{part}-macro-sel-{}", m.index);
@@ -191,7 +224,7 @@ fn macro_binding_editor(
         t,
         &format!("ed-{part}-macro-bind-tgt"),
         &mut state.macro_bind_target_idx,
-        &MACRO_TARGETS,
+        &MACRO_TARGET_LABELS,
     );
 
     let (min_el, min_val, min_chg) = kit_slider_val(
@@ -222,10 +255,10 @@ fn macro_binding_editor(
     let (bind_el, bind_hit) =
         kit_btn_soft(ui, t, format!("ed-{part}-macro-bind-add"), "+ Bind Target");
     if bind_hit {
-        let target_id = MACRO_TARGETS
+        let target_id = MACRO_TARGET_IDS
             .get(state.macro_bind_target_idx)
             .copied()
-            .unwrap_or("inst.volume")
+            .unwrap_or("editor:instrument.volume_db")
             .to_owned();
         emit_edit(
             out,
@@ -244,7 +277,7 @@ fn macro_binding_editor(
     for b in &m.bindings {
         binding_rows.push(bar(
             t,
-            [label(t, &b.target_id)
+            [label(t, display_macro_target(&b.target_id))
                 .ty(Type::Caption)
                 .face(Face::Mono)
                 .tone(Tone::Ink)
