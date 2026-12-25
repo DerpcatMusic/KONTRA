@@ -1,22 +1,16 @@
-//! List rows, hierarchy tree rows, anchored popovers, and borderless dropdown
-//! menus built on the shared `action_menu`.
+//! List rows, anchored popovers, and borderless dropdown menus built on
+//! `morf_kit_overlay::action_menu_at`.
 
-use morf::geometry::Point;
 use morf::prelude::*;
-use morf_kit::{Role, Type, container, label};
+use morf_kit::{Type, container, label, plate};
 use morf_kit_overlay::{MenuItem, MenuPlace, action_menu_at, heading, item, row_id};
 
-use crate::controls::{control_chrome, control_emph, control_tone, icon_button, latch};
+use crate::controls::{control_chrome, control_emph, control_tone, icon_button};
 use crate::icons::{Icon, glyph};
-use crate::layout::{
-    Response, a11y_button, activated, color_box, dim, hstrip, htight, ink_cap, on_plane, on_raised,
-};
-use crate::tokens::{
-    CONTROL, INSET, MARK, NOTCH, SMALL, SPACE, TEXT, TIGHT, edges, ink, kit, secondary,
-};
+use crate::layout::{Response, a11y_button, activated, dim, hstrip, htight, ink_cap};
+use crate::tokens::{CONTROL, NOTCH, SMALL, SPACE, TEXT, TIGHT, edges, ink, kit, secondary};
 
 /// Clickable list row with optional left colour mark, label, detail, and tonal selection.
-#[allow(clippy::too_many_arguments)]
 pub fn list_row(
     ui: &mut Ui,
     id: impl Into<Id>,
@@ -28,7 +22,10 @@ pub fn list_row(
     let changed = activated(ui, id.as_str());
     let tone = control_tone(ui, id.as_str(), selected);
     let edge = dot
-        .map_or_else(|| block(NOTCH, CONTROL), |c| color_box(NOTCH, CONTROL, c))
+        .map_or_else(
+            || block(NOTCH, CONTROL),
+            |c| plate(c, []).w(NOTCH).h(CONTROL),
+        )
         .shrink(0);
     let mut items = vec![
         edge,
@@ -60,74 +57,7 @@ pub fn list_row(
     }
 }
 
-/// Indented hierarchy row (`Part -> Group -> Zone`) with optional mute/solo latches.
-#[allow(clippy::too_many_arguments)]
-pub fn tree_row(
-    ui: &mut Ui,
-    id: &str,
-    depth: usize,
-    title_text: &str,
-    badge_text: &str,
-    row_accent: Color,
-    selected: bool,
-    muted: Option<bool>,
-    solo: Option<bool>,
-) -> (El, bool, Option<bool>, Option<bool>) {
-    let clicked = activated(ui, id);
-    let mut mute_out = None;
-    let mut solo_out = None;
-    let indent = INSET * (depth as f32);
-    let mut items = vec![
-        color_box(MARK, TEXT, row_accent).shrink(0),
-        ink_cap(title_text.to_owned())
-            .lines(1)
-            .min_w(0)
-            .grow(1.0)
-            .tip(title_text.to_owned()),
-    ];
-    if !badge_text.is_empty() {
-        items.push(dim(badge_text.to_owned()).lines(1).shrink(0));
-    }
-    if let Some(m) = muted {
-        let r = latch(ui, format!("{id}-m"), "M", "Mute group", m);
-        if r.changed {
-            mute_out = Some(!m);
-        }
-        items.push(r.el);
-    }
-    if let Some(s) = solo {
-        let r = latch(ui, format!("{id}-s"), "S", "Solo group", s);
-        if r.changed {
-            solo_out = Some(!s);
-        }
-        items.push(r.el);
-    }
-    let row_el = htight(items)
-        .pad(edges(TIGHT, SPACE, TIGHT, SPACE + indent))
-        .radius(NOTCH)
-        .align_self(Align::Stretch)
-        .min_h(CONTROL);
-    let surface = if selected {
-        on_raised(row_el)
-    } else {
-        on_plane(Role::Group, row_el)
-    };
-    (
-        control_chrome(
-            ui,
-            id.into(),
-            surface,
-            control_emph(selected),
-            a11y_button(title_text),
-        ),
-        clicked,
-        mute_out,
-        solo_out,
-    )
-}
-
-/// Opens or closes the menu `id` on a `hit` of its trigger. Returns whether it is open; the menu
-/// closes itself on a pick, Escape or a press outside.
+/// Opens or closes the menu `id` on a `hit` of its trigger.
 pub fn toggle_menu(open: &mut Option<String>, id: &str, hit: bool) -> bool {
     if hit {
         *open = (open.as_deref() != Some(id)).then(|| id.to_owned());
@@ -152,13 +82,11 @@ pub fn popup(anchor: &str, content: El) -> El {
         .id(format!("{anchor}-popup"))
 }
 
-/// Short labels, such as channels, go in columns.
 fn columns(items: &[&str]) -> usize {
     let short = items.len() > 8 && items.iter().all(|i| i.chars().count() <= 4);
     if short { 4 } else { 1 }
 }
 
-/// The look of a menu row: quiet, and tonal when selected.
 fn row_face(ui: &mut Ui, id: Id, name: &str, selected: bool, centered: bool) -> El {
     let tone = control_tone(ui, id.as_str(), selected);
     let face = row![
@@ -194,8 +122,9 @@ fn choices(
         .enumerate()
         .map(|(i, name)| {
             let on = selected == Some(i);
-            let face = row_face(ui, row_id(anchor, i), name, on, centered);
-            item(*name, i).selected(on).face(face)
+            item(*name, i)
+                .selected(on)
+                .face(row_face(ui, row_id(anchor, i), name, on, centered))
         })
         .collect()
 }
@@ -216,19 +145,6 @@ pub fn menu(
     Response { changed, el }
 }
 
-/// A [`menu`] of commands at the pointer. Add it to the element that `at` is measured in.
-pub fn menu_at(
-    ui: &mut Ui,
-    open: &mut bool,
-    id: &str,
-    at: Point,
-    items: &[&str],
-) -> Response<Option<usize>> {
-    let rows = choices(ui, id, items, None);
-    let (el, changed) = action_menu_at(ui, &kit(), id, MenuPlace::at(at), open, rows);
-    Response { changed, el }
-}
-
 /// The [`menu`] of `anchor` while `open` names it.
 pub fn named_menu(
     ui: &mut Ui,
@@ -239,11 +155,25 @@ pub fn named_menu(
 ) -> Response<Option<usize>> {
     let mut shown = open.as_deref() == Some(anchor);
     let was = shown;
-    let menu = menu(ui, &mut shown, anchor, items, selected);
+    let res = menu(ui, &mut shown, anchor, items, selected);
     if was && !shown {
         *open = None;
     }
-    menu
+    res
+}
+
+fn wrap_dropdown(
+    trigger: El,
+    pop: Option<El>,
+    changed: Option<usize>,
+    fill: bool,
+) -> Response<Option<usize>> {
+    let el = match pop {
+        Some(m) if fill => stack![trigger, m].w(Len::Pct(100.0)).min_w(0),
+        Some(m) => stack![trigger, m].shrink(0),
+        None => trigger,
+    };
+    Response { changed, el }
 }
 
 /// Trigger button + anchored popup menu. Item ids are `{id}:{idx}`.
@@ -256,11 +186,7 @@ pub fn dropdown(
     selected: Option<usize>,
 ) -> Response<Option<usize>> {
     let (trigger, pop, changed) = trigger_menu_parts(ui, open, id, face, (items, selected), false);
-    let el = match pop {
-        Some(m) => stack![trigger, m].shrink(0),
-        None => trigger,
-    };
-    Response { changed, el }
+    wrap_dropdown(trigger, pop, changed, false)
 }
 
 /// Like [`dropdown`], returning trigger and open popup separately for modal hoisting.
@@ -292,11 +218,7 @@ pub fn select(
         (items, selected),
         true,
     );
-    let el = match pop {
-        Some(m) => stack![trigger, m].w(Len::Pct(100.0)).min_w(0),
-        None => trigger,
-    };
-    Response { changed, el }
+    wrap_dropdown(trigger, pop, changed, true)
 }
 
 fn trigger_menu_parts(

@@ -1762,7 +1762,8 @@ fn entry(
             if ui.focused(&field) {
                 let text = &entry.text;
                 let byte = |c: usize| text.char_indices().nth(c).map_or(text.len(), |(b, _)| b);
-                kit::entry_select(ui, &field, byte(from), byte(to));
+                let st = ui.local::<morf_kit_entry::EntryState>(&field);
+                (st.anchor, st.caret) = (byte(from), byte(to));
                 entry.pending = None;
             } else {
                 ui.focus(&field);

@@ -31,7 +31,7 @@ use crate::Pictures;
 use crate::keyboard::{self, Keys, note_name};
 use crate::kit::{
     self, Icon, Response, Role, Tone, button, dim, hstrip, htight, icon_button, mono_cap, on_plane,
-    rule, scrim_backdrop, section, strip, tab, tone_box,
+    rule, scrim_backdrop, section, strip, tab,
 };
 use crate::theme::{CONTROL, HAIR, MARK, SIDEBAR, SPACE, TEXT, TIGHT, secondary};
 use kontra_design::{a11y_role, activated};
@@ -120,6 +120,8 @@ pub struct App {
     /// Settings, About and Diagnostics.
     pub shell: Shell,
     pub surfaces: Surfaces,
+    /// Per-instance UI colour look (never shared via process-global state).
+    pub look: crate::theme::Look,
 }
 
 /// Where the surfaces of [`App::shell`] show.
@@ -752,8 +754,12 @@ pub enum Action {
 
 /// The editor for `app`, and what the user did.
 pub fn view(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
+    kontra_design::with_look(app.look, || view_inner(ui, app))
+}
+
+fn view_inner(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
     let mut out = Vec::new();
-    crate::theme::sync(ui);
+    app.look.sync(ui);
     match ui
         .rect("kontra-root")
         .map(|r| f64::from(r.w))
@@ -959,22 +965,45 @@ fn edge(ui: &mut Ui) -> El {
     } else {
         Tone::Hairline
     };
-    row![tone_box(HAIR, Len::Pct(100.), tone)]
-        .justify(Justify::Center)
-        .w(2. * TIGHT + HAIR)
-        .h(Len::Pct(100.))
-        .shrink(0)
-        .cursor(Cursor::EwResize)
-        .tip("Drag to widen the browser, double-click to reset")
-        .a11y(a11y_role("Resize the browser", "separator", None))
-        .id("browser-edge")
+    row![
+        morf_kit::plate(kontra_design::kit().tone(tone), [])
+            .w(HAIR)
+            .h(Len::Pct(100.))
+    ]
+    .justify(Justify::Center)
+    .w(2. * TIGHT + HAIR)
+    .h(Len::Pct(100.))
+    .shrink(0)
+    .cursor(Cursor::EwResize)
+    .tip("Drag to widen the browser, double-click to reset")
+    .a11y(a11y_role("Resize the browser", "separator", None))
+    .id("browser-edge")
+}
+
+fn master_level_bar(level: f32) -> El {
+    let pal = kontra_design::palette(kontra_design::LookSet::Kontra);
+    let norm = level.clamp(0.0, 1.0);
+    let color = if norm > 0.99 { pal.danger } else { pal.accent };
+    on_plane(
+        Role::Inset,
+        row![
+            morf_kit::plate(color, []).w(0.0).h(Len::Fill).flex(norm),
+            spacer().flex(1.0 - norm),
+        ]
+        .align(Align::Stretch),
+    )
+    .pass_through()
+    .size(TEXT * 4., MARK)
+    .id("master-level")
 }
 
 fn loading_bar(app: &App) -> El {
     if app.loading.is_none() {
         return rule();
     }
-    tone_box(Len::Pct(100.), HAIR, Tone::Ink)
+    morf_kit::plate(kontra_design::kit().tone(Tone::Ink), [])
+        .w(Len::Pct(100.))
+        .h(HAIR)
         .shrink(0)
         .a11y(a11y_role("Loading", "progressbar", None))
 }
@@ -1228,7 +1257,7 @@ fn header(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
             .reserve("188% · -88.8 dB")
             .lines(1)
             .shrink(0),
-        kontra_design::bar_meter(ui, "master-level", app.level as f32, TEXT * 4., MARK).shrink(0),
+        master_level_bar(app.level as f32).shrink(0),
         spacer().w(SPACE).shrink(0),
         mixer.el,
         keyboard.el,

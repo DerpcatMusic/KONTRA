@@ -22,7 +22,7 @@ use morf_kit_mod::{
 
 use super::super::Action;
 use super::widgets::{
-    EditorVal, WorkbenchUiState, drag_tx_id, emit_edit, kit_btn_ghost, kit_btn_primary, kit_slider,
+    WorkbenchUiState, drag_tx_id, emit_edit, kit_btn_ghost, kit_btn_primary, kit_slider_val,
     selected_group, target_groups,
 };
 
@@ -419,18 +419,16 @@ pub(super) fn view(
             ModPolarity::Bipolar => (-1.0, 1.0),
             ModPolarity::Unipolar => (0.0, 1.0),
         };
-        let mut depth_v = EditorVal::new(
+        let (depth_el, depth_val, depth_chg) = kit_slider_val(
+            ui,
+            t,
             format!("ed-{part}-mod-r-{}-depth", r.index),
-            format!("{} to {} depth", r.source, r.target),
+            "Depth",
             f64::from(r.depth),
-            min_d,
-            max_d,
-            0.0,
+            (min_d, max_d, 0.0, 0),
             &depth_text,
-        )
-        .bipolar(pol == ModPolarity::Bipolar);
-        let depth_el = kit_slider(ui, t, &mut depth_v, "Depth", &depth_text, None);
-        if depth_v.changed {
+        );
+        if depth_chg {
             emit_edit(
                 out,
                 part,
@@ -438,7 +436,7 @@ pub(super) fn view(
                 EditOp::SetModRouteDepth {
                     group: grp,
                     route: r.index,
-                    depth: depth_v.value as f32,
+                    depth: depth_val as f32,
                 },
             );
         }

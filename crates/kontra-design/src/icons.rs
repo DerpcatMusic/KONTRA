@@ -9,7 +9,7 @@ use morf_kit::{Ink, Shape, Tone, art};
 use morf_kit_controls::s2_glyph;
 use morf_kit_data::S2Icon;
 
-use crate::tokens::{kit, kit_with_ink, resolve_fill};
+use crate::tokens::{kit, resolve_fill};
 
 /// The icons KONTRA's chrome displays.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -193,7 +193,8 @@ pub fn glyph(ic: Icon, size: f32, ink: Fill, active: bool) -> El {
     if let Some(s2) = ic.to_s2(active) {
         return s2_glyph(&kit(), s2, color, size).shrink(0);
     }
-    let t = kit_with_ink(color);
+    let mut t = kit();
+    t.color.ink = color;
     art(&t, ic.shapes(size), (16.0, 16.0), (size, size), false).shrink(0)
 }
 

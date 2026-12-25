@@ -15,6 +15,7 @@ use std::sync::Arc;
 use kontra_protocol::edit::{EditOp, EditScope, EditorSelection, EditorSnapshot, EditorZone};
 use morf::prelude::*;
 use morf_kit::AxisScale;
+use morf_kit::behavior::{Cx, PanZoom, Span as PanSpan, View as PanView};
 use morf_kit::container::{bar, card, group, section, strip, strip_nowrap, well};
 use morf_kit::{Face, Role, Skin, Tokens, Tone, Type, activated, label};
 use morf_kit_controls::{ToggleStyle, segmented};
@@ -24,8 +25,8 @@ use morf_kit_entry::{EntryOpts, entry};
 
 use super::super::Action;
 use super::widgets::{
-    EditorVal, WorkbenchUiState, drag_tx_id, emit_edit, kit_btn_danger, kit_btn_ghost,
-    kit_btn_primary, kit_btn_soft, kit_mix_knobs, kit_slider, kit_toggle, plot_style,
+    WorkbenchUiState, drag_tx_id, emit_edit, kit_btn_danger, kit_btn_ghost, kit_btn_primary,
+    kit_btn_soft, kit_mix_knobs, kit_slider_val as zone_slider, kit_toggle, plot_style,
     selected_group,
 };
 use crate::keyboard::note_name;
@@ -409,12 +410,39 @@ fn build_wave_loop_slice_editor(
     let frames = zone.end.max(zone.loop_end).max(1);
     let frames_f = f64::from(frames);
     let time_axis = AxisScale::linear(0.0, frames_f);
+    let plot_id = format!("ed-{part}-wave-plot-{}", zone.index);
+
+    // Reset horizontal viewport when switching to a different group/zone.
+    let zone_key = (grp, zone.index);
+    if state.wave_view_zone != Some(zone_key) {
+        state.wave_view = PanView::default();
+        state.wave_view_zone = Some(zone_key);
+    }
+
+    // Interactive horizontal zoom/pan via `morf_kit::behavior::PanZoom` (Ctrl/Cmd+wheel
+    // pointer-anchored zoom, wheel / Shift+wheel pan, middle/Alt-drag pan, double-click fit).
+    let pan_zoom = PanZoom::timeline(PanSpan::UNIT).min_span(0.02);
+    let _ = Cx::new(ui).run(plot_id.as_str(), &pan_zoom, &mut state.wave_view);
+
+    let (fit_el, fit_hit) =
+        kit_btn_ghost(ui, t, format!("ed-{part}-wave-fit-{}", zone.index), "Fit");
+    if fit_hit {
+        state.wave_view = PanView::default();
+    }
+
+    let view_lo = state.wave_view.x.lo.clamp(0.0, 1.0) as f32;
+    let view_hi = state.wave_view.x.hi.clamp(f64::from(view_lo) + 1e-4, 1.0) as f32;
+    let zoom_factor = (1.0 / (view_hi - view_lo).max(0.02)).max(1.0);
 
     // 1. Real waveform display from cached `EditorZone.peaks: Arc<[f32]>` via `morf_kit_data`
     let spans: Arc<[Span]> = if zone.peaks.is_empty() {
         Arc::from([[0.0, 0.0, 0.0, 0.0]])
     } else {
-        reduce(&zone.peaks, zone.peaks.len().clamp(32, 256))
+        let len = zone.peaks.len();
+        let i0 = ((f64::from(view_lo) * len as f64).floor() as usize).min(len.saturating_sub(1));
+        let i1 = ((f64::from(view_hi) * len as f64).ceil() as usize).clamp(i0 + 1, len);
+        let slice = zone.peaks.get(i0..i1).unwrap_or(&zone.peaks);
+        reduce(slice, slice.len().clamp(32, 256))
     };
     let wave_el = waveform(t, spans)
         .peak(Tone::Accent)
@@ -453,7 +481,10 @@ fn build_wave_loop_slice_editor(
         zone.peaks.iter().copied().collect()
     });
     let plot = Plot {
-        view: PlotView::default(),
+        view: PlotView {
+            time: [view_lo, view_hi],
+            ..PlotView::default()
+        },
         points: marker_points,
         evaluate: Box::new(|_| 0.5),
         signal: Some(PlotSignal::Wave {
@@ -467,51 +498,57 @@ fn build_wave_loop_slice_editor(
         head: Some(state.wave_slice_norm),
         ..Plot::default()
     };
-    let plot_el = signal_plot(
-        &format!("ed-{part}-wave-plot-{}", zone.index),
-        plot_style(t, Tone::Accent),
-        plot,
-    )
-    .h(t.size.control * 5.0);
+    let plot_h = t.size.control * 5.0;
+    let plot_el = signal_plot(&plot_id, plot_style(t, Tone::Accent), plot)
+        .min_h(plot_h)
+        .h(plot_h)
+        .shrink(0);
+    let zoom_bar = bar(
+        t,
+        [label(
+            t,
+            format!("Zoom {zoom_factor:.1}× · Ctrl+wheel zoom · wheel pan · double-click fit"),
+        )
+        .ty(Type::Caption)
+        .tone(Tone::Dim)
+        .el()],
+        if zoom_factor > 1.02 {
+            vec![fit_el]
+        } else {
+            Vec::new()
+        },
+    );
 
     // 3. Interactive Sample Start / End sliders -> `SetZoneSampleStart`
-    let mut start_v = EditorVal::new(
-        format!("ed-{part}-z-{}-start", zone.index),
-        "Sample Start",
-        f64::from(zone.start),
-        0.0,
-        frames_f,
-        0.0,
-        format!("{} fr", zone.start),
-    );
-    let mut end_v = EditorVal::new(
-        format!("ed-{part}-z-{}-end", zone.index),
-        "Sample End",
-        f64::from(zone.end),
-        1.0,
-        frames_f.max(1.0),
-        frames_f.max(1.0),
-        format!("{} fr", zone.end),
-    );
-    let start_el = kit_slider(
+    let z = zone.index;
+    let (start_el, s_val, s_chg) = zone_slider(
         ui,
         t,
-        &mut start_v,
+        format!("ed-{part}-z-{z}-start"),
         "Start",
+        f64::from(zone.start),
+        (0.0, frames_f, 0.0, 0),
         &format!("{}", zone.start),
-        None,
     );
-    let end_el = kit_slider(ui, t, &mut end_v, "End", &format!("{}", zone.end), None);
-    if start_v.changed || end_v.changed {
-        let s = (start_v.value.round().max(0.0) as u32).min(frames);
-        let e = (end_v.value.round().max(1.0) as u32).max(s + 1);
+    let (end_el, e_val, e_chg) = zone_slider(
+        ui,
+        t,
+        format!("ed-{part}-z-{z}-end"),
+        "End",
+        f64::from(zone.end),
+        (1.0, frames_f.max(1.0), frames_f.max(1.0), 0),
+        &format!("{}", zone.end),
+    );
+    if s_chg || e_chg {
+        let s = (s_val.round().max(0.0) as u32).min(frames);
+        let e = (e_val.round().max(1.0) as u32).max(s + 1);
         emit_edit(
             out,
             part,
-            drag_tx_id(part, 12, grp, zone.index),
+            drag_tx_id(part, 12, grp, z),
             EditOp::SetZoneSampleStart {
                 group: grp,
-                zone: zone.index,
+                zone: z,
                 start: s,
                 end: e,
             },
@@ -523,7 +560,7 @@ fn build_wave_loop_slice_editor(
     let mode_seg = segmented(
         ui,
         t,
-        &format!("ed-{part}-z-{}-loop-mode", zone.index),
+        &format!("ed-{part}-z-{z}-loop-mode"),
         &mut state.wave_loop_mode,
         &LOOP_MODES,
     )
@@ -533,7 +570,7 @@ fn build_wave_loop_slice_editor(
     let (zcross_el, zcross_hit) = kit_toggle(
         ui,
         t,
-        format!("ed-{part}-z-{}-zcross", zone.index),
+        format!("ed-{part}-z-{z}-zcross"),
         "Zero-Cross Snap",
         state.wave_zero_cross_snap,
         ToggleStyle::latch(Tone::Accent),
@@ -542,70 +579,41 @@ fn build_wave_loop_slice_editor(
         state.wave_zero_cross_snap = !state.wave_zero_cross_snap;
     }
 
-    let mut l_start_v = EditorVal::new(
-        format!("ed-{part}-z-{}-lstart", zone.index),
+    let (ls_el, ls_val, ls_chg) = zone_slider(
+        ui,
+        t,
+        format!("ed-{part}-z-{z}-lstart"),
         "Loop Start",
         f64::from(zone.loop_start),
-        0.0,
-        frames_f,
-        0.0,
-        format!("{} fr", zone.loop_start),
+        (0.0, frames_f, 0.0, 0),
+        &format!("{}", zone.loop_start),
     );
-    let mut l_end_v = EditorVal::new(
-        format!("ed-{part}-z-{}-lend", zone.index),
+    let (le_el, le_val, le_chg) = zone_slider(
+        ui,
+        t,
+        format!("ed-{part}-z-{z}-lend"),
         "Loop End",
         f64::from(zone.loop_end),
-        0.0,
-        frames_f,
-        0.0,
-        format!("{} fr", zone.loop_end),
+        (0.0, frames_f, 0.0, 0),
+        &format!("{}", zone.loop_end),
     );
-    let mut l_xfade_v = EditorVal::new(
-        format!("ed-{part}-z-{}-lxfade", zone.index),
+    let (lx_el, lx_val, lx_chg) = zone_slider(
+        ui,
+        t,
+        format!("ed-{part}-z-{z}-lxfade"),
         "Loop Xfade",
         f64::from(zone.loop_crossfade),
-        0.0,
-        (frames_f * 0.25).max(16.0),
-        0.0,
-        format!("{} fr", zone.loop_crossfade),
-    );
-    let ls_el = kit_slider(
-        ui,
-        t,
-        &mut l_start_v,
-        "Loop Start",
-        &format!("{}", zone.loop_start),
-        None,
-    );
-    let le_el = kit_slider(
-        ui,
-        t,
-        &mut l_end_v,
-        "Loop End",
-        &format!("{}", zone.loop_end),
-        None,
-    );
-    let lx_el = kit_slider(
-        ui,
-        t,
-        &mut l_xfade_v,
-        "Loop Xfade",
+        (0.0, (frames_f * 0.25).max(16.0), 0.0, 0),
         &format!("{}", zone.loop_crossfade),
-        None,
     );
 
-    if l_start_v.changed
-        || l_end_v.changed
-        || l_xfade_v.changed
-        || zcross_hit
-        || state.wave_loop_mode != prev_mode
-    {
+    if ls_chg || le_chg || lx_chg || zcross_hit || state.wave_loop_mode != prev_mode {
         let (mut ls, mut le) = if state.wave_loop_mode == 0 {
             (0u32, 0u32)
         } else {
-            let s = (l_start_v.value.round().max(0.0) as u32).min(frames);
-            let e = (l_end_v.value.round().max(0.0) as u32)
-                .max(if state.wave_loop_mode != 0 && l_end_v.value <= 0.0 {
+            let s = (ls_val.round().max(0.0) as u32).min(frames);
+            let e = (le_val.round().max(0.0) as u32)
+                .max(if state.wave_loop_mode != 0 && le_val <= 0.0 {
                     frames
                 } else {
                     s
@@ -622,38 +630,30 @@ fn build_wave_loop_slice_editor(
         emit_edit(
             out,
             part,
-            drag_tx_id(part, 13, grp, zone.index),
+            drag_tx_id(part, 13, grp, z),
             EditOp::SetZoneLoop {
                 group: grp,
-                zone: zone.index,
+                zone: z,
                 start: ls,
                 end: le,
-                crossfade: l_xfade_v.value.round().max(0.0) as u32,
+                crossfade: lx_val.round().max(0.0) as u32,
                 zero_crossing_snap: state.wave_zero_cross_snap,
             },
         );
     }
 
     // 5. Slice Markers -> `SetZoneSlice`
-    let mut slice_pos_v = EditorVal::new(
-        format!("ed-{part}-z-{}-slice-pos", zone.index),
-        "Slice Cursor",
-        f64::from(state.wave_slice_norm),
-        0.01,
-        0.99,
-        0.5,
-        format!("{:.0}%", state.wave_slice_norm * 100.0),
-    );
-    let slice_pos_el = kit_slider(
+    let (slice_pos_el, sp_val, sp_chg) = zone_slider(
         ui,
         t,
-        &mut slice_pos_v,
+        format!("ed-{part}-z-{z}-slice-pos"),
         "Slice At",
+        f64::from(state.wave_slice_norm),
+        (0.01, 0.99, 0.5, 0),
         &format!("{:.0}%", state.wave_slice_norm * 100.0),
-        None,
     );
-    if slice_pos_v.changed {
-        state.wave_slice_norm = slice_pos_v.value as f32;
+    if sp_chg {
+        state.wave_slice_norm = sp_val as f32;
     }
 
     let (add_slice_el, add_slice_hit) = kit_btn_soft(
@@ -780,7 +780,7 @@ fn build_wave_loop_slice_editor(
     );
 
     let mut body = vec![
-        well(t, [plot_el, wave_el]),
+        well(t, [plot_el, wave_el, zoom_bar]),
         strip(t, [start_el, end_el]),
         bar(t, [mode_seg], [zcross_el]),
         strip(t, [ls_el, le_el, lx_el]),
@@ -806,105 +806,81 @@ fn build_zone_inspector(
     zone: &EditorZone,
     out: &mut Vec<Action>,
 ) -> El {
+    let z = zone.index;
     // Key Range & Root -> `SetZoneKeyRange`
-    let mut k_lo = EditorVal::new(
-        format!("ed-{part}-z-{}-klo", zone.index),
+    let (klo_el, klo_v, klo_c) = zone_slider(
+        ui,
+        t,
+        format!("ed-{part}-z-{z}-klo"),
         "Key Lo",
         f64::from(zone.key_lo),
-        0.0,
-        127.0,
-        0.0,
-        note_name(zone.key_lo),
-    )
-    .steps(127);
-    let mut k_hi = EditorVal::new(
-        format!("ed-{part}-z-{}-khi", zone.index),
+        (0.0, 127.0, 0.0, 127),
+        &note_name(zone.key_lo),
+    );
+    let (khi_el, khi_v, khi_c) = zone_slider(
+        ui,
+        t,
+        format!("ed-{part}-z-{z}-khi"),
         "Key Hi",
         f64::from(zone.key_hi),
-        0.0,
-        127.0,
-        127.0,
-        note_name(zone.key_hi),
-    )
-    .steps(127);
-    let mut root_v = EditorVal::new(
-        format!("ed-{part}-z-{}-root", zone.index),
+        (0.0, 127.0, 127.0, 127),
+        &note_name(zone.key_hi),
+    );
+    let (root_el, root_v, root_c) = zone_slider(
+        ui,
+        t,
+        format!("ed-{part}-z-{z}-root"),
         "Root",
         f64::from(zone.root),
-        0.0,
-        127.0,
-        60.0,
-        note_name(zone.root),
-    )
-    .steps(127);
-    let klo_el = kit_slider(ui, t, &mut k_lo, "Key Lo", &note_name(zone.key_lo), None);
-    let khi_el = kit_slider(ui, t, &mut k_hi, "Key Hi", &note_name(zone.key_hi), None);
-    let root_el = kit_slider(ui, t, &mut root_v, "Root", &note_name(zone.root), None);
-    if k_lo.changed || k_hi.changed || root_v.changed {
-        let lo = (k_lo.value.round() as u8).min(127);
-        let hi = (k_hi.value.round() as u8).max(lo).min(127);
-        let root = (root_v.value.round() as u8).min(127);
+        (0.0, 127.0, 60.0, 127),
+        &note_name(zone.root),
+    );
+    if klo_c || khi_c || root_c {
+        let lo = (klo_v.round() as u8).min(127);
+        let hi = (khi_v.round() as u8).max(lo).min(127);
         emit_edit(
             out,
             part,
-            drag_tx_id(part, 10, grp, zone.index),
+            drag_tx_id(part, 10, grp, z),
             EditOp::SetZoneKeyRange {
                 group: grp,
-                zone: zone.index,
+                zone: z,
                 lo,
                 hi,
-                root,
+                root: (root_v.round() as u8).min(127),
             },
         );
     }
 
     // Velocity Range -> `SetZoneVelRange`
-    let mut v_lo = EditorVal::new(
-        format!("ed-{part}-z-{}-vlo", zone.index),
+    let (vlo_el, vlo_v, vlo_c) = zone_slider(
+        ui,
+        t,
+        format!("ed-{part}-z-{z}-vlo"),
         "Vel Lo",
         f64::from(zone.vel_lo),
-        1.0,
-        127.0,
-        1.0,
-        format!("{}", zone.vel_lo),
-    )
-    .steps(126);
-    let mut v_hi = EditorVal::new(
-        format!("ed-{part}-z-{}-vhi", zone.index),
+        (1.0, 127.0, 1.0, 126),
+        &format!("{}", zone.vel_lo),
+    );
+    let (vhi_el, vhi_v, vhi_c) = zone_slider(
+        ui,
+        t,
+        format!("ed-{part}-z-{z}-vhi"),
         "Vel Hi",
         f64::from(zone.vel_hi),
-        1.0,
-        127.0,
-        127.0,
-        format!("{}", zone.vel_hi),
-    )
-    .steps(126);
-    let vlo_el = kit_slider(
-        ui,
-        t,
-        &mut v_lo,
-        "Vel Lo",
-        &format!("{}", zone.vel_lo),
-        None,
-    );
-    let vhi_el = kit_slider(
-        ui,
-        t,
-        &mut v_hi,
-        "Vel Hi",
+        (1.0, 127.0, 127.0, 126),
         &format!("{}", zone.vel_hi),
-        None,
     );
-    if v_lo.changed || v_hi.changed {
-        let lo = (v_lo.value.round() as u8).clamp(1, 127);
-        let hi = (v_hi.value.round() as u8).clamp(lo, 127);
+    if vlo_c || vhi_c {
+        let lo = (vlo_v.round() as u8).clamp(1, 127);
+        let hi = (vhi_v.round() as u8).clamp(lo, 127);
         emit_edit(
             out,
             part,
-            drag_tx_id(part, 11, grp, zone.index),
+            drag_tx_id(part, 11, grp, z),
             EditOp::SetZoneVelRange {
                 group: grp,
-                zone: zone.index,
+                zone: z,
                 lo,
                 hi,
             },
@@ -913,62 +889,54 @@ fn build_zone_inspector(
 
     // Key & Velocity Crossfades -> `SetZoneCrossfade`
     let (xf_ki, xf_ko, xf_vi, xf_vo) = zone.crossfade;
-    let mut ki_v = EditorVal::new(
-        format!("ed-{part}-z-{}-xfki", zone.index),
-        "Key Fade In",
+    let (ki_el, ki_v, ki_c) = zone_slider(
+        ui,
+        t,
+        format!("ed-{part}-z-{z}-xfki"),
+        "Key XF In",
         f64::from(xf_ki),
-        0.0,
-        24.0,
-        0.0,
-        format!("{xf_ki} st"),
-    )
-    .steps(24);
-    let mut ko_v = EditorVal::new(
-        format!("ed-{part}-z-{}-xfko", zone.index),
-        "Key Fade Out",
+        (0.0, 24.0, 0.0, 24),
+        &format!("{xf_ki} st"),
+    );
+    let (ko_el, ko_v, ko_c) = zone_slider(
+        ui,
+        t,
+        format!("ed-{part}-z-{z}-xfko"),
+        "Key XF Out",
         f64::from(xf_ko),
-        0.0,
-        24.0,
-        0.0,
-        format!("{xf_ko} st"),
-    )
-    .steps(24);
-    let mut vi_v = EditorVal::new(
-        format!("ed-{part}-z-{}-xfvi", zone.index),
-        "Vel Fade In",
+        (0.0, 24.0, 0.0, 24),
+        &format!("{xf_ko} st"),
+    );
+    let (vi_el, vi_v, vi_c) = zone_slider(
+        ui,
+        t,
+        format!("ed-{part}-z-{z}-xfvi"),
+        "Vel XF In",
         f64::from(xf_vi),
-        0.0,
-        64.0,
-        0.0,
-        format!("{xf_vi}"),
-    )
-    .steps(64);
-    let mut vo_v = EditorVal::new(
-        format!("ed-{part}-z-{}-xfvo", zone.index),
-        "Vel Fade Out",
+        (0.0, 64.0, 0.0, 64),
+        &format!("{xf_vi}"),
+    );
+    let (vo_el, vo_v, vo_c) = zone_slider(
+        ui,
+        t,
+        format!("ed-{part}-z-{z}-xfvo"),
+        "Vel XF Out",
         f64::from(xf_vo),
-        0.0,
-        64.0,
-        0.0,
-        format!("{xf_vo}"),
-    )
-    .steps(64);
-    let ki_el = kit_slider(ui, t, &mut ki_v, "Key XF In", &format!("{xf_ki} st"), None);
-    let ko_el = kit_slider(ui, t, &mut ko_v, "Key XF Out", &format!("{xf_ko} st"), None);
-    let vi_el = kit_slider(ui, t, &mut vi_v, "Vel XF In", &format!("{xf_vi}"), None);
-    let vo_el = kit_slider(ui, t, &mut vo_v, "Vel XF Out", &format!("{xf_vo}"), None);
-    if ki_v.changed || ko_v.changed || vi_v.changed || vo_v.changed {
+        (0.0, 64.0, 0.0, 64),
+        &format!("{xf_vo}"),
+    );
+    if ki_c || ko_c || vi_c || vo_c {
         emit_edit(
             out,
             part,
-            drag_tx_id(part, 15, grp, zone.index),
+            drag_tx_id(part, 15, grp, z),
             EditOp::SetZoneCrossfade {
                 group: grp,
-                zone: zone.index,
-                key_in: ki_v.value.round().clamp(0.0, 24.0) as u8,
-                key_out: ko_v.value.round().clamp(0.0, 24.0) as u8,
-                vel_in: vi_v.value.round().clamp(0.0, 64.0) as u8,
-                vel_out: vo_v.value.round().clamp(0.0, 64.0) as u8,
+                zone: z,
+                key_in: ki_v.round().clamp(0.0, 24.0) as u8,
+                key_out: ko_v.round().clamp(0.0, 24.0) as u8,
+                vel_in: vi_v.round().clamp(0.0, 64.0) as u8,
+                vel_out: vo_v.round().clamp(0.0, 64.0) as u8,
             },
         );
     }

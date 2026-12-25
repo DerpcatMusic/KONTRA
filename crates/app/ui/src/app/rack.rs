@@ -10,10 +10,11 @@ use morf::prelude::*;
 use super::browser::Carried;
 use super::{Action, App, Part, PartTab, Presentation, db, part};
 use crate::kit::{
-    self, Icon, Response, Role as SurfaceRole, Tone, button, color_box, dim, hhair, hstrip, htight,
-    icon_button, ink_cap, knob, latch, nudge, on_plane, rule, tab, tone_box, txt, vgroup, vtight,
+    self, Icon, Response, Role as SurfaceRole, Tone, button, dim, hhair, hstrip, htight,
+    icon_button, ink_cap, knob, latch, nudge, on_plane, rule, tab, txt, vgroup, vtight,
 };
 use crate::theme::{CONTROL, HAIR, MARK, SMALL, SPACE, TEXT, TIGHT, ink, part_color};
+use morf_kit::plate;
 
 const ROW: f32 = CONTROL + 2. * TIGHT;
 const FOOT: f32 = CONTROL + 2. * SPACE;
@@ -95,7 +96,7 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         } else {
             head
         };
-        let edge = color_box(MARK, Len::Pct(100.), part_color(n)).shrink(0);
+        let edge = plate(part_color(n), []).w(MARK).h(Len::Pct(100.)).shrink(0);
         let rows = if shows_tabs { 2 } else { 1 };
         strips.push(
             band(
@@ -121,7 +122,10 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     }
     dropped_on_rack(ui, out);
     if app.loading == Some(super::Loading::New) {
-        let stripe = tone_box(MARK, Len::Pct(100.), Tone::Raised).shrink(0);
+        let stripe = plate(kontra_design::kit().tone(Tone::Raised), [])
+            .w(MARK)
+            .h(Len::Pct(100.))
+            .shrink(0);
         strips.push(band(hstrip([stripe, chip(app.load_progress)]), None, 1));
         strips.push(rule());
     }
@@ -132,7 +136,9 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
 }
 
 fn chip(progress: kontra_protocol::LoadSnapshot) -> El {
-    let done = tone_box(Len::Pct(f32::from(progress.percent)), MARK * 2., Tone::Ink);
+    let done = plate(kontra_design::kit().tone(Tone::Ink), [])
+        .w(Len::Pct(f32::from(progress.percent)))
+        .h(MARK * 2.);
     let bar = on_plane(
         SurfaceRole::Inset,
         row![done].w(Len::Pct(100.)).h(MARK * 2.),
@@ -169,7 +175,8 @@ fn band(content: El, art: Option<Arc<kontra_ui_pictures::Image>>, rows: u8) -> E
                 .h(ROW * 2.),
         );
         layers.push(
-            kontra_design::banner_wash()
+            block(Len::Fill, Len::Fill)
+                .fill_gradient(kontra_design::banner_wash_gradient())
                 .w(BANNER * 0.75)
                 .h(ROW * 2.)
                 .pass_through(),
@@ -486,9 +493,9 @@ fn header(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
     let solo_mute = solo_mute(ui, p, n, &id("sm"), out);
     let playing = p.level.first().is_some_and(|l| l.iter().any(|&l| l > 0.));
     let dot = if playing {
-        color_box(MARK * 2., MARK * 2., part_color(n))
+        plate(part_color(n), []).size(MARK * 2., MARK * 2.)
     } else {
-        tone_box(MARK * 2., MARK * 2., Tone::Raised)
+        plate(kontra_design::kit().tone(Tone::Raised), []).size(MARK * 2., MARK * 2.)
     }
     .pill()
     .shrink(0)

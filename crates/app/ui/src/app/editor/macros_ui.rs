@@ -12,7 +12,7 @@ use morf_kit_entry::{EntryOpts, entry};
 
 use super::super::Action;
 use super::widgets::{
-    EditorVal, WorkbenchUiState, emit_edit, kit_btn_primary, kit_btn_soft, kit_knob, kit_slider,
+    WorkbenchUiState, emit_edit, kit_btn_primary, kit_btn_soft, kit_knob_val, kit_slider_val,
 };
 
 const MACRO_TARGETS: [&str; 10] = [
@@ -135,18 +135,18 @@ fn performance_preview(
             .copied()
             .unwrap_or(m.value);
         let readout = format!("{:.0}%", cur * 100.0);
-        let mut mv = EditorVal::new(
+        let (knob_el, mv_val, mv_chg) = kit_knob_val(
+            ui,
+            t,
             format!("ed-{part}-macro-live-{}", m.index),
             &m.name,
             f64::from(cur),
-            0.0,
-            1.0,
-            f64::from(m.default_value),
+            (0.0, 1.0, f64::from(m.default_value)),
             &readout,
+            None,
         );
-        let knob_el = kit_knob(ui, t, &mut mv, &m.name, &readout, None);
-        if mv.changed {
-            state.macro_live_vals.insert(m.index, mv.value as f32);
+        if mv_chg {
+            state.macro_live_vals.insert(m.index, mv_val as f32);
         }
 
         let sel_id = format!("ed-{part}-macro-sel-{}", m.index);
@@ -194,45 +194,29 @@ fn macro_binding_editor(
         &MACRO_TARGETS,
     );
 
-    let mut min_v = EditorVal::new(
+    let (min_el, min_val, min_chg) = kit_slider_val(
+        ui,
+        t,
         format!("ed-{part}-macro-bind-min"),
         "Min",
         f64::from(state.macro_bind_min),
-        0.0,
-        1.0,
-        0.0,
-        format!("{:.0}%", state.macro_bind_min * 100.0),
+        (0.0, 1.0, 0.0, 0),
+        &format!("{:.0}%", state.macro_bind_min * 100.0),
     );
-    let mut max_v = EditorVal::new(
+    let (max_el, max_val, max_chg) = kit_slider_val(
+        ui,
+        t,
         format!("ed-{part}-macro-bind-max"),
         "Max",
         f64::from(state.macro_bind_max),
-        0.0,
-        1.0,
-        1.0,
-        format!("{:.0}%", state.macro_bind_max * 100.0),
-    );
-    let min_el = kit_slider(
-        ui,
-        t,
-        &mut min_v,
-        "Min",
-        &format!("{:.0}%", state.macro_bind_min * 100.0),
-        None,
-    );
-    let max_el = kit_slider(
-        ui,
-        t,
-        &mut max_v,
-        "Max",
+        (0.0, 1.0, 1.0, 0),
         &format!("{:.0}%", state.macro_bind_max * 100.0),
-        None,
     );
-    if min_v.changed {
-        state.macro_bind_min = min_v.value as f32;
+    if min_chg {
+        state.macro_bind_min = min_val as f32;
     }
-    if max_v.changed {
-        state.macro_bind_max = max_v.value as f32;
+    if max_chg {
+        state.macro_bind_max = max_val as f32;
     }
 
     let (bind_el, bind_hit) =

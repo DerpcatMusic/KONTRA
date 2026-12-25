@@ -11,10 +11,10 @@ use morf_kit_shell::{
 
 use super::{Action, App, Presentation, SCALES, Sheet};
 use crate::kit::{
-    self, Icon, button, color_picker_popup, color_swatch, dim, hstrip, htight, icon_button,
-    mono_cap, switch_toggle,
+    self, BoolVal, Icon, button, color_picker_popup, color_swatch, dim, hstrip, htight,
+    icon_button, mono_cap,
 };
-use crate::theme::{self, CONTROL, Look, SPACE, TEXT, TOKENS};
+use crate::theme::{CONTROL, Look, SPACE, TEXT, TOKENS};
 use kontra_design::activated;
 
 const REPO_URL: &str = "https://github.com/DerpcatMusic/KONTRA";
@@ -229,7 +229,7 @@ fn appearance(
     out: &mut Vec<Action>,
     floating: &mut Option<El>,
 ) -> Vec<El> {
-    let before = theme::look();
+    let before = app.look;
     let mut look = before;
     let names: Vec<&str> = Look::PRESETS.iter().map(|(n, _)| *n).collect();
     let at = Look::PRESETS.iter().position(|(_, l)| *l == look);
@@ -294,43 +294,55 @@ fn appearance(
         rows.push(line(label_text, swatch));
     }
     if look != before {
-        theme::set_look(look);
-        theme::sync(ui);
+        app.look = look;
+        look.sync(ui);
         out.push(Action::Theme(look.tokens()));
     }
     rows
 }
 
+fn switch_toggle(ui: &mut Ui, id: &str, label_text: &str, name: &str, on: bool) -> (El, bool) {
+    let mut v = BoolVal::new(id, name, on);
+    let el = morf_kit_controls::toggle(ui, &kontra_design::kit(), &mut v)
+        .label(label_text)
+        .style(morf_kit_controls::ToggleStyle::neutral())
+        .w(CONTROL * 2.0)
+        .el()
+        .tip(name.to_owned())
+        .shrink(0);
+    (el, v.changed)
+}
+
 fn midi(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     let on = |b: bool| if b { "On" } else { "Off" };
-    let thru = switch_toggle(
+    let (thru_el, thru_hit) = switch_toggle(
         ui,
         "settings-thru",
         on(app.midi_thru),
         "Pass MIDI through to the host",
         app.midi_thru,
     );
-    if thru.changed {
+    if thru_hit {
         app.midi_thru = !app.midi_thru;
         out.push(Action::MidiThru(app.midi_thru));
     }
-    let next = switch_toggle(
+    let (next_el, next_hit) = switch_toggle(
         ui,
         "settings-next-channel",
         on(app.next_channel),
         "A new part listens on the lowest MIDI channel no other part has",
         app.next_channel,
     );
-    let own = switch_toggle(
+    let (own_el, own_hit) = switch_toggle(
         ui,
         "settings-own-output",
         on(app.own_output),
         "A new part plays into its own output pair",
         app.own_output,
     );
-    if next.changed || own.changed {
-        app.next_channel ^= next.changed;
-        app.own_output ^= own.changed;
+    if next_hit || own_hit {
+        app.next_channel ^= next_hit;
+        app.own_output ^= own_hit;
         out.push(Action::NewParts {
             next_channel: app.next_channel,
             own_output: app.own_output,
@@ -339,9 +351,9 @@ fn midi(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     group(
         "MIDI & Output",
         vec![
-            line("MIDI thru", thru.el),
-            line("New parts: next free channel", next.el),
-            line("New parts: own output", own.el),
+            line("MIDI thru", thru_el),
+            line("New parts: next free channel", next_el),
+            line("New parts: own output", own_el),
         ],
     )
 }
@@ -405,6 +417,7 @@ pub fn mirror(dst: &mut App, src: &App) {
     dst.view.face_scale = src.view.face_scale;
     dst.view.face_look = src.view.face_look;
     dst.view.report_developer = src.view.report_developer;
+    dst.look = src.look;
     dst.build = src.build;
     dst.stats = src.stats;
     dst.perf = src.perf;
@@ -424,20 +437,23 @@ pub fn page(
     modal: ShellModal,
     out: &mut Vec<Action>,
 ) -> ShellPage<'static> {
-    if ui.keys().iter().any(|k| k.key == Key::Escape) && app.view.menu.take().is_some() {
-        morf_kit::behavior::consume_escape(ui);
-    }
-    match modal {
-        ShellModal::Settings => settings(ui, app, out).into(),
-        ShellModal::Diagnostics => {
-            // The full report takes the place of the short one the panel copies.
-            if activated(ui, "diagnostics.panel.copy_sysinfo") {
-                out.push(Action::CopyDiagnostics);
-            }
-            diagnostics(app, parts).into()
+    kontra_design::with_look(app.look, || {
+        app.look.sync(ui);
+        if ui.keys().iter().any(|k| k.key == Key::Escape) && app.view.menu.take().is_some() {
+            morf_kit::behavior::consume_escape(ui);
         }
-        _ => about(app).into(),
-    }
+        match modal {
+            ShellModal::Settings => settings(ui, app, out).into(),
+            ShellModal::Diagnostics => {
+                // The full report takes the place of the short one the panel copies.
+                if activated(ui, "diagnostics.panel.copy_sysinfo") {
+                    out.push(Action::CopyDiagnostics);
+                }
+                diagnostics(app, parts).into()
+            }
+            _ => about(app).into(),
+        }
+    })
 }
 
 fn about(app: &App) -> AboutModal {
@@ -489,9 +505,8 @@ pub(super) fn surface(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> Opti
     let mut shell = std::mem::take(&mut app.shell);
     shell.settings.common.ui_scale_choices.clear();
     let parts = app.parts.len();
-    let el = shell.show(ui, &kontra_design::kit(), |ui, modal| {
-        page(ui, app, parts, modal, out)
-    });
+    let t = app.look.kit();
+    let el = shell.show(ui, &t, |ui, modal| page(ui, app, parts, modal, out));
     app.shell = shell;
     el
 }

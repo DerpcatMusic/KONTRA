@@ -1,144 +1,30 @@
 //! ONE unified MORF 2 channel strip supporting Master, Part, Bus/Aux/Rack, and Console channels.
 
-use std::ops::RangeInclusive;
-
-use kontra_design::{WEIGHT_SEMIBOLD, a11y_button, activated};
+use kontra_design::{BoolVal, ScalarVal, WEIGHT_SEMIBOLD, a11y_button, activated};
 use kontra_protocol::mixer::{
     ChannelMode, ChannelRoute, ConsoleChannel, ConsoleTarget, MixerStrip, SlotChoice, StripKind,
 };
+use morf::geometry::Point;
 use morf::prelude::*;
 use morf_kit::container::{cells, strip_nowrap};
-use morf_kit::value::Value;
 use morf_kit::{Tone, Type, label};
 use morf_kit_controls::{ToggleStyle, fader_meter, pan_bar, toggle};
-use morf_kit_overlay::{MenuItem, item};
+use morf_kit_overlay::{MenuItem, context_menu, item};
 
 use super::super::rack::outputs;
 use super::super::{Action, App, OpenFx, db};
 use super::{
-    Layout, StripStyle, centered_row, col_notch, db_scale_rail, fx_bay, live_db_badge, micro_label,
-    mixer_tokens, mode_dots, run_action_menu, secondary_hit, tipped,
+    LED_BOX_W, Layout, ROW_H, StripStyle, VLABEL_W, centered_row, col_notch, db_scale_rail, fx_bay,
+    live_db_badge, micro_label, mixer_tokens, mode_dots, run_action_menu, secondary_hit, tipped,
 };
 use crate::kit::{self, Icon};
 use crate::meter;
-use crate::theme::{
-    HAIR, MICRO, MIXER_CHILD_STEP, MIXER_HEADER_H, MIXER_LED_BOX_W, MIXER_MODE_BTN_W, MIXER_PAN_H,
-    MIXER_ROUTE_H, MIXER_SM_H, MIXER_VLABEL_W, NOTCH, TIGHT, ink, secondary,
-};
+use crate::theme::{HAIR, MICRO, NOTCH, TEXT, TIGHT, ink, secondary};
 
 #[derive(Clone, Copy, Default)]
 struct ClipLatch {
     left: bool,
     right: bool,
-}
-
-/// Unified [`morf_kit::value::Value`] adapter for mixer faders, pans, and send bars.
-/// For dB faders (`-60..=+12 dB`), linear interpolation over `MIXER_METER_FLOOR_DB..=MIXER_METER_CEIL_DB`
-/// matches [`meter::MIXER_DB_SCALE`] identically.
-pub(super) struct MixerValue<'a> {
-    id: &'a str,
-    name: &'a str,
-    slot: &'a mut f64,
-    lo: f64,
-    hi: f64,
-    default: f64,
-    bipolar: bool,
-    readout: String,
-    changed: bool,
-}
-
-impl<'a> MixerValue<'a> {
-    pub(super) fn linear(
-        id: &'a str,
-        name: &'a str,
-        slot: &'a mut f64,
-        range: RangeInclusive<f64>,
-        default: f64,
-        readout: String,
-    ) -> Self {
-        let (lo, hi) = (*range.start(), *range.end());
-        Self {
-            id,
-            name,
-            slot,
-            lo,
-            hi,
-            default,
-            bipolar: lo < 0.0 && hi > 0.0 && (lo + hi).abs() < 1e-6,
-            readout,
-            changed: false,
-        }
-    }
-
-    pub(super) const fn changed(&self) -> bool {
-        self.changed
-    }
-
-    fn to_norm(&self, v: f64) -> f64 {
-        ((v - self.lo) / (self.hi - self.lo).max(f64::EPSILON)).clamp(0.0, 1.0)
-    }
-}
-
-impl Value for MixerValue<'_> {
-    fn id(&self) -> String {
-        self.id.to_owned()
-    }
-    fn name(&self) -> String {
-        self.name.to_owned()
-    }
-    fn norm(&self) -> f64 {
-        self.to_norm(*self.slot)
-    }
-    fn default_norm(&self) -> f64 {
-        self.to_norm(self.default)
-    }
-    fn bipolar(&self) -> bool {
-        self.bipolar
-    }
-    fn text(&self) -> String {
-        self.readout.clone()
-    }
-    fn begin(&mut self) {}
-    fn set(&mut self, n: f64) {
-        let next = self.lo + n.clamp(0.0, 1.0) * (self.hi - self.lo);
-        if (*self.slot - next).abs() > 1e-6 {
-            *self.slot = next;
-            self.changed = true;
-        }
-    }
-    fn end(&mut self) {}
-}
-
-struct LatchVal<'a> {
-    id: &'a str,
-    name: &'a str,
-    on: bool,
-    hit: bool,
-}
-
-impl Value for LatchVal<'_> {
-    fn id(&self) -> String {
-        self.id.to_owned()
-    }
-    fn name(&self) -> String {
-        self.name.to_owned()
-    }
-    fn norm(&self) -> f64 {
-        if self.on { 1.0 } else { 0.0 }
-    }
-    fn steps(&self) -> usize {
-        1
-    }
-    fn text(&self) -> String {
-        if self.on { "On" } else { "Off" }.to_owned()
-    }
-    fn begin(&mut self) {}
-    fn set(&mut self, n: f64) {
-        if (n >= 0.5) != self.on {
-            self.hit = true;
-        }
-    }
-    fn end(&mut self) {}
 }
 
 #[derive(Clone, Copy)]
@@ -238,7 +124,7 @@ fn render_channel_strip(ui: &mut Ui, spec: StripSpec, overlays: &mut Vec<El>) ->
     let (t_hair, t_notch) = (mixer_tokens(HAIR), mixer_tokens(NOTCH));
 
     let pan_el = match spec.pan {
-        PanSlot::Editable { id, mut value } => {
+        PanSlot::Editable { id, value } => {
             let readout = if value.abs() < 0.01 {
                 "C".to_owned()
             } else if value < 0.0 {
@@ -246,16 +132,10 @@ fn render_channel_strip(ui: &mut Ui, spec: StripSpec, overlays: &mut Vec<El>) ->
             } else {
                 format!("R{:.0}", (value * 100.0).round())
             };
-            let mut dummy = value;
-            let slot = if spec.editable {
-                &mut value
-            } else {
-                &mut dummy
-            };
-            let mut v = MixerValue::linear(&id, "Pan", slot, -1.0..=1.0, 0.0, readout.clone());
+            let mut v = ScalarVal::new(&id, "Pan", value, -1.0, 1.0, 0.0, &readout);
             let el = pan_bar(ui, &t_hair, &mut v)
                 .el()
-                .size((spec.width - NOTCH * 2.0).max(MIXER_VLABEL_W), MIXER_PAN_H)
+                .size((spec.width - NOTCH * 2.0).max(VLABEL_W), TEXT)
                 .cursor(if spec.editable {
                     Cursor::EwResize
                 } else {
@@ -263,12 +143,12 @@ fn render_channel_strip(ui: &mut Ui, spec: StripSpec, overlays: &mut Vec<El>) ->
                 })
                 .tip(format!("Pan {readout} · double-click to centre"))
                 .shrink(0);
-            if spec.editable && v.changed() {
-                ev.pan = Some(value);
+            if spec.editable && v.changed {
+                ev.pan = Some(v.value);
             }
             el
         }
-        PanSlot::Static(txt) => centered_row(micro_label(txt, false, false), MIXER_PAN_H).shrink(0),
+        PanSlot::Static(txt) => centered_row(micro_label(txt, false, false), TEXT).shrink(0),
     };
 
     let clip_id = format!("{}-clip", spec.vol_id);
@@ -300,20 +180,15 @@ fn render_channel_strip(ui: &mut Ui, spec: StripSpec, overlays: &mut Vec<El>) ->
     };
     let ticks = [-48.0, -24.0, -12.0, -6.0].map(|d| meter::db_to_norm(d) as f32);
     let mut vol_val = spec.volume_db;
-    let mut dummy_vol = vol_val;
     let readout = db(vol_val);
-    let vol_slot = if spec.editable {
-        &mut vol_val
-    } else {
-        &mut dummy_vol
-    };
-    let mut fv = MixerValue::linear(
+    let mut fv = ScalarVal::new(
         &spec.vol_id,
         &spec.name,
-        vol_slot,
-        meter::MIXER_METER_FLOOR_DB..=meter::MIXER_METER_CEIL_DB,
+        vol_val,
+        meter::MIXER_METER_FLOOR_DB,
+        meter::MIXER_METER_CEIL_DB,
         0.0,
-        readout.clone(),
+        &readout,
     );
     let fader_core = fader_meter(ui, &t_hair, &mut fv, peaks)
         .zero_at(meter::db_to_norm(0.0) as f32)
@@ -331,11 +206,12 @@ fn render_channel_strip(ui: &mut Ui, spec: StripSpec, overlays: &mut Vec<El>) ->
         })
         .tip(format!("{}: {readout} · double-click to reset", spec.name))
         .shrink(0);
-    if spec.editable && fv.changed() {
+    if spec.editable && fv.changed {
+        vol_val = fv.value;
         ev.volume = Some(vol_val);
     }
     let fader_el = if latch.left || latch.right {
-        let clear = block(spec.meter_w, MIXER_LED_BOX_W)
+        let clear = block(spec.meter_w, LED_BOX_W)
             .cursor(Cursor::Pointer)
             .control(a11y_button(format!("Clear {} clip indicator", spec.name)))
             .tip("Clipped (> 0 dBFS) — click to clear")
@@ -351,10 +227,15 @@ fn render_channel_strip(ui: &mut Ui, spec: StripSpec, overlays: &mut Vec<El>) ->
     }
 
     let title_el = tipped(
-        kit::vertical_label_centered(&spec.name, !spec.editable)
-            .w(MIXER_VLABEL_W)
-            .h(spec.fader_h)
-            .shrink(0),
+        morf_kit::vertical_label_centered(
+            &kontra_design::kit(),
+            &spec.name,
+            morf_kit::Face::Body,
+            if spec.editable { Tone::Ink } else { Tone::Dim },
+        )
+        .w(VLABEL_W)
+        .h(spec.fader_h)
+        .shrink(0),
         spec.title_id,
         spec.name,
     );
@@ -378,23 +259,18 @@ fn render_channel_strip(ui: &mut Ui, spec: StripSpec, overlays: &mut Vec<El>) ->
             mute,
         } => {
             let mut btn = |id: &str, g: &str, tip: &str, on: bool, tone: Tone| {
-                let mut lv = LatchVal {
-                    id,
-                    name: tip,
-                    on,
-                    hit: false,
-                };
+                let mut lv = BoolVal::new(id, tip, on);
                 let el = toggle(ui, &t_hair, &mut lv)
                     .label(g)
                     .compact()
                     .style(ToggleStyle::latch(tone))
                     .w(Len::Pct(100.))
                     .el()
-                    .h(MIXER_SM_H)
+                    .h(ROW_H)
                     .grow(1)
                     .min_w(0)
                     .tip(tip);
-                (el, lv.hit)
+                (el, lv.changed)
             };
             let (s_el, s_hit) = btn(&solo_id, "S", solo_tip, solo, Tone::Accent);
             let (m_el, m_hit) = btn(&mute_id, "M", mute_tip, mute, Tone::Danger);
@@ -402,12 +278,12 @@ fn render_channel_strip(ui: &mut Ui, spec: StripSpec, overlays: &mut Vec<El>) ->
             ev.mute_hit = m_hit;
             cells(&t_notch, [s_el, m_el])
                 .w(Len::Pct(100.))
-                .h(MIXER_SM_H)
+                .h(ROW_H)
                 .shrink(0)
         }
         SmSlot::ReadOnly { id, reason } => tipped(
             spec.style
-                .ctrl_chip("Fixed", MIXER_SM_H, false, false)
+                .ctrl_chip("Fixed", ROW_H, false, false)
                 .w(Len::Pct(100.))
                 .shrink(0),
             id,
@@ -421,9 +297,9 @@ fn render_channel_strip(ui: &mut Ui, spec: StripSpec, overlays: &mut Vec<El>) ->
                 .el()
                 .lines(1);
             spec.style
-                .wrap_ctrl(centered_row(badge, MIXER_SM_H), false)
+                .wrap_ctrl(centered_row(badge, ROW_H), false)
                 .w(Len::Pct(100.))
-                .h(MIXER_SM_H)
+                .h(ROW_H)
                 .shrink(0)
         }
     };
@@ -437,9 +313,9 @@ fn render_channel_strip(ui: &mut Ui, spec: StripSpec, overlays: &mut Vec<El>) ->
             let dots = mode_dots(if ev.mode_hit { !m.mono } else { m.mono }, hov).centered();
             let btn = spec
                 .style
-                .wrap_ctrl(stack![dots].w(MIXER_MODE_BTN_W).h(MIXER_ROUTE_H), hov)
-                .w(MIXER_MODE_BTN_W)
-                .h(MIXER_ROUTE_H)
+                .wrap_ctrl(stack![dots].w(TEXT).h(ROW_H), hov)
+                .w(TEXT)
+                .h(ROW_H)
                 .when(m.editable, |e| {
                     e.control(a11y_button(if m.mono {
                         "Switch to stereo"
@@ -452,13 +328,13 @@ fn render_channel_strip(ui: &mut Ui, spec: StripSpec, overlays: &mut Vec<El>) ->
                 .id(m.id);
             cells(&t_notch, [btn, spec.route_el])
                 .w(Len::Pct(100.))
-                .h(MIXER_ROUTE_H)
+                .h(ROW_H)
                 .shrink(0)
         }
         None => row![spec.route_el]
             .align(Align::Center)
             .w(Len::Pct(100.))
-            .h(MIXER_ROUTE_H)
+            .h(ROW_H)
             .shrink(0),
     };
 
@@ -471,7 +347,7 @@ fn render_channel_strip(ui: &mut Ui, spec: StripSpec, overlays: &mut Vec<El>) ->
         .style
         .wrap_strip(col_notch(rows), spec.width, spec.strip_id);
     let el = if spec.step_down {
-        col![block(spec.width, MIXER_CHILD_STEP + NOTCH).shrink(0), card]
+        col![block(spec.width, ROW_H + NOTCH).shrink(0), card]
             .align(Align::Stretch)
             .shrink(0)
     } else {
@@ -550,9 +426,22 @@ fn run_strip_ctx(
     items: impl FnOnce() -> Vec<MenuItem<StripOp>>,
     overlays: &mut Vec<El>,
 ) -> Option<StripOp> {
-    let (m_el, pick) = run_action_menu(ui, menu, ctx_id, secondary_hit(ui, hit_ids), items);
-    if let Some(m) = m_el {
-        overlays.push(m);
+    let hit = secondary_hit(ui, hit_ids);
+    let mut open = kit::toggle(menu, ctx_id, hit);
+    if hit {
+        *ui.local::<Point>(ctx_id) = ui
+            .last_pointer()
+            .map_or(Point::new(0.0, 0.0), |p| Point::new(p.x, p.y));
+    }
+    if !open {
+        return None;
+    }
+    let pos = *ui.local::<Point>(ctx_id);
+    let (el, pick) = context_menu(ui, &mixer_tokens(TIGHT), ctx_id, pos, &mut open, items());
+    if !open {
+        *menu = None;
+    } else {
+        overlays.push(el);
     }
     pick
 }
@@ -591,7 +480,7 @@ pub(super) fn master_channel(
     )
     .justify(Justify::Center)
     .w(Len::Pct(100.))
-    .h(MIXER_HEADER_H)
+    .h(ROW_H)
     .shrink(0);
 
     let (el, ev) = render_channel_strip(
@@ -616,7 +505,7 @@ pub(super) fn master_channel(
             pan: PanSlot::Static("L  ·  R"),
             sm: SmSlot::MasterBadge,
             mode: None,
-            route_el: style.ctrl_chip("1–2", MIXER_ROUTE_H, false, true).grow(1),
+            route_el: style.ctrl_chip("1–2", ROW_H, false, true).grow(1),
         },
         overlays,
     );
@@ -709,7 +598,7 @@ pub(super) fn part_channel(
     };
     let route_el = tipped(
         style
-            .ctrl_chip(out_lbl, MIXER_ROUTE_H, ui.hovered(&out_id), true)
+            .ctrl_chip(out_lbl, ROW_H, ui.hovered(&out_id), true)
             .grow(1)
             .min_w(0)
             .control(a11y_button("Output")),
@@ -737,11 +626,11 @@ pub(super) fn part_channel(
             [arrow, micro_label(strip_count.to_string(), lit, true)],
         )
         .justify(Justify::Center)
-        .h(MIXER_HEADER_H)
+        .h(ROW_H)
         .w(Len::Pct(100.));
         style
             .wrap_slot(inner, lit)
-            .h(MIXER_HEADER_H)
+            .h(ROW_H)
             .w(Len::Pct(100.))
             .control(a11y_button("Expand patch mixer"))
             .tip(format!(
@@ -751,7 +640,7 @@ pub(super) fn part_channel(
             .shrink(0)
             .id(expand_id.clone())
     } else {
-        block(Len::Pct(100.), MIXER_HEADER_H).shrink(0)
+        block(Len::Pct(100.), ROW_H).shrink(0)
     };
 
     let (fx_h, fader_h) = lay.fx_and_fader();
@@ -1003,12 +892,7 @@ fn bus_channel(
     let routable = editable && stems > 1;
     let reachable = stems.min(16u8.saturating_sub(part_output).saturating_add(1));
     let route_face = style
-        .ctrl_chip(
-            route_lbl,
-            MIXER_ROUTE_H,
-            routable && ui.hovered(&out_id),
-            true,
-        )
+        .ctrl_chip(route_lbl, ROW_H, routable && ui.hovered(&out_id), true)
         .grow(1)
         .min_w(0);
     let route_el = if routable
@@ -1266,10 +1150,10 @@ pub(super) fn console_channel(
             .tone(if hov { Tone::Ink } else { Tone::Dim })
             .el()
             .centered();
-        let bx = stack![cross].w(MIXER_HEADER_H).h(MIXER_HEADER_H);
+        let bx = stack![cross].w(ROW_H).h(ROW_H);
         let rm = if hov { style.wrap_slot(bx, true) } else { bx }
-            .w(MIXER_HEADER_H)
-            .h(MIXER_HEADER_H)
+            .w(ROW_H)
+            .h(ROW_H)
             .control(a11y_button(format!("Remove {}", ch.name)))
             .tip("Remove mixer channel")
             .shrink(0)
@@ -1282,10 +1166,10 @@ pub(super) fn console_channel(
         ]
         .align(Align::Center)
         .w(Len::Pct(100.))
-        .h(MIXER_HEADER_H)
+        .h(ROW_H)
         .shrink(0)
     } else {
-        centered_row(micro_label("1", false, true), MIXER_HEADER_H).shrink(0)
+        centered_row(micro_label("1", false, true), ROW_H).shrink(0)
     };
 
     let (fx_h, fader_h) = lay.fx_and_fader();
@@ -1311,7 +1195,7 @@ pub(super) fn console_channel(
     let route_el = if idx == 0 {
         tipped(
             style
-                .ctrl_chip(route_lbl, MIXER_ROUTE_H, false, true)
+                .ctrl_chip(route_lbl, ROW_H, false, true)
                 .grow(1)
                 .min_w(0),
             route_id.clone(),
@@ -1327,7 +1211,7 @@ pub(super) fn console_channel(
             });
         }
         style
-            .ctrl_chip(route_lbl, MIXER_ROUTE_H, hov, true)
+            .ctrl_chip(route_lbl, ROW_H, hov, true)
             .grow(1)
             .min_w(0)
             .control(a11y_button(format!("Route {}", ch.name)))

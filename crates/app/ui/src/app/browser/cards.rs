@@ -2,9 +2,10 @@ use super::super::*;
 use super::*;
 
 use crate::kit::{
-    Role, Type, color_box, dim, hstrip, htight, ink_cap, on_plane, on_raised, tinted, txt, vgroup,
-    vhair, vtight,
+    Role, Type, dim, hstrip, htight, ink_cap, on_plane, on_raised, tinted, txt, vgroup, vhair,
+    vtight,
 };
+use morf_kit::plate;
 
 fn amber() -> Color {
     palette(LookSet::Kontra).star
@@ -16,7 +17,7 @@ const COVERS: usize = 4;
 
 fn selection_mark(width: f32, on: bool) -> El {
     if on {
-        color_box(width, Len::Pct(100.), accent())
+        plate(accent(), []).w(width).h(Len::Pct(100.))
     } else {
         block(width, Len::Pct(100.))
     }

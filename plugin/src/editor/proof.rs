@@ -597,32 +597,28 @@ fn every_view_renders_at_1x_and_2x_and_keeps_origin_mains_controls() {
             }
         }
         if case.name == "part-editor" {
-            match (ui.rect("ed-0-sf-env-0-r"), ui.rect("ed-0-sf-scope-Inserts")) {
-                (Some(env_r), Some(ins)) => {
-                    if env_r.y + env_r.h > ins.y + 0.5 {
+            match (ui.rect("ed-0-sf-env-0-r"), ui.rect("ed-0-sf-lfo-add-0")) {
+                (Some(env_r), Some(lfo_add)) => {
+                    if env_r.y + env_r.h > lfo_add.y + 0.5 {
                         failures.push(format!(
-                            "part-editor: ed-0-sf-env-0-r bottom ({:.1}) overlaps ed-0-sf-scope-Inserts top ({:.1})",
+                            "part-editor: ed-0-sf-env-0-r bottom ({:.1}) overlaps ed-0-sf-lfo-add-0 top ({:.1})",
                             env_r.y + env_r.h,
-                            ins.y
+                            lfo_add.y
                         ));
                     }
-                }
-                (env_r, ins) => failures.push(format!(
-                    "part-editor: missing non-overlap targets (env-r={}, inserts={})",
-                    env_r.is_some(),
-                    ins.is_some()
-                )),
-            }
-            match ui.rect("ed-0-sf-mtx-0-add-btn") {
-                Some(add) => {
-                    if add.w <= 0. || add.x < -0.5 || add.x + add.w > window.0 + 0.5 {
+                    if lfo_add.w <= 0. || lfo_add.x < -0.5 || lfo_add.x + lfo_add.w > window.0 + 0.5
+                    {
                         failures.push(format!(
-                            "part-editor: ed-0-sf-mtx-0-add-btn@({:.0},{:.0} {:.0}x{:.0}) clips window width {:.0}",
-                            add.x, add.y, add.w, add.h, window.0
+                            "part-editor: ed-0-sf-lfo-add-0@({:.0},{:.0} {:.0}x{:.0}) clips window width {:.0}",
+                            lfo_add.x, lfo_add.y, lfo_add.w, lfo_add.h, window.0
                         ));
                     }
                 }
-                None => failures.push("part-editor: missing ed-0-sf-mtx-0-add-btn".to_owned()),
+                (env_r, lfo_add) => failures.push(format!(
+                    "part-editor: missing non-overlap targets (env-r={}, lfo-add={})",
+                    env_r.is_some(),
+                    lfo_add.is_some()
+                )),
             }
         }
     }

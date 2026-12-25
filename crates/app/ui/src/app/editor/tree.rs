@@ -16,7 +16,7 @@ use morf_kit::container::{self, group, inspector, strip_nowrap};
 use morf_kit::{Face, Role, Skin, Tokens, Tone, Type, activated, dot, label};
 use morf_kit_controls::ToggleStyle;
 use morf_kit_entry::{EntryOpts, entry};
-use morf_kit_overlay::{MenuItem, MenuPlace, action_menu_at, heading, item, separator, submenu};
+use morf_kit_overlay::{MenuItem, context_menu, heading, item, separator, submenu};
 
 use super::super::Action;
 use super::widgets::{
@@ -654,14 +654,14 @@ pub(super) fn view(
     }
     sections.push(group(t, macro_rows));
 
-    // --- 7. Right-Click Context Menu (`morf_kit_overlay::action_menu_at`) ---
+    // --- 7. Right-Click Context Menu (`morf_kit_overlay::context_menu`) ---
     let menu_anchor = format!("ed-{part}-tree-ctx");
     let menu_items = build_context_menu_items(snap, state.tree_menu_target);
-    let (menu_el, picked_action) = action_menu_at(
+    let (menu_el, picked_action) = context_menu(
         ui,
         t,
         &menu_anchor,
-        MenuPlace::at(state.tree_menu_pos),
+        state.tree_menu_pos,
         &mut state.tree_menu_open,
         menu_items,
     );

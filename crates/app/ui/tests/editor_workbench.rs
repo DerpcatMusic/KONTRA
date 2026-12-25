@@ -687,3 +687,59 @@ fn all_seven_tabs_render_cleanly_at_compact_and_wide_viewports() {
         }
     }
 }
+
+#[test]
+fn wave_editor_pan_zoom_wheel_zooms_and_fit_resets() {
+    let mut bench = Bench::new((1280.0, 1100.0));
+    let mut app = editor_app();
+    app.view.editor_selection.scope = EditScope::Zone {
+        part: 0,
+        group: 0,
+        zone: 0,
+    };
+    app.view.editor_selection.pillar = EditorPillar::Components;
+    settle(&mut bench, &mut app);
+
+    // Scroll main pane until the wave plot is visible in the viewport.
+    if let (Some(sr), Some(pr)) = (
+        bench.ui.rect("ed-0-main-scroll"),
+        bench.ui.rect("ed-0-wave-plot-0"),
+    ) && pr.y + pr.h > sr.y + sr.h
+    {
+        bench
+            .ui
+            .set_scroll_y("ed-0-main-scroll", (pr.y - sr.y - 40.0).max(0.0));
+        settle(&mut bench, &mut app);
+    }
+
+    assert!(
+        bench.ui.rect("ed-0-wave-fit-0").is_none(),
+        "Fit button must stay hidden at 1.0x zoom"
+    );
+
+    // Hover first so the plot owns pointer focus, then Ctrl+wheel up zooms in via `PanZoom`.
+    let plot_center = centre(bench.rect("ed-0-wave-plot-0"));
+    bench.hover(plot_center, &mut |ui| app::view(ui, &mut app).el);
+    let mut wheel_in = Input::default();
+    wheel_in.pointer.pos = Some(plot_center);
+    wheel_in.pointer.mods.ctrl = true;
+    wheel_in.wheel = Vec2::new(0.0, -160.0);
+    let _ = pump(&mut bench, &mut app, wheel_in);
+    settle(&mut bench, &mut app);
+
+    assert!(
+        bench.ui.rect("ed-0-wave-fit-0").is_some(),
+        "Ctrl+wheel zoom must reveal the Fit reset button (scroll={:?}, plot={:?}, hovered={:?})",
+        bench.ui.rect("ed-0-main-scroll"),
+        bench.ui.rect("ed-0-wave-plot-0"),
+        bench.ui.hovered_id()
+    );
+
+    // Clicking Fit resets the horizontal viewport back to 1.0x.
+    let _ = click_id(&mut bench, &mut app, "ed-0-wave-fit-0");
+    settle(&mut bench, &mut app);
+    assert!(
+        bench.ui.rect("ed-0-wave-fit-0").is_none(),
+        "Fit button must reset zoom back to 1.0x"
+    );
+}

@@ -12,11 +12,13 @@ use morf_kit::behavior::{Cx, Edit, Reorder, Target, edge_scroll, move_item, move
 use super::{Action, FACE_SCALES, Part, PartTab, View};
 use crate::keyboard::note_name;
 use crate::kit::{
-    self, Icon, color_box, dim, dim_body, glyph, hstrip, htight, icon_button, ink_cap, latch,
-    on_raised, section, txt, vgroup, vtight,
+    self, Icon, dim, dim_body, glyph, hstrip, htight, icon_button, ink_cap, latch, on_raised,
+    section, txt, vgroup, vtight,
 };
 use crate::theme::{CONTROL, MARK, SMALL, SPACE, TEXT, TIGHT, part_color, secondary};
 use crate::{input, view};
+use morf_kit::plate;
+use morf_kit_overlay::{context_menu, item};
 
 fn build_cc_learn_menu(
     ui: &mut Ui,
@@ -76,24 +78,28 @@ fn build_cc_learn_menu(
     } else {
         add_slot(None, "");
     }
-    let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
     let menu_id = format!("kontra-cc-learn-{part}-{widget_idx}");
     let mut open = true;
-    let m = kontra_design::menu_at(
+    let rows = labels
+        .iter()
+        .enumerate()
+        .map(|(i, lbl)| item(lbl.clone(), i));
+    let (el, picked) = context_menu(
         ui,
-        &mut open,
+        &kontra_design::kit(),
         &menu_id,
         Point::new(mx as f32, my as f32),
-        &refs,
+        &mut open,
+        rows,
     );
-    if let Some(act) = m.changed.and_then(|pick| actions.into_iter().nth(pick)) {
+    if let Some(act) = picked.and_then(|pick| actions.into_iter().nth(pick)) {
         out.push(act);
     }
     if !open {
         gesture.close_learn_menu();
         return None;
     }
-    Some(m.el)
+    Some(el)
 }
 
 /// Whether `tab` has live data to show for `p`.
@@ -766,7 +772,7 @@ fn articulations(ui: &mut Ui, p: &mut Part, n: usize, v: &mut View, out: &mut Ve
                 .cursor(Cursor::Grab)
                 .tip("Drag to reorder")
                 .id(grip),
-            color_box(MARK, TEXT, part_color(a)).shrink(0),
+            plate(part_color(a), []).w(MARK).h(TEXT).shrink(0),
             if selected {
                 txt(name.clone())
             } else {

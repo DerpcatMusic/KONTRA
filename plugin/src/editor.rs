@@ -2040,14 +2040,21 @@ impl Kept {
     /// What the last editor of `params` left, or a fresh state.
     fn take(params: &Arc<KontraParams>) -> Self {
         let kept = lock(&params.shared.editor).take();
-        let mut kept = kept.unwrap_or_else(|| Self {
-            app: App {
-                build: crate::BUILD,
-                ..App::default()
-            },
-            shown: Shown::default(),
-            mine: Mine::default(),
-            home: None,
+        let mut kept = kept.unwrap_or_else(|| {
+            let look = lock(&params.shared.browser)
+                .as_ref()
+                .map(|b| kontra_ui::theme::Look::from_tokens(&b.theme()))
+                .unwrap_or_default();
+            Self {
+                app: App {
+                    build: crate::BUILD,
+                    look,
+                    ..App::default()
+                },
+                shown: Shown::default(),
+                mine: Mine::default(),
+                home: None,
+            }
         });
         // A press the last window saw never ends in this one.
         for face in kept.app.parts.iter_mut().filter_map(|p| p.face.as_mut()) {
@@ -2243,8 +2250,8 @@ struct Dialog {
 impl Pages for Dialog {
     fn tokens(&mut self, ui: &mut morf::Ui) -> morf_kit::Tokens {
         kontra_design::use_fonts(ui);
-        kontra_design::sync(ui);
-        kontra_design::kit()
+        self.app.look.sync(ui);
+        self.app.look.kit()
     }
 
     fn page<'a>(
@@ -2404,26 +2411,34 @@ impl KontraView {
     }
 
     fn confirm_close_sheet(&mut self, ui: &mut morf::Ui) -> morf::El {
-        let keep = kontra_design::button(ui, "confirm-close-keep", "Keep Editing", false);
-        let discard = kontra_design::accent_button(ui, "confirm-close-discard", "Discard & Close");
-        if keep.changed {
-            self.confirm_close = false;
-        }
-        if discard.changed {
-            self.close_confirmed = true;
-            self.confirm_close = false;
-        }
-        let body = kontra_design::vgroup([
-            kontra_design::dim_body(
-                "One or more loaded patches have unsaved edits. Keep editing, or discard changes and close?",
-            ),
-            kontra_design::hstrip([morf::prelude::spacer(), keep.el, discard.el]),
-        ]);
-        let sheet = kontra_design::sheet(ui, "confirm-close", "Unsaved changes", body);
-        if sheet.changed {
-            self.confirm_close = false;
-        }
-        kontra_design::scrim_backdrop(sheet.el).overlay()
+        kontra_design::with_look(self.kept.app.look, || {
+            let t = self.kept.app.look.kit();
+            let keep = kontra_design::button(ui, "confirm-close-keep", "Keep Editing", false);
+            let discard_hit = kontra_design::activated(ui, "confirm-close-discard");
+            let discard =
+                kontra_design::kit_button(ui, &t, "confirm-close-discard", "Discard & Close")
+                    .variant(kontra_design::Variant::Solid)
+                    .tone(kontra_design::Tone::Accent)
+                    .el();
+            if keep.changed {
+                self.confirm_close = false;
+            }
+            if discard_hit {
+                self.close_confirmed = true;
+                self.confirm_close = false;
+            }
+            let body = kontra_design::vgroup([
+                kontra_design::dim_body(
+                    "One or more loaded patches have unsaved edits. Keep editing, or discard changes and close?",
+                ),
+                kontra_design::hstrip([morf::prelude::spacer(), keep.el, discard]),
+            ]);
+            let sheet = kontra_design::sheet(ui, "confirm-close", "Unsaved changes", body);
+            if sheet.changed {
+                self.confirm_close = false;
+            }
+            kontra_design::scrim_backdrop(sheet.el).overlay()
+        })
     }
 
     /// Takes over what was changed in Settings, and what it asks for.
@@ -2435,13 +2450,15 @@ impl KontraView {
                 || to.view.face_look != from.view.face_look
                 || to.midi_thru != from.midi_thru
                 || to.next_channel != from.next_channel
-                || to.own_output != from.own_output;
+                || to.own_output != from.own_output
+                || to.look != from.look;
             if changed {
                 to.view.face_scale = from.view.face_scale;
                 to.view.face_look = from.view.face_look;
                 to.midi_thru = from.midi_thru;
                 to.next_channel = from.next_channel;
                 to.own_output = from.own_output;
+                to.look = from.look;
                 self.look_dirty = true;
             }
         }
@@ -2467,7 +2484,8 @@ impl KontraView {
         }
         let pct = percent(self.zoom.load(Ordering::Acquire));
         self.surfaces.shell().settings.common.ui_scale_pct = pct as u16;
-        let el = self.surfaces.show(ui, &kontra_design::kit());
+        let t = app.look.kit();
+        let el = kontra_design::with_look(app.look, || self.surfaces.show(ui, &t));
         let over = app::Surfaces::Host {
             over: self.surfaces.covers(),
         };
@@ -2615,7 +2633,18 @@ impl morf::host::View for KontraView {
         // An older tick may still publish while the editor reopens.
         // Build no interactive rows until a tick for this opening finishes.
         if !p.shared.shown.load(Ordering::Acquire) || self.snapshot.ready_epoch != current_open {
-            return kontra_design::empty_state("Refreshing rack…", "");
+            let t = self.kept.app.look.kit();
+            return morf::col![
+                morf_kit::label(&t, "Refreshing rack…")
+                    .ty(morf_kit::Type::Body)
+                    .tone(morf_kit::Tone::Ink)
+                    .weight(kontra_design::WEIGHT_SEMIBOLD)
+                    .el(),
+            ]
+            .center()
+            .pad(kontra_design::INSET)
+            .grow(1.0)
+            .align_self(morf::prelude::Align::Stretch);
         }
         let exported_midi = p
             .shared

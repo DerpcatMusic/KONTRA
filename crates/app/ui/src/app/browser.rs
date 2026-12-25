@@ -21,12 +21,12 @@ use super::{Action, App, Format, LibraryFilter, LibrarySort, LibraryView, Shelf,
 use crate::Pictures;
 use crate::kit::{
     self, Icon, Role as SurfaceRole, Tone, Type, button, dim, field, glyph, hhair, hstrip, htight,
-    htight_wrap, icon_button, ink_cap, on_raised, rule, tinted, tone_box, vgroup, vhair, vtight,
-    warn_cap,
+    icon_button, ink_cap, on_raised, rule, tinted, vgroup, vhair, vtight,
 };
 use crate::theme::{
     CONTROL, HAIR, MARK, NOTCH, SIDEBAR, SMALL, SPACE, TEXT, TIGHT, accent, ink, secondary, warning,
 };
+use morf_kit::{Space, container, label, plate};
 
 const SPLIT: f64 = 0.55;
 const SPLIT_MIN: f64 = 0.14;
@@ -110,11 +110,14 @@ fn split(ui: &mut Ui, app: &mut App) -> El {
     if let Some(px) = super::divider(ui, id, DragValue::vertical(), below, range) {
         app.view.split = if px > 0. { 1. - px / height } else { 0. };
     }
-    let bar = if ui.hovered(id) || ui.active(id) {
-        tone_box(Len::Pct(100.), HAIR, Tone::Accent)
+    let tone = if ui.hovered(id) || ui.active(id) {
+        Tone::Accent
     } else {
-        tone_box(Len::Pct(100.), HAIR, Tone::Hairline)
+        Tone::Hairline
     };
+    let bar = plate(kontra_design::kit().tone(tone), [])
+        .w(Len::Pct(100.))
+        .h(HAIR);
     col![bar]
         .justify(Justify::Center)
         .w(Len::Pct(100.))
@@ -262,7 +265,9 @@ fn shelf_chip(
     }
     parts.extend(count.map(count_badge));
     let bar = if active {
-        kit::tone_box(Len::Fit, HAIR, Tone::Accent)
+        plate(kontra_design::kit().tone(Tone::Accent), [])
+            .w(Len::Fit)
+            .h(HAIR)
     } else {
         row![].h(HAIR)
     }
@@ -477,7 +482,9 @@ fn libraries(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
             }
             chips.push(chip);
         }
-        htight_wrap(chips)
+        let mut t = kontra_design::kit();
+        t.space = Space::on(TIGHT);
+        container::strip(&t, chips)
     };
 
     let list = match app.view.shelf {
@@ -565,7 +572,13 @@ pub(super) fn scan_folder(f: &super::LibraryFolder, control: Option<El>) -> El {
         lines.push(if f.problem {
             htight([
                 glyph(Icon::Warning, TEXT, Fill::from(warning()), false).shrink(0),
-                warn_cap(f.status.clone()).wrap_text().min_w(0).grow(1),
+                label(&kontra_design::kit(), f.status.clone())
+                    .ty(Type::Caption)
+                    .tone(Tone::Warning)
+                    .el()
+                    .wrap_text()
+                    .min_w(0)
+                    .grow(1),
             ])
         } else {
             row![dim(f.status.clone()).wrap_text().min_w(0).grow(1)]

@@ -19,9 +19,8 @@ use morf_kit_data::{curve, curve_filled};
 use super::super::Action;
 use super::fx_chain;
 use super::widgets::{
-    EditorVal, WorkbenchUiState, drag_tx_id, emit_edit, hash_val, kit_btn_danger, kit_btn_soft,
-    kit_knob, kit_mix_knobs, kit_slider, kit_toggle, mod_delta_for_target, selected_group,
-    target_groups,
+    WorkbenchUiState, drag_tx_id, emit_edit, hash_val, kit_btn_danger, kit_btn_soft, kit_knob_val,
+    kit_mix_knobs, kit_slider_val, kit_toggle, mod_delta_for_target, selected_group, target_groups,
 };
 
 const LFO_WAVES: [&str; 5] = ["Sine", "Triangle", "Saw", "Square", "Random"];
@@ -177,37 +176,23 @@ fn group_source_section(
         }
     }
 
-    let mut kt_v = EditorVal::new(
+    let (kt_el, kt_val, kt_chg) = kit_knob_val(
+        ui,
+        t,
         format!("ed-{part}-sf-grp-{}-kt", g.index),
         "Keytrack",
         f64::from(g.keytrack),
-        0.0,
-        2.0,
-        1.0,
-        format!("{:.0}%", g.keytrack * 100.0),
-    );
-    let mut spd_v = EditorVal::new(
-        format!("ed-{part}-sf-grp-{}-spd", g.index),
-        "Speed",
-        f64::from(g.speed),
-        0.25,
-        4.0,
-        1.0,
-        format!("{:.2}×", g.speed),
-    );
-    let kt_el = kit_knob(
-        ui,
-        t,
-        &mut kt_v,
-        "Keytrack",
+        (0.0, 2.0, 1.0),
         &format!("{:.0}%", g.keytrack * 100.0),
         None,
     );
-    let spd_el = kit_knob(
+    let (spd_el, spd_val, spd_chg) = kit_knob_val(
         ui,
         t,
-        &mut spd_v,
+        format!("ed-{part}-sf-grp-{}-spd", g.index),
         "Speed",
+        f64::from(g.speed),
+        (0.25, 4.0, 1.0),
         &format!("{:.2}×", g.speed),
         mod_delta_for_target(snap, g.index, "speed"),
     );
@@ -227,7 +212,7 @@ fn group_source_section(
         &bus_refs,
     );
 
-    if kt_v.changed || spd_v.changed || bus_r.changed {
+    if kt_chg || spd_chg || bus_r.changed {
         for &gid in targets {
             emit_edit(
                 out,
@@ -235,8 +220,8 @@ fn group_source_section(
                 drag_tx_id(part, 3, gid, 0),
                 EditOp::SetGroupSource {
                     group: gid,
-                    keytrack: kt_v.value as f32,
-                    speed: spd_v.value as f32,
+                    keytrack: kt_val as f32,
+                    speed: spd_val as f32,
                     bus: bus_sel,
                 },
             );
@@ -406,89 +391,53 @@ fn amp_envelope_section(
             .control(A11y::new("Amplitude AHDSR envelope curve", "slider"))],
     );
 
-    let mut a_v = EditorVal::new(
+    let (a_el, a_val, a_chg) = kit_knob_val(
+        ui,
+        t,
         format!("ed-{part}-sf-env-{}-a", g.index),
         "Attack",
         f64::from(env.attack_ms),
-        0.0,
-        5000.0,
-        5.0,
-        format!("{:.0} ms", env.attack_ms),
-    );
-    let mut h_v = EditorVal::new(
-        format!("ed-{part}-sf-env-{}-h", g.index),
-        "Hold",
-        f64::from(env.hold_ms),
-        0.0,
-        2000.0,
-        0.0,
-        format!("{:.0} ms", env.hold_ms),
-    );
-    let mut d_v = EditorVal::new(
-        format!("ed-{part}-sf-env-{}-d", g.index),
-        "Decay",
-        f64::from(env.decay_ms),
-        1.0,
-        5000.0,
-        250.0,
-        format!("{:.0} ms", env.decay_ms),
-    );
-    let mut s_v = EditorVal::new(
-        format!("ed-{part}-sf-env-{}-s", g.index),
-        "Sustain",
-        f64::from(env.sustain),
-        0.0,
-        1.0,
-        1.0,
-        format!("{:.0}%", env.sustain * 100.0),
-    );
-    let mut r_v = EditorVal::new(
-        format!("ed-{part}-sf-env-{}-r", g.index),
-        "Release",
-        f64::from(env.release_ms),
-        1.0,
-        8000.0,
-        150.0,
-        format!("{:.0} ms", env.release_ms),
-    );
-
-    let a_el = kit_knob(
-        ui,
-        t,
-        &mut a_v,
-        "Attack",
+        (0.0, 5000.0, 5.0),
         &format!("{:.0} ms", env.attack_ms),
         mod_delta_for_target(snap, g.index, "attack"),
     );
-    let h_el = kit_knob(
+    let (h_el, h_val, h_chg) = kit_knob_val(
         ui,
         t,
-        &mut h_v,
+        format!("ed-{part}-sf-env-{}-h", g.index),
         "Hold",
+        f64::from(env.hold_ms),
+        (0.0, 2000.0, 0.0),
         &format!("{:.0} ms", env.hold_ms),
         None,
     );
-    let d_el = kit_knob(
+    let (d_el, d_val, d_chg) = kit_knob_val(
         ui,
         t,
-        &mut d_v,
+        format!("ed-{part}-sf-env-{}-d", g.index),
         "Decay",
+        f64::from(env.decay_ms),
+        (1.0, 5000.0, 250.0),
         &format!("{:.0} ms", env.decay_ms),
         mod_delta_for_target(snap, g.index, "decay"),
     );
-    let s_el = kit_knob(
+    let (s_el, s_val, s_chg) = kit_knob_val(
         ui,
         t,
-        &mut s_v,
+        format!("ed-{part}-sf-env-{}-s", g.index),
         "Sustain",
+        f64::from(env.sustain),
+        (0.0, 1.0, 1.0),
         &format!("{:.0}%", env.sustain * 100.0),
         None,
     );
-    let r_el = kit_knob(
+    let (r_el, r_val, r_chg) = kit_knob_val(
         ui,
         t,
-        &mut r_v,
+        format!("ed-{part}-sf-env-{}-r", g.index),
         "Release",
+        f64::from(env.release_ms),
+        (1.0, 8000.0, 150.0),
         &format!("{:.0} ms", env.release_ms),
         mod_delta_for_target(snap, g.index, "release"),
     );
@@ -510,7 +459,7 @@ fn amp_envelope_section(
                 },
             );
         }
-    } else if a_v.changed || h_v.changed || d_v.changed || s_v.changed || r_v.changed {
+    } else if a_chg || h_chg || d_chg || s_chg || r_chg {
         for &gid in targets {
             emit_edit(
                 out,
@@ -518,11 +467,11 @@ fn amp_envelope_section(
                 drag_tx_id(part, 4, gid, 0),
                 EditOp::SetGroupEnvelope {
                     group: gid,
-                    attack_ms: a_v.value as f32,
-                    hold_ms: h_v.value as f32,
-                    decay_ms: d_v.value as f32,
-                    sustain: s_v.value as f32,
-                    release_ms: r_v.value as f32,
+                    attack_ms: a_val as f32,
+                    hold_ms: h_val as f32,
+                    decay_ms: d_val as f32,
+                    sustain: s_val as f32,
+                    release_ms: r_val as f32,
                 },
             );
         }
@@ -638,54 +587,33 @@ fn lfo_section(
             .neutral();
             let wave_changed = wave_seg.changed();
 
-            let mut rate_v = EditorVal::new(
+            let (rate_el, rate_val, rate_chg) = kit_knob_val(
+                ui,
+                t,
                 format!("ed-{part}-sf-lfo-{}-{}-rate", g.index, lfo.index),
                 "Rate",
                 f64::from(lfo.rate_hz),
-                0.05,
-                20.0,
-                2.0,
-                format!("{:.2} Hz", lfo.rate_hz),
-            );
-            let mut fade_v = EditorVal::new(
-                format!("ed-{part}-sf-lfo-{}-{}-fade", g.index, lfo.index),
-                "Fade",
-                f64::from(lfo.fade_ms),
-                0.0,
-                3000.0,
-                0.0,
-                format!("{:.0} ms", lfo.fade_ms),
-            );
-            let mut phase_v = EditorVal::new(
-                format!("ed-{part}-sf-lfo-{}-{}-phase", g.index, lfo.index),
-                "Phase",
-                f64::from(lfo.phase),
-                0.0,
-                1.0,
-                0.0,
-                format!("{:.0}°", lfo.phase * 360.0),
-            );
-            let rate_el = kit_knob(
-                ui,
-                t,
-                &mut rate_v,
-                "Rate",
+                (0.05, 20.0, 2.0),
                 &format!("{:.2} Hz", lfo.rate_hz),
                 None,
             );
-            let fade_el = kit_knob(
+            let (fade_el, fade_val, fade_chg) = kit_knob_val(
                 ui,
                 t,
-                &mut fade_v,
+                format!("ed-{part}-sf-lfo-{}-{}-fade", g.index, lfo.index),
                 "Fade",
+                f64::from(lfo.fade_ms),
+                (0.0, 3000.0, 0.0),
                 &format!("{:.0} ms", lfo.fade_ms),
                 None,
             );
-            let phase_el = kit_knob(
+            let (phase_el, phase_val, phase_chg) = kit_knob_val(
                 ui,
                 t,
-                &mut phase_v,
+                format!("ed-{part}-sf-lfo-{}-{}-phase", g.index, lfo.index),
                 "Phase",
+                f64::from(lfo.phase),
+                (0.0, 1.0, 0.0),
                 &format!("{:.0}°", lfo.phase * 360.0),
                 None,
             );
@@ -718,7 +646,7 @@ fn lfo_section(
                 }
             }
 
-            if wave_changed || rate_v.changed || fade_v.changed || phase_v.changed || free_hit {
+            if wave_changed || rate_chg || fade_chg || phase_chg || free_hit {
                 let next_free = if free_hit {
                     !lfo.free_clock
                 } else {
@@ -733,9 +661,9 @@ fn lfo_section(
                             group: gid,
                             lfo: lfo.index,
                             wave: u8::try_from(wave_idx).unwrap_or(0),
-                            rate_hz: rate_v.value as f32,
-                            fade_ms: fade_v.value as f32,
-                            phase: phase_v.value as f32,
+                            rate_hz: rate_val as f32,
+                            fade_ms: fade_val as f32,
+                            phase: phase_val as f32,
                             free_clock: next_free,
                         },
                     );
@@ -826,26 +754,16 @@ fn compact_mod_summary(
 
     let mut rows: Vec<El> = Vec::with_capacity(routes.len());
     for r in routes {
-        let depth_id = format!("ed-{part}-sf-mtx-{grp}-r-{}-depth", r.index);
-        let mut dv = EditorVal::new(
-            &depth_id,
-            format!("{} to {} depth", r.source, r.target),
-            f64::from(r.depth),
-            -1.0,
-            1.0,
-            0.0,
-            format!("{:+.0}%", r.depth * 100.0),
-        )
-        .bipolar(true);
-        let sl_el = kit_slider(
+        let (sl_el, dv_val, dv_chg) = kit_slider_val(
             ui,
             t,
-            &mut dv,
+            format!("ed-{part}-sf-mtx-{grp}-r-{}-depth", r.index),
             &format!("{} → {}", r.source, r.target),
+            f64::from(r.depth),
+            (-1.0, 1.0, 0.0, 0),
             &format!("{:+.0}%", r.depth * 100.0),
-            None,
         );
-        if dv.changed {
+        if dv_chg {
             emit_edit(
                 out,
                 part,
@@ -853,7 +771,7 @@ fn compact_mod_summary(
                 EditOp::SetModRouteDepth {
                     group: grp,
                     route: r.index,
-                    depth: dv.value as f32,
+                    depth: dv_val as f32,
                 },
             );
         }

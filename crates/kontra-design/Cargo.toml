@@ -19,19 +19,31 @@ morf-kit-entry = { workspace = true }
 morf-kit-overlay = { workspace = true }
 
 # The editor composes kit widgets and this crate only (`tools/check-design-system.py`).
+# Third-party Kontakt artwork vector renderers (`ui-pictures/src/vector.rs`,
+# `ui-view/src/shape.rs`, `ui-view/src/stock.rs`) intentionally render arbitrary
+# library SVG/KSP vector paths via `canvas_keyed` and remain scanned by the ratchet.
 [package.metadata.morf-kit]
 editors = [
     "../app/ui/src",
     "../app/ui-pictures/src/cache.rs",
     "../app/ui-pictures/src/discovery.rs",
+    "../app/ui-pictures/src/face_atlas.rs",
     "../app/ui-pictures/src/lib.rs",
     "../app/ui-pictures/src/media.rs",
     "../app/ui-pictures/src/metrics.rs",
     "../app/ui-pictures/src/outline.rs",
     "../app/ui-pictures/src/squash.rs",
     "../app/ui-pictures/src/stock.rs",
+    "../app/ui-view/src/files.rs",
+    "../app/ui-view/src/index.rs",
+    "../app/ui-view/src/lib.rs",
+    "../app/ui-view/src/plan.rs",
+    "../app/ui-view/src/theme.rs",
+    "../app/ui-view/src/wave.rs",
+    "../app/ui-view/src/xy.rs",
     "../../plugin/src/align.rs",
     "../../plugin/src/editor.rs",
+    "../../plugin/src/editor/drag_probe.rs",
     "../../plugin/src/editor/memo_probe.rs",
     "../../plugin/src/editor/proof.rs",
     "../../plugin/src/editor/views.rs",
@@ -46,4 +58,5 @@ editors = [
     "../../plugin/src/playtest/touch.rs",
     "../../plugin/src/playtest/window.rs",
     "../../plugin/src/readout.rs",
+    "../../tools/ui-shots/src/main.rs",
 ]

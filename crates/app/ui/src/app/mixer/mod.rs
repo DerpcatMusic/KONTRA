@@ -7,10 +7,7 @@
 mod fx_bay;
 mod strip;
 
-use kontra_design::{
-    WEIGHT_SEMIBOLD, a11y_role, patch_aux_bg, patch_child_bg, patch_ctrl_bg, patch_parent_bg,
-    patch_slot_active_bg, patch_slot_bg, place_at, resolve_fill,
-};
+use kontra_design::{WEIGHT_SEMIBOLD, a11y_role, patch_tint, place_at};
 use morf::prelude::*;
 use morf_kit::behavior::DragValue;
 use morf_kit::container::{bar, card, group, popover, strip_nowrap, well};
@@ -18,18 +15,28 @@ use morf_kit::{Emphasis, Face, Radii, Role, Skin, Space, Tokens, Tone, Type, lab
 use morf_kit_overlay::{MenuItem, MenuPlace, action_menu_at};
 
 use super::{Action, App};
-use crate::kit::{self, Icon, icon_button, rule, section, vrule};
+use crate::kit::{self, Icon, icon_button, rule, section};
 use crate::meter;
-use crate::theme::{
-    CONTROL, HAIR, MARK, MIXER_CHILD_W, MIXER_CHROME_BASE, MIXER_CONSOLE_W,
-    MIXER_CONTENT_DEFAULT_H, MIXER_DB_SCALE_W, MIXER_DB_TICK_H, MIXER_FX_GAP, MIXER_FX_MAX_ROWS,
-    MIXER_FX_SLOT_H, MIXER_HEADER_H, MIXER_MASTER_W, MIXER_METER_MIN_H, MIXER_METER_W_CHILD,
-    MIXER_METER_W_STRIP, MIXER_PAN_H, MIXER_PARENT_W, MIXER_ROUTE_H, MIXER_SM_H,
-    MIXER_TOOLBAR_RULE_H, MIXER_WIDE_EXTRA, MIXER_WORK_MIN, NOTCH, RADIUS_NONE, SPACE, TEXT, TIGHT,
-    accent,
-};
+use crate::theme::{CONTROL, HAIR, MARK, MICRO, NOTCH, RADIUS_NONE, SPACE, TEXT, TIGHT, accent};
 
 pub(super) use fx_bay::fx_popup;
+
+pub(super) const FX_MAX_ROWS: usize = 4;
+pub(super) const ROW_H: f32 = TEXT + TIGHT;
+pub(super) const LED_BOX_W: f32 = TIGHT + NOTCH;
+pub(super) const VLABEL_W: f32 = TEXT + NOTCH;
+const STRIP_W: f32 = TEXT * 5.0;
+const CHILD_W: f32 = TEXT * 4.0 + TIGHT;
+const MASTER_W: f32 = TEXT * 6.0 + TIGHT;
+const WIDE_EXTRA: f32 = TEXT * 1.5;
+const CONTENT_DEFAULT_H: f32 = TEXT * 11.0;
+const METER_MIN_H: f32 = TEXT * 4.0 + TIGHT;
+const METER_W_CHILD: f32 = TEXT * 2.5 + TIGHT;
+const METER_W_STRIP: f32 = TEXT * 3.0 + NOTCH;
+const DB_SCALE_W: f32 = TEXT + SPACE - NOTCH;
+const TOOLBAR_RULE_H: f32 = CONTROL * 0.55;
+const WORK_MIN: f32 = CONTROL * 7.0;
+const CHROME_BASE: f32 = CONTROL + HAIR + TIGHT * 2.0 + NOTCH * 7.0 + ROW_H * 3.0 + TEXT;
 
 pub(super) fn mixer_tokens(unit: f32) -> Tokens {
     let mut t = kontra_design::kit();
@@ -63,13 +70,19 @@ pub(super) fn tipped(el: El, id: String, tip: impl Into<String>) -> El {
     el.tip(tip).id(id)
 }
 
+pub(super) fn vrule() -> El {
+    plate(kontra_design::kit().tone(Tone::Hairline), [])
+        .w(HAIR)
+        .shrink(0)
+}
+
 pub(super) fn col_notch(items: impl IntoIterator<Item = El>) -> El {
     group(&mixer_tokens(NOTCH), items).w(Len::Pct(100.))
 }
 
 pub(super) fn fx_height(rows: usize) -> f32 {
-    let n = rows.clamp(1, MIXER_FX_MAX_ROWS) as f32;
-    n * MIXER_FX_SLOT_H + (n - 1.0).max(0.0) * MIXER_FX_GAP
+    let n = rows.clamp(1, FX_MAX_ROWS) as f32;
+    n * ROW_H + (n - 1.0).max(0.0) * HAIR
 }
 
 pub(super) fn secondary_hit(ui: &Ui, ids: &[&str]) -> bool {
@@ -116,28 +129,28 @@ pub(super) struct Layout {
 
 impl Layout {
     fn new(wide: bool, content_h: f32, max_fx_h: f32) -> Self {
-        let extra = if wide { MIXER_WIDE_EXTRA } else { 0.0 };
+        let extra = if wide { WIDE_EXTRA } else { 0.0 };
         Self {
             content_h,
             max_fx_h,
-            parent_w: MIXER_PARENT_W + extra,
-            child_w: MIXER_CHILD_W + extra,
-            console_w: MIXER_CONSOLE_W + extra,
-            master_w: MIXER_MASTER_W + extra,
-            strip_meter_w: MIXER_METER_W_STRIP + extra,
-            child_meter_w: MIXER_METER_W_CHILD + extra,
+            parent_w: STRIP_W + extra,
+            child_w: CHILD_W + extra,
+            console_w: STRIP_W + extra,
+            master_w: MASTER_W + extra,
+            strip_meter_w: METER_W_STRIP + extra,
+            child_meter_w: METER_W_CHILD + extra,
         }
     }
 
     pub(super) fn fx_and_fader(self) -> (f32, f32) {
         (
             self.max_fx_h,
-            (self.content_h - self.max_fx_h).max(MIXER_METER_MIN_H),
+            (self.content_h - self.max_fx_h).max(METER_MIN_H),
         )
     }
 
     pub(super) fn full_strip_h(self) -> f32 {
-        NOTCH * 7.0 + MIXER_HEADER_H + self.content_h + MIXER_PAN_H + MIXER_SM_H + MIXER_ROUTE_H
+        NOTCH * 7.0 + ROW_H * 3.0 + TEXT + self.content_h
     }
 }
 
@@ -177,11 +190,13 @@ impl StripStyle {
                 .align(Align::Stretch)
                 .w(Len::Pct(100.));
                 let bg = match self {
-                    Self::PatchParent(_) => patch_parent_bg(p),
-                    Self::PatchChild(_, true) => patch_aux_bg(p),
-                    Self::PatchChild(_, false) | Self::Neutral => patch_child_bg(p),
+                    Self::PatchParent(_) => patch_tint(p, 0.055, -0.050, 0.018),
+                    Self::PatchChild(_, true) => patch_tint(p, 0.016, -0.018, 0.012),
+                    Self::PatchChild(_, false) | Self::Neutral => {
+                        patch_tint(p, 0.028, -0.026, 0.015)
+                    }
                 };
-                plate(resolve_fill(&bg), [inset])
+                plate(bg, [inset])
             }
         };
         el.w(w).shrink(0).id(id)
@@ -194,13 +209,13 @@ impl StripStyle {
             Self::Neutral => Skin::new(Role::Inset).apply(&t, inner),
             Self::PatchParent(p) | Self::PatchChild(p, _) => {
                 let bg = if lit {
-                    patch_slot_active_bg(p)
+                    patch_tint(p, 0.095, -0.095, 0.024)
                 } else if is_ctrl {
-                    patch_ctrl_bg(p)
+                    patch_tint(p, 0.044, -0.040, 0.016)
                 } else {
-                    patch_slot_bg(p)
+                    patch_tint(p, -0.008, -0.070, 0.013)
                 };
-                plate(resolve_fill(&bg), [inner])
+                plate(bg, [inner])
             }
         }
     }
@@ -262,20 +277,18 @@ pub(super) fn dock(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> Option<
         .map(|c| fx_bay::console_fx_rows(c, &app.console.kinds))
         .max()
         .unwrap_or(0);
-    let max_fx_h = fx_height(patch_max.max(console_max).clamp(1, MIXER_FX_MAX_ROWS));
-    let min_h = MIXER_CHROME_BASE + max_fx_h + MIXER_METER_MIN_H;
+    let max_fx_h = fx_height(patch_max.max(console_max).clamp(1, FX_MAX_ROWS));
+    let min_h = CHROME_BASE + max_fx_h + METER_MIN_H;
     let col_h = ui.rect("work-column").map(|r| r.h).filter(|&h| h > 0.);
     let kb_h = ui.rect("keyboard-bar").map_or(0., |r| r.h);
-    let max_h = col_h.map_or(
-        (MIXER_CHROME_BASE + MIXER_CONTENT_DEFAULT_H).max(min_h),
-        |h| (h - kb_h - MIXER_WORK_MIN).max(min_h),
-    );
+    let max_h = col_h.map_or((CHROME_BASE + CONTENT_DEFAULT_H).max(min_h), |h| {
+        (h - kb_h - WORK_MIN).max(min_h)
+    });
     let edge_el = edge(ui, app, min_h, max_h);
-    let default_h = (MIXER_CHROME_BASE + MIXER_CONTENT_DEFAULT_H).clamp(min_h, max_h);
+    let default_h = (CHROME_BASE + CONTENT_DEFAULT_H).clamp(min_h, max_h);
     let target =
         (app.view.mixer_height > 0.).then(|| (app.view.mixer_height as f32).clamp(min_h, max_h));
-    let content_h =
-        (target.unwrap_or(default_h) - MIXER_CHROME_BASE).max(max_fx_h + MIXER_METER_MIN_H);
+    let content_h = (target.unwrap_or(default_h) - CHROME_BASE).max(max_fx_h + METER_MIN_H);
     let lay = Layout::new(app.view.mixer_wide, content_h, max_fx_h);
     let mut overlays = Vec::new();
     let panel = Skin::new(Role::Inset)
@@ -297,7 +310,7 @@ fn edge(ui: &mut Ui, app: &mut App, min_h: f32, max_h: f32) -> El {
         ui.rect("mixer-dock")
             .map(|r| r.h)
             .filter(|&h| h > 0.)
-            .unwrap_or(MIXER_CHROME_BASE + MIXER_CONTENT_DEFAULT_H)
+            .unwrap_or(CHROME_BASE + CONTENT_DEFAULT_H)
     };
     if let Some(h) = super::divider(
         ui,
@@ -415,12 +428,12 @@ fn view(
     let mut start_items = vec![
         block(SPACE, HAIR).shrink(0),
         section("Mixer"),
-        vrule().h(MIXER_TOOLBAR_RULE_H),
+        vrule().h(TOOLBAR_RULE_H),
         section("Strips"),
         width.el,
     ];
     if let Some(btn) = add_ch {
-        start_items.extend([vrule().h(MIXER_TOOLBAR_RULE_H), btn]);
+        start_items.extend([vrule().h(TOOLBAR_RULE_H), btn]);
     }
     let toolbar = bar(
         &t_hair,
@@ -516,7 +529,7 @@ fn view(
 /// Calibrated `-60..=+12 dB` tick rail aligned to [`meter::db_scale_y`] beside Master's meter.
 pub(super) fn db_scale_rail(fader_h: f32) -> El {
     let t = mixer_tokens(HAIR);
-    let dense = (fader_h - HAIR * 2.0).max(1.0) / 12.0 >= MIXER_DB_TICK_H;
+    let dense = (fader_h - HAIR * 2.0).max(1.0) / 12.0 >= MICRO;
     let marks: &[(f64, &str, &str)] = if dense {
         &[
             (0.0, "0", "mix-db-tick-0"),
@@ -536,8 +549,8 @@ pub(super) fn db_scale_rail(fader_h: f32) -> El {
     let items: Vec<El> = marks
         .iter()
         .map(|&(v_db, txt, id)| {
-            let y = (meter::db_scale_y(fader_h, HAIR, v_db) - MIXER_DB_TICK_H * 0.5)
-                .clamp(0.0, (fader_h - MIXER_DB_TICK_H).max(0.0));
+            let y = (meter::db_scale_y(fader_h, HAIR, v_db) - MICRO * 0.5)
+                .clamp(0.0, (fader_h - MICRO).max(0.0));
             place_at(
                 row![
                     label(&t, txt)
@@ -550,8 +563,8 @@ pub(super) fn db_scale_rail(fader_h: f32) -> El {
                 ]
                 .justify(Justify::End)
                 .align(Align::Center)
-                .w(MIXER_DB_SCALE_W)
-                .h(MIXER_DB_TICK_H)
+                .w(DB_SCALE_W)
+                .h(MICRO)
                 .pass_through()
                 .id(id),
                 0.0,
@@ -561,7 +574,7 @@ pub(super) fn db_scale_rail(fader_h: f32) -> El {
         })
         .collect();
     stack(items)
-        .w(MIXER_DB_SCALE_W)
+        .w(DB_SCALE_W)
         .h(fader_h)
         .shrink(0)
         .pass_through()

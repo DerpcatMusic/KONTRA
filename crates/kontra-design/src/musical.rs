@@ -1,22 +1,18 @@
-//! Musical composites (piano keybed, key×velocity mapping grid, waveform loop
-//! strip, ADSR/filter curve view) built from MORF 2 kit primitives and `morf_kit::art`.
+//! Musical composites (piano keybed, key×velocity mapping grid, ADSR/filter
+//! curve view) built from MORF 2 kit primitives and `morf_kit::art`.
 
+use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
 use morf::prelude::*;
-use morf_kit::{Ink, Role, Shape, Tone, Type, art, container};
+use morf_kit::{Ink, Role, Shape, Tone, Type, art, plate};
 
-use crate::layout::{
-    Response, a11y_role, color_box, dim, hhair, on_plane, place_at, pointer_local, tinted,
-    tone_box, vtight,
-};
+use crate::layout::{Response, a11y_role, hhair, on_plane, place_at, pointer_local, tinted};
 use crate::tokens::{
-    CONTROL, HAIR, LookSet, MARK, NOTCH, Palette, SMALL, SPACE, TIGHT, accent, edges, fade_color,
-    hairline, key_black_border, key_black_held, key_label_light, key_tint_color, kit, kit_with_ink,
-    linear_alpha, palette, resolve_fill,
+    CONTROL, HAIR, KEY_BLACK_HELD, KEY_LABEL_LIGHT, LookSet, MARK, NOTCH, Palette, SMALL, SPACE,
+    TIGHT, edges, fade_color, key_black_border, key_tint, kit, linear_alpha, palette, resolve_fill,
+    tint_key,
 };
-
-pub use crate::tokens::tint_key;
 
 const BLACK: [bool; 12] = [
     false, true, false, true, false, false, true, false, true, false, true, false,
@@ -57,7 +53,8 @@ fn filled_outline_box(
     border_color: Color,
     border_w: f32,
 ) -> El {
-    let mut t = kit_with_ink(fill_color);
+    let mut t = kit();
+    t.color.ink = fill_color;
     t.color.accent = border_color;
     let pts = rect_contour(0.0, 0.0, w, h);
     let shapes = vec![
@@ -140,44 +137,21 @@ fn note_at(range: (u8, u8), w: f32, key_h: f32, top: f32, px: f32, py: f32) -> O
     hit_white
 }
 
-#[derive(Default)]
-struct FnvHasher(u64);
-
-impl FnvHasher {
-    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-    const PRIME: u64 = 0x0000_0100_0000_01b3;
-    fn new() -> Self {
-        Self(Self::OFFSET)
-    }
-}
-
-impl Hasher for FnvHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 ^= u64::from(b);
-            self.0 = self.0.wrapping_mul(Self::PRIME);
-        }
-    }
-}
-
-fn hash_color(h: &mut FnvHasher, c: Color) {
+fn hash_color(h: &mut DefaultHasher, c: Color) {
     for v in [c.0.l, c.0.c, c.0.h, c.0.a] {
         v.to_bits().hash(h);
     }
 }
 
 fn keybed_memo_id(id: &str) -> u64 {
-    let mut h = FnvHasher::new();
+    let mut h = DefaultHasher::new();
     0x4B45_5942_4544_0001_u64.hash(&mut h);
     id.hash(&mut h);
     h.finish()
 }
 
 fn keybed_visual_key(keys: &Keys, total_w: f32, height: f32, pal: &Palette) -> u64 {
-    let mut h = FnvHasher::new();
+    let mut h = DefaultHasher::new();
     (keys.range, total_w.to_bits(), height.to_bits()).hash(&mut h);
     for c in [
         pal.ground,
@@ -250,17 +224,13 @@ fn build_keybed_layers(
     let key_face = |note: u8, black: bool| -> Color {
         let idx = usize::from(note.min(127));
         if held_lut.get(idx).copied().unwrap_or(false) {
-            return if black {
-                key_black_held()
-            } else {
-                pal.key_held
-            };
+            return if black { KEY_BLACK_HELD } else { pal.key_held };
         }
         if let Some(c) = script_lut.get(idx).copied().flatten() {
             return tint_key(c, black);
         }
         if let Some(c) = switch_lut.get(idx).copied().flatten() {
-            return key_tint_color(c, black, true);
+            return key_tint(c, black, true);
         }
         let dead = declared_lut.get(idx).copied().flatten().map_or(
             any_span && span_lut.get(idx).copied().flatten().is_none(),
@@ -274,7 +244,7 @@ fn build_keybed_layers(
             };
         }
         if let Some(c) = span_lut.get(idx).copied().flatten() {
-            return key_tint_color(c, black, false);
+            return key_tint(c, black, false);
         }
         if black { pal.key_black } else { pal.key_white }
     };
@@ -288,7 +258,7 @@ fn build_keybed_layers(
             if let Some(c) = switch_lut.get(usize::from(n.min(127))).copied().flatten() {
                 layers.push(
                     place_at(
-                        color_box(kw.max(HAIR), bar_h, c).pass_through(),
+                        plate(c, []).w(kw.max(HAIR)).h(bar_h).pass_through(),
                         x.max(0.0),
                         0.0,
                     )
@@ -306,7 +276,10 @@ fn build_keybed_layers(
             {
                 layers.push(
                     place_at(
-                        color_box((x1 - x0).max(HAIR), bar_h, *color).pass_through(),
+                        plate(*color, [])
+                            .w((x1 - x0).max(HAIR))
+                            .h(bar_h)
+                            .pass_through(),
                         x0.max(0.0),
                         y,
                     )
@@ -319,7 +292,9 @@ fn build_keybed_layers(
     let white_keys: Vec<El> = (keys.range.0..=keys.range.1)
         .filter(|&n| !is_black(n))
         .map(|n| {
-            color_box(0.0, key_h, key_face(n, false))
+            plate(key_face(n, false), [])
+                .w(0.0)
+                .h(key_h)
                 .grow(1.0)
                 .basis(0.0)
                 .pass_through()
@@ -344,7 +319,7 @@ fn build_keybed_layers(
             let ink = if key_face(n, false).0.l > 0.55 {
                 pal.key_label
             } else {
-                key_label_light()
+                KEY_LABEL_LIGHT
             };
             col![
                 spacer(),
@@ -506,8 +481,14 @@ pub fn mapping_grid_ranged(
     };
 
     let pal = palette(LookSet::Kontra);
+    let t = kit();
     let mut layers = Vec::with_capacity(zones.len() + 2);
-    layers.push(tone_box(Len::Fill, Len::Fill, Tone::Surface).pass_through());
+    layers.push(
+        plate(t.tone(Tone::Surface), [])
+            .w(Len::Fill)
+            .h(Len::Fill)
+            .pass_through(),
+    );
 
     let octaves = usize::from((hi - lo + 1) / 12);
     if octaves > 1 {
@@ -515,7 +496,12 @@ pub fn mapping_grid_ranged(
             .flat_map(|o| {
                 let mut cell = vec![spacer().flex(1.0)];
                 if o + 1 < octaves {
-                    cell.push(tone_box(HAIR, Len::Fill, Tone::Hairline).pass_through());
+                    cell.push(
+                        plate(t.tone(Tone::Hairline), [])
+                            .w(HAIR)
+                            .h(Len::Fill)
+                            .pass_through(),
+                    );
                 }
                 cell
             })
@@ -544,7 +530,9 @@ pub fn mapping_grid_ranged(
         let is_sel = selected == Some(z.index);
         let zone_fill = resolve_fill(&fade_color(tint, if is_sel { 0.55 } else { 0.35 }));
         let box_el = morf_kit::rim(
-            color_box(Len::Fill, Len::Fill, zone_fill)
+            plate(zone_fill, [])
+                .w(Len::Fill)
+                .h(Len::Fill)
                 .min_w(MARK)
                 .min_h(MARK),
             if is_sel { NOTCH } else { HAIR },
@@ -579,66 +567,6 @@ pub fn mapping_grid_ranged(
         .control(a11y_role("Mapping grid", "group", None))
         .id(id);
     (grid, clicked)
-}
-
-/// Waveform markers in sample frames for [`wave_loop`].
-#[derive(Clone, Copy, Debug, Default)]
-pub struct WaveMarkers {
-    pub frames: u64,
-    pub start: u64,
-    pub end: u64,
-    pub loop_start: Option<u64>,
-    pub loop_end: Option<u64>,
-}
-
-const WAVE_BARS: usize = 48;
-
-/// Waveform and loop preview: `morf_kit_data::bars` and the loop region under it.
-#[must_use]
-pub fn wave_loop(_ui: &mut Ui, id: &str, peaks: &[f32], markers: WaveMarkers, height: f32) -> El {
-    let pal = palette(LookSet::Kontra);
-    // One bar per slice of the file, at the slice's loudest sample.
-    let slice = peaks.len().div_ceil(WAVE_BARS).max(1);
-    let levels: Vec<(f32, Color)> = peaks
-        .chunks(slice)
-        .map(|s| s.iter().fold(0.0_f32, |max, v| max.max(v.abs())).min(1.0))
-        .map(|level| (level, pal.accent))
-        .collect();
-    let t = kit();
-    let total = markers.frames.max(1) as f32;
-    let footer = dim(format!(
-        "Frames {}  Start {}  End {}{}",
-        markers.frames,
-        markers.start,
-        markers.end,
-        match (markers.loop_start, markers.loop_end) {
-            (Some(a), Some(b)) => format!("  Loop {a}..{b}"),
-            _ => String::new(),
-        }
-    ))
-    .lines(1);
-
-    let start_frac = (markers.start as f32 / total).clamp(0.0, 1.0);
-    let end_frac = (markers.end as f32 / total).clamp(start_frac, 1.0);
-    let region = row![
-        spacer().grow(start_frac),
-        color_box(Len::Pct(0.0), MARK, accent()).grow((end_frac - start_frac).max(0.02)),
-        spacer().grow((1.0 - end_frac).max(0.0)),
-    ]
-    .w(Len::Pct(100.0))
-    .h(MARK)
-    .pass_through();
-
-    vtight([
-        container::well(&t, [morf_kit_data::bars(&t, &levels, Tone::Well)])
-            .pad(TIGHT)
-            .w(Len::Pct(100.0))
-            .h((height - CONTROL).max(CONTROL * 2.0)),
-        region,
-        footer,
-    ])
-    .w(Len::Pct(100.0))
-    .id(id)
 }
 
 /// Crisp vector curve + translucent fill + hairline grid + draggable handle boxes.
@@ -734,18 +662,11 @@ pub fn sound_graph(
     let mut t = kit();
     t.color.accent = tint;
     t.color.ink = pal.ink;
-    t.color.hairline = resolve_fill(&hairline());
+    t.color.hairline = pal.hairline;
     let canvas = art(&t, shapes, (w, h), (w, h), false).pass_through();
     on_plane(Role::Group, stack![canvas].w(Len::Pct(100.0)).h(height))
         .clip()
         .id(id)
-}
-
-/// ADSR / breakpoint curve display rendered with crisp vector line.
-#[must_use]
-pub fn envelope_curve(ui: &mut Ui, id: &str, points: &[(f32, f32)], height: f32) -> El {
-    let pal = palette(LookSet::Kontra);
-    sound_graph(ui, id, height, points, &[], 0, pal.accent, &[], &[], false)
 }
 
 #[cfg(test)]

@@ -19,9 +19,8 @@ use morf_kit_overlay::{MenuItem, MenuPlace, action_menu_at, heading, item, separ
 
 use super::super::Action;
 use super::widgets::{
-    EditorVal, WorkbenchUiState, drag_tx_id, emit_edit, kit_btn_danger, kit_btn_ghost,
-    kit_btn_soft, kit_knob, kit_mix_knobs, kit_slider, kit_toggle, mod_delta_for_target,
-    selected_group,
+    WorkbenchUiState, drag_tx_id, emit_edit, kit_btn_danger, kit_btn_ghost, kit_btn_soft,
+    kit_knob_val, kit_mix_knobs, kit_slider_val, kit_toggle, mod_delta_for_target, selected_group,
 };
 
 const DEFAULT_EFFECTS: [&str; 16] = [
@@ -443,19 +442,19 @@ fn fx_chain_strip(
             } else {
                 param.display.clone()
             };
-            let mut val = EditorVal::new(
+            let mod_delta = mod_delta_for_target(snap, mod_grp, &param.name)
+                .or_else(|| mod_delta_for_target(snap, mod_grp, &fx.kind));
+            let (k_el, val, chg) = kit_knob_val(
+                ui,
+                t,
                 format!("{id_prefix}-s-{}-p-{}", fx.slot, param.id),
                 &param.name,
                 f64::from(param.norm),
-                0.0,
-                1.0,
-                f64::from(param.default_norm),
+                (0.0, 1.0, f64::from(param.default_norm)),
                 &disp,
+                mod_delta,
             );
-            let mod_delta = mod_delta_for_target(snap, mod_grp, &param.name)
-                .or_else(|| mod_delta_for_target(snap, mod_grp, &fx.kind));
-            let k_el = kit_knob(ui, t, &mut val, &param.name, &disp, mod_delta);
-            if val.changed {
+            if chg {
                 emit_edit(
                     out,
                     part,
@@ -464,7 +463,7 @@ fn fx_chain_strip(
                         scope,
                         slot: fx.slot,
                         param: param.id,
-                        value: val.value as f32,
+                        value: val as f32,
                     },
                 );
             }
@@ -655,24 +654,16 @@ fn bus_inspector(
 
     let mut send_rows: Vec<El> = Vec::with_capacity(bus.sends.len());
     for &(send_idx, ref send_name, level_db) in &bus.sends {
-        let mut sv = EditorVal::new(
+        let (el, val, chg) = kit_slider_val(
+            ui,
+            t,
             format!("ed-{part}-bus-{}-send-{send_idx}", bus.index),
             send_name,
             f64::from(level_db),
-            -60.0,
-            6.0,
-            -60.0,
-            format!("{level_db:+.1} dB"),
-        );
-        let el = kit_slider(
-            ui,
-            t,
-            &mut sv,
-            send_name,
+            (-60.0, 6.0, -60.0, 0),
             &format!("{level_db:+.1} dB"),
-            None,
         );
-        if sv.changed {
+        if chg {
             emit_edit(
                 out,
                 part,
@@ -680,7 +671,7 @@ fn bus_inspector(
                 EditOp::SetBusSend {
                     bus: bus.index,
                     send: send_idx,
-                    level_db: sv.value as f32,
+                    level_db: val as f32,
                 },
             );
         }

@@ -3,15 +3,15 @@
 
 use morf::prelude::*;
 use morf_kit::{
-    Emphasis, Face, Ring, Role, Skin, Tone, Type, apply_ring, container, ink_text, label, plate,
+    Emphasis, Face, Ring, Role, Skin, Space, Tone, Type, apply_ring, container, ink_text, label,
+    plate,
 };
 
 use crate::controls::icon_button;
 use crate::icons::Icon;
 use crate::tokens::{
-    CONTROL, HAIR, HEADING, INSET, LookSet, MICRO, NOTCH, RADIUS_NONE, SMALL, SPACE, TEXT, TIGHT,
-    WEIGHT_SEMIBOLD, banner_wash_gradient, card_fallback_gradient, card_scrim_gradient, ink, kit,
-    kit_hair, kit_scrim, kit_tight, palette, resolve_fill, secondary,
+    CONTROL, HAIR, INSET, LookSet, SMALL, SPACE, TEXT, TIGHT, WEIGHT_SEMIBOLD,
+    card_fallback_gradient, card_scrim_gradient, kit, linear_alpha, palette,
 };
 
 pub use morf_kit::activated;
@@ -27,18 +27,6 @@ impl<T> IntoEl for Response<T> {
     fn into_el(self) -> El {
         self.el
     }
-}
-
-/// One line of the smallest text, in `color`.
-#[must_use]
-pub fn micro(s: impl Into<String>, color: impl Into<Fill>) -> El {
-    caption(s.into()).text_size(MICRO).fill(color).lines(1)
-}
-
-/// The ink of something that lights up: full while `lit`, else the secondary ink.
-#[must_use]
-pub fn lit_ink(lit: bool) -> Fill {
-    if lit { ink() } else { secondary() }
 }
 
 /// Body-sized primary-ink text (`TEXT`, `Tone::Ink`).
@@ -63,26 +51,6 @@ pub fn mono_cap(s: impl Into<String>) -> El {
         .el()
 }
 
-/// Caption-sized secondary/dim tabular monospace readout (`SMALL`, `Face::Mono`, `Tone::Dim`).
-#[must_use]
-pub fn mono_dim(s: impl Into<String>) -> El {
-    label(&kit(), s)
-        .ty(Type::Caption)
-        .face(Face::Mono)
-        .tone(Tone::Dim)
-        .el()
-}
-
-/// Caption-sized warning tabular monospace readout (`SMALL`, `Face::Mono`, `Tone::Warning`).
-#[must_use]
-pub fn mono_warn_cap(s: impl Into<String>) -> El {
-    label(&kit(), s)
-        .ty(Type::Caption)
-        .face(Face::Mono)
-        .tone(Tone::Warning)
-        .el()
-}
-
 /// Caption-sized secondary/dim text (`SMALL`, `Tone::Dim`).
 #[must_use]
 pub fn dim(s: impl Into<String>) -> El {
@@ -93,18 +61,6 @@ pub fn dim(s: impl Into<String>) -> El {
 #[must_use]
 pub fn dim_body(s: impl Into<String>) -> El {
     label(&kit(), s).ty(Type::Label).tone(Tone::Dim).el()
-}
-
-/// Caption-sized warning text (`SMALL`, `Tone::Warning`).
-#[must_use]
-pub fn warn_cap(s: impl Into<String>) -> El {
-    label(&kit(), s).ty(Type::Caption).tone(Tone::Warning).el()
-}
-
-/// Caption-sized accent text (`SMALL`, `Tone::Accent`).
-#[must_use]
-pub fn accent_cap(s: impl Into<String>) -> El {
-    label(&kit(), s).ty(Type::Caption).tone(Tone::Accent).el()
 }
 
 /// Text in an explicit colour (data/status/search-hit ink) via `morf_kit::ink_text`.
@@ -125,23 +81,12 @@ pub fn on_raised(el: El) -> El {
     Skin::control(Emphasis::Tonal).apply(&kit(), el)
 }
 
-/// Flat borderless colour strip/block.
-#[must_use]
-pub fn color_box(w: impl Into<Len>, h: impl Into<Len>, color: Color) -> El {
-    plate(color, []).w(w).h(h)
-}
-
-/// Flat borderless tone strip/block.
-#[must_use]
-pub fn tone_box(w: impl Into<Len>, h: impl Into<Len>, tone: Tone) -> El {
-    plate(kit().tone(tone), []).w(w).h(h)
-}
-
 /// Translucent modal scrim backdrop wrapping `content`.
 #[must_use]
 pub fn scrim_backdrop(content: El) -> El {
+    let g = palette(LookSet::Kontra).ground;
     plate(
-        kit_scrim().tone(Tone::Canvas),
+        g.with_alpha(linear_alpha(g, 0.6)),
         [row![content]
             .center()
             .pad(INSET)
@@ -152,22 +97,28 @@ pub fn scrim_backdrop(content: El) -> El {
     .h(Len::Pct(100.))
 }
 
+fn tokens_hair() -> morf_kit::Tokens {
+    let mut t = kit();
+    t.space = Space::on(HAIR);
+    t
+}
+
 /// Vertical group spaced by `SPACE` (`morf_kit::container::group`).
 #[must_use]
 pub fn vgroup(items: impl IntoIterator<Item = El>) -> El {
     container::group(&kit(), items)
 }
 
-/// Vertical group spaced by `TIGHT`.
+/// Vertical group spaced by `TIGHT` (`morf_kit::container::block_of`).
 #[must_use]
 pub fn vtight(items: impl IntoIterator<Item = El>) -> El {
-    container::group(&kit_tight(), items)
+    container::block_of(&kit(), items).align(Align::Stretch)
 }
 
 /// Vertical group spaced by `HAIR`.
 #[must_use]
 pub fn vhair(items: impl IntoIterator<Item = El>) -> El {
-    container::group(&kit_hair(), items)
+    container::group(&tokens_hair(), items)
 }
 
 /// Non-wrapping horizontal strip spaced by `SPACE`.
@@ -176,34 +127,22 @@ pub fn hstrip(items: impl IntoIterator<Item = El>) -> El {
     container::strip_nowrap(&kit(), items)
 }
 
-/// Non-wrapping horizontal strip spaced by `TIGHT`.
+/// Non-wrapping horizontal strip spaced by `TIGHT` (`morf_kit::container::cells`).
 #[must_use]
 pub fn htight(items: impl IntoIterator<Item = El>) -> El {
-    container::strip_nowrap(&kit_tight(), items)
+    container::cells(&kit(), items).align(Align::Center)
 }
 
 /// Non-wrapping horizontal strip spaced by `HAIR`.
 #[must_use]
 pub fn hhair(items: impl IntoIterator<Item = El>) -> El {
-    container::strip_nowrap(&kit_hair(), items)
-}
-
-/// Wrapping horizontal strip spaced by `TIGHT`.
-#[must_use]
-pub fn htight_wrap(items: impl IntoIterator<Item = El>) -> El {
-    container::strip(&kit_tight(), items)
+    container::strip_nowrap(&tokens_hair(), items)
 }
 
 /// Horizontal hairline separator.
 #[must_use]
 pub fn rule() -> El {
     morf_kit::rule(&kit())
-}
-
-/// Vertical hairline separator.
-#[must_use]
-pub fn vrule() -> El {
-    plate(kit().tone(Tone::Hairline), []).w(HAIR).shrink(0)
 }
 
 /// Small sentence-case section caption label.
@@ -226,41 +165,11 @@ pub fn strip(items: Vec<El>) -> El {
     hstrip(items).pad((SPACE, TIGHT)).shrink(0)
 }
 
-/// Compact tokenised badge / chip (flat, borderless).
-#[must_use]
-pub fn badge(text: impl Into<String>, tone: Fill) -> El {
-    on_raised(
-        row![tinted(text, Type::Caption, resolve_fill(&tone)).lines(1)]
-            .pad((TIGHT, NOTCH))
-            .radius(RADIUS_NONE),
-    )
-    .shrink(0)
-}
-
-/// Empty-state message block.
-#[must_use]
-pub fn empty_state(headline: impl Into<String>, detail: impl Into<String>) -> El {
-    vtight([
-        label(&kit(), headline)
-            .ty(Type::Body)
-            .tone(Tone::Ink)
-            .weight(WEIGHT_SEMIBOLD)
-            .el()
-            .text_size(HEADING),
-        dim(detail),
-    ])
-    .align(Align::Center)
-    .justify(Justify::Center)
-    .pad(INSET)
-    .grow(1.0)
-    .align_self(Align::Stretch)
-}
-
 /// Applies KONTRA's keyboard focus ring using a zero-blur inset spread shadow
 /// so it never overwrites `.stroke()`, shifts layout, or clips inside scroll
 /// viewports and zero-gap sibling rows.
 #[must_use]
-pub fn focus_ring(el: El, visible: bool) -> El {
+pub(crate) fn focus_ring(el: El, visible: bool) -> El {
     if !visible {
         return el;
     }
@@ -277,12 +186,6 @@ pub fn card_fallback(name: &str) -> El {
 #[must_use]
 pub fn card_scrim(foot: f32) -> El {
     block(Len::Fill, Len::Fill).fill_gradient(card_scrim_gradient(foot))
-}
-
-/// Smooth 90° horizontal fade-out wash over a part header's library banner artwork.
-#[must_use]
-pub fn banner_wash() -> El {
-    block(Len::Fill, Len::Fill).fill_gradient(banner_wash_gradient())
 }
 
 /// Modal sheet card with section title, close button, and body.
@@ -304,41 +207,6 @@ pub fn sheet(ui: &mut Ui, id: &str, title_text: &str, content: El) -> Response<b
         changed: dismissed,
         el: card,
     }
-}
-
-/// Line-numbered scrollable script view with inline diagnostics.
-#[must_use]
-pub fn code_view(id: &str, source: &str, diagnostics: &[(u32, String)]) -> El {
-    let pal = palette(LookSet::Kontra);
-    let mut rows = Vec::new();
-    if source.is_empty() {
-        rows.push(dim("No script source loaded for this slot.").pad(SPACE));
-    } else {
-        for (idx, line) in source.lines().enumerate() {
-            let line_no = u32::try_from(idx + 1).unwrap_or(u32::MAX);
-            let diag = diagnostics.iter().find(|(ln, _)| *ln == line_no);
-            let mut cells = vec![
-                mono_dim(format!("{line_no:>4}")).w(TEXT * 3.0).shrink(0),
-                mono_cap(line.to_owned()).lines(1).min_w(0).grow(1.0),
-            ];
-            if let Some((_, msg)) = diag {
-                cells.push(warn_cap(msg.clone()).lines(1).shrink(0));
-            }
-            let r = hstrip(cells).pad((TIGHT, HAIR)).align_self(Align::Stretch);
-            let r = if diag.is_some() {
-                plate(pal.code_error_bg, [r]).align_self(Align::Stretch)
-            } else {
-                r
-            };
-            rows.push(r);
-        }
-    }
-    container::well(&kit(), rows)
-        .align_self(Align::Stretch)
-        .grow(1.0)
-        .min_h(CONTROL * 4.0)
-        .scroll()
-        .id(id)
 }
 
 /// Places `el` at `(x, y)` from its parent stack's top-left corner using
@@ -365,7 +233,7 @@ pub fn a11y_role(name: impl Into<String>, role: &str, value: Option<String>) -> 
     a
 }
 
-/// Pointer position relative to `id`'s top-left corner from the previous frame.
+/// Pointer position relative to `id`'s top-left corner.
 #[must_use]
 pub fn pointer_local(ui: &Ui, id: &str) -> Option<(f32, f32)> {
     let p = ui.local_pos(id)?;
@@ -374,8 +242,7 @@ pub fn pointer_local(ui: &Ui, id: &str) -> Option<(f32, f32)> {
 
 #[cfg(test)]
 mod tests {
-    use super::place_at;
-    use morf::prelude::*;
+    use super::*;
     use morf::raw::Focus as _;
 
     #[test]
@@ -407,10 +274,11 @@ mod tests {
     #[test]
     fn activated_guards_mods_and_focus_ring_preserves_stroke() {
         let mut ui = crate::ui();
+        let hair_color = Fill::from(palette(LookSet::Kontra).hairline);
         let make = || {
             let b = super::focus_ring(
                 block(24.0, 24.0)
-                    .stroke(crate::tokens::hairline(), crate::tokens::HAIR)
+                    .stroke(hair_color.clone(), HAIR)
                     .focusable()
                     .id("btn"),
                 true,

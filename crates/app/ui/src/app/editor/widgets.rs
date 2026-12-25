@@ -4,15 +4,16 @@
 //! `morf-kit-entry`, `morf-kit-mod`, and `morf-kit-overlay` primitives — zero raw
 //! drawing, fills, strokes, gaps, pads, or hardcoded pixel sizes.
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
+use kontra_design::{BoolVal, ScalarVal as EditorVal};
 use kontra_protocol::edit::{EditOp, EditScope, EditorPillar, EditorSelection, EditorSnapshot};
 use morf::geometry::Point;
 use morf::prelude::*;
+use morf_kit::behavior::View as PanView;
 use morf_kit::container::{self, block_of, field_row, strip_nowrap};
-use morf_kit::{Face, ModSpan, Tokens, Tone, Type, Value, dot, label};
+use morf_kit::{Face, ModSpan, Tokens, Tone, Type, dot, label};
 use morf_kit_controls::{ToggleStyle, Variant, button, knob, slider, toggle};
 use morf_kit_curve::{CurveConstraints, CurveModel, CurveState, CurveSurface, Knot, SegmentMode};
 use morf_kit_data::s2_icon_font;
@@ -125,6 +126,8 @@ pub(super) struct WorkbenchUiState {
     pub(super) wave_zero_cross_snap: bool,
     pub(super) wave_loop_mode: usize,
     pub(super) wave_slice_norm: f32,
+    pub(super) wave_view: PanView,
+    pub(super) wave_view_zone: Option<(usize, usize)>,
 
     // FX chain picker & reorder
     pub(super) fx_picker_target: Option<(EditScope, u8)>,
@@ -188,6 +191,8 @@ impl Default for WorkbenchUiState {
             wave_zero_cross_snap: true,
             wave_loop_mode: 1,
             wave_slice_norm: 0.5,
+            wave_view: PanView::default(),
+            wave_view_zone: None,
             fx_picker_target: None,
             fx_picker_open: false,
             fx_reorder_from: None,
@@ -246,193 +251,10 @@ pub(super) fn default_shaper_curve() -> CurveModel {
     )
 }
 
-/// Continuous or stepped `morf_kit::Value` adapter for editor controls.
-pub(super) struct EditorVal {
-    id: Id,
-    name: String,
-    pub(super) value: f64,
-    min: f64,
-    max: f64,
-    default: f64,
-    bipolar: bool,
-    steps: usize,
-    display: String,
-    pub(super) changed: bool,
-}
-
-impl EditorVal {
-    #[must_use]
-    pub(super) fn new(
-        id: impl Into<Id>,
-        name: impl Into<String>,
-        value: f64,
-        min: f64,
-        max: f64,
-        default: f64,
-        display: impl Into<String>,
-    ) -> Self {
-        Self {
-            id: id.into(),
-            name: name.into(),
-            value: value.clamp(min, max),
-            min,
-            max,
-            default: default.clamp(min, max),
-            bipolar: false,
-            steps: 0,
-            display: display.into(),
-            changed: false,
-        }
-    }
-
-    #[must_use]
-    pub(super) const fn bipolar(mut self, bipolar: bool) -> Self {
-        self.bipolar = bipolar;
-        self
-    }
-
-    #[must_use]
-    pub(super) const fn steps(mut self, steps: usize) -> Self {
-        self.steps = steps;
-        self
-    }
-
-    fn to_norm(&self, plain: f64) -> f64 {
-        let span = self.max - self.min;
-        if span.abs() <= f64::EPSILON {
-            0.0
-        } else {
-            ((plain - self.min) / span).clamp(0.0, 1.0)
-        }
-    }
-}
-
-impl Value for EditorVal {
-    fn id(&self) -> String {
-        self.name.clone()
-    }
-
-    fn name(&self) -> String {
-        self.name.clone()
-    }
-
-    fn hit_id(&self) -> Id {
-        self.id
-    }
-
-    fn label(&self) -> Cow<'static, str> {
-        Cow::Owned(self.name.clone())
-    }
-
-    fn norm(&self) -> f64 {
-        self.to_norm(self.value)
-    }
-
-    fn default_norm(&self) -> f64 {
-        self.to_norm(self.default)
-    }
-
-    fn bipolar(&self) -> bool {
-        self.bipolar
-    }
-
-    fn steps(&self) -> usize {
-        self.steps
-    }
-
-    fn text(&self) -> String {
-        self.display.clone()
-    }
-
-    fn parse(&self, text: &str) -> Option<f64> {
-        let cleaned: String = text
-            .chars()
-            .filter(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+'))
-            .collect();
-        let v: f64 = cleaned.parse().ok()?;
-        Some(self.to_norm(v))
-    }
-
-    fn begin(&mut self) {}
-
-    fn set(&mut self, norm: f64) {
-        let clamped = norm.clamp(0.0, 1.0);
-        let next = self.min + clamped * (self.max - self.min);
-        if (next - self.value).abs() > 1e-6 {
-            self.value = next;
-            self.changed = true;
-        }
-    }
-
-    fn end(&mut self) {}
-}
-
-/// Boolean switch `morf_kit::Value` adapter for `morf_kit_controls::toggle`.
-pub(super) struct BoolVal {
-    id: Id,
-    name: String,
-    pub(super) on: bool,
-    pub(super) changed: bool,
-}
-
-impl BoolVal {
-    #[must_use]
-    pub(super) fn new(id: impl Into<Id>, name: impl Into<String>, on: bool) -> Self {
-        Self {
-            id: id.into(),
-            name: name.into(),
-            on,
-            changed: false,
-        }
-    }
-}
-
-impl Value for BoolVal {
-    fn id(&self) -> String {
-        self.name.clone()
-    }
-
-    fn name(&self) -> String {
-        self.name.clone()
-    }
-
-    fn hit_id(&self) -> Id {
-        self.id
-    }
-
-    fn label(&self) -> Cow<'static, str> {
-        Cow::Owned(self.name.clone())
-    }
-
-    fn norm(&self) -> f64 {
-        if self.on { 1.0 } else { 0.0 }
-    }
-
-    fn steps(&self) -> usize {
-        1
-    }
-
-    fn text(&self) -> String {
-        if self.on { "On" } else { "Off" }.to_owned()
-    }
-
-    fn begin(&mut self) {}
-
-    fn set(&mut self, norm: f64) {
-        let next = norm >= 0.5;
-        if next != self.on {
-            self.on = next;
-            self.changed = true;
-        }
-    }
-
-    fn end(&mut self) {}
-}
-
 /// Builds a tokenized MORF 2 rotary knob cell with label, optional modulation ring span,
 /// and mono numeric readout.
 #[must_use]
-pub(super) fn kit_knob(
+fn kit_knob(
     ui: &mut Ui,
     t: &Tokens,
     val: &mut EditorVal,
@@ -462,9 +284,26 @@ pub(super) fn kit_knob(
     .align(Align::Center)
 }
 
+/// Shorthand for `EditorVal::new` + [`kit_knob`], returning `(el, next_value, changed)`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn kit_knob_val(
+    ui: &mut Ui,
+    t: &Tokens,
+    id: impl Into<Id>,
+    title: &str,
+    val: f64,
+    (lo, hi, default): (f64, f64, f64),
+    readout: &str,
+    mod_delta: Option<f32>,
+) -> (El, f64, bool) {
+    let mut v = EditorVal::new(id, title, val, lo, hi, default, readout);
+    let el = kit_knob(ui, t, &mut v, title, readout, mod_delta);
+    (el, v.value, v.changed)
+}
+
 /// Builds a tokenized horizontal slider with label and mono readout.
 #[must_use]
-pub(super) fn kit_slider(
+fn kit_slider(
     ui: &mut Ui,
     t: &Tokens,
     val: &mut EditorVal,
@@ -494,6 +333,22 @@ pub(super) fn kit_slider(
     field_row(t, title, body)
 }
 
+/// Shorthand for `EditorVal::new` + [`kit_slider`], returning `(el, next_value, changed)`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn kit_slider_val(
+    ui: &mut Ui,
+    t: &Tokens,
+    id: impl Into<Id>,
+    title: &str,
+    val: f64,
+    (lo, hi, default, steps): (f64, f64, f64, usize),
+    readout: &str,
+) -> (El, f64, bool) {
+    let mut v = EditorVal::new(id, title, val, lo, hi, default, readout).steps(steps);
+    let el = kit_slider(ui, t, &mut v, title, readout, None);
+    (el, v.value, v.changed)
+}
+
 /// Builds a compact neutral or toned toggle button.
 pub(super) fn kit_toggle(
     ui: &mut Ui,
@@ -512,6 +367,22 @@ pub(super) fn kit_toggle(
     (el, v.changed)
 }
 
+fn kit_btn(
+    ui: &mut Ui,
+    t: &Tokens,
+    id: impl Into<Id>,
+    text: &str,
+    variant: Variant,
+    tone: Tone,
+) -> (El, bool) {
+    let b = button(ui, t, id, text)
+        .label(text)
+        .variant(variant)
+        .tone(tone);
+    let clicked = b.clicked();
+    (b.el(), clicked)
+}
+
 /// Primary accent button (at most one per region).
 pub(super) fn kit_btn_primary(
     ui: &mut Ui,
@@ -519,42 +390,22 @@ pub(super) fn kit_btn_primary(
     id: impl Into<Id>,
     text: &str,
 ) -> (El, bool) {
-    let b = button(ui, t, id, text)
-        .label(text)
-        .variant(Variant::Solid)
-        .tone(Tone::Accent);
-    let clicked = b.clicked();
-    (b.el(), clicked)
+    kit_btn(ui, t, id, text, Variant::Solid, Tone::Accent)
 }
 
 /// Quiet tonal button (secondary action).
 pub(super) fn kit_btn_soft(ui: &mut Ui, t: &Tokens, id: impl Into<Id>, text: &str) -> (El, bool) {
-    let b = button(ui, t, id, text)
-        .label(text)
-        .variant(Variant::Soft)
-        .tone(Tone::Ink);
-    let clicked = b.clicked();
-    (b.el(), clicked)
+    kit_btn(ui, t, id, text, Variant::Soft, Tone::Ink)
 }
 
 /// Subtle ghost button (inline compact action).
 pub(super) fn kit_btn_ghost(ui: &mut Ui, t: &Tokens, id: impl Into<Id>, text: &str) -> (El, bool) {
-    let b = button(ui, t, id, text)
-        .label(text)
-        .variant(Variant::Ghost)
-        .tone(Tone::Ink);
-    let clicked = b.clicked();
-    (b.el(), clicked)
+    kit_btn(ui, t, id, text, Variant::Ghost, Tone::Ink)
 }
 
 /// Destructive tonal button (remove/delete action).
 pub(super) fn kit_btn_danger(ui: &mut Ui, t: &Tokens, id: impl Into<Id>, text: &str) -> (El, bool) {
-    let b = button(ui, t, id, text)
-        .label(text)
-        .variant(Variant::Ghost)
-        .tone(Tone::Danger);
-    let clicked = b.clicked();
-    (b.el(), clicked)
+    kit_btn(ui, t, id, text, Variant::Ghost, Tone::Danger)
 }
 
 /// Shared Volume / Pan / Tune rotary knob triplet with live modulation rings.
@@ -566,50 +417,38 @@ pub(super) fn kit_mix_knobs(
     values: &mut [f64; 3],
     mod_deltas: [Option<f32>; 3],
 ) -> (bool, El) {
-    let vol_text = format!("{:+.1} dB", values[0]);
-    let pan_text = format_pan(values[1]);
-    let tune_text = format!("{:+.1} st", values[2]);
-
-    let mut vol_v = EditorVal::new(
+    let (k_vol, v0, c0) = kit_knob_val(
+        ui,
+        t,
         format!("{prefix}-vol"),
         labels[0],
         values[0],
-        -60.0,
-        12.0,
-        0.0,
-        &vol_text,
+        (-60.0, 12.0, 0.0),
+        &format!("{:+.1} dB", values[0]),
+        mod_deltas[0],
     );
-    let mut pan_v = EditorVal::new(
+    let (k_pan, v1, c1) = kit_knob_val(
+        ui,
+        t,
         format!("{prefix}-pan"),
         labels[1],
         values[1],
-        -1.0,
-        1.0,
-        0.0,
-        &pan_text,
-    )
-    .bipolar(true);
-    let mut tune_v = EditorVal::new(
+        (-1.0, 1.0, 0.0),
+        &format_pan(values[1]),
+        mod_deltas[1],
+    );
+    let (k_tune, v2, c2) = kit_knob_val(
+        ui,
+        t,
         format!("{prefix}-tune"),
         labels[2],
         values[2],
-        -24.0,
-        24.0,
-        0.0,
-        &tune_text,
-    )
-    .bipolar(true);
-
-    let k_vol = kit_knob(ui, t, &mut vol_v, labels[0], &vol_text, mod_deltas[0]);
-    let k_pan = kit_knob(ui, t, &mut pan_v, labels[1], &pan_text, mod_deltas[1]);
-    let k_tune = kit_knob(ui, t, &mut tune_v, labels[2], &tune_text, mod_deltas[2]);
-
-    values[0] = vol_v.value;
-    values[1] = pan_v.value;
-    values[2] = tune_v.value;
-
-    let changed = vol_v.changed || pan_v.changed || tune_v.changed;
-    (changed, container::strip(t, [k_vol, k_pan, k_tune]))
+        (-24.0, 24.0, 0.0),
+        &format!("{:+.1} st", values[2]),
+        mod_deltas[2],
+    );
+    *values = [v0, v1, v2];
+    (c0 || c1 || c2, container::strip(t, [k_vol, k_pan, k_tune]))
 }
 
 /// Derives a pure token-driven `SignalPlotStyle` (zero color literals).
