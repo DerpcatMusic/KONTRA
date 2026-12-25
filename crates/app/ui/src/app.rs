@@ -21,7 +21,10 @@ pub use settings::{Release, changelog, mirror, page};
 pub use sound::{Envelope, Filter, Param, Pass, Sound};
 
 use kontra_design::ui::{self, Plane, PressTone, SwitchKind, TextSize, TextTone};
-use kontra_design::{a11y_button, a11y_role, activated, seam, tally};
+use kontra_design::{
+    Icon, Keys, Response, Tone, a11y_button, a11y_role, activated, dim, edges, glyph, hhair,
+    hstrip, htight, icon_button, mono_cap, note_name, seam, section, tab, tally, toggle_menu,
+};
 use kontra_ui_model::Interface;
 use morf::{col, dsl::*, fits, row, runtime::*, stack};
 
@@ -29,10 +32,6 @@ use morf_kit_overlay::{Edge, MenuItem, MenuPlace, action_menu_at, item, splitter
 use morf_kit_shell::{Shell, ShellModal};
 
 use crate::Pictures;
-use crate::keyboard::{self, Keys, note_name};
-use crate::kit::{
-    self, Icon, Response, Tone, dim, hhair, hstrip, htight, icon_button, mono_cap, section, tab,
-};
 use crate::theme::{CONTROL, HAIR, MARK, SIDEBAR, SMALL, SPACE, TEXT, TIGHT, ink, secondary};
 
 const DESIGN_WIDTH: f64 = 1180.;
@@ -1102,8 +1101,10 @@ pub(super) fn framed_menu(
     if was && !shown {
         *open = None;
     }
-    let el = if shown { ui::framed(t, el) } else { el };
-    Response { changed, el }
+    Response {
+        changed,
+        el: ui::frame_menu(t, el),
+    }
 }
 
 /// Trigger + hoisted popup menu on `Plane::Popup` with 1px frame.
@@ -1118,13 +1119,13 @@ pub(super) fn dropdown_floating(
     selected: Option<usize>,
 ) -> (El, Option<El>, Option<usize>) {
     let hit = activated(ui, id);
-    let is_open = kit::toggle(open, id, hit);
+    let is_open = toggle_menu(open, id, hit);
     let active = is_open || ui.hovered(id);
     let tint = if active { ink() } else { secondary() };
 
     let mut cells = Vec::with_capacity(3);
     if let Some(ic) = leading {
-        cells.push(kit::glyph(ic, TEXT, tint.clone(), false));
+        cells.push(glyph(ic, TEXT, tint.clone(), false));
     }
     if !label_text.is_empty() {
         cells.push(ui::text(
@@ -1138,7 +1139,7 @@ pub(super) fn dropdown_floating(
             },
         ));
     }
-    cells.push(kit::glyph(
+    cells.push(glyph(
         if is_open { Icon::Up } else { Icon::Down },
         SMALL * 0.9,
         tint,
@@ -1266,7 +1267,7 @@ fn pages(ui: &mut Ui, app: &mut App) -> El {
 pub(crate) fn tempo(ui: &mut Ui, app: &mut App, id: &str, out: &mut Vec<Action>) -> El {
     if !app.bpm_editable {
         return htight([
-            kit::glyph(Icon::Clock, TEXT, secondary(), false),
+            glyph(Icon::Clock, TEXT, secondary(), false),
             mono_cap(format!("{:.0} BPM", app.bpm))
                 .lines(1)
                 .reserve("000 BPM")
@@ -1334,7 +1335,7 @@ pub(crate) fn tempo(ui: &mut Ui, app: &mut App, id: &str, out: &mut Vec<Action>)
     }
     response.el = response.el.w(TEXT * 3.5).h(CONTROL * 0.85).shrink(0);
     htight([
-        kit::glyph(Icon::Clock, TEXT, secondary(), false),
+        glyph(Icon::Clock, TEXT, secondary(), false),
         response.el,
         dim("BPM").lines(1).shrink(0),
     ])
@@ -1438,7 +1439,7 @@ fn header(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App, out: &mut Vec<Action
     });
 
     let mut master = app.master;
-    let gain = kit::wedge(
+    let gain = kontra_design::wedge(
         ui,
         "master",
         "Master gain",
@@ -1524,7 +1525,7 @@ fn header(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App, out: &mut Vec<Action
         items.push(warn.el);
     }
     let hit = activated(ui, "app-menu");
-    let open = kit::toggle(&mut app.view.menu, "app-menu", hit);
+    let open = toggle_menu(&mut app.view.menu, "app-menu", hit);
     let more = icon_button(
         ui,
         "app-menu",
@@ -1564,7 +1565,7 @@ fn header(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App, out: &mut Vec<Action
     }
     row(header)
         .align(Align::Center)
-        .pad(kit::edges(0., SPACE, 0., 0.))
+        .pad(edges(0., SPACE, 0., 0.))
         .shrink(0)
 }
 
@@ -1656,7 +1657,7 @@ fn keys(
 
     let height = KEYBED;
     let mut pitch = v.pitch;
-    let bend = kit::slider(
+    let bend = kontra_design::slider(
         ui,
         "pitch",
         "Pitch bend",
@@ -1673,7 +1674,7 @@ fn keys(
         out.push(Action::Pitch(pitch));
     }
     let mut modulation = v.modulation;
-    let wheel = kit::slider(
+    let wheel = kontra_design::slider(
         ui,
         "modulation",
         "Modulation",
@@ -1686,7 +1687,7 @@ fn keys(
         v.modulation = modulation;
         out.push(Action::Modulation(modulation));
     }
-    let bed = keyboard::keyboard(ui, "keybed", &shown, &mut app.view.playing, height);
+    let bed = kontra_design::keyboard(ui, "keybed", &shown, &mut app.view.playing, height);
     out.extend(bed.changed.into_iter().map(|(n, on)| Action::Note(n, on)));
     hhair([bend.el, wheel.el, bed.el, side])
 }

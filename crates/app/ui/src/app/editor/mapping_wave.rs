@@ -17,8 +17,8 @@ use kontra_design::ui::{
     item, menu, num, param, press, region, switch, text,
 };
 use kontra_design::{
-    CONTROL, HAIR, Icon, Keys, SPACE, ScalarVal as EditorVal, TIGHT, ZoneBox, keyboard,
-    mapping_grid_ranged, scrim_backdrop, seam,
+    CONTROL, HAIR, Icon, Keys, SPACE, TIGHT, ZoneBox, keyboard, mapping_grid_ranged, note_name,
+    scrim_backdrop,
 };
 use kontra_protocol::edit::{
     EditOp, EditScope, EditorSelection, EditorSnapshot, EditorZone, LoopMode,
@@ -36,11 +36,11 @@ use morf_kit_overlay::{
 };
 
 use super::super::Action;
+use super::beside_thumb;
 use super::tree::existing_sample_path;
 use super::widgets::{
     WorkbenchUiState, drag_tx_id, emit_edit, format_pan, plot_style, selected_group,
 };
-use crate::keyboard::note_name;
 
 const ENVELOPE_POINTS: usize = 512;
 const MODE_LABELS: [&str; 2] = ["Mapping", "Lanes"];
@@ -197,16 +197,6 @@ fn format_pct(v: f64) -> String {
 
 fn format_vol_short(v: f64) -> String {
     format!("{v:+.1}")
-}
-
-fn frame_overlay_by_id(t: &Tokens, el: &mut El, id: &str) {
-    if el.id.as_ref().is_some_and(|i| i.as_str() == id) {
-        *el = framed(t, std::mem::replace(el, row![]));
-    } else {
-        for child in &mut el.children {
-            frame_overlay_by_id(t, child, id);
-        }
-    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -424,7 +414,7 @@ pub(super) fn view(
         // `Map` and `Cancel` close it: leave this frame's layout without it.
         .filter(|_| state.automap_open);
 
-    let stage_h = stage_height(ui, t, part);
+    let stage_h = stage_height(ui, part);
 
     // --- 3. Stage | Inspector (`Plane::Sidebar`) ---
     let split_body_id = format!("ed-{part}-mw-split-body");
@@ -1699,12 +1689,12 @@ fn build_lane_edit_stage(
         &mut local.piano_playing,
         piano_h,
     );
-    let lanes = beside_thumb(t, down(t, lane_rows))
+    let lanes = beside_thumb(down(t, lane_rows))
         .max_h(lanes_h.max(CONTROL * 6.0))
         .scroll_y()
         .id(format!("ed-{part}-lanes-scroll"));
 
-    let rows = [beside_thumb(t, ruler_row), lanes]
+    let rows = [beside_thumb(ruler_row), lanes]
         .into_iter()
         .chain(slices)
         .chain([piano_el]);
@@ -2753,11 +2743,8 @@ fn build_zone_context_menu(
     };
     let menu_id = format!("ed-{part}-zone-ctx-menu");
     let menu_tokens = menu(t);
-    let (mut el, picked) =
-        context_menu(ui, &menu_tokens, &menu_id, menu_pos, &mut menu_open, items);
-    if menu_open {
-        frame_overlay_by_id(t, &mut el, &menu_id);
-    }
+    let (el, picked) = context_menu(ui, &menu_tokens, &menu_id, menu_pos, &mut menu_open, items);
+    let el = ui::frame_menu(t, el);
     if let Some(act) = picked {
         match act {
             ZoneListCtxAction::RevealSample(path) => out.push(Action::RevealPath(path)),
@@ -2980,155 +2967,13 @@ fn snap_to_zero_crossing(peaks: &[f32], frame: u32, total_frames: u32) -> u32 {
     ((best_idx as f64 / (peaks.len() - 1) as f64) * f64::from(total_frames)).round() as u32
 }
 
-// ---------------------------------------------------------------------------
-// Temporary forwarding shims for unmigrated sibling lanes (fx_chain, profiler,
-// modulation, signal_flow). Backed strictly by `kontra_design::ui::*` so zero
-// legacy surface helpers remain; remove once sibling lanes land.
-// ---------------------------------------------------------------------------
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn compact_drag(
-    ui: &mut Ui,
-    t: &Tokens,
-    id: impl Into<Id>,
-    title: &str,
-    val: f64,
-    (lo, hi, default, steps): (f64, f64, f64, usize),
-    readout: &str,
-) -> (El, f64, bool) {
-    let mut v = EditorVal::new(id, title, val, lo, hi, default, readout).steps(steps);
-    let r = param(ui, t, ParamKind::Bar, &mut v, None);
-    (r.el.flex(1.0), v.value, r.changed)
-}
-
-#[must_use]
-pub(super) fn panes(items: impl IntoIterator<Item = El>) -> El {
-    let mut cells = Vec::new();
-    for el in items {
-        if !cells.is_empty() {
-            cells.push(seam());
-        }
-        cells.push(el);
-    }
-    row(cells).align(Align::Stretch)
-}
-
-#[must_use]
-pub(super) fn stacked(t: &Tokens, items: impl IntoIterator<Item = El>) -> El {
-    down(t, items)
-}
-
-#[must_use]
-pub(super) fn stage_height(ui: &Ui, _t: &Tokens, part: usize) -> f32 {
+/// What the main pane leaves under the toolbar and its seam.
+fn stage_height(ui: &Ui, part: usize) -> f32 {
     ui.rect(format!("ed-{part}-main-scroll"))
         .map_or(CONTROL * 22.0, |r| r.h)
         - CONTROL
         - HAIR
 }
-
-#[must_use]
-pub(super) fn pairs(t: &Tokens, items: impl IntoIterator<Item = El>) -> El {
-    let mut items = items.into_iter();
-    let mut rows = Vec::new();
-    while let Some(a) = items.next() {
-        let pair = [Some(a), items.next()];
-        rows.push(across(
-            t,
-            pair.into_iter().flatten().map(|el| el.flex(1.0).min_w(0)),
-        ));
-    }
-    down(t, rows)
-}
-
-#[must_use]
-pub(super) fn columns(ui: &Ui, t: &Tokens, id: String, min_w: f32, items: Vec<El>) -> El {
-    let n = items.len().max(1) as f32;
-    let room = ui.rect(&id).map_or(0.0, |r| r.w) - (n - 1.0) * HAIR;
-    let w = (room / n).max(min_w);
-    across(
-        t,
-        items.into_iter().map(|el| {
-            row![el.flex(1.0).min_w(0)]
-                .align(Align::Stretch)
-                .w(w)
-                .shrink(0)
-        }),
-    )
-    .min_w(0)
-    .scroll_x()
-    .id(id)
-}
-
-#[must_use]
-pub(super) fn beside_thumb(_t: &Tokens, rows: El) -> El {
-    row![rows.flex(1.0).min_w(0), row![].w(SPACE).shrink(0)].align(Align::Stretch)
-}
-
-#[must_use]
-pub(super) fn head_h(_t: &Tokens) -> f32 {
-    CONTROL
-}
-
-#[must_use]
-pub(super) fn head(
-    t: &Tokens,
-    start: impl IntoIterator<Item = El>,
-    end: impl IntoIterator<Item = El>,
-) -> El {
-    ui::head(
-        t,
-        Plane::Panel,
-        strip_nowrap(t, start).align(Align::Center),
-        strip_nowrap(t, end).align(Align::Center),
-    )
-}
-
-#[must_use]
-pub(super) fn flush_well(t: &Tokens, children: impl IntoIterator<Item = El>) -> El {
-    region(t, Plane::Well, col(children).align(Align::Stretch))
-}
-
-#[must_use]
-pub(super) fn caption(t: &Tokens, s: impl Into<String>, tone: Tone) -> El {
-    let mapped = match tone {
-        Tone::Dim => TextTone::Secondary,
-        Tone::Warning => TextTone::Warning,
-        Tone::Danger => TextTone::Danger,
-        _ => TextTone::Primary,
-    };
-    text(t, s, TextSize::Caption, mapped)
-}
-
-#[must_use]
-pub(super) fn mono(t: &Tokens, s: impl Into<String>, tone: Tone) -> El {
-    label(t, s)
-        .ty(Type::Caption)
-        .face(Face::Mono)
-        .tone(tone)
-        .el()
-        .lines(1)
-}
-
-pub(super) fn icon_btn(
-    ui: &mut Ui,
-    t: &Tokens,
-    id: impl Into<Id>,
-    name: &str,
-    shown: &str,
-) -> (El, bool) {
-    let r = press(ui, t, id, None, shown, PressTone::Quiet);
-    (r.el.tip(name).control(A11y::new(name, "button")), r.changed)
-}
-
-// Keep legacy `widgets::{param_box, kit_btn_primary}` referenced under `-D dead-code`
-// until post-merge cleanup deletes them from `widgets.rs` (disjoint file ownership).
-type LegacyParamBoxFn =
-    fn(&mut Ui, &Tokens, Id, &str, f64, (f64, f64, f64), &str) -> (El, f64, bool);
-type LegacyPrimaryBtnFn = fn(&mut Ui, &Tokens, Id, &str) -> (El, bool);
-const _: () = {
-    let _: LegacyParamBoxFn = super::widgets::param_box;
-    let _: LegacyPrimaryBtnFn = super::widgets::kit_btn_primary;
-};
 
 #[cfg(test)]
 mod tests {
@@ -3296,5 +3141,14 @@ mod tests {
         let snapped = snap_to_zero_crossing(&peaks, 100, 600);
         // Index 3 is the sign flip (0.2 -> -0.05), at frame 300.
         assert_eq!(snapped, 300);
+    }
+
+    #[test]
+    fn a_note_reads_back_from_its_name_or_number() {
+        for n in 0..=127u8 {
+            assert_eq!(parse_typed_note(&note_name(n)), Some(f64::from(n)));
+            assert_eq!(parse_typed_note(&n.to_string()), Some(f64::from(n)));
+        }
+        assert_eq!(parse_typed_note("H9"), None);
     }
 }

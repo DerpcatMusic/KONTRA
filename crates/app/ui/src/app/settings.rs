@@ -3,7 +3,10 @@
 use std::borrow::Cow;
 
 use kontra_design::ui::{self, Plane, PressTone, SwitchKind, TextSize, TextTone};
-use kontra_design::{a11y_role, activated};
+use kontra_design::{
+    Icon, Response, a11y_role, activated, color_picker_popup, color_swatch, hstrip, htight,
+    scrim_backdrop, vhair,
+};
 use morf::prelude::*;
 use morf_kit_overlay::{FilePathAction, FilePathMenuActions, file_path_menu};
 use morf_kit_shell::{
@@ -12,7 +15,6 @@ use morf_kit_shell::{
 };
 
 use super::{Action, App, Presentation, SCALES, Sheet};
-use crate::kit::{self, Icon, color_picker_popup, color_swatch, hstrip, htight, scrim_backdrop};
 use crate::theme::{CONTROL, INSET, Look, SPACE, TEXT, TOKENS};
 
 #[cfg(any(feature = "matari", not(feature = "compat")))]
@@ -36,8 +38,8 @@ fn line(t: &morf_kit::Tokens, label_text: &str, control: El) -> El {
 }
 
 fn group(t: &morf_kit::Tokens, title: &str, rows: Vec<El>) -> El {
-    let heading = kit::container::item_heading(t, title, "");
-    kit::container::group(t, std::iter::once(heading).chain(rows))
+    let heading = kontra_design::container::item_heading(t, title, "");
+    kontra_design::container::group(t, std::iter::once(heading).chain(rows))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -120,7 +122,7 @@ fn library(
         }
         if open {
             app.view.menu = Some(menu_id);
-            *floating = Some(ui::framed(t, pop));
+            *floating = Some(ui::frame_menu(t, pop));
         } else if app.view.menu.as_deref() == Some(menu_id.as_str()) {
             app.view.menu = None;
         }
@@ -151,9 +153,7 @@ fn library(
     let folder_list = ui::region(
         t,
         Plane::Well,
-        kit::vhair(folder_rows)
-            .align(Align::Stretch)
-            .pad(SPACE * 0.5),
+        vhair(folder_rows).align(Align::Stretch).pad(SPACE * 0.5),
     )
     .max_h(CONTROL * 9.0)
     .scroll_y()
@@ -292,7 +292,7 @@ fn appearance(
     }
     let mut tint = f64::from(look.tint());
     let tint_pct = format!("{:.0}%", (tint * 100.0).round());
-    let slider_ctrl = kit::slider(
+    let slider_ctrl = kontra_design::slider(
         ui,
         "theme-tint",
         "How far the greys lean toward the accent",
@@ -564,7 +564,7 @@ pub(super) fn modal_sheet(
     id: &str,
     title_text: &str,
     content: El,
-) -> kit::Response<bool> {
+) -> Response<bool> {
     let close_btn = ui::press(
         ui,
         t,
@@ -588,7 +588,7 @@ pub(super) fn modal_sheet(
         .clip()
         .a11y(a11y_role(title_text, "dialog", None))
         .id(id);
-    kit::Response {
+    Response {
         changed: dismissed,
         el: card,
     }

@@ -1118,7 +1118,7 @@ fn the_classic_controls_are_back_and_drive_their_params() {
     // The far end (just inside it: the edge itself is outside the frame).
     sweep(&mut ui, &mut app, "master", (0.9, 0.5), (0.999, 0.5));
     assert!(
-        (app.master - kontra_ui::kit::WEDGE_TOP_DB).abs() < 0.05,
+        (app.master - kontra_design::WEDGE_TOP_DB).abs() < 0.05,
         "{}",
         app.master
     );
@@ -1196,7 +1196,7 @@ fn an_arrow_raises_the_master_from_silence() {
         "{out:?}"
     );
     // Just under a grid point, Left still lowers it.
-    app.master = kontra_ui::kit::wedge_db(0.524);
+    app.master = kontra_design::wedge_db(0.524);
     settle(&mut ui, &mut app);
     let before = app.master;
     key(&mut ui, &mut app, Key::Left);
@@ -1233,7 +1233,7 @@ fn a_double_click_resets_the_master_and_a_still_hold_keeps_it() {
 
 #[test]
 fn the_wedge_reads_by_amplitude_like_vlc() {
-    use kontra_ui::kit::{wedge_at, wedge_db, wedge_text};
+    use kontra_design::{wedge_at, wedge_db, wedge_text};
     assert_eq!(wedge_at(-60.), 0.);
     assert!((wedge_at(0.) - 0.5).abs() < 0.002);
     assert_eq!(wedge_at(6.), 1.);

@@ -1,7 +1,8 @@
 use super::super::*;
 use super::*;
-
-use crate::kit::{Type, dim, hstrip, htight, tinted, txt, vgroup, vhair, vtight};
+use kontra_design::{
+    Type, dim, edges, hstrip, htight, mono_cap, tinted, txt, vgroup, vhair, vtight,
+};
 
 fn amber() -> Color {
     palette(LookSet::Kontra).star
@@ -70,7 +71,7 @@ pub(super) fn searchable_row(
         .grow(1)
         .min_w(0);
     let end = marked(detail, query, f64::from(SMALL), secondary())
-        .pad(kit::edges(0., TIGHT, 0., 0.))
+        .pad(edges(0., TIGHT, 0., 0.))
         .shrink(0);
     ui::item(t, id, selected, mark, lead, end)
         .w(Len::Pct(100.))
@@ -224,7 +225,7 @@ pub(super) fn compact_library_row(
         chosen,
         mark,
         lead,
-        htight(end_parts).pad(kit::edges(0., TIGHT, 0., 0.)),
+        htight(end_parts).pad(edges(0., TIGHT, 0., 0.)),
     )
     .h(LIBRARY_ROW)
     .w(Len::Pct(100.))
@@ -263,7 +264,7 @@ pub(super) fn card(
 
     let mut top_badges = Vec::new();
     if let Some(tag) = format_badge {
-        top_badges.push(card_pill(t, kit::mono_cap(tag).text_size(MICRO).lines(1)));
+        top_badges.push(card_pill(t, mono_cap(tag).text_size(MICRO).lines(1)));
     }
     if protection.is_protected() {
         let icon_size = if small { SMALL * 0.95 } else { TEXT * 0.95 };
@@ -287,7 +288,7 @@ pub(super) fn card(
     let label = row![
         selection_mark(t, MARK, chosen),
         col(inner)
-            .pad(kit::edges(top_pad, pad, pad, pad))
+            .pad(edges(top_pad, pad, pad, pad))
             .grow(1)
             .min_w(0)
             .h(Len::Pct(100.)),
@@ -446,7 +447,7 @@ pub(super) fn presets(
         &mut v.preset_search,
     );
     let search_el = row![search.el.grow(1.0).min_w(0)]
-        .pad(kit::edges(TIGHT, SPACE, TIGHT, SPACE))
+        .pad(edges(TIGHT, SPACE, TIGHT, SPACE))
         .w(Len::Pct(100.))
         .shrink(0);
 
@@ -837,7 +838,7 @@ pub(super) fn presets(
     head_items.push(star.el);
 
     let header = htight(head_items)
-        .pad(kit::edges(0., SPACE, 0., SPACE))
+        .pad(edges(0., SPACE, 0., SPACE))
         .h(CONTROL)
         .w(Len::Pct(100.))
         .shrink(0)
@@ -908,7 +909,7 @@ fn folder_row(id: &str, name: &str, path: &[String], count: usize) -> El {
     ])
     .h(FOLDER)
     .w(Len::Pct(100.))
-    .pad(kit::edges(0., GUTTER, 0., SPACE))
+    .pad(edges(0., GUTTER, 0., SPACE))
     .control(a11y_button(name.to_owned()))
     .tip(path.join(" \u{203a} "))
     .id(id.to_owned())
@@ -957,7 +958,7 @@ fn preset_row(
     let mark = on.then(|| t.tone(Tone::Accent));
     let lead = marked(name, query, f64::from(TEXT), ink()).grow(1).min_w(0);
     let end = ui::text(t, detail, TextSize::Caption, TextTone::Secondary)
-        .pad(kit::edges(0., TIGHT, 0., 0.))
+        .pad(edges(0., TIGHT, 0., 0.))
         .shrink(2);
     ui::item(t, id, on, mark, lead, end)
         .w(Len::Pct(100.))

@@ -3,16 +3,12 @@
 
 use morf::prelude::*;
 use morf_kit::{
-    Emphasis, Face, Ring, Role, Skin, Space, Tone, Type, apply_ring, container, ink_text, label,
-    plate,
+    Face, Ring, Role, Skin, Space, Tone, Type, apply_ring, container, ink_text, label, plate,
 };
 
 use crate::controls::icon_button;
 use crate::icons::Icon;
-use crate::tokens::{
-    CONTROL, HAIR, INSET, SMALL, SPACE, TEXT, TIGHT, WEIGHT_SEMIBOLD, card_fallback_gradient,
-    card_scrim_gradient, kit,
-};
+use crate::tokens::{CONTROL, HAIR, INSET, SMALL, TEXT, WEIGHT_SEMIBOLD, card_scrim_gradient, kit};
 
 pub use morf_kit::activated;
 
@@ -71,25 +67,8 @@ pub fn tinted(s: impl Into<String>, ty: Type, color: Color) -> El {
 
 /// Applies KONTRA's emit-time tonal plane (`Role::Canvas` / `Group` / `Inset` / `Control`).
 #[must_use]
-pub fn on_plane(role: Role, el: El) -> El {
+pub(crate) fn on_plane(role: Role, el: El) -> El {
     Skin::new(role).apply(&kit(), el)
-}
-
-/// Applies the raised tonal surface (`Emphasis::Tonal`).
-#[must_use]
-pub fn on_raised(el: El) -> El {
-    Skin::control(Emphasis::Tonal).apply(&kit(), el)
-}
-
-/// `el` framed by one quiet line inside its edge: a picked slot or strip, or a box under the pointer.
-/// Never around a whole region; its plane already sets that apart.
-#[must_use]
-pub fn framed(el: El) -> El {
-    morf_kit::rim(
-        el,
-        HAIR,
-        crate::tokens::fade(morf::prelude::Role::Ink, 0.18),
-    )
 }
 
 /// Translucent modal scrim backdrop wrapping `content`.
@@ -150,8 +129,7 @@ pub fn hhair(items: impl IntoIterator<Item = El>) -> El {
 }
 
 /// Horizontal hairline separator.
-#[must_use]
-pub fn rule() -> El {
+fn rule() -> El {
     morf_kit::rule(&kit())
 }
 
@@ -193,12 +171,6 @@ pub fn section(label_text: impl Into<String>) -> El {
         .shrink(0)
 }
 
-/// A horizontal control strip (used in headers, toolbars, and rack rows).
-#[must_use]
-pub fn strip(items: Vec<El>) -> El {
-    hstrip(items).pad((SPACE, TIGHT)).shrink(0)
-}
-
 /// Applies KONTRA's keyboard focus ring using a zero-blur inset spread shadow
 /// so it never overwrites `.stroke()`, shifts layout, or clips inside scroll
 /// viewports and zero-gap sibling rows.
@@ -208,12 +180,6 @@ pub(crate) fn focus_ring(el: El, visible: bool) -> El {
         return el;
     }
     apply_ring(el, &kit(), Ring::Inset)
-}
-
-/// Smooth 135° dark moody fallback gradient for a library card without artwork.
-#[must_use]
-pub fn card_fallback(name: &str) -> El {
-    block(Len::Fill, Len::Fill).fill_gradient(card_fallback_gradient(name))
 }
 
 /// Smooth 180° vertical dark scrim gradient rising from a library card's foot.

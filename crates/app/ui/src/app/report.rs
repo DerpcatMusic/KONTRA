@@ -2,12 +2,14 @@
 //! or play as the source meant.
 
 use kontra_design::ui::{self, Plane, PressTone, SwitchKind, TextSize, TextTone};
-use kontra_design::{LookSet, a11y_button, activated, palette};
+use kontra_design::{
+    Icon, LookSet, Tone, Type, a11y_button, activated, edges, glyph, hhair, hstrip, htight,
+    palette, section, vhair, vtight,
+};
 use kontra_protocol::{PERF_HISTORY_LEN, PerfSnapshot, PerfStage};
 use morf::prelude::*;
 
 use super::{Action, App};
-use crate::kit::{self, Icon, Tone, Type, glyph, hhair, hstrip, htight, section, vhair, vtight};
 use crate::theme::{CONTROL, HAIR, INSET, MARK, SPACE, TEXT, TIGHT, accent, secondary, warning};
 use morf_kit::{Face, label};
 
@@ -329,7 +331,7 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
                         .min_w(0)
                 ]
                 .w(Len::Pct(100.))
-                .pad(kit::edges(0., SPACE, SPACE, 0.)),
+                .pad(edges(0., SPACE, SPACE, 0.)),
             );
         }
         rows.push(

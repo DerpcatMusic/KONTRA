@@ -8,13 +8,14 @@ mod fx_bay;
 mod strip;
 
 use kontra_design::ui::{self, Plane, PressTone, STRIP_CHROME, TextSize, TextTone};
-use kontra_design::{WEIGHT_SEMIBOLD, place_at};
+use kontra_design::{
+    Icon, WEIGHT_SEMIBOLD, hhair, htight, icon_button, place_at, section, toggle_menu,
+};
 use morf::prelude::*;
 use morf_kit::{Face, Tokens, Tone, Type, label};
 use morf_kit_overlay::{Edge, MenuItem, MenuPlace, action_menu_at, splitter};
 
 use super::{Action, App};
-use crate::kit::{self, Icon, htight, icon_button, section};
 use crate::meter;
 use crate::theme::{CONTROL, HAIR, MARK, MICRO, NOTCH, SPACE, TEXT, TIGHT};
 
@@ -67,7 +68,7 @@ pub(super) fn run_action_menu<M>(
     trigger: bool,
     items: impl FnOnce() -> Vec<MenuItem<M>>,
 ) -> (Option<El>, Option<M>) {
-    let mut open = kit::toggle(menu, anchor_id, trigger);
+    let mut open = toggle_menu(menu, anchor_id, trigger);
     if !open {
         return (None, None);
     }
@@ -83,7 +84,7 @@ pub(super) fn run_action_menu<M>(
         *menu = None;
         return (None, picked);
     }
-    (Some(ui::framed(t, el)), picked)
+    (Some(ui::frame_menu(t, el)), picked)
 }
 
 #[derive(Clone, Copy)]
@@ -430,11 +431,7 @@ pub(super) fn db_scale_rail(t: &Tokens, fader_h: f32) -> El {
 pub(super) fn mode_dots(t: &Tokens, mono: bool, lit: bool) -> El {
     let tone = if lit { Tone::Ink } else { Tone::Dim };
     let dot = || morf_kit::dot(t, tone).size(MARK, MARK).shrink(0);
-    if mono {
-        dot()
-    } else {
-        kit::hhair([dot(), dot()])
-    }
+    if mono { dot() } else { hhair([dot(), dot()]) }
 }
 
 pub(super) fn live_db_badge(t: &Tokens, anchor_id: &str, text_str: &str) -> El {

@@ -5,16 +5,16 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use kontra_design::ui::{self, Plane, PressTone, SwitchKind, TextSize, TextTone};
-use kontra_design::{a11y_button, a11y_role, activated, seam, tally};
+use kontra_design::{
+    Icon, Response, Tone, a11y_button, a11y_role, activated, dim, edges, glyph, hhair, hstrip,
+    htight, icon_button, ink_cap, knob, nudge, seam, tab, tally, toggle_menu, toggle_popup, txt,
+    vgroup, vtight,
+};
 use morf::prelude::*;
 
 use super::browser::Carried;
 use super::part::Stage;
 use super::{Action, App, Part, Presentation, db, part};
-use crate::kit::{
-    self, Icon, Response, Tone, dim, hhair, hstrip, htight, icon_button, ink_cap, knob, nudge, tab,
-    txt, vgroup, vtight,
-};
 use crate::theme::{CONTROL, HAIR, MARK, SMALL, SPACE, TEXT, TIGHT, ink, part_color};
 
 const ROW: f32 = CONTROL + 2. * TIGHT;
@@ -220,7 +220,7 @@ fn band(
 
 /// A part's pan: classic two-triangle panner (value shown once in its tooltip).
 pub(super) fn pan(ui: &mut Ui, id: String, value: &mut f64) -> Response {
-    kit::pan_wedges(ui, id, value)
+    kontra_design::pan_wedges(ui, id, value)
 }
 
 /// Solo and mute side by side (`ui::switch` — amber Solo left, crimson Mute right).
@@ -635,7 +635,7 @@ fn header(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App, n: usize, out: &mut 
         .min_w(0);
         items.extend([secondary, vol_pair, solo_mute, dot, more.el, close.el]);
     }
-    if !app.single && kit::toggle(menu, &id("more"), more.changed) {
+    if !app.single && toggle_menu(menu, &id("more"), more.changed) {
         let mut more_items: Vec<&str> = edits.to_vec();
         if !p.cc_bindings.is_empty() {
             more_items.push("Clear MIDI CCs");
@@ -659,7 +659,7 @@ fn header(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App, n: usize, out: &mut 
         ui.focus("preset-name");
         app.view.select_name = true;
     }
-    htight(items).pad(kit::edges(0., SPACE, 0., 0.)).shrink(0)
+    htight(items).pad(edges(0., SPACE, 0., 0.)).shrink(0)
 }
 
 /// The one row under a part's header: its stages, then the open stage's own controls.
@@ -733,7 +733,7 @@ fn tabs(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App, n: usize, out: &mut Ve
             false,
         );
         items.push(r.el);
-        if kit::toggle_popup(ui, menu, &id, r.changed) {
+        if toggle_popup(ui, menu, &id, r.changed) {
             let lines: Vec<El> = p
                 .needs
                 .iter()
@@ -757,7 +757,7 @@ fn tabs(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App, n: usize, out: &mut Ve
     }
     if let Some(edits) = edits {
         items.push(edits);
-        return htight(items).pad(kit::edges(0., SPACE, 0., 0.)).shrink(0);
+        return htight(items).pad(edges(0., SPACE, 0., 0.)).shrink(0);
     }
     let nl = ui::switch(
         ui,
@@ -793,7 +793,7 @@ fn tabs(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App, n: usize, out: &mut Ve
         out.push(Action::Velocity(n, vel));
     }
     items.push(v.el);
-    htight(items).pad(kit::edges(0., SPACE, 0., 0.)).shrink(0)
+    htight(items).pad(edges(0., SPACE, 0., 0.)).shrink(0)
 }
 
 fn foot(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App) -> El {
@@ -820,7 +820,7 @@ fn foot(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App) -> El {
         },
     );
     let body = htight([
-        kit::glyph(
+        glyph(
             Icon::Plus,
             SMALL,
             if dragging {

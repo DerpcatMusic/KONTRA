@@ -116,6 +116,26 @@ pub fn framed(t: &Tokens, el: El) -> El {
     rim(el, HAIR, frame(t))
 }
 
+/// `el` with the frame of an open menu on each kit list in it. A kit menu comes inside a scrim as
+/// large as the window, so [`framed`] on the whole of it would frame the window.
+#[must_use]
+pub fn frame_menu(t: &Tokens, mut el: El) -> El {
+    fn walk(t: &Tokens, el: &mut El) {
+        if el
+            .id
+            .as_ref()
+            .is_some_and(|i| i.as_str().ends_with(":menu"))
+        {
+            *el = framed(t, std::mem::replace(el, row([])));
+        }
+        for child in &mut el.children {
+            walk(t, child);
+        }
+    }
+    walk(t, &mut el);
+    el
+}
+
 /// `t` whose overlay has the lightness `l`. The kit has no overlay token: it steps from the surface
 /// over the raised plane, and by no less than `STEP`.
 fn with_overlay(t: &Tokens, l: f32) -> Tokens {
@@ -170,7 +190,12 @@ pub fn head(t: &Tokens, plane: Plane, start: El, end: El) -> El {
 }
 
 fn line(t: &Tokens, start: El, end: El) -> El {
-    container::strip_nowrap(t, [start.min_w(0), spacer(), end.shrink(0)])
+    // The start has all the room the end leaves; a spacer beside it would take half of that.
+    let start = row([start.min_w(0)])
+        .align(Align::Center)
+        .flex(1.0)
+        .min_w(0);
+    container::strip_nowrap(t, [start, end.shrink(0)])
         .pad((SPACE, 0.0))
         .h(CONTROL)
 }
@@ -426,9 +451,21 @@ fn cell(
 
 /// `face` centred on a square one control high, wider when it needs to be.
 fn square(fill: Color, face: El) -> El {
-    plate(fill, [row([face]).center().pad((TIGHT, 0.0)).grow(1.0)])
+    plate(fill, [row([face]).center().grow(1.0)])
         .h(CONTROL)
         .min_w(CONTROL)
+        .shrink(0)
+}
+
+/// The width of a cell in [`tight`]: a letter or an icon, and no more.
+const SLIM: f32 = TEXT * 1.5;
+
+/// One-letter and icon cells at the end of a row, side by side without seams and narrower than high,
+/// so the row's name keeps the room.
+#[must_use]
+pub fn tight(cells: impl IntoIterator<Item = El>) -> El {
+    row(cells.into_iter().map(|el| el.min_w(0).w(SLIM)))
+        .align(Align::Center)
         .shrink(0)
 }
 
@@ -439,7 +476,8 @@ pub enum PressTone {
     Quiet,
     /// The one main action of a region: raised.
     Primary,
-    /// It destroys something.
+    /// It destroys something. A word is red at rest; an icon, which stands in every row of a list,
+    /// is dim until the pointer is on it.
     Danger,
 }
 
@@ -460,9 +498,14 @@ pub fn press(
         PressTone::Primary => (Some(Plane::Control), Tone::Ink),
         PressTone::Danger => (None, Tone::Danger),
     };
-    let ink = t.tone(ink);
+    let mut ink = t.tone(ink);
     let face = match icon {
-        Some(icon) => glyph_in(t, icon, TEXT + TIGHT, ink, false),
+        Some(icon) => {
+            if tone == PressTone::Danger {
+                ink = t.tone(Tone::Dim).mix(ink, morf_kit::hover(ui, t, id));
+            }
+            glyph_in(t, icon, TEXT + TIGHT, ink, false)
+        }
         None => word(t, name, ink),
     };
     let said = A11y::new(name, "button");
@@ -474,9 +517,13 @@ pub fn press(
 }
 
 fn word(t: &Tokens, s: &str, ink: Color) -> El {
-    morf_kit::ink_text(t, s, Type::Label, Face::Body, ink)
+    let word = morf_kit::ink_text(t, s, Type::Label, Face::Body, ink)
         .lines(1)
-        .min_w(0)
+        .min_w(0);
+    if s.chars().nth(1).is_none() {
+        return word;
+    }
+    row([word]).pad((TIGHT, 0.0)).min_w(0)
 }
 
 /// What a [`switch`] switches, which fixes its letter and its colour.
@@ -546,26 +593,13 @@ pub fn pick(
     selected: &mut usize,
     options: &[&str],
 ) -> Response<bool> {
-    let mut r = morf_kit_overlay::select(ui, &menu(t), id, selected, options);
-    frame_list(t, &mut r.el, &format!("{id}:menu"));
+    let r = morf_kit_overlay::select(ui, &menu(t), id, selected, options);
     let shown = options.get(*selected).copied().unwrap_or_default();
     Response {
         changed: r.changed,
-        el: r
-            .el
+        el: frame_menu(t, r.el)
             .radius(0)
             .control(A11y::new(name, "combobox").value(shown)),
-    }
-}
-
-/// Frames the open list `id` somewhere under `el`.
-fn frame_list(t: &Tokens, el: &mut El, id: &str) {
-    if el.id.as_ref().is_some_and(|i| i.as_str() == id) {
-        *el = framed(t, std::mem::replace(el, row([])));
-    } else {
-        for child in &mut el.children {
-            frame_list(t, child, id);
-        }
     }
 }
 
@@ -828,6 +862,74 @@ mod tests {
             bench.click(centre(r), &mut build);
             assert_eq!(on, enabled);
         }
+    }
+
+    #[test]
+    fn a_remove_icon_is_dim_until_the_pointer_is_on_it_and_a_word_is_not() {
+        let t = Look::GRAPHITE.kit();
+        let mut bench = bench((120.0, 40.0), Look::GRAPHITE);
+        let mut build = |ui: &mut Ui| {
+            let icon = press(ui, &t, "x", Some(Icon::Close), "Remove", PressTone::Danger).el;
+            let word = press(ui, &t, "word", None, "Remove", PressTone::Danger).el;
+            region(&t, Plane::Sidebar, row([icon, word]))
+        };
+        show(&mut bench, &mut build);
+        let (icon, word) = (bench.rect("x"), bench.rect("word"));
+        // How much more red than green there is anywhere in `r`.
+        let red = |bench: &mut Bench, r: Rect| {
+            let px = bench.render(2.0);
+            let steps = |len: f32| (0..(len * 2.0) as usize).map(|i| i as f32 + 0.5);
+            steps(r.h)
+                .flat_map(|y| steps(r.w).map(move |x| (r.x * 2.0 + x, r.y * 2.0 + y)))
+                .map(|(x, y)| pixel(&px, x, y))
+                .map(|[r, g, ..]| r.saturating_sub(g))
+                .max()
+        };
+        assert!(red(&mut bench, icon) <= Some(1), "an icon at rest is grey");
+        assert!(red(&mut bench, word) > Some(60), "a word is red at rest");
+        for _ in 0..30 {
+            bench.hover(centre(icon), &mut build);
+        }
+        assert!(
+            red(&mut bench, icon) > Some(60),
+            "and red under the pointer"
+        );
+    }
+
+    #[test]
+    fn the_frame_stands_out_from_every_region_it_can_lie_on() {
+        let t = Look::GRAPHITE.kit();
+        let ink = frame(&t);
+        assert!(ink.0.c < 0.01, "a neutral grey");
+        for plane in [Plane::Stage, Plane::Well, Plane::Sidebar, Plane::Panel] {
+            let ratio = morf_kit::contrast_ratio(ink, plane.color(&t));
+            assert!(ratio >= 3.0, "{plane:?}: {ratio}");
+        }
+    }
+
+    #[test]
+    fn a_menu_is_framed_and_the_window_under_its_scrim_is_not() {
+        use morf_kit_overlay::{MenuPlace, action_menu_at, item};
+        let t = Look::GRAPHITE.kit();
+        let mut bench = bench((160.0, 200.0), Look::GRAPHITE);
+        let mut build = |ui: &mut Ui| {
+            let mut open = true;
+            let rows = ["One", "Two"].map(|name| item(name, ()));
+            let (el, _) = action_menu_at(ui, &menu(&t), "m", MenuPlace::default(), &mut open, rows);
+            let anchor = row([]).w(CONTROL).h(CONTROL).id("m");
+            let page = region(&t, Plane::Stage, anchor).full();
+            stack([page, frame_menu(&t, el)]).w(160.0).h(200.0)
+        };
+        show(&mut bench, &mut build);
+        let list = bench.rect("m:menu");
+        let px = bench.render(1.0);
+        // The list may start between two pixels, which softens its frame a little.
+        let edge = pixel(&px, list.x + list.w - 0.5, list.y + list.h * 0.5);
+        let popup = Plane::Popup.color(&t).to_srgb_rgba8();
+        let halfway = frame(&t).to_srgb_rgba8()[0].midpoint(popup[0]);
+        assert!(edge[0] > halfway, "{edge:?} in {list:?}");
+        let corner = pixel(&px, 159.5, 199.5);
+        assert!(close(corner, Plane::Stage.color(&t).to_srgb_rgba8()));
     }
 
     #[test]

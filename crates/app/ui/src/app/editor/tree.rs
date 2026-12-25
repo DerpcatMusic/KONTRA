@@ -17,7 +17,6 @@ use morf_kit::{Tokens, Tone, dot};
 use morf_kit_overlay::{MenuItem, context_menu, heading, item, separator, submenu};
 
 use super::super::{Action, Part};
-use super::frame_menu;
 use super::widgets::{
     TreeContextTarget, WorkbenchTab, WorkbenchUiState, bus_color, emit_edit, selected_group,
 };
@@ -415,7 +414,7 @@ pub(super) fn view(
                 TextTone::Primary
             },
         );
-        let controls = ui::across(t, [out_r.el, solo_r.el, mute_r.el, del_r.el]);
+        let controls = row([out_r.el, ui::tight([solo_r.el, mute_r.el, del_r.el])]);
         bus_rows.push(
             ui::item(t, &row_id, is_sel, Some(mark), name_el, controls)
                 .control(A11y::new(format!("Select bus {}", b.name), "button")),
@@ -628,15 +627,12 @@ pub(super) fn view(
         } else {
             bus_color(g.bus)
         };
-        let end = ui::across(
-            t,
-            [
-                solo_r.el,
-                mute_r.el,
-                purge_r.el.tip("Purge group samples"),
-                del_r.el,
-            ],
-        );
+        let end = ui::tight([
+            solo_r.el,
+            mute_r.el,
+            purge_r.el.tip("Purge group samples"),
+            del_r.el,
+        ]);
 
         let grp_row = if state.renaming_group == Some(g.index) {
             let rename_id = format!("ed-{part}-tree-grp-{}-rename", g.index);
@@ -688,26 +684,20 @@ pub(super) fn view(
                 end,
             )
         } else {
-            let lead = strip_nowrap(
-                t,
-                [
-                    exp_r.el,
-                    ui::text(
-                        t,
-                        &g.name,
-                        TextSize::Body,
-                        if g.muted || g.purged {
-                            TextTone::Secondary
-                        } else {
-                            TextTone::Primary
-                        },
-                    ),
-                    spacer(),
-                    ui::num(t, g.zone_count.to_string(), "00"),
-                ],
-            )
-            .flex(1.0)
-            .min_w(0);
+            let tone = if g.muted || g.purged {
+                TextTone::Secondary
+            } else {
+                TextTone::Primary
+            };
+            let name = ui::text(t, &g.name, TextSize::Body, tone).id(format!("{row_id}-name"));
+            let zones = ui::num(t, g.zone_count.to_string(), "00");
+            // The count leaves before the name gives up a letter.
+            let both = strip_nowrap(t, [name.clone(), spacer(), zones]).w(Len::Pct(100.0));
+            let label = fits![both, name].flex(1.0).min_w(0);
+            let lead = row([ui::tight([exp_r.el]), label])
+                .align(Align::Center)
+                .flex(1.0)
+                .min_w(0);
             ui::item(
                 t,
                 &row_id,
@@ -908,7 +898,7 @@ pub(super) fn view(
         &mut state.tree_menu_open,
         menu_items,
     );
-    let menu_el = frame_menu(t, menu_el);
+    let menu_el = ui::frame_menu(t, menu_el);
     if let Some(action) = picked_action {
         apply_context_action(action, part, part_u8, selection, state, out);
     }

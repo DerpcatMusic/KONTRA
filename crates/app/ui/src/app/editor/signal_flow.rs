@@ -30,11 +30,11 @@ use super::super::Action;
 use super::fx_chain;
 use super::modulation::{LFO_SHAPES, is_shapeless, lfo_curve_value, lfo_value, random_sample};
 use super::widgets::{
-    WorkbenchTab, WorkbenchUiState, drag_tx_id, emit_edit, format_pan, hash_val, is_q,
-    mod_ring_for_target, selected_group, source_color, source_slot, strongest_mod_route,
-    target_groups,
+    WorkbenchTab, WorkbenchUiState, drag_tx_id, emit_edit, format_pan, hash_val, is_spoken,
+    leading_number, mod_ring_for_target, selected_group, shown_scale, source_color, source_slot,
+    strongest_mod_route, target_groups,
 };
-use super::{columns, frame_menu, grid, mod_reach};
+use super::{columns, grid, mod_reach};
 
 const QUICK_EFFECTS: [&str; 12] = [
     "LP Filter",
@@ -66,44 +66,6 @@ fn mono(t: &Tokens, s: &str) -> El {
         .el()
         .lines(1)
         .shrink(0)
-}
-
-/// Parses a number with optional unit scaling (`s` / `k` / `kHz` => ×1000).
-fn leading_number(text: &str) -> Option<f64> {
-    let text = text.trim();
-    let end = text
-        .find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+')))
-        .unwrap_or(text.len());
-    let (number, unit) = text.split_at(end);
-    let scale = match unit.trim() {
-        "s" | "k" | "kHz" => 1000.0,
-        _ => 1.0,
-    };
-    number.parse::<f64>().ok().map(|n| n * scale)
-}
-
-fn shown_scale(readout: &str, val: f64) -> Option<f64> {
-    let scale = if readout.ends_with('%') {
-        100.0
-    } else if readout.ends_with('\u{b0}') {
-        360.0
-    } else {
-        1.0
-    };
-    leading_number(readout)
-        .is_some_and(|n| (n - val * scale).abs() < 0.6_f64.min(0.06 * scale))
-        .then_some(scale)
-}
-
-fn is_spoken(name: &str, readout: &str) -> bool {
-    if is_q(name) {
-        return true;
-    }
-    let unit = readout.trim_start_matches(|c: char| !c.is_alphabetic() && c != '\u{b0}');
-    matches!(
-        unit,
-        "ms" | "s" | "Hz" | "kHz" | "st" | "ct" | "x" | "\u{b0}"
-    )
 }
 
 /// Machined hero dial only on Filter `Cutoff / Resonance / Mix`.
@@ -1010,7 +972,7 @@ fn insert_fx(
         &mut open,
         build_quick_fx_menu(snap),
     );
-    let picker = frame_menu(t, picker);
+    let picker = ui::frame_menu(t, picker);
     if target.is_some() && !open {
         state.fx_picker_open = false;
     }
@@ -1219,7 +1181,10 @@ fn effect_band(
             .curve(pts)
             .grid(vec![0.25, 0.5, 0.75], vec![0.2, 0.4, 0.6, 0.8])
             .zero(0.5);
-        let canvas = response_plot_canvas(spec).h(CONTROL * 3.5).grow(1.0);
+        let canvas = response_plot_canvas(spec)
+            .h(CONTROL * 3.5)
+            .grow(1.0)
+            .id(format!("{id_prefix}-s-{}-plot", fx.slot));
         let plot_row = if params.is_empty() {
             ui::region(t, Plane::Well, canvas)
         } else {
@@ -1453,7 +1418,8 @@ fn lfos(
             t.stroke.regular,
             false,
         )
-        .h((CONTROL + HAIR) * 3.0);
+        .h((CONTROL + HAIR) * 3.0)
+        .id(format!("{prefix}-curve"));
         rows.push(ui::head(
             t,
             Plane::Panel,

@@ -2,7 +2,10 @@
 //! and ONE anchored Small FX UI knob popup, shared across Master, Console, and Patch strips.
 
 use kontra_design::ui::{self, Plane, PressTone, TextSize, TextTone};
-use kontra_design::{KNOB_STYLE, KnobSize, ScalarVal, WEIGHT_SEMIBOLD, a11y_button, activated};
+use kontra_design::{
+    Icon, KNOB_STYLE, KnobSize, ScalarVal, WEIGHT_SEMIBOLD, a11y_button, activated, glyph, hhair,
+    htight, toggle_popup, vtight,
+};
 use kontra_protocol::mixer::{
     ConsoleChannel, ConsoleTarget, FxParam, InsertSlot, MixerRack, MixerSend, MixerStrip,
     SendTarget, SlotChoice, SlotEdit,
@@ -15,7 +18,6 @@ use morf_kit_overlay::item;
 
 use super::super::{Action, App, OpenFx, db};
 use super::{FX_MAX_ROWS, LED_BOX_W, ROW_H, centered_row, run_action_menu, tipped};
-use crate::kit::{self, Icon, hhair, htight, vtight};
 use crate::meter;
 use crate::theme::{CONTROL, HAIR, MICRO, NOTCH, SPACE, TEXT, TIGHT, ink, secondary};
 
@@ -387,7 +389,7 @@ fn render_fx_bay(
         }
         rows.push(ui::across(t, foot).w(Len::Pct(100.)).h(ROW_H).shrink(0));
 
-        if kit::toggle_popup(ui, menu, &more_id, activated(ui, &more_id)) {
+        if toggle_popup(ui, menu, &more_id, activated(ui, &more_id)) {
             let mut pop_rows = Vec::new();
             for (n, ins) in inserts.iter_mut().enumerate().filter(|(_, i)| !i.empty) {
                 let pid = match scope {
@@ -580,7 +582,7 @@ fn insert_row(
     if let Some(mid) = menu_id {
         let show = ui_hov || byp_hov || menu_hov || open;
         let chev_box = stack![if show {
-            kit::glyph(
+            glyph(
                 Icon::Down,
                 MICRO,
                 if menu_hov { ink() } else { secondary() },

@@ -9,7 +9,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kontra_design::ui::{self, Plane, PressTone, TextSize, TextTone};
-use kontra_design::{LookSet, a11y_button, activated, card_scrim, palette, resolve_fill, tally};
+use kontra_design::{
+    Icon, LookSet, Response, Tone, Type, a11y_button, activated, card_scrim, dim, edges, glyph,
+    hhair, hstrip, htight, icon_button, ink_cap, palette, resolve_fill, tally, tinted, toggle_menu,
+    vgroup, vhair, vtight,
+};
 use kontra_ui_model::{AssetRef, ImageMeta};
 use morf::geometry::Point;
 use morf::prelude::*;
@@ -20,10 +24,6 @@ use morf_kit_overlay::{
 use super::find::{self, found};
 use super::{Action, App, Format, LibraryFilter, LibrarySort, LibraryView, Shelf, Tiles, tidy};
 use crate::Pictures;
-use crate::kit::{
-    self, Icon, Tone, Type, dim, glyph, hhair, hstrip, htight, icon_button, ink_cap, tinted,
-    vgroup, vhair, vtight,
-};
 use crate::theme::{
     CONTROL, HAIR, MARK, MICRO, NOTCH, SIDEBAR, SMALL, SPACE, TEXT, TIGHT, ink, secondary, warning,
 };
@@ -465,7 +465,7 @@ pub(super) fn context_menu_overlay(
         state.target = None;
         return None;
     }
-    Some(ui::framed(&t, el))
+    Some(ui::frame_menu(&t, el))
 }
 
 fn count_badge(n: usize) -> El {
@@ -565,9 +565,9 @@ fn framed_sectioned_menu(
     (ic, tip): (Icon, &str),
     sections: &[(&str, &[&str], usize)],
     active: bool,
-) -> kit::Response<Option<(usize, usize)>> {
+) -> Response<Option<(usize, usize)>> {
     let hit = activated(ui, id);
-    let is_open = kit::toggle(open, id, hit);
+    let is_open = toggle_menu(open, id, hit);
     let trigger = icon_button(
         ui,
         id,
@@ -577,7 +577,7 @@ fn framed_sectioned_menu(
     )
     .el;
     if !is_open {
-        return kit::Response {
+        return Response {
             changed: None,
             el: trigger,
         };
@@ -597,12 +597,8 @@ fn framed_sectioned_menu(
     if !shown {
         *open = None;
     }
-    let menu_el = if shown {
-        ui::framed(t, menu_el)
-    } else {
-        menu_el
-    };
-    kit::Response {
+    let menu_el = ui::frame_menu(t, menu_el);
+    Response {
         changed,
         el: stack![trigger, menu_el].shrink(0),
     }
@@ -820,7 +816,7 @@ fn libraries(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App, out: &mut Vec<Act
                         .tip(text),
                     dismiss.el,
                 ])
-                .pad(kit::edges(0., SPACE, 0., SPACE))
+                .pad(edges(0., SPACE, 0., SPACE))
                 .h(CONTROL),
             )
             .id("scan-summary-banner")
@@ -865,7 +861,7 @@ fn libraries(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App, out: &mut Vec<Act
         head_rows.push(bar);
     }
     let head = vtight(head_rows)
-        .pad(kit::edges(SPACE, SPACE, TIGHT, SPACE))
+        .pad(edges(SPACE, SPACE, TIGHT, SPACE))
         .shrink(0);
     let mut banners = Vec::new();
     if let Some(prog) = progress {

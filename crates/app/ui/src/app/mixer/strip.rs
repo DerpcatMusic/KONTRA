@@ -2,7 +2,7 @@
 //! kinds: Instrument, Main, Bus, Aux, Rack, Console, and Master.
 
 use kontra_design::ui::{self, Plane, StripView, SwitchKind, TextSize, TextTone};
-use kontra_design::{ScalarVal, a11y_button, activated};
+use kontra_design::{Icon, ScalarVal, a11y_button, activated, glyph, hhair, htight, toggle_menu};
 use kontra_protocol::mixer::{
     ChannelMode, ChannelRoute, ConsoleChannel, ConsoleTarget, MixerStrip, SlotChoice, StripKind,
 };
@@ -18,7 +18,6 @@ use super::{
     LED_BOX_W, Layout, ROW_H, centered_row, db_scale_rail, fx_bay, live_db_badge, mode_dots,
     run_action_menu, secondary_hit, tipped,
 };
-use crate::kit::{self, Icon, hhair, htight};
 use crate::meter;
 use crate::theme::{CONTROL, MICRO, NOTCH, TEXT, TIGHT, ink, part_color, secondary};
 
@@ -460,7 +459,7 @@ fn run_strip_ctx(
     overlays: &mut Vec<El>,
 ) -> Option<StripOp> {
     let hit = secondary_hit(ui, hit_ids);
-    let mut open = kit::toggle(menu, ctx_id, hit);
+    let mut open = toggle_menu(menu, ctx_id, hit);
     if hit {
         *ui.local::<Point>(ctx_id) = ui
             .last_pointer()
@@ -474,7 +473,7 @@ fn run_strip_ctx(
     if !open {
         *menu = None;
     } else {
-        overlays.push(ui::framed(t, el));
+        overlays.push(ui::frame_menu(t, el));
     }
     pick
 }
@@ -653,7 +652,7 @@ pub(super) fn part_channel(
             p.mixer_expanded = !p.mixer_expanded;
         }
         let lit = expanded || ui.hovered(&expand_id);
-        let arrow = kit::glyph(
+        let arrow = glyph(
             if expanded { Icon::Down } else { Icon::Right },
             MICRO,
             if lit { ink() } else { secondary() },
@@ -969,7 +968,7 @@ fn bus_channel(
         .unwrap_or_default();
     let badge = strip.read_only_reason.as_ref().map(|reason| {
         tipped(
-            row![kit::glyph(Icon::Lock, MICRO, secondary(), false)]
+            row![glyph(Icon::Lock, MICRO, secondary(), false)]
                 .center()
                 .size(ROW_H, ROW_H),
             ro_id.clone(),

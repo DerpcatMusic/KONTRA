@@ -664,9 +664,7 @@ pub fn sound_graph(
     t.color.ink = pal.ink;
     t.color.hairline = pal.hairline;
     let canvas = art(&t, shapes, (w, h), (w, h), false).pass_through();
-    on_plane(Role::Group, stack![canvas].w(Len::Pct(100.0)).h(height))
-        .clip()
-        .id(id)
+    stack![canvas].w(Len::Pct(100.0)).h(height).clip().id(id)
 }
 
 #[cfg(test)]

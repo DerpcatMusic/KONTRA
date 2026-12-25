@@ -5,17 +5,13 @@ use std::borrow::Cow;
 use std::ops::RangeInclusive;
 
 use morf::prelude::*;
-use morf_kit::{Emphasis, Role, Skin, Tone, Type, Value, label};
+use morf_kit::{Emphasis, Skin, Tone, Type, Value, label};
 use morf_kit_controls::KnobStyle;
 use morf_kit_entry::EntryOpts;
 
 use crate::icons::{Icon, glyph};
-use crate::layout::{
-    Response, a11y_button, a11y_role, activated, dim, focus_ring, hhair, on_plane,
-};
-use crate::tokens::{
-    CONTROL, HAIR, INSET, SPACE, TEXT, TIGHT, WEIGHT_SEMIBOLD, edges, ink, kit, secondary, warning,
-};
+use crate::layout::{Response, a11y_button, activated, focus_ring, hhair};
+use crate::tokens::{CONTROL, HAIR, INSET, SPACE, TEXT, TIGHT, ink, kit, secondary, warning};
 
 /// Canonical KONTRA rotary knob style: machined tactile cylinder cap with thick flat-butt
 /// outer value ring, tight recessed moat, recessed pointer groove, and readout-above-label captions.
@@ -421,43 +417,6 @@ pub fn tab(ui: &mut Ui, id: impl Into<Id>, label_text: &str, current: bool) -> R
     }
 }
 
-/// Compact borderless labelled latch (Solo/Mute/Bypass, page segments).
-pub fn latch(
-    ui: &mut Ui,
-    id: impl Into<Id>,
-    label_text: &str,
-    name: &str,
-    on: bool,
-) -> Response<bool> {
-    let id = id.into();
-    let changed = activated(ui, id.as_str());
-    let tone = control_tone(ui, id.as_str(), on);
-    let inner = row![
-        label(&kit(), label_text)
-            .ty(Type::Caption)
-            .tone(tone)
-            .weight(WEIGHT_SEMIBOLD)
-            .el()
-            .lines(1)
-    ]
-    .align(Align::Center)
-    .justify(Justify::Center)
-    .pad((TIGHT * 1.5, 0.0))
-    .min_w(CONTROL)
-    .h(CONTROL)
-    .tip(name.to_owned());
-    let el = if on {
-        inner
-    } else {
-        on_plane(Role::Inset, inner)
-    };
-    let a11y = a11y_role(name, "switch", Some(if on { "on" } else { "off" }.into()));
-    Response {
-        changed,
-        el: control_chrome(ui, id, el, control_emph(on), a11y),
-    }
-}
-
 fn finish_scalar(v: &ScalarVal, value: &mut f64, el: El) -> Response {
     if v.changed {
         *value = v.value;
@@ -490,42 +449,6 @@ pub fn knob(
     let el = morf_kit_controls::knob(ui, &kit(), &mut v)
         .style(KnobStyle {
             captions: false,
-            ..KNOB_STYLE
-        })
-        .el()
-        .cursor(Cursor::NsResize)
-        .tip(format!("{label_text}: {readout}"))
-        .shrink(0);
-    finish_scalar(&v, value, el)
-}
-
-/// Rotary parameter knob with explicit [`KnobSize`] (`Compact`, `Regular`, `Hero`) and optional
-/// readout-above-label captions.
-#[allow(clippy::too_many_arguments)]
-pub fn knob_sized(
-    ui: &mut Ui,
-    id: impl Into<Id>,
-    (label_text, readout): (&str, &str),
-    value: &mut f64,
-    range: RangeInclusive<f64>,
-    default: f64,
-    size: KnobSize,
-    captions: bool,
-) -> Response {
-    let mut t = kit();
-    t.size.knob = size.px();
-    let mut v = ScalarVal::new(
-        id,
-        label_text,
-        *value,
-        *range.start(),
-        *range.end(),
-        default,
-        readout,
-    );
-    let el = morf_kit_controls::knob(ui, &t, &mut v)
-        .style(KnobStyle {
-            captions,
             ..KNOB_STYLE
         })
         .el()
@@ -650,75 +573,6 @@ pub fn nudge(
         value,
         hhair([glyph(ic, TEXT, secondary(), false), ctrl]).shrink(0),
     )
-}
-
-/// Single-line borderless recessed search field with leading search icon and inline clear button.
-pub fn field(ui: &mut Ui, id: impl Into<Id>, hint: &str, value: &mut String) -> morf_kit::Response {
-    let id = id.into();
-    let clear_btn = (!value.is_empty()).then(|| {
-        let btn = icon_button(
-            ui,
-            format!("{}-clear", id.as_str()),
-            Icon::Close,
-            "Clear search",
-            false,
-        );
-        if btn.changed {
-            value.clear();
-        }
-        btn
-    });
-    let cleared = clear_btn.as_ref().is_some_and(|b| b.changed);
-    let empty = value.is_empty();
-    // The well is the field's one surface; the entry inside draws none.
-    let opts = EntryOpts {
-        bare: true,
-        ..EntryOpts::default()
-    };
-    let mut r = morf_kit_entry::entry(ui, &kit(), id.as_str(), value, &opts);
-    r.changed |= cleared;
-    let mut body_layers = vec![r.el.h(CONTROL).w(Len::Pct(100.0)).min_w(0)];
-    if empty && !hint.is_empty() {
-        body_layers.push(
-            row![dim(hint).lines(1).min_w(0)]
-                .align(Align::Center)
-                .pad((TIGHT, 0.0))
-                .w(Len::Pct(100.0))
-                .h(CONTROL)
-                .pass_through(),
-        );
-    }
-    let mut parts = vec![
-        glyph(
-            Icon::Search,
-            TEXT,
-            if empty { secondary() } else { ink() },
-            false,
-        ),
-        stack(body_layers).grow(1.0).min_w(0),
-    ];
-    if !empty && let Some(btn) = clear_btn {
-        parts.push(btn.el);
-    }
-    let el = on_plane(
-        Role::Inset,
-        row(parts)
-            .align(Align::Center)
-            .pad(edges(
-                0.0,
-                if empty { 0.0 } else { TIGHT * 0.5 },
-                0.0,
-                SPACE,
-            ))
-            .h(CONTROL),
-    )
-    .grow(1.0)
-    .min_w(CONTROL * 3.0);
-    morf_kit::Response {
-        changed: r.changed,
-        submitted: r.submitted,
-        el: focus_ring(el, ui.focused(id.as_str())),
-    }
 }
 
 /// Bare single-line text entry backed by `morf_kit_entry::entry`.

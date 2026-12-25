@@ -132,8 +132,9 @@ pub const TOKENS: [(&str, &str); 4] = [
 const TINT: f32 = 0.04;
 /// How far a seam between two regions of one plane sits over the stage, toward the ink.
 const SEAM: f32 = 0.162;
-/// The same for the frame of a selection, the keyboard focus, a menu or a dialog.
-const FRAME: f32 = 0.272;
+/// The same for the frame of a selection, the keyboard focus, a menu or a dialog: 3:1 on a panel, as
+/// WCAG 1.4.11 asks of a focus mark.
+const FRAME: f32 = 0.365;
 /// Lightness of the main text on a dark and on a light stage.
 const INK: (f32, f32) = (0.92, 0.24);
 /// A stage lighter than this is a light one. Same limit as MORF's own.
@@ -708,36 +709,12 @@ pub fn part_color(slot: usize) -> Color {
     Color::oklch(0.68, 0.085, part_hue(slot))
 }
 
-/// Low-chroma part-tinted surface colour derived from the active look's ground.
-#[must_use]
-pub fn patch_tint(slot: usize, dl_dark: f32, dl_light: f32, chroma: f32) -> Color {
-    let g = palette(LookSet::Kontra).ground.0.l;
-    let l = (g + if g < 0.5 { dl_dark } else { dl_light }).clamp(0.05, 0.96);
-    Color::oklch(l, chroma.min(0.025), part_hue(slot))
-}
-
 #[inline]
 fn color_stop(offset: f32, c: Color) -> ColorStop {
     ColorStop {
         offset,
         rgba: c.to_linear_rgba().to_array(),
     }
-}
-
-/// Smooth 135° dark moody fallback gradient token for a library card without artwork.
-#[must_use]
-pub(crate) fn card_fallback_gradient(name: &str) -> Gradient {
-    let hue = name
-        .bytes()
-        .fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(u32::from(b)));
-    let [r, g, b] = [0u32, 8, 16].map(|s| 0.14 + 0.16 * ((hue >> s) & 0xff) as f32 / 255.0);
-    Gradient::box_linear(
-        135.0,
-        [
-            color_stop(0.0, srgb(r, g, b)),
-            color_stop(1.0, srgb(r * 0.45, g * 0.45, b * 0.45)),
-        ],
-    )
 }
 
 /// Smooth 180° vertical dark scrim gradient token rising from a library card's foot.

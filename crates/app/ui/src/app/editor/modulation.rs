@@ -30,8 +30,8 @@ use morf_kit_overlay::{MenuItem, MenuPlace, action_menu_at, heading, item, separ
 
 use super::super::Action;
 use super::widgets::{
-    LfoCurveState, WorkbenchUiState, drag_tx_id, emit_edit, hash_val, no_group, selected_group,
-    source_color, source_slot, target_groups,
+    LfoCurveState, WorkbenchUiState, drag_tx_id, emit_edit, hash_val, selected_group, source_color,
+    source_slot, target_groups,
 };
 
 const MOD_SOURCES: [&str; 9] = [
@@ -454,7 +454,7 @@ pub(super) fn view(
     out: &mut Vec<Action>,
 ) -> El {
     let Some(grp) = selected_group(selection) else {
-        return no_group(t);
+        return row![fact(t, "Select a group")].center().h(CONTROL);
     };
     let targets = target_groups(snap, selection.edit_all_groups, grp);
     let routes: Vec<&EditorModRoute> = snap.mod_routes.iter().filter(|r| r.group == grp).collect();
@@ -586,21 +586,6 @@ pub(super) fn plot(t: &Tokens, ink: Color) -> ResponsePlotCanvas {
         .strokes(hair, hair, t.stroke.regular, hair)
         .fill_gradient(wash, wash)
         .plot_ink(ink)
-}
-
-/// The list that `anchor` opens, somewhere in `el`, with the frame of a menu.
-pub(super) fn framed_menu(t: &Tokens, mut el: El, anchor: &str) -> El {
-    fn frame(t: &Tokens, el: &mut El, id: &str) {
-        if el.id.as_ref().is_some_and(|i| i.as_str() == id) {
-            *el = ui::framed(t, std::mem::replace(el, row([])));
-        } else {
-            for child in &mut el.children {
-                frame(t, child, id);
-            }
-        }
-    }
-    frame(t, &mut el, &format!("{anchor}:menu"));
-    el
 }
 
 /// `canvas` with room at its edges for the handles on them.
@@ -1301,7 +1286,7 @@ fn shape_picker(
         studio.lfo_preset_menu = None;
     }
     if open {
-        popups.push(framed_menu(t, menu, id));
+        popups.push(ui::frame_menu(t, menu));
     }
 
     let el = if arrows {

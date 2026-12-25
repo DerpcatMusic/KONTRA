@@ -8,7 +8,6 @@ use kontra_ui_model::{self as model, Interface, Kind, Orientation, PageRef, Swee
 use morf::prelude::*;
 use morf_kit_overlay::{MenuItem, action_menu, item, submenu};
 
-use crate::kit;
 use crate::theme::TEXT;
 pub use kontra_ui_view::{hovers, surface, takes_input};
 
@@ -1552,7 +1551,7 @@ fn menu(
     let labels: Vec<&str> = shown.iter().map(|i| i.text.as_str()).collect();
     let current = shown.iter().position(|i| i.value == w.number() as i32);
     let mut open = true;
-    let menu = kit::menu(ui, &mut open, &id, &labels, current);
+    let menu = kontra_design::menu(ui, &mut open, &id, &labels, current);
     if let Some(item) = menu.changed.and_then(|k| shown.get(k)) {
         edits.push(plain_edit(WidgetRef(m), menu_pick_set(w, item)));
     }
@@ -1757,7 +1756,7 @@ fn entry(
         return None;
     }
     if !away {
-        let typed = kit::entry(ui, field.as_str(), "", &mut entry.text);
+        let typed = kontra_design::entry(ui, field.as_str(), "", &mut entry.text);
         if let Some((from, to)) = entry.pending {
             if ui.focused(&field) {
                 let text = &entry.text;
@@ -1771,7 +1770,7 @@ fn entry(
         }
         if !typed.submitted {
             g.entry = Some(entry);
-            return Some(kit::popup(&id, row![typed.el.w(TEXT * 6.0)]).id(popup));
+            return Some(kontra_design::popup(&id, row![typed.el.w(TEXT * 6.0)]).id(popup));
         }
     }
     ui.blur();

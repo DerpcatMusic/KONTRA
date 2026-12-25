@@ -1,35 +1,21 @@
-//! Shared MORF 2 workbench state, value adapters, and zero-violation kit widget helpers.
-//!
-//! Composes only `morf-kit`, `morf-kit-controls`, `morf-kit-curve`, `morf-kit-data`,
-//! `morf-kit-entry`, `morf-kit-mod`, and `morf-kit-overlay` primitives — zero raw
-//! drawing, fills, strokes, gaps, pads, or hardcoded pixel sizes.
+//! What the workbench keeps between frames, and the readings and edits its views share. Everything it
+//! draws comes from `kontra_design::ui`.
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
-use kontra_design::{
-    BoolVal, KNOB_STYLE, KnobSize, ScalarVal as EditorVal, framed, note_name, on_raised,
-    part_color, seam,
-};
+use kontra_design::part_color;
 use kontra_protocol::edit::{
-    EditOp, EditScope, EditorEffectSlot, EditorModRoute, EditorPillar, EditorRack, EditorSelection,
-    EditorSnapshot,
+    EditOp, EditScope, EditorModRoute, EditorPillar, EditorRack, EditorSelection, EditorSnapshot,
 };
 use morf::geometry::Point;
 use morf::prelude::*;
 use morf_kit::behavior::View as PanView;
-use morf_kit::container::strip_nowrap;
-use morf_kit::{ModReach, Role, Skin, Tokens, Tone, Type, Value, dot, label, plate, rule};
-use morf_kit_controls::{
-    ControlFace, ToggleStyle, Variant, bar_slider, button, knob, toggle, value,
-};
+use morf_kit::{Tokens, Tone};
 use morf_kit_curve::{CurveConstraints, CurveModel, CurveState, CurveSurface, Knot, SegmentMode};
 use morf_kit_data::s2_icon_font;
 use morf_kit_data::signal_plot::SignalPlotStyle;
-use morf_kit_mod::{
-    ModBadgeAction, ModDepthBadge, ModMode, ModPolarity, ModRouteSample, ModTargetSummary,
-    format_depth_percent, mod_depth_badge,
-};
+use morf_kit_mod::{ModMode, ModPolarity, ModRouteSample, ModTargetSummary};
 
 use super::super::Action;
 
@@ -194,7 +180,6 @@ pub(super) struct WorkbenchUiState {
     pub(super) script_synced_rev: HashMap<u8, u64>,
     pub(super) script_dirty: HashMap<u8, bool>,
     pub(super) script_active_line: HashMap<u8, usize>,
-    // Profiler
 }
 
 impl Default for WorkbenchUiState {
@@ -285,111 +270,8 @@ pub(super) fn default_shaper_curve() -> CurveModel {
     )
 }
 
-/// Edge-to-edge surface: a tonal plane with square corners and no padding of its own.
-pub(in crate::app) fn plane(t: &Tokens, role: Role, el: El) -> El {
-    Skin::new(role).apply(t, el).radius(0)
-}
-
-/// Rows and bands stacked with nothing between them.
-pub(in crate::app) fn stacked(children: impl IntoIterator<Item = El>) -> El {
-    col(children).align(Align::Stretch).shrink(0)
-}
-
-/// One control-high row of a flush region: `start` and `end` at either side, no surface.
-pub(in crate::app) fn line(
-    t: &Tokens,
-    start: impl IntoIterator<Item = El>,
-    end: impl IntoIterator<Item = El>,
-) -> El {
-    strip_nowrap(t, start.into_iter().chain([spacer()]).chain(end))
-        .min_h(t.size.control)
-        .pad((t.space.m, 0.0))
-        .shrink(0)
-}
-
-/// The title strip of a region: a [`line`] one plane above the stage it heads.
-pub(in crate::app) fn band(
-    t: &Tokens,
-    start: impl IntoIterator<Item = El>,
-    end: impl IntoIterator<Item = El>,
-) -> El {
-    plane(t, Role::Group, line(t, start, end))
-}
-
-/// The one picked slot or strip among its neighbours: raised, with a quiet frame.
-pub(in crate::app) fn picked(el: El) -> El {
-    framed(on_raised(el).radius(0))
-}
-
-/// The name of a region, for the `start` of its [`line`].
-pub(in crate::app) fn title(t: &Tokens, text: &str) -> El {
-    label(t, text)
-        .ty(Type::Caption)
-        .tone(Tone::Dim)
-        .el()
-        .lines(1)
-        .shrink(0)
-}
-
-/// Regions side by side in equal columns, one hairline between neighbours. A child that already
-/// has a `flex` share keeps it.
-pub(in crate::app) fn columns(children: impl IntoIterator<Item = El>) -> El {
-    let mut out = Vec::new();
-    for child in children {
-        if !out.is_empty() {
-            out.push(seam());
-        }
-        let share = if child.grow > 1.0 { child.grow } else { 1.0 };
-        out.push(child.flex(share).min_w(0));
-    }
-    row(out).align(Align::Stretch).shrink(0)
-}
-
-/// Param boxes in a tight column, left of the canvas whose numbers they hold; see [`beside_rail`].
-/// `named` rails spell their names out and take the room for it; the others go by a letter. The width
-/// is fixed, so a reading that grows moves nothing.
-pub(in crate::app) fn param_rail(
-    t: &Tokens,
-    named: bool,
-    boxes: impl IntoIterator<Item = El>,
-) -> El {
-    let mut rows = Vec::new();
-    for el in boxes {
-        rows.extend([el, rule(t)]);
-    }
-    let across = if named { 6.0 } else { 4.0 };
-    plane(t, Role::Group, col(rows).align(Align::Stretch))
-        .w(t.size.control * across)
-        .shrink(0)
-}
-
-/// `canvas` with its [`param_rail`] at the left, one hairline between them.
-pub(in crate::app) fn beside_rail(rail: El, canvas: El) -> El {
-    row![rail, seam(), canvas.flex(1.0).min_w(0)]
-        .align(Align::Stretch)
-        .shrink(0)
-}
-
-/// Equal cells, `across` to a row, with hairlines between them.
-pub(in crate::app) fn cell_grid(t: &Tokens, cells: Vec<El>, across: usize) -> El {
-    let across = across.max(1);
-    let mut rows = Vec::new();
-    let mut cells = cells.into_iter().peekable();
-    while cells.peek().is_some() {
-        if !rows.is_empty() {
-            rows.push(rule(t));
-        }
-        let mut cols: Vec<El> = cells.by_ref().take(across).collect();
-        while cols.len() < across {
-            cols.push(spacer());
-        }
-        rows.push(columns(cols).min_h(t.size.control));
-    }
-    stacked(rows)
-}
-
 /// The number a readout starts with, in its base unit (`1.2 s` is 1200, `8 kHz` is 8000).
-fn leading_number(text: &str) -> Option<f64> {
+pub(super) fn leading_number(text: &str) -> Option<f64> {
     let text = text.trim();
     let end = text
         .find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+')))
@@ -402,190 +284,9 @@ fn leading_number(text: &str) -> Option<f64> {
     number.parse::<f64>().ok().map(|n| n * scale)
 }
 
-/// The reach of a modulation `depth` from `at`, in its source's colour; `None` when it is nil.
-fn reach(at: f64, modulation: Option<(f32, Color)>) -> Option<ModReach> {
-    let (depth, color) = modulation.filter(|(depth, _)| depth.abs() > 1e-4)?;
-    let at = at as f32;
-    let to = at + depth;
-    Some(ModReach::new(at.min(to), at.max(to)).with_color(color))
-}
-
-fn bar_el(
-    ui: &mut Ui,
-    t: &Tokens,
-    v: &mut EditorVal,
-    parse: impl Fn(&str) -> Option<f64>,
-    modulation: Option<(f32, Color)>,
-) -> El {
-    let reach = reach(v.norm(), modulation);
-    let mut bar = bar_slider(v).spread().parse_with(parse);
-    if let Some(reach) = reach {
-        bar = bar.modulated(reach);
-    }
-    bar.el(ui, t)
-}
-
-/// The machined dial, for the few values a view is about: a macro, a filter's cutoff, a drive.
-#[allow(clippy::too_many_arguments)]
-pub(in crate::app) fn hero_knob(
-    ui: &mut Ui,
-    t: &Tokens,
-    id: impl Into<Id>,
-    name: &str,
-    val: f64,
-    (lo, hi, default): (f64, f64, f64),
-    readout: &str,
-    modulation: Option<(f32, Color)>,
-) -> (El, f64, bool) {
-    let mut t = t.clone();
-    t.size.knob = KnobSize::Hero.px();
-    let mut v = EditorVal::new(id, name, val, lo, hi, default, readout);
-    let reach = reach(v.norm(), modulation);
-    let mut dial = knob(ui, &t, &mut v).style(KNOB_STYLE);
-    if let Some(reach) = reach {
-        dial = dial.mod_reach(reach);
-    }
-    let el = dial
-        .el()
-        .cursor(Cursor::NsResize)
-        .tip(format!("{name}: {readout}"))
-        .shrink(0);
-    (el, v.value, v.changed)
-}
-
-/// Dials in equal shares of one row, with room around them.
-pub(in crate::app) fn knob_row(t: &Tokens, knobs: impl IntoIterator<Item = El>) -> El {
-    let shares = knobs
-        .into_iter()
-        .map(|k| row![k].justify(Justify::Center).flex(1.0).min_w(0));
-    row(shares)
-        .align(Align::Center)
-        .pad((t.space.s, t.space.s))
-        .shrink(0)
-}
-
-/// Whether an effect is played by this parameter, and so gets a dial.
-fn is_hero(name: &str) -> bool {
-    ["cutoff", "resonance", "drive", "mix", "wet"]
-        .iter()
-        .any(|hero| name.eq_ignore_ascii_case(hero))
-}
-
-/// The most dials one effect shows.
-const MAX_HEROES: usize = 4;
-
-/// An effect's parameters: a row of dials for the ones it is played by, then a box for each time,
-/// frequency or ratio and a bar for each level or amount.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn effect_controls(
-    ui: &mut Ui,
-    t: &Tokens,
-    snap: &EditorSnapshot,
-    part: usize,
-    id_prefix: &str,
-    scope: EditScope,
-    fx: &EditorEffectSlot,
-    out: &mut Vec<Action>,
-) -> (Option<El>, Vec<El>) {
-    // Routes land on groups: a bus or instrument effect has none.
-    let group = match fx.rack {
-        EditorRack::Group(group) => Some(group),
-        _ => None,
-    };
-    let (mut knobs, mut bars) = (Vec::new(), Vec::new());
-    for pm in &fx.params {
-        let readout = if pm.display.is_empty() {
-            format!("{:.0}%", pm.norm * 100.0)
-        } else {
-            pm.display.clone()
-        };
-        let hero = knobs.len() < MAX_HEROES && is_hero(&pm.name);
-        let id = Id::from(format!("{id_prefix}-s-{}-p-{}", fx.slot, pm.id));
-        let at = f64::from(pm.norm);
-        let range = (0.0, 1.0, f64::from(pm.default_norm));
-        let ring = group.and_then(|g| mod_ring_for_target(t, snap, g, &pm.name));
-        let (mut el, value, changed) = if hero {
-            hero_knob(ui, t, id, &pm.name, at, range, &readout, ring)
-        } else if is_spoken(&pm.name, &readout) {
-            scalar_box(ui, t, id, (&pm.name, &pm.name), at, range, &readout, ring)
-        } else {
-            kit_bar(ui, t, id, &pm.name, at, range, &readout, ring)
-        };
-        if changed {
-            emit_edit(
-                out,
-                part,
-                drag_tx_id(part, 20, usize::from(fx.slot), usize::from(pm.id)),
-                EditOp::SetEffectParam {
-                    scope,
-                    slot: fx.slot,
-                    param: pm.id,
-                    value: value as f32,
-                },
-            );
-        }
-        if hero
-            && let Some(g) = group
-            && let Some(route) = strongest_mod_route(snap, g, &pm.name)
-        {
-            let badge_id = format!("{id_prefix}-s-{}-p-{}-modbadge", fx.slot, pm.id);
-            let tip = format!(
-                "{} to {}: {} (drag depth, right-click remove)",
-                route.source,
-                route.target,
-                format_depth_percent(route.depth, ModPolarity::Bipolar)
-            );
-            let spec = ModDepthBadge::new(&badge_id, route.depth)
-                .polarity(ModPolarity::Bipolar)
-                .tone_slot(source_slot(&route.source))
-                .tooltip(Some(&tip))
-                .a11y_label(&route.source);
-            let (badge, action) = mod_depth_badge(ui, t, &spec);
-            match action {
-                ModBadgeAction::SetDepth(depth) | ModBadgeAction::CommitDepth(depth) => {
-                    emit_edit(
-                        out,
-                        part,
-                        drag_tx_id(part, 31, g, route.index),
-                        EditOp::SetModRouteDepth {
-                            group: g,
-                            route: route.index,
-                            depth,
-                        },
-                    );
-                }
-                ModBadgeAction::Remove => {
-                    emit_edit(
-                        out,
-                        part,
-                        0,
-                        EditOp::RemoveModRoute {
-                            group: g,
-                            route: route.index,
-                        },
-                    );
-                }
-                ModBadgeAction::None | ModBadgeAction::Inspect => {}
-            }
-            el = strip_nowrap(t, [el, badge]).align(Align::Start).shrink(0);
-        }
-        if hero { &mut knobs } else { &mut bars }.push(el);
-    }
-    ((!knobs.is_empty()).then(|| knob_row(t, knobs)), bars)
-}
-
-/// A MIDI note by name (`F#3`) or number.
-fn typed_note(text: &str) -> Option<f64> {
-    let text = text.trim();
-    (0..=127u8)
-        .find(|&n| note_name(n).eq_ignore_ascii_case(text))
-        .map(f64::from)
-        .or_else(|| text.parse().ok())
-}
-
 /// What one plain unit of `val` is in its `readout`: 100 for a percentage, 360 for a phase, 1 where
 /// the readout shows the value itself. `None` where the text does not say the value.
-fn shown_scale(readout: &str, val: f64) -> Option<f64> {
+pub(super) fn shown_scale(readout: &str, val: f64) -> Option<f64> {
     let scale = if readout.ends_with('%') {
         100.0
     } else if readout.ends_with('\u{b0}') {
@@ -605,7 +306,7 @@ pub(super) fn is_q(name: &str) -> bool {
 
 /// Whether a reading is a number one would say, a time, a frequency, a pitch or a ratio, and so
 /// stands in a box. A level or an amount is a share of its range, and keeps its bar.
-fn is_spoken(name: &str, readout: &str) -> bool {
+pub(super) fn is_spoken(name: &str, readout: &str) -> bool {
     if is_q(name) {
         return true;
     }
@@ -614,218 +315,6 @@ fn is_spoken(name: &str, readout: &str) -> bool {
         unit,
         "ms" | "s" | "Hz" | "kHz" | "st" | "ct" | "x" | "\u{b0}"
     )
-}
-
-/// The no-fill face: `shown` at the left, the reading at the right, nothing behind them. The pointer
-/// frames it; modulation runs along its foot in the source's colour.
-fn box_el(
-    ui: &mut Ui,
-    t: &Tokens,
-    v: &mut EditorVal,
-    shown: &str,
-    parse: impl Fn(&str) -> Option<f64>,
-    modulation: Option<(f32, Color)>,
-) -> El {
-    let id = v.hit_id();
-    let (name, readout) = (v.name(), v.text());
-    let mut t = t.clone();
-    // A field is a well; without a level to show it lies flush on the panel plane instead.
-    t.color.well = t.color.surface;
-    // The face marks its level with a line of this width, and its caret too: it has only the caret.
-    if !ui.focused(id.join("value")) {
-        t.stroke.regular = 0.0;
-    }
-    let reach = reach(v.norm(), modulation);
-    let el = value(v)
-        .face(ControlFace::Pill)
-        .accent(Tone::Surface)
-        .label(shown)
-        .parse_with(parse)
-        .el(ui, &t)
-        .radius(0)
-        .control(A11y::new(name.as_str(), "slider").value(readout.as_str()));
-    let el = if shown == name { el } else { el.tip(name) };
-    let el = if ui.hovered(id) || ui.active(id) {
-        framed(el)
-    } else {
-        el
-    };
-    let Some(reach) = reach else {
-        return el.min_w(0);
-    };
-    let (lo, hi) = (reach.lo.clamp(0.0, 1.0), reach.hi.clamp(0.0, 1.0));
-    let foot = row![
-        row![].flex(lo),
-        plate(reach.color.unwrap_or_else(|| t.tone(Tone::Dim)), []).flex(hi - lo),
-        row![].flex(1.0 - hi)
-    ]
-    .align(Align::Stretch)
-    .h(t.space.xxs);
-    stack![
-        el.w(Len::Pct(100.0)),
-        col![spacer(), foot]
-            .align(Align::Stretch)
-            .w(Len::Pct(100.0))
-            .h(Len::Pct(100.0))
-            .pass_through()
-    ]
-    .min_w(0)
-}
-
-/// The no-fill box for a whole number one would speak: a key, a velocity, a sample position. It drags
-/// up and down, and a double click types.
-pub(in crate::app) fn param_box(
-    ui: &mut Ui,
-    t: &Tokens,
-    id: impl Into<Id>,
-    name: &str,
-    val: f64,
-    (lo, hi, default): (f64, f64, f64),
-    readout: &str,
-) -> (El, f64, bool) {
-    let steps = (hi - lo).round().max(1.0) as usize;
-    let mut v = EditorVal::new(id, name, val, lo, hi, default, readout).steps(steps);
-    let parse = |text: &str| {
-        typed_note(text)
-            .or_else(|| leading_number(text))
-            .map(|n| (n.clamp(lo, hi) - lo) / (hi - lo))
-    };
-    let el = box_el(ui, t, &mut v, name, parse, None).flex(1.0);
-    (el, v.value, v.changed)
-}
-
-/// A [`param_box`] for a continuous value. `shown` is the name as drawn, `name` in full: a rail beside
-/// an envelope says `A` and answers to `Attack`.
-#[allow(clippy::too_many_arguments)]
-pub(in crate::app) fn scalar_box(
-    ui: &mut Ui,
-    t: &Tokens,
-    id: impl Into<Id>,
-    (shown, name): (&str, &str),
-    val: f64,
-    (lo, hi, default): (f64, f64, f64),
-    readout: &str,
-    modulation: Option<(f32, Color)>,
-) -> (El, f64, bool) {
-    let mut v = EditorVal::new(id, name, val, lo, hi, default, readout);
-    let scale = shown_scale(readout, val);
-    let parse =
-        |text: &str| Some(((leading_number(text)? / scale?).clamp(lo, hi) - lo) / (hi - lo));
-    let el = box_el(ui, t, &mut v, shown, parse, modulation);
-    (el, v.value, v.changed)
-}
-
-/// A [`scalar_box`] from zero to `hi` whose travel follows the cube root, so short times
-/// and low frequencies get most of it.
-#[allow(clippy::too_many_arguments)]
-pub(in crate::app) fn scalar_box_tapered(
-    ui: &mut Ui,
-    t: &Tokens,
-    id: impl Into<Id>,
-    (shown, name): (&str, &str),
-    val: f64,
-    (hi, default): (f64, f64),
-    readout: &str,
-    modulation: Option<(f32, Color)>,
-) -> (El, f64, bool) {
-    let top = hi.cbrt();
-    let mut v = EditorVal::new(id, name, val.cbrt(), 0.0, top, default.cbrt(), readout);
-    let parse = |text: &str| leading_number(text).map(|n| n.clamp(0.0, hi).cbrt() / top);
-    let el = box_el(ui, t, &mut v, shown, parse, modulation);
-    let next = if v.changed { v.value.powi(3) } else { val };
-    (el, next, v.changed)
-}
-
-/// A flush parameter bar: name at the left, value at the right, modulation along the foot.
-/// Returns `(el, next_value, changed)`. A value can be typed only where the readout says it
-/// ([`shown_scale`]); a pan side resets on a double click instead.
-#[allow(clippy::too_many_arguments)]
-pub(in crate::app) fn kit_bar(
-    ui: &mut Ui,
-    t: &Tokens,
-    id: impl Into<Id>,
-    name: &str,
-    val: f64,
-    (lo, hi, default): (f64, f64, f64),
-    readout: &str,
-    modulation: Option<(f32, Color)>,
-) -> (El, f64, bool) {
-    let mut v =
-        EditorVal::new(id, name, val, lo, hi, default, readout).bipolar(lo < 0.0 && hi > 0.0);
-    let scale = shown_scale(readout, val);
-    let parse =
-        |text: &str| Some(((leading_number(text)? / scale?).clamp(lo, hi) - lo) / (hi - lo));
-    let el = bar_el(ui, t, &mut v, parse, modulation);
-    (el, v.value, v.changed)
-}
-
-/// Builds a compact neutral or toned toggle button.
-pub(super) fn kit_toggle(
-    ui: &mut Ui,
-    t: &Tokens,
-    id: impl Into<Id>,
-    text: &str,
-    on: bool,
-    style: ToggleStyle,
-) -> (El, bool) {
-    let mut v = BoolVal::new(id, text, on);
-    let el = toggle(ui, t, &mut v)
-        .label(text)
-        .style(style)
-        .compact()
-        .el();
-    (el, v.changed)
-}
-
-fn kit_btn(
-    ui: &mut Ui,
-    t: &Tokens,
-    id: impl Into<Id>,
-    text: &str,
-    variant: Variant,
-    tone: Tone,
-) -> (El, bool) {
-    let b = button(ui, t, id, text)
-        .label(text)
-        .variant(variant)
-        .tone(tone);
-    let clicked = b.clicked();
-    (b.el(), clicked)
-}
-
-/// Primary accent button (at most one per region).
-pub(super) fn kit_btn_primary(
-    ui: &mut Ui,
-    t: &Tokens,
-    id: impl Into<Id>,
-    text: &str,
-) -> (El, bool) {
-    kit_btn(ui, t, id, text, Variant::Solid, Tone::Accent)
-}
-
-/// Quiet tonal button (secondary action).
-pub(super) fn kit_btn_soft(ui: &mut Ui, t: &Tokens, id: impl Into<Id>, text: &str) -> (El, bool) {
-    kit_btn(ui, t, id, text, Variant::Soft, Tone::Ink)
-}
-
-/// Subtle ghost button (inline compact action).
-pub(super) fn kit_btn_ghost(ui: &mut Ui, t: &Tokens, id: impl Into<Id>, text: &str) -> (El, bool) {
-    kit_btn(ui, t, id, text, Variant::Ghost, Tone::Ink)
-}
-
-/// Destructive tonal button (remove/delete action).
-pub(super) fn kit_btn_danger(ui: &mut Ui, t: &Tokens, id: impl Into<Id>, text: &str) -> (El, bool) {
-    kit_btn(ui, t, id, text, Variant::Ghost, Tone::Danger)
-}
-
-/// Quiet `+` that says what it adds.
-pub(super) fn kit_btn_add(ui: &mut Ui, t: &Tokens, id: impl Into<Id>, name: &str) -> (El, bool) {
-    let b = button(ui, t, id, name)
-        .label("+")
-        .variant(Variant::Ghost)
-        .tone(Tone::Ink);
-    let clicked = b.clicked();
-    (b.el().tip(name.to_owned()), clicked)
 }
 
 /// Derives a pure token-driven `SignalPlotStyle` (zero color literals).
@@ -859,19 +348,6 @@ pub(super) fn plot_style(t: &Tokens, accent_tone: Tone) -> SignalPlotStyle {
     }
 }
 
-/// Status dot using MORF 2 kit `dot`.
-#[must_use]
-pub(super) fn status_dot(t: &Tokens, bypassed: bool, faults: u32) -> El {
-    let tone = if bypassed {
-        Tone::Dim
-    } else if faults > 0 {
-        Tone::Warning
-    } else {
-        Tone::Success
-    };
-    dot(t, tone)
-}
-
 #[must_use]
 pub(super) fn hash_val<T: Hash>(v: &T) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -901,12 +377,6 @@ pub(super) fn selected_group(sel: &EditorSelection) -> Option<usize> {
         } => None,
         _ => Some(0),
     }
-}
-
-/// What a view of group parameters shows while a bus is selected.
-#[must_use]
-pub(super) fn no_group(t: &Tokens) -> El {
-    row![title(t, "Select a group")].center().h(t.size.control)
 }
 
 #[must_use]
@@ -1001,12 +471,6 @@ pub(super) fn mod_ring_for_target(
     Some((summary.net_delta, color))
 }
 
-/// Pure-token vertical color accent notch for KODA-style articulation/group rows.
-#[must_use]
-pub(super) fn accent_notch(t: &Tokens, color: Color) -> El {
-    plate(color, []).w(t.stroke.bold).h(t.space.l).shrink(0)
-}
-
 #[must_use]
 pub(super) fn drag_tx_id(part: usize, kind: u64, a: usize, b: usize) -> u64 {
     ((part as u64 + 1) << 48) | (kind << 32) | (((a as u64) & 0xFFFF) << 16) | ((b as u64) & 0xFFFF)
@@ -1043,7 +507,7 @@ pub(super) fn format_bytes(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_spoken, leading_number, selected_group, shown_scale, typed_note};
+    use super::{is_spoken, leading_number, selected_group, shown_scale};
     use kontra_protocol::edit::{EditScope, EditorRack, EditorSelection};
 
     #[test]
@@ -1087,15 +551,6 @@ mod tests {
         for text in ["-1.2 dB", "78%", "L22", "C", "0.50", "On"] {
             assert!(!is_spoken("Any", text), "{text}");
         }
-    }
-
-    #[test]
-    fn a_note_reads_back_from_its_name_or_number() {
-        for n in 0..=127u8 {
-            assert_eq!(typed_note(&kontra_design::note_name(n)), Some(f64::from(n)));
-            assert_eq!(typed_note(&n.to_string()), Some(f64::from(n)));
-        }
-        assert_eq!(typed_note("H9"), None);
     }
 
     #[test]

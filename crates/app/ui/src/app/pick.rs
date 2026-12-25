@@ -1,11 +1,10 @@
 //! Instrument script file save/load sheet (replaces native OS file dialog).
 
 use kontra_design::ui::{self, Plane, PressTone, TextSize, TextTone};
-use kontra_design::{a11y_button, activated};
+use kontra_design::{a11y_button, activated, scrim_backdrop, vgroup};
 use morf::prelude::*;
 
 use super::{Action, App, FilePick};
-use crate::kit::{scrim_backdrop, vgroup};
 use crate::theme::{CONTROL, HAIR};
 
 const ROWS: f32 = 8.;

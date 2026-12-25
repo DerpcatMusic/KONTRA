@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 
 use kontra_design::ui::{self, ParamKind, Plane, PressTone, SwitchKind, TextSize, TextTone};
 use kontra_design::{
-    CONTROL, HAIR, Icon, KnobSize, SPACE, ZoneBox, a11y_role, mapping_grid, part_color,
+    CONTROL, HAIR, Icon, KnobSize, SPACE, ZoneBox, a11y_role, mapping_grid, note_name, part_color,
     pointer_local, sound_graph,
 };
 use kontra_protocol::edit::{EditOp, EditScope, EditorRack};
@@ -18,7 +18,6 @@ use morf_kit::{AxisScale, ScalarValue, Taper, Tokens, Tone, dot};
 use super::editor::{columns, grid};
 use super::part::articulations;
 use super::{Action, Part, View};
-use crate::keyboard::note_name;
 
 /// A group's sound as the engine plays it.
 #[derive(Clone, Debug, Default, PartialEq)]

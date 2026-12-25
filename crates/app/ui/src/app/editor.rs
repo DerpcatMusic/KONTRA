@@ -14,14 +14,12 @@ mod profiler;
 mod scripting;
 mod signal_flow;
 mod tree;
-// Parallel lanes still import legacy wrappers from `widgets.rs`; Close-Out deletes it after merge.
-#[allow(dead_code)]
 mod widgets;
 
 use std::borrow::Cow;
 
 use kontra_design::ui::{self, Plane, PressTone, SwitchKind, TextSize, TextTone};
-use kontra_design::{CONTROL, kit};
+use kontra_design::{CONTROL, SPACE, kit};
 use kontra_protocol::edit::{
     EditScope, EditorEffectSlot, EditorGroup, EditorModRoute, EditorRack, EditorScriptSlot,
     EditorSnapshot, EditorZone,
@@ -62,23 +60,9 @@ pub(in crate::app) fn grid(t: &Tokens, cells: Vec<El>, across: usize) -> El {
     ui::down(t, rows).shrink(0)
 }
 
-/// Frames any open kit overlay menu (`*:menu`) inside `el` with [`ui::framed`], leaving scrims
-/// and anchors untouched.
-pub(in crate::app) fn frame_menu(t: &Tokens, mut el: El) -> El {
-    fn walk(t: &Tokens, el: &mut El) {
-        if el
-            .id
-            .as_ref()
-            .is_some_and(|i| i.as_str().ends_with(":menu"))
-        {
-            *el = ui::framed(t, std::mem::replace(el, row([])));
-        }
-        for child in &mut el.children {
-            walk(t, child);
-        }
-    }
-    walk(t, &mut el);
-    el
+/// `rows` with room at the right for the thumb of their scroll bar.
+fn beside_thumb(rows: El) -> El {
+    row![rows.flex(1.0).min_w(0), row![].w(SPACE).shrink(0)].align(Align::Stretch)
 }
 
 /// Converts a `(depth, color)` modulation pair from `widgets::mod_ring_for_target` at normalized

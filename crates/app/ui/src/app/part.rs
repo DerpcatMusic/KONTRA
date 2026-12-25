@@ -2,7 +2,7 @@
 
 use kontra_design::ui::{self, Plane, PressTone, SwitchKind, TextSize, TextTone};
 use kontra_design::{
-    CONTROL, Icon, SMALL, SPACE, TEXT, TIGHT, a11y_button, activated, edges, part_color,
+    CONTROL, Icon, SMALL, SPACE, TEXT, TIGHT, a11y_button, activated, edges, note_name, part_color,
 };
 use kontra_protocol::edit::EditorPillar;
 use kontra_ui_model::{Kind, PageRef};
@@ -17,9 +17,7 @@ use morf_kit_overlay::{
     MenuItem, MenuPlace, action_menu_at, context_menu, heading, item, separator,
 };
 
-use super::editor::frame_menu;
 use super::{Action, App, FACE_SCALES, Part, PartTab, View};
-use crate::keyboard::note_name;
 use crate::{input, view};
 
 #[derive(Default)]
@@ -100,7 +98,7 @@ pub(super) fn header_context_menu(ui: &mut Ui, app: &mut App, out: &mut Vec<Acti
         &mut open,
         rows,
     );
-    let el = frame_menu(&t, el);
+    let el = ui::frame_menu(&t, el);
     if let Some(action) = picked {
         match action {
             PartHeaderCtxAction::Reveal(path) => out.push(Action::RevealPath(path)),
@@ -202,7 +200,7 @@ fn build_cc_learn_menu(
         &mut open,
         rows,
     );
-    let el = frame_menu(t, el);
+    let el = ui::frame_menu(t, el);
     if let Some(act) = picked.and_then(|pick| actions.into_iter().nth(pick)) {
         out.push(act);
     }
@@ -930,7 +928,7 @@ pub(super) fn articulations(
             if !open {
                 v.menu = None;
             }
-            menus.push(frame_menu(t, menu_el));
+            menus.push(ui::frame_menu(t, menu_el));
         }
 
         let grip_el = stack![s2_glyph(t, S2Icon::DragHandle, t.tone(Tone::Dim), TEXT).centered()]

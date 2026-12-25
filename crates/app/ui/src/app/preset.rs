@@ -1,10 +1,10 @@
 //! The player's own presets in a part's More menu: Save, Save as, Rename and Delete.
 
 use kontra_design::ui::{self, PressTone, TextSize, TextTone};
+use kontra_design::{htight, vgroup};
 use morf::prelude::*;
 
 use super::{Action, App, Sheet};
-use crate::kit::{htight, vgroup};
 
 /// The folder the player's own presets are listed in, by each library's.
 pub const USER: &str = "User/";

@@ -12,7 +12,7 @@ use kontra_design::icons::Icon;
 use kontra_design::ui::{
     self, ParamKind, Plane, PressTone, STRIP_CHROME, StripView, SwitchKind, TextSize, TextTone,
 };
-use kontra_design::{CONTROL, MARK, SPACE, TEXT, TIGHT, a11y_button};
+use kontra_design::{CONTROL, HAIR, MARK, SPACE, TEXT, TIGHT, a11y_button};
 use kontra_protocol::edit::{
     EditOp, EditScope, EditorBus, EditorEffectSlot, EditorGroup, EditorParam, EditorRack,
     EditorSelection, EditorSnapshot,
@@ -29,10 +29,10 @@ use morf_kit_mod::{
 use morf_kit_overlay::{MenuItem, MenuPlace, action_menu_at, heading, item, separator};
 
 use super::super::Action;
-use super::mapping_wave::{beside_thumb, columns, pairs};
-use super::modulation::{CURVE_WASH, choice, framed_menu, plot, typed};
+use super::beside_thumb;
+use super::modulation::{CURVE_WASH, choice, plot, typed};
 use super::widgets::{
-    WorkbenchUiState, bus_color, drag_tx_id, emit_edit, format_pan, is_q, mod_ring_for_target,
+    WorkbenchUiState, bus_color, drag_tx_id, emit_edit, format_pan, is_spoken, mod_ring_for_target,
     selected_group, source_slot, strongest_mod_route,
 };
 use crate::meter;
@@ -128,7 +128,7 @@ pub(super) fn view(
     let page = ui::down(t, [channels, scope, rack.grow(1.0)])
         .min_h(pane)
         .shrink(0);
-    let page = ui::region(t, Plane::Stage, beside_thumb(t, page))
+    let page = ui::region(t, Plane::Stage, beside_thumb(page))
         .max_h(pane)
         .scroll_y()
         .id(format!("ed-{part}-fxc-scroll"))
@@ -691,7 +691,7 @@ impl Rack<'_> {
                 Some(FxMenuChoice::Clear) => self.edit(EditOp::RemoveEffect { scope, slot }, out),
                 None => {}
             }
-            framed_menu(t, menu, &pick_id)
+            ui::frame_menu(t, menu)
         });
 
         let number = fact(t, &slot_name(self.rack, slot));
@@ -921,16 +921,6 @@ impl Rack<'_> {
         }
         Some(badge)
     }
-}
-
-/// Whether a reading is a number one would say, a time, a frequency, a pitch or a ratio.
-fn is_spoken(name: &str, readout: &str) -> bool {
-    let unit = readout.trim_start_matches(|c: char| !c.is_alphabetic() && c != '\u{b0}');
-    is_q(name)
-        || matches!(
-            unit,
-            "ms" | "s" | "Hz" | "kHz" | "st" | "ct" | "x" | "\u{b0}"
-        )
 }
 
 fn fact(t: &Tokens, s: &str) -> El {
@@ -2035,23 +2025,38 @@ fn compute_modulation_curve(kind: &str, params: &[EditorParam], n_pts: usize) ->
     }
 }
 
-// The forwarding shims in `mapping_wave` have no user left. They go in the close-out that owns that
-// file, and this with them.
-const _: () = {
-    use super::mapping_wave as shim;
-    type Els = [El; 1];
-    type Drag =
-        fn(&mut Ui, &Tokens, Id, &str, f64, (f64, f64, f64, usize), &str) -> (El, f64, bool);
-    let _: Drag = shim::compact_drag;
-    let _: fn(Els) -> El = shim::panes;
-    let _: fn(&Tokens, Els) -> El = shim::stacked;
-    let _: fn(&Tokens) -> f32 = shim::head_h;
-    let _: fn(&Tokens, Els, Els) -> El = shim::head;
-    let _: fn(&Tokens, Els) -> El = shim::flush_well;
-    let _: fn(&Tokens, String, Tone) -> El = shim::caption;
-    let _: fn(&Tokens, String, Tone) -> El = shim::mono;
-    let _: fn(&mut Ui, &Tokens, Id, &str, &str) -> (El, bool) = shim::icon_btn;
-};
+/// `items` two to a row, one seam between neighbours.
+fn pairs(t: &Tokens, items: impl IntoIterator<Item = El>) -> El {
+    let mut items = items.into_iter();
+    let mut rows = Vec::new();
+    while let Some(a) = items.next() {
+        let pair = [Some(a), items.next()];
+        rows.push(ui::across(
+            t,
+            pair.into_iter().flatten().map(|el| el.flex(1.0).min_w(0)),
+        ));
+    }
+    ui::down(t, rows)
+}
+
+/// `items` in equal columns no narrower than `min_w`, which scroll sideways when they do not fit.
+fn columns(ui: &Ui, t: &Tokens, id: String, min_w: f32, items: Vec<El>) -> El {
+    let n = items.len().max(1) as f32;
+    let room = ui.rect(&id).map_or(0.0, |r| r.w) - (n - 1.0) * HAIR;
+    let w = (room / n).max(min_w);
+    ui::across(
+        t,
+        items.into_iter().map(|el| {
+            row![el.flex(1.0).min_w(0)]
+                .align(Align::Stretch)
+                .w(w)
+                .shrink(0)
+        }),
+    )
+    .min_w(0)
+    .scroll_x()
+    .id(id)
+}
 
 // --- Unit Tests: Mathematical DSP Curves and the view's wiring ---
 
