@@ -1106,11 +1106,13 @@ pub(crate) const KONTAKT_DB: f32 = 20.0 * std::f32::consts::LOG10_2 / 6.0;
 ///
 /// The caller passes the saved attack and release ms unscaled;
 /// each mode turns them into its own ballistics, given here as time
-/// constants: Pro clamps attack to 0.1..=10 ms as a low-pass at `1000/ms` Hz
-/// and release to 10..=1000 ms as a halving time; Enhanced (core [ref])
-/// runs a two-pole detector at `2513.2/max(ms, 1)` rad/s with damping 1.8 and
-/// a peak hold falling by `1778.3/max(ms, 50)` per second; Classic (core
-/// [ref]) steps by `0.625^(1/n)` and `(1/3)^(1/n)` over the n frames.
+/// constants: Pro clamps attack to 0.1..=10 ms as a 2nd-order critically-damped
+/// RBJ low-pass at `1000/ms` Hz (damping `0.91`, 63% step-response time
+/// constant `2.025·ms / 2π`) and release to 10..=1000 ms as a halving time
+/// (`ms / ln 2`), with a 12 Kontakt-dB quadratic knee (`12·KONTAKT_DB` true dB);
+/// Enhanced (core [ref]) runs a two-pole detector at `2513.2/max(ms, 1)` rad/s
+/// with damping 1.8 and a peak hold falling by `1778.3/max(ms, 50)` per second;
+/// Classic (core [ref]) steps by `0.625^(1/n)` and `(1/3)^(1/n)` over the n frames.
 pub(crate) fn compressor(
     mode: i32,
     threshold_db: f32,
@@ -1119,6 +1121,7 @@ pub(crate) fn compressor(
     release_ms: f32,
     link: bool,
 ) -> ir::Compressor {
+    const PRO_RBJ_STEP_SCALE: f32 = 2.025 / std::f32::consts::TAU;
     let r = r.clamp(0.0, 1.0);
     let (attack_ms, release_ms) = match mode {
         0 => (
@@ -1127,14 +1130,14 @@ pub(crate) fn compressor(
         ),
         1 => (attack_ms.max(1.0), release_ms.max(0.0)),
         _ => (
-            attack_ms.clamp(0.1, 10.0) / std::f32::consts::TAU,
+            attack_ms.clamp(0.1, 10.0) * PRO_RBJ_STEP_SCALE,
             release_ms.clamp(10.0, 1000.0) / std::f32::consts::LN_2,
         ),
     };
     let (ratio, knee_db, detector) = match mode {
         0 => (1.0 / r.max(1e-3), 12.0, ir::Detector::Trigger),
         1 => (1.0 / r.max(1e-4), 0.0, ir::Detector::Enhanced),
-        _ => (1.0 / r.max(1e-3), 12.0, ir::Detector::Input),
+        _ => (1.0 / r.max(1e-4), 12.0 * KONTAKT_DB, ir::Detector::Input),
     };
     ir::Compressor {
         threshold_db: threshold_db * KONTAKT_DB,
@@ -1353,7 +1356,9 @@ mod tests {
         let c = compressor(2, -20.0, 0.25, std::f32::consts::TAU, 69.3, false);
         assert!((c.ratio - 4.0).abs() < 1e-4);
         assert!((c.makeup() - 9.99).abs() < 1e-3);
-        assert!((c.attack_ms - 1.0).abs() < 1e-3 && (c.release_ms - 100.0).abs() < 0.1);
+        // Mode 2 (Pro): 2nd-order RBJ smoother (fc = 1000/att_ms, zeta = 0.91) has
+        // 63%-step time constant 2.025/TAU * att_ms (= 2.025 ms at att_ms = TAU).
+        assert!((c.attack_ms - 2.025).abs() < 1e-3 && (c.release_ms - 100.0).abs() < 0.1);
         assert!(c.link);
         assert!(!compressor(1, -20.0, 0.25, 1.0, 100.0, false).link);
         // Pro's make-up follows a later threshold or ratio edit.
@@ -1708,5 +1713,36 @@ mod tests {
         let lfo_f = step_mod_lfo_oneshot(&synced_step, ir::Clock::Free)
             .expect("synced free one-shot step mod");
         assert_eq!(lfo_f.clock, ir::Clock::FreeOneShot);
+    }
+
+    #[test]
+    fn pro_compressor_mode2_law_matches_rbj_attack_halving_release_and_kontakt_db_knee() {
+        let c = compressor(2, -18.0, 0.25, 4.0, 120.0, false);
+        let expected_att = 4.0 * (2.025 / std::f32::consts::TAU);
+        let expected_rel = 120.0 / std::f32::consts::LN_2;
+        assert!(
+            (c.attack_ms - expected_att).abs() < 1e-5,
+            "att={} vs {expected_att}",
+            c.attack_ms
+        );
+        assert!(
+            (c.release_ms - expected_rel).abs() < 1e-4,
+            "rel={} vs {expected_rel}",
+            c.release_ms
+        );
+        assert!(
+            (c.knee_db - 12.0 * KONTAKT_DB).abs() < 1e-5,
+            "knee_db={}",
+            c.knee_db
+        );
+        assert!((c.ratio - 4.0).abs() < 1e-5);
+        assert!(c.link);
+        assert_eq!(c.link_mode, ir::CompLinkMode::StereoMax);
+        assert!((c.makeup_slope - 0.666 / KONTAKT_DB).abs() < 1e-5);
+        // Attack clamps to [0.1, 10.0] ms and release to [10.0, 1000.0] ms in Pro mode.
+        let clamped_hi = compressor(2, -12.0, 0.0, 50.0, 5000.0, true);
+        assert!((clamped_hi.attack_ms - 10.0 * (2.025 / std::f32::consts::TAU)).abs() < 1e-5);
+        assert!((clamped_hi.release_ms - 1000.0 / std::f32::consts::LN_2).abs() < 1e-3);
+        assert!((clamped_hi.ratio - 10_000.0).abs() < 1.0);
     }
 }

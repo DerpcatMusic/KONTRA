@@ -89,12 +89,6 @@ impl<'a> Impulses<'a> {
             _ => return None,
         };
         let name = self.file(index)?;
-        let float_vec = |n: usize| match fields.get(n).map(|f| &f.value) {
-            Some(EffectValue::Floats(v)) if v.len() >= 2 && v.iter().all(|x| x.is_finite()) => {
-                Some(v.as_slice())
-            }
-            _ => None,
-        };
         // The size setter [ref] keeps only sizes in 0.5..=1.5.
         let size = |n: usize| float(n).filter(|s| (0.5..=1.5).contains(s)).unwrap_or(1.0);
         // S.Rate runs the wet path at rate/d between a resampler pair
@@ -136,9 +130,7 @@ impl<'a> Impulses<'a> {
             crossover,
         });
         let envelope = if flag(14) {
-            let knots = float_vec(15)
-                .zip(float_vec(16))
-                .map(|(x, db)| pack_envelope_knots(x, db));
+            let knots = read_envelope_curves(public).map(|(x, db)| pack_envelope_knots(&x, &db));
             if knots.is_none() {
                 lost("impulse response envelope");
             }
@@ -329,6 +321,37 @@ pub(crate) fn script_knobs() -> [(&'static str, ir::KnobTarget, ir::Law); 10] {
     ]
 }
 
+/// Reads the two counted `f32` IR volume-envelope curves (`x` time fractions and `db` levels,
+/// up to 8 points each) directly from a Convolution (`0x16` v`0x60`/`0x70`) public payload.
+///
+/// Binary prefix before the curves is 45 bytes: `f32` (S.Rate) + `i32` (block) + `8×f32`
+/// (predelay, early/late size/lo/hi, crossover) + `5×u8` (flags). `EffectParameters::read`
+/// only surfaces depth-0 fields and omits these nested curves, so reading them directly
+/// preserves the saved IR envelope.
+fn read_envelope_curves(public: &[u8]) -> Option<(Vec<f32>, Vec<f32>)> {
+    const CURVES_OFFSET: usize = 45;
+    const MAX_POINTS: usize = 8;
+    let mut pos = CURVES_OFFSET;
+    let mut read_curve = || -> Option<Vec<f32>> {
+        let raw_count = u32::from_le_bytes(public.get(pos..pos + 4)?.try_into().ok()?);
+        pos += 4;
+        let count = usize::try_from(raw_count).ok()?.min(MAX_POINTS);
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            let v = f32::from_le_bytes(public.get(pos..pos + 4)?.try_into().ok()?);
+            pos += 4;
+            if !v.is_finite() {
+                return None;
+            }
+            out.push(v);
+        }
+        Some(out)
+    };
+    let x = read_curve()?;
+    let db = read_curve()?;
+    (x.len() >= 2 && db.len() >= 2).then_some((x, db))
+}
+
 /// Packs arbitrary-length `(x, db)` IR envelope vectors (2..=N points) into 8
 /// sorted `[time_frac, db]` knots for [`ir::Impulse::envelope`].
 pub(crate) fn pack_envelope_knots(x: &[f32], db: &[f32]) -> [[f32; 2]; 8] {
@@ -398,5 +421,42 @@ mod tests {
         assert!((knots[1][1] - 0.0).abs() < 1e-6);
         assert!((knots[7][0] - 1.0).abs() < 1e-6);
         assert!((knots[7][1] - (-24.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn read_envelope_curves_parses_real_convolution_payload() {
+        let mut pub_bytes = Vec::new();
+        pub_bytes.extend(1.0f32.to_le_bytes()); // S.Rate
+        pub_bytes.extend(1024i32.to_le_bytes()); // block size
+        for v in [0.0f32, 1.0, 20.0, 20_000.0, 1.0, 20.0, 20_000.0, -1.0] {
+            pub_bytes.extend(v.to_le_bytes());
+        }
+        pub_bytes.extend([0u8, 1, 1, 0, 1]); // flags: auto_gain + preserve_len + envelope=1
+        assert_eq!(pub_bytes.len(), 45);
+        let xs = [0.0f32, 0.25, 0.6, 1.0];
+        let dbs = [-24.0f32, 0.0, -6.0, -48.0];
+        pub_bytes.extend((xs.len() as u32).to_le_bytes());
+        for v in xs {
+            pub_bytes.extend(v.to_le_bytes());
+        }
+        pub_bytes.extend((dbs.len() as u32).to_le_bytes());
+        for v in dbs {
+            pub_bytes.extend(v.to_le_bytes());
+        }
+        pub_bytes.extend(0i32.to_le_bytes()); // file index
+
+        // Verify EffectParameters::read accepts the payload and read_envelope_curves extracts it.
+        assert!(
+            EffectParameters::read(0x16, 0x70, &pub_bytes)
+                .unwrap()
+                .is_some()
+        );
+        let (got_x, got_db) = read_envelope_curves(&pub_bytes).expect("envelope curves");
+        assert_eq!(got_x, xs);
+        assert_eq!(got_db, dbs);
+        let packed = pack_envelope_knots(&got_x, &got_db);
+        assert!((packed[0][1] - (-24.0)).abs() < 1e-6);
+        assert!((packed[1][1] - 0.0).abs() < 1e-6);
+        assert!((packed[7][1] - (-48.0)).abs() < 1e-6);
     }
 }

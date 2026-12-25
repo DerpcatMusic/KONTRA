@@ -2205,8 +2205,8 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | done | `kontakt.dsp.distortion.ir` | Distortion: in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #777 | 2026-12-08 |  |
 | done | `kontakt.dsp.distortion.driven` | Distortion: driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #777 | 2026-12-08 |  |
 | tested | `kontakt.dsp.distortion.measured` | Distortion: output vs oracle | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #362 | 2026-11-26 | [black-box-lut/scalar-spot] max 0.35 dB (distortion_matches_kontakt_oracle_tube_and_dc_blocker) |
-| done | `kontakt.dsp.lo_fi.ir` | Lo-Fi: in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #434 | 2026-12-01 |  |
-| done | `kontakt.dsp.lo_fi.driven` | Lo-Fi: driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #434 | 2026-12-01 |  |
+| done | `kontakt.dsp.lo_fi.ir` | Lo-Fi: in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #1354 | 2026-12-25 |  |
+| done | `kontakt.dsp.lo_fi.driven` | Lo-Fi: driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #1354 | 2026-12-25 |  |
 | tested | `kontakt.dsp.lo_fi.measured` | Lo-Fi: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | [physics/scalar-spot] max 0.5 dB (fx_06_lo_fi_l2) |
 | done | `kontakt.dsp.skreamer.ir` | Skreamer: in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #192 | 2026-11-24 |  |
 | done | `kontakt.dsp.skreamer.driven` | Skreamer: driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #192 | 2026-11-24 |  |
@@ -2235,8 +2235,8 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | done | `kontakt.dsp.bass_invader.ir` | Bass Invader: in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #777 | 2026-12-08 |  |
 | done | `kontakt.dsp.bass_invader.driven` | Bass Invader: driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #777 | 2026-12-08 |  |
 | tested | `kontakt.dsp.bass_invader.measured` | Bass Invader: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | [physics/scalar-spot] max 0.5 dB (fx_15_bass_invader_l2) |
-| done | `kontakt.dsp.cat.ir` | Cat: in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #363 | 2026-11-26 |  |
-| done | `kontakt.dsp.cat.driven` | Cat: driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #363 | 2026-11-26 |  |
+| done | `kontakt.dsp.cat.ir` | Cat: in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #1354 | 2026-12-25 |  |
+| done | `kontakt.dsp.cat.driven` | Cat: driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #1354 | 2026-12-25 |  |
 | tested | `kontakt.dsp.cat.measured` | Cat: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | [physics/scalar-spot] max 0.5 dB (fx_16_cat_l2) |
 | done | `kontakt.dsp.dstortion.ir` | DStortion: in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #192 | 2026-11-24 |  |
 | done | `kontakt.dsp.dstortion.driven` | DStortion: driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #192 | 2026-11-24 |  |

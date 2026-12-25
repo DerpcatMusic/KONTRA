@@ -298,7 +298,7 @@ pub(crate) fn compressor_knobs(mode: i32, saved: [f32; 4], link: bool) -> Vec<Sl
 }
 
 /// 1/2/3-band EQ saved Hz, octaves and dB laws (probes/eq_knob_laws.lua).
-const EQ_SAVED: [ir::Law; 3] = [
+pub(crate) const EQ_SAVED: [ir::Law; 3] = [
     ir::Law::Exp {
         lo: 20.0,
         hi: 20_000.0,
@@ -624,33 +624,40 @@ pub fn slot_types() -> Vec<ir::SlotType> {
         crate::effects::transparent_limiter_init_model(0.0, 0.5, 1.0),
     );
 
-    // Missing EQ 1-Band (22), EQ 2-Band (23), Formant I/II (90/91), and all Legacy filters.
+    // EQ 1-Band (22), EQ 2-Band (23), Formant I/II (90/91) with live KnobModels, and all Legacy filters.
     for (id, n_bands) in [(22, 1usize), (23, 2usize)] {
+        let slice = saved.get(..n_bands).unwrap_or(&[]);
         let mut eq_bands = [ir::Bell::FLAT; 4];
-        for (dst, &[hz, octaves, db]) in eq_bands.iter_mut().zip(saved.iter().take(n_bands)) {
+        for (dst, &[hz, octaves, db]) in eq_bands.iter_mut().zip(slice) {
             *dst = crate::laws::eq_band(hz, octaves, db).unwrap_or(ir::Bell::FLAT);
         }
-        types.push(ty(
-            id,
-            true,
-            id,
-            Some(unit(ir::EffectKind::Eq(eq_bands))),
-            eq_knobs(saved.get(..n_bands).unwrap_or(&[])).into(),
-        ));
+        types.push(ir::SlotType {
+            model: Some(crate::effects::eq_init_model(slice)),
+            ..ty(
+                id,
+                true,
+                id,
+                Some(unit(ir::EffectKind::Eq(eq_bands))),
+                eq_knobs(slice).into(),
+            )
+        });
     }
     for (id, set) in [(90, ir::VowelSet::First), (91, ir::VowelSet::Second)] {
-        types.push(ty(
-            id,
-            true,
-            id,
-            Some(unit(ir::EffectKind::Formant(ir::Formant {
-                talk: 0.5,
-                sharp: 0.5,
-                size: 0.5,
-                set,
-            }))),
-            [].into(),
-        ));
+        types.push(ir::SlotType {
+            model: Some(crate::effects::formant_init_model(set, 0.5, 0.5, 0.5)),
+            ..ty(
+                id,
+                true,
+                id,
+                Some(unit(ir::EffectKind::Formant(ir::Formant {
+                    talk: 0.5,
+                    sharp: 0.5,
+                    size: 0.5,
+                    set,
+                }))),
+                [].into(),
+            )
+        });
     }
     for legacy_id in [2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 16, 17] {
         if let Some(f) = crate::laws::filter(legacy_id, 0.5, 0.0, 0.0) {
@@ -1189,6 +1196,47 @@ mod tests {
             assert!((row("$ENGINE_PAR_LIM_IN_GAIN").eval(x) - db).abs() < 1e-3);
             let got = row("$ENGINE_PAR_LIM_RELEASE").eval(x);
             assert!((got / ms - 1.0).abs() < 1e-3, "{x}: {got} vs {ms}");
+        }
+    }
+
+    #[test]
+    fn eq1_eq2_and_formant_slot_types_carry_live_knob_models() {
+        let types = slot_types();
+        for (id, expected_knobs) in [(22, 3usize), (23, 6usize), (90, 2usize), (91, 2usize)] {
+            let slot = types
+                .iter()
+                .find(|t| t.id == id && t.subtype)
+                .unwrap_or_else(|| panic!("missing subtype {id}"));
+            let model = slot
+                .model
+                .as_ref()
+                .unwrap_or_else(|| panic!("subtype {id} missing live KnobModel"));
+            assert_eq!(model.knobs.len(), expected_knobs, "subtype {id}");
+            let base = slot.effect.as_ref().expect("slot effect");
+            let built = model
+                .build(&model.saved)
+                .unwrap_or_else(|| panic!("subtype {id} failed initial build"));
+            match (&built, &base.kind) {
+                (ir::EffectKind::Eq(a), ir::EffectKind::Eq(b)) => {
+                    for (ba, bb) in a.iter().zip(b) {
+                        assert_eq!(ba.shape, bb.shape, "subtype {id}");
+                        assert!((ba.hz - bb.hz).abs() < 1e-3, "subtype {id} hz");
+                        assert!((ba.q - bb.q).abs() < 1e-5, "subtype {id} q");
+                        assert!((ba.gain_db - bb.gain_db).abs() < 1e-4, "subtype {id} db");
+                    }
+                }
+                _ => assert_eq!(built, base.kind, "subtype {id} initial build mismatch"),
+            }
+
+            let mut moved = model.saved.to_vec();
+            moved[0] = (moved[0] + 0.35).rem_euclid(1.0);
+            let updated = model
+                .build_effect(&moved, base)
+                .unwrap_or_else(|| panic!("subtype {id} failed live build_effect"));
+            assert_ne!(
+                updated.kind, base.kind,
+                "subtype {id} live knob move must alter effect"
+            );
         }
     }
 }

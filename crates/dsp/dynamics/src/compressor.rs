@@ -42,6 +42,10 @@ pub enum Detector {
     /// signed-mean stereo link, 2 dB soft knee, and optional dual-stage
     /// program-dependent auto-release.
     Bus { auto_release: bool },
+    /// Feed-forward 32-frame lookahead peak window (33-frame max), 12 dB
+    /// quadratic soft knee, instant-attack / halving-time release follower,
+    /// and 2nd-order critically-damped RBJ low-pass envelope smoother.
+    Lookahead,
 }
 
 /// Bus-compressor one-pole decay coefficient `min(1, exp(ln(0.8) / (ms * 0.001 * rate)))`.
@@ -113,6 +117,75 @@ struct BusState {
     slow_db: f32,
 }
 
+const LOOKAHEAD_FRAMES: usize = 32;
+
+#[derive(Clone, Copy, Debug)]
+struct LookaheadState {
+    delay: [[f32; 2]; LOOKAHEAD_FRAMES],
+    peak_win: [f32; LOOKAHEAD_FRAMES],
+    pos: usize,
+    env_db: f32,
+    lpf_x: [f32; 2],
+    lpf_y: [f32; 2],
+    rel_coeff: f32,
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+}
+
+impl Default for LookaheadState {
+    fn default() -> Self {
+        Self {
+            delay: [[0.0; 2]; LOOKAHEAD_FRAMES],
+            peak_win: [0.0; LOOKAHEAD_FRAMES],
+            pos: 0,
+            env_db: 0.0,
+            lpf_x: [0.0; 2],
+            lpf_y: [0.0; 2],
+            rel_coeff: 0.0,
+            b0: 1.0,
+            b1: 0.0,
+            b2: 0.0,
+            a1: 0.0,
+            a2: 0.0,
+        }
+    }
+}
+
+impl LookaheadState {
+    fn configure(&mut self, attack_ms: f32, release_ms: f32, rate: f32) {
+        let att_ms = finite_or(attack_ms, 0.1, 1.0).clamp(0.1, 10.0);
+        let rel_ms = finite_or(release_ms, 10.0, 100.0).clamp(10.0, 1000.0);
+        let rel_frames = (rel_ms * 0.001 * rate).max(1.0);
+        self.rel_coeff = std::f32::consts::LN_2 / rel_frames;
+
+        // 2nd-order RBJ low-pass at fc = 1000 / att_ms Hz with damping 0.91
+        // (slightly overdamped for click-free, overshoot-free gain smoothing).
+        let fc = (1000.0 / att_ms).clamp(10.0, 0.45 * rate);
+        let w0 = std::f32::consts::TAU * fc / rate;
+        let (s, c) = w0.sin_cos();
+        let alpha = s * 0.91;
+        let inv_a0 = 1.0 / (1.0 + alpha);
+        let b1 = (1.0 - c) * inv_a0;
+        self.b0 = 0.5 * b1;
+        self.b1 = b1;
+        self.b2 = 0.5 * b1;
+        self.a1 = -2.0 * c * inv_a0;
+        self.a2 = (1.0 - alpha) * inv_a0;
+    }
+
+    fn reset(&mut self) {
+        self.delay = [[0.0; 2]; LOOKAHEAD_FRAMES];
+        self.peak_win = [0.0; LOOKAHEAD_FRAMES];
+        self.pos = 0;
+        self.env_db = 0.0;
+        self.lpf_x = [0.0; 2];
+        self.lpf_y = [0.0; 2];
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Compressor {
     s: Settings,
@@ -134,6 +207,10 @@ pub struct Compressor {
     /// `[rms, auto_fast_rel, auto_slow_att, auto_slow_rel]`.
     bus_fixed: [f32; 4],
     bus: [BusState; 2],
+    /// Heap-allocated only when constructed with [`Detector::Lookahead`] so
+    /// per-voice compressors stay compact inside `voice_rack::Kind` with zero
+    /// note-on heap allocation.
+    lookahead: Option<Box<LookaheadState>>,
     key: f32,
     keyed: [[f32; 2]; 2],
 }
@@ -165,6 +242,8 @@ impl Compressor {
             bus_release: 0.0,
             bus_fixed: Self::bus_fixed_for(rate),
             bus: [BusState::default(); 2],
+            lookahead: (s.detector == Detector::Lookahead)
+                .then(|| Box::new(LookaheadState::default())),
             key: 0.0,
             keyed: [[0.0; 2]; 2],
         };
@@ -246,6 +325,10 @@ impl Compressor {
         } else if matches!(s.detector, Detector::Bus { .. }) {
             self.bus_attack = bus_coeff(finite_or(s.attack_ms, 0.05, 10.0), rate_u32);
             self.bus_release = bus_coeff(finite_or(s.release_ms, 1.0, 100.0), rate_u32);
+        } else if s.detector == Detector::Lookahead
+            && let Some(la) = self.lookahead.as_mut()
+        {
+            la.configure(s.attack_ms, s.release_ms, rate);
         }
     }
 
@@ -284,6 +367,11 @@ impl Compressor {
             Detector::Trigger => return self.trigger_inner(io, sidechain),
             Detector::Enhanced => return self.enhanced_inner(io, sidechain),
             Detector::Bus { auto_release } => return self.bus_inner(io, sidechain, auto_release),
+            Detector::Lookahead => {
+                if self.lookahead.is_some() {
+                    return self.lookahead_inner(io, sidechain);
+                }
+            }
             Detector::Input | Detector::Output => {}
         }
         if self.reduction == [0.0; 2]
@@ -550,6 +638,85 @@ impl Compressor {
         }
     }
 
+    fn lookahead_inner(&mut self, io: &mut [[f32; 2]], sidechain: Option<&[[f32; 2]]>) {
+        let mix = self.s.mix.clamp(0.0, 1.0);
+        let (dry, makeup) = (1.0 - mix, self.makeup);
+        let thr_db = self.s.threshold_db;
+        let slope = 1.0 - 1.0 / self.s.ratio.max(1.0);
+        let knee = self.s.knee_db.max(0.0);
+        let half_w = 0.5 * knee;
+        let inv_half_w = if half_w > 0.0 { 1.0 / half_w } else { 0.0 };
+        let has_hp = self.key != 0.0;
+
+        for (i, frame) in io.iter_mut().enumerate() {
+            let [kl, kr] = self.detect_frame(*frame, sidechain, i, has_hp);
+            let cur_peak = kl.abs().max(kr.abs());
+            let Some(la) = self.lookahead.as_deref_mut() else {
+                return;
+            };
+            let idx = la.pos;
+            let delayed = if let Some(slot) = la.delay.get_mut(idx) {
+                let prev = *slot;
+                *slot = *frame;
+                prev
+            } else {
+                *frame
+            };
+
+            // 33-frame sliding peak window: max over stored 32 frames and current sample.
+            let mut win_max = cur_peak;
+            for &p in &la.peak_win {
+                if p > win_max {
+                    win_max = p;
+                }
+            }
+            if let Some(slot) = la.peak_win.get_mut(idx) {
+                *slot = cur_peak;
+            }
+            la.pos = (idx + 1) & (LOOKAHEAD_FRAMES - 1);
+
+            let over_db = gain_to_db_f32(win_max.max(1e-12)) - thr_db;
+            let knee_out = if half_w > 0.0 {
+                let u = (over_db + half_w).max(0.0) * inv_half_w;
+                let v = u.min(2.0);
+                (u - (v - 0.25 * v * v)) * half_w
+            } else {
+                over_db.max(0.0)
+            };
+
+            // Instant attack into linear-in-dB halving release follower.
+            let diff = knee_out - la.env_db;
+            la.env_db = if diff <= 0.0 {
+                la.env_db + diff * la.rel_coeff
+            } else {
+                knee_out
+            };
+            if la.env_db < 1e-12 {
+                la.env_db = 0.0;
+            }
+
+            // 2nd-order RBJ low-pass smoothing controlled by attack_ms.
+            let x0 = la.env_db;
+            let y0 = la.b0 * x0 + la.b1 * la.lpf_x[0] + la.b2 * la.lpf_x[1]
+                - la.a1 * la.lpf_y[0]
+                - la.a2 * la.lpf_y[1];
+            let y0 = if y0 > 1e-12 && y0.is_finite() {
+                y0
+            } else {
+                0.0
+            };
+            la.lpf_x = [x0, la.lpf_x[0]];
+            la.lpf_y = [y0, la.lpf_y[0]];
+
+            let gr_db = y0 * slope;
+            let g = db_to_gain_f32(-gr_db);
+            self.reduction = [gr_db, gr_db];
+            let mut out = delayed;
+            apply_wet(&mut out, [g, g], makeup, mix, dry);
+            *frame = out;
+        }
+    }
+
     /// Current gain reduction, dB, per channel.
     #[must_use]
     pub fn reduction(&self) -> [f32; 2] {
@@ -583,6 +750,9 @@ impl Compressor {
         self.envelope = [0.0; 2];
         self.enh = [EnhancedState::default(); 2];
         self.bus = [BusState::default(); 2];
+        if let Some(la) = self.lookahead.as_mut() {
+            la.reset();
+        }
         self.keyed = [[0.0; 2]; 2];
     }
 }
@@ -638,5 +808,111 @@ mod tests {
                 assert_eq!(linked.keyed, independent.keyed);
             }
         }
+    }
+
+    #[test]
+    fn lookahead_detector_matches_f64_oracle_and_tames_transients() {
+        let rate = 48_000u32;
+        let s = Settings {
+            threshold_db: -18.0,
+            ratio: 4.0,
+            knee_db: 12.0,
+            attack_ms: 2.0,
+            release_ms: 80.0,
+            makeup_db: 0.0,
+            link: true,
+            mix: 1.0,
+            detector: Detector::Lookahead,
+            sidechain_hz: None,
+        };
+        let mut comp = Compressor::new(s, rate);
+        // Silence -> sharp full-scale transient burst -> silence.
+        let mut io: Vec<[f32; 2]> = (0..1024)
+            .map(|i| {
+                if (64..256).contains(&i) {
+                    [0.9, -0.4]
+                } else {
+                    [0.0, 0.0]
+                }
+            })
+            .collect();
+        let input = io.clone();
+        comp.process(&mut io);
+
+        // Independent f64 oracle of the 32-frame lookahead + 33-frame peak window + RBJ LPF.
+        let rate_f = f64::from(rate);
+        let rel_coeff = std::f64::consts::LN_2 / (80.0 * 0.001 * rate_f);
+        let w0 = std::f64::consts::TAU * (1000.0 / 2.0) / rate_f;
+        let (sn, cs) = w0.sin_cos();
+        let alpha = sn * 0.91;
+        let inv_a0 = 1.0 / (1.0 + alpha);
+        let b1 = (1.0 - cs) * inv_a0;
+        let (b0, b2) = (0.5 * b1, 0.5 * b1);
+        let (a1, a2) = (-2.0 * cs * inv_a0, (1.0 - alpha) * inv_a0);
+        let slope = 1.0 - 1.0 / 4.0;
+
+        let mut delay = [[0.0f64; 2]; 32];
+        let mut win = [0.0f64; 32];
+        let mut pos = 0usize;
+        let mut env_db = 0.0f64;
+        let mut lx = [0.0f64; 2];
+        let mut ly = [0.0f64; 2];
+        let mut max_err = 0.0f64;
+        let mut transient_peak = 0.0f32;
+
+        for (i, (&src, &got)) in input.iter().zip(&io).enumerate() {
+            let cur = f64::from(src[0]).abs().max(f64::from(src[1]).abs());
+            let delayed = delay[pos];
+            delay[pos] = [f64::from(src[0]), f64::from(src[1])];
+            let mut wmax = cur;
+            for &p in &win {
+                wmax = wmax.max(p);
+            }
+            win[pos] = cur;
+            pos = (pos + 1) & 31;
+
+            let over = 20.0 * wmax.max(1e-12).log10() - (-18.0);
+            let u = (over + 6.0).max(0.0) / 6.0;
+            let v = u.min(2.0);
+            let knee_out = (u - (v - 0.25 * v * v)) * 6.0;
+            let diff = knee_out - env_db;
+            env_db = if diff <= 0.0 {
+                env_db + diff * rel_coeff
+            } else {
+                knee_out
+            };
+            let y = (b0 * env_db + b1 * lx[0] + b2 * lx[1] - a1 * ly[0] - a2 * ly[1]).max(0.0);
+            lx = [env_db, lx[0]];
+            ly = [y, ly[0]];
+            let g = 10.0f64.powf(-(y * slope) / 20.0);
+            let want = [delayed[0] * g, delayed[1] * g];
+            max_err = max_err
+                .max((f64::from(got[0]) - want[0]).abs())
+                .max((f64::from(got[1]) - want[1]).abs());
+            if (96..288).contains(&i) {
+                transient_peak = transient_peak.max(got[0].abs());
+            }
+        }
+        assert!(max_err < 2e-4, "lookahead f64 oracle max_err={max_err}");
+        // Lookahead compresses the very first sample of the delayed burst (at i = 64 + 32 = 96).
+        assert!(
+            transient_peak < 0.35,
+            "32-frame lookahead must tame transient onset, peak={transient_peak}"
+        );
+        // Zero-lookahead Input detector lets the initial transient sample overshoot much higher.
+        let mut ff = Compressor::new(
+            Settings {
+                detector: Detector::Input,
+                ..s
+            },
+            rate,
+        );
+        let mut io_ff = input;
+        ff.process(&mut io_ff);
+        let ff_onset = io_ff[64][0].abs();
+        assert!(
+            transient_peak < ff_onset * 0.5,
+            "lookahead peak {transient_peak} should be < half of zero-lookahead onset {ff_onset}"
+        );
     }
 }

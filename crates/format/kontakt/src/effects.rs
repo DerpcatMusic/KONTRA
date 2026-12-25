@@ -134,8 +134,21 @@ impl ir::EffectModel for FnEffectModel {
     }
 }
 
+/// Builds Lo-Fi (`0x20`) applying optional integer hold-period truncation (saved flag byte 8).
+fn build_lofi(bits: f32, freq: f32, noise: f32, color: f32, trunc_period: bool) -> ir::EffectKind {
+    // When byte 8 is set and hold is active (< ACTIVE_BELOW), Kontakt truncates the
+    // hold period P = 1/freq to an integer `(int)P` before running the hold cadence.
+    let eff_freq = if trunc_period && freq.is_finite() && freq < 0.999_99 {
+        let p = (1.0 / freq.max(1e-6)).max(1.0).trunc();
+        if p <= 1.0 { 0.999_98 } else { 1.0 / p }
+    } else {
+        freq
+    };
+    crate::drive::lofi(bits, eff_freq, noise, color)
+}
+
 fx_modules! {
-    ID_LOFI (+52) => LOFI_MODULE { mod_id: 0x20, ver: (0, u32::MAX), name: "Lo-Fi", ty: 8, mix: InPlace, knobs: 2, build: |p| match *p { [n, c, b, f] => Some(crate::drive::lofi(b, f, n, c)), _ => None } },
+    ID_LOFI (+52) => LOFI_MODULE { mod_id: 0x20, ver: (0, u32::MAX), name: "Lo-Fi", ty: 8, mix: InPlace, knobs: 2, build: |p| match *p { [n, c, b, f] => Some(build_lofi(b, f, n, c, false)), [n, c, b, f, t] => Some(build_lofi(b, f, n, c, t >= 0.5)), _ => None } },
     ID_HILBERT_LIMITER (+53) => HILBERT_LIMITER_MODULE { mod_id: 0x5f, ver: (0x51, 0x51), name: "Hilbert Limiter", ty: 45, mix: InPlace, knobs: 3, build: |p| match *p { [t, r, c] => Some(ir::EffectKind::Limiter(crate::laws::transparent_limiter(t, r, c))), _ => None } },
     ID_LIMITER (+54) => LIMITER_MODULE { mod_id: 0x1c, ver: (0, u32::MAX), name: "Limiter", ty: 3, mix: InPlace, knobs: 0, build: |p| match *p { [g, r] => Some(ir::EffectKind::Limiter(crate::laws::limiter(g, r))), _ => None } },
     ID_INVERTER (+55) => INVERTER_MODULE { mod_id: 0x1a, ver: (0, u32::MAX), name: "Inverter", ty: 4, mix: InPlace, knobs: 2, build: |p| match *p { [ph, sw] => Some(ir::EffectKind::Invert { phase: ph >= 0.5, swap: sw >= 0.5 }), _ => None } },
@@ -261,6 +274,173 @@ static TRANSIENT_EFFECT_MODEL: FnEffectModel = FnEffectModel {
         Some(ir::Effect { kind, ..*current })
     },
 };
+
+const ID_EQ1: ir::ModelId = ir::ModelId(ir::ModelId::KONTAKT_BASE + 66);
+const ID_EQ2: ir::ModelId = ir::ModelId(ir::ModelId::KONTAKT_BASE + 67);
+const ID_FORMANT1: ir::ModelId = ir::ModelId(ir::ModelId::KONTAKT_BASE + 68);
+const ID_FORMANT2: ir::ModelId = ir::ModelId(ir::ModelId::KONTAKT_BASE + 69);
+
+const EQ1_KNOBS: [ir::SlotKnob; 3] = [
+    ir::SlotKnob::BandHz(0),
+    ir::SlotKnob::BandWidth(0),
+    ir::SlotKnob::BandGain(0),
+];
+const EQ2_KNOBS: [ir::SlotKnob; 6] = [
+    ir::SlotKnob::BandHz(0),
+    ir::SlotKnob::BandWidth(0),
+    ir::SlotKnob::BandGain(0),
+    ir::SlotKnob::BandHz(1),
+    ir::SlotKnob::BandWidth(1),
+    ir::SlotKnob::BandGain(1),
+];
+const FORMANT_KNOBS: [ir::SlotKnob; 2] = [ir::SlotKnob::Cutoff, ir::SlotKnob::Resonance];
+
+fn build_eq_bands(params: &[f32], n_bands: usize) -> Option<ir::EffectKind> {
+    if params.len() < n_bands * 3 {
+        return None;
+    }
+    let mut bands = [ir::Bell::FLAT; 4];
+    for (idx, dst) in bands.iter_mut().take(n_bands).enumerate() {
+        let base = idx * 3;
+        let (Some(&hz_x), Some(&bw_x), Some(&db_x)) =
+            (params.get(base), params.get(base + 1), params.get(base + 2))
+        else {
+            return None;
+        };
+        let hz = crate::script_knobs::EQ_SAVED[0].eval(hz_x.clamp(0.0, 1.0));
+        let octaves = crate::script_knobs::EQ_SAVED[1].eval(bw_x.clamp(0.0, 1.0));
+        let db = crate::script_knobs::EQ_SAVED[2].eval(db_x.clamp(0.0, 1.0));
+        *dst = crate::laws::eq_band(hz, octaves, db)?;
+    }
+    Some(ir::EffectKind::Eq(bands))
+}
+
+fn build_formant(params: &[f32]) -> Option<ir::EffectKind> {
+    let &[talk, sharp, size, set_f] = params else {
+        return None;
+    };
+    let set = if set_f >= 0.5 {
+        ir::VowelSet::Second
+    } else {
+        ir::VowelSet::First
+    };
+    Some(ir::EffectKind::Formant(ir::Formant {
+        talk: talk.clamp(0.0, 1.0),
+        sharp: sharp.clamp(0.0, 1.0),
+        size: size.clamp(0.0, 1.0),
+        set,
+    }))
+}
+
+static EQ1_EFFECT_MODEL: FnEffectModel = FnEffectModel {
+    build_fn: |p| build_eq_bands(p, 1),
+    effect_fn: |p, current| {
+        Some(ir::Effect {
+            kind: build_eq_bands(p, 1)?,
+            ..*current
+        })
+    },
+};
+
+static EQ2_EFFECT_MODEL: FnEffectModel = FnEffectModel {
+    build_fn: |p| build_eq_bands(p, 2),
+    effect_fn: |p, current| {
+        Some(ir::Effect {
+            kind: build_eq_bands(p, 2)?,
+            ..*current
+        })
+    },
+};
+
+static FORMANT_EFFECT_MODEL: FnEffectModel = FnEffectModel {
+    build_fn: build_formant,
+    effect_fn: |params, current| {
+        let &[talk, sharp, size, set_f] = params else {
+            return None;
+        };
+        let (eff_size, eff_set) = match current.kind {
+            ir::EffectKind::Formant(f) => (f.size, f.set),
+            _ => (
+                size.clamp(0.0, 1.0),
+                if set_f >= 0.5 {
+                    ir::VowelSet::Second
+                } else {
+                    ir::VowelSet::First
+                },
+            ),
+        };
+        Some(ir::Effect {
+            kind: ir::EffectKind::Formant(ir::Formant {
+                talk: talk.clamp(0.0, 1.0),
+                sharp: sharp.clamp(0.0, 1.0),
+                size: eff_size.clamp(0.0, 1.0),
+                set: eff_set,
+            }),
+            ..*current
+        })
+    },
+};
+
+/// 1-Band or 2-Band EQ (`22` / `23`) live [`ir::KnobModel`]: saved physical
+/// `[hz, octaves, db]` bands converted to normalized `0..=1` knob positions.
+pub(crate) fn eq_init_model(saved: &[[f32; 3]]) -> ir::KnobModel {
+    let n = saved.len().min(2);
+    let mut norm = Vec::with_capacity(n * 3);
+    for &[hz, octaves, db] in saved.iter().take(n) {
+        norm.push(crate::script_knobs::EQ_SAVED[0].invert(hz).clamp(0.0, 1.0));
+        norm.push(
+            crate::script_knobs::EQ_SAVED[1]
+                .invert(octaves)
+                .clamp(0.0, 1.0),
+        );
+        norm.push(crate::script_knobs::EQ_SAVED[2].invert(db).clamp(0.0, 1.0));
+    }
+    if n <= 1 {
+        if norm.is_empty() {
+            norm.extend([0.5, 0.5, 0.5]);
+        }
+        ir::register_model(ID_EQ1, &EQ1_EFFECT_MODEL);
+        ir::KnobModel {
+            id: ID_EQ1,
+            knobs: EQ1_KNOBS.into(),
+            saved: norm.into(),
+        }
+    } else {
+        ir::register_model(ID_EQ2, &EQ2_EFFECT_MODEL);
+        ir::KnobModel {
+            id: ID_EQ2,
+            knobs: EQ2_KNOBS.into(),
+            saved: norm.into(),
+        }
+    }
+}
+
+/// Formant I (`90`) / Formant II (`91`) live [`ir::KnobModel`]: maps
+/// `$ENGINE_PAR_CUTOFF` -> `talk` and `$ENGINE_PAR_RESONANCE` -> `sharp`
+/// while preserving live `size` and vowel set.
+pub(crate) fn formant_init_model(
+    set: ir::VowelSet,
+    talk: f32,
+    sharp: f32,
+    size: f32,
+) -> ir::KnobModel {
+    let (id, set_f) = match set {
+        ir::VowelSet::First => (ID_FORMANT1, 0.0),
+        ir::VowelSet::Second => (ID_FORMANT2, 1.0),
+    };
+    ir::register_model(id, &FORMANT_EFFECT_MODEL);
+    ir::KnobModel {
+        id,
+        knobs: FORMANT_KNOBS.into(),
+        saved: vec![
+            talk.clamp(0.0, 1.0),
+            sharp.clamp(0.0, 1.0),
+            size.clamp(0.0, 1.0),
+            set_f,
+        ]
+        .into(),
+    }
+}
 
 static FILTER_EFFECT_MODEL: FnEffectModel = FnEffectModel {
     build_fn: FILTER_MODULE.build,
@@ -845,6 +1025,27 @@ fn filter_model(s: &mut Slot) -> Option<ir::KnobModel> {
     let kind = s.kind_id?;
     s.built = eq(s.public, kind, s.at, s.knobs).or_else(|| filter(s.public, kind, s.at, s.knobs));
     s.built.as_ref()?;
+    if matches!(kind, 22 | 23) {
+        let count = usize::try_from(kind - 21).ok()?;
+        let tail = s.public.get(s.public.len().checked_sub(count * 12)?..)?;
+        let mut bands = Vec::with_capacity(count);
+        for raw in tail.as_chunks::<12>().0 {
+            let f = |n: usize| {
+                let bytes = raw.get(n..n + 4)?.try_into().ok()?;
+                Some(f32::from_le_bytes(bytes)).filter(|v| v.is_finite())
+            };
+            bands.push([f(0)?, f(4)?, f(8)?]);
+        }
+        return Some(eq_init_model(&bands));
+    }
+    if let Some(ir::EffectKind::Formant(formant)) = s.built.as_ref() {
+        return Some(formant_init_model(
+            formant.set,
+            formant.talk,
+            formant.sharp,
+            formant.size,
+        ));
+    }
     let mut rest = s.public;
     let k = kind.to_le_bytes();
     loop {
@@ -1178,17 +1379,15 @@ fn saturation_model(s: &mut Slot) -> Option<ir::KnobModel> {
     })
 }
 
-/// Bits, frequency, a flag, noise and colour.
+/// Bits, frequency, integer hold-period truncation flag, noise and colour.
 fn lofi_model(s: &mut Slot) -> Option<ir::KnobModel> {
-    if s.byte(8) == Some(true) {
-        s.lost("Lo-Fi flag (law unknown)");
-    }
+    let trunc_period = if s.byte(8).unwrap_or(false) { 1.0 } else { 0.0 };
     let (bits, freq, noise, color) = (s.f32_at(0)?, s.f32_at(4)?, s.f32_at(9)?, s.f32_at(13)?);
     ir::register_model(ID_LOFI, &LOFI_EFFECT_MODEL);
     Some(ir::KnobModel {
         id: ID_LOFI,
         knobs: LOFI_MODULE.knobs.into(),
-        saved: vec![noise, color, bits, freq].into(),
+        saved: vec![noise, color, bits, freq, trunc_period].into(),
     })
 }
 
@@ -2903,5 +3102,144 @@ mod tests {
                 && (feedback_type - 2.0).abs() < 1e-5
                 && (feedback - 0.7).abs() < 1e-5
         ));
+    }
+
+    #[test]
+    fn lofi_byte8_flag_truncates_hold_period_with_no_lost_notes() {
+        let mut resolver =
+            crate::samples::Resolver::new(std::path::Path::new("."), None).expect("resolver");
+        let mut impulses = Impulses::new(
+            std::collections::HashMap::new(),
+            &mut resolver,
+            std::path::Path::new("."),
+            None,
+            None,
+        );
+        // Saved 0x20 layout: bits (f32 @ 0), freq (f32 @ 4), trunc_flag (u8 @ 8),
+        // noise (f32 @ 9), color (f32 @ 13).
+        let mut build = |flag: u8| {
+            let mut pub_bytes = Vec::new();
+            pub_bytes.extend(8.0f32.to_le_bytes()); // bits
+            pub_bytes.extend(0.3f32.to_le_bytes()); // freq -> P = 3.333...
+            pub_bytes.push(flag);
+            pub_bytes.extend(0.25f32.to_le_bytes()); // noise
+            pub_bytes.extend(0.4f32.to_le_bytes()); // color
+            let mut notes = Notes::default();
+            let mut knobs = Vec::new();
+            let mut model = None;
+            let mut held = Vec::new();
+            let (fx, ..) = slot_effect(
+                &fx_slot(8, false, 1.0, 0.0, 0x20, 0x10, pub_bytes),
+                &mut impulses,
+                "lofi",
+                &mut notes,
+                (&mut knobs, &mut model, &mut held),
+            )
+            .expect("lofi decoded");
+            (fx, model.expect("lofi model"), notes.finish())
+        };
+        let (fx_frac, m_frac, diags_frac) = build(0);
+        let (fx_trunc, m_trunc, diags_trunc) = build(1);
+        assert!(
+            diags_frac.is_empty() && diags_trunc.is_empty(),
+            "Lo-Fi byte 8 must not report lost notes: {diags_frac:?} / {diags_trunc:?}",
+        );
+        assert_eq!(m_frac.saved.len(), 5);
+        assert_eq!(m_trunc.saved[4], 1.0);
+        match (fx_frac.kind, fx_trunc.kind) {
+            (ir::EffectKind::Crush(a), ir::EffectKind::Crush(b)) => {
+                assert!((a.rate - 0.3).abs() < 1e-6, "fractional rate={}", a.rate);
+                // trunc(1 / 0.3) = 3.0 -> rate = 1/3
+                assert!(
+                    (b.rate - (1.0 / 3.0)).abs() < 1e-6,
+                    "truncated rate={}",
+                    b.rate
+                );
+            }
+            other => panic!("expected Crush pair, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn loaded_eq1_eq2_and_formant_attach_live_knob_models() {
+        let mut resolver =
+            crate::samples::Resolver::new(std::path::Path::new("."), None).expect("resolver");
+        let mut impulses = Impulses::new(
+            std::collections::HashMap::new(),
+            &mut resolver,
+            std::path::Path::new("."),
+            None,
+            None,
+        );
+        // EQ 2-Band (kind 23): kind i32 + 2 * [hz, octaves, db]
+        let mut eq2_pub = 23i32.to_le_bytes().to_vec();
+        for v in [250.0f32, 1.0, 6.0, 3200.0, 0.8, -4.5] {
+            eq2_pub.extend(v.to_le_bytes());
+        }
+        let mut notes = Notes::default();
+        let mut knobs = Vec::new();
+        let mut eq2_model = None;
+        let mut held = Vec::new();
+        let (eq2_fx, ..) = slot_effect(
+            &fx_slot(7, false, 1.0, 0.0, 0x18, 0x10, eq2_pub),
+            &mut impulses,
+            "eq2",
+            &mut notes,
+            (&mut knobs, &mut eq2_model, &mut held),
+        )
+        .expect("eq2 decoded");
+        let eq2_m = eq2_model.expect("eq2 live model");
+        assert_eq!(eq2_m.id, ID_EQ2);
+        assert_eq!(eq2_m.knobs.len(), 6);
+        let mut p = eq2_m.saved.to_vec();
+        p[2] = 0.0; // Band 0 gain -> -18 dB
+        p[5] = 1.0; // Band 1 gain -> +18 dB
+        let rebuilt = eq2_m.build_effect(&p, &eq2_fx).expect("eq2 rebuild");
+        let want_lo = crate::laws::eq_band(250.0, 1.0, -18.0).unwrap().gain_db;
+        let want_hi = crate::laws::eq_band(3200.0, 0.8, 18.0).unwrap().gain_db;
+        match rebuilt.kind {
+            ir::EffectKind::Eq(bands) => {
+                assert!(
+                    (bands[0].gain_db - want_lo).abs() < 0.2,
+                    "b0={} vs {want_lo}",
+                    bands[0].gain_db
+                );
+                assert!(
+                    (bands[1].gain_db - want_hi).abs() < 0.2,
+                    "b1={} vs {want_hi}",
+                    bands[1].gain_db
+                );
+            }
+            other => panic!("expected Eq, got {other:?}"),
+        }
+
+        // Formant II (kind 91): kind i32 + [talk, sharp, size]
+        let mut fm_pub = 91i32.to_le_bytes().to_vec();
+        for v in [0.25f32, 0.4, 0.75] {
+            fm_pub.extend(v.to_le_bytes());
+        }
+        let mut fm_model = None;
+        let (fm_fx, ..) = slot_effect(
+            &fx_slot(7, false, 1.0, 0.0, 0x18, 0x10, fm_pub),
+            &mut impulses,
+            "fm2",
+            &mut notes,
+            (&mut knobs, &mut fm_model, &mut held),
+        )
+        .expect("formant II decoded");
+        let fm_m = fm_model.expect("formant II live model");
+        assert_eq!(fm_m.id, ID_FORMANT2);
+        let moved = fm_m
+            .build_effect(&[0.9, 0.8, 0.1, 1.0], &fm_fx)
+            .expect("formant rebuild");
+        match moved.kind {
+            ir::EffectKind::Formant(f) => {
+                assert!((f.talk - 0.9).abs() < 1e-6);
+                assert!((f.sharp - 0.8).abs() < 1e-6);
+                assert!((f.size - 0.75).abs() < 1e-6, "must preserve live size");
+                assert_eq!(f.set, ir::VowelSet::Second);
+            }
+            other => panic!("expected Formant, got {other:?}"),
+        }
     }
 }

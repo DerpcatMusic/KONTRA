@@ -73,14 +73,64 @@ const PROFILES: [[f32; 12]; 12] = [
         38.0, 90.0, 5.5, 1.3, 1250.0, 2.8, 1.5, 4100.0, -3.0, 640.0, -2.3, 3.2,
     ],
 ];
-/// Near-field cabinet baffle diffraction / floor-bounce reflections folded
-/// directly into the 256-tap stereo FIR kernel: `(delay_ms, [left_gain, right_gain])`.
-const BOX_DIFFRACTION: [(f32, [f32; 2]); 4] = [
-    (0.65, [0.11, 0.08]),
-    (1.35, [-0.08, 0.10]),
-    (2.40, [0.06, -0.07]),
-    (3.75, [-0.05, 0.05]),
+/// Secondary speaker surround-notch / dust-cap resonance poles per enclosure
+/// model: `[hz, db, q]`. Models each driver's upper-mid cone dispersion dip
+/// or dust-cap chime independently of the primary voice-coil cone peak.
+const SURROUND_MODES: [[f32; 3]; 12] = [
+    [2550.0, 0.2, 2.8],  // 0: calibrated baseline 1x12 / reference cab
+    [2100.0, -3.2, 2.6], // 1: open-back vintage combo surround notch
+    [2850.0, -2.8, 2.9], // 2: closed-back 4x12 upper-mid dip
+    [2350.0, 2.4, 2.5],  // 3: modern 4x12 aggressive upper-mid bite
+    [3950.0, 3.0, 2.4],  // 4: chimey alnico 2x12 dust-cap bell
+    [1750.0, 2.6, 2.2],  // 5: compact 1x10 / studio combo focus
+    [1350.0, 3.2, 2.1],  // 6: small vintage tweed nasal bark
+    [4300.0, 2.2, 2.6],  // 7: wide-range clean combo top sparkle
+    [1080.0, -3.4, 2.4], // 8: dark jazz / warm baffle scoop
+    [4100.0, 0.3, 2.8],  // 9: calibrated rotary / tweeter horn profile
+    [1250.0, -2.6, 2.3], // 10: 4x10 ported bass cab mid scoop
+    [920.0, 2.2, 2.0],   // 11: 1x15 / 8x10 deep bass enclosure punch
 ];
+/// Near-field cabinet baffle diffraction and back-wave reflection tables per
+/// enclosure geometry class: `(delay_ms, [left_gain, right_gain])`.
+/// - Class 0 (open-back combos): deeper rear-wave comb + wider stereo image
+/// - Class 1 (closed-back 4x12 stacks): tight, punchy baffle-edge diffraction
+/// - Class 2 (compact combos / horn): short baffle path, faster reflections
+/// - Class 3 (large bass cabs): longer cabinet path + floor-coupling bounce
+const ENCLOSURE_DIFFRACTION: [[(f32, [f32; 2]); 4]; 4] = [
+    [
+        (0.78, [0.13, 0.07]),
+        (1.65, [-0.11, 0.12]),
+        (2.85, [0.08, -0.09]),
+        (4.10, [-0.06, 0.07]),
+    ],
+    [
+        (0.65, [0.11, 0.08]),
+        (1.35, [-0.08, 0.10]),
+        (2.40, [0.06, -0.07]),
+        (3.75, [-0.05, 0.05]),
+    ],
+    [
+        (0.42, [0.10, 0.09]),
+        (0.95, [-0.09, 0.08]),
+        (1.78, [0.07, -0.06]),
+        (2.90, [-0.04, 0.05]),
+    ],
+    [
+        (0.92, [0.12, 0.10]),
+        (1.95, [-0.07, 0.09]),
+        (3.25, [0.07, -0.06]),
+        (4.60, [-0.05, 0.04]),
+    ],
+];
+#[inline]
+const fn enclosure_class(model_idx: usize) -> usize {
+    match model_idx {
+        0 | 1 | 4 | 7 => 0,
+        2 | 3 => 1,
+        5 | 6 | 8 | 9 => 2,
+        _ => 3,
+    }
+}
 /// Room early-reflection stereo tap times (ms) and gains `[left_gain, right_gain]`.
 const AIR_TAPS: [(f32, [f32; 2]); 6] = [
     (4.3, [0.32, 0.14]),
@@ -317,9 +367,17 @@ impl Cabinet {
         let axis_lp_scale = (1.0 - 0.42 * self.off_axis) * (1.0 - 0.18 * self.mic_distance);
         let eff_lp = (lp_hz * scale * axis_lp_scale).max(800.0);
         let treble_db = finite_clamp(s.treble_db, -18.0, 18.0, 0.0);
+        let [s_hz, s_db, s_q] = SURROUND_MODES
+            .get(idx)
+            .copied()
+            .unwrap_or(SURROUND_MODES[0]);
+        let off_axis_notch_hz = (2900.0 * scale * (1.0 - 0.30 * self.off_axis)).max(600.0);
+        let off_axis_notch_db = -5.5 * self.off_axis;
         let sections = [
             coeff_peak(c_hz * scale, c_q, c_db, rf),
             coeff_peak(b_hz * scale, b_q, b_db, rf),
+            coeff_peak(s_hz * scale, s_q, s_db, rf),
+            coeff_peak(off_axis_notch_hz, 2.2, off_axis_notch_db, rf),
             coeff_lp(eff_lp, 0.85, rf),
             coeff_lp(eff_lp * 1.18, 0.707, rf),
             coeff_high_shelf(5200.0, if idx == 9 { 11.2 } else { 0.0 }, 0.7, rf),
@@ -367,7 +425,10 @@ impl Cabinet {
         let box_mix =
             (0.35 * finite_clamp(s.air, 0.0, 1.0, 0.25) + 0.65 * self.mic_distance).clamp(0.0, 1.0);
         if box_mix > 1e-4 {
-            for &(ms, [gl, gr]) in &BOX_DIFFRACTION {
+            let taps = ENCLOSURE_DIFFRACTION
+                .get(enclosure_class(idx))
+                .unwrap_or(&ENCLOSURE_DIFFRACTION[0]);
+            for &(ms, [gl, gr]) in taps {
                 let d = ((ms * 0.001 * rf).round() as usize).clamp(4, self.fir_len - 2);
                 if let (Some(dl_s), Some(dr_s)) = (
                     self.ir_l.get_mut(d..self.fir_len),
@@ -694,6 +755,126 @@ mod tests {
         assert!(
             late_stereo_diff > 1e-3,
             "3.75 ms box diffraction (~tap 720 at 192 kHz) must not truncate at tap 254: {late_stereo_diff}"
+        );
+    }
+
+    #[test]
+    fn all_12_cabinet_models_and_mic_positions_are_distinct_and_match_f64_oracle() {
+        let rate = 48_000u32;
+        let rf = f64::from(rate);
+        // Independent f64 DFT magnitude of a cabinet's synthesized 256-tap FIR kernel.
+        let fir_mag_db = |ir: &[f32], hz: f64| -> f64 {
+            let (mut re, mut im) = (0.0f64, 0.0f64);
+            for (n, &h) in ir.iter().enumerate() {
+                let w = std::f64::consts::TAU * hz * n as f64 / rf;
+                re += f64::from(h) * w.cos();
+                im -= f64::from(h) * w.sin();
+            }
+            20.0 * re.hypot(im).max(1e-12).log10()
+        };
+        // Differential f64 oracle: cascaded RBJ biquad magnitude at frequency `hz`.
+        let eval_biquad_f64 = |b: [f32; 3], a: [f32; 2], hz: f64| -> f64 {
+            let w = std::f64::consts::TAU * hz / rf;
+            let (cw, c2w) = (w.cos(), (2.0 * w).cos());
+            let (b0, b1, b2) = (f64::from(b[0]), f64::from(b[1]), f64::from(b[2]));
+            let (a1, a2) = (f64::from(a[0]), f64::from(a[1]));
+            let num =
+                b0 * b0 + b1 * b1 + b2 * b2 + 2.0 * (b0 * b1 + b1 * b2) * cw + 2.0 * b0 * b2 * c2w;
+            let den = 1.0 + a1 * a1 + a2 * a2 + 2.0 * (a1 + a1 * a2) * cw + 2.0 * a2 * c2w;
+            (num / den.max(1e-18)).max(1e-18)
+        };
+
+        // 1. Differential f64 check: synthesized cepstral FIR matches analytical biquad cascade.
+        for model in [0u8, 2, 4, 9, 11] {
+            let s = CabinetSettings {
+                model,
+                size: 0.5,
+                air: 0.0,
+                bass_db: 0.0,
+                treble_db: 0.0,
+            };
+            let cab = Cabinet::new(s, rate);
+            let (ir_l, _) = cab.impulse_response();
+            let idx = usize::from(model);
+            let [_, _, _, _, c_hz, c_db, c_q, lp_hz, trim_db, b_hz, b_db, b_q] = PROFILES[idx];
+            let [s_hz, s_db, s_q] = SURROUND_MODES[idx];
+            let sections = [
+                coeff_peak(c_hz, c_q, c_db, rate as f32),
+                coeff_peak(b_hz, b_q, b_db, rate as f32),
+                coeff_peak(s_hz, s_q, s_db, rate as f32),
+                coeff_lp(lp_hz, 0.85, rate as f32),
+                coeff_lp(lp_hz * 1.18, 0.707, rate as f32),
+                coeff_high_shelf(5200.0, if idx == 9 { 11.2 } else { 0.0 }, 0.7, rate as f32),
+            ];
+            let trim_sq = 10.0f64.powf(f64::from(trim_db) / 10.0);
+            for hz in [400.0, 1200.0, 2600.0, 4800.0] {
+                let want_sq = sections
+                    .iter()
+                    .fold(trim_sq, |acc, &(b, a)| acc * eval_biquad_f64(b, a, hz));
+                let want_db = 10.0 * want_sq.log10();
+                let got_db = fir_mag_db(ir_l, hz);
+                assert!(
+                    (got_db - want_db).abs() < 0.75,
+                    "model {model} @ {hz} Hz: FIR={got_db:.2} dB vs f64 oracle={want_db:.2} dB"
+                );
+            }
+        }
+
+        // 2. All 12 cabinet models produce pairwise-distinct spectral signatures across the audio band.
+        let freqs = [180.0, 650.0, 1500.0, 2800.0, 4600.0, 8000.0];
+        let measure_full_db = |model: u8| -> [f64; 6] {
+            let s = CabinetSettings {
+                model,
+                size: 0.5,
+                air: 0.4,
+                bass_db: 0.0,
+                treble_db: 0.0,
+            };
+            freqs.map(|hz| {
+                let mut cab = Cabinet::new(s, rate);
+                let n = 8192usize;
+                let mut io: Vec<[f32; 2]> = (0..n)
+                    .map(|i| [0.2 * (std::f64::consts::TAU * hz * i as f64 / rf).sin() as f32; 2])
+                    .collect();
+                let in_p: f64 = io[n / 2..].iter().map(|f| f64::from(f[0]).powi(2)).sum();
+                cab.process(&mut io);
+                let out_p: f64 = io[n / 2..].iter().map(|f| f64::from(f[0]).powi(2)).sum();
+                10.0 * (out_p / in_p.max(1e-30)).log10()
+            })
+        };
+        let curves: Vec<[f64; 6]> = (0..12u8).map(measure_full_db).collect();
+        for i in 0..curves.len() {
+            for j in (i + 1)..curves.len() {
+                let max_delta = curves[i]
+                    .iter()
+                    .zip(&curves[j])
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f64, f64::max);
+                assert!(
+                    max_delta > 1.25,
+                    "cabinet models {i} and {j} are too similar: max_delta={max_delta:.2} dB ({:?} vs {:?})",
+                    curves[i],
+                    curves[j]
+                );
+            }
+        }
+
+        // 3. Mic position model: off-axis adds dispersion notch + HF beaming; distance reduces low proximity.
+        let base = CabinetSettings {
+            model: 2,
+            size: 0.5,
+            air: 0.0,
+            bass_db: 0.0,
+            treble_db: 0.0,
+        };
+        let on_axis = Cabinet::new(base, rate);
+        let mut off_axis = Cabinet::new(base, rate);
+        off_axis.set_off_axis(1.0);
+        let on_4k = fir_mag_db(on_axis.impulse_response().0, 4000.0);
+        let off_4k = fir_mag_db(off_axis.impulse_response().0, 4000.0);
+        assert!(
+            on_4k - off_4k > 6.0,
+            "off-axis mic must beam/attenuate 4 kHz: on={on_4k:.2} dB off={off_4k:.2} dB"
         );
     }
 }
