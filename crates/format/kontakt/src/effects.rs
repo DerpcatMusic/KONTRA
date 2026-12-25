@@ -2298,6 +2298,7 @@ mod tests {
                 0.0,
                 &imp,
             );
+            assert!(out.iter().flatten().all(|v| v.is_finite()), "{r:?}");
             let peak = |range: std::ops::Range<usize>| {
                 out[range]
                     .iter()
@@ -2312,54 +2313,39 @@ mod tests {
         }
     }
 
-    /// Saturation lifts quiet sound once, on its way in, and never again in the loop.
+    /// By ear in Kontakt 8: at saturation 0.5 an echo is slightly quieter than its note.
     #[test]
-    fn replika_saturation_keeps_its_first_echo_and_lifts_quiet_sound_once() {
-        let render = |level: f32, r: crate::replika::Replika| {
-            let mut imp = vec![[0.0f32; 2]; 48_000];
-            imp[0] = [level, level];
-            let r = crate::replika::Replika {
-                ms: 50.0,
-                offset: 0.0,
-                depth: 0.0,
-                high_cut: 1.0,
-                ..r
+    fn replika_saturation_does_not_lift_quiet_sound() {
+        for n in 0..12u8 {
+            let render = |saturation| {
+                let mut imp = vec![[0.0f32; 2]; 48_000];
+                imp[0] = [0.01, 0.01];
+                let r = crate::replika::Replika {
+                    ms: 50.0,
+                    offset: 0.0,
+                    depth: 0.0,
+                    high_cut: 1.0,
+                    feedback: 0.7,
+                    saturation,
+                    pingpong: n % 2 == 1,
+                    shuffle: if n % 4 >= 2 { 0.5 } else { 0.0 },
+                    ..crate::replika::INIT
+                };
+                render_slot(
+                    ir::EffectKind::Delay(crate::replika::delay(r).unwrap()),
+                    1.0,
+                    0.0,
+                    &imp,
+                )
             };
-            render_slot(
-                ir::EffectKind::Delay(crate::replika::delay(r).unwrap()),
-                1.0,
-                0.0,
-                &imp,
-            )
-        };
-        let hard = crate::replika::Replika {
-            saturation: 1.0,
-            feedback: 0.0,
-            ..crate::replika::INIT
-        };
-        let peak = |out: &[[f32; 2]]| out.iter().flatten().fold(0.0f32, |m, v| m.max(v.abs()));
-        let loud = peak(&render(1.0, hard));
-        assert!((loud - 1.0).abs() < 0.01, "full scale: {loud}");
-
-        for (pingpong, shuffle) in [(false, 0.0), (true, 0.0), (false, 0.5), (true, 0.5)] {
-            let at = |saturation| crate::replika::Replika {
-                saturation,
-                feedback: 0.7,
-                pingpong,
-                shuffle,
-                ..crate::replika::INIT
-            };
-            let (clean, lifted) = (render(0.01, at(0.0)), render(0.01, at(1.0)));
-            for (n, (c, l)) in clean
+            let (clean, driven) = (render(0.0), render([0.2, 0.5, 1.0][usize::from(n / 4)]));
+            for (at, (c, d)) in clean
                 .iter()
                 .flatten()
-                .zip(lifted.iter().flatten())
+                .zip(driven.iter().flatten())
                 .enumerate()
             {
-                assert!(
-                    (c * 8.0 * 0.5563 - l).abs() < 1e-4,
-                    "pingpong {pingpong} shuffle {shuffle} at {n}: {c} then {l}"
-                );
+                assert!((c - d).abs() < 1e-4, "case {n} at {at}: {c} then {d}");
             }
         }
     }

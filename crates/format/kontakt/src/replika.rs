@@ -253,18 +253,33 @@ static VINTAGE: [[ir::Section; 1]; 2] = [
 const ANALOGUE_NOISE: [f32; 2] = [1.84e-3, 0.5];
 const TAPE_NOISE: [f32; 2] = [8.2e-3, 1.0];
 
-static SAT_MILD: [f32; 17] = [
+/// `curve` scaled to a slope of 1 at 0, so it bends loud sound and leaves quiet sound alone.
+#[allow(
+    clippy::indexing_slicing,
+    reason = "runs at compile time over a fixed-size table"
+)]
+const fn unit_slope(mut curve: [f32; 17]) -> [f32; 17] {
+    let gain = 1.0 / (8.0 * curve[9]);
+    let mut i = 0;
+    while i < curve.len() {
+        curve[i] *= gain;
+        i += 1;
+    }
+    curve
+}
+
+static SAT_MILD: [f32; 17] = unit_slope([
     -1.0000, -0.9672, -0.9199, -0.8543, -0.7662, -0.6524, -0.5117, -0.3465, 0.0000, 0.3465, 0.5117,
     0.6524, 0.7662, 0.8543, 0.9199, 0.9672, 1.0000,
-];
-static SAT_MED: [f32; 17] = [
+]);
+static SAT_MED: [f32; 17] = unit_slope([
     -1.0000, -0.9942, -0.9806, -0.9539, -0.9052, -0.8224, -0.6924, -0.4932, 0.0000, 0.4932, 0.6924,
     0.8224, 0.9052, 0.9539, 0.9806, 0.9942, 1.0000,
-];
-static SAT_HARD: [f32; 17] = [
+]);
+static SAT_HARD: [f32; 17] = unit_slope([
     -1.0000, -0.9990, -0.9960, -0.9873, -0.9640, -0.9051, -0.7779, -0.5563, 0.0000, 0.5563, 0.7779,
     0.9051, 0.9640, 0.9873, 0.9960, 0.9990, 1.0000,
-];
+]);
 
 #[rustfmt::skip]
 static ANALOGUE_SHAPE: [f32; 97] = [
