@@ -3,6 +3,7 @@
 
 pub mod discover;
 pub mod index;
+#[cfg(feature = "compat")]
 pub mod kontakt;
 pub mod presets;
 pub mod selector;

@@ -8,6 +8,10 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+default = ["compat"]
+compat = []
+
 [dependencies]
 dirs = "5"
 kontra-format = { path = "../../format/common" }

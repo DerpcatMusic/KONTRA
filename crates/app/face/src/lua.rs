@@ -1345,6 +1345,7 @@ pub fn apply_page(
 /// Infers filmstrip `(frames, horizontal)` for a Falcon XML macro-page control:
 /// prefers explicit XML `Frames`, then sidecar `ImageMeta::frames`, then integer
 /// strip aspect ratio for interactive controls (e.g. `64x2048` -> 32 vertical frames).
+#[cfg(feature = "compat")]
 fn infer_macro_strip(
     ctrl: &kontra_format_uvi::MacroControl,
     probe: Option<ui::ImageMeta>,
@@ -1441,6 +1442,7 @@ fn dnd_takes(w: &Widget) -> [u16; 3] {
 /// Builds a [`ui::Interface`] for a Falcon XML Info/Macro page (programs without
 /// a Lua `<ScriptProcessor>` performance view).
 #[must_use]
+#[cfg(feature = "compat")]
 pub fn macro_page(
     page: &kontra_format_uvi::MacroPage,
     picture_meta: &dyn Fn(&str) -> Option<ui::ImageMeta>,
@@ -2140,6 +2142,7 @@ mod tests {
         t.validate().unwrap();
     }
 
+    #[cfg(feature = "compat")]
     #[test]
     fn macro_page_builds_validated_ui_interface() {
         let xml = r#"<UVI4>
@@ -2164,6 +2167,7 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "compat")]
     #[test]
     fn macro_page_slices_filmstrips_maps_juce_placement_and_preserves_infopage_ids() {
         let xml = r#"<UVI4>

@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 
 use kontra_engine::{Plan, Saved, ir};
+#[cfg(feature = "compat")]
 use kontra_format_kontakt::SnapshotBase;
 
 use super::Rack;
@@ -31,6 +32,7 @@ pub(crate) struct Native {
 /// Reuses an already-open [`SnapshotBase`] when available (or opens it once
 /// and returns it for caching) so repeated `.nksn` preset swaps do not re-open
 /// or re-decrypt the base `.nki`.
+#[cfg(feature = "compat")]
 fn rebuilt(
     plan: &Plan,
     path: &Path,
@@ -86,6 +88,33 @@ fn rebuilt(
     }
 }
 
+#[cfg(not(feature = "compat"))]
+fn rebuilt(
+    plan: &Plan,
+    path: &Path,
+    base: &[PathBuf],
+    rate: u32,
+    client: &kontra_stream::StreamClient,
+) -> (Plan, Vec<ir::Diagnostic>) {
+    let mut plan = plan.clone();
+    match crate::instrument::read_saved(path, &[], base) {
+        Ok(instrument) => {
+            let mut diagnostics = Vec::new();
+            kontra_prepare::apply_snapshot(&mut plan, &instrument, rate, client, &mut diagnostics);
+            diagnostics.extend(instrument.diagnostics);
+            (plan, diagnostics)
+        }
+        Err(e) => {
+            let why = ir::Diagnostic {
+                impact: ir::Impact::Audible,
+                feature: "snapshot effects unread".into(),
+                detail: e.to_string(),
+            };
+            (plan, vec![why])
+        }
+    }
+}
+
 impl Rack {
     /// Starts making `part`'s plan with the effects of the snapshot at
     /// `path`; `saved` and `loaded` are its values ([`Rack::recall`]).
@@ -101,20 +130,38 @@ impl Rack {
         };
         let (send, started_rx) = mpsc::channel();
         let (path, rate, client) = (path.to_owned(), self.rate, self.store.client());
-        let (faces, near) = (p.faces.clone(), p.source.clone());
+        #[cfg(feature = "compat")]
+        let faces = p.faces.clone();
+        let near = p.source.clone();
         let generation = p.script.generation();
+        #[cfg(feature = "compat")]
         let cached_base = near
             .as_deref()
             .and_then(|base| self.snapshot_base_for(part, base));
         // The snapshot's racks are the effects: no slots a script loaded.
         std::thread::spawn(move || {
+            #[cfg(feature = "compat")]
             let (plan, diagnostics, opened_base) =
                 rebuilt(&plan, &path, near.as_slice(), cached_base, rate, &client);
-            let face = (faces.as_slice(), near.as_deref().or(Some(path.as_path())));
+            #[cfg(not(feature = "compat"))]
+            let (plan, diagnostics) = rebuilt(&plan, &path, near.as_slice(), rate, &client);
+            let near_ref = near.as_deref().or(Some(path.as_path()));
             // None waits when the part moved on (another load or recall).
-            let mut started = started(plan, &Default::default(), saved, (client, rate), face);
+            #[cfg(feature = "compat")]
+            let mut started = started(
+                plan,
+                &Default::default(),
+                saved,
+                (client, rate),
+                (faces.as_slice(), near_ref),
+            );
+            #[cfg(not(feature = "compat"))]
+            let mut started = started(plan, &Default::default(), saved, (client, rate), near_ref);
             started.diagnostics = diagnostics;
-            started.snapshot_base = opened_base;
+            #[cfg(feature = "compat")]
+            {
+                started.snapshot_base = opened_base;
+            }
             let _ = send.send(started);
         });
         self.native.push(Native {

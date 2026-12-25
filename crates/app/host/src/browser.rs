@@ -417,6 +417,7 @@ impl Browser {
                 scanning.found.store(0, Ordering::Relaxed);
                 let roots = discover::merge(&user, &all, &hidden);
                 let mut cache = cache_path.as_deref().map(Cache::load).unwrap_or_default();
+                #[cfg(feature = "compat")]
                 cache.invalidate_protected(kontra_format_uvi::has_cached_key);
                 let Some(mut catalog) = kontra_library::scan_incremental(
                     &roots,
@@ -564,6 +565,7 @@ impl Browser {
             if let Some(user) = &self.user {
                 l.presets.extend(crate::presets::list(user, &l.name));
             }
+            #[cfg(feature = "compat")]
             if let Some(kontakt) = &kontakt {
                 let instruments = l.presets.iter().filter(|p| nki(p)).map(PathBuf::as_path);
                 l.presets
@@ -574,11 +576,18 @@ impl Browser {
 
     #[must_use]
     pub fn kontakt(&self) -> Option<PathBuf> {
-        self.prefs.kontakt_snapshots.clone().or_else(|| {
-            self.user
-                .as_ref()
-                .and_then(|_| kontra_library::presets::kontakt_folder())
-        })
+        #[cfg(feature = "compat")]
+        {
+            self.prefs.kontakt_snapshots.clone().or_else(|| {
+                self.user
+                    .as_ref()
+                    .and_then(|_| kontra_library::presets::kontakt_folder())
+            })
+        }
+        #[cfg(not(feature = "compat"))]
+        {
+            self.prefs.kontakt_snapshots.clone()
+        }
     }
 
     #[must_use]
@@ -821,15 +830,25 @@ fn inspect_bank(b: &Path) -> Result<kontra_library::BankListing, kontra_library:
             })
             .map_err(|e| kontra_library::BankError::failed(e.to_string()));
     }
-    kontra_format_uvi::inspect_programs(b)
-        .map(|(presets, protection)| kontra_library::BankListing {
-            presets,
-            protection,
-        })
-        .map_err(|e| match e.protection() {
-            Some(status) => kontra_library::BankError::protected(status.clone()),
-            None => kontra_library::BankError::failed(e.to_string()),
-        })
+    #[cfg(feature = "compat")]
+    {
+        kontra_format_uvi::inspect_programs(b)
+            .map(|(presets, protection)| kontra_library::BankListing {
+                presets,
+                protection,
+            })
+            .map_err(|e| match e.protection() {
+                Some(status) => kontra_library::BankError::protected(status.clone()),
+                None => kontra_library::BankError::failed(e.to_string()),
+            })
+    }
+    #[cfg(not(feature = "compat"))]
+    {
+        Err(kontra_library::BankError::failed(format!(
+            "{}: unsupported bank format in core mode",
+            b.display()
+        )))
+    }
 }
 
 fn save(path: &Path, value: &impl serde::Serialize) {

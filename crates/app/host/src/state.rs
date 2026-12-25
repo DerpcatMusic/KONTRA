@@ -718,6 +718,7 @@ impl Rack {
         let mut job = crate::rack::loader::Job::new(p.part, p.path.clone());
         job.kind = crate::rack::loader::JobKind::Load {
             restore: Some(Box::new((p.clone(), ids.to_vec()))),
+            #[cfg(feature = "compat")]
             bases: Vec::new(),
             preset_hint: None,
         };

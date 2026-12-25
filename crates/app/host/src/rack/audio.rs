@@ -3204,6 +3204,7 @@ mod perf_gate_tests {
         );
     }
 
+    #[cfg(feature = "compat")]
     #[test]
     fn nkm_multi_script_set_engine_par_m_mutates_real_rack_part_audio() {
         use std::sync::Arc;
@@ -3333,6 +3334,7 @@ end on
         );
     }
 
+    #[cfg(feature = "compat")]
     #[test]
     fn nkm_multi_script_set_engine_par_m_drives_knob_law_fx_on_real_rack_part() {
         use std::sync::Arc;
@@ -3664,6 +3666,7 @@ end on
         );
     }
 
+    #[cfg(feature = "compat")]
     #[test]
     fn noop_ksp_listener_timer_emits_zero_epoch_bumps_and_wakes() {
         use crate::rack::{Rack, Store, StoreConfig, ir};

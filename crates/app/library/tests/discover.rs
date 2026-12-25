@@ -3,11 +3,13 @@
 #![cfg(test)]
 
 use std::path::{Path, PathBuf};
+#[cfg(feature = "compat")]
 use std::time::Instant;
 
+use kontra_library::discover::{self, Hit, flatpak_hint, flatpak_id, group, merge, mount_points};
+#[cfg(feature = "compat")]
 use kontra_library::discover::{
-    self, Hit, Limits, flatpak_hint, flatpak_id, group, hfs_path, merge, mount_points, paths_in,
-    plist_dirs, reg_file, reg_query, service_center_xml, wine_path,
+    Limits, hfs_path, paths_in, plist_dirs, reg_file, reg_query, service_center_xml, wine_path,
 };
 use kontra_library::{Progress, Root};
 
@@ -22,6 +24,7 @@ fn tree(name: &str, files: &[&str]) -> PathBuf {
     dir
 }
 
+#[cfg(feature = "compat")]
 #[test]
 fn reg_query_output_gives_content_dirs() {
     let text = "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Native Instruments\\Abbey Road 50s Drummer\r\n    ContentDir    REG_SZ    D:\\Libraries\\Abbey Road 50s Drummer Library\\\r\n\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Native Instruments\\Kontakt 7\r\n    InstallDir    REG_SZ    C:\\Program Files\\Native Instruments\\Kontakt 7\\\r\n\r\nEnd of search: 1 match(es) found.\r\n";
@@ -31,6 +34,7 @@ fn reg_query_output_gives_content_dirs() {
     );
 }
 
+#[cfg(feature = "compat")]
 #[test]
 fn wine_reg_files_give_ni_content_dirs_unescaped() {
     let text = r#"WINE REGISTRY Version 2
@@ -47,6 +51,7 @@ fn wine_reg_files_give_ni_content_dirs_unescaped() {
     assert_eq!(reg_file(text), ["Z:\\mnt\\hdd\\Kontakt\\Analog Strings\\"]);
 }
 
+#[cfg(feature = "compat")]
 #[test]
 fn service_center_xml_and_plists_give_content_dirs() {
     let xml = r#"<?xml version="1.0"?><ProductHints><Product version="1"><Name>Analog Strings</Name><ContentDir>C:\Libraries\Analog Strings &amp; Co\</ContentDir></Product></ProductHints>"#;
@@ -61,6 +66,7 @@ fn service_center_xml_and_plists_give_content_dirs() {
     );
 }
 
+#[cfg(feature = "compat")]
 #[test]
 fn hfs_and_wine_paths_map_to_host_paths() {
     assert_eq!(
@@ -90,6 +96,7 @@ fn hfs_and_wine_paths_map_to_host_paths() {
     assert_eq!(wine_path(prefix, "Z:\\"), Path::new("/"));
 }
 
+#[cfg(feature = "compat")]
 #[test]
 fn paths_are_scraped_from_pref_text() {
     let text =
@@ -126,6 +133,7 @@ fn mounts_keep_disk_filesystems_only() {
 
 /// The walk finds every kind of library by extension, stops at each, skips
 /// junk and sample folders, and groups libraries into roots.
+#[cfg(feature = "compat")]
 #[test]
 fn the_machine_walk_finds_libraries_by_extension_and_groups_them() {
     let dir = tree(
@@ -235,6 +243,7 @@ fn merging_keeps_user_roots_and_drops_hidden_covered_or_repeated_auto_roots() {
     );
 }
 
+#[cfg(feature = "compat")]
 #[test]
 fn a_limited_walk_stops_at_its_depth() {
     let dir = tree(
@@ -253,6 +262,7 @@ fn a_limited_walk_stops_at_its_depth() {
 
 /// The walk's speed on a synthetic tree of 20 000 folders, 400 of them
 /// libraries; it prints folders per second (`--nocapture`).
+#[cfg(feature = "compat")]
 #[test]
 fn walk_speed_on_a_synthetic_tree() {
     let dir = std::env::temp_dir().join(format!("kontra-discover-speed-{}", std::process::id()));
@@ -293,7 +303,7 @@ fn walk_speed_on_a_synthetic_tree() {
 /// `SoundBanksFolders` under `com.uvisoundsource`, written in two forms
 /// (as found in real Wine prefixes); a Wine prefix's `.reg` file names them
 /// as Windows paths, and each that exists is found.
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(all(feature = "compat", unix, not(target_os = "macos")))]
 #[test]
 fn uvi_soundbank_folders_come_from_uvi_s_own_setting() {
     let prefix = tree(
@@ -366,6 +376,9 @@ fn core_discovery_registry_finds_open_formats_and_samples_without_compat_refs() 
     );
 
     let full = discover::DiscoveryRegistry::full();
+    #[cfg(feature = "compat")]
     assert_eq!(full.providers().len(), 2);
+    #[cfg(not(feature = "compat"))]
+    assert_eq!(full.providers().len(), 1);
     std::fs::remove_dir_all(&dir).unwrap();
 }

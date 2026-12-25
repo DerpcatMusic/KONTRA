@@ -13,10 +13,15 @@ mod mixer_model {
     use std::path::Path;
 
     use kontra_host::rack::{Rack, Store, StoreConfig, ir};
+    #[cfg(feature = "compat")]
     use kontra_protocol::BUSES;
-    use kontra_protocol::mixer::{MixerRack, SendTarget, StripKind};
+    #[cfg(feature = "compat")]
+    use kontra_protocol::mixer::SendTarget;
+    use kontra_protocol::mixer::{MixerRack, StripKind};
 
-    use super::support::{RATE, null_db, rack_note_on as note_on, sine_wav_bytes};
+    #[cfg(feature = "compat")]
+    use super::support::sine_wav_bytes;
+    use super::support::{RATE, null_db, rack_note_on as note_on};
 
     fn effect(kind: ir::EffectKind) -> ir::Effect {
         ir::Effect {
@@ -121,6 +126,7 @@ mod mixer_model {
     /// IR with instrument inserts/sends/main racks, and a `> BUSES` instrument all
     /// derive their `MixerModel` strips directly from their loaded `Plan` without
     /// pinned counts or format branches.
+    #[cfg(feature = "compat")]
     #[test]
     fn mixer_model_derives_strips_from_kontakt_multibus_and_uvi_aux_ir() {
         // 1. Real UVI `.uvip` program loaded through `Rack::load`.
@@ -763,6 +769,7 @@ mod mixer_model {
 
     /// A UVI program with two layers, a send and an aux with two inserts, written
     /// to `dir`: every kind of mixer edit has something to act on.
+    #[cfg(feature = "compat")]
     fn aux_program(dir: &Path) -> std::path::PathBuf {
         std::fs::create_dir_all(dir).unwrap();
         let uvip = dir.join("Persist.uvip");
@@ -828,6 +835,7 @@ mod mixer_model {
     /// preset, and a reload plays and shows the same: the render nulls against
     /// the edited part and the `MixerModel` is equal. The edits are audible (the
     /// unedited part does not null), so the proof is not vacuous.
+    #[cfg(feature = "compat")]
     #[test]
     fn mixer_edits_save_with_the_part_and_reload_to_the_same_render_and_model() {
         use kontra_host::presets::Overwrite;
@@ -1044,6 +1052,7 @@ mod mixer_model {
     /// instrument (bus 0's rack, a bus insert, a group chain, instrument racks),
     /// the mixer lists every effect unit the part's plan runs exactly once, each
     /// under the rack its edits address. Counted from the plan, not pinned.
+    #[cfg(feature = "compat")]
     #[test]
     fn every_effect_unit_of_a_part_is_listed_once_with_its_rack() {
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("kontra_mixer_every_unit");
@@ -1147,6 +1156,7 @@ mod mixer_model {
     /// of a UVI program, an SFZ program and a Kontakt-shaped instrument for each
     /// of a few kinds changes the render, the model shows the new kind, and a
     /// swapped part saves and restores to the same model and render.
+    #[cfg(feature = "compat")]
     #[test]
     fn any_patch_replaces_any_unit_with_a_neutral_kind_and_keeps_it_on_reload() {
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("kontra_mixer_neutral_kinds");

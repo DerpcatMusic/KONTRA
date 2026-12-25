@@ -588,6 +588,7 @@ impl kontra_engine::files::Files for DiskFiles {
     }
 }
 
+#[cfg(feature = "compat")]
 pub fn ksp_engine(store: &Store, zones: Vec<Zone>, source: &str) -> Engine {
     let script = kontra_ksp::compile(source, &[]).unwrap();
     let mut plan = Plan::new(zones, 16);
@@ -598,6 +599,7 @@ pub fn ksp_engine(store: &Store, zones: Vec<Zone>, source: &str) -> Engine {
     Engine::new(Arc::new(plan), store.client(), RATE)
 }
 
+#[cfg(feature = "compat")]
 pub fn ksp_engine_with_files(store: &Store, zones: Vec<Zone>, source: &str) -> Engine {
     let script = kontra_ksp::compile(source, &[]).unwrap();
     let mut plan = Plan::new(zones, 16);
@@ -607,6 +609,7 @@ pub fn ksp_engine_with_files(store: &Store, zones: Vec<Zone>, source: &str) -> E
     Engine::new(Arc::new(plan), store.client(), RATE)
 }
 
+#[cfg(feature = "compat")]
 pub fn ksp_engine_multi(store: &Store, zones: Vec<Zone>, sources: &[&str]) -> Engine {
     let mut plan = Plan::new(zones, 16);
     plan.scripts = sources
@@ -616,12 +619,14 @@ pub fn ksp_engine_multi(store: &Store, zones: Vec<Zone>, sources: &[&str]) -> En
     Engine::new(Arc::new(plan), store.client(), RATE)
 }
 
+#[cfg(feature = "compat")]
 pub fn ksp_engine_plan(store: &Store, mut plan: Plan, source: &str) -> Engine {
     let script = kontra_ksp::compile(source, &[]).unwrap();
     plan.scripts = vec![kontra_host::script::plan(&script, &[], &[])];
     Engine::new(Arc::new(plan), store.client(), RATE)
 }
 
+#[cfg(feature = "compat")]
 pub fn ksp_plan_with_slots(store: &Store, mut plan: Plan, source: &str) -> Engine {
     let script = kontra_ksp::compile(source, &[]).unwrap();
     plan.slot_shapes.types = kontra_format_kontakt::slot_types();
@@ -629,6 +634,7 @@ pub fn ksp_plan_with_slots(store: &Store, mut plan: Plan, source: &str) -> Engin
     Engine::new(Arc::new(plan), store.client(), RATE)
 }
 
+#[cfg(feature = "compat")]
 pub fn ksp_engine_with_slots(store: &Store, zones: Vec<Zone>, source: &str) -> Engine {
     let mut plan = Plan::new(zones, 16);
     for g in &mut plan.groups {
@@ -637,6 +643,7 @@ pub fn ksp_engine_with_slots(store: &Store, zones: Vec<Zone>, source: &str) -> E
     ksp_plan_with_slots(store, plan, source)
 }
 
+#[cfg(feature = "compat")]
 pub fn ksp_msg_on_note(source: &str) -> String {
     let store = Store::new(StoreConfig::DEFAULT).unwrap();
     let mut e = ksp_engine(&store, Vec::new(), source);
@@ -659,6 +666,7 @@ pub fn lua_engine(store: &mut Store, source: &str) -> Engine {
     lua_engine_plan(store, plan, source)
 }
 
+#[cfg(feature = "compat")]
 pub fn load_uvip_file(dir: &Path, name: &str, xml: &str) -> (Rack, RackAudio) {
     let uvip = dir.join(name);
     write_bytes(&uvip, xml.as_bytes(), "write uvip");
@@ -668,10 +676,12 @@ pub fn load_uvip_file(dir: &Path, name: &str, xml: &str) -> (Rack, RackAudio) {
     (rack, audio)
 }
 
+#[cfg(feature = "compat")]
 pub fn load_uvip_rack(dir: &Path, xml: &str) -> (Rack, RackAudio) {
     load_uvip_file(dir, "test.uvip", xml)
 }
 
+#[cfg(feature = "compat")]
 pub fn load_uvip_slot(
     rack: &mut Rack,
     audio: &mut RackAudio,
@@ -891,6 +901,7 @@ pub fn make_part(name: &str) -> Part {
         recall: kontra_engine::Recall::Restart,
         name: name.into(),
         diagnostics: vec![],
+        #[cfg(feature = "compat")]
         faces: vec![],
         mix: kontra_host::rack::Mix::DEFAULT,
         solo: false,

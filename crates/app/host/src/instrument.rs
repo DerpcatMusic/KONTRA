@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use kontra_engine::{Plan, ir};
-use kontra_format::{EntryRef, FormatError, FormatId, LoadCx, LoadOptions, Notes, Registry};
+#[cfg(feature = "compat")]
+use kontra_format::FormatId;
+use kontra_format::{EntryRef, FormatError, LoadCx, LoadOptions, Notes, Registry};
 use kontra_prepare::prepare;
 use kontra_stream::Store;
 
@@ -45,14 +47,16 @@ impl<K, V, const N: usize> LruCache<K, V, N> {
 pub fn registry() -> &'static Registry {
     static REGISTRY: OnceLock<Registry> = OnceLock::new();
     REGISTRY.get_or_init(|| {
+        #[cfg(feature = "compat")]
         kontra_format_kontakt::register_codecs();
         let mut reg = Registry::new();
         reg.register(kontra_format_native::Native)
             .register(kontra_format_sfz::Sfz)
             .register(kontra_format_decentsampler::DecentSampler)
             .register(kontra_format_hydrogen::Hydrogen)
-            .register(kontra_format_sf2::Sf2)
-            .register(kontra_format_toontrack::Toontrack)
+            .register(kontra_format_sf2::Sf2);
+        #[cfg(feature = "compat")]
+        reg.register(kontra_format_toontrack::Toontrack)
             .register(kontra_format_ample::Ample)
             .register(kontra_format_uvi::Uvi)
             .register(kontra_format_kontakt::Kontakt);
@@ -75,6 +79,7 @@ pub struct Loaded {
     pub name: String,
     pub plan: Plan,
     pub diagnostics: Vec<ir::Diagnostic>,
+    #[cfg(feature = "compat")]
     pub faces: Vec<Option<crate::ui::Face>>,
     pub pages: Vec<Option<kontra_lua::Ui>>,
     pub persist: Vec<crate::persist::Vars>,
@@ -171,6 +176,7 @@ pub fn reads_translated() -> u64 {
     TRANSLATED.load(Ordering::Relaxed)
 }
 
+#[cfg(feature = "compat")]
 pub(crate) fn read_key(path: &Path, saved: &[Vec<String>], known: &[PathBuf]) -> Option<ReadKey> {
     read_key_with_roots(path, saved, known, &[], &BTreeMap::new())
 }
@@ -211,6 +217,9 @@ fn read_file(
     roots: &[PathBuf],
     overrides: &BTreeMap<String, String>,
 ) -> Result<ir::Instrument, Error> {
+    #[cfg(not(feature = "compat"))]
+    let _ = saved;
+    #[cfg(feature = "compat")]
     if let Some((multi, slot)) = multi_slot(path) {
         let loaded = kontra_format_kontakt::multi_load(
             multi,
@@ -233,6 +242,7 @@ fn read_file(
         .sniff_file(path)
         .map_err(|e| FormatError::io(path, e))?
     {
+        #[cfg(feature = "compat")]
         Some((fmt, _)) if fmt.id() == FormatId::Uvi => {
             let next = std::cell::Cell::new(0);
             let swaps = |script: &ir::Script| {
@@ -269,6 +279,7 @@ pub fn sf2_slot(path: &Path) -> Option<(&Path, u16, u16)> {
     kontra_format_sf2::parse_slot(path)
 }
 
+#[cfg(feature = "compat")]
 #[must_use]
 pub fn multi_slot(path: &Path) -> Option<(&Path, u16)> {
     let multi = path
@@ -277,6 +288,13 @@ pub fn multi_slot(path: &Path) -> Option<(&Path, u16)> {
     Some((multi, path.file_name()?.to_str()?.parse().ok()?))
 }
 
+#[cfg(not(feature = "compat"))]
+#[must_use]
+pub fn multi_slot(_path: &Path) -> Option<(&Path, u16)> {
+    None
+}
+
+#[cfg(feature = "compat")]
 pub fn multi_parts(path: &Path) -> Result<Vec<PathBuf>, Error> {
     let multi =
         kontra_format_kontakt::multi_load(path, None, &kontra_library::kontakt::candidates())?;
@@ -289,24 +307,39 @@ pub fn multi_parts(path: &Path) -> Result<Vec<PathBuf>, Error> {
 
 #[must_use]
 pub fn is_preset(path: &Path) -> bool {
-    crate::presets::ours(path)
-        || path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("nksn"))
+    #[cfg(feature = "compat")]
+    {
+        crate::presets::ours(path)
+            || path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("nksn"))
+    }
+    #[cfg(not(feature = "compat"))]
+    {
+        crate::presets::ours(path)
+    }
 }
 
 #[must_use]
 pub fn preset(path: &Path, known: &[PathBuf]) -> Option<Preset> {
-    let p = path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("nksn"))
-        .then(|| kontra_format_kontakt::preset(path, known).ok())??;
-    Some(Preset {
-        name: p.name,
-        base: p.base,
-        saved: p.saved,
-        effects: p.effects,
-    })
+    #[cfg(feature = "compat")]
+    {
+        let p = path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("nksn"))
+            .then(|| kontra_format_kontakt::preset(path, known).ok())??;
+        Some(Preset {
+            name: p.name,
+            base: p.base,
+            saved: p.saved,
+            effects: p.effects,
+        })
+    }
+    #[cfg(not(feature = "compat"))]
+    {
+        let _ = (path, known);
+        None
+    }
 }
 
 pub fn load(path: &Path, rate: u32, store: &mut Store) -> Result<Loaded, Error> {
@@ -325,6 +358,7 @@ pub fn script_compiles() -> u64 {
 /// (`{set_control_par(...)}`), leaving only their popout selectors visible.
 /// Restore those three intended lines before compiling so clicking a ride or
 /// splash cymbal previews it like the other drums.
+#[cfg(feature = "compat")]
 fn script_source_fixup(source: &str) -> std::borrow::Cow<'_, str> {
     const MARKERS: [(&str, &str); 2] = [
         (
@@ -346,13 +380,16 @@ fn script_source_fixup(source: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(fixed)
 }
 
+#[cfg(feature = "compat")]
 type KspKey = (
     String,
     Vec<String>,
     Vec<(String, kontra_ksp::ControlKind, Vec<i32>)>,
 );
+#[cfg(feature = "compat")]
 static RECENT_KSP: LruCache<KspKey, kontra_ksp::Script, 8> = LruCache::new();
 
+#[cfg(feature = "compat")]
 fn compile_ksp(
     source: &str,
     set: &[&str],
@@ -396,15 +433,23 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
         progress.set_stage(kontra_protocol::LoadStage::Scripts as u8);
     }
     let scripts_start = Instant::now();
-    let (mut faces_time, mut faces, mut pages) = (Duration::ZERO, Vec::new(), Vec::new());
+    #[cfg(feature = "compat")]
+    let (mut faces_time, mut faces) = (Duration::ZERO, Vec::new());
+    #[cfg(not(feature = "compat"))]
+    let faces_time = Duration::ZERO;
+    let mut pages = Vec::new();
     let (mut persist, mut symbols, mut lua_runtimes) = (Vec::new(), Vec::new(), Vec::new());
     let mut script_meta = Vec::new();
     diagnostics.extend(instrument.diagnostics);
     plan.knob_blends = instrument.knob_blends.clone();
     plan.knob_lfos = instrument.knob_lfos.clone();
+    #[cfg(feature = "compat")]
     let mut factory_folder = None;
+    #[cfg(feature = "compat")]
     let mut conditions = Vec::<String>::new();
+    #[cfg(feature = "compat")]
     let mut sys_conditions = Vec::<String>::new();
+    #[cfg(feature = "compat")]
     let mut origin: Option<(bool, Option<PathBuf>)> = None;
 
     for (n, script) in instrument.scripts.iter().enumerate() {
@@ -450,6 +495,7 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
                         script.source.clone(),
                     ));
                     symbols.push(Box::default());
+                    #[cfg(feature = "compat")]
                     faces.push(None);
                 }
                 Err(e) => diagnostics.push(ir::Diagnostic {
@@ -460,112 +506,127 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
             }
             continue;
         }
-        let scope = (script.player, script.container.clone());
-        if origin.as_ref() != Some(&scope) {
-            conditions.clear();
-            origin = Some(scope);
-        }
-        let set: Vec<&str> = conditions.iter().map(String::as_str).collect();
-        let view = crate::perf_view::find(&script.data).map(|(_, v)| v);
-        let view: Vec<_> = view
-            .iter()
-            .flat_map(|v| &v.controls)
-            .map(|c| (c.name.as_str(), c.kind, c.params.as_slice()))
-            .collect();
-        let source = script_source_fixup(&script.source);
-        match compile_ksp(&source, &set, &view) {
-            Ok(compiled) => {
-                conditions.clone_from(&compiled.conditions);
-                if !script.player && script.container.is_none() {
-                    sys_conditions.clone_from(&conditions);
-                }
-                let mut planned = crate::script::plan(&compiled, &script.saved, &script.data);
-                planned.midi_channel = script.midi_channel;
-                planned.source_folder =
-                    crate::script::source_folder(instrument.source_path.as_deref());
-                planned.library_folder = crate::script::folder(instrument.library_path.as_deref());
-                if let Some(own) = &script.container {
-                    planned.rc_folder = crate::script::folder(Some(own));
-                } else if script.source.contains("GET_FOLDER_RC_DIR") {
-                    planned.rc_folder = instrument.source_path.as_deref().and_then(|p| {
-                        crate::script::folder(
-                            kontra_format_kontakt::Resources::open(p)
-                                .container_folder()
-                                .as_deref(),
-                        )
-                    });
-                }
-                planned.files = Some(Arc::new(crate::rack::DiskFiles::default()));
-                planned.factory_folder = *factory_folder.get_or_insert_with(|| {
-                    factory_folder_of(kontra_library::kontakt::candidates())
-                });
-                planned.links = crate::script::links(&compiled, &script.links);
-                let absent = script
-                    .links
-                    .iter()
-                    .filter(|l| crate::script::linked(&compiled, l).is_none())
-                    .count();
-                let unranged = script.links.len() - planned.links.len() - absent;
-                for (count, impact, feature) in [
-                    (
-                        absent,
-                        ir::Impact::Cosmetic,
-                        "MIDI automation of a missing script control",
-                    ),
-                    (
-                        unranged,
-                        ir::Impact::Audible,
-                        "MIDI automation of an unranged script control",
-                    ),
-                ] {
-                    if count > 0 {
-                        diagnostics.push(ir::Diagnostic {
-                            impact,
-                            feature: feature.into(),
-                            detail: script.name.clone(),
+        #[cfg(feature = "compat")]
+        {
+            let scope = (script.player, script.container.clone());
+            if origin.as_ref() != Some(&scope) {
+                conditions.clear();
+                origin = Some(scope);
+            }
+            let set: Vec<&str> = conditions.iter().map(String::as_str).collect();
+            let view = crate::perf_view::find(&script.data).map(|(_, v)| v);
+            let view: Vec<_> = view
+                .iter()
+                .flat_map(|v| &v.controls)
+                .map(|c| (c.name.as_str(), c.kind, c.params.as_slice()))
+                .collect();
+            let source = script_source_fixup(&script.source);
+            match compile_ksp(&source, &set, &view) {
+                Ok(compiled) => {
+                    conditions.clone_from(&compiled.conditions);
+                    if !script.player && script.container.is_none() {
+                        sys_conditions.clone_from(&conditions);
+                    }
+                    let mut planned = crate::script::plan(&compiled, &script.saved, &script.data);
+                    planned.midi_channel = script.midi_channel;
+                    planned.source_folder =
+                        crate::script::source_folder(instrument.source_path.as_deref());
+                    planned.library_folder =
+                        crate::script::folder(instrument.library_path.as_deref());
+                    if let Some(own) = &script.container {
+                        planned.rc_folder = crate::script::folder(Some(own));
+                    } else if script.source.contains("GET_FOLDER_RC_DIR") {
+                        planned.rc_folder = instrument.source_path.as_deref().and_then(|p| {
+                            crate::script::folder(
+                                kontra_format_kontakt::Resources::open(p)
+                                    .container_folder()
+                                    .as_deref(),
+                            )
                         });
                     }
+                    planned.files = Some(Arc::new(crate::rack::DiskFiles::default()));
+                    planned.factory_folder = *factory_folder.get_or_insert_with(|| {
+                        factory_folder_of(kontra_library::kontakt::candidates())
+                    });
+                    planned.links = crate::script::links(&compiled, &script.links);
+                    let absent = script
+                        .links
+                        .iter()
+                        .filter(|l| crate::script::linked(&compiled, l).is_none())
+                        .count();
+                    let unranged = script.links.len() - planned.links.len() - absent;
+                    for (count, impact, feature) in [
+                        (
+                            absent,
+                            ir::Impact::Cosmetic,
+                            "MIDI automation of a missing script control",
+                        ),
+                        (
+                            unranged,
+                            ir::Impact::Audible,
+                            "MIDI automation of an unranged script control",
+                        ),
+                    ] {
+                        if count > 0 {
+                            diagnostics.push(ir::Diagnostic {
+                                impact,
+                                feature: feature.into(),
+                                detail: script.name.clone(),
+                            });
+                        }
+                    }
+                    plan.scripts.push(planned);
+                    script_meta.push((
+                        if script.name.is_empty() {
+                            format!("Slot {}", n + 1)
+                        } else {
+                            script.name.clone()
+                        },
+                        "KSP".to_owned(),
+                        source.into_owned(),
+                    ));
+                    symbols.push(compiled.symbols.clone().into_boxed_slice());
+                    let start = Instant::now();
+                    let mut face = crate::ui::Face::of(&compiled, &script.data);
+                    face.player = script.player;
+                    faces.push(Some(face));
+                    faces_time += start.elapsed();
+                    pages.push(None);
+                    persist.push(crate::persist::Vars::of(n, &compiled));
                 }
-                plan.scripts.push(planned);
-                script_meta.push((
-                    if script.name.is_empty() {
-                        format!("Slot {}", n + 1)
-                    } else {
-                        script.name.clone()
-                    },
-                    "KSP".to_owned(),
-                    source.into_owned(),
-                ));
-                symbols.push(compiled.symbols.clone().into_boxed_slice());
-                let start = Instant::now();
-                let mut face = crate::ui::Face::of(&compiled, &script.data);
-                face.player = script.player;
-                faces.push(Some(face));
-                faces_time += start.elapsed();
-                pages.push(None);
-                persist.push(crate::persist::Vars::of(n, &compiled));
+                Err(e) => diagnostics.push(ir::Diagnostic {
+                    impact: ir::Impact::Broken,
+                    feature: "script compile".into(),
+                    detail: format!(
+                        "{}: {} at `{}`",
+                        script.name,
+                        e.message,
+                        line_at(&script.source, e.span.start as usize).trim()
+                    ),
+                }),
             }
-            Err(e) => diagnostics.push(ir::Diagnostic {
-                impact: ir::Impact::Broken,
-                feature: "script compile".into(),
-                detail: format!(
-                    "{}: {} at `{}`",
-                    script.name,
-                    e.message,
-                    line_at(&script.source, e.span.start as usize).trim()
-                ),
-            }),
+        }
+        #[cfg(not(feature = "compat"))]
+        {
+            diagnostics.push(ir::Diagnostic {
+                impact: ir::Impact::Audible,
+                feature: "KSP scripts require the `compat` feature".into(),
+                detail: script.name.clone(),
+            });
         }
     }
-    let declares = |part: &str| sys_conditions.iter().any(|c| c.eq_ignore_ascii_case(part));
-    if declares("NO_SYS_SCRIPT_RLS_TRIG") {
-        plan.release_zones = kontra_engine::ReleaseZones::WithNote;
-    }
-    if declares("NO_SYS_SCRIPT_PEDAL") {
-        plan.sustain_pedal = kontra_engine::SustainPedal::ToScripts;
-    }
-    if declares("NO_SYS_SCRIPT_GROUP_START") {
-        plan.group_start = kontra_engine::GroupStart::Scripted;
+    #[cfg(feature = "compat")]
+    {
+        let declares = |part: &str| sys_conditions.iter().any(|c| c.eq_ignore_ascii_case(part));
+        if declares("NO_SYS_SCRIPT_RLS_TRIG") {
+            plan.release_zones = kontra_engine::ReleaseZones::WithNote;
+        }
+        if declares("NO_SYS_SCRIPT_PEDAL") {
+            plan.sustain_pedal = kontra_engine::SustainPedal::ToScripts;
+        }
+        if declares("NO_SYS_SCRIPT_GROUP_START") {
+            plan.group_start = kontra_engine::GroupStart::Scripted;
+        }
     }
     let mut lua_slot_samples = HashMap::new();
     if !lua_runtimes.is_empty() {
@@ -592,6 +653,7 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
         name: instrument.name,
         plan,
         diagnostics,
+        #[cfg(feature = "compat")]
         faces,
         pages,
         persist,
@@ -615,6 +677,7 @@ fn lua_script_dir(script: &ir::Script) -> String {
         .unwrap_or_default()
 }
 
+#[cfg(feature = "compat")]
 fn script_swaps(script: &ir::Script, saved: &[String]) -> Vec<kontra_format_uvi::Swap> {
     kontra_lua::sample_loads(&script.source, &lua_modules(script), saved)
         .into_iter()
@@ -635,6 +698,7 @@ fn lua_modules(script: &ir::Script) -> Vec<(String, String)> {
         .collect()
 }
 
+#[cfg(feature = "compat")]
 fn line_at(source: &str, at: usize) -> &str {
     let at = at.min(source.len());
     let start = source
@@ -648,6 +712,7 @@ fn line_at(source: &str, at: usize) -> &str {
     source.get(start..end).unwrap_or_default()
 }
 
+#[cfg(feature = "compat")]
 fn factory_folder_of(candidates: Vec<PathBuf>) -> Option<kontra_engine::Text> {
     candidates
         .into_iter()
@@ -670,6 +735,7 @@ mod tests {
 
     /// A slot's `SET_CONDITION` reaches the slots after it and Kontakt's own
     /// script after the last; a later `RESET_CONDITION` takes it back.
+    #[cfg(feature = "compat")]
     #[test]
     fn the_system_script_reads_the_conditions_every_slot_leaves() {
         use kontra_engine::{ReleaseZones, SustainPedal};
@@ -746,6 +812,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[cfg(feature = "compat")]
     #[test]
     fn factory_folder_is_the_first_installed_executables_folder() {
         let dir = std::env::temp_dir().join(format!("kontra-factory-{}", std::process::id()));
@@ -762,6 +829,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(feature = "compat")]
     #[test]
     fn ggd_ride_and_splash_show_lines_are_restored() {
         let source = "on init\n\t{set_control_par(get_ui_id($KIT_SplashButton),$CONTROL_PAR_HIDE,$SHOW)}\n\t{set_control_par(get_ui_id($KIT_RideButton),$CONTROL_PAR_HIDE,$SHOW)}\nend on\n";

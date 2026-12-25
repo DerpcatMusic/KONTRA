@@ -8,9 +8,13 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+default = ["compat"]
+compat = ["kontra-library/compat"]
+
 [dependencies]
 dirs = "5"
-kontra-library = { version = "0.0.0", path = "../library" }
+kontra-library = { version = "0.0.0", path = "../library", default-features = false }
 kontra-ui-model = { path = "../../model/ui-model" }
 morf = { workspace = true }
 moose-core.workspace = true

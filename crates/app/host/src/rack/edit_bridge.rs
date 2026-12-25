@@ -199,6 +199,7 @@ fn format_mod_target(addr: &ir::ParamAddr) -> String {
     }
 }
 
+#[cfg(feature = "compat")]
 fn is_toontrack_virtual_path(path: &Path) -> bool {
     if kontra_format_toontrack::format::is_preset(path) {
         return true;
@@ -213,6 +214,11 @@ fn is_toontrack_virtual_path(path: &Path) -> bool {
         .file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|n| n.eq_ignore_ascii_case("Configs") || n.eq_ignore_ascii_case("uberconf"))
+}
+
+#[cfg(not(feature = "compat"))]
+fn is_toontrack_virtual_path(_path: &Path) -> bool {
+    false
 }
 
 pub(super) fn detect_format_tag(path: Option<&Path>, plan: &Plan) -> String {
@@ -278,6 +284,7 @@ fn plan_rack_mut(plan: &mut Plan, at: ir::RackAt) -> Option<&mut Vec<Option<ir::
     }
 }
 
+#[cfg(feature = "compat")]
 fn line_of_offset(src: &str, byte_offset: usize) -> u32 {
     let end = byte_offset.min(src.len());
     src.get(..end).map_or(1, |s| {
@@ -328,6 +335,7 @@ impl Rack {
             recall: kontra_engine::Recall::Restart,
             name,
             diagnostics: Vec::new(),
+            #[cfg(feature = "compat")]
             faces: Vec::new(),
             mix: self.mix_of(part),
             solo: false,
@@ -3135,16 +3143,26 @@ impl Rack {
                     Err(e) => Err(vec![(1, e.to_string())]),
                 }
             } else {
-                match kontra_ksp::compile(&source, &[]) {
-                    Ok(compiled) => {
-                        let planned = crate::script::plan(&compiled, &[], &[]);
-                        let vm = Vm::new(&planned.program, planned.coroutines, None);
-                        Ok((planned, vm))
+                #[cfg(feature = "compat")]
+                {
+                    match kontra_ksp::compile(&source, &[]) {
+                        Ok(compiled) => {
+                            let planned = crate::script::plan(&compiled, &[], &[]);
+                            let vm = Vm::new(&planned.program, planned.coroutines, None);
+                            Ok((planned, vm))
+                        }
+                        Err(e) => {
+                            let line = line_of_offset(&source, e.span.start as usize);
+                            Err(vec![(line, e.message)])
+                        }
                     }
-                    Err(e) => {
-                        let line = line_of_offset(&source, e.span.start as usize);
-                        Err(vec![(line, e.message)])
-                    }
+                }
+                #[cfg(not(feature = "compat"))]
+                {
+                    Err(vec![(
+                        1,
+                        "KSP scripts require the `compat` feature".to_owned(),
+                    )])
                 }
             };
 
@@ -3154,9 +3172,12 @@ impl Rack {
                     *cell = planned;
                 } else {
                     while plan.scripts.len() < idx {
+                        #[cfg(feature = "compat")]
                         let empty = kontra_ksp::compile("on init\nend on\n", &[])
                             .map(|c| crate::script::plan(&c, &[], &[]))
                             .unwrap_or_else(|_| planned.clone());
+                        #[cfg(not(feature = "compat"))]
+                        let empty = planned.clone();
                         plan.scripts.push(empty);
                     }
                     plan.scripts.push(planned);
@@ -3729,6 +3750,7 @@ mod format_tag_tests {
     #[test]
     fn detect_format_tag_recognizes_toontrack_extensions_virtual_paths_and_hydrogen() {
         let plan = kontra_engine::Plan::new(Vec::new(), 64);
+        #[cfg(feature = "compat")]
         for p in [
             "Kit.s20",
             "Kit.sd3p",
@@ -3885,6 +3907,7 @@ mod lane_d_tests {
             recall: kontra_engine::Recall::Restart,
             name: "LaneD".into(),
             diagnostics: vec![],
+            #[cfg(feature = "compat")]
             faces: vec![],
             mix: Mix::DEFAULT,
             solo: false,

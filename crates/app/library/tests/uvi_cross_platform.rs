@@ -1,5 +1,6 @@
 //! Cross-platform & fresh-machine discovery, scanning, and caching tests for UVI libraries.
 #![cfg(test)]
+#![cfg(feature = "compat")]
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};

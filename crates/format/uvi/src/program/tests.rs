@@ -3706,3 +3706,69 @@ fn sparkverb_mode_and_dual_delay_corpus_attrs_emit_zero_ignored_diagnostics() {
         out.diagnostics
     );
 }
+
+#[test]
+fn layer_num_voices_per_note_default_is_clean_and_unison_reports_audible() {
+    let xml = r#"<Program Gain="1">
+      <Layers>
+        <Layer Name="Layer 0" Gain="1" Pan="0" CustomPolyphony="0" PlayMode="0" NumVoicesPerNote="1">
+          <Keygroups><Keygroup><Oscillators><SamplePlayer SamplePath="./a.wav"/></Oscillators></Keygroup></Keygroups>
+        </Layer>
+        <Layer Name="Layer 1" Gain="1" Pan="0" CustomPolyphony="0" PlayMode="0" NumVoicesPerNote="4">
+          <Keygroups><Keygroup><Oscillators><SamplePlayer SamplePath="./b.wav"/></Oscillators></Keygroup></Keygroups>
+        </Layer>
+      </Layers>
+    </Program>"#;
+    let doc = roxmltree::Document::parse(xml).unwrap();
+    let out = translate(doc.root_element(), "Presets", &Stub, &|_| Vec::new()).unwrap();
+    // Default NumVoicesPerNote="1" is a single normal voice (not a per-key choke).
+    assert_eq!(out.groups[0].voice_group, None);
+    assert!(out.voice_groups.is_empty());
+    assert!(
+        !out.diagnostics
+            .iter()
+            .any(|d| d.feature == "ignored Layer.NumVoicesPerNote"),
+        "{:?}",
+        out.diagnostics
+    );
+    let unison: Vec<_> = out
+        .diagnostics
+        .iter()
+        .filter(|d| d.feature == "unmodelled Layer.NumVoicesPerNote")
+        .collect();
+    assert_eq!(unison.len(), 1, "{:?}", out.diagnostics);
+    assert_eq!(unison[0].impact, ir::Impact::Audible);
+    assert!(unison[0].detail.contains('4'), "{:?}", unison[0]);
+}
+
+#[test]
+fn step_envelope_levels_and_depth_translate_with_zero_ignored_diagnostics() {
+    let xml = r#"<Program Gain="1">
+      <Modulators>
+        <StepEnvelope Name="Step Envelope 1" Bypass="0" SyncToHost="1" NumSteps="4" Freq="0.25"
+          Retrigger="0" Bipolar="0" InterpolationMode="0" Smooth="0" Depth="0.5"
+          Levels="0,000000 1,000000 0,500000 0,250000"/>
+      </Modulators>
+      <Layers><Layer Gain="1" Pan="0" NumVoicesPerNote="1"><Keygroups><Keygroup LowKey="0" HighKey="127">
+        <Oscillators>
+          <SamplePlayer Bypass="0" SamplePath="./a.wav">
+            <Connections>
+              <SignalConnection Ratio="12" Source="$Program/Step Envelope 1" Destination="Pitch" Mapper="" ConnectionMode="0" Bypass="0" Inverted="0"/>
+            </Connections>
+          </SamplePlayer>
+        </Oscillators>
+      </Keygroup></Keygroups></Layer></Layers>
+    </Program>"#;
+    let doc = roxmltree::Document::parse(xml).unwrap();
+    let out = translate(doc.root_element(), "Presets", &Stub, &|_| Vec::new()).unwrap();
+    assert!(
+        out.diagnostics.is_empty(),
+        "expected zero diagnostics, got {:?}",
+        out.diagnostics
+    );
+    let shaper = &out.groups[0].shapers[0];
+    for (p, level) in [(0.125, 0.0), (0.375, 0.5), (0.625, 0.25), (0.875, 0.125)] {
+        let x = 1.0 - 2.0 * p;
+        assert!((shaper.apply((x + 1.0) / 2.0) - level).abs() < 1e-6, "{p}");
+    }
+}

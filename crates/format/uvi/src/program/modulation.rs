@@ -932,6 +932,7 @@ pub(super) fn steps(node: Node) -> Option<(ir::Lfo, Vec<f32>, f32)> {
         .ok()
         .map_or(0.0, |v| v.max(0.0) as f32);
     let tau = smooth / 3f32.ln();
+    let depth = num(node, "Depth", 1.0).ok()?.clamp(0.0, 1.0) as f32;
     let last = ENTRIES_PER_STEP * n;
     let table = (0..=last)
         .map(|j| {
@@ -939,6 +940,7 @@ pub(super) fn steps(node: Node) -> Option<(ir::Lfo, Vec<f32>, f32)> {
                 .get(((last - j) % last) / ENTRIES_PER_STEP)
                 .copied()
                 .unwrap_or(0.0)
+                * depth
         })
         .collect();
     let lfo = ir::Lfo {

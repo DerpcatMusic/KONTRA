@@ -2,10 +2,13 @@
 //! `.txt` beside it that says how the image animates and stretches. A UVI
 //! script's: a path from its folder inside the program's bank.
 
-use std::collections::{BTreeMap, HashMap};
+#[cfg(feature = "compat")]
+use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 
+#[cfg(feature = "compat")]
 use kontra_format_kontakt::Resources;
 use kontra_ui_model as ui;
 
@@ -17,8 +20,11 @@ pub struct Library {
 }
 
 enum LibraryBacking {
+    #[cfg(feature = "compat")]
     Kontakt(Resources),
+    #[cfg(feature = "compat")]
     Uvi(Box<kontra_format_uvi::Resources>),
+    #[cfg(feature = "compat")]
     Toontrack {
         dir: PathBuf,
         extras: BTreeMap<String, PathBuf>,
@@ -26,12 +32,15 @@ enum LibraryBacking {
     DecentSampler {
         dir: PathBuf,
     },
+    #[cfg(not(feature = "compat"))]
+    Empty,
 }
 
 impl Library {
     /// The library the instrument at `path` belongs to.
     #[must_use]
     pub fn open(path: &Path) -> Self {
+        #[cfg(feature = "compat")]
         let backing = if kontra_format_uvi::is_uvi(path) {
             LibraryBacking::Uvi(Box::new(kontra_format_uvi::Resources::open(path)))
         } else if kontra_format_toontrack::format::is_preset(path) {
@@ -64,6 +73,18 @@ impl Library {
         } else {
             LibraryBacking::Kontakt(Resources::open(path))
         };
+        #[cfg(not(feature = "compat"))]
+        let backing = if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("dspreset"))
+        {
+            LibraryBacking::DecentSampler {
+                dir: path.parent().unwrap_or(path).to_path_buf(),
+            }
+        } else {
+            LibraryBacking::Empty
+        };
         Self {
             backing,
             meta_cache: HashMap::new(),
@@ -73,8 +94,11 @@ impl Library {
     /// The bytes of the file at a tree asset path.
     pub fn read(&mut self, path: &str) -> Option<Vec<u8>> {
         match &mut self.backing {
+            #[cfg(feature = "compat")]
             LibraryBacking::Kontakt(r) => r.read(path.strip_prefix("Resources/").unwrap_or(path)),
+            #[cfg(feature = "compat")]
             LibraryBacking::Uvi(r) => r.read(path),
+            #[cfg(feature = "compat")]
             LibraryBacking::Toontrack { dir, extras } => {
                 let rel = Path::new(path);
                 if rel.is_absolute()
@@ -99,6 +123,8 @@ impl Library {
                 let full = resolve_decentsampler_file(dir, path)?;
                 std::fs::read(&full).ok()
             }
+            #[cfg(not(feature = "compat"))]
+            LibraryBacking::Empty => None,
         }
     }
 
@@ -106,9 +132,11 @@ impl Library {
     /// without decrypting or allocating multi-megabyte sprite strips).
     pub fn read_prefix(&mut self, path: &str, max_bytes: usize) -> Option<Vec<u8>> {
         match &mut self.backing {
+            #[cfg(feature = "compat")]
             LibraryBacking::Kontakt(r) => {
                 r.read_prefix(path.strip_prefix("Resources/").unwrap_or(path), max_bytes)
             }
+            #[cfg(feature = "compat")]
             LibraryBacking::Uvi(r) => r.read_prefix(path, max_bytes),
             LibraryBacking::DecentSampler { dir } => {
                 let full = resolve_decentsampler_file(dir, path)?;
@@ -117,11 +145,14 @@ impl Library {
                 file.take(max_bytes as u64).read_to_end(&mut bytes).ok()?;
                 Some(bytes)
             }
+            #[cfg(feature = "compat")]
             LibraryBacking::Toontrack { .. } => {
                 let mut bytes = self.read(path)?;
                 bytes.truncate(max_bytes);
                 Some(bytes)
             }
+            #[cfg(not(feature = "compat"))]
+            LibraryBacking::Empty => None,
         }
     }
 
@@ -605,6 +636,7 @@ mod tests {
         assert_eq!(super::size(svg_px.as_bytes()), Some((88.0, 44.0)));
     }
 
+    #[cfg(feature = "compat")]
     #[test]
     fn toontrack_library_reads_packed_ttfs_and_cross_library_ext_assets() {
         let dir = std::env::temp_dir().join(format!("kontra-pic-ttfs-{}", std::process::id()));

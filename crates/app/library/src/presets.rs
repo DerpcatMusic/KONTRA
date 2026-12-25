@@ -322,12 +322,14 @@ pub fn list(folder: &Path, library: &str) -> Vec<PathBuf> {
 }
 
 /// Kontakt's `User Content` snapshot folder.
+#[cfg(feature = "compat")]
 #[must_use]
 pub fn kontakt_folder() -> Option<PathBuf> {
     Some(dirs::document_dir()?.join("Native Instruments/User Content"))
 }
 
 /// Kontakt user snapshots (`<folder>/<instrument>/*.nksn`) for `instruments`, sorted.
+#[cfg(feature = "compat")]
 #[must_use]
 pub fn snapshots<'a>(
     folder: &Path,
@@ -365,6 +367,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "compat")]
     #[test]
     fn kontakts_user_snapshots_list_by_instrument_name() {
         let root =

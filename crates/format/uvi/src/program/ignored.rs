@@ -74,7 +74,7 @@ const TAG_ATTRS: &[(&str, &str)] = &[
     ),
     (
         "Layer",
-        "Bypass BypassInsertFX CustomPolyphony Gain GlideMode GlideTime LowKey HighKey LowVelocity HighVelocity Mute NotePolyphony NumVoices Pan PlayMode Polyphony PortamentoCurve PortamentoMode PortamentoTime Solo VelocityCurve",
+        "Bypass BypassInsertFX CustomPolyphony Gain GlideMode GlideTime LowKey HighKey LowVelocity HighVelocity Mute NotePolyphony NumVoices NumVoicesPerNote Pan PlayMode Polyphony PortamentoCurve PortamentoMode PortamentoTime Solo VelocityCurve",
     ),
     (
         "Keygroup",
@@ -239,7 +239,7 @@ const TAG_ATTRS: &[(&str, &str)] = &[
     ),
     (
         "StepEnvelope",
-        "Bipolar Bypass Depth Freq InterpolationMode Level ManualTrigger NumSteps Retrigger Smooth SyncToHost",
+        "Bipolar Bypass Depth Freq InterpolationMode Level Levels ManualTrigger NumSteps Retrigger Smooth SyncToHost",
     ),
     (
         "Drunk",

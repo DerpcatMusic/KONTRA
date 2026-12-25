@@ -7,12 +7,16 @@ pub mod browser;
 pub mod channel_mixer;
 pub mod edit;
 pub mod instrument;
+#[cfg(feature = "compat")]
 pub mod k8_tools;
 pub mod kinds;
+#[cfg(feature = "compat")]
 pub mod komplete_ui;
 pub mod microtuning;
 pub mod mixer;
+#[cfg(feature = "compat")]
 pub mod nks;
+#[cfg(feature = "compat")]
 pub use kontra_face::perf_view;
 pub mod persist;
 pub mod presets;
@@ -23,6 +27,7 @@ pub mod sound;
 pub mod state;
 pub use kontra_face as ui;
 /// The picture a UVI bank shows in the browser.
+#[cfg(feature = "compat")]
 pub use kontra_format_uvi::cover as bank_cover;
 pub mod view;
 
@@ -34,8 +39,10 @@ mod error {
     pub enum Error {
         #[error(transparent)]
         Format(#[from] kontra_format::FormatError),
+        #[cfg(feature = "compat")]
         #[error(transparent)]
         Kontakt(#[from] kontra_format_kontakt::Error),
+        #[cfg(feature = "compat")]
         #[error(transparent)]
         Uvi(#[from] kontra_format_uvi::Error),
         #[error("part {part} is past the rack's {max}")]

@@ -479,6 +479,14 @@ impl<L: Library> Translator<'_, '_, L> {
         &mut self,
         layer: Node,
     ) -> Result<(Option<usize>, Option<ir::Glide>), String> {
+        // `NumVoicesPerNote` is unison voices per note (default 1 = single voice);
+        // IR has no layer-level unison multiplier, so report values > 1 honestly.
+        if let Some(v) = layer.attribute("NumVoicesPerNote")
+            && num(layer, "NumVoicesPerNote", 1.0)? > 1.0
+        {
+            self.notes
+                .add(ir::Impact::Audible, "unmodelled Layer.NumVoicesPerNote", v);
+        }
         let mode = num(layer, "PlayMode", 0.0)? as u8;
         let mono = matches!(mode, 2..=4);
         let slides = matches!(mode, 1 | 3 | 4);

@@ -29,6 +29,16 @@ pub fn fast_storage(file: &Path) -> bool {
     }
 }
 
+/// Extracts the mount source path for `dev_id` (`"major:minor"`) from
+/// `/proc/self/mountinfo` without per-line allocations.
+#[cfg(target_os = "linux")]
+fn mountinfo_source<'a>(table: &'a str, dev_id: &str) -> Option<&'a str> {
+    table.lines().find_map(|line| {
+        let (head, tail) = line.split_once(" - ")?;
+        (head.split_whitespace().nth(2)? == dev_id).then(|| tail.split_whitespace().nth(1))?
+    })
+}
+
 /// Whether the device holding `file` is a spinning disk, as the kernel
 /// reports it: the same answer every time, where a timed read changes with
 /// the machine's load (Dolce pinned 52 MB one run and 260 MB the next).
@@ -42,11 +52,8 @@ fn rotational(file: &Path) -> Option<bool> {
         // btrfs and friends number their mounts anonymously: the mount table
         // names the device behind.
         let table = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
-        let source = table.lines().find_map(|line| {
-            let (head, tail) = line.split_once(" - ")?;
-            (head.split_whitespace().nth(2)? == format!("{major}:{minor}"))
-                .then(|| tail.split_whitespace().nth(1).map(str::to_owned))?
-        })?;
+        let dev_id = format!("{major}:{minor}");
+        let source = mountinfo_source(&table, &dev_id)?;
         format!("/sys/class/block/{}", source.rsplit('/').next()?)
     } else {
         format!("/sys/dev/block/{major}:{minor}")
@@ -102,5 +109,21 @@ mod tests {
         let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
         let first = super::fast_storage(&file);
         assert!((0..50).all(|_| super::fast_storage(&file) == first));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mountinfo_source_matches_major_minor_device() {
+        let table = "\
+22 1 0:21 / /proc rw,nosuid - proc proc rw
+35 1 0:31 /@data /data rw,relatime - btrfs /dev/nvme0n1p2 rw,compress=zstd
+40 1 8:1 / /boot rw - ext4 /dev/sda1 rw
+";
+        assert_eq!(
+            super::mountinfo_source(table, "0:31"),
+            Some("/dev/nvme0n1p2")
+        );
+        assert_eq!(super::mountinfo_source(table, "8:1"), Some("/dev/sda1"));
+        assert_eq!(super::mountinfo_source(table, "0:99"), None);
     }
 }

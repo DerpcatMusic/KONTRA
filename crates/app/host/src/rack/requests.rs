@@ -19,6 +19,16 @@ use kontra_stream::{BlobKey, Files, LoadRequest, Sample, StreamClient};
 
 use super::{Command, Plan, Rack};
 
+#[cfg(feature = "compat")]
+use kontra_format_uvi::RuntimeSample;
+
+#[cfg(not(feature = "compat"))]
+#[derive(Clone, Debug)]
+struct RuntimeSample {
+    sample: ir::Sample,
+    loops: Vec<ir::Loop>,
+}
+
 /// Cached runtime-loaded sample and metadata for one `(file, offset)` member.
 #[derive(Clone)]
 pub(super) struct CachedSample {
@@ -33,6 +43,7 @@ pub(super) struct CachedSample {
 #[derive(Default)]
 pub(super) struct PartLuaRuntime {
     channels: Vec<(Arc<RuntimeChannel>, String)>,
+    #[cfg(feature = "compat")]
     library: Option<kontra_format_uvi::RuntimeLibrary>,
     sample_cache: HashMap<(PathBuf, u64), CachedSample>,
     slot_sample: HashMap<(u32, u16), (PathBuf, u64)>,
@@ -44,7 +55,10 @@ impl PartLuaRuntime {
     pub(super) fn reset(&mut self) {
         self.channels.iter().for_each(|(ch, _)| ch.disconnect());
         self.channels.clear();
-        self.library = None;
+        #[cfg(feature = "compat")]
+        {
+            self.library = None;
+        }
         self.sample_cache.clear();
         self.slot_sample.clear();
         self.pending_replies.clear();
@@ -296,7 +310,7 @@ impl Rack {
         if drained.is_empty() {
             return;
         }
-        let Some((generation, source_path, base_plan)) =
+        let Some((generation, _source_path, base_plan)) =
             self.parts.get(part).and_then(Option::as_ref).and_then(|p| {
                 Some((
                     p.script.generation,
@@ -310,8 +324,9 @@ impl Rack {
         let Some(rt) = self.lua_runtime.get_mut(part) else {
             return;
         };
+        #[cfg(feature = "compat")]
         if rt.library.is_none()
-            && let Some(path) = source_path.as_deref()
+            && let Some(path) = _source_path.as_deref()
         {
             rt.library = kontra_format_uvi::RuntimeLibrary::open(path);
         }
@@ -340,10 +355,8 @@ impl Rack {
         }
 
         // Step 1 & 2: Resolve unique winning LoadSample paths and pre-cache missing samples.
-        let mut resolved_samples: HashMap<
-            (usize, String),
-            Result<kontra_format_uvi::RuntimeSample, String>,
-        > = HashMap::new();
+        let mut resolved_samples: HashMap<(usize, String), Result<RuntimeSample, String>> =
+            HashMap::new();
         let mut to_load: Vec<(PathBuf, u64, ir::Sample, Vec<ir::Loop>)> = Vec::new();
         let mut to_load_seen: HashSet<(PathBuf, u64)> = HashSet::new();
         for (i, (rt_idx, req)) in drained.iter().enumerate() {
@@ -367,12 +380,20 @@ impl Rack {
             }
             let key = (*rt_idx, path.as_str().to_owned());
             let dir = rt.script_dir(*rt_idx);
-            let res = resolved_samples
-                .entry(key)
-                .or_insert_with(|| match &rt.library {
-                    Some(lib) => lib.sample(dir, path.as_str()),
-                    None => resolve_disk_fallback(path.as_str()),
-                });
+            let res = resolved_samples.entry(key).or_insert_with(|| {
+                #[cfg(feature = "compat")]
+                {
+                    match &rt.library {
+                        Some(lib) => lib.sample(dir, path.as_str()),
+                        None => resolve_disk_fallback(path.as_str()),
+                    }
+                }
+                #[cfg(not(feature = "compat"))]
+                {
+                    let _ = dir;
+                    resolve_disk_fallback(path.as_str())
+                }
+            });
             let Ok(rs) = res else {
                 continue;
             };
@@ -502,7 +523,10 @@ impl Rack {
                         continue;
                     }
                     let dir = rt.script_dir(rt_idx).to_owned();
+                    #[cfg(feature = "compat")]
                     let mapped = resolve_mapping(rt.library.as_ref(), &dir, path.as_str());
+                    #[cfg(not(feature = "compat"))]
+                    let mapped = resolve_mapping(&dir, path.as_str());
                     let mut missing = Vec::new();
                     let mut seen = HashSet::new();
                     for m in &mapped {
@@ -920,7 +944,7 @@ pub(super) fn init_tables(engine: &mut Engine, client: &StreamClient) {
 }
 
 struct MappingZoneSpec {
-    sample: kontra_format_uvi::RuntimeSample,
+    sample: RuntimeSample,
     keys: (u8, u8),
     velocities: (u8, u8),
     root: u8,
@@ -970,7 +994,7 @@ fn make_reply(
     }
 }
 
-fn resolve_disk_fallback(reference: &str) -> Result<kontra_format_uvi::RuntimeSample, String> {
+fn resolve_disk_fallback(reference: &str) -> Result<RuntimeSample, String> {
     let path = PathBuf::from(reference);
     if !path.is_file() {
         return Err(format!("{reference}: file not found"));
@@ -983,7 +1007,7 @@ fn resolve_disk_fallback(reference: &str) -> Result<kontra_format_uvi::RuntimeSa
         return Err(format!("{reference}: sample has no frames"));
     }
     let loops = hdr.loops.into_iter().map(|l| l.to_ir_loop(false)).collect();
-    Ok(kontra_format_uvi::RuntimeSample {
+    Ok(RuntimeSample {
         sample: ir::Sample {
             name: reference.to_owned(),
             file: path,
@@ -1000,7 +1024,7 @@ fn resolve_disk_fallback(reference: &str) -> Result<kontra_format_uvi::RuntimeSa
 }
 
 fn resolve_mapping(
-    lib: Option<&kontra_format_uvi::RuntimeLibrary>,
+    #[cfg(feature = "compat")] lib: Option<&kontra_format_uvi::RuntimeLibrary>,
     script_dir: &str,
     reference: &str,
 ) -> Vec<MappingZoneSpec> {
@@ -1021,72 +1045,81 @@ fn resolve_mapping(
         reverse: false,
     };
     if is_audio {
+        #[cfg(feature = "compat")]
         let res = lib.map_or_else(
             || resolve_disk_fallback(reference),
             |l| l.sample(script_dir, reference),
         );
+        #[cfg(not(feature = "compat"))]
+        let res = {
+            let _ = script_dir;
+            resolve_disk_fallback(reference)
+        };
         return res.into_iter().map(plain).collect();
     }
-    let member = match lib {
-        Some(l) => l.read_member(script_dir, reference),
-        None => {
-            let p = PathBuf::from(reference);
-            std::fs::read(&p).ok().map(|b| {
-                let dir = p
-                    .parent()
-                    .map(|d| d.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                (dir, b)
-            })
-        }
-    };
-    if let Some((base_dir, bytes)) = member
-        && let Some(text) = kontra_format_uvi::decode_program_text(&bytes)
+    #[cfg(feature = "compat")]
     {
-        let zones: Vec<MappingZoneSpec> = kontra_format_uvi::parse_mapping_xml(&text)
-            .into_iter()
-            .filter_map(|e| {
-                let sample = match lib {
-                    Some(l) => l
-                        .sample(&base_dir, &e.sample_path)
-                        .or_else(|_| l.sample(script_dir, &e.sample_path))
-                        .or_else(|_| l.sample("", &e.sample_path))
-                        .ok()?,
-                    None => {
-                        let joined = if base_dir.is_empty() {
-                            e.sample_path.clone()
-                        } else {
-                            format!("{base_dir}/{}", e.sample_path)
-                        };
-                        resolve_disk_fallback(&joined)
-                            .or_else(|_| resolve_disk_fallback(&e.sample_path))
-                            .ok()?
-                    }
-                };
-                let start = e.start.min(sample.sample.frames);
-                Some(MappingZoneSpec {
-                    sample,
-                    keys: (e.low_key, e.high_key),
-                    velocities: (e.low_velocity, e.high_velocity),
-                    root: e.base_note,
-                    tune: e.tune,
-                    gain: e.gain,
-                    start,
-                    reverse: e.reverse,
+        let member = match lib {
+            Some(l) => l.read_member(script_dir, reference),
+            None => {
+                let p = PathBuf::from(reference);
+                std::fs::read(&p).ok().map(|b| {
+                    let dir = p
+                        .parent()
+                        .map(|d| d.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    (dir, b)
                 })
-            })
-            .collect();
-        if !zones.is_empty() {
-            return zones;
+            }
+        };
+        if let Some((base_dir, bytes)) = member
+            && let Some(text) = kontra_format_uvi::decode_program_text(&bytes)
+        {
+            let zones: Vec<MappingZoneSpec> = kontra_format_uvi::parse_mapping_xml(&text)
+                .into_iter()
+                .filter_map(|e| {
+                    let sample = match lib {
+                        Some(l) => l
+                            .sample(&base_dir, &e.sample_path)
+                            .or_else(|_| l.sample(script_dir, &e.sample_path))
+                            .or_else(|_| l.sample("", &e.sample_path))
+                            .ok()?,
+                        None => {
+                            let joined = if base_dir.is_empty() {
+                                e.sample_path.clone()
+                            } else {
+                                format!("{base_dir}/{}", e.sample_path)
+                            };
+                            resolve_disk_fallback(&joined)
+                                .or_else(|_| resolve_disk_fallback(&e.sample_path))
+                                .ok()?
+                        }
+                    };
+                    let start = e.start.min(sample.sample.frames);
+                    Some(MappingZoneSpec {
+                        sample,
+                        keys: (e.low_key, e.high_key),
+                        velocities: (e.low_velocity, e.high_velocity),
+                        root: e.base_note,
+                        tune: e.tune,
+                        gain: e.gain,
+                        start,
+                        reverse: e.reverse,
+                    })
+                })
+                .collect();
+            if !zones.is_empty() {
+                return zones;
+            }
         }
-    }
-    if let Some(l) = lib {
-        let mut files = l.audio_under(script_dir, reference);
-        files.sort();
-        return files
-            .into_iter()
-            .filter_map(|p| Some(plain(l.sample("", &p).ok()?)))
-            .collect();
+        if let Some(l) = lib {
+            let mut files = l.audio_under(script_dir, reference);
+            files.sort();
+            return files
+                .into_iter()
+                .filter_map(|p| Some(plain(l.sample("", &p).ok()?)))
+                .collect();
+        }
     }
     Vec::new()
 }

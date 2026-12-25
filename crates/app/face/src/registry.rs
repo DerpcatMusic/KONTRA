@@ -175,15 +175,23 @@ impl FaceRendererRegistry {
         reg
     }
 
-    /// Registry containing both core faces and third-party compat face providers.
+    /// Registry containing both core faces and third-party compat face providers
+    /// (when the `compat` feature is enabled; equivalent to [`Self::core`] otherwise).
     #[must_use]
     pub fn full() -> Self {
-        let mut reg = Self::core();
-        reg.register(CompatFaceDescriptor::new("kontakt"));
-        reg.register(CompatFaceDescriptor::new("lua"));
-        reg.register(CompatFaceDescriptor::new("ample"));
-        reg.register(CompatFaceDescriptor::new("toontrack"));
-        reg
+        #[cfg(feature = "compat")]
+        {
+            let mut reg = Self::core();
+            reg.register(CompatFaceDescriptor::new("kontakt"));
+            reg.register(CompatFaceDescriptor::new("lua"));
+            reg.register(CompatFaceDescriptor::new("ample"));
+            reg.register(CompatFaceDescriptor::new("toontrack"));
+            reg
+        }
+        #[cfg(not(feature = "compat"))]
+        {
+            Self::core()
+        }
     }
 
     pub fn register<P: FaceProvider>(&mut self, provider: P) -> &mut Self {
@@ -261,7 +269,15 @@ mod tests {
         assert_eq!(sfz_iface.stock_skin, ui::StockSkin::Minimal);
 
         let full = FaceRendererRegistry::full();
-        assert_eq!(full.by_tier(FaceTier::Compat).count(), 4);
-        assert!(full.by_id("kontakt").is_some());
+        #[cfg(feature = "compat")]
+        {
+            assert_eq!(full.by_tier(FaceTier::Compat).count(), 4);
+            assert!(full.by_id("kontakt").is_some());
+        }
+        #[cfg(not(feature = "compat"))]
+        {
+            assert_eq!(full.by_tier(FaceTier::Compat).count(), 0);
+            assert!(full.by_id("kontakt").is_none());
+        }
     }
 }
