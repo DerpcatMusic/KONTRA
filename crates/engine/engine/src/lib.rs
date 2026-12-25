@@ -1118,12 +1118,15 @@ impl Engine {
         for g in &mut engine.groups {
             g.held.reserve(16);
         }
-        for ch in engine.cc_values.iter_mut() {
-            ch[7] = 100;
-            ch[11] = 127;
-            for (cc, v) in engine.plan.relays.iter().filter_map(|r| r.on.cc_initial()) {
-                if let Some(slot) = ch.get_mut(usize::from(cc)) {
-                    *slot = v;
+        for (ch_idx, ch) in engine.cc_values.iter_mut().enumerate() {
+            (ch[7], ch[11]) = (100, 127);
+            let relays = engine.plan.relays.iter().filter_map(|r| r.on.cc_initial());
+            for (cc, v) in engine.plan.initial_ccs.iter().copied().chain(relays) {
+                if cc < 128
+                    && let Some(slot) = ch.get_mut(usize::from(cc))
+                {
+                    *slot = v.min(127);
+                    engine.behaviour.set_cc(ch_idx as u8, cc, v.min(127));
                 }
             }
         }
@@ -2113,6 +2116,100 @@ mod release_regression {
         assert!(
             per_block <= 4,
             "polling wait(1) spin-loop should coalesce to <= 4 resumes/256-blk, got {per_block}"
+        );
+    }
+
+    #[test]
+    fn initial_ccs_unlock_cc_gated_and_crossfaded_zones_without_midi_cc() {
+        let frames = 4096usize;
+        let bytes: Vec<u8> = (0..frames)
+            .flat_map(|i| {
+                let s = (std::f32::consts::TAU * 440.0 * i as f32 / RATE as f32).sin() * 0.5;
+                let b = s.to_le_bytes();
+                [b[0], b[1], b[2], b[3], b[0], b[1], b[2], b[3]]
+            })
+            .collect();
+        let mem = Arc::new(kontra_stream::MemSource::new(
+            crate::regression_common::STEREO_FMT,
+            bytes,
+        ));
+        let make_inst = |initial_ccs: Vec<(u8, u8)>| ir::Instrument {
+            name: "set_cc_gate".into(),
+            samples: vec![ir::Sample {
+                name: "tone".into(),
+                file: std::path::PathBuf::from("tone.wav"),
+                offset: 0,
+                len: None,
+                channels: 2,
+                frames: frames as u64,
+                rate: RATE,
+                keystream: None,
+                raw: None,
+            }],
+            groups: vec![ir::Group {
+                start: vec![(
+                    ir::Join::And,
+                    ir::StartRule::Controller {
+                        cc: 1,
+                        range: 64..=127,
+                    },
+                )],
+                zones: vec![ir::Zone {
+                    id: 0,
+                    sample: 0,
+                    keys: 60..=60,
+                    velocities: 1..=127,
+                    velocity_fade: (0, 0),
+                    key_fade: (0, 0),
+                    crossfades: vec![ir::Crossfade {
+                        control: ir::CrossfadeControl::Cc(1),
+                        fade_in: Some((64, 127)),
+                        fade_out: None,
+                        law: ir::CrossfadeLaw::EqualPower,
+                    }],
+                    root: 60,
+                    tune: 0.0,
+                    volume_db: 0.0,
+                    pan: 0.0,
+                    start: 0,
+                    end: frames as u64,
+                    start_mod: 0,
+                    loops: Vec::new(),
+                    one_shot: false,
+                    reverse: false,
+                    mix: Vec::new(),
+                    slot: 0,
+                    envelopes: Vec::new(),
+                }],
+                ..ir::Group::DEFAULT
+            }],
+            initial_ccs,
+            ..ir::Instrument::DEFAULT
+        };
+
+        // Without initial_ccs, CC1 starts at 0 so the CC1-gated + xfin_locc1 zone is silent.
+        let (mut silent_eng, _s0) = crate::regression_common::build_prepared_engine(
+            &make_inst(Vec::new()),
+            &[Arc::clone(&mem)],
+        );
+        let silent_peak = level(&mut silent_eng, &[on(60, 1.0)]);
+        assert_eq!(
+            silent_peak,
+            [0.0, 0.0],
+            "without set_cc1=127, CC1-gated zone must be silent"
+        );
+
+        // With initial_ccs = [(1, 127)], note 60 sounds immediately with no MIDI CC1 sent.
+        let (mut audible_eng, _s1) =
+            crate::regression_common::build_prepared_engine(&make_inst(vec![(1, 127)]), &[mem]);
+        assert_eq!(audible_eng.cc_values[0][1], 127);
+        assert_eq!(audible_eng.cc_values[15][1], 127);
+        assert_eq!(audible_eng.behaviour.cc(0, 1), 127);
+        assert_eq!(audible_eng.behaviour.cc(15, 1), 127);
+        let audible_peak = level(&mut audible_eng, &[on(60, 1.0)]);
+        assert!(
+            audible_peak[0] > 0.1 && audible_peak[1] > 0.1,
+            "with initial_ccs=[(1, 127)], note must sound immediately without MIDI CC1 (peak={audible_peak:?})"
         );
     }
 }

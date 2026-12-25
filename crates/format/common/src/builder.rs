@@ -2,6 +2,7 @@
 //! formats into [`kontra_ir::Instrument`].
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::io;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
@@ -85,6 +86,9 @@ pub struct SamplePool<'a> {
     samples: Vec<ir::Sample>,
     headers: Vec<Option<AudioHeader>>,
     index: HashMap<(PathBuf, u64, Option<u64>), usize>,
+    /// Per-directory lowercase entry cache for case-insensitive fallback on Unix,
+    /// avoiding repeated `read_dir` calls across large multisample patches.
+    dir_cache: HashMap<PathBuf, HashMap<String, OsString>>,
     probe: Box<RegionProbe<'a>>,
 }
 
@@ -128,6 +132,7 @@ impl<'a> SamplePool<'a> {
             samples: Vec::new(),
             headers: Vec::new(),
             index: HashMap::new(),
+            dir_cache: HashMap::new(),
             probe: Box::new(probe),
         }
     }
@@ -142,6 +147,67 @@ impl<'a> SamplePool<'a> {
         self.add_slice(name, path, 0, None, notes)
     }
 
+    /// Resolves `path` case-insensitively segment by segment from the deepest
+    /// existing ancestor directory, caching each directory's listing in O(1).
+    fn resolve_case_insensitive(&mut self, path: &Path) -> Option<PathBuf> {
+        if let Some(found) = self.resolve_case_insensitive_raw(path) {
+            return Some(found);
+        }
+        let clean = crate::paths::lexical_clean(path);
+        if clean != path {
+            return self.resolve_case_insensitive_raw(&clean);
+        }
+        None
+    }
+
+    fn resolve_case_insensitive_raw(&mut self, path: &Path) -> Option<PathBuf> {
+        let mut cur = path;
+        let mut missing = Vec::new();
+        while !cur.is_dir() {
+            let name = cur.file_name()?;
+            missing.push(name);
+            cur = cur.parent()?;
+            if cur.as_os_str().is_empty() {
+                break;
+            }
+        }
+        if missing.is_empty() {
+            return None;
+        }
+        let mut resolved = cur.to_path_buf();
+        for part in missing.into_iter().rev() {
+            let want = part.to_string_lossy().to_ascii_lowercase();
+            let read_at = if resolved.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                resolved.as_path()
+            };
+            let entries = self
+                .dir_cache
+                .entry(read_at.to_path_buf())
+                .or_insert_with(|| {
+                    let mut map: HashMap<String, OsString> = HashMap::new();
+                    if let Ok(rd) = std::fs::read_dir(read_at) {
+                        for entry in rd.flatten() {
+                            let file_name = entry.file_name();
+                            let lower = file_name.to_string_lossy().to_ascii_lowercase();
+                            map.entry(lower)
+                                .and_modify(|existing| {
+                                    if file_name < *existing {
+                                        *existing = file_name.clone();
+                                    }
+                                })
+                                .or_insert(file_name);
+                        }
+                    }
+                    map
+                });
+            let actual = entries.get(&want)?;
+            resolved.push(actual);
+        }
+        (resolved != path).then_some(resolved)
+    }
+
     /// Registers a sample slice `(path, offset, len)` with automatic deduplication.
     pub fn add_slice(
         &mut self,
@@ -151,12 +217,13 @@ impl<'a> SamplePool<'a> {
         len: Option<u64>,
         notes: &mut Notes,
     ) -> (usize, Option<&AudioHeader>) {
-        let file = crate::moved(path);
+        let mut file = crate::moved(path);
         let key = (file.clone(), offset, len);
         if let Some(&idx) = self.index.get(&key) {
             return (idx, self.header(idx));
         }
 
+        let mut alias_key: Option<(PathBuf, u64, Option<u64>)> = None;
         let (channels, rate, frames, header) = match (self.probe)(&file, offset, len) {
             Ok(hdr) => (
                 u8::try_from(hdr.channels).unwrap_or(0),
@@ -165,8 +232,40 @@ impl<'a> SamplePool<'a> {
                 Some(hdr),
             ),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                notes.add_missing(&file);
-                (0, 0, 0, None)
+                if let Some(resolved) = self.resolve_case_insensitive(&file) {
+                    let resolved_key = (resolved.clone(), offset, len);
+                    if let Some(&idx) = self.index.get(&resolved_key) {
+                        self.index.insert(key, idx);
+                        return (idx, self.header(idx));
+                    }
+                    match (self.probe)(&resolved, offset, len) {
+                        Ok(hdr) => {
+                            file = resolved;
+                            alias_key = Some(resolved_key);
+                            (
+                                u8::try_from(hdr.channels).unwrap_or(0),
+                                hdr.sample_rate,
+                                hdr.frames,
+                                Some(hdr),
+                            )
+                        }
+                        Err(e2) if e2.kind() == io::ErrorKind::NotFound => {
+                            notes.add_missing(&file);
+                            (0, 0, 0, None)
+                        }
+                        Err(e2) => {
+                            notes.add(
+                                ir::Impact::Broken,
+                                "sample file",
+                                format!("{}: {e2}", resolved.display()),
+                            );
+                            (0, 0, 0, None)
+                        }
+                    }
+                } else {
+                    notes.add_missing(&file);
+                    (0, 0, 0, None)
+                }
             }
             Err(e) => {
                 notes.add(
@@ -192,6 +291,9 @@ impl<'a> SamplePool<'a> {
         });
         self.headers.push(header);
         self.index.insert(key, idx);
+        if let Some(resolved_key) = alias_key {
+            self.index.insert(resolved_key, idx);
+        }
         (idx, self.header(idx))
     }
 
@@ -562,5 +664,79 @@ mod tests {
         assert_eq!(inst.groups[0].zones.len(), 1);
         assert_eq!(inst.groups[0].zones[0].keys, 36..=36);
         assert_eq!(inst.groups[0].zones[0].root, 36);
+    }
+
+    #[test]
+    fn sample_pool_resolves_case_insensitive_filename_and_subdirs_with_caching() {
+        let root =
+            std::env::temp_dir().join(format!("kontra-format-builder-ci-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let actual_dir = root.join("cimbasso samples").join("sub dir");
+        std::fs::create_dir_all(&actual_dir).unwrap();
+        let actual_a = actual_dir.join("xfcimbasso-02.flac");
+        let actual_b = actual_dir.join("xfcimbasso-03.flac");
+        std::fs::write(&actual_a, b"stub-a").unwrap();
+        std::fs::write(&actual_b, b"stub-b").unwrap();
+
+        let probes = std::cell::Cell::new(0usize);
+        let mut pool = SamplePool::with_prober(|p| {
+            probes.set(probes.get() + 1);
+            if p.is_file() {
+                Ok(AudioHeader {
+                    sample_rate: 48_000,
+                    channels: 2,
+                    frames: 2048,
+                    loops: Vec::new(),
+                })
+            } else {
+                Err(io::Error::new(io::ErrorKind::NotFound, "missing"))
+            }
+        });
+        let mut notes = Notes::default();
+
+        // Mixed-case parent directories AND mixed-case filename resolve to actual path.
+        let wrong_a1 = root
+            .join("Cimbasso Samples")
+            .join("SUB DIR")
+            .join("XFcimbasso-02.flac");
+        let (idx_a1, hdr_a1) = pool.add("a1", &wrong_a1, &mut notes);
+        assert_eq!(hdr_a1.map(|h| h.frames), Some(2048));
+        assert_eq!(pool.samples()[idx_a1].file, actual_a);
+
+        // Another mixed-case spelling of the same file deduplicates without re-probing.
+        let wrong_a2 = root
+            .join("CIMBASSO SAMPLES")
+            .join("Sub Dir")
+            .join("XFCIMBASSO-02.FLAC");
+        let probes_before_alias = probes.get();
+        let (idx_a2, hdr_a2) = pool.add("a2", &wrong_a2, &mut notes);
+        assert_eq!(idx_a2, idx_a1);
+        assert_eq!(hdr_a2.map(|h| h.frames), Some(2048));
+        assert_eq!(
+            probes.get(),
+            probes_before_alias + 1,
+            "alias miss probes once then deduplicates against resolved sample"
+        );
+
+        // Second file in the same directory reuses the cached directory listing.
+        let wrong_b = root
+            .join("Cimbasso Samples")
+            .join("Sub Dir")
+            .join("XFcimbasso-03.FLAC");
+        let (idx_b, hdr_b) = pool.add("b", &wrong_b, &mut notes);
+        assert_ne!(idx_b, idx_a1);
+        assert_eq!(hdr_b.map(|h| h.frames), Some(2048));
+        assert_eq!(pool.samples()[idx_b].file, actual_b);
+        assert_eq!(pool.len(), 2);
+        assert!(
+            pool.dir_cache.contains_key(&actual_dir),
+            "resolved directory must be cached for O(1) subsequent lookups"
+        );
+        assert!(
+            notes.finish().is_empty(),
+            "case-insensitive resolution must not emit missing diagnostics"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

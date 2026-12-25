@@ -505,6 +505,12 @@ struct FlacCursor {
     buf: Vec<u8>,
 }
 
+/// Upper bound on frames decoded sequentially from frame 0 when a codec's
+/// `SeekMode::Accurate` fails on an in-range read (~100 s at 48 kHz). Seeks
+/// beyond this bound return an error instead of stalling the stream thread or
+/// silently outputting zeros.
+const MAX_SEQUENTIAL_SEEK_FALLBACK_FRAMES: u64 = 4_800_000;
+
 /// FLAC, as UVI banks store it in `.flac`, `.wav` and `.aif` members. Keeps a
 /// persistent reader + decoder cursor so sequential DFD page reads advance
 /// without re-opening metadata or binary-search seeking; seeks only on
@@ -513,6 +519,7 @@ struct FlacSource {
     region: Region,
     encoding: Encoding,
     channels: usize,
+    frames: u64,
     cursor: Mutex<Option<FlacCursor>>,
     /// Times the stream was opened (and its metadata parsed).
     opens: AtomicU32,
@@ -526,6 +533,7 @@ impl FlacSource {
             region,
             encoding,
             channels,
+            frames,
             cursor: Mutex::new(Some(cursor)),
             opens: AtomicU32::new(1),
         };
@@ -640,9 +648,25 @@ impl Source for FlacSource {
                 ts: pos,
                 track_id: c.track,
             };
-            if c.reader.seek(SeekMode::Accurate, to).is_err() {
-                c.next_ts = u64::MAX;
-                return Ok(());
+            if let Err(seek_err) = c.reader.seek(SeekMode::Accurate, to) {
+                if self.frames > 0 && pos >= self.frames {
+                    *guard = None;
+                    return Ok(());
+                }
+                if pos > MAX_SEQUENTIAL_SEEK_FALLBACK_FRAMES {
+                    *guard = None;
+                    return Err(symphonia_err(seek_err));
+                }
+                match Self::open_cursor(&self.region) {
+                    Ok((fresh, ..)) => {
+                        self.opens.fetch_add(1, Ordering::Relaxed);
+                        *c = fresh;
+                    }
+                    Err(open_err) => {
+                        *guard = None;
+                        return Err(open_err);
+                    }
+                }
             }
         }
         while pos < end {
@@ -741,6 +765,7 @@ struct OggCursor {
 struct OggSource {
     region: Region,
     channels: usize,
+    frames: u64,
     cursor: Mutex<Option<OggCursor>>,
 }
 
@@ -750,6 +775,7 @@ impl OggSource {
         let source = Self {
             region,
             channels,
+            frames,
             cursor: Mutex::new(Some(cursor)),
         };
         Ok((source, rate, frames))
@@ -852,9 +878,24 @@ impl Source for OggSource {
                     ts: pos.saturating_sub(16_384),
                     track_id: c.track,
                 };
-                if c.reader.seek(SeekMode::Accurate, to).is_err() {
-                    c.next_ts = u64::MAX;
-                    return Ok(());
+                if let Err(seek_err) = c.reader.seek(SeekMode::Accurate, to) {
+                    if self.frames > 0 && pos >= self.frames {
+                        *guard = None;
+                        return Ok(());
+                    }
+                    if pos > MAX_SEQUENTIAL_SEEK_FALLBACK_FRAMES {
+                        *guard = None;
+                        return Err(symphonia_err(seek_err));
+                    }
+                    match Self::open_cursor(&self.region) {
+                        Ok((fresh, ..)) => {
+                            *c = fresh;
+                        }
+                        Err(open_err) => {
+                            *guard = None;
+                            return Err(open_err);
+                        }
+                    }
                 }
             }
         }
@@ -963,6 +1004,7 @@ struct Mp3Cursor {
 struct Mp3Source {
     region: Region,
     channels: usize,
+    frames: u64,
     cursor: Mutex<Option<Mp3Cursor>>,
 }
 
@@ -975,6 +1017,7 @@ impl Mp3Source {
         let source = Self {
             region,
             channels,
+            frames,
             cursor: Mutex::new(Some(cursor)),
         };
         Ok((source, rate, frames))
@@ -1081,9 +1124,24 @@ impl Source for Mp3Source {
                     ts: pos.saturating_sub(MP3_SEEK_LEADIN_FRAMES),
                     track_id: c.track,
                 };
-                if c.reader.seek(SeekMode::Accurate, to).is_err() {
-                    c.next_ts = u64::MAX;
-                    return Ok(());
+                if let Err(seek_err) = c.reader.seek(SeekMode::Accurate, to) {
+                    if self.frames > 0 && pos >= self.frames {
+                        *guard = None;
+                        return Ok(());
+                    }
+                    if pos > MAX_SEQUENTIAL_SEEK_FALLBACK_FRAMES {
+                        *guard = None;
+                        return Err(symphonia_err(seek_err));
+                    }
+                    match Self::open_cursor(&self.region) {
+                        Ok((fresh, ..)) => {
+                            *c = fresh;
+                        }
+                        Err(open_err) => {
+                            *guard = None;
+                            return Err(open_err);
+                        }
+                    }
                 }
             }
         }
@@ -1810,5 +1868,82 @@ mod tests {
             tail_peak, 0.0,
             "concealed frame must be zero-filled silence"
         );
+    }
+
+    #[test]
+    fn flac_seek_failure_falls_back_to_sequential_decode_and_errors_past_cap() {
+        let mut flac = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/data/ramp-16-stereo.flac"
+        ))
+        .unwrap();
+        // Zero out STREAMINFO total_samples (36-bit field across bytes 21..26:
+        // low 4 bits of byte 21 + bytes 22..25) so Symphonia's FlacReader::seek
+        // fails with SeekError::Unseekable while the stream remains valid FLAC.
+        flac[21] &= 0xF0;
+        flac[22..26].fill(0);
+        let path = temp("unseekable-ramp.flac", &flac);
+        let region = ByteRegion::new(
+            Arc::new(File::open(&path).unwrap()),
+            0,
+            flac.len() as u64,
+            None,
+        );
+        let (source, rate, frames) = FlacSource::new(region).unwrap();
+        assert_eq!(rate, 44_100);
+        assert_eq!(frames, 0, "STREAMINFO total_samples was zeroed");
+
+        // Random jump forces SeekMode::Accurate -> fails -> bounded sequential decode fallback
+        // must recover the exact ramp instead of silently returning zeros.
+        let mut out = vec![0u8; 512 * 4];
+        source.read(5_000, &mut out).unwrap();
+        assert_ramp(&out, 5_000);
+        // Backward jump also recovers exact audio via fresh cursor + sequential discard.
+        source.read(1_234, &mut out).unwrap();
+        assert_ramp(&out, 1_234);
+
+        // Seeking beyond the bounded sequential cap on an unseekable stream must surface Err
+        // instead of silently zero-filling.
+        let err = source
+            .read(MAX_SEQUENTIAL_SEEK_FALLBACK_FRAMES + 1024, &mut out)
+            .expect_err("unbounded failed seek must return Err, not silent Ok(())");
+        assert!(
+            matches!(
+                err.kind(),
+                io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+            ),
+            "unexpected seek error kind: {err:?}"
+        );
+    }
+
+    #[test]
+    fn ogg_seek_failure_falls_back_or_surfaces_error_instead_of_silent_zeros() {
+        let ogg = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/data/sine-stereo.ogg"
+        ))
+        .unwrap();
+        let path = temp("seek-fallback-sine.ogg", &ogg);
+        let region = ByteRegion::new(
+            Arc::new(File::open(&path).unwrap()),
+            0,
+            ogg.len() as u64,
+            None,
+        );
+        let (mut source, _rate, frames) = OggSource::new(region).unwrap();
+        assert!(frames > 0);
+        // Past EOF on a known-length Ogg still returns zero-filled Ok(()).
+        let mut past = vec![0xAAu8; 128 * 8];
+        source.read(frames + 50_000, &mut past).unwrap();
+        assert!(past.iter().all(|&b| b == 0));
+
+        // On a stream with unknown total frames (frames == 0), a seek past the
+        // sequential fallback cap must surface Err rather than silent zeros.
+        source.frames = 0;
+        let mut out = vec![0u8; 128 * 8];
+        let err = source
+            .read(MAX_SEQUENTIAL_SEEK_FALLBACK_FRAMES + 1024, &mut out)
+            .expect_err("unbounded failed Ogg seek must return Err, not silent Ok(())");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

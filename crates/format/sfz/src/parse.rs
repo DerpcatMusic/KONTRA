@@ -365,13 +365,17 @@ fn lexical(path: &Path) -> PathBuf {
 }
 
 /// Removes `//` and `/* */` comments. An unterminated block comment runs to the end.
+///
+/// Matching ARIA/sfizz, `//` starts a line comment only at start-of-line or when
+/// preceded by ASCII whitespace so double slashes inside `sample=` paths (such as
+/// `sample=Kick//909 BD GQ 05.flac`) are preserved.
 fn strip_comments(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(at) = rest.find('/') {
         out.push_str(rest.get(..at).unwrap_or_default());
         let tail = rest.get(at..).unwrap_or_default();
-        if tail.starts_with("//") {
+        if tail.starts_with("//") && out.as_bytes().last().is_none_or(u8::is_ascii_whitespace) {
             rest = tail
                 .find('\n')
                 .map_or("", |n| tail.get(n..).unwrap_or_default());
@@ -386,4 +390,41 @@ fn strip_comments(text: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_comments_preserves_double_slash_in_sample_paths_and_strips_comments() {
+        let sfz = "\
+// full line comment at start of file
+<group> group=1 off_by=1
+  // indented comment
+<region> sample=Kick//909 BD GQ 05.flac key=35 hivel=64 // inline kick comment
+<region> sample=Kick///909 BD GQ 06.flac /* block comment */ key=35 lovel=65
+//C1
+<region> sample=Snare/909.flac key=38
+";
+        let doc = document(sfz, Path::new("."));
+        assert_eq!(doc.regions.len(), 3, "regions: {:?}", doc.regions);
+        assert_eq!(
+            doc.regions[0].get("sample").map(String::as_str),
+            Some("Kick//909 BD GQ 05.flac")
+        );
+        assert_eq!(doc.regions[0].get("key").map(String::as_str), Some("35"));
+        assert_eq!(doc.regions[0].get("hivel").map(String::as_str), Some("64"));
+        assert_eq!(
+            doc.regions[1].get("sample").map(String::as_str),
+            Some("Kick///909 BD GQ 06.flac")
+        );
+        assert_eq!(doc.regions[1].get("key").map(String::as_str), Some("35"));
+        assert_eq!(doc.regions[1].get("lovel").map(String::as_str), Some("65"));
+        assert_eq!(
+            doc.regions[2].get("sample").map(String::as_str),
+            Some("Snare/909.flac")
+        );
+        assert_eq!(doc.regions[2].get("key").map(String::as_str), Some("38"));
+    }
 }

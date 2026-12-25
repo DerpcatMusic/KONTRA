@@ -1473,6 +1473,9 @@ pub struct Plan {
     pub graph: Option<ir::AudioGraph>,
     /// Continuous hi-hat pedal curve, transmute, and chick/splash parameters.
     pub hat_control: Option<ir::HatControl>,
+    /// Initial MIDI CC `(controller, value)` pairs applied on every channel at
+    /// engine startup ([`ir::Instrument::initial_ccs`]).
+    pub initial_ccs: Vec<(u8, u8)>,
     /// Deduplicated key-to-key event relays compiled from [`ir::Group::relays`].
     pub relays: Vec<NoteRelay>,
 }
@@ -1680,6 +1683,7 @@ impl Plan {
             user_loaded: Vec::new(),
             graph: None,
             hat_control: None,
+            initial_ccs: Vec::new(),
             relays: Vec::new(),
         }
     }

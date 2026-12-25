@@ -133,6 +133,9 @@ pub struct Instrument {
     pub graph: Option<AudioGraph>,
     /// Continuous hi-hat pedal curve, transmute, and chick/splash parameters.
     pub hat_control: Option<HatControl>,
+    /// Initial MIDI CC `(controller, value)` pairs declared by the format
+    /// (e.g. SFZ `<control> set_ccN` / `set_hdccN`), applied before playback.
+    pub initial_ccs: Vec<(u8, u8)>,
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -229,6 +232,7 @@ impl Instrument {
         knob_lfos: Vec::new(),
         graph: None,
         hat_control: None,
+        initial_ccs: Vec::new(),
         diagnostics: Vec::new(),
     };
 }

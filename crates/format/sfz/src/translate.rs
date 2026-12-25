@@ -211,6 +211,28 @@ pub(crate) fn controls(doc: &Document) -> Vec<crate::ControlSpec> {
         .collect()
 }
 
+/// Extracts explicit `<control>` CC initial values (`set_ccN` / `set_hdccN`)
+/// sorted by CC number. `label_ccN`-only declarations are excluded so they
+/// do not clobber MIDI defaults such as CC 7 = 100 or CC 11 = 127.
+fn explicit_cc_initials(doc: &Document) -> BTreeMap<u8, u8> {
+    let mut initials = BTreeMap::new();
+    for (k, v) in &doc.control {
+        if let Some(cc) = cc_number(k, "set_cc") {
+            if let Ok(val) = v.trim().parse::<f64>()
+                && val.is_finite()
+            {
+                initials.insert(cc, midi(val.clamp(0.0, 127.0)));
+            }
+        } else if let Some(cc) = cc_number(k, "set_hdcc")
+            && let Ok(val) = v.trim().parse::<f64>()
+            && val.is_finite()
+        {
+            initials.insert(cc, midi((val.clamp(0.0, 1.0) * 127.0).clamp(0.0, 127.0)));
+        }
+    }
+    initials
+}
+
 /// Reads the parsed document into an instrument. Sample paths resolve from
 /// `base`, then `default_path`.
 pub(crate) fn instrument(doc: &Document, base: &Path) -> ir::Instrument {
@@ -222,9 +244,7 @@ pub(crate) fn instrument(doc: &Document, base: &Path) -> ir::Instrument {
         build.notes.add(ir::Impact::Audible, feature, detail);
     }
     unmapped(&mut build.notes, &doc.control, "control");
-    for spec in controls(doc) {
-        build.cc_initials.insert(spec.cc, midi(spec.initial));
-    }
+    build.cc_initials = explicit_cc_initials(doc);
     let default_path = normalize(doc.control.get("default_path").map_or("", String::as_str));
     let dir = base.join(default_path);
     for region in &doc.regions {
@@ -1052,6 +1072,7 @@ impl Build {
             groups,
             default_keyswitch: self.default_keyswitch,
             voice_groups: limits.into_values().collect(),
+            initial_ccs: self.cc_initials.into_iter().collect(),
             diagnostics: notes.finish(),
             ..ir::Instrument::DEFAULT
         };
@@ -1479,5 +1500,29 @@ eq3_freq=8000 eq3_bw=2.0 eq3_gain=2
         assert_eq!(lp.start, 4_800);
         assert_eq!(lp.end, 24_000);
         assert_eq!(lp.crossfade, 2_400, "0.05 s at 48 kHz = 2400 frames");
+    }
+
+    #[test]
+    fn control_set_cc_populates_instrument_initial_ccs_without_label_only_clobber() {
+        let sfz = "\
+<control>
+label_cc7=Volume
+set_cc1=127
+set_hdcc74=0.5
+<region> sample=*sine key=60 xfin_locc1=64 xfin_hicc1=127 on_locc1=100 on_hicc1=127
+";
+        let inst = parse_synth(sfz);
+        assert!(inst.diagnostics.is_empty(), "{:?}", inst.diagnostics);
+        assert_eq!(inst.initial_ccs, vec![(1, 127), (74, 64)]);
+        assert_eq!(
+            inst.groups[0].relays[0].on,
+            ir::RelayOn::Cc {
+                cc: 1,
+                low: 100,
+                high: 127,
+                initial: Some(127),
+                group: Some(0),
+            }
+        );
     }
 }

@@ -250,6 +250,7 @@ pub fn prepare(
         plan.graph = Some(graph.clone());
     }
     plan.hat_control = instrument.hat_control;
+    plan.initial_ccs.clone_from(&instrument.initial_ccs);
     (plan, diagnostics)
 }
 
@@ -554,6 +555,7 @@ pub fn apply_snapshot(
             .filter(|g| g.validate().is_empty())
             .cloned();
         plan.hat_control = instrument.hat_control;
+        plan.initial_ccs.clone_from(&instrument.initial_ccs);
     }
     effects(plan, instrument, rate, diagnostics);
 }
