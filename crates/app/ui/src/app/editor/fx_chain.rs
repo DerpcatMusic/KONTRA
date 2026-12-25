@@ -1,45 +1,38 @@
-//! KODA × Falcon Visual Effects Studio & Signals -> Buses Routing View + Embedded Group FX Strip.
+//! Effects and buses: one flush strip of signals and buses over the selected effects rack.
 //!
-//! - 2-pane studio layout: Center (`Channels & Buses` routing strip + `Visual Effects Rack`) and
-//!   Right Inspector (`Bus Properties | Insert FX | Send Levels`)
-//! - Live `EditOp` wiring across signals (groups), color-accented buses, sends, and all 5 FX racks
-//! - Drag-to-reorder via `morf_kit::behavior::Reorder` + `morf_kit::insertion_bar` (`MoveEffect`)
-//! - Categorized multi-column effect picker via `morf_kit_overlay::action_menu_at`
-//! - Real mathematical response plots (`ResponsePlotCanvas`, `curve_filled`, `bars`, `BipolarMeter`)
-//!   computed directly from live effect parameters for EQ/Filter/Formant, Dynamics, Waveshaper,
-//!   Reverb/Delay, and Stereo Imager/Modulation effects
-//! - Single-label KODA capsule studio knobs (`morf_kit_controls::knob` + `Knob::capsule`) with
-//!   modulation spans and zero label duplication.
+//! - Channels: a column per signal (group) and bus with pan, level, solo, mute and routing.
+//! - Rack: drag-to-reorder slots (`MoveEffect`), then each loaded effect with its response plot,
+//!   computed from the live parameters, above its parameters.
+//! - Inspector: the bus behind the selection, its insert slots and send levels.
 
 use std::f64::consts::{PI, TAU};
 use std::sync::Arc;
 
-use kontra_design::ScalarVal as EditorVal;
+use kontra_design::{ScalarVal as EditorVal, tally};
 use kontra_protocol::edit::{
     EditOp, EditScope, EditorBus, EditorEffectSlot, EditorGroup, EditorParam, EditorRack,
     EditorSelection, EditorSnapshot,
 };
 use morf::prelude::*;
 use morf_kit::behavior::{Cx, Edit, Reorder, ReorderState, Target};
-use morf_kit::container::{
-    self, bar, block_of, card, cells, group, header_body, inspector, rack, section,
-    sections_in_line, strip, strip_nowrap, well,
-};
+use morf_kit::container::{cells, strip_nowrap};
 use morf_kit::{
-    Face, Ink, ModSpan, Role, Skin, Tokens, Tone, Type, activated, contrast_ratio, dot, ink_text,
-    insertion_bar, label, plate, rule, swatch,
+    Face, Ink, ModSpan, Role, Skin, Tokens, Tone, Type, activated, contrast_ratio, ink_text,
+    insertion_bar, plate,
 };
 use morf_kit_controls::{
-    SignalGlyph, ToggleStyle, fader_meter, knob, pan_wedges, power_toggle_btn, segmented,
-    signal_glyph,
+    ToggleStyle, bar_slider, fader_meter, pan_wedges, power_toggle_btn, segmented,
 };
 use morf_kit_data::{
     BipolarMeter, ResponsePlotCanvas, bars, curve_filled, response_plot_canvas, ruler,
 };
-use morf_kit_mod::{ModPolarity, ring_arc_angles};
 use morf_kit_overlay::{MenuItem, MenuPlace, action_menu_at, heading, item, select, separator};
 
 use super::super::Action;
+use super::mapping_wave::{
+    beside_thumb, caption, columns, compact_drag, flush_well, head, head_h, icon_btn, mono, pairs,
+    panes, stacked, stage_height, tabular,
+};
 use super::widgets::{
     WorkbenchUiState, drag_tx_id, emit_edit, format_pan, kit_btn_danger, kit_btn_ghost,
     kit_btn_soft, kit_toggle, mod_delta_for_target, selected_group,
@@ -90,7 +83,7 @@ enum EffectFamily {
     Modulation,
 }
 
-/// Renders the full KODA 2-pane Routing & Visual Effects Studio workbench tab.
+/// The FX & Buses tab.
 #[allow(clippy::too_many_lines)]
 pub(super) fn view(
     ui: &mut Ui,
@@ -104,10 +97,8 @@ pub(super) fn view(
     let part_u8 = u8::try_from(part).unwrap_or(0);
     let grp = selected_group(selection);
 
-    // 1. Top of Center: CHANNELS & BUSES Routing Strip (Signals left | Buses right)
     let routing_strip = channels_and_buses_view(ui, t, snap, part, selection, out);
 
-    // 2. Bottom of Center: Scope selector + Visual Effects Rack
     let mut main_idx = match selection.active_rack {
         EditorRack::Group(_) => 0,
         EditorRack::Inserts => 1,
@@ -120,9 +111,8 @@ pub(super) fn view(
         t,
         &format!("ed-{part}-fxc-scope"),
         &mut main_idx,
-        &["Group Inserts", "Inst Inserts", "Send FX", "Main FX"],
+        &["Group", "Instrument", "Sends", "Main"],
     )
-    .tabs()
     .neutral();
     if scope_seg.changed() {
         selection.active_rack = match main_idx {
@@ -134,52 +124,33 @@ pub(super) fn view(
     }
 
     let active_rack = selection.active_rack;
-    let rack_title = match active_rack {
-        EditorRack::Group(g) => {
-            let gname = snap
-                .groups
-                .iter()
-                .find(|x| x.index == g)
-                .map_or("Group", |x| x.name.as_str());
-            format!("Effects · Group {} ({gname})", g + 1)
-        }
-        EditorRack::Inserts => "Effects · Instrument Inserts".to_owned(),
-        EditorRack::Sends => "Effects · Instrument Sends".to_owned(),
-        EditorRack::Main => "Effects · Main Master".to_owned(),
-        EditorRack::Bus(b) => {
-            let name = snap
-                .buses
-                .iter()
-                .find(|x| x.index == b)
-                .map_or("Bus", |x| x.name.as_str());
-            format!("Effects · Bus {name}")
-        }
+    let rack_name = match active_rack {
+        EditorRack::Group(g) => snap
+            .groups
+            .iter()
+            .find(|x| x.index == g)
+            .map(|x| x.name.as_str()),
+        EditorRack::Bus(b) => snap
+            .buses
+            .iter()
+            .find(|x| x.index == b)
+            .map(|x| x.name.as_str()),
+        EditorRack::Inserts | EditorRack::Sends | EditorRack::Main => None,
     };
-
-    let active_count = snap
-        .effects
-        .iter()
-        .filter(|e| e.rack == active_rack && !e.empty && !e.kind.is_empty())
-        .count();
-
-    let scope_bar = bar(
-        t,
-        [strip_nowrap(
-            t,
-            [
-                label(t, &rack_title).ty(Type::Label).tone(Tone::Ink).el(),
-                scope_seg.el(),
-            ],
-        )],
-        [label(
-            t,
-            format!("{active_count} loaded · {} buses", snap.buses.len()),
-        )
-        .ty(Type::Caption)
-        .face(Face::Mono)
-        .tone(Tone::Dim)
-        .el()],
-    );
+    let (add_bus_el, add_bus_hit) = kit_btn_soft(ui, t, format!("ed-{part}-fxc-bus-add"), "+ Bus");
+    if add_bus_hit {
+        emit_edit(
+            out,
+            part,
+            0,
+            EditOp::AddBus {
+                name: format!("Bus {}", snap.buses.len() + 1),
+            },
+        );
+    }
+    let mut scope_start = vec![scope_seg.el()];
+    scope_start.extend(rack_name.map(|n| caption(t, n, Tone::Ink)));
+    let scope_bar = head(t, scope_start, [add_bus_el]);
 
     let scope = EditScope::Rack {
         part: part_u8,
@@ -199,12 +170,14 @@ pub(super) fn view(
         out,
     );
 
-    let effects_section = group(t, [scope_bar, rack_body]);
-    let center_pane = group(t, [routing_strip, effects_section])
+    let pane_h = stage_height(ui, t, part) + head_h(t);
+    let center_pane = beside_thumb(t, stacked(t, [routing_strip, scope_bar, rack_body]))
+        .max_h(pane_h)
+        .scroll_y()
+        .id(format!("ed-{part}-fxc-scroll"))
         .grow(1.0)
         .min_w(0);
 
-    // 3. Right Pane: KODA Bus Properties | Insert FX | Send Levels Inspector
     let inspected_bus_idx = match selection.active_rack {
         EditorRack::Bus(b) => b,
         EditorRack::Group(g) => snap
@@ -216,10 +189,10 @@ pub(super) fn view(
     };
     let right_pane =
         bus_right_inspector(ui, t, snap, part, inspected_bus_idx, selection, state, out)
-            .w(t.size.control * 11.5)
+            .w(t.size.control * 11.0)
             .shrink(0);
 
-    sections_in_line(t, [center_pane, right_pane]).align(Align::Stretch)
+    panes([center_pane, right_pane])
 }
 
 /// Embedded Group Insert FX strip used inside Signal Flow (preserves `ed-{part}-sf-grpfx-{grp}-slot-{slot}`).
@@ -256,7 +229,7 @@ pub(super) fn group_fx_strip(
 }
 
 // ============================================================================
-// 1. KODA Channels & Buses Routing Strip
+// 1. Channels
 // ============================================================================
 
 #[allow(clippy::too_many_lines)]
@@ -268,13 +241,12 @@ fn channels_and_buses_view(
     selection: &mut EditorSelection,
     out: &mut Vec<Action>,
 ) -> El {
-    let fader_h = t.size.control * 2.75;
-    let fader_w = t.size.control * 0.95;
-    let strip_w = t.size.control * 3.1;
+    let fader_h = t.size.control * 3.0;
+    let fader_w = t.size.control;
+    let strip_w = t.size.control * 3.2;
     let ticks = METER_TICKS.map(|d| meter::db_to_norm(d) as f32);
     let zero_at = meter::db_to_norm(0.0) as f32;
 
-    // --- Left Bank: SIGNALS (Group strips with level, pan, S/M, target Bus badge) ---
     let mut signal_strips: Vec<El> = Vec::with_capacity(snap.groups.len());
     for g in &snap.groups {
         signal_strips.push(signal_channel_strip(
@@ -284,57 +256,11 @@ fn channels_and_buses_view(
             part,
             g,
             selection,
-            (strip_w, fader_w, fader_h),
+            (fader_w, fader_h),
             zero_at,
             &ticks,
             out,
         ));
-    }
-
-    let signals_body = if signal_strips.is_empty() {
-        well(
-            t,
-            [label(t, "No signal groups")
-                .ty(Type::Caption)
-                .tone(Tone::Dim)
-                .el()],
-        )
-    } else {
-        strip_nowrap(t, signal_strips)
-            .scroll_x()
-            .id(format!("ed-{part}-fxc-sig-bar"))
-    };
-
-    let signals_bank = card(
-        t,
-        [header_body(
-            t,
-            bar(
-                t,
-                [label(t, "Signals").ty(Type::Label).tone(Tone::Ink).el()],
-                [label(t, format!("{} groups", snap.groups.len()))
-                    .ty(Type::Caption)
-                    .face(Face::Mono)
-                    .tone(Tone::Dim)
-                    .el()],
-            ),
-            signals_body,
-        )],
-    )
-    .grow(1.0)
-    .min_w(0);
-
-    // --- Right Bank: BUSES (Color-accented vertical fader_meter strips + Add Bus) ---
-    let (add_bus_el, add_bus_hit) = kit_btn_soft(ui, t, format!("ed-{part}-fxc-bus-add"), "+ Bus");
-    if add_bus_hit {
-        emit_edit(
-            out,
-            part,
-            0,
-            EditOp::AddBus {
-                name: format!("Bus {}", snap.buses.len() + 1),
-            },
-        );
     }
 
     let mut bus_strips: Vec<El> = Vec::with_capacity(snap.buses.len());
@@ -346,43 +272,50 @@ fn channels_and_buses_view(
             part,
             b,
             selection,
-            (strip_w, fader_w, fader_h),
+            (fader_w, fader_h),
             zero_at,
             &ticks,
             out,
         ));
     }
 
-    let buses_body = if bus_strips.is_empty() {
-        well(
-            t,
-            [label(t, "No buses configured")
-                .ty(Type::Caption)
-                .tone(Tone::Dim)
-                .el()],
-        )
+    // Both banks share the width by strip count, so every column is equally wide.
+    let mut banks = Vec::with_capacity(2);
+    for (id, strips) in [("sig", signal_strips), ("bus", bus_strips)] {
+        if !strips.is_empty() {
+            let share = strips.len() as f32;
+            let id = format!("ed-{part}-fxc-{id}-bar");
+            banks.push(columns(ui, t, id, strip_w, strips).flex(share));
+        }
+    }
+    panes(banks)
+}
+
+/// The controls signal and bus columns share: the fader, and pan, level, solo and mute beside it.
+fn channel_body(t: &Tokens, fader: El, pan: El, level: String, solo: El, mute: El) -> El {
+    panes([
+        fader,
+        col![
+            pan,
+            row![tally(level, "-60.0", Tone::Ink)]
+                .center()
+                .h(t.size.control),
+            cells(t, [solo, mute]).center().h(t.size.control)
+        ]
+        .align(Align::Stretch)
+        .grow(1.0)
+        .min_w(0),
+    ])
+}
+
+/// One channel column on the selection plane when it is the one the rack below shows.
+fn channel_column(t: &Tokens, rows: [El; 3], selected: bool) -> El {
+    let el = stacked(t, rows);
+    if selected {
+        Skin::new(Role::Control).apply(t, el)
     } else {
-        strip_nowrap(t, bus_strips)
-            .scroll_x()
-            .id(format!("ed-{part}-fxc-bus-bar"))
-    };
-
-    let buses_bank = card(
-        t,
-        [header_body(
-            t,
-            bar(
-                t,
-                [label(t, "Buses").ty(Type::Label).tone(Tone::Ink).el()],
-                [add_bus_el],
-            ),
-            buses_body,
-        )],
-    )
-    .grow(1.0)
-    .min_w(0);
-
-    sections_in_line(t, [signals_bank, buses_bank]).align(Align::Stretch)
+        el
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -393,12 +326,12 @@ fn signal_channel_strip(
     part: usize,
     g: &EditorGroup,
     selection: &mut EditorSelection,
-    dims: (f32, f32, f32),
+    dims: (f32, f32),
     zero_at: f32,
     ticks: &[f32; 4],
     out: &mut Vec<Action>,
 ) -> El {
-    let (strip_w, fader_w, fader_h) = dims;
+    let (fader_w, fader_h) = dims;
     let part_u8 = u8::try_from(part).unwrap_or(0);
     let is_sel = selection.active_rack == EditorRack::Group(g.index);
 
@@ -411,32 +344,25 @@ fn signal_channel_strip(
             group: g.index,
         };
     }
-    let header_el = strip_nowrap(
+    let header_el = row![caption(
         t,
-        [
-            dot(
-                t,
-                if g.active_voices > 0 {
-                    Tone::Success
-                } else {
-                    Tone::Dim
-                },
-            ),
-            label(t, short_name(&g.name, 9))
-                .ty(Type::Caption)
-                .tone(if is_sel { Tone::Accent } else { Tone::Ink })
-                .el()
-                .lines(1),
-        ],
-    )
+        &g.name,
+        if g.muted || g.purged {
+            Tone::Dim
+        } else {
+            Tone::Ink
+        },
+    )]
     .center()
+    .h(t.size.control)
+    .pad((t.space.xs, 0.0))
     .id(&hdr_id)
     .cursor(Cursor::Pointer)
     .control(A11y::new(
         format!("Select signal group {}", g.name),
         "button",
     ))
-    .tip(format!("{} · click to edit Group Insert FX", g.name));
+    .tip(g.name.clone());
 
     // Pan wedges
     let pan_txt = format_pan(f64::from(g.pan));
@@ -451,7 +377,7 @@ fn signal_channel_strip(
     );
     let pan_el = pan_wedges(ui, t, &mut pan_v)
         .el()
-        .h(t.size.line)
+        .h(t.size.control)
         .tip(format!("Pan {pan_txt}"));
     if pan_v.changed {
         emit_edit(
@@ -534,7 +460,7 @@ fn signal_channel_strip(
         format!("ed-{part}-fxc-sig-{}-m", g.index),
         "M",
         g.muted,
-        ToggleStyle::latch(Tone::Warning),
+        ToggleStyle::latch(Tone::Danger),
     );
     if m_hit {
         emit_edit(
@@ -556,7 +482,7 @@ fn signal_channel_strip(
         .find(|b| b.index == g.bus)
         .map_or("Main", |b| b.name.as_str());
     let bus_badge_id = format!("ed-{part}-fxc-sig-{}-bus", g.index);
-    let bus_badge_txt = short_name(target_bus_name, 8);
+    let bus_badge_txt = short_name(target_bus_name, 10);
     let (bus_btn_el, bus_hit) = kit_btn_ghost(ui, t, &bus_badge_id, &bus_badge_txt);
     if bus_hit && !snap.buses.is_empty() {
         let cur_pos = snap
@@ -578,46 +504,23 @@ fn signal_channel_strip(
             );
         }
     }
-    let accent_bar = plate(bus_color, [])
-        .w(Len::Fill)
-        .h(t.space.xxs.max(t.stroke.bold));
-    let target_badge = block_of(
+    let target_badge = col![
+        bus_btn_el.tip(format!(
+            "Routed to {target_bus_name}. Click for the next bus"
+        )),
+        plate(bus_color, []).h(t.space.xxs)
+    ]
+    .align(Align::Stretch);
+
+    channel_column(
         t,
         [
-            bus_btn_el.tip(format!("Routed to {target_bus_name} · click to cycle bus")),
-            accent_bar,
+            header_el,
+            channel_body(t, fader_el, pan_el, vol_txt, s_el, m_el),
+            target_badge,
         ],
+        is_sel,
     )
-    .w(Len::Fill);
-
-    let role = if is_sel { Role::Control } else { Role::Group };
-    Skin::new(role)
-        .apply(
-            t,
-            block_of(
-                t,
-                [
-                    header_el,
-                    label(t, pan_txt)
-                        .ty(Type::Micro)
-                        .face(Face::Mono)
-                        .tone(Tone::Dim)
-                        .el(),
-                    pan_el,
-                    fader_el,
-                    label(t, vol_txt)
-                        .ty(Type::Micro)
-                        .face(Face::Mono)
-                        .tone(Tone::Ink)
-                        .el(),
-                    cells(t, [s_el, m_el]),
-                    target_badge,
-                ],
-            )
-            .align(Align::Center),
-        )
-        .w(strip_w)
-        .shrink(0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -628,12 +531,12 @@ fn bus_channel_strip(
     part: usize,
     b: &EditorBus,
     selection: &mut EditorSelection,
-    dims: (f32, f32, f32),
+    dims: (f32, f32),
     zero_at: f32,
     ticks: &[f32; 4],
     out: &mut Vec<Action>,
 ) -> El {
-    let (strip_w, fader_w, fader_h) = dims;
+    let (fader_w, fader_h) = dims;
     let part_u8 = u8::try_from(part).unwrap_or(0);
     let is_active = selection.active_rack == EditorRack::Bus(b.index);
     let bus_color = bus_series_color(t, b.index);
@@ -651,26 +554,18 @@ fn bus_channel_strip(
 
     let banner = plate(
         bus_color,
-        [ink_text(
-            t,
-            short_name(&b.name, 9),
-            Type::Caption,
-            Face::Body,
-            t.tone(banner_ink),
-        )
-        .lines(1)
-        .center()],
+        [
+            ink_text(t, &b.name, Type::Caption, Face::Body, t.tone(banner_ink))
+                .lines(1)
+                .center(),
+        ],
     )
     .w(Len::Fill)
     .h(t.size.control)
     .center()
     .cursor(Cursor::Pointer)
     .control(A11y::new(format!("Select bus {}", b.name), "button"))
-    .tip(format!(
-        "{} (st.{}) · click to inspect bus & FX chain",
-        b.name,
-        u16::from(b.output) + 1
-    ))
+    .tip(format!("{}, output st.{}", b.name, u16::from(b.output) + 1))
     .id(&bid);
 
     // Pan wedges
@@ -686,7 +581,7 @@ fn bus_channel_strip(
     );
     let pan_el = pan_wedges(ui, t, &mut pan_v)
         .el()
-        .h(t.size.line)
+        .h(t.size.control)
         .tip(format!("{} Pan {pan_txt}", b.name));
     if pan_v.changed {
         emit_edit(
@@ -771,7 +666,7 @@ fn bus_channel_strip(
         format!("ed-{part}-fxc-bus-{}-m", b.index),
         "M",
         b.muted,
-        ToggleStyle::latch(Tone::Warning),
+        ToggleStyle::latch(Tone::Danger),
     );
     if m_hit {
         emit_edit(
@@ -792,13 +687,6 @@ fn bus_channel_strip(
         .filter(|e| e.rack == EditorRack::Bus(b.index) && !e.empty && !e.kind.is_empty())
         .collect();
     let active_fx = bus_fx.iter().filter(|e| !e.bypassed).count();
-    let fx_dot_tone = if active_fx > 0 {
-        Tone::Success
-    } else if !bus_fx.is_empty() {
-        Tone::Warning
-    } else {
-        Tone::Dim
-    };
     let fx_btn_id = format!("ed-{part}-fxc-bus-{}-fx", b.index);
     if activated(ui, &fx_btn_id) {
         selection.active_rack = EditorRack::Bus(b.index);
@@ -807,70 +695,43 @@ fn bus_channel_strip(
             bus: b.index,
         };
     }
-    let fx_indicator = strip_nowrap(
+    let fx_row = strip_nowrap(
         t,
         [
-            dot(t, fx_dot_tone),
-            label(t, format!("fx {}", bus_fx.len()))
-                .ty(Type::Micro)
-                .face(Face::Mono)
-                .tone(if active_fx > 0 { Tone::Ink } else { Tone::Dim })
-                .el(),
+            mono(
+                t,
+                format!("fx {}", bus_fx.len()),
+                if active_fx > 0 { Tone::Ink } else { Tone::Dim },
+            )
+            .shrink(0),
+            spacer(),
+            mono(t, format!("st.{}", u16::from(b.output) + 1), Tone::Dim).shrink(0),
         ],
     )
-    .center()
+    .pad((t.space.s, 0.0))
+    .h(t.size.control + t.space.xxs)
     .cursor(Cursor::Pointer)
     .control(A11y::new(format!("{} insert effects", b.name), "button"))
     .tip(format!(
-        "{active_fx}/{} active effects on {}",
+        "{active_fx} of {} effects active on {}",
         bus_fx.len(),
         b.name
     ))
     .id(&fx_btn_id);
 
-    let out_tag = label(t, format!("st.{}", u16::from(b.output) + 1))
-        .ty(Type::Micro)
-        .face(Face::Mono)
-        .tone(Tone::Dim)
-        .el();
-
-    let role = if is_active {
-        Role::Control
-    } else {
-        Role::Group
-    };
-    Skin::new(role)
-        .apply(
-            t,
-            block_of(
-                t,
-                [
-                    banner,
-                    label(t, pan_txt)
-                        .ty(Type::Micro)
-                        .face(Face::Mono)
-                        .tone(Tone::Dim)
-                        .el(),
-                    pan_el,
-                    fader_el,
-                    label(t, vol_txt)
-                        .ty(Type::Micro)
-                        .face(Face::Mono)
-                        .tone(Tone::Ink)
-                        .el(),
-                    cells(t, [s_el, m_el]),
-                    fx_indicator,
-                    out_tag,
-                ],
-            )
-            .align(Align::Center),
-        )
-        .w(strip_w)
-        .shrink(0)
+    channel_column(
+        t,
+        [
+            banner,
+            channel_body(t, fader_el, pan_el, vol_txt, s_el, m_el),
+            fx_row,
+        ],
+        is_active,
+    )
 }
 
 // ============================================================================
-// 2. Horizontal 8-Slot FX Chain Bar + Visual Effects Rack
+// 2. Effects rack: slots, then the loaded effects
 // ============================================================================
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -948,17 +809,17 @@ fn fx_chain_strip(
             *selected_slot = slot_u8;
         }
 
-        let stage_tag = if matches!(rack_kind, EditorRack::Group(_)) {
-            if idx < 4 { "Pre" } else { "Post" }
-        } else {
-            "FX"
+        let stage_tag = match rack_kind {
+            EditorRack::Group(_) if idx < 4 => " pre",
+            EditorRack::Group(_) => " post",
+            _ => "",
         };
 
         let pick_id = format!("{id_prefix}-pick-{idx}");
         let pick_label = entry
             .filter(|e| !e.empty && !e.kind.is_empty())
-            .map_or("+ Add FX", |e| e.kind.as_str());
-        let (pick_el, pick_hit) = kit_btn_soft(ui, t, &pick_id, pick_label);
+            .map_or("+", |e| e.kind.as_str());
+        let (pick_el, pick_hit) = kit_btn_ghost(ui, t, &pick_id, pick_label);
         if pick_hit {
             *selected_slot = slot_u8;
             let same = state.fx_picker_target == Some((scope, slot_u8));
@@ -1011,29 +872,22 @@ fn fx_chain_strip(
             None
         };
 
-        let led_tone = match entry {
-            Some(fx) if !fx.empty && !fx.kind.is_empty() && !fx.bypassed => Tone::Success,
-            Some(fx) if !fx.empty && !fx.kind.is_empty() => Tone::Warning,
-            _ => Tone::Dim,
-        };
-
         let mut controls: Vec<El> = vec![
-            dot(t, led_tone),
-            label(t, format!("{stage_tag} {}", idx + 1))
-                .ty(Type::Caption)
-                .face(Face::Mono)
-                .tone(Tone::Dim)
-                .el(),
+            mono(t, format!("{}{stage_tag}", idx + 1), Tone::Dim),
+            spacer(),
         ];
 
         if let Some(fx) = entry.filter(|e| !e.empty && !e.kind.is_empty()) {
-            let (byp_el, byp_hit) = kit_toggle(
+            let (byp_el, byp_hit) = power_toggle_btn(
                 ui,
                 t,
                 format!("{id_prefix}-byp-{idx}"),
-                if fx.bypassed { "Off" } else { "On" },
+                format!(
+                    "{} {}",
+                    if fx.bypassed { "Enable" } else { "Bypass" },
+                    fx.kind
+                ),
                 !fx.bypassed,
-                ToggleStyle::latch(Tone::Accent),
             );
             if byp_hit {
                 emit_edit(
@@ -1063,9 +917,18 @@ fn fx_chain_strip(
             controls.push(rem_el);
         }
 
-        let role = if is_sel { Role::Control } else { Role::Group };
-        let mut slot_body = Skin::new(role)
-            .apply(t, group(t, [strip_nowrap(t, controls), pick_el]))
+        let mut slot_body = col![
+            strip_nowrap(t, controls)
+                .align(Align::Center)
+                .pad((t.space.s, 0.0))
+                .h(t.size.control),
+            pick_el
+        ]
+        .align(Align::Stretch);
+        if is_sel {
+            slot_body = Skin::new(Role::Control).apply(t, slot_body);
+        }
+        slot_body = slot_body
             .id(&slot_id)
             .control(A11y::new(format!("FX slot {}", idx + 1), "button"));
         if let Some(m_el) = menu_el {
@@ -1076,7 +939,7 @@ fn fx_chain_strip(
 
     let rack_scroll_id = format!("{id_prefix}-scroll");
     let rack_rect = ui.rect(&rack_scroll_id);
-    let rack_el = rack(t, cards).scroll_x().id(&rack_scroll_id);
+    let rack_el = columns(ui, t, rack_scroll_id, t.size.control * 3.2, cards);
     let rack_bar = if let (Some(ins), Some(rrect)) = (insertion_idx, rack_rect)
         && !slot_rects.is_empty()
     {
@@ -1087,7 +950,7 @@ fn fx_chain_strip(
             rrect,
             &slot_rects,
             ins,
-            t.rhythm().peer,
+            t.stroke.hairline,
             0.16,
             0.85,
         );
@@ -1096,7 +959,7 @@ fn fx_chain_strip(
         rack_el
     };
 
-    // Visual Effect Module Studio Cards (selected slot first, then remaining loaded effects in full view)
+    // The selected effect across the full width, then the others two to a row.
     let mut populated: Vec<&EditorEffectSlot> = existing
         .iter()
         .copied()
@@ -1104,9 +967,13 @@ fn fx_chain_strip(
         .collect();
     populated.sort_by_key(|e| e.slot);
 
-    let mut visual_cards: Vec<El> = Vec::new();
+    // As many parameter columns as keep a name and its value readable.
+    let per_row = rack_rect
+        .map_or(4, |r| (r.w / (t.size.control * 6.0)) as usize)
+        .clamp(2, 4);
+    let mut blocks = vec![rack_bar];
     if let Some(sel_fx) = populated.iter().copied().find(|e| e.slot == *selected_slot) {
-        visual_cards.push(visual_effect_module_card(
+        blocks.push(visual_effect_module_card(
             ui,
             t,
             snap,
@@ -1116,17 +983,18 @@ fn fx_chain_strip(
             scope,
             sel_fx,
             max_slot,
-            true,
+            per_row,
             selected_slot,
             out,
         ));
     }
     if show_all_visual_cards {
+        let mut others = Vec::with_capacity(populated.len());
         for fx in &populated {
             if fx.slot == *selected_slot {
                 continue;
             }
-            visual_cards.push(visual_effect_module_card(
+            others.push(visual_effect_module_card(
                 ui,
                 t,
                 snap,
@@ -1136,29 +1004,16 @@ fn fx_chain_strip(
                 scope,
                 fx,
                 max_slot,
-                false,
+                per_row.div_ceil(2),
                 selected_slot,
                 out,
             ));
         }
+        if !others.is_empty() {
+            blocks.push(pairs(t, others));
+        }
     }
-
-    let detail = if visual_cards.is_empty() {
-        well(
-            t,
-            [label(
-                t,
-                "Click + Add FX on any slot to insert an effect, or drag slots to reorder.",
-            )
-            .ty(Type::Caption)
-            .tone(Tone::Dim)
-            .el()],
-        )
-    } else {
-        group(t, visual_cards)
-    };
-
-    group(t, [rack_bar, detail])
+    stacked(t, blocks)
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -1172,43 +1027,25 @@ fn visual_effect_module_card(
     scope: EditScope,
     fx: &EditorEffectSlot,
     max_slot: usize,
-    is_selected: bool,
+    per_row: usize,
     selected_slot: &mut u8,
     out: &mut Vec<Action>,
 ) -> El {
     let family = classify_effect(&fx.kind);
-    let glyph_kind = family_signal_glyph(family);
-    let activity = if fx.bypassed { 0.15 } else { 0.78 };
-
-    // Module power button in header (distinct ID from slot bar `-byp-` to avoid collisions)
-    let (pwr_el, pwr_hit) = power_toggle_btn(
+    let (mv_left_el, mv_left_hit) = icon_btn(
         ui,
         t,
-        format!("{id_prefix}-mod-pwr-{}", fx.slot),
-        if fx.bypassed {
-            format!("Enable {}", fx.kind)
-        } else {
-            format!("Bypass {}", fx.kind)
-        },
-        !fx.bypassed,
+        format!("{id_prefix}-mv-l-{}", fx.slot),
+        "Move left",
+        "<",
     );
-    if pwr_hit {
-        emit_edit(
-            out,
-            part,
-            0,
-            EditOp::SetEffectBypass {
-                scope,
-                slot: fx.slot,
-                bypassed: !fx.bypassed,
-            },
-        );
-    }
-
-    let (mv_left_el, mv_left_hit) =
-        kit_btn_ghost(ui, t, format!("{id_prefix}-mv-l-{}", fx.slot), "< Move");
-    let (mv_right_el, mv_right_hit) =
-        kit_btn_ghost(ui, t, format!("{id_prefix}-mv-r-{}", fx.slot), "Move >");
+    let (mv_right_el, mv_right_hit) = icon_btn(
+        ui,
+        t,
+        format!("{id_prefix}-mv-r-{}", fx.slot),
+        "Move right",
+        ">",
+    );
     if mv_left_hit && fx.slot > 0 {
         let to = fx.slot - 1;
         emit_edit(
@@ -1238,46 +1075,22 @@ fn visual_effect_module_card(
         *selected_slot = to;
     }
 
-    let header = bar(
+    let header = head(
         t,
-        [strip_nowrap(
-            t,
-            [
-                pwr_el,
-                dot(
-                    t,
-                    if fx.bypassed {
-                        Tone::Warning
-                    } else {
-                        Tone::Success
-                    },
-                ),
-                signal_glyph(t, glyph_kind, activity, !fx.bypassed)
-                    .size(t.size.icon, t.size.icon)
-                    .fixed(),
-                label(t, format!("{} · {}", fx.kind, family_badge(family)))
-                    .ty(Type::Label)
-                    .tone(if fx.bypassed { Tone::Dim } else { Tone::Ink })
-                    .el(),
-                label(t, format!("Slot {}", fx.slot + 1))
-                    .ty(Type::Caption)
-                    .face(Face::Mono)
-                    .tone(Tone::Dim)
-                    .el(),
-            ],
-        )],
-        [strip_nowrap(t, [mv_left_el, mv_right_el])],
+        [
+            tally((fx.slot + 1).to_string(), "64", Tone::Dim),
+            caption(t, &fx.kind, if fx.bypassed { Tone::Dim } else { Tone::Ink }),
+        ],
+        [mv_left_el, mv_right_el],
     );
 
-    // Real mathematical visual response display for this effect family
     let visual_plot = render_effect_visual(t, fx, family);
 
-    // Single-label KODA studio capsule knobs (zero double-label duplication!)
     let mod_grp = match rack_kind {
         EditorRack::Group(g) => g,
         _ => 0,
     };
-    let mut knobs: Vec<El> = Vec::with_capacity(fx.params.len());
+    let mut bars: Vec<El> = Vec::with_capacity(fx.params.len());
     for param in &fx.params {
         let disp = if param.display.is_empty() {
             format!("{:.0}%", param.norm * 100.0)
@@ -1286,17 +1099,21 @@ fn visual_effect_module_card(
         };
         let mod_delta = mod_delta_for_target(snap, mod_grp, &param.name)
             .or_else(|| mod_delta_for_target(snap, mod_grp, &fx.kind));
-        let (k_el, val, chg) = studio_capsule_knob(
-            ui,
-            t,
+        let mut v = EditorVal::new(
             format!("{id_prefix}-s-{}-p-{}", fx.slot, param.id),
             &param.name,
             f64::from(param.norm),
-            (0.0, 1.0, f64::from(param.default_norm)),
+            0.0,
+            1.0,
+            f64::from(param.default_norm),
             &disp,
-            mod_delta,
         );
-        if chg {
+        let mut bar = bar_slider(&mut v).spread();
+        if let Some(delta) = mod_delta.filter(|d| d.abs() > 1e-4) {
+            bar = bar.modulated(ModSpan::new(delta));
+        }
+        let bar = bar.el(ui, t);
+        if v.changed {
             emit_edit(
                 out,
                 part,
@@ -1305,74 +1122,23 @@ fn visual_effect_module_card(
                     scope,
                     slot: fx.slot,
                     param: param.id,
-                    value: val as f32,
+                    value: v.value as f32,
                 },
             );
         }
-        knobs.push(k_el);
+        bars.push(bar);
     }
 
-    let knob_row = if knobs.is_empty() {
-        label(t, "No exposed parameters on this effect slot.")
-            .ty(Type::Caption)
-            .tone(Tone::Dim)
-            .el()
-    } else {
-        strip(t, knobs)
-    };
-
-    let body = header_body(t, header, group(t, [visual_plot, knob_row]));
-    let card_el = if is_selected {
-        card(t, [body])
-    } else {
-        Skin::new(Role::Group).apply(t, body)
-    };
+    let mut rows = vec![header, visual_plot];
+    if !bars.is_empty() {
+        rows.push(tabular(t, per_row, bars));
+    }
+    let module = stacked(t, rows);
     if fx.bypassed {
-        card_el.opacity(0.62)
+        module.opacity(0.62)
     } else {
-        card_el
+        module
     }
-}
-
-/// KODA-style single-label rotary capsule knob (`[ring | LABEL \n VALUE]`), avoiding the
-/// double-label duplication of `Knob::el()` wrapped in extra `label()` nodes.
-#[allow(clippy::too_many_arguments)]
-fn studio_capsule_knob(
-    ui: &mut Ui,
-    t: &Tokens,
-    id: impl Into<Id>,
-    title: &str,
-    val: f64,
-    (lo, hi, default): (f64, f64, f64),
-    readout: &str,
-    mod_delta: Option<f32>,
-) -> (El, f64, bool) {
-    let mut v = EditorVal::new(id, title, val, lo, hi, default, readout);
-    let mut k = knob(ui, t, &mut v);
-    if let Some(delta) = mod_delta
-        && delta.abs() > 1e-4
-    {
-        let _ = ring_arc_angles(delta, ModPolarity::Bipolar);
-        k = k.mod_span(ModSpan::new(delta));
-    }
-    let readout_col = block_of(
-        t,
-        [
-            label(t, title)
-                .ty(Type::Caption)
-                .tone(Tone::Dim)
-                .el()
-                .lines(1),
-            label(t, readout)
-                .ty(Type::Caption)
-                .face(Face::Mono)
-                .tone(Tone::Ink)
-                .el()
-                .lines(1),
-        ],
-    );
-    let el = k.capsule(t.size.knob, readout_col);
-    (el, v.value, v.changed)
 }
 
 // ============================================================================
@@ -1387,11 +1153,7 @@ fn render_effect_visual(t: &Tokens, fx: &EditorEffectSlot, family: EffectFamily)
     } else {
         Tone::Success
     });
-    let warn = t.tone(if fx.bypassed {
-        Tone::Dim
-    } else {
-        Tone::Warning
-    });
+    let contrast = t.tone(if fx.bypassed { Tone::Dim } else { Tone::Ink });
 
     match family {
         EffectFamily::FilterEq => {
@@ -1406,7 +1168,7 @@ fn render_effect_visual(t: &Tokens, fx: &EditorEffectSlot, family: EffectFamily)
                     .curve(curve)
                     .grid(db_grid, freq_grid)
                     .zero(0.5)
-                    .diverging(accent, warn)
+                    .diverging(accent, contrast)
                     .plot_ink(accent),
             )
             .w(Len::Fill)
@@ -1422,7 +1184,7 @@ fn render_effect_visual(t: &Tokens, fx: &EditorEffectSlot, family: EffectFamily)
                     (freq_to_x(20_000.0) as f32, "20k".into()),
                 ],
             );
-            well(t, [block_of(t, [plot, axis])])
+            flush_well(t, [plot, axis])
         }
         EffectFamily::Dynamics => {
             let dyn_data = compute_dynamics_curve(&fx.kind, &fx.params, CURVE_SAMPLES);
@@ -1435,7 +1197,7 @@ fn render_effect_visual(t: &Tokens, fx: &EditorEffectSlot, family: EffectFamily)
                     .grid(grid_lines.clone(), grid_lines)
                     .zero(0.5)
                     .plot_ink(accent)
-                    .edge_color(warn),
+                    .edge_color(contrast),
             )
             .w(Len::Fill)
             .h(plot_h);
@@ -1448,20 +1210,16 @@ fn render_effect_visual(t: &Tokens, fx: &EditorEffectSlot, family: EffectFamily)
                     (1.0, "0 dB".into()),
                 ],
             );
-            let gr_meter = bar(
+            let gr_meter = head(
                 t,
-                [label(t, "GR")
-                    .ty(Type::Micro)
-                    .face(Face::Mono)
-                    .tone(Tone::Dim)
-                    .el()],
+                [mono(t, "GR", Tone::Dim)],
                 [BipolarMeter::from_tokens(t, -dyn_data.gr_preview)
-                    .colors(secondary, warn)
+                    .colors(secondary, contrast)
                     .el()
                     .w(t.size.control * 5.0)
                     .h(t.size.dot)],
             );
-            well(t, [block_of(t, [plot, axis, gr_meter])])
+            flush_well(t, [plot, axis, gr_meter])
         }
         EffectFamily::Waveshaper => {
             let ws = compute_waveshaper_curve(&fx.kind, &fx.params, CURVE_SAMPLES);
@@ -1489,29 +1247,20 @@ fn render_effect_visual(t: &Tokens, fx: &EditorEffectSlot, family: EffectFamily)
                     } else if i % 2 == 1 {
                         accent
                     } else {
-                        warn
+                        contrast
                     };
                     (lvl, c)
                 })
                 .collect();
-            let harm_panel = block_of(
-                t,
-                [
-                    label(t, "Harmonics")
-                        .ty(Type::Micro)
-                        .face(Face::Mono)
-                        .tone(Tone::Dim)
-                        .el(),
-                    bars(t, &harm_bars, Tone::Well).h(plot_h - t.size.line),
-                ],
-            )
+            let harm_panel = col([
+                mono(t, "Harmonics", Tone::Dim),
+                bars(t, &harm_bars, Tone::Well).h(plot_h - t.size.line),
+            ])
+            .align(Align::Stretch)
             .w(t.size.control * 3.8)
             .shrink(0);
 
-            well(
-                t,
-                [sections_in_line(t, [plot, harm_panel]).align(Align::Stretch)],
-            )
+            flush_well(t, [panes([plot, harm_panel])])
         }
         EffectFamily::Reverb => {
             let rev = compute_reverb_decay(&fx.params, CURVE_SAMPLES);
@@ -1535,7 +1284,7 @@ fn render_effect_visual(t: &Tokens, fx: &EditorEffectSlot, family: EffectFamily)
                     (1.0, rev.tick_100),
                 ],
             );
-            well(t, [block_of(t, [plot, axis])])
+            flush_well(t, [plot, axis])
         }
         EffectFamily::Delay => {
             let dly = compute_delay_taps(&fx.kind, &fx.params);
@@ -1570,7 +1319,7 @@ fn render_effect_visual(t: &Tokens, fx: &EditorEffectSlot, family: EffectFamily)
                     (1.0, dly.tick_c),
                 ],
             );
-            well(t, [block_of(t, [tap_view, axis])])
+            flush_well(t, [tap_view, axis])
         }
         EffectFamily::StereoImager => {
             let st = compute_stereo_imager(&fx.params, CURVE_SAMPLES);
@@ -1586,17 +1335,15 @@ fn render_effect_visual(t: &Tokens, fx: &EditorEffectSlot, family: EffectFamily)
             )
             .w(Len::Fill)
             .h(plot_h);
-            let field_col = block_of(
-                t,
-                [
-                    field_plot,
-                    BipolarMeter::from_tokens(t, st.balance)
-                        .colors(accent, accent)
-                        .el()
-                        .w(Len::Fill)
-                        .h(t.size.dot),
-                ],
-            )
+            let field_col = col([
+                field_plot,
+                BipolarMeter::from_tokens(t, st.balance)
+                    .colors(accent, accent)
+                    .el()
+                    .w(Len::Fill)
+                    .h(t.size.dot),
+            ])
+            .align(Align::Stretch)
             .w(t.size.control * 6.5)
             .shrink(0);
 
@@ -1626,12 +1373,12 @@ fn render_effect_visual(t: &Tokens, fx: &EditorEffectSlot, family: EffectFamily)
                     (freq_to_x(10_000.0) as f32, "10k".into()),
                 ],
             );
-            let width_col = block_of(t, [width_plot, width_axis]).grow(1.0).min_w(0);
+            let width_col = col![width_plot, width_axis]
+                .align(Align::Stretch)
+                .grow(1.0)
+                .min_w(0);
 
-            well(
-                t,
-                [sections_in_line(t, [field_col, width_col]).align(Align::Stretch)],
-            )
+            flush_well(t, [panes([field_col, width_col])])
         }
         EffectFamily::Modulation => {
             let mod_data = compute_modulation_curve(&fx.kind, &fx.params, CURVE_SAMPLES);
@@ -1654,13 +1401,13 @@ fn render_effect_visual(t: &Tokens, fx: &EditorEffectSlot, family: EffectFamily)
                     (1.0, mod_data.x100),
                 ],
             );
-            well(t, [block_of(t, [plot, axis])])
+            flush_well(t, [plot, axis])
         }
     }
 }
 
 // ============================================================================
-// 4. Right Inspector: BUS PROPERTIES | INSERT FX | SEND LEVELS
+// 4. Bus inspector
 // ============================================================================
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -1680,101 +1427,43 @@ fn bus_right_inspector(
         .find(|b| b.index == bus_idx)
         .or_else(|| snap.buses.first())
     else {
-        return inspector(
-            t,
-            [section(
-                t,
-                "Bus Inspector",
-                [label(t, "No buses available")
-                    .ty(Type::Caption)
-                    .tone(Tone::Dim)
-                    .el()],
-            )],
-        );
+        return col![];
     };
 
     let part_u8 = u8::try_from(part).unwrap_or(0);
     let bus_color = bus_series_color(t, bus.index);
 
-    // Selection header
-    let sel_header = card(
+    let (vol_el, vol, vol_changed) = compact_drag(
+        ui,
         t,
-        [bar(
-            t,
-            [block_of(
-                t,
-                [
-                    label(t, "Selection").ty(Type::Caption).tone(Tone::Dim).el(),
-                    label(t, &bus.name).ty(Type::Label).tone(Tone::Ink).el(),
-                ],
-            )],
-            [swatch(t, bus_color)],
-        )],
-    );
-
-    // --- BUS PROPERTIES ---
-    let lbl_w = t.size.control * 2.2;
-    let vol_disp = format!("{:+.1} dB", bus.volume_db);
-    let mut vol_v = EditorVal::new(
         format!("ed-{part}-bus-{}-vol", bus.index),
-        "Volume",
+        "Vol",
         f64::from(bus.volume_db),
-        -60.0,
-        12.0,
-        0.0,
-        &vol_disp,
+        (-60.0, 12.0, 0.0, 0),
+        &format!("{:+.1} dB", bus.volume_db),
     );
-    let vol_ctrl = strip_nowrap(
-        t,
-        [
-            morf_kit_controls::slider(ui, t, &mut vol_v).el().grow(1.0),
-            label(t, &vol_disp)
-                .ty(Type::Caption)
-                .face(Face::Mono)
-                .tone(Tone::Ink)
-                .el()
-                .shrink(0),
-        ],
-    )
-    .grow(1.0);
-    if vol_v.changed {
+    if vol_changed {
         emit_edit(
             out,
             part,
             drag_tx_id(part, 21, bus.index, 0),
             EditOp::SetBusMix {
                 bus: bus.index,
-                volume_db: vol_v.value as f32,
+                volume_db: vol as f32,
                 pan: bus.pan,
             },
         );
     }
-    let vol_el = container::form_pair(t, "Volume", lbl_w, vol_ctrl);
-
-    let pan_txt = format_pan(f64::from(bus.pan));
-    let mut pan_v = EditorVal::new(
+    let (pan_el, pan, pan_changed) = compact_drag(
+        ui,
+        t,
         format!("ed-{part}-bus-{}-pan", bus.index),
         "Pan",
         f64::from(bus.pan),
-        -1.0,
-        1.0,
-        0.0,
-        &pan_txt,
+        (-1.0, 1.0, 0.0, 0),
+        &format_pan(f64::from(bus.pan)),
     );
-    let pan_ctrl = strip_nowrap(
-        t,
-        [
-            pan_wedges(ui, t, &mut pan_v).el().h(t.size.line).grow(1.0),
-            label(t, &pan_txt)
-                .ty(Type::Caption)
-                .face(Face::Mono)
-                .tone(Tone::Ink)
-                .el()
-                .shrink(0),
-        ],
-    )
-    .grow(1.0);
-    if pan_v.changed {
+    if pan_changed {
         emit_edit(
             out,
             part,
@@ -1782,12 +1471,10 @@ fn bus_right_inspector(
             EditOp::SetBusMix {
                 bus: bus.index,
                 volume_db: bus.volume_db,
-                pan: pan_v.value as f32,
+                pan: pan as f32,
             },
         );
     }
-    let pan_row = container::form_pair(t, "Pan", lbl_w, pan_ctrl);
-
     let mut out_idx = usize::from(bus.output.min(15));
     let out_r = select(
         ui,
@@ -1807,60 +1494,12 @@ fn bus_right_inspector(
             },
         );
     }
-    let out_row = container::form_pair(t, "Output", lbl_w, out_r.el);
+    let out_row = strip_nowrap(t, [caption(t, "Output", Tone::Dim), spacer(), out_r.el])
+        .align(Align::Center)
+        .pad((t.space.s, 0.0))
+        .h(t.size.control);
 
-    let (mute_el, mute_hit) = kit_toggle(
-        ui,
-        t,
-        format!("ed-{part}-bus-{}-mute", bus.index),
-        "Mute",
-        bus.muted,
-        ToggleStyle::latch(Tone::Warning),
-    );
-    if mute_hit {
-        emit_edit(
-            out,
-            part,
-            0,
-            EditOp::SetBusMute {
-                bus: bus.index,
-                muted: !bus.muted,
-            },
-        );
-    }
-    let (solo_el, solo_hit) = kit_toggle(
-        ui,
-        t,
-        format!("ed-{part}-bus-{}-solo", bus.index),
-        "Solo",
-        bus.solo,
-        ToggleStyle::latch(Tone::Accent),
-    );
-    if solo_hit {
-        emit_edit(
-            out,
-            part,
-            0,
-            EditOp::SetBusSolo {
-                bus: bus.index,
-                solo: !bus.solo,
-            },
-        );
-    }
-
-    let (add_el, add_hit) =
-        kit_btn_soft(ui, t, format!("ed-{part}-bus-{}-add", bus.index), "+ Bus");
-    if add_hit {
-        emit_edit(
-            out,
-            part,
-            0,
-            EditOp::AddBus {
-                name: format!("Bus {}", snap.buses.len() + 1),
-            },
-        );
-    }
-    let mut bus_actions = vec![mute_el, solo_el, add_el];
+    let mut bus_actions = Vec::new();
     if bus.index > 0 && snap.buses.len() > 1 {
         let (rem_el, rem_hit) =
             kit_btn_danger(ui, t, format!("ed-{part}-bus-{}-rem", bus.index), "Remove");
@@ -1873,16 +1512,15 @@ fn bus_right_inspector(
         bus_actions.push(rem_el);
     }
 
-    let props_section = section(
+    let bus_head = head(
         t,
-        "Bus Properties",
-        [card(
-            t,
-            [group(t, [vol_el, pan_row, out_row, strip(t, bus_actions)])],
-        )],
+        [
+            plate(bus_color, []).w(t.space.xs).h(t.size.icon),
+            caption(t, &bus.name, Tone::Ink),
+        ],
+        bus_actions,
     );
 
-    // --- INSERT FX (1..8 numbered list + Bypass All, matching koda-routing.png) ---
     let bus_rack = EditorRack::Bus(bus.index);
     let bus_scope = EditScope::Rack {
         part: part_u8,
@@ -1901,9 +1539,9 @@ fn bus_right_inspector(
         ui,
         t,
         format!("ed-{part}-fxc-insp-bypass-all"),
-        "Bypass All",
+        "Bypass all",
         all_bypassed,
-        ToggleStyle::latch(Tone::Warning),
+        ToggleStyle::latch(Tone::Danger),
     );
     if bypass_all_hit && !populated_bus_fx.is_empty() {
         let target_bypass = !all_bypassed;
@@ -1927,13 +1565,7 @@ fn bus_right_inspector(
             .iter()
             .copied()
             .find(|e| e.slot == slot_idx && !e.empty && !e.kind.is_empty());
-        let num_el = label(t, format!("{}", slot_idx + 1))
-            .ty(Type::Caption)
-            .face(Face::Mono)
-            .tone(Tone::Dim)
-            .el()
-            .w(t.size.line)
-            .shrink(0);
+        let num_el = tally((slot_idx + 1).to_string(), "8", Tone::Dim);
 
         let row_el = if let Some(fx) = entry {
             let (byp_el, byp_hit) = power_toggle_btn(
@@ -1959,8 +1591,8 @@ fn bus_right_inspector(
                     },
                 );
             }
-            let (slot_btn, slot_hit) =
-                kit_btn_soft(ui, t, format!("ed-{part}-fxc-insp-fx-{slot_idx}"), &fx.kind);
+            let slot_btn_id = format!("ed-{part}-fxc-insp-fx-{slot_idx}");
+            let slot_hit = activated(ui, &slot_btn_id);
             if slot_hit {
                 selection.active_rack = bus_rack;
                 selection.rack_fx_slot = slot_idx;
@@ -1978,7 +1610,15 @@ fn bus_right_inspector(
                     },
                 );
             }
-            strip_nowrap(t, [num_el, byp_el, slot_btn.grow(1.0), rem_el])
+            vec![
+                num_el,
+                caption(t, &fx.kind, if fx.bypassed { Tone::Dim } else { Tone::Ink })
+                    .grow(1.0)
+                    .id(&slot_btn_id)
+                    .control(A11y::new(format!("Edit {}", fx.kind), "button")),
+                byp_el,
+                rem_el,
+            ]
         } else {
             let (add_slot_el, add_slot_hit) =
                 kit_btn_ghost(ui, t, format!("ed-{part}-fxc-insp-fx-{slot_idx}"), "+");
@@ -1988,45 +1628,27 @@ fn bus_right_inspector(
                 state.fx_picker_target = Some((bus_scope, slot_idx));
                 state.fx_picker_open = true;
             }
-            strip_nowrap(t, [num_el, dot(t, Tone::Dim), add_slot_el.grow(1.0)])
+            vec![num_el, spacer(), add_slot_el]
         };
-        fx_rows.push(row_el);
+        fx_rows.push(
+            strip_nowrap(t, row_el)
+                .align(Align::Center)
+                .pad((t.space.s, 0.0))
+                .h(t.size.control),
+        );
     }
 
-    let insert_fx_section = section(
-        t,
-        "Insert FX",
-        [card(
-            t,
-            [header_body(
-                t,
-                bar(
-                    t,
-                    [label(t, format!("{}/8 slots", populated_bus_fx.len()))
-                        .ty(Type::Caption)
-                        .face(Face::Mono)
-                        .tone(Tone::Dim)
-                        .el()],
-                    [bypass_all_el],
-                ),
-                block_of(t, fx_rows),
-            )],
-        )],
-    );
-
-    // --- SEND LEVELS (dial per send, matching koda-routing.png) ---
-    let mut send_dials: Vec<El> = Vec::with_capacity(bus.sends.len());
+    let mut send_bars: Vec<El> = Vec::with_capacity(bus.sends.len());
     for &(send_idx, ref send_name, level_db) in &bus.sends {
         let disp = format!("{level_db:+.1} dB");
-        let (dial_el, next_val, chg) = studio_capsule_knob(
+        let (send_el, next_val, chg) = compact_drag(
             ui,
             t,
             format!("ed-{part}-bus-{}-send-{send_idx}", bus.index),
-            &format!("{} · {send_name}", send_idx + 1),
+            send_name,
             f64::from(level_db),
-            (-60.0, 6.0, -60.0),
+            (-60.0, 6.0, -60.0, 0),
             &disp,
-            None,
         );
         if chg {
             emit_edit(
@@ -2040,32 +1662,21 @@ fn bus_right_inspector(
                 },
             );
         }
-        send_dials.push(dial_el);
+        send_bars.push(send_el);
     }
 
-    let sends_body = if send_dials.is_empty() {
-        label(t, "No send destinations configured.")
-            .ty(Type::Caption)
-            .tone(Tone::Dim)
-            .el()
-    } else {
-        group(t, send_dials)
-    };
-    let sends_section = section(t, "Send Levels", [card(t, [sends_body])]);
-
-    inspector(
-        t,
-        [
-            sel_header,
-            rule(t),
-            props_section,
-            rule(t),
-            insert_fx_section,
-            rule(t),
-            sends_section,
-        ],
-    )
-    .id(format!("ed-{part}-fxc-inspector"))
+    let mut blocks = vec![
+        bus_head,
+        panes([vol_el, pan_el]),
+        out_row,
+        head(t, [caption(t, "Inserts", Tone::Dim)], [bypass_all_el]),
+        col(fx_rows).align(Align::Stretch),
+    ];
+    if !send_bars.is_empty() {
+        blocks.push(head(t, [caption(t, "Sends", Tone::Dim)], []));
+        blocks.push(tabular(t, 2, send_bars));
+    }
+    stacked(t, blocks).id(format!("ed-{part}-fxc-inspector"))
 }
 
 // ============================================================================
@@ -2168,29 +1779,6 @@ fn classify_effect(kind: &str) -> EffectFamily {
         EffectFamily::StereoImager
     } else {
         EffectFamily::Modulation
-    }
-}
-
-fn family_signal_glyph(family: EffectFamily) -> SignalGlyph {
-    match family {
-        EffectFamily::FilterEq => SignalGlyph::Spectrum,
-        EffectFamily::Dynamics => SignalGlyph::Amp,
-        EffectFamily::Waveshaper => SignalGlyph::Drive,
-        EffectFamily::Reverb | EffectFamily::Delay => SignalGlyph::Sat,
-        EffectFamily::StereoImager => SignalGlyph::Stereo,
-        EffectFamily::Modulation => SignalGlyph::Wave,
-    }
-}
-
-const fn family_badge(family: EffectFamily) -> &'static str {
-    match family {
-        EffectFamily::FilterEq => "Filter / EQ",
-        EffectFamily::Dynamics => "Dynamics",
-        EffectFamily::Waveshaper => "Drive",
-        EffectFamily::Reverb => "Reverb",
-        EffectFamily::Delay => "Delay",
-        EffectFamily::StereoImager => "Stereo",
-        EffectFamily::Modulation => "Modulation",
     }
 }
 

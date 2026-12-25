@@ -1,32 +1,26 @@
-//! KODA-Style Instrument & Engine Parameters Table + Live Macro Performance Deck.
+//! Macros and parameters: live macro controls over two tables that share one set of columns.
 //!
-//! Layout modeled on KODA's Parameters stage within MORF 2 Eight Laws:
-//! 1. Top: Instrument Amplifier summary + Live Interactive Macro Performance Deck
-//!    (rotary dials or toggle switches wired to `EditOp::SetMacroValue`, target badge,
-//!    reset & hide/re-sync).
-//! 2. Middle: Searchable `Instrument Parameters` table (`TYPE | NAME | TARGET | HOST |
-//!    MIN | MAX | DEFAULT | CURRENT`) with `+ Add Parameter` (`EditOp::AddMacro`) and
-//!    selected-parameter 1-to-N target binding editor (`EditOp::BindMacro`).
-//! 3. Bottom: `Engine Parameters` quick reference table (`Dynamics CC1`, `Expression CC11`,
-//!    `Sustain Pedal CC64`, `PitchBend`, `Aftertouch`, `MPE Slide CC74`) showing live
-//!    modulation wiring and one-click `+ Route` (`EditOp::AddModRoute`).
+//! - Strip: one bar (or toggle) per macro, wired to `EditOp::SetMacroValue`.
+//! - Bind row: maps the selected macro to one more target (`EditOp::BindMacro`).
+//! - Parameters: every macro with its type, target, host visibility, range and value.
+//! - Engine parameters: the MIDI and MPE controllers with their live route (`EditOp::AddModRoute`).
 
 use std::collections::{HashMap, HashSet};
 
-use kontra_design::ScalarVal;
+use kontra_design::tally;
 use kontra_protocol::edit::{EditOp, EditorMacro, EditorSnapshot};
 use morf::prelude::*;
-use morf_kit::container::{
-    bar, block_of, card, field_row, group, section, strip, strip_nowrap, well,
-};
-use morf_kit::{Face, Role, Skin, Tokens, Tone, Type, activated, dot, label};
-use morf_kit_controls::{ToggleStyle, Variant, button as kit_button, knob as kit_knob};
+use morf_kit::container::strip_nowrap;
+use morf_kit::{Role, Skin, Tokens, Tone, activated};
+use morf_kit_controls::ToggleStyle;
 use morf_kit_entry::{EntryOpts, entry};
 
 use super::super::Action;
+use super::mapping_wave::{
+    caption, columns, compact_drag, flush_well, icon_btn, link, mono, panes, stacked,
+};
 use super::widgets::{
-    WorkbenchUiState, drag_tx_id, emit_edit, format_pan, kit_btn_ghost, kit_btn_primary,
-    kit_btn_soft, kit_slider_val, kit_toggle,
+    WorkbenchUiState, drag_tx_id, emit_edit, kit_btn_primary, kit_btn_soft, kit_toggle,
 };
 
 const MACRO_TARGET_LABELS: [&str; 10] = [
@@ -183,9 +177,8 @@ pub(super) fn view(
     let local_id = Id::from(format!("ed-{part}-params-table-state"));
     let mut local = std::mem::take(ui.local::<ParamsTableState>(local_id));
 
-    // --- 0. Top Add-Parameter Bar (always visible above the fold alongside Amplifier metrics) ---
     let name_opts = EntryOpts {
-        placeholder: format!("Parameter {} name", snap.macros.len() + 1),
+        placeholder: "New parameter".to_owned(),
         ..EntryOpts::default()
     };
     let name_r = entry(
@@ -195,8 +188,7 @@ pub(super) fn view(
         &mut state.macro_new_name,
         &name_opts,
     );
-    let (add_el, add_hit) =
-        kit_btn_primary(ui, t, format!("ed-{part}-macro-add"), "+ Add Parameter");
+    let (add_el, add_hit) = kit_btn_primary(ui, t, format!("ed-{part}-macro-add"), "+ Parameter");
     if add_hit || name_r.submitted {
         let name = if state.macro_new_name.trim().is_empty() {
             format!("Macro {}", snap.macros.len() + 1)
@@ -216,7 +208,6 @@ pub(super) fn view(
         state.macro_selected = snap.macros.len();
     }
 
-    // --- 1. Top: Live Macro Performance Deck (with Amplifier metrics + selected 1-to-N Binding bar) ---
     let visible_selected = snap
         .macros
         .iter()
@@ -232,111 +223,110 @@ pub(super) fn view(
         state.macro_selected = m.index;
     }
 
-    let deck = performance_deck(
+    let filter_opts = EntryOpts {
+        placeholder: "Filter".to_owned(),
+        ..EntryOpts::default()
+    };
+    let filter_r = entry(
         ui,
         t,
-        snap,
-        part,
-        visible_selected,
-        strip_nowrap(t, [name_r.el, add_el]),
-        state,
-        &mut local,
-        out,
+        &format!("ed-{part}-params-filter"),
+        &mut local.filter,
+        &filter_opts,
     );
+    let (resync_el, resync_hit) =
+        kit_btn_soft(ui, t, format!("ed-{part}-params-resync"), "Re-Sync");
+    if resync_hit {
+        local.hidden.clear();
+        local.filter.clear();
+        state.macro_live_vals.clear();
+    }
 
-    // --- 2. Middle: KODA-Style Searchable `Instrument Parameters` Table ---
-    let params_table = instrument_parameters_table(ui, t, snap, part, state, &mut local, out);
-
-    // --- 3. Bottom: `Engine Parameters` Quick Reference Strip ---
-    let engine_table = engine_parameters_table(ui, t, snap, part, out);
-
-    let page: Vec<El> = vec![deck, params_table, engine_table];
+    let mut page = vec![panes([
+        name_r.el.flex(1.0).min_w(0),
+        add_el,
+        filter_r.el.flex(1.0).min_w(0),
+        resync_el.tip("Show hidden parameters and drop local values"),
+    ])];
+    page.extend(macro_strip(ui, t, snap, part, state, &local, out));
+    if let Some(m) = visible_selected.filter(|m| !local.hidden.contains(&m.index)) {
+        page.push(macro_binding_editor(ui, t, part, m, state, out));
+    }
+    page.push(instrument_parameters_table(
+        ui, t, snap, part, state, &mut local, out,
+    ));
+    page.push(engine_parameters_table(ui, t, snap, part, out));
 
     *ui.local::<ParamsTableState>(local_id) = local;
-    group(t, page)
+    stacked(t, page)
 }
 
-fn amplifier_metrics(t: &Tokens, snap: &EditorSnapshot) -> El {
-    let vol = format!("{:+.1} dB", snap.instrument_volume_db);
-    let pan = format_pan(f64::from(snap.instrument_pan));
-    let tune = format!("{:+.2} st", snap.instrument_tune_semitones);
+/// One table line. Both tables build their lines here, so their columns line up.
+fn table_row(
+    t: &Tokens,
+    [name, kind, target, host, min, max, default, current, end]: [El; 9],
+) -> El {
+    let num = t.size.control * 2.4;
+    let fixed = |el: El, w: f32| el.w(w).shrink(0);
     strip_nowrap(
         t,
         [
-            metric_chip(t, "Vol", &vol),
-            metric_chip(t, "Pan", &pan),
-            metric_chip(t, "Tune", &tune),
+            name.flex(2.0).min_w(0),
+            fixed(kind, num),
+            target.flex(3.0).min_w(0),
+            fixed(host, num),
+            fixed(min, num),
+            fixed(max, num),
+            fixed(default, num),
+            fixed(current, num),
+            fixed(end, t.size.control),
+        ],
+    )
+    .align(Align::Center)
+    .pad((t.space.s, 0.0))
+    .h(t.size.control)
+}
+
+fn table_header(t: &Tokens, title: &str, [kind, target, host]: [&str; 3]) -> El {
+    let text = |s: &str| caption(t, s, Tone::Dim);
+    let num = |s: &str| text(s).text_align(TextAlign::End);
+    table_row(
+        t,
+        [
+            caption(t, title, Tone::Ink),
+            text(kind),
+            text(target),
+            text(host),
+            num("Min"),
+            num("Max"),
+            num("Default"),
+            num("Current"),
+            row![],
         ],
     )
 }
 
-fn metric_chip(t: &Tokens, name: &str, value: &str) -> El {
-    Skin::new(Role::Inset).apply(
-        t,
-        strip_nowrap(
-            t,
-            [
-                label(t, name).ty(Type::Caption).tone(Tone::Dim).el(),
-                label(t, value)
-                    .ty(Type::Caption)
-                    .face(Face::Mono)
-                    .tone(Tone::Ink)
-                    .el(),
-            ],
-        )
-        .pad((t.space.xs, t.space.m)),
-    )
+fn number(v: f32, tone: Tone) -> El {
+    tally(format!("{v:.2}"), "-00.00", tone)
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-fn performance_deck(
+/// The live macro controls, equally wide. `None` when there is no macro to show.
+fn macro_strip(
     ui: &mut Ui,
     t: &Tokens,
     snap: &EditorSnapshot,
     part: usize,
-    selected: Option<&EditorMacro>,
-    add_controls: El,
     state: &mut WorkbenchUiState,
-    local: &mut ParamsTableState,
+    local: &ParamsTableState,
     out: &mut Vec<Action>,
-) -> El {
-    let head = bar(
-        t,
-        [strip_nowrap(
-            t,
-            [
-                label(t, "Macro Performance Deck")
-                    .ty(Type::Title)
-                    .tone(Tone::Ink)
-                    .el(),
-                amplifier_metrics(t, snap),
-            ],
-        )],
-        [add_controls],
-    );
-
+) -> Option<El> {
     let visible: Vec<&EditorMacro> = snap
         .macros
         .iter()
         .filter(|m| !local.hidden.contains(&m.index))
         .collect();
     if visible.is_empty() {
-        return card(
-            t,
-            [
-                head,
-                well(
-                    t,
-                    [label(
-                        t,
-                        "No active macros — add a parameter below or click Re-Sync to build a live Performance Deck.",
-                    )
-                    .ty(Type::Body)
-                    .tone(Tone::Dim)
-                    .el()],
-                ),
-            ],
-        );
+        return None;
     }
 
     let mut cells: Vec<El> = Vec::with_capacity(visible.len());
@@ -372,31 +362,22 @@ fn performance_deck(
                     },
                 );
             }
-            block_of(
-                t,
-                [
-                    label(t, m.name.as_str())
-                        .ty(Type::Caption)
-                        .tone(Tone::Ink)
-                        .el(),
-                    tog_el,
-                ],
-            )
-            .align(Align::Center)
+            strip_nowrap(t, [caption(t, &m.name, Tone::Dim), row![], tog_el])
+                .align(Align::Center)
+                .pad((t.space.s, 0.0))
         } else {
             let readout = format!("{:.0}%", cur * 100.0);
-            let mut val = ScalarVal::new(
+            let (bar_el, value, changed) = compact_drag(
+                ui,
+                t,
                 control_id,
                 &m.name,
                 f64::from(cur),
-                0.0,
-                1.0,
-                f64::from(m.default_value),
+                (0.0, 1.0, f64::from(m.default_value), 0),
                 &readout,
             );
-            let knob_el = kit_knob(ui, t, &mut val).el();
-            if val.changed {
-                let next = val.value as f32;
+            if changed {
+                let next = value as f32;
                 state.macro_live_vals.insert(m.index, next);
                 emit_edit(
                     out,
@@ -408,57 +389,14 @@ fn performance_deck(
                     },
                 );
             }
-            knob_el
+            bar_el
         };
 
-        let sel_id = format!("ed-{part}-macro-sel-{}", m.index);
-        if activated(ui, &sel_id) {
-            state.macro_selected = m.index;
-        }
-        let is_sel = state.macro_selected == m.index;
-        let bind_badge = label(t, binding_summary(m))
-            .ty(Type::Caption)
-            .face(Face::Mono)
-            .tone(if is_sel { Tone::Accent } else { Tone::Dim })
-            .el()
-            .lines(1)
-            .id(&sel_id)
-            .control(A11y::new(
-                format!("Inspect bindings for {}", m.name),
-                "button",
-            ));
-
-        let (rm_el, rm_hit) = kit_btn_ghost(
-            ui,
-            t,
-            format!("ed-{part}-macro-deck-rm-{}", m.index),
-            "Remove",
-        );
-        if rm_hit {
-            local.hidden.insert(m.index);
-            state.macro_live_vals.insert(m.index, m.default_value);
-            emit_edit(
-                out,
-                part,
-                0,
-                EditOp::SetMacroValue {
-                    macro_index: m.index,
-                    value: m.default_value,
-                },
-            );
-        }
-
-        let cell = block_of(t, [control_el, bind_badge, rm_el])
-            .align(Align::Center)
-            .pad(t.space.m);
-        cells.push(Skin::new(if is_sel { Role::Control } else { Role::Inset }).apply(t, cell));
+        cells.push(control_el);
     }
 
-    let mut items = vec![head, strip(t, cells)];
-    if let Some(m) = selected {
-        items.push(macro_binding_editor(ui, t, part, m, state, out));
-    }
-    card(t, items)
+    let id = format!("ed-{part}-macro-strip");
+    Some(columns(ui, t, id, t.size.control * 5.0, cells))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -471,26 +409,6 @@ fn instrument_parameters_table(
     local: &mut ParamsTableState,
     out: &mut Vec<Action>,
 ) -> El {
-    let filter_opts = EntryOpts {
-        placeholder: "Filter parameters...".to_owned(),
-        ..EntryOpts::default()
-    };
-    let filter_r = entry(
-        ui,
-        t,
-        &format!("ed-{part}-params-filter"),
-        &mut local.filter,
-        &filter_opts,
-    );
-
-    let (resync_el, resync_hit) =
-        kit_btn_soft(ui, t, format!("ed-{part}-params-resync"), "Re-Sync");
-    if resync_hit {
-        local.hidden.clear();
-        local.filter.clear();
-        state.macro_live_vals.clear();
-    }
-
     let query = local.filter.trim().to_ascii_lowercase();
     let filtered: Vec<&EditorMacro> = snap
         .macros
@@ -503,83 +421,19 @@ fn instrument_parameters_table(
         })
         .collect();
 
-    let col_w_sm = t.size.control * 2.4;
-    let col_w_xs = t.size.control * 1.9;
-
-    let col_header = strip_nowrap(
-        t,
-        [
-            label(t, "TYPE")
-                .ty(Type::Caption)
-                .face(Face::Mono)
-                .tone(Tone::Dim)
-                .el()
-                .w(col_w_xs)
-                .shrink(0),
-            label(t, "NAME")
-                .ty(Type::Caption)
-                .face(Face::Mono)
-                .tone(Tone::Dim)
-                .el()
-                .grow(1.0)
-                .min_w(0.0),
-            label(t, "TARGET")
-                .ty(Type::Caption)
-                .face(Face::Mono)
-                .tone(Tone::Dim)
-                .el()
-                .grow(1.0)
-                .min_w(0.0),
-            label(t, "HOST")
-                .ty(Type::Caption)
-                .face(Face::Mono)
-                .tone(Tone::Dim)
-                .el()
-                .w(col_w_xs)
-                .shrink(0),
-            label(t, "MIN")
-                .ty(Type::Caption)
-                .face(Face::Mono)
-                .tone(Tone::Dim)
-                .el()
-                .w(col_w_xs)
-                .shrink(0),
-            label(t, "MAX")
-                .ty(Type::Caption)
-                .face(Face::Mono)
-                .tone(Tone::Dim)
-                .el()
-                .w(col_w_xs)
-                .shrink(0),
-            label(t, "DEFAULT")
-                .ty(Type::Caption)
-                .face(Face::Mono)
-                .tone(Tone::Dim)
-                .el()
-                .w(col_w_sm)
-                .shrink(0),
-            label(t, "CURRENT")
-                .ty(Type::Caption)
-                .face(Face::Mono)
-                .tone(Tone::Dim)
-                .el()
-                .w(col_w_sm)
-                .shrink(0),
-            label(t, "").ty(Type::Caption).el().w(col_w_xs).shrink(0),
-        ],
-    )
-    .pad((t.space.xs, t.space.m));
-
-    let mut rows: Vec<El> = vec![col_header];
+    let mut rows: Vec<El> = Vec::with_capacity(filtered.len());
     for m in &filtered {
         let is_sel = state.macro_selected == m.index;
         let is_togl = local.toggle_mode.contains(&m.index);
-        let type_lbl = if is_togl { "TOGL" } else { "CONT" };
-        let type_btn = kit_button(ui, t, format!("ed-{part}-param-type-{}", m.index), type_lbl)
-            .label(type_lbl)
-            .variant(Variant::Soft)
-            .tone(Tone::Ink);
-        if type_btn.clicked() {
+        let type_lbl = if is_togl { "Toggle" } else { "Bar" };
+        let (type_el, type_hit) = link(
+            ui,
+            t,
+            format!("ed-{part}-param-type-{}", m.index),
+            format!("Control type of {}", m.name),
+            type_lbl,
+        );
+        if type_hit {
             if is_togl {
                 local.toggle_mode.remove(&m.index);
             } else {
@@ -591,30 +445,18 @@ fn instrument_parameters_table(
         if activated(ui, &name_id) {
             state.macro_selected = m.index;
         }
-        let name_el = label(t, m.name.as_str())
-            .ty(Type::Caption)
-            .face(Face::Mono)
-            .tone(if is_sel { Tone::Accent } else { Tone::Ink })
-            .el()
-            .lines(1)
-            .grow(1.0)
-            .min_w(0.0)
+        let name_el = caption(t, m.name.as_str(), Tone::Ink)
             .id(&name_id)
             .control(A11y::new(format!("Select parameter {}", m.name), "button"));
-
-        let target_text = binding_summary(m);
-        let target_el = label(t, target_text)
-            .ty(Type::Caption)
-            .face(Face::Mono)
-            .tone(if m.bindings.is_empty() {
+        let target_el = caption(
+            t,
+            binding_summary(m),
+            if m.bindings.is_empty() {
                 Tone::Dim
             } else {
                 Tone::Ink
-            })
-            .el()
-            .lines(1)
-            .grow(1.0)
-            .min_w(0.0);
+            },
+        );
 
         let host_on = *local.host_exposed.get(&m.index).unwrap_or(&true);
         let (host_el, host_hit) = kit_toggle(
@@ -636,12 +478,8 @@ fn instrument_parameters_table(
             .copied()
             .unwrap_or(m.value);
         let scaled_cur = min_v + cur * (max_v - min_v);
-        let cur_text = format!("{scaled_cur:.2}");
-        let cur_btn = kit_button(ui, t, format!("ed-{part}-param-cur-{}", m.index), &cur_text)
-            .label(cur_text)
-            .variant(Variant::Soft)
-            .tone(Tone::Accent);
-        if cur_btn.clicked() {
+        let cur_id = format!("ed-{part}-param-cur-{}", m.index);
+        if activated(ui, &cur_id) {
             state.macro_live_vals.insert(m.index, m.default_value);
             emit_edit(
                 out,
@@ -654,102 +492,54 @@ fn instrument_parameters_table(
             );
         }
 
-        let rm_btn = kit_button(ui, t, format!("ed-{part}-param-rm-{}", m.index), "Remove")
-            .label("x")
-            .variant(Variant::Ghost)
-            .tone(Tone::Dim);
-        if rm_btn.clicked() {
+        let (rm_el, rm_hit) = icon_btn(
+            ui,
+            t,
+            format!("ed-{part}-param-rm-{}", m.index),
+            "Hide and reset. Re-Sync brings it back",
+            "×",
+        );
+        if rm_hit {
             local.hidden.insert(m.index);
+            state.macro_live_vals.insert(m.index, m.default_value);
+            emit_edit(
+                out,
+                part,
+                0,
+                EditOp::SetMacroValue {
+                    macro_index: m.index,
+                    value: m.default_value,
+                },
+            );
         }
 
-        let row_line = strip_nowrap(
+        let line = table_row(
             t,
             [
-                type_btn.el().w(col_w_xs).shrink(0),
                 name_el,
+                row![type_el.tip("Bar or toggle")],
                 target_el,
-                host_el.w(col_w_xs).shrink(0),
-                label(t, format!("{min_v:.2}"))
-                    .ty(Type::Caption)
-                    .face(Face::Mono)
-                    .tone(Tone::Dim)
-                    .el()
-                    .w(col_w_xs)
-                    .shrink(0),
-                label(t, format!("{max_v:.2}"))
-                    .ty(Type::Caption)
-                    .face(Face::Mono)
-                    .tone(Tone::Dim)
-                    .el()
-                    .w(col_w_xs)
-                    .shrink(0),
-                label(t, format!("{:.2}", m.default_value))
-                    .ty(Type::Caption)
-                    .face(Face::Mono)
-                    .tone(Tone::Dim)
-                    .el()
-                    .w(col_w_sm)
-                    .shrink(0),
-                cur_btn
-                    .el()
-                    .w(col_w_sm)
-                    .shrink(0)
-                    .tip("Click to reset parameter to default"),
-                rm_btn
-                    .el()
-                    .w(col_w_xs)
-                    .shrink(0)
-                    .tip("Hide from table (click Re-Sync to restore)"),
+                row![host_el],
+                number(min_v, Tone::Dim),
+                number(max_v, Tone::Dim),
+                number(m.default_value, Tone::Dim),
+                number(scaled_cur, Tone::Ink)
+                    .id(&cur_id)
+                    .cursor(Cursor::Pointer)
+                    .control(A11y::new(format!("Reset {}", m.name), "button"))
+                    .tip("Reset to default"),
+                rm_el,
             ],
-        )
-        .pad((t.space.xs, t.space.m));
-
-        rows.push(Skin::new(if is_sel { Role::Control } else { Role::Group }).apply(t, row_line));
-    }
-
-    if filtered.is_empty() {
-        rows.push(
-            label(
-                t,
-                if query.is_empty() {
-                    "No instrument parameters yet — click + Add Parameter below."
-                } else {
-                    "No parameters match the current filter."
-                },
-            )
-            .ty(Type::Caption)
-            .tone(Tone::Dim)
-            .el()
-            .pad(t.space.m),
         );
+        rows.push(if is_sel {
+            Skin::new(Role::Control).apply(t, line)
+        } else {
+            line
+        });
     }
 
-    let table_head = bar(
-        t,
-        [strip_nowrap(
-            t,
-            [
-                label(t, "Instrument Parameters")
-                    .ty(Type::Title)
-                    .tone(Tone::Ink)
-                    .el(),
-                filter_r.el,
-            ],
-        )],
-        [strip_nowrap(
-            t,
-            [
-                label(t, format!("{} parameters", filtered.len()))
-                    .ty(Type::Caption)
-                    .face(Face::Mono)
-                    .tone(Tone::Dim)
-                    .el(),
-                resync_el,
-            ],
-        )],
-    );
-
-    card(t, [table_head, well(t, rows)])
+    let header = table_header(t, "Instrument parameters", ["Type", "Target", "Host"]);
+    stacked(t, [header, flush_well(t, rows)])
 }
 
 fn macro_binding_editor(
@@ -768,7 +558,7 @@ fn macro_binding_editor(
         &MACRO_TARGET_LABELS,
     );
 
-    let (min_el, min_val, min_chg) = kit_slider_val(
+    let (min_el, min_val, min_chg) = compact_drag(
         ui,
         t,
         format!("ed-{part}-macro-bind-min"),
@@ -777,7 +567,7 @@ fn macro_binding_editor(
         (0.0, 1.0, 0.0, 0),
         &format!("{:.0}%", state.macro_bind_min * 100.0),
     );
-    let (max_el, max_val, max_chg) = kit_slider_val(
+    let (max_el, max_val, max_chg) = compact_drag(
         ui,
         t,
         format!("ed-{part}-macro-bind-max"),
@@ -793,8 +583,7 @@ fn macro_binding_editor(
         state.macro_bind_max = max_val as f32;
     }
 
-    let (bind_el, bind_hit) =
-        kit_btn_soft(ui, t, format!("ed-{part}-macro-bind-add"), "+ Bind Target");
+    let (bind_el, bind_hit) = kit_btn_soft(ui, t, format!("ed-{part}-macro-bind-add"), "+ Bind");
     if bind_hit {
         let target_id = MACRO_TARGET_IDS
             .get(state.macro_bind_target_idx)
@@ -814,54 +603,39 @@ fn macro_binding_editor(
         );
     }
 
-    let mut binding_rows: Vec<El> = Vec::with_capacity(m.bindings.len());
-    for b in &m.bindings {
-        binding_rows.push(bar(
-            t,
-            [label(t, display_macro_target(&b.target_id))
-                .ty(Type::Caption)
-                .face(Face::Mono)
-                .tone(Tone::Ink)
-                .el()],
-            [label(t, format!("{:.2} -> {:.2}", b.min, b.max))
-                .ty(Type::Caption)
-                .face(Face::Mono)
-                .tone(Tone::Accent)
-                .el()],
-        ));
+    let bind_row = panes([
+        strip_nowrap(t, [caption(t, &m.name, Tone::Ink)])
+            .align(Align::Center)
+            .pad((t.space.s, 0.0))
+            .h(t.size.control)
+            .flex(1.0)
+            .min_w(0),
+        tgt_r.el.flex(1.0).min_w(0),
+        min_el,
+        max_el,
+        bind_el,
+    ]);
+    // The table already shows a single binding.
+    if m.bindings.len() < 2 {
+        return bind_row;
     }
-
-    let bindings_body = if binding_rows.is_empty() {
-        well(
+    let bound = m.bindings.iter().map(|b| {
+        table_row(
             t,
-            [label(
-                t,
-                "No parameter bindings yet — select a target and click + Bind Target.",
-            )
-            .ty(Type::Caption)
-            .tone(Tone::Dim)
-            .el()],
+            [
+                row![],
+                row![],
+                caption(t, display_macro_target(&b.target_id), Tone::Ink),
+                row![],
+                number(b.min, Tone::Dim),
+                number(b.max, Tone::Dim),
+                row![],
+                row![],
+                row![],
+            ],
         )
-    } else {
-        well(t, binding_rows)
-    };
-
-    well(
-        t,
-        [
-            bar(
-                t,
-                [label(t, format!("Bind Target · {}", m.name))
-                    .ty(Type::Caption)
-                    .face(Face::Mono)
-                    .tone(Tone::Accent)
-                    .el()],
-                [bind_el],
-            ),
-            strip(t, [field_row(t, "Target", tgt_r.el), min_el, max_el]),
-            bindings_body,
-        ],
-    )
+    });
+    stacked(t, [bind_row, flush_well(t, bound)])
 }
 
 fn engine_parameters_table(
@@ -871,66 +645,7 @@ fn engine_parameters_table(
     part: usize,
     out: &mut Vec<Action>,
 ) -> El {
-    let col_w_sm = t.size.control * 2.4;
-    let col_w_md = t.size.control * 3.4;
-
-    let header = strip_nowrap(
-        t,
-        [
-            label(t, "NAME")
-                .ty(Type::Caption)
-                .face(Face::Mono)
-                .tone(Tone::Dim)
-                .el()
-                .grow(1.0)
-                .min_w(0.0),
-            label(t, "MAP")
-                .ty(Type::Caption)
-                .face(Face::Mono)
-                .tone(Tone::Dim)
-                .el()
-                .w(col_w_sm)
-                .shrink(0),
-            label(t, "MIN")
-                .ty(Type::Caption)
-                .face(Face::Mono)
-                .tone(Tone::Dim)
-                .el()
-                .w(col_w_sm)
-                .shrink(0),
-            label(t, "MAX")
-                .ty(Type::Caption)
-                .face(Face::Mono)
-                .tone(Tone::Dim)
-                .el()
-                .w(col_w_sm)
-                .shrink(0),
-            label(t, "DEFAULT")
-                .ty(Type::Caption)
-                .face(Face::Mono)
-                .tone(Tone::Dim)
-                .el()
-                .w(col_w_sm)
-                .shrink(0),
-            label(t, "CURRENT")
-                .ty(Type::Caption)
-                .face(Face::Mono)
-                .tone(Tone::Dim)
-                .el()
-                .w(col_w_md)
-                .shrink(0),
-            label(t, "ROUTING")
-                .ty(Type::Caption)
-                .face(Face::Mono)
-                .tone(Tone::Dim)
-                .el()
-                .w(col_w_md)
-                .shrink(0),
-        ],
-    )
-    .pad((t.space.xs, t.space.m));
-
-    let mut rows: Vec<El> = vec![header];
+    let mut rows: Vec<El> = Vec::with_capacity(ENGINE_PARAMS.len());
     for (idx, ep) in ENGINE_PARAMS.iter().enumerate() {
         let matched_route = snap
             .mod_routes
@@ -946,24 +661,16 @@ fn engine_parameters_table(
         };
 
         let route_el = if let Some(r) = matched_route {
-            strip_nowrap(
-                t,
-                [
-                    dot(t, Tone::Accent),
-                    label(t, r.target.as_str())
-                        .ty(Type::Caption)
-                        .face(Face::Mono)
-                        .tone(Tone::Accent)
-                        .el()
-                        .lines(1),
-                ],
-            )
+            caption(t, r.target.as_str(), Tone::Ink)
         } else {
-            let btn = kit_button(ui, t, format!("ed-{part}-eng-route-{idx}"), "+ Route")
-                .label("+ Route")
-                .variant(Variant::Ghost)
-                .tone(Tone::Ink);
-            if btn.clicked() {
+            let (route_btn, route_hit) = link(
+                ui,
+                t,
+                format!("ed-{part}-eng-route-{idx}"),
+                format!("Route {}", ep.name),
+                "+ Route",
+            );
+            if route_hit {
                 emit_edit(
                     out,
                     part,
@@ -976,93 +683,27 @@ fn engine_parameters_table(
                     },
                 );
             }
-            btn.el()
+            row![route_btn]
         };
 
-        let line = strip_nowrap(
+        rows.push(table_row(
             t,
             [
-                label(t, ep.name)
-                    .ty(Type::Caption)
-                    .tone(Tone::Ink)
-                    .el()
-                    .grow(1.0)
-                    .min_w(0.0),
-                label(t, ep.map_label)
-                    .ty(Type::Caption)
-                    .face(Face::Mono)
-                    .tone(Tone::Ink)
-                    .el()
-                    .w(col_w_sm)
-                    .shrink(0),
-                label(t, format!("{:.2}", ep.min))
-                    .ty(Type::Caption)
-                    .face(Face::Mono)
-                    .tone(Tone::Dim)
-                    .el()
-                    .w(col_w_sm)
-                    .shrink(0),
-                label(t, format!("{:.2}", ep.max))
-                    .ty(Type::Caption)
-                    .face(Face::Mono)
-                    .tone(Tone::Dim)
-                    .el()
-                    .w(col_w_sm)
-                    .shrink(0),
-                label(t, format!("{:.2}", ep.default_val))
-                    .ty(Type::Caption)
-                    .face(Face::Mono)
-                    .tone(Tone::Dim)
-                    .el()
-                    .w(col_w_sm)
-                    .shrink(0),
-                Skin::new(Role::Inset)
-                    .apply(
-                        t,
-                        row![
-                            label(t, live_text)
-                                .ty(Type::Caption)
-                                .face(Face::Mono)
-                                .tone(if matched_route.is_some() {
-                                    Tone::Accent
-                                } else {
-                                    Tone::Ink
-                                })
-                                .el()
-                        ]
-                        .pad((t.space.xs, t.space.s)),
-                    )
-                    .w(col_w_md)
-                    .shrink(0),
-                route_el.w(col_w_md).shrink(0),
+                caption(t, ep.name, Tone::Ink),
+                mono(t, ep.map_label, Tone::Dim),
+                route_el,
+                row![],
+                number(ep.min, Tone::Dim),
+                number(ep.max, Tone::Dim),
+                number(ep.default_val, Tone::Dim),
+                tally(live_text, "-00.00", Tone::Ink),
+                row![],
             ],
-        )
-        .pad((t.space.xs, t.space.m));
-
-        rows.push(Skin::new(Role::Group).apply(t, line));
+        ));
     }
 
-    section(
-        t,
-        "Engine Parameters",
-        [card(
-            t,
-            [
-                bar(
-                    t,
-                    [label(t, "MIDI & MPE Controllers")
-                        .ty(Type::Label)
-                        .tone(Tone::Ink)
-                        .el()],
-                    [label(t, "Live CC mappings & mod routes")
-                        .ty(Type::Caption)
-                        .tone(Tone::Dim)
-                        .el()],
-                ),
-                well(t, rows),
-            ],
-        )],
-    )
+    let header = table_header(t, "Engine parameters", ["Map", "Route", ""]);
+    stacked(t, [header, flush_well(t, rows)])
 }
 
 #[cfg(test)]

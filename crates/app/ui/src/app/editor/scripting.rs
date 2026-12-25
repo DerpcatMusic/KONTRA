@@ -1,29 +1,24 @@
-//! HISE × Falcon 3-Pane Scripting IDE with Explicit `Compile & Apply` Draft Buffer.
+//! Script editor: callbacks and API | numbered code | console and watch, as three flush panes.
 //!
-//! - **Left Pane (`Callbacks & API`):** Script slot selector (`Slot 1..5` + `+ New Script`),
-//!   clickable callback templates (`on_init`, `on_note`, `on_release`, `on_controller`,
-//!   `on_ui_control`), and dialect-aware Luau / KSP quick-insert API helpers.
-//! - **Center Pane (`Code Editor`):** Multi-line-safe editor with dialect badge
-//!   (`Luau Open-Source` / `KSP`), line count, live `Compile & Apply` (`SetScriptSource` +
-//!   `RecompileScript`), bypass toggle (`SetScriptBypass`), syntax-tinted numbered lines,
-//!   and compilation status bar.
-//! - **Right Pane (`Console & Watch`):** Live script status, compilation feedback,
-//!   clickable diagnostic line-jumps, and active persistent variables / macros readout.
+//! Edits go to a draft per slot. `Compile` sends it (`SetScriptSource` + `RecompileScript`);
+//! `Revert` drops it.
 
+use kontra_design::{seam, tally};
 use kontra_protocol::edit::{EditOp, EditScope, EditorSelection, EditorSnapshot};
 use morf::prelude::*;
-use morf_kit::container::{bar, card, group, section, strip, strip_nowrap, well};
-use morf_kit::{Face, Role, Skin, Tokens, Tone, Type, activated, dot, label};
-use morf_kit_controls::{ToggleStyle, Variant, button as kit_button, segmented};
+use morf_kit::container::strip_nowrap;
+use morf_kit::{Face, Role, Skin, Tokens, Tone, Type, activated, label};
+use morf_kit_controls::{ToggleStyle, segmented};
 use morf_kit_entry::{EntryOpts, entry};
 
 use super::super::Action;
+use super::mapping_wave::{caption, flush_well, head, mono, panes, stacked, stage_height};
 use super::widgets::{
     WorkbenchUiState, emit_edit, kit_btn_danger, kit_btn_ghost, kit_btn_primary, kit_btn_soft,
-    kit_toggle, status_dot,
+    kit_toggle,
 };
 
-const SLOT_LABELS: [&str; 5] = ["Slot 1", "Slot 2", "Slot 3", "Slot 4", "Slot 5"];
+const SLOT_LABELS: [&str; 5] = ["1", "2", "3", "4", "5"];
 #[cfg(feature = "compat")]
 const SCRIPT_LANGUAGES: [&str; 2] = ["KSP", "Luau"];
 
@@ -110,14 +105,6 @@ fn is_luau(language: &str) -> bool {
     language.eq_ignore_ascii_case("Luau") || language.eq_ignore_ascii_case("Lua")
 }
 
-fn dialect_badge_text(language: &str) -> &'static str {
-    if is_luau(language) {
-        "Luau Open-Source"
-    } else {
-        "KSP"
-    }
-}
-
 fn line_tone(line: &str, is_luau_lang: bool) -> Tone {
     let trimmed = line.trim();
     if trimmed.is_empty() {
@@ -191,7 +178,6 @@ pub(super) fn view(
         &mut slot_idx,
         &SLOT_LABELS,
     )
-    .tabs()
     .neutral();
     if slot_seg.changed() {
         selection.script_slot = u8::try_from(slot_idx).unwrap_or(0);
@@ -201,8 +187,7 @@ pub(super) fn view(
         };
     }
 
-    let (new_scr_el, new_scr_hit) =
-        kit_btn_soft(ui, t, format!("ed-{part}-scr-new"), "+ New Script");
+    let (new_scr_el, new_scr_hit) = kit_btn_soft(ui, t, format!("ed-{part}-scr-new"), "+ New");
     if new_scr_hit {
         let target_slot = (0u8..5)
             .find(|&s| {
@@ -243,9 +228,9 @@ pub(super) fn view(
         }
     });
     let luau_mode = is_luau(language);
-    let script_name = active_script.map_or("Empty Slot", |s| {
+    let script_name = active_script.map_or("Empty", |s| {
         if s.name.is_empty() {
-            "Untitled Script"
+            "Untitled"
         } else {
             s.name.as_str()
         }
@@ -268,7 +253,7 @@ pub(super) fn view(
         ui,
         t,
         format!("ed-{part}-scr-{slot_u8}-byp"),
-        if is_bypassed { "Bypassed" } else { "Active" },
+        "On",
         !is_bypassed,
         ToggleStyle::latch(Tone::Accent),
     );
@@ -292,16 +277,10 @@ pub(super) fn view(
         state.script_synced_rev.insert(slot_u8, snap.revision);
     }
 
-    let (compile_el, compile_hit) = kit_btn_primary(
-        ui,
-        t,
-        format!("ed-{part}-scr-{slot_u8}-compile"),
-        if dirty {
-            "Compile & Apply *"
-        } else {
-            "Compile & Apply"
-        },
-    );
+    // Lit only while the draft has something to send.
+    let compile_btn = if dirty { kit_btn_primary } else { kit_btn_soft };
+    let (compile_el, compile_hit) =
+        compile_btn(ui, t, format!("ed-{part}-scr-{slot_u8}-compile"), "Compile");
     if compile_hit {
         emit_edit(
             out,
@@ -316,7 +295,6 @@ pub(super) fn view(
         state.script_dirty.insert(slot_u8, false);
     }
 
-    // Language selector (`KSP` / `Luau` when `compat` is enabled; `Luau Open-Source` badge otherwise)
     #[cfg(feature = "compat")]
     let lang_el = {
         let mut lang_idx = usize::from(luau_mode);
@@ -343,17 +321,7 @@ pub(super) fn view(
         lang_seg.el()
     };
     #[cfg(not(feature = "compat"))]
-    let lang_el = Skin::new(Role::Inset).apply(
-        t,
-        row![
-            label(t, "Luau Open-Source")
-                .ty(Type::Caption)
-                .face(Face::Mono)
-                .tone(Tone::Accent)
-                .el()
-        ]
-        .pad((t.space.xs, t.space.m)),
-    );
+    let lang_el = caption(t, "Luau", Tone::Dim);
 
     // Multi-line-safe line-list editor: single-line `morf_kit_entry::entry` edits ONLY
     // the currently selected line so newlines in `draft` are NEVER dropped or flattened!
@@ -369,19 +337,15 @@ pub(super) fn view(
     let mut active_line = *active_line_entry;
     let mut draft_mutated = false;
 
-    // --- LEFT PANE: Callbacks & Quick-Insert API Helpers ---
     let mut cb_buttons: Vec<El> = Vec::with_capacity(CALLBACK_TEMPLATES.len());
     for cb in &CALLBACK_TEMPLATES {
-        let btn = kit_button(
+        let (row_el, hit) = insert_row(
             ui,
             t,
             format!("ed-{part}-scr-{slot_u8}-cb-{}", cb.name),
             cb.name,
-        )
-        .label(cb.name)
-        .variant(Variant::Soft)
-        .tone(Tone::Ink);
-        if btn.clicked() {
+        );
+        if hit {
             let snippet = if luau_mode { cb.luau } else { cb.ksp };
             if lines.len() == 1 && lines.first().is_some_and(|l| l.trim().is_empty()) {
                 lines.clear();
@@ -393,60 +357,40 @@ pub(super) fn view(
             active_line = start_idx;
             draft_mutated = true;
         }
-        cb_buttons.push(btn.el().w(Len::Pct(100.0)));
+        cb_buttons.push(row_el);
     }
 
     let mut api_buttons: Vec<El> = Vec::with_capacity(API_SNIPPETS.len());
     for api in &API_SNIPPETS {
-        let btn = kit_button(
+        let (row_el, hit) = insert_row(
             ui,
             t,
             format!("ed-{part}-scr-{slot_u8}-api-{}", api.label),
             api.label,
-        )
-        .label(api.label)
-        .variant(Variant::Ghost)
-        .tone(Tone::Ink);
-        if btn.clicked() {
+        );
+        if hit {
             let snippet = if luau_mode { api.luau } else { api.ksp };
             let insert_at = (active_line + 1).min(lines.len());
             lines.insert(insert_at, snippet.to_owned());
             active_line = insert_at;
             draft_mutated = true;
         }
-        api_buttons.push(btn.el().w(Len::Pct(100.0)));
+        api_buttons.push(row_el);
     }
 
-    let left_pane = card(
+    let left_pane = stacked(
         t,
         [
-            bar(
-                t,
-                [label(t, "Callbacks & API")
-                    .ty(Type::Label)
-                    .tone(Tone::Ink)
-                    .el()],
-                [new_scr_el],
-            ),
-            section(t, "Callbacks", [well(t, cb_buttons)]),
-            section(
-                t,
-                if luau_mode { "Luau API" } else { "KSP API" },
-                [well(t, api_buttons)],
-            ),
+            head(t, [caption(t, "Callbacks", Tone::Dim)], []),
+            col(cb_buttons).align(Align::Stretch),
+            head(t, [caption(t, "API", Tone::Dim)], []),
+            col(api_buttons).align(Align::Stretch),
         ],
     )
-    .w(t.size.control * 7.2)
+    .w(t.size.control * 6.0)
     .shrink(0);
 
-    // --- CENTER PANE: Code Editor ---
-    let line_placeholder = if luau_mode {
-        "Edit selected line (Enter inserts new line) — e.g. function on_note(e)"
-    } else {
-        "Edit selected line (Enter inserts new line) — e.g. on init"
-    };
     let edit_opts = EntryOpts {
-        placeholder: line_placeholder.to_owned(),
         face: Face::Mono,
         ..EntryOpts::default()
     };
@@ -467,12 +411,8 @@ pub(super) fn view(
 
     let (add_line_el, add_line_hit) =
         kit_btn_soft(ui, t, format!("ed-{part}-scr-{slot_u8}-line-add"), "+ Line");
-    let (del_line_el, del_line_hit) = kit_btn_danger(
-        ui,
-        t,
-        format!("ed-{part}-scr-{slot_u8}-line-del"),
-        "Del Line",
-    );
+    let (del_line_el, del_line_hit) =
+        kit_btn_danger(ui, t, format!("ed-{part}-scr-{slot_u8}-line-del"), "Del");
     if add_line_hit || src_r.submitted {
         let insert_at = (active_line + 1).min(lines.len());
         lines.insert(insert_at, String::new());
@@ -501,25 +441,25 @@ pub(super) fn view(
         let row = strip_nowrap(
             t,
             [
-                label(t, format!("{:>4}", idx + 1))
-                    .ty(Type::Caption)
-                    .face(Face::Mono)
-                    .tone(if has_diag {
-                        Tone::Warning
+                tally(
+                    (idx + 1).to_string(),
+                    "0000",
+                    if has_diag {
+                        Tone::Danger
                     } else if is_cur {
-                        Tone::Accent
+                        Tone::Ink
                     } else {
                         Tone::Dim
-                    })
-                    .el()
-                    .shrink(0),
+                    },
+                ),
                 label(t, if line.is_empty() { " " } else { line.as_str() })
                     .ty(Type::Caption)
                     .face(Face::Mono)
                     .tone(line_tone(line, luau_mode))
                     .el(),
             ],
-        );
+        )
+        .pad((t.space.s, 0.0));
         let styled_row = if is_cur {
             Skin::new(Role::Control).apply(t, row)
         } else {
@@ -533,18 +473,10 @@ pub(super) fn view(
         code_lines.push(styled_row);
     }
 
-    // --- RIGHT PANE: Console & Watch (clickable diagnostics can jump active_line!) ---
     let mut diag_rows: Vec<El> = Vec::new();
-    let diag_count = active_script.map_or(0, |s| s.diagnostics.len());
     if let Some(s) = active_script {
         if !s.last_message.is_empty() {
-            diag_rows.push(
-                label(t, format!("> {}", s.last_message))
-                    .ty(Type::Caption)
-                    .face(Face::Mono)
-                    .tone(Tone::Ink)
-                    .el(),
-            );
+            diag_rows.push(console_line(t, &s.last_message, Tone::Ink));
         }
         for (di, (line_no, msg)) in s.diagnostics.iter().enumerate() {
             let jump_id = format!("ed-{part}-scr-{slot_u8}-diag-{di}");
@@ -554,11 +486,7 @@ pub(super) fn view(
                     .min(lines.len().saturating_sub(1));
             }
             diag_rows.push(
-                label(t, format!("L{line_no}: {msg}"))
-                    .ty(Type::Caption)
-                    .face(Face::Mono)
-                    .tone(Tone::Warning)
-                    .el()
+                console_line(t, &format!("L{line_no}: {msg}"), Tone::Danger)
                     .id(&jump_id)
                     .control(A11y::new(
                         format!("Jump to diagnostic line {line_no}"),
@@ -567,16 +495,6 @@ pub(super) fn view(
             );
         }
     }
-    if diag_rows.is_empty() {
-        diag_rows.push(
-            label(t, "Compiled clean — zero diagnostics.")
-                .ty(Type::Caption)
-                .tone(Tone::Dim)
-                .el(),
-        );
-    }
-
-    let line_count = lines.len();
     state.script_active_line.insert(slot_u8, active_line);
     if draft_mutated {
         *draft = lines.join("\n");
@@ -586,218 +504,132 @@ pub(super) fn view(
     let watch_vars = extract_watch_vars(draft);
     let mut watch_rows: Vec<El> = Vec::new();
     for (v_name, v_val) in &watch_vars {
-        watch_rows.push(bar(
-            t,
-            [label(t, v_name.as_str())
-                .ty(Type::Caption)
-                .face(Face::Mono)
-                .tone(Tone::Accent)
-                .el()],
-            [label(t, v_val.as_str())
-                .ty(Type::Caption)
-                .face(Face::Mono)
-                .tone(Tone::Ink)
-                .el()],
-        ));
+        watch_rows.push(watch_row(t, v_name, v_val));
     }
-    for m in snap.macros.iter().take(6) {
-        watch_rows.push(bar(
-            t,
-            [label(t, format!("macro.{}", m.name))
-                .ty(Type::Caption)
-                .face(Face::Mono)
-                .tone(Tone::Dim)
-                .el()],
-            [label(t, format!("{:.0}%", m.value * 100.0))
-                .ty(Type::Caption)
-                .face(Face::Mono)
-                .tone(Tone::Ink)
-                .el()],
-        ));
-    }
-    if watch_rows.is_empty() {
-        watch_rows.push(
-            label(t, "No persistent variables or macros active.")
-                .ty(Type::Caption)
-                .tone(Tone::Dim)
-                .el(),
-        );
+    for m in &snap.macros {
+        let value = format!("{:.0}%", m.value * 100.0);
+        watch_rows.push(watch_row(t, &m.name, &value));
     }
 
-    let line_bar = bar(
-        t,
-        [strip_nowrap(
-            t,
-            [
-                label(t, format!("L{}", active_line + 1))
-                    .ty(Type::Caption)
-                    .face(Face::Mono)
-                    .tone(Tone::Accent)
-                    .el()
-                    .shrink(0),
-                src_r.el.grow(1.0),
-            ],
-        )
-        .grow(1.0)],
-        [add_line_el, del_line_el],
-    );
-
-    let code_preview = well(t, code_lines)
-        .max_h(t.size.control * 14.0)
-        .scroll_y()
-        .id(format!("ed-{part}-scr-{slot_u8}-preview"));
-
-    let diag_status = if faults > 0 || diag_count > 0 {
-        strip_nowrap(
-            t,
-            [
-                dot(t, Tone::Warning),
-                label(
-                    t,
-                    format!("{diag_count} diagnostics · {faults} runtime faults"),
-                )
-                .ty(Type::Caption)
-                .face(Face::Mono)
-                .tone(Tone::Warning)
-                .el(),
-            ],
-        )
-    } else if dirty || draft_mutated {
-        strip_nowrap(
-            t,
-            [
-                dot(t, Tone::Accent),
-                label(t, "Draft modified — click Compile & Apply to update engine")
-                    .ty(Type::Caption)
-                    .tone(Tone::Accent)
-                    .el(),
-            ],
-        )
-    } else {
-        strip_nowrap(
-            t,
-            [
-                dot(t, Tone::Success),
-                label(t, "Ready · Engine synchronized")
-                    .ty(Type::Caption)
-                    .face(Face::Mono)
-                    .tone(Tone::Dim)
-                    .el(),
-            ],
-        )
-    };
-
-    let dialect_pill = Skin::new(Role::Inset).apply(
-        t,
-        row![
-            label(t, dialect_badge_text(language))
-                .ty(Type::Caption)
-                .face(Face::Mono)
-                .tone(Tone::Accent)
-                .el()
-        ]
-        .pad((t.space.xs, t.space.m)),
-    );
-
-    let center_pane = card(
+    let line_bar = row![
+        strip_nowrap(t, [tally((active_line + 1).to_string(), "0000", Tone::Ink)])
+            .align(Align::Center)
+            .pad((t.space.s, 0.0))
+            .shrink(0),
+        src_r.el.flex(1.0).min_w(0),
+        seam(),
+        add_line_el,
+        seam(),
+        del_line_el
+    ]
+    .align(Align::Stretch);
+    let body_h = stage_height(ui, t, part);
+    let code_h = (body_h - t.size.control - t.stroke.hairline).max(t.size.control * 6.0);
+    let center_pane = stacked(
         t,
         [
-            bar(
-                t,
-                [strip_nowrap(
-                    t,
-                    [
-                        label(t, format!("Slot {} · {script_name}", slot_u8 + 1))
-                            .ty(Type::Label)
-                            .tone(Tone::Ink)
-                            .el(),
-                        dialect_pill,
-                    ],
-                )],
-                [label(t, format!("{line_count} lines"))
-                    .ty(Type::Caption)
-                    .face(Face::Mono)
-                    .tone(Tone::Dim)
-                    .el()],
-            ),
             line_bar,
-            code_preview,
-            bar(t, [diag_status], []),
+            flush_well(t, code_lines)
+                .h(code_h)
+                .scroll_y()
+                .id(format!("ed-{part}-scr-{slot_u8}-preview")),
         ],
     )
     .grow(1.0)
-    .min_w(0.0);
+    .min_w(0);
 
-    let right_pane = card(
+    let fault_tone = if faults > 0 { Tone::Danger } else { Tone::Ink };
+    let mut right = vec![
+        panes([
+            stat(t, "Runs", runs.to_string(), Tone::Ink).flex(1.0),
+            stat(t, "Faults", faults.to_string(), fault_tone).flex(1.0),
+        ]),
+        stat(t, "CPU", format!("{cpu_us:.1} µs"), Tone::Ink),
+        head(t, [caption(t, "Console", Tone::Dim)], []),
+    ];
+    if !diag_rows.is_empty() {
+        right.push(flush_well(t, diag_rows));
+    }
+    right.push(head(t, [caption(t, "Watch", Tone::Dim)], []));
+    if !watch_rows.is_empty() {
+        right.push(flush_well(t, watch_rows));
+    }
+    let right_pane = stacked(t, right).w(t.size.control * 9.0).shrink(0);
+
+    stacked(
         t,
         [
-            label(t, "Console & Watch")
-                .ty(Type::Label)
-                .tone(Tone::Ink)
-                .el(),
-            strip(
+            head(
                 t,
                 [
-                    stat_pill(t, "Runs", &runs.to_string()),
-                    stat_pill(t, "Faults", &faults.to_string()),
-                    stat_pill(t, "CPU", &format!("{cpu_us:.1} µs")),
+                    slot_seg.el(),
+                    caption(t, script_name, Tone::Ink).tip(language.to_owned()),
+                    new_scr_el,
+                ],
+                [
+                    lang_el,
+                    byp_el.tip("Run this script"),
+                    revert_el,
+                    compile_el,
                 ],
             ),
-            section(t, "Console & Diagnostics", [well(t, diag_rows)]),
-            section(t, "Watch · Vars & Macros", [well(t, watch_rows)]),
-        ],
-    )
-    .w(t.size.control * 9.0)
-    .shrink(0);
-
-    let telemetry_text = if runs == 0 {
-        format!("{language} · {script_name} · idle")
-    } else {
-        format!("{language} · {script_name} · {runs} runs · {faults} faults · {cpu_us:.1} µs")
-    };
-
-    group(
-        t,
-        [
-            bar(
-                t,
-                [strip_nowrap(t, [slot_seg.el(), lang_el])],
-                [strip_nowrap(
-                    t,
-                    [
-                        status_dot(t, is_bypassed, faults),
-                        label(t, telemetry_text)
-                            .ty(Type::Caption)
-                            .face(Face::Mono)
-                            .tone(Tone::Dim)
-                            .el(),
-                        byp_el,
-                        revert_el,
-                        compile_el,
-                    ],
-                )],
-            ),
-            strip_nowrap(t, [left_pane, center_pane, right_pane]).align(Align::Stretch),
+            panes([left_pane, center_pane, right_pane]).min_h(body_h),
         ],
     )
 }
 
-fn stat_pill(t: &Tokens, caption: &str, value: &str) -> El {
-    Skin::new(Role::Inset).apply(
+/// A list line that inserts a snippet, lit under the pointer.
+fn insert_row(ui: &mut Ui, t: &Tokens, id: String, name: &str) -> (El, bool) {
+    let hit = activated(ui, &id);
+    let line = strip_nowrap(t, [mono(t, name, Tone::Ink)])
+        .align(Align::Center)
+        .pad((t.space.s, 0.0))
+        .h(t.size.control);
+    let line = if ui.hovered(&id) {
+        Skin::new(Role::Control).apply(t, line)
+    } else {
+        line
+    };
+    let line = line
+        .id(id)
+        .cursor(Cursor::Pointer)
+        .control(A11y::new(format!("Insert {name}"), "button"));
+    (line, hit)
+}
+
+fn console_line(t: &Tokens, text: &str, tone: Tone) -> El {
+    row![
+        label(t, text)
+            .ty(Type::Caption)
+            .face(Face::Mono)
+            .tone(tone)
+            .el()
+    ]
+    .pad((t.space.s, t.space.xxs))
+}
+
+fn watch_row(t: &Tokens, name: &str, value: &str) -> El {
+    strip_nowrap(
         t,
-        strip_nowrap(
-            t,
-            [
-                label(t, caption).ty(Type::Caption).tone(Tone::Dim).el(),
-                label(t, value)
-                    .ty(Type::Caption)
-                    .face(Face::Mono)
-                    .tone(Tone::Ink)
-                    .el(),
-            ],
-        )
-        .pad((t.space.xs, t.space.s)),
+        [
+            mono(t, name, Tone::Dim).min_w(0),
+            spacer(),
+            mono(t, value, Tone::Ink).min_w(0),
+        ],
     )
+    .align(Align::Center)
+    .pad((t.space.s, 0.0))
+    .h(t.size.control)
+}
+
+fn stat(t: &Tokens, name: &str, value: String, tone: Tone) -> El {
+    strip_nowrap(
+        t,
+        [caption(t, name, Tone::Dim), spacer(), mono(t, value, tone)],
+    )
+    .align(Align::Center)
+    .pad((t.space.s, 0.0))
+    .h(t.size.control)
 }
 
 #[cfg(test)]
