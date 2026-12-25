@@ -9,7 +9,7 @@ use morf::geometry::Point;
 use morf::prelude::*;
 use morf_kit::behavior::{Cx, Edit, Reorder, Target, edge_scroll, move_item, moved_index};
 
-use super::{Action, FACE_SCALES, Part, PartTab, View};
+use super::{Action, App, FACE_SCALES, Part, PartTab, View};
 use crate::keyboard::note_name;
 use crate::kit::{
     self, Icon, dim, dim_body, glyph, hstrip, htight, icon_button, ink_cap, latch, on_raised,
@@ -18,7 +18,111 @@ use crate::kit::{
 use crate::theme::{CONTROL, MARK, SMALL, SPACE, TEXT, TIGHT, part_color, secondary};
 use crate::{input, view};
 use morf_kit::plate;
-use morf_kit_overlay::{context_menu, item};
+use morf_kit_overlay::{MenuItem, context_menu, heading, item, separator};
+
+#[derive(Default)]
+struct PartHeaderMenuState {
+    open: bool,
+    part: usize,
+    pos: Point,
+}
+
+#[derive(Clone, Debug)]
+enum PartHeaderCtxAction {
+    Reveal(String),
+    Duplicate(usize),
+    Mute(usize, bool),
+    Solo(usize, bool),
+    Remove(usize),
+}
+
+/// Right-click context menu for loaded Part headers (`part-{n}-band` and its controls),
+/// offering `Open File Location` (when `part.file_path` is known) plus part actions.
+pub(super) fn header_context_menu(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> Option<El> {
+    for n in 0..app.parts.len() {
+        let hit = [
+            format!("part-{n}-band"),
+            format!("part-{n}-fold"),
+            format!("part-{n}-preset"),
+            format!("part-{n}-more"),
+        ]
+        .iter()
+        .any(|id| ui.clicked_with(id.as_str(), Button::Secondary));
+        if hit {
+            let pos = ui
+                .last_pointer()
+                .map_or(Point::new(0.0, 0.0), |p| Point::new(p.x, p.y));
+            let state = ui.local::<PartHeaderMenuState>("part-header-ctx-state");
+            state.open = true;
+            state.part = n;
+            state.pos = pos;
+        }
+    }
+    let (mut open, part_idx, pos) = {
+        let state = ui.local::<PartHeaderMenuState>("part-header-ctx-state");
+        if !state.open {
+            return None;
+        }
+        (state.open, state.part, state.pos)
+    };
+    let Some(p) = app.parts.get(part_idx) else {
+        ui.local::<PartHeaderMenuState>("part-header-ctx-state")
+            .open = false;
+        return None;
+    };
+    let mut rows: Vec<MenuItem<PartHeaderCtxAction>> = vec![heading(if p.name.is_empty() {
+        format!("Part {}", part_idx + 1)
+    } else {
+        p.name.clone()
+    })];
+    if let Some(path) = p.file_path.as_ref().filter(|s| !s.is_empty()) {
+        rows.push(item(
+            "Open File Location",
+            PartHeaderCtxAction::Reveal(path.clone()),
+        ));
+        rows.push(separator());
+    }
+    rows.push(item("Duplicate", PartHeaderCtxAction::Duplicate(part_idx)));
+    rows.push(item("Mute", PartHeaderCtxAction::Mute(part_idx, !p.mute)).toggle(p.mute));
+    rows.push(item("Solo", PartHeaderCtxAction::Solo(part_idx, !p.solo)).toggle(p.solo));
+    if !app.single {
+        rows.push(separator());
+        rows.push(item("Remove", PartHeaderCtxAction::Remove(part_idx)));
+    }
+    let (el, picked) = context_menu(
+        ui,
+        &kontra_design::kit(),
+        "part-header-ctx-menu",
+        pos,
+        &mut open,
+        rows,
+    );
+    if let Some(action) = picked {
+        match action {
+            PartHeaderCtxAction::Reveal(path) => out.push(Action::RevealPath(path)),
+            PartHeaderCtxAction::Duplicate(n) => out.push(Action::Duplicate(n)),
+            PartHeaderCtxAction::Mute(n, on) => {
+                if let Some(part) = app.parts.get_mut(n) {
+                    part.mute = on;
+                }
+                out.push(Action::Mute(n, on));
+            }
+            PartHeaderCtxAction::Solo(n, on) => {
+                if let Some(part) = app.parts.get_mut(n) {
+                    part.solo = on;
+                }
+                out.push(Action::Solo(n, on));
+            }
+            PartHeaderCtxAction::Remove(n) => out.push(Action::Remove(n)),
+        }
+    }
+    let state = ui.local::<PartHeaderMenuState>("part-header-ctx-state");
+    state.open = open;
+    if !open {
+        return None;
+    }
+    Some(el)
+}
 
 fn build_cc_learn_menu(
     ui: &mut Ui,

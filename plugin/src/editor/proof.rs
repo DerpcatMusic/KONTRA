@@ -108,6 +108,18 @@ const DEPARTURES: &[(&str, &[&str], &str)] = &[
     (
         "*",
         &[
+            "format-All",
+            "format-Kontakt",
+            "format-Toontrack",
+            "empty-scan-machine",
+            "empty-add-folder",
+            "browser-split",
+        ],
+        "dynamic format filter chips hide when 0–1 formats are present, tightening empty-browser header height by 44pt",
+    ),
+    (
+        "*",
+        &[
             "part-0-tab-Mapping",
             "part-0-tab-Info",
             "part-0-tab-Scripts",

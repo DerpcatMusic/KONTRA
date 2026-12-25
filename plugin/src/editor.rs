@@ -482,6 +482,8 @@ pub struct Snapshot {
     folders: Vec<app::LibraryFolder>,
     /// A running library scan, read every tick.
     scan: Option<app::ScanProgress>,
+    /// Most recent completed folder scan summary for the browser banner.
+    scan_summary: Option<app::ScanSummary>,
     /// What the last scan could not read, for the report.
     scan_issues: Vec<String>,
     snapshot_folder: (String, Option<bool>),
@@ -528,6 +530,7 @@ pub(crate) struct BrowserExtract {
     libraries: Option<Arc<Vec<app::Library>>>,
     recent: Vec<(usize, usize)>,
     folders: Vec<app::LibraryFolder>,
+    scan_summary: Option<app::ScanSummary>,
     scan_issues: Vec<String>,
     new_parts: (bool, bool),
     snapshot_folder: (String, Option<bool>),
@@ -537,44 +540,57 @@ pub(crate) struct BrowserExtract {
 impl BrowserExtract {
     pub(crate) fn from_browser(prev: &Snapshot, browser: &Browser) -> Self {
         let rescanned = prev.libraries.0 != browser.generation;
-        let (libraries, recent, folders, scan_issues, new_parts, snapshot_folder) = if rescanned {
-            (
-                Some(Arc::new(libraries(browser))),
-                browser.recent(),
-                browser
-                    .folders()
-                    .into_iter()
-                    .map(|f| app::LibraryFolder {
-                        path: f.path.display().to_string(),
-                        auto: f.auto,
-                        status: f.summary,
-                        hint: f.hint,
-                        problem: f.problem,
-                    })
-                    .collect(),
-                browser
-                    .catalog
-                    .issues
-                    .iter()
-                    .take(SCAN_ISSUES)
-                    .map(|i| format!("{}: {}", i.path.display(), i.reason))
-                    .collect(),
-                (browser.prefs.next_channel, browser.prefs.own_output),
-                match browser.kontakt() {
-                    Some(f) => (f.display().to_string(), Some(f.is_dir())),
-                    None => (String::new(), None),
-                },
-            )
-        } else {
-            (
-                None,
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                (false, false),
-                (String::new(), None),
-            )
-        };
+        let (libraries, recent, folders, scan_summary, scan_issues, new_parts, snapshot_folder) =
+            if rescanned {
+                (
+                    Some(Arc::new(libraries(browser))),
+                    browser.recent(),
+                    browser
+                        .folders()
+                        .into_iter()
+                        .map(|f| app::LibraryFolder {
+                            path: f.path.display().to_string(),
+                            auto: f.auto,
+                            status: f.summary,
+                            hint: f.hint,
+                            problem: f.problem,
+                        })
+                        .collect(),
+                    browser.scan_summary().map(|s| app::ScanSummary {
+                        id: s.id,
+                        root_name: s.root_name.clone(),
+                        total_libraries: s.total_libraries,
+                        total_patches: s.total_patches,
+                        by_format: s
+                            .by_format
+                            .iter()
+                            .map(|&(fmt, libs, patches)| (ui_format(fmt), libs, patches))
+                            .collect(),
+                    }),
+                    browser
+                        .catalog
+                        .issues
+                        .iter()
+                        .take(SCAN_ISSUES)
+                        .map(|i| format!("{}: {}", i.path.display(), i.reason))
+                        .collect(),
+                    (browser.prefs.next_channel, browser.prefs.own_output),
+                    match browser.kontakt() {
+                        Some(f) => (f.display().to_string(), Some(f.is_dir())),
+                        None => (String::new(), None),
+                    },
+                )
+            } else {
+                (
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                    Vec::new(),
+                    (false, false),
+                    (String::new(), None),
+                )
+            };
         let scan = browser
             .progress()
             .map(|(folder, files, found, machine)| app::ScanProgress {
@@ -588,6 +604,7 @@ impl BrowserExtract {
             libraries,
             recent,
             folders,
+            scan_summary,
             scan_issues,
             new_parts,
             snapshot_folder,
@@ -813,6 +830,7 @@ impl Snapshot {
             self.libraries = (browser.generation, libraries);
             self.recent = browser.recent;
             self.folders = browser.folders;
+            self.scan_summary = browser.scan_summary;
             self.scan_issues = browser.scan_issues;
             self.new_parts = browser.new_parts;
             self.snapshot_folder = browser.snapshot_folder;
@@ -950,6 +968,7 @@ impl Snapshot {
             .as_ref()
             .map(|s| (&s.folder, s.files, s.found, s.machine))
             .hash(&mut h);
+        self.scan_summary.as_ref().map(|s| s.id).hash(&mut h);
         h.finish()
     }
 
@@ -1028,6 +1047,7 @@ impl Snapshot {
             app.libraries = fresh.clone();
             app.recent.clone_from(&self.recent);
             app.folders.clone_from(&self.folders);
+            app.scan_summary.clone_from(&self.scan_summary);
             app.scan_issues.clone_from(&self.scan_issues);
             app.snapshot_folder.clone_from(&self.snapshot_folder);
             (app.next_channel, app.own_output) = self.new_parts;
@@ -1188,6 +1208,11 @@ impl Snapshot {
                 face,
                 name: p.name.clone(),
                 library: p.library.clone(),
+                file_path: p
+                    .path
+                    .as_ref()
+                    .or(p.source.as_ref())
+                    .map(|path| path.display().to_string()),
                 preset: p.preset,
                 modified: p.modified,
                 channel,
@@ -1385,6 +1410,43 @@ fn edit_preset(
     Ok(())
 }
 
+pub(crate) fn ui_format(format: kontra_library::Format) -> app::Format {
+    match format {
+        kontra_library::Format::Kontra => app::Format::Kontra,
+        kontra_library::Format::Sfz => app::Format::Sfz,
+        kontra_library::Format::Sf2 => app::Format::Sf2,
+        kontra_library::Format::DecentSampler => app::Format::DecentSampler,
+        kontra_library::Format::Hydrogen => app::Format::Hydrogen,
+        kontra_library::Format::Samples => app::Format::Samples,
+        kontra_library::Format::Kontakt => app::Format::Kontakt,
+        kontra_library::Format::Uvi => app::Format::Uvi,
+        kontra_library::Format::Toontrack => app::Format::Toontrack,
+        kontra_library::Format::Ample => app::Format::Ample,
+        _ => app::Format::Kontakt,
+    }
+}
+
+/// Resolves a real or virtual archive/container path (such as
+/// `.../Bank.ufs/Presets/Patch.uvip`, `.../Lib.nkx::sample.ncw`, or
+/// `.../SL-Avatar/Configs/Kit`) to the closest existing real file or directory
+/// on disk so the OS file manager can reveal it.
+pub(crate) fn resolve_reveal_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    let base = trimmed
+        .split_once("::")
+        .map_or(trimmed, |(container, _)| container);
+    let candidate = Path::new(base);
+    if candidate.exists() {
+        return candidate.to_path_buf();
+    }
+    for ancestor in candidate.ancestors().skip(1) {
+        if !ancestor.as_os_str().is_empty() && ancestor.exists() {
+            return ancestor.to_path_buf();
+        }
+    }
+    candidate.to_path_buf()
+}
+
 /// The catalog as the browser lists it: presets by path inside their
 /// library, without the extension.
 pub(crate) fn libraries(browser: &Browser) -> Vec<app::Library> {
@@ -1394,11 +1456,8 @@ pub(crate) fn libraries(browser: &Browser) -> Vec<app::Library> {
     (browser.catalog.libraries.iter())
         .map(|l| app::Library {
             name: l.name.clone(),
-            format: match l.format {
-                kontra_library::Format::Uvi => app::Format::Uvi,
-                kontra_library::Format::Toontrack => app::Format::Toontrack,
-                _ => app::Format::Kontakt,
-            },
+            dir: l.dir.display().to_string(),
+            format: ui_format(l.format),
             protection: match &l.protection {
                 kontra_library::ProtectionStatus::Open => app::Protection::Open,
                 kontra_library::ProtectionStatus::Protected { system, detail } => {
@@ -1429,6 +1488,7 @@ pub(crate) fn libraries(browser: &Browser) -> Vec<app::Library> {
                     },
                 )
                 .collect(),
+            preset_paths: l.presets.iter().map(|p| p.display().to_string()).collect(),
             starred: browser.prefs.starred(&l.dir),
             favorites: (l.presets.iter().enumerate())
                 .filter_map(|(n, p)| browser.prefs.starred(p).then_some(n))
@@ -2818,7 +2878,8 @@ impl morf::host::View for KontraView {
                 }
                 Action::LogFolder => open_log_folder(&p),
                 Action::RevealPath(path) => {
-                    if !moose_morf::kit::reveal_in_file_manager(path.as_ref()) {
+                    let resolved = resolve_reveal_path(&path);
+                    if !moose_morf::kit::reveal_in_file_manager(&resolved) {
                         p.shared
                             .request(Request::Notice(format!("Could not reveal folder {path}.")));
                     }

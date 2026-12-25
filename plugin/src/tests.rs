@@ -4974,3 +4974,95 @@ fn overlay_preserves_edit_undo_redo_and_toggle_ab_while_rack_locked() {
     drop(held);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn resolve_reveal_path_resolves_virtual_containers_and_libraries_preserve_all_formats() {
+    let dir = std::env::temp_dir().join(format!(
+        "kontra-plugin-reveal-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let sdx_dir = dir.join("SL-Avatar");
+    std::fs::create_dir_all(&sdx_dir).unwrap();
+    let ufs_file = dir.join("Bank.ufs");
+    let nkx_file = dir.join("Lib.nkx");
+    let real_nki = dir.join("Strings.nki");
+    std::fs::write(&ufs_file, b"ufs").unwrap();
+    std::fs::write(&nkx_file, b"nkx").unwrap();
+    std::fs::write(&real_nki, b"nki").unwrap();
+
+    // Real file resolves to itself.
+    assert_eq!(
+        crate::editor::resolve_reveal_path(&real_nki.display().to_string()),
+        real_nki
+    );
+    // Virtual UFS slash path resolves to Bank.ufs on disk.
+    let virtual_ufs = format!("{}/Presets/Pads/Foo.uvip", ufs_file.display());
+    assert_eq!(crate::editor::resolve_reveal_path(&virtual_ufs), ufs_file);
+    // Virtual :: container paths resolve to container file on disk.
+    let virtual_ufs_colon = format!("{}::Presets/Foo.uvip", ufs_file.display());
+    assert_eq!(
+        crate::editor::resolve_reveal_path(&virtual_ufs_colon),
+        ufs_file
+    );
+    let virtual_nkx = format!("{}::Samples/kick.ncw", nkx_file.display());
+    assert_eq!(crate::editor::resolve_reveal_path(&virtual_nkx), nkx_file);
+    // Virtual Toontrack preset inside real directory resolves to SL-Avatar directory.
+    let virtual_sdx = format!("{}/virtual.s20", sdx_dir.display());
+    assert_eq!(crate::editor::resolve_reveal_path(&virtual_sdx), sdx_dir);
+
+    // Every kontra_library::Format maps faithfully into app::Format without squashing to Kontakt.
+    let all_pairs = [
+        (
+            kontra_library::Format::Kontra,
+            kontra_ui::app::Format::Kontra,
+        ),
+        (kontra_library::Format::Sfz, kontra_ui::app::Format::Sfz),
+        (kontra_library::Format::Sf2, kontra_ui::app::Format::Sf2),
+        (
+            kontra_library::Format::DecentSampler,
+            kontra_ui::app::Format::DecentSampler,
+        ),
+        (
+            kontra_library::Format::Hydrogen,
+            kontra_ui::app::Format::Hydrogen,
+        ),
+        (
+            kontra_library::Format::Samples,
+            kontra_ui::app::Format::Samples,
+        ),
+        (
+            kontra_library::Format::Kontakt,
+            kontra_ui::app::Format::Kontakt,
+        ),
+        (kontra_library::Format::Uvi, kontra_ui::app::Format::Uvi),
+        (
+            kontra_library::Format::Toontrack,
+            kontra_ui::app::Format::Toontrack,
+        ),
+        (kontra_library::Format::Ample, kontra_ui::app::Format::Ample),
+    ];
+    let mut browser = kontra_host::browser::Browser::open(None, None);
+    browser.catalog.libraries = all_pairs
+        .iter()
+        .enumerate()
+        .map(|(i, &(fmt, _))| kontra_library::Library {
+            id: format!("id-{i}"),
+            dir: dir.join(format!("Lib{i}")),
+            name: format!("Lib{i}"),
+            format: fmt,
+            presets: vec![dir.join(format!("Lib{i}/Patch{i}.sfz"))],
+            ..kontra_library::Library::default()
+        })
+        .collect();
+    let ui_libs = crate::editor::libraries(&browser);
+    assert_eq!(ui_libs.len(), all_pairs.len());
+    for (ui_lib, &(_, expected_fmt)) in ui_libs.iter().zip(&all_pairs) {
+        assert_eq!(ui_lib.format, expected_fmt);
+        assert!(!ui_lib.dir.is_empty());
+        assert_eq!(ui_lib.preset_paths.len(), 1);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

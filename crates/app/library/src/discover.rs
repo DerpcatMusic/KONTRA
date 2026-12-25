@@ -176,6 +176,8 @@ pub fn walk(starts: &[PathBuf], limits: Limits, progress: &Progress) -> Vec<Hit>
         };
         progress.folders.fetch_add(1, Ordering::Relaxed);
         let (mut nicnt, mut instruments, mut samples, mut monolith) = (false, false, false, false);
+        let (mut sdx_name, mut sdx_sounds, mut ample_dbconfig, mut ample_ascf) =
+            (false, false, false, false);
         let (mut presets, mut banks, mut audio) = (0usize, 0usize, 0usize);
         let mut folders = Vec::new();
         for entry in entries.flatten() {
@@ -190,6 +192,7 @@ pub fn walk(starts: &[PathBuf], limits: Limits, progress: &Progress) -> Vec<Hit>
                 match name.as_str() {
                     "instruments" | "multis" => instruments = true,
                     "samples" => samples = true,
+                    "sounds" => sdx_sounds = true,
                     _ => {}
                 }
                 let path = entry.path();
@@ -199,8 +202,21 @@ pub fn walk(starts: &[PathBuf], limits: Limits, progress: &Progress) -> Vec<Hit>
                 }
                 continue;
             }
+            if name == "name" {
+                sdx_name = true;
+            } else if name.starts_with("stackpack") {
+                sdx_sounds = true;
+            } else if name == "drumkit.xml" {
+                presets += 1;
+                continue;
+            } else if name.ends_with("_dbconfig.cf") {
+                ample_dbconfig = true;
+                presets += 1;
+                continue;
+            }
             match ext_of(&name).as_str() {
                 "nicnt" => nicnt = true,
+                "ascf" => ample_ascf = true,
                 e if MONOLITHS.contains(&e) => monolith = true,
                 e if BANKS.contains(&e) => banks += 1,
                 e if PRESETS.contains(&e) => presets += 1,
@@ -208,12 +224,14 @@ pub fn walk(starts: &[PathBuf], limits: Limits, progress: &Progress) -> Vec<Hit>
                 _ => {}
             }
         }
-        let strong = nicnt || instruments || (presets > 0 && (samples || monolith));
-        if strong || presets > 0 || banks > 0 {
+        let sdx = sdx_name && sdx_sounds && crate::toontrack_title(&dir).is_some();
+        let strong =
+            nicnt || sdx || ample_dbconfig || instruments || (presets > 0 && (samples || monolith));
+        if strong || presets > 0 || banks > 0 || ample_ascf {
             progress.found.fetch_add(1, Ordering::Relaxed);
             lock(&hits).push(Hit {
                 dir: dir.clone(),
-                standalone: strong || banks > 0,
+                standalone: strong || banks > 0 || ample_ascf,
             });
             if strong {
                 return Vec::new();

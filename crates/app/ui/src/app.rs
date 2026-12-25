@@ -92,6 +92,7 @@ pub struct App {
     pub build: Build,
     pub folders: Vec<LibraryFolder>,
     pub scan: Option<ScanProgress>,
+    pub scan_summary: Option<ScanSummary>,
     pub scan_issues: Vec<String>,
     pub snapshot_folder: (String, Option<bool>),
     pub width: f64,
@@ -146,9 +147,11 @@ pub enum Loading {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Library {
     pub name: String,
+    pub dir: String,
     pub format: Format,
     pub protection: Protection,
     pub presets: Vec<String>,
+    pub preset_paths: Vec<String>,
     pub recalls: Vec<usize>,
     pub starred: bool,
     pub favorites: Vec<usize>,
@@ -174,18 +177,76 @@ impl Protection {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Format {
+    Kontra,
+    Sfz,
+    Sf2,
+    DecentSampler,
+    Hydrogen,
+    Samples,
     #[default]
     Kontakt,
     Uvi,
     Toontrack,
+    Ample,
+}
+
+impl Format {
+    /// All formats in canonical filter chip order.
+    pub const ALL: [Self; 10] = [
+        Self::Kontakt,
+        Self::Uvi,
+        Self::Ample,
+        Self::Toontrack,
+        Self::Kontra,
+        Self::Sfz,
+        Self::Sf2,
+        Self::DecentSampler,
+        Self::Hydrogen,
+        Self::Samples,
+    ];
+
+    /// Human-readable label for chips, scan summaries, and menus.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Kontra => "KONTRA",
+            Self::Sfz => "SFZ",
+            Self::Sf2 => "SoundFont",
+            Self::DecentSampler => "Decent Sampler",
+            Self::Hydrogen => "Hydrogen",
+            Self::Samples => "Samples",
+            Self::Kontakt => "Kontakt",
+            Self::Uvi => "UVI",
+            Self::Toontrack => "Toontrack",
+            Self::Ample => "Ample",
+        }
+    }
+
+    /// Short compact pill tag for unified library rows/cards.
+    #[must_use]
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::Kontra => "KTR",
+            Self::Sfz => "SFZ",
+            Self::Sf2 => "SF2",
+            Self::DecentSampler => "DS",
+            Self::Hydrogen => "H2",
+            Self::Samples => "WAV",
+            Self::Kontakt => "NK",
+            Self::Uvi => "UVI",
+            Self::Toontrack => "SD",
+            Self::Ample => "AMP",
+        }
+    }
 }
 
 #[derive(Debug, Default)]
 pub struct Part {
     pub name: String,
     pub library: String,
+    pub file_path: Option<String>,
     pub preset: Option<usize>,
     pub modified: bool,
     pub channel: u8,
@@ -300,6 +361,41 @@ pub struct ScanProgress {
     pub machine: bool,
 }
 
+/// Structured per-format summary shown in the dismissible browser scan banner.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScanSummary {
+    pub id: u64,
+    pub root_name: String,
+    pub total_libraries: usize,
+    pub total_patches: usize,
+    /// Per-format `(format, libraries, patches)` breakdown.
+    pub by_format: Vec<(Format, usize, usize)>,
+}
+
+impl ScanSummary {
+    /// Formats a concise one-line scan summary for the browser banner.
+    #[must_use]
+    pub fn format_banner(&self) -> String {
+        if self.by_format.is_empty() {
+            return format!("Scanned {} \u{2014} 0 libraries found", self.root_name);
+        }
+        let breakdown = self
+            .by_format
+            .iter()
+            .map(|(fmt, libs, patches)| {
+                let lbl = fmt.label();
+                if *patches > 0 {
+                    format!("{libs} {lbl} ({patches})")
+                } else {
+                    format!("{libs} {lbl}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" \u{b7} ");
+        format!("Scanned {} \u{2014} {breakdown}", self.root_name)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Stats {
     pub cpu: f64,
@@ -321,6 +417,7 @@ pub enum Tab {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Tiles {
     #[default]
+    Compact,
     Grid,
     Cards,
 }
@@ -377,6 +474,7 @@ pub struct View {
     pub last: Vec<(usize, usize)>,
     pub reveal: bool,
     pub folder: Vec<String>,
+    pub dismissed_scan_summary: Option<u64>,
     pub sheet: Option<Sheet>,
     pub preset_name: String,
     pub select_name: bool,
@@ -879,6 +977,12 @@ fn view_inner(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
             }
         }
         layers.extend(mixer_overlays);
+        if let Some(menu) = browser::context_menu_overlay(ui, app, &mut out) {
+            layers.push(menu);
+        }
+        if let Some(menu) = part::header_context_menu(ui, app, &mut out) {
+            layers.push(menu);
+        }
         if layers.len() == 1 {
             layers.pop().unwrap_or_else(spacer)
         } else {

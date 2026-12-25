@@ -79,6 +79,109 @@ pub(super) fn picture(art: Option<Arc<kontra_ui_pictures::Image>>, height: f64, 
     card_fallback(name).w(Len::Pct(100.)).h(height)
 }
 
+const KNOWN_PATCH_EXTS: &[&str] = &[
+    "nki",
+    "nkm",
+    "nkb",
+    "nksn",
+    "uvip",
+    "uvim",
+    "m5p",
+    "sfz",
+    "sf2",
+    "sf3",
+    "sf2p",
+    "dspreset",
+    "h2drumkit",
+    "kontra",
+    "s20",
+    "sd3p",
+    "s3p",
+    "s3m",
+    "ezd",
+    "ezp",
+    "acpf",
+    "aspreset",
+    "amp",
+    "ascf",
+    "cf",
+    "wav",
+    "flac",
+    "aif",
+    "aiff",
+    "ogg",
+];
+
+/// Strips redundant preset/sample file extensions (and Ample `_DBConfig` suffixes)
+/// so patch rows show only the clean human patch name.
+pub(super) fn clean_patch_name(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .rsplit_once('.')
+        .and_then(|(stem, ext)| {
+            (!stem.is_empty()
+                && KNOWN_PATCH_EXTS
+                    .iter()
+                    .any(|&e| ext.eq_ignore_ascii_case(e)))
+            .then_some(stem)
+        })
+        .unwrap_or(trimmed);
+    let lower = stripped.to_ascii_lowercase();
+    if let Some(pos) = lower.strip_suffix("_dbconfig")
+        && !pos.is_empty()
+    {
+        stripped.get(..pos.len()).unwrap_or(stripped)
+    } else {
+        stripped
+    }
+}
+
+/// Sleek Kontakt-style compact horizontal library row (small cover thumbnail strip,
+/// crisp library title, optional format tag & lock badge, and patch count).
+pub(super) fn compact_library_row(
+    id: &str,
+    (name, count): (&str, &str),
+    protection: &super::super::Protection,
+    format_badge: Option<&str>,
+    image: Option<Arc<kontra_ui_pictures::Image>>,
+    chosen: bool,
+    query: &str,
+) -> El {
+    let thumb = picture(image, f64::from(CONTROL), name)
+        .w(CONTROL * 1.75)
+        .h(CONTROL)
+        .radius(NOTCH)
+        .clip()
+        .shrink(0);
+    let mut parts = vec![
+        selection_mark(MARK, chosen),
+        thumb,
+        marked(name, query, f64::from(TEXT), ink()).grow(1).min_w(0),
+    ];
+    if let Some(tag) = format_badge {
+        parts.push(card_pill(dim(tag).text_size(SMALL * 0.78).lines(1), NOTCH));
+    }
+    if protection.is_protected() {
+        parts.push(glyph(Icon::Lock, SMALL * 0.9, Fill::from(amber()), false).shrink(0));
+    }
+    parts.push(dim(count).text_size(SMALL * 0.9).lines(1).shrink(0));
+
+    let a11y_name = match protection {
+        super::super::Protection::Open => format!("{name}, {count} presets"),
+        super::super::Protection::Protected { system, detail } => {
+            format!("{name}, {count} presets, locked ({system}): {detail}")
+        }
+    };
+    let body = htight(parts)
+        .pad(kit::edges(0., SPACE, 0., 0.))
+        .h(CONTROL + TIGHT)
+        .w(Len::Pct(100.));
+    let el = if chosen { on_raised(body) } else { body };
+    el.control(a11y_button(a11y_name))
+        .tip(format!("{name} · {count} presets"))
+        .id(id.to_owned())
+}
+
 pub(super) struct CardState {
     pub(super) chosen: bool,
     pub(super) height: f64,
@@ -206,11 +309,22 @@ pub(super) fn preset_ref_rows(
                 return None;
             }
             let path = l.presets.get(*preset)?;
-            let (name, lib) = (tidy::name(&l.name, path), tidy::library(&l.name));
+            let name = clean_patch_name(tidy::name(&l.name, path));
+            let lib = tidy::library(&l.name);
             if !query.is_empty() && !found(&[name, lib, path], &query) {
                 return None;
             }
             let at = (*library, *preset);
+            if ui.clicked_with(id.as_str(), Button::Secondary) {
+                v.picked = Some(at);
+                open_browser_context_menu(
+                    ui,
+                    BrowserContextTarget::Preset {
+                        library: *library,
+                        preset: *preset,
+                    },
+                );
+            }
             let el = searchable_row(id, (name, lib), &query, v.picked == Some(at));
             pick(
                 ui,
@@ -420,6 +534,16 @@ pub(super) fn presets(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
             let mut path = v.folder.clone();
             path.push(name.clone());
             let id = format!("folder-{}", path.join("/"));
+            if ui.clicked_with(id.as_str(), Button::Secondary) {
+                open_browser_context_menu(
+                    ui,
+                    BrowserContextTarget::Folder {
+                        library: lib,
+                        crumbs: path.clone(),
+                        disk_path: folder_disk_path(l, &path, &shown),
+                    },
+                );
+            }
             if activated(ui, id.as_str()) {
                 open = Some(path.clone());
             }
@@ -440,26 +564,34 @@ pub(super) fn presets(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
             last_vis_end_y = y + preset_h;
             let id = format!("preset-{n}");
             let at = (lib, n);
+            if ui.clicked_with(id.as_str(), Button::Secondary) {
+                v.picked = Some(at);
+                open_browser_context_menu(
+                    ui,
+                    BrowserContextTarget::Preset {
+                        library: lib,
+                        preset: n,
+                    },
+                );
+            }
             let path = l.presets.get(n).map_or("", String::as_str);
+            let tip_path = preset_disk_path(l, n).unwrap_or_else(|| path.to_owned());
+            let display_name = clean_patch_name(&s.name);
             let on =
                 loaded_presets.contains(&n) || loaded_paths.contains(&path) || v.picked == Some(at);
             let busy = loading && v.picked == Some(at);
             let place = if !busy && !query.is_empty() {
-                s.crumbs.join(" \u{203a} ")
+                s.crumbs.last().map_or("", String::as_str)
             } else {
-                String::new()
+                ""
             };
-            let detail = if busy {
-                load_label.as_str()
-            } else {
-                place.as_str()
-            };
+            let detail = if busy { load_label.as_str() } else { place };
             visible_order.push((item_idx, id.clone(), Some(n), y, preset_h));
-            let row_key = hash_key(&(&s.name, path, detail, query.as_str(), on));
+            let row_key = hash_key(&(display_name, tip_path.as_str(), detail, query.as_str(), on));
             let row = ui.memo(
                 browser_memo_id("preset-row", (lib << 20) ^ n),
                 row_key,
-                |_| preset_row(&id, (&s.name, path, detail), &query, on),
+                |_| preset_row(&id, (display_name, &tip_path, detail), &query, on),
             );
             pick(
                 ui,

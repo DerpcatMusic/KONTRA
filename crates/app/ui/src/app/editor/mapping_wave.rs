@@ -15,6 +15,7 @@ use std::sync::Arc;
 use kontra_protocol::edit::{
     EditOp, EditScope, EditorSelection, EditorSnapshot, EditorZone, LoopMode,
 };
+use morf::geometry::Point;
 use morf::prelude::*;
 use morf_kit::AxisScale;
 use morf_kit::behavior::{Cx, PanZoom, Span as PanSpan, View as PanView};
@@ -24,8 +25,10 @@ use morf_kit_controls::{ToggleStyle, segmented};
 use morf_kit_data::signal_plot::{Plot, PlotSignal, PlotView, signal_plot};
 use morf_kit_data::{Span, reduce, ruler, tiles, waveform};
 use morf_kit_entry::{EntryOpts, entry};
+use morf_kit_overlay::{MenuItem, context_menu, heading, item, separator};
 
 use super::super::Action;
+use super::tree::existing_sample_path;
 use super::widgets::{
     WorkbenchUiState, drag_tx_id, emit_edit, kit_btn_danger, kit_btn_ghost, kit_btn_primary,
     kit_btn_soft, kit_mix_knobs, kit_slider_val as zone_slider, kit_toggle, plot_style,
@@ -34,6 +37,20 @@ use super::widgets::{
 use crate::keyboard::note_name;
 
 const LOOP_MODES: [&str; 4] = ["Off", "Forward", "Ping-Pong", "One-Shot"];
+
+#[derive(Default)]
+struct ZoneListMenuState {
+    open: bool,
+    zone: usize,
+    pos: Point,
+}
+
+#[derive(Clone, Debug)]
+enum ZoneListCtxAction {
+    RevealSample(String),
+    TogglePurge(usize, bool),
+    RemoveZone(usize),
+}
 
 #[allow(clippy::too_many_lines)]
 pub(super) fn view(
@@ -193,7 +210,7 @@ pub(super) fn view(
     page_items.push(map_section);
 
     // --- Scrollable Zone List Table (zero .take caps) ---
-    let zone_list_el = build_zone_list(
+    let (zone_list_el, zone_menu_el) = build_zone_list(
         ui,
         t,
         part,
@@ -227,7 +244,10 @@ pub(super) fn view(
         ));
     }
 
-    group(t, page_items)
+    match zone_menu_el {
+        Some(menu_el) => stack![group(t, page_items), menu_el],
+        None => group(t, page_items),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -314,7 +334,8 @@ fn build_zone_list(
     selected_zone: Option<usize>,
     selection: &mut EditorSelection,
     out: &mut Vec<Action>,
-) -> El {
+) -> (El, Option<El>) {
+    let ctx_state_key = format!("ed-{part}-zone-ctx-state");
     let mut rows: Vec<El> = Vec::with_capacity(zones.len());
     for z in zones {
         let row_id = format!("ed-{part}-zone-row-{}", z.index);
@@ -324,6 +345,20 @@ fn build_zone_list(
                 group: grp,
                 zone: z.index,
             };
+        }
+        if ui.clicked_with(&row_id, Button::Secondary) {
+            selection.scope = EditScope::Zone {
+                part: part_u8,
+                group: grp,
+                zone: z.index,
+            };
+            let pos = ui
+                .last_pointer()
+                .map_or(Point::new(0.0, 0.0), |p| Point::new(p.x, p.y));
+            let ctx = ui.local::<ZoneListMenuState>(ctx_state_key.as_str());
+            ctx.open = true;
+            ctx.zone = z.index;
+            ctx.pos = pos;
         }
 
         let (purge_el, purge_hit) = kit_toggle(
@@ -408,7 +443,66 @@ fn build_zone_list(
         .scroll_y()
         .id(format!("ed-{part}-zone-list-scroll"));
 
-    section(t, format!("Zones ({})", zones.len()), [list_body])
+    let (mut menu_open, menu_zone, menu_pos) = {
+        let ctx = ui.local::<ZoneListMenuState>(ctx_state_key.as_str());
+        (ctx.open, ctx.zone, ctx.pos)
+    };
+    let items: Vec<MenuItem<ZoneListCtxAction>> = if menu_open {
+        if let Some(z) = zones.iter().copied().find(|z| z.index == menu_zone) {
+            let mut items: Vec<MenuItem<ZoneListCtxAction>> =
+                vec![heading(format!("Zone {}: {}", z.index + 1, z.sample_name))];
+            if let Some(path) = existing_sample_path(&z.sample_name) {
+                items.push(item(
+                    "Open Sample Location",
+                    ZoneListCtxAction::RevealSample(path),
+                ));
+            }
+            items.push(
+                item(
+                    "Purge Sample",
+                    ZoneListCtxAction::TogglePurge(z.index, !z.purged),
+                )
+                .toggle(z.purged),
+            );
+            items.push(separator());
+            items.push(item("Remove Zone", ZoneListCtxAction::RemoveZone(z.index)));
+            items
+        } else {
+            menu_open = false;
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+    let menu_id = format!("ed-{part}-zone-ctx-menu");
+    let (el, picked) = context_menu(ui, t, &menu_id, menu_pos, &mut menu_open, items);
+    if let Some(act) = picked {
+        match act {
+            ZoneListCtxAction::RevealSample(path) => out.push(Action::RevealPath(path)),
+            ZoneListCtxAction::TogglePurge(zone, purged) => {
+                emit_edit(
+                    out,
+                    part,
+                    0,
+                    EditOp::SetZonePurged {
+                        group: grp,
+                        zone,
+                        purged,
+                    },
+                );
+            }
+            ZoneListCtxAction::RemoveZone(zone) => {
+                emit_edit(out, part, 0, EditOp::RemoveZone { group: grp, zone });
+            }
+        }
+    }
+    ui.local::<ZoneListMenuState>(ctx_state_key.as_str()).open = menu_open;
+    let menu_el = menu_open.then_some(el);
+
+    (
+        section(t, format!("Zones ({})", zones.len()), [list_body]),
+        menu_el,
+    )
 }
 
 #[allow(clippy::too_many_lines)]

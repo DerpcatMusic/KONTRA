@@ -39,8 +39,34 @@ enum TreeCtxAction {
     OpenGroupMapping(usize),
     RemoveGroup(usize),
     EditZone(usize, usize),
+    RevealSample(String),
     ToggleZonePurge(usize, usize, bool),
     RemoveZone(usize, usize),
+}
+
+/// Returns `Some(raw)` when `raw` points to a real sample or container file on disk
+/// (including `container.nkx::sample.ncw` or `Bank.ufs/Samples/a.wav` virtual paths).
+pub(super) fn existing_sample_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let base = trimmed
+        .split_once("::")
+        .map_or(trimmed, |(container, _)| container);
+    let path = std::path::Path::new(base);
+    if path.exists() {
+        return Some(trimmed.to_owned());
+    }
+    if base.contains(['/', '\\'])
+        && path
+            .ancestors()
+            .skip(1)
+            .any(|a| !a.as_os_str().is_empty() && a.is_file())
+    {
+        return Some(trimmed.to_owned());
+    }
+    None
 }
 
 fn tree_row_shell(t: &Tokens, selected: bool, body: El) -> El {
@@ -749,20 +775,29 @@ fn build_context_menu_items(
             else {
                 return Vec::new();
             };
-            vec![
+            let mut rows = vec![
                 heading(format!("Zone {}: {}", z.index + 1, z.sample_name)),
                 item(
                     "Inspect in Map & Wave",
                     TreeCtxAction::EditZone(group, zone),
                 ),
+            ];
+            if let Some(sample_path) = existing_sample_path(&z.sample_name) {
+                rows.push(item(
+                    "Open Sample Location",
+                    TreeCtxAction::RevealSample(sample_path),
+                ));
+            }
+            rows.push(
                 item(
                     "Purge Sample",
                     TreeCtxAction::ToggleZonePurge(group, zone, !z.purged),
                 )
                 .toggle(z.purged),
-                separator(),
-                item("Remove Zone", TreeCtxAction::RemoveZone(group, zone)),
-            ]
+            );
+            rows.push(separator());
+            rows.push(item("Remove Zone", TreeCtxAction::RemoveZone(group, zone)));
+            rows
         }
         None => Vec::new(),
     }
@@ -846,6 +881,9 @@ fn apply_context_action(
             selection.pillar = EditorPillar::Components;
             state.sub_tab = WorkbenchTab::MapWave;
             state.last_pillar = EditorPillar::Components;
+        }
+        TreeCtxAction::RevealSample(path) => {
+            out.push(Action::RevealPath(path));
         }
         TreeCtxAction::ToggleZonePurge(group, zone, purged) => {
             emit_edit(
