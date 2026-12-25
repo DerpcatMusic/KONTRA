@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use kontra_protocol::edit::{EditOp, EditScope, EditorPillar, EditorRack, LoopMode};
+use kontra_protocol::edit::{EditOp, EditScope, EditorParam, EditorPillar, EditorRack, LoopMode};
 use kontra_ui::app::{self, Action, App, Part, PartTab};
 use morf::prelude::*;
 use morf_kit::testing::{Bench, centre};
@@ -529,7 +529,10 @@ fn fx_chain_bypass_move_remove_and_multi_column_menu_insert() {
         }
     )));
 
-    // Remove slot 0
+    // The pick went with the effect, but this snapshot stands still: pick slot 0 again, remove it.
+    assert_eq!(app.view.editor_selection.rack_fx_slot, 1);
+    let _ = click_id(&mut bench, &mut app, "ed-0-fxc-rack-slot-0");
+    settle(&mut bench, &mut app);
     let acts = click_id(&mut bench, &mut app, "ed-0-fxc-rack-rem-0");
     assert!(acts.iter().any(|a| matches!(
         a,
@@ -556,6 +559,127 @@ fn fx_chain_bypass_move_remove_and_multi_column_menu_insert() {
             ..
         } if effect_kind == "LP Filter"
     )));
+}
+
+/// Two LFOs and the filter of the sample, or `effect` with `params` in its place.
+fn studio_app(effect: Option<(&str, &[(&str, &str)])>) -> App {
+    let mut app = editor_app();
+    for snap in app.parts.iter_mut().filter_map(|p| p.editor.as_mut()) {
+        for group in snap.groups.iter_mut().take(1) {
+            group.lfos = group.lfos.iter().take(1).cycle().take(2).cloned().collect();
+            for (index, lfo) in group.lfos.iter_mut().enumerate() {
+                lfo.index = index;
+            }
+        }
+        let Some((kind, params)) = effect else {
+            continue;
+        };
+        for slot in snap.effects.iter_mut().take(1) {
+            slot.kind = kind.into();
+            let like = slot.params.iter().take(1).cycle().cloned();
+            slot.params = like
+                .zip(params)
+                .zip(0..)
+                .map(|((like, (name, display)), id)| EditorParam {
+                    id,
+                    name: (*name).into(),
+                    display: (*display).into(),
+                    ..like
+                })
+                .collect();
+        }
+    }
+    app.view.editor_selection.active_rack = EditorRack::Group(0);
+    app.view.editor_selection.rack_fx_slot = 0;
+    app
+}
+
+#[test]
+fn every_canvas_is_wider_than_its_param_rail() {
+    for size in [(1000.0, 700.0), (1280.0, 820.0)] {
+        let mut bench = Bench::new(size);
+        let mut app = studio_app(None);
+        settle(&mut bench, &mut app);
+        let _ = click_id(&mut bench, &mut app, "ed-0-tabs:3");
+        settle(&mut bench, &mut app);
+        let wider = |canvas: &str, param: &str| {
+            let (canvas, param) = (bench.rect(canvas), bench.rect(param));
+            assert!(canvas.w > param.w, "{size:?}: {canvas:?} beside {param:?}");
+            canvas
+        };
+        let env = wider("ed-0-mod-env-curve", "ed-0-mod-env-a");
+        for lfo in 0..2 {
+            let id = |what: &str| format!("ed-0-mod-lfo-{lfo}-{what}");
+            for param in ["freq", "phase", "fade"] {
+                wider(&id("curve"), &id(param));
+            }
+        }
+        // Two LFOs, the envelope and the played sources stand side by side without scrolling.
+        let dock = bench.rect("ed-0-mod-dock-scroll");
+        let last = bench.rect("ed-0-mod-played-scroll");
+        assert!(env.x + env.w <= last.x);
+        assert!(
+            last.x + last.w <= dock.x + dock.w + 0.5,
+            "{size:?}: {last:?} ends outside {dock:?}"
+        );
+
+        let _ = click_id(&mut bench, &mut app, "ed-0-tabs:2");
+        settle(&mut bench, &mut app);
+        let (plot, rail) = (
+            bench.rect("ed-0-fxc-rack-plot-0"),
+            bench.rect("ed-0-fxc-rack-params-0"),
+        );
+        assert!(plot.w > rail.w, "{size:?}: {plot:?} beside {rail:?}");
+        // All eight slots stand in the pane.
+        let bar = bench.rect("ed-0-fxc-rack-scroll");
+        let slot = bench.rect("ed-0-fxc-rack-slot-7");
+        assert!(
+            slot.x + slot.w <= bar.x + bar.w + 0.5,
+            "{slot:?} in {bar:?}"
+        );
+    }
+}
+
+#[test]
+fn an_equaliser_stands_as_a_table_of_bands_under_its_curve() {
+    let bands = [
+        ("Low Freq", "120 Hz"),
+        ("Low Gain", "+3.0 dB"),
+        ("Low Q", "0.71"),
+        ("Mid Freq", "1.2 kHz"),
+        ("Mid Gain", "+3.0 dB"),
+        ("Mid Q", "0.71"),
+        ("High Freq", "8.0 kHz"),
+        ("High Gain", "+3.0 dB"),
+        ("High Q", "0.71"),
+    ];
+    let mut bench = Bench::new((1000.0, 700.0));
+    let mut app = studio_app(Some(("Solid EQ", &bands)));
+    settle(&mut bench, &mut app);
+    let _ = click_id(&mut bench, &mut app, "ed-0-tabs:2");
+    settle(&mut bench, &mut app);
+    let plot = bench.rect("ed-0-fxc-rack-plot-0");
+    let cell = |i: usize| bench.rect(&format!("ed-0-fxc-rack-s-0-p-{i}"));
+    for i in 0..bands.len() {
+        let r = cell(i);
+        assert!(r.y >= plot.y + plot.h, "{i} stands over the curve");
+        assert_eq!(r.y, cell(i / 3 * 3).y, "a band is one row");
+        assert!((r.x - cell(i % 3).x).abs() < 0.5, "a kind is one column");
+    }
+}
+
+#[test]
+fn group_and_bus_strips_line_up() {
+    let mut bench = Bench::new((1000.0, 700.0));
+    let mut app = studio_app(None);
+    settle(&mut bench, &mut app);
+    let _ = click_id(&mut bench, &mut app, "ed-0-tabs:2");
+    settle(&mut bench, &mut app);
+    for part in ["strip", "fx", "pan", "vol", "s", "m"] {
+        let group = bench.rect(&format!("ed-0-fxc-sig-0-{part}"));
+        let bus = bench.rect(&format!("ed-0-fxc-bus-0-{part}"));
+        assert_eq!((group.y, group.w, group.h), (bus.y, bus.w, bus.h), "{part}");
+    }
 }
 
 #[test]

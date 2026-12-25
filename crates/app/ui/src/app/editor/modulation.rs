@@ -9,18 +9,17 @@
 
 use std::sync::Arc;
 
-use kontra_design::{ScalarVal as EditorVal, a11y_button, rule, seam, vhair};
+use kontra_design::icons::{Icon, glyph};
+use kontra_design::ui::{self, ParamKind, Plane, PressTone, SwitchKind, TextSize, TextTone};
+use kontra_design::{CONTROL, HAIR, MICRO, SPACE, a11y_button};
 use kontra_protocol::edit::{
     EditOp, EditorCurveKnot, EditorEnvelope, EditorLfo, EditorModRoute, EditorSelection,
     EditorSnapshot,
 };
 use morf::geometry::{Point, Rect as GeomRect};
 use morf::prelude::*;
-use morf_kit::container::{strip_nowrap, well};
-use morf_kit::{
-    Emphasis, ModReach, Role, Skin, Space, Tokens, Tone, Type, activated, label, plate,
-};
-use morf_kit_controls::{ControlSize, bar_slider, segmented};
+use morf_kit::container::strip_nowrap;
+use morf_kit::{ModReach, ScalarValue, Taper, Tokens, Tone, activated};
 use morf_kit_curve::{CurveConstraints, CurveModel, Knot, PointSpec, SegmentMode};
 use morf_kit_data::{ResponsePlotCanvas, guide_line, nodes};
 use morf_kit_mod::{
@@ -30,14 +29,10 @@ use morf_kit_mod::{
 use morf_kit_overlay::{MenuItem, MenuPlace, action_menu_at, heading, item, separator};
 
 use super::super::Action;
-use super::mapping_wave::mono;
 use super::widgets::{
-    LfoCurveState, WorkbenchUiState, beside_rail, drag_tx_id, emit_edit, hash_val, kit_btn_danger,
-    kit_btn_ghost, kit_btn_soft, no_group, param_rail, plane, scalar_box, scalar_box_tapered,
-    selected_group, source_color, source_slot, target_groups,
+    LfoCurveState, WorkbenchUiState, drag_tx_id, emit_edit, hash_val, no_group, selected_group,
+    source_color, source_slot, target_groups,
 };
-use crate::kit::{self, Icon};
-use crate::theme::{HAIR, MICRO, TIGHT, secondary};
 
 const MOD_SOURCES: [&str; 9] = [
     "LFO 1",
@@ -65,13 +60,15 @@ const MOD_TARGETS: [&str; 8] = [
     "LFO Rate",
 ];
 
-/// The fewest and the most lines the matrix takes before it scrolls.
-const MATRIX_LINES: (usize, usize) = (9, 14);
-/// The lines around a dock card's curve: destinations, headers and values.
-const DOCK_LINES: f32 = 6.5;
-/// The lines of values under an LFO's curve. The envelope has its values beside it, and is that much
-/// taller.
-const VALUE_LINES: f32 = 2.0;
+/// The fewest lines the matrix takes, and the most of the page before it scrolls.
+const MATRIX_LINES: f32 = 7.0;
+const MATRIX_SHARE: f32 = 0.42;
+/// A flex share that leaves nothing for a spacer beside it.
+const ALL_THE_ROOM: f32 = 1e4;
+/// The least width of the list of played modulators: its longest name and its `+`.
+const PLAYED: f32 = CONTROL * 6.0;
+/// How much of a curve's ink its area gets. The blend is linear, so it reads about twice as strong.
+pub(super) const CURVE_WASH: f32 = 0.06;
 /// What a new route starts at.
 const NEW_DEPTH: f32 = 0.5;
 
@@ -436,15 +433,6 @@ struct ModStudioState {
     lfo_preset_menu: Option<usize>,
 }
 
-/// The studio's tokens: KONTRA's kit on a dense row and a tight grid.
-fn dense(t: &Tokens) -> Tokens {
-    let mut d = t.clone();
-    d.size.control = t.size.control * 0.875;
-    d.size.line = d.size.control;
-    d.space = Space::on(TIGHT * 1.5);
-    d
-}
-
 /// What every part of the view works on.
 #[derive(Clone, Copy)]
 struct Ctx<'a> {
@@ -465,7 +453,6 @@ pub(super) fn view(
     state: &mut WorkbenchUiState,
     out: &mut Vec<Action>,
 ) -> El {
-    let t = &dense(t);
     let Some(grp) = selected_group(selection) else {
         return no_group(t);
     };
@@ -488,45 +475,29 @@ pub(super) fn view(
     }
     let env = group.map(|g| g.envelope).unwrap_or_default();
     // The matrix gets the lines it needs, within reason; the curves in the dock get the rest.
-    let line = t.size.control + HAIR;
     let pane = ui
         .rect(format!("ed-{part}-main-scroll"))
-        .map_or(0.0, |r| r.h);
-    let top = line * (routes.len() + 3).clamp(MATRIX_LINES.0, MATRIX_LINES.1) as f32;
-    let rest = pane - top - line * DOCK_LINES - t.rhythm().pair * 2.0;
-    let screen = rest.max(t.size.control * 4.0);
-    let mut popups: Vec<El> = Vec::new();
-    let dock = dock(
-        ui,
-        t,
-        cx,
-        &env,
-        screen,
-        state,
-        &mut studio,
-        &mut popups,
-        out,
-    );
-    let drops = destinations(ui, t, cx, state, &mut studio, out);
+        .map_or(CONTROL * 22.0, |r| r.h);
+    let line = CONTROL + HAIR;
+    let least = line * MATRIX_LINES;
+    let top = (line * (routes.len() + 3) as f32).clamp(least, least.max(pane * MATRIX_SHARE));
 
-    let table = matrix(ui, t, cx, top, state, out);
-    let remap = remap(ui, t, cx, snap, top, state, out);
+    let mut popups: Vec<El> = Vec::new();
+    let dock = dock(ui, t, cx, &env, state, &mut studio, &mut popups, out);
+    let drops = destinations(ui, t, cx, state, &mut studio, out);
+    let table = matrix(ui, t, cx, state, out);
+    let response = response(ui, t, cx, snap, state, out);
     *ui.local::<ModStudioState>(&studio_id) = studio;
 
-    let upper = row![
-        table.basis(0).grow(2).min_w(0),
-        seam(),
-        remap.basis(0).grow(1).min_w(0)
-    ]
-    .align(Align::Stretch)
-    .h(top);
-    let lower = col![drops, rule(), dock]
-        .align(Align::Stretch)
+    let upper = ui::across(t, [table.flex(2.0).min_w(0), response.flex(1.0).min_w(0)])
+        .h(top)
+        .shrink(0);
+    let lower = ui::down(t, [drops, dock.grow(1.0)])
+        .grow(1.0)
         .id(format!("ed-{part}-mod-dock"));
+    let page = ui::region(t, Plane::Stage, ui::down(t, [upper, lower]).grow(1.0));
     let mut layers = vec![
-        col![upper, rule(), lower]
-            .align(Align::Stretch)
-            .w(Len::Fill),
+        page.w(Len::Fill).min_h(pane),
         pull_cable(ui, t, part, state),
     ];
     layers.extend(popups);
@@ -572,67 +543,75 @@ fn lfo_index(source: &str) -> Option<usize> {
     n.checked_sub(1)
 }
 
-fn mark(t: &Tokens, color: Color) -> El {
-    plate(color, [])
-        .w(t.stroke.bold)
-        .h(t.size.control * 0.5)
-        .shrink(0)
-}
+// --- What this page and the effects page share ---
 
-/// A pane's header line: what it is at the left, its actions at the right.
-fn header(
+/// A few short choices in flush cells, the picked one raised; returns whether the pick changed.
+pub(super) fn choice(
+    ui: &mut Ui,
     t: &Tokens,
-    start: impl IntoIterator<Item = El>,
-    end: impl IntoIterator<Item = El>,
-) -> El {
-    let line = strip_nowrap(t, start.into_iter().chain([spacer()]).chain(end))
-        .pad((t.space.m, 0.0))
-        .h(t.size.control + t.space.xs);
-    plane(t, Role::Group, line).shrink(0)
+    id: &str,
+    at: &mut usize,
+    names: &[&str],
+) -> (El, bool) {
+    let before = *at;
+    let mut cells = Vec::with_capacity(names.len());
+    for (i, name) in names.iter().enumerate() {
+        let mut on = i == before;
+        let cell = ui::switch(
+            ui,
+            t,
+            format!("{id}:{i}"),
+            SwitchKind::Plain,
+            name,
+            &mut on,
+            true,
+        );
+        if cell.changed {
+            *at = i;
+        }
+        cells.push(cell.el.grow(1.0));
+    }
+    (ui::across(t, cells), *at != before)
 }
 
-fn title(t: &Tokens, text: impl Into<String>) -> El {
-    label(t, text)
-        .ty(Type::Label)
-        .tone(Tone::Ink)
-        .el()
-        .lines(1)
-        .min_w(0)
-}
-
-fn caption(t: &Tokens, text: impl Into<String>, tone: Tone) -> El {
-    label(t, text)
-        .ty(Type::Caption)
-        .tone(tone)
-        .el()
-        .lines(1)
-        .min_w(0)
-}
-
-/// Equal cells across a row of one control's height, a hairline apart.
-fn split(t: &Tokens, items: impl IntoIterator<Item = El>) -> El {
-    kontra_design::hhair(items.into_iter().map(|el| {
-        row![el.grow(1).min_w(0)]
-            .align(Align::Stretch)
-            .basis(0)
-            .grow(1)
-            .min_w(0)
-    }))
-    .align(Align::Stretch)
-    .h(t.size.control)
-    .shrink(0)
-}
-
-/// The one look of every curve on the page.
-fn plot(t: &Tokens, ink: Color, curve: Vec<(f64, f64)>, zero: f32, height: f32) -> El {
+/// The one look of every curve: a thin stroke in `ink` over a faint wash, on the well.
+pub(super) fn plot(t: &Tokens, ink: Color) -> ResponsePlotCanvas {
+    let well = Plane::Well.color(t);
+    let (wash, hair) = (ink.with_alpha(CURVE_WASH), t.stroke.hairline);
     ResponsePlotCanvas::from_tokens(t)
-        .curve(curve)
-        .grid(vec![0.25, 0.5, 0.75], vec![0.25, 0.5, 0.75])
-        .zero(zero)
-        .diverging(ink, ink)
+        .backdrop(well, well)
+        // One wash a plot, the curve's: a reduction and a reference are lines only.
+        .fill(Color::TRANSPARENT, Color::TRANSPARENT)
+        .glow(0, 0, 0.0, 0)
+        .strokes(hair, hair, t.stroke.regular, hair)
+        .fill_gradient(wash, wash)
         .plot_ink(ink)
-        .el()
-        .h(height)
+}
+
+/// The list that `anchor` opens, somewhere in `el`, with the frame of a menu.
+pub(super) fn framed_menu(t: &Tokens, mut el: El, anchor: &str) -> El {
+    fn frame(t: &Tokens, el: &mut El, id: &str) {
+        if el.id.as_ref().is_some_and(|i| i.as_str() == id) {
+            *el = ui::framed(t, std::mem::replace(el, row([])));
+        } else {
+            for child in &mut el.children {
+                frame(t, child, id);
+            }
+        }
+    }
+    frame(t, &mut el, &format!("{anchor}:menu"));
+    el
+}
+
+/// `canvas` with room at its edges for the handles on them.
+fn inset(canvas: El) -> El {
+    col![canvas.grow(1.0).min_h(0)]
+        .align(Align::Stretch)
+        .pad(SPACE)
+}
+
+fn fact(t: &Tokens, s: &str) -> El {
+    ui::text(t, s, TextSize::Caption, TextTone::Secondary)
 }
 
 fn add_route(cx: Ctx, source: &str, target: &str, out: &mut Vec<Action>) {
@@ -651,27 +630,26 @@ fn add_route(cx: Ctx, source: &str, target: &str, out: &mut Vec<Action>) {
     }
 }
 
-/// A line of the matrix: every one shares these columns.
-fn columns(t: &Tokens, cells: [El; 5]) -> El {
-    let [source, amount, target, on, del] = cells;
-    let wide = |el: El, share: f32| {
-        row![el.grow(1).min_w(0)]
-            .align(Align::Stretch)
-            .basis(0)
-            .grow(share)
-            .min_w(0)
-    };
-    strip_nowrap(
+/// A line of the matrix, its heads included: every one shares these columns.
+fn matrix_line(
+    t: &Tokens,
+    id: &str,
+    (picked, mark): (bool, Option<Color>),
+    cells: [El; 3],
+    [on, del]: [El; 2],
+) -> El {
+    let [source, amount, target] = cells;
+    let lead = strip_nowrap(
         t,
         [
-            wide(source, 3.0),
-            wide(amount, 4.0),
-            wide(target, 3.0),
-            on.w(t.size.control * 1.75).shrink(0),
-            del.w(t.size.control).shrink(0),
+            source.flex(3.0).min_w(0),
+            row![amount.flex(1.0).min_w(0)].flex(4.0).min_w(0),
+            target.flex(3.0).min_w(0),
         ],
-    )
-    .h(t.size.control)
+    );
+    let end = row![on.w(CONTROL * 1.5), del.w(CONTROL)];
+    // `item` puts a spacer after its lead: the columns take that room too.
+    ui::item(t, id, picked, mark, lead.flex(ALL_THE_ROOM), end)
 }
 
 /// The route table, with a line at its foot that adds one.
@@ -679,22 +657,18 @@ fn matrix(
     ui: &mut Ui,
     t: &Tokens,
     cx: Ctx,
-    height: f32,
     state: &mut WorkbenchUiState,
     out: &mut Vec<Action>,
 ) -> El {
     let part = cx.part;
-    let head = |text: &str| strip_nowrap(t, [caption(t, text, Tone::Dim)]).pad((t.space.m, 0.0));
-    let heads = columns(
+    let heads = matrix_line(
         t,
-        [
-            head("Source"),
-            head("Amount"),
-            head("Destination"),
-            block(0.0, 0.0),
-            block(0.0, 0.0),
-        ],
-    );
+        &format!("ed-{part}-mod-heads"),
+        (false, None),
+        ["Source", "Amount", "Destination"].map(|s| fact(t, s)),
+        [row([]), row([])],
+    )
+    .cursor(Cursor::Default);
     let picked = picked_route(cx, state).map(|r| r.index);
     let mut rows: Vec<El> = Vec::with_capacity(cx.routes.len() + 1);
     for r in cx.routes {
@@ -703,11 +677,11 @@ fn matrix(
 
     let id = |what: &str| format!("ed-{part}-mod-add-{what}");
     let sources = &mut state.mod_add_src_idx;
-    let source = morf_kit_overlay::select(ui, t, &id("src"), sources, &MOD_SOURCES);
+    let source = ui::pick(ui, t, &id("src"), "Source", sources, &MOD_SOURCES);
     let targets = &mut state.mod_add_tgt_idx;
-    let target = morf_kit_overlay::select(ui, t, &id("tgt"), targets, &MOD_TARGETS);
-    let (add, add_hit) = kit_btn_soft(ui, t, id("commit"), "+ Route");
-    if add_hit
+    let target = ui::pick(ui, t, &id("tgt"), "Destination", targets, &MOD_TARGETS);
+    let add = ui::press(ui, t, id("commit"), None, "+ Route", PressTone::Primary);
+    if add.changed
         && let (Some(source), Some(target)) = (
             MOD_SOURCES.get(state.mod_add_src_idx),
             MOD_TARGETS.get(state.mod_add_tgt_idx),
@@ -715,20 +689,18 @@ fn matrix(
     {
         add_route(cx, source, target, out);
     }
-    rows.push(
-        strip_nowrap(t, [add, source.el, caption(t, "to", Tone::Dim), target.el])
-            .h(t.size.control + t.space.xs),
-    );
+    rows.push(strip_nowrap(t, [add.el, source.el, fact(t, "to"), target.el]).h(CONTROL));
 
-    col![
-        plane(t, Role::Group, heads),
-        rule(),
-        vhair(rows)
-            .max_h(height - t.size.control - HAIR)
-            .scroll_y()
-            .id(format!("ed-{part}-mod-routes-scroll"))
-    ]
-    .align(Align::Stretch)
+    let routes = ui::down(t, rows)
+        .flex(1.0)
+        .min_h(0)
+        .scroll_y()
+        .id(format!("ed-{part}-mod-routes-scroll"));
+    ui::region(
+        t,
+        Plane::Panel,
+        ui::down(t, [heads, routes]).grow(1.0).min_h(0),
+    )
 }
 
 /// The route the response curve is about: the picked one, or the first.
@@ -752,31 +724,29 @@ fn route_row(
 ) -> El {
     let (part, group, route) = (cx.part, cx.grp, r.index);
     let id = |what: &str| format!("ed-{part}-mod-r-{route}{what}");
-    if activated(ui, id("")) || activated(ui, id("-tgt")) {
+    if ["-row", "", "-tgt"]
+        .map(|cell| activated(ui, id(cell)))
+        .contains(&true)
+    {
         state.mod_selected_route = Some(route);
     }
     let color = source_color(t, &r.source);
-    let mut depth = EditorVal::new(
-        id("-depth"),
-        "",
-        f64::from(r.depth),
-        -1.0,
-        1.0,
-        0.0,
-        format_depth_percent(r.depth, ModPolarity::Bipolar),
-    );
-    let mut bar = bar_slider(&mut depth)
-        .spread()
-        .reserve("-100%")
-        .size(ControlSize::Compact)
-        .bipolar(true)
-        .parse_with(|s| typed_norm(s, 100.0, -1.0, 1.0));
-    if !r.bypassed {
+    let reach = (!r.bypassed).then(|| {
         let at = r.depth.mul_add(0.5, 0.5);
-        bar = bar.modulated(ModReach::new(at.min(0.5), at.max(0.5)).with_color(color));
-    }
-    let bar = bar.el(ui, t);
-    if depth.changed {
+        ModReach::new(at.min(0.5), at.max(0.5)).with_color(color)
+    });
+    let mut depth = f64::from(r.depth);
+    let mut v = ScalarValue::new(id("-depth"), &mut depth, -1.0..=1.0)
+        .label("")
+        .description(format!("{} to {}", r.source, r.target))
+        .default(0.0)
+        .bipolar(true)
+        .format(|v| format_depth_percent(v as f32, ModPolarity::Bipolar))
+        .parse(|s| typed(s, 100.0))
+        .widest_text("-100%");
+    let bar = ui::param(ui, t, ParamKind::Bar, &mut v, reach);
+    drop(v);
+    if bar.changed {
         state.mod_selected_route = Some(route);
         emit_edit(
             out,
@@ -785,52 +755,58 @@ fn route_row(
             EditOp::SetModRouteDepth {
                 group,
                 route,
-                depth: depth.value as f32,
+                depth: depth as f32,
             },
         );
     }
-    let (on, on_hit) = if r.bypassed {
-        kit_btn_ghost(ui, t, id("-byp"), "Off")
-    } else {
-        kit_btn_soft(ui, t, id("-byp"), "On")
-    };
-    if on_hit {
-        let bypassed = !r.bypassed;
+    let mut on = !r.bypassed;
+    let shown = if on { "On" } else { "Off" };
+    let on_cell = ui::switch(ui, t, id("-byp"), SwitchKind::Plain, shown, &mut on, true);
+    if on_cell.changed {
         let op = EditOp::SetModRouteBypass {
             group,
             route,
-            bypassed,
+            bypassed: !on,
         };
         emit_edit(out, part, 0, op);
     }
-    let (del, del_hit) = kit_btn_danger(ui, t, id("-del"), "\u{d7}");
-    if del_hit {
+    let del = ui::press(
+        ui,
+        t,
+        id("-del"),
+        Some(Icon::Close),
+        "Remove route",
+        PressTone::Danger,
+    );
+    if del.changed {
         emit_edit(out, part, 0, EditOp::RemoveModRoute { group, route });
     }
 
-    let ink = if r.bypassed { Tone::Dim } else { Tone::Ink };
-    let cell = |els: Vec<El>, id: String, says: String| {
-        strip_nowrap(t, els)
-            .pad((t.space.m, 0.0))
+    let tone = if r.bypassed {
+        TextTone::Secondary
+    } else {
+        TextTone::Primary
+    };
+    let cell = |name: &str, id: String, says: String| {
+        row![ui::text(t, name, TextSize::Body, tone)]
+            .align(Align::Center)
+            .h(CONTROL)
             .id(id)
             .control(a11y_button(says))
     };
     let source = cell(
-        vec![mark(t, color), caption(t, &r.source, ink)],
+        &r.source,
         id(""),
         format!("Route {} to {}", r.source, r.target),
     );
-    let target = cell(
-        vec![caption(t, &r.target, ink)],
-        id("-tgt"),
-        format!("Destination {}", r.target),
-    );
-    let line = columns(t, [source, bar, target, on, del]);
-    if picked {
-        Skin::control(Emphasis::Tonal).apply(t, line)
-    } else {
-        line
-    }
+    let target = cell(&r.target, id("-tgt"), format!("Destination {}", r.target));
+    matrix_line(
+        t,
+        &id("-row"),
+        (picked, Some(color)),
+        [source, bar.el, target],
+        [on_cell.el, del.el],
+    )
 }
 
 /// Whether the engine runs this source through the expression curve.
@@ -840,99 +816,127 @@ fn is_expression(source: &str) -> bool {
 
 /// How the picked route's source reaches its destination. Aftertouch and slide share one curve that
 /// can be drawn; every other source passes through straight.
-fn remap(
+fn response(
     ui: &mut Ui,
     t: &Tokens,
     cx: Ctx,
     snap: &EditorSnapshot,
-    height: f32,
     state: &mut WorkbenchUiState,
     out: &mut Vec<Action>,
 ) -> El {
     let picked = picked_route(cx, state);
-    let mut names = vec![caption(t, "Response", Tone::Dim)];
-    let mut header_end = Vec::new();
-    match picked {
-        Some(r) => {
-            names.extend([
-                title(t, &r.source),
-                mono(t, "→", Tone::Dim),
-                title(t, &r.target),
-            ]);
-            let badge_id = format!("ed-{}-mod-resp-depth-{}", cx.part, r.index);
-            let tip = format!(
-                "{} to {}: {} (drag depth, right-click remove)",
-                r.source,
-                r.target,
-                format_depth_percent(r.depth, ModPolarity::Bipolar)
-            );
-            let spec = ModDepthBadge::new(&badge_id, r.depth)
-                .polarity(ModPolarity::Bipolar)
-                .tone_slot(source_slot(&r.source))
-                .tooltip(Some(&tip))
-                .a11y_label(&r.source)
-                .selected(true)
-                .audible(!r.bypassed);
-            let (badge, action) = mod_depth_badge(ui, t, &spec);
-            match action {
-                ModBadgeAction::SetDepth(depth) | ModBadgeAction::CommitDepth(depth) => {
-                    emit_edit(
-                        out,
-                        cx.part,
-                        drag_tx_id(cx.part, 31, cx.grp, r.index),
-                        EditOp::SetModRouteDepth {
-                            group: cx.grp,
-                            route: r.index,
-                            depth,
-                        },
-                    );
-                }
-                ModBadgeAction::Remove => {
-                    emit_edit(
-                        out,
-                        cx.part,
-                        0,
-                        EditOp::RemoveModRoute {
-                            group: cx.grp,
-                            route: r.index,
-                        },
-                    );
-                }
-                ModBadgeAction::None | ModBadgeAction::Inspect => {}
-            }
-            header_end.push(badge);
-        }
-        None => names.push(title(t, "Aftertouch, Slide")),
-    }
-    let head = header(t, names, header_end);
-    let drawn = picked.is_none_or(|r| is_expression(&r.source));
-    let room = height
-        - t.size.control * 2.0
-        - t.space.xs
-        - t.stroke.hairline * 2.0
-        - t.rhythm().pair * 2.0;
+    let name = picked.map_or_else(
+        || "Aftertouch, Slide".to_owned(),
+        |r| format!("{} to {}", r.source, r.target),
+    );
+    let badge = picked.map_or_else(|| row([]), |r| depth_badge(ui, t, cx, r, out));
+    let head = ui::head(
+        t,
+        Plane::Panel,
+        strip_nowrap(
+            t,
+            [
+                fact(t, "Response").shrink(0),
+                ui::text(t, &name, TextSize::Body, TextTone::Primary).tip(name),
+            ],
+        ),
+        badge,
+    );
     let ink = picked.map_or_else(|| t.tone(Tone::Dim), |r| source_color(t, &r.source));
+    let drawn = picked.is_none_or(|r| is_expression(&r.source));
     let (screen, foot) = if drawn {
-        response_editor(ui, t, cx.part, snap, ink, room, state, out)
+        response_editor(ui, t, cx.part, snap, ink, state, out)
     } else {
         (
-            plot(t, ink, vec![(0.0, 1.0), (1.0, 0.0)], 1.0, room),
-            strip_nowrap(t, [caption(t, "Straight", Tone::Dim)])
-                .justify(Justify::Center)
-                .h(t.size.control),
+            curve_plot(t, ink, vec![(0.0, 1.0), (1.0, 0.0)], 1.0),
+            row![fact(t, "Straight")].center().h(CONTROL),
         )
     };
-    col![head, rule(), well(t, [screen]), rule(), foot].align(Align::Stretch)
+    let canvas = ui::region(t, Plane::Well, inset(screen).grow(1.0).min_h(0));
+    ui::region(
+        t,
+        Plane::Panel,
+        ui::down(t, [head, canvas.flex(1.0).min_h(0), foot.shrink(0)]).grow(1.0),
+    )
 }
 
-#[allow(clippy::too_many_arguments)]
+/// The picked route's depth, to drag beside its curve; a right click removes the route.
+fn depth_badge(ui: &mut Ui, t: &Tokens, cx: Ctx, r: &EditorModRoute, out: &mut Vec<Action>) -> El {
+    let (group, route) = (cx.grp, r.index);
+    let id = format!("ed-{}-mod-resp-depth-{route}", cx.part);
+    let tip = format!(
+        "{} to {}: {} (drag depth, right-click remove)",
+        r.source,
+        r.target,
+        format_depth_percent(r.depth, ModPolarity::Bipolar)
+    );
+    let spec = ModDepthBadge::new(&id, r.depth)
+        .polarity(ModPolarity::Bipolar)
+        .tone_slot(source_slot(&r.source))
+        .tooltip(Some(&tip))
+        .a11y_label(&r.source)
+        .selected(true)
+        .audible(!r.bypassed);
+    let (badge, action) = mod_depth_badge(ui, t, &spec);
+    match action {
+        ModBadgeAction::SetDepth(depth) | ModBadgeAction::CommitDepth(depth) => emit_edit(
+            out,
+            cx.part,
+            drag_tx_id(cx.part, 31, group, route),
+            EditOp::SetModRouteDepth {
+                group,
+                route,
+                depth,
+            },
+        ),
+        ModBadgeAction::Remove => {
+            emit_edit(out, cx.part, 0, EditOp::RemoveModRoute { group, route });
+        }
+        ModBadgeAction::None | ModBadgeAction::Inspect => {}
+    }
+    badge
+}
+
+fn curve_plot(t: &Tokens, ink: Color, curve: Vec<(f64, f64)>, zero: f32) -> El {
+    let quarters = vec![0.25, 0.5, 0.75];
+    plot(t, ink)
+        .curve(curve)
+        .grid(quarters.clone(), quarters)
+        .zero(zero)
+        .el()
+}
+
+/// The pointer in the curve `id`, and the curve's own box.
+fn pointer_in(ui: &Ui, id: &str) -> Option<(Point, GeomRect)> {
+    let (rect, p) = ui.rect(id).zip(ui.last_pointer())?;
+    Some((
+        Point::new(p.x - rect.x, p.y - rect.y),
+        GeomRect::new(0.0, 0.0, rect.w, rect.h),
+    ))
+}
+
+/// Points of `model` for a plot: its y runs up, as `CurveSurface` reads the pointer; the plot's down.
+fn model_points(model: &CurveModel, steps: usize) -> Vec<(f64, f64)> {
+    (0..=steps)
+        .map(|i| {
+            let x = i as f32 / steps as f32;
+            let y = model.eval(x).clamp(0.0, 1.0);
+            (f64::from(x), f64::from(1.0 - y))
+        })
+        .collect()
+}
+
+fn model_nodes(t: &Tokens, model: &CurveModel, lit: Option<usize>) -> El {
+    let at = |k: &Knot| (k.x.clamp(0.0, 1.0), (1.0 - k.y).clamp(0.0, 1.0));
+    nodes(t, model.knots().iter().map(at).collect(), Tone::Ink, lit)
+}
+
 fn response_editor(
     ui: &mut Ui,
     t: &Tokens,
     part: usize,
     snap: &EditorSnapshot,
     ink: Color,
-    height: f32,
     state: &mut WorkbenchUiState,
     out: &mut Vec<Action>,
 ) -> (El, El) {
@@ -942,15 +946,7 @@ fn response_editor(
     }
 
     let curve_id = format!("ed-{part}-mod-shaper-curve");
-    let curve_rect = ui.rect(&curve_id);
-    let place = curve_rect.and_then(|rect| {
-        ui.last_pointer().map(|p| {
-            (
-                Point::new(p.x - rect.x, p.y - rect.y),
-                GeomRect::new(0.0, 0.0, rect.w, rect.h),
-            )
-        })
-    });
+    let place = pointer_in(ui, &curve_id);
     let edited = state.mod_shaper_surface.points(
         ui,
         &curve_id,
@@ -975,45 +971,24 @@ fn response_editor(
     // A preset is lit while the curve still is that preset.
     let now = sample_mpe_5(&state.mod_shaper_model);
     let presets = SHAPER_PRESETS.map(|(key, name, points)| {
-        let lit = now.iter().zip(points).all(|(a, b)| (a - b).abs() < 5e-3);
+        let mut lit = now.iter().zip(points).all(|(a, b)| (a - b).abs() < 5e-3);
         let id = format!("ed-{part}-mod-curve-{key}");
-        let (el, hit) = if lit {
-            kit_btn_soft(ui, t, id, name)
-        } else {
-            kit_btn_ghost(ui, t, id, name)
-        };
-        if hit {
+        let cell = ui::switch(ui, t, id, SwitchKind::Plain, name, &mut lit, true);
+        if cell.changed {
             state.mod_shaper_model = mpe_to_curve(points);
             emit_edit(out, part, 0, EditOp::SetMpeCurve { points });
         }
-        el
+        cell.el.flex(1.0).min_w(0)
     });
 
-    // Bottom-up Y mapping (y=0 bottom, y=1 top) aligned 1:1 with `CurveSurface` hit testing.
-    let pts: Vec<(f64, f64)> = (0..=64)
-        .map(|i| {
-            let x = i as f32 / 64.0;
-            let y = state.mod_shaper_model.eval(x).clamp(0.0, 1.0);
-            (f64::from(x), f64::from(1.0 - y))
-        })
-        .collect();
-
-    let shaper_plot = plot(t, ink, pts, 1.0, height)
+    let model = &state.mod_shaper_model;
+    let line = curve_plot(t, ink, model_points(model, RESPONSE_STEPS), 1.0)
         .id(&curve_id)
         .control(A11y::new("Modulation transfer shaper curve", "slider"));
-
-    let knot_pts: Vec<(f32, f32)> = state
-        .mod_shaper_model
-        .knots()
-        .iter()
-        .map(|k| (k.x.clamp(0.0, 1.0), (1.0 - k.y).clamp(0.0, 1.0)))
-        .collect();
-    let lit_knot = state.mod_shaper_surface.state.selected.first().copied();
-    let knot_handles = nodes(t, knot_pts, Tone::Ink, lit_knot);
-
+    let lit = state.mod_shaper_surface.state.selected.first().copied();
     (
-        stack![shaper_plot, knot_handles].w(Len::Fill),
-        split(t, presets),
+        stack![line, model_nodes(t, model, lit)],
+        ui::across(t, presets),
     )
 }
 
@@ -1046,23 +1021,26 @@ fn destinations(
             // Nothing armed: the line that adds a route takes this destination.
             state.mod_add_tgt_idx = i;
         }
-        let emphasis = match (&armed, over) {
-            (Some(_), true) => Some(Emphasis::Ink),
-            (Some(_), false) => Some(Emphasis::Tonal),
-            (None, _) => None,
+        // While a modulator is armed every destination is raised, and the one under it is framed.
+        let (plane, tone) = if armed.is_some() {
+            (Plane::Control, TextTone::Primary)
+        } else {
+            (Plane::Panel, TextTone::Secondary)
         };
-        let ink = match emphasis {
-            Some(Emphasis::Ink) => Tone::OnAccent,
-            Some(_) => Tone::Ink,
-            None => Tone::Dim,
-        };
-        let cell = strip_nowrap(t, [caption(t, target, ink)]).justify(Justify::Center);
-        let cell = match emphasis {
-            Some(e) => Skin::control(e).apply(t, cell),
-            None => cell,
+        let name = row![ui::text(t, target, TextSize::Caption, tone)]
+            .center()
+            .h(CONTROL);
+        let cell = ui::region(t, plane, name);
+        let cell = if over && armed.is_some() {
+            ui::framed(t, cell)
+        } else {
+            cell
         };
         cells.push(
-            cell.id(&id)
+            cell.flex(1.0)
+                .min_w(0)
+                .id(&id)
+                .cursor(Cursor::Pointer)
                 .control(a11y_button(format!("Modulation target {target}"))),
         );
     }
@@ -1072,17 +1050,17 @@ fn destinations(
     // One row where the names fit, two where they do not.
     let wide = ui
         .rect(format!("ed-{part}-mod-dock"))
-        .is_some_and(|r| r.w > t.size.control * 4.5 * MOD_TARGETS.len() as f32);
+        .is_some_and(|r| r.w > CONTROL * 4.0 * MOD_TARGETS.len() as f32);
     let rest = if wide {
         Vec::new()
     } else {
         cells.split_off(MOD_TARGETS.len() / 2)
     };
-    let mut rows = vec![split(t, cells)];
+    let mut rows = vec![ui::across(t, cells)];
     if !rest.is_empty() {
-        rows.push(split(t, rest));
+        rows.push(ui::across(t, rest));
     }
-    vhair(rows)
+    ui::down(t, rows).shrink(0)
 }
 
 /// A modulator's handle: pull it onto a destination, or click it and then the destination.
@@ -1106,26 +1084,17 @@ fn handle(
         state.mod_drag_source = (!disarm).then(|| source.to_owned());
     }
     let armed = state.mod_drag_source.as_deref() == Some(source);
-    let ink = if armed { Tone::OnAccent } else { Tone::Ink };
-    let el = strip_nowrap(
+    let name = ui::text(t, source, TextSize::Body, TextTone::Primary);
+    let el = ui::item(
         t,
-        [
-            mark(t, source_color(t, source)),
-            caption(t, source, ink),
-            spacer(),
-            caption(t, "+", if armed { Tone::OnAccent } else { Tone::Dim }),
-        ],
-    )
-    .pad((t.space.m, 0.0))
-    .h(t.size.control)
-    .min_w(0);
-    let el = if armed {
-        Skin::control(Emphasis::Ink).apply(t, el)
-    } else {
-        el
-    };
-    el.id(&id)
-        .control(a11y_button(format!("Modulation source {source}")))
+        &id,
+        armed,
+        Some(source_color(t, source)),
+        name,
+        fact(t, "+"),
+    );
+    let el = if armed { ui::framed(t, el) } else { el };
+    el.control(a11y_button(format!("Modulation source {source}")))
 }
 
 /// Every modulator side by side: those with a shape as cards, the played ones as a list.
@@ -1135,7 +1104,6 @@ fn dock(
     t: &Tokens,
     cx: Ctx,
     env: &EditorEnvelope,
-    screen: f32,
     state: &mut WorkbenchUiState,
     studio: &mut ModStudioState,
     popups: &mut Vec<El>,
@@ -1144,71 +1112,80 @@ fn dock(
     let part = cx.part;
     // Equal cards across the dock; past their least width the dock scrolls.
     let lfos = cx.lfos.len().clamp(1, MAX_LFOS);
-    let list = t.size.control * 7.0;
-    let across = ui
+    let room = ui
         .rect(format!("ed-{part}-mod-dock-scroll"))
         .map_or(0.0, |r| r.w);
     let seams = HAIR * (lfos + 1) as f32;
-    let wide = ((across - list - seams) / (lfos + 1) as f32).max(t.size.control * 8.0);
-    let look = Card { wide, screen };
-    let card = |el: El| el.w(wide).shrink(0);
+    let wide = ((room - PLAYED - seams) / (lfos + 1) as f32)
+        .floor()
+        .max(CONTROL * 8.0);
+    let card = |el: El| {
+        ui::region(t, Plane::Panel, el.grow(1.0).min_h(0))
+            .w(wide)
+            .shrink(0)
+    };
     let mut cards: Vec<El> = Vec::new();
     for i in 0..lfos {
         cards.push(card(lfo_card(
-            ui, t, cx, i, look, state, studio, popups, out,
+            ui, t, cx, i, wide, state, studio, popups, out,
         )));
-        cards.push(seam());
     }
-    cards.push(card(env_card(ui, t, cx, env, look, state, studio, out)));
-    cards.push(seam());
+    cards.push(card(env_card(ui, t, cx, env, state, studio, out)));
 
     let mut played: Vec<El> = Vec::new();
     for name in played_sources(cx) {
         played.push(handle(ui, t, cx, &name, state, studio));
     }
-    cards.push(
-        plane(t, Role::Group, vhair(played))
-            .max_h(screen + t.rhythm().pair * 2.0 + (t.size.control + HAIR) * 3.0)
-            .scroll_y()
-            .id(format!("ed-{part}-mod-played-scroll"))
-            .grow(1)
-            .min_w(list),
-    );
+    let played = ui::down(t, played)
+        .flex(1.0)
+        .min_h(0)
+        .scroll_y()
+        .id(format!("ed-{part}-mod-played-scroll"));
+    cards.push(ui::region(t, Plane::Panel, played).flex(1.0).min_w(PLAYED));
 
-    let mut end = Vec::new();
-    if (1..MAX_LFOS).contains(&cx.lfos.len()) {
-        let (el, hit) = kit_btn_ghost(ui, t, format!("ed-{part}-mod-lfo-add"), "+ LFO");
-        if hit {
+    let end = if (1..MAX_LFOS).contains(&cx.lfos.len()) {
+        let add = ui::press(
+            ui,
+            t,
+            format!("ed-{part}-mod-lfo-add"),
+            None,
+            "+ LFO",
+            PressTone::Quiet,
+        );
+        if add.changed {
             add_lfo(cx, 0, out);
         }
-        end.push(el);
-    }
+        add.el
+    } else {
+        row([])
+    };
     let hint = state.mod_drag_source.as_ref().map_or_else(
-        || caption(t, "Pull one onto a destination", Tone::Dim),
-        |s| caption(t, format!("{s}: pick a destination"), Tone::Ink),
+        || fact(t, "Pull one onto a destination"),
+        |s| {
+            let hint = format!("{s}: pick a destination");
+            ui::text(t, hint, TextSize::Caption, TextTone::Primary)
+        },
     );
-    col![
-        header(t, [title(t, "Modulators"), hint], end),
-        rule(),
-        row(cards)
-            .align(Align::Stretch)
-            .scroll_x()
-            .id(format!("ed-{part}-mod-dock-scroll"))
-    ]
-    .align(Align::Stretch)
-}
-
-/// The room of one card, and of the curve in it.
-#[derive(Clone, Copy)]
-struct Card {
-    wide: f32,
-    screen: f32,
+    let title = ui::text(t, "Modulators", TextSize::Body, TextTone::Primary).shrink(0);
+    ui::down(
+        t,
+        [
+            ui::head(t, Plane::Panel, strip_nowrap(t, [title, hint]), end),
+            ui::across(t, cards)
+                .grow(1.0)
+                .min_h(CONTROL * 8.0)
+                .scroll_x()
+                .id(format!("ed-{part}-mod-dock-scroll")),
+        ],
+    )
 }
 
 /// A card's first line: the handle, then what the modulator has to pick.
-fn card_head(t: &Tokens, handle: El, end: Vec<El>) -> El {
-    let head = strip_nowrap(t, [handle.grow(1).min_w(0)].into_iter().chain(end));
-    plane(t, Role::Group, head.h(t.size.control))
+fn card_head(handle: El, end: impl IntoIterator<Item = El>) -> El {
+    row([handle.flex(1.0).min_w(0)].into_iter().chain(end))
+        .align(Align::Stretch)
+        .h(CONTROL)
+        .shrink(0)
 }
 
 fn add_lfo(cx: Ctx, wave: u8, out: &mut Vec<Action>) {
@@ -1275,53 +1252,42 @@ fn shape_picker(
         (before + n - 1) % n
     };
     let next_idx = if before >= n { 0 } else { (before + 1) % n };
-    let mut arrow = |icon: Icon, name: &str, to: usize| {
-        let key = format!("{id}-{name}");
-        if activated(ui, &key) {
+    let mut arrow = |icon: Icon, way: &str, to: usize| {
+        let key = format!("{id}-{way}");
+        let name = format!("{way} shape");
+        let r = ui::press(ui, t, key, Some(icon), &name, PressTone::Quiet);
+        if r.changed {
             *shape = to;
             studio.lfo_preset_menu = None;
         }
-        row![kit::glyph(icon, MICRO, secondary(), false)]
-            .center()
-            .w(t.size.control * 0.75)
-            .h(t.size.control)
-            .shrink(0)
-            .id(&key)
-            .control(a11y_button(format!("{name} shape")))
+        r.el
     };
     let prev = arrow(Icon::Left, "previous", prev_idx);
     let next = arrow(Icon::Right, "next", next_idx);
 
-    let hit = activated(ui, id);
-    let trigger = Skin::control(Emphasis::Tonal)
-        .apply(
-            t,
-            strip_nowrap(
-                t,
-                [
-                    caption(t, shown, Tone::Ink),
-                    kit::glyph(Icon::Down, MICRO, secondary(), false),
-                ],
-            )
-            .pad((t.space.s, 0.0))
-            .h(t.size.control),
-        )
+    if activated(ui, id) {
+        let open = studio.lfo_preset_menu == Some(at);
+        studio.lfo_preset_menu = (!open).then_some(at);
+    }
+    let face = strip_nowrap(
+        t,
+        [
+            ui::text(t, shown, TextSize::Body, TextTone::Primary),
+            glyph(Icon::Down, MICRO, Fill::from(t.tone(Tone::Dim)), false),
+        ],
+    )
+    .pad((SPACE, 0.0))
+    .h(CONTROL);
+    let trigger = ui::region(t, Plane::Well, face)
         .shrink(0)
         .id(id)
         .cursor(Cursor::Pointer)
         .control(a11y_button(format!("LFO preset {shown}")));
-    if hit {
-        studio.lfo_preset_menu = if studio.lfo_preset_menu == Some(at) {
-            None
-        } else {
-            Some(at)
-        };
-    }
 
     let mut open = studio.lfo_preset_menu == Some(at);
-    let (menu_el, picked) = action_menu_at(
+    let (menu, picked) = action_menu_at(
         ui,
-        t,
+        &ui::menu(t),
         id,
         MenuPlace::default().columns(2),
         &mut open,
@@ -1335,17 +1301,15 @@ fn shape_picker(
         studio.lfo_preset_menu = None;
     }
     if open {
-        popups.push(menu_el);
+        popups.push(framed_menu(t, menu, id));
     }
 
-    (
-        if arrows {
-            strip_nowrap(t, [prev, trigger, next]).shrink(0)
-        } else {
-            trigger
-        },
-        *shape != before,
-    )
+    let el = if arrows {
+        row![prev, trigger, next].shrink(0)
+    } else {
+        trigger
+    };
+    (el, *shape != before)
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -1354,7 +1318,7 @@ fn lfo_card(
     t: &Tokens,
     cx: Ctx,
     at: usize,
-    look: Card,
+    wide: f32,
     state: &mut WorkbenchUiState,
     studio: &mut ModStudioState,
     popups: &mut Vec<El>,
@@ -1364,34 +1328,34 @@ fn lfo_card(
     let name = format!("LFO {}", at + 1);
     let grip = handle(ui, t, cx, &name, state, studio);
     let Some(lfo) = cx.lfos.get(at) else {
-        let (el, hit) = kit_btn_soft(ui, t, format!("ed-{part}-mod-lfo-{at}-new"), "Add");
-        if hit {
+        let id = format!("ed-{part}-mod-lfo-{at}-new");
+        let add = ui::press(ui, t, id, None, "Add", PressTone::Primary);
+        if add.changed {
             add_lfo(cx, 0, out);
         }
-        return col![card_head(t, grip, vec![el]), rule()].align(Align::Stretch);
+        return col![card_head(grip, [add.el])].align(Align::Stretch);
     };
     let id = |what: &str| format!("ed-{part}-mod-lfo-{at}-{what}");
     let lfo_key = (cx.grp, lfo.index);
     let non_curve = is_shapeless(lfo.wave);
+    let ink = source_color(t, &name);
 
     // Sync local CurveSurface model from snapshot whenever the snapshot's LFO curve changes
     // (never overwriting while the user is actively dragging a knot or tension bow).
     let snap_hash = hash_lfo_curve(lfo);
-    let entry = state.lfo_curves.entry(lfo_key).or_insert_with(|| {
-        let knots = if lfo.curve.len() >= 2 {
-            lfo.curve.clone()
+    let from_snap = || {
+        if lfo.curve.len() >= 2 {
+            editor_knots_to_model(&lfo.curve)
         } else {
-            lfo_fallback_knots(lfo.wave)
-        };
-        LfoCurveState::new(editor_knots_to_model(&knots), snap_hash)
-    });
+            editor_knots_to_model(&lfo_fallback_knots(lfo.wave))
+        }
+    };
+    let entry = state
+        .lfo_curves
+        .entry(lfo_key)
+        .or_insert_with(|| LfoCurveState::new(from_snap(), snap_hash));
     if entry.snap_hash != snap_hash && !entry.surface.state.is_dragging() {
-        let knots = if lfo.curve.len() >= 2 {
-            lfo.curve.clone()
-        } else {
-            lfo_fallback_knots(lfo.wave)
-        };
-        entry.model = editor_knots_to_model(&knots);
+        entry.model = from_snap();
         entry.snap_hash = snap_hash;
     }
 
@@ -1401,14 +1365,7 @@ fn lfo_card(
     let curve_id = id("curve");
     let mut curve_edited = false;
     if !non_curve {
-        let place = ui.rect(&curve_id).and_then(|rect| {
-            ui.last_pointer().map(|p| {
-                (
-                    Point::new(p.x - rect.x, p.y - rect.y),
-                    GeomRect::new(0.0, 0.0, rect.w, rect.h),
-                )
-            })
-        });
+        let place = pointer_in(ui, &curve_id);
         let edited = entry.surface.points(
             ui,
             &curve_id,
@@ -1471,20 +1428,24 @@ fn lfo_card(
         &mut shape,
         shown,
         preset_count + 2,
-        look.wide > t.size.control * 11.0,
+        wide > CONTROL * 11.0,
         studio,
         popups,
     );
     let mut mode = usize::from(!lfo.free_clock);
-    let mode_seg = segmented(ui, t, &id("mode"), &mut mode, &LFO_MODE_LABELS)
-        .neutral()
-        .fill();
-    let mode_changed = mode_seg.changed();
+    let (mode_el, mode_changed) = choice(ui, t, &id("mode"), &mut mode, &LFO_MODE_LABELS);
 
     let mut end = vec![picker];
     if cx.lfos.len() > 1 {
-        let (el, hit) = kit_btn_danger(ui, t, id("del"), "\u{d7}");
-        if hit {
+        let del = ui::press(
+            ui,
+            t,
+            id("del"),
+            Some(Icon::Close),
+            "Remove LFO",
+            PressTone::Danger,
+        );
+        if del.changed {
             for &group in cx.targets {
                 let op = EditOp::RemoveLfo {
                     group,
@@ -1493,39 +1454,31 @@ fn lfo_card(
                 emit_edit(out, part, 0, op);
             }
         }
-        end.push(el);
+        end.push(del.el);
     }
 
-    let (rate, rate_val, rate_changed) = scalar_box(
-        ui,
-        t,
-        id("freq"),
-        ("Rate", "Rate"),
-        f64::from(lfo.rate_hz),
-        (0.05, 20.0, 2.0),
-        &format!("{:.2} Hz", lfo.rate_hz),
-        None,
-    );
-    let (phase, phase_val, phase_changed) = scalar_box(
-        ui,
-        t,
-        id("phase"),
-        ("Phase", "Phase"),
-        f64::from(lfo.phase),
-        (0.0, 1.0, 0.0),
-        &format!("{:.0}\u{b0}", lfo.phase.rem_euclid(1.0) * 360.0),
-        None,
-    );
-    let (fade, fade_val, fade_changed) = scalar_box_tapered(
-        ui,
-        t,
-        id("fade"),
-        ("Fade", "Fade"),
-        f64::from(lfo.fade_ms),
-        (5000.0, 0.0),
-        &format!("{:.0} ms", lfo.fade_ms),
-        None,
-    );
+    let mut rate_hz = f64::from(lfo.rate_hz);
+    let mut v = ScalarValue::new(id("freq"), &mut rate_hz, 0.05..=20.0)
+        .label("Rate")
+        .default(2.0)
+        .taper(Taper::Log)
+        .unit(" Hz")
+        .widest_text("20.00 Hz");
+    let rate = ui::param(ui, t, ParamKind::Box, &mut v, None);
+    drop(v);
+    let mut turn = f64::from(lfo.phase);
+    let mut v = ScalarValue::new(id("phase"), &mut turn, 0.0..=1.0)
+        .label("Phase")
+        .default(0.0)
+        .format(|v| format!("{:.0}\u{b0}", v.rem_euclid(1.0) * 360.0))
+        .parse(|s| typed(s, 360.0))
+        .widest_text("360\u{b0}");
+    let phase = ui::param(ui, t, ParamKind::Box, &mut v, None);
+    drop(v);
+    let mut fade_ms = f64::from(lfo.fade_ms);
+    let mut v = time(id("fade"), &mut fade_ms, 5000.0, 0.0).label("Fade");
+    let fade = ui::param(ui, t, ParamKind::Box, &mut v, None);
+    drop(v);
 
     let mut picked_curve_preset = false;
     if picker_changed && let Some(preset) = LFO_CURVE_PRESETS.get(shape) {
@@ -1552,7 +1505,7 @@ fn lfo_card(
         Some(1) if picker_changed => Some(SMOOTH_RANDOM),
         _ => None,
     };
-    if picked_random.is_some() || mode_changed || rate_changed || phase_changed || fade_changed {
+    if picked_random.is_some() || mode_changed || rate.changed || phase.changed || fade.changed {
         let wave = picked_random.unwrap_or(lfo.wave);
         for &group in cx.targets {
             emit_edit(
@@ -1563,20 +1516,19 @@ fn lfo_card(
                     group,
                     lfo: lfo.index,
                     wave,
-                    rate_hz: rate_val as f32,
-                    fade_ms: fade_val as f32,
-                    phase: phase_val as f32,
+                    rate_hz: rate_hz as f32,
+                    fade_ms: fade_ms as f32,
+                    phase: turn as f32,
                     free_clock: mode == 0,
                 },
             );
         }
     }
 
-    let room = look.screen;
     let screen = if non_curve && !picked_curve_preset && !curve_edited {
         if matches!(lfo.wave, 6 | 7) {
-            let msg = format!("{} — pick a preset to draw", lfo.wave_name);
-            col![caption(t, msg, Tone::Dim)].center().h(room)
+            let msg = format!("{shown}: pick a preset to draw");
+            col![fact(t, &msg)].center()
         } else {
             let sample = (0..=PLOT_STEPS)
                 .map(|i| {
@@ -1585,77 +1537,78 @@ fn lfo_card(
                     (f64::from(x), f64::from(y))
                 })
                 .collect();
-            plot(t, source_color(t, &name), sample, 0.5, room)
+            curve_plot(t, ink, sample, 0.5)
                 .tip("Random: never the same twice. Pick a preset to draw a shape")
         }
     } else {
-        // Bottom-up Y mapping (y=0 bottom, y=1 top) aligned 1:1 with `CurveSurface` hit testing.
-        let curve: Vec<(f64, f64)> = (0..=PLOT_STEPS)
-            .map(|i| {
-                let x = i as f32 / PLOT_STEPS as f32;
-                let y = entry.model.eval(x).clamp(0.0, 1.0);
-                (f64::from(x), f64::from(1.0 - y))
-            })
-            .collect();
-        let cursor = if entry.surface.state.is_dragging() {
-            Cursor::Grabbing
-        } else if entry.surface.state.hot_knot.is_some()
-            || entry.surface.state.hot_segment.is_some()
-        {
-            Cursor::Pointer
-        } else {
-            Cursor::Crosshair
-        };
-        let lfo_plot = plot(t, source_color(t, &name), curve, 0.5, room)
-            .id(&curve_id)
-            .cursor(cursor)
-            .tip("Drag knots or segments; double-click to add/delete; right-click segment to cycle mode")
-            .control(A11y::new(format!("{name} MSEG curve"), "slider"));
-
-        let knot_pts: Vec<(f32, f32)> = entry
-            .model
-            .knots()
-            .iter()
-            .map(|k| (k.x.clamp(0.0, 1.0), (1.0 - k.y).clamp(0.0, 1.0)))
-            .collect();
-        let lit_knot = entry
-            .surface
-            .state
-            .selected
-            .first()
-            .copied()
-            .or(entry.surface.state.hot_knot);
-        let knot_handles = nodes(t, knot_pts, Tone::Ink, lit_knot);
-
-        let mut layers = vec![lfo_plot];
-        let phase_x = lfo.phase.rem_euclid(1.0);
-        if phase_x > 1e-3 {
-            layers.push(
-                guide_line(
-                    Arc::from([(phase_x, 0.0), (phase_x, 1.0)]),
-                    t.tone(Tone::Dim),
-                    t.stroke.hairline,
-                    true,
-                )
-                .pass_through(),
-            );
-        }
-        layers.push(knot_handles);
-        stack(layers).w(Len::Fill)
+        lfo_canvas(t, &curve_id, &name, ink, entry, lfo.phase)
     };
-    col![
-        card_head(t, grip, end),
-        rule(),
-        well(t, [screen]).grow(1.0),
-        rule(),
-        split(t, [rate, phase]),
-        rule(),
-        split(t, [fade, mode_seg.el()])
-    ]
-    .align(Align::Stretch)
+    let screen = inset(screen);
+    let body = if wide > CONTROL * 12.0 {
+        let numbers = ui::down(t, [rate.el, phase.el, fade.el, mode_el]);
+        ui::rail(t, CONTROL * 4.75, numbers, screen)
+            .flex(1.0)
+            .min_h(0)
+    } else {
+        // Too narrow for a rail and a curve one can edit: the numbers stand two by two under it.
+        let half = |el: El| el.flex(1.0).min_w(0);
+        let canvas = ui::region(t, Plane::Well, screen.grow(1.0).min_h(0));
+        ui::down(
+            t,
+            [
+                canvas.flex(1.0).min_h(0),
+                ui::across(t, [half(rate.el), half(phase.el)]).shrink(0),
+                ui::across(t, [half(fade.el), half(mode_el)]).shrink(0),
+            ],
+        )
+        .flex(1.0)
+        .min_h(0)
+    };
+    ui::down(t, [card_head(grip, end), body])
+}
+
+/// The curve of an LFO to draw in: its line, where the cycle starts, and its knots.
+fn lfo_canvas(
+    t: &Tokens,
+    id: &str,
+    name: &str,
+    ink: Color,
+    curve: &LfoCurveState,
+    phase: f32,
+) -> El {
+    let hand = &curve.surface.state;
+    let cursor = if hand.is_dragging() {
+        Cursor::Grabbing
+    } else if hand.hot_knot.is_some() || hand.hot_segment.is_some() {
+        Cursor::Pointer
+    } else {
+        Cursor::Crosshair
+    };
+    let line = curve_plot(t, ink, model_points(&curve.model, PLOT_STEPS), 0.5)
+        .id(id)
+        .cursor(cursor)
+        .tip(
+            "Drag knots or segments; double-click to add/delete; right-click segment to cycle mode",
+        )
+        .control(A11y::new(format!("{name} MSEG curve"), "slider"));
+    let mut layers = vec![line];
+    let start = phase.rem_euclid(1.0);
+    if start > 1e-3 {
+        let guide = guide_line(
+            Arc::from([(start, 0.0), (start, 1.0)]),
+            t.tone(Tone::Dim),
+            t.stroke.hairline,
+            true,
+        );
+        layers.push(guide.pass_through());
+    }
+    let lit = hand.selected.first().copied().or(hand.hot_knot);
+    layers.push(model_nodes(t, &curve.model, lit));
+    stack(layers)
 }
 
 const PLOT_STEPS: usize = 256;
+const RESPONSE_STEPS: usize = 64;
 
 /// The amp envelope's outline: attack, hold, decay, a sustain of fixed width, release.
 fn env_outline(env: &EditorEnvelope) -> Vec<(f64, f64)> {
@@ -1679,13 +1632,11 @@ fn env_outline(env: &EditorEnvelope) -> Vec<(f64, f64)> {
     points
 }
 
-#[allow(clippy::too_many_arguments)]
 fn env_card(
     ui: &mut Ui,
     t: &Tokens,
     cx: Ctx,
     env: &EditorEnvelope,
-    look: Card,
     state: &mut WorkbenchUiState,
     studio: &mut ModStudioState,
     out: &mut Vec<Action>,
@@ -1694,35 +1645,31 @@ fn env_card(
     let mut next = *env;
     let mut changed = false;
     let mut boxes = Vec::with_capacity(5);
-    for (key, name, value, max, default) in [
-        ("a", "Attack", &mut next.attack_ms, 5000.0, 0.0),
-        ("h", "Hold", &mut next.hold_ms, 5000.0, 0.0),
-        ("d", "Decay", &mut next.decay_ms, 8000.0, 250.0),
-        ("s", "Sustain", &mut next.sustain, 1.0, 1.0),
-        ("r", "Release", &mut next.release_ms, 8000.0, 150.0),
+    for (key, short, name, value, max, default) in [
+        ("a", "A", "Attack", &mut next.attack_ms, 5000.0, 0.0),
+        ("h", "H", "Hold", &mut next.hold_ms, 5000.0, 0.0),
+        ("d", "D", "Decay", &mut next.decay_ms, 8000.0, 250.0),
+        ("s", "S", "Sustain", &mut next.sustain, 1.0, 1.0),
+        ("r", "R", "Release", &mut next.release_ms, 8000.0, 150.0),
     ] {
         let id = format!("ed-{part}-mod-env-{key}");
-        let (names, now) = ((&name[..1], name), f64::from(*value));
-        let (el, val, hit) = if key == "s" {
-            let text = format!("{:.0}%", now * 100.0);
-            scalar_box(ui, t, id, names, now, (0.0, max, default), &text, None)
+        let mut now = f64::from(*value);
+        let v = if key == "s" {
+            ScalarValue::new(id, &mut now, 0.0..=max)
+                .default(default)
+                .format(|v| format!("{:.0}%", v * 100.0))
+                .parse(|s| typed(s, 100.0))
         } else {
-            scalar_box_tapered(
-                ui,
-                t,
-                id,
-                names,
-                now,
-                (max, default),
-                &format!("{now:.0} ms"),
-                None,
-            )
+            time(id, &mut now, max, default)
         };
-        if hit {
-            *value = val as f32;
+        let mut v = v.label(short).description(name).widest_text("8000 ms");
+        let cell = ui::param(ui, t, ParamKind::Box, &mut v, None);
+        drop(v);
+        if cell.changed {
+            *value = now as f32;
             changed = true;
         }
-        boxes.push(el);
+        boxes.push(cell.el);
     }
     if changed {
         for &group in cx.targets {
@@ -1743,16 +1690,9 @@ fn env_card(
     }
     let grip = handle(ui, t, cx, MOD_SOURCES[2], state, studio);
     let ink = source_color(t, MOD_SOURCES[2]);
-    let tall = look.screen + (t.size.control + HAIR) * VALUE_LINES;
-    col![
-        card_head(t, grip, Vec::new()),
-        rule(),
-        beside_rail(
-            param_rail(t, false, boxes),
-            well(t, [plot(t, ink, env_outline(env), 0.96, tall)])
-        )
-    ]
-    .align(Align::Stretch)
+    let outline = curve_plot(t, ink, env_outline(env), 0.96).id(format!("ed-{part}-mod-env-curve"));
+    let rail = ui::rail(t, CONTROL * 3.75, ui::down(t, boxes), inset(outline));
+    ui::down(t, [card_head(grip, []), rail.flex(1.0).min_h(0)])
 }
 
 /// The cable in the hand, from the pulled modulator to the pointer.
@@ -1774,13 +1714,31 @@ fn pull_cable(ui: &Ui, t: &Tokens, part: usize, state: &WorkbenchUiState) -> El 
     cable_overlay(t, &[], preview())
 }
 
-/// Reads a typed number in display units (`scale` of them to one plain unit) as a normalized value.
-fn typed_norm(text: &str, scale: f64, lo: f64, hi: f64) -> Option<f64> {
+/// Reads a typed number in display units, `per` of them to one plain unit.
+pub(super) fn typed(text: &str, per: f64) -> Option<f64> {
     let number = text
         .trim()
         .trim_end_matches(|c: char| !c.is_ascii_digit() && c != '.');
-    let plain = number.parse::<f64>().ok()? / scale;
-    Some(((plain - lo) / (hi - lo)).clamp(0.0, 1.0))
+    number.parse::<f64>().ok().map(|n| n / per)
+}
+
+/// Reads a typed time in milliseconds: `250`, `250 ms`, `1.2 s`.
+fn typed_ms(text: &str) -> Option<f64> {
+    let seconds = text
+        .trim()
+        .strip_suffix('s')
+        .is_some_and(|s| !s.ends_with('m'));
+    typed(text, if seconds { 1e-3 } else { 1.0 })
+}
+
+/// A time from zero to `max` ms whose travel follows the cube root, so short times get most of it.
+fn time(id: String, ms: &mut f64, max: f64, default: f64) -> ScalarValue<'_> {
+    ScalarValue::new(id, ms, 0.0..=max)
+        .default(default)
+        .taper(Taper::CubeRoot)
+        .format(|v| format!("{v:.0} ms"))
+        .parse(typed_ms)
+        .widest_text("8000 ms")
 }
 
 fn mpe_to_curve(points: [f32; 5]) -> CurveModel {
@@ -2018,17 +1976,19 @@ mod tests {
 
     #[test]
     fn typed_readouts_round_trip_in_their_own_units() {
-        for (text, scale, lo, hi, plain) in [
-            ("-32%", 100.0, -1.0, 1.0, -0.32),
-            ("+78%", 100.0, -1.0, 1.0, 0.78),
-            ("90\u{b0}", 360.0, 0.0, 1.0, 0.25),
-            ("4.80 Hz", 1.0, 0.05, 20.0, 4.8),
+        for (text, per, plain) in [
+            ("-32%", 100.0, -0.32),
+            ("+78%", 100.0, 0.78),
+            ("90\u{b0}", 360.0, 0.25),
         ] {
-            let norm = typed_norm(text, scale, lo, hi).expect("a readout parses");
-            let back = lo + norm * (hi - lo);
+            let back = typed(text, per).expect("a readout parses");
             assert!((back - plain).abs() < 1e-9, "{text}: {back} vs {plain}");
         }
-        assert_eq!(typed_norm("Hz", 1.0, 0.0, 1.0), None);
+        assert_eq!(typed("Hz", 1.0), None);
+        for (text, ms) in [("250", 250.0), ("250 ms", 250.0), ("1.2 s", 1200.0)] {
+            let back = typed_ms(text).expect("a time parses");
+            assert!((back - ms).abs() < 1e-9, "{text}: {back} vs {ms}");
+        }
     }
 
     #[test]

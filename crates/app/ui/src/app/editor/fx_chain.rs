@@ -1,36 +1,39 @@
-//! Effects and buses: one flush strip of signals and buses over the selected effects rack.
+//! Effects and buses: a strip per group and bus over the rack of the picked one.
 //!
-//! - Channels: a column per signal (group) and bus with pan, level, solo, mute and routing.
-//! - Rack: drag-to-reorder slots (`MoveEffect`), then each loaded effect with its response plot,
-//!   computed from the live parameters, above its parameters.
+//! - Channels: the one channel strip, for each group and each bus.
+//! - Rack: flush slot tabs to pick, fill and reorder, then each loaded effect: its numbers beside a
+//!   response computed from them.
 //! - Inspector: the bus behind the selection, its insert slots and send levels.
 
 use std::f64::consts::{PI, TAU};
 use std::sync::Arc;
 
-use kontra_design::{ScalarVal as EditorVal, tally};
+use kontra_design::icons::Icon;
+use kontra_design::ui::{
+    self, ParamKind, Plane, PressTone, STRIP_CHROME, StripView, SwitchKind, TextSize, TextTone,
+};
+use kontra_design::{CONTROL, MARK, SPACE, TEXT, TIGHT, a11y_button};
 use kontra_protocol::edit::{
     EditOp, EditScope, EditorBus, EditorEffectSlot, EditorGroup, EditorParam, EditorRack,
     EditorSelection, EditorSnapshot,
 };
 use morf::prelude::*;
-use morf_kit::behavior::{Cx, Edit, Reorder, ReorderState, Target};
-use morf_kit::container::{cells, strip_nowrap};
-use morf_kit::{Ink, Role, Tokens, Tone, activated, insertion_bar, plate};
-use morf_kit_controls::{ToggleStyle, fader_meter, pan_wedges, power_toggle_btn, segmented};
-use morf_kit_data::{
-    BipolarMeter, ResponsePlotCanvas, bars, curve_filled, response_plot_canvas, ruler,
+use morf_kit::behavior::{Cx, Edit, Reorder, Target};
+use morf_kit::container::strip_nowrap;
+use morf_kit::{Ink, ModReach, ScalarValue, Tokens, Tone, activated, insertion_bar};
+use morf_kit_controls::{fader_meter, pan_bar, power_toggle_btn};
+use morf_kit_data::{BipolarMeter, bars, curve_filled, ruler};
+use morf_kit_mod::{
+    ModBadgeAction, ModDepthBadge, ModPolarity, format_depth_percent, mod_depth_badge,
 };
-use morf_kit_overlay::{MenuItem, MenuPlace, action_menu_at, heading, item, select, separator};
+use morf_kit_overlay::{MenuItem, MenuPlace, action_menu_at, heading, item, separator};
 
 use super::super::Action;
-use super::mapping_wave::{
-    beside_thumb, caption, columns, compact_drag, flush_well, head, head_h, icon_btn, mono, pairs,
-    panes, stacked, stage_height,
-};
+use super::mapping_wave::{beside_thumb, columns, pairs};
+use super::modulation::{CURVE_WASH, choice, framed_menu, plot, typed};
 use super::widgets::{
-    WorkbenchUiState, bus_color, cell_grid, drag_tx_id, effect_controls, emit_edit, format_pan,
-    is_q, kit_btn_danger, kit_btn_ghost, kit_btn_soft, kit_toggle, picked, plane, selected_group,
+    WorkbenchUiState, bus_color, drag_tx_id, emit_edit, format_pan, is_q, mod_ring_for_target,
+    selected_group, source_slot, strongest_mod_route,
 };
 use crate::meter;
 
@@ -58,8 +61,24 @@ const OUT_LABELS: [&str; 16] = [
     "st.12", "st.13", "st.14", "st.15", "st.16",
 ];
 
-const CURVE_SAMPLES: usize = 80;
+const CURVE_SAMPLES: usize = 240;
 const METER_TICKS: [f64; 4] = [-48.0, -24.0, -12.0, -6.0];
+
+/// The widths of a strip: every strip fits, or the name does. It has a line of effects and the
+/// shortest fader.
+const STRIP_W: [f32; 2] = [CONTROL * 3.0, CONTROL * 4.5];
+const STRIP_H: f32 = STRIP_CHROME + CONTROL * 4.0 + READOUT;
+/// The line of a fader's level.
+const READOUT: f32 = TEXT + TIGHT;
+/// The least width of a slot's tab: eight stand side by side in the smallest window.
+const TAB_W: f32 = CONTROL * 2.5;
+/// The rail of an effect's numbers, and how many it takes before they stand in a table instead.
+const RAIL_W: f32 = CONTROL * 7.0;
+const RAIL_ROWS: usize = 8;
+/// The least height of a plot.
+const PLOT_H: f32 = CONTROL * 4.0;
+/// How much of a bypassed effect is left.
+const BYPASSED: f32 = 0.62;
 
 #[derive(Debug, Clone)]
 enum FxMenuChoice {
@@ -79,7 +98,6 @@ enum FxVisualKind {
 }
 
 /// The FX & Buses tab.
-#[allow(clippy::too_many_lines)]
 pub(super) fn view(
     ui: &mut Ui,
     t: &Tokens,
@@ -89,108 +107,92 @@ pub(super) fn view(
     state: &mut WorkbenchUiState,
     out: &mut Vec<Action>,
 ) -> El {
-    let part_u8 = u8::try_from(part).unwrap_or(0);
+    let channels = channels(ui, t, snap, part, selection, out);
+    let scope = scope_row(ui, t, snap, part, selection, out);
+    let rack = Rack {
+        snap,
+        part,
+        prefix: format!("ed-{part}-fxc-rack"),
+        rack: selection.active_rack,
+        scope: EditScope::Rack {
+            part: u8::try_from(part).unwrap_or(0),
+            rack: selection.active_rack,
+        },
+        whole_page: true,
+    };
+    let rack = rack.show(ui, t, &mut selection.rack_fx_slot, state, out);
 
-    let routing_strip = channels_and_buses_view(ui, t, snap, part, selection, out);
+    let pane = ui
+        .rect(format!("ed-{part}-main-scroll"))
+        .map_or(CONTROL * 22.0, |r| r.h);
+    let page = ui::down(t, [channels, scope, rack.grow(1.0)])
+        .min_h(pane)
+        .shrink(0);
+    let page = ui::region(t, Plane::Stage, beside_thumb(t, page))
+        .max_h(pane)
+        .scroll_y()
+        .id(format!("ed-{part}-fxc-scroll"))
+        .flex(1.0)
+        .min_w(0);
 
-    let mut main_idx = match selection.active_rack {
+    let bus = match selection.active_rack {
+        EditorRack::Bus(b) => Some(b),
+        EditorRack::Group(g) => snap.groups.iter().find(|x| x.index == g).map(|x| x.bus),
+        _ => None,
+    };
+    let bus = bus.or_else(|| snap.buses.first().map(|b| b.index));
+    let inspector = bus.map(|bus| {
+        bus_right_inspector(ui, t, snap, part, bus, selection, state, out)
+            .w(CONTROL * 9.0)
+            .shrink(0)
+    });
+    ui::across(t, [page].into_iter().chain(inspector))
+}
+
+/// The rack on show: its scope, whose it is, and the button that adds a bus.
+fn scope_row(
+    ui: &mut Ui,
+    t: &Tokens,
+    snap: &EditorSnapshot,
+    part: usize,
+    selection: &mut EditorSelection,
+    out: &mut Vec<Action>,
+) -> El {
+    const SCOPES: [&str; 4] = ["Group", "Instrument", "Sends", "Main"];
+    let mut at = match selection.active_rack {
         EditorRack::Group(_) => 0,
         EditorRack::Inserts => 1,
         EditorRack::Sends => 2,
         EditorRack::Main => 3,
-        EditorRack::Bus(_) => 4,
+        EditorRack::Bus(_) => SCOPES.len(),
     };
-    let scope_seg = segmented(
-        ui,
-        t,
-        &format!("ed-{part}-fxc-scope"),
-        &mut main_idx,
-        &["Group", "Instrument", "Sends", "Main"],
-    )
-    .neutral();
-    if scope_seg.changed() {
-        selection.active_rack = match main_idx {
-            0 => EditorRack::Group(selected_group(selection).unwrap_or(0)),
+    let (scope, changed) = choice(ui, t, &format!("ed-{part}-fxc-scope"), &mut at, &SCOPES);
+    if changed {
+        let group = || selected_group(selection).or_else(|| snap.groups.first().map(|g| g.index));
+        selection.active_rack = match at {
+            0 => group().map_or(selection.active_rack, EditorRack::Group),
             1 => EditorRack::Inserts,
             2 => EditorRack::Sends,
             _ => EditorRack::Main,
         };
     }
-
-    let active_rack = selection.active_rack;
-    let rack_name = match active_rack {
-        EditorRack::Group(g) => snap
-            .groups
-            .iter()
-            .find(|x| x.index == g)
-            .map(|x| x.name.as_str()),
-        EditorRack::Bus(b) => snap
-            .buses
-            .iter()
-            .find(|x| x.index == b)
-            .map(|x| x.name.as_str()),
+    let name = match selection.active_rack {
+        EditorRack::Group(g) => snap.groups.iter().find(|x| x.index == g).map(|x| &x.name),
+        EditorRack::Bus(b) => snap.buses.iter().find(|x| x.index == b).map(|x| &x.name),
         EditorRack::Inserts | EditorRack::Sends | EditorRack::Main => None,
     };
-    let (add_bus_el, add_bus_hit) = kit_btn_soft(ui, t, format!("ed-{part}-fxc-bus-add"), "+ Bus");
-    if add_bus_hit {
-        emit_edit(
-            out,
-            part,
-            0,
-            EditOp::AddBus {
-                name: format!("Bus {}", snap.buses.len() + 1),
-            },
-        );
+    let id = format!("ed-{part}-fxc-bus-add");
+    let add = ui::press(ui, t, id, None, "+ Bus", PressTone::Quiet);
+    if add.changed {
+        let name = format!("Bus {}", snap.buses.len() + 1);
+        emit_edit(out, part, 0, EditOp::AddBus { name });
     }
-    let mut scope_start = vec![scope_seg.el()];
-    scope_start.extend(rack_name.map(|n| caption(t, n, Tone::Ink)));
-    let scope_bar = head(t, scope_start, [add_bus_el]);
-
-    let scope = EditScope::Rack {
-        part: part_u8,
-        rack: active_rack,
-    };
-    let rack_body = fx_chain_strip(
-        ui,
-        t,
-        snap,
-        part,
-        &format!("ed-{part}-fxc-rack"),
-        active_rack,
-        scope,
-        &mut selection.rack_fx_slot,
-        state,
-        true,
-        out,
-    );
-
-    let pane_h = stage_height(ui, t, part) + head_h(t);
-    let center_pane = beside_thumb(t, stacked(t, [routing_strip, scope_bar, rack_body]))
-        .max_h(pane_h)
-        .scroll_y()
-        .id(format!("ed-{part}-fxc-scroll"))
-        .grow(1.0)
-        .min_w(0);
-
-    let inspected_bus_idx = match selection.active_rack {
-        EditorRack::Bus(b) => b,
-        EditorRack::Group(g) => snap
-            .groups
-            .iter()
-            .find(|x| x.index == g)
-            .map_or(0, |x| x.bus),
-        _ => snap.buses.first().map_or(0, |b| b.index),
-    };
-    let right_pane =
-        bus_right_inspector(ui, t, snap, part, inspected_bus_idx, selection, state, out)
-            .w(t.size.control * 11.0)
-            .shrink(0);
-    let right_pane = plane(t, Role::Group, right_pane);
-
-    panes([center_pane, right_pane])
+    let name = name.map(|n| ui::text(t, n, TextSize::Body, TextTone::Primary).tip(n.clone()));
+    let start = strip_nowrap(t, [scope.shrink(0)].into_iter().chain(name));
+    ui::head(t, Plane::Panel, start, add.el)
 }
 
-/// Embedded Group Insert FX strip used inside Signal Flow (preserves `ed-{part}-sf-grpfx-{grp}-slot-{slot}`).
+/// The insert effects of one group, inside another view.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn group_fx_strip(
     ui: &mut Ui,
@@ -202,1152 +204,927 @@ pub(super) fn group_fx_strip(
     state: &mut WorkbenchUiState,
     out: &mut Vec<Action>,
 ) -> El {
-    let part_u8 = u8::try_from(part).unwrap_or(0);
-    let rack_kind = EditorRack::Group(grp);
-    let scope = EditScope::Group {
-        part: part_u8,
-        group: grp,
-    };
-    fx_chain_strip(
-        ui,
-        t,
+    let rack = Rack {
         snap,
         part,
-        &format!("ed-{part}-sf-grpfx-{grp}"),
-        rack_kind,
-        scope,
-        selected_slot,
-        state,
-        false,
-        out,
-    )
-}
-
-// ============================================================================
-// 1. Channels
-// ============================================================================
-
-#[allow(clippy::too_many_lines)]
-fn channels_and_buses_view(
-    ui: &mut Ui,
-    t: &Tokens,
-    snap: &EditorSnapshot,
-    part: usize,
-    selection: &mut EditorSelection,
-    out: &mut Vec<Action>,
-) -> El {
-    let fader_h = t.size.control * 3.0;
-    let fader_w = t.size.control;
-    let strip_w = t.size.control * 3.2;
-    let ticks = METER_TICKS.map(|d| meter::db_to_norm(d) as f32);
-    let zero_at = meter::db_to_norm(0.0) as f32;
-
-    let mut signal_strips: Vec<El> = Vec::with_capacity(snap.groups.len());
-    for g in &snap.groups {
-        signal_strips.push(signal_channel_strip(
-            ui,
-            t,
-            snap,
-            part,
-            g,
-            selection,
-            (fader_w, fader_h),
-            zero_at,
-            &ticks,
-            out,
-        ));
-    }
-
-    let mut bus_strips: Vec<El> = Vec::with_capacity(snap.buses.len());
-    for b in &snap.buses {
-        bus_strips.push(bus_channel_strip(
-            ui,
-            t,
-            snap,
-            part,
-            b,
-            selection,
-            (fader_w, fader_h),
-            zero_at,
-            &ticks,
-            out,
-        ));
-    }
-
-    // Both banks share the width by strip count, so every column is equally wide.
-    let mut banks = Vec::with_capacity(2);
-    for (id, strips) in [("sig", signal_strips), ("bus", bus_strips)] {
-        if !strips.is_empty() {
-            let share = strips.len() as f32;
-            let id = format!("ed-{part}-fxc-{id}-bar");
-            banks.push(columns(ui, t, id, strip_w, strips).flex(share));
-        }
-    }
-    panes(banks)
-}
-
-/// The controls signal and bus columns share: the fader, and pan, level, solo and mute beside it.
-fn channel_body(t: &Tokens, fader: El, pan: El, level: String, solo: El, mute: El) -> El {
-    panes([
-        fader,
-        col![
-            pan,
-            row![tally(level, "-60.0", Tone::Ink)]
-                .center()
-                .h(t.size.control),
-            cells(t, [solo, mute]).center().h(t.size.control)
-        ]
-        .align(Align::Stretch)
-        .grow(1.0)
-        .min_w(0),
-    ])
-}
-
-/// One channel column on the selection plane when it is the one the rack below shows.
-fn channel_column(t: &Tokens, rows: [El; 3], selected: bool) -> El {
-    let el = stacked(t, rows);
-    if selected { picked(el) } else { el }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn signal_channel_strip(
-    ui: &mut Ui,
-    t: &Tokens,
-    snap: &EditorSnapshot,
-    part: usize,
-    g: &EditorGroup,
-    selection: &mut EditorSelection,
-    dims: (f32, f32),
-    zero_at: f32,
-    ticks: &[f32; 4],
-    out: &mut Vec<Action>,
-) -> El {
-    let (fader_w, fader_h) = dims;
-    let part_u8 = u8::try_from(part).unwrap_or(0);
-    let is_sel = selection.active_rack == EditorRack::Group(g.index);
-
-    // Header: click to focus this group's Insert FX rack
-    let hdr_id = format!("ed-{part}-fxc-sig-{}-hdr", g.index);
-    if activated(ui, &hdr_id) {
-        selection.active_rack = EditorRack::Group(g.index);
-        selection.scope = EditScope::Group {
-            part: part_u8,
-            group: g.index,
-        };
-    }
-    let header_el = row![caption(
-        t,
-        &g.name,
-        if g.muted || g.purged {
-            Tone::Dim
-        } else {
-            Tone::Ink
+        prefix: format!("ed-{part}-sf-grpfx-{grp}"),
+        rack: EditorRack::Group(grp),
+        scope: EditScope::Group {
+            part: u8::try_from(part).unwrap_or(0),
+            group: grp,
         },
-    )]
-    .center()
-    .h(t.size.control)
-    .pad((t.space.xs, 0.0))
-    .id(&hdr_id)
-    .cursor(Cursor::Pointer)
-    .control(A11y::new(
-        format!("Select signal group {}", g.name),
-        "button",
-    ))
-    .tip(g.name.clone());
-
-    // Pan wedges
-    let pan_txt = format_pan(f64::from(g.pan));
-    let mut pan_v = EditorVal::new(
-        format!("ed-{part}-fxc-sig-{}-pan", g.index),
-        format!("{} Pan", g.name),
-        f64::from(g.pan),
-        -1.0,
-        1.0,
-        0.0,
-        &pan_txt,
-    );
-    let pan_el = pan_wedges(ui, t, &mut pan_v)
-        .el()
-        .h(t.size.control)
-        .tip(format!("Pan {pan_txt}"));
-    if pan_v.changed {
-        emit_edit(
-            out,
-            part,
-            drag_tx_id(part, 23, g.index, 1),
-            EditOp::SetGroupGainPanTune {
-                group: g.index,
-                volume_db: g.volume_db,
-                pan: pan_v.value as f32,
-                tune_semitones: g.tune_semitones,
-            },
-        );
-    }
-
-    // Vertical fader_meter
-    let vol_txt = format!("{:+.1}", g.volume_db);
-    let mut fv = EditorVal::new(
-        format!("ed-{part}-fxc-sig-{}-vol", g.index),
-        format!("{} Level", g.name),
-        f64::from(g.volume_db),
-        meter::MIXER_METER_FLOOR_DB,
-        meter::MIXER_METER_CEIL_DB,
-        0.0,
-        &vol_txt,
-    );
-    let activity = if g.muted || g.purged {
-        0.0
-    } else if g.active_voices > 0 {
-        (0.35 + 0.12 * f32::from(g.active_voices.min(5))).min(0.92)
-            * (meter::db_to_norm(f64::from(g.volume_db)) as f32)
-    } else {
-        0.0
+        whole_page: false,
     };
-    let fader_el = fader_meter(ui, t, &mut fv, [activity, activity * 0.94])
-        .zero_at(zero_at)
-        .ticks(ticks)
-        .cap_flush(true)
-        .border(false)
-        .el()
-        .size(fader_w, fader_h)
-        .tip(format!("{} Volume: {vol_txt} dB", g.name));
-    if fv.changed {
-        emit_edit(
-            out,
-            part,
-            drag_tx_id(part, 23, g.index, 0),
-            EditOp::SetGroupGainPanTune {
-                group: g.index,
-                volume_db: fv.value as f32,
-                pan: g.pan,
-                tune_semitones: g.tune_semitones,
-            },
-        );
+    rack.show(ui, t, selected_slot, state, out)
+}
+
+// --- Channels ---
+
+/// What a strip shows of a group or a bus.
+#[derive(Clone, Copy)]
+enum Channel<'a> {
+    Group(&'a EditorGroup),
+    Bus(&'a EditorBus),
+}
+
+impl Channel<'_> {
+    const fn rack(self) -> EditorRack {
+        match self {
+            Self::Group(g) => EditorRack::Group(g.index),
+            Self::Bus(b) => EditorRack::Bus(b.index),
+        }
     }
 
-    // S / M toggles
-    let (s_el, s_hit) = kit_toggle(
-        ui,
-        t,
-        format!("ed-{part}-fxc-sig-{}-s", g.index),
-        "S",
-        g.solo,
-        ToggleStyle::latch(Tone::Accent),
-    );
-    if s_hit {
-        emit_edit(
-            out,
-            part,
-            0,
-            EditOp::SetGroupSolo {
-                group: g.index,
-                solo: !g.solo,
-            },
-        );
-    }
-    let (m_el, m_hit) = kit_toggle(
-        ui,
-        t,
-        format!("ed-{part}-fxc-sig-{}-m", g.index),
-        "M",
-        g.muted,
-        ToggleStyle::latch(Tone::Warning),
-    );
-    if m_hit {
-        emit_edit(
-            out,
-            part,
-            0,
-            EditOp::SetGroupMute {
-                group: g.index,
-                muted: !g.muted,
-            },
-        );
-    }
-
-    // Target Bus badge with color accent strip (click cycles assigned target bus)
-    let color = bus_color(g.bus);
-    let target_bus_name = snap
-        .buses
-        .iter()
-        .find(|b| b.index == g.bus)
-        .map_or("Main", |b| b.name.as_str());
-    let bus_badge_id = format!("ed-{part}-fxc-sig-{}-bus", g.index);
-    let bus_badge_txt = short_name(target_bus_name, 10);
-    let (bus_btn_el, bus_hit) = kit_btn_ghost(ui, t, &bus_badge_id, &bus_badge_txt);
-    if bus_hit && !snap.buses.is_empty() {
-        let cur_pos = snap
-            .buses
-            .iter()
-            .position(|b| b.index == g.bus)
-            .unwrap_or(0);
-        if let Some(next_bus) = snap.buses.get((cur_pos + 1) % snap.buses.len()) {
-            emit_edit(
-                out,
+    fn scope(self, part: usize) -> EditScope {
+        let part = u8::try_from(part).unwrap_or(0);
+        match self {
+            Self::Group(g) => EditScope::Group {
                 part,
-                0,
-                EditOp::SetGroupSource {
-                    group: g.index,
-                    keytrack: g.keytrack,
-                    speed: g.speed,
-                    bus: next_bus.index,
-                },
-            );
+                group: g.index,
+            },
+            Self::Bus(b) => EditScope::Bus { part, bus: b.index },
         }
     }
-    let target_badge = col![
-        bus_btn_el.tip(format!(
-            "Routed to {target_bus_name}. Click for the next bus"
-        )),
-        plate(color, []).h(t.space.xxs)
-    ]
-    .align(Align::Stretch);
 
-    channel_column(
-        t,
-        [
-            header_el,
-            channel_body(t, fader_el, pan_el, vol_txt, s_el, m_el),
-            target_badge,
-        ],
-        is_sel,
-    )
+    const fn mix(self, volume_db: f32, pan: f32) -> EditOp {
+        match self {
+            Self::Group(g) => EditOp::SetGroupGainPanTune {
+                group: g.index,
+                volume_db,
+                pan,
+                tune_semitones: g.tune_semitones,
+            },
+            Self::Bus(b) => EditOp::SetBusMix {
+                bus: b.index,
+                volume_db,
+                pan,
+            },
+        }
+    }
+
+    const fn solo(self, solo: bool) -> EditOp {
+        match self {
+            Self::Group(g) => EditOp::SetGroupSolo {
+                group: g.index,
+                solo,
+            },
+            Self::Bus(b) => EditOp::SetBusSolo { bus: b.index, solo },
+        }
+    }
+
+    const fn mute(self, muted: bool) -> EditOp {
+        match self {
+            Self::Group(g) => EditOp::SetGroupMute {
+                group: g.index,
+                muted,
+            },
+            Self::Bus(b) => EditOp::SetBusMute {
+                bus: b.index,
+                muted,
+            },
+        }
+    }
+
+    /// The level its meter shows: from the voices that play into it, there is no tap per channel.
+    fn level(self, snap: &EditorSnapshot) -> f32 {
+        let (voices, volume_db) = match self {
+            Self::Group(g) if g.muted || g.purged => return 0.0,
+            Self::Group(g) => (g.active_voices, g.volume_db),
+            Self::Bus(b) if b.muted => return 0.0,
+            Self::Bus(b) => {
+                let feeds = |g: &&EditorGroup| g.bus == b.index && !g.muted;
+                let voices = snap.groups.iter().filter(feeds);
+                (voices.map(|g| g.active_voices).sum(), b.volume_db)
+            }
+        };
+        if voices == 0 {
+            return 0.0;
+        }
+        let share = (0.1_f32.mul_add(f32::from(voices.min(5)), 0.4)).min(0.94);
+        share * meter::db_to_norm(f64::from(volume_db)) as f32
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn bus_channel_strip(
+/// The groups, then the buses they play into; each bank scrolls on its own.
+fn channels(
     ui: &mut Ui,
     t: &Tokens,
     snap: &EditorSnapshot,
     part: usize,
-    b: &EditorBus,
     selection: &mut EditorSelection,
-    dims: (f32, f32),
-    zero_at: f32,
-    ticks: &[f32; 4],
     out: &mut Vec<Action>,
 ) -> El {
-    let (fader_w, fader_h) = dims;
-    let part_u8 = u8::try_from(part).unwrap_or(0);
-    let is_active = selection.active_rack == EditorRack::Bus(b.index);
-    let color = bus_color(b.index);
-
-    // Preserves `ed-{part}-fxc-scope-bus-{b.index}` ID for bus selection!
-    let bid = format!("ed-{part}-fxc-scope-bus-{}", b.index);
-    if activated(ui, &bid) {
-        selection.active_rack = EditorRack::Bus(b.index);
-        selection.scope = EditScope::Bus {
-            part: part_u8,
-            bus: b.index,
-        };
-    }
-
-    // The same mark as in the tree and on the groups that play into it.
-    let banner = cells(
-        t,
-        [
-            plate(color, []).w(t.space.xs).h(t.size.icon).shrink(0),
-            caption(t, &b.name, if b.muted { Tone::Dim } else { Tone::Ink }),
-        ],
-    )
-    .h(t.size.control)
-    .pad((t.space.xs, 0.0))
-    .center()
-    .cursor(Cursor::Pointer)
-    .control(A11y::new(format!("Select bus {}", b.name), "button"))
-    .tip(format!("{}, output st.{}", b.name, u16::from(b.output) + 1))
-    .id(&bid);
-
-    // Pan wedges
-    let pan_txt = format_pan(f64::from(b.pan));
-    let mut pan_v = EditorVal::new(
-        format!("ed-{part}-fxc-bus-{}-pan", b.index),
-        format!("{} Pan", b.name),
-        f64::from(b.pan),
-        -1.0,
-        1.0,
-        0.0,
-        &pan_txt,
-    );
-    let pan_el = pan_wedges(ui, t, &mut pan_v)
-        .el()
-        .h(t.size.control)
-        .tip(format!("{} Pan {pan_txt}", b.name));
-    if pan_v.changed {
-        emit_edit(
-            out,
-            part,
-            drag_tx_id(part, 24, b.index, 1),
-            EditOp::SetBusMix {
-                bus: b.index,
-                volume_db: b.volume_db,
-                pan: pan_v.value as f32,
-            },
+    let groups: Vec<_> = snap.groups.iter().map(Channel::Group).collect();
+    let buses: Vec<_> = snap.buses.iter().map(Channel::Bus).collect();
+    let count = (groups.len() + buses.len()).max(1) as f32;
+    let room = ui
+        .rect(format!("ed-{part}-fxc-scroll"))
+        .map_or(0.0, |r| r.w - MARK);
+    let [least, most] = STRIP_W;
+    let strip_w = (room / count).floor().clamp(least, most);
+    let mut banks = Vec::with_capacity(3);
+    for (key, channels) in [("sig", groups), ("bus", buses)] {
+        let mut strips = Vec::with_capacity(channels.len());
+        for channel in channels {
+            strips.push(channel_strip(ui, t, snap, part, channel, selection, out).w(strip_w));
+        }
+        if strips.is_empty() {
+            continue;
+        }
+        if !banks.is_empty() {
+            banks.push(row![].w(MARK).shrink(0));
+        }
+        // Each bank is as wide as its strips; where both do not fit, both give way alike.
+        let wide = strip_w * strips.len() as f32;
+        banks.push(
+            row(strips)
+                .align(Align::Stretch)
+                .w(wide)
+                .shrink(1.0)
+                .min_w(least)
+                .scroll_x()
+                .id(format!("ed-{part}-fxc-{key}-bar")),
         );
     }
+    row(banks).align(Align::Stretch).h(STRIP_H).shrink(0)
+}
 
-    // Vertical fader_meter
-    let vol_txt = format!("{:+.1}", b.volume_db);
-    let mut fv = EditorVal::new(
-        format!("ed-{part}-fxc-bus-{}-vol", b.index),
-        format!("{} Volume", b.name),
-        f64::from(b.volume_db),
-        meter::MIXER_METER_FLOOR_DB,
-        meter::MIXER_METER_CEIL_DB,
-        0.0,
-        &vol_txt,
-    );
-    let feeding_voices: u16 = snap
-        .groups
-        .iter()
-        .filter(|g| g.bus == b.index && !g.muted)
-        .map(|g| g.active_voices)
-        .sum();
-    let bus_peak = if b.muted || feeding_voices == 0 {
-        0.0
-    } else {
-        (0.4 + 0.1 * f32::from(feeding_voices.min(5))).min(0.94)
-            * (meter::db_to_norm(f64::from(b.volume_db)) as f32)
+fn channel_strip(
+    ui: &mut Ui,
+    t: &Tokens,
+    snap: &EditorSnapshot,
+    part: usize,
+    channel: Channel,
+    selection: &mut EditorSelection,
+    out: &mut Vec<Action>,
+) -> El {
+    let (key, kind, index, name, bus) = match channel {
+        Channel::Group(g) => ("sig", "Group", g.index, g.name.as_str(), g.bus),
+        Channel::Bus(b) => ("bus", "Bus", b.index, b.name.as_str(), b.index),
     };
-    let fader_el = fader_meter(ui, t, &mut fv, [bus_peak, bus_peak * 0.96])
-        .zero_at(zero_at)
-        .ticks(ticks)
+    let (volume_db, pan, mut solo, mut muted, tx) = match channel {
+        Channel::Group(g) => (g.volume_db, g.pan, g.solo, g.muted, 23),
+        Channel::Bus(b) => (b.volume_db, b.pan, b.solo, b.muted, 24),
+    };
+    let id = |what: &str| format!("ed-{part}-fxc-{key}-{index}-{what}");
+    let head_id = match channel {
+        Channel::Group(_) => id("hdr"),
+        Channel::Bus(_) => format!("ed-{part}-fxc-scope-bus-{index}"),
+    };
+
+    let effects: Vec<&EditorEffectSlot> = snap
+        .effects
+        .iter()
+        .filter(|e| e.rack == channel.rack() && is_loaded(e))
+        .collect();
+    let shown = match effects.as_slice() {
+        [] => "+".to_owned(),
+        [one] => one.kind.clone(),
+        [first, rest @ ..] => format!("{} +{}", first.kind, rest.len()),
+    };
+    let fx = ui::press(ui, t, id("fx"), None, &shown, PressTone::Quiet);
+    let playing = effects.iter().filter(|e| !e.bypassed).count();
+    let fx_tip = format!("{name}: {playing} of {} effects on", effects.len());
+    if activated(ui, &head_id) || fx.changed {
+        selection.active_rack = channel.rack();
+        selection.scope = channel.scope(part);
+    }
+
+    let mut at = f64::from(pan);
+    let mut v = ScalarValue::new(id("pan"), &mut at, -1.0..=1.0)
+        .label(format!("{name} pan"))
+        .default(0.0)
+        .bipolar(true)
+        .format(format_pan);
+    let pan_el = pan_bar(ui, t, &mut v)
+        .el()
+        .tip(format!("Pan {}", format_pan(f64::from(pan))));
+    drop(v);
+    if at != f64::from(pan) {
+        let op = channel.mix(volume_db, at as f32);
+        emit_edit(out, part, drag_tx_id(part, tx, index, 1), op);
+    }
+
+    let (floor, ceil) = (meter::MIXER_METER_FLOOR_DB, meter::MIXER_METER_CEIL_DB);
+    let mut level = f64::from(volume_db);
+    let mut v = ScalarValue::new(id("vol"), &mut level, floor..=ceil)
+        .label(format!("{name} level"))
+        .default(0.0)
+        .format(|v| format!("{v:+.1}"));
+    let shown_level = channel.level(snap);
+    let ticks = METER_TICKS.map(|d| meter::db_to_norm(d) as f32);
+    let fader = fader_meter(ui, t, &mut v, [shown_level; 2])
+        .zero_at(meter::db_to_norm(0.0) as f32)
+        .ticks(&ticks)
         .cap_flush(true)
         .border(false)
         .el()
-        .size(fader_w, fader_h)
-        .tip(format!("{} Volume: {vol_txt} dB", b.name));
-    if fv.changed {
-        emit_edit(
-            out,
-            part,
-            drag_tx_id(part, 24, b.index, 0),
-            EditOp::SetBusMix {
-                bus: b.index,
-                volume_db: fv.value as f32,
-                pan: b.pan,
-            },
-        );
+        .w(CONTROL)
+        .h(Len::Fill);
+    drop(v);
+    if level != f64::from(volume_db) {
+        let op = channel.mix(level as f32, pan);
+        emit_edit(out, part, drag_tx_id(part, tx, index, 0), op);
+    }
+    let readout = row![ui::num(t, format!("{volume_db:+.1}"), "-60.0")]
+        .center()
+        .h(READOUT)
+        .shrink(0);
+    let fader = col![readout, row![fader].flex(1.0).min_h(0)].align(Align::Center);
+
+    let s = ui::switch(ui, t, id("s"), SwitchKind::Solo, "Solo", &mut solo, true);
+    if s.changed {
+        emit_edit(out, part, 0, channel.solo(solo));
+    }
+    let m = ui::switch(ui, t, id("m"), SwitchKind::Mute, "Mute", &mut muted, true);
+    if m.changed {
+        emit_edit(out, part, 0, channel.mute(muted));
     }
 
-    // S / M toggles
-    let (s_el, s_hit) = kit_toggle(
-        ui,
+    let route = match channel {
+        Channel::Group(g) => bus_cycle(ui, t, snap, part, id("bus"), g, out),
+        Channel::Bus(b) => {
+            let out = format!("st.{}", u16::from(b.output) + 1);
+            row![ui::text(t, out, TextSize::Caption, TextTone::Secondary)].center()
+        }
+    };
+    ui::strip(
         t,
-        format!("ed-{part}-fxc-bus-{}-s", b.index),
-        "S",
-        b.solo,
-        ToggleStyle::latch(Tone::Accent),
-    );
-    if s_hit {
-        emit_edit(
-            out,
-            part,
-            0,
-            EditOp::SetBusSolo {
-                bus: b.index,
-                solo: !b.solo,
-            },
-        );
-    }
-    let (m_el, m_hit) = kit_toggle(
-        ui,
-        t,
-        format!("ed-{part}-fxc-bus-{}-m", b.index),
-        "M",
-        b.muted,
-        ToggleStyle::latch(Tone::Warning),
-    );
-    if m_hit {
-        emit_edit(
-            out,
-            part,
-            0,
-            EditOp::SetBusMute {
-                bus: b.index,
-                muted: !b.muted,
-            },
-        );
-    }
-
-    // Power / FX indicator dots
-    let bus_fx: Vec<&EditorEffectSlot> = snap
-        .effects
-        .iter()
-        .filter(|e| e.rack == EditorRack::Bus(b.index) && !e.empty && !e.kind.is_empty())
-        .collect();
-    let active_fx = bus_fx.iter().filter(|e| !e.bypassed).count();
-    let fx_btn_id = format!("ed-{part}-fxc-bus-{}-fx", b.index);
-    if activated(ui, &fx_btn_id) {
-        selection.active_rack = EditorRack::Bus(b.index);
-        selection.scope = EditScope::Bus {
-            part: part_u8,
-            bus: b.index,
-        };
-    }
-    let fx_row = strip_nowrap(
-        t,
-        [
-            mono(
-                t,
-                format!("fx {}", bus_fx.len()),
-                if active_fx > 0 { Tone::Ink } else { Tone::Dim },
-            )
-            .shrink(0),
-            spacer(),
-            mono(t, format!("st.{}", u16::from(b.output) + 1), Tone::Dim).shrink(0),
-        ],
+        StripView {
+            id: &id("strip"),
+            head_id: &head_id,
+            name,
+            kind,
+            badge: None,
+            color: Some(bus_color(bus)),
+            selected: Some(selection.active_rack == channel.rack()),
+            effects: (fx.el.tip(fx_tip), CONTROL),
+            pan: pan_el,
+            fader,
+            solo: s.el,
+            mute: m.el,
+            route,
+        },
     )
-    .pad((t.space.s, 0.0))
-    .h(t.size.control + t.space.xxs)
-    .cursor(Cursor::Pointer)
-    .control(A11y::new(format!("{} insert effects", b.name), "button"))
-    .tip(format!(
-        "{active_fx} of {} effects active on {}",
-        bus_fx.len(),
-        b.name
-    ))
-    .id(&fx_btn_id);
-
-    channel_column(
-        t,
-        [
-            banner,
-            channel_body(t, fader_el, pan_el, vol_txt, s_el, m_el),
-            fx_row,
-        ],
-        is_active,
-    )
+    .h(STRIP_H)
 }
 
-// ============================================================================
-// 2. Effects rack: slots, then the loaded effects
-// ============================================================================
-
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-fn fx_chain_strip(
+/// The bus a group plays into; a press moves it on to the next one.
+fn bus_cycle(
     ui: &mut Ui,
     t: &Tokens,
     snap: &EditorSnapshot,
     part: usize,
-    id_prefix: &str,
-    rack_kind: EditorRack,
-    scope: EditScope,
-    selected_slot: &mut u8,
-    state: &mut WorkbenchUiState,
-    show_all_visual_cards: bool,
+    id: String,
+    g: &EditorGroup,
     out: &mut Vec<Action>,
 ) -> El {
-    let existing: Vec<&EditorEffectSlot> = snap
-        .effects
-        .iter()
-        .filter(|e| e.rack == rack_kind)
-        .collect();
-    let max_slot = existing
-        .iter()
-        .map(|e| usize::from(e.slot) + 1)
-        .max()
-        .unwrap_or(0)
-        .max(8);
+    let at = snap.buses.iter().position(|b| b.index == g.bus);
+    let name = at
+        .and_then(|i| snap.buses.get(i))
+        .map_or("Main", |b| b.name.as_str());
+    let press = ui::press(ui, t, id, None, name, PressTone::Quiet);
+    if press.changed
+        && let Some(next) = snap
+            .buses
+            .get((at.unwrap_or(0) + 1) % snap.buses.len().max(1))
+    {
+        let op = EditOp::SetGroupSource {
+            group: g.index,
+            keytrack: g.keytrack,
+            speed: g.speed,
+            bus: next.index,
+        };
+        emit_edit(out, part, 0, op);
+    }
+    press
+        .el
+        .h(Len::Fill)
+        .tip(format!("Routed to {name}. Click for the next bus"))
+}
 
-    // Build stable handle IDs for drag-to-reorder (`morf_kit::behavior::Reorder`)
-    let slot_ids: Vec<Id> = (0..max_slot)
-        .map(|i| Id::from(format!("{id_prefix}-slot-{i}")))
-        .collect();
-    let reorder_id = Id::from(format!("{id_prefix}-reorder"));
-    let mut cx = Cx::new(ui);
-    let slot_rects = cx.rects(&slot_ids);
-    let reorder_target = Target::new(reorder_id).handles(&slot_ids);
-    let drag = cx.run(reorder_target, &Reorder::horizontal(&slot_rects), &mut ());
-    for edit in drag.out {
-        match edit {
-            Edit::Begin { before } => {
-                state.fx_reorder_from = Some((scope, before));
+// --- The rack: slot tabs, then the loaded effects ---
+
+const fn is_loaded(e: &EditorEffectSlot) -> bool {
+    !e.empty && !e.kind.is_empty()
+}
+
+struct Rack<'a> {
+    snap: &'a EditorSnapshot,
+    part: usize,
+    prefix: String,
+    rack: EditorRack,
+    scope: EditScope,
+    /// The rack has a page to fill: every effect shows, the picked one first and as high as it can.
+    whole_page: bool,
+}
+
+impl Rack<'_> {
+    fn edit(&self, op: EditOp, out: &mut Vec<Action>) {
+        emit_edit(out, self.part, 0, op);
+    }
+
+    fn show(
+        &self,
+        ui: &mut Ui,
+        t: &Tokens,
+        picked: &mut u8,
+        state: &mut WorkbenchUiState,
+        out: &mut Vec<Action>,
+    ) -> El {
+        let mut effects: Vec<&EditorEffectSlot> = self
+            .snap
+            .effects
+            .iter()
+            .filter(|e| e.rack == self.rack)
+            .collect();
+        let slots = effects
+            .iter()
+            .map(|e| usize::from(e.slot) + 1)
+            .fold(8, usize::max);
+        effects.retain(|e| is_loaded(e));
+        effects.sort_by_key(|e| e.slot);
+
+        let tabs = self.tabs(ui, t, &effects, slots, picked, state, out);
+        let now = *picked;
+        let mut blocks = vec![tabs];
+        if let Some(fx) = effects.iter().find(|e| e.slot == now) {
+            blocks.push(self.module(ui, t, fx, slots, picked, out).grow(1.0));
+        } else if self.whole_page {
+            let hint = format!("Slot {} is empty: + adds an effect", now + 1);
+            let hint = ui::text(t, hint, TextSize::Caption, TextTone::Secondary);
+            let hint = row![hint].center().min_h(PLOT_H).grow(1.0);
+            blocks.push(ui::region(t, Plane::Well, hint).grow(1.0));
+        }
+        if self.whole_page {
+            let mut others = Vec::with_capacity(effects.len());
+            for fx in effects.iter().filter(|e| e.slot != now) {
+                others.push(self.module(ui, t, fx, slots, picked, out));
             }
-            Edit::Commit { before, after } if before != after => {
-                emit_edit(
-                    out,
-                    part,
-                    0,
-                    EditOp::MoveEffect {
-                        scope,
-                        from: u8::try_from(before).unwrap_or(0),
-                        to: u8::try_from(after).unwrap_or(0),
-                    },
+            if !others.is_empty() {
+                blocks.push(pairs(t, others).shrink(0));
+            }
+        }
+        ui::down(t, blocks)
+    }
+
+    /// A tab per slot: a click picks it, a drag moves its effect, its button opens the list.
+    #[allow(clippy::too_many_arguments)]
+    fn tabs(
+        &self,
+        ui: &mut Ui,
+        t: &Tokens,
+        effects: &[&EditorEffectSlot],
+        slots: usize,
+        picked: &mut u8,
+        state: &mut WorkbenchUiState,
+        out: &mut Vec<Action>,
+    ) -> El {
+        let prefix = &self.prefix;
+        let slot_ids: Vec<Id> = (0..slots)
+            .map(|i| Id::from(format!("{prefix}-slot-{i}")))
+            .collect();
+        let reorder_id = Id::from(format!("{prefix}-reorder"));
+        let mut cx = Cx::new(ui);
+        let slot_rects = cx.rects(&slot_ids);
+        let target = Target::new(reorder_id).handles(&slot_ids);
+        let drag = cx.run(target, &Reorder::horizontal(&slot_rects), &mut ());
+        for edit in drag.out {
+            match edit {
+                Edit::Begin { before } => state.fx_reorder_from = Some((self.scope, before)),
+                Edit::Commit { before, after } => {
+                    if before != after {
+                        self.move_effect(before, after, picked, out);
+                    }
+                    state.fx_reorder_from = None;
+                }
+                Edit::Cancel { .. } => state.fx_reorder_from = None,
+                Edit::Preview { .. } => {}
+            }
+        }
+        let insertion = cx.state::<Reorder<'_>>(reorder_id).insertion();
+
+        let mut tabs = Vec::with_capacity(slots);
+        for (idx, slot_id) in slot_ids.iter().enumerate() {
+            let slot = u8::try_from(idx).unwrap_or(u8::MAX);
+            let fx = effects.iter().copied().find(|e| e.slot == slot);
+            if activated(ui, *slot_id) {
+                *picked = slot;
+            }
+            tabs.push(self.tab(ui, t, *slot_id, slot, fx, picked, state, out));
+        }
+
+        let scroll_id = format!("{prefix}-scroll");
+        let bar = ui.rect(&scroll_id);
+        let tabs = columns(ui, t, scroll_id, TAB_W, tabs);
+        let tabs = ui::region(t, Plane::Panel, tabs).shrink(0);
+        match (insertion, bar) {
+            (Some(at), Some(bar)) => {
+                let marker = insertion_bar(
+                    t,
+                    morf::prelude::Axis::X,
+                    Ink::Tone(Tone::Accent),
+                    bar,
+                    &slot_rects,
+                    at,
+                    t.stroke.hairline,
+                    0.16,
+                    0.85,
                 );
-                *selected_slot = u8::try_from(after).unwrap_or(0);
-                state.fx_reorder_from = None;
+                stack![tabs, marker]
             }
-            Edit::Cancel { .. } | Edit::Commit { .. } => {
-                state.fx_reorder_from = None;
-            }
-            Edit::Preview { .. } => {}
+            _ => tabs,
         }
     }
-    let insertion_idx = cx.state::<Reorder<'_>>(reorder_id).insertion();
-    let _dragged = <ReorderState>::dragged(cx.state::<Reorder<'_>>(reorder_id));
 
-    let mut cards: Vec<El> = Vec::with_capacity(max_slot);
-    for idx in 0..max_slot {
-        let slot_u8 = u8::try_from(idx).unwrap_or(u8::MAX);
-        let slot_id = format!("{id_prefix}-slot-{idx}");
-        let entry = existing.iter().copied().find(|e| e.slot == slot_u8);
-        let is_empty = entry.is_none_or(|e| e.empty || e.kind.is_empty());
-        let is_sel = *selected_slot == slot_u8;
+    fn move_effect(&self, from: usize, to: usize, picked: &mut u8, out: &mut Vec<Action>) {
+        let (Ok(from), Ok(to)) = (u8::try_from(from), u8::try_from(to)) else {
+            return;
+        };
+        let scope = self.scope;
+        self.edit(EditOp::MoveEffect { scope, from, to }, out);
+        *picked = to;
+    }
 
-        if activated(ui, &slot_id) {
-            *selected_slot = slot_u8;
-        }
-
-        let pick_id = format!("{id_prefix}-pick-{idx}");
-        let pick_label = entry
-            .filter(|e| !e.empty && !e.kind.is_empty())
-            .map_or("+", |e| e.kind.as_str());
-        let (pick_el, pick_hit) = kit_btn_ghost(ui, t, &pick_id, pick_label);
-        if pick_hit {
-            *selected_slot = slot_u8;
-            let same = state.fx_picker_target == Some((scope, slot_u8));
-            state.fx_picker_target = Some((scope, slot_u8));
+    #[allow(clippy::too_many_arguments)]
+    fn tab(
+        &self,
+        ui: &mut Ui,
+        t: &Tokens,
+        id: Id,
+        slot: u8,
+        fx: Option<&EditorEffectSlot>,
+        picked: &mut u8,
+        state: &mut WorkbenchUiState,
+        out: &mut Vec<Action>,
+    ) -> El {
+        let scope = self.scope;
+        let pick_id = format!("{}-pick-{slot}", self.prefix);
+        let (icon, says) = if fx.is_some() {
+            (Some(Icon::Down), "Change effect")
+        } else {
+            (None, "+")
+        };
+        let pick = ui::press(ui, t, &pick_id, icon, says, PressTone::Quiet);
+        if pick.changed {
+            *picked = slot;
+            let same = state.fx_picker_target == Some((scope, slot));
+            state.fx_picker_target = Some((scope, slot));
             state.fx_picker_open = !(same && state.fx_picker_open);
         }
-
-        // Categorized multi-column `action_menu_at` type selector for this slot
-        let menu_el = if state.fx_picker_target == Some((scope, slot_u8)) {
+        let menu = (state.fx_picker_target == Some((scope, slot))).then(|| {
             let mut open = state.fx_picker_open;
-            let items = build_fx_menu_items(&snap.available_effects, !is_empty);
-            let (m_el, picked) = action_menu_at(
-                ui,
-                t,
-                &pick_id,
-                MenuPlace::default().columns(3),
-                &mut open,
-                items,
-            );
+            let items = build_fx_menu_items(&self.snap.available_effects, fx.is_some());
+            let place = MenuPlace::default().columns(3);
+            let (menu, choice) =
+                action_menu_at(ui, &ui::menu(t), &pick_id, place, &mut open, items);
             state.fx_picker_open = open;
-            if let Some(choice) = picked {
-                match choice {
-                    FxMenuChoice::Insert(effect_kind) => {
-                        emit_edit(
-                            out,
-                            part,
-                            0,
-                            EditOp::InsertEffect {
-                                scope,
-                                slot: slot_u8,
-                                effect_kind,
-                            },
-                        );
-                    }
-                    FxMenuChoice::Clear => {
-                        emit_edit(
-                            out,
-                            part,
-                            0,
-                            EditOp::RemoveEffect {
-                                scope,
-                                slot: slot_u8,
-                            },
-                        );
-                    }
-                }
-            }
-            Some(m_el)
-        } else {
-            None
-        };
-
-        let mut controls: Vec<El> = vec![
-            // A loaded slot has two buttons here, so its stage stands in the header below.
-            mono(t, slot_name(rack_kind, slot_u8, !is_empty), Tone::Dim),
-            spacer(),
-        ];
-
-        if let Some(fx) = entry.filter(|e| !e.empty && !e.kind.is_empty()) {
-            let (byp_el, byp_hit) = power_toggle_btn(
-                ui,
-                t,
-                format!("{id_prefix}-byp-{idx}"),
-                format!(
-                    "{} {}",
-                    if fx.bypassed { "Enable" } else { "Bypass" },
-                    fx.kind
+            match choice {
+                Some(FxMenuChoice::Insert(effect_kind)) => self.edit(
+                    EditOp::InsertEffect {
+                        scope,
+                        slot,
+                        effect_kind,
+                    },
+                    out,
                 ),
-                !fx.bypassed,
-            );
-            if byp_hit {
-                emit_edit(
-                    out,
-                    part,
-                    0,
-                    EditOp::SetEffectBypass {
-                        scope,
-                        slot: slot_u8,
-                        bypassed: !fx.bypassed,
-                    },
-                );
+                Some(FxMenuChoice::Clear) => self.edit(EditOp::RemoveEffect { scope, slot }, out),
+                None => {}
             }
-            let (rem_el, rem_hit) = kit_btn_danger(ui, t, format!("{id_prefix}-rem-{idx}"), "×");
-            if rem_hit {
-                emit_edit(
-                    out,
-                    part,
-                    0,
-                    EditOp::RemoveEffect {
-                        scope,
-                        slot: slot_u8,
-                    },
-                );
-            }
-            controls.push(byp_el);
-            controls.push(rem_el);
-        }
+            framed_menu(t, menu, &pick_id)
+        });
 
-        let mut slot_body = col![
-            strip_nowrap(t, controls)
-                .align(Align::Center)
-                .pad((t.space.s, 0.0))
-                .h(t.size.control),
-            pick_el
-        ]
-        .align(Align::Stretch);
-        if is_sel {
-            slot_body = picked(slot_body);
+        let number = fact(t, &slot_name(self.rack, slot));
+        let number = row![row![].w(TIGHT).shrink(0), number].flex(1.0).min_w(0);
+        let first = row![number, pick.el].align(Align::Center).h(CONTROL);
+        let (name, tone) = match fx {
+            Some(fx) if !fx.bypassed => (fx.kind.as_str(), TextTone::Primary),
+            Some(fx) => (fx.kind.as_str(), TextTone::Secondary),
+            None => ("Empty", TextTone::Secondary),
+        };
+        let second = row![ui::text(t, name, TextSize::Body, tone)]
+            .align(Align::Center)
+            .pad((TIGHT, 0.0))
+            .h(CONTROL - TIGHT);
+        let plane = if *picked == slot {
+            Plane::Control
+        } else {
+            Plane::Panel
+        };
+        let face = col![first, second].align(Align::Stretch);
+        let tab = ui::region(t, plane, face)
+            .w(Len::Fill)
+            .id(id)
+            .cursor(Cursor::Pointer)
+            .control(a11y_button(format!("FX slot {}", slot + 1)))
+            .when(fx.is_some(), |e| e.tip(name));
+        match menu {
+            Some(menu) => stack![tab, menu],
+            None => tab,
         }
-        slot_body = slot_body
-            .id(&slot_id)
-            .control(A11y::new(format!("FX slot {}", idx + 1), "button"));
-        if let Some(m_el) = menu_el {
-            slot_body = stack![slot_body, m_el];
-        }
-        cards.push(slot_body);
     }
 
-    let rack_scroll_id = format!("{id_prefix}-scroll");
-    let rack_rect = ui.rect(&rack_scroll_id);
-    let rack_el = columns(ui, t, rack_scroll_id, t.size.control * 3.2, cards);
-    let rack_bar = if let (Some(ins), Some(rrect)) = (insertion_idx, rack_rect)
-        && !slot_rects.is_empty()
-    {
-        let marker = insertion_bar(
-            t,
-            morf::prelude::Axis::X,
-            Ink::Tone(Tone::Accent),
-            rrect,
-            &slot_rects,
-            ins,
-            t.stroke.hairline,
-            0.16,
-            0.85,
-        );
-        stack![rack_el, marker]
-    } else {
-        rack_el
-    };
-
-    // The selected effect across the full width, then the others two to a row.
-    let mut populated: Vec<&EditorEffectSlot> = existing
-        .iter()
-        .copied()
-        .filter(|e| !e.empty && !e.kind.is_empty())
-        .collect();
-    populated.sort_by_key(|e| e.slot);
-
-    // As many parameter columns as keep a name and its value readable.
-    let per_row = rack_rect
-        .map_or(4, |r| (r.w / (t.size.control * 6.0)) as usize)
-        .clamp(2, 4);
-    let mut blocks = vec![rack_bar];
-    if let Some(sel_fx) = populated.iter().copied().find(|e| e.slot == *selected_slot) {
-        blocks.push(visual_effect_module_card(
+    /// One effect: its name and actions, its numbers, and what they do.
+    fn module(
+        &self,
+        ui: &mut Ui,
+        t: &Tokens,
+        fx: &EditorEffectSlot,
+        slots: usize,
+        picked: &mut u8,
+        out: &mut Vec<Action>,
+    ) -> El {
+        let (prefix, scope, slot) = (&self.prefix, self.scope, fx.slot);
+        let (byp, byp_hit) = power_toggle_btn(
             ui,
             t,
-            snap,
-            part,
-            id_prefix,
-            scope,
-            sel_fx,
-            max_slot,
-            per_row,
-            selected_slot,
-            out,
-        ));
-    }
-    if show_all_visual_cards {
-        let mut others = Vec::with_capacity(populated.len());
-        for fx in &populated {
-            if fx.slot == *selected_slot {
-                continue;
+            format!("{prefix}-byp-{slot}"),
+            format!(
+                "{} {}",
+                if fx.bypassed { "Enable" } else { "Bypass" },
+                fx.kind
+            ),
+            !fx.bypassed,
+        );
+        if byp_hit {
+            let op = EditOp::SetEffectBypass {
+                scope,
+                slot,
+                bypassed: !fx.bypassed,
+            };
+            self.edit(op, out);
+        }
+        let mut action = |what: &str, icon: Icon, name: &str, tone: PressTone| {
+            let id = format!("{prefix}-{what}-{slot}");
+            ui::press(ui, t, id, Some(icon), name, tone)
+        };
+        let left = action("mv-l", Icon::Left, "Move left", PressTone::Quiet);
+        let right = action("mv-r", Icon::Right, "Move right", PressTone::Quiet);
+        let rem = action("rem", Icon::Close, "Remove effect", PressTone::Danger);
+        let at = usize::from(slot);
+        if left.changed && at > 0 {
+            self.move_effect(at, at - 1, picked, out);
+        }
+        if right.changed && at + 1 < slots {
+            self.move_effect(at, at + 1, picked, out);
+        }
+        if rem.changed {
+            self.edit(EditOp::RemoveEffect { scope, slot }, out);
+        }
+        let tone = if fx.bypassed {
+            TextTone::Secondary
+        } else {
+            TextTone::Primary
+        };
+        let name = ui::text(t, &fx.kind, TextSize::Body, tone);
+        let number = fact(t, &slot_name(fx.rack, slot)).shrink(0);
+        let head = ui::head(
+            t,
+            Plane::Panel,
+            strip_nowrap(t, [number, name]),
+            row![byp, left.el, right.el, rem.el].align(Align::Center),
+        );
+
+        let canvas = render_effect_visual(t, fx)
+            .grow(1.0)
+            .min_h(PLOT_H)
+            .id(format!("{prefix}-plot-{slot}"));
+        let params: Vec<El> = fx
+            .params
+            .iter()
+            .map(|pm| self.param(ui, t, fx, pm, out))
+            .collect();
+        let params_id = format!("{prefix}-params-{slot}");
+        let body = if params.is_empty() {
+            ui::region(t, Plane::Well, canvas)
+        } else if params.len() <= RAIL_ROWS {
+            ui::rail(t, RAIL_W, ui::down(t, params).id(params_id), canvas).min_h(PLOT_H)
+        } else {
+            // An equaliser reads as a table: a band to a row, its frequency, gain and Q.
+            let mut rows = Vec::new();
+            let mut cells = params.into_iter().peekable();
+            while cells.peek().is_some() {
+                let line = cells.by_ref().take(3).map(|el| el.flex(1.0).min_w(0));
+                rows.push(ui::across(t, line).shrink(0));
             }
-            others.push(visual_effect_module_card(
-                ui,
-                t,
-                snap,
-                part,
-                id_prefix,
-                scope,
-                fx,
-                max_slot,
-                per_row.div_ceil(2),
-                selected_slot,
-                out,
-            ));
+            let table = ui::region(t, Plane::Panel, ui::down(t, rows)).shrink(0);
+            let canvas = ui::region(t, Plane::Well, canvas).grow(1.0);
+            ui::down(t, [canvas, table.id(params_id)])
+        };
+        let body = if fx.bypassed {
+            body.opacity(BYPASSED)
+        } else {
+            body
+        };
+        ui::down(t, [head, body.grow(1.0)])
+    }
+
+    /// A box for a time, a frequency, a pitch or a ratio, and a bar for a level or an amount.
+    fn param(
+        &self,
+        ui: &mut Ui,
+        t: &Tokens,
+        fx: &EditorEffectSlot,
+        pm: &EditorParam,
+        out: &mut Vec<Action>,
+    ) -> El {
+        let group = match fx.rack {
+            EditorRack::Group(group) => Some(group),
+            // Routes land on groups: a bus or instrument effect has none.
+            _ => None,
+        };
+        let id = format!("{}-s-{}-p-{}", self.prefix, fx.slot, pm.id);
+        let at = pm.norm;
+        let readout = if pm.display.is_empty() {
+            format!("{:.0}%", at * 100.0)
+        } else {
+            pm.display.clone()
+        };
+        let reach = group
+            .and_then(|g| mod_ring_for_target(t, self.snap, g, &pm.name))
+            .map(|(depth, color)| {
+                let to = (at + depth).clamp(0.0, 1.0);
+                ModReach::new(at.min(to), at.max(to)).with_color(color)
+            });
+        let kind = if is_spoken(&pm.name, &readout) {
+            ParamKind::Box
+        } else {
+            ParamKind::Bar
+        };
+        // Only a percentage says where it is in its range, so only that can be typed.
+        let percent = typed(&readout, 100.0)
+            .is_some_and(|n| readout.ends_with('%') && (n - f64::from(at)).abs() < 0.01);
+        let mut value = f64::from(at);
+        let mut v = ScalarValue::new(&id, &mut value, 0.0..=1.0)
+            .label(pm.name.clone())
+            .default(f64::from(pm.default_norm))
+            .format_with(move |_| readout.clone());
+        v = if percent {
+            v.parse(|s| typed(s, 100.0))
+        } else {
+            v.no_parse()
+        };
+        let cell = ui::param(ui, t, kind, &mut v, reach);
+        drop(v);
+        if cell.changed {
+            let op = EditOp::SetEffectParam {
+                scope: self.scope,
+                slot: fx.slot,
+                param: pm.id,
+                value: value as f32,
+            };
+            let tx = drag_tx_id(self.part, 20, usize::from(fx.slot), usize::from(pm.id));
+            emit_edit(out, self.part, tx, op);
         }
-        if !others.is_empty() {
-            blocks.push(pairs(t, others));
+        let badge = group.and_then(|g| self.badge(ui, t, g, &format!("{id}-modbadge"), pm, out));
+        match badge {
+            Some(badge) => row![cell.el.flex(1.0), badge.shrink(0)].align(Align::Center),
+            None => cell.el,
         }
     }
-    stacked(t, blocks)
+
+    /// The depth of the strongest route to `pm`, to drag; a right click removes the route.
+    fn badge(
+        &self,
+        ui: &mut Ui,
+        t: &Tokens,
+        group: usize,
+        id: &str,
+        pm: &EditorParam,
+        out: &mut Vec<Action>,
+    ) -> Option<El> {
+        let r = strongest_mod_route(self.snap, group, &pm.name)?;
+        let route = r.index;
+        let tip = format!(
+            "{} to {}: {} (drag depth, right-click remove)",
+            r.source,
+            r.target,
+            format_depth_percent(r.depth, ModPolarity::Bipolar)
+        );
+        let spec = ModDepthBadge::new(id, r.depth)
+            .polarity(ModPolarity::Bipolar)
+            .tone_slot(source_slot(&r.source))
+            .tooltip(Some(&tip))
+            .a11y_label(&r.source);
+        let (badge, action) = mod_depth_badge(ui, t, &spec);
+        match action {
+            ModBadgeAction::SetDepth(depth) | ModBadgeAction::CommitDepth(depth) => {
+                let op = EditOp::SetModRouteDepth {
+                    group,
+                    route,
+                    depth,
+                };
+                emit_edit(out, self.part, drag_tx_id(self.part, 31, group, route), op);
+            }
+            ModBadgeAction::Remove => self.edit(EditOp::RemoveModRoute { group, route }, out),
+            ModBadgeAction::None | ModBadgeAction::Inspect => {}
+        }
+        Some(badge)
+    }
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-fn visual_effect_module_card(
-    ui: &mut Ui,
+/// Whether a reading is a number one would say, a time, a frequency, a pitch or a ratio.
+fn is_spoken(name: &str, readout: &str) -> bool {
+    let unit = readout.trim_start_matches(|c: char| !c.is_alphabetic() && c != '\u{b0}');
+    is_q(name)
+        || matches!(
+            unit,
+            "ms" | "s" | "Hz" | "kHz" | "st" | "ct" | "x" | "\u{b0}"
+        )
+}
+
+fn fact(t: &Tokens, s: &str) -> El {
+    ui::text(t, s, TextSize::Caption, TextTone::Secondary)
+}
+
+// --- What an effect does, drawn from its live parameters ---
+
+const QUARTERS: [f64; 3] = [0.25, 0.5, 0.75];
+
+/// `plot` as high as it is let, over the axis that names its places.
+fn over_axis<S: Into<String>>(
     t: &Tokens,
-    snap: &EditorSnapshot,
-    part: usize,
-    id_prefix: &str,
-    scope: EditScope,
-    fx: &EditorEffectSlot,
-    max_slot: usize,
-    per_row: usize,
-    selected_slot: &mut u8,
-    out: &mut Vec<Action>,
+    plot: El,
+    marks: impl IntoIterator<Item = (f64, S)>,
 ) -> El {
-    let family = classify_effect(&fx.kind);
-    let (mv_left_el, mv_left_hit) = icon_btn(
-        ui,
-        t,
-        format!("{id_prefix}-mv-l-{}", fx.slot),
-        "Move left",
-        "<",
-    );
-    let (mv_right_el, mv_right_hit) = icon_btn(
-        ui,
-        t,
-        format!("{id_prefix}-mv-r-{}", fx.slot),
-        "Move right",
-        ">",
-    );
-    if mv_left_hit && fx.slot > 0 {
-        let to = fx.slot - 1;
-        emit_edit(
-            out,
-            part,
-            0,
-            EditOp::MoveEffect {
-                scope,
-                from: fx.slot,
-                to,
-            },
-        );
-        *selected_slot = to;
-    }
-    if mv_right_hit && usize::from(fx.slot) + 1 < max_slot {
-        let to = fx.slot + 1;
-        emit_edit(
-            out,
-            part,
-            0,
-            EditOp::MoveEffect {
-                scope,
-                from: fx.slot,
-                to,
-            },
-        );
-        *selected_slot = to;
-    }
-
-    let header = head(
-        t,
-        [
-            mono(t, slot_name(fx.rack, fx.slot, false), Tone::Dim),
-            caption(t, &fx.kind, if fx.bypassed { Tone::Dim } else { Tone::Ink }),
-        ],
-        [mv_left_el, mv_right_el],
-    );
-
-    let visual_plot = render_effect_visual(t, fx, family);
-
-    let (knobs, bars) = effect_controls(ui, t, snap, part, id_prefix, scope, fx, out);
-    let mut rows = vec![header, visual_plot];
-    rows.extend(knobs);
-    if !bars.is_empty() {
-        // An equaliser reads as a table: a band to a row, its frequency, gain and Q.
-        let bands = fx.params.iter().filter(|p| is_q(&p.name)).count() > 1;
-        let across = if bands { per_row.min(3) } else { per_row };
-        rows.push(cell_grid(t, bars, across));
-    }
-    let module = stacked(t, rows);
-    if fx.bypassed {
-        module.opacity(0.62)
-    } else {
-        module
-    }
+    let marks = marks
+        .into_iter()
+        .map(|(x, name)| (x as f32, name.into()))
+        .collect();
+    col![plot.flex(1.0).min_h(0), ruler(t, marks).shrink(0)].align(Align::Stretch)
 }
 
-// ============================================================================
-// 3. Real Mathematical Visual Effect Displays
-// ============================================================================
+fn hz_marks<const N: usize>(marks: [(f64, &str); N]) -> [(f64, &str); N] {
+    marks.map(|(hz, name)| (freq_to_x(hz), name))
+}
 
-fn render_effect_visual(t: &Tokens, fx: &EditorEffectSlot, family: FxVisualKind) -> El {
-    let plot_h = t.size.control * 5.2;
-    let accent = t.tone(if fx.bypassed { Tone::Dim } else { Tone::Accent });
-    let secondary = t.tone(if fx.bypassed {
-        Tone::Dim
-    } else {
-        Tone::Success
-    });
-    let contrast = t.tone(if fx.bypassed { Tone::Dim } else { Tone::Ink });
+fn render_effect_visual(t: &Tokens, fx: &EditorEffectSlot) -> El {
+    let ink = t.tone(if fx.bypassed { Tone::Dim } else { Tone::Accent });
+    let quiet = t.tone(Tone::Dim);
+    let hz_grid = || {
+        [50.0, 100.0, 200.0, 500.0, 1e3, 2e3, 5e3, 1e4]
+            .map(freq_to_x)
+            .to_vec()
+    };
+    let (kind, params) = (&fx.kind, &fx.params);
 
-    match family {
+    match classify_effect(kind) {
         FxVisualKind::FilterEq => {
-            let curve = compute_filter_eq_curve(&fx.kind, &fx.params, CURVE_SAMPLES);
-            let freq_grid = [50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0]
-                .into_iter()
-                .map(freq_to_x)
-                .collect();
-            let db_grid = vec![1.0 / 6.0, 2.0 / 6.0, 4.0 / 6.0, 5.0 / 6.0];
-            let plot = response_plot_canvas(
-                ResponsePlotCanvas::from_tokens(t)
-                    .curve(curve)
-                    .grid(db_grid, freq_grid)
-                    .zero(0.5)
-                    .diverging(accent, contrast)
-                    .plot_ink(accent),
-            )
-            .h(plot_h);
-            let axis = ruler(
-                t,
-                vec![
-                    (freq_to_x(20.0) as f32, "20".into()),
-                    (freq_to_x(100.0) as f32, "100".into()),
-                    (freq_to_x(500.0) as f32, "500".into()),
-                    (freq_to_x(1_000.0) as f32, "1k".into()),
-                    (freq_to_x(5_000.0) as f32, "5k".into()),
-                    (freq_to_x(20_000.0) as f32, "20k".into()),
-                ],
-            );
-            flush_well(t, [plot, axis])
+            let response = plot(t, ink)
+                .curve(compute_filter_eq_curve(kind, params, CURVE_SAMPLES))
+                .grid([1.0, 2.0, 4.0, 5.0].map(|n| n / 6.0).to_vec(), hz_grid())
+                .zero(0.5);
+            let marks = [
+                (20.0, "20"),
+                (100.0, "100"),
+                (500.0, "500"),
+                (1e3, "1k"),
+                (5e3, "5k"),
+                (1e4, "10k"),
+            ];
+            over_axis(t, response.el(), hz_marks(marks))
         }
         FxVisualKind::Dynamics => {
-            let dyn_data = compute_dynamics_curve(&fx.kind, &fx.params, CURVE_SAMPLES);
-            let grid_lines = vec![0.2, 0.4, 0.6, 0.8];
-            let plot = response_plot_canvas(
-                ResponsePlotCanvas::from_tokens(t)
-                    .curve(dyn_data.transfer)
-                    .own(dyn_data.reference, t.tone(Tone::Dim))
-                    .reduction(vec![dyn_data.reduction])
-                    .grid(grid_lines.clone(), grid_lines)
-                    .zero(0.5)
-                    .plot_ink(accent)
-                    .edge_color(contrast),
-            )
-            .h(plot_h);
-            let axis = ruler(
-                t,
-                vec![
-                    (0.0, "-60 dB".into()),
-                    (1.0 / 3.0, "-40".into()),
-                    (2.0 / 3.0, "-20".into()),
-                    (1.0, "0 dB".into()),
-                ],
-            );
-            let gr_meter = head(
-                t,
-                [mono(t, "GR", Tone::Dim)],
-                [BipolarMeter::from_tokens(t, -dyn_data.gr_preview)
-                    .colors(secondary, contrast)
-                    .el()
-                    .w(t.size.control * 5.0)
-                    .h(t.size.dot)],
-            );
-            flush_well(t, [plot, axis, gr_meter])
+            let data = compute_dynamics_curve(kind, params, CURVE_SAMPLES);
+            let grid = [0.2, 0.4, 0.6, 0.8].to_vec();
+            let transfer = plot(t, ink)
+                .curve(data.transfer)
+                .own(data.reference, quiet)
+                .reduction(vec![data.reduction])
+                .edge_color(quiet)
+                .grid(grid.clone(), grid)
+                .zero(0.5);
+            let marks = [
+                (0.0, "-60 dB"),
+                (1.0 / 3.0, "-40"),
+                (2.0 / 3.0, "-20"),
+                (1.0, "0 dB"),
+            ];
+            let gr = BipolarMeter::from_tokens(t, -data.gr_preview)
+                .colors(ink, ink)
+                .el()
+                .flex(1.0)
+                .h(SPACE);
+            let gr = strip_nowrap(t, [fact(t, "GR").shrink(0), gr])
+                .pad((SPACE, 0.0))
+                .h(CONTROL)
+                .shrink(0);
+            let screen = over_axis(t, transfer.el(), marks).flex(1.0).min_h(0);
+            ui::down(t, [screen, gr])
         }
         FxVisualKind::Waveshaper => {
-            let ws = compute_waveshaper_curve(&fx.kind, &fx.params, CURVE_SAMPLES);
-            let grid_lines = vec![0.25, 0.75];
-            let plot = response_plot_canvas(
-                ResponsePlotCanvas::from_tokens(t)
-                    .curve(ws.transfer)
-                    .own(ws.reference, t.tone(Tone::Dim))
-                    .grid(grid_lines.clone(), grid_lines)
-                    .zero(0.5)
-                    .diverging(accent, secondary)
-                    .plot_ink(accent),
-            )
-            .h(plot_h)
-            .grow(1.0);
-
-            let harm_bars: Vec<(f32, Color)> = ws
+            let ws = compute_waveshaper_curve(kind, params, CURVE_SAMPLES);
+            let grid = vec![0.25, 0.75];
+            let transfer = plot(t, ink)
+                .curve(ws.transfer)
+                .own(ws.reference, quiet)
+                .grid(grid.clone(), grid)
+                .zero(0.5);
+            // The fundamental, then what the shaper adds.
+            let harmonics: Vec<(f32, Color)> = ws
                 .harmonics
                 .iter()
                 .enumerate()
-                .map(|(i, &lvl)| {
-                    let c = if i == 0 {
-                        t.tone(Tone::Dim)
-                    } else if i % 2 == 1 {
-                        accent
-                    } else {
-                        contrast
-                    };
-                    (lvl, c)
+                .map(|(i, &level)| {
+                    (
+                        level,
+                        if i == 0 {
+                            t.tone(Tone::Hairline)
+                        } else {
+                            quiet
+                        },
+                    )
                 })
                 .collect();
-            let harm_panel = col([
-                mono(t, "Harmonics", Tone::Dim),
-                bars(t, &harm_bars, Tone::Well).h(plot_h - t.size.line),
-            ])
+            let harmonics = col![
+                bars(t, &harmonics, Tone::Well).flex(1.0).min_h(0),
+                row![fact(t, "Harmonics")].center().shrink(0)
+            ]
             .align(Align::Stretch)
-            .w(t.size.control * 3.8)
-            .shrink(0);
-
-            flush_well(t, [panes([plot, harm_panel])])
+            .flex(1.0)
+            .min_w(0);
+            ui::across(t, [transfer.el().flex(3.0).min_w(0), harmonics])
         }
         FxVisualKind::Reverb => {
-            let rev = compute_reverb_decay(&fx.params, CURVE_SAMPLES);
-            let plot = response_plot_canvas(
-                ResponsePlotCanvas::from_tokens(t)
-                    .curve(rev.lf_decay)
-                    .own(rev.hf_decay, secondary)
-                    .grid(vec![0.25, 0.5, 0.75], vec![0.2, 0.4, 0.6, 0.8])
-                    .zero(0.96)
-                    .diverging(accent, accent)
-                    .plot_ink(accent),
-            )
-            .h(plot_h);
-            let axis = ruler(
-                t,
-                vec![
-                    (0.0, "0 ms".into()),
-                    (0.25, rev.tick_25),
-                    (0.5, rev.tick_50),
-                    (1.0, rev.tick_100),
-                ],
-            );
-            flush_well(t, [plot, axis])
+            let rev = compute_reverb_decay(params, CURVE_SAMPLES);
+            let decay = plot(t, ink)
+                .curve(rev.lf_decay)
+                .own(rev.hf_decay, quiet)
+                .grid(QUARTERS.to_vec(), [0.2, 0.4, 0.6, 0.8].to_vec())
+                .zero(0.96);
+            let marks = [
+                (0.0, "0 ms".to_owned()),
+                (0.25, rev.tick_25),
+                (0.5, rev.tick_50),
+                (1.0, rev.tick_100),
+            ];
+            over_axis(t, decay.el(), marks)
         }
         FxVisualKind::Delay => {
-            let dly = compute_delay_taps(&fx.kind, &fx.params);
-            let tap_bars: Vec<(f32, Color)> = dly
+            let dly = compute_delay_taps(kind, params);
+            // The taps stand back from the envelope, the right ones further than the left.
+            let (near, far) = (t.tone(Tone::Hairline), Plane::Control.color(t));
+            let taps: Vec<(f32, Color)> = dly
                 .taps
                 .iter()
-                .enumerate()
-                .map(|(i, &(lvl, is_right))| {
-                    let c = if is_right {
-                        secondary
-                    } else if i == 0 {
-                        accent
-                    } else {
-                        t.color.series((i % 4) as u8)
-                    };
-                    (lvl, c)
-                })
+                .map(|&(level, right)| (level, if right { far } else { near }))
                 .collect();
-            let env_pts: Arc<[(f32, f32)]> = Arc::from(dly.envelope);
-            let tap_view = stack![
-                bars(t, &tap_bars, Tone::Well).h(plot_h),
-                curve_filled(t, env_pts, Tone::Accent, t.stroke.regular, 0.16)
-                    .w(Len::Fill)
-                    .h(plot_h)
+            let envelope: Arc<[(f32, f32)]> = Arc::from(dly.envelope);
+            let tone = if fx.bypassed { Tone::Dim } else { Tone::Accent };
+            let echoes = stack![
+                bars(t, &taps, Tone::Well).full(),
+                curve_filled(t, envelope, tone, t.stroke.regular, CURVE_WASH).full()
             ];
-            let axis = ruler(
-                t,
-                vec![
-                    (0.0, "Dry".into()),
-                    (0.33, dly.tick_a),
-                    (0.66, dly.tick_b),
-                    (1.0, dly.tick_c),
-                ],
-            );
-            flush_well(t, [tap_view, axis])
+            let marks = [
+                (0.0, "Dry".to_owned()),
+                (0.33, dly.tick_a),
+                (0.66, dly.tick_b),
+                (1.0, dly.tick_c),
+            ];
+            over_axis(t, echoes, marks)
         }
         FxVisualKind::StereoImager => {
-            let st = compute_stereo_imager(&fx.params, CURVE_SAMPLES);
-            // Left: M/S stereo vector field lobe + balance meter (KODA Stereo Imager left pane)
-            let field_plot = response_plot_canvas(
-                ResponsePlotCanvas::from_tokens(t)
-                    .curve(st.field_lobe)
-                    .own(st.field_axis, t.tone(Tone::Dim))
-                    .grid(vec![0.25, 0.5, 0.75], vec![0.25, 0.5, 0.75])
-                    .zero(0.95)
-                    .diverging(accent, accent)
-                    .plot_ink(accent),
-            )
-            .h(plot_h);
-            let field_col = col([
-                field_plot,
-                BipolarMeter::from_tokens(t, st.balance)
-                    .colors(accent, accent)
-                    .el()
-                    .w(Len::Fill)
-                    .h(t.size.dot),
-            ])
-            .align(Align::Stretch)
-            .w(t.size.control * 6.5)
-            .shrink(0);
-
-            // Right: Stereo Width vs Frequency (20 Hz - 20 kHz, 0% - 200%, KODA right pane)
-            let freq_grid = [50.0, 100.0, 500.0, 1000.0, 5000.0, 10000.0]
-                .into_iter()
-                .map(freq_to_x)
-                .collect();
-            let width_plot = response_plot_canvas(
-                ResponsePlotCanvas::from_tokens(t)
-                    .curve(st.width_curve)
-                    .grid(vec![0.25, 0.5, 0.75], freq_grid)
-                    .zero(0.5)
-                    .diverging(accent, secondary)
-                    .plot_ink(accent),
-            )
-            .h(plot_h);
-            let width_axis = ruler(
-                t,
-                vec![
-                    (freq_to_x(50.0) as f32, "50".into()),
-                    (freq_to_x(100.0) as f32, "100".into()),
-                    (freq_to_x(500.0) as f32, "500".into()),
-                    (freq_to_x(1_000.0) as f32, "1k".into()),
-                    (freq_to_x(5_000.0) as f32, "5k".into()),
-                    (freq_to_x(10_000.0) as f32, "10k".into()),
-                ],
-            );
-            let width_col = col![width_plot, width_axis]
+            let st = compute_stereo_imager(params, CURVE_SAMPLES);
+            // The field with its balance, then the width over frequency, 0 to 200%.
+            let field = plot(t, ink)
+                .curve(st.field_lobe)
+                .own(st.field_axis, quiet)
+                .grid(QUARTERS.to_vec(), QUARTERS.to_vec())
+                .zero(0.95);
+            let balance = BipolarMeter::from_tokens(t, st.balance)
+                .colors(ink, ink)
+                .el()
+                .w(Len::Fill)
+                .h(SPACE)
+                .shrink(0);
+            let field = col![field.el().flex(1.0).min_h(0), balance]
                 .align(Align::Stretch)
-                .grow(1.0)
+                .flex(2.0)
                 .min_w(0);
-
-            flush_well(t, [panes([field_col, width_col])])
+            let width = plot(t, ink)
+                .curve(st.width_curve)
+                .grid(QUARTERS.to_vec(), hz_grid())
+                .zero(0.5);
+            let marks = [(50.0, "50"), (500.0, "500"), (5e3, "5k")];
+            let width = over_axis(t, width.el(), hz_marks(marks));
+            ui::across(t, [field, width.flex(3.0).min_w(0)])
         }
         FxVisualKind::Modulation => {
-            let mod_data = compute_modulation_curve(&fx.kind, &fx.params, CURVE_SAMPLES);
-            let plot = response_plot_canvas(
-                ResponsePlotCanvas::from_tokens(t)
-                    .curve(mod_data.primary)
-                    .own(mod_data.secondary, secondary)
-                    .grid(vec![0.25, 0.5, 0.75], vec![0.25, 0.5, 0.75])
-                    .zero(0.5)
-                    .diverging(accent, secondary)
-                    .plot_ink(accent),
-            )
-            .h(plot_h);
-            let axis = ruler(
-                t,
-                vec![
-                    (0.0, mod_data.x0),
-                    (0.5, mod_data.x50),
-                    (1.0, mod_data.x100),
-                ],
-            );
-            flush_well(t, [plot, axis])
+            let data = compute_modulation_curve(kind, params, CURVE_SAMPLES);
+            let sweep = plot(t, ink)
+                .curve(data.primary)
+                .own(data.secondary, quiet)
+                .grid(QUARTERS.to_vec(), QUARTERS.to_vec())
+                .zero(0.5);
+            let marks = [(0.0, data.x0), (0.5, data.x50), (1.0, data.x100)];
+            over_axis(t, sweep.el(), marks)
         }
     }
 }
 
-// ============================================================================
-// 4. Bus inspector
-// ============================================================================
+// --- The bus behind the selection ---
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn bus_right_inspector(
     ui: &mut Ui,
     t: &Tokens,
@@ -1364,261 +1141,196 @@ pub(super) fn bus_right_inspector(
         .find(|b| b.index == bus_idx)
         .or_else(|| snap.buses.first())
     else {
-        return col![];
+        return row![];
     };
+    let id = |what: &str| format!("ed-{part}-bus-{}-{what}", bus.index);
 
-    let part_u8 = u8::try_from(part).unwrap_or(0);
-    let color = bus_color(bus.index);
-
-    let (vol_el, vol, vol_changed) = compact_drag(
-        ui,
-        t,
-        format!("ed-{part}-bus-{}-vol", bus.index),
-        "Vol",
-        f64::from(bus.volume_db),
-        (-60.0, 12.0, 0.0, 0),
-        &format!("{:+.1} dB", bus.volume_db),
-    );
-    if vol_changed {
-        emit_edit(
-            out,
-            part,
-            drag_tx_id(part, 21, bus.index, 0),
-            EditOp::SetBusMix {
-                bus: bus.index,
-                volume_db: vol as f32,
-                pan: bus.pan,
-            },
-        );
-    }
-    let (pan_el, pan, pan_changed) = compact_drag(
-        ui,
-        t,
-        format!("ed-{part}-bus-{}-pan", bus.index),
-        "Pan",
-        f64::from(bus.pan),
-        (-1.0, 1.0, 0.0, 0),
-        &format_pan(f64::from(bus.pan)),
-    );
-    if pan_changed {
-        emit_edit(
-            out,
-            part,
-            drag_tx_id(part, 21, bus.index, 1),
-            EditOp::SetBusMix {
-                bus: bus.index,
-                volume_db: bus.volume_db,
-                pan: pan as f32,
-            },
-        );
-    }
-    let mut out_idx = usize::from(bus.output.min(15));
-    let out_r = select(
-        ui,
-        t,
-        &format!("ed-{part}-bus-{}-out-sel", bus.index),
-        &mut out_idx,
-        &OUT_LABELS,
-    );
-    if out_r.changed {
-        emit_edit(
-            out,
-            part,
-            0,
-            EditOp::SetBusOutput {
-                bus: bus.index,
-                output: u8::try_from(out_idx).unwrap_or(0),
-            },
-        );
-    }
-    let out_row = strip_nowrap(t, [caption(t, "Output", Tone::Dim), spacer(), out_r.el])
-        .align(Align::Center)
-        .pad((t.space.s, 0.0))
-        .h(t.size.control);
-
-    let mut bus_actions = Vec::new();
-    if bus.index > 0 && snap.buses.len() > 1 {
-        let (rem_el, rem_hit) =
-            kit_btn_danger(ui, t, format!("ed-{part}-bus-{}-rem", bus.index), "Remove");
-        if rem_hit {
-            emit_edit(out, part, 0, EditOp::RemoveBus { bus: bus.index });
-            if selection.active_rack == EditorRack::Bus(bus.index) {
-                selection.active_rack = EditorRack::Bus(0);
-            }
-        }
-        bus_actions.push(rem_el);
-    }
-
-    let bus_head = head(
-        t,
-        [
-            plate(color, []).w(t.space.xs).h(t.size.icon),
-            caption(t, &bus.name, Tone::Ink),
-        ],
-        bus_actions,
-    );
-
-    let bus_rack = EditorRack::Bus(bus.index);
-    let bus_scope = EditScope::Rack {
-        part: part_u8,
-        rack: bus_rack,
-    };
-    let bus_slots: Vec<&EditorEffectSlot> =
-        snap.effects.iter().filter(|e| e.rack == bus_rack).collect();
-    let populated_bus_fx: Vec<&EditorEffectSlot> = bus_slots
-        .iter()
-        .copied()
-        .filter(|e| !e.empty && !e.kind.is_empty())
-        .collect();
-    let all_bypassed = !populated_bus_fx.is_empty() && populated_bus_fx.iter().all(|e| e.bypassed);
-
-    let (bypass_all_el, bypass_all_hit) = kit_toggle(
-        ui,
-        t,
-        format!("ed-{part}-fxc-insp-bypass-all"),
-        "Bypass all",
-        all_bypassed,
-        ToggleStyle::latch(Tone::Warning),
-    );
-    if bypass_all_hit && !populated_bus_fx.is_empty() {
-        let target_bypass = !all_bypassed;
-        for fx in &populated_bus_fx {
-            emit_edit(
-                out,
-                part,
-                0,
-                EditOp::SetEffectBypass {
-                    scope: bus_scope,
-                    slot: fx.slot,
-                    bypassed: target_bypass,
-                },
-            );
+    let rem = (bus.index > 0 && snap.buses.len() > 1)
+        .then(|| ui::press(ui, t, id("rem"), None, "Remove", PressTone::Danger));
+    if rem.as_ref().is_some_and(|r| r.changed) {
+        emit_edit(out, part, 0, EditOp::RemoveBus { bus: bus.index });
+        if selection.active_rack == EditorRack::Bus(bus.index) {
+            selection.active_rack = EditorRack::Bus(0);
         }
     }
+    let title = ui::item(
+        t,
+        &id("title"),
+        false,
+        Some(bus_color(bus.index)),
+        ui::text(t, &bus.name, TextSize::Body, TextTone::Primary),
+        rem.map_or_else(|| row![], |r| r.el),
+    )
+    .cursor(Cursor::Default);
 
-    let mut fx_rows: Vec<El> = Vec::with_capacity(8);
-    for slot_idx in 0u8..8 {
-        let entry = bus_slots
-            .iter()
-            .copied()
-            .find(|e| e.slot == slot_idx && !e.empty && !e.kind.is_empty());
-        let num_el = tally((slot_idx + 1).to_string(), "8", Tone::Dim);
-
-        let row_el = if let Some(fx) = entry {
-            let (byp_el, byp_hit) = power_toggle_btn(
-                ui,
-                t,
-                format!("ed-{part}-fxc-insp-fx-byp-{slot_idx}"),
-                if fx.bypassed {
-                    "Enable FX"
-                } else {
-                    "Bypass FX"
-                },
-                !fx.bypassed,
-            );
-            if byp_hit {
-                emit_edit(
-                    out,
-                    part,
-                    0,
-                    EditOp::SetEffectBypass {
-                        scope: bus_scope,
-                        slot: slot_idx,
-                        bypassed: !fx.bypassed,
-                    },
-                );
-            }
-            let slot_btn_id = format!("ed-{part}-fxc-insp-fx-{slot_idx}");
-            let slot_hit = activated(ui, &slot_btn_id);
-            if slot_hit {
-                selection.active_rack = bus_rack;
-                selection.rack_fx_slot = slot_idx;
-            }
-            let (rem_el, rem_hit) =
-                kit_btn_danger(ui, t, format!("ed-{part}-fxc-insp-fx-rem-{slot_idx}"), "×");
-            if rem_hit {
-                emit_edit(
-                    out,
-                    part,
-                    0,
-                    EditOp::RemoveEffect {
-                        scope: bus_scope,
-                        slot: slot_idx,
-                    },
-                );
-            }
-            vec![
-                num_el,
-                caption(t, &fx.kind, if fx.bypassed { Tone::Dim } else { Tone::Ink })
-                    .grow(1.0)
-                    .id(&slot_btn_id)
-                    .control(A11y::new(format!("Edit {}", fx.kind), "button")),
-                byp_el,
-                rem_el,
-            ]
-        } else {
-            let (add_slot_el, add_slot_hit) =
-                kit_btn_ghost(ui, t, format!("ed-{part}-fxc-insp-fx-{slot_idx}"), "+");
-            if add_slot_hit {
-                selection.active_rack = bus_rack;
-                selection.rack_fx_slot = slot_idx;
-                state.fx_picker_target = Some((bus_scope, slot_idx));
-                state.fx_picker_open = true;
-            }
-            vec![num_el, spacer(), add_slot_el]
+    let mut volume = f64::from(bus.volume_db);
+    let mut v = level(id("vol"), &mut volume, 12.0, 0.0).label("Volume");
+    let vol = ui::param(ui, t, ParamKind::Bar, &mut v, None);
+    drop(v);
+    let mut pan = f64::from(bus.pan);
+    let mut v = ScalarValue::new(id("pan"), &mut pan, -1.0..=1.0)
+        .label("Pan")
+        .default(0.0)
+        .bipolar(true)
+        .format(format_pan)
+        .no_parse();
+    let pan_bar = ui::param(ui, t, ParamKind::Bar, &mut v, None);
+    drop(v);
+    if vol.changed || pan_bar.changed {
+        let op = EditOp::SetBusMix {
+            bus: bus.index,
+            volume_db: volume as f32,
+            pan: pan as f32,
         };
-        fx_rows.push(
-            strip_nowrap(t, row_el)
-                .align(Align::Center)
-                .pad((t.space.s, 0.0))
-                .h(t.size.control),
-        );
+        let tx = drag_tx_id(part, 21, bus.index, usize::from(pan_bar.changed));
+        emit_edit(out, part, tx, op);
     }
+    let mut output = usize::from(bus.output.min(15));
+    let picker = ui::pick(ui, t, &id("out-sel"), "Output", &mut output, &OUT_LABELS);
+    if picker.changed {
+        let op = EditOp::SetBusOutput {
+            bus: bus.index,
+            output: u8::try_from(output).unwrap_or(0),
+        };
+        emit_edit(out, part, 0, op);
+    }
+    let output = ui::head(t, Plane::Sidebar, fact(t, "Output"), picker.el);
 
-    let mut send_bars: Vec<El> = Vec::with_capacity(bus.sends.len());
-    for &(send_idx, ref send_name, level_db) in &bus.sends {
-        let disp = format!("{level_db:+.1} dB");
-        let (send_el, next_val, chg) = compact_drag(
-            ui,
-            t,
-            format!("ed-{part}-bus-{}-send-{send_idx}", bus.index),
-            send_name,
-            f64::from(level_db),
-            (-60.0, 6.0, -60.0, 0),
-            &disp,
-        );
-        if chg {
-            emit_edit(
-                out,
-                part,
-                drag_tx_id(part, 22, bus.index, usize::from(send_idx)),
-                EditOp::SetBusSend {
-                    bus: bus.index,
-                    send: send_idx,
-                    level_db: next_val as f32,
-                },
-            );
+    let mut blocks = vec![title, vol.el, pan_bar.el, output];
+    blocks.extend(inserts(ui, t, snap, part, bus, selection, state, out));
+    if !bus.sends.is_empty() {
+        blocks.push(ui::head(t, Plane::Sidebar, fact(t, "Sends"), row![]));
+    }
+    for &(send, ref name, level_db) in &bus.sends {
+        let mut now = f64::from(level_db);
+        let mut v = level(id(&format!("send-{send}")), &mut now, 6.0, -60.0).label(name.clone());
+        let bar = ui::param(ui, t, ParamKind::Bar, &mut v, None);
+        drop(v);
+        if bar.changed {
+            let op = EditOp::SetBusSend {
+                bus: bus.index,
+                send,
+                level_db: now as f32,
+            };
+            let tx = drag_tx_id(part, 22, bus.index, usize::from(send));
+            emit_edit(out, part, tx, op);
         }
-        send_bars.push(send_el);
+        blocks.push(bar.el);
     }
-
-    let mut blocks = vec![
-        bus_head,
-        panes([vol_el, pan_el]),
-        out_row,
-        head(t, [caption(t, "Inserts", Tone::Dim)], [bypass_all_el]),
-        col(fx_rows).align(Align::Stretch),
-    ];
-    if !send_bars.is_empty() {
-        blocks.push(head(t, [caption(t, "Sends", Tone::Dim)], []));
-        blocks.push(cell_grid(t, send_bars, 2));
-    }
-    stacked(t, blocks).id(format!("ed-{part}-fxc-inspector"))
+    ui::region(t, Plane::Sidebar, ui::down(t, blocks)).id(format!("ed-{part}-fxc-inspector"))
 }
 
-// ============================================================================
-// 5. Categorized Multi-Column FX Menu (Preserves row `:1` == "LP Filter")
-// ============================================================================
+/// A level from -60 dB up to `max`.
+fn level(id: String, db: &mut f64, max: f64, default: f64) -> ScalarValue<'_> {
+    ScalarValue::new(id, db, -60.0..=max)
+        .default(default)
+        .format(|v| format!("{v:+.1} dB"))
+        .parse(|s| typed(s, 1.0))
+        .widest_text("-60.0 dB")
+}
+
+/// The bus's insert slots, and the switch that bypasses them all.
+#[allow(clippy::too_many_arguments)]
+fn inserts(
+    ui: &mut Ui,
+    t: &Tokens,
+    snap: &EditorSnapshot,
+    part: usize,
+    bus: &EditorBus,
+    selection: &mut EditorSelection,
+    state: &mut WorkbenchUiState,
+    out: &mut Vec<Action>,
+) -> Vec<El> {
+    let rack = EditorRack::Bus(bus.index);
+    let scope = EditScope::Rack {
+        part: u8::try_from(part).unwrap_or(0),
+        rack,
+    };
+    let effects: Vec<&EditorEffectSlot> = snap
+        .effects
+        .iter()
+        .filter(|e| e.rack == rack && is_loaded(e))
+        .collect();
+    let id = |what: &str| format!("ed-{part}-fxc-insp-{what}");
+    let mut off = !effects.is_empty() && effects.iter().all(|e| e.bypassed);
+    let all = ui::switch(
+        ui,
+        t,
+        id("bypass-all"),
+        SwitchKind::Plain,
+        "Bypass all",
+        &mut off,
+        !effects.is_empty(),
+    );
+    if all.changed {
+        for fx in &effects {
+            let op = EditOp::SetEffectBypass {
+                scope,
+                slot: fx.slot,
+                bypassed: off,
+            };
+            emit_edit(out, part, 0, op);
+        }
+    }
+    let mut rows = vec![ui::head(t, Plane::Sidebar, fact(t, "Inserts"), all.el)];
+    for slot in 0u8..8 {
+        let row_id = id(&format!("fx-{slot}"));
+        let fx = effects.iter().find(|e| e.slot == slot);
+        if activated(ui, &row_id) {
+            selection.active_rack = rack;
+            selection.rack_fx_slot = slot;
+            if fx.is_none() {
+                state.fx_picker_target = Some((scope, slot));
+                state.fx_picker_open = true;
+            }
+        }
+        let number = ui::num(t, (slot + 1).to_string(), "8");
+        let (name, says, tone, end) = if let Some(fx) = fx {
+            let hint = if fx.bypassed {
+                "Enable FX"
+            } else {
+                "Bypass FX"
+            };
+            let byp_id = id(&format!("fx-byp-{slot}"));
+            let (byp, byp_hit) = power_toggle_btn(ui, t, byp_id, hint, !fx.bypassed);
+            if byp_hit {
+                let op = EditOp::SetEffectBypass {
+                    scope,
+                    slot,
+                    bypassed: !fx.bypassed,
+                };
+                emit_edit(out, part, 0, op);
+            }
+            let rem = ui::press(
+                ui,
+                t,
+                id(&format!("fx-rem-{slot}")),
+                Some(Icon::Close),
+                "Remove effect",
+                PressTone::Danger,
+            );
+            if rem.changed {
+                emit_edit(out, part, 0, EditOp::RemoveEffect { scope, slot });
+            }
+            let tone = if fx.bypassed {
+                TextTone::Secondary
+            } else {
+                TextTone::Primary
+            };
+            let end = row![byp, rem.el].align(Align::Center);
+            (fx.kind.as_str(), format!("Edit {}", fx.kind), tone, end)
+        } else {
+            let says = format!("Add an effect in slot {}", slot + 1);
+            ("Empty", says, TextTone::Secondary, fact(t, "+"))
+        };
+        let lead = strip_nowrap(t, [number, ui::text(t, name, TextSize::Body, tone)]);
+        let picked = selection.active_rack == rack && selection.rack_fx_slot == slot;
+        rows.push(ui::item(t, &row_id, picked, None, lead, end).control(a11y_button(says)));
+    }
+    rows
+}
+
+// --- Categorized Multi-Column FX Menu (Preserves row `:1` == "LP Filter") ---
 
 fn build_fx_menu_items(available: &[String], has_existing: bool) -> Vec<MenuItem<FxMenuChoice>> {
     let source: Vec<String> = if available.is_empty() {
@@ -1667,9 +1379,7 @@ fn build_fx_menu_items(available: &[String], has_existing: bool) -> Vec<MenuItem
     rows
 }
 
-// ============================================================================
-// 6. Pure Mathematical DSP Curve Evaluators (Unit-Tested)
-// ============================================================================
+// --- Pure Mathematical DSP Curve Evaluators (Unit-Tested) ---
 
 fn classify_effect(kind: &str) -> FxVisualKind {
     let k = kind.to_ascii_lowercase();
@@ -1748,10 +1458,10 @@ fn db_to_plot_y(db: f64, span_db: f64) -> f64 {
 }
 
 /// A slot's number and, in a group, whether it runs before or after the amplifier.
-fn slot_name(rack: EditorRack, slot: u8, short: bool) -> String {
+fn slot_name(rack: EditorRack, slot: u8) -> String {
     let stage = match rack {
-        EditorRack::Group(_) if !short && slot < 4 => " pre",
-        EditorRack::Group(_) if !short => " post",
+        EditorRack::Group(_) if slot < 4 => " pre",
+        EditorRack::Group(_) => " post",
         _ => "",
     };
     format!("{}{stage}", slot + 1)
@@ -2207,7 +1917,7 @@ struct StereoImagerData {
     balance: f32,
 }
 
-/// Evaluates KODA Stereo Imager dual-graph model: M/S stereo lobe + mono-bass width response.
+/// Evaluates the stereo imager's two graphs: M/S stereo lobe + mono-bass width response.
 fn compute_stereo_imager(params: &[EditorParam], n_pts: usize) -> StereoImagerData {
     let n = n_pts.max(8);
     let width = find_param_norm(params, &["width", "stereo", "spread"]).unwrap_or(0.5) * 2.0;
@@ -2325,19 +2035,25 @@ fn compute_modulation_curve(kind: &str, params: &[EditorParam], n_pts: usize) ->
     }
 }
 
-fn short_name(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        s.to_owned()
-    } else {
-        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
-        out.push('…');
-        out
-    }
-}
+// The forwarding shims in `mapping_wave` have no user left. They go in the close-out that owns that
+// file, and this with them.
+const _: () = {
+    use super::mapping_wave as shim;
+    type Els = [El; 1];
+    type Drag =
+        fn(&mut Ui, &Tokens, Id, &str, f64, (f64, f64, f64, usize), &str) -> (El, f64, bool);
+    let _: Drag = shim::compact_drag;
+    let _: fn(Els) -> El = shim::panes;
+    let _: fn(&Tokens, Els) -> El = shim::stacked;
+    let _: fn(&Tokens) -> f32 = shim::head_h;
+    let _: fn(&Tokens, Els, Els) -> El = shim::head;
+    let _: fn(&Tokens, Els) -> El = shim::flush_well;
+    let _: fn(&Tokens, String, Tone) -> El = shim::caption;
+    let _: fn(&Tokens, String, Tone) -> El = shim::mono;
+    let _: fn(&mut Ui, &Tokens, Id, &str, &str) -> (El, bool) = shim::icon_btn;
+};
 
-// ============================================================================
-// 8. Unit Tests: Mathematical DSP Curves & Live KODA UI Interaction Contracts
-// ============================================================================
+// --- Unit Tests: Mathematical DSP Curves and the view's wiring ---
 
 #[cfg(test)]
 #[allow(clippy::indexing_slicing)]
@@ -2360,10 +2076,9 @@ mod tests {
 
     #[test]
     fn a_group_slot_says_which_side_of_the_amplifier_it_is_on() {
-        assert_eq!(slot_name(EditorRack::Group(1), 3, false), "4 pre");
-        assert_eq!(slot_name(EditorRack::Group(1), 4, false), "5 post");
-        assert_eq!(slot_name(EditorRack::Group(1), 3, true), "4");
-        assert_eq!(slot_name(EditorRack::Bus(0), 3, false), "4");
+        assert_eq!(slot_name(EditorRack::Group(1), 3), "4 pre");
+        assert_eq!(slot_name(EditorRack::Group(1), 4), "5 post");
+        assert_eq!(slot_name(EditorRack::Bus(0), 3), "4");
     }
 
     #[test]
@@ -2495,7 +2210,7 @@ mod tests {
     }
 
     #[test]
-    fn koda_routing_view_wires_bus_crud_bypass_all_and_signal_routing() {
+    fn the_routing_view_wires_bus_crud_bypass_all_and_signal_routing() {
         let mut app = App::default();
         app.view.browser_hidden = true;
         app.view.editor_selection.pillar = EditorPillar::Processing;
