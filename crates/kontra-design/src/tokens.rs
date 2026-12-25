@@ -13,7 +13,7 @@ use std::sync::LazyLock;
 
 use morf::geometry::vector::{ColorStop, Gradient};
 use morf::prelude::*;
-use morf::theme::{AccentScope, ColorTokens, Plane, ThemeSpec, derive as derive_theme};
+use morf::theme::{AccentScope, ColorTokens, Plane, ThemeSpec, derive as derive_theme, ink_on};
 
 // ---------------------------------------------------------------------------
 // Type tokens
@@ -126,14 +126,20 @@ pub const TOKENS: [(&str, &str); 4] = [
 
 /// Maximum chroma when leaning greys toward the accent hue.
 const TINT: f32 = 0.04;
+/// Scales the lightness step between planes: under 1 keeps neighbouring panels calm.
+const PLANE_CONTRAST: f32 = 0.9;
+/// How far the primary ink sits back from its derived maximum toward the page.
+const INK_SOFTEN: f32 = 0.03;
 
 impl Look {
-    /// The default KONTRA look: neutral graphite greys.
+    /// The default KONTRA look: deep matte charcoal and a brushed-steel accent just over
+    /// secondary text. Its chroma stays under 0.02, where the kit draws value bars as quiet neutral
+    /// steps; its hue anchors the categorical series on sage, teal and slate, which sRGB keeps muted.
     pub const GRAPHITE: Self = Self {
-        ground: Color::oklch(0.22, 0.0, 0.0),
-        accent: Color::oklch(0.86, 0.0, 0.0),
-        secondary: Color::oklch(0.72, 0.0, 0.0),
-        warning: Color::oklch(0.75, 0.15, 105.0),
+        ground: Color::oklch(0.175, 0.0, 0.0),
+        accent: Color::oklch(0.68, 0.014, 150.0),
+        secondary: Color::oklch(0.66, 0.0, 0.0),
+        warning: Color::oklch(0.76, 0.11, 85.0),
     };
 
     /// The Original look: deep neutral matte backdrop so library faces read
@@ -223,7 +229,10 @@ impl Look {
     /// `ThemeSpec -> derive -> ColorTokens` pipeline.
     #[must_use]
     pub const fn spec(&self) -> ThemeSpec {
-        ThemeSpec::new(self.ground, self.accent)
+        ThemeSpec {
+            contrast: PLANE_CONTRAST,
+            ..ThemeSpec::new(self.ground, self.accent)
+        }
     }
 
     /// The tokens as `#rrggbb`, for the host to save.
@@ -306,7 +315,7 @@ impl Look {
     /// Creates a MORF 2 [`Ui`] configured with this instance look and studio fonts.
     #[must_use]
     pub fn ui(self) -> Ui {
-        let mut ui = Ui::new(morf::Look::HighContrast);
+        let mut ui = Ui::new(morf::Look::StudioDark);
         use_fonts(&mut ui);
         self.sync(&mut ui);
         ui
@@ -350,18 +359,13 @@ thread_local! {
     static LOOK_CACHE: RefCell<Option<LookCache>> = const { RefCell::new(None) };
 }
 
-fn calm_hairlines(mut d: ColorTokens) -> ColorTokens {
+/// Softens the derived ink, takes the look's own secondary text, and turns lines into quiet seams.
+fn calm(look: Look, mut d: ColorTokens) -> ColorTokens {
+    d.ink = d.ink.mix(d.plane(Plane::Page), INK_SOFTEN);
+    d.dim = look.secondary;
     d.hairline = d.plane(Plane::Page).mix(d.ink, 0.08);
     d.edge = d.plane(Plane::Panel).mix(d.ink, 0.09);
     d
-}
-
-fn on_color(bg: Color) -> Color {
-    if bg.0.l > 0.62 {
-        Color::oklch(0.14, 0.0, 0.0)
-    } else {
-        Color::oklch(0.95, 0.0, 0.0)
-    }
 }
 
 fn build_kit_tokens(look: Look, d: &ColorTokens) -> morf_kit::Tokens {
@@ -369,7 +373,7 @@ fn build_kit_tokens(look: Look, d: &ColorTokens) -> morf_kit::Tokens {
     t.color = morf_kit::Palette::from_color_tokens(d, AccentScope::Primary);
     t.color.dim = look.secondary;
     t.color.accent = look.accent;
-    t.color.on_accent = on_color(look.accent);
+    t.color.on_accent = ink_on(look.accent);
     t.color.warning = look.warning;
     t.text = morf_kit::TypeScale {
         micro: MICRO,
@@ -405,7 +409,7 @@ fn cached_for<R>(look: Look, f: impl FnOnce(&LookCache) -> R) -> R {
             *slot = None;
         }
         let cache = slot.get_or_insert_with(|| {
-            let derived = calm_hairlines(derive_theme(&look.spec()));
+            let derived = calm(look, derive_theme(&look.spec()));
             let kit = build_kit_tokens(look, &derived);
             LookCache { look, derived, kit }
         });
@@ -645,7 +649,7 @@ fn part_hue(slot: usize) -> f32 {
 /// Part `slot`'s colour: hues a golden angle apart, skipping amber so warnings stay unmistakable.
 #[must_use]
 pub fn part_color(slot: usize) -> Color {
-    Color::oklch(0.7, 0.1, part_hue(slot))
+    Color::oklch(0.68, 0.085, part_hue(slot))
 }
 
 /// Low-chroma part-tinted surface colour derived from the active look's ground.
@@ -777,6 +781,23 @@ mod tests {
     fn default_look_is_neutral_grey() {
         assert!(Look::GRAPHITE.ground.0.c.abs() < 1e-6);
         assert!(Look::ORIGINAL.ground.0.c.abs() < 1e-6);
+    }
+
+    #[test]
+    fn default_look_keeps_its_plane_and_ink_hierarchy() {
+        use morf::theme::contrast::{AA_TEXT, NON_TEXT, contrast_ratio};
+
+        let c = Look::GRAPHITE.kit().color;
+        c.validate_elevation().expect("planes climb in clear steps");
+        for plane in [c.well, c.canvas, c.surface, c.raised, c.overlay()] {
+            let [ink, dim, accent] = [c.ink, c.dim, c.accent].map(|f| contrast_ratio(f, plane));
+            assert!(dim >= AA_TEXT && accent >= NON_TEXT, "{dim} {accent}");
+            assert!(ink > dim * 1.5, "ink {ink} must lead dim {dim}");
+        }
+        assert!(contrast_ratio(c.on_accent, c.accent) >= AA_TEXT);
+        assert!(contrast_ratio(c.hairline, c.surface) < NON_TEXT);
+        // Active marks lead captions, but a filled button must not outshine the text around it.
+        assert!(c.dim.0.l < c.accent.0.l && c.accent.0.l < c.ink.0.l);
     }
 
     #[test]
