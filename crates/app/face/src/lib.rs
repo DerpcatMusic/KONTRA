@@ -942,6 +942,8 @@ impl Live {
         if let Some(native) = &mut self.native {
             let decls: Vec<_> = changed.into_iter().map(|(_, d)| d).collect();
             out.extend(native.refresh(&mut bld, face, &decls));
+        } else {
+            expand_bottom_clipping(&mut bld.ui);
         }
         (self.tree, self.assets, self.styles) = (bld.ui, bld.assets, bld.styles);
         Changes {
@@ -1198,8 +1200,116 @@ fn build(
     for skipped in face.view.iter().flat_map(|v| &v.skipped) {
         bld.unsupported(None, "performance view control", skipped.clone());
     }
+    if native.is_none() {
+        expand_bottom_clipping(&mut bld.ui);
+    }
     bld.ui.validate()?;
     Ok((native, by_id, own_layer, base_z, auto_grid, nks))
+}
+
+/// Safely expands a non-NUI Kontakt page's height by up to 16 px when a visible
+/// interactive control horizontally within `[0, page.width)` strictly crosses
+/// the bottom edge (`y < page.height && y + h > page.height`), e.g. Pacific's
+/// `$5o41d` Release knob (`+7 px`) and Vista's `$s00ny` slider (`+4 px`).
+/// Off-screen drawers (`x >= page.width`) and hidden controls are ignored.
+#[cfg(feature = "compat")]
+fn expand_bottom_clipping(ui: &mut ui::Interface) {
+    const MAX_BOTTOM_MARGIN: f64 = 16.0;
+    let Some(page) = ui.pages.first() else {
+        return;
+    };
+    if page.height_rows.is_some() || page.size.height <= 0.0 || page.size.width <= 0.0 {
+        return;
+    }
+    let page_w = page.size.width;
+    let page_h = page.size.height;
+    let mut needed_h = page_h;
+    for i in 0..ui.widgets.len() {
+        let wref = ui::WidgetRef(i);
+        let Some(w) = ui.widgets.get(i) else {
+            continue;
+        };
+        if w.page != ui::PageRef(0) || w.placement != ui::Placement::Pixels || !ui.visible(wref) {
+            continue;
+        }
+        let interactive = matches!(
+            w.kind,
+            ui::Kind::Knob { .. }
+                | ui::Kind::Slider { .. }
+                | ui::Kind::Button { .. }
+                | ui::Kind::Switch
+                | ui::Kind::Menu { .. }
+                | ui::Kind::ValueEdit { .. }
+                | ui::Kind::Table { .. }
+                | ui::Kind::Xy { .. }
+        );
+        if !interactive {
+            continue;
+        }
+        let r = ui.page_rect(wref);
+        let (ew, eh) = effective_control_size(ui, w, r);
+        if ew <= 0.0 || eh <= 0.0 {
+            continue;
+        }
+        let in_x = r.x < page_w && r.x + ew > 0.0;
+        let crosses_bottom = r.y < page_h && r.y + eh > page_h;
+        if in_x && crosses_bottom {
+            let overflow = r.y + eh - page_h;
+            if overflow <= MAX_BOTTOM_MARGIN {
+                needed_h = needed_h.max(r.y + eh);
+            }
+        }
+    }
+    if needed_h > page_h
+        && let Some(page) = ui.pages.first_mut()
+    {
+        page.size.height = needed_h.min(f64::from(MAX_KONTAKT_HEIGHT));
+    }
+}
+
+#[cfg(feature = "compat")]
+fn effective_control_size(ui: &ui::Interface, w: &ui::Widget, r: ui::Rect) -> (f64, f64) {
+    let mut ew = r.width;
+    let mut eh = r.height;
+    let (def_w, def_h) = match &w.kind {
+        ui::Kind::Knob { .. } => (85.0, 52.0),
+        ui::Kind::Table { .. } => (87.0, 18.0),
+        ui::Kind::Xy { .. } => (87.0, 30.0),
+        _ => (85.0, 18.0),
+    };
+    let pic = w
+        .images
+        .iter()
+        .filter(|i| i.role != ui::Role::Handle)
+        .find_map(|i| match &ui.assets.get(i.asset.0)?.kind {
+            ui::AssetKind::Image(m) => m.size.map(|s| (s, m.stretch)),
+            ui::AssetKind::BitmapFont | ui::AssetKind::TrueTypeFont => None,
+        });
+    let mut stock = [false; 2];
+    if w.auto_size {
+        let axes = if w.default_axes == [false; 2] {
+            [true; 2]
+        } else {
+            w.default_axes
+        };
+        if axes[0] && ew == 0.0 {
+            ew = def_w;
+            stock[0] = true;
+        }
+        if axes[1] && eh == 0.0 {
+            eh = def_h;
+            stock[1] = true;
+        }
+    }
+    if let Some((size, stretch)) = pic.filter(|_| !matches!(w.kind, ui::Kind::Xy { .. })) {
+        if !stretch[0] || stock[0] {
+            ew = size.width;
+        }
+        if !stretch[1] || stock[1] {
+            eh = size.height;
+        }
+    }
+    (ew, eh)
 }
 
 #[cfg(feature = "compat")]
@@ -1722,6 +1832,69 @@ end on
             matches!(style.font, ui::Font::Stock(_)),
             "KSP integer $CONTROL_PAR_FONT_TYPE=14 must override .nckp string font_name, got {:?}",
             style.font
+        );
+    }
+
+    #[test]
+    fn bottom_edge_expansion_accommodates_clipped_controls_and_ignores_offscreen_drawers() {
+        let script = kontra_ksp::compile(
+            "on init
+                make_perfview
+                set_ui_height_px(185)
+                declare ui_knob $rel(0, 100, 1)
+                declare ui_button $drawer_mute
+                declare ui_button $hidden_ctrl
+                declare ui_button $far_below
+            end on",
+            &[],
+        )
+        .expect("compile KSP");
+        let face = Face::of(&script, &[]);
+        let mut engine = MockLooks::default();
+        engine.page.performance = true;
+        engine.page.height_px = Some(185);
+        engine.page.width_px = Some(633);
+
+        let pos_x = par_id(&face, "$CONTROL_PAR_POS_X");
+        let pos_y = par_id(&face, "$CONTROL_PAR_POS_Y");
+        let hide = par_id(&face, "$CONTROL_PAR_HIDE");
+
+        // Pacific-like Release knob at (240, 140), auto-sized 85x52 -> bottom 192 (+7px <= 16px).
+        let rel = face.control_id("$rel").unwrap();
+        engine.set(rel, pos_x, 240);
+        engine.set(rel, pos_y, 140);
+
+        // Morphology-like off-screen slide-out drawer at x = 960 >= page width: must NOT expand.
+        let drawer = face.control_id("$drawer_mute").unwrap();
+        engine.set(drawer, pos_x, 960);
+        engine.set(drawer, pos_y, 180);
+
+        // Hidden control intersecting bottom edge: must NOT expand.
+        let hidden = face.control_id("$hidden_ctrl").unwrap();
+        engine.set(hidden, pos_x, 10);
+        engine.set(hidden, pos_y, 180);
+        engine.set(hidden, hide, HIDE_WHOLE_CONTROL);
+
+        // Control overflowing by > 16px (e.g. y = 183, h = 18 -> bottom 201, +16? no, y=184 -> +17):
+        // must NOT trigger unbounded expansion.
+        let far = face.control_id("$far_below").unwrap();
+        engine.set(far, pos_x, 10);
+        engine.set(far, pos_y, 184);
+
+        let live = Live::new(&face, 0, &engine, &|_| None).expect("Live::new");
+        let page = live.tree.pages.first().expect("page 0");
+        assert_eq!(
+            page.size.height, 192.0,
+            "visible interactive control crossing bottom within 16px should expand page height to 192"
+        );
+        assert_eq!(page.shown_height(), 196.0);
+
+        // Verify off-screen drawer alone leaves page height untouched at 185.
+        engine.set(rel, pos_y, 100);
+        let live2 = Live::new(&face, 0, &engine, &|_| None).expect("Live::new");
+        assert_eq!(
+            live2.tree.pages[0].size.height, 185.0,
+            "off-screen/hidden/>16px controls must not expand page height"
         );
     }
 }

@@ -197,6 +197,7 @@ impl Look {
         bare: bool,
         (artwork, button): (Option<&[Arc<Image>; 3]>, Option<&Arc<Image>>),
         glyphs: Option<&kontra_ui_pictures::Glyphs>,
+        stock_font: Option<&kontra_ui_pictures::Font>,
     ) -> Vec<El> {
         let bg = bare || !wd.hide.background || matches!(self, Self::Button { .. });
         let ink = |default: u32| style.map_or(rgb(default), |s| super::color(s.color));
@@ -270,6 +271,7 @@ impl Look {
                     align,
                     dims,
                     glyphs,
+                    stock_font,
                     color,
                     metrics,
                     None,
@@ -365,6 +367,18 @@ impl Look {
                     }
                 }
                 let text_ink = ink(0xfe_fefe);
+                let right_inset = if wd.menu_arrow {
+                    let h_pt = if scale > 0. { h / scale } else { h };
+                    (h_pt * f64::from(model::TextPolicy::KONTAKT.menu_arrow_height_factor)).max(16.)
+                        + f64::from(model::TextPolicy::KONTAKT.menu_inset[1])
+                } else {
+                    1.
+                };
+                let fallback_w = if wd.menu_arrow {
+                    (w - right_inset * scale).max(0.)
+                } else {
+                    w
+                };
                 parts.push(render_caption(
                     caption,
                     wd,
@@ -373,11 +387,12 @@ impl Look {
                     align,
                     dims,
                     glyphs,
+                    stock_font,
                     default_rgba,
                     StockMetrics::Field,
                     wd.text_y,
-                    [7., 1., 1. - text_drop(wd.text_y)],
-                    w,
+                    [7., right_inset, 1. - text_drop(wd.text_y)],
+                    fallback_w,
                     None,
                 ));
                 if wd.menu_arrow && !pictured {
@@ -400,10 +415,14 @@ impl Look {
                 turn,
                 ..
             } => {
-                if let Some(art) = artwork.filter(|_| !wd.hide.title && !wd.hide.value) {
+                // At HiDPI (`device > 1.0`), render crisp native vector knobs
+                // instead of upscaling the blurry 1x Classic Kontakt PNG triad.
+                if device <= 1.0
+                    && let Some(art) = artwork.filter(|_| !wd.hide.title && !wd.hide.value)
+                {
                     bitmap_knob(wd, title, value, scale, art, glyphs)
                 } else {
-                    knob(wd, title, value, *turn, scale, bare)
+                    knob(wd, title, value, *turn, scale, bare, stock_font)
                 }
             }
             Self::Dial { turn } => {
@@ -444,8 +463,9 @@ fn render_caption(
     style: Option<&TextStyle>,
     ink: Color,
     align: model::Align,
-    dims @ (_, h, scale, _): (f64, f64, f64, f64),
+    dims @ (_, h, scale, device): (f64, f64, f64, f64),
     glyphs: Option<&kontra_ui_pictures::Glyphs>,
+    stock_font: Option<&kontra_ui_pictures::Font>,
     color: model::Rgba,
     metrics: StockMetrics,
     y_override: Option<i32>,
@@ -453,20 +473,26 @@ fn render_caption(
     fallback_w: f64,
     fallback_size: Option<f32>,
 ) -> El {
-    if glyphs.is_some() {
+    let use_hidpi_stock_vector = device > 1.0
+        && stock_font.is_some()
+        && style.is_some_and(
+            |s| matches!(s.font, model::Font::Stock(id) if super::pixel_atlas(id).is_none()),
+        );
+    if !use_hidpi_stock_vector && glyphs.is_some() {
         field_words(
             caption, ink, align, dims, glyphs, color, metrics, y_override, insets,
         )
-    } else if let Some(el) = label_words(caption, style, wd, dims) {
+    } else if let Some(el) = label_words(caption, style, wd, dims, stock_font, insets[1]) {
         el
     } else {
-        words_at(
+        words_at_with_font(
             caption,
             ink,
             align,
             (fallback_w, h, scale),
             wd.text_y,
             fallback_size,
+            stock_font,
         )
     }
 }
@@ -629,6 +655,14 @@ pub(super) fn rasterize_label_image(
                 }
             }
             x += advance(c, g);
+        }
+        if device > 1.0 {
+            let src_px: Vec<u8> = line
+                .iter()
+                .flat_map(|&cov| tint_rgba(style.color, u16::from(cov)))
+                .collect();
+            let src = Image::rgba(lw, lh, src_px)?;
+            return kontra_ui_pictures::resample(&src, dw, dh);
         }
         let (across, down) = (area(lw, dw, device), area(lh, dh, device));
         let line = &line;
@@ -895,51 +929,111 @@ pub(super) fn rotary(tree: &Interface, w: &Widget) -> bool {
         })
 }
 
-fn knob(wd: &Widget, title: &str, value: &str, turn: u16, s: f64, bare: bool) -> Vec<El> {
+fn knob(
+    wd: &Widget,
+    title: &str,
+    value: &str,
+    turn: u16,
+    s: f64,
+    bare: bool,
+    stock_font: Option<&kontra_ui_pictures::Font>,
+) -> Vec<El> {
     let ring = if bare { rgb(0x2e_2e2e) } else { rgb(0x3a_3a3a) };
-    let a = (f64::from(turn) / 1000.).mul_add(270., -135.).to_radians();
-    let (x, y) = (19. + 7. * a.sin(), 20. - 7. * a.cos());
-    let mut parts = vec![
-        place_at(
-            morf_kit::rim(
-                morf_kit::plate(ring, []).w(38. * s).h(38. * s).pill(),
-                s as f32,
-                rgb(0x14_1414),
-            ),
-            0.0,
-            s as f32,
-        ),
-        place_at(
-            morf_kit::plate(rgb(0xe8_e8e5), [])
-                .w(22. * s)
-                .h(22. * s)
-                .pill(),
-            (8. * s) as f32,
-            (9. * s) as f32,
-        ),
-        place_at(
-            morf_kit::plate(rgb(0x2a_2a2a), [])
-                .w(3. * s)
-                .h(3. * s)
-                .pill(),
-            ((x - 1.5) * s) as f32,
-            ((y - 1.5) * s) as f32,
-        ),
-    ];
+    let t = (f64::from(turn) / 1000.).clamp(0., 1.);
+    let a = t.mul_add(270., -135.).to_radians();
+    let show_arc = !wd.hide.unit;
+    let dial_w = 38. * s;
+    let dial_h = 40. * s;
+    let dial_key = CanvasKey::new(0x4b4e_4f42_4152_4301_u64)
+        .of(&[turn, u16::from(bare), u16::from(show_arc)])
+        .of(&s.to_bits())
+        .finish();
+    let track_rgba = rgb(0x1f_1f1f).to_linear_rgba().to_array();
+    let arc_rgba = rgb(0xd9_d9d2).to_linear_rgba().to_array();
+    let pointer_rgba = rgb(0x22_2222).to_linear_rgba().to_array();
+    let dial_overlay = canvas_keyed(dial_key, move |_| {
+        let (cx, cy) = (19. * s, 20. * s);
+        let arc_r = 14.75 * s;
+        let arc_path = |start_deg: f64, end_deg: f64| -> Path {
+            let mut p = Path::new();
+            let steps = 28usize;
+            for i in 0..=steps {
+                let frac = i as f64 / steps as f64;
+                let ang = (start_deg + (end_deg - start_deg) * frac).to_radians();
+                let pt = morf::geometry::Point::new(
+                    (cx + arc_r * ang.sin()) as f32,
+                    (cy - arc_r * ang.cos()) as f32,
+                );
+                if i == 0 {
+                    p.move_to(pt);
+                } else {
+                    p.line_to(pt);
+                }
+            }
+            p
+        };
+        let stroke = StrokeStyle {
+            width: (2.2 * s) as f32,
+            cap: Cap::Round,
+            join: Join::Round,
+            ..StrokeStyle::default()
+        };
+        let mut draws = vec![Draw::stroke(
+            arc_path(-135., 135.),
+            Paint::Solid(track_rgba),
+            stroke.clone(),
+        )];
+        if show_arc && t > 0.002 {
+            draws.push(Draw::stroke(
+                arc_path(-135., -135. + 270. * t),
+                Paint::Solid(arc_rgba),
+                stroke,
+            ));
+        }
+        let mut ptr = Path::new();
+        ptr.move_to(morf::geometry::Point::new(
+            (cx + 3.5 * s * a.sin()) as f32,
+            (cy - 3.5 * s * a.cos()) as f32,
+        ));
+        ptr.line_to(morf::geometry::Point::new(
+            (cx + 9.2 * s * a.sin()) as f32,
+            (cy - 9.2 * s * a.cos()) as f32,
+        ));
+        draws.push(Draw::stroke(
+            ptr,
+            Paint::Solid(pointer_rgba),
+            StrokeStyle {
+                width: (1.8 * s) as f32,
+                cap: Cap::Round,
+                join: Join::Round,
+                ..StrokeStyle::default()
+            },
+        ));
+        draws
+    })
+    .w(dial_w)
+    .h(dial_h);
     let side = (KNOB.0 - 36.) * s;
     let label_box = |text: &str, ink: u32, bh: f64, bg: u32, by: f64| {
-        place_at(
-            morf_kit::plate(
-                rgb(bg),
-                [words(text, rgb(ink), model::Align::Left, side, bh * s, s)],
-            )
+        let pad_x = (3. * s) as f32;
+        let text_row = row([text_el_with_font(text, 9.0 * s, rgb(ink), stock_font)])
+            .align(Align::Center)
+            .justify(Justify::Start)
             .w(side)
             .h(bh * s)
-            .radius((3. * s) as f32),
+            .pad((pad_x, 0.));
+        place_at(
+            morf_kit::plate(rgb(bg), [text_row])
+                .w(side)
+                .h(bh * s)
+                .radius((3. * s) as f32),
             (36. * s) as f32,
             (by * s) as f32,
         )
     };
+    let mut parts = Vec::with_capacity(5);
+    // Place title and value pills behind the dial bezel so the circular rim
+    // tucks cleanly over their left edge, matching Classic Kontakt geometry.
     if !wd.hide.title {
         parts.push(label_box(
             title,
@@ -958,6 +1052,30 @@ fn knob(wd: &Widget, title: &str, value: &str, turn: u16, s: f64, bare: bool) ->
             wd.value_y.map_or(21., f64::from),
         ));
     }
+    parts.extend([
+        place_at(
+            morf_kit::rim(
+                morf_kit::plate(ring, []).w(38. * s).h(38. * s).pill(),
+                s as f32,
+                rgb(0x14_1414),
+            ),
+            0.0,
+            s as f32,
+        ),
+        place_at(
+            morf_kit::rim(
+                morf_kit::plate(rgb(0xe8_e8e5), [])
+                    .w(22. * s)
+                    .h(22. * s)
+                    .pill(),
+                (0.75 * s) as f32,
+                rgb(0x55_5552),
+            ),
+            (8. * s) as f32,
+            (9. * s) as f32,
+        ),
+        dial_overlay,
+    ]);
     parts
 }
 
@@ -1017,6 +1135,8 @@ fn label_words(
     style: Option<&TextStyle>,
     wd: &Widget,
     (w, h, scale, device): (f64, f64, f64, f64),
+    stock_font: Option<&kontra_ui_pictures::Font>,
+    menu_right_inset: f64,
 ) -> Option<El> {
     let style = style
         .filter(|s| matches!(s.font, model::Font::Stock(id) if super::pixel_atlas(id).is_none()))?;
@@ -1024,7 +1144,9 @@ fn label_words(
     label.text_y = wd.text_y;
     let menu = matches!(wd.kind, Kind::Menu { .. }) && style.inset.is_none();
     let style = TextStyle {
-        inset: menu.then_some([7., 1.]).or(style.inset),
+        inset: menu
+            .then_some([7., menu_right_inset as f32])
+            .or(style.inset),
         ..style.clone()
     };
     Some(super::words_el(
@@ -1033,7 +1155,7 @@ fn label_words(
         &label,
         (w, h),
         (scale, device),
-        None,
+        stock_font,
         &model::TextPolicy::KONTAKT,
     ))
 }
@@ -1046,8 +1168,20 @@ fn words_at(
     y_override: Option<i32>,
     size: Option<f32>,
 ) -> El {
+    words_at_with_font(text, ink, align, (w, h, s), y_override, size, None)
+}
+
+fn words_at_with_font(
+    text: &str,
+    ink: Color,
+    align: model::Align,
+    (w, h, s): (f64, f64, f64),
+    y_override: Option<i32>,
+    size: Option<f32>,
+    font: Option<&kontra_ui_pictures::Font>,
+) -> El {
     let size = size.map_or(super::TEXT - 1., f64::from) * s;
-    let row = row([text_el(text, size, ink)])
+    let row = row([text_el_with_font(text, size, ink, font)])
         .align(Align::Center)
         .justify(match align {
             model::Align::Left => Justify::Start,
@@ -1069,7 +1203,12 @@ fn words(text: &str, ink: Color, align: model::Align, w: f64, h: f64, s: f64) ->
     words_at(text, ink, align, (w, h, s), None, None)
 }
 
-fn text_el(t: &str, size: f64, ink: Color) -> El {
+fn text_el_with_font(
+    t: &str,
+    size: f64,
+    ink: Color,
+    font: Option<&kontra_ui_pictures::Font>,
+) -> El {
     let el = morf_kit::ink_text(
         &kontra_design::kit(),
         t.to_owned(),
@@ -1081,7 +1220,10 @@ fn text_el(t: &str, size: f64, ink: Color) -> El {
     .axes(&[("wght", 400.0)])
     .lines(1)
     .min_w(0.);
-    match super::noto_face() {
+    match font
+        .map(kontra_ui_pictures::Font::morf)
+        .or_else(super::noto_face)
+    {
         Some(f) => el.font(f),
         None => el,
     }

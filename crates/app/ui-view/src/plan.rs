@@ -540,29 +540,38 @@ pub(super) fn text_insets(
             && !widget.images.is_empty()
             && style.is_some_and(|s| s.align != model::Align::Center);
         match widget.kind {
-            model::Kind::Menu { .. } if !kontakt_pictured_edge_aligned => {
-                let arrow_reserve = if widget.menu_arrow {
-                    height * f64::from(policy.menu_arrow_height_factor)
+            model::Kind::Menu { .. } => {
+                let arrow_reserve = if widget.menu_arrow && policy.menu_arrow_height_factor > 0.0 {
+                    let proportional = height * f64::from(policy.menu_arrow_height_factor);
+                    if policy.vertical_align == model::VerticalAlign::Top {
+                        proportional.max(16.0 * scale)
+                    } else {
+                        proportional
+                    }
                 } else {
                     0.0
                 };
-                (
-                    f64::from(policy.menu_inset[0]) * scale,
-                    f64::from(policy.menu_inset[1]) * scale + arrow_reserve,
-                )
+                if kontakt_pictured_edge_aligned {
+                    (
+                        f64::from(policy.label_inset[0]) * scale,
+                        (f64::from(policy.menu_inset[1]) * scale + arrow_reserve)
+                            .max(f64::from(policy.label_inset[1]) * scale),
+                    )
+                } else {
+                    (
+                        f64::from(policy.menu_inset[0]) * scale,
+                        f64::from(policy.menu_inset[1]) * scale + arrow_reserve,
+                    )
+                }
             }
             model::Kind::Label => (
                 f64::from(policy.label_inset[0]) * scale,
                 f64::from(policy.label_inset[1]) * scale,
             ),
-            model::Kind::Button { .. } | model::Kind::Switch | model::Kind::Menu { .. }
-                if kontakt_pictured_edge_aligned =>
-            {
-                (
-                    f64::from(policy.label_inset[0]) * scale,
-                    f64::from(policy.label_inset[1]) * scale,
-                )
-            }
+            model::Kind::Button { .. } | model::Kind::Switch if kontakt_pictured_edge_aligned => (
+                f64::from(policy.label_inset[0]) * scale,
+                f64::from(policy.label_inset[1]) * scale,
+            ),
             _ => (
                 f64::from(policy.control_inset[0]) * scale,
                 f64::from(policy.control_inset[1]) * scale,
@@ -587,13 +596,25 @@ fn placed(
     } else {
         model::Align::Center
     };
-    let from_top = words.contains('\n') || (label && label_from_top && widget.images.is_empty());
+    let align = style.map_or(fallback, |s| s.align);
+    // Tall single-line imageless background-hidden centered labels sitting over
+    // wallpaper pills (e.g. Afflatus "Articulation: Sustain + Legato") center
+    // vertically instead of pinning awkwardly to `top = 0.0`.
+    let centered_pill_label = label
+        && label_from_top
+        && widget.images.is_empty()
+        && widget.hide.background
+        && !words.contains('\n')
+        && align == model::Align::Center
+        && height > line * 1.5;
+    let from_top = words.contains('\n')
+        || (label && label_from_top && widget.images.is_empty() && !centered_pill_label);
     let top = widget
         .text_y
         .map_or(if from_top { 0. } else { (height - line) / 2. }, |y| {
             f64::from(y) * scale
         });
-    (style.map_or(fallback, |s| s.align), top)
+    (align, top)
 }
 
 /// One bitmap glyph and its page-local destination, in view points.
@@ -878,7 +899,7 @@ mod tests {
         assert_eq!(t.inset, (6., 21.));
         assert!(t.line >= t.size * 1.25);
         let k = text("Mode", None, &w, (20., 1., 1.), &model::TextPolicy::KONTAKT);
-        assert_eq!(k.inset, (2., 2.));
+        assert_eq!(k.inset, (2., 22.));
 
         let mut no_arrow = w.clone();
         no_arrow.menu_arrow = false;
@@ -893,6 +914,57 @@ mod tests {
             t_no_arrow.inset,
             (6., 1.),
             "hidden menu arrow must not reserve arrow width on the right"
+        );
+        let k_no_arrow = text(
+            "Mode",
+            None,
+            &no_arrow,
+            (20., 1., 1.),
+            &model::TextPolicy::KONTAKT,
+        );
+        assert_eq!(
+            k_no_arrow.inset,
+            (2., 2.),
+            "Kontakt menu without arrow must not reserve arrow width"
+        );
+    }
+
+    #[test]
+    fn tall_centered_backgroundless_kontakt_label_centers_vertically_without_affecting_multiline() {
+        let mut pill = model::Widget::new(
+            "$articulation",
+            PageRef(0),
+            model::Rect::new(0, 0, 260, 34),
+            model::Kind::Label,
+        );
+        pill.hide.background = true;
+        let centered = model::TextStyle {
+            align: model::Align::Center,
+            ..model::TextStyle::default()
+        };
+        let single = text(
+            "Articulation: Sustain + Legato",
+            Some(&centered),
+            &pill,
+            (34., 1., 1.),
+            &model::TextPolicy::KONTAKT,
+        );
+        assert!(
+            (single.top + single.line / 2. - 17.).abs() < 1e-6,
+            "tall centered imageless label should center vertically (got top={}, line={})",
+            single.top,
+            single.line
+        );
+        let multi = text(
+            "Line 1\nLine 2",
+            Some(&centered),
+            &pill,
+            (34., 1., 1.),
+            &model::TextPolicy::KONTAKT,
+        );
+        assert_eq!(
+            multi.top, 0.,
+            "multi-line labels must stay anchored at the top"
         );
     }
 

@@ -2666,3 +2666,191 @@ fn uvi_numbox_vertically_centers_text_instead_of_pinning_to_top() {
         "30px NumBox text must center around y=15 (got rect={rect:?}, mid_y={mid_y})"
     );
 }
+
+#[test]
+fn exact_mode_snaps_widget_draw_coordinates_to_physical_device_pixels() {
+    assert_eq!(crate::snap_device(10.3, 1.0), 10.0);
+    assert_eq!(crate::snap_device(10.3, 2.0), 10.5);
+    assert_eq!(crate::snap_device(10.74, 2.0), 10.5);
+    assert_eq!(crate::snap_device(10.76, 2.0), 11.0);
+
+    let mut tree = Interface::default();
+    tree.pages.push(Page {
+        size: Size {
+            width: 100.,
+            height: 40.,
+        },
+        ..Default::default()
+    });
+    tree.assets.push(Asset {
+        path: "dot.png".into(),
+        kind: AssetKind::Image(ImageMeta {
+            frames: 1,
+            size: Some(Size {
+                width: 4.,
+                height: 4.,
+            }),
+            ..ImageMeta::default()
+        }),
+    });
+    let mut lbl = Widget::new(
+        "$box",
+        PageRef(0),
+        Rect {
+            x: 10.33,
+            y: 5.17,
+            width: 4.0,
+            height: 4.0,
+        },
+        Kind::Label,
+    );
+    lbl.images.push(ImageUse::new(AssetRef(0), Role::Strip));
+    tree.widgets.push(lbl);
+
+    let file = png(4, 4, &[255u8; 4 * 4 * 4]);
+    let mut ui = crate::ui();
+    let mut store = Pictures::new(Box::new(move |p| (p == "dot.png").then(|| file.clone())));
+    settle(&mut ui, &tree, &mut store, 1.0);
+    let (el, _) = crate::page_as_flashed_exact(
+        &mut ui,
+        0,
+        &tree,
+        PageRef(0),
+        &mut store,
+        (1.0, &[]),
+        Presentation::Original,
+        None,
+    );
+    let frame = ui
+        .frame(
+            el,
+            Some(ViewSize::new(100.0, 40.0)),
+            Input::default(),
+            1. / 60.,
+        )
+        .expect("frame renders");
+    // At default ui_scale=1.0, widget origin (10.33, 5.17) must snap to whole device pixels (10.0, 5.0).
+    let img_rect = frame
+        .scene
+        .commands
+        .iter()
+        .find_map(|cmd| match cmd {
+            morf::PaintCmd::Image { rect, .. } => Some(*rect),
+            _ => None,
+        })
+        .expect("pictured widget emits PaintCmd::Image");
+    assert!(
+        (img_rect.x - 10.0).abs() < 1e-3 && (img_rect.y - 5.0).abs() < 1e-3,
+        "Exact mode must snap image placement to physical device pixels (got {img_rect:?})"
+    );
+}
+
+#[test]
+fn classic_kontakt_menu_keeps_long_caption_clear_of_right_arrow() {
+    let mut tree = Interface {
+        stock_skin: model::StockSkin::Kontakt,
+        text_policy: model::TextPolicy::KONTAKT,
+        ..Interface::default()
+    };
+    tree.pages.push(Page {
+        size: Size {
+            width: 200.,
+            height: 30.,
+        },
+        ..Default::default()
+    });
+    tree.styles.push(model::TextStyle {
+        font: model::Font::Stock(18),
+        size: Some(10.9),
+        weight: Some(600.0),
+        color: Rgba::rgb(0xFF_FFFF),
+        align: model::Align::Left,
+        inset: None,
+    });
+    let mut menu = Widget::new(
+        "$source1GroupSelection",
+        PageRef(0),
+        Rect::new(0, 0, 187, 19),
+        Kind::Menu {
+            items: vec![model::MenuItem {
+                text: "Atmos - Alien Bubblescape".into(),
+                value: 0,
+                visible: true,
+            }],
+        },
+    );
+    menu.value = Some(model::Value::Integer(0));
+    menu.style = Some(model::StyleRef(0));
+    menu.menu_arrow = true;
+    tree.widgets.push(menu);
+
+    let mut ui = crate::ui();
+    let mut store = Pictures::new(Box::new(|_| None));
+    let (el, _) = crate::page(&mut ui, 0, &tree, PageRef(0), &mut store, (1.0, &[]));
+    let frame = ui
+        .frame(
+            el,
+            Some(ViewSize::new(200.0, 30.0)),
+            Input::default(),
+            1. / 60.,
+        )
+        .expect("frame renders");
+    let text_rect = frame
+        .scene
+        .commands
+        .iter()
+        .find_map(|cmd| match cmd {
+            morf::PaintCmd::Text { text, rect, .. }
+                if text.as_str() == "Atmos - Alien Bubblescape" =>
+            {
+                Some(*rect)
+            }
+            _ => None,
+        })
+        .expect("menu caption emits PaintCmd::Text");
+    // Menu width is 187 and arrow box occupies the rightmost >= 19px (x >= 168).
+    assert!(
+        text_rect.x + text_rect.w <= 167.0,
+        "menu caption must stay clear of right arrow (got rect={text_rect:?}, right={})",
+        text_rect.x + text_rect.w
+    );
+}
+
+#[test]
+fn hidpi_pixel_font_upscale_uses_smooth_catmull_rom_instead_of_2x2_blocks() {
+    // 3x3 single-pixel diagonal stroke upscaled 2x: nearest-neighbor / box area(2.0)
+    // produces only {0, 255} alpha pixels, whereas Catmull-Rom produces smooth
+    // intermediate anti-aliased edge coverage.
+    let mut glyph_px = vec![0u8; 3 * 3 * 4];
+    for i in 0..3 {
+        let off = (i * 3 + i) * 4;
+        glyph_px[off..off + 4].copy_from_slice(&[255, 255, 255, 255]);
+    }
+    let glyph = Arc::new(Image::rgba(3, 3, glyph_px).unwrap());
+    let glyphs: kontra_ui_pictures::Glyphs = vec![glyph; 256].into();
+    let style = model::TextStyle {
+        align: model::Align::Left,
+        color: Rgba::rgb(0xFF_FFFF),
+        ..model::TextStyle::default()
+    };
+    let (img, _, _) = stock::rasterize_label_image(
+        "A",
+        &style,
+        Some(0),
+        (5.0, 5.0, 1.0, 2.0),
+        (1.0, 0.0),
+        (&glyphs, 3),
+    )
+    .expect("rasterizes at 2x");
+    assert_eq!((img.width, img.height), (10, 10));
+    let has_intermediate_alpha = img
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|p| p[3] > 0 && p[3] < 255);
+    assert!(
+        has_intermediate_alpha,
+        "2x pixel-font upscale should produce smooth Catmull-Rom anti-aliased edges rather than pure 2x2 binary blocks"
+    );
+}

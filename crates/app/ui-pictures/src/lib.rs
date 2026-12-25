@@ -1032,6 +1032,7 @@ fn run_job(
     if let Some(whole) = job.whole {
         let bytes = match job.path.as_str() {
             "@stock/raldo" => stock::outline(),
+            "@stock/stock-face" => stock::stock_face(),
             _ => read_path(&job.path),
         };
         return match whole {
@@ -1858,7 +1859,15 @@ pub fn image_hits_alpha(img: &Image, u: f64, v: f64, threshold: u8) -> bool {
     image_alpha_at(img, u, v).is_some_and(|a| a >= threshold)
 }
 
-/// Scales `image` linearly to `scale` (no-op at 1.0).
+/// Returns the installed Kontakt stock outline face (`stock-face.ttf`) bytes,
+/// if discovered from the user's local installation.
+#[must_use]
+pub fn stock_face_bytes() -> Option<Vec<u8>> {
+    stock::stock_face()
+}
+
+/// Scales `image` to `scale` (no-op at 1.0), using Catmull-Rom for upscales
+/// and Lanczos-2 for downscales with premultiplied-alpha clamping.
 pub fn at(image: Image, scale: f32) -> Option<Image> {
     if scale == 1. {
         return Some(image);
@@ -1870,7 +1879,9 @@ pub fn at(image: Image, scale: f32) -> Option<Image> {
         // bilinear when a 1000x636 library page is scaled up.
         resample(&image, w, h)
     } else {
-        filtered(&image, w, h, (linear, 1.))
+        // Lanczos-2 keeps fine text and dial ticks crisp when downscaling
+        // @2x assets or scaled artwork, without bilinear tent mush.
+        filtered(&image, w, h, (lanczos2, 2.))
     }
 }
 
@@ -2013,7 +2024,9 @@ fn filtered(img: &Image, w: u32, h: u32, kernel: (fn(f64) -> f64, f64)) -> Optio
     let taps = weights(sw, w, kernel);
     for row in src.chunks_exact(sw.max(1)) {
         for (lo, ws) in &taps {
-            across.push(mix(row.iter().skip(*lo), ws));
+            let [r, g, b, a] = mix(row.iter().skip(*lo), ws);
+            let a = a.clamp(0., 255.);
+            across.push([r.clamp(0., a), g.clamp(0., a), b.clamp(0., a), a]);
         }
     }
     let mut out = Vec::with_capacity(w * h * 4);
@@ -2025,8 +2038,17 @@ fn filtered(img: &Image, w: u32, h: u32, kernel: (fn(f64) -> f64, f64)) -> Optio
             .collect();
         for x in 0..w {
             let [r, g, b, a] = mix(rows.iter().filter_map(|r| r.get(x)), &ws);
-            let k = if a > 0. { 255. / a } else { 0. };
-            out.extend([r * k, g * k, b * k, a].map(|c| c.round().clamp(0., 255.) as u8));
+            let a = a.clamp(0., 255.);
+            if a < 0.5 {
+                out.extend([0, 0, 0, 0]);
+            } else {
+                let k = 255. / a;
+                let r = (r.clamp(0., a) * k).round().clamp(0., 255.) as u8;
+                let g = (g.clamp(0., a) * k).round().clamp(0., 255.) as u8;
+                let b = (b.clamp(0., a) * k).round().clamp(0., 255.) as u8;
+                let a = a.round().clamp(0., 255.) as u8;
+                out.extend([r, g, b, a]);
+            }
         }
     }
     Image::rgba(w as u32, h as u32, out)
@@ -2067,8 +2089,16 @@ fn weights(
         .collect()
 }
 
-fn linear(x: f64) -> f64 {
-    (1. - x.abs()).max(0.)
+fn lanczos2(x: f64) -> f64 {
+    let x = x.abs();
+    if x < 1e-12 {
+        1.
+    } else if x < 2. {
+        let pi_x = std::f64::consts::PI * x;
+        (pi_x.sin() / pi_x) * ((pi_x * 0.5).sin() / (pi_x * 0.5))
+    } else {
+        0.
+    }
 }
 
 fn catmull_rom(x: f64) -> f64 {
@@ -3139,5 +3169,64 @@ mod tests {
         }
         assert_eq!(pics.alpha_at(AssetRef(0), 0, 0.2, 0.5), Some(255));
         assert_eq!(pics.alpha_at(AssetRef(0), 0, 0.8, 0.5), Some(0));
+    }
+
+    #[test]
+    fn downscale_uses_lanczos2_sharper_than_linear_and_clamps_premul_halos() {
+        // High-frequency 2x pattern (2px white bar, 2px black bar) downscaled to 0.5x
+        // must preserve high contrast (sharper than linear tent averaging).
+        let mut stripes = Vec::with_capacity(16 * 4 * 4);
+        for _y in 0..4 {
+            for x in 0..16 {
+                let c = if (x / 2) % 2 == 0 { 255 } else { 0 };
+                stripes.extend_from_slice(&[c, c, c, 255]);
+            }
+        }
+        let img = Image::rgba(16, 4, stripes).unwrap();
+        let down = at(img.clone(), 0.5).unwrap();
+        let linear_ref = filtered(&img, 8, 2, (|x| (1. - x.abs()).max(0.), 1.)).unwrap();
+        assert_eq!((down.width, down.height), (8, 2));
+        // Compute peak-to-valley contrast across the interior of row 0.
+        let contrast = |im: &Image| {
+            let vals: Vec<u8> = (1..7).map(|x| im.rgba[x * 4]).collect();
+            let hi = *vals.iter().max().unwrap();
+            let lo = *vals.iter().min().unwrap();
+            (hi.saturating_sub(lo), hi, lo)
+        };
+        let (lanczos_c, l_hi, l_lo) = contrast(&down);
+        let (linear_c, b_hi, b_lo) = contrast(&linear_ref);
+        assert!(
+            lanczos_c >= linear_c + 40,
+            "Lanczos-2 downscale must preserve sharper stripe contrast than bilinear \
+             (lanczos={lanczos_c} [{l_lo}..{l_hi}] vs linear={linear_c} [{b_lo}..{b_hi}])"
+        );
+
+        // Sharp bright white opaque block surrounded by transparent [0, 0, 0, 0]:
+        // negative filter lobes must never produce dark RGB fringes on semi-transparent
+        // edges or phantom non-zero RGB on fully transparent pixels.
+        let mut alpha_edge = vec![0u8; 16 * 16 * 4];
+        for y in 4..12 {
+            for x in 4..12 {
+                let off = (y * 16 + x) * 4;
+                alpha_edge[off..off + 4].copy_from_slice(&[255, 255, 255, 255]);
+            }
+        }
+        let edge_img = Image::rgba(16, 16, alpha_edge).unwrap();
+        for scaled in [
+            at(edge_img.clone(), 0.5).unwrap(),
+            at(edge_img, 1.5).unwrap(),
+        ] {
+            for px in scaled.rgba.as_chunks::<4>().0 {
+                if px[3] == 0 {
+                    assert_eq!(*px, [0, 0, 0, 0], "transparent pixel leaked RGB: {px:?}");
+                } else {
+                    assert_eq!(
+                        &px[..3],
+                        &[255, 255, 255],
+                        "white-on-transparent edge produced dark halo: {px:?}"
+                    );
+                }
+            }
+        }
     }
 }

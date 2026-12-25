@@ -4,7 +4,7 @@
 //! as `glyphs` reads an installed atlas.
 
 use crate::Image;
-use resvg::tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Transform};
+use resvg::tiny_skia::{FillRule, Paint, Path, PathBuilder, Pixmap, Transform};
 use skrifa::instance::{LocationRef, Size};
 use skrifa::outline::{DrawSettings, HintingInstance, HintingOptions, OutlinePen};
 use skrifa::raw::TableProvider;
@@ -26,47 +26,73 @@ pub(super) fn atlas(face: &[u8], ppem: u8, base: u32, below: u32) -> Option<Imag
     )
     .ok()?;
     let map = font.charmap();
-    let glyphs: Vec<_> = (0..=255u8)
+    let glyphs: Vec<(Option<Path>, u32)> = (0..=255u8)
         .map(|b| {
             let c = cp1252(b);
             let g = map.map(c).unwrap_or_default();
             let advance = widths.get(g.to_u32() as usize).copied().unwrap_or(0);
-            (g, u32::from(advance).max(1))
+            let w = u32::from(advance).max(1);
+            let mut pen = Pen(PathBuilder::new());
+            let path = outlines
+                .get(g)
+                .filter(|glyph| {
+                    glyph
+                        .draw(DrawSettings::hinted(&hinting, false), &mut pen)
+                        .is_ok()
+                })
+                .and_then(|_| pen.0.finish());
+            (path, w)
         })
         .collect();
+    rasterize_strip(&glyphs, base, below)
+}
+
+/// Rasterizes each glyph path into its own isolated `w × height` cell before
+/// blitting into the strip so negative left sidebearings (e.g. `'j'`) or right
+/// overhangs never bleed stray pixels into neighbouring cells (e.g. `'i'`).
+fn rasterize_strip(glyphs: &[(Option<Path>, u32)], base: u32, below: u32) -> Option<Image> {
     let width: u32 = glyphs.iter().map(|&(_, w)| w).sum();
     let height = 1 + base + below;
-    let mut pixmap = Pixmap::new(width, height)?;
+    if width == 0 || height <= 1 {
+        return None;
+    }
+    let mut rgba = vec![
+        0u8;
+        (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(4)?
+    ];
     let mut paint = Paint::default();
     paint.set_color_rgba8(255, 255, 255, 255);
-    let mut x = 0;
-    let mut starts = Vec::with_capacity(256);
-    for &(g, w) in &glyphs {
-        starts.push(x);
-        let mut pen = Pen(PathBuilder::new());
-        if let Some(glyph) = outlines.get(g)
-            && glyph
-                .draw(DrawSettings::hinted(&hinting, false), &mut pen)
-                .is_ok()
-            && let Some(path) = pen.0.finish()
+    let mut x = 0u32;
+    let dst_stride = width as usize * 4;
+    for (path, w) in glyphs {
+        // Mark the start of each glyph cell on the top marker row.
+        let marker = x as usize * 4;
+        if let Some(px) = rgba.get_mut(marker..marker + 4) {
+            px.copy_from_slice(&[255, 0, 0, 255]);
+        }
+        if let Some(path) = path
+            && let Some(mut cell) = Pixmap::new(*w, height)
         {
             // Font y points up; the cell's baseline sits `base` rows down,
             // under the marker row.
-            let at = Transform::from_row(1., 0., 0., -1., x as f32, (1 + base) as f32);
-            pixmap.fill_path(&path, &paint, FillRule::Winding, at, None);
+            let at = Transform::from_row(1., 0., 0., -1., 0., (1 + base) as f32);
+            cell.fill_path(path, &paint, FillRule::Winding, at, None);
+            let src = cell.data();
+            let row_bytes = *w as usize * 4;
+            for row in 1..height as usize {
+                let src_off = row * row_bytes;
+                let dst_off = row * dst_stride + x as usize * 4;
+                if let (Some(dst), Some(src_row)) = (
+                    rgba.get_mut(dst_off..dst_off + row_bytes),
+                    src.get(src_off..src_off + row_bytes),
+                ) {
+                    dst.copy_from_slice(src_row);
+                }
+            }
         }
-        x += w;
-    }
-    let mut rgba = pixmap.take();
-    // The marker row is not drawn: clear what a tall glyph inked into it,
-    // then mark where each glyph starts.
-    let (top, _) = rgba.as_chunks_mut::<4>();
-    for (x, p) in top.iter_mut().take(width as usize).enumerate() {
-        *p = if starts.contains(&(x as u32)) {
-            [255, 0, 0, 255]
-        } else {
-            [0; 4]
-        };
+        x += *w;
     }
     // Premultiplied white keeps its coverage in every channel; unpremultiply.
     for p in rgba.as_chunks_mut::<4>().0.iter_mut().skip(width as usize) {
@@ -109,6 +135,8 @@ impl OutlinePen for Pen {
 
 #[cfg(test)]
 mod tests {
+    use resvg::tiny_skia::{PathBuilder, Rect};
+
     /// Noto ships `hdmx`-less, so a face without one makes no atlas and the
     /// label keeps its own typeface.
     #[test]
@@ -116,5 +144,48 @@ mod tests {
         let noto = include_bytes!("../../../../assets/NotoSans.ttf");
         assert!(super::atlas(noto, 11, 8, 4).is_none());
         assert!(super::atlas(b"not a face", 11, 8, 4).is_none());
+    }
+
+    /// Regression test for `'j'` -> `'i'` glyph bleed: a glyph with a negative
+    /// left sidebearing (like `'j'`'s descender tail) must never ink pixels
+    /// into the preceding `'i'` cell in the atlas strip.
+    #[test]
+    fn negative_left_sidebearing_never_bleeds_into_previous_glyph_cell() {
+        // Cell 0 ('i'): 4 px wide, vertical stem only above the baseline (y in 1..6).
+        let mut i_pb = PathBuilder::new();
+        i_pb.push_rect(Rect::from_ltrb(1.0, 1.0, 2.0, 6.0).unwrap());
+        let i_path = i_pb.finish();
+
+        // Cell 1 ('j'): 4 px wide, descender hook extends left to x = -2.0 below baseline (y in -3..-1).
+        let mut j_pb = PathBuilder::new();
+        j_pb.push_rect(Rect::from_ltrb(-2.0, -3.0, 2.0, -1.0).unwrap());
+        let j_path = j_pb.finish();
+
+        let img = super::rasterize_strip(&[(i_path, 4), (j_path, 4)], 9, 4).unwrap();
+        assert_eq!(img.width, 8);
+        assert_eq!(img.height, 14);
+
+        // Verify marker pixels on row 0 mark both glyph cells at x = 0 and x = 4.
+        let px = |x: u32, y: u32| -> [u8; 4] {
+            let off = ((y * img.width + x) * 4) as usize;
+            img.rgba[off..off + 4].try_into().unwrap()
+        };
+        assert_eq!(px(0, 0), [255, 0, 0, 255]);
+        assert_eq!(px(4, 0), [255, 0, 0, 255]);
+
+        // Below the baseline (rows 10..14), 'i' cell (x in 0..4) must be 100% empty
+        // despite 'j''s negative left sidebearing at x = -2..0.
+        for y in 10..14 {
+            for x in 0..4 {
+                assert_eq!(
+                    px(x, y)[3],
+                    0,
+                    "stray bleed pixel inside 'i' cell at ({x}, {y}): {:?}",
+                    px(x, y)
+                );
+            }
+        }
+        // Meanwhile 'j' cell's own descender inside [4..6) on rows 11..13 must be inked.
+        assert!(px(4, 11)[3] > 0 && px(5, 11)[3] > 0);
     }
 }

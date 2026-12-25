@@ -864,7 +864,7 @@ fn render_planned_page(
                         img,
                         size.width * scale,
                         size.height * scale,
-                        (y * scale).round() as f32,
+                        snap_device(y * scale, dpr) as f32,
                     ));
                 }
             }
@@ -1100,7 +1100,12 @@ fn render_planned_page(
             && item.picture.is_none()
             && (bare || !wd.hide.background);
         let look = item.look;
-        let stock_art = look.as_ref().and_then(|l| l.pictures(pictures, device));
+        // At HiDPI (`device > 1.0`), Classic Kontakt stock knobs render as crisp
+        // native vectors instead of upscaling the blurry 1x `@stock/{base,cap,light}` PNGs.
+        let stock_art = look
+            .as_ref()
+            .filter(|_| device <= 1.0)
+            .and_then(|l| l.pictures(pictures, device));
         let button_art =
             resolve_button_art(look.as_ref(), bare, wd.hide.background, pictures, device);
         let stock_glyphs = resolve_stock_glyphs(
@@ -1119,23 +1124,39 @@ fn render_planned_page(
                 .and_then(|asset| pictures.font(a, &asset.path)),
             _ => None,
         };
+        let is_raldo_candidate = matches!(wd.kind, Kind::Label)
+            && style.is_some_and(|s| {
+                s.font == model::Font::Stock(23) && s.align == model::Align::Center
+            })
+            && words.contains("  ")
+            && !words.contains('\n');
         let outline = match style.map(|s| &s.font) {
             Some(&model::Font::File(a)) if !words.is_empty() => tree
                 .assets
                 .get(a.0)
                 .and_then(|asset| pictures.outline_font(a, &asset.path)),
-            Some(&model::Font::Stock(23))
-                if matches!(wd.kind, Kind::Label)
-                    && style.is_some_and(|s| s.align == model::Align::Center)
-                    && words.contains("  ")
-                    && !words.contains('\n') =>
-            {
+            Some(&model::Font::Stock(23)) if is_raldo_candidate => {
                 pictures.outline_font(model::AssetRef(usize::MAX - 10), "@stock/raldo")
+            }
+            Some(&model::Font::Stock(id))
+                if !words.is_empty()
+                    && pixel_atlas(id).is_none()
+                    && (device > 1.0 || stock_atlas(id).is_none()) =>
+            {
+                pictures.outline_font(model::AssetRef(usize::MAX - 13), "@stock/stock-face")
             }
             _ => None,
         };
-        let words = if outline.is_some() && style.is_some_and(|s| s.font == model::Font::Stock(23))
-        {
+        let stock_font = if look.is_some()
+            && (device > 1.0
+                || style.is_some_and(
+                    |s| matches!(s.font, model::Font::Stock(id) if pixel_atlas(id).is_none()),
+                )) {
+            pictures.outline_font(model::AssetRef(usize::MAX - 13), "@stock/stock-face")
+        } else {
+            None
+        };
+        let words = if outline.is_some() && is_raldo_candidate {
             words.replace("  ", "   ")
         } else {
             words
@@ -1222,8 +1243,13 @@ fn render_planned_page(
             let rel = tree.rect_in_ancestor(n, host_ref);
             match mode {
                 plan::GeometryMode::Snapped => ((rel.x * scale).round(), (rel.y * scale).round()),
-                plan::GeometryMode::Exact => (rel.x * scale, rel.y * scale),
+                plan::GeometryMode::Exact => (
+                    snap_device(rel.x * scale, dpr),
+                    snap_device(rel.y * scale, dpr),
+                ),
             }
+        } else if mode == plan::GeometryMode::Exact {
+            (snap_device(r.x, dpr), snap_device(r.y, dpr))
         } else {
             (r.x, r.y)
         };
@@ -1270,8 +1296,16 @@ fn render_planned_page(
         }
         let pad_l = (-min_x).max(0.0);
         let pad_t = (-min_y).max(0.0);
-        let place_x = x - pad_l;
-        let place_y = y - pad_t;
+        let place_x = if mode == plan::GeometryMode::Exact {
+            snap_device(x - pad_l, dpr)
+        } else {
+            x - pad_l
+        };
+        let place_y = if mode == plan::GeometryMode::Exact {
+            snap_device(y - pad_t, dpr)
+        } else {
+            y - pad_t
+        };
         let shift_x = pad_l;
         let shift_y = pad_t;
         let box_w = (r.width + shift_x).max(max_x + shift_x);
@@ -1367,7 +1401,10 @@ fn render_planned_page(
                 ),
             ),
             glyphs_id(glyphs.as_ref()),
-            outline.as_ref().map(Font::id),
+            (
+                outline.as_ref().map(Font::id),
+                stock_font.as_ref().map(Font::id),
+            ),
             stock_art.as_ref().map(|art| art.each_ref().map(|i| i.id())),
             (
                 img_id(button_art.as_ref()),
@@ -1473,14 +1510,14 @@ fn render_planned_page(
                 parts.push(
                     stack([place_at(
                         image(rot, *draw_w, *draw_h),
-                        (*rx + shift_x) as f32,
-                        (*ry + shift_y) as f32,
+                        snap_device(*rx + shift_x, dpr) as f32,
+                        snap_device(*ry + shift_y, dpr) as f32,
                     )])
                     .w(box_w)
                     .h(box_h),
                 );
             } else if let (Some((img, meta)), Some(a)) = (&picture, art) {
-                let [ix, iy] = pic_inset.map(|v| f64::from(v) * scale);
+                let [ix, iy] = pic_inset.map(|v| snap_device(f64::from(v) * scale, dpr));
                 let pic = place_at(
                     sliced(pictures, img, meta, (a.width, a.height), scale, pic_fit),
                     ix as f32,
@@ -1497,7 +1534,7 @@ fn render_planned_page(
                 parts.push(stock::face(wd, t, (w, h), bare, (shift_x, shift_y)));
             }
             if let Some((img, meta, size, inset, alpha)) = &highlight {
-                let [ix, iy] = inset.map(|v| f64::from(v) * scale);
+                let [ix, iy] = inset.map(|v| snap_device(f64::from(v) * scale, dpr));
                 let hl = sliced(
                     pictures,
                     img,
@@ -1538,15 +1575,21 @@ fn render_planned_page(
                         scale,
                         model::ImageFit::Fill,
                     ),
-                    x as f32,
-                    y as f32,
+                    snap_device(x, dpr) as f32,
+                    snap_device(y, dpr) as f32,
                 ));
             }
             let text_layer = if let Some(glyphs) = &glyphs {
                 Some(bitmap_words(&words, style, wd, (w, h), scale, glyphs))
             } else if !words.is_empty() {
                 let insets = plan::text_insets(style, wd, (h, 1.), &tree.text_policy);
-                let atlas_label = if let (Some(glyphs), Some(style)) = (&stock_glyphs, style)
+                let use_hidpi_stock_vector = device > 1.0
+                    && outline.is_some()
+                    && style.is_some_and(
+                        |s| matches!(s.font, model::Font::Stock(id) if pixel_atlas(id).is_none()),
+                    );
+                let atlas_label = if !use_hidpi_stock_vector
+                    && let (Some(glyphs), Some(style)) = (&stock_glyphs, style)
                     && matches!(wd.kind, Kind::Label | Kind::TextEdit)
                     && style.inset.is_none()
                     && [insets.0, insets.1]
@@ -1704,6 +1747,7 @@ fn render_planned_page(
                     bare,
                     (stock_art.as_ref(), button_art.as_ref()),
                     stock_glyphs.as_ref(),
+                    stock_font.as_ref(),
                 ));
                 look.size(w, h, scale)
             });
@@ -2026,6 +2070,23 @@ pub fn char_at(
     words.get(..byte).map_or(0, |s| s.chars().count())
 }
 
+#[inline]
+fn snap_device(v: f64, dpr: f64) -> f64 {
+    (v * dpr).round() / dpr
+}
+
+/// True Kontakt ppem sizes for `stock-face.ttf` (`Pragmatica MediumTT`) so
+/// native HiDPI vector text matches Kontakt's `hdmx` widths without colliding
+/// or unevenly stepping down compared to wider fallback fonts.
+fn stock_face_ppem(id: i32) -> Option<f32> {
+    match id {
+        1 | 5 | 7 | 19 | 20 => Some(11.0),
+        16 | 17 | 21 => Some(10.5),
+        12 | 13 | 14 | 18 | 22 | 23 | 24 | 25 => Some(10.0),
+        _ => None,
+    }
+}
+
 fn words_el(
     words: &str,
     style: Option<&model::TextStyle>,
@@ -2040,9 +2101,20 @@ fn words_el(
     } else {
         1.
     };
+    let is_raldo_label = font.is_some()
+        && style
+            .is_some_and(|s| s.font == model::Font::Stock(23) && s.align == model::Align::Center)
+        && matches!(w.kind, Kind::Label)
+        && words.contains("   ")
+        && !words.contains('\n');
     let native_style = style.cloned().map(|mut style| {
-        if font.is_some() && style.font == model::Font::Stock(23) {
+        if is_raldo_label {
             style.size = Some(12.);
+        } else if font.is_some()
+            && let model::Font::Stock(id) = style.font
+            && let Some(ppem) = stock_face_ppem(id)
+        {
+            style.size = Some(ppem);
         }
         style.size = style.size.map(|s| s * em as f32);
         style

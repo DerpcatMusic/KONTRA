@@ -136,7 +136,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut block = vec![[0f32; 2]; 512];
         for (slot, page) in loaded.pages.iter().enumerate() {
             if let Some(page) = page {
-                lua_page(&out, &path, &loaded.name, page, slot as u8, &mut engine)?;
+                lua_page(
+                    &out,
+                    &path,
+                    &loaded.name,
+                    page,
+                    slot as u8,
+                    &mut engine,
+                    app.is_some(),
+                )?;
             }
         }
         for (slot, face) in loaded.faces.iter().enumerate() {
@@ -161,7 +169,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let scale = scale();
             let (w, h) = (
                 (p.size.width * scale).ceil() as u16,
-                (p.size.height * scale).ceil() as u16,
+                (p.shown_height() * scale).ceil() as u16,
             );
             let start = Instant::now();
             // The worker opens the library itself: the first frame waits on nothing.
@@ -421,6 +429,7 @@ fn lua_page(
     page: &kontra_lua::Ui,
     slot: u8,
     engine: &mut Engine,
+    app: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use kontra_host::ui::lua;
     let library = RefCell::new(Library::open(path));
@@ -445,9 +454,17 @@ fn lua_page(
         kontra_ui::layout::resolve(tree, 0..tree.widgets.len());
     };
     settle(engine, &mut tree);
+    let untouched = tree.clone();
     let stem = name.replace(['/', ' '], "_");
-    shot(&tree, path, &out.join(format!("{stem}-{slot}-initial.png")))?;
-    controls(&tree, &out.join(format!("{stem}-{slot}-controls.jsonl")))?;
+    shot(
+        &untouched,
+        path,
+        &out.join(format!("{stem}-{slot}-initial.png")),
+    )?;
+    controls(
+        &untouched,
+        &out.join(format!("{stem}-{slot}-controls.jsonl")),
+    )?;
     // `UI_SHOTS_KNOB=<name>` picks the knob; else the first shown one.
     let wanted = std::env::var("UI_SHOTS_KNOB").ok();
     // A shown knob or slider: its number, name and top.
@@ -479,6 +496,17 @@ fn lua_page(
         tree.widgets.len(),
         tree.assets.len(),
     );
+    if app {
+        let (reader, library) = (path.to_path_buf(), std::sync::Mutex::new(None));
+        let pictures = Pictures::new(Box::new(move |p: &str| {
+            let mut library = library.lock().ok()?;
+            library
+                .get_or_insert_with(|| Library::open(&reader))
+                .read(p)
+        }));
+        let file = out.join(format!("{stem}-{slot}-app.png"));
+        in_rack(name, untouched, pictures, &file)?;
+    }
     Ok(())
 }
 
@@ -494,7 +522,7 @@ fn shot(
     let scale = scale();
     let (w, h) = (
         (p.size.width * scale).ceil() as u16,
-        (p.size.height * scale).ceil() as u16,
+        (p.shown_height() * scale).ceil() as u16,
     );
     let (reader, library) = (path.to_path_buf(), std::sync::Mutex::new(None));
     let mut pictures = Pictures::new(Box::new(move |p: &str| {

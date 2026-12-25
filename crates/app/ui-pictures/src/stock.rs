@@ -32,6 +32,10 @@ pub(super) fn outline() -> Option<Vec<u8>> {
     ART.get_or_init(load).as_ref()?.outline.clone()
 }
 
+pub(super) fn stock_face() -> Option<Vec<u8>> {
+    ART.get_or_init(load).as_ref()?.stock_face.clone()
+}
+
 /// Start discovery, hashing and decoding before the editor's first frame.
 pub fn prewarm() {
     static START: OnceLock<()> = OnceLock::new();

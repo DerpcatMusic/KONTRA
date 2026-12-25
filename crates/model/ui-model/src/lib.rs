@@ -253,7 +253,7 @@ impl TextPolicy {
         label_inset: [7.0, 7.0],
         control_inset: [2.0, 2.0],
         menu_inset: [2.0, 2.0],
-        menu_arrow_height_factor: 0.0,
+        menu_arrow_height_factor: 1.0,
         fit: TextFit::StepDown,
     };
 
