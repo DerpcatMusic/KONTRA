@@ -2185,3 +2185,313 @@ fn b12_vendor_lcg_take_order_and_b14_tailmute_transmute_loss() {
     }
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+/// SD2 channel-level `sidechain <slot> "<bus>"` wires external sidechain buses
+/// for both SD pair buses (`AvatarGated`: Gate on Bus 6 keyed by Bus 16) and
+/// mic buses (`InsideOut` & `ReverseGating`: Transient on Amb/Oh keyed by Bus 16),
+/// plus `"Bus 15/16"` stereo-pair notation (`compoundpresetconf`), topologically
+/// ordering buses so every send (`from < to`) and sidechain (`src < dst`) holds.
+#[test]
+fn mixer_sidechain_reorders_buses_and_wires_gate_and_transient() {
+    // 1. SD bus Gate (`effect 3`) on `buss 10` (Bus 6) keyed by `Bus 16` (`buss 30/31`).
+    let root = temp("sc-gate-bus");
+    let lib = write_library(&root);
+    let preset_path = lib.join("SampleProjs/Gated.s20");
+    std::fs::write(
+        &preset_path,
+        "#V 2.0\nversion 3\n\
+         HQ {\nsoundlib \"SL-TEST\"\nmastervol 1\n}\n\
+         drums {\nsticks \"Drumsticks\"\nkicktool \"Felt\"\n\"Kick\" \"22K\"\n\"Hats\" \"14H\"\n}\n\
+         mixer {\n\
+         Kick {\npan 0.5\nvolume 1\nroute 16\n}\n\
+         Oh {\npan 0\nvolume 1\nroute 21\n}\n\
+         OhR {\npan 1\nvolume 1\nroute 21\n}\n\
+         buss 0 {\npan 0\nvolume 1\nroute 0\nsend 15 {\nactive 1\npan 0\nvolume 1\n}\n}\n\
+         buss 1 {\npan 1\nvolume 1\nroute 0\nsend 15 {\nactive 1\npan 1\nvolume 1\n}\n}\n\
+         buss 10 {\npan 0\nvolume 1\neffect 0 {\neffect 3\nactive 1\n0 0.78\n1 0\n2 0.18\n3 0.08\n4 1\n}\nsidechain 0 \"Bus 16\"\nroute 0\n}\n\
+         buss 11 {\npan 1\nvolume 1\nroute 0\n}\n\
+         buss 30 {\npan 0\nvolume 1\nroute -1\n}\n\
+         buss 31 {\npan 1\nvolume 1\nroute -1\n}\n\
+         }\n",
+    )
+    .unwrap();
+    let mut notes = kontra_format::Notes::default();
+    let opts = kontra_format::LoadOptions::default();
+    let mut cx =
+        kontra_format::LoadCx::new(&mut notes, &opts).with_library_roots(vec![root.clone()]);
+    let inst = kontra_format::Format::load(
+        &kontra_format_toontrack::Toontrack,
+        &kontra_format::EntryRef::new(&preset_path),
+        &mut cx,
+    )
+    .unwrap();
+    let diags = notes.finish();
+    assert!(
+        !diags.iter().any(|n| n.feature.contains("sidechain")),
+        "Gate sidechain must resolve with zero sidechain diagnostics, got {diags:?}"
+    );
+    let bus16_idx = inst
+        .buses
+        .iter()
+        .position(|b| b.name == "Bus 16")
+        .expect("Bus 16 present");
+    let bus6_idx = inst
+        .buses
+        .iter()
+        .position(|b| b.name == "Bus 6")
+        .expect("Bus 6 present");
+    assert!(
+        bus16_idx < bus6_idx,
+        "sidechain source Bus 16 ({bus16_idx}) must precede destination Bus 6 ({bus6_idx})"
+    );
+    for (i, b) in inst.buses.iter().enumerate() {
+        for s in &b.sends {
+            assert!(
+                s.bus > i,
+                "audio send invariant broken after reorder: bus {i} ({}) -> {}",
+                b.name,
+                s.bus
+            );
+        }
+    }
+    let gate_sc = inst.buses[bus6_idx]
+        .inserts
+        .iter()
+        .flatten()
+        .find_map(|fx| match &fx.kind {
+            ir::EffectKind::Gate(g) => g.sidechain_bus,
+            _ => None,
+        });
+    assert_eq!(gate_sc, Some(bus16_idx as u16));
+    std::fs::remove_dir_all(&root).unwrap();
+
+    // 2. Mic bus Transient (`effect 5`) keyed by `Bus 16` (`InsideOut` sustain cut
+    //    and `ReverseGating` attack cut) and stereo-pair `"Bus 15/16"` alias.
+    for (tag, p0, p1, sc_target, expect_comp) in [
+        ("insideout", 0.666667, 0.0, "Bus 16", false),
+        ("reversegating", 0.0, 0.666667, "Bus 16", true),
+        ("pair-15-16", 0.0, 0.666667, "Bus 15/16", true),
+    ] {
+        let root = temp(&format!("sc-transient-{tag}"));
+        let lib = write_library(&root);
+        let preset_path = lib.join("SampleProjs/TransientSc.s20");
+        let send_pair = if sc_target == "Bus 15/16" { 7 } else { 15 };
+        let (b_lo, b_hi) = (send_pair * 2, send_pair * 2 + 1);
+        std::fs::write(
+            &preset_path,
+            format!(
+                "#V 2.0\nversion 3\n\
+                 HQ {{\nsoundlib \"SL-TEST\"\nmastervol 1\n}}\n\
+                 drums {{\nsticks \"Drumsticks\"\nkicktool \"Felt\"\n\"Kick\" \"22K\"\n\"Hats\" \"14H\"\n}}\n\
+                 mixer {{\n\
+                 Kick {{\npan 0.5\nvolume 1\nroute 16\n}}\n\
+                 Oh {{\npan 0\nvolume 1\neffect 0 {{\neffect 5\nactive 1\n0 {p0}\n1 {p1}\n}}\nsidechain 0 \"{sc_target}\"\nroute 21\n}}\n\
+                 OhR {{\npan 1\nvolume 1\nroute 21\n}}\n\
+                 buss 0 {{\npan 0\nvolume 1\nroute 0\nsend {send_pair} {{\nactive 1\npan 0\nvolume 1\n}}\n}}\n\
+                 buss 1 {{\npan 1\nvolume 1\nroute 0\nsend {send_pair} {{\nactive 1\npan 1\nvolume 1\n}}\n}}\n\
+                 buss 10 {{\npan 0\nvolume 1\nroute 0\n}}\n\
+                 buss 11 {{\npan 1\nvolume 1\nroute 0\n}}\n\
+                 buss {b_lo} {{\npan 0\nvolume 1\nroute -1\n}}\n\
+                 buss {b_hi} {{\npan 1\nvolume 1\nroute -1\n}}\n\
+                 }}\n"
+            ),
+        )
+        .unwrap();
+        let mut notes = kontra_format::Notes::default();
+        let opts = kontra_format::LoadOptions::default();
+        let mut cx =
+            kontra_format::LoadCx::new(&mut notes, &opts).with_library_roots(vec![root.clone()]);
+        let inst = kontra_format::Format::load(
+            &kontra_format_toontrack::Toontrack,
+            &kontra_format::EntryRef::new(&preset_path),
+            &mut cx,
+        )
+        .unwrap();
+        let diags = notes.finish();
+        assert!(
+            !diags.iter().any(|n| n.feature.contains("sidechain")),
+            "{tag}: sidechain diagnostics must be empty, got {diags:?}"
+        );
+        let sc_name = format!("Bus {}", send_pair + 1);
+        let sc_idx = inst
+            .buses
+            .iter()
+            .position(|b| b.name == sc_name)
+            .expect("sidechain bus present");
+        let oh_idx = inst
+            .buses
+            .iter()
+            .position(|b| b.name == "Oh")
+            .expect("Oh bus present");
+        let bus6_idx = inst
+            .buses
+            .iter()
+            .position(|b| b.name == "Bus 6")
+            .expect("Bus 6 present");
+        assert!(
+            sc_idx < oh_idx && oh_idx < bus6_idx,
+            "{tag}: expected {sc_name}({sc_idx}) < Oh({oh_idx}) < Bus 6({bus6_idx})"
+        );
+        let wired_sc = inst.buses[oh_idx]
+            .inserts
+            .iter()
+            .flatten()
+            .find_map(|fx| match &fx.kind {
+                ir::EffectKind::Compressor(c) if expect_comp => c.sidechain_bus,
+                ir::EffectKind::Gate(g) if !expect_comp => g.sidechain_bus,
+                _ => None,
+            });
+        assert_eq!(
+            wired_sc,
+            Some(sc_idx as u16),
+            "{tag}: sidechain_bus mismatch"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+/// `pad.autoattack*` (MHE) maps `autoattackctrl 1` into a volume attack ramp
+/// breakpoint envelope (`autoattacklevel` -> `1.0` over `autoattacktime`) without
+/// clobbering `velvol` or firing when `autoattackctrl 0`, and emits zero ignored
+/// diagnostics.
+#[test]
+fn pad_autoattack_mhe_maps_to_volume_envelope_without_ignored_diags() {
+    let root = temp("pad-autoattack");
+    let lib = write_library(&root);
+    let preset_path = lib.join("SampleProjs/Mhe.s20");
+    std::fs::write(
+        &preset_path,
+        "#V 2.0\nversion 3\n\
+         HQ {\nsoundlib \"SL-TEST\"\nmastervol 1\n}\n\
+         drums {\nsticks \"Drumsticks\"\nkicktool \"Felt\"\n\"Kick\" \"22K\"\n\"Hats\" \"14H\"\n}\n\
+         padsound {\n\
+         pad kickR {\nautoattack 1.1\nautoattackctrl 1\nautoattacktime 0.07\nautoattacklevel 0.65\n}\n\
+         pad hatsCL {\nautoattack 1.1\nautoattackctrl 0\nautoattacktime 0.07\nautoattacklevel 0.65\n}\n\
+         }\n",
+    )
+    .unwrap();
+    let mut notes = kontra_format::Notes::default();
+    let opts = kontra_format::LoadOptions::default();
+    let mut cx =
+        kontra_format::LoadCx::new(&mut notes, &opts).with_library_roots(vec![root.clone()]);
+    let inst = kontra_format::Format::load(
+        &kontra_format_toontrack::Toontrack,
+        &kontra_format::EntryRef::new(&preset_path),
+        &mut cx,
+    )
+    .unwrap();
+    let diags = notes.finish();
+    assert!(
+        !diags.iter().any(|n| n.feature.contains("autoattack")),
+        "autoattack* must emit zero ignored diagnostics, got {diags:?}"
+    );
+    let kick_groups = groups_of(&inst, "kickR");
+    assert!(!kick_groups.is_empty());
+    for g in &kick_groups {
+        let env = g
+            .envelopes
+            .first()
+            .expect("autoattackctrl 1 must add MHE envelope");
+        assert!((env.start - 0.65).abs() < 1e-4, "start {}", env.start);
+        assert_eq!(env.points.len(), 1);
+        assert!((env.points[0].ms - 70.0).abs() < 1e-3);
+        assert!((env.points[0].level - 1.0).abs() < 1e-4);
+        assert!(
+            env.points[0].curve > 0.0,
+            "autoattack 1.1 yields positive curve"
+        );
+        assert_eq!(env.sustain, None);
+        assert!(
+            g.mods.iter().any(|m| {
+                m.name == "autoattack"
+                    && m.route.source == ir::Source::Envelope(0)
+                    && m.route.target == ir::ParamAddr::Volume
+            }),
+            "MHE volume mod missing on {}",
+            g.name
+        );
+    }
+    let hat_groups = groups_of(&inst, "hatsCL");
+    assert!(!hat_groups.is_empty());
+    assert!(
+        hat_groups.iter().all(|g| g.envelopes.is_empty()),
+        "autoattackctrl 0 must leave MHE disabled"
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// `pad.loadpitch` transposes when `pitch` is absent and does not double-pitch
+/// when `pitch` is also written with the same ratio (as in `Martian Groove.s20`).
+#[test]
+fn pad_loadpitch_transposes_without_double_pitching() {
+    let root = temp("pad-loadpitch");
+    let lib = write_library(&root);
+    let preset_path = lib.join("SampleProjs/LoadPitch.s20");
+    std::fs::write(
+        &preset_path,
+        "#V 2.0\nversion 3\n\
+         HQ {\nsoundlib \"SL-TEST\"\nmastervol 1\n}\n\
+         drums {\nsticks \"Drumsticks\"\nkicktool \"Felt\"\n\"Kick\" \"22K\"\n\"Hats\" \"14H\"\n}\n\
+         padsound {\n\
+         pad kickR {\nloadpitch 1.5\n}\n\
+         pad hatsCL {\nloadpitch 1.52651\npitch 1.52651\n}\n\
+         pad hatsO1 {\nloadpitch 0.5\npitch 2.0\n}\n\
+         }\n",
+    )
+    .unwrap();
+    let mut notes = kontra_format::Notes::default();
+    let opts = kontra_format::LoadOptions::default();
+    let mut cx =
+        kontra_format::LoadCx::new(&mut notes, &opts).with_library_roots(vec![root.clone()]);
+    let inst = kontra_format::Format::load(
+        &kontra_format_toontrack::Toontrack,
+        &kontra_format::EntryRef::new(&preset_path),
+        &mut cx,
+    )
+    .unwrap();
+    let diags = notes.finish();
+    assert!(
+        !diags.iter().any(|n| n.feature.contains("loadpitch")),
+        "loadpitch must emit zero ignored diagnostics, got {diags:?}"
+    );
+    let kick_tune = groups_of(&inst, "kickR")[0].tune;
+    assert!(
+        (kick_tune - 12.0 * 1.5_f64.log2()).abs() < 1e-4,
+        "loadpitch-only tune mismatch: {kick_tune}"
+    );
+    let cl_tune = groups_of(&inst, "hatsCL")[0].tune;
+    assert!(
+        (cl_tune - 12.0 * 1.52651_f64.log2()).abs() < 1e-4,
+        "loadpitch+pitch must not double-pitch: {cl_tune}"
+    );
+    let o1_tune = groups_of(&inst, "hatsO1")[0].tune;
+    assert!(
+        (o1_tune - 12.0).abs() < 1e-4,
+        "explicit pitch must win over loadpitch: {o1_tune}"
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// `micconf.mic` parses `stereo in out` and `roomtime` without emitting
+/// `unknown config key` diagnostics.
+#[test]
+fn micconf_stereo_and_roomtime_parse_cleanly() {
+    let nodes = kontra_format_toontrack::text::parse(
+        "mic {\nname Oh\nmixname \"OH\"\nstereo in out\nalways\ntrack 5\nroute 0\npan 0\nvolume 0.69\n}\n\
+         mic {\nname AmbNear\nambientoffset\nstereo in out\nroomtime 0.08\npan 0\nvolume 0.3\n}\n\
+         mic {\nname Kick\npan 0.5\nvolume 1\n}\n",
+    )
+    .unwrap();
+    let mut unknown = kontra_format_toontrack::config::Unknowns::default();
+    let mics = kontra_format_toontrack::config::mics(&nodes, &mut unknown);
+    assert!(
+        unknown.0.is_empty(),
+        "micconf.mic stereo & roomtime must produce zero unknowns, got {unknown:?}"
+    );
+    assert_eq!(mics.len(), 3);
+    assert!(mics[0].stereo_in && mics[0].stereo_out);
+    assert_eq!(mics[0].roomtime, None);
+    assert!(mics[1].stereo_in && mics[1].stereo_out && mics[1].ambient);
+    assert_eq!(mics[1].roomtime, Some(0.08));
+    assert!(!mics[2].stereo_in && !mics[2].stereo_out);
+}

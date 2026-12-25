@@ -126,6 +126,16 @@ pub struct PadLaws {
     pub volume: Option<f64>,
     /// Pitch as a playback ratio (`pitch 0.94`).
     pub pitch: Option<f64>,
+    /// Load-time pitch ratio (`loadpitch 0.94`); used when `pitch` is absent.
+    pub loadpitch: Option<f64>,
+    /// Multi-hit emulation (MHE) attack-shaping factor (`autoattack 1.1`).
+    pub autoattack: Option<f64>,
+    /// Enables (`true`) or disables (`false`) MHE auto-attack (`autoattackctrl 0/1`).
+    pub autoattackctrl: Option<bool>,
+    /// MHE auto-attack ramp duration in seconds (`autoattacktime 0.07`).
+    pub autoattacktime: Option<f64>,
+    /// MHE auto-attack initial linear level, `0..=1` (`autoattacklevel 0.65`).
+    pub autoattacklevel: Option<f64>,
     /// Reverse playback (`reverse` / `reversesound`) and reverse fade time (`reversetime`).
     pub reverse: Option<bool>,
     pub reversetime: Option<f64>,
@@ -175,10 +185,6 @@ pub struct PadLaws {
 
 /// Pad keys we know but do not carry (census of every padconf and preset).
 const PAD_UNCARRIED: &[&str] = &[
-    "autoattack",
-    "autoattackctrl",
-    "autoattacklevel",
-    "autoattacktime",
     "blocksounds",
     "futurehit",
     "futureimmediate",
@@ -186,13 +192,19 @@ const PAD_UNCARRIED: &[&str] = &[
     "gather",
     "gatheroffset",
     "key",
-    "loadpitch",
     "pitchtype",
     "velrange",
     "xtrafade",
 ];
 
 impl PadLaws {
+    /// Effective playback pitch ratio: explicit `pitch` takes precedence over
+    /// load-time `loadpitch` (presets that write both set them equal).
+    #[must_use]
+    pub fn effective_pitch(&self) -> Option<f64> {
+        self.pitch.or(self.loadpitch).filter(|p| *p > 0.0)
+    }
+
     /// Applies the entries of a pad block. `name` entries are skipped.
     pub fn apply(&mut self, nodes: &[Node], context: &str, unknown: &mut Unknowns) {
         for n in nodes {
@@ -244,6 +256,11 @@ impl PadLaws {
             "pvolume" => self.pvolume = n.num(0),
             "volume" => self.volume = n.num(0),
             "pitch" => self.pitch = n.num(0),
+            "loadpitch" => self.loadpitch = n.num(0),
+            "autoattack" => self.autoattack = n.num(0),
+            "autoattackctrl" => self.autoattackctrl = Some(flag_or_num(n) != 0.0),
+            "autoattacktime" => self.autoattacktime = n.num(0),
+            "autoattacklevel" => self.autoattacklevel = n.num(0),
             "reverse" | "reversesound" => self.reverse = Some(flag_or_num(n) != 0.0),
             "reversetime" => self.reversetime = n.num(0),
             "leakvolume" | "leakvol" => merge_leaks(&mut self.leakvolume, &leak_levels(n.args())),
@@ -331,6 +348,12 @@ pub struct Mic {
     pub nobleed: bool,
     /// An ambience mic (`ambientoffset`): fades run longer in it.
     pub ambient: bool,
+    /// Stereo sample input pairing (`stereo in ...`).
+    pub stereo_in: bool,
+    /// Stereo mixer output pairing (`stereo ... out`).
+    pub stereo_out: bool,
+    /// Room ambience decay/pre-delay time in seconds (`roomtime 0.08`).
+    pub roomtime: Option<f64>,
 }
 
 const MIC_COSMETIC: &[&str] = &["always", "bleedcontrol", "bouncename", "route", "track"];
@@ -349,6 +372,9 @@ pub fn mics(nodes: &[Node], unknown: &mut Unknowns) -> Vec<Mic> {
                 volume: 1.0,
                 nobleed: false,
                 ambient: false,
+                stereo_in: false,
+                stereo_out: false,
+                roomtime: None,
             };
             for c in m.children() {
                 match c.key() {
@@ -358,6 +384,25 @@ pub fn mics(nodes: &[Node], unknown: &mut Unknowns) -> Vec<Mic> {
                     "volume" => mic.volume = c.num(0).unwrap_or(1.0),
                     "nobleed" => mic.nobleed = flag_or_num(c) != 0.0,
                     "ambientoffset" => mic.ambient = true,
+                    "stereo" => {
+                        if c.args().is_empty() {
+                            mic.stereo_in = true;
+                            mic.stereo_out = true;
+                        } else if let Some(v) = c.num(0) {
+                            let on = v != 0.0;
+                            mic.stereo_in = on;
+                            mic.stereo_out = on;
+                        } else {
+                            for a in c.args() {
+                                if a.text.eq_ignore_ascii_case("in") {
+                                    mic.stereo_in = true;
+                                } else if a.text.eq_ignore_ascii_case("out") {
+                                    mic.stereo_out = true;
+                                }
+                            }
+                        }
+                    }
+                    "roomtime" => mic.roomtime = c.num(0),
                     k if MIC_COSMETIC.contains(&k) => {}
                     _ => unknown.add("micconf.mic", c),
                 }
@@ -693,6 +738,11 @@ pub fn overlay(base: &mut PadLaws, over: &PadLaws) {
         pvolume,
         volume,
         pitch,
+        loadpitch,
+        autoattack,
+        autoattackctrl,
+        autoattacktime,
+        autoattacklevel,
         reverse,
         reversetime,
         softlev,
@@ -1715,6 +1765,7 @@ fn channel(n: &Node, unknown: &mut Unknowns) -> Channel {
         sends: Vec::new(),
         other: Vec::new(),
     };
+    let mut slot_sidechains: Vec<(u32, String)> = Vec::new();
     for c in n.children() {
         let on = || c.num(0).is_some_and(|v| v != 0.0);
         match c.key() {
@@ -1729,11 +1780,32 @@ fn channel(n: &Node, unknown: &mut Unknowns) -> Channel {
             "xtrafade" => ch.xtrafade = c.num(0).unwrap_or(0.0),
             "route" => ch.route = route(c).or(ch.route),
             "track" => ch.track = c.num(0).map(|v| v as i32).or(ch.track),
-            "sidechain" => ch.sidechain = c.arg(0).map(str::to_owned),
+            "sidechain" => {
+                // SD2 `.s20` & `compoundpresetconf`: `sidechain <slot> "<bus>"`
+                // binds external sidechain `<bus>` to insert `<slot>`.
+                // Single-arg `sidechain "<ch>"` stays channel-level.
+                if let (Some(slot_idx), Some(src)) =
+                    (c.arg(0).and_then(|s| s.parse::<u32>().ok()), c.arg(1))
+                    && !src.is_empty()
+                {
+                    slot_sidechains.push((slot_idx, src.to_owned()));
+                } else {
+                    ch.sidechain = c.arg(0).map(str::to_owned);
+                }
+            }
             "send" if c.block.is_some() => ch.sends.extend(send(c)),
             "effect" if c.block.is_some() => ch.effects.push(effect_slot(c)),
             k if CHANNEL_COSMETIC.contains(&k) => {}
             _ => unknown.add("preset.mixer channel", c),
+        }
+    }
+    for (slot_idx, src) in slot_sidechains {
+        if let Some(effect) = ch.effects.iter_mut().find(|e| e.slot == slot_idx) {
+            if effect.sidechain.is_none() {
+                effect.sidechain = Some(src);
+            }
+        } else {
+            ch.sidechain = Some(src);
         }
     }
     ch
@@ -1797,7 +1869,7 @@ mod tests {
     fn pad_laws_layer_default_then_pad_then_preset() {
         let pc = parse(
             "defaultpad {\nusemic Oh OhR\nvelvol\ncycle S\nlaylim 6 4 6\nmaxpoly 4\n}\n\
-             pad {\nname snareV\npvolume 3.35\nvelvol 0\nfade 1\nfadetime 0.25\nautoattack 1.1\n}\n\
+             pad {\nname snareV\npvolume 3.35\nvelvol 0\nfade 1\nfadetime 0.25\nautoattack 1.1\nfuturehit 1\n}\n\
              pad snareV {\nsubstitute snareSL\n}\nalias snareV 67\nalias snareV 68\n\
              group MUTE m {\nfade 0.18\nmember crash1\nmember crash1M\n}\n",
         )
@@ -1811,13 +1883,13 @@ mod tests {
             Some(&["Oh".to_owned(), "OhR".to_owned()][..])
         );
         assert_eq!(
-            (laws.velvol, laws.pvolume, laws.maxpoly),
-            (Some(0.0), Some(3.35), Some(4))
+            (laws.velvol, laws.pvolume, laws.maxpoly, laws.autoattack),
+            (Some(0.0), Some(3.35), Some(4), Some(1.1))
         );
         assert_eq!(laws.substitute.as_deref(), Some("snareSL"));
         assert_eq!(
             laws.uncarried.iter().map(Node::key).collect::<Vec<_>>(),
-            ["autoattack"]
+            ["futurehit"]
         );
         assert_eq!(pc.aliases, [("snareV".to_owned(), vec![67, 68])]);
         assert_eq!(pc.groups[0].kind.as_deref(), Some("MUTE"));

@@ -113,6 +113,36 @@ enum MicBus {
 type MicTarget = (usize, &'static str, Option<[[f32; 2]; 2]>);
 
 impl MicBus {
+    fn remap(&mut self, map: &[usize]) {
+        let m = |i: &mut usize| {
+            if let Some(&new) = map.get(*i) {
+                *i = new;
+            }
+        };
+        let m_opt = |opt: &mut Option<usize>| {
+            if let Some(i) = opt {
+                m(i);
+            }
+        };
+        match self {
+            Self::Single { close, bleed } => {
+                m(close);
+                m_opt(bleed);
+            }
+            Self::Dual {
+                left_close,
+                left_bleed,
+                right_close,
+                right_bleed,
+            } => {
+                m(left_close);
+                m_opt(left_bleed);
+                m(right_close);
+                m_opt(right_bleed);
+            }
+        }
+    }
+
     fn targets(self, close_voice: bool) -> [Option<MicTarget>; 2] {
         match self {
             Self::Single { close, bleed } => {
@@ -354,17 +384,143 @@ impl<'a> Builder<'a, '_> {
             }
         }
         self.sd_busses(&feeds);
+        self.reorder_buses_for_sidechains();
         self.resolve_sidechains();
+    }
+
+    /// Resolves a Toontrack sidechain target name (`"Oh"`, `"Bus 16"`,
+    /// `"Bus 15/16"`) to an index in `self.inst.buses`.
+    fn resolve_sidechain_bus_index(&self, sc_name: &str) -> Option<usize> {
+        let trimmed = sc_name.trim();
+        if let Some(idx) = self
+            .inst
+            .buses
+            .iter()
+            .position(|b| b.name.eq_ignore_ascii_case(trimmed))
+        {
+            return Some(idx);
+        }
+        if let Some(pair) = parse_bus_pair_name(trimmed) {
+            let canonical = format!("Bus {}", pair + 1);
+            return self
+                .inst
+                .buses
+                .iter()
+                .position(|b| b.name.eq_ignore_ascii_case(&canonical));
+        }
+        None
+    }
+
+    /// Topologically reorders `self.inst.buses` when pending external sidechains
+    /// exist so every audio send (`from < to`) and every external sidechain
+    /// (`src < dst`) points strictly forward/backward as required by the engine's
+    /// bus pass (`earlier_buses`). Uses a min-index Kahn queue so unconstrained
+    /// relative bus order stays identical.
+    fn reorder_buses_for_sidechains(&mut self) {
+        if self.pending_sidechains.is_empty() {
+            return;
+        }
+        let n = self.inst.buses.len();
+        if n <= 1 {
+            return;
+        }
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut indeg: Vec<usize> = vec![0; n];
+        let mut edges: BTreeSet<(usize, usize)> = BTreeSet::new();
+
+        for (u, bus) in self.inst.buses.iter().enumerate() {
+            for s in &bus.sends {
+                if s.bus < n && s.bus != u && edges.insert((u, s.bus)) {
+                    if let Some(list) = adj.get_mut(u) {
+                        list.push(s.bus);
+                    }
+                    if let Some(deg) = indeg.get_mut(s.bus) {
+                        *deg += 1;
+                    }
+                }
+            }
+        }
+        for (dst, _, _, sc_name) in &self.pending_sidechains {
+            if let Some(src) = self.resolve_sidechain_bus_index(sc_name)
+                && src < n
+                && *dst < n
+                && src != *dst
+                && edges.insert((src, *dst))
+            {
+                if let Some(list) = adj.get_mut(src) {
+                    list.push(*dst);
+                }
+                if let Some(deg) = indeg.get_mut(*dst) {
+                    *deg += 1;
+                }
+            }
+        }
+
+        let mut ready: BTreeSet<usize> = indeg
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &d)| (d == 0).then_some(i))
+            .collect();
+        let mut order: Vec<usize> = Vec::with_capacity(n);
+        while let Some(u) = ready.pop_first() {
+            order.push(u);
+            if let Some(neighbors) = adj.get(u) {
+                for &v in neighbors {
+                    if let Some(deg) = indeg.get_mut(v) {
+                        *deg = deg.saturating_sub(1);
+                        if *deg == 0 {
+                            ready.insert(v);
+                        }
+                    }
+                }
+            }
+        }
+        if order.len() != n {
+            // Cyclic audio+sidechain graph: leave original bus order so
+            // `resolve_sidechains` reports the uncarryable sidechain honestly.
+            return;
+        }
+        if order.iter().enumerate().all(|(new, &old)| new == old) {
+            return;
+        }
+
+        let mut old_to_new = vec![0usize; n];
+        for (new, &old) in order.iter().enumerate() {
+            if let Some(slot) = old_to_new.get_mut(old) {
+                *slot = new;
+            }
+        }
+
+        let mut old_buses: Vec<Option<ir::Bus>> = std::mem::take(&mut self.inst.buses)
+            .into_iter()
+            .map(Some)
+            .collect();
+        let mut new_buses: Vec<ir::Bus> = Vec::with_capacity(n);
+        for old in order {
+            if let Some(mut bus) = old_buses.get_mut(old).and_then(Option::take) {
+                for s in &mut bus.sends {
+                    if let Some(&mapped) = old_to_new.get(s.bus) {
+                        s.bus = mapped;
+                    }
+                }
+                new_buses.push(bus);
+            }
+        }
+        self.inst.buses = new_buses;
+        for mb in self.bus_of.values_mut() {
+            mb.remap(&old_to_new);
+        }
+        for (dst, _, _, _) in &mut self.pending_sidechains {
+            if let Some(&mapped) = old_to_new.get(*dst) {
+                *dst = mapped;
+            }
+        }
     }
 
     fn resolve_sidechains(&mut self) {
         let pending = std::mem::take(&mut self.pending_sidechains);
         for (dst_bus, insert_idx, ch_name, sc_name) in pending {
-            let src_bus = self
-                .inst
-                .buses
-                .iter()
-                .position(|b| b.name.eq_ignore_ascii_case(&sc_name));
+            let src_bus = self.resolve_sidechain_bus_index(&sc_name);
             let resolved = src_bus.filter(|&src| src < dst_bus).and_then(|src| {
                 let bus = self.inst.buses.get_mut(dst_bus)?;
                 let fx = bus.inserts.get_mut(insert_idx)?.as_mut()?;
@@ -517,6 +673,7 @@ impl<'a> Builder<'a, '_> {
             let target = usize::try_from(slot.slot).unwrap_or(usize::MAX).min(63);
             let start = bus.inserts.len().max(target);
             bus.inserts.resize(start, None);
+            let mut carried_sc = false;
             for (effect, note) in chain {
                 let placeholder = matches!(
                     effect.kind,
@@ -530,27 +687,13 @@ impl<'a> Builder<'a, '_> {
                         | ir::EffectKind::MultibandComp(_)
                 );
                 bus.inserts.push(Some(effect));
-                if supports_sc && let Some(sc) = &slot.sidechain {
-                    if let Some(dst) = bus_idx {
-                        self.pending_sidechains.push((
-                            dst,
-                            insert_idx,
-                            ch.name.clone(),
-                            sc.clone(),
-                        ));
-                    } else {
-                        self.notes.add(
-                            ir::Impact::Audible,
-                            "mixer sidechain not carried",
-                            format!("{} slot {} <- {sc}", ch.name, slot.slot),
-                        );
-                    }
-                } else if let Some(sc) = &slot.sidechain {
-                    self.notes.add(
-                        ir::Impact::Audible,
-                        "mixer sidechain not carried",
-                        format!("{} slot {} <- {sc}", ch.name, slot.slot),
-                    );
+                if supports_sc
+                    && let Some(sc) = &slot.sidechain
+                    && let Some(dst) = bus_idx
+                {
+                    self.pending_sidechains
+                        .push((dst, insert_idx, ch.name.clone(), sc.clone()));
+                    carried_sc = true;
                 }
                 if let Some(note) = note {
                     let impact = if placeholder {
@@ -568,6 +711,13 @@ impl<'a> Builder<'a, '_> {
                         format!("{}: {note}", ch.name),
                     );
                 }
+            }
+            if !carried_sc && let Some(sc) = &slot.sidechain {
+                self.notes.add(
+                    ir::Impact::Audible,
+                    "mixer sidechain not carried",
+                    format!("{} slot {} <- {sc}", ch.name, slot.slot),
+                );
             }
         }
     }
@@ -608,10 +758,31 @@ impl<'a> Builder<'a, '_> {
         let busses = &self.kit.mixer.busses;
         let half = |n: u32| busses.iter().find(|(i, _)| *i == n).map(|(_, c)| c.clone());
         let next = |p: u32| half(2 * p).map(|c| targets(&c, false)).unwrap_or_default();
-        let roots: BTreeSet<u32> = feeds
+        let mut roots: BTreeSet<u32> = feeds
             .iter()
             .flat_map(|(_, c, second, _)| targets(c, *second))
             .collect();
+        // Ensure any SD bus pair named as a sidechain source is also materialized
+        // when present in the preset.
+        for sc_name in feeds
+            .iter()
+            .flat_map(|(_, c, _, _)| {
+                c.sidechain
+                    .iter()
+                    .chain(c.effects.iter().filter_map(|e| e.sidechain.as_ref()))
+            })
+            .chain(busses.iter().flat_map(|(_, c)| {
+                c.sidechain
+                    .iter()
+                    .chain(c.effects.iter().filter_map(|e| e.sidechain.as_ref()))
+            }))
+        {
+            if let Some(pair) = parse_bus_pair_name(sc_name)
+                && half(2 * pair).is_some()
+            {
+                roots.insert(pair);
+            }
+        }
         let order = feed_order(&roots, next);
         let mut made: BTreeMap<u32, usize> = BTreeMap::new();
         let mut pair_feeds: Vec<(usize, Channel, bool, bool)> = Vec::new();
@@ -880,6 +1051,7 @@ impl<'a> Builder<'a, '_> {
                         Vec::new(),
                     );
                     shape.apply(&mut own_group, li, &velocities);
+                    apply_autoattack(&mut own_group, law);
                     let split = splits.as_ref().and_then(|s| s.get(li)).map(Vec::as_slice);
                     self.zones(
                         &mut own_group,
@@ -920,6 +1092,7 @@ impl<'a> Builder<'a, '_> {
                             Vec::new(),
                         );
                         shape.apply(&mut group, nb, &velocities);
+                        apply_autoattack(&mut group, law);
                         self.zones(
                             &mut group,
                             mt,
@@ -1169,7 +1342,11 @@ impl<'a> Builder<'a, '_> {
             }
             level *= bleed;
         }
-        let ambient = self.kit.mics.iter().any(|m| m.name == mic && m.ambient);
+        let ambient = self
+            .kit
+            .mics
+            .iter()
+            .any(|m| m.name == mic && (m.ambient || m.roomtime.is_some_and(|t| t > 0.0)));
         let xtrafade = ch.map_or(0.0, |c| c.xtrafade);
         Some(MicLevel {
             gain: level,
@@ -1261,7 +1438,8 @@ impl<'a> Builder<'a, '_> {
             return;
         }
         let mean_frames = (sum_frames / count as f64).round() as u64;
-        let Some(cut) = laws::xtrafade_seconds(mean_frames, rate, laws.pitch, xtrafade) else {
+        let Some(cut) = laws::xtrafade_seconds(mean_frames, rate, laws.effective_pitch(), xtrafade)
+        else {
             return;
         };
         let cut = cut as f32;
@@ -1360,10 +1538,7 @@ impl<'a> Builder<'a, '_> {
         ir::Group {
             name: name.to_owned(),
             volume_db: laws::db(mic.gain),
-            tune: laws
-                .pitch
-                .filter(|p| *p > 0.0)
-                .map_or(0.0, |p| 12.0 * p.log2()),
+            tune: laws.effective_pitch().map_or(0.0, |p| 12.0 * p.log2()),
             keytrack: 0.0,
             envelope,
             one_shot,
@@ -1902,6 +2077,76 @@ fn fade(laws: &PadLaws) -> Fade {
 
 /// Bus volume standing for a mute where a fader has no mute of its own.
 const SILENT_DB: f32 = -144.0;
+
+/// Parses SD2/SD3 bus sidechain names into a 0-based bus pair index:
+/// - `"Bus 16"` -> pair `15` (1-based pair index matching `format!("Bus {}", p + 1)`)
+/// - `"Bus 15/16"` -> pair `7` (1-based mono channel halves `2p + 1` / `2p + 2`).
+fn parse_bus_pair_name(name: &str) -> Option<u32> {
+    let trimmed = name.trim();
+    let rest = trimmed
+        .strip_prefix("Bus ")
+        .or_else(|| trimmed.strip_prefix("bus "))
+        .or_else(|| trimmed.strip_prefix("BUS "))?
+        .trim();
+    if let Some((a, b)) = rest.split_once('/') {
+        let lo: u32 = a.trim().parse().ok()?;
+        let hi: u32 = b.trim().parse().ok()?;
+        if lo >= 1 && hi == lo + 1 && lo % 2 == 1 {
+            return Some((lo - 1) / 2);
+        }
+        return None;
+    }
+    let one_based: u32 = rest.parse().ok()?;
+    one_based.checked_sub(1)
+}
+
+/// Applies Toontrack MHE (`autoattack*`) envelope attack shaping to `group`
+/// as an auxiliary one-shot breakpoint volume ramp from `autoattacklevel` to
+/// `1.0` over `autoattacktime`, shaped by `autoattack`, without disturbing the
+/// main amp envelope's explicit `attack`, choke release, or `fadetime`.
+fn apply_autoattack(group: &mut ir::Group, laws: &PadLaws) {
+    let enabled = match laws.autoattackctrl {
+        Some(false) => false,
+        Some(true) => true,
+        None => laws.autoattacktime.is_some_and(|t| t > 0.0),
+    };
+    if !enabled {
+        return;
+    }
+    let Some(time_s) = laws.autoattacktime.filter(|&t| t > 0.0) else {
+        return;
+    };
+    let start = laws.autoattacklevel.unwrap_or(0.0).clamp(0.0, 1.0) as f32;
+    if start >= 1.0 - 1e-4 {
+        return;
+    }
+    let curve = laws
+        .autoattack
+        .filter(|&a| a > 0.0)
+        .map_or(0.0, |a| ((a - 1.0) * 2.0).clamp(-6.0, 6.0) as f32);
+    let Ok(env_idx) = u8::try_from(group.envelopes.len()) else {
+        return;
+    };
+    group.envelopes.push(ir::Breakpoints {
+        start,
+        points: vec![ir::Breakpoint {
+            ms: (time_s * 1000.0) as f32,
+            level: 1.0,
+            curve,
+        }],
+        sustain: None,
+        loop_from: None,
+        stages: false,
+    });
+    group.mods.push(ir::Mod {
+        name: "autoattack".into(),
+        slot: 1,
+        target: 0,
+        bypass: false,
+        route: ir::ModRoute::new(ir::Source::Envelope(env_idx), ir::ParamAddr::Volume, 1.0)
+            .law(ir::RouteLaw::Gain(ir::Curve::Depth { power: 1 })),
+    });
+}
 
 /// Whether a send carries signal.
 fn plays(s: &Send) -> bool {
