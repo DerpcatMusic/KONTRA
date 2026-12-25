@@ -823,3 +823,137 @@ fn bug12_control_par_default_value_exposed_for_double_click_reset() {
         .expect("double_tap reset");
     assert_eq!(writes, vec![(bip_id, 0, 500_000)]);
 }
+
+/// Kontakt 8 `native_ui` replaces the legacy KSP/`.nckp` performance view
+/// canvas, so boilerplate `.nckp` `"background": { "image": "wallpaper" }`
+/// (as in Conflux) must not register a phantom unresolved wallpaper asset or
+/// populate `page.background.image`, while keeping the rack header `icon`.
+#[test]
+fn native_ui_skips_legacy_nckp_wallpaper_asset_and_keeps_icon() {
+    let ksp = r#"
+        on init
+            make_perfview
+        end on
+    "#;
+    let nckp = br#"{
+        "value": {
+            "performanceView": {
+                "size": { "width": 970, "height": 499 },
+                "background": { "color": 15790052, "image": "wallpaper" },
+                "icon": { "image": "inst_icon", "show": true },
+                "controls": []
+            }
+        }
+    }"#;
+    let nui = r#"
+        local ui = require "native_ui"
+        return function()
+            return @ui.Rectangle { color = ui.Color(255, 144, 65, 255) }
+                .frame(width = 970, height = 499)
+        end
+    "#;
+    let script = kontra_ksp::compile(ksp, &[]).expect("compile ksp");
+    let data = vec![
+        ("performance_view/conflux.nckp".to_owned(), nckp.to_vec()),
+        ("native_ui.entry".to_owned(), b"main".to_vec()),
+        ("native_ui/main.nui".to_owned(), nui.as_bytes().to_vec()),
+    ];
+    let face = Face::of(&script, &data);
+    let mut mock = MockLooks::new(970, 499);
+    let mut live = Live::new(&face, 0, &mock, &|_| None).expect("build nui");
+
+    assert_eq!(
+        live.tree.pages[0].background.image, None,
+        "active native_ui must not attach legacy .nckp/KSP wallpaper to page.background.image"
+    );
+    assert!(
+        !live
+            .tree
+            .assets
+            .iter()
+            .any(|a| a.path.contains("wallpaper")),
+        "active native_ui must not register phantom wallpaper asset; got {:?}",
+        live.tree
+            .assets
+            .iter()
+            .map(|a| a.path.as_str())
+            .collect::<Vec<_>>()
+    );
+    let icon_ref = live.tree.icon.expect("rack header icon must be preserved");
+    assert_eq!(
+        live.tree.assets[icon_ref.0].path,
+        "Resources/pictures/inst_icon.png"
+    );
+
+    // Trigger a page refresh (e.g. skin_offset / wallpaper update in KSP) and
+    // verify `Live::refresh` continues to omit the legacy wallpaper asset.
+    mock.page.skin_offset = 12;
+    let changes = live.refresh(&face, 0, &mock, &|_| None);
+    assert!(changes.page);
+    assert_eq!(live.tree.pages[0].background.image, None);
+    assert!(
+        !live
+            .tree
+            .assets
+            .iter()
+            .any(|a| a.path.contains("wallpaper")),
+        "Live::refresh with active native_ui must not register wallpaper asset"
+    );
+}
+
+/// If a `native_ui` entry fails to load and falls back to the legacy KSP/`.nckp`
+/// performance view, the fallback page must recover its legacy wallpaper and
+/// standard Kontakt header origin.
+#[test]
+fn broken_native_ui_falls_back_to_legacy_nckp_wallpaper_and_header_origin() {
+    let ksp = r#"
+        on init
+            make_perfview
+        end on
+    "#;
+    let nckp = br#"{
+        "value": {
+            "performanceView": {
+                "size": { "width": 633, "height": 300 },
+                "background": { "color": 15790052, "image": "legacy_wall" },
+                "controls": []
+            }
+        }
+    }"#;
+    let broken_nui = "this is not valid lua syntax {{{";
+    let script = kontra_ksp::compile(ksp, &[]).expect("compile ksp");
+    let data = vec![
+        ("performance_view/fallback.nckp".to_owned(), nckp.to_vec()),
+        ("native_ui.entry".to_owned(), b"main".to_vec()),
+        (
+            "native_ui/main.nui".to_owned(),
+            broken_nui.as_bytes().to_vec(),
+        ),
+    ];
+    let face = Face::of(&script, &data);
+    let mut mock = MockLooks::new(633, 300);
+    let mut live = Live::new(&face, 0, &mock, &|_| None).expect("build fallback");
+
+    let bg_ref = live.tree.pages[0]
+        .background
+        .image
+        .expect("fallback KSP page must recover legacy .nckp wallpaper");
+    assert_eq!(
+        live.tree.assets[bg_ref.0].path,
+        "Resources/pictures/legacy_wall.png"
+    );
+    assert_eq!(live.tree.pages[0].background.origin_y, 68);
+
+    mock.page.skin_offset = 4;
+    let changes = live.refresh(&face, 0, &mock, &|_| None);
+    assert!(changes.page);
+    let bg_ref_after = live.tree.pages[0]
+        .background
+        .image
+        .expect("Live::refresh on fallback KSP page must keep legacy wallpaper");
+    assert_eq!(
+        live.tree.assets[bg_ref_after.0].path,
+        "Resources/pictures/legacy_wall.png"
+    );
+    assert_eq!(live.tree.pages[0].background.origin_y, 68);
+}

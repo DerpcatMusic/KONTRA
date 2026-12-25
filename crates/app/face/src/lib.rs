@@ -831,7 +831,7 @@ impl Live {
                     &page,
                     face.view.as_ref(),
                     face.wallpaper.as_deref(),
-                    face.native.is_some(),
+                    self.native.is_some(),
                 );
             }
         }
@@ -1179,6 +1179,19 @@ fn build(
         .native
         .as_ref()
         .and_then(|n| nui::face(bld, face, n, decls));
+    if face.native.is_some()
+        && native.is_none()
+        && let Some(page) = engine.page(slot)
+    {
+        bld.ui.pages.clear();
+        page_of(
+            bld,
+            page,
+            face.view.as_ref(),
+            face.wallpaper.as_deref(),
+            false,
+        );
+    }
     for skipped in face.view.iter().flat_map(|v| &v.skipped) {
         bld.unsupported(None, "performance view control", skipped.clone());
     }
@@ -1201,18 +1214,23 @@ fn page_of(
             .or_else(|| view.cloned())
             .unwrap_or_default()
     };
-    let mut wallpaper = or_view(
-        page.wallpaper.as_str(),
-        view.and_then(|v| v.wallpaper.as_ref()),
-    );
-    if wallpaper.is_empty()
-        && let Some(wp) = face_wallpaper
-    {
-        wallpaper = wp.to_owned();
-    }
+    let image = (!has_native)
+        .then(|| {
+            let mut wallpaper = or_view(
+                page.wallpaper.as_str(),
+                view.and_then(|v| v.wallpaper.as_ref()),
+            );
+            if wallpaper.is_empty()
+                && let Some(wp) = face_wallpaper
+            {
+                wallpaper = wp.to_owned();
+            }
+            bld.asset(&wallpaper)
+        })
+        .flatten();
     let icon = or_view(page.icon.as_str(), view.and_then(|v| v.icon.as_ref()));
     let background = ui::Background {
-        image: bld.asset(&wallpaper),
+        image,
         offset_y: page.skin_offset,
         origin_y: if has_native { 0 } else { HEADER },
         above: if has_native || view.is_some() { 0 } else { 4 },
