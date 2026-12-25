@@ -21,7 +21,7 @@ use super::mapping_wave::{
 };
 use super::widgets::{
     WorkbenchUiState, drag_tx_id, emit_edit, hero_knob, kit_bar, kit_btn_ghost, kit_btn_soft,
-    kit_toggle,
+    kit_toggle, plane,
 };
 
 const MACRO_TARGET_LABELS: [&str; 10] = [
@@ -291,7 +291,7 @@ fn table_row(
 fn table_header(t: &Tokens, title: &str, [kind, target, host]: [&str; 3]) -> El {
     let text = |s: &str| caption(t, s, Tone::Dim);
     let num = |s: &str| text(s).text_align(TextAlign::End);
-    table_row(
+    let head = table_row(
         t,
         [
             caption(t, title, Tone::Ink),
@@ -304,7 +304,8 @@ fn table_header(t: &Tokens, title: &str, [kind, target, host]: [&str; 3]) -> El 
             num("Current"),
             row![],
         ],
-    )
+    );
+    plane(t, Role::Group, head)
 }
 
 fn number(v: f32, tone: Tone) -> El {

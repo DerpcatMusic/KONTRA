@@ -81,6 +81,17 @@ pub fn on_raised(el: El) -> El {
     Skin::control(Emphasis::Tonal).apply(&kit(), el)
 }
 
+/// `el` framed by one quiet line inside its edge: a picked slot or strip, or a box under the pointer.
+/// Never around a whole region; its plane already sets that apart.
+#[must_use]
+pub fn framed(el: El) -> El {
+    morf_kit::rim(
+        el,
+        HAIR,
+        crate::tokens::fade(morf::prelude::Role::Ink, 0.18),
+    )
+}
+
 /// Translucent modal scrim backdrop wrapping `content`.
 #[must_use]
 pub fn scrim_backdrop(content: El) -> El {

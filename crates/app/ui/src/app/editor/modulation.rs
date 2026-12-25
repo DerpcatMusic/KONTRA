@@ -32,9 +32,9 @@ use morf_kit_overlay::{MenuItem, MenuPlace, action_menu_at, heading, item, separ
 use super::super::Action;
 use super::mapping_wave::mono;
 use super::widgets::{
-    LfoCurveState, WorkbenchUiState, drag_tx_id, emit_edit, hash_val, kit_btn_danger,
-    kit_btn_ghost, kit_btn_soft, no_group, readout_reserve, selected_group, source_color,
-    source_slot, target_groups,
+    LfoCurveState, WorkbenchUiState, beside_rail, drag_tx_id, emit_edit, hash_val, kit_btn_danger,
+    kit_btn_ghost, kit_btn_soft, no_group, param_rail, plane, scalar_box, scalar_box_tapered,
+    selected_group, source_color, source_slot, target_groups,
 };
 use crate::kit::{self, Icon};
 use crate::theme::{HAIR, MICRO, TIGHT, secondary};
@@ -69,6 +69,9 @@ const MOD_TARGETS: [&str; 8] = [
 const MATRIX_LINES: (usize, usize) = (9, 14);
 /// The lines around a dock card's curve: destinations, headers and values.
 const DOCK_LINES: f32 = 6.5;
+/// The lines of values under an LFO's curve. The envelope has its values beside it, and is that much
+/// taller.
+const VALUE_LINES: f32 = 2.0;
 /// What a new route starts at.
 const NEW_DEPTH: f32 = 0.5;
 
@@ -79,8 +82,38 @@ const SHAPER_PRESETS: [(&str, &str, [f32; 5]); 3] = [
     ("s", "S-Curve", [0.0, 0.14, 0.5, 0.86, 1.0]),
 ];
 
-/// The LFO shapes that load as points, at the engine's own wave codes.
-pub(super) const LFO_SHAPES: [&str; 6] = ["Sine", "Triangle", "Saw", "Ramp", "Square", "Random"];
+/// The engine's wave codes for its two random walks: held steps, and a smooth line through them.
+const RANDOM: u8 = 5;
+const SMOOTH_RANDOM: u8 = 9;
+
+/// The LFO shapes one can pick by name, and the engine's wave code for each.
+pub(super) const LFO_SHAPES: [(&str, u8); 7] = [
+    ("Sine", 0),
+    ("Triangle", 1),
+    ("Saw", 2),
+    ("Ramp", 3),
+    ("Square", 4),
+    ("Random", RANDOM),
+    ("Smooth Rnd", SMOOTH_RANDOM),
+];
+
+/// Whether the engine makes this wave up as it goes, so that no curve describes it.
+pub(super) const fn is_shapeless(wave: u8) -> bool {
+    matches!(wave, RANDOM..=7 | SMOOTH_RANDOM)
+}
+
+/// A stretch of a random `wave` in `[-1, 1]`, to show its kind: steps, or a smooth line.
+pub(super) fn random_sample(wave: u8, x: f32) -> f32 {
+    let held = |step: u32| (step.wrapping_mul(2_654_435_761) >> 24) as f32 / 127.5 - 1.0;
+    let at = x.clamp(0.0, 1.0) * 8.0;
+    let step = at.floor() as u32;
+    if wave != SMOOTH_RANDOM {
+        return held(step.min(7));
+    }
+    let u = at.fract();
+    let ease = u * u * u * (u * (u * 6.0 - 15.0) + 10.0);
+    held(step) + (held(step + 1) - held(step)) * ease
+}
 
 /// Maximum knots per MSEG LFO curve (matching `ir::MAX_MSEG_KNOTS`).
 const MAX_LFO_KNOTS: usize = 32;
@@ -501,7 +534,7 @@ pub(super) fn view(
         .shrink(0)
         .id(format!("ed-{part}-mod-patchbay"));
     // The editor names the returned element and scrolls it, so ids go inside.
-    Skin::new(Role::Group).apply(t, col![body].align(Align::Stretch))
+    col![body].align(Align::Stretch)
 }
 
 /// The modulators that only pass on what is played, and any other that a route already uses.
@@ -552,10 +585,10 @@ fn header(
     start: impl IntoIterator<Item = El>,
     end: impl IntoIterator<Item = El>,
 ) -> El {
-    strip_nowrap(t, start.into_iter().chain([spacer()]).chain(end))
+    let line = strip_nowrap(t, start.into_iter().chain([spacer()]).chain(end))
         .pad((t.space.m, 0.0))
-        .h(t.size.control + t.space.xs)
-        .shrink(0)
+        .h(t.size.control + t.space.xs);
+    plane(t, Role::Group, line).shrink(0)
 }
 
 fn title(t: &Tokens, text: impl Into<String>) -> El {
@@ -688,7 +721,7 @@ fn matrix(
     );
 
     col![
-        heads,
+        plane(t, Role::Group, heads),
         rule(),
         vhair(rows)
             .max_h(height - t.size.control - HAIR)
@@ -1116,7 +1149,7 @@ fn dock(
         .rect(format!("ed-{part}-mod-dock-scroll"))
         .map_or(0.0, |r| r.w);
     let seams = HAIR * (lfos + 1) as f32;
-    let wide = ((across - list - seams) / (lfos + 1) as f32).max(t.size.control * 10.5);
+    let wide = ((across - list - seams) / (lfos + 1) as f32).max(t.size.control * 8.0);
     let look = Card { wide, screen };
     let card = |el: El| el.w(wide).shrink(0);
     let mut cards: Vec<El> = Vec::new();
@@ -1134,7 +1167,7 @@ fn dock(
         played.push(handle(ui, t, cx, &name, state, studio));
     }
     cards.push(
-        vhair(played)
+        plane(t, Role::Group, vhair(played))
             .max_h(screen + t.rhythm().pair * 2.0 + (t.size.control + HAIR) * 3.0)
             .scroll_y()
             .id(format!("ed-{part}-mod-played-scroll"))
@@ -1174,7 +1207,8 @@ struct Card {
 
 /// A card's first line: the handle, then what the modulator has to pick.
 fn card_head(t: &Tokens, handle: El, end: Vec<El>) -> El {
-    strip_nowrap(t, [handle.grow(1).min_w(0)].into_iter().chain(end)).h(t.size.control)
+    let head = strip_nowrap(t, [handle.grow(1).min_w(0)].into_iter().chain(end));
+    plane(t, Role::Group, head.h(t.size.control))
 }
 
 fn add_lfo(cx: Ctx, wave: u8, out: &mut Vec<Action>) {
@@ -1192,9 +1226,10 @@ fn add_lfo(cx: Ctx, wave: u8, out: &mut Vec<Action>) {
     }
 }
 
-/// Categorized 2-column preset bank menu items (`Classic`, `Envelopes`, `Steps / Gates` + `Random`).
+/// Categorized 2-column preset bank menu items (`Classic`, `Envelopes`, `Steps / Gates`, then the two
+/// random walks).
 fn lfo_preset_menu_items(selected: usize) -> Vec<MenuItem<usize>> {
-    let mut rows: Vec<MenuItem<usize>> = Vec::with_capacity(LFO_CURVE_PRESETS.len() + 5);
+    let mut rows: Vec<MenuItem<usize>> = Vec::with_capacity(LFO_CURVE_PRESETS.len() + 6);
     for (title, range) in [
         ("Classic", 0..9),
         ("Envelopes", 9..13),
@@ -1209,7 +1244,10 @@ fn lfo_preset_menu_items(selected: usize) -> Vec<MenuItem<usize>> {
     }
     rows.push(separator());
     let random_idx = LFO_CURVE_PRESETS.len();
-    rows.push(item("Random", random_idx).selected(selected == random_idx));
+    for (i, name) in ["Random", "Smooth Rnd"].into_iter().enumerate() {
+        let idx = random_idx + i;
+        rows.push(item(name, idx).selected(selected == idx));
+    }
     rows
 }
 
@@ -1334,7 +1372,7 @@ fn lfo_card(
     };
     let id = |what: &str| format!("ed-{part}-mod-lfo-{at}-{what}");
     let lfo_key = (cx.grp, lfo.index);
-    let non_curve = matches!(lfo.wave, 5..=7);
+    let non_curve = is_shapeless(lfo.wave);
 
     // Sync local CurveSurface model from snapshot whenever the snapshot's LFO curve changes
     // (never overwriting while the user is actively dragging a knot or tension bow).
@@ -1404,9 +1442,11 @@ fn lfo_card(
     let preset_count = LFO_CURVE_PRESETS.len();
     let random_idx = preset_count;
     let mut shapes: Vec<&str> = LFO_CURVE_PRESETS.iter().map(|p| p.name).collect();
-    shapes.push("Random");
-    let mut shape = if lfo.wave == 5 {
+    shapes.extend(["Random", "Smooth Rnd"]);
+    let mut shape = if lfo.wave == RANDOM {
         random_idx
+    } else if lfo.wave == SMOOTH_RANDOM {
+        random_idx + 1
     } else if matches!(lfo.wave, 6 | 7) {
         let label = if lfo.wave_name.is_empty() {
             if lfo.wave == 6 { "Multi" } else { "Chaos" }
@@ -1430,7 +1470,7 @@ fn lfo_card(
         at,
         &mut shape,
         shown,
-        preset_count + 1,
+        preset_count + 2,
         look.wide > t.size.control * 11.0,
         studio,
         popups,
@@ -1456,35 +1496,35 @@ fn lfo_card(
         end.push(el);
     }
 
-    let (rate, rate_val, rate_changed) = param_bar(
+    let (rate, rate_val, rate_changed) = scalar_box(
         ui,
         t,
         id("freq"),
-        "Rate",
+        ("Rate", "Rate"),
         f64::from(lfo.rate_hz),
         (0.05, 20.0, 2.0),
         &format!("{:.2} Hz", lfo.rate_hz),
-        1.0,
+        None,
     );
-    let (phase, phase_val, phase_changed) = param_bar(
+    let (phase, phase_val, phase_changed) = scalar_box(
         ui,
         t,
         id("phase"),
-        "Phase",
+        ("Phase", "Phase"),
         f64::from(lfo.phase),
         (0.0, 1.0, 0.0),
         &format!("{:.0}\u{b0}", lfo.phase.rem_euclid(1.0) * 360.0),
-        360.0,
+        None,
     );
-    let (fade, fade_val, fade_changed) = param_bar(
+    let (fade, fade_val, fade_changed) = scalar_box_tapered(
         ui,
         t,
         id("fade"),
-        "Fade",
+        ("Fade", "Fade"),
         f64::from(lfo.fade_ms),
-        (0.0, 5000.0, 0.0),
+        (5000.0, 0.0),
         &format!("{:.0} ms", lfo.fade_ms),
-        1.0,
+        None,
     );
 
     let mut picked_curve_preset = false;
@@ -1507,9 +1547,13 @@ fn lfo_card(
         }
     }
 
-    let picked_random = picker_changed && shape == random_idx;
-    if picked_random || mode_changed || rate_changed || phase_changed || fade_changed {
-        let wave = if picked_random { 5 } else { lfo.wave };
+    let picked_random = match shape.checked_sub(random_idx) {
+        Some(0) if picker_changed => Some(RANDOM),
+        Some(1) if picker_changed => Some(SMOOTH_RANDOM),
+        _ => None,
+    };
+    if picked_random.is_some() || mode_changed || rate_changed || phase_changed || fade_changed {
+        let wave = picked_random.unwrap_or(lfo.wave);
         for &group in cx.targets {
             emit_edit(
                 out,
@@ -1530,12 +1574,20 @@ fn lfo_card(
 
     let room = look.screen;
     let screen = if non_curve && !picked_curve_preset && !curve_edited {
-        let msg = if lfo.wave == 5 {
-            "Random — pick a preset to draw".to_owned()
+        if matches!(lfo.wave, 6 | 7) {
+            let msg = format!("{} — pick a preset to draw", lfo.wave_name);
+            col![caption(t, msg, Tone::Dim)].center().h(room)
         } else {
-            format!("{} — pick a preset to draw", lfo.wave_name)
-        };
-        col![caption(t, msg, Tone::Dim)].center().h(room)
+            let sample = (0..=PLOT_STEPS)
+                .map(|i| {
+                    let x = i as f32 / PLOT_STEPS as f32;
+                    let y = random_sample(lfo.wave, x).mul_add(-0.44, 0.5);
+                    (f64::from(x), f64::from(y))
+                })
+                .collect();
+            plot(t, source_color(t, &name), sample, 0.5, room)
+                .tip("Random: never the same twice. Pick a preset to draw a shape")
+        }
     } else {
         // Bottom-up Y mapping (y=0 bottom, y=1 top) aligned 1:1 with `CurveSurface` hit testing.
         let curve: Vec<(f64, f64)> = (0..=PLOT_STEPS)
@@ -1641,8 +1693,7 @@ fn env_card(
     let part = cx.part;
     let mut next = *env;
     let mut changed = false;
-    let named = look.wide > t.size.control * 14.0;
-    let mut bars = Vec::with_capacity(5);
+    let mut boxes = Vec::with_capacity(5);
     for (key, name, value, max, default) in [
         ("a", "Attack", &mut next.attack_ms, 5000.0, 0.0),
         ("h", "Hold", &mut next.hold_ms, 5000.0, 0.0),
@@ -1650,27 +1701,28 @@ fn env_card(
         ("s", "Sustain", &mut next.sustain, 1.0, 1.0),
         ("r", "Release", &mut next.release_ms, 8000.0, 150.0),
     ] {
-        let level = key == "s";
-        let readout = if level {
-            format!("{:.0}%", *value * 100.0)
+        let id = format!("ed-{part}-mod-env-{key}");
+        let (names, now) = ((&name[..1], name), f64::from(*value));
+        let (el, val, hit) = if key == "s" {
+            let text = format!("{:.0}%", now * 100.0);
+            scalar_box(ui, t, id, names, now, (0.0, max, default), &text, None)
         } else {
-            format!("{:.0} ms", *value)
+            scalar_box_tapered(
+                ui,
+                t,
+                id,
+                names,
+                now,
+                (max, default),
+                &format!("{now:.0} ms"),
+                None,
+            )
         };
-        let (el, val, hit) = param_bar(
-            ui,
-            t,
-            format!("ed-{part}-mod-env-{key}"),
-            if named { name } else { &name[..1] },
-            f64::from(*value),
-            (0.0, max, default),
-            &readout,
-            if level { 100.0 } else { 1.0 },
-        );
         if hit {
             *value = val as f32;
             changed = true;
         }
-        bars.push(el);
+        boxes.push(el);
     }
     if changed {
         for &group in cx.targets {
@@ -1689,17 +1741,16 @@ fn env_card(
             );
         }
     }
-    let lower = bars.split_off(3);
     let grip = handle(ui, t, cx, MOD_SOURCES[2], state, studio);
     let ink = source_color(t, MOD_SOURCES[2]);
+    let tall = look.screen + (t.size.control + HAIR) * VALUE_LINES;
     col![
         card_head(t, grip, Vec::new()),
         rule(),
-        well(t, [plot(t, ink, env_outline(env), 0.96, look.screen)]),
-        rule(),
-        split(t, bars),
-        rule(),
-        split(t, lower)
+        beside_rail(
+            param_rail(t, false, boxes),
+            well(t, [plot(t, ink, env_outline(env), 0.96, tall)])
+        )
     ]
     .align(Align::Stretch)
 }
@@ -1730,29 +1781,6 @@ fn typed_norm(text: &str, scale: f64, lo: f64, hi: f64) -> Option<f64> {
         .trim_end_matches(|c: char| !c.is_ascii_digit() && c != '.');
     let plain = number.parse::<f64>().ok()? / scale;
     Some(((plain - lo) / (hi - lo)).clamp(0.0, 1.0))
-}
-
-/// A named value as a flush bar: the name at the left, the live reading at the right. `scale` is
-/// how many displayed units make one plain unit.
-#[allow(clippy::too_many_arguments)]
-fn param_bar(
-    ui: &mut Ui,
-    t: &Tokens,
-    id: impl Into<Id>,
-    title: &str,
-    val: f64,
-    (lo, hi, default): (f64, f64, f64),
-    readout: &str,
-    scale: f64,
-) -> (El, f64, bool) {
-    let mut v = EditorVal::new(id, title, val, lo, hi, default, readout);
-    let el = bar_slider(&mut v)
-        .spread()
-        .reserve(readout_reserve(readout, lo, hi))
-        .size(ControlSize::Compact)
-        .parse_with(move |s| typed_norm(s, scale, lo, hi))
-        .el(ui, t);
-    (el, v.value, v.changed)
 }
 
 fn mpe_to_curve(points: [f32; 5]) -> CurveModel {
@@ -1978,7 +2006,7 @@ mod tests {
                 assert!(
                     (drawn - played).abs() < 1e-3,
                     "{} at {p}: {drawn} vs {played}",
-                    LFO_SHAPES[usize::from(code)]
+                    LFO_SHAPES[usize::from(code)].0
                 );
             }
         }

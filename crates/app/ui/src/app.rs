@@ -30,7 +30,7 @@ use crate::Pictures;
 use crate::keyboard::{self, Keys, note_name};
 use crate::kit::{
     self, Icon, Response, Role, Tone, button, dim, hhair, hstrip, htight, icon_button, mono_cap,
-    on_plane, rule, scrim_backdrop, section, tab,
+    on_plane, on_raised, rule, scrim_backdrop, section, tab,
 };
 use crate::theme::{CONTROL, HAIR, MARK, SIDEBAR, SPACE, TEXT, TIGHT, secondary};
 use kontra_design::{a11y_role, activated, seam, tally};
@@ -931,7 +931,8 @@ fn view_inner(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
         Role::Canvas,
         if let Some(header) = header {
             col![
-                on_plane(Role::Group, header.shrink(0)),
+                on_raised(header.shrink(0)).radius(0),
+                rule(),
                 loading_bar(app),
                 row(middle).grow(1).min_h(0).align(Align::Stretch),
             ]

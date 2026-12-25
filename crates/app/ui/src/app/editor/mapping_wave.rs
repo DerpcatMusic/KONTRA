@@ -35,7 +35,7 @@ use super::super::Action;
 use super::tree::existing_sample_path;
 use super::widgets::{
     WorkbenchUiState, drag_tx_id, emit_edit, format_pan, kit_btn_danger, kit_btn_ghost,
-    kit_btn_primary, kit_btn_soft, kit_toggle, no_group, param_box, plot_style, readout_reserve,
+    kit_btn_primary, kit_btn_soft, kit_toggle, no_group, param_box, plane, plot_style, scalar_box,
     selected_group,
 };
 use crate::keyboard::note_name;
@@ -382,6 +382,7 @@ pub(super) fn view(
         ))
         .min_w(t.size.control * 11.0)
         .shrink(0);
+    let right_pane = plane(t, Role::Group, right_pane);
 
     let split_body = row![center_pane, split_handle, right_pane]
         .align(Align::Stretch)
@@ -1934,15 +1935,17 @@ fn build_right_inspector(
             (-1.0, 1.0, 0.0, 0),
             &format_pan(f64::from(zone.pan)),
         );
-        let (tune_el, tune_v, tune_c) = compact_drag(
+        let (tune_el, tune_v, tune_c) = scalar_box(
             ui,
             t,
             format!("ed-{part}-z-{z}-tune"),
-            "Tune",
+            ("Tune", "Tune"),
             f64::from(zone.tune_semitones),
-            (-24.0, 24.0, 0.0, 0),
+            (-24.0, 24.0, 0.0),
             &format!("{:+.1} st", zone.tune_semitones),
+            None,
         );
+        let tune_el = tune_el.flex(1.0);
         if vol_c || pan_c || tune_c || rev_hit {
             emit_edit(
                 out,
@@ -2461,12 +2464,7 @@ pub(super) fn compact_drag(
     readout: &str,
 ) -> (El, f64, bool) {
     let mut v = EditorVal::new(id, title, val, lo, hi, default, readout).steps(steps);
-    let el = bar_slider(&mut v)
-        .spread()
-        .reserve(readout_reserve(readout, lo, hi))
-        .el(ui, t)
-        .flex(1.0)
-        .min_w(0);
+    let el = bar_slider(&mut v).spread().el(ui, t).flex(1.0).min_w(0);
     (el, v.value, v.changed)
 }
 
@@ -2755,10 +2753,10 @@ pub(super) fn head(
     start: impl IntoIterator<Item = El>,
     end: impl IntoIterator<Item = El>,
 ) -> El {
-    strip_nowrap(t, start.into_iter().chain([spacer()]).chain(end))
+    let line = strip_nowrap(t, start.into_iter().chain([spacer()]).chain(end))
         .pad((t.space.s, t.space.xxs))
-        .h(head_h(t))
-        .shrink(0)
+        .h(head_h(t));
+    plane(t, Role::Group, line).shrink(0)
 }
 
 /// The recessed plane plots, code and lists sit on, edge to edge.

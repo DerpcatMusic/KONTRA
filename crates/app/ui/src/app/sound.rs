@@ -11,7 +11,8 @@ use morf_kit::{AxisScale, Role, Tokens, Tone, Type, dot, label, rule};
 use morf_kit_controls::{Variant, button as kit_button};
 
 use super::editor::{
-    cell_grid, columns, hero_knob, kit_bar, kit_bar_tapered, knob_row, line, plane, stacked, title,
+    band, beside_rail, cell_grid, columns, hero_knob, kit_bar, knob_row, line, param_rail, plane,
+    scalar_box, scalar_box_tapered, stacked, title,
 };
 use super::part::articulations;
 use super::{Action, Part, View};
@@ -73,8 +74,8 @@ pub enum Param {
     Gain(usize),
 }
 
-/// Graph height: the five envelope bars beside it, and the hairlines between them.
-const GRAPH: f32 = CONTROL * 5. + HAIR * 4.;
+/// Graph height: the five boxes of the envelope's rail, each with its hairline.
+const GRAPH: f32 = (CONTROL + HAIR) * 5.;
 
 const ENVELOPE: usize = 0;
 const RESPONSE: usize = 1;
@@ -107,9 +108,21 @@ impl Param {
         }
     }
 
+    /// What a rail beside the graph calls it: the stages by their letter, the rest in full.
+    fn shown(self) -> &'static str {
+        match self {
+            Self::Attack => "A",
+            Self::Hold => "H",
+            Self::Decay => "D",
+            Self::Sustain => "S",
+            Self::Release => "R",
+            Self::Hz(_) | Self::Q(_) | Self::Gain(_) => self.label(),
+        }
+    }
+
     fn text(self, v: f64) -> String {
         match self {
-            Self::Sustain => format!("{:.0} %", v * 100.),
+            Self::Sustain => format!("{:.0}%", v * 100.),
             Self::Hz(_) if v >= 1000. => format!("{:.2} kHz", v / 1000.),
             Self::Hz(_) => format!("{v:.0} Hz"),
             Self::Q(_) => format!("{v:.2}"),
@@ -301,7 +314,7 @@ fn macro_performance_deck(
             });
         }
     }
-    let mut rows = vec![line(t, [title(t, "Macros")], []), rule(t)];
+    let mut rows = vec![band(t, [title(t, "Macros")], []), rule(t)];
     let mut dials = dials.into_iter().peekable();
     while dials.peek().is_some() {
         rows.push(knob_row(t, dials.by_ref().take(DIALS / 2)));
@@ -401,7 +414,7 @@ fn effects_panel(
         btn.el().shrink(0)
     });
     stacked([
-        line(t, [title(t, "Effects")], [hhair(quick)]),
+        band(t, [title(t, "Effects")], [hhair(quick)]),
         rule(t),
         cell_grid(t, cells, 3),
     ])
@@ -426,13 +439,13 @@ pub(super) fn view(ui: &mut Ui, p: &mut Part, n: usize, v: &mut View, out: &mut 
             line(&t, [title(&t, name)], [value])
         });
         bands.extend([
-            line(&t, [title(&t, "Info")], []),
+            band(&t, [title(&t, "Info")], []),
             rule(&t),
             cell_grid(&t, facts.collect(), 2),
             rule(&t),
         ]);
     }
-    plane(&t, Role::Group, stacked(bands)).w(Len::Pct(100.))
+    plane(&t, Role::Canvas, stacked(bands)).w(Len::Pct(100.))
 }
 
 /// The picked group's envelope, filter, effects and zones.
@@ -490,7 +503,7 @@ fn group_sound(
         .get(g)
         .cloned()
         .unwrap_or_else(|| format!("Group {}", g + 1));
-    let group_line = line(
+    let group_line = band(
         t,
         [
             htight([
@@ -535,8 +548,8 @@ fn group_sound(
         rule(t),
         effects,
         rule(t),
-        line(t, [title(t, "Zones")], [tally(note, "0", Tone::Dim)]),
-        map,
+        band(t, [title(t, "Zones")], [tally(note, "0", Tone::Dim)]),
+        plane(t, Role::Inset, map),
         rule(t),
     ]
 }
@@ -622,35 +635,41 @@ fn curve_graph(
         .tip(hint.to_owned())
 }
 
-/// Bars for `cells`, edits pushed to `edits`.
-fn param_bars(
+/// The rail of boxes for `cells`, edits pushed to `edits`.
+fn param_boxes(
     ui: &mut Ui,
     t: &Tokens,
     prefix: &str,
     cells: Vec<(Param, f64)>,
     edits: &mut Vec<(Param, f64)>,
 ) -> El {
-    let bars = cells.into_iter().map(|(p, v)| {
-        let (name, text) = (p.label(), p.text(v));
-        let id = format!("{prefix}-{name}");
-        let (el, next, changed) = match p {
-            Param::Sustain => kit_bar(ui, t, id, name, v, (0., 1., 1.), &text, None),
-            Param::Gain(_) => kit_bar(ui, t, id, name, v, (-24., 18., 0.), &text, None),
-            Param::Q(_) => kit_bar(ui, t, id, name, v, (0.3, 30., 0.7), &text, None),
-            Param::Hz(_) => kit_bar_tapered(ui, t, id, name, v, (20_000., 1000.), &text, None),
-            Param::Attack | Param::Hold | Param::Decay | Param::Release => {
-                let (el, ms, changed) =
-                    kit_bar_tapered(ui, t, id, name, v * 1000., (10_000., 0.), &text, None);
-                (el, ms / 1000., changed)
+    let named = cells.iter().any(|(p, _)| p.shown().len() > 1);
+    let boxes: Vec<El> = cells
+        .into_iter()
+        .map(|(p, v)| {
+            let (names, text) = ((p.shown(), p.label()), p.text(v));
+            let id = format!("{prefix}-{}", p.label());
+            let (el, next, changed) = match p {
+                Param::Sustain => scalar_box(ui, t, id, names, v, (0., 1., 1.), &text, None),
+                Param::Gain(_) => scalar_box(ui, t, id, names, v, (-24., 18., 0.), &text, None),
+                Param::Q(_) => scalar_box(ui, t, id, names, v, (0.3, 30., 0.7), &text, None),
+                Param::Hz(_) => {
+                    scalar_box_tapered(ui, t, id, names, v, (20_000., 1000.), &text, None)
+                }
+                Param::Attack | Param::Hold | Param::Decay | Param::Release => {
+                    let ms = v * 1000.;
+                    let (el, ms, changed) =
+                        scalar_box_tapered(ui, t, id, names, ms, (10_000., 0.), &text, None);
+                    (el, ms / 1000., changed)
+                }
+            };
+            if changed {
+                edits.push((p, next));
             }
-        };
-        if changed {
-            edits.push((p, next));
-        }
-        el
-    });
-    let bars = bars.collect();
-    cell_grid(t, bars, 1)
+            el
+        })
+        .collect();
+    param_rail(t, named, boxes)
 }
 
 fn envelope_panel(
@@ -663,7 +682,7 @@ fn envelope_panel(
     edits: &mut Vec<(Param, f64)>,
 ) -> El {
     let Some(e) = s.envelope else {
-        return line(t, [title(t, "Envelope")], [dim("None")]);
+        return band(t, [title(t, "Envelope")], [dim("None")]);
     };
     let id = format!("part-{n}-envelope");
     let span = v
@@ -697,10 +716,10 @@ fn envelope_panel(
         (Param::Sustain, e.sustain),
         (Param::Release, e.release),
     ];
-    let bars = param_bars(ui, t, &id, cells, edits);
+    let rail = param_boxes(ui, t, &id, cells, edits);
     stacked([
-        line(t, [title(t, "Envelope")], []),
-        columns([graph.flex(2.), bars]),
+        band(t, [title(t, "Envelope")], []),
+        beside_rail(rail, graph),
     ])
 }
 
@@ -758,10 +777,10 @@ fn response_panel(
         &gy,
         true,
     );
-    let bars = param_bars(ui, t, &id, shown, edits);
+    let rail = param_boxes(ui, t, &id, shown, edits);
     stacked([
-        line(t, [title(t, "Filter")], [dim(what)]),
-        columns([graph.flex(2.), bars]),
+        band(t, [title(t, "Filter")], [dim(what)]),
+        beside_rail(rail, graph),
     ])
 }
 

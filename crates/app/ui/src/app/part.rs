@@ -7,7 +7,7 @@ use morf::geometry::Point;
 use morf::prelude::*;
 use morf_kit::behavior::{Cx, Edit, Reorder, Target, edge_scroll, move_item, moved_index};
 
-use super::editor::{line, plane, stacked, title};
+use super::editor::{band, stacked, title};
 use super::{Action, App, FACE_SCALES, Part, PartTab, View};
 use crate::keyboard::note_name;
 use crate::kit::{
@@ -16,7 +16,7 @@ use crate::kit::{
 use crate::theme::{CONTROL, MARK, SMALL, SPACE, TEXT, TIGHT, part_color, secondary};
 use crate::{input, view};
 use morf_kit::container::strip_nowrap;
-use morf_kit::{Role, Tone, Type, label, plate, rule};
+use morf_kit::{Tone, Type, label, plate, rule};
 use morf_kit_overlay::{MenuItem, context_menu, heading, item, separator};
 
 #[derive(Default)]
@@ -835,7 +835,7 @@ pub(super) fn articulations(
     if keys.changed {
         v.keys_hidden = !v.keys_hidden;
     }
-    let head = line(
+    let head = band(
         &t,
         [
             title(&t, "Keyswitches"),
@@ -916,7 +916,7 @@ pub(super) fn articulations(
             .control(a11y_button(name.clone()))
             .id(id);
         rows.push(if selected {
-            plane(&t, Role::Control, body)
+            on_raised(body).radius(0)
         } else {
             body
         });

@@ -15,7 +15,7 @@ use super::super::Action;
 use super::mapping_wave::{caption, flush_well, head, mono, panes, stacked, stage_height};
 use super::widgets::{
     WorkbenchUiState, emit_edit, kit_btn_danger, kit_btn_ghost, kit_btn_primary, kit_btn_soft,
-    kit_toggle,
+    kit_toggle, plane,
 };
 
 const SLOT_LABELS: [&str; 5] = ["1", "2", "3", "4", "5"];
@@ -378,14 +378,18 @@ pub(super) fn view(
         api_buttons.push(row_el);
     }
 
-    let left_pane = stacked(
+    let left_pane = plane(
         t,
-        [
-            head(t, [caption(t, "Callbacks", Tone::Dim)], []),
-            col(cb_buttons).align(Align::Stretch),
-            head(t, [caption(t, "API", Tone::Dim)], []),
-            col(api_buttons).align(Align::Stretch),
-        ],
+        Role::Group,
+        stacked(
+            t,
+            [
+                head(t, [caption(t, "Callbacks", Tone::Dim)], []),
+                col(cb_buttons).align(Align::Stretch),
+                head(t, [caption(t, "API", Tone::Dim)], []),
+                col(api_buttons).align(Align::Stretch),
+            ],
+        ),
     )
     .w(t.size.control * 6.0)
     .shrink(0);
@@ -555,6 +559,7 @@ pub(super) fn view(
         right.push(flush_well(t, watch_rows));
     }
     let right_pane = stacked(t, right).w(t.size.control * 9.0).shrink(0);
+    let right_pane = plane(t, Role::Group, right_pane);
 
     stacked(
         t,

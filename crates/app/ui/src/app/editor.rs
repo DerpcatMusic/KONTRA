@@ -33,7 +33,8 @@ use morf_kit_data::splitter;
 use super::{Action, Part, View};
 use widgets::{WorkbenchTab, WorkbenchUiState, kit_btn_ghost, kit_toggle};
 pub(super) use widgets::{
-    cell_grid, columns, hero_knob, kit_bar, kit_bar_tapered, knob_row, line, plane, stacked, title,
+    band, beside_rail, cell_grid, columns, hero_knob, kit_bar, knob_row, line, param_rail, plane,
+    scalar_box, scalar_box_tapered, stacked, title,
 };
 
 fn project_snapshot(p: &Part, part_idx: usize) -> Cow<'_, EditorSnapshot> {
@@ -238,7 +239,7 @@ pub(super) fn view(
             v.editor_selection.edit_all_groups = false;
         }
         shell_items.push(
-            line(
+            band(
                 &t,
                 [strip_nowrap(
                     &t,
@@ -292,6 +293,7 @@ pub(super) fn view(
     .w(Len::Pct(state.tree_split * 100.0))
     .h(pane_h)
     .shrink(0);
+    let tree_pane = plane(&t, Role::Group, tree_pane);
 
     let main_view = match state.sub_tab {
         WorkbenchTab::SignalFlow => {
@@ -331,5 +333,5 @@ pub(super) fn view(
     // Put state back into `ui.local`
     *ui.local::<WorkbenchUiState>(state_id(n)) = state;
 
-    plane(&t, Role::Group, stacked(shell_items))
+    plane(&t, Role::Canvas, stacked(shell_items))
 }

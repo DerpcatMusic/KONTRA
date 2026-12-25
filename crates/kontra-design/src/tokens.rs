@@ -126,8 +126,9 @@ pub const TOKENS: [(&str, &str); 4] = [
 
 /// Maximum chroma when leaning greys toward the accent hue.
 const TINT: f32 = 0.04;
-/// Scales the lightness step between planes: under 1 keeps neighbouring panels calm.
-const PLANE_CONTRAST: f32 = 0.9;
+/// Scales the lightness step between planes. Regions are told apart by their plane, so a step has to
+/// be seen without a line; past this, secondary text would fall under 4.5:1 on a menu.
+const PLANE_CONTRAST: f32 = 1.05;
 /// How far the primary ink sits back from its derived maximum toward the page.
 const INK_SOFTEN: f32 = 0.03;
 
@@ -136,7 +137,7 @@ impl Look {
     /// secondary text. Its chroma stays under 0.02, where the kit draws value bars as quiet neutral
     /// steps; its hue anchors the categorical series on sage, teal and slate, which sRGB keeps muted.
     pub const GRAPHITE: Self = Self {
-        ground: Color::oklch(0.175, 0.0, 0.0),
+        ground: Color::oklch(0.16, 0.0, 0.0),
         accent: Color::oklch(0.68, 0.014, 150.0),
         secondary: Color::oklch(0.66, 0.0, 0.0),
         warning: Color::oklch(0.76, 0.11, 85.0),
@@ -363,8 +364,9 @@ thread_local! {
 fn calm(look: Look, mut d: ColorTokens) -> ColorTokens {
     d.ink = d.ink.mix(d.plane(Plane::Page), INK_SOFTEN);
     d.dim = look.secondary;
-    d.hairline = d.plane(Plane::Page).mix(d.ink, 0.08);
-    d.edge = d.plane(Plane::Panel).mix(d.ink, 0.09);
+    // Off the raised plane, so a seam shows on every plane a region can have.
+    d.hairline = d.plane(Plane::Raised).mix(d.ink, 0.04);
+    d.edge = d.plane(Plane::Raised).mix(d.ink, 0.08);
     d
 }
 

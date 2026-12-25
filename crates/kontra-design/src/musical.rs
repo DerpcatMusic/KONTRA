@@ -484,7 +484,7 @@ pub fn mapping_grid_ranged(
     let t = kit();
     let mut layers = Vec::with_capacity(zones.len() + 2);
     layers.push(
-        plate(t.tone(Tone::Surface), [])
+        plate(t.tone(Tone::Well), [])
             .w(Len::Fill)
             .h(Len::Fill)
             .pass_through(),

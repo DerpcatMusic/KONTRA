@@ -945,3 +945,73 @@ fn map_grid_zone_drag_and_waveform_loop_sample_handle_drag_emit_edits() {
         "dragging waveform Sample Start rail must emit SetZoneSampleStart: {sample_acts:?}"
     );
 }
+
+/// The waves `actions` give to group LFO shapes.
+fn waves(actions: &[Action]) -> Vec<u8> {
+    actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Edit {
+                op: EditOp::SetGroupLfo { wave, .. },
+                ..
+            } => Some(*wave),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_rate_edit_in_setup_leaves_the_lfos_wave_alone() {
+    // 8 is a drawn curve and 9 the smooth random walk: neither is one of the plain shapes.
+    for wave in [0, 5, 6, 8, 9] {
+        let mut bench = Bench::new((1280.0, 1400.0));
+        let mut app = editor_app();
+        let group = &mut app.parts[0].editor.as_mut().expect("a snapshot").groups[0];
+        group.lfos[0].wave = wave;
+        let id = format!("ed-0-sf-lfo-{}-{}-rate", group.index, group.lfos[0].index);
+        settle(&mut bench, &mut app);
+
+        let from = centre(bench.rect(&id));
+        let up = Vec2::new(from.x, from.y - 20.0);
+        let mut acts = Vec::new();
+        let mut view = |ui: &mut Ui| {
+            let resp = app::view(ui, &mut app);
+            acts.extend(resp.changed);
+            resp.el
+        };
+        bench.hover(from, &mut view);
+        bench.press(from, &mut view);
+        bench.move_held(up, false, &mut view);
+        bench.release(up, &mut view);
+
+        let sent = waves(&acts);
+        assert!(!sent.is_empty(), "wave {wave}: the drag must edit the rate");
+        assert!(
+            sent.iter().all(|&w| w == wave),
+            "wave {wave} became {sent:?}"
+        );
+    }
+}
+
+#[test]
+fn smooth_random_is_picked_by_name_and_offers_no_curve() {
+    let mut bench = Bench::new((1280.0, 1400.0));
+    let mut app = editor_app();
+    app.view.editor_selection.pillar = EditorPillar::Modulation;
+    settle(&mut bench, &mut app);
+
+    let _ = click_id(&mut bench, &mut app, "ed-0-mod-lfo-0-wave");
+    settle(&mut bench, &mut app);
+    // The two random walks close the menu, Smooth Rnd last.
+    let last = (0..40)
+        .map(|i| format!("ed-0-mod-lfo-0-wave:{i}"))
+        .filter(|id| bench.ui.rect(id.as_str()).is_some())
+        .last()
+        .expect("the menu is open");
+    assert_eq!(waves(&click_id(&mut bench, &mut app, &last)), [9]);
+
+    let group = &mut app.parts[0].editor.as_mut().expect("a snapshot").groups[0];
+    group.lfos[0].wave = 9;
+    settle(&mut bench, &mut app);
+    assert!(bench.ui.rect("ed-0-mod-lfo-0-curve").is_none());
+}

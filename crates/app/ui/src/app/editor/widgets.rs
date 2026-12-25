@@ -8,7 +8,8 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
 use kontra_design::{
-    BoolVal, KNOB_STYLE, KnobSize, ScalarVal as EditorVal, note_name, part_color, seam,
+    BoolVal, KNOB_STYLE, KnobSize, ScalarVal as EditorVal, framed, note_name, on_raised,
+    part_color, seam,
 };
 use kontra_protocol::edit::{
     EditOp, EditScope, EditorEffectSlot, EditorModRoute, EditorPillar, EditorRack, EditorSelection,
@@ -306,6 +307,20 @@ pub(in crate::app) fn line(
         .shrink(0)
 }
 
+/// The title strip of a region: a [`line`] one plane above the stage it heads.
+pub(in crate::app) fn band(
+    t: &Tokens,
+    start: impl IntoIterator<Item = El>,
+    end: impl IntoIterator<Item = El>,
+) -> El {
+    plane(t, Role::Group, line(t, start, end))
+}
+
+/// The one picked slot or strip among its neighbours: raised, with a quiet frame.
+pub(in crate::app) fn picked(el: El) -> El {
+    framed(on_raised(el).radius(0))
+}
+
 /// The name of a region, for the `start` of its [`line`].
 pub(in crate::app) fn title(t: &Tokens, text: &str) -> El {
     label(t, text)
@@ -328,6 +343,31 @@ pub(in crate::app) fn columns(children: impl IntoIterator<Item = El>) -> El {
         out.push(child.flex(share).min_w(0));
     }
     row(out).align(Align::Stretch).shrink(0)
+}
+
+/// Param boxes in a tight column, left of the canvas whose numbers they hold; see [`beside_rail`].
+/// `named` rails spell their names out and take the room for it; the others go by a letter. The width
+/// is fixed, so a reading that grows moves nothing.
+pub(in crate::app) fn param_rail(
+    t: &Tokens,
+    named: bool,
+    boxes: impl IntoIterator<Item = El>,
+) -> El {
+    let mut rows = Vec::new();
+    for el in boxes {
+        rows.extend([el, rule(t)]);
+    }
+    let across = if named { 6.0 } else { 4.0 };
+    plane(t, Role::Group, col(rows).align(Align::Stretch))
+        .w(t.size.control * across)
+        .shrink(0)
+}
+
+/// `canvas` with its [`param_rail`] at the left, one hairline between them.
+pub(in crate::app) fn beside_rail(rail: El, canvas: El) -> El {
+    row![rail, seam(), canvas.flex(1.0).min_w(0)]
+        .align(Align::Stretch)
+        .shrink(0)
 }
 
 /// Equal cells, `across` to a row, with hairlines between them.
@@ -362,46 +402,6 @@ fn leading_number(text: &str) -> Option<f64> {
     number.parse::<f64>().ok().map(|n| n * scale)
 }
 
-/// Widest readout sample for `ValueControl::reserve()` so numeric drags never trigger Taffy
-/// relayout jitter across any editor bar slider.
-#[must_use]
-pub(super) fn readout_reserve(readout: &str, lo: f64, hi: f64) -> &'static str {
-    if readout.ends_with(" dB") {
-        "-60.0 dB"
-    } else if readout.ends_with(" st") {
-        "-24.0 st"
-    } else if readout.ends_with(" kHz") {
-        "20.0 kHz"
-    } else if readout.ends_with(" Hz") {
-        "20.00 Hz"
-    } else if readout.ends_with(" ms") {
-        "8000 ms"
-    } else if readout.ends_with(" s") {
-        "10.00 s"
-    } else if readout.ends_with('%') {
-        if lo < 0.0 {
-            "-100%"
-        } else if hi > 1.0 {
-            "200%"
-        } else {
-            "100%"
-        }
-    } else if readout.ends_with('\u{b0}') {
-        "360\u{b0}"
-    } else if readout.ends_with('x') {
-        "4.00x"
-    } else if readout == "C"
-        || readout.starts_with('L') && readout[1..].bytes().all(|b| b.is_ascii_digit())
-        || readout.starts_with('R') && readout[1..].bytes().all(|b| b.is_ascii_digit())
-    {
-        "L100"
-    } else if lo < 0.0 {
-        "-60.0"
-    } else {
-        "100.0"
-    }
-}
-
 /// The reach of a modulation `depth` from `at`, in its source's colour; `None` when it is nil.
 fn reach(at: f64, modulation: Option<(f32, Color)>) -> Option<ModReach> {
     let (depth, color) = modulation.filter(|(depth, _)| depth.abs() > 1e-4)?;
@@ -414,12 +414,11 @@ fn bar_el(
     ui: &mut Ui,
     t: &Tokens,
     v: &mut EditorVal,
-    reserve: &str,
     parse: impl Fn(&str) -> Option<f64>,
     modulation: Option<(f32, Color)>,
 ) -> El {
     let reach = reach(v.norm(), modulation);
-    let mut bar = bar_slider(v).spread().reserve(reserve).parse_with(parse);
+    let mut bar = bar_slider(v).spread().parse_with(parse);
     if let Some(reach) = reach {
         bar = bar.modulated(reach);
     }
@@ -475,7 +474,8 @@ fn is_hero(name: &str) -> bool {
 /// The most dials one effect shows.
 const MAX_HEROES: usize = 4;
 
-/// An effect's parameters: a row of dials for the ones it is played by, and a bar for each other.
+/// An effect's parameters: a row of dials for the ones it is played by, then a box for each time,
+/// frequency or ratio and a bar for each level or amount.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn effect_controls(
     ui: &mut Ui,
@@ -500,17 +500,17 @@ pub(super) fn effect_controls(
             pm.display.clone()
         };
         let hero = knobs.len() < MAX_HEROES && is_hero(&pm.name);
-        let control = if hero { hero_knob } else { kit_bar };
-        let (mut el, value, changed) = control(
-            ui,
-            t,
-            Id::from(format!("{id_prefix}-s-{}-p-{}", fx.slot, pm.id)),
-            &pm.name,
-            f64::from(pm.norm),
-            (0.0, 1.0, f64::from(pm.default_norm)),
-            &readout,
-            group.and_then(|g| mod_ring_for_target(t, snap, g, &pm.name)),
-        );
+        let id = Id::from(format!("{id_prefix}-s-{}-p-{}", fx.slot, pm.id));
+        let at = f64::from(pm.norm);
+        let range = (0.0, 1.0, f64::from(pm.default_norm));
+        let ring = group.and_then(|g| mod_ring_for_target(t, snap, g, &pm.name));
+        let (mut el, value, changed) = if hero {
+            hero_knob(ui, t, id, &pm.name, at, range, &readout, ring)
+        } else if is_spoken(&pm.name, &readout) {
+            scalar_box(ui, t, id, (&pm.name, &pm.name), at, range, &readout, ring)
+        } else {
+            kit_bar(ui, t, id, &pm.name, at, range, &readout, ring)
+        };
         if changed {
             emit_edit(
                 out,
@@ -583,8 +583,97 @@ fn typed_note(text: &str) -> Option<f64> {
         .or_else(|| text.parse().ok())
 }
 
-/// The no-fill box for a value one would speak: a key, a velocity, a sample position. Name at the
-/// left, value at the right, no level behind them. It drags up and down, and a double click types.
+/// What one plain unit of `val` is in its `readout`: 100 for a percentage, 360 for a phase, 1 where
+/// the readout shows the value itself. `None` where the text does not say the value.
+fn shown_scale(readout: &str, val: f64) -> Option<f64> {
+    let scale = if readout.ends_with('%') {
+        100.0
+    } else if readout.ends_with('\u{b0}') {
+        360.0
+    } else {
+        1.0
+    };
+    leading_number(readout)
+        .is_some_and(|n| (n - val * scale).abs() < 0.6_f64.min(0.06 * scale))
+        .then_some(scale)
+}
+
+/// Whether `name` is an equaliser band's or a filter's Q: a plain ratio, without a unit.
+pub(super) fn is_q(name: &str) -> bool {
+    name.rsplit(' ').next() == Some("Q")
+}
+
+/// Whether a reading is a number one would say, a time, a frequency, a pitch or a ratio, and so
+/// stands in a box. A level or an amount is a share of its range, and keeps its bar.
+fn is_spoken(name: &str, readout: &str) -> bool {
+    if is_q(name) {
+        return true;
+    }
+    let unit = readout.trim_start_matches(|c: char| !c.is_alphabetic() && c != '\u{b0}');
+    matches!(
+        unit,
+        "ms" | "s" | "Hz" | "kHz" | "st" | "ct" | "x" | "\u{b0}"
+    )
+}
+
+/// The no-fill face: `shown` at the left, the reading at the right, nothing behind them. The pointer
+/// frames it; modulation runs along its foot in the source's colour.
+fn box_el(
+    ui: &mut Ui,
+    t: &Tokens,
+    v: &mut EditorVal,
+    shown: &str,
+    parse: impl Fn(&str) -> Option<f64>,
+    modulation: Option<(f32, Color)>,
+) -> El {
+    let id = v.hit_id();
+    let (name, readout) = (v.name(), v.text());
+    let mut t = t.clone();
+    // A field is a well; without a level to show it lies flush on the panel plane instead.
+    t.color.well = t.color.surface;
+    // The face marks its level with a line of this width, and its caret too: it has only the caret.
+    if !ui.focused(id.join("value")) {
+        t.stroke.regular = 0.0;
+    }
+    let reach = reach(v.norm(), modulation);
+    let el = value(v)
+        .face(ControlFace::Pill)
+        .accent(Tone::Surface)
+        .label(shown)
+        .parse_with(parse)
+        .el(ui, &t)
+        .radius(0)
+        .control(A11y::new(name.as_str(), "slider").value(readout.as_str()));
+    let el = if shown == name { el } else { el.tip(name) };
+    let el = if ui.hovered(id) || ui.active(id) {
+        framed(el)
+    } else {
+        el
+    };
+    let Some(reach) = reach else {
+        return el.min_w(0);
+    };
+    let (lo, hi) = (reach.lo.clamp(0.0, 1.0), reach.hi.clamp(0.0, 1.0));
+    let foot = row![
+        row![].flex(lo),
+        plate(reach.color.unwrap_or_else(|| t.tone(Tone::Dim)), []).flex(hi - lo),
+        row![].flex(1.0 - hi)
+    ]
+    .align(Align::Stretch)
+    .h(t.space.xxs);
+    stack![
+        el.w(Len::Pct(100.0)),
+        col![spacer(), foot]
+            .align(Align::Stretch)
+            .w(Len::Pct(100.0))
+            .h(Len::Pct(100.0))
+            .pass_through()
+    ]
+    .min_w(0)
+}
+
+/// The no-fill box for a whole number one would speak: a key, a velocity, a sample position. It drags
+/// up and down, and a double click types.
 pub(in crate::app) fn param_box(
     ui: &mut Ui,
     t: &Tokens,
@@ -596,27 +685,60 @@ pub(in crate::app) fn param_box(
 ) -> (El, f64, bool) {
     let steps = (hi - lo).round().max(1.0) as usize;
     let mut v = EditorVal::new(id, name, val, lo, hi, default, readout).steps(steps);
-    // The face marks its level with a line of this width; a place on a scale has none.
-    let mut t = t.clone();
-    t.stroke.regular = 0.0;
     let parse = |text: &str| {
         typed_note(text)
             .or_else(|| leading_number(text))
             .map(|n| (n.clamp(lo, hi) - lo) / (hi - lo))
     };
-    let el = value(&mut v)
-        .face(ControlFace::Pill)
-        .parse_with(parse)
-        .el(ui, &t)
-        .radius(0)
-        .flex(1.0)
-        .min_w(0);
+    let el = box_el(ui, t, &mut v, name, parse, None).flex(1.0);
     (el, v.value, v.changed)
 }
 
+/// A [`param_box`] for a continuous value. `shown` is the name as drawn, `name` in full: a rail beside
+/// an envelope says `A` and answers to `Attack`.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::app) fn scalar_box(
+    ui: &mut Ui,
+    t: &Tokens,
+    id: impl Into<Id>,
+    (shown, name): (&str, &str),
+    val: f64,
+    (lo, hi, default): (f64, f64, f64),
+    readout: &str,
+    modulation: Option<(f32, Color)>,
+) -> (El, f64, bool) {
+    let mut v = EditorVal::new(id, name, val, lo, hi, default, readout);
+    let scale = shown_scale(readout, val);
+    let parse =
+        |text: &str| Some(((leading_number(text)? / scale?).clamp(lo, hi) - lo) / (hi - lo));
+    let el = box_el(ui, t, &mut v, shown, parse, modulation);
+    (el, v.value, v.changed)
+}
+
+/// A [`scalar_box`] from zero to `hi` whose travel follows the cube root, so short times
+/// and low frequencies get most of it.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::app) fn scalar_box_tapered(
+    ui: &mut Ui,
+    t: &Tokens,
+    id: impl Into<Id>,
+    (shown, name): (&str, &str),
+    val: f64,
+    (hi, default): (f64, f64),
+    readout: &str,
+    modulation: Option<(f32, Color)>,
+) -> (El, f64, bool) {
+    let top = hi.cbrt();
+    let mut v = EditorVal::new(id, name, val.cbrt(), 0.0, top, default.cbrt(), readout);
+    let parse = |text: &str| leading_number(text).map(|n| n.clamp(0.0, hi).cbrt() / top);
+    let el = box_el(ui, t, &mut v, shown, parse, modulation);
+    let next = if v.changed { v.value.powi(3) } else { val };
+    (el, next, v.changed)
+}
+
 /// A flush parameter bar: name at the left, value at the right, modulation along the foot.
-/// Returns `(el, next_value, changed)`. A value can be typed only where the readout shows
-/// the value itself; a percentage or pan side resets on a double click instead.
+/// Returns `(el, next_value, changed)`. A value can be typed only where the readout says it
+/// ([`shown_scale`]); a pan side resets on a double click instead.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::app) fn kit_bar(
     ui: &mut Ui,
@@ -630,49 +752,11 @@ pub(in crate::app) fn kit_bar(
 ) -> (El, f64, bool) {
     let mut v =
         EditorVal::new(id, name, val, lo, hi, default, readout).bipolar(lo < 0.0 && hi > 0.0);
-    let typed = leading_number(readout).is_some_and(|n| (n - val).abs() < 0.06);
-    let parse = |text: &str| {
-        leading_number(text)
-            .filter(|_| typed)
-            .map(|n| (n.clamp(lo, hi) - lo) / (hi - lo))
-    };
-    let el = bar_el(
-        ui,
-        t,
-        &mut v,
-        readout_reserve(readout, lo, hi),
-        parse,
-        modulation,
-    );
+    let scale = shown_scale(readout, val);
+    let parse =
+        |text: &str| Some(((leading_number(text)? / scale?).clamp(lo, hi) - lo) / (hi - lo));
+    let el = bar_el(ui, t, &mut v, parse, modulation);
     (el, v.value, v.changed)
-}
-
-/// A [`kit_bar`] from zero to `hi` whose travel follows the cube root, so short times and low
-/// frequencies get most of the bar. `val` is in the readout's base unit (ms or Hz).
-#[allow(clippy::too_many_arguments)]
-pub(in crate::app) fn kit_bar_tapered(
-    ui: &mut Ui,
-    t: &Tokens,
-    id: impl Into<Id>,
-    name: &str,
-    val: f64,
-    (hi, default): (f64, f64),
-    readout: &str,
-    modulation: Option<(f32, Color)>,
-) -> (El, f64, bool) {
-    let top = hi.cbrt();
-    let mut v = EditorVal::new(id, name, val.cbrt(), 0.0, top, default.cbrt(), readout);
-    let parse = |text: &str| leading_number(text).map(|n| n.clamp(0.0, hi).cbrt() / top);
-    let el = bar_el(
-        ui,
-        t,
-        &mut v,
-        readout_reserve(readout, 0.0, hi),
-        parse,
-        modulation,
-    );
-    let next = if v.changed { v.value.powi(3) } else { val };
-    (el, next, v.changed)
 }
 
 /// Builds a compact neutral or toned toggle button.
@@ -959,7 +1043,7 @@ pub(super) fn format_bytes(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{leading_number, selected_group, typed_note};
+    use super::{is_spoken, leading_number, selected_group, shown_scale, typed_note};
     use kontra_protocol::edit::{EditScope, EditorRack, EditorSelection};
 
     #[test]
@@ -976,6 +1060,35 @@ mod tests {
             assert_eq!(leading_number(text), want, "{text}");
         }
     }
+
+    #[test]
+    fn a_reading_types_back_only_in_the_unit_it_shows() {
+        for (text, val, want) in [
+            ("78%", 0.78, Some(100.0)),
+            ("0%", 0.0, Some(100.0)),
+            ("90\u{b0}", 0.25, Some(360.0)),
+            ("4.80 Hz", 4.8, Some(1.0)),
+            ("L22", -0.22, None),
+            // An effect's own scale: the readout is not the normalized value.
+            ("250 ms", 0.4, None),
+        ] {
+            assert_eq!(shown_scale(text, val), want, "{text}");
+        }
+    }
+
+    #[test]
+    fn times_and_pitches_are_spoken_and_levels_are_not() {
+        assert!(is_spoken("LoMid Q", "1.41") && !is_spoken("Resonance", "0.50"));
+        for text in [
+            "42 ms", "1.20 s", "8.00 kHz", "+0.0 st", "1.00x", "90\u{b0}",
+        ] {
+            assert!(is_spoken("Any", text), "{text}");
+        }
+        for text in ["-1.2 dB", "78%", "L22", "C", "0.50", "On"] {
+            assert!(!is_spoken("Any", text), "{text}");
+        }
+    }
+
     #[test]
     fn a_note_reads_back_from_its_name_or_number() {
         for n in 0..=127u8 {

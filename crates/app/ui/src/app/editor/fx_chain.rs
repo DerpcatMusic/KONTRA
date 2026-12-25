@@ -16,7 +16,7 @@ use kontra_protocol::edit::{
 use morf::prelude::*;
 use morf_kit::behavior::{Cx, Edit, Reorder, ReorderState, Target};
 use morf_kit::container::{cells, strip_nowrap};
-use morf_kit::{Ink, Role, Skin, Tokens, Tone, activated, insertion_bar, plate};
+use morf_kit::{Ink, Role, Tokens, Tone, activated, insertion_bar, plate};
 use morf_kit_controls::{ToggleStyle, fader_meter, pan_wedges, power_toggle_btn, segmented};
 use morf_kit_data::{
     BipolarMeter, ResponsePlotCanvas, bars, curve_filled, response_plot_canvas, ruler,
@@ -30,7 +30,7 @@ use super::mapping_wave::{
 };
 use super::widgets::{
     WorkbenchUiState, bus_color, cell_grid, drag_tx_id, effect_controls, emit_edit, format_pan,
-    kit_btn_danger, kit_btn_ghost, kit_btn_soft, kit_toggle, selected_group,
+    is_q, kit_btn_danger, kit_btn_ghost, kit_btn_soft, kit_toggle, picked, plane, selected_group,
 };
 use crate::meter;
 
@@ -185,6 +185,7 @@ pub(super) fn view(
         bus_right_inspector(ui, t, snap, part, inspected_bus_idx, selection, state, out)
             .w(t.size.control * 11.0)
             .shrink(0);
+    let right_pane = plane(t, Role::Group, right_pane);
 
     panes([center_pane, right_pane])
 }
@@ -305,11 +306,7 @@ fn channel_body(t: &Tokens, fader: El, pan: El, level: String, solo: El, mute: E
 /// One channel column on the selection plane when it is the one the rack below shows.
 fn channel_column(t: &Tokens, rows: [El; 3], selected: bool) -> El {
     let el = stacked(t, rows);
-    if selected {
-        Skin::new(Role::Control).apply(t, el)
-    } else {
-        el
-    }
+    if selected { picked(el) } else { el }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -914,7 +911,7 @@ fn fx_chain_strip(
         ]
         .align(Align::Stretch);
         if is_sel {
-            slot_body = Skin::new(Role::Control).apply(t, slot_body);
+            slot_body = picked(slot_body);
         }
         slot_body = slot_body
             .id(&slot_id)
@@ -1075,7 +1072,10 @@ fn visual_effect_module_card(
     let mut rows = vec![header, visual_plot];
     rows.extend(knobs);
     if !bars.is_empty() {
-        rows.push(cell_grid(t, bars, per_row));
+        // An equaliser reads as a table: a band to a row, its frequency, gain and Q.
+        let bands = fx.params.iter().filter(|p| is_q(&p.name)).count() > 1;
+        let across = if bands { per_row.min(3) } else { per_row };
+        rows.push(cell_grid(t, bars, across));
     }
     let module = stacked(t, rows);
     if fx.bypassed {

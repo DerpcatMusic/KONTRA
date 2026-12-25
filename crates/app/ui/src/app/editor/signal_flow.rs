@@ -1,8 +1,8 @@
 //! The `Setup` tab: one flush panel split by hairlines.
 //!
 //! Path and master line, then `Amplifier | Insert FX` side by side, the selected effect's own
-//! band, the envelope with its curve full bleed over its bars, then `LFO | Modulation`.
-//! Every value shows once, inside the bar that sets it.
+//! band, the envelope with its stages in a rail left of its curve, then `LFO | Modulation`.
+//! Every value shows once, inside the control that sets it.
 
 use std::sync::Arc;
 
@@ -23,12 +23,12 @@ use morf_kit_overlay::{MenuItem, MenuPlace, action_menu_at, heading, item, separ
 use super::super::Action;
 use super::fx_chain;
 use super::mapping_wave::mono;
-use super::modulation::{LFO_SHAPES, lfo_curve_value, lfo_value};
+use super::modulation::{LFO_SHAPES, is_shapeless, lfo_curve_value, lfo_value, random_sample};
 use super::widgets::{
-    WorkbenchTab, WorkbenchUiState, cell_grid, columns, drag_tx_id, effect_controls, emit_edit,
-    format_pan, hash_val, kit_bar, kit_bar_tapered, kit_btn_add, kit_btn_danger, kit_btn_ghost,
-    kit_toggle, line, mod_ring_for_target, plane, selected_group, source_color, stacked,
-    target_groups, title,
+    WorkbenchTab, WorkbenchUiState, band, beside_rail, cell_grid, columns, drag_tx_id,
+    effect_controls, emit_edit, format_pan, hash_val, kit_bar, kit_btn_add, kit_btn_danger,
+    kit_btn_ghost, kit_toggle, line, mod_ring_for_target, param_rail, picked, plane, scalar_box,
+    scalar_box_tapered, selected_group, source_color, stacked, target_groups, title,
 };
 
 const QUICK_EFFECTS: [&str; 12] = [
@@ -187,7 +187,7 @@ fn path_line(
     if master_hit {
         state.setup_master_open = !state.setup_master_open;
     }
-    line(t, [hhair(crumbs)], [master_btn])
+    band(t, [hhair(crumbs)], [master_btn])
 }
 
 fn master_bars(
@@ -223,11 +223,11 @@ fn master_bars(
         &format_pan(pan),
         None,
     );
-    let (tune_el, tune, c2) = kit_bar(
+    let (tune_el, tune, c2) = scalar_box(
         ui,
         t,
         format!("{prefix}-tune"),
-        "Tune",
+        ("Tune", "Tune"),
         tune,
         (-24.0, 24.0, 0.0),
         &format!("{tune:+.1} st"),
@@ -343,11 +343,11 @@ fn amplifier(
         &format_pan(f64::from(g.pan)),
         ring("pan"),
     );
-    let (tune_el, tune, tune_chg) = kit_bar(
+    let (tune_el, tune, tune_chg) = scalar_box(
         ui,
         t,
         format!("{prefix}-tune"),
-        "Tune",
+        ("Tune", "Tune"),
         f64::from(g.tune_semitones),
         (-24.0, 24.0, 0.0),
         &format!("{:+.1} st", g.tune_semitones),
@@ -379,11 +379,11 @@ fn amplifier(
         &format!("{:.0}%", g.keytrack * 100.0),
         None,
     );
-    let (spd_el, speed, spd_chg) = kit_bar(
+    let (spd_el, speed, spd_chg) = scalar_box(
         ui,
         t,
         format!("{prefix}-spd"),
-        "Speed",
+        ("Speed", "Speed"),
         f64::from(g.speed),
         (0.25, 4.0, 1.0),
         &format!("{:.2}x", g.speed),
@@ -419,7 +419,7 @@ fn amplifier(
     }
 
     stacked([
-        line(
+        band(
             t,
             [title(t, "Amplifier")],
             [hhair([mute_el, solo_el, purge_el])],
@@ -504,11 +504,11 @@ fn envelope(
     let prefix = format!("ed-{part}-sf-env-{}", g.index);
     let ring = |key: &str| mod_ring_for_target(t, snap, g.index, key);
     let mut time = |slug: &str, name: &str, ms: f32, hi: f64, default: f64, key: &str| {
-        kit_bar_tapered(
+        scalar_box_tapered(
             ui,
             t,
             format!("{prefix}-{slug}"),
-            name,
+            (&name[..1], name),
             f64::from(ms),
             (hi, default),
             &format!("{ms:.0} ms"),
@@ -519,11 +519,11 @@ fn envelope(
     let (h_el, h, h_chg) = time("h", "Hold", env.hold_ms, 2000.0, 0.0, "hold");
     let (d_el, d, d_chg) = time("d", "Decay", env.decay_ms, 5000.0, 250.0, "decay");
     let (r_el, r, r_chg) = time("r", "Release", env.release_ms, 8000.0, 150.0, "release");
-    let (s_el, s, s_chg) = kit_bar(
+    let (s_el, s, s_chg) = scalar_box(
         ui,
         t,
         format!("{prefix}-s"),
-        "Sustain",
+        ("S", "Sustain"),
         f64::from(env.sustain),
         (0.0, 1.0, 1.0),
         &format!("{:.0}%", env.sustain * 100.0),
@@ -566,14 +566,13 @@ fn envelope(
         t,
         Role::Inset,
         stack![env_curve, note_off]
-            .h(t.size.control * 5.0)
+            .h((t.size.control + t.stroke.hairline) * 5.0)
             .w(Len::Pct(100.0)),
     );
     stacked([
-        line(t, [title(t, "Envelope")], []),
-        plot,
+        band(t, [title(t, "Envelope")], []),
         rule(t),
-        columns([a_el, h_el, d_el, s_el, r_el]),
+        beside_rail(param_rail(t, false, [a_el, h_el, d_el, s_el, r_el]), plot),
     ])
 }
 
@@ -726,7 +725,7 @@ fn insert_fx(
         state.sub_tab = WorkbenchTab::FxBuses;
         state.last_pillar = EditorPillar::Processing;
     }
-    let head = line(t, [title(t, "Insert FX")], [hhair([reorder_btn, rack_btn])]);
+    let head = band(t, [title(t, "Insert FX")], [hhair([reorder_btn, rack_btn])]);
 
     // Dragging slots about is the FX tab's own strip, shown in place of the bay.
     if state.setup_fx_reorder_mode {
@@ -816,11 +815,7 @@ fn insert_fx(
             .control(A11y::new(name, "button"))
             .id(&slot_id);
         let selected = entry.is_some() && selection.group_fx_slot == slot;
-        cells.push(if selected {
-            plane(t, Role::Control, body)
-        } else {
-            body
-        });
+        cells.push(if selected { picked(body) } else { body });
     }
     let bay = stacked([head, rule(t), cell_grid(t, cells, 4)]);
 
@@ -903,7 +898,7 @@ fn effect_band(
     };
 
     let mut parts = vec![
-        line(t, [title(t, &fx.kind)], [hhair([swap_btn, remove_btn])]),
+        band(t, [title(t, &fx.kind)], [hhair([swap_btn, remove_btn])]),
         rule(t),
     ];
     if is_filter_or_eq(&fx.kind) {
@@ -1013,38 +1008,49 @@ fn lfos(
             );
         }
     }
-    let mut rows = vec![line(t, [title(t, "LFO")], [add_el])];
+    let mut rows = vec![band(t, [title(t, "LFO")], [add_el])];
     for lfo in &g.lfos {
         let prefix = format!("ed-{part}-sf-lfo-{}-{}", g.index, lfo.index);
-        let mut wave = usize::from(lfo.wave).min(LFO_SHAPES.len() - 1);
-        let pick =
-            morf_kit_overlay::select(ui, t, &format!("{prefix}-wave"), &mut wave, &LFO_SHAPES);
+        // A drawn curve or an imported shape stands last, under its own name, and stays what it is
+        // until another shape is picked.
+        let mut names: Vec<&str> = LFO_SHAPES.iter().map(|&(name, _)| name).collect();
+        let known = LFO_SHAPES.iter().position(|&(_, code)| code == lfo.wave);
+        let mut at = known.unwrap_or(names.len());
+        if known.is_none() {
+            names.push(if lfo.wave_name.is_empty() {
+                "Curve"
+            } else {
+                &lfo.wave_name
+            });
+        }
+        let pick = morf_kit_overlay::select(ui, t, &format!("{prefix}-wave"), &mut at, &names);
         let wave_changed = pick.changed;
-        let (rate_el, rate, rate_chg) = kit_bar(
+        let wave = LFO_SHAPES.get(at).map_or(lfo.wave, |&(_, code)| code);
+        let (rate_el, rate, rate_chg) = scalar_box(
             ui,
             t,
             format!("{prefix}-rate"),
-            "Rate",
+            ("Rate", "Rate"),
             f64::from(lfo.rate_hz),
             (0.05, 20.0, 2.0),
             &format!("{:.2} Hz", lfo.rate_hz),
             None,
         );
-        let (fade_el, fade, fade_chg) = kit_bar_tapered(
+        let (fade_el, fade, fade_chg) = scalar_box_tapered(
             ui,
             t,
             format!("{prefix}-fade"),
-            "Fade",
+            ("Fade", "Fade"),
             f64::from(lfo.fade_ms),
             (3000.0, 0.0),
             &format!("{:.0} ms", lfo.fade_ms),
             None,
         );
-        let (phase_el, phase, phase_chg) = kit_bar(
+        let (phase_el, phase, phase_chg) = scalar_box(
             ui,
             t,
             format!("{prefix}-phase"),
-            "Phase",
+            ("Phase", "Phase"),
             f64::from(lfo.phase),
             (0.0, 1.0, 0.0),
             &format!("{:.0}°", lfo.phase * 360.0),
@@ -1079,7 +1085,7 @@ fn lfos(
                     EditOp::SetGroupLfo {
                         group: gid,
                         lfo: lfo.index,
-                        wave: u8::try_from(wave).unwrap_or(0),
+                        wave,
                         rate_hz: rate as f32,
                         fade_ms: fade as f32,
                         phase: phase as f32,
@@ -1097,7 +1103,7 @@ fn lfos(
                 t.stroke.regular,
                 false,
             )
-            .h(t.size.control * 3.0)
+            .h((t.size.control + t.stroke.hairline) * 3.0)
             .grow(1.0)]),
         );
         rows.extend([
@@ -1108,16 +1114,17 @@ fn lfos(
                 [hhair([free_el, del_el])],
             ),
             rule(t),
-            columns([shape, cell_grid(t, vec![rate_el, fade_el, phase_el], 1)]),
+            beside_rail(param_rail(t, true, [rate_el, fade_el, phase_el]), shape),
         ]);
     }
     stacked(rows)
 }
 
-/// One cycle as the engine plays it. Uses live MSEG knots when present; Random draws held steps.
+/// One cycle as the engine plays it. Uses live MSEG knots when present; a random wave has no cycle,
+/// so it draws a sample of its kind.
 fn lfo_preview_points(lfo: &kontra_protocol::edit::EditorLfo) -> Arc<[(f32, f32)]> {
     const STEPS: u32 = 96;
-    let use_curve = !matches!(lfo.wave, 5..=7) && lfo.curve.len() >= 2;
+    let use_curve = !is_shapeless(lfo.wave) && lfo.curve.len() >= 2;
     (0..=STEPS)
         .map(|i| {
             let x = i as f32 / STEPS as f32;
@@ -1127,10 +1134,7 @@ fn lfo_preview_points(lfo: &kontra_protocol::edit::EditorLfo) -> Arc<[(f32, f32)
             } else {
                 lfo_value(lfo.wave, lfo.phase, at)
             }
-            .unwrap_or_else(|| {
-                let held = i / 12;
-                (held.wrapping_mul(2_654_435_761) >> 24) as f32 / 127.5 - 1.0
-            });
+            .unwrap_or_else(|| random_sample(lfo.wave, x));
             (x, 0.5 - value * 0.44)
         })
         .collect()
@@ -1172,7 +1176,7 @@ fn mod_routes(
     }
     let count = tally(format!("{}", bars.len()), "00", Tone::Dim);
     stacked([
-        line(t, [title(t, "Modulation")], [count]),
+        band(t, [title(t, "Modulation")], [count]),
         rule(t),
         cell_grid(t, bars, 1),
     ])

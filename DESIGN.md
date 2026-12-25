@@ -2,7 +2,7 @@
 name: KONTRA
 description: A native multisampler editor with a compact graphite rack and local library artwork.
 colors:
-  ground: "oklch(0.175 0 0)"
+  ground: "oklch(0.16 0 0)"
   accent: "oklch(0.68 0.014 150)"
   secondary: "oklch(0.66 0 0)"
   warning: "oklch(0.76 0.11 85)"
@@ -54,7 +54,15 @@ Set `→` in Geist Mono, the only bundled face that has it; inside a label, writ
 ## 2. Colour
 
 Deep, calm graphite. The four seeds above make every other colour; the planes are neutral, and
-each is one small step lighter than the one below: `Well < Page < Panel < Raised`.
+each is one small step lighter than the one below. The plane says what a region is for:
+
+| Plane | Holds |
+|---|---|
+| `Well` | what you draw or edit in: curves, waveforms, maps, tables, code |
+| `Page` (ground) | the stage behind them |
+| `Panel` (surface) | what stands beside the stage: tree, inspector, parameter rail, title strip |
+| `Raised` | the top bar, and the one thing that is selected |
+
 
 - **Neutral selection.** Selected and active are a lighter graphite and full ink, never a hue.
 - **No slabs.** No button is a white or bright block. A region has one primary action at most,
@@ -100,27 +108,40 @@ The list is closed. If a value fits none of these, the value is wrong, not the l
    the macros in `Play` and `Macros`, an effect's cutoff, resonance, drive and mix, and the mixer's
    effect popup. At most 8 in a view and 4 in an effect. None in a tree, table or zone inspector.
    Never under 28 px (`KnobSize`), with one exception: the volume dial in a part's header row.
-2. **No-fill box** (`param_box`). For a value you would *say*: a key, a velocity, a sample
-   position, a fade length. Name left, value right, nothing behind them. It drags up and down; a
-   double click types.
-3. **Bar** (`kit_bar`, the kit's `bar_slider().spread()`). For dense, continuous values. Name left,
+2. **No-fill box** (`param_box`, `scalar_box`). For a value you would *say*: a key, a velocity, a
+   sample position, and every time, rate, frequency, pitch and phase. Muted name left, value right
+   in Geist Mono, nothing behind them. It drags up and down; a double click types. Modulation is a
+   line at the foot, in the source's colour. A fill would claim that 200 ms is a share of
+   something.
+3. **Bar** (`kit_bar`, the kit's `bar_slider().spread()`). Only where the filled share means
+   something: level, pan, mix, depth, key tracking. Name left,
    value right, fill behind; a centre line when it goes both ways; modulation as a 2 px line at
    the foot, in the source's colour.
 4. **Fader with meter, and pan bar.** Console strips only.
 5. **Canvas** (`CurveSurface`, `SignalPlot`, `mapping_grid_ranged`, `ResponsePlotCanvas`). For two
-   linked values. Edit the shape itself; its numbers stand once, beside or under it.
+   linked values. Edit the shape itself; its numbers stand once, in a rail at its left.
 6. **Square toggles, buttons, segments and dropdowns.** Segments for up to about five short
    choices that matter side by side; a dropdown for a list.
 7. **Hairline.** 1 px between neighbours. It is the only divider.
+
+**The rail** (`param_rail`, `beside_rail`). The numbers of a curve are a stack of no-fill boxes
+directly left of it, one row each, a hairline between: `A H D S R` for an envelope, frequency, Q
+and gain for a filter, rate, fade and phase for an LFO. A stage goes by its letter; its full name is
+in the tip and for screen readers. The curve is as tall as its rail. Where a card is too narrow for
+a rail and a curve to edit (the LFO cards in `Mod`), the same boxes stand two by two under the
+curve.
 
 Gestures are the same on all of them: Shift is fine, Alt-click resets, Escape goes back.
 
 ## 5. Surfaces
 
-- **Flush.** Neighbours share one hairline and no gap. No box in a box, no outline around a panel,
-  no shadow, no rounded card.
-- **A new plane means a new job.** Editable graphs and values sit in a `Well`. A well never holds
-  a well.
+- **Planes first.** A change of plane separates two regions. See the table in section 2. A well
+  never holds a well.
+- **Then a hairline.** One 1 px line (`rule`, `vrule`) where two regions or rows of the *same*
+  plane meet, and under a title strip (`band`). Neighbours share it; there is no gap.
+- **A frame is rare.** Only one thing gets a 1 px frame (`framed`): the selected slot or channel
+  (`picked`), or a box under the pointer. Never a panel, a graph or a group of controls. No box in a
+  box, no shadow, no rounded card, no bright line.
 - Corners are square. Spacing comes from the tokens; a knob gets 8 to 12 px of room.
 - Traces are about 1.5 px.
 
