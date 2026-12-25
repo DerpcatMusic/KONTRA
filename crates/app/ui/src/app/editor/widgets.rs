@@ -12,9 +12,9 @@ use kontra_protocol::edit::{EditOp, EditScope, EditorPillar, EditorSelection, Ed
 use morf::geometry::Point;
 use morf::prelude::*;
 use morf_kit::behavior::View as PanView;
-use morf_kit::container::{self, block_of, field_row, strip_nowrap};
-use morf_kit::{Face, ModSpan, Tokens, Tone, Type, dot, label};
-use morf_kit_controls::{ToggleStyle, Variant, button, knob, slider, toggle};
+use morf_kit::container::{self, field_row, strip_nowrap};
+use morf_kit::{Face, ModSpan, Tokens, Tone, Type, dot, label, plate};
+use morf_kit_controls::{KnobStyle, ToggleStyle, Variant, button, knob, slider, toggle};
 use morf_kit_curve::{CurveConstraints, CurveModel, CurveState, CurveSurface, Knot, SegmentMode};
 use morf_kit_data::s2_icon_font;
 use morf_kit_data::signal_plot::SignalPlotStyle;
@@ -111,12 +111,24 @@ pub(super) struct WorkbenchUiState {
     pub(super) last_pillar: EditorPillar,
     pub(super) tree_split: f32,
 
-    // Tree inline rename & context menu
+    // Tree inline rename, filter, articulation filter & context menu
     pub(super) renaming_group: Option<usize>,
     pub(super) rename_buf: String,
+    pub(super) tree_filter: String,
+    pub(super) tree_art_filter: Option<usize>,
+    pub(super) tree_collapsed_groups: std::collections::HashSet<usize>,
     pub(super) tree_menu_target: Option<TreeContextTarget>,
     pub(super) tree_menu_open: bool,
     pub(super) tree_menu_pos: Point,
+
+    // Setup view collapsible cards
+    pub(super) setup_master_open: bool,
+    pub(super) setup_amp_open: bool,
+    pub(super) setup_env_open: bool,
+    pub(super) setup_fx_open: bool,
+    pub(super) setup_fx_reorder_mode: bool,
+    pub(super) setup_lfo_open: bool,
+    pub(super) setup_mod_open: bool,
 
     // Mapping & Wave workbench
     pub(super) automap_open: bool,
@@ -184,9 +196,19 @@ impl Default for WorkbenchUiState {
             tree_split: 0.24,
             renaming_group: None,
             rename_buf: String::new(),
+            tree_filter: String::new(),
+            tree_art_filter: None,
+            tree_collapsed_groups: std::collections::HashSet::new(),
             tree_menu_target: None,
             tree_menu_open: false,
             tree_menu_pos: Point::new(0.0, 0.0),
+            setup_master_open: false,
+            setup_amp_open: true,
+            setup_env_open: true,
+            setup_fx_open: true,
+            setup_fx_reorder_mode: false,
+            setup_lfo_open: false,
+            setup_mod_open: true,
             automap_open: false,
             automap_paths: Vec::new(),
             automap_draft: String::new(),
@@ -257,37 +279,35 @@ pub(super) fn default_shaper_curve() -> CurveModel {
     )
 }
 
-/// Builds a tokenized MORF 2 rotary knob cell with label, optional modulation ring span,
-/// and mono numeric readout.
+/// Builds a sleek single-label MORF 2 rotary knob with optional KODA-style outer
+/// modulation ring (`ModSpan` + `KnobStyle::mod_lane`).
+///
+/// `morf_kit_controls::knob` already renders its own single label (`val.label()`) and
+/// formatted value readout (`val.text()`) directly beneath the dial — never wrap it in
+/// duplicate label or readout text rows.
 #[must_use]
 fn kit_knob(
     ui: &mut Ui,
     t: &Tokens,
     val: &mut EditorVal,
-    title: &str,
-    readout: &str,
     mod_delta: Option<f32>,
+    mod_tone: Option<Tone>,
+    bipolar: bool,
 ) -> El {
-    let mut k = knob(ui, t, val);
+    let mut style = KnobStyle::from_tokens(t);
+    let mut k = knob(ui, t, val).bipolar(bipolar);
     if let Some(delta) = mod_delta
         && delta.abs() > 1e-4
     {
         let _ = ring_arc_angles(delta, ModPolarity::Bipolar);
-        k = k.mod_span(ModSpan::new(delta));
+        style.mod_lane = 0.08;
+        let span = match mod_tone {
+            Some(tone) => ModSpan::new(delta).with_tone(tone),
+            None => ModSpan::new(delta),
+        };
+        k = k.style(style).mod_span(span);
     }
-    block_of(
-        t,
-        [
-            label(t, title).ty(Type::Caption).tone(Tone::Dim).el(),
-            k.el(),
-            label(t, readout)
-                .ty(Type::Caption)
-                .face(Face::Mono)
-                .tone(Tone::Ink)
-                .el(),
-        ],
-    )
-    .align(Align::Center)
+    k.el()
 }
 
 /// Shorthand for `EditorVal::new` + [`kit_knob`], returning `(el, next_value, changed)`.
@@ -303,7 +323,29 @@ pub(super) fn kit_knob_val(
     mod_delta: Option<f32>,
 ) -> (El, f64, bool) {
     let mut v = EditorVal::new(id, title, val, lo, hi, default, readout);
-    let el = kit_knob(ui, t, &mut v, title, readout, mod_delta);
+    let el = kit_knob(ui, t, &mut v, mod_delta, None, lo < 0.0 && hi > 0.0);
+    (el, v.value, v.changed)
+}
+
+/// Like [`kit_knob_val`], with an explicit KODA-style colored modulation ring tone
+/// (derived from the active modulator source).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn kit_knob_toned(
+    ui: &mut Ui,
+    t: &Tokens,
+    id: impl Into<Id>,
+    title: &str,
+    val: f64,
+    (lo, hi, default): (f64, f64, f64),
+    readout: &str,
+    mod_info: Option<(f32, Tone)>,
+) -> (El, f64, bool) {
+    let mut v = EditorVal::new(id, title, val, lo, hi, default, readout);
+    let (delta, tone) = match mod_info {
+        Some((d, tn)) => (Some(d), Some(tn)),
+        None => (None, None),
+    };
+    let el = kit_knob(ui, t, &mut v, delta, tone, lo < 0.0 && hi > 0.0);
     (el, v.value, v.changed)
 }
 
@@ -536,16 +578,105 @@ pub(super) fn mod_delta_for_target(
     group: usize,
     target_key: &str,
 ) -> Option<f32> {
+    mod_ring_for_target(snap, group, target_key).map(|(delta, _)| delta)
+}
+
+/// Maps a modulation source name to a distinct KODA-style MORF 2 semantic ring tone.
+#[must_use]
+pub(super) fn mod_source_tone(source: &str) -> Tone {
+    let lower = source.to_ascii_lowercase();
+    if lower.contains("vel") {
+        Tone::Success
+    } else if lower.contains("lfo 2")
+        || lower.contains("lfo2")
+        || lower.contains("after")
+        || lower.contains("mpe")
+    {
+        Tone::Danger
+    } else if lower.contains("lfo")
+        || lower.contains("wheel")
+        || lower.contains("cc")
+        || lower.contains("env")
+    {
+        Tone::Warning
+    } else {
+        Tone::Accent
+    }
+}
+
+/// Returns summed active modulation depth AND dominant source tone for a group + target substring.
+#[must_use]
+pub(super) fn mod_ring_for_target(
+    snap: &EditorSnapshot,
+    group: usize,
+    target_key: &str,
+) -> Option<(f32, Tone)> {
     let needle = target_key.to_ascii_lowercase();
     let mut sum = 0.0f32;
-    let mut any = false;
+    let mut dominant: Option<(f32, Tone)> = None;
     for r in &snap.mod_routes {
         if r.group == group && !r.bypassed && r.target.to_ascii_lowercase().contains(&needle) {
             sum += r.depth;
-            any = true;
+            let mag = r.depth.abs();
+            if dominant.is_none_or(|(best, _)| mag > best) {
+                dominant = Some((mag, mod_source_tone(&r.source)));
+            }
         }
     }
-    any.then(|| sum.clamp(-1.0, 1.0))
+    dominant.map(|(_, tone)| (sum.clamp(-1.0, 1.0), tone))
+}
+
+/// Pure-token vertical color accent notch for KODA-style articulation/group rows.
+#[must_use]
+pub(super) fn accent_notch(t: &Tokens, color: Color) -> El {
+    plate(color, [])
+        .w(t.stroke.bold)
+        .h(t.space.l)
+        .pill()
+        .shrink(0)
+}
+
+/// Distinct pure-token color palette for articulations/keyswitches (zero color literals).
+#[must_use]
+pub(super) fn articulation_color(t: &Tokens, index: usize) -> Color {
+    let accent = t.tone(Tone::Accent);
+    let success = t.tone(Tone::Success);
+    let warning = t.tone(Tone::Warning);
+    let danger = t.tone(Tone::Danger);
+    match index % 6 {
+        0 => danger,
+        1 => success,
+        2 => warning,
+        3 => accent,
+        4 => accent.mix(success, 0.5),
+        _ => accent.mix(danger, 0.5),
+    }
+}
+
+/// Distinct pure-token color palette for buses/signals (zero color literals).
+#[must_use]
+pub(super) fn bus_color(t: &Tokens, index: usize) -> Color {
+    let accent = t.tone(Tone::Accent);
+    let success = t.tone(Tone::Success);
+    let warning = t.tone(Tone::Warning);
+    let dim = t.tone(Tone::Dim);
+    match index % 4 {
+        0 => accent,
+        1 => success,
+        2 => warning,
+        _ => accent.mix(dim, 0.35),
+    }
+}
+
+/// Formats a MIDI note (`0..=127`) into scientific pitch notation (`24 -> "C1"`, `60 -> "C4"`).
+#[must_use]
+pub(super) fn midi_note_label(note: u8) -> String {
+    const NAMES: [&str; 12] = [
+        "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+    ];
+    let pitch = NAMES.get(usize::from(note % 12)).copied().unwrap_or("C");
+    let octave = i16::from(note / 12) - 1;
+    format!("{pitch}{octave}")
 }
 
 #[must_use]

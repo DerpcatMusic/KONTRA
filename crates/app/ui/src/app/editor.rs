@@ -221,10 +221,15 @@ pub(super) fn view(ui: &mut Ui, p: &Part, n: usize, v: &mut View, out: &mut Vec<
         out.push(Action::SaveDelta(n));
     }
 
+    let edit_word = if snap.delta_count == 1 {
+        "edit"
+    } else {
+        "edits"
+    };
     let status_el = label(
         &t,
         format!(
-            "{} · {}v · {}g · {}z · {}Δ",
+            "{} · {}v · {}g · {}z · {} {edit_word}",
             if snap.format_tag.is_empty() {
                 "Instrument"
             } else {
@@ -306,15 +311,31 @@ pub(super) fn view(ui: &mut Ui, p: &Part, n: usize, v: &mut View, out: &mut Vec<
         true,
     );
 
-    let tree_pane = tree::view(ui, &t, &snap, n, &mut v.editor_selection, &mut state, out)
-        .w(Len::Pct(state.tree_split * 100.0))
-        .max_h(pane_h)
-        .shrink(0);
+    let tree_pane = tree::view(
+        ui,
+        &t,
+        p,
+        &snap,
+        n,
+        &mut v.editor_selection,
+        &mut state,
+        out,
+    )
+    .w(Len::Pct(state.tree_split * 100.0))
+    .h(pane_h)
+    .shrink(0);
 
     let main_view = match state.sub_tab {
-        WorkbenchTab::SignalFlow => {
-            signal_flow::view(ui, &t, &snap, n, &mut v.editor_selection, &mut state, out)
-        }
+        WorkbenchTab::SignalFlow => signal_flow::view(
+            ui,
+            &t,
+            p,
+            &snap,
+            n,
+            &mut v.editor_selection,
+            &mut state,
+            out,
+        ),
         WorkbenchTab::MapWave => {
             mapping_wave::view(ui, &t, &snap, n, &mut v.editor_selection, &mut state, out)
         }
