@@ -396,7 +396,7 @@ const SAT_STEPS: usize = 200;
     clippy::indexing_slicing,
     reason = "runs at compile time over fixed-size tables"
 )]
-const fn blended(anchors: [(f32, [f32; 17]); 4]) -> [[f32; 17]; SAT_STEPS + 1] {
+const fn blended<const N: usize>(anchors: [(f32, [f32; N]); 4]) -> [[f32; N]; SAT_STEPS + 1] {
     let mut out = [anchors[0].1; SAT_STEPS + 1];
     let mut step = 0;
     while step <= SAT_STEPS {
@@ -411,7 +411,7 @@ const fn blended(anchors: [(f32, [f32; 17]); 4]) -> [[f32; 17]; SAT_STEPS + 1] {
                     1.0
                 };
                 let mut i = 0;
-                while i < 17 {
+                while i < N {
                     out[step][i] = a[i] + (b[i] - a[i]) * t;
                     i += 1;
                 }
@@ -423,53 +423,54 @@ const fn blended(anchors: [(f32, [f32; 17]); 4]) -> [[f32; 17]; SAT_STEPS + 1] {
     out
 }
 
-/// Every sixth point of the measured Tape curve, or a straight line.
+/// `curve` on the measured curves' grid, six points for one.
 #[allow(
     clippy::indexing_slicing,
     reason = "runs at compile time over fixed-size tables"
 )]
-const fn start_curve(tape: bool) -> [f32; 17] {
-    let mut out = [0.0; 17];
+const fn fine(curve: [f32; 17]) -> [f32; 97] {
+    let mut out = [curve[16]; 97];
     let mut i = 0;
-    while i < 17 {
-        out[i] = if tape {
-            TAPE_SHAPE[i * 6]
-        } else {
-            i as f32 / 8.0 - 1.0
-        };
+    while i < 96 {
+        let (a, b) = (curve[i / 6], curve[i / 6 + 1]);
+        out[i] = a + (b - a) * (i % 6) as f32 / 6.0;
         i += 1;
     }
     out
 }
 
+const STRAIGHT: [f32; 17] = [
+    -1.0, -0.875, -0.75, -0.625, -0.5, -0.375, -0.25, -0.125, 0.0, 0.125, 0.25, 0.375, 0.5, 0.625,
+    0.75, 0.875, 1.0,
+];
+
 static MODERN_SAT: [[f32; 17]; SAT_STEPS + 1] = blended([
-    (0.15, start_curve(false)),
+    (0.15, STRAIGHT),
     (0.265, SAT_MILD),
     (0.54, SAT_MED),
     (0.85, SAT_HARD),
 ]);
-static TAPE_SAT: [[f32; 17]; SAT_STEPS + 1] = blended([
-    (0.35, start_curve(true)),
-    (0.54, SAT_MED),
-    (0.85, SAT_HARD),
-    (1.0, SAT_HARD),
+static TAPE_SAT: [[f32; 97]; SAT_STEPS + 1] = blended([
+    (0.35, TAPE_SHAPE),
+    (0.54, fine(SAT_MED)),
+    (0.85, fine(SAT_HARD)),
+    (1.0, fine(SAT_HARD)),
 ]);
 
 /// Saturation curve on what is written into the delay line. Kontakt's manual
 /// gives only Modern and Tape a SATURATION control, and calls Diffusion clean.
 fn shape_curve(r: Replika) -> &'static [f32] {
     let sat = r.saturation.clamp(0.0, 1.0);
-    let table = match r.mode {
-        1 => return &ANALOGUE_SHAPE,
-        2 if sat <= 0.35 => return &TAPE_SHAPE,
-        3 => return &VINTAGE_SHAPE,
-        4 => return &[],
-        2 => &TAPE_SAT,
-        _ if sat > 0.15 => &MODERN_SAT,
-        _ => return &[],
-    };
     let step = (sat * SAT_STEPS as f32).round() as usize;
-    table.get(step).map_or(&[], |curve| curve)
+    match r.mode {
+        1 => &ANALOGUE_SHAPE,
+        2 if sat <= 0.35 => &TAPE_SHAPE,
+        2 => TAPE_SAT.get(step).map_or(&[], |curve| curve),
+        3 => &VINTAGE_SHAPE,
+        4 => &[],
+        _ if sat > 0.15 => MODERN_SAT.get(step).map_or(&[], |curve| curve),
+        _ => &[],
+    }
 }
 
 /// The HIGHCUT shelf's corner by knob (measured every 0.1; open at 1).
@@ -901,16 +902,21 @@ mod tests {
 
     #[test]
     fn saturation_bends_loud_sound_without_a_jump_on_the_knob() {
-        for mode in [0, 2] {
-            let bent = |saturation: f32| -> [f32; 17] {
+        for (mode, start) in [(0, 0.15), (2, 0.35)] {
+            let bent = |saturation: f32| -> [f32; 97] {
                 let curve = shape_curve(Replika {
                     mode,
                     saturation,
                     ..INIT
                 });
-                std::array::from_fn(|i| match curve.len() {
-                    0 => i as f32 / 8.0 - 1.0,
-                    n => curve[i * (n - 1) / 16],
+                std::array::from_fn(|i| {
+                    let x = i as f32 / 48.0 - 1.0;
+                    let at = i as f32 / 96.0 * curve.len().saturating_sub(1) as f32;
+                    let n = (at as usize).min(curve.len().saturating_sub(2));
+                    match curve.get(n..n + 2) {
+                        Some(&[a, b]) => a + (b - a) * (at - n as f32),
+                        _ => x,
+                    }
                 })
             };
             for step in 0..200u8 {
@@ -919,7 +925,16 @@ mod tests {
                     assert!((a - b).abs() < 0.03, "mode {mode} at {at}: {a} then {b}");
                 }
             }
-            assert!(bent(1.0)[16] < 0.5 * bent(0.0)[16], "mode {mode}");
+            // Where the blend starts, its first step is no larger than its second.
+            let [a, b, c] = [0.0, 0.005, 0.01].map(|d| bent(start + d));
+            for i in 0..97 {
+                let (first, second) = (b[i] - a[i], c[i] - b[i]);
+                assert!(
+                    (first - second).abs() < 1e-5,
+                    "mode {mode} point {i}: {first} then {second}"
+                );
+            }
+            assert!(bent(1.0)[96] < 0.5 * bent(0.0)[96], "mode {mode}");
         }
     }
 
