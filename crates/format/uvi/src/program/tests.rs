@@ -3539,3 +3539,170 @@ fn feedback_machine_per_voice_fx_connection_mode_modulators_and_extra_fx_work() 
             .any(|m| m.route.source == ir::Source::Random { bipolar: false })
     );
 }
+
+#[test]
+fn keygroup_placement_gain_matrix_handles_six_channels_without_double_apply_or_diag() {
+    // VWinds-style 6-channel bundle mixed by the keygroup's GainMatrix.
+    let xml = r#"<Program Gain="1">
+      <Layers>
+        <Layer Gain="1" Pan="0">
+          <Keygroups>
+            <Keygroup LowKey="0" HighKey="127">
+              <Inserts>
+                <GainMatrix Bypass="0"
+                  Gain_1_1="1" Gain_1_2="0.002" Gain_2_1="1" Gain_2_2="0"
+                  Gain_3_1="0.9" Gain_4_1="0.8" Gain_5_1="0.7" Gain_6_1="0.6"
+                  Gain_7_7="1" Gain_8_8="1"/>
+                <Gain Bypass="0" Volume="0.5"/>
+              </Inserts>
+              <Oscillators>
+                <SamplePlayer Bypass="0" SamplePath="./v/*c1.wav*c2.wav*c3.wav*c4.wav*c5.wav*c6.wav"/>
+              </Oscillators>
+            </Keygroup>
+            <Keygroup LowKey="60" HighKey="60">
+              <Inserts>
+                <GainMatrix Bypass="0" Gain_1_1="0.5" Gain_2_1="0.25" Gain_1_2="0.1" Gain_2_2="0.8"/>
+              </Inserts>
+              <Oscillators>
+                <MinBlepGenerator Bypass="0" Waveform="0" BaseNote="60"/>
+              </Oscillators>
+            </Keygroup>
+          </Keygroups>
+        </Layer>
+      </Layers>
+      <Auxs>
+        <AuxEffect Name="AuxBypass" Bypass="0" Gain="1" Pan="0" PreInsert="1">
+          <Inserts>
+            <GainMatrix Bypass="1" Gain_1_1="1" Gain_3_1="0.5"/>
+          </Inserts>
+        </AuxEffect>
+      </Auxs>
+    </Program>"#;
+    let doc = roxmltree::Document::parse(xml).unwrap();
+    let out = translate(doc.root_element(), "Presets", &Stub, &|_| Vec::new()).unwrap();
+    // Placement GainMatrix mixes all 6 channels into zone.mix and is NOT duplicated
+    // in group.inserts[0] (slot 1 still holds the following Gain insert).
+    let placed = &out.groups[0];
+    assert_eq!(placed.zones.len(), 6);
+    assert_eq!(placed.zones[0].mix, vec![[1.0, 0.002]]);
+    assert_eq!(placed.zones[2].mix, vec![[0.9, 0.0]]);
+    assert_eq!(placed.zones[5].mix, vec![[0.6, 0.0]]);
+    assert!(placed.inserts[0].is_none());
+    assert!(matches!(
+        placed.inserts[1].as_ref().map(|e| &e.kind),
+        Some(ir::EffectKind::Gain(g)) if (*g - 0.5).abs() < 1e-6
+    ));
+    // Synth-only keygroup without sample placement still runs its 2×2 GainMatrix insert.
+    let synth = &out.groups[1];
+    assert_eq!(
+        synth.inserts[0].as_ref().map(|e| &e.kind),
+        Some(&ir::EffectKind::Matrix([[0.5, 0.25], [0.1, 0.8]]))
+    );
+    assert!(
+        !out.diagnostics
+            .iter()
+            .any(|d| d.feature.contains("GainMatrix")),
+        "unexpected GainMatrix diagnostic: {:?}",
+        out.diagnostics
+    );
+}
+
+#[test]
+fn digital_eq_q_attributes_translate_and_stay_parity_exact_with_knob_model() {
+    let xml = r#"<Program Gain="1">
+      <Auxs>
+        <AuxEffect Name="Aux0" Bypass="0" Gain="1" Pan="0" PreInsert="1">
+          <Inserts>
+            <DigitalEq Bypass="0" GainScale="1"
+              Enabled1="1" Type1="6" Slope1="0" Freq1="1108" Gain1="-6" Bandwidth1="0.4" Q1="0.70710677"
+              Enabled2="1" Type2="1" Slope2="1" Freq2="80" Gain2="0" Bandwidth2="1" Q2="0.26419705"
+              Enabled3="1" Type3="5" Slope3="1" Freq3="13300" Gain3="-6.5" Bandwidth3="1.75" Q3="0.61801112"
+              Enabled4="1" Type4="6" Slope4="0" Freq4="2000" Gain4="3" Q4="2.5"
+              Enabled16="0" Type16="5" Slope16="1" Freq16="16000" Gain16="0" Q16="0.70710677"/>
+          </Inserts>
+        </AuxEffect>
+      </Auxs>
+    </Program>"#;
+    let doc = roxmltree::Document::parse(xml).unwrap();
+    let out = translate(doc.root_element(), "Presets", &Stub, &|_| Vec::new()).unwrap();
+    assert!(
+        !out.diagnostics
+            .iter()
+            .any(|d| d.feature.contains("DigitalEq")),
+        "unexpected DigitalEq diagnostic: {:?}",
+        out.diagnostics
+    );
+    let aux = out.buses.last().unwrap();
+    let Some(ir::EffectKind::Eq(bells)) = aux.inserts[0].as_ref().map(|e| e.kind.clone()) else {
+        panic!("{:?}", aux.inserts);
+    };
+    // Band 1: Peak with Bandwidth1=0.4 takes Bandwidth law.
+    assert!((bells[0].q - 3.596).abs() < 1e-2, "{}", bells[0].q);
+    // Band 2: HighPass uses Q2 directly.
+    assert!((bells[1].q - 0.264_197_05).abs() < 1e-5, "{}", bells[1].q);
+    // Band 3: HighShelf maps Q3 via RBJ slope S = 2·Q².
+    let q3 = 0.618_011_1_f32;
+    let expected_s = 2.0 * q3 * q3;
+    assert!((bells[2].q - expected_s).abs() < 1e-5, "{}", bells[2].q);
+    // Band 4: Peak without Bandwidth4 uses Q4 directly.
+    assert!((bells[3].q - 2.5).abs() < 1e-4, "{}", bells[3].q);
+
+    // KnobModel decode + build_effect matches loaded EQ bit-for-bit (within f32 ulps)
+    // and exposes live Q knobs on non-Peak bands.
+    let eq_node = doc
+        .descendants()
+        .find(|n| n.has_tag_name("DigitalEq"))
+        .unwrap();
+    let (km, map) = models::decode_model(eq_node, 0, false).unwrap();
+    let built = km
+        .build_effect(
+            &km.saved,
+            &ir::Effect {
+                kind: ir::EffectKind::Other,
+                bypass: false,
+                output: 1.0,
+                dry: 0.0,
+            },
+        )
+        .unwrap();
+    let ir::EffectKind::Eq(model_bells) = built.kind else {
+        panic!("{built:?}");
+    };
+    for (a, b) in bells.iter().zip(model_bells.iter()) {
+        assert_eq!(a.shape, b.shape);
+        assert!((a.hz - b.hz).abs() < 1e-4);
+        assert!((a.gain_db - b.gain_db).abs() < 1e-4);
+        assert!((a.q - b.q).abs() < 1e-4, "load {} vs model {}", a.q, b.q);
+    }
+    assert!(map.iter().any(|(name, _)| name == "Q2"));
+    assert!(map.iter().any(|(name, _)| name == "Q3"));
+}
+
+#[test]
+fn sparkverb_mode_and_dual_delay_corpus_attrs_emit_zero_ignored_diagnostics() {
+    let xml = r#"<Program Gain="1">
+      <Auxs>
+        <AuxEffect Name="Aux0" Bypass="0" Gain="1" Pan="0" PreInsert="1">
+          <Inserts>
+            <SparkVerb Bypass="0" ModDepth="5.9121876" ModRate="1" Diffusion="0.61799997"
+              DiffusionStart="10" Width="1" RoomSize="20" DecayTime="2.2388823"
+              DecayLow="0.16929972" DecayHigh="0.70764023" FreqLow="250" FreqHigh="12000"
+              Shape="0" Mix="1" Quality="3" Mode="1" HiCut="1" LowCut="0" Rolloff="20000"
+              DiffusionOnOff="1" PreDelay="0" MixMode="1" SparkVerbVersion="1"/>
+            <DualDelay Bypass="0" SyncToHost="1" DelayTime="0.5" LowCut="27.361252" HighCut="2630"
+              PeakFreq="1000" PeakGain="0" PeakQ="1" Feedback="0.41065004" Mix="1" Rotation="90"
+              InputWidth="1" OutputWidth="1" DelayRatio="0" FeedbackRatio="0" InputRotation="1"
+              OutputRotation="0" ModDepth="0" ModRate="1" ModChannelOffset="1" Interpolation="1"
+              DualDelayVersion="1"/>
+          </Inserts>
+        </AuxEffect>
+      </Auxs>
+    </Program>"#;
+    let doc = roxmltree::Document::parse(xml).unwrap();
+    let out = translate(doc.root_element(), "Presets", &Stub, &|_| Vec::new()).unwrap();
+    assert!(
+        out.diagnostics.is_empty(),
+        "expected zero diagnostics, got {:?}",
+        out.diagnostics
+    );
+}

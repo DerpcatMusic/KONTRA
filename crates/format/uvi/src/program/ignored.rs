@@ -204,7 +204,7 @@ const TAG_ATTRS: &[(&str, &str)] = &[
     ("Gain", "Bypass Volume"),
     (
         "DigitalEq",
-        "Bandwidth Bypass Channels Enabled Freq Gain GainScale KeyTracking OverallGain Slope StereoMode Transpose Type",
+        "Bandwidth Bypass Channels Enabled Freq Gain GainScale KeyTracking OverallGain Q Slope StereoMode Transpose Type",
     ),
     (
         "SampledReverb",
