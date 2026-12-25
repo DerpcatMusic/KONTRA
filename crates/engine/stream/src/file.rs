@@ -1,4 +1,4 @@
-//! Sample files as the store reads them: PCM straight from disk, FLAC/Ogg
+//! Sample files as the store reads them: PCM straight from disk, FLAC/Ogg/MP3
 //! decoded per read, or external codecs registered in [`SampleCodecRegistry`].
 //! Where the bytes are is the format's job ([`ir::Sample`]).
 
@@ -16,11 +16,11 @@ use symphonia::core::audio::{AudioBufferRef, Signal};
 use symphonia::core::codecs::{Decoder, DecoderOptions};
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
 use symphonia::core::io::MediaSourceStream;
-use symphonia::default::codecs::{FlacDecoder, VorbisDecoder};
-use symphonia::default::formats::{FlacReader, OggReader};
+use symphonia::default::codecs::{FlacDecoder, MpaDecoder, VorbisDecoder};
+use symphonia::default::formats::{FlacReader, MpaReader, OggReader};
 
 use crate::codec::{ByteRegion, ByteTransform, SampleCodecRegistry};
-use crate::sniff::{Layout, Pcm, sniff};
+use crate::sniff::{Layout, Pcm, parse_mp3_header, sniff};
 use crate::store::MAX_PAGES;
 use crate::{Encoding, PAGE_FRAMES, SampleFmt, Source};
 
@@ -270,6 +270,24 @@ fn opened_in(sample: &ir::Sample, file: Arc<File>) -> io::Result<Opened> {
                 true,
             )
         }
+        Layout::Mp3 { offset, len } => {
+            let audio_region = region.slice(offset, len);
+            let (source, rate, frames) = Mp3Source::new(audio_region)?;
+            let fmt = SampleFmt {
+                encoding: Encoding::F32,
+                channels: u8::try_from(source.channels)
+                    .map_err(|_| unsupported("channels".into()))?,
+            };
+            (
+                Opened {
+                    source: Arc::new(source),
+                    fmt,
+                    rate: if rate == 0 { sample.rate } else { rate },
+                    frames,
+                },
+                true,
+            )
+        }
         Layout::Ttpw(ttpw) => {
             let fmt = SampleFmt {
                 encoding: Encoding::I24,
@@ -296,7 +314,7 @@ fn opened_in(sample: &ir::Sample, file: Arc<File>) -> io::Result<Opened> {
                 .ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::InvalidData,
-                        "unrecognized audio format (not WAV, AIFF, FLAC, OGG, TTPW or registered codec)",
+                        "unrecognized audio format (not WAV, AIFF, FLAC, OGG, MP3, TTPW or registered codec)",
                     )
                 })??;
             (
@@ -648,6 +666,20 @@ impl Source for FlacSource {
             }
             let decoded = match c.decoder.decode(&packet) {
                 Ok(buf) => buf,
+                Err(symphonia::core::errors::Error::DecodeError(_)) => {
+                    // Per Symphonia's decoder contract, single-packet `DecodeError`s are
+                    // recoverable (including Symphonia 0.5.5's `mpa: invalid main_data offset`
+                    // when a silent trailing granule has `part2_3_length == 0` at the exact
+                    // end of `main_data`). Conceal that packet as silence (`out` is zeroed)
+                    // and advance the stream timeline.
+                    c.buf_frames = 0;
+                    let pkt_end = packet.ts.saturating_add(packet.dur.max(1));
+                    c.next_ts = pkt_end;
+                    if pkt_end > pos {
+                        pos = pkt_end;
+                    }
+                    continue;
+                }
                 Err(e) => {
                     *guard = None;
                     return Err(symphonia_err(e));
@@ -750,23 +782,23 @@ impl OggSource {
         };
         Ok((cursor, channels, rate, frames))
     }
+}
 
-    fn pack_f32(
-        channels: usize,
-        buf: &symphonia::core::audio::AudioBuffer<f32>,
-        skip: usize,
-        limit: usize,
-        dest: &mut [u8],
-    ) {
-        let frame = 4 * channels;
-        for c in 0..channels.min(buf.spec().channels.count()) {
-            let chan = buf.chan(c);
-            let end = skip.saturating_add(limit).min(chan.len());
-            let (values, at) = (chan.get(skip..end).unwrap_or_default(), c * 4);
-            for (f, &v) in dest.chunks_exact_mut(frame).zip(values) {
-                if let Some(d) = f.get_mut(at..).and_then(|d| d.first_chunk_mut::<4>()) {
-                    *d = v.to_le_bytes();
-                }
+fn pack_f32(
+    channels: usize,
+    buf: &symphonia::core::audio::AudioBuffer<f32>,
+    skip: usize,
+    limit: usize,
+    dest: &mut [u8],
+) {
+    let frame = 4 * channels;
+    for c in 0..channels.min(buf.spec().channels.count()) {
+        let chan = buf.chan(c);
+        let end = skip.saturating_add(limit).min(chan.len());
+        let (values, at) = (chan.get(skip..end).unwrap_or_default(), c * 4);
+        for (f, &v) in dest.chunks_exact_mut(frame).zip(values) {
+            if let Some(d) = f.get_mut(at..).and_then(|d| d.first_chunk_mut::<4>()) {
+                *d = v.to_le_bytes();
             }
         }
     }
@@ -845,6 +877,20 @@ impl Source for OggSource {
             }
             let decoded = match c.decoder.decode(&packet) {
                 Ok(buf) => buf,
+                Err(symphonia::core::errors::Error::DecodeError(_)) => {
+                    // Per Symphonia's decoder contract, single-packet `DecodeError`s are
+                    // recoverable (including Symphonia 0.5.5's `mpa: invalid main_data offset`
+                    // when a silent trailing granule has `part2_3_length == 0` at the exact
+                    // end of `main_data`). Conceal that packet as silence (`out` is zeroed)
+                    // and advance the stream timeline.
+                    c.buf_frames = 0;
+                    let pkt_end = packet.ts.saturating_add(packet.dur.max(1));
+                    c.next_ts = pkt_end;
+                    if pkt_end > pos {
+                        pos = pkt_end;
+                    }
+                    continue;
+                }
                 Err(e) => {
                     *guard = None;
                     return Err(symphonia_err(e));
@@ -869,7 +915,7 @@ impl Source for OggSource {
             if pkt_end > end {
                 let need = valid_frames * frame;
                 c.buf.resize(need, 0);
-                Self::pack_f32(self.channels, &buf, trim_start, valid_frames, &mut c.buf);
+                pack_f32(self.channels, &buf, trim_start, valid_frames, &mut c.buf);
                 c.buf_ts = pkt_ts;
                 c.buf_frames = pkt_frames;
                 let _ = copy_buffered(
@@ -890,7 +936,232 @@ impl Source for OggSource {
             let limit = (pkt_end - write_from) as usize;
             let at = (write_from - first) as usize * frame;
             if let Some(dest) = out.get_mut(at..) {
-                Self::pack_f32(self.channels, &buf, skip, limit, dest);
+                pack_f32(self.channels, &buf, skip, limit, dest);
+            }
+            pos = pkt_end;
+        }
+        Ok(())
+    }
+}
+
+/// Lead-in decoded before a seek target so MP3 bit-reservoir, IMDCT overlap,
+/// and synthesis filterbank history converge before emitting samples.
+const MP3_SEEK_LEADIN_FRAMES: u64 = 4 * 1152;
+
+struct Mp3Cursor {
+    reader: MpaReader,
+    decoder: MpaDecoder,
+    track: u32,
+    next_ts: u64,
+    buf_ts: u64,
+    buf_frames: u64,
+    buf: Vec<u8>,
+}
+
+/// MPEG Layer III (MP3) elementary stream (ID3v2/ID3v1 stripped at open).
+/// Keeps a persistent reader + decoder cursor like [`FlacSource`] and [`OggSource`].
+struct Mp3Source {
+    region: Region,
+    channels: usize,
+    cursor: Mutex<Option<Mp3Cursor>>,
+}
+
+impl Mp3Source {
+    fn new(region: Region) -> io::Result<(Self, u32, u64)> {
+        let (cursor, channels, rate, mut frames) = Self::open_cursor(&region)?;
+        if frames == 0 {
+            frames = Self::count_exact_frames(&region)?;
+        }
+        let source = Self {
+            region,
+            channels,
+            cursor: Mutex::new(Some(cursor)),
+        };
+        Ok((source, rate, frames))
+    }
+
+    fn open_cursor(region: &Region) -> io::Result<(Mp3Cursor, usize, u32, u64)> {
+        let stream = MediaSourceStream::new(Box::new(region.reader()), Default::default());
+        let reader =
+            MpaReader::try_new(stream, &FormatOptions::default()).map_err(symphonia_err)?;
+        let track_ref = reader
+            .default_track()
+            .ok_or_else(|| unsupported("MP3 without a track".into()))?;
+        let track = track_ref.id;
+        let params = track_ref.codec_params.clone();
+        let channels = params.channels.map_or(0, |c| c.count());
+        let (rate, frames) = (
+            params.sample_rate.unwrap_or(0),
+            params.n_frames.unwrap_or(0),
+        );
+        let decoder =
+            MpaDecoder::try_new(&params, &DecoderOptions::default()).map_err(symphonia_err)?;
+        let cursor = Mp3Cursor {
+            reader,
+            decoder,
+            track,
+            next_ts: 0,
+            buf_ts: 0,
+            buf_frames: 0,
+            buf: Vec::new(),
+        };
+        Ok((cursor, channels, rate, frames))
+    }
+
+    /// Counts audio frames when Symphonia's estimator returns `None` (e.g. short
+    /// CBR MP3 files under 16 frames / 16 KiB without a Xing or VBRI header).
+    fn count_exact_frames(region: &Region) -> io::Result<u64> {
+        let size = region.len();
+        let mut pos = 0u64;
+        let mut total_samples = 0u64;
+        let mut expected: Option<crate::sniff::Mp3FrameMeta> = None;
+        while pos.saturating_add(4) <= size {
+            let mut raw = [0u8; 4];
+            region.read_at(pos, &mut raw)?;
+            let Some(hdr) = parse_mp3_header(u32::from_be_bytes(raw)) else {
+                break;
+            };
+            if let Some(first) = expected {
+                if !first.matches_stream(hdr) {
+                    break;
+                }
+            } else {
+                expected = Some(hdr);
+            }
+            let next = pos.saturating_add(hdr.frame_bytes as u64);
+            if next > size {
+                break;
+            }
+            total_samples = total_samples.saturating_add(hdr.samples_per_frame);
+            pos = next;
+        }
+        Ok(total_samples)
+    }
+}
+
+impl Source for Mp3Source {
+    fn loaded(&self) {
+        self.region.loaded();
+    }
+
+    fn read(&self, first: u64, out: &mut [u8]) -> io::Result<()> {
+        out.fill(0);
+        let frame = 4 * self.channels;
+        let count = (out.len() / frame.max(1)) as u64;
+        if count == 0 {
+            return Ok(());
+        }
+        let end = first.saturating_add(count);
+        let mut guard = self.cursor.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.is_none() {
+            let (cursor, ..) = Self::open_cursor(&self.region)?;
+            *guard = Some(cursor);
+        }
+        let Some(c) = guard.as_mut() else {
+            return Ok(());
+        };
+        let mut pos = copy_buffered(
+            out,
+            first,
+            first..end,
+            frame,
+            &c.buf,
+            c.buf_ts..c.buf_ts.saturating_add(c.buf_frames),
+        );
+        if pos >= end {
+            return Ok(());
+        }
+        if pos != c.next_ts {
+            c.buf_frames = 0;
+            if pos > c.next_ts && pos - c.next_ts <= 32_768 {
+                // Short forward gap: decode forward without resetting the decoder.
+            } else {
+                c.decoder.reset();
+                let to = SeekTo::TimeStamp {
+                    ts: pos.saturating_sub(MP3_SEEK_LEADIN_FRAMES),
+                    track_id: c.track,
+                };
+                if c.reader.seek(SeekMode::Accurate, to).is_err() {
+                    c.next_ts = u64::MAX;
+                    return Ok(());
+                }
+            }
+        }
+        while pos < end {
+            let packet = match c.reader.next_packet() {
+                Ok(p) => p,
+                Err(symphonia::core::errors::Error::IoError(e))
+                    if e.kind() == io::ErrorKind::UnexpectedEof =>
+                {
+                    c.next_ts = u64::MAX;
+                    return Ok(());
+                }
+                Err(e) => {
+                    *guard = None;
+                    return Err(symphonia_err(e));
+                }
+            };
+            if packet.track_id() != c.track {
+                continue;
+            }
+            let decoded = match c.decoder.decode(&packet) {
+                Ok(buf) => buf,
+                Err(symphonia::core::errors::Error::DecodeError(_)) => {
+                    // Per Symphonia's decoder contract, single-packet `DecodeError`s are
+                    // recoverable (including Symphonia 0.5.5's `mpa: invalid main_data offset`
+                    // when a silent trailing granule has `part2_3_length == 0` at the exact
+                    // end of `main_data`). Conceal that packet as silence (`out` is zeroed)
+                    // and advance the stream timeline.
+                    c.buf_frames = 0;
+                    let pkt_end = packet.ts.saturating_add(packet.dur.max(1));
+                    c.next_ts = pkt_end;
+                    if pkt_end > pos {
+                        pos = pkt_end;
+                    }
+                    continue;
+                }
+                Err(e) => {
+                    *guard = None;
+                    return Err(symphonia_err(e));
+                }
+            };
+            let AudioBufferRef::F32(buf) = decoded else {
+                return Err(unsupported("MP3 decoded to a non-f32 buffer".into()));
+            };
+            // `MpaDecoder::decode` already trims `packet.trim_start()`/`trim_end()`.
+            let pkt_frames = buf.frames() as u64;
+            if pkt_frames == 0 {
+                continue;
+            }
+            let pkt_ts = packet.ts;
+            let pkt_end = pkt_ts.saturating_add(pkt_frames);
+            c.next_ts = pkt_end;
+            if pkt_end <= pos {
+                continue;
+            }
+            if pkt_end > end {
+                let need = pkt_frames as usize * frame;
+                c.buf.resize(need, 0);
+                pack_f32(self.channels, &buf, 0, pkt_frames as usize, &mut c.buf);
+                c.buf_ts = pkt_ts;
+                c.buf_frames = pkt_frames;
+                let _ = copy_buffered(
+                    out,
+                    first,
+                    first.max(pkt_ts)..end,
+                    frame,
+                    &c.buf,
+                    pkt_ts..pkt_end,
+                );
+                break;
+            }
+            c.buf_frames = 0;
+            let write_from = pos.max(pkt_ts);
+            let skip = (write_from - pkt_ts) as usize;
+            let limit = (pkt_end - write_from) as usize;
+            let at = (write_from - first) as usize * frame;
+            if let Some(dest) = out.get_mut(at..) {
+                pack_f32(self.channels, &buf, skip, limit, dest);
             }
             pos = pkt_end;
         }
@@ -1278,5 +1549,266 @@ mod tests {
                 samples[i]
             );
         }
+    }
+
+    /// An ID3v2-tagged MP3 sample embedded at an offset inside a bank decodes
+    /// cleanly to f32 stereo, matches its independent 440 Hz / 880 Hz sine oracle,
+    /// and returns identical frames on sequential vs random-access seeks.
+    #[test]
+    fn mp3_decodes_embedded_stream_and_seeks() {
+        let mp3 = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/data/sine-stereo.mp3"
+        ))
+        .unwrap();
+        assert_eq!(&mp3[..3], b"ID3", "fixture should include ID3v2 header");
+        let mut bank = vec![0x55; 128];
+        bank.extend(&mp3);
+        let path = temp("sine-mp3.ufs", &bank);
+        let s = sample(path, 128, Some(mp3.len() as u64), 12_000);
+        let (ch, frames, rate) = header(&s).expect("MP3 header must parse");
+        assert_eq!((ch, rate), (2, 44_100));
+        assert!(frames >= 11_000, "unexpected MP3 frame count {frames}");
+
+        let (source, fmt) = open(&s).expect("MP3 source must open");
+        assert_eq!((fmt.encoding, fmt.channels), (Encoding::F32, 2));
+
+        // Sequential 1024-frame page reads across 12,000 frames.
+        let mut full = vec![0u8; 12_000 * 8];
+        let page = 1024usize;
+        for start in (0..12_000).step_by(page) {
+            let take = (12_000 - start).min(page);
+            source
+                .read(start as u64, &mut full[start * 8..(start + take) * 8])
+                .unwrap();
+        }
+        let frames_f32: Vec<[f32; 2]> = full
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|b| {
+                [
+                    f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+                    f32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+                ]
+            })
+            .collect();
+        let slice = &frames_f32[1_500..11_000];
+        let rms_l = (slice.iter().map(|f| f[0] * f[0]).sum::<f32>() / slice.len() as f32).sqrt();
+        let rms_r = (slice.iter().map(|f| f[1] * f[1]).sum::<f32>() / slice.len() as f32).sqrt();
+        assert!(
+            rms_l > 0.05 && rms_r > 0.05,
+            "silent MP3 decode: {rms_l}, {rms_r}"
+        );
+        let zc_l = slice
+            .windows(2)
+            .filter(|w| w[0][0] <= 0.0 && w[1][0] > 0.0)
+            .count();
+        let zc_r = slice
+            .windows(2)
+            .filter(|w| w[0][1] <= 0.0 && w[1][1] > 0.0)
+            .count();
+        assert!(
+            (zc_r as f32 / zc_l.max(1) as f32 - 2.0).abs() < 0.1,
+            "expected ~2:1 freq ratio, got zc_l={zc_l}, zc_r={zc_r}"
+        );
+
+        // Random-access seeks (backwards and forwards) must match sequential decode.
+        for first in [8_000u64, 512, 4_096, 123, 0] {
+            let mut chunk = vec![0u8; 512 * 8];
+            source.read(first, &mut chunk).unwrap();
+            let got: Vec<[f32; 2]> = chunk
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|b| {
+                    [
+                        f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+                        f32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+                    ]
+                })
+                .collect();
+            let want = &frames_f32[first as usize..first as usize + 512];
+            for (i, (g, w)) in got.iter().zip(want).enumerate() {
+                assert!(
+                    (g[0] - w[0]).abs() < 1e-4 && (g[1] - w[1]).abs() < 1e-4,
+                    "MP3 seek mismatch at frame {}: got {g:?}, want {w:?}",
+                    first as usize + i
+                );
+            }
+        }
+
+        // Reading past EOF stays silent.
+        let mut past = vec![0xAAu8; 256 * 8];
+        source.read(frames + 5_000, &mut past).unwrap();
+        assert!(past.iter().all(|&b| b == 0));
+    }
+
+    /// Short raw CBR MP3 without ID3v2 or Xing/Info (where Symphonia's estimator
+    /// returns `None`) plus an optional ID3v1 trailer must still report exact
+    /// non-zero frames and decode cleanly.
+    #[test]
+    fn mp3_raw_short_cbr_without_xing_and_with_id3v1_trailer() {
+        let mp3 = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/data/sine-stereo.mp3"
+        ))
+        .unwrap();
+        // Skip ID3v2 tag and the first (Info/Xing) frame to get raw audio frames.
+        let id3_size = ((mp3[6] as usize & 0x7F) << 21)
+            | ((mp3[7] as usize & 0x7F) << 14)
+            | ((mp3[8] as usize & 0x7F) << 7)
+            | (mp3[9] as usize & 0x7F);
+        let first_frame = 10 + id3_size;
+        let first_hdr = parse_mp3_header(u32::from_be_bytes([
+            mp3[first_frame],
+            mp3[first_frame + 1],
+            mp3[first_frame + 2],
+            mp3[first_frame + 3],
+        ]))
+        .expect("fixture first frame");
+        let second_frame = first_frame + first_hdr.frame_bytes;
+        // Take exactly 4 audio frames (~1.6 KB, well below Symphonia's 16-frame / 16 KiB estimator).
+        let mut cursor = second_frame;
+        for _ in 0..4 {
+            let hdr = parse_mp3_header(u32::from_be_bytes([
+                mp3[cursor],
+                mp3[cursor + 1],
+                mp3[cursor + 2],
+                mp3[cursor + 3],
+            ]))
+            .expect("audio frame");
+            cursor += hdr.frame_bytes;
+        }
+        let mut raw_cbr = mp3[second_frame..cursor].to_vec();
+        let mut id3v1 = vec![0u8; 128];
+        id3v1[..3].copy_from_slice(b"TAG");
+        raw_cbr.extend(id3v1);
+
+        let path = temp("short-raw-cbr.mp3", &raw_cbr);
+        let desc = describe(&path).expect("short raw CBR MP3 must describe");
+        assert_eq!(
+            (desc.channels, desc.rate, desc.frames),
+            (2, 44_100, 4 * 1152)
+        );
+        let (rate, pcm) = decode(&desc, 16_384).expect("short raw CBR MP3 must decode");
+        assert_eq!(rate, 44_100);
+        assert_eq!(pcm.len(), 4 * 1152);
+        let peak = pcm
+            .iter()
+            .fold(0.0f32, |m, &[l, r]| m.max(l.abs()).max(r.abs()));
+        assert!(
+            peak > 0.05,
+            "decoded short CBR MP3 should be audible, peak={peak}"
+        );
+    }
+
+    #[test]
+    fn corrupt_mp3_claiming_huge_xing_frames_returns_error_without_oom() {
+        let mut mp3 = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/data/sine-stereo.mp3"
+        ))
+        .unwrap();
+        let tag_pos = mp3
+            .windows(4)
+            .position(|w| w == b"Info" || w == b"Xing")
+            .expect("fixture has Xing/Info tag");
+        // Ensure frames flag (bit 0) is set and patch frame count to u32::MAX (~4.9e12 samples).
+        mp3[tag_pos + 7] |= 0x01;
+        mp3[tag_pos + 8..tag_pos + 12].copy_from_slice(&u32::MAX.to_be_bytes());
+        let path = temp("hostile-xing.mp3", &mp3);
+        let err = describe(&path).expect_err("corrupt MP3 claiming huge frames must return Err");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    /// Reproduces Symphonia 0.5.5's `mpa: invalid main_data offset` quirk when a
+    /// trailing MPEG-1 stereo frame ends with a 0-bit final granule channel right at
+    /// `main_data.len() * 8` (observed on VCSL `Gong 2/hit_full2_loudest_ST.mp3` & `scrape1.mp3`):
+    /// preceding frames must decode audibly and the affected frame conceals cleanly as silence.
+    #[test]
+    fn mp3_conceals_single_packet_decode_error_without_dropping_sample() {
+        let mp3 = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/data/sine-stereo.mp3"
+        ))
+        .unwrap();
+        let id3_size = ((mp3[6] as usize & 0x7F) << 21)
+            | ((mp3[7] as usize & 0x7F) << 14)
+            | ((mp3[8] as usize & 0x7F) << 7)
+            | (mp3[9] as usize & 0x7F);
+        let first_frame = 10 + id3_size;
+        let first_hdr = parse_mp3_header(u32::from_be_bytes([
+            mp3[first_frame],
+            mp3[first_frame + 1],
+            mp3[first_frame + 2],
+            mp3[first_frame + 3],
+        ]))
+        .expect("fixture first frame");
+        let audio_start = first_frame + first_hdr.frame_bytes;
+        // Take 4 valid audio frames, then append a synthetic MPEG-1 stereo frame at
+        // the same rate/bitrate whose side info sums part2_3_length to exact main_data
+        // bit length with 0 bits left for gr1/ch1 (triggers `mpa: invalid main_data offset`).
+        let mut cursor = audio_start;
+        for _ in 0..4 {
+            let hdr = parse_mp3_header(u32::from_be_bytes([
+                mp3[cursor],
+                mp3[cursor + 1],
+                mp3[cursor + 2],
+                mp3[cursor + 3],
+            ]))
+            .expect("audio frame");
+            cursor += hdr.frame_bytes;
+        }
+        let mut bytes = mp3[audio_start..cursor].to_vec();
+        // Build a matching 128 kbps 44.1 kHz MPEG-1 Layer III stereo frame (417 bytes,
+        // 381 main_data bytes = 3048 bits): p23 = [1524, 1524, 0, 0] -> gr1/ch0 starts at 3048.
+        let hdr_word: u32 = 0xFFFB_9000; // MPEG-1 L3, no CRC, 128 kbps, 44.1 kHz, no pad, stereo
+        let bad_hdr = parse_mp3_header(hdr_word).expect("valid header");
+        let mut bad_frame = vec![0u8; bad_hdr.frame_bytes];
+        bad_frame[..4].copy_from_slice(&hdr_word.to_be_bytes());
+        // Pack 32-byte side info: 20 header bits (all 0), then 4x59-bit granule-channels
+        // with part2_3_length (top 12 bits of each 59-bit block) = [1524, 1524, 0, 0].
+        let mut side = 0u128;
+        let mut side_hi = 0u128;
+        let set_bits = |hi: &mut u128, lo: &mut u128, bit_off: usize, width: usize, val: u32| {
+            for b in 0..width {
+                let bit = (val >> (width - 1 - b)) & 1;
+                if bit != 0 {
+                    let pos = bit_off + b;
+                    if pos < 128 {
+                        *hi |= 1u128 << (127 - pos);
+                    } else {
+                        *lo |= 1u128 << (255 - pos);
+                    }
+                }
+            }
+        };
+        set_bits(&mut side_hi, &mut side, 20, 12, 1524);
+        set_bits(&mut side_hi, &mut side, 20 + 59, 12, 1524);
+        bad_frame[4..20].copy_from_slice(&side_hi.to_be_bytes());
+        bad_frame[20..36].copy_from_slice(&side.to_be_bytes());
+        bytes.extend(&bad_frame);
+
+        let path = temp("trailing-zero-part23.mp3", &bytes);
+        let desc = describe(&path).expect("MP3 must describe");
+        assert_eq!(desc.frames, 5 * 1152);
+        let (rate, pcm) = decode(&desc, 16_384).expect("single-packet DecodeError must conceal");
+        assert_eq!(rate, 44_100);
+        assert_eq!(pcm.len(), 5 * 1152);
+        let head_peak = pcm[..4 * 1152]
+            .iter()
+            .fold(0.0f32, |m, &[l, r]| m.max(l.abs()).max(r.abs()));
+        assert!(
+            head_peak > 0.05,
+            "valid frames before concealed packet must stay audible: {head_peak}"
+        );
+        let tail_peak = pcm[4 * 1152..]
+            .iter()
+            .fold(0.0f32, |m, &[l, r]| m.max(l.abs()).max(r.abs()));
+        assert_eq!(
+            tail_peak, 0.0,
+            "concealed frame must be zero-filled silence"
+        );
     }
 }

@@ -1,5 +1,5 @@
 //! Pure-Rust lightweight audio header and loop prober for WAV (RIFF/RF64),
-//! FLAC, AIFF/AIFC, and OGG/Vorbis.
+//! FLAC, AIFF/AIFC, OGG/Vorbis, and MP3.
 //!
 //! Reads only container headers and loop metadata using bounded, seek-based
 //! I/O — never decoding audio frames or allocating proportional to file size.
@@ -57,6 +57,14 @@ const MAX_SCANNED_LOOPS: usize = 16;
 const SMPL_PREFIX_BYTES: usize = 36 + 24 * MAX_SCANNED_LOOPS;
 const MAX_MARK_BYTES: usize = 65_536;
 const OGG_TAIL_SCAN_BYTES: u64 = 65_536;
+const MAX_ID3V2_TAGS: usize = 8;
+const MAX_MP3_SYNC_SCAN: usize = 16_384;
+const MAX_MP3_ESTIMATE_FRAMES: usize = 16;
+const MAX_MP3_ESTIMATE_BYTES: usize = 16_384;
+/// Matches `kontra-stream`'s `MAX_SAMPLE_FRAMES` (`(1 << 21) * 1024`).
+const MAX_MP3_FRAMES: u64 = (1u64 << 21) * 1024;
+const MAX_MP3_FRAMES_PER_BYTE: u64 = 8_192;
+const MP3_FRAME_SLACK: u64 = 65_536;
 
 macro_rules! ensure_data {
     ($cond:expr, $msg:expr) => {
@@ -110,12 +118,14 @@ pub fn probe_bytes(bytes: &[u8]) -> io::Result<AudioHeader> {
 
 /// Probes any positioned [`ReadAt`] source of `file_len` bytes.
 pub fn probe_read_at(reader: &dyn ReadAt, file_len: u64) -> io::Result<AudioHeader> {
-    match &read_arr::<4>(reader, file_len, 0)? {
+    let magic = read_arr::<4>(reader, file_len, 0)?;
+    match &magic {
         b"RIFF" => probe_wav(reader, file_len, false),
         b"RF64" => probe_wav(reader, file_len, true),
         b"fLaC" => probe_flac(reader, file_len),
         b"FORM" => probe_aiff(reader, file_len),
         b"OggS" => probe_ogg_vorbis(reader, file_len),
+        _ if is_mp3_magic(magic) => probe_mp3(reader, file_len),
         _ => Err(invalid_data("unsupported audio container magic")),
     }
 }
@@ -620,6 +630,287 @@ fn probe_ogg_vorbis(reader: &dyn ReadAt, file_len: u64) -> io::Result<AudioHeade
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Mp3FrameHeader {
+    mpeg1: bool,
+    version_bits: u8,
+    sample_rate: u32,
+    channels: u16,
+    samples_per_frame: u64,
+    frame_bytes: usize,
+    has_crc: bool,
+}
+
+impl Mp3FrameHeader {
+    fn side_info_len(self) -> usize {
+        match (self.mpeg1, self.channels) {
+            (true, 1) => 17,
+            (true, _) => 32,
+            (false, 1) => 9,
+            (false, _) => 17,
+        }
+    }
+
+    fn matches_stream(self, other: Self) -> bool {
+        self.version_bits == other.version_bits
+            && self.sample_rate == other.sample_rate
+            && self.channels == other.channels
+    }
+}
+
+fn is_mp3_magic(magic: [u8; 4]) -> bool {
+    magic.starts_with(b"ID3") || parse_mp3_frame_header(u32::from_be_bytes(magic)).is_some()
+}
+
+/// Parses a 32-bit big-endian MPEG-1/2/2.5 Layer III frame header.
+fn parse_mp3_frame_header(word: u32) -> Option<Mp3FrameHeader> {
+    const BITRATES_MPEG1_L3: [u32; 16] = [
+        0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0,
+    ];
+    const BITRATES_MPEG2_L3: [u32; 16] = [
+        0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0,
+    ];
+    const RATES_MPEG1: [u32; 3] = [44_100, 48_000, 32_000];
+    const RATES_MPEG2: [u32; 3] = [22_050, 24_000, 16_000];
+    const RATES_MPEG25: [u32; 3] = [11_025, 12_000, 8_000];
+
+    if (word >> 21) != 0x7FF {
+        return None;
+    }
+    let version_bits = ((word >> 19) & 0x3) as u8;
+    let layer_bits = (word >> 17) & 0x3;
+    // Layer III only (matches `symphonia` `mp3` feature).
+    if layer_bits != 0b01 || version_bits == 0b01 {
+        return None;
+    }
+    let has_crc = ((word >> 16) & 0x1) == 0;
+    let bitrate_idx = ((word >> 12) & 0xF) as usize;
+    let rate_idx = ((word >> 10) & 0x3) as usize;
+    let padding = ((word >> 9) & 0x1) as usize;
+    let channel_mode = (word >> 6) & 0x3;
+
+    let mpeg1 = version_bits == 0b11;
+    let bitrate_kbps = if mpeg1 {
+        *BITRATES_MPEG1_L3.get(bitrate_idx)?
+    } else {
+        *BITRATES_MPEG2_L3.get(bitrate_idx)?
+    };
+    if bitrate_kbps == 0 {
+        return None;
+    }
+    let sample_rate = match version_bits {
+        0b11 => *RATES_MPEG1.get(rate_idx)?,
+        0b10 => *RATES_MPEG2.get(rate_idx)?,
+        0b00 => *RATES_MPEG25.get(rate_idx)?,
+        _ => return None,
+    };
+    let channels = if channel_mode == 0b11 { 1 } else { 2 };
+    let (samples_per_frame, factor) = if mpeg1 {
+        (1152u64, 144u64)
+    } else {
+        (576u64, 72u64)
+    };
+    let frame_bytes =
+        ((factor * u64::from(bitrate_kbps) * 1000) / u64::from(sample_rate)) as usize + padding;
+    if frame_bytes < 4 {
+        return None;
+    }
+    Some(Mp3FrameHeader {
+        mpeg1,
+        version_bits,
+        sample_rate,
+        channels,
+        samples_per_frame,
+        frame_bytes,
+        has_crc,
+    })
+}
+
+fn skip_id3v2_tags(reader: &dyn ReadAt, file_len: u64) -> io::Result<u64> {
+    let mut pos = 0u64;
+    for _ in 0..MAX_ID3V2_TAGS {
+        if pos.saturating_add(10) > file_len {
+            break;
+        }
+        let hdr = read_arr::<10>(reader, file_len, pos)?;
+        if !hdr.starts_with(b"ID3") {
+            break;
+        }
+        let [_, _, _, ver_maj, ver_min, flags, s0, s1, s2, s3] = hdr;
+        ensure_data!(
+            ver_maj < 0xFF && ver_min < 0xFF && (s0 | s1 | s2 | s3) & 0x80 == 0,
+            "invalid ID3v2 header"
+        );
+        let body =
+            (u64::from(s0) << 21) | (u64::from(s1) << 14) | (u64::from(s2) << 7) | u64::from(s3);
+        let footer = if (flags & 0x10) != 0 { 10u64 } else { 0 };
+        let next = pos
+            .checked_add(10)
+            .and_then(|p| p.checked_add(body))
+            .and_then(|p| p.checked_add(footer))
+            .ok_or_else(|| invalid_data("ID3v2 tag size overflow"))?;
+        ensure_data!(next <= file_len, "ID3v2 tag extends past EOF");
+        pos = next;
+    }
+    Ok(pos)
+}
+
+fn has_id3v1_trailer(reader: &dyn ReadAt, file_len: u64, min_end: u64) -> bool {
+    if file_len < 128 || file_len - 128 < min_end {
+        return false;
+    }
+    read_arr::<3>(reader, file_len, file_len - 128).is_ok_and(|tag| &tag == b"TAG")
+}
+
+fn parse_mp3_xing_frames(frame: &[u8], hdr: Mp3FrameHeader) -> Option<u32> {
+    let base = 4 + hdr.side_info_len();
+    let offsets = if hdr.has_crc {
+        [base, base + 2]
+    } else {
+        [base, base]
+    };
+    for off in offsets {
+        let Some(tag) = frame.get(off..off + 4) else {
+            continue;
+        };
+        if tag != b"Xing" && tag != b"Info" {
+            continue;
+        }
+        let flags = be32(frame, off + 4)?;
+        if (flags & 0x1) != 0 {
+            return be32(frame, off + 8);
+        }
+    }
+    None
+}
+
+fn parse_mp3_vbri_frames(frame: &[u8]) -> Option<u32> {
+    if frame.get(36..40) != Some(b"VBRI".as_slice()) {
+        return None;
+    }
+    be32(frame, 50)
+}
+
+/// Parses an MP3 stream (optional ID3v2 prefix, MPEG Layer III sync, Xing/Info/VBRI or CBR estimate).
+fn probe_mp3(reader: &dyn ReadAt, file_len: u64) -> io::Result<AudioHeader> {
+    let start = skip_id3v2_tags(reader, file_len)?;
+    let scan_len = file_len.saturating_sub(start).min(MAX_MP3_SYNC_SCAN as u64) as usize;
+    ensure_data!(scan_len >= 4, "truncated MP3 stream");
+    let mut scan = vec![0u8; scan_len];
+    read_at(reader, file_len, start, &mut scan)?;
+
+    let mut found: Option<(u64, Mp3FrameHeader)> = None;
+    for i in 0..=scan_len.saturating_sub(4) {
+        if scan.get(i).copied() != Some(0xFF) {
+            continue;
+        }
+        let Some(word) = be32(&scan, i) else {
+            continue;
+        };
+        let Some(hdr) = parse_mp3_frame_header(word) else {
+            continue;
+        };
+        let frame_pos = start + i as u64;
+        let next_pos = frame_pos.saturating_add(hdr.frame_bytes as u64);
+        if next_pos > file_len {
+            continue;
+        }
+        // Strict sync validation: when bytes follow the first frame (and are not an ID3v1 trailer),
+        // require a matching MPEG Layer III header immediately after frame 1.
+        let id3v1_starts_here = file_len.saturating_sub(next_pos) == 128
+            && read_arr::<3>(reader, file_len, next_pos).is_ok_and(|t| &t == b"TAG");
+        if next_pos.saturating_add(4) <= file_len && !id3v1_starts_here {
+            let next_word = if let Some(w) = be32(&scan, i + hdr.frame_bytes) {
+                w
+            } else {
+                u32::from_be_bytes(read_arr::<4>(reader, file_len, next_pos)?)
+            };
+            let Some(next_hdr) = parse_mp3_frame_header(next_word) else {
+                continue;
+            };
+            if !hdr.matches_stream(next_hdr) {
+                continue;
+            }
+        }
+        found = Some((frame_pos, hdr));
+        break;
+    }
+
+    let (first_pos, first_hdr) =
+        found.ok_or_else(|| invalid_data("no valid MP3 frame header found"))?;
+    let mut first_frame = vec![0u8; first_hdr.frame_bytes];
+    read_at(reader, file_len, first_pos, &mut first_frame)?;
+
+    let tag_mpeg_frames = parse_mp3_xing_frames(&first_frame, first_hdr)
+        .or_else(|| parse_mp3_vbri_frames(&first_frame));
+
+    let frames = if let Some(mpeg_frames) = tag_mpeg_frames {
+        ensure_data!(mpeg_frames > 0, "MP3 VBR header declares zero frames");
+        u64::from(mpeg_frames)
+            .checked_mul(first_hdr.samples_per_frame)
+            .ok_or_else(|| invalid_data("MP3 frame count overflow"))?
+    } else {
+        let min_end = first_pos.saturating_add(first_hdr.frame_bytes as u64);
+        let audio_end = if has_id3v1_trailer(reader, file_len, min_end) {
+            file_len - 128
+        } else {
+            file_len
+        };
+        let audio_bytes = audio_end.saturating_sub(first_pos);
+        let mut cursor = first_pos;
+        let mut counted_frames = 0u64;
+        let mut counted_bytes = 0u64;
+        while counted_frames < MAX_MP3_ESTIMATE_FRAMES as u64
+            && counted_bytes < MAX_MP3_ESTIMATE_BYTES as u64
+            && cursor.saturating_add(4) <= audio_end
+        {
+            let word = u32::from_be_bytes(read_arr::<4>(reader, file_len, cursor)?);
+            let Some(hdr) = parse_mp3_frame_header(word) else {
+                break;
+            };
+            if !first_hdr.matches_stream(hdr)
+                || cursor.saturating_add(hdr.frame_bytes as u64) > audio_end
+            {
+                break;
+            }
+            counted_frames += 1;
+            counted_bytes += hdr.frame_bytes as u64;
+            cursor += hdr.frame_bytes as u64;
+        }
+        let est_mpeg_frames = if cursor >= audio_end {
+            counted_frames
+        } else if counted_bytes > 0 {
+            ((u128::from(audio_bytes) * u128::from(counted_frames)) / u128::from(counted_bytes))
+                as u64
+        } else {
+            1
+        };
+        est_mpeg_frames
+            .max(1)
+            .checked_mul(first_hdr.samples_per_frame)
+            .ok_or_else(|| invalid_data("MP3 frame count overflow"))?
+    };
+
+    ensure_data!(
+        frames > 0 && frames <= MAX_MP3_FRAMES,
+        "MP3 frame count out of bounds"
+    );
+    let max_plausible = file_len
+        .saturating_mul(MAX_MP3_FRAMES_PER_BYTE)
+        .saturating_add(MP3_FRAME_SLACK);
+    ensure_data!(
+        frames <= max_plausible,
+        "MP3 declared frames exceed plausible compression ratio"
+    );
+
+    Ok(AudioHeader {
+        sample_rate: first_hdr.sample_rate,
+        channels: first_hdr.channels,
+        frames,
+        loops: Vec::new(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1089,5 +1380,191 @@ mod tests {
         let hdr = probe_read_at(&counter, flac.len() as u64).unwrap();
         assert_eq!(hdr.frames, 12_345);
         assert!(counter.1.get() <= 260, "made {} reads", counter.1.get());
+    }
+
+    fn build_mp3_frame(
+        version_bits: u8,
+        bitrate_idx: u8,
+        rate_idx: u8,
+        padding: bool,
+        channel_mode: u8,
+        has_crc: bool,
+    ) -> Vec<u8> {
+        let word: u32 = (0x7FF << 21)
+            | (u32::from(version_bits) << 19)
+            | (0b01 << 17) // Layer III
+            | (u32::from(!has_crc) << 16)
+            | (u32::from(bitrate_idx) << 12)
+            | (u32::from(rate_idx) << 10)
+            | (u32::from(padding) << 9)
+            | (u32::from(channel_mode) << 6);
+        let parsed = parse_mp3_frame_header(word).expect("valid synthetic MP3 header");
+        let mut frame = vec![0u8; parsed.frame_bytes];
+        frame[..4].copy_from_slice(&word.to_be_bytes());
+        frame
+    }
+
+    fn build_id3v2(payload_len: usize, with_footer: bool) -> Vec<u8> {
+        let flags = if with_footer { 0x10 } else { 0x00 };
+        let version = if with_footer { 4u8 } else { 3u8 };
+        let mut tag = Vec::with_capacity(10 + payload_len + if with_footer { 10 } else { 0 });
+        tag.extend(b"ID3");
+        tag.push(version);
+        tag.push(0);
+        tag.push(flags);
+        tag.push(((payload_len >> 21) & 0x7F) as u8);
+        tag.push(((payload_len >> 14) & 0x7F) as u8);
+        tag.push(((payload_len >> 7) & 0x7F) as u8);
+        tag.push((payload_len & 0x7F) as u8);
+        tag.resize(10 + payload_len, 0x20);
+        if with_footer {
+            tag.extend(b"3DI");
+            tag.extend(&tag[3..10].to_vec());
+        }
+        tag
+    }
+
+    #[test]
+    fn probes_mp3_id3v2_cbr_and_id3v1_trailer() {
+        // Matches Gong 2/*.mp3 structure: ID3v2.3 + MPEG-1 Layer III 320 kbps 44.1 kHz Joint Stereo + ID3v1.
+        let mut mp3 = build_id3v2(4248, false);
+        for _ in 0..4 {
+            mp3.extend(build_mp3_frame(0b11, 14, 0, false, 0b01, false));
+        }
+        let mut id3v1 = vec![0u8; 128];
+        id3v1[..3].copy_from_slice(b"TAG");
+        mp3.extend(id3v1);
+
+        let hdr = probe_bytes(&mp3).unwrap();
+        assert_eq!(hdr.sample_rate, 44_100);
+        assert_eq!(hdr.channels, 2);
+        assert_eq!(hdr.frames, 4 * 1152);
+        assert!(hdr.loops.is_empty());
+    }
+
+    #[test]
+    fn probes_mp3_vbr_xing_and_vbri_and_mpeg2_mono() {
+        // ID3v2.4 with footer + Xing header declaring 25 MPEG-1 frames (28,800 samples).
+        let mut xing_mp3 = build_id3v2(64, true);
+        let mut xing_frame = build_mp3_frame(0b11, 9, 1, false, 0b00, false); // 48 kHz stereo
+        let off = 4 + 32;
+        xing_frame[off..off + 4].copy_from_slice(b"Xing");
+        xing_frame[off + 4..off + 8].copy_from_slice(&1u32.to_be_bytes());
+        xing_frame[off + 8..off + 12].copy_from_slice(&25u32.to_be_bytes());
+        xing_mp3.extend(&xing_frame);
+        xing_mp3.extend(build_mp3_frame(0b11, 9, 1, false, 0b00, false));
+        let hdr = probe_bytes(&xing_mp3).unwrap();
+        assert_eq!(
+            (hdr.sample_rate, hdr.channels, hdr.frames),
+            (48_000, 2, 25 * 1152)
+        );
+
+        // Raw MPEG-1 stereo with VBRI tag declaring 12 frames.
+        let mut vbri_frame = build_mp3_frame(0b11, 9, 0, false, 0b00, false);
+        vbri_frame[36..40].copy_from_slice(b"VBRI");
+        vbri_frame[50..54].copy_from_slice(&12u32.to_be_bytes());
+        let mut vbri_mp3 = vbri_frame;
+        vbri_mp3.extend(build_mp3_frame(0b11, 9, 0, false, 0b00, false));
+        let hdr = probe_bytes(&vbri_mp3).unwrap();
+        assert_eq!(
+            (hdr.sample_rate, hdr.channels, hdr.frames),
+            (44_100, 2, 12 * 1152)
+        );
+
+        // Raw MPEG-2 Layer III mono (22,050 Hz, 576 samples/frame), no ID3v2.
+        let mut mpeg2 = Vec::new();
+        for _ in 0..3 {
+            mpeg2.extend(build_mp3_frame(0b10, 8, 0, false, 0b11, false));
+        }
+        let hdr = probe_bytes(&mpeg2).unwrap();
+        assert_eq!(
+            (hdr.sample_rate, hdr.channels, hdr.frames),
+            (22_050, 1, 3 * 576)
+        );
+    }
+
+    #[test]
+    fn rejects_hostile_and_corrupt_mp3_headers() {
+        // Hostile Xing header claiming u32::MAX frames (~4.9 trillion samples) in a tiny file.
+        let mut hostile = build_mp3_frame(0b11, 9, 0, false, 0b00, false);
+        let off = 4 + 32;
+        hostile[off..off + 4].copy_from_slice(b"Xing");
+        hostile[off + 4..off + 8].copy_from_slice(&1u32.to_be_bytes());
+        hostile[off + 8..off + 12].copy_from_slice(&u32::MAX.to_be_bytes());
+        hostile.extend(build_mp3_frame(0b11, 9, 0, false, 0b00, false));
+        assert_eq!(
+            probe_bytes(&hostile).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // Zero frames declared in Xing header.
+        let mut zero_xing = build_mp3_frame(0b11, 9, 0, false, 0b00, false);
+        zero_xing[off..off + 4].copy_from_slice(b"Info");
+        zero_xing[off + 4..off + 8].copy_from_slice(&1u32.to_be_bytes());
+        zero_xing[off + 8..off + 12].copy_from_slice(&0u32.to_be_bytes());
+        assert_eq!(
+            probe_bytes(&zero_xing).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // ID3v2 followed by non-MP3 junk.
+        let mut id3_junk = build_id3v2(32, false);
+        id3_junk.extend(b"NOT_AN_MP3_STREAM_AT_ALL_1234567890");
+        assert!(probe_bytes(&id3_junk).is_err());
+
+        // Invalid synchsafe ID3v2 size byte (MSB set).
+        assert!(probe_bytes(b"ID3\x03\x00\x00\x80\x00\x00\x00\xff\xfb\x90\x00").is_err());
+
+        // Reserved MPEG version (0b01), reserved sample rate (0b11), free bitrate (0), Layer II.
+        assert!(parse_mp3_frame_header(0xFFEB_9000).is_none()); // version=01
+        assert!(parse_mp3_frame_header(0xFFFB_9C00).is_none()); // rate=11
+        assert!(parse_mp3_frame_header(0xFFFB_0000).is_none()); // bitrate=0
+        assert!(parse_mp3_frame_header(0xFFFD_9000).is_none()); // Layer II
+
+        // False sync bytes followed by random garbage (fails strict 2nd-frame sync check).
+        let mut false_sync = build_mp3_frame(0b11, 9, 0, false, 0b00, false);
+        false_sync.extend([0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC]);
+        assert!(probe_bytes(&false_sync).is_err());
+    }
+
+    #[test]
+    fn probe_mp3_does_not_read_middle_of_large_cbr_file() {
+        use std::cell::Cell;
+        use std::ops::Range;
+
+        struct CheckedSlice<'a> {
+            bytes: &'a [u8],
+            forbid: Range<u64>,
+            reads: Cell<usize>,
+        }
+        impl ReadAt for CheckedSlice<'_> {
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+                self.reads.set(self.reads.get() + 1);
+                let end = offset + buf.len() as u64;
+                assert!(
+                    end <= self.forbid.start || offset >= self.forbid.end,
+                    "read {offset}..{end} touched forbidden middle {:?}",
+                    self.forbid
+                );
+                self.bytes.read_at(offset, buf)
+            }
+        }
+
+        let mut mp3 = build_id3v2(256, false);
+        let frame = build_mp3_frame(0b11, 14, 0, false, 0b01, false); // 1044 bytes
+        for _ in 0..100 {
+            mp3.extend(&frame);
+        }
+        let forbid = 30_000u64..80_000u64;
+        let reader = CheckedSlice {
+            bytes: &mp3,
+            forbid,
+            reads: Cell::new(0),
+        };
+        let hdr = probe_read_at(&reader, mp3.len() as u64).unwrap();
+        assert_eq!(
+            (hdr.sample_rate, hdr.channels, hdr.frames),
+            (44_100, 2, 100 * 1152)
+        );
     }
 }
