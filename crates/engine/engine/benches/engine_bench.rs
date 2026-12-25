@@ -1,33 +1,88 @@
 //! Realistic full-engine simulation & diagnostic benchmark suite (Wave 10A).
 //!
 //! Run with:
-//! `cargo test --release -p kontra-engine --test engine_bench -- --ignored --nocapture`
+//! `cargo bench -p kontra-engine --bench engine_bench`
 
 #![allow(
     clippy::expect_used,
     clippy::unwrap_used,
     clippy::indexing_slicing,
     clippy::panic,
-    reason = "test and bench helpers outside #[test] fns; clippy.toml allows these in tests"
+    reason = "bench helpers; clippy.toml only relaxes these under cfg(test)"
 )]
-
-mod common;
 
 use std::hint::black_box;
 use std::sync::Arc;
 use std::time::Instant;
 
-use common::{
-    FMT as MONO_F32, RATE, cc_at as cc_event, off_at as note_off, on_at as note_on,
-    synthetic_ir_response as shared_ir_response,
-};
 use kontra_effects::Response;
 use kontra_engine::ir;
 use kontra_engine::{Bus, Control, Crossfade, Engine, Group, Plan, Timed, Zone};
-use kontra_events::Event;
+use kontra_events::{Event, HostNote, HostPattern};
 use kontra_kontakt_effects as kfx;
-use kontra_stream::{BlobKey, MemSource, Store, StoreConfig};
+use kontra_stream::{BlobKey, Encoding, MemSource, SampleFmt, Store, StoreConfig};
+use kontra_time::SampleTime;
 use kontra_voice::{Ahdsr, Loop, Region};
+
+const RATE: u32 = 48_000;
+const MONO_F32: SampleFmt = SampleFmt {
+    encoding: Encoding::F32,
+    channels: 1,
+};
+
+fn note_on(at: u64, key: u8, velocity: f64) -> Timed<Event> {
+    Timed {
+        at: SampleTime(at),
+        body: Event::NoteOn {
+            note: HostNote {
+                port: 0,
+                channel: 0,
+                key,
+                id: -1,
+                clap: true,
+            },
+            velocity,
+            tune: 0.0,
+        },
+    }
+}
+
+fn note_off(at: u64, key: u8) -> Timed<Event> {
+    Timed {
+        at: SampleTime(at),
+        body: Event::NoteOff(HostPattern {
+            port: 0,
+            channel: 0,
+            key: i32::from(key),
+            id: -1,
+            clap: true,
+        }),
+    }
+}
+
+fn cc_event(at: u64, controller: u8, value: u8) -> Timed<Event> {
+    Timed {
+        at: SampleTime(at),
+        body: Event::midi1(0xB0, controller, value),
+    }
+}
+
+fn shared_ir_response(seconds: f32, seed: u32) -> Response {
+    let frames = (RATE as f32 * seconds) as usize;
+    let mut left = Vec::with_capacity(frames);
+    let mut right = Vec::with_capacity(frames);
+    let mut sl = seed ^ 0x1234_5678;
+    let mut sr = seed ^ 0x9abc_def1;
+    for i in 0..frames {
+        let t = i as f32 / RATE as f32;
+        let env = (-3.5 * t).exp() * 0.06;
+        sl = sl.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        sr = sr.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        left.push(((sl as f32 / u32::MAX as f32) * 2.0 - 1.0) * env);
+        right.push(((sr as f32 / u32::MAX as f32) * 2.0 - 1.0) * env);
+    }
+    Response { left, right }
+}
 use kontra_voice::{
     Inharmonic, LEVELS, ModOsc, ModOscKind, PERIOD, Quality, Read, Shape, Shaper, Side, Table,
     Unit, Warp,
@@ -1162,9 +1217,7 @@ fn scenario_4_burst_and_steal_stress() -> BenchMetrics {
     )
 }
 
-#[test]
-#[ignore = "benchmark"]
-fn full_engine_realistic_suite() {
+fn main() {
     println!(
         "\nKONTRA Full-Engine Realistic Benchmark Suite (48 kHz, {} frames/block, {:.2} us budget, {} measured blocks)\n",
         BLOCK, BUDGET_US, MEASURED_BLOCKS

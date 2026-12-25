@@ -7,88 +7,10 @@
     clippy::panic
 )]
 
-use std::collections::HashMap;
-
-use kontra_engine::{ControlLook, Key, Page, Text};
-use kontra_face::{Face, Live, Looks};
+use kontra_face::mock::{MockControl, MockLooks};
+use kontra_face::{Face, Live};
 use kontra_lua::nui::{DragPhase, Modifiers};
 use kontra_ui_model as ui;
-
-struct MockControl {
-    value: i64,
-    pars: Vec<(i32, i32)>,
-    texts: Vec<(i32, Text)>,
-    generation: u32,
-}
-
-struct MockLooks {
-    page: Page,
-    controls: HashMap<i32, MockControl>,
-    cells: HashMap<usize, i64>,
-}
-
-impl MockLooks {
-    fn new(width: i32, height: i32) -> Self {
-        Self {
-            page: Page {
-                skin_offset: 0,
-                color: None,
-                height_rows: None,
-                height_px: Some(height),
-                width_px: Some(width),
-                performance: true,
-                title: Text::EMPTY,
-                wallpaper: Text::EMPTY,
-                wallpaper_frame: 0,
-                icon: Text::EMPTY,
-                icon_hide: 0,
-            },
-            controls: HashMap::new(),
-            cells: HashMap::new(),
-        }
-    }
-}
-
-impl Looks for MockLooks {
-    fn control_look(&self, _slot: u8, id: i32) -> Option<ControlLook<'_>> {
-        let c = self.controls.get(&id)?;
-        Some(ControlLook {
-            value: Some(c.value),
-            pars: &c.pars,
-            texts: &c.texts,
-            menu: &[],
-            generation: c.generation,
-        })
-    }
-
-    fn script_cell_in(&self, _slot: u8, n: usize) -> Option<i64> {
-        Some(self.cells.get(&n).copied().unwrap_or(0))
-    }
-
-    fn script_text_in(&self, _slot: u8, _n: usize) -> Option<&str> {
-        None
-    }
-
-    fn page(&self, _slot: u8) -> Option<&Page> {
-        Some(&self.page)
-    }
-
-    fn font(&self, _slot: u8, _id: i32) -> Option<&str> {
-        None
-    }
-
-    fn keys(&self) -> &[Key] {
-        &[]
-    }
-
-    fn pressed_support(&self) -> bool {
-        false
-    }
-
-    fn message(&self) -> &str {
-        ""
-    }
-}
 
 fn compile_nui(ksp: &str, main_nui: &str) -> (kontra_ksp::Script, Face) {
     let script = kontra_ksp::compile(ksp, &[]).expect("compile ksp");
@@ -178,7 +100,7 @@ fn bug6_indexed_ui_table_read_refresh_and_write_roundtrip() {
     mock.controls.insert(
         tbl_id,
         MockControl {
-            value: 0,
+            value: Some(0),
             pars: vec![],
             texts: vec![],
             generation: 1,
@@ -187,7 +109,7 @@ fn bug6_indexed_ui_table_read_refresh_and_write_roundtrip() {
     mock.controls.insert(
         scalar_id,
         MockControl {
-            value: 50,
+            value: Some(50),
             pars: vec![],
             texts: vec![],
             generation: 1,
@@ -284,7 +206,7 @@ fn bug7_named_arg_overlay_and_background_respect_alignment() {
     mock.controls.insert(
         cutoff_id,
         MockControl {
-            value: 500_000,
+            value: Some(500_000),
             pars: vec![],
             texts: vec![],
             generation: 1,
@@ -386,7 +308,7 @@ fn bug8_position_top_left_and_animator_step_bars() {
     mock.controls.insert(
         steps_id,
         MockControl {
-            value: 0,
+            value: Some(0),
             pars: vec![],
             texts: vec![],
             generation: 1,
@@ -564,7 +486,7 @@ fn bug10_lua_on_drag_gesture_and_double_tap_dispatch() {
     mock.controls.insert(
         tbl_id,
         MockControl {
-            value: 0,
+            value: Some(0),
             pars: vec![],
             texts: vec![],
             generation: 1,
@@ -573,7 +495,7 @@ fn bug10_lua_on_drag_gesture_and_double_tap_dispatch() {
     mock.controls.insert(
         reset_id,
         MockControl {
-            value: 800,
+            value: Some(800),
             pars: vec![],
             texts: vec![],
             generation: 1,
@@ -702,7 +624,7 @@ fn bug11_live_level_meters_drive_nui_reactive_updates() {
     mock.controls.insert(
         ml_id,
         MockControl {
-            value: 0,
+            value: Some(0),
             pars: vec![(par_ch, 0), (par_grp, -1), (par_gen, 0)],
             texts: vec![],
             generation: 1,
@@ -711,7 +633,7 @@ fn bug11_live_level_meters_drive_nui_reactive_updates() {
     mock.controls.insert(
         mr_id,
         MockControl {
-            value: 0,
+            value: Some(0),
             pars: vec![(par_ch, 1), (par_grp, -1), (par_gen, 0)],
             texts: vec![],
             generation: 1,
@@ -787,7 +709,7 @@ fn bug12_control_par_default_value_exposed_for_double_click_reset() {
     mock.controls.insert(
         bip_id,
         MockControl {
-            value: 900_000,
+            value: Some(900_000),
             pars: vec![(par_def, 500_000)],
             texts: vec![],
             generation: 1,
@@ -796,7 +718,7 @@ fn bug12_control_par_default_value_exposed_for_double_click_reset() {
     mock.controls.insert(
         unset_id,
         MockControl {
-            value: 100_000,
+            value: Some(100_000),
             pars: vec![],
             texts: vec![],
             generation: 1,

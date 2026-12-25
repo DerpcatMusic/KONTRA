@@ -75,4 +75,5 @@ png = "0.18"
 moose-test = { workspace = true }
 kontra-engine = { path = "../crates/engine/engine" }
 kontra-ksp = { path = "../crates/script/ksp" }
+kontra-lua = { path = "../crates/script/lua", features = ["alloc-audit"] }
 kontra-stream = { path = "../crates/engine/stream" }

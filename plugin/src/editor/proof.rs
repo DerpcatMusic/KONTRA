@@ -823,7 +823,7 @@ fn every_view_on_the_gpu_matches_the_cpu() {
 /// Run with:
 /// `KONTRA_EDIT_SHOT_DIR=/tmp/out KONTRA_EDIT_KONTAKT=... KONTRA_EDIT_UVI=... cargo test -p kontra-plugin --lib capture_edit_tab_pro_screenshots -- --ignored --nocapture`
 #[test]
-#[ignore]
+#[ignore = "manual Edit Tab Pro screenshot capture tool (KONTRA_EDIT_SHOT_DIR/KONTRA_EDIT_KONTAKT/KONTRA_EDIT_UVI)"]
 fn capture_edit_tab_pro_screenshots() {
     use kontra_host::state::{Saved, SavedPart};
     use kontra_protocol::edit::EditorPillar;

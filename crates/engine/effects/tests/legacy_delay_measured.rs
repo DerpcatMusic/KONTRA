@@ -10,6 +10,7 @@ use kontra_ir as ir;
 fn the_legacy_delay_matches_the_reference_render() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../../docs/re/engine/fx-measured/legacy-delay.tsv");
+    // anti-slop:allow-silent-return docs/re/ is stripped from public mirror DerpcatMusic/KONTRA
     let Ok(table) = std::fs::read_to_string(&path) else {
         return;
     };

@@ -74,6 +74,41 @@ thread_local! {
     /// This thread's audio-scope spills, so one audio thread's count is not
     /// moved by another's.
     static SPILLS: Cell<u64> = const { Cell::new(0) };
+    /// Thread-local allocation/deallocation counter active inside [`audit`].
+    #[cfg(feature = "alloc-audit")]
+    static AUDIT: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+#[cfg(feature = "alloc-audit")]
+#[inline]
+fn note_audit() {
+    let _ = AUDIT.try_with(|c| {
+        if let Some(n) = c.get() {
+            c.set(Some(n.saturating_add(1)));
+        }
+    });
+}
+
+/// Runs `f` while counting every allocation, reallocation, and deallocation
+/// performed on the current thread through [`Routed`].
+#[cfg(feature = "alloc-audit")]
+pub fn audit<R>(f: impl FnOnce() -> R) -> (R, u64) {
+    struct Guard(Option<u64>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let count = AUDIT.replace(self.0).unwrap_or(0);
+            if let Some(outer) = self.0 {
+                AUDIT.set(Some(outer.saturating_add(count)));
+            }
+        }
+    }
+
+    let prev = AUDIT.replace(Some(0));
+    let guard = Guard(prev);
+    let out = f();
+    let count = AUDIT.get().unwrap_or(0);
+    drop(guard);
+    (out, count)
 }
 
 fn mode() -> (Mode, usize) {
@@ -473,6 +508,8 @@ pub struct Routed;
 // and goes back to the one that owns its address with that layout.
 unsafe impl GlobalAlloc for Routed {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        #[cfg(feature = "alloc-audit")]
+        note_audit();
         let (m, n) = mode();
         if m != Mode::Off {
             if m == Mode::Audio {
@@ -498,6 +535,8 @@ unsafe impl GlobalAlloc for Routed {
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         if mode().0 == Mode::Off {
+            #[cfg(feature = "alloc-audit")]
+            note_audit();
             // SAFETY: as `alloc`.
             return unsafe { System.alloc_zeroed(layout) };
         }
@@ -511,6 +550,8 @@ unsafe impl GlobalAlloc for Routed {
     }
 
     unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
+        #[cfg(feature = "alloc-audit")]
+        note_audit();
         match NonNull::new(p).and_then(|block| Some((block, owner(p)?))) {
             Some((block, arena)) => {
                 let padded = padded_layout(layout);
@@ -532,6 +573,8 @@ unsafe impl GlobalAlloc for Routed {
         let owned = owner(p);
         let (m, n) = mode();
         if owned.is_none() && m == Mode::Off {
+            #[cfg(feature = "alloc-audit")]
+            note_audit();
             // SAFETY: the caller's contract, and `System` owns `p`.
             return unsafe { System.realloc(p, layout, new_size) };
         }
@@ -555,6 +598,8 @@ unsafe impl GlobalAlloc for Routed {
                 })
                 .flatten();
             if let Some(moved) = moved {
+                #[cfg(feature = "alloc-audit")]
+                note_audit();
                 if m == Mode::Audio {
                     crate::probe::alloc(new_size);
                 }

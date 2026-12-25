@@ -16,3 +16,7 @@ kontra-ir = { path = "../../model/ir" }
 kontra-ledger = { path = "../ledger" }
 kontra-plan = { path = "../plan" }
 kontra-time = { path = "../../base/time" }
+
+[[bench]]
+name = "racks_bench"
+harness = false

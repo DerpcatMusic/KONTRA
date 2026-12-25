@@ -13,3 +13,6 @@ kontra-dsp = { path = "../../dsp/registry" }
 kontra-ir = { path = "../../model/ir" }
 kontra-stream = { path = "../stream" }
 kontra-voice = { path = "../voice" }
+
+[dev-dependencies]
+kontra-kontakt-effects = { path = "../../format/kontakt-effects" }

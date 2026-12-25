@@ -1,12 +1,12 @@
 //! Phase B Lane 5 — UI Fidelity Proofs (MORF 2 primitives, UVI Lua UI, Kontakt KSP UI).
 #![allow(clippy::indexing_slicing, clippy::expect_used, clippy::unwrap_used)]
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use kontra_engine::{ControlLook, Key, Page, Text, WidgetLook};
-use kontra_face::{Face, Live, Looks, lua, perf_view, picture_meta};
+use kontra_engine::{Text, WidgetLook};
+use kontra_face::mock::{MockControl, MockLooks};
+use kontra_face::{Face, Live, lua, perf_view, picture_meta};
 use kontra_ksp::ControlKind;
 use kontra_ui_model as ui;
 use kontra_ui_pictures::Pictures;
@@ -442,51 +442,6 @@ fn nckp_perf_view_maps_file_selector_waveform_wavetable_xy_and_mouse_area() {
     assert_eq!(view.controls[3].name, "?pad");
 }
 
-struct MockControl {
-    pars: Vec<(i32, i32)>,
-    texts: Vec<(i32, Text)>,
-    generation: u32,
-}
-
-struct MockKspLooks {
-    page: Page,
-    controls: HashMap<i32, MockControl>,
-}
-
-impl Looks for MockKspLooks {
-    fn control_look(&self, _slot: u8, id: i32) -> Option<ControlLook<'_>> {
-        let c = self.controls.get(&id)?;
-        Some(ControlLook {
-            value: Some(0),
-            pars: &c.pars,
-            texts: &c.texts,
-            menu: &[],
-            generation: c.generation,
-        })
-    }
-    fn script_cell_in(&self, _slot: u8, _n: usize) -> Option<i64> {
-        Some(0)
-    }
-    fn script_text_in(&self, _slot: u8, _n: usize) -> Option<&str> {
-        None
-    }
-    fn page(&self, _slot: u8) -> Option<&Page> {
-        Some(&self.page)
-    }
-    fn font(&self, _slot: u8, _id: i32) -> Option<&str> {
-        None
-    }
-    fn keys(&self) -> &[Key] {
-        &[]
-    }
-    fn pressed_support(&self) -> bool {
-        false
-    }
-    fn message(&self) -> &str {
-        ""
-    }
-}
-
 #[test]
 fn live_refresh_updates_dynamic_parent_panel_z_layer_and_stores_nks_metadata() {
     let source = r#"
@@ -528,25 +483,11 @@ fn live_refresh_updates_dynamic_parent_panel_z_layer_and_stores_nks_metadata() {
     let p2_id = ui_id("$p2");
     let b_id = ui_id("$b");
 
-    let mut mock = MockKspLooks {
-        page: Page {
-            skin_offset: 0,
-            color: None,
-            height_rows: None,
-            height_px: Some(200),
-            width_px: Some(633),
-            performance: true,
-            title: Text::EMPTY,
-            wallpaper: Text::EMPTY,
-            wallpaper_frame: 0,
-            icon: Text::EMPTY,
-            icon_hide: 0,
-        },
-        controls: HashMap::new(),
-    };
+    let mut mock = MockLooks::new(633, 200);
     mock.controls.insert(
         p1_id,
         MockControl {
+            value: Some(0),
             pars: vec![(z_par, 1)],
             texts: vec![],
             generation: 1,
@@ -555,6 +496,7 @@ fn live_refresh_updates_dynamic_parent_panel_z_layer_and_stores_nks_metadata() {
     mock.controls.insert(
         p2_id,
         MockControl {
+            value: Some(0),
             pars: vec![(z_par, 5)],
             texts: vec![],
             generation: 1,
@@ -563,6 +505,7 @@ fn live_refresh_updates_dynamic_parent_panel_z_layer_and_stores_nks_metadata() {
     mock.controls.insert(
         b_id,
         MockControl {
+            value: Some(0),
             pars: vec![(parent_par, p1_id)],
             texts: vec![(nks_par, Text::from_str_cut("Filter").0)],
             generation: 1,

@@ -7,13 +7,15 @@
 //! `KONTRA_UVI_DUMP_EFFECTS` dumps only the effect side (buses, racks, slot
 //! models, knob routes, each group's inserts, diagnostics), which is what
 //! an effect-table rewrite can change and ~100× faster on large programs.
-//! Skipped when either variable is unset (CI has no vendor files).
+//! Run with:
+//! `KONTRA_UVI_DUMP=... KONTRA_UVI_DUMP_OUT=... cargo run -p kontra-format-uvi --example ir_dump`
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 
-#[test]
-fn dump_ir_of_installed_banks() {
+fn main() {
     let (Some(banks), Some(out)) = (
         std::env::var("KONTRA_UVI_DUMP").ok(),
         std::env::var_os("KONTRA_UVI_DUMP_OUT").map(PathBuf::from),

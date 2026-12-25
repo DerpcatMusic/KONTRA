@@ -18,3 +18,7 @@ kontra-stream = { path = "../stream" }
 smallvec = { workspace = true }
 moose-dsp = { workspace = true, features = ["fft"] }
 moose-grain = { workspace = true }
+
+[[bench]]
+name = "voice_bench"
+harness = false

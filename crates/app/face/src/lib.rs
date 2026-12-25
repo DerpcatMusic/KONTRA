@@ -28,6 +28,9 @@ pub mod komplete_ui;
 #[cfg(feature = "compat")]
 mod looks;
 pub mod lua;
+#[cfg(all(feature = "compat", any(test, feature = "test-util")))]
+#[doc(hidden)]
+pub mod mock;
 #[cfg(feature = "compat")]
 pub mod nks;
 #[cfg(feature = "compat")]
@@ -1337,98 +1340,7 @@ fn props<'a>(face: &'a Face, d: &'a Decl<'a>) -> Props<'a> {
 #[cfg(feature = "compat")]
 mod tests {
     use super::*;
-
-    struct MockLooks {
-        page: Page,
-        pars: HashMap<i32, Vec<(i32, i32)>>,
-        texts: HashMap<i32, Vec<(i32, kontra_engine::Text)>>,
-        values: HashMap<i32, i64>,
-        gens: HashMap<i32, u32>,
-    }
-
-    impl Default for MockLooks {
-        fn default() -> Self {
-            Self {
-                page: Page {
-                    skin_offset: 0,
-                    color: None,
-                    height_rows: None,
-                    height_px: None,
-                    width_px: None,
-                    performance: true,
-                    title: kontra_engine::Text::EMPTY,
-                    wallpaper: kontra_engine::Text::EMPTY,
-                    wallpaper_frame: 0,
-                    icon: kontra_engine::Text::EMPTY,
-                    icon_hide: 0,
-                },
-                pars: HashMap::new(),
-                texts: HashMap::new(),
-                values: HashMap::new(),
-                gens: HashMap::new(),
-            }
-        }
-    }
-
-    impl MockLooks {
-        fn set(&mut self, id: i32, par: i32, value: i32) {
-            let list = self.pars.entry(id).or_default();
-            if let Some((_, cur)) = list.iter_mut().find(|(p, _)| *p == par) {
-                *cur = value;
-            } else {
-                list.push((par, value));
-            }
-            *self.gens.entry(id).or_default() += 1;
-        }
-
-        fn set_text(&mut self, id: i32, par: i32, text: &str) {
-            let list = self.texts.entry(id).or_default();
-            let val = kontra_engine::Text::from_str_cut(text).0;
-            if let Some((_, cur)) = list.iter_mut().find(|(p, _)| *p == par) {
-                *cur = val;
-            } else {
-                list.push((par, val));
-            }
-            *self.gens.entry(id).or_default() += 1;
-        }
-
-        fn set_value(&mut self, id: i32, v: i64) {
-            self.values.insert(id, v);
-        }
-    }
-
-    impl Looks for MockLooks {
-        fn control_look(&self, _slot: u8, id: i32) -> Option<ControlLook<'_>> {
-            Some(ControlLook {
-                value: self.values.get(&id).copied(),
-                pars: self.pars.get(&id).map_or(&[], Vec::as_slice),
-                texts: self.texts.get(&id).map_or(&[], Vec::as_slice),
-                menu: &[],
-                generation: self.gens.get(&id).copied().unwrap_or(0),
-            })
-        }
-        fn script_cell_in(&self, _slot: u8, _n: usize) -> Option<i64> {
-            None
-        }
-        fn script_text_in(&self, _slot: u8, _n: usize) -> Option<&str> {
-            None
-        }
-        fn page(&self, _slot: u8) -> Option<&Page> {
-            Some(&self.page)
-        }
-        fn font(&self, _slot: u8, _id: i32) -> Option<&str> {
-            None
-        }
-        fn keys(&self) -> &[kontra_engine::Key] {
-            &[]
-        }
-        fn pressed_support(&self) -> bool {
-            false
-        }
-        fn message(&self) -> &str {
-            ""
-        }
-    }
+    use crate::mock::MockLooks;
 
     fn par_id(face: &Face, name: &str) -> i32 {
         if let Some(v) = kontra_ksp::constant(name) {

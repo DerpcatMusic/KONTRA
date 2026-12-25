@@ -578,7 +578,6 @@ fn right_click_opens_context_swap_menu_and_selection_emits_rebuild() {
 }
 
 #[test]
-#[ignore = "MORF2-GAP(render): ElKind::Image painting not yet implemented in morf-next"]
 fn hovering_solid_drum_renders_highlight_overlay() {
     let (mut tree, mut pics) = overlapping_kit();
     let mut morf_ui = ui();

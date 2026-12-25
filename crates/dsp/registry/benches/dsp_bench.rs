@@ -1,7 +1,7 @@
 //! Reproducible DSP kernel benchmark suite (48 kHz, 256-frame blocks).
 //!
 //! Run in release mode:
-//! `build-slot cargo test --manifest-path plugins/kontra/Cargo.toml -p kontra-dsp --release --test dsp_bench -- --ignored --nocapture`
+//! `build-slot cargo bench --manifest-path plugins/kontra/Cargo.toml -p kontra-dsp --bench dsp_bench`
 
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
@@ -67,9 +67,7 @@ fn bench_kernel(label: &str, blocks: usize, mut f: impl FnMut(&mut [[f32; 2]])) 
     );
 }
 
-#[test]
-#[ignore = "benchmark"]
-fn dsp_kernel_suite() {
+fn main() {
     println!("\n=== KONTRA DSP KERNEL BENCHMARK (48 kHz, 256-frame blocks) ===");
 
     // Core & EQ

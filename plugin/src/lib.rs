@@ -3295,13 +3295,37 @@ mod headless_restore_tests {
     }
 }
 
-#[cfg(all(test, feature = "rt-paranoid"))]
+#[cfg(test)]
 mod reset_realtime_tests {
     #[test]
     fn reset_is_realtime_after_prepare() {
-        moose_test::assert_reset_realtime::<moose::Lifecycle<super::Kontra>, f32>(
-            &super::KontraParams::default(),
-            &moose::prelude::AudioConfig::new(48_000.0, 512),
-        );
+        let params = super::KontraParams::default();
+        let config = moose::prelude::AudioConfig::new(48_000.0, 512);
+        #[cfg(feature = "rt-paranoid")]
+        moose_test::assert_reset_realtime::<moose::Lifecycle<super::Kontra>, f32>(&params, &config);
+        #[cfg(not(feature = "rt-paranoid"))]
+        {
+            use moose::prelude::{InitContext, Plugin as _};
+
+            // Prove the Routed global allocator audit hook is live (non-vacuous).
+            let (_, probe_ops) = kontra_lua::alloc::audit(|| {
+                let b = std::hint::black_box(Box::new([0u8; 64]));
+                drop(b);
+            });
+            assert!(
+                probe_ops >= 2,
+                "Routed alloc audit hook must observe alloc + dealloc (got {probe_ops})"
+            );
+
+            let mut dsp = super::Kontra::activate(&params, &config, &InitContext::new(None))
+                .expect("activate failed");
+            let ((), violations) = kontra_lua::alloc::audit(|| {
+                super::Kontra::reset(&mut dsp, &params);
+            });
+            assert_eq!(
+                violations, 0,
+                "reset allocated or freed {violations} time(s) after activate at {config:?}; size buffers in activate"
+            );
+        }
     }
 }

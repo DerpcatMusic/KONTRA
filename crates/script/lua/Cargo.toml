@@ -22,3 +22,6 @@ rlsf = "0.2.3"
 routed-allocator = []
 # Legacy opt-out flag kept as a no-op for downstream feature wiring (e.g. heap-profile).
 system-allocator = []
+# Purely additive: counts allocations/deallocations on threads inside `alloc::audit`
+# while keeping `Routed` installed. Enabled only via dev-dependencies in test crates.
+alloc-audit = []

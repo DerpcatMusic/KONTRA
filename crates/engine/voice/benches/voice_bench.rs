@@ -1,21 +1,24 @@
 //! Reproducible high-polyphony voice & synthesis benchmarks (48 kHz).
 //!
 //! Run in release mode:
-//! `build-slot cargo test --manifest-path plugins/kontra/Cargo.toml -p kontra-voice --release --test voice_bench -- --ignored --nocapture`
+//! `build-slot cargo bench --manifest-path plugins/kontra/Cargo.toml -p kontra-voice --bench voice_bench`
 
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
-
-mod common;
 
 use std::hint::black_box;
 use std::sync::Arc;
 use std::time::Instant;
 
-use common::{RATE, STEREO_FMT as STEREO_F32};
-use kontra_stream::{BlobKey, MemSource, Store, StoreConfig, StreamClient};
+use kontra_stream::{BlobKey, Encoding, MemSource, SampleFmt, Store, StoreConfig, StreamClient};
 use kontra_voice::{
     Ahdsr, Granular, GranularSpec, LEVELS, Loop, ModOsc, OscWave, Oscillator, Quality, Read,
     Region, SIZE, Scratch, Table, Voice, VoiceStart, Warp,
+};
+
+const RATE: u32 = 48_000;
+const STEREO_F32: SampleFmt = SampleFmt {
+    encoding: Encoding::F32,
+    channels: 2,
 };
 
 fn stereo_sine_region(store: &mut Store, name: &str, frames: u64, looped: bool) -> Region {
@@ -150,9 +153,7 @@ fn bench_polyphony(
     );
 }
 
-#[test]
-#[ignore = "benchmark"]
-fn voice_polyphony_suite() {
+fn main() {
     let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
     let region_loop = stereo_sine_region(&mut store, "bench-loop", 65_536, true);
     let region_wt = wavetable_region(&mut store);

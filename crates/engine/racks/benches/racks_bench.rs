@@ -1,7 +1,7 @@
 //! Reproducible rack & audio graph benchmarks (48 kHz, 256-frame blocks).
 //!
 //! Run in release mode:
-//! `build-slot cargo test --manifest-path plugins/kontra/Cargo.toml -p kontra-racks --release --test racks_bench -- --ignored --nocapture`
+//! `build-slot cargo bench --manifest-path plugins/kontra/Cargo.toml -p kontra-racks --bench racks_bench`
 
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
@@ -160,9 +160,7 @@ fn bench(label: &str, blocks: usize, mut f: impl FnMut()) {
     );
 }
 
-#[test]
-#[ignore = "benchmark"]
-fn racks_and_graph_suite() {
+fn main() {
     println!("\n=== KONTRA RACKS & GRAPH BENCHMARK (48 kHz, 256-frame blocks) ===");
     let src = test_signal();
     let silence = vec![[0.0f32; 2]; BLOCK];

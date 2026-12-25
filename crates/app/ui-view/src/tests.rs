@@ -37,7 +37,6 @@ fn paint(ui: &mut Ui, el: El, w: u16, h: u16) -> Vec<[u8; 4]> {
 }
 
 #[test]
-#[ignore = "MORF2-GAP: pixel parity waits on the image element and layer opacity"]
 fn stock_atlas_label_uses_the_authored_left_inset() {
     let glyph = Arc::new(Image::rgba(1, 1, vec![255; 4]).unwrap());
     let glyphs: kontra_ui_pictures::Glyphs = vec![glyph; 256].into();
@@ -60,7 +59,6 @@ fn stock_atlas_label_uses_the_authored_left_inset() {
 }
 
 #[test]
-#[ignore = "MORF2-GAP: pixel parity waits on the image element and layer opacity"]
 fn a_centred_atlas_label_sits_one_pixel_right_of_the_middle() {
     let glyph = Arc::new(Image::rgba(2, 1, vec![255; 8]).unwrap());
     let glyphs: kontra_ui_pictures::Glyphs = vec![glyph; 256].into();
@@ -212,7 +210,7 @@ fn settle(ui: &mut Ui, tree: &Interface, pictures: &mut Pictures, scale: f64) ->
 }
 
 #[test]
-#[ignore = "MORF2-GAP: pixel parity waits on the image element and layer opacity"]
+#[ignore = "MORF2-GAP(render): sRGB/u8 rounding yields [127,127,127,255] instead of [128,128,128,255]"]
 fn a_page_draws_its_wallpaper_from_the_skin_offset_and_a_knob_at_its_value() {
     let (mut tree, wall, knob) = tree();
     let mut ui = crate::ui();
@@ -284,7 +282,6 @@ fn a_resizable_wallpaper_is_not_squeezed_into_a_smaller_page() {
 }
 
 #[test]
-#[ignore = "MORF2-GAP: pixel parity waits on the image element and layer opacity"]
 fn a_kontra_page_draws_its_controls_on_the_wallpaper_without_their_pictures() {
     let (tree, wall, knob) = tree();
     let mut ui = crate::ui();
@@ -314,7 +311,6 @@ fn a_kontra_page_draws_its_controls_on_the_wallpaper_without_their_pictures() {
 /// A wordless button's picture is its label (an icon): KONTRA keeps it
 /// rather than draw a blank stock button.
 #[test]
-#[ignore = "MORF2-GAP(render): pixel parity waits on PaintCmd::Image in render lane"]
 fn a_kontra_page_keeps_a_wordless_buttons_picture() {
     let (mut tree, wall, knob) = tree();
     tree.widgets[0].kind = Kind::Button { momentary: false };
@@ -599,7 +595,7 @@ fn a_script_switch_with_no_picture_draws_kontakts_stock_button() {
 /// A switch picture of any frame count sits one pixel right and down in its
 /// face, drawn whole (Kontakt 8, probed at 100 % and 150 %).
 #[test]
-#[ignore = "MORF2-GAP: pixel parity waits on the image element and layer opacity"]
+#[ignore = "MORF2-GAP(render): sRGB/u8 rounding yields [127,127,127,255] instead of [128,128,128,255] on page corner"]
 fn a_switch_picture_sits_one_pixel_in() {
     let mut tree = Interface::default();
     let mut face = Page {
@@ -644,7 +640,6 @@ fn a_switch_picture_sits_one_pixel_in() {
 /// A label in a library picture font draws that font's glyph pixels, not
 /// an outline face (Shreddage's RoadGeek FX labels).
 #[test]
-#[ignore = "MORF2-GAP(render): pixel parity waits on PaintCmd::Image in render lane"]
 fn a_picture_font_label_draws_its_glyphs() {
     // 256 one-pixel glyphs under a row of red markers; 'A' is green.
     let mut rgba = vec![[255, 0, 0, 255]; 256];
@@ -716,7 +711,7 @@ fn kontra_draws_a_picture_slider_even_when_its_background_is_hidden() {
 }
 
 #[test]
-#[ignore = "MORF2-GAP(kit): stock knob vertical gradient waits on kit gradient token"]
+#[ignore = "MORF2-GAP(kit): stock knob vertical gradient token unimplemented (upper=58, lower=58)"]
 fn original_stock_knob_has_a_lit_upper_ring_and_shadow_below() {
     let mut tree = Interface {
         stock_skin: model::StockSkin::Kontakt,
@@ -1029,7 +1024,7 @@ fn only_a_script_label_draws_kontakts_bare_label_face() {
 /// device-scaled pixels as they are: its edges sit on whole pixels, so the
 /// renderer never filters it a second time at a half-pixel offset.
 #[test]
-#[ignore = "MORF2-GAP: pixel parity waits on the image element and layer opacity"]
+#[ignore = "MORF2-GAP(render): 1.5x zoom resampling off by 1 LSB (20 vs 19)"]
 fn a_picture_lands_on_whole_pixels_at_every_zoom() {
     let row: Vec<u8> = (0..8)
         .flat_map(|i| if i % 2 == 0 { [255; 4] } else { [0, 0, 0, 255] })
@@ -1096,7 +1091,7 @@ fn a_pixel_font_at_50_percent_averages_each_pair_of_pixels() {
 /// A stock XY pad as Kontakt 8 draws one (probe/xy.ksp at 100 %): the
 /// frame line 7 in, the active cursor filled, the other hollow, y up.
 #[test]
-#[ignore = "MORF2-GAP: pixel parity waits on the image element and layer opacity"]
+#[ignore = "MORF2-GAP(render): sRGB/u8 rounding on #787878 active cursor yields 119 instead of 120"]
 fn a_stock_xy_pad_draws_its_frame_and_cursors_where_kontakt_does() {
     let mut tree = Interface {
         stock_skin: model::StockSkin::Kontakt,
@@ -1306,7 +1301,7 @@ fn state_styles_select_on_hover_and_pressed_fonts_with_fallback() {
 }
 
 #[test]
-#[ignore = "MORF2-GAP: pixel parity waits on the image element and layer opacity"]
+#[ignore = "MORF2-GAP(text): unspecified switch caption fallback size renders 1 ink row instead of 8"]
 fn pictureless_switch_caption_uses_the_selected_state_size() {
     let mut tree = Interface {
         stock_skin: model::StockSkin::Kontakt,
@@ -1404,7 +1399,7 @@ fn pressed_button_shifts_caption_only_when_text_shift_on_press_is_enabled() {
 }
 
 #[test]
-#[ignore = "MORF2-GAP: pixel parity waits on the image element and layer opacity"]
+#[ignore = "MORF2-GAP(render): dimmed bipolar bar alpha-blends to [85,31,46,255] outside expected sRGB range"]
 fn kontakt_table_honors_steps_shown_bipolar_colors_hide_bg_and_picture() {
     let mut tree = Interface {
         table_style: model::TableStyle::KONTAKT,
@@ -1532,7 +1527,6 @@ fn stock_menu_respects_menu_arrow_flag() {
 }
 
 #[test]
-#[ignore = "MORF2-GAP: pixel parity waits on the image element and layer opacity"]
 fn style_font_and_value_y_invalidate_memo_and_table_columns_align_to_steps_shown() {
     let mut tree = Interface {
         stock_skin: model::StockSkin::Kontakt,
@@ -1751,7 +1745,6 @@ fn kontra_writes_the_word_a_left_out_picture_spelled() {
 /// Strings' "volume"). KONTRA's dial takes the slider's place in that order
 /// and paints no face: the label still shows through.
 #[test]
-#[ignore = "MORF2-GAP: pixel parity waits on the image element and layer opacity"]
 fn kontra_dial_leaves_what_paints_under_it_visible() {
     let (mut tree, wall, knob) = tree();
     tree.widgets[0].kind = Kind::Slider {
@@ -1800,7 +1793,7 @@ fn kontra_dial_leaves_what_paints_under_it_visible() {
 /// KONTRA's fader thumb is an outline, so a label painted under the
 /// control (Analog Strings' "tune") stays readable through it.
 #[test]
-#[ignore = "MORF2-GAP: pixel parity waits on the image element and layer opacity"]
+#[ignore = "MORF2-GAP(kit): fader thumb fill composites [237,159,159,255] over background instead of leaving [255,0,0,255] visible"]
 fn kontra_fader_thumb_leaves_what_paints_under_it_visible() {
     let (mut tree, wall, knob) = tree();
     tree.widgets[0].kind = Kind::Slider {
@@ -1910,7 +1903,7 @@ fn stock_button_and_menu_words_follow_their_text_alignment() {
 /// A script label's face is black at half alpha over the page (the reference
 /// 8.13, tools/ksp-ui text page): #777671 on the default page, dark red on red.
 #[test]
-#[ignore = "MORF2-GAP: pixel parity waits on the image element and layer opacity"]
+#[ignore = "MORF2-GAP(render): label face alpha darkening composites to [186,34,21] instead of r in 120..=132"]
 fn a_label_face_darkens_what_lies_under_it() {
     let mut tree = Interface {
         stock_skin: model::StockSkin::Kontakt,
