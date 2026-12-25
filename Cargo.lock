@@ -1921,6 +1921,11 @@ dependencies = [
  "kontra-ui-view",
  "morf",
  "morf-kit",
+ "morf-kit-controls",
+ "morf-kit-curve",
+ "morf-kit-data",
+ "morf-kit-entry",
+ "morf-kit-mod",
  "morf-kit-overlay",
  "morf-kit-shell",
  "png",
@@ -2554,6 +2559,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "morf-kit-curve"
+version = "2.0.0"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#b81cde9fec909282fccf06ca93161cf5b867d0c0"
+dependencies = [
+ "morf",
+ "morf-kit",
+]
+
+[[package]]
 name = "morf-kit-data"
 version = "2.0.0"
 source = "git+https://github.com/Matari-Audio/MORF?branch=v2#b81cde9fec909282fccf06ca93161cf5b867d0c0"
@@ -2570,6 +2584,15 @@ dependencies = [
  "morf",
  "morf-kit",
  "morf-kit-controls",
+]
+
+[[package]]
+name = "morf-kit-mod"
+version = "2.0.0"
+source = "git+https://github.com/Matari-Audio/MORF?branch=v2#b81cde9fec909282fccf06ca93161cf5b867d0c0"
+dependencies = [
+ "morf",
+ "morf-kit",
 ]
 
 [[package]]

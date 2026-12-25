@@ -64,8 +64,10 @@ morf = { git = "https://github.com/Matari-Audio/MORF", branch = "v2", version = 
 moose-morf = { git = "https://github.com/Matari-Audio/MORF", branch = "v2", version = "2", features = ["vulkan-ffi", "d3d11-ffi"] }
 morf-kit = { git = "https://github.com/Matari-Audio/MORF", branch = "v2", version = "2" }
 morf-kit-controls = { git = "https://github.com/Matari-Audio/MORF", branch = "v2", version = "2" }
+morf-kit-curve = { git = "https://github.com/Matari-Audio/MORF", branch = "v2", version = "2" }
 morf-kit-data = { git = "https://github.com/Matari-Audio/MORF", branch = "v2", version = "2" }
 morf-kit-entry = { git = "https://github.com/Matari-Audio/MORF", branch = "v2", version = "2" }
+morf-kit-mod = { git = "https://github.com/Matari-Audio/MORF", branch = "v2", version = "2" }
 morf-kit-overlay = { git = "https://github.com/Matari-Audio/MORF", branch = "v2", version = "2" }
 morf-kit-shell = { git = "https://github.com/Matari-Audio/MORF", branch = "v2", version = "2" }
 morf-native-dialog = { git = "https://github.com/Matari-Audio/MORF", branch = "v2", version = "2" }

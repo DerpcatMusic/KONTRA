@@ -16,6 +16,11 @@ kontra-ui-pictures = { path = "../ui-pictures" }
 kontra-ui-view = { path = "../ui-view" }
 morf = { workspace = true }
 morf-kit = { workspace = true }
+morf-kit-controls = { workspace = true }
+morf-kit-curve = { workspace = true }
+morf-kit-data = { workspace = true }
+morf-kit-entry = { workspace = true }
+morf-kit-mod = { workspace = true }
 morf-kit-overlay = { workspace = true }
 morf-kit-shell = { workspace = true }
 
