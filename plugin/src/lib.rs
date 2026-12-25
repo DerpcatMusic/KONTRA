@@ -990,15 +990,7 @@ pub(crate) fn save_manual_bpm(bpm: f32) {
     let Some(path) = manual_bpm_file() else {
         return;
     };
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
-    if std::fs::write(&temp, format!("{bpm:.0}\n")).is_ok()
-        && std::fs::rename(&temp, &path).is_err()
-    {
-        let _ = std::fs::remove_file(&temp);
-    }
+    let _ = moose::core::file::write(&path, format!("{bpm:.0}\n"));
 }
 
 /// Fingerprint of rack part script/view revisions for gating `macros::declare`.

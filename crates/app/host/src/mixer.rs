@@ -8,6 +8,7 @@
 use std::collections::HashSet;
 
 use crate::state::{MixerEdit, SavedRack};
+use kontra_engine::edit::effect_kind_name;
 use kontra_engine::{Plan, ir};
 use kontra_protocol::BUSES;
 use kontra_protocol::mixer::{
@@ -927,7 +928,7 @@ fn collect_send_taps(
                     insert_slot,
                     send_slot,
                 },
-                name: effect_name(&dest_fx.kind).to_owned(),
+                name: effect_kind_name(&dest_fx.kind).to_owned(),
                 level_db: linear_to_db(level),
                 post_fader: true,
             });
@@ -966,7 +967,7 @@ fn slots(effects: &[Option<ir::Effect>]) -> Vec<InsertSlot> {
             Some(match fx {
                 Some(e) => InsertSlot {
                     slot,
-                    name: effect_name(&e.kind).to_owned(),
+                    name: effect_kind_name(&e.kind).to_owned(),
                     bypassed: e.bypass,
                     params: crate::channel_mixer::reflect_slot_params(e),
                     ..InsertSlot::default()
@@ -997,68 +998,5 @@ fn linear_to_db(gain: f32) -> f32 {
         FLOOR_DB
     } else {
         (20.0 * gain.log10()).clamp(FLOOR_DB, CEIL_DB)
-    }
-}
-
-/// Human-readable neutral name for an IR effect kind.
-#[must_use]
-pub fn effect_name(kind: &ir::EffectKind) -> &'static str {
-    match kind {
-        ir::EffectKind::Gain(_) => "Gain",
-        ir::EffectKind::Invert { .. } => "Invert",
-        ir::EffectKind::Stereo { .. } => "Stereo",
-        ir::EffectKind::Matrix(_) => "Matrix",
-        ir::EffectKind::Eq(_) => "EQ",
-        ir::EffectKind::EqPass { .. } => "Console EQ",
-        ir::EffectKind::Filter(_) => "Filter",
-        ir::EffectKind::Formant(_) => "Formant",
-        ir::EffectKind::Cascade(_) => "Cascade Filter",
-        ir::EffectKind::Clocked(_) => "Clocked Filter",
-        ir::EffectKind::Shaper(_) => "Shaper",
-        ir::EffectKind::Crush(_) => "Lo-Fi",
-        ir::EffectKind::Overdrive(_) => "Overdrive",
-        ir::EffectKind::Clipper(_) => "Clipper",
-        ir::EffectKind::RingMod(_) => "Ring Mod",
-        ir::EffectKind::Sends(_) => "Send Levels",
-        ir::EffectKind::Convolution { .. } => "Convolution",
-        ir::EffectKind::Reverb(_) => "Reverb",
-        ir::EffectKind::Compressor(_) => "Compressor",
-        ir::EffectKind::Strip(_) => "Channel Strip",
-        ir::EffectKind::Limiter(_) => "Limiter",
-        ir::EffectKind::Delay(_) => "Delay",
-        ir::EffectKind::Scanner(_) => "Vibrato",
-        ir::EffectKind::Shifter(_) => "Pitch Delay",
-        ir::EffectKind::Phaser(_) => "Phaser",
-        ir::EffectKind::Notches(_) => "Phaser",
-        ir::EffectKind::Ensemble(_) => "Chorus",
-        ir::EffectKind::CombBank(_) => "Flanger",
-        ir::EffectKind::Comb(_) => "Comb",
-        ir::EffectKind::Transient(_) => "Transient",
-        ir::EffectKind::Rotary(_) => "Rotary",
-        ir::EffectKind::Gater(_) => "Gater",
-        ir::EffectKind::BeatMasher(_) => "Beat Masher",
-        ir::EffectKind::BeatSlicer(_) => "Beat Slicer",
-        ir::EffectKind::ReverseGrain(_) => "Reverse Grain",
-        ir::EffectKind::TransposeStretch(_) => "Pitch Stretch",
-        ir::EffectKind::DualDelay(_) => "Dual Delay",
-        ir::EffectKind::StereoDetune(_) => "Detune",
-        ir::EffectKind::Wah(_) => "Wah",
-        ir::EffectKind::AmpStack(_) => "Amp",
-        ir::EffectKind::Cabinet(_) => "Cabinet",
-        ir::EffectKind::ColorSat(_) => "Saturator",
-        ir::EffectKind::SpectralMorph(_) => "Spectral Morph",
-        ir::EffectKind::Gate(_) => "Gate",
-        ir::EffectKind::AutoWah(_) => "Auto-Wah",
-        ir::EffectKind::Tremolo(_) => "Tremolo",
-        ir::EffectKind::MultibandComp(_) => "Multiband Comp",
-        ir::EffectKind::ReverbDelight(_) => "Combo Reverb",
-        ir::EffectKind::SurroundPanner(_) => "Surround Panner",
-        ir::EffectKind::Superfast100(_) => "High-Gain Amp",
-        ir::EffectKind::Chainsaw(_) => "Chainsaw",
-        ir::EffectKind::EpPreamps(_) => "EP Preamp",
-        ir::EffectKind::Fuzz(_) => "Fuzz",
-        ir::EffectKind::BigFuzz(_) => "Big Fuzz",
-        ir::EffectKind::Other => "Effect",
-        ir::EffectKind::OtherWet => "Wet Effect",
     }
 }

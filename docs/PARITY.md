@@ -4393,7 +4393,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | done | `uvi.par.ARP4023.OPA_Saturation` | ARP4023.OPA_Saturation | [filters.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/models/filters.rs) | #878 | 2026-12-13 | law ✓ range ✗ acts ✓ |
 | done | `uvi.par.ARP4023.OTA_Saturation` | ARP4023.OTA_Saturation | [filters.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/models/filters.rs) | #878 | 2026-12-13 | law ✓ range ✗ acts ✓ |
 | done | `uvi.par.ARP4023.Oversampling` | ARP4023.Oversampling | [ignored.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/ignored.rs) |  |  | law ✓ range ✗ acts ✓ |
-| tested | `uvi.par.ARP4023.Q` | ARP4023.Q | [keys.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/keys.rs) |  |  | law ✓ range ✓ acts ✓ |
+| tested | `uvi.par.ARP4023.Q` | ARP4023.Q | [digital_eq.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/digital_eq.rs) | #308 | 2026-11-25 | law ✓ range ✓ acts ✓ |
 | done | `uvi.par.ARP4023.VoltageReference` | ARP4023.VoltageReference | [filters.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/models/filters.rs) | #878 | 2026-12-13 | law ✓ range ✗ acts ✓ |
 | missing | `uvi.par.AnalogChorus.Bypass` | AnalogChorus.Bypass |  |  |  | law ✗ range ✗ acts ✗ |
 | done | `uvi.par.AnalogChorus.Intensity` | AnalogChorus.Intensity | [lfo_routes.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/lfo_routes.rs) | #132 | 2026-11-23 | law ✓ range ✗ acts ✓ |
@@ -4417,7 +4417,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | tested | `uvi.par.BiquadFilter.Freq` | BiquadFilter.Freq | [digital_eq.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/digital_eq.rs) | #777 | 2026-12-08 | law ✓ range ✓ acts ✓ |
 | done | `uvi.par.BiquadFilter.KeyTracking` | BiquadFilter.KeyTracking | [digital_eq.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/digital_eq.rs) | [KONTRA#912](https://github.com/DerpcatMusic/KONTRA/pull/912) | 2026-10-28 | law ✓ range ✗ acts ✓ |
 | done | `uvi.par.BiquadFilter.Mode` | BiquadFilter.Mode | [lib.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/lib.rs) | #777 | 2026-12-08 | law ✓ range ✗ acts ✓ |
-| tested | `uvi.par.BiquadFilter.Q` | BiquadFilter.Q | [keys.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/keys.rs) |  |  | law ✓ range ✓ acts ✓ |
+| tested | `uvi.par.BiquadFilter.Q` | BiquadFilter.Q | [digital_eq.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/digital_eq.rs) | #308 | 2026-11-25 | law ✓ range ✓ acts ✓ |
 | missing | `uvi.par.Bloom.Bypass` | Bloom.Bypass |  |  |  | law ✗ range ✗ acts ✗ |
 | done | `uvi.par.Bloom.DecayHigh` | Bloom.DecayHigh | [reverb.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/models/reverb.rs) | [KONTRA#1020](https://github.com/DerpcatMusic/KONTRA/pull/1020) | 2026-10-29 | law ✓ range ✗ acts ✓ |
 | done | `uvi.par.Bloom.DecayLow` | Bloom.DecayLow | [reverb.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/models/reverb.rs) | [KONTRA#1020](https://github.com/DerpcatMusic/KONTRA/pull/1020) | 2026-10-29 | law ✓ range ✗ acts ✓ |
@@ -4482,7 +4482,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | tested | `uvi.par.CombFilter.Freq` | CombFilter.Freq | [digital_eq.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/digital_eq.rs) | #777 | 2026-12-08 | law ✓ range ✓ acts ✓ |
 | done | `uvi.par.CombFilter.KeyTracking` | CombFilter.KeyTracking | [digital_eq.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/digital_eq.rs) | [KONTRA#912](https://github.com/DerpcatMusic/KONTRA/pull/912) | 2026-10-28 | law ✓ range ✗ acts ✓ |
 | done | `uvi.par.CombFilter.Mode` | CombFilter.Mode | [lib.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/lib.rs) | #777 | 2026-12-08 | law ✓ range ✗ acts ✓ |
-| tested | `uvi.par.CombFilter.Q` | CombFilter.Q | [keys.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/keys.rs) |  |  | law ✓ range ✓ acts ✓ |
+| tested | `uvi.par.CombFilter.Q` | CombFilter.Q | [digital_eq.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/digital_eq.rs) | #308 | 2026-11-25 | law ✓ range ✓ acts ✓ |
 | done | `uvi.par.CompExp.AutoMakeUp` | CompExp.AutoMakeUp | [extra.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/models/extra.rs) | #878 | 2026-12-13 | law ✓ range ✗ acts ✓ |
 | missing | `uvi.par.CompExp.Bypass` | CompExp.Bypass |  |  |  | law ✗ range ✗ acts ✗ |
 | done | `uvi.par.CompExp.CompAttack` | CompExp.CompAttack | [dynamics.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/models/dynamics.rs) |  |  | law ✓ range ✗ acts ✓ |
@@ -4512,7 +4512,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | done | `uvi.par.DelayBBD.FilterCutoff` | DelayBBD.FilterCutoff | [filters.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/filters.rs) | #132 | 2026-11-23 | law ✓ range ✗ acts ✓ |
 | tested | `uvi.par.DelayBBD.Mix` | DelayBBD.Mix | [gains.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/gains.rs) | [KONTRA#1074](https://github.com/DerpcatMusic/KONTRA/pull/1074) | 2026-10-29 | law ✓ range ✓ acts ✓ |
 | done | `uvi.par.DelayBBD.Noise` | DelayBBD.Noise | [ignored.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/ignored.rs) | #777 | 2026-12-08 | law ✓ range ✗ acts ✓ |
-| tested | `uvi.par.DelayBBD.Q` | DelayBBD.Q | [keys.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/keys.rs) |  |  | law ✓ range ✓ acts ✓ |
+| tested | `uvi.par.DelayBBD.Q` | DelayBBD.Q | [digital_eq.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/digital_eq.rs) | #308 | 2026-11-25 | law ✓ range ✓ acts ✓ |
 | missing | `uvi.par.DelayBBD.Reactivity` | DelayBBD.Reactivity |  |  |  | law ✗ range ✗ acts ✗ |
 | done | `uvi.par.DelayBBD.SyncToHost` | DelayBBD.SyncToHost | [ignored.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/ignored.rs) |  |  | law ✓ range ✗ acts ✓ |
 | missing | `uvi.par.DiffuseDelay.Bypass` | DiffuseDelay.Bypass |  |  |  | law ✗ range ✗ acts ✗ |
@@ -4679,7 +4679,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | tested | `uvi.par.DigitalFilter.Freq` | DigitalFilter.Freq | [digital_eq.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/digital_eq.rs) | #777 | 2026-12-08 | law ✓ range ✓ acts ✓ |
 | tested | `uvi.par.DigitalFilter.Gain` | DigitalFilter.Gain | [lib.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/lib.rs) | #132 | 2026-11-23 | law ✓ range ✓ acts ✓ |
 | done | `uvi.par.DigitalFilter.KeyTracking` | DigitalFilter.KeyTracking | [digital_eq.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/digital_eq.rs) | [KONTRA#912](https://github.com/DerpcatMusic/KONTRA/pull/912) | 2026-10-28 | law ✓ range ✗ acts ✓ |
-| tested | `uvi.par.DigitalFilter.Q` | DigitalFilter.Q | [keys.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/keys.rs) |  |  | law ✓ range ✓ acts ✓ |
+| tested | `uvi.par.DigitalFilter.Q` | DigitalFilter.Q | [digital_eq.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/digital_eq.rs) | #308 | 2026-11-25 | law ✓ range ✓ acts ✓ |
 | done | `uvi.par.DigitalFilter.Slope` | DigitalFilter.Slope | [digital_eq.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/digital_eq.rs) | #308 | 2026-11-25 | law ✓ range ✗ acts ✓ |
 | done | `uvi.par.DigitalFilter.Spread` | DigitalFilter.Spread | [ignored.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/ignored.rs) |  |  | law ✓ range ✗ acts ✓ |
 | done | `uvi.par.DiodeClipper.Asymmetry` | DiodeClipper.Asymmetry | [drives.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/models/drives.rs) |  |  | law ✓ range ✗ acts ✓ |
@@ -4803,7 +4803,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | done | `uvi.par.FormantCrusher.Formant` | FormantCrusher.Formant | [ignored.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/ignored.rs) |  |  | law ✓ range ✗ acts ✓ |
 | tested | `uvi.par.FormantCrusher.Mix` | FormantCrusher.Mix | [gains.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/gains.rs) | [KONTRA#1074](https://github.com/DerpcatMusic/KONTRA/pull/1074) | 2026-10-29 | law ✓ range ✓ acts ✓ |
 | tested | `uvi.par.FormantCrusher.Morph` | FormantCrusher.Morph | [filters.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/filters.rs) | [KONTRA#983](https://github.com/DerpcatMusic/KONTRA/pull/983) | 2026-10-29 | law ✓ range ✓ acts ✓ |
-| tested | `uvi.par.FormantCrusher.Q` | FormantCrusher.Q | [keys.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/keys.rs) |  |  | law ✓ range ✓ acts ✓ |
+| tested | `uvi.par.FormantCrusher.Q` | FormantCrusher.Q | [digital_eq.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/digital_eq.rs) | #308 | 2026-11-25 | law ✓ range ✓ acts ✓ |
 | missing | `uvi.par.FreqShifter.Bypass` | FreqShifter.Bypass |  |  |  | law ✗ range ✗ acts ✗ |
 | done | `uvi.par.FreqShifter.ChannelSpread` | FreqShifter.ChannelSpread | [creative.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/models/creative.rs) | #878 | 2026-12-13 | law ✓ range ✗ acts ✓ |
 | done | `uvi.par.FreqShifter.CoarseFreq` | FreqShifter.CoarseFreq | [creative.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/models/creative.rs) | #878 | 2026-12-13 | law ✓ range ✗ acts ✓ |
@@ -5054,7 +5054,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | missing | `uvi.par.IIRLFOFilter.Bypass` | IIRLFOFilter.Bypass |  |  |  | law ✗ range ✗ acts ✗ |
 | tested | `uvi.par.IIRLFOFilter.Freq` | IIRLFOFilter.Freq | [digital_eq.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/digital_eq.rs) | #777 | 2026-12-08 | law ✓ range ✓ acts ✓ |
 | done | `uvi.par.IIRLFOFilter.KeyTracking` | IIRLFOFilter.KeyTracking | [digital_eq.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/digital_eq.rs) | [KONTRA#912](https://github.com/DerpcatMusic/KONTRA/pull/912) | 2026-10-28 | law ✓ range ✗ acts ✓ |
-| tested | `uvi.par.IIRLFOFilter.Q` | IIRLFOFilter.Q | [keys.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/keys.rs) |  |  | law ✓ range ✓ acts ✓ |
+| tested | `uvi.par.IIRLFOFilter.Q` | IIRLFOFilter.Q | [digital_eq.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/digital_eq.rs) | #308 | 2026-11-25 | law ✓ range ✓ acts ✓ |
 | done | `uvi.par.JCMAmp.Bass` | JCMAmp.Bass | [lib.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/lib.rs) | #777 | 2026-12-08 | law ✓ range ✗ acts ✓ |
 | missing | `uvi.par.JCMAmp.Bypass` | JCMAmp.Bypass |  |  |  | law ✗ range ✗ acts ✗ |
 | tested | `uvi.par.JCMAmp.Drive` | JCMAmp.Drive | [lib.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/lib.rs) | #777 | 2026-12-08 | law ✓ range ✓ acts ✓ |
@@ -5089,14 +5089,14 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | tested | `uvi.par.MS20.Freq` | MS20.Freq | [digital_eq.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/digital_eq.rs) | #777 | 2026-12-08 | law ✓ range ✓ acts ✓ |
 | done | `uvi.par.MS20.KeyTracking` | MS20.KeyTracking | [digital_eq.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/digital_eq.rs) | [KONTRA#912](https://github.com/DerpcatMusic/KONTRA/pull/912) | 2026-10-28 | law ✓ range ✗ acts ✓ |
 | tested | `uvi.par.MS20.Morph` | MS20.Morph | [filters.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/filters.rs) | [KONTRA#983](https://github.com/DerpcatMusic/KONTRA/pull/983) | 2026-10-29 | law ✓ range ✓ acts ✓ |
-| tested | `uvi.par.MS20.Q` | MS20.Q | [keys.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/keys.rs) |  |  | law ✓ range ✓ acts ✓ |
+| tested | `uvi.par.MS20.Q` | MS20.Q | [digital_eq.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/digital_eq.rs) | #308 | 2026-11-25 | law ✓ range ✓ acts ✓ |
 | tested | `uvi.par.MS20.ReferenceVoltage` | MS20.ReferenceVoltage | [filters.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/filters.rs) | [KONTRA#983](https://github.com/DerpcatMusic/KONTRA/pull/983) | 2026-10-29 | law ✓ range ✓ acts ✓ |
 | done | `uvi.par.MS20.ResonanceTrim` | MS20.ResonanceTrim | [filters.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/filters.rs) | [KONTRA#983](https://github.com/DerpcatMusic/KONTRA/pull/983) | 2026-10-29 | law ✓ range ✗ acts ✓ |
 | missing | `uvi.par.MS20Dual.Bypass` | MS20Dual.Bypass |  |  |  | law ✗ range ✗ acts ✗ |
 | tested | `uvi.par.MS20Dual.Freq` | MS20Dual.Freq | [digital_eq.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/digital_eq.rs) | #777 | 2026-12-08 | law ✓ range ✓ acts ✓ |
 | done | `uvi.par.MS20Dual.FreqHP` | MS20Dual.FreqHP | [filters.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/models/filters.rs) | #878 | 2026-12-13 | law ✓ range ✗ acts ✓ |
 | done | `uvi.par.MS20Dual.KeyTracking` | MS20Dual.KeyTracking | [digital_eq.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/digital_eq.rs) | [KONTRA#912](https://github.com/DerpcatMusic/KONTRA/pull/912) | 2026-10-28 | law ✓ range ✗ acts ✓ |
-| tested | `uvi.par.MS20Dual.Q` | MS20Dual.Q | [keys.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/keys.rs) |  |  | law ✓ range ✓ acts ✓ |
+| tested | `uvi.par.MS20Dual.Q` | MS20Dual.Q | [digital_eq.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/digital_eq.rs) | #308 | 2026-11-25 | law ✓ range ✓ acts ✓ |
 | done | `uvi.par.MS20Dual.Q_HP` | MS20Dual.Q_HP | [filters.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/models/filters.rs) | #878 | 2026-12-13 | law ✓ range ✗ acts ✓ |
 | tested | `uvi.par.MS20Dual.ReferenceVoltage` | MS20Dual.ReferenceVoltage | [filters.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/filters.rs) | [KONTRA#983](https://github.com/DerpcatMusic/KONTRA/pull/983) | 2026-10-29 | law ✓ range ✓ acts ✓ |
 | done | `uvi.par.MS20Dual.ResonanceTrim` | MS20Dual.ResonanceTrim | [filters.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/filters.rs) | [KONTRA#983](https://github.com/DerpcatMusic/KONTRA/pull/983) | 2026-10-29 | law ✓ range ✗ acts ✓ |
@@ -5114,7 +5114,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | missing | `uvi.par.MoogFilter.Bypass` | MoogFilter.Bypass |  |  |  | law ✗ range ✗ acts ✗ |
 | tested | `uvi.par.MoogFilter.Freq` | MoogFilter.Freq | [digital_eq.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/digital_eq.rs) | #777 | 2026-12-08 | law ✓ range ✓ acts ✓ |
 | done | `uvi.par.MoogFilter.KeyTracking` | MoogFilter.KeyTracking | [digital_eq.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/digital_eq.rs) | [KONTRA#912](https://github.com/DerpcatMusic/KONTRA/pull/912) | 2026-10-28 | law ✓ range ✗ acts ✓ |
-| tested | `uvi.par.MoogFilter.Q` | MoogFilter.Q | [keys.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/keys.rs) |  |  | law ✓ range ✓ acts ✓ |
+| tested | `uvi.par.MoogFilter.Q` | MoogFilter.Q | [digital_eq.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/digital_eq.rs) | #308 | 2026-11-25 | law ✓ range ✓ acts ✓ |
 | done | `uvi.par.MoogLadder.Algorithm` | MoogLadder.Algorithm | [filters.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/filters.rs) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | law ✓ range ✗ acts ✓ |
 | missing | `uvi.par.MoogLadder.Bypass` | MoogLadder.Bypass |  |  |  | law ✗ range ✗ acts ✗ |
 | tested | `uvi.par.MoogLadder.Freq` | MoogLadder.Freq | [digital_eq.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/digital_eq.rs) | #777 | 2026-12-08 | law ✓ range ✓ acts ✓ |
@@ -5122,7 +5122,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | done | `uvi.par.MoogLadder.KeyTracking` | MoogLadder.KeyTracking | [digital_eq.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/digital_eq.rs) | [KONTRA#912](https://github.com/DerpcatMusic/KONTRA/pull/912) | 2026-10-28 | law ✓ range ✗ acts ✓ |
 | done | `uvi.par.MoogLadder.Oversampling` | MoogLadder.Oversampling | [ignored.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/ignored.rs) |  |  | law ✓ range ✗ acts ✓ |
 | done | `uvi.par.MoogLadder.OversamplingType` | MoogLadder.OversamplingType | [filters.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/models/filters.rs) | #878 | 2026-12-13 | law ✓ range ✗ acts ✓ |
-| tested | `uvi.par.MoogLadder.Q` | MoogLadder.Q | [keys.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/keys.rs) |  |  | law ✓ range ✓ acts ✓ |
+| tested | `uvi.par.MoogLadder.Q` | MoogLadder.Q | [digital_eq.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/digital_eq.rs) | #308 | 2026-11-25 | law ✓ range ✓ acts ✓ |
 | done | `uvi.par.MoogLadder.ResonanceTrim` | MoogLadder.ResonanceTrim | [filters.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/filters.rs) | [KONTRA#983](https://github.com/DerpcatMusic/KONTRA/pull/983) | 2026-10-29 | law ✓ range ✗ acts ✓ |
 | done | `uvi.par.MoogLadder.VoltageRef` | MoogLadder.VoltageRef | [filters.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/models/filters.rs) | #878 | 2026-12-13 | law ✓ range ✗ acts ✓ |
 | missing | `uvi.par.OnePole.Bypass` | OnePole.Bypass |  |  |  | law ✗ range ✗ acts ✗ |
@@ -5177,12 +5177,12 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | tested | `uvi.par.Retro.Freq` | Retro.Freq | [digital_eq.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/digital_eq.rs) | #777 | 2026-12-08 | law ✓ range ✓ acts ✓ |
 | done | `uvi.par.Retro.KeyTracking` | Retro.KeyTracking | [digital_eq.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/digital_eq.rs) | [KONTRA#912](https://github.com/DerpcatMusic/KONTRA/pull/912) | 2026-10-28 | law ✓ range ✗ acts ✓ |
 | done | `uvi.par.Retro.Mode` | Retro.Mode | [lib.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/lib.rs) | #777 | 2026-12-08 | law ✓ range ✗ acts ✓ |
-| tested | `uvi.par.Retro.Q` | Retro.Q | [keys.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/keys.rs) |  |  | law ✓ range ✓ acts ✓ |
+| tested | `uvi.par.Retro.Q` | Retro.Q | [digital_eq.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/digital_eq.rs) | #308 | 2026-11-25 | law ✓ range ✓ acts ✓ |
 | missing | `uvi.par.Rez.Bypass` | Rez.Bypass |  |  |  | law ✗ range ✗ acts ✗ |
 | tested | `uvi.par.Rez.Freq` | Rez.Freq | [digital_eq.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/digital_eq.rs) | #777 | 2026-12-08 | law ✓ range ✓ acts ✓ |
 | done | `uvi.par.Rez.KeyTracking` | Rez.KeyTracking | [digital_eq.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/digital_eq.rs) | [KONTRA#912](https://github.com/DerpcatMusic/KONTRA/pull/912) | 2026-10-28 | law ✓ range ✗ acts ✓ |
 | done | `uvi.par.Rez.Mode` | Rez.Mode | [lib.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/lib.rs) | #777 | 2026-12-08 | law ✓ range ✗ acts ✓ |
-| tested | `uvi.par.Rez.Q` | Rez.Q | [keys.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/keys.rs) |  |  | law ✓ range ✓ acts ✓ |
+| tested | `uvi.par.Rez.Q` | Rez.Q | [digital_eq.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/digital_eq.rs) | #308 | 2026-11-25 | law ✓ range ✓ acts ✓ |
 | missing | `uvi.par.Rotary2.AngleSkew` | Rotary2.AngleSkew |  |  |  | law ✗ range ✗ acts ✗ |
 | missing | `uvi.par.Rotary2.BoxReverb` | Rotary2.BoxReverb |  |  |  | law ✗ range ✗ acts ✗ |
 | missing | `uvi.par.Rotary2.Bypass` | Rotary2.Bypass |  |  |  | law ✗ range ✗ acts ✗ |
@@ -5222,7 +5222,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | tested | `uvi.par.SKF.Freq` | SKF.Freq | [digital_eq.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/digital_eq.rs) | #777 | 2026-12-08 | law ✓ range ✓ acts ✓ |
 | done | `uvi.par.SKF.KeyTracking` | SKF.KeyTracking | [digital_eq.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/digital_eq.rs) | [KONTRA#912](https://github.com/DerpcatMusic/KONTRA/pull/912) | 2026-10-28 | law ✓ range ✗ acts ✓ |
 | done | `uvi.par.SKF.Output` | SKF.Output | [multi.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/multi.rs) | #777 | 2026-12-08 | law ✓ range ✗ acts ✓ |
-| tested | `uvi.par.SKF.Q` | SKF.Q | [keys.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/keys.rs) |  |  | law ✓ range ✓ acts ✓ |
+| tested | `uvi.par.SKF.Q` | SKF.Q | [digital_eq.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/digital_eq.rs) | #308 | 2026-11-25 | law ✓ range ✓ acts ✓ |
 | done | `uvi.par.SKF.SaturationBias` | SKF.SaturationBias | [filters.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/models/filters.rs) | #878 | 2026-12-13 | law ✓ range ✗ acts ✓ |
 | done | `uvi.par.SKF.SaturationRange` | SKF.SaturationRange | [filters.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/models/filters.rs) | #878 | 2026-12-13 | law ✓ range ✗ acts ✓ |
 | missing | `uvi.par.SVF.Bypass` | SVF.Bypass |  |  |  | law ✗ range ✗ acts ✗ |
@@ -5230,7 +5230,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | done | `uvi.par.SVF.FilterMode` | SVF.FilterMode | [ignored.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/ignored.rs) |  |  | law ✓ range ✗ acts ✓ |
 | tested | `uvi.par.SVF.Freq` | SVF.Freq | [digital_eq.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/digital_eq.rs) | #777 | 2026-12-08 | law ✓ range ✓ acts ✓ |
 | done | `uvi.par.SVF.KeyTracking` | SVF.KeyTracking | [digital_eq.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/digital_eq.rs) | [KONTRA#912](https://github.com/DerpcatMusic/KONTRA/pull/912) | 2026-10-28 | law ✓ range ✗ acts ✓ |
-| tested | `uvi.par.SVF.Q` | SVF.Q | [keys.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/keys.rs) |  |  | law ✓ range ✓ acts ✓ |
+| tested | `uvi.par.SVF.Q` | SVF.Q | [digital_eq.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/digital_eq.rs) | #308 | 2026-11-25 | law ✓ range ✓ acts ✓ |
 | missing | `uvi.par.SampledReverb.Bypass` | SampledReverb.Bypass |  |  |  | law ✗ range ✗ acts ✗ |
 | tested | `uvi.par.SampledReverb.DampingHigh` | SampledReverb.DampingHigh | [ignored.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/ignored.rs) |  |  | law ✓ range ✓ acts ✓ |
 | tested | `uvi.par.SampledReverb.DampingLow` | SampledReverb.DampingLow | [ignored.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/ignored.rs) |  |  | law ✓ range ✓ acts ✓ |
@@ -5282,7 +5282,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | tested | `uvi.par.SparkVerb.Width` | SparkVerb.Width | [lib.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/lib.rs) | #777 | 2026-12-08 | law ✓ range ✓ acts ✓ |
 | missing | `uvi.par.SpectrogramAnalyzer.Bypass` | SpectrogramAnalyzer.Bypass |  |  |  | law ✗ range ✗ acts ✗ |
 | done | `uvi.par.SpectrogramAnalyzer.ColorMap` | SpectrogramAnalyzer.ColorMap | [dynamics.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/models/dynamics.rs) |  |  | law ✓ range ✗ acts ✓ |
-| done | `uvi.par.SpectrogramAnalyzer.Duration` | SpectrogramAnalyzer.Duration | [keys.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/keys.rs) | [KONTRA#1005](https://github.com/DerpcatMusic/KONTRA/pull/1005) | 2026-10-29 | law ✓ range ✗ acts ✓ |
+| done | `uvi.par.SpectrogramAnalyzer.Duration` | SpectrogramAnalyzer.Duration | [lib.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/lib.rs) | #132 | 2026-11-23 | law ✓ range ✗ acts ✓ |
 | done | `uvi.par.SpectrogramAnalyzer.Freeze` | SpectrogramAnalyzer.Freeze | [dynamics.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/models/dynamics.rs) |  |  | law ✓ range ✗ acts ✓ |
 | done | `uvi.par.SpectrogramAnalyzer.LogFFTSize` | SpectrogramAnalyzer.LogFFTSize | [dynamics.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/models/dynamics.rs) |  |  | law ✓ range ✗ acts ✓ |
 | done | `uvi.par.SpectrogramAnalyzer.MaxDecibels` | SpectrogramAnalyzer.MaxDecibels | [dynamics.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/models/dynamics.rs) |  |  | law ✓ range ✗ acts ✓ |
@@ -5309,7 +5309,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | done | `uvi.par.Steiner.MorphHP` | Steiner.MorphHP | [filters.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/models/filters.rs) | #878 | 2026-12-13 | law ✓ range ✗ acts ✓ |
 | done | `uvi.par.Steiner.MorphLP` | Steiner.MorphLP | [filters.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/models/filters.rs) | #878 | 2026-12-13 | law ✓ range ✗ acts ✓ |
 | done | `uvi.par.Steiner.NotchOffset` | Steiner.NotchOffset | [filters.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/models/filters.rs) | #878 | 2026-12-13 | law ✓ range ✗ acts ✓ |
-| tested | `uvi.par.Steiner.Q` | Steiner.Q | [keys.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/keys.rs) |  |  | law ✓ range ✓ acts ✓ |
+| tested | `uvi.par.Steiner.Q` | Steiner.Q | [digital_eq.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/digital_eq.rs) | #308 | 2026-11-25 | law ✓ range ✓ acts ✓ |
 | done | `uvi.par.Steiner.SaturationBias` | Steiner.SaturationBias | [filters.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/models/filters.rs) | #878 | 2026-12-13 | law ✓ range ✗ acts ✓ |
 | done | `uvi.par.Steiner.SaturationRange` | Steiner.SaturationRange | [filters.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/models/filters.rs) | #878 | 2026-12-13 | law ✓ range ✗ acts ✓ |
 | done | `uvi.par.Steiner.Solver` | Steiner.Solver | [filters.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/models/filters.rs) | #878 | 2026-12-13 | law ✓ range ✗ acts ✓ |
@@ -5415,7 +5415,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | missing | `uvi.par.UviFilter.Bypass` | UviFilter.Bypass |  |  |  | law ✗ range ✗ acts ✗ |
 | done | `uvi.par.UviFilter.Cutoff` | UviFilter.Cutoff | [lib.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/lib.rs) | #777 | 2026-12-08 | law ✓ range ✗ acts ✓ |
 | done | `uvi.par.UviFilter.MappingMode` | UviFilter.MappingMode | [filters.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/models/filters.rs) | #878 | 2026-12-13 | law ✓ range ✗ acts ✓ |
-| tested | `uvi.par.UviFilter.Q` | UviFilter.Q | [keys.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/keys.rs) |  |  | law ✓ range ✓ acts ✓ |
+| tested | `uvi.par.UviFilter.Q` | UviFilter.Q | [digital_eq.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/digital_eq.rs) | #308 | 2026-11-25 | law ✓ range ✓ acts ✓ |
 | missing | `uvi.par.Vinyl.Bypass` | Vinyl.Bypass |  |  |  | law ✗ range ✗ acts ✗ |
 | done | `uvi.par.Vinyl.DustAmount` | Vinyl.DustAmount | [drives.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/models/drives.rs) |  |  | law ✓ range ✗ acts ✓ |
 | done | `uvi.par.Vinyl.DustGain` | Vinyl.DustGain | [drives.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/models/drives.rs) |  |  | law ✓ range ✗ acts ✓ |
@@ -5434,7 +5434,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | done | `uvi.par.VowelFilter.Mode` | VowelFilter.Mode | [lib.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/lib.rs) | #777 | 2026-12-08 | law ✓ range ✗ acts ✓ |
 | tested | `uvi.par.VowelFilter.Morph` | VowelFilter.Morph | [filters.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/filters.rs) | [KONTRA#983](https://github.com/DerpcatMusic/KONTRA/pull/983) | 2026-10-29 | law ✓ range ✓ acts ✓ |
 | done | `uvi.par.VowelFilter.NumFormants` | VowelFilter.NumFormants | [ignored.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/ignored.rs) |  |  | law ✓ range ✗ acts ✓ |
-| tested | `uvi.par.VowelFilter.Q` | VowelFilter.Q | [keys.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/keys.rs) |  |  | law ✓ range ✓ acts ✓ |
+| tested | `uvi.par.VowelFilter.Q` | VowelFilter.Q | [digital_eq.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/digital_eq.rs) | #308 | 2026-11-25 | law ✓ range ✓ acts ✓ |
 | missing | `uvi.par.Vowels.Bypass` | Vowels.Bypass |  |  |  | law ✗ range ✗ acts ✗ |
 | done | `uvi.par.Vowels.Formant` | Vowels.Formant | [ignored.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/ignored.rs) |  |  | law ✓ range ✗ acts ✓ |
 | done | `uvi.par.Vowels.Mode` | Vowels.Mode | [lib.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/lib.rs) | #777 | 2026-12-08 | law ✓ range ✗ acts ✓ |
@@ -5484,7 +5484,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | missing | `uvi.par.XpanderFilter.KeyTracking` | XpanderFilter.KeyTracking |  |  |  | law ✗ range ✗ acts ✗ |
 | done | `uvi.par.XpanderFilter.Mode` | XpanderFilter.Mode | [lib.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/lib.rs) | #777 | 2026-12-08 | law ✓ range ✗ acts ✓ |
 | missing | `uvi.par.XpanderFilter.Oversampling` | XpanderFilter.Oversampling |  |  |  | law ✗ range ✗ acts ✗ |
-| tested | `uvi.par.XpanderFilter.Q` | XpanderFilter.Q | [keys.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/keys.rs) |  |  | law ✓ range ✓ acts ✓ |
+| tested | `uvi.par.XpanderFilter.Q` | XpanderFilter.Q | [digital_eq.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/digital_eq.rs) | #308 | 2026-11-25 | law ✓ range ✓ acts ✓ |
 ### Legacy (61 tested, 132 done, 0 partial, 0 unseen, 59 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
@@ -5492,7 +5492,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | missing | `uvi.par.AutoWah.Bypass` | AutoWah.Bypass |  |  |  | law ✗ range ✗ acts ✗ |
 | tested | `uvi.par.AutoWah.Drive` | AutoWah.Drive | [lib.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/lib.rs) | #777 | 2026-12-08 | law ✓ range ✓ acts ✓ |
 | tested | `uvi.par.AutoWah.Gain` | AutoWah.Gain | [lib.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/lib.rs) | #132 | 2026-11-23 | law ✓ range ✓ acts ✓ |
-| tested | `uvi.par.AutoWah.Q` | AutoWah.Q | [keys.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/keys.rs) |  |  | law ✓ range ✓ acts ✓ |
+| tested | `uvi.par.AutoWah.Q` | AutoWah.Q | [digital_eq.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/digital_eq.rs) | #308 | 2026-11-25 | law ✓ range ✓ acts ✓ |
 | done | `uvi.par.AutoWah.Sensitivity` | AutoWah.Sensitivity | [ignored.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/ignored.rs) |  |  | law ✓ range ✗ acts ✓ |
 | done | `uvi.par.BeatRepeat.Active` | BeatRepeat.Active | [creative.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/models/creative.rs) | #878 | 2026-12-13 | law ✓ range ✗ acts ✓ |
 | missing | `uvi.par.BeatRepeat.Bypass` | BeatRepeat.Bypass |  |  |  | law ✗ range ✗ acts ✗ |
@@ -5707,7 +5707,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | missing | `uvi.par.TalkBox.Bypass` | TalkBox.Bypass |  |  |  | law ✗ range ✗ acts ✗ |
 | done | `uvi.par.TalkBox.FilterMode` | TalkBox.FilterMode | [ignored.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/ignored.rs) |  |  | law ✓ range ✗ acts ✓ |
 | tested | `uvi.par.TalkBox.Freq` | TalkBox.Freq | [digital_eq.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/digital_eq.rs) | #777 | 2026-12-08 | law ✓ range ✓ acts ✓ |
-| tested | `uvi.par.TalkBox.Q` | TalkBox.Q | [keys.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/keys.rs) |  |  | law ✓ range ✓ acts ✓ |
+| tested | `uvi.par.TalkBox.Q` | TalkBox.Q | [digital_eq.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/digital_eq.rs) | #308 | 2026-11-25 | law ✓ range ✓ acts ✓ |
 | done | `uvi.par.TalkBox.VowelMode` | TalkBox.VowelMode | [creative.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/models/creative.rs) | #878 | 2026-12-13 | law ✓ range ✗ acts ✓ |
 | missing | `uvi.par.ThreeBandEq.Bypass` | ThreeBandEq.Bypass |  |  |  | law ✗ range ✗ acts ✗ |
 | done | `uvi.par.ThreeBandEq.HighGain` | ThreeBandEq.HighGain | [drives.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/models/drives.rs) |  |  | law ✓ range ✗ acts ✓ |
@@ -5740,7 +5740,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | done | `uvi.par.UviDrive.Cutoff` | UviDrive.Cutoff | [lib.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/lib.rs) | #777 | 2026-12-08 | law ✓ range ✗ acts ✓ |
 | tested | `uvi.par.UviDrive.Drive` | UviDrive.Drive | [lib.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/lib.rs) | #777 | 2026-12-08 | law ✓ range ✓ acts ✓ |
 | tested | `uvi.par.UviDrive.Gain` | UviDrive.Gain | [lib.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/lib.rs) | #132 | 2026-11-23 | law ✓ range ✓ acts ✓ |
-| tested | `uvi.par.UviDrive.Q` | UviDrive.Q | [keys.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/keys.rs) |  |  | law ✓ range ✓ acts ✓ |
+| tested | `uvi.par.UviDrive.Q` | UviDrive.Q | [digital_eq.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/digital_eq.rs) | #308 | 2026-11-25 | law ✓ range ✓ acts ✓ |
 ### Modulation (28 tested, 95 done, 0 partial, 0 unseen, 16 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
@@ -5909,7 +5909,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | done | `uvi.par.Additive.NumVoices` | Additive.NumVoices | [ignored.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/ignored.rs) |  |  | law ✓ range ✗ acts ✓ |
 | tested | `uvi.par.Additive.PhaseSpread` | Additive.PhaseSpread | [ignored.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/ignored.rs) |  |  | law ✓ range ✓ acts ✓ |
 | done | `uvi.par.Additive.Pitch` | Additive.Pitch | [blend.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/blend.rs) | [KONTRA#1069](https://github.com/DerpcatMusic/KONTRA/pull/1069) | 2026-10-29 | law ✓ range ✗ acts ✓ |
-| tested | `uvi.par.Additive.Q` | Additive.Q | [keys.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/keys.rs) |  |  | law ✓ range ✓ acts ✓ |
+| tested | `uvi.par.Additive.Q` | Additive.Q | [digital_eq.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/digital_eq.rs) | #308 | 2026-11-25 | law ✓ range ✓ acts ✓ |
 | missing | `uvi.par.Additive.QuantizeDissonance` | Additive.QuantizeDissonance |  |  |  | law ✗ range ✗ acts ✗ |
 | missing | `uvi.par.Additive.RampTime` | Additive.RampTime |  |  |  | law ✗ range ✗ acts ✗ |
 | done | `uvi.par.Additive.SafeBass` | Additive.SafeBass | [ignored.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/ignored.rs) |  |  | law ✓ range ✗ acts ✓ |

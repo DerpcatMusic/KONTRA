@@ -131,7 +131,7 @@ pub fn save(path: &Path, libraries: &[Library]) -> std::io::Result<()> {
         version: VERSION,
         libraries,
     })?;
-    crate::write_atomic(path, "json.tmp", &bytes)
+    moose_core::file::write(path, bytes)
 }
 
 /// Folds scan results into the previous index, returning `(old, new)` moved folders.

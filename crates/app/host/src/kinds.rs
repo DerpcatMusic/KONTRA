@@ -1,6 +1,6 @@
 //! The effect kinds any mixer slot can become, the same list for every
 //! patch whatever its format: one default unit per IR [`ir::EffectKind`] the
-//! engine builds, named by [`crate::mixer::effect_name`].
+//! engine builds, named by [`kontra_engine::edit::effect_kind_name`].
 //!
 //! The defaults are the reference units the effect-type table holds
 //! (`kontra_format_kontakt::slot_types`, each module's initial knobs), and
@@ -40,7 +40,7 @@ pub fn all() -> &'static [Kind] {
             ) {
                 continue;
             }
-            let name = crate::mixer::effect_name(&effect.kind);
+            let name = kontra_engine::edit::effect_kind_name(&effect.kind);
             if out.iter().any(|k| k.name == name) {
                 continue;
             }

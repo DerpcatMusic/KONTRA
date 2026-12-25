@@ -69,7 +69,7 @@ impl Cache {
             return Ok(());
         }
         self.version = VERSION;
-        let written = crate::write_atomic(path, "tmp", &serde_json::to_vec(self)?);
+        let written = moose_core::file::write(path, serde_json::to_vec(self)?);
         self.dirty = written.is_err();
         written
     }

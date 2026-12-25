@@ -13,6 +13,7 @@ dirs = "5"
 kontra-library = { version = "0.0.0", path = "../library" }
 kontra-ui-model = { path = "../../model/ui-model" }
 morf = { workspace = true }
+moose-core.workspace = true
 image-webp = "0.2.4"
 png = "0.18"
 skrifa = "0.46.2"

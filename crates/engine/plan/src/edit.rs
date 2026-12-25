@@ -427,7 +427,7 @@ pub fn effect_kind_name(kind: &ir::EffectKind) -> &'static str {
         K::Formant(_) => "Formant",
         K::Cascade(_) => "Cascade Filter",
         K::Clocked(_) => "Clocked Filter",
-        K::Shaper(_) => "Saturator",
+        K::Shaper(_) => "Shaper",
         K::Crush(_) => "Lo-Fi",
         K::Overdrive(_) => "Overdrive",
         K::Clipper(_) => "Clipper",
@@ -439,34 +439,40 @@ pub fn effect_kind_name(kind: &ir::EffectKind) -> &'static str {
         K::Strip(_) => "Channel Strip",
         K::Limiter(_) => "Limiter",
         K::Delay(_) => "Delay",
-        K::Scanner(_) => "Scanner",
+        K::Scanner(_) => "Vibrato",
         K::Shifter(_) => "Pitch Delay",
         K::Phaser(_) => "Phaser",
-        K::Notches(_) => "Notch Phaser",
+        K::Notches(_) => "Phaser",
         K::Ensemble(_) => "Chorus",
-        K::CombBank(_) => "Comb Bank",
-        K::Comb(_) => "Comb Filter",
+        K::CombBank(_) => "Flanger",
+        K::Comb(_) => "Comb",
         K::Transient(_) => "Transient",
         K::Rotary(_) => "Rotary",
         K::Gater(_) => "Gater",
         K::BeatMasher(_) => "Beat Masher",
         K::BeatSlicer(_) => "Beat Slicer",
-        K::ReverseGrain(_) => "Grain Delay",
-        K::TransposeStretch(_) => "Pitch Shift",
+        K::ReverseGrain(_) => "Reverse Grain",
+        K::TransposeStretch(_) => "Pitch Stretch",
         K::DualDelay(_) => "Dual Delay",
         K::StereoDetune(_) => "Detune",
         K::Wah(_) => "Wah",
         K::AmpStack(_) => "Amp",
         K::Cabinet(_) => "Cabinet",
-        K::ColorSat(_) => "Color Sat",
+        K::ColorSat(_) => "Saturator",
         K::SpectralMorph(_) => "Spectral Morph",
-        K::Gate(_) => "Noise Gate",
-        K::AutoWah(_) => "Auto Wah",
+        K::Gate(_) => "Gate",
+        K::AutoWah(_) => "Auto-Wah",
         K::Tremolo(_) => "Tremolo",
         K::MultibandComp(_) => "Multiband Comp",
-        K::ReverbDelight(_) => "Spring Reverb",
-        K::SurroundPanner(_) => "Surround Pan",
-        _ => "Effect",
+        K::ReverbDelight(_) => "Combo Reverb",
+        K::SurroundPanner(_) => "Surround Panner",
+        K::Superfast100(_) => "High-Gain Amp",
+        K::Chainsaw(_) => "Chainsaw",
+        K::EpPreamps(_) => "EP Preamp",
+        K::Fuzz(_) => "Fuzz",
+        K::BigFuzz(_) => "Big Fuzz",
+        K::Other => "Effect",
+        K::OtherWet => "Wet Effect",
     }
 }
 
@@ -643,6 +649,10 @@ const fn output_param(id: u16) -> EffectParamSpec {
     }
 }
 
+#[expect(
+    clippy::indexing_slicing,
+    reason = "runs at compile time, below the length"
+)]
 const fn assert_valid_table(specs: &[EffectParamSpec]) {
     assert!(specs.len() <= MAX_EFFECT_PARAMS);
     let mut i = 0;

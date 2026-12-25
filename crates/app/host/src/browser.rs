@@ -833,56 +833,8 @@ fn inspect_bank(b: &Path) -> Result<kontra_library::BankListing, kontra_library:
 }
 
 fn save(path: &Path, value: &impl serde::Serialize) {
-    use std::sync::atomic::AtomicU64;
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let Ok(json) = serde_json::to_vec_pretty(value) else {
-        return;
-    };
-    let _ = path.parent().map(std::fs::create_dir_all);
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("prefs.json");
-    let tmp = path.with_file_name(format!("{file_name}.tmp.{}.{seq}", std::process::id()));
-    let ok = std::fs::write(&tmp, json)
-        .and_then(|()| replace_file(&tmp, path))
-        .is_ok();
-    if !ok {
-        let _ = std::fs::remove_file(&tmp);
-    }
-}
-
-fn replace_file(tmp: &Path, target: &Path) -> std::io::Result<()> {
-    match std::fs::rename(tmp, target) {
-        Ok(()) => Ok(()),
-        #[cfg(windows)]
-        Err(first_err) => {
-            for _ in 0..3 {
-                std::thread::sleep(std::time::Duration::from_millis(15));
-                if std::fs::rename(tmp, target).is_ok() {
-                    return Ok(());
-                }
-            }
-            if !target.exists() {
-                return Err(first_err);
-            }
-            let bak = target.with_extension(format!("bak.{}", std::process::id()));
-            let _ = std::fs::remove_file(&bak);
-            std::fs::rename(target, &bak)?;
-            match std::fs::rename(tmp, target) {
-                Ok(()) => {
-                    let _ = std::fs::remove_file(&bak);
-                    Ok(())
-                }
-                Err(err) => {
-                    let _ = std::fs::rename(&bak, target);
-                    Err(err)
-                }
-            }
-        }
-        #[cfg(not(windows))]
-        Err(err) => Err(err),
+    if let Ok(json) = serde_json::to_vec_pretty(value) {
+        let _ = moose_core::file::write(path, json);
     }
 }
 

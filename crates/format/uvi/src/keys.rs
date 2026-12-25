@@ -8,10 +8,10 @@ use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use anyhow::Result;
+use moose_core::file::{Options, write_with};
 use uvi_file::access::recover_content_key;
 use uvi_file::ufs::{Directory, Ufs};
 
@@ -130,71 +130,23 @@ fn load_exact(dir: &Path, path: &Path, stamp: Stamp) -> Option<u64> {
         .then(|| u64::from_str_radix(key, 16).ok())?
 }
 
-fn replace_file(tmp: &Path, target: &Path) -> std::io::Result<()> {
-    match std::fs::rename(tmp, target) {
-        Ok(()) => Ok(()),
-        #[cfg(windows)]
-        Err(first_err) => {
-            for _ in 0..3 {
-                std::thread::sleep(std::time::Duration::from_millis(15));
-                if std::fs::rename(tmp, target).is_ok() {
-                    return Ok(());
-                }
-            }
-            if !target.exists() {
-                return Err(first_err);
-            }
-            let bak = target.with_extension(format!("bak.{}", std::process::id()));
-            let _ = std::fs::remove_file(&bak);
-            std::fs::rename(target, &bak)?;
-            match std::fs::rename(tmp, target) {
-                Ok(()) => {
-                    let _ = std::fs::remove_file(&bak);
-                    Ok(())
-                }
-                Err(err) => {
-                    let _ = std::fs::rename(&bak, target);
-                    Err(err)
-                }
-            }
-        }
-        #[cfg(not(windows))]
-        Err(err) => Err(err),
-    }
-}
-
-/// Saves `key` readable by this user alone, through a unique temporary file
-/// renamed into place.
+/// Saves `key` readable by this user alone.
 pub(crate) fn save(dir: &Path, path: &Path, stamp: Stamp, key: u64) -> std::io::Result<()> {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
     let norm = normalize_key_path(path);
     let Some(name) = norm.to_str() else {
         return Ok(());
     };
-    let mut open = std::fs::OpenOptions::new();
-    open.write(true).create(true).truncate(true);
+    let mut create = std::fs::DirBuilder::new();
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)?;
-        open.mode(0o600);
-    }
-    #[cfg(not(unix))]
-    std::fs::create_dir_all(dir)?;
-    let target = file(dir, &norm);
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = target.with_extension(format!("tmp.{}.{seq}", std::process::id()));
-    let written = open
-        .open(&tmp)
-        .and_then(|mut f| writeln!(f, "{FORMAT}\t{}\t{}\t{key:016x}\t{name}", stamp.0, stamp.1));
-    let done = written.and_then(|()| replace_file(&tmp, &target));
-    if done.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    done
+    std::os::unix::fs::DirBuilderExt::mode(&mut create, 0o700);
+    create.recursive(true).create(dir)?;
+    let private = Options {
+        private: true,
+        ..Options::default()
+    };
+    write_with(&file(dir, &norm), private, |f| {
+        writeln!(f, "{FORMAT}\t{}\t{}\t{key:016x}\t{name}", stamp.0, stamp.1)
+    })
 }
 
 #[cfg(test)]

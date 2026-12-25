@@ -14,7 +14,7 @@ mod prefs;
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 pub use cache::Cache;
@@ -345,54 +345,6 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 pub(crate) fn load_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
-}
-
-/// Writes `bytes` to `path` via a unique sibling temporary file and atomic rename.
-pub(crate) fn write_atomic(path: &Path, suffix: &str, bytes: &[u8]) -> std::io::Result<()> {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("{suffix}.{}.{seq}", std::process::id()));
-    let written = std::fs::write(&tmp, bytes).and_then(|()| replace_file(&tmp, path));
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    written
-}
-
-fn replace_file(tmp: &Path, target: &Path) -> std::io::Result<()> {
-    match std::fs::rename(tmp, target) {
-        Ok(()) => Ok(()),
-        #[cfg(windows)]
-        Err(first_err) => {
-            for _ in 0..3 {
-                std::thread::sleep(std::time::Duration::from_millis(15));
-                if std::fs::rename(tmp, target).is_ok() {
-                    return Ok(());
-                }
-            }
-            if !target.exists() {
-                return Err(first_err);
-            }
-            let bak = target.with_extension(format!("bak.{}", std::process::id()));
-            let _ = std::fs::remove_file(&bak);
-            std::fs::rename(target, &bak)?;
-            match std::fs::rename(tmp, target) {
-                Ok(()) => {
-                    let _ = std::fs::remove_file(&bak);
-                    Ok(())
-                }
-                Err(err) => {
-                    let _ = std::fs::rename(&bak, target);
-                    Err(err)
-                }
-            }
-        }
-        #[cfg(not(windows))]
-        Err(err) => Err(err),
-    }
 }
 
 pub(crate) fn unescape_xml(s: &str) -> String {

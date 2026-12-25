@@ -148,7 +148,7 @@ impl ChannelState {
                 Some(match fx {
                     Some(e) => InsertSlot {
                         slot,
-                        name: crate::mixer::effect_name(&e.kind).to_owned(),
+                        name: kontra_engine::edit::effect_kind_name(&e.kind).to_owned(),
                         empty: false,
                         bypassed: e.bypass,
                         rack: None,
@@ -208,7 +208,7 @@ impl ChannelState {
                     .collect();
                 Some(SavedConsoleSlot {
                     slot,
-                    kind: crate::mixer::effect_name(&e.kind).to_owned(),
+                    kind: kontra_engine::edit::effect_kind_name(&e.kind).to_owned(),
                     bypassed: e.bypass,
                     params,
                 })
