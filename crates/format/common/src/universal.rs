@@ -137,8 +137,8 @@ impl ArticulationMatrix {
             rules.push((
                 ir::Join::And,
                 ir::StartRule::RoundRobin {
-                    scope: ir::RrScope::Group,
-                    position: rr_pos.clamp(1, length),
+                    scope: ir::RrScope::Key,
+                    position: rr_pos.saturating_sub(1).min(length - 1),
                     length,
                     random: false,
                     no_repeat: true,

@@ -569,6 +569,10 @@ pub enum FormatError {
     },
 }
 
+// Guard against `clippy::result_large_err` (128-byte threshold) rippling across
+// every format crate if a future variant adds large unboxed fields.
+const _: () = assert!(std::mem::size_of::<FormatError>() <= 96);
+
 impl FormatError {
     #[must_use]
     pub fn protected(path: impl Into<PathBuf>, status: ProtectionStatus) -> Self {
@@ -1240,5 +1244,6 @@ mod tests {
             ProtectionSystem::PaceIlok
         );
         assert!(std::mem::size_of::<ProtectionSystem>() <= 16);
+        assert!(std::mem::size_of::<FormatError>() <= 96);
     }
 }

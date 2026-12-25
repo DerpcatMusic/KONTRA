@@ -3,7 +3,7 @@
 
 use crate::{
     CrossfadeControl, Diagnostic, Generator, GraphNodeKind, Impact, Instrument, ModRoute,
-    ParamAddr, Source, StartRule,
+    ParamAddr, RrScope, Source, StartRule,
 };
 
 macro_rules! check {
@@ -206,6 +206,27 @@ pub fn validate(instrument: &Instrument) -> Vec<Diagnostic> {
                     "ir.start.unknown_group",
                     "group {gi} start rule {ri} names group {group}, which does not exist"
                 );
+            }
+            if let StartRule::RoundRobin {
+                scope: RrScope::Group,
+                position,
+                ..
+            } = rule
+                && *position > 0
+                && !g.zones.is_empty()
+                && g.zones.iter().all(|z| z.slot == 0)
+            {
+                out.push(Diagnostic {
+                    impact: Impact::Audible,
+                    feature: "ir.start.group_rr_zero_slots".into(),
+                    detail: format!(
+                        "group {gi} start rule {ri} declares RrScope::Group at position {position}, \
+                         but all {} zone(s) have slot == 0 (ZoneRules::apply overwrites position \
+                         to 0 so all RR cycles fire simultaneously; use RrScope::Key for per-group \
+                         RR or assign distinct zone slots)",
+                        g.zones.len()
+                    ),
+                });
             }
         }
 
@@ -834,5 +855,72 @@ mod tests {
         let conflict_features: Vec<_> =
             validate(&conflict).into_iter().map(|d| d.feature).collect();
         assert_eq!(conflict_features, ["ir.graph.conflicts_with_legacy_racks"]);
+    }
+
+    #[test]
+    fn warns_on_group_scope_round_robin_with_nonzero_position_and_all_zero_slots() {
+        let rr = |scope: RrScope, position: u8| {
+            (
+                crate::Join::And,
+                StartRule::RoundRobin {
+                    scope,
+                    position,
+                    length: 4,
+                    random: false,
+                    no_repeat: false,
+                    release_redraws: false,
+                },
+            )
+        };
+
+        // Footgun: RrScope::Group with position > 0 while all zones have slot == 0.
+        let bad = Instrument {
+            samples: vec![sample()],
+            groups: vec![Group {
+                start: vec![rr(RrScope::Group, 1)],
+                zones: vec![zone(0)],
+                ..Group::DEFAULT
+            }],
+            ..Instrument::DEFAULT
+        };
+        let diags = validate(&bad);
+        assert_eq!(diags.len(), 1, "expected 1 warning, got {diags:?}");
+        assert_eq!(
+            diags.first().map(|d| (d.impact, d.feature.as_str())),
+            Some((Impact::Audible, "ir.start.group_rr_zero_slots"))
+        );
+
+        // Safe: RrScope::Key preserves explicit position across separate groups.
+        let key_scoped = Instrument {
+            samples: vec![sample()],
+            groups: vec![Group {
+                start: vec![rr(RrScope::Key, 1)],
+                zones: vec![zone(0)],
+                ..Group::DEFAULT
+            }],
+            ..Instrument::DEFAULT
+        };
+        assert!(validate(&key_scoped).is_empty());
+
+        // Safe: RrScope::Group with position == 0 (first slot) or non-zero zone slots.
+        let mut slotted_zone = zone(0);
+        slotted_zone.slot = 1;
+        let with_slots = Instrument {
+            samples: vec![sample()],
+            groups: vec![
+                Group {
+                    start: vec![rr(RrScope::Group, 0)],
+                    zones: vec![zone(0)],
+                    ..Group::DEFAULT
+                },
+                Group {
+                    start: vec![rr(RrScope::Group, 1)],
+                    zones: vec![zone(0), slotted_zone],
+                    ..Group::DEFAULT
+                },
+            ],
+            ..Instrument::DEFAULT
+        };
+        assert!(validate(&with_slots).is_empty());
     }
 }
