@@ -1,5 +1,5 @@
 //! Docked MORF 2 multi-mic console mixer: unified sharp-square channel strips,
-//! stepped parent/child hierarchy, low-chroma patch tinting, calibrated
+//! one shared row grid a hairline apart, low-chroma patch tinting, calibrated
 //! `-60..=+12 dB` metering shared with [`crate::meter`], 4-slot + `+N` FX/send
 //! bays, sticky click-to-clear clip indicators, `Alt+Click` exclusive solo,
 //! and anchored Small FX UI.
@@ -10,7 +10,7 @@ mod strip;
 use kontra_design::{WEIGHT_SEMIBOLD, a11y_role, patch_tint, place_at};
 use morf::prelude::*;
 use morf_kit::behavior::DragValue;
-use morf_kit::container::{bar, card, group, popover, strip_nowrap, well};
+use morf_kit::container::{bar, card, group, popover, strip_nowrap};
 use morf_kit::{Emphasis, Face, Radii, Role, Skin, Space, Tokens, Tone, Type, label, plate};
 use morf_kit_overlay::{MenuItem, MenuPlace, action_menu_at};
 
@@ -25,18 +25,23 @@ pub(super) const FX_MAX_ROWS: usize = 4;
 pub(super) const ROW_H: f32 = TEXT + TIGHT;
 pub(super) const LED_BOX_W: f32 = TIGHT + NOTCH;
 pub(super) const VLABEL_W: f32 = TEXT + NOTCH;
-const STRIP_W: f32 = TEXT * 5.0;
-const CHILD_W: f32 = TEXT * 4.0 + TIGHT;
-const MASTER_W: f32 = TEXT * 6.0 + TIGHT;
+/// Fits the longest effect name beside its bypass mark.
+const STRIP_W: f32 = TEXT * 6.0;
+/// Where the strips overflow the dock, so that more of them stay in view.
+const STRIP_TIGHT_W: f32 = TEXT * 5.5;
+/// A part strip has no effect bay to fit.
+const PART_W: f32 = TEXT * 4.5;
+/// Master is a strip with the scale beside its meter.
+const MASTER_W: f32 = STRIP_W + DB_SCALE_W + HAIR;
 const WIDE_EXTRA: f32 = TEXT * 1.5;
 const CONTENT_DEFAULT_H: f32 = TEXT * 11.0;
 const METER_MIN_H: f32 = TEXT * 4.0 + TIGHT;
-const METER_W_CHILD: f32 = TEXT * 2.5 + TIGHT;
-const METER_W_STRIP: f32 = TEXT * 3.0 + NOTCH;
+/// What the name rail, its gap and the strip's two insets take from a meter.
+const METER_INSET: f32 = VLABEL_W + HAIR + NOTCH * 2.0;
 const DB_SCALE_W: f32 = TEXT + SPACE - NOTCH;
 const TOOLBAR_RULE_H: f32 = CONTROL * 0.55;
 const WORK_MIN: f32 = CONTROL * 7.0;
-const CHROME_BASE: f32 = CONTROL + HAIR + TIGHT * 2.0 + NOTCH * 7.0 + ROW_H * 3.0 + TEXT;
+const CHROME_BASE: f32 = CONTROL + HAIR + NOTCH * 7.0 + ROW_H * 3.0 + TEXT;
 
 pub(super) fn mixer_tokens(unit: f32) -> Tokens {
     let mut t = kontra_design::kit();
@@ -119,26 +124,30 @@ pub(super) fn run_action_menu<M>(
 pub(super) struct Layout {
     pub(super) content_h: f32,
     pub(super) max_fx_h: f32,
-    pub(super) parent_w: f32,
-    pub(super) child_w: f32,
-    pub(super) console_w: f32,
+    /// Under the strips, for the scrollbar; zero when they all fit.
+    pub(super) lane: f32,
+    pub(super) strip_w: f32,
+    pub(super) part_w: f32,
     pub(super) master_w: f32,
-    pub(super) strip_meter_w: f32,
-    pub(super) child_meter_w: f32,
+    pub(super) meter_w: f32,
+    pub(super) part_meter_w: f32,
+    pub(super) master_meter_w: f32,
 }
 
 impl Layout {
-    fn new(wide: bool, content_h: f32, max_fx_h: f32) -> Self {
+    fn new(wide: bool, content_h: f32, max_fx_h: f32, lane: f32) -> Self {
         let extra = if wide { WIDE_EXTRA } else { 0.0 };
+        let strip_w = extra + if lane > 0.0 { STRIP_TIGHT_W } else { STRIP_W };
         Self {
             content_h,
             max_fx_h,
-            parent_w: STRIP_W + extra,
-            child_w: CHILD_W + extra,
-            console_w: STRIP_W + extra,
+            lane,
+            strip_w,
+            part_w: PART_W + extra,
             master_w: MASTER_W + extra,
-            strip_meter_w: METER_W_STRIP + extra,
-            child_meter_w: METER_W_CHILD + extra,
+            meter_w: strip_w - METER_INSET,
+            part_meter_w: PART_W + extra - METER_INSET,
+            master_meter_w: STRIP_W + extra - METER_INSET,
         }
     }
 
@@ -278,18 +287,33 @@ pub(super) fn dock(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> Option<
         .max()
         .unwrap_or(0);
     let max_fx_h = fx_height(patch_max.max(console_max).clamp(1, FX_MAX_ROWS));
-    let min_h = CHROME_BASE + max_fx_h + METER_MIN_H;
+    // Strips that overflow the dock scroll, and their scrollbar takes a lane of its own under them.
+    let extra = if app.view.mixer_wide { WIDE_EXTRA } else { 0.0 };
+    let trays = app
+        .parts
+        .iter()
+        .filter(|p| p.mixer_expanded)
+        .map(|p| p.mixer.strips.len());
+    let channels = app.console.channels.iter().filter(|c| c.visible).count();
+    let strips_w = app.parts.len() as f32 * (PART_W + extra + HAIR)
+        + (trays.sum::<usize>() + channels) as f32 * (STRIP_W + extra + HAIR);
+    let lane = ui
+        .rect("work-column")
+        .filter(|r| strips_w > r.w - MASTER_W - extra)
+        .map_or(0.0, |_| TIGHT + NOTCH);
+    let chrome = CHROME_BASE + lane;
+    let min_h = chrome + max_fx_h + METER_MIN_H;
     let col_h = ui.rect("work-column").map(|r| r.h).filter(|&h| h > 0.);
     let kb_h = ui.rect("keyboard-bar").map_or(0., |r| r.h);
-    let max_h = col_h.map_or((CHROME_BASE + CONTENT_DEFAULT_H).max(min_h), |h| {
+    let max_h = col_h.map_or((chrome + CONTENT_DEFAULT_H).max(min_h), |h| {
         (h - kb_h - WORK_MIN).max(min_h)
     });
     let edge_el = edge(ui, app, min_h, max_h);
-    let default_h = (CHROME_BASE + CONTENT_DEFAULT_H).clamp(min_h, max_h);
+    let default_h = (chrome + CONTENT_DEFAULT_H).clamp(min_h, max_h);
     let target =
         (app.view.mixer_height > 0.).then(|| (app.view.mixer_height as f32).clamp(min_h, max_h));
-    let content_h = (target.unwrap_or(default_h) - CHROME_BASE).max(max_fx_h + METER_MIN_H);
-    let lay = Layout::new(app.view.mixer_wide, content_h, max_fx_h);
+    let content_h = (target.unwrap_or(default_h) - chrome).max(max_fx_h + METER_MIN_H);
+    let lay = Layout::new(app.view.mixer_wide, content_h, max_fx_h, lane);
     let mut overlays = Vec::new();
     let panel = Skin::new(Role::Inset)
         .apply(&mixer_tokens(HAIR), view(ui, app, lay, &mut overlays, out))
@@ -424,14 +448,8 @@ fn view(
         app.view.mixer_open = false;
     }
 
-    let (t_hair, t_tight, t_space) = (mixer_tokens(HAIR), mixer_tokens(TIGHT), mixer_tokens(SPACE));
-    let mut start_items = vec![
-        block(SPACE, HAIR).shrink(0),
-        section("Mixer"),
-        vrule().h(TOOLBAR_RULE_H),
-        section("Strips"),
-        width.el,
-    ];
+    let (t_hair, t_space) = (mixer_tokens(HAIR), mixer_tokens(SPACE));
+    let mut start_items = vec![block(NOTCH, HAIR).shrink(0), section("Strips"), width.el];
     if let Some(btn) = add_ch {
         start_items.extend([vrule().h(TOOLBAR_RULE_H), btn]);
     }
@@ -440,26 +458,18 @@ fn view(
         [strip_nowrap(&t_space, start_items)],
         [strip_nowrap(
             &t_space,
-            [
-                section("Outputs"),
-                layout.el,
-                fold.el,
-                block(SPACE, HAIR).shrink(0),
-            ],
+            [section("Outputs"), layout.el, fold.el],
         )],
     )
     .h(CONTROL)
     .w(Len::Pct(100.))
     .shrink(0);
 
-    let mut strips: Vec<El> = Vec::with_capacity(app.parts.len() * 2 + app.console.channels.len());
+    let mut strips: Vec<El> = Vec::with_capacity(app.parts.len() + app.console.channels.len());
     for n in 0..app.parts.len() {
-        if n > 0 {
-            strips.push(block(SPACE, HAIR).shrink(0));
-        }
         strips.push(strip::part_channel(ui, app, n, lay, overlays, out));
         if let Some(tray) = strip::patch_tray(ui, app, n, lay, overlays, out) {
-            strips.extend([block(HAIR, HAIR).shrink(0), tray]);
+            strips.push(tray);
         }
     }
 
@@ -471,25 +481,16 @@ fn view(
         .filter(|(_, c)| c.visible)
         .map(|(i, _)| i)
         .collect();
-    if !app.parts.is_empty() && !visible.is_empty() {
-        strips.extend([
-            block(SPACE, HAIR).shrink(0),
-            vrule().h(lay.full_strip_h()),
-            block(SPACE, HAIR).shrink(0),
-        ]);
-    }
-    for (pos, idx) in visible.into_iter().enumerate() {
-        if pos > 0 {
-            strips.push(block(HAIR, HAIR).shrink(0));
-        }
+    for idx in visible {
         strips.push(strip::console_channel(ui, app, idx, lay, overlays, out));
     }
 
     let left = if strips.is_empty() {
-        well(
+        strip_nowrap(
             &t_space,
             [
-                label(&t_space, "Load an instrument and its strip shows here.")
+                block(NOTCH, HAIR).shrink(0),
+                label(&t_space, "No instruments")
                     .ty(Type::Caption)
                     .tone(Tone::Dim)
                     .el(),
@@ -498,8 +499,10 @@ fn view(
         .grow(1)
         .min_w(0)
     } else {
-        row(strips)
+        // One hairline of floor between strips is the seam.
+        strip_nowrap(&t_hair, strips)
             .align(Align::Start)
+            .h(lay.full_strip_h() + lay.lane)
             .grow(1)
             .min_w(0)
             .scroll_x()
@@ -507,21 +510,9 @@ fn view(
     };
 
     let master = strip::master_channel(ui, app, lay, overlays, out);
-    let floor = well(
-        &t_tight,
-        [row![
-            block(TIGHT, HAIR).shrink(0),
-            left,
-            block(TIGHT, HAIR).shrink(0),
-            vrule().h(lay.full_strip_h()),
-            block(TIGHT, HAIR).shrink(0),
-            master,
-            block(TIGHT, HAIR).shrink(0),
-        ]
+    let floor = row![left, vrule().h(lay.full_strip_h()), master]
         .align(Align::Start)
-        .w(Len::Pct(100.))],
-    )
-    .w(Len::Pct(100.));
+        .w(Len::Pct(100.));
 
     col![toolbar, rule(), floor].align(Align::Stretch)
 }

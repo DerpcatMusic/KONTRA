@@ -1,6 +1,6 @@
 //! ONE unified MORF 2 channel strip supporting Master, Part, Bus/Aux/Rack, and Console channels.
 
-use kontra_design::{BoolVal, ScalarVal, WEIGHT_SEMIBOLD, a11y_button, activated};
+use kontra_design::{BoolVal, ScalarVal, a11y_button, activated};
 use kontra_protocol::mixer::{
     ChannelMode, ChannelRoute, ConsoleChannel, ConsoleTarget, MixerStrip, SlotChoice, StripKind,
 };
@@ -58,7 +58,7 @@ enum SmSlot {
         id: String,
         reason: String,
     },
-    MasterBadge,
+    Readout,
 }
 
 struct ModeSlot {
@@ -67,6 +67,13 @@ struct ModeSlot {
     editable: bool,
     mono_tip: &'static str,
     stereo_tip: &'static str,
+}
+
+enum Header {
+    /// The strip's own first row.
+    Inside(Box<El>),
+    /// What a strip under a part is, over its top: the strip itself starts a row lower.
+    Above(&'static str),
 }
 
 struct StripSpec {
@@ -78,13 +85,12 @@ struct StripSpec {
     meter_w: f32,
     fader_h: f32,
     style: StripStyle,
-    step_down: bool,
     editable: bool,
     mono: bool,
     show_db_scale: bool,
     volume_db: f64,
     levels: [f32; 2],
-    header: Option<El>,
+    header: Header,
     fx_bay: El,
     pan: PanSlot,
     sm: SmSlot,
@@ -99,6 +105,15 @@ struct StripEvents {
     solo_hit: bool,
     mute_hit: bool,
     mode_hit: bool,
+}
+
+const fn kind_label(kind: StripKind) -> &'static str {
+    match kind {
+        StripKind::Main => "Main",
+        StripKind::Bus => "Bus",
+        StripKind::Aux => "Aux",
+        StripKind::Rack => "Rack",
+    }
 }
 
 fn flip_mode(m: &mut ChannelMode) -> ChannelMode {
@@ -289,15 +304,13 @@ fn render_channel_strip(ui: &mut Ui, spec: StripSpec, overlays: &mut Vec<El>) ->
             id,
             reason,
         ),
-        SmSlot::MasterBadge => {
-            let badge = label(&t_hair, "MASTER")
-                .ty(Type::Micro)
-                .tone(Tone::Ink)
-                .weight(WEIGHT_SEMIBOLD)
-                .el()
-                .lines(1);
+        SmSlot::Readout => {
+            // Master has no solo or mute: its row reads the fader instead.
             spec.style
-                .wrap_ctrl(centered_row(badge, ROW_H), false)
+                .wrap_ctrl(
+                    centered_row(micro_label(db(vol_val), true, true), ROW_H),
+                    false,
+                )
                 .w(Len::Pct(100.))
                 .h(ROW_H)
                 .shrink(0)
@@ -338,20 +351,24 @@ fn render_channel_strip(ui: &mut Ui, spec: StripSpec, overlays: &mut Vec<El>) ->
             .shrink(0),
     };
 
-    let mut rows = Vec::with_capacity(6);
-    if let Some(h) = spec.header {
-        rows.push(h);
-    }
-    rows.extend([spec.fx_bay, pan_el, meter_row, sm_row, route_row]);
+    let (inside, above) = match spec.header {
+        Header::Inside(el) => (Some(*el), None),
+        Header::Above(kind) => (None, Some(kind)),
+    };
+    let rows = inside
+        .into_iter()
+        .chain([spec.fx_bay, pan_el, meter_row, sm_row, route_row]);
     let card = spec
         .style
         .wrap_strip(col_notch(rows), spec.width, spec.strip_id);
-    let el = if spec.step_down {
-        col![block(spec.width, ROW_H + NOTCH).shrink(0), card]
-            .align(Align::Stretch)
-            .shrink(0)
-    } else {
-        card
+    let el = match above {
+        Some(kind) => col![
+            centered_row(micro_label(kind, false, false), ROW_H + NOTCH).shrink(0),
+            card
+        ]
+        .w(spec.width)
+        .shrink(0),
+        None => card,
     };
     (el, ev)
 }
@@ -491,19 +508,18 @@ pub(super) fn master_channel(
             vol_id: "mix-master-volume".to_owned(),
             name: "Master".to_owned(),
             width: lay.master_w,
-            meter_w: lay.strip_meter_w,
+            meter_w: lay.master_meter_w,
             fader_h,
             style,
-            step_down: false,
             editable: true,
             mono: false,
             show_db_scale: true,
             volume_db: app.master,
             levels,
-            header: Some(header),
+            header: Header::Inside(Box::new(header)),
             fx_bay,
             pan: PanSlot::Static("L  ·  R"),
-            sm: SmSlot::MasterBadge,
+            sm: SmSlot::Readout,
             mode: None,
             route_el: style.ctrl_chip("1–2", ROW_H, false, true).grow(1),
         },
@@ -652,17 +668,16 @@ pub(super) fn part_channel(
             title_id: title_id.clone(),
             vol_id: vol_id.clone(),
             name: p.name.clone(),
-            width: lay.parent_w,
-            meter_w: lay.strip_meter_w,
+            width: lay.part_w,
+            meter_w: lay.part_meter_w,
             fader_h,
             style,
-            step_down: false,
             editable: true,
             mono: false,
             show_db_scale: false,
             volume_db: p.volume,
             levels: [l as f32, r as f32],
-            header: Some(header),
+            header: Header::Inside(Box::new(header)),
             fx_bay: block(Len::Pct(100.), fx_h).shrink(0),
             pan: PanSlot::Editable {
                 id: pan_id.clone(),
@@ -765,7 +780,7 @@ pub(super) fn part_channel(
     el
 }
 
-/// Stepped inline child strips belonging to part `n` (multi-mic stems, buses, auxes, racks).
+/// Inline child strips belonging to part `n` (multi-mic stems, buses, auxes, racks).
 pub(super) fn patch_tray(
     ui: &mut Ui,
     app: &mut App,
@@ -780,20 +795,10 @@ pub(super) fn patch_tray(
         return None;
     }
     let (level, part_output, mixer) = (p.level.clone(), p.output.max(1), &mut p.mixer);
-    let mut inner: Vec<El> = Vec::with_capacity(mixer.strips.len() * 2);
-    let mut prev_kind: Option<StripKind> = None;
+    let mut inner: Vec<El> = Vec::with_capacity(mixer.strips.len());
     let mut exclusive_idx: Option<usize> = None;
 
     for (idx, strip) in mixer.strips.iter_mut().enumerate() {
-        if idx > 0 {
-            let gap = if strip.kind == StripKind::Aux && prev_kind != Some(StripKind::Aux) {
-                TIGHT
-            } else {
-                HAIR
-            };
-            inner.push(block(gap, HAIR).shrink(0));
-        }
-        prev_kind = Some(strip.kind);
         let style = StripStyle::patch_child(n, strip.kind == StripKind::Aux);
         let (el, excl) = bus_channel(
             ui,
@@ -834,7 +839,7 @@ pub(super) fn patch_tray(
         );
     }
     Some(
-        row(inner)
+        cells(&mixer_tokens(NOTCH), inner)
             .align(Align::Start)
             .shrink(0)
             .id(format!("mix-{n}-patch")),
@@ -954,17 +959,16 @@ fn bus_channel(
             title_id: title_id.clone(),
             vol_id: vol_id.clone(),
             name: strip.name.clone(),
-            width: lay.child_w,
-            meter_w: lay.child_meter_w,
+            width: lay.strip_w,
+            meter_w: lay.meter_w,
             fader_h,
             style,
-            step_down: true,
             editable,
             mono: is_mono,
             show_db_scale: false,
             volume_db: f64::from(strip.volume_db),
             levels: [l as f32, r as f32],
-            header: None,
+            header: Header::Above(kind_label(strip.kind)),
             fx_bay,
             pan: PanSlot::Editable {
                 id: pan_id.clone(),
@@ -1169,7 +1173,11 @@ pub(super) fn console_channel(
         .h(ROW_H)
         .shrink(0)
     } else {
-        centered_row(micro_label("1", false, true), ROW_H).shrink(0)
+        row![block(NOTCH, HAIR).shrink(0), micro_label("1", false, true)]
+            .align(Align::Center)
+            .w(Len::Pct(100.))
+            .h(ROW_H)
+            .shrink(0)
     };
 
     let (fx_h, fader_h) = lay.fx_and_fader();
@@ -1188,7 +1196,7 @@ pub(super) fn console_channel(
     );
 
     let route_lbl = if idx == 0 || ch.route == ChannelRoute::Master {
-        "Mstr".to_owned()
+        "Master".to_owned()
     } else {
         format!("st.{}", idx + 1)
     };
@@ -1233,17 +1241,16 @@ pub(super) fn console_channel(
             title_id: title_id.clone(),
             vol_id: vol_id.clone(),
             name: ch.name.clone(),
-            width: lay.console_w,
-            meter_w: lay.strip_meter_w,
+            width: lay.strip_w,
+            meter_w: lay.meter_w,
             fader_h,
             style,
-            step_down: false,
             editable: true,
             mono: is_mono,
             show_db_scale: false,
             volume_db: f64::from(ch.volume_db),
             levels: [l as f32, r as f32],
-            header: Some(header),
+            header: Header::Inside(Box::new(header)),
             fx_bay,
             pan: PanSlot::Editable {
                 id: pan_id.clone(),

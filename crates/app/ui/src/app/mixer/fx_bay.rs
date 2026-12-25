@@ -341,7 +341,7 @@ fn render_fx_bay(
 
     let (add_text, add_tip) = match scope {
         FxScope::Console(_) => ("+ FX", "Insert an audio effect"),
-        FxScope::Patch { .. } => ("+ Effect", "Add an effect"),
+        FxScope::Patch { .. } => ("+ FX", "Add an effect"),
     };
     if has_overflow {
         let (more_id, add_id) = (format!("{prefix}-fx-more"), format!("{prefix}-fx-add"));
@@ -574,7 +574,7 @@ fn insert_row(
     .tip(tip)
     .id(ui_id);
 
-    let mut items = vec![led, name_el];
+    let mut chevron = None;
     if let Some(mid) = menu_id {
         let show = ui_hov || byp_hov || menu_hov || open;
         let chev_box = stack![if show {
@@ -590,7 +590,8 @@ fn insert_row(
         }]
         .w(SPACE)
         .h(ROW_H);
-        let chev = if menu_hov {
+        // Laid over the end of the name, so a resting name has the slot's whole width.
+        let chev = if show {
             style.wrap_slot(chev_box, true)
         } else {
             chev_box
@@ -601,12 +602,14 @@ fn insert_row(
         .tip(format!("{}: Bypass, Remove, or Replace", insert.name))
         .shrink(0)
         .id(mid);
-        items.push(chev);
+        chevron = Some(row![spacer(), chev].full());
     }
 
     let pill = style
         .wrap_slot(
-            strip_nowrap(&t_hair, items).h(ROW_H).w(Len::Pct(100.)),
+            stack(std::iter::once(strip_nowrap(&t_hair, [led, name_el]).full()).chain(chevron))
+                .h(ROW_H)
+                .w(Len::Pct(100.)),
             open || ui_hov,
         )
         .h(ROW_H)
