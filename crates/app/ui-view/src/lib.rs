@@ -209,16 +209,6 @@ pub fn takes_input(w: &model::Widget) -> bool {
         )
 }
 
-/// `note`'s name with middle C as C3.
-#[must_use]
-pub fn note_name(note: u8) -> String {
-    const NAMES: [&str; 12] = [
-        "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
-    ];
-    let name = NAMES.get(usize::from(note % 12)).copied().unwrap_or("?");
-    format!("{name}{}", i32::from(note / 12) - 2)
-}
-
 #[must_use]
 pub fn widgets_built() -> usize {
     BUILT.load(Ordering::Relaxed)
@@ -1945,7 +1935,7 @@ pub fn readout(w: &model::Widget) -> String {
     }
     match &w.kind {
         Kind::ValueEdit { display, .. } if display.ratio == 0. => {
-            note_name(w.number().clamp(0., 127.) as u8)
+            kontra_design::note_name(w.number().clamp(0., 127.) as u8)
         }
         Kind::Knob { display, .. } | Kind::ValueEdit { display, .. } => {
             display.format_value(w.number(), true)

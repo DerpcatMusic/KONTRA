@@ -18,6 +18,7 @@ kontra-lua = { path = "../../script/lua" }
 kontra-protocol = { path = "../../model/protocol" }
 kontra-stream = { path = "../../engine/stream" }
 kontra-ui-model = { path = "../../model/ui-model" }
+moose-dsp = { workspace = true }
 png = "0.18"
 serde_json = "1"
 

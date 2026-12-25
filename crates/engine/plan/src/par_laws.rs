@@ -116,11 +116,10 @@ pub fn format_readout(r: &ir::Readout, raw: i32, out: &mut Text) -> bool {
         ir::Form::Bpm => return out.push_fmt(format_args!("{v:3.0} BPM")),
         ir::Form::NarrowWhole => return out.push_fmt(format_args!("{v:3.0}")),
         ir::Form::Note => {
-            const NAMES: [&str; 12] = [
-                "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
-            ];
             let n = v as i32;
-            let name = NAMES.get(n.rem_euclid(12) as usize).unwrap_or(&"");
+            let name = moose_dsp::note::NAMES
+                .get(n.rem_euclid(12) as usize)
+                .unwrap_or(&"");
             return out.push_fmt(format_args!("{name}{}", n.div_euclid(12) - 2));
         }
         ir::Form::Rate if v.abs() < 1.0 => return out.push_fmt(format_args!("{v:.2}")),

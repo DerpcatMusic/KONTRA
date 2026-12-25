@@ -10,6 +10,7 @@ publish = false
 workspace = true
 
 [dependencies]
+moose-dsp = { workspace = true }
 morf = { workspace = true }
 morf-kit = { workspace = true }
 morf-kit-controls = { workspace = true }

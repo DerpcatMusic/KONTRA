@@ -941,9 +941,6 @@ impl Display {
 }
 
 fn format_compact(unit: &str, value: f64, integer: bool) -> String {
-    const NOTE_NAMES: [&str; 12] = [
-        "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
-    ];
     let number = |v: f64, int: bool| {
         if int {
             format!("{v:.0}")
@@ -973,7 +970,7 @@ fn format_compact(unit: &str, value: f64, integer: bool) -> String {
         "Megabyte" => (value, "MB"),
         "MidiKey" => {
             let key = value.round() as i32;
-            let name = NOTE_NAMES
+            let name = moose_dsp::note::NAMES
                 .get(key.rem_euclid(12) as usize)
                 .copied()
                 .unwrap_or_default();

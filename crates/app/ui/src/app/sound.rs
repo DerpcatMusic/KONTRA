@@ -3,6 +3,7 @@
 
 use kontra_design::{ZoneBox, a11y_role, mapping_grid, pointer_local, sound_graph};
 use morf::prelude::*;
+use morf_kit::AxisScale;
 
 use super::{Action, Part, View};
 use crate::keyboard::note_name;
@@ -176,21 +177,8 @@ fn envelope_line(e: &Envelope, span: f64) -> Vec<[f64; 2]> {
     line
 }
 
-fn freq_x(hz: f64) -> f64 {
-    (hz.max(1.) / 20.).log10() / 3.
-}
-
-fn x_freq(x: f64) -> f64 {
-    20. * 10f64.powf(3. * x)
-}
-
-fn db_y(db: f64) -> f64 {
-    ((db + 36.) / 54.).clamp(0., 1.)
-}
-
-fn y_db(y: f64) -> f64 {
-    y * 54. - 36.
-}
+/// The level axis of the filter plot, dB.
+const LEVEL: AxisScale = AxisScale::linear(-36., 18.);
 
 fn gain(f: &Filter, hz: f64) -> f64 {
     let (w, q) = (hz / f.hz.max(1.), f.q.max(0.1));
@@ -225,8 +213,11 @@ fn response(filters: &[Filter]) -> Vec<[f64; 2]> {
     (0..=160)
         .map(|k| {
             let x = f64::from(k) / 160.;
-            let g: f64 = filters.iter().map(|f| gain(f, x_freq(x))).product();
-            [x, db_y(20. * g.max(1e-6).log10())]
+            let g: f64 = filters
+                .iter()
+                .map(|f| gain(f, AxisScale::AUDIO.value(x)))
+                .product();
+            [x, LEVEL.place_in(20. * g.max(1e-6).log10())]
         })
         .collect()
 }
@@ -240,7 +231,7 @@ fn response_handles(filters: &[Filter]) -> Vec<[f64; 2]> {
             } else {
                 20. * f.q.max(0.1).log10()
             };
-            [freq_x(f.hz), db_y(db)]
+            [AxisScale::AUDIO.place(f.hz.max(1.)), LEVEL.place_in(db)]
         })
         .collect()
 }
@@ -250,11 +241,14 @@ fn response_edit(filters: &[Filter], i: usize, [x, y]: [f64; 2]) -> Vec<(Param, 
         return Vec::new();
     };
     let up = if is_band(f) {
-        (Param::Gain(i), y_db(y).clamp(-24., 18.))
+        (Param::Gain(i), LEVEL.value(y).clamp(-24., 18.))
     } else {
-        (Param::Q(i), 10f64.powf(y_db(y) / 20.).clamp(0.3, 30.))
+        (
+            Param::Q(i),
+            10f64.powf(LEVEL.value(y) / 20.).clamp(0.3, 30.),
+        )
     };
-    vec![(Param::Hz(i), x_freq(x.clamp(0., 1.))), up]
+    vec![(Param::Hz(i), AxisScale::AUDIO.value_in(x)), up]
 }
 
 pub(super) fn view(ui: &mut Ui, p: &mut Part, n: usize, v: &mut View, out: &mut Vec<Action>) -> El {
@@ -512,15 +506,15 @@ fn response_panel(
         |f| format!("{} {} of {}", kind(f), focus + 1, s.filters.len()),
     );
     let gx = [
-        freq_x(100.) as f32,
-        freq_x(1000.) as f32,
-        freq_x(10_000.) as f32,
+        AxisScale::AUDIO.place(100.) as f32,
+        AxisScale::AUDIO.place(1000.) as f32,
+        AxisScale::AUDIO.place(10_000.) as f32,
     ];
     let gy = [
-        db_y(-24.) as f32,
-        db_y(-12.) as f32,
-        db_y(0.) as f32,
-        db_y(12.) as f32,
+        LEVEL.place_in(-24.) as f32,
+        LEVEL.place_in(-12.) as f32,
+        LEVEL.place_in(0.) as f32,
+        LEVEL.place_in(12.) as f32,
     ];
     vtight([
         row![section("Filter · EQ"), spacer(), dim(what)],

@@ -1436,6 +1436,7 @@ dependencies = [
 name = "kontra-design"
 version = "0.0.0"
 dependencies = [
+ "moose-dsp",
  "morf",
  "morf-kit",
  "morf-kit-controls",
@@ -1479,6 +1480,7 @@ version = "0.0.0"
 dependencies = [
  "kontra-dsp-core",
  "kontra-law",
+ "moose-dsp",
 ]
 
 [[package]]
@@ -1570,6 +1572,7 @@ dependencies = [
  "kontra-ui-model",
  "kontra-ui-pictures",
  "kontra-ui-view",
+ "moose-dsp",
  "png",
  "serde_json",
 ]
@@ -1847,6 +1850,7 @@ dependencies = [
  "kontra-stream",
  "kontra-vm",
  "kontra-voice",
+ "moose-dsp",
 ]
 
 [[package]]
@@ -1893,7 +1897,7 @@ dependencies = [
  "kontra-ir",
  "kontra-stream",
  "kontra-voice",
- "realfft",
+ "moose-dsp",
 ]
 
 [[package]]
@@ -1976,6 +1980,7 @@ name = "kontra-ui-model"
 version = "0.0.0"
 dependencies = [
  "kontra-ir",
+ "moose-dsp",
 ]
 
 [[package]]
@@ -2017,6 +2022,7 @@ version = "0.0.0"
 dependencies = [
  "kontra-dsp-core",
  "kontra-stream",
+ "moose-dsp",
  "moose-grain",
  "smallvec",
 ]

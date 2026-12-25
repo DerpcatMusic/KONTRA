@@ -33,22 +33,6 @@ pub(crate) fn init() {
     let _ = std::sync::LazyLock::force(&SINC_BANKS);
 }
 
-/// Zeroth-order modified Bessel function of the first kind `I_0(x)` for the Kaiser window.
-fn bessel_i0(x: f64) -> f64 {
-    let mut sum = 1.0;
-    let mut term = 1.0;
-    let half_x = 0.5 * x;
-    for k in 1..=25 {
-        let ratio = half_x / f64::from(k);
-        term *= ratio * ratio;
-        sum += term;
-        if term < 1e-15 * sum {
-            break;
-        }
-    }
-    sum
-}
-
 /// The Kaiser-windowed sinc at `u >= 0` lobes; `inv_i0` is `1 / I0(β)`.
 fn windowed_sinc(u: f64, inv_i0: f64) -> f64 {
     if u == 0.0 {
@@ -59,12 +43,12 @@ fn windowed_sinc(u: f64, inv_i0: f64) -> f64 {
     }
     let x = std::f64::consts::PI * u;
     let r = u / SINC_LOBES as f64;
-    x.sin() / x * bessel_i0(KAISER_BETA * (1.0 - r * r).max(0.0).sqrt()) * inv_i0
+    x.sin() / x * moose_dsp::window::bessel_i0(KAISER_BETA * (1.0 - r * r).max(0.0).sqrt()) * inv_i0
 }
 
 /// Precomputes the half-sided Kaiser-windowed sinc table over `u in [0, SINC_LOBES]`.
 fn build_sinc_table() -> [f32; SINC_STORED] {
-    let inv_i0 = 1.0 / bessel_i0(KAISER_BETA);
+    let inv_i0 = 1.0 / moose_dsp::window::bessel_i0(KAISER_BETA);
     std::array::from_fn(|i| {
         let u = (i as f64 / SINC_TABLE_LEN as f64) * SINC_LOBES as f64;
         windowed_sinc(u, inv_i0) as f32
@@ -86,7 +70,7 @@ pub(crate) struct SincBank {
 impl SincBank {
     fn new(min_step: f64, max_step: f64) -> Self {
         let (half, scale) = sinc_params(max_step);
-        let inv_i0 = 1.0 / bessel_i0(KAISER_BETA);
+        let inv_i0 = 1.0 / moose_dsp::window::bessel_i0(KAISER_BETA);
         let taps = 2 * half + 1;
         let padded_frames = taps.next_multiple_of(4);
         let stride = padded_frames * 2;
@@ -374,7 +358,7 @@ mod sinc_quality_tests {
                     })
                     .collect();
                 let (ref_half, ref_scale) = sinc_params(step);
-                let inv_i0 = 1.0 / bessel_i0(KAISER_BETA);
+                let inv_i0 = 1.0 / moose_dsp::window::bessel_i0(KAISER_BETA);
                 let mut alias_sq = 0.0f64;
                 let mut ref_sq = 0.0f64;
                 for i in 0..n {

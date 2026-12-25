@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use kontra_design::{envelope_curve, kit};
 use kontra_protocol::edit::{EditOp, EditorGroup, EditorSelection, EditorSnapshot};
 use morf::prelude::*;
+use morf_kit::AxisScale;
 
 use super::super::Action;
 use super::{drag_tx_id, emit_edit, selected_group, studio_knob, target_groups};
@@ -15,6 +16,8 @@ use crate::kit::{
 };
 use crate::theme::{CONTROL, NOTCH, SPACE, TIGHT};
 
+/// Hz.
+const LFO_RATE: AxisScale = AxisScale::log(0.05, 25.0);
 const MOD_SOURCES: [&str; 9] = [
     "Velocity",
     "Mod Wheel (CC1)",
@@ -222,7 +225,7 @@ pub(super) fn lfo_module(
         Some(wave_sel),
     );
     let (mut rate_n, mut fade_n, mut phase_n) = (
-        ((lfo.rate_hz.clamp(0.05, 25.0) / 0.05).ln() / (25.0_f32 / 0.05).ln()) as f64,
+        LFO_RATE.place_in(lfo.rate_hz),
         ms_to_norm(lfo.fade_ms, 5000.0),
         f64::from(lfo.phase.clamp(0.0, 1.0)),
     );
@@ -280,7 +283,7 @@ pub(super) fn lfo_module(
                 group: group.index,
                 lfo: lfo.index,
                 wave: wave_r.changed.map_or(lfo.wave, |w| w as u8),
-                rate_hz: 0.05 * (25.0_f32 / 0.05).powf(rate_n.clamp(0.0, 1.0) as f32),
+                rate_hz: LFO_RATE.value_in(rate_n) as f32,
                 fade_ms: norm_to_ms(fade_n, 5000.0),
                 phase: phase_n.clamp(0.0, 1.0) as f32,
                 free_clock: lfo.free_clock ^ clk_r.changed,

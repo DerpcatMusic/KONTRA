@@ -170,15 +170,6 @@ fn articulation_short_label(group_name: &str) -> String {
     }
 }
 
-fn midi_note_name(note: u8) -> String {
-    const NAMES: [&str; 12] = [
-        "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
-    ];
-    let name = NAMES.get(usize::from(note % 12)).copied().unwrap_or("C");
-    let oct = i32::from(note / 12) - 2;
-    format!("{name}{oct}")
-}
-
 fn make_card(name: &str, page: PageRef, rect: Rect) -> Widget {
     let mut w = Widget::new(name, page, rect, Kind::Panel);
     w.colors = Colors {
@@ -629,7 +620,7 @@ fn build_keyswitch_bar(
                 },
                 Kind::Button { momentary: false },
             );
-            btn.text = format!("{label}\n{}", midi_note_name(*key));
+            btn.text = format!("{label}\n{}", moose_dsp::note::name(i32::from(*key), 3));
             btn.binding = Binding::Note {
                 key: *key,
                 velocity: VelocityFrom::Fixed(100),

@@ -10,3 +10,4 @@ workspace = true
 
 [dependencies]
 kontra-ir = { path = "../ir" }
+moose-dsp = { workspace = true }

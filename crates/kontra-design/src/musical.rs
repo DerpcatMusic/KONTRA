@@ -30,11 +30,7 @@ fn is_black(note: u8) -> bool {
 /// `note`'s name with middle C as C3.
 #[must_use]
 pub fn note_name(note: u8) -> String {
-    const NAMES: [&str; 12] = [
-        "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
-    ];
-    let name = NAMES.get(usize::from(note % 12)).copied().unwrap_or("?");
-    format!("{name}{}", i32::from(note / 12) - 2)
+    moose_dsp::note::name(i32::from(note), 3)
 }
 
 /// Data displayed on the piano keybed.

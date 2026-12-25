@@ -13,6 +13,7 @@ use std::sync::LazyLock;
 
 use kontra_dsp_core::{flush_f32 as flush32, math::fast_tanh_f32};
 use kontra_stream::{Decoded, Mix, StreamClient};
+use moose_dsp::fft::{Complex, RealFft};
 
 use crate::{Loop, Region};
 
@@ -310,61 +311,6 @@ fn read_source_at(ctx: &mut ModeRenderCtx<'_>, pos: f64, stride: f64, out: &mut 
     miss
 }
 
-/// In-place radix-2 Cooley-Tukey complex FFT (`N = 512`, zero heap allocation).
-fn fft_512(re: &mut [f32; STFT_N], im: &mut [f32; STFT_N], inverse: bool) {
-    let mut j = 0usize;
-    for i in 1..STFT_N {
-        let mut bit = STFT_N >> 1;
-        while (j & bit) != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j ^= bit;
-        if i < j {
-            re.swap(i, j);
-            im.swap(i, j);
-        }
-    }
-    let sign = if inverse { 1.0f32 } else { -1.0f32 };
-    let mut len = 2usize;
-    while len <= STFT_N {
-        let half = len >> 1;
-        let ang = sign * TAU / len as f32;
-        let (w_sin, w_cos) = ang.sin_cos();
-        for (re_blk, im_blk) in re.chunks_exact_mut(len).zip(im.chunks_exact_mut(len)) {
-            let (re_lo, re_hi) = re_blk.split_at_mut(half);
-            let (im_lo, im_hi) = im_blk.split_at_mut(half);
-            let (mut wr, mut wi) = (1.0f32, 0.0f32);
-            for (((ur, ui), vr_slot), vi_slot) in re_lo
-                .iter_mut()
-                .zip(im_lo.iter_mut())
-                .zip(re_hi.iter_mut())
-                .zip(im_hi.iter_mut())
-            {
-                let (rb, ib) = (*vr_slot, *vi_slot);
-                let vr = rb * wr - ib * wi;
-                let vi = rb * wi + ib * wr;
-                let (ra, ia) = (*ur, *ui);
-                *ur = ra + vr;
-                *ui = ia + vi;
-                *vr_slot = ra - vr;
-                *vi_slot = ia - vi;
-                let next_wr = wr * w_cos - wi * w_sin;
-                wi = wr * w_sin + wi * w_cos;
-                wr = next_wr;
-            }
-        }
-        len <<= 1;
-    }
-    if inverse {
-        let inv_n = 1.0 / STFT_N as f32;
-        for (r, x) in re.iter_mut().zip(im.iter_mut()) {
-            *r *= inv_n;
-            *x *= inv_n;
-        }
-    }
-}
-
 #[inline]
 fn princarg(phase: f32) -> f32 {
     let p = (phase + PI).rem_euclid(TAU) - PI;
@@ -373,26 +319,14 @@ fn princarg(phase: f32) -> f32 {
 
 /// Extracts smoothed cepstral log-magnitude spectral envelope (`0..=256` bins).
 fn cepstral_envelope_512(
+    fft: &mut RealFft<f32>,
     mag: &[f32; STFT_BINS],
     lifter: usize,
     out_log_env: &mut [f32; STFT_BINS],
 ) {
-    let mut re = [0.0f32; STFT_N];
-    let mut im = [0.0f32; STFT_N];
-    for (k, &m) in mag.iter().enumerate() {
-        let lm = m.max(1e-5).ln();
-        if let Some(slot) = re.get_mut(k) {
-            *slot = lm;
-        }
-        if k > 0
-            && k < STFT_HALF
-            && let Some(mirror) = re.get_mut(STFT_N - k)
-        {
-            *mirror = lm;
-        }
-    }
-    fft_512(&mut re, &mut im, true);
-    im.fill(0.0);
+    let mut time = [0.0f32; STFT_N];
+    let mut bins = mag.map(|m| Complex::new(m.max(1e-5).ln(), 0.0));
+    fft.inverse(&mut bins, &mut time);
     let cut = lifter.clamp(6, 64);
     for k in 1..STFT_HALF {
         let w = if k < cut {
@@ -405,20 +339,16 @@ fn cepstral_envelope_512(
         } else {
             0.0
         };
-        if let Some(v) = re.get_mut(k) {
+        if let Some(v) = time.get_mut(k) {
             *v *= w;
         }
-        if let Some(v) = re.get_mut(STFT_N - k) {
+        if let Some(v) = time.get_mut(STFT_N - k) {
             *v *= w;
         }
     }
-    if let Some(nyq) = re.get_mut(STFT_HALF) {
-        *nyq = 0.0;
-    }
-    fft_512(&mut re, &mut im, false);
-    if let Some(src) = re.get(..STFT_BINS) {
-        out_log_env.copy_from_slice(src);
-    }
+    time[STFT_HALF] = 0.0;
+    fft.forward(&mut time, &mut bins);
+    *out_log_env = bins.map(|bin| bin.re);
 }
 
 /// Snaps a granular reset target to the nearest rising zero-crossing within ±64 samples
@@ -711,7 +641,12 @@ impl TimeMachineProState {
         self.done = false;
     }
 
-    fn synthesize_hop(&mut self, ctx: &mut ModeRenderCtx<'_>, step: f64) -> u32 {
+    fn synthesize_hop(
+        &mut self,
+        ctx: &mut ModeRenderCtx<'_>,
+        fft: &mut RealFft<f32>,
+        step: f64,
+    ) -> u32 {
         let hann = &*HANN_512;
         let eff_speed = (self.spec.speed * ctx.speed).clamp(0.05, 8.0);
         let rate_ratio = ctx.rate_ratio.max(0.05);
@@ -740,18 +675,18 @@ impl TimeMachineProState {
         let cola_norm = 1.0f32 / 1.5; // 4 overlapping Hann^2 windows at 75% overlap sum to 1.5
 
         for ch in 0..2 {
-            let mut re = [0.0f32; STFT_N];
-            let mut im = [0.0f32; STFT_N];
-            for ((dst, src), &w) in re.iter_mut().zip(&frame_b).zip(hann) {
+            let mut time = [0.0f32; STFT_N];
+            let mut bins = [Complex::new(0.0f32, 0.0); STFT_BINS];
+            for ((dst, src), &w) in time.iter_mut().zip(&frame_b).zip(hann) {
                 *dst = src.get(ch).copied().unwrap_or(0.0) * w;
             }
-            fft_512(&mut re, &mut im, false);
+            fft.forward(&mut time, &mut bins);
 
             let mut mag_b = [0.0f32; STFT_BINS];
             let mut ph_b = [0.0f32; STFT_BINS];
-            for (((m, p), &r), &i_v) in mag_b.iter_mut().zip(&mut ph_b).zip(&re).zip(&im) {
-                *m = r.hypot(i_v);
-                *p = i_v.atan2(r);
+            for ((m, p), bin) in mag_b.iter_mut().zip(&mut ph_b).zip(&bins) {
+                *m = bin.re.hypot(bin.im);
+                *p = bin.im.atan2(bin.re);
             }
 
             // Nearest-peak Identity Phase Locking (Laroche & Dolson): lock both the
@@ -831,20 +766,15 @@ impl TimeMachineProState {
 
             // Cepstral formant preservation & independent formant shifting.
             if apply_formant {
-                let mut re_a = [0.0f32; STFT_N];
-                let mut im_a = [0.0f32; STFT_N];
-                for ((dst, src), &w) in re_a.iter_mut().zip(&frame_a).zip(hann) {
+                for ((dst, src), &w) in time.iter_mut().zip(&frame_a).zip(hann) {
                     *dst = src.get(ch).copied().unwrap_or(0.0) * w;
                 }
-                fft_512(&mut re_a, &mut im_a, false);
-                let mut mag_a = [0.0f32; STFT_BINS];
-                for ((m, &r), &i_v) in mag_a.iter_mut().zip(&re_a).zip(&im_a) {
-                    *m = r.hypot(i_v);
-                }
+                fft.forward(&mut time, &mut bins);
+                let mag_a = bins.map(|bin| bin.re.hypot(bin.im));
                 let mut env_a = [0.0f32; STFT_BINS];
                 let mut env_b = [0.0f32; STFT_BINS];
-                cepstral_envelope_512(&mag_a, lifter, &mut env_a);
-                cepstral_envelope_512(&mag_b, lifter, &mut env_b);
+                cepstral_envelope_512(fft, &mag_a, lifter, &mut env_a);
+                cepstral_envelope_512(fft, &mag_b, lifter, &mut env_b);
                 for (k, (m_b, &e_b)) in mag_b.iter_mut().zip(&env_b).enumerate() {
                     let src_bin = if self.spec.keep_formants {
                         (k as f32 / formant_ratio).clamp(0.0, STFT_HALF as f32)
@@ -866,30 +796,14 @@ impl TimeMachineProState {
                 }
             }
 
-            // Reconstruct Hermitian-symmetric complex spectrum & IFFT.
-            for (k, (&m, &ph)) in mag_b.iter().zip(&new_synth).enumerate() {
-                let (s, c) = ph.sin_cos();
-                let (rv, iv) = (m * c, m * s);
-                if let (Some(rk), Some(ik)) = (re.get_mut(k), im.get_mut(k)) {
-                    *rk = rv;
-                    *ik = iv;
-                }
-                if k > 0
-                    && k < STFT_HALF
-                    && let (Some(rm), Some(im_m)) = (re.get_mut(STFT_N - k), im.get_mut(STFT_N - k))
-                {
-                    *rm = rv;
-                    *im_m = -iv;
-                }
+            for ((bin, &m), &ph) in bins.iter_mut().zip(&mag_b).zip(&new_synth) {
+                let (sin, cos) = ph.sin_cos();
+                *bin = Complex::new(m * cos, m * sin);
             }
-            im[0] = 0.0;
-            if let Some(nyq_im) = im.get_mut(STFT_HALF) {
-                *nyq_im = 0.0;
-            }
-            fft_512(&mut re, &mut im, true);
+            fft.inverse(&mut bins, &mut time);
 
             // Overlap-add into circular output buffer.
-            for (i, (&r_val, &w)) in re.iter().zip(hann).enumerate() {
+            for (i, (&r_val, &w)) in time.iter().zip(hann).enumerate() {
                 let idx = (self.ola_read + i) & (STFT_N - 1);
                 if let Some(slot) = self.ola.get_mut(idx).and_then(|f| f.get_mut(ch)) {
                     *slot += r_val * w * cola_norm;
@@ -903,7 +817,12 @@ impl TimeMachineProState {
         miss
     }
 
-    fn render(&mut self, ctx: &mut ModeRenderCtx<'_>, out: &mut [[f32; 2]]) -> (u32, usize, bool) {
+    fn render(
+        &mut self,
+        ctx: &mut ModeRenderCtx<'_>,
+        fft: &mut RealFft<f32>,
+        out: &mut [[f32; 2]],
+    ) -> (u32, usize, bool) {
         if self.done {
             out.fill([0.0; 2]);
             return (0, 0, true);
@@ -928,7 +847,7 @@ impl TimeMachineProState {
                     }
                 } else {
                     let step = (ctx.step + ctx.step_inc * i as f64).max(0.05);
-                    miss += self.synthesize_hop(ctx, step);
+                    miss += self.synthesize_hop(ctx, fft, step);
                 }
             }
             let s = self
@@ -1514,6 +1433,7 @@ enum ModeInner {
 /// the audio thread without any heap allocation or deallocation.
 pub struct SourceModeEngine {
     inner: ModeInner,
+    fft: RealFft<f32>,
 }
 
 impl SourceModeEngine {
@@ -1523,6 +1443,7 @@ impl SourceModeEngine {
         init_tables();
         Box::new(Self {
             inner: ModeInner::None,
+            fft: RealFft::new(STFT_N),
         })
     }
 
@@ -1532,6 +1453,7 @@ impl SourceModeEngine {
         init_tables();
         let mut eng = Self {
             inner: ModeInner::None,
+            fft: RealFft::new(STFT_N),
         };
         eng.configure(Some(&spec));
         eng
@@ -1704,7 +1626,7 @@ impl SourceModeEngine {
             ModeInner::BeatMachine(st) => st.render(ctx, out),
             ModeInner::TimeMachine1(st) => st.render(ctx, out),
             ModeInner::TimeMachine2(st) => st.render(ctx, out),
-            ModeInner::TimeMachinePro(st) => st.render(ctx, out),
+            ModeInner::TimeMachinePro(st) => st.render(ctx, &mut self.fft, out),
             ModeInner::ToneMachine(st) => st.render(ctx, out),
             ModeInner::Vintage(st) => st.render(ctx, out),
         }

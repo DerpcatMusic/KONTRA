@@ -15,6 +15,7 @@ kontra-ir = { path = "../../model/ir" }
 kontra-script-ui = { path = "../script-ui" }
 kontra-vm = { path = "../vm" }
 kontra-voice = { path = "../voice" }
+moose-dsp = { workspace = true }
 
 [dev-dependencies]
 kontra-stream = { path = "../stream" }
