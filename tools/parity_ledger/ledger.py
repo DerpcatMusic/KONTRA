@@ -1494,7 +1494,7 @@ def _evaluate_kontakt_host_rows(
     nkb_l2 = (
         _find_rust_unit_test_receipt(
             repo_root,
-            ("crates/app/host/tests/rack.rs", "crates/app/host/src/rack.rs"),
+            ("crates/app/host/tests/rack_routing_and_audio.rs", "crates/app/host/src/rack.rs"),
             r"bank_program_change|nkb_bank",
         )
         if nkb_wired
@@ -1511,7 +1511,7 @@ def _evaluate_kontakt_host_rows(
     nkm_l2 = (
         _find_rust_unit_test_receipt(
             repo_root,
-            ("crates/app/host/tests/rack.rs", "crates/app/host/src/rack.rs"),
+            ("crates/app/host/tests/rack_routing_and_audio.rs", "crates/app/host/src/rack.rs"),
             r"multi_64_parts|nkm_port_and_aux",
         )
         if nkm_wired
@@ -1545,7 +1545,7 @@ def _evaluate_kontakt_host_rows(
     cc_l2 = (
         _find_rust_unit_test_receipt(
             repo_root,
-            ("crates/app/host/tests/rack.rs", "crates/app/host/src/rack.rs"),
+            ("crates/app/host/tests/rack_state_and_presets.rs", "crates/app/host/src/rack.rs"),
             r"midi_cc_learn",
         )
         if cc_wired
@@ -1624,7 +1624,7 @@ def _evaluate_kontakt_host_rows(
     dnd_l2 = (
         _find_rust_unit_test_receipt(
             repo_root,
-            ("crates/app/host/tests/rack.rs", "crates/app/face/src/lib.rs"),
+            ("crates/app/host/tests/rack_state_and_presets.rs", "crates/app/face/src/lib.rs"),
             r"midi_drag_out|midi_export",
         )
         if dnd_wired
@@ -1641,7 +1641,7 @@ def _evaluate_kontakt_host_rows(
     nks_l2 = (
         _find_rust_unit_test_receipt(
             repo_root,
-            ("crates/app/host/tests/w5_kontakt8_host_runtimes.rs",),
+            ("crates/app/host/tests/formats.rs",),
             r"nks2_nav_ksp_and_control_par_live_mapping",
         )
         if nks_wired
@@ -1657,7 +1657,7 @@ def _evaluate_kontakt_host_rows(
     kui_l2 = (
         _find_rust_unit_test_receipt(
             repo_root,
-            ("crates/app/host/tests/w5_kontakt8_host_runtimes.rs",),
+            ("crates/app/host/tests/formats.rs",),
             r"komplete_ui_kscript_and_native_ui_live_session",
         )
         if kui_wired
@@ -1673,7 +1673,7 @@ def _evaluate_kontakt_host_rows(
     k8t_l2 = (
         _find_rust_unit_test_receipt(
             repo_root,
-            ("crates/app/host/tests/w5_kontakt8_host_runtimes.rs",),
+            ("crates/app/host/tests/formats.rs",),
             r"k8_midi_tools_chords_and_arp_render_richer_audio|k8_leap_nkl_kit_loads_and_renders_distinct_fx_audio",
         )
         if k8t_wired
@@ -1689,7 +1689,7 @@ def _evaluate_kontakt_host_rows(
     scl_l2 = (
         _find_rust_unit_test_receipt(
             repo_root,
-            ("crates/app/host/tests/w5_kontakt8_host_runtimes.rs",),
+            ("crates/app/host/tests/formats.rs",),
             r"microtuning_scala_19tet_and_just_intonation_shift_audio_pitch",
         )
         if scl_wired

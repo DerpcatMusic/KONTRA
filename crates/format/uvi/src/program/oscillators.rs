@@ -119,20 +119,16 @@ fn target_osc_group(
     with_osc_group(base, extra, generator, zones, |_| {});
 }
 
-#[expect(clippy::too_many_arguments)]
 fn target_synth_osc(
-    osc: Node,
-    span: &Span,
-    slot: u16,
-    bypassed: bool,
+    c: OscCtx<'_>,
     base: &mut ir::Group,
     extra: &mut Vec<ir::Group>,
     generator: ir::Generator,
     tune_off: f64,
 ) {
-    let zone = synth_zone(osc, span, slot, bypassed, 0.0, tune_off, 0.0);
+    let zone = synth_zone(c.osc, c.span, c.slot, c.bypassed, 0.0, tune_off, 0.0);
     with_osc_group(base, extra, generator, vec![zone], |target| {
-        apply_note_tracking(osc, target);
+        apply_note_tracking(c.osc, target);
     });
 }
 
@@ -171,6 +167,12 @@ pub(super) fn translate<L: Library>(
     slot: u16,
     bypassed: bool,
 ) -> Result<(), String> {
+    let ctx = OscCtx {
+        osc,
+        span,
+        slot,
+        bypassed,
+    };
     let tag = osc.tag_name().name();
     match tag {
         "SampleMappingOscillator" => {
@@ -184,35 +186,26 @@ pub(super) fn translate<L: Library>(
                 }
             }
         }
-        "TimeAndPitchOscillator" | "PhaseVocoderOscillator" => {
-            let speed = num(osc, "Speed", 1.0)?.clamp(0.1, 4.0) as f32;
+        "TimeAndPitchOscillator" | "PhaseVocoderOscillator" | "LoopLabOscillator" => {
+            let (attr, msg) = if tag == "LoopLabOscillator" {
+                ("TempoMultiplicator", "LoopLabOscillator slice playback")
+            } else {
+                ("Speed", "spectral time-stretch formant")
+            };
+            let speed = nf(osc, attr, 1.0, 0.1, 4.0)?;
             let before = group.zones.len();
             tr.player(osc, placement, span, group, slot, bypassed)?;
             if group.zones.len() > before {
                 group.speed = Some(speed);
             }
             if !bypassed {
-                tr.notes
-                    .add(ir::Impact::Audible, "spectral time-stretch formant", tag);
-            }
-        }
-        "LoopLabOscillator" => {
-            let speed = num(osc, "TempoMultiplicator", 1.0)?.clamp(0.1, 4.0) as f32;
-            let before = group.zones.len();
-            tr.player(osc, placement, span, group, slot, bypassed)?;
-            if group.zones.len() > before {
-                group.speed = Some(speed);
-            }
-            if !bypassed {
-                tr.notes
-                    .add(ir::Impact::Audible, "LoopLabOscillator slice playback", tag);
+                tr.notes.add(ir::Impact::Audible, msg, tag);
             }
         }
         "GranularOscillator" | "MultiGrainOscillator" | "NewGranularOscillator" => {
             let before = group.zones.len();
             tr.player(osc, placement, span, group, slot, bypassed)?;
-            let sample = group.zones.get(before).map(|z| z.sample);
-            if let Some(sample) = sample {
+            if let Some(sample) = group.zones.get(before).map(|z| z.sample) {
                 let raw_grain = num(osc, "GrainSize", 0.08)?;
                 let grain_ms = (if raw_grain < 2.0 {
                     raw_grain * 1000.0
@@ -220,16 +213,14 @@ pub(super) fn translate<L: Library>(
                     raw_grain
                 })
                 .clamp(2.0, 2000.0) as f32;
-                let density = num(osc, "Density", 8.0)?.clamp(0.1, 100.0) as f32;
-                let position = num(osc, "Position", 0.0)?.clamp(0.0, 1.0) as f32;
-                let pitch_semitones =
-                    (num(osc, "CoarseTune", 0.0)? + num(osc, "FineTune", 0.0)? / 100.0) as f32;
                 let generator = ir::Generator::Granular {
                     sample,
                     grain_ms,
-                    density,
-                    position,
-                    pitch_semitones,
+                    density: nf(osc, "Density", 8.0, 0.1, 100.0)?,
+                    position: nf(osc, "Position", 0.0, 0.0, 1.0)?,
+                    pitch_semitones: (num(osc, "CoarseTune", 0.0)?
+                        + num(osc, "FineTune", 0.0)? / 100.0)
+                        as f32,
                     spread: 0.0,
                 };
                 if before == 0 && group.generator.is_none() {
@@ -244,11 +235,7 @@ pub(super) fn translate<L: Library>(
                 target_osc_group(
                     group,
                     extra,
-                    ir::Generator::Oscillator {
-                        wave: ir::Wave::Saw,
-                        tune_semitones: 0.0,
-                        phase: 0.0,
-                    },
+                    osc_gen(ir::Wave::Saw, 0.0),
                     vec![synth_zone(osc, span, slot, bypassed, 0.0, 0.0, 0.0)],
                 );
             }
@@ -279,16 +266,7 @@ pub(super) fn translate<L: Library>(
                     osc, span, slot, bypassed, norm_db, tune_off, pan,
                 ));
             }
-            target_osc_group(
-                group,
-                extra,
-                ir::Generator::Oscillator {
-                    wave,
-                    tune_semitones: 0.0,
-                    phase,
-                },
-                zones,
-            );
+            target_osc_group(group, extra, osc_gen(wave, phase), zones);
         }
         "MinBlepGeneratorStack" => {
             // Up to 8 stacked oscillators with official per-oscillator attrs (`Waveform1..8`,
@@ -333,29 +311,41 @@ pub(super) fn translate<L: Library>(
                         z.volume_db += norm_db;
                     }
                 }
-                target_osc_group(
-                    group,
-                    extra,
-                    ir::Generator::Oscillator {
-                        wave,
-                        tune_semitones: 0.0,
-                        phase,
-                    },
-                    zones,
-                );
+                target_osc_group(group, extra, osc_gen(wave, phase), zones);
             }
         }
         "NoiseOscillator" => {
-            target_osc_group(
-                group,
-                extra,
-                ir::Generator::Oscillator {
-                    wave: ir::Wave::Random,
-                    tune_semitones: 0.0,
-                    phase: 0.0,
-                },
-                vec![synth_zone(osc, span, slot, bypassed, 0.0, 0.0, 0.0)],
-            );
+            let tilt_hz = match num(osc, "NoiseType", 0.0)? as i32 {
+                1 => Some(1_400.0), // Pink (-3 dB/oct spectral tilt)
+                2 => Some(240.0),   // Brown (-6 dB/oct deep lowpass)
+                _ => None,          // White (flat spectrum)
+            };
+            let norm_db = db(std::f64::consts::FRAC_1_SQRT_2);
+            let ch: &[(f32, f32, f32)] = if flag(osc, "Stereo") {
+                &[(0.0, -1.0, norm_db), (0.5, 1.0, norm_db)]
+            } else {
+                &[(0.0, 0.0, 0.0)]
+            };
+            for &(phase, pan, g_db) in ch {
+                with_osc_group(
+                    group,
+                    extra,
+                    osc_gen(ir::Wave::Random, phase),
+                    vec![synth_zone(osc, span, slot, bypassed, g_db, 0.0, pan)],
+                    |target| {
+                        if let Some(hz) = tilt_hz {
+                            target
+                                .inserts
+                                .push(wet_fx(ir::EffectKind::Filter(ir::Filter {
+                                    pass: ir::Pass::Low,
+                                    hz,
+                                    stages: 1,
+                                    ..ir::Filter::default()
+                                })));
+                        }
+                    },
+                );
+            }
         }
         "WaveTableOscillator" => {
             let before = group.zones.len();
@@ -400,14 +390,11 @@ pub(super) fn translate<L: Library>(
                     extra.push(g);
                 }
             } else {
+                let phase = num(osc, "StartPhase", 0.0)?.rem_euclid(1.0) as f32;
                 target_osc_group(
                     group,
                     extra,
-                    ir::Generator::Oscillator {
-                        wave: ir::Wave::Saw,
-                        tune_semitones: 0.0,
-                        phase: num(osc, "StartPhase", 0.0)?.rem_euclid(1.0) as f32,
-                    },
+                    osc_gen(ir::Wave::Saw, phase),
                     vec![synth_zone(osc, span, slot, bypassed, 0.0, 0.0, 0.0)],
                 );
                 if !bypassed {
@@ -439,51 +426,47 @@ pub(super) fn translate<L: Library>(
             let mod_index = (level_b + 0.5 * level_c + 0.25 * level_d + feedback).clamp(0.0, 2.0);
 
             let tune_a = 12.0 * ratio_a.log2();
-            let generator = ir::Generator::Oscillator {
-                wave: ir::Wave::Sine,
-                tune_semitones: 0.0,
-                phase: phase_a,
-            };
             let zone = synth_zone(osc, span, slot, bypassed, 0.0, tune_a, 0.0);
-            with_osc_group(group, extra, generator, vec![zone], |target| {
-                if mod_index > 1e-4 {
-                    let wet = (mod_index * 0.75).clamp(0.0, 1.0);
-                    let rm = ir::RingMod {
-                        hz: mod_hz,
-                        spread: 0.0,
-                        bias: 0.0,
-                        quadrature: 0.0,
-                        drive: (feedback * 0.8).clamp(0.0, 1.0),
-                        highpass_hz: 10.0,
-                        feedback: (feedback * 0.5).clamp(0.0, 0.9),
-                        wet,
-                        dry: 1.0 - wet * 0.5,
-                        gate: false,
-                        source: ir::RingSource::Oscillator,
-                    };
-                    target.inserts.push(Some(ir::Effect {
-                        kind: ir::EffectKind::RingMod(rm),
-                        bypass: false,
-                        output: 1.0,
-                        dry: 0.0,
-                    }));
-                    // Sine-PM waveshaping `sin(β·x)` adds Bessel harmonic sidebands `J_n(β)`.
-                    let beta = (1.0 + mod_index * 2.5).clamp(1.0, 6.0);
-                    let shaper = ir::Shaper {
-                        pre_lowpass_hz: None,
-                        curve: ir::DriveCurve::Sine(beta),
-                        lowpass_hz: None,
-                        highpass_hz: None,
-                        sections: ir::Sections::NONE,
-                    };
-                    target.inserts.push(Some(ir::Effect {
-                        kind: ir::EffectKind::Shaper(shaper),
-                        bypass: false,
-                        output: 0.85,
-                        dry: 0.15,
-                    }));
-                }
-            });
+            with_osc_group(
+                group,
+                extra,
+                osc_gen(ir::Wave::Sine, phase_a),
+                vec![zone],
+                |target| {
+                    if mod_index > 1e-4 {
+                        let wet = (mod_index * 0.75).clamp(0.0, 1.0);
+                        let rm = ir::RingMod {
+                            hz: mod_hz,
+                            spread: 0.0,
+                            bias: 0.0,
+                            quadrature: 0.0,
+                            drive: (feedback * 0.8).clamp(0.0, 1.0),
+                            highpass_hz: 10.0,
+                            feedback: (feedback * 0.5).clamp(0.0, 0.9),
+                            wet,
+                            dry: 1.0 - wet * 0.5,
+                            gate: false,
+                            source: ir::RingSource::Oscillator,
+                        };
+                        target.inserts.push(wet_fx(ir::EffectKind::RingMod(rm)));
+                        // Sine-PM waveshaping `sin(β·x)` adds Bessel harmonic sidebands `J_n(β)`.
+                        let beta = (1.0 + mod_index * 2.5).clamp(1.0, 6.0);
+                        let shaper = ir::Shaper {
+                            pre_lowpass_hz: None,
+                            curve: ir::DriveCurve::Sine(beta),
+                            lowpass_hz: None,
+                            highpass_hz: None,
+                            sections: ir::Sections::NONE,
+                        };
+                        target.inserts.push(Some(ir::Effect {
+                            kind: ir::EffectKind::Shaper(shaper),
+                            bypass: false,
+                            output: 0.85,
+                            dry: 0.15,
+                        }));
+                    }
+                },
+            );
             if !bypassed {
                 tr.notes.add(
                     ir::Impact::Audible,
@@ -521,52 +504,18 @@ pub(super) fn translate<L: Library>(
                     synth_zone(osc, span, slot, bypassed, db(gain / sum_gain), semi, pan)
                 })
                 .collect();
-            target_osc_group(
-                group,
-                extra,
-                ir::Generator::Oscillator {
-                    wave: ir::Wave::Sine,
-                    tune_semitones: 0.0,
-                    phase: 0.0,
-                },
-                zones,
-            );
+            target_osc_group(group, extra, osc_gen(ir::Wave::Sine, 0.0), zones);
         }
         "DrumOscillator" => {
-            let shape = num(osc, "Waveform", 0.0)? as i32;
-            let wave = wave_from_index(shape, 0.5);
-            let decay_ms = (num(osc, "OscDecay", 0.08)? * 1000.0) as f32;
-            let pitch_mod = num(osc, "PitchModAmount", 0.5)?.clamp(0.0, 1.0) as f32;
-            let generator = ir::Generator::Oscillator {
-                wave,
-                tune_semitones: 0.0,
-                phase: 0.0,
-            };
-            let zone = synth_zone(osc, span, slot, bypassed, 0.0, 0.0, 0.0);
-            with_osc_group(group, extra, generator, vec![zone], |target| {
-                attach_pitch_drop(target, decay_ms, 24.0 * pitch_mod.max(0.1));
-            });
-            if !bypassed {
-                tr.notes
-                    .add(ir::Impact::Audible, "drum synthesis envelope", tag);
-            }
+            let wave = wave_from_index(num(osc, "Waveform", 0.0)? as i32, 0.5);
+            let ms = (num(osc, "OscDecay", 0.08)? * 1000.0) as f32;
+            let depth = 24.0 * nf(osc, "PitchModAmount", 0.5, 0.0, 1.0)?.max(0.1);
+            drum_osc(tr, ctx, group, extra, tag, wave, ms, depth);
         }
         "BassDrumOscillator" => {
-            let decay_ms = (num(osc, "Decay", 0.12)? * 1000.0) as f32;
-            let tone = num(osc, "Tone", 0.5)?.clamp(0.0, 1.0) as f32;
-            let generator = ir::Generator::Oscillator {
-                wave: ir::Wave::Sine,
-                tune_semitones: 0.0,
-                phase: 0.0,
-            };
-            let zone = synth_zone(osc, span, slot, bypassed, 0.0, 0.0, 0.0);
-            with_osc_group(group, extra, generator, vec![zone], |target| {
-                attach_pitch_drop(target, decay_ms, 12.0 + 24.0 * tone);
-            });
-            if !bypassed {
-                tr.notes
-                    .add(ir::Impact::Audible, "drum synthesis envelope", tag);
-            }
+            let ms = (num(osc, "Decay", 0.12)? * 1000.0) as f32;
+            let depth = 12.0 + 24.0 * nf(osc, "Tone", 0.5, 0.0, 1.0)?;
+            drum_osc(tr, ctx, group, extra, tag, ir::Wave::Sine, ms, depth);
         }
         "Additive" => {
             let raw_cut = num(osc, "Cutoff", 18_000.0)?;
@@ -598,7 +547,7 @@ pub(super) fn translate<L: Library>(
                 safe_bass: flag(osc, "SafeBass"),
                 tune_semitones: 0.0,
             };
-            target_synth_osc(osc, span, slot, bypassed, group, extra, gen_spec, 0.0);
+            target_synth_osc(ctx, group, extra, gen_spec, 0.0);
         }
         "HyperSaw" => {
             let gen_spec = ir::Generator::UnisonSaw {
@@ -615,7 +564,7 @@ pub(super) fn translate<L: Library>(
                 stack_mode: nu(osc, "StackMode", 0.0, 0.0, 2.0)?,
                 tune_semitones: 0.0,
             };
-            target_synth_osc(osc, span, slot, bypassed, group, extra, gen_spec, 0.0);
+            target_synth_osc(ctx, group, extra, gen_spec, 0.0);
         }
         "BuchlaOscillator" => {
             let gen_spec = ir::Generator::Wavefolder {
@@ -637,7 +586,7 @@ pub(super) fn translate<L: Library>(
                 resonance: nf(osc, "Resonance", 0.15, 0.0, 0.92)?,
                 tune_semitones: 0.0,
             };
-            target_synth_osc(osc, span, slot, bypassed, group, extra, gen_spec, 0.0);
+            target_synth_osc(ctx, group, extra, gen_spec, 0.0);
         }
         "PdOscillator" => {
             let gen_spec = ir::Generator::PhaseDistortion {
@@ -652,7 +601,7 @@ pub(super) fn translate<L: Library>(
                 oversampling: nu(osc, "Oversampling", 2.0, 1.0, 4.0)?,
                 tune_semitones: 0.0,
             };
-            target_synth_osc(osc, span, slot, bypassed, group, extra, gen_spec, 0.0);
+            target_synth_osc(ctx, group, extra, gen_spec, 0.0);
         }
         "FmExplorerOscillator" => {
             let gen_spec = ir::Generator::Fm3Op {
@@ -671,7 +620,7 @@ pub(super) fn translate<L: Library>(
                 oversampling: nu(osc, "Oversampling", 2.0, 1.0, 4.0)?,
                 tune_semitones: 0.0,
             };
-            target_synth_osc(osc, span, slot, bypassed, group, extra, gen_spec, 0.0);
+            target_synth_osc(ctx, group, extra, gen_spec, 0.0);
         }
         "VosimOscillator" => {
             let raw_f = num(osc, "Formant", 900.0)?;
@@ -695,7 +644,7 @@ pub(super) fn translate<L: Library>(
                 morph_time: nf(osc, "MorphTime", 0.05, 0.002, 5.0)?,
                 tune_semitones: 0.0,
             };
-            target_synth_osc(osc, span, slot, bypassed, group, extra, gen_spec, 0.0);
+            target_synth_osc(ctx, group, extra, gen_spec, 0.0);
         }
         "PluckOscillator" => {
             let raw_ec = num(osc, "ExcitationCutoff", 8000.0)?;
@@ -724,9 +673,7 @@ pub(super) fn translate<L: Library>(
                 tune_semitones: 0.0,
             };
             let str_coarse = num(osc, "StringCoarseTune", 0.0)?;
-            target_synth_osc(
-                osc, span, slot, bypassed, group, extra, gen_spec, str_coarse,
-            );
+            target_synth_osc(ctx, group, extra, gen_spec, str_coarse);
         }
         "BowedStringOscillatorModal" => {
             let gen_spec = ir::Generator::BowedModal {
@@ -746,7 +693,7 @@ pub(super) fn translate<L: Library>(
                 stroke_freq: nf(osc, "StrokeFreq", 0.0, 0.0, 16.0)?,
                 tune_semitones: 0.0,
             };
-            target_synth_osc(osc, span, slot, bypassed, group, extra, gen_spec, 0.0);
+            target_synth_osc(ctx, group, extra, gen_spec, 0.0);
         }
         "HarmonicResonatorsOscillator" => {
             const DEF_C: [f64; 6] = [0.0, 7.0, 12.0, 19.0, 24.0, 31.0];
@@ -807,10 +754,10 @@ pub(super) fn translate<L: Library>(
                 width: nf(osc, "Width", 0.5, 0.0, 1.0)?,
                 tune_semitones: 0.0,
             };
-            target_synth_osc(osc, span, slot, bypassed, group, extra, gen_spec, 0.0);
+            target_synth_osc(ctx, group, extra, gen_spec, 0.0);
         }
         "OmegaOscillator" => {
-            let (sample, before) = opt_sample(tr, osc, placement, span, group, slot, bypassed)?;
+            let (sample, before) = opt_sample(tr, ctx, placement, group)?;
             let gen_spec = ir::Generator::AdaptiveStretch {
                 sample,
                 sample_start: nf(osc, "SampleStart", 0.0, 0.0, 1.0)?,
@@ -823,12 +770,10 @@ pub(super) fn translate<L: Library>(
                 transient_sens: nf(osc, "TransientSensitivity", 0.5, 0.0, 1.0)?,
                 legato: flag(osc, "Legato"),
             };
-            finish_sample_osc(
-                osc, span, slot, bypassed, group, extra, sample, before, gen_spec,
-            );
+            finish_sample_osc(ctx, group, extra, sample, before, gen_spec);
         }
         "SuperVPScrub" => {
-            let (sample, before) = opt_sample(tr, osc, placement, span, group, slot, bypassed)?;
+            let (sample, before) = opt_sample(tr, ctx, placement, group)?;
             let gen_spec = ir::Generator::SpectralScrub {
                 sample,
                 position: nf(osc, "Position", 0.0, 0.0, 1.0)?,
@@ -843,12 +788,10 @@ pub(super) fn translate<L: Library>(
                 window_ms: nf(osc, "WindowSize", 40.0, 8.0, 200.0)?,
                 window_overlap: nf(osc, "WindowOverlap", 0.5, 0.25, 0.9)?,
             };
-            finish_sample_osc(
-                osc, span, slot, bypassed, group, extra, sample, before, gen_spec,
-            );
+            finish_sample_osc(ctx, group, extra, sample, before, gen_spec);
         }
         "TextureOscillator" => {
-            let (sample, before) = opt_sample(tr, osc, placement, span, group, slot, bypassed)?;
+            let (sample, before) = opt_sample(tr, ctx, placement, group)?;
             let gen_spec = ir::Generator::DualTexture {
                 sample,
                 gain1: nf(osc, "Gain1", 0.8, 0.0, 2.0)?,
@@ -873,9 +816,7 @@ pub(super) fn translate<L: Library>(
                 legato: flag(osc, "Legato"),
                 tune_semitones: 0.0,
             };
-            finish_sample_osc(
-                osc, span, slot, bypassed, group, extra, sample, before, gen_spec,
-            );
+            finish_sample_osc(ctx, group, extra, sample, before, gen_spec);
         }
         _ => {
             let impact = if bypassed {
@@ -889,6 +830,52 @@ pub(super) fn translate<L: Library>(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct OscCtx<'a> {
+    osc: Node<'a, 'a>,
+    span: &'a Span,
+    slot: u16,
+    bypassed: bool,
+}
+
+#[expect(clippy::too_many_arguments)]
+fn drum_osc<L: Library>(
+    tr: &mut Translator<'_, '_, L>,
+    c: OscCtx<'_>,
+    group: &mut ir::Group,
+    extra: &mut Vec<ir::Group>,
+    tag: &str,
+    wave: ir::Wave,
+    decay_ms: f32,
+    depth: f32,
+) {
+    let zone = synth_zone(c.osc, c.span, c.slot, c.bypassed, 0.0, 0.0, 0.0);
+    with_osc_group(group, extra, osc_gen(wave, 0.0), vec![zone], |t| {
+        attach_pitch_drop(t, decay_ms, depth);
+    });
+    if !c.bypassed {
+        tr.notes
+            .add(ir::Impact::Audible, "drum synthesis envelope", tag);
+    }
+}
+
+fn osc_gen(wave: ir::Wave, phase: f32) -> ir::Generator {
+    ir::Generator::Oscillator {
+        wave,
+        tune_semitones: 0.0,
+        phase,
+    }
+}
+
+fn wet_fx(kind: ir::EffectKind) -> Option<ir::Effect> {
+    Some(ir::Effect {
+        kind,
+        bypass: false,
+        output: 1.0,
+        dry: 0.0,
+    })
+}
+
 fn nf(osc: Node, k: &str, def: f64, lo: f64, hi: f64) -> Result<f32, String> {
     Ok(num(osc, k, def)?.clamp(lo, hi) as f32)
 }
@@ -899,28 +886,21 @@ fn nu(osc: Node, k: &str, def: f64, lo: f64, hi: f64) -> Result<u8, String> {
 
 fn opt_sample<L: Library>(
     tr: &mut Translator<'_, '_, L>,
-    osc: Node,
+    c: OscCtx<'_>,
     placement: Option<Node>,
-    span: &Span,
     group: &mut ir::Group,
-    slot: u16,
-    bypassed: bool,
 ) -> Result<(Option<usize>, usize), String> {
     let before = group.zones.len();
-    if osc.attribute("SamplePath").is_some_and(|p| !p.is_empty()) {
-        tr.player(osc, placement, span, group, slot, bypassed)?;
+    if c.osc.attribute("SamplePath").is_some_and(|p| !p.is_empty()) {
+        tr.player(c.osc, placement, c.span, group, c.slot, c.bypassed)?;
         Ok((group.zones.get(before).map(|z| z.sample), before))
     } else {
         Ok((None, before))
     }
 }
 
-#[expect(clippy::too_many_arguments)]
 fn finish_sample_osc(
-    osc: Node,
-    span: &Span,
-    slot: u16,
-    bypassed: bool,
+    c: OscCtx<'_>,
     group: &mut ir::Group,
     extra: &mut Vec<ir::Group>,
     sample: Option<usize>,
@@ -930,15 +910,15 @@ fn finish_sample_osc(
     if sample.is_some() {
         if before == 0 && group.generator.is_none() {
             group.generator = Some(generator);
-            apply_note_tracking(osc, group);
+            apply_note_tracking(c.osc, group);
         } else {
             let mut g = clone_shell(group);
             g.generator = Some(generator);
             g.zones.extend(group.zones.drain(before..));
-            apply_note_tracking(osc, &mut g);
+            apply_note_tracking(c.osc, &mut g);
             extra.push(g);
         }
     } else {
-        target_synth_osc(osc, span, slot, bypassed, group, extra, generator, 0.0);
+        target_synth_osc(c, group, extra, generator, 0.0);
     }
 }

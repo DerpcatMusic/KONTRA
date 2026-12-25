@@ -17,12 +17,7 @@ impl<L: Library> Translator<'_, '_, L> {
                 && c.attribute("Destination") == Some("Gain")
                 && num(*c, "Ratio", 0.0).is_ok_and(|r| r != 0.0)
                 && !flag(*c, "Bypass")
-                && source_node(self.program, *c).is_some_and(|n| {
-                    n.has_tag_name("DAHDSR")
-                        || n.has_tag_name("AHD")
-                        || n.has_tag_name("AttackDecayEnv")
-                        || n.has_tag_name("AnalogADSR")
-                })
+                && source_node(self.program, *c).is_some_and(is_amp_env)
         }) else {
             return Ok(None);
         };
@@ -38,7 +33,10 @@ impl<L: Library> Translator<'_, '_, L> {
         let depth = ratio.abs().clamp(0.0, 1.0) as f32;
         let floor = (1.0 - depth).max(0.0);
         let is_ad = env.has_tag_name("AttackDecayEnv");
-        let one_shot = env.has_tag_name("AHD") || is_ad || flag(env, "OneShot");
+        let one_shot = env.has_tag_name("AHD")
+            || is_ad
+            || flag(env, "OneShot")
+            || (env.has_tag_name("AnalogADSR") && flag(env, "AttackDecayMode"));
         let seconds = |name| num(env, name, 0.0).map(|t| t.clamp(0.0, 30.0) as f32);
         let shape = |name| curve(env, name).unwrap_or(0.0);
         let sustain = if one_shot {
@@ -437,9 +435,16 @@ pub(super) fn reach(
     })
 }
 
-/// A connection on a keygroup's `Gain` (excluding the amplitude DAHDSR).
+fn is_amp_env(n: Node) -> bool {
+    matches!(
+        n.tag_name().name(),
+        "DAHDSR" | "AHD" | "AttackDecayEnv" | "AnalogADSR"
+    )
+}
+
+/// A connection on a keygroup's `Gain` (excluding the amplitude envelope).
 pub(super) fn gain_route(program: Node, connection: Node) -> Option<Route> {
-    if source_node(program, connection).is_some_and(|n| n.has_tag_name("DAHDSR")) {
+    if source_node(program, connection).is_some_and(is_amp_env) {
         return None;
     }
     factor(
@@ -813,15 +818,23 @@ fn multi_env(node: Node) -> Option<ir::Breakpoints> {
     if flag(node, "Bypass") {
         return None;
     }
+    let speed = num(node, "Speed", 1.0).ok()?.clamp(0.05, 32.0) as f32;
+    let depth = if node.has_tag_name("DataEnvelope") {
+        num(node, "Depth", 1.0).ok()?.clamp(0.0, 1.0) as f32
+    } else {
+        1.0
+    };
     let mut points = Vec::new();
     for pt in node
         .children()
         .filter(|c| c.is_element() && (c.has_tag_name("Point") || c.has_tag_name("Breakpoint")))
     {
-        let ms = (num(pt, "Time", num(pt, "X", 0.1).ok()?).ok()?.max(0.0) * 1000.0) as f32;
-        let level = num(pt, "Level", num(pt, "Y", 1.0).ok()?)
+        let ms =
+            ((num(pt, "Time", num(pt, "X", 0.1).ok()?).ok()?.max(0.0) * 1000.0) as f32) / speed;
+        let level = (num(pt, "Level", num(pt, "Y", 1.0).ok()?)
             .ok()?
-            .clamp(0.0, 1.0) as f32;
+            .clamp(0.0, 1.0) as f32)
+            * depth;
         points.push(ir::Breakpoint {
             ms,
             level,
@@ -829,14 +842,19 @@ fn multi_env(node: Node) -> Option<ir::Breakpoints> {
         });
     }
     if points.is_empty() {
-        return env_breakpoints(
+        let mut bp = env_breakpoints(
             node,
             &[
                 ("AttackTime", 0.01, 1.0, "AttackCurve"),
                 ("DecayTime", 0.1, 0.0, "DecayCurve"),
             ],
             None,
-        );
+        )?;
+        for p in &mut bp.points {
+            p.ms /= speed;
+            p.level *= depth;
+        }
+        return Some(bp);
     }
     Some(ir::Breakpoints {
         start: 0.0,
@@ -907,11 +925,13 @@ pub(super) fn curve(node: Node, name: &str) -> Option<f32> {
 /// Table entries per step: a step's edge ramps over 1/16 of it.
 const ENTRIES_PER_STEP: usize = 16;
 
-/// A `StepEnvelope` as a saw LFO read through a held-level table plus one-pole smooth tau.
+/// A `StepEnvelope` as a saw LFO read through a held or linearly interpolated step table
+/// plus one-pole smooth tau.
 pub(super) fn steps(node: Node) -> Option<(ir::Lfo, Vec<f32>, f32)> {
-    if flag(node, "Bypass") || flag(node, "InterpolationMode") {
+    if flag(node, "Bypass") {
         return None;
     }
+    let interp = flag(node, "InterpolationMode");
     let levels: Vec<f32> = node
         .attribute("Levels")?
         .split_whitespace()
@@ -936,11 +956,17 @@ pub(super) fn steps(node: Node) -> Option<(ir::Lfo, Vec<f32>, f32)> {
     let last = ENTRIES_PER_STEP * n;
     let table = (0..=last)
         .map(|j| {
-            levels
-                .get(((last - j) % last) / ENTRIES_PER_STEP)
-                .copied()
-                .unwrap_or(0.0)
-                * depth
+            let pos = (last - j) % last;
+            let step = pos / ENTRIES_PER_STEP;
+            let a = levels.get(step).copied().unwrap_or(0.0);
+            let val = if interp {
+                let b = levels.get((step + 1) % n).copied().unwrap_or(a);
+                let frac = (pos % ENTRIES_PER_STEP) as f32 / ENTRIES_PER_STEP as f32;
+                a + (b - a) * frac
+            } else {
+                a
+            };
+            val * depth
         })
         .collect();
     let lfo = ir::Lfo {
