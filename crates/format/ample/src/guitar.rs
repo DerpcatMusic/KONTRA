@@ -58,7 +58,7 @@ impl Articulation {
     #[must_use]
     pub const fn keyswitch(self) -> Option<KeyswitchSlot> {
         match self {
-            Self::Sustain | Self::AttackLayer => Some(KeyswitchSlot::Sustain),
+            Self::Sustain | Self::AttackLayer | Self::Resonance => Some(KeyswitchSlot::Sustain),
             Self::NaturalHarmonic => Some(KeyswitchSlot::NaturalHarmonic),
             Self::PalmMute => Some(KeyswitchSlot::PalmMute),
             Self::SlideIn | Self::SlideOut => Some(KeyswitchSlot::SlideInOut),
@@ -66,6 +66,8 @@ impl Articulation {
             Self::HammerPull => Some(KeyswitchSlot::HammerPull),
             Self::SlideGuitar => Some(KeyswitchSlot::SlideGuitar),
             Self::Tap => Some(KeyswitchSlot::Tap),
+            Self::PinchHarmonic => Some(KeyswitchSlot::PinchHarmonic),
+            Self::Pop => Some(KeyswitchSlot::Pop),
             _ => None,
         }
     }
@@ -139,6 +141,8 @@ pub enum KeyswitchSlot {
     HammerPull,
     SlideGuitar,
     Tap,
+    PinchHarmonic,
+    Pop,
 }
 
 impl KeyswitchSlot {
@@ -154,6 +158,8 @@ impl KeyswitchSlot {
             Self::LegatoSlide => 4,
             Self::HammerPull => 5,
             Self::SlideGuitar | Self::Tap => 6,
+            Self::PinchHarmonic => 7,
+            Self::Pop => 8,
         }
     }
 
@@ -169,6 +175,8 @@ impl KeyswitchSlot {
             Self::HammerPull => "Hammer-On/Pull-Off",
             Self::SlideGuitar => "Slide Guitar",
             Self::Tap => "Tapping",
+            Self::PinchHarmonic => "Pinch Harmonic",
+            Self::Pop => "Pop",
         }
     }
 }
@@ -281,6 +289,65 @@ fn split_trailing_digits(s: &str) -> (&str, Option<u8>) {
         digits.parse::<u8>().ok()
     };
     (prefix, num)
+}
+
+/// Returns the articulation family prefix of a `GroupName` with trailing string
+/// digits stripped (e.g. `"Sus1"` -> `"Sus"`, `"HOM8"` -> `"HOM"`).
+#[must_use]
+pub fn group_family(name: &str) -> &str {
+    split_trailing_digits(name.trim()).0
+}
+
+/// Maps an unpitched Ample FX / percussion / strum / fret-noise group name
+/// (`RootNote == 0`, wildcard `0..=127` in `DBConfig.cf`) to a dedicated
+/// high-octave MIDI key starting at `fx_base` (`>= 89`, strictly above the
+/// highest playable guitar fret).
+///
+/// Each FX group receives a non-overlapping key so none fire during normal
+/// melodic/chord playing (`25..=88`) and per-string fret noises (`FR1..FR6`)
+/// never stack onto a single key.
+#[must_use]
+pub fn fx_key(group_name: &str, fx_base: u8) -> u8 {
+    let trimmed = group_name.trim();
+    let offset: u8 = match trimmed {
+        "FR" | "FR1" => 0,
+        "Sla" => 1,
+        "Pre" => 2,
+        "ScrD" => 3,
+        "StrD1" => 4,
+        "StrU1" => 5,
+        "StrD2" => 6,
+        "StrU2" => 7,
+        "StrM1" => 8,
+        "ScrU" => 9,
+        "ScrP" => 10,
+        "VibD" => 11,
+        "HitTopOpen" | "SFX1" => 12,
+        "HitTopMute" | "SFX2" => 13,
+        "HitRimOpen" => 14,
+        "VibU" => 15,
+        _ => {
+            let (prefix, num) = split_trailing_digits(trimmed);
+            match (prefix, num) {
+                ("FR", Some(s)) if s >= 2 => 15u8.saturating_add(s - 1),
+                ("StrD", Some(n)) => 27u8.saturating_add(n.saturating_sub(1)),
+                ("StrU", Some(n)) => 30u8.saturating_add(n.saturating_sub(1)),
+                ("StrM", Some(n)) => 33u8.saturating_add(n.saturating_sub(1)),
+                ("SFX", Some(n)) => 35u8.saturating_add(n.saturating_sub(1)),
+                _ => 38,
+            }
+        }
+    };
+    fx_base.saturating_add(offset).min(127)
+}
+
+/// Returns `true` when `db_name` identifies an acoustic playing-mode library
+/// (`Finger`, `Pick`, `Strum` — e.g. `AGMFg`, `AGMPk`, `AGMSt`), which are
+/// mutually exclusive in Ample Sound rather than simultaneous microphones.
+#[must_use]
+pub fn is_playing_mode_layer(db_name: &str) -> bool {
+    let lower = db_name.to_ascii_lowercase();
+    lower.ends_with("fg") || lower.ends_with("pk") || lower.ends_with("st")
 }
 
 /// Infers a friendly mic/pickup perspective label from a `DBName` (e.g. `AGMCm` -> `Condenser Mic`).
