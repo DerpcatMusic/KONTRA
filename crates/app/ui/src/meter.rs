@@ -6,6 +6,61 @@
 //! edit's measured arrow repeat waits the same 10 ticks (0.4 s).
 
 pub use kontra_ui_view::Shown;
+use morf_kit::AxisScale;
+
+/// Unified console mixer meter floor in dB (`-60 dB`).
+pub const MIXER_METER_FLOOR_DB: f64 = -60.0;
+/// Unified console mixer meter ceiling in dB (`+12 dB`).
+pub const MIXER_METER_CEIL_DB: f64 = 12.0;
+/// Linear amplitude floor corresponding to `-120 dB`; below this reads as silence.
+const PEAK_SILENCE_FLOOR: f64 = 1e-6;
+
+/// Single canonical dB-to-normalized axis shared by every console mixer fader,
+/// meter bar, peak hold, and calibrated dB scale rail (`0.0` at `-60 dB`,
+/// `1.0` at `+12 dB`, `0 dB` unity at `60/72`).
+pub const MIXER_DB_SCALE: AxisScale = AxisScale::linear(MIXER_METER_FLOOR_DB, MIXER_METER_CEIL_DB);
+
+/// Maps a mixer dB value (`-60..=+12 dB`) onto normalized `0.0..=1.0` bar/fader height.
+#[must_use]
+pub fn db_to_norm(db: f64) -> f64 {
+    MIXER_DB_SCALE.place_in(db)
+}
+
+/// Inverse of [`db_to_norm`]: maps normalized `0.0..=1.0` back to `-60..=+12 dB`.
+#[must_use]
+pub fn norm_to_db(norm: f64) -> f64 {
+    MIXER_DB_SCALE.value_in(norm)
+}
+
+/// Converts a linear audio peak amplitude (`1.0 == 0 dBFS`) to dB clamped at
+/// [`MIXER_METER_FLOOR_DB`].
+#[must_use]
+pub fn peak_to_db(peak: f64) -> f64 {
+    if !peak.is_finite() || peak <= PEAK_SILENCE_FLOOR {
+        MIXER_METER_FLOOR_DB
+    } else {
+        (20.0 * peak.log10()).max(MIXER_METER_FLOOR_DB)
+    }
+}
+
+/// Maps a linear audio peak amplitude (`1.0 == 0 dBFS`) onto normalized `0.0..=1.0`
+/// using the exact same [`MIXER_DB_SCALE`] curve as [`db_to_norm`].
+#[must_use]
+pub fn peak_to_norm(peak: f64) -> f64 {
+    if !peak.is_finite() || peak <= PEAK_SILENCE_FLOOR {
+        0.0
+    } else {
+        db_to_norm(peak_to_db(peak))
+    }
+}
+
+/// Pixel Y offset from the top of a `fader_h`-tall meter (with top/bottom inset `pad`)
+/// where `db` sits, matching `morf_kit_controls::FaderMeter` exactly.
+#[must_use]
+pub fn db_scale_y(fader_h: f32, pad: f32, db: f64) -> f32 {
+    let inner_h = (fader_h - pad * 2.0).max(1.0);
+    pad + inner_h * (1.0 - db_to_norm(db) as f32)
+}
 
 /// Kontakt's GUI tick, in seconds.
 pub const TICK: f64 = 0.04;
@@ -170,5 +225,35 @@ mod tests {
         assert_eq!((down.low, down.trough), (0., 0.));
         let back = frame(1., &mut m);
         assert!((back.low - 0.4).abs() < 1e-9 && back.trough <= back.low);
+    }
+
+    #[test]
+    fn mixer_db_scale_aligns_linear_peaks_and_tick_marks_exactly() {
+        for db in [0.0_f64, -6.0, -12.0, -24.0, -48.0] {
+            let linear_peak = 10.0_f64.powf(db / 20.0);
+            let from_db = db_to_norm(db);
+            let from_peak = peak_to_norm(linear_peak);
+            assert!(
+                (from_db - from_peak).abs() < 1e-12,
+                "mismatch at {db} dB: db_to_norm={from_db} peak_to_norm={from_peak}"
+            );
+            assert!(
+                (norm_to_db(from_db) - db).abs() < 1e-12,
+                "round-trip mismatch at {db} dB"
+            );
+            let fader_h = 180.0_f32;
+            let pad = 1.0_f32;
+            let bar_y = pad + (fader_h - 2.0 * pad) * (1.0 - from_peak as f32);
+            let tick_y = db_scale_y(fader_h, pad, db);
+            assert!(
+                (bar_y - tick_y).abs() < 1e-5,
+                "pixel Y mismatch at {db} dB: bar_y={bar_y} tick_y={tick_y}"
+            );
+        }
+        assert_eq!(peak_to_norm(0.0), 0.0);
+        assert_eq!(peak_to_norm(-1.0), 0.0);
+        assert_eq!(peak_to_norm(f64::NAN), 0.0);
+        assert!((db_to_norm(0.0) - 60.0 / 72.0).abs() < 1e-12);
+        assert!((peak_to_norm(10.0_f64.powf(12.0 / 20.0)) - 1.0).abs() < 1e-12);
     }
 }
