@@ -5,7 +5,6 @@
 mod browser;
 mod editor;
 mod find;
-mod mapping;
 mod mixer;
 mod part;
 mod pick;
@@ -19,7 +18,7 @@ mod tidy;
 pub use kontra_ui_model::Presentation;
 pub use preset::{PresetEdit, USER};
 pub use settings::{Release, changelog, mirror, page};
-pub use sound::{Envelope, Filter, Lower, Param, Pass, Sound};
+pub use sound::{Envelope, Filter, Param, Pass, Sound};
 
 use kontra_ui_model::Interface;
 use morf::{col, dsl::*, fits, row, runtime::*, stack};
@@ -503,13 +502,8 @@ pub struct View {
     pub grip: usize,
     pub picked: Option<(usize, usize)>,
     pub clicked: Option<std::time::Instant>,
-    pub mapping_group: Option<usize>,
-    pub mapping_search: String,
-    pub mapping_cell: Option<(u8, u8)>,
-    pub mapping_zone: Option<usize>,
     pub sound_group: usize,
     pub sound_one: bool,
-    pub sound_lower: Lower,
     pub sound_grab: Option<(usize, usize, f64)>,
     pub sound_focus: [usize; 2],
     pub keys_hidden: bool,
@@ -775,10 +769,6 @@ pub enum Action {
         param: Param,
         value: f64,
     },
-    Audition {
-        part: usize,
-        zone: usize,
-    },
     DefaultArticulation(usize, usize),
     MoveArticulation {
         part: usize,
@@ -878,7 +868,9 @@ fn view_inner(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
         app.view.tab = Tab::Rack;
         for p in &mut app.parts {
             p.open = true;
-            p.tab = PartTab::Interface;
+            if p.face.is_some() {
+                p.tab = PartTab::Interface;
+            }
         }
     }
     let header = (!app.single).then(|| header(ui, app, &mut out));

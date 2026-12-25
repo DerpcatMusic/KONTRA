@@ -419,18 +419,19 @@ fn settings_about_report_mixer_mapping_pick_and_menus_scroll_with_wheel() {
     settle(&mut ui, &mut app);
     assert!(ui.rect("mixer-strip-scroll").is_some());
 
-    // Mapping groups list
+    // The articulation list on the Play stage
     app.view.mixer_open = false;
     app.view.tab = Tab::Rack;
     app.parts[0].open = true;
-    app.parts[0].tab = PartTab::Mapping;
+    app.parts[0].tab = PartTab::Articulations;
+    app.parts[0].articulations = (0..30).map(|i| (format!("Art {i:02}"), None)).collect();
     settle(&mut ui, &mut app);
-    let pos = center(&ui, "part-0-groups");
+    let pos = center(&ui, "part-0-articulations-list");
     wheel_at(&mut ui, &mut app, pos, Vec2::new(0., 80.), Mods::default());
     assert!(
-        ui.scroll_y("part-0-groups") > 0.,
-        "part-0-groups must scroll: {}",
-        surface_info(&ui, "part-0-groups")
+        ui.scroll_y("part-0-articulations-list") > 0.,
+        "part-0-articulations-list must scroll: {}",
+        surface_info(&ui, "part-0-articulations-list")
     );
 
     // File pick sheet

@@ -7,18 +7,23 @@
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
-use kontra_design::{BoolVal, ScalarVal as EditorVal, seam};
-use kontra_protocol::edit::{EditOp, EditScope, EditorPillar, EditorSelection, EditorSnapshot};
+use kontra_design::{
+    BoolVal, KNOB_STYLE, KnobSize, ScalarVal as EditorVal, note_name, part_color, seam,
+};
+use kontra_protocol::edit::{
+    EditOp, EditScope, EditorEffectSlot, EditorPillar, EditorRack, EditorSelection, EditorSnapshot,
+};
 use morf::geometry::Point;
 use morf::prelude::*;
 use morf_kit::behavior::View as PanView;
 use morf_kit::container::strip_nowrap;
-use morf_kit::{ModSpan, Role, Skin, Tokens, Tone, Type, dot, label, plate, rule};
-use morf_kit_controls::{ToggleStyle, Variant, bar_slider, button, toggle};
+use morf_kit::{ModReach, Role, Skin, Tokens, Tone, Type, Value, dot, label, plate, rule};
+use morf_kit_controls::{
+    ControlFace, ToggleStyle, Variant, bar_slider, button, knob, toggle, value,
+};
 use morf_kit_curve::{CurveConstraints, CurveModel, CurveState, CurveSurface, Knot, SegmentMode};
 use morf_kit_data::s2_icon_font;
 use morf_kit_data::signal_plot::SignalPlotStyle;
-use morf_kit_mod::{ModMode, ModPolarity};
 
 use super::super::Action;
 
@@ -36,15 +41,8 @@ pub(super) enum WorkbenchTab {
 }
 
 impl WorkbenchTab {
-    pub(super) const LABELS: [&'static str; 7] = [
-        "Setup",
-        "Mapping",
-        "FX",
-        "Modulation",
-        "Macros",
-        "Scripts",
-        "Profiler",
-    ];
+    pub(super) const LABELS: [&'static str; 7] =
+        ["Setup", "Map", "FX", "Mod", "Macros", "Script", "Perf"];
 
     #[must_use]
     pub(super) const fn index(self) -> usize {
@@ -150,12 +148,9 @@ pub(super) struct WorkbenchUiState {
 
     // Modulation matrix & shaper curve
     pub(super) mod_drag_source: Option<String>,
-    pub(super) mod_add_open: bool,
     pub(super) mod_add_src_idx: usize,
     pub(super) mod_add_tgt_idx: usize,
     pub(super) mod_selected_route: Option<usize>,
-    pub(super) mod_route_polarity: HashMap<usize, ModPolarity>,
-    pub(super) mod_route_mode: HashMap<usize, ModMode>,
     pub(super) mod_shaper_surface: CurveSurface,
     pub(super) mod_shaper_model: CurveModel,
     pub(super) mod_shaper_init: bool,
@@ -173,9 +168,7 @@ pub(super) struct WorkbenchUiState {
     pub(super) script_synced_rev: HashMap<u8, u64>,
     pub(super) script_dirty: HashMap<u8, bool>,
     pub(super) script_active_line: HashMap<u8, usize>,
-
     // Profiler
-    pub(super) report_copied: bool,
 }
 
 impl Default for WorkbenchUiState {
@@ -217,12 +210,9 @@ impl Default for WorkbenchUiState {
             amp_env_model: default_env_curve(),
             amp_env_hash: 0,
             mod_drag_source: None,
-            mod_add_open: false,
             mod_add_src_idx: 0,
             mod_add_tgt_idx: 0,
             mod_selected_route: None,
-            mod_route_polarity: HashMap::new(),
-            mod_route_mode: HashMap::new(),
             mod_shaper_surface: CurveSurface::new(shaper_state, 0),
             mod_shaper_model: default_shaper_curve(),
             mod_shaper_init: false,
@@ -236,7 +226,6 @@ impl Default for WorkbenchUiState {
             script_synced_rev: HashMap::new(),
             script_dirty: HashMap::new(),
             script_active_line: HashMap::new(),
-            report_copied: false,
         }
     }
 }
@@ -347,20 +336,170 @@ fn leading_number(text: &str) -> Option<f64> {
     number.parse::<f64>().ok().map(|n| n * scale)
 }
 
+/// The reach of a modulation `depth` from `at`, in its source's colour; `None` when it is nil.
+fn reach(at: f64, modulation: Option<(f32, Color)>) -> Option<ModReach> {
+    let (depth, color) = modulation.filter(|(depth, _)| depth.abs() > 1e-4)?;
+    let at = at as f32;
+    let to = at + depth;
+    Some(ModReach::new(at.min(to), at.max(to)).with_color(color))
+}
+
 fn bar_el(
     ui: &mut Ui,
     t: &Tokens,
     v: &mut EditorVal,
     parse: impl Fn(&str) -> Option<f64>,
-    modulation: Option<(f32, Tone)>,
+    modulation: Option<(f32, Color)>,
 ) -> El {
+    let reach = reach(v.norm(), modulation);
     let mut bar = bar_slider(v).spread().parse_with(parse);
-    if let Some((delta, tone)) = modulation
-        && delta.abs() > 1e-4
-    {
-        bar = bar.modulated(ModSpan::new(delta).with_tone(tone));
+    if let Some(reach) = reach {
+        bar = bar.modulated(reach);
     }
     bar.el(ui, t)
+}
+
+/// The machined dial, for the few values a view is about: a macro, a filter's cutoff, a drive.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::app) fn hero_knob(
+    ui: &mut Ui,
+    t: &Tokens,
+    id: impl Into<Id>,
+    name: &str,
+    val: f64,
+    (lo, hi, default): (f64, f64, f64),
+    readout: &str,
+    modulation: Option<(f32, Color)>,
+) -> (El, f64, bool) {
+    let mut t = t.clone();
+    t.size.knob = KnobSize::Hero.px();
+    let mut v = EditorVal::new(id, name, val, lo, hi, default, readout);
+    let reach = reach(v.norm(), modulation);
+    let mut dial = knob(ui, &t, &mut v).style(KNOB_STYLE);
+    if let Some(reach) = reach {
+        dial = dial.mod_reach(reach);
+    }
+    let el = dial
+        .el()
+        .cursor(Cursor::NsResize)
+        .tip(format!("{name}: {readout}"))
+        .shrink(0);
+    (el, v.value, v.changed)
+}
+
+/// Dials in equal shares of one row, with room around them.
+pub(in crate::app) fn knob_row(t: &Tokens, knobs: impl IntoIterator<Item = El>) -> El {
+    let shares = knobs
+        .into_iter()
+        .map(|k| row![k].justify(Justify::Center).flex(1.0).min_w(0));
+    row(shares)
+        .align(Align::Center)
+        .pad((t.space.s, t.space.s))
+        .shrink(0)
+}
+
+/// Whether an effect is played by this parameter, and so gets a dial.
+fn is_hero(name: &str) -> bool {
+    ["cutoff", "resonance", "drive", "mix", "wet"]
+        .iter()
+        .any(|hero| name.eq_ignore_ascii_case(hero))
+}
+
+/// The most dials one effect shows.
+const MAX_HEROES: usize = 4;
+
+/// An effect's parameters: a row of dials for the ones it is played by, and a bar for each other.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn effect_controls(
+    ui: &mut Ui,
+    t: &Tokens,
+    snap: &EditorSnapshot,
+    part: usize,
+    id_prefix: &str,
+    scope: EditScope,
+    fx: &EditorEffectSlot,
+    out: &mut Vec<Action>,
+) -> (Option<El>, Vec<El>) {
+    // Routes land on groups: a bus or instrument effect has none.
+    let group = match fx.rack {
+        EditorRack::Group(group) => Some(group),
+        _ => None,
+    };
+    let (mut knobs, mut bars) = (Vec::new(), Vec::new());
+    for pm in &fx.params {
+        let readout = if pm.display.is_empty() {
+            format!("{:.0}%", pm.norm * 100.0)
+        } else {
+            pm.display.clone()
+        };
+        let hero = knobs.len() < MAX_HEROES && is_hero(&pm.name);
+        let control = if hero { hero_knob } else { kit_bar };
+        let (el, value, changed) = control(
+            ui,
+            t,
+            Id::from(format!("{id_prefix}-s-{}-p-{}", fx.slot, pm.id)),
+            &pm.name,
+            f64::from(pm.norm),
+            (0.0, 1.0, f64::from(pm.default_norm)),
+            &readout,
+            group.and_then(|g| mod_ring_for_target(t, snap, g, &pm.name)),
+        );
+        if changed {
+            emit_edit(
+                out,
+                part,
+                drag_tx_id(part, 20, usize::from(fx.slot), usize::from(pm.id)),
+                EditOp::SetEffectParam {
+                    scope,
+                    slot: fx.slot,
+                    param: pm.id,
+                    value: value as f32,
+                },
+            );
+        }
+        if hero { &mut knobs } else { &mut bars }.push(el);
+    }
+    ((!knobs.is_empty()).then(|| knob_row(t, knobs)), bars)
+}
+
+/// A MIDI note by name (`F#3`) or number.
+fn typed_note(text: &str) -> Option<f64> {
+    let text = text.trim();
+    (0..=127u8)
+        .find(|&n| note_name(n).eq_ignore_ascii_case(text))
+        .map(f64::from)
+        .or_else(|| text.parse().ok())
+}
+
+/// The no-fill box for a value one would speak: a key, a velocity, a sample position. Name at the
+/// left, value at the right, no level behind them. It drags up and down, and a double click types.
+pub(in crate::app) fn param_box(
+    ui: &mut Ui,
+    t: &Tokens,
+    id: impl Into<Id>,
+    name: &str,
+    val: f64,
+    (lo, hi, default): (f64, f64, f64),
+    readout: &str,
+) -> (El, f64, bool) {
+    let steps = (hi - lo).round().max(1.0) as usize;
+    let mut v = EditorVal::new(id, name, val, lo, hi, default, readout).steps(steps);
+    // The face marks its level with a line of this width; a place on a scale has none.
+    let mut t = t.clone();
+    t.stroke.regular = 0.0;
+    let parse = |text: &str| {
+        typed_note(text)
+            .or_else(|| leading_number(text))
+            .map(|n| (n.clamp(lo, hi) - lo) / (hi - lo))
+    };
+    let el = value(&mut v)
+        .face(ControlFace::Pill)
+        .parse_with(parse)
+        .el(ui, &t)
+        .radius(0)
+        .flex(1.0)
+        .min_w(0);
+    (el, v.value, v.changed)
 }
 
 /// A flush parameter bar: name at the left, value at the right, modulation along the foot.
@@ -375,7 +514,7 @@ pub(in crate::app) fn kit_bar(
     val: f64,
     (lo, hi, default): (f64, f64, f64),
     readout: &str,
-    modulation: Option<(f32, Tone)>,
+    modulation: Option<(f32, Color)>,
 ) -> (El, f64, bool) {
     let mut v =
         EditorVal::new(id, name, val, lo, hi, default, readout).bipolar(lo < 0.0 && hi > 0.0);
@@ -400,7 +539,7 @@ pub(in crate::app) fn kit_bar_tapered(
     val: f64,
     (hi, default): (f64, f64),
     readout: &str,
-    modulation: Option<(f32, Tone)>,
+    modulation: Option<(f32, Color)>,
 ) -> (El, f64, bool) {
     let top = hi.cbrt();
     let mut v = EditorVal::new(id, name, val.cbrt(), 0.0, top, default.cbrt(), readout);
@@ -534,12 +673,30 @@ pub(super) fn emit_edit(out: &mut Vec<Action>, part: usize, tx_id: u64, op: Edit
     out.push(Action::Edit { part, tx_id, op });
 }
 
+/// The group an edit goes to. `None` while a bus is selected: a bus has no group parameters, and
+/// showing another group's in their place would edit it unseen.
 #[must_use]
-pub(super) fn selected_group(sel: &EditorSelection) -> usize {
+pub(super) fn selected_group(sel: &EditorSelection) -> Option<usize> {
     match sel.scope {
-        EditScope::Group { group, .. } | EditScope::Zone { group, .. } => group,
-        _ => 0,
+        EditScope::Group { group, .. }
+        | EditScope::Zone { group, .. }
+        | EditScope::Rack {
+            rack: EditorRack::Group(group),
+            ..
+        } => Some(group),
+        EditScope::Bus { .. }
+        | EditScope::Rack {
+            rack: EditorRack::Bus(_),
+            ..
+        } => None,
+        _ => Some(0),
     }
+}
+
+/// What a view of group parameters shows while a bus is selected.
+#[must_use]
+pub(super) fn no_group(t: &Tokens) -> El {
+    row![title(t, "Select a group")].center().h(t.size.control)
 }
 
 #[must_use]
@@ -551,97 +708,55 @@ pub(super) fn target_groups(snap: &EditorSnapshot, all: bool, fallback: usize) -
     }
 }
 
-/// Returns summed active modulation depth for a given group + target substring.
+/// The series slot of a modulator's kind: teal for an LFO, violet for an envelope, `None` for what
+/// is played. Status tones stay out of it.
 #[must_use]
-pub(super) fn mod_delta_for_target(
-    snap: &EditorSnapshot,
-    group: usize,
-    target_key: &str,
-) -> Option<f32> {
-    mod_ring_for_target(snap, group, target_key).map(|(delta, _)| delta)
-}
-
-/// Maps a modulation source name to a distinct KODA-style MORF 2 semantic ring tone.
-#[must_use]
-pub(super) fn mod_source_tone(source: &str) -> Tone {
-    let lower = source.to_ascii_lowercase();
-    if lower.contains("vel") {
-        Tone::Success
-    } else if lower.contains("lfo 2")
-        || lower.contains("lfo2")
-        || lower.contains("after")
-        || lower.contains("mpe")
-    {
-        Tone::Danger
-    } else if lower.contains("lfo")
-        || lower.contains("wheel")
-        || lower.contains("cc")
-        || lower.contains("env")
-    {
-        Tone::Warning
+pub(super) fn source_slot(source: &str) -> Option<u8> {
+    let kind = source.to_ascii_lowercase();
+    if kind.contains("lfo") {
+        Some(2)
+    } else if kind.contains("env") {
+        Some(6)
     } else {
-        Tone::Accent
+        None
     }
 }
 
-/// Returns summed active modulation depth AND dominant source tone for a group + target substring.
+/// The colour of a modulator's kind, neutral for what is played.
+#[must_use]
+pub(super) fn source_color(t: &Tokens, source: &str) -> Color {
+    source_slot(source).map_or_else(|| t.tone(Tone::Dim), |slot| t.color.series(slot))
+}
+
+/// A bus's own colour, the same in the tree, the strips and the inspector.
+#[must_use]
+pub(super) fn bus_color(index: usize) -> Color {
+    part_color(index)
+}
+
+/// The summed depth of the routes into `group`'s `target_key`, and the colour of the deepest one.
 #[must_use]
 pub(super) fn mod_ring_for_target(
+    t: &Tokens,
     snap: &EditorSnapshot,
     group: usize,
     target_key: &str,
-) -> Option<(f32, Tone)> {
+) -> Option<(f32, Color)> {
     let needle = target_key.to_ascii_lowercase();
-    let mut sum = 0.0f32;
-    let mut dominant: Option<(f32, Tone)> = None;
-    for r in &snap.mod_routes {
-        if r.group == group && !r.bypassed && r.target.to_ascii_lowercase().contains(&needle) {
-            sum += r.depth;
-            let mag = r.depth.abs();
-            if dominant.is_none_or(|(best, _)| mag > best) {
-                dominant = Some((mag, mod_source_tone(&r.source)));
-            }
-        }
-    }
-    dominant.map(|(_, tone)| (sum.clamp(-1.0, 1.0), tone))
+    let into = || {
+        snap.mod_routes.iter().filter(|r| {
+            r.group == group && !r.bypassed && r.target.to_ascii_lowercase().contains(&needle)
+        })
+    };
+    let deepest = into().max_by(|a, b| a.depth.abs().total_cmp(&b.depth.abs()))?;
+    let sum: f32 = into().map(|r| r.depth).sum();
+    Some((sum.clamp(-1.0, 1.0), source_color(t, &deepest.source)))
 }
 
 /// Pure-token vertical color accent notch for KODA-style articulation/group rows.
 #[must_use]
 pub(super) fn accent_notch(t: &Tokens, color: Color) -> El {
     plate(color, []).w(t.stroke.bold).h(t.space.l).shrink(0)
-}
-
-/// Distinct pure-token color palette for articulations/keyswitches (zero color literals).
-#[must_use]
-pub(super) fn articulation_color(t: &Tokens, index: usize) -> Color {
-    let accent = t.tone(Tone::Accent);
-    let success = t.tone(Tone::Success);
-    let warning = t.tone(Tone::Warning);
-    let danger = t.tone(Tone::Danger);
-    match index % 6 {
-        0 => danger,
-        1 => success,
-        2 => warning,
-        3 => accent,
-        4 => accent.mix(success, 0.5),
-        _ => accent.mix(danger, 0.5),
-    }
-}
-
-/// Distinct pure-token color palette for buses/signals (zero color literals).
-#[must_use]
-pub(super) fn bus_color(t: &Tokens, index: usize) -> Color {
-    let accent = t.tone(Tone::Accent);
-    let success = t.tone(Tone::Success);
-    let warning = t.tone(Tone::Warning);
-    let dim = t.tone(Tone::Dim);
-    match index % 4 {
-        0 => accent,
-        1 => success,
-        2 => warning,
-        _ => accent.mix(dim, 0.35),
-    }
 }
 
 #[must_use]
@@ -680,7 +795,8 @@ pub(super) fn format_bytes(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::leading_number;
+    use super::{leading_number, selected_group, typed_note};
+    use kontra_protocol::edit::{EditScope, EditorRack, EditorSelection};
 
     #[test]
     fn typed_readouts_read_back_in_their_base_unit() {
@@ -695,5 +811,29 @@ mod tests {
         ] {
             assert_eq!(leading_number(text), want, "{text}");
         }
+    }
+    #[test]
+    fn a_note_reads_back_from_its_name_or_number() {
+        for n in 0..=127u8 {
+            assert_eq!(typed_note(&kontra_design::note_name(n)), Some(f64::from(n)));
+            assert_eq!(typed_note(&n.to_string()), Some(f64::from(n)));
+        }
+        assert_eq!(typed_note("H9"), None);
+    }
+
+    #[test]
+    fn a_selected_bus_never_stands_for_a_group() {
+        let of = |scope| {
+            selected_group(&EditorSelection {
+                scope,
+                ..EditorSelection::default()
+            })
+        };
+        let rack = |rack| EditScope::Rack { part: 0, rack };
+        assert_eq!(of(EditScope::Bus { part: 0, bus: 2 }), None);
+        assert_eq!(of(rack(EditorRack::Bus(2))), None);
+        assert_eq!(of(rack(EditorRack::Group(3))), Some(3));
+        assert_eq!(of(EditScope::Group { part: 0, group: 3 }), Some(3));
+        assert_eq!(of(EditScope::Part(0)), Some(0));
     }
 }

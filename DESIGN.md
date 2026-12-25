@@ -2,178 +2,143 @@
 name: KONTRA
 description: A native multisampler editor with a compact graphite rack and local library artwork.
 colors:
-  graphite-background: "#1b1b1b"
-  graphite-surface: "#252525"
-  graphite-raised: "#303030"
-  graphite-field: "#101010"
-  selection-neutral: "#474747"
-  text-primary: "#e8e8e8"
-  text-muted: "#808080"
-  key-black: "#0d0d0d"
-  key-white: "#ebebeb"
-  status-error: "#ff837b"
+  ground: "oklch(0.175 0 0)"
+  accent: "oklch(0.68 0.014 150)"
+  secondary: "oklch(0.66 0 0)"
+  warning: "oklch(0.76 0.11 85)"
 typography:
-  title:
-    fontFamily: "Noto Sans, sans-serif"
-    fontSize: "24px"
   body:
-    fontFamily: "Noto Sans, sans-serif"
-    fontSize: "13px"
-  control:
-    fontFamily: "Noto Sans, sans-serif"
+    fontFamily: "Google Sans Flex, Noto Sans, sans-serif"
     fontSize: "12px"
   label:
-    fontFamily: "Noto Sans, sans-serif"
+    fontFamily: "Google Sans Flex, Noto Sans, sans-serif"
     fontSize: "11px"
+  value:
+    fontFamily: "Geist Mono, monospace"
+    fontSize: "12px"
 rounded:
   square: "0px"
-  control: "1px"
 spacing:
-  xs: "4px"
-  sm: "8px"
-  md: "12px"
-components:
-  navigation-current:
-    backgroundColor: "{colors.selection-neutral}"
-    textColor: "{colors.text-primary}"
-    typography: "{typography.control}"
-    rounded: "{rounded.control}"
-  button-ghost:
-    backgroundColor: "transparent"
-    textColor: "{colors.text-primary}"
-    typography: "{typography.control}"
-    rounded: "{rounded.control}"
-  search-field:
-    backgroundColor: "{colors.graphite-field}"
-    textColor: "{colors.text-primary}"
-    typography: "{typography.body}"
-    rounded: "{rounded.square}"
-    height: "28px"
-  rack-part-row:
-    backgroundColor: "{colors.graphite-surface}"
-    textColor: "{colors.text-primary}"
-    rounded: "{rounded.square}"
-  keyboard-white:
-    backgroundColor: "{colors.key-white}"
-    rounded: "{rounded.square}"
-  keyboard-black:
-    backgroundColor: "{colors.key-black}"
-    rounded: "{rounded.square}"
-  load-error:
-    textColor: "{colors.status-error}"
-    typography: "{typography.control}"
+  hair: "1px"
+  notch: "2px"
+  mark: "3px"
+  tight: "4px"
+  space: "8px"
+  inset: "12px"
+  control: "24px"
 ---
 
 # Design System: KONTRA
 
-## Overview
+This is the contract for KONTRA's own chrome. A change that breaks a rule here is a defect. An
+imported instrument's interface is content: it follows its own format, not this file.
 
-**Creative North Star: "The Graphite Rack"**
+The numbers live in `crates/kontra-design/src/tokens.rs`. Where this file and the code disagree on
+a number, the code is right and this file needs a fix.
 
-KONTRA is a dense, quiet instrument workstation: a dark continuous work area, a multi-instrument rack, a separate library browser, and a light piano bed. Neutral grays carry selection and panel hierarchy; color comes from the user's own library artwork or a real compatibility error.
+## 1. One selection, one stage, one row
 
-One bundled sans face keeps instrument names and diagnostics direct and readable. Rack, Mapping, Groups, Info, and folder settings share the same shell, so browsing and inspection do not replace the instruments being assembled. Compatibility limits remain visible in context.
+- **One selection.** The structure tree selects one thing: an instrument, a bus, a group or a
+  zone. Every view shows that thing. A view that has nothing for it says so. It never shows, or
+  edits, another object in its place.
+- **One stage.** An open part shows one stage: `Face` (the instrument's own interface), `Play`
+  (articulations, macros, sound) or `Edit`.
+- **One row.** A part has a header and one strip under it. The strip holds the stages, then the
+  views of `Edit`, then undo, redo, A/B and save at the right. There is no second tab row.
+- **One reading.** A value shows once, inside the control that sets it.
 
-**Key Characteristics:**
-- Flat graphite surfaces with thin rules and compact controls.
-- A persistent rack beside separate artwork and preset lists.
-- Neutral piano keys; local library artwork is the only decorative image.
+`Rack › Part › Group › Zone` is containment. An articulation is a filter on it. Effects, buses and
+modulation are connections: `›` means *contains*, `→` means *feeds*. Signal runs left to right.
+Set `→` in Geist Mono, the only bundled face that has it; inside a label, write *to*.
 
-## Colors
+## 2. Colour
 
-The palette stays achromatic through normal interaction; the single warm status color signals an actual loading or sample failure.
+Deep, calm graphite. The four seeds above make every other colour; the planes are neutral, and
+each is one small step lighter than the one below: `Well < Page < Panel < Raised`.
 
-### Primary
-- **Graphite Selection:** neutral gray marks the active view and other selected controls without introducing a brand accent.
+- **Neutral selection.** Selected and active are a lighter graphite and full ink, never a hue.
+- **No slabs.** No button is a white or bright block. A region has one primary action at most,
+  and it is quiet until it has something to do.
+- **No orange.** Part, bus and articulation hues skip OKLCH 40–105, so a warning is unmistakable.
+- **Library artwork** is found on the user's disk at run time. It is never bundled.
 
-### Neutral
-- **Graphite Background, Surface, Raised, and Field:** stacked fills distinguish the work area, rack rows, toolbar, and editable controls.
-- **Primary and Muted Text:** light text carries names and values; subdued gray is reserved for counts, labels, and secondary guidance.
-- **Piano Keys:** near-black and near-white keys provide the instrument's strongest value contrast.
+### Identity and status are different languages
 
-### Status
-- **Compatibility Coral:** reserved for actual load and missing-sample errors; it is not a selection or decoration color.
+| Colour | Means | Use it for |
+|---|---|---|
+| Teal | an LFO | its handle, curve, routes and modulation line |
+| Violet | an envelope | the same |
+| Neutral silver | what is played: velocity, wheel, pressure, MPE | the same |
+| `part_color(slot)` | which part, bus or articulation | a 3 px mark, a curve |
+| `Success`, `Warning`, `Danger` | live state: running, muted, bypassed, clipping, failed | lamps, latches, messages |
 
-**The Neutral Selection Rule.** Keep active states in the graphite family; use coral only when the instrument reports a real error.
+A status tone never names a thing. A keyswitch is not red, a bus is not green, velocity is not
+amber.
 
-**The No Orange Rule.** Nothing is drawn orange, amber or mustard (OKLCH hues 40–105): focus, tabs and selection are light grey; part and bus hues walk the circle with that band cut out; a library whose artwork is orange gets no library color, and its curves take the part's color.
+## 3. Size comes from the parent or the content
 
-## Typography
+- **From the parent:** `grow`, `flex`, `Len::Fill`, or a share that a splitter owns. A rail
+  (browser, tree, inspector, dock) has a sensible default share and the user can drag it.
+- **From the content:** the widest value a readout can show (`tally`), or children plus token
+  padding. A container's least width comes from what it holds.
+- **Never from a window.** No panel size is tuned to one window. Where a height must be computed,
+  compute it from measured rectangles, not from a count of the rows above.
+- A bare pixel number at a call site is an error. A token times a factor is allowed for the reach
+  of a list or a plot, where no parent or child gives one.
+- A long name ends in an ellipsis and shows in full on hover. A parameter's name is never cut.
+- Too narrow: routing goes before mix, mix before the name. What leaves the header stays
+  reachable elsewhere. Pan and tune stay in the header.
+- A resize reflows. It does not zoom.
 
-**Display Font:** Noto Sans (sans-serif fallback)  
-**Body Font:** Noto Sans (sans-serif fallback)  
-**Label/Mono Font:** Noto Sans; the interface has no separate mono face.
+Check each change at 1280×820 and at 1000×700, both at 2×. No clipping, no overlap, no void.
 
-**Character:** A single plainspoken sans face keeps dense names, controls, and diagnostics easy to scan. Noto Sans is bundled with its OFL notice in `assets/OFL.txt`.
+## 4. The seven controls
 
-### Hierarchy
-- **Title** (24px theme role): reserved for MORF title-scale text.
-- **Body** (13px): instrument names, messages, and everyday content.
-- **Label** (11px): counts, status metadata, and secondary prompts.
-- **Control** (12px): buttons and the inline compatibility error.
-- The wordmark (16px) uses a local size override rather than another font family.
+The list is closed. If a value fits none of these, the value is wrong, not the list.
 
-**The Bundled Face Rule.** Use the bundled Noto Sans face across the editor; do not add a display or monospace family.
+1. **Machined knob** (`KNOB_STYLE`; readout above, name below). Only for what a view is *about*:
+   the macros in `Play` and `Macros`, an effect's cutoff, resonance, drive and mix, and the mixer's
+   effect popup. At most 8 in a view and 4 in an effect. None in a tree, table or zone inspector.
+   Never under 28 px (`KnobSize`), with one exception: the volume dial in a part's header row.
+2. **No-fill box** (`param_box`). For a value you would *say*: a key, a velocity, a sample
+   position, a fade length. Name left, value right, nothing behind them. It drags up and down; a
+   double click types.
+3. **Bar** (`kit_bar`, the kit's `bar_slider().spread()`). For dense, continuous values. Name left,
+   value right, fill behind; a centre line when it goes both ways; modulation as a 2 px line at
+   the foot, in the source's colour.
+4. **Fader with meter, and pan bar.** Console strips only.
+5. **Canvas** (`CurveSurface`, `SignalPlot`, `mapping_grid_ranged`, `ResponsePlotCanvas`). For two
+   linked values. Edit the shape itself; its numbers stand once, beside or under it.
+6. **Square toggles, buttons, segments and dropdowns.** Segments for up to about five short
+   choices that matter side by side; a dropdown for a list.
+7. **Hairline.** 1 px between neighbours. It is the only divider.
 
-## Layout
+Gestures are the same on all of them: Shift is fine, Alt-click resets, Escape goes back.
 
-The native editor opens at 1180 by 780 logical pixels and reflows at fixed zoom from a 900 by 640 minimum. A toolbar spans the top. The main row keeps the growing, scrollable rack on the left and a separate Libraries / Instruments browser on the right; the browser takes 30% of the width, with a 270px minimum and 360px maximum. Library artwork keeps its source aspect ratio, and the preset list stays separate beneath it.
+## 5. Surfaces
 
-The keyboard and host I/O status occupy stable bottom strips. Mapping, Groups, Info, and folder settings change the rack workspace while the browser and keyboard stay in place. Small repeated gaps and padding keep the layout dense; long instrument names wrap instead of forcing fixed-width rows.
+- **Flush.** Neighbours share one hairline and no gap. No box in a box, no outline around a panel,
+  no shadow, no rounded card.
+- **A new plane means a new job.** Editable graphs and values sit in a `Well`. A well never holds
+  a well.
+- Corners are square. Spacing comes from the tokens; a knob gets 8 to 12 px of room.
+- Traces are about 1.5 px.
 
-Selecting a preset or rack name opens Instrument under the compact rack summary. A bounded init subset previews Vista Harp (47 controls) and Vista Cellos (48), preserving authored positions, labels, and hide state as disabled native glyphs over the named local wallpaper; it clips the top 68px for Kontakt's header, with KONTRA's title outside. Manual gain/pan/audition stay live above, with sample groups below; an on-screen notice says saved values and callbacks are unavailable, while original skins and KSP runtime are not reproduced. The resolved wallpaper comes only from its named local picture or kind-4 NKR resource and is never bundled.
+## 6. Type
 
-The right browser separates Instruments (NKI) from Multis (NKM) and lists only whole preset files from the selected library. Instrument view carries that library breadcrumb with Previous/Next across the whole preset set; raw group lists stay in Groups. Loading an NKM expands embedded programs, including silent controller parts, into the rack; original multi routing, scripts, and resource behavior remain explicitly unsupported.
+Google Sans Flex for words, Geist Mono for numbers, Noto Sans when a library's name needs its
+glyphs. All three ship with the plugin. Sentence case. Loudness runs: fault, active curve,
+selected title, values, names, units and counts, empty slots. An empty slot is one faint `+`.
 
-**The Persistent Rack Rule.** Keep the rack and the separate library/preset browser visible together as the user changes workspace views.
+## 7. Keyboard
 
-## Elevation & Depth
+Near-white and near-black keys. Held keys light on press and clear on release, whatever the sound
+does. Library colours tint a key; they do not replace it.
 
-The editor uses flat fills rather than shadows. Background, surface, raised, and field roles distinguish regions; thin horizontal rules divide repeated rows and major bands. The review captures show no shadow vocabulary.
+## 8. What enforces this
 
-**The Flat Plane Rule.** Convey hierarchy with neutral fills and hairlines, not floating cards or decorative depth.
-
-## Shapes
-
-Panels, keyboard keys, and search fields are square. Action controls use only a hairline corner; the mapping canvas is also square in the rendered workspace. Clipping contains the library browser and scroll regions, while rows keep a continuous rectangular silhouette.
-
-**The Square Edge Rule.** Keep large surfaces and keys square; reserve the tiny control radius for compact actions.
-
-## Components
-
-### Buttons and Navigation
-- **Character:** compact, text-led controls sit directly in the toolbar and rack.
-- **Current view:** a soft graphite fill distinguishes the selected Rack, Instrument, Mapping, Groups, or Info tab.
-- **Ghost action:** unselected controls remain transparent with light text; mute, solo, remove, duplicate, group, and audition actions keep their labels visible.
-
-### Inputs / Fields
-- **Style:** the search and library-folder fields use a dark inset fill, square corners, and a short fixed height.
-- **Behavior:** search filters both libraries and instruments; folder settings remain in the same editor shell.
-
-### Rack Rows
-- **Style:** the main instrument header keeps its usual name, routing and mix settings. An expanded continuation row holds the Interface, Articulations, Mapping, Sound, Info and Scripts views and hides when folded. A preset picker sits directly below these rows for both snapshots and ordinary instrument files. The instrument's CC7 volume is in the gain control's tooltip rather than a separate strip.
-- **State:** the selected part receives a raised neutral fill; load errors appear inline and retain the name of any still-playing instrument.
-
-### Library Browser
-- **Style:** library cards show local artwork and a wrapped name/count row; the independent instrument list uses compact text rows.
-- **Artwork:** discover local `wallpaper.png` or embedded PNGs in NICNT/NKR files at runtime and contain them at their source aspect ratio. No artwork is bundled; review screenshots are not product assets.
-
-### Keyboard
-- **Style:** a stable four-octave bed uses near-white naturals and near-black sharps, with octave controls and a restrained range label.
-- **Behavior:** mouse press and release produce note-on and note-off events. Highlights show held mouse/computer/host keys and clear on key-up, independently of sustain, script-generated notes and audio release tails. Authored colours tint light naturals and dark sharps rather than replacing the piano faces with solid colour.
-
-### Compatibility Status
-- **Style:** concise status remains in the rack footer; actual loading and missing-sample failures use the semantic error color. The Info view states unsupported behavior plainly.
-
-## Do's and Don'ts
-
-### Do:
-- **Do** keep the multi-instrument rack, library artwork, and separate preset list visible in the same editor shell.
-- **Do** use only locally discovered library artwork, preserve its aspect ratio, and leave it out of bundled product assets.
-- **Do** keep names, counts, load state, and compatibility limits readable inside the dense layout.
-- **Do** preserve the neutral keybed and bundled Noto Sans typography.
-
-### Don't:
-- **Don't** add navy/gold color, invented or bundled artwork, or ornamental meters to the editor.
-- **Don't** replace the flat rack with nested rounded cards or large empty gaps.
-- **Don't** imply full KSP, DFD, or Kontakt parity; the Instrument notice describes the preview's limits.
+- `python3 tools/check-design-system.py`: no raw drawing, colours or sizes; the counts stay at 0.
+- `crates/app/ui/tests/tokens.rs`: every size at a call site comes from a token.
+- `editor/widgets.rs` and `part.rs` tests: a selected bus stands for no group; a part opens on a
+  stage that has something to show; mapping and scripts open inside the editor.
+- `ui-shots --app`: look at every picture, at both sizes, before you call it done.

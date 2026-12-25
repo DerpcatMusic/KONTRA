@@ -1,9 +1,7 @@
-//! An open part's view under its tabs: interface, articulations, info, scripts,
-//! mapping, sound, and editor.
-
-use std::hash::{Hash, Hasher};
+//! An open part's stage under its strip: its own face, what it is played with, or the editor.
 
 use kontra_design::{a11y_button, activated, tally};
+use kontra_protocol::edit::EditorPillar;
 use kontra_ui_model::{Kind, PageRef};
 use morf::geometry::Point;
 use morf::prelude::*;
@@ -13,8 +11,7 @@ use super::editor::{line, plane, stacked, title};
 use super::{Action, App, FACE_SCALES, Part, PartTab, View};
 use crate::keyboard::note_name;
 use crate::kit::{
-    self, Icon, dim, dim_body, glyph, hstrip, htight, icon_button, ink_cap, latch, on_raised,
-    section, txt, vgroup, vtight,
+    self, Icon, dim, glyph, hstrip, htight, icon_button, ink_cap, latch, on_raised, vgroup, vtight,
 };
 use crate::theme::{CONTROL, MARK, SMALL, SPACE, TEXT, TIGHT, part_color, secondary};
 use crate::{input, view};
@@ -208,39 +205,53 @@ fn build_cc_learn_menu(
     Some(el)
 }
 
-/// Whether `tab` has live data to show for `p`.
-///
-/// `Snapshot::fill_with` never populates legacy `Articulations`, `Mapping`, `Info`, or `Scripts`
-/// fields; gating them on non-empty data keeps dead empty tabs out of the live shell while
-/// preserving populated fixtures.
-pub(super) fn tab_visible(p: &Part, tab: PartTab) -> bool {
-    match tab {
-        PartTab::Interface => p.face.is_some(),
-        PartTab::Articulations => !p.articulations.is_empty(),
-        PartTab::Mapping => !p.zones.is_empty() || !p.groups.is_empty(),
-        PartTab::Sound => !p.sounds.is_empty(),
-        PartTab::Info => !p.info.is_empty(),
-        PartTab::Scripts => !p.scripts.is_empty(),
-        PartTab::Editor => true,
+/// What an open part shows, one at a time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Stage {
+    /// The instrument's own interface.
+    Face,
+    /// Its articulations, macros and sound, to play with.
+    Play,
+    /// The editor.
+    Edit,
+}
+
+impl Stage {
+    pub(super) const ALL: [(Self, &str, PartTab); 3] = [
+        (Self::Face, "Face", PartTab::Interface),
+        (Self::Play, "Play", PartTab::Sound),
+        (Self::Edit, "Edit", PartTab::Editor),
+    ];
+
+    /// Whether `p` has anything to show here.
+    pub(super) fn shows(self, p: &Part) -> bool {
+        match self {
+            Self::Face => p.face.is_some(),
+            Self::Play => !p.sounds.is_empty() || !p.articulations.is_empty() || !p.info.is_empty(),
+            Self::Edit => true,
+        }
+    }
+
+    /// The stage `p.tab` asks for, or the first one that has something to show.
+    pub(super) fn of(p: &Part) -> Self {
+        let asked = match p.tab {
+            PartTab::Interface => Self::Face,
+            PartTab::Sound | PartTab::Articulations | PartTab::Info => Self::Play,
+            PartTab::Mapping | PartTab::Scripts | PartTab::Editor => Self::Edit,
+        };
+        let mut stages = [asked, Self::Face, Self::Play].into_iter();
+        stages.find(|s| s.shows(p)).unwrap_or(Self::Edit)
     }
 }
 
-/// Resolves `p.tab` to a live, visible tab with cascading fallbacks so a part with
-/// `face.is_none()` lands on its richest playable stage (`Sound` when sound groups are
-/// populated, `Articulations` when only keyswitches exist, else `Editor`) instead of a
-/// hidden or empty tab.
-pub(super) fn resolved_tab(p: &Part) -> PartTab {
-    if tab_visible(p, p.tab) {
-        p.tab
-    } else if p.face.is_some() {
-        PartTab::Interface
-    } else if !p.sounds.is_empty() {
-        PartTab::Sound
-    } else if !p.articulations.is_empty() {
-        PartTab::Articulations
-    } else {
-        PartTab::Editor
-    }
+/// Mapping and scripts are views of the editor: a part that asks for one opens it there.
+pub(super) fn open_in_editor(p: &mut Part, v: &mut View) {
+    v.editor_selection.pillar = match p.tab {
+        PartTab::Mapping => EditorPillar::Components,
+        PartTab::Scripts => EditorPillar::Scripting,
+        _ => return,
+    };
+    p.tab = PartTab::Editor;
 }
 
 /// `room`: the width and height the rack has for a library's view (0 while unknown).
@@ -253,9 +264,11 @@ pub(super) fn view(
     v: &mut View,
     out: &mut Vec<Action>,
 ) -> El {
-    let tab = resolved_tab(p);
-    let el = match (tab, &mut p.face) {
-        (PartTab::Interface, Some(face)) => {
+    let stage = Stage::of(p);
+    let el = match (stage, &mut p.face) {
+        (Stage::Face, Some(face)) => {
+            let pads = if single { 0. } else { f64::from(TIGHT + SPACE) };
+            let room = (room.0, (room.1 - pads).max(0.));
             let size = face
                 .tree
                 .pages
@@ -484,35 +497,19 @@ pub(super) fn view(
                 ),
             }
         }
-        (PartTab::Articulations, _) => articulations(ui, p, n, v, out),
-        (PartTab::Info | PartTab::Interface, _) => {
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            (&p.info, &p.groups, p.zones.len()).hash(&mut h);
-            ui.memo(hash_memo_id("part-info", n), h.finish(), |_| info(p))
+        (Stage::Edit, _) => super::editor::view(ui, p, n, room.1 as f32, v, out),
+        // Clear of the rack's scroll thumb, as the editor's pane is.
+        (Stage::Face | Stage::Play, _) => {
+            super::sound::view(ui, p, n, v, out).pad(kit::edges(0., SPACE, 0., 0.))
         }
-        (PartTab::Scripts, _) => {
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            p.scripts.hash(&mut h);
-            ui.memo(hash_memo_id("part-scripts", n), h.finish(), |_| {
-                listing("Scripts", &p.scripts, "This instrument runs no scripts.")
-            })
-        }
-        (PartTab::Mapping, _) => super::mapping::view(ui, p, n, v, out),
-        (PartTab::Sound, _) => super::sound::view(ui, p, n, v, out),
-        (PartTab::Editor, _) => super::editor::view(ui, p, n, v, out),
     };
     let el = el.w(Len::Pct(100.));
-    match tab {
+    if stage == Stage::Face {
+        el.pad(kit::edges(TIGHT, SPACE, SPACE, SPACE))
+    } else {
         // Panels of their own, flush with the part's header.
-        PartTab::Articulations | PartTab::Sound | PartTab::Editor => el,
-        _ => el.pad(kit::edges(TIGHT, SPACE, SPACE, SPACE)),
+        el
     }
-}
-
-fn hash_memo_id(tag: &str, part: usize) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    (tag, part).hash(&mut h);
-    h.finish()
 }
 
 const TRAY_CELL: f64 = TEXT as f64 * 15.;
@@ -775,34 +772,11 @@ pub(crate) fn fit(chosen: f64, room: (f64, f64), size: (f64, f64)) -> f64 {
     }
 }
 
-fn listing(title: &str, lines: &[String], empty: &str) -> El {
-    let mut items = vec![section(title)];
-    if lines.is_empty() {
-        items.push(dim_body(empty));
-    }
-    items.extend(
-        lines
-            .iter()
-            .map(|l| txt(l.clone()).lines(1).min_w(0).tip(l.clone())),
-    );
-    vgroup(items).align(Align::Start).pad(SPACE)
-}
+/// Articulations shown before their list scrolls.
+const LISTED: f32 = 6.;
 
-fn info(p: &Part) -> El {
-    if p.info.is_empty() {
-        return listing("Info", &[], "Nothing known about this instrument yet.");
-    }
-    let rows: Vec<El> = p
-        .info
-        .iter()
-        .map(|(label, value)| {
-            hstrip([
-                dim(label.clone()).w(TEXT * 8.).shrink(0),
-                txt(value.clone()).lines(1).min_w(0).tip(value.clone()),
-            ])
-        })
-        .collect();
-    vtight(rows).align(Align::Start).pad(SPACE)
+fn articulations_id(part: usize) -> String {
+    format!("part-{part}-articulations-list")
 }
 
 fn grip_id(part: usize, name: &str) -> Id {
@@ -836,13 +810,20 @@ fn drag_articulations(ui: &mut Ui, p: &mut Part, n: usize, v: &mut View, out: &m
     }
     if drag.open
         && let Some(at) = ui.last_pointer()
-        && edge_scroll(ui, "rack", at, CONTROL, SPACE) == Some(true)
+        && edge_scroll(ui, articulations_id(n), at, CONTROL, SPACE) == Some(true)
     {
         ui.request_frame();
     }
 }
 
-fn articulations(ui: &mut Ui, p: &mut Part, n: usize, v: &mut View, out: &mut Vec<Action>) -> El {
+/// The part's articulations: click one to play it, drag its grip to move it.
+pub(super) fn articulations(
+    ui: &mut Ui,
+    p: &mut Part,
+    n: usize,
+    v: &mut View,
+    out: &mut Vec<Action>,
+) -> El {
     let t = kontra_design::kit();
     let keys = latch(
         ui,
@@ -865,7 +846,7 @@ fn articulations(ui: &mut Ui, p: &mut Part, n: usize, v: &mut View, out: &mut Ve
 
     drag_articulations(ui, p, n, v, out);
     let mut picked = None;
-    let mut rows: Vec<El> = vec![head];
+    let mut rows: Vec<El> = Vec::new();
     for a in 0..p.articulations.len() {
         let Some((name, key)) = p.articulations.get(a) else {
             continue;
@@ -934,7 +915,6 @@ fn articulations(ui: &mut Ui, p: &mut Part, n: usize, v: &mut View, out: &mut Ve
             .pad((TIGHT, 0.))
             .control(a11y_button(name.clone()))
             .id(id);
-        rows.push(rule(&t));
         rows.push(if selected {
             plane(&t, Role::Control, body)
         } else {
@@ -946,9 +926,12 @@ fn articulations(ui: &mut Ui, p: &mut Part, n: usize, v: &mut View, out: &mut Ve
         out.push(Action::Articulation(n, a));
     }
 
-    plane(&t, Role::Group, stacked(rows))
-        .w(Len::Pct(100.))
-        .id(format!("part-{n}-articulations"))
+    let list = col(rows)
+        .align(Align::Stretch)
+        .max_h(CONTROL * LISTED)
+        .scroll_y()
+        .id(articulations_id(n));
+    stacked([head, rule(&t), list]).id(format!("part-{n}-articulations"))
 }
 
 #[cfg(test)]
@@ -1099,48 +1082,60 @@ mod tests {
     }
 
     #[test]
-    fn resolved_tab_cascades_and_never_lands_on_hidden_or_dead_tab() {
-        use super::super::{Part, PartTab};
+    fn a_part_opens_on_the_stage_it_asks_for_or_the_first_with_something_to_show() {
+        use super::super::{Face, PartTab, Sound};
+        use super::Stage;
 
-        // Empty part (no face, no legacy articulations/info/scripts/mapping):
-        // Interface -> must cascade straight to Editor (never hidden Articulations or empty Info).
-        let mut p = Part::default();
-        assert_eq!(p.tab, PartTab::Interface);
-        assert_eq!(
-            super::resolved_tab(&p),
-            PartTab::Editor,
-            "face.is_none() && articulations.is_empty() must land on live Editor tab"
-        );
-        assert!(super::tab_visible(&p, PartTab::Editor));
-        for dead in [
+        let every = [
             PartTab::Interface,
             PartTab::Articulations,
             PartTab::Mapping,
+            PartTab::Sound,
             PartTab::Info,
             PartTab::Scripts,
-        ] {
-            assert!(
-                !super::tab_visible(&p, dead),
-                "empty {dead:?} must not be visible"
-            );
-            p.tab = dead;
-            let landed = super::resolved_tab(&p);
-            assert!(
-                super::tab_visible(&p, landed),
-                "resolved_tab for hidden {dead:?} landed on hidden {landed:?}"
-            );
-            assert_eq!(landed, PartTab::Editor);
+            PartTab::Editor,
+        ];
+        let mut p = super::Part::default();
+        for tab in every {
+            p.tab = tab;
+            assert_eq!(Stage::of(&p), Stage::Edit, "{tab:?} on an empty part");
         }
 
-        // If articulations are populated while face is absent, cascade lands on Articulations.
-        p.tab = PartTab::Interface;
-        p.articulations.push(("Sustain".into(), Some(24)));
-        assert_eq!(super::resolved_tab(&p), PartTab::Articulations);
-        assert!(super::tab_visible(&p, PartTab::Articulations));
+        p.sounds.push(Sound::default());
+        for tab in every {
+            p.tab = tab;
+            let editor = matches!(tab, PartTab::Mapping | PartTab::Scripts | PartTab::Editor);
+            let want = if editor { Stage::Edit } else { Stage::Play };
+            assert_eq!(Stage::of(&p), want, "{tab:?} without a face");
+        }
 
-        // If sound groups are populated while face is absent, cascade lands on the KODA Sound stage.
-        p.sounds.push(super::super::Sound::default());
-        assert_eq!(super::resolved_tab(&p), PartTab::Sound);
-        assert!(super::tab_visible(&p, PartTab::Sound));
+        p.face = Some(Face {
+            tree: kontra_ui_model::Interface::default(),
+            pictures: crate::Pictures::new(Box::new(|_| None)),
+            gesture: Default::default(),
+            meters: Default::default(),
+        });
+        p.tab = PartTab::Interface;
+        assert_eq!(Stage::of(&p), Stage::Face);
+        p.sounds.clear();
+        p.tab = PartTab::Sound;
+        assert_eq!(Stage::of(&p), Stage::Face, "nothing to play with");
+    }
+
+    #[test]
+    fn mapping_and_scripts_open_inside_the_editor() {
+        use super::super::{Part, PartTab, View};
+        use kontra_protocol::edit::EditorPillar;
+
+        for (tab, pillar) in [
+            (PartTab::Mapping, EditorPillar::Components),
+            (PartTab::Scripts, EditorPillar::Scripting),
+        ] {
+            let (mut p, mut v) = (Part::default(), View::default());
+            p.tab = tab;
+            super::open_in_editor(&mut p, &mut v);
+            assert_eq!(p.tab, PartTab::Editor);
+            assert_eq!(v.editor_selection.pillar, pillar);
+        }
     }
 }

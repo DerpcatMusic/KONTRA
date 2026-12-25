@@ -2,8 +2,9 @@
 //!
 //! 100% live-wired to `kontra_protocol::edit::{EditOp, EditorSnapshot}` with zero
 //! design-system violations (`0 stroke, 0 fill, 0 gap, 0 px, 0 raw, 0 chrome`):
-//! - One flush panel: a toolbar (tabs, all-groups latch, undo, redo, A/B, save), a warning
-//!   line while edits reach every group, then the tree and the active tab, split by hairlines.
+//! - Its views and its undo, A/B and save stand in the part's own strip ([`strip`]); there is no
+//!   second row. Under it: a warning line while edits reach every group, then the tree and the
+//!   active view, split by a hairline.
 //! - Resizable Structure Tree (`tree.rs`) + Workbench Body (`morf_kit_data::splitter`).
 
 mod fx_chain;
@@ -18,7 +19,7 @@ mod widgets;
 
 use std::borrow::Cow;
 
-use kontra_design::{hhair, kit, tally};
+use kontra_design::{hhair, kit};
 use kontra_protocol::edit::{
     EditScope, EditorEffectSlot, EditorGroup, EditorModRoute, EditorRack, EditorScriptSlot,
     EditorSnapshot, EditorZone,
@@ -26,13 +27,13 @@ use kontra_protocol::edit::{
 use morf::prelude::*;
 use morf_kit::container::strip_nowrap;
 use morf_kit::{Role, Tokens, Tone, Type, dot, label, rule};
-use morf_kit_controls::{ToggleStyle, segmented};
+use morf_kit_controls::ToggleStyle;
 use morf_kit_data::splitter;
 
 use super::{Action, Part, View};
-use widgets::{WorkbenchTab, WorkbenchUiState, kit_btn_ghost, kit_btn_primary, kit_toggle};
+use widgets::{WorkbenchTab, WorkbenchUiState, kit_btn_ghost, kit_toggle};
 pub(super) use widgets::{
-    cell_grid, columns, kit_bar, kit_bar_tapered, line, plane, stacked, title,
+    cell_grid, columns, hero_knob, kit_bar, kit_bar_tapered, knob_row, line, plane, stacked, title,
 };
 
 fn project_snapshot(p: &Part, part_idx: usize) -> Cow<'_, EditorSnapshot> {
@@ -127,106 +128,105 @@ fn project_snapshot(p: &Part, part_idx: usize) -> Cow<'_, EditorSnapshot> {
     })
 }
 
+fn state_id(n: usize) -> Id {
+    Id::from(format!("ed-{n}-wb-state"))
+}
+
+/// The editor's share of the part's strip: its views, then what acts on every edit.
+pub(super) fn strip(
+    ui: &mut Ui,
+    p: &Part,
+    n: usize,
+    v: &mut View,
+    out: &mut Vec<Action>,
+) -> (El, El) {
+    let t: Tokens = kit();
+    let mut state = std::mem::take(ui.local::<WorkbenchUiState>(state_id(n)));
+    // The selection's pillar may have moved since: a tree jump, a restored tab, a test.
+    if !state.initialized || v.editor_selection.pillar != state.last_pillar {
+        state.sub_tab = WorkbenchTab::from_pillar(v.editor_selection.pillar);
+        state.last_pillar = v.editor_selection.pillar;
+        state.initialized = true;
+    }
+    let at = state.sub_tab.index();
+    let mut tabs = Vec::with_capacity(WorkbenchTab::LABELS.len());
+    let mut picked = None;
+    for (i, name) in WorkbenchTab::LABELS.into_iter().enumerate() {
+        let tab = kontra_design::tab(ui, format!("ed-{n}-tabs:{i}"), name, i == at);
+        if tab.changed {
+            picked = Some(i);
+        }
+        tabs.push(tab.el);
+    }
+    if let Some(i) = picked {
+        state.sub_tab = WorkbenchTab::from_index(i);
+        if let Some(pillar) = state.sub_tab.to_pillar() {
+            v.editor_selection.pillar = pillar;
+            state.last_pillar = pillar;
+        }
+    }
+    *ui.local::<WorkbenchUiState>(state_id(n)) = state;
+
+    let snap = p.editor.as_ref();
+    let mut step = |what: &str, name: &str, does: Option<&String>, act: Action| {
+        let (el, hit) = kit_btn_ghost(ui, &t, format!("ed-{n}-{what}"), name);
+        if hit && does.is_some() {
+            out.push(act);
+        }
+        // What it would change shows on hover, so the strip never moves.
+        el.opacity(if does.is_some() { 1.0 } else { 0.4 })
+            .tip(does.cloned().unwrap_or_default())
+    };
+    let undo = snap.filter(|s| s.can_undo).map(|s| &s.undo_label);
+    let redo = snap.filter(|s| s.can_redo).map(|s| &s.redo_label);
+    let undo = step("undo", "Undo", undo, Action::Undo(n));
+    let redo = step("redo", "Redo", redo, Action::Redo(n));
+    let (ab, ab_hit) = kit_toggle(
+        ui,
+        &t,
+        format!("ed-{n}-ab"),
+        "A/B",
+        snap.is_some_and(|s| s.ab_original),
+        ToggleStyle::neutral(),
+    );
+    if ab_hit {
+        out.push(Action::ToggleAB(n));
+    }
+    let (save, save_hit) = kit_btn_ghost(ui, &t, format!("ed-{n}-save-delta"), "Save");
+    if save_hit {
+        out.push(Action::SaveDelta(n));
+    }
+    let edits = snap.map_or(0, |s| s.delta_count);
+    let end = hhair([
+        undo,
+        redo,
+        ab.tip("Hear the original"),
+        save.tip(format!("{edits} edits to save")),
+    ]);
+    (row(tabs), end.shrink(0))
+}
+
+/// `room`: the height the rack leaves under the part's header, 0 while unknown.
 #[allow(clippy::too_many_lines)]
-pub(super) fn view(ui: &mut Ui, p: &Part, n: usize, v: &mut View, out: &mut Vec<Action>) -> El {
+pub(super) fn view(
+    ui: &mut Ui,
+    p: &Part,
+    n: usize,
+    room: f32,
+    v: &mut View,
+    out: &mut Vec<Action>,
+) -> El {
     let t: Tokens = kit();
     let snap = project_snapshot(p, n);
     let part_u8 = u8::try_from(n).unwrap_or(0);
     if matches!(v.editor_selection.scope, EditScope::Part(id) if id != part_u8) {
         v.editor_selection.scope = EditScope::Part(part_u8);
     }
+    // Out of `ui.local` for the frame, so `ui` stays borrowable.
+    let mut state = std::mem::take(ui.local::<WorkbenchUiState>(state_id(n)));
+    let mut shell_items: Vec<El> = Vec::new();
 
-    // Pull per-part workbench UI state out of `ui.local` so `&mut Ui` stays borrowable
-    let state_id = Id::from(format!("ed-{n}-wb-state"));
-    let mut state = std::mem::take(ui.local::<WorkbenchUiState>(state_id));
-
-    // Sync sub_tab if external code (or tests) updated `v.editor_selection.pillar`
-    if !state.initialized || v.editor_selection.pillar != state.last_pillar {
-        state.sub_tab = WorkbenchTab::from_pillar(v.editor_selection.pillar);
-        state.last_pillar = v.editor_selection.pillar;
-        state.initialized = true;
-    }
-
-    // --- 1. Top Workbench Toolbar ---
-    let mut tab_idx = state.sub_tab.index();
-    let tabs_seg = segmented(
-        ui,
-        &t,
-        &format!("ed-{n}-tabs"),
-        &mut tab_idx,
-        &WorkbenchTab::LABELS,
-    )
-    .tabs()
-    .neutral();
-    if tabs_seg.changed() {
-        let next = WorkbenchTab::from_index(tab_idx);
-        state.sub_tab = next;
-        if let Some(pillar) = next.to_pillar() {
-            v.editor_selection.pillar = pillar;
-            state.last_pillar = pillar;
-        }
-    }
-
-    let (all_grp_el, all_grp_hit) = kit_toggle(
-        ui,
-        &t,
-        format!("ed-{n}-edit-all-groups"),
-        "All groups",
-        v.editor_selection.edit_all_groups,
-        ToggleStyle::latch(Tone::Warning),
-    );
-    if all_grp_hit {
-        v.editor_selection.edit_all_groups = !v.editor_selection.edit_all_groups;
-    }
-
-    let (undo_el, undo_hit) = kit_btn_ghost(ui, &t, format!("ed-{n}-undo"), "Undo");
-    if undo_hit && snap.can_undo {
-        out.push(Action::Undo(n));
-    }
-    let (redo_el, redo_hit) = kit_btn_ghost(ui, &t, format!("ed-{n}-redo"), "Redo");
-    if redo_hit && snap.can_redo {
-        out.push(Action::Redo(n));
-    }
-    // What each would change shows on hover, so the toolbar never moves.
-    let undo_el = undo_el
-        .opacity(if snap.can_undo { 1.0 } else { 0.4 })
-        .tip(snap.undo_label.clone());
-    let redo_el = redo_el
-        .opacity(if snap.can_redo { 1.0 } else { 0.4 })
-        .tip(snap.redo_label.clone());
-
-    let (ab_el, ab_hit) = kit_toggle(
-        ui,
-        &t,
-        format!("ed-{n}-ab"),
-        "A/B",
-        snap.ab_original,
-        ToggleStyle::latch(Tone::Accent),
-    );
-    let ab_el = ab_el.tip("Hear the original");
-    if ab_hit {
-        out.push(Action::ToggleAB(n));
-    }
-
-    let (save_el, save_hit) = kit_btn_primary(ui, &t, format!("ed-{n}-save-delta"), "Save");
-    if save_hit {
-        out.push(Action::SaveDelta(n));
-    }
-
-    let edits = if snap.delta_count == 0 {
-        spacer()
-    } else {
-        tally(format!("{} edits", snap.delta_count), "00 edits", Tone::Dim)
-    };
-    let toolbar = line(
-        &t,
-        [tabs_seg.el(), all_grp_el],
-        [edits, hhair([undo_el, redo_el, ab_el, save_el])],
-    );
-
-    let mut shell_items: Vec<El> = vec![toolbar, rule(&t)];
-
-    // --- 2. Prominent Warning Banner when `Edit All Groups` is active ---
+    // Edits reach every group: say so, in every view.
     if v.editor_selection.edit_all_groups {
         let (exit_all_el, exit_all_hit) = kit_btn_ghost(
             ui,
@@ -257,13 +257,18 @@ pub(super) fn view(ui: &mut Ui, p: &Part, n: usize, v: &mut View, out: &mut Vec<
         shell_items.push(rule(&t));
     }
 
-    // --- 3. Resizable Tree + Active Sub-Tab Body ---
     let body_id = format!("ed-{n}-wb-body");
     let body_w = ui.rect(&body_id).map_or(960.0, |r| r.w.max(320.0));
-    // The part's own two header rows, this toolbar and the next part's header stay in view.
-    let pane_h = ui.rect("rack").map_or(t.size.control * 20.0, |r| {
-        (r.h - t.size.control * 5.5).max(t.size.control * 12.0)
-    });
+    // The banner takes its height out of the panes, not out of the view.
+    let banner = ui
+        .rect(format!("ed-{n}-edit-all-banner"))
+        .filter(|_| v.editor_selection.edit_all_groups)
+        .map_or(0.0, |r| r.h + t.stroke.hairline);
+    let pane_h = if room > 0.0 {
+        (room - banner).max(t.size.control * 12.0)
+    } else {
+        t.size.control * 20.0
+    };
     let (_, split_handle) = splitter(
         ui,
         &t,
@@ -305,11 +310,11 @@ pub(super) fn view(ui: &mut Ui, p: &Part, n: usize, v: &mut View, out: &mut Vec<
         WorkbenchTab::Scripts => {
             scripting::view(ui, &t, &snap, n, &mut v.editor_selection, &mut state, out)
         }
-        WorkbenchTab::Profiler => profiler::view(ui, &t, p, &snap, n, &mut state),
+        WorkbenchTab::Profiler => profiler::view(ui, &t, p, &snap, n),
     };
 
     let main_pane = main_view
-        .grow(1.0)
+        .flex(1.0)
         .min_w(0)
         // Clear of the scroll thumb.
         .pad((0.0, t.space.s, 0.0, 0.0))
@@ -324,7 +329,7 @@ pub(super) fn view(ui: &mut Ui, p: &Part, n: usize, v: &mut View, out: &mut Vec<
     shell_items.push(split_body);
 
     // Put state back into `ui.local`
-    *ui.local::<WorkbenchUiState>(state_id) = state;
+    *ui.local::<WorkbenchUiState>(state_id(n)) = state;
 
     plane(&t, Role::Group, stacked(shell_items))
 }

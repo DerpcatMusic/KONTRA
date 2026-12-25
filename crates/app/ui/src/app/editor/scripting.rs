@@ -255,7 +255,7 @@ pub(super) fn view(
         format!("ed-{part}-scr-{slot_u8}-byp"),
         "On",
         !is_bypassed,
-        ToggleStyle::latch(Tone::Accent),
+        ToggleStyle::neutral(),
     );
     if byp_hit {
         emit_edit(

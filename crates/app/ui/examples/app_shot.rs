@@ -9,6 +9,7 @@ use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use kontra_protocol::edit::{EditScope, EditorRack};
 use kontra_ui::Pictures;
 use kontra_ui::app::{
     self, Action, App, Envelope, Face, Filter, Format, Library, Part, PartTab, Pass, Sound, Stats,
@@ -41,6 +42,9 @@ impl Cpu {
         }
     }
 }
+
+#[path = "../tests/common/snapshot.rs"]
+mod snapshot;
 
 struct Shot {
     ui: Ui,
@@ -869,6 +873,48 @@ fn shoot_kit(s: &mut Shot, preset: &Path) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// Every page of the editor with a group selected, then a bus, then one instrument on its own.
+fn shoot_editor(size: (u16, u16), zoom: f64, out: &Path) -> Result<(), Box<dyn Error>> {
+    let mut s = Shot {
+        ui: kontra_ui::ui(),
+        app: specimen(),
+        size,
+        zoom,
+        out: out.to_path_buf(),
+        actions: Vec::new(),
+    };
+    s.app.view.browser_hidden = true;
+    s.app.view.keys_hidden = true;
+    s.app.parts = parts();
+    s.app.parts.truncate(1);
+    if let Some(p) = s.app.parts.first_mut() {
+        p.tab = PartTab::Editor;
+        p.editor = Some(snapshot::sample_snapshot());
+    }
+    s.app.view.editor_selection.scope = EditScope::Group { part: 0, group: 0 };
+    s.app.view.editor_selection.active_rack = EditorRack::Group(0);
+    s.settle()?;
+    let pages = ["setup", "map", "fx", "mod", "macros", "script", "perf"];
+    for (i, page) in pages.iter().enumerate() {
+        s.click(&format!("ed-0-tabs:{i}"))?;
+        s.save(&format!("edit-{page}"))?;
+    }
+    s.click("ed-0-tree-bus-0")?;
+    for (i, page) in pages.iter().enumerate().take(4) {
+        s.click(&format!("ed-0-tabs:{i}"))?;
+        s.save(&format!("edit-bus-{page}"))?;
+    }
+    s.app.single = true;
+    s.save("single")?;
+    s.click("part-0-tab-Play")?;
+    s.save("single-play")?;
+    s.app.single = false;
+    s.settle()?;
+    s.click("mixer")?;
+    s.click("mix-ch-0-fx-0-ui")?;
+    s.save("mixer-fx")
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let out = PathBuf::from(
         std::env::args_os()
@@ -879,6 +925,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     let fit = std::env::var_os("KONTRA_SHOT_FIT").is_some();
     let kit_preset = std::env::var_os("KONTRA_SHOT_KIT").map(PathBuf::from);
     let kit_only = std::env::var_os("KONTRA_SHOT_KIT_ONLY").is_some();
+    if std::env::var_os("KONTRA_SHOT_EDITOR").is_some() {
+        shoot_editor((2000, 1400), 2., &out)?;
+        return shoot_editor((2560, 1640), 2., &out);
+    }
     // The smallest window, the default and about 1.8× it.
     let smallest = if fit { (590, 390) } else { (940, 600) };
     for size in [smallest, (1180, 780), (2124, 1404)] {
@@ -945,17 +995,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             s.save(menu.trim_start_matches("part-0-"))?;
             s.click(menu)?;
         }
-        for tab in ["Info", "Scripts", "Mapping"] {
+        for (tab, name) in [("Edit", "editor"), ("Play", "play")] {
             s.click(&format!("part-0-tab-{tab}"))?;
-            s.save(&tab.to_lowercase())?;
+            s.save(name)?;
         }
-        s.click("part-0-map")?;
-        s.save("mapping-picked")?;
-        s.click("part-0-tab-Sound")?;
-        s.save("sound")?;
-        s.click("part-0-sound-Modulation")?;
-        s.save("sound-modulation")?;
-        s.click("part-0-tab-Articulations")?;
         s.click("mixer")?;
         {
             let rect = |id: &str| s.ui.rect(id).map(|r| (r.x, r.y, r.w, r.h));

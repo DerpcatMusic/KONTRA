@@ -1,22 +1,23 @@
-//! A part's `Sound` tab: one flush panel split by hairlines. Keyswitches beside macros, the
-//! group's envelope beside its effects or filter response, and the zone map at the foot.
+//! A part's `Play` stage: one flush panel split by hairlines. Articulations beside macros, the
+//! picked group's envelope beside its filter, then its effects and zone map.
 
 use std::collections::BTreeSet;
 
-use kontra_design::{
-    ZoneBox, a11y_button, a11y_role, activated, mapping_grid, pointer_local, sound_graph, tally,
-};
+use kontra_design::{ZoneBox, a11y_role, mapping_grid, pointer_local, sound_graph, tally};
 use kontra_protocol::edit::{EditOp, EditScope, EditorRack};
 use morf::prelude::*;
 use morf_kit::container::strip_nowrap;
-use morf_kit::{AxisScale, Role, Tokens, Tone, Type, dot, label, plate, rule};
+use morf_kit::{AxisScale, Role, Tokens, Tone, Type, dot, label, rule};
 use morf_kit_controls::{Variant, button as kit_button};
 
-use super::editor::{cell_grid, columns, kit_bar, kit_bar_tapered, line, plane, stacked, title};
+use super::editor::{
+    cell_grid, columns, hero_knob, kit_bar, kit_bar_tapered, knob_row, line, plane, stacked, title,
+};
+use super::part::articulations;
 use super::{Action, Part, View};
 use crate::keyboard::note_name;
 use crate::kit::{Icon, dim, hhair, htight, icon_button, latch, txt};
-use crate::theme::{CONTROL, HAIR, MARK, SPACE, part_color};
+use crate::theme::{CONTROL, HAIR, SPACE, part_color};
 
 /// A group's sound as the engine plays it.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -70,15 +71,6 @@ pub enum Param {
     Hz(usize),
     Q(usize),
     Gain(usize),
-}
-
-/// What shows under the graphs.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Lower {
-    #[default]
-    Zones,
-    Modulation,
-    Effects,
 }
 
 /// Graph height: the five envelope bars beside it, and the hairlines between them.
@@ -263,54 +255,8 @@ fn sound_macro_tx_id(part: usize, macro_idx: usize) -> u64 {
     ((part as u64 + 1) << 48) | (21u64 << 32) | ((macro_idx as u64) & 0xFFFF)
 }
 
-fn keyswitch_deck(ui: &mut Ui, t: &Tokens, p: &mut Part, n: usize, out: &mut Vec<Action>) -> El {
-    let mut picked = None;
-    let mut chips: Vec<El> = Vec::with_capacity(p.articulations.len());
-    for a in 0..p.articulations.len() {
-        let Some((name, key)) = p.articulations.get(a) else {
-            continue;
-        };
-        let id = format!("part-{n}-stage-ks-{a}");
-        let selected = a == p.articulation;
-        if activated(ui, &id) {
-            picked = Some(a);
-        }
-        let ink = if selected { Tone::Ink } else { Tone::Dim };
-        let mut cells = vec![
-            plate(part_color(a), []).w(MARK).h(CONTROL).shrink(0),
-            label(t, name.as_str())
-                .ty(Type::Label)
-                .tone(ink)
-                .el()
-                .lines(1)
-                .min_w(0),
-            spacer(),
-        ];
-        if let Some(ks) = key {
-            cells.push(tally(note_name(*ks), "C0", ink));
-        }
-        let body = strip_nowrap(t, cells)
-            .pad((0., SPACE, 0., 0.))
-            .control(a11y_button(name.clone()))
-            .tip(name.clone())
-            .id(id);
-        chips.push(if selected {
-            plane(t, Role::Control, body)
-        } else {
-            body
-        });
-    }
-    if let Some(a) = picked {
-        p.articulation = a;
-        out.push(Action::Articulation(n, a));
-    }
-
-    stacked([
-        line(t, [title(t, "Keyswitches")], []),
-        rule(t),
-        cell_grid(t, chips, 3),
-    ])
-}
+/// The most macros that get a dial; the rest are bars.
+const DIALS: usize = 8;
 
 fn macro_performance_deck(
     ui: &mut Ui,
@@ -323,20 +269,21 @@ fn macro_performance_deck(
     if macros.is_empty() {
         return None;
     }
-    let mut bars: Vec<El> = Vec::with_capacity(macros.len());
-    for m in &macros {
+    let (mut dials, mut bars) = (Vec::new(), Vec::new());
+    for (i, m) in macros.iter().enumerate() {
         let pct_text = format!("{:.0}%", m.value * 100.0);
-        let (el, value, changed) = kit_bar(
+        let control = if i < DIALS { hero_knob } else { kit_bar };
+        let (el, value, changed) = control(
             ui,
             t,
-            format!("part-{n}-stage-macro-{}", m.index),
+            Id::from(format!("part-{n}-stage-macro-{}", m.index)),
             &m.name,
             f64::from(m.value),
             (0.0, 1.0, f64::from(m.default_value)),
             &pct_text,
             None,
         );
-        bars.push(el);
+        if i < DIALS { &mut dials } else { &mut bars }.push(el);
         if changed {
             let next = value as f32;
             if let Some(ed) = p.editor.as_mut()
@@ -354,11 +301,15 @@ fn macro_performance_deck(
             });
         }
     }
-    Some(stacked([
-        line(t, [title(t, "Macros")], []),
-        rule(t),
-        cell_grid(t, bars, 2),
-    ]))
+    let mut rows = vec![line(t, [title(t, "Macros")], []), rule(t)];
+    let mut dials = dials.into_iter().peekable();
+    while dials.peek().is_some() {
+        rows.push(knob_row(t, dials.by_ref().take(DIALS / 2)));
+    }
+    if !bars.is_empty() {
+        rows.extend([rule(t), cell_grid(t, bars, 2)]);
+    }
+    Some(stacked(rows))
 }
 
 /// The effects this group plays through, and quick inserts.
@@ -459,10 +410,40 @@ fn effects_panel(
 #[allow(clippy::too_many_lines)]
 pub(super) fn view(ui: &mut Ui, p: &mut Part, n: usize, v: &mut View, out: &mut Vec<Action>) -> El {
     let t = kontra_design::kit();
-    if p.sounds.is_empty() {
-        return plane(&t, Role::Group, line(&t, [title(&t, "No groups")], []));
+    let keys = (!p.articulations.is_empty()).then(|| articulations(ui, p, n, v, out));
+    let macros = macro_performance_deck(ui, &t, p, n, out);
+    let perform: Vec<El> = keys.into_iter().chain(macros).collect();
+    let mut bands: Vec<El> = Vec::new();
+    if !perform.is_empty() {
+        bands.extend([columns(perform), rule(&t)]);
     }
+    if !p.sounds.is_empty() {
+        bands.extend(group_sound(ui, &t, p, n, v, out));
+    }
+    if !p.info.is_empty() {
+        let facts = p.info.iter().map(|(name, value)| {
+            let value = dim(value.clone()).lines(1).min_w(0).tip(value.clone());
+            line(&t, [title(&t, name)], [value])
+        });
+        bands.extend([
+            line(&t, [title(&t, "Info")], []),
+            rule(&t),
+            cell_grid(&t, facts.collect(), 2),
+            rule(&t),
+        ]);
+    }
+    plane(&t, Role::Group, stacked(bands)).w(Len::Pct(100.))
+}
 
+/// The picked group's envelope, filter, effects and zones.
+fn group_sound(
+    ui: &mut Ui,
+    t: &Tokens,
+    p: &mut Part,
+    n: usize,
+    v: &mut View,
+    out: &mut Vec<Action>,
+) -> Vec<El> {
     let count = p.sounds.len();
     let g = v.sound_group.min(count - 1);
     let prev = icon_button(
@@ -510,7 +491,7 @@ pub(super) fn view(ui: &mut Ui, p: &mut Part, n: usize, v: &mut View, out: &mut 
         .cloned()
         .unwrap_or_else(|| format!("Group {}", g + 1));
     let group_line = line(
-        &t,
+        t,
         [
             htight([
                 prev.el,
@@ -522,19 +503,15 @@ pub(super) fn view(ui: &mut Ui, p: &mut Part, n: usize, v: &mut View, out: &mut 
         [hhair([all.el, one.el])],
     );
 
-    let keys = (!p.articulations.is_empty()).then(|| keyswitch_deck(ui, &t, p, n, out));
-    let macros = macro_performance_deck(ui, &t, p, n, out);
-    let perform: Vec<El> = keys.into_iter().chain(macros).collect();
-
     let mut edits = Vec::new();
     let tint = part_color(g);
     let sound = p.sounds.get(g).cloned().unwrap_or_default();
-    let envelope = envelope_panel(ui, &t, &sound, n, v, tint, &mut edits);
-    let tone_panel = if sound.filters.is_empty() {
-        effects_panel(ui, &t, p, &sound, n, g, out)
-    } else {
-        response_panel(ui, &t, &sound, n, v, tint, &mut edits)
-    };
+    let envelope = envelope_panel(ui, t, &sound, n, v, tint, &mut edits);
+    let mut graphs = vec![envelope];
+    if !sound.filters.is_empty() {
+        graphs.push(response_panel(ui, t, &sound, n, v, tint, &mut edits));
+    }
+    let effects = effects_panel(ui, t, p, &sound, n, g, out);
     let range = if v.sound_one { g..g + 1 } else { 0..count };
     for (param, value) in edits {
         for target in range.clone() {
@@ -550,19 +527,18 @@ pub(super) fn view(ui: &mut Ui, p: &mut Part, n: usize, v: &mut View, out: &mut 
         });
     }
 
-    let mut bands: Vec<El> = Vec::new();
-    if !perform.is_empty() {
-        bands.extend([columns(perform), rule(&t)]);
-    }
-    bands.extend([
+    let (note, map) = zones(ui, p, g, tint);
+    vec![
         group_line,
-        rule(&t),
-        columns([envelope, tone_panel]),
-        rule(&t),
-        lower(ui, &t, p, n, g, v),
-        rule(&t),
-    ]);
-    plane(&t, Role::Group, stacked(bands)).w(Len::Pct(100.))
+        rule(t),
+        columns(graphs),
+        rule(t),
+        effects,
+        rule(t),
+        line(t, [title(t, "Zones")], [tally(note, "0", Tone::Dim)]),
+        map,
+        rule(t),
+    ]
 }
 
 fn drag(
@@ -802,97 +778,6 @@ fn kind(f: &Filter) -> String {
     format!("{pass} {}-pole", f.poles.max(1))
 }
 
-fn lower(ui: &mut Ui, t: &Tokens, p: &Part, n: usize, g: usize, v: &mut View) -> El {
-    const TABS: [(Lower, &str); 3] = [
-        (Lower::Zones, "Zones"),
-        (Lower::Modulation, "Modulation"),
-        (Lower::Effects, "Effects"),
-    ];
-    let latches = TABS.map(|(which, name)| {
-        let r = latch(
-            ui,
-            format!("part-{n}-sound-{which:?}"),
-            name,
-            "",
-            v.sound_lower == which,
-        );
-        if r.changed {
-            v.sound_lower = which;
-        }
-        r.el
-    });
-    let sound = p.sounds.get(g);
-    let entry = |on: bool, name: String, value: String| {
-        line(
-            t,
-            [
-                dot(t, if on { Tone::Success } else { Tone::Hairline }),
-                label(t, name)
-                    .ty(Type::Caption)
-                    .tone(if on { Tone::Ink } else { Tone::Dim })
-                    .el()
-                    .lines(1)
-                    .min_w(0),
-            ],
-            [tally(value, "+00%", Tone::Dim)],
-        )
-    };
-    let ed = p.editor.as_ref();
-    let (note, body) = match v.sound_lower {
-        Lower::Zones => zones(ui, p, g, part_color(g)),
-        Lower::Modulation => {
-            let routes = ed.map(|ed| ed.mod_routes.as_slice()).unwrap_or_default();
-            let rows: Vec<El> = if routes.is_empty() {
-                sound
-                    .iter()
-                    .flat_map(|s| &s.mods)
-                    .map(|(from, to, by)| entry(true, format!("{from} > {to}"), by.clone()))
-                    .collect()
-            } else {
-                routes
-                    .iter()
-                    .map(|r| {
-                        entry(
-                            !r.bypassed,
-                            format!("{} > {}", r.source, r.target),
-                            format!("{:+.0}%", r.depth * 100.0),
-                        )
-                    })
-                    .collect()
-            };
-            (rows.len().to_string(), cell_grid(t, rows, 2))
-        }
-        Lower::Effects => {
-            let slots = ed.map(|ed| ed.effects.as_slice()).unwrap_or_default();
-            let rows: Vec<El> = if slots.is_empty() {
-                sound
-                    .iter()
-                    .flat_map(|s| &s.effects)
-                    .map(|kind| entry(true, kind.clone(), String::new()))
-                    .collect()
-            } else {
-                slots
-                    .iter()
-                    .filter(|fx| !fx.empty && !fx.kind.is_empty())
-                    .map(|fx| {
-                        let rack = match fx.rack {
-                            EditorRack::Group(of) => format!("Group {}", of + 1),
-                            EditorRack::Bus(of) => format!("Bus {}", of + 1),
-                            EditorRack::Inserts => "Insert".to_owned(),
-                            EditorRack::Sends => "Send".to_owned(),
-                            EditorRack::Main => "Main".to_owned(),
-                        };
-                        entry(!fx.bypassed, fx.kind.clone(), rack)
-                    })
-                    .collect()
-            };
-            (rows.len().to_string(), cell_grid(t, rows, 2))
-        }
-    };
-    let head = line(t, [hhair(latches)], [tally(note, "0", Tone::Dim)]);
-    stacked([head, rule(t), body])
-}
-
 /// The group's key and velocity map, and the keys it spans.
 fn zones(ui: &mut Ui, p: &Part, g: usize, tint: Color) -> (String, El) {
     let boxes: Vec<ZoneBox> = if let Some(ed) = p.editor.as_ref()
@@ -1065,12 +950,12 @@ mod tests {
 
         // The rack's part header carries the name and mix; the stage does not repeat them.
         assert!(ui.rect("part-0-stage-bar").is_none());
-        assert!(ui.rect("part-0-stage-ks-1").is_some());
+        assert!(ui.rect("part-0-art-1").is_some());
         assert!(ui.rect("part-0-stage-macro-0").is_some());
         assert!(ui.rect("part-0-stage-add-fx-filter").is_some());
 
         // Clicking keyswitch 1 selects articulation 1
-        let ks_rect = ui.rect("part-0-stage-ks-1").expect("keyswitch 1 rect");
+        let ks_rect = ui.rect("part-0-art-1").expect("keyswitch 1 rect");
         let ks_pt = Vec2::new(ks_rect.x + ks_rect.w * 0.5, ks_rect.y + ks_rect.h * 0.5);
         let mut ks_acts = Vec::new();
         for (down, pressed, released) in [

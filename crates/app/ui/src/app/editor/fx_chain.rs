@@ -16,13 +16,8 @@ use kontra_protocol::edit::{
 use morf::prelude::*;
 use morf_kit::behavior::{Cx, Edit, Reorder, ReorderState, Target};
 use morf_kit::container::{cells, strip_nowrap};
-use morf_kit::{
-    Face, Ink, ModSpan, Role, Skin, Tokens, Tone, Type, activated, contrast_ratio, ink_text,
-    insertion_bar, plate,
-};
-use morf_kit_controls::{
-    ToggleStyle, bar_slider, fader_meter, pan_wedges, power_toggle_btn, segmented,
-};
+use morf_kit::{Ink, Role, Skin, Tokens, Tone, activated, insertion_bar, plate};
+use morf_kit_controls::{ToggleStyle, fader_meter, pan_wedges, power_toggle_btn, segmented};
 use morf_kit_data::{
     BipolarMeter, ResponsePlotCanvas, bars, curve_filled, response_plot_canvas, ruler,
 };
@@ -31,11 +26,11 @@ use morf_kit_overlay::{MenuItem, MenuPlace, action_menu_at, heading, item, selec
 use super::super::Action;
 use super::mapping_wave::{
     beside_thumb, caption, columns, compact_drag, flush_well, head, head_h, icon_btn, mono, pairs,
-    panes, stacked, stage_height, tabular,
+    panes, stacked, stage_height,
 };
 use super::widgets::{
-    WorkbenchUiState, drag_tx_id, emit_edit, format_pan, kit_btn_danger, kit_btn_ghost,
-    kit_btn_soft, kit_toggle, mod_delta_for_target, selected_group,
+    WorkbenchUiState, bus_color, cell_grid, drag_tx_id, effect_controls, emit_edit, format_pan,
+    kit_btn_danger, kit_btn_ghost, kit_btn_soft, kit_toggle, selected_group,
 };
 use crate::meter;
 
@@ -95,7 +90,6 @@ pub(super) fn view(
     out: &mut Vec<Action>,
 ) -> El {
     let part_u8 = u8::try_from(part).unwrap_or(0);
-    let grp = selected_group(selection);
 
     let routing_strip = channels_and_buses_view(ui, t, snap, part, selection, out);
 
@@ -116,7 +110,7 @@ pub(super) fn view(
     .neutral();
     if scope_seg.changed() {
         selection.active_rack = match main_idx {
-            0 => EditorRack::Group(grp),
+            0 => EditorRack::Group(selected_group(selection).unwrap_or(0)),
             1 => EditorRack::Inserts,
             2 => EditorRack::Sends,
             _ => EditorRack::Main,
@@ -460,7 +454,7 @@ fn signal_channel_strip(
         format!("ed-{part}-fxc-sig-{}-m", g.index),
         "M",
         g.muted,
-        ToggleStyle::latch(Tone::Danger),
+        ToggleStyle::latch(Tone::Warning),
     );
     if m_hit {
         emit_edit(
@@ -475,7 +469,7 @@ fn signal_channel_strip(
     }
 
     // Target Bus badge with color accent strip (click cycles assigned target bus)
-    let bus_color = bus_series_color(t, g.bus);
+    let color = bus_color(g.bus);
     let target_bus_name = snap
         .buses
         .iter()
@@ -508,7 +502,7 @@ fn signal_channel_strip(
         bus_btn_el.tip(format!(
             "Routed to {target_bus_name}. Click for the next bus"
         )),
-        plate(bus_color, []).h(t.space.xxs)
+        plate(color, []).h(t.space.xxs)
     ]
     .align(Align::Stretch);
 
@@ -539,8 +533,7 @@ fn bus_channel_strip(
     let (fader_w, fader_h) = dims;
     let part_u8 = u8::try_from(part).unwrap_or(0);
     let is_active = selection.active_rack == EditorRack::Bus(b.index);
-    let bus_color = bus_series_color(t, b.index);
-    let banner_ink = contrasting_tone(t, bus_color);
+    let color = bus_color(b.index);
 
     // Preserves `ed-{part}-fxc-scope-bus-{b.index}` ID for bus selection!
     let bid = format!("ed-{part}-fxc-scope-bus-{}", b.index);
@@ -552,16 +545,16 @@ fn bus_channel_strip(
         };
     }
 
-    let banner = plate(
-        bus_color,
+    // The same mark as in the tree and on the groups that play into it.
+    let banner = cells(
+        t,
         [
-            ink_text(t, &b.name, Type::Caption, Face::Body, t.tone(banner_ink))
-                .lines(1)
-                .center(),
+            plate(color, []).w(t.space.xs).h(t.size.icon).shrink(0),
+            caption(t, &b.name, if b.muted { Tone::Dim } else { Tone::Ink }),
         ],
     )
-    .w(Len::Fill)
     .h(t.size.control)
+    .pad((t.space.xs, 0.0))
     .center()
     .cursor(Cursor::Pointer)
     .control(A11y::new(format!("Select bus {}", b.name), "button"))
@@ -666,7 +659,7 @@ fn bus_channel_strip(
         format!("ed-{part}-fxc-bus-{}-m", b.index),
         "M",
         b.muted,
-        ToggleStyle::latch(Tone::Danger),
+        ToggleStyle::latch(Tone::Warning),
     );
     if m_hit {
         emit_edit(
@@ -809,12 +802,6 @@ fn fx_chain_strip(
             *selected_slot = slot_u8;
         }
 
-        let stage_tag = match rack_kind {
-            EditorRack::Group(_) if idx < 4 => " pre",
-            EditorRack::Group(_) => " post",
-            _ => "",
-        };
-
         let pick_id = format!("{id_prefix}-pick-{idx}");
         let pick_label = entry
             .filter(|e| !e.empty && !e.kind.is_empty())
@@ -873,7 +860,8 @@ fn fx_chain_strip(
         };
 
         let mut controls: Vec<El> = vec![
-            mono(t, format!("{}{stage_tag}", idx + 1), Tone::Dim),
+            // A loaded slot has two buttons here, so its stage stands in the header below.
+            mono(t, slot_name(rack_kind, slot_u8, !is_empty), Tone::Dim),
             spacer(),
         ];
 
@@ -979,7 +967,6 @@ fn fx_chain_strip(
             snap,
             part,
             id_prefix,
-            rack_kind,
             scope,
             sel_fx,
             max_slot,
@@ -1000,7 +987,6 @@ fn fx_chain_strip(
                 snap,
                 part,
                 id_prefix,
-                rack_kind,
                 scope,
                 fx,
                 max_slot,
@@ -1023,7 +1009,6 @@ fn visual_effect_module_card(
     snap: &EditorSnapshot,
     part: usize,
     id_prefix: &str,
-    rack_kind: EditorRack,
     scope: EditScope,
     fx: &EditorEffectSlot,
     max_slot: usize,
@@ -1078,7 +1063,7 @@ fn visual_effect_module_card(
     let header = head(
         t,
         [
-            tally((fx.slot + 1).to_string(), "64", Tone::Dim),
+            mono(t, slot_name(fx.rack, fx.slot, false), Tone::Dim),
             caption(t, &fx.kind, if fx.bypassed { Tone::Dim } else { Tone::Ink }),
         ],
         [mv_left_el, mv_right_el],
@@ -1086,52 +1071,11 @@ fn visual_effect_module_card(
 
     let visual_plot = render_effect_visual(t, fx, family);
 
-    let mod_grp = match rack_kind {
-        EditorRack::Group(g) => g,
-        _ => 0,
-    };
-    let mut bars: Vec<El> = Vec::with_capacity(fx.params.len());
-    for param in &fx.params {
-        let disp = if param.display.is_empty() {
-            format!("{:.0}%", param.norm * 100.0)
-        } else {
-            param.display.clone()
-        };
-        let mod_delta = mod_delta_for_target(snap, mod_grp, &param.name)
-            .or_else(|| mod_delta_for_target(snap, mod_grp, &fx.kind));
-        let mut v = EditorVal::new(
-            format!("{id_prefix}-s-{}-p-{}", fx.slot, param.id),
-            &param.name,
-            f64::from(param.norm),
-            0.0,
-            1.0,
-            f64::from(param.default_norm),
-            &disp,
-        );
-        let mut bar = bar_slider(&mut v).spread();
-        if let Some(delta) = mod_delta.filter(|d| d.abs() > 1e-4) {
-            bar = bar.modulated(ModSpan::new(delta));
-        }
-        let bar = bar.el(ui, t);
-        if v.changed {
-            emit_edit(
-                out,
-                part,
-                drag_tx_id(part, 20, usize::from(fx.slot), usize::from(param.id)),
-                EditOp::SetEffectParam {
-                    scope,
-                    slot: fx.slot,
-                    param: param.id,
-                    value: v.value as f32,
-                },
-            );
-        }
-        bars.push(bar);
-    }
-
+    let (knobs, bars) = effect_controls(ui, t, snap, part, id_prefix, scope, fx, out);
     let mut rows = vec![header, visual_plot];
+    rows.extend(knobs);
     if !bars.is_empty() {
-        rows.push(tabular(t, per_row, bars));
+        rows.push(cell_grid(t, bars, per_row));
     }
     let module = stacked(t, rows);
     if fx.bypassed {
@@ -1411,7 +1355,7 @@ fn render_effect_visual(t: &Tokens, fx: &EditorEffectSlot, family: EffectFamily)
 // ============================================================================
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-fn bus_right_inspector(
+pub(super) fn bus_right_inspector(
     ui: &mut Ui,
     t: &Tokens,
     snap: &EditorSnapshot,
@@ -1431,7 +1375,7 @@ fn bus_right_inspector(
     };
 
     let part_u8 = u8::try_from(part).unwrap_or(0);
-    let bus_color = bus_series_color(t, bus.index);
+    let color = bus_color(bus.index);
 
     let (vol_el, vol, vol_changed) = compact_drag(
         ui,
@@ -1515,7 +1459,7 @@ fn bus_right_inspector(
     let bus_head = head(
         t,
         [
-            plate(bus_color, []).w(t.space.xs).h(t.size.icon),
+            plate(color, []).w(t.space.xs).h(t.size.icon),
             caption(t, &bus.name, Tone::Ink),
         ],
         bus_actions,
@@ -1541,7 +1485,7 @@ fn bus_right_inspector(
         format!("ed-{part}-fxc-insp-bypass-all"),
         "Bypass all",
         all_bypassed,
-        ToggleStyle::latch(Tone::Danger),
+        ToggleStyle::latch(Tone::Warning),
     );
     if bypass_all_hit && !populated_bus_fx.is_empty() {
         let target_bypass = !all_bypassed;
@@ -1674,7 +1618,7 @@ fn bus_right_inspector(
     ];
     if !send_bars.is_empty() {
         blocks.push(head(t, [caption(t, "Sends", Tone::Dim)], []));
-        blocks.push(tabular(t, 2, send_bars));
+        blocks.push(cell_grid(t, send_bars, 2));
     }
     stacked(t, blocks).id(format!("ed-{part}-fxc-inspector"))
 }
@@ -1808,6 +1752,16 @@ fn x_to_freq(x: f64) -> f64 {
 
 fn db_to_plot_y(db: f64, span_db: f64) -> f64 {
     (0.5 - db / (2.0 * span_db)).clamp(0.03, 0.97)
+}
+
+/// A slot's number and, in a group, whether it runs before or after the amplifier.
+fn slot_name(rack: EditorRack, slot: u8, short: bool) -> String {
+    let stage = match rack {
+        EditorRack::Group(_) if !short && slot < 4 => " pre",
+        EditorRack::Group(_) if !short => " post",
+        _ => "",
+    };
+    format!("{}{stage}", slot + 1)
 }
 
 /// Peaking bell magnitude response in dB at frequency `f` (Hz).
@@ -2378,24 +2332,6 @@ fn compute_modulation_curve(kind: &str, params: &[EditorParam], n_pts: usize) ->
     }
 }
 
-// ============================================================================
-// 7. Small Visual Helpers (100% Tokenized)
-// ============================================================================
-
-fn bus_series_color(t: &Tokens, bus_index: usize) -> Color {
-    t.color.series(u8::try_from(bus_index % 16).unwrap_or(0))
-}
-
-fn contrasting_tone(t: &Tokens, bg: Color) -> Tone {
-    let dark = contrast_ratio(bg, t.tone(Tone::Canvas));
-    let light = contrast_ratio(bg, t.tone(Tone::Ink));
-    if dark >= light {
-        Tone::Canvas
-    } else {
-        Tone::Ink
-    }
-}
-
 fn short_name(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         s.to_owned()
@@ -2427,6 +2363,14 @@ mod tests {
             display: String::new(),
             pinned: false,
         }
+    }
+
+    #[test]
+    fn a_group_slot_says_which_side_of_the_amplifier_it_is_on() {
+        assert_eq!(slot_name(EditorRack::Group(1), 3, false), "4 pre");
+        assert_eq!(slot_name(EditorRack::Group(1), 4, false), "5 post");
+        assert_eq!(slot_name(EditorRack::Group(1), 3, true), "4");
+        assert_eq!(slot_name(EditorRack::Bus(0), 3, false), "4");
     }
 
     #[test]

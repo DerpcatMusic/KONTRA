@@ -23,9 +23,10 @@ use morf_kit_data::{ResponsePlotCanvas, nodes};
 use morf_kit_mod::{CablePreview, ModPolarity, cable_overlay, format_depth_percent};
 
 use super::super::Action;
+use super::mapping_wave::mono;
 use super::widgets::{
-    WorkbenchUiState, drag_tx_id, emit_edit, kit_btn_danger, kit_btn_ghost, kit_btn_soft,
-    selected_group, target_groups,
+    WorkbenchUiState, drag_tx_id, emit_edit, kit_btn_danger, kit_btn_ghost, kit_btn_soft, no_group,
+    selected_group, source_color, source_slot, target_groups,
 };
 use crate::kit::{self, Icon};
 use crate::theme::{HAIR, MICRO, TIGHT, secondary};
@@ -56,9 +57,6 @@ const MOD_TARGETS: [&str; 8] = [
     "LFO Rate",
 ];
 
-/// Series slots of the two kinds of modulator that have a colour.
-const LFO_HUE: u8 = 2;
-const ENV_HUE: u8 = 6;
 /// The fewest and the most lines the matrix takes before it scrolls.
 const MATRIX_LINES: (usize, usize) = (9, 14);
 /// The lines around a dock card's curve: destinations, headers and values.
@@ -74,7 +72,7 @@ const SHAPER_PRESETS: [(&str, &str, [f32; 5]); 3] = [
 ];
 
 /// The LFO shapes that load as points, at the engine's own wave codes.
-const LFO_SHAPES: [&str; 6] = ["Sine", "Triangle", "Saw", "Ramp", "Square", "Random"];
+pub(super) const LFO_SHAPES: [&str; 6] = ["Sine", "Triangle", "Saw", "Ramp", "Square", "Random"];
 
 /// The points of a shape in [`LFO_SHAPES`]; `None` for one that no fixed curve describes.
 fn lfo_points(wave: u8) -> Option<CurveModel> {
@@ -98,7 +96,7 @@ const fn lfo_origin(wave: u8) -> f32 {
 }
 
 /// The LFO's value over one cycle from its start phase.
-fn lfo_value(wave: u8, phase: f32, x: f32) -> Option<f32> {
+pub(super) fn lfo_value(wave: u8, phase: f32, x: f32) -> Option<f32> {
     let at = (x + phase + lfo_origin(wave)).rem_euclid(1.0);
     lfo_points(wave).map(|m| m.eval_raw(at))
 }
@@ -143,7 +141,9 @@ pub(super) fn view(
     out: &mut Vec<Action>,
 ) -> El {
     let t = &dense(t);
-    let grp = selected_group(selection);
+    let Some(grp) = selected_group(selection) else {
+        return no_group(t);
+    };
     let targets = target_groups(snap, selection.edit_all_groups, grp);
     let routes: Vec<&EditorModRoute> = snap.mod_routes.iter().filter(|r| r.group == grp).collect();
     let group = snap.groups.iter().find(|g| g.index == grp);
@@ -161,13 +161,6 @@ pub(super) fn view(
         state.mod_drag_source = None;
         studio.pulling = false;
     }
-    // Pruned from widgets.rs with the next change there.
-    let _ = (
-        &state.mod_add_open,
-        &state.mod_route_polarity,
-        &state.mod_route_mode,
-    );
-
     let env = group.map(|g| g.envelope).unwrap_or_default();
     // The matrix gets the lines it needs, within reason; the curves in the dock get the rest.
     let line = t.size.control + HAIR;
@@ -176,7 +169,7 @@ pub(super) fn view(
         .map_or(0.0, |r| r.h);
     let top = line * (routes.len() + 3).clamp(MATRIX_LINES.0, MATRIX_LINES.1) as f32;
     let rest = pane - top - line * DOCK_LINES - t.rhythm().pair * 2.0;
-    let screen = rest.clamp(t.size.control * 4.0, t.size.control * 11.0);
+    let screen = rest.max(t.size.control * 4.0);
     let dock = dock(ui, t, cx, &env, screen, state, &mut studio, out);
     let drops = destinations(ui, t, cx, state, &mut studio, out);
 
@@ -239,21 +232,6 @@ fn handle_id(part: usize, source: &str) -> String {
 fn lfo_index(source: &str) -> Option<usize> {
     let n: usize = source.strip_prefix("LFO ")?.parse().ok()?;
     n.checked_sub(1)
-}
-
-/// The series slot of a modulator's kind; `None` for one that is played.
-fn hue_slot(source: &str) -> Option<u8> {
-    if source.starts_with("LFO ") {
-        Some(LFO_HUE)
-    } else if source == MOD_SOURCES[2] || source.starts_with("Envelope ") {
-        Some(ENV_HUE)
-    } else {
-        None
-    }
-}
-
-fn hue(t: &Tokens, source: &str) -> Color {
-    hue_slot(source).map_or_else(|| t.tone(Tone::Dim), |slot| t.color.series(slot))
 }
 
 fn mark(t: &Tokens, color: Color) -> El {
@@ -440,7 +418,7 @@ fn route_row(
     if activated(ui, id("")) || activated(ui, id("-tgt")) {
         state.mod_selected_route = Some(route);
     }
-    let color = hue(t, &r.source);
+    let color = source_color(t, &r.source);
     let mut depth = EditorVal::new(
         id("-depth"),
         "",
@@ -538,7 +516,7 @@ fn remap(
     match picked {
         Some(r) => names.extend([
             title(t, &r.source),
-            kit::glyph(Icon::Right, MICRO, secondary(), false),
+            mono(t, "→", Tone::Dim),
             title(t, &r.target),
         ]),
         None => names.push(title(t, "Aftertouch, Slide")),
@@ -550,7 +528,7 @@ fn remap(
         - t.space.xs
         - t.stroke.hairline * 2.0
         - t.rhythm().pair * 2.0;
-    let ink = picked.map_or_else(|| t.tone(Tone::Dim), |r| hue(t, &r.source));
+    let ink = picked.map_or_else(|| t.tone(Tone::Dim), |r| source_color(t, &r.source));
     let (screen, foot) = if drawn {
         response_editor(ui, t, cx.part, snap, ink, room, state, out)
     } else {
@@ -749,7 +727,7 @@ fn handle(
     let el = strip_nowrap(
         t,
         [
-            mark(t, hue(t, source)),
+            mark(t, source_color(t, source)),
             caption(t, source, ink),
             spacer(),
             caption(t, "+", if armed { Tone::OnAccent } else { Tone::Dim }),
@@ -1028,7 +1006,7 @@ fn lfo_card(
             .center()
             .h(room)
     } else {
-        plot(t, hue(t, &name), curve, 0.5, room)
+        plot(t, source_color(t, &name), curve, 0.5, room)
     };
     col![
         card_head(t, grip, end),
@@ -1130,7 +1108,7 @@ fn env_card(
     }
     let lower = bars.split_off(3);
     let grip = handle(ui, t, cx, MOD_SOURCES[2], state, studio);
-    let ink = hue(t, MOD_SOURCES[2]);
+    let ink = source_color(t, MOD_SOURCES[2]);
     col![
         card_head(t, grip, Vec::new()),
         rule(),
@@ -1156,7 +1134,7 @@ fn pull_cable(ui: &Ui, t: &Tokens, part: usize, state: &WorkbenchUiState) -> El 
             to: Point::new(p.x - origin.x, p.y - origin.y),
             compatible: true,
             snapped: false,
-            accent_slot: hue_slot(source),
+            accent_slot: source_slot(source),
         })
     };
     cable_overlay(t, &[], preview())

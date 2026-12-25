@@ -1,14 +1,15 @@
 //! The rack: one header per part (preset, channel, output, pan, volume, tune,
-//! solo, mute), its tabs and view below when open.
+//! solo, mute), its strip and stage below when open.
 
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use kontra_design::{a11y_button, a11y_role, activated, tally};
+use kontra_design::{a11y_button, a11y_role, activated, seam, tally};
 use morf::prelude::*;
 
 use super::browser::Carried;
-use super::{Action, App, Part, PartTab, Presentation, db, part};
+use super::part::Stage;
+use super::{Action, App, Part, Presentation, db, part};
 use crate::kit::{
     self, Icon, Response, Role as SurfaceRole, Tone, button, dim, hhair, hstrip, htight,
     icon_button, ink_cap, knob, latch, nudge, on_plane, rule, tab, txt, vgroup, vtight,
@@ -68,14 +69,7 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     let room = ui
         .rect("rack")
         .map_or(0., |r| (f64::from(r.w) - 2. * f64::from(SPACE)).max(0.));
-    let height = ui.rect("rack").map_or(0., |r| {
-        let h = f64::from(r.h);
-        if app.single {
-            (h - f64::from(ROW) - f64::from(HAIR)).max(0.)
-        } else {
-            (h - f64::from(ROW + TABS) - f64::from(TIGHT + SPACE + ROW) - 2.).max(0.)
-        }
-    });
+    let rack_h = ui.rect("rack").map_or(0., |r| r.h);
     let mut strips = Vec::new();
     for n in 0..app.parts.len() {
         let cover = art(app, n);
@@ -90,7 +84,15 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         let over = ui.group_hovered(id.as_str()) && ui.dragging::<Carried>().is_some();
         let open = app.parts.get(n).is_some_and(|p| p.open);
         let head = header(ui, app, n, out).h(ROW).shrink(1).min_w(0);
-        let shows_tabs = open && !app.single;
+        if let Some(p) = app.parts.get_mut(n) {
+            part::open_in_editor(p, &mut app.view);
+        }
+        let faced = app
+            .parts
+            .get(n)
+            .is_some_and(|p| Stage::of(p) == Stage::Face);
+        // A lone instrument's face is all there is; without one its stages still need their strip.
+        let shows_tabs = open && !(app.single && faced);
         let head = if shows_tabs {
             col![head, tabs(ui, app, n, out).h(TABS).shrink(1).min_w(0)]
         } else {
@@ -108,11 +110,14 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
             .id(id),
         );
         if open && let Some(p) = app.parts.get_mut(n) {
+            // The next part's header, or the row that adds one, stays in view.
+            let next = if app.single { 0. } else { ROW + HAIR };
+            let below = (rack_h - tall - HAIR - next).max(0.);
             strips.push(part::view(
                 ui,
                 p,
                 n,
-                (room, height),
+                (room, f64::from(below)),
                 app.single,
                 &mut app.view,
                 out,
@@ -544,7 +549,7 @@ fn header(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
     });
     let mut items = vec![
         if app.single {
-            spacer().w(0.).shrink(0)
+            block(CONTROL, 0).shrink(0)
         } else {
             fold.el
         },
@@ -577,17 +582,27 @@ fn header(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
     let vol_pair = htight([vol.el, vol_readout]).shrink(0);
     // Same cell for every channel and output name: columns hold from part to part.
     let cell = |el: El, room: f32| row![el].justify(Justify::Center).min_w(room).shrink(0);
+    let tight = htight([
+        ch.el.clone(),
+        output.clone(),
+        pan.el.clone(),
+        tune.el.clone(),
+    ]);
     let (channel, output) = (cell(ch.el, TEXT * 5.5), cell(output, TEXT * 6.));
     if let Some(tempo_el) = tempo_el {
-        items.extend([tempo_el, output, vol_pair]);
+        items.extend([tempo_el, output, pan.el, tune.el, vol_pair]);
     } else {
-        let secondary_wide =
-            htight([channel.clone(), output.clone(), pan.el.clone(), tune.el]).shrink(0);
-        let secondary_med = htight([channel.clone(), output.clone(), pan.el]).shrink(0);
-        let secondary_compact = htight([channel, output]).shrink(0);
-        let secondary = fits![secondary_wide, secondary_med, secondary_compact, spacer()]
-            .shrink(1)
-            .min_w(0);
+        // Short of room, the cells close up, then the output leaves: the mixer has it too.
+        // Pan and tune stay.
+        let mix = htight([pan.el, tune.el]).shrink(0);
+        let secondary = fits![
+            htight([channel.clone(), output, mix.clone()]).shrink(0),
+            tight.shrink(0),
+            htight([channel, mix.clone()]).shrink(0),
+            mix
+        ]
+        .shrink(1)
+        .min_w(0);
         items.extend([secondary, vol_pair, solo_mute, dot, more.el, close.el]);
     }
     if !app.single && kit::toggle(menu, &id("more"), more.changed) {
@@ -617,43 +632,31 @@ fn header(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
     htight(items).pad(kit::edges(0., SPACE, 0., 0.)).shrink(0)
 }
 
+/// The one row under a part's header: its stages, then the open stage's own controls.
 fn tabs(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
     let view = &mut app.view;
     let Some(p) = app.parts.get_mut(n) else {
         return spacer();
     };
-    let active_tab = part::resolved_tab(p);
     // Lines the first tab's label up with the part's name.
     let mut items = vec![block(CONTROL - SPACE, 0).shrink(0)];
-    for (which, label) in [
-        (PartTab::Interface, "Interface"),
-        (PartTab::Articulations, "Articulations"),
-        (PartTab::Mapping, "Mapping"),
-        (PartTab::Sound, "Sound"),
-        (PartTab::Info, "Info"),
-        (PartTab::Scripts, "Scripts"),
-        (PartTab::Editor, "Editor"),
-    ] {
-        if part::tab_visible(p, which) {
-            let t = tab(
-                ui,
-                format!("part-{n}-tab-{label}"),
-                label,
-                active_tab == which,
-            );
+    let stage = Stage::of(p);
+    for (which, label, tab_of) in Stage::ALL {
+        if which.shows(p) {
+            let t = tab(ui, format!("part-{n}-tab-{label}"), label, stage == which);
             if t.changed {
-                p.tab = which;
+                p.tab = tab_of;
             }
             items.push(t.el);
         }
     }
-    let mixer_tab = tab(ui, format!("part-{n}-tab-Mixer"), "Mixer", view.mixer_open);
-    if mixer_tab.changed {
-        view.mixer_open = !view.mixer_open;
+    let editing = (stage == Stage::Edit).then(|| super::editor::strip(ui, p, n, view, out));
+    let (views, edits) = editing.unzip();
+    if let Some(views) = views {
+        items.extend([row![seam()].h(CONTROL).shrink(0), views.shrink(0)]);
     }
-    items.push(mixer_tab.el);
     let menu = &mut view.menu;
-    if p.face.is_some() && active_tab == PartTab::Interface {
+    if stage == Stage::Face {
         let now = p.look.unwrap_or(view.face_look);
         let at = Presentation::ALL.iter().position(|l| *l == now);
         let label = at
@@ -679,7 +682,7 @@ fn tabs(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
         .map(|a| a.0.clone())
         .unwrap_or_default();
     items.push(spacer());
-    if !art.is_empty() {
+    if stage == Stage::Face && !art.is_empty() {
         items.push(
             dim(art.clone())
                 .lines(1)
@@ -715,6 +718,10 @@ fn tabs(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
                     .id(format!("{id}-list")),
             ));
         }
+    }
+    if let Some(edits) = edits {
+        items.push(edits);
+        return htight(items).pad(kit::edges(0., SPACE, 0., 0.)).shrink(0);
     }
     let nl = latch(
         ui,

@@ -1,306 +1,102 @@
-//! Live Telemetry & Resource Profiler Tab.
-//!
-//! Renders strictly real data projected from `EditorSnapshot` and `Part`:
-//! - Active voice counts (total + per-group breakdown)
-//! - Memory & disk streaming footprint (`ram_bytes`, `disk_bytes`, purged vs loaded zones/groups)
-//! - Live script callback counts, faults, and measured `cpu_us` (never hardcoded `0.0 µs` fakes!)
-//! - Patch diagnostic summary & delta count.
+//! The Perf page: voices, memory, scripts and the groups they come from, read from
+//! [`EditorSnapshot`]. `Copy report` puts the same numbers on the clipboard as text.
 
+use kontra_design::tally;
 use kontra_protocol::edit::EditorSnapshot;
 use morf::prelude::*;
-use morf_kit::container::{bar, card, group, section, strip, strip_nowrap, well};
-use morf_kit::{Face, Tokens, Tone, Type, dot, label};
-use morf_kit_data::bars;
+use morf_kit::container::strip_nowrap;
+use morf_kit::{Tokens, Tone};
 
 use super::super::Part;
-use super::widgets::{WorkbenchUiState, format_bytes, kit_btn_soft};
+use super::mapping_wave::{caption, flush_well, head, mono, stacked};
+use super::widgets::{cell_grid, format_bytes, kit_btn_ghost};
 
-#[allow(clippy::too_many_lines)]
-pub(super) fn view(
-    ui: &mut Ui,
-    t: &Tokens,
-    p: &Part,
-    snap: &EditorSnapshot,
-    part: usize,
-    state: &mut WorkbenchUiState,
-) -> El {
-    let total_zones = snap.zones.len();
+/// A name and what was measured for it. Nothing here can be set, so it sits on the plane.
+fn reading(t: &Tokens, name: &str, value: impl Into<String>, tone: Tone) -> El {
+    strip_nowrap(
+        t,
+        [caption(t, name, Tone::Dim), spacer(), mono(t, value, tone)],
+    )
+    .pad((t.space.s, 0.0))
+    .h(t.size.control)
+}
+
+pub(super) fn view(ui: &mut Ui, t: &Tokens, p: &Part, snap: &EditorSnapshot, part: usize) -> El {
     let purged_zones = snap.zones.iter().filter(|z| z.purged).count();
-    let loaded_zones = total_zones.saturating_sub(purged_zones);
-
-    let total_groups = snap.groups.len();
+    let loaded_zones = snap.zones.len() - purged_zones;
     let purged_groups = snap.groups.iter().filter(|g| g.purged).count();
+    let runs: u64 = snap.scripts.iter().map(|s| u64::from(s.runs)).sum();
+    let faults: u64 = snap.scripts.iter().map(|s| u64::from(s.faults)).sum();
+    let cpu_us: f32 = snap.scripts.iter().map(|s| s.cpu_us).sum();
+    let peak = p.level.iter().flatten().copied().fold(0.0, f64::max);
+    let fault_tone = if faults > 0 { Tone::Danger } else { Tone::Ink };
 
-    let total_script_runs: u64 = snap.scripts.iter().map(|s| u64::from(s.runs)).sum();
-    let total_script_faults: u64 = snap.scripts.iter().map(|s| u64::from(s.faults)).sum();
-    let total_script_cpu_us: f32 = snap.scripts.iter().map(|s| s.cpu_us).sum();
+    let readings = [
+        ("Voices", snap.active_voices.to_string(), Tone::Ink),
+        ("Memory", format_bytes(snap.ram_bytes), Tone::Ink),
+        ("Zones", loaded_zones.to_string(), Tone::Ink),
+        ("Script time", format!("{cpu_us:.1} µs"), Tone::Ink),
+        ("Peak", format!("{:+.1} dB", level_to_db(peak)), Tone::Ink),
+        ("Disk", format_bytes(snap.disk_bytes), Tone::Ink),
+        ("Purged", purged_zones.to_string(), Tone::Ink),
+        ("Script faults", faults.to_string(), fault_tone),
+    ]
+    .map(|(name, value, tone)| reading(t, name, value, tone));
 
-    let peak_level = p
-        .level
-        .iter()
-        .flat_map(|lr| lr.iter().copied())
-        .fold(0.0f64, f64::max);
-
-    // --- 1. Live KPI Summary Cards ---
-    let voice_card = card(
-        t,
-        [
-            label(t, "Active Voices")
-                .ty(Type::Caption)
-                .tone(Tone::Dim)
-                .el(),
-            label(t, format!("{}", snap.active_voices))
-                .ty(Type::Title)
-                .face(Face::Mono)
-                .tone(if snap.active_voices > 0 {
-                    Tone::Accent
-                } else {
-                    Tone::Ink
-                })
-                .el(),
-            label(t, format!("Peak {:+.1} dBFS", level_to_db(peak_level)))
-                .ty(Type::Caption)
-                .face(Face::Mono)
-                .tone(Tone::Dim)
-                .el(),
-        ],
-    );
-
-    let mem_card = card(
-        t,
-        [
-            label(t, "Sample Memory")
-                .ty(Type::Caption)
-                .tone(Tone::Dim)
-                .el(),
-            label(t, format_bytes(snap.ram_bytes))
-                .ty(Type::Title)
-                .face(Face::Mono)
-                .tone(Tone::Ink)
-                .el(),
-            label(t, format!("Disk pool {}", format_bytes(snap.disk_bytes)))
-                .ty(Type::Caption)
-                .face(Face::Mono)
-                .tone(Tone::Dim)
-                .el(),
-        ],
-    );
-
-    let zone_card = card(
-        t,
-        [
-            label(t, "Zones Loaded / Purged")
-                .ty(Type::Caption)
-                .tone(Tone::Dim)
-                .el(),
-            label(t, format!("{loaded_zones} / {purged_zones}"))
-                .ty(Type::Title)
-                .face(Face::Mono)
-                .tone(Tone::Ink)
-                .el(),
-            label(
-                t,
-                format!("{} groups ({} purged)", total_groups, purged_groups),
-            )
-            .ty(Type::Caption)
-            .face(Face::Mono)
-            .tone(Tone::Dim)
-            .el(),
-        ],
-    );
-
-    let script_cpu_label = if total_script_runs == 0 {
-        "Idle (0 runs)".to_owned()
-    } else {
-        format!("{total_script_cpu_us:.1} µs")
-    };
-    let script_card = card(
-        t,
-        [
-            label(t, "Script Runtime")
-                .ty(Type::Caption)
-                .tone(Tone::Dim)
-                .el(),
-            label(t, script_cpu_label)
-                .ty(Type::Title)
-                .face(Face::Mono)
-                .tone(if total_script_faults > 0 {
-                    Tone::Warning
-                } else {
-                    Tone::Ink
-                })
-                .el(),
-            label(
-                t,
-                format!("{total_script_runs} runs · {total_script_faults} faults"),
-            )
-            .ty(Type::Caption)
-            .face(Face::Mono)
-            .tone(Tone::Dim)
-            .el(),
-        ],
-    );
-
-    // --- 2. Per-Group Voice & Memory Breakdown (`morf_kit_data::bars`) ---
-    let max_group_voices = snap
-        .groups
-        .iter()
-        .map(|g| g.active_voices)
-        .max()
-        .unwrap_or(1)
-        .max(1);
-    let voice_bars_data: Vec<(f32, Color)> = snap
-        .groups
-        .iter()
-        .map(|g| {
-            let frac = f32::from(g.active_voices) / f32::from(max_group_voices);
-            let tone = if g.purged {
-                Tone::Dim
-            } else if g.active_voices > 0 {
-                Tone::Accent
-            } else {
-                Tone::Success
-            };
-            (frac, t.tone(tone))
-        })
-        .collect();
-
-    let mut group_rows: Vec<El> = Vec::with_capacity(snap.groups.len());
-    for g in &snap.groups {
-        let status = if g.purged {
-            "PURGED"
-        } else if g.muted {
-            "MUTED"
-        } else if g.active_voices > 0 {
-            "ACTIVE"
-        } else {
-            "READY"
-        };
-        group_rows.push(bar(
-            t,
-            [strip_nowrap(
-                t,
-                [
-                    dot(
-                        t,
-                        if g.active_voices > 0 {
-                            Tone::Accent
-                        } else if g.purged || g.muted {
-                            Tone::Dim
-                        } else {
-                            Tone::Success
-                        },
-                    ),
-                    label(t, format!("G{}: {}", g.index + 1, g.name))
-                        .ty(Type::Caption)
-                        .tone(Tone::Ink)
-                        .el(),
-                ],
-            )],
-            [label(
-                t,
-                format!(
-                    "{}v · {}z · {} · {status}",
-                    g.active_voices,
-                    g.zone_count,
-                    format_bytes(g.ram_bytes)
-                ),
-            )
-            .ty(Type::Caption)
-            .face(Face::Mono)
-            .tone(Tone::Dim)
-            .el()],
+    let (copy_el, copy_hit) = kit_btn_ghost(ui, t, format!("ed-{part}-prof-copy"), "Copy report");
+    if copy_hit {
+        ui.set_clipboard(build_diagnostic_report(
+            snap,
+            loaded_zones,
+            purged_zones,
+            runs,
+            faults,
+            cpu_us,
         ));
     }
 
-    let group_breakdown = if group_rows.is_empty() {
-        well(
-            t,
-            [label(t, "No groups loaded in this part.")
-                .ty(Type::Caption)
-                .tone(Tone::Dim)
-                .el()],
-        )
-    } else {
-        card(
+    let groups = snap.groups.iter().map(|g| {
+        let (state, tone) = if g.purged {
+            ("Purged", Tone::Dim)
+        } else if g.muted {
+            ("Muted", Tone::Dim)
+        } else {
+            ("", Tone::Ink)
+        };
+        strip_nowrap(
             t,
             [
-                well(
-                    t,
-                    [bars(t, &voice_bars_data, Tone::Well).h(t.size.control * 2.5)],
-                ),
-                group(t, group_rows)
-                    .max_h(t.size.control * 8.0)
-                    .scroll_y()
-                    .id(format!("ed-{part}-prof-groups-scroll")),
+                caption(t, &g.name, tone).shrink(1.0).tip(g.name.clone()),
+                caption(t, state, Tone::Dim),
+                spacer(),
+                tally(format!("{} voices", g.active_voices), "000 voices", tone),
+                tally(format!("{} zones", g.zone_count), "00000 zones", Tone::Dim),
+                tally(format_bytes(g.ram_bytes), "0000.0 MiB", Tone::Dim),
             ],
         )
-    };
+        .pad((t.space.s, 0.0))
+        .h(t.size.control)
+        .shrink(0)
+    });
+    let groups: Vec<El> = groups.collect();
 
-    // --- 3. Diagnostic Report ---
-    let report_text = build_diagnostic_report(
-        snap,
-        loaded_zones,
-        purged_zones,
-        total_script_runs,
-        total_script_faults,
-        total_script_cpu_us,
-    );
-    let (copy_el, copy_hit) = kit_btn_soft(
-        ui,
-        t,
-        format!("ed-{part}-prof-copy"),
-        if state.report_copied {
-            "Report Captured"
-        } else {
-            "Snapshot Report"
-        },
-    );
-    if copy_hit {
-        state.report_copied = true;
-    }
-
-    let report_lines: Vec<El> = report_text
-        .lines()
-        .map(|l| {
-            label(t, l)
-                .ty(Type::Caption)
-                .face(Face::Mono)
-                .tone(Tone::Ink)
-                .el()
-        })
-        .collect();
-
-    group(
+    stacked(
         t,
         [
-            strip(t, [voice_card, mem_card, zone_card, script_card]),
-            section(t, "Voice & Memory Breakdown by Group", [group_breakdown]),
-            section(
+            cell_grid(t, readings.into(), 4),
+            head(
                 t,
-                "Patch Diagnostics",
-                [card(
-                    t,
-                    [
-                        bar(
-                            t,
-                            [label(
-                                t,
-                                format!(
-                                    "Revision #{} · {} delta edits · {} overrides",
-                                    snap.revision, snap.delta_count, snap.override_count
-                                ),
-                            )
-                            .ty(Type::Caption)
-                            .face(Face::Mono)
-                            .tone(Tone::Dim)
-                            .el()],
-                            [copy_el],
-                        ),
-                        well(t, report_lines),
-                    ],
-                )],
+                [
+                    caption(t, "Groups", Tone::Dim),
+                    mono(
+                        t,
+                        format!("{} · {purged_groups} purged", snap.groups.len()),
+                        Tone::Dim,
+                    ),
+                ],
+                [copy_el.tip("Copy these readings as text")],
             ),
+            flush_well(t, groups),
         ],
     )
 }

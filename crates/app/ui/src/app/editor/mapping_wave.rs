@@ -1,9 +1,9 @@
 //! Mapping and lane editing: flush square panes, split by single hairlines.
 //!
-//! - Toolbar: `MAPPING | LANE EDIT`, key zoom (or fold all lanes) and `Auto-Map`.
-//! - `MAPPING`: Key×Velocity grid with a 1:1 piano beneath it, then the selected zone's
+//! - Toolbar: `Mapping | Lanes`, key zoom (or fold all lanes) and `Auto-Map`.
+//! - `Mapping`: Key×Velocity grid with a 1:1 piano beneath it, then the selected zone's
 //!   waveform with loop, crossfade and slice markers.
-//! - `LANE EDIT`: one waveform lane per zone on a shared time ruler and `PanZoom`.
+//! - `Lanes`: one waveform lane per zone on a shared time ruler and `PanZoom`.
 //! - Inspector: the zone's properties as a two-column table, then the zone list. A right-click on
 //!   a zone offers **"Open Sample Location"** (`Action::RevealPath`).
 //!
@@ -22,7 +22,7 @@ use kontra_protocol::edit::{
 use morf::geometry::Point;
 use morf::prelude::*;
 use morf_kit::AxisScale;
-use morf_kit::behavior::{Cx, DragValue, PanZoom, Span as PanSpan, View as PanView};
+use morf_kit::behavior::{Cx, PanZoom, Span as PanSpan, View as PanView};
 use morf_kit::container::{cells, strip, strip_nowrap};
 use morf_kit::{Face, Role, Skin, Tokens, Tone, Type, activated, label, rule};
 use morf_kit_controls::{ToggleStyle, Variant, bar_slider, button, segmented};
@@ -35,12 +35,12 @@ use super::super::Action;
 use super::tree::existing_sample_path;
 use super::widgets::{
     WorkbenchUiState, drag_tx_id, emit_edit, format_pan, kit_btn_danger, kit_btn_ghost,
-    kit_btn_primary, kit_btn_soft, kit_toggle, plot_style, selected_group,
+    kit_btn_primary, kit_btn_soft, kit_toggle, no_group, param_box, plot_style, selected_group,
 };
 use crate::keyboard::note_name;
 
 const ENVELOPE_POINTS: usize = 512;
-const MODE_LABELS: [&str; 2] = ["MAPPING", "LANE EDIT"];
+const MODE_LABELS: [&str; 2] = ["Mapping", "Lanes"];
 const LOOP_MODES: [&str; 4] = ["Off", "Fwd", "Ping", "1-Shot"];
 const ZOOM_MODES: [&str; 3] = ["Fit", "Tight", "Full"];
 
@@ -124,7 +124,9 @@ pub(super) fn view(
     out: &mut Vec<Action>,
 ) -> El {
     let part_u8 = u8::try_from(part).unwrap_or(0);
-    let grp = selected_group(selection);
+    let Some(grp) = selected_group(selection) else {
+        return no_group(t);
+    };
     let group_zones: Vec<&EditorZone> = snap.zones.iter().filter(|z| z.group == grp).collect();
     let selected_zone_idx = match selection.scope {
         EditScope::Zone { group, zone, .. }
@@ -198,8 +200,7 @@ pub(super) fn view(
     local.mode = ViewMode::from_index(mode_idx);
 
     let path_entry_id = format!("ed-{part}-zone-add-path");
-    let (automap_el, automap_hit) =
-        kit_btn_primary(ui, t, format!("ed-{part}-automap"), "Auto-Map");
+    let (automap_el, automap_hit) = kit_btn_ghost(ui, t, format!("ed-{part}-automap"), "Auto-Map");
     if automap_hit {
         state.automap_open = !state.automap_open;
         if state.automap_open && state.automap_paths.is_empty() {
@@ -609,7 +610,7 @@ fn build_mapping_stage(
         })
         .collect();
     if !ks_tiles.is_empty() {
-        grid_layers.push(tiles(t, Arc::from(ks_tiles), Tone::Danger).pass_through());
+        grid_layers.push(tiles(t, Arc::from(ks_tiles), Tone::Dim).pass_through());
     }
 
     // Root-note dot on the selected zone (matching KODA's unobstructed mapping canvas).
@@ -710,7 +711,7 @@ fn build_aligned_piano(
         .iter()
         .map(|ks| {
             let col = if ks.is_active_group {
-                t.tone(Tone::Danger)
+                t.tone(Tone::Ink)
             } else {
                 t.tone(Tone::Dim)
             };
@@ -1435,7 +1436,7 @@ fn build_right_inspector(
             format!("ed-{part}-z-{z}-rev"),
             "Rev",
             zone.reverse,
-            ToggleStyle::latch(Tone::Accent),
+            ToggleStyle::neutral(),
         );
         // --- B. Zone Properties (KODA compact 2-column `drag_value` grid) ---
         let (vol_el, vol_v, vol_c) = compact_drag(
@@ -1481,31 +1482,31 @@ fn build_right_inspector(
             );
         }
 
-        let (root_el, root_v, root_c) = compact_drag(
+        let (root_el, root_v, root_c) = param_box(
             ui,
             t,
             format!("ed-{part}-z-{z}-root"),
             "Root",
             f64::from(zone.root),
-            (0.0, 127.0, 60.0, 127),
+            (0.0, 127.0, 60.0),
             &note_name(zone.root),
         );
-        let (klo_el, klo_v, klo_c) = compact_drag(
+        let (klo_el, klo_v, klo_c) = param_box(
             ui,
             t,
             format!("ed-{part}-z-{z}-klo"),
             "Key lo",
             f64::from(zone.key_lo),
-            (0.0, 127.0, 0.0, 127),
+            (0.0, 127.0, 0.0),
             &note_name(zone.key_lo),
         );
-        let (khi_el, khi_v, khi_c) = compact_drag(
+        let (khi_el, khi_v, khi_c) = param_box(
             ui,
             t,
             format!("ed-{part}-z-{z}-khi"),
             "Key hi",
             f64::from(zone.key_hi),
-            (0.0, 127.0, 127.0, 127),
+            (0.0, 127.0, 127.0),
             &note_name(zone.key_hi),
         );
         if klo_c || khi_c || root_c {
@@ -1525,22 +1526,22 @@ fn build_right_inspector(
             );
         }
 
-        let (vlo_el, vlo_v, vlo_c) = compact_drag(
+        let (vlo_el, vlo_v, vlo_c) = param_box(
             ui,
             t,
             format!("ed-{part}-z-{z}-vlo"),
             "Vel lo",
             f64::from(zone.vel_lo),
-            (1.0, 127.0, 1.0, 126),
+            (1.0, 127.0, 1.0),
             &format!("{}", zone.vel_lo),
         );
-        let (vhi_el, vhi_v, vhi_c) = compact_drag(
+        let (vhi_el, vhi_v, vhi_c) = param_box(
             ui,
             t,
             format!("ed-{part}-z-{z}-vhi"),
             "Vel hi",
             f64::from(zone.vel_hi),
-            (1.0, 127.0, 127.0, 126),
+            (1.0, 127.0, 127.0),
             &format!("{}", zone.vel_hi),
         );
         if vlo_c || vhi_c {
@@ -1560,40 +1561,40 @@ fn build_right_inspector(
         }
 
         let (xf_ki, xf_ko, xf_vi, xf_vo) = zone.crossfade;
-        let (ki_el, ki_v, ki_c) = compact_drag(
+        let (ki_el, ki_v, ki_c) = param_box(
             ui,
             t,
             format!("ed-{part}-z-{z}-xfki"),
             "Fade key in",
             f64::from(xf_ki),
-            (0.0, 24.0, 0.0, 24),
+            (0.0, 24.0, 0.0),
             &format!("{xf_ki} st"),
         );
-        let (ko_el, ko_v, ko_c) = compact_drag(
+        let (ko_el, ko_v, ko_c) = param_box(
             ui,
             t,
             format!("ed-{part}-z-{z}-xfko"),
             "Fade key out",
             f64::from(xf_ko),
-            (0.0, 24.0, 0.0, 24),
+            (0.0, 24.0, 0.0),
             &format!("{xf_ko} st"),
         );
-        let (vi_el, vi_v, vi_c) = compact_drag(
+        let (vi_el, vi_v, vi_c) = param_box(
             ui,
             t,
             format!("ed-{part}-z-{z}-xfvi"),
             "Fade vel in",
             f64::from(xf_vi),
-            (0.0, 64.0, 0.0, 64),
+            (0.0, 64.0, 0.0),
             &format!("{xf_vi}"),
         );
-        let (vo_el, vo_v, vo_c) = compact_drag(
+        let (vo_el, vo_v, vo_c) = param_box(
             ui,
             t,
             format!("ed-{part}-z-{z}-xfvo"),
             "Fade vel out",
             f64::from(xf_vo),
-            (0.0, 64.0, 0.0, 64),
+            (0.0, 64.0, 0.0),
             &format!("{xf_vo}"),
         );
         if ki_c || ko_c || vi_c || vo_c {
@@ -1629,21 +1630,23 @@ fn build_right_inspector(
         .fill()
         .el();
 
-        let (start_el, s_val, s_chg) = frame_drag(
+        let (start_el, s_val, s_chg) = param_box(
             ui,
             t,
             format!("ed-{part}-z-{z}-start"),
             "Start",
-            zone.start,
+            f64::from(zone.start),
             (0.0, frames_f, 0.0),
+            &zone.start.to_string(),
         );
-        let (end_el, e_val, e_chg) = frame_drag(
+        let (end_el, e_val, e_chg) = param_box(
             ui,
             t,
             format!("ed-{part}-z-{z}-end"),
             "End",
-            zone.end,
+            f64::from(zone.end),
             (1.0, frames_f.max(1.0), frames_f.max(1.0)),
+            &zone.end.to_string(),
         );
         if s_chg || e_chg {
             let s = (s_val.round().max(0.0) as u32).min(frames);
@@ -1661,29 +1664,32 @@ fn build_right_inspector(
             );
         }
 
-        let (ls_el, ls_val, ls_chg) = frame_drag(
+        let (ls_el, ls_val, ls_chg) = param_box(
             ui,
             t,
             format!("ed-{part}-z-{z}-lstart"),
             "Loop start",
-            zone.loop_start,
+            f64::from(zone.loop_start),
             (0.0, frames_f, 0.0),
+            &zone.loop_start.to_string(),
         );
-        let (le_el, le_val, le_chg) = frame_drag(
+        let (le_el, le_val, le_chg) = param_box(
             ui,
             t,
             format!("ed-{part}-z-{z}-lend"),
             "Loop end",
-            zone.loop_end,
+            f64::from(zone.loop_end),
             (0.0, frames_f, 0.0),
+            &zone.loop_end.to_string(),
         );
-        let (lx_el, lx_val, lx_chg) = frame_drag(
+        let (lx_el, lx_val, lx_chg) = param_box(
             ui,
             t,
             format!("ed-{part}-z-{z}-lxfade"),
             "Xfade",
-            zone.loop_crossfade,
+            f64::from(zone.loop_crossfade),
             (0.0, (frames_f * 0.25).max(16.0), 0.0),
+            &zone.loop_crossfade.to_string(),
         );
         let (zcross_el, zcross_hit) = kit_toggle(
             ui,
@@ -1691,7 +1697,7 @@ fn build_right_inspector(
             format!("ed-{part}-z-{z}-zcross"),
             "Snap",
             state.wave_zero_cross_snap,
-            ToggleStyle::latch(Tone::Accent),
+            ToggleStyle::neutral(),
         );
         if zcross_hit {
             state.wave_zero_cross_snap = !state.wave_zero_cross_snap;
@@ -1982,26 +1988,6 @@ pub(super) fn compact_drag(
     (el, v.value, v.changed)
 }
 
-/// [`compact_drag`] for a position in a sample, where a click must not move the point.
-fn frame_drag(
-    ui: &mut Ui,
-    t: &Tokens,
-    id: String,
-    title: &str,
-    frame: u32,
-    (lo, hi, default): (f64, f64, f64),
-) -> (El, f64, bool) {
-    let readout = frame.to_string();
-    let mut v = EditorVal::new(id, title, f64::from(frame), lo, hi, default, &readout);
-    let el = bar_slider(&mut v)
-        .spread()
-        .drag(DragValue::horizontal())
-        .el(ui, t)
-        .flex(1.0)
-        .min_w(0);
-    (el, v.value, v.changed)
-}
-
 fn short_sample_name(raw: &str, zone_index: usize) -> String {
     if raw.is_empty() {
         return format!("Zone {}", zone_index + 1);
@@ -2229,18 +2215,6 @@ pub(super) fn pairs(t: &Tokens, items: impl IntoIterator<Item = El>) -> El {
         rows.push(panes(
             pair.into_iter().flatten().map(|el| el.flex(1.0).min_w(0)),
         ));
-    }
-    stacked(t, rows)
-}
-
-/// Equal columns, `per_row` to a row; a short last row keeps the column width.
-#[must_use]
-pub(super) fn tabular(t: &Tokens, per_row: usize, items: Vec<El>) -> El {
-    let mut items = items.into_iter().peekable();
-    let mut rows = Vec::new();
-    while items.peek().is_some() {
-        let cells = (0..per_row).map(|_| items.next().unwrap_or_else(|| row![]));
-        rows.push(panes(cells.map(|el| el.flex(1.0).min_w(0))));
     }
     stacked(t, rows)
 }

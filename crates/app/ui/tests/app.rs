@@ -46,6 +46,8 @@ fn clicks_drive_the_editor_and_idle_costs_no_frames() {
         channel: 1,
         ..Part::default()
     });
+    // Beside the browser this window is too narrow for the output; the mixer has it then.
+    app.view.browser_hidden = true;
     settle(&mut ui, &mut app);
     click(&mut ui, &mut app, "part-0-channel");
     assert_eq!(app.view.menu.as_deref(), Some("part-0-channel"));

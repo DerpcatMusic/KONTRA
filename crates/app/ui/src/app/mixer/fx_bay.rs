@@ -1,7 +1,7 @@
 //! ONE unified MORF 2 FX bay (4-slot + `+N` overflow popover + Pre/Post send rows)
 //! and ONE anchored Small FX UI knob popup, shared across Master, Console, and Patch strips.
 
-use kontra_design::{ScalarVal, WEIGHT_SEMIBOLD, a11y_button, activated};
+use kontra_design::{KNOB_STYLE, KnobSize, ScalarVal, WEIGHT_SEMIBOLD, a11y_button, activated};
 use kontra_protocol::mixer::{
     ConsoleChannel, ConsoleTarget, FxParam, InsertSlot, MixerRack, MixerSend, MixerStrip,
     SendTarget, SlotChoice, SlotEdit,
@@ -9,7 +9,7 @@ use kontra_protocol::mixer::{
 use morf::prelude::*;
 use morf_kit::container::{cells, group, popover, strip, strip_nowrap, well};
 use morf_kit::{Tone, Type, label, plate};
-use morf_kit_controls::{KnobStyle, knob, send_bar};
+use morf_kit_controls::{knob, send_bar};
 use morf_kit_overlay::item;
 
 use super::super::{Action, App, OpenFx, db};
@@ -23,7 +23,6 @@ use crate::theme::{CONTROL, HAIR, MICRO, NOTCH, SPACE, TEXT, TIGHT, accent, ink,
 const SEND_FLOOR_DB: f64 = meter::MIXER_METER_FLOOR_DB;
 const FX_PANEL_W: f32 = TEXT * 20.0;
 const FX_KNOB_CELL_W: f32 = TEXT * 4.5;
-const FX_KNOB_SIZE: f32 = TEXT * 2.25;
 const OVERFLOW_BTN_W: f32 = TEXT * 1.5;
 const OVERFLOW_POPUP_W: f32 = TEXT * 15.0;
 const FX_POPUP_MAX_KNOBS_H: f32 = CONTROL * 8.5;
@@ -990,7 +989,7 @@ pub(in super::super) fn fx_popup(
 
     let pal = kontra_design::palette(kontra_design::LookSet::Kontra);
     let mut t_knob = kontra_design::kit();
-    t_knob.size.knob = FX_KNOB_SIZE;
+    t_knob.size.knob = KnobSize::Compact.px();
     t_knob.color.accent = if info.bypassed {
         pal.secondary
     } else {
@@ -1009,11 +1008,7 @@ pub(in super::super) fn fx_popup(
             &p.display,
         );
         let k_el = knob(ui, &t_knob, &mut v)
-            .style(KnobStyle {
-                arc: Tone::Accent,
-                captions: false,
-                ..KnobStyle::graphite()
-            })
+            .style(KNOB_STYLE)
             .el()
             .cursor(Cursor::NsResize)
             .tip(format!("{}: {}", p.name, p.display));
@@ -1021,17 +1016,10 @@ pub(in super::super) fn fx_popup(
             edits.push((p.id, v.value as f32));
         }
         knob_cells.push(
-            group(
-                &t_notch,
-                [
-                    micro_label(p.name.clone(), false, false),
-                    k_el,
-                    micro_label(p.display.clone(), !info.bypassed, true),
-                ],
-            )
-            .align(Align::Center)
-            .w(FX_KNOB_CELL_W)
-            .shrink(0),
+            row![k_el]
+                .justify(Justify::Center)
+                .w(FX_KNOB_CELL_W)
+                .shrink(0),
         );
     }
     for (param, norm) in edits {

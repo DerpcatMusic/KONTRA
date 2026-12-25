@@ -17,11 +17,11 @@ use morf_kit_overlay::{MenuItem, context_menu, heading, item, separator, submenu
 
 use super::super::{Action, Part};
 use super::widgets::{
-    TreeContextTarget, WorkbenchTab, WorkbenchUiState, accent_notch, articulation_color, bus_color,
-    emit_edit, kit_btn_add, kit_btn_danger, kit_btn_ghost, kit_toggle, line, plane, selected_group,
-    stacked, status_dot, title,
+    TreeContextTarget, WorkbenchTab, WorkbenchUiState, accent_notch, bus_color, emit_edit,
+    kit_btn_add, kit_btn_danger, kit_btn_ghost, kit_toggle, line, plane, selected_group, stacked,
+    status_dot, title,
 };
-use crate::theme::{TEXT, secondary};
+use crate::theme::{TEXT, part_color, secondary};
 
 #[derive(Debug, Clone)]
 enum TreeCtxAction {
@@ -272,7 +272,7 @@ pub(super) fn view(
                 }
             }
 
-            let notch = accent_notch(t, articulation_color(t, i));
+            let notch = accent_notch(t, part_color(i));
             let name_el = label(t, &art.name)
                 .ty(Type::Label)
                 .tone(if is_active { Tone::Ink } else { Tone::Dim })
@@ -410,7 +410,7 @@ pub(super) fn view(
             } else if b.solo {
                 t.tone(Tone::Accent)
             } else {
-                bus_color(t, b.index)
+                bus_color(b.index)
             };
             let bus_dot = plate(indicator_color, [])
                 .size(t.size.dot, t.size.dot)
@@ -464,7 +464,19 @@ pub(super) fn view(
     if selection.edit_all_groups {
         grp_head.push(dot(t, Tone::Warning));
     }
-    let mut grp_rows: Vec<El> = vec![line(t, grp_head, [add_grp_el])];
+    let (all_el, all_hit) = kit_toggle(
+        ui,
+        t,
+        format!("ed-{part}-edit-all-groups"),
+        "All",
+        selection.edit_all_groups,
+        ToggleStyle::latch(Tone::Warning),
+    );
+    if all_hit {
+        selection.edit_all_groups = !selection.edit_all_groups;
+    }
+    let all_el = all_el.tip("Edits reach every group");
+    let mut grp_rows: Vec<El> = vec![line(t, grp_head, [hhair([all_el, add_grp_el])])];
 
     let cur_grp = selected_group(selection);
     {
@@ -515,7 +527,7 @@ pub(super) fn view(
                 selection.scope,
                 EditScope::Group { group, .. } | EditScope::Zone { group, .. } if group == g.index
             );
-            let is_expanded = (is_sel || g.index == cur_grp || !filter_q.is_empty())
+            let is_expanded = (is_sel || Some(g.index) == cur_grp || !filter_q.is_empty())
                 && !state.tree_collapsed_groups.contains(&g.index);
 
             let exp_id = format!("ed-{part}-tree-grp-{}-exp", g.index);
@@ -609,7 +621,7 @@ pub(super) fn view(
             let notch_color = if g.muted || g.purged {
                 t.tone(Tone::Dim)
             } else {
-                articulation_color(t, g.bus)
+                bus_color(g.bus)
             };
 
             let lead = if state.renaming_group == Some(g.index) {

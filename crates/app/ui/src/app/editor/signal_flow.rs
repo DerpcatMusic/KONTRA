@@ -15,20 +15,21 @@ use morf::geometry::{Point, Rect as GeomRect};
 use morf::prelude::*;
 use morf_kit::container::strip_nowrap;
 use morf_kit::{Role, Tokens, Tone, Type, activated, dot, label, rule};
-use morf_kit_controls::{SignalGlyph, ToggleStyle, segmented, signal_glyph};
+use morf_kit_controls::{SignalGlyph, ToggleStyle, signal_glyph};
 use morf_kit_curve::{CurveConstraints, CurveModel, Knot, PointSpec, SegmentMode};
-use morf_kit_data::{ResponsePlotCanvas, curve, curve_filled, guide_line, response_plot_canvas};
+use morf_kit_data::{ResponsePlotCanvas, curve_filled, guide_line, response_plot_canvas};
 use morf_kit_overlay::{MenuItem, MenuPlace, action_menu_at, heading, item, separator};
 
 use super::super::Action;
 use super::fx_chain;
+use super::mapping_wave::mono;
+use super::modulation::{LFO_SHAPES, lfo_value};
 use super::widgets::{
-    WorkbenchTab, WorkbenchUiState, cell_grid, columns, drag_tx_id, emit_edit, format_pan,
-    hash_val, kit_bar, kit_bar_tapered, kit_btn_add, kit_btn_danger, kit_btn_ghost, kit_toggle,
-    line, mod_ring_for_target, plane, selected_group, stacked, target_groups, title,
+    WorkbenchTab, WorkbenchUiState, cell_grid, columns, drag_tx_id, effect_controls, emit_edit,
+    format_pan, hash_val, kit_bar, kit_bar_tapered, kit_btn_add, kit_btn_danger, kit_btn_ghost,
+    kit_toggle, line, mod_ring_for_target, plane, selected_group, source_color, stacked,
+    target_groups, title,
 };
-
-const LFO_WAVES: [&str; 5] = ["Sine", "Tri", "Saw", "Sqr", "Rnd"];
 
 const QUICK_EFFECTS: [&str; 12] = [
     "LP Filter",
@@ -61,12 +62,19 @@ pub(super) fn view(
     out: &mut Vec<Action>,
 ) -> El {
     let part_u8 = u8::try_from(part).unwrap_or(0);
-    let grp_idx = selected_group(selection);
-    let active_group = snap
-        .groups
-        .iter()
-        .find(|g| g.index == grp_idx)
-        .or_else(|| snap.groups.first());
+    // A bus is selected: its own controls, and no group's.
+    let bus = match selection.scope {
+        EditScope::Bus { bus, .. }
+        | EditScope::Rack {
+            rack: EditorRack::Bus(bus),
+            ..
+        } => Some(bus),
+        _ => None,
+    };
+    let active_group = selected_group(selection).and_then(|grp| {
+        let here = snap.groups.iter().find(|g| g.index == grp);
+        here.or_else(|| snap.groups.first())
+    });
 
     let mut bands = vec![path_line(
         ui,
@@ -75,11 +83,18 @@ pub(super) fn view(
         part,
         part_u8,
         active_group,
+        bus,
         selection,
         state,
     )];
     if state.setup_master_open {
         bands.push(master_bars(ui, t, snap, part, out));
+    }
+    if let Some(bus) = bus {
+        bands.push(fx_chain::bus_right_inspector(
+            ui, t, snap, part, bus, selection, state, out,
+        ));
+        return ruled(t, bands);
     }
     let Some(g) = active_group else {
         bands.push(line(t, [title(t, "No groups")], []));
@@ -120,6 +135,7 @@ fn path_line(
     part: usize,
     part_u8: u8,
     active_group: Option<&EditorGroup>,
+    bus: Option<usize>,
     selection: &mut EditorSelection,
     state: &mut WorkbenchUiState,
 ) -> El {
@@ -133,13 +149,18 @@ fn path_line(
         selection.scope = EditScope::Part(part_u8);
     }
     let mut crumbs: Vec<El> = vec![inst_btn];
-    if let Some(g) = active_group {
-        let bus_name = snap
-            .buses
-            .iter()
-            .find(|b| b.index == g.bus)
-            .map_or("Main", |b| b.name.as_str());
-        let (bus_btn, bus_hit) = kit_btn_ghost(ui, t, format!("ed-{part}-sf-bc-bus"), bus_name);
+    let here = |name: &str| {
+        let name = label(t, name).ty(Type::Label).tone(Tone::Ink).el();
+        row![name.lines(1).min_w(0)].min_w(0).pad((t.space.s, 0.0))
+    };
+    let named = |bus: usize| {
+        let bus = snap.buses.iter().find(|b| b.index == bus);
+        bus.map_or("Main", |b| b.name.as_str())
+    };
+    if let Some(bus) = bus {
+        crumbs.extend([title(t, "›"), here(named(bus))]);
+    } else if let Some(g) = active_group {
+        let (bus_btn, bus_hit) = kit_btn_ghost(ui, t, format!("ed-{part}-sf-bc-bus"), named(g.bus));
         if bus_hit {
             selection.scope = EditScope::Bus {
                 part: part_u8,
@@ -147,20 +168,12 @@ fn path_line(
             };
             selection.active_rack = EditorRack::Bus(g.bus);
         }
+        // A group plays into its bus; it is not inside it.
         crumbs.extend([
-            title(t, "/"),
+            title(t, "›"),
+            here(&g.name),
+            mono(t, "→", Tone::Dim),
             bus_btn,
-            title(t, "/"),
-            row![
-                label(t, &g.name)
-                    .ty(Type::Label)
-                    .tone(Tone::Ink)
-                    .el()
-                    .lines(1)
-                    .min_w(0)
-            ]
-            .min_w(0)
-            .pad((t.space.s, 0.0)),
         ]);
     }
     let (master_btn, master_hit) = kit_toggle(
@@ -309,7 +322,7 @@ fn amplifier(
     }
 
     let prefix = format!("ed-{part}-sf-grp-{}", g.index);
-    let ring = |key: &str| mod_ring_for_target(snap, g.index, key);
+    let ring = |key: &str| mod_ring_for_target(t, snap, g.index, key);
     let (vol_el, vol, vol_chg) = kit_bar(
         ui,
         t,
@@ -489,7 +502,7 @@ fn envelope(
     .pass_through();
 
     let prefix = format!("ed-{part}-sf-env-{}", g.index);
-    let ring = |key: &str| mod_ring_for_target(snap, g.index, key);
+    let ring = |key: &str| mod_ring_for_target(t, snap, g.index, key);
     let mut time = |slug: &str, name: &str, ms: f32, hi: f64, default: f64, key: &str| {
         kit_bar_tapered(
             ui,
@@ -846,7 +859,7 @@ fn insert_fx(
         .iter()
         .copied()
         .find(|e| e.slot == selection.group_fx_slot)
-        .map(|fx| effect_band(ui, t, snap, part, g, scope, &id_prefix, fx, state, out));
+        .map(|fx| effect_band(ui, t, snap, part, scope, &id_prefix, fx, state, out));
     (bay, detail, picker)
 }
 
@@ -857,7 +870,6 @@ fn effect_band(
     t: &Tokens,
     snap: &EditorSnapshot,
     part: usize,
-    g: &EditorGroup,
     scope: EditScope,
     id_prefix: &str,
     fx: &EditorEffectSlot,
@@ -883,38 +895,12 @@ fn effect_band(
         );
     }
 
-    let mut bars: Vec<El> = Vec::with_capacity(fx.params.len());
-    for pm in &fx.params {
-        let readout = if pm.display.is_empty() {
-            format!("{:.0}%", pm.norm * 100.0)
-        } else {
-            pm.display.clone()
-        };
-        let (el, value, changed) = kit_bar(
-            ui,
-            t,
-            format!("{id_prefix}-s{}-p{}", fx.slot, pm.id),
-            &pm.name,
-            f64::from(pm.norm),
-            (0.0, 1.0, f64::from(pm.default_norm)),
-            &readout,
-            mod_ring_for_target(snap, g.index, &pm.name),
-        );
-        if changed {
-            emit_edit(
-                out,
-                part,
-                drag_tx_id(part, 12, usize::from(fx.slot), usize::from(pm.id)),
-                EditOp::SetEffectParam {
-                    scope,
-                    slot: fx.slot,
-                    param: pm.id,
-                    value: value as f32,
-                },
-            );
-        }
-        bars.push(el);
-    }
+    let (knobs, bars) = effect_controls(ui, t, snap, part, id_prefix, scope, fx, out);
+    let has_controls = knobs.is_some() || !bars.is_empty();
+    let controls = |across: usize| {
+        let bars = (!bars.is_empty()).then(|| cell_grid(t, bars, across));
+        ruled(t, knobs.into_iter().chain(bars).collect())
+    };
 
     let mut parts = vec![
         line(t, [title(t, &fx.kind)], [hhair([swap_btn, remove_btn])]),
@@ -933,17 +919,15 @@ fn effect_band(
         let plot = plane(
             t,
             Role::Inset,
-            stacked([response_plot_canvas(spec)
-                .min_h(t.size.control * 3.0)
-                .grow(1.0)]),
+            stacked([response_plot_canvas(spec).h(t.size.control * 3.0).grow(1.0)]),
         );
-        parts.push(if bars.is_empty() {
-            plot
+        parts.push(if has_controls {
+            columns([plot, controls(1)])
         } else {
-            columns([plot, cell_grid(t, bars, 1)])
+            plot
         });
-    } else if !bars.is_empty() {
-        parts.push(cell_grid(t, bars, 4));
+    } else if has_controls {
+        parts.push(controls(4));
     }
     stacked(parts)
 }
@@ -1032,9 +1016,10 @@ fn lfos(
     let mut rows = vec![line(t, [title(t, "LFO")], [add_el])];
     for lfo in &g.lfos {
         let prefix = format!("ed-{part}-sf-lfo-{}-{}", g.index, lfo.index);
-        let mut wave = usize::from(lfo.wave).min(LFO_WAVES.len() - 1);
-        let wave_seg = segmented(ui, t, &format!("{prefix}-wave"), &mut wave, &LFO_WAVES).neutral();
-        let wave_changed = wave_seg.changed();
+        let mut wave = usize::from(lfo.wave).min(LFO_SHAPES.len() - 1);
+        let pick =
+            morf_kit_overlay::select(ui, t, &format!("{prefix}-wave"), &mut wave, &LFO_SHAPES);
+        let wave_changed = pick.changed;
         let (rate_el, rate, rate_chg) = kit_bar(
             ui,
             t,
@@ -1106,11 +1091,11 @@ fn lfos(
         let shape = plane(
             t,
             Role::Inset,
-            stacked([curve(
-                t,
-                lfo_preview_points(wave, lfo.phase),
-                Tone::Accent,
+            stacked([guide_line(
+                lfo_preview_points(lfo.wave, lfo.phase),
+                source_color(t, "LFO"),
                 t.stroke.regular,
+                false,
             )
             .h(t.size.control * 3.0)
             .grow(1.0)]),
@@ -1119,10 +1104,7 @@ fn lfos(
             rule(t),
             line(
                 t,
-                [
-                    tally(format!("{}", lfo.index + 1), "0", Tone::Dim),
-                    wave_seg.el(),
-                ],
+                [tally(format!("{}", lfo.index + 1), "0", Tone::Dim), pick.el],
                 [hhair([free_el, del_el])],
             ),
             rule(t),
@@ -1132,31 +1114,19 @@ fn lfos(
     stacked(rows)
 }
 
-fn lfo_preview_points(wave: usize, phase: f32) -> Arc<[(f32, f32)]> {
-    let mut pts = Vec::with_capacity(49);
-    for i in 0..=48 {
-        let x = i as f32 / 48.0;
-        let p = (x * 2.0 + phase).rem_euclid(1.0);
-        let amp = match wave {
-            0 => 0.5 + 0.44 * (p * std::f32::consts::TAU).sin(),
-            1 => 0.06 + 0.88 * (1.0 - (2.0 * p - 1.0).abs()),
-            2 => 0.06 + 0.88 * p,
-            3 => {
-                if p < 0.5 {
-                    0.92
-                } else {
-                    0.08
-                }
-            }
-            _ => {
-                let step = (p * 6.0).floor() as u32;
-                let hash = step.wrapping_mul(2_654_435_761) >> 24;
-                0.08 + 0.84 * (hash as f32 / 255.0)
-            }
-        };
-        pts.push((x, 1.0 - amp));
-    }
-    Arc::from(pts)
+/// One cycle as the engine plays it. Random has no fixed shape: it draws held steps.
+fn lfo_preview_points(wave: u8, phase: f32) -> Arc<[(f32, f32)]> {
+    const STEPS: u32 = 96;
+    (0..=STEPS)
+        .map(|i| {
+            let x = i as f32 / STEPS as f32;
+            let value = lfo_value(wave, phase, x.min(1.0 - f32::EPSILON)).unwrap_or_else(|| {
+                let held = i / 12;
+                (held.wrapping_mul(2_654_435_761) >> 24) as f32 / 127.5 - 1.0
+            });
+            (x, 0.5 - value * 0.44)
+        })
+        .collect()
 }
 
 fn mod_routes(
@@ -1173,7 +1143,7 @@ fn mod_routes(
             ui,
             t,
             format!("ed-{part}-sf-mtx-{grp}-r-{}-depth", r.index),
-            &format!("{} > {}", r.source, r.target),
+            &format!("{} to {}", r.source, r.target),
             f64::from(r.depth),
             (-1.0, 1.0, 0.0),
             &format!("{:+.0}%", r.depth * 100.0),

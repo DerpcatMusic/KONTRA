@@ -20,7 +20,8 @@ use super::mapping_wave::{
     caption, columns, compact_drag, flush_well, icon_btn, link, mono, panes, stacked,
 };
 use super::widgets::{
-    WorkbenchUiState, drag_tx_id, emit_edit, kit_btn_primary, kit_btn_soft, kit_toggle,
+    WorkbenchUiState, drag_tx_id, emit_edit, hero_knob, kit_bar, kit_btn_ghost, kit_btn_soft,
+    kit_toggle,
 };
 
 const MACRO_TARGET_LABELS: [&str; 10] = [
@@ -188,7 +189,7 @@ pub(super) fn view(
         &mut state.macro_new_name,
         &name_opts,
     );
-    let (add_el, add_hit) = kit_btn_primary(ui, t, format!("ed-{part}-macro-add"), "+ Parameter");
+    let (add_el, add_hit) = kit_btn_ghost(ui, t, format!("ed-{part}-macro-add"), "+ Parameter");
     if add_hit || name_r.submitted {
         let name = if state.macro_new_name.trim().is_empty() {
             format!("Macro {}", snap.macros.len() + 1)
@@ -310,6 +311,9 @@ fn number(v: f32, tone: Tone) -> El {
     tally(format!("{v:.2}"), "-00.00", tone)
 }
 
+/// The most live macros drawn as dials.
+const MAX_DIALS: usize = 8;
+
 /// The live macro controls, equally wide. `None` when there is no macro to show.
 fn macro_strip(
     ui: &mut Ui,
@@ -329,6 +333,7 @@ fn macro_strip(
         return None;
     }
 
+    let mut dials = 0;
     let mut cells: Vec<El> = Vec::with_capacity(visible.len());
     for m in visible {
         let cur = state
@@ -367,14 +372,21 @@ fn macro_strip(
                 .pad((t.space.s, 0.0))
         } else {
             let readout = format!("{:.0}%", cur * 100.0);
-            let (bar_el, value, changed) = compact_drag(
+            let control = if dials < MAX_DIALS {
+                hero_knob
+            } else {
+                kit_bar
+            };
+            dials += 1;
+            let (bar_el, value, changed) = control(
                 ui,
                 t,
-                control_id,
+                Id::from(control_id),
                 &m.name,
                 f64::from(cur),
-                (0.0, 1.0, f64::from(m.default_value), 0),
+                (0.0, 1.0, f64::from(m.default_value)),
                 &readout,
+                None,
             );
             if changed {
                 let next = value as f32;
@@ -389,7 +401,7 @@ fn macro_strip(
                     },
                 );
             }
-            bar_el
+            row![bar_el].justify(Justify::Center).pad((0.0, t.space.s))
         };
 
         cells.push(control_el);

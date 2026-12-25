@@ -158,6 +158,10 @@ fn scan_raw(dir: &Path, found: &mut Vec<String>) {
             if line.trim_start().starts_with("//") {
                 continue;
             }
+            // Google Sans Flex has no arrow glyph: outside Geist Mono it draws as a gap.
+            if line.contains('→') && !line.contains("mono(") {
+                found.push(format!("{}:{}: {}", path.display(), n + 1, line.trim()));
+            }
             for pat in FORBIDDEN_RAW_DRAW {
                 for (at, _) in line.match_indices(pat) {
                     let before = line[..at].chars().next_back();
