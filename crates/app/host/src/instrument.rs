@@ -45,6 +45,7 @@ impl<K, V, const N: usize> LruCache<K, V, N> {
 pub fn registry() -> &'static Registry {
     static REGISTRY: OnceLock<Registry> = OnceLock::new();
     REGISTRY.get_or_init(|| {
+        kontra_format_kontakt::register_codecs();
         let mut reg = Registry::new();
         reg.register(kontra_format_native::Native)
             .register(kontra_format_sfz::Sfz)

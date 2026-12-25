@@ -71,6 +71,7 @@ pub fn prepare(
     store: &mut Store,
     open: &Open<'_>,
 ) -> (Plan, Vec<ir::Diagnostic>) {
+    kontra_voice::drain_retired();
     let mut diagnostics = ir::validate(instrument);
     let loaded = load_samples(instrument, store, open, &mut diagnostics);
     keep_heads(instrument, &loaded);
@@ -817,12 +818,25 @@ const HEADS_KEPT: usize = 2;
 /// older ones go first once the total passes this.
 const KEPT_BUDGET: u64 = 256 << 20;
 
+/// Instance scope identifier for [`KeptHeads`] so one plugin instance unloading
+/// or purging never wipes another live instance's cached sample heads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct KeepScope(u64);
+
+static NEXT_KEEP_SCOPE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Allocates a unique [`KeepScope`] for a plugin/rack instance.
+#[must_use]
+pub fn new_keep_scope() -> KeepScope {
+    KeepScope(NEXT_KEEP_SCOPE.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+}
+
 /// The heads of the last instruments loaded, kept so switching back to one
 /// re-reads nothing (the store's pinned table only holds weak references).
 /// Bounded by count and by bytes: two large libraries used to stay pinned
 /// for the whole session (6+ GB for two 3 GB instruments).
 struct KeptHeads<T> {
-    entries: std::collections::VecDeque<(std::path::PathBuf, u64, Vec<T>)>,
+    entries: std::collections::VecDeque<(u64, std::path::PathBuf, u64, Vec<T>)>,
     budget: u64,
 }
 
@@ -834,11 +848,13 @@ impl<T> KeptHeads<T> {
         }
     }
 
-    /// Keeps `heads` (`bytes` pinned) as the newest, dropping older entries
-    /// past the count or byte budget.
-    fn keep(&mut self, path: &Path, bytes: u64, heads: Vec<T>) {
-        self.entries.retain(|(p, ..)| p != path);
-        self.entries.push_back((path.to_path_buf(), bytes, heads));
+    /// Keeps `heads` (`bytes` pinned) as the newest in `scope`, dropping older
+    /// entries in that scope past the count or byte budget.
+    fn keep_scoped(&mut self, scope: u64, path: &Path, bytes: u64, heads: Vec<T>) {
+        self.entries
+            .retain(|(s, p, ..)| !(*s == scope && p == path));
+        self.entries
+            .push_back((scope, path.to_path_buf(), bytes, heads));
         while self.entries.len() > HEADS_KEPT
             || (self.entries.len() > 1 && self.bytes() > self.budget)
         {
@@ -846,10 +862,19 @@ impl<T> KeptHeads<T> {
         }
     }
 
-    fn bytes(&self) -> u64 {
-        self.entries.iter().map(|(_, b, _)| b).sum()
+    fn keep(&mut self, path: &Path, bytes: u64, heads: Vec<T>) {
+        self.keep_scoped(0, path, bytes, heads);
     }
 
+    fn bytes(&self) -> u64 {
+        self.entries.iter().map(|(_, _, b, _)| b).sum()
+    }
+
+    fn release_scope(&mut self, scope: u64) {
+        self.entries.retain(|(s, ..)| *s != scope);
+    }
+
+    #[cfg(test)]
     fn clear(&mut self) {
         self.entries.clear();
     }
@@ -872,10 +897,28 @@ fn keep_heads(instrument: &ir::Instrument, loaded: &[Option<Arc<Sample>>]) {
     kept().keep(path, bytes, heads);
 }
 
-/// Lets go of every instrument's kept heads: on purge, and when the plugin
-/// unloads. Pages a playing part still uses stay pinned through that part.
+/// Records preloaded sample heads under an explicit instance [`KeepScope`] so
+/// [`release_kept_heads_for`] releases only that instance's entries.
+pub fn keep_heads_for(scope: KeepScope, path: &Path, samples: Vec<Arc<Sample>>) {
+    let bytes = samples.iter().map(|s| s.pinned_bytes()).sum();
+    kept().keep_scoped(scope.0, path, bytes, samples);
+}
+
+/// Releases kept sample heads belonging to `scope` without touching any other
+/// instance's entries. Also drains any retired audio-thread voice handles.
+pub fn release_kept_heads_for(scope: KeepScope) {
+    kept().release_scope(scope.0);
+    kontra_voice::drain_retired();
+}
+
+/// Lets go of orphaned unscoped kept heads on purge/unload without wiping
+/// entries whose samples are still live in another instance (`Arc::strong_count > 1`)
+/// or owned by another active [`KeepScope`]. Also drains retired voice handles.
 pub fn release_kept_heads() {
-    kept().clear();
+    kept().entries.retain(|(scope, _, _, heads)| {
+        *scope != 0 || heads.iter().any(|s| Arc::strong_count(s) > 1)
+    });
+    kontra_voice::drain_retired();
 }
 
 /// Pinned bytes held only for switching back to a recent instrument.
@@ -1509,7 +1552,7 @@ mod tests {
         let mut kept = KeptHeads::<u32>::new(budget);
         for (i, name) in ["goliath", "david", "strings"].into_iter().enumerate() {
             kept.keep(Path::new(name), 3 * GIB, vec![i as u32]);
-            let newest = kept.entries.back().map(|(p, ..)| p.clone());
+            let newest = kept.entries.back().map(|(_, p, ..)| p.clone());
             assert_eq!(newest.as_deref(), Some(Path::new(name)));
             assert!(
                 kept.bytes() <= budget.max(3 * GIB),
@@ -1534,6 +1577,87 @@ mod tests {
         kept().keep(Path::new("released-test"), 1, Vec::new());
         release_kept_heads();
         assert_eq!(kept_heads_bytes(), 0);
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    fn release_kept_heads_preserves_other_instances_live_and_scoped_samples() {
+        use kontra_stream::{BlobKey, MemSource, StoreConfig};
+
+        let fmt = SampleFmt {
+            encoding: Encoding::F32,
+            channels: 1,
+        };
+        let mut store = Store::new(StoreConfig::DEFAULT).expect("store");
+        let load_one = |store: &mut Store, name: &str| {
+            let key = BlobKey {
+                file: name.into(),
+                offset: 0,
+                fmt,
+            };
+            store
+                .load(
+                    &key,
+                    Arc::new(MemSource::new(fmt, vec![0u8; 64])),
+                    16,
+                    std::slice::from_ref(&(0..16)),
+                )
+                .expect("loaded")
+        };
+
+        // Case 1: unscoped entry whose sample is still held live by another instance
+        // must survive `release_kept_heads()`, while an unreferenced entry is released.
+        let live_sample = load_one(&mut store, "kept-live");
+        let orphan_sample = load_one(&mut store, "kept-orphan");
+        let live_bytes = live_sample.pinned_bytes();
+        kept().keep(
+            Path::new("live-inst"),
+            live_bytes,
+            vec![Arc::clone(&live_sample)],
+        );
+        kept().keep(
+            Path::new("orphan-inst"),
+            orphan_sample.pinned_bytes(),
+            vec![orphan_sample],
+        );
+        release_kept_heads();
+        assert!(
+            kept()
+                .entries
+                .iter()
+                .any(|(_, p, ..)| p == Path::new("live-inst")),
+            "live instance samples must not be wiped by another instance's release_kept_heads"
+        );
+        assert!(
+            !kept()
+                .entries
+                .iter()
+                .any(|(_, p, ..)| p == Path::new("orphan-inst")),
+            "unreferenced entries should still be released"
+        );
+        drop(live_sample);
+        release_kept_heads();
+
+        // Case 2: per-instance KeepScope isolation.
+        let scope_a = new_keep_scope();
+        let scope_b = new_keep_scope();
+        let s_a = load_one(&mut store, "scoped-a");
+        let s_b = load_one(&mut store, "scoped-b");
+        keep_heads_for(scope_a, Path::new("inst-a"), vec![s_a]);
+        keep_heads_for(scope_b, Path::new("inst-b"), vec![s_b]);
+        release_kept_heads_for(scope_b);
+        assert!(
+            kept()
+                .entries
+                .iter()
+                .any(|(s, p, ..)| *s == scope_a.0 && p == Path::new("inst-a")),
+            "releasing scope B must not wipe scope A"
+        );
+        assert!(
+            !kept().entries.iter().any(|(s, ..)| *s == scope_b.0),
+            "scope B entries must be released"
+        );
+        release_kept_heads_for(scope_a);
     }
 
     const STEREO_24: SampleFmt = SampleFmt {

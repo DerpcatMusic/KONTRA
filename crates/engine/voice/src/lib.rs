@@ -18,11 +18,96 @@ mod wavetable;
 mod window;
 mod zone;
 
+use std::sync::LazyLock;
+
+use crossbeam_queue::ArrayQueue;
+
 use window::{
     Ramp, WindowBuf, fill_window, interpolate_window, window_frames, window_span_with_bank,
 };
 
 use kontra_stream::{Mix, Sample, StreamClient};
+
+/// Capacity of the lock-free audio-to-control reclaim ring for retired voice
+/// [`Region`] and [`Table`] handles (prevents `Arc<Sample>` / `Arc<[Loop]>` /
+/// `Arc<Table>` deallocations on the real-time audio thread).
+const RETIRED_RING_CAPACITY: usize = 4096;
+
+enum RetiredPayload {
+    Region(Region),
+    TableArcs(
+        std::sync::Arc<[i16]>,
+        std::sync::Arc<[(u32, u32)]>,
+        Option<std::sync::Arc<[i16]>>,
+    ),
+}
+
+static RETIRED_PAYLOADS: LazyLock<ArrayQueue<RetiredPayload>> =
+    LazyLock::new(|| ArrayQueue::new(RETIRED_RING_CAPACITY));
+
+#[inline]
+fn is_last<T: ?Sized>(arc: &std::sync::Arc<T>) -> bool {
+    std::sync::Arc::strong_count(arc) <= 1
+}
+
+#[inline]
+fn table_would_drop(t: &Table) -> bool {
+    is_last(&t.data) || is_last(&t.spans) || t.quad.as_ref().is_some_and(is_last)
+}
+
+#[inline]
+fn region_would_drop(r: &Region) -> bool {
+    is_last(&r.sample)
+        || r.loops.as_ref().is_some_and(is_last)
+        || r.mix.as_ref().is_some_and(is_last)
+        || r.table
+            .as_ref()
+            .is_some_and(|t| is_last(t) || table_would_drop(t))
+}
+
+#[inline]
+fn retire_region(region: Region) {
+    // Only defer when dropping could free the final `Arc` reference; otherwise
+    // dropping is a wait-free atomic decrement and avoids pinning purged samples.
+    if region_would_drop(&region)
+        && let Err(overflow) = RETIRED_PAYLOADS.push(RetiredPayload::Region(region))
+    {
+        drop(overflow);
+    }
+}
+
+#[inline]
+fn retire_table(table: Table) {
+    if table_would_drop(&table)
+        && let Err(overflow) = RETIRED_PAYLOADS.push(RetiredPayload::TableArcs(
+            table.data,
+            table.spans,
+            table.quad,
+        ))
+    {
+        drop(overflow);
+    }
+}
+
+/// Drains and drops retired voice [`Region`] / [`Table`] handles off the audio thread.
+/// Returns the number of handles reclaimed.
+pub fn drain_retired() -> usize {
+    let mut n = 0usize;
+    while let Some(item) = RETIRED_PAYLOADS.pop() {
+        match item {
+            RetiredPayload::Region(region) => drop(region),
+            RetiredPayload::TableArcs(data, spans, quad) => drop((data, spans, quad)),
+        }
+        n += 1;
+    }
+    n
+}
+
+/// Number of retired voice handles currently queued for off-thread reclamation.
+#[must_use]
+pub fn retired_len() -> usize {
+    RETIRED_PAYLOADS.len()
+}
 
 pub use envelope::{Ahdsr, Envelope};
 pub use granular::{GrainEnvelope, Granular, GranularMode, GranularSpec, MAX_GRAINS};
@@ -429,8 +514,9 @@ impl Voice {
     /// Allocates the voice's state; call at prepare, never on the audio thread.
     #[must_use]
     pub fn allocate() -> Self {
-        // Eagerly initialize the static windowed-sinc table off the audio thread.
+        // Eagerly initialize static tables and the lock-free reclaim ring off the audio thread.
         resample::init();
+        let _ = LazyLock::force(&RETIRED_PAYLOADS);
         Self {
             region: None,
             loops: Loops::new(),
@@ -515,7 +601,11 @@ impl Voice {
             );
         }
         self.mix = start.mix.or_else(|| start.region.mix.as_deref().copied());
-        self.table = start.region.table.as_deref().cloned();
+        if let Some(prev) =
+            std::mem::replace(&mut self.table, start.region.table.as_deref().cloned())
+        {
+            retire_table(prev);
+        }
         self.osc = start.oscillator;
         if let Some(osc) = self.osc {
             let seed =
@@ -526,7 +616,9 @@ impl Voice {
         if let (Some(read), Some(table)) = (start.read, self.table.as_mut()) {
             table.read = read;
         }
-        self.region = Some(start.region);
+        if let Some(prev) = self.region.replace(start.region) {
+            retire_region(prev);
+        }
         self.anchor = 0.0;
         self.elapsed = 0;
         self.step = clamp_step(start.step);
@@ -660,14 +752,20 @@ impl Voice {
     fn clear_payload(&mut self) {
         self.loops.clear();
         self.mix = None;
-        self.table = None;
+        if let Some(table) = self.table.take() {
+            retire_table(table);
+        }
         self.osc = None;
         self.granular = None;
     }
 
-    /// Stops at once, without a release.
+    /// Stops at once, without a release. Routes any active [`Region`] and
+    /// [`Table`] into the lock-free reclaim ring so `Arc` drops never run on
+    /// the audio thread.
     pub fn kill(&mut self) {
-        self.region = None;
+        if let Some(region) = self.region.take() {
+            retire_region(region);
+        }
         self.clear_payload();
     }
 
@@ -1691,6 +1789,7 @@ impl Voice {
         if alive {
             self.region = Some(region);
         } else {
+            retire_region(region);
             self.clear_payload();
         }
     }
@@ -2105,5 +2204,130 @@ mod bench_64_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    fn retired_payloads_do_not_drop_on_audio_thread_until_drained() {
+        use kontra_stream::{BlobKey, Encoding, MemSource, SampleFmt, Store, StoreConfig};
+        use std::sync::Arc;
+
+        crate::drain_retired();
+        let mut store = Store::new(StoreConfig::DEFAULT).expect("store");
+        let client = store.client();
+        let fmt = SampleFmt {
+            encoding: Encoding::F32,
+            channels: 1,
+        };
+        let pcm: Vec<u8> = (0..64).flat_map(|_| 0.25f32.to_le_bytes()).collect();
+        let key_kill = BlobKey {
+            file: Arc::from("retire-kill"),
+            offset: 0,
+            fmt,
+        };
+        let src: Arc<dyn Source> = Arc::new(MemSource::new(fmt, pcm));
+        let sample_kill = store
+            .load(
+                &key_kill,
+                Arc::clone(&src),
+                64,
+                std::slice::from_ref(&(0..64)),
+            )
+            .expect("load sample for kill");
+        let loops_kill: Arc<[Loop]> = Arc::from([Loop {
+            start: 0,
+            end: 32,
+            ..Loop::default()
+        }]);
+        let weak_sample_kill = Arc::downgrade(&sample_kill);
+        let weak_loops_kill = Arc::downgrade(&loops_kill);
+
+        let mut voice = Voice::allocate();
+        voice.start(VoiceStart {
+            region: Region {
+                sample: sample_kill,
+                start: 0,
+                end: 64,
+                loops: Some(loops_kill),
+                mix: None,
+                table: None,
+                reverse: false,
+            },
+            loop_shift: [0.0; 2],
+            mix: None,
+            read: None,
+            oscillator: None,
+            granular: None,
+            step: 1.0,
+            gain: [[1.0, 0.0], [0.0, 1.0]],
+            lag: [Lag::NONE; LAGS],
+            envelope: Ahdsr::GATE,
+            fade: None,
+            speed: 1.0,
+        });
+
+        // Audio-thread kill must retire Arcs without dropping the last strong reference.
+        voice.kill();
+        assert_eq!(
+            weak_sample_kill.strong_count(),
+            1,
+            "kill() must not drop Arc<Sample> on audio thread"
+        );
+        assert_eq!(
+            weak_loops_kill.strong_count(),
+            1,
+            "kill() must not drop Arc<[Loop]> on audio thread"
+        );
+
+        // Now test natural voice finish inside `render()`.
+        let key_end = BlobKey {
+            file: Arc::from("retire-end"),
+            offset: 0,
+            fmt,
+        };
+        let sample_end = store
+            .load(&key_end, src, 64, std::slice::from_ref(&(0..64)))
+            .expect("load sample for finish");
+        let weak_sample_end = Arc::downgrade(&sample_end);
+        voice.start(VoiceStart {
+            region: Region {
+                sample: sample_end,
+                start: 0,
+                end: 16,
+                loops: None,
+                mix: None,
+                table: None,
+                reverse: false,
+            },
+            loop_shift: [0.0; 2],
+            mix: None,
+            read: None,
+            oscillator: None,
+            granular: None,
+            step: 1.0,
+            gain: [[1.0, 0.0], [0.0, 1.0]],
+            lag: [Lag::NONE; LAGS],
+            envelope: Ahdsr::GATE,
+            fade: None,
+            speed: 1.0,
+        });
+        let mut scratch = Scratch::allocate();
+        let mut out = [[0.0f32; 2]; 64];
+        voice.render(&mut scratch, &client, 0, &mut out);
+        assert!(
+            !voice.is_active(),
+            "16-frame one-shot must finish within 64 frames"
+        );
+        assert_eq!(
+            weak_sample_end.strong_count(),
+            1,
+            "render() finish must not drop Arc<Sample> on audio thread"
+        );
+
+        // Control-thread drain drops all retired payloads off the audio thread.
+        crate::drain_retired();
+        assert_eq!(weak_sample_kill.strong_count(), 0);
+        assert_eq!(weak_loops_kill.strong_count(), 0);
+        assert_eq!(weak_sample_end.strong_count(), 0);
     }
 }

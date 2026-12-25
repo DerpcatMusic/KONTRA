@@ -16,6 +16,8 @@ kontra-ir = { path = "../../model/ir" }
 kontra-kontakt-effects = { path = "../kontakt-effects" }
 kontra-law = { path = "../../base/law" }
 kontra-params = { path = "../../model/params" }
+kontra-stream = { path = "../../engine/stream" }
+ncw = { path = "../../../vendor/ncw" }
 ni-file = { path = "../../../vendor/ni-file" }
 roxmltree = "=0.21.1"
 thiserror.workspace = true
@@ -24,4 +26,3 @@ thiserror.workspace = true
 kontra-effects = { path = "../../engine/effects" }
 kontra-engine = { path = "../../engine/engine" }
 kontra-ksp = { path = "../../script/ksp" }
-kontra-stream = { path = "../../engine/stream" }

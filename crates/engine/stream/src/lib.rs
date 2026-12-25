@@ -6,6 +6,7 @@
 //! memory plays as silence and is counted, so a voice keeps its timeline (rule 4).
 
 mod cache;
+mod codec;
 mod file;
 mod fmt;
 mod probe;
@@ -15,12 +16,16 @@ mod source;
 mod store;
 mod ttpw;
 
+pub use codec::{
+    ByteRegion, ByteRegionReader, ByteTransform, OpenedSample, SampleCodec, SampleCodecRegistry,
+    register_codec,
+};
 pub use file::{Files, decode, describe, header, open};
 pub use fmt::{Encoding, MAX_CHANNELS, Mix, SampleFmt};
 pub use probe::fast_storage;
 pub use sample::{Decoded, PAGE_FRAMES, Read, Sample, SampleId};
-pub use source::{MemSource, Source};
+pub use source::{BLOCK_FRAMES, BlockDecoder, BlockScale, MemSource, Packing, Source};
 pub use store::{
-    BlobKey, Heads, LoadObserver, LoadRequest, Store, StoreConfig, StreamClient, StreamStats,
-    pinned_bytes_read,
+    BlobKey, Heads, LoadObserver, LoadRequest, MAX_PAGES, Store, StoreConfig, StreamClient,
+    StreamStats, pinned_bytes_read,
 };

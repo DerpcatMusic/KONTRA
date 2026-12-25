@@ -217,6 +217,7 @@ impl Base {
 
 /// Opens and decodes a base `.nki` once for repeated [`load_onto`] snapshot swaps.
 pub fn open_base(path: &Path) -> Result<Base, Error> {
+    crate::register_codecs();
     let (chunks, monolith, encrypted) = container::opened(path)?;
     Ok(Base {
         path: std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()),
@@ -252,6 +253,7 @@ fn finish_load(
 
 /// Applies the snapshot at `path` onto an already-opened [`Base`].
 pub fn load_onto(base: &Base, path: &Path, _known: &[PathBuf]) -> Result<ir::Instrument, Error> {
+    crate::register_codecs();
     let (mut state, _) = decode(path)?;
     let saved = std::mem::take(&mut state.persistent);
     let name = path

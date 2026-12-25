@@ -12,6 +12,7 @@ workspace = true
 trace = []
 
 [dependencies]
+crossbeam-queue = { workspace = true }
 kontra-dsp-core = { path = "../../dsp/core" }
 kontra-stream = { path = "../stream" }
 smallvec = { workspace = true }

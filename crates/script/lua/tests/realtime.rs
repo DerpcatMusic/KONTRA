@@ -7,6 +7,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use kontra_lua::{Callbacks, alloc, compile, probe};
 use kontra_vm::{Foreign, HostApi, HostCall, HostValue, Step};
 
+#[global_allocator]
+static ROUTED: alloc::Routed = alloc::Routed;
+
 struct Host;
 
 impl HostApi for Host {
@@ -165,6 +168,51 @@ fn audio_callbacks_step_gc_within_block_budget_without_oom() {
     }
     assert_eq!(alloc::audio_system_allocs(), sys_before);
     assert_eq!(alloc::spills(), spills_before);
+}
+
+#[test]
+fn audio_mode_timeout_does_not_allocate_spill_or_abort() {
+    struct ArmingHost {
+        armed: bool,
+        spills_at_loop: u64,
+        sys_at_loop: u64,
+    }
+    impl HostApi for ArmingHost {
+        fn call(&mut self, call: HostCall<'_>) -> HostValue {
+            if call.action == kontra_vm::Action::EngineMs {
+                let _ = probe::take();
+                self.spills_at_loop = alloc::spills();
+                self.sys_at_loop = alloc::audio_system_allocs();
+                self.armed = true;
+            }
+            HostValue::Int(1)
+        }
+    }
+
+    let source = "function onNote(e) getTime() local x = 0 while true do x = x + 1 end end";
+    let mut machine = compile(source, &[], &[]).unwrap().machine();
+    let mut host = ArmingHost {
+        armed: false,
+        spills_at_loop: 0,
+        sys_at_loop: 0,
+    };
+    let co = machine.start(Callbacks::NOTE, 0).unwrap();
+    let step = machine.run(co, &mut host);
+    let seen = probe::take();
+    assert!(
+        host.armed,
+        "getTime() must reset probe right before runaway loop"
+    );
+    assert_eq!(step, Step::Done);
+    assert_eq!(machine.faults().bad_code, 1);
+    assert_eq!(machine.faults().last_error.as_str(), "script ran too long");
+    assert_eq!(
+        seen.allocs, 0,
+        "audio-mode timeout interrupt/unwind must allocate zero bytes on the audio thread: {seen:?}"
+    );
+    assert_eq!(seen.bytes, 0);
+    assert_eq!(alloc::spills(), host.spills_at_loop);
+    assert_eq!(alloc::audio_system_allocs(), host.sys_at_loop);
 }
 
 /// What the routing global allocator adds to an allocation outside any Lua

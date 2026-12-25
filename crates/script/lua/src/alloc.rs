@@ -1,8 +1,10 @@
 //! The Luau heaps' arenas (04-SCRIPT.md §4, "Real-time safety"; option A of
 //! `spikes/luau-alloc-mlua.md`). mlua's Luau allocator calls the Rust global
-//! allocator, so [`Routed`] as the global allocator sends every allocation
-//! made inside a [`Scope`] (Luau's and the callback's own) to the TLSF arena
-//! of the Lua state that opened it, and everything else to the system heap.
+//! allocator; binaries or cdylibs that install [`Routed`] as their
+//! `#[global_allocator]` (or enable the opt-in `routed-allocator` feature) send
+//! every allocation made inside a [`Scope`] to the TLSF arena of the Lua state
+//! that opened it, and everything else to the system heap. Library embedders
+//! are never forced to adopt [`Routed`].
 //!
 //! Each Lua state holds its own single-owner arena ([`Claim`]) with zero
 //! spinlocks during audio-thread execution. Cross-thread frees push into a
@@ -573,6 +575,14 @@ unsafe impl GlobalAlloc for Routed {
         }
         block
     }
+}
+
+/// Whether the current thread is inside an audio-thread [`Scope`] (`Mode::Audio`).
+/// Const-initialized TLS read: zero allocations, safe on RT audio paths.
+#[inline]
+#[must_use]
+pub fn is_audio_mode() -> bool {
+    mode().0 == Mode::Audio
 }
 
 /// This thread's audio-scope allocations that did not fit their arena.

@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock};
 
 use crate::cache::tag;
 use crate::fmt::{Encoding, Mix, SampleFmt, emit, mixed};
-use crate::source::{Packing, Source};
+use crate::source::{BLOCK_FRAMES, BlockScale, Packing, Source};
 use crate::store::{Request, StreamClient};
 
 /// Frames per page. 1024 frames of 24-bit stereo is 6 KiB, Kontakt's DFD
@@ -85,7 +85,7 @@ pub struct Decoded {
     sample: u32,
     index: usize,
     frames: usize,
-    values: [[i32; ncw::SAMPLES_PER_BLOCK]; 2],
+    values: [[i32; BLOCK_FRAMES]; 2],
 }
 
 impl Decoded {
@@ -96,7 +96,7 @@ impl Decoded {
             sample: u32::MAX,
             index: usize::MAX,
             frames: 0,
-            values: [[0; ncw::SAMPLES_PER_BLOCK]; 2],
+            values: [[0; BLOCK_FRAMES]; 2],
         })
     }
 }
@@ -116,10 +116,10 @@ fn block(page: &[u8], n: usize) -> Option<&[u8]> {
     page.get(table + word(1 + n)?..table + word(2 + n)?)
 }
 
-/// Tight 4-wide `as_chunks` NCW block int-to-f32 converter with hoisted scale factor
-/// (zero per-sample encoding branch or `powi`).
+/// Tight 4-wide `as_chunks` compressed-block int-to-f32 converter with hoisted
+/// scale factor (zero per-sample encoding branch or `powi`).
 #[inline]
-fn emit_ncw_fast(
+fn emit_block_fast(
     packing: &Packing,
     channels: usize,
     left: &[i32],
@@ -177,16 +177,11 @@ fn emit_ncw_fast(
         }};
     }
 
-    match (packing.encoding, packing.format) {
-        (Encoding::I16, _) => convert_loop!(|v: i32| f32::from(v as i16) * (1.0 / 32_768.0)),
-        (Encoding::I24, _) => convert_loop!(|v: i32| (v as f32) * (1.0 / 8_388_608.0)),
-        (Encoding::F32, ncw::SampleFormat::Float) => {
-            convert_loop!(|v: i32| f32::from_bits(v as u32))
-        }
-        (Encoding::F32, ncw::SampleFormat::Pcm) => {
-            let inv = 1.0 / 2f32.powi(i32::from(packing.header.bits_per_sample) - 1);
-            convert_loop!(|v: i32| (v as f32) * inv);
-        }
+    match packing.scale {
+        BlockScale::I16 => convert_loop!(|v: i32| f32::from(v as i16) * (1.0 / 32_768.0)),
+        BlockScale::I24 => convert_loop!(|v: i32| (v as f32) * (1.0 / 8_388_608.0)),
+        BlockScale::F32Bits => convert_loop!(|v: i32| f32::from_bits(v as u32)),
+        BlockScale::Scaled(inv) => convert_loop!(|v: i32| (v as f32) * inv),
     }
 }
 
@@ -429,7 +424,7 @@ impl Sample {
                 if p0 != p1 {
                     return None;
                 }
-                const BLOCK: usize = ncw::SAMPLES_PER_BLOCK;
+                const BLOCK: usize = BLOCK_FRAMES;
                 const BLOCK_SHIFT: u32 = BLOCK.trailing_zeros();
                 let offset = (first & mask) as usize;
                 let skip = offset & (BLOCK - 1);
@@ -445,14 +440,9 @@ impl Sample {
                 if decoded.sample != self.id.0 || decoded.index != index {
                     decoded.sample = u32::MAX;
                     let group = block(bytes, offset >> BLOCK_SHIFT)?;
-                    let frames = ncw::decode_group_fixed(
-                        group,
-                        &packing.header,
-                        packing.format,
-                        index,
-                        &mut decoded.values,
-                    )
-                    .ok()?;
+                    let frames = packing
+                        .decoder
+                        .decode_block(group, index, &mut decoded.values)?;
                     (decoded.sample, decoded.index, decoded.frames) = (self.id.0, index, frames);
                 }
                 if skip + out.len() > decoded.frames {
@@ -461,13 +451,11 @@ impl Sample {
                 let [left, right] = &decoded.values;
                 let left = left.get(skip..skip + out.len())?;
                 let right = right.get(skip..skip + out.len())?;
-                let scale = match (packing.encoding, packing.format) {
-                    (Encoding::I16, _) => 1.0 / 32_768.0,
-                    (Encoding::I24, _) => 1.0 / 8_388_608.0,
-                    (Encoding::F32, ncw::SampleFormat::Pcm) => {
-                        1.0 / 2f32.powi(i32::from(packing.header.bits_per_sample) - 1)
-                    }
-                    (Encoding::F32, ncw::SampleFormat::Float) => return None,
+                let scale = match packing.scale {
+                    BlockScale::I16 => 1.0 / 32_768.0,
+                    BlockScale::I24 => 1.0 / 8_388_608.0,
+                    BlockScale::Scaled(inv) => inv,
+                    BlockScale::F32Bits => return None,
                 };
                 // Each channel by its own gain. Scale first, then gain: the
                 // same rounding as the decode-then-mix path.
@@ -622,7 +610,7 @@ impl Sample {
         mix: Option<&Mix>,
         d: &mut Decoded,
     ) -> bool {
-        const BLOCK: usize = ncw::SAMPLES_PER_BLOCK;
+        const BLOCK: usize = BLOCK_FRAMES;
         const BLOCK_MASK: usize = BLOCK - 1;
         const BLOCK_SHIFT: u32 = BLOCK.trailing_zeros();
         let Some(packing) = self.packing.as_ref() else {
@@ -639,16 +627,8 @@ impl Sample {
             if d.sample != self.id.0 || d.index != index {
                 d.sample = u32::MAX;
                 let group = block(bytes, at >> BLOCK_SHIFT);
-                let ok = group.and_then(|group| {
-                    ncw::decode_group_fixed(
-                        group,
-                        &packing.header,
-                        packing.format,
-                        index,
-                        &mut d.values,
-                    )
-                    .ok()
-                });
+                let ok = group
+                    .and_then(|group| packing.decoder.decode_block(group, index, &mut d.values));
                 if let Some(frames) = ok {
                     (d.sample, d.index, d.frames) = (self.id.0, index, frames);
                 }
@@ -670,7 +650,7 @@ impl Sample {
                 && let (Some(left), Some(right)) =
                     (left.get(skip..skip + n), right.get(skip..skip + n))
             {
-                emit_ncw_fast(packing, channels, left, right, chunk, mix);
+                emit_block_fast(packing, channels, left, right, chunk, mix);
                 done += n;
                 continue;
             }
@@ -702,7 +682,7 @@ impl Sample {
             sample: u32::MAX,
             index: usize::MAX,
             frames: 0,
-            values: [[0i32; ncw::SAMPLES_PER_BLOCK]; 2],
+            values: [[0i32; BLOCK_FRAMES]; 2],
         };
         self.read_blocks_cached(bytes, page, offset, out, mix, &mut scratch)
     }
@@ -809,10 +789,6 @@ fn page_due(
 #[inline(always)]
 pub(crate) fn page_of(frame: u64, shift: u32) -> usize {
     (frame >> shift) as usize
-}
-
-pub(crate) fn page_count(frames: u64, shift: u32) -> usize {
-    frames.div_ceil(1 << shift) as usize
 }
 
 #[cfg(test)]

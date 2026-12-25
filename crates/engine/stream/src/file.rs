@@ -1,9 +1,10 @@
-//! Sample files as the store reads them: PCM straight from disk, NCW decoded
-//! per block, FLAC decoded per read. Where the bytes are is the format's job ([`ir::Sample`]).
+//! Sample files as the store reads them: PCM straight from disk, FLAC/Ogg
+//! decoded per read, or external codecs registered in [`SampleCodecRegistry`].
+//! Where the bytes are is the format's job ([`ir::Sample`]).
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -18,9 +19,22 @@ use symphonia::core::io::MediaSourceStream;
 use symphonia::default::codecs::{FlacDecoder, VorbisDecoder};
 use symphonia::default::formats::{FlacReader, OggReader};
 
+use crate::codec::{ByteRegion, ByteTransform, SampleCodecRegistry};
 use crate::sniff::{Layout, Pcm, sniff};
-use crate::source::Packing;
-use crate::{Encoding, SampleFmt, Source};
+use crate::store::MAX_PAGES;
+use crate::{Encoding, PAGE_FRAMES, SampleFmt, Source};
+
+type Region = ByteRegion;
+
+/// Maximum plausible decoded frames per compressed byte (well above even
+/// constant-silence FLAC's ~6,553 frames/byte ceiling, while rejecting
+/// corrupt tiny headers claiming billions of frames).
+const MAX_COMPRESSED_FRAMES_PER_BYTE: u64 = 8192;
+/// Minimum slack allowed for tiny silent compressed files before applying the
+/// compression ratio check.
+const COMPRESSED_FRAME_SLACK: u64 = 65_536;
+/// Absolute upper bound on frames per sample matching [`MAX_PAGES`] at [`PAGE_FRAMES`].
+const MAX_SAMPLE_FRAMES: u64 = (MAX_PAGES as u64) * PAGE_FRAMES;
 
 /// Opens `sample` for the store: its source and the packed layout it reads as.
 ///
@@ -148,13 +162,12 @@ fn opened_in(sample: &ir::Sample, file: Arc<File>) -> io::Result<Opened> {
         Some(len) => len,
         None => file.metadata()?.len().saturating_sub(sample.offset),
     };
-    let region = Region {
-        file,
-        base: sample.offset,
-        len,
-        keystream: sample.keystream.clone(),
-    };
-    let size = region.len;
+    let transform: Option<Arc<dyn ByteTransform>> = sample
+        .keystream
+        .clone()
+        .map(|k| Arc::new(k) as Arc<dyn ByteTransform>);
+    let region = ByteRegion::new(file, sample.offset, len, transform);
+    let size = region.len();
     let layout = match sample.raw {
         Some(ir::RawPcm::I16Le) => Layout::Pcm {
             offset: 0,
@@ -169,7 +182,7 @@ fn opened_in(sample: &ir::Sample, file: Arc<File>) -> io::Result<Opened> {
         },
         None => sniff(size, |pos, out| region.read_at(pos, out))?,
     };
-    match layout {
+    let (opened, compressed) = match layout {
         Layout::Pcm {
             offset,
             len,
@@ -206,22 +219,22 @@ fn opened_in(sample: &ir::Sample, file: Arc<File>) -> io::Result<Opened> {
                 Pcm { bits, .. } => return Err(unsupported(format!("{bits}-bit PCM"))),
             };
             let source = PcmSource {
-                region: Region {
-                    base: region.base + offset,
-                    len,
-                    ..region
-                },
+                region: region.slice(offset, len),
                 width: usize::from(pcm.bits / 8),
                 channels: usize::from(channels),
                 convert,
             };
             let frame = u64::from(pcm.bits / 8) * u64::from(channels);
-            Ok(Opened {
-                source: Arc::new(source),
-                fmt: SampleFmt { encoding, channels },
-                rate: if rate == 0 { sample.rate } else { rate },
-                frames: len / frame.max(1),
-            })
+            let effective_rate = if rate == 0 { sample.rate } else { rate };
+            (
+                Opened {
+                    source: Arc::new(source),
+                    fmt: SampleFmt { encoding, channels },
+                    rate: effective_rate,
+                    frames: len / frame.max(1),
+                },
+                false,
+            )
         }
         Layout::Flac => {
             let (source, rate, frames) = FlacSource::new(region)?;
@@ -230,12 +243,15 @@ fn opened_in(sample: &ir::Sample, file: Arc<File>) -> io::Result<Opened> {
                 channels: u8::try_from(source.channels)
                     .map_err(|_| unsupported("channels".into()))?,
             };
-            Ok(Opened {
-                source: Arc::new(source),
-                fmt,
-                rate,
-                frames,
-            })
+            (
+                Opened {
+                    source: Arc::new(source),
+                    fmt,
+                    rate: if rate == 0 { sample.rate } else { rate },
+                    frames,
+                },
+                true,
+            )
         }
         Layout::Ogg => {
             let (source, rate, frames) = OggSource::new(region)?;
@@ -244,12 +260,15 @@ fn opened_in(sample: &ir::Sample, file: Arc<File>) -> io::Result<Opened> {
                 channels: u8::try_from(source.channels)
                     .map_err(|_| unsupported("channels".into()))?,
             };
-            Ok(Opened {
-                source: Arc::new(source),
-                fmt,
-                rate,
-                frames,
-            })
+            (
+                Opened {
+                    source: Arc::new(source),
+                    fmt,
+                    rate: if rate == 0 { sample.rate } else { rate },
+                    frames,
+                },
+                true,
+            )
         }
         Layout::Ttpw(ttpw) => {
             let fmt = SampleFmt {
@@ -257,148 +276,78 @@ fn opened_in(sample: &ir::Sample, file: Arc<File>) -> io::Result<Opened> {
                 channels: ttpw.channels,
             };
             let (rate, frames) = (ttpw.rate, u64::from(ttpw.frames));
-            Ok(Opened {
-                source: Arc::new(TtpwSource { region, ttpw }),
-                fmt,
-                rate,
-                frames,
-            })
-        }
-        Layout::Ncw => {
-            // Buffered: the offset table is read four bytes at a time. 4 KiB
-            // holds the header and the table of a typical sample (4 bytes a
-            // block of 512 frames); a 64 KiB buffer read 1.8 GB more on a
-            // 28,000-sample load than the heads it pinned.
-            let buffered = io::BufReader::with_capacity(4 << 10, region.reader());
-            let reader = ncw::NcwReader::read(buffered).map_err(invalid)?;
-            let header = reader.header.clone();
-            let (rate, frames) = (header.sample_rate, u64::from(header.num_samples));
-            let float = reader.sample_format == ncw::SampleFormat::Float;
-            let encoding = match (header.bits_per_sample, float) {
-                (16, false) => Encoding::I16,
-                (24, false) => Encoding::I24,
-                _ => Encoding::F32,
-            };
-            let channels =
-                u8::try_from(header.channels).map_err(|_| unsupported("channels".into()))?;
-            let source = NcwSource {
-                region,
-                packing: Packing {
-                    header,
-                    format: reader.sample_format,
-                    encoding,
+            (
+                Opened {
+                    source: Arc::new(TtpwSource { region, ttpw }),
+                    fmt,
+                    rate: if rate == 0 { sample.rate } else { rate },
+                    frames,
                 },
-                offsets: reader.block_offsets.into(),
-            };
-            Ok(Opened {
-                source: Arc::new(source),
-                fmt: SampleFmt { encoding, channels },
-                rate,
-                frames,
-            })
+                true,
+            )
+        }
+        Layout::Unknown {
+            head,
+            len: head_len,
+        } => {
+            let head_slice = head.get(..head_len).unwrap_or_default();
+            let opened_codec = SampleCodecRegistry::global()
+                .open(head_slice, region)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unrecognized audio format (not WAV, AIFF, FLAC, OGG, TTPW or registered codec)",
+                    )
+                })??;
+            (
+                Opened {
+                    source: opened_codec.source,
+                    fmt: opened_codec.fmt,
+                    rate: if opened_codec.rate == 0 {
+                        sample.rate
+                    } else {
+                        opened_codec.rate
+                    },
+                    frames: opened_codec.frames,
+                },
+                true,
+            )
+        }
+    };
+    if opened.rate == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "sample rate is zero",
+        ));
+    }
+    if opened.frames > MAX_SAMPLE_FRAMES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "sample frame count {} exceeds maximum {MAX_SAMPLE_FRAMES}",
+                opened.frames
+            ),
+        ));
+    }
+    if compressed {
+        let max_plausible = size
+            .saturating_mul(MAX_COMPRESSED_FRAMES_PER_BYTE)
+            .saturating_add(COMPRESSED_FRAME_SLACK);
+        if opened.frames > max_plausible {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "compressed sample claims {} frames for {size}-byte payload",
+                    opened.frames
+                ),
+            ));
         }
     }
-}
-
-fn invalid(e: ncw::NcwError) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, e.to_string())
+    Ok(opened)
 }
 
 fn unsupported(what: String) -> io::Error {
     io::Error::new(io::ErrorKind::Unsupported, what)
-}
-
-/// A byte range of a shared file, read by position so readers never share a cursor.
-#[derive(Clone)]
-struct Region {
-    file: Arc<File>,
-    base: u64,
-    len: u64,
-    keystream: Option<ir::Keystream>,
-}
-
-impl Region {
-    /// Reads from `at` into `out`; bytes past the region are zero.
-    fn read_at(&self, at: u64, out: &mut [u8]) -> io::Result<()> {
-        let available = usize::try_from(self.len.saturating_sub(at)).unwrap_or(usize::MAX);
-        let (head, tail) = out.split_at_mut(available.min(out.len()));
-        tail.fill(0);
-        let mut done = 0;
-        while let Some(rest) = head.get_mut(done..).filter(|r| !r.is_empty()) {
-            let n = read_at(&self.file, rest, self.base + at + done as u64)?;
-            if n == 0 {
-                rest.fill(0);
-                break;
-            }
-            done += n;
-        }
-        if let Some(key) = &self.keystream {
-            key.apply(self.base + at, head);
-        }
-        Ok(())
-    }
-
-    /// The preload is in: streaming reads in order, so read-ahead helps again.
-    fn loaded(&self) {
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        let _ = rustix::fs::fadvise(&*self.file, 0, None, rustix::fs::Advice::Normal);
-    }
-
-    fn reader(&self) -> RegionReader {
-        RegionReader {
-            region: self.clone(),
-            pos: 0,
-        }
-    }
-}
-
-#[cfg(unix)]
-fn read_at(file: &File, out: &mut [u8], at: u64) -> io::Result<usize> {
-    std::os::unix::fs::FileExt::read_at(file, out, at)
-}
-
-#[cfg(windows)]
-fn read_at(file: &File, out: &mut [u8], at: u64) -> io::Result<usize> {
-    std::os::windows::fs::FileExt::seek_read(file, out, at)
-}
-
-impl symphonia::core::io::MediaSource for RegionReader {
-    fn is_seekable(&self) -> bool {
-        true
-    }
-
-    fn byte_len(&self) -> Option<u64> {
-        Some(self.region.len)
-    }
-}
-
-/// `Read + Seek` over a region, for decoders that want a stream.
-struct RegionReader {
-    region: Region,
-    pos: u64,
-}
-
-impl Read for RegionReader {
-    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        let left = usize::try_from(self.region.len.saturating_sub(self.pos)).unwrap_or(usize::MAX);
-        let n = left.min(out.len());
-        let out = out.get_mut(..n).unwrap_or_default();
-        self.region.read_at(self.pos, out)?;
-        self.pos += n as u64;
-        Ok(n)
-    }
-}
-
-impl Seek for RegionReader {
-    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
-        let pos = match to {
-            SeekFrom::Start(p) => Some(p),
-            SeekFrom::End(d) => self.region.len.checked_add_signed(d),
-            SeekFrom::Current(d) => self.pos.checked_add_signed(d),
-        };
-        self.pos = pos.ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
-        Ok(self.pos)
-    }
 }
 
 impl Pcm {
@@ -495,130 +444,6 @@ impl Source for TtpwSource {
             }
         });
         Ok(())
-    }
-}
-
-/// NCW decoded per block group. The block table is read once at open; a read
-/// fetches the bytes of every group it touches in one positional read.
-struct NcwSource {
-    region: Region,
-    packing: Packing,
-    offsets: Box<[u32]>,
-}
-
-impl NcwSource {
-    /// Byte range of group `index` relative to the data start.
-    fn group(&self, index: usize) -> Option<(u32, u32)> {
-        let start = *self.offsets.get(index)?;
-        let end = self
-            .offsets
-            .get(index + 1)
-            .copied()
-            .unwrap_or(self.packing.header.data_size);
-        (start <= end).then_some((start, end))
-    }
-
-    fn write(&self, value: i32, dest: &mut [u8]) {
-        match self.packing.encoding {
-            Encoding::I16 | Encoding::I24 => {
-                let width = dest.len();
-                dest.copy_from_slice(value.to_le_bytes().get(..width).unwrap_or_default());
-            }
-            Encoding::F32 => {
-                let v = if self.packing.format == ncw::SampleFormat::Float {
-                    f32::from_bits(value as u32)
-                } else {
-                    value as f32 / 2f32.powi(i32::from(self.packing.header.bits_per_sample) - 1)
-                };
-                dest.copy_from_slice(&v.to_le_bytes());
-            }
-        }
-    }
-}
-
-impl Source for NcwSource {
-    fn loaded(&self) {
-        self.region.loaded();
-    }
-
-    fn read(&self, first: u64, out: &mut [u8]) -> io::Result<()> {
-        out.fill(0);
-        let channels = usize::from(self.packing.header.channels);
-        let width = self.packing.encoding.bytes();
-        let frame = width * channels;
-        let frames = (out.len() / frame.max(1)) as u64;
-        let per_block = ncw::SAMPLES_PER_BLOCK as u64;
-        let last = (first + frames)
-            .div_ceil(per_block)
-            .min(self.offsets.len() as u64);
-        let blocks = (first / per_block) as usize..last as usize;
-        let (Some((from, _)), Some((_, to))) = (
-            self.group(blocks.start),
-            self.group(blocks.end.saturating_sub(1)),
-        ) else {
-            return Ok(());
-        };
-        let mut bytes = vec![0; (to - from) as usize];
-        self.region.read_at(
-            u64::from(self.packing.header.data_offset) + u64::from(from),
-            &mut bytes,
-        )?;
-        let mut decoded = Vec::new();
-        for index in blocks {
-            let (start, end) = self.group(index).unwrap_or((from, from));
-            let mut group = bytes
-                .get((start - from) as usize..(end - from) as usize)
-                .unwrap_or_default();
-            ncw::decode_group(
-                &mut group,
-                &self.packing.header,
-                self.packing.format,
-                index,
-                &mut decoded,
-            )
-            .map_err(invalid)?;
-            // The part of this block the caller asked for, interleaved into `out`.
-            let block_first = index as u64 * per_block;
-            let skip = first.saturating_sub(block_first) as usize;
-            let start = block_first.max(first) - first;
-            for (c, samples) in decoded.iter().enumerate() {
-                let at = start as usize * frame + c * width;
-                let dest = out.get_mut(at..).unwrap_or_default().chunks_mut(frame);
-                for (&value, d) in samples.get(skip..).unwrap_or_default().iter().zip(dest) {
-                    if let Some(d) = d.get_mut(..width) {
-                        self.write(value, d);
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn packing(&self) -> Option<&Packing> {
-        (self.packing.header.channels <= 2).then_some(&self.packing)
-    }
-
-    fn block_bytes(&self, blocks: Range<usize>) -> Option<u64> {
-        let (from, _) = self.group(blocks.start)?;
-        let (_, to) = self.group(blocks.end.checked_sub(1)?)?;
-        to.checked_sub(from).map(u64::from)
-    }
-
-    fn read_blocks(&self, blocks: Range<usize>) -> io::Result<(Vec<u8>, Vec<u32>)> {
-        let last = blocks.end.saturating_sub(1);
-        let (Some((from, _)), Some((_, to))) = (self.group(blocks.start), self.group(last)) else {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        };
-        let mut bytes = vec![0; (to - from) as usize];
-        self.region.read_at(
-            u64::from(self.packing.header.data_offset) + u64::from(from),
-            &mut bytes,
-        )?;
-        let starts = blocks
-            .map(|i| self.group(i).map_or(0, |(start, _)| start - from))
-            .chain([to - from])
-            .collect();
-        Ok((bytes, starts))
     }
 }
 
@@ -1118,37 +943,49 @@ mod tests {
     }
 
     #[test]
-    fn ncw_decodes_the_frames_asked_for_at_any_offset() {
-        let pcm: Vec<i32> = (0..1500).flat_map(|i| [i * 3, -i * 3]).collect();
-        let spec = ncw::PcmSpec {
-            channels: 2,
-            bits_per_sample: 16,
-            sample_rate: 48_000,
-        };
-        let bytes = ncw::encode_pcm(&pcm, spec, ncw::StereoMode::Direct).unwrap();
-        let mut monolith = vec![0xAA; 100];
-        monolith.extend(&bytes);
-        let path = temp("a.ncw", &monolith);
-        let s = sample(path, 100, Some(bytes.len() as u64), 1500);
-        let (source, fmt) = open(&s).unwrap();
-        assert_eq!(
-            fmt,
-            SampleFmt {
-                encoding: Encoding::I16,
-                channels: 2
-            }
-        );
-        let mut out = vec![0; 10 * 4];
-        source.read(1020, &mut out).unwrap();
-        let first = i16::from_le_bytes([out[0], out[1]]);
-        let right = i16::from_le_bytes([out[2], out[3]]);
-        assert_eq!(
-            (first, right),
-            (3060, -3060),
-            "frame 1020 crosses no block edge wrongly"
-        );
-        let last = i16::from_le_bytes([out[36], out[37]]);
-        assert_eq!(last, 3 * 1029);
+    fn zero_sample_rate_wav_returns_error() {
+        let mut wav = b"RIFF\0\0\0\0WAVE".to_vec();
+        wav.extend(b"fmt ");
+        wav.extend(16u32.to_le_bytes());
+        wav.extend(1u16.to_le_bytes()); // PCM
+        wav.extend(2u16.to_le_bytes()); // 2ch
+        wav.extend(0u32.to_le_bytes()); // rate = 0 (hostile!)
+        wav.extend(0u32.to_le_bytes()); // byte rate
+        wav.extend(4u16.to_le_bytes()); // block align
+        wav.extend(16u16.to_le_bytes()); // bits
+        wav.extend(b"data");
+        wav.extend(8u32.to_le_bytes());
+        wav.extend([0u8; 8]);
+        let path = temp("zero_rate.wav", &wav);
+        let err = describe(&path).expect_err("WAV with rate == 0 must return Err");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let mut s = sample(path, 0, None, 2);
+        s.rate = 0;
+        let err_open = open(&s)
+            .err()
+            .expect("open() with effective rate == 0 must return Err");
+        assert_eq!(err_open.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn corrupt_flac_claiming_huge_frames_returns_error_without_oom() {
+        let mut flac = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/data/ramp-16-stereo.flac"
+        ))
+        .unwrap();
+        // Patch FLAC STREAMINFO total_samples (36-bit field at bytes 21..26:
+        // low 4 bits of byte 21 + bytes 22..26) to the maximum 36-bit value
+        // (~68.7 billion frames) inside a tiny ~25 KB file.
+        assert_eq!(&flac[..4], b"fLaC");
+        flac[21] |= 0x0F;
+        flac[22] = 0xFF;
+        flac[23] = 0xFF;
+        flac[24] = 0xFF;
+        flac[25] = 0xFF;
+        let path = temp("huge_frames.flac", &flac);
+        let err = describe(&path).expect_err("corrupt FLAC claiming huge frames must return Err");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]
@@ -1214,12 +1051,12 @@ mod tests {
         let mut bank = vec![0xAA; 100];
         bank.extend(&flac);
         let path = temp("ramp-seq.ufs", &bank);
-        Region {
-            file: Arc::new(File::open(path).unwrap()),
-            base: 100,
-            len: flac.len() as u64,
-            keystream: None,
-        }
+        ByteRegion::new(
+            Arc::new(File::open(path).unwrap()),
+            100,
+            flac.len() as u64,
+            None,
+        )
     }
 
     /// Checks `out` (16-bit stereo) against the ramp: frame n is [n, -n].

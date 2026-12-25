@@ -147,6 +147,7 @@ pub(crate) fn is_multi_stream(chunks: &KontaktChunks) -> bool {
 /// # Errors
 /// When the file is not a multi or bank this can read.
 pub fn load(path: &Path, only: Option<u16>, installs: &[PathBuf]) -> Result<Multi, Error> {
+    crate::register_codecs();
     let (chunks, monolith, encrypted) = container::opened(path)?;
     from_chunks(path, &chunks, monolith, encrypted, only, installs)
 }

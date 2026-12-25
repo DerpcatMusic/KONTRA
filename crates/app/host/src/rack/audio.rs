@@ -152,12 +152,100 @@ fn alloc_buffers(
     )
 }
 
-/// Sends `value` into a return ring, waking control on success or counting a drop.
+/// Fixed capacity of the pre-allocated audio-side overflow buffer for
+/// heap-owning return payloads when an audio->control ring is momentarily full.
+/// Prevents any `Box<Engine>` / `Box<Capture>` / `Box<EffectRack>` / `Arc`
+/// drop from running on the audio thread.
+const PENDING_RETURNS_CAP: usize = 64;
+
+/// A heap-owning return payload deferred off the audio-thread drop path until
+/// its audio->control ring has room.
+enum PendingReturn {
+    Retired(Box<Engine>),
+    Captured(Box<Capture>),
+    Recalled(Box<super::command::Recalling>),
+    Filed(usize, u64, Box<kontra_engine::files::FileReply>),
+    ZonesDone(Box<super::requests::ZoneSwap>),
+    Units(Box<Option<kontra_engine::Prepared>>),
+    Sounds(Box<Option<(usize, ir::Effect)>>),
+    Typed(Box<Text>),
+    Looks(Box<crate::view::LookFrame>),
+    EditFrames(Box<kontra_engine::edit::EditFrame>),
+    RetiredGroups(Box<super::command::GroupSwap>),
+    RetiredScripts(Box<super::command::ScriptSwap>),
+    RetiredRacks(Box<EffectRack>),
+}
+
+/// Attempts to send `item` into its corresponding return ring without blocking
+/// or dropping on failure.
+fn try_send_pending(channels: &Channels, item: PendingReturn) -> Result<(), PendingReturn> {
+    match item {
+        PendingReturn::Retired(v) => channels.retired.send(v).map_err(PendingReturn::Retired),
+        PendingReturn::Captured(v) => channels.captured.send(v).map_err(PendingReturn::Captured),
+        PendingReturn::Recalled(v) => channels.recalled.send(v).map_err(PendingReturn::Recalled),
+        PendingReturn::Filed(p, g, v) => channels
+            .filed
+            .send((p, g, v))
+            .map_err(|(p, g, v)| PendingReturn::Filed(p, g, v)),
+        PendingReturn::ZonesDone(v) => channels
+            .zones
+            .done
+            .send(v)
+            .map_err(PendingReturn::ZonesDone),
+        PendingReturn::Units(v) => channels.units.send(v).map_err(PendingReturn::Units),
+        PendingReturn::Sounds(v) => channels.sounds.send(v).map_err(PendingReturn::Sounds),
+        PendingReturn::Typed(v) => channels.typed.send(v).map_err(PendingReturn::Typed),
+        PendingReturn::Looks(v) => channels.looks.send(v).map_err(PendingReturn::Looks),
+        PendingReturn::EditFrames(v) => channels
+            .edit_frames
+            .send(v)
+            .map_err(PendingReturn::EditFrames),
+        PendingReturn::RetiredGroups(v) => channels
+            .retired_groups
+            .send(v)
+            .map_err(PendingReturn::RetiredGroups),
+        PendingReturn::RetiredScripts(v) => channels
+            .retired_scripts
+            .send(v)
+            .map_err(PendingReturn::RetiredScripts),
+        PendingReturn::RetiredRacks(v) => channels
+            .retired_racks
+            .send(v)
+            .map_err(PendingReturn::RetiredRacks),
+    }
+}
+
+/// Sends a heap-owning return payload into its audio->control ring, or stashes
+/// it in the pre-allocated `pending_returns` overflow buffer so the audio thread
+/// never drops `Box<Engine>`, `Plan`, `EffectRack`, or `Arc` handles on overflow.
+fn send_pending_split(
+    channels: &Channels,
+    pending_returns: &mut [Option<PendingReturn>],
+    pending_return_count: &mut usize,
+    dropped: &mut u64,
+    item: PendingReturn,
+) {
+    match try_send_pending(channels, item) {
+        Ok(()) => channels.wake_tick.store(true, Ordering::Release),
+        Err(overflow) => {
+            if let Some(slot) = pending_returns.iter_mut().find(|s| s.is_none()) {
+                *slot = Some(overflow);
+                *pending_return_count += 1;
+                channels.wake_tick.store(true, Ordering::Release);
+            } else {
+                *dropped += 1;
+                drop(overflow);
+            }
+        }
+    }
+}
+
+/// Sends a `Copy` scalar value (guaranteed no heap drop) into a return ring,
+/// waking control on success or counting a drop.
 #[inline]
-fn send_return<T>(ring: &Ring<T>, wake: &AtomicBool, dropped: &mut u64, value: T) {
-    if let Err(v) = ring.send(value) {
+fn send_return_copy<T: Copy>(ring: &Ring<T>, wake: &AtomicBool, dropped: &mut u64, value: T) {
+    if ring.send(value).is_err() {
         *dropped += 1;
-        drop(v);
     } else {
         wake.store(true, Ordering::Release);
     }
@@ -653,6 +741,12 @@ pub struct RackAudio {
     /// Bitmask of host-active stereo output pairs (`bit i` = `st.(i+1)` active).
     /// Direct channels whose bit is 0 fold cleanly into Master.
     active_outputs_mask: u16,
+    /// Pre-allocated overflow buffer holding heap-owning return payloads whose
+    /// audio->control ring was momentarily full, so they are flushed on a later
+    /// block instead of being dropped on the audio thread.
+    pending_returns: Box<[Option<PendingReturn>]>,
+    /// Number of occupied slots in `pending_returns` (O(1) empty fast-path).
+    pending_return_count: usize,
 }
 
 const _: () = assert!(
@@ -717,6 +811,50 @@ impl RackAudio {
             master_fx: None,
             master_buf: vec![[0.0; 2]; block].into_boxed_slice(),
             active_outputs_mask: u16::MAX,
+            pending_returns: (0..PENDING_RETURNS_CAP)
+                .map(|_| None)
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            pending_return_count: 0,
+        }
+    }
+
+    /// Sends a heap-owning return payload to control, or parks it in the
+    /// pre-allocated `pending_returns` buffer so the audio thread never drops
+    /// `Box<Engine>`, `Plan`, `EffectRack`, or `Arc` handles on ring overflow.
+    fn send_pending(&mut self, item: PendingReturn) {
+        send_pending_split(
+            &self.channels,
+            &mut self.pending_returns,
+            &mut self.pending_return_count,
+            &mut self.dropped,
+            item,
+        );
+    }
+
+    /// Flushes any deferred return payloads back into their audio->control rings
+    /// (O(1) when empty, zero allocations).
+    fn flush_pending_returns(&mut self) {
+        if self.pending_return_count == 0 {
+            return;
+        }
+        let mut sent_any = false;
+        for slot in &mut self.pending_returns {
+            let Some(item) = slot.take() else {
+                continue;
+            };
+            match try_send_pending(&self.channels, item) {
+                Ok(()) => {
+                    self.pending_return_count = self.pending_return_count.saturating_sub(1);
+                    sent_any = true;
+                }
+                Err(still_full) => {
+                    *slot = Some(still_full);
+                }
+            }
+        }
+        if sent_any || self.pending_return_count > 0 {
+            self.channels.wake_tick.store(true, Ordering::Release);
         }
     }
 
@@ -908,7 +1046,7 @@ impl RackAudio {
             if self.channels.cc_learn_armed.load(Ordering::Relaxed)
                 && self.channels.cc_learn_armed.swap(false, Ordering::AcqRel)
             {
-                send_return(
+                send_return_copy(
                     &self.channels.cc_learned,
                     &self.channels.wake_tick,
                     &mut self.dropped,
@@ -1027,6 +1165,7 @@ impl RackAudio {
         };
         let frames = frames.min(self.scratch.len());
         self.ui_scripts_ns = 0;
+        self.flush_pending_returns();
         self.apply_commands();
         self.read_captures(frames);
         let commands = if profiling {
@@ -1168,7 +1307,7 @@ impl RackAudio {
                             }
                         }
                         if let Some(prog) = last_pc {
-                            send_return(
+                            send_return_copy(
                                 &self.channels.program_changes,
                                 &self.channels.wake_tick,
                                 &mut self.dropped,
@@ -1292,7 +1431,7 @@ impl RackAudio {
                             }
                         }
                         if let Some(prog) = last_pc {
-                            send_return(
+                            send_return_copy(
                                 &self.channels.program_changes,
                                 &self.channels.wake_tick,
                                 &mut self.dropped,
@@ -1598,11 +1737,12 @@ impl RackAudio {
                 && let Some(mut pending) = finished.recalling.take()
             {
                 pending.recalling.engine = Some(finished.engine);
-                send_return(
-                    &self.channels.recalled,
-                    &self.channels.wake_tick,
+                send_pending_split(
+                    &self.channels,
+                    &mut self.pending_returns,
+                    &mut self.pending_return_count,
                     &mut self.dropped,
-                    pending.recalling,
+                    PendingReturn::Recalled(pending.recalling),
                 );
             }
         }
@@ -1961,25 +2101,31 @@ impl RackAudio {
             return false;
         }
         let ch = &self.channels;
+        let pending_room = self.pending_return_count + 2 <= self.pending_returns.len();
         match cmd {
-            Command::Install { .. } => ch.retired.room() >= 1 && !ch.recalled.is_full(),
+            Command::Install { .. } => {
+                pending_room && ch.retired.room() >= 1 && !ch.recalled.is_full()
+            }
             Command::Remove { .. } | Command::Recall(_) => {
-                ch.retired.room() >= RETIRES && !ch.recalled.is_full()
+                pending_room && ch.retired.room() >= RETIRES && !ch.recalled.is_full()
             }
-            Command::Multi(_) => !ch.retired.is_full(),
-            Command::Zones { .. } => !ch.zones.done.is_full(),
-            Command::Effect { .. } => !ch.units.is_full(),
-            Command::File { .. } => !ch.filed.is_full(),
+            Command::Multi(_) => pending_room && !ch.retired.is_full(),
+            Command::Zones { .. } => pending_room && !ch.zones.done.is_full(),
+            Command::Effect { .. } => pending_room && !ch.units.is_full(),
+            Command::File { .. } => pending_room && !ch.filed.is_full(),
             Command::Capture(c) => {
-                self.capturing.get(c.part).is_none_or(Option::is_none) || !ch.captured.is_full()
+                self.capturing.get(c.part).is_none_or(Option::is_none)
+                    || (pending_room && !ch.captured.is_full())
             }
-            Command::Look(_) => !ch.looks.is_full(),
-            Command::ReadEdit(_) => !ch.edit_frames.is_full(),
-            Command::SwapGroup(_) => !ch.retired_groups.is_full(),
-            Command::SwapScript(_) => !ch.retired_scripts.is_full(),
-            Command::ConsoleFxSwap { .. } => !ch.retired_racks.is_full(),
-            Command::Sound { .. } => !ch.sounds.is_full(),
-            Command::ControlText { .. } | Command::DropItem { .. } => !ch.typed.is_full(),
+            Command::Look(_) => pending_room && !ch.looks.is_full(),
+            Command::ReadEdit(_) => pending_room && !ch.edit_frames.is_full(),
+            Command::SwapGroup(_) => pending_room && !ch.retired_groups.is_full(),
+            Command::SwapScript(_) => pending_room && !ch.retired_scripts.is_full(),
+            Command::ConsoleFxSwap { .. } => pending_room && !ch.retired_racks.is_full(),
+            Command::Sound { .. } => pending_room && !ch.sounds.is_full(),
+            Command::ControlText { .. } | Command::DropItem { .. } => {
+                pending_room && !ch.typed.is_full()
+            }
             Command::Control { .. }
             | Command::ControlDrop { .. }
             | Command::Widget { .. }
@@ -2050,11 +2196,6 @@ impl RackAudio {
     }
 
     fn execute_command(&mut self, command: Command) {
-        macro_rules! ret {
-            ($ring:expr, $val:expr) => {
-                send_return(&$ring, &self.channels.wake_tick, &mut self.dropped, $val)
-            };
-        }
         match command {
             Command::Install {
                 part,
@@ -2081,7 +2222,7 @@ impl RackAudio {
                             .map_or(1.0, |r| r.left as f32 / r.total.max(1) as f32);
                         self.enqueue_fading(old, scale);
                         if let Some(pending) = superseded_recall {
-                            ret!(self.channels.recalled, pending.recalling);
+                            self.send_pending(PendingReturn::Recalled(pending.recalling));
                         }
                     }
                 } else {
@@ -2100,7 +2241,7 @@ impl RackAudio {
                     }
                     p.persist_after_process = true;
                 }
-                ret!(self.channels.zones.done, swap);
+                self.send_pending(PendingReturn::ZonesDone(swap));
             }
             Command::Unpurged {
                 part,
@@ -2122,7 +2263,7 @@ impl RackAudio {
                 {
                     *unit = Some(p.engine.install(new));
                 }
-                ret!(self.channels.units, unit);
+                self.send_pending(PendingReturn::Units(unit));
             }
             Command::Recall(mut recalling) => {
                 let (part, generation, fade) = (recalling.part, recalling.generation, self.fade);
@@ -2130,7 +2271,7 @@ impl RackAudio {
                     if let Some(mut prev) = p.recalling.take() {
                         let old = std::mem::replace(&mut prev.recalling, recalling);
                         p.recalling = Some(prev);
-                        ret!(self.channels.recalled, old);
+                        self.send_pending(PendingReturn::Recalled(old));
                     } else if (!p.mix.silent || p.cur_l != 0.0 || p.cur_r != 0.0)
                         && (p.audible || p.engine.active_voices() > 0)
                     {
@@ -2143,10 +2284,10 @@ impl RackAudio {
                         if let Some(p) = self.parts.get_mut(part).and_then(Option::take) {
                             recalling.engine = Some(p.engine);
                         }
-                        ret!(self.channels.recalled, recalling);
+                        self.send_pending(PendingReturn::Recalled(recalling));
                     }
                 } else {
-                    ret!(self.channels.recalled, recalling);
+                    self.send_pending(PendingReturn::Recalled(recalling));
                 }
             }
             Command::File {
@@ -2158,7 +2299,7 @@ impl RackAudio {
                     p.engine.file_done(&mut reply);
                     self.mark_part_dirty(part);
                 }
-                ret!(self.channels.filed, (part, generation, reply));
+                self.send_pending(PendingReturn::Filed(part, generation, reply));
             }
             Command::Remove { part, generation } => {
                 if let Some(mut old) = self
@@ -2173,13 +2314,13 @@ impl RackAudio {
                         .map_or(1.0, |r| r.left as f32 / r.total.max(1) as f32);
                     self.enqueue_fading(old, scale);
                     if let Some(pending) = superseded_recall {
-                        ret!(self.channels.recalled, pending.recalling);
+                        self.send_pending(PendingReturn::Recalled(pending.recalling));
                     }
                 }
             }
             Command::Multi(engine) => {
                 if let Some(old) = std::mem::replace(&mut self.multi, engine) {
-                    ret!(self.channels.retired, old);
+                    self.send_pending(PendingReturn::Retired(old));
                 }
             }
             Command::Mix {
@@ -2279,20 +2420,10 @@ impl RackAudio {
                 };
                 if let Some(slot) = slot {
                     if let Some(old) = std::mem::replace(slot, rack) {
-                        send_return(
-                            &self.channels.retired_racks,
-                            &self.channels.wake_tick,
-                            &mut self.dropped,
-                            old,
-                        );
+                        self.send_pending(PendingReturn::RetiredRacks(old));
                     }
                 } else if let Some(unused) = rack {
-                    send_return(
-                        &self.channels.retired_racks,
-                        &self.channels.wake_tick,
-                        &mut self.dropped,
-                        unused,
-                    );
+                    self.send_pending(PendingReturn::RetiredRacks(unused));
                 }
             }
             Command::ConsoleFxBypass {
@@ -2342,7 +2473,7 @@ impl RackAudio {
             }
             Command::Capture(c) => match self.capturing.get_mut(c.part) {
                 Some(slot @ None) => *slot = Some(c),
-                _ => ret!(self.channels.captured, c),
+                _ => self.send_pending(PendingReturn::Captured(c)),
             },
             Command::Look(mut frame) => {
                 let mut overflowed = false;
@@ -2369,7 +2500,7 @@ impl RackAudio {
                         cell.store(epoch, Ordering::Release);
                     }
                 }
-                ret!(self.channels.looks, frame);
+                self.send_pending(PendingReturn::Looks(frame));
             }
             Command::Sound {
                 part,
@@ -2382,7 +2513,7 @@ impl RackAudio {
                 if let Some(p) = self.live_part_mut(part, generation) {
                     p.engine.set_group_sound(group, envelope, edit);
                 }
-                ret!(self.channels.sounds, insert);
+                self.send_pending(PendingReturn::Sounds(insert));
             }
             Command::Control {
                 part,
@@ -2428,7 +2559,7 @@ impl RackAudio {
                         }
                     }
                 });
-                ret!(self.channels.typed, text);
+                self.send_pending(PendingReturn::Typed(text));
             }
             Command::DropItem {
                 part,
@@ -2440,7 +2571,7 @@ impl RackAudio {
                 if let Some(p) = self.live_part_mut(part, generation) {
                     p.engine.drop_item(first, kind, *text);
                 }
-                ret!(self.channels.typed, text);
+                self.send_pending(PendingReturn::Typed(text));
             }
             Command::ControlDrop {
                 part,
@@ -2535,7 +2666,7 @@ impl RackAudio {
                     frame.ui_epoch = p.ui_epoch;
                     p.engine.fill_edit_frame(&mut frame);
                 }
-                ret!(self.channels.edit_frames, frame);
+                self.send_pending(PendingReturn::EditFrames(frame));
             }
             Command::SwapGroup(mut swap) => {
                 let (part, generation, group) = (swap.part, swap.generation, swap.group);
@@ -2546,7 +2677,7 @@ impl RackAudio {
                 if changed {
                     self.mark_part_dirty(part);
                 }
-                ret!(self.channels.retired_groups, swap);
+                self.send_pending(PendingReturn::RetiredGroups(swap));
             }
             Command::SwapScript(mut swap) => {
                 let (part, generation, slot) = (swap.part, swap.generation, swap.slot);
@@ -2557,7 +2688,7 @@ impl RackAudio {
                 if changed {
                     self.mark_part_dirty(part);
                 }
-                ret!(self.channels.retired_scripts, swap);
+                self.send_pending(PendingReturn::RetiredScripts(swap));
             }
         }
     }
@@ -2596,6 +2727,7 @@ impl RackAudio {
     /// Moves a replaced or removed engine into the pre-allocated rack-level
     /// fading pool so all its stems fade out smoothly at its frozen stereo gains.
     fn enqueue_fading(&mut self, old: Playing, extra_scale: f32) {
+        self.flush_pending_returns();
         let scale = extra_scale.clamp(0.0, 1.0);
         let (cur_l, cur_r) = (old.cur_l * scale, old.cur_r * scale);
         if (cur_l == 0.0 && cur_r == 0.0) || (!old.audible && old.engine.active_voices() == 0) {
@@ -2615,8 +2747,7 @@ impl RackAudio {
                             total: 1,
                         });
                     } else {
-                        self.dropped += 1;
-                        drop(engine);
+                        self.send_pending(PendingReturn::Retired(engine));
                     }
                 }
             }
@@ -2696,31 +2827,16 @@ impl RackAudio {
         if let Some(slot) = self.fading.get_mut(victim_idx)
             && let Some(evicted) = slot.replace(entry)
         {
-            send_return(
-                &self.channels.retired,
-                &self.channels.wake_tick,
-                &mut self.dropped,
-                evicted.engine,
-            );
+            self.send_pending(PendingReturn::Retired(evicted.engine));
         }
     }
 
     fn retire(&mut self, old: Option<Playing>) {
         if let Some(mut p) = old {
             if let Some(pending) = p.recalling.take() {
-                send_return(
-                    &self.channels.recalled,
-                    &self.channels.wake_tick,
-                    &mut self.dropped,
-                    pending.recalling,
-                );
+                self.send_pending(PendingReturn::Recalled(pending.recalling));
             }
-            send_return(
-                &self.channels.retired,
-                &self.channels.wake_tick,
-                &mut self.dropped,
-                p.engine,
-            );
+            self.send_pending(PendingReturn::Retired(p.engine));
         }
     }
 }
@@ -3640,5 +3756,63 @@ end on
             wakes_mut > 0,
             "UI-mutating on listener must wake Tick immediately"
         );
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    fn enqueue_fading_overflow_defers_engine_return_without_audio_drop() {
+        use super::{Engine, FadingOut, Mix, Playing};
+        use std::sync::Arc;
+
+        let store = kontra_stream::Store::new(kontra_stream::StoreConfig::DEFAULT).expect("store");
+        let (rack, mut audio) = crate::rack::Rack::new(48_000, store, 256);
+        let client = rack.store.client();
+        let mk_engine = || {
+            Box::new(Engine::new(
+                Arc::new(kontra_engine::Plan::new(Vec::new(), 8)),
+                client.clone(),
+                48_000,
+            ))
+        };
+
+        // Fill the retired ring completely.
+        let mut ring_fill = 0usize;
+        while audio.channels.retired.send(mk_engine()).is_ok() {
+            ring_fill += 1;
+        }
+        assert!(ring_fill > 0);
+        // Fill every fading pool slot so both fast paths are exhausted.
+        for slot in &mut audio.fading {
+            *slot = Some(FadingOut {
+                engine: mk_engine(),
+                cur_l: 0.0,
+                cur_r: 0.0,
+                output: 0,
+                stems: 1,
+                left: 0,
+                total: 1,
+            });
+        }
+        // Enqueue another silent engine: must stash into `pending_returns` instead of dropping.
+        let overflow = Playing::new(mk_engine(), Mix::DEFAULT, 1, 0, 1);
+        audio.enqueue_fading(overflow, 0.0);
+        assert_eq!(
+            audio.dropped, 0,
+            "overflow engine must not be dropped on audio thread"
+        );
+        assert_eq!(
+            audio.pending_return_count, 1,
+            "overflow engine must wait in pending_returns"
+        );
+
+        // Drain one slot from `retired` (simulating control thread), then process one block:
+        // `flush_pending_returns()` must deliver the deferred engine cleanly.
+        assert!(audio.channels.retired.recv().is_some());
+        audio.process(64, &[]);
+        assert_eq!(
+            audio.pending_return_count, 0,
+            "deferred engine must flush once ring has room"
+        );
+        assert_eq!(audio.dropped, 0);
     }
 }

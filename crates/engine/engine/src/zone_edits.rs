@@ -392,44 +392,55 @@ impl Engine {
         self.zone_edits.clear();
     }
 
-    /// Swaps `plan` (this plan with `edits` applied, each with whether it
-    /// took) in, leaving the old one in `plan`, and completes their async
-    /// ids. Kontakt 8.13.1 (render rig, probes/zonepar): a sounding voice
-    /// whose zone changes group stops, a short fade; one whose keys change
-    /// plays on. A plan whose zones differ in number is refused and stays in
-    /// `plan`. No allocation.
+    /// Swaps `plan` in (leaving the old one in `plan`) and completes `edits`'s async ids.
+    /// Supports zone edits, additions, and deletions; never allocates or calls `Arc::make_mut`.
     pub fn swap_plan(&mut self, plan: &mut Arc<Plan>, edits: &[(ZoneEdit, bool)]) {
-        // Zones only ever join at the end (a group loaded), so every index a
-        // voice holds still names its zone.
-        let same = plan.zones.len() >= self.plan.zones.len();
-        if same {
-            let fade = self.fade_frames();
-            // A voice whose zone changed group, or got another sample
-            // (`set_sample` on a user zone), stops.
-            let place = |p: &Plan, zone: usize| {
-                p.zones
-                    .get(zone)
-                    .map(|z| (z.group, Arc::as_ptr(&z.region.sample)))
-            };
-            for i in 0..self.voices.len() {
-                let moved = self.voices.get(i).is_some_and(|s| {
-                    s.voice.is_active() && place(&self.plan, s.zone) != place(plan, s.zone)
-                });
-                if moved {
-                    self.steal(i, fade);
-                }
+        self.apply_plan_swap(plan, None, edits);
+    }
+
+    /// Atomically swaps `plan` and an off-thread `zone_index`, returning the old `Arc`s in place.
+    pub fn swap_plan_with_index(
+        &mut self,
+        plan: &mut Arc<Plan>,
+        zone_index: &mut Arc<crate::plan::ZoneIndex>,
+        edits: &[(ZoneEdit, bool)],
+    ) {
+        self.apply_plan_swap(plan, Some(zone_index), edits);
+    }
+
+    fn apply_plan_swap(
+        &mut self,
+        plan: &mut Arc<Plan>,
+        zone_index: Option<&mut Arc<crate::plan::ZoneIndex>>,
+        edits: &[(ZoneEdit, bool)],
+    ) {
+        let fade = self.fade_frames();
+        let place = |p: &Plan, z: usize| {
+            p.zones
+                .get(z)
+                .map(|z| (z.group, Arc::as_ptr(&z.region.sample)))
+        };
+        for i in 0..self.voices.len() {
+            if self.voices.get(i).is_some_and(|s| {
+                s.voice.is_active() && place(&self.plan, s.zone) != place(plan, s.zone)
+            }) {
+                self.steal(i, fade);
             }
-            std::mem::swap(&mut self.plan, plan);
-            self.group_slots.invalidate();
-            Arc::make_mut(&mut self.zone_index).refresh(&self.plan.zones);
-            self.release_zones = self
-                .plan
-                .zones
-                .iter()
-                .any(|z| z.trigger == crate::Trigger::Release);
         }
+        std::mem::swap(&mut self.plan, plan);
+        self.group_slots.invalidate();
+        if let Some(next_index) = zone_index {
+            std::mem::swap(&mut self.zone_index, next_index);
+        } else if let Some(index) = Arc::get_mut(&mut self.zone_index) {
+            index.refresh_rt(&self.plan.zones);
+        }
+        self.release_zones = self
+            .plan
+            .zones
+            .iter()
+            .any(|z| z.trigger == crate::Trigger::Release);
         for &(e, took) in edits {
-            self.queue_async(e.script, e.id, Exit::from(same && took));
+            self.queue_async(e.script, e.id, Exit::from(took));
         }
     }
 
@@ -465,5 +476,120 @@ impl Engine {
         if let Some(n) = self.zone_refused.get_mut(usize::from(script)) {
             *n = n.saturating_add(1);
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use std::sync::Arc;
+
+    use kontra_stream::{BlobKey, Encoding, MemSource, SampleFmt, Store, StoreConfig};
+    use kontra_voice::Region;
+
+    use crate::{Engine, Event, HostNote, Plan, SampleTime, Timed, Zone};
+
+    fn make_zone(store: &mut Store, tag: &str, key: u8) -> Zone {
+        let fmt = SampleFmt {
+            encoding: Encoding::F32,
+            channels: 1,
+        };
+        let pcm: Vec<u8> = (0..4096).flat_map(|_| 0.5f32.to_le_bytes()).collect();
+        let blob = BlobKey {
+            file: tag.into(),
+            offset: 0,
+            fmt,
+        };
+        let sample = store
+            .load(
+                &blob,
+                Arc::new(MemSource::new(fmt, pcm)),
+                4096,
+                std::slice::from_ref(&(0..4096)),
+            )
+            .expect("loaded");
+        let region = Region {
+            sample,
+            start: 0,
+            end: 4096,
+            loops: None,
+            mix: None,
+            table: None,
+            reverse: false,
+        };
+        let mut zone = Zone::new(region, key, 48_000);
+        zone.keys = key..=key;
+        zone
+    }
+
+    fn note_on(key: u8) -> Timed<Event> {
+        Timed {
+            at: SampleTime(0),
+            body: Event::NoteOn {
+                note: HostNote {
+                    port: 0,
+                    channel: 0,
+                    key,
+                    id: -1,
+                    clap: true,
+                },
+                velocity: 1.0,
+                tune: 0.0,
+            },
+        }
+    }
+
+    #[test]
+    fn swap_plan_allows_zone_deletion_and_keeps_zone_index_listed() {
+        let mut store = Store::new(StoreConfig::DEFAULT).expect("store");
+        let z0 = make_zone(&mut store, "del-z0", 60);
+        let z1 = make_zone(&mut store, "del-z1", 62);
+        let plan = Arc::new(Plan::new(vec![z0.clone(), z1], 16));
+        let mut engine = Engine::new(plan, store.client(), 48_000);
+        let mut out = vec![[0.0; 2]; 128];
+
+        // Trigger voice on zone 1 (key 62), then delete zone 1 via swap_plan.
+        engine.process(&mut out, &[note_on(62)]);
+        assert_eq!(engine.active_voices(), 1);
+
+        let mut shrunk = Arc::new(Plan::new(vec![z0], 16));
+        engine.swap_plan(&mut shrunk, &[]);
+        assert_eq!(engine.plan().zones.len(), 1);
+        assert!(
+            engine.zone_index.is_listed(),
+            "zone deletion must preserve listed == true"
+        );
+        // Active voice on deleted zone fades out cleanly without panicking.
+        for _ in 0..8 {
+            engine.process(&mut out, &[]);
+        }
+        // Key 62 no longer starts a voice; key 60 still matches via O(1) listed lookup.
+        engine.process(&mut out, &[note_on(62)]);
+        assert_eq!(engine.active_voices(), 0);
+        engine.process(&mut out, &[note_on(60)]);
+        assert_eq!(engine.active_voices(), 1);
+    }
+
+    #[test]
+    fn swap_plan_with_index_swaps_atomically_without_dropping_old_index() {
+        let mut store = Store::new(StoreConfig::DEFAULT).expect("store");
+        let z0 = make_zone(&mut store, "swi-z0", 60);
+        let z1 = make_zone(&mut store, "swi-z1", 64);
+        let plan0 = Arc::new(Plan::new(vec![z0.clone()], 16));
+        let mut engine = Engine::new(plan0, store.client(), 48_000);
+        let old_idx_ptr = Arc::as_ptr(&engine.zone_index);
+
+        let mut plan1 = Arc::new(Plan::new(vec![z0, z1], 16));
+        let mut idx1 = Arc::new(crate::plan::ZoneIndex::new(&plan1.zones));
+        let new_idx_ptr = Arc::as_ptr(&idx1);
+        engine.swap_plan_with_index(&mut plan1, &mut idx1, &[]);
+
+        // Engine now holds the pre-built index; caller received the old Arc<ZoneIndex> for off-thread drop.
+        assert_eq!(Arc::as_ptr(&engine.zone_index), new_idx_ptr);
+        assert_eq!(Arc::as_ptr(&idx1), old_idx_ptr);
+        assert!(engine.zone_index.is_listed());
+        let mut out = vec![[0.0; 2]; 64];
+        engine.process(&mut out, &[note_on(64)]);
+        assert_eq!(engine.active_voices(), 1);
     }
 }

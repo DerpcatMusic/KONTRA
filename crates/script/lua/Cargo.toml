@@ -16,5 +16,9 @@ mlua = { version = "=0.12.2", features = ["luau", "send"] }
 rlsf = "0.2.3"
 
 [features]
-# Leave the global allocator to the binary (the host's heap example).
+# Opt-in routing global allocator for standalone binaries/cdylibs that want
+# Luau's allocations routed through `alloc::Routed` instead of installing their
+# own `#[global_allocator]`. Off by default so library embedders are never hijacked.
+routed-allocator = []
+# Legacy opt-out flag kept as a no-op for downstream feature wiring (e.g. heap-profile).
 system-allocator = []

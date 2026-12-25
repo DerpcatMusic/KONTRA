@@ -1,5 +1,6 @@
 //! What a sample file holds, read from its header: WAV, AIFF/AIFC, FLAC,
-//! NCW or Toontrack `ttpw`.
+//! Ogg/Vorbis, Toontrack `ttpw`, or an external codec registered via
+//! [`crate::SampleCodecRegistry`].
 //! Formats only say where the bytes are; the codec is the file's own.
 
 use std::io;
@@ -23,13 +24,14 @@ pub(crate) enum Layout {
         /// Frames per second; 0 when the header does not say.
         rate: u32,
     },
-    Ncw,
     /// A FLAC stream from the start of the region.
     Flac,
     /// An Ogg/Vorbis stream from the start of the region.
     Ogg,
     /// A Toontrack `ttpw` sample (one sound of an `.obw` bank).
     Ttpw(crate::ttpw::Ttpw),
+    /// Unrecognized built-in header; dispatch to [`crate::SampleCodecRegistry`].
+    Unknown { head: [u8; 120], len: usize },
 }
 
 /// Reads the header through `read(pos, out)` over a region of `size` bytes.
@@ -73,9 +75,7 @@ pub(crate) fn sniff(
                     .min(size.saturating_sub(32));
                 return pcm((32, len), u16::from(channels), 24, (false, false), 0);
             }
-            ncw::NcwHeader::read(&mut head.get(..n).unwrap_or_default())
-                .map_err(|e| invalid(&format!("not WAV, AIFF, FLAC, OGG or NCW: {e}")))?;
-            Ok(Layout::Ncw)
+            Ok(Layout::Unknown { head, len: n })
         }
     }
 }

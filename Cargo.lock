@@ -1586,6 +1586,7 @@ dependencies = [
  "kontra-law",
  "kontra-params",
  "kontra-stream",
+ "ncw",
  "ni-file",
  "roxmltree",
  "thiserror 2.0.21",
@@ -1888,7 +1889,6 @@ dependencies = [
  "bytemuck",
  "crossbeam-queue",
  "kontra-ir",
- "ncw",
  "rustix",
  "symphonia",
 ]
@@ -1979,6 +1979,7 @@ version = "0.0.0"
 name = "kontra-voice"
 version = "0.0.0"
 dependencies = [
+ "crossbeam-queue",
  "kontra-dsp-core",
  "kontra-stream",
  "moose-dsp",

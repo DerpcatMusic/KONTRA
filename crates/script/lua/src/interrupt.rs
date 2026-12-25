@@ -29,6 +29,36 @@ thread_local! {
     /// just ran out.
     static STEP: Cell<u32> = const { Cell::new(STRIDE) };
     static CAN_YIELD: Cell<bool> = const { Cell::new(true) };
+    /// Audio-mode checkpoint counter and ceiling for zero-alloc timeout unwinding.
+    /// `u32::MAX` disables the C-hook fast timeout (load/control paths use mlua's
+    /// full stack-trace error formatter).
+    static AUDIO_USED: Cell<u32> = const { Cell::new(0) };
+    static AUDIO_LIMIT: Cell<u32> = const { Cell::new(u32::MAX) };
+    /// Set when an audio-mode callback exceeded its checkpoint budget and was
+    /// unwound via zero-alloc `lua_yield` rather than raising a formatted error.
+    static AUDIO_TIMED_OUT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Arms zero-alloc audio-mode checkpoint enforcement for the active resume.
+pub(crate) fn begin_audio_budget(used: u32, limit: u32) {
+    AUDIO_USED.with(|u| u.set(used));
+    AUDIO_LIMIT.with(|l| l.set(limit));
+    AUDIO_TIMED_OUT.with(|t| t.set(false));
+}
+
+/// Disarms audio-mode checkpoint enforcement after a resume ends.
+pub(crate) fn end_audio_budget() {
+    AUDIO_LIMIT.with(|l| l.set(u32::MAX));
+}
+
+/// Returns whether the active audio-mode resume timed out via zero-alloc yield.
+pub(crate) fn is_audio_timed_out() -> bool {
+    AUDIO_TIMED_OUT.with(Cell::get)
+}
+
+/// Takes and clears the audio-mode timeout flag after a resume ends.
+pub(crate) fn take_audio_timeout() -> bool {
+    AUDIO_TIMED_OUT.with(Cell::take)
 }
 
 /// Safepoints per call where Luau cannot yield and the slice is spent.
@@ -76,7 +106,28 @@ unsafe extern "C-unwind" fn strided(state: *mut ffi::lua_State, gc: c_int) {
         return;
     }
     // SAFETY: `state` is the running thread, as Luau passes it.
-    CAN_YIELD.with(|y| y.set(unsafe { ffi::lua_isyieldable(state) } != 0));
+    let yieldable = unsafe { ffi::lua_isyieldable(state) } != 0;
+    CAN_YIELD.with(|y| y.set(yieldable));
+    // Zero-alloc audio-mode runaway guard: unwind via `lua_yield(state, 0)` instead
+    // of entering mlua's `callback_error_ext` (which allocates `Arc`, traceback
+    // `String`, and Lua string objects and would abort if the RT arena is full).
+    let audio_limit = AUDIO_LIMIT.with(Cell::get);
+    if audio_limit != u32::MAX {
+        let already = AUDIO_TIMED_OUT.with(Cell::get);
+        let used = AUDIO_USED.with(|u| {
+            let next = u.get().saturating_add(STEP.with(Cell::get));
+            u.set(next);
+            next
+        });
+        if already || used > audio_limit {
+            AUDIO_TIMED_OUT.with(|t| t.set(true));
+            if yieldable {
+                // SAFETY: `lua_isyieldable(state) != 0` was just verified above.
+                unsafe { ffi::lua_yield(state, 0) };
+                return;
+            }
+        }
+    }
     if let Some(hook) = MLUA.get() {
         // SAFETY: mlua's own interrupt, called as Luau would call it. It
         // counts the safepoints since the last call (`stride`) toward the

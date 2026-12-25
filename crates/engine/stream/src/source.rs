@@ -3,29 +3,74 @@
 
 use std::io;
 use std::ops::Range;
+use std::sync::Arc;
 
-use crate::fmt::{Encoding, SampleFmt};
+use crate::fmt::SampleFmt;
 
-/// How a codec's blocks decode, for pages kept in memory as stored: NCW
-/// blocks of [`ncw::SAMPLES_PER_BLOCK`] frames, one or two channels.
-#[derive(Clone, Debug)]
+/// Frames per compressed block stored in [`crate::sample::Page::Blocks`].
+pub const BLOCK_FRAMES: usize = 512;
+
+/// How decoded `i32` block samples scale to normalized `f32`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BlockScale {
+    /// 16-bit signed PCM (`i16` in low bits, scaled by `2^-15`).
+    I16,
+    /// 24-bit signed PCM (`i32`, scaled by `2^-23`).
+    I24,
+    /// Raw IEEE-754 `f32` bit pattern stored in `i32`.
+    F32Bits,
+    /// Integer PCM scaled by an explicit reciprocal (`v as f32 * scale`).
+    Scaled(f32),
+}
+
+impl BlockScale {
+    /// Converts one decoded `i32` sample to normalized `f32`.
+    #[inline]
+    #[must_use]
+    pub fn value(self, v: i32) -> f32 {
+        match self {
+            Self::I16 => f32::from(v as i16) * (1.0 / 32_768.0),
+            Self::I24 => (v as f32) * (1.0 / 8_388_608.0),
+            Self::F32Bits => f32::from_bits(v as u32),
+            Self::Scaled(inv) => (v as f32) * inv,
+        }
+    }
+}
+
+/// Decodes one stored compressed block of up to [`BLOCK_FRAMES`] stereo/mono frames
+/// into pre-allocated `[[i32; BLOCK_FRAMES]; 2]` buffers on the audio thread (zero alloc).
+pub trait BlockDecoder: Send + Sync {
+    /// Decodes block `block_index` from `encoded` into `out[0]` (left) and `out[1]` (right),
+    /// returning the number of valid frames decoded (at most [`BLOCK_FRAMES`]).
+    fn decode_block(
+        &self,
+        encoded: &[u8],
+        block_index: usize,
+        out: &mut [[i32; BLOCK_FRAMES]; 2],
+    ) -> Option<usize>;
+}
+
+/// How a codec's blocks decode, for pages kept in memory as stored:
+/// blocks of [`BLOCK_FRAMES`] frames, one or two channels.
+#[derive(Clone)]
 pub struct Packing {
-    pub(crate) header: ncw::NcwHeader,
-    pub(crate) format: ncw::SampleFormat,
-    pub(crate) encoding: Encoding,
+    pub decoder: Arc<dyn BlockDecoder>,
+    pub scale: BlockScale,
+}
+
+impl std::fmt::Debug for Packing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Packing")
+            .field("scale", &self.scale)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Packing {
     /// A decoded value as the PCM path would play it.
+    #[inline]
     pub(crate) fn value(&self, v: i32) -> f32 {
-        match (self.encoding, self.format) {
-            (Encoding::I16, _) => f32::from(v as i16) / 32_768.0,
-            (Encoding::I24, _) => v as f32 / 8_388_608.0,
-            (Encoding::F32, ncw::SampleFormat::Float) => f32::from_bits(v as u32),
-            (Encoding::F32, ncw::SampleFormat::Pcm) => {
-                v as f32 / 2f32.powi(i32::from(self.header.bits_per_sample) - 1)
-            }
-        }
+        self.scale.value(v)
     }
 }
 
