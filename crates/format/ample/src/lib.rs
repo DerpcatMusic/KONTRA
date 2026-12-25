@@ -1,5 +1,6 @@
 //! Ample Sound format reader, `.ascf` (`aswv`) streaming decoder, `*_DBConfig.cf`
-//! JUCE-Base64 XML parser, and guitar/bass instrument translator into [`ir::Instrument`].
+//! JUCE-Base64 XML parser, `.a*state` preset loader, and guitar/bass instrument
+//! translator into [`ir::Instrument`].
 
 pub mod ascf;
 pub mod dbconfig;
@@ -8,6 +9,7 @@ pub mod juce_b64;
 pub mod preset;
 pub mod translate;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -20,6 +22,7 @@ use kontra_ir as ir;
 
 use crate::ascf::SAMPLE_RATE_HZ;
 use crate::dbconfig::{AttackMap, DbConfig};
+use crate::preset::Preset;
 use crate::translate::{ConfigLayer, TranslateOptions};
 
 /// Ample Sound format implementation for [`kontra_format::Registry`].
@@ -94,9 +97,7 @@ pub fn load_library(
             attacks,
         });
     }
-    let name = library_dir
-        .file_name()
-        .map_or_else(|| "Ample".to_owned(), |s| s.to_string_lossy().into_owned());
+    let name = unified_library_name(library_dir, &layers);
     Ok(translate::translate_layers(
         name,
         Some(library_dir.to_path_buf()),
@@ -107,8 +108,14 @@ pub fn load_library(
     ))
 }
 
-/// Loads a single `*_DBConfig.cf` (automatically merging a sibling `*Cm_DBConfig.cf`
-/// shared-articulation table when present and disjoint, as in `AGM_Library`).
+/// Loads a `*_DBConfig.cf` as a unified instrument.
+///
+/// When `cf_path` lives inside a multi-perspective library directory (such as
+/// `AGM_Library` with `AGMCm + AGMFg + AGMPk + AGMSt` or `AGVC_Library` with
+/// `AGVCBg + AGVCNk`), all sibling perspectives are merged into one unified
+/// instrument so playing-mode (`fg|pk|st`) switching and dual-pickup blending
+/// work out of the box, and common-only `*Cm_DBConfig.cf` files never load as
+/// standalone Sustain-less noise instruments.
 ///
 /// # Errors
 /// Returns [`Error`] if reading or parsing fails.
@@ -118,12 +125,34 @@ pub fn load_dbconfig(
     notes: &mut Notes,
 ) -> Result<ir::Instrument, Error> {
     let dir = cf_path.parent().unwrap_or_else(|| Path::new("."));
+    let siblings = discover_dbconfigs(dir).unwrap_or_default();
+
+    // Unify multi-perspective directories into one coherent instrument while
+    // honoring the clicked file's playing mode (`fg`/`pk`/`st`) as default.
+    if siblings.len() > 1 {
+        let mut unified_opts = opts.clone();
+        if unified_opts.play_mode.is_none()
+            && let Some(mode) = playing_mode_from_dbconfig_path(cf_path)
+        {
+            unified_opts.play_mode = Some(mode.to_owned());
+        }
+        let mut inst = load_library(dir, &unified_opts, notes)?;
+        inst.source_path = Some(cf_path.to_path_buf());
+        return Ok(inst);
+    }
+
     let primary = dbconfig::load_file(cf_path).map_err(|e| Error::new(cf_path, "dbconfig", e))?;
-    let primary_name = primary.db_name.clone();
+    let primary_name = dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .and_then(|s| {
+            s.strip_suffix("_Library")
+                .or_else(|| s.strip_suffix("_library"))
+        })
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| primary.db_name.clone(), str::to_owned);
     let mut layers = Vec::new();
 
-    // In multi-mic acoustic libraries (e.g. AGM), `*Cm_DBConfig.cf` holds shared
-    // groups (GroupID 0..74) while `*Fg`/`*Pk`/`*St` hold perspective groups (75..103).
     if let Some(common_cf) = find_disjoint_common_sibling(dir, cf_path, &primary)
         && let Ok(common_cfg) = dbconfig::load_file(&common_cf)
     {
@@ -246,11 +275,11 @@ fn load_preset_with_library(
     let loaded_preset =
         preset::load_file(preset_path).map_err(|e| Error::new(preset_path, "preset", e))?;
     let mut opts = base_opts.clone();
-    let hint = loaded_preset.library_hint.clone();
     let preset_name = loaded_preset.name.clone();
+    let lib_dir = find_library_for_preset(preset_path, &loaded_preset, library_roots);
     opts.preset = Some(loaded_preset);
 
-    if let Some(lib_dir) = find_library_for_preset(preset_path, hint.as_deref(), library_roots) {
+    if let Some(lib_dir) = lib_dir {
         let mut inst = load_library(&lib_dir, &opts, notes)?;
         if !preset_name.is_empty() {
             inst.name = preset_name;
@@ -278,40 +307,206 @@ fn load_preset_with_library(
     Ok(inst)
 }
 
-fn find_library_for_preset(
-    preset_path: &Path,
-    hint: Option<&str>,
-    roots: &[PathBuf],
-) -> Option<PathBuf> {
-    let candidates = preset_path
-        .ancestors()
-        .skip(1)
-        .take(4)
-        .map(Path::to_path_buf)
-        .chain(roots.iter().cloned());
-    for dir in candidates {
-        if let Ok(cfs) = discover_dbconfigs(&dir)
-            && !cfs.is_empty()
-        {
-            if let Some(h) = hint {
-                if dir
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.to_ascii_lowercase().contains(&h.to_ascii_lowercase()))
-                    || cfs.iter().any(|c| {
-                        c.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                            n.to_ascii_lowercase().starts_with(&h.to_ascii_lowercase())
-                        })
+/// Extracts `<VALUE name="InstDir" val="..."/>` from sibling `../Configs/*_inst.xml`
+/// when a preset lives inside `~/Documents/Ample Sound/<Product>/Presets*/`.
+fn read_sibling_inst_xml_dir(preset_path: &Path) -> Option<String> {
+    let product_dir = preset_path.parent()?.parent()?;
+    let configs_dir = product_dir.join("Configs");
+    let entries = fs::read_dir(configs_dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_inst_xml = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.to_ascii_lowercase().ends_with("_inst.xml"));
+        if !is_inst_xml {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(doc) = roxmltree::Document::parse(&text) else {
+            continue;
+        };
+        for node in doc.descendants().filter(roxmltree::Node::is_element) {
+            let name_match = node
+                .attributes()
+                .find(|a| a.name().eq_ignore_ascii_case("name"))
+                .is_some_and(|a| a.value().eq_ignore_ascii_case("InstDir"));
+            if name_match
+                && let Some(val) = node
+                    .attributes()
+                    .find(|a| {
+                        a.name().eq_ignore_ascii_case("val")
+                            || a.name().eq_ignore_ascii_case("value")
                     })
-                {
-                    return Some(dir);
-                }
-            } else {
-                return Some(dir);
+                    .map(|a| a.value().trim())
+                    .filter(|v| !v.is_empty())
+            {
+                return Some(val.to_owned());
             }
         }
     }
     None
+}
+
+/// Extracts the last path component from either a POSIX or Windows path string.
+fn trailing_path_component(raw: &str) -> Option<&str> {
+    raw.rsplit(['/', '\\']).find(|seg| !seg.is_empty())
+}
+
+/// Extracts product prefix from a `.a*state` extension (e.g. `.agmstate` -> `"agm"`).
+fn product_from_state_ext(path: &Path) -> Option<String> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    let stem = ext.strip_suffix("state")?;
+    (stem.starts_with('a') && stem.len() >= 2).then(|| stem.to_owned())
+}
+
+/// Resolves the library directory holding `*_DBConfig.cf` for `preset_path`.
+fn find_library_for_preset(
+    preset_path: &Path,
+    preset: &Preset,
+    roots: &[PathBuf],
+) -> Option<PathBuf> {
+    let mut hints = Vec::<String>::new();
+    let mut direct_inst_dirs = Vec::<PathBuf>::new();
+
+    if let Some(inst_dir_raw) = read_sibling_inst_xml_dir(preset_path) {
+        let direct = PathBuf::from(&inst_dir_raw);
+        if direct.is_dir() {
+            direct_inst_dirs.push(direct);
+        }
+        let unix_style = PathBuf::from(inst_dir_raw.replace('\\', "/"));
+        if unix_style.is_dir() && !direct_inst_dirs.contains(&unix_style) {
+            direct_inst_dirs.push(unix_style);
+        }
+        if let Some(base) = trailing_path_component(&inst_dir_raw) {
+            hints.push(base.to_ascii_lowercase());
+            if let Some(prod) = base
+                .strip_suffix("_Library")
+                .or_else(|| base.strip_suffix("_library"))
+            {
+                hints.push(prod.to_ascii_lowercase());
+            }
+        }
+    }
+
+    if let Some(db) = &preset.db_name
+        && !db.is_empty()
+    {
+        hints.push(db.to_ascii_lowercase());
+    }
+    if let Some(h) = &preset.library_hint
+        && !h.is_empty()
+    {
+        let hl = h.to_ascii_lowercase();
+        // Avoid generic playing-mode words (`finger`/`pick`/`strum`/`bridge`/`neck`)
+        // matching the wrong guitar library when a stronger product hint exists.
+        if !matches!(hl.as_str(), "finger" | "pick" | "strum" | "bridge" | "neck") {
+            hints.push(hl);
+        }
+    }
+    if let Some(prod) = product_from_state_ext(preset_path) {
+        hints.push(format!("{prod}_library"));
+        hints.push(prod);
+    }
+    // Check grandparent directory name for `.../Ample Sound/<PROD>/Presets*/*.a*state`.
+    if let Some(parent_name) = preset_path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        && parent_name.to_ascii_lowercase().starts_with("preset")
+        && let Some(prod) = preset_path
+            .parent()
+            .and_then(Path::parent)
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+    {
+        let pl = prod.to_ascii_lowercase();
+        hints.push(format!("{pl}_library"));
+        hints.push(pl);
+    }
+
+    // Build deduplicated candidate directories (depth 0..=2 under roots and env dir).
+    let mut candidate_dirs = Vec::<PathBuf>::new();
+    let mut seen = BTreeSet::<PathBuf>::new();
+    let mut push_dir = |d: PathBuf| {
+        if d.is_dir() && seen.insert(d.clone()) {
+            candidate_dirs.push(d);
+        }
+    };
+
+    for d in direct_inst_dirs {
+        push_dir(d);
+    }
+    for anc in preset_path.ancestors().skip(1).take(4) {
+        push_dir(anc.to_path_buf());
+    }
+    let mut search_roots: Vec<PathBuf> = roots.to_vec();
+    if let Some(env_dir) = std::env::var_os("KONTRA_AMPLE_DIR") {
+        search_roots.push(PathBuf::from(env_dir));
+    }
+    for root in &search_roots {
+        push_dir(root.clone());
+        if let Ok(entries) = fs::read_dir(root) {
+            for e1 in entries.flatten() {
+                let p1 = e1.path();
+                if !p1.is_dir() {
+                    continue;
+                }
+                push_dir(p1.clone());
+                if let Ok(sub) = fs::read_dir(&p1) {
+                    for e2 in sub.flatten() {
+                        let p2 = e2.path();
+                        if p2.is_dir() {
+                            push_dir(p2);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut best: Option<(u8, PathBuf)> = None;
+    for dir in candidate_dirs {
+        let Ok(cfs) = discover_dbconfigs(&dir) else {
+            continue;
+        };
+        if cfs.is_empty() {
+            continue;
+        }
+        if hints.is_empty() {
+            return Some(dir);
+        }
+        let dir_lower = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let cf_names: Vec<String> = cfs
+            .iter()
+            .filter_map(|c| c.file_name().and_then(|n| n.to_str()))
+            .map(str::to_ascii_lowercase)
+            .collect();
+
+        let mut score = 0u8;
+        for h in &hints {
+            if dir_lower == *h {
+                score = score.max(4);
+            } else if dir_lower.starts_with(&format!("{h}_")) || dir_lower == format!("{h}_library")
+            {
+                score = score.max(3);
+            } else if cf_names.iter().any(|n| n.starts_with(h)) {
+                score = score.max(2);
+            } else if dir_lower.contains(h) {
+                score = score.max(1);
+            }
+        }
+        if score > 0 && best.as_ref().is_none_or(|(b, _)| score > *b) {
+            best = Some((score, dir));
+        }
+    }
+    best.map(|(_, d)| d)
 }
 
 fn find_disjoint_common_sibling(
@@ -319,15 +514,10 @@ fn find_disjoint_common_sibling(
     primary_path: &Path,
     primary: &DbConfig,
 ) -> Option<PathBuf> {
-    let primary_ids: std::collections::BTreeSet<u32> =
-        primary.groups.iter().map(|g| g.group_id).collect();
+    let primary_ids: BTreeSet<u32> = primary.groups.iter().map(|g| g.group_id).collect();
     let cfs = discover_dbconfigs(dir).ok()?;
     for cf in cfs {
-        if cf == primary_path {
-            continue;
-        }
-        let name = cf.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-        if !name.contains("Cm_DBConfig") {
+        if cf == primary_path || !is_common_only_dbconfig(&cf) {
             continue;
         }
         if let Ok(sib) = dbconfig::load_file(&cf)
@@ -340,6 +530,58 @@ fn find_disjoint_common_sibling(
         }
     }
     None
+}
+
+fn unified_library_name(library_dir: &Path, layers: &[ConfigLayer]) -> String {
+    if let Some(dir_name) = library_dir.file_name().and_then(|s| s.to_str()) {
+        if let Some(stripped) = dir_name
+            .strip_suffix("_Library")
+            .or_else(|| dir_name.strip_suffix("_library"))
+            && !stripped.is_empty()
+        {
+            return stripped.to_owned();
+        }
+        if !dir_name.is_empty() {
+            return dir_name.to_owned();
+        }
+    }
+    layers
+        .first()
+        .map_or_else(|| "Ample".to_owned(), |l| l.config.db_name.clone())
+}
+
+fn is_common_only_dbconfig(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.to_ascii_lowercase().ends_with("cm_dbconfig.cf"))
+}
+
+fn playing_mode_from_dbconfig_path(path: &Path) -> Option<&'static str> {
+    let name = path.file_name()?.to_str()?.to_ascii_lowercase();
+    let stem = name.strip_suffix("_dbconfig.cf")?;
+    if stem.ends_with("fg") {
+        Some("fg")
+    } else if stem.ends_with("pk") {
+        Some("pk")
+    } else if stem.ends_with("st") {
+        Some("st")
+    } else {
+        None
+    }
+}
+
+fn select_primary_dbconfig(mut pitched: Vec<PathBuf>) -> Option<PathBuf> {
+    pitched.sort();
+    for suffix in ["pk_dbconfig.cf", "fg_dbconfig.cf", "bg_dbconfig.cf"] {
+        if let Some(found) = pitched.iter().find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.to_ascii_lowercase().ends_with(suffix))
+        }) {
+            return Some(found.clone());
+        }
+    }
+    pitched.into_iter().next()
 }
 
 fn discover_dbconfigs(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
@@ -370,11 +612,16 @@ fn is_dbconfig_path(path: &Path) -> bool {
     name_match || is_cf
 }
 
-fn is_ample_preset_ext(path: &Path) -> bool {
-    path.extension().is_some_and(|e| {
-        e.eq_ignore_ascii_case("aspreset")
-            || e.eq_ignore_ascii_case("amp")
-            || e.eq_ignore_ascii_case("acpf")
+/// Returns `true` when `path` carries a dedicated Ample Sound preset extension
+/// (`.agmstate`, `.agvcstate`, `.amhstate`, `*.a*state`, `.aspreset`, `.amp`, `.acpf`).
+#[must_use]
+pub fn is_ample_preset_ext(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        let lower = e.to_ascii_lowercase();
+        lower == "aspreset"
+            || lower == "amp"
+            || lower == "acpf"
+            || (lower.starts_with('a') && lower.ends_with("state") && lower.len() >= 7)
     })
 }
 
@@ -453,13 +700,17 @@ impl Format for Ample {
     }
 
     fn scan(&self, root: &Path, out: &mut dyn ScanSink) -> Result<(), FormatError> {
-        let mut dbconfigs = Vec::new();
+        let mut dbconfigs_by_dir: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
         let mut ascf_files = Vec::new();
         let mut presets = Vec::new();
 
         scan_dir(root, out, |path, _sink| {
             if is_dbconfig_path(path) {
-                dbconfigs.push(path.to_path_buf());
+                let parent = path.parent().map_or_else(PathBuf::new, Path::to_path_buf);
+                dbconfigs_by_dir
+                    .entry(parent)
+                    .or_default()
+                    .push(path.to_path_buf());
             } else if is_ascf_path(path) {
                 ascf_files.push(path.to_path_buf());
             } else if is_ample_preset_ext(path) {
@@ -467,22 +718,58 @@ impl Format for Ample {
             }
         })?;
 
-        let dbconfig_dirs: std::collections::BTreeSet<PathBuf> = dbconfigs
-            .iter()
-            .filter_map(|p| p.parent().map(Path::to_path_buf))
-            .collect();
-
-        for path in dbconfigs {
-            let name = path
-                .file_stem()
-                .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
-            out.entry(ScanEntry {
-                format: Self::ID,
-                path,
-                name,
-                protection: ProtectionStatus::Open,
-            });
+        // Emit one unified instrument entry per library directory, suppressing
+        // raw noise-only `*Cm_DBConfig.cf` companions whenever pitched siblings exist.
+        for (dir, paths) in &dbconfigs_by_dir {
+            let pitched: Vec<PathBuf> = paths
+                .iter()
+                .filter(|p| !is_common_only_dbconfig(p))
+                .cloned()
+                .collect();
+            let chosen = if !pitched.is_empty() {
+                select_primary_dbconfig(pitched)
+            } else {
+                paths.first().cloned()
+            };
+            if let Some(primary_path) = chosen {
+                let dir_lib_name = dir
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .and_then(|s| {
+                        s.strip_suffix("_Library")
+                            .or_else(|| s.strip_suffix("_library"))
+                    })
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let name = if let Some(lib_name) = dir_lib_name {
+                    lib_name
+                } else if paths.len() > 1 {
+                    dir.file_name()
+                        .and_then(|s| s.to_str())
+                        .filter(|s| !s.is_empty())
+                        .map_or_else(
+                            || {
+                                primary_path
+                                    .file_stem()
+                                    .map_or_else(String::new, |s| s.to_string_lossy().into_owned())
+                            },
+                            str::to_owned,
+                        )
+                } else {
+                    primary_path
+                        .file_stem()
+                        .map_or_else(String::new, |s| s.to_string_lossy().into_owned())
+                };
+                out.entry(ScanEntry {
+                    format: Self::ID,
+                    path: primary_path,
+                    name,
+                    protection: ProtectionStatus::Open,
+                });
+            }
         }
+
+        presets.sort();
         for path in presets {
             let name = path
                 .file_stem()
@@ -498,7 +785,7 @@ impl Format for Ample {
         for path in ascf_files {
             if path
                 .parent()
-                .is_some_and(|parent| dbconfig_dirs.contains(parent))
+                .is_some_and(|parent| dbconfigs_by_dir.contains_key(parent))
             {
                 continue;
             }

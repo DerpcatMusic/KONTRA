@@ -1,5 +1,6 @@
 //! Translator from Ample Sound `*_DBConfig.cf` (+ `attack-*.dat`, sibling
-//! mic perspectives, and optional presets) into [`ir::Instrument`].
+//! mic perspectives, and optional `.a*state` / `.acpf` presets) into
+//! [`ir::Instrument`].
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
@@ -11,7 +12,7 @@ use kontra_ir as ir;
 use crate::ascf::{self, BlockHeader, SAMPLE_RATE_HZ};
 use crate::dbconfig::{AttackMap, CycleRecord, DbConfig, GroupRecord, SampleRecord};
 use crate::guitar::{self, Articulation, KeyswitchSlot};
-use crate::preset::{self, Preset};
+use crate::preset::{self, MAX_STRINGS, Preset};
 
 /// Default per-group polyphonic headroom (dB) matching Ample Sound's engine
 /// gain staging: raw `.ascf` string samples are peak-normalized near `-1.2` to
@@ -32,28 +33,162 @@ pub struct ConfigLayer {
 pub struct TranslateOptions {
     /// Global semitone capo shift (applied to playable zone key ranges + root notes).
     pub capo: i8,
+    /// Explicitly supplied capo override (takes precedence over preset `M-Capo`).
+    pub capo_override: Option<i8>,
+    /// Selected acoustic playing mode (`"fg"`, `"pk"`, or `"st"`).
+    pub play_mode: Option<String>,
+    /// Per-string detune overrides in semitones (`index 0` = String 1 .. `index 8` = String 9).
+    pub string_tuners: [Option<i8>; MAX_STRINGS],
+    /// Left-hand fretboard position bias (`0` = open/lowest fret, `1..=15` = prefer frets `>= fret_pos`).
+    pub fret_pos: u8,
+    /// Optional linear gain trim for release noise (`Rel*`).
+    pub rel_gain: Option<f32>,
+    /// Optional linear gain trim for sympathetic string resonance (`Res*`).
+    pub res_gain: Option<f32>,
+    /// Optional linear gain trim for attack noise layer (`FA*`).
+    pub fa_gain: Option<f32>,
+    /// Optional linear gain trim for fret noise (`FR*`).
+    pub fr_gain: Option<f32>,
+    /// Optional toggle for fret noise (`M-Fret Sound`).
+    pub fret_sound: Option<bool>,
+    /// Optional stereo width (`0.0..=1.0`, `0.5` = natural unity).
+    pub stereo_width: Option<f32>,
     /// Optional preset FX/tuning to apply on top of the library.
     pub preset: Option<Preset>,
     /// When `true`, skip the initial pick transient using `attack-*.dat` as `Zone::start`.
     pub skip_attack_transient: bool,
 }
 
+fn normalize_play_mode(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "fg" | "finger" => Some("fg"),
+        "pk" | "pick" => Some("pk"),
+        "st" | "strum" | "stereo" => Some("st"),
+        _ => None,
+    }
+}
+
+fn parse_override_f32(overrides: &BTreeMap<String, String>, key: &str) -> Option<f32> {
+    overrides
+        .get(key)
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+}
+
 impl TranslateOptions {
     /// Builds translation options from `kontra_format::LoadOptions::overrides`.
     #[must_use]
     pub fn from_overrides(overrides: &BTreeMap<String, String>) -> Self {
-        let capo = overrides
+        let capo_override = overrides
             .get("capo")
-            .and_then(|s| s.parse::<i8>().ok())
+            .and_then(|s| s.trim().parse::<i8>().ok())
+            .map(|c| c.clamp(-12, 24));
+        let capo = capo_override.unwrap_or(0);
+        let play_mode = overrides
+            .get("play_mode")
+            .and_then(|s| normalize_play_mode(s))
+            .map(str::to_owned);
+        let mut string_tuners = [None; MAX_STRINGS];
+        for s in 1..=MAX_STRINGS {
+            let val = overrides
+                .get(&format!("str_{s}_tuner"))
+                .or_else(|| overrides.get(&format!("Str {s} Tuner")))
+                .and_then(|v| v.trim().parse::<i8>().ok())
+                .map(|v| v.clamp(-12, 12));
+            if let Some(slot) = string_tuners.get_mut(s - 1) {
+                *slot = val;
+            }
+        }
+        let fret_pos = overrides
+            .get("fret_pos")
+            .and_then(|s| s.trim().parse::<u8>().ok())
             .unwrap_or(0)
-            .clamp(-12, 24);
+            .clamp(0, 15);
         let skip_attack_transient = overrides
             .get("sample_start_mode")
             .is_some_and(|v| v.eq_ignore_ascii_case("post_attack") || v == "1");
+        let rel_gain = parse_override_f32(overrides, "rel_gain").map(|v| v.clamp(0.0, 2.0));
+        let res_gain = parse_override_f32(overrides, "res_gain").map(|v| v.clamp(0.0, 2.0));
+        let fa_gain = parse_override_f32(overrides, "fa_gain").map(|v| v.clamp(0.0, 2.0));
+        let fr_gain = parse_override_f32(overrides, "fr_gain").map(|v| v.clamp(0.0, 2.0));
+        let fret_sound = overrides.get("fret_sound").map(|v| {
+            let t = v.trim();
+            t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("on")
+        });
+        let stereo_width = parse_override_f32(overrides, "width").map(|v| {
+            if v > 1.0 {
+                (v / 100.0).clamp(0.0, 1.0)
+            } else {
+                v.clamp(0.0, 1.0)
+            }
+        });
+
         Self {
             capo,
+            capo_override,
+            play_mode,
+            string_tuners,
+            fret_pos,
+            rel_gain,
+            res_gain,
+            fa_gain,
+            fr_gain,
+            fret_sound,
+            stereo_width,
             preset: None,
             skip_attack_transient,
+        }
+    }
+}
+
+/// Resolved per-articulation noise/layer gain trims.
+#[derive(Clone, Copy, Debug)]
+struct MechanicsTrims {
+    rel_gain: f32,
+    res_gain: f32,
+    fa_gain: f32,
+    fr_gain: f32,
+    fret_sound: bool,
+}
+
+impl MechanicsTrims {
+    fn from_opts(opts: &TranslateOptions) -> Self {
+        let p = opts.preset.as_ref();
+        Self {
+            rel_gain: opts
+                .rel_gain
+                .or_else(|| p.map(|pr| pr.release_gain))
+                .unwrap_or(1.0)
+                .clamp(0.0, 2.0),
+            res_gain: opts
+                .res_gain
+                .or_else(|| p.map(|pr| pr.resonance_gain))
+                .unwrap_or(1.0)
+                .clamp(0.0, 2.0),
+            fa_gain: opts
+                .fa_gain
+                .or_else(|| p.map(|pr| pr.attack_gain))
+                .unwrap_or(1.0)
+                .clamp(0.0, 2.0),
+            fr_gain: opts
+                .fr_gain
+                .or_else(|| p.map(|pr| pr.fret_noise_gain))
+                .unwrap_or(1.0)
+                .clamp(0.0, 2.0),
+            fret_sound: opts
+                .fret_sound
+                .or_else(|| p.map(|pr| pr.fret_sound_enabled))
+                .unwrap_or(true),
+        }
+    }
+
+    fn trim_for(self, art: Articulation) -> Option<f32> {
+        match art {
+            Articulation::ReleaseNoise => Some(self.rel_gain),
+            Articulation::Resonance => Some(self.res_gain),
+            Articulation::AttackLayer => Some(self.fa_gain),
+            Articulation::FretNoise => Some(if self.fret_sound { self.fr_gain } else { 0.0 }),
+            _ => None,
         }
     }
 }
@@ -80,28 +215,74 @@ pub fn translate_layers(
     };
 
     let capo = opts
+        .capo_override
+        .or_else(|| opts.preset.as_ref().map(|p| p.capo_semitones))
+        .unwrap_or(opts.capo)
+        .clamp(-12, 24);
+
+    let mut string_tuners = opts
         .preset
         .as_ref()
-        .map_or(opts.capo, |p| p.capo_semitones)
-        .clamp(-12, 24);
+        .map_or([0i8; MAX_STRINGS], |p| p.string_tuners);
+    for (dst, ov) in string_tuners.iter_mut().zip(opts.string_tuners.iter()) {
+        if let Some(v) = ov {
+            *dst = (*v).clamp(-12, 12);
+        }
+    }
+
+    let effective_play_mode = opts
+        .play_mode
+        .as_deref()
+        .and_then(normalize_play_mode)
+        .or_else(|| {
+            opts.preset
+                .as_ref()
+                .and_then(|p| p.lib_mode.as_deref())
+                .and_then(normalize_play_mode)
+        })
+        .or_else(|| {
+            opts.preset
+                .as_ref()
+                .and_then(|p| p.db_name.as_deref())
+                .and_then(|db| {
+                    let l = db.to_ascii_lowercase();
+                    if l.ends_with("fg") {
+                        Some("fg")
+                    } else if l.ends_with("pk") {
+                        Some("pk")
+                    } else if l.ends_with("st") {
+                        Some("st")
+                    } else {
+                        None
+                    }
+                })
+        });
+
+    let trims = MechanicsTrims::from_opts(opts);
 
     // 1. Scan `.ascf` block headers lazily via `ReadAt` (cached per file).
     let block_cache = scan_referenced_blocks(layers, notes);
 
-    // 2. Determine pitched note bounds to choose non-colliding low keyswitch
-    //    octave (`24` or `12`) and high-octave FX trigger base (`>= 89`).
+    // 2. Determine pitched note bounds (accounting for capo + per-string detunes)
+    //    to choose non-colliding low keyswitch octave (`24` or `12`) and high-octave FX base.
     let min_pitched_root = layers
         .iter()
         .flat_map(|l| l.config.samples.iter())
         .filter(|s| s.root_note > 0)
-        .map(|s| shift_note(s.root_note, capo))
+        .map(|s| {
+            let tuner = string_tuner_for_group(&s.group_name, &string_tuners);
+            shift_note(s.root_note, capo + tuner)
+        })
         .min()
         .unwrap_or(40);
     let max_pitched_note = layers
         .iter()
         .flat_map(|l| l.config.samples.iter())
         .filter(|s| s.root_note > 0)
-        .map(|s| shift_note(s.note_range_left.max(s.note_range_right), capo))
+        .map(|s| {
+            let tuner = string_tuner_for_group(&s.group_name, &string_tuners);
+            shift_note(s.note_range_left.max(s.note_range_right), capo + tuner)
+        })
         .max()
         .unwrap_or(88);
     let ks_base = guitar::keyswitch_base_note(min_pitched_root);
@@ -109,10 +290,37 @@ pub fn translate_layers(
 
     // 3. Determine active vs mutually-exclusive playing-mode layers (e.g. AGM's
     //    Finger / Pick / Strum libraries share GroupIDs 75..103 and are never
-    //    sounded simultaneously; keep Pick active by default if present).
-    let muted_layers = resolve_muted_playing_mode_layers(layers);
+    //    sounded simultaneously; honor `play_mode` override or preset `Lib`).
+    let mut muted_layers = resolve_muted_playing_mode_layers(layers, effective_play_mode);
 
-    // 3. Collect distinct keyswitch slots used across all layers.
+    // On multi-pickup electric libraries (e.g. AGVC Bridge + Neck), if a preset
+    // explicitly specifies `Lib="Bridge"` or `Lib="Neck"`, mute the non-selected pickup
+    // while keeping both buses available for live blending.
+    if let Some(lib_mode) = opts.preset.as_ref().and_then(|p| p.lib_mode.as_deref()) {
+        let lower = lib_mode.trim().to_ascii_lowercase();
+        if lower == "bridge" || lower == "neck" {
+            let wanted_suffix = if lower == "bridge" { "bg" } else { "nk" };
+            let has_match = layers.iter().any(|l| {
+                l.config
+                    .db_name
+                    .to_ascii_lowercase()
+                    .ends_with(wanted_suffix)
+            });
+            if has_match {
+                for (idx, layer) in layers.iter().enumerate() {
+                    let dl = layer.config.db_name.to_ascii_lowercase();
+                    if (dl.ends_with("bg") || dl.ends_with("nk"))
+                        && !dl.ends_with(wanted_suffix)
+                        && let Some(slot) = muted_layers.get_mut(idx)
+                    {
+                        *slot = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Collect distinct keyswitch slots used across all layers.
     let used_slots: BTreeSet<KeyswitchSlot> = layers
         .iter()
         .flat_map(|l| l.config.groups.iter())
@@ -124,9 +332,7 @@ pub fn translate_layers(
         inst.default_keyswitch = Some(ks_base + first.offset());
     }
 
-    // 4. Create per-(perspective, string) monophonic VoiceGroups + 1 shared choke group.
-    //    Each mic/pickup perspective gets its own per-string voice pool so multi-mic
-    //    layers sound simultaneously without stealing one another.
+    // 5. Create per-(perspective, string) monophonic VoiceGroups + 1 shared choke group.
     let max_string = layers
         .iter()
         .flat_map(|l| l.config.groups.iter())
@@ -167,9 +373,7 @@ pub fn translate_layers(
         release: false,
     });
 
-    // 5. Build one `ir::Bus` per perspective layer (muting inactive playing-mode
-    //    siblings so Finger/Pick/Strum libraries do not stack simultaneously, and
-    //    balancing multiple simultaneous pitched pickup perspectives like Bridge+Neck).
+    // 6. Build one `ir::Bus` per perspective layer.
     let active_pitched_perspectives = layers
         .iter()
         .enumerate()
@@ -189,23 +393,36 @@ pub fn translate_layers(
         0.0
     };
     for (idx, layer) in layers.iter().enumerate() {
-        let label = guitar::perspective_label(&layer.config.db_name);
+        let label = display_perspective_label(&layer.config.db_name);
         let mut bus = ir::Bus::new(format!("{} ({})", label, layer.config.db_name));
         bus.muted = muted_layers.get(idx).copied().unwrap_or(false);
         if !bus.muted {
             bus.volume_db = multi_perspective_trim_db;
         }
         if let Some(p) = &opts.preset {
+            let mut matched = false;
             for (k, &db) in &p.mic_gains_db {
                 if k.to_ascii_lowercase().contains(&label.to_ascii_lowercase()) {
                     bus.volume_db = db;
+                    matched = true;
+                }
+            }
+            if !matched && !bus.muted {
+                if let Some(&db) = p.mic_gains_db.get("M-Mic 1 Vol")
+                    && idx == 0
+                {
+                    bus.volume_db = (bus.volume_db + db).clamp(-96.0, 12.0);
+                } else if let Some(&db) = p.mic_gains_db.get("M-Mic 2 Vol")
+                    && idx == 1
+                {
+                    bus.volume_db = (bus.volume_db + db).clamp(-96.0, 12.0);
                 }
             }
         }
         inst.buses.push(bus);
     }
 
-    // 6. Deduplicate `(dir, file, offset)` into `inst.samples` and translate groups.
+    // 7. Deduplicate `(dir, file, offset)` into `inst.samples` and translate groups.
     let mut sample_pool = HashMap::<(PathBuf, u64), usize>::new();
     let mut next_zone_id = 0u32;
 
@@ -219,6 +436,9 @@ pub fn translate_layers(
             ks_base,
             fx_base,
             capo,
+            &string_tuners,
+            opts.fret_pos,
+            trims,
             choke_vg_idx,
             opts.skip_attack_transient,
             &block_cache,
@@ -229,12 +449,89 @@ pub fn translate_layers(
         );
     }
 
-    // 7. Apply preset FX chain if supplied.
+    // 8. Apply preset FX chain if supplied; always provide transparent studio Tone EQ
+    //    and Stereo Width slots on dry loads so the Tone/FX strip is live immediately.
     if let Some(p) = &opts.preset {
         preset::apply_fx(p, &mut inst);
     }
 
+    let effective_width = opts
+        .stereo_width
+        .or_else(|| opts.preset.as_ref().map(|p| p.stereo_width))
+        .unwrap_or(0.5);
+    let has_eq = inst
+        .inserts
+        .iter()
+        .flatten()
+        .any(|fx| matches!(fx.kind, ir::EffectKind::Eq(_)));
+    if !has_eq && opts.preset.is_none() {
+        // Flat unity-gain 4-band studio Tone EQ (0.0 dB = zero coloration until adjusted).
+        inst.inserts.push(Some(ir::Effect {
+            kind: ir::EffectKind::Eq([
+                ir::Bell {
+                    shape: ir::Shape::LowShelf,
+                    hz: 120.0,
+                    q: 0.7,
+                    gain_db: 0.0,
+                },
+                ir::Bell {
+                    shape: ir::Shape::Peak,
+                    hz: 750.0,
+                    q: 1.0,
+                    gain_db: 0.0,
+                },
+                ir::Bell {
+                    shape: ir::Shape::Peak,
+                    hz: 3200.0,
+                    q: 1.0,
+                    gain_db: 0.0,
+                },
+                ir::Bell {
+                    shape: ir::Shape::HighShelf,
+                    hz: 9500.0,
+                    q: 0.7,
+                    gain_db: 0.0,
+                },
+            ]),
+            bypass: false,
+            output: 1.0,
+            dry: 0.0,
+        }));
+    }
+    let has_stereo = inst
+        .inserts
+        .iter()
+        .flatten()
+        .any(|fx| matches!(fx.kind, ir::EffectKind::Stereo { .. }));
+    if !has_stereo && (opts.preset.is_none() || (effective_width - 0.5).abs() > 0.01) {
+        inst.inserts.push(Some(ir::Effect {
+            kind: ir::EffectKind::Stereo {
+                width: (effective_width * 2.0).clamp(0.0, 2.0),
+                pan: 0.0,
+            },
+            bypass: false,
+            output: 1.0,
+            dry: 0.0,
+        }));
+    }
+
     inst
+}
+
+fn display_perspective_label(db_name: &str) -> &'static str {
+    let lower = db_name.to_ascii_lowercase();
+    if lower.ends_with("st") && guitar::is_playing_mode_layer(db_name) {
+        "Strum"
+    } else {
+        guitar::perspective_label(db_name)
+    }
+}
+
+fn string_tuner_for_group(group_name: &str, tuners: &[i8; MAX_STRINGS]) -> i8 {
+    guitar::classify_group(group_name)
+        .string
+        .and_then(|s| tuners.get(usize::from(s.saturating_sub(1))).copied())
+        .unwrap_or(0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -246,6 +543,9 @@ fn translate_layer(
     ks_base: u8,
     fx_base: u8,
     capo: i8,
+    string_tuners: &[i8; MAX_STRINGS],
+    fret_pos: u8,
+    trims: MechanicsTrims,
     choke_vg_idx: usize,
     skip_attack_transient: bool,
     block_cache: &HashMap<PathBuf, HashMap<u64, BlockHeader>>,
@@ -267,10 +567,9 @@ fn translate_layer(
         .map(|c| (c.cycle_group_id, c))
         .collect();
 
-    // Compute per-(articulation family, MIDI note) primary string ownership so
-    // each pitch triggers at most one physical string (lowest fret / highest
-    // string covering that pitch) instead of stacking 5–6 overlapping strings.
-    let string_owners = compute_string_owners(&layer.config.samples, capo);
+    // Compute per-(articulation family, MIDI note) primary string ownership,
+    // honoring capo, per-string detunes, and left-hand `fret_pos` position bias.
+    let string_owners = compute_string_owners(&layer.config.samples, capo, string_tuners, fret_pos);
 
     // Bucket samples by `(GroupName, CycleIndex)` so each RR slice becomes a Group
     // with `StartRule::RoundRobin` when `NumCycles > 1`.
@@ -296,6 +595,10 @@ fn translate_layer(
     for ((group_name, num_cycles, cyc_pos), members) in buckets {
         let class = guitar::classify_group(&group_name);
         let meta = group_meta.get(group_name.as_str()).copied();
+        let str_tuner = class
+            .string
+            .and_then(|s| string_tuners.get(usize::from(s.saturating_sub(1))).copied())
+            .unwrap_or(0);
 
         let mut zones = Vec::with_capacity(members.len());
         for s in members {
@@ -387,8 +690,10 @@ fn translate_layer(
                         vec![(raw_lo, raw_hi, s.root_note)]
                     }
                 } else {
-                    let lo = shift_note(s.note_range_left, capo);
-                    let hi = shift_note(s.note_range_right, capo);
+                    // Key range moves by `capo + str_tuner`; `root` moves only by `capo`
+                    // so detuning String 6 by -2 plays the recorded E2 sample at true D2.
+                    let lo = shift_note(s.note_range_left, capo + str_tuner);
+                    let hi = shift_note(s.note_range_right, capo + str_tuner);
                     let (lo_key, hi_key) = (lo.min(hi), lo.max(hi));
                     let root = shift_note(s.root_note, capo);
                     if let Some(string_idx) = class.string {
@@ -464,11 +769,6 @@ fn translate_layer(
         if num_cycles > 1 {
             let len_u8 = u8::try_from(num_cycles).unwrap_or(u8::MAX);
             let pos_u8 = u8::try_from(cyc_pos).unwrap_or(0);
-            // Use `RrScope::Key` (not `RrScope::Group`): `ZoneRules::apply`
-            // overwrites `position` from `zone.slot` for `RrScope::Group`,
-            // which collapsed all RR buckets to position 0 and stacked every
-            // cycle simultaneously. Per-key stepping matches Ample's
-            // per-(note, velocity) CycleGroupID semantics.
             start_rules.push((
                 ir::Join::And,
                 ir::StartRule::RoundRobin {
@@ -531,9 +831,18 @@ fn translate_layer(
             Articulation::AttackLayer | Articulation::ReleaseNoise | Articulation::Resonance
         );
 
+        let (group_volume_db, trim_muted) = match trims.trim_for(class.articulation) {
+            Some(gain) if gain <= 1e-4 => (DEFAULT_POLY_HEADROOM_DB, true),
+            Some(gain) if (gain - 1.0).abs() > 1e-4 => (
+                (DEFAULT_POLY_HEADROOM_DB + 20.0 * gain.log10()).clamp(-96.0, 12.0),
+                false,
+            ),
+            _ => (DEFAULT_POLY_HEADROOM_DB, false),
+        };
+
         inst.groups.push(ir::Group {
             name: label,
-            volume_db: DEFAULT_POLY_HEADROOM_DB,
+            volume_db: group_volume_db,
             keytrack,
             envelope,
             mods: vec![vel_mod],
@@ -552,7 +861,7 @@ fn translate_layer(
             start: start_rules,
             off_by,
             bus: bus_idx,
-            muted: layer_muted,
+            muted: layer_muted || trim_muted,
             voice_group,
             zones,
             ..ir::Group::DEFAULT
@@ -578,21 +887,27 @@ fn group_envelope(rec: &GroupRecord) -> ir::Envelope {
     }
 }
 
-fn shift_note(note: u8, capo: i8) -> u8 {
+fn shift_note(note: u8, semitones: i8) -> u8 {
     i16::from(note)
-        .saturating_add(i16::from(capo))
+        .saturating_add(i16::from(semitones))
         .clamp(0, 127) as u8
 }
 
 /// For each pitched string-indexed articulation family (`"Sus"`, `"PM"`, `"FA"`,
-/// `"Rel"`, `"Res"`, etc.), assigns every covered MIDI key `0..=127` to the
-/// single lowest-numbered (highest-pitched / lowest-fret) physical string that
-/// provides a sample for that key.
+/// `"Rel"`, `"Res"`, etc.), assigns every covered MIDI key `0..=127` to a single
+/// physical string, biased toward left-hand fretboard position `fret_pos`.
+///
+/// At `fret_pos == 0` (open position), prefers the lowest fret (highest-pitched /
+/// lowest-numbered string covering the key). At `fret_pos > 0`, prefers the lowest
+/// fret `>= fret_pos` so chords/melodies play up the neck on warmer thicker strings.
 fn compute_string_owners<'a>(
     samples: &'a [SampleRecord],
     capo: i8,
+    string_tuners: &[i8; MAX_STRINGS],
+    fret_pos: u8,
 ) -> HashMap<&'a str, [Option<u8>; 128]> {
-    let mut owners: HashMap<&'a str, [Option<u8>; 128]> = HashMap::new();
+    // 1. Infer each string's lowest shifted open pitch from its recorded samples.
+    let mut open_pitch = [u8::MAX; 13];
     for s in samples {
         if s.root_note == 0 {
             continue;
@@ -604,13 +919,61 @@ fn compute_string_owners<'a>(
         let Some(string_idx) = class.string else {
             continue;
         };
+        let tuner = string_tuners
+            .get(usize::from(string_idx.saturating_sub(1)))
+            .copied()
+            .unwrap_or(0);
+        let lo = shift_note(s.note_range_left.min(s.note_range_right), capo + tuner);
+        if let Some(slot) = open_pitch.get_mut(usize::from(string_idx)) {
+            *slot = (*slot).min(lo);
+        }
+    }
+
+    // 2. Choose the winning string for each `(family, key)`.
+    let mut owners: HashMap<&'a str, [Option<u8>; 128]> = HashMap::new();
+    let is_better_string = |cand: u8, existing: u8, key: u8| -> bool {
+        if fret_pos == 0 {
+            return cand < existing;
+        }
+        let cand_open = open_pitch.get(usize::from(cand)).copied().unwrap_or(key);
+        let ex_open = open_pitch
+            .get(usize::from(existing))
+            .copied()
+            .unwrap_or(key);
+        let cand_fret = key.saturating_sub(cand_open);
+        let ex_fret = key.saturating_sub(ex_open);
+        let cand_in = cand_fret >= fret_pos;
+        let ex_in = ex_fret >= fret_pos;
+        match (cand_in, ex_in) {
+            (true, false) => true,
+            (false, true) => false,
+            (true, true) => (cand_fret, cand) < (ex_fret, existing),
+            (false, false) => (cand_fret, existing) > (ex_fret, cand),
+        }
+    };
+
+    for s in samples {
+        if s.root_note == 0 {
+            continue;
+        }
+        let class = guitar::classify_group(&s.group_name);
+        if class.articulation.is_unpitched_fx() {
+            continue;
+        }
+        let Some(string_idx) = class.string else {
+            continue;
+        };
+        let tuner = string_tuners
+            .get(usize::from(string_idx.saturating_sub(1)))
+            .copied()
+            .unwrap_or(0);
         let family = guitar::group_family(&s.group_name);
         let table = owners.entry(family).or_insert([None; 128]);
-        let lo = shift_note(s.note_range_left, capo);
-        let hi = shift_note(s.note_range_right, capo);
+        let lo = shift_note(s.note_range_left, capo + tuner);
+        let hi = shift_note(s.note_range_right, capo + tuner);
         for key in lo.min(hi)..=lo.max(hi) {
             if let Some(slot) = table.get_mut(usize::from(key))
-                && slot.is_none_or(|existing| string_idx < existing)
+                && slot.is_none_or(|existing| is_better_string(string_idx, existing, key))
             {
                 *slot = Some(string_idx);
             }
@@ -641,10 +1004,10 @@ fn owned_key_spans(owners: &[Option<u8>; 128], string_idx: u8, lo: u8, hi: u8) -
 }
 
 /// When loading a directory containing multiple mutually-exclusive acoustic
-/// playing-mode libraries (`Fg`, `Pk`, `St` — e.g. `AGM_Library`), keeps one
-/// primary playing mode active (`Pk` preferred, else `Fg`, else first) and
-/// marks the remaining playing-mode siblings muted so they do not layer.
-fn resolve_muted_playing_mode_layers(layers: &[ConfigLayer]) -> Vec<bool> {
+/// playing-mode libraries (`Fg`, `Pk`, `St` — e.g. `AGM_Library`), keeps the
+/// requested `play_mode` (`"fg"` / `"pk"` / `"st"`) active (or `Pk` preferred,
+/// else `Fg`, else first) and mutes sibling playing-mode layers.
+fn resolve_muted_playing_mode_layers(layers: &[ConfigLayer], play_mode: Option<&str>) -> Vec<bool> {
     let mode_indices: Vec<usize> = layers
         .iter()
         .enumerate()
@@ -654,21 +1017,17 @@ fn resolve_muted_playing_mode_layers(layers: &[ConfigLayer]) -> Vec<bool> {
     if mode_indices.len() <= 1 {
         return vec![false; layers.len()];
     }
-    let active_idx = mode_indices
-        .iter()
-        .copied()
-        .find(|&idx| {
+    let find_suffix = |suffix: &str| {
+        mode_indices.iter().copied().find(|&idx| {
             layers
                 .get(idx)
-                .is_some_and(|l| l.config.db_name.to_ascii_lowercase().ends_with("pk"))
+                .is_some_and(|l| l.config.db_name.to_ascii_lowercase().ends_with(suffix))
         })
-        .or_else(|| {
-            mode_indices.iter().copied().find(|&idx| {
-                layers
-                    .get(idx)
-                    .is_some_and(|l| l.config.db_name.to_ascii_lowercase().ends_with("fg"))
-            })
-        })
+    };
+    let active_idx = play_mode
+        .and_then(find_suffix)
+        .or_else(|| find_suffix("pk"))
+        .or_else(|| find_suffix("fg"))
         .or_else(|| mode_indices.first().copied());
     let mut muted = vec![false; layers.len()];
     for idx in mode_indices {

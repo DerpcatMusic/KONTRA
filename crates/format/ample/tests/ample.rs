@@ -306,9 +306,16 @@ fn installed_ample_corpus_loads_validates_and_streams_pcm() -> TestResult {
     Ample.scan(&corpus_root, &mut collector)?;
     assert_eq!(
         collector.entries.len(),
-        7,
-        "expected 7 DBConfig entries across AGM/AGVC/AMH, got {:?}",
+        3,
+        "expected 3 unified library entries (AGM/AGVC/AMH, suppressing raw AGMCm_DBConfig), got {:?}",
         collector.entries
+    );
+    assert!(
+        collector
+            .entries
+            .iter()
+            .all(|e| !e.path.to_string_lossy().contains("AGMCm_DBConfig")),
+        "raw noise-only AGMCm_DBConfig must not be surfaced as a standalone instrument"
     );
 
     // 2. Load each of the 3 full library directories + all 7 individual DBConfigs.
@@ -398,6 +405,53 @@ fn installed_ample_corpus_loads_validates_and_streams_pcm() -> TestResult {
         );
         assert!(!inst.groups.is_empty());
         assert!(!inst.samples.is_empty());
+    }
+
+    // 4. Verify real `.agmstate` / `.agvcstate` / `.amhstate` presets on disk if configured.
+    if let Some(presets_root) = std::env::var_os("KONTRA_AMPLE_PRESETS_DIR").map(PathBuf::from)
+        && presets_root.exists()
+    {
+        let preset_opts = LoadOptions::default();
+        let cases = [
+            ("AGM/Presets4/Default.agmstate", "Finger", 6usize),
+            ("AGVC/Presets/Back In Black.agvcstate", "Bridge", 6usize),
+            ("AMH/Presets/Wind.amhstate", "Bridge", 9usize),
+        ];
+        for (rel, expected_bus_sub, expected_strings) in cases {
+            let p = presets_root.join(rel);
+            if !p.exists() {
+                continue;
+            }
+            let (_, conf) = reg.sniff_file(&p)?.ok_or("real .a*state sniff failed")?;
+            assert_eq!(conf, Confidence::Exact, "sniff {}", p.display());
+            let mut notes = Notes::default();
+            let mut cx =
+                LoadCx::new(&mut notes, &preset_opts).with_library_roots(vec![corpus_root.clone()]);
+            let inst = Ample.load(&EntryRef::new(&p), &mut cx)?;
+            let errors = ir::validate(&inst);
+            assert!(
+                errors.is_empty(),
+                "{} IR validation errors: {errors:?}",
+                p.display()
+            );
+            assert!(!inst.samples.is_empty(), "{} missing samples", p.display());
+            assert!(
+                inst.buses
+                    .iter()
+                    .any(|b| !b.muted && b.name.contains(expected_bus_sub)),
+                "{} expected active {expected_bus_sub} bus, got {:?}",
+                p.display(),
+                inst.buses
+                    .iter()
+                    .map(|b| (&b.name, b.muted))
+                    .collect::<Vec<_>>()
+            );
+            assert!(
+                inst.voice_groups.len() > inst.buses.len() * expected_strings,
+                "{} voice_groups too small for {expected_strings} strings",
+                p.display()
+            );
+        }
     }
 
     Ok(())
@@ -868,5 +922,440 @@ fn exclusive_playing_mode_libraries_mute_siblings_and_balance_multi_pickups() ->
         );
     }
     let _ = fs::remove_dir_all(&dir_pickups);
+    Ok(())
+}
+
+#[test]
+fn parse_real_agmstate_aag_state_xml_units_eq_delay_reverb_mechanics_and_chords() -> TestResult {
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<AAG_STATE Name="Default" Ver="3.7.0" Author="Ample Sound" Category="Folk" Type="Rhythm" Lib="Finger">
+  <Parameter Name="M-Mic 1 Vol" Value="1"/>
+  <Parameter Name="M-Mic 2 Vol" Value="0.5"/>
+  <Parameter Name="M-Master Vol" Value="0.5"/>
+  <Parameter Name="M-Pan" Value="20"/>
+  <Parameter Name="M-Width" Value="75"/>
+  <Parameter Name="M-Doubling Tog" Value="1"/>
+  <Parameter Name="M-Doubling Wid" Value="25"/>
+  <Parameter Name="M-Rel Gain" Value="0.5"/>
+  <Parameter Name="M-Res Gain" Value="1.25"/>
+  <Parameter Name="M-FA Gain" Value="0.8"/>
+  <Parameter Name="M-FR Gain" Value="0.6"/>
+  <Parameter Name="M-Fret Sound" Value="1"/>
+  <Parameter Name="M-Capo" Value="2"/>
+  <Parameter Name="M-Vibrato" Value="0.04"/>
+  <Parameter Name="S-Strum Toggle" Value="1"/>
+  <Parameter Name="S-Strum Time" Value="29"/>
+  <Parameter Name="S-Stroke Vol" Value="0.9"/>
+  <Parameter Name="FX-Bypassed" Value="1"/>
+  <Parameter Name="FX-Comp-Toggle" Value="-1"/>
+  <Parameter Name="FX-EQ-Toggle" Value="1"/>
+  <Parameter Name="FX-EQ-Activated1" Value="1"/>
+  <Parameter Name="FX-EQ-Enabled1" Value="1"/>
+  <Parameter Name="FX-EQ-FilterType1" Value="0"/>
+  <Parameter Name="FX-EQ-Freq1" Value="120"/>
+  <Parameter Name="FX-EQ-Q1" Value="1"/>
+  <Parameter Name="FX-EQ-Gain1" Value="0"/>
+  <Parameter Name="FX-EQ-Activated2" Value="1"/>
+  <Parameter Name="FX-EQ-Enabled2" Value="1"/>
+  <Parameter Name="FX-EQ-FilterType2" Value="2"/>
+  <Parameter Name="FX-EQ-Freq2" Value="180"/>
+  <Parameter Name="FX-EQ-Q2" Value="1.5"/>
+  <Parameter Name="FX-EQ-Gain2" Value="-3"/>
+  <Parameter Name="FX-EQ-Activated3" Value="1"/>
+  <Parameter Name="FX-EQ-Enabled3" Value="1"/>
+  <Parameter Name="FX-EQ-FilterType3" Value="4"/>
+  <Parameter Name="FX-EQ-Freq3" Value="6000"/>
+  <Parameter Name="FX-EQ-Q3" Value="1"/>
+  <Parameter Name="FX-EQ-Gain3" Value="0"/>
+  <Parameter Name="FX-EQ-Activated4" Value="-1"/>
+  <Parameter Name="FX-Delay-Toggle" Value="1"/>
+  <Parameter Name="FX-Delay-Grid" Value="4"/>
+  <Parameter Name="FX-Delay-BPM" Value="120"/>
+  <Parameter Name="FX-Delay-BPMSync" Value="1"/>
+  <Parameter Name="FX-Delay-Send" Value="-12"/>
+  <Parameter Name="FX-Delay-Activated1" Value="1"/>
+  <Parameter Name="FX-Delay-Enabled1" Value="1"/>
+  <Parameter Name="FX-Delay-Time1" Value="2"/>
+  <Parameter Name="FX-Delay-Feedback1" Value="30"/>
+  <Parameter Name="FX-Delay-Pan1" Value="-30"/>
+  <Parameter Name="FX-Delay-Activated2" Value="1"/>
+  <Parameter Name="FX-Delay-Enabled2" Value="1"/>
+  <Parameter Name="FX-Delay-Time2" Value="3"/>
+  <Parameter Name="FX-Delay-Feedback2" Value="25"/>
+  <Parameter Name="FX-Delay-Pan2" Value="30"/>
+  <Parameter Name="FX-Reverb-Toggle" Value="1"/>
+  <Parameter Name="FX-Reverb-Size" Value="80"/>
+  <Parameter Name="FX-Reverb-Send" Value="-6"/>
+  <Parameter Name="FX-Reverb-IRType" Value="3"/>
+  <Chords Name="Default">
+    <Chord ID="1" Root="C" Type="Maj" Pos="1">
+      <String ID="6" Fret="-1"/>
+      <String ID="5" Fret="3"/>
+      <String ID="4" Fret="2"/>
+      <String ID="3" Fret="0"/>
+      <String ID="2" Fret="1"/>
+      <String ID="1" Fret="0"/>
+    </Chord>
+  </Chords>
+</AAG_STATE>"#;
+
+    assert!(preset::looks_like_preset(xml.as_bytes()));
+    let p = preset::parse_xml(xml)?;
+    assert_eq!(p.name, "Default");
+    assert_eq!(p.lib_mode.as_deref(), Some("Finger"));
+    // Linear gain 0.5 -> ~ -6.0206 dB (NOT +0.5 dB!).
+    assert!((p.master_volume_db - (-6.0206)).abs() < 0.05);
+    assert!((p.mic1_gain - 1.0).abs() < 1e-4);
+    assert!((p.mic2_gain - 0.5).abs() < 1e-4);
+    assert!((p.mic_gains_db["M-Mic 2 Vol"] - (-6.0206)).abs() < 0.05);
+    assert!((p.master_pan - 0.2).abs() < 1e-4);
+    assert!((p.stereo_width - 0.75).abs() < 1e-4);
+    assert!(p.doubling_enabled);
+    assert!((p.doubling_width - 0.5).abs() < 1e-4);
+    assert_eq!(p.capo_semitones, 2);
+    assert!((p.release_gain - 0.5).abs() < 1e-4);
+    assert!((p.resonance_gain - 1.25).abs() < 1e-4);
+    assert!((p.attack_gain - 0.8).abs() < 1e-4);
+    assert!((p.fret_noise_gain - 0.6).abs() < 1e-4);
+    assert!(p.fret_sound_enabled);
+    assert!((p.vibrato_depth - 0.04).abs() < 1e-4);
+    assert!(p.strum_enabled);
+    assert!((p.strum_time_ms - 29.0).abs() < 1e-4);
+    assert!((p.stroke_vol - 0.9).abs() < 1e-4);
+    assert!(p.fx_enabled);
+
+    // 8-band EQ: 3 active bands (HP, Peak, LP), band 4 inactive (-1).
+    assert!(p.eq_enabled);
+    assert_eq!(p.eq_bands.len(), 3);
+    assert_eq!(p.eq_bands[0].shape, ir::Shape::HighPass);
+    assert_eq!(p.eq_bands[1].shape, ir::Shape::Peak);
+    assert!((p.eq_bands[1].gain_db - (-3.0)).abs() < 1e-4);
+    assert_eq!(p.eq_bands[2].shape, ir::Shape::LowPass);
+
+    // 6-tap Delay with dB send (-12 dB -> ~0.2512).
+    let dly = p.delay.as_ref().ok_or("missing delay")?;
+    assert!(dly.enabled);
+    assert!(dly.bpm_sync);
+    assert!((dly.beats - 0.5).abs() < 1e-4);
+    assert!((dly.feedback - 0.3).abs() < 1e-4);
+    assert!((dly.send - 0.2512).abs() < 0.01);
+    assert_eq!(dly.taps.len(), 2);
+
+    // Reverb with % size and dB send (-6 dB -> ~0.5012).
+    let rev = p.reverb.as_ref().ok_or("missing reverb")?;
+    assert!(rev.enabled);
+    assert!((rev.size - 0.8).abs() < 1e-4);
+    assert!((rev.send - 0.5012).abs() < 0.01);
+
+    // `<Chords>` voicing parsed cleanly.
+    assert_eq!(p.chords.len(), 1);
+    assert_eq!(p.chords[0].root, "C");
+    assert_eq!(p.chords[0].chord_type, "Maj");
+    assert_eq!(&p.chords[0].frets[..6], &[0, 1, 0, 2, 3, -1]);
+
+    // `FX-Bypassed = -1` must suppress FX inserts/sends.
+    let bypassed_xml = xml.replace(
+        r#"<Parameter Name="FX-Bypassed" Value="1"/>"#,
+        r#"<Parameter Name="FX-Bypassed" Value="-1"/>"#,
+    );
+    let bp = preset::parse_xml(&bypassed_xml)?;
+    assert!(!bp.fx_enabled);
+    let mut inst = ir::Instrument::DEFAULT;
+    preset::apply_fx(&bp, &mut inst);
+    assert!(inst.inserts.is_empty());
+    assert!(inst.sends.is_empty());
+    Ok(())
+}
+
+#[test]
+fn parse_real_agvcstate_and_amhstate_amps_pedals_cabinet_and_nine_string_tuning() -> TestResult {
+    let agvc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<AEG_STATE Name="Children of the Sea" Lib="Neck">
+  <Parameter Name="M-Master Vol" Value="0.8"/>
+  <Parameter Name="FX-Bypassed" Value="1"/>
+  <Parameter Name="AMP-Enabled" Value="1"/>
+  <Parameter Name="AMP-Type-Index" Value="Metal Treble"/>
+  <Parameter Name="AMP-Triple-ChannelIndex" Value="2"/>
+  <Parameter Name="AMP-Triple-Ch3-Gain" Value="9"/>
+  <Parameter Name="AMP-Triple-Ch3-Master" Value="6"/>
+  <Parameter Name="AMP-Triple-Ch3-Bass" Value="6"/>
+  <Parameter Name="AMP-Triple-Ch3-Mid" Value="3.5"/>
+  <Parameter Name="AMP-Triple-Ch3-Treble" Value="7.5"/>
+  <Parameter Name="AMP-Triple-Ch3-Presence" Value="8"/>
+  <Parameter Name="AMP-Triple-PreODEnabled" Value="1"/>
+  <Parameter Name="AMP-Triple-PreODType" Value="bossHm2"/>
+  <Parameter Name="Pedal-HM2-Dist" Value="10"/>
+  <Parameter Name="Pedal-HM2-Level" Value="6"/>
+  <Parameter Name="AMP-Cabinet Type Index" Value="4x12-60B"/>
+  <Parameter Name="AMP-Cabinet Mute" Value="-1"/>
+  <Parameter Name="AMP-Cabinet Master" Value="0.9"/>
+  <Parameter Name="AMP-Cabinet Mic1 Index" Value="Dyn57"/>
+  <Parameter Name="AMP-Cabinet Mic1 Gain" Value="1"/>
+  <Parameter Name="AMP-Cabinet Mic1 Mute" Value="-1"/>
+  <Parameter Name="AMP-Cabinet Mic2 Index" Value="Con414s"/>
+  <Parameter Name="AMP-Cabinet Mic2 Gain" Value="0.5"/>
+  <Parameter Name="AMP-Cabinet Mic2 Mute" Value="-1"/>
+  <Parameter Name="AMP-Cabinet Room Gain" Value="0.75"/>
+  <Parameter Name="AMP-Cabinet Room Mute" Value="1"/>
+  <Parameter Name="AMP-Cabinet DI Gain" Value="0.5"/>
+  <Parameter Name="AMP-Cabinet DI Mute" Value="1"/>
+  <Parameter Name="Str 1 Tuner" Value="-2"/>
+  <Parameter Name="Str 2 Tuner" Value="-2"/>
+  <Parameter Name="Str 3 Tuner" Value="-2"/>
+  <Parameter Name="Str 4 Tuner" Value="-2"/>
+  <Parameter Name="Str 5 Tuner" Value="-2"/>
+  <Parameter Name="Str 6 Tuner" Value="-2"/>
+</AEG_STATE>"#;
+
+    let agvc = preset::parse_xml(agvc_xml)?;
+    let amp = agvc.amp.as_ref().ok_or("missing AGVC amp")?;
+    assert!(amp.enabled);
+    assert_eq!(amp.voicing, preset::AmpModel::Lead);
+    assert_eq!(amp.model_name, "Metal Treble");
+    assert_eq!(amp.channel, 2);
+    assert!((amp.gain - 0.9).abs() < 1e-4);
+    assert!(amp.overdrive);
+    let pedal = amp.pedal.as_ref().ok_or("missing HM2 pedal")?;
+    assert_eq!(pedal.kind, "HM2");
+    assert!((pedal.drive - 1.0).abs() < 1e-4);
+    let cab = agvc.cabinet.as_ref().ok_or("missing cabinet")?;
+    assert!(cab.enabled);
+    assert_eq!(cab.model_name, "4x12-60B");
+    assert_eq!(cab.mic1.model_name, "Dyn57");
+    assert!(cab.room.mute);
+    assert!(cab.di.mute);
+    assert_eq!(&agvc.string_tuners[..6], &[-2, -2, -2, -2, -2, -2]);
+
+    let amh_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<AMG_STATE Name="Wind" Lib="Bridge">
+  <Parameter Name="M-Master Vol" Value="0.9"/>
+  <Parameter Name="FX-Bypassed" Value="1"/>
+  <Parameter Name="AMP-Enabled" Value="1"/>
+  <Parameter Name="AMP-Type-Index" Value="Mesa Double"/>
+  <Parameter Name="AMP-Double-ChannelIndex" Value="1"/>
+  <Parameter Name="AMP-Double-Ch2-Gain" Value="8"/>
+  <Parameter Name="AMP-Double-Ch2-Master" Value="5"/>
+  <Parameter Name="AMP-Double-PreODEnabled" Value="1"/>
+  <Parameter Name="AMP-Double-PreODType" Value="3"/>
+  <Parameter Name="Pedal-MT2-Dist" Value="8.5"/>
+  <Parameter Name="Pedal-MT2-Level" Value="5"/>
+  <Parameter Name="AMP-Cabinet Type Index" Value="4x12-Ri"/>
+  <Parameter Name="AMP-Cabinet Mute" Value="-1"/>
+  <Parameter Name="Str 7 Tuner" Value="-2"/>
+  <Parameter Name="Str 8 Tuner" Value="-1"/>
+  <Parameter Name="Str 9 Tuner" Value="-2"/>
+  <Parameter Name="Open String 7" Value="1"/>
+  <Parameter Name="Open String 8" Value="0"/>
+  <Parameter Name="Open String 9" Value="1"/>
+</AMG_STATE>"#;
+
+    let amh = preset::parse_xml(amh_xml)?;
+    let amh_amp = amh.amp.as_ref().ok_or("missing AMH amp")?;
+    assert_eq!(amh_amp.voicing, preset::AmpModel::Modern);
+    assert_eq!(amh_amp.channel, 1);
+    assert!((amh_amp.gain - 0.8).abs() < 1e-4);
+    assert_eq!(amh_amp.pedal.as_ref().map(|p| p.kind.as_str()), Some("MT2"));
+    assert_eq!(
+        amh.cabinet.as_ref().map(|c| c.model_name.as_str()),
+        Some("4x12-Ri")
+    );
+    assert_eq!(amh.string_tuners, [0, 0, 0, 0, 0, 0, -2, -1, -2]);
+    assert!(amh.open_strings[6]);
+    assert!(!amh.open_strings[7]);
+    assert!(amh.open_strings[8]);
+    Ok(())
+}
+
+#[test]
+fn unified_discovery_play_mode_fret_pos_tuner_and_inst_xml_resolution() -> TestResult {
+    let root = make_temp_dir("unified_w10")?;
+    let lib_dir = root.join("Libraries").join("AGM_Library");
+    let docs_dir = root.join("Documents").join("Ample Sound").join("AGM");
+    fs::create_dir_all(&lib_dir)?;
+    fs::create_dir_all(docs_dir.join("Configs"))?;
+    fs::create_dir_all(docs_dir.join("Presets4"))?;
+
+    let block = encode_aswv_block(1, &[vec![100_000], vec![200_000], vec![300_000], vec![0]]);
+    fs::write(lib_dir.join("AGM.ascf"), &block)?;
+
+    // AGMCm holds common noise/release groups (no Sus*).
+    let cm_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<DBConfigs DBName="AGMCm">
+  <SampleConfigs>
+    <sample SampleID="1" GroupName="Rel6" CompactFileName="AGM.ascf" Offset="0" RootNote="40" NoteRangeLeft="40" NoteRangeRight="60" VelBottom="1" VelTop="127" VelLayer="0" StartSamplePos="0" EndSamplePos="0" UseLoop="0" LoopStartPos="0" LoopEndPos="0" CueStartPos="0" Tune="0" Gain="1" UseCue="0" CueOffset="0" CueNumFrames="0" CycleGroupID="0" Cycle="1" IsDounblingEnabled="0" IsTuningEnabled="0"/>
+    <sample SampleID="2" GroupName="FR1" CompactFileName="AGM.ascf" Offset="0" RootNote="0" NoteRangeLeft="0" NoteRangeRight="127" VelBottom="1" VelTop="127" VelLayer="0" StartSamplePos="0" EndSamplePos="0" UseLoop="0" LoopStartPos="0" LoopEndPos="0" CueStartPos="0" Tune="0" Gain="1" UseCue="0" CueOffset="0" CueNumFrames="0" CycleGroupID="1" Cycle="1" IsDounblingEnabled="0" IsTuningEnabled="0"/>
+  </SampleConfigs>
+  <GroupConfigs>
+    <group GroupID="0" Name="Rel6" Attack="0" Decay="0" Sustain="0" Release="0.05"/>
+    <group GroupID="1" Name="FR1" Attack="0" Decay="0" Sustain="0" Release="0.05"/>
+  </GroupConfigs>
+  <CycleConfigs/>
+  <CompactConfigs CompactFileName1="AGM.ascf"/>
+</DBConfigs>"#;
+    fs::write(
+        lib_dir.join("AGMCm_DBConfig.cf"),
+        juce_b64::encode(cm_xml.as_bytes()),
+    )?;
+
+    // Playing-mode siblings (Fg/Pk/St) with overlapping 6-string ranges covering MIDI 60.
+    let mode_xml = |db: &str| {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<DBConfigs DBName="{db}">
+  <SampleConfigs>
+    <sample SampleID="1" GroupName="Sus2" CompactFileName="AGM.ascf" Offset="0" RootNote="59" NoteRangeLeft="59" NoteRangeRight="79" VelBottom="1" VelTop="127" VelLayer="0" StartSamplePos="0" EndSamplePos="0" UseLoop="0" LoopStartPos="0" LoopEndPos="0" CueStartPos="0" Tune="0" Gain="1" UseCue="0" CueOffset="0" CueNumFrames="0" CycleGroupID="0" Cycle="1" IsDounblingEnabled="0" IsTuningEnabled="0"/>
+    <sample SampleID="2" GroupName="Sus3" CompactFileName="AGM.ascf" Offset="0" RootNote="55" NoteRangeLeft="55" NoteRangeRight="75" VelBottom="1" VelTop="127" VelLayer="0" StartSamplePos="0" EndSamplePos="0" UseLoop="0" LoopStartPos="0" LoopEndPos="0" CueStartPos="0" Tune="0" Gain="1" UseCue="0" CueOffset="0" CueNumFrames="0" CycleGroupID="1" Cycle="1" IsDounblingEnabled="0" IsTuningEnabled="0"/>
+    <sample SampleID="3" GroupName="Sus6" CompactFileName="AGM.ascf" Offset="0" RootNote="40" NoteRangeLeft="40" NoteRangeRight="60" VelBottom="1" VelTop="127" VelLayer="0" StartSamplePos="0" EndSamplePos="0" UseLoop="0" LoopStartPos="0" LoopEndPos="0" CueStartPos="0" Tune="0" Gain="1" UseCue="0" CueOffset="0" CueNumFrames="0" CycleGroupID="2" Cycle="1" IsDounblingEnabled="0" IsTuningEnabled="0"/>
+  </SampleConfigs>
+  <GroupConfigs>
+    <group GroupID="75" Name="Sus2" Attack="0" Decay="0" Sustain="0" Release="0.05"/>
+    <group GroupID="76" Name="Sus3" Attack="0" Decay="0" Sustain="0" Release="0.05"/>
+    <group GroupID="77" Name="Sus6" Attack="0" Decay="0" Sustain="0" Release="0.05"/>
+  </GroupConfigs>
+  <CycleConfigs/>
+  <CompactConfigs CompactFileName1="AGM.ascf"/>
+</DBConfigs>"#
+        )
+    };
+    for db in ["AGMFg", "AGMPk", "AGMSt"] {
+        fs::write(
+            lib_dir.join(format!("{db}_DBConfig.cf")),
+            juce_b64::encode(mode_xml(db).as_bytes()),
+        )?;
+    }
+
+    // 1. Scan emits ONE unified entry for AGM_Library (never exposing AGMCm_DBConfig).
+    let mut collector = ScanCollector::default();
+    Ample.scan(&root.join("Libraries"), &mut collector)?;
+    assert_eq!(collector.entries.len(), 1);
+    assert_eq!(collector.entries[0].name, "AGM");
+    assert!(
+        !collector.entries[0]
+            .path
+            .to_string_lossy()
+            .contains("AGMCm")
+    );
+
+    // 2. Loading AGMCm_DBConfig directly still yields a playable unified instrument (not noise-only).
+    let cm_inst = kontra_format_ample::load(&lib_dir.join("AGMCm_DBConfig.cf"))?;
+    assert!(
+        cm_inst
+            .groups
+            .iter()
+            .any(|g| !g.muted && g.name.contains(":Sus"))
+    );
+
+    // 3. `play_mode`, `fret_pos`, `str_6_tuner`, `rel_gain`, `fret_sound` overrides work!
+    let mut opts = LoadOptions::default();
+    opts.overrides.insert("play_mode".into(), "st".into());
+    opts.overrides.insert("fret_pos".into(), "5".into());
+    opts.overrides.insert("str_6_tuner".into(), "-2".into());
+    opts.overrides.insert("rel_gain".into(), "0.5".into());
+    opts.overrides.insert("fret_sound".into(), "0".into());
+
+    let mut notes = Notes::default();
+    let mut cx = LoadCx::new(&mut notes, &opts);
+    let inst = Ample.load(&EntryRef::new(&lib_dir), &mut cx)?;
+    assert!(ir::validate(&inst).is_empty());
+
+    // `play_mode=st` unmutes AGMSt ("Strum") and mutes AGMFg / AGMPk.
+    assert!(
+        inst.buses
+            .iter()
+            .any(|b| !b.muted && b.name.contains("Strum (AGMSt)"))
+    );
+    assert!(
+        inst.buses
+            .iter()
+            .any(|b| b.muted && b.name.contains("AGMPk"))
+    );
+    assert!(
+        inst.buses
+            .iter()
+            .any(|b| b.muted && b.name.contains("AGMFg"))
+    );
+
+    // `fret_pos=5`: MIDI 60 belongs to Sus3 (fret 5) instead of Sus2 (fret 1)!
+    let sus3 = inst
+        .groups
+        .iter()
+        .find(|g| g.name == "AGMSt:Sus3")
+        .ok_or("missing AGMSt:Sus3")?;
+    assert!(
+        sus3.zones.iter().any(|z| z.keys.contains(&60)),
+        "fret_pos=5 must assign MIDI 60 to Sus3"
+    );
+
+    // `str_6_tuner=-2`: String 6 low key shifts 40 -> 38 while root remains 40 (true Drop D!).
+    let sus6 = inst
+        .groups
+        .iter()
+        .find(|g| g.name == "AGMSt:Sus6")
+        .ok_or("missing AGMSt:Sus6")?;
+    assert!(
+        sus6.zones
+            .iter()
+            .any(|z| *z.keys.start() == 38 && z.root == 40),
+        "str_6_tuner=-2 must map key 38 with root 40, got {:?}",
+        sus6.zones
+    );
+
+    // `rel_gain=0.5` trims Rel6 by ~ -6.02 dB; `fret_sound=0` mutes FR1!
+    let rel6 = inst
+        .groups
+        .iter()
+        .find(|g| g.name == "AGMCm:Rel6")
+        .ok_or("missing AGMCm:Rel6")?;
+    assert!((rel6.volume_db - (-12.0206)).abs() < 0.05);
+    let fr1 = inst
+        .groups
+        .iter()
+        .find(|g| g.name == "AGMCm:FR1")
+        .ok_or("missing AGMCm:FR1")?;
+    assert!(fr1.muted, "fret_sound=0 must mute FR1");
+
+    // 4. `.agmstate` inside `Documents/Ample Sound/AGM/Presets4/` resolves via sibling `AGM_inst.xml`!
+    fs::write(
+        docs_dir.join("Configs").join("AGM_inst.xml"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<PROPERTIES><VALUE name="InstDir" val="Z:\FakeDrive\Libraries\Ample\AGM_Library"/></PROPERTIES>"#,
+    )?;
+    let agmstate_path = docs_dir.join("Presets4").join("Finger Folk.agmstate");
+    fs::write(
+        &agmstate_path,
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<AAG_STATE Name="Finger Folk" Lib="Finger">
+  <Parameter Name="M-Master Vol" Value="1"/>
+  <Parameter Name="FX-Bypassed" Value="1"/>
+  <Parameter Name="FX-Reverb-Toggle" Value="1"/>
+  <Parameter Name="FX-Reverb-Send" Value="-12"/>
+</AAG_STATE>"#,
+    )?;
+
+    assert!(kontra_format_ample::is_ample_preset_ext(&agmstate_path));
+    let mut reg = Registry::new();
+    reg.register(Ample);
+    let (_, conf) = reg
+        .sniff_file(&agmstate_path)?
+        .ok_or("agmstate sniff failed")?;
+    assert_eq!(conf, Confidence::Exact);
+
+    let p_opts = LoadOptions::default();
+    let mut p_notes = Notes::default();
+    let mut p_cx =
+        LoadCx::new(&mut p_notes, &p_opts).with_library_roots(vec![root.join("Libraries")]);
+    let p_inst = Ample.load(&EntryRef::new(&agmstate_path), &mut p_cx)?;
+    assert!(ir::validate(&p_inst).is_empty());
+    assert_eq!(p_inst.name, "Finger Folk");
+    assert!(!p_inst.samples.is_empty());
+    assert!(
+        p_inst
+            .buses
+            .iter()
+            .any(|b| !b.muted && b.name.contains("Finger (AGMFg)")),
+        "Lib=Finger in .agmstate must activate Finger bus"
+    );
+
+    let _ = fs::remove_dir_all(&root);
     Ok(())
 }
