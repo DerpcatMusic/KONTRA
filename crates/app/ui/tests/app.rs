@@ -3122,3 +3122,103 @@ fn rack_columns_and_header_telemetry_hold_their_places() {
     .any(|id| ui.rect(*id).is_some_and(|r| r.w > 0.));
     assert!(shown, "no telemetry at {small:?}");
 }
+
+/// Browser top toolbar opens Settings directly on the Library tab via Folder
+/// and triggers incremental Refresh via Scan; empty state offers Auto-Detect,
+/// Add Folder, and interactive Change/Remove controls; Settings → Library tab
+/// renders structured format badges, Change/Open/Remove, inline scan progress,
+/// and Kontakt Snapshots Change/Reset.
+#[test]
+fn browser_and_settings_library_folder_overhaul_actions_and_layout() {
+    use kontra_ui::app::{FolderHealth, Format, LibraryFolder, ScanProgress};
+
+    // 1. Browser toolbar: Folder opens Settings on Library tab (1); Scan emits Refresh.
+    let (mut ui, mut app) = (kontra_ui::ui(), about_app());
+    settle(&mut ui, &mut app);
+    let actions = click(&mut ui, &mut app, "browser-scan-machine");
+    assert!(
+        actions.contains(&Action::Refresh),
+        "browser Scan button must trigger fast Refresh, got {actions:?}"
+    );
+    let actions = click(&mut ui, &mut app, "browser-add");
+    assert!(
+        actions.contains(&Action::OpenLibrarySettings),
+        "browser Folder button must emit OpenLibrarySettings, got {actions:?}"
+    );
+    assert_eq!(app.shell.active(), ShellModal::Settings);
+    assert_eq!(app.shell.settings.active_tab, 1);
+
+    // 2. Settings → Library tab: format badges, Change…, Open, Auto-Detect, Rescan,
+    //    inline scan Cancel, and Kontakt Snapshots Reset.
+    let (mut ui, mut app) = (kontra_ui::ui(), about_app());
+    app.folders = vec![
+        LibraryFolder {
+            path: "/storage/Libraries".into(),
+            auto: false,
+            health: FolderHealth::Ok,
+            libraries: 31,
+            patches: 420,
+            formats: vec![
+                (Format::Kontakt, 11, 200),
+                (Format::Uvi, 4, 80),
+                (Format::Sfz, 12, 100),
+                (Format::Ample, 3, 30),
+                (Format::Toontrack, 1, 10),
+            ],
+            ..LibraryFolder::default()
+        },
+        LibraryFolder {
+            path: "/offline/MovedLibs".into(),
+            auto: true,
+            health: FolderHealth::Missing,
+            problem: true,
+            ..LibraryFolder::default()
+        },
+    ];
+    app.scan = Some(ScanProgress {
+        folder: "Libraries".into(),
+        files: 120,
+        found: 5,
+        machine: true,
+    });
+    app.shell.open(ShellModal::Settings);
+    app.shell.settings.active_tab = 1;
+    settle(&mut ui, &mut app);
+
+    let actions = click(&mut ui, &mut app, "auto-detect-folders");
+    assert!(actions.contains(&Action::AutoDetectFolders), "{actions:?}");
+    let actions = click(&mut ui, &mut app, "folder-replace-0");
+    assert!(actions.contains(&Action::ReplaceFolder(0)), "{actions:?}");
+    let actions = click(&mut ui, &mut app, "folder-open-0");
+    assert!(
+        actions.contains(&Action::RevealPath("/storage/Libraries".into())),
+        "{actions:?}"
+    );
+    let actions = click(&mut ui, &mut app, "settings-scan-cancel");
+    assert!(actions.contains(&Action::CancelScan), "{actions:?}");
+    let actions = click(&mut ui, &mut app, "snapshot-folder-reset");
+    assert!(
+        actions.contains(&Action::ClearSnapshotFolder),
+        "{actions:?}"
+    );
+
+    // 3. Browser empty state: Auto-Detect Folders, Add Folder, and interactive Change/Remove rows.
+    let mut ui_empty = kontra_ui::ui();
+    let mut app_empty = App {
+        folders: vec![LibraryFolder {
+            path: "/empty/Folder".into(),
+            health: FolderHealth::Empty,
+            ..LibraryFolder::default()
+        }],
+        ..App::default()
+    };
+    settle(&mut ui_empty, &mut app_empty);
+    let actions = click(&mut ui_empty, &mut app_empty, "empty-scan-machine");
+    assert!(actions.contains(&Action::AutoDetectFolders), "{actions:?}");
+    let actions = click(&mut ui_empty, &mut app_empty, "empty-add-folder");
+    assert!(actions.contains(&Action::AddFolder), "{actions:?}");
+    let actions = click(&mut ui_empty, &mut app_empty, "empty-folder-replace-0");
+    assert!(actions.contains(&Action::ReplaceFolder(0)), "{actions:?}");
+    let actions = click(&mut ui_empty, &mut app_empty, "empty-folder-remove-0");
+    assert!(actions.contains(&Action::RemoveFolder(0)), "{actions:?}");
+}

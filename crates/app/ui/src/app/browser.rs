@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use kontra_design::ui::{self, Plane, PressTone, TextSize, TextTone};
 use kontra_design::{
     Icon, LookSet, Response, Tone, Type, a11y_button, activated, card_scrim, dim, edges, glyph,
-    hhair, hstrip, htight, icon_button, ink_cap, palette, resolve_fill, tally, tinted, toggle_menu,
-    vgroup, vhair, vtight,
+    hhair, hstrip, htight, icon_button, palette, resolve_fill, tally, tinted, toggle_menu, vgroup,
+    vhair, vtight,
 };
 use kontra_ui_model::{AssetRef, ImageMeta};
 use morf::geometry::Point;
@@ -27,7 +27,7 @@ use crate::Pictures;
 use crate::theme::{
     CONTROL, HAIR, MARK, MICRO, NOTCH, SIDEBAR, SMALL, SPACE, TEXT, TIGHT, ink, secondary, warning,
 };
-use morf_kit::{container, label};
+use morf_kit::container;
 
 const SPLIT: f64 = 0.55;
 const SPLIT_MIN: f64 = 0.14;
@@ -621,23 +621,30 @@ fn libraries(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App, out: &mut Vec<Act
 
     let v = &mut app.view;
     let search = super::search_entry(ui, t, "search", "Search libraries", &mut v.search);
-    let add = icon_button(ui, "browser-add", Icon::Plus, "Add a library folder", false);
-    if add.changed {
-        out.push(Action::AddFolder);
-    }
+    let folders_btn = icon_button(
+        ui,
+        "browser-add",
+        Icon::Folder,
+        "Library Folders\u{2026}",
+        false,
+    );
     let scanning = app.scan.clone();
-    let machine = icon_button(
+    let rescan = icon_button(
         ui,
         "browser-scan-machine",
         Icon::Scan,
-        "Scan my machine: find every library on this computer's drives",
-        scanning.as_ref().is_some_and(|s| s.machine),
+        if scanning.is_some() {
+            "Stop rescanning"
+        } else {
+            "Rescan library folders"
+        },
+        scanning.is_some(),
     );
-    if machine.changed {
+    if rescan.changed {
         out.push(if scanning.is_some() {
             Action::CancelScan
         } else {
-            Action::ScanMachine
+            Action::Refresh
         });
     }
     let hide = icon_button(ui, "browser-hide", Icon::Left, "Hide the browser", false);
@@ -828,30 +835,19 @@ fn libraries(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App, out: &mut Vec<Act
         Shelf::All if app.libraries.is_empty() && app.scan.is_none() => empty(ui, t, app, out),
         Shelf::All => libraries_grid(ui, t, app),
     };
-    let progress = scanning.map(|s| {
-        let cancel = ui::press(ui, t, "scan-cancel", None, "Cancel", PressTone::Quiet);
-        if cancel.changed {
-            out.push(Action::CancelScan);
-        }
-        let (place, counts) = scan_line(&s);
-        hstrip([
-            col![
-                ui::text(t, place, TextSize::Caption, TextTone::Secondary),
-                ui::text(t, counts, TextSize::Caption, TextTone::Secondary),
-            ]
-            .align(Align::Start)
-            .min_w(0)
-            .grow(1)
-            .id("scan-progress"),
-            cancel.el,
-        ])
-        .pad((SPACE, TIGHT))
-    });
+    if folders_btn.changed {
+        app.shell.settings.active_tab = 1;
+        app.shell.open(morf_kit_shell::ShellModal::Settings);
+        out.push(Action::OpenLibrarySettings);
+    }
+    let progress = scanning
+        .as_ref()
+        .map(|s| scan_progress_strip(ui, t, s, "scan-cancel", out));
     let mut head_rows = vec![
         htight([
             search.el.grow(1).min_w(0),
-            machine.el,
-            add.el,
+            folders_btn.el,
+            rescan.el,
             tiles.el,
             hide.el,
         ]),
@@ -891,8 +887,11 @@ fn scan_line(s: &super::ScanProgress) -> (String, String) {
         out
     };
     let place: Vec<&str> = [
-        "Scanning",
-        if s.machine { "this machine" } else { "" },
+        if s.machine {
+            "Auto-detecting"
+        } else {
+            "Scanning"
+        },
         &s.folder,
     ]
     .into_iter()
@@ -908,36 +907,157 @@ fn scan_line(s: &super::ScanProgress) -> (String, String) {
     )
 }
 
-/// One scanned folder: path, optional "auto" tag, scan status, and optional hint.
-pub(super) fn scan_folder(f: &super::LibraryFolder, control: Option<El>) -> El {
-    let mut top = vec![
-        ink_cap(f.path.clone())
-            .lines(1)
+/// Shared inline scan progress strip with a Cancel button (used in Browser and Settings → Library).
+pub(super) fn scan_progress_strip(
+    ui: &mut Ui,
+    t: &morf_kit::Tokens,
+    s: &super::ScanProgress,
+    cancel_id: &str,
+    out: &mut Vec<Action>,
+) -> El {
+    let cancel = ui::press(ui, t, cancel_id, None, "Cancel", PressTone::Quiet);
+    if cancel.changed {
+        out.push(Action::CancelScan);
+    }
+    let (place, counts) = scan_line(s);
+    ui::region(
+        t,
+        Plane::Panel,
+        hstrip([
+            col![
+                ui::text(t, place, TextSize::Caption, TextTone::Primary),
+                ui::text(t, counts, TextSize::Caption, TextTone::Secondary),
+            ]
+            .align(Align::Start)
             .min_w(0)
             .grow(1)
-            .tip(f.path.clone()),
+            .id("scan-progress"),
+            cancel.el.shrink(0),
+        ])
+        .pad((SPACE, TIGHT)),
+    )
+}
+
+fn format_count_badge(t: &morf_kit::Tokens, format: Format, libs: usize, patches: usize) -> El {
+    let tip = format!(
+        "{}: {} {} \u{b7} {} {}",
+        format.label(),
+        libs,
+        if libs == 1 { "library" } else { "libraries" },
+        patches,
+        if patches == 1 { "patch" } else { "patches" },
+    );
+    ui::region(
+        t,
+        Plane::Control,
+        ui::text(
+            t,
+            format!("{} {libs}", format.folder_tag()),
+            TextSize::Caption,
+            TextTone::Primary,
+        )
+        .pad((TIGHT, NOTCH * 0.5)),
+    )
+    .shrink(0)
+    .tip(tip)
+}
+
+/// Structured library folder row:
+/// - Line 1: leaf folder name, optional `auto` tag, compact inline format badges
+///   (`NK 11`, `UVI 4`, `SFZ 12`, `AMP 3`, `TT 1`), structured `libs · patches`
+///   or health badge (`Missing` / `No access` / `0 libraries`), and right-side controls.
+/// - Line 2: full path muted (with tooltip).
+/// - Line 3 (optional): actionable hint (Flatpak override / mount permissions).
+pub(super) fn scan_folder(
+    t: &morf_kit::Tokens,
+    f: &super::LibraryFolder,
+    control: Option<El>,
+) -> El {
+    let mut header_items = vec![
+        ui::text(t, f.leaf_name(), TextSize::Body, TextTone::Primary)
+            .tip(f.path.clone())
+            .shrink(1),
     ];
     if f.auto {
-        top.push(dim("auto").tip("Found on its own; remove to hide it"));
+        header_items.push(
+            ui::text(t, "auto", TextSize::Caption, TextTone::Secondary)
+                .shrink(0)
+                .tip("Auto-detected folder; remove to hide"),
+        );
     }
-    top.extend(control);
-    let mut lines = vec![htight(top)];
-    if !f.status.is_empty() {
-        lines.push(if f.problem {
-            htight([
-                glyph(Icon::Warning, TEXT, Fill::from(warning()), false).shrink(0),
-                label(&kontra_design::kit(), f.status.clone())
-                    .ty(Type::Caption)
-                    .tone(Tone::Warning)
-                    .el()
-                    .wrap_text()
-                    .min_w(0)
-                    .grow(1),
-            ])
-        } else {
-            row![dim(f.status.clone()).wrap_text().min_w(0).grow(1)]
-        });
+    for &(fmt, libs, patches) in f.formats.iter().take(5) {
+        if libs > 0 {
+            header_items.push(format_count_badge(t, fmt, libs, patches));
+        }
     }
+    match f.effective_health() {
+        super::FolderHealth::Missing => {
+            header_items.push(
+                htight([
+                    glyph(Icon::Warning, SMALL, Fill::from(warning()), false).shrink(0),
+                    ui::text(t, "Missing", TextSize::Caption, TextTone::Warning).shrink(0),
+                ])
+                .shrink(0),
+            );
+        }
+        super::FolderHealth::PermissionDenied => {
+            header_items.push(
+                htight([
+                    glyph(Icon::Warning, SMALL, Fill::from(warning()), false).shrink(0),
+                    ui::text(t, "No access", TextSize::Caption, TextTone::Warning).shrink(0),
+                ])
+                .shrink(0),
+            );
+        }
+        super::FolderHealth::Error(err) => {
+            header_items.push(
+                htight([
+                    glyph(Icon::Warning, SMALL, Fill::from(warning()), false).shrink(0),
+                    ui::text(t, "Error", TextSize::Caption, TextTone::Warning).shrink(0),
+                ])
+                .tip(err)
+                .shrink(0),
+            );
+        }
+        super::FolderHealth::Empty => {
+            header_items
+                .push(ui::text(t, "0 libraries", TextSize::Caption, TextTone::Secondary).shrink(0));
+        }
+        super::FolderHealth::Ok => {
+            if f.libraries > 0 {
+                let lib_word = if f.libraries == 1 { "lib" } else { "libs" };
+                let patch_word = if f.patches == 1 { "patch" } else { "patches" };
+                let counts = if f.patches > 0 {
+                    format!(
+                        "{} {lib_word} \u{b7} {} {patch_word}",
+                        f.libraries, f.patches
+                    )
+                } else {
+                    format!("{} {lib_word}", f.libraries)
+                };
+                header_items
+                    .push(ui::text(t, counts, TextSize::Caption, TextTone::Secondary).shrink(0));
+            } else if !f.status.is_empty() {
+                header_items.push(
+                    ui::text(t, f.status.clone(), TextSize::Caption, TextTone::Secondary).min_w(0),
+                );
+            }
+        }
+    }
+
+    let left = container::strip(t, header_items)
+        .align(Align::Center)
+        .min_w(0)
+        .grow(1);
+    let mut top = vec![left];
+    top.extend(control.map(|c| c.shrink(0)));
+
+    let mut lines = vec![htight(top).align(Align::Center).min_w(0).w(Len::Pct(100.))];
+    lines.push(
+        ui::text(t, f.path.clone(), TextSize::Caption, TextTone::Secondary)
+            .w(Len::Pct(100.))
+            .tip(f.path.clone()),
+    );
     if let Some(hint) = &f.hint {
         lines.push(dim(hint.clone()).wrap_text().w(Len::Pct(100.)).min_w(0));
     }
@@ -945,36 +1065,77 @@ pub(super) fn scan_folder(f: &super::LibraryFolder, control: Option<El>) -> El {
 }
 
 fn empty(ui: &mut Ui, t: &morf_kit::Tokens, app: &App, out: &mut Vec<Action>) -> El {
-    let scan = ui::press(
+    let detect = ui::press(
         ui,
         t,
         "empty-scan-machine",
         None,
-        "Scan my machine",
+        "Auto-Detect Folders",
         PressTone::Primary,
     );
-    if scan.changed {
-        out.push(Action::ScanMachine);
+    if detect.changed {
+        out.push(Action::AutoDetectFolders);
     }
     let add = ui::press(
         ui,
         t,
         "empty-add-folder",
         None,
-        "Add folder\u{2026}",
+        "Add Folder\u{2026}",
         PressTone::Quiet,
     );
     if add.changed {
         out.push(Action::AddFolder);
     }
     let said = if app.folders.is_empty() {
-        "No libraries yet. Scan this machine, or add the folder your libraries are in."
+        "No libraries yet. Auto-detect installed library folders, or add a folder."
     } else {
         "No libraries found in these folders:"
     };
     let mut rows = vec![dim(said).wrap_text().w(Len::Pct(100.)).min_w(0)];
-    rows.extend(app.folders.iter().map(|f| scan_folder(f, None)));
-    rows.push(hstrip([scan.el, add.el]));
+    if !app.folders.is_empty() {
+        let mut folder_items = Vec::with_capacity(app.folders.len());
+        for (n, f) in app.folders.iter().enumerate() {
+            let change = ui::press(
+                ui,
+                t,
+                format!("empty-folder-replace-{n}"),
+                None,
+                "Change\u{2026}",
+                PressTone::Quiet,
+            );
+            if change.changed {
+                out.push(Action::ReplaceFolder(n));
+            }
+            let remove = ui::press(
+                ui,
+                t,
+                format!("empty-folder-remove-{n}"),
+                Some(Icon::Close),
+                if f.auto {
+                    "Hide this auto-detected folder"
+                } else {
+                    "Remove this folder"
+                },
+                PressTone::Quiet,
+            );
+            if remove.changed {
+                out.push(Action::RemoveFolder(n));
+            }
+            let controls = htight([change.el, remove.el]).shrink(0);
+            folder_items.push(ui::region(
+                t,
+                Plane::Panel,
+                scan_folder(t, f, Some(controls)).pad((SPACE, TIGHT)),
+            ));
+        }
+        rows.push(ui::region(
+            t,
+            Plane::Well,
+            vhair(folder_items).align(Align::Stretch).pad(TIGHT),
+        ));
+    }
+    rows.push(hstrip([detect.el, add.el]));
     vgroup(rows)
         .pad(SPACE * 2.)
         .w(Len::Pct(100.))
@@ -1478,7 +1639,7 @@ mod tests {
         assert_eq!(line("", 0, 0, false), "Scanning… | 0 files · 0 libraries");
         assert_eq!(
             line("UVI", 1_234_567, 1000, true),
-            "Scanning this machine UVI… | 1,234,567 files · 1,000 libraries"
+            "Auto-detecting UVI… | 1,234,567 files · 1,000 libraries"
         );
     }
 

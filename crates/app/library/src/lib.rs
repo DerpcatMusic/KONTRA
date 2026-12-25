@@ -23,7 +23,7 @@ pub use folder::{Folder, natural};
 pub use index::{identity, stale};
 pub use kontra_format::{ProtectionStatus, ProtectionSystem};
 pub use name::{clean_name, product};
-pub use prefs::Prefs;
+pub use prefs::{Prefs, normalize_roots};
 
 /// A folder or `.ufs` bank the player added.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -191,6 +191,22 @@ pub struct Issue {
     pub kind: Option<std::io::ErrorKind>,
 }
 
+/// Structured health state of a scanned library root.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum FolderHealth {
+    /// Root exists and matched at least one library (or has not finished scanning yet).
+    #[default]
+    Ok,
+    /// Root exists and was scanned, but matched zero libraries.
+    Empty,
+    /// Root path does not exist on disk.
+    Missing,
+    /// Root path could not be read due to OS permissions.
+    PermissionDenied,
+    /// Root scan failed with another I/O or format error.
+    Error(String),
+}
+
 /// How one root's scan went.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RootStatus {
@@ -213,6 +229,27 @@ pub struct RootStatus {
 }
 
 impl RootStatus {
+    /// Structured health classification for UI badges without parsing prose.
+    #[must_use]
+    pub fn health(&self) -> FolderHealth {
+        use std::io::ErrorKind;
+        match &self.error {
+            Some(e) => match e.kind {
+                Some(ErrorKind::NotFound) => FolderHealth::Missing,
+                Some(ErrorKind::PermissionDenied) => FolderHealth::PermissionDenied,
+                _ => FolderHealth::Error(e.reason.clone()),
+            },
+            None if self.libraries == 0 => FolderHealth::Empty,
+            None => FolderHealth::Ok,
+        }
+    }
+
+    /// Total catalogued patches across all formats under this root.
+    #[must_use]
+    pub fn patches(&self) -> usize {
+        self.format_counts.iter().map(|(_, _, p)| *p).sum()
+    }
+
     /// One-line summary of the root's scan result.
     #[must_use]
     pub fn summary(&self) -> String {
@@ -412,8 +449,27 @@ pub(crate) const CORE_AUDIO: &[&str] = &["wav", "aif", "aiff", "flac", "ogg"];
 
 /// Toontrack preset extensions, among [`PRESETS`].
 const TOONTRACK_PRESETS: &[&str] = &["s20", "sd3p", "s3p", "s3m", "ezd", "ezp"];
-/// Ample Sound preset extensions, among [`PRESETS`].
+/// Ample Sound fixed preset extensions, among [`PRESETS`].
 const AMPLE_PRESETS: &[&str] = &["acpf", "aspreset", "amp"];
+
+/// True when `ext` (case-insensitive, without leading dot) is an Ample Sound
+/// preset extension: `.acpf`, `.aspreset`, `.amp`, or `*.a*state` (`.agmstate`,
+/// `.agvcstate`, `.amhstate`, `.ampstate`, `.agfstate`, `.agtstate`,
+/// `.agpfstate`, etc.).
+#[must_use]
+pub fn is_ample_preset_ext(ext: &str) -> bool {
+    let lower = ext.to_ascii_lowercase();
+    let e = lower.as_str();
+    AMPLE_PRESETS.contains(&e)
+        || (e.starts_with('a')
+            && e.ends_with("state")
+            && e.len() >= "astate".len()
+            && e.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+pub(crate) fn is_preset_ext(ext: &str) -> bool {
+    PRESETS.contains(&ext) || is_ample_preset_ext(ext)
+}
 pub(crate) const BANKS: &[&str] = &["ufs", "sf2", "sf3"];
 pub(crate) const MONOLITHS: &[&str] = &["nkx", "nkc", "nkr"];
 pub(crate) const AUDIO: &[&str] = &["wav", "ncw", "aif", "aiff", "flac", "ogg"];
@@ -464,8 +520,15 @@ pub(crate) fn unescape_xml(s: &str) -> String {
         .replace("&gt;", ">")
 }
 
-pub(crate) fn path_identity(path: &Path) -> PathBuf {
-    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+/// Canonical path identity for deduplication and containment checks.
+///
+/// Uses [`Path::canonicalize`] when the path exists on disk and falls back to
+/// lexically normalized components (stripping trailing separators and redundant
+/// `.` segments) for missing/unmounted paths.
+#[must_use]
+pub fn path_identity(path: &Path) -> PathBuf {
+    path.canonicalize()
+        .unwrap_or_else(|_| path.components().collect())
 }
 
 fn is_symlink(path: &Path) -> bool {
@@ -709,6 +772,8 @@ struct Listing {
     ample_dbconfig: bool,
     /// An Ample Sound `.ascf` compact sample container file.
     ample_ascf: bool,
+    /// An Ample Sound preset bundle (`Configs/*_inst.xml` beside `Presets/`).
+    ample_bundle: bool,
     instruments: bool,
     samples: bool,
     monolith: bool,
@@ -794,7 +859,18 @@ pub(crate) fn is_ample_dbconfig_path(path: &Path) -> bool {
 }
 
 fn is_ample_preset_path(path: &Path) -> bool {
-    is_ample_dbconfig_path(path) || AMPLE_PRESETS.contains(&ext(path).as_str())
+    is_ample_dbconfig_path(path) || is_ample_preset_ext(&ext(path))
+}
+
+fn has_ample_inst_config(configs_dir: &Path) -> bool {
+    std::fs::read_dir(configs_dir).ok().is_some_and(|entries| {
+        entries.flatten().any(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.to_ascii_lowercase().ends_with("_inst.xml"))
+                && e.path().is_file()
+        })
+    })
 }
 
 pub(crate) fn is_ample_container_path(path: &Path) -> bool {
@@ -1050,6 +1126,7 @@ fn list(dir: &Path, issues: &mut Vec<Issue>) -> Listing {
             return out;
         }
     };
+    let (mut has_configs, mut has_presets_dir) = (false, false);
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_lowercase();
         let Ok(kind) = entry.file_type() else {
@@ -1067,6 +1144,8 @@ fn list(dir: &Path, issues: &mut Vec<Issue>) -> Listing {
                 "instruments" | "multis" => out.instruments = true,
                 "samples" => out.samples = true,
                 "sounds" => out.sdx_hint.1 = true,
+                "configs" => has_configs = true,
+                "presets" => has_presets_dir = true,
                 _ => {}
             }
             out.folders.push(path);
@@ -1102,11 +1181,19 @@ fn list(dir: &Path, issues: &mut Vec<Issue>) -> Listing {
                 out.presets += 1;
                 out.banks.push(path);
             }
-            e if PRESETS.contains(&e) => out.presets += 1,
+            e if is_preset_ext(e) => out.presets += 1,
             e if AUDIO.contains(&e) => out.audio += 1,
             e if !COMPANIONS.contains(&e) => out.other += 1,
             _ => {}
         }
+    }
+    if has_configs && has_presets_dir {
+        out.ample_bundle = out.folders.iter().any(|f| {
+            f.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("configs"))
+                && has_ample_inst_config(f)
+        });
     }
     out.folders.sort();
     out.banks.sort();
@@ -1282,6 +1369,7 @@ fn search(
         let strong = sdx
             || l.nicnt.is_some()
             || l.ample_dbconfig
+            || l.ample_bundle
             || l.instruments
             || (non_bank_presets > 0 && (l.samples || l.monolith));
         let dir_name = file_name(&v.dir);
@@ -1810,7 +1898,7 @@ fn walk(dir: &Path, state: &mut Walk<'_>, presets: &mut Vec<PathBuf>, art: &mut 
                 continue;
             }
             match ext(&path).as_str() {
-                e if PRESETS.contains(&e) || BANKS.contains(&e) => {
+                e if is_preset_ext(e) || BANKS.contains(&e) => {
                     record_best(&mut files, path, alias);
                 }
                 e if ART.contains(&e) => record_best(&mut artwork, path, alias),
@@ -2018,5 +2106,108 @@ mod tests {
             r_skin_logo > r_nkr,
             "UI skin sprites in Resources/pictures/ ({r_skin_logo}) must rank after containers ({r_nkr})"
         );
+    }
+
+    #[test]
+    fn ample_state_presets_are_recognized_and_scanned_as_ample_libraries() {
+        for ext in [
+            "agmstate",
+            "agvcstate",
+            "amhstate",
+            "ampstate",
+            "agfstate",
+            "agtstate",
+            "agpfstate",
+            "ACPF",
+            "aspreset",
+            "amp",
+        ] {
+            assert!(is_ample_preset_ext(ext), "expected Ample preset ext: {ext}");
+        }
+        for bad in ["state", "nki", "xml", "bstate", "agm_state", "sfz"] {
+            assert!(!is_ample_preset_ext(bad), "unexpected Ample ext: {bad}");
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "kontra-ample-state-scan-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let agvc = dir.join("AGVC");
+        std::fs::create_dir_all(agvc.join("Configs")).unwrap();
+        std::fs::create_dir_all(agvc.join("Presets")).unwrap();
+        std::fs::write(
+            agvc.join("Configs/AGVC_inst.xml"),
+            r#"<PROPERTIES><VALUE name="InstDir" val="D:\Libraries\Ample\AGVC_Library"/></PROPERTIES>"#,
+        )
+        .unwrap();
+        std::fs::write(agvc.join("Presets/Default.agvcstate"), "<Preset/>").unwrap();
+        std::fs::write(agvc.join("Presets/Highway.agvcstate"), "<Preset/>").unwrap();
+
+        let mut cache = Cache::default();
+        let progress = Progress::default();
+        let catalog = scan(
+            &[Root {
+                path: dir.clone(),
+                single: false,
+                auto: false,
+            }],
+            &progress,
+            &mut cache,
+            &|_| Ok(Vec::new()),
+        )
+        .expect("scan completed");
+        assert_eq!(catalog.libraries.len(), 1);
+        assert_eq!(catalog.libraries[0].name, "AGVC");
+        assert_eq!(catalog.libraries[0].format, Format::Ample);
+        assert_eq!(catalog.libraries[0].presets.len(), 2);
+        assert_eq!(catalog.roots[0].health(), FolderHealth::Ok);
+        assert_eq!(catalog.roots[0].patches(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn root_status_health_maps_errors_and_empty_cleanly() {
+        let ok = RootStatus {
+            libraries: 2,
+            format_counts: vec![(Format::Kontakt, 2, 15)],
+            ..RootStatus::default()
+        };
+        assert_eq!(ok.health(), FolderHealth::Ok);
+        assert_eq!(ok.patches(), 15);
+
+        let empty = RootStatus::default();
+        assert_eq!(empty.health(), FolderHealth::Empty);
+
+        let missing = RootStatus {
+            error: Some(Issue {
+                kind: Some(std::io::ErrorKind::NotFound),
+                reason: "not found".into(),
+                ..Issue::default()
+            }),
+            ..RootStatus::default()
+        };
+        assert_eq!(missing.health(), FolderHealth::Missing);
+
+        let denied = RootStatus {
+            error: Some(Issue {
+                kind: Some(std::io::ErrorKind::PermissionDenied),
+                reason: "permission denied".into(),
+                ..Issue::default()
+            }),
+            ..RootStatus::default()
+        };
+        assert_eq!(denied.health(), FolderHealth::PermissionDenied);
+
+        let other = RootStatus {
+            error: Some(Issue {
+                kind: Some(std::io::ErrorKind::Other),
+                reason: "i/o fault".into(),
+                ..Issue::default()
+            }),
+            ..RootStatus::default()
+        };
+        assert_eq!(other.health(), FolderHealth::Error("i/o fault".into()));
     }
 }

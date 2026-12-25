@@ -15,7 +15,7 @@ use morf_kit_shell::{
 };
 
 use super::{Action, App, Presentation, SCALES, Sheet};
-use crate::theme::{CONTROL, INSET, Look, SPACE, TEXT, TOKENS};
+use crate::theme::{CONTROL, INSET, Look, SPACE, TEXT, TIGHT, TOKENS};
 
 #[cfg(any(feature = "matari", not(feature = "compat")))]
 const REPO_URL: &str = "https://github.com/Matari-Audio/KONTRA";
@@ -84,15 +84,70 @@ fn library(
     out: &mut Vec<Action>,
     floating: &mut Option<El>,
 ) -> El {
-    let add = ui::press(ui, t, "add-folder", None, "Add folder…", PressTone::Primary);
+    let add = ui::press(
+        ui,
+        t,
+        "add-folder",
+        None,
+        "Add Folder\u{2026}",
+        PressTone::Primary,
+    );
     out.extend(add.changed.then_some(Action::AddFolder));
+    let auto_detect = ui::press(
+        ui,
+        t,
+        "auto-detect-folders",
+        None,
+        "Auto-Detect",
+        PressTone::Quiet,
+    );
+    out.extend(auto_detect.changed.then_some(Action::AutoDetectFolders));
     let rescan = ui::press(ui, t, "rescan", None, "Rescan", PressTone::Quiet);
     out.extend(rescan.changed.then_some(Action::Refresh));
-    let choose = ui::press(ui, t, "snapshot-folder", None, "Choose…", PressTone::Quiet);
-    out.extend(choose.changed.then_some(Action::ChooseSnapshotFolder));
+    let change_snap = ui::press(
+        ui,
+        t,
+        "snapshot-folder",
+        None,
+        "Change\u{2026}",
+        PressTone::Quiet,
+    );
+    out.extend(change_snap.changed.then_some(Action::ChooseSnapshotFolder));
+    let reset_snap = ui::press(
+        ui,
+        t,
+        "snapshot-folder-reset",
+        None,
+        "Reset",
+        PressTone::Quiet,
+    );
+    out.extend(reset_snap.changed.then_some(Action::ClearSnapshotFolder));
+
     let menu_t = ui::menu(t);
     let mut folder_rows = Vec::new();
     for (n, f) in app.folders.iter().enumerate() {
+        let replace = ui::press(
+            ui,
+            t,
+            format!("folder-replace-{n}"),
+            None,
+            "Change\u{2026}",
+            PressTone::Quiet,
+        );
+        out.extend(replace.changed.then_some(Action::ReplaceFolder(n)));
+
+        let open_btn = ui::press(
+            ui,
+            t,
+            format!("folder-open-{n}"),
+            None,
+            "Open",
+            PressTone::Quiet,
+        );
+        if open_btn.changed {
+            out.push(Action::RevealPath(f.path.clone()));
+        }
+
         let menu_id = format!("folder-actions-{n}");
         let was_open = app.view.menu.as_deref() == Some(menu_id.as_str());
         let actions_btn = ui::press(
@@ -132,23 +187,33 @@ fn library(
             format!("folder-remove-{n}"),
             Some(Icon::Close),
             if f.auto {
-                "Hide this found folder"
+                "Hide this auto-detected folder"
             } else {
                 "Remove this folder"
             },
             PressTone::Quiet,
         );
         out.extend(remove.changed.then_some(Action::RemoveFolder(n)));
-        let controls = htight([actions_btn.el, remove.el]).shrink(0);
-        folder_rows.push(super::browser::scan_folder(f, Some(controls)).id(format!("folder-{n}")));
+        let controls = htight([replace.el, open_btn.el, actions_btn.el, remove.el]).shrink(0);
+        folder_rows.push(
+            ui::region(
+                t,
+                Plane::Panel,
+                super::browser::scan_folder(t, f, Some(controls)).pad((SPACE, TIGHT)),
+            )
+            .id(format!("folder-{n}")),
+        );
     }
     if app.folders.is_empty() {
-        folder_rows.push(ui::text(
-            t,
-            "No folders yet",
-            TextSize::Caption,
-            TextTone::Secondary,
-        ));
+        folder_rows.push(
+            ui::text(
+                t,
+                "No library folders yet — click Add Folder\u{2026} or Auto-Detect.",
+                TextSize::Caption,
+                TextTone::Secondary,
+            )
+            .pad((SPACE, TIGHT)),
+        );
     }
     let folder_list = ui::region(
         t,
@@ -159,8 +224,19 @@ fn library(
     .scroll_y()
     .align(Align::Stretch)
     .id("settings-folder-list");
-    let mut rows = vec![folder_list];
-    rows.push(hstrip([spacer(), rescan.el, add.el]).w(Len::Pct(100.)));
+
+    let mut rows = vec![hstrip([add.el, auto_detect.el, rescan.el, spacer()]).w(Len::Pct(100.))];
+    if let Some(scan) = app.scan.as_ref() {
+        rows.push(super::browser::scan_progress_strip(
+            ui,
+            t,
+            scan,
+            "settings-scan-cancel",
+            out,
+        ));
+    }
+    rows.push(folder_list);
+
     let (path, found) = &app.snapshot_folder;
     let (said, tip) = match found {
         Some(true) => (
@@ -172,16 +248,17 @@ fn library(
         ),
         Some(false) => ("Not found".to_owned(), format!("Not found: {path}")),
         None => (
-            "Not set".to_owned(),
+            "Default / Not set".to_owned(),
             "Choose the User Content folder Kontakt saves snapshots in".to_owned(),
         ),
     };
     rows.push(line(
         t,
-        "Kontakt snapshots",
+        "Kontakt Snapshots",
         hstrip([
             ui::text(t, said, TextSize::Caption, TextTone::Secondary).tip(tip),
-            choose.el,
+            change_snap.el,
+            reset_snap.el,
         ]),
     ));
     group(t, "Library", rows)
@@ -456,6 +533,9 @@ fn activity_items(app: &App) -> Vec<ActivityItem> {
 pub fn mirror(dst: &mut App, src: &App) {
     if dst.folders != src.folders {
         dst.folders.clone_from(&src.folders);
+    }
+    if dst.scan != src.scan {
+        dst.scan.clone_from(&src.scan);
     }
     if dst.snapshot_folder != src.snapshot_folder {
         dst.snapshot_folder.clone_from(&src.snapshot_folder);

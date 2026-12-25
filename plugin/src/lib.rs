@@ -2095,6 +2095,10 @@ impl BackgroundTask for Tick {
                 browser.add_root(path);
                 None
             }
+            Some(Ok((folder::Wanted::ReplaceFolder(n), path))) => {
+                browser.replace_root(n, path);
+                None
+            }
             Some(Ok((folder::Wanted::Snapshots, path))) => {
                 browser.set_kontakt(path);
                 None

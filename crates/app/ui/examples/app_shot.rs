@@ -255,6 +255,7 @@ fn specimen() -> App {
                 status: "not found".into(),
                 hint: Some("Check the folder's permissions; an NTFS/exFAT drive needs mounting with uid=<you> (or the permissions option).".into()),
                 problem: true,
+                ..Default::default()
             },
             app::LibraryFolder {
                 path: "/mnt/external/cloud/uni work/Berklee College Of Music/5th Semester/EP-322 - Advanced Sound Design Techniques/Final Project Sound".into(),

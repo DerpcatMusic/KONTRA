@@ -242,6 +242,15 @@ impl Format {
             Self::Ample => "AMP",
         }
     }
+
+    /// Compact inline format badge code for Library Folder rows (`NK`, `UVI`, `SFZ`, `AMP`, `TT`, ...).
+    #[must_use]
+    pub const fn folder_tag(self) -> &'static str {
+        match self {
+            Self::Toontrack => "TT",
+            other => other.tag(),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -337,13 +346,63 @@ pub enum PartTab {
     Editor,
 }
 
+/// Structured health state of a configured library folder.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum FolderHealth {
+    #[default]
+    Ok,
+    Empty,
+    Missing,
+    PermissionDenied,
+    Error(String),
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LibraryFolder {
     pub path: String,
     pub auto: bool,
+    pub health: FolderHealth,
+    pub libraries: usize,
+    pub patches: usize,
+    /// Per-format `(format, libraries, patches)` breakdown.
+    pub formats: Vec<(Format, usize, usize)>,
     pub status: String,
     pub hint: Option<String>,
     pub problem: bool,
+}
+
+impl LibraryFolder {
+    /// Final directory name for compact display, falling back to `path` for roots.
+    #[must_use]
+    pub fn leaf_name(&self) -> &str {
+        self.path
+            .rsplit(['/', '\\'])
+            .find(|s| !s.is_empty())
+            .unwrap_or(&self.path)
+    }
+
+    /// Structured health state, inferring from legacy `problem`/`status` fields
+    /// when constructed in tests or fixtures without setting `health`.
+    #[must_use]
+    pub fn effective_health(&self) -> FolderHealth {
+        if self.health != FolderHealth::Ok {
+            return self.health.clone();
+        }
+        if self.problem {
+            let lower = self.status.to_ascii_lowercase();
+            if lower.contains("not found") {
+                FolderHealth::Missing
+            } else if lower.contains("permission") {
+                FolderHealth::PermissionDenied
+            } else if lower.starts_with("0 libraries") || self.status.is_empty() {
+                FolderHealth::Empty
+            } else {
+                FolderHealth::Error(self.status.clone())
+            }
+        } else {
+            FolderHealth::Ok
+        }
+    }
 }
 
 impl From<&str> for LibraryFolder {
@@ -788,7 +847,15 @@ pub enum Action {
     Star(usize, bool),
     StarPreset(usize, usize, bool),
     AddFolder,
+    /// Opens Settings directly on the Library tab.
+    OpenLibrarySettings,
+    /// Runs fast cross-platform staged auto-detection of library folders.
+    AutoDetectFolders,
+    /// Opens a folder picker to atomically replace library folder slot `n`.
+    ReplaceFolder(usize),
     ChooseSnapshotFolder,
+    /// Resets the custom Kontakt snapshot folder override back to automatic detection.
+    ClearSnapshotFolder,
     NewParts {
         next_channel: bool,
         own_output: bool,

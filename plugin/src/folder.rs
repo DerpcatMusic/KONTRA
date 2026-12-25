@@ -29,6 +29,8 @@ pub enum Wanted {
     /// One more folder of libraries to scan.
     #[default]
     Libraries,
+    /// Atomically replaces library folder slot `n` with the picked folder.
+    ReplaceFolder(usize),
     /// Kontakt's user snapshot folder ([`kontra_library::Prefs::kontakt_snapshots`]).
     Snapshots,
     /// Save the formatted diagnostics report to the chosen file.
@@ -42,6 +44,7 @@ impl Wanted {
     fn title(&self) -> &'static str {
         match self {
             Self::Libraries => "A folder of libraries",
+            Self::ReplaceFolder(_) => "Choose replacement library folder",
             Self::Snapshots => "Kontakt's user snapshot folder (User Content)",
             Self::ExportReport(_) => "Export KONTRA diagnostics report",
             Self::Locate(_) => "The folder the missing library is in now",
@@ -51,7 +54,7 @@ impl Wanted {
     fn save_file_name(&self) -> Option<&'static str> {
         match self {
             Self::ExportReport(_) => Some("kontra-report.txt"),
-            Self::Libraries | Self::Snapshots | Self::Locate(_) => None,
+            Self::Libraries | Self::ReplaceFolder(_) | Self::Snapshots | Self::Locate(_) => None,
         }
     }
 }

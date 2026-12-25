@@ -10,7 +10,7 @@ use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::Instant;
 
 #[cfg(feature = "compat")]
-use crate::{AUDIO, BANKS, MONOLITHS, PRESETS, unescape_xml};
+use crate::{AUDIO, BANKS, MONOLITHS, is_preset_ext, unescape_xml};
 use crate::{CORE_AUDIO, CORE_BANKS, CORE_PRESETS, Progress, Root, lock};
 
 // ---------------------------------------------------------------------------
@@ -219,7 +219,7 @@ pub fn walk(starts: &[PathBuf], limits: Limits, progress: &Progress) -> Vec<Hit>
                 "ascf" => ample_ascf = true,
                 e if MONOLITHS.contains(&e) => monolith = true,
                 e if BANKS.contains(&e) => banks += 1,
-                e if PRESETS.contains(&e) => presets += 1,
+                e if is_preset_ext(e) => presets += 1,
                 e if AUDIO.contains(&e) => audio += 1,
                 _ => {}
             }
@@ -1038,6 +1038,339 @@ mod compat_registrations {
         }
     }
 
+    /// Parses `<VALUE name="InstDir" val="..."/>` (and `<InstDir>...</InstDir>`)
+    /// from Ample Sound `Configs/*_inst.xml` files.
+    #[must_use]
+    pub fn ample_inst_xml(text: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut push = |raw: String| {
+            let trimmed = raw.trim().trim_end_matches(['/', '\\']);
+            if !trimmed.is_empty() && !out.iter().any(|p| p == trimmed) {
+                out.push(trimmed.to_owned());
+            }
+        };
+        for chunk in text.split("<VALUE").skip(1) {
+            if let Some((tag, _)) = chunk.split_once('>')
+                && let Some(name) = extract_attr(tag, "name")
+                && name.eq_ignore_ascii_case("instdir")
+                && let Some(val) = extract_attr(tag, "val")
+            {
+                push(val);
+            }
+        }
+        for val in xml_extract(text, "<InstDir>", "</InstDir>") {
+            push(val);
+        }
+        out
+    }
+
+    /// Resolves a raw `InstDir` string to host path candidates, including Wine
+    /// `Z:\...` and prefix drive letters on Unix.
+    fn resolve_ample_inst_path(raw: &str, wine_prefixes: &[PathBuf]) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let direct = PathBuf::from(raw);
+        if direct.is_dir() {
+            out.push(direct);
+            return out;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            for p in hfs_path(raw) {
+                if p.is_dir() {
+                    out.push(p);
+                }
+            }
+        }
+        #[cfg(unix)]
+        {
+            let slash = raw.replace('\\', "/");
+            if let [d, b':', ..] = slash.as_bytes()
+                && d.eq_ignore_ascii_case(&b'z')
+            {
+                let rest = slash[2..].trim_matches('/');
+                let mapped = if rest.is_empty() {
+                    PathBuf::from("/")
+                } else {
+                    PathBuf::from("/").join(rest)
+                };
+                if mapped.is_dir() {
+                    out.push(mapped);
+                }
+            }
+            for prefix in wine_prefixes {
+                let mapped = wine_path(prefix, raw);
+                if mapped.is_dir() {
+                    out.push(mapped);
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = wine_prefixes;
+        out
+    }
+
+    fn has_ample_presets_within(dir: &Path, depth: usize) -> bool {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        let mut subdirs = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if name.starts_with('.') {
+                continue;
+            }
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_file() {
+                if name.ends_with("_dbconfig.cf")
+                    || crate::is_ample_preset_ext(&super::ext_of(&name))
+                {
+                    return true;
+                }
+            } else if kind.is_dir() && depth > 0 {
+                subdirs.push(entry.path());
+            }
+        }
+        depth > 0
+            && subdirs
+                .into_iter()
+                .take(128)
+                .any(|d| has_ample_presets_within(&d, depth - 1))
+    }
+
+    /// Reads `<ample_root>/*/Configs/*_inst.xml` for `InstDir` sample library
+    /// locations (resolving Wine `Z:\...` paths too) and includes `ample_root`
+    /// itself when it holds `.a*state` / Ample presets.
+    #[must_use]
+    pub fn ample_inst_dirs_in(ample_root: &Path, wine_prefixes: &[PathBuf]) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        if !ample_root.is_dir() {
+            return out;
+        }
+        for inst_dir in children(ample_root) {
+            for sub in children(&inst_dir) {
+                let is_configs = sub
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case("configs"));
+                if !is_configs {
+                    continue;
+                }
+                for xml in files(&sub, |n| n.ends_with("_inst.xml")) {
+                    if let Ok(bytes) = std::fs::read(&xml) {
+                        let text = decode_text(&bytes);
+                        for raw in ample_inst_xml(&text) {
+                            out.extend(resolve_ample_inst_path(&raw, wine_prefixes));
+                        }
+                    }
+                }
+            }
+        }
+        if has_ample_presets_within(ample_root, 3) {
+            out.push(ample_root.to_path_buf());
+        }
+        dedup_dirs(&mut out);
+        out
+    }
+
+    /// Ample Sound library directories parsed from `Documents/Ample Sound/*/Configs/*_inst.xml`
+    /// plus `Documents/Ample Sound` itself when it holds `.a*state` factory presets.
+    #[must_use]
+    pub fn ample_inst_dirs() -> Vec<PathBuf> {
+        let home = dirs::home_dir().unwrap_or_default();
+        let mut roots = vec![home.join("Documents/Ample Sound")];
+        if let Some(docs) = dirs::document_dir() {
+            roots.push(docs.join("Ample Sound"));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            roots.push(PathBuf::from("/Users/Shared/Ample Sound"));
+        }
+        #[cfg(windows)]
+        {
+            let public = std::env::var_os("PUBLIC")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r"C:\Users\Public"));
+            roots.push(public.join(r"Documents\Ample Sound"));
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let prefixes = wine_prefixes(&home);
+        #[cfg(not(all(unix, not(target_os = "macos"))))]
+        let prefixes: Vec<PathBuf> = Vec::new();
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            for prefix in &prefixes {
+                let c = prefix.join("drive_c");
+                roots.push(c.join("users/Public/Documents/Ample Sound"));
+                for user in children(&c.join("users")) {
+                    roots.push(user.join("Documents/Ample Sound"));
+                }
+            }
+        }
+        dedup_dirs(&mut roots);
+        let mut out = Vec::new();
+        for root in roots {
+            out.extend(ample_inst_dirs_in(&root, &prefixes));
+        }
+        dedup_dirs(&mut out);
+        out
+    }
+
+    /// Parses Toontrack path values (`HomePath`, `SoundPath`, `SLPath`, `Path`)
+    /// from Windows `reg query` output.
+    #[must_use]
+    pub fn toontrack_reg_query(text: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for key in ["HomePath", "SoundPath", "SLPath", "Path"] {
+            for v in reg_query_value(text, key) {
+                if looks_like_dir_path(&v) && !out.contains(&v) {
+                    out.push(v);
+                }
+            }
+        }
+        out
+    }
+
+    /// Parses Toontrack path values from Wine `.reg` text.
+    #[must_use]
+    pub fn toontrack_reg_file(text: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for prefix in [
+            "\"HomePath\"=\"",
+            "\"SoundPath\"=\"",
+            "\"SLPath\"=\"",
+            "\"Path\"=\"",
+        ] {
+            for v in reg_section_values(text, "toontrack", prefix) {
+                let cleaned = v.strip_suffix('"').unwrap_or(v).replace("\\\\", "\\");
+                if looks_like_dir_path(&cleaned) && !out.contains(&cleaned) {
+                    out.push(cleaned);
+                }
+            }
+        }
+        out
+    }
+
+    /// Parses Toontrack path values from a macOS XML plist.
+    #[must_use]
+    pub fn toontrack_plist_dirs(text: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for key in ["HomePath", "SoundPath", "SLPath", "Path", "Libraries"] {
+            let tag = format!("<key>{key}</key>");
+            for chunk in text.split(&tag).skip(1) {
+                let trimmed = chunk.trim_start();
+                if let Some(rest) = trimmed.strip_prefix("<string>")
+                    && let Some((val, _)) = rest.split_once("</string>")
+                {
+                    let val = unescape_xml(val.trim());
+                    if looks_like_dir_path(&val) && !out.contains(&val) {
+                        out.push(val);
+                    }
+                } else if let Some(rest) = trimmed.strip_prefix("<array>")
+                    && let Some((arr, _)) = rest.split_once("</array>")
+                {
+                    for val in xml_extract(arr, "<string>", "</string>") {
+                        if looks_like_dir_path(&val) && !out.contains(&val) {
+                            out.push(val);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Cross-platform Toontrack (Superior Drummer / EZdrummer) library paths
+    /// from Windows/macOS/Wine registry, plists, ProgramData, and Documents.
+    #[must_use]
+    pub fn toontrack_paths() -> Vec<PathBuf> {
+        let home = dirs::home_dir().unwrap_or_default();
+        let mut out = Vec::new();
+        #[cfg(windows)]
+        {
+            for hive in ["HKLM", "HKCU"] {
+                let key = format!(r"{hive}\SOFTWARE\Toontrack");
+                if let Some(text) = run("reg", &["query", &key, "/s"]) {
+                    out.extend(toontrack_reg_query(&text).into_iter().map(PathBuf::from));
+                }
+            }
+            let env = |k: &str| std::env::var_os(k).map(PathBuf::from);
+            let public = env("PUBLIC").unwrap_or_else(|| r"C:\Users\Public".into());
+            let program = env("ProgramFiles").unwrap_or_else(|| r"C:\Program Files".into());
+            let program_data = env("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into());
+            out.extend([
+                program_data.join("Toontrack"),
+                program.join("Toontrack"),
+                public.join(r"Documents\Toontrack"),
+                home.join(r"Documents\Toontrack"),
+            ]);
+            if let Some(docs) = dirs::document_dir() {
+                out.push(docs.join("Toontrack"));
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            for prefs in [
+                PathBuf::from("/Library/Preferences"),
+                home.join("Library/Preferences"),
+            ] {
+                for plist in files(&prefs, |n| {
+                    n.starts_with("com.toontrack.") && n.ends_with(".plist")
+                }) {
+                    let path = plist.to_string_lossy().into_owned();
+                    if let Some(xml) = run("plutil", &["-convert", "xml1", "-o", "-", &path]) {
+                        out.extend(
+                            toontrack_plist_dirs(&xml)
+                                .into_iter()
+                                .flat_map(|d| hfs_path(&d)),
+                        );
+                    }
+                }
+            }
+            out.extend([
+                PathBuf::from("/Library/Application Support/Toontrack"),
+                PathBuf::from("/Library/Application Support/EZDrummer"),
+                PathBuf::from("/Library/Application Support/Superior Drummer 3"),
+                PathBuf::from("/Users/Shared/Toontrack"),
+                home.join("Library/Application Support/Toontrack"),
+                home.join("Documents/Toontrack"),
+            ]);
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            out.extend([
+                home.join("Documents/Toontrack"),
+                home.join("Music/Toontrack"),
+            ]);
+            if let Some(docs) = dirs::document_dir() {
+                out.push(docs.join("Toontrack"));
+            }
+            for prefix in wine_prefixes(&home) {
+                for reg in ["system.reg", "user.reg"] {
+                    if let Ok(b) = std::fs::read(prefix.join(reg)) {
+                        let text = String::from_utf8_lossy(&b);
+                        for raw in toontrack_reg_file(&text) {
+                            out.push(wine_path(&prefix, &raw));
+                        }
+                    }
+                }
+                let c = prefix.join("drive_c");
+                out.extend([
+                    c.join("ProgramData/Toontrack"),
+                    c.join("Program Files/Toontrack"),
+                    c.join("Program Files (x86)/Toontrack"),
+                    c.join("users/Public/Documents/Toontrack"),
+                ]);
+                for user in children(&c.join("users")) {
+                    out.push(user.join("Documents/Toontrack"));
+                }
+            }
+        }
+        dedup_dirs(&mut out);
+        out
+    }
+
     /// Absolute POSIX or Windows paths in free text.
     #[must_use]
     pub fn paths_in(text: &str) -> Vec<String> {
@@ -1056,8 +1389,9 @@ mod compat_registrations {
 pub use compat_registrations::in_prefix;
 #[cfg(feature = "compat")]
 pub use compat_registrations::{
-    hfs_path, paths_in, plist_dirs, reg_file, reg_query, registered, service_center_xml,
-    uvi_reg_file, uvi_soundbank_folders, wine_path,
+    ample_inst_dirs, ample_inst_dirs_in, ample_inst_xml, hfs_path, paths_in, plist_dirs, reg_file,
+    reg_query, registered, service_center_xml, toontrack_paths, toontrack_plist_dirs,
+    toontrack_reg_file, toontrack_reg_query, uvi_reg_file, uvi_soundbank_folders, wine_path,
 };
 
 // ---------------------------------------------------------------------------
@@ -1405,6 +1739,526 @@ impl DiscoveryRegistry {
 }
 
 // ---------------------------------------------------------------------------
+// Fast cross-platform staged auto-detect (Stage 1 + Stage 2 + Stage 3).
+
+const AUTO_DETECT_DEADLINE_MS: u64 = 1_500;
+const AUTO_DETECT_MAX_DIRS: usize = 8_000;
+const AUTO_DETECT_STAGE2_DEPTH: usize = 2;
+
+const GENERIC_ROOT_NAMES: &[&str] = &[
+    "documents",
+    "my documents",
+    "music",
+    "my music",
+    "desktop",
+    "downloads",
+    "home",
+    "users",
+    "shared",
+    "public",
+    "programdata",
+    "program files",
+    "program files (x86)",
+    "application support",
+    "library",
+    "appdata",
+    "roaming",
+    "local",
+    "volumes",
+    "mnt",
+    "media",
+];
+
+const LIBRARY_CONTAINER_NAMES: &[&str] = &[
+    "kontakt",
+    "native instruments",
+    "uvi",
+    "uvisoundbanks",
+    "uvi soundbanks",
+    "soundbanks",
+    "soundbank",
+    "toontrack",
+    "ample",
+    "ample sound",
+    "sfz",
+    "soundfonts",
+    "soundfont",
+    "decentsampler",
+    "decent sampler",
+    "hydrogen",
+    "kontra",
+    "libraries",
+    "sample libraries",
+    "samples",
+];
+
+/// Returns `true` when `path` is a generic OS, user, or mount-point root that
+/// consolidation must NEVER collapse sibling folders into.
+#[must_use]
+fn is_generic_root(path: &Path, home: Option<&Path>) -> bool {
+    if path.parent().is_none() {
+        return true;
+    }
+    let id = crate::path_identity(path);
+    if home.is_some_and(|h| crate::path_identity(h) == id) {
+        return true;
+    }
+    if let Some(name) = path.file_name().and_then(|n| n.to_str())
+        && GENERIC_ROOT_NAMES.contains(&name.to_ascii_lowercase().as_str())
+    {
+        return true;
+    }
+    // Reject top-level mount roots and user home roots (`/data`, `/Volumes/<vol>`,
+    // `/mnt/<vol>`, `/media/<vol>`, `/media/<user>/<vol>`, `/run/media/<user>/<vol>`,
+    // `/home/<user>`, `/Users/<user>`, `C:\Users\<user>`).
+    let comps: Vec<String> = path
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => Some(s.to_string_lossy().to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+    match comps.as_slice() {
+        [] | [_] => true,
+        [a, _] if matches!(a.as_str(), "home" | "users" | "volumes" | "mnt" | "media") => true,
+        [a, _, _] if a == "media" => true,
+        [a, b, _, _] if a == "run" && b == "media" => true,
+        _ => false,
+    }
+}
+
+fn is_library_container_name(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| LIBRARY_CONTAINER_NAMES.contains(&n.to_ascii_lowercase().as_str()))
+}
+
+struct ProbeBudget<'a> {
+    progress: &'a Progress,
+    deadline: Instant,
+    max_dirs: usize,
+    dirs_seen: usize,
+}
+
+impl ProbeBudget<'_> {
+    fn exhausted(&self) -> bool {
+        self.progress.canceled()
+            || self.dirs_seen >= self.max_dirs
+            || Instant::now() >= self.deadline
+    }
+}
+
+/// Bounded probe (depth <= `max_depth`, zero symlink loops) checking whether
+/// `dir` contains at least one real library marker.
+fn has_library_marker(dir: &Path, max_depth: usize, budget: &mut ProbeBudget<'_>) -> bool {
+    let mut visited = HashSet::new();
+    let mut stack = vec![(dir.to_path_buf(), 0usize)];
+    while let Some((cur, depth)) = stack.pop() {
+        if budget.exhausted() {
+            return false;
+        }
+        let id = crate::path_identity(&cur);
+        if !visited.insert(id) {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        budget.dirs_seen += 1;
+        budget.progress.folders.fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "compat")]
+        let (mut sdx_name, mut sdx_sounds) = (false, false);
+        let mut subdirs = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if name.starts_with('.') {
+                continue;
+            }
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                #[cfg(feature = "compat")]
+                if name == "sounds" {
+                    sdx_sounds = true;
+                }
+                let path = entry.path();
+                let is_sys = SYSTEM.iter().any(|s| path == Path::new(s));
+                if depth < max_depth && !JUNK.contains(&name.as_str()) && !is_sys {
+                    subdirs.push(path);
+                }
+                continue;
+            }
+            if !kind.is_file() {
+                continue;
+            }
+            if name == "drumkit.xml" {
+                return true;
+            }
+            #[cfg(feature = "compat")]
+            {
+                if name == "name" {
+                    sdx_name = true;
+                } else if name.starts_with("stackpack") {
+                    sdx_sounds = true;
+                } else if name.ends_with("_dbconfig.cf") {
+                    return true;
+                }
+                let e = ext_of(&name);
+                if e == "nicnt" || e == "ascf" || BANKS.contains(&e.as_str()) || is_preset_ext(&e) {
+                    return true;
+                }
+            }
+            #[cfg(not(feature = "compat"))]
+            {
+                let e = Path::new(&name)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("");
+                if CORE_BANKS.contains(&e) || CORE_PRESETS.contains(&e) {
+                    return true;
+                }
+            }
+        }
+        #[cfg(feature = "compat")]
+        if sdx_name && sdx_sounds && crate::toontrack_title(&cur).is_some() {
+            return true;
+        }
+        if depth < max_depth {
+            subdirs.sort();
+            stack.extend(subdirs.into_iter().rev().map(|d| (d, depth + 1)));
+        }
+    }
+    false
+}
+
+/// Consolidates raw detected library paths into clean, deduplicated roots:
+///
+/// 1. Promotes leaf library hits to their container parent (e.g. 20 Kontakt
+///    libraries -> `Kontakt`).
+/// 2. Collapses multi-format sibling category folders to their non-generic hub
+///    (e.g. `/storage/Libraries/{Kontakt,UVI,SFZ,Ample}` -> `/storage/Libraries`).
+/// 3. Never collapses into generic OS/user/mount roots (`~`, `/`, `Documents`,
+///    `Music`, `/Users/Shared`, drive roots, or `ProgramData`).
+#[must_use]
+pub fn consolidate_detected_roots(hits: &[PathBuf]) -> Vec<Root> {
+    consolidate_detected_roots_with_home(hits, dirs::home_dir().as_deref())
+}
+
+/// Like [`consolidate_detected_roots`], with an explicit `home` path for
+/// deterministic testing.
+#[must_use]
+pub fn consolidate_detected_roots_with_home(hits: &[PathBuf], home: Option<&Path>) -> Vec<Root> {
+    let dedup = |items: Vec<PathBuf>| -> Vec<PathBuf> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for p in items {
+            if seen.insert(crate::path_identity(&p)) {
+                out.push(p);
+            }
+        }
+        out
+    };
+
+    // Pass 1: promote leaf library hits to their container parent.
+    let initial = dedup(hits.to_vec());
+    let mut parent_counts: std::collections::HashMap<PathBuf, usize> =
+        std::collections::HashMap::new();
+    for hit in &initial {
+        if let Some(parent) = hit.parent() {
+            *parent_counts
+                .entry(crate::path_identity(parent))
+                .or_insert(0) += 1;
+        }
+    }
+    let promoted: Vec<PathBuf> = initial
+        .into_iter()
+        .map(|hit| match hit.parent() {
+            Some(parent)
+                if !is_generic_root(parent, home)
+                    && (parent_counts
+                        .get(&crate::path_identity(parent))
+                        .copied()
+                        .unwrap_or(0)
+                        >= 2
+                        || is_library_container_name(parent)) =>
+            {
+                parent.to_path_buf()
+            }
+            _ => hit,
+        })
+        .collect();
+    let after_p1 = dedup(promoted);
+
+    // Pass 2: collapse multi-format sibling category folders into their
+    // non-generic hub (e.g. `.../Libraries/{Kontakt,UVI,SFZ,Ample}` -> `.../Libraries`).
+    let mut hub_counts: std::collections::HashMap<PathBuf, usize> =
+        std::collections::HashMap::new();
+    for dir in &after_p1 {
+        if let Some(parent) = dir.parent() {
+            *hub_counts.entry(crate::path_identity(parent)).or_insert(0) += 1;
+        }
+    }
+    let collapsed: Vec<PathBuf> = after_p1
+        .into_iter()
+        .map(|dir| match dir.parent() {
+            Some(parent)
+                if !is_generic_root(parent, home)
+                    && hub_counts
+                        .get(&crate::path_identity(parent))
+                        .copied()
+                        .unwrap_or(0)
+                        >= 2 =>
+            {
+                parent.to_path_buf()
+            }
+            _ => dir,
+        })
+        .collect();
+
+    let mut roots: Vec<Root> = dedup(collapsed)
+        .into_iter()
+        .map(|path| Root {
+            path,
+            single: false,
+            auto: true,
+        })
+        .collect();
+    crate::normalize_roots(&mut roots);
+    roots.sort_by(|a, b| a.path.cmp(&b.path));
+    roots
+}
+
+fn well_known_candidates(existing: &[Root]) -> Vec<PathBuf> {
+    const MUSIC_SUBS: &[&str] = &[
+        "KONTRA",
+        "Kontakt",
+        "UVI",
+        "UVI Soundbanks",
+        "UVISoundBanks",
+        "SFZ",
+        "SoundFonts",
+        "DecentSampler",
+        "Samples",
+        "Libraries",
+        "Sample Libraries",
+        "Toontrack",
+        "Ample",
+        "Ample Sound",
+    ];
+    const DOC_SUBS: &[&str] = &[
+        "KONTRA",
+        "Native Instruments",
+        "UVI",
+        "UVI Soundbanks",
+        "UVISoundBanks",
+        "Toontrack",
+        "Ample Sound",
+        "Libraries",
+        "Sample Libraries",
+    ];
+    const VOLUME_SUBS: &[&str] = &[
+        "Libraries",
+        "Sample Libraries",
+        "Kontakt",
+        "UVI",
+        "UVI Soundbanks",
+        "UVISoundBanks",
+        "SFZ",
+        "SoundFonts",
+        "DecentSampler",
+        "Toontrack",
+        "Ample",
+        "Ample Sound",
+        "Audio/Libraries",
+        "Audio/Sample Libraries",
+    ];
+
+    let mut out = Vec::new();
+    let home = dirs::home_dir();
+    if let Some(home) = &home {
+        let music = home.join("Music");
+        out.push(music.clone());
+        for sub in MUSIC_SUBS {
+            out.push(music.join(sub));
+        }
+        let docs = home.join("Documents");
+        for sub in DOC_SUBS {
+            out.push(docs.join(sub));
+        }
+        if let Some(sys_docs) = dirs::document_dir()
+            && sys_docs != docs
+        {
+            for sub in DOC_SUBS {
+                out.push(sys_docs.join(sub));
+            }
+        }
+        for rel in [
+            "Libraries",
+            "Sample Libraries",
+            "Audio/Libraries",
+            "Audio/Sample Libraries",
+        ] {
+            out.push(home.join(rel));
+        }
+    }
+
+    if cfg!(target_os = "macos") {
+        let shared = Path::new("/Users/Shared");
+        for sub in DOC_SUBS {
+            out.push(shared.join(sub));
+        }
+        for vol in children(Path::new("/Volumes")) {
+            for sub in VOLUME_SUBS {
+                out.push(vol.join(sub));
+            }
+        }
+    } else if cfg!(windows) {
+        let public_docs = std::env::var_os("PUBLIC")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Users\Public"))
+            .join("Documents");
+        for sub in DOC_SUBS {
+            out.push(public_docs.join(sub));
+        }
+        for letter in b'C'..=b'Z' {
+            let drive = PathBuf::from(format!("{}:\\", letter as char));
+            if drive.is_dir() {
+                for sub in VOLUME_SUBS {
+                    out.push(drive.join(sub));
+                }
+            }
+        }
+    } else if cfg!(target_os = "linux") {
+        let mut mounts = Vec::new();
+        if let Ok(text) = std::fs::read_to_string("/proc/self/mounts") {
+            for mp in mount_points(&text) {
+                if mp != Path::new("/") {
+                    mounts.push(mp);
+                }
+            }
+        }
+        let user = std::env::var("USER").unwrap_or_default();
+        for parent in [
+            "/mnt".to_owned(),
+            "/media".to_owned(),
+            format!("/media/{user}"),
+            format!("/run/media/{user}"),
+        ] {
+            mounts.extend(children(Path::new(&parent)));
+        }
+        dedup_dirs(&mut mounts);
+        for mp in mounts {
+            for sub in VOLUME_SUBS {
+                out.push(mp.join(sub));
+            }
+            // Check 1-level child containers on non-system mounts (e.g. `<mount>/main/Libraries`).
+            for top in children(&mp) {
+                let name = top
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_ascii_lowercase)
+                    .unwrap_or_default();
+                if name.starts_with('.') || JUNK.contains(&name.as_str()) {
+                    continue;
+                }
+                out.push(top.join("Libraries"));
+                out.push(top.join("Sample Libraries"));
+            }
+        }
+    }
+
+    // Sibling-of-existing-roots parent check (when parent is a non-generic hub).
+    for root in existing {
+        if let Some(parent) = root.path.parent()
+            && !is_generic_root(parent, home.as_deref())
+        {
+            out.extend(children(parent));
+        }
+    }
+
+    dedup_dirs(&mut out);
+    out
+}
+
+/// Fast, cross-platform staged library auto-detection (capped at 1.5s / 8,000
+/// directories, zero symlink loops):
+///
+/// - **Stage 1:** Authoritative vendor metadata (NI Service Center XML /
+///   registry / plist / Wine, UVI prefs / registry / Wine, Toontrack paths,
+///   Ample Sound `*_inst.xml` `InstDir` + `Documents/Ample Sound/` presets).
+/// - **Stage 2:** Standard well-known library roots (depth <= 2, accepted only
+///   when >= 1 real library marker exists) plus non-generic siblings of
+///   `existing` roots.
+/// - **Stage 3:** [`consolidate_detected_roots`] promotes leaf hits to category
+///   parents and collapses multi-format sibling categories into non-generic hubs.
+#[must_use]
+pub fn auto_detect(existing: &[Root], progress: &Progress) -> Vec<Root> {
+    let mut budget = ProbeBudget {
+        progress,
+        deadline: Instant::now() + std::time::Duration::from_millis(AUTO_DETECT_DEADLINE_MS),
+        max_dirs: AUTO_DETECT_MAX_DIRS,
+        dirs_seen: 0,
+    };
+    let mut hits = Vec::new();
+    let mut seen_candidates = HashSet::new();
+
+    // Stage 1: Authoritative vendor metadata.
+    let mut stage1 = Vec::new();
+    #[cfg(feature = "compat")]
+    {
+        stage1.extend(registered());
+        stage1.extend(toontrack_paths());
+        stage1.extend(ample_inst_dirs());
+    }
+    stage1.extend(
+        CoreDiscoveryProvider
+            .registered_roots()
+            .into_iter()
+            .map(|r| r.path),
+    );
+    dedup_dirs(&mut stage1);
+
+    for dir in stage1 {
+        if budget.exhausted() {
+            break;
+        }
+        let id = crate::path_identity(&dir);
+        if !seen_candidates.insert(id) {
+            continue;
+        }
+        *lock(&progress.root) = dir.clone();
+        if has_library_marker(&dir, AUTO_DETECT_STAGE2_DEPTH, &mut budget) {
+            progress.found.fetch_add(1, Ordering::Relaxed);
+            hits.push(dir);
+        }
+    }
+
+    // Stage 2: Well-known cross-platform library roots + siblings of existing roots.
+    for dir in well_known_candidates(existing) {
+        if budget.exhausted() {
+            break;
+        }
+        let id = crate::path_identity(&dir);
+        if !seen_candidates.insert(id) {
+            continue;
+        }
+        *lock(&progress.root) = dir.clone();
+        if has_library_marker(&dir, AUTO_DETECT_STAGE2_DEPTH, &mut budget) {
+            progress.found.fetch_add(1, Ordering::Relaxed);
+            hits.push(dir);
+        }
+    }
+
+    if progress.canceled() {
+        return Vec::new();
+    }
+
+    // Stage 3: Consolidate into clean, deduplicated non-overlapping roots.
+    consolidate_detected_roots(&hits)
+}
+
+// ---------------------------------------------------------------------------
 // Putting it together.
 
 /// Roots found without asking: registrations + shallow walk (depth 3, 1.5s, 40k folders).
@@ -1427,7 +2281,7 @@ pub fn machine(progress: &Progress) -> Vec<Root> {
     }
 }
 
-/// Merges `user` and non-hidden `auto` roots, deduplicated by canonical path.
+/// Merges `user` and non-hidden `auto` roots, deduplicated and normalized by canonical path.
 #[must_use]
 pub fn merge(user: &[Root], auto: &[Root], hidden: &[PathBuf]) -> Vec<Root> {
     let hidden_ids: HashSet<PathBuf> = hidden.iter().map(|p| crate::path_identity(p)).collect();
@@ -1441,7 +2295,154 @@ pub fn merge(user: &[Root], auto: &[Root], hidden: &[PathBuf]) -> Vec<Root> {
         .collect();
     let mut out = user.to_vec();
     out.extend(nest(auto, user));
-    let mut seen = HashSet::new();
-    out.retain(|r| seen.insert(crate::path_identity(&r.path)));
+    crate::normalize_roots(&mut out);
     out
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn consolidate_promotes_leaves_and_collapses_siblings_into_non_generic_hub() {
+        let home = Path::new("/home/alice");
+        let hits = vec![
+            PathBuf::from("/mnt/storage/AudioHub/Libraries/Kontakt/Areia"),
+            PathBuf::from("/mnt/storage/AudioHub/Libraries/Kontakt/Pacific"),
+            PathBuf::from("/mnt/storage/AudioHub/Libraries/Kontakt/Vista"),
+            PathBuf::from("/mnt/storage/AudioHub/Libraries/UVI/FalconFactory"),
+            PathBuf::from("/mnt/storage/AudioHub/Libraries/SFZ/VCSL"),
+            PathBuf::from("/mnt/storage/AudioHub/Libraries/Ample/AGM_Library"),
+        ];
+        let consolidated = consolidate_detected_roots_with_home(&hits, Some(home));
+        let paths: Vec<&Path> = consolidated.iter().map(|r| r.path.as_path()).collect();
+        assert_eq!(paths, [Path::new("/mnt/storage/AudioHub/Libraries")]);
+    }
+
+    #[test]
+    fn consolidate_never_collapses_into_generic_os_user_or_mount_roots() {
+        let home = Path::new("/home/alice");
+        let hits = vec![
+            PathBuf::from("/home/alice/Documents/Native Instruments/LibA"),
+            PathBuf::from("/home/alice/Documents/Ample Sound/AGVC"),
+            PathBuf::from("/home/alice/Documents/Toontrack/SD3"),
+            PathBuf::from("/home/alice/Music/Kontakt/LibB"),
+            PathBuf::from("/home/alice/Music/SFZ/Strings"),
+            PathBuf::from("/Users/Shared/Native Instruments/LibC"),
+            PathBuf::from("/Users/Shared/UVISoundBanks/Bank1"),
+        ];
+        let consolidated = consolidate_detected_roots_with_home(&hits, Some(home));
+        let paths: Vec<&Path> = consolidated.iter().map(|r| r.path.as_path()).collect();
+        assert!(
+            !paths.contains(&Path::new("/home/alice/Documents")),
+            "must never collapse into Documents: {paths:?}"
+        );
+        assert!(
+            !paths.contains(&Path::new("/home/alice/Music")),
+            "must never collapse into Music: {paths:?}"
+        );
+        assert!(
+            !paths.contains(&Path::new("/Users/Shared")),
+            "must never collapse into /Users/Shared: {paths:?}"
+        );
+        assert!(
+            !paths.contains(&home),
+            "must never collapse into home: {paths:?}"
+        );
+        assert!(paths.contains(&Path::new("/home/alice/Documents/Native Instruments")));
+        assert!(paths.contains(&Path::new("/home/alice/Documents/Ample Sound")));
+        assert!(paths.contains(&Path::new("/home/alice/Documents/Toontrack")));
+        assert!(paths.contains(&Path::new("/home/alice/Music/Kontakt")));
+        assert!(paths.contains(&Path::new("/home/alice/Music/SFZ")));
+    }
+
+    #[cfg(feature = "compat")]
+    #[test]
+    fn ample_inst_xml_and_dirs_parse_instdir_wine_z_paths_and_state_presets() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<PROPERTIES>
+  <VALUE name="InstDir" val="Z:\mnt\storage\Libraries\Ample\AGM_Library"/>
+</PROPERTIES>"#;
+        assert_eq!(
+            ample_inst_xml(xml),
+            vec![r"Z:\mnt\storage\Libraries\Ample\AGM_Library"]
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "kontra-ample-discover-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ample_docs = dir.join("Documents/Ample Sound");
+        let agm_lib = dir.join("Libraries/Ample/AGM_Library");
+        std::fs::create_dir_all(ample_docs.join("AGM/Configs")).unwrap();
+        std::fs::create_dir_all(ample_docs.join("AGM/Presets")).unwrap();
+        std::fs::create_dir_all(&agm_lib).unwrap();
+        let win_z = format!("Z:{}", agm_lib.to_string_lossy().replace('/', "\\"));
+        std::fs::write(
+            ample_docs.join("AGM/Configs/AGM_inst.xml"),
+            format!(r#"<PROPERTIES><VALUE name="InstDir" val="{win_z}"/></PROPERTIES>"#),
+        )
+        .unwrap();
+        std::fs::write(ample_docs.join("AGM/Presets/Default.agmstate"), "<Preset/>").unwrap();
+
+        let found = ample_inst_dirs_in(&ample_docs, &[]);
+        assert!(
+            found.contains(&ample_docs),
+            "expected Ample Sound presets root in {found:?}"
+        );
+        #[cfg(unix)]
+        assert!(
+            found.contains(&agm_lib),
+            "expected Wine Z: InstDir resolved to {} in {found:?}",
+            agm_lib.display()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "compat")]
+    #[test]
+    fn toontrack_parsers_extract_paths_from_registry_wine_and_plist() {
+        let reg = r#"
+HKEY_LOCAL_MACHINE\SOFTWARE\Toontrack\Superior\Superior3
+    HomePath    REG_SZ    D:\Audio\Toontrack\Superior Drummer 3
+    SoundPath   REG_SZ    D:\Audio\Toontrack\SL-Avatar
+"#;
+        assert_eq!(
+            toontrack_reg_query(reg),
+            vec![
+                r"D:\Audio\Toontrack\Superior Drummer 3",
+                r"D:\Audio\Toontrack\SL-Avatar",
+            ]
+        );
+
+        let wine_reg = r#"
+[Software\\Toontrack\\Superior\\EZDrummer] 1700000000
+"HomePath"="C:\\ProgramData\\Toontrack\\EZDrummer"
+"#;
+        assert_eq!(
+            toontrack_reg_file(wine_reg),
+            vec![r"C:\ProgramData\Toontrack\EZDrummer"]
+        );
+
+        let plist = r#"
+<dict>
+  <key>HomePath</key>
+  <string>/Library/Application Support/Toontrack/Superior3</string>
+  <key>Libraries</key>
+  <array>
+    <string>/Volumes/Samples/Toontrack/SL-Rooms</string>
+  </array>
+</dict>
+"#;
+        assert_eq!(
+            toontrack_plist_dirs(plist),
+            vec![
+                "/Library/Application Support/Toontrack/Superior3",
+                "/Volumes/Samples/Toontrack/SL-Rooms",
+            ]
+        );
+    }
 }

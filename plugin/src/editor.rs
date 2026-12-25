@@ -551,6 +551,14 @@ impl BrowserExtract {
                         .map(|f| app::LibraryFolder {
                             path: f.path.display().to_string(),
                             auto: f.auto,
+                            health: ui_folder_health(f.health),
+                            libraries: f.libraries,
+                            patches: f.patches,
+                            formats: f
+                                .formats
+                                .into_iter()
+                                .map(|(fmt, libs, patches)| (ui_format(fmt), libs, patches))
+                                .collect(),
                             status: f.summary,
                             hint: f.hint,
                             problem: f.problem,
@@ -1690,7 +1698,8 @@ pub fn browse(rack: &mut Rack, browser: &mut Browser, action: Action, report: &m
         Action::Star(library, on) => browser.star(library, on),
         Action::StarPreset(library, preset, on) => browser.star_preset(library, preset, on),
         Action::Refresh => browser.refresh(),
-        Action::ScanMachine => browser.scan_machine(),
+        Action::AutoDetectFolders | Action::ScanMachine => browser.auto_detect(),
+        Action::ClearSnapshotFolder => browser.clear_kontakt_snapshots(),
         Action::CancelScan => browser.cancel(),
         Action::Relink(line) => {
             if let Some(o) = rack.take_offer(&line) {
@@ -2531,6 +2540,7 @@ impl KontraView {
     fn show_dialog(&mut self, ui: &mut morf::Ui) -> Option<morf::El> {
         let app = &mut self.kept.app;
         if app.shell.is_open() {
+            self.surfaces.shell().settings.active_tab = app.shell.settings.active_tab;
             self.surfaces.shell().open(app.shell.active());
             app.shell.close();
         }
@@ -2856,8 +2866,21 @@ impl morf::host::View for KontraView {
                 Action::Bpm(_) => {}
                 Action::AddFolder => ask_folder(
                     crate::folder::Wanted::Libraries,
-                    app.folders.first().map(|f| PathBuf::from(&f.path)),
+                    app.folders
+                        .first()
+                        .and_then(|f| existing_dir_or_parent(Path::new(&f.path))),
                 ),
+                Action::OpenLibrarySettings => {
+                    self.surfaces.shell().settings.active_tab = 1;
+                    self.surfaces.shell().open(ShellModal::Settings);
+                }
+                Action::ReplaceFolder(n) => {
+                    let seed = app
+                        .folders
+                        .get(n)
+                        .and_then(|f| existing_dir_or_parent(Path::new(&f.path)));
+                    ask_folder(crate::folder::Wanted::ReplaceFolder(n), seed);
+                }
                 Action::Locate(n) => ask_folder(crate::folder::Wanted::Locate(n), None),
                 Action::ChooseSnapshotFolder => ask_folder(crate::folder::Wanted::Snapshots, None),
                 Action::CopyDiagnostics => ui.set_clipboard(format_diagnostics_report(app)),
@@ -2899,7 +2922,9 @@ impl morf::host::View for KontraView {
                 a @ (Action::Star(..)
                 | Action::StarPreset(..)
                 | Action::Refresh
+                | Action::AutoDetectFolders
                 | Action::ScanMachine
+                | Action::ClearSnapshotFolder
                 | Action::CancelScan
                 | Action::Relink(_)
                 | Action::RemoveFolder(_)
@@ -3462,6 +3487,20 @@ pub(crate) fn write_diagnostics_report(path: &Path, contents: &str) -> std::io::
 /// Formats a plain-text diagnostics report for [`Action::CopyDiagnostics`] and
 /// [`Action::ExportReport`]. Includes cross-platform redacted system info and
 /// latent developer diagnostics when the Developer toggle is enabled.
+fn ui_folder_health(health: kontra_library::FolderHealth) -> app::FolderHealth {
+    match health {
+        kontra_library::FolderHealth::Ok => app::FolderHealth::Ok,
+        kontra_library::FolderHealth::Empty => app::FolderHealth::Empty,
+        kontra_library::FolderHealth::Missing => app::FolderHealth::Missing,
+        kontra_library::FolderHealth::PermissionDenied => app::FolderHealth::PermissionDenied,
+        kontra_library::FolderHealth::Error(e) => app::FolderHealth::Error(e),
+    }
+}
+
+fn existing_dir_or_parent(path: &Path) -> Option<PathBuf> {
+    path.ancestors().find(|p| p.is_dir()).map(Path::to_path_buf)
+}
+
 fn format_diagnostics_report(app: &App) -> String {
     use moose::core::diagnostics::sysinfo::{CollectOptions, collect, format_bundle};
     use std::fmt::Write;
@@ -4167,6 +4206,7 @@ mod tests {
                     status: "can't read: permission denied".into(),
                     hint: Some("flatpak override --user --filesystem=/mnt/hdd/Kontakt x".into()),
                     problem: true,
+                    ..app::LibraryFolder::default()
                 },
                 app::LibraryFolder {
                     path: "/home/u/Libs".into(),

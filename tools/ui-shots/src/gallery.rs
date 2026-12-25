@@ -529,6 +529,7 @@ fn build_demo_app(width: u16) -> Result<App, Box<dyn std::error::Error>> {
             status: "Indexed · multi-format".into(),
             hint: None,
             problem: false,
+            ..LibraryFolder::default()
         }],
         build: Build {
             version: "0.7.0",
