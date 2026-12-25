@@ -469,13 +469,103 @@ pub struct Group {
     pub zones: Vec<Zone>,
 }
 
-/// What event on a key triggers a [`Relay`].
+/// What event triggers a [`Relay`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RelayOn {
     /// Note-off on the key.
     NoteOff,
     /// Polyphonic aftertouch on the key rising above `threshold` (`0..=127`).
     Aftertouch { threshold: u8 },
+    /// Continuous controller `cc` entering `low..=high` from outside that range.
+    ///
+    /// `initial` seeds the controller's prior value before the first CC message
+    /// (e.g. `<control> set_ccN`), and `group` (`Some(idx)`) restricts the
+    /// relayed hit to that group and excludes it from ordinary MIDI note-on.
+    Cc {
+        cc: u8,
+        low: u8,
+        high: u8,
+        initial: Option<u8>,
+        group: Option<u32>,
+    },
+}
+
+impl RelayOn {
+    /// Initial CC `(controller, value)` seeded at engine construction, if any.
+    #[must_use]
+    pub const fn cc_initial(self) -> Option<(u8, u8)> {
+        match self {
+            Self::Cc {
+                cc,
+                initial: Some(v),
+                ..
+            } => Some((cc, v)),
+            _ => None,
+        }
+    }
+
+    /// When `self` is a CC trigger matching `cc` whose range was entered by
+    /// `before -> value`, returns `Some(scope)` where `scope` is
+    /// `Some((cc, low, high))` for group-scoped triggers or `None` otherwise.
+    #[must_use]
+    pub const fn cc_entered(self, cc: u8, before: u8, value: u8) -> Option<Option<(u8, u8, u8)>> {
+        match self {
+            Self::Cc {
+                cc: rcc,
+                low,
+                high,
+                group,
+                ..
+            } if rcc == cc => {
+                let entered = if low == 0 && high == 127 {
+                    value != before
+                } else {
+                    (before < low || before > high) && value >= low && value <= high
+                };
+                if entered {
+                    Some(if group.is_some() {
+                        Some((rcc, low, high))
+                    } else {
+                        None
+                    })
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether two CC relays belong to the same deduplication bucket.
+    #[must_use]
+    pub const fn same_cc_bucket(self, other: Self) -> bool {
+        matches!(
+            (self, other),
+            (
+                Self::Cc { cc: c1, low: l1, high: h1, group: g1, .. },
+                Self::Cc { cc: c2, low: l2, high: h2, group: g2, .. }
+            ) if c1 == c2 && l1 == l2 && h1 == h2 && g1.is_some() == g2.is_some()
+        )
+    }
+
+    /// Whether `group` may start under active CC relay `scope`.
+    #[must_use]
+    pub fn allows_group(
+        scope: Option<(u8, u8, u8)>,
+        group: u32,
+        mut relays: impl Iterator<Item = Self>,
+    ) -> bool {
+        match scope {
+            Some((cc, low, high)) => relays.any(|on| {
+                matches!(
+                    on,
+                    Self::Cc { cc: c, low: l, high: h, group: Some(g), .. }
+                        if c == cc && l == low && h == high && g == group
+                )
+            }),
+            None => !relays.any(|on| matches!(on, Self::Cc { group: Some(g), .. } if g == group)),
+        }
+    }
 }
 
 /// An event-driven note trigger attached to a [`Group`]: when `on` occurs on

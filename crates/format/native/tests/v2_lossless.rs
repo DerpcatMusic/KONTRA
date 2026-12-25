@@ -485,6 +485,7 @@ fn all_56_effects() -> Vec<ir::Effect> {
             sustain: -0.25,
             gain_db: 1.5,
             clip: true,
+            sidechain_bus: Some(1),
         }),
         ir::EffectKind::Rotary(ir::Rotary {
             fast: true,
@@ -1707,6 +1708,18 @@ fn round_trips_full_groups_zones_loops_mods_scripts_impulses_and_hat_control() {
                 on: ir::RelayOn::Aftertouch { threshold: 90 },
                 key: 64,
                 velocity: Some(100),
+                velocity_scale: None,
+            },
+            ir::Relay {
+                on: ir::RelayOn::Cc {
+                    cc: 64,
+                    low: 65,
+                    high: 127,
+                    initial: Some(0),
+                    group: Some(0),
+                },
+                key: 60,
+                velocity: Some(127),
                 velocity_scale: None,
             },
         ],

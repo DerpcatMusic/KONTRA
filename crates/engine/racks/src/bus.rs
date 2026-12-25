@@ -930,6 +930,7 @@ fn rack_is_parallel_safe(rack: &Rack) -> bool {
             ir::EffectKind::Compressor(c) if c.sidechain_bus.is_some() => return false,
             ir::EffectKind::Gate(g) if g.sidechain_bus.is_some() => return false,
             ir::EffectKind::MultibandComp(m) if m.sidechain_bus.is_some() => return false,
+            ir::EffectKind::Transient(t) if t.sidechain_bus.is_some() => return false,
             _ => {}
         }
     }
@@ -1240,5 +1241,90 @@ mod tests {
         assert!(racks.main.as_ref().is_some_and(|m| m.slots.len() == 1));
         assert!(racks.dirty_knobs.contains(&ir::RackAt::Sends));
         assert!(racks.dirty_knobs.contains(&ir::RackAt::Main));
+    }
+
+    #[test]
+    fn transient_sidechain_bus_routes_earlier_bus_key() {
+        let rate = 48_000;
+        let len = MAX_SPAN as usize;
+        let transient_fx = ir::Effect {
+            kind: ir::EffectKind::Transient(ir::Transient {
+                attack: 120.0,
+                sustain: 0.0,
+                gain_db: 0.0,
+                clip: false,
+                sidechain_bus: Some(0),
+            }),
+            bypass: false,
+            output: 1.0,
+            dry: 0.0,
+        };
+        let make_bus = |name: &str, inserts: Vec<Option<ir::Effect>>| plan::Bus {
+            name: name.into(),
+            gain: 1.0,
+            pan: 0.0,
+            inserts,
+            sends: Vec::new(),
+            to_main: true,
+            output: 0,
+            muted: false,
+            solo: false,
+            solo_safe: false,
+            enabled: true,
+            mono: false,
+            mods: Vec::new(),
+            blends: Vec::new(),
+            lfos: Vec::new(),
+        };
+        let bus_key = make_bus("Key", Vec::new());
+        let bus_main = make_bus("Main", vec![Some(transient_fx)]);
+        let main_state = BusState::new(&bus_main, rate);
+        assert!(
+            !rack_is_parallel_safe(&main_state.rack),
+            "bus with Transient sidechain_bus must serialize after its key bus"
+        );
+
+        let run_case = |key_active: bool| -> f32 {
+            let mut buses = [
+                BusState::new(&bus_key, rate),
+                BusState::new(&bus_main, rate),
+            ];
+            let mut peak = 0.0f32;
+            let mut taps: [Box<[[f32; 2]]>; 0] = [];
+            for block in 0..32 {
+                for i in 0..len {
+                    let t = block * len + i;
+                    let main_s = 0.2 * ((t as f32 * 0.13).sin());
+                    let key_s = if key_active && (512..1536).contains(&t) {
+                        let env = 0.85 * (1.0 - (t - 512) as f32 / 1024.0);
+                        env * ((t as f32 * 0.25).sin())
+                    } else {
+                        0.0
+                    };
+                    buses[0].mix[i] = [key_s, key_s];
+                    buses[1].mix[i] = [main_s, main_s];
+                }
+                let (earlier, rest) = buses.split_at_mut(1);
+                rest[0].rack.process_with_sidechain_buses(
+                    &mut rest[0].mix[..len],
+                    earlier,
+                    &mut taps,
+                    120.0,
+                );
+                if (8..20).contains(&block) {
+                    for &[l, _] in &rest[0].mix[..len] {
+                        peak = peak.max(l.abs());
+                    }
+                }
+            }
+            peak
+        };
+
+        let quiet_key_peak = run_case(false);
+        let burst_key_peak = run_case(true);
+        assert!(
+            burst_key_peak > quiet_key_peak * 1.4,
+            "Transient sidechain_bus=Some(0) must modulate bus 1 from bus 0: quiet={quiet_key_peak}, burst={burst_key_peak}"
+        );
     }
 }

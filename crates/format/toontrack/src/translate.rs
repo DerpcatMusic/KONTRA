@@ -538,6 +538,10 @@ impl<'a> Builder<'a, '_> {
                         m.sidechain_bus = Some(src_u16);
                         Some(())
                     }
+                    ir::EffectKind::Transient(t) => {
+                        t.sidechain_bus = Some(src_u16);
+                        Some(())
+                    }
                     _ => None,
                 }
             });
@@ -685,6 +689,7 @@ impl<'a> Builder<'a, '_> {
                     ir::EffectKind::Gate(_)
                         | ir::EffectKind::Compressor(_)
                         | ir::EffectKind::MultibandComp(_)
+                        | ir::EffectKind::Transient(_)
                 );
                 bus.inserts.push(Some(effect));
                 if supports_sc

@@ -511,6 +511,19 @@ where
                         RelayOnSpec::Aftertouch { threshold } => {
                             ir::RelayOn::Aftertouch { threshold }
                         }
+                        RelayOnSpec::Cc {
+                            cc,
+                            low,
+                            high,
+                            initial,
+                            group,
+                        } => ir::RelayOn::Cc {
+                            cc,
+                            low,
+                            high,
+                            initial,
+                            group,
+                        },
                     },
                     key: r.key,
                     velocity: r.velocity,
@@ -955,6 +968,19 @@ pub fn from_ir_with_report(
                         ir::RelayOn::Aftertouch { threshold } => {
                             RelayOnSpec::Aftertouch { threshold }
                         }
+                        ir::RelayOn::Cc {
+                            cc,
+                            low,
+                            high,
+                            initial,
+                            group,
+                        } => RelayOnSpec::Cc {
+                            cc,
+                            low,
+                            high,
+                            initial,
+                            group,
+                        },
                     },
                     key: r.key,
                     velocity: r.velocity,

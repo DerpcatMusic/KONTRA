@@ -39,7 +39,7 @@ impl Dynamics {
         match self {
             Self::Compressor(c, _) => c.process_sidechain(io, key),
             Self::Limiter(l, _) => l.process(io),
-            Self::Transient(t) => t.process(io),
+            Self::Transient(t) => t.process_sidechain(io, key),
         }
     }
 }

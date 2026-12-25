@@ -3723,6 +3723,191 @@ mod sd3_laws {
             out_hard[900][0]
         );
     }
+
+    #[test]
+    fn cc_relay_edge_triggers_honors_initial_and_skips_normal_notes() {
+        let mut store = Store::new(StoreConfig::DEFAULT).expect("store");
+        let note_sample = make_sample(&mut store, "note", 2400, |_| 0.25);
+        let ped_on_1 = make_sample(&mut store, "ped_on_1", 2400, |_| 0.6);
+        let ped_on_2 = make_sample(&mut store, "ped_on_2", 2400, |_| 0.9);
+        let ped_off = make_sample(&mut store, "ped_off", 2400, |_| -0.5);
+
+        let make_z = |group: u32, sample, one_shot: bool| {
+            let mut z = Zone::new(
+                Region {
+                    sample,
+                    start: 0,
+                    end: 2400,
+                    loops: None,
+                    mix: None,
+                    table: None,
+                    reverse: false,
+                },
+                60,
+                RATE,
+            );
+            z.group = group;
+            z.keys = 60..=60;
+            z.one_shot = one_shot;
+            z
+        };
+        let z_note = make_z(0, note_sample, false);
+        let mut z_on1 = make_z(1, ped_on_1, true);
+        z_on1.start = vec![(
+            ir::Join::And,
+            Atom::RoundRobin(kontra_engine::RoundRobin {
+                counter: kontra_engine::RrCounter::Key,
+                position: 0,
+                length: 2,
+                random: false,
+                no_repeat: false,
+                release_redraws: false,
+            }),
+        )];
+        let mut z_on2 = make_z(2, ped_on_2, true);
+        z_on2.start = vec![(
+            ir::Join::And,
+            Atom::RoundRobin(kontra_engine::RoundRobin {
+                counter: kontra_engine::RrCounter::Key,
+                position: 1,
+                length: 2,
+                random: false,
+                no_repeat: false,
+                release_redraws: false,
+            }),
+        )];
+        let z_off = make_z(3, ped_off, true);
+
+        let mut plan = Plan::new(vec![z_note, z_on1, z_on2, z_off], 16);
+        let base_group = plan.groups[0].clone();
+        while plan.groups.len() < 4 {
+            plan.groups.push(base_group.clone());
+        }
+        for g in &mut plan.groups {
+            g.mods.clear();
+        }
+        plan.relays = vec![
+            NoteRelay {
+                source_key: 60,
+                on: ir::RelayOn::Cc {
+                    cc: 64,
+                    low: 65,
+                    high: 127,
+                    initial: Some(0),
+                    group: Some(1),
+                },
+                target_key: 60,
+                velocity: Some(127),
+                velocity_scale: None,
+            },
+            NoteRelay {
+                source_key: 60,
+                on: ir::RelayOn::Cc {
+                    cc: 64,
+                    low: 65,
+                    high: 127,
+                    initial: Some(0),
+                    group: Some(2),
+                },
+                target_key: 60,
+                velocity: Some(127),
+                velocity_scale: None,
+            },
+            NoteRelay {
+                source_key: 60,
+                on: ir::RelayOn::Cc {
+                    cc: 64,
+                    low: 0,
+                    high: 64,
+                    initial: Some(0),
+                    group: Some(3),
+                },
+                target_key: 60,
+                velocity: Some(127),
+                velocity_scale: None,
+            },
+        ];
+
+        let cc_ev = |at: u64, cc: u8, val: u8| Timed {
+            at: SampleTime(at),
+            body: Event::Ump([
+                (0x2 << 28) | (0xB0 << 16) | (u32::from(cc) << 8) | u32::from(val),
+                0,
+            ]),
+        };
+
+        let mut eng = Engine::new(Arc::new(plan), store.client(), RATE);
+
+        // 1. Repeated CC64=0 at startup does NOT fire pedal-off (initial=0 is already in 0..=64).
+        let mut out = vec![[0.0f32; 2]; 512];
+        eng.process(&mut out, &[cc_ev(0, 64, 0)]);
+        assert!(
+            out.iter().all(|f| f[0].abs() < 1e-6),
+            "initial CC64=0 inside 0..=64 must not trigger on repeated 0"
+        );
+
+        // 2. Normal note-on on key 60 plays ONLY group 0 (0.25), NOT pedal-on/off groups!
+        let mut out_note = vec![[0.0f32; 2]; 512];
+        eng.process(&mut out_note, &[note_on_ev(0, 0, 60)]);
+        assert!(
+            (out_note[256][0] - 0.25).abs() < 0.05,
+            "normal note 60 must play only group 0 (~0.25), got {}",
+            out_note[256][0]
+        );
+        // Settle normal note.
+        let mut settle = vec![[0.0f32; 2]; 4096];
+        eng.process(
+            &mut settle,
+            &[Timed {
+                at: SampleTime(0),
+                body: Event::NoteOff(kontra_engine::HostPattern {
+                    port: 0,
+                    channel: 0,
+                    key: 60,
+                    id: -1,
+                    clap: true,
+                }),
+            }],
+        );
+
+        // 3. CC64=127 enters 65..=127 -> fires ONLY RR group 1 (~0.6, not both RR groups!).
+        let mut out_on1 = vec![[0.0f32; 2]; 512];
+        eng.process(&mut out_on1, &[cc_ev(0, 64, 127)]);
+        assert!(
+            (out_on1[256][0] - 0.6).abs() < 0.08,
+            "first CC64=127 must play only RR1 (~0.6), got {}",
+            out_on1[256][0]
+        );
+        let mut drain = vec![[0.0f32; 2]; 4096];
+        eng.process(&mut drain, &[]);
+
+        // 4. Repeated CC64=127 stays inside 65..=127 -> does NOT re-trigger.
+        let mut out_rep = vec![[0.0f32; 2]; 512];
+        eng.process(&mut out_rep, &[cc_ev(0, 64, 127)]);
+        assert!(
+            out_rep.iter().all(|f| f[0].abs() < 1e-6),
+            "repeated CC64=127 must not re-trigger"
+        );
+
+        // 5. CC64=0 enters 0..=64 -> fires pedal-off (~-0.5).
+        let mut out_off = vec![[0.0f32; 2]; 512];
+        eng.process(&mut out_off, &[cc_ev(0, 64, 0)]);
+        assert!(
+            (out_off[256][0] - (-0.5)).abs() < 0.08,
+            "CC64=0 must fire pedal-off (~-0.5), got {}",
+            out_off[256][0]
+        );
+        eng.process(&mut drain, &[]);
+
+        // 6. Second CC64=127 steps RR to group 2 (~0.9).
+        let mut out_on2 = vec![[0.0f32; 2]; 512];
+        eng.process(&mut out_on2, &[cc_ev(0, 64, 127)]);
+        assert!(
+            (out_on2[256][0] - 0.9).abs() < 0.08,
+            "second CC64=127 must step to RR2 (~0.9), got {}",
+            out_on2[256][0]
+        );
+    }
 }
 
 mod sustain_and_channel {

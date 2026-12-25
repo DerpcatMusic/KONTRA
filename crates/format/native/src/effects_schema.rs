@@ -1397,6 +1397,8 @@ pub enum EffectKindSpec {
         gain_db: f32,
         #[serde(default, skip_serializing_if = "is_false")]
         clip: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sidechain_bus: Option<u16>,
     },
     Rotary {
         #[serde(default, skip_serializing_if = "is_false")]
@@ -2310,11 +2312,13 @@ pub(crate) fn map_effect(spec: &EffectSpec, notes: &mut Notes) -> ir::Effect {
             sustain,
             gain_db,
             clip,
+            sidechain_bus,
         } => ir::EffectKind::Transient(ir::Transient {
             attack: *attack,
             sustain: *sustain,
             gain_db: *gain_db,
             clip: *clip,
+            sidechain_bus: *sidechain_bus,
         }),
         EffectKindSpec::Rotary {
             fast,
@@ -3244,6 +3248,7 @@ pub(crate) fn unmap_effect(effect: &ir::Effect) -> EffectSpec {
             sustain: t.sustain,
             gain_db: t.gain_db,
             clip: t.clip,
+            sidechain_bus: t.sidechain_bus,
         },
         ir::EffectKind::Rotary(r) => EffectKindSpec::Rotary {
             fast: r.fast,

@@ -1188,6 +1188,15 @@ pub enum RelayOnSpec {
         #[serde(default)]
         threshold: u8,
     },
+    Cc {
+        cc: u8,
+        low: u8,
+        high: u8,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        initial: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group: Option<u32>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]

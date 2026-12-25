@@ -978,6 +978,7 @@ impl Rack {
                 ir::EffectKind::Compressor(c) => c.sidechain_bus?,
                 ir::EffectKind::Gate(g) => g.sidechain_bus?,
                 ir::EffectKind::MultibandComp(m) => m.sidechain_bus?,
+                ir::EffectKind::Transient(t) => t.sidechain_bus?,
                 _ => return None,
             };
             earlier_buses
@@ -993,6 +994,7 @@ impl Rack {
                     ir::EffectKind::Compressor(_)
                         | ir::EffectKind::Gate(_)
                         | ir::EffectKind::MultibandComp(_)
+                        | ir::EffectKind::Transient(_)
                 )
             })
         };
@@ -1113,6 +1115,7 @@ impl Rack {
                     ir::EffectKind::Compressor(_)
                         | ir::EffectKind::Gate(_)
                         | ir::EffectKind::MultibandComp(_)
+                        | ir::EffectKind::Transient(_)
                 )
             })
         };

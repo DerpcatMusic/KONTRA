@@ -2,17 +2,19 @@
 //! the engine the plugin ships (no plugin, no window).
 //!
 //! ```sh
-//! kontra-inspect load <instrument> [--json FILE]
+//! kontra-inspect load <instrument> [--json FILE|-]
 //! kontra-inspect script <instrument> [--slot N [--base CELL]]   # script slots, or one slot's source
 //! kontra-inspect law [NAME]
 //! kontra-inspect play <instrument> [--scenario user|FILE] [--oracle]  # KONTRA_INSPECT_WAV=FILE writes the render
 //! ```
 //!
 //! `<instrument>` is a Kontakt instrument or a UVI program as
-//! `bank.ufs/Presets/Name.uvip`. A one-page summary goes to stdout; `--json`
-//! writes everything. Exit 2 on a usage or load error.
+//! `bank.ufs/Presets/Name.uvip`. A one-page summary goes to stdout; `--json FILE`
+//! writes full JSON to `FILE`, and `--json -` writes pure JSON to stdout
+//! (suppressing the human summary). Exit 2 on a usage or load error.
 
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -32,7 +34,7 @@ mod ui;
 /// The engine's sample rate for every subcommand.
 const RATE: u32 = 48_000;
 
-const USAGE: &str = "usage: kontra-inspect law [NAME] | programs <bank.ufs|multi.nkm> | load <instrument> [--json FILE] | ui <instrument> [--json FILE] | play <instrument> [--scenario user|FILE] [--fresh-state] [--oracle] [--json FILE] | migrate-chunk <chunk.nkm> [--root DIR]... [--index FILE] [--out-state FILE] | migrate-batch <manifest.json> [--root DIR]... [--index FILE]";
+const USAGE: &str = "usage: kontra-inspect law [NAME] | programs <bank.ufs|multi.nkm> | load <instrument> [--json FILE|-] | ui <instrument> [--json FILE|-] | play <instrument> [--scenario user|FILE] [--fresh-state] [--oracle] [--json FILE|-] | migrate-chunk <chunk.nkm> [--root DIR]... [--index FILE] [--out-state FILE] | migrate-batch <manifest.json> [--root DIR]... [--index FILE]";
 
 fn main() -> ExitCode {
     match run() {
@@ -171,11 +173,12 @@ fn run() -> Result<()> {
         }
         other => bail!("unknown command {other}\n{USAGE}"),
     };
-    print!("{summary}");
-    if let Some(json) = json {
-        let text = serde_json::to_string_pretty(&report)?;
-        std::fs::write(&json, text).with_context(|| format!("writing {}", json.display()))?;
-    }
+    emit_output(
+        &report,
+        &summary,
+        json.as_deref(),
+        &mut std::io::stdout().lock(),
+    )?;
     ensure!(
         report
             .get("result")
@@ -234,4 +237,63 @@ fn fresh_play(path: &std::path::Path, oracle: bool) -> Result<(serde_json::Value
         "result":{"scenario":"user", "fresh_state":true, "segments":segments, "render_complete":complete, "oracle_complete":oracle_complete}}),
         summary,
     ))
+}
+
+/// Emits either the human summary (plus optional JSON file) or pure JSON to
+/// `stdout` when `json == Some("-")`.
+fn emit_output(
+    report: &serde_json::Value,
+    summary: &str,
+    json: Option<&Path>,
+    stdout: &mut impl Write,
+) -> Result<()> {
+    if let Some(dest) = json {
+        let text = serde_json::to_string_pretty(report)?;
+        if dest == Path::new("-") {
+            writeln!(stdout, "{text}")?;
+            return Ok(());
+        }
+        write!(stdout, "{summary}")?;
+        std::fs::write(dest, text).with_context(|| format!("writing {}", dest.display()))?;
+    } else {
+        write!(stdout, "{summary}")?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_dash_writes_clean_json_to_stdout_without_summary() {
+        let report = serde_json::json!({"schema_version": 1, "command": "load", "ok": true});
+        let mut buf = Vec::new();
+        emit_output(&report, "human summary\n", Some(Path::new("-")), &mut buf)
+            .expect("emit --json -");
+        let out = String::from_utf8(buf).expect("utf8");
+        assert!(
+            !out.contains("human summary"),
+            "human summary must be suppressed for --json -: {out}"
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_str(&out).expect("stdout must be valid JSON");
+        assert_eq!(parsed, report);
+    }
+
+    #[test]
+    fn json_file_writes_summary_to_stdout_and_json_to_file() {
+        let report = serde_json::json!({"schema_version": 1, "command": "load"});
+        let path = std::env::temp_dir().join(format!(
+            "kontra-inspect-json-test-{}.json",
+            std::process::id()
+        ));
+        let mut buf = Vec::new();
+        emit_output(&report, "human summary\n", Some(&path), &mut buf).expect("emit --json file");
+        assert_eq!(String::from_utf8(buf).expect("utf8"), "human summary\n");
+        let file_text = std::fs::read_to_string(&path).expect("read json file");
+        let _ = std::fs::remove_file(&path);
+        let parsed: serde_json::Value = serde_json::from_str(&file_text).expect("valid JSON");
+        assert_eq!(parsed, report);
+    }
 }

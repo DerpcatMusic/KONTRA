@@ -73,6 +73,7 @@ effect_struct! {
     pub struct Transient {
         f32 => [attack, sustain, gain_db];
         bool => [clip];
+        Option<u16> => [sidechain_bus];
     }
 }
 

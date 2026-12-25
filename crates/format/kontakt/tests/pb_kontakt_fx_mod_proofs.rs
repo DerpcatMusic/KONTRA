@@ -649,6 +649,7 @@ fn ksp_scomp_link_supergt_link_and_tr_smooth_produce_audio_deltas() {
             sustain: 0.0,
             gain_db: 12.0,
             clip: false,
+            sidechain_bus: None,
         });
         plan.inserts = vec![effect_slot(init_tr)];
         let tr_id = ir::ModelId(ir::ModelId::KONTAKT_BASE + 63);
@@ -660,6 +661,7 @@ fn ksp_scomp_link_supergt_link_and_tr_smooth_produce_audio_deltas() {
                     sustain: 0.0,
                     gain_db: 12.0,
                     clip: *p.first()? >= 0.5,
+                    sidechain_bus: None,
                 }))
             }
         }

@@ -3,7 +3,6 @@
 //! diagnostic (06-FORMATS.md).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fmt::Write as _;
 use std::mem::{Discriminant, discriminant};
 use std::path::Path;
 
@@ -469,8 +468,8 @@ impl Build {
             start: start.min(end),
             end,
             start_mod: 0,
+            one_shot: !on_cc.is_empty() && loops.is_empty(),
             loops,
-            one_shot: false,
             reverse: raw(ops, &["direction"]) == Some("reverse"),
             slot: 0,
             envelopes: Vec::new(),
@@ -881,21 +880,42 @@ impl Build {
         }
         let numbers: Vec<u32> = limits.keys().copied().collect();
         let index = |n: u32| numbers.iter().position(|&x| x == n);
-        let on_cc_script = synthesize_on_cc_script(&self.entries, &self.cc_initials);
+        let cc_initials = &self.cc_initials;
         let groups = self
             .entries
             .into_iter()
-            .map(|e| ir::Group {
-                off_by: e.off_by.and_then(index).into_iter().collect(),
-                voice_group: index(e.number),
-                zones: e.zones,
-                ..e.settings
+            .enumerate()
+            .map(|(gi, e)| {
+                let key = e.cc_trigger_key.unwrap_or(60);
+                let group = u32::try_from(gi).ok();
+                let relays = e
+                    .on_cc
+                    .into_iter()
+                    .map(|(cc, low, high)| ir::Relay {
+                        on: ir::RelayOn::Cc {
+                            cc,
+                            low,
+                            high,
+                            initial: cc_initials.get(&cc).copied(),
+                            group,
+                        },
+                        key,
+                        velocity: Some(127),
+                        velocity_scale: None,
+                    })
+                    .collect();
+                ir::Group {
+                    off_by: e.off_by.and_then(index).into_iter().collect(),
+                    voice_group: index(e.number),
+                    relays,
+                    zones: e.zones,
+                    ..e.settings
+                }
             })
             .collect();
         let mut out = ir::Instrument {
             samples: self.samples.into_samples(),
             groups,
-            scripts: on_cc_script.into_iter().collect(),
             default_keyswitch: self.default_keyswitch,
             voice_groups: limits.into_values().collect(),
             diagnostics: self.notes.finish(),
@@ -905,90 +925,6 @@ impl Build {
         out.diagnostics.extend(issues);
         out
     }
-}
-
-/// One CC trigger range and the root key used to trigger its matching groups.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct CcTrigger {
-    lo: u8,
-    hi: u8,
-    key: u8,
-}
-
-/// Synthesizes a compact KSP script that edge-triggers `on_loccN`/`on_hiccN`
-/// groups when their MIDI CC enters `[lo, hi]` and disallows those groups on
-/// normal MIDI notes.
-fn synthesize_on_cc_script(
-    entries: &[Entry],
-    cc_initials: &BTreeMap<u8, u8>,
-) -> Option<ir::Script> {
-    let mut cc_groups = Vec::new();
-    let mut by_cc: BTreeMap<u8, BTreeMap<CcTrigger, Vec<usize>>> = BTreeMap::new();
-    for (gi, entry) in entries.iter().enumerate() {
-        if entry.on_cc.is_empty() {
-            continue;
-        }
-        cc_groups.push(gi);
-        let key = entry.cc_trigger_key.unwrap_or(60);
-        for &(cc, lo, hi) in &entry.on_cc {
-            by_cc
-                .entry(cc)
-                .or_default()
-                .entry(CcTrigger { lo, hi, key })
-                .or_default()
-                .push(gi);
-        }
-    }
-    if cc_groups.is_empty() {
-        return None;
-    }
-
-    let mut src = String::from("on init\n  declare %sfz_prev_cc[128]\n");
-    for &cc in by_cc.keys() {
-        let initial = cc_initials.get(&cc).copied().unwrap_or(0);
-        let _ = writeln!(src, "  %sfz_prev_cc[{cc}] := {initial}");
-    }
-    src.push_str("end on\n\non note\n");
-    for &gi in &cc_groups {
-        let _ = writeln!(src, "  disallow_group({gi})");
-    }
-    src.push_str("end on\n\non controller\n");
-    for (cc, ranges) in &by_cc {
-        let _ = writeln!(src, "  if ($CC_NUM = {cc})");
-        for (&CcTrigger { lo, hi, key }, groups) in ranges {
-            let cond = match (lo, hi) {
-                (0, 127) => format!("%CC[{cc}] # %sfz_prev_cc[{cc}]"),
-                (0, h) => format!("%sfz_prev_cc[{cc}] > {h} and %CC[{cc}] <= {h}"),
-                (l, 127) => format!("%sfz_prev_cc[{cc}] < {l} and %CC[{cc}] >= {l}"),
-                (l, h) => format!(
-                    "(%sfz_prev_cc[{cc}] < {l} or %sfz_prev_cc[{cc}] > {h}) and %CC[{cc}] >= {l} and %CC[{cc}] <= {h}"
-                ),
-            };
-            let _ = writeln!(src, "    if ({cond})");
-            src.push_str("      disallow_group($ALL_GROUPS)\n");
-            for &gi in groups {
-                let _ = writeln!(src, "      allow_group({gi})");
-            }
-            let _ = writeln!(src, "      play_note({key}, 127, 0, 0)");
-            src.push_str("    end if\n");
-        }
-        let _ = writeln!(src, "    %sfz_prev_cc[{cc}] := %CC[{cc}]");
-        src.push_str("  end if\n");
-    }
-    src.push_str("end on\n");
-
-    Some(ir::Script {
-        name: "sfz_on_cc".into(),
-        slot: 0,
-        dialect: ir::Dialect::Ksp,
-        source: src,
-        saved: Vec::new(),
-        data: Vec::new(),
-        links: Vec::new(),
-        container: None,
-        player: false,
-        midi_channel: None,
-    })
 }
 
 fn fade_pair(lo: Option<u8>, hi: Option<u8>, d_lo: u8, d_hi: u8) -> Option<(i16, i16)> {

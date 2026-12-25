@@ -469,6 +469,7 @@ fn pairs() -> Vec<Pair> {
                 sustain: -6.0,
                 gain_db: 0.0,
                 clip: false,
+                sidechain_bus: None,
             }),
             b: vec![K::Compressor(COMP)],
             expect: Distinct(-20.0),

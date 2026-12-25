@@ -174,13 +174,11 @@ impl Engine {
             let Some(zone) = plan.zones.get(zone_idx) else {
                 continue;
             };
-            let do_gain = pan_gliding
-                || trace_pending
-                || (target_bits & (mod_bits::VOLUME | mod_bits::PAN)) != 0;
+            let real_gain = pan_gliding || (target_bits & (mod_bits::VOLUME | mod_bits::PAN)) != 0;
+            let real_step = bend_gliding || sliding || (target_bits & mod_bits::PITCH) != 0;
+            let (do_gain, do_step) = (real_gain || trace_pending, real_step || trace_pending);
             let do_read = (target_bits & mod_bits::WAVETABLE) != 0
                 && group.is_some_and(|g| g.wavetable.is_some());
-            let do_step =
-                bend_gliding || sliding || trace_pending || (target_bits & mod_bits::PITCH) != 0;
             let do_rack = !slot.rack.is_empty()
                 && (trace_pending || (target_bits & mod_bits::VOICE_RACK) != 0);
             let mut next = if do_warp {
@@ -266,7 +264,7 @@ impl Engine {
             let rate_now = self.rate;
             let tempo_now = f64::from(self.tempo);
             if let Some(slot) = self.voices.get_mut(i) {
-                if let Some((gain, lag, pan, to)) = gain_update {
+                if real_gain && let Some((gain, lag, pan, to)) = gain_update {
                     slot.voice.set_gain(gain);
                     slot.voice.set_lag(lag);
                     slot.pan = [pan, to];
@@ -325,7 +323,7 @@ impl Engine {
                     timed.stretch,
                     timed.follower_vals,
                 );
-                if let Some((step, bend)) = step_update {
+                if real_step && let Some((step, bend)) = step_update {
                     let mut at = 0.0;
                     for (b, (st, tau_ms)) in slot.bend.iter_mut().zip(bend.lagging) {
                         let cur = glide_step(b[0], st, tau_ms);

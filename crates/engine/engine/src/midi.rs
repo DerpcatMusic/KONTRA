@@ -15,7 +15,6 @@ impl Engine {
     fn cc_slot_mut(&mut self, ch: usize, cc: usize) -> Option<&mut u8> {
         self.cc_values.get_mut(ch)?.get_mut(cc)
     }
-
     fn refresh_channel_voices(&mut self, channel: u8, cc: Option<u8>) {
         let mut hits = std::mem::take(&mut self.hits);
         self.notes
@@ -23,7 +22,6 @@ impl Engine {
         self.refresh_voices(cc, |slot, _| slot.note.is_some_and(|n| hits.contains(&n)));
         self.hits = hits;
     }
-
     fn release_held_note(&mut self, note: NoteRef) {
         if let Some(slot) = self.release_callbacks(note) {
             if self
@@ -41,7 +39,6 @@ impl Engine {
             self.release(note);
         }
     }
-
     fn run_heard(
         &mut self,
         channel: u8,
@@ -150,9 +147,9 @@ impl Engine {
 
     fn handle_cc(&mut self, channel: u8, controller: u8, value: u8) {
         let ch = usize::from(channel);
-        if let Some(v) = self.cc_slot_mut(ch, usize::from(controller)) {
-            *v = value;
-        }
+        let before = self
+            .cc_slot_mut(ch, usize::from(controller))
+            .map_or(0, |v| std::mem::replace(v, value));
         if self
             .plan
             .scripts
@@ -372,6 +369,7 @@ impl Engine {
         }
         self.hits = hits;
         self.refresh_channel_voices(channel, Some(controller));
+        self.cc_relays(channel, controller, before, value);
     }
 
     fn run_controllers(&mut self, cc: u8) -> Heard {

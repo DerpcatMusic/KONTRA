@@ -353,6 +353,8 @@ pub struct Engine {
     last_key_velocity: [u8; 128],
     /// Re-entrancy guard preventing relay-to-relay chaining.
     in_relay: bool,
+    /// When set, the in-flight CC relay only starts groups bound to `(cc, low, high)`.
+    relay_cc: Option<(u8, u8, u8)>,
     /// Time Machine Pro voice limits: standard, high quality.
     voice_limits: [i32; 2],
     /// Whether `set_voice_limit` was explicitly called for standard / HQ mode.
@@ -534,29 +536,17 @@ pub struct Engine {
 }
 
 impl Engine {
-    /// Allocates every pool the plan asks for, plus as many voices again so
-    /// every stolen voice can fade. Not real-time.
-    ///
-    /// If `plan.graph` is present and fails to compile (for example, contains a
-    /// cycle), the error is recorded and queryable via [`Self::graph_error`]
-    /// rather than silently dropped; use [`Self::try_new`] to fail fast.
+    /// Allocates every pool the plan asks for, plus spare slots so stolen voices fade. Not real-time.
     #[must_use]
     pub fn new(plan: Arc<Plan>, stream: StreamClient, rate: u32) -> Self {
         Self::new_inner(plan, stream, rate, None)
     }
-
-    /// Like [`Self::new`], but returns an error if `plan.graph` fails to
-    /// compile (for example, due to a routing cycle).
+    /// Like [`Self::new`], returning any graph compilation error.
     pub fn try_new(plan: Arc<Plan>, stream: StreamClient, rate: u32) -> Result<Self, String> {
-        let engine = Self::new_inner(plan, stream, rate, None);
-        if let Some(err) = engine.graph_error {
-            return Err(err);
-        }
-        Ok(engine)
+        let mut engine = Self::new_inner(plan, stream, rate, None);
+        engine.graph_error.take().map_or(Ok(engine), Err)
     }
-
-    /// Returns the graph compilation error if `plan.graph` could not be compiled
-    /// (for example, a cycle in [`ir::AudioGraph`]).
+    /// Graph compilation error if `plan.graph` could not be compiled.
     #[must_use]
     pub fn graph_error(&self) -> Option<&str> {
         self.graph_error.as_deref()
@@ -595,7 +585,6 @@ impl Engine {
         let s = self.extras.komplete_ui_request.as_str();
         (!s.is_empty()).then_some(s)
     }
-
     /// Monotonic counter incremented on every `load_komplete_ui` call.
     #[must_use]
     pub fn komplete_ui_generation(&self) -> u32 {
@@ -607,7 +596,6 @@ impl Engine {
         let s = self.extras.native_ui_request.as_str();
         (!s.is_empty()).then_some(s)
     }
-
     /// Monotonic counter incremented on every `load_native_ui` call.
     #[must_use]
     pub fn native_ui_generation(&self) -> u32 {
@@ -631,7 +619,6 @@ impl Engine {
         let a4 = f64::from(self.extras.microtuning.reference_a4_hz).max(1.0);
         self.extras.microtuning = MicrotuningTable::just_intonation_for_key(self.global_key, a4);
     }
-
     /// MIDI Tools chain (Chords, Phrases/Arp, Transpose/Quantize).
     #[must_use]
     pub fn tools_chain(&self) -> &ToolsChain {
@@ -664,14 +651,12 @@ impl Engine {
         self.async_complete(slot, id, crate::queue::Exit::Done);
         true
     }
-
     /// Marks `group` selected/unselected for `%GROUPS_SELECTED`.
     pub fn set_group_selected(&mut self, group: usize, selected: bool) {
         if let Some(slot) = self.selected_groups.get_mut(group) {
             *slot = selected;
         }
     }
-
     /// Whether `group` is selected (`%GROUPS_SELECTED[group]`).
     #[must_use]
     pub fn is_group_selected(&self, group: i32) -> bool {
@@ -680,32 +665,28 @@ impl Engine {
             .and_then(|g| self.selected_groups.get(g).copied())
             .unwrap_or(false)
     }
-
     /// Peak stereo level on aux redirect channel `aux` since the last call, then resets.
     pub fn take_aux_peak(&mut self, aux: usize) -> [f32; 2] {
         self.aux_peaks.get_mut(aux).map_or([0.0; 2], std::mem::take)
     }
-
     /// Flushes any `set_engine_par_m` mutations queued during `on init` into `bridge`.
     pub fn drain_multi_pars(&mut self, bridge: &mut dyn MultiBridge) {
-        let mut i = 0;
-        while let Some(&(src_slot, par, value, slot, generic, target)) =
-            self.pending_multi_pars.get(i)
-        {
-            let script = self.plan.scripts.get(usize::from(src_slot));
-            let _ = bridge.set_engine_par_m(script, par, value, slot, generic, target);
-            i += 1;
+        for i in 0..self.pending_multi_pars.len() {
+            if let Some(&(src_slot, par, value, slot, generic, target)) =
+                self.pending_multi_pars.get(i)
+            {
+                let script = self.plan.scripts.get(usize::from(src_slot));
+                let _ = bridge.set_engine_par_m(script, par, value, slot, generic, target);
+            }
         }
         self.pending_multi_pars.clear();
     }
-
     /// Restricts script `slot` to MIDI channel `channel` (`None` = omni).
     pub fn set_script_channel(&mut self, slot: u8, channel: Option<u8>) {
         if let Some(c) = self.script_channels.get_mut(usize::from(slot)) {
             *c = channel.map(|ch| ch.min(63));
         }
     }
-
     /// Configured MIDI channel gate for script `slot` (`None` = omni).
     #[must_use]
     pub fn script_channel(&self, slot: u8) -> Option<u8> {
@@ -714,29 +695,18 @@ impl Engine {
             .copied()
             .flatten()
     }
-
     #[inline]
     pub(crate) fn script_allows_channel(&self, slot: u8, channel: u8) -> bool {
-        self.script_channels
-            .get(usize::from(slot))
-            .copied()
-            .flatten()
-            .is_none_or(|c| c == channel)
+        self.script_channel(slot).is_none_or(|c| c == channel)
     }
-
     #[inline]
     pub(crate) fn zone_voice_group(&self, zone: &Zone) -> Option<u32> {
-        match self
-            .group_voice_group
+        self.group_voice_group
             .get(zone.group as usize)
             .copied()
             .flatten()
-        {
-            Some(v) => u32::try_from(v).ok(),
-            None => zone.voice_group,
-        }
+            .map_or(zone.voice_group, |v| u32::try_from(v).ok())
     }
-
     /// Create an engine with bounded tracing enabled before its init callbacks.
     #[cfg(feature = "trace")]
     #[must_use]
@@ -1059,6 +1029,7 @@ impl Engine {
             poly_at: [0; 128],
             last_key_velocity: [0; 128],
             in_relay: false,
+            relay_cc: None,
             voice_limits: kontra_vm::midi::VL_DEFAULT,
             voice_limit_set: [false; 2],
             midi_made: (0, [[0; 4]; midi_in::MADE]),
@@ -1137,6 +1108,11 @@ impl Engine {
         for ch in engine.cc_values.iter_mut() {
             ch[7] = 100;
             ch[11] = 127;
+            for (cc, v) in engine.plan.relays.iter().filter_map(|r| r.on.cc_initial()) {
+                if let Some(slot) = ch.get_mut(usize::from(cc)) {
+                    *slot = v;
+                }
+            }
         }
         let plan = Arc::clone(&engine.plan);
         for (slot, script) in (0u8..).zip(&plan.scripts) {
@@ -1179,12 +1155,10 @@ impl Engine {
     pub fn stats(&self) -> Stats {
         self.stats
     }
-    /// When `true`, every note stops at note-off over [`NOTE_LENGTH_FADE_SECONDS`]
-    /// (overriding one-shot, long envelope releases, and release triggers).
+    /// When `true`, every note stops at note-off over [`NOTE_LENGTH_FADE_SECONDS`].
     pub fn set_note_length(&mut self, on: bool) {
         self.note_length = on;
     }
-
     #[must_use]
     pub const fn note_length(&self) -> bool {
         self.note_length
@@ -1196,10 +1170,7 @@ impl Engine {
             self.stage_ns = [0; 6];
         }
     }
-
-    /// Per-stage timings (ns) from the last [`Self::process_multi`] block:
-    /// `[0]` Script/Events, `[1]` Mod/Control, `[2]` Voice Render,
-    /// `[3]` Voice Filters, `[4]` Groups/Chains, `[5]` Bus/Master FX.
+    /// Per-stage timings (ns): `[Script/Events, Mod/Control, Voice, Filters, Groups, Bus/Master]`.
     #[must_use]
     pub fn last_stage_ns(&self) -> [u64; 6] {
         self.stage_ns
@@ -1209,30 +1180,27 @@ impl Engine {
     pub fn ended(&self) -> &[HostNote] {
         &self.ended
     }
+    fn live_voices(&self) -> &[Slot] {
+        self.voices
+            .get(..self.live_end.min(self.voices.len()))
+            .unwrap_or_default()
+    }
     /// Voices sounding, fading ones included.
     #[must_use]
     pub fn active_voices(&self) -> usize {
-        let end = self.live_end.min(self.voices.len());
-        self.voices
-            .get(..end)
-            .unwrap_or_default()
+        self.live_voices()
             .iter()
             .filter(|s| s.voice.is_active())
             .count()
     }
-
     /// Voices sounding and not fading out: what polyphony counts.
     #[must_use]
     pub fn playing_voices(&self) -> usize {
-        let end = self.live_end.min(self.voices.len());
-        self.voices
-            .get(..end)
-            .unwrap_or_default()
+        self.live_voices()
             .iter()
             .filter(|s| s.voice.is_active() && !s.voice.is_ending())
             .count()
     }
-
     /// The controller's current value on the active channel (129 is channel pressure).
     #[must_use]
     pub fn controller(&self, cc: usize) -> Option<u8> {
@@ -1241,20 +1209,16 @@ impl Engine {
             .and_then(|ch| ch.get(cc))
             .copied()
     }
-
     /// The current articulation keyswitch.
     #[must_use]
     pub fn keyswitch(&self) -> Option<u8> {
         self.behaviour.keyswitch
     }
-    /// Renders `out.len()` frames from [`Engine::now`], applying each input at
-    /// its sample time. Input stamped before now applies at once.
+    /// Renders `out.len()` frames from [`Engine::now`], applying each input at its sample time.
     pub fn process(&mut self, out: &mut [[f32; 2]], input: &[Timed<Event>]) {
         self.process_multi(&mut [out], input);
     }
-
-    /// Renders `out` with a rack-level [`MultiBridge`] attached so `.nkm` multi-scripts
-    /// read and write real rack parts, buses, and auxes synchronously.
+    /// Renders `out` with a rack-level [`MultiBridge`] attached for `.nkm` multi-scripts.
     pub fn process_with_bridge(
         &mut self,
         out: &mut [[f32; 2]],
@@ -1264,9 +1228,7 @@ impl Engine {
         self.drain_multi_pars(bridge);
         self.process_multi_inner(&mut [out], input, Some(bridge));
     }
-
-    /// Number of stereo output stems addressed by this engine's compiled
-    /// [`ir::AudioGraph`] (1 when running the standard stereo bus path).
+    /// Number of stereo output stems addressed by this engine's compiled [`ir::AudioGraph`].
     #[must_use]
     pub fn output_count(&self) -> usize {
         let live_bus = self
@@ -1285,25 +1247,19 @@ impl Engine {
             graph
         }
     }
-
-    /// Maximum stereo stems the engine may route into, including stems a script
-    /// can select during the next block via `$ENGINE_PAR_OUTPUT_CHANNEL`.
+    /// Maximum stereo stems selectable during the next block via `$ENGINE_PAR_OUTPUT_CHANNEL`.
     #[must_use]
     pub fn selectable_outputs(&self) -> usize {
         self.graph
             .output_count()
             .max(1 + self.direct_stem_mix.len())
     }
-
     /// Whether the engine runs any instrument script that could reroute outputs.
     #[must_use]
     pub fn has_scripts(&self) -> bool {
         !self.plan.scripts.is_empty()
     }
-
-    /// Renders multi-output stereo stems (up to 16 buses: `outputs[0]` is Main Out,
-    /// `outputs[1..]` are aux/stem outputs driven by [`ir::GraphNodeKind::Output`]).
-    /// Zero heap allocations on the audio thread.
+    /// Renders multi-output stereo stems (`outputs[0]` = Main Out; zero audio-thread alloc).
     pub fn process_multi(&mut self, outputs: &mut [&mut [[f32; 2]]], input: &[Timed<Event>]) {
         Self::with_denormal_guard(|| self.process_multi_inner(outputs, input, None));
     }
@@ -1530,8 +1486,10 @@ impl Engine {
                 *v = (velocity.clamp(0.0, 1.0) * 127.0).round().clamp(1.0, 127.0) as u8;
             }
         }
-        self.behaviour
-            .play(&self.plan, host.key, host.port_channel());
+        if self.relay_cc.is_none() {
+            self.behaviour
+                .play(&self.plan, host.key, host.port_channel());
+        }
         // A script that plays its own release notes: the key going down
         // starts its release-trigger counter, not the notes it plays.
         if self.plan.release_zones == ReleaseZones::WithNote
@@ -1540,7 +1498,11 @@ impl Engine {
             *r = self.now.0;
         }
         let draw = self.behaviour.draw(host.key);
-        let Some(note) = self.admit(Note::new(host, velocity, tune, self.now, draw)) else {
+        let mut incoming = Note::new(host, velocity, tune, self.now, draw);
+        if self.relay_cc.is_some() {
+            incoming.releases = Releases::Never;
+        }
+        let Some(note) = self.admit(incoming) else {
             self.stats.notes_refused += 1;
             return;
         };
@@ -1653,68 +1615,92 @@ impl Engine {
         self.hits = hits;
         self.release_group_note_off(pattern);
         if let Ok(key) = u8::try_from(pattern.key) {
-            let port = u8::try_from(pattern.port).unwrap_or(0);
-            let channel = u8::try_from(pattern.channel).unwrap_or(0);
-            let id = Self::RELAY_NOTE_ID;
             let host = HostNote {
-                port,
-                channel,
+                port: u8::try_from(pattern.port).unwrap_or(0),
+                channel: u8::try_from(pattern.channel).unwrap_or(0),
                 key,
-                id,
+                id: Self::RELAY_NOTE_ID,
                 clap: false,
             };
             self.relay(host.port_channel(), key, |on| on == ir::RelayOn::NoteOff);
         }
     }
 
-    /// The host note id relayed hits carry, so their note-off reaches only them.
     const RELAY_NOTE_ID: i32 = i32::MAX;
 
-    /// Plays the relays `key` fires on `channel`, each as one hit: its key
-    /// goes down and straight up, so the target never stays held, at the
-    /// source hit's velocity unless the relay sets one. Relayed hits do not
-    /// relay again.
-    pub(crate) fn relay(&mut self, channel: u8, key: u8, fires: impl Fn(ir::RelayOn) -> bool) {
-        if self.in_relay {
+    fn run_relays(
+        &mut self,
+        channel: u8,
+        vel: u8,
+        mut pick: impl FnMut(&[NoteRelay], usize, NoteRelay) -> Option<Option<(u8, u8, u8)>>,
+    ) {
+        if self.in_relay || self.plan.relays.is_empty() {
             return;
         }
         self.in_relay = true;
-        let source = self.last_key_velocity.get(usize::from(key)).copied();
         let (port, ch, id) = (channel / 16, channel % 16, Self::RELAY_NOTE_ID);
         for i in 0..self.plan.relays.len() {
             let Some(&r) = self.plan.relays.get(i) else {
                 break;
             };
-            if r.source_key == key && fires(r.on) {
-                let base_vel = r.velocity.or(source).unwrap_or(1);
-                let velocity = match r.velocity_scale {
-                    Some(scale) if scale.is_finite() => {
-                        (f32::from(base_vel) * scale).round().clamp(1.0, 127.0) as u8
-                    }
-                    _ => base_vel.clamp(1, 127),
-                };
-                let host = HostNote {
+            let Some(cc_scope) = pick(&self.plan.relays, i, r) else {
+                continue;
+            };
+            let base = r.velocity.unwrap_or(vel);
+            let v = match r.velocity_scale {
+                Some(s) if s.is_finite() => (f32::from(base) * s).round().clamp(1.0, 127.0) as u8,
+                _ => base.clamp(1, 127),
+            };
+            let (key, clap) = (r.target_key, false);
+            self.relay_cc = cc_scope;
+            self.note_on(
+                HostNote {
                     port,
                     channel: ch,
-                    key: r.target_key,
+                    key,
                     id,
-                    clap: false,
-                };
-                self.note_on(host, f64::from(velocity) / 127.0, 0.0);
-                let (port, channel, key) = (port.into(), ch.into(), r.target_key.into());
-                self.note_off(
-                    HostPattern {
-                        port,
-                        channel,
-                        key,
-                        id,
-                        clap: false,
-                    },
-                    None,
-                );
-            }
+                    clap,
+                },
+                f64::from(v) / 127.0,
+                0.0,
+            );
+            self.relay_cc = None;
+            let (port, channel, key) = (port.into(), ch.into(), key.into());
+            self.note_off(
+                HostPattern {
+                    port,
+                    channel,
+                    key,
+                    id,
+                    clap,
+                },
+                None,
+            );
         }
         self.in_relay = false;
+    }
+    pub(crate) fn relay(&mut self, channel: u8, key: u8, fires: impl Fn(ir::RelayOn) -> bool) {
+        let vel = self
+            .last_key_velocity
+            .get(usize::from(key))
+            .copied()
+            .unwrap_or(1);
+        self.run_relays(channel, vel, |_, _, r| {
+            (r.source_key == key && fires(r.on)).then_some(None)
+        });
+    }
+    pub(crate) fn cc_relays(&mut self, channel: u8, cc: u8, before: u8, value: u8) {
+        self.run_relays(channel, 127, |relays, i, r| {
+            let scope = r.on.cc_entered(cc, before, value)?;
+            let dup = relays.get(..i).is_some_and(|prev| {
+                prev.iter().any(|p| {
+                    p.on.same_cc_bucket(r.on)
+                        && p.target_key == r.target_key
+                        && p.velocity == r.velocity
+                })
+            });
+            (!dup).then_some(scope)
+        });
     }
 
     /// Fires the aftertouch relays whose threshold `key`'s pressure crossed
@@ -1895,7 +1881,6 @@ impl Engine {
             }
         }
     }
-
     fn choke(&mut self, pattern: HostPattern) {
         let fade = self.fade_frames();
         let mut hits = std::mem::take(&mut self.hits);
@@ -1908,7 +1893,6 @@ impl Engine {
         );
         self.hits = hits;
     }
-
     fn expression(&mut self, pattern: HostPattern, expression: NoteExpression) {
         let mut hits = std::mem::take(&mut self.hits);
         self.notes.matching(pattern, &mut hits);
@@ -1959,7 +1943,6 @@ impl Engine {
             let _ = self.run_poly_at(key);
         }
     }
-
     fn per_note_cc(&mut self, pattern: HostPattern, registered: bool, index: u8, value: f32) {
         let mut hits = std::mem::take(&mut self.hits);
         self.notes.matching(pattern, &mut hits);

@@ -2267,10 +2267,10 @@ fn mixer_sidechain_reorders_buses_and_wires_gate_and_transient() {
 
     // 2. Mic bus Transient (`effect 5`) keyed by `Bus 16` (`InsideOut` sustain cut
     //    and `ReverseGating` attack cut) and stereo-pair `"Bus 15/16"` alias.
-    for (tag, p0, p1, sc_target, expect_comp) in [
-        ("insideout", 0.666667, 0.0, "Bus 16", false),
-        ("reversegating", 0.0, 0.666667, "Bus 16", true),
-        ("pair-15-16", 0.0, 0.666667, "Bus 15/16", true),
+    for (tag, p0, p1, sc_target) in [
+        ("insideout", 0.666667, 0.0, "Bus 16"),
+        ("reversegating", 0.0, 0.666667, "Bus 16"),
+        ("pair-15-16", 0.0, 0.666667, "Bus 15/16"),
     ] {
         let root = temp(&format!("sc-transient-{tag}"));
         let lib = write_library(&root);
@@ -2332,19 +2332,20 @@ fn mixer_sidechain_reorders_buses_and_wires_gate_and_transient() {
             sc_idx < oh_idx && oh_idx < bus6_idx,
             "{tag}: expected {sc_name}({sc_idx}) < Oh({oh_idx}) < Bus 6({bus6_idx})"
         );
-        let wired_sc = inst.buses[oh_idx]
-            .inserts
-            .iter()
-            .flatten()
-            .find_map(|fx| match &fx.kind {
-                ir::EffectKind::Compressor(c) if expect_comp => c.sidechain_bus,
-                ir::EffectKind::Gate(g) if !expect_comp => g.sidechain_bus,
-                _ => None,
-            });
+        let oh_inserts: Vec<_> = inst.buses[oh_idx].inserts.iter().flatten().collect();
+        assert_eq!(
+            oh_inserts.len(),
+            1,
+            "{tag}: expected a single native Transient insert (no companion proxy), got {oh_inserts:?}"
+        );
+        let wired_sc = oh_inserts.iter().find_map(|fx| match &fx.kind {
+            ir::EffectKind::Transient(t) => t.sidechain_bus,
+            _ => None,
+        });
         assert_eq!(
             wired_sc,
             Some(sc_idx as u16),
-            "{tag}: sidechain_bus mismatch"
+            "{tag}: native Transient.sidechain_bus mismatch"
         );
         std::fs::remove_dir_all(&root).unwrap();
     }

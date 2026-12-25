@@ -136,6 +136,7 @@ pub fn transient(attack: f32, sustain: f32, gain: f32, clip: bool) -> ir::Transi
         sustain: 2.0 * sustain * 115.0,
         gain_db: gain * if gain >= 0.0 { 12.0 } else { 48.0 },
         clip,
+        sidechain_bus: None,
     }
 }
 

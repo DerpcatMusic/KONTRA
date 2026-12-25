@@ -3,7 +3,7 @@
 
 use crate::{
     CrossfadeControl, Diagnostic, Generator, GraphNodeKind, Impact, Instrument, ModRoute,
-    ParamAddr, RrScope, Source, StartRule,
+    ParamAddr, RelayOn, RrScope, Source, StartRule,
 };
 
 macro_rules! check {
@@ -227,6 +227,38 @@ pub fn validate(instrument: &Instrument) -> Vec<Diagnostic> {
                         g.zones.len()
                     ),
                 });
+            }
+        }
+        for (ri, r) in g.relays.iter().enumerate() {
+            if let RelayOn::Cc {
+                cc,
+                low,
+                high,
+                group,
+                ..
+            } = r.on
+            {
+                check!(
+                    out,
+                    cc > 127,
+                    "ir.relay.cc_out_of_bounds",
+                    "group {gi} relay {ri} references cc {cc} (> 127)"
+                );
+                check!(
+                    out,
+                    low > high || high > 127,
+                    "ir.relay.invalid_cc_range",
+                    "group {gi} relay {ri} has invalid cc range {low}..={high}"
+                );
+                if let Some(target_g) = group {
+                    check!(
+                        out,
+                        target_g as usize >= instrument.groups.len(),
+                        "ir.relay.group_out_of_bounds",
+                        "group {gi} relay {ri} targets group {target_g} (groups: {})",
+                        instrument.groups.len()
+                    );
+                }
             }
         }
 

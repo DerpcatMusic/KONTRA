@@ -698,7 +698,7 @@ fn rt_decay_sets_release_decay_db_and_separates_groups() {
 }
 
 #[test]
-fn on_locc_and_on_hicc_translate_pedal_triggers_and_ksp_controller() {
+fn on_locc_and_on_hicc_translate_pedal_triggers_to_native_cc_relays() {
     let dir = scratch("on_cc");
     wav(&dir.join("note.wav"), 1000).expect("wav");
     wav(&dir.join("ped_on1.wav"), 1000).expect("wav");
@@ -725,46 +725,59 @@ fn on_locc_and_on_hicc_translate_pedal_triggers_and_ksp_controller() {
     assert_eq!(inst.groups[3].zones[0].keys, 62..=62);
     assert_eq!(inst.groups[3].zones[0].root, 62);
 
-    assert_eq!(inst.scripts.len(), 1);
-    let script = &inst.scripts[0];
-    assert_eq!(script.dialect, ir::Dialect::Ksp);
-    assert_eq!(script.name, "sfz_on_cc");
     assert!(
-        script.source.contains("%sfz_prev_cc[64] := 0"),
-        "{}",
-        script.source
+        inst.scripts.is_empty(),
+        "on_locc/on_hicc must use native ir::RelayOn::Cc with zero KSP scripts"
     );
-    assert!(
-        script.source.contains("disallow_group(1)")
-            && script.source.contains("disallow_group(2)")
-            && script.source.contains("disallow_group(3)"),
-        "{}",
-        script.source
+    assert!(inst.groups[0].relays.is_empty());
+    assert_eq!(
+        inst.groups[1].relays,
+        vec![ir::Relay {
+            on: ir::RelayOn::Cc {
+                cc: 64,
+                low: 65,
+                high: 127,
+                initial: Some(0),
+                group: Some(1),
+            },
+            key: 60,
+            velocity: Some(127),
+            velocity_scale: None,
+        }]
     );
-    assert!(
-        !script.source.contains("disallow_group(0)"),
-        "normal attack group must stay allowed on note"
+    assert_eq!(
+        inst.groups[2].relays,
+        vec![ir::Relay {
+            on: ir::RelayOn::Cc {
+                cc: 64,
+                low: 65,
+                high: 127,
+                initial: Some(0),
+                group: Some(2),
+            },
+            key: 60,
+            velocity: Some(127),
+            velocity_scale: None,
+        }]
     );
-    assert!(
-        script
-            .source
-            .contains("if (%sfz_prev_cc[64] < 65 and %CC[64] >= 65)"),
-        "{}",
-        script.source
+    assert_eq!(
+        inst.groups[3].relays,
+        vec![ir::Relay {
+            on: ir::RelayOn::Cc {
+                cc: 64,
+                low: 0,
+                high: 64,
+                initial: Some(0),
+                group: Some(3),
+            },
+            key: 62,
+            velocity: Some(127),
+            velocity_scale: None,
+        }]
     );
-    assert!(
-        script
-            .source
-            .contains("if (%sfz_prev_cc[64] > 64 and %CC[64] <= 64)"),
-        "{}",
-        script.source
-    );
-    assert!(
-        script.source.contains("play_note(60, 127, 0, 0)")
-            && script.source.contains("play_note(62, 127, 0, 0)"),
-        "{}",
-        script.source
-    );
+    assert!(inst.groups[1].zones[0].one_shot);
+    assert!(inst.groups[2].zones[0].one_shot);
+    assert!(inst.groups[3].zones[0].one_shot);
 }
 
 #[test]

@@ -998,110 +998,6 @@ pub fn effect_chain(slot: &EffectSlot) -> Vec<(ir::Effect, Option<String>)> {
             };
             vec![(shaper, None), crush]
         }
-        (Class::Transient, _) if slot.sidechain.is_some() => {
-            // SD2 Sonalksis Transient (effect 5 / 15) supports an external sidechain
-            // key (e.g. `InsideOut.s20` sustain-gating and `ReverseGating.s20`
-            // attack-ducking keyed off Bus 16). Since `ir::Transient` has no
-            // external detector input yet, pair the shaper with a sidechain-keyed
-            // `ir::Compressor` (attack cut / reverse-gate ducking) or `ir::Gate`
-            // (sustain cut / transient-keyed gating) that `translate::resolve_sidechains`
-            // wires to the resolved external bus.
-            let attack_db = val(0);
-            let sustain_db = val(1);
-            let bypass = !slot.active;
-            if attack_db < -0.5 {
-                let shaper = ir::Effect {
-                    kind: ir::EffectKind::Transient(ir::Transient {
-                        attack: 0.0,
-                        sustain: sustain_db.max(0.0) * (115.0 / 24.0),
-                        gain_db: 0.0,
-                        clip: false,
-                    }),
-                    bypass,
-                    output: 1.0,
-                    dry: 0.0,
-                };
-                let duck = ir::Effect {
-                    kind: ir::EffectKind::Compressor(ir::Compressor {
-                        threshold_db: -24.0,
-                        ratio: (1.0 + (-attack_db) * 0.4).clamp(1.5, 10.0),
-                        knee_db: 3.0,
-                        attack_ms: 1.0,
-                        release_ms: 45.0,
-                        makeup_db: 0.0,
-                        makeup_slope: 0.0,
-                        link: true,
-                        link_mode: ir::CompLinkMode::StereoMax,
-                        detector: ir::Detector::Input,
-                        mix: 1.0,
-                        sidechain_hz: None,
-                        sidechain_bus: None,
-                    }),
-                    bypass,
-                    output: 1.0,
-                    dry: 0.0,
-                };
-                vec![(shaper, None), (duck, None)]
-            } else if sustain_db < -0.5 {
-                let shaper = ir::Effect {
-                    kind: ir::EffectKind::Transient(ir::Transient {
-                        attack: attack_db.max(0.0) * (120.0 / 15.0),
-                        sustain: 0.0,
-                        gain_db: 0.0,
-                        clip: false,
-                    }),
-                    bypass,
-                    output: 1.0,
-                    dry: 0.0,
-                };
-                let gate = ir::Effect {
-                    kind: ir::EffectKind::Gate(ir::Gate {
-                        threshold_db: -28.0,
-                        exp_threshold_db: -48.0,
-                        ratio: 4.0,
-                        range_db: sustain_db.clamp(-80.0, -1.0),
-                        hysteresis_db: 2.0,
-                        attack_ms: 0.5,
-                        hold_ms: 25.0,
-                        release_ms: 80.0,
-                        sc_hpf_hz: None,
-                        sc_lpf_hz: None,
-                        link: true,
-                        mix: 1.0,
-                        sidechain_bus: None,
-                    }),
-                    bypass,
-                    output: 1.0,
-                    dry: 0.0,
-                };
-                vec![(shaper, None), (gate, None)]
-            } else {
-                let Some(transient) = effect(slot) else {
-                    return Vec::new();
-                };
-                let gate = ir::Effect {
-                    kind: ir::EffectKind::Gate(ir::Gate {
-                        threshold_db: -30.0,
-                        exp_threshold_db: -50.0,
-                        ratio: 2.0,
-                        range_db: -6.0,
-                        hysteresis_db: 2.0,
-                        attack_ms: 1.0,
-                        hold_ms: 40.0,
-                        release_ms: 120.0,
-                        sc_hpf_hz: None,
-                        sc_lpf_hz: None,
-                        link: true,
-                        mix: 1.0,
-                        sidechain_bus: None,
-                    }),
-                    bypass,
-                    output: 1.0,
-                    dry: 0.0,
-                };
-                vec![transient, (gate, None)]
-            }
-        }
         _ => {
             let _ = name;
             effect(slot).into_iter().collect()
@@ -1266,6 +1162,7 @@ pub fn effect(slot: &EffectSlot) -> Option<(ir::Effect, Option<String>)> {
                 sustain: val(1) * (115.0 / 24.0),
                 gain_db: 0.0,
                 clip: false,
+                sidechain_bus: None,
             }),
             1.0,
             0.0,
