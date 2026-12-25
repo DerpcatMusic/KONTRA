@@ -1,9 +1,10 @@
 //! The player's own presets in a part's More menu: Save, Save as, Rename and Delete.
 
+use kontra_design::ui::{self, PressTone, TextSize, TextTone};
 use morf::prelude::*;
 
 use super::{Action, App, Sheet};
-use crate::kit::{self, button, dim, htight, vgroup};
+use crate::kit::{htight, vgroup};
 
 /// The folder the player's own presets are listed in, by each library's.
 pub const USER: &str = "User/";
@@ -97,6 +98,7 @@ pub(super) fn sheet(
     which: Sheet,
     out: &mut Vec<Action>,
 ) -> (&'static str, El) {
+    let t = app.look.kit();
     let (title, verb) = match which {
         Sheet::RenamePreset(_) => ("Rename preset", "Rename"),
         Sheet::DeletePreset(_) => ("Delete preset", "Delete"),
@@ -120,12 +122,20 @@ pub(super) fn sheet(
     let mut items = Vec::new();
     let mut submitted = false;
     if matches!(which, Sheet::DeletePreset(_)) {
-        items.push(dim(format!(
-            "Delete \"{}\"? The file is removed.",
-            app.view.preset_name
-        )));
+        items.push(ui::text(
+            &t,
+            format!("Delete \"{}\"? The file is removed.", app.view.preset_name),
+            TextSize::Caption,
+            TextTone::Secondary,
+        ));
     } else {
-        let field = kit::field(ui, "preset-name", "Preset name", &mut app.view.preset_name);
+        let field = ui::entry(
+            ui,
+            &t,
+            "preset-name",
+            "Preset name",
+            &mut app.view.preset_name,
+        );
         submitted = field.submitted;
         if app.view.select_name {
             ui.focus("preset-name");
@@ -138,7 +148,12 @@ pub(super) fn sheet(
     } else {
         verb
     };
-    let go = button(ui, "preset-go", verb, false);
+    let go_tone = if verb == "Delete" {
+        PressTone::Danger
+    } else {
+        PressTone::Primary
+    };
+    let go = ui::press(ui, &t, "preset-go", None, verb, go_tone);
     let name = app.view.preset_name.trim().to_owned();
     if (go.changed || submitted) && (verb == "Delete" || !name.is_empty()) {
         let edit = match which {
@@ -152,8 +167,8 @@ pub(super) fn sheet(
     }
     items.push(go.el);
     if let Some(current) = playing_user {
-        let rename = button(ui, "preset-rename", "Rename…", false);
-        let delete = button(ui, "preset-delete", "Delete…", false);
+        let rename = ui::press(ui, &t, "preset-rename", None, "Rename…", PressTone::Quiet);
+        let delete = ui::press(ui, &t, "preset-delete", None, "Delete…", PressTone::Danger);
         if rename.changed {
             app.view.sheet = Some(Sheet::RenamePreset(part));
             app.view.preset_name = current;

@@ -1,14 +1,17 @@
 //! Instrument script file save/load sheet (replaces native OS file dialog).
 
+use kontra_design::ui::{self, Plane, PressTone, TextSize, TextTone};
+use kontra_design::{a11y_button, activated};
 use morf::prelude::*;
 
 use super::{Action, App, FilePick};
-use crate::kit::{self, button, dim, list_row, vgroup, vhair};
+use crate::kit::{scrim_backdrop, vgroup};
 use crate::theme::{CONTROL, HAIR};
 
 const ROWS: f32 = 8.;
 
 pub(super) fn sheet(ui: &mut Ui, app: &mut App, pick: FilePick, out: &mut Vec<Action>) -> El {
+    let t = app.look.kit();
     if app.view.picking.as_ref() != Some(&pick) {
         app.view.pick_name.clear();
         app.view.picking = Some(pick.clone());
@@ -24,48 +27,60 @@ pub(super) fn sheet(ui: &mut Ui, app: &mut App, pick: FilePick, out: &mut Vec<Ac
         .iter()
         .enumerate()
         .map(|(n, name)| {
-            let r = list_row(
-                ui,
-                format!("pick-{n}"),
-                (name, ""),
-                None,
-                app.view.pick_name == *name,
-            );
-            if r.changed {
+            let id = format!("pick-{n}");
+            if activated(ui, &id) {
                 app.view.pick_name.clone_from(name);
                 if !pick.save {
                     answer = Some(Some(name.clone()));
                 }
             }
-            r.el
+            let selected = app.view.pick_name == *name;
+            ui::item(
+                &t,
+                &id,
+                selected,
+                None,
+                ui::text(&t, name, TextSize::Body, TextTone::Primary),
+                row([]),
+            )
+            .control(a11y_button(name.clone()))
         })
         .collect();
     let list = if rows.is_empty() {
-        dim("Nothing saved for this instrument yet.")
+        ui::text(
+            &t,
+            "Nothing saved for this instrument yet.",
+            TextSize::Caption,
+            TextTone::Secondary,
+        )
     } else {
-        vhair(rows)
-            .w(Len::Pct(100.))
-            .scroll()
-            .id("pick-list")
-            .h(ROWS * (CONTROL + HAIR))
-            .min_h(0)
+        ui::region(
+            &t,
+            Plane::Well,
+            ui::down(&t, rows)
+                .w(Len::Pct(100.))
+                .scroll()
+                .id("pick-list")
+                .h(ROWS * (CONTROL + HAIR))
+                .min_h(0),
+        )
     };
     let mut items = vec![list];
     let verb = if pick.save { "Save" } else { "Open" };
     let mut submitted = false;
     if pick.save {
-        let field = kit::field(ui, "pick-name", "Name", &mut app.view.pick_name);
+        let field = ui::entry(ui, &t, "pick-name", "Name", &mut app.view.pick_name);
         submitted = field.submitted;
         items.push(field.el);
     }
-    let go = button(ui, "pick-go", verb, false);
+    let go = ui::press(ui, &t, "pick-go", None, verb, PressTone::Primary);
     let name = app.view.pick_name.trim().to_owned();
     if (go.changed || submitted) && !name.is_empty() {
         answer = Some(Some(name));
     }
     items.push(go.el);
     let title = if pick.save { "Save file" } else { "Open file" };
-    let r = kit::sheet(ui, "pick", title, vgroup(items).w(Len::Pct(100.)));
+    let r = super::settings::modal_sheet(ui, &t, "pick", title, vgroup(items).w(Len::Pct(100.)));
     if r.changed {
         answer = Some(None);
     }
@@ -74,7 +89,7 @@ pub(super) fn sheet(ui: &mut Ui, app: &mut App, pick: FilePick, out: &mut Vec<Ac
         app.pick = None;
         app.view.picking = None;
     }
-    r.el
+    scrim_backdrop(r.el)
 }
 
 #[cfg(test)]

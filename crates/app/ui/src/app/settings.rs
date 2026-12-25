@@ -2,6 +2,8 @@
 
 use std::borrow::Cow;
 
+use kontra_design::ui::{self, Plane, PressTone, SwitchKind, TextSize, TextTone};
+use kontra_design::{a11y_role, activated};
 use morf::prelude::*;
 use morf_kit_overlay::{FilePathAction, FilePathMenuActions, file_path_menu};
 use morf_kit_shell::{
@@ -10,12 +12,8 @@ use morf_kit_shell::{
 };
 
 use super::{Action, App, Presentation, SCALES, Sheet};
-use crate::kit::{
-    self, BoolVal, Icon, button, color_picker_popup, color_swatch, dim, hstrip, htight,
-    icon_button, mono_cap,
-};
-use crate::theme::{CONTROL, Look, SPACE, TEXT, TOKENS};
-use kontra_design::activated;
+use crate::kit::{self, Icon, color_picker_popup, color_swatch, hstrip, htight, scrim_backdrop};
+use crate::theme::{CONTROL, INSET, Look, SPACE, TEXT, TOKENS};
 
 #[cfg(any(feature = "matari", not(feature = "compat")))]
 const REPO_URL: &str = "https://github.com/Matari-Audio/KONTRA";
@@ -33,19 +31,19 @@ const ABOUT_TAGLINE: &str =
 #[cfg(not(feature = "compat"))]
 const ABOUT_TAGLINE: &str = "Open-source Matari Audio sampler for .kontra, SFZ, DecentSampler, SoundFont, and Hydrogen instruments.";
 
-fn line(label_text: &str, control: El) -> El {
-    settings_row(&kontra_design::kit(), label_text, control)
+fn line(t: &morf_kit::Tokens, label_text: &str, control: El) -> El {
+    settings_row(t, label_text, control)
 }
 
-fn group(title: &str, rows: Vec<El>) -> El {
-    let t = kontra_design::kit();
-    let heading = kit::container::item_heading(&t, title, "");
-    kit::container::group(&t, std::iter::once(heading).chain(rows))
+fn group(t: &morf_kit::Tokens, title: &str, rows: Vec<El>) -> El {
+    let heading = kit::container::item_heading(t, title, "");
+    kit::container::group(t, std::iter::once(heading).chain(rows))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn setting_dropdown(
     ui: &mut Ui,
+    t: &morf_kit::Tokens,
     menu: &mut Option<String>,
     floating: &mut Option<El>,
     id: &str,
@@ -55,7 +53,7 @@ fn setting_dropdown(
     at: Option<usize>,
 ) -> (El, Option<usize>) {
     let (el, pop, changed) =
-        kontra_design::dropdown_floating(ui, menu, id, (None, current, tip), items, at);
+        super::dropdown_floating(ui, t, menu, id, (None, current, tip), items, at);
     if pop.is_some() {
         *floating = pop;
     }
@@ -63,15 +61,15 @@ fn setting_dropdown(
 }
 
 fn settings(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> SettingsSpec<'static> {
-    let t = kontra_design::kit();
+    let t = app.look.kit();
     let mut popup = None;
     let mut spec = SettingsSpec::new("settings")
         .welded_sidebar(true)
-        .section("Size and look", interface(ui, app, out, &mut popup))
+        .section("Size and look", interface(ui, &t, app, out, &mut popup))
         .section("Appearance", appearance(ui, &t, app, out, &mut popup));
     spec.custom_tabs = vec![
         SettingsTab::new("library", "Library", library(ui, &t, app, out, &mut popup)),
-        SettingsTab::new("midi", "MIDI & Output", midi(ui, app, out)),
+        SettingsTab::new("midi", "MIDI & Output", midi(ui, &t, app, out)),
     ];
     spec.popup = popup;
     spec
@@ -84,23 +82,36 @@ fn library(
     out: &mut Vec<Action>,
     floating: &mut Option<El>,
 ) -> El {
-    let add = button(ui, "add-folder", "Add folder…", false);
+    let add = ui::press(ui, t, "add-folder", None, "Add folder…", PressTone::Primary);
     out.extend(add.changed.then_some(Action::AddFolder));
-    let rescan = button(ui, "rescan", "Rescan", false);
+    let rescan = ui::press(ui, t, "rescan", None, "Rescan", PressTone::Quiet);
     out.extend(rescan.changed.then_some(Action::Refresh));
-    let choose = button(ui, "snapshot-folder", "Choose…", false);
+    let choose = ui::press(ui, t, "snapshot-folder", None, "Choose…", PressTone::Quiet);
     out.extend(choose.changed.then_some(Action::ChooseSnapshotFolder));
+    let menu_t = ui::menu(t);
     let mut folder_rows = Vec::new();
     for (n, f) in app.folders.iter().enumerate() {
         let menu_id = format!("folder-actions-{n}");
         let was_open = app.view.menu.as_deref() == Some(menu_id.as_str());
-        let actions_btn = icon_button(ui, &menu_id, Icon::Menu, "Folder actions", was_open);
+        let actions_btn = ui::press(
+            ui,
+            t,
+            &menu_id,
+            Some(Icon::Menu),
+            "Folder actions",
+            if was_open {
+                PressTone::Primary
+            } else {
+                PressTone::Quiet
+            },
+        );
         let mut open = if actions_btn.changed {
             !was_open
         } else {
             was_open
         };
-        let (pop, picked) = file_path_menu(ui, t, &menu_id, &mut open, FilePathMenuActions::all());
+        let (pop, picked) =
+            file_path_menu(ui, &menu_t, &menu_id, &mut open, FilePathMenuActions::all());
         if let Some(action) = picked {
             match action {
                 FilePathAction::RevealInFileManager => out.push(Action::RevealPath(f.path.clone())),
@@ -109,34 +120,45 @@ fn library(
         }
         if open {
             app.view.menu = Some(menu_id);
-            *floating = Some(pop);
+            *floating = Some(ui::framed(t, pop));
         } else if app.view.menu.as_deref() == Some(menu_id.as_str()) {
             app.view.menu = None;
         }
-        let remove = icon_button(
+        let remove = ui::press(
             ui,
+            t,
             format!("folder-remove-{n}"),
-            Icon::Close,
+            Some(Icon::Close),
             if f.auto {
                 "Hide this found folder"
             } else {
                 "Remove this folder"
             },
-            false,
+            PressTone::Quiet,
         );
         out.extend(remove.changed.then_some(Action::RemoveFolder(n)));
         let controls = htight([actions_btn.el, remove.el]).shrink(0);
         folder_rows.push(super::browser::scan_folder(f, Some(controls)).id(format!("folder-{n}")));
     }
     if app.folders.is_empty() {
-        folder_rows.push(dim("No folders yet"));
+        folder_rows.push(ui::text(
+            t,
+            "No folders yet",
+            TextSize::Caption,
+            TextTone::Secondary,
+        ));
     }
-    let folder_list = kit::container::well(t, [kit::vhair(folder_rows).align(Align::Stretch)])
-        .pad(SPACE * 0.5)
-        .max_h(CONTROL * 9.0)
-        .scroll_y()
-        .align(Align::Stretch)
-        .id("settings-folder-list");
+    let folder_list = ui::region(
+        t,
+        Plane::Well,
+        kit::vhair(folder_rows)
+            .align(Align::Stretch)
+            .pad(SPACE * 0.5),
+    )
+    .max_h(CONTROL * 9.0)
+    .scroll_y()
+    .align(Align::Stretch)
+    .id("settings-folder-list");
     let mut rows = vec![folder_list];
     rows.push(hstrip([spacer(), rescan.el, add.el]).w(Len::Pct(100.)));
     let (path, found) = &app.snapshot_folder;
@@ -155,14 +177,19 @@ fn library(
         ),
     };
     rows.push(line(
+        t,
         "Kontakt snapshots",
-        hstrip([dim(said).tip(tip).lines(1).min_w(0), choose.el]),
+        hstrip([
+            ui::text(t, said, TextSize::Caption, TextTone::Secondary).tip(tip),
+            choose.el,
+        ]),
     ));
-    group("Library", rows)
+    group(t, "Library", rows)
 }
 
 fn interface(
     ui: &mut Ui,
+    t: &morf_kit::Tokens,
     app: &mut App,
     out: &mut Vec<Action>,
     floating: &mut Option<El>,
@@ -178,6 +205,7 @@ fn interface(
     let current = at.and_then(|n| refs.get(n)).copied().unwrap_or("100%");
     let (size_el, size_changed) = setting_dropdown(
         ui,
+        t,
         &mut app.view.menu,
         floating,
         "scale",
@@ -199,6 +227,7 @@ fn interface(
         .unwrap_or("Fit");
     let (face_el, face_changed) = setting_dropdown(
         ui,
+        t,
         &mut app.view.menu,
         floating,
         "face-scale",
@@ -215,6 +244,7 @@ fn interface(
         .position(|l| *l == app.view.face_look);
     let (look_el, look_changed) = setting_dropdown(
         ui,
+        t,
         &mut app.view.menu,
         floating,
         "face-look",
@@ -229,9 +259,9 @@ fn interface(
         app.view.face_look = l;
     }
     vec![
-        line("Interface scale", size_el),
-        line("Library view size", face_el),
-        line("Library look", look_el),
+        line(t, "Interface scale", size_el),
+        line(t, "Library view size", face_el),
+        line(t, "Library look", look_el),
     ]
 }
 
@@ -248,6 +278,7 @@ fn appearance(
     let at = Look::PRESETS.iter().position(|(_, l)| *l == look);
     let (preset_el, preset_changed) = setting_dropdown(
         ui,
+        t,
         &mut app.view.menu,
         floating,
         "theme-preset",
@@ -273,19 +304,19 @@ fn appearance(
     if slider_ctrl.changed {
         look = look.with_tint(tint as f32);
     }
-    let tint_well = kit::container::well(t, [slider_ctrl.el])
-        .pad(0.0)
+    let tint_well = ui::region(t, Plane::Well, slider_ctrl.el)
         .h(CONTROL)
         .shrink(0);
-    let tint_readout = mono_cap(tint_pct).reserve("100%").lines(1).shrink(0);
-    let reset = button(ui, "theme-reset", "Reset", false);
+    let tint_readout = ui::num(t, tint_pct, "100%");
+    let reset = ui::press(ui, t, "theme-reset", None, "Reset", PressTone::Quiet);
     if reset.changed {
         look = Look::GRAPHITE;
     }
     let mut rows = vec![
-        line("Theme", hstrip([preset_el, reset.el])),
-        line("Tint", htight([tint_well, tint_readout])),
+        line(t, "Theme", hstrip([preset_el, reset.el])),
+        line(t, "Tint", htight([tint_well, tint_readout])),
     ];
+    let menu_t = ui::menu(t);
     for (key, label_text) in TOKENS {
         let id = format!("theme-{key}");
         let Some(mut color) = look.get(key) else {
@@ -294,17 +325,17 @@ fn appearance(
         let was_open = app.view.menu.as_deref() == Some(id.as_str());
         let (swatch, clicked) = color_swatch(ui, t, &id, color, was_open);
         let mut open = if clicked { !was_open } else { was_open };
-        let (pop, changed) = color_picker_popup(ui, t, &id, &id, &mut open, &mut color);
+        let (pop, changed) = color_picker_popup(ui, &menu_t, &id, &id, &mut open, &mut color);
         if changed {
             look.set(key, color);
         }
         if open {
             app.view.menu = Some(id);
-            *floating = Some(pop.w(CONTROL * 10.));
+            *floating = Some(ui::framed(t, pop.w(CONTROL * 10.)));
         } else if was_open {
             app.view.menu = None;
         }
-        rows.push(line(label_text, swatch));
+        rows.push(line(t, label_text, swatch));
     }
     if look != before {
         app.look = look;
@@ -314,22 +345,25 @@ fn appearance(
     rows
 }
 
-fn switch_toggle(ui: &mut Ui, id: &str, label_text: &str, name: &str, on: bool) -> (El, bool) {
-    let mut v = BoolVal::new(id, name, on);
-    let el = morf_kit_controls::toggle(ui, &kontra_design::kit(), &mut v)
-        .label(label_text)
-        .style(morf_kit_controls::ToggleStyle::neutral())
-        .w(CONTROL * 2.0)
-        .el()
-        .tip(name.to_owned())
-        .shrink(0);
-    (el, v.changed)
+fn switch_toggle(
+    ui: &mut Ui,
+    t: &morf_kit::Tokens,
+    id: &str,
+    label_text: &str,
+    name: &str,
+    on: bool,
+) -> (El, bool) {
+    let mut val = on;
+    let r = ui::switch(ui, t, id, SwitchKind::Plain, label_text, &mut val, true);
+    let el = r.el.w(CONTROL * 2.0).tip(name.to_owned()).shrink(0);
+    (el, r.changed)
 }
 
-fn midi(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
+fn midi(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App, out: &mut Vec<Action>) -> El {
     let on = |b: bool| if b { "On" } else { "Off" };
     let (thru_el, thru_hit) = switch_toggle(
         ui,
+        t,
         "settings-thru",
         on(app.midi_thru),
         "Pass MIDI through to the host",
@@ -341,6 +375,7 @@ fn midi(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     }
     let (next_el, next_hit) = switch_toggle(
         ui,
+        t,
         "settings-next-channel",
         on(app.next_channel),
         "A new part listens on the lowest MIDI channel no other part has",
@@ -348,6 +383,7 @@ fn midi(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     );
     let (own_el, own_hit) = switch_toggle(
         ui,
+        t,
         "settings-own-output",
         on(app.own_output),
         "A new part plays into its own output pair",
@@ -362,11 +398,12 @@ fn midi(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         });
     }
     group(
+        t,
         "MIDI & Output",
         vec![
-            line("MIDI thru", thru_el),
-            line("New parts: next free channel", next_el),
-            line("New parts: own output", own_el),
+            line(t, "MIDI thru", thru_el),
+            line(t, "New parts: next free channel", next_el),
+            line(t, "New parts: own output", own_el),
         ],
     )
 }
@@ -520,16 +557,54 @@ pub(super) fn surface(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> Opti
     el
 }
 
+/// Modal dialog card: `Plane::Modal` (`#262626`) body + `Plane::Shell` (`#2c2c2c`) header + 1px border.
+pub(super) fn modal_sheet(
+    ui: &mut Ui,
+    t: &morf_kit::Tokens,
+    id: &str,
+    title_text: &str,
+    content: El,
+) -> kit::Response<bool> {
+    let close_btn = ui::press(
+        ui,
+        t,
+        format!("{id}-close"),
+        Some(Icon::Close),
+        "Close",
+        PressTone::Quiet,
+    );
+    let dismissed = ui.dismissed(&[id]) || close_btn.changed;
+    let header = ui::head(
+        t,
+        Plane::Shell,
+        ui::text(t, title_text, TextSize::Body, TextTone::Primary),
+        close_btn.el,
+    );
+    let body = content.pad(INSET).grow(1.0).min_h(0);
+    let card = ui::region(t, Plane::Modal, ui::down(t, [header, body]))
+        .w(TEXT * 36.0)
+        .max_w(CONTROL * 26.0)
+        .max_h(CONTROL * 24.0)
+        .clip()
+        .a11y(a11y_role(title_text, "dialog", None))
+        .id(id);
+    kit::Response {
+        changed: dismissed,
+        el: card,
+    }
+}
+
 /// The open preset sheet: Save, Rename or Delete.
 pub(super) fn sheet(ui: &mut Ui, app: &mut App, which: Sheet, out: &mut Vec<Action>) -> El {
+    let t = app.look.kit();
     let had_menu = app.view.menu.is_some();
     let (Sheet::SavePreset(n) | Sheet::RenamePreset(n) | Sheet::DeletePreset(n)) = which;
     let (title, content) = super::preset::sheet(ui, app, n, which, out);
-    let r = kit::sheet(ui, "sheet", title, content);
+    let r = modal_sheet(ui, &t, "sheet", title, content);
     if r.changed && (!had_menu || activated(ui, "sheet-close")) {
         app.view.sheet = None;
     }
-    r.el
+    scrim_backdrop(r.el)
 }
 
 #[cfg(test)]

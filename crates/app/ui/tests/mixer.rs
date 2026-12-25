@@ -4,15 +4,16 @@
 mod common;
 
 use common::{click, frame, frame_at, settle};
+use kontra_design::ui::Plane;
 use kontra_protocol::mixer::{
     ChannelMode, ChannelRoute, ConsoleChannel, ConsoleMixer, InsertSlot, MixerModel, MixerRack,
     MixerSend, MixerStrip, SendTarget, SlotChoice, StripKind,
 };
 use kontra_ui::app::{Action, App, Part};
 use kontra_ui::meter;
-use kontra_ui::theme::HAIR;
+use kontra_ui::theme::{HAIR, Look, part_color};
 use morf::prelude::{Button, Buttons, Input, Mods, PointerInput, Rect, Size, Vec2};
-use morf_kit::testing::Bench;
+use morf_kit::testing::{Bench, pixel};
 
 fn pt(x: f32, y: f32) -> Vec2 {
     Vec2::new(x, y)
@@ -481,4 +482,58 @@ fn pre_post_send_tooltip_and_shift_fine_fader_drag() {
         fine > 0.0 && fine < coarse * 0.5,
         "Shift fine drag ({fine}) should be substantially finer than normal drag ({coarse})"
     );
+}
+
+#[test]
+fn all_six_mixer_strip_kinds_resolve_to_neutral_panel_plane() {
+    let mut app = multi_mic_session();
+    app.view.browser_hidden = true;
+    app.view.mixer_height = 360.0;
+    let t = Look::GRAPHITE.kit();
+    let mut bench = Bench::new((1280.0, 800.0));
+    Look::GRAPHITE.sync(&mut bench.ui);
+    for _ in 0..4 {
+        bench.frame(Input::default(), &mut |ui| {
+            kontra_ui::app::view(ui, &mut app).el
+        });
+    }
+
+    let px = bench.render(1.0);
+    let panel = Plane::Panel.color(&t).to_srgb_rgba8();
+    let bar = part_color(0).to_srgb_rgba8();
+    let close = |a: [u8; 4], b: [u8; 4]| a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= 1);
+
+    let six_kinds = [
+        ("Instrument", "mix-0-strip", "mix-0-volume", true),
+        ("Main", "mix-0-bus-0-strip", "mix-0-bus-0-volume", true),
+        ("Bus", "mix-0-bus-1-strip", "mix-0-bus-1-volume", true),
+        ("Aux", "mix-0-bus-3-strip", "mix-0-bus-3-volume", true),
+        ("Rack", "mix-0-bus-4-strip", "mix-0-bus-4-volume", true),
+        ("Master", "mix-master", "mix-master-volume", false),
+    ];
+
+    let first_strip = bench.rect(six_kinds[0].1);
+    for (kind, strip_id, vol_id, has_part_bar) in six_kinds {
+        let strip_r = bench.rect(strip_id);
+        let vol_r = bench.rect(vol_id);
+        assert!(
+            (strip_r.y - first_strip.y).abs() <= 0.5 && (strip_r.h - first_strip.h).abs() <= 0.5,
+            "{kind} strip ({strip_r:?}) must align top & height with Instrument ({first_strip:?})"
+        );
+        // Sample the neutral Panel face cleanly inside the strip beside the fader well.
+        let sample_x = strip_r.x + 3.0;
+        let sample_y = vol_r.y + vol_r.h * 0.5;
+        let got = pixel(&px, sample_x, sample_y);
+        assert!(
+            close(got, panel),
+            "{kind} ({strip_id}) face at ({sample_x:.1}, {sample_y:.1}) is {got:?}, expected neutral Plane::Panel {panel:?}"
+        );
+        if has_part_bar {
+            let bar_px = pixel(&px, strip_r.x + strip_r.w * 0.5, strip_r.y + 1.5);
+            assert!(
+                close(bar_px, bar),
+                "{kind} ({strip_id}) top bar is {bar_px:?}, expected part_color(0) {bar:?}"
+            );
+        }
+    }
 }

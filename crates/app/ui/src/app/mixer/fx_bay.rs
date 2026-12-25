@@ -1,24 +1,23 @@
 //! ONE unified MORF 2 FX bay (4-slot + `+N` overflow popover + Pre/Post send rows)
 //! and ONE anchored Small FX UI knob popup, shared across Master, Console, and Patch strips.
 
+use kontra_design::ui::{self, Plane, PressTone, TextSize, TextTone};
 use kontra_design::{KNOB_STYLE, KnobSize, ScalarVal, WEIGHT_SEMIBOLD, a11y_button, activated};
 use kontra_protocol::mixer::{
     ConsoleChannel, ConsoleTarget, FxParam, InsertSlot, MixerRack, MixerSend, MixerStrip,
     SendTarget, SlotChoice, SlotEdit,
 };
 use morf::prelude::*;
-use morf_kit::container::{cells, group, popover, strip, strip_nowrap, well};
-use morf_kit::{Tone, Type, label, plate};
+use morf_kit::container::strip;
+use morf_kit::{Face, Tokens, Tone, Type, label};
 use morf_kit_controls::{knob, send_bar};
 use morf_kit_overlay::item;
 
 use super::super::{Action, App, OpenFx, db};
-use super::{
-    FX_MAX_ROWS, LED_BOX_W, ROW_H, StripStyle, micro_label, mixer_tokens, run_action_menu, tipped,
-};
-use crate::kit::{self, Icon, rule};
+use super::{FX_MAX_ROWS, LED_BOX_W, ROW_H, centered_row, run_action_menu, tipped};
+use crate::kit::{self, Icon, hhair, htight, vtight};
 use crate::meter;
-use crate::theme::{CONTROL, HAIR, MICRO, NOTCH, SPACE, TEXT, TIGHT, accent, ink, secondary};
+use crate::theme::{CONTROL, HAIR, MICRO, NOTCH, SPACE, TEXT, TIGHT, ink, secondary};
 
 const SEND_FLOOR_DB: f64 = meter::MIXER_METER_FLOOR_DB;
 const FX_PANEL_W: f32 = TEXT * 20.0;
@@ -26,6 +25,20 @@ const FX_KNOB_CELL_W: f32 = TEXT * 4.5;
 const OVERFLOW_BTN_W: f32 = TEXT * 1.5;
 const OVERFLOW_POPUP_W: f32 = TEXT * 15.0;
 const FX_POPUP_MAX_KNOBS_H: f32 = CONTROL * 8.5;
+
+fn slot_surface(t: &Tokens, inner: El, lit: bool) -> El {
+    ui::region(t, if lit { Plane::Control } else { Plane::Well }, inner)
+}
+
+fn slot_chip(t: &Tokens, text_str: impl Into<String>, lit: bool, mono: bool) -> El {
+    let txt = label(t, text_str)
+        .ty(Type::Micro)
+        .face(if mono { Face::Mono } else { Face::Body })
+        .tone(if lit { Tone::Ink } else { Tone::Dim })
+        .el()
+        .lines(1);
+    slot_surface(t, centered_row(txt, ROW_H), lit).h(ROW_H)
+}
 
 #[derive(Clone, Copy)]
 enum FxScope {
@@ -208,13 +221,13 @@ pub(super) fn patch_fx_rows(strip: &MixerStrip, kinds: &[SlotChoice]) -> usize {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn console_effects(
     ui: &mut Ui,
+    t: &Tokens,
     menu: &mut Option<String>,
     open_fx: &mut Option<OpenFx>,
     target: ConsoleTarget,
     prefix: &str,
     ch: &mut ConsoleChannel,
     kinds: &[SlotChoice],
-    style: StripStyle,
     fx_h: f32,
     overlays: &mut Vec<El>,
     out: &mut Vec<Action>,
@@ -226,6 +239,7 @@ pub(super) fn console_effects(
         .flatten();
     render_fx_bay(
         ui,
+        t,
         menu,
         open_fx,
         FxScope::Console(target),
@@ -234,7 +248,6 @@ pub(super) fn console_effects(
         &mut [],
         empty_slot,
         kinds,
-        style,
         fx_h,
         overlays,
         out,
@@ -244,13 +257,13 @@ pub(super) fn console_effects(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn patch_effects(
     ui: &mut Ui,
+    t: &Tokens,
     menu: &mut Option<String>,
     open_fx: &mut Option<OpenFx>,
     part: usize,
     prefix: &str,
     strip: &mut MixerStrip,
     kinds: &[SlotChoice],
-    style: StripStyle,
     fx_h: f32,
     overlays: &mut Vec<El>,
     out: &mut Vec<Action>,
@@ -266,6 +279,7 @@ pub(super) fn patch_effects(
         .flatten();
     render_fx_bay(
         ui,
+        t,
         menu,
         open_fx,
         FxScope::Patch {
@@ -278,7 +292,6 @@ pub(super) fn patch_effects(
         &mut strip.sends,
         empty_slot,
         kinds,
-        style,
         fx_h,
         overlays,
         out,
@@ -288,6 +301,7 @@ pub(super) fn patch_effects(
 #[allow(clippy::too_many_arguments)]
 fn render_fx_bay(
     ui: &mut Ui,
+    t: &Tokens,
     menu: &mut Option<String>,
     open_fx: &mut Option<OpenFx>,
     scope: FxScope,
@@ -296,7 +310,6 @@ fn render_fx_bay(
     sends: &mut [MixerSend],
     empty_slot: Option<u8>,
     kinds: &[SlotChoice],
-    style: StripStyle,
     fx_h: f32,
     overlays: &mut Vec<El>,
     out: &mut Vec<Action>,
@@ -317,7 +330,7 @@ fn render_fx_bay(
             (FxScope::Patch { .. }, Some(_)) => format!("{prefix}-fx-u{n}"),
             _ => format!("{prefix}-fx-{}", ins.slot),
         };
-        let (pill, m_el) = insert_row(ui, menu, open_fx, scope, &id, ins, kinds, style, true, out);
+        let (pill, m_el) = insert_row(ui, t, menu, open_fx, scope, &id, ins, kinds, true, out);
         rows.push(pill);
         if let Some(m) = m_el {
             overlays.push(m);
@@ -330,10 +343,10 @@ fn render_fx_bay(
         used += 1;
         rows.push(send_row(
             ui,
+            t,
             format!("{prefix}-send-{n}"),
             scope,
             send,
-            style,
             out,
         ));
     }
@@ -350,34 +363,29 @@ fn render_fx_bay(
             format!("Show all {occ} inserts and {} sends", sends.len())
         };
         let mut foot = vec![
-            style
-                .slot_chip(format!("+{hidden}"), ROW_H, ui.hovered(&more_id), true)
+            slot_chip(t, format!("+{hidden}"), ui.hovered(&more_id), true)
                 .grow(1)
                 .min_w(0)
+                .cursor(Cursor::Pointer)
                 .control(a11y_button(format!("Show {hidden} more effects")))
                 .tip(more_tip)
                 .id(more_id.clone()),
         ];
         if let Some(slot) = empty_slot {
             foot.push(
-                style
-                    .slot_chip("+", ROW_H, ui.hovered(&add_id), true)
+                slot_chip(t, "+", ui.hovered(&add_id), true)
                     .w(OVERFLOW_BTN_W)
+                    .cursor(Cursor::Pointer)
                     .control(a11y_button(add_tip))
                     .tip(add_tip)
                     .shrink(0)
                     .id(add_id.clone()),
             );
-            if let Some(m) = add_fx_menu(ui, menu, open_fx, scope, slot, &add_id, kinds, out) {
+            if let Some(m) = add_fx_menu(ui, t, menu, open_fx, scope, slot, &add_id, kinds, out) {
                 overlays.push(m);
             }
         }
-        rows.push(
-            cells(&mixer_tokens(NOTCH), foot)
-                .w(Len::Pct(100.))
-                .h(ROW_H)
-                .shrink(0),
-        );
+        rows.push(ui::across(t, foot).w(Len::Pct(100.)).h(ROW_H).shrink(0));
 
         if kit::toggle_popup(ui, menu, &more_id, activated(ui, &more_id)) {
             let mut pop_rows = Vec::new();
@@ -386,25 +394,21 @@ fn render_fx_bay(
                     FxScope::Console(_) => format!("{prefix}-fx-ov-{}", ins.slot),
                     FxScope::Patch { .. } => format!("{prefix}-fx-ov-{n}"),
                 };
-                pop_rows.push(
-                    insert_row(
-                        ui, menu, open_fx, scope, &pid, ins, kinds, style, false, out,
-                    )
-                    .0,
-                );
+                pop_rows
+                    .push(insert_row(ui, t, menu, open_fx, scope, &pid, ins, kinds, false, out).0);
             }
             for (n, send) in sends.iter_mut().enumerate() {
                 pop_rows.push(send_row(
                     ui,
+                    t,
                     format!("{prefix}-send-ov-{n}"),
                     scope,
                     send,
-                    style,
                     out,
                 ));
             }
             overlays.push(
-                popover(&mixer_tokens(TIGHT), [group(&mixer_tokens(HAIR), pop_rows)])
+                ui::region(t, Plane::Popup, ui::down(t, pop_rows).pad(TIGHT))
                     .w(OVERFLOW_POPUP_W)
                     .pin(Pin::to(&more_id).above().align_center())
                     .overlay()
@@ -414,20 +418,20 @@ fn render_fx_bay(
     } else if let Some(slot) = empty_slot {
         let add_id = format!("{prefix}-fx-add");
         rows.push(
-            style
-                .slot_chip(add_text, ROW_H, ui.hovered(&add_id), false)
+            slot_chip(t, add_text, ui.hovered(&add_id), false)
                 .w(Len::Pct(100.))
+                .cursor(Cursor::Pointer)
                 .control(a11y_button(add_text))
                 .tip(add_tip)
                 .id(add_id.clone()),
         );
-        if let Some(m) = add_fx_menu(ui, menu, open_fx, scope, slot, &add_id, kinds, out) {
+        if let Some(m) = add_fx_menu(ui, t, menu, open_fx, scope, slot, &add_id, kinds, out) {
             overlays.push(m);
         }
     }
 
-    group(&mixer_tokens(HAIR), rows)
-        .justify(Justify::End)
+    col![spacer(), ui::down(t, rows)]
+        .align(Align::Stretch)
         .w(Len::Pct(100.))
         .h(fx_h)
         .shrink(0)
@@ -436,13 +440,13 @@ fn render_fx_bay(
 #[allow(clippy::too_many_arguments)]
 fn insert_row(
     ui: &mut Ui,
+    t: &Tokens,
     menu: &mut Option<String>,
     open_fx: &mut Option<OpenFx>,
     scope: FxScope,
     id: &str,
     insert: &mut InsertSlot,
     kinds: &[SlotChoice],
-    style: StripStyle,
     with_menu: bool,
     out: &mut Vec<Action>,
 ) -> (El, Option<El>) {
@@ -474,7 +478,7 @@ fn insert_row(
         let trigger = activated(ui, mid)
             || ui.clicked_with(&ui_id, Button::Secondary)
             || ui.clicked_with(&byp_id, Button::Secondary);
-        let (m_el, pick) = run_action_menu(ui, menu, mid, trigger, || {
+        let (m_el, pick) = run_action_menu(ui, t, menu, mid, trigger, || {
             let mut items = vec![
                 item(
                     if insert.bypassed { "Enable" } else { "Bypass" },
@@ -483,10 +487,7 @@ fn insert_row(
                 item("Remove", SlotOp::Remove),
             ];
             for k in kinds.iter().filter(|k| !k.empty && k.name != insert.name) {
-                items.push(item(
-                    format!("Replace \u{2192} {}", k.name),
-                    SlotOp::Replace(k.ty),
-                ));
+                items.push(item(format!("Replace: {}", k.name), SlotOp::Replace(k.ty)));
             }
             items
         });
@@ -512,7 +513,6 @@ fn insert_row(
         }
     }
 
-    let t_hair = mixer_tokens(HAIR);
     let (ui_hov, byp_hov) = (
         editable && ui.hovered(&ui_id),
         editable && ui.hovered(&byp_id),
@@ -520,29 +520,24 @@ fn insert_row(
     let menu_hov = menu_id
         .as_deref()
         .is_some_and(|m| editable && ui.hovered(m));
-    let led_box = stack![
-        plate(
-            if insert.bypassed {
-                t_hair.tone(Tone::Dim)
-            } else {
-                accent()
-            },
-            []
-        )
-        .size(TIGHT, TIGHT)
-        .centered()
-    ]
-    .w(LED_BOX_W)
-    .h(ROW_H);
+    let led_tone = if insert.bypassed {
+        Tone::Dim
+    } else {
+        Tone::Accent
+    };
+    let led_box = stack![morf_kit::dot(t, led_tone).size(TIGHT, TIGHT).centered()]
+        .w(LED_BOX_W)
+        .h(ROW_H);
     let led = if byp_hov {
-        style.wrap_slot(led_box, true)
+        ui::region(t, Plane::Control, led_box)
     } else {
         led_box
     }
     .w(LED_BOX_W)
     .h(ROW_H)
     .when(editable, |e| {
-        e.control(a11y_button(format!("Bypass {}", insert.name)))
+        e.cursor(Cursor::Pointer)
+            .control(a11y_button(format!("Bypass {}", insert.name)))
             .tip(if insert.bypassed {
                 "Click to enable"
             } else {
@@ -558,20 +553,28 @@ fn insert_row(
         (false, true) => format!("{} (bypassed)", insert.name),
         (false, false) => insert.name.clone(),
     };
-    let name_el = row![
-        micro_label(insert.name.clone(), !insert.bypassed, false)
-            .min_w(0)
-            .grow(1)
-    ]
-    .align(Align::Center)
-    .h(ROW_H)
-    .grow(1)
-    .min_w(0)
-    .when(editable, |e| {
-        e.control(a11y_button(format!("Edit {} knobs", insert.name)))
-    })
-    .tip(tip)
-    .id(ui_id);
+    let name_lbl = label(t, insert.name.clone())
+        .ty(Type::Micro)
+        .tone(if !insert.bypassed {
+            Tone::Ink
+        } else {
+            Tone::Dim
+        })
+        .el()
+        .lines(1)
+        .min_w(0)
+        .grow(1);
+    let name_el = row![name_lbl]
+        .align(Align::Center)
+        .h(ROW_H)
+        .grow(1)
+        .min_w(0)
+        .when(editable, |e| {
+            e.cursor(Cursor::Pointer)
+                .control(a11y_button(format!("Edit {} knobs", insert.name)))
+        })
+        .tip(tip)
+        .id(ui_id);
 
     let mut chevron = None;
     if let Some(mid) = menu_id {
@@ -589,14 +592,14 @@ fn insert_row(
         }]
         .w(SPACE)
         .h(ROW_H);
-        // Laid over the end of the name, so a resting name has the slot's whole width.
         let chev = if show {
-            style.wrap_slot(chev_box, true)
+            ui::region(t, Plane::Control, chev_box)
         } else {
             chev_box
         }
         .w(SPACE)
         .h(ROW_H)
+        .cursor(Cursor::Pointer)
         .control(a11y_button(format!("{} menu", insert.name)))
         .tip(format!("{}: Bypass, Remove, or Replace", insert.name))
         .shrink(0)
@@ -604,22 +607,23 @@ fn insert_row(
         chevron = Some(row![spacer(), chev].full());
     }
 
-    let pill = style
-        .wrap_slot(
-            stack(std::iter::once(strip_nowrap(&t_hair, [led, name_el]).full()).chain(chevron))
-                .h(ROW_H)
-                .w(Len::Pct(100.)),
-            open || ui_hov,
-        )
-        .h(ROW_H)
-        .w(Len::Pct(100.))
-        .shrink(0);
+    let pill = slot_surface(
+        t,
+        stack(std::iter::once(hhair([led, name_el]).full()).chain(chevron))
+            .h(ROW_H)
+            .w(Len::Pct(100.)),
+        open || ui_hov,
+    )
+    .h(ROW_H)
+    .w(Len::Pct(100.))
+    .shrink(0);
     (pill, overlay)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn add_fx_menu(
     ui: &mut Ui,
+    t: &Tokens,
     menu: &mut Option<String>,
     open_fx: &mut Option<OpenFx>,
     scope: FxScope,
@@ -628,7 +632,7 @@ fn add_fx_menu(
     kinds: &[SlotChoice],
     out: &mut Vec<Action>,
 ) -> Option<El> {
-    let (m_el, picked) = run_action_menu(ui, menu, anchor, activated(ui, anchor), || {
+    let (m_el, picked) = run_action_menu(ui, t, menu, anchor, activated(ui, anchor), || {
         kinds
             .iter()
             .filter(|k| !k.empty)
@@ -652,13 +656,12 @@ fn add_fx_menu(
 
 fn send_row(
     ui: &mut Ui,
+    t: &Tokens,
     id: String,
     scope: FxScope,
     send: &mut MixerSend,
-    style: StripStyle,
     out: &mut Vec<Action>,
 ) -> El {
-    let t_hair = mixer_tokens(HAIR);
     let mut value = f64::from(send.level_db);
     let readout = if value <= SEND_FLOOR_DB {
         "Off".to_owned()
@@ -675,7 +678,7 @@ fn send_row(
         SEND_FLOOR_DB,
         readout.clone(),
     );
-    let bar_el = send_bar(ui, &t_hair, &mut v)
+    let bar_el = send_bar(ui, t, &mut v)
         .el()
         .size(TEXT, ROW_H)
         .cursor(Cursor::EwResize)
@@ -727,7 +730,7 @@ fn send_row(
     }
 
     let name_el = tipped(
-        label(&t_hair, send.name.clone())
+        label(t, send.name.clone())
             .ty(Type::Micro)
             .tone(if send.post_fader {
                 Tone::Dim
@@ -741,16 +744,16 @@ fn send_row(
         format!("{id}-name"),
         format!("Send to {}", send.name),
     );
-    style
-        .wrap_slot(
-            strip_nowrap(&t_hair, [block(NOTCH, HAIR).shrink(0), name_el, bar_el])
-                .w(Len::Pct(100.))
-                .h(ROW_H),
-            false,
-        )
-        .w(Len::Pct(100.))
-        .h(ROW_H)
-        .shrink(0)
+    slot_surface(
+        t,
+        hhair([block(NOTCH, HAIR).shrink(0), name_el, bar_el])
+            .w(Len::Pct(100.))
+            .h(ROW_H),
+        false,
+    )
+    .w(Len::Pct(100.))
+    .h(ROW_H)
+    .shrink(0)
 }
 
 /// Anchored Small FX UI popup above the active insert pill (or `+N` overflow button).
@@ -772,6 +775,7 @@ pub(in super::super) fn fx_popup(
         return None;
     }
     let active = app.view.open_fx?;
+    let t = app.look.kit();
 
     struct ActiveSlot {
         anchor: String,
@@ -881,14 +885,17 @@ pub(in super::super) fn fx_popup(
         return None;
     }
 
-    let (t_hair, t_notch, t_tight) = (mixer_tokens(HAIR), mixer_tokens(NOTCH), mixer_tokens(TIGHT));
-    let neutral = StripStyle::neutral();
     let side = CONTROL * 0.75;
     let sq_btn = |inner: El, hov: bool, id: &str, name: &str, tip: &str| {
         let bx = stack![inner].w(side).h(side);
-        if hov { neutral.wrap_slot(bx, true) } else { bx }
-            .w(side)
+        let btn = if hov {
+            ui::region(&t, Plane::Control, bx)
+        } else {
+            bx
+        };
+        btn.w(side)
             .h(side)
+            .cursor(Cursor::Pointer)
             .control(a11y_button(name))
             .tip(tip)
             .shrink(0)
@@ -899,17 +906,13 @@ pub(in super::super) fn fx_popup(
         info.scope
             .emit_bypass_in_app(app, info.slot, !info.bypassed, out);
     }
+    let power_tone = if info.bypassed {
+        Tone::Dim
+    } else {
+        Tone::Accent
+    };
     let power_dot = sq_btn(
-        plate(
-            if info.bypassed {
-                t_hair.tone(Tone::Dim)
-            } else {
-                accent()
-            },
-            [],
-        )
-        .size(SPACE, SPACE)
-        .centered(),
+        morf_kit::dot(&t, power_tone).size(SPACE, SPACE).centered(),
         ui.hovered("fx-micro-bypass"),
         "fx-micro-bypass",
         if info.bypassed {
@@ -930,7 +933,7 @@ pub(in super::super) fn fx_popup(
     }
     let close_hov = ui.hovered("fx-micro-close");
     let close_btn = sq_btn(
-        label(&t_hair, "\u{d7}")
+        label(&t, "\u{d7}")
             .ty(Type::Caption)
             .tone(if close_hov { Tone::Ink } else { Tone::Dim })
             .el()
@@ -941,29 +944,28 @@ pub(in super::super) fn fx_popup(
         "Close",
     );
 
-    let title_col = group(
-        &t_hair,
-        [
-            label(&t_tight, info.fx_name.clone())
-                .ty(Type::Caption)
-                .tone(Tone::Ink)
-                .weight(WEIGHT_SEMIBOLD)
-                .el()
-                .lines(1),
-            micro_label(info.subtitle, false, false),
-        ],
-    )
+    let title_col = col![
+        label(&t, info.fx_name.clone())
+            .ty(Type::Caption)
+            .tone(Tone::Ink)
+            .weight(WEIGHT_SEMIBOLD)
+            .el()
+            .lines(1),
+        ui::text(&t, info.subtitle, TextSize::Caption, TextTone::Secondary),
+    ]
+    .align(Align::Stretch)
     .grow(1)
     .min_w(0);
-    let header = strip_nowrap(&t_tight, [power_dot, title_col, close_btn])
+    let header = htight([power_dot, title_col, close_btn])
         .w(Len::Pct(100.))
         .shrink(0);
 
     let picks: Vec<&SlotChoice> = info.kinds.iter().filter(|k| !k.empty).collect();
     let pick_names: Vec<&str> = picks.iter().map(|k| k.name.as_str()).collect();
     let current_idx = picks.iter().position(|k| k.name == info.fx_name);
-    let (swap_el, swap_pop, swap_changed) = kontra_design::dropdown_floating(
+    let (swap_el, swap_pop, swap_changed) = super::super::dropdown_floating(
         ui,
+        &t,
         &mut app.view.menu,
         "fx-micro-swap",
         (None, info.fx_name.as_str(), "Swap effect module"),
@@ -976,19 +978,19 @@ pub(in super::super) fn fx_popup(
         info.scope
             .emit_swap(None, info.slot, Some(k.ty), &info.kinds, out);
     }
-    let rm_btn = kit::button(ui, "fx-micro-remove", "Remove", false);
+    let rm_btn = ui::press(ui, &t, "fx-micro-remove", None, "Remove", PressTone::Danger);
     if rm_btn.changed {
         close_all(app);
         info.scope
             .emit_swap(None, info.slot, None, &info.kinds, out);
         return None;
     }
-    let tools = strip_nowrap(&t_tight, [swap_el.grow(1).min_w(0), rm_btn.el])
+    let tools = htight([swap_el.grow(1).min_w(0), rm_btn.el])
         .w(Len::Pct(100.))
         .shrink(0);
 
     let pal = kontra_design::palette(kontra_design::LookSet::Kontra);
-    let mut t_knob = kontra_design::kit();
+    let mut t_knob = t.clone();
     t_knob.size.knob = KnobSize::Compact.px();
     t_knob.color.accent = if info.bypassed {
         pal.secondary
@@ -1027,28 +1029,38 @@ pub(in super::super) fn fx_popup(
     }
 
     let body = if knob_cells.is_empty() {
-        well(
-            &t_tight,
-            [label(&t_tight, "No editable knobs on this module.")
-                .ty(Type::Caption)
-                .tone(Tone::Dim)
-                .el()],
+        ui::region(
+            &t,
+            Plane::Well,
+            ui::text(
+                &t,
+                "No editable knobs on this module.",
+                TextSize::Caption,
+                TextTone::Secondary,
+            )
+            .pad(TIGHT),
         )
     } else {
-        well(
-            &t_tight,
-            [strip(&t_notch, knob_cells)
+        ui::region(
+            &t,
+            Plane::Well,
+            strip(&t, knob_cells)
+                .pad(TIGHT)
                 .w(Len::Pct(100.))
                 .max_h(FX_POPUP_MAX_KNOBS_H)
                 .scroll_y()
-                .id("fx-micro-knobs-scroll")],
+                .id("fx-micro-knobs-scroll"),
         )
     };
 
-    let card = popover(&t_tight, [group(&t_tight, [header, tools, rule(), body])])
-        .w(FX_PANEL_W)
-        .pin(Pin::to(pin_anchor).above().align_center())
-        .overlay()
-        .id("fx-micro-panel");
+    let card = ui::region(
+        &t,
+        Plane::Popup,
+        vtight([header, tools, morf_kit::rule(&t), body]).pad(TIGHT),
+    )
+    .w(FX_PANEL_W)
+    .pin(Pin::to(pin_anchor).above().align_center())
+    .overlay()
+    .id("fx-micro-panel");
     Some((card, swap_pop))
 }

@@ -8,28 +8,26 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use kontra_design::{
-    LookSet, a11y_button, a11y_role, activated, card_fallback, card_scrim, fade, palette,
-    resolve_fill, tally,
-};
+use kontra_design::ui::{self, Plane, PressTone, TextSize, TextTone};
+use kontra_design::{LookSet, a11y_button, activated, card_scrim, palette, resolve_fill, tally};
 use kontra_ui_model::{AssetRef, ImageMeta};
 use morf::geometry::Point;
 use morf::prelude::*;
-use morf_kit::behavior::DragValue;
-use morf_kit_overlay::{MenuItem, context_menu, heading, item, separator};
+use morf_kit_overlay::{
+    Edge, MenuItem, MenuPlace, action_menu_at, context_menu, heading, item, separator, splitter,
+};
 
 use super::find::{self, found};
 use super::{Action, App, Format, LibraryFilter, LibrarySort, LibraryView, Shelf, Tiles, tidy};
 use crate::Pictures;
 use crate::kit::{
-    self, Icon, Tone, Type, button, dim, field, glyph, hhair, hstrip, htight, icon_button, ink_cap,
-    on_raised, rule, tinted, vgroup, vhair, vtight,
+    self, Icon, Tone, Type, dim, glyph, hhair, hstrip, htight, icon_button, ink_cap, tinted,
+    vgroup, vhair, vtight,
 };
 use crate::theme::{
-    CONTROL, HAIR, MARK, MICRO, NOTCH, SIDEBAR, SMALL, SPACE, TEXT, TIGHT, accent, ink, secondary,
-    warning,
+    CONTROL, HAIR, MARK, MICRO, NOTCH, SIDEBAR, SMALL, SPACE, TEXT, TIGHT, ink, secondary, warning,
 };
-use morf_kit::{Space, container, label, plate};
+use morf_kit::{container, label};
 
 const SPLIT: f64 = 0.55;
 const SPLIT_MIN: f64 = 0.14;
@@ -53,11 +51,12 @@ const FILTERS: [LibraryFilter; 4] = [
 ];
 
 pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
+    let t = app.look.kit();
     let escaping = ui.keys().iter().any(|k| k.key == Key::Escape)
         && app.view.menu.is_none()
         && app.view.sheet.is_none();
-    let top = libraries(ui, app, out);
-    let bottom = presets(ui, app, out);
+    let top = libraries(ui, &t, app, out);
+    let bottom = presets(ui, &t, app, out);
     if escaping {
         let v = &mut app.view;
         if v.preset_search.is_empty() {
@@ -66,7 +65,7 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
             v.preset_search.clear();
         }
     }
-    let edge = split(ui, app);
+    let edge = split(ui, &t, app);
     let top = match (app.view.split > 0., column_height(ui)) {
         (true, _) | (false, None) => top.h(Len::Pct((shared(app.view.split) * 100.) as f32)),
         (false, Some(h)) => top
@@ -95,41 +94,33 @@ fn shared(split: f64) -> f64 {
 }
 
 /// Draggable divider between libraries and presets; double-click resets.
-fn split(ui: &mut Ui, app: &mut App) -> El {
+fn split(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App) -> El {
     let id = "browser-split";
-    let height = column_height(ui).unwrap_or(600.).max(1.);
+    let height = column_height(ui).unwrap_or(600.).max(1.) as f32;
     let at = if app.view.split <= 0. {
         ui.rect(id)
             .zip(ui.rect("browser-column"))
-            .map_or(shared(app.view.split), |(edge, top)| {
-                f64::from(edge.y - top.y) / height
+            .map_or(shared(app.view.split) as f32, |(edge, top)| {
+                (edge.y - top.y) / height
             })
     } else {
-        shared(app.view.split)
+        shared(app.view.split) as f32
     };
-    // Down gives the libraries more, so the drag runs from the bottom.
-    let range = ((1. - SPLIT_MAX) * height, (1. - SPLIT_MIN) * height);
-    let below = (1. - at) * height;
-    if let Some(px) = super::divider(ui, id, DragValue::vertical(), below, range) {
-        app.view.split = if px > 0. { 1. - px / height } else { 0. };
+    let lo = ((1.0 - SPLIT_MAX) as f32) * height;
+    let hi = ((1.0 - SPLIT_MIN) as f32) * height;
+    let default_below = ((1.0 - SPLIT) as f32) * height;
+    let before = ((1.0 - at) * height).clamp(lo, hi);
+    let mut below = before;
+    let handle = splitter(id, &mut below, Edge::Bottom, lo..=hi)
+        .default_size(default_below)
+        .el(ui, t)
+        .tip("Drag to share out the height, double-click to reset");
+    if ui.double_click(id) {
+        app.view.split = 0.0;
+    } else if (below - before).abs() > 0.01 {
+        app.view.split = 1.0 - f64::from(below) / f64::from(height);
     }
-    let tone = if ui.hovered(id) || ui.active(id) {
-        Tone::Accent
-    } else {
-        Tone::Hairline
-    };
-    let bar = plate(kontra_design::kit().tone(tone), [])
-        .w(Len::Pct(100.))
-        .h(HAIR);
-    // The seam is flush under the list; the room to aim at is the header's own space.
-    col![bar]
-        .w(Len::Pct(100.))
-        .h(TIGHT + HAIR)
-        .shrink(0)
-        .cursor(Cursor::NsResize)
-        .tip("Drag to share out the height, double-click to reset")
-        .a11y(a11y_role("Resize the library list", "separator", None))
-        .id(id)
+    handle
 }
 
 /// `text` with the words of `query` highlighted.
@@ -430,14 +421,8 @@ pub(super) fn context_menu_overlay(
             rows
         }
     };
-    let (el, picked) = context_menu(
-        ui,
-        &kontra_design::kit(),
-        "browser-ctx-menu",
-        pos,
-        &mut open,
-        items,
-    );
+    let t = app.look.kit();
+    let (el, picked) = context_menu(ui, &ui::menu(&t), "browser-ctx-menu", pos, &mut open, items);
     if let Some(action) = picked {
         match action {
             BrowserCtxAction::Reveal(path) => out.push(Action::RevealPath(path)),
@@ -480,15 +465,17 @@ pub(super) fn context_menu_overlay(
         state.target = None;
         return None;
     }
-    Some(el)
+    Some(ui::framed(&t, el))
 }
 
 fn count_badge(n: usize) -> El {
     tally(n.to_string(), "", Tone::Dim).text_size(MICRO)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn shelf_chip(
     ui: &mut Ui,
+    t: &morf_kit::Tokens,
     id: &str,
     icon: Option<Icon>,
     label_text: &str,
@@ -503,64 +490,125 @@ fn shelf_chip(
         parts.push(glyph(ic, SMALL, tint, active));
     }
     if !label_text.is_empty() {
-        parts.push(
+        parts.push(ui::text(
+            t,
+            label_text,
+            TextSize::Caption,
             if active {
-                ink_cap(label_text)
+                TextTone::Primary
             } else {
-                dim(label_text)
-            }
-            .lines(1),
-        );
+                TextTone::Secondary
+            },
+        ));
     }
     parts.extend(count.map(count_badge));
-    let bar = if active {
-        plate(kontra_design::kit().tone(Tone::Accent), [])
-            .w(Len::Fit)
-            .h(HAIR)
-    } else {
-        row![].h(HAIR)
-    }
-    .align_self(Align::Stretch)
-    .shrink(0);
-    let inner = col![spacer(), htight(parts), spacer(), bar]
+    let inner = row![htight(parts)]
         .align(Align::Center)
+        .justify(Justify::Center)
         .pad((TIGHT * 1.5, 0.0))
         .h(CONTROL)
         .shrink(0);
-    let el = if active { on_raised(inner) } else { inner }
-        .control(a11y_button(tip.clone()))
-        .tip(tip)
-        .id(id.to_owned());
+    let el = if active {
+        ui::region(t, Plane::Control, inner)
+    } else if ui.hovered(id) {
+        ui::region(t, Plane::Panel, inner)
+    } else {
+        inner
+    }
+    .cursor(Cursor::Pointer)
+    .control(a11y_button(tip.clone()))
+    .tip(tip)
+    .id(id.to_owned());
     (el, changed)
 }
 
 fn format_chip(
     ui: &mut Ui,
+    t: &morf_kit::Tokens,
     id: &str,
     label_text: &str,
     count: Option<usize>,
     current: bool,
 ) -> (El, bool) {
     let hit = activated(ui, id);
-    let mut parts = vec![
+    let mut parts = vec![ui::text(
+        t,
+        label_text,
+        TextSize::Caption,
         if current {
-            ink_cap(label_text)
+            TextTone::Primary
         } else {
-            dim(label_text)
-        }
-        .lines(1),
-    ];
+            TextTone::Secondary
+        },
+    )];
     parts.extend(count.map(count_badge));
     let named = count.map_or_else(|| label_text.to_owned(), |n| format!("{label_text} ({n})"));
     let body = htight(parts).pad((TIGHT * 1.5, NOTCH)).shrink(0);
-    let lit = current || ui.hovered(id);
-    let el = if lit { on_raised(body) } else { body }
-        .control(a11y_button(named))
-        .id(id.to_owned());
+    let el = if current {
+        ui::region(t, Plane::Control, body)
+    } else if ui.hovered(id) {
+        ui::region(t, Plane::Panel, body)
+    } else {
+        body
+    }
+    .cursor(Cursor::Pointer)
+    .control(a11y_button(named))
+    .id(id.to_owned());
     (el, hit)
 }
 
-fn libraries(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
+fn framed_sectioned_menu(
+    ui: &mut Ui,
+    t: &morf_kit::Tokens,
+    open: &mut Option<String>,
+    id: &str,
+    (ic, tip): (Icon, &str),
+    sections: &[(&str, &[&str], usize)],
+    active: bool,
+) -> kit::Response<Option<(usize, usize)>> {
+    let hit = activated(ui, id);
+    let is_open = kit::toggle(open, id, hit);
+    let trigger = icon_button(
+        ui,
+        id,
+        ic,
+        if is_open { "" } else { tip },
+        active || is_open,
+    )
+    .el;
+    if !is_open {
+        return kit::Response {
+            changed: None,
+            el: trigger,
+        };
+    }
+    let mut rows = Vec::new();
+    for (section_idx, &(title, items, selected)) in sections.iter().enumerate() {
+        if !title.is_empty() {
+            rows.push(heading(title));
+        }
+        for (i, name) in items.iter().enumerate() {
+            rows.push(item(*name, (section_idx, i)).selected(selected == i));
+        }
+    }
+    let mut shown = true;
+    let place = MenuPlace::default().max_height(TEXT * 24.0);
+    let (menu_el, changed) = action_menu_at(ui, &ui::menu(t), id, place, &mut shown, rows);
+    if !shown {
+        *open = None;
+    }
+    let menu_el = if shown {
+        ui::framed(t, menu_el)
+    } else {
+        menu_el
+    };
+    kit::Response {
+        changed,
+        el: stack![trigger, menu_el].shrink(0),
+    }
+}
+
+fn libraries(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App, out: &mut Vec<Action>) -> El {
     let scope = |l: &super::Library| in_scope(l, app.view.library_view, app.view.format);
     let total_in_scope = app.libraries.iter().filter(|l| scope(l)).count();
     let starred_count: usize = app
@@ -576,7 +624,7 @@ fn libraries(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         .count();
 
     let v = &mut app.view;
-    let search = field(ui, "search", "Search libraries", &mut v.search);
+    let search = super::search_entry(ui, t, "search", "Search libraries", &mut v.search);
     let add = icon_button(ui, "browser-add", Icon::Plus, "Add a library folder", false);
     if add.changed {
         out.push(Action::AddFolder);
@@ -633,6 +681,7 @@ fn libraries(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     ] {
         let (chip, hit) = shelf_chip(
             ui,
+            t,
             id,
             icon,
             lbl,
@@ -655,8 +704,9 @@ fn libraries(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         .iter()
         .position(|&f| f == v.library_filter)
         .unwrap_or(0);
-    let options = kit::sectioned_menu(
+    let options = framed_sectioned_menu(
         ui,
+        t,
         &mut v.menu,
         "filter",
         (Icon::Filter, "Sort and filter libraries"),
@@ -723,7 +773,7 @@ fn libraries(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     let format_bar =
         (present_formats.len() > 1 || v.library_view == LibraryView::Separated).then(|| {
             let unified = v.library_view == LibraryView::Unified;
-            let (all, hit) = format_chip(ui, "format-All", "All", None, unified);
+            let (all, hit) = format_chip(ui, t, "format-All", "All", None, unified);
             if hit {
                 v.library_view = LibraryView::Unified;
             }
@@ -732,15 +782,13 @@ fn libraries(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
                 let lbl = format.label();
                 let current = !unified && v.format == format;
                 let (chip, hit) =
-                    format_chip(ui, &format!("format-{lbl}"), lbl, Some(count), current);
+                    format_chip(ui, t, &format!("format-{lbl}"), lbl, Some(count), current);
                 if hit && !current {
                     (v.library_view, v.format, v.library) = (LibraryView::Separated, format, None);
                 }
                 chips.push(chip);
             }
-            let mut t = kontra_design::kit();
-            t.space = Space::on(HAIR);
-            container::strip(&t, chips)
+            container::strip(t, chips)
         });
 
     let scan_banner = app
@@ -763,9 +811,13 @@ fn libraries(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
             if dismiss.changed {
                 app.view.dismissed_scan_summary = Some(banner_id);
             }
-            on_raised(
+            ui::region(
+                t,
+                Plane::Panel,
                 htight([
-                    dim(text.clone()).lines(1).min_w(0).grow(1).tip(text),
+                    ui::text(t, text.clone(), TextSize::Caption, TextTone::Secondary)
+                        .grow(1)
+                        .tip(text),
                     dismiss.el,
                 ])
                 .pad(kit::edges(0., SPACE, 0., SPACE))
@@ -775,23 +827,26 @@ fn libraries(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         });
 
     let list = match app.view.shelf {
-        Shelf::Recent => recent(ui, app, out),
-        Shelf::Favorites => favorites_view(ui, app, out),
-        Shelf::All if app.libraries.is_empty() && app.scan.is_none() => empty(ui, app, out),
-        Shelf::All => libraries_grid(ui, app),
+        Shelf::Recent => recent(ui, t, app, out),
+        Shelf::Favorites => favorites_view(ui, t, app, out),
+        Shelf::All if app.libraries.is_empty() && app.scan.is_none() => empty(ui, t, app, out),
+        Shelf::All => libraries_grid(ui, t, app),
     };
     let progress = scanning.map(|s| {
-        let cancel = button(ui, "scan-cancel", "Cancel", false);
+        let cancel = ui::press(ui, t, "scan-cancel", None, "Cancel", PressTone::Quiet);
         if cancel.changed {
             out.push(Action::CancelScan);
         }
         let (place, counts) = scan_line(&s);
         hstrip([
-            col![dim(place).lines(1).min_w(0), dim(counts).lines(1).min_w(0)]
-                .align(Align::Start)
-                .min_w(0)
-                .grow(1)
-                .id("scan-progress"),
+            col![
+                ui::text(t, place, TextSize::Caption, TextTone::Secondary),
+                ui::text(t, counts, TextSize::Caption, TextTone::Secondary),
+            ]
+            .align(Align::Start)
+            .min_w(0)
+            .grow(1)
+            .id("scan-progress"),
             cancel.el,
         ])
         .pad((SPACE, TIGHT))
@@ -893,12 +948,26 @@ pub(super) fn scan_folder(f: &super::LibraryFolder, control: Option<El>) -> El {
     vtight(lines).min_w(0).w(Len::Pct(100.))
 }
 
-fn empty(ui: &mut Ui, app: &App, out: &mut Vec<Action>) -> El {
-    let scan = button(ui, "empty-scan-machine", "Scan my machine", false);
+fn empty(ui: &mut Ui, t: &morf_kit::Tokens, app: &App, out: &mut Vec<Action>) -> El {
+    let scan = ui::press(
+        ui,
+        t,
+        "empty-scan-machine",
+        None,
+        "Scan my machine",
+        PressTone::Primary,
+    );
     if scan.changed {
         out.push(Action::ScanMachine);
     }
-    let add = button(ui, "empty-add-folder", "Add folder\u{2026}", false);
+    let add = ui::press(
+        ui,
+        t,
+        "empty-add-folder",
+        None,
+        "Add folder\u{2026}",
+        PressTone::Quiet,
+    );
     if add.changed {
         out.push(Action::AddFolder);
     }
@@ -918,13 +987,25 @@ fn empty(ui: &mut Ui, app: &App, out: &mut Vec<Action>) -> El {
         .min_h(0)
 }
 
-fn empty_libraries(ui: &mut Ui, app: &mut App, label_text: &str) -> El {
+fn empty_libraries(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App, label_text: &str) -> El {
     let filtered = !app.view.search.trim().is_empty()
         || app.view.library_filter != LibraryFilter::All
         || app.view.shelf != Shelf::All;
-    let mut items = vec![dim(label_text)];
+    let mut items = vec![ui::text(
+        t,
+        label_text,
+        TextSize::Caption,
+        TextTone::Secondary,
+    )];
     if filtered {
-        let reset = button(ui, "browser-clear-filters", "Clear filters", false);
+        let reset = ui::press(
+            ui,
+            t,
+            "browser-clear-filters",
+            None,
+            "Clear filters",
+            PressTone::Quiet,
+        );
         if reset.changed {
             app.view.search.clear();
             app.view.library_filter = LibraryFilter::All;
@@ -1029,14 +1110,14 @@ fn match_library<'a>(
     })
 }
 
-fn libraries_grid(ui: &mut Ui, app: &mut App) -> El {
-    let Some((content, order_key)) = library_grid_content(ui, app, false) else {
+fn libraries_grid(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App) -> El {
+    let Some((content, order_key)) = library_grid_content(ui, t, app, false) else {
         let msg = if app.libraries.is_empty() {
             "No libraries yet"
         } else {
             "Nothing matches"
         };
-        return empty_libraries(ui, app, msg);
+        return empty_libraries(ui, t, app, msg);
     };
     col![content]
         .scroll()
@@ -1046,16 +1127,16 @@ fn libraries_grid(ui: &mut Ui, app: &mut App) -> El {
         .w(Len::Pct(100.))
 }
 
-fn favorites_view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
-    let libs = library_grid_content(ui, app, true);
-    let fav_presets = favorites(ui, app, out);
+fn favorites_view(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App, out: &mut Vec<Action>) -> El {
+    let libs = library_grid_content(ui, t, app, true);
+    let fav_presets = favorites(ui, t, app, out);
     if libs.is_none() && fav_presets.is_empty() {
         let msg = if app.view.search.trim().is_empty() {
             "Nothing starred yet"
         } else {
             "No matching favorites"
         };
-        return empty_libraries(ui, app, msg);
+        return empty_libraries(ui, t, app, msg);
     }
     let scroll_key = libs
         .as_ref()
@@ -1065,7 +1146,7 @@ fn favorites_view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     let mut parts: Vec<El> = libs.into_iter().map(|(el, _)| el).collect();
     if !fav_presets.is_empty() {
         if !parts.is_empty() {
-            parts.push(rule());
+            parts.push(morf_kit::rule(t));
         }
         parts.extend(fav_presets);
     }
@@ -1077,7 +1158,12 @@ fn favorites_view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         .w(Len::Pct(100.))
 }
 
-fn library_grid_content(ui: &mut Ui, app: &mut App, starred_only: bool) -> Option<(El, u64)> {
+fn library_grid_content(
+    ui: &mut Ui,
+    t: &morf_kit::Tokens,
+    app: &mut App,
+    starred_only: bool,
+) -> Option<(El, u64)> {
     let show_format_badge =
         app.view.library_view == LibraryView::Unified && has_multiple_formats(&app.libraries);
     let query = app.view.search.trim().to_owned();
@@ -1268,6 +1354,7 @@ fn library_grid_content(ui: &mut Ui, app: &mut App, starred_only: bool) -> Optio
             card_key,
             |_| match tiles_mode {
                 Tiles::Compact => compact_library_row(
+                    t,
                     &id,
                     (name, &count),
                     &l.protection,
@@ -1279,6 +1366,7 @@ fn library_grid_content(ui: &mut Ui, app: &mut App, starred_only: bool) -> Optio
                 .w(Len::Pct(100.))
                 .shrink(0),
                 Tiles::Grid | Tiles::Cards => card(
+                    t,
                     &id,
                     (name, &count),
                     &l.protection,
@@ -1292,20 +1380,11 @@ fn library_grid_content(ui: &mut Ui, app: &mut App, starred_only: bool) -> Optio
             },
         );
         if tiles_mode == Tiles::Compact {
-            el = if hovered && !chosen {
-                on_raised(el)
-            } else {
-                el
-            };
+            if hovered && !chosen {
+                el = ui::region(t, Plane::Panel, el);
+            }
         } else if chosen || hovered {
-            let rim = if chosen && hovered {
-                0.28
-            } else if chosen {
-                0.22
-            } else {
-                0.16
-            };
-            el = morf_kit::rim(crate::kit::on_raised(el), HAIR, fade(Role::Ink, rim));
+            el = ui::framed(t, el);
         }
         grid_cells.push(el);
     }
@@ -1361,7 +1440,7 @@ fn library_grid_content(ui: &mut Ui, app: &mut App, starred_only: bool) -> Optio
     ))
 }
 
-fn favorites(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> Vec<El> {
+fn favorites(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App, out: &mut Vec<Action>) -> Vec<El> {
     let pairs: Vec<(String, usize, usize)> = app
         .libraries
         .iter()
@@ -1372,7 +1451,7 @@ fn favorites(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> Vec<El> {
                 .map(move |&preset| (format!("favorite-{lib}-{preset}"), lib, preset))
         })
         .collect();
-    preset_ref_rows(ui, app, &pairs, out)
+    preset_ref_rows(ui, t, app, &pairs, out)
 }
 
 mod cards;

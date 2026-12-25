@@ -1,13 +1,16 @@
 use super::super::*;
 use super::*;
 
-use crate::kit::{
-    Role, Type, dim, hstrip, htight, on_plane, on_raised, tinted, txt, vgroup, vhair, vtight,
-};
-use morf_kit::plate;
+use crate::kit::{Type, dim, hstrip, htight, tinted, txt, vgroup, vhair, vtight};
 
 fn amber() -> Color {
     palette(LookSet::Kontra).star
+}
+
+fn flat_swatch(t: &morf_kit::Tokens, color: Color) -> El {
+    let mut flat = t.clone();
+    flat.stroke.hairline = 0.0;
+    morf_kit::swatch(&flat, color).radius(0)
 }
 
 const FOLDER: f32 = CONTROL + NOTCH;
@@ -18,51 +21,61 @@ const GUTTER: f32 = SPACE + TIGHT;
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 const COVERS: usize = 4;
 
-fn selection_mark(width: f32, on: bool) -> El {
+fn selection_mark(t: &morf_kit::Tokens, width: f32, on: bool) -> El {
     if on {
-        plate(accent(), []).w(width).h(Len::Pct(100.))
+        flat_swatch(t, t.tone(Tone::Accent))
+            .w(width)
+            .h(Len::Pct(100.))
     } else {
         block(width, Len::Pct(100.))
     }
     .shrink(0)
 }
 
-/// A list row's selection notch and the space before its text.
-fn lead(on: bool) -> El {
-    row![selection_mark(NOTCH, on)]
-        .w(SPACE - TIGHT)
-        .h(Len::Pct(100.))
-        .shrink(0)
+fn card_pill(t: &morf_kit::Tokens, inner: El) -> El {
+    ui::region(t, Plane::Stage, inner.pad((TIGHT, NOTCH))).shrink(0)
 }
 
-fn card_pill(inner: El) -> El {
-    morf_kit::plate(palette(LookSet::Kontra).card_pill, [inner])
-        .pad((TIGHT, NOTCH))
-        .shrink(0)
+fn monogram(name: &str) -> String {
+    let mut chars = String::with_capacity(2);
+    for word in name
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+    {
+        if let Some(c) = word.chars().next() {
+            chars.push(c.to_ascii_uppercase());
+            if chars.len() >= 2 {
+                break;
+            }
+        }
+    }
+    if chars.is_empty() {
+        "K".to_owned()
+    } else {
+        chars
+    }
 }
 
 /// A list row that highlights search hits in both its label and library detail.
 pub(super) fn searchable_row(
+    t: &morf_kit::Tokens,
     id: &str,
     (label_text, detail): (&str, &str),
     query: &str,
     selected: bool,
 ) -> El {
     let label_ink = if selected { ink() } else { secondary() };
-    let body = htight([
-        lead(selected),
-        marked(label_text, query, f64::from(TEXT), label_ink)
-            .grow(1)
-            .min_w(0),
-        marked(detail, query, f64::from(SMALL), secondary()).shrink(0),
-    ])
-    .pad(kit::edges(0., GUTTER, 0., 0.))
-    .h(CONTROL)
-    .w(Len::Pct(100.));
-    let el = if selected { on_raised(body) } else { body };
-    el.control(a11y_button(label_text.to_owned()))
+    let mark = selected.then(|| t.tone(Tone::Accent));
+    let lead = marked(label_text, query, f64::from(TEXT), label_ink)
+        .grow(1)
+        .min_w(0);
+    let end = marked(detail, query, f64::from(SMALL), secondary())
+        .pad(kit::edges(0., TIGHT, 0., 0.))
+        .shrink(0);
+    ui::item(t, id, selected, mark, lead, end)
+        .w(Len::Pct(100.))
+        .control(a11y_button(label_text.to_owned()))
         .tip(format!("{label_text} · {detail}"))
-        .id(id.to_owned())
 }
 
 /// A dark ramp up from a picture's foot, for white text over it.
@@ -73,8 +86,13 @@ pub(super) fn scrim(foot: f32) -> El {
         .pass_through()
 }
 
-/// A library's cover edge to edge, or a deterministic tinted gradient fallback.
-pub(super) fn picture(art: Option<Arc<kontra_ui_pictures::Image>>, height: f64, name: &str) -> El {
+/// A library's cover edge to edge, or a crisp neutral monochrome fallback tile.
+pub(super) fn picture(
+    t: &morf_kit::Tokens,
+    art: Option<Arc<kontra_ui_pictures::Image>>,
+    height: f64,
+    name: &str,
+) -> El {
     if let Some(img) = art {
         return stack![
             image(img.morf())
@@ -86,7 +104,21 @@ pub(super) fn picture(art: Option<Arc<kontra_ui_pictures::Image>>, height: f64, 
         .w(Len::Pct(100.))
         .h(height);
     }
-    card_fallback(name).w(Len::Pct(100.)).h(height)
+    ui::region(
+        t,
+        Plane::Panel,
+        row![ui::text(
+            t,
+            monogram(name),
+            TextSize::Caption,
+            TextTone::Secondary
+        )]
+        .center()
+        .w(Len::Pct(100.))
+        .h(Len::Pct(100.)),
+    )
+    .w(Len::Pct(100.))
+    .h(height)
 }
 
 const KNOWN_PATCH_EXTS: &[&str] = &[
@@ -148,7 +180,9 @@ pub(super) fn clean_patch_name(raw: &str) -> &str {
 
 /// Sleek Kontakt-style compact horizontal library row (small cover thumbnail strip,
 /// crisp library title, optional format tag & lock badge, and patch count).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn compact_library_row(
+    t: &morf_kit::Tokens,
     id: &str,
     (name, count): (&str, &str),
     protection: &super::super::Protection,
@@ -157,24 +191,25 @@ pub(super) fn compact_library_row(
     chosen: bool,
     query: &str,
 ) -> El {
-    let thumb = picture(image, f64::from(LIBRARY_ROW), name)
+    let thumb = picture(t, image, f64::from(LIBRARY_ROW), name)
         .w(CONTROL * 1.75)
         .h(LIBRARY_ROW)
         .clip()
         .shrink(0);
-    let mut parts = vec![
-        row![selection_mark(NOTCH, chosen), thumb]
-            .h(Len::Pct(100.))
-            .shrink(0),
+    let lead = htight([
+        thumb,
         marked(name, query, f64::from(TEXT), ink()).grow(1).min_w(0),
-    ];
+    ])
+    .grow(1)
+    .min_w(0);
+    let mut end_parts = Vec::new();
     if protection.is_protected() {
-        parts.push(glyph(Icon::Lock, SMALL * 0.9, Fill::from(amber()), false).shrink(0));
+        end_parts.push(glyph(Icon::Lock, SMALL * 0.9, Fill::from(amber()), false).shrink(0));
     }
     if let Some(tag) = format_badge {
-        parts.push(tally(tag, "WAV", Tone::Dim).text_size(MICRO));
+        end_parts.push(tally(tag, "WAV", Tone::Dim).text_size(MICRO));
     }
-    parts.push(tally(count, "0000", Tone::Dim));
+    end_parts.push(tally(count, "0000", Tone::Dim));
 
     let a11y_name = match protection {
         super::super::Protection::Open => format!("{name}, {count} presets"),
@@ -182,14 +217,19 @@ pub(super) fn compact_library_row(
             format!("{name}, {count} presets, locked ({system}): {detail}")
         }
     };
-    let body = htight(parts)
-        .pad(kit::edges(0., GUTTER, 0., 0.))
-        .h(LIBRARY_ROW)
-        .w(Len::Pct(100.));
-    let el = if chosen { on_raised(body) } else { body };
-    el.control(a11y_button(a11y_name))
-        .tip(format!("{name} · {count} presets"))
-        .id(id.to_owned())
+    let mark = chosen.then(|| t.tone(Tone::Accent));
+    ui::item(
+        t,
+        id,
+        chosen,
+        mark,
+        lead,
+        htight(end_parts).pad(kit::edges(0., TIGHT, 0., 0.)),
+    )
+    .h(LIBRARY_ROW)
+    .w(Len::Pct(100.))
+    .control(a11y_button(a11y_name))
+    .tip(format!("{name} · {count} presets"))
 }
 
 pub(super) struct CardState {
@@ -198,7 +238,9 @@ pub(super) struct CardState {
 }
 
 /// A library tile with cover, scrim, name/count, and optional badges.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn card(
+    t: &morf_kit::Tokens,
     id: &str,
     (name, count): (&str, &str),
     protection: &super::super::Protection,
@@ -221,16 +263,14 @@ pub(super) fn card(
 
     let mut top_badges = Vec::new();
     if let Some(tag) = format_badge {
-        top_badges.push(card_pill(kit::mono_cap(tag).text_size(MICRO).lines(1)));
+        top_badges.push(card_pill(t, kit::mono_cap(tag).text_size(MICRO).lines(1)));
     }
     if protection.is_protected() {
         let icon_size = if small { SMALL * 0.95 } else { TEXT * 0.95 };
-        top_badges.push(card_pill(glyph(
-            Icon::Lock,
-            icon_size,
-            Fill::from(amber()),
-            false,
-        )));
+        top_badges.push(card_pill(
+            t,
+            glyph(Icon::Lock, icon_size, Fill::from(amber()), false),
+        ));
     }
 
     let mut inner = Vec::new();
@@ -245,7 +285,7 @@ pub(super) fn card(
     inner.extend([spacer(), foot]);
 
     let label = row![
-        selection_mark(MARK, chosen),
+        selection_mark(t, MARK, chosen),
         col(inner)
             .pad(kit::edges(top_pad, pad, pad, pad))
             .grow(1)
@@ -262,7 +302,7 @@ pub(super) fn card(
         }
     };
 
-    let content = stack![picture(image, height, name), scrim(0.84), label]
+    let content = stack![picture(t, image, height, name), scrim(0.84), label]
         .w(Len::Pct(100.))
         .h(Len::Pct(100.))
         .clip();
@@ -302,6 +342,7 @@ fn tidy_cache_key(lib: usize, name: &str, presets: &[String]) -> u64 {
 
 pub(super) fn preset_ref_rows(
     ui: &mut Ui,
+    t: &morf_kit::Tokens,
     app: &mut App,
     entries: &[(String, usize, usize)],
     out: &mut Vec<Action>,
@@ -334,7 +375,7 @@ pub(super) fn preset_ref_rows(
                     },
                 );
             }
-            let el = searchable_row(id, (name, lib), &query, v.picked == Some(at));
+            let el = searchable_row(t, id, (name, lib), &query, v.picked == Some(at));
             pick(
                 ui,
                 id,
@@ -349,27 +390,37 @@ pub(super) fn preset_ref_rows(
         .collect()
 }
 
-pub(super) fn recent(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
+pub(super) fn recent(
+    ui: &mut Ui,
+    t: &morf_kit::Tokens,
+    app: &mut App,
+    out: &mut Vec<Action>,
+) -> El {
     let pairs: Vec<(String, usize, usize)> = app
         .recent
         .iter()
         .enumerate()
         .map(|(n, &(lib, preset))| (format!("recent-{n}"), lib, preset))
         .collect();
-    let rows = preset_ref_rows(ui, app, &pairs, out);
+    let rows = preset_ref_rows(ui, t, app, &pairs, out);
     if rows.is_empty() {
         let msg = if app.view.search.trim().is_empty() {
             "Nothing loaded yet"
         } else {
             "No matching recent presets"
         };
-        return empty_libraries(ui, app, msg);
+        return empty_libraries(ui, t, app, msg);
     }
     vhair(rows).pad(TIGHT).scroll().id("recent-list").min_h(0)
 }
 
 /// The chosen library's presets under a compact single-row header, one folder at a time.
-pub(super) fn presets(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
+pub(super) fn presets(
+    ui: &mut Ui,
+    t: &morf_kit::Tokens,
+    app: &mut App,
+    out: &mut Vec<Action>,
+) -> El {
     let loading = app.loading.is_some();
     let load_label = format!("{} %", app.load_progress.percent);
     let into = focused(&app.parts);
@@ -387,8 +438,9 @@ pub(super) fn presets(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         ];
     };
 
-    let search = field(
+    let search = super::super::search_entry(
         ui,
+        t,
         "preset-search",
         "Search presets and folders",
         &mut v.preset_search,
@@ -413,10 +465,16 @@ pub(super) fn presets(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         l.starred = !l.starred;
         out.push(Action::Star(lib, l.starred));
     }
-    let locate = l
-        .offline
-        .is_some()
-        .then(|| button(ui, "library-locate", "Locate\u{2026}", false));
+    let locate = l.offline.is_some().then(|| {
+        ui::press(
+            ui,
+            t,
+            "library-locate",
+            None,
+            "Locate\u{2026}",
+            PressTone::Quiet,
+        )
+    });
     if locate.as_ref().is_some_and(|b| b.changed) {
         out.push(Action::Locate(lib));
     }
@@ -530,7 +588,7 @@ pub(super) fn presets(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
             if activated(ui, id) {
                 open = v.folder.split_last().map(|(_, up)| up.to_vec());
             }
-            rows.push(back_row(id, tidy::library(&l.name), &v.folder));
+            rows.push(back_row(t, id, tidy::library(&l.name), &v.folder));
             visible_order.push((item_idx, id.to_owned(), None, y, folder_h));
         }
         y += folder_h;
@@ -558,7 +616,7 @@ pub(super) fn presets(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
             }
             let folder = folder_row(&id, name, &path, *count);
             rows.push(if ui.hovered(id.as_str()) {
-                on_raised(folder)
+                ui::region(t, Plane::Panel, folder)
             } else {
                 folder
             });
@@ -605,7 +663,7 @@ pub(super) fn presets(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
             let row = ui.memo(
                 browser_memo_id("preset-row", (lib << 20) ^ n),
                 row_key,
-                |_| preset_row(&id, (display_name, &tip_path, detail), &query, on),
+                |_| preset_row(t, &id, (display_name, &tip_path, detail), &query, on),
             );
             pick(
                 ui,
@@ -633,9 +691,11 @@ pub(super) fn presets(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
                 Some(star_el) => row![row.grow(1).min_w(0), star_el].align(Align::Center),
                 None => row,
             };
-            // One surface under the name and its star.
-            rows.push(if on || ui.hovered(id.as_str()) {
-                on_raised(row)
+            // Selected rows sit on `Plane::Control`; hover subtly lifts to `Plane::Panel`.
+            rows.push(if on {
+                ui::region(t, Plane::Control, row)
+            } else if ui.hovered(id.as_str()) {
+                ui::region(t, Plane::Panel, row)
             } else {
                 row
             });
@@ -749,13 +809,16 @@ pub(super) fn presets(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     ];
     if let super::super::Protection::Protected { system, detail } = &l.protection {
         head_items.push(
-            card_pill(htight([
-                glyph(Icon::Lock, SMALL * 0.85, Fill::from(amber()), false),
-                tinted(system.clone(), Type::Caption, amber())
-                    .text_size(SMALL * 0.85)
-                    .lines(1)
-                    .min_w(0),
-            ]))
+            card_pill(
+                t,
+                htight([
+                    glyph(Icon::Lock, SMALL * 0.85, Fill::from(amber()), false),
+                    tinted(system.clone(), Type::Caption, amber())
+                        .text_size(SMALL * 0.85)
+                        .lines(1)
+                        .min_w(0),
+                ]),
+            )
             .tip(detail.clone())
             .id("library-protection-badge"),
         );
@@ -800,9 +863,21 @@ pub(super) fn presets(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
             .id("library-protection-notice")
         }
         (true, _) => {
-            let mut empty = vec![dim("Nothing matches")];
+            let mut empty = vec![ui::text(
+                t,
+                "Nothing matches",
+                TextSize::Caption,
+                TextTone::Secondary,
+            )];
             if !v.preset_search.trim().is_empty() {
-                let clear = button(ui, "preset-clear-search", "Clear search", false);
+                let clear = ui::press(
+                    ui,
+                    t,
+                    "preset-clear-search",
+                    None,
+                    "Clear search",
+                    PressTone::Quiet,
+                );
                 if clear.changed {
                     v.preset_search.clear();
                 }
@@ -839,7 +914,7 @@ fn folder_row(id: &str, name: &str, path: &[String], count: usize) -> El {
     .id(id.to_owned())
 }
 
-fn back_row(id: &str, library: &str, path: &[String]) -> El {
+fn back_row(t: &morf_kit::Tokens, id: &str, library: &str, path: &[String]) -> El {
     let Some((here, parents)) = path.split_last() else {
         return spacer();
     };
@@ -862,8 +937,9 @@ fn back_row(id: &str, library: &str, path: &[String]) -> El {
         .chain(path.iter().map(String::as_str))
         .collect::<Vec<_>>()
         .join(" \u{203a} ");
-    on_plane(
-        Role::Group,
+    ui::region(
+        t,
+        Plane::Panel,
         htight(parts).h(FOLDER).w(Len::Pct(100.)).pad((SPACE, 0.0)),
     )
     .control(a11y_button(format!("Back to {parent}")))
@@ -871,18 +947,22 @@ fn back_row(id: &str, library: &str, path: &[String]) -> El {
     .id(id.to_owned())
 }
 
-fn preset_row(id: &str, (name, path, detail): (&str, &str, &str), query: &str, on: bool) -> El {
-    htight([
-        lead(on),
-        marked(name, query, f64::from(TEXT), ink()).grow(1).min_w(0),
-        dim(detail).lines(1).min_w(0).shrink(2),
-    ])
-    .pad(kit::edges(0., GUTTER, 0., 0.))
-    .h(CONTROL)
-    .w(Len::Pct(100.))
-    .control(a11y_button(name.to_owned()))
-    .tip(path.to_owned())
-    .id(id.to_owned())
+fn preset_row(
+    t: &morf_kit::Tokens,
+    id: &str,
+    (name, path, detail): (&str, &str, &str),
+    query: &str,
+    on: bool,
+) -> El {
+    let mark = on.then(|| t.tone(Tone::Accent));
+    let lead = marked(name, query, f64::from(TEXT), ink()).grow(1).min_w(0);
+    let end = ui::text(t, detail, TextSize::Caption, TextTone::Secondary)
+        .pad(kit::edges(0., TIGHT, 0., 0.))
+        .shrink(2);
+    ui::item(t, id, on, mark, lead, end)
+        .w(Len::Pct(100.))
+        .control(a11y_button(name.to_owned()))
+        .tip(path.to_owned())
 }
 
 /// The focused part: the first one open, else the first.

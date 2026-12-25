@@ -20,20 +20,20 @@ pub use preset::{PresetEdit, USER};
 pub use settings::{Release, changelog, mirror, page};
 pub use sound::{Envelope, Filter, Param, Pass, Sound};
 
+use kontra_design::ui::{self, Plane, PressTone, SwitchKind, TextSize, TextTone};
+use kontra_design::{a11y_button, a11y_role, activated, seam, tally};
 use kontra_ui_model::Interface;
 use morf::{col, dsl::*, fits, row, runtime::*, stack};
 
-use morf_kit::behavior::{Cx, DragValue};
+use morf_kit_overlay::{Edge, MenuItem, MenuPlace, action_menu_at, item, splitter};
 use morf_kit_shell::{Shell, ShellModal};
 
 use crate::Pictures;
 use crate::keyboard::{self, Keys, note_name};
 use crate::kit::{
-    self, Icon, Response, Role, Tone, button, dim, hhair, hstrip, htight, icon_button, mono_cap,
-    on_plane, on_raised, rule, scrim_backdrop, section, tab,
+    self, Icon, Response, Tone, dim, hhair, hstrip, htight, icon_button, mono_cap, section, tab,
 };
-use crate::theme::{CONTROL, HAIR, MARK, SIDEBAR, SPACE, TEXT, TIGHT, secondary};
-use kontra_design::{a11y_role, activated, seam, tally};
+use crate::theme::{CONTROL, HAIR, MARK, SIDEBAR, SMALL, SPACE, TEXT, TIGHT, ink, secondary};
 
 const DESIGN_WIDTH: f64 = 1180.;
 /// The header strip.
@@ -873,20 +873,25 @@ fn view_inner(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
             }
         }
     }
-    let header = (!app.single).then(|| header(ui, app, &mut out));
+    let t = app.look.kit();
+    let header = (!app.single).then(|| header(ui, &t, app, &mut out));
     let browser_hidden = app.view.browser_hidden || app.single;
     let shown = ui.tween("browser-shown", if browser_hidden { 0. } else { 1. });
-    let width = f64::from(shown) * browser_edge(ui, app);
+    let (width, browser_splitter) = browser_edge(ui, &t, app);
+    let width = f64::from(shown) * width;
     let mut middle = Vec::new();
     if width > 0.5 {
         middle.push(
-            on_plane(
-                Role::Group,
-                browser::view(ui, app, &mut out).w(width).shrink(0),
+            ui::region(
+                &t,
+                Plane::Sidebar,
+                browser::view(ui, app, &mut out).w(Len::Pct(100.)),
             )
+            .w(width)
+            .shrink(0)
             .clip(),
         );
-        middle.push(edge(ui));
+        middle.push(browser_splitter);
     }
     let surface = match app.surfaces {
         Surfaces::Here => app.shell.is_open(),
@@ -913,10 +918,14 @@ fn view_inner(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
     let pinned_keyboard = app.single && app.single_keyboard;
     let show_keyboard = pinned_keyboard || (!app.single && !app.view.keyboard_hidden);
     if show_keyboard {
-        let keyboard = keys(ui, app, rack_w, &mut out, pinned_keyboard);
+        let keyboard = keys(ui, &t, app, rack_w, &mut out, pinned_keyboard);
         if pinned_keyboard || !app.view.keyboard_hidden {
-            column.push(rule());
-            column.push(on_plane(Role::Group, keyboard.shrink(0)).id("keyboard-bar"));
+            column.push(morf_kit::rule(&t));
+            column.push(
+                ui::region(&t, Plane::Shell, keyboard.shrink(0))
+                    .shrink(0)
+                    .id("keyboard-bar"),
+            );
         }
     }
     middle.push(
@@ -927,18 +936,19 @@ fn view_inner(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
             .min_h(0)
             .id("work-column"),
     );
-    let base = on_plane(
-        Role::Canvas,
+    let base = ui::region(
+        &t,
+        Plane::Stage,
         if let Some(header) = header {
             col![
-                on_raised(header.shrink(0)).radius(0),
-                rule(),
-                loading_bar(app),
+                ui::region(&t, Plane::Shell, header.shrink(0)).shrink(0),
+                morf_kit::rule(&t),
+                loading_bar(&t, app),
                 row(middle).grow(1).min_h(0).align(Align::Stretch),
             ]
         } else {
             col![
-                loading_bar(app),
+                loading_bar(&t, app),
                 row(middle).grow(1).min_h(0).align(Align::Stretch),
             ]
         }
@@ -950,12 +960,12 @@ fn view_inner(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
 
     let el = if let Some(pick) = app.pick.clone() {
         let panel = pick::sheet(ui, app, pick, &mut out);
-        stack![base, scrim_backdrop(panel).overlay()]
+        stack![base, panel.overlay()]
             .w(Len::Pct(100.))
             .h(Len::Pct(100.))
     } else if let Some(s) = app.view.sheet {
         let panel = settings::sheet(ui, app, s, &mut out);
-        stack![base, scrim_backdrop(panel).overlay()]
+        stack![base, panel.overlay()]
             .w(Len::Pct(100.))
             .h(Len::Pct(100.))
     } else if surface {
@@ -1031,84 +1041,194 @@ pub fn browser_width(view: &View, window: f64) -> f64 {
     wanted.clamp(sidebar, max)
 }
 
-/// Drags the divider `id` between `lo` and `hi` px. Returns its new place, or 0 on a double click:
-/// the view's own size.
-fn divider(
+/// Recessed `Plane::Well` search entry with inline clear button (`{id}-clear`).
+pub(super) fn search_entry(
     ui: &mut Ui,
-    id: &'static str,
-    drag: DragValue<'_>,
-    now: f64,
-    (lo, hi): (f64, f64),
-) -> Option<f64> {
-    let span = (hi - lo).max(1.);
-    let mut at = ((now - lo) / span).clamp(0., 1.);
-    let drag = drag.throw(span as f32).default(at).no_wheel();
-    let moved = Cx::new(ui).run(id, &drag, &mut at).changed();
-    if ui.double_click(id) {
-        return Some(0.);
+    t: &morf_kit::Tokens,
+    id: &str,
+    hint: &str,
+    value: &mut String,
+) -> morf_kit::Response {
+    let clear_btn = (!value.is_empty()).then(|| {
+        let btn = ui::press(
+            ui,
+            t,
+            format!("{id}-clear"),
+            Some(Icon::Close),
+            "Clear search",
+            PressTone::Quiet,
+        );
+        if btn.changed {
+            value.clear();
+        }
+        btn
+    });
+    let cleared = clear_btn.as_ref().is_some_and(|b| b.changed);
+    let mut r = ui::entry(ui, t, id, hint, value);
+    r.changed |= cleared;
+    if let Some(btn) = clear_btn {
+        let overlay = row![spacer(), btn.el].align(Align::Center).h(CONTROL);
+        r.el = stack![r.el.w(Len::Pct(100.)), overlay].h(CONTROL);
     }
-    moved.then(|| (lo + at * span).min(hi))
+    r.el = r.el.grow(1.0).min_w(CONTROL * 3.0);
+    r
 }
 
-fn browser_edge(ui: &mut Ui, app: &mut App) -> f64 {
-    let now = browser_width(&app.view, app.width);
-    let sidebar = f64::from(SIDEBAR);
-    let range = (sidebar, (app.width * 0.5).max(sidebar));
-    if let Some(width) = divider(ui, "browser-edge", DragValue::horizontal(), now, range) {
-        app.view.browser_width = width;
-    }
-    browser_width(&app.view, app.width)
+fn menu_columns(items: &[&str]) -> usize {
+    let short = items.len() > 8 && items.iter().all(|i| i.chars().count() <= 4);
+    if short { 4 } else { 1 }
 }
 
-fn edge(ui: &mut Ui) -> El {
-    let tone = if ui.hovered("browser-edge") || ui.active("browser-edge") {
-        Tone::Accent
+/// Anchored popup menu on `Plane::Popup` (`ui::menu`) with a crisp 1px `#555555` frame (`ui::framed`).
+pub(super) fn framed_menu(
+    ui: &mut Ui,
+    t: &morf_kit::Tokens,
+    open: &mut Option<String>,
+    anchor: &str,
+    items: &[&str],
+    selected: Option<usize>,
+) -> Response<Option<usize>> {
+    let mut shown = open.as_deref() == Some(anchor);
+    let was = shown;
+    let rows: Vec<MenuItem<usize>> = items
+        .iter()
+        .enumerate()
+        .map(|(i, name)| item(*name, i).selected(selected == Some(i)))
+        .collect();
+    let place = MenuPlace::default()
+        .columns(menu_columns(items))
+        .max_height(TEXT * 38.0);
+    let (el, changed) = action_menu_at(ui, &ui::menu(t), anchor, place, &mut shown, rows);
+    if was && !shown {
+        *open = None;
+    }
+    let el = if shown { ui::framed(t, el) } else { el };
+    Response { changed, el }
+}
+
+/// Trigger + hoisted popup menu on `Plane::Popup` with 1px frame.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn dropdown_floating(
+    ui: &mut Ui,
+    t: &morf_kit::Tokens,
+    open: &mut Option<String>,
+    id: &str,
+    (leading, label_text, tip): (Option<Icon>, &str, &str),
+    items: &[&str],
+    selected: Option<usize>,
+) -> (El, Option<El>, Option<usize>) {
+    let hit = activated(ui, id);
+    let is_open = kit::toggle(open, id, hit);
+    let active = is_open || ui.hovered(id);
+    let tint = if active { ink() } else { secondary() };
+
+    let mut cells = Vec::with_capacity(3);
+    if let Some(ic) = leading {
+        cells.push(kit::glyph(ic, TEXT, tint.clone(), false));
+    }
+    if !label_text.is_empty() {
+        cells.push(ui::text(
+            t,
+            label_text,
+            TextSize::Caption,
+            if active {
+                TextTone::Primary
+            } else {
+                TextTone::Secondary
+            },
+        ));
+    }
+    cells.push(kit::glyph(
+        if is_open { Icon::Up } else { Icon::Down },
+        SMALL * 0.9,
+        tint,
+        false,
+    ));
+
+    let face = htight(cells)
+        .justify(Justify::Center)
+        .pad((TIGHT * 1.5, 0.0))
+        .h(CONTROL * 0.9)
+        .when(!is_open, |e| e.tip(tip.to_owned()));
+    let trigger = if is_open {
+        ui::region(t, Plane::Control, face)
     } else {
-        Tone::Hairline
-    };
-    // The room to aim at is the browser's own surface; the seam is flush with the work.
-    on_plane(
-        Role::Group,
-        row![
-            morf_kit::plate(kontra_design::kit().tone(tone), [])
-                .w(HAIR)
-                .h(Len::Pct(100.))
-        ],
-    )
-    .justify(Justify::End)
-    .w(TIGHT + HAIR)
-    .h(Len::Pct(100.))
-    .shrink(0)
-    .cursor(Cursor::EwResize)
-    .tip("Drag to widen the browser, double-click to reset")
-    .a11y(a11y_role("Resize the browser", "separator", None))
-    .id("browser-edge")
-}
-
-fn master_level_bar(level: f32) -> El {
-    let pal = kontra_design::palette(kontra_design::LookSet::Kontra);
-    let norm = level.clamp(0.0, 1.0);
-    let color = if norm > 0.99 { pal.danger } else { pal.accent };
-    on_plane(
-        Role::Inset,
-        row![
-            morf_kit::plate(color, []).w(0.0).h(Len::Fill).flex(norm),
-            spacer().flex(1.0 - norm),
-        ]
-        .align(Align::Stretch),
-    )
-    .pass_through()
-    .size(TEXT * 4., MARK)
-    .id("master-level")
-}
-
-fn loading_bar(app: &App) -> El {
-    if app.loading.is_none() {
-        return rule();
+        face
     }
-    morf_kit::plate(kontra_design::kit().tone(Tone::Ink), [])
-        .w(Len::Pct(100.))
-        .h(HAIR)
+    .control(a11y_button(tip))
+    .cursor(Cursor::Pointer)
+    .shrink(0)
+    .id(id);
+    let trigger = if ui.focus_visible(id) {
+        ui::framed(t, trigger)
+    } else {
+        trigger
+    };
+
+    if !is_open {
+        return (trigger, None, None);
+    }
+    let menu = framed_menu(ui, t, open, id, items, selected);
+    (trigger, Some(menu.el), menu.changed)
+}
+
+/// Inline trigger + anchored popup menu on `Plane::Popup` with 1px frame.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn dropdown(
+    ui: &mut Ui,
+    t: &morf_kit::Tokens,
+    open: &mut Option<String>,
+    id: &str,
+    face: (Option<Icon>, &str, &str),
+    items: &[&str],
+    selected: Option<usize>,
+) -> Response<Option<usize>> {
+    let (trigger, pop, changed) = dropdown_floating(ui, t, open, id, face, items, selected);
+    let el = match pop {
+        Some(m) => stack![trigger, m].shrink(0),
+        None => trigger,
+    };
+    Response { changed, el }
+}
+
+fn browser_edge(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App) -> (f64, El) {
+    let sidebar = SIDEBAR;
+    let max = ((app.width * 0.5) as f32).max(sidebar);
+    let default_w =
+        (sidebar + (BROWSER_SHARE * (app.width - DESIGN_WIDTH).max(0.)) as f32).clamp(sidebar, max);
+    let before = browser_width(&app.view, app.width) as f32;
+    let mut w = before;
+    let handle = splitter("browser-edge", &mut w, Edge::Left, sidebar..=max)
+        .default_size(default_w)
+        .el(ui, t)
+        .tip("Drag to widen the browser, double-click to reset");
+    if ui.double_click("browser-edge") {
+        app.view.browser_width = 0.0;
+    } else if (w - before).abs() > 0.01 {
+        app.view.browser_width = f64::from(w);
+    }
+    let handle = ui::region(t, Plane::Sidebar, handle).shrink(0);
+    (browser_width(&app.view, app.width), handle)
+}
+
+fn master_level_bar(t: &morf_kit::Tokens, level: f32) -> El {
+    let norm = level.clamp(0.0, 1.0);
+    let mut b = morf_kit_data::Ballistics::new(-60.0);
+    let db = b.floor * (1.0 - norm);
+    b.shown = db;
+    b.hold = db;
+    let meter = morf_kit_data::meter(t, b).horizontal(true).el();
+    ui::region(t, Plane::Well, meter)
+        .pass_through()
+        .size(TEXT * 4., MARK)
+        .id("master-level")
+}
+
+fn loading_bar(t: &morf_kit::Tokens, app: &App) -> El {
+    if app.loading.is_none() {
+        return morf_kit::rule(t);
+    }
+    ui::region(t, Plane::Control, row![].w(Len::Pct(100.)).h(HAIR))
         .shrink(0)
         .a11y(a11y_role("Loading", "progressbar", None))
 }
@@ -1163,7 +1283,8 @@ pub(crate) fn tempo(ui: &mut Ui, app: &mut App, id: &str, out: &mut Vec<Action>)
             app.bpm_text = text;
         }
     }
-    let mut response = kit::entry(ui, entry_id.as_str(), "120", &mut app.bpm_text);
+    let t = app.look.kit();
+    let mut response = ui::entry(ui, &t, entry_id.as_str(), "120", &mut app.bpm_text);
     let submitted = response.submitted;
     let wheel = ui.wheel_over(entry_id.as_str()).y;
     let wheel_step = if wheel < -0.5 {
@@ -1221,7 +1342,7 @@ pub(crate) fn tempo(ui: &mut Ui, app: &mut App, id: &str, out: &mut Vec<Action>)
     .tip("MIDI groove playback tempo — type a BPM and press Enter")
 }
 
-fn header(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
+fn header(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App, out: &mut Vec<Action>) -> El {
     let side = icon_button(
         ui,
         "browser",
@@ -1342,18 +1463,27 @@ fn header(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     if keyboard.changed {
         app.view.keyboard_hidden = !app.view.keyboard_hidden;
     }
-    let thru = button(ui, "midi-thru", "Thru", app.midi_thru);
+    let mut thru_on = app.midi_thru;
+    let thru = ui::switch(
+        ui,
+        t,
+        "midi-thru",
+        SwitchKind::Plain,
+        "Thru",
+        &mut thru_on,
+        true,
+    );
     if thru.changed {
-        app.midi_thru = !app.midi_thru;
+        app.midi_thru = thru_on;
         out.push(Action::MidiThru(app.midi_thru));
     }
-    let panic = button(ui, "panic", "Panic", false);
+    let panic = ui::press(ui, t, "panic", None, "Panic", PressTone::Quiet);
     if panic.changed {
         out.push(Action::Panic);
     }
     let mut items = vec![
         side.el,
-        morf_kit::label(&kontra_design::kit(), "KONTRA")
+        morf_kit::label(t, "KONTRA")
             .ty(morf_kit::Type::Label)
             .face(morf_kit::Face::Brand)
             .tone(Tone::Ink)
@@ -1370,7 +1500,7 @@ fn header(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         section("Master").shrink(0),
         gain.el,
         tally(db(app.master), "-88.8 dB", Tone::Ink),
-        master_level_bar(app.level as f32).shrink(0),
+        master_level_bar(t, app.level as f32).shrink(0),
         seam(),
         mixer.el,
         keyboard.el,
@@ -1412,8 +1542,9 @@ fn header(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         more.el,
     ];
     if open {
-        let picked = kit::named_menu(
+        let picked = framed_menu(
             ui,
+            t,
             &mut app.view.menu,
             "app-menu",
             &["Settings", "About", "Diagnostics"],
@@ -1437,7 +1568,14 @@ fn header(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         .shrink(0)
 }
 
-fn keys(ui: &mut Ui, app: &mut App, width: f64, out: &mut Vec<Action>, pinned: bool) -> El {
+fn keys(
+    ui: &mut Ui,
+    _t: &morf_kit::Tokens,
+    app: &mut App,
+    width: f64,
+    out: &mut Vec<Action>,
+    pinned: bool,
+) -> El {
     let octaves = (width / (f64::from(SIDEBAR) / 2.)).round().clamp(3., 10.) as u8;
     let v = &mut app.view;
     let down = icon_button(ui, "octave-down", Icon::Left, "Octave down", false);

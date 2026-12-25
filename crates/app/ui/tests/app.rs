@@ -2573,14 +2573,14 @@ fn mixer_stepped_layout_mono_toggle_overflow_context_menu_and_live_db() {
     };
     settle(&mut ui, &mut app);
 
-    // 1. Physical step-down: child strip top edge sits visibly lower than parent,
-    //    while every fader meter bottom edge aligns within 0.5 px and 0-FX strips
-    //    reclaim unused FX space as taller meters.
+    // 1. Unified flush strip geometry: parent and child strips share one top edge
+    //    and unbroken 3 px identity bar, while every fader meter bottom edge aligns
+    //    within 0.5 px and shares one dock-wide fader height and 0 dB baseline.
     let parent_r = ui.rect("mix-0-strip").expect("parent strip");
     let child_r = ui.rect("mix-0-bus-1-strip").expect("child strip");
     assert!(
-        child_r.y > parent_r.y + 8.0,
-        "child strip must step down below parent: parent={parent_r:?} child={child_r:?}"
+        (child_r.y - parent_r.y).abs() < 0.5,
+        "child strip must share flush top baseline with parent: parent={parent_r:?} child={child_r:?}"
     );
     let bottoms: Vec<f32> = [
         "mix-0-volume",
