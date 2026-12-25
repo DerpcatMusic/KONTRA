@@ -10,8 +10,9 @@ pub mod musical;
 pub mod tokens;
 
 pub use controls::{
-    BoolVal, ScalarVal, WEDGE_FLOOR_DB, WEDGE_TOP_DB, button, entry, field, icon_button, knob,
-    latch, nudge, pan_wedges, slider, tab, wedge, wedge_at, wedge_db, wedge_text,
+    BoolVal, KNOB_STYLE, KnobSize, ScalarVal, WEDGE_FLOOR_DB, WEDGE_TOP_DB, button, entry, field,
+    icon_button, knob, knob_sized, latch, nudge, pan_wedges, slider, tab, wedge, wedge_at,
+    wedge_db, wedge_text,
 };
 pub use icons::{Icon, glyph};
 pub use layout::{

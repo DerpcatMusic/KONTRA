@@ -14,8 +14,37 @@ use crate::layout::{
     Response, a11y_button, a11y_role, activated, dim, focus_ring, hhair, on_plane,
 };
 use crate::tokens::{
-    CONTROL, HAIR, SPACE, TEXT, TIGHT, WEIGHT_SEMIBOLD, edges, ink, kit, secondary, warning,
+    CONTROL, HAIR, INSET, SPACE, TEXT, TIGHT, WEIGHT_SEMIBOLD, edges, ink, kit, secondary, warning,
 };
+
+/// Canonical KONTRA rotary knob style: machined tactile cylinder cap with thick flat-butt
+/// outer value ring, tight recessed moat, recessed pointer groove, and readout-above-label captions.
+pub const KNOB_STYLE: KnobStyle = KnobStyle::machined();
+
+/// Canonical KONTRA rotary knob face diameters derived from design tokens (`CONTROL`, `TIGHT`,
+/// `INSET`, `SPACE`) so callers never specify raw pixel literals.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum KnobSize {
+    /// Compact inline dial (`28 px`).
+    #[default]
+    Compact,
+    /// Standard panel dial (`36 px`).
+    Regular,
+    /// Hero macro/primary dial (`44 px`).
+    Hero,
+}
+
+impl KnobSize {
+    /// Logical face diameter in pixels, derived strictly from KONTRA spacing tokens.
+    #[must_use]
+    pub const fn px(self) -> f32 {
+        match self {
+            Self::Compact => CONTROL + TIGHT,
+            Self::Regular => CONTROL + INSET,
+            Self::Hero => CONTROL + INSET + SPACE,
+        }
+    }
+}
 
 /// Top of KONTRA's wedge fader scale (+6 dB).
 pub const WEDGE_TOP_DB: f64 = 6.0;
@@ -439,7 +468,8 @@ fn finish_scalar(v: &ScalarVal, value: &mut f64, el: El) -> Response {
     }
 }
 
-/// Rotary parameter knob backed by `morf_kit_controls::knob`.
+/// Rotary parameter knob backed by `morf_kit_controls::knob` using KONTRA's machined style
+/// at the default inline header diameter (`kit().size.knob`).
 pub fn knob(
     ui: &mut Ui,
     id: impl Into<Id>,
@@ -459,9 +489,44 @@ pub fn knob(
     );
     let el = morf_kit_controls::knob(ui, &kit(), &mut v)
         .style(KnobStyle {
-            arc: Tone::Accent,
             captions: false,
-            ..KnobStyle::graphite()
+            ..KNOB_STYLE
+        })
+        .el()
+        .cursor(Cursor::NsResize)
+        .tip(format!("{label_text}: {readout}"))
+        .shrink(0);
+    finish_scalar(&v, value, el)
+}
+
+/// Rotary parameter knob with explicit [`KnobSize`] (`Compact`, `Regular`, `Hero`) and optional
+/// readout-above-label captions.
+#[allow(clippy::too_many_arguments)]
+pub fn knob_sized(
+    ui: &mut Ui,
+    id: impl Into<Id>,
+    (label_text, readout): (&str, &str),
+    value: &mut f64,
+    range: RangeInclusive<f64>,
+    default: f64,
+    size: KnobSize,
+    captions: bool,
+) -> Response {
+    let mut t = kit();
+    t.size.knob = size.px();
+    let mut v = ScalarVal::new(
+        id,
+        label_text,
+        *value,
+        *range.start(),
+        *range.end(),
+        default,
+        readout,
+    );
+    let el = morf_kit_controls::knob(ui, &t, &mut v)
+        .style(KnobStyle {
+            captions,
+            ..KNOB_STYLE
         })
         .el()
         .cursor(Cursor::NsResize)
