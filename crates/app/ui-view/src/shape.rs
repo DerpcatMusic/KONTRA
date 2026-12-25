@@ -2,9 +2,10 @@
 //! rectangle or a ring's arc, rendered with MORF 2 primitives.
 
 use kontra_ui_model as model;
+use morf::dsl::{CanvasKey, canvas_keyed};
 use morf::geometry::Point;
+use morf::geometry::vector::{Draw, Paint, Path};
 use morf::prelude::*;
-use morf::raw::*;
 
 /// Draws `shape` at `w × h` view points, optionally rotated clockwise by
 /// `rotation` degrees around its center and translated by `shift` view points.
@@ -22,7 +23,7 @@ pub(super) fn draw(
     match shape {
         model::Shape::Rect { radius } if rot.abs() <= 1e-4 && shift == (0.0, 0.0) => {
             let r = ((radius * k).min(w / 2.0).min(h / 2.0).max(0.0)) as f32;
-            Some(block(w, h).radius(r).fill(Fill::from(col)))
+            Some(morf_kit::plate(col, []).w(w).h(h).radius(r))
         }
         _ => {
             let path = outline(shape, page_width, (w, h), rot, shift)?;

@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kontra_design::{
-    LookSet, a11y_button, a11y_role, activated, card_fallback, card_scrim, fade, fade_color,
-    palette, resolve_fill,
+    LookSet, a11y_button, a11y_role, activated, card_fallback, card_scrim, fade, palette,
+    resolve_fill,
 };
 use kontra_ui_model::{AssetRef, ImageMeta};
 use morf::prelude::*;
@@ -942,17 +942,7 @@ fn library_grid_content(ui: &mut Ui, app: &mut App, starred_only: bool) -> Optio
             } else {
                 0.16
             };
-            el = morf_kit::rim(
-                el.shadow(
-                    0.,
-                    2.,
-                    4.,
-                    0.5,
-                    fade_color(palette(LookSet::Kontra).scrim, 0.55),
-                ),
-                HAIR,
-                fade(Role::Ink, rim),
-            );
+            el = morf_kit::rim(crate::kit::on_raised(el), HAIR, fade(Role::Ink, rim));
         }
         grid_cells.push(el);
     }

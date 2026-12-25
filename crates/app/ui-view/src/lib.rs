@@ -10,8 +10,8 @@ use kontra_design::{a11y_button, place_at, srgb, srgba};
 use kontra_ui_model::{self as model, Interface, Kind, PageRef, Presentation, Role};
 use kontra_ui_pictures::Font;
 use kontra_ui_pictures::Pictures;
+use morf::dsl::{CanvasKey, canvas_keyed};
 use morf::prelude::*;
-use morf::raw::*;
 
 pub mod files;
 mod index;
@@ -755,17 +755,15 @@ fn render_planned_page(
     let p = plan.source;
     let mut built = 0;
     let (w, h) = (plan.size.width, plan.size.height);
-    let bg_fill = p
-        .background
-        .color
-        .map_or(Fill::from(srgb(0., 0., 0.)), |c| Fill::from(color(c)));
+    let bg_color = p.background.color.map_or(srgb(0., 0., 0.), color);
     let alpha_tip = hovered_alpha
         .and_then(|idx| tree.widgets.get(idx.0))
         .map(|w| w.tooltip.as_str())
         .unwrap_or("");
-    let bg_block = block(w, h)
+    let bg_block = morf_kit::plate(bg_color, [])
+        .w(w)
+        .h(h)
         .radius(0.)
-        .fill(bg_fill)
         .when(any_alpha, |e| e.id(page_surface(face)))
         .when(hovered_alpha.is_some(), |e| e.cursor(Cursor::Pointer))
         .when(!alpha_tip.is_empty(), |e| e.tip(alpha_tip.to_owned()));
@@ -1468,12 +1466,10 @@ fn render_planned_page(
                 }
             } else if let Some((rot, rx, ry, draw_w, draw_h)) = &rotated_picture {
                 parts.push(
-                    canvas(vec![Draw::image(
+                    stack([place_at(
+                        image(rot, *draw_w, *draw_h),
                         (*rx + shift_x) as f32,
                         (*ry + shift_y) as f32,
-                        *draw_w as f32,
-                        *draw_h as f32,
-                        rot.morf(),
                     )])
                     .w(box_w)
                     .h(box_h),
@@ -1887,7 +1883,7 @@ fn meter(
         .into_iter()
         .filter(|&(a, b, _)| b > a)
         .map(|(a, b, ink)| {
-            let el = block(0., 0.).radius(0.).fill(Fill::from(ink));
+            let el = morf_kit::plate(ink, []).radius(0.);
             if vertical {
                 place_at(el.w(w).h(px(b) - px(a)), 0.0, px(a) as f32)
             } else {
@@ -2053,7 +2049,14 @@ fn words_el(
     let justify = justify_for(geometry.align);
     let room = (width - inset.0 - inset.1).max(0.);
     let styled_text = |s: &str, sz: f64| {
-        let el = text(s.to_owned()).text_size(sz).fill(Fill::from(ink));
+        let el = morf_kit::ink_text(
+            &kontra_design::kit(),
+            s.to_owned(),
+            morf_kit::Type::Caption,
+            morf_kit::Face::Body,
+            ink,
+        )
+        .text_size(sz);
         let el = match wght {
             Some(v) => el.axes(&[("wght", v)]),
             None => el,
@@ -2095,13 +2098,18 @@ fn words_el(
             }
             axes.push(("wdth", wdth));
             (
-                text(words.to_owned())
-                    .text_size(size)
-                    .fill(Fill::from(ink))
-                    .axes(&axes)
-                    .font(f.morf())
-                    .lines(1)
-                    .min_w(0.),
+                morf_kit::ink_text(
+                    &kontra_design::kit(),
+                    words.to_owned(),
+                    morf_kit::Type::Caption,
+                    morf_kit::Face::Body,
+                    ink,
+                )
+                .text_size(size)
+                .axes(&axes)
+                .font(f.morf())
+                .lines(1)
+                .min_w(0.),
                 0.0,
             )
         } else {
@@ -2950,6 +2958,7 @@ mod lifecycle_memo_tests {
             }),
             stroke: Some((model::Rgba::rgb(0x80_8080), 1.5)),
         };
+        use morf::geometry::vector::{Cap, Draw, Join};
         let draws = stock::canvas_draws(std::slice::from_ref(&paint_a), 50.0, 100.0);
         assert_eq!(draws.len(), 2, "expected both fill and stroke draws");
         assert!(matches!(draws.first(), Some(Draw::Fill { .. })));

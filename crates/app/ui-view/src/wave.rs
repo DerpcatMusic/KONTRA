@@ -420,7 +420,7 @@ pub(super) fn cursor(
             .unwrap_or(model::Rgba::rgb(CURSOR)),
     );
     Some(place_at(
-        block(s, h).radius(0.).fill(Fill::from(ink)),
+        morf_kit::plate(ink, []).w(s).h(h).radius(0.),
         (at * w).min(w - s) as f32,
         0.0,
     ))
@@ -440,14 +440,15 @@ pub(super) fn uvi_overlay(
     }
     if !has_peaks {
         if let Some(fill) = bg.or(req.colors.sample_name_background) {
-            els.push(block(w, h).radius(0.).fill(Fill::from(super::color(fill))));
+            els.push(morf_kit::plate(super::color(fill), []).w(w).h(h).radius(0.));
         }
         let axis = req.colors.axis.unwrap_or(model::Rgba::rgb(0x4A_4A4A));
         let line_h = scale.max(1.0);
         els.push(place_at(
-            block(w, line_h)
-                .radius(0.)
-                .fill(Fill::from(super::color(axis))),
+            morf_kit::plate(super::color(axis), [])
+                .w(w)
+                .h(line_h)
+                .radius(0.),
             0.0,
             ((h - line_h) * 0.5).max(0.0) as f32,
         ));
@@ -463,16 +464,22 @@ pub(super) fn uvi_overlay(
         let tag_h = (14.0 * scale).min(h);
         if let Some(tag_bg) = req.colors.sample_name_background {
             els.push(
-                block(w, tag_h)
-                    .radius(0.)
-                    .fill(Fill::from(super::color(tag_bg))),
+                morf_kit::plate(super::color(tag_bg), [])
+                    .w(w)
+                    .h(tag_h)
+                    .radius(0.),
             );
         }
         els.push(place_at(
-            text(label.to_owned())
-                .text_size((10.0 * scale).max(7.0))
-                .fill(Fill::from(super::color(fg)))
-                .lines(1),
+            morf_kit::ink_text(
+                &kontra_design::kit(),
+                label.to_owned(),
+                morf_kit::Type::Caption,
+                morf_kit::Face::Body,
+                super::color(fg),
+            )
+            .text_size((10.0 * scale).max(7.0))
+            .lines(1),
             (4.0 * scale) as f32,
             (2.0 * scale) as f32,
         ));

@@ -149,9 +149,10 @@ pub(super) fn draw(
     let px = |v: f64| (v * s).round();
     let fill_rgba = |x: f64, y: f64, w: f64, h: f64, c: model::Rgba| {
         place_at(
-            block(px(x + w) - px(x), px(y + h) - px(y))
-                .radius(0.)
-                .fill(super::color(c)),
+            morf_kit::plate(super::color(c), [])
+                .w(px(x + w) - px(x))
+                .h(px(y + h) - px(y))
+                .radius(0.),
             px(x) as f32,
             px(y) as f32,
         )
@@ -181,12 +182,17 @@ pub(super) fn draw(
             };
             parts.push(icon(e.folder, files, (x0 + 4., y + 2.), &fill));
             parts.push(place_at(
-                text(e.name.clone())
-                    .text_size((super::TEXT - 1.) * s)
-                    .fill(Fill::from(super::color(model::Rgba::rgb(0xFE_FEFE))))
-                    .lines(1)
-                    .w((list - 24.).max(0.) * s)
-                    .h((ROW - 1.) * s),
+                morf_kit::ink_text(
+                    &kontra_design::kit(),
+                    e.name.clone(),
+                    morf_kit::Type::Caption,
+                    morf_kit::Face::Body,
+                    super::color(model::Rgba::rgb(0xFE_FEFE)),
+                )
+                .text_size((super::TEXT - 1.) * s)
+                .lines(1)
+                .w((list - 24.).max(0.) * s)
+                .h((ROW - 1.) * s),
                 px(x0 + 20.) as f32,
                 px(y) as f32,
             ));

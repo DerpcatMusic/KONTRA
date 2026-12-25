@@ -96,6 +96,38 @@ fn build_cc_learn_menu(
     Some(m.el)
 }
 
+/// Whether `tab` has live data to show for `p`.
+///
+/// `Snapshot::fill_with` never populates legacy `Articulations`, `Mapping`, `Info`, or `Scripts`
+/// fields; gating them on non-empty data keeps dead empty tabs out of the live shell while
+/// preserving populated fixtures.
+pub(super) fn tab_visible(p: &Part, tab: PartTab) -> bool {
+    match tab {
+        PartTab::Interface => p.face.is_some(),
+        PartTab::Articulations => !p.articulations.is_empty(),
+        PartTab::Mapping => !p.zones.is_empty() || !p.groups.is_empty(),
+        PartTab::Sound => !p.sounds.is_empty(),
+        PartTab::Info => !p.info.is_empty(),
+        PartTab::Scripts => !p.scripts.is_empty(),
+        PartTab::Editor => true,
+    }
+}
+
+/// Resolves `p.tab` to a live, visible tab with cascading fallbacks so a part with
+/// `face.is_none() && articulations.is_empty()` lands on the live [`PartTab::Editor`]
+/// instead of a hidden or empty tab.
+pub(super) fn resolved_tab(p: &Part) -> PartTab {
+    if tab_visible(p, p.tab) {
+        p.tab
+    } else if p.face.is_some() {
+        PartTab::Interface
+    } else if !p.articulations.is_empty() {
+        PartTab::Articulations
+    } else {
+        PartTab::Editor
+    }
+}
+
 /// `room`: the width and height the rack has for a library's view (0 while unknown).
 pub(super) fn view(
     ui: &mut Ui,
@@ -106,11 +138,7 @@ pub(super) fn view(
     v: &mut View,
     out: &mut Vec<Action>,
 ) -> El {
-    let tab = match p.tab {
-        PartTab::Interface if p.face.is_none() => PartTab::Articulations,
-        PartTab::Articulations if p.articulations.is_empty() => PartTab::Info,
-        t => t,
-    };
+    let tab = resolved_tab(p);
     let el = match (tab, &mut p.face) {
         (PartTab::Interface, Some(face)) => {
             let size = face
@@ -933,5 +961,46 @@ mod tests {
             .map(|&(idx, _)| super::FACE_SCALES[idx])
             .collect();
         assert_eq!(menu_scales, vec![0., 0.5, 0.75, 1., 1.25, 1.5, 2.]);
+    }
+
+    #[test]
+    fn resolved_tab_cascades_and_never_lands_on_hidden_or_dead_tab() {
+        use super::super::{Part, PartTab};
+
+        // Empty part (no face, no legacy articulations/info/scripts/mapping):
+        // Interface -> must cascade straight to Editor (never hidden Articulations or empty Info).
+        let mut p = Part::default();
+        assert_eq!(p.tab, PartTab::Interface);
+        assert_eq!(
+            super::resolved_tab(&p),
+            PartTab::Editor,
+            "face.is_none() && articulations.is_empty() must land on live Editor tab"
+        );
+        assert!(super::tab_visible(&p, PartTab::Editor));
+        for dead in [
+            PartTab::Interface,
+            PartTab::Articulations,
+            PartTab::Mapping,
+            PartTab::Info,
+            PartTab::Scripts,
+        ] {
+            assert!(
+                !super::tab_visible(&p, dead),
+                "empty {dead:?} must not be visible"
+            );
+            p.tab = dead;
+            let landed = super::resolved_tab(&p);
+            assert!(
+                super::tab_visible(&p, landed),
+                "resolved_tab for hidden {dead:?} landed on hidden {landed:?}"
+            );
+            assert_eq!(landed, PartTab::Editor);
+        }
+
+        // If articulations are populated while face is absent, cascade lands on Articulations.
+        p.tab = PartTab::Interface;
+        p.articulations.push(("Sustain".into(), Some(24)));
+        assert_eq!(super::resolved_tab(&p), PartTab::Articulations);
+        assert!(super::tab_visible(&p, PartTab::Articulations));
     }
 }

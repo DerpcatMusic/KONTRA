@@ -611,34 +611,42 @@ fn header(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
 }
 
 fn tabs(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
-    let menu = &mut app.view.menu;
+    let view = &mut app.view;
     let Some(p) = app.parts.get_mut(n) else {
         return spacer();
     };
+    let active_tab = part::resolved_tab(p);
     let mut items = vec![block(CONTROL, 0).shrink(0)];
-    for (which, label, there) in [
-        (PartTab::Interface, "Interface", p.face.is_some()),
-        (
-            PartTab::Articulations,
-            "Articulations",
-            !p.articulations.is_empty(),
-        ),
-        (PartTab::Mapping, "Mapping", true),
-        (PartTab::Sound, "Sound", true),
-        (PartTab::Info, "Info", true),
-        (PartTab::Scripts, "Scripts", true),
-        (PartTab::Editor, "Editor", true),
+    for (which, label) in [
+        (PartTab::Interface, "Interface"),
+        (PartTab::Articulations, "Articulations"),
+        (PartTab::Mapping, "Mapping"),
+        (PartTab::Sound, "Sound"),
+        (PartTab::Info, "Info"),
+        (PartTab::Scripts, "Scripts"),
+        (PartTab::Editor, "Editor"),
     ] {
-        if there {
-            let t = tab(ui, format!("part-{n}-tab-{label}"), label, p.tab == which);
+        if part::tab_visible(p, which) {
+            let t = tab(
+                ui,
+                format!("part-{n}-tab-{label}"),
+                label,
+                active_tab == which,
+            );
             if t.changed {
                 p.tab = which;
             }
             items.push(t.el);
         }
     }
-    if p.face.is_some() && p.tab == PartTab::Interface {
-        let now = p.look.unwrap_or(app.view.face_look);
+    let mixer_tab = tab(ui, format!("part-{n}-tab-Mixer"), "Mixer", view.mixer_open);
+    if mixer_tab.changed {
+        view.mixer_open = !view.mixer_open;
+    }
+    items.push(mixer_tab.el);
+    let menu = &mut view.menu;
+    if p.face.is_some() && active_tab == PartTab::Interface {
+        let now = p.look.unwrap_or(view.face_look);
         let at = Presentation::ALL.iter().position(|l| *l == now);
         let label = at
             .and_then(|a| Presentation::LABELS.get(a))

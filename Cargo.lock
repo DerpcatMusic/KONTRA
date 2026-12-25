@@ -1968,6 +1968,8 @@ dependencies = [
  "kontra-ui-model",
  "kontra-ui-pictures",
  "morf",
+ "morf-kit",
+ "morf-kit-controls",
  "png",
 ]
 

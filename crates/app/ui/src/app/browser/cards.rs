@@ -311,7 +311,18 @@ pub(super) fn presets(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         }
         Arc::clone(&cache.shown)
     };
-    let loaded: Vec<&str> = app.parts.iter().map(|p| p.name.as_str()).collect();
+    let loaded_presets: Vec<usize> = app
+        .parts
+        .iter()
+        .filter(|p| p.library == l.name)
+        .filter_map(|p| p.preset)
+        .collect();
+    let loaded_paths: Vec<&str> = app
+        .parts
+        .iter()
+        .filter(|p| p.preset.is_none() && (p.library.is_empty() || p.library == l.name))
+        .map(|p| p.name.as_str())
+        .collect();
 
     if v.reveal
         && let Some(s) = v.picked.filter(|p| p.0 == lib).and_then(|p| shown.get(p.1))
@@ -429,8 +440,8 @@ pub(super) fn presets(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
             let id = format!("preset-{n}");
             let at = (lib, n);
             let path = l.presets.get(n).map_or("", String::as_str);
-            let file = path.rsplit('/').next().unwrap_or(path);
-            let on = loaded.contains(&file) || v.picked == Some(at);
+            let on =
+                loaded_presets.contains(&n) || loaded_paths.contains(&path) || v.picked == Some(at);
             let busy = loading && v.picked == Some(at);
             let place = if !busy && !query.is_empty() {
                 s.crumbs.join(" \u{203a} ")
@@ -796,4 +807,60 @@ pub(crate) fn cover(
         }
     }
     Some(img)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::{App, Library, Part};
+
+    #[test]
+    fn loaded_preset_matching_distinguishes_duplicate_filenames_across_paths_and_libraries() {
+        let app = App {
+            libraries: vec![
+                Library {
+                    name: "Strings".into(),
+                    presets: vec!["FolderA/Init.nki".into(), "FolderB/Init.nki".into()],
+                    ..Library::default()
+                },
+                Library {
+                    name: "Brass".into(),
+                    presets: vec!["FolderA/Init.nki".into()],
+                    ..Library::default()
+                },
+            ],
+            parts: vec![Part {
+                name: "Init.nki".into(),
+                library: "Strings".into(),
+                preset: Some(0),
+                ..Part::default()
+            }],
+            ..App::default()
+        };
+        let check = |lib: usize, n: usize| {
+            let l = &app.libraries[lib];
+            let loaded_presets: Vec<usize> = app
+                .parts
+                .iter()
+                .filter(|p| p.library == l.name)
+                .filter_map(|p| p.preset)
+                .collect();
+            let loaded_paths: Vec<&str> = app
+                .parts
+                .iter()
+                .filter(|p| p.preset.is_none() && (p.library.is_empty() || p.library == l.name))
+                .map(|p| p.name.as_str())
+                .collect();
+            let path = l.presets[n].as_str();
+            loaded_presets.contains(&n) || loaded_paths.contains(&path)
+        };
+        assert!(check(0, 0), "exact (library, preset) match must be loaded");
+        assert!(
+            !check(0, 1),
+            "different subfolder with identical bare filename must NOT match"
+        );
+        assert!(
+            !check(1, 0),
+            "different library with identical path/filename must NOT match"
+        );
+    }
 }

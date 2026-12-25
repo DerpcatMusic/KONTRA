@@ -14,6 +14,8 @@ kontra-library = { path = "../library" }
 kontra-ui-model = { path = "../../model/ui-model" }
 kontra-ui-pictures = { path = "../ui-pictures" }
 morf = { workspace = true }
+morf-kit = { workspace = true }
+morf-kit-controls = { workspace = true }
 
 [dev-dependencies]
 png = "0.18"

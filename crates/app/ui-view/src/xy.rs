@@ -124,9 +124,10 @@ pub(super) fn draw(
     let px = |v: f64| (v * s).round();
     let fill_rgba = |x: f64, y: f64, w: f64, h: f64, c: model::Rgba| {
         place_at(
-            block(px(x + w) - px(x), px(y + h) - px(y))
-                .radius(0.)
-                .fill(super::color(c)),
+            morf_kit::plate(super::color(c), [])
+                .w(px(x + w) - px(x))
+                .h(px(y + h) - px(y))
+                .radius(0.),
             px(x) as f32,
             px(y) as f32,
         )

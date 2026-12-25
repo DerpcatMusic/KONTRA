@@ -860,10 +860,11 @@ fn unified_and_separated_library_views_filter_and_sort_cleanly() {
 
     // Sort and filter live in one funnel menu: "Sort by" then "Show".
     click(&mut ui, &mut app, "filter");
-    click(&mut ui, &mut app, "filter/0/1");
+    click(&mut ui, &mut app, "filter:2");
     assert_eq!(app.view.sort, app::LibrarySort::NameDesc);
-    // It stays open across picks: the filter section is still there.
-    click(&mut ui, &mut app, "filter/1/1");
+    // Picking closes the shared action_menu; reopen it to select a Show filter.
+    click(&mut ui, &mut app, "filter");
+    click(&mut ui, &mut app, "filter:7");
     assert_eq!(app.view.library_filter, app::LibraryFilter::Playable);
     app.view.sort = app::LibrarySort::NameAsc;
     app.view.menu = None;

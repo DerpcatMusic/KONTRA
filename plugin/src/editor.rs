@@ -5,8 +5,8 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use kontra_host::browser::Browser;
@@ -18,12 +18,14 @@ use kontra_ui::app::{self, Action, App, Face, Part};
 use kontra_ui::input::{self, Set};
 use kontra_ui::{Pictures, layout};
 use kontra_ui_model::Interface;
+use moose::core::EditorGate;
 use moose::core::editor::{Editor, PluginContext, RawWindowHandle};
 use moose::prelude::*;
-use morf_kit_shell::{Pages, ShellHost, ShellModal, ShellPage, ShellWindows};
+use morf_kit_shell::{Chord, Pages, ShellHost, ShellModal, ShellPage, ShellWindows, Shortcuts};
 
+use crate::lock;
 use crate::readout::Readout;
-use crate::{KontraParams, P, Request, lock};
+use crate::{KontraParams, P, Request};
 
 /// Report lines kept; older ones scroll away.
 const REPORT: usize = 200;
@@ -114,6 +116,7 @@ impl PartView {
                 let _ = patch.apply(&mut tree);
             }
         }
+        #[cfg(test)]
         RESOLVES.fetch_add(1, Ordering::Relaxed);
         let all = 0..tree.widgets.len();
         layout::resolve(&mut tree, all);
@@ -1672,6 +1675,7 @@ fn face_resolved(
     path: Option<PathBuf>,
     wake: Option<&Arc<dyn Fn() + Send + Sync>>,
 ) -> Face {
+    #[cfg(test)]
     FACES.fetch_add(1, Ordering::Relaxed);
     Face {
         tree,
@@ -1682,7 +1686,9 @@ fn face_resolved(
 }
 
 /// Library faces built and trees laid out in this process, for probes.
+#[cfg(test)]
 static FACES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
 static RESOLVES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// `tree` laid out.
@@ -2102,9 +2108,33 @@ fn percent(scale: u32) -> u32 {
     }
 }
 
-fn host_bounds() -> morf::HostBounds {
-    host_bounds_for_scale(100)
+/// Sane monitor work-area ceiling for scaled minimum window sizes so high UI
+/// scales (e.g. 200%) stay comfortably within a 1080p work area.
+const MAX_SCALED_MIN: (u32, u32) = (1720, 980);
+
+/// Keyboard commands owned by [`KontraView`]; idle Space passes through to the DAW transport.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EditorCommand {
+    Dismiss,
+    Undo,
+    Redo,
+    Delete,
+    NavUp,
+    NavDown,
+    NavLeft,
+    NavRight,
 }
+
+const SHORTCUTS: Shortcuts<EditorCommand> = Shortcuts::new(&[
+    (morf::Key::Escape, Chord::Any, EditorCommand::Dismiss),
+    (morf::Key::Delete, Chord::Plain, EditorCommand::Delete),
+    (morf::Key::Backspace, Chord::Plain, EditorCommand::Delete),
+    (morf::Key::Up, Chord::Plain, EditorCommand::NavUp),
+    (morf::Key::Down, Chord::Plain, EditorCommand::NavDown),
+    (morf::Key::Left, Chord::Plain, EditorCommand::NavLeft),
+    (morf::Key::Right, Chord::Plain, EditorCommand::NavRight),
+])
+.history(EditorCommand::Undo, EditorCommand::Redo);
 
 fn host_bounds_for_scale(pct: u32) -> morf::HostBounds {
     let min = if crate::single::active().is_some() {
@@ -2117,12 +2147,25 @@ fn host_bounds_for_scale(pct: u32) -> morf::HostBounds {
     morf::HostBounds::new(default, min)
 }
 
-fn scaled_min(pct: u32) -> (u32, u32) {
+fn scaled_min_for(base: (u32, u32), pct: u32) -> (u32, u32) {
     let s = f64::from(percent(pct)) / 100.;
     (
-        ((f64::from(MIN.0) * s).ceil() as u32).max(MIN.0),
-        ((f64::from(MIN.1) * s).ceil() as u32).max(MIN.1),
+        ((f64::from(base.0) * s).ceil() as u32)
+            .max(base.0)
+            .min(MAX_SCALED_MIN.0),
+        ((f64::from(base.1) * s).ceil() as u32)
+            .max(base.1)
+            .min(MAX_SCALED_MIN.1),
     )
+}
+
+fn scaled_min(pct: u32) -> (u32, u32) {
+    let base = if crate::single::active().is_some() {
+        SINGLE_MIN
+    } else {
+        MIN
+    };
+    scaled_min_for(base, pct)
 }
 
 fn saved_scale_percent(params: &KontraParams) -> u32 {
@@ -2261,6 +2304,18 @@ pub(crate) struct KontraView {
     /// Whether this view has handed `ctx.tasks::<Tick>()` to `Shared` yet.
     tasks_installed: bool,
     surfaces: ShellWindows<Dialog>,
+    /// Tracks whether a text field held focus on the previous frame for `View::claims_key`.
+    text_focused: bool,
+    /// Standalone dirty-patch close confirmation sheet is showing.
+    confirm_close: bool,
+    /// User explicitly confirmed discarding unsaved edits on close.
+    close_confirmed: bool,
+    /// Resting gate wired to the host editor waker for event-driven 0-Hz idle.
+    gate: Arc<EditorGate>,
+    /// Last progress watermark observed while loading/scanning with suspended audio.
+    last_progress: Option<u64>,
+    /// Throttle timestamp for waking background ticks during active loads/scans.
+    last_pump: Option<Instant>,
 }
 
 impl KontraView {
@@ -2287,6 +2342,10 @@ impl KontraView {
         let picture_wake: Arc<dyn Fn() + Send + Sync> = {
             let p = Arc::clone(params);
             Arc::new(move || p.shared.wake_editor())
+        };
+        let gate = {
+            let p = Arc::clone(params);
+            Arc::new(EditorGate::new(move || p.shared.wake_editor()))
         };
         let pct = percent(zoom.load(Ordering::Acquire));
         let bounds = moose_morf::EditorBoundsHandle::with_min_size(MIN);
@@ -2324,7 +2383,47 @@ impl KontraView {
             player_gen: 0,
             tasks_installed: false,
             surfaces,
+            text_focused: false,
+            confirm_close: false,
+            close_confirmed: false,
+            gate,
+            last_progress: None,
+            last_pump: None,
         }
+    }
+
+    /// Whether any loaded part has unsaved preset modifications or live Editor edits.
+    fn has_unsaved_edits(&self) -> bool {
+        self.kept.app.parts.iter().any(|part| {
+            part.modified
+                || part
+                    .editor
+                    .as_ref()
+                    .is_some_and(|ed| ed.delta_count > 0 || ed.override_count > 0)
+        })
+    }
+
+    fn confirm_close_sheet(&mut self, ui: &mut morf::Ui) -> morf::El {
+        let keep = kontra_design::button(ui, "confirm-close-keep", "Keep Editing", false);
+        let discard = kontra_design::accent_button(ui, "confirm-close-discard", "Discard & Close");
+        if keep.changed {
+            self.confirm_close = false;
+        }
+        if discard.changed {
+            self.close_confirmed = true;
+            self.confirm_close = false;
+        }
+        let body = kontra_design::vgroup([
+            kontra_design::dim_body(
+                "One or more loaded patches have unsaved edits. Keep editing, or discard changes and close?",
+            ),
+            kontra_design::hstrip([morf::prelude::spacer(), keep.el, discard.el]),
+        ]);
+        let sheet = kontra_design::sheet(ui, "confirm-close", "Unsaved changes", body);
+        if sheet.changed {
+            self.confirm_close = false;
+        }
+        kontra_design::scrim_backdrop(sheet.el).overlay()
     }
 
     /// Takes over what was changed in Settings, and what it asks for.
@@ -2332,12 +2431,19 @@ impl KontraView {
         let mut dialog = self.surfaces.pages();
         if dialog.open {
             let (from, to) = (&dialog.app, &mut self.kept.app);
-            to.view.face_scale = from.view.face_scale;
-            to.view.face_look = from.view.face_look;
-            to.midi_thru = from.midi_thru;
-            to.next_channel = from.next_channel;
-            to.own_output = from.own_output;
-            self.look_dirty = true;
+            let changed = to.view.face_scale != from.view.face_scale
+                || to.view.face_look != from.view.face_look
+                || to.midi_thru != from.midi_thru
+                || to.next_channel != from.next_channel
+                || to.own_output != from.own_output;
+            if changed {
+                to.view.face_scale = from.view.face_scale;
+                to.view.face_look = from.view.face_look;
+                to.midi_thru = from.midi_thru;
+                to.next_channel = from.next_channel;
+                to.own_output = from.own_output;
+                self.look_dirty = true;
+            }
         }
         std::mem::take(&mut dialog.actions)
     }
@@ -2417,9 +2523,36 @@ impl morf::host::View for KontraView {
         let start = Instant::now();
         kontra_design::use_fonts(ui);
         let dialog_actions = self.absorb_dialog();
-        // Escape closes the open menu or sheet when no field holds it.
-        if !self.surfaces.covers() && ui.shortcuts().iter().any(|k| k.key == morf::Key::Escape) {
-            self.kept.app.view.dismiss();
+        let mut shortcut_actions = Vec::new();
+        for cmd in SHORTCUTS.pressed(ui) {
+            match cmd {
+                EditorCommand::Dismiss => {
+                    if self.confirm_close {
+                        self.confirm_close = false;
+                    } else if !self.surfaces.covers() {
+                        self.kept.app.view.dismiss();
+                    }
+                }
+                EditorCommand::Undo if !self.surfaces.covers() && !self.confirm_close => {
+                    if let Some(idx) = self.kept.app.parts.iter().position(|part| {
+                        part.open
+                            && part.tab == app::PartTab::Editor
+                            && part.editor.as_ref().is_some_and(|ed| ed.can_undo)
+                    }) {
+                        shortcut_actions.push(Action::Undo(idx));
+                    }
+                }
+                EditorCommand::Redo if !self.surfaces.covers() && !self.confirm_close => {
+                    if let Some(idx) = self.kept.app.parts.iter().position(|part| {
+                        part.open
+                            && part.tab == app::PartTab::Editor
+                            && part.editor.as_ref().is_some_and(|ed| ed.can_redo)
+                    }) {
+                        shortcut_actions.push(Action::Redo(idx));
+                    }
+                }
+                _ => {}
+            }
         }
         if std::mem::take(&mut self.cancelled) {
             for part in &mut self.kept.app.parts {
@@ -2564,6 +2697,7 @@ impl morf::host::View for KontraView {
         let buttons_changed = self.buttons.replace(held) != Some(held);
         let mut all_actions = response.changed;
         all_actions.extend(dialog_actions);
+        all_actions.extend(shortcut_actions);
         let actions_non_empty = !all_actions.is_empty();
         if buttons_changed || actions_non_empty {
             p.shared.wake_editor();
@@ -2840,18 +2974,52 @@ impl morf::host::View for KontraView {
                 self.look = now;
             }
         }
-        match self.show_dialog(ui) {
+        let root = match self.show_dialog(ui) {
             Some(over) => morf::stack![response.el, over].full(),
             None => response.el,
+        };
+        self.text_focused = ui.focus_is_text();
+        if self.confirm_close {
+            if !self.has_unsaved_edits() {
+                self.confirm_close = false;
+                return root;
+            }
+            let prompt = self.confirm_close_sheet(ui);
+            return morf::stack![root.disabled(), prompt].full();
         }
+        root
     }
 
-    // Only events draw: a change the tick or the view marked, or a picture
-    // that arrived. Nothing polled asks for frames, so nothing stuck spins them.
+    // Only events draw: a change the tick or the view marked, a picture that
+    // arrived, or live progress while an active load/scan is running.
+    // Idle open editors genuinely sit at 0 Hz with zero background polling threads.
     fn changed(&mut self) -> bool {
-        self.p.shared.dirty.swap(false, Ordering::AcqRel)
+        let shared = &self.p.shared;
+        let active_bg = shared.loading() || shared.scanning.load(Ordering::Acquire);
+        if active_bg {
+            let now = Instant::now();
+            if self
+                .last_pump
+                .is_none_or(|prev| now.duration_since(prev) >= ACTIVE_PUMP_INTERVAL)
+            {
+                self.last_pump = Some(now);
+                pump_suspended_work(shared, &mut self.last_progress);
+            }
+        } else {
+            self.last_progress = None;
+            self.last_pump = None;
+        }
+        shared.dirty.swap(false, Ordering::AcqRel)
             | kontra_ui::pictures::arrived()
             | self.surfaces.changed()
+    }
+
+    fn wants_frame(&self) -> bool {
+        self.p.shared.loading() || self.p.shared.scanning.load(Ordering::Acquire)
+    }
+
+    fn after_frame(&mut self, _ui: &mut morf::Ui) {
+        self.gate.rest(!self.wants_frame());
     }
 
     // When hidden, skip all pure pointer hover completely.
@@ -2869,6 +3037,7 @@ impl morf::host::View for KontraView {
         let app = &self.kept.app;
         if app.view.menu.is_some()
             || self.surfaces.covers()
+            || self.confirm_close
             || ui.files().is_some()
             || self.dragging.is_some()
             || !ui.last_buttons().is_empty()
@@ -2893,10 +3062,44 @@ impl morf::host::View for KontraView {
         self.p.shared.wake_editor();
     }
 
+    fn claims_key(&self, key: &morf::Key, mods: morf::Mods) -> bool {
+        if self.text_focused {
+            return matches!(
+                key,
+                morf::Key::Char(_)
+                    | morf::Key::Space
+                    | morf::Key::Backspace
+                    | morf::Key::Delete
+                    | morf::Key::Enter
+                    | morf::Key::Escape
+                    | morf::Key::Left
+                    | morf::Key::Right
+                    | morf::Key::Up
+                    | morf::Key::Down
+                    | morf::Key::Home
+                    | morf::Key::End
+            );
+        }
+        SHORTCUTS.command(*key, mods).is_some()
+    }
+
+    fn on_close_requested(&mut self) -> bool {
+        if !self.p.shared.standalone.load(Ordering::Acquire) {
+            return true;
+        }
+        if self.close_confirmed || !self.has_unsaved_edits() {
+            self.confirm_close = false;
+            return true;
+        }
+        self.confirm_close = true;
+        self.p.shared.wake_editor();
+        false
+    }
+
     // A resized window reflows: the browser and rack share the room, and
     // text and controls keep the interface scale.
     fn host_bounds(&self) -> Option<morf::HostBounds> {
-        Some(host_bounds())
+        Some(host_bounds_for_scale(self.zoom.load(Ordering::Acquire)))
     }
 
     fn user_scale_override(&self) -> Option<f32> {
@@ -2908,98 +3111,35 @@ impl morf::host::View for KontraView {
     }
 }
 
-/// Keeps scans, loads and UI requests moving while the host has audio
-/// suspended (no ticks): every [`IDLE_POLL`] it wakes the tick when work is
-/// waiting, and the editor when a load's progress shows a new number.
-const IDLE_POLL: Duration = Duration::from_millis(250);
+/// Minimum interval between suspended-audio tick nudges while a load or scan
+/// is actively running; zero wakeups occur while idle.
+const ACTIVE_PUMP_INTERVAL: Duration = Duration::from_millis(100);
 
-/// Atomic + condvar stop handle for `kontra-editor-poll` so
-/// `KontraEditor::close()` cancels and joins immediately without blocking on
-/// a synchronous `Tick::run`.
-pub(crate) struct PollStop {
-    stopping: AtomicBool,
-    state: Mutex<bool>,
-    cv: Condvar,
-}
-
-impl PollStop {
-    pub(crate) fn new() -> Self {
-        Self {
-            stopping: AtomicBool::new(false),
-            state: Mutex::new(false),
-            cv: Condvar::new(),
+/// Event/push-driven wakeup for suspended-audio hosts: nudges the coalescing
+/// task pool only when work is queued, a scan is active, or a load is running,
+/// and wakes the editor only when visible load progress advances.
+fn pump_suspended_work(shared: &crate::Shared, last_progress: &mut Option<u64>) {
+    let loading = shared.loading();
+    let scanning = shared.scanning.load(Ordering::Acquire);
+    let pending = shared.pending_tick.load(Ordering::Acquire) || shared.has_pending_work();
+    if pending || scanning || loading {
+        if shared.has_tasks.load(Ordering::Acquire) {
+            shared.wake_tick();
+        } else {
+            shared.pending_tick.store(true, Ordering::Release);
         }
     }
-
-    pub(crate) fn stop(&self) {
-        self.stopping.store(true, Ordering::Release);
-        *lock(&self.state) = true;
-        self.cv.notify_all();
-    }
-
-    pub(crate) fn is_stopping(&self) -> bool {
-        self.stopping.load(Ordering::Acquire)
-    }
-
-    fn wait_timeout(&self, timeout: Duration) -> bool {
-        if self.is_stopping() {
-            return true;
+    if loading {
+        let progress = shared.progress.snapshot();
+        let visible = ((progress.stage as u64) << 56)
+            | (u64::from(progress.percent) << 48)
+            | (progress.bytes / 1_000_000).min((1 << 48) - 1);
+        if last_progress.replace(visible) != Some(visible) {
+            shared.wake_editor();
         }
-        let guard = lock(&self.state);
-        if *guard || self.is_stopping() {
-            return true;
-        }
-        let (guard, _) = self
-            .cv
-            .wait_timeout_while(guard, timeout, |stopped| !*stopped)
-            .unwrap_or_else(PoisonError::into_inner);
-        *guard || self.is_stopping()
+    } else {
+        *last_progress = None;
     }
-}
-
-/// `None` when the OS refuses a thread: the editor still opens, and only
-/// moves on with the host's ticks. Never invokes `Tick::run` directly — only
-/// wakes the serialized task pool (or leaves `pending_tick` latched until a
-/// spawner arrives).
-fn idle_poll(params: Arc<KontraParams>) -> Option<(Arc<PollStop>, std::thread::JoinHandle<()>)> {
-    let stop = Arc::new(PollStop::new());
-    let worker_stop = Arc::clone(&stop);
-    let thread = std::thread::Builder::new()
-        .name("kontra-editor-poll".into())
-        .spawn(move || {
-            let mut previous = u64::MAX;
-            let mut wait = Duration::from_millis(20);
-            while !worker_stop.wait_timeout(wait) {
-                wait = IDLE_POLL;
-                if worker_stop.is_stopping() {
-                    break;
-                }
-                let shared = &params.shared;
-                if shared.pending_tick.load(Ordering::Acquire)
-                    || shared.has_pending_work()
-                    || shared.scanning.load(Ordering::Acquire)
-                    || shared.loading()
-                {
-                    if shared.has_tasks.load(Ordering::Acquire) {
-                        shared.wake_tick();
-                    } else {
-                        shared.pending_tick.store(true, Ordering::Release);
-                    }
-                }
-                if worker_stop.is_stopping() {
-                    break;
-                }
-                let progress = shared.progress.snapshot();
-                let visible = ((progress.stage as u64) << 56)
-                    | (u64::from(progress.percent) << 48)
-                    | (progress.bytes / 1_000_000).min((1 << 48) - 1);
-                if shared.loading() && std::mem::replace(&mut previous, visible) != visible {
-                    shared.wake_editor();
-                }
-            }
-        })
-        .ok()?;
-    Some((stop, thread))
 }
 
 /// KONTRA's moose editor: a [`moose_morf::PluginEditor`] running
@@ -3026,17 +3166,17 @@ fn face_needs_hover(tree: &kontra_ui_model::Interface) -> bool {
 }
 
 /// [`KontraView`], plus what the window's life means to the plugin (the
-/// folder picker's parent and the idle poll).
+/// folder picker's parent and event-driven wakeups for suspended-audio hosts).
 pub(crate) struct KontraEditor<E: Editor = moose_morf::PluginEditor> {
     inner: E,
     params: Arc<KontraParams>,
-    poll: Option<(Arc<PollStop>, std::thread::JoinHandle<()>)>,
+    last_progress: Option<u64>,
 }
 
 impl<E: Editor> KontraEditor<E> {
-    fn ensure_poll(&mut self, opened: bool) -> bool {
-        if opened && self.poll.is_none() {
-            self.poll = idle_poll(Arc::clone(&self.params));
+    fn pump_on_open(&mut self, opened: bool) -> bool {
+        if opened {
+            pump_suspended_work(&self.params.shared, &mut self.last_progress);
         }
         opened
     }
@@ -3089,11 +3229,19 @@ impl<E: Editor> Editor for KontraEditor<E> {
         fn set_wayland_sync(&mut self, sync: bool);
         fn set_wayland_transient(&mut self, handle: &str) -> bool;
         fn set_wayland_activation_token(&mut self, token: &str) -> bool;
-        fn on_timer(&mut self);
         fn on_host_key(&mut self, event: moose::core::HostKeyEvent) -> bool;
-        fn idle(&mut self);
         fn state_changed(&mut self);
         fn screenshot(&mut self, params: Arc<dyn Params>) -> Option<(Vec<u8>, u32, u32)>;
+    }
+
+    fn on_timer(&mut self) {
+        pump_suspended_work(&self.params.shared, &mut self.last_progress);
+        self.inner.on_timer();
+    }
+
+    fn idle(&mut self) {
+        pump_suspended_work(&self.params.shared, &mut self.last_progress);
+        self.inner.idle();
     }
 
     fn open_floating_x11(
@@ -3103,7 +3251,7 @@ impl<E: Editor> Editor for KontraEditor<E> {
         closed: Arc<dyn Fn() + Send + Sync>,
     ) -> bool {
         let opened = self.inner.open_floating_x11(context, title, closed);
-        self.ensure_poll(opened)
+        self.pump_on_open(opened)
     }
 
     fn open_floating_wayland(
@@ -3113,7 +3261,7 @@ impl<E: Editor> Editor for KontraEditor<E> {
         closed: Arc<dyn Fn() + Send + Sync>,
     ) -> bool {
         let opened = self.inner.open_floating_wayland(context, title, closed);
-        self.ensure_poll(opened)
+        self.pump_on_open(opened)
     }
 
     fn open(&mut self, parent: RawWindowHandle, context: PluginContext) {
@@ -3129,15 +3277,12 @@ impl<E: Editor> Editor for KontraEditor<E> {
             _ => {}
         }
         self.inner.open(parent, context);
-        self.ensure_poll(self.inner.is_open());
+        self.pump_on_open(self.inner.is_open());
     }
 
     fn close(&mut self) {
         self.params.shared.folder.cancel_for_editor_close();
-        if let Some((stop, thread)) = self.poll.take() {
-            stop.stop();
-            drop(thread.join());
-        }
+        self.last_progress = None;
         self.inner.close();
     }
 }
@@ -3194,7 +3339,7 @@ pub fn editor(params: Arc<KontraParams>) -> Box<dyn Editor> {
     Box::new(KontraEditor {
         inner,
         params,
-        poll: None,
+        last_progress: None,
     })
 }
 
@@ -4699,7 +4844,7 @@ mod tests {
         let mut editor = KontraEditor {
             inner: SpyEditor::default(),
             params: Arc::clone(&params),
-            poll: None,
+            last_progress: None,
         };
         {
             let dyn_ed: &mut dyn Editor = &mut editor;
@@ -4835,13 +4980,10 @@ mod tests {
         let mut editor = KontraEditor {
             inner: MinimalEditor::default(),
             params: Arc::clone(&params),
-            poll: None,
+            last_progress: None,
         };
         editor.open(RawWindowHandle::Win32(std::ptr::null_mut()), ctx);
-        assert!(editor.poll.is_some());
-        // Give `kontra-editor-poll` time to pass its initial 20 ms wait and hit
-        // the pending-work branch while `rack` is still locked.
-        std::thread::sleep(Duration::from_millis(45));
+        editor.on_timer();
 
         let t0 = Instant::now();
         editor.close();
@@ -4853,7 +4995,7 @@ mod tests {
         assert!(!editor.inner.open);
         assert!(
             params.shared.pending_tick.load(Ordering::Acquire),
-            "poll thread must latch pending_tick instead of running Tick synchronously"
+            "suspended-work pump must latch pending_tick instead of running Tick synchronously"
         );
     }
 
@@ -5108,6 +5250,202 @@ mod tests {
                 changed: true,
                 structural: true
             }
+        );
+    }
+
+    fn make_test_view(zoom_pct: u32) -> (Arc<KontraParams>, Arc<AtomicU32>, KontraView) {
+        let params = Arc::new(KontraParams::new());
+        let store: Arc<dyn Params> = Arc::clone(&params) as _;
+        let ctx = PluginContext::from_closures(
+            moose::core::editor::ClosureBridge {
+                begin_edit: Box::new(|_| {}),
+                set_param: Box::new(|_, _| {}),
+                end_edit: Box::new(|_| {}),
+                request_resize: Box::new(|_, _| false),
+                get_param: Box::new(|_| 0.),
+                get_param_plain: Box::new(|_| 0.),
+                format_param: Box::new(|_| String::new()),
+                get_meter: Box::new(|_| 0.),
+                get_state: Box::new(Vec::new),
+                set_state: Box::new(|_| {}),
+                transport: Box::new(|| None),
+            },
+            store,
+        );
+        let zoom = Arc::new(AtomicU32::new(zoom_pct));
+        let view = KontraView::new(&params, ctx, Arc::clone(&zoom));
+        (params, zoom, view)
+    }
+
+    #[test]
+    fn claims_key_claims_editor_shortcuts_and_passes_idle_space_to_daw() {
+        use morf::host::View as _;
+
+        let (_params, _zoom, mut view) = make_test_view(100);
+        let plain = morf::Mods::default();
+        let ctrl = morf::Mods {
+            ctrl: true,
+            ..morf::Mods::default()
+        };
+        let ctrl_shift = morf::Mods {
+            ctrl: true,
+            shift: true,
+            ..morf::Mods::default()
+        };
+
+        // Editor shortcuts must be claimed.
+        assert!(view.claims_key(&morf::Key::Escape, plain));
+        assert!(view.claims_key(&morf::Key::Char('z'), ctrl));
+        assert!(view.claims_key(&morf::Key::Char('z'), ctrl_shift));
+        assert!(view.claims_key(&morf::Key::Char('y'), ctrl));
+        assert!(view.claims_key(&morf::Key::Delete, plain));
+        assert!(view.claims_key(&morf::Key::Backspace, plain));
+        assert!(view.claims_key(&morf::Key::Up, plain));
+        assert!(view.claims_key(&morf::Key::Down, plain));
+        assert!(view.claims_key(&morf::Key::Left, plain));
+        assert!(view.claims_key(&morf::Key::Right, plain));
+
+        // Idle Spacebar MUST pass through to DAW transport.
+        assert!(
+            !view.claims_key(&morf::Key::Space, plain),
+            "idle Spacebar must pass through to DAW transport"
+        );
+        assert!(
+            !view.claims_key(&morf::Key::Char('a'), plain),
+            "unfocused plain letter must not be stolen from DAW"
+        );
+
+        // Focused text input claims Space and printable characters.
+        view.text_focused = true;
+        assert!(view.claims_key(&morf::Key::Space, plain));
+        assert!(view.claims_key(&morf::Key::Char('a'), plain));
+    }
+
+    #[test]
+    fn on_close_requested_vetoes_when_standalone_dirty_and_allows_when_clean_or_confirmed() {
+        use morf::host::View as _;
+
+        let (params, _zoom, mut view) = make_test_view(100);
+
+        // Clean standalone allows close immediately.
+        params.shared.standalone.store(true, Ordering::Release);
+        assert!(
+            view.on_close_requested(),
+            "clean standalone editor must allow close"
+        );
+
+        // Dirty patch (`part.modified = true`) vetoes close and arms confirmation prompt.
+        view.kept.app.parts.push(Part {
+            name: "Piano".into(),
+            modified: true,
+            ..Part::default()
+        });
+        assert!(
+            !view.on_close_requested(),
+            "dirty standalone patch must veto close"
+        );
+        assert!(view.confirm_close, "veto must show confirmation sheet");
+
+        // Live Editor delta edits also count as dirty.
+        view.kept.app.parts[0].modified = false;
+        view.kept.app.parts[0].editor = Some(kontra_protocol::edit::EditorSnapshot {
+            delta_count: 1,
+            ..Default::default()
+        });
+        view.confirm_close = false;
+        assert!(
+            !view.on_close_requested(),
+            "standalone Editor delta edits must veto close"
+        );
+
+        // Confirming discard allows close.
+        view.close_confirmed = true;
+        assert!(
+            view.on_close_requested(),
+            "confirmed discard must allow close"
+        );
+
+        // DAW plugin mode (`standalone == false`) never vetoes GUI window close.
+        view.close_confirmed = false;
+        view.confirm_close = false;
+        params.shared.standalone.store(false, Ordering::Release);
+        assert!(
+            view.on_close_requested(),
+            "DAW plugin window close must not be vetoed"
+        );
+    }
+
+    #[test]
+    fn scaled_min_clamps_within_1080p_and_host_bounds_uses_active_scale() {
+        use morf::host::View as _;
+
+        let min_200 = scaled_min(200);
+        assert!(
+            min_200.1 < 1080 && min_200.0 <= MAX_SCALED_MIN.0 && min_200.1 <= MAX_SCALED_MIN.1,
+            "scaled_min(200) must clamp within 1080p work area, got {min_200:?}"
+        );
+        assert_eq!(scaled_min_for(SINGLE_MIN, 100), SINGLE_MIN);
+        assert!(
+            scaled_min_for(SINGLE_MIN, 200).1 < 1080,
+            "single-kit 200% min must fit within 1080p"
+        );
+
+        let (_params, zoom, view) = make_test_view(150);
+        assert_eq!(
+            view.host_bounds(),
+            Some(host_bounds_for_scale(150)),
+            "KontraView::host_bounds must use active scale pct"
+        );
+        zoom.store(125, Ordering::Release);
+        assert_eq!(view.host_bounds(), Some(host_bounds_for_scale(125)));
+    }
+
+    #[test]
+    fn idle_view_sits_at_zero_hz_and_absorb_dialog_only_dirties_on_real_changes() {
+        use morf::host::View as _;
+
+        let (params, _zoom, mut view) = make_test_view(100);
+        // Idle open view must not spin `wants_frame()` or `changed()`.
+        params.shared.dirty.store(false, Ordering::Release);
+        assert!(!view.wants_frame(), "idle view must sit at 0 Hz");
+        assert!(
+            !view.changed(),
+            "idle view must not report spurious changes"
+        );
+        let mut ui = kontra_ui::ui();
+        view.after_frame(&mut ui);
+        assert!(view.gate.is_resting(), "idle view must rest EditorGate");
+
+        // Active scan requests frames only while scanning, then returns to 0 Hz.
+        params.shared.scanning.store(true, Ordering::Release);
+        assert!(view.wants_frame());
+        params.shared.scanning.store(false, Ordering::Release);
+        assert!(!view.wants_frame());
+
+        // `absorb_dialog()` must NOT mark `look_dirty` on unchanged frames while open.
+        view.look_dirty = false;
+        {
+            let mut dialog = view.surfaces.pages();
+            dialog.open = true;
+            dialog.app.view.face_scale = view.kept.app.view.face_scale;
+            dialog.app.view.face_look = view.kept.app.view.face_look;
+            dialog.app.midi_thru = view.kept.app.midi_thru;
+            dialog.app.next_channel = view.kept.app.next_channel;
+            dialog.app.own_output = view.kept.app.own_output;
+        }
+        let _ = view.absorb_dialog();
+        assert!(
+            !view.look_dirty,
+            "unchanged open ShellWindows must not set look_dirty every frame"
+        );
+        {
+            let mut dialog = view.surfaces.pages();
+            dialog.app.midi_thru = !view.kept.app.midi_thru;
+        }
+        let _ = view.absorb_dialog();
+        assert!(
+            view.look_dirty,
+            "actual Settings change must set look_dirty"
         );
     }
 }

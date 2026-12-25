@@ -810,11 +810,14 @@ pub fn view(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
     } else {
         mixer::fx_popup(ui, app, fx_just_opened, had_menu, &mut out)
     };
-    let show_keyboard = !app.single || app.single_keyboard;
+    let pinned_keyboard = app.single && app.single_keyboard;
+    let show_keyboard = pinned_keyboard || (!app.single && !app.view.keyboard_hidden);
     if show_keyboard {
-        let keyboard = keys(ui, app, rack_w, &mut out, app.single && app.single_keyboard);
-        column.push(rule());
-        column.push(on_plane(Role::Group, keyboard.shrink(0)).id("keyboard-bar"));
+        let keyboard = keys(ui, app, rack_w, &mut out, pinned_keyboard);
+        if pinned_keyboard || !app.view.keyboard_hidden {
+            column.push(rule());
+            column.push(on_plane(Role::Group, keyboard.shrink(0)).id("keyboard-bar"));
+        }
     }
     middle.push(
         col(column)
@@ -1089,9 +1092,9 @@ fn header(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         "browser",
         Icon::Sidebar,
         "Browser",
-        !app.view.browser_hidden && !app.single,
+        !app.view.browser_hidden,
     );
-    if side.changed && !app.single {
+    if side.changed {
         app.view.browser_hidden = !app.view.browser_hidden;
     }
     let s = app.stats;
@@ -1204,18 +1207,9 @@ fn header(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     if panic.changed {
         out.push(Action::Panic);
     }
-    let brand = if app.single && !app.title.is_empty() {
-        app.title.as_str()
-    } else {
-        "KONTRA"
-    };
     let mut items = vec![
-        if app.single {
-            spacer().w(0.).shrink(0)
-        } else {
-            side.el
-        },
-        morf_kit::label(&kontra_design::kit(), brand)
+        side.el,
+        morf_kit::label(&kontra_design::kit(), "KONTRA")
             .ty(morf_kit::Type::Label)
             .face(morf_kit::Face::Brand)
             .tone(Tone::Ink)
@@ -1312,8 +1306,7 @@ fn keys(ui: &mut Ui, app: &mut App, width: f64, out: &mut Vec<Action>, pinned: b
     if !pinned && v.keyboard_hidden {
         return spacer().h(0);
     }
-    let low = 12 * v.octave.clamp(0, 5) as u8;
-    let range = (low, (low + 12 * octaves - 1).min(127));
+    let range = keyboard_range(v.octave, octaves);
     let span = format!("{} – {}", note_name(range.0), note_name(range.1));
     let focused = browser::focused(&app.parts).and_then(|n| app.parts.get(n));
     let face = focused.and_then(|p| p.face.as_ref());
@@ -1409,10 +1402,71 @@ fn keys(ui: &mut Ui, app: &mut App, width: f64, out: &mut Vec<Action>, pinned: b
     htight([bend.el, wheel.el, bed.el, side]).pad((SPACE, TIGHT))
 }
 
+fn keyboard_range(octave: i8, octaves: u8) -> (u8, u8) {
+    let span = u16::from(octaves.clamp(1, 10)) * 12;
+    let max_low = ((128u16.saturating_sub(span)) / 12) * 12;
+    let wanted_low = u16::from(octave.clamp(0, 5) as u8) * 12;
+    let low = wanted_low.min(max_low);
+    let high = (low + span - 1).min(127);
+    (low as u8, high as u8)
+}
+
 fn db(v: f64) -> String {
     if v <= -60. {
         "-inf dB".into()
     } else {
         format!("{v:.1} dB")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use morf::{Input, Size as ViewSize};
+
+    #[test]
+    fn keyboard_range_shifts_low_left_on_ultrawide_without_truncating_above_127() {
+        // 10 octaves on an ultrawide monitor at high octave offset must shift `low` left
+        // to keep all 120 keys instead of truncating at 127.
+        for octave in 0..=5 {
+            for octaves in 3..=10 {
+                let (lo, hi) = keyboard_range(octave, octaves);
+                assert_eq!(
+                    lo % 12,
+                    0,
+                    "low note must stay C-aligned for ({octave}, {octaves})"
+                );
+                assert!(hi <= 127, "high note {hi} must stay within MIDI 0..=127");
+                assert_eq!(
+                    u16::from(hi) - u16::from(lo) + 1,
+                    u16::from(octaves) * 12,
+                    "ultrawide keyboard ({octave}, {octaves}) must preserve full octave span"
+                );
+            }
+        }
+        assert_eq!(keyboard_range(5, 10), (0, 119));
+        assert_eq!(keyboard_range(5, 6), (48, 119));
+    }
+
+    #[test]
+    fn hidden_keyboard_omits_keyboard_bar_from_tree() {
+        let mut ui = crate::ui();
+        let mut app = App {
+            width: 1180.,
+            ..App::default()
+        };
+        app.view.keyboard_hidden = true;
+        let r = view(&mut ui, &mut app);
+        ui.frame(
+            r.el,
+            Some(ViewSize::new(1180., 780.)),
+            Input::default(),
+            1. / 60.,
+        )
+        .expect("frame renders");
+        assert!(
+            ui.rect("keyboard-bar").is_none(),
+            "keyboard-bar must not be emitted when keyboard_hidden is true"
+        );
     }
 }

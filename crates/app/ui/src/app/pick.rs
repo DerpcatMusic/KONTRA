@@ -12,7 +12,11 @@ pub(super) fn sheet(ui: &mut Ui, app: &mut App, pick: FilePick, out: &mut Vec<Ac
     if app.view.picking.as_ref() != Some(&pick) {
         app.view.pick_name.clear();
         app.view.picking = Some(pick.clone());
-        ui.focus("pick-name");
+        if pick.save {
+            ui.focus("pick-name");
+        } else if !pick.names.is_empty() {
+            ui.focus("pick-0");
+        }
     }
     let mut answer = None;
     let rows: Vec<El> = pick
@@ -71,4 +75,40 @@ pub(super) fn sheet(ui: &mut Ui, app: &mut App, pick: FilePick, out: &mut Vec<Ac
         app.view.picking = None;
     }
     r.el
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use morf::{Input, Size as ViewSize};
+
+    #[test]
+    fn open_mode_does_not_focus_nonexistent_pick_name() {
+        let mut ui = crate::ui();
+        let mut app = App {
+            width: 900.,
+            pick: Some(FilePick {
+                part: 0,
+                save: false,
+                names: vec!["Init".into(), "Lead".into()],
+            }),
+            ..App::default()
+        };
+        let r = super::super::view(&mut ui, &mut app);
+        ui.frame(
+            r.el,
+            Some(ViewSize::new(900., 600.)),
+            Input::default(),
+            1. / 60.,
+        )
+        .expect("frame");
+        assert!(
+            !ui.focused("pick-name"),
+            "Open mode must not focus nonexistent pick-name field"
+        );
+        assert!(
+            ui.focused("pick-0"),
+            "Open mode should focus first available row pick-0"
+        );
+    }
 }
