@@ -232,7 +232,7 @@ impl Osc {
     #[inline(always)]
     fn finish_mod_step(
         &mut self,
-        kind: u8,
+        kind: ModOscKind,
         s: f32,
         m: f64,
         (a, gain): (f32, f32),
@@ -241,22 +241,22 @@ impl Osc {
         self.last = s;
         let (a64, m32) = (f64::from(a), m as f32);
         let out = match kind {
-            MOD_FM_BY => gain * m32,
-            MOD_RING => s * (1.0 - a + RING * a * m32),
-            MOD_MIX => s + 2.0 * a * gain * m32,
-            MOD_BLEND => s + (gain * m32 - s) * a,
+            ModOscKind::FmBy => gain * m32,
+            ModOscKind::Ring => s * (1.0 - a + RING * a * m32),
+            ModOscKind::Mix => s + 2.0 * a * gain * m32,
+            ModOscKind::Blend => s + (gain * m32 - s) * a,
             _ => s,
         };
         let off_delta = match kind {
-            MOD_FM => hz * a64 * m,
-            MOD_FM_FB => FM_FEEDBACK * hz * a64 * f64::from(self.last),
+            ModOscKind::Fm => hz * a64 * m,
+            ModOscKind::FmFeedback => FM_FEEDBACK * hz * a64 * f64::from(self.last),
             _ => 0.0,
         };
-        if matches!(kind, MOD_FM | MOD_FM_FB) && off_delta != 0.0 && off_delta.is_finite() {
+        if off_delta != 0.0 && off_delta.is_finite() {
             let ro = self.offset + off_delta;
             self.offset = ro - ro.floor();
         }
-        let by = if kind == MOD_FM_BY {
+        let by = if kind == ModOscKind::FmBy {
             2.0 * hz * a64 * f64::from(self.last)
         } else {
             0.0
@@ -565,17 +565,6 @@ fn apply_fir(fa: f32, fc: f32, center: f32, tail: &mut [f32; 4], s: f32) -> f32 
         .algebraic_add(center.algebraic_mul(x2))
 }
 
-const MOD_OFF: u8 = 0;
-const MOD_FM: u8 = 1;
-const MOD_FM_BY: u8 = 2;
-const MOD_FM_FB: u8 = 3;
-const MOD_PM: u8 = 4;
-const MOD_PM_POST: u8 = 5;
-const MOD_PM_FB: u8 = 6;
-const MOD_RING: u8 = 7;
-const MOD_MIX: u8 = 8;
-const MOD_BLEND: u8 = 9;
-
 #[inline(always)]
 fn wave_at_table(table: Option<&'static [i16; crate::mod_waves::STEPS]>, phase: f64) -> f64 {
     let Some(table) = table else {
@@ -590,11 +579,6 @@ fn wave_at_table(table: Option<&'static [i16; crate::mod_waves::STEPS]>, phase: 
     };
     let f = at.fract();
     at_step(i) + (at_step(i + 1) - at_step(i)) * f
-}
-
-#[inline(always)]
-fn is_nonlinear_shaper(s: Shaper) -> bool {
-    matches!(s, Shaper::Saturate | Shaper::Fold | Shaper::Wrap)
 }
 
 fn simd_warp_spec(
@@ -678,183 +662,13 @@ fn simd_mod_kind(kind: ModOscKind) -> Option<u8> {
     })
 }
 
-/// Fast turns-based `(sin(2*pi*u), cos(2*pi*u))` polynomial for scalar fallback
-/// paths (zero `libm` calls, < 3e-7 error).
-#[inline(always)]
-fn sin_turns_fast_f32(u: f32) -> f32 {
-    let u = u - u.floor();
-    let t = if u < 0.25 {
-        u
-    } else if u < 0.75 {
-        0.5 - u
-    } else {
-        u - 1.0
-    };
-    let x = t * std::f32::consts::TAU;
-    let x2 = x * x;
-    let p = (-2.505_210_8e-8 * x2 + 2.755_731_9e-6) * x2 - 1.984_127e-4;
-    let p = (p * x2 + 8.333_333e-3) * x2 - 1.666_666_7e-1;
-    x * (p * x2 + 1.0)
-}
-
 #[inline(always)]
 fn sin_cos_turns_fast(u: f64) -> (f32, f32) {
     let f = (u - u.floor()) as f32;
-    (sin_turns_fast_f32(f), sin_turns_fast_f32(f + 0.25))
-}
-
-struct WarpedCtx<'a> {
-    main_s: [&'a [i16]; 4],
-    quad_s: [&'a [i16]; 4],
-    morph: f32,
-    blend: f32,
-    lofi: bool,
-    scale: f32,
-    gain: f32,
-    w1: Warp,
-    w2: Warp,
-    stretch: f64,
-    rate: f64,
-    phase_base: f64,
-    inv_period: f64,
-    cursor0: f64,
-    cursor_step: f64,
-    a: f32,
-    a64: f64,
-    mod_step: f64,
-    hz: f64,
-    wave_table: Option<&'static [i16; crate::mod_waves::STEPS]>,
-    fir_c: (f32, f32, f32),
-}
-
-/// Monomorphized inner loop for warped / ModOsc wavetable playback: hoists
-/// `osc.kind`, `quad.is_some()`, `fir`, `const_step`, `wave_table`, and
-/// `scale * gain` (for linear shapers) out of the per-sample loop while
-/// keeping `morph` fused onto the 4 Hermite taps.
-#[inline(always)]
-fn render_warped_kernel<
-    const MOD: u8,
-    const HAS_QUAD: bool,
-    const HAS_FIR: bool,
-    const CONST_STEP: bool,
->(
-    ctx: &WarpedCtx<'_>,
-    cursor_at: &impl Fn(u64) -> f64,
-    st: &mut Osc,
-    out: &mut [[f32; 2]],
-) {
-    let w1_warp = ctx.w1.shape != Shape::Off;
-    let w2_warp = ctx.w2.shape != Shape::Off;
-    let w1_shaper = ctx.w1.shaper != Shaper::Off;
-    let w2_shaper = ctx.w2.shaper != Shaper::Off;
-    let nonlinear = is_nonlinear_shaper(ctx.w1.shaper) || is_nonlinear_shaper(ctx.w2.shaper);
-    let (read_scale, post_gain) = if nonlinear {
-        (ctx.scale, ctx.gain)
-    } else {
-        (ctx.scale * ctx.gain, 1.0)
-    };
-    let (fa, fc, center) = ctx.fir_c;
-    let uses_mod_wave = !matches!(MOD, MOD_OFF | MOD_PM_FB | MOD_FM_FB);
-
-    for (i, frame) in out.iter_mut().enumerate() {
-        let cursor = if CONST_STEP {
-            ctx.cursor0 + ctx.cursor_step * i as f64
-        } else {
-            cursor_at(i as u64) * ctx.inv_period
-        };
-        let m = if uses_mod_wave {
-            wave_at_table(ctx.wave_table, st.phase)
-        } else {
-            0.0
-        };
-        let pm_pre = match MOD {
-            MOD_PM => ctx.a64 * m,
-            MOD_PM_FB => FEEDBACK * ctx.a64 * f64::from(st.last),
-            _ => 0.0,
-        };
-        let raw_p = if HAS_QUAD {
-            st.advance_stretch(cursor, ctx.stretch, ctx.stretch)
-                + ctx.phase_base
-                + st.offset
-                + pm_pre
-        } else {
-            cursor * ctx.rate + ctx.phase_base + st.offset + pm_pre
-        };
-        let p = (raw_p - raw_p.floor()) as f32;
-        let p1 = if w1_warp { warp(ctx.w1, p) } else { p };
-        let warped = if w2_warp { warp(ctx.w2, p1) } else { p1 };
-        let q = if MOD == MOD_PM_POST {
-            let rq = f64::from(warped) + ctx.a64 * m;
-            (rq - rq.floor()) as f32
-        } else {
-            warped
-        };
-        let mut s =
-            read_blended(ctx.main_s, ctx.morph, ctx.blend, q, ctx.lofi).algebraic_mul(read_scale);
-        if HAS_QUAD {
-            let (sin, cos) = sin_cos_turns_fast(st.ssb_phase);
-            let qs = read_blended(ctx.quad_s, ctx.morph, ctx.blend, q, ctx.lofi)
-                .algebraic_mul(read_scale);
-            s = s * cos - qs * sin;
-        }
-        if w1_shaper {
-            s = shape(ctx.w1, p, s);
-        }
-        if w2_shaper {
-            s = shape(ctx.w2, p, s);
-        }
-        if nonlinear {
-            s = s.algebraic_mul(post_gain);
-        }
-        let s = st.finish_mod_step(MOD, s, m, (ctx.a, ctx.gain), (ctx.hz, ctx.mod_step));
-        let s = if HAS_FIR {
-            apply_fir(fa, fc, center, &mut st.tail, s)
-        } else {
-            s
-        };
-        *frame = [s, s];
-    }
-}
-
-fn dispatch_warped(
-    ctx: &WarpedCtx<'_>,
-    kind: ModOscKind,
-    (has_quad, has_fir, const_step): (bool, bool, bool),
-    cursor_at: &impl Fn(u64) -> f64,
-    st: &mut Osc,
-    out: &mut [[f32; 2]],
-) {
-    macro_rules! arm {
-        ($m:expr, $hq:expr, $hf:expr, $cs:expr) => {
-            render_warped_kernel::<$m, $hq, $hf, $cs>(ctx, cursor_at, st, out)
-        };
-    }
-    macro_rules! by_kind {
-        ($hq:expr, $hf:expr, $cs:expr) => {
-            match kind {
-                ModOscKind::Off => arm!(MOD_OFF, $hq, $hf, $cs),
-                ModOscKind::Fm => arm!(MOD_FM, $hq, $hf, $cs),
-                ModOscKind::FmBy => arm!(MOD_FM_BY, $hq, $hf, $cs),
-                ModOscKind::FmFeedback => arm!(MOD_FM_FB, $hq, $hf, $cs),
-                ModOscKind::Pm => arm!(MOD_PM, $hq, $hf, $cs),
-                ModOscKind::PmPost => arm!(MOD_PM_POST, $hq, $hf, $cs),
-                ModOscKind::PmFeedback => arm!(MOD_PM_FB, $hq, $hf, $cs),
-                ModOscKind::Ring => arm!(MOD_RING, $hq, $hf, $cs),
-                ModOscKind::Mix => arm!(MOD_MIX, $hq, $hf, $cs),
-                ModOscKind::Blend => arm!(MOD_BLEND, $hq, $hf, $cs),
-            }
-        };
-    }
-    match (has_quad, has_fir, const_step) {
-        (false, true, true) => by_kind!(false, true, true),
-        (false, false, true) => by_kind!(false, false, true),
-        (false, true, false) => by_kind!(false, true, false),
-        (false, false, false) => by_kind!(false, false, false),
-        (true, true, true) => by_kind!(true, true, true),
-        (true, false, true) => by_kind!(true, false, true),
-        (true, true, false) => by_kind!(true, true, false),
-        (true, false, false) => by_kind!(true, false, false),
-    }
+    (
+        kontra_dsp_core::math::fast_sin_cycles_f32(f),
+        kontra_dsp_core::math::fast_sin_cycles_f32(f + 0.25),
+    )
 }
 
 fn resolve_level(step: f64, rate: f64, w2: Warp, lofi: bool) -> (usize, usize, f32) {
@@ -1155,9 +969,8 @@ impl Table {
 
             let ph = f64::from(p0.ph + (p1.ph - p0.ph) * t32);
             let gain = p0.gain + (p1.gain - p0.gain) * t32;
-            let mut w1 = w1_base;
+            let (mut w1, mut w2) = (w1_base, w2_base);
             w1.amount = p0.w1 + (p1.w1 - p0.w1) * t32;
-            let mut w2 = w2_base;
             w2.amount = p0.w2 + (p1.w2 - p0.w2) * t32;
             let a = (p0.mod_a + (p1.mod_a - p0.mod_a) * t32).clamp(0.0, 1.0);
             let a64 = f64::from(a);
@@ -1185,10 +998,12 @@ impl Table {
                 _ => 0.0,
             };
             let raw_p = if quad_active {
-                st.advance_stretch(cursor, p0.stretch, stretch) + ph + st.offset + pm_pre
+                st.advance_stretch(cursor, p0.stretch, stretch)
             } else {
-                cursor + ph + st.offset + pm_pre
-            };
+                cursor
+            } + ph
+                + st.offset
+                + pm_pre;
             let p = (raw_p - raw_p.floor()) as f32;
             let p1_w = if w1_warp { warp(w1, p) } else { p };
             let warped = if w2_warp { warp(w2, p1_w) } else { p1_w };
@@ -1212,16 +1027,15 @@ impl Table {
                 s = shape(w2, p, s);
             }
             let s = st.finish_mod_step(
-                osc.kind as u8,
+                osc.kind,
                 s.algebraic_mul(gain),
                 m,
                 (a, gain),
                 (hz, mod_step),
             );
-            let y = match fir_c {
-                Some((fa, fc, center)) => apply_fir(fa, fc, center, &mut st.tail, s),
-                None => s,
-            };
+            let y = fir_c.map_or(s, |(fa, fc, center)| {
+                apply_fir(fa, fc, center, &mut st.tail, s)
+            });
             *frame = [y, y];
         }
     }
@@ -1238,17 +1052,17 @@ impl Table {
         }
         let pos1 = self.read.position.clamp(0.0, 1.0);
         let [w1, w2] = self.read.warps;
+        let (osc, gain, ph1, mut st) =
+            (self.read.modosc, self.read.gain, self.read.phase, self.osc);
         let stretch = f64::from(self.read.inharmonic.stretch());
-        let osc = self.read.modosc;
         let a = osc.amount.clamp(0.0, 1.0);
-        let gain = self.read.gain;
-        let ph1 = self.read.phase;
-        let mut st = self.osc;
         let quad_active = self.quad.is_some() && (st.stretch_init || stretch != 1.0);
-        let rate = if quad_active { stretch } else { 1.0 };
-        let cycles = step / PERIOD * rate;
-        let mod_step = osc.cycles(cycles, f64::from(self.read.rate.max(1.0)));
-        let hz = f64::from(osc.fm_hz) / f64::from(self.read.rate.max(1.0));
+        let rate_hz = f64::from(self.read.rate.max(1.0));
+        let mod_step = osc.cycles(
+            step / PERIOD * if quad_active { stretch } else { 1.0 },
+            rate_hz,
+        );
+        let hz = f64::from(osc.fm_hz) / rate_hz;
         let cur = SpanParams {
             pos: pos1,
             ph: ph1,
@@ -1277,126 +1091,85 @@ impl Table {
             || (self.quad.is_some() && (stretch - prev.stretch).abs() > 1e-7);
         let lofi = self.read.quality == Quality::Lofi;
         let n = out.len();
-        let valid_ramp = phase_ramp
-            .is_some_and(|(dp, ddp)| dp >= 0.0 && dp + ddp * n.saturating_sub(1) as f64 >= 0.0);
-        let simd_warped = !lofi
-            && (osc.kind != ModOscKind::Off || has_warps || quad_active)
-            && valid_ramp
-            && simd_mod_kind(osc.kind).is_some();
+        let fast_clean = !ramps && osc.kind == ModOscKind::Off && !quad_active && !has_warps;
 
-        if ramps || simd_warped {
+        if !fast_clean {
             let p0 = if ramps { prev } else { cur };
             self.render_ramped(&cursor_at, phase_ramp, step, &mut st, out, p0, cur);
         } else {
             let at = f64::from(pos1) * (self.cycles - 1) as f64;
-            let c0 = at as usize;
-            let c1 = (c0 + 1).min(self.cycles - 1);
-            let morph = at.fract() as f32;
-            let quad = self.quad.as_deref().filter(|_| quad_active);
-            let (l0, l1, blend) = resolve_level(step, rate, w2, lofi);
-            let main_s = span_quad(&self.spans, &self.data, c0, c1, l0, l1);
-            let fir = self.read.quality.fir();
-            let fir_c = self.read.quality.fir_c();
-            let phase_base = f64::from(ph1);
-            let inv_period = 1.0 / PERIOD;
-            let const_step = phase_ramp.and_then(|(dp, ddp)| (ddp == 0.0).then_some(dp));
-
-            // Fast path: standard wavetable playback without ModOsc, inharmonic stretch, or warps.
-            if osc.kind == ModOscKind::Off && quad.is_none() && !has_warps {
-                let base = phase_base + st.offset;
-                let total_scale = self.scale * gain;
-                if let Some(step_c) = const_step.filter(|&s| s >= 0.0) {
-                    let start_raw = cursor_at(0) * inv_period + base;
-                    kontra_dsp_core::simd::wavetable::wavetable_fast_const_simd(
-                        main_s[0],
-                        main_s[1],
-                        main_s[2],
-                        main_s[3],
-                        morph,
-                        blend,
-                        lofi,
-                        start_raw - start_raw.floor(),
-                        step_c * inv_period,
-                        total_scale,
-                        fir,
-                        &mut st.tail,
-                        &mut st.last,
-                        out,
-                    );
-                } else if !lofi
-                    && let Some((dp0, ddp)) = phase_ramp.filter(|&(dp, ddp)| {
-                        dp >= 0.0 && dp + ddp * n.saturating_sub(1) as f64 >= 0.0
-                    })
-                {
-                    let start_raw = cursor_at(0) * inv_period + base;
-                    kontra_dsp_core::simd::wavetable::wavetable_ramped_const_simd(
-                        main_s[0],
-                        main_s[1],
-                        main_s[2],
-                        main_s[3],
-                        morph,
-                        0.0,
-                        blend,
-                        start_raw - start_raw.floor(),
-                        dp0 * inv_period,
-                        ddp * inv_period,
-                        total_scale,
-                        0.0,
-                        fir,
-                        &mut st.tail,
-                        &mut st.last,
-                        out,
-                    );
-                } else {
-                    for (i, frame) in out.iter_mut().enumerate() {
-                        let raw_p = cursor_at(i as u64) * inv_period + base;
-                        let p = (raw_p - raw_p.floor()) as f32;
-                        let s =
-                            read_blended(main_s, morph, blend, p, lofi).algebraic_mul(total_scale);
-                        st.last = s;
-                        let y = fir_c.map_or(s, |(fa, fc, center)| {
-                            apply_fir(fa, fc, center, &mut st.tail, s)
-                        });
-                        *frame = [y, y];
-                    }
-                }
-                let ph = st.phase + mod_step * out.len() as f64;
-                st.phase = ph - ph.floor();
-            } else {
-                let cursor_step = const_step.map(|sc| sc * inv_period);
-                let ctx = WarpedCtx {
-                    main_s,
-                    quad_s: quad
-                        .map_or([&[][..]; 4], |q| span_quad(&self.spans, q, c0, c1, l0, l1)),
+            let (c0, morph) = (at as usize, at.fract() as f32);
+            let (l0, l1, blend) = resolve_level(step, 1.0, w2, lofi);
+            let main_s = span_quad(
+                &self.spans,
+                &self.data,
+                c0,
+                (c0 + 1).min(self.cycles - 1),
+                l0,
+                l1,
+            );
+            let (fir, fir_c, inv_period) = (
+                self.read.quality.fir(),
+                self.read.quality.fir_c(),
+                1.0 / PERIOD,
+            );
+            let base = f64::from(ph1) + st.offset;
+            let total_scale = self.scale * gain;
+            if let Some((step_c, 0.0)) = phase_ramp.filter(|&(s, _)| s >= 0.0) {
+                let start_raw = cursor_at(0) * inv_period + base;
+                kontra_dsp_core::simd::wavetable::wavetable_fast_const_simd(
+                    main_s[0],
+                    main_s[1],
+                    main_s[2],
+                    main_s[3],
                     morph,
                     blend,
                     lofi,
-                    scale: self.scale,
-                    gain,
-                    w1,
-                    w2,
-                    stretch,
-                    rate,
-                    phase_base,
-                    inv_period,
-                    cursor0: cursor_at(0) * inv_period,
-                    cursor_step: cursor_step.unwrap_or(0.0),
-                    a,
-                    a64: f64::from(a),
-                    mod_step,
-                    hz,
-                    wave_table: osc.wave_table(),
-                    fir_c: fir_c.unwrap_or((0.0, 0.0, 1.0)),
-                };
-                dispatch_warped(
-                    &ctx,
-                    osc.kind,
-                    (quad.is_some(), fir_c.is_some(), cursor_step.is_some()),
-                    &cursor_at,
-                    &mut st,
+                    start_raw - start_raw.floor(),
+                    step_c * inv_period,
+                    total_scale,
+                    fir,
+                    &mut st.tail,
+                    &mut st.last,
                     out,
                 );
+            } else if !lofi
+                && let Some((dp0, ddp)) = phase_ramp
+                    .filter(|&(dp, ddp)| dp >= 0.0 && dp + ddp * n.saturating_sub(1) as f64 >= 0.0)
+            {
+                let start_raw = cursor_at(0) * inv_period + base;
+                kontra_dsp_core::simd::wavetable::wavetable_ramped_const_simd(
+                    main_s[0],
+                    main_s[1],
+                    main_s[2],
+                    main_s[3],
+                    morph,
+                    0.0,
+                    blend,
+                    start_raw - start_raw.floor(),
+                    dp0 * inv_period,
+                    ddp * inv_period,
+                    total_scale,
+                    0.0,
+                    fir,
+                    &mut st.tail,
+                    &mut st.last,
+                    out,
+                );
+            } else {
+                for (i, frame) in out.iter_mut().enumerate() {
+                    let raw_p = cursor_at(i as u64) * inv_period + base;
+                    let p = (raw_p - raw_p.floor()) as f32;
+                    let s = read_blended(main_s, morph, blend, p, lofi).algebraic_mul(total_scale);
+                    st.last = s;
+                    let y = fir_c.map_or(s, |(fa, fc, center)| {
+                        apply_fir(fa, fc, center, &mut st.tail, s)
+                    });
+                    *frame = [y, y];
+                }
             }
+            let ph = st.phase + mod_step * out.len() as f64;
+            st.phase = ph - ph.floor();
         }
         st.prev = Some(cur);
         self.osc = st;

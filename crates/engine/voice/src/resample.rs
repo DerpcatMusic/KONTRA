@@ -103,18 +103,26 @@ impl SincBank {
     /// The bank covering `1.0 < step <= 2^BANK_OCTAVES` (`None` past [`BANK_OCTAVES`]).
     #[inline]
     pub(crate) fn of(step: f64) -> Option<&'static Self> {
-        // Reject far-out ratios without a log2 per frame. Keep the
-        // original epsilon at the upper bank boundary.
-        if step <= 1.0 || step.is_nan() || step > (1u64 << BANK_OCTAVES as u32) as f64 + 1e-6 {
+        const MAX_STEP: f64 = (1u64 << BANK_OCTAVES as u32) as f64;
+        const MAX_M: usize = (BANK_OCTAVES * BANKS_PER_OCTAVE) as usize;
+        // 2^(1e-9 / BANKS_PER_OCTAVE) matches `(step.log2() * BANKS_PER_OCTAVE - 1e-9).ceil()`.
+        const INV_EDGE_SCALE: f64 = 1.0 / (1.0 + 1.732_867_951_399_863_3e-10);
+        if !step.is_finite() || step <= 1.0 || step > MAX_STEP + 1e-6 {
             return None;
         }
-        let x = step.log2() * BANKS_PER_OCTAVE;
-        let max_m = BANK_OCTAVES * BANKS_PER_OCTAVE;
-        if x > max_m + 1e-9 {
-            return None;
+        let mut m = ((kontra_dsp_core::math::fast_log2_f32(step as f32) * BANKS_PER_OCTAVE as f32)
+            .ceil() as isize)
+            .clamp(0, MAX_M as isize) as usize;
+        let scaled = step * INV_EDGE_SCALE;
+        while m < MAX_M && SINC_BANKS.get(m).is_some_and(|b| scaled > b.max_step) {
+            m += 1;
         }
-        let m = (x - 1e-9).ceil().clamp(0.0, max_m) as usize;
-        SINC_BANKS.get(m)
+        while m > 0 && SINC_BANKS.get(m).is_some_and(|b| scaled <= b.min_step) {
+            m -= 1;
+        }
+        SINC_BANKS
+            .get(m)
+            .filter(|b| m < MAX_M || scaled <= b.max_step)
     }
 
     /// The frame at read offset `frac` in [-½, ½] from the centre of `taps`
@@ -400,6 +408,62 @@ mod sinc_quality_tests {
                 assert!(
                     alias_db < floor_db && (alias_db - ref_db) < 6.0,
                     "step={step}: bank alias {alias_db:.2} dB vs ref {ref_db:.2} dB (floor {floor_db} dB)"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sinc_bank_of_matches_f64_log2_oracle_exact() {
+        let oracle = |step: f64| -> Option<usize> {
+            if step <= 1.0 || step.is_nan() || step > (1u64 << BANK_OCTAVES as u32) as f64 + 1e-6 {
+                return None;
+            }
+            let x = step.log2() * BANKS_PER_OCTAVE;
+            let max_m = BANK_OCTAVES * BANKS_PER_OCTAVE;
+            if x > max_m + 1e-9 {
+                return None;
+            }
+            Some((x - 1e-9).ceil().clamp(0.0, max_m) as usize)
+        };
+        let ptr_index = |b: Option<&'static SincBank>| -> Option<usize> {
+            let p = b? as *const SincBank;
+            SINC_BANKS.iter().position(|x| std::ptr::eq(x, p))
+        };
+
+        // Edge inputs: invalid, below unity, above max.
+        for &s in &[
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -2.0,
+            0.0,
+            1e-308,
+            0.999_999_999,
+            1.0,
+            16.0 + 1e-5,
+            17.0,
+            1e9,
+        ] {
+            assert_eq!(ptr_index(SincBank::of(s)), oracle(s), "edge step={s:?}");
+        }
+
+        // Dense geometric sweep across all 4 octaves.
+        for i in 1..=20_000u32 {
+            let s = 2f64.powf(f64::from(i) / 20_000.0 * BANK_OCTAVES);
+            assert_eq!(ptr_index(SincBank::of(s)), oracle(s), "sweep step={s:.16}");
+        }
+
+        // Boundary probes around every bank edge (away from the 1e-15 ULP rounding border).
+        let max_m = (BANK_OCTAVES * BANKS_PER_OCTAVE) as usize;
+        for m in 0..=max_m {
+            let edge = 2f64.powf(m as f64 / BANKS_PER_OCTAVE);
+            for &rel in &[-1e-5, -1e-7, -1e-9, 0.0, 1e-9, 1e-7, 1e-5] {
+                let s = edge * (1.0 + rel);
+                assert_eq!(
+                    ptr_index(SincBank::of(s)),
+                    oracle(s),
+                    "edge m={m} rel={rel:e} step={s:.16}"
                 );
             }
         }

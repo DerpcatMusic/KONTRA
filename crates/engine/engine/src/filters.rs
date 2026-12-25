@@ -68,6 +68,87 @@ impl BatchBucket {
     };
 }
 
+enum PushOutcome {
+    Queued,
+    Overflow,
+    Full([usize; 8], [[u8; MAX_BATCH_STAGES]; 8], BatchSig),
+}
+
+struct BatchBuckets {
+    slots: [BatchBucket; MAX_BATCH_BUCKETS],
+    len: usize,
+}
+
+enum FlushItem {
+    Four([usize; 4], [[u8; MAX_BATCH_STAGES]; 4], BatchSig),
+    Scalar(usize),
+}
+
+impl BatchBuckets {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            slots: [BatchBucket::EMPTY; MAX_BATCH_BUCKETS],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, index: usize, plan: VoiceBatchPlan) -> PushOutcome {
+        let bi = match self
+            .slots
+            .iter()
+            .take(self.len)
+            .position(|b| b.sig == plan.sig)
+        {
+            Some(bi) => bi,
+            None if self.len < MAX_BATCH_BUCKETS => {
+                let bi = self.len;
+                let Some(b) = self.slots.get_mut(bi) else {
+                    return PushOutcome::Overflow;
+                };
+                b.sig = plan.sig;
+                b.count = 0;
+                self.len += 1;
+                bi
+            }
+            None => return PushOutcome::Overflow,
+        };
+        let Some(b) = self.slots.get_mut(bi) else {
+            return PushOutcome::Overflow;
+        };
+        let c = b.count;
+        if let (Some(vs), Some(us)) = (b.voices.get_mut(c), b.unit_idx.get_mut(c)) {
+            *vs = index;
+            *us = plan.unit_idx;
+            b.count = c + 1;
+        }
+        if b.count == 8 {
+            b.count = 0;
+            PushOutcome::Full(b.voices, b.unit_idx, b.sig)
+        } else {
+            PushOutcome::Queued
+        }
+    }
+
+    #[inline]
+    fn flush(&self, mut emit: impl FnMut(FlushItem)) {
+        for b in self.slots.iter().take(self.len) {
+            let mut off = 0usize;
+            if b.count >= 4
+                && let (Some(&v), Some(&u)) =
+                    (b.voices.first_chunk::<4>(), b.unit_idx.first_chunk::<4>())
+            {
+                emit(FlushItem::Four(v, u, b.sig));
+                off = 4;
+            }
+            for &index in b.voices.iter().take(b.count).skip(off) {
+                emit(FlushItem::Scalar(index));
+            }
+        }
+    }
+}
+
 macro_rules! mix_buf {
     ($e:expr, $kind:expr, $idx:expr, $len:expr) => {
         match $kind {
@@ -106,6 +187,72 @@ macro_rules! mix_buf {
                 );
                 $e.group_mix.get_mut($idx).and_then(|m| m.get_mut(..$len))
             }
+        }
+    };
+}
+
+#[inline(always)]
+fn mix_pre_amp_slot(
+    mix: &mut [[f32; 2]],
+    src: &[[f32; 2]],
+    amp_buf: Option<&[[f32; 2]]>,
+    mode: Option<kontra_voice::PreAmpGain>,
+    is_pre_amp: bool,
+) {
+    if !is_pre_amp {
+        kontra_dsp::core::simd::mix_scaled_stereo(mix, src, 1.0, 1.0);
+        return;
+    }
+    match mode {
+        Some(kontra_voice::PreAmpGain::Const([gl, gr])) if gl != 0.0 || gr != 0.0 => {
+            kontra_dsp::core::simd::mix_scaled_stereo(mix, src, gl, gr);
+        }
+        Some(kontra_voice::PreAmpGain::PerFrame) => {
+            if let Some(amp) = amp_buf {
+                kontra_dsp::core::simd::mix_amp_stereo(mix, src, amp);
+            }
+        }
+        _ => {}
+    }
+}
+
+macro_rules! dispatch_batch_stages {
+    (4, $voices:expr, $batch:expr, $bufs:expr, $unit_idx:expr, $sig:expr, $len:expr, $groups:expr, $zones:expr) => {
+        if let Some(mut slots) = split_4_mut($voices, $batch)
+            && let Some([b0, b1, b2, b3]) = $bufs
+                .get_mut(..4)
+                .and_then(|s| <&mut [[[f32; 2]; MAX_SPAN as usize]; 4]>::try_from(s).ok())
+            && let (Some(b0), Some(b1), Some(b2), Some(b3)) =
+                (b0.get_mut(..$len), b1.get_mut(..$len), b2.get_mut(..$len), b3.get_mut(..$len))
+        {
+            run_batch_stages_4(&mut slots, [b0, b1, b2, b3], $unit_idx, $sig, $len, $groups, $zones);
+        }
+    };
+    (8, $voices:expr, $batch:expr, $bufs:expr, $unit_idx:expr, $sig:expr, $len:expr, $groups:expr, $zones:expr) => {
+        if let Some(mut slots) = split_8_mut($voices, $batch)
+            && let Some([b0, b1, b2, b3, b4, b5, b6, b7]) = $bufs
+                .get_mut(..8)
+                .and_then(|s| <&mut [[[f32; 2]; MAX_SPAN as usize]; 8]>::try_from(s).ok())
+            && let (Some(b0), Some(b1), Some(b2), Some(b3), Some(b4), Some(b5), Some(b6), Some(b7)) = (
+                b0.get_mut(..$len),
+                b1.get_mut(..$len),
+                b2.get_mut(..$len),
+                b3.get_mut(..$len),
+                b4.get_mut(..$len),
+                b5.get_mut(..$len),
+                b6.get_mut(..$len),
+                b7.get_mut(..$len),
+            )
+        {
+            run_batch_stages_8(
+                &mut slots,
+                [b0, b1, b2, b3, b4, b5, b6, b7],
+                $unit_idx,
+                $sig,
+                $len,
+                $groups,
+                $zones,
+            );
         }
     };
 }
@@ -235,8 +382,7 @@ impl Engine {
         let can_batch = len > 0 && len <= MAX_SPAN as usize;
         let ran_parallel = self.try_render_voices_parallel(len, live_end, has_graph, can_batch);
         if !ran_parallel {
-            let mut buckets = [BatchBucket::EMPTY; MAX_BATCH_BUCKETS];
-            let mut num_buckets = 0usize;
+            let mut buckets = BatchBuckets::new();
             for index in 0..live_end {
                 let Some((true, rack_len, zone_idx)) = self
                     .voices
@@ -248,71 +394,18 @@ impl Engine {
                 let plan = (can_batch && rack_len > 0)
                     .then(|| self.classify_voice_batch(index, zone_idx))
                     .flatten();
-                if let Some(plan) = plan {
-                    let mut found = None;
-                    for (bi, b) in buckets.iter().take(num_buckets).enumerate() {
-                        if b.sig == plan.sig {
-                            found = Some(bi);
-                            break;
-                        }
+                match plan.map_or(PushOutcome::Overflow, |p| buckets.push(index, p)) {
+                    PushOutcome::Queued => {}
+                    PushOutcome::Full(v, u, sig) => {
+                        self.render_rack_batch_8(v, u, sig, len, has_graph);
                     }
-                    let bi = match found {
-                        Some(bi) => Some(bi),
-                        None if num_buckets < MAX_BATCH_BUCKETS => {
-                            let bi = num_buckets;
-                            if let Some(b) = buckets.get_mut(bi) {
-                                b.sig = plan.sig;
-                                b.count = 0;
-                                num_buckets += 1;
-                                Some(bi)
-                            } else {
-                                None
-                            }
-                        }
-                        None => None,
-                    };
-                    if let Some(bi) = bi
-                        && let Some(b) = buckets.get_mut(bi)
-                    {
-                        let c = b.count;
-                        if let (Some(vs), Some(us)) = (b.voices.get_mut(c), b.unit_idx.get_mut(c)) {
-                            *vs = index;
-                            *us = plan.unit_idx;
-                            b.count = c + 1;
-                        }
-                        if b.count == 8 {
-                            let full_voices = b.voices;
-                            let full_units = b.unit_idx;
-                            let sig = b.sig;
-                            b.count = 0;
-                            self.render_rack_batch_8(full_voices, full_units, sig, len, has_graph);
-                        }
-                    } else {
-                        self.render_voice_scalar(index, len, has_graph);
-                    }
-                } else {
-                    self.render_voice_scalar(index, len, has_graph);
+                    PushOutcome::Overflow => self.render_voice_scalar(index, len, has_graph),
                 }
             }
-            for b in buckets.iter().take(num_buckets) {
-                let mut off = 0usize;
-                if b.count >= 4
-                    && let (Some([v0, v1, v2, v3]), Some([u0, u1, u2, u3])) =
-                        (b.voices.first_chunk::<4>(), b.unit_idx.first_chunk::<4>())
-                {
-                    self.render_rack_batch_4(
-                        [*v0, *v1, *v2, *v3],
-                        [*u0, *u1, *u2, *u3],
-                        b.sig,
-                        len,
-                        has_graph,
-                    );
-                    off = 4;
-                }
-                for &index in b.voices.iter().take(b.count).skip(off) {
-                    self.render_voice_scalar(index, len, has_graph);
-                }
-            }
+            buckets.flush(|item| match item {
+                FlushItem::Four(v, u, sig) => self.render_rack_batch_4(v, u, sig, len, has_graph),
+                FlushItem::Scalar(index) => self.render_voice_scalar(index, len, has_graph),
+            });
         }
         let mut new_live_end = 0;
         let mut playing = 0;
@@ -443,89 +536,83 @@ impl Engine {
         {
             self.stats.missing_frames += ws.missing_frames;
             self.graph_redirected |= ws.graph_redirected;
+            let mix_and_clear = |dst: Option<&mut [[f32; 2]]>, src: &mut [[f32; 2]], n: usize| {
+                if let (Some(dst), Some(s)) = (dst, src.get(..n)) {
+                    kontra_dsp::core::simd::mix_scaled_stereo(dst, s, 1.0, 1.0);
+                }
+                src.fill([0.0; 2]);
+            };
             for bi in ws.dirty_buses.drain(..) {
                 let d = ws.bus_dirty_len.get_mut(bi).map_or(0, std::mem::take);
-                if d == 0 {
-                    continue;
-                }
                 let active_len = d.min(len);
-                if let Some(src) = ws.bus_mix.get_mut(bi).and_then(|b| b.get_mut(..d)) {
-                    if let (Some(dst), Some(src_mix)) = (
-                        self.buses
-                            .get_mut(bi)
-                            .and_then(|b| b.mix.get_mut(..active_len)),
-                        src.get(..active_len),
-                    ) {
+                if d > 0
+                    && let Some(src) = ws.bus_mix.get_mut(bi).and_then(|b| b.get_mut(..d))
+                {
+                    let dst = self
+                        .buses
+                        .get_mut(bi)
+                        .and_then(|b| b.mix.get_mut(..active_len));
+                    if dst.is_some() {
                         mark_dirty(
                             &mut self.bus_dirty_len,
                             &mut self.dirty_buses,
                             bi,
                             active_len,
                         );
-                        kontra_dsp::core::simd::mix_scaled_stereo(dst, src_mix, 1.0, 1.0);
                     }
-                    src.fill([0.0; 2]);
+                    mix_and_clear(dst, src, active_len);
                 }
             }
             for (ai, dirty) in ws.aux_dirty.iter_mut().enumerate() {
                 let d = std::mem::take(dirty);
-                if d == 0 {
-                    continue;
-                }
                 let active_len = d.min(len);
-                if let Some(src) = ws.aux_mix.get_mut(ai).and_then(|b| b.get_mut(..d)) {
-                    if let (Some(dst), Some(src_mix)) = (
-                        self.aux_mix
-                            .get_mut(ai)
-                            .and_then(|b| b.get_mut(..active_len)),
-                        src.get(..active_len),
-                    ) {
-                        if let Some(ad) = self.aux_dirty.get_mut(ai) {
-                            *ad = (*ad).max(active_len);
-                        }
-                        kontra_dsp::core::simd::mix_scaled_stereo(dst, src_mix, 1.0, 1.0);
+                if d > 0
+                    && let Some(src) = ws.aux_mix.get_mut(ai).and_then(|b| b.get_mut(..d))
+                {
+                    let dst = self
+                        .aux_mix
+                        .get_mut(ai)
+                        .and_then(|b| b.get_mut(..active_len));
+                    if dst.is_some()
+                        && let Some(ad) = self.aux_dirty.get_mut(ai)
+                    {
+                        *ad = (*ad).max(active_len);
                     }
-                    src.fill([0.0; 2]);
+                    mix_and_clear(dst, src, active_len);
                 }
             }
-            let sparse_n = std::mem::take(&mut ws.sparse_len);
-            for si in 0..sparse_n {
+            for si in 0..std::mem::take(&mut ws.sparse_len) {
                 let Some(&(kind, idx, d, private_bus)) = ws.sparse_keys.get(si) else {
                     continue;
                 };
-                if d == 0 {
-                    continue;
-                }
                 let active_len = d.min(len);
-                if let Some(src) = ws.sparse_bufs.get_mut(si).and_then(|b| b.get_mut(..d)) {
-                    if let Some(src_mix) = src.get(..active_len) {
-                        if kind == 0 {
-                            if let Some(ch) = self.chains.get_mut(idx) {
-                                ch.live = true;
-                                if private_bus != usize::MAX && ch.private {
-                                    ch.bus = private_bus;
-                                }
-                                if let Some(dst) = ch.mix.get_mut(..active_len) {
-                                    kontra_dsp::core::simd::mix_scaled_stereo(
-                                        dst, src_mix, 1.0, 1.0,
-                                    );
-                                }
+                if d > 0
+                    && let Some(src) = ws.sparse_bufs.get_mut(si).and_then(|b| b.get_mut(..d))
+                {
+                    let dst = if kind == 0 {
+                        self.chains.get_mut(idx).and_then(|ch| {
+                            ch.live = true;
+                            if private_bus != usize::MAX && ch.private {
+                                ch.bus = private_bus;
                             }
-                        } else if let Some(dst) = self
+                            ch.mix.get_mut(..active_len)
+                        })
+                    } else {
+                        let d = self
                             .group_mix
                             .get_mut(idx)
-                            .and_then(|m| m.get_mut(..active_len))
-                        {
+                            .and_then(|m| m.get_mut(..active_len));
+                        if d.is_some() {
                             mark_dirty(
                                 &mut self.group_mix_dirty_len,
                                 &mut self.dirty_groups,
                                 idx,
                                 active_len,
                             );
-                            kontra_dsp::core::simd::mix_scaled_stereo(dst, src_mix, 1.0, 1.0);
                         }
-                    }
-                    src.fill([0.0; 2]);
+                        d
+                    };
+                    mix_and_clear(dst, src, active_len);
                 }
             }
         }
@@ -585,88 +672,17 @@ impl Engine {
         Some((kind, idx))
     }
 
-    fn render_rack_batch_4(
+    #[allow(clippy::too_many_arguments, reason = "shared batch mix helper")]
+    fn mix_batch_outputs<const N: usize>(
         &mut self,
-        batch: [usize; 4],
-        unit_idx: [[u8; MAX_BATCH_STAGES]; 4],
-        sig: BatchSig,
+        batch: [usize; N],
+        bufs: &[[[f32; 2]; MAX_SPAN as usize]],
+        amp_bufs: &[[[f32; 2]; MAX_SPAN as usize]],
+        amp_modes: [kontra_voice::PreAmpGain; N],
+        is_pre_amp: bool,
         len: usize,
         has_graph: bool,
     ) {
-        let timing = self.stage_timing;
-        let mut bufs = std::mem::take(&mut self.lp_batch_bufs);
-        let mut amp_bufs = if sig.mode == BatchMode::PreAmpExact {
-            Some([[[0.0f32; 2]; MAX_SPAN as usize]; 4])
-        } else {
-            None
-        };
-        let t_render = timing.then(std::time::Instant::now);
-        for (k, &idx) in batch.iter().enumerate() {
-            let (Some(slot), Some(buf)) = (
-                self.voices.get_mut(idx),
-                bufs.get_mut(k).and_then(|b| b.get_mut(..len)),
-            ) else {
-                continue;
-            };
-            let before = slot.voice.missing_frames();
-            if let Some(amp) = amp_bufs
-                .as_mut()
-                .and_then(|a| a.get_mut(k))
-                .and_then(|b| b.get_mut(..len))
-            {
-                let mut captured = 0usize;
-                slot.voice.render_through(
-                    &mut self.voice_scratch,
-                    &self.stream,
-                    self.now.0,
-                    amp,
-                    |raw| {
-                        let take = raw.len().min(len.saturating_sub(captured));
-                        if let (Some(dst), Some(src)) =
-                            (buf.get_mut(captured..captured + take), raw.get(..take))
-                        {
-                            dst.copy_from_slice(src);
-                            captured += take;
-                        }
-                        raw.fill([1.0, 1.0]);
-                    },
-                );
-                if let Some(tail) = buf.get_mut(captured..len) {
-                    tail.fill([0.0; 2]);
-                }
-            } else {
-                buf.fill([0.0; 2]);
-                slot.voice
-                    .render(&mut self.voice_scratch, &self.stream, self.now.0, buf);
-            }
-            self.stats.missing_frames += slot.voice.missing_frames() - before;
-        }
-        add_ns(&mut self.stage_ns[2], t_render);
-
-        let t_fx = timing.then(std::time::Instant::now);
-        if let Some(mut slots) = split_4_mut(&mut self.voices, batch)
-            && let Some([b0, b1, b2, b3]) = bufs
-                .get_mut(..4)
-                .and_then(|s| <&mut [[[f32; 2]; MAX_SPAN as usize]; 4]>::try_from(s).ok())
-            && let (Some(b0), Some(b1), Some(b2), Some(b3)) = (
-                b0.get_mut(..len),
-                b1.get_mut(..len),
-                b2.get_mut(..len),
-                b3.get_mut(..len),
-            )
-        {
-            run_batch_stages_4(
-                &mut slots,
-                [b0, b1, b2, b3],
-                &unit_idx,
-                sig,
-                len,
-                &self.groups,
-                &self.plan.zones,
-            );
-        }
-        add_ns(&mut self.stage_ns[3], t_fx);
-
         for (k, &idx) in batch.iter().enumerate() {
             let Some((zone_idx, note)) = self.voices.get(idx).map(|s| (s.zone, s.note)) else {
                 continue;
@@ -677,15 +693,13 @@ impl Engine {
                     bufs.get(k).and_then(|b| b.get(..len)),
                 )
             {
-                if let Some(amp) = amp_bufs
-                    .as_ref()
-                    .and_then(|a| a.get(k))
-                    .and_then(|b| b.get(..len))
-                {
-                    mix_amp_stereo(mix, src, amp);
-                } else {
-                    kontra_dsp::core::simd::mix_scaled_stereo(mix, src, 1.0, 1.0);
-                }
+                mix_pre_amp_slot(
+                    mix,
+                    src,
+                    amp_bufs.get(k).and_then(|b| b.get(..len)),
+                    amp_modes.get(k).copied(),
+                    is_pre_amp,
+                );
             }
             #[cfg(feature = "trace")]
             if let Some(slot) = self.voices.get(idx)
@@ -701,7 +715,60 @@ impl Engine {
                 );
             }
         }
-        self.lp_batch_bufs = bufs;
+    }
+
+    fn render_rack_batch<const N: usize>(
+        &mut self,
+        batch: [usize; N],
+        sig: BatchSig,
+        len: usize,
+        has_graph: bool,
+        run_stages: impl FnOnce(
+            &mut [crate::Slot],
+            &mut [[[f32; 2]; MAX_SPAN as usize]],
+            &[crate::Group],
+            &[kontra_plan::Zone],
+        ),
+    ) {
+        let (mut bufs, mut amp_bufs) = (
+            std::mem::take(&mut self.lp_batch_bufs),
+            std::mem::take(&mut self.lp_amp_bufs),
+        );
+        let is_pre_amp = sig.mode == BatchMode::PreAmpExact;
+        let t_render = self.stage_timing.then(std::time::Instant::now);
+        let amp_modes = render_batch_voices(
+            &mut self.voices,
+            batch,
+            &mut bufs,
+            is_pre_amp.then_some(&mut amp_bufs[..]),
+            &mut self.voice_scratch,
+            &self.stream,
+            self.now.0,
+            len,
+            &mut self.stats.missing_frames,
+            true,
+        );
+        add_ns(&mut self.stage_ns[2], t_render);
+        let t_fx = self.stage_timing.then(std::time::Instant::now);
+        run_stages(&mut self.voices, &mut bufs, &self.groups, &self.plan.zones);
+        add_ns(&mut self.stage_ns[3], t_fx);
+        self.mix_batch_outputs(
+            batch, &bufs, &amp_bufs, amp_modes, is_pre_amp, len, has_graph,
+        );
+        (self.lp_batch_bufs, self.lp_amp_bufs) = (bufs, amp_bufs);
+    }
+
+    fn render_rack_batch_4(
+        &mut self,
+        batch: [usize; 4],
+        unit_idx: [[u8; MAX_BATCH_STAGES]; 4],
+        sig: BatchSig,
+        len: usize,
+        has_graph: bool,
+    ) {
+        self.render_rack_batch(batch, sig, len, has_graph, |v, bufs, g, z| {
+            dispatch_batch_stages!(4, v, batch, bufs, &unit_idx, sig, len, g, z);
+        });
     }
 
     fn render_rack_batch_8(
@@ -712,124 +779,9 @@ impl Engine {
         len: usize,
         has_graph: bool,
     ) {
-        let timing = self.stage_timing;
-        let mut bufs = [[[0.0f32; 2]; MAX_SPAN as usize]; 8];
-        let mut amp_bufs = if sig.mode == BatchMode::PreAmpExact {
-            Some([[[0.0f32; 2]; MAX_SPAN as usize]; 8])
-        } else {
-            None
-        };
-        let t_render = timing.then(std::time::Instant::now);
-        for (k, &idx) in batch.iter().enumerate() {
-            let (Some(slot), Some(buf)) = (
-                self.voices.get_mut(idx),
-                bufs.get_mut(k).and_then(|b| b.get_mut(..len)),
-            ) else {
-                continue;
-            };
-            let before = slot.voice.missing_frames();
-            if let Some(amp) = amp_bufs
-                .as_mut()
-                .and_then(|a| a.get_mut(k))
-                .and_then(|b| b.get_mut(..len))
-            {
-                let mut captured = 0usize;
-                slot.voice.render_through(
-                    &mut self.voice_scratch,
-                    &self.stream,
-                    self.now.0,
-                    amp,
-                    |raw| {
-                        let take = raw.len().min(len.saturating_sub(captured));
-                        if let (Some(dst), Some(src)) =
-                            (buf.get_mut(captured..captured + take), raw.get(..take))
-                        {
-                            dst.copy_from_slice(src);
-                            captured += take;
-                        }
-                        raw.fill([1.0, 1.0]);
-                    },
-                );
-                if let Some(tail) = buf.get_mut(captured..len) {
-                    tail.fill([0.0; 2]);
-                }
-            } else {
-                slot.voice
-                    .render(&mut self.voice_scratch, &self.stream, self.now.0, buf);
-            }
-            self.stats.missing_frames += slot.voice.missing_frames() - before;
-        }
-        add_ns(&mut self.stage_ns[2], t_render);
-
-        let t_fx = timing.then(std::time::Instant::now);
-        if let Some(mut slots) = split_8_mut(&mut self.voices, batch) {
-            let [b0, b1, b2, b3, b4, b5, b6, b7] = &mut bufs;
-            if let (
-                Some(b0),
-                Some(b1),
-                Some(b2),
-                Some(b3),
-                Some(b4),
-                Some(b5),
-                Some(b6),
-                Some(b7),
-            ) = (
-                b0.get_mut(..len),
-                b1.get_mut(..len),
-                b2.get_mut(..len),
-                b3.get_mut(..len),
-                b4.get_mut(..len),
-                b5.get_mut(..len),
-                b6.get_mut(..len),
-                b7.get_mut(..len),
-            ) {
-                run_batch_stages_8(
-                    &mut slots,
-                    [b0, b1, b2, b3, b4, b5, b6, b7],
-                    &unit_idx,
-                    sig,
-                    len,
-                    &self.groups,
-                    &self.plan.zones,
-                );
-            }
-        }
-        add_ns(&mut self.stage_ns[3], t_fx);
-
-        for (k, &idx) in batch.iter().enumerate() {
-            let Some((zone_idx, note)) = self.voices.get(idx).map(|s| (s.zone, s.note)) else {
-                continue;
-            };
-            if let Some((kind, target_idx)) = self.voice_mix_target(zone_idx, note, has_graph)
-                && let (Some(mix), Some(src)) = (
-                    mix_buf!(self, kind, target_idx, len),
-                    bufs.get(k).and_then(|b| b.get(..len)),
-                )
-            {
-                if let Some(amp) = amp_bufs
-                    .as_ref()
-                    .and_then(|a| a.get(k))
-                    .and_then(|b| b.get(..len))
-                {
-                    mix_amp_stereo(mix, src, amp);
-                } else {
-                    kontra_dsp::core::simd::mix_scaled_stereo(mix, src, 1.0, 1.0);
-                }
-            }
-            #[cfg(feature = "trace")]
-            if let Some(slot) = self.voices.get(idx)
-                && !slot.voice.is_active()
-                && let Some(trace) = &mut self.trace
-            {
-                crate::trace::voice(
-                    trace,
-                    self.now.0 + len as u64,
-                    idx,
-                    slot,
-                    crate::VoiceEvent::End,
-                );
-            }
-        }
+        self.render_rack_batch(batch, sig, len, has_graph, |v, bufs, g, z| {
+            dispatch_batch_stages!(8, v, batch, bufs, &unit_idx, sig, len, g, z);
+        });
     }
 
     fn render_voice_scalar(&mut self, _index: usize, len: usize, has_graph: bool) {
@@ -1046,18 +998,27 @@ pub(crate) fn mark_dirty(
     }
 }
 
-/// Safely borrows 4 strictly increasing indices (`i0 < i1 < i2 < i3`) mutably from `slice`.
 #[inline]
-fn split_4_mut<T>(slice: &mut [T], [i0, i1, i2, i3]: [usize; 4]) -> Option<[&mut T; 4]> {
-    let (_, r0) = slice.split_at_mut_checked(i0)?;
+fn split_head_4_mut<T>(
+    slice: &mut [T],
+    base: usize,
+    [i0, i1, i2, i3]: [usize; 4],
+) -> Option<([&mut T; 4], &mut [T])> {
+    let (_, r0) = slice.split_at_mut_checked(i0.checked_sub(base)?)?;
     let (v0, r1) = r0.split_first_mut()?;
     let (_, r1) = r1.split_at_mut_checked(i1.checked_sub(i0 + 1)?)?;
     let (v1, r2) = r1.split_first_mut()?;
     let (_, r2) = r2.split_at_mut_checked(i2.checked_sub(i1 + 1)?)?;
     let (v2, r3) = r2.split_first_mut()?;
     let (_, r3) = r3.split_at_mut_checked(i3.checked_sub(i2 + 1)?)?;
-    let (v3, _) = r3.split_first_mut()?;
-    Some([v0, v1, v2, v3])
+    let (v3, rest) = r3.split_first_mut()?;
+    Some(([v0, v1, v2, v3], rest))
+}
+
+/// Safely borrows 4 strictly increasing indices (`i0 < i1 < i2 < i3`) mutably from `slice`.
+#[inline]
+fn split_4_mut<T>(slice: &mut [T], idx: [usize; 4]) -> Option<[&mut T; 4]> {
+    Some(split_head_4_mut(slice, 0, idx)?.0)
 }
 
 /// Safely borrows 8 strictly increasing indices (`i0 < ... < i7`) mutably from `slice`.
@@ -1066,22 +1027,8 @@ fn split_8_mut<T>(
     slice: &mut [T],
     [i0, i1, i2, i3, i4, i5, i6, i7]: [usize; 8],
 ) -> Option<[&mut T; 8]> {
-    let (_, r0) = slice.split_at_mut_checked(i0)?;
-    let (v0, r1) = r0.split_first_mut()?;
-    let (_, r1) = r1.split_at_mut_checked(i1.checked_sub(i0 + 1)?)?;
-    let (v1, r2) = r1.split_first_mut()?;
-    let (_, r2) = r2.split_at_mut_checked(i2.checked_sub(i1 + 1)?)?;
-    let (v2, r3) = r2.split_first_mut()?;
-    let (_, r3) = r3.split_at_mut_checked(i3.checked_sub(i2 + 1)?)?;
-    let (v3, r4) = r3.split_first_mut()?;
-    let (_, r4) = r4.split_at_mut_checked(i4.checked_sub(i3 + 1)?)?;
-    let (v4, r5) = r4.split_first_mut()?;
-    let (_, r5) = r5.split_at_mut_checked(i5.checked_sub(i4 + 1)?)?;
-    let (v5, r6) = r5.split_first_mut()?;
-    let (_, r6) = r6.split_at_mut_checked(i6.checked_sub(i5 + 1)?)?;
-    let (v6, r7) = r6.split_first_mut()?;
-    let (_, r7) = r7.split_at_mut_checked(i7.checked_sub(i6 + 1)?)?;
-    let (v7, _) = r7.split_first_mut()?;
+    let ([v0, v1, v2, v3], rest) = split_head_4_mut(slice, 0, [i0, i1, i2, i3])?;
+    let ([v4, v5, v6, v7], _) = split_head_4_mut(rest, i3 + 1, [i4, i5, i6, i7])?;
     Some([v0, v1, v2, v3, v4, v5, v6, v7])
 }
 
@@ -1198,19 +1145,11 @@ define_run_batch_stages!(
 fn apply_matrix_buf(io: &mut [[f32; 2]], e: &ir::Effect) {
     let [[ll, lr], [rl, rr]] = kontra_effects::matrix::matrix(e);
     if lr == 0.0 && rl == 0.0 {
-        if ll == 1.0 && rr == 1.0 {
-            return;
-        }
-        let (chunks, rem) = io.as_chunks_mut::<4>();
-        for blk in chunks {
-            for f in blk {
+        if ll != 1.0 || rr != 1.0 {
+            for f in io.iter_mut() {
                 f[0] = f[0].algebraic_mul(ll);
                 f[1] = f[1].algebraic_mul(rr);
             }
-        }
-        for f in rem {
-            f[0] = f[0].algebraic_mul(ll);
-            f[1] = f[1].algebraic_mul(rr);
         }
     } else {
         for [l, r] in io.iter_mut() {
@@ -1224,36 +1163,12 @@ fn apply_matrix_buf(io: &mut [[f32; 2]], e: &ir::Effect) {
 #[inline]
 fn apply_drive_out_dry(io: &mut [[f32; 2]], e: &ir::Effect, dry: &[[f32; 2]]) {
     if e.output != 1.0 {
-        let out_g = e.output;
-        let (chunks, rem) = io.as_flattened_mut().as_chunks_mut::<8>();
-        for c in chunks {
-            for x in c {
-                *x = x.algebraic_mul(out_g);
-            }
-        }
-        for x in rem {
-            *x = x.algebraic_mul(out_g);
+        for x in io.as_flattened_mut() {
+            *x = x.algebraic_mul(e.output);
         }
     }
     if e.dry != 0.0 && !dry.is_empty() {
         kontra_dsp::core::simd::mix_scaled_stereo(io, dry, e.dry, e.dry);
-    }
-}
-
-#[inline]
-fn mix_amp_stereo(dst: &mut [[f32; 2]], src: &[[f32; 2]], amp: &[[f32; 2]]) {
-    let (d_chunks, d_rem) = dst.as_chunks_mut::<4>();
-    let (s_chunks, s_rem) = src.as_chunks::<4>();
-    let (a_chunks, a_rem) = amp.as_chunks::<4>();
-    for ((dc, sc), ac) in d_chunks.iter_mut().zip(s_chunks).zip(a_chunks) {
-        for ((d, s), a) in dc.iter_mut().zip(sc).zip(ac) {
-            d[0] = d[0].algebraic_add(s[0].algebraic_mul(a[0]));
-            d[1] = d[1].algebraic_add(s[1].algebraic_mul(a[1]));
-        }
-    }
-    for ((d, s), a) in d_rem.iter_mut().zip(s_rem).zip(a_rem) {
-        d[0] = d[0].algebraic_add(s[0].algebraic_mul(a[0]));
-        d[1] = d[1].algebraic_add(s[1].algebraic_mul(a[1]));
     }
 }
 
@@ -1295,10 +1210,7 @@ fn classify_voice_batch_slot(
         if e.bypass {
             continue;
         }
-        if u.ramp.as_ref().is_some_and(|r| r.at < r.len) {
-            return None;
-        }
-        if count >= MAX_BATCH_STAGES {
+        if count >= MAX_BATCH_STAGES || u.ramp.as_ref().is_some_and(|r| r.at < r.len) {
             return None;
         }
         let is_post = u.insert >= group.amp_split;
@@ -1321,17 +1233,16 @@ fn classify_voice_batch_slot(
             },
             crate::voice_rack::Kind::Eq(_) => StageTag::Eq,
             crate::voice_rack::Kind::Overdrive(od) => {
-                if !od.is_batch_ready() {
-                    return None;
-                }
                 let cid = od.curve_id();
-                if cid == 0 {
+                if !od.is_batch_ready() || cid == 0 {
                     return None;
                 }
                 StageTag::Overdrive(cid)
             }
             crate::voice_rack::Kind::Shaper(core) => {
-                if !u.outer.is_empty()
+                let btag = core.simd_batch_tag();
+                if btag == 0
+                    || !u.outer.is_empty()
                     || matches!(
                         e.kind,
                         ir::EffectKind::Shaper(ir::Shaper {
@@ -1340,10 +1251,6 @@ fn classify_voice_batch_slot(
                         })
                     )
                 {
-                    return None;
-                }
-                let btag = core.simd_batch_tag();
-                if btag == 0 {
                     return None;
                 }
                 StageTag::Shaper(btag)
@@ -1466,8 +1373,7 @@ fn render_voice_chunk(
 ) {
     ws.missing_frames = 0;
     ws.graph_redirected = false;
-    let mut buckets = [BatchBucket::EMPTY; MAX_BATCH_BUCKETS];
-    let mut num_buckets = 0usize;
+    let mut buckets = BatchBuckets::new();
     for index in 0..voices.len() {
         let Some((true, rack_len, zone_idx)) = voices
             .get(index)
@@ -1481,84 +1387,32 @@ fn render_voice_chunk(
                 classify_voice_batch_slot(voices.get(index)?, ctx.groups.get(g)?, false)
             })
             .flatten();
-        if let Some(plan) = plan {
-            let mut found = None;
-            for (bi, b) in buckets.iter().take(num_buckets).enumerate() {
-                if b.sig == plan.sig {
-                    found = Some(bi);
-                    break;
-                }
-            }
-            let bi = match found {
-                Some(bi) => Some(bi),
-                None if num_buckets < MAX_BATCH_BUCKETS => {
-                    let bi = num_buckets;
-                    if let Some(b) = buckets.get_mut(bi) {
-                        b.sig = plan.sig;
-                        b.count = 0;
-                        num_buckets += 1;
-                        Some(bi)
-                    } else {
-                        None
-                    }
-                }
-                None => None,
-            };
-            if let Some(bi) = bi
-                && let Some(b) = buckets.get_mut(bi)
-            {
-                let c = b.count;
-                if let (Some(vs), Some(us)) = (b.voices.get_mut(c), b.unit_idx.get_mut(c)) {
-                    *vs = index;
-                    *us = plan.unit_idx;
-                    b.count = c + 1;
-                }
-                if b.count == 8 {
-                    let full_voices = b.voices;
-                    let full_units = b.unit_idx;
-                    let sig = b.sig;
-                    b.count = 0;
-                    render_batch_in_chunk_8(voices, full_voices, full_units, sig, ctx, ws);
-                }
-            } else {
-                render_scalar_in_chunk(voices, index, ctx, ws);
-            }
-        } else {
-            render_scalar_in_chunk(voices, index, ctx, ws);
+        match plan.map_or(PushOutcome::Overflow, |p| buckets.push(index, p)) {
+            PushOutcome::Queued => {}
+            PushOutcome::Full(v, u, sig) => render_batch_in_chunk_8(voices, v, u, sig, ctx, ws),
+            PushOutcome::Overflow => render_scalar_in_chunk(voices, index, ctx, ws),
         }
     }
-    for b in buckets.iter().take(num_buckets) {
-        let mut off = 0usize;
-        if b.count >= 4
-            && let (Some([v0, v1, v2, v3]), Some([u0, u1, u2, u3])) =
-                (b.voices.first_chunk::<4>(), b.unit_idx.first_chunk::<4>())
-        {
-            render_batch_in_chunk_4(
-                voices,
-                [*v0, *v1, *v2, *v3],
-                [*u0, *u1, *u2, *u3],
-                b.sig,
-                ctx,
-                ws,
-            );
-            off = 4;
-        }
-        for &index in b.voices.iter().take(b.count).skip(off) {
-            render_scalar_in_chunk(voices, index, ctx, ws);
-        }
-    }
+    buckets.flush(|item| match item {
+        FlushItem::Four(v, u, sig) => render_batch_in_chunk_4(voices, v, u, sig, ctx, ws),
+        FlushItem::Scalar(index) => render_scalar_in_chunk(voices, index, ctx, ws),
+    });
 }
 
-fn render_batch_voices_in_chunk<const N: usize>(
+#[allow(clippy::too_many_arguments, reason = "shared voice batch renderer")]
+fn render_batch_voices<const N: usize>(
     voices: &mut [crate::Slot],
     batch: [usize; N],
-    sig: BatchSig,
-    ctx: &VoiceRenderCtx<'_>,
-    ws: &mut crate::racks::pool::WorkerVoiceScratch,
-    bufs: &mut [[[f32; 2]; MAX_SPAN as usize]; N],
-    amp_bufs: &mut Option<[[[f32; 2]; MAX_SPAN as usize]; N]>,
-) {
-    let len = ctx.len;
+    bufs: &mut [[[f32; 2]; MAX_SPAN as usize]],
+    mut amp_bufs: Option<&mut [[[f32; 2]; MAX_SPAN as usize]]>,
+    scratch: &mut kontra_voice::Scratch,
+    stream: &kontra_stream::StreamClient,
+    now: u64,
+    len: usize,
+    missing_frames: &mut u64,
+    zero_for_render: bool,
+) -> [kontra_voice::PreAmpGain; N] {
+    let mut amp_modes = [kontra_voice::PreAmpGain::Const([1.0, 1.0]); N];
     for (k, &idx) in batch.iter().enumerate() {
         let (Some(slot), Some(buf)) = (
             voices.get_mut(idx),
@@ -1568,31 +1422,22 @@ fn render_batch_voices_in_chunk<const N: usize>(
         };
         let before = slot.voice.missing_frames();
         if let Some(amp) = amp_bufs
-            .as_mut()
+            .as_deref_mut()
             .and_then(|a| a.get_mut(k))
             .and_then(|b| b.get_mut(..len))
         {
-            let mut captured = 0usize;
-            slot.voice
-                .render_through(&mut ws.scratch, ctx.stream, ctx.now, amp, |raw| {
-                    let take = raw.len().min(len.saturating_sub(captured));
-                    if let (Some(dst), Some(src)) =
-                        (buf.get_mut(captured..captured + take), raw.get(..take))
-                    {
-                        dst.copy_from_slice(src);
-                        captured += take;
-                    }
-                    raw.fill([1.0, 1.0]);
-                });
-            if let Some(tail) = buf.get_mut(captured..len) {
-                tail.fill([0.0; 2]);
+            if let Some(m) = amp_modes.get_mut(k) {
+                *m = slot.voice.render_pre_amp(scratch, stream, now, buf, amp);
             }
         } else {
-            slot.voice.render(&mut ws.scratch, ctx.stream, ctx.now, buf);
+            if zero_for_render {
+                buf.fill([0.0; 2]);
+            }
+            slot.voice.render(scratch, stream, now, buf);
         }
-        ws.missing_frames += slot.voice.missing_frames() - before;
+        *missing_frames += slot.voice.missing_frames() - before;
     }
-    let _ = sig;
+    amp_modes
 }
 
 fn mix_batch_into_scratch<const N: usize>(
@@ -1602,8 +1447,10 @@ fn mix_batch_into_scratch<const N: usize>(
     ws: &mut crate::racks::pool::WorkerVoiceScratch,
     bufs: &[[[f32; 2]; MAX_SPAN as usize]; N],
     amp_bufs: &Option<[[[f32; 2]; MAX_SPAN as usize]; N]>,
+    amp_modes: &[kontra_voice::PreAmpGain; N],
 ) {
     let len = ctx.len;
+    let is_pre_amp = amp_bufs.is_some();
     for (k, &idx) in batch.iter().enumerate() {
         let Some((zone_idx, note)) = voices.get(idx).map(|s| (s.zone, s.note)) else {
             continue;
@@ -1624,99 +1471,64 @@ fn mix_batch_into_scratch<const N: usize>(
                 ws.target_mut(kind, target_idx, private_bus, len),
                 bufs.get(k).and_then(|b| b.get(..len)),
             ) {
-                if let Some(amp) = amp_bufs
-                    .as_ref()
-                    .and_then(|a| a.get(k))
-                    .and_then(|b| b.get(..len))
-                {
-                    mix_amp_stereo(mix, src, amp);
-                } else {
-                    kontra_dsp::core::simd::mix_scaled_stereo(mix, src, 1.0, 1.0);
-                }
+                mix_pre_amp_slot(
+                    mix,
+                    src,
+                    amp_bufs
+                        .as_ref()
+                        .and_then(|a| a.get(k))
+                        .and_then(|b| b.get(..len)),
+                    amp_modes.get(k).copied(),
+                    is_pre_amp,
+                );
             }
         }
     }
 }
 
-fn render_batch_in_chunk_8(
-    voices: &mut [crate::Slot],
-    batch: [usize; 8],
-    unit_idx: [[u8; MAX_BATCH_STAGES]; 8],
-    sig: BatchSig,
-    ctx: &VoiceRenderCtx<'_>,
-    ws: &mut crate::racks::pool::WorkerVoiceScratch,
-) {
-    let len = ctx.len;
-    let mut bufs = [[[0.0f32; 2]; MAX_SPAN as usize]; 8];
-    let mut amp_bufs = if sig.mode == BatchMode::PreAmpExact {
-        Some([[[0.0f32; 2]; MAX_SPAN as usize]; 8])
-    } else {
-        None
-    };
-    render_batch_voices_in_chunk(voices, batch, sig, ctx, ws, &mut bufs, &mut amp_bufs);
-    if let Some(mut slots) = split_8_mut(voices, batch) {
-        let [b0, b1, b2, b3, b4, b5, b6, b7] = &mut bufs;
-        if let (Some(b0), Some(b1), Some(b2), Some(b3), Some(b4), Some(b5), Some(b6), Some(b7)) = (
-            b0.get_mut(..len),
-            b1.get_mut(..len),
-            b2.get_mut(..len),
-            b3.get_mut(..len),
-            b4.get_mut(..len),
-            b5.get_mut(..len),
-            b6.get_mut(..len),
-            b7.get_mut(..len),
+macro_rules! define_render_batch_in_chunk {
+    ($fn_name:ident, $n:tt) => {
+        fn $fn_name(
+            voices: &mut [crate::Slot],
+            batch: [usize; $n],
+            unit_idx: [[u8; MAX_BATCH_STAGES]; $n],
+            sig: BatchSig,
+            ctx: &VoiceRenderCtx<'_>,
+            ws: &mut crate::racks::pool::WorkerVoiceScratch,
         ) {
-            run_batch_stages_8(
-                &mut slots,
-                [b0, b1, b2, b3, b4, b5, b6, b7],
+            let mut bufs = [[[0.0f32; 2]; MAX_SPAN as usize]; $n];
+            let mut amp_bufs = (sig.mode == BatchMode::PreAmpExact)
+                .then(|| [[[0.0f32; 2]; MAX_SPAN as usize]; $n]);
+            let amp_modes = render_batch_voices(
+                voices,
+                batch,
+                &mut bufs,
+                amp_bufs.as_mut().map(|a| &mut a[..]),
+                &mut ws.scratch,
+                ctx.stream,
+                ctx.now,
+                ctx.len,
+                &mut ws.missing_frames,
+                false,
+            );
+            dispatch_batch_stages!(
+                $n,
+                voices,
+                batch,
+                &mut bufs,
                 &unit_idx,
                 sig,
-                len,
+                ctx.len,
                 ctx.groups,
-                &ctx.plan.zones,
+                &ctx.plan.zones
             );
+            mix_batch_into_scratch(voices, batch, ctx, ws, &bufs, &amp_bufs, &amp_modes);
         }
-    }
-    mix_batch_into_scratch(voices, batch, ctx, ws, &bufs, &amp_bufs);
+    };
 }
 
-fn render_batch_in_chunk_4(
-    voices: &mut [crate::Slot],
-    batch: [usize; 4],
-    unit_idx: [[u8; MAX_BATCH_STAGES]; 4],
-    sig: BatchSig,
-    ctx: &VoiceRenderCtx<'_>,
-    ws: &mut crate::racks::pool::WorkerVoiceScratch,
-) {
-    let len = ctx.len;
-    let mut bufs = [[[0.0f32; 2]; MAX_SPAN as usize]; 4];
-    let mut amp_bufs = if sig.mode == BatchMode::PreAmpExact {
-        Some([[[0.0f32; 2]; MAX_SPAN as usize]; 4])
-    } else {
-        None
-    };
-    render_batch_voices_in_chunk(voices, batch, sig, ctx, ws, &mut bufs, &mut amp_bufs);
-    if let Some(mut slots) = split_4_mut(voices, batch) {
-        let [b0, b1, b2, b3] = &mut bufs;
-        if let (Some(b0), Some(b1), Some(b2), Some(b3)) = (
-            b0.get_mut(..len),
-            b1.get_mut(..len),
-            b2.get_mut(..len),
-            b3.get_mut(..len),
-        ) {
-            run_batch_stages_4(
-                &mut slots,
-                [b0, b1, b2, b3],
-                &unit_idx,
-                sig,
-                len,
-                ctx.groups,
-                &ctx.plan.zones,
-            );
-        }
-    }
-    mix_batch_into_scratch(voices, batch, ctx, ws, &bufs, &amp_bufs);
-}
+define_render_batch_in_chunk!(render_batch_in_chunk_8, 8);
+define_render_batch_in_chunk!(render_batch_in_chunk_4, 4);
 
 fn render_scalar_in_chunk(
     voices: &mut [crate::Slot],

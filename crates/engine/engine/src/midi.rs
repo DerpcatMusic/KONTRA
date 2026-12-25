@@ -16,11 +16,7 @@ impl Engine {
         self.cc_values.get_mut(ch)?.get_mut(cc)
     }
     fn refresh_channel_voices(&mut self, channel: u8, cc: Option<u8>) {
-        let mut hits = std::mem::take(&mut self.hits);
-        self.notes
-            .select(&mut hits, |n| n.host.port_channel() == channel);
-        self.refresh_voices(cc, |slot, _| slot.note.is_some_and(|n| hits.contains(&n)));
-        self.hits = hits;
+        self.refresh_channel(channel, cc);
     }
     fn release_held_note(&mut self, note: NoteRef) {
         if let Some(slot) = self.release_callbacks(note) {
@@ -311,17 +307,13 @@ impl Engine {
                         *v = 0;
                     }
                 }
-                if let Some(rpn) = self.rpn_nrpn.get_mut(ch) {
-                    *rpn = None;
-                }
-                if let Some(p) = self.pedal.get_mut(ch) {
-                    *p = false;
-                }
-                if let Some(p) = self.pedal_raw.get_mut(ch) {
-                    *p = false;
-                }
-                if let Some(s) = self.sostenuto.get_mut(ch) {
-                    *s = false;
+                if let (Some(rpn), Some(p), Some(pr), Some(s)) = (
+                    self.rpn_nrpn.get_mut(ch),
+                    self.pedal.get_mut(ch),
+                    self.pedal_raw.get_mut(ch),
+                    self.sostenuto.get_mut(ch),
+                ) {
+                    (*rpn, *p, *pr, *s) = (None, false, false, false);
                 }
                 self.notes
                     .select(&mut hits, |n| n.host.port_channel() == channel);
@@ -339,8 +331,8 @@ impl Engine {
                         self.release(note);
                     }
                 }
-                self.refresh_voices(None, |slot, _| slot.note.is_some_and(|n| hits.contains(&n)));
                 self.hits = hits;
+                self.refresh_channel(channel, None);
                 return;
             }
             123 => {
@@ -368,7 +360,17 @@ impl Engine {
             _ => {}
         }
         self.hits = hits;
-        self.refresh_channel_voices(channel, Some(controller));
+        if !self.is_tracing()
+            && self.in_dispatch
+            && controller < 128
+            && ch < kontra_behaviour::CHANNELS
+            && let Some(mask) = self.deferred_ch_cc.get_mut(ch)
+        {
+            *mask |= 1u128 << controller;
+            self.deferred_ch_dirty |= 1u64 << ch;
+        } else {
+            self.refresh_channel_voices(channel, Some(controller));
+        }
         self.cc_relays(channel, controller, before, value);
     }
 

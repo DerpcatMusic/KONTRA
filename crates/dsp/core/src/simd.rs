@@ -82,6 +82,43 @@ pub fn mix_scaled_stereo(dst: &mut [[f32; 2]], src: &[[f32; 2]], gl: f32, gr: f3
     mix_scaled_stereo_scalar(dst, src, gl, gr);
 }
 
+/// Per-frame stereo gain-and-accumulate: `dst[i] += src[i] * amp[i]` via
+/// runtime-dispatched `moose_simd::vectorize` (AVX-512 / AVX2+FMA / NEON).
+#[inline]
+pub fn mix_amp_stereo(dst: &mut [[f32; 2]], src: &[[f32; 2]], amp: &[[f32; 2]]) {
+    let n = dst.len().min(src.len()).min(amp.len());
+    let (Some(d), Some(s), Some(a)) = (
+        dst.get_mut(..n).map(<[[f32; 2]]>::as_flattened_mut),
+        src.get(..n).map(<[[f32; 2]]>::as_flattened),
+        amp.get(..n).map(<[[f32; 2]]>::as_flattened),
+    ) else {
+        return;
+    };
+    struct Work<'a> {
+        d: &'a mut [f32],
+        s: &'a [f32],
+        a: &'a [f32],
+    }
+    impl Vectorize for Work<'_> {
+        type Output = ();
+        #[inline(always)]
+        fn run(self) {
+            let (dc, dr) = self.d.as_chunks_mut::<16>();
+            let (sc, sr) = self.s.as_chunks::<16>();
+            let (ac, ar) = self.a.as_chunks::<16>();
+            for ((d16, s16), a16) in dc.iter_mut().zip(sc).zip(ac) {
+                for ((x, &y), &g) in d16.iter_mut().zip(s16).zip(a16) {
+                    *x = x.algebraic_add(y.algebraic_mul(g));
+                }
+            }
+            for ((x, &y), &g) in dr.iter_mut().zip(sr).zip(ar) {
+                *x = x.algebraic_add(y.algebraic_mul(g));
+            }
+        }
+    }
+    vectorize(Work { d, s, a });
+}
+
 #[inline(always)]
 fn mix_scaled_stereo_scalar(dst: &mut [[f32; 2]], src: &[[f32; 2]], gl: f32, gr: f32) {
     let n = dst.len().min(src.len());
@@ -1721,6 +1758,43 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn mix_amp_stereo_matches_f64_oracle() {
+        let mut rng = Rng::new(0x5EED_A110);
+        let lens = [
+            0usize, 1, 2, 3, 7, 15, 16, 17, 31, 32, 33, 64, 127, 256, 512,
+        ];
+        for &n in &lens {
+            for &scale in &SCALES {
+                let dst0 = rng.frames(n, scale);
+                let src = rng.frames(n, scale);
+                let amp = rng.frames(n, 2.0);
+                let mut got = dst0.clone();
+                mix_amp_stereo(&mut got, &src, &amp);
+                let want: Vec<[f32; 2]> = dst0
+                    .iter()
+                    .zip(&src)
+                    .zip(&amp)
+                    .map(|((d, s), a)| {
+                        [
+                            (f64::from(d[0]) + f64::from(s[0]) * f64::from(a[0])) as f32,
+                            (f64::from(d[1]) + f64::from(s[1]) * f64::from(a[1])) as f32,
+                        ]
+                    })
+                    .collect();
+                assert_frames_close(&got, &want, 1e-5 * scale.max(1e-6), "mix_amp_stereo_f64");
+            }
+        }
+        // Edge cases: silence and denormals.
+        let mut dst = vec![[0.0f32; 2]; 37];
+        let src = vec![[1e-40f32, -1e-40f32]; 37];
+        let amp = vec![[0.5f32, 0.25f32]; 37];
+        mix_amp_stereo(&mut dst, &src, &amp);
+        for frame in &dst {
+            assert!(frame[0].is_finite() && frame[1].is_finite());
         }
     }
 }

@@ -133,10 +133,16 @@ fn clamp_hz(hz: f32, rate: f64, fallback: f64) -> f64 {
 pub fn shelf(hz: f32, gain_db: f32, slope: f32, side: Side, rate: u32) -> Biquad {
     let rate = f64::from(rate.max(1));
     let w = std::f64::consts::TAU * clamp_hz(hz, rate, 1000.0) / rate;
-    let a = 10f64.powf(finite_clamp_f64(f64::from(gain_db), -96.0, 96.0, 0.0) / 40.0);
+    let db = finite_clamp_f64(f64::from(gain_db), -96.0, 96.0, 0.0);
+    let a = if db == 0.0 {
+        1.0
+    } else {
+        (db * (std::f64::consts::LOG2_10 / 40.0)).exp2()
+    };
     let s = finite_clamp_f64(f64::from(slope), 0.01, 1.0, 0.707);
-    let alpha = w.sin() / 2.0 * ((a + 1.0 / a) * (1.0 / s - 1.0) + 2.0).sqrt();
-    cookbook::shelf(w.cos(), alpha, a, side).into()
+    let (sin_w, cos_w) = w.sin_cos();
+    let alpha = sin_w / 2.0 * ((a + 1.0 / a) * (1.0 / s - 1.0) + 2.0).sqrt();
+    cookbook::shelf(cos_w, alpha, a, side).into()
 }
 
 /// The cookbook peaking (bell) biquad at `hz`, resonance `q`, and `gain_db`.
@@ -144,9 +150,15 @@ pub fn shelf(hz: f32, gain_db: f32, slope: f32, side: Side, rate: u32) -> Biquad
 pub fn peak(hz: f32, q: f32, gain_db: f32, rate: u32) -> Biquad {
     let rate = f64::from(rate.max(1));
     let w = std::f64::consts::TAU * clamp_hz(hz, rate, 1000.0) / rate;
-    let a = 10f64.powf(finite_clamp_f64(f64::from(gain_db), -96.0, 96.0, 0.0) / 40.0);
-    let alpha = w.sin() / (2.0 * finite_clamp_f64(f64::from(q), 1e-3, 100.0, 0.707));
-    cookbook::bell(w.cos(), alpha, a).into()
+    let db = finite_clamp_f64(f64::from(gain_db), -96.0, 96.0, 0.0);
+    let a = if db == 0.0 {
+        1.0
+    } else {
+        (db * (std::f64::consts::LOG2_10 / 40.0)).exp2()
+    };
+    let (sin_w, cos_w) = w.sin_cos();
+    let alpha = sin_w / (2.0 * finite_clamp_f64(f64::from(q), 1e-3, 100.0, 0.707));
+    cookbook::bell(cos_w, alpha, a).into()
 }
 
 /// The cookbook second-order low-pass at `hz`, resonance `q`.
@@ -155,7 +167,8 @@ pub fn low_pass(hz: f32, q: f32, rate: u32) -> Biquad {
     let rate = f64::from(rate.max(1));
     let w = std::f64::consts::TAU * clamp_hz(hz, rate, 1000.0) / rate;
     let q = finite_clamp_f64(f64::from(q), 1e-3, 100.0, 0.707);
-    cookbook::low_pass(w.cos(), w.sin() / (2.0 * q)).into()
+    let (sin_w, cos_w) = w.sin_cos();
+    cookbook::low_pass(cos_w, sin_w / (2.0 * q)).into()
 }
 
 /// The cookbook second-order high-pass at `hz`, resonance `q` (½ two
@@ -165,7 +178,8 @@ pub fn high_pass(hz: f32, q: f32, rate: u32) -> Biquad {
     let rate = f64::from(rate.max(1));
     let w = std::f64::consts::TAU * clamp_hz(hz, rate, 1000.0) / rate;
     let q = finite_clamp_f64(f64::from(q), 1e-3, 100.0, 0.707);
-    cookbook::high_pass(w.cos(), w.sin() / (2.0 * q)).into()
+    let (sin_w, cos_w) = w.sin_cos();
+    cookbook::high_pass(cos_w, sin_w / (2.0 * q)).into()
 }
 
 /// Bilinear first-order high-pass at `hz`, pre-warped at the corner.
@@ -266,5 +280,114 @@ pub fn flush_f32(x: f32) -> f32 {
 pub fn flush_f32_slice(state: &mut [f32]) {
     for s in state {
         *s = flush_f32(*s);
+    }
+}
+
+#[cfg(test)]
+mod cookbook_oracle_tests {
+    use super::*;
+
+    fn run_impulse(mut b: Biquad) -> [f64; 16] {
+        let mut out = [0.0f64; 16];
+        for (i, slot) in out.iter_mut().enumerate() {
+            let x = if i == 0 { 1.0 } else { 0.0 };
+            *slot = b.tick_f64(x, 0.0).0;
+        }
+        out
+    }
+
+    #[test]
+    fn biquad_builders_match_f64_powf_reference_oracle() {
+        let rates = [44_100u32, 48_000, 96_000];
+        let freqs = [
+            1.0f32,
+            20.0,
+            440.0,
+            4000.0,
+            19_500.0,
+            99_999.0,
+            f32::NAN,
+            f32::INFINITY,
+        ];
+        let dbs = [
+            -96.0f32,
+            -24.0,
+            -6.5,
+            0.0,
+            6.5,
+            24.0,
+            96.0,
+            f32::NAN,
+            -f32::INFINITY,
+        ];
+        let qs = [1e-3f32, 0.5, 0.707, 4.0, 100.0, f32::NAN];
+        let slopes = [0.01f32, 0.5, 0.707, 1.0, f32::NAN];
+
+        for &rate in &rates {
+            let r = f64::from(rate);
+            for &hz in &freqs {
+                let w = std::f64::consts::TAU * clamp_hz(hz, r, 1000.0) / r;
+                for &q in &qs {
+                    let qf = finite_clamp_f64(f64::from(q), 1e-3, 100.0, 0.707);
+                    let ref_lp: Biquad = cookbook::low_pass(w.cos(), w.sin() / (2.0 * qf)).into();
+                    let ref_hp: Biquad = cookbook::high_pass(w.cos(), w.sin() / (2.0 * qf)).into();
+                    for (got, want) in run_impulse(low_pass(hz, q, rate))
+                        .into_iter()
+                        .zip(run_impulse(ref_lp))
+                    {
+                        assert!(
+                            (got - want).abs() <= 1e-12 * want.abs().max(1.0),
+                            "low_pass mismatch hz={hz} q={q} rate={rate}: {got} vs {want}"
+                        );
+                    }
+                    for (got, want) in run_impulse(high_pass(hz, q, rate))
+                        .into_iter()
+                        .zip(run_impulse(ref_hp))
+                    {
+                        assert!(
+                            (got - want).abs() <= 1e-12 * want.abs().max(1.0),
+                            "high_pass mismatch hz={hz} q={q} rate={rate}: {got} vs {want}"
+                        );
+                    }
+                    for &db in &dbs {
+                        let a_ref =
+                            10f64.powf(finite_clamp_f64(f64::from(db), -96.0, 96.0, 0.0) / 40.0);
+                        let alpha_ref = w.sin() / (2.0 * qf);
+                        let ref_peak: Biquad = cookbook::bell(w.cos(), alpha_ref, a_ref).into();
+                        for (got, want) in run_impulse(peak(hz, q, db, rate))
+                            .into_iter()
+                            .zip(run_impulse(ref_peak))
+                        {
+                            assert!(
+                                (got - want).abs() <= 1e-10 * want.abs().max(1.0),
+                                "peak mismatch hz={hz} q={q} db={db} rate={rate}: {got} vs {want}"
+                            );
+                        }
+                    }
+                }
+                for &slope in &slopes {
+                    let sf = finite_clamp_f64(f64::from(slope), 0.01, 1.0, 0.707);
+                    for &db in &dbs {
+                        let a_ref =
+                            10f64.powf(finite_clamp_f64(f64::from(db), -96.0, 96.0, 0.0) / 40.0);
+                        let alpha_ref =
+                            w.sin() / 2.0 * ((a_ref + 1.0 / a_ref) * (1.0 / sf - 1.0) + 2.0).sqrt();
+                        for side in [Side::Low, Side::High] {
+                            let ref_sh: Biquad =
+                                cookbook::shelf(w.cos(), alpha_ref, a_ref, side).into();
+                            for (got, want) in run_impulse(shelf(hz, db, slope, side, rate))
+                                .into_iter()
+                                .zip(run_impulse(ref_sh))
+                            {
+                                assert!(
+                                    (got - want).abs() <= 1e-10 * want.abs().max(1.0),
+                                    "shelf mismatch hz={hz} db={db} slope={slope} rate={rate}: {got} vs {want}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

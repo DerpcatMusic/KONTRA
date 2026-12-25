@@ -56,7 +56,9 @@ impl Engine {
     }
 
     pub(super) fn refresh_group_voices(&mut self, group: usize) {
-        self.refresh_voices_inner(None, 0, Some(group), |_, zone| zone.group as usize == group);
+        self.refresh_voices_inner(None, 0, Some(group), None, |_, zone| {
+            zone.group as usize == group
+        });
     }
     /// Recomputes pitch and gain of a note's voices; with `cc`, only the gain
     /// of voices whose zone crossfades on that controller.
@@ -69,13 +71,42 @@ impl Engine {
     /// Each voice's result reads only its own note, zone and group, so the
     /// order the voices are visited in does not matter.
     pub(crate) fn refresh_voices(&mut self, cc: Option<u8>, pick: impl Fn(&Slot, &Zone) -> bool) {
-        self.refresh_voices_inner(cc, 0, None, pick);
+        self.refresh_voices_inner(cc, 0, None, None, pick);
     }
 
     /// Recomputes every sounding voice that follows any controller bit in `cc_mask`
     /// in a single coalesced pass.
     pub(crate) fn refresh_voices_cc_mask(&mut self, cc_mask: u128) {
-        self.refresh_voices_inner(None, cc_mask, None, |_, _| true);
+        self.refresh_voices_inner(None, cc_mask, None, None, |_, _| true);
+    }
+
+    pub(crate) fn refresh_channel(&mut self, channel: u8, cc: Option<u8>) {
+        self.refresh_voices_inner(cc, 0, None, Some(channel), |_, _| true);
+    }
+
+    pub(crate) fn refresh_channel_cc_mask(&mut self, channel: u8, cc_mask: u128) {
+        if cc_mask == 0 {
+            return;
+        }
+        let (cc, mask) = if cc_mask.count_ones() == 1 {
+            (Some(cc_mask.trailing_zeros() as u8), 0)
+        } else {
+            (None, cc_mask)
+        };
+        self.refresh_voices_inner(cc, mask, None, Some(channel), |_, _| true);
+    }
+
+    pub(crate) fn flush_deferred_channel_refreshes(&mut self) {
+        let mut dirty = std::mem::take(&mut self.deferred_ch_dirty);
+        while dirty != 0 {
+            let ch = dirty.trailing_zeros() as usize;
+            dirty &= dirty - 1;
+            if let Some(mask) = self.deferred_ch_cc.get_mut(ch).map(std::mem::take)
+                && mask != 0
+            {
+                self.refresh_channel_cc_mask(ch as u8, mask);
+            }
+        }
     }
 
     fn refresh_voices_inner(
@@ -83,6 +114,7 @@ impl Engine {
         cc: Option<u8>,
         cc_mask: u128,
         group: Option<usize>,
+        channel: Option<u8>,
         pick: impl Fn(&Slot, &Zone) -> bool,
     ) {
         let end = self.live_end.min(self.voices.len());
@@ -97,6 +129,7 @@ impl Engine {
         let tracing = self.is_tracing();
         let mut cache = std::mem::take(&mut self.group_span);
         cache.begin();
+        self.eq_span.begin();
         while next < end {
             let i = next;
             next = if group.is_some() {
@@ -116,6 +149,9 @@ impl Engine {
             let Some(n) = slot.note.and_then(|note| self.notes.get(note).copied()) else {
                 continue;
             };
+            if channel.is_some_and(|ch| n.host.port_channel() != ch) {
+                continue;
+            }
             #[cfg(feature = "trace")]
             let trace_cc = cc.or_else(|| {
                 self.running

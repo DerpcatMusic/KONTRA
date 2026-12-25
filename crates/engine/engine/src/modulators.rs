@@ -96,6 +96,7 @@ impl Engine {
         let span = (MAX_SPAN - self.now.0 % MAX_SPAN) as f32 / rate as f32;
         let mut cache = std::mem::take(&mut self.group_span);
         cache.begin();
+        self.eq_span.begin();
         let tracing = self.is_tracing();
         let glide_step = |cur: f32, to: f32, tau: f32| {
             if cur == to {

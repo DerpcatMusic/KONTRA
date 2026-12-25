@@ -10,13 +10,75 @@ pub(crate) use kontra_racks::voice_rack::{
     Kind, MIN_DAMPING, Ramp, Tune, Unit, comb_line, combs, process, start, template, tune_unit,
 };
 
+type EqVal = Option<([ir::Bell; 4], Option<(Option<f32>, Option<f32>)>)>;
+
+#[derive(Clone, Copy)]
+enum EqSlotCache {
+    Unset,
+    VoiceDependent,
+    Shared(EqVal),
+}
+
+/// Epoch-tagged per-group cache for shared voice-EQ tuning (pre-allocated, zero RT alloc).
+pub(crate) struct EqSpanCache {
+    epoch: u32,
+    entries: Box<[(u32, u8, [EqSlotCache; crate::voice_gain::RACK_CACHE_SLOTS])]>,
+}
+
+impl EqSpanCache {
+    pub(crate) fn new(groups: usize) -> Self {
+        let init = (
+            0,
+            u8::MAX,
+            [EqSlotCache::Unset; crate::voice_gain::RACK_CACHE_SLOTS],
+        );
+        Self {
+            epoch: 0,
+            entries: vec![init; groups].into(),
+        }
+    }
+    #[inline]
+    pub(crate) fn begin(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.entries.iter_mut().for_each(|e| e.0 = 0);
+            self.epoch = 1;
+        }
+    }
+    #[inline]
+    fn get(&self, g: usize, ch: u8, ins: usize) -> Option<EqSlotCache> {
+        let e = self.entries.get(g)?;
+        (e.0 == self.epoch && e.1 == ch)
+            .then(|| e.2.get(ins).copied())
+            .flatten()
+    }
+    #[inline]
+    fn set(&mut self, g: usize, ch: u8, ins: usize, val: EqSlotCache) {
+        if let Some(e) = self.entries.get_mut(g) {
+            if e.0 != self.epoch || e.1 != ch {
+                *e = (
+                    self.epoch,
+                    ch,
+                    [EqSlotCache::Unset; crate::voice_gain::RACK_CACHE_SLOTS],
+                );
+            }
+            if let Some(slot) = e.2.get_mut(ins) {
+                *slot = val;
+            }
+        }
+    }
+}
+
+#[inline]
+fn eq_val_to_tune(res: EqVal) -> Option<Tune<'static>> {
+    res.map(|(b, p)| p.map_or(Tune::Eq(b), |(hp, lp)| Tune::EqPass(b, hp, lp)))
+}
+
 #[inline]
 fn opt_hz_close(a: Option<f32>, b: Option<f32>) -> bool {
-    match (a, b) {
-        (Some(x), Some(y)) => (x - y).abs() <= 1e-6 * y.max(1.0),
-        (None, None) => true,
-        _ => false,
-    }
+    a.zip(b).map_or(a.is_none() && b.is_none(), |(x, y)| {
+        (x - y).abs() <= 1e-6 * y.max(1.0)
+    })
 }
 
 #[inline]
@@ -190,7 +252,7 @@ impl Engine {
                 Kind::Filter(_) => self
                     .voice_filter_cached(zone, insert, note, age, cache)
                     .map(|(hz, k)| Tune::Filter(hz, k)),
-                Kind::Eq(_) => self.voice_eq_tune(zone, insert, note, age),
+                Kind::Eq(_) => self.voice_eq_tune_cached(zone, insert, note, age, cache),
                 Kind::Comb(_) => self
                     .voice_comb_cached(zone, insert, note, age, cache)
                     .map(|(hz, g)| Tune::Comb(hz, g)),
@@ -566,6 +628,41 @@ impl Engine {
         Some(kind)
     }
 
+    pub(crate) fn voice_eq_tune_cached(
+        &mut self,
+        zone: &Zone,
+        insert: u8,
+        note: &Note,
+        age: Age,
+        cache: Option<&crate::voice_gain::GroupModCache>,
+    ) -> Option<Tune<'static>> {
+        let (g, ins, ch) = (
+            zone.group as usize,
+            usize::from(insert),
+            note.host.port_channel(),
+        );
+        if let Some(c) = cache
+            && ins < crate::voice_gain::RACK_CACHE_SLOTS
+        {
+            return match self.eq_span.get(g, ch, ins) {
+                Some(EqSlotCache::Shared(res)) => eq_val_to_tune(res),
+                Some(EqSlotCache::VoiceDependent) => self.voice_eq_tune(zone, insert, note, age),
+                Some(EqSlotCache::Unset) | None => {
+                    let (res, shared) =
+                        self.voice_eq_tune_inner(zone, insert, note, age, Some(c.free_lfo_mask));
+                    let entry = if shared {
+                        EqSlotCache::Shared(res)
+                    } else {
+                        EqSlotCache::VoiceDependent
+                    };
+                    self.eq_span.set(g, ch, ins, entry);
+                    eq_val_to_tune(res)
+                }
+            };
+        }
+        self.voice_eq_tune(zone, insert, note, age)
+    }
+
     pub(crate) fn voice_eq_tune(
         &self,
         zone: &Zone,
@@ -573,7 +670,20 @@ impl Engine {
         note: &Note,
         age: Age,
     ) -> Option<Tune<'static>> {
-        let (group, effect) = self.group_insert(zone, insert)?;
+        eq_val_to_tune(self.voice_eq_tune_inner(zone, insert, note, age, None).0)
+    }
+
+    fn voice_eq_tune_inner(
+        &self,
+        zone: &Zone,
+        insert: u8,
+        note: &Note,
+        age: Age,
+        free_lfo_mask: Option<u32>,
+    ) -> (EqVal, bool) {
+        let Some((group, effect)) = self.group_insert(zone, insert) else {
+            return (None, true);
+        };
         let (mut bells, pass) = match effect.kind {
             ir::EffectKind::Eq(b) => (b, None),
             ir::EffectKind::EqPass {
@@ -581,18 +691,28 @@ impl Engine {
                 hp_hz,
                 lp_hz,
             } => (bands, Some((hp_hz, lp_hz))),
-            _ => return None,
+            _ => return (None, true),
         };
-        let (mut shift, mut limit, mut has_ep) = ([0.0f32; 4], [f32::INFINITY; 4], false);
+        let (mut shift, mut limit, mut has_ep, mut all_shared) =
+            ([0.0f32; 4], [f32::INFINITY; 4], false, true);
         self.for_each_bucket_mod(
             zone.group as usize,
             group,
             mod_bits::VOICE_RACK,
             |idx| idx.rack_insert_mods(insert),
-            |_, m, _| {
+            |i, m, idx| {
                 let r = m.route;
+                let check_shared = |all_shared: &mut bool| {
+                    if let Some(mask) = free_lfo_mask
+                        && r.depth != 0.0
+                        && !crate::voice_gain::route_shared(group, idx, i, r.source, mask)
+                    {
+                        *all_shared = false;
+                    }
+                };
                 match r.target {
-                    ir::ParamAddr::EqBandGain { insert: i, band } if i == insert => {
+                    ir::ParamAddr::EqBandGain { insert: ins, band } if ins == insert => {
+                        check_shared(&mut all_shared);
                         let lim = match r.law {
                             ir::RouteLaw::Clamp(l) => l.abs(),
                             _ => f32::INFINITY,
@@ -600,7 +720,9 @@ impl Engine {
                         let input = self.routed(zone, r.source, note, age);
                         let amount = input.unwrap_or(0.0) * r.depth;
                         #[cfg(feature = "trace")]
-                        self.trace_route(zone, m, input, amount, crate::RouteUnit::EqDecibels);
+                        if free_lfo_mask.is_none() {
+                            self.trace_route(zone, m, input, amount, crate::RouteUnit::EqDecibels);
+                        }
                         if let (Some(s), Some(l)) = (
                             shift.get_mut(usize::from(band)),
                             limit.get_mut(usize::from(band)),
@@ -608,7 +730,10 @@ impl Engine {
                             (*s, *l) = (*s + amount, l.min(lim));
                         }
                     }
-                    ir::ParamAddr::EffectParam { insert: i, .. } if i == insert => has_ep = true,
+                    ir::ParamAddr::EffectParam { insert: ins, .. } if ins == insert => {
+                        check_shared(&mut all_shared);
+                        has_ep = true;
+                    }
                     _ => {}
                 }
             },
@@ -622,10 +747,7 @@ impl Engine {
         {
             bells.iter_mut().zip(moved).for_each(|(b, m)| b.hz = m.hz);
         }
-        Some(match pass {
-            Some((hp, lp)) => Tune::EqPass(bells, hp, lp),
-            None => Tune::Eq(bells),
-        })
+        (Some((bells, pass)), all_shared)
     }
 
     pub(crate) fn voice_bells(

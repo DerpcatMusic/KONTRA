@@ -18,6 +18,10 @@ use kontra_law::HadamardNetwork;
 use crate::Settings;
 use crate::fade::flush;
 use kontra_dsp_core::DelayLine;
+use kontra_dsp_core::math::fast_sin_cycles_f32;
+use kontra_dsp_core::simd::reverb::{
+    HadamardSoaState, hadamard_fdn_block_8, hadamard_fdn_block_16, hadamard_read_line_linear,
+};
 
 const BLOCK: usize = 64;
 const MAX_LINES: usize = 16;
@@ -248,46 +252,94 @@ impl Hadamard {
     }
 
     fn block(&mut self, io: &mut [[f32; 2]]) {
-        let frames = io.len() as f32;
+        let len = io.len();
+        if len == 0 {
+            return;
+        }
+        let frames = len as f32;
+        let n = self.taps.len();
         // Each line's delay glides to where its LFO is at the block's end,
         // moving at most a frame per frame.
         let mut from = [0.0; MAX_LINES];
         let mut step = [0.0; MAX_LINES];
+        let mut min_delay = f32::INFINITY;
         for ((t, from), step) in self.taps.iter_mut().zip(&mut from).zip(&mut step) {
             t.phase = (t.phase + t.inc * frames).fract();
-            let to = t.len + t.depth * (TAU * t.phase).sin();
+            let to = t.len + t.depth * fast_sin_cycles_f32(t.phase);
             let change = (to - t.delay).clamp(-(frames - 1e-3), frames - 1e-3);
             *from = t.delay;
             *step = change / frames;
+            let d0 = (t.delay + *step).max(1.0);
             t.delay += change;
+            let d1 = t.delay.max(1.0);
+            min_delay = min_delay.min(d0).min(d1);
         }
+
         let (g, input, keep) = (self.diffusion, self.input, 1.0 - self.dc_pole);
-        for (k, frame) in io.iter_mut().enumerate() {
-            let w = self.w;
-            let mut fed = [0.0; 2];
-            for (c, (fed, x)) in fed.iter_mut().zip(frame.iter()).enumerate() {
-                let (Some(pre), Some(aps)) = (self.pre.get_mut(c), self.diffusers.get_mut(c))
-                else {
-                    continue;
-                };
-                pre.write_at(w, x * input);
-                let mut v = pre.read_at(w);
+        // Pre-pass: predelay + 4 stereo allpass diffusers (decoupled from FDN
+        // delay lines so each diffuser ring streams hot in L1).
+        let mut fed = [[0.0f32; 2]; BLOCK];
+        let w0 = self.w;
+        for c in 0..2 {
+            let (Some(pre), Some(aps)) = (self.pre.get_mut(c), self.diffusers.get_mut(c)) else {
+                continue;
+            };
+            let mut chan = [0.0f32; BLOCK];
+            if let Some(dst) = chan.get_mut(..len) {
+                for (k, (d, frame)) in dst.iter_mut().zip(io.iter()).enumerate() {
+                    let w = w0.wrapping_add(k);
+                    let sample = frame.get(c).copied().unwrap_or(0.0);
+                    pre.write_at(w, sample * input);
+                    *d = pre.read_at(w);
+                }
                 if self.law.diffusers {
                     for ap in aps {
-                        let held = ap.read_at(w);
-                        let u = v - g * held;
-                        ap.write_at(w, flush(u));
-                        v = held + g * u;
+                        for (k, v) in dst.iter_mut().enumerate() {
+                            let w = w0.wrapping_add(k);
+                            let held = ap.read_at(w);
+                            let u = *v - g * held;
+                            ap.write_at(w, flush(u));
+                            *v = held + g * u;
+                        }
                     }
                 }
-                *fed = v;
+                for (f, &v) in fed.iter_mut().zip(dst.iter()) {
+                    if let Some(slot) = f.get_mut(c) {
+                        *slot = v;
+                    }
+                }
             }
+        }
+
+        // Fast SIMD SoA path for 16-line and 8-line networks when every delay
+        // line exceeds the block length (`floor(delay) >= len` guarantees block
+        // reads never alias current-block writes).
+        if min_delay >= (len as f32 + 1.0) && (n == 16 || n == 8) {
+            if n == 16 {
+                self.block_simd_16(io, &fed, &from, &step, keep);
+            } else {
+                self.block_simd_8(io, &fed, &from, &step, keep);
+            }
+            if let Some(p) = self.rolloff {
+                for frame in io.iter_mut() {
+                    for (r, wet) in self.rolled.iter_mut().zip(frame.iter_mut()) {
+                        *r = flush(*wet + p * (*r - *wet));
+                        *wet = *r;
+                    }
+                }
+            }
+            self.w = w0.wrapping_add(len);
+            return;
+        }
+
+        // General scalar fallback (2/4 lines or tiny rooms with delay < block).
+        for (k, (frame, fed_k)) in io.iter_mut().zip(&fed).enumerate() {
+            let w = w0.wrapping_add(k);
             let mut y = [0.0; MAX_LINES];
             let at = (k + 1) as f32;
             for (((y, t), from), step) in y.iter_mut().zip(&*self.taps).zip(&from).zip(&step) {
                 *y = t.line.read_linear_at(w, (from + step * at).max(1.0)) * t.gain;
             }
-            let n = self.taps.len();
             let lines = y.get_mut(..n).unwrap_or_default();
             fwht(lines);
             let mut wet = [0.0; 2];
@@ -300,7 +352,7 @@ impl Hadamard {
             for (i, (y, t)) in lines.iter().zip(self.taps.iter_mut()).enumerate() {
                 let v = t.high.tick(t.low.tick(*y));
                 t.dc = flush(t.dc + keep * (v - t.dc));
-                let back = v - t.dc + fed.get(i % 2).copied().unwrap_or(0.0);
+                let back = v - t.dc + fed_k.get(i % 2).copied().unwrap_or(0.0);
                 t.line.write_at(w, flush(back));
             }
             if let Some(p) = self.rolloff {
@@ -310,7 +362,187 @@ impl Hadamard {
                 }
             }
             *frame = wet;
-            self.w = w.wrapping_add(1);
+        }
+        self.w = w0.wrapping_add(len);
+    }
+
+    fn block_simd_16(
+        &mut self,
+        io: &mut [[f32; 2]],
+        fed: &[[f32; 2]; BLOCK],
+        from: &[f32; MAX_LINES],
+        step: &[f32; MAX_LINES],
+        keep: f32,
+    ) {
+        let len = io.len();
+        let w0 = self.w;
+        let mut taps_io = [[0.0f32; 16]; BLOCK];
+        let Some(taps_slice) = taps_io.get_mut(..len) else {
+            return;
+        };
+        let Some(fed_slice) = fed.get(..len) else {
+            return;
+        };
+        let mut low_b0 = [0.0f32; 16];
+        let mut low_b1 = [0.0f32; 16];
+        let mut low_a1 = [0.0f32; 16];
+        let mut low_x1 = [0.0f32; 16];
+        let mut low_y1 = [0.0f32; 16];
+        let mut high_b0 = [0.0f32; 16];
+        let mut high_b1 = [0.0f32; 16];
+        let mut high_a1 = [0.0f32; 16];
+        let mut high_x1 = [0.0f32; 16];
+        let mut high_y1 = [0.0f32; 16];
+        let mut dc = [0.0f32; 16];
+
+        for (i, ((t, &f), &s)) in self.taps.iter().zip(from).zip(step).enumerate() {
+            hadamard_read_line_linear(t.line.as_slice(), w0, f, s, t.gain, i, taps_slice);
+            if let (Some(lb0), Some(lb1), Some(la1), Some(lx1), Some(ly1)) = (
+                low_b0.get_mut(i),
+                low_b1.get_mut(i),
+                low_a1.get_mut(i),
+                low_x1.get_mut(i),
+                low_y1.get_mut(i),
+            ) {
+                (*lb0, *lb1, *la1, *lx1, *ly1) = (t.low.b0, t.low.b1, t.low.a1, t.low.x1, t.low.y1);
+            }
+            if let (Some(hb0), Some(hb1), Some(ha1), Some(hx1), Some(hy1), Some(d)) = (
+                high_b0.get_mut(i),
+                high_b1.get_mut(i),
+                high_a1.get_mut(i),
+                high_x1.get_mut(i),
+                high_y1.get_mut(i),
+                dc.get_mut(i),
+            ) {
+                (*hb0, *hb1, *ha1, *hx1, *hy1, *d) =
+                    (t.high.b0, t.high.b1, t.high.a1, t.high.x1, t.high.y1, t.dc);
+            }
+        }
+
+        let mut st = HadamardSoaState {
+            low_b0: &low_b0,
+            low_b1: &low_b1,
+            low_a1: &low_a1,
+            low_x1: &mut low_x1,
+            low_y1: &mut low_y1,
+            high_b0: &high_b0,
+            high_b1: &high_b1,
+            high_a1: &high_a1,
+            high_x1: &mut high_x1,
+            high_y1: &mut high_y1,
+            dc: &mut dc,
+            keep,
+            out_weights: self.out,
+        };
+        hadamard_fdn_block_16(taps_slice, fed_slice, io, &mut st);
+
+        let mut write_buf = [0.0f32; BLOCK];
+        if let Some(wb) = write_buf.get_mut(..len) {
+            for (i, t) in self.taps.iter_mut().enumerate() {
+                if let (Some(&lx1), Some(&ly1), Some(&hx1), Some(&hy1), Some(&d)) = (
+                    low_x1.get(i),
+                    low_y1.get(i),
+                    high_x1.get(i),
+                    high_y1.get(i),
+                    dc.get(i),
+                ) {
+                    (t.low.x1, t.low.y1, t.high.x1, t.high.y1, t.dc) = (lx1, ly1, hx1, hy1, d);
+                }
+                for (dst, row) in wb.iter_mut().zip(taps_slice.iter()) {
+                    *dst = flush(row.get(i).copied().unwrap_or(0.0));
+                }
+                t.line.write_slice_at(w0, wb);
+            }
+        }
+    }
+
+    fn block_simd_8(
+        &mut self,
+        io: &mut [[f32; 2]],
+        fed: &[[f32; 2]; BLOCK],
+        from: &[f32; MAX_LINES],
+        step: &[f32; MAX_LINES],
+        keep: f32,
+    ) {
+        let len = io.len();
+        let w0 = self.w;
+        let mut taps_io = [[0.0f32; 8]; BLOCK];
+        let Some(taps_slice) = taps_io.get_mut(..len) else {
+            return;
+        };
+        let Some(fed_slice) = fed.get(..len) else {
+            return;
+        };
+        let mut low_b0 = [0.0f32; 8];
+        let mut low_b1 = [0.0f32; 8];
+        let mut low_a1 = [0.0f32; 8];
+        let mut low_x1 = [0.0f32; 8];
+        let mut low_y1 = [0.0f32; 8];
+        let mut high_b0 = [0.0f32; 8];
+        let mut high_b1 = [0.0f32; 8];
+        let mut high_a1 = [0.0f32; 8];
+        let mut high_x1 = [0.0f32; 8];
+        let mut high_y1 = [0.0f32; 8];
+        let mut dc = [0.0f32; 8];
+
+        for (i, ((t, &f), &s)) in self.taps.iter().zip(from).zip(step).enumerate() {
+            hadamard_read_line_linear(t.line.as_slice(), w0, f, s, t.gain, i, taps_slice);
+            if let (Some(lb0), Some(lb1), Some(la1), Some(lx1), Some(ly1)) = (
+                low_b0.get_mut(i),
+                low_b1.get_mut(i),
+                low_a1.get_mut(i),
+                low_x1.get_mut(i),
+                low_y1.get_mut(i),
+            ) {
+                (*lb0, *lb1, *la1, *lx1, *ly1) = (t.low.b0, t.low.b1, t.low.a1, t.low.x1, t.low.y1);
+            }
+            if let (Some(hb0), Some(hb1), Some(ha1), Some(hx1), Some(hy1), Some(d)) = (
+                high_b0.get_mut(i),
+                high_b1.get_mut(i),
+                high_a1.get_mut(i),
+                high_x1.get_mut(i),
+                high_y1.get_mut(i),
+                dc.get_mut(i),
+            ) {
+                (*hb0, *hb1, *ha1, *hx1, *hy1, *d) =
+                    (t.high.b0, t.high.b1, t.high.a1, t.high.x1, t.high.y1, t.dc);
+            }
+        }
+
+        let mut st = HadamardSoaState {
+            low_b0: &low_b0,
+            low_b1: &low_b1,
+            low_a1: &low_a1,
+            low_x1: &mut low_x1,
+            low_y1: &mut low_y1,
+            high_b0: &high_b0,
+            high_b1: &high_b1,
+            high_a1: &high_a1,
+            high_x1: &mut high_x1,
+            high_y1: &mut high_y1,
+            dc: &mut dc,
+            keep,
+            out_weights: self.out,
+        };
+        hadamard_fdn_block_8(taps_slice, fed_slice, io, &mut st);
+
+        let mut write_buf = [0.0f32; BLOCK];
+        if let Some(wb) = write_buf.get_mut(..len) {
+            for (i, t) in self.taps.iter_mut().enumerate() {
+                if let (Some(&lx1), Some(&ly1), Some(&hx1), Some(&hy1), Some(&d)) = (
+                    low_x1.get(i),
+                    low_y1.get(i),
+                    high_x1.get(i),
+                    high_y1.get(i),
+                    dc.get(i),
+                ) {
+                    (t.low.x1, t.low.y1, t.high.x1, t.high.y1, t.dc) = (lx1, ly1, hx1, hy1, d);
+                }
+                for (dst, row) in wb.iter_mut().zip(taps_slice.iter()) {
+                    *dst = flush(row.get(i).copied().unwrap_or(0.0));
+                }
+                t.line.write_slice_at(w0, wb);
+            }
         }
     }
 }

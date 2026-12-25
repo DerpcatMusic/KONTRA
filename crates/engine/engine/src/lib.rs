@@ -305,6 +305,9 @@ pub struct Engine {
     deferred_refresh_all: bool,
     /// Pending per-CC voice refreshes (bitmask for CC 0..128) coalesced across dispatch.
     deferred_refresh_cc: u128,
+    /// Pending per-channel CC voice refreshes coalesced across one dispatch timestamp.
+    deferred_ch_dirty: u64,
+    deferred_ch_cc: [u128; kontra_behaviour::CHANNELS],
     running: Running,
     /// Notes through every script slot, starting once the callback returns.
     pending: Vec<NoteRef>,
@@ -335,6 +338,8 @@ pub struct Engine {
     warp_scratch: Box<[f32]>,
     /// Per-group values `refresh_timed` computes once per span.
     group_span: modulators::GroupSpanCache,
+    /// Per-group shared voice-EQ tuning cache for the current span/refresh pass.
+    eq_span: voice_rack::EqSpanCache,
     lfo_phase_scratch: Box<[f32]>,
     stretch_scratch: Box<[modulators::EnvScale]>,
     /// Notes a running callback changed; their voices refresh when it ends.
@@ -435,8 +440,10 @@ pub struct Engine {
     direct_stem_dirty: Box<[usize]>,
     /// True if any group uses direct output routing.
     has_direct_out: bool,
-    /// Pre-allocated 4-voice scratch buffers for SIMD LP2/LP4 batching (zero RT stack memset).
+    /// Pre-allocated 8-voice scratch buffers for SIMD FX batching (zero RT stack memset).
     lp_batch_bufs: Vec<[[f32; 2]; MAX_SPAN as usize]>,
+    /// Pre-allocated 8-voice per-frame amp gain scratch buffers for `PreAmpExact` batching.
+    lp_amp_bufs: Vec<[[f32; 2]; MAX_SPAN as usize]>,
     /// Pre-allocated per-worker voice scratch and bus/chain/group accumulation buffers for `RtPool`.
     voice_pool_scratch: racks::pool::VoicePoolScratch,
     /// Each portamento scope's latest note ([`glide`]).
@@ -920,7 +927,8 @@ impl Engine {
             .map(|_| vec![[0.0; 2]; MAX_SPAN as usize].into_boxed_slice())
             .collect();
         let direct_stem_dirty = vec![0usize; max_direct_stem].into_boxed_slice();
-        let lp_batch_bufs = vec![[[0.0f32; 2]; MAX_SPAN as usize]; 4];
+        let lp_batch_bufs = vec![[[0.0f32; 2]; MAX_SPAN as usize]; 8];
+        let lp_amp_bufs = vec![[[0.0f32; 2]; MAX_SPAN as usize]; 8];
         zone_edits::init_empty_sample();
         let group_evicted = vec![false; plan.groups.len()].into_boxed_slice();
         let mut script_channels = [None; 16];
@@ -983,6 +991,8 @@ impl Engine {
             in_dispatch: false,
             deferred_refresh_all: false,
             deferred_refresh_cc: 0,
+            deferred_ch_dirty: 0,
+            deferred_ch_cc: [0; kontra_behaviour::CHANNELS],
             routes_moved: None,
             route_tags: route_tags::RouteTags::of_groups(&shared),
             reshaped: shared.iter().map(reshaped::Reshaped::of).collect(),
@@ -999,6 +1009,7 @@ impl Engine {
             direct_stem_dirty,
             has_direct_out,
             lp_batch_bufs,
+            lp_amp_bufs,
             voice_pool_scratch,
             glides: [glide::Latest::default(); glide::SCOPES],
             heard: [None; 2],
@@ -1021,6 +1032,7 @@ impl Engine {
             targets_scratch: Vec::with_capacity(capacity),
             warp_scratch: vec![0.0; lfos].into(),
             group_span: modulators::GroupSpanCache::new(groups),
+            eq_span: voice_rack::EqSpanCache::new(groups),
             lfo_phase_scratch: vec![0.0; lfos].into(),
             stretch_scratch: vec![modulators::EnvScale::UNITY; envelopes].into(),
             refresh_later: Vec::with_capacity(64),
@@ -1328,7 +1340,22 @@ impl Engine {
                 self.dispatch_with_bridge(due, work, bridge.as_deref_mut());
             }
             self.in_dispatch = false;
+            if self.deferred_refresh_all {
+                self.deferred_ch_dirty = 0;
+                self.deferred_ch_cc.fill(0);
+            } else if self.deferred_refresh_cc != 0 && self.deferred_ch_dirty != 0 {
+                let global_cc = self.deferred_refresh_cc;
+                let mut dirty = self.deferred_ch_dirty;
+                while dirty != 0 {
+                    let ch = dirty.trailing_zeros() as usize;
+                    dirty &= dirty - 1;
+                    if let Some(slot) = self.deferred_ch_cc.get_mut(ch) {
+                        *slot &= !global_cc;
+                    }
+                }
+            }
             self.flush_deferred_refreshes();
+            self.flush_deferred_channel_refreshes();
             if let Some(t) = t_disp {
                 self.stage_ns[0] += u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
             }

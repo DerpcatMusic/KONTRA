@@ -1447,6 +1447,312 @@ unsafe fn fdn_process_block_avx2<const MODULATED: bool>(
 
 pub use super::reverb_net::*;
 
+// ---------------------------------------------------------------------------
+// 5. Safe `moose_simd::vectorize` 8-line & 16-line Hadamard FDN Block Core
+// ---------------------------------------------------------------------------
+
+/// Mutable SoA filter/DC state for up to 16 parallel Hadamard FDN lines.
+pub struct HadamardSoaState<'a, const N: usize> {
+    pub low_b0: &'a [f32; N],
+    pub low_b1: &'a [f32; N],
+    pub low_a1: &'a [f32; N],
+    pub low_x1: &'a mut [f32; N],
+    pub low_y1: &'a mut [f32; N],
+    pub high_b0: &'a [f32; N],
+    pub high_b1: &'a [f32; N],
+    pub high_a1: &'a [f32; N],
+    pub high_x1: &'a mut [f32; N],
+    pub high_y1: &'a mut [f32; N],
+    pub dc: &'a mut [f32; N],
+    pub keep: f32,
+    pub out_weights: [[f32; 2]; 2],
+}
+
+#[inline(always)]
+fn fwht_fixed_8(y: &mut [f32; 8]) {
+    let [y0, y1, y2, y3, y4, y5, y6, y7] = *y;
+    let (a0, a1) = (y0.algebraic_add(y1), y0.algebraic_sub(y1));
+    let (a2, a3) = (y2.algebraic_add(y3), y2.algebraic_sub(y3));
+    let (a4, a5) = (y4.algebraic_add(y5), y4.algebraic_sub(y5));
+    let (a6, a7) = (y6.algebraic_add(y7), y6.algebraic_sub(y7));
+
+    let (b0, b2) = (a0.algebraic_add(a2), a0.algebraic_sub(a2));
+    let (b1, b3) = (a1.algebraic_add(a3), a1.algebraic_sub(a3));
+    let (b4, b6) = (a4.algebraic_add(a6), a4.algebraic_sub(a6));
+    let (b5, b7) = (a5.algebraic_add(a7), a5.algebraic_sub(a7));
+
+    *y = [
+        b0.algebraic_add(b4),
+        b1.algebraic_add(b5),
+        b2.algebraic_add(b6),
+        b3.algebraic_add(b7),
+        b0.algebraic_sub(b4),
+        b1.algebraic_sub(b5),
+        b2.algebraic_sub(b6),
+        b3.algebraic_sub(b7),
+    ];
+}
+
+#[inline(always)]
+fn fwht_fixed_16(y: &mut [f32; 16]) {
+    let [
+        y0,
+        y1,
+        y2,
+        y3,
+        y4,
+        y5,
+        y6,
+        y7,
+        y8,
+        y9,
+        y10,
+        y11,
+        y12,
+        y13,
+        y14,
+        y15,
+    ] = *y;
+    let (a0, a1) = (y0.algebraic_add(y1), y0.algebraic_sub(y1));
+    let (a2, a3) = (y2.algebraic_add(y3), y2.algebraic_sub(y3));
+    let (a4, a5) = (y4.algebraic_add(y5), y4.algebraic_sub(y5));
+    let (a6, a7) = (y6.algebraic_add(y7), y6.algebraic_sub(y7));
+    let (a8, a9) = (y8.algebraic_add(y9), y8.algebraic_sub(y9));
+    let (a10, a11) = (y10.algebraic_add(y11), y10.algebraic_sub(y11));
+    let (a12, a13) = (y12.algebraic_add(y13), y12.algebraic_sub(y13));
+    let (a14, a15) = (y14.algebraic_add(y15), y14.algebraic_sub(y15));
+
+    let (b0, b2) = (a0.algebraic_add(a2), a0.algebraic_sub(a2));
+    let (b1, b3) = (a1.algebraic_add(a3), a1.algebraic_sub(a3));
+    let (b4, b6) = (a4.algebraic_add(a6), a4.algebraic_sub(a6));
+    let (b5, b7) = (a5.algebraic_add(a7), a5.algebraic_sub(a7));
+    let (b8, b10) = (a8.algebraic_add(a10), a8.algebraic_sub(a10));
+    let (b9, b11) = (a9.algebraic_add(a11), a9.algebraic_sub(a11));
+    let (b12, b14) = (a12.algebraic_add(a14), a12.algebraic_sub(a14));
+    let (b13, b15) = (a13.algebraic_add(a15), a13.algebraic_sub(a15));
+
+    let (c0, c4) = (b0.algebraic_add(b4), b0.algebraic_sub(b4));
+    let (c1, c5) = (b1.algebraic_add(b5), b1.algebraic_sub(b5));
+    let (c2, c6) = (b2.algebraic_add(b6), b2.algebraic_sub(b6));
+    let (c3, c7) = (b3.algebraic_add(b7), b3.algebraic_sub(b7));
+    let (c8, c12) = (b8.algebraic_add(b12), b8.algebraic_sub(b12));
+    let (c9, c13) = (b9.algebraic_add(b13), b9.algebraic_sub(b13));
+    let (c10, c14) = (b10.algebraic_add(b14), b10.algebraic_sub(b14));
+    let (c11, c15) = (b11.algebraic_add(b15), b11.algebraic_sub(b15));
+
+    *y = [
+        c0.algebraic_add(c8),
+        c1.algebraic_add(c9),
+        c2.algebraic_add(c10),
+        c3.algebraic_add(c11),
+        c4.algebraic_add(c12),
+        c5.algebraic_add(c13),
+        c6.algebraic_add(c14),
+        c7.algebraic_add(c15),
+        c0.algebraic_sub(c8),
+        c1.algebraic_sub(c9),
+        c2.algebraic_sub(c10),
+        c3.algebraic_sub(c11),
+        c4.algebraic_sub(c12),
+        c5.algebraic_sub(c13),
+        c6.algebraic_sub(c14),
+        c7.algebraic_sub(c15),
+    ];
+}
+
+#[inline(always)]
+fn hadamard_step_lanes<const N: usize>(
+    taps: &mut [[f32; N]],
+    fed: &[[f32; 2]],
+    wet_out: &mut [[f32; 2]],
+    st: &mut HadamardSoaState<'_, N>,
+    fwht_fn: impl Fn(&mut [f32; N]),
+) {
+    let low_b0 = *st.low_b0;
+    let low_b1 = *st.low_b1;
+    let low_a1 = *st.low_a1;
+    let mut low_x1 = *st.low_x1;
+    let mut low_y1 = *st.low_y1;
+    let high_b0 = *st.high_b0;
+    let high_b1 = *st.high_b1;
+    let high_a1 = *st.high_a1;
+    let mut high_x1 = *st.high_x1;
+    let mut high_y1 = *st.high_y1;
+    let mut dc = *st.dc;
+    let keep = st.keep;
+    let [out_even, out_odd] = st.out_weights;
+
+    for ((row, &[fed_l, fed_r]), wet) in taps.iter_mut().zip(fed).zip(wet_out.iter_mut()) {
+        fwht_fn(row);
+        let mut even = 0.0f32;
+        let mut odd = 0.0f32;
+        let (pairs, _) = row.as_chunks::<2>();
+        for &[e, o] in pairs {
+            even = even.algebraic_add(e);
+            odd = odd.algebraic_add(o);
+        }
+        *wet = [
+            even.algebraic_mul(out_even[0])
+                .algebraic_add(odd.algebraic_mul(out_odd[0])),
+            even.algebraic_mul(out_even[1])
+                .algebraic_add(odd.algebraic_mul(out_odd[1])),
+        ];
+
+        let fed_lanes: [f32; N] = std::array::from_fn(|i| if (i & 1) == 0 { fed_l } else { fed_r });
+        for (
+            ((((((slot, &lb0), &lb1), &la1), lx1), ly1), (((((&hb0, &hb1), &ha1), hx1), hy1), d)),
+            &f,
+        ) in row
+            .iter_mut()
+            .zip(&low_b0)
+            .zip(&low_b1)
+            .zip(&low_a1)
+            .zip(&mut low_x1)
+            .zip(&mut low_y1)
+            .zip(
+                high_b0
+                    .iter()
+                    .zip(&high_b1)
+                    .zip(&high_a1)
+                    .zip(&mut high_x1)
+                    .zip(&mut high_y1)
+                    .zip(&mut dc),
+            )
+            .zip(&fed_lanes)
+        {
+            let x = *slot;
+            let lo = lb0
+                .algebraic_mul(x)
+                .algebraic_add(lb1.algebraic_mul(*lx1))
+                .algebraic_sub(la1.algebraic_mul(*ly1));
+            *lx1 = x;
+            *ly1 = lo;
+
+            let hi = hb0
+                .algebraic_mul(lo)
+                .algebraic_add(hb1.algebraic_mul(*hx1))
+                .algebraic_sub(ha1.algebraic_mul(*hy1));
+            *hx1 = lo;
+            *hy1 = hi;
+
+            let next_dc = d.algebraic_add(keep.algebraic_mul(hi.algebraic_sub(*d)));
+            *d = next_dc;
+            *slot = hi.algebraic_sub(next_dc).algebraic_add(f);
+        }
+    }
+
+    for v in low_x1
+        .iter_mut()
+        .chain(low_y1.iter_mut())
+        .chain(high_x1.iter_mut())
+        .chain(high_y1.iter_mut())
+        .chain(dc.iter_mut())
+    {
+        *v = flush_f32(*v);
+    }
+    *st.low_x1 = low_x1;
+    *st.low_y1 = low_y1;
+    *st.high_x1 = high_x1;
+    *st.high_y1 = high_y1;
+    *st.dc = dc;
+}
+
+/// Processes a block of 16-line Hadamard FDN samples (FWHT-16, wet stereo sum,
+/// two-band shelf/cut filters, DC blocker, and feedback injection) inside one
+/// runtime-dispatched `moose_simd::vectorize` kernel (AVX-512 / AVX2+FMA / NEON).
+#[inline]
+pub fn hadamard_fdn_block_16(
+    taps: &mut [[f32; 16]],
+    fed: &[[f32; 2]],
+    wet_out: &mut [[f32; 2]],
+    st: &mut HadamardSoaState<'_, 16>,
+) {
+    struct Work<'a, 'b> {
+        taps: &'a mut [[f32; 16]],
+        fed: &'a [[f32; 2]],
+        wet_out: &'a mut [[f32; 2]],
+        st: &'a mut HadamardSoaState<'b, 16>,
+    }
+    impl Vectorize for Work<'_, '_> {
+        type Output = ();
+        #[inline(always)]
+        fn run(self) {
+            hadamard_step_lanes(self.taps, self.fed, self.wet_out, self.st, fwht_fixed_16);
+        }
+    }
+    vectorize(Work {
+        taps,
+        fed,
+        wet_out,
+        st,
+    });
+}
+
+/// Processes a block of 8-line Hadamard FDN samples inside one
+/// runtime-dispatched `moose_simd::vectorize` kernel.
+#[inline]
+pub fn hadamard_fdn_block_8(
+    taps: &mut [[f32; 8]],
+    fed: &[[f32; 2]],
+    wet_out: &mut [[f32; 2]],
+    st: &mut HadamardSoaState<'_, 8>,
+) {
+    struct Work<'a, 'b> {
+        taps: &'a mut [[f32; 8]],
+        fed: &'a [[f32; 2]],
+        wet_out: &'a mut [[f32; 2]],
+        st: &'a mut HadamardSoaState<'b, 8>,
+    }
+    impl Vectorize for Work<'_, '_> {
+        type Output = ();
+        #[inline(always)]
+        fn run(self) {
+            hadamard_step_lanes(self.taps, self.fed, self.wet_out, self.st, fwht_fixed_8);
+        }
+    }
+    vectorize(Work {
+        taps,
+        fed,
+        wet_out,
+        st,
+    });
+}
+
+/// Reads `n` linearly-interpolated samples sequentially from a power-of-two delay
+/// line at external cursor `w..w+n` with linearly gliding delay `from + step * (k + 1)`
+/// scaled by `gain`, storing into `dst[k][lane]` (`0..n`).
+#[inline]
+pub fn hadamard_read_line_linear<const N: usize>(
+    ring: &[f32],
+    w: usize,
+    from: f32,
+    step: f32,
+    gain: f32,
+    lane: usize,
+    dst: &mut [[f32; N]],
+) {
+    let cap = ring.len();
+    if cap == 0 || !cap.is_power_of_two() {
+        return;
+    }
+    let mask = cap - 1;
+    let mut delay = from;
+    for (k, row) in dst.iter_mut().enumerate() {
+        delay = delay.algebraic_add(step);
+        let d = delay.max(1.0);
+        let whole = (d as i32).max(0);
+        let t = d - whole as f32;
+        let idx0 = w.wrapping_add(k).wrapping_sub(whole as usize) & mask;
+        let idx1 = idx0.wrapping_sub(1) & mask;
+        let a = ring.get(idx0).copied().unwrap_or(0.0);
+        let b = ring.get(idx1).copied().unwrap_or(0.0);
+        let interp = (1.0 - t).algebraic_mul(a).algebraic_add(t.algebraic_mul(b));
+        if let Some(slot) = row.get_mut(lane) {
+            *slot = interp.algebraic_mul(gain);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

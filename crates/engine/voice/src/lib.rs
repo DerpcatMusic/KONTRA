@@ -175,6 +175,13 @@ pub enum RenderMode {
     Offline,
 }
 
+/// Result of [`Voice::render_pre_amp`]: constant stereo gain or per-frame curve in `amp_out`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PreAmpGain {
+    Const([f32; 2]),
+    PerFrame,
+}
+
 /// Which side of a voice's amplitude envelope and gain stage an insert callback
 /// runs on ([`Voice::render_through_stages`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -933,6 +940,30 @@ impl Voice {
     }
 
     #[inline(always)]
+    fn raw_dst<'a, const PRE_AMP: bool>(
+        out: &'a mut [[f32; 2]],
+        raw: &'a mut [[f32; 2]],
+        done: usize,
+        n: usize,
+    ) -> &'a mut [[f32; 2]] {
+        if PRE_AMP {
+            out.get_mut(done..done + n)
+        } else {
+            raw.get_mut(..n)
+        }
+        .unwrap_or_default()
+    }
+
+    #[inline(always)]
+    fn active_ramp_inc(&self) -> f64 {
+        if self.ramp.per_frame == 0.0 || self.elapsed >= self.ramp.frames {
+            0.0
+        } else {
+            self.ramp.per_frame * self.loop_tune
+        }
+    }
+
+    #[inline(always)]
     fn fade_and_lags_settled(&self) -> bool {
         self.fade.settled() && !self.fade.ended() && self.lags_settled()
     }
@@ -1142,7 +1173,7 @@ impl Voice {
         now: u64,
         out: &mut [[f32; 2]],
     ) {
-        self.render_inner::<false, true>(scratch, client, now, out, |_, _| {});
+        self.render_inner::<false, true, false>(scratch, client, now, out, &mut [], |_, _| {});
     }
 
     /// As [`Self::render`], with `insert` run on the interpolated signal
@@ -1156,11 +1187,33 @@ impl Voice {
         out: &mut [[f32; 2]],
         mut insert: impl FnMut(&mut [[f32; 2]]),
     ) {
-        self.render_inner::<false, false>(scratch, client, now, out, |stage, io| {
-            if stage == VoiceStage::PreAmp {
-                insert(io);
-            }
-        });
+        self.render_inner::<false, false, false>(
+            scratch,
+            client,
+            now,
+            out,
+            &mut [],
+            |stage, io| {
+                if stage == VoiceStage::PreAmp {
+                    insert(io);
+                }
+            },
+        );
+    }
+
+    pub fn render_pre_amp(
+        &mut self,
+        scratch: &mut Scratch,
+        client: &StreamClient,
+        now: u64,
+        raw_out: &mut [[f32; 2]],
+        amp_out: &mut [[f32; 2]],
+    ) -> PreAmpGain {
+        let total = raw_out.len().min(amp_out.len());
+        let (Some(raw), Some(amp)) = (raw_out.get_mut(..total), amp_out.get_mut(..total)) else {
+            return PreAmpGain::Const([0.0, 0.0]);
+        };
+        self.render_inner::<false, true, true>(scratch, client, now, raw, amp, |_, _| {})
     }
 
     /// As [`Self::render`], with `insert` invoked on both sides of the voice's
@@ -1175,7 +1228,7 @@ impl Voice {
         out: &mut [[f32; 2]],
         insert: impl FnMut(VoiceStage, &mut [[f32; 2]]),
     ) {
-        self.render_inner::<true, false>(scratch, client, now, out, insert);
+        self.render_inner::<true, false, false>(scratch, client, now, out, &mut [], insert);
     }
 
     fn sync_loop_tune(&mut self, region: &Region, released: Option<u64>) -> Option<f64> {
@@ -1192,17 +1245,17 @@ impl Voice {
         Some(pos.max(0.0).floor() + run_left as f64)
     }
 
-    /// `PLAIN`: no inserts see the voice, so a chunk it cannot be heard in
-    /// (gain and its target exactly zero, not releasing) skips reading and
-    /// interpolating its source; everything else steps as when it renders.
-    fn render_inner<const POST: bool, const PLAIN: bool>(
+    /// `PLAIN`: no inserts see the voice; `PRE_AMP`: write raw frames into `out`
+    /// and return/write the amp envelope curve in `amp_out`.
+    fn render_inner<const POST: bool, const PLAIN: bool, const PRE_AMP: bool>(
         &mut self,
         scratch: &mut Scratch,
         client: &StreamClient,
         now: u64,
         out: &mut [[f32; 2]],
+        amp_out: &mut [[f32; 2]],
         mut insert: impl FnMut(VoiceStage, &mut [[f32; 2]]),
-    ) {
+    ) -> PreAmpGain {
         #[cfg(feature = "trace")]
         {
             self.last_peak = 0.0;
@@ -1287,10 +1340,14 @@ impl Voice {
                     }
                     let level = held * self.fade.level() * self.lagged_product();
                     let (gl, gr) = (self.gain[0][0] * level, self.gain[1][1] * level);
+                    if PRE_AMP {
+                        out.fill([0.0; 2]);
+                    }
+                    let (mgl, mgr) = if PRE_AMP { (1.0, 1.0) } else { (gl, gr) };
                     if let Some(read) =
                         region
                             .sample
-                            .mix_scaled_cached(sp, out, gl, gr, &mut self.decoded[0])
+                            .mix_scaled_cached(sp, out, mgl, mgr, &mut self.decoded[0])
                     {
                         self.missing += u64::from(read.missing);
                         if read.missing != 0 {
@@ -1299,14 +1356,17 @@ impl Voice {
                         self.env.skip_sustain(out.len());
                         self.silent_tail = 0;
                         self.elapsed += n;
-                        return;
+                        return PreAmpGain::Const([gl, gr]);
                     }
                 }
             }
         }
 
         let Some(region) = self.region.take() else {
-            return;
+            if PRE_AMP {
+                out.fill([0.0; 2]);
+            }
+            return PreAmpGain::Const([0.0, 0.0]);
         };
         let sample = &region.sample;
         let released = self.released;
@@ -1382,6 +1442,15 @@ impl Voice {
         };
         let mut done = 0;
         let mut alive = true;
+        let mut gain_mode: Option<PreAmpGain> = None;
+        let promote_amp = |gm: &mut Option<PreAmpGain>, amp: &mut [[f32; 2]], d: usize| {
+            if let Some(PreAmpGain::Const(prev)) = *gm
+                && let Some(p) = amp.get_mut(..d)
+            {
+                p.fill(prev);
+            }
+            *gm = Some(PreAmpGain::PerFrame);
+        };
         while done < out.len() && alive {
             let tune_boundary = if has_tuned {
                 std::hint::cold_path();
@@ -1445,6 +1514,9 @@ impl Voice {
             // the decoded window into the amp/mix stage with zero `scratch.raw` copy.
             let mut unity_src: Option<(WindowBuf, usize)> = None;
             let filled = if silent {
+                if PRE_AMP && let Some(dst) = out.get_mut(done..done + n) {
+                    dst.fill([0.0; 2]);
+                }
                 if custom_mode {
                     n
                 } else {
@@ -1452,7 +1524,7 @@ impl Voice {
                     window_frames(scratch, n, cursor, ramp)
                 }
             } else if let Some(mut osc) = self.osc.take() {
-                let raw = scratch.raw.get_mut(..n).unwrap_or_default();
+                let raw = Self::raw_dst::<PRE_AMP>(out, &mut scratch.raw, done, n);
                 let sr = self.sample_rate;
                 if self.ramp.per_frame == 0.0 {
                     osc.render_const_with_work(
@@ -1474,7 +1546,7 @@ impl Voice {
                 self.osc = Some(osc);
                 raw.len()
             } else if let Some(mut gran) = self.granular.take() {
-                let raw = scratch.raw.get_mut(..n).unwrap_or_default();
+                let raw = Self::raw_dst::<PRE_AMP>(out, &mut scratch.raw, done, n);
                 let cur_step = self.step();
                 let [main_decoded, _] = &mut self.decoded;
                 let miss = gran.render(
@@ -1490,9 +1562,7 @@ impl Voice {
                 self.granular = Some(gran);
                 raw.len()
             } else if let Some(mut tbl) = self.table.take() {
-                let raw = scratch.raw.get_mut(..n).unwrap_or_default();
-                // Piecewise-exact quadratic phase `(dp0, ddp)` across the span:
-                // splits into at most 2 SIMD runs when a pitch ramp terminates mid-chunk.
+                let raw = Self::raw_dst::<PRE_AMP>(out, &mut scratch.raw, done, n);
                 let rate_mul = self.speed * self.loop_tune;
                 let cur_step = self.step();
                 if self.ramp.per_frame == 0.0 || self.elapsed >= self.ramp.frames {
@@ -1522,16 +1592,13 @@ impl Voice {
                 self.table = Some(tbl);
                 raw.len()
             } else if self.source_engine.is_active() {
-                let raw = scratch.raw.get_mut(..n).unwrap_or_default();
-                let inc = if self.ramp.per_frame == 0.0 || self.elapsed >= self.ramp.frames {
-                    0.0
-                } else {
-                    self.ramp.per_frame * self.loop_tune
-                };
-                let step = self.step();
-                let released = self.released.is_some();
+                let (raw, inc, step, released) = (
+                    Self::raw_dst::<PRE_AMP>(out, &mut scratch.raw, done, n),
+                    self.active_ramp_inc(),
+                    self.step(),
+                    self.released.is_some(),
+                );
                 let [decoded, _] = &mut self.decoded;
-                let win = &mut *scratch.window;
                 let mut ctx = ModeRenderCtx {
                     region: &region,
                     loops: &self.loops,
@@ -1539,7 +1606,7 @@ impl Voice {
                     client,
                     mix: self.mix.as_ref(),
                     decoded,
-                    win,
+                    win: &mut scratch.window,
                     step,
                     step_inc: inc,
                     speed: self.speed,
@@ -1550,21 +1617,18 @@ impl Voice {
                 alive &= !finished;
                 written
             } else if let Some((func, mut st)) = self.source_hook.take() {
-                let raw = scratch.raw.get_mut(..n).unwrap_or_default();
-                let inc = if self.ramp.per_frame == 0.0 || self.elapsed >= self.ramp.frames {
-                    0.0
-                } else {
-                    self.ramp.per_frame * self.loop_tune
-                };
-                let step = self.step();
+                let (raw, inc, step) = (
+                    Self::raw_dst::<PRE_AMP>(out, &mut scratch.raw, done, n),
+                    self.active_ramp_inc(),
+                    self.step(),
+                );
                 let [decoded, _] = &mut self.decoded;
-                let win = &mut *scratch.window;
                 let ctx = HookCtx {
                     region: &region,
                     client,
                     mix: self.mix.as_ref(),
                     decoded,
-                    win,
+                    win: &mut scratch.window,
                     speed: self.speed,
                     rate_ratio: self.rate_ratio,
                 };
@@ -1574,18 +1638,27 @@ impl Voice {
                 alive &= !finished;
                 written
             } else if stretched {
-                self.read_stretched(scratch, client, &region, n)
+                let k = self.read_stretched(scratch, client, &region, n);
+                if PRE_AMP
+                    && let (Some(dst), Some(src)) =
+                        (out.get_mut(done..done + k), scratch.raw.get(..k))
+                {
+                    dst.copy_from_slice(src);
+                }
+                k
             } else if PLAIN
                 && !POST
                 && self.ramp.per_frame == 0.0
                 && (self.step * self.loop_tune) == 1.0
                 && self.anchor.fract() == 0.0
             {
-                // Unity-pitch needs zero interpolation margin: decode exact `n` frames
-                // directly into the single L1-hot `scratch.window` instead of touching
-                // per-voice `self.ahead` (eliminates 2.4 MB L2/L3 thrashing at 300 voices).
                 let pos = self.anchor as i64 + self.elapsed as i64;
-                if let Some(window) = scratch.window.get_mut(..n) {
+                let target_win = if PRE_AMP {
+                    out.get_mut(done..done + n)
+                } else {
+                    scratch.window.get_mut(..n)
+                };
+                if let Some(window) = target_win {
                     self.settle_offline(client, &region, pos, window.len(), 1.0);
                     let ctx = (&self.loops, released, self.mix.as_ref());
                     let missing = fill_window(
@@ -1598,27 +1671,40 @@ impl Voice {
                         window,
                     );
                     self.missing += u64::from(missing);
-                    unity_src = Some((WindowBuf::Scratch, 0));
+                    if !PRE_AMP {
+                        unity_src = Some((WindowBuf::Scratch, 0));
+                    }
                     n
                 } else {
                     0
                 }
             } else {
                 let (cursor, ramp) = self.scaled_cursor_ramp();
-                self.read_window(scratch, client, &region, n, cursor, ramp)
+                let raw_dst = if PRE_AMP {
+                    out.get_mut(done..done + n)
+                } else {
+                    None
+                };
+                self.read_window(scratch, client, &region, n, cursor, ramp, raw_dst)
             };
             let chunk_missing = self.missing != missing_before;
             if chunk_missing {
-                // Retry on the next span only. A historical miss must not
-                // force a full lookahead walk for the rest of this note.
                 self.last_prefetch_pos = i64::MIN;
             }
             let limit = filled.min(out.len().saturating_sub(done));
+            if PRE_AMP
+                && limit < n
+                && let Some(tail) = out.get_mut(done + limit..done + n)
+            {
+                tail.fill([0.0; 2]);
+            }
             if limit > 0
                 && !silent
                 && (chunk_missing || self.was_missing || self.missing_declick_left > 0)
             {
-                let buf = if let Some((WindowBuf::Scratch, off)) = unity_src {
+                let buf = if PRE_AMP {
+                    out.get_mut(done..done + limit)
+                } else if let Some((WindowBuf::Scratch, off)) = unity_src {
                     scratch.window.get_mut(off..off + limit)
                 } else {
                     scratch.raw.get_mut(..limit)
@@ -1631,10 +1717,24 @@ impl Voice {
                 let raw = scratch.raw.get_mut(..limit).unwrap_or_default();
                 insert(VoiceStage::PreAmp, raw);
             }
+            let fill_const_amp =
+                |gm: &mut Option<PreAmpGain>, amp: &mut [[f32; 2]], g: [f32; 2], k: usize| {
+                    if k == n && (gm.is_none() || *gm == Some(PreAmpGain::Const(g))) {
+                        *gm = Some(PreAmpGain::Const(g));
+                    } else {
+                        promote_amp(gm, amp, done);
+                        if let Some(a) = amp.get_mut(done..done + k) {
+                            a.fill(g);
+                        }
+                        if let Some(t) = amp.get_mut(done + k..done + n) {
+                            t.fill([0.0; 2]);
+                        }
+                    }
+                };
             if silent {
-                // The amp stage of a voice that adds exactly zero: its
-                // envelope, fade, lags and gain step frame by frame as below,
-                // or all at once while each frame would leave them as they are.
+                if PRE_AMP {
+                    fill_const_amp(&mut gain_mode, amp_out, [0.0, 0.0], n);
+                }
                 let skipped = limit > 0 && self.settled() && self.env.skip_sustain(limit);
                 if skipped {
                     self.silent_tail = 0;
@@ -1680,44 +1780,51 @@ impl Voice {
                     }
                 }
             } else if let Some(held) = self.env.held().filter(|_| !releasing && self.settled()) {
-                // Every frame's level and gain are the same: what the loop
-                // below computes each frame, computed once.
                 let level = held * self.fade.level() * self.lagged_product();
                 let gain = self.gain;
-                let src = Self::chunk_src(&self.ahead, scratch, unity_src, limit);
-                let dst_slice = out.get_mut(done..done + src.len()).unwrap_or_default();
-                if gain[0][1] == 0.0 && gain[1][0] == 0.0 {
-                    let (gl, gr) = (gain[0][0] * level, gain[1][1] * level);
-                    #[cfg(not(feature = "trace"))]
-                    kontra_dsp_core::simd::mix_scaled_stereo(dst_slice, src, gl, gr);
-                    #[cfg(feature = "trace")]
-                    for (frame, &[l, r]) in dst_slice.iter_mut().zip(src.iter()) {
-                        let (left, right) = (l * gl, r * gr);
-                        self.last_peak = self.last_peak.max(left.abs()).max(right.abs());
-                        frame[0] += left;
-                        frame[1] += right;
-                    }
+                let count = if PRE_AMP {
+                    let g = [
+                        (gain[0][0] + gain[0][1]) * level,
+                        (gain[1][0] + gain[1][1]) * level,
+                    ];
+                    fill_const_amp(&mut gain_mode, amp_out, g, limit);
+                    limit
                 } else {
-                    for (frame, &[l, r]) in dst_slice.iter_mut().zip(src.iter()) {
-                        let (left, right) = apply_matrix(gain, l * level, r * level);
-                        record_peak!(self, left, right);
-                        frame[0] += left;
-                        frame[1] += right;
+                    let src = Self::chunk_src(&self.ahead, scratch, unity_src, limit);
+                    let dst_slice = out.get_mut(done..done + src.len()).unwrap_or_default();
+                    if gain[0][1] == 0.0 && gain[1][0] == 0.0 {
+                        let (gl, gr) = (gain[0][0] * level, gain[1][1] * level);
+                        #[cfg(not(feature = "trace"))]
+                        kontra_dsp_core::simd::mix_scaled_stereo(dst_slice, src, gl, gr);
+                        #[cfg(feature = "trace")]
+                        for (frame, &[l, r]) in dst_slice.iter_mut().zip(src.iter()) {
+                            let (left, right) = (l * gl, r * gr);
+                            self.last_peak = self.last_peak.max(left.abs()).max(right.abs());
+                            frame[0] += left;
+                            frame[1] += right;
+                        }
+                    } else {
+                        for (frame, &[l, r]) in dst_slice.iter_mut().zip(src.iter()) {
+                            let (left, right) = apply_matrix(gain, l * level, r * level);
+                            record_peak!(self, left, right);
+                            frame[0] += left;
+                            frame[1] += right;
+                        }
                     }
-                }
-                if !src.is_empty() {
-                    self.env.skip_sustain(src.len());
+                    src.len()
+                };
+                if count > 0 {
+                    self.env.skip_sustain(count);
                     self.silent_tail = 0;
                 }
-            } else if cfg!(not(feature = "trace"))
+            } else if !PRE_AMP
+                && cfg!(not(feature = "trace"))
                 && self.fade_and_lags_settled()
                 && self.gain == self.target
                 && !releasing
                 && self.gain[0][1] == 0.0
                 && self.gain[1][0] == 0.0
             {
-                // Fused moving-envelope + diagonal stereo mix directly into `out`,
-                // eliminating the `[0f32; SCRATCH]` stack buffer round-trip.
                 #[cfg(not(feature = "trace"))]
                 {
                     let level_scale = self.fade.level() * self.lagged_product();
@@ -1732,57 +1839,138 @@ impl Voice {
                         self.silent_tail = 0;
                     }
                 }
-            } else {
-                std::hint::cold_path();
-                // Compute per-frame envelope/fade/lag levels first (bulk fast path
-                // when fade and lags are settled), then fuse gain + mix directly
-                // into `out` in a single pass.
-                let mut levels = [0f32; SCRATCH];
-                let (m, level_scale) = if self.fade_and_lags_settled() {
-                    let (written, ended) = self
-                        .env
-                        .fill_levels(levels.get_mut(..limit).unwrap_or_default());
-                    if ended {
-                        alive = false;
-                    }
-                    (written, self.fade.level() * self.lagged_product())
-                } else {
-                    let mut written = 0usize;
-                    for level in levels.iter_mut().take(limit) {
-                        *level = self.env.tick() * self.fade.next() * self.tick_lags();
-                        written += 1;
-                        if self.env.is_off() || self.fade.ended() {
-                            alive = false;
-                            break;
+            } else if cfg!(not(feature = "trace"))
+                && let Some(held) = self.env.held().filter(|_| {
+                    !releasing
+                        && self.fade_and_lags_settled()
+                        && self.gain[0][1] == 0.0
+                        && self.gain[1][0] == 0.0
+                        && self.target[0][1] == 0.0
+                        && self.target[1][0] == 0.0
+                })
+            {
+                let level = held * self.fade.level() * self.lagged_product();
+                let (mut gl, mut gr) = (self.gain[0][0], self.gain[1][1]);
+                let (tl, tr, coef) = (self.target[0][0], self.target[1][1], self.gain_smooth);
+                let count = if PRE_AMP {
+                    promote_amp(&mut gain_mode, amp_out, done);
+                    if let Some(a) = amp_out.get_mut(done..done + limit) {
+                        for slot in a.iter_mut() {
+                            gl += (tl - gl) * coef;
+                            gr += (tr - gr) * coef;
+                            *slot = [gl * level, gr * level];
                         }
                     }
-                    (written, 1.0f32)
+                    if let Some(t) = amp_out.get_mut(done + limit..done + n) {
+                        t.fill([0.0; 2]);
+                    }
+                    limit
+                } else {
+                    let src = Self::chunk_src(&self.ahead, scratch, unity_src, limit);
+                    let dst_slice = out.get_mut(done..done + src.len()).unwrap_or_default();
+                    for (frame, &[sl, sr]) in dst_slice.iter_mut().zip(src.iter()) {
+                        gl += (tl - gl) * coef;
+                        gr += (tr - gr) * coef;
+                        frame[0] =
+                            frame[0].algebraic_add(sl.algebraic_mul(gl.algebraic_mul(level)));
+                        frame[1] =
+                            frame[1].algebraic_add(sr.algebraic_mul(gr.algebraic_mul(level)));
+                    }
+                    src.len()
                 };
-                let src = Self::chunk_src(&self.ahead, scratch, unity_src, m);
-                let lv = levels.get(..src.len()).unwrap_or_default();
-                let dst_slice = out.get_mut(done..done + src.len()).unwrap_or_default();
+                (self.gain[0][0], self.gain[1][1]) = (gl, gr);
+                if count > 0 {
+                    self.env.skip_sustain(count);
+                    self.silent_tail = 0;
+                }
+            } else {
+                if PRE_AMP {
+                    promote_amp(&mut gain_mode, amp_out, done);
+                }
                 let fixed_gain = self.gain == self.target;
                 let check_tail = releasing && !chunk_missing;
-                let mut silent_tail = self.silent_tail;
-                let mut gain = self.gain;
-                let target = self.target;
-                let gain_smooth = self.gain_smooth;
-                for ((frame, &[sl, sr]), &e) in dst_slice.iter_mut().zip(src.iter()).zip(lv) {
-                    if !fixed_gain {
-                        smooth_gain_matrix(&mut gain, target, gain_smooth);
-                    }
-                    let s = e * level_scale;
-                    let (left, right) = apply_matrix(gain, sl * s, sr * s);
-                    record_peak!(self, left, right);
-                    frame[0] += left;
-                    frame[1] += right;
-                    if advance_tail(&mut silent_tail, check_tail, left, right) {
-                        alive = false;
+                let settled_fl = self.fade_and_lags_settled();
+                let (mut silent_tail, mut gain, target, coef) =
+                    (self.silent_tail, self.gain, self.target, self.gain_smooth);
+                let mut levels = [0f32; 64];
+                let total_src = if PRE_AMP {
+                    limit
+                } else {
+                    Self::chunk_src(&self.ahead, scratch, unity_src, limit).len()
+                };
+                let mut off = 0usize;
+                while off < total_src && alive {
+                    let Some(lv_buf) = levels.get_mut(..(total_src - off).min(64)) else {
                         break;
+                    };
+                    let (m, level_scale) = if settled_fl {
+                        let (written, ended) = self.env.fill_levels(lv_buf);
+                        alive &= !ended;
+                        (written, self.fade.level() * self.lagged_product())
+                    } else {
+                        let mut written = 0usize;
+                        for level in lv_buf.iter_mut() {
+                            *level = self.env.tick() * self.fade.next() * self.tick_lags();
+                            written += 1;
+                            if self.env.is_off() || self.fade.ended() {
+                                alive = false;
+                                break;
+                            }
+                        }
+                        (written, 1.0f32)
+                    };
+                    let lv = lv_buf.get(..m).unwrap_or_default();
+                    let mut written = 0usize;
+                    let mut step_amp = |sl: f32, sr: f32, e: f32| -> ([f32; 2], bool) {
+                        if !fixed_gain {
+                            smooth_gain_matrix(&mut gain, target, coef);
+                        }
+                        let s = e * level_scale;
+                        let (l, r) = apply_matrix(gain, sl * s, sr * s);
+                        record_peak!(self, l, r);
+                        written += 1;
+                        ([l, r], advance_tail(&mut silent_tail, check_tail, l, r))
+                    };
+                    if PRE_AMP {
+                        for (slot, &e) in amp_out
+                            .get_mut(done + off..done + off + m)
+                            .unwrap_or_default()
+                            .iter_mut()
+                            .zip(lv)
+                        {
+                            let (g, stop) = step_amp(1.0, 1.0, e);
+                            *slot = g;
+                            if stop {
+                                alive = false;
+                                break;
+                            }
+                        }
+                    } else {
+                        let src = Self::chunk_src(&self.ahead, scratch, unity_src, limit)
+                            .get(off..off + m)
+                            .unwrap_or_default();
+                        for ((frame, &[sl, sr]), &e) in out
+                            .get_mut(done + off..done + off + src.len())
+                            .unwrap_or_default()
+                            .iter_mut()
+                            .zip(src.iter())
+                            .zip(lv)
+                        {
+                            let ([l, r], stop) = step_amp(sl, sr, e);
+                            frame[0] += l;
+                            frame[1] += r;
+                            if stop {
+                                alive = false;
+                                break;
+                            }
+                        }
                     }
+                    off += written;
                 }
-                self.gain = gain;
-                self.silent_tail = silent_tail;
+                if PRE_AMP && let Some(t) = amp_out.get_mut(done + off..done + n) {
+                    t.fill([0.0; 2]);
+                }
+                (self.gain, self.silent_tail) = (gain, silent_tail);
             }
             let pos_before = self.at(0);
             self.elapsed += n as u64;
@@ -1803,12 +1991,24 @@ impl Voice {
             alive &= !ended;
             done += n;
         }
+        if PRE_AMP && done < out.len() {
+            if let Some(tail) = out.get_mut(done..) {
+                tail.fill([0.0; 2]);
+            }
+            if gain_mode.is_some() {
+                promote_amp(&mut gain_mode, amp_out, done);
+                if let Some(tail) = amp_out.get_mut(done..) {
+                    tail.fill([0.0; 2]);
+                }
+            }
+        }
         if alive {
             self.region = Some(region);
         } else {
             retire_region(region);
             self.clear_payload();
         }
+        gain_mode.unwrap_or(PreAmpGain::Const([0.0, 0.0]))
     }
 
     /// Replays the [`PREROLL`] source frames before the cursor through the
@@ -1828,7 +2028,15 @@ impl Voice {
         while done < frames {
             let n = fit.min(frames - done);
             let from = now - step * (frames - done) as f64;
-            let filled = self.read_window(scratch, client, region, n, (from, 0, step), Ramp::NONE);
+            let filled = self.read_window(
+                scratch,
+                client,
+                region,
+                n,
+                (from, 0, step),
+                Ramp::NONE,
+                None,
+            );
             let Some(raw) = scratch.raw.get_mut(..filled).filter(|r| !r.is_empty()) else {
                 break;
             };
@@ -1863,11 +2071,12 @@ impl Voice {
             self.heads[1] = self.restart_at(scratch, client, region, (self.heads[0], at, step));
         }
         let (h0, h1) = (self.heads[0], self.heads[1]);
-        let a = self.read_window(scratch, client, region, n, (h0, 0, step), Ramp::NONE);
+        let a = self.read_window(scratch, client, region, n, (h0, 0, step), Ramp::NONE, None);
         if let (Some(head), Some(raw)) = (scratch.head.get_mut(..a), scratch.raw.get(..a)) {
             head.copy_from_slice(raw);
         }
-        let filled = a.min(self.read_window(scratch, client, region, n, (h1, 0, step), Ramp::NONE));
+        let filled =
+            a.min(self.read_window(scratch, client, region, n, (h1, 0, step), Ramp::NONE, None));
         let grain = self.grain;
         let inv_grain = 1.0 / grain_len as f32;
         let pairs = scratch.raw.iter_mut().zip(scratch.head.iter()).take(filled);
@@ -2067,6 +2276,7 @@ impl Voice {
     /// `base + travel(frames + i)` (a closed form from the anchor, so every
     /// host block size lands on the same positions), and interpolates `n`
     /// frames into `raw`; returns how many it filled.
+    #[allow(clippy::too_many_arguments, reason = "optional direct raw destination")]
     fn read_window(
         &mut self,
         scratch: &mut Scratch,
@@ -2075,6 +2285,7 @@ impl Voice {
         n: usize,
         cursor: (f64, u64, f64),
         ramp: Ramp,
+        raw_dst: Option<&mut [[f32; 2]]>,
     ) -> usize {
         let bank = (ramp.per_frame == 0.0 && cursor.2 > 1.0)
             .then(|| resample::SincBank::of(cursor.2))
@@ -2085,9 +2296,10 @@ impl Voice {
             return 0;
         };
         let window = Self::window_slice(&self.ahead, &scratch.window, buf, span);
+        let dst = raw_dst.unwrap_or(&mut scratch.raw);
         interpolate_window(
             window,
-            &mut scratch.raw,
+            dst,
             lo,
             n,
             cursor,
@@ -2346,5 +2558,220 @@ mod bench_64_tests {
         assert_eq!(weak_sample_kill.strong_count(), 0);
         assert_eq!(weak_loops_kill.strong_count(), 0);
         assert_eq!(weak_sample_end.strong_count(), 0);
+    }
+
+    #[test]
+    fn render_pre_amp_matches_render_through_and_f64_oracle() {
+        use kontra_stream::{BlobKey, Encoding, MemSource, SampleFmt, Source, Store, StoreConfig};
+        let mut store = Store::new(StoreConfig::DEFAULT).expect("store");
+        let client = store.client();
+        let fmt = SampleFmt {
+            encoding: Encoding::F32,
+            channels: 2,
+        };
+        let frames = 2048usize;
+        let mut pcm = Vec::with_capacity(frames * 8);
+        for i in 0..frames {
+            let l = (i as f32 * 0.13).sin() * 0.7;
+            let r = (i as f32 * 0.19 + 0.5).cos() * 0.6;
+            pcm.extend_from_slice(&l.to_le_bytes());
+            pcm.extend_from_slice(&r.to_le_bytes());
+        }
+        let key = BlobKey {
+            file: Arc::from("pre-amp-oracle"),
+            offset: 0,
+            fmt,
+        };
+        let src: Arc<dyn Source> = Arc::new(MemSource::new(fmt, pcm));
+        let sample = store
+            .load(
+                &key,
+                src,
+                frames as u64,
+                std::slice::from_ref(&(0..frames as u64)),
+            )
+            .expect("load stereo sample");
+
+        struct Case {
+            name: &'static str,
+            step: f64,
+            init_gain: [[f32; 2]; 2],
+            target_gain: [[f32; 2]; 2],
+            lag: [Lag; LAGS],
+            envelope: Ahdsr,
+            release_at: Option<usize>,
+            expect_const_first: bool,
+        }
+
+        let cases = [
+            Case {
+                name: "sustain_const_unity",
+                step: 1.0,
+                init_gain: [[0.8, 0.0], [0.0, 0.6]],
+                target_gain: [[0.8, 0.0], [0.0, 0.6]],
+                lag: [Lag::NONE; LAGS],
+                envelope: Ahdsr::GATE,
+                release_at: None,
+                expect_const_first: true,
+            },
+            Case {
+                name: "sustain_moving_diag_hermite",
+                step: 0.73,
+                init_gain: [[0.2, 0.0], [0.0, 0.9]],
+                target_gain: [[0.95, 0.0], [0.0, 0.25]],
+                lag: [Lag::NONE; LAGS],
+                envelope: Ahdsr::GATE,
+                release_at: None,
+                expect_const_first: false,
+            },
+            Case {
+                name: "attack_release_sinc_moving_diag",
+                step: 1.47,
+                init_gain: [[0.5, 0.0], [0.0, 0.5]],
+                target_gain: [[1.1, 0.0], [0.0, 0.3]],
+                lag: [Lag::NONE; LAGS],
+                envelope: Ahdsr {
+                    attack: 48,
+                    hold: 16,
+                    decay: 64,
+                    sustain: 0.6,
+                    release: 96,
+                    attack_shape: 0.0,
+                    ..Ahdsr::GATE
+                },
+                release_at: Some(2),
+                expect_const_first: false,
+            },
+            Case {
+                name: "cross_coupled_matrix",
+                step: 1.0,
+                init_gain: [[0.7, 0.2], [-0.15, 0.8]],
+                target_gain: [[0.4, -0.1], [0.25, 0.6]],
+                lag: [Lag::NONE; LAGS],
+                envelope: Ahdsr::GATE,
+                release_at: None,
+                expect_const_first: false,
+            },
+        ];
+
+        for case in &cases {
+            for &blk in &[1usize, 7, 16, 63, 64, 65, 128, 256, 512] {
+                let mut v_opt = Voice::allocate();
+                let mut v_ref = Voice::allocate();
+                let start_cfg = |s: &Arc<Sample>| VoiceStart {
+                    region: Region {
+                        sample: Arc::clone(s),
+                        start: 0,
+                        end: frames as u64,
+                        loops: None,
+                        mix: None,
+                        table: None,
+                        reverse: false,
+                    },
+                    loop_shift: [0.0; 2],
+                    mix: None,
+                    read: None,
+                    oscillator: None,
+                    granular: None,
+                    step: case.step,
+                    gain: case.init_gain,
+                    lag: case.lag,
+                    envelope: case.envelope,
+                    fade: None,
+                    speed: 1.0,
+                };
+                v_opt.start(start_cfg(&sample));
+                v_ref.start(start_cfg(&sample));
+                v_opt.set_gain(case.target_gain);
+                v_ref.set_gain(case.target_gain);
+
+                let mut scratch_opt = Scratch::allocate();
+                let mut scratch_ref = Scratch::allocate();
+                let mut raw_opt = vec![[0.0f32; 2]; blk];
+                let mut amp_opt = vec![[0.0f32; 2]; blk];
+                let mut raw_ref = vec![[0.0f32; 2]; blk];
+                let mut amp_ref = vec![[0.0f32; 2]; blk];
+
+                for iter in 0..4 {
+                    if case.release_at == Some(iter) {
+                        v_opt.release();
+                        v_ref.release();
+                    }
+                    raw_opt.fill([0.0; 2]);
+                    amp_opt.fill([0.0; 2]);
+                    raw_ref.fill([0.0; 2]);
+                    amp_ref.fill([0.0; 2]);
+
+                    let mode = v_opt.render_pre_amp(
+                        &mut scratch_opt,
+                        &client,
+                        0,
+                        &mut raw_opt,
+                        &mut amp_opt,
+                    );
+                    if iter == 0 && case.expect_const_first {
+                        assert!(
+                            matches!(mode, PreAmpGain::Const(_)),
+                            "{} blk={blk}: expected PreAmpGain::Const on settled sustain",
+                            case.name
+                        );
+                    }
+                    let mut ref_pos = 0usize;
+                    v_ref.render_through(&mut scratch_ref, &client, 0, &mut amp_ref, |raw| {
+                        let m = raw.len();
+                        if let Some(dst_slice) = raw_ref.get_mut(ref_pos..ref_pos + m) {
+                            dst_slice.copy_from_slice(raw);
+                        }
+                        ref_pos += m;
+                        raw.fill([1.0, 1.0]);
+                    });
+                    assert_eq!(
+                        v_opt.is_active(),
+                        v_ref.is_active(),
+                        "{} blk={blk} iter={iter}: active",
+                        case.name
+                    );
+                    for j in 0..blk {
+                        let Some(&ro) = raw_opt.get(j) else { break };
+                        let Some(&rr) = raw_ref.get(j) else { break };
+                        let ao = match mode {
+                            PreAmpGain::Const(g) => g,
+                            PreAmpGain::PerFrame => amp_opt.get(j).copied().unwrap_or([0.0; 2]),
+                        };
+                        let ar = amp_ref.get(j).copied().unwrap_or([0.0; 2]);
+                        let prod_opt = [
+                            f64::from(ro[0]) * f64::from(ao[0]),
+                            f64::from(ro[1]) * f64::from(ao[1]),
+                        ];
+                        let prod_ref = [
+                            f64::from(rr[0]) * f64::from(ar[0]),
+                            f64::from(rr[1]) * f64::from(ar[1]),
+                        ];
+                        for ((c, (&ro_c, &rr_c)), ((&ao_c, &ar_c), (&po_c, &pr_c))) in ro
+                            .iter()
+                            .zip(&rr)
+                            .enumerate()
+                            .zip(ao.iter().zip(&ar).zip(prod_opt.iter().zip(&prod_ref)))
+                        {
+                            assert!(
+                                (f64::from(ro_c) - f64::from(rr_c)).abs() <= 1e-6,
+                                "{} blk={blk} iter={iter} j={j} c={c}: raw {ro_c} vs {rr_c}",
+                                case.name,
+                            );
+                            assert!(
+                                (f64::from(ao_c) - f64::from(ar_c)).abs() <= 1e-5,
+                                "{} blk={blk} iter={iter} j={j} c={c}: amp {ao_c} vs {ar_c}",
+                                case.name,
+                            );
+                            assert!(
+                                (po_c - pr_c).abs() <= 1e-5,
+                                "{} blk={blk} iter={iter} j={j} c={c}: out {po_c} vs {pr_c}",
+                                case.name,
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }
