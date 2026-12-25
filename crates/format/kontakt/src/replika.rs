@@ -253,33 +253,18 @@ static VINTAGE: [[ir::Section; 1]; 2] = [
 const ANALOGUE_NOISE: [f32; 2] = [1.84e-3, 0.5];
 const TAPE_NOISE: [f32; 2] = [8.2e-3, 1.0];
 
-/// `curve` scaled to a slope of 1 at 0, so an echo below full feedback always fades.
-#[allow(
-    clippy::indexing_slicing,
-    reason = "runs at compile time over a fixed-size table"
-)]
-const fn unit_slope(mut curve: [f32; 17]) -> [f32; 17] {
-    let gain = 1.0 / (8.0 * curve[9]);
-    let mut i = 0;
-    while i < curve.len() {
-        curve[i] *= gain;
-        i += 1;
-    }
-    curve
-}
-
-static SAT_MILD: [f32; 17] = unit_slope([
+static SAT_MILD: [f32; 17] = [
     -1.0000, -0.9672, -0.9199, -0.8543, -0.7662, -0.6524, -0.5117, -0.3465, 0.0000, 0.3465, 0.5117,
     0.6524, 0.7662, 0.8543, 0.9199, 0.9672, 1.0000,
-]);
-static SAT_MED: [f32; 17] = unit_slope([
+];
+static SAT_MED: [f32; 17] = [
     -1.0000, -0.9942, -0.9806, -0.9539, -0.9052, -0.8224, -0.6924, -0.4932, 0.0000, 0.4932, 0.6924,
     0.8224, 0.9052, 0.9539, 0.9806, 0.9942, 1.0000,
-]);
-static SAT_HARD: [f32; 17] = unit_slope([
+];
+static SAT_HARD: [f32; 17] = [
     -1.0000, -0.9990, -0.9960, -0.9873, -0.9640, -0.9051, -0.7779, -0.5563, 0.0000, 0.5563, 0.7779,
     0.9051, 0.9640, 0.9873, 0.9960, 0.9990, 1.0000,
-]);
+];
 
 #[rustfmt::skip]
 static ANALOGUE_SHAPE: [f32; 97] = [
@@ -404,15 +389,6 @@ fn shape_curve(r: Replika) -> &'static [f32] {
     }
 }
 
-/// A curve's gain on quiet sound: its slope at 0.
-fn quiet_gain(curve: &[f32]) -> f32 {
-    let mid = curve.len() / 2;
-    match (curve.get(mid.wrapping_sub(1)), curve.get(mid + 1)) {
-        (Some(below), Some(above)) => (above - below) * 0.5 * mid as f32,
-        _ => 1.0,
-    }
-}
-
 /// The HIGHCUT shelf's corner by knob (measured every 0.1; open at 1).
 const HIGH_CUT_HZ: [f32; 11] = [
     203.0, 2201.0, 4115.0, 6212.0, 8169.0, 10103.0, 11958.0, 13822.0, 15567.0, 16849.0, 22000.0,
@@ -441,7 +417,7 @@ pub(crate) fn delay(r: Replika) -> Option<ir::Delay> {
     let (body, loop_gain) = body(r)?;
     let (depth_ms, lfo_hz, triangle_s) = modulation(r);
     let g = (loop_gain * r.feedback.clamp(0.0, 1.0)).clamp(0.0, 1.18);
-    let (input, mut feedback, spread_ms) = if r.pingpong {
+    let (input, feedback, spread_ms) = if r.pingpong {
         if r.flip {
             ([[0.0, 0.0], [0.5, 0.5]], [[0.0, 1.0], [g, 0.0]], 0.0)
         } else {
@@ -456,9 +432,6 @@ pub(crate) fn delay(r: Replika) -> Option<ir::Delay> {
             12.5 * r.offset,
         )
     };
-    let shape = shape_curve(r);
-    // The curve acts on every pass, so its quiet gain must not add to the loop's.
-    scale_matrix(&mut feedback, 1.0 / quiet_gain(shape).max(1.0));
     let (p, w) = (r.pan.clamp(0.0, 1.0), r.width.clamp(0.0, 1.0));
     let (l, rr) = (2.0 * (1.0 - p), 2.0 * p);
     let x = r.high_cut.clamp(0.0, 1.0);
@@ -485,7 +458,7 @@ pub(crate) fn delay(r: Replika) -> Option<ir::Delay> {
         steep_low_cut: true,
         body: std::borrow::Cow::Borrowed(body),
         triangle_s,
-        shape: std::borrow::Cow::Borrowed(shape),
+        shape: std::borrow::Cow::Borrowed(shape_curve(r)),
         noise: match (r.noise, r.mode) {
             (true, 1) => ANALOGUE_NOISE,
             (true, 2) => TAPE_NOISE,
@@ -908,8 +881,7 @@ mod tests {
             let v = d(mode, INIT);
             assert_eq!((v.depth_ms, v.triangle_s), (19.7, Some(0.196)));
             assert!(matches!(v.rate, ir::Rate::Hz(hz) if (hz - 1.0).abs() < 1e-5));
-            // 1.2 per FEEDBACK was measured on the whole loop, curve included.
-            assert!((v.feedback[0][0] * quiet_gain(&v.shape) - 0.552).abs() < 1e-6);
+            assert!((v.feedback[0][0] - 0.552).abs() < 1e-6);
         }
         let tape = d(
             2,
