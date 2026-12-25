@@ -3,20 +3,20 @@
 //! Edits go to a draft per slot. `Compile` sends it (`SetScriptSource` + `RecompileScript`);
 //! `Revert` drops it.
 
-use kontra_design::{seam, tally};
+use kontra_design::ui::{
+    Plane, PressTone, SwitchKind, TextSize, TextTone, across, down, framed, head, item, num, press,
+    region, switch, text,
+};
+use kontra_design::{CONTROL, HAIR, SPACE, TIGHT};
 use kontra_protocol::edit::{EditOp, EditScope, EditorSelection, EditorSnapshot};
 use morf::prelude::*;
 use morf_kit::container::strip_nowrap;
-use morf_kit::{Face, Role, Skin, Tokens, Tone, Type, activated, label};
-use morf_kit_controls::{ToggleStyle, segmented};
+use morf_kit::{Face, Tokens, Tone, Type, activated, label};
+use morf_kit_controls::segmented;
 use morf_kit_entry::{EntryOpts, entry};
 
 use super::super::Action;
-use super::mapping_wave::{caption, flush_well, head, mono, panes, stacked, stage_height};
-use super::widgets::{
-    WorkbenchUiState, emit_edit, kit_btn_danger, kit_btn_ghost, kit_btn_primary, kit_btn_soft,
-    kit_toggle, plane,
-};
+use super::widgets::{WorkbenchUiState, emit_edit};
 
 const SLOT_LABELS: [&str; 5] = ["1", "2", "3", "4", "5"];
 #[cfg(feature = "compat")]
@@ -159,6 +159,28 @@ fn extract_watch_vars(source: &str) -> Vec<(String, String)> {
     vars
 }
 
+fn mono_text(t: &Tokens, s: impl Into<String>, tone: Tone) -> El {
+    label(t, s)
+        .ty(Type::Caption)
+        .face(Face::Mono)
+        .tone(tone)
+        .el()
+        .lines(1)
+        .min_w(0)
+}
+
+fn line_number(t: &Tokens, n: usize, tone: Tone) -> El {
+    label(t, n.to_string())
+        .ty(Type::Caption)
+        .face(Face::Mono)
+        .tone(tone)
+        .el()
+        .lines(1)
+        .reserve("0000")
+        .text_align(TextAlign::End)
+        .shrink(0)
+}
+
 #[allow(clippy::too_many_lines)]
 pub(super) fn view(
     ui: &mut Ui,
@@ -187,8 +209,15 @@ pub(super) fn view(
         };
     }
 
-    let (new_scr_el, new_scr_hit) = kit_btn_soft(ui, t, format!("ed-{part}-scr-new"), "+ New");
-    if new_scr_hit {
+    let new_scr = press(
+        ui,
+        t,
+        format!("ed-{part}-scr-new"),
+        None,
+        "+ New",
+        PressTone::Quiet,
+    );
+    if new_scr.changed {
         let target_slot = (0u8..5)
             .find(|&s| {
                 snap.scripts
@@ -249,39 +278,56 @@ pub(super) fn view(
         .or_insert_with(|| snap_source.to_owned());
 
     // Toolbar controls
-    let (byp_el, byp_hit) = kit_toggle(
+    let mut enabled = !is_bypassed;
+    let byp = switch(
         ui,
         t,
         format!("ed-{part}-scr-{slot_u8}-byp"),
+        SwitchKind::Plain,
         "On",
-        !is_bypassed,
-        ToggleStyle::neutral(),
+        &mut enabled,
+        true,
     );
-    if byp_hit {
+    if byp.changed {
         emit_edit(
             out,
             part,
             0,
             EditOp::SetScriptBypass {
                 slot: slot_u8,
-                bypassed: !is_bypassed,
+                bypassed: !enabled,
             },
         );
     }
 
-    let (revert_el, revert_hit) =
-        kit_btn_ghost(ui, t, format!("ed-{part}-scr-{slot_u8}-revert"), "Revert");
-    if revert_hit {
+    let revert = press(
+        ui,
+        t,
+        format!("ed-{part}-scr-{slot_u8}-revert"),
+        None,
+        "Revert",
+        PressTone::Quiet,
+    );
+    if revert.changed {
         *draft = snap_source.to_owned();
         state.script_dirty.insert(slot_u8, false);
         state.script_synced_rev.insert(slot_u8, snap.revision);
     }
 
     // Lit only while the draft has something to send.
-    let compile_btn = if dirty { kit_btn_primary } else { kit_btn_soft };
-    let (compile_el, compile_hit) =
-        compile_btn(ui, t, format!("ed-{part}-scr-{slot_u8}-compile"), "Compile");
-    if compile_hit {
+    let compile = press(
+        ui,
+        t,
+        format!("ed-{part}-scr-{slot_u8}-compile"),
+        None,
+        "Compile",
+        if dirty {
+            PressTone::Primary
+        } else {
+            PressTone::Quiet
+        },
+    );
+    if compile.changed {
         emit_edit(
             out,
             part,
@@ -321,7 +367,7 @@ pub(super) fn view(
         lang_seg.el()
     };
     #[cfg(not(feature = "compat"))]
-    let lang_el = caption(t, "Luau", Tone::Dim);
+    let lang_el = text(t, "Luau", TextSize::Caption, TextTone::Secondary);
 
     // Multi-line-safe line-list editor: single-line `morf_kit_entry::entry` edits ONLY
     // the currently selected line so newlines in `draft` are NEVER dropped or flattened!
@@ -378,51 +424,75 @@ pub(super) fn view(
         api_buttons.push(row_el);
     }
 
-    let left_pane = plane(
+    let left_pane = region(
         t,
-        Role::Group,
-        stacked(
+        Plane::Sidebar,
+        down(
             t,
             [
-                head(t, [caption(t, "Callbacks", Tone::Dim)], []),
+                head(
+                    t,
+                    Plane::Sidebar,
+                    text(t, "Callbacks", TextSize::Caption, TextTone::Secondary),
+                    row![],
+                ),
                 col(cb_buttons).align(Align::Stretch),
-                head(t, [caption(t, "API", Tone::Dim)], []),
+                head(
+                    t,
+                    Plane::Sidebar,
+                    text(t, "API", TextSize::Caption, TextTone::Secondary),
+                    row![],
+                ),
                 col(api_buttons).align(Align::Stretch),
             ],
         ),
     )
-    .w(t.size.control * 6.0)
+    .w(CONTROL * 6.0)
     .shrink(0);
 
+    let src_id = format!("ed-{part}-scr-{slot_u8}-src");
     let edit_opts = EntryOpts {
         face: Face::Mono,
+        bare: true,
         ..EntryOpts::default()
     };
     let mut active_text = lines.get(active_line).cloned().unwrap_or_default();
-    let src_r = entry(
-        ui,
-        t,
-        &format!("ed-{part}-scr-{slot_u8}-src"),
-        &mut active_text,
-        &edit_opts,
-    );
+    let src_r = entry(ui, t, &src_id, &mut active_text, &edit_opts);
     if src_r.changed {
         if let Some(cell) = lines.get_mut(active_line) {
             *cell = active_text;
         }
         draft_mutated = true;
     }
+    let src_well = region(t, Plane::Well, src_r.el).h(CONTROL);
+    let src_el = if ui.focused(&src_id) {
+        framed(t, src_well)
+    } else {
+        src_well
+    };
 
-    let (add_line_el, add_line_hit) =
-        kit_btn_soft(ui, t, format!("ed-{part}-scr-{slot_u8}-line-add"), "+ Line");
-    let (del_line_el, del_line_hit) =
-        kit_btn_danger(ui, t, format!("ed-{part}-scr-{slot_u8}-line-del"), "Del");
-    if add_line_hit || src_r.submitted {
+    let add_line = press(
+        ui,
+        t,
+        format!("ed-{part}-scr-{slot_u8}-line-add"),
+        None,
+        "+ Line",
+        PressTone::Quiet,
+    );
+    let del_line = press(
+        ui,
+        t,
+        format!("ed-{part}-scr-{slot_u8}-line-del"),
+        None,
+        "Del",
+        PressTone::Danger,
+    );
+    if add_line.changed || src_r.submitted {
         let insert_at = (active_line + 1).min(lines.len());
         lines.insert(insert_at, String::new());
         active_line = insert_at;
         draft_mutated = true;
-    } else if del_line_hit {
+    } else if del_line.changed {
         if lines.len() > 1 {
             lines.remove(active_line);
             active_line = active_line.min(lines.len().saturating_sub(1));
@@ -432,7 +502,7 @@ pub(super) fn view(
         draft_mutated = true;
     }
 
-    // Clickable multi-line numbered code view
+    // Clickable multi-line numbered code view in recessed `Plane::Well`, selected line on `Plane::Control`.
     let mut code_lines: Vec<El> = Vec::with_capacity(lines.len());
     for (idx, line) in lines.iter().enumerate() {
         let line_id = format!("ed-{part}-scr-{slot_u8}-line-{idx}");
@@ -442,35 +512,27 @@ pub(super) fn view(
         let is_cur = idx == active_line;
         let has_diag = active_script
             .is_some_and(|s| s.diagnostics.iter().any(|(ln, _)| *ln as usize == idx + 1));
-        let row = strip_nowrap(
+        let mark = has_diag.then(|| t.tone(Tone::Danger));
+        let num_tone = if has_diag {
+            Tone::Danger
+        } else if is_cur {
+            Tone::Ink
+        } else {
+            Tone::Dim
+        };
+        let lead = strip_nowrap(
             t,
             [
-                tally(
-                    (idx + 1).to_string(),
-                    "0000",
-                    if has_diag {
-                        Tone::Danger
-                    } else if is_cur {
-                        Tone::Ink
-                    } else {
-                        Tone::Dim
-                    },
+                line_number(t, idx + 1, num_tone),
+                mono_text(
+                    t,
+                    if line.is_empty() { " " } else { line.as_str() },
+                    line_tone(line, luau_mode),
                 ),
-                label(t, if line.is_empty() { " " } else { line.as_str() })
-                    .ty(Type::Caption)
-                    .face(Face::Mono)
-                    .tone(line_tone(line, luau_mode))
-                    .el(),
             ],
         )
-        .pad((t.space.s, 0.0));
-        let styled_row = if is_cur {
-            Skin::new(Role::Control).apply(t, row)
-        } else {
-            row
-        }
-        .id(&line_id)
-        .control(A11y::new(
+        .align(Align::Center);
+        let styled_row = item(t, &line_id, is_cur, mark, lead, row![]).control(A11y::new(
             format!("Select script line {}", idx + 1),
             "button",
         ));
@@ -489,13 +551,21 @@ pub(super) fn view(
                     .saturating_sub(1)
                     .min(lines.len().saturating_sub(1));
             }
+            let is_active_diag =
+                *line_no > 0 && (*line_no as usize).saturating_sub(1) == active_line;
             diag_rows.push(
-                console_line(t, &format!("L{line_no}: {msg}"), Tone::Danger)
-                    .id(&jump_id)
-                    .control(A11y::new(
-                        format!("Jump to diagnostic line {line_no}"),
-                        "button",
-                    )),
+                item(
+                    t,
+                    &jump_id,
+                    is_active_diag || ui.hovered(&jump_id),
+                    Some(t.tone(Tone::Danger)),
+                    mono_text(t, format!("L{line_no}: {msg}"), Tone::Danger),
+                    row![],
+                )
+                .control(A11y::new(
+                    format!("Jump to diagnostic line {line_no}"),
+                    "button",
+                )),
             );
         }
     }
@@ -515,25 +585,35 @@ pub(super) fn view(
         watch_rows.push(watch_row(t, &m.name, &value));
     }
 
-    let line_bar = row![
-        strip_nowrap(t, [tally((active_line + 1).to_string(), "0000", Tone::Ink)])
-            .align(Align::Center)
-            .pad((t.space.s, 0.0))
-            .shrink(0),
-        src_r.el.flex(1.0).min_w(0),
-        seam(),
-        add_line_el,
-        seam(),
-        del_line_el
-    ]
-    .align(Align::Stretch);
-    let body_h = stage_height(ui, t, part);
-    let code_h = (body_h - t.size.control - t.stroke.hairline).max(t.size.control * 6.0);
-    let center_pane = stacked(
+    let line_bar = region(
+        t,
+        Plane::Panel,
+        across(
+            t,
+            [
+                strip_nowrap(t, [num(t, (active_line + 1).to_string(), "0000")])
+                    .align(Align::Center)
+                    .pad((SPACE, 0.0))
+                    .h(CONTROL)
+                    .shrink(0),
+                src_el.flex(1.0).min_w(0),
+                add_line.el,
+                del_line.el,
+            ],
+        ),
+    );
+
+    let body_h = ui
+        .rect(format!("ed-{part}-main-scroll"))
+        .map_or(CONTROL * 22.0, |r| r.h)
+        - CONTROL
+        - HAIR;
+    let code_h = (body_h - CONTROL - HAIR).max(CONTROL * 6.0);
+    let center_pane = down(
         t,
         [
             line_bar,
-            flush_well(t, code_lines)
+            region(t, Plane::Well, col(code_lines).align(Align::Stretch))
                 .h(code_h)
                 .scroll_y()
                 .id(format!("ed-{part}-scr-{slot_u8}-preview")),
@@ -544,102 +624,185 @@ pub(super) fn view(
 
     let fault_tone = if faults > 0 { Tone::Danger } else { Tone::Ink };
     let mut right = vec![
-        panes([
-            stat(t, "Runs", runs.to_string(), Tone::Ink).flex(1.0),
-            stat(t, "Faults", faults.to_string(), fault_tone).flex(1.0),
-        ]),
+        across(
+            t,
+            [
+                stat(t, "Runs", runs.to_string(), Tone::Ink).flex(1.0),
+                stat(t, "Faults", faults.to_string(), fault_tone).flex(1.0),
+            ],
+        ),
         stat(t, "CPU", format!("{cpu_us:.1} µs"), Tone::Ink),
-        head(t, [caption(t, "Console", Tone::Dim)], []),
+        head(
+            t,
+            Plane::Sidebar,
+            text(t, "Console", TextSize::Caption, TextTone::Secondary),
+            row![],
+        ),
     ];
     if !diag_rows.is_empty() {
-        right.push(flush_well(t, diag_rows));
+        right.push(col(diag_rows).align(Align::Stretch));
     }
-    right.push(head(t, [caption(t, "Watch", Tone::Dim)], []));
-    if !watch_rows.is_empty() {
-        right.push(flush_well(t, watch_rows));
-    }
-    let right_pane = stacked(t, right).w(t.size.control * 9.0).shrink(0);
-    let right_pane = plane(t, Role::Group, right_pane);
-
-    stacked(
+    right.push(head(
         t,
-        [
-            head(
-                t,
-                [
-                    slot_seg.el(),
-                    caption(t, script_name, Tone::Ink).tip(language.to_owned()),
-                    new_scr_el,
-                ],
-                [
-                    lang_el,
-                    byp_el.tip("Run this script"),
-                    revert_el,
-                    compile_el,
-                ],
-            ),
-            panes([left_pane, center_pane, right_pane]).min_h(body_h),
-        ],
+        Plane::Sidebar,
+        text(t, "Watch", TextSize::Caption, TextTone::Secondary),
+        row![],
+    ));
+    if !watch_rows.is_empty() {
+        right.push(down(t, watch_rows));
+    }
+    let right_pane = region(t, Plane::Sidebar, down(t, right))
+        .w(CONTROL * 9.0)
+        .shrink(0);
+
+    let toolbar = head(
+        t,
+        Plane::Panel,
+        strip_nowrap(
+            t,
+            [
+                slot_seg.el(),
+                text(t, script_name, TextSize::Body, TextTone::Primary).tip(language.to_owned()),
+                new_scr.el,
+            ],
+        )
+        .align(Align::Center),
+        strip_nowrap(
+            t,
+            [
+                lang_el,
+                byp.el.tip("Run this script"),
+                revert.el,
+                compile.el,
+            ],
+        )
+        .align(Align::Center),
+    );
+
+    region(
+        t,
+        Plane::Stage,
+        down(
+            t,
+            [
+                toolbar,
+                across(t, [left_pane, center_pane, right_pane]).min_h(body_h),
+            ],
+        ),
     )
 }
 
-/// A list line that inserts a snippet, lit under the pointer.
+/// A list line that inserts a snippet, lit on `Plane::Control` under the pointer.
 fn insert_row(ui: &mut Ui, t: &Tokens, id: String, name: &str) -> (El, bool) {
     let hit = activated(ui, &id);
-    let line = strip_nowrap(t, [mono(t, name, Tone::Ink)])
-        .align(Align::Center)
-        .pad((t.space.s, 0.0))
-        .h(t.size.control);
-    let line = if ui.hovered(&id) {
-        Skin::new(Role::Control).apply(t, line)
-    } else {
-        line
-    };
-    let line = line
-        .id(id)
-        .cursor(Cursor::Pointer)
-        .control(A11y::new(format!("Insert {name}"), "button"));
+    let line = item(
+        t,
+        &id,
+        ui.hovered(&id),
+        None,
+        mono_text(t, name, Tone::Ink),
+        row![],
+    )
+    .control(A11y::new(format!("Insert {name}"), "button"));
     (line, hit)
 }
 
-fn console_line(t: &Tokens, text: &str, tone: Tone) -> El {
-    row![
-        label(t, text)
-            .ty(Type::Caption)
-            .face(Face::Mono)
-            .tone(tone)
-            .el()
-    ]
-    .pad((t.space.s, t.space.xxs))
+fn console_line(t: &Tokens, message: &str, tone: Tone) -> El {
+    row![mono_text(t, message, tone)]
+        .pad((SPACE, TIGHT))
+        .shrink(0)
 }
 
 fn watch_row(t: &Tokens, name: &str, value: &str) -> El {
     strip_nowrap(
         t,
         [
-            mono(t, name, Tone::Dim).min_w(0),
+            mono_text(t, name, Tone::Dim),
             spacer(),
-            mono(t, value, Tone::Ink).min_w(0),
+            mono_text(t, value, Tone::Ink),
         ],
     )
     .align(Align::Center)
-    .pad((t.space.s, 0.0))
-    .h(t.size.control)
+    .pad((SPACE, 0.0))
+    .h(CONTROL)
 }
 
 fn stat(t: &Tokens, name: &str, value: String, tone: Tone) -> El {
     strip_nowrap(
         t,
-        [caption(t, name, Tone::Dim), spacer(), mono(t, value, tone)],
+        [
+            text(t, name, TextSize::Caption, TextTone::Secondary),
+            spacer(),
+            mono_text(t, value, tone),
+        ],
     )
     .align(Align::Center)
-    .pad((t.space.s, 0.0))
-    .h(t.size.control)
+    .pad((SPACE, 0.0))
+    .h(CONTROL)
 }
 
 #[cfg(test)]
 mod tests {
+    use kontra_design::Look;
+    use kontra_protocol::edit::EditorScriptSlot;
+    use morf_kit::testing::{Bench, pixel};
+
     use super::*;
+
+    fn close(a: [u8; 4], b: [u8; 4]) -> bool {
+        a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= 2)
+    }
+
+    #[test]
+    fn script_editor_paints_well_code_and_control_selected_line_over_sidebar_flanks() {
+        let t = Look::GRAPHITE.kit();
+        let snap = EditorSnapshot {
+            scripts: vec![EditorScriptSlot {
+                slot: 0,
+                name: "Legato Engine".into(),
+                language: "Luau".into(),
+                source: "function on_init()\n  local gain = 1.0\nend".into(),
+                ..EditorScriptSlot::default()
+            }],
+            ..EditorSnapshot::default()
+        };
+        let mut sel = EditorSelection::default();
+        let mut state = WorkbenchUiState::default();
+        let mut out = Vec::new();
+        for size in [(1280.0, 820.0), (1000.0, 700.0)] {
+            let mut bench = Bench::new(size);
+            Look::GRAPHITE.sync(&mut bench.ui);
+            let mut build = |ui: &mut Ui| {
+                view(ui, &t, &snap, 0, &mut sel, &mut state, &mut out)
+                    .w(size.0)
+                    .h(size.1)
+            };
+            bench.frame(Input::default(), &mut build);
+            bench.frame(Input::default(), &mut build);
+            let px = bench.render(1.0);
+            let line0 = bench.rect("ed-0-scr-0-line-0");
+            let line1 = bench.rect("ed-0-scr-0-line-1");
+            let cb = bench.rect("ed-0-scr-0-cb-on_init");
+            let sel_px = pixel(&px, line0.x + 1.0, line0.y + line0.h * 0.5);
+            let unsel_px = pixel(&px, line1.x + 1.0, line1.y + line1.h * 0.5);
+            let side_px = pixel(&px, cb.x + 1.0, cb.y + cb.h * 0.5);
+            let control = Plane::Control.color(&t).to_srgb_rgba8();
+            let well = Plane::Well.color(&t).to_srgb_rgba8();
+            let sidebar = Plane::Sidebar.color(&t).to_srgb_rgba8();
+            assert!(
+                close(sel_px, control),
+                "active code line {sel_px:?} != Control {control:?} at {size:?}"
+            );
+            assert!(
+                close(unsel_px, well),
+                "inactive code line {unsel_px:?} != Well {well:?} at {size:?}"
+            );
+            assert!(
+                close(side_px, sidebar),
+                "left sidebar row {side_px:?} != Sidebar {sidebar:?} at {size:?}"
+            );
+        }
+    }
 
     #[test]
     fn watch_extractor_parses_both_ksp_and_luau_declarations() {
