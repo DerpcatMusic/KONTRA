@@ -50,8 +50,8 @@ pub use model::{
 };
 pub use mods::{
     Attractor, Blend, EnvelopeFollower, Exp2, Factor, GainCurve, GainCurve as Curve,
-    MAX_MSEG_KNOTS, MsegCurve, MsegKnot, MsegMode, MsegPresetEntry, NoteExpr, Source, Term,
-    TimeScale, Transfer, Wave,
+    MAX_MSEG_KNOTS, MsegCurve, MsegKnot, MsegMode, MsegPresetEntry, MsegPresetKind, NoteExpr,
+    Source, Term, TimeScale, Transfer, Wave,
 };
 pub use output::{Balance, Output, OutputControllers};
 pub use readout::{Form, Readout};

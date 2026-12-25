@@ -330,8 +330,59 @@ fn mseg_half_cosine(u: f32, tension: f32) -> f32 {
     0.5 - 0.5 * (std::f32::consts::PI * mseg_shape(u, tension)).cos()
 }
 
-/// Curated MSEG preset entry `(category, name, constructor)`.
-pub type MsegPresetEntry = (&'static str, &'static str, fn() -> MsegCurve);
+/// Pure-data identifier for a curated MSEG shape preset (zero function pointers in IR).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MsegPresetKind {
+    Sine,
+    Triangle,
+    SawDown,
+    SawUp,
+    Square,
+    Pulse25,
+    HalfSine,
+    Trapezoid,
+    SharkFin,
+    RiseCurve,
+    FallCurve,
+    Pluck,
+    DuckingPump,
+    Stairs4,
+    Stairs8,
+    TranceGate8,
+}
+
+/// Curated MSEG preset descriptor `(category, name, kind)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct MsegPresetEntry {
+    pub category: &'static str,
+    pub name: &'static str,
+    pub kind: MsegPresetKind,
+}
+
+impl MsegPresetEntry {
+    /// Materializes the preset's [`MsegCurve`].
+    #[must_use]
+    pub fn build(self) -> MsegCurve {
+        match self.kind {
+            MsegPresetKind::Sine => MsegCurve::sine(),
+            MsegPresetKind::Triangle => MsegCurve::triangle(),
+            MsegPresetKind::SawDown => MsegCurve::saw(),
+            MsegPresetKind::SawUp => MsegCurve::ramp(),
+            MsegPresetKind::Square => MsegCurve::square_half(),
+            MsegPresetKind::Pulse25 => MsegCurve::pulse_25(),
+            MsegPresetKind::HalfSine => MsegCurve::half_sine(),
+            MsegPresetKind::Trapezoid => MsegCurve::trapezoid(),
+            MsegPresetKind::SharkFin => MsegCurve::shark_fin(),
+            MsegPresetKind::RiseCurve => MsegCurve::rise_curve(),
+            MsegPresetKind::FallCurve => MsegCurve::fall_curve(),
+            MsegPresetKind::Pluck => MsegCurve::pluck(),
+            MsegPresetKind::DuckingPump => MsegCurve::pump(),
+            MsegPresetKind::Stairs4 => MsegCurve::step_4(),
+            MsegPresetKind::Stairs8 => MsegCurve::step_8(),
+            MsegPresetKind::TranceGate8 => MsegCurve::trance_gate_8(),
+        }
+    }
+}
 
 /// Inline, zero-allocation playable MSEG LFO curve (`Copy` for RT-paranoid safety).
 ///
@@ -688,22 +739,86 @@ impl MsegCurve {
     #[must_use]
     pub const fn presets() -> &'static [MsegPresetEntry] {
         &[
-            ("Classic", "Sine", Self::sine),
-            ("Classic", "Triangle", Self::triangle),
-            ("Classic", "Saw Down", Self::saw),
-            ("Classic", "Saw Up", Self::ramp),
-            ("Classic", "Square", Self::square_half),
-            ("Classic", "Pulse 25%", Self::pulse_25),
-            ("Classic", "Half Sine", Self::half_sine),
-            ("Classic", "Trapezoid", Self::trapezoid),
-            ("Classic", "Shark Fin", Self::shark_fin),
-            ("Envelopes / Ducking", "Rise Curve", Self::rise_curve),
-            ("Envelopes / Ducking", "Fall Curve", Self::fall_curve),
-            ("Envelopes / Ducking", "Pluck", Self::pluck),
-            ("Envelopes / Ducking", "Ducking Pump", Self::pump),
-            ("Steps / Gates", "Stairs 4", Self::step_4),
-            ("Steps / Gates", "Stairs 8", Self::step_8),
-            ("Steps / Gates", "Trance Gate 8", Self::trance_gate_8),
+            MsegPresetEntry {
+                category: "Classic",
+                name: "Sine",
+                kind: MsegPresetKind::Sine,
+            },
+            MsegPresetEntry {
+                category: "Classic",
+                name: "Triangle",
+                kind: MsegPresetKind::Triangle,
+            },
+            MsegPresetEntry {
+                category: "Classic",
+                name: "Saw Down",
+                kind: MsegPresetKind::SawDown,
+            },
+            MsegPresetEntry {
+                category: "Classic",
+                name: "Saw Up",
+                kind: MsegPresetKind::SawUp,
+            },
+            MsegPresetEntry {
+                category: "Classic",
+                name: "Square",
+                kind: MsegPresetKind::Square,
+            },
+            MsegPresetEntry {
+                category: "Classic",
+                name: "Pulse 25%",
+                kind: MsegPresetKind::Pulse25,
+            },
+            MsegPresetEntry {
+                category: "Classic",
+                name: "Half Sine",
+                kind: MsegPresetKind::HalfSine,
+            },
+            MsegPresetEntry {
+                category: "Classic",
+                name: "Trapezoid",
+                kind: MsegPresetKind::Trapezoid,
+            },
+            MsegPresetEntry {
+                category: "Classic",
+                name: "Shark Fin",
+                kind: MsegPresetKind::SharkFin,
+            },
+            MsegPresetEntry {
+                category: "Envelopes / Ducking",
+                name: "Rise Curve",
+                kind: MsegPresetKind::RiseCurve,
+            },
+            MsegPresetEntry {
+                category: "Envelopes / Ducking",
+                name: "Fall Curve",
+                kind: MsegPresetKind::FallCurve,
+            },
+            MsegPresetEntry {
+                category: "Envelopes / Ducking",
+                name: "Pluck",
+                kind: MsegPresetKind::Pluck,
+            },
+            MsegPresetEntry {
+                category: "Envelopes / Ducking",
+                name: "Ducking Pump",
+                kind: MsegPresetKind::DuckingPump,
+            },
+            MsegPresetEntry {
+                category: "Steps / Gates",
+                name: "Stairs 4",
+                kind: MsegPresetKind::Stairs4,
+            },
+            MsegPresetEntry {
+                category: "Steps / Gates",
+                name: "Stairs 8",
+                kind: MsegPresetKind::Stairs8,
+            },
+            MsegPresetEntry {
+                category: "Steps / Gates",
+                name: "Trance Gate 8",
+                kind: MsegPresetKind::TranceGate8,
+            },
         ]
     }
 
@@ -711,9 +826,9 @@ impl MsegCurve {
     #[must_use]
     pub fn preset_by_name(name: &str) -> Option<Self> {
         let trimmed = name.trim();
-        for &(_, preset_name, ctor) in Self::presets() {
-            if preset_name.eq_ignore_ascii_case(trimmed) {
-                return Some(ctor());
+        for &entry in Self::presets() {
+            if entry.name.eq_ignore_ascii_case(trimmed) {
+                return Some(entry.build());
             }
         }
         if trimmed.eq_ignore_ascii_case("saw") {
@@ -1194,9 +1309,10 @@ mod tests {
         // Every preset in the curated bank resolves via preset_by_name, stays finite in -1..=1,
         // and spans 2..=MAX_MSEG_KNOTS monotonically sorted knots.
         assert_eq!(MsegCurve::presets().len(), 16);
-        for &(category, name, ctor) in MsegCurve::presets() {
+        for &entry in MsegCurve::presets() {
+            let (category, name) = (entry.category, entry.name);
             assert!(!category.is_empty());
-            let preset = ctor();
+            let preset = entry.build();
             assert_eq!(
                 MsegCurve::preset_by_name(name),
                 Some(preset),
