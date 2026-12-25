@@ -1,5 +1,5 @@
 //! Focused regression tests for Wave 2 UI performance, 2D scrolling, virtualized
-//! list safety, Edit Tab Pro `.scroll()` + `ui.memo()`, and SD3 `swap_tray` indicators.
+//! list safety, Edit Tab Pro `.scroll()` + `ui.memo()`, and the SD3 selected-drum inspector.
 
 use kontra_protocol::edit::{
     EditScope, EditorBus, EditorEffectSlot, EditorGroup, EditorModRoute, EditorPillar, EditorRack,
@@ -302,7 +302,7 @@ fn mixer_scrolls_horizontally_and_wide_face_scrolls_in_2d() {
 }
 
 #[test]
-fn sd3_swap_tray_surfaces_mic_bleed_and_preview_audition_controls() {
+fn the_drum_inspector_shows_one_drum_and_auditions_it() {
     let mut ui = kontra_ui::ui();
     let mut tree = Interface::default();
     tree.pages.push(Page {
@@ -341,29 +341,6 @@ fn sd3_swap_tray_surfaces_mic_bleed_and_preview_audition_controls() {
         value: "BB".into(),
     };
     tree.widgets.push(swap);
-
-    // Hidden mic_ind_snare, bleed_ind_snare, and preview_snare_center.
-    let mut mic = Widget::new(
-        "mic_ind_snare",
-        PageRef(0),
-        Rect::new(0, 0, 1, 1),
-        Kind::Label,
-    );
-    mic.hidden = true;
-    mic.value_text = Some("2 close · 3 bleed".into());
-    mic.tooltip = "Close mics: Top, Bottom".into();
-    tree.widgets.push(mic);
-
-    let mut bleed = Widget::new(
-        "bleed_ind_snare",
-        PageRef(0),
-        Rect::new(0, 0, 1, 1),
-        Kind::Label,
-    );
-    bleed.hidden = true;
-    bleed.value = Some(Value::Integer(1));
-    bleed.value_text = Some("OH, Amb".into());
-    tree.widgets.push(bleed);
 
     let mut prev = Widget::new(
         "preview_snare_center",
@@ -405,35 +382,25 @@ fn sd3_swap_tray_surfaces_mic_bleed_and_preview_audition_controls() {
     });
     settle(&mut ui, &mut app);
 
-    assert!(ui.rect("part-0-swaps").is_some(), "swap tray rendered");
-    let tray = ui.rect("part-0-swaps").unwrap();
-    let mut right = tray.x;
-    for index in [0, 4, 5, 6, 7] {
-        let trigger = ui.rect(format!("kontra-w-0-{index}")).unwrap();
+    // One dock for the selected drum, however many the kit has.
+    let dock = ui.rect("part-0-drum-dock").expect("inspector rendered");
+    assert!(dock.h < 3. * kontra_design::CONTROL, "one strip: {dock:?}");
+    let inside = |id: &str| {
+        let r = ui.rect(id);
+        let r = r.unwrap_or_else(|| panic!("{id} is in the inspector"));
         assert!(
-            trigger.w > 0. && trigger.x >= right - 0.5,
-            "{trigger:?} overlaps {right}"
+            r.x >= dock.x && r.x + r.w <= dock.x + dock.w + 0.5 && r.y + r.h <= dock.y + dock.h,
+            "{id} {r:?} escapes {dock:?}"
         );
-        right = trigger.x + trigger.w;
-        assert!(
-            right <= tray.x + tray.w + 0.5,
-            "{trigger:?} escapes {tray:?}"
-        );
-    }
-    assert!(
-        ui.rect("part-0-swap-mic-snare").is_some(),
-        "mic indicator chip must be surfaced in swap_tray"
-    );
-    assert!(
-        ui.rect("part-0-swap-bleed-snare").is_some(),
-        "bleed indicator chip must be surfaced in swap_tray"
-    );
-    assert!(
-        ui.rect("part-0-swap-prev-snare-0").is_some(),
-        "articulation preview button must be surfaced in swap_tray"
-    );
+        r
+    };
+    let piece = inside("part-0-drum-piece");
+    let swap = inside("part-0-drum-swap");
+    assert!(swap.x >= piece.x + piece.w);
+    inside("part-0-drum-solo");
+    inside("part-0-drum-art-0");
 
-    let actions = click_id(&mut ui, &mut app, "part-0-swap-prev-snare-0");
+    let actions = click_id(&mut ui, &mut app, "part-0-drum-art-0");
     assert!(
         actions.iter().any(|a| matches!(
             a,
@@ -444,7 +411,7 @@ fn sd3_swap_tray_surfaces_mic_bleed_and_preview_audition_controls() {
                 on: true,
             }
         )),
-        "clicking swap_tray articulation preview must emit Action::PartNote, got {actions:?}"
+        "clicking an articulation must emit Action::PartNote, got {actions:?}"
     );
 }
 

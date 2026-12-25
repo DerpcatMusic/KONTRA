@@ -922,6 +922,7 @@ impl<'a> Builder<'a, '_> {
         };
         let law = &sound.laws;
         let position = kit.positions.get(sound.position);
+        let env = position.map_or(1.0, |p| p.adjust.env);
         // Layers in letter order, softest first (B10).
         layers.sort_by_key(|l| l.layer);
         let letters: Vec<u8> = layers.iter().map(|l| l.layer).collect();
@@ -1072,6 +1073,7 @@ impl<'a> Builder<'a, '_> {
                     }
                     self.apply_fade_ratio(&mut own_group, law, &mic);
                     self.apply_positive_xtrafade(&mut own_group, law, mic.xtrafade);
+                    self.apply_decay_scale(&mut own_group, law, env);
                     let mut candidates = vec![(laws::BorrowPick::Own, own_group)];
                     // A fast repeat drawing a neighbour plays that layer's takes
                     // at this layer's velocities, at the level the played velocity
@@ -1110,6 +1112,7 @@ impl<'a> Builder<'a, '_> {
                         if !group.zones.is_empty() {
                             self.apply_fade_ratio(&mut group, law, &mic);
                             self.apply_positive_xtrafade(&mut group, law, mic.xtrafade);
+                            self.apply_decay_scale(&mut group, law, env);
                             candidates.push((kind, group));
                         }
                     }
@@ -1320,8 +1323,8 @@ impl<'a> Builder<'a, '_> {
     }
 
     /// How `pad` sounds in `mic` (B13); `None` when it starts no voice
-    /// there: a muted mic, or bleed (a mic that is not the pad's own) on a
-    /// channel whose bleed is off (`nobleed`, `leakvol 0`).
+    /// there: a muted mic, or bleed (a mic that is not the pad's own) that is
+    /// silent (`nobleed`, `leakvol 0`, a zero `leakvolume`, bleed turned off).
     fn mic_level(&self, pad: &KitPad, mic: &str) -> Option<MicLevel> {
         let position = self.kit.positions.get(pad.position)?;
         let names = |l: &Option<Vec<String>>| {
@@ -1339,6 +1342,11 @@ impl<'a> Builder<'a, '_> {
             level *= l;
         }
         let ch = self.channel(mic);
+        let ambient = self
+            .kit
+            .mics
+            .iter()
+            .any(|m| m.name == mic && (m.ambient || m.roomtime.is_some_and(|t| t > 0.0)));
         if !close {
             let ch = ch.as_ref()?;
             let bleed = if ch.nobleed { 0.0 } else { ch.leakvol };
@@ -1346,12 +1354,14 @@ impl<'a> Builder<'a, '_> {
                 return None;
             }
             level *= bleed;
+            if !ambient {
+                level *= position.adjust.bleed * self.kit.overall.bleed;
+            }
+            // A silent bleed voice would still stream its takes.
+            if level.abs() <= SILENT_GAIN {
+                return None;
+            }
         }
-        let ambient = self
-            .kit
-            .mics
-            .iter()
-            .any(|m| m.name == mic && (m.ambient || m.roomtime.is_some_and(|t| t > 0.0)));
         let xtrafade = ch.map_or(0.0, |c| c.xtrafade);
         Some(MicLevel {
             gain: level,
@@ -1457,6 +1467,22 @@ impl<'a> Builder<'a, '_> {
             if matches!(fade(laws), Fade::None) {
                 group.envelope.one_shot = true;
             }
+        }
+    }
+
+    /// The player's decay scale: every fade to silence the group has runs
+    /// `env` times as long, and under 1 a hit also fades out over that share
+    /// of its sample.
+    fn apply_decay_scale(&self, group: &mut ir::Group, laws: &PadLaws, env: f64) {
+        if env == 1.0 {
+            return;
+        }
+        group.envelope.release *= env as f32;
+        if group.envelope.sustain == 0.0 {
+            group.envelope.decay *= env as f32;
+        }
+        if env < 1.0 {
+            self.apply_positive_xtrafade(group, laws, env);
         }
     }
 
@@ -1934,7 +1960,8 @@ fn layers_of<'s>(
             if !layers.is_empty() {
                 if at.name != pad.name {
                     notes.add(
-                        ir::Impact::Audible,
+                        // The library's own rule, not a loss.
+                        ir::Impact::Cosmetic,
                         "pad played by its substitute",
                         format!("{} → {}", pad.name, at.name),
                     );
@@ -1979,6 +2006,9 @@ struct MicLevel {
 /// Polyphonic aftertouch strictly above this (`65..=127`) ends a
 /// `blocknoteoff 1` pad's hits (B14, the cymbal grab) `[ref]`.
 pub const GRAB_PRESSURE: u8 = 64;
+
+/// Bleed at or under this linear gain (-100 dB) starts no voice.
+const SILENT_GAIN: f64 = 1e-5;
 
 /// `lead` joined by `and`, then `last` (each rule once, in order).
 fn and_all(lead: &[ir::StartRule], last: Option<ir::StartRule>) -> Vec<(ir::Join, ir::StartRule)> {

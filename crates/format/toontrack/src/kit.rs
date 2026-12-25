@@ -19,6 +19,113 @@ use crate::library::Library;
 
 /// Prefix for load-time drum swap options (`"drum.<Position>" -> "<drum code>"`).
 pub const DRUM_OPTION_PREFIX: &str = "drum.";
+/// `"tune.<Position>" -> semitones`.
+pub const TUNE_OPTION_PREFIX: &str = "tune.";
+/// `"bleed.<Position>" -> "off" | 0.0..=1.0`, a factor on the drum's bleed.
+pub const BLEED_OPTION_PREFIX: &str = "bleed.";
+/// `"bleed.global" -> "off" | 0.0..=1.0`, a factor on every drum's bleed.
+pub const GLOBAL_BLEED_OPTION: &str = "bleed.global";
+/// `"env.<Position>" -> scale` of the drum's decay and release.
+pub const ENV_OPTION_PREFIX: &str = "env.";
+/// The sticks every stick-played drum is hit with, by `uberconf` name.
+pub const STICKS_OPTION: &str = "sticks";
+/// The beater every kick is hit with, by `uberconf` name.
+pub const KICKTOOL_OPTION: &str = "kicktool";
+
+/// Furthest a drum is retuned, in semitones.
+pub const TUNE_LIMIT: f64 = 24.0;
+/// The shortest and longest decay scale.
+pub const ENV_LIMITS: (f64, f64) = (0.05, 4.0);
+
+/// How the player adjusts one drum on top of the library and the preset.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Adjust {
+    /// Semitones.
+    pub tune: f64,
+    /// Linear factor, under [`Kit::overall`], on the bleed into mics that are not the drum's own;
+    /// room mics are its ambience and keep their level.
+    pub bleed: f64,
+    /// Scale of the decay and release; below 1 a drum that would ring to
+    /// the end of its sample is faded out over that share of it.
+    pub env: f64,
+}
+
+impl Default for Adjust {
+    fn default() -> Self {
+        Self {
+            tune: 0.0,
+            bleed: 1.0,
+            env: 1.0,
+        }
+    }
+}
+
+/// An adjustment option's number; `"off"` is 0. Anything else (an empty
+/// value resets) is `None`: the drum keeps its default.
+fn option_number(value: &str) -> Option<f64> {
+    let value = value.trim();
+    if value.eq_ignore_ascii_case("off") {
+        return Some(0.0);
+    }
+    value.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+/// Reserved names in [`Preset::pads`] that carry the options to [`build`]: no
+/// `uberconf` pad is named with an `@`.
+const ADJUST_MARK: &str = "@adjust.";
+const STICKS_MARK: &str = "@sticks";
+const KICKTOOL_MARK: &str = "@kicktool";
+
+/// The adjustment of `position` that [`apply_overrides`] left in `preset`.
+fn adjust_of(preset: &Preset, position: &str) -> Adjust {
+    let find = |name: &str| {
+        preset.pads.iter().find_map(|(n, laws)| {
+            let of = n.strip_prefix(ADJUST_MARK)?;
+            of.eq_ignore_ascii_case(name).then_some(laws)
+        })
+    };
+    let own = find(position);
+    Adjust {
+        tune: own.and_then(|l| l.pitch).unwrap_or(0.0),
+        bleed: own.and_then(|l| l.volume).unwrap_or(1.0),
+        env: own.and_then(|l| l.decay).unwrap_or(1.0),
+    }
+}
+
+fn is_marked(preset: &Preset, mark: &str) -> bool {
+    preset.pads.iter().any(|(n, _)| n == mark)
+}
+
+/// Records one `tune.`/`bleed.`/`env.` option under [`ADJUST_MARK`].
+fn adjust_option(preset: &mut Preset, key: &str, value: &str) {
+    let Some(v) = option_number(value) else {
+        return;
+    };
+    let set = |name: &str, preset: &mut Preset, edit: &dyn Fn(&mut PadLaws)| {
+        let mark = format!("{ADJUST_MARK}{name}");
+        let at = preset
+            .pads
+            .iter()
+            .position(|(n, _)| n.eq_ignore_ascii_case(&mark))
+            .unwrap_or_else(|| {
+                preset.pads.push((mark, PadLaws::default()));
+                preset.pads.len() - 1
+            });
+        if let Some((_, laws)) = preset.pads.get_mut(at) {
+            edit(laws);
+        }
+    };
+    if let Some(pos) = key.strip_prefix(TUNE_OPTION_PREFIX) {
+        let v = v.clamp(-TUNE_LIMIT, TUNE_LIMIT);
+        set(pos, preset, &|l| l.pitch = Some(v));
+    } else if let Some(pos) = key.strip_prefix(BLEED_OPTION_PREFIX) {
+        let v = v.clamp(0.0, 1.0);
+        set(pos, preset, &|l| l.volume = Some(v));
+    } else if let Some(pos) = key.strip_prefix(ENV_OPTION_PREFIX) {
+        let v = v.clamp(ENV_LIMITS.0, ENV_LIMITS.1);
+        set(pos, preset, &|l| l.decay = Some(v));
+    }
+}
 
 /// One pad of the kit.
 #[derive(Clone, Debug, PartialEq)]
@@ -36,7 +143,7 @@ pub struct KitPad {
 }
 
 /// One filled position.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct KitPosition {
     pub name: String,
     /// Drum code in `uberconf` and `KitLayout` (`"1822GMS"`).
@@ -52,6 +159,8 @@ pub struct KitPosition {
     pub laylim: Option<Vec<i32>>,
     /// Mics it sounds in, when the preset says.
     pub usage: Option<Usage>,
+    /// The player's tune, bleed and decay.
+    pub adjust: Adjust,
 }
 
 /// Applies load-time drum overrides (`"drum.<Position>" -> "<drum code>"` or
@@ -59,9 +168,26 @@ pub struct KitPosition {
 /// its drums in boxes, a `.s20` in its kit: each is edited where it lives,
 /// so [`build`] sees each drum once. A new box takes no tool; [`build`]
 /// gives it the tool the preset plays that kind of position with.
+///
+/// Also takes the player's `sticks`, `kicktool`, `tune.<Position>`,
+/// `bleed.<Position>`, `bleed.global` and `env.<Position>`; an empty value is
+/// the preset's own.
 pub fn apply_overrides(preset: &mut Preset, overrides: &BTreeMap<String, String>) {
     for (key, value) in overrides {
         let Some(pos) = key.strip_prefix(DRUM_OPTION_PREFIX) else {
+            let tool = match key.as_str() {
+                STICKS_OPTION => Some((STICKS_MARK, &mut preset.kit.sticks)),
+                KICKTOOL_OPTION => Some((KICKTOOL_MARK, &mut preset.kit.kicktool)),
+                _ => None,
+            };
+            match tool {
+                Some((mark, slot)) if !value.is_empty() => {
+                    *slot = Some(value.clone());
+                    preset.pads.push((mark.to_owned(), PadLaws::default()));
+                }
+                Some(_) => {}
+                None => adjust_option(preset, key, value),
+            }
             continue;
         };
         let empty = value.is_empty() || value.eq_ignore_ascii_case("None");
@@ -129,6 +255,11 @@ pub struct Kit {
     /// tail pads whose audio comes from a muted cymbal pad).
     pub pad_sources: Vec<(String, String)>,
     pub instrument_groups: Vec<InstGroup>,
+    /// The sticks and beater in play, by `uberconf` name.
+    pub sticks: Option<String>,
+    pub kicktool: Option<String>,
+    /// What applies to every drum: only its bleed (`bleed.global`) is read.
+    pub overall: Adjust,
     /// Hi-hat splash trigger (`HatsSplash <on> <sensitivity>`).
     pub hats_splash: Option<(bool, f64)>,
     /// Hi-hat pedal mode (`HatsPedalMode`).
@@ -374,7 +505,23 @@ pub fn build_with_libraries(
             stacks: Vec::new(),
         });
     }
-    // The tool another box of the same kind (kick or sticks) is played with.
+    // The tool another box of the same kind (kick or sticks) is played with,
+    // or the one the player chose for all of that kind.
+    let chosen = |kick: bool| {
+        if kick {
+            preset
+                .kit
+                .kicktool
+                .clone()
+                .filter(|_| is_marked(preset, KICKTOOL_MARK))
+        } else {
+            preset
+                .kit
+                .sticks
+                .clone()
+                .filter(|_| is_marked(preset, STICKS_MARK))
+        }
+    };
     let box_tool = |kick: bool| {
         preset.boxes.iter().find_map(|b| {
             let (_, tool) = b.drum.as_ref()?;
@@ -438,11 +585,13 @@ pub fn build_with_libraries(
             position: p,
             code,
             drum: drum_id,
-            tool: if tool.is_empty() {
-                box_tool(p.kicktool)
-            } else {
-                Some(tool.clone())
-            },
+            tool: chosen(p.kicktool).or_else(|| {
+                if tool.is_empty() {
+                    box_tool(p.kicktool)
+                } else {
+                    Some(tool.clone())
+                }
+            }),
             pads: b.pads.clone(),
             aliases,
             laylim,
@@ -453,6 +602,9 @@ pub fn build_with_libraries(
             stacks: b.stacks.clone(),
         });
     }
+    kit.sticks = preset.kit.sticks.clone().or_else(|| box_tool(false));
+    kit.kicktool = preset.kit.kicktool.clone().or_else(|| box_tool(true));
+    kit.overall = adjust_of(preset, "global");
     kit.close_mics.sort();
     kit.close_mics.dedup();
 
@@ -489,6 +641,7 @@ pub fn build_with_libraries(
         } else {
             None
         };
+        let adjust = adjust_of(preset, &p.name);
         let close: Vec<String> = p.close.iter().map(|c| remap_mic(c, &mic_remap)).collect();
         kit.positions.push(KitPosition {
             name: p.name.clone(),
@@ -499,6 +652,7 @@ pub fn build_with_libraries(
             close,
             laylim,
             usage,
+            adjust,
         });
         let table = if p.kicktool {
             &lib.uber.kicktools
@@ -537,6 +691,10 @@ pub fn build_with_libraries(
             }
             if reverse_drum && laws.reverse.is_none() {
                 laws.reverse = Some(true);
+            }
+            if adjust.tune != 0.0 {
+                let ratio = laws.effective_pitch().unwrap_or(1.0);
+                laws.pitch = Some(ratio * (adjust.tune / 12.0).exp2());
             }
             remap_pad_laws(&mut laws, &mic_remap);
             let tool = pd.tool.as_deref().unwrap_or(&kit_tool);

@@ -15,7 +15,11 @@ use std::sync::{LazyLock, Mutex, PoisonError};
 
 use kontra_format_toontrack::config::{InstGroup, Position};
 use kontra_format_toontrack::format::{cached_graphics, inspect_kit, library_roots};
-use kontra_format_toontrack::kit::{DRUM_OPTION_PREFIX, Kit, KitPad, KitPosition, LibraryConf};
+use kontra_format_toontrack::kit::{
+    Adjust, BLEED_OPTION_PREFIX, DRUM_OPTION_PREFIX, ENV_LIMITS, ENV_OPTION_PREFIX,
+    GLOBAL_BLEED_OPTION, KICKTOOL_OPTION, Kit, KitPad, KitPosition, LibraryConf, STICKS_OPTION,
+    TUNE_LIMIT, TUNE_OPTION_PREFIX,
+};
 use kontra_format_toontrack::layout::{
     GraphicsIndex, KitLayout, LayoutDrum, LayoutPosition, animation_frames, read_asset_bytes,
     read_asset_prefix,
@@ -29,10 +33,11 @@ static OPAQUE_CACHE: LazyLock<Mutex<HashMap<OpaqueKey, u64>>> = LazyLock::new(Mu
 const BG_DEFAULT: (u32, u32) = (2000, 1379);
 /// Alpha at or above which a secondary articulation's highlight is clickable.
 pub const SECONDARY_ALPHA: u8 = 20;
-const MIN_VIEW_W: f64 = 1040.0;
-const MIN_VIEW_H: f64 = 620.0;
-const PAD_X: f64 = 72.0;
-const PAD_Y: f64 = 48.0;
+/// The least of the studio picture that shows, and its margin round the kit.
+const MIN_VIEW_W: f64 = 720.0;
+const MIN_VIEW_H: f64 = 480.0;
+const PAD_X: f64 = 24.0;
+const PAD_Y: f64 = 16.0;
 
 /// Builds the kit view [`ui::Interface`] for a Toontrack preset on disk,
 /// reflecting any active load-time drum `overrides`.
@@ -199,8 +204,9 @@ pub fn build_with_extras(
             height: view_h,
         },
         height_rows: None,
+        // The editor's stage, so the kit has no box of its own.
         background: ui::Background {
-            color: Some(ui::Rgba::rgb(0x10_1216)),
+            color: Some(ui::Rgba::rgb(0x11_1111)),
             ..ui::Background::default()
         },
     });
@@ -229,6 +235,34 @@ pub fn build_with_extras(
     // Build swap menus first so drum triggers can link `context_menu` to them.
     // Marked `hidden` on the scaled picture page so the editor chrome
     // renders them in a native, intrinsic-sized tray at 1:1 interface scale.
+    let sticks = push_tool_menu(
+        &mut bld,
+        page,
+        ("Sticks", STICKS_OPTION),
+        &conf.uber.sticks,
+        kit.sticks.as_deref(),
+    );
+    let beaters = push_tool_menu(
+        &mut bld,
+        page,
+        ("Beater", KICKTOOL_OPTION),
+        &conf.uber.kicktools,
+        kit.kicktool.as_deref(),
+    );
+    // A drum the library ties to one tool has no choice to offer.
+    let tool_of = |up: &Position| match (&up.tool, up.kicktool) {
+        (Some(_), _) => None,
+        (None, true) => beaters,
+        (None, false) => sticks,
+    };
+    push_adjust(
+        &mut bld,
+        page,
+        ("adjust_bleed_all", "Kit bleed"),
+        GLOBAL_BLEED_OPTION.to_owned(),
+        kit.overall.bleed,
+        (0.0, 1.0, 1.0),
+    );
     let mut swap_menus: HashMap<String, ui::WidgetRef> = HashMap::new();
     for (lp, up) in &tray_positions {
         let pos_label = position_label(lp, up);
@@ -253,6 +287,9 @@ pub fn build_with_extras(
             current_code,
             preview_info,
         );
+        if let Some(menu) = bld.ui.widgets.get_mut(menu_ref.0) {
+            menu.context_menu = tool_of(up);
+        }
         swap_menus.insert(lp.name.to_ascii_lowercase(), menu_ref);
     }
 
@@ -286,6 +323,11 @@ pub fn build_with_extras(
             &loaded.code,
             Some(loaded),
         );
+        if rp.lib_key.is_none()
+            && let Some(menu) = bld.ui.widgets.get_mut(menu_ref.0)
+        {
+            menu.context_menu = tool_of(up);
+        }
         xdrum_menus.insert(rp.widget_suffix.clone(), menu_ref);
     }
 
@@ -406,12 +448,12 @@ pub fn build_with_extras(
         drum_w.context_menu = menu_ref;
         drum_w.tooltip = if let Some(lib_label) = &rp.lib_label {
             format!(
-                "{} [{}] · {} (click to play, right-click to swap)",
+                "{} [{}] · {} (click to play, Shift-click softly, right-click for more)",
                 loaded.pos_label, lib_label, loaded.drum_title
             )
         } else {
             format!(
-                "{} · {} (click to play, right-click to swap)",
+                "{} · {} (click to play, Shift-click softly, right-click for more)",
                 loaded.pos_label, loaded.drum_title
             )
         };
@@ -622,12 +664,16 @@ pub fn build_with_extras(
             bld.ui.widgets.push(prev);
         }
 
+        push_adjusts(&mut bld, page, &rp.widget_suffix, &pos.name, loaded.adjust);
+
         // Mic & bleed indicator widgets linked to the swap tray entry via `context_menu`.
         let mut mic_ind = ui::Widget::new(
             format!("mic_ind_{}", rp.widget_suffix),
             page,
             ui::Rect::new(0, 0, 1, 1),
-            ui::Kind::Label,
+            ui::Kind::Menu {
+                items: named_items(loaded.close_mics.iter().cloned()),
+            },
         );
         mic_ind.hidden = true;
         mic_ind.intercepts_mouse = false;
@@ -672,7 +718,7 @@ pub fn build_with_extras(
     }
 
     // Populate key names and keybed colors from kit pads & instrumentgroups.
-    populate_keybed(&mut bld.ui, kit);
+    populate_keybed(&mut bld.ui, kit, conf);
 
     bld.ui
 }
@@ -698,7 +744,7 @@ fn push_swap_menu(
         let title = if drum.title.is_empty() {
             drum.code.clone()
         } else {
-            drum.title.clone()
+            readable_title(&drum.title)
         };
         if !current_code.is_empty() && drum.code.eq_ignore_ascii_case(current_code) {
             active_idx = idx as i32;
@@ -768,6 +814,196 @@ fn push_swap_menu(
     let menu_ref = ui::WidgetRef(bld.ui.widgets.len());
     bld.ui.widgets.push(menu);
     menu_ref
+}
+
+/// The hidden slider of one load-time number the inspector edits:
+/// `(least, most, default)` in the option's own unit.
+fn push_adjust(
+    bld: &mut KitBuilder<'_>,
+    page: ui::PageRef,
+    (name, label): (&str, &str),
+    option: String,
+    value: f64,
+    (min, max, default): (f64, f64, f64),
+) {
+    let mut w = ui::Widget::new(
+        name,
+        page,
+        ui::Rect::new(0, 0, 1, 1),
+        ui::Kind::Slider {
+            range: ui::Range {
+                min,
+                max,
+                default,
+                step: None,
+            },
+            orientation: ui::Orientation::Horizontal,
+        },
+    );
+    w.hidden = true;
+    w.intercepts_mouse = false;
+    w.text = label.to_owned();
+    w.initial_value = default;
+    w.value = Some(ui::Value::Real(value));
+    w.binding = ui::Binding::Rebuild {
+        option,
+        value: value.to_string(),
+    };
+    bld.ui.widgets.push(w);
+}
+
+/// One drum's tune, bleed and decay, named `adjust_<what>_<suffix>`.
+fn push_adjusts(
+    bld: &mut KitBuilder<'_>,
+    page: ui::PageRef,
+    suffix: &str,
+    position: &str,
+    adjust: Adjust,
+) {
+    let plain = Adjust::default();
+    for (what, label, prefix, value, range) in [
+        (
+            "tune",
+            "Tune",
+            TUNE_OPTION_PREFIX,
+            adjust.tune,
+            (-TUNE_LIMIT, TUNE_LIMIT, plain.tune),
+        ),
+        (
+            "bleed",
+            "Bleed",
+            BLEED_OPTION_PREFIX,
+            adjust.bleed,
+            (0.0, 1.0, plain.bleed),
+        ),
+        // A take cannot ring longer than it was recorded.
+        (
+            "env",
+            "Decay",
+            ENV_OPTION_PREFIX,
+            adjust.env,
+            (ENV_LIMITS.0, 1.0, plain.env),
+        ),
+    ] {
+        push_adjust(
+            bld,
+            page,
+            (&format!("adjust_{what}_{suffix}"), label),
+            format!("{prefix}{position}"),
+            value,
+            range,
+        );
+    }
+}
+
+fn named_items(names: impl IntoIterator<Item = String>) -> Vec<ui::MenuItem> {
+    names
+        .into_iter()
+        .zip(0..)
+        .map(|(text, value)| ui::MenuItem {
+            text,
+            value,
+            visible: true,
+        })
+        .collect()
+}
+
+/// The hidden menu of the kit's sticks or beaters (`tool_<option>`); `None`
+/// when the library has no choice of them.
+fn push_tool_menu(
+    bld: &mut KitBuilder<'_>,
+    page: ui::PageRef,
+    (label, option): (&str, &str),
+    tools: &[(String, String)],
+    current: Option<&str>,
+) -> Option<ui::WidgetRef> {
+    if tools.len() < 2 {
+        return None;
+    }
+    // A name the library lacks plays its first tool, as the translator does.
+    let at = current
+        .and_then(|c| tools.iter().position(|(n, _)| n.eq_ignore_ascii_case(c)))
+        .unwrap_or(0);
+    let mut w = ui::Widget::new(
+        format!("tool_{option}"),
+        page,
+        ui::Rect::new(0, 0, 1, 1),
+        ui::Kind::Menu {
+            items: named_items(tools.iter().map(|(n, _)| spaced(n))),
+        },
+    );
+    w.hidden = true;
+    w.intercepts_mouse = false;
+    w.text = label.to_owned();
+    w.initial_value = at as f64;
+    w.value = i32::try_from(at).ok().map(ui::Value::Integer);
+    w.rebuild_values = tools.iter().map(|(n, _)| n.clone()).collect();
+    w.binding = ui::Binding::Rebuild {
+        option: option.to_owned(),
+        value: w.rebuild_values.get(at).cloned().unwrap_or_default(),
+    };
+    let r = ui::WidgetRef(bld.ui.widgets.len());
+    bld.ui.widgets.push(w);
+    Some(r)
+}
+
+/// `FeltMallets` as words.
+fn spaced(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 2);
+    let mut lower = false;
+    for c in name.chars() {
+        if c.is_uppercase() && lower {
+            out.push(' ');
+        }
+        lower = c.is_lowercase();
+        out.push(c);
+    }
+    out
+}
+
+/// A library's drum title as one reads it: `6.5x14" Ludwig` (its files write
+/// `^` for the inch mark) is `6.5"×14" Ludwig`, and the `><` that marks a turned cymbal is a word.
+fn readable_title(title: &str) -> String {
+    let number = |s: &str| s.parse::<f64>().is_ok();
+    let words: Vec<String> = title
+        .split_whitespace()
+        .map(
+            |w| match w.strip_suffix(['^', '"']).and_then(|w| w.split_once('x')) {
+                Some((a, b)) if number(a) && number(b) => format!("{a}\"×{b}\""),
+                _ if w == "><" => "(turned)".to_owned(),
+                _ => w.replace('^', "\""),
+            },
+        )
+        .collect();
+    words.join(" ")
+}
+
+/// What to call `pad`: the library's title, else its take's articulation
+/// code in words, else its own name.
+fn articulation_label(up: Option<&Position>, pad: &str) -> String {
+    let def = up.and_then(|u| u.pads.iter().find(|p| p.name.eq_ignore_ascii_case(pad)));
+    if let Some(title) = def.and_then(|p| p.title.clone()).filter(|t| !t.is_empty()) {
+        return title;
+    }
+    let code = def.and_then(|p| p.art.as_deref()).unwrap_or_default();
+    let word = match code.split('_').next().unwrap_or_default() {
+        "FH" => "Hit",
+        "FO" | "PU" => "Edge",
+        "FX" => "Rimshot",
+        "SS" => "Sidestick",
+        "RO" => "Rim Only",
+        "MT" => "Muted",
+        "FL" => "Flam",
+        "GR" => "Roll",
+        "RF" => "Ruff",
+        "VV" => "Swirl",
+        "CR" => "Crash",
+        "RD" => "Bow",
+        "BL" => "Bell",
+        "CL" => "Closed",
+        _ => return pad.to_owned(),
+    };
+    word.to_owned()
 }
 
 /// Aggregated metadata for one SD3 swap tray slot so the UI swap tray can
@@ -1004,6 +1240,7 @@ struct LoadedDrumView<'a> {
     art_previews: Vec<ArtPreview>,
     close_mics: Vec<String>,
     bleed_mics: Vec<String>,
+    adjust: Adjust,
 }
 
 struct ResolvedPosition<'a> {
@@ -1180,7 +1417,7 @@ fn load_drum_view<'a>(
                 .iter()
                 .find(|d| d.code.eq_ignore_ascii_case(&kit_pos.code))
         })
-        .map(|d| d.title.clone())
+        .map(|d| readable_title(&d.title))
         .filter(|t| !t.is_empty())
         .unwrap_or_else(|| kit_pos.code.clone());
 
@@ -1301,14 +1538,7 @@ fn load_drum_view<'a>(
         } else {
             art.hit_area_coords
         };
-        let label = up
-            .and_then(|u| {
-                u.pads
-                    .iter()
-                    .find(|p| p.name.eq_ignore_ascii_case(&art.pad))
-            })
-            .and_then(|p| p.title.clone())
-            .unwrap_or_else(|| art.pad.clone());
+        let label = articulation_label(up, &art.pad);
         secondary_zones.push(SecondaryZone {
             pad: art.pad.clone(),
             label,
@@ -1332,14 +1562,7 @@ fn load_drum_view<'a>(
             .iter()
             .find(|a| a.pad.eq_ignore_ascii_case(&pad.name))
             .map_or(1.0, |a| a.velocity);
-        let label = up
-            .and_then(|u| {
-                u.pads
-                    .iter()
-                    .find(|p| p.name.eq_ignore_ascii_case(&pad.name))
-            })
-            .and_then(|p| p.title.clone())
-            .unwrap_or_else(|| pad.name.clone());
+        let label = articulation_label(up, &pad.name);
         art_previews.push(ArtPreview {
             pad: pad.name.clone(),
             label,
@@ -1394,6 +1617,7 @@ fn load_drum_view<'a>(
         art_previews,
         close_mics: close_set.into_iter().collect(),
         bleed_mics: bleed_set.into_iter().collect(),
+        adjust: kit_pos.adjust,
     })
 }
 
@@ -1500,19 +1724,18 @@ fn compute_viewport(
         }
     }
 
-    let half_w = (max_x.abs().max(min_x.abs()) + PAD_X)
-        .max(MIN_VIEW_W / 2.0)
-        .min(cx);
-    let crop_x = (cx - half_w).max(0.0);
-    let view_w = (half_w * 2.0).min(bg_w);
-
-    let top = (cy + min_y - PAD_Y).clamp(0.0, bg_h);
-    let bottom = (cy + max_y + PAD_Y).clamp((top + MIN_VIEW_H).min(bg_h), bg_h);
-    let view_h = (bottom - top).max(1.0);
-    (crop_x.round(), top.round(), view_w.round(), view_h.round())
+    // Each axis: the kit and its margin, centred on the kit, inside the picture.
+    let span = |min: f64, max: f64, pad: f64, least: f64, size: f64| {
+        let len = (max - min + 2.0 * pad).max(least).min(size);
+        let from = ((min + max - len) / 2.0).clamp(0.0, size - len);
+        (from.round(), len.round())
+    };
+    let (left, width) = span(cx + min_x, cx + max_x, PAD_X, MIN_VIEW_W, bg_w);
+    let (top, height) = span(cy + min_y, cy + max_y, PAD_Y, MIN_VIEW_H, bg_h);
+    (left, top, width, height)
 }
 
-fn populate_keybed(tree: &mut ui::Interface, kit: &Kit) {
+fn populate_keybed(tree: &mut ui::Interface, kit: &Kit, conf: &LibraryConf) {
     let mut seen: HashMap<u8, String> = HashMap::new();
     for pad in &kit.pads {
         if pad.laws.nosound == Some(true) || pad.notes.is_empty() {
@@ -1522,9 +1745,19 @@ fn populate_keybed(tree: &mut ui::Interface, kit: &Kit) {
             .positions
             .get(pad.position)
             .map_or("", |p| p.name.as_str());
+        let up = conf
+            .uber
+            .positions
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(pos_name));
+        let drum = up
+            .and_then(|u| u.description.as_deref())
+            .filter(|d| !d.is_empty())
+            .unwrap_or(pos_name);
+        let label = articulation_label(up, &pad.name);
         for &note in &pad.notes {
             seen.entry(note)
-                .or_insert_with(|| format!("{pos_name}: {}", pad.name));
+                .or_insert_with(|| format!("{drum}: {label}"));
         }
     }
     let mut notes: Vec<(u8, String)> = seen.into_iter().collect();
@@ -1813,6 +2046,74 @@ Position "Snare" 1 {
     }
 
     #[test]
+    fn titles_and_articulations_read_as_words() {
+        for (raw, want) in [
+            (
+                "6.5x14^ Ludwig Black Beauty",
+                "6.5\"×14\" Ludwig Black Beauty",
+            ),
+            ("18x22\" GMS", "18\"×22\" GMS"),
+            ("21^ Sabian Dry Ride ><", "21\" Sabian Dry Ride (turned)"),
+            ("Max Mix", "Max Mix"),
+        ] {
+            assert_eq!(readable_title(raw), want);
+        }
+        assert_eq!(spaced("FeltMallets"), "Felt Mallets");
+        let (mut conf, ..) = synthetic_fixture();
+        let snare = &mut conf.uber.positions[1];
+        assert_eq!(articulation_label(Some(snare), "snareR"), "Center");
+        snare.pads[0].title = None;
+        snare.pads[0].art = Some("FO_L".into());
+        assert_eq!(articulation_label(Some(snare), "snareR"), "Edge");
+        assert_eq!(articulation_label(None, "snareR"), "snareR");
+    }
+
+    /// Each drum carries its numbers at the overrides in force, and its swap
+    /// menu links the tools it can be played with.
+    #[test]
+    fn drums_carry_their_adjustments_and_tools() {
+        let (mut conf, _, kl, gfx) = synthetic_fixture();
+        conf.uber.sticks.push(("FeltMallets".into(), "FM".into()));
+        let options = [
+            ("tune.Snare", "-3"),
+            ("bleed.Snare", "off"),
+            ("env.Snare", "0.5"),
+            ("bleed.global", "0.75"),
+            ("sticks", "FeltMallets"),
+        ];
+        let options = options.map(|(k, v)| (k.to_owned(), v.to_owned())).into();
+        let mut preset = config::preset(
+            &parse("drums {\nsticks \"Drumsticks\"\nKick K1\nSnare S1\n}\n").unwrap(),
+            &mut Unknowns::default(),
+        );
+        kontra_format_toontrack::kit::apply_overrides(&mut preset, &options);
+        let kit = kontra_format_toontrack::kit::build(&conf, &preset);
+        let size = |_: &str| Some((300, 240));
+        let tree = build(&conf, &kit, &kl, &gfx, &size, &|_, _| None);
+        tree.validate().unwrap();
+        let named = |name: &str| tree.widgets.iter().find(|w| w.name == name).unwrap();
+        for (name, want) in [
+            ("adjust_tune_Snare", -3.0),
+            ("adjust_bleed_Snare", 0.0),
+            ("adjust_env_Snare", 0.5),
+            ("adjust_tune_Kick", 0.0),
+            ("adjust_bleed_all", 0.75),
+        ] {
+            assert_eq!(named(name).number(), want, "{name}");
+            assert!(named(name).hidden);
+        }
+        let tool = named("swap_Snare").context_menu.unwrap();
+        let sticks = &tree.widgets[tool.0];
+        assert_eq!(sticks.name, "tool_sticks");
+        assert_eq!(
+            sticks.rebuild_values[sticks.number() as usize],
+            "FeltMallets"
+        );
+        // One beater is no choice.
+        assert_eq!(named("swap_Kick").context_menu, None);
+    }
+
+    #[test]
     fn secondary_articulations_get_zones_only_where_their_highlight_is_focused() {
         // Both highlights are full-frame pictures, as SD3 ships the snare
         // sidestick: only their opaque pixels tell a focused spot from a
@@ -1912,7 +2213,10 @@ Position "Snare" 1 {
         let swaps: Vec<_> = tree
             .widgets
             .iter()
-            .filter(|w| matches!(w.binding, ui::Binding::Rebuild { .. }))
+            .filter(|w| {
+                matches!(&w.binding, ui::Binding::Rebuild { option, .. }
+                    if option.starts_with(DRUM_OPTION_PREFIX))
+            })
             .collect();
         assert_eq!(swaps.len(), 19, "all 19 Avatar positions get swap menus");
         for sw in &swaps {
@@ -2034,6 +2338,7 @@ Position "Snare" 1 {
             soundlib: Some("SL-EXT".into()),
             xpad_index: Some(0),
             close: vec!["SnareT".into()],
+            adjust: Adjust::default(),
             laylim: None,
             usage: None,
         });

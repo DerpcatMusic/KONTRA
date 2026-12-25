@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use kontra_format_toontrack::bank::fixture::{TakeBytes, bank, ttpw};
-use kontra_format_toontrack::format::load;
+use kontra_format_toontrack::format::{inspect_kit, load, load_with_options};
 use kontra_ir as ir;
 
 /// (hit, [(layer, intensity per rr)]).
@@ -2495,4 +2495,183 @@ fn micconf_stereo_and_roomtime_parse_cleanly() {
     assert!(mics[1].stereo_in && mics[1].stereo_out && mics[1].ambient);
     assert_eq!(mics[1].roomtime, Some(0.08));
     assert!(!mics[2].stereo_in && !mics[2].stereo_out);
+}
+
+/// The fixture kit loaded with the player's `options`, its overhead a plain
+/// mic (not a room mic) and the kick bleeding into it.
+fn load_options(name: &str, options: &[(&str, &str)]) -> ir::Instrument {
+    let root = temp(name);
+    let lib = write_library(&root);
+    let mics = std::fs::read_to_string(lib.join("micconf")).unwrap();
+    std::fs::write(lib.join("micconf"), mics.replace("ambientoffset 0\n", "")).unwrap();
+    let uses = "\"Kick\" \"Kick\" \"Oh\"\n\"Hats\" \"Oh\"\n";
+    let preset = write_preset(&lib, "SL-TEST", uses);
+    let options = options
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect();
+    let inst = load_with_options(&preset, &[], &options).unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+    inst
+}
+
+/// `(mic, layer) -> group` of a pad.
+fn by_mic<'a>(inst: &'a ir::Instrument, pad: &str) -> BTreeMap<(String, u8), &'a ir::Group> {
+    let groups = groups_of(inst, pad).into_iter();
+    groups.map(|g| (mic_layer(g), g)).collect()
+}
+
+#[test]
+fn tuning_a_drum_moves_its_pads_and_no_other() {
+    let plain = load_options("tune-none", &[]);
+    for semitones in [-7.0f64, 0.5, 12.0] {
+        let tuned = load_options("tune", &[("tune.kick", &semitones.to_string())]);
+        for (pad, want) in [("kickR", semitones), ("hatsCL", 0.0)] {
+            let (was, is) = (by_mic(&plain, pad), by_mic(&tuned, pad));
+            assert!(!was.is_empty() && was.len() == is.len());
+            for (at, g) in &was {
+                let moved = is[at].tune - g.tune;
+                assert!((moved - want).abs() < 1e-6, "{pad} {at:?}: {moved}");
+            }
+        }
+    }
+    // An empty value is the kit's own again, and nonsense changes nothing.
+    for value in ["", "loud"] {
+        let same = load_options("tune-reset", &[("tune.Kick", value)]);
+        assert_eq!(same.groups, plain.groups);
+    }
+}
+
+#[test]
+fn a_bleed_override_scales_the_spill_and_off_starts_no_voice_there() {
+    let plain = load_options("bleed-plain", &[]);
+    let was = by_mic(&plain, "kickR");
+    let spills = |m: &BTreeMap<(String, u8), &ir::Group>| m.keys().any(|(mic, _)| mic == "Oh");
+    assert!(spills(&was));
+    for (options, factor) in [
+        (vec![("bleed.Kick", "0.5")], 0.5f32),
+        (vec![("bleed.global", "0.25")], 0.25),
+        (vec![("bleed.Kick", "0.5"), ("bleed.global", "0.5")], 0.25),
+    ] {
+        let inst = load_options("bleed-half", &options);
+        let is = by_mic(&inst, "kickR");
+        assert_eq!(is.len(), was.len());
+        for (at, g) in &was {
+            let want = if at.0 == "Oh" { db(factor) } else { 0.0 };
+            assert!(
+                (is[at].volume_db - g.volume_db - want).abs() < 0.01,
+                "{at:?}"
+            );
+        }
+    }
+    for option in ["bleed.Kick", "bleed.global"] {
+        for value in ["off", "0", "0.000001"] {
+            let inst = load_options("bleed-off", &[(option, value)]);
+            let is = by_mic(&inst, "kickR");
+            assert!(!spills(&is), "{option}={value} still streams its bleed");
+            let own = was.keys().filter(|(mic, _)| mic == "Kick").count();
+            assert_eq!(is.len(), own, "the kick keeps its own mic");
+            // The overhead is the hats' own mic.
+            assert_eq!(
+                by_mic(&inst, "hatsCL").len(),
+                by_mic(&plain, "hatsCL").len()
+            );
+        }
+    }
+}
+
+#[test]
+fn a_drum_with_its_bleed_off_keeps_its_room_mics() {
+    let root = temp("bleed-room");
+    let lib = write_library(&root); // Its overhead has an `ambientoffset`.
+    let preset = write_preset(&lib, "SL-TEST", "\"Kick\" \"Kick\" \"Oh\"\n");
+    let options = BTreeMap::from([("bleed.Kick".to_owned(), "off".to_owned())]);
+    let dry = load_with_options(&preset, &[], &options).unwrap();
+    let plain = load(&preset, &[]).unwrap();
+    assert_eq!(dry.groups, plain.groups);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn an_envelope_under_one_fades_a_hit_within_that_share_of_its_sample() {
+    let plain = load_options("env-none", &[]);
+    let was = by_mic(&plain, "kickR");
+    let mut last = 0.0f32;
+    for scale in [0.25f32, 0.5] {
+        let inst = load_options("env", &[("env.Kick", &scale.to_string())]);
+        for (at, g) in by_mic(&inst, "kickR") {
+            assert_eq!(was[&at].envelope.sustain, 1.0, "the fixture rings on");
+            let take = &inst.samples[g.zones[0].sample];
+            let whole = take.frames as f32 / take.rate as f32;
+            assert_eq!(g.envelope.sustain, 0.0);
+            let share = g.envelope.decay / whole;
+            assert!((share - scale).abs() < 0.02, "{at:?}: {share} of {scale}");
+        }
+        let decay = by_mic(&inst, "kickR")
+            .values()
+            .next()
+            .unwrap()
+            .envelope
+            .decay;
+        assert!(decay > last);
+        last = decay;
+        assert_eq!(
+            by_mic(&inst, "hatsCL")
+                .values()
+                .map(|g| g.envelope)
+                .collect::<Vec<_>>(),
+            by_mic(&plain, "hatsCL")
+                .values()
+                .map(|g| g.envelope)
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+/// `sticks` and `kicktool` name the takes the kit plays; the library's own
+/// `substitute` rule standing in for a pad is no warning to the player.
+#[test]
+fn tools_choose_the_takes_and_a_substitute_is_only_cosmetic() {
+    let root = temp("tools");
+    let lib = write_library(&root);
+    let edit = |file: &str, from: &str, to: &str| {
+        let text = std::fs::read_to_string(lib.join(file)).unwrap();
+        assert!(text.contains(from), "{file}");
+        std::fs::write(lib.join(file), text.replace(from, to)).unwrap();
+    };
+    edit("uberconf", "Felt FK\n", "Plastic PK\nFelt FK\n");
+    edit("uberconf", "Drumsticks DS\n", "Brushes VI\nDrumsticks DS\n");
+    edit(
+        "uberconf",
+        "kickR FH_R Hit\n",
+        "kickR FH_R Hit\nkickV VV_R Swirl\n",
+    );
+    let conf = std::fs::read_to_string(lib.join("GM-padconf")).unwrap();
+    let conf = format!("{conf}pad {{\nname kickV\nsubstitute kickR\n}}\nalias kickV 40\n");
+    std::fs::write(lib.join("GM-padconf"), conf).unwrap();
+    let preset = write_preset(&lib, "SL-TEST", "\"Kick\" \"Kick\"\n\"Hats\" \"Oh\"\n");
+    let hits = |options: &[(&str, &str)]| -> Vec<Option<String>> {
+        let options = options
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        let view = inspect_kit(&preset, &[], &options).unwrap();
+        view.kit.pads.into_iter().map(|p| p.hit).collect()
+    };
+    let has = |hits: &[Option<String>], hit: &str| hits.iter().flatten().any(|h| h == hit);
+    let own = hits(&[]);
+    assert!(has(&own, "KD01_01_FK_FH_R") && has(&own, "HA01_01_DS_CL_R"));
+    let swapped = hits(&[("kicktool", "Plastic"), ("sticks", "Brushes")]);
+    assert!(has(&swapped, "KD01_01_PK_FH_R") && has(&swapped, "HA01_01_VI_CL_R"));
+    assert_eq!(hits(&[("kicktool", ""), ("sticks", "")]), own);
+
+    let inst = load(&preset, &[]).unwrap();
+    assert!(!groups_of(&inst, "kickV").is_empty(), "the swirl sounds");
+    let note = inst
+        .diagnostics
+        .iter()
+        .find(|d| d.feature == "pad played by its substitute")
+        .expect("the substitution is on record");
+    assert_eq!(note.impact, ir::Impact::Cosmetic);
+    std::fs::remove_dir_all(&root).unwrap();
 }

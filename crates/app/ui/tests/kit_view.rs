@@ -935,3 +935,361 @@ fn part_header_note_length_toggle_emits_action_and_has_tooltip() {
     );
     assert!(!app.parts[0].note_length);
 }
+
+/// The whole editor over [`overlapping_kit`], built as the translator builds
+/// a kit: hidden swap menus, an empty second position, the front drum's
+/// articulation, close mics, tools and adjustments.
+struct Editor {
+    ui: morf::prelude::Ui,
+    app: kontra_ui::app::App,
+}
+
+const WINDOW: morf::prelude::Size = morf::prelude::Size::new(1180., 780.);
+/// The mics of the front drum, and one that is not its own.
+const STRIPS: [&str; 3] = ["Top", "Bottom", "Overhead"];
+
+impl Editor {
+    fn new() -> Self {
+        use kontra_protocol::mixer::MixerStrip;
+        use kontra_ui::app::{App, Face, Part};
+        use kontra_ui_model::{Orientation, Range};
+        let (mut tree, pictures) = overlapping_kit();
+        tree.widgets[2].hidden = true;
+        tree.widgets[2].text = "Snare".into();
+        let hidden = |name: &str, kind: Kind, text: &str, binding: Binding| {
+            let mut w = Widget::new(name, PageRef(0), Rect::new(0, 0, 1, 1), kind);
+            w.hidden = true;
+            w.text = text.into();
+            w.binding = binding;
+            w
+        };
+        let items = |names: &[&str]| Kind::Menu {
+            items: names
+                .iter()
+                .zip(0..)
+                .map(|(text, value)| MenuItem {
+                    text: (*text).into(),
+                    value,
+                    visible: true,
+                })
+                .collect(),
+        };
+        let rebuild = |option: &str| Binding::Rebuild {
+            option: option.into(),
+            value: String::new(),
+        };
+        let mut tom = hidden(
+            "swap_back",
+            items(&["Tom One", "— Empty —"]),
+            "Tom",
+            rebuild("drum.Tom"),
+        );
+        tom.rebuild_values = vec!["T1".into(), String::new()];
+        tom.value = Some(Value::Integer(0));
+        tree.widgets.push(tom);
+        tree.widgets[0].context_menu = Some(WidgetRef(3));
+        tree.widgets.push(hidden(
+            "preview_front_edge",
+            Kind::Button { momentary: true },
+            "Edge",
+            Binding::Note {
+                key: 40,
+                velocity: VelocityFrom::Fixed(90),
+            },
+        ));
+        tree.widgets.push(hidden(
+            "mic_ind_front",
+            items(&STRIPS[..2]),
+            "Snare",
+            Binding::None,
+        ));
+        for (name, option, value, (min, max, default)) in [
+            ("adjust_tune_front", "tune.Snare", 3.0, (-24.0, 24.0, 0.0)),
+            ("adjust_bleed_front", "bleed.Snare", 1.0, (0.0, 1.0, 1.0)),
+            ("adjust_bleed_all", "bleed.global", 1.0, (0.0, 1.0, 1.0)),
+        ] {
+            let range = Range {
+                min,
+                max,
+                default,
+                step: None,
+            };
+            let orientation = Orientation::Horizontal;
+            let kind = Kind::Slider { range, orientation };
+            let mut w = hidden(name, kind, "Amount", rebuild(option));
+            w.value = Some(Value::Real(value));
+            tree.widgets.push(w);
+        }
+        tree.validate().unwrap();
+        let mut part = Part {
+            name: "Kit".into(),
+            open: true,
+            face: Some(Face {
+                tree,
+                pictures,
+                gesture: Gesture::default(),
+                meters: Default::default(),
+            }),
+            ..Part::default()
+        };
+        part.mixer.strips = STRIPS
+            .iter()
+            .zip(0..)
+            .map(|(name, bus)| MixerStrip {
+                name: (*name).into(),
+                bus: Some(bus),
+                ..MixerStrip::default()
+            })
+            .collect();
+        let mut editor = Self {
+            ui: ui(),
+            app: App {
+                parts: vec![part],
+                ..App::default()
+            },
+        };
+        editor.settle();
+        editor
+    }
+
+    fn frame(
+        &mut self,
+        pos: Option<Point>,
+        down: Buttons,
+        shift: bool,
+    ) -> Vec<kontra_ui::app::Action> {
+        if let Some(f) = self.app.parts[0].face.as_mut() {
+            f.pictures.poll();
+        }
+        let mut pointer = pointer_for(&self.ui, pos, down);
+        pointer.mods.shift = shift;
+        let input = Input {
+            pointer,
+            ..Default::default()
+        };
+        // Long enough between frames that resting on a row opens its submenu.
+        self.ui.begin_frame(input, WINDOW, 0.2);
+        let r = kontra_ui::app::view(&mut self.ui, &mut self.app);
+        let _ = self.ui.end_frame(r.el);
+        r.changed
+    }
+
+    fn settle(&mut self) {
+        for _ in 0..200 {
+            self.frame(None, Buttons::default(), false);
+            let face = self.app.parts[0].face.as_ref().unwrap();
+            if face.pictures.pending() == 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        for _ in 0..4 {
+            self.frame(None, Buttons::default(), false);
+        }
+    }
+
+    fn press(&mut self, at: Point, button: Buttons, shift: bool) -> Vec<kontra_ui::app::Action> {
+        let none = Buttons::default();
+        [none, button, none, none, none]
+            .into_iter()
+            .flat_map(|down| self.frame(Some(at), down, shift))
+            .collect()
+    }
+
+    /// `(x, y)` of the kit's page in the window.
+    fn on_page(&self, x: f32, y: f32) -> Point {
+        let page = self.ui.rect(view::page_surface(0)).unwrap();
+        let tree = &self.app.parts[0].face.as_ref().unwrap().tree;
+        let k = page.w / tree.pages[0].size.width as f32;
+        Point::new(page.x + x * k, page.y + y * k)
+    }
+
+    fn middle(&self, id: &str) -> Point {
+        let r = self.ui.rect(id).unwrap();
+        Point::new(r.x + r.w / 2., r.y + r.h / 2.)
+    }
+
+    fn click(&mut self, id: &str) -> Vec<kontra_ui::app::Action> {
+        self.press(self.middle(id), Buttons::PRIMARY, false)
+    }
+}
+
+/// The middle of the front drum on its page.
+const FRONT: (f32, f32) = (110., 70.);
+
+#[test]
+fn a_right_click_opens_the_drums_menu_at_the_pointer_and_a_pick_swaps_it() {
+    use kontra_ui::app::Action;
+    let mut ed = Editor::new();
+    let at = ed.on_page(FRONT.0, FRONT.1);
+    let opened = ed.press(at, Buttons::SECONDARY, false);
+    assert!(
+        opened.is_empty(),
+        "opening plays and changes nothing: {opened:?}"
+    );
+    let menu = ed
+        .ui
+        .rect("part-0-drum-menu:menu")
+        .expect("the menu is open");
+    let gap = (menu.x - at.x).abs().max((menu.y - at.y).abs());
+    assert!(gap <= kontra_design::CONTROL, "{menu:?} opens at {at:?}");
+
+    ed.click("part-0-drum-menu:1");
+    let actions = ed.click("part-0-drum-menu:1:1");
+    let swap = Action::Rebuild {
+        part: 0,
+        option: "drum.Snare".into(),
+        value: "S2".into(),
+    };
+    assert_eq!(actions, [swap], "one pick, one rebuild");
+    assert!(
+        ed.ui.rect("part-0-drum-menu:menu").is_none(),
+        "and it closes"
+    );
+    let tree = &ed.app.parts[0].face.as_ref().unwrap().tree;
+    assert_eq!(tree.widgets[2].value, Some(Value::Integer(1)));
+}
+
+#[test]
+fn a_press_selects_the_drum_it_plays_and_shift_plays_it_softly() {
+    use kontra_ui::app::Action;
+    let mut ed = Editor::new();
+    let hit = |actions: &[Action]| {
+        actions.iter().find_map(|a| match a {
+            Action::PartNote {
+                key,
+                velocity,
+                on: true,
+                ..
+            } => Some((*key, *velocity)),
+            _ => None,
+        })
+    };
+    // The back drum shows left of the front one; its position has no articulations.
+    let back = ed.on_page(40., 70.);
+    let played = ed.press(back, Buttons::PRIMARY, false);
+    assert_eq!(hit(&played).map(|h| h.0), Some(45));
+    assert!(ed.ui.rect("part-0-drum-art-0").is_none());
+    let front = ed.on_page(FRONT.0, FRONT.1);
+    let loud = hit(&ed.press(front, Buttons::PRIMARY, false)).unwrap();
+    assert!(
+        ed.ui.rect("part-0-drum-art-0").is_some(),
+        "now the front one"
+    );
+    let soft = hit(&ed.press(front, Buttons::PRIMARY, true)).unwrap();
+    assert_eq!(soft.0, loud.0);
+    assert!(
+        soft.1 >= 1 && soft.1 * 2 < loud.1,
+        "{soft:?} against {loud:?}"
+    );
+    let chip = hit(&ed.click("part-0-drum-art-0"));
+    assert_eq!(chip, Some((40, 90)));
+}
+
+#[test]
+fn the_inspector_solos_the_drums_own_mics_and_resets_only_what_was_changed() {
+    use kontra_ui::app::Action;
+    let mut ed = Editor::new();
+    let own: Vec<_> = (0..2)
+        .map(|bus| Action::BusSolo {
+            part: 0,
+            bus,
+            solo: true,
+        })
+        .collect();
+    assert_eq!(ed.click("part-0-drum-solo"), own);
+    let solo: Vec<bool> = ed.app.parts[0]
+        .mixer
+        .strips
+        .iter()
+        .map(|s| s.solo)
+        .collect();
+    assert_eq!(solo, [true, true, false]);
+
+    // Only the tune is off its default; an empty value is the kit's own.
+    let rebuild = |option: &str, value: &str| Action::Rebuild {
+        part: 0,
+        option: option.into(),
+        value: value.into(),
+    };
+    assert_eq!(ed.click("part-0-drum-reset"), [rebuild("tune.Snare", "")]);
+    let off = ed.click("part-0-drum-kit-bleed");
+    assert!(matches!(
+        &off[..],
+        [Action::Rebuild { option, value, .. }]
+            if option == "bleed.global" && value.parse() == Ok(0.0)
+    ));
+}
+
+/// Dragging a number moves it at once; the kit is translated again only when
+/// the hand lets go.
+#[test]
+fn dragging_an_adjustment_rebuilds_the_kit_once_on_release() {
+    use kontra_ui::app::Action;
+    // The first number of the row and a later one: they share one draft.
+    for (option, range) in [("tune.Snare", -24.0..3.0), ("bleed.Snare", 0.0..1.0)] {
+        let mut ed = Editor::new();
+        let from = ed.middle(&format!("part-0-{option}"));
+        let none = Buttons::default();
+        ed.frame(Some(from), none, false);
+        let mut held = ed.frame(Some(from), Buttons::PRIMARY, false);
+        for step in 1..=6 {
+            let at = Point::new(from.x - 6. * step as f32, from.y + 6. * step as f32);
+            held.extend(ed.frame(Some(at), Buttons::PRIMARY, false));
+        }
+        // A hand that rests before it lets go changes nothing in its last frames.
+        let to = Point::new(from.x - 36., from.y + 36.);
+        held.extend(ed.frame(Some(to), Buttons::PRIMARY, false));
+        assert!(
+            held.is_empty(),
+            "nothing is rebuilt under the hand: {held:?}"
+        );
+        let mut let_go = ed.frame(Some(to), none, false);
+        let_go.extend(ed.frame(Some(to), none, false));
+        let [
+            Action::Rebuild {
+                option: of, value, ..
+            },
+        ] = &let_go[..]
+        else {
+            panic!("one rebuild of {option}, not {let_go:?}");
+        };
+        assert_eq!(of, option);
+        let value: f64 = value.parse().unwrap();
+        assert!(range.contains(&value), "{option} {value}");
+    }
+}
+
+/// A lone instrument's face fills the rack; its margins must not push it past
+/// the bottom, with a kit's inspector under it or without.
+#[test]
+fn a_lone_face_and_its_inspector_stay_inside_the_rack() {
+    for kit in [true, false] {
+        let mut ed = Editor::new();
+        ed.app.single = true;
+        let tree = &mut ed.app.parts[0].face.as_mut().unwrap().tree;
+        // Taller than the rack is wide for it, so its height decides the scale.
+        tree.pages[0].size.height = 400.;
+        if !kit {
+            tree.widgets.truncate(2);
+            tree.widgets[0].context_menu = None;
+            tree.widgets[1].context_menu = None;
+        }
+        ed.app.parts[0]
+            .face
+            .as_mut()
+            .unwrap()
+            .note_tree_change(true);
+        ed.settle();
+        let rack = ed.ui.rect("rack").unwrap();
+        let page = ed.ui.rect(view::page_surface(0)).unwrap();
+        let dock = ed.ui.rect("part-0-drum-dock");
+        assert_eq!(dock.is_some(), kit);
+        let foot = dock.map_or(page.y + page.h, |d| {
+            assert!(page.y + page.h <= d.y + 0.5, "{page:?} under {d:?}");
+            d.y + d.h
+        });
+        assert!(foot <= rack.y + rack.h + 0.5, "{foot} is past {rack:?}");
+        assert!(ed.ui.rect("part-0-face-y").is_none(), "nothing scrolls");
+    }
+}

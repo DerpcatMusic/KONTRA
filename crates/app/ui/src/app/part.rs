@@ -1,20 +1,21 @@
 //! An open part's stage under its strip: its own face, what it is played with, or the editor.
 
-use kontra_design::ui::{self, Plane, PressTone, SwitchKind, TextSize, TextTone};
+use kontra_design::ui::{self, ParamKind, Plane, PressTone, SwitchKind, TextSize, TextTone};
 use kontra_design::{
-    CONTROL, Icon, SMALL, SPACE, TEXT, TIGHT, a11y_button, activated, edges, note_name, part_color,
+    CONTROL, HAIR, Icon, SPACE, TEXT, TIGHT, a11y_button, activated, edges, note_name, part_color,
 };
 use kontra_protocol::edit::EditorPillar;
-use kontra_ui_model::{Kind, PageRef};
+use kontra_protocol::mixer::MixerStrip;
+use kontra_ui_model::{Binding, Interface, Kind, PageRef, Value, VelocityFrom, WidgetRef};
 use morf::geometry::Point;
 use morf::prelude::*;
 use morf_kit::behavior::{Cx, Edit, Reorder, Target, edge_scroll, move_item, moved_index};
-use morf_kit::container::{group, strip_nowrap};
-use morf_kit::{Tokens, Tone};
+use morf_kit::container::strip_nowrap;
+use morf_kit::{ScalarValue, Tokens, Tone};
 use morf_kit_controls::s2_glyph;
 use morf_kit_data::S2Icon;
 use morf_kit_overlay::{
-    MenuItem, MenuPlace, action_menu_at, context_menu, heading, item, separator,
+    MenuItem, MenuPlace, action_menu_at, context_menu, heading, item, separator, submenu,
 };
 
 use super::{Action, App, FACE_SCALES, Part, PartTab, View};
@@ -275,25 +276,28 @@ pub(super) fn view(
     let el = match (stage, &mut p.face) {
         (Stage::Face, Some(face)) => {
             let t = kontra_design::kit();
-            let pads = if single { 0. } else { f64::from(TIGHT + SPACE) };
-            let room = (room.0, (room.1 - pads).max(0.));
+            // The rack already took the sides off `room`; what the foot and head
+            // take here comes off it too, or a lone face overflows by that much.
+            let pad = if single {
+                edges(0., SPACE, 0., SPACE)
+            } else {
+                edges(TIGHT, SPACE, SPACE, SPACE)
+            };
             let size = face
                 .tree
                 .pages
                 .first()
                 .map_or((0., 0.), |p| (p.size.width, p.shown_height()));
             let page_index = face.gesture.sync_index(n, &face.tree, PageRef(0));
-            let swaps = &page_index.tray_menus;
-            let has_indicators = page_index.tray_has_indicators;
-            let tray_h = tray_height(swaps.len(), room.0, has_indicators);
+            let drums = drum_menus(&face.tree, &page_index.tray_menus);
+            let dock_h = if drums.is_empty() { 0. } else { DOCK_H + HAIR };
+            let below = room.1 - f64::from(pad.0[0] + pad.0[2] + dock_h);
+            let room = (room.0, below.max(0.));
             let scale = if single {
-                fit_single((room.0, (room.1 - tray_h).max(0.)), size)
+                fit_single(room, size)
             } else {
-                fit(
-                    FACE_SCALES.get(v.face_scale).copied().unwrap_or(0.),
-                    (room.0, (room.1 - tray_h).max(0.)),
-                    size,
-                )
+                let chosen = FACE_SCALES.get(v.face_scale).copied().unwrap_or(0.);
+                fit(chosen, room, size)
             };
             let look = p.look.unwrap_or(v.face_look);
             face.gesture.latest = v.pointer;
@@ -307,11 +311,33 @@ pub(super) fn view(
                 &mut face.gesture,
                 kontra_ui_view::GeometryMode::Exact,
             );
-            let mut opened = None;
-            if let Some(m) = face.gesture.menu.filter(|m| swaps.contains(m)) {
-                opened = Some(crate::view::surface(n, m));
+            let state_id = format!("part-{n}-drums");
+            let mut drum = std::mem::take(ui.local::<DrumState>(state_id.as_str()));
+            if let Some(m) = face.gesture.menu.filter(|m| drums.contains(m)) {
                 face.gesture.menu = None;
                 popup = None;
+                let at = ui.last_pointer().unwrap_or_default();
+                drum.menu = Some(Point::new(at.x, at.y));
+                drum.select(&face.tree, m);
+                ui.request_frame();
+            }
+            for e in &mut edits {
+                let input::Set::Note {
+                    velocity, on: true, ..
+                } = &mut e.to
+                else {
+                    continue;
+                };
+                let hit = face.tree.widgets.get(e.widget.0);
+                let Some(WidgetRef(m)) = hit.and_then(|w| w.context_menu) else {
+                    continue;
+                };
+                if drums.contains(&m) {
+                    drum.select(&face.tree, m);
+                    if e.keys.shift {
+                        *velocity = (*velocity / GHOST).max(1);
+                    }
+                }
             }
             if let Some(drag) = &v.files {
                 edits.extend(input::files(
@@ -352,6 +378,22 @@ pub(super) fn view(
                 look,
                 flashed,
             );
+            let (dock, drum_menu) = match drum.selected(&face.tree, &drums) {
+                Some(m) => {
+                    let mut bench = DrumBench {
+                        n,
+                        m,
+                        tree: &mut face.tree,
+                        strips: &mut p.mixer.strips,
+                        state: &mut drum,
+                        out,
+                    };
+                    let menu = bench.context_menu(ui, &t);
+                    (Some(bench.dock(ui, &t, &drums)), menu)
+                }
+                None => (None, None),
+            };
+            *ui.local::<DrumState>(state_id.as_str()) = drum;
             let learn_popup = build_cc_learn_menu(
                 ui,
                 &t,
@@ -362,27 +404,13 @@ pub(super) fn view(
                 &mut face.gesture,
                 out,
             );
-            let page = match (popup, learn_popup) {
-                (Some(menu), Some(learn)) => stack![page, menu, learn],
-                (Some(menu), None) => stack![page, menu],
-                (None, Some(learn)) => stack![page, learn],
-                (None, None) => page,
-            };
+            let floating = [popup, drum_menu, learn_popup];
+            let page = floating
+                .into_iter()
+                .flatten()
+                .fold(page, |page, menu| stack![page, menu]);
             let overflow_x = size.0 * scale > room.0 + 0.5 && room.0 > 0.;
-            let overflow_y = size.1 * scale + tray_h > room.1 + 0.5 && room.1 > 0.;
-            let tray = swap_tray(
-                ui,
-                &t,
-                &face.tree,
-                &mut face.pictures,
-                swaps,
-                (n, room.0),
-                out,
-            );
-            if let Some(id) = opened {
-                v.menu = Some(id);
-                ui.request_frame();
-            }
+            let overflow_y = size.1 * scale > room.1 + 0.5 && room.1 > 0.;
             let edit_to_action = |e: input::Edit| {
                 let (widget, keys) = (e.widget.0, e.keys);
                 Some(match e.to {
@@ -460,56 +488,36 @@ pub(super) fn view(
                 })
             };
             out.extend(edits.into_iter().filter_map(edit_to_action));
-            let with_tray = |base: El, tray: Option<El>| match tray {
-                Some(tr) => group(&t, [base, tr]).w(Len::Pct(100.)),
-                None => base,
-            };
             let face_body = match (overflow_x, overflow_y) {
-                (true, true) => {
-                    let face_h = if tray.is_some() {
-                        (room.1 - tray_h).max(f64::from(CONTROL) * 4.)
-                    } else {
-                        room.1
-                    };
-                    let s = col![page.shrink(0)]
-                        .w(Len::Pct(100.))
-                        .h(face_h)
-                        .scroll_both()
-                        .id(format!("part-{n}-face-y"));
-                    match tray {
-                        Some(tr) => col![s, tr].w(Len::Pct(100.)),
-                        None => s,
-                    }
-                }
-                (true, false) => with_tray(
-                    row![page.shrink(0)]
-                        .w(Len::Pct(100.))
-                        .scroll_x()
-                        .id(format!("part-{n}-face-x")),
-                    tray,
-                ),
-                (false, true) => {
-                    let r = row![spacer(), page.shrink(0), spacer()]
+                (true, true) => col![page.shrink(0)]
+                    .w(Len::Pct(100.))
+                    .h(room.1)
+                    .scroll_both()
+                    .id(format!("part-{n}-face-y")),
+                (true, false) => row![page.shrink(0)]
+                    .w(Len::Pct(100.))
+                    .scroll_x()
+                    .id(format!("part-{n}-face-x")),
+                (false, overflow_y) => {
+                    let line = row![spacer(), page.shrink(0), spacer()]
                         .w(Len::Pct(100.))
                         .id(format!("part-{n}-face-x"));
-                    col![with_tray(r, tray)]
-                        .w(Len::Pct(100.))
-                        .h(room.1)
-                        .scroll_y()
-                        .id(format!("part-{n}-face-y"))
+                    if overflow_y {
+                        col![line]
+                            .w(Len::Pct(100.))
+                            .h(room.1)
+                            .scroll_y()
+                            .id(format!("part-{n}-face-y"))
+                    } else {
+                        line
+                    }
                 }
-                (false, false) => with_tray(
-                    row![spacer(), page.shrink(0), spacer()]
-                        .w(Len::Pct(100.))
-                        .id(format!("part-{n}-face-x")),
-                    tray,
-                ),
             };
-            ui::region(
-                &t,
-                Plane::Stage,
-                face_body.pad(edges(TIGHT, SPACE, SPACE, SPACE)),
-            )
+            let stage = ui::region(&t, Plane::Stage, face_body.pad(pad));
+            match dock {
+                Some(dock) => ui::down(&t, [stage, dock]),
+                None => stage,
+            }
         }
         (Stage::Edit, _) => super::editor::view(ui, p, n, room.1 as f32, v, out),
         // Clear of the rack's scroll thumb, as the editor's pane is.
@@ -520,248 +528,556 @@ pub(super) fn view(
     el.w(Len::Pct(100.))
 }
 
-const TRAY_CELL: f64 = TEXT as f64 * 15.;
+// --- A drum kit: the selected drum's inspector and context menu ---
 
-fn tray_columns(count: usize, width: f64) -> usize {
-    if width <= 0. {
-        return count.max(1);
-    }
-    let space = f64::from(SPACE);
-    let fits = ((width + space) / (TRAY_CELL + space)).floor().max(1.);
-    (fits as usize).clamp(1, count.max(1))
+/// The inspector under a kit: two rows and the seam between them, inset.
+const DOCK_H: f32 = CONTROL * 2. + HAIR + TIGHT * 2.;
+/// How much softer a Shift-click plays a drum than a click at the same spot.
+const GHOST: u8 = 4;
+/// What the context menu offers of each number; the inspector has the rest.
+const TUNES: [f64; 13] = [12., 7., 5., 3., 2., 1., 0., -1., -2., -3., -5., -7., -12.];
+const SHARES: [f64; 5] = [1., 0.75, 0.5, 0.25, 0.1];
+
+/// The swap menus of a kit's drums among a face's rebuild `menus`.
+fn drum_menus(tree: &Interface, menus: &[usize]) -> Vec<usize> {
+    let swaps = |m: &usize| {
+        tree.widgets.get(*m).is_some_and(|w| {
+            w.name.starts_with("swap_")
+                && matches!(&w.binding, Binding::Rebuild { option, .. } if option.starts_with("drum."))
+        })
+    };
+    menus.iter().copied().filter(swaps).collect()
 }
 
-fn tray_height(count: usize, width: f64, has_indicators: bool) -> f64 {
-    if count == 0 {
-        return 0.;
-    }
-    let rows = count.div_ceil(tray_columns(count, width)) as f64;
-    let (space, control) = (f64::from(SPACE), f64::from(CONTROL));
-    let row_h = if has_indicators {
-        control + f64::from(TIGHT) + f64::from(SMALL) * 1.8
-    } else {
-        control
-    };
-    space + rows * row_h + (rows - 1.) * space
+/// What a part's kit remembers between frames. Drums go by the name of their
+/// swap menu: a swap rebuilds the face, and the same drum stays selected.
+#[derive(Default)]
+struct DrumState {
+    selected: String,
+    /// Where the context menu of the selected drum is open.
+    menu: Option<Point>,
+    /// The number under the hand, by option: a rebuild waits for the release.
+    draft: Option<(String, f64)>,
 }
 
-fn swap_badge(t: &Tokens, text: String, lit: bool, tip: String, id: String) -> El {
-    let tone = if lit {
-        TextTone::Primary
-    } else {
-        TextTone::Secondary
+impl DrumState {
+    fn select(&mut self, tree: &Interface, m: usize) {
+        if let Some(w) = tree.widgets.get(m) {
+            self.selected.clone_from(&w.name);
+        }
+    }
+
+    /// The selected drum's swap menu, else the first drum that is not empty.
+    fn selected(&self, tree: &Interface, drums: &[usize]) -> Option<usize> {
+        let find = |want: &dyn Fn(&kontra_ui_model::Widget) -> bool| {
+            let mut all = drums.iter().copied();
+            all.find(|&m| tree.widgets.get(m).is_some_and(want))
+        };
+        find(&|w| w.name == self.selected)
+            .or_else(|| find(&|w| !current_value(w).is_empty()))
+            .or_else(|| drums.first().copied())
+    }
+}
+
+/// The option value `menu` stands at; empty for no drum.
+fn current_value(menu: &kontra_ui_model::Widget) -> &str {
+    usize::try_from(menu.number() as i64)
+        .ok()
+        .and_then(|i| menu.rebuild_values.get(i))
+        .map_or("", String::as_str)
+}
+
+/// The labels of a hidden menu and the one it stands at.
+fn choices(menu: &kontra_ui_model::Widget) -> (Vec<String>, usize) {
+    let Kind::Menu { items } = &menu.kind else {
+        return (Vec::new(), 0);
     };
-    let lbl = ui::text(t, text, TextSize::Caption, tone).text_size(SMALL * 0.85);
-    ui::region(
-        t,
-        if lit { Plane::Control } else { Plane::Panel },
-        row![lbl].align(Align::Center).pad((TIGHT * 0.35, TIGHT)),
+    let at = items.iter().position(|i| i.value == menu.number() as i32);
+    (
+        items.iter().map(|i| i.text.clone()).collect(),
+        at.unwrap_or(0),
     )
-    .shrink(0)
-    .tip(tip)
-    .id(id)
 }
 
-#[allow(clippy::too_many_lines)]
-fn swap_tray(
-    ui: &mut Ui,
-    t: &Tokens,
-    tree: &kontra_ui_model::Interface,
-    pictures: &mut kontra_ui_pictures::Pictures,
-    swaps: &[usize],
-    (n, width): (usize, f64),
-    out: &mut Vec<Action>,
-) -> Option<El> {
-    if swaps.is_empty() {
-        return None;
+/// One of the selected drum's numbers (`adjust_<what>_<drum>`).
+#[derive(Clone)]
+struct Adjust {
+    widget: usize,
+    label: String,
+    option: String,
+    value: f64,
+    range: kontra_ui_model::Range,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Amount {
+    Semitones,
+    Share,
+}
+
+impl Amount {
+    fn text(self, v: f64) -> String {
+        match self {
+            Self::Semitones if v == 0. => "0 st".into(),
+            Self::Semitones if v.fract().abs() < 0.005 => format!("{v:+.0} st"),
+            Self::Semitones => format!("{v:+.2} st"),
+            Self::Share if v <= 0. => "Off".into(),
+            Self::Share => format!("{:.0}%", v * 100.),
+        }
     }
-    let cols = tray_columns(swaps.len(), width);
-    let mut cells = Vec::with_capacity(swaps.len());
-    for &m in swaps {
-        let Some(w) = tree.widgets.get(m) else {
-            continue;
-        };
-        let (
-            kontra_ui_model::Kind::Menu { items },
-            kontra_ui_model::Binding::Rebuild { option, .. },
-        ) = (&w.kind, &w.binding)
+}
+
+fn typed_number(s: &str) -> Option<f64> {
+    let end = s
+        .trim()
+        .find(|c: char| !(c.is_ascii_digit() || "+-.".contains(c)))
+        .unwrap_or(s.trim().len());
+    s.trim().get(..end)?.parse().ok()
+}
+
+fn typed_share(s: &str) -> Option<f64> {
+    if s.trim().eq_ignore_ascii_case("off") {
+        return Some(0.);
+    }
+    typed_number(s).map(|v| v / 100.)
+}
+
+#[derive(Clone)]
+enum DrumAct {
+    /// Entry `at` of the hidden menu `menu`.
+    Choose {
+        menu: usize,
+        at: usize,
+    },
+    Play(u8, u8),
+    Solo(bool),
+    Mute(bool),
+    Set(Adjust, f64),
+    Reset,
+}
+
+/// The selected drum with all it can change.
+struct DrumBench<'a> {
+    n: usize,
+    /// Its swap menu.
+    m: usize,
+    tree: &'a mut Interface,
+    strips: &'a mut Vec<MixerStrip>,
+    state: &'a mut DrumState,
+    out: &'a mut Vec<Action>,
+}
+
+impl DrumBench<'_> {
+    fn suffix(&self) -> &str {
+        let w = self.tree.widgets.get(self.m);
+        w.and_then(|w| w.name.strip_prefix("swap_"))
+            .unwrap_or_default()
+    }
+
+    fn named(&self, name: &str) -> Option<(usize, &kontra_ui_model::Widget)> {
+        let mut all = self.tree.widgets.iter().enumerate();
+        all.find(|(_, w)| w.name == name)
+    }
+
+    fn adjust(&self, name: &str) -> Option<Adjust> {
+        let (widget, w) = self.named(name)?;
+        let (Kind::Slider { range, .. }, Binding::Rebuild { option, .. }) = (&w.kind, &w.binding)
         else {
-            continue;
+            return None;
         };
-        let shown: Vec<&kontra_ui_model::MenuItem> = items.iter().filter(|i| i.visible).collect();
-        let labels: Vec<&str> = shown.iter().map(|i| i.text.as_str()).collect();
-        let current = shown.iter().position(|i| i.value == w.number() as i32);
-        let mut sel = current.unwrap_or(0);
-        let title = current.and_then(|c| labels.get(c)).copied().unwrap_or("");
-        let full = format!("{}: {title}", w.text);
-        let id = crate::view::surface(n, m);
-        let pick = ui::pick(ui, t, &id, &full, &mut sel, &labels);
-        if pick.changed
-            && let Some(item) = shown.get(sel)
-        {
-            let value = usize::try_from(item.value)
-                .ok()
-                .and_then(|i| w.rebuild_values.get(i))
-                .cloned()
-                .unwrap_or_else(|| item.text.clone());
-            out.push(Action::Rebuild {
-                part: n,
-                option: option.clone(),
-                value,
-            });
-        }
+        Some(Adjust {
+            widget,
+            label: w.text.clone(),
+            option: option.clone(),
+            value: w.number(),
+            range: *range,
+        })
+    }
 
-        let thumb = w.images.first().and_then(|img_use| {
-            let asset = tree.assets.get(img_use.asset.0)?;
-            let kontra_ui_model::AssetKind::Image(meta) = asset.kind else {
-                return None;
-            };
-            let img = pictures.frame(
-                img_use.asset,
-                &asset.path,
-                meta,
-                img_use.frame.unwrap_or(0) as usize,
-                1.0,
-            )?;
-            let sz = f64::from(CONTROL * 0.85);
-            Some(
-                image(img.morf())
-                    .fit(Fit::Contain)
-                    .filter(ImageFilter::Linear)
-                    .size(sz, sz)
-                    .shrink(0),
-            )
-        });
+    /// Tune, bleed and decay, in that order. An empty position has none.
+    fn adjusts(&self) -> Vec<(Adjust, Amount)> {
+        let of = |what: &str| self.adjust(&format!("adjust_{what}_{}", self.suffix()));
+        [
+            ("tune", Amount::Semitones),
+            ("bleed", Amount::Share),
+            ("env", Amount::Share),
+        ]
+        .into_iter()
+        .filter_map(|(what, amount)| Some((of(what)?, amount)))
+        .collect()
+    }
 
-        let mut head_items = Vec::new();
-        if let Some(thumb_el) = thumb {
-            head_items.push(thumb_el);
-        }
-        head_items.push(
-            ui::text(t, &w.text, TextSize::Caption, TextTone::Secondary)
-                .max_w(TRAY_CELL * 0.4)
-                .tip(w.text.clone()),
-        );
-        // The selector normally fills a whole row. Here it shares that row
-        // with a thumbnail and title, so only claim the remaining width.
-        head_items.push(pick.el.grow(1).shrink(1).basis(0.).min_w(0));
-        let head = strip_nowrap(t, head_items).min_w(0).w(Len::Pct(100.));
-
-        let mut badges = Vec::new();
-        if let Some(suffix) = w.name.strip_prefix("swap_") {
-            let (mic_name, bleed_name, prev_prefix) = (
-                format!("mic_ind_{suffix}"),
-                format!("bleed_ind_{suffix}"),
-                format!("preview_{suffix}_"),
-            );
-            if let Some(mic) = tree.widgets.iter().find(|x| x.name == mic_name) {
-                let text = mic
-                    .value_text
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(mic.text.as_str());
-                let tip = if mic.tooltip.is_empty() {
-                    text.to_owned()
-                } else {
-                    mic.tooltip.clone()
+    /// `(label, key, velocity)` of each articulation.
+    fn articulations(&self) -> Vec<(String, u8, u8)> {
+        let prefix = format!("preview_{}_", self.suffix());
+        let all = self.tree.widgets.iter();
+        all.filter(|w| w.name.starts_with(&prefix))
+            .filter_map(|w| {
+                let Binding::Note { key, velocity } = w.binding else {
+                    return None;
                 };
-                badges.push(swap_badge(
-                    t,
-                    text.to_owned(),
-                    false,
-                    tip,
-                    format!("part-{n}-swap-mic-{suffix}"),
-                ));
-            }
-            if let Some(bleed) = tree.widgets.iter().find(|x| x.name == bleed_name) {
-                let active =
-                    matches!(bleed.value, Some(kontra_ui_model::Value::Integer(v)) if v != 0);
-                let label = if active { "Bleed" } else { "Bleed Off" };
-                let tip = if bleed.tooltip.is_empty() {
-                    bleed.value_text.clone().unwrap_or_else(|| label.to_owned())
-                } else {
-                    bleed.tooltip.clone()
-                };
-                badges.push(swap_badge(
-                    t,
-                    label.to_owned(),
-                    active,
-                    tip,
-                    format!("part-{n}-swap-bleed-{suffix}"),
-                ));
-            }
-            for (p_idx, prev) in tree
-                .widgets
-                .iter()
-                .filter(|x| x.name.starts_with(&prev_prefix))
-                .enumerate()
-            {
-                let kontra_ui_model::Binding::Note { key, velocity } = prev.binding else {
-                    continue;
-                };
-                let vel = match velocity {
-                    kontra_ui_model::VelocityFrom::Fixed(v) => v,
+                let velocity = match velocity {
+                    VelocityFrom::Fixed(v) => v,
                     _ => 100,
                 };
-                let btn_id = format!("part-{n}-swap-prev-{suffix}-{p_idx}");
-                if activated(ui, &btn_id) {
-                    out.push(Action::PartNote {
-                        part: n,
-                        key,
-                        velocity: vel,
-                        on: true,
-                    });
-                    out.push(Action::PartNote {
-                        part: n,
-                        key,
-                        velocity: 0,
-                        on: false,
-                    });
-                }
-                let label = if prev.text.is_empty() {
+                let label = if w.text.is_empty() {
                     note_name(key)
                 } else {
-                    prev.text.clone()
+                    w.text.clone()
                 };
-                let tip = if prev.tooltip.is_empty() {
-                    format!("Audition {label}")
+                Some((label, key, velocity))
+            })
+            .collect()
+    }
+
+    /// The mixer strips of the drum's close mics, either side of a pair.
+    fn mics(&self) -> Vec<usize> {
+        let Some((_, w)) = self.named(&format!("mic_ind_{}", self.suffix())) else {
+            return Vec::new();
+        };
+        let (mics, _) = choices(w);
+        let own = |s: &MixerStrip| {
+            s.bus.is_some()
+                && s.read_only_reason.is_none()
+                && mics
+                    .iter()
+                    .any(|m| s.name == *m || s.name.strip_suffix('R') == Some(m))
+        };
+        let strips = self.strips.iter().enumerate();
+        strips.filter(|(_, s)| own(s)).map(|(i, _)| i).collect()
+    }
+
+    fn all_mics(&self, is: impl Fn(&MixerStrip) -> bool) -> bool {
+        let mics = self.mics();
+        !mics.is_empty() && mics.iter().all(|&i| self.strips.get(i).is_some_and(&is))
+    }
+
+    fn mic_names(&self) -> String {
+        let mics = self.mics();
+        let names = mics.iter().filter_map(|&i| self.strips.get(i));
+        names
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// The menu of sticks or beaters the drum is played with, when it has one.
+    fn tool(&self) -> Option<usize> {
+        let w = self.tree.widgets.get(self.m)?;
+        w.context_menu.map(|WidgetRef(tool)| tool)
+    }
+
+    fn rebuild(&mut self, option: String, value: String) {
+        self.out.push(Action::Rebuild {
+            part: self.n,
+            option,
+            value,
+        });
+    }
+
+    fn run(&mut self, act: DrumAct) {
+        let part = self.n;
+        match act {
+            DrumAct::Choose { menu, at } => {
+                let Some(w) = self.tree.widgets.get_mut(menu) else {
+                    return;
+                };
+                let (Binding::Rebuild { option, .. }, Some(value)) = (
+                    &w.binding,
+                    w.rebuild_values.get(at).cloned().or_else(|| {
+                        let (labels, _) = choices(w);
+                        labels.get(at).cloned()
+                    }),
+                ) else {
+                    return;
+                };
+                let option = option.clone();
+                w.value = i32::try_from(at).ok().map(Value::Integer);
+                self.rebuild(option, value);
+            }
+            DrumAct::Play(key, velocity) => {
+                for (velocity, on) in [(velocity, true), (0, false)] {
+                    self.out.push(Action::PartNote {
+                        part,
+                        key,
+                        velocity,
+                        on,
+                    });
+                }
+            }
+            DrumAct::Solo(solo) => {
+                for i in self.mics() {
+                    if let Some(s) = self.strips.get_mut(i)
+                        && let Some(bus) = s.bus
+                    {
+                        s.solo = solo;
+                        self.out.push(Action::BusSolo { part, bus, solo });
+                    }
+                }
+            }
+            DrumAct::Mute(mute) => {
+                for i in self.mics() {
+                    if let Some(s) = self.strips.get_mut(i)
+                        && let Some(bus) = s.bus
+                    {
+                        s.mute = mute;
+                        self.out.push(Action::BusMute { part, bus, mute });
+                    }
+                }
+            }
+            DrumAct::Set(adjust, value) => {
+                if let Some(w) = self.tree.widgets.get_mut(adjust.widget) {
+                    w.value = Some(Value::Real(value));
+                }
+                // The default is the empty value: the kit's own again.
+                let text = if value == adjust.range.default {
+                    String::new()
                 } else {
-                    prev.tooltip.clone()
+                    format!("{value:.3}")
                 };
-                badges.push(
-                    swap_badge(t, label.clone(), true, tip, btn_id)
-                        .control(a11y_button(format!("Audition {label}"))),
-                );
+                self.rebuild(adjust.option, text);
+            }
+            DrumAct::Reset => {
+                for (adjust, _) in self.adjusts() {
+                    if adjust.value != adjust.range.default {
+                        let plain = adjust.range.default;
+                        self.run(DrumAct::Set(adjust, plain));
+                    }
+                }
             }
         }
+    }
 
-        let cell = if badges.is_empty() {
-            head.grow(1).basis(0.)
-        } else {
-            let strip = strip_nowrap(t, badges)
-                .w(Len::Pct(100.))
-                .scroll_x()
-                .id(format!("part-{n}-swap-strip-{m}"));
-            col([head, strip])
-                .align(Align::Stretch)
-                .min_w(0)
-                .grow(1)
-                .basis(0.)
+    fn is_adjusted(&self) -> bool {
+        let all = self.adjusts();
+        all.iter().any(|(a, _)| a.value != a.range.default)
+    }
+
+    fn context_menu(&mut self, ui: &mut Ui, t: &Tokens) -> Option<El> {
+        let at = self.state.menu?;
+        let w = self.tree.widgets.get(self.m)?;
+        let (drums, now) = choices(w);
+        let title = match drums.get(now) {
+            Some(drum) => format!("{} · {drum}", w.text),
+            None => w.text.clone(),
         };
-        cells.push(cell);
+        let choose = |menu: usize, labels: Vec<String>, now: usize| {
+            let row = move |(at, label): (usize, String)| {
+                item(label, DrumAct::Choose { menu, at }).selected(at == now)
+            };
+            labels.into_iter().enumerate().map(row).collect::<Vec<_>>()
+        };
+        let mut rows = vec![
+            heading(title),
+            submenu("Swap Drum", choose(self.m, drums, now)),
+        ];
+        if let Some((tool, w)) = self
+            .tool()
+            .and_then(|m| Some((m, self.tree.widgets.get(m)?)))
+        {
+            let (labels, now) = choices(w);
+            rows.push(submenu(w.text.clone(), choose(tool, labels, now)));
+        }
+        let arts = self.articulations();
+        let quiet = arts.is_empty();
+        let arts = arts.into_iter();
+        let arts = arts.map(|(label, key, vel)| {
+            item(label, DrumAct::Play(key, vel))
+                .shortcut(note_name(key))
+                .stays()
+        });
+        rows.push(submenu("Audition", arts).disabled(quiet));
+        rows.push(separator());
+        let (solo, mute) = (self.all_mics(|s| s.solo), self.all_mics(|s| s.mute));
+        let mics = self.mic_names();
+        for (label, act, on) in [
+            ("Solo Close Mics", DrumAct::Solo(!solo), solo),
+            ("Mute Close Mics", DrumAct::Mute(!mute), mute),
+        ] {
+            let row = item(label, act).toggle(on).disabled(mics.is_empty());
+            rows.push(row.tip(mics.clone()));
+        }
+        rows.push(separator());
+        for (adjust, amount) in self.adjusts() {
+            let steps: &[f64] = match amount {
+                Amount::Semitones => &TUNES,
+                Amount::Share => &SHARES,
+            };
+            let off = (adjust.range.min <= 0. && amount == Amount::Share).then_some(0.);
+            let rung = |v: f64| {
+                item(amount.text(v), DrumAct::Set(adjust.clone(), v))
+                    .selected((adjust.value - v).abs() < 0.005)
+            };
+            let rungs: Vec<_> = steps.iter().copied().chain(off).map(rung).collect();
+            rows.push(submenu(adjust.label.clone(), rungs));
+        }
+        rows.push(item("Reset Drum", DrumAct::Reset).disabled(!self.is_adjusted()));
+
+        let mut open = true;
+        let id = format!("part-{}-drum-menu", self.n);
+        let (el, picked) = context_menu(ui, &ui::menu(t), id, at, &mut open, rows);
+        if let Some(act) = picked {
+            self.run(act);
+        }
+        if !open {
+            self.state.menu = None;
+            return None;
+        }
+        Some(ui::frame_menu(t, el))
     }
-    let mut rows = Vec::new();
-    let mut cells = cells.into_iter().peekable();
-    while cells.peek().is_some() {
-        let mut line: Vec<El> = cells.by_ref().take(cols).collect();
-        line.extend((line.len()..cols).map(|_| spacer().grow(1).basis(0.)));
-        rows.push(strip_nowrap(t, line).w(Len::Pct(100.)));
+
+    /// One picker over a hidden menu. `None` when it has nothing to choose.
+    fn pick(&mut self, ui: &mut Ui, t: &Tokens, what: &str, menu: usize) -> Option<El> {
+        let w = self.tree.widgets.get(menu)?;
+        let name = w.text.clone();
+        let (labels, mut at) = choices(w);
+        let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+        let id = format!("part-{}-drum-{what}", self.n);
+        let r = ui::pick(ui, t, &id, &name, &mut at, &labels);
+        if r.changed {
+            self.run(DrumAct::Choose { menu, at });
+        }
+        Some(r.el.min_w(0))
     }
-    Some(
-        group(t, rows)
+
+    /// One number. It follows the hand at once and rebuilds the kit when let go.
+    fn number(&mut self, ui: &mut Ui, t: &Tokens, adjust: Adjust, amount: Amount) -> El {
+        // The other numbers share the draft: take it only when it is this one's.
+        let mine = |(option, _): &mut (String, f64)| *option == adjust.option;
+        let mut draft = self.state.draft.take_if(mine);
+        let mut value = draft.as_ref().map_or(adjust.value, |(_, v)| *v);
+        let (kind, parse, widest): (_, fn(&str) -> Option<f64>, _) = match amount {
+            Amount::Semitones => (ParamKind::Box, typed_number, "-24.00 st"),
+            Amount::Share => (ParamKind::Bar, typed_share, "100%"),
+        };
+        let id = format!("part-{}-{}", self.n, adjust.option);
+        let mut scalar = ScalarValue::new(id, &mut value, adjust.range.min..=adjust.range.max)
+            .label(adjust.label.clone())
+            .default(adjust.range.default)
+            .bipolar(amount == Amount::Semitones)
+            .format_with(move |v| amount.text(v))
+            .parse(parse)
+            .widest_text(widest);
+        let r = ui::param(ui, t, kind, &mut scalar, None);
+        drop(scalar);
+        if r.changed {
+            draft = Some((adjust.option.clone(), value));
+        }
+        if draft.is_some() && !ui.last_buttons().primary {
+            draft = None;
+            if value != adjust.value {
+                self.run(DrumAct::Set(adjust, value));
+            }
+        }
+        if draft.is_some() {
+            self.state.draft = draft;
+        }
+        r.el
+    }
+
+    fn dock(&mut self, ui: &mut Ui, t: &Tokens, drums: &[usize]) -> El {
+        let n = self.n;
+        let pieces: Vec<String> = drums
+            .iter()
+            .filter_map(|&m| self.tree.widgets.get(m))
+            .map(|w| match current_value(w) {
+                "" if !w.rebuild_values.is_empty() => format!("{} (empty)", w.text),
+                _ => w.text.clone(),
+            })
+            .collect();
+        let labels: Vec<&str> = pieces.iter().map(String::as_str).collect();
+        let mut at = drums.iter().position(|&m| m == self.m).unwrap_or(0);
+        let id = format!("part-{n}-drum-piece");
+        let piece = ui::pick(ui, t, &id, "Drum", &mut at, &labels);
+        if piece.changed
+            && let Some(&m) = drums.get(at)
+        {
+            self.state.select(self.tree, m);
+            ui.request_frame();
+        }
+
+        let mut line = vec![piece.el.w(TEXT * 11.).shrink(0)];
+        let swap = self.pick(ui, t, "swap", self.m);
+        line.extend(swap.map(|el| el.grow(1).shrink(1).basis(0.)));
+        if let Some(tool) = self.tool() {
+            let tool = self.pick(ui, t, "tool", tool);
+            line.extend(tool.map(|el| el.w(TEXT * 10.).shrink(0)));
+        }
+        let mics = self.mic_names();
+        let (mut solo, mut mute) = (self.all_mics(|s| s.solo), self.all_mics(|s| s.mute));
+        let has = !mics.is_empty();
+        let mut cell = |what: &str, kind, name: &str, on: &mut bool| {
+            let name = format!("{name} {}", if has { &mics } else { "close mics" });
+            ui::switch(ui, t, format!("part-{n}-drum-{what}"), kind, &name, on, has)
+        };
+        let s = cell("solo", SwitchKind::Solo, "Solo", &mut solo);
+        let m = cell("mute", SwitchKind::Mute, "Mute", &mut mute);
+        if s.changed {
+            self.run(DrumAct::Solo(solo));
+        }
+        if m.changed {
+            self.run(DrumAct::Mute(mute));
+        }
+        line.push(ui::tight([s.el, m.el]));
+
+        let mut chips = Vec::new();
+        for (i, (label, key, velocity)) in self.articulations().into_iter().enumerate() {
+            let id = format!("part-{n}-drum-art-{i}");
+            let chip = ui::press(ui, t, id, None, &label, PressTone::Quiet);
+            if chip.changed {
+                self.run(DrumAct::Play(key, velocity));
+            }
+            chips.push(chip.el.tip(format!("Play {label} ({})", note_name(key))));
+        }
+        if chips.is_empty() {
+            let none = ui::text(t, "No drum here", TextSize::Caption, TextTone::Secondary);
+            chips.push(none.pad((0., SPACE)));
+        }
+        let chips = row(chips)
+            .align(Align::Center)
+            .grow(1)
+            .shrink(1)
+            .basis(0.)
+            .min_w(0)
+            .scroll_x()
+            .id(format!("part-{n}-drum-arts"));
+        let mut under = vec![chips];
+        for (adjust, amount) in self.adjusts() {
+            // "Tune" beside "-24.00 st", or a share's name beside "100%".
+            let wide = match amount {
+                Amount::Semitones => TEXT * 11.,
+                Amount::Share => TEXT * 8.5,
+            };
+            let el = self.number(ui, t, adjust, amount);
+            under.push(el.w(wide).shrink(0));
+        }
+        if !ui.last_buttons().primary {
+            // Its drum was swapped or deselected under the hand.
+            self.state.draft = None;
+        }
+        if let Some(all) = self.adjust("adjust_bleed_all") {
+            let mut on = all.value > 0.;
+            let id = format!("part-{n}-drum-kit-bleed");
+            let r = ui::switch(ui, t, id, SwitchKind::Plain, &all.label, &mut on, true);
+            if r.changed {
+                self.run(DrumAct::Set(all, if on { 1. } else { 0. }));
+            }
+            under.push(r.el.tip("Every drum's spill into the other drums' mics"));
+        }
+        let id = format!("part-{n}-drum-reset");
+        let reset = ui::press(ui, t, id, None, "Reset", PressTone::Quiet);
+        if reset.changed {
+            self.run(DrumAct::Reset);
+        }
+        under.push(reset.el.tip("This drum's own tune, bleed and decay"));
+
+        let rows = ui::down(t, [ui::across(t, line), ui::across(t, under)]);
+        ui::region(t, Plane::Panel, rows.pad((TIGHT, SPACE)))
             .w(Len::Pct(100.))
-            .id(format!("part-{n}-swaps")),
-    )
+            .h(DOCK_H)
+            .shrink(0)
+            .id(format!("part-{n}-drum-dock"))
+    }
 }
 
 fn snap_integer_scale(raw: f64) -> f64 {
