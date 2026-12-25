@@ -1,6 +1,7 @@
 //! Unified sampler format contract, protection diagnostics, and format registry
 //! (`06-FORMATS.md`).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::File;
@@ -129,47 +130,206 @@ fn process_dir_entries(
     stack.extend(child_dirs.into_iter().rev());
 }
 
-macro_rules! define_formats {
-    ($($variant:ident => ($slug:literal, $label:literal)),+ $(,)?) => {
-        /// Stable identifier for a sampler instrument format.
-        #[non_exhaustive]
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-        pub enum FormatId {
-            $($variant,)+
-        }
-
-        impl FormatId {
-            /// Short lowercase identifier suitable for logs, CLI flags, and caches.
-            #[must_use]
-            pub const fn as_str(self) -> &'static str {
-                match self { $(Self::$variant => $slug,)+ }
-            }
-
-            /// Human-readable display label for browser tabs and diagnostics.
-            #[must_use]
-            pub const fn display_name(self) -> &'static str {
-                match self { $(Self::$variant => $label,)+ }
-            }
-        }
-
-        impl fmt::Display for FormatId {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str(self.display_name())
-            }
-        }
-    };
+/// High-level openness/tier classification for a registered sampler format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum FormatCategory {
+    /// KONTRA's own native `.kontra` format.
+    Native,
+    /// Open or community-specified formats (`SFZ`, `SF2`, `DecentSampler`, `Hydrogen`, custom).
+    Open,
+    /// Third-party compatibility formats (`Kontakt`, `UVI`, `Toontrack`, `Ample`).
+    Compat,
 }
 
-define_formats! {
-    Kontakt => ("kontakt", "Kontakt"),
-    Uvi => ("uvi", "UVI"),
-    Sfz => ("sfz", "SFZ"),
-    Sf2 => ("sf2", "SoundFont 2"),
-    DecentSampler => ("decentsampler", "Decent Sampler"),
-    Hydrogen => ("hydrogen", "Hydrogen"),
-    Toontrack => ("toontrack", "Toontrack"),
-    Ample => ("ample", "Ample Sound"),
-    Native => ("native", "KONTRA Native"),
+/// Stable identifier for a sampler instrument format.
+///
+/// Built-in formats carry typed variants; dynamically registered open or
+/// third-party formats use [`FormatId::Custom`] paired with a [`FormatDescriptor`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum FormatId {
+    Kontakt,
+    Uvi,
+    Sfz,
+    Sf2,
+    DecentSampler,
+    Hydrogen,
+    Toontrack,
+    Ample,
+    Native,
+    /// Open slot for dynamically registered formats outside the built-in list.
+    Custom(u32),
+}
+
+impl FormatId {
+    /// Derives a deterministic [`FormatId::Custom`] token from an arbitrary format slug.
+    #[must_use]
+    pub const fn custom_from_slug(slug: &str) -> Self {
+        // 32-bit FNV-1a over ASCII lowercase bytes (slice pattern avoids indexing).
+        let mut rest = slug.as_bytes();
+        let mut h: u32 = 0x811c_9dc5;
+        while let [head, tail @ ..] = rest {
+            let b = head.to_ascii_lowercase();
+            h ^= b as u32;
+            h = h.wrapping_mul(0x0100_0193);
+            rest = tail;
+        }
+        Self::Custom(h)
+    }
+
+    /// Short lowercase identifier suitable for logs, CLI flags, and caches.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Kontakt => "kontakt",
+            Self::Uvi => "uvi",
+            Self::Sfz => "sfz",
+            Self::Sf2 => "sf2",
+            Self::DecentSampler => "decentsampler",
+            Self::Hydrogen => "hydrogen",
+            Self::Toontrack => "toontrack",
+            Self::Ample => "ample",
+            Self::Native => "native",
+            Self::Custom(_) => "custom",
+        }
+    }
+
+    /// Human-readable display label for browser tabs and diagnostics.
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Kontakt => "Kontakt",
+            Self::Uvi => "UVI",
+            Self::Sfz => "SFZ",
+            Self::Sf2 => "SoundFont 2",
+            Self::DecentSampler => "Decent Sampler",
+            Self::Hydrogen => "Hydrogen",
+            Self::Toontrack => "Toontrack",
+            Self::Ample => "Ample Sound",
+            Self::Native => "KONTRA Native",
+            Self::Custom(_) => "Custom",
+        }
+    }
+
+    /// Whether this format is native, open, or third-party compatibility.
+    #[must_use]
+    pub const fn category(self) -> FormatCategory {
+        match self {
+            Self::Native => FormatCategory::Native,
+            Self::Sfz | Self::Sf2 | Self::DecentSampler | Self::Hydrogen | Self::Custom(_) => {
+                FormatCategory::Open
+            }
+            Self::Kontakt | Self::Uvi | Self::Toontrack | Self::Ample => FormatCategory::Compat,
+        }
+    }
+
+    /// True when this format belongs to the open/native core (`kontra-core`).
+    #[must_use]
+    pub const fn is_core(self) -> bool {
+        !matches!(self.category(), FormatCategory::Compat)
+    }
+
+    /// Default file extensions (lowercase, without leading dot) for built-in formats.
+    #[must_use]
+    pub const fn default_extensions(self) -> &'static [&'static str] {
+        match self {
+            Self::Native => &["kontra"],
+            Self::Sfz => &["sfz"],
+            Self::Sf2 => &["sf2", "sf2p"],
+            Self::DecentSampler => &["dspreset", "dslibrary"],
+            Self::Hydrogen => &["xml", "h2drumkit"],
+            Self::Kontakt => &["nki", "nkm", "nkb", "nksn"],
+            Self::Uvi => &["ufs", "uvip", "uvim", "m5p"],
+            Self::Toontrack => &["s20", "sd3p"],
+            Self::Ample => &["ample"],
+            Self::Custom(_) => &[],
+        }
+    }
+}
+
+impl fmt::Display for FormatId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.display_name())
+    }
+}
+
+/// Self-describing metadata for a dynamically registered [`Format`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct FormatDescriptor {
+    pub id: FormatId,
+    pub slug: Cow<'static, str>,
+    pub display_name: Cow<'static, str>,
+    pub extensions: Vec<Cow<'static, str>>,
+    pub category: FormatCategory,
+    pub supports_scanning: bool,
+    pub supports_loading: bool,
+}
+
+impl FormatDescriptor {
+    /// Builds a descriptor with explicit slug, label, and category.
+    #[must_use]
+    pub fn new(
+        id: FormatId,
+        slug: impl Into<Cow<'static, str>>,
+        display_name: impl Into<Cow<'static, str>>,
+        category: FormatCategory,
+    ) -> Self {
+        Self {
+            id,
+            slug: slug.into(),
+            display_name: display_name.into(),
+            extensions: Vec::new(),
+            category,
+            supports_scanning: true,
+            supports_loading: true,
+        }
+    }
+
+    /// Builds a descriptor for an open custom format keyed by `slug`.
+    #[must_use]
+    pub fn custom(
+        slug: &'static str,
+        display_name: impl Into<Cow<'static, str>>,
+        extensions: &[&'static str],
+    ) -> Self {
+        Self::new(
+            FormatId::custom_from_slug(slug),
+            slug,
+            display_name,
+            FormatCategory::Open,
+        )
+        .with_static_extensions(extensions)
+    }
+
+    /// Default descriptor derived from a built-in [`FormatId`].
+    #[must_use]
+    pub fn for_id(id: FormatId) -> Self {
+        Self::new(id, id.as_str(), id.display_name(), id.category())
+            .with_static_extensions(id.default_extensions())
+    }
+
+    #[must_use]
+    pub fn with_static_extensions(mut self, exts: &[&'static str]) -> Self {
+        self.extensions = exts.iter().map(|&e| Cow::Borrowed(e)).collect();
+        self
+    }
+
+    #[must_use]
+    pub fn with_extensions<I, S>(mut self, exts: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<Cow<'static, str>>,
+    {
+        self.extensions = exts.into_iter().map(Into::into).collect();
+        self
+    }
+
+    #[must_use]
+    pub fn matches_extension(&self, ext: &str) -> bool {
+        self.extensions
+            .iter()
+            .any(|candidate| candidate.eq_ignore_ascii_case(ext))
+    }
 }
 
 /// How strongly a [`Format`] recognizes a given path and header prefix.
@@ -189,22 +349,138 @@ impl Confidence {
     }
 }
 
-/// Proprietary protection or licensing system guarding a container or preset.
-#[non_exhaustive]
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum ProtectionSystem {
-    PaceIlok,
-    NativeAccess,
-    Unknown(String),
+#[derive(Clone, Debug)]
+enum ProtectionRepr {
+    Static(&'static (&'static str, &'static str)),
+    Owned(Box<(String, String)>),
+}
+
+/// Open identifier for a protection or licensing system guarding a container or preset.
+///
+/// Core format code treats protection systems as open descriptors rather than a
+/// closed enum of proprietary vendors. Compatibility constants for common
+/// third-party DRM systems remain available for format-compat translators.
+///
+/// Compact 16-byte representation keeps [`FormatError`] small on the stack.
+#[derive(Clone, Debug)]
+pub struct ProtectionSystem(ProtectionRepr);
+
+impl ProtectionSystem {
+    /// Compatibility constant for PACE / iLok-protected containers.
+    #[allow(non_upper_case_globals)]
+    pub const PaceIlok: Self = Self(ProtectionRepr::Static(&("pace-ilok", "PACE / iLok")));
+
+    /// Compatibility constant for Native Access-protected containers.
+    #[allow(non_upper_case_globals)]
+    pub const NativeAccess: Self =
+        Self(ProtectionRepr::Static(&("native-access", "Native Access")));
+
+    /// Creates a protection system descriptor from a static `(id, display_name)` pair.
+    #[must_use]
+    pub const fn from_static(pair: &'static (&'static str, &'static str)) -> Self {
+        Self(ProtectionRepr::Static(pair))
+    }
+
+    /// Creates a protection system descriptor with explicit slug and display label.
+    #[must_use]
+    pub fn new(id: impl Into<String>, display_name: impl Into<String>) -> Self {
+        Self(ProtectionRepr::Owned(Box::new((
+            id.into(),
+            display_name.into(),
+        ))))
+    }
+
+    /// Creates a protection system descriptor from a human-readable name.
+    #[must_use]
+    pub fn named(name: impl Into<String>) -> Self {
+        let name = name.into();
+        let id = name.to_ascii_lowercase().replace(' ', "-");
+        Self(ProtectionRepr::Owned(Box::new((id, name))))
+    }
+
+    /// Compatibility constructor mirroring the historical `ProtectionSystem::Unknown(name)` variant.
+    #[allow(non_snake_case)]
+    #[must_use]
+    pub fn Unknown(name: String) -> Self {
+        Self::named(name)
+    }
+
+    /// Canonical lowercase identifier (e.g. `"pace-ilok"`, `"custom-drm"`).
+    #[must_use]
+    pub fn id(&self) -> &str {
+        match &self.0 {
+            ProtectionRepr::Static((id, _)) => id,
+            ProtectionRepr::Owned(pair) => pair.0.as_str(),
+        }
+    }
+
+    /// Human-readable label shown in browser diagnostics.
+    #[must_use]
+    pub fn display_name(&self) -> &str {
+        match &self.0 {
+            ProtectionRepr::Static((_, name)) => name,
+            ProtectionRepr::Owned(pair) => pair.1.as_str(),
+        }
+    }
+}
+
+impl PartialEq for ProtectionSystem {
+    fn eq(&self, other: &Self) -> bool {
+        self.id() == other.id() && self.display_name() == other.display_name()
+    }
+}
+
+impl Eq for ProtectionSystem {}
+
+impl PartialOrd for ProtectionSystem {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ProtectionSystem {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.id(), self.display_name()).cmp(&(other.id(), other.display_name()))
+    }
+}
+
+impl std::hash::Hash for ProtectionSystem {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.id().hash(state);
+        self.display_name().hash(state);
+    }
+}
+
+impl Serialize for ProtectionSystem {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Wire<'a> {
+            id: &'a str,
+            display_name: &'a str,
+        }
+        Wire {
+            id: self.id(),
+            display_name: self.display_name(),
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ProtectionSystem {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Wire {
+            id: String,
+            display_name: String,
+        }
+        let w = Wire::deserialize(deserializer)?;
+        Ok(Self::new(w.id, w.display_name))
+    }
 }
 
 impl fmt::Display for ProtectionSystem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::PaceIlok => f.write_str("PACE / iLok"),
-            Self::NativeAccess => f.write_str("Native Access"),
-            Self::Unknown(name) => f.write_str(name),
-        }
+        f.write_str(self.display_name())
     }
 }
 
@@ -480,6 +756,11 @@ impl<'a> LoadCx<'a> {
 /// Uniform contract implemented by each sampler format translator crate.
 pub trait Format: Send + Sync + 'static {
     fn id(&self) -> FormatId;
+    /// Self-describing metadata used for dynamic discovery, extension lookup,
+    /// and open vs. compatibility tier filtering.
+    fn descriptor(&self) -> FormatDescriptor {
+        FormatDescriptor::for_id(self.id())
+    }
     fn sniff(&self, path: &Path, head: &[u8]) -> Confidence;
     fn protection(&self, _path: &Path) -> Result<ProtectionStatus, FormatError> {
         Ok(ProtectionStatus::Open)
@@ -494,10 +775,17 @@ pub struct Registry {
     formats: Vec<Box<dyn Format>>,
 }
 
+/// Explicit alias emphasizing dynamic open format registration.
+pub type FormatRegistry = Registry;
+
 impl fmt::Debug for Registry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let ids: Vec<FormatId> = self.formats.iter().map(|fmt| fmt.id()).collect();
-        f.debug_struct("Registry").field("formats", &ids).finish()
+        let slugs: Vec<String> = self
+            .formats
+            .iter()
+            .map(|fmt| fmt.descriptor().slug.into_owned())
+            .collect();
+        f.debug_struct("Registry").field("formats", &slugs).finish()
     }
 }
 
@@ -512,9 +800,31 @@ impl Registry {
         self
     }
 
+    /// Registers a pre-boxed [`Format`] trait object dynamically.
+    pub fn register_boxed(&mut self, format: Box<dyn Format>) -> &mut Self {
+        self.formats.push(format);
+        self
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.formats.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.formats.is_empty()
+    }
+
     #[must_use]
     pub fn formats(&self) -> &[Box<dyn Format>] {
         &self.formats
+    }
+
+    /// Returns descriptors for every registered format in registration order.
+    #[must_use]
+    pub fn descriptors(&self) -> Vec<FormatDescriptor> {
+        self.formats.iter().map(|fmt| fmt.descriptor()).collect()
     }
 
     #[must_use]
@@ -522,6 +832,40 @@ impl Registry {
         self.formats
             .iter()
             .find(|fmt| fmt.id() == id)
+            .map(Box::as_ref)
+    }
+
+    /// Looks up a registered format by its descriptor slug (case-insensitive).
+    #[must_use]
+    pub fn by_slug(&self, slug: &str) -> Option<&dyn Format> {
+        self.formats
+            .iter()
+            .find(|fmt| fmt.descriptor().slug.eq_ignore_ascii_case(slug))
+            .map(Box::as_ref)
+    }
+
+    /// Looks up the first registered format advertising `ext` (without leading dot).
+    #[must_use]
+    pub fn by_extension(&self, ext: &str) -> Option<&dyn Format> {
+        self.formats
+            .iter()
+            .find(|fmt| fmt.descriptor().matches_extension(ext))
+            .map(Box::as_ref)
+    }
+
+    /// Iterates registered formats matching `category` (`Native`, `Open`, or `Compat`).
+    pub fn by_category(&self, category: FormatCategory) -> impl Iterator<Item = &dyn Format> {
+        self.formats
+            .iter()
+            .filter(move |fmt| fmt.descriptor().category == category)
+            .map(Box::as_ref)
+    }
+
+    /// Iterates registered core formats (`Native` and `Open`), excluding proprietary `Compat`.
+    pub fn core_formats(&self) -> impl Iterator<Item = &dyn Format> {
+        self.formats
+            .iter()
+            .filter(|fmt| fmt.descriptor().category != FormatCategory::Compat)
             .map(Box::as_ref)
     }
 
@@ -822,5 +1166,79 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn open_format_registry_registers_custom_format_without_vendor_list() {
+        struct CustomGigFormat;
+        impl Format for CustomGigFormat {
+            fn id(&self) -> FormatId {
+                FormatId::custom_from_slug("gig")
+            }
+
+            fn descriptor(&self) -> FormatDescriptor {
+                FormatDescriptor::custom("gig", "GigaSampler", &["gig"])
+            }
+
+            fn sniff(&self, path: &Path, head: &[u8]) -> Confidence {
+                let ext = path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("gig"));
+                let magic = head.starts_with(b"RIFF");
+                match (ext, magic) {
+                    (true, true) => Confidence::Exact,
+                    (true, false) => Confidence::Extension,
+                    _ => Confidence::None,
+                }
+            }
+
+            fn scan(&self, _root: &Path, _out: &mut dyn ScanSink) -> Result<(), FormatError> {
+                Ok(())
+            }
+
+            fn load(
+                &self,
+                entry: &EntryRef,
+                _cx: &mut LoadCx<'_>,
+            ) -> Result<ir::Instrument, FormatError> {
+                Ok(ir::Instrument {
+                    name: "gig-loaded".into(),
+                    source_path: Some(entry.full_path()),
+                    ..ir::Instrument::DEFAULT
+                })
+            }
+        }
+
+        let mut reg = FormatRegistry::new();
+        reg.register(StubFormat {
+            id: FormatId::Sfz,
+            ext: "sfz",
+            magic: b"<region>",
+            protected: false,
+        });
+        reg.register(StubFormat {
+            id: FormatId::Kontakt,
+            ext: "nki",
+            magic: b"KONT",
+            protected: false,
+        });
+        reg.register(CustomGigFormat);
+
+        assert_eq!(reg.len(), 3);
+        assert!(reg.by_slug("gig").is_some());
+        assert!(reg.by_extension("gig").is_some());
+        assert_eq!(reg.core_formats().count(), 2);
+        assert_eq!(reg.by_category(FormatCategory::Compat).count(), 1);
+
+        let custom_drm = ProtectionSystem::named("Hardware Key");
+        assert_eq!(custom_drm.id(), "hardware-key");
+        assert_eq!(custom_drm.to_string(), "Hardware Key");
+        assert_eq!(ProtectionSystem::PaceIlok.id(), "pace-ilok");
+        assert_eq!(ProtectionSystem::NativeAccess.id(), "native-access");
+        assert_eq!(
+            ProtectionSystem::new("pace-ilok", "PACE / iLok"),
+            ProtectionSystem::PaceIlok
+        );
+        assert!(std::mem::size_of::<ProtectionSystem>() <= 16);
     }
 }

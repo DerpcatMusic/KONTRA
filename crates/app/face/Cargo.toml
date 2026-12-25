@@ -10,7 +10,9 @@ workspace = true
 
 [dependencies]
 kontra-engine = { path = "../../engine/engine" }
+kontra-format-decentsampler = { path = "../../format/decentsampler" }
 kontra-format-kontakt = { path = "../../format/kontakt" }
+kontra-format-sfz = { path = "../../format/sfz" }
 kontra-format-toontrack = { path = "../../format/toontrack" }
 kontra-format-uvi = { path = "../../format/uvi" }
 kontra-ksp = { path = "../../script/ksp" }
@@ -25,3 +27,4 @@ serde_json = "1"
 [dev-dependencies]
 kontra-ui-pictures = { path = "../ui-pictures" }
 kontra-ui-view = { path = "../ui-view" }
+skrifa = "0.46.2"

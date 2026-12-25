@@ -2256,7 +2256,7 @@ mod parity_callbacks_and_widgets {
 
         // WaveView: all 7 colours + showPeak/showRms.
         let wv = by_name("WV");
-        let req = wv.uvi_wave_view_request.as_ref().expect("wave view");
+        let req = wv.wave_view_request.as_ref().expect("wave view");
         assert_eq!(req.colors.axis, Some(ui::Rgba::rgb(0x303030)));
         assert_eq!(req.colors.channel_separator, Some(ui::Rgba::rgb(0x404040)));
         assert_eq!(req.colors.high_wave, Some(ui::Rgba::rgb(0x5080ff)));

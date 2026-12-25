@@ -8,7 +8,10 @@ use kontra_ksp::{Cells, Control, ControlKind, FIRST_UI_ID, SYMBOL_BASE, Script};
 
 use crate::perf_view::{View, ViewControl};
 
+pub mod color;
+pub mod native;
 pub mod perf_view;
+pub mod registry;
 
 pub mod ample;
 pub mod decentsampler;
@@ -23,6 +26,17 @@ pub mod sfz;
 pub mod toontrack;
 mod waves;
 mod widget;
+
+/// Open/native core instrument faces (`native` Auto-Macro, `sfz`, `decentsampler`).
+pub mod core {
+    pub use crate::{decentsampler, native, sfz};
+}
+
+/// Third-party compatibility instrument faces (`kontakt`/`perf_view`/`komplete_ui`/`nks`, `lua`, `ample`, `toontrack`).
+pub mod compat {
+    pub use crate::{ample, komplete_ui, lua, nks, perf_view, toontrack};
+}
+
 pub use komplete_ui::{KompleteUiError, KuiNode, KuiValue, build_komplete_ui, parse_komplete_ui};
 use kontra_ui_model as ui;
 pub use looks::{LOOK, Looks};
@@ -30,6 +44,10 @@ pub use nks::{
     NksControlMeta, NksNavPageView, NksNavSlotView, NksNavSnapshot, NksParamStyle, NksParamType,
 };
 pub use picture::{Library, meta as picture_meta};
+pub use registry::{
+    CompatFaceDescriptor, DecentSamplerFaceProvider, FaceProvider, FaceRendererRegistry,
+    FaceRequest, FaceTier, NativeFaceProvider, SfzFaceProvider,
+};
 pub use waves::Waves;
 use widget::{Decl, widget};
 
@@ -451,12 +469,7 @@ pub fn picture_path(name: &str) -> String {
 
 /// KSP colours are `0xRRGGBB`, or `0xAARRGGBB` when the top byte is set.
 fn color(v: i32) -> ui::Rgba {
-    let v = v as u32;
-    let a = (v >> 24) as u8;
-    ui::Rgba {
-        a: if a == 0 { 255 } else { a },
-        ..ui::Rgba::rgb(v & 0xFF_FFFF)
-    }
+    crate::color::from_ksp_argb(v)
 }
 
 fn unit(n: i32) -> &'static str {

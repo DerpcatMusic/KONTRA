@@ -328,3 +328,44 @@ fn uvi_soundbank_folders_come_from_uvi_s_own_setting() {
     assert_eq!(discover::uvi_soundbank_folders(query), ["D:\\UVI & Co"]);
     std::fs::remove_dir_all(&prefix).unwrap();
 }
+
+#[test]
+fn core_discovery_registry_finds_open_formats_and_samples_without_compat_refs() {
+    let dir = tree(
+        "core-discovery-split",
+        &[
+            "Open/MyNative/Lead.kontra",
+            "Open/MySfz/Bass.sfz",
+            "Open/MySfz/Samples/bass.wav",
+            "Open/MyDecent/Keys.dspreset",
+            "Open/MySamples/Kick.wav",
+            "CompatOnly/KontaktLib/Library.nicnt",
+            "CompatOnly/KontaktLib/Instruments/Patch.nki",
+            "CompatOnly/UviBanks/Synth.ufs",
+        ],
+    );
+
+    let core = discover::DiscoveryRegistry::core();
+    assert_eq!(core.providers().len(), 1);
+    assert_eq!(core.providers()[0].tier(), discover::DiscoveryTier::Core);
+    assert!(core.player_executables().is_empty());
+
+    let found = core.walk_roots(
+        std::slice::from_ref(&dir),
+        discover::Limits::default(),
+        &Progress::default(),
+    );
+    let paths: Vec<PathBuf> = found.into_iter().map(|r| r.path).collect();
+    assert!(
+        paths.iter().any(|p| p.starts_with(dir.join("Open"))),
+        "core discovery must find open/native libraries and sample folders: {paths:?}"
+    );
+    assert!(
+        !paths.iter().any(|p| p.starts_with(dir.join("CompatOnly"))),
+        "core discovery must ignore proprietary Kontakt/UVI-only folders: {paths:?}"
+    );
+
+    let full = discover::DiscoveryRegistry::full();
+    assert_eq!(full.providers().len(), 2);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

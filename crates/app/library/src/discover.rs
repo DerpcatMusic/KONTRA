@@ -9,7 +9,10 @@ use std::sync::atomic::Ordering;
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::Instant;
 
-use crate::{AUDIO, BANKS, MONOLITHS, PRESETS, Progress, Root, lock, unescape_xml};
+use crate::{
+    AUDIO, BANKS, CORE_AUDIO, CORE_BANKS, CORE_PRESETS, MONOLITHS, PRESETS, Progress, Root, lock,
+    unescape_xml,
+};
 
 // ---------------------------------------------------------------------------
 // The parallel walk.
@@ -1064,31 +1067,306 @@ pub fn flatpak_hint(path: &Path, app: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// Pluggable library discovery providers (core vs. compat).
+
+/// Whether a discovery provider scans open/native core formats or third-party compat ecosystems.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DiscoveryTier {
+    /// Native `.kontra`, open formats (`SFZ`, `SF2`, `DecentSampler`, `Hydrogen`), and sample folders.
+    Core,
+    /// Third-party compatibility ecosystems (Kontakt/Native Access, UVI, Toontrack, Wine prefixes).
+    Compat,
+}
+
+/// Pluggable discovery backend that locates library roots on the host machine.
+pub trait LibraryDiscoveryProvider: Send + Sync + 'static {
+    /// Short stable identifier for diagnostics (e.g. `"core"`, `"compat"`).
+    fn name(&self) -> &'static str;
+    /// Open core vs. third-party compatibility tier.
+    fn tier(&self) -> DiscoveryTier;
+    /// Well-known or OS-registered roots found without walking the filesystem.
+    fn registered_roots(&self) -> Vec<Root>;
+    /// Discovers library roots by walking `starts` within `limits`.
+    fn walk_roots(&self, _starts: &[PathBuf], _limits: Limits, _progress: &Progress) -> Vec<Root> {
+        Vec::new()
+    }
+    /// Installed external player executables (compat providers only).
+    fn player_executables(&self) -> Vec<PathBuf> {
+        Vec::new()
+    }
+}
+
+/// Open/native discovery provider: finds `.kontra`, `SFZ`, `SF2`, `DecentSampler`,
+/// `Hydrogen`, and audio sample folders with zero Kontakt/UVI/OS-registry coupling.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CoreDiscoveryProvider;
+
+impl CoreDiscoveryProvider {
+    /// Walks `starts` for open/native instruments and sample folders (no `.nicnt`/`.nkr`/`.ufs`).
+    #[must_use]
+    pub fn walk_open(starts: &[PathBuf], limits: Limits, progress: &Progress) -> Vec<Hit> {
+        let starts: Vec<PathBuf> = starts.iter().filter(|p| p.is_dir()).cloned().collect();
+        let visited = Mutex::new(HashSet::new());
+        let hits = Mutex::new(Vec::new());
+        let seen = std::sync::atomic::AtomicUsize::new(0);
+        par_walk(
+            starts.into_iter().map(|dir| (dir, 0usize)).collect(),
+            threads(),
+            |(dir, depth)| {
+                if progress.canceled()
+                    || limits.deadline.is_some_and(|t| Instant::now() >= t)
+                    || limits
+                        .folders
+                        .is_some_and(|n| seen.load(Ordering::Relaxed) >= n)
+                {
+                    return Vec::new();
+                }
+                let Ok(canonical) = std::fs::canonicalize(&dir) else {
+                    return Vec::new();
+                };
+                if !lock(&visited).insert(canonical) {
+                    return Vec::new();
+                }
+                seen.fetch_add(1, Ordering::Relaxed);
+                let Ok(entries) = std::fs::read_dir(&dir) else {
+                    return Vec::new();
+                };
+                let (mut presets, mut banks, mut audio) = (0usize, 0usize, 0usize);
+                let mut has_samples_dir = false;
+                let mut subdirs = Vec::new();
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().to_lowercase();
+                    if name.starts_with('.') {
+                        continue;
+                    }
+                    let Ok(kind) = entry.file_type() else {
+                        continue;
+                    };
+                    if kind.is_dir() {
+                        if name == "samples" {
+                            has_samples_dir = true;
+                        }
+                        if !JUNK.contains(&name.as_str()) {
+                            subdirs.push(entry.path());
+                        }
+                    } else if kind.is_file() {
+                        if name == "drumkit.xml" {
+                            presets += 1;
+                            continue;
+                        }
+                        let e = Path::new(&name)
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .unwrap_or("");
+                        if CORE_PRESETS.contains(&e) {
+                            presets += 1;
+                        } else if CORE_BANKS.contains(&e) {
+                            banks += 1;
+                        } else if CORE_AUDIO.contains(&e) {
+                            audio += 1;
+                        }
+                    }
+                }
+                let hit =
+                    presets > 0 || banks > 0 || (audio > 0 && depth > 0 && subdirs.is_empty());
+                if hit {
+                    let standalone = (presets > 0 && has_samples_dir)
+                        || banks > 0
+                        || (presets == 0 && audio > 0);
+                    lock(&hits).push(Hit { dir, standalone });
+                    return Vec::new();
+                }
+                if limits.depth.is_some_and(|d| depth >= d) {
+                    return Vec::new();
+                }
+                subdirs.sort();
+                subdirs.into_iter().rev().map(|d| (d, depth + 1)).collect()
+            },
+        );
+        let mut hits = hits.into_inner().unwrap_or_else(PoisonError::into_inner);
+        hits.sort();
+        hits.dedup();
+        hits
+    }
+}
+
+impl LibraryDiscoveryProvider for CoreDiscoveryProvider {
+    fn name(&self) -> &'static str {
+        "core"
+    }
+
+    fn tier(&self) -> DiscoveryTier {
+        DiscoveryTier::Core
+    }
+
+    fn registered_roots(&self) -> Vec<Root> {
+        let mut out = Vec::new();
+        if let Some(home) = dirs::home_dir() {
+            for rel in [
+                "Music/KONTRA",
+                "Documents/KONTRA",
+                "Music/SFZ",
+                "Music/SoundFonts",
+                "Music/DecentSampler",
+                "Music/Samples",
+            ] {
+                let candidate = home.join(rel);
+                if candidate.is_dir() {
+                    out.push(Root {
+                        path: candidate,
+                        single: false,
+                        auto: true,
+                    });
+                }
+            }
+        }
+        finalize_roots(out)
+    }
+
+    fn walk_roots(&self, starts: &[PathBuf], limits: Limits, progress: &Progress) -> Vec<Root> {
+        let hits = Self::walk_open(starts, limits, progress);
+        group(&hits, starts)
+    }
+}
+
+/// Third-party compatibility discovery provider: Kontakt/Native Access OS
+/// registry, Service Center XMLs, `.nicnt`/`.nkr`, Wine prefixes, UVI prefs,
+/// and Toontrack SDX folders.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CompatDiscoveryProvider;
+
+impl LibraryDiscoveryProvider for CompatDiscoveryProvider {
+    fn name(&self) -> &'static str {
+        "compat"
+    }
+
+    fn tier(&self) -> DiscoveryTier {
+        DiscoveryTier::Compat
+    }
+
+    fn registered_roots(&self) -> Vec<Root> {
+        registered()
+            .into_iter()
+            .map(|path| Root {
+                path,
+                single: false,
+                auto: true,
+            })
+            .collect()
+    }
+
+    fn walk_roots(&self, starts: &[PathBuf], limits: Limits, progress: &Progress) -> Vec<Root> {
+        let hits = walk(starts, limits, progress);
+        group(&hits, starts)
+    }
+
+    fn player_executables(&self) -> Vec<PathBuf> {
+        crate::kontakt::candidates()
+    }
+}
+
+/// Composable registry of [`LibraryDiscoveryProvider`]s.
+///
+/// Use [`DiscoveryRegistry::core`] for a clean open/native sampler build with
+/// zero Kontakt/UVI/OS-registry scanning, or [`DiscoveryRegistry::full`] for
+/// full compatibility discovery.
+#[derive(Default)]
+pub struct DiscoveryRegistry {
+    providers: Vec<Box<dyn LibraryDiscoveryProvider>>,
+}
+
+impl DiscoveryRegistry {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registry containing only open/native discovery ([`CoreDiscoveryProvider`]).
+    #[must_use]
+    pub fn core() -> Self {
+        let mut reg = Self::new();
+        reg.register(CoreDiscoveryProvider);
+        reg
+    }
+
+    /// Registry containing both core and third-party compat discovery providers.
+    #[must_use]
+    pub fn full() -> Self {
+        let mut reg = Self::core();
+        reg.register(CompatDiscoveryProvider);
+        reg
+    }
+
+    pub fn register<P: LibraryDiscoveryProvider>(&mut self, provider: P) -> &mut Self {
+        self.providers.push(Box::new(provider));
+        self
+    }
+
+    #[must_use]
+    pub fn providers(&self) -> &[Box<dyn LibraryDiscoveryProvider>] {
+        &self.providers
+    }
+
+    #[must_use]
+    pub fn registered_roots(&self) -> Vec<Root> {
+        let mut out = Vec::new();
+        for p in &self.providers {
+            out.extend(p.registered_roots());
+        }
+        finalize_roots(out)
+    }
+
+    #[must_use]
+    pub fn walk_roots(&self, starts: &[PathBuf], limits: Limits, progress: &Progress) -> Vec<Root> {
+        let mut out = Vec::new();
+        for p in &self.providers {
+            if progress.canceled() {
+                return Vec::new();
+            }
+            out.extend(p.walk_roots(starts, limits, progress));
+        }
+        finalize_roots(out)
+    }
+
+    #[must_use]
+    pub fn quick(&self, progress: &Progress) -> Vec<Root> {
+        let starts = starts();
+        let limits = Limits {
+            depth: Some(3),
+            deadline: Some(Instant::now() + std::time::Duration::from_millis(1500)),
+            folders: Some(40_000),
+        };
+        let walked = self.walk_roots(&starts, limits, progress);
+        if progress.canceled() {
+            return Vec::new();
+        }
+        let mut roots = self.registered_roots();
+        roots.extend(walked);
+        finalize_roots(roots)
+    }
+
+    #[must_use]
+    pub fn player_executables(&self) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for p in &self.providers {
+            for exe in p.player_executables() {
+                if seen.insert(crate::path_identity(&exe)) {
+                    out.push(exe);
+                }
+            }
+        }
+        out
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Putting it together.
 
 /// Roots found without asking: registrations + shallow walk (depth 3, 1.5s, 40k folders).
 #[must_use]
 pub fn quick(progress: &Progress) -> Vec<Root> {
-    let starts = starts();
-    let limits = Limits {
-        depth: Some(3),
-        deadline: Some(Instant::now() + std::time::Duration::from_millis(1500)),
-        folders: Some(40_000),
-    };
-    let hits = walk(&starts, limits, &Progress::default());
-    if progress.canceled() {
-        return Vec::new();
-    }
-    let mut roots: Vec<Root> = registered()
-        .into_iter()
-        .map(|path| Root {
-            path,
-            single: false,
-            auto: true,
-        })
-        .collect();
-    roots.extend(group(&hits, &starts));
-    finalize_roots(roots)
+    DiscoveryRegistry::full().quick(progress)
 }
 
 /// The whole machine, walked with no limit; cancel it through `progress`.

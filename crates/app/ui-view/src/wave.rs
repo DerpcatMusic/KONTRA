@@ -109,7 +109,7 @@ pub(super) struct Look {
 impl Look {
     pub(super) fn of(w: &model::Widget) -> Self {
         let c = &w.colors;
-        let uvi = w.uvi_wave_view_request.as_ref().map(|r| &r.colors);
+        let uvi = w.wave_view_request.as_ref().map(|r| &r.colors);
         Self {
             table: match w.kind {
                 model::Kind::Wavetable { three_d, parallax } => Some((three_d, parallax)),
@@ -429,13 +429,13 @@ pub(super) fn cursor(
 /// Renders UVI `WaveView` chrome (background/axis when no peaks are loaded yet,
 /// plus optional manual sample name caption) from `req`.
 pub(super) fn uvi_overlay(
-    req: &model::UviWaveViewRequest,
+    req: &model::WaveViewRequest,
     bg: Option<model::Rgba>,
     has_peaks: bool,
     (w, h, scale): (f64, f64, f64),
 ) -> Vec<El> {
     let mut els = Vec::new();
-    if matches!(req.sample, model::UviWaveViewSample::Cleared) {
+    if matches!(req.sample, model::WaveViewSample::Cleared) {
         return els;
     }
     if !has_peaks {
@@ -452,7 +452,7 @@ pub(super) fn uvi_overlay(
             ((h - line_h) * 0.5).max(0.0) as f32,
         ));
     }
-    if let model::UviWaveViewSample::Manual(path) = &req.sample
+    if let model::WaveViewSample::Manual(path) = &req.sample
         && !path.is_empty()
     {
         let label = path.rsplit(['/', '\\']).next().unwrap_or(path);

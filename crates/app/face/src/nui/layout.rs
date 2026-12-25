@@ -2,8 +2,6 @@
 //! into widgets the renderer already draws. A node's modifiers wrap it from
 //! the inside out; each component instance's root is recorded as a [`Slot`].
 
-use std::sync::LazyLock;
-
 use kontra_lua::nui::{Node, Prop};
 use kontra_ui_model as ui;
 
@@ -319,181 +317,64 @@ fn measure(bld: &mut Builder<'_>, n: &Node, k: usize, room: Size, env: Env) -> S
     }
 }
 
-const NOTO_SANS: &[u8] = include_bytes!("../../../../../assets/NotoSans.ttf");
-
-struct NotoMetrics {
-    upem: f64,
-    num_hmetrics: usize,
-    hmtx_off: usize,
-    cmap_f4_off: Option<usize>,
-    cmap_f12_off: Option<usize>,
-    ascii: [f64; 128],
-}
-
-impl NotoMetrics {
-    fn u16(data: &[u8], off: usize) -> Option<u16> {
-        let bytes: [u8; 2] = data.get(off..off + 2)?.try_into().ok()?;
-        Some(u16::from_be_bytes(bytes))
-    }
-
-    fn i16(data: &[u8], off: usize) -> Option<i16> {
-        let bytes: [u8; 2] = data.get(off..off + 2)?.try_into().ok()?;
-        Some(i16::from_be_bytes(bytes))
-    }
-
-    fn u32(data: &[u8], off: usize) -> Option<u32> {
-        let bytes: [u8; 4] = data.get(off..off + 4)?.try_into().ok()?;
-        Some(u32::from_be_bytes(bytes))
-    }
-
-    fn parse(data: &[u8]) -> Option<Self> {
-        let num_tables = usize::from(Self::u16(data, 4)?);
-        let mut head = None;
-        let mut hhea = None;
-        let mut hmtx = None;
-        let mut cmap = None;
-        for i in 0..num_tables {
-            let rec = 12 + i * 16;
-            let tag = data.get(rec..rec + 4)?;
-            let off = usize::try_from(Self::u32(data, rec + 8)?).ok()?;
-            match tag {
-                b"head" => head = Some(off),
-                b"hhea" => hhea = Some(off),
-                b"hmtx" => hmtx = Some(off),
-                b"cmap" => cmap = Some(off),
-                _ => {}
-            }
-        }
-        let upem = f64::from(Self::u16(data, head? + 18)?);
-        if upem <= 0.0 {
-            return None;
-        }
-        let num_hmetrics = usize::from(Self::u16(data, hhea? + 34)?);
-        if num_hmetrics == 0 {
-            return None;
-        }
-        let hmtx_off = hmtx?;
-        let cmap_off = cmap?;
-        let nsub = usize::from(Self::u16(data, cmap_off + 2)?);
-        let (mut cmap_f4_off, mut cmap_f12_off) = (None, None);
-        for i in 0..nsub {
-            let sub_rel = usize::try_from(Self::u32(data, cmap_off + 8 + i * 8)?).ok()?;
-            let sub = cmap_off + sub_rel;
-            match Self::u16(data, sub)? {
-                4 if cmap_f4_off.is_none() => cmap_f4_off = Some(sub),
-                12 if cmap_f12_off.is_none() => cmap_f12_off = Some(sub),
-                _ => {}
-            }
-        }
-        let mut metrics = Self {
-            upem,
-            num_hmetrics,
-            hmtx_off,
-            cmap_f4_off,
-            cmap_f12_off,
-            ascii: [0.56; 128],
-        };
-        let ascii = std::array::from_fn(|code| metrics.lookup_advance_em(code as u32));
-        metrics.ascii = ascii;
-        Some(metrics)
-    }
-
-    fn glyph_id_f4(&self, cp: u16) -> Option<u16> {
-        let f4 = self.cmap_f4_off?;
-        let seg_count = usize::from(Self::u16(NOTO_SANS, f4 + 6)?) / 2;
-        let end_base = f4 + 14;
-        let start_base = end_base + 2 * seg_count + 2;
-        let delta_base = start_base + 2 * seg_count;
-        let ro_base = delta_base + 2 * seg_count;
-        // Binary search end_codes for the first segment with end_code >= cp.
-        let (mut lo, mut hi) = (0usize, seg_count);
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let end = Self::u16(NOTO_SANS, end_base + mid * 2)?;
-            if end < cp {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        if lo >= seg_count {
-            return Some(0);
-        }
-        let start = Self::u16(NOTO_SANS, start_base + lo * 2)?;
-        if cp < start {
-            return Some(0);
-        }
-        let delta = Self::i16(NOTO_SANS, delta_base + lo * 2)?;
-        let ro = usize::from(Self::u16(NOTO_SANS, ro_base + lo * 2)?);
-        if ro == 0 {
-            Some(cp.wrapping_add_signed(delta))
-        } else {
-            let addr = ro_base + lo * 2 + ro + usize::from(cp - start) * 2;
-            let g = Self::u16(NOTO_SANS, addr)?;
-            Some(if g == 0 {
-                0
-            } else {
-                g.wrapping_add_signed(delta)
-            })
-        }
-    }
-
-    fn glyph_id_f12(&self, cp: u32) -> Option<u32> {
-        let f12 = self.cmap_f12_off?;
-        let n_groups = usize::try_from(Self::u32(NOTO_SANS, f12 + 12)?).ok()?;
-        let base = f12 + 16;
-        let (mut lo, mut hi) = (0usize, n_groups);
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let end = Self::u32(NOTO_SANS, base + mid * 12 + 4)?;
-            if end < cp {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        if lo >= n_groups {
-            return Some(0);
-        }
-        let start = Self::u32(NOTO_SANS, base + lo * 12)?;
-        if cp < start {
-            return Some(0);
-        }
-        let start_gid = Self::u32(NOTO_SANS, base + lo * 12 + 8)?;
-        Some(start_gid + (cp - start))
-    }
-
-    fn lookup_advance_em(&self, cp: u32) -> f64 {
-        let gid = u16::try_from(cp)
-            .ok()
-            .and_then(|bmp| self.glyph_id_f4(bmp).map(u32::from))
-            .or_else(|| self.glyph_id_f12(cp))
-            .unwrap_or(0) as usize;
-        let idx = gid.min(self.num_hmetrics - 1);
-        let adv = Self::u16(NOTO_SANS, self.hmtx_off + idx * 4).unwrap_or(600);
-        f64::from(adv) / self.upem
-    }
-
-    fn advance_em(&self, c: char) -> f64 {
-        let cp = c as u32;
-        if let Some(&w) = self.ascii.get(cp as usize) {
-            w
-        } else {
-            self.lookup_advance_em(cp)
-        }
-    }
-}
-
-static NOTO_METRICS: LazyLock<Option<NotoMetrics>> =
-    LazyLock::new(|| NotoMetrics::parse(NOTO_SANS));
+/// Exact unscaled Noto Sans glyph advance widths (in thousandths of an em,
+/// `unitsPerEm = 1000`) for ASCII `0..128`, verified against `assets/NotoSans.ttf`
+/// via `skrifa` in unit tests so `kontra-face` never embeds a duplicate 2 MB TTF.
+const NOTO_ASCII_ADVANCE_MILLE: [u16; 128] = [
+    0, 600, 600, 600, 600, 600, 600, 600, 600, 600, 600, 600, 600, 260, 600, 600, 600, 600, 600,
+    600, 600, 600, 600, 600, 600, 600, 600, 600, 600, 600, 600, 600, 260, 269, 408, 646, 572, 831,
+    732, 225, 300, 300, 551, 572, 268, 322, 268, 372, 572, 572, 572, 572, 572, 572, 572, 572, 572,
+    572, 268, 268, 572, 572, 572, 434, 899, 639, 650, 632, 730, 556, 519, 728, 741, 339, 273, 619,
+    524, 907, 760, 781, 605, 781, 622, 549, 556, 731, 600, 930, 586, 566, 572, 329, 372, 329, 572,
+    444, 281, 561, 615, 480, 615, 564, 344, 615, 618, 258, 258, 534, 258, 935, 618, 605, 615, 615,
+    413, 479, 361, 618, 508, 786, 529, 510, 470, 380, 551, 380, 572, 600,
+];
 
 fn char_advance_em(c: char) -> f64 {
-    if let Some(m) = NOTO_METRICS.as_ref() {
-        m.advance_em(c)
-    } else if c.is_ascii() {
-        0.56
-    } else {
-        0.65
+    if let Some(&mille) = NOTO_ASCII_ADVANCE_MILLE.get(c as usize) {
+        return f64::from(mille) / 1000.0;
+    }
+    match c {
+        '·' => 0.268,
+        '–' => 0.500,
+        '—' => 1.000,
+        '…' => 0.791,
+        '°' => 0.428,
+        '±' | '×' | '÷' => 0.572,
+        'µ' => 0.623,
+        '™' => 0.773,
+        '©' | '®' => 0.832,
+        _ => 0.65,
+    }
+}
+
+#[cfg(test)]
+mod noto_metrics_tests {
+    use super::*;
+    use skrifa::instance::{LocationRef, Size};
+    use skrifa::metrics::GlyphMetrics;
+    use skrifa::{FontRef, MetadataProvider};
+
+    #[test]
+    fn ascii_advance_table_matches_skrifa_noto_sans_exactly() {
+        let bytes = include_bytes!("../../../../../assets/NotoSans.ttf");
+        let face = FontRef::new(bytes).expect("parse NotoSans.ttf");
+        let metrics = GlyphMetrics::new(&face, Size::unscaled(), LocationRef::default());
+        let charmap = face.charmap();
+        let upem = f64::from(
+            face.metrics(Size::unscaled(), LocationRef::default())
+                .units_per_em,
+        );
+        for cp in 0u8..128 {
+            let c = char::from(cp);
+            let gid = charmap.map(c).unwrap_or_default();
+            let expected = f64::from(metrics.advance_width(gid).unwrap_or(600.0)) / upem;
+            let actual = char_advance_em(c);
+            assert!(
+                (actual - expected).abs() < 1e-6,
+                "ASCII {cp} ({c:?}): table {actual} != skrifa {expected}"
+            );
+        }
     }
 }
 

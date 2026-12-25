@@ -85,43 +85,7 @@ const DEFAULT_BG: ui::Rgba = ui::Rgba::rgb(0x1E_21_26);
 /// Parses a DecentSampler ARGB/RGB hex or named colour (`FF112233`, `#112233`, `"white"`).
 #[must_use]
 pub fn parse_color(raw: &str) -> Option<ui::Rgba> {
-    let s = raw.trim();
-    if s.is_empty() {
-        return None;
-    }
-    let named = match s.to_ascii_lowercase().as_str() {
-        "black" => Some(0xFF00_0000u32),
-        "white" => Some(0xFFFF_FFFF),
-        "red" => Some(0xFFFF_0000),
-        "green" => Some(0xFF00_FF00),
-        "blue" => Some(0xFF00_00FF),
-        "yellow" => Some(0xFFFF_FF00),
-        "orange" => Some(0xFFFF_A500),
-        "grey" | "gray" => Some(0xFF80_8080),
-        "transparent" | "none" => Some(0x0000_0000),
-        _ => None,
-    };
-    if let Some(argb) = named {
-        return Some(ui::Rgba {
-            a: (argb >> 24) as u8,
-            ..ui::Rgba::rgb(argb & 0xFF_FFFF)
-        });
-    }
-    let hex = s
-        .strip_prefix('#')
-        .or_else(|| s.strip_prefix("0x"))
-        .or_else(|| s.strip_prefix("0X"))
-        .unwrap_or(s);
-    match hex.len() {
-        6 => u32::from_str_radix(hex, 16).ok().map(ui::Rgba::rgb),
-        8 => u32::from_str_radix(hex, 16).ok().map(|v| ui::Rgba {
-            a: (v >> 24) as u8,
-            r: (v >> 16) as u8,
-            g: (v >> 8) as u8,
-            b: v as u8,
-        }),
-        _ => None,
-    }
+    crate::color::parse_color(raw)
 }
 
 fn parse_align(raw: Option<&str>) -> ui::Align {
@@ -151,6 +115,118 @@ fn clean_path(raw: &str) -> Option<String> {
         return None;
     }
     Some(normalized)
+}
+
+/// Converts a parsed DecentSampler `<ui>` specification into a [`ui::Interface`].
+#[must_use]
+pub fn from_ui_spec(
+    spec: &kontra_format_decentsampler::ui::UiSpec,
+    meta: &dyn Fn(&str) -> Option<ui::ImageMeta>,
+) -> ui::Interface {
+    use kontra_format_decentsampler::ui as ds_ui;
+
+    let map_binding = |bindings: &[ds_ui::UiBinding]| -> Option<ui::ParamBinding> {
+        let resolved = bindings.iter().find_map(|b| b.resolved)?;
+        let map = match resolved.map {
+            ds_ui::BindingMap::Direct => ui::ParamMap::Direct,
+            ds_ui::BindingMap::Linear { min, max } => ui::ParamMap::Linear { min, max },
+            ds_ui::BindingMap::Exponential { min, max } => ui::ParamMap::Exponential { min, max },
+        };
+        Some(ui::ParamBinding::with_map(
+            resolved.scope,
+            resolved.addr,
+            map,
+        ))
+    };
+
+    let face_spec = FaceSpec {
+        width: spec.width,
+        height: spec.height,
+        bg_image: spec.bg_image.clone(),
+        bg_color: spec.bg_color.clone(),
+        tabs: spec
+            .tabs
+            .iter()
+            .map(|tab| FaceTab {
+                name: tab.name.clone(),
+                bg_image: tab.bg_image.clone(),
+                bg_color: tab.bg_color.clone(),
+                controls: tab
+                    .controls
+                    .iter()
+                    .map(|c| {
+                        let (kind, fallback_binding) = match &c.kind {
+                            ds_ui::ControlKind::LabeledKnob => (FaceKind::LabeledKnob, None),
+                            ds_ui::ControlKind::Knob => (FaceKind::Knob, None),
+                            ds_ui::ControlKind::Slider { vertical } => (
+                                FaceKind::Slider {
+                                    vertical: *vertical,
+                                },
+                                None,
+                            ),
+                            ds_ui::ControlKind::Button { states } => {
+                                let fb = states.iter().find_map(|s| map_binding(&s.bindings));
+                                let f_states = states
+                                    .iter()
+                                    .map(|s| FaceButtonState {
+                                        name: s.name.clone(),
+                                        main_image: s.main_image.clone(),
+                                        hover_image: s.hover_image.clone(),
+                                        click_image: s.click_image.clone(),
+                                    })
+                                    .collect();
+                                (FaceKind::Button { states: f_states }, fb)
+                            }
+                            ds_ui::ControlKind::Menu { options } => {
+                                let fb = options.iter().find_map(|o| map_binding(&o.bindings));
+                                let names = options.iter().map(|o| o.name.clone()).collect();
+                                (FaceKind::Menu { options: names }, fb)
+                            }
+                            ds_ui::ControlKind::Label => (FaceKind::Label, None),
+                            ds_ui::ControlKind::Image => (FaceKind::Image, None),
+                        };
+                        let unit = match c.value_type {
+                            ds_ui::ValueType::Percent => "Percent".to_owned(),
+                            ds_ui::ValueType::Note => "MidiKey".to_owned(),
+                            _ => String::new(),
+                        };
+                        FaceControl {
+                            id: c.id.clone(),
+                            label: c.label.clone(),
+                            kind,
+                            rect: c.rect,
+                            min: c.min,
+                            max: c.max,
+                            value: c.value,
+                            integer: c.value_type == ds_ui::ValueType::Integer,
+                            unit,
+                            text_color: c.text_color.clone(),
+                            text_size: c.text_size,
+                            h_align: c.h_align.clone(),
+                            track_fg: c.track_fg.clone(),
+                            track_bg: c.track_bg.clone(),
+                            image: c.image.clone(),
+                            hover_image: c.hover_image.clone(),
+                            click_image: c.click_image.clone(),
+                            skin_frames: c.skin_frames,
+                            skin_horizontal: c.skin_horizontal,
+                            binding: map_binding(&c.bindings).or(fallback_binding),
+                        }
+                    })
+                    .collect(),
+            })
+            .collect(),
+        keyboard: spec
+            .keyboard
+            .iter()
+            .map(|k| FaceKeyColor {
+                lo_note: k.lo_note,
+                hi_note: k.hi_note,
+                color: k.color.clone(),
+            })
+            .collect(),
+    };
+    build(&face_spec, meta)
 }
 
 /// Builds a [`kontra_ui_model::Interface`] from a parsed DecentSampler [`FaceSpec`].

@@ -1506,7 +1506,9 @@ name = "kontra-face"
 version = "0.0.0"
 dependencies = [
  "kontra-engine",
+ "kontra-format-decentsampler",
  "kontra-format-kontakt",
+ "kontra-format-sfz",
  "kontra-format-toontrack",
  "kontra-format-uvi",
  "kontra-ksp",
@@ -1519,6 +1521,7 @@ dependencies = [
  "moose-dsp",
  "png",
  "serde_json",
+ "skrifa",
 ]
 
 [[package]]
@@ -1928,6 +1931,8 @@ version = "0.0.0"
 dependencies = [
  "kontra-ir",
  "moose-dsp",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

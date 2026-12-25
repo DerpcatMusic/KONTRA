@@ -28,6 +28,21 @@ const TEXT_MUTED: ui::Rgba = ui::Rgba::rgb(0x98_A2_B3);
 const ACCENT_CYAN: ui::Rgba = ui::Rgba::rgb(0x4F_C3_F7);
 const ACCENT_AMBER: ui::Rgba = ui::Rgba::rgb(0xF5_A6_23);
 
+/// Synthesizes a compact interactive CC control rack [`ui::Interface`] directly
+/// from parsed SFZ `<control>` opcodes (`label_ccN` / `set_ccN`).
+#[must_use]
+pub fn from_controls(title: &str, controls: &[kontra_format_sfz::ControlSpec]) -> ui::Interface {
+    let face_controls: Vec<SfzControl> = controls
+        .iter()
+        .map(|c| SfzControl {
+            cc: c.cc,
+            label: c.label.clone(),
+            initial: c.initial,
+        })
+        .collect();
+    build(title, &face_controls)
+}
+
 /// Synthesizes a compact interactive CC control rack [`ui::Interface`] for an
 /// SFZ instrument.
 #[must_use]

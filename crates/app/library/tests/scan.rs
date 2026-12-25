@@ -1159,3 +1159,53 @@ fn combined_presets_ignores_png_artwork_and_loads_sd3p_as_regular_preset() {
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn distinguishes_open_formats_kontra_sfz_sf2_decentsampler_hydrogen_and_sample_folders() {
+    let dir = tree(
+        "open-formats",
+        &[
+            ("NativeLib/Pad.kontra", ""),
+            ("SfzStrings/Violins.sfz", "<region>"),
+            ("SfzStrings/Samples/vln.wav", "RIFF"),
+            ("Grand.sf2", "000:000 Grand Piano.sf2p"),
+            ("DecentPiano/Piano.dspreset", "<DecentSampler/>"),
+            ("H2Kit/drumkit.xml", "<drumkit_info/>"),
+            ("DrumOneShots/Kick.wav", "RIFF"),
+            ("DrumOneShots/Snare.flac", "fLaC"),
+        ],
+    );
+    let catalog = run(&[root(&dir)], &mut Cache::default());
+    let format_of = |rel: &str| {
+        catalog
+            .libraries
+            .iter()
+            .find(|l| l.dir == dir.join(rel))
+            .map(|l| l.format)
+    };
+    assert_eq!(format_of("NativeLib"), Some(Format::Kontra));
+    assert_eq!(format_of("SfzStrings"), Some(Format::Sfz));
+    assert_eq!(format_of("Grand.sf2"), Some(Format::Sf2));
+    assert_eq!(format_of("DecentPiano"), Some(Format::DecentSampler));
+    assert_eq!(format_of("H2Kit"), Some(Format::Hydrogen));
+
+    // Sample-only folders scan cleanly via scan_sample_folder and single-root add.
+    let samples = kontra_library::scan_sample_folder(&dir.join("DrumOneShots"))
+        .expect("sample folder must scan");
+    assert_eq!(samples.format, Format::Samples);
+    assert!(samples.format.is_core());
+    assert_eq!(samples.presets.len(), 2);
+
+    let single_catalog = run(
+        &[Root {
+            path: dir.join("DrumOneShots"),
+            single: true,
+            auto: false,
+        }],
+        &mut Cache::default(),
+    );
+    assert_eq!(single_catalog.libraries.len(), 1);
+    assert_eq!(single_catalog.libraries[0].format, Format::Samples);
+
+    std::fs::remove_dir_all(dir).unwrap();
+}

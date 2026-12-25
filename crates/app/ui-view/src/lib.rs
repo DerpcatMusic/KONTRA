@@ -415,6 +415,7 @@ fn resolve_button_art(
     device: f64,
 ) -> Option<Arc<kontra_ui_pictures::Image>> {
     match look? {
+        look if look.is_minimal() => None,
         stock::Look::Button { on: true, .. } => pictures.frame(
             model::AssetRef(usize::MAX - 5),
             "@stock/button",
@@ -445,6 +446,9 @@ fn resolve_stock_glyphs(
     has_button_art: bool,
     pictures: &mut Pictures,
 ) -> Option<kontra_ui_pictures::Glyphs> {
+    if look.is_some_and(stock::Look::is_minimal) {
+        return None;
+    }
     let primary = match look {
         Some(stock::Look::Field { .. })
             if style.is_some_and(|s| s.font == model::Font::Stock(13)) =>
@@ -910,7 +914,7 @@ fn render_planned_page(
                 bus,
             } => {
                 let inverted = wd.meter_range.is_some_and(|[min, max]| max < min);
-                if let Some(req) = wd.uvi_meter_request {
+                if let Some(req) = wd.meter_request {
                     let bus_idx = if req.bus_id > 0 {
                         usize::try_from(req.bus_id).unwrap_or(0)
                     } else {
@@ -1164,23 +1168,23 @@ fn render_planned_page(
 
         let uvi_key = {
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            wd.uvi_meter_request.hash(&mut h);
-            if let Some(req) = &wd.uvi_wave_view_request {
+            wd.meter_request.hash(&mut h);
+            if let Some(req) = &wd.wave_view_request {
                 match &req.sample {
-                    model::UviWaveViewSample::Unspecified => 0u8.hash(&mut h),
-                    model::UviWaveViewSample::Cleared => 1u8.hash(&mut h),
-                    model::UviWaveViewSample::Manual(s) => (2u8, s).hash(&mut h),
-                    model::UviWaveViewSample::Unsupported { type_name } => {
+                    model::WaveViewSample::Unspecified => 0u8.hash(&mut h),
+                    model::WaveViewSample::Cleared => 1u8.hash(&mut h),
+                    model::WaveViewSample::Manual(s) => (2u8, s).hash(&mut h),
+                    model::WaveViewSample::Unsupported { type_name } => {
                         (3u8, type_name).hash(&mut h);
                     }
                 }
                 match &req.binding {
-                    model::UviWaveViewBinding::Unspecified => 0u8.hash(&mut h),
-                    model::UviWaveViewBinding::Oscillator {
+                    model::WaveViewBinding::Unspecified => 0u8.hash(&mut h),
+                    model::WaveViewBinding::Oscillator {
                         element_id,
                         element_node,
                     } => (1u8, element_id, element_node).hash(&mut h),
-                    model::UviWaveViewBinding::Unsupported { type_name } => {
+                    model::WaveViewBinding::Unsupported { type_name } => {
                         (2u8, type_name).hash(&mut h);
                     }
                 }
@@ -1631,13 +1635,13 @@ fn render_planned_page(
                 parts.push(pic);
                 if matches!(wd.kind, Kind::Waveform) {
                     let uvi_cursor = wd
-                        .uvi_wave_view_request
+                        .wave_view_request
                         .as_ref()
                         .and_then(|req| req.colors.playback_cursor);
                     parts.extend(wave::cursor(v, &wd.colors, uvi_cursor, (w, h, scale)));
                 }
             }
-            if let Some(req) = wd.uvi_wave_view_request.as_ref() {
+            if let Some(req) = wd.wave_view_request.as_ref() {
                 parts.extend(wave::uvi_overlay(
                     req,
                     wd.colors.background,

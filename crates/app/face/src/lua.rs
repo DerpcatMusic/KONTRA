@@ -598,7 +598,7 @@ fn widget(
         let bus_id = prop(w, "busId")
             .and_then(|s| s.parse::<u32>().ok())
             .unwrap_or(0);
-        out.uvi_meter_request = Some(ui::UviMeterRequest {
+        out.meter_request = Some(ui::MeterRequest {
             element_id: ordinal,
             element_node: ordinal,
             scope,
@@ -657,7 +657,7 @@ fn widget(
         out.colors.zero_line = out.colors.zero_line.or(colors.axis);
         out.colors.slice_markers = out.colors.slice_markers.or(colors.channel_separator);
         out.colors.background = out.colors.background.or(colors.sample_name_background);
-        out.uvi_wave_view_request = Some(ui::UviWaveViewRequest {
+        out.wave_view_request = Some(ui::WaveViewRequest {
             sample,
             script_directory: script_dir.map(str::to_owned),
             binding,
@@ -1195,7 +1195,7 @@ pub fn apply_widget(tree: &mut ui::Interface, n: usize, src: &Widget) -> bool {
             w.colors.slice_markers = colors.channel_separator;
             changed = true;
         }
-        if let Some(req) = w.uvi_wave_view_request.as_mut()
+        if let Some(req) = w.wave_view_request.as_mut()
             && req.colors != colors
         {
             req.colors = colors;
@@ -1592,67 +1592,7 @@ pub fn macro_page(
 /// `"transparent"`, ...), `RRGGBB`/`AARRGGBB` (with optional `#` or `0x`), or
 /// a 32-bit decimal ARGB integer stringified from Lua (e.g. `0xFF1A1F24`).
 fn colour(raw: &str) -> Option<ui::Rgba> {
-    let s = raw.trim();
-    if s.is_empty() {
-        return None;
-    }
-    let named = match s.to_ascii_lowercase().as_str() {
-        "black" => Some(0xFF00_0000u32),
-        "white" => Some(0xFFFF_FFFF),
-        "red" => Some(0xFFFF_0000),
-        "darkred" => Some(0xFF8B_0000),
-        "green" => Some(0xFF00_FF00),
-        "darkgreen" => Some(0xFF00_6400),
-        "blue" => Some(0xFF00_00FF),
-        "darkblue" => Some(0xFF00_008B),
-        "yellow" => Some(0xFFFF_FF00),
-        "orange" => Some(0xFFFF_A500),
-        "cyan" => Some(0xFF00_FFFF),
-        "magenta" => Some(0xFFFF_00FF),
-        "purple" => Some(0xFF80_0080),
-        "grey" | "gray" => Some(0xFF80_8080),
-        "darkgrey" | "darkgray" => Some(0xFF40_4040),
-        "lightgrey" | "lightgray" => Some(0xFFD3_D3D3),
-        "transparent" | "none" => Some(0x0000_0000),
-        _ => None,
-    };
-    if let Some(argb) = named {
-        return Some(ui::Rgba {
-            a: (argb >> 24) as u8,
-            ..ui::Rgba::rgb(argb & 0xFF_FFFF)
-        });
-    }
-    let prefixed = s
-        .strip_prefix('#')
-        .or_else(|| s.strip_prefix("0x"))
-        .or_else(|| s.strip_prefix("0X"));
-    let hex = prefixed.unwrap_or(s);
-    if matches!(hex.len(), 6 | 8)
-        && let Ok(n) = u32::from_str_radix(hex, 16)
-    {
-        return match hex.len() {
-            6 => Some(ui::Rgba::rgb(n)),
-            8 => Some(ui::Rgba {
-                a: (n >> 24) as u8,
-                ..ui::Rgba::rgb(n & 0xFF_FFFF)
-            }),
-            _ => None,
-        };
-    }
-    // Lua numeric colour (`0xFF1A1F24`) stringified to decimal (`"4279901988"`).
-    if prefixed.is_none()
-        && let Ok(n) = s.parse::<u32>()
-    {
-        return if n <= 0xFF_FFFF {
-            Some(ui::Rgba::rgb(n))
-        } else {
-            Some(ui::Rgba {
-                a: (n >> 24) as u8,
-                ..ui::Rgba::rgb(n & 0xFF_FFFF)
-            })
-        };
-    }
-    None
+    crate::color::parse_color_with_decimal(raw)
 }
 
 /// What the editor and a project save read of a script's own page (a Lua
@@ -1981,11 +1921,11 @@ mod tests {
         ));
         let meter = &tree.widgets[9];
         assert_eq!(
-            meter.uvi_meter_request,
-            Some(ui::UviMeterRequest {
+            meter.meter_request,
+            Some(ui::MeterRequest {
                 element_id: 0,
                 element_node: 0,
-                scope: ui::UviMeterScope::Oscillator,
+                scope: ui::MeterScope::Oscillator,
                 bus_id: 2,
                 use_output: true,
                 display_as_mono: true,
@@ -1993,13 +1933,10 @@ mod tests {
         );
         let wv = &tree.widgets[10];
         assert_eq!(wv.kind, ui::Kind::Waveform);
-        let req = wv
-            .uvi_wave_view_request
-            .as_ref()
-            .expect("wave view request");
+        let req = wv.wave_view_request.as_ref().expect("wave view request");
         assert_eq!(
             req.binding,
-            ui::UviWaveViewBinding::Oscillator {
+            ui::WaveViewBinding::Oscillator {
                 element_id: 1,
                 element_node: 1
             }

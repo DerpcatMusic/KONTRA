@@ -19,9 +19,9 @@ use std::sync::RwLock;
 use kontra_ir as ir;
 
 pub use format::{
-    Confidence, EntryRef, Format, FormatError, FormatId, LoadCx, LoadOptions, ProtectionStatus,
-    ProtectionSystem, Registry, STANDARD_SKIP_DIRS, ScanCollector, ScanEntry, ScanSink, head_text,
-    scan_dir,
+    Confidence, EntryRef, Format, FormatCategory, FormatDescriptor, FormatError, FormatId,
+    FormatRegistry, LoadCx, LoadOptions, ProtectionStatus, ProtectionSystem, Registry,
+    STANDARD_SKIP_DIRS, ScanCollector, ScanEntry, ScanSink, head_text, scan_dir,
 };
 
 /// Library folders the player moved, as (old, new). Every reader looks for a

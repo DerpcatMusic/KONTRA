@@ -310,15 +310,7 @@ impl View {
         title: &str,
         controls: &[kontra_format_sfz::ControlSpec],
     ) -> model::Interface {
-        let face_controls: Vec<kontra_face::sfz::SfzControl> = controls
-            .iter()
-            .map(|c| kontra_face::sfz::SfzControl {
-                cc: c.cc,
-                label: c.label.clone(),
-                initial: c.initial,
-            })
-            .collect();
-        kontra_face::sfz::build(title, &face_controls)
+        kontra_face::sfz::from_controls(title, controls)
     }
 
     /// Converts a parsed DecentSampler `<ui>` specification into a [`model::Interface`].
@@ -327,115 +319,7 @@ impl View {
         spec: &kontra_format_decentsampler::ui::UiSpec,
         meta: &dyn Fn(&str) -> Option<model::ImageMeta>,
     ) -> model::Interface {
-        use kontra_face::decentsampler as ds_face;
-        use kontra_format_decentsampler::ui as ds_ui;
-
-        let map_binding = |bindings: &[ds_ui::UiBinding]| -> Option<model::ParamBinding> {
-            let resolved = bindings.iter().find_map(|b| b.resolved)?;
-            let map = match resolved.map {
-                ds_ui::BindingMap::Direct => model::ParamMap::Direct,
-                ds_ui::BindingMap::Linear { min, max } => model::ParamMap::Linear { min, max },
-                ds_ui::BindingMap::Exponential { min, max } => {
-                    model::ParamMap::Exponential { min, max }
-                }
-            };
-            Some(model::ParamBinding::with_map(
-                resolved.scope,
-                resolved.addr,
-                map,
-            ))
-        };
-
-        let face_spec = ds_face::FaceSpec {
-            width: spec.width,
-            height: spec.height,
-            bg_image: spec.bg_image.clone(),
-            bg_color: spec.bg_color.clone(),
-            tabs: spec
-                .tabs
-                .iter()
-                .map(|tab| ds_face::FaceTab {
-                    name: tab.name.clone(),
-                    bg_image: tab.bg_image.clone(),
-                    bg_color: tab.bg_color.clone(),
-                    controls: tab
-                        .controls
-                        .iter()
-                        .map(|c| {
-                            let (kind, fallback_binding) = match &c.kind {
-                                ds_ui::ControlKind::LabeledKnob => {
-                                    (ds_face::FaceKind::LabeledKnob, None)
-                                }
-                                ds_ui::ControlKind::Knob => (ds_face::FaceKind::Knob, None),
-                                ds_ui::ControlKind::Slider { vertical } => (
-                                    ds_face::FaceKind::Slider {
-                                        vertical: *vertical,
-                                    },
-                                    None,
-                                ),
-                                ds_ui::ControlKind::Button { states } => {
-                                    let fb = states.iter().find_map(|s| map_binding(&s.bindings));
-                                    let f_states = states
-                                        .iter()
-                                        .map(|s| ds_face::FaceButtonState {
-                                            name: s.name.clone(),
-                                            main_image: s.main_image.clone(),
-                                            hover_image: s.hover_image.clone(),
-                                            click_image: s.click_image.clone(),
-                                        })
-                                        .collect();
-                                    (ds_face::FaceKind::Button { states: f_states }, fb)
-                                }
-                                ds_ui::ControlKind::Menu { options } => {
-                                    let fb = options.iter().find_map(|o| map_binding(&o.bindings));
-                                    let names = options.iter().map(|o| o.name.clone()).collect();
-                                    (ds_face::FaceKind::Menu { options: names }, fb)
-                                }
-                                ds_ui::ControlKind::Label => (ds_face::FaceKind::Label, None),
-                                ds_ui::ControlKind::Image => (ds_face::FaceKind::Image, None),
-                            };
-                            let unit = match c.value_type {
-                                ds_ui::ValueType::Percent => "Percent".to_owned(),
-                                ds_ui::ValueType::Note => "MidiKey".to_owned(),
-                                _ => String::new(),
-                            };
-                            ds_face::FaceControl {
-                                id: c.id.clone(),
-                                label: c.label.clone(),
-                                kind,
-                                rect: c.rect,
-                                min: c.min,
-                                max: c.max,
-                                value: c.value,
-                                integer: c.value_type == ds_ui::ValueType::Integer,
-                                unit,
-                                text_color: c.text_color.clone(),
-                                text_size: c.text_size,
-                                h_align: c.h_align.clone(),
-                                track_fg: c.track_fg.clone(),
-                                track_bg: c.track_bg.clone(),
-                                image: c.image.clone(),
-                                hover_image: c.hover_image.clone(),
-                                click_image: c.click_image.clone(),
-                                skin_frames: c.skin_frames,
-                                skin_horizontal: c.skin_horizontal,
-                                binding: map_binding(&c.bindings).or(fallback_binding),
-                            }
-                        })
-                        .collect(),
-                })
-                .collect(),
-            keyboard: spec
-                .keyboard
-                .iter()
-                .map(|k| ds_face::FaceKeyColor {
-                    lo_note: k.lo_note,
-                    hi_note: k.hi_note,
-                    color: k.color.clone(),
-                })
-                .collect(),
-        };
-        ds_face::build(&face_spec, meta)
+        kontra_face::decentsampler::from_ui_spec(spec, meta)
     }
 
     #[must_use]
