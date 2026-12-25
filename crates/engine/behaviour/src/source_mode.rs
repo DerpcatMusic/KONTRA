@@ -49,6 +49,23 @@ pub const KEY_SLICE_RELEASE: u32 = held_hash(EP, b"PAR_SLICE_RELEASE");
 pub const KEY_S1200_FILTER_MODE: u32 = held_hash(EP, b"PAR_S1200_FILTER_MODE");
 pub const KEY_TRANSIENT_SIZE: u32 = held_hash(EP, b"PAR_TRANSIENT_SIZE");
 
+/// Internal group-held slot carrying saved source-mode metadata that has no
+/// direct script parameter key (never collides with group slot `-1` or FX slots `0..`).
+pub const SOURCE_META_SLOT: i8 = -2;
+/// Internal group-held slot carrying one Beat Machine slice marker
+/// `(BEAT_SLICE_SLOT, start_frame_u32, beat_offset_micro_i32)`.
+pub const BEAT_SLICE_SLOT: i8 = -3;
+/// Internal group-held slot closing one zone's Beat Machine slice run
+/// `(BEAT_SLICE_END_SLOT, end_frame_u32, slice_count_i32)`.
+pub const BEAT_SLICE_END_SLOT: i8 = -4;
+
+pub const META_SAVED_SPEED: u32 = kontra_ir::held_key("SRC_META_SAVED_SPEED");
+pub const META_TM2_GRAIN_MS: u32 = kontra_ir::held_key("SRC_META_TM2_GRAIN_MS");
+pub const META_TM2_TRANSIENT_COPY: u32 = kontra_ir::held_key("SRC_META_TM2_TRANSIENT_COPY");
+pub const META_TMPRO_HQ: u32 = kontra_ir::held_key("SRC_META_TMPRO_HQ");
+pub const META_TONE_DC_FILTER: u32 = kontra_ir::held_key("SRC_META_TONE_DC_FILTER");
+pub const META_SLICE_GATE_SYNC: u32 = kontra_ir::held_key("SRC_META_SLICE_GATE_SYNC");
+
 /// Returns whether `key` is one of the source-mode group parameters.
 #[must_use]
 pub const fn is_source_mode_key(key: u32) -> bool {
@@ -263,6 +280,18 @@ pub struct SourceConfig {
     pub slice_release: f32,
     pub transient_size: f32,
     pub speed_scale: f64,
+    /// Saved Beat Machine speed multiplier from source metadata (`1.0` default).
+    pub saved_speed: f64,
+    /// Explicit saved TM2 grain size in milliseconds, if provided by source metadata.
+    pub tm2_grain_ms: Option<f32>,
+    /// Explicit saved TM2 transient-copy switch, if provided by source metadata.
+    pub tm2_transient_copy: Option<bool>,
+    /// Saved Time Machine Pro HQ phase-locking switch (`true` default).
+    pub tmpro_hq: bool,
+    /// Saved Tone Machine DC-blocker switch (`true` default).
+    pub tone_dc_filter: bool,
+    /// Saved Beat Machine slice gate-sync flag (`false` default).
+    pub slice_gate_sync: bool,
     pub s1200_filter: VintageFilter,
     pub slice_frames: u64,
     pub out_rate: f32,
@@ -285,6 +314,12 @@ impl Default for SourceConfig {
             slice_release: 0.5,
             transient_size: 0.5,
             speed_scale: 1.0,
+            saved_speed: 1.0,
+            tm2_grain_ms: None,
+            tm2_transient_copy: None,
+            tmpro_hq: true,
+            tone_dc_filter: true,
+            slice_gate_sync: false,
             s1200_filter: VintageFilter::None,
             slice_frames: 0,
             out_rate: 48_000.0,
@@ -303,6 +338,28 @@ impl SourceConfig {
         };
         let norm = |v: i32| (v as f32 / 1_000_000.0).clamp(0.0, 1.0);
         for &(slot, key, val) in held {
+            if slot == SOURCE_META_SLOT {
+                match key {
+                    META_SAVED_SPEED => {
+                        let s = f64::from(val) / 1_000_000.0;
+                        if s.is_finite() && s > 0.0 {
+                            cfg.saved_speed = s.clamp(0.05, 8.0);
+                        }
+                    }
+                    META_TM2_GRAIN_MS => {
+                        let ms = val as f32 / 1_000.0;
+                        if ms.is_finite() && ms > 0.0 {
+                            cfg.tm2_grain_ms = Some(ms.clamp(4.0, 160.0));
+                        }
+                    }
+                    META_TM2_TRANSIENT_COPY => cfg.tm2_transient_copy = Some(val != 0),
+                    META_TMPRO_HQ => cfg.tmpro_hq = val != 0,
+                    META_TONE_DC_FILTER => cfg.tone_dc_filter = val != 0,
+                    META_SLICE_GATE_SYNC => cfg.slice_gate_sync = val != 0,
+                    _ => {}
+                }
+                continue;
+            }
             if slot != -1 {
                 continue;
             }
@@ -372,6 +429,12 @@ fn unpack_config(f: &[f32; 20], u: &[u64; 3]) -> (SourceConfig, bool) {
         slice_release: f[6],
         transient_size: 0.5,
         speed_scale: 1.0,
+        saved_speed: 1.0,
+        tm2_grain_ms: None,
+        tm2_transient_copy: None,
+        tmpro_hq: true,
+        tone_dc_filter: true,
+        slice_gate_sync: false,
         out_rate: f[7],
         slice_frames: u[1],
     };
@@ -392,18 +455,106 @@ fn write_cfg(cfg: &SourceConfig, f: &mut [f32; 20], u: &mut [u64; 3], init: bool
     u[2] = pack_flags(cfg, init);
 }
 
+/// Decodes saved Beat Machine slices from `held` into a fixed stack buffer with
+/// zero heap allocation, selecting the slice run covering `region_start..=region_end`.
+fn decode_beat_slices_from_held(
+    held: &[(i8, u32, i32)],
+    region_start: u64,
+    region_end: u64,
+    out: &mut [BeatSlice; kontra_voice::MAX_BEAT_SLICES],
+) -> usize {
+    let mut best_range: Option<(usize, usize, u64)> = None;
+    let mut i = 0usize;
+    while i < held.len() {
+        if held.get(i).is_some_and(|e| e.0 == BEAT_SLICE_SLOT) {
+            let start_idx = i;
+            while i < held.len() && held.get(i).is_some_and(|e| e.0 == BEAT_SLICE_SLOT) {
+                i += 1;
+            }
+            let end_idx = i;
+            let run_end = if held.get(i).is_some_and(|e| e.0 == BEAT_SLICE_END_SLOT) {
+                let e = u64::from(held.get(i).map_or(0, |x| x.1));
+                i += 1;
+                e
+            } else {
+                region_end
+            };
+            let run_start = u64::from(held.get(start_idx).map_or(0, |x| x.1));
+            let overlaps = run_start < region_end && run_end > region_start;
+            if overlaps {
+                let exact = run_start == region_start && run_end == region_end;
+                if exact || best_range.is_none() {
+                    best_range = Some((start_idx, end_idx, run_end));
+                    if exact {
+                        break;
+                    }
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    let Some((start_idx, end_idx, run_end)) = best_range else {
+        out[0] = BeatSlice {
+            start_frame: region_start,
+            end_frame: region_end,
+            beat_offset: 0.0,
+        };
+        return 1;
+    };
+    let mut count = 0usize;
+    for k in start_idx..end_idx {
+        if count >= kontra_voice::MAX_BEAT_SLICES {
+            break;
+        }
+        let Some(&(_, start_raw, beat_micro)) = held.get(k) else {
+            break;
+        };
+        let next_raw = if k + 1 < end_idx {
+            held.get(k + 1)
+                .map_or(run_end, |&(_, next_start, _)| u64::from(next_start))
+        } else {
+            run_end
+        };
+        let start_frame = u64::from(start_raw).clamp(region_start, region_end);
+        let end_frame = next_raw.clamp(start_frame, region_end);
+        if end_frame > start_frame
+            && let Some(slot) = out.get_mut(count)
+        {
+            *slot = BeatSlice {
+                start_frame,
+                end_frame,
+                beat_offset: (f64::from(beat_micro.max(0)) / 1_000_000.0),
+            };
+            count += 1;
+        }
+    }
+    if count == 0 {
+        out[0] = BeatSlice {
+            start_frame: region_start,
+            end_frame: region_end,
+            beat_offset: 0.0,
+        };
+        1
+    } else {
+        count
+    }
+}
+
 /// Attaches or updates `cfg` on a `Voice` (routes specialized modes to `Voice`'s
 /// pre-allocated zero-RT-alloc `SourceModeEngine`, and explicit HQI on `Plain`/`Dfd`
 /// to `render_sampler_hqi`).
 pub fn apply_to_voice(voice: &mut Voice, cfg: SourceConfig) {
-    apply_to_voice_ex(voice, cfg, 0, cfg.slice_frames, 120.0, false);
+    apply_to_voice_ex(voice, cfg, 0, cfg.slice_frames, &[], 120.0, false);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_to_voice_ex(
     voice: &mut Voice,
     cfg: SourceConfig,
     region_start: u64,
     region_end: u64,
+    held: &[(i8, u32, i32)],
     tempo_bpm: f64,
     live_update: bool,
 ) {
@@ -422,14 +573,13 @@ fn apply_to_voice_ex(
                 let rel_ms =
                     (kontakt_exp_ms(f64::from(cfg.slice_release), 0.916_290_8, 0.297_585_8) as f32)
                         .max(smooth_min_ms.max(0.5));
-                let slice = BeatSlice {
-                    start_frame: region_start,
-                    end_frame: region_end,
-                    beat_offset: 0.0,
-                };
+                let mut slices = [BeatSlice::default(); kontra_voice::MAX_BEAT_SLICES];
+                let slice_count =
+                    decode_beat_slices_from_held(held, region_start, region_end, &mut slices);
+                let eff_bpm = (tempo_bpm * cfg.saved_speed * cfg.speed_scale).clamp(10.0, 960.0);
                 let mut bm = BeatMachineSpec::from_slices(
-                    &[slice],
-                    (tempo_bpm * cfg.speed_scale).clamp(10.0, 960.0),
+                    slices.get(..slice_count).unwrap_or(&[]),
+                    eff_bpm,
                     out_rate,
                 );
                 bm.attack_ms = atk_ms;
@@ -454,14 +604,22 @@ fn apply_to_voice_ex(
                 }
             }
             SourceMode::Tm2 => {
-                // Blend `grain_length` and `transient_size` into TM2 window length and transient copy.
-                let grain_ms = 8.0
-                    + cfg.grain_length.clamp(0.0, 1.0) * 80.0
-                    + (cfg.transient_size.clamp(0.0, 1.0) - 0.5) * 12.0;
+                let grain_ms = match cfg.tm2_grain_ms {
+                    Some(saved_ms) => {
+                        saved_ms
+                            + (cfg.grain_length.clamp(0.0, 1.0) - 0.5) * 40.0
+                            + (cfg.transient_size.clamp(0.0, 1.0) - 0.5) * 12.0
+                    }
+                    None => {
+                        8.0 + cfg.grain_length.clamp(0.0, 1.0) * 80.0
+                            + (cfg.transient_size.clamp(0.0, 1.0) - 0.5) * 12.0
+                    }
+                };
+                let transient_copy = cfg.tm2_transient_copy.unwrap_or(cfg.transient_size > 0.01);
                 let spec = SourceModeSpec::TimeMachine2(TimeMachine2Spec {
                     speed: cfg.speed_scale,
-                    grain_ms: grain_ms.clamp(4.0, 120.0),
-                    transient_copy: cfg.transient_size > 0.01,
+                    grain_ms: grain_ms.clamp(4.0, 160.0),
+                    transient_copy,
                     out_rate,
                 });
                 if live_update {
@@ -483,13 +641,16 @@ fn apply_to_voice_ex(
                 } else {
                     voice.configure_source_mode(Some(&spec));
                 }
+                if let Some(eng) = voice.source_mode_engine_mut() {
+                    eng.set_tmpro_hq(cfg.tmpro_hq);
+                }
             }
             SourceMode::ToneMachine => {
                 let spec = SourceModeSpec::ToneMachine(ToneMachineSpec {
                     speed: cfg.speed_scale,
                     formant: (cfg.formant.clamp(0.0, 1.0) - 0.5) * 4.0,
                     smooth: cfg.smooth.clamp(0.0, 1.0),
-                    dc_filter: true,
+                    dc_filter: cfg.tone_dc_filter,
                     out_rate,
                 });
                 if live_update {
@@ -616,7 +777,15 @@ pub fn attach_group_mode_with_mods(
     cfg.grain_length = (cfg.grain_length + deltas.grain_size).clamp(0.0, 1.0);
     cfg.speed_scale =
         (deltas.speed_unit_scale * (1.0 + f64::from(deltas.grain_speed))).clamp(0.05, 4.0);
-    apply_to_voice_ex(voice, cfg, region_start, region_end, tempo_bpm, live_update);
+    apply_to_voice_ex(
+        voice,
+        cfg,
+        region_start,
+        region_end,
+        held,
+        tempo_bpm,
+        live_update,
+    );
     if !cfg.mode.uses_custom_dsp() && deltas.has_grain_speed {
         voice.set_speed(cfg.speed_scale);
     }
@@ -1263,6 +1432,87 @@ mod window_tests {
                 assert_eq!(*frame, [position as f32 / 4096.0; 2]);
             }
             assert_eq!(missing, 0);
+        }
+    }
+
+    #[test]
+    fn saved_source_metadata_and_over_64_beat_slices_wire_into_voice_engine() {
+        let mut voice = Voice::allocate();
+
+        // 1. TM2 saved grain_ms=42.0 and transient_copy=false
+        let held_tm2 = vec![
+            (-1, KEY_SOURCE_MODE, SourceMode::Tm2 as i32),
+            (SOURCE_META_SLOT, META_TM2_GRAIN_MS, 42_000),
+            (SOURCE_META_SLOT, META_TM2_TRANSIENT_COPY, 0),
+        ];
+        attach_group_mode(&mut voice, 48_000, 0, 48_000, &held_tm2, None, 120.0, false);
+        let eng = voice.source_mode_engine_mut().expect("tm2 active");
+        match eng.active_spec() {
+            Some(SourceModeSpec::TimeMachine2(spec)) => {
+                assert!((spec.grain_ms - 42.0).abs() < 1e-4);
+                assert!(!spec.transient_copy);
+            }
+            other => panic!("expected TM2 spec, got {other:?}"),
+        }
+
+        // 2. TMPro saved hq=false
+        let held_tmpro = vec![
+            (-1, KEY_SOURCE_MODE, SourceMode::TmPro as i32),
+            (SOURCE_META_SLOT, META_TMPRO_HQ, 0),
+        ];
+        attach_group_mode(
+            &mut voice,
+            48_000,
+            0,
+            48_000,
+            &held_tmpro,
+            None,
+            120.0,
+            false,
+        );
+        let eng = voice.source_mode_engine_mut().expect("tmpro active");
+        assert!(!eng.tmpro_hq());
+
+        // 3. ToneMachine saved dc_filter=false
+        let held_tone = vec![
+            (-1, KEY_SOURCE_MODE, SourceMode::ToneMachine as i32),
+            (SOURCE_META_SLOT, META_TONE_DC_FILTER, 0),
+        ];
+        attach_group_mode(
+            &mut voice, 48_000, 0, 48_000, &held_tone, None, 120.0, false,
+        );
+        let eng = voice.source_mode_engine_mut().expect("tone active");
+        match eng.active_spec() {
+            Some(SourceModeSpec::ToneMachine(spec)) => assert!(!spec.dc_filter),
+            other => panic!("expected ToneMachine spec, got {other:?}"),
+        }
+
+        // 4. BeatMachine saved speed=1.5 and 96 slices (> 64)
+        let mut held_beat = vec![
+            (-1, KEY_SOURCE_MODE, SourceMode::BeatMachine as i32),
+            (SOURCE_META_SLOT, META_SAVED_SPEED, 1_500_000),
+        ];
+        for i in 0..96u32 {
+            held_beat.push((BEAT_SLICE_SLOT, i * 500, (i as i32) * 125_000));
+        }
+        held_beat.push((BEAT_SLICE_END_SLOT, 96 * 500, 96));
+        attach_group_mode(
+            &mut voice,
+            48_000,
+            0,
+            96 * 500,
+            &held_beat,
+            None,
+            120.0,
+            false,
+        );
+        let eng = voice.source_mode_engine_mut().expect("beat active");
+        match eng.active_spec() {
+            Some(SourceModeSpec::BeatMachine(spec)) => {
+                assert_eq!(spec.slice_count, 96);
+                assert!((spec.tempo_bpm - 180.0).abs() < 1e-6);
+            }
+            other => panic!("expected BeatMachine spec, got {other:?}"),
         }
     }
 }

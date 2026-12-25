@@ -158,7 +158,14 @@ fn shape(kind: u32) -> Option<WarpShape> {
     let skew = |reach, side| WarpShape::Skew { reach, side };
     Some(match kind {
         0 => WarpShape::Off,
+        // SYNC1..SYNC3 (1..=3) and SYNC4..SYNC6 (24..=26) share the identical
+        // `Sync` phase warp in Kontakt 8.13.1 and are differentiated by their
+        // post-read windowing shaper in `shaper()` below (Off, Edges, Window,
+        // Arch, Peak, Fall).
         1..=3 | 24..=26 => WarpShape::Sync,
+        // SATURATE (18), FOLD (19), 2/4/6/8 BLINDS (20..=23), and WRAP (27)
+        // leave read phase unwarped (`Off`) and operate on the read sample
+        // amplitude in `shaper()` below.
         18..=23 | 27 => WarpShape::Off,
         4 => WarpShape::Cosine,
         5 => WarpShape::Arcsine,
@@ -261,5 +268,43 @@ mod tests {
         let kinds = mod_kinds();
         assert_eq!(kinds[6], Some(ir::ModOscKind::Pm));
         assert_eq!(kinds[7], Some(ir::ModOscKind::PmPost));
+    }
+
+    #[test]
+    fn all_34_kontakt_forms_map_to_distinct_warp_shaper_pairs() {
+        let modes = warp_modes();
+        assert_eq!(modes.len(), 34);
+        let mut pairs = Vec::with_capacity(34);
+        for (kind, mode) in modes.into_iter().enumerate() {
+            let pair = mode.unwrap_or_else(|| panic!("form {kind} must map to Some"));
+            assert!(
+                !pairs.contains(&pair),
+                "form {kind} collided with an earlier form: {pair:?}"
+            );
+            pairs.push(pair);
+        }
+        // Verify SYNC1..6 (1..=3, 24..=26) share Sync warp with distinct shapers.
+        for (kind, want) in [
+            (1, FormShaper::Off),
+            (2, FormShaper::Edges),
+            (3, FormShaper::Window),
+            (24, FormShaper::Arch),
+            (25, FormShaper::Peak),
+            (26, FormShaper::Fall),
+        ] {
+            assert_eq!(pairs[kind], (WarpShape::Sync, want), "kind={kind}");
+        }
+        // Verify 18..=23 and 27 map to their amplitude shapers.
+        for (kind, want) in [
+            (18, FormShaper::Saturate),
+            (19, FormShaper::Fold),
+            (20, FormShaper::Blinds(2)),
+            (21, FormShaper::Blinds(4)),
+            (22, FormShaper::Blinds(6)),
+            (23, FormShaper::Blinds(8)),
+            (27, FormShaper::Wrap),
+        ] {
+            assert_eq!(pairs[kind], (WarpShape::Off, want), "kind={kind}");
+        }
     }
 }

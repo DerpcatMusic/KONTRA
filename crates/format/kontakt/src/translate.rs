@@ -640,14 +640,17 @@ pub(crate) fn instrument(
             &[LOOPS, ZONE_SLICES],
             &[QUICK_BROWSE],
         );
-        if let Some(chunk) = zone.0.find_first(ZONE_SLICES) {
-            // `ZoneSlices` (0x35) stores wave-editor slice markers; Kontakt's
-            // audio engine only consumes them in Beat Machine (mode 4, already
-            // diagnosed on the group) and slice-trigger modes.
-            if let Err(e) = ZoneSlices::try_from(chunk) {
-                notes.ignored("zone chunk 0x35 ZoneSlices", e.to_string());
+        let parsed_slices = zone.0.find_first(ZONE_SLICES).and_then(|chunk| {
+            // `ZoneSlices` (0x35) stores wave-editor slice markers; Beat Machine
+            // groups forward them into the voice slice sequencer.
+            match ZoneSlices::try_from(chunk) {
+                Ok(zs) => Some(zs),
+                Err(e) => {
+                    notes.ignored("zone chunk 0x35 ZoneSlices", e.to_string());
+                    None
+                }
             }
-        }
+        });
         if !z.sample_present {
             continue;
         }
@@ -701,6 +704,14 @@ pub(crate) fn instrument(
         let (Some(sample), Some(g)) = (sample, out.groups.get_mut(group as usize)) else {
             continue;
         };
+        if let Some(zs) = parsed_slices
+            && crate::source_pars::is_beat_machine_held(&g.held)
+        {
+            let sr = u32::try_from(z.sample_rate).unwrap_or(48_000).max(1);
+            let slices = crate::source_pars::decode_zone_slices(&zs, sr, 120.0);
+            g.held
+                .extend(crate::source_pars::encode_beat_slices(&slices));
+        }
         let frames = out.samples.get(sample).map_or(0, |s| s.frames);
         let loops = zone_loops(zone.0.find_first(LOOPS), g.muted, &mut notes)
             .map_err(decode("zone loops"))?;
@@ -772,20 +783,22 @@ fn apply_host_links(groups: &mut [ir::Group], links: &[crate::links::HostLink], 
             u8,
             fn(crate::links::HostLink, ir::Source) -> ir::ModRoute,
         ) = match link.name.as_str() {
-            "volume" => (ir::ParamAddr::Volume, 127, |l, src| {
-                ir::ModRoute::new(src, ir::ParamAddr::Volume, (l.to - l.from).clamp(-1.0, 1.0))
-                    .law(ir::RouteLaw::Gain(ir::Curve::Depth { power: 3 }))
-            }),
-            "pan" => (ir::ParamAddr::Pan, 64, |l, src| {
+            "volume" => {
+                // `GainCurve::Depth` reaches unity at x=1 for positive depth and x=0 for
+                // inverted automation (`to < from`, e.g. CC12 1.0 -> 0.0). Starting at the
+                // unity endpoint keeps the saved volume intact until the CC arrives.
+                let start = if link.to < link.from { 0 } else { 127 };
+                (ir::ParamAddr::Volume, start, |l, src| {
+                    ir::ModRoute::new(src, ir::ParamAddr::Volume, (l.to - l.from).clamp(-1.0, 1.0))
+                        .law(ir::RouteLaw::Gain(ir::Curve::Depth { power: 3 }))
+                })
+            }
+            "pan" => (ir::ParamAddr::Pan, 0, |l, src| {
                 ir::ModRoute::new(src, ir::ParamAddr::Pan, l.to - l.from)
             }),
-            "tune" | "pitch" => (ir::ParamAddr::Pitch, 64, |l, src| {
-                ir::ModRoute::new(
-                    src,
-                    ir::ParamAddr::Pitch,
-                    (l.to - l.from) * laws::PITCH_SEMITONES,
-                )
-                .span(laws::PITCH_SEMITONES)
+            "tune" | "pitch" => (ir::ParamAddr::Pitch, 0, |l, src| {
+                ir::ModRoute::new(src, ir::ParamAddr::Pitch, (l.to - l.from).clamp(-1.0, 1.0))
+                    .span(laws::PITCH_SEMITONES)
             }),
             _ => {
                 let kind = link
@@ -1187,15 +1200,18 @@ fn translate_group(
         }
     };
     let stream_mode = source_identity.map_or(0, |s| s.mode);
-    if let Some(label) = unsupported_source_mode(stream_mode) {
-        notes.add(ir::Impact::Audible, label, &v.name);
-    } else if !matches!(stream_mode, 0 | 2 | 3 | 5 | 8 | 9) {
+    if !is_supported_source_mode(stream_mode) {
         notes.add(
             ir::Impact::Audible,
             &format!("source mode {stream_mode}"),
             &v.name,
         );
     }
+    let source_record = group.source_params().ok().map(|(record, _)| record);
+    let decoded_source = source_record
+        .as_ref()
+        .map(|rec| crate::source_pars::decode_source_mode(rec, &v, None, 48_000, 120.0));
+    let saved_speed = decoded_source.as_ref().map_or(1.0, |d| d.speed_ratio);
     let mut out = ir::Group {
         name: v.name.clone(),
         volume_db: db(v.volume),
@@ -1216,7 +1232,9 @@ fn translate_group(
         offset_limited: stream_mode == 3,
         purged: source_identity.is_some_and(|s| s.flag == 1),
         stream: laws::stream(stream_mode, base.preload),
-        speed: matches!(stream_mode, 2 | 5 | 8).then_some(1.0), // Time Machine 1, 2, Pro
+        // Tone Machine (1) and Time Machine 1/2/Pro (2/5/8) read `g.speed` via
+        // `VoiceStart.speed`; Beat Machine (4) carries saved speed in source metadata.
+        speed: matches!(stream_mode, 1 | 2 | 5 | 8).then_some(saved_speed),
         amp_split: u8::try_from(v.fx_idx_amp_split_point.clamp(0, 8)).unwrap_or(8),
         ..ir::Group::DEFAULT
     };
@@ -1458,8 +1476,12 @@ fn translate_group(
     )?;
     split_aftertouch_sources(group, &mut out);
     out.held = held(&v.start_criteria, v.voice_group_index);
-    if let Ok((record, _)) = group.source_params() {
-        out.held.extend(crate::source_pars::held(&record, &v));
+    if let Some(record) = &source_record {
+        out.held.extend(crate::source_pars::held(record, &v));
+    }
+    if let Some(decoded) = &decoded_source {
+        out.held
+            .extend(crate::source_pars::encode_source_meta(decoded));
     }
     // Only emit explicit interpolation metadata when High/Perfect is selected;
     // default Standard (0) stays on `Voice`'s native path with full loops/crossfades/SIMD.
@@ -1897,16 +1919,11 @@ fn switched_cycles(groups: &mut [ir::Group]) {
     }
 }
 
-/// Unmodeled `BParSrcMode` values (`docs/re/engine/k-beat-s1200-mp60.md:10-11`):
-/// `6` = S1200 Machine, `7` = MP60 Machine.
-fn unsupported_source_mode(mode: u32) -> Option<&'static str> {
-    Some(match mode {
-        1 => "Tone Machine source",
-        4 => "Beat Machine source",
-        6 => "S1200 source",
-        7 => "MP60 source",
-        _ => return None,
-    })
+/// All 10 Kontakt `BParSrcMode` values (`0..=9`: Sampler, Tone Machine,
+/// Time Machine 1, DFD, Beat Machine, Time Machine 2, S1200, MP60, Time
+/// Machine Pro, Wavetable) are modeled end-to-end by `kontra-behaviour` / `kontra-voice`.
+const fn is_supported_source_mode(mode: u32) -> bool {
+    mode <= 9
 }
 
 /// Intersects every zone's key and velocity range with the program's own
@@ -2496,21 +2513,60 @@ mod tests {
     }
 
     #[test]
-    fn kt11_s1200_and_mp60_source_modes_match_binary_ids() {
-        // Binary BParSrcMode (docs/re/engine/k-beat-s1200-mp60.md:10-11):
-        // 1 = Tone Machine, 4 = Beat Machine, 6 = S1200 Machine, 7 = MP60 Machine.
+    fn kt11_all_ten_kontakt_source_modes_are_supported_without_stale_diagnostics() {
+        // Binary BParSrcMode 0..=9: Sampler, Tone Machine, TM1, DFD, Beat Machine,
+        // TM2, S1200, MP60, TMPro, Wavetable — all modeled end-to-end.
+        for mode in 0..=9u32 {
+            assert!(
+                super::is_supported_source_mode(mode),
+                "source mode {mode} should be supported"
+            );
+        }
+        assert!(!super::is_supported_source_mode(10));
+    }
+
+    #[test]
+    fn inverted_host_volume_automation_starts_at_unity_gain_not_silence() {
+        // Real-world regression (Performance Samples Vista - 3 Violins FFF Overlay):
+        // CC12 maps instrument volume inverted (`from = 1.0, to = 0.0`). Before CC12
+        // arrives, the route must evaluate to unity gain (1.0), not silence (0.0).
+        let mut groups = vec![ir::Group::DEFAULT];
+        let mut notes = kontra_format::Notes::default();
+        let links = vec![
+            crate::links::HostLink {
+                cc: 12,
+                from: 1.0,
+                to: 0.0,
+                name: "volume".into(),
+            },
+            crate::links::HostLink {
+                cc: 7,
+                from: 0.0,
+                to: 1.0,
+                name: "volume".into(),
+            },
+        ];
+        super::apply_host_links(&mut groups, &links, &mut notes);
+        assert!(notes.finish().is_empty());
+        assert_eq!(groups[0].mods.len(), 2);
+
+        let inv = &groups[0].mods[0].route;
+        assert_eq!(inv.source, ir::Source::ControllerFrom { cc: 12, start: 0 });
+        assert_eq!(inv.depth, -1.0);
+        let ir::RouteLaw::Gain(curve) = inv.law else {
+            panic!("expected Gain law");
+        };
+        assert!((curve.gain(inv.depth, 0.0) - 1.0).abs() < 1e-6);
+        assert!(curve.gain(inv.depth, 1.0).abs() < 1e-6);
+
+        let norm = &groups[0].mods[1].route;
         assert_eq!(
-            super::unsupported_source_mode(1),
-            Some("Tone Machine source")
+            norm.source,
+            ir::Source::ControllerFrom { cc: 7, start: 127 }
         );
-        assert_eq!(
-            super::unsupported_source_mode(4),
-            Some("Beat Machine source")
-        );
-        assert_eq!(super::unsupported_source_mode(6), Some("S1200 source"));
-        assert_eq!(super::unsupported_source_mode(7), Some("MP60 source"));
-        assert_eq!(super::unsupported_source_mode(0), None);
-        assert_eq!(super::unsupported_source_mode(3), None);
+        assert_eq!(norm.depth, 1.0);
+        assert!((curve.gain(norm.depth, 1.0) - 1.0).abs() < 1e-6);
+        assert!(curve.gain(norm.depth, 0.0).abs() < 1e-6);
     }
 
     #[test]

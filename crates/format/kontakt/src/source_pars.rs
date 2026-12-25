@@ -15,6 +15,26 @@ use ni_file::kontakt::objects::{BParSrcMode, GroupParams, SourceValue, ZoneSlice
 /// Machine Pro, Wavetable (saved and read back, sweeps/srcmodes.nki).
 const KSP_MODE: [i32; 10] = [0, 1, 3, 4, 5, 6, 7, 8, 9, 2];
 
+/// Internal group-held slot carrying saved source-mode metadata with no KSP key
+/// (must match `kontra_behaviour::source_mode::SOURCE_META_SLOT`).
+const SOURCE_META_SLOT: i8 = -2;
+/// Internal group-held slot carrying Beat Machine slice starts
+/// (must match `kontra_behaviour::source_mode::BEAT_SLICE_SLOT`).
+const BEAT_SLICE_SLOT: i8 = -3;
+/// Internal group-held slot closing one zone's Beat Machine slice run
+/// (must match `kontra_behaviour::source_mode::BEAT_SLICE_END_SLOT`).
+const BEAT_SLICE_END_SLOT: i8 = -4;
+/// Maximum Beat Machine slices forwarded per zone
+/// (must match `kontra_voice::MAX_BEAT_SLICES`).
+const MAX_ENCODED_BEAT_SLICES: usize = 256;
+
+const META_SAVED_SPEED: u32 = ir::held_key("SRC_META_SAVED_SPEED");
+const META_TM2_GRAIN_MS: u32 = ir::held_key("SRC_META_TM2_GRAIN_MS");
+const META_TM2_TRANSIENT_COPY: u32 = ir::held_key("SRC_META_TM2_TRANSIENT_COPY");
+const META_TMPRO_HQ: u32 = ir::held_key("SRC_META_TMPRO_HQ");
+const META_TONE_DC_FILTER: u32 = ir::held_key("SRC_META_TONE_DC_FILTER");
+const META_SLICE_GATE_SYNC: u32 = ir::held_key("SRC_META_SLICE_GATE_SYNC");
+
 /// One decoded Beat Machine slice segment extracted from `ZoneSlices` (`0x35`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct DecodedSlice {
@@ -80,7 +100,6 @@ fn get_int(record: &BParSrcMode, name: &str) -> Option<u32> {
 }
 
 /// Converts a saved `ZoneSlices` (`0x35`) chunk into ordered tempo-synced slice markers.
-#[allow(dead_code)]
 pub(crate) fn decode_zone_slices(
     slices: &ZoneSlices,
     sample_rate: u32,
@@ -136,7 +155,6 @@ pub(crate) fn decode_speed(record: &BParSrcMode) -> (f32, bool, f32) {
 
 /// Decodes all saved source-mode parameters from `record`, `params`, and optional
 /// `ZoneSlices` (`0x35`).
-#[allow(dead_code)]
 pub(crate) fn decode_source_mode(
     record: &BParSrcMode,
     _params: &GroupParams,
@@ -266,6 +284,79 @@ pub(crate) fn decode_source_mode(
         s1200_filter_mode,
         mp60_mode,
     }
+}
+
+/// Encodes saved source-mode parameters without direct KSP `$ENGINE_PAR_*` keys
+/// into internal `SOURCE_META_SLOT` (`-2`) held entries for `kontra-behaviour`.
+pub(crate) fn encode_source_meta(decoded: &DecodedSourceMode) -> Vec<(i8, u32, i32)> {
+    let mut out = Vec::new();
+    match decoded.raw_mode {
+        1 => {
+            out.push((
+                SOURCE_META_SLOT,
+                META_TONE_DC_FILTER,
+                i32::from(decoded.tone_dc_filter),
+            ));
+        }
+        4 => {
+            let speed_micro =
+                (f64::from(decoded.speed_ratio.clamp(0.05, 8.0)) * 1_000_000.0).round() as i32;
+            out.push((SOURCE_META_SLOT, META_SAVED_SPEED, speed_micro));
+            out.push((
+                SOURCE_META_SLOT,
+                META_SLICE_GATE_SYNC,
+                i32::from(decoded.slice_gate_sync),
+            ));
+        }
+        5 => {
+            let grain_micro_ms =
+                (f64::from(decoded.tm2_grain_size.clamp(4.0, 160.0)) * 1_000.0).round() as i32;
+            out.push((SOURCE_META_SLOT, META_TM2_GRAIN_MS, grain_micro_ms));
+            out.push((
+                SOURCE_META_SLOT,
+                META_TM2_TRANSIENT_COPY,
+                i32::from(decoded.tm2_transient_copy),
+            ));
+        }
+        8 => {
+            out.push((SOURCE_META_SLOT, META_TMPRO_HQ, i32::from(decoded.tmpro_hq)));
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Encodes decoded Beat Machine slices (`0x35`) into `BEAT_SLICE_SLOT` / `BEAT_SLICE_END_SLOT`
+/// held entries, preserving up to 256 slices per zone with zero RT allocation.
+pub(crate) fn encode_beat_slices(slices: &[DecodedSlice]) -> Vec<(i8, u32, i32)> {
+    let count = slices.len().min(MAX_ENCODED_BEAT_SLICES);
+    if count == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(count + 1);
+    let mut last_end = 0u32;
+    for s in slices.iter().take(count) {
+        let start = u32::try_from(s.start_frame).unwrap_or(u32::MAX);
+        let end = u32::try_from(s.end_frame).unwrap_or(u32::MAX).max(start);
+        let beat_micro = (s.beat_offset.max(0.0) * 1_000_000.0)
+            .round()
+            .clamp(0.0, i32::MAX as f64) as i32;
+        out.push((BEAT_SLICE_SLOT, start, beat_micro));
+        last_end = end;
+    }
+    out.push((
+        BEAT_SLICE_END_SLOT,
+        last_end,
+        i32::try_from(count).unwrap_or(i32::MAX),
+    ));
+    out
+}
+
+/// Returns `true` if `held` marks this group as Beat Machine (`$NI_SOURCE_MODE_BEATMACHINE = 5`).
+pub(crate) fn is_beat_machine_held(held: &[(i8, u32, i32)]) -> bool {
+    let key = ir::held_key("$ENGINE_PAR_SOURCE_MODE");
+    held.iter()
+        .any(|&(slot, k, v)| slot == -1 && k == key && v == 5)
 }
 
 /// What a script reads of `group`'s source controls: `(−1, key, value)`.
@@ -517,5 +608,44 @@ mod tests {
         assert!((dec_beat.slices[2].beat_offset - 0.5).abs() < 1e-6);
         assert!((dec_beat.slice_attack_ms - 2.0).abs() < 1e-5);
         assert!((dec_beat.slice_release_ms - 25.0).abs() < 1e-5);
+
+        // Verify metadata & >64-slice Beat Machine encoding.
+        let tm2_meta = encode_source_meta(&dec);
+        assert!(tm2_meta.contains(&(SOURCE_META_SLOT, META_TM2_GRAIN_MS, 42_000)));
+        assert!(tm2_meta.contains(&(SOURCE_META_SLOT, META_TM2_TRANSIENT_COPY, 1)));
+
+        let tone_meta = encode_source_meta(&dec_tone);
+        assert!(tone_meta.contains(&(SOURCE_META_SLOT, META_TONE_DC_FILTER, 1)));
+
+        let tmpro = BParSrcMode {
+            version: 0x106,
+            mode: 8,
+            fields: vec![SourceField {
+                offset: 0,
+                name: "pro_flag_1",
+                value: SourceValue::Flag(false),
+            }],
+            bytes: 8,
+        };
+        let dec_tmpro = decode_source_mode(&tmpro, &params, None, 48_000, 120.0);
+        assert!(!dec_tmpro.tmpro_hq);
+        assert!(encode_source_meta(&dec_tmpro).contains(&(SOURCE_META_SLOT, META_TMPRO_HQ, 0)));
+
+        let big_zs = ZoneSlices {
+            selected: -1,
+            length: Some(96 * 500),
+            markers: (0..=96)
+                .map(|i| NiSliceMarker {
+                    frame: i * 500,
+                    frame_f32: (i * 500) as f32,
+                    extra: 0,
+                })
+                .collect(),
+        };
+        let big_slices = decode_zone_slices(&big_zs, 48_000, 120.0);
+        assert_eq!(big_slices.len(), 96);
+        let encoded = encode_beat_slices(&big_slices);
+        assert_eq!(encoded.len(), 97);
+        assert_eq!(encoded.last(), Some(&(BEAT_SLICE_END_SLOT, 96 * 500, 96)));
     }
 }

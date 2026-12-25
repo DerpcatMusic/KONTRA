@@ -31,7 +31,7 @@ pub(crate) fn init_tables() {
     let _ = &*HANN_512;
 }
 /// Maximum inline slice markers per Beat Machine voice (zero RT allocation).
-pub const MAX_BEAT_SLICES: usize = 64;
+pub const MAX_BEAT_SLICES: usize = 256;
 
 const STFT_N: usize = 512;
 const STFT_HALF: usize = STFT_N / 2;
@@ -61,6 +61,12 @@ pub struct BeatMachineSpec {
     pub out_rate: u32,
 }
 
+impl Default for BeatMachineSpec {
+    fn default() -> Self {
+        Self::from_slices(&[], 120.0, 48_000)
+    }
+}
+
 impl BeatMachineSpec {
     #[must_use]
     pub fn from_slices(slices: &[BeatSlice], tempo_bpm: f64, out_rate: u32) -> Self {
@@ -72,7 +78,7 @@ impl BeatMachineSpec {
         Self {
             slices: arr,
             slice_count: count,
-            tempo_bpm: tempo_bpm.clamp(20.0, 300.0),
+            tempo_bpm: tempo_bpm.clamp(10.0, 960.0),
             attack_ms: 0.5,
             release_ms: 10.0,
             selected_slice: None,
@@ -372,6 +378,7 @@ fn svf_peak_step(x: f32, g: f32, k: f32, a: f32, ic1: &mut f32, ic2: &mut f32) -
 // 1. Beat Machine (Tempo-synced ZoneSlices sequencer)
 // ---------------------------------------------------------------------------
 
+#[derive(Default)]
 struct BeatMachineState {
     spec: BeatMachineSpec,
     /// Monotonic musical beat position (accumulated incrementally so live BPM
@@ -392,16 +399,8 @@ impl BeatMachineState {
     fn new(spec: BeatMachineSpec) -> Self {
         let mut st = Self {
             spec,
-            beat_pos: 0.0,
-            next_slice: 0,
-            active_slice: None,
-            active_pos: 0.0,
-            active_elapsed: 0,
-            prev_pos: 0.0,
-            prev_end: 0,
-            xfade_left: 0,
             xfade_total: ((spec.out_rate as f32 * 0.0015).round() as u32).max(4),
-            done: false,
+            ..Self::default()
         };
         st.init_selected();
         st
@@ -445,7 +444,7 @@ impl BeatMachineState {
             let prev = self.spec.slices.get(count - 2).copied().unwrap_or_default();
             (last.beat_offset - prev.beat_offset).max(0.25)
         } else {
-            let bpm = self.spec.tempo_bpm.clamp(20.0, 300.0);
+            let bpm = self.spec.tempo_bpm.clamp(10.0, 960.0);
             ((last.end_frame.saturating_sub(last.start_frame) as f64 / sr) * (bpm / 60.0)).max(0.25)
         };
         (last.beat_offset.max(0.0) + step_beats).max(0.25)
@@ -459,7 +458,7 @@ impl BeatMachineState {
         let sr = f64::from(self.spec.out_rate);
         let atk_frames = (f64::from(self.spec.attack_ms.max(0.0)) * 0.001 * sr).max(1.0);
         let rel_frames = (f64::from(self.spec.release_ms.max(0.5)) * 0.001 * sr).max(1.0);
-        let beats_per_frame = self.spec.tempo_bpm.clamp(20.0, 300.0) / (60.0 * sr);
+        let beats_per_frame = self.spec.tempo_bpm.clamp(10.0, 960.0) / (60.0 * sr);
         let looped = self.spec.selected_slice.is_none()
             && ctx
                 .loops
@@ -563,6 +562,7 @@ impl BeatMachineState {
 
 struct TimeMachineProState {
     spec: TimeMachineProSpec,
+    hq: bool,
     read_pos: f64,
     started: bool,
     tail_drained: bool,
@@ -578,6 +578,7 @@ impl TimeMachineProState {
     fn new(spec: TimeMachineProSpec) -> Self {
         Self {
             spec,
+            hq: true,
             read_pos: 0.0,
             started: false,
             tail_drained: false,
@@ -591,7 +592,7 @@ impl TimeMachineProState {
     }
 
     fn reset_in_place(&mut self, spec: TimeMachineProSpec) {
-        self.spec = spec;
+        (self.spec, self.hq) = (spec, true);
         (self.read_pos, self.started, self.tail_drained) = (0.0, false, false);
         self.prev_ana_phase.as_flattened_mut().fill(0.0);
         self.synth_phase.as_flattened_mut().fill(0.0);
@@ -614,7 +615,13 @@ impl TimeMachineProState {
         let apply_formant = (self.spec.keep_formants && (pitch_ratio - 1.0).abs() > 0.02)
             || self.spec.formant_shift.abs() > 0.01;
         let formant_ratio = (self.spec.formant_shift.clamp(-2.0, 2.0)).exp2();
-        let lifter = (10.0 + self.spec.envelope_order.clamp(0.0, 1.0) * 26.0).round() as usize;
+        let env_ord = self.spec.envelope_order.clamp(0.0, 1.0);
+        let lifter = if self.hq {
+            10.0 + env_ord * 26.0
+        } else {
+            8.0 + env_ord * 10.0
+        }
+        .round() as usize;
 
         // Read Frame B (pitched at `pitch_step`) centered at `read_pos`.
         let half_b = (STFT_HALF as f64) * pitch_step;
@@ -680,42 +687,44 @@ impl TimeMachineProState {
             let Some(synth_ch) = self.synth_phase.get_mut(ch) else {
                 continue;
             };
-            if !self.started || peak_count == 0 {
+            let step_bin = |k: usize, ph: f32, prev: f32, syn: f32| {
+                let exp = TAU * k as f32 * STFT_HOP as f32 / STFT_N as f32 * phase_scale;
+                princarg(syn + (exp + princarg(ph - prev - exp)) / phase_scale.max(0.05))
+            };
+            if !self.started || (self.hq && peak_count == 0) {
                 new_synth.copy_from_slice(&ph_b);
+            } else if !self.hq {
+                for (k, dst) in new_synth.iter_mut().enumerate() {
+                    let get = |a: &[f32; STFT_BINS]| a.get(k).copied().unwrap_or(0.0);
+                    *dst = step_bin(k, get(&ph_b), get(prev_ana_ch), get(synth_ch));
+                }
             } else {
                 let mut peak_rot = [0.0f32; STFT_BINS];
-                for (pi, &pk_bin) in peaks.iter().take(peak_count).enumerate() {
-                    let ph = ph_b.get(pk_bin).copied().unwrap_or(0.0);
-                    let prev_ph = prev_ana_ch.get(pk_bin).copied().unwrap_or(0.0);
-                    let syn = synth_ch.get(pk_bin).copied().unwrap_or(0.0);
-                    let omega = TAU * pk_bin as f32 * STFT_HOP as f32 / STFT_N as f32;
-                    let expected = omega * phase_scale;
-                    let dev = princarg(ph - prev_ph - expected);
-                    let true_inc = (expected + dev) / phase_scale.max(0.05);
-                    let next_syn = princarg(syn + true_inc);
-                    if let Some(dst) = new_synth.get_mut(pk_bin) {
-                        *dst = next_syn;
+                for (pi, &pk) in peaks.iter().take(peak_count).enumerate() {
+                    let ph = ph_b.get(pk).copied().unwrap_or(0.0);
+                    let next = step_bin(
+                        pk,
+                        ph,
+                        prev_ana_ch.get(pk).copied().unwrap_or(0.0),
+                        synth_ch.get(pk).copied().unwrap_or(0.0),
+                    );
+                    if let Some(d) = new_synth.get_mut(pk) {
+                        *d = next;
                     }
-                    if let Some(rot_slot) = peak_rot.get_mut(pi) {
-                        *rot_slot = next_syn - ph;
+                    if let Some(r) = peak_rot.get_mut(pi) {
+                        *r = next - ph;
                     }
                 }
-                // Lock every bin (including both left & right skirts) to its nearest peak.
                 let mut pi = 0usize;
                 for (k, (&ph, dst)) in ph_b.iter().zip(&mut new_synth).enumerate() {
-                    while pi + 1 < peak_count {
-                        let cur_pk = peaks.get(pi).copied().unwrap_or(0);
-                        let nxt_pk = peaks.get(pi + 1).copied().unwrap_or(cur_pk);
-                        if k.abs_diff(nxt_pk) < k.abs_diff(cur_pk) {
-                            pi += 1;
-                        } else {
-                            break;
-                        }
+                    while pi + 1 < peak_count
+                        && k.abs_diff(peaks.get(pi + 1).copied().unwrap_or(0))
+                            < k.abs_diff(peaks.get(pi).copied().unwrap_or(0))
+                    {
+                        pi += 1;
                     }
-                    let pk_bin = peaks.get(pi).copied().unwrap_or(0);
-                    if k != pk_bin {
-                        let rot = peak_rot.get(pi).copied().unwrap_or(0.0);
-                        *dst = princarg(ph + rot);
+                    if k != peaks.get(pi).copied().unwrap_or(0) {
+                        *dst = princarg(ph + peak_rot.get(pi).copied().unwrap_or(0.0));
                     }
                 }
             }
@@ -826,18 +835,64 @@ impl TimeMachineProState {
 // ---------------------------------------------------------------------------
 
 #[derive(Default)]
-struct TimeMachine2State {
-    spec: TimeMachine2Spec,
+struct OlaCursor {
     cursor: f64,
     grain_pos: [f64; 2],
     grain_phase: f64,
+    init: bool,
+    done: bool,
+}
+
+impl OlaCursor {
+    fn begin(&mut self, start: u64, out: &mut [[f32; 2]]) -> bool {
+        if self.done {
+            out.fill([0.0; 2]);
+            return false;
+        }
+        if !std::mem::replace(&mut self.init, true) {
+            self.cursor = start as f64;
+            self.grain_pos = [self.cursor; 2];
+        }
+        true
+    }
+
+    fn read_pair(
+        &mut self,
+        ctx: &mut ModeRenderCtx<'_>,
+        stride: f64,
+        end: f64,
+    ) -> (u32, [f32; 2], [f32; 2]) {
+        for gp in &mut self.grain_pos {
+            if *gp >= end {
+                *gp = self.cursor;
+            }
+        }
+        let (mut s0, mut s1) = ([[0.0f32; 2]; 1], [[0.0f32; 2]; 1]);
+        let miss = read_source_bandlimited(ctx, self.grain_pos[0], stride, &mut s0)
+            + read_source_bandlimited(ctx, self.grain_pos[1], stride, &mut s1);
+        (miss, s0[0], s1[0])
+    }
+
+    fn advance_silent(&mut self, start: f64, end: f64, delta: f64) -> bool {
+        if !std::mem::replace(&mut self.init, true) {
+            self.cursor = start;
+        }
+        self.cursor += delta;
+        self.grain_pos = [self.cursor; 2];
+        self.done |= self.cursor >= end;
+        self.done
+    }
+}
+
+#[derive(Default)]
+struct TimeMachine2State {
+    spec: TimeMachine2Spec,
+    ola: OlaCursor,
     transient_lock_left: u32,
     transient_cooldown: u32,
     transient_pos: f64,
     fast_energy: f32,
     bg_energy: f32,
-    init: bool,
-    done: bool,
 }
 
 impl TimeMachine2State {
@@ -912,15 +967,8 @@ impl TimeMachine2State {
     }
 
     fn render(&mut self, ctx: &mut ModeRenderCtx<'_>, out: &mut [[f32; 2]]) -> (u32, usize, bool) {
-        if self.done {
-            out.fill([0.0; 2]);
+        if !self.ola.begin(ctx.region.start, out) {
             return (0, 0, true);
-        }
-        if !self.init {
-            let start = ctx.region.start as f64;
-            self.cursor = start;
-            self.grain_pos = [start, start];
-            self.init = true;
         }
         let eff_speed = (self.spec.speed * ctx.speed).clamp(0.05, 8.0);
         let grain_len = grain_frames(self.spec.grain_ms, 8.0, 160.0, self.spec.out_rate, 256.0);
@@ -935,14 +983,12 @@ impl TimeMachine2State {
         let mut written = 0usize;
 
         for (i, frame) in out.iter_mut().enumerate() {
-            if self.cursor >= end {
-                self.done = true;
+            if self.ola.cursor >= end {
+                self.ola.done = true;
                 break;
             }
             let step = (ctx.step + ctx.step_inc * i as f64).max(0.05);
-            if self.transient_cooldown > 0 {
-                self.transient_cooldown -= 1;
-            }
+            self.transient_cooldown = self.transient_cooldown.saturating_sub(1);
 
             if self.transient_lock_left > 0 {
                 let mut one = [[0.0f32; 2]; 1];
@@ -950,37 +996,26 @@ impl TimeMachine2State {
                 *frame = one[0];
                 self.transient_pos += step;
                 if eff_speed < 0.99 {
-                    // During time-stretch slowdown, advance cursor past the transient so it never double-triggers.
-                    self.cursor = self.cursor.max(self.transient_pos);
+                    self.ola.cursor = self.ola.cursor.max(self.transient_pos);
                 } else {
-                    self.cursor += eff_speed * ctx.rate_ratio;
+                    self.ola.cursor += eff_speed * ctx.rate_ratio;
                 }
-                self.grain_pos = [self.cursor, self.cursor];
+                self.ola.grain_pos = [self.ola.cursor; 2];
                 self.transient_lock_left -= 1;
                 written += 1;
                 continue;
             }
 
-            for gp in &mut self.grain_pos {
-                if *gp >= end {
-                    *gp = self.cursor;
-                }
-            }
-            let mut s0 = [[0.0f32; 2]; 1];
-            let mut s1 = [[0.0f32; 2]; 1];
-            miss += read_source_bandlimited(ctx, self.grain_pos[0], step, &mut s0);
-            miss += read_source_bandlimited(ctx, self.grain_pos[1], step, &mut s1);
+            let (m, s0, s1) = self.ola.read_pair(ctx, step, end);
+            miss += m;
 
-            // Transient detection via fast (1.2 ms) vs slow (30 ms) RMS envelope ratio:
-            // steady sine/harmonic tones keep `fast / slow ~ 1.0` (never false-trigger),
-            // while percussive attacks spike > 8x and lock cleanly at unity rate.
             if self.spec.transient_copy {
-                let e0 = s0[0][0] * s0[0][0] + s0[0][1] * s0[0][1];
-                let e1 = s1[0][0] * s1[0][0] + s1[0][1] * s1[0][1];
+                let e0 = s0[0] * s0[0] + s0[1] * s0[1];
+                let e1 = s1[0] * s1[0] + s1[1] * s1[1];
                 let (inst_e, lead_pos, lead_sample) = if e0 >= e1 {
-                    (e0, self.grain_pos[0], s0[0])
+                    (e0, self.ola.grain_pos[0], s0)
                 } else {
-                    (e1, self.grain_pos[1], s1[0])
+                    (e1, self.ola.grain_pos[1], s1)
                 };
                 self.fast_energy = self.fast_energy * fast_decay + inst_e * fast_rise;
                 if self.transient_cooldown == 0
@@ -991,12 +1026,12 @@ impl TimeMachine2State {
                     self.transient_cooldown = (grain_len as u32).max(lock_len * 2);
                     self.transient_pos = lead_pos + step;
                     if eff_speed < 0.99 {
-                        self.cursor = self.cursor.max(self.transient_pos);
+                        self.ola.cursor = self.ola.cursor.max(self.transient_pos);
                     } else {
-                        self.cursor += eff_speed * ctx.rate_ratio;
+                        self.ola.cursor += eff_speed * ctx.rate_ratio;
                     }
-                    self.grain_pos = [self.cursor, self.cursor];
-                    self.grain_phase = 0.0;
+                    self.ola.grain_pos = [self.ola.cursor; 2];
+                    self.ola.grain_phase = 0.0;
                     *frame = lead_sample;
                     written += 1;
                     continue;
@@ -1004,39 +1039,34 @@ impl TimeMachine2State {
                 self.bg_energy = self.bg_energy * bg_decay + inst_e * bg_rise;
             }
 
-            let p0 = self.grain_phase / grain_len;
-            let w0 = 0.5 - 0.5 * (TAU * p0 as f32).cos();
+            let w0 = 0.5 - 0.5 * (TAU * (self.ola.grain_phase / grain_len) as f32).cos();
             let w1 = 1.0 - w0;
-            *frame = [s0[0][0] * w0 + s1[0][0] * w1, s0[0][1] * w0 + s1[0][1] * w1];
+            *frame = [s0[0] * w0 + s1[0] * w1, s0[1] * w0 + s1[1] * w1];
 
-            self.grain_pos[0] += step;
-            self.grain_pos[1] += step;
-            self.cursor += eff_speed * ctx.rate_ratio;
-            let prev_phase = self.grain_phase;
-            self.grain_phase += 1.0;
+            self.ola.grain_pos[0] += step;
+            self.ola.grain_pos[1] += step;
+            self.ola.cursor += eff_speed * ctx.rate_ratio;
+            let prev_phase = self.ola.grain_phase;
+            self.ola.grain_phase += 1.0;
 
-            if self.grain_phase >= grain_len {
-                self.grain_phase %= grain_len;
-                self.grain_pos[0] =
-                    self.best_wsola_offset(ctx, self.grain_pos[1], self.cursor, step);
-            } else if prev_phase < half_grain && self.grain_phase >= half_grain {
-                self.grain_pos[1] =
-                    self.best_wsola_offset(ctx, self.grain_pos[0], self.cursor, step);
+            if self.ola.grain_phase >= grain_len {
+                self.ola.grain_phase %= grain_len;
+                self.ola.grain_pos[0] =
+                    self.best_wsola_offset(ctx, self.ola.grain_pos[1], self.ola.cursor, step);
+            } else if prev_phase < half_grain && self.ola.grain_phase >= half_grain {
+                self.ola.grain_pos[1] =
+                    self.best_wsola_offset(ctx, self.ola.grain_pos[0], self.ola.cursor, step);
             }
             written += 1;
         }
-        (miss, written, self.done)
+        (miss, written, self.ola.done)
     }
 }
 
 #[derive(Default)]
 struct TimeMachine1State {
     spec: TimeMachine1Spec,
-    cursor: f64,
-    grain_pos: [f64; 2],
-    grain_phase: f64,
-    init: bool,
-    done: bool,
+    ola: OlaCursor,
 }
 
 impl TimeMachine1State {
@@ -1048,15 +1078,8 @@ impl TimeMachine1State {
     }
 
     fn render(&mut self, ctx: &mut ModeRenderCtx<'_>, out: &mut [[f32; 2]]) -> (u32, usize, bool) {
-        if self.done {
-            out.fill([0.0; 2]);
+        if !self.ola.begin(ctx.region.start, out) {
             return (0, 0, true);
-        }
-        if !self.init {
-            let start = ctx.region.start as f64;
-            self.cursor = start;
-            self.grain_pos = [start, start];
-            self.init = true;
         }
         let eff_speed = (self.spec.speed * ctx.speed).clamp(0.05, 8.0);
         let grain_len = grain_frames(self.spec.grain_ms, 4.0, 200.0, self.spec.out_rate, 128.0);
@@ -1067,43 +1090,36 @@ impl TimeMachine1State {
         let mut written = 0usize;
 
         for (i, frame) in out.iter_mut().enumerate() {
-            if self.cursor >= end {
-                self.done = true;
+            if self.ola.cursor >= end {
+                self.ola.done = true;
                 break;
             }
             let step = (ctx.step + ctx.step_inc * i as f64).max(0.05);
-            for gp in &mut self.grain_pos {
-                if *gp >= end {
-                    *gp = self.cursor;
-                }
-            }
-            let mut s0 = [[0.0f32; 2]; 1];
-            let mut s1 = [[0.0f32; 2]; 1];
-            miss += read_source_bandlimited(ctx, self.grain_pos[0], step, &mut s0);
-            miss += read_source_bandlimited(ctx, self.grain_pos[1], step, &mut s1);
+            let (m, s0, s1) = self.ola.read_pair(ctx, step, end);
+            miss += m;
 
-            let p0 = (self.grain_phase / grain_len) as f32;
+            let p0 = (self.ola.grain_phase / grain_len) as f32;
             let tri = 1.0 - (2.0 * p0 - 1.0).abs();
             let hann = 0.5 - 0.5 * (TAU * p0).cos();
             let w0 = tri + (hann - tri) * smooth;
             let w1 = 1.0 - w0;
-            *frame = [s0[0][0] * w0 + s1[0][0] * w1, s0[0][1] * w0 + s1[0][1] * w1];
+            *frame = [s0[0] * w0 + s1[0] * w1, s0[1] * w0 + s1[1] * w1];
 
-            self.grain_pos[0] += step;
-            self.grain_pos[1] += step;
-            self.cursor += eff_speed * ctx.rate_ratio;
-            let prev_phase = self.grain_phase;
-            self.grain_phase += 1.0;
+            self.ola.grain_pos[0] += step;
+            self.ola.grain_pos[1] += step;
+            self.ola.cursor += eff_speed * ctx.rate_ratio;
+            let prev_phase = self.ola.grain_phase;
+            self.ola.grain_phase += 1.0;
 
-            if self.grain_phase >= grain_len {
-                self.grain_phase %= grain_len;
-                self.grain_pos[0] = snap_rising_zero(ctx, self.cursor);
-            } else if prev_phase < half_grain && self.grain_phase >= half_grain {
-                self.grain_pos[1] = snap_rising_zero(ctx, self.cursor);
+            if self.ola.grain_phase >= grain_len {
+                self.ola.grain_phase %= grain_len;
+                self.ola.grain_pos[0] = snap_rising_zero(ctx, self.ola.cursor);
+            } else if prev_phase < half_grain && self.ola.grain_phase >= half_grain {
+                self.ola.grain_pos[1] = snap_rising_zero(ctx, self.ola.cursor);
             }
             written += 1;
         }
-        (miss, written, self.done)
+        (miss, written, self.ola.done)
     }
 }
 
@@ -1114,15 +1130,11 @@ impl TimeMachine1State {
 #[derive(Default)]
 struct ToneMachineState {
     spec: ToneMachineSpec,
-    cursor: f64,
-    grain_pos: [f64; 2],
-    grain_phase: f64,
+    ola: OlaCursor,
     svf_ic1: [[f32; 3]; 2],
     svf_ic2: [[f32; 3]; 2],
     dc_x1: [f32; 2],
     dc_y1: [f32; 2],
-    init: bool,
-    done: bool,
 }
 
 impl ToneMachineState {
@@ -1134,15 +1146,8 @@ impl ToneMachineState {
     }
 
     fn render(&mut self, ctx: &mut ModeRenderCtx<'_>, out: &mut [[f32; 2]]) -> (u32, usize, bool) {
-        if self.done {
-            out.fill([0.0; 2]);
+        if !self.ola.begin(ctx.region.start, out) {
             return (0, 0, true);
-        }
-        if !self.init {
-            let start = ctx.region.start as f64;
-            self.cursor = start;
-            self.grain_pos = [start, start];
-            self.init = true;
         }
         let eff_speed = (self.spec.speed * ctx.speed).clamp(0.05, 8.0);
         let sr = f64::from(self.spec.out_rate);
@@ -1150,9 +1155,9 @@ impl ToneMachineState {
         let grain_len = (base_period * (1.5 + 2.5 * f64::from(self.spec.smooth.clamp(0.0, 1.0))))
             .clamp(128.0, 2048.0);
         let half_grain = grain_len * 0.5;
-        if self.grain_phase >= grain_len {
-            self.grain_phase %= grain_len;
-            self.grain_pos[0] = self.cursor;
+        if self.ola.grain_phase >= grain_len {
+            self.ola.grain_phase %= grain_len;
+            self.ola.grain_pos[0] = self.ola.cursor;
         }
         let formant_scale = (self.spec.formant.clamp(-2.0, 2.0)).exp2();
         let grain_stride = (ctx.rate_ratio * f64::from(formant_scale)).clamp(0.05, 8.0);
@@ -1171,27 +1176,19 @@ impl ToneMachineState {
         let mut written = 0usize;
 
         for (i, frame) in out.iter_mut().enumerate() {
-            if self.cursor >= end {
-                self.done = true;
+            if self.ola.cursor >= end {
+                self.ola.done = true;
                 break;
             }
             let step = (ctx.step + ctx.step_inc * i as f64).max(0.05);
             let stride =
                 (grain_stride * (step / ctx.rate_ratio.max(0.05)).powf(0.15)).clamp(0.05, 8.0);
-            for gp in &mut self.grain_pos {
-                if *gp >= end {
-                    *gp = self.cursor;
-                }
-            }
-            let mut s0 = [[0.0f32; 2]; 1];
-            let mut s1 = [[0.0f32; 2]; 1];
-            miss += read_source_bandlimited(ctx, self.grain_pos[0], stride, &mut s0);
-            miss += read_source_bandlimited(ctx, self.grain_pos[1], stride, &mut s1);
+            let (m, s0, s1) = self.ola.read_pair(ctx, stride, end);
+            miss += m;
 
-            let p = (self.grain_phase / grain_len) as f32;
-            let w0 = 0.5 - 0.5 * (TAU * p).cos();
+            let w0 = 0.5 - 0.5 * (TAU * (self.ola.grain_phase / grain_len) as f32).cos();
             let w1 = 1.0 - w0;
-            let mut y = [s0[0][0] * w0 + s1[0][0] * w1, s0[0][1] * w0 + s1[0][1] * w1];
+            let mut y = [s0[0] * w0 + s1[0] * w1, s0[1] * w0 + s1[1] * w1];
 
             for ((((y_ch, ic1), ic2), dc_x), dc_y) in y
                 .iter_mut()
@@ -1214,21 +1211,21 @@ impl ToneMachineState {
             }
             *frame = y;
 
-            self.grain_pos[0] += stride;
-            self.grain_pos[1] += stride;
-            self.cursor += eff_speed * ctx.rate_ratio;
-            let prev_phase = self.grain_phase;
-            self.grain_phase += 1.0;
+            self.ola.grain_pos[0] += stride;
+            self.ola.grain_pos[1] += stride;
+            self.ola.cursor += eff_speed * ctx.rate_ratio;
+            let prev_phase = self.ola.grain_phase;
+            self.ola.grain_phase += 1.0;
 
-            if self.grain_phase >= grain_len {
-                self.grain_phase %= grain_len;
-                self.grain_pos[0] = snap_rising_zero(ctx, self.cursor);
-            } else if prev_phase < half_grain && self.grain_phase >= half_grain {
-                self.grain_pos[1] = snap_rising_zero(ctx, self.cursor);
+            if self.ola.grain_phase >= grain_len {
+                self.ola.grain_phase %= grain_len;
+                self.ola.grain_pos[0] = snap_rising_zero(ctx, self.ola.cursor);
+            } else if prev_phase < half_grain && self.ola.grain_phase >= half_grain {
+                self.ola.grain_pos[1] = snap_rising_zero(ctx, self.ola.cursor);
             }
             written += 1;
         }
-        (miss, written, self.done)
+        (miss, written, self.ola.done)
     }
 }
 
@@ -1434,7 +1431,7 @@ impl SourceModeEngine {
     /// Updates live Beat Machine parameters in place without resetting playback cursor/phase.
     pub fn update_beat_machine(&mut self, spec: &BeatMachineSpec) {
         if let ModeInner::BeatMachine(st) = &mut self.inner {
-            st.spec.tempo_bpm = spec.tempo_bpm.clamp(20.0, 300.0);
+            st.spec.tempo_bpm = spec.tempo_bpm.clamp(10.0, 960.0);
             st.spec.attack_ms = spec.attack_ms;
             st.spec.release_ms = spec.release_ms;
         } else {
@@ -1466,13 +1463,13 @@ impl SourceModeEngine {
         match &self.inner {
             ModeInner::TimeMachine1(st) => {
                 let len = grain_frames(st.spec.grain_ms, 4.0, 200.0, st.spec.out_rate, 128.0);
-                (st.grain_phase / len).rem_euclid(1.0)
+                (st.ola.grain_phase / len).rem_euclid(1.0)
             }
             ModeInner::TimeMachine2(st) => {
                 let len = grain_frames(st.spec.grain_ms, 8.0, 160.0, st.spec.out_rate, 256.0);
-                (st.grain_phase / len).rem_euclid(1.0)
+                (st.ola.grain_phase / len).rem_euclid(1.0)
             }
-            ModeInner::ToneMachine(st) => (st.grain_phase / 512.0).rem_euclid(1.0),
+            ModeInner::ToneMachine(st) => (st.ola.grain_phase / 512.0).rem_euclid(1.0),
             ModeInner::TimeMachinePro(st) => (st.ola_read as f64 / STFT_N as f64).rem_euclid(1.0),
             _ => 0.0,
         }
@@ -1483,14 +1480,14 @@ impl SourceModeEngine {
         let p = phase.rem_euclid(1.0);
         match &mut self.inner {
             ModeInner::TimeMachine1(st) => {
-                st.grain_phase =
+                st.ola.grain_phase =
                     p * grain_frames(st.spec.grain_ms, 4.0, 200.0, st.spec.out_rate, 128.0);
             }
             ModeInner::TimeMachine2(st) => {
-                st.grain_phase =
+                st.ola.grain_phase =
                     p * grain_frames(st.spec.grain_ms, 8.0, 160.0, st.spec.out_rate, 256.0);
             }
-            ModeInner::ToneMachine(st) => st.grain_phase = p * 512.0,
+            ModeInner::ToneMachine(st) => st.ola.grain_phase = p * 512.0,
             _ => {}
         }
     }
@@ -1498,7 +1495,35 @@ impl SourceModeEngine {
     /// Updates host tempo (BPM) live for Beat Machine slice grid spacing.
     pub fn set_tempo_bpm(&mut self, bpm: f64) {
         if let ModeInner::BeatMachine(st) = &mut self.inner {
-            st.spec.tempo_bpm = bpm.clamp(20.0, 300.0);
+            st.spec.tempo_bpm = bpm.clamp(10.0, 960.0);
+        }
+    }
+
+    /// Toggles Time Machine Pro high-quality phase-locking and cepstral resolution.
+    pub fn set_tmpro_hq(&mut self, hq: bool) {
+        if let ModeInner::TimeMachinePro(st) = &mut self.inner {
+            st.hq = hq;
+        }
+    }
+
+    /// Returns whether Time Machine Pro high-quality mode is enabled.
+    #[must_use]
+    pub const fn tmpro_hq(&self) -> bool {
+        matches!(&self.inner, ModeInner::TimeMachinePro(st) if st.hq)
+    }
+
+    /// Returns a cloned snapshot of the active [`SourceModeSpec`], if any.
+    #[must_use]
+    pub fn active_spec(&self) -> Option<SourceModeSpec> {
+        use SourceModeSpec as S;
+        match &self.inner {
+            ModeInner::None => None,
+            ModeInner::BeatMachine(s) => Some(S::BeatMachine(Box::new(s.spec))),
+            ModeInner::TimeMachine1(s) => Some(S::TimeMachine1(s.spec)),
+            ModeInner::TimeMachine2(s) => Some(S::TimeMachine2(s.spec)),
+            ModeInner::TimeMachinePro(s) => Some(S::TimeMachinePro(s.spec)),
+            ModeInner::ToneMachine(s) => Some(S::ToneMachine(s.spec)),
+            ModeInner::Vintage(s) => Some(S::Vintage(s.spec)),
         }
     }
 
@@ -1524,16 +1549,7 @@ impl SourceModeEngine {
         (delta_pos, speed, rate_ratio): (f64, f64, f64),
     ) -> bool {
         let (start, end, n) = (region.start as f64, region.end as f64, frames as f64);
-        let step_tm =
-            |init: &mut bool, cur: &mut f64, gp: &mut [f64; 2], done: &mut bool, s: f64| {
-                if !std::mem::replace(init, true) {
-                    *cur = start;
-                }
-                *cur += (s * speed).clamp(0.05, 8.0) * rate_ratio * n;
-                *gp = [*cur; 2];
-                *done |= *cur >= end;
-                *done
-            };
+        let tm_delta = |s: f64| (s * speed).clamp(0.05, 8.0) * rate_ratio * n;
         match &mut self.inner {
             ModeInner::None => true,
             ModeInner::BeatMachine(st) => {
@@ -1548,7 +1564,7 @@ impl SourceModeEngine {
                     .any(|l| l.end > l.start && l.count != 1 && !(l.until_release && released))
                 {
                     let sr = f64::from(st.spec.out_rate).max(1.0);
-                    let bps = st.spec.tempo_bpm.clamp(20.0, 300.0) / (60.0 * sr);
+                    let bps = st.spec.tempo_bpm.clamp(10.0, 960.0) / (60.0 * sr);
                     st.beat_pos += n * bps;
                     let last = st
                         .spec
@@ -1562,30 +1578,11 @@ impl SourceModeEngine {
                 }
                 st.done
             }
-            ModeInner::TimeMachine1(s) => step_tm(
-                &mut s.init,
-                &mut s.cursor,
-                &mut s.grain_pos,
-                &mut s.done,
-                s.spec.speed,
-            ),
-            ModeInner::TimeMachine2(s) => step_tm(
-                &mut s.init,
-                &mut s.cursor,
-                &mut s.grain_pos,
-                &mut s.done,
-                s.spec.speed,
-            ),
-            ModeInner::ToneMachine(s) => step_tm(
-                &mut s.init,
-                &mut s.cursor,
-                &mut s.grain_pos,
-                &mut s.done,
-                s.spec.speed,
-            ),
+            ModeInner::TimeMachine1(s) => s.ola.advance_silent(start, end, tm_delta(s.spec.speed)),
+            ModeInner::TimeMachine2(s) => s.ola.advance_silent(start, end, tm_delta(s.spec.speed)),
+            ModeInner::ToneMachine(s) => s.ola.advance_silent(start, end, tm_delta(s.spec.speed)),
             ModeInner::TimeMachinePro(s) => {
-                s.read_pos = s.read_pos.max(start)
-                    + (s.spec.speed * speed).clamp(0.05, 8.0) * rate_ratio * n;
+                s.read_pos = s.read_pos.max(start) + tm_delta(s.spec.speed);
                 s.done |= s.read_pos >= end;
                 s.done
             }
@@ -1618,5 +1615,174 @@ impl SourceModeEngine {
             ModeInner::ToneMachine(st) => st.render(ctx, out),
             ModeInner::Vintage(st) => st.render(ctx, out),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kontra_stream::{BlobKey, Encoding, MemSource, SampleFmt, Store, StoreConfig};
+    use std::sync::Arc;
+
+    fn make_sine_region(store: &mut Store, frames: u64, hz: f64, sr: u32) -> Region {
+        let fmt = SampleFmt {
+            encoding: Encoding::F32,
+            channels: 1,
+        };
+        let bytes: Vec<u8> = (0..frames)
+            .flat_map(|i| {
+                let t = i as f64 / f64::from(sr);
+                let s = ((std::f64::consts::TAU * hz * t).sin() * 0.6
+                    + (std::f64::consts::TAU * 2.0 * hz * t).sin() * 0.25)
+                    as f32;
+                s.to_le_bytes()
+            })
+            .collect();
+        let sample = store
+            .load(
+                &BlobKey {
+                    file: format!("srcmode-{frames}-{hz}").into(),
+                    offset: 0,
+                    fmt,
+                },
+                Arc::new(MemSource::new(fmt, bytes)),
+                frames,
+                std::slice::from_ref(&(0..frames)),
+            )
+            .expect("load sample");
+        Region {
+            sample,
+            start: 0,
+            end: frames,
+            loops: None,
+            reverse: false,
+            mix: None,
+            table: None,
+        }
+    }
+
+    #[test]
+    fn beat_machine_supports_over_64_slices_and_fast_tempo_scaling() {
+        let sr = 48_000u32;
+        let slice_len = 240u64;
+        let slice_count = 96usize;
+        assert!(slice_count > 64 && slice_count <= MAX_BEAT_SLICES);
+        let total = slice_len * slice_count as u64;
+        let mut store = Store::new(StoreConfig::DEFAULT).expect("store");
+        let region = make_sine_region(&mut store, total, 440.0, sr);
+        let slices: Vec<BeatSlice> = (0..slice_count)
+            .map(|i| BeatSlice {
+                start_frame: i as u64 * slice_len,
+                end_frame: (i as u64 + 1) * slice_len,
+                beat_offset: i as f64 * 0.05,
+            })
+            .collect();
+        // 480 BPM (= 120 BPM * 4x saved speed) must not be clamped to 300 BPM.
+        let spec = BeatMachineSpec::from_slices(&slices, 480.0, sr);
+        assert_eq!(spec.slice_count, slice_count);
+        assert!((spec.tempo_bpm - 480.0).abs() < 1e-6);
+
+        let mut eng = SourceModeEngine::new(SourceModeSpec::BeatMachine(Box::new(spec)));
+        match eng.active_spec() {
+            Some(SourceModeSpec::BeatMachine(s)) => {
+                assert_eq!(s.slice_count, slice_count);
+                assert!((s.tempo_bpm - 480.0).abs() < 1e-6);
+            }
+            other => panic!("expected BeatMachine spec, got {other:?}"),
+        }
+        let client = store.client();
+        let mut decoded = Decoded::new();
+        let mut win = vec![[0.0f32; 2]; 512];
+        let mut out = vec![[0.0f32; 2]; 30_000];
+        let mut ctx = ModeRenderCtx {
+            region: &region,
+            loops: &[],
+            released: false,
+            client: &client,
+            mix: None,
+            decoded: &mut decoded,
+            win: &mut win,
+            step: 1.0,
+            step_inc: 0.0,
+            speed: 1.0,
+            rate_ratio: 1.0,
+        };
+        let (miss, written, done) = eng.render(&mut ctx, &mut out);
+        assert_eq!(miss, 0);
+        assert!(done, "96 slices at 480 BPM should finish within 30k frames");
+        assert!(written > 20_000 && written < 30_000, "written={written}");
+        // Slice #80 triggers at beat 4.0 -> 4.0 / (480/60) * 48000 = 24000 frames; verify audio there!
+        let late_peak = out[23_500..written]
+            .iter()
+            .map(|f| f[0].abs().max(f[1].abs()))
+            .fold(0.0f32, f32::max);
+        assert!(
+            late_peak > 0.1,
+            "slices past #64 must produce audible audio (peak={late_peak})"
+        );
+        assert!(
+            out[..written]
+                .iter()
+                .all(|f| f[0].is_finite() && f[1].is_finite())
+        );
+    }
+
+    #[test]
+    fn tmpro_hq_flag_toggles_phase_locking_cleanly() {
+        let sr = 48_000u32;
+        let mut store = Store::new(StoreConfig::DEFAULT).expect("store");
+        let region = make_sine_region(&mut store, 16_384, 330.0, sr);
+        let render = |hq: bool| {
+            let mut eng =
+                SourceModeEngine::new(SourceModeSpec::TimeMachinePro(TimeMachineProSpec {
+                    speed: 0.6,
+                    keep_formants: true,
+                    formant_shift: 0.35,
+                    envelope_order: 0.7,
+                    out_rate: sr,
+                }));
+            eng.set_tmpro_hq(hq);
+            assert_eq!(eng.tmpro_hq(), hq);
+            let client = store.client();
+            let mut decoded = Decoded::new();
+            let mut win = vec![[0.0f32; 2]; 2048];
+            let mut out = vec![[0.0f32; 2]; 4096];
+            let mut ctx = ModeRenderCtx {
+                region: &region,
+                loops: &[],
+                released: false,
+                client: &client,
+                mix: None,
+                decoded: &mut decoded,
+                win: &mut win,
+                step: 1.25,
+                step_inc: 0.0,
+                speed: 1.0,
+                rate_ratio: 1.0,
+            };
+            let _ = eng.render(&mut ctx, &mut out);
+            out
+        };
+        let hi = render(true);
+        let lo = render(false);
+        assert!(hi.iter().all(|f| f[0].is_finite() && f[1].is_finite()));
+        assert!(lo.iter().all(|f| f[0].is_finite() && f[1].is_finite()));
+        let peak_hi = hi.iter().map(|f| f[0].abs()).fold(0.0f32, f32::max);
+        let peak_lo = lo.iter().map(|f| f[0].abs()).fold(0.0f32, f32::max);
+        assert!(peak_hi > 0.1 && peak_lo > 0.1, "peaks {peak_hi} {peak_lo}");
+        let diff_rms = (hi[512..]
+            .iter()
+            .zip(&lo[512..])
+            .map(|(a, b)| {
+                let d = a[0] - b[0];
+                d * d
+            })
+            .sum::<f32>()
+            / (hi.len() - 512) as f32)
+            .sqrt();
+        assert!(
+            diff_rms > 1e-3,
+            "HQ vs standard TMPro should differ measurably (diff_rms={diff_rms})"
+        );
     }
 }

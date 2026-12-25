@@ -358,16 +358,18 @@ pub enum Shape {
     Bend { side: Side },
 }
 
+#[inline]
+fn clamp01(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
 /// The phase warp `w` reads at phase `p`, both in 0..1.
 #[must_use]
 pub fn warp(w: Warp, p: f32) -> f32 {
-    let clamp01 = |v: f32| {
-        if v.is_finite() {
-            v.clamp(0.0, 1.0)
-        } else {
-            0.0
-        }
-    };
     let (p, a) = (clamp01(p), clamp01(w.amount));
     let lean = |side: Side| match side {
         Side::Minus => -a,
@@ -1210,7 +1212,10 @@ fn level(x: f64) -> (usize, usize, f32) {
 /// The level `s` a form's shaper leaves at phase `p`.
 #[must_use]
 pub fn shape(w: Warp, p: f32, s: f32) -> f32 {
-    let a = w.amount;
+    if !s.is_finite() {
+        return 0.0;
+    }
+    let (p, a) = (clamp01(p), clamp01(w.amount));
     let window = |x: f32| {
         let x = if x > 0.5 { 1.0 - x } else { x };
         if x > 0.25 {
@@ -1773,6 +1778,172 @@ mod tests {
             }
             let ns_vf = t0.elapsed().as_nanos() as f64 / total_frames;
             println!("{label:<32} | {ns_vf:>6.2} ns/vf");
+        }
+    }
+
+    #[test]
+    fn all_34_forms_match_f64_oracle_and_produce_distinct_spectra() {
+        let form_pair = |kind: u8| -> (Shape, Shaper) {
+            let sh = form(kind).unwrap_or(Shape::Off);
+            let sp = match kind {
+                2 => Shaper::Edges,
+                3 => Shaper::Window,
+                18 => Shaper::Saturate,
+                19 => Shaper::Fold,
+                20 => Shaper::Blinds(2),
+                21 => Shaper::Blinds(4),
+                22 => Shaper::Blinds(6),
+                23 => Shaper::Blinds(8),
+                24 => Shaper::Arch,
+                25 => Shaper::Peak,
+                26 => Shaper::Fall,
+                27 => Shaper::Wrap,
+                _ => Shaper::Off,
+            };
+            (sh, sp)
+        };
+
+        // Independent f64 shaper oracle for forms 1..=3, 18..=27.
+        let window_f64 = |x: f64| -> f64 {
+            let x = if x > 0.5 { 1.0 - x } else { x };
+            if x > 0.25 {
+                1.0 - (0.5 - x).powi(3) * 32.0
+            } else {
+                x.powi(3) * 32.0
+            }
+        };
+        let shaper_f64 = |sp: Shaper, p: f64, a: f64, s: f64| -> f64 {
+            match sp {
+                Shaper::Off => s,
+                Shaper::Edges if p < 0.25 => window_f64(2.0 * p) * s,
+                Shaper::Edges if p > 0.75 => window_f64(2.0 * p - 1.0) * s,
+                Shaper::Edges => s,
+                Shaper::Window => window_f64(p) * s,
+                Shaper::Saturate => ((a * a * 8.0 + 1.0) * s).clamp(-1.0, 1.0),
+                Shaper::Fold => {
+                    let t = (a * a * 3.75 + 0.25) * s + 0.25;
+                    ((t - t.round()).abs() - 0.25) * 4.0
+                }
+                Shaper::Blinds(n) if (f64::from(n) * 2.0 * p) as i32 % 2 != 0 => (1.0 - a) * s,
+                Shaper::Blinds(_) => s,
+                Shaper::Arch => (p * std::f64::consts::PI).sin() * s,
+                Shaper::Peak if p < 0.5 => (2.0 * p) * s,
+                Shaper::Peak => (1.0 - 2.0 * (p - 0.5)) * s,
+                Shaper::Fall => (1.0 - p) * s,
+                Shaper::Wrap => {
+                    let t = if p >= 0.5 { s + a } else { s - a };
+                    if t < -1.0 {
+                        t + 2.0
+                    } else if t > 1.0 {
+                        t - 2.0
+                    } else {
+                        t
+                    }
+                }
+            }
+        };
+
+        // 1. Differential f64 verification + hostile NaN/Inf/out-of-range safety for all 34 forms.
+        for kind in 0..=33u8 {
+            let (sh, sp) = form_pair(kind);
+            for &a in &[0.0f32, 0.25, 0.6, 0.9] {
+                let w = Warp {
+                    shape: sh,
+                    shaper: sp,
+                    amount: a,
+                };
+                for step_i in 1..32 {
+                    let p = step_i as f32 / 32.0;
+                    let wp = warp(w, p);
+                    assert!(
+                        wp.is_finite() && (0.0..=1.0).contains(&wp),
+                        "form {kind} warp out of bounds: {wp}"
+                    );
+                    let s = (std::f64::consts::TAU * f64::from(wp)).sin() as f32 * 0.8;
+                    let got = shape(w, p, s);
+                    let want = shaper_f64(sp, f64::from(p), f64::from(a), f64::from(s));
+                    assert!(
+                        got.is_finite() && (f64::from(got) - want).abs() < 1e-5,
+                        "form {kind} p={p} a={a}: got={got} want={want}"
+                    );
+                }
+            }
+            for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -5.0, 5.0] {
+                let w = Warp {
+                    shape: sh,
+                    shaper: sp,
+                    amount: bad,
+                };
+                assert!(warp(w, bad).is_finite(), "form {kind} warp NaN/Inf");
+                assert!(shape(w, bad, bad).is_finite(), "form {kind} shape NaN/Inf");
+                assert!(
+                    shape(w, 0.3, bad).is_finite(),
+                    "form {kind} shape bad sample"
+                );
+            }
+        }
+
+        // 2. Render a 2-harmonic table through every SYNC (1..=3, 24..=26) and shaper (18..=23, 27)
+        // form and prove non-silence and pairwise distinct outputs.
+        let mut data = Vec::new();
+        let mut spans = Vec::new();
+        for &len in &SIZE {
+            let first = data.len() as u32;
+            for i in 0..len {
+                let ph = f64::from(i) / f64::from(len);
+                let s = 0.7 * (std::f64::consts::TAU * ph).sin()
+                    + 0.25 * (std::f64::consts::TAU * 2.0 * ph).sin();
+                data.push((s * 30_000.0).round() as i16);
+            }
+            spans.push((first, len));
+        }
+        let data: std::sync::Arc<[i16]> = data.into();
+        let spans: std::sync::Arc<[(u32, u32)]> = spans.into();
+        let step = PERIOD * 220.0 / 48_000.0;
+        let check_kinds: [u8; 14] = [0, 1, 2, 3, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27];
+        let mut rendered: Vec<(u8, Vec<f32>)> = Vec::new();
+        for kind in check_kinds {
+            let (sh, sp) = form_pair(kind);
+            let read = Read {
+                position: 0.0,
+                phase: 0.0,
+                phase_random: 0.0,
+                gain: 1.0,
+                inharmonic: Inharmonic::OFF,
+                modosc: ModOsc::OFF,
+                rate: 48_000.0,
+                quality: Quality::Medium,
+                warps: [
+                    Warp {
+                        shape: sh,
+                        shaper: sp,
+                        amount: 0.65,
+                    },
+                    Warp::OFF,
+                ],
+            };
+            let mut tbl =
+                Table::new((data.clone(), 1.0 / 32_767.0), spans.clone(), read).expect("table");
+            let mut out = vec![[0.0f32; 2]; 512];
+            tbl.render(|i| i as f64 * step, Some((step, 0.0)), step, &mut out);
+            let mono: Vec<f32> = out.iter().map(|f| f[0]).collect();
+            assert!(mono.iter().all(|v| v.is_finite()), "form {kind} non-finite");
+            let rms = (mono.iter().map(|v| v * v).sum::<f32>() / mono.len() as f32).sqrt();
+            assert!(rms > 0.05, "form {kind} silent (rms={rms})");
+            rendered.push((kind, mono));
+        }
+        for i in 0..rendered.len() {
+            for j in (i + 1)..rendered.len() {
+                let (ki, a) = &rendered[i];
+                let (kj, b) = &rendered[j];
+                let diff = (a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum::<f32>()
+                    / a.len() as f32)
+                    .sqrt();
+                assert!(
+                    diff > 5e-3,
+                    "forms {ki} and {kj} must produce distinct outputs (diff_rms={diff})"
+                );
+            }
         }
     }
 }
