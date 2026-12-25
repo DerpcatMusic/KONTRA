@@ -237,13 +237,10 @@ fn an_additive_cutoff_route_interpolates_in_hertz() {
 }
 
 #[test]
-fn a_write_after_init_opens_a_shared_group_filter_while_the_note_sounds() {
-    check_group_filter_write(false);
-}
-
-#[test]
-fn a_graph_group_input_follows_filter_writes_while_the_note_sounds() {
-    check_group_filter_write(true);
+fn group_filter_writes_after_init_open_shared_and_graph_chains_live() {
+    for with_graph in [false, true] {
+        check_group_filter_write(with_graph);
+    }
 }
 
 fn check_group_filter_write(with_graph: bool) {
@@ -1118,13 +1115,10 @@ fn a_notes_own_bend_moves_its_pitch_bend_routes() {
 }
 
 #[test]
-fn a_lagging_controller_route_glides_as_a_one_pole() {
-    a_lagging_cc11_route(false);
-}
-
-#[test]
-fn a_fast_lag_keeps_its_own_time_beside_a_slow_one() {
-    a_lagging_cc11_route(true);
+fn lagging_controller_route_glides_independently_of_other_lags() {
+    for with_slow_sibling in [false, true] {
+        a_lagging_cc11_route(with_slow_sibling);
+    }
 }
 
 /// CC 11 lagging its 120 ms on the level; `slow`: beside the wheel, held,
@@ -1363,19 +1357,14 @@ fn a_velocity_rate_route_speeds_a_voices_lfo() {
 }
 
 #[test]
-fn a_live_controller_moves_an_lfos_rate_mid_note() {
-    an_lfos_rate_moved_mid_note(0, ir::LfoParam::Hz);
-}
-
-#[test]
-fn a_live_controller_moves_an_lfos_rate_knob_mid_note() {
-    // One octave up at full travel: 2 Hz, as the Hz route's.
-    an_lfos_rate_moved_mid_note(0, ir::LfoParam::Rate);
-}
-
-#[test]
-fn a_rate_route_reaches_an_lfo_past_the_eighth() {
-    an_lfos_rate_moved_mid_note(11, ir::LfoParam::Hz);
+fn live_controller_moves_lfo_rate_across_params_and_high_indices() {
+    for (lfo, param) in [
+        (0, ir::LfoParam::Hz),
+        (0, ir::LfoParam::Rate),
+        (11, ir::LfoParam::Hz),
+    ] {
+        an_lfos_rate_moved_mid_note(lfo, param);
+    }
 }
 
 /// LFO `n` of a group (the ones before it idle), its rate moved by the
@@ -3171,4 +3160,606 @@ fn lfo_phase_onset_applies_to_envelope_start_offset_and_loop_shift() {
         "envelope attack should see latched LFO phase (100 ms, not halved 50 ms), got {}",
         buf[63][0]
     );
+}
+
+mod pitch_bend_ramp {
+    use std::sync::Arc;
+
+    use crate::common::make_sample;
+    use kontra_engine::{Engine, Event, Group, HostNote, Plan, SampleTime, Timed, Zone, ir};
+    use kontra_stream::{Store, StoreConfig};
+    use kontra_voice::Region;
+
+    fn make_ramp_sample(store: &mut Store, frames: usize) -> Arc<kontra_stream::Sample> {
+        make_sample(store, "<engine-ramp>", frames, |i| i as f32 / frames as f32)
+    }
+
+    #[test]
+    fn engine_pitch_bend_uses_32_frame_linear_ramp_without_step_jump() {
+        let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+        let sample = make_ramp_sample(&mut store, 8192);
+        let mut zone = Zone::new(
+            Region {
+                sample,
+                start: 0,
+                end: 8192,
+                loops: None,
+                mix: None,
+                table: None,
+                reverse: false,
+            },
+            60,
+            48_000,
+        );
+        zone.keys = 60..=60;
+        let mut group = Group::standard();
+        group.mods.push(ir::Mod {
+            name: String::new(),
+            slot: 0,
+            target: 0,
+            bypass: false,
+            route: ir::ModRoute {
+                span: 12.0,
+                ..ir::ModRoute::new(ir::Source::PitchBend, ir::ParamAddr::Pitch, 1.0)
+            },
+        });
+        let mut plan = Plan::new(vec![zone], 8);
+        plan.groups = vec![group];
+        let mut engine = Engine::new(Arc::new(plan), store.client(), 48_000);
+
+        let on = Timed {
+            at: SampleTime(0),
+            body: Event::NoteOn {
+                note: HostNote {
+                    port: 0,
+                    channel: 0,
+                    key: 60,
+                    id: -1,
+                    clap: true,
+                },
+                velocity: 0.8,
+                tune: 0.0,
+            },
+        };
+        let mut warmup = [[0.0f32; 2]; 64];
+        engine.process(&mut warmup, &[on]);
+
+        // Jump pitch bend from 0 to +12 semitones (step 1.0 -> 2.0) at frame 0.
+        // Raw 14-bit pitch bend max = 16383 -> wheel = +1.0.
+        let word0 = (0x20u32 << 24) | (0xE0u32 << 16) | 0x7F7F;
+        let bend = Timed {
+            at: SampleTime(0),
+            body: Event::Ump([word0, 0]),
+        };
+        let mut buf = [[0.0f32; 2]; 64];
+        engine.process(&mut buf, &[bend]);
+
+        // Measure step per frame relative to the unbent baseline step.
+        let baseline = f64::from(warmup[33][0] - warmup[32][0]);
+        assert!(baseline > 0.0, "warmup must render non-zero ramp");
+        let step_at = |k: usize| f64::from(buf[k + 1][0] - buf[k][0]) / baseline;
+        let early = step_at(1);
+        let mid = step_at(16);
+        let settled = step_at(40);
+        // With the old set_step(), early was ~2.0 (step jump); with a 32-frame ramp,
+        // early is ~1.06, mid is ~1.53, settled is ~2.0.
+        assert!(
+            early < 1.25 && early > 0.95,
+            "pitch must ramp smoothly from 1.0 rather than jumping (early={early})"
+        );
+        assert!(
+            (mid - 1.5).abs() < 0.15,
+            "pitch midpoint at frame 16 must be ~1.5 (mid={mid})"
+        );
+        assert!(
+            (settled - 2.0).abs() < 0.05,
+            "pitch after 32 frames must settle at 2.0 (settled={settled})"
+        );
+    }
+}
+
+mod advanced_modulators {
+    use crate::common::{
+        build_prepared_engine as build_engine, channel_at as mono_at_ev, dc_sample, mean_channel,
+        off_ch as note_off, on_ch as note_on, poly_at as poly_at_ev,
+        render_blocks_pos as render_blocks, rms_channel, zone_for,
+    };
+    use kontra_engine::ir;
+
+    #[test]
+    fn poly_aftertouch_vs_mono_aftertouch_are_strictly_isolated() {
+        let sample = dc_sample(0, 0.5, 0.5, 16_384);
+        let build_at_inst = |source: ir::Source| {
+            let vol_mod = ir::Mod {
+                name: "at".into(),
+                slot: 0,
+                target: 0,
+                bypass: false,
+                route: ir::ModRoute::new(source, ir::ParamAddr::Volume, 1.0)
+                    .law(ir::RouteLaw::Gain(ir::Curve::Depth { power: 1 })),
+            };
+            let group = ir::Group {
+                mods: vec![vol_mod],
+                zones: vec![
+                    ir::Zone {
+                        pan: -1.0,
+                        ..zone_for(0, 60..=60, 60, 16_384)
+                    },
+                    ir::Zone {
+                        pan: 1.0,
+                        ..zone_for(0, 64..=64, 64, 16_384)
+                    },
+                ],
+                ..ir::Group::DEFAULT
+            };
+            ir::Instrument {
+                samples: vec![sample.ir.clone()],
+                groups: vec![group],
+                ..ir::Instrument::DEFAULT
+            }
+        };
+
+        // Case A: PolyPressure responds ONLY to PolyAT on its own key, NEVER to MonoAT or another key's PolyAT.
+        {
+            let (mut engine, _store) = build_engine(
+                &build_at_inst(ir::Source::PolyPressure),
+                std::slice::from_ref(&sample.source),
+            );
+            let events = [
+                note_on(0, 0, 60, 1.0),
+                note_on(0, 0, 64, 1.0),
+                mono_at_ev(512, 0, 127),
+                poly_at_ev(1536, 0, 60, 127),
+            ];
+            let out = render_blocks(&mut engine, 3072, 256, &events);
+            let after_mono_l = rms_channel(&out[1024..1536], 0);
+            let after_mono_r = rms_channel(&out[1024..1536], 1);
+            assert!(
+                after_mono_l < 0.01 && after_mono_r < 0.01,
+                "PolyPressure must ignore MonoAT: L={after_mono_l}, R={after_mono_r}"
+            );
+            let after_poly_l = rms_channel(&out[2304..3072], 0);
+            let after_poly_r = rms_channel(&out[2304..3072], 1);
+            assert!(
+                after_poly_l > 0.35 && after_poly_r < 0.01,
+                "PolyAT(60) must modulate ONLY voice 60 (L), not voice 64 (R): L={after_poly_l}, R={after_poly_r}"
+            );
+        }
+
+        // Case B: ChannelPressure responds ONLY to MonoAT (modulating BOTH voices), NEVER to PolyAT.
+        {
+            let (mut engine, _store) = build_engine(
+                &build_at_inst(ir::Source::ChannelPressure),
+                std::slice::from_ref(&sample.source),
+            );
+            let events = [
+                note_on(0, 0, 60, 1.0),
+                note_on(0, 0, 64, 1.0),
+                poly_at_ev(512, 0, 60, 127),
+                mono_at_ev(1536, 0, 127),
+            ];
+            let out = render_blocks(&mut engine, 3072, 256, &events);
+            let after_poly_l = rms_channel(&out[1024..1536], 0);
+            let after_poly_r = rms_channel(&out[1024..1536], 1);
+            assert!(
+                after_poly_l < 0.01 && after_poly_r < 0.01,
+                "ChannelPressure must ignore PolyAT: L={after_poly_l}, R={after_poly_r}"
+            );
+            let after_mono_l = rms_channel(&out[2304..3072], 0);
+            let after_mono_r = rms_channel(&out[2304..3072], 1);
+            assert!(
+                after_mono_l > 0.35 && after_mono_r > 0.35,
+                "MonoAT must modulate BOTH voices (L and R): L={after_mono_l}, R={after_mono_r}"
+            );
+        }
+    }
+
+    // ============================================================================
+    // 4. Full Modulation Matrix Parity
+    // ============================================================================
+
+    #[test]
+    fn lfo_to_lfo_rate_and_intensity_modulation_and_cycle_guard() {
+        let sample = dc_sample(0, 0.5, 0.5, 24_000);
+        let render_with_mod = |enable_rate_mod: bool,
+                               enable_intensity_mod: bool,
+                               mutual_cycle: bool| {
+            let mut mods = vec![ir::Mod {
+                name: "lfo1_vol".into(),
+                slot: 1,
+                target: 0,
+                bypass: false,
+                route: ir::ModRoute::new(ir::Source::Lfo(1), ir::ParamAddr::Volume, 0.8)
+                    .law(ir::RouteLaw::Gain(ir::Curve::Depth { power: 1 })),
+            }];
+            if enable_rate_mod {
+                mods.push(ir::Mod {
+                    name: "lfo0_to_lfo1_rate".into(),
+                    slot: 0,
+                    target: 0,
+                    bypass: false,
+                    route: ir::ModRoute::new(
+                        ir::Source::Lfo(0),
+                        ir::ParamAddr::LfoParam {
+                            lfo: 1,
+                            param: ir::LfoParam::Rate,
+                        },
+                        1.0,
+                    )
+                    .span(3.0)
+                    .law(ir::RouteLaw::Range([0.1, 100.0])),
+                });
+            }
+            if enable_intensity_mod {
+                mods.push(ir::Mod {
+                    name: "lfo0_to_lfo1_depth".into(),
+                    slot: 0,
+                    target: 1,
+                    bypass: false,
+                    route: ir::ModRoute::new(
+                        ir::Source::Lfo(0),
+                        ir::ParamAddr::RouteIntensity {
+                            of: ir::Source::Lfo(1),
+                        },
+                        0.9,
+                    ),
+                });
+            }
+            if mutual_cycle {
+                mods.push(ir::Mod {
+                    name: "lfo1_to_lfo0_rate".into(),
+                    slot: 1,
+                    target: 1,
+                    bypass: false,
+                    route: ir::ModRoute::new(
+                        ir::Source::Lfo(1),
+                        ir::ParamAddr::LfoParam {
+                            lfo: 0,
+                            param: ir::LfoParam::Rate,
+                        },
+                        0.5,
+                    )
+                    .span(2.0)
+                    .law(ir::RouteLaw::Range([0.1, 100.0])),
+                });
+            }
+            let group = ir::Group {
+                lfos: vec![
+                    ir::Lfo {
+                        wave: ir::Wave::Sine,
+                        rate: ir::Rate::Hz(2.0),
+                        phase: 0.25,
+                        fade_ms: 0.0,
+                        clock: ir::Clock::Voice,
+                    },
+                    ir::Lfo {
+                        wave: ir::Wave::Sine,
+                        rate: ir::Rate::Hz(5.0),
+                        phase: 0.0,
+                        fade_ms: 0.0,
+                        clock: ir::Clock::Voice,
+                    },
+                ],
+                mods,
+                zones: vec![zone_for(0, 0..=127, 60, 24_000)],
+                ..ir::Group::DEFAULT
+            };
+            let inst = ir::Instrument {
+                samples: vec![sample.ir.clone()],
+                groups: vec![group],
+                ..ir::Instrument::DEFAULT
+            };
+            let (mut engine, _store) = build_engine(&inst, std::slice::from_ref(&sample.source));
+            render_blocks(&mut engine, 16_000, 256, &[note_on(0, 0, 60, 1.0)])
+        };
+
+        let base = render_with_mod(false, false, false);
+        let rate_modded = render_with_mod(true, false, false);
+        let depth_modded = render_with_mod(false, true, false);
+        let cyclic = render_with_mod(true, false, true);
+
+        let max_diff = |a: &[[f32; 2]], b: &[[f32; 2]]| -> f32 {
+            a.iter()
+                .zip(b)
+                .fold(0.0f32, |m, (x, y)| m.max((x[0] - y[0]).abs()))
+        };
+        assert!(
+            max_diff(&base, &rate_modded) > 0.05,
+            "LFO -> LFO rate modulation must audibly shift target LFO trajectory"
+        );
+        assert!(
+            max_diff(&base, &depth_modded) > 0.05,
+            "LFO -> LFO intensity modulation must audibly shift target LFO depth"
+        );
+        assert!(
+            cyclic.iter().all(|f| f[0].is_finite() && f[1].is_finite()),
+            "Mutual LFO <-> LFO modulation must stay finite and terminate cleanly"
+        );
+    }
+
+    #[test]
+    fn velocity_and_internal_mod_to_ahdsr_attack_changes_attack_time() {
+        let sample = dc_sample(0, 0.5, 0.5, 16_000);
+        let render_attack = |source: ir::Source, velocity: f64, depth: f32| {
+            let group = ir::Group {
+                envelope: ir::Envelope {
+                    attack: 0.08, // 80 ms base attack
+                    hold: 0.0,
+                    decay: 0.0,
+                    sustain: 1.0,
+                    release: 0.01,
+                    ..ir::Envelope::GATE
+                },
+                lfos: vec![ir::Lfo {
+                    wave: ir::Wave::Sine,
+                    rate: ir::Rate::Hz(1.0),
+                    phase: 0.25, // starts at +1.0
+                    fade_ms: 0.0,
+                    clock: ir::Clock::Voice,
+                }],
+                mods: vec![ir::Mod {
+                    name: "attack_mod".into(),
+                    slot: 0,
+                    target: 0,
+                    bypass: false,
+                    route: ir::ModRoute::new(
+                        source,
+                        ir::ParamAddr::EnvelopeStage {
+                            envelope: None,
+                            stage: ir::EnvStage::Attack,
+                        },
+                        depth,
+                    )
+                    .law(ir::RouteLaw::Time(ir::TimeScale::Linear { power: 1 })),
+                }],
+                zones: vec![zone_for(0, 0..=127, 60, 16_000)],
+                ..ir::Group::DEFAULT
+            };
+            let inst = ir::Instrument {
+                samples: vec![sample.ir.clone()],
+                groups: vec![group],
+                ..ir::Instrument::DEFAULT
+            };
+            let (mut engine, _store) = build_engine(&inst, std::slice::from_ref(&sample.source));
+            render_blocks(&mut engine, 4096, 256, &[note_on(0, 0, 60, velocity)])
+        };
+
+        let low_vel = render_attack(ir::Source::Velocity, 0.1, -0.8);
+        let high_vel = render_attack(ir::Source::Velocity, 1.0, -0.8);
+        let early_low = mean_channel(&low_vel[768..1280], 0);
+        let early_high = mean_channel(&high_vel[768..1280], 0);
+        assert!(
+            early_high > early_low * 1.5,
+            "Velocity -> AHDSR Attack must shorten attack at high velocity: low={early_low}, high={early_high}"
+        );
+
+        let no_mod = render_attack(ir::Source::Lfo(0), 1.0, 0.0);
+        let lfo_mod = render_attack(ir::Source::Lfo(0), 1.0, -0.8);
+        let early_unmod = mean_channel(&no_mod[768..1280], 0);
+        let early_lfo = mean_channel(&lfo_mod[768..1280], 0);
+        assert!(
+            early_lfo > early_unmod * 1.5,
+            "Internal LFO -> AHDSR Attack must shorten attack: unmod={early_unmod}, lfo={early_lfo}"
+        );
+    }
+
+    #[test]
+    fn step_mod_oneshot_free_and_synced_holds_final_step() {
+        let run_step_mod = |rate: ir::Rate, tempo: f32, total_frames: usize| {
+            let sample = dc_sample(0, 0.5, 0.5, total_frames + 4096);
+            let group = ir::Group {
+                lfos: vec![ir::Lfo {
+                    wave: ir::Wave::Ramp,
+                    rate,
+                    phase: 0.0,
+                    fade_ms: 0.0,
+                    clock: ir::Clock::VoiceOneShot,
+                }],
+                shapers: vec![ir::Transfer {
+                    source: ir::Source::Lfo(0),
+                    table: vec![0.1, 0.3, 0.6, 1.0, 1.0],
+                    stepped: true,
+                    smooth_s: 0.0,
+                }],
+                mods: vec![ir::Mod {
+                    name: "step_vol".into(),
+                    slot: 0,
+                    target: 0,
+                    bypass: false,
+                    route: ir::ModRoute::new(ir::Source::Shaped(0), ir::ParamAddr::Volume, 1.0)
+                        .law(ir::RouteLaw::Gain(ir::Curve::Depth { power: 1 })),
+                }],
+                zones: vec![zone_for(0, 0..=127, 60, total_frames as u64 + 4096)],
+                ..ir::Group::DEFAULT
+            };
+            let inst = ir::Instrument {
+                samples: vec![sample.ir],
+                groups: vec![group],
+                ..ir::Instrument::DEFAULT
+            };
+            let (mut engine, _store) = build_engine(&inst, &[sample.source]);
+            engine.set_tempo(tempo);
+            render_blocks(&mut engine, total_frames, 256, &[note_on(0, 0, 60, 1.0)])
+        };
+
+        // Free-running one-shot: 20 Hz full cycle = 50 ms (2400 frames).
+        let free = run_step_mod(ir::Rate::Hz(20.0), 120.0, 9600);
+        let free_start = mean_channel(&free[128..384], 0);
+        let free_late = mean_channel(&free[7200..9000], 0);
+        assert!(
+            free_start < 0.12 && free_late > 0.45,
+            "Free StepMod one-shot must start low and hold final step: start={free_start}, late={free_late}"
+        );
+
+        // Tempo-synced one-shot: 0.5 beats at 120 BPM = 250 ms (12,000 frames).
+        let synced = run_step_mod(
+            ir::Rate::Steps {
+                beats: 0.5,
+                count: 1.0,
+            },
+            120.0,
+            28_800,
+        );
+        let sync_start = mean_channel(&synced[256..768], 0);
+        let sync_late = mean_channel(&synced[22_000..28_000], 0);
+        assert!(
+            sync_start < 0.12 && sync_late > 0.45,
+            "Synced StepMod one-shot must start low and hold final step: start={sync_start}, late={sync_late}"
+        );
+    }
+
+    #[test]
+    fn flex_env_tempo_sync_scales_with_bpm_and_oneshot_ignores_release() {
+        let sample = dc_sample(0, 0.5, 0.5, 32_000);
+        let build_flex = |tempo_sync: bool, oneshot: bool| {
+            let mut group = ir::Group {
+                envelope: ir::Envelope {
+                    attack: 0.0,
+                    hold: 0.0,
+                    decay: 0.0,
+                    sustain: 1.0,
+                    release: 0.5,
+                    ..ir::Envelope::GATE
+                },
+                envelopes: vec![ir::Breakpoints {
+                    start: 0.0,
+                    points: vec![
+                        ir::Breakpoint {
+                            ms: 100.0, // 100 ms at 120 BPM -> 200 ms at 60 BPM, 66.7 ms at 180 BPM
+                            level: 1.0,
+                            curve: 0.0,
+                        },
+                        ir::Breakpoint {
+                            ms: 100.0,
+                            level: 0.2,
+                            curve: 0.0,
+                        },
+                    ],
+                    sustain: if oneshot { None } else { Some(0) },
+                    loop_from: None,
+                    stages: false,
+                }],
+                mods: vec![ir::Mod {
+                    name: "flex_vol".into(),
+                    slot: 0,
+                    target: 0,
+                    bypass: false,
+                    route: ir::ModRoute::new(ir::Source::Envelope(0), ir::ParamAddr::Volume, 1.0)
+                        .law(ir::RouteLaw::Gain(ir::Curve::Depth { power: 1 })),
+                }],
+                zones: vec![zone_for(0, 0..=127, 60, 32_000)],
+                ..ir::Group::DEFAULT
+            };
+            group.set_envelope_tempo_sync(0, tempo_sync);
+            ir::Instrument {
+                samples: vec![sample.ir.clone()],
+                groups: vec![group],
+                ..ir::Instrument::DEFAULT
+            }
+        };
+
+        // Tempo sync: probe at ~65 ms (3120 frames).
+        let inst_sync = build_flex(true, false);
+        let (mut eng_60, _s1) = build_engine(&inst_sync, std::slice::from_ref(&sample.source));
+        eng_60.set_tempo(60.0);
+        let out_60 = render_blocks(&mut eng_60, 4096, 256, &[note_on(0, 0, 60, 1.0)]);
+
+        let (mut eng_180, _s2) = build_engine(&inst_sync, std::slice::from_ref(&sample.source));
+        eng_180.set_tempo(180.0);
+        let out_180 = render_blocks(&mut eng_180, 4096, 256, &[note_on(0, 0, 60, 1.0)]);
+
+        let lvl_60 = mean_channel(&out_60[2816..3328], 0);
+        let lvl_180 = mean_channel(&out_180[2816..3328], 0);
+        assert!(
+            lvl_180 > lvl_60 * 2.0,
+            "FlexEnv tempo sync must scale 3x faster at 180 BPM vs 60 BPM: lvl_60={lvl_60}, lvl_180={lvl_180}"
+        );
+
+        // One-shot FlexEnv: send note-off early at 50 ms (2400 frames);
+        // one-shot ignores key-up and still climbs to peak 1.0 at 100 ms before descending to 0.2.
+        let inst_oneshot = build_flex(false, true);
+        let (mut eng_os, _s3) = build_engine(&inst_oneshot, std::slice::from_ref(&sample.source));
+        let out_os = render_blocks(
+            &mut eng_os,
+            12_000,
+            256,
+            &[note_on(0, 0, 60, 1.0), note_off(2400, 0, 60)],
+        );
+        let at_peak = mean_channel(&out_os[4608..5120], 0);
+        let at_end = mean_channel(&out_os[10_500..11_500], 0);
+        assert!(
+            at_peak > 0.30 && at_peak > at_end * 2.0,
+            "One-shot FlexEnv must complete peak segment despite early release: peak={at_peak}, end={at_end}"
+        );
+    }
+
+    #[test]
+    fn per_voice_polyphonic_envelope_follower_tracks_independently() {
+        let s_loud = dc_sample(0, 0.9, 0.9, 16_000);
+        let s_quiet = dc_sample(1, 0.05, 0.05, 16_000);
+        let group = ir::Group {
+            followers: vec![ir::EnvelopeFollower {
+                attack_ms: 2.0,
+                release_ms: 20.0,
+                adaption_ms: 0.0,
+                gain_db: 0.0,
+            }],
+            mods: vec![ir::Mod {
+                name: "ef_pan".into(),
+                slot: 0,
+                target: 0,
+                bypass: false,
+                route: ir::ModRoute::new(ir::Source::EnvelopeFollower(0), ir::ParamAddr::Pan, 1.0),
+            }],
+            zones: vec![
+                zone_for(0, 60..=60, 60, 16_000),
+                zone_for(1, 64..=64, 64, 16_000),
+            ],
+            ..ir::Group::DEFAULT
+        };
+        let inst = ir::Instrument {
+            samples: vec![s_loud.ir.clone(), s_quiet.ir.clone()],
+            groups: vec![group],
+            ..ir::Instrument::DEFAULT
+        };
+        let srcs = [s_loud.source, s_quiet.source];
+
+        let (mut eng_solo, _s1) = build_engine(&inst, &srcs);
+        let solo_64 = render_blocks(&mut eng_solo, 4096, 256, &[note_on(0, 0, 64, 1.0)]);
+
+        let (mut eng_60, _s2) = build_engine(&inst, &srcs);
+        let solo_60 = render_blocks(&mut eng_60, 4096, 256, &[note_on(0, 0, 60, 1.0)]);
+
+        let (mut eng_both, _s3) = build_engine(&inst, &srcs);
+        let both = render_blocks(
+            &mut eng_both,
+            4096,
+            256,
+            &[note_on(0, 0, 60, 1.0), note_on(0, 0, 64, 1.0)],
+        );
+
+        let loud_l = mean_channel(&solo_60[2048..4096], 0);
+        let loud_r = mean_channel(&solo_60[2048..4096], 1);
+        assert!(
+            loud_r > loud_l * 1.4,
+            "Loud voice's EnvelopeFollower must shift its own pan right: L={loud_l}, R={loud_r}"
+        );
+
+        let max_cross_talk = both[1024..4096]
+            .iter()
+            .zip(&solo_60[1024..4096])
+            .zip(&solo_64[1024..4096])
+            .fold(0.0f32, |m, ((b, a), c)| {
+                m.max((b[0] - (a[0] + c[0])).abs())
+                    .max((b[1] - (a[1] + c[1])).abs())
+            });
+        assert!(
+            max_cross_talk < 1e-4,
+            "Per-voice EnvelopeFollower must have zero cross-voice crosstalk, got {max_cross_talk}"
+        );
+    }
+
+    // ============================================================================
+    // 5. Group Amp Phase Invert, L/R Swap, Direct Out & Bus `-2` Bypass Insert FX
+    // ============================================================================
 }

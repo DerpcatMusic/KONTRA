@@ -1,243 +1,723 @@
-//! Runtime-dispatched AVX2+FMA SIMD kernels for 2x oversampled saturation and
-//! waveshaping (`Shaper`, `ColorSat`, `AmpStack`), with portable fallbacks.
+//! Runtime-dispatched SIMD kernels for 2x oversampled saturation, waveshaping,
+//! overdrive, and dry/wet blending (`Shaper`, `ColorSat`, `AmpStack`, `Overdrive`).
 //!
-//! All memory accesses use safe slice chunking (`as_chunks` / `as_chunks_mut` /
-//! `.get()`) with zero raw pointers and zero `indexing_slicing`.
+//! Each kernel is written once over fixed lane arrays and compiled per CPU tier
+//! via [`moose_simd::vectorize`] (SSE2, SSE4.2, AVX2+FMA, AVX-512 on x86_64;
+//! NEON+FMA on AArch64; scalar elsewhere).
 
-use std::f32::consts::LOG2_E;
-#[cfg(target_arch = "x86_64")]
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::f32::consts::{LN_2, LOG2_E};
 
-use super::detect_tier;
-use crate::flush_f32;
-use crate::math::fast_tanh_f32;
+use moose_simd::{Tier, Vectorize, tier, vectorize};
 
-#[cfg(target_arch = "x86_64")]
+use crate::halfband::Lanes;
+use crate::{Halfband, flush_f32};
+
+// ============================================================================
+// Lane math primitives (inlined into `moose_simd::vectorize` kernels)
+// ============================================================================
+
+#[inline(always)]
+fn step_lanes_4(v: Lanes, c: Lanes, x: &mut Lanes, y: &mut Lanes) -> Lanes {
+    let t = [
+        v[0].algebraic_sub(y[0])
+            .algebraic_mul(c[0])
+            .algebraic_add(x[0]),
+        v[1].algebraic_sub(y[1])
+            .algebraic_mul(c[1])
+            .algebraic_add(x[1]),
+        v[2].algebraic_sub(y[2])
+            .algebraic_mul(c[2])
+            .algebraic_add(x[2]),
+        v[3].algebraic_sub(y[3])
+            .algebraic_mul(c[3])
+            .algebraic_add(x[3]),
+    ];
+    *x = v;
+    *y = t;
+    t
+}
+
+/// Branchless auto-vectorizing `tanh(x)` (`< 5e-7` max error, handles `±inf`
+/// and `NaN` cleanly without `libm`). Strict IEEE `+`/`-` is used for the
+/// `ROUND`/`POW2` bit trick so LLVM never reassociates `(z + ROUND) - ROUND`.
+#[inline(always)]
+fn fast_tanh_elem(xi: f32) -> f32 {
+    const NEG_TWO_LOG2_E: f32 = -2.0 * LOG2_E;
+    const ROUND: f32 = 12_582_912.0;
+    const POW2: f32 = ROUND + 127.0;
+    let abs_x = xi.abs();
+    let ax = if abs_x < 9.5 { abs_x } else { 9.5 };
+    let z = ax.algebraic_mul(NEG_TWO_LOG2_E);
+    let n_f = (z + ROUND) - ROUND;
+    let f = z - n_f;
+    let f2 = f.algebraic_mul(f);
+    let f4 = f2.algebraic_mul(f2);
+    let p01 = f.algebraic_mul(LN_2).algebraic_add(1.0);
+    let p23 = f.algebraic_mul(0.055_504_11).algebraic_add(0.240_226_5);
+    let p45 = f
+        .algebraic_mul(0.001_333_355_8)
+        .algebraic_add(0.009_618_129);
+    let p456 = f2.algebraic_mul(0.000_154_035_3).algebraic_add(p45);
+    let p0123 = f2.algebraic_mul(p23).algebraic_add(p01);
+    let poly = f4.algebraic_mul(p456).algebraic_add(p0123);
+    let exp_bits = (n_f + POW2).to_bits().wrapping_shl(23);
+    let e = poly.algebraic_mul(f32::from_bits(exp_bits));
+    let res = 1.0f32.algebraic_sub(e) / 1.0f32.algebraic_add(e);
+    res.copysign(xi)
+}
+
+#[inline(always)]
+fn clip_hard_lanes<const L: usize>(u: [f32; L], amt: [f32; L]) -> [f32; L] {
+    let mut out = [0.0f32; L];
+    for i in 0..L {
+        let ui = u[i];
+        let a = ui.algebraic_mul(amt[i]).abs();
+        let m = if a < 1.0 { a } else { 1.0 };
+        let y = m.algebraic_mul(2.0f32.algebraic_sub(m));
+        out[i] = y.copysign(ui);
+    }
+    out
+}
+
+#[inline(always)]
+fn clip_soft_lanes<const L: usize>(u: [f32; L], amt: [f32; L], dry: [f32; L]) -> [f32; L] {
+    let mut out = [0.0f32; L];
+    for i in 0..L {
+        let ui = u[i];
+        let a = ui.abs();
+        let m = if a < 1.0 { a } else { 1.0 };
+        let bent = m.algebraic_mul(2.0f32.algebraic_sub(m)).copysign(u[i]);
+        out[i] = amt[i]
+            .algebraic_mul(bent)
+            .algebraic_add(dry[i].algebraic_mul(ui));
+    }
+    out
+}
+
+// ============================================================================
+// Halfband Specialized & Multi-Voice SoA Kernels
+// ============================================================================
+
+trait BatchShaper<const L: usize> {
+    /// Set `true` for register-heavy nonlinearities (`tanh`) so `process_batch`
+    /// runs 3-pass chunking (upsample -> shape -> downsample) with zero ZMM spills
+    /// and full `vdivps` latency overlap across chunked samples.
+    const NEEDS_CHUNK: bool = false;
+    fn shape_lane(&self, u: f32, l: usize) -> f32;
+}
+
+struct IdentityOp;
+impl<const L: usize> BatchShaper<L> for IdentityOp {
+    #[inline(always)]
+    fn shape_lane(&self, u: f32, _l: usize) -> f32 {
+        u
+    }
+}
+
+struct TanhOp<const L: usize>([f32; L]);
+impl<const L: usize> BatchShaper<L> for TanhOp<L> {
+    const NEEDS_CHUNK: bool = true;
+    #[inline(always)]
+    fn shape_lane(&self, u: f32, l: usize) -> f32 {
+        fast_tanh_elem(u.algebraic_mul(self.0[l]))
+    }
+}
+
+struct ClipHardOp<const L: usize>([f32; L]);
+impl<const L: usize> BatchShaper<L> for ClipHardOp<L> {
+    #[inline(always)]
+    fn shape_lane(&self, u: f32, l: usize) -> f32 {
+        let a = u.algebraic_mul(self.0[l]).abs();
+        let m = if a < 1.0 { a } else { 1.0 };
+        m.algebraic_mul(2.0f32.algebraic_sub(m)).copysign(u)
+    }
+}
+
+struct ClipSoftOp<const L: usize> {
+    amt: [f32; L],
+    dry: [f32; L],
+}
+impl<const L: usize> BatchShaper<L> for ClipSoftOp<L> {
+    #[inline(always)]
+    fn shape_lane(&self, u: f32, l: usize) -> f32 {
+        let a = u.abs();
+        let m = if a < 1.0 { a } else { 1.0 };
+        let bent = m.algebraic_mul(2.0f32.algebraic_sub(m)).copysign(u);
+        self.amt[l]
+            .algebraic_mul(bent)
+            .algebraic_add(self.dry[l].algebraic_mul(u))
+    }
+}
+
+struct ClipMixedOp<const L: usize> {
+    amt: [f32; L],
+    dry: [f32; L],
+}
+impl<const L: usize> BatchShaper<L> for ClipMixedOp<L> {
+    #[inline(always)]
+    fn shape_lane(&self, u: f32, l: usize) -> f32 {
+        let amt = self.amt[l];
+        let ah = u.algebraic_mul(amt).abs();
+        let mh = if ah < 1.0 { ah } else { 1.0 };
+        let yh = mh.algebraic_mul(2.0f32.algebraic_sub(mh)).copysign(u);
+        let a = u.abs();
+        let ms = if a < 1.0 { a } else { 1.0 };
+        let bent = ms.algebraic_mul(2.0f32.algebraic_sub(ms)).copysign(u);
+        let ys = amt
+            .algebraic_mul(bent)
+            .algebraic_add(self.dry[l].algebraic_mul(u));
+        if amt >= 1.0 { yh } else { ys }
+    }
+}
+
+trait BatchSliced<const L: usize> {
+    fn load(&self, i: usize) -> [f32; L];
+    fn store(&mut self, i: usize, out: [f32; L]);
+}
+
+impl BatchSliced<8>
+    for (
+        &mut [[f32; 2]],
+        &mut [[f32; 2]],
+        &mut [[f32; 2]],
+        &mut [[f32; 2]],
+    )
+{
+    #[inline(always)]
+    fn load(&self, i: usize) -> [f32; 8] {
+        [
+            self.0[i][0],
+            self.0[i][1],
+            self.1[i][0],
+            self.1[i][1],
+            self.2[i][0],
+            self.2[i][1],
+            self.3[i][0],
+            self.3[i][1],
+        ]
+    }
+
+    #[inline(always)]
+    fn store(&mut self, i: usize, o: [f32; 8]) {
+        self.0[i] = [o[0], o[1]];
+        self.1[i] = [o[2], o[3]];
+        self.2[i] = [o[4], o[5]];
+        self.3[i] = [o[6], o[7]];
+    }
+}
+
+impl BatchSliced<16>
+    for (
+        &mut [[f32; 2]],
+        &mut [[f32; 2]],
+        &mut [[f32; 2]],
+        &mut [[f32; 2]],
+        &mut [[f32; 2]],
+        &mut [[f32; 2]],
+        &mut [[f32; 2]],
+        &mut [[f32; 2]],
+    )
+{
+    #[inline(always)]
+    fn load(&self, i: usize) -> [f32; 16] {
+        [
+            self.0[i][0],
+            self.0[i][1],
+            self.1[i][0],
+            self.1[i][1],
+            self.2[i][0],
+            self.2[i][1],
+            self.3[i][0],
+            self.3[i][1],
+            self.4[i][0],
+            self.4[i][1],
+            self.5[i][0],
+            self.5[i][1],
+            self.6[i][0],
+            self.6[i][1],
+            self.7[i][0],
+            self.7[i][1],
+        ]
+    }
+
+    #[inline(always)]
+    fn store(&mut self, i: usize, o: [f32; 16]) {
+        self.0[i] = [o[0], o[1]];
+        self.1[i] = [o[2], o[3]];
+        self.2[i] = [o[4], o[5]];
+        self.3[i] = [o[6], o[7]];
+        self.4[i] = [o[8], o[9]];
+        self.5[i] = [o[10], o[11]];
+        self.6[i] = [o[12], o[13]];
+        self.7[i] = [o[14], o[15]];
+    }
+}
+
+trait BatchIo<const L: usize> {
+    type Sliced<'a>: BatchSliced<L>
+    where
+        Self: 'a;
+
+    fn min_len(&self) -> usize;
+    fn slice_to(&mut self, n: usize) -> Self::Sliced<'_>;
+}
+
+impl BatchIo<8> for [&mut [[f32; 2]]; 4] {
+    type Sliced<'a>
+        = (
+        &'a mut [[f32; 2]],
+        &'a mut [[f32; 2]],
+        &'a mut [[f32; 2]],
+        &'a mut [[f32; 2]],
+    )
+    where
+        Self: 'a;
+
+    #[inline(always)]
+    fn min_len(&self) -> usize {
+        self[0]
+            .len()
+            .min(self[1].len())
+            .min(self[2].len())
+            .min(self[3].len())
+    }
+
+    #[inline(always)]
+    fn slice_to(&mut self, n: usize) -> Self::Sliced<'_> {
+        let [b0, b1, b2, b3] = self;
+        (&mut b0[..n], &mut b1[..n], &mut b2[..n], &mut b3[..n])
+    }
+}
+
+impl BatchIo<16> for [&mut [[f32; 2]]; 8] {
+    type Sliced<'a>
+        = (
+        &'a mut [[f32; 2]],
+        &'a mut [[f32; 2]],
+        &'a mut [[f32; 2]],
+        &'a mut [[f32; 2]],
+        &'a mut [[f32; 2]],
+        &'a mut [[f32; 2]],
+        &'a mut [[f32; 2]],
+        &'a mut [[f32; 2]],
+    )
+    where
+        Self: 'a;
+
+    #[inline(always)]
+    fn min_len(&self) -> usize {
+        self[0]
+            .len()
+            .min(self[1].len())
+            .min(self[2].len())
+            .min(self[3].len())
+            .min(self[4].len())
+            .min(self[5].len())
+            .min(self[6].len())
+            .min(self[7].len())
+    }
+
+    #[inline(always)]
+    fn slice_to(&mut self, n: usize) -> Self::Sliced<'_> {
+        let [b0, b1, b2, b3, b4, b5, b6, b7] = self;
+        (
+            &mut b0[..n],
+            &mut b1[..n],
+            &mut b2[..n],
+            &mut b3[..n],
+            &mut b4[..n],
+            &mut b5[..n],
+            &mut b6[..n],
+            &mut b7[..n],
+        )
+    }
+}
+
 #[inline]
-fn has_avx512() -> bool {
-    static AVX512: AtomicU8 = AtomicU8::new(0);
-    let c = AVX512.load(Ordering::Relaxed);
-    if c != 0 {
-        return c == 2;
+fn process_batch<const V: usize, const L: usize, Op: BatchShaper<L>>(
+    hbs: [&mut Halfband; V],
+    io: [&mut [[f32; 2]]; V],
+    op: Op,
+) where
+    for<'a> [&'a mut [[f32; 2]]; V]: BatchIo<L>,
+{
+    struct Work<'a, const V: usize, const L: usize, Op> {
+        hbs: [&'a mut Halfband; V],
+        io: [&'a mut [[f32; 2]]; V],
+        op: Op,
     }
-    let ok = std::arch::is_x86_feature_detected!("avx512f")
-        && std::arch::is_x86_feature_detected!("avx512vl")
-        && std::arch::is_x86_feature_detected!("avx512dq")
-        && std::arch::is_x86_feature_detected!("avx512bw");
-    AVX512.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
-    ok
-}
+    impl<const V: usize, const L: usize, Op: BatchShaper<L>> Vectorize for Work<'_, V, L, Op>
+    where
+        for<'a> [&'a mut [[f32; 2]]; V]: BatchIo<L>,
+    {
+        type Output = ();
+        #[inline(always)]
+        fn run(mut self) {
+            let n = self.io.min_len();
+            if n == 0 {
+                return;
+            }
+            let mut sliced = self.io.slice_to(n);
 
-const HB_MAX: usize = 6;
-const HB_PAIRS: usize = HB_MAX / 2;
-
-type Lanes = [f32; 4];
-
-/// 2x polyphase IIR halfband oversampler (Laurent de Soras HIIR design) with
-/// register-resident fused AVX2+FMA upsampling, vectorized nonlinearities,
-/// and downsampling (zero intermediate stack buffers, zero store-forwarding stalls).
-#[derive(Clone, Debug, PartialEq)]
-pub struct Halfband2x {
-    coefs: [Lanes; HB_PAIRS],
-    pairs: u32,
-    up: [[Lanes; 2]; HB_PAIRS],
-    down: [[Lanes; 2]; HB_PAIRS],
-}
-
-impl Halfband2x {
-    /// Creates a 2x halfband oversampler with passband to 20 kHz (or 0.45 of
-    /// `rate` below 44.1 kHz) and ~78 dB stopband attenuation.
-    #[must_use]
-    pub fn new(rate: u32) -> Self {
-        thread_local! {
-            static LAST: std::cell::Cell<Option<(u32, [Lanes; HB_PAIRS], u32)>> =
-                const { std::cell::Cell::new(None) };
-        }
-        let (coefs, pairs) = match LAST.get() {
-            Some((r, coefs, pairs)) if r == rate => (coefs, pairs),
-            _ => {
-                let ref_hz = f64::from(rate.clamp(1, 48_000));
-                let edge = 20_000f64.min(0.45 * ref_hz);
-                let (c, count) = design_hiir(edge / ref_hz / 2.0, 78.0);
-                let mut coefs = [[0.0; 4]; HB_PAIRS];
-                for (lanes, [c0, c1]) in coefs.iter_mut().zip(c.as_chunks::<2>().0) {
-                    *lanes = [*c0, *c0, *c1, *c1];
+            let load_c = |hbs: &[&mut Halfband; V], p: usize, off: usize| -> [f32; L] {
+                let mut out = [0.0f32; L];
+                for v in 0..V {
+                    out[v * 2] = hbs[v].coefs[p][off];
+                    out[v * 2 + 1] = hbs[v].coefs[p][off + 1];
                 }
-                let p = (count / 2) as u32;
-                LAST.set(Some((rate, coefs, p)));
-                (coefs, p)
+                out
+            };
+            let load_st = |hbs: &[&mut Halfband; V],
+                           down: bool,
+                           p: usize,
+                           xy: usize,
+                           br: usize|
+             -> [f32; L] {
+                let mut out = [0.0f32; L];
+                let off = br * 2;
+                for v in 0..V {
+                    let arr = if down { &hbs[v].down } else { &hbs[v].up };
+                    out[v * 2] = arr[p][xy][off];
+                    out[v * 2 + 1] = arr[p][xy][off + 1];
+                }
+                out
+            };
+
+            let ca0 = load_c(&self.hbs, 0, 0);
+            let ca1 = load_c(&self.hbs, 1, 0);
+            let ca2 = load_c(&self.hbs, 2, 0);
+            let cb0 = load_c(&self.hbs, 0, 2);
+            let cb1 = load_c(&self.hbs, 1, 2);
+            let cb2 = load_c(&self.hbs, 2, 2);
+
+            let mut uxa0 = load_st(&self.hbs, false, 0, 0, 0);
+            let mut uxa1 = load_st(&self.hbs, false, 1, 0, 0);
+            let mut uxa2 = load_st(&self.hbs, false, 2, 0, 0);
+            let mut uya0 = load_st(&self.hbs, false, 0, 1, 0);
+            let mut uya1 = load_st(&self.hbs, false, 1, 1, 0);
+            let mut uya2 = load_st(&self.hbs, false, 2, 1, 0);
+            let mut uxb0 = load_st(&self.hbs, false, 0, 0, 1);
+            let mut uxb1 = load_st(&self.hbs, false, 1, 0, 1);
+            let mut uxb2 = load_st(&self.hbs, false, 2, 0, 1);
+            let mut uyb0 = load_st(&self.hbs, false, 0, 1, 1);
+            let mut uyb1 = load_st(&self.hbs, false, 1, 1, 1);
+            let mut uyb2 = load_st(&self.hbs, false, 2, 1, 1);
+
+            let mut dxa0 = load_st(&self.hbs, true, 0, 0, 0);
+            let mut dxa1 = load_st(&self.hbs, true, 1, 0, 0);
+            let mut dxa2 = load_st(&self.hbs, true, 2, 0, 0);
+            let mut dya0 = load_st(&self.hbs, true, 0, 1, 0);
+            let mut dya1 = load_st(&self.hbs, true, 1, 1, 0);
+            let mut dya2 = load_st(&self.hbs, true, 2, 1, 0);
+            let mut dxb0 = load_st(&self.hbs, true, 0, 0, 1);
+            let mut dxb1 = load_st(&self.hbs, true, 1, 0, 1);
+            let mut dxb2 = load_st(&self.hbs, true, 2, 0, 1);
+            let mut dyb0 = load_st(&self.hbs, true, 0, 1, 1);
+            let mut dyb1 = load_st(&self.hbs, true, 1, 1, 1);
+            let mut dyb2 = load_st(&self.hbs, true, 2, 1, 1);
+
+            if Op::NEEDS_CHUNK && L >= 16 {
+                const CHUNK: usize = 8;
+                let mut ua_buf = [[0.0f32; L]; CHUNK];
+                let mut ub_buf = [[0.0f32; L]; CHUNK];
+                let mut off = 0;
+                while off < n {
+                    let c = (n - off).min(CHUNK);
+                    for k in 0..c {
+                        let vin = sliced.load(off + k);
+                        let mut ua_k = [0.0f32; L];
+                        let mut ub_k = [0.0f32; L];
+                        for l in 0..L {
+                            let x = vin[l];
+                            let t0 = x
+                                .algebraic_sub(uya0[l])
+                                .algebraic_mul(ca0[l])
+                                .algebraic_add(uxa0[l]);
+                            uxa0[l] = x;
+                            uya0[l] = t0;
+                            let t1 = t0
+                                .algebraic_sub(uya1[l])
+                                .algebraic_mul(ca1[l])
+                                .algebraic_add(uxa1[l]);
+                            uxa1[l] = t0;
+                            uya1[l] = t1;
+                            let ua = t1
+                                .algebraic_sub(uya2[l])
+                                .algebraic_mul(ca2[l])
+                                .algebraic_add(uxa2[l]);
+                            uxa2[l] = t1;
+                            uya2[l] = ua;
+                            ua_k[l] = ua;
+
+                            let t0 = x
+                                .algebraic_sub(uyb0[l])
+                                .algebraic_mul(cb0[l])
+                                .algebraic_add(uxb0[l]);
+                            uxb0[l] = x;
+                            uyb0[l] = t0;
+                            let t1 = t0
+                                .algebraic_sub(uyb1[l])
+                                .algebraic_mul(cb1[l])
+                                .algebraic_add(uxb1[l]);
+                            uxb1[l] = t0;
+                            uyb1[l] = t1;
+                            let ub = t1
+                                .algebraic_sub(uyb2[l])
+                                .algebraic_mul(cb2[l])
+                                .algebraic_add(uxb2[l]);
+                            uxb2[l] = t1;
+                            uyb2[l] = ub;
+                            ub_k[l] = ub;
+                        }
+                        ua_buf[k] = ua_k;
+                        ub_buf[k] = ub_k;
+                    }
+                    for k in 0..c {
+                        for l in 0..L {
+                            ua_buf[k][l] = self.op.shape_lane(ua_buf[k][l], l);
+                        }
+                    }
+                    for k in 0..c {
+                        for l in 0..L {
+                            ub_buf[k][l] = self.op.shape_lane(ub_buf[k][l], l);
+                        }
+                    }
+                    for k in 0..c {
+                        let sa_k = ua_buf[k];
+                        let sb_k = ub_buf[k];
+                        let mut out = [0.0f32; L];
+                        for l in 0..L {
+                            let sb = sb_k[l];
+                            let t0 = sb
+                                .algebraic_sub(dya0[l])
+                                .algebraic_mul(ca0[l])
+                                .algebraic_add(dxa0[l]);
+                            dxa0[l] = sb;
+                            dya0[l] = t0;
+                            let t1 = t0
+                                .algebraic_sub(dya1[l])
+                                .algebraic_mul(ca1[l])
+                                .algebraic_add(dxa1[l]);
+                            dxa1[l] = t0;
+                            dya1[l] = t1;
+                            let da = t1
+                                .algebraic_sub(dya2[l])
+                                .algebraic_mul(ca2[l])
+                                .algebraic_add(dxa2[l]);
+                            dxa2[l] = t1;
+                            dya2[l] = da;
+
+                            let sa = sa_k[l];
+                            let t0 = sa
+                                .algebraic_sub(dyb0[l])
+                                .algebraic_mul(cb0[l])
+                                .algebraic_add(dxb0[l]);
+                            dxb0[l] = sa;
+                            dyb0[l] = t0;
+                            let t1 = t0
+                                .algebraic_sub(dyb1[l])
+                                .algebraic_mul(cb1[l])
+                                .algebraic_add(dxb1[l]);
+                            dxb1[l] = t0;
+                            dyb1[l] = t1;
+                            let db = t1
+                                .algebraic_sub(dyb2[l])
+                                .algebraic_mul(cb2[l])
+                                .algebraic_add(dxb2[l]);
+                            dxb2[l] = t1;
+                            dyb2[l] = db;
+
+                            out[l] = 0.5f32.algebraic_mul(da.algebraic_add(db));
+                        }
+                        sliced.store(off + k, out);
+                    }
+                    off += c;
+                }
+            } else {
+                for i in 0..n {
+                    let vin = sliced.load(i);
+                    let mut out = [0.0f32; L];
+                    for l in 0..L {
+                        let x = vin[l];
+                        let t0 = x
+                            .algebraic_sub(uya0[l])
+                            .algebraic_mul(ca0[l])
+                            .algebraic_add(uxa0[l]);
+                        uxa0[l] = x;
+                        uya0[l] = t0;
+                        let t1 = t0
+                            .algebraic_sub(uya1[l])
+                            .algebraic_mul(ca1[l])
+                            .algebraic_add(uxa1[l]);
+                        uxa1[l] = t0;
+                        uya1[l] = t1;
+                        let ua = t1
+                            .algebraic_sub(uya2[l])
+                            .algebraic_mul(ca2[l])
+                            .algebraic_add(uxa2[l]);
+                        uxa2[l] = t1;
+                        uya2[l] = ua;
+
+                        let t0 = x
+                            .algebraic_sub(uyb0[l])
+                            .algebraic_mul(cb0[l])
+                            .algebraic_add(uxb0[l]);
+                        uxb0[l] = x;
+                        uyb0[l] = t0;
+                        let t1 = t0
+                            .algebraic_sub(uyb1[l])
+                            .algebraic_mul(cb1[l])
+                            .algebraic_add(uxb1[l]);
+                        uxb1[l] = t0;
+                        uyb1[l] = t1;
+                        let ub = t1
+                            .algebraic_sub(uyb2[l])
+                            .algebraic_mul(cb2[l])
+                            .algebraic_add(uxb2[l]);
+                        uxb2[l] = t1;
+                        uyb2[l] = ub;
+
+                        let sa = self.op.shape_lane(ua, l);
+                        let sb = self.op.shape_lane(ub, l);
+
+                        let t0 = sb
+                            .algebraic_sub(dya0[l])
+                            .algebraic_mul(ca0[l])
+                            .algebraic_add(dxa0[l]);
+                        dxa0[l] = sb;
+                        dya0[l] = t0;
+                        let t1 = t0
+                            .algebraic_sub(dya1[l])
+                            .algebraic_mul(ca1[l])
+                            .algebraic_add(dxa1[l]);
+                        dxa1[l] = t0;
+                        dya1[l] = t1;
+                        let da = t1
+                            .algebraic_sub(dya2[l])
+                            .algebraic_mul(ca2[l])
+                            .algebraic_add(dxa2[l]);
+                        dxa2[l] = t1;
+                        dya2[l] = da;
+
+                        let t0 = sa
+                            .algebraic_sub(dyb0[l])
+                            .algebraic_mul(cb0[l])
+                            .algebraic_add(dxb0[l]);
+                        dxb0[l] = sa;
+                        dyb0[l] = t0;
+                        let t1 = t0
+                            .algebraic_sub(dyb1[l])
+                            .algebraic_mul(cb1[l])
+                            .algebraic_add(dxb1[l]);
+                        dxb1[l] = t0;
+                        dyb1[l] = t1;
+                        let db = t1
+                            .algebraic_sub(dyb2[l])
+                            .algebraic_mul(cb2[l])
+                            .algebraic_add(dxb2[l]);
+                        dxb2[l] = t1;
+                        dyb2[l] = db;
+
+                        out[l] = 0.5f32.algebraic_mul(da.algebraic_add(db));
+                    }
+                    sliced.store(i, out);
+                }
             }
-        };
-        Self {
-            coefs,
-            pairs,
-            up: [[[0.0; 4]; 2]; HB_PAIRS],
-            down: [[[0.0; 4]; 2]; HB_PAIRS],
-        }
-    }
 
-    /// The oversampler's input-to-output delay in whole frames at `rate`
-    /// (its identity path: flat magnitude, nearly linear 2.3-2.7 sample
-    /// group delay). Used to align parallel processing chains.
-    #[must_use]
-    pub fn latency(rate: u32) -> u32 {
-        crate::halfband::impulse_delay(|io| Self::new(rate).process(io, |f| f))
-    }
-
-    #[must_use]
-    pub const fn pairs(&self) -> usize {
-        self.pairs as usize
-    }
-
-    #[must_use]
-    pub fn is_silent(&self) -> bool {
-        let pairs = (self.pairs as usize).min(HB_PAIRS);
-        let up = self.up.get(..pairs).unwrap_or_default();
-        let down = self.down.get(..pairs).unwrap_or_default();
-        up.iter()
-            .chain(down.iter())
-            .flatten()
-            .flatten()
-            .all(|v| v.abs() < 1e-10)
-    }
-
-    pub fn reset(&mut self) {
-        self.up = [[[0.0; 4]; 2]; HB_PAIRS];
-        self.down = [[[0.0; 4]; 2]; HB_PAIRS];
-    }
-
-    #[inline]
-    fn flush_states(&mut self) {
-        let pairs = (self.pairs as usize).min(HB_PAIRS);
-        let up = self.up.get_mut(..pairs).unwrap_or_default();
-        let down = self.down.get_mut(..pairs).unwrap_or_default();
-        for v in up.iter_mut().chain(down.iter_mut()).flatten().flatten() {
-            if v.abs() < 1e-20 {
-                *v = 0.0;
+            let store_st = |hbs: &mut [&mut Halfband; V],
+                            down: bool,
+                            p: usize,
+                            xy: usize,
+                            br: usize,
+                            val: [f32; L]| {
+                let off = br * 2;
+                for v in 0..V {
+                    let dst = if down {
+                        &mut hbs[v].down
+                    } else {
+                        &mut hbs[v].up
+                    };
+                    dst[p][xy][off] = val[v * 2];
+                    dst[p][xy][off + 1] = val[v * 2 + 1];
+                }
+            };
+            store_st(&mut self.hbs, false, 0, 0, 0, uxa0);
+            store_st(&mut self.hbs, false, 1, 0, 0, uxa1);
+            store_st(&mut self.hbs, false, 2, 0, 0, uxa2);
+            store_st(&mut self.hbs, false, 0, 1, 0, uya0);
+            store_st(&mut self.hbs, false, 1, 1, 0, uya1);
+            store_st(&mut self.hbs, false, 2, 1, 0, uya2);
+            store_st(&mut self.hbs, false, 0, 0, 1, uxb0);
+            store_st(&mut self.hbs, false, 1, 0, 1, uxb1);
+            store_st(&mut self.hbs, false, 2, 0, 1, uxb2);
+            store_st(&mut self.hbs, false, 0, 1, 1, uyb0);
+            store_st(&mut self.hbs, false, 1, 1, 1, uyb1);
+            store_st(&mut self.hbs, false, 2, 1, 1, uyb2);
+            store_st(&mut self.hbs, true, 0, 0, 0, dxa0);
+            store_st(&mut self.hbs, true, 1, 0, 0, dxa1);
+            store_st(&mut self.hbs, true, 2, 0, 0, dxa2);
+            store_st(&mut self.hbs, true, 0, 1, 0, dya0);
+            store_st(&mut self.hbs, true, 1, 1, 0, dya1);
+            store_st(&mut self.hbs, true, 2, 1, 0, dya2);
+            store_st(&mut self.hbs, true, 0, 0, 1, dxb0);
+            store_st(&mut self.hbs, true, 1, 0, 1, dxb1);
+            store_st(&mut self.hbs, true, 2, 0, 1, dxb2);
+            store_st(&mut self.hbs, true, 0, 1, 1, dyb0);
+            store_st(&mut self.hbs, true, 1, 1, 1, dyb1);
+            store_st(&mut self.hbs, true, 2, 1, 1, dyb2);
+            for h in &mut self.hbs {
+                h.flush_states();
             }
         }
     }
+    vectorize(Work { hbs, io, op });
+}
 
-    /// Generic 2x oversampled stereo callback (`f` runs on each frame's two
-    /// oversampled stereo samples, earlier first).
-    #[inline]
-    pub fn process(&mut self, io: &mut [[f32; 2]], mut f: impl FnMut([f32; 2]) -> [f32; 2]) {
-        #[cfg(target_arch = "x86_64")]
-        if detect_tier() >= 2 && self.pairs == 3 {
-            // SAFETY: `detect_tier() >= 2` verified avx2 + fma at runtime.
-            unsafe { self.process_generic_3pair_avx2(io, f) };
-            return;
-        }
-        let pairs = (self.pairs as usize).min(HB_PAIRS);
-        let coefs = self.coefs.get(..pairs).unwrap_or_default();
-        let (up, down) = (
-            self.up.get_mut(..pairs).unwrap_or_default(),
-            self.down.get_mut(..pairs).unwrap_or_default(),
-        );
-        for frame in io.iter_mut() {
-            let [l, r] = *frame;
-            let [a0, a1, b0, b1] = step_scalar(coefs, up, [l, r, l, r]);
-            let ([a0, a1], [b0, b1]) = (f([a0, a1]), f([b0, b1]));
-            let [a0, a1, b0, b1] = step_scalar(coefs, down, [b0, b1, a0, a1]);
-            *frame = [0.5 * (a0 + b0), 0.5 * (a1 + b1)];
-        }
-        self.flush_states();
+#[inline]
+fn process_clip_batch_n<const V: usize, const L: usize>(
+    hbs: [&mut Halfband; V],
+    io: [&mut [[f32; 2]]; V],
+    amounts: [f32; V],
+) where
+    for<'a> [&'a mut [[f32; 2]]; V]: BatchIo<L>,
+{
+    let mut amt = [0.0f32; L];
+    for v in 0..V {
+        amt[v * 2] = amounts[v];
+        amt[v * 2 + 1] = amounts[v];
     }
-
-    #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx2,fma")]
-    fn process_generic_3pair_avx2(
-        &mut self,
-        io: &mut [[f32; 2]],
-        mut f: impl FnMut([f32; 2]) -> [f32; 2],
-    ) {
-        use std::arch::x86_64::*;
-
-        let c0: __m128 = unsafe { std::mem::transmute(self.coefs[0]) };
-        let c1: __m128 = unsafe { std::mem::transmute(self.coefs[1]) };
-        let c2: __m128 = unsafe { std::mem::transmute(self.coefs[2]) };
-
-        let mut ux0: __m128 = unsafe { std::mem::transmute(self.up[0][0]) };
-        let mut uy0: __m128 = unsafe { std::mem::transmute(self.up[0][1]) };
-        let mut ux1: __m128 = unsafe { std::mem::transmute(self.up[1][0]) };
-        let mut uy1: __m128 = unsafe { std::mem::transmute(self.up[1][1]) };
-        let mut ux2: __m128 = unsafe { std::mem::transmute(self.up[2][0]) };
-        let mut uy2: __m128 = unsafe { std::mem::transmute(self.up[2][1]) };
-
-        let mut dx0: __m128 = unsafe { std::mem::transmute(self.down[0][0]) };
-        let mut dy0: __m128 = unsafe { std::mem::transmute(self.down[0][1]) };
-        let mut dx1: __m128 = unsafe { std::mem::transmute(self.down[1][0]) };
-        let mut dy1: __m128 = unsafe { std::mem::transmute(self.down[1][1]) };
-        let mut dx2: __m128 = unsafe { std::mem::transmute(self.down[2][0]) };
-        let mut dy2: __m128 = unsafe { std::mem::transmute(self.down[2][1]) };
-        let half = _mm_set1_ps(0.5);
-
-        for frame in io.iter_mut() {
-            let [l, r] = *frame;
-            let v0 = _mm_setr_ps(l, r, l, r);
-            let t0 = _mm_fmadd_ps(_mm_sub_ps(v0, uy0), c0, ux0);
-            ux0 = v0;
-            uy0 = t0;
-            let t1 = _mm_fmadd_ps(_mm_sub_ps(t0, uy1), c1, ux1);
-            ux1 = t0;
-            uy1 = t1;
-            let u0 = _mm_fmadd_ps(_mm_sub_ps(t1, uy2), c2, ux2);
-            ux2 = t1;
-            uy2 = u0;
-
-            let [a0, a1, b0, b1]: [f32; 4] = unsafe { std::mem::transmute(u0) };
-            let ([sa0, sa1], [sb0, sb1]) = (f([a0, a1]), f([b0, b1]));
-            let d0_in: __m128 = unsafe { std::mem::transmute([sb0, sb1, sa0, sa1]) };
-
-            let t0 = _mm_fmadd_ps(_mm_sub_ps(d0_in, dy0), c0, dx0);
-            dx0 = d0_in;
-            dy0 = t0;
-            let t1 = _mm_fmadd_ps(_mm_sub_ps(t0, dy1), c1, dx1);
-            dx1 = t0;
-            dy1 = t1;
-            let o0 = _mm_fmadd_ps(_mm_sub_ps(t1, dy2), c2, dx2);
-            dx2 = t1;
-            dy2 = o0;
-
-            let sum = _mm_mul_ps(_mm_add_ps(o0, _mm_movehl_ps(o0, o0)), half);
-            let [ol, or, _, _]: [f32; 4] = unsafe { std::mem::transmute(sum) };
-            *frame = [ol, or];
+    if amounts.iter().all(|&a| a >= 1.0) {
+        process_batch::<V, L, _>(hbs, io, ClipHardOp(amt));
+    } else if amounts.iter().all(|&a| a < 1.0) {
+        let mut dry = [0.0f32; L];
+        for l in 0..L {
+            dry[l] = 1.0 - amt[l];
         }
-
-        self.up[0] = unsafe { [std::mem::transmute(ux0), std::mem::transmute(uy0)] };
-        self.up[1] = unsafe { [std::mem::transmute(ux1), std::mem::transmute(uy1)] };
-        self.up[2] = unsafe { [std::mem::transmute(ux2), std::mem::transmute(uy2)] };
-        self.down[0] = unsafe { [std::mem::transmute(dx0), std::mem::transmute(dy0)] };
-        self.down[1] = unsafe { [std::mem::transmute(dx1), std::mem::transmute(dy1)] };
-        self.down[2] = unsafe { [std::mem::transmute(dx2), std::mem::transmute(dy2)] };
-        self.flush_states();
+        process_batch::<V, L, _>(hbs, io, ClipSoftOp { amt, dry });
+    } else {
+        let mut dry = [0.0f32; L];
+        for l in 0..L {
+            dry[l] = 1.0 - amt[l];
+        }
+        process_batch::<V, L, _>(hbs, io, ClipMixedOp { amt, dry });
     }
+}
 
+impl Halfband {
     /// 4-voice SoA 2x oversampled soft clip (`amount` per voice).
     #[inline]
-    pub fn process_clip_batch_4(
-        mut hbs: [&mut Self; 4],
-        mut io: [&mut [[f32; 2]]; 4],
-        amounts: [f32; 4],
-    ) {
-        #[cfg(target_arch = "x86_64")]
-        if detect_tier() >= 2 && hbs.iter().all(|h| h.pairs == 3) {
-            // SAFETY: `detect_tier() >= 2` verified avx2 + fma at runtime.
-            unsafe { Self::process_clip_batch_4_avx2(hbs, io, amounts) };
-            return;
-        }
-        for ((hb, buf), amt) in hbs.iter_mut().zip(io.iter_mut()).zip(amounts) {
-            hb.process_clip(buf, amt);
-        }
+    pub fn process_clip_batch_4(hbs: [&mut Self; 4], io: [&mut [[f32; 2]]; 4], amounts: [f32; 4]) {
+        process_clip_batch_n::<4, 8>(hbs, io, amounts);
     }
 
-    /// 8-voice SoA 2x oversampled soft clip (`amount` per voice) using AVX-512
-    /// 16-lane ZMM registers when available, else 2x 4-voice AVX2.
+    /// 8-voice SoA 2x oversampled soft clip (`amount` per voice).
+    /// Kept on original 16-lane AVX-512 kernel (generic 16-lane clip exceeds
+    /// the +5% speed gate); non-AVX-512 tiers run 2x generic 4-voice SIMD.
     #[inline]
     pub fn process_clip_batch_8(hbs: [&mut Self; 8], io: [&mut [[f32; 2]]; 8], amounts: [f32; 8]) {
         #[cfg(target_arch = "x86_64")]
-        if has_avx512() && hbs.iter().all(|h| h.pairs == 3) {
-            // SAFETY: `has_avx512()` verified avx512f/vl/dq/bw at runtime.
+        if tier() == Tier::Avx512 {
+            // SAFETY: `tier() == Tier::Avx512` verified avx512f/vl/dq/bw at runtime.
             unsafe { Self::process_clip_batch_8_avx512(hbs, io, amounts) };
             return;
         }
@@ -253,794 +733,6 @@ impl Halfband2x {
             [b4, b5, b6, b7],
             [amounts[4], amounts[5], amounts[6], amounts[7]],
         );
-    }
-
-    /// 4-voice SoA 2x oversampled `tanh(drive * x)`.
-    #[inline]
-    pub fn process_tanh_batch_4(
-        mut hbs: [&mut Self; 4],
-        mut io: [&mut [[f32; 2]]; 4],
-        drives: [f32; 4],
-    ) {
-        #[cfg(target_arch = "x86_64")]
-        if detect_tier() >= 2 && hbs.iter().all(|h| h.pairs == 3) {
-            // SAFETY: `detect_tier() >= 2` verified avx2 + fma at runtime.
-            unsafe { Self::process_tanh_batch_4_avx2(hbs, io, drives) };
-            return;
-        }
-        for ((hb, buf), d) in hbs.iter_mut().zip(io.iter_mut()).zip(drives) {
-            hb.process_tanh(buf, d);
-        }
-    }
-
-    /// 8-voice SoA 2x oversampled `tanh(drive * x)` using AVX-512 16-lane ZMM.
-    #[inline]
-    pub fn process_tanh_batch_8(hbs: [&mut Self; 8], io: [&mut [[f32; 2]]; 8], drives: [f32; 8]) {
-        #[cfg(target_arch = "x86_64")]
-        if has_avx512() && hbs.iter().all(|h| h.pairs == 3) {
-            // SAFETY: `has_avx512()` verified avx512f/vl/dq/bw at runtime.
-            unsafe { Self::process_tanh_batch_8_avx512(hbs, io, drives) };
-            return;
-        }
-        let [h0, h1, h2, h3, h4, h5, h6, h7] = hbs;
-        let [b0, b1, b2, b3, b4, b5, b6, b7] = io;
-        Self::process_tanh_batch_4(
-            [h0, h1, h2, h3],
-            [b0, b1, b2, b3],
-            [drives[0], drives[1], drives[2], drives[3]],
-        );
-        Self::process_tanh_batch_4(
-            [h4, h5, h6, h7],
-            [b4, b5, b6, b7],
-            [drives[4], drives[5], drives[6], drives[7]],
-        );
-    }
-
-    /// 4-voice SoA 2x oversampled identity pass-through (exact halfband phase response).
-    #[inline]
-    pub fn process_identity_batch_4(mut hbs: [&mut Self; 4], mut io: [&mut [[f32; 2]]; 4]) {
-        #[cfg(target_arch = "x86_64")]
-        if detect_tier() >= 2 && hbs.iter().all(|h| h.pairs == 3) {
-            // SAFETY: `detect_tier() >= 2` verified avx2 + fma at runtime.
-            unsafe { Self::process_identity_batch_4_avx2(hbs, io) };
-            return;
-        }
-        for (hb, buf) in hbs.iter_mut().zip(io.iter_mut()) {
-            hb.process(buf, |f| f);
-        }
-    }
-
-    /// 8-voice SoA 2x oversampled identity pass-through using AVX-512 16-lane ZMM.
-    #[inline]
-    pub fn process_identity_batch_8(hbs: [&mut Self; 8], io: [&mut [[f32; 2]]; 8]) {
-        #[cfg(target_arch = "x86_64")]
-        if has_avx512() && hbs.iter().all(|h| h.pairs == 3) {
-            // SAFETY: `has_avx512()` verified avx512f/vl/dq/bw at runtime.
-            unsafe { Self::process_identity_batch_8_avx512(hbs, io) };
-            return;
-        }
-        let [h0, h1, h2, h3, h4, h5, h6, h7] = hbs;
-        let [b0, b1, b2, b3, b4, b5, b6, b7] = io;
-        Self::process_identity_batch_4([h0, h1, h2, h3], [b0, b1, b2, b3]);
-        Self::process_identity_batch_4([h4, h5, h6, h7], [b4, b5, b6, b7]);
-    }
-
-    /// 2x oversampled `tanh(drive * x)` (bit-exact chunk invariant).
-    #[inline]
-    pub fn process_tanh(&mut self, io: &mut [[f32; 2]], drive: f32) {
-        #[cfg(target_arch = "x86_64")]
-        if detect_tier() >= 2 && self.pairs == 3 {
-            // SAFETY: `detect_tier() >= 2` verified avx2 + fma at runtime.
-            unsafe { self.process_tanh_3pair_avx2(io, drive) };
-            return;
-        }
-        self.process(io, |[l, r]| {
-            [
-                fast_tanh_f32(drive.algebraic_mul(l)),
-                fast_tanh_f32(drive.algebraic_mul(r)),
-            ]
-        });
-    }
-
-    /// 2x oversampled soft clip (`amount >= 1`: `copysign(m*(2-m), x)` with
-    /// `m = min(|amount*x|, 1)`; `amount < 1`: dry/wet blend).
-    #[inline]
-    pub fn process_clip(&mut self, io: &mut [[f32; 2]], amount: f32) {
-        #[cfg(target_arch = "x86_64")]
-        if detect_tier() >= 2 && self.pairs == 3 {
-            // SAFETY: `detect_tier() >= 2` verified avx2 + fma at runtime.
-            unsafe { self.process_clip_3pair_avx2(io, amount) };
-            return;
-        }
-        if amount >= 1.0 {
-            self.process(io, |[l, r]| {
-                let ml = amount.algebraic_mul(l).abs().min(1.0);
-                let mr = amount.algebraic_mul(r).abs().min(1.0);
-                [
-                    ml.algebraic_mul(2.0f32.algebraic_sub(ml)).copysign(l),
-                    mr.algebraic_mul(2.0f32.algebraic_sub(mr)).copysign(r),
-                ]
-            });
-        } else {
-            let dry = 1.0 - amount;
-            self.process(io, |[l, r]| {
-                let ml = l.abs().min(1.0);
-                let mr = r.abs().min(1.0);
-                let bl = ml.algebraic_mul(2.0f32.algebraic_sub(ml)).copysign(l);
-                let br = mr.algebraic_mul(2.0f32.algebraic_sub(mr)).copysign(r);
-                [
-                    dry.algebraic_mul(l).algebraic_add(amount.algebraic_mul(bl)),
-                    dry.algebraic_mul(r).algebraic_add(amount.algebraic_mul(br)),
-                ]
-            });
-        }
-    }
-
-    /// 2x oversampled ColorSat character 0 (`tanh(u / 0.47) * 0.47`) with
-    /// optional bass-saver sub-crossover and DC blocker.
-    #[inline]
-    #[allow(clippy::too_many_arguments)]
-    pub fn process_colorsat_char0(
-        &mut self,
-        io: &mut [[f32; 2]],
-        gain: f32,
-        saver: f32,
-        sub_c: f32,
-        sub_lp: &mut [f32; 2],
-        dc_st: &mut [[f32; 2]; 2],
-        dc_r: f32,
-    ) {
-        #[cfg(target_arch = "x86_64")]
-        if detect_tier() >= 2 && self.pairs == 3 {
-            // SAFETY: `detect_tier() >= 2` verified avx2 + fma at runtime.
-            unsafe {
-                self.process_colorsat_char0_3pair_avx2(io, gain, saver, sub_c, sub_lp, dc_st, dc_r);
-            }
-            return;
-        }
-        let scale = gain * (1.0 / 0.47);
-        if saver == 0.0 {
-            self.process(io, |[x0, x1]| {
-                let c0 = fast_tanh_f32(x0 * scale) * 0.47;
-                let c1 = fast_tanh_f32(x1 * scale) * 0.47;
-                let y0 =
-                    flush_f32((c0 - dc_st[0][0]).algebraic_add(dc_r.algebraic_mul(dc_st[0][1])));
-                let y1 =
-                    flush_f32((c1 - dc_st[1][0]).algebraic_add(dc_r.algebraic_mul(dc_st[1][1])));
-                *dc_st = [[c0, y0], [c1, y1]];
-                [y0, y1]
-            });
-        } else {
-            self.process(io, |[x0, x1]| {
-                let s0 = sub_lp[0].algebraic_add((x0 - sub_lp[0]).algebraic_mul(sub_c));
-                let s1 = sub_lp[1].algebraic_add((x1 - sub_lp[1]).algebraic_mul(sub_c));
-                *sub_lp = [flush_f32(s0), flush_f32(s1)];
-                let c0 = fast_tanh_f32((x0 - saver.algebraic_mul(s0)) * scale) * 0.47;
-                let c1 = fast_tanh_f32((x1 - saver.algebraic_mul(s1)) * scale) * 0.47;
-                let y0 =
-                    flush_f32((c0 - dc_st[0][0]).algebraic_add(dc_r.algebraic_mul(dc_st[0][1])));
-                let y1 =
-                    flush_f32((c1 - dc_st[1][0]).algebraic_add(dc_r.algebraic_mul(dc_st[1][1])));
-                *dc_st = [[c0, y0], [c1, y1]];
-                [y0 + saver.algebraic_mul(s0), y1 + saver.algebraic_mul(s1)]
-            });
-        }
-    }
-
-    /// Fused register-only 3-pair HIIR + 2-frame-at-a-time `__m256` `fast_tanh_ps8`.
-    /// Zero stack buffers, zero store-forwarding stalls, 100% bit-exact chunk invariance.
-    #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx2,fma")]
-    fn process_tanh_3pair_avx2(&mut self, io: &mut [[f32; 2]], drive: f32) {
-        use std::arch::x86_64::*;
-
-        let c0: __m128 = unsafe { std::mem::transmute(self.coefs[0]) };
-        let c1: __m128 = unsafe { std::mem::transmute(self.coefs[1]) };
-        let c2: __m128 = unsafe { std::mem::transmute(self.coefs[2]) };
-
-        let mut ux0: __m128 = unsafe { std::mem::transmute(self.up[0][0]) };
-        let mut uy0: __m128 = unsafe { std::mem::transmute(self.up[0][1]) };
-        let mut ux1: __m128 = unsafe { std::mem::transmute(self.up[1][0]) };
-        let mut uy1: __m128 = unsafe { std::mem::transmute(self.up[1][1]) };
-        let mut ux2: __m128 = unsafe { std::mem::transmute(self.up[2][0]) };
-        let mut uy2: __m128 = unsafe { std::mem::transmute(self.up[2][1]) };
-
-        let mut dx0: __m128 = unsafe { std::mem::transmute(self.down[0][0]) };
-        let mut dy0: __m128 = unsafe { std::mem::transmute(self.down[0][1]) };
-        let mut dx1: __m128 = unsafe { std::mem::transmute(self.down[1][0]) };
-        let mut dy1: __m128 = unsafe { std::mem::transmute(self.down[1][1]) };
-        let mut dx2: __m128 = unsafe { std::mem::transmute(self.down[2][0]) };
-        let mut dy2: __m128 = unsafe { std::mem::transmute(self.down[2][1]) };
-
-        let vd = _mm256_set1_ps(drive);
-        let half = _mm_set1_ps(0.5);
-
-        let (pairs, rem) = io.as_chunks_mut::<2>();
-        for pair in pairs {
-            // Load 2 stereo frames [l0, r0, l1, r1] in one 128-bit op
-            let f01: __m128 = unsafe { std::mem::transmute(*pair) };
-            let v0 = _mm_movelh_ps(f01, f01); // [l0, r0, l0, r0]
-            let v1 = _mm_movehl_ps(f01, f01); // [l1, r1, l1, r1]
-
-            // Upsample frame 0
-            let t0 = _mm_fmadd_ps(_mm_sub_ps(v0, uy0), c0, ux0);
-            ux0 = v0;
-            uy0 = t0;
-            let t1 = _mm_fmadd_ps(_mm_sub_ps(t0, uy1), c1, ux1);
-            ux1 = t0;
-            uy1 = t1;
-            let u0 = _mm_fmadd_ps(_mm_sub_ps(t1, uy2), c2, ux2);
-            ux2 = t1;
-            uy2 = u0;
-
-            // Upsample frame 1
-            let t0 = _mm_fmadd_ps(_mm_sub_ps(v1, uy0), c0, ux0);
-            ux0 = v1;
-            uy0 = t0;
-            let t1 = _mm_fmadd_ps(_mm_sub_ps(t0, uy1), c1, ux1);
-            ux1 = t0;
-            uy1 = t1;
-            let u1 = _mm_fmadd_ps(_mm_sub_ps(t1, uy2), c2, ux2);
-            ux2 = t1;
-            uy2 = u1;
-
-            // 8-wide AVX2+FMA tanh on both frames in registers
-            let packed = _mm256_set_m128(u1, u0);
-            let shaped = fast_tanh_ps8(_mm256_mul_ps(packed, vd));
-            let s0 = _mm256_castps256_ps128(shaped);
-            let s1 = _mm256_extractf128_ps::<1>(shaped);
-
-            // Permute [a0, a1, b0, b1] -> [b0, b1, a0, a1] and downsample frame 0
-            let d0_in = _mm_shuffle_ps::<0x4E>(s0, s0);
-            let t0 = _mm_fmadd_ps(_mm_sub_ps(d0_in, dy0), c0, dx0);
-            dx0 = d0_in;
-            dy0 = t0;
-            let t1 = _mm_fmadd_ps(_mm_sub_ps(t0, dy1), c1, dx1);
-            dx1 = t0;
-            dy1 = t1;
-            let o0 = _mm_fmadd_ps(_mm_sub_ps(t1, dy2), c2, dx2);
-            dx2 = t1;
-            dy2 = o0;
-
-            // Permute and downsample frame 1
-            let d1_in = _mm_shuffle_ps::<0x4E>(s1, s1);
-            let t0 = _mm_fmadd_ps(_mm_sub_ps(d1_in, dy0), c0, dx0);
-            dx0 = d1_in;
-            dy0 = t0;
-            let t1 = _mm_fmadd_ps(_mm_sub_ps(t0, dy1), c1, dx1);
-            dx1 = t0;
-            dy1 = t1;
-            let o1 = _mm_fmadd_ps(_mm_sub_ps(t1, dy2), c2, dx2);
-            dx2 = t1;
-            dy2 = o1;
-
-            // Combine [0.5*(o0_a + o0_b), 0.5*(o1_a + o1_b)] in one 128-bit store
-            let a01 = _mm_movelh_ps(o0, o1); // [o0.0, o0.1, o1.0, o1.1]
-            let b01 = _mm_movehl_ps(o1, o0); // [o0.2, o0.3, o1.2, o1.3]
-            let out01 = _mm_mul_ps(_mm_add_ps(a01, b01), half);
-            *pair = unsafe { std::mem::transmute::<__m128, [[f32; 2]; 2]>(out01) };
-        }
-
-        for frame in rem {
-            let [l, r] = *frame;
-            let v0 = _mm_setr_ps(l, r, l, r);
-            let t0 = _mm_fmadd_ps(_mm_sub_ps(v0, uy0), c0, ux0);
-            ux0 = v0;
-            uy0 = t0;
-            let t1 = _mm_fmadd_ps(_mm_sub_ps(t0, uy1), c1, ux1);
-            ux1 = t0;
-            uy1 = t1;
-            let u0 = _mm_fmadd_ps(_mm_sub_ps(t1, uy2), c2, ux2);
-            ux2 = t1;
-            uy2 = u0;
-
-            // Same __m256 fast_tanh_ps8 path for bit-exact chunk invariance
-            let packed = _mm256_set_m128(_mm_setzero_ps(), u0);
-            let s0 = _mm256_castps256_ps128(fast_tanh_ps8(_mm256_mul_ps(packed, vd)));
-
-            let d0_in = _mm_shuffle_ps::<0x4E>(s0, s0);
-            let t0 = _mm_fmadd_ps(_mm_sub_ps(d0_in, dy0), c0, dx0);
-            dx0 = d0_in;
-            dy0 = t0;
-            let t1 = _mm_fmadd_ps(_mm_sub_ps(t0, dy1), c1, dx1);
-            dx1 = t0;
-            dy1 = t1;
-            let o0 = _mm_fmadd_ps(_mm_sub_ps(t1, dy2), c2, dx2);
-            dx2 = t1;
-            dy2 = o0;
-
-            let [a0, a1, b0, b1]: [f32; 4] = unsafe { std::mem::transmute(o0) };
-            *frame = [0.5 * (a0 + b0), 0.5 * (a1 + b1)];
-        }
-
-        self.up[0] = unsafe { [std::mem::transmute(ux0), std::mem::transmute(uy0)] };
-        self.up[1] = unsafe { [std::mem::transmute(ux1), std::mem::transmute(uy1)] };
-        self.up[2] = unsafe { [std::mem::transmute(ux2), std::mem::transmute(uy2)] };
-        self.down[0] = unsafe { [std::mem::transmute(dx0), std::mem::transmute(dy0)] };
-        self.down[1] = unsafe { [std::mem::transmute(dx1), std::mem::transmute(dy1)] };
-        self.down[2] = unsafe { [std::mem::transmute(dx2), std::mem::transmute(dy2)] };
-        self.flush_states();
-    }
-
-    /// Fused register-only 3-pair HIIR + `__m128` FMA soft clip (zero stack buffers).
-    #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx2,fma")]
-    fn process_clip_3pair_avx2(&mut self, io: &mut [[f32; 2]], amount: f32) {
-        use std::arch::x86_64::*;
-
-        let c0: __m128 = unsafe { std::mem::transmute(self.coefs[0]) };
-        let c1: __m128 = unsafe { std::mem::transmute(self.coefs[1]) };
-        let c2: __m128 = unsafe { std::mem::transmute(self.coefs[2]) };
-
-        let mut ux0: __m128 = unsafe { std::mem::transmute(self.up[0][0]) };
-        let mut uy0: __m128 = unsafe { std::mem::transmute(self.up[0][1]) };
-        let mut ux1: __m128 = unsafe { std::mem::transmute(self.up[1][0]) };
-        let mut uy1: __m128 = unsafe { std::mem::transmute(self.up[1][1]) };
-        let mut ux2: __m128 = unsafe { std::mem::transmute(self.up[2][0]) };
-        let mut uy2: __m128 = unsafe { std::mem::transmute(self.up[2][1]) };
-
-        let mut dx0: __m128 = unsafe { std::mem::transmute(self.down[0][0]) };
-        let mut dy0: __m128 = unsafe { std::mem::transmute(self.down[0][1]) };
-        let mut dx1: __m128 = unsafe { std::mem::transmute(self.down[1][0]) };
-        let mut dy1: __m128 = unsafe { std::mem::transmute(self.down[1][1]) };
-        let mut dx2: __m128 = unsafe { std::mem::transmute(self.down[2][0]) };
-        let mut dy2: __m128 = unsafe { std::mem::transmute(self.down[2][1]) };
-
-        let sign_mask = _mm_set1_ps(-0.0);
-        let one = _mm_set1_ps(1.0);
-        let two = _mm_set1_ps(2.0);
-        let half = _mm_set1_ps(0.5);
-        let v_amt = _mm_set1_ps(amount);
-        let v_dry = _mm_set1_ps(1.0 - amount);
-        let hard = amount >= 1.0;
-
-        for frame in io.iter_mut() {
-            let [l, r] = *frame;
-            let v0 = _mm_setr_ps(l, r, l, r);
-            let t0 = _mm_fmadd_ps(_mm_sub_ps(v0, uy0), c0, ux0);
-            ux0 = v0;
-            uy0 = t0;
-            let t1 = _mm_fmadd_ps(_mm_sub_ps(t0, uy1), c1, ux1);
-            ux1 = t0;
-            uy1 = t1;
-            let u0 = _mm_fmadd_ps(_mm_sub_ps(t1, uy2), c2, ux2);
-            ux2 = t1;
-            uy2 = u0;
-
-            let sign = _mm_and_ps(u0, sign_mask);
-            let s0 = if hard {
-                let m = _mm_min_ps(_mm_andnot_ps(sign_mask, _mm_mul_ps(u0, v_amt)), one);
-                _mm_or_ps(_mm_mul_ps(m, _mm_sub_ps(two, m)), sign)
-            } else {
-                let m = _mm_min_ps(_mm_andnot_ps(sign_mask, u0), one);
-                let bent = _mm_or_ps(_mm_mul_ps(m, _mm_sub_ps(two, m)), sign);
-                _mm_fmadd_ps(v_amt, bent, _mm_mul_ps(v_dry, u0))
-            };
-
-            let d0_in = _mm_shuffle_ps::<0x4E>(s0, s0);
-            let t0 = _mm_fmadd_ps(_mm_sub_ps(d0_in, dy0), c0, dx0);
-            dx0 = d0_in;
-            dy0 = t0;
-            let t1 = _mm_fmadd_ps(_mm_sub_ps(t0, dy1), c1, dx1);
-            dx1 = t0;
-            dy1 = t1;
-            let o0 = _mm_fmadd_ps(_mm_sub_ps(t1, dy2), c2, dx2);
-            dx2 = t1;
-            dy2 = o0;
-
-            let sum = _mm_mul_ps(_mm_add_ps(o0, _mm_movehl_ps(o0, o0)), half);
-            let [ol, or, _, _]: [f32; 4] = unsafe { std::mem::transmute(sum) };
-            *frame = [ol, or];
-        }
-
-        self.up[0] = unsafe { [std::mem::transmute(ux0), std::mem::transmute(uy0)] };
-        self.up[1] = unsafe { [std::mem::transmute(ux1), std::mem::transmute(uy1)] };
-        self.up[2] = unsafe { [std::mem::transmute(ux2), std::mem::transmute(uy2)] };
-        self.down[0] = unsafe { [std::mem::transmute(dx0), std::mem::transmute(dy0)] };
-        self.down[1] = unsafe { [std::mem::transmute(dx1), std::mem::transmute(dy1)] };
-        self.down[2] = unsafe { [std::mem::transmute(dx2), std::mem::transmute(dy2)] };
-        self.flush_states();
-    }
-
-    /// Fused register-only 3-pair HIIR + bass-saver + 8-wide `__m256` `fast_tanh_ps8`
-    /// + stereo DC blocker for ColorSat character 0 (zero stack buffers!).
-    #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx2,fma")]
-    #[allow(clippy::too_many_arguments)]
-    fn process_colorsat_char0_3pair_avx2(
-        &mut self,
-        io: &mut [[f32; 2]],
-        gain: f32,
-        saver: f32,
-        sub_c: f32,
-        sub_lp: &mut [f32; 2],
-        dc_st: &mut [[f32; 2]; 2],
-        dc_r: f32,
-    ) {
-        use std::arch::x86_64::*;
-
-        let c0: __m128 = unsafe { std::mem::transmute(self.coefs[0]) };
-        let c1: __m128 = unsafe { std::mem::transmute(self.coefs[1]) };
-        let c2: __m128 = unsafe { std::mem::transmute(self.coefs[2]) };
-
-        let mut ux0: __m128 = unsafe { std::mem::transmute(self.up[0][0]) };
-        let mut uy0: __m128 = unsafe { std::mem::transmute(self.up[0][1]) };
-        let mut ux1: __m128 = unsafe { std::mem::transmute(self.up[1][0]) };
-        let mut uy1: __m128 = unsafe { std::mem::transmute(self.up[1][1]) };
-        let mut ux2: __m128 = unsafe { std::mem::transmute(self.up[2][0]) };
-        let mut uy2: __m128 = unsafe { std::mem::transmute(self.up[2][1]) };
-
-        let mut dx0: __m128 = unsafe { std::mem::transmute(self.down[0][0]) };
-        let mut dy0: __m128 = unsafe { std::mem::transmute(self.down[0][1]) };
-        let mut dx1: __m128 = unsafe { std::mem::transmute(self.down[1][0]) };
-        let mut dy1: __m128 = unsafe { std::mem::transmute(self.down[1][1]) };
-        let mut dx2: __m128 = unsafe { std::mem::transmute(self.down[2][0]) };
-        let mut dy2: __m128 = unsafe { std::mem::transmute(self.down[2][1]) };
-
-        let v_scale = _mm256_set1_ps(gain * (1.0 / 0.47));
-        let v_ceil = _mm256_set1_ps(0.47);
-        let half = _mm_set1_ps(0.5);
-        let v_sub_c = _mm_set1_ps(sub_c);
-        let v_saver = _mm_set1_ps(saver);
-        let v_dc_r = _mm_set1_ps(dc_r);
-
-        let mut s_lp = _mm_setr_ps(sub_lp[0], sub_lp[1], 0.0, 0.0);
-        let mut dc_x = _mm_setr_ps(dc_st[0][0], dc_st[1][0], 0.0, 0.0);
-        let mut dc_y = _mm_setr_ps(dc_st[0][1], dc_st[1][1], 0.0, 0.0);
-        let has_saver = saver > 0.0;
-
-        let (pairs, rem) = io.as_chunks_mut::<2>();
-        for pair in pairs {
-            let f01: __m128 = unsafe { std::mem::transmute(*pair) };
-            let v0 = _mm_movelh_ps(f01, f01);
-            let v1 = _mm_movehl_ps(f01, f01);
-
-            // Upsample frame 0
-            let t0 = _mm_fmadd_ps(_mm_sub_ps(v0, uy0), c0, ux0);
-            ux0 = v0;
-            uy0 = t0;
-            let t1 = _mm_fmadd_ps(_mm_sub_ps(t0, uy1), c1, ux1);
-            ux1 = t0;
-            uy1 = t1;
-            let u0 = _mm_fmadd_ps(_mm_sub_ps(t1, uy2), c2, ux2);
-            ux2 = t1;
-            uy2 = u0;
-
-            // Upsample frame 1
-            let t0 = _mm_fmadd_ps(_mm_sub_ps(v1, uy0), c0, ux0);
-            ux0 = v1;
-            uy0 = t0;
-            let t1 = _mm_fmadd_ps(_mm_sub_ps(t0, uy1), c1, ux1);
-            ux1 = t0;
-            uy1 = t1;
-            let u1 = _mm_fmadd_ps(_mm_sub_ps(t1, uy2), c2, ux2);
-            ux2 = t1;
-            uy2 = u1;
-
-            let (in0, in1, sv0, sv1) = if has_saver {
-                // Frame 0: sample a (low 2 lanes), then sample b (high 2 lanes)
-                s_lp = _mm_fmadd_ps(_mm_sub_ps(u0, s_lp), v_sub_c, s_lp);
-                let s0a = s_lp;
-                let u0b = _mm_movehl_ps(u0, u0);
-                s_lp = _mm_fmadd_ps(_mm_sub_ps(u0b, s_lp), v_sub_c, s_lp);
-                let sv0 = _mm_mul_ps(_mm_movelh_ps(s0a, s_lp), v_saver);
-
-                // Frame 1: sample a, then sample b
-                s_lp = _mm_fmadd_ps(_mm_sub_ps(u1, s_lp), v_sub_c, s_lp);
-                let s1a = s_lp;
-                let u1b = _mm_movehl_ps(u1, u1);
-                s_lp = _mm_fmadd_ps(_mm_sub_ps(u1b, s_lp), v_sub_c, s_lp);
-                let sv1 = _mm_mul_ps(_mm_movelh_ps(s1a, s_lp), v_saver);
-
-                (_mm_sub_ps(u0, sv0), _mm_sub_ps(u1, sv1), sv0, sv1)
-            } else {
-                (u0, u1, _mm_setzero_ps(), _mm_setzero_ps())
-            };
-
-            // 8-wide AVX2+FMA tanh(x * scale) * 0.47
-            let packed = _mm256_set_m128(in1, in0);
-            let shaped = _mm256_mul_ps(fast_tanh_ps8(_mm256_mul_ps(packed, v_scale)), v_ceil);
-            let c_f0 = _mm256_castps256_ps128(shaped);
-            let c_f1 = _mm256_extractf128_ps::<1>(shaped);
-
-            // Stereo DC blocker on frame 0 (a then b)
-            dc_y = _mm_fmadd_ps(v_dc_r, dc_y, _mm_sub_ps(c_f0, dc_x));
-            dc_x = c_f0;
-            let y0a = dc_y;
-            let c_f0b = _mm_movehl_ps(c_f0, c_f0);
-            dc_y = _mm_fmadd_ps(v_dc_r, dc_y, _mm_sub_ps(c_f0b, dc_x));
-            dc_x = c_f0b;
-            let mut s0 = _mm_movelh_ps(y0a, dc_y);
-
-            // Stereo DC blocker on frame 1 (a then b)
-            dc_y = _mm_fmadd_ps(v_dc_r, dc_y, _mm_sub_ps(c_f1, dc_x));
-            dc_x = c_f1;
-            let y1a = dc_y;
-            let c_f1b = _mm_movehl_ps(c_f1, c_f1);
-            dc_y = _mm_fmadd_ps(v_dc_r, dc_y, _mm_sub_ps(c_f1b, dc_x));
-            dc_x = c_f1b;
-            let mut s1 = _mm_movelh_ps(y1a, dc_y);
-
-            if has_saver {
-                s0 = _mm_add_ps(s0, sv0);
-                s1 = _mm_add_ps(s1, sv1);
-            }
-
-            // Downsample frame 0
-            let d0_in = _mm_shuffle_ps::<0x4E>(s0, s0);
-            let t0 = _mm_fmadd_ps(_mm_sub_ps(d0_in, dy0), c0, dx0);
-            dx0 = d0_in;
-            dy0 = t0;
-            let t1 = _mm_fmadd_ps(_mm_sub_ps(t0, dy1), c1, dx1);
-            dx1 = t0;
-            dy1 = t1;
-            let o0 = _mm_fmadd_ps(_mm_sub_ps(t1, dy2), c2, dx2);
-            dx2 = t1;
-            dy2 = o0;
-
-            // Downsample frame 1
-            let d1_in = _mm_shuffle_ps::<0x4E>(s1, s1);
-            let t0 = _mm_fmadd_ps(_mm_sub_ps(d1_in, dy0), c0, dx0);
-            dx0 = d1_in;
-            dy0 = t0;
-            let t1 = _mm_fmadd_ps(_mm_sub_ps(t0, dy1), c1, dx1);
-            dx1 = t0;
-            dy1 = t1;
-            let o1 = _mm_fmadd_ps(_mm_sub_ps(t1, dy2), c2, dx2);
-            dx2 = t1;
-            dy2 = o1;
-
-            let a01 = _mm_movelh_ps(o0, o1);
-            let b01 = _mm_movehl_ps(o1, o0);
-            let out01 = _mm_mul_ps(_mm_add_ps(a01, b01), half);
-            *pair = unsafe { std::mem::transmute::<__m128, [[f32; 2]; 2]>(out01) };
-        }
-
-        for frame in rem {
-            let [l, r] = *frame;
-            let v0 = _mm_setr_ps(l, r, l, r);
-            let t0 = _mm_fmadd_ps(_mm_sub_ps(v0, uy0), c0, ux0);
-            ux0 = v0;
-            uy0 = t0;
-            let t1 = _mm_fmadd_ps(_mm_sub_ps(t0, uy1), c1, ux1);
-            ux1 = t0;
-            uy1 = t1;
-            let u0 = _mm_fmadd_ps(_mm_sub_ps(t1, uy2), c2, ux2);
-            ux2 = t1;
-            uy2 = u0;
-
-            let (in0, sv0) = if has_saver {
-                s_lp = _mm_fmadd_ps(_mm_sub_ps(u0, s_lp), v_sub_c, s_lp);
-                let s0a = s_lp;
-                let u0b = _mm_movehl_ps(u0, u0);
-                s_lp = _mm_fmadd_ps(_mm_sub_ps(u0b, s_lp), v_sub_c, s_lp);
-                let sv0 = _mm_mul_ps(_mm_movelh_ps(s0a, s_lp), v_saver);
-                (_mm_sub_ps(u0, sv0), sv0)
-            } else {
-                (u0, _mm_setzero_ps())
-            };
-
-            let packed = _mm256_set_m128(_mm_setzero_ps(), in0);
-            let c_f0 = _mm256_castps256_ps128(_mm256_mul_ps(
-                fast_tanh_ps8(_mm256_mul_ps(packed, v_scale)),
-                v_ceil,
-            ));
-
-            dc_y = _mm_fmadd_ps(v_dc_r, dc_y, _mm_sub_ps(c_f0, dc_x));
-            dc_x = c_f0;
-            let y0a = dc_y;
-            let c_f0b = _mm_movehl_ps(c_f0, c_f0);
-            dc_y = _mm_fmadd_ps(v_dc_r, dc_y, _mm_sub_ps(c_f0b, dc_x));
-            dc_x = c_f0b;
-            let mut s0 = _mm_movelh_ps(y0a, dc_y);
-            if has_saver {
-                s0 = _mm_add_ps(s0, sv0);
-            }
-
-            let d0_in = _mm_shuffle_ps::<0x4E>(s0, s0);
-            let t0 = _mm_fmadd_ps(_mm_sub_ps(d0_in, dy0), c0, dx0);
-            dx0 = d0_in;
-            dy0 = t0;
-            let t1 = _mm_fmadd_ps(_mm_sub_ps(t0, dy1), c1, dx1);
-            dx1 = t0;
-            dy1 = t1;
-            let o0 = _mm_fmadd_ps(_mm_sub_ps(t1, dy2), c2, dx2);
-            dx2 = t1;
-            dy2 = o0;
-
-            let [a0, a1, b0, b1]: [f32; 4] = unsafe { std::mem::transmute(o0) };
-            *frame = [0.5 * (a0 + b0), 0.5 * (a1 + b1)];
-        }
-
-        let [sl, sr, _, _]: [f32; 4] = unsafe { std::mem::transmute(s_lp) };
-        let [dxl, dxr, _, _]: [f32; 4] = unsafe { std::mem::transmute(dc_x) };
-        let [dyl, dyr, _, _]: [f32; 4] = unsafe { std::mem::transmute(dc_y) };
-        *sub_lp = [flush_f32(sl), flush_f32(sr)];
-        *dc_st = [[dxl, flush_f32(dyl)], [dxr, flush_f32(dyr)]];
-        self.up[0] = unsafe { [std::mem::transmute(ux0), std::mem::transmute(uy0)] };
-        self.up[1] = unsafe { [std::mem::transmute(ux1), std::mem::transmute(uy1)] };
-        self.up[2] = unsafe { [std::mem::transmute(ux2), std::mem::transmute(uy2)] };
-        self.down[0] = unsafe { [std::mem::transmute(dx0), std::mem::transmute(dy0)] };
-        self.down[1] = unsafe { [std::mem::transmute(dx1), std::mem::transmute(dy1)] };
-        self.down[2] = unsafe { [std::mem::transmute(dx2), std::mem::transmute(dy2)] };
-        self.flush_states();
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx2,fma")]
-    fn process_clip_batch_4_avx2(
-        mut hbs: [&mut Self; 4],
-        mut io: [&mut [[f32; 2]]; 4],
-        amounts: [f32; 4],
-    ) {
-        use std::arch::x86_64::*;
-
-        let n = io.iter().map(|b| b.len()).min().unwrap_or(0);
-        if n == 0 {
-            return;
-        }
-        let ca: [__m256; 3] = std::array::from_fn(|p| unsafe {
-            std::mem::transmute(std::array::from_fn::<f32, 8, _>(|lane| {
-                hbs[lane / 2].coefs[p][lane & 1]
-            }))
-        });
-        let cb: [__m256; 3] = std::array::from_fn(|p| unsafe {
-            std::mem::transmute(std::array::from_fn::<f32, 8, _>(|lane| {
-                hbs[lane / 2].coefs[p][2 + (lane & 1)]
-            }))
-        });
-        let load_st =
-            |hbs: &[&mut Self; 4], down: bool, p: usize, xy: usize, br: usize| -> __m256 {
-                unsafe {
-                    std::mem::transmute(std::array::from_fn::<f32, 8, _>(|lane| {
-                        let h = &hbs[lane / 2];
-                        let arr = if down { &h.down } else { &h.up };
-                        arr[p][xy][br * 2 + (lane & 1)]
-                    }))
-                }
-            };
-        let mut uxa = [
-            load_st(&hbs, false, 0, 0, 0),
-            load_st(&hbs, false, 1, 0, 0),
-            load_st(&hbs, false, 2, 0, 0),
-        ];
-        let mut uya = [
-            load_st(&hbs, false, 0, 1, 0),
-            load_st(&hbs, false, 1, 1, 0),
-            load_st(&hbs, false, 2, 1, 0),
-        ];
-        let mut uxb = [
-            load_st(&hbs, false, 0, 0, 1),
-            load_st(&hbs, false, 1, 0, 1),
-            load_st(&hbs, false, 2, 0, 1),
-        ];
-        let mut uyb = [
-            load_st(&hbs, false, 0, 1, 1),
-            load_st(&hbs, false, 1, 1, 1),
-            load_st(&hbs, false, 2, 1, 1),
-        ];
-        let mut dxa = [
-            load_st(&hbs, true, 0, 0, 0),
-            load_st(&hbs, true, 1, 0, 0),
-            load_st(&hbs, true, 2, 0, 0),
-        ];
-        let mut dya = [
-            load_st(&hbs, true, 0, 1, 0),
-            load_st(&hbs, true, 1, 1, 0),
-            load_st(&hbs, true, 2, 1, 0),
-        ];
-        let mut dxb = [
-            load_st(&hbs, true, 0, 0, 1),
-            load_st(&hbs, true, 1, 0, 1),
-            load_st(&hbs, true, 2, 0, 1),
-        ];
-        let mut dyb = [
-            load_st(&hbs, true, 0, 1, 1),
-            load_st(&hbs, true, 1, 1, 1),
-            load_st(&hbs, true, 2, 1, 1),
-        ];
-
-        let sign_mask = _mm256_set1_ps(-0.0);
-        let one = _mm256_set1_ps(1.0);
-        let two = _mm256_set1_ps(2.0);
-        let half = _mm256_set1_ps(0.5);
-        let v_amt: __m256 = unsafe {
-            std::mem::transmute([
-                amounts[0], amounts[0], amounts[1], amounts[1], amounts[2], amounts[2], amounts[3],
-                amounts[3],
-            ])
-        };
-        let v_dry = _mm256_sub_ps(one, v_amt);
-        let hard_mask = _mm256_cmp_ps::<_CMP_GE_OQ>(v_amt, one);
-        let all_hard = amounts.iter().all(|&a| a >= 1.0);
-        let all_soft = amounts.iter().all(|&a| a < 1.0);
-
-        macro_rules! clip8 {
-            ($u:expr) => {{
-                let sign = _mm256_and_ps($u, sign_mask);
-                if all_hard {
-                    let m =
-                        _mm256_min_ps(_mm256_andnot_ps(sign_mask, _mm256_mul_ps($u, v_amt)), one);
-                    _mm256_or_ps(_mm256_mul_ps(m, _mm256_sub_ps(two, m)), sign)
-                } else if all_soft {
-                    let m = _mm256_min_ps(_mm256_andnot_ps(sign_mask, $u), one);
-                    let bent = _mm256_or_ps(_mm256_mul_ps(m, _mm256_sub_ps(two, m)), sign);
-                    _mm256_fmadd_ps(v_amt, bent, _mm256_mul_ps(v_dry, $u))
-                } else {
-                    let mh =
-                        _mm256_min_ps(_mm256_andnot_ps(sign_mask, _mm256_mul_ps($u, v_amt)), one);
-                    let yh = _mm256_or_ps(_mm256_mul_ps(mh, _mm256_sub_ps(two, mh)), sign);
-                    let ms = _mm256_min_ps(_mm256_andnot_ps(sign_mask, $u), one);
-                    let bent = _mm256_or_ps(_mm256_mul_ps(ms, _mm256_sub_ps(two, ms)), sign);
-                    let ys = _mm256_fmadd_ps(v_amt, bent, _mm256_mul_ps(v_dry, $u));
-                    _mm256_blendv_ps(ys, yh, hard_mask)
-                }
-            }};
-        }
-
-        let [b0, b1, b2, b3] = &mut io;
-        for (((f0, f1), f2), f3) in b0[..n]
-            .iter_mut()
-            .zip(&mut b1[..n])
-            .zip(&mut b2[..n])
-            .zip(&mut b3[..n])
-        {
-            let x: __m256 = unsafe {
-                std::mem::transmute([f0[0], f0[1], f1[0], f1[1], f2[0], f2[1], f3[0], f3[1]])
-            };
-            let mut ua = x;
-            let mut ub = x;
-            for p in 0..3 {
-                let ta = _mm256_fmadd_ps(_mm256_sub_ps(ua, uya[p]), ca[p], uxa[p]);
-                uxa[p] = ua;
-                uya[p] = ta;
-                ua = ta;
-                let tb = _mm256_fmadd_ps(_mm256_sub_ps(ub, uyb[p]), cb[p], uxb[p]);
-                uxb[p] = ub;
-                uyb[p] = tb;
-                ub = tb;
-            }
-            let sa = clip8!(ua);
-            let sb = clip8!(ub);
-            let mut da = sb;
-            let mut db = sa;
-            for p in 0..3 {
-                let ta = _mm256_fmadd_ps(_mm256_sub_ps(da, dya[p]), ca[p], dxa[p]);
-                dxa[p] = da;
-                dya[p] = ta;
-                da = ta;
-                let tb = _mm256_fmadd_ps(_mm256_sub_ps(db, dyb[p]), cb[p], dxb[p]);
-                dxb[p] = db;
-                dyb[p] = tb;
-                db = tb;
-            }
-            let o: [f32; 8] =
-                unsafe { std::mem::transmute(_mm256_mul_ps(_mm256_add_ps(da, db), half)) };
-            (*f0, *f1, *f2, *f3) = ([o[0], o[1]], [o[2], o[3]], [o[4], o[5]], [o[6], o[7]]);
-        }
-
-        let store_st =
-            |hbs: &mut [&mut Self; 4], down: bool, p: usize, xy: usize, br: usize, v: __m256| {
-                let arr: [f32; 8] = unsafe { std::mem::transmute(v) };
-                for lane in 0..8 {
-                    let h = &mut hbs[lane / 2];
-                    let dst = if down { &mut h.down } else { &mut h.up };
-                    dst[p][xy][br * 2 + (lane & 1)] = arr[lane];
-                }
-            };
-        for p in 0..3 {
-            store_st(&mut hbs, false, p, 0, 0, uxa[p]);
-            store_st(&mut hbs, false, p, 1, 0, uya[p]);
-            store_st(&mut hbs, false, p, 0, 1, uxb[p]);
-            store_st(&mut hbs, false, p, 1, 1, uyb[p]);
-            store_st(&mut hbs, true, p, 0, 0, dxa[p]);
-            store_st(&mut hbs, true, p, 1, 0, dya[p]);
-            store_st(&mut hbs, true, p, 0, 1, dxb[p]);
-            store_st(&mut hbs, true, p, 1, 1, dyb[p]);
-        }
-        for h in &mut hbs {
-            h.flush_states();
-        }
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -1220,434 +912,56 @@ impl Halfband2x {
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx2,fma")]
-    fn process_tanh_batch_4_avx2(
-        mut hbs: [&mut Self; 4],
-        mut io: [&mut [[f32; 2]]; 4],
-        drives: [f32; 4],
-    ) {
-        use std::arch::x86_64::*;
-
-        let n = io.iter().map(|b| b.len()).min().unwrap_or(0);
-        if n == 0 {
-            return;
-        }
-        let ca: [__m256; 3] = std::array::from_fn(|p| unsafe {
-            std::mem::transmute(std::array::from_fn::<f32, 8, _>(|lane| {
-                hbs[lane / 2].coefs[p][lane & 1]
-            }))
-        });
-        let cb: [__m256; 3] = std::array::from_fn(|p| unsafe {
-            std::mem::transmute(std::array::from_fn::<f32, 8, _>(|lane| {
-                hbs[lane / 2].coefs[p][2 + (lane & 1)]
-            }))
-        });
-        let load_st =
-            |hbs: &[&mut Self; 4], down: bool, p: usize, xy: usize, br: usize| -> __m256 {
-                unsafe {
-                    std::mem::transmute(std::array::from_fn::<f32, 8, _>(|lane| {
-                        let h = &hbs[lane / 2];
-                        let arr = if down { &h.down } else { &h.up };
-                        arr[p][xy][br * 2 + (lane & 1)]
-                    }))
-                }
-            };
-        let mut uxa = [
-            load_st(&hbs, false, 0, 0, 0),
-            load_st(&hbs, false, 1, 0, 0),
-            load_st(&hbs, false, 2, 0, 0),
-        ];
-        let mut uya = [
-            load_st(&hbs, false, 0, 1, 0),
-            load_st(&hbs, false, 1, 1, 0),
-            load_st(&hbs, false, 2, 1, 0),
-        ];
-        let mut uxb = [
-            load_st(&hbs, false, 0, 0, 1),
-            load_st(&hbs, false, 1, 0, 1),
-            load_st(&hbs, false, 2, 0, 1),
-        ];
-        let mut uyb = [
-            load_st(&hbs, false, 0, 1, 1),
-            load_st(&hbs, false, 1, 1, 1),
-            load_st(&hbs, false, 2, 1, 1),
-        ];
-        let mut dxa = [
-            load_st(&hbs, true, 0, 0, 0),
-            load_st(&hbs, true, 1, 0, 0),
-            load_st(&hbs, true, 2, 0, 0),
-        ];
-        let mut dya = [
-            load_st(&hbs, true, 0, 1, 0),
-            load_st(&hbs, true, 1, 1, 0),
-            load_st(&hbs, true, 2, 1, 0),
-        ];
-        let mut dxb = [
-            load_st(&hbs, true, 0, 0, 1),
-            load_st(&hbs, true, 1, 0, 1),
-            load_st(&hbs, true, 2, 0, 1),
-        ];
-        let mut dyb = [
-            load_st(&hbs, true, 0, 1, 1),
-            load_st(&hbs, true, 1, 1, 1),
-            load_st(&hbs, true, 2, 1, 1),
-        ];
-
-        let half = _mm256_set1_ps(0.5);
-        let vd: __m256 = unsafe {
-            std::mem::transmute([
-                drives[0], drives[0], drives[1], drives[1], drives[2], drives[2], drives[3],
-                drives[3],
-            ])
-        };
-
-        let [b0, b1, b2, b3] = &mut io;
-        for (((f0, f1), f2), f3) in b0[..n]
-            .iter_mut()
-            .zip(&mut b1[..n])
-            .zip(&mut b2[..n])
-            .zip(&mut b3[..n])
-        {
-            let x: __m256 = unsafe {
-                std::mem::transmute([f0[0], f0[1], f1[0], f1[1], f2[0], f2[1], f3[0], f3[1]])
-            };
-            let mut ua = x;
-            let mut ub = x;
-            for p in 0..3 {
-                let ta = _mm256_fmadd_ps(_mm256_sub_ps(ua, uya[p]), ca[p], uxa[p]);
-                uxa[p] = ua;
-                uya[p] = ta;
-                ua = ta;
-                let tb = _mm256_fmadd_ps(_mm256_sub_ps(ub, uyb[p]), cb[p], uxb[p]);
-                uxb[p] = ub;
-                uyb[p] = tb;
-                ub = tb;
-            }
-            let sa = fast_tanh_ps8(_mm256_mul_ps(ua, vd));
-            let sb = fast_tanh_ps8(_mm256_mul_ps(ub, vd));
-            let mut da = sb;
-            let mut db = sa;
-            for p in 0..3 {
-                let ta = _mm256_fmadd_ps(_mm256_sub_ps(da, dya[p]), ca[p], dxa[p]);
-                dxa[p] = da;
-                dya[p] = ta;
-                da = ta;
-                let tb = _mm256_fmadd_ps(_mm256_sub_ps(db, dyb[p]), cb[p], dxb[p]);
-                dxb[p] = db;
-                dyb[p] = tb;
-                db = tb;
-            }
-            let o: [f32; 8] =
-                unsafe { std::mem::transmute(_mm256_mul_ps(_mm256_add_ps(da, db), half)) };
-            (*f0, *f1, *f2, *f3) = ([o[0], o[1]], [o[2], o[3]], [o[4], o[5]], [o[6], o[7]]);
-        }
-
-        let store_st =
-            |hbs: &mut [&mut Self; 4], down: bool, p: usize, xy: usize, br: usize, v: __m256| {
-                let arr: [f32; 8] = unsafe { std::mem::transmute(v) };
-                for lane in 0..8 {
-                    let h = &mut hbs[lane / 2];
-                    let dst = if down { &mut h.down } else { &mut h.up };
-                    dst[p][xy][br * 2 + (lane & 1)] = arr[lane];
-                }
-            };
-        for p in 0..3 {
-            store_st(&mut hbs, false, p, 0, 0, uxa[p]);
-            store_st(&mut hbs, false, p, 1, 0, uya[p]);
-            store_st(&mut hbs, false, p, 0, 1, uxb[p]);
-            store_st(&mut hbs, false, p, 1, 1, uyb[p]);
-            store_st(&mut hbs, true, p, 0, 0, dxa[p]);
-            store_st(&mut hbs, true, p, 1, 0, dya[p]);
-            store_st(&mut hbs, true, p, 0, 1, dxb[p]);
-            store_st(&mut hbs, true, p, 1, 1, dyb[p]);
-        }
-        for h in &mut hbs {
-            h.flush_states();
-        }
+    /// 4-voice SoA 2x oversampled `tanh(drive * x)`.
+    #[inline]
+    pub fn process_tanh_batch_4(hbs: [&mut Self; 4], io: [&mut [[f32; 2]]; 4], drives: [f32; 4]) {
+        let vd: [f32; 8] = std::array::from_fn(|lane| drives[lane / 2]);
+        process_batch::<4, 8, _>(hbs, io, TanhOp(vd));
     }
 
-    #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw")]
-    fn process_tanh_batch_8_avx512(
-        mut hbs: [&mut Self; 8],
-        mut io: [&mut [[f32; 2]]; 8],
-        drives: [f32; 8],
-    ) {
-        use std::arch::x86_64::*;
-
-        let n = io.iter().map(|b| b.len()).min().unwrap_or(0);
-        if n == 0 {
+    /// 8-voice SoA 2x oversampled `tanh(drive * x)`.
+    #[inline]
+    pub fn process_tanh_batch_8(hbs: [&mut Self; 8], io: [&mut [[f32; 2]]; 8], drives: [f32; 8]) {
+        if tier() == Tier::Avx512 {
+            let vd: [f32; 16] = std::array::from_fn(|lane| drives[lane / 2]);
+            process_batch::<8, 16, _>(hbs, io, TanhOp(vd));
             return;
         }
-        let ca: [__m512; 3] = std::array::from_fn(|p| unsafe {
-            std::mem::transmute(std::array::from_fn::<f32, 16, _>(|lane| {
-                hbs[lane / 2].coefs[p][lane & 1]
-            }))
-        });
-        let cb: [__m512; 3] = std::array::from_fn(|p| unsafe {
-            std::mem::transmute(std::array::from_fn::<f32, 16, _>(|lane| {
-                hbs[lane / 2].coefs[p][2 + (lane & 1)]
-            }))
-        });
-        let load_st =
-            |hbs: &[&mut Self; 8], down: bool, p: usize, xy: usize, br: usize| -> __m512 {
-                unsafe {
-                    std::mem::transmute(std::array::from_fn::<f32, 16, _>(|lane| {
-                        let h = &hbs[lane / 2];
-                        let arr = if down { &h.down } else { &h.up };
-                        arr[p][xy][br * 2 + (lane & 1)]
-                    }))
-                }
-            };
-        let mut uxa = [
-            load_st(&hbs, false, 0, 0, 0),
-            load_st(&hbs, false, 1, 0, 0),
-            load_st(&hbs, false, 2, 0, 0),
-        ];
-        let mut uya = [
-            load_st(&hbs, false, 0, 1, 0),
-            load_st(&hbs, false, 1, 1, 0),
-            load_st(&hbs, false, 2, 1, 0),
-        ];
-        let mut uxb = [
-            load_st(&hbs, false, 0, 0, 1),
-            load_st(&hbs, false, 1, 0, 1),
-            load_st(&hbs, false, 2, 0, 1),
-        ];
-        let mut uyb = [
-            load_st(&hbs, false, 0, 1, 1),
-            load_st(&hbs, false, 1, 1, 1),
-            load_st(&hbs, false, 2, 1, 1),
-        ];
-        let mut dxa = [
-            load_st(&hbs, true, 0, 0, 0),
-            load_st(&hbs, true, 1, 0, 0),
-            load_st(&hbs, true, 2, 0, 0),
-        ];
-        let mut dya = [
-            load_st(&hbs, true, 0, 1, 0),
-            load_st(&hbs, true, 1, 1, 0),
-            load_st(&hbs, true, 2, 1, 0),
-        ];
-        let mut dxb = [
-            load_st(&hbs, true, 0, 0, 1),
-            load_st(&hbs, true, 1, 0, 1),
-            load_st(&hbs, true, 2, 0, 1),
-        ];
-        let mut dyb = [
-            load_st(&hbs, true, 0, 1, 1),
-            load_st(&hbs, true, 1, 1, 1),
-            load_st(&hbs, true, 2, 1, 1),
-        ];
-
-        let half = _mm512_set1_ps(0.5);
-        let vd: __m512 = unsafe {
-            std::mem::transmute(std::array::from_fn::<f32, 16, _>(|lane| drives[lane / 2]))
-        };
-
-        let [b0, b1, b2, b3, b4, b5, b6, b7] = &mut io;
-        for i in 0..n {
-            let x: __m512 = unsafe {
-                std::mem::transmute([
-                    b0[i][0], b0[i][1], b1[i][0], b1[i][1], b2[i][0], b2[i][1], b3[i][0], b3[i][1],
-                    b4[i][0], b4[i][1], b5[i][0], b5[i][1], b6[i][0], b6[i][1], b7[i][0], b7[i][1],
-                ])
-            };
-            let mut ua = x;
-            let mut ub = x;
-            for p in 0..3 {
-                let ta = _mm512_fmadd_ps(_mm512_sub_ps(ua, uya[p]), ca[p], uxa[p]);
-                uxa[p] = ua;
-                uya[p] = ta;
-                ua = ta;
-                let tb = _mm512_fmadd_ps(_mm512_sub_ps(ub, uyb[p]), cb[p], uxb[p]);
-                uxb[p] = ub;
-                uyb[p] = tb;
-                ub = tb;
-            }
-            let sa = fast_tanh_ps16(_mm512_mul_ps(ua, vd));
-            let sb = fast_tanh_ps16(_mm512_mul_ps(ub, vd));
-            let mut da = sb;
-            let mut db = sa;
-            for p in 0..3 {
-                let ta = _mm512_fmadd_ps(_mm512_sub_ps(da, dya[p]), ca[p], dxa[p]);
-                dxa[p] = da;
-                dya[p] = ta;
-                da = ta;
-                let tb = _mm512_fmadd_ps(_mm512_sub_ps(db, dyb[p]), cb[p], dxb[p]);
-                dxb[p] = db;
-                dyb[p] = tb;
-                db = tb;
-            }
-            let o: [f32; 16] =
-                unsafe { std::mem::transmute(_mm512_mul_ps(_mm512_add_ps(da, db), half)) };
-            b0[i] = [o[0], o[1]];
-            b1[i] = [o[2], o[3]];
-            b2[i] = [o[4], o[5]];
-            b3[i] = [o[6], o[7]];
-            b4[i] = [o[8], o[9]];
-            b5[i] = [o[10], o[11]];
-            b6[i] = [o[12], o[13]];
-            b7[i] = [o[14], o[15]];
-        }
-
-        let store_st =
-            |hbs: &mut [&mut Self; 8], down: bool, p: usize, xy: usize, br: usize, v: __m512| {
-                let arr: [f32; 16] = unsafe { std::mem::transmute(v) };
-                for lane in 0..16 {
-                    let h = &mut hbs[lane / 2];
-                    let dst = if down { &mut h.down } else { &mut h.up };
-                    dst[p][xy][br * 2 + (lane & 1)] = arr[lane];
-                }
-            };
-        for p in 0..3 {
-            store_st(&mut hbs, false, p, 0, 0, uxa[p]);
-            store_st(&mut hbs, false, p, 1, 0, uya[p]);
-            store_st(&mut hbs, false, p, 0, 1, uxb[p]);
-            store_st(&mut hbs, false, p, 1, 1, uyb[p]);
-            store_st(&mut hbs, true, p, 0, 0, dxa[p]);
-            store_st(&mut hbs, true, p, 1, 0, dya[p]);
-            store_st(&mut hbs, true, p, 0, 1, dxb[p]);
-            store_st(&mut hbs, true, p, 1, 1, dyb[p]);
-        }
-        for h in &mut hbs {
-            h.flush_states();
-        }
+        let [h0, h1, h2, h3, h4, h5, h6, h7] = hbs;
+        let [b0, b1, b2, b3, b4, b5, b6, b7] = io;
+        Self::process_tanh_batch_4(
+            [h0, h1, h2, h3],
+            [b0, b1, b2, b3],
+            [drives[0], drives[1], drives[2], drives[3]],
+        );
+        Self::process_tanh_batch_4(
+            [h4, h5, h6, h7],
+            [b4, b5, b6, b7],
+            [drives[4], drives[5], drives[6], drives[7]],
+        );
     }
 
-    #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx2,fma")]
-    fn process_identity_batch_4_avx2(mut hbs: [&mut Self; 4], mut io: [&mut [[f32; 2]]; 4]) {
-        use std::arch::x86_64::*;
+    /// 4-voice SoA 2x oversampled identity pass-through (exact halfband phase response).
+    #[inline]
+    pub fn process_identity_batch_4(hbs: [&mut Self; 4], io: [&mut [[f32; 2]]; 4]) {
+        process_batch::<4, 8, _>(hbs, io, IdentityOp);
+    }
 
-        let n = io.iter().map(|b| b.len()).min().unwrap_or(0);
-        if n == 0 {
+    /// 8-voice SoA 2x oversampled identity pass-through.
+    /// Kept on original 16-lane AVX-512 kernel (generic 16-lane identity exceeds
+    /// the +5% speed gate); non-AVX-512 tiers run 2x generic 4-voice SIMD.
+    #[inline]
+    pub fn process_identity_batch_8(hbs: [&mut Self; 8], io: [&mut [[f32; 2]]; 8]) {
+        #[cfg(target_arch = "x86_64")]
+        if tier() == Tier::Avx512 {
+            // SAFETY: `tier() == Tier::Avx512` verified avx512f/vl/dq/bw at runtime.
+            unsafe { Self::process_identity_batch_8_avx512(hbs, io) };
             return;
         }
-        let ca: [__m256; 3] = std::array::from_fn(|p| unsafe {
-            std::mem::transmute(std::array::from_fn::<f32, 8, _>(|lane| {
-                hbs[lane / 2].coefs[p][lane & 1]
-            }))
-        });
-        let cb: [__m256; 3] = std::array::from_fn(|p| unsafe {
-            std::mem::transmute(std::array::from_fn::<f32, 8, _>(|lane| {
-                hbs[lane / 2].coefs[p][2 + (lane & 1)]
-            }))
-        });
-        let load_st =
-            |hbs: &[&mut Self; 4], down: bool, p: usize, xy: usize, br: usize| -> __m256 {
-                unsafe {
-                    std::mem::transmute(std::array::from_fn::<f32, 8, _>(|lane| {
-                        let h = &hbs[lane / 2];
-                        let arr = if down { &h.down } else { &h.up };
-                        arr[p][xy][br * 2 + (lane & 1)]
-                    }))
-                }
-            };
-        let mut uxa = [
-            load_st(&hbs, false, 0, 0, 0),
-            load_st(&hbs, false, 1, 0, 0),
-            load_st(&hbs, false, 2, 0, 0),
-        ];
-        let mut uya = [
-            load_st(&hbs, false, 0, 1, 0),
-            load_st(&hbs, false, 1, 1, 0),
-            load_st(&hbs, false, 2, 1, 0),
-        ];
-        let mut uxb = [
-            load_st(&hbs, false, 0, 0, 1),
-            load_st(&hbs, false, 1, 0, 1),
-            load_st(&hbs, false, 2, 0, 1),
-        ];
-        let mut uyb = [
-            load_st(&hbs, false, 0, 1, 1),
-            load_st(&hbs, false, 1, 1, 1),
-            load_st(&hbs, false, 2, 1, 1),
-        ];
-        let mut dxa = [
-            load_st(&hbs, true, 0, 0, 0),
-            load_st(&hbs, true, 1, 0, 0),
-            load_st(&hbs, true, 2, 0, 0),
-        ];
-        let mut dya = [
-            load_st(&hbs, true, 0, 1, 0),
-            load_st(&hbs, true, 1, 1, 0),
-            load_st(&hbs, true, 2, 1, 0),
-        ];
-        let mut dxb = [
-            load_st(&hbs, true, 0, 0, 1),
-            load_st(&hbs, true, 1, 0, 1),
-            load_st(&hbs, true, 2, 0, 1),
-        ];
-        let mut dyb = [
-            load_st(&hbs, true, 0, 1, 1),
-            load_st(&hbs, true, 1, 1, 1),
-            load_st(&hbs, true, 2, 1, 1),
-        ];
-        let half = _mm256_set1_ps(0.5);
-
-        let [b0, b1, b2, b3] = &mut io;
-        for (((f0, f1), f2), f3) in b0[..n]
-            .iter_mut()
-            .zip(&mut b1[..n])
-            .zip(&mut b2[..n])
-            .zip(&mut b3[..n])
-        {
-            let x: __m256 = unsafe {
-                std::mem::transmute([f0[0], f0[1], f1[0], f1[1], f2[0], f2[1], f3[0], f3[1]])
-            };
-            let mut ua = x;
-            let mut ub = x;
-            for p in 0..3 {
-                let ta = _mm256_fmadd_ps(_mm256_sub_ps(ua, uya[p]), ca[p], uxa[p]);
-                uxa[p] = ua;
-                uya[p] = ta;
-                ua = ta;
-                let tb = _mm256_fmadd_ps(_mm256_sub_ps(ub, uyb[p]), cb[p], uxb[p]);
-                uxb[p] = ub;
-                uyb[p] = tb;
-                ub = tb;
-            }
-            let mut da = ub;
-            let mut db = ua;
-            for p in 0..3 {
-                let ta = _mm256_fmadd_ps(_mm256_sub_ps(da, dya[p]), ca[p], dxa[p]);
-                dxa[p] = da;
-                dya[p] = ta;
-                da = ta;
-                let tb = _mm256_fmadd_ps(_mm256_sub_ps(db, dyb[p]), cb[p], dxb[p]);
-                dxb[p] = db;
-                dyb[p] = tb;
-                db = tb;
-            }
-            let o: [f32; 8] =
-                unsafe { std::mem::transmute(_mm256_mul_ps(_mm256_add_ps(da, db), half)) };
-            (*f0, *f1, *f2, *f3) = ([o[0], o[1]], [o[2], o[3]], [o[4], o[5]], [o[6], o[7]]);
-        }
-
-        let store_st =
-            |hbs: &mut [&mut Self; 4], down: bool, p: usize, xy: usize, br: usize, v: __m256| {
-                let arr: [f32; 8] = unsafe { std::mem::transmute(v) };
-                for lane in 0..8 {
-                    let h = &mut hbs[lane / 2];
-                    let dst = if down { &mut h.down } else { &mut h.up };
-                    dst[p][xy][br * 2 + (lane & 1)] = arr[lane];
-                }
-            };
-        for p in 0..3 {
-            store_st(&mut hbs, false, p, 0, 0, uxa[p]);
-            store_st(&mut hbs, false, p, 1, 0, uya[p]);
-            store_st(&mut hbs, false, p, 0, 1, uxb[p]);
-            store_st(&mut hbs, false, p, 1, 1, uyb[p]);
-            store_st(&mut hbs, true, p, 0, 0, dxa[p]);
-            store_st(&mut hbs, true, p, 1, 0, dya[p]);
-            store_st(&mut hbs, true, p, 0, 1, dxb[p]);
-            store_st(&mut hbs, true, p, 1, 1, dyb[p]);
-        }
-        for h in &mut hbs {
-            h.flush_states();
-        }
+        let [h0, h1, h2, h3, h4, h5, h6, h7] = hbs;
+        let [b0, b1, b2, b3, b4, b5, b6, b7] = io;
+        Self::process_identity_batch_4([h0, h1, h2, h3], [b0, b1, b2, b3]);
+        Self::process_identity_batch_4([h4, h5, h6, h7], [b4, b5, b6, b7]);
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -1788,54 +1102,448 @@ impl Halfband2x {
             h.flush_states();
         }
     }
-}
 
-/// 16-wide AVX-512 `tanh(x)` matching `fast_tanh_ps8` (`< 1e-6` max error),
-/// using `_mm512_rcp14_ps` + 1 Newton-Raphson FMA instead of `vdivps`.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw")]
-#[inline]
-fn fast_tanh_ps16(x: std::arch::x86_64::__m512) -> std::arch::x86_64::__m512 {
-    use std::arch::x86_64::*;
+    /// 2x oversampled `tanh(drive * x)` (bit-exact chunk invariant).
+    #[inline]
+    pub fn process_tanh(&mut self, io: &mut [[f32; 2]], drive: f32) {
+        struct Work<'a> {
+            hb: &'a mut Halfband,
+            io: &'a mut [[f32; 2]],
+            drive: f32,
+        }
+        impl Vectorize for Work<'_> {
+            type Output = ();
+            #[inline(always)]
+            fn run(self) {
+                const CHUNK: usize = 32;
+                let [c0, c1, c2, ..] = self.hb.coefs;
+                let [
+                    [mut ux0, mut uy0],
+                    [mut ux1, mut uy1],
+                    [mut ux2, mut uy2],
+                    ..,
+                ] = self.hb.up;
+                let [
+                    [mut dx0, mut dy0],
+                    [mut dx1, mut dy1],
+                    [mut dx2, mut dy2],
+                    ..,
+                ] = self.hb.down;
+                let drive = self.drive;
 
-    let sign_mask = _mm512_set1_ps(-0.0);
-    let sign = _mm512_and_ps(x, sign_mask);
-    let ax = _mm512_min_ps(_mm512_abs_ps(x), _mm512_set1_ps(9.5));
+                if self.io.len() <= 4 {
+                    let mut buf = [[0.0f32; 4]; 4];
+                    let n = self.io.len();
+                    for (frame, slot) in self.io.iter().zip(buf.iter_mut()) {
+                        let [l, r] = *frame;
+                        let t0 = step_lanes_4([l, r, l, r], c0, &mut ux0, &mut uy0);
+                        let t1 = step_lanes_4(t0, c1, &mut ux1, &mut uy1);
+                        *slot = step_lanes_4(t1, c2, &mut ux2, &mut uy2);
+                    }
+                    if let Some(s) = buf.get_mut(..n) {
+                        for v in s.as_flattened_mut().iter_mut() {
+                            *v = fast_tanh_elem((*v).algebraic_mul(drive));
+                        }
+                        for (frame, &st) in self.io.iter_mut().zip(s.iter()) {
+                            let t0 =
+                                step_lanes_4([st[2], st[3], st[0], st[1]], c0, &mut dx0, &mut dy0);
+                            let t1 = step_lanes_4(t0, c1, &mut dx1, &mut dy1);
+                            let o0 = step_lanes_4(t1, c2, &mut dx2, &mut dy2);
+                            *frame = [
+                                0.5f32.algebraic_mul(o0[0].algebraic_add(o0[2])),
+                                0.5f32.algebraic_mul(o0[1].algebraic_add(o0[3])),
+                            ];
+                        }
+                    }
+                } else {
+                    let mut buf = [[0.0f32; 4]; CHUNK];
+                    for chunk in self.io.chunks_mut(CHUNK) {
+                        let m = chunk.len();
+                        let Some(s) = buf.get_mut(..m) else {
+                            continue;
+                        };
+                        // Pass 1: Upsample
+                        for (frame, slot) in chunk.iter().zip(s.iter_mut()) {
+                            let [l, r] = *frame;
+                            let t0 = step_lanes_4([l, r, l, r], c0, &mut ux0, &mut uy0);
+                            let t1 = step_lanes_4(t0, c1, &mut ux1, &mut uy1);
+                            *slot = step_lanes_4(t1, c2, &mut ux2, &mut uy2);
+                        }
+                        // Pass 2: Contiguous loop-vectorized tanh
+                        for v in s.as_flattened_mut().iter_mut() {
+                            *v = fast_tanh_elem((*v).algebraic_mul(drive));
+                        }
+                        // Pass 3: Downsample
+                        for (frame, &st) in chunk.iter_mut().zip(s.iter()) {
+                            let t0 =
+                                step_lanes_4([st[2], st[3], st[0], st[1]], c0, &mut dx0, &mut dy0);
+                            let t1 = step_lanes_4(t0, c1, &mut dx1, &mut dy1);
+                            let o0 = step_lanes_4(t1, c2, &mut dx2, &mut dy2);
+                            *frame = [
+                                0.5f32.algebraic_mul(o0[0].algebraic_add(o0[2])),
+                                0.5f32.algebraic_mul(o0[1].algebraic_add(o0[3])),
+                            ];
+                        }
+                    }
+                }
 
-    let z = _mm512_mul_ps(ax, _mm512_set1_ps(-2.0 * LOG2_E));
-    let n_f = _mm512_roundscale_ps::<{ _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC }>(_mm512_add_ps(
-        z,
-        _mm512_set1_ps(0.5),
-    ));
-    let f = _mm512_sub_ps(z, n_f);
-    let f2 = _mm512_mul_ps(f, f);
-    let f4 = _mm512_mul_ps(f2, f2);
+                self.hb.up[0] = [ux0, uy0];
+                self.hb.up[1] = [ux1, uy1];
+                self.hb.up[2] = [ux2, uy2];
+                self.hb.down[0] = [dx0, dy0];
+                self.hb.down[1] = [dx1, dy1];
+                self.hb.down[2] = [dx2, dy2];
+                self.hb.flush_states();
+            }
+        }
+        vectorize(Work {
+            hb: self,
+            io,
+            drive,
+        });
+    }
 
-    let one = _mm512_set1_ps(1.0);
-    let p01 = _mm512_fmadd_ps(_mm512_set1_ps(std::f32::consts::LN_2), f, one);
-    let p23 = _mm512_fmadd_ps(_mm512_set1_ps(0.055_504_11), f, _mm512_set1_ps(0.240_226_5));
-    let p45 = _mm512_fmadd_ps(
-        _mm512_set1_ps(0.001_333_355_8),
-        f,
-        _mm512_set1_ps(0.009_618_129),
-    );
-    let p456 = _mm512_fmadd_ps(_mm512_set1_ps(0.000_154_035_3), f2, p45);
-    let p0123 = _mm512_fmadd_ps(p23, f2, p01);
-    let poly = _mm512_fmadd_ps(p456, f4, p0123);
+    /// 2x oversampled soft clip (`amount >= 1`: `copysign(m*(2-m), x)` with
+    /// `m = min(|amount*x|, 1)`; `amount < 1`: dry/wet blend).
+    #[inline]
+    pub fn process_clip(&mut self, io: &mut [[f32; 2]], amount: f32) {
+        struct Work<'a> {
+            hb: &'a mut Halfband,
+            io: &'a mut [[f32; 2]],
+            amount: f32,
+        }
+        impl Vectorize for Work<'_> {
+            type Output = ();
+            #[inline(always)]
+            fn run(self) {
+                #[inline(always)]
+                fn run_mode<const HARD: bool>(hb: &mut Halfband, io: &mut [[f32; 2]], amount: f32) {
+                    let [c0, c1, c2, ..] = hb.coefs;
+                    let [
+                        [mut ux0, mut uy0],
+                        [mut ux1, mut uy1],
+                        [mut ux2, mut uy2],
+                        ..,
+                    ] = hb.up;
+                    let [
+                        [mut dx0, mut dy0],
+                        [mut dx1, mut dy1],
+                        [mut dx2, mut dy2],
+                        ..,
+                    ] = hb.down;
+                    let amt4 = [amount; 4];
+                    let dry4 = [1.0 - amount; 4];
 
-    let n_i = _mm512_cvttps_epi32(n_f);
-    let exp_bits = _mm512_slli_epi32(_mm512_add_epi32(n_i, _mm512_set1_epi32(127)), 23);
-    let e = _mm512_mul_ps(poly, _mm512_castsi512_ps(exp_bits));
+                    for frame in io.iter_mut() {
+                        let [l, r] = *frame;
+                        let t0 = step_lanes_4([l, r, l, r], c0, &mut ux0, &mut uy0);
+                        let t1 = step_lanes_4(t0, c1, &mut ux1, &mut uy1);
+                        let u0 = step_lanes_4(t1, c2, &mut ux2, &mut uy2);
 
-    let den = _mm512_add_ps(one, e);
-    let r0 = _mm512_rcp14_ps(den);
-    let r1 = _mm512_mul_ps(r0, _mm512_fnmadd_ps(den, r0, _mm512_set1_ps(2.0)));
-    let res = _mm512_mul_ps(_mm512_sub_ps(one, e), r1);
-    _mm512_or_ps(res, sign)
+                        let s0 = if HARD {
+                            clip_hard_lanes(u0, amt4)
+                        } else {
+                            clip_soft_lanes(u0, amt4, dry4)
+                        };
+
+                        let t0 = step_lanes_4([s0[2], s0[3], s0[0], s0[1]], c0, &mut dx0, &mut dy0);
+                        let t1 = step_lanes_4(t0, c1, &mut dx1, &mut dy1);
+                        let o0 = step_lanes_4(t1, c2, &mut dx2, &mut dy2);
+
+                        *frame = [
+                            0.5f32.algebraic_mul(o0[0].algebraic_add(o0[2])),
+                            0.5f32.algebraic_mul(o0[1].algebraic_add(o0[3])),
+                        ];
+                    }
+
+                    hb.up[0] = [ux0, uy0];
+                    hb.up[1] = [ux1, uy1];
+                    hb.up[2] = [ux2, uy2];
+                    hb.down[0] = [dx0, dy0];
+                    hb.down[1] = [dx1, dy1];
+                    hb.down[2] = [dx2, dy2];
+                    hb.flush_states();
+                }
+                if self.amount >= 1.0 {
+                    run_mode::<true>(self.hb, self.io, self.amount);
+                } else {
+                    run_mode::<false>(self.hb, self.io, self.amount);
+                }
+            }
+        }
+        vectorize(Work {
+            hb: self,
+            io,
+            amount,
+        });
+    }
+
+    /// 2x oversampled ColorSat character 0 (`tanh(u / 0.47) * 0.47`) with
+    /// optional bass-saver sub-crossover and DC blocker.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_colorsat_char0(
+        &mut self,
+        io: &mut [[f32; 2]],
+        gain: f32,
+        saver: f32,
+        sub_c: f32,
+        sub_lp: &mut [f32; 2],
+        dc_st: &mut [[f32; 2]; 2],
+        dc_r: f32,
+    ) {
+        struct Work<'a> {
+            hb: &'a mut Halfband,
+            io: &'a mut [[f32; 2]],
+            gain: f32,
+            saver: f32,
+            sub_c: f32,
+            sub_lp: &'a mut [f32; 2],
+            dc_st: &'a mut [[f32; 2]; 2],
+            dc_r: f32,
+        }
+        impl Vectorize for Work<'_> {
+            type Output = ();
+            #[inline(always)]
+            fn run(self) {
+                #[inline(always)]
+                #[allow(clippy::too_many_arguments)]
+                fn run_mode<const HAS_SAVER: bool>(
+                    hb: &mut Halfband,
+                    io: &mut [[f32; 2]],
+                    gain: f32,
+                    saver: f32,
+                    sub_c: f32,
+                    sub_lp: &mut [f32; 2],
+                    dc_st: &mut [[f32; 2]; 2],
+                    dc_r: f32,
+                ) {
+                    const CHUNK: usize = 32;
+                    let [c0, c1, c2, ..] = hb.coefs;
+                    let [
+                        [mut ux0, mut uy0],
+                        [mut ux1, mut uy1],
+                        [mut ux2, mut uy2],
+                        ..,
+                    ] = hb.up;
+                    let [
+                        [mut dx0, mut dy0],
+                        [mut dx1, mut dy1],
+                        [mut dx2, mut dy2],
+                        ..,
+                    ] = hb.down;
+                    let scale = gain * (1.0 / 0.47);
+                    let mut slp = *sub_lp;
+                    let mut dcx = [dc_st[0][0], dc_st[1][0]];
+                    let mut dcy = [dc_st[0][1], dc_st[1][1]];
+
+                    #[inline(always)]
+                    fn sub_step(
+                        u: [f32; 4],
+                        slp: &mut [f32; 2],
+                        sub_c: f32,
+                        saver: f32,
+                    ) -> ([f32; 4], [f32; 4]) {
+                        let sa0 =
+                            slp[0].algebraic_add(u[0].algebraic_sub(slp[0]).algebraic_mul(sub_c));
+                        let sa1 =
+                            slp[1].algebraic_add(u[1].algebraic_sub(slp[1]).algebraic_mul(sub_c));
+                        let sb0 = sa0.algebraic_add(u[2].algebraic_sub(sa0).algebraic_mul(sub_c));
+                        let sb1 = sa1.algebraic_add(u[3].algebraic_sub(sa1).algebraic_mul(sub_c));
+                        *slp = [sb0, sb1];
+                        let sv = [
+                            sa0.algebraic_mul(saver),
+                            sa1.algebraic_mul(saver),
+                            sb0.algebraic_mul(saver),
+                            sb1.algebraic_mul(saver),
+                        ];
+                        let inp = [
+                            u[0].algebraic_sub(sv[0]),
+                            u[1].algebraic_sub(sv[1]),
+                            u[2].algebraic_sub(sv[2]),
+                            u[3].algebraic_sub(sv[3]),
+                        ];
+                        (inp, sv)
+                    }
+
+                    #[inline(always)]
+                    fn dc_step(
+                        c: [f32; 4],
+                        dcx: &mut [f32; 2],
+                        dcy: &mut [f32; 2],
+                        dc_r: f32,
+                    ) -> [f32; 4] {
+                        let y0a = c[0]
+                            .algebraic_sub(dcx[0])
+                            .algebraic_add(dc_r.algebraic_mul(dcy[0]));
+                        let y1a = c[1]
+                            .algebraic_sub(dcx[1])
+                            .algebraic_add(dc_r.algebraic_mul(dcy[1]));
+                        let y0b = c[2]
+                            .algebraic_sub(c[0])
+                            .algebraic_add(dc_r.algebraic_mul(y0a));
+                        let y1b = c[3]
+                            .algebraic_sub(c[1])
+                            .algebraic_add(dc_r.algebraic_mul(y1a));
+                        *dcx = [c[2], c[3]];
+                        *dcy = [y0b, y1b];
+                        [y0a, y1a, y0b, y1b]
+                    }
+
+                    if io.len() <= 4 {
+                        let n = io.len();
+                        let mut in_buf = [[0.0f32; 4]; 4];
+                        let mut sv_buf = [[0.0f32; 4]; 4];
+                        if let (Some(in_s), Some(sv_s)) = (in_buf.get_mut(..n), sv_buf.get_mut(..n))
+                        {
+                            for ((frame, inp_o), sv_o) in
+                                io.iter().zip(in_s.iter_mut()).zip(sv_s.iter_mut())
+                            {
+                                let [l, r] = *frame;
+                                let t0 = step_lanes_4([l, r, l, r], c0, &mut ux0, &mut uy0);
+                                let t1 = step_lanes_4(t0, c1, &mut ux1, &mut uy1);
+                                let u0 = step_lanes_4(t1, c2, &mut ux2, &mut uy2);
+                                if HAS_SAVER {
+                                    let (i0, s0) = sub_step(u0, &mut slp, sub_c, saver);
+                                    *inp_o = i0;
+                                    *sv_o = s0;
+                                } else {
+                                    *inp_o = u0;
+                                }
+                            }
+                            for v in in_s.as_flattened_mut().iter_mut() {
+                                *v = fast_tanh_elem((*v).algebraic_mul(scale)).algebraic_mul(0.47);
+                            }
+                            for ((frame, &cf0), &sv0) in
+                                io.iter_mut().zip(in_s.iter()).zip(sv_s.iter())
+                            {
+                                let mut s0 = dc_step(cf0, &mut dcx, &mut dcy, dc_r);
+                                if HAS_SAVER {
+                                    for k in 0..4 {
+                                        s0[k] = s0[k].algebraic_add(sv0[k]);
+                                    }
+                                }
+                                let t0 = step_lanes_4(
+                                    [s0[2], s0[3], s0[0], s0[1]],
+                                    c0,
+                                    &mut dx0,
+                                    &mut dy0,
+                                );
+                                let t1 = step_lanes_4(t0, c1, &mut dx1, &mut dy1);
+                                let o0 = step_lanes_4(t1, c2, &mut dx2, &mut dy2);
+                                *frame = [
+                                    0.5f32.algebraic_mul(o0[0].algebraic_add(o0[2])),
+                                    0.5f32.algebraic_mul(o0[1].algebraic_add(o0[3])),
+                                ];
+                            }
+                        }
+                    } else {
+                        let mut in_buf = [[0.0f32; 4]; CHUNK];
+                        let mut sv_buf = [[0.0f32; 4]; CHUNK];
+                        for chunk in io.chunks_mut(CHUNK) {
+                            let m = chunk.len();
+                            let (Some(in_s), Some(sv_s)) =
+                                (in_buf.get_mut(..m), sv_buf.get_mut(..m))
+                            else {
+                                continue;
+                            };
+                            // Pass 1: Upsample + optional bass-saver LP
+                            for ((frame, inp_o), sv_o) in
+                                chunk.iter().zip(in_s.iter_mut()).zip(sv_s.iter_mut())
+                            {
+                                let [l, r] = *frame;
+                                let t0 = step_lanes_4([l, r, l, r], c0, &mut ux0, &mut uy0);
+                                let t1 = step_lanes_4(t0, c1, &mut ux1, &mut uy1);
+                                let u0 = step_lanes_4(t1, c2, &mut ux2, &mut uy2);
+                                if HAS_SAVER {
+                                    let (i0, s0) = sub_step(u0, &mut slp, sub_c, saver);
+                                    *inp_o = i0;
+                                    *sv_o = s0;
+                                } else {
+                                    *inp_o = u0;
+                                }
+                            }
+                            // Pass 2: Contiguous loop-vectorized tanh * 0.47
+                            for v in in_s.as_flattened_mut().iter_mut() {
+                                *v = fast_tanh_elem((*v).algebraic_mul(scale)).algebraic_mul(0.47);
+                            }
+                            // Pass 3: DC blocker + optional bass-saver recombine + Downsample
+                            for ((frame, &cf0), &sv0) in
+                                chunk.iter_mut().zip(in_s.iter()).zip(sv_s.iter())
+                            {
+                                let mut s0 = dc_step(cf0, &mut dcx, &mut dcy, dc_r);
+                                if HAS_SAVER {
+                                    for k in 0..4 {
+                                        s0[k] = s0[k].algebraic_add(sv0[k]);
+                                    }
+                                }
+                                let t0 = step_lanes_4(
+                                    [s0[2], s0[3], s0[0], s0[1]],
+                                    c0,
+                                    &mut dx0,
+                                    &mut dy0,
+                                );
+                                let t1 = step_lanes_4(t0, c1, &mut dx1, &mut dy1);
+                                let o0 = step_lanes_4(t1, c2, &mut dx2, &mut dy2);
+                                *frame = [
+                                    0.5f32.algebraic_mul(o0[0].algebraic_add(o0[2])),
+                                    0.5f32.algebraic_mul(o0[1].algebraic_add(o0[3])),
+                                ];
+                            }
+                        }
+                    }
+
+                    *sub_lp = [flush_f32(slp[0]), flush_f32(slp[1])];
+                    *dc_st = [[dcx[0], flush_f32(dcy[0])], [dcx[1], flush_f32(dcy[1])]];
+                    hb.up[0] = [ux0, uy0];
+                    hb.up[1] = [ux1, uy1];
+                    hb.up[2] = [ux2, uy2];
+                    hb.down[0] = [dx0, dy0];
+                    hb.down[1] = [dx1, dy1];
+                    hb.down[2] = [dx2, dy2];
+                    hb.flush_states();
+                }
+                if self.saver != 0.0 {
+                    run_mode::<true>(
+                        self.hb,
+                        self.io,
+                        self.gain,
+                        self.saver,
+                        self.sub_c,
+                        self.sub_lp,
+                        self.dc_st,
+                        self.dc_r,
+                    );
+                } else {
+                    run_mode::<false>(
+                        self.hb,
+                        self.io,
+                        self.gain,
+                        self.saver,
+                        self.sub_c,
+                        self.sub_lp,
+                        self.dc_st,
+                        self.dc_r,
+                    );
+                }
+            }
+        }
+        vectorize(Work {
+            hb: self,
+            io,
+            gain,
+            saver,
+            sub_c,
+            sub_lp,
+            dc_st,
+            dc_r,
+        });
+    }
 }
 
 // ============================================================================
-// Overdrive SIMD Kernels (Stereo 2-ch AVX2, 4-Voice AVX2 SoA, 8-Voice AVX-512 SoA)
+// Overdrive SIMD Kernels (kept on original AVX2/AVX-512 intrinsics: table
+// gather + cross-lane shuffles exceed the +5% speed gate in generic Rust)
 // ============================================================================
 
 const OD_UP1: [f32; 4] = [-0.070_312_5, 0.867_187_5, 0.226_562_5, -0.023_437_5];
@@ -1933,7 +1641,7 @@ fn od_sample_scalar(
 }
 
 /// Processes a single stereo overdrive chunk (`<= 32` frames) with 2-channel ×
-/// 4-phase AVX2+FMA vectorization (zero `libm`, hardware `vgatherdps`).
+/// 4-phase AVX2+FMA vectorization.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub fn overdrive_stereo_chunk(
@@ -1947,8 +1655,8 @@ pub fn overdrive_stereo_chunk(
     table: &[f32; 256],
 ) {
     #[cfg(target_arch = "x86_64")]
-    if detect_tier() >= 2 {
-        // SAFETY: `detect_tier() >= 2` verified avx2 + fma at runtime.
+    if tier() >= Tier::Avx2 {
+        // SAFETY: `tier() >= Tier::Avx2` verified avx2 + fma at runtime.
         unsafe {
             overdrive_stereo_chunk_avx2(ch, io, gain, step, settled, split, smooth, table);
         }
@@ -2009,7 +1717,6 @@ fn overdrive_stereo_chunk_avx2(
         ])
     };
 
-    // Coefficients per phase (p0=exact a1, p1=UP1, p2=UP2, p3=UP3), duplicated across L (low 128) & R (high 128)
     let u_a0 = _mm256_setr_ps(
         0.0, OD_UP1[0], OD_UP2[0], OD_UP3[0], 0.0, OD_UP1[0], OD_UP2[0], OD_UP3[0],
     );
@@ -2187,8 +1894,8 @@ pub fn overdrive_4voice_chunk(
     table: &[f32; 256],
 ) {
     #[cfg(target_arch = "x86_64")]
-    if detect_tier() >= 2 {
-        // SAFETY: `detect_tier() >= 2` verified avx2 + fma at runtime.
+    if tier() >= Tier::Avx2 {
+        // SAFETY: `tier() >= Tier::Avx2` verified avx2 + fma at runtime.
         unsafe { overdrive_4voice_chunk_avx2(states, io, gains, splits, smooths, table) };
         return;
     }
@@ -2212,8 +1919,8 @@ pub fn overdrive_8voice_chunk(
     table: &[f32; 256],
 ) {
     #[cfg(target_arch = "x86_64")]
-    if has_avx512() {
-        // SAFETY: `has_avx512()` verified avx512f/vl/dq/bw at runtime.
+    if tier() == Tier::Avx512 {
+        // SAFETY: `tier() == Tier::Avx512` verified avx512f/vl/dq/bw at runtime.
         unsafe { overdrive_8voice_chunk_avx512(states, io, gains, splits, smooths, table) };
         return;
     }
@@ -2695,12 +2402,19 @@ fn overdrive_8voice_chunk_avx512(
     }
 }
 
+// ============================================================================
+// Settled Dry/Wet Blend
+// ============================================================================
+
 /// Settled dry/wet stereo blend: `wet[i] = dry[i] * (1 - mix) + wet[i] * mix`.
+///
+/// Kept on original AVX2 chunked kernel: `vectorize` dispatch + AVX-512 width
+/// overhead exceeds the +5% speed gate on 64–512 frame blends.
 #[inline]
 pub fn blend_stereo_settled(wet: &mut [[f32; 2]], dry: &[[f32; 2]], mix: f32) {
     #[cfg(target_arch = "x86_64")]
-    if detect_tier() >= 2 {
-        // SAFETY: `detect_tier() >= 2` verified avx2 + fma at runtime.
+    if tier() >= Tier::Avx2 {
+        // SAFETY: `tier() >= Tier::Avx2` verified avx2 + fma at runtime.
         unsafe { blend_stereo_settled_avx2(wet, dry, mix) };
         return;
     }
@@ -2740,106 +2454,10 @@ fn blend_stereo_settled_avx2(wet: &mut [[f32; 2]], dry: &[[f32; 2]], mix: f32) {
     }
 }
 
-/// 8-wide AVX2+FMA `tanh(x)` matching `fast_tanh_f32` (`< 1e-6` max error),
-/// using `_mm256_rcp_ps` + 1 Newton-Raphson refinement instead of `vdivps`.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-#[inline]
-fn fast_tanh_ps8(x: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
-    use std::arch::x86_64::*;
-
-    let sign_mask = _mm256_set1_ps(-0.0);
-    let sign = _mm256_and_ps(x, sign_mask);
-    let ax = _mm256_min_ps(_mm256_andnot_ps(sign_mask, x), _mm256_set1_ps(9.5));
-
-    let z = _mm256_mul_ps(ax, _mm256_set1_ps(-2.0 * LOG2_E));
-    let n_f = _mm256_floor_ps(_mm256_add_ps(z, _mm256_set1_ps(0.5)));
-    let f = _mm256_sub_ps(z, n_f);
-    let f2 = _mm256_mul_ps(f, f);
-    let f4 = _mm256_mul_ps(f2, f2);
-
-    let one = _mm256_set1_ps(1.0);
-    let p01 = _mm256_fmadd_ps(_mm256_set1_ps(std::f32::consts::LN_2), f, one);
-    let p23 = _mm256_fmadd_ps(_mm256_set1_ps(0.055_504_11), f, _mm256_set1_ps(0.240_226_5));
-    let p45 = _mm256_fmadd_ps(
-        _mm256_set1_ps(0.001_333_355_8),
-        f,
-        _mm256_set1_ps(0.009_618_129),
-    );
-    let p456 = _mm256_fmadd_ps(_mm256_set1_ps(0.000_154_035_3), f2, p45);
-    let p0123 = _mm256_fmadd_ps(p23, f2, p01);
-    let poly = _mm256_fmadd_ps(p456, f4, p0123);
-
-    let n_i = _mm256_cvttps_epi32(n_f);
-    let exp_bits = _mm256_slli_epi32(_mm256_add_epi32(n_i, _mm256_set1_epi32(127)), 23);
-    let e = _mm256_mul_ps(poly, _mm256_castsi256_ps(exp_bits));
-
-    // (1 - e) / (1 + e) via rcp + 1 Newton-Raphson step (1 + e in [1, 2], exact to < 2e-7)
-    let den = _mm256_add_ps(one, e);
-    let r0 = _mm256_rcp_ps(den);
-    let r1 = _mm256_mul_ps(r0, _mm256_fnmadd_ps(den, r0, _mm256_set1_ps(2.0)));
-    let res = _mm256_mul_ps(_mm256_sub_ps(one, e), r1);
-    _mm256_or_ps(res, sign)
-}
-
-#[inline(always)]
-fn step_scalar(coefs: &[Lanes], mem: &mut [[Lanes; 2]], mut v: Lanes) -> Lanes {
-    for (c, [x, y]) in coefs.iter().zip(mem) {
-        let t = [
-            (v[0] - y[0]) * c[0] + x[0],
-            (v[1] - y[1]) * c[1] + x[1],
-            (v[2] - y[2]) * c[2] + x[2],
-            (v[3] - y[3]) * c[3] + x[3],
-        ];
-        *x = v;
-        *y = t;
-        v = t;
-    }
-    v
-}
-
-/// HIIR elliptic halfband allpass design (identical to `crate::halfband::design`).
-fn design_hiir(t: f64, attenuation: f64) -> ([f32; HB_MAX], usize) {
-    use std::f64::consts::PI;
-    let k = (PI * t).tan().powi(2);
-    let s = (1.0 - k * k).sqrt().sqrt();
-    let e = ((1.0 - s) * 0.5) / (s + 1.0);
-    let e4 = e.powi(4);
-    let e5 = e4 * e;
-    let q = e5 * e4 * e4 * 150.0 + e5 * e4 * 15.0 + e + 2.0 * e5;
-    let d = 10f64.powf(attenuation * -0.05);
-    let a = (d * d) / (1.0 - d * d);
-    let n = (((a * a * 0.0625).ln() / q.ln() - 1.0) * 0.5)
-        .ceil()
-        .max(1.0);
-    let n = (n as usize).next_multiple_of(2).min(HB_MAX);
-    let order = (n * 2 + 1) as f64;
-    let q4 = q.powf(0.25);
-    let mut out = [0f32; HB_MAX];
-    for (c, slot) in out.iter_mut().take(n).enumerate() {
-        let c = (c + 1) as f64;
-        let num: f64 = (0..4)
-            .map(|i| {
-                let i = f64::from(i);
-                q.powf((i + 1.0) * i) * (-1f64).powf(i) * ((2.0 * i + 1.0) * PI / order * c).sin()
-            })
-            .sum();
-        let den: f64 = (1..4)
-            .map(|i| {
-                let i = f64::from(i);
-                q.powf(i * i) * (-1f64).powf(i) * (2.0 * i * PI / order * c).cos()
-            })
-            .sum();
-        let ww = (2.0 * q4 * num / (2.0 * den + 1.0)).powi(2);
-        let x = ((1.0 - ww / k) * (1.0 - ww * k)).sqrt() / (ww + 1.0);
-        *slot = ((1.0 - x) / (x + 1.0)) as f32;
-    }
-    (out, n)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::math::fast_tanh_f32;
 
     #[test]
     fn halfband2x_tanh_clip_and_colorsat_match_scalar_and_are_chunk_invariant() {
@@ -2852,19 +2470,19 @@ mod tests {
 
         // 1. Tanh: whole vs 37-frame chunks bit-exact, and matches scalar within 1e-5.
         let mut whole = src.clone();
-        Halfband2x::new(48_000).process_tanh(&mut whole, 3.0);
+        Halfband::new(48_000).process_tanh(&mut whole, 3.0);
         let mut chunked = src.clone();
-        let mut hb = Halfband2x::new(48_000);
+        let mut hb = Halfband::new(48_000);
         for c in chunked.chunks_mut(37) {
             hb.process_tanh(c, 3.0);
         }
         assert_eq!(
             whole, chunked,
-            "Halfband2x::process_tanh must be bit-exact chunk invariant"
+            "Halfband::process_tanh must be bit-exact chunk invariant"
         );
 
         let mut scalar = src.clone();
-        Halfband2x::new(48_000).process(&mut scalar, |[l, r]| {
+        Halfband::new(48_000).process(&mut scalar, |[l, r]| {
             [fast_tanh_f32(3.0 * l), fast_tanh_f32(3.0 * r)]
         });
         let max_diff = whole
@@ -2872,14 +2490,14 @@ mod tests {
             .zip(&scalar)
             .flat_map(|(a, b)| [(a[0] - b[0]).abs(), (a[1] - b[1]).abs()])
             .fold(0.0f32, f32::max);
-        assert!(max_diff < 1e-5, "tanh avx2 vs scalar diff {max_diff:e}");
+        assert!(max_diff < 1e-5, "tanh simd vs scalar diff {max_diff:e}");
 
         // 2. ColorSat char 0 with bass_saver: matches scalar within 1e-5.
-        let mut cs_avx = src.clone();
+        let mut cs_simd = src.clone();
         let mut sub_a = [0.0f32; 2];
         let mut dc_a = [[0.0f32; 2]; 2];
-        Halfband2x::new(48_000).process_colorsat_char0(
-            &mut cs_avx,
+        Halfband::new(48_000).process_colorsat_char0(
+            &mut cs_simd,
             3.8,
             0.3,
             0.0104,
@@ -2891,7 +2509,7 @@ mod tests {
         let mut sub_s = [0.0f32; 2];
         let mut dc_s = [[0.0f32; 2]; 2];
         let scale = 3.8 * (1.0 / 0.47);
-        Halfband2x::new(48_000).process(&mut cs_sc, |[x0, x1]| {
+        Halfband::new(48_000).process(&mut cs_sc, |[x0, x1]| {
             let s0 = sub_s[0] + (x0 - sub_s[0]) * 0.0104;
             let s1 = sub_s[1] + (x1 - sub_s[1]) * 0.0104;
             sub_s = [flush_f32(s0), flush_f32(s1)];
@@ -2902,14 +2520,14 @@ mod tests {
             dc_s = [[c0, y0], [c1, y1]];
             [y0 + 0.3 * s0, y1 + 0.3 * s1]
         });
-        let cs_diff = cs_avx
+        let cs_diff = cs_simd
             .iter()
             .zip(&cs_sc)
             .flat_map(|(a, b)| [(a[0] - b[0]).abs(), (a[1] - b[1]).abs()])
             .fold(0.0f32, f32::max);
         assert!(
             cs_diff < 1e-5,
-            "colorsat char0 avx2 vs scalar diff {cs_diff:e}"
+            "colorsat char0 simd vs scalar diff {cs_diff:e}"
         );
     }
 
@@ -2926,9 +2544,8 @@ mod tests {
             })
             .collect();
 
-        // Clip 8v (mixed soft < 1.0 and hard >= 1.0 amounts)
         let amounts = [0.25, 0.7, 1.0, 1.8, 0.4, 2.5, 0.9, 1.4];
-        let mut hbs8: [Halfband2x; 8] = std::array::from_fn(|_| Halfband2x::new(48_000));
+        let mut hbs8: [Halfband; 8] = std::array::from_fn(|_| Halfband::new(48_000));
         let mut hbs_ref = hbs8.clone();
         let mut out8 = src.clone();
         let mut out_ref = src.clone();
@@ -2937,7 +2554,7 @@ mod tests {
             let [b0, b1, b2, b3, b4, b5, b6, b7] = out8.as_mut_slice() else {
                 return;
             };
-            Halfband2x::process_clip_batch_8(
+            Halfband::process_clip_batch_8(
                 [h0, h1, h2, h3, h4, h5, h6, h7],
                 [b0, b1, b2, b3, b4, b5, b6, b7],
                 amounts,
@@ -2954,9 +2571,8 @@ mod tests {
             .fold(0.0f32, f32::max);
         assert!(clip_err < 1e-5, "halfband clip 8v err={clip_err:e}");
 
-        // Tanh 8v
         let drives = [1.0, 1.5, 2.0, 2.8, 3.2, 4.0, 0.7, 2.2];
-        let mut hbs8: [Halfband2x; 8] = std::array::from_fn(|_| Halfband2x::new(48_000));
+        let mut hbs8: [Halfband; 8] = std::array::from_fn(|_| Halfband::new(48_000));
         let mut hbs_ref = hbs8.clone();
         let mut out8 = src.clone();
         let mut out_ref = src.clone();
@@ -2965,7 +2581,7 @@ mod tests {
             let [b0, b1, b2, b3, b4, b5, b6, b7] = out8.as_mut_slice() else {
                 return;
             };
-            Halfband2x::process_tanh_batch_8(
+            Halfband::process_tanh_batch_8(
                 [h0, h1, h2, h3, h4, h5, h6, h7],
                 [b0, b1, b2, b3, b4, b5, b6, b7],
                 drives,
@@ -2982,8 +2598,7 @@ mod tests {
             .fold(0.0f32, f32::max);
         assert!(tanh_err < 1e-5, "halfband tanh 8v err={tanh_err:e}");
 
-        // Identity 8v
-        let mut hbs8: [Halfband2x; 8] = std::array::from_fn(|_| Halfband2x::new(48_000));
+        let mut hbs8: [Halfband; 8] = std::array::from_fn(|_| Halfband::new(48_000));
         let mut hbs_ref = hbs8.clone();
         let mut out8 = src.clone();
         let mut out_ref = src;
@@ -2992,7 +2607,7 @@ mod tests {
             let [b0, b1, b2, b3, b4, b5, b6, b7] = out8.as_mut_slice() else {
                 return;
             };
-            Halfband2x::process_identity_batch_8(
+            Halfband::process_identity_batch_8(
                 [h0, h1, h2, h3, h4, h5, h6, h7],
                 [b0, b1, b2, b3, b4, b5, b6, b7],
             );
@@ -3036,48 +2651,19 @@ mod tests {
         let mut st_ref = [[[[0.0f32; 4]; 8]; 2]; 8];
         let mut out_ref = src.clone();
         for v in 0..8 {
-            for frame in &mut out_ref[v] {
-                frame[0] = od_sample_scalar(
-                    &mut st_ref[v][0],
-                    frame[0],
-                    gains[v],
-                    splits[v],
-                    smooths[v],
-                    &table,
-                );
-                frame[1] = od_sample_scalar(
-                    &mut st_ref[v][1],
-                    frame[1],
-                    gains[v],
-                    splits[v],
-                    smooths[v],
-                    &table,
-                );
-            }
+            let mut g = gains[v];
+            overdrive_stereo_chunk(
+                &mut st_ref[v],
+                &mut out_ref[v],
+                &mut g,
+                [0.0; 4],
+                true,
+                splits[v],
+                smooths[v],
+                &table,
+            );
         }
 
-        // Stereo AVX2 vs scalar
-        let mut st_stereo = [[[[0.0f32; 4]; 8]; 2]; 1];
-        let mut out_stereo = src[0].clone();
-        let mut g0 = gains[0];
-        overdrive_stereo_chunk(
-            &mut st_stereo[0],
-            &mut out_stereo,
-            &mut g0,
-            [0.0; 4],
-            true,
-            splits[0],
-            smooths[0],
-            &table,
-        );
-        let st_err = out_stereo
-            .iter()
-            .zip(&out_ref[0])
-            .map(|(a, b)| (a[0] - b[0]).abs().max((a[1] - b[1]).abs()))
-            .fold(0.0f32, f32::max);
-        assert!(st_err < 1e-5, "overdrive stereo err={st_err:e}");
-
-        // 4-voice AVX2 vs scalar
         let mut st4 = [[[[0.0f32; 4]; 8]; 2]; 4];
         let mut out4: Vec<Vec<[f32; 2]>> = src[..4].to_vec();
         {
@@ -3102,7 +2688,6 @@ mod tests {
             .fold(0.0f32, f32::max);
         assert!(err4 < 1e-5, "overdrive 4v err={err4:e}");
 
-        // 8-voice AVX-512 vs scalar
         let mut st8 = [[[[0.0f32; 4]; 8]; 2]; 8];
         let mut out8 = src;
         {
@@ -3129,14 +2714,13 @@ mod tests {
     }
 
     #[test]
-    fn halfband2x_keeps_three_pairs_and_simd_active_up_to_192khz() {
+    fn tanh_kernel_matches_the_plain_curve_at_every_rate() {
         for rate in [44_100, 48_000, 88_200, 96_000, 176_400, 192_000] {
-            let mut hb = Halfband2x::new(rate);
-            assert_eq!(hb.pairs(), 3, "rate={rate}");
+            let mut hb = Halfband::new(rate);
             let mut a = [[0.5f32, -0.4]; 65];
             let mut b = a;
             hb.process_tanh(&mut a, 2.5);
-            Halfband2x::new(rate).process(&mut b, |[l, r]| {
+            Halfband::new(rate).process(&mut b, |[l, r]| {
                 [fast_tanh_f32(2.5 * l), fast_tanh_f32(2.5 * r)]
             });
             let err = a

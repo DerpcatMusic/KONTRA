@@ -913,7 +913,6 @@ fn shaper_silent(s: &ir::Shaper) -> bool {
 pub struct OversamplingDelays {
     rate: u32,
     halfband: u32,
-    halfband2: u32,
 }
 
 impl OversamplingDelays {
@@ -922,7 +921,6 @@ impl OversamplingDelays {
         Self {
             rate,
             halfband: kontra_dsp::core::Halfband::latency(rate),
-            halfband2: kontra_dsp::core::simd::drive::Halfband2x::latency(rate),
         }
     }
 
@@ -931,16 +929,12 @@ impl OversamplingDelays {
     #[must_use]
     pub fn latency(self, kind: &ir::EffectKind) -> u32 {
         use ir::EffectKind as K;
-        let Self {
-            rate,
-            halfband,
-            halfband2,
-        } = self;
+        let Self { rate, halfband } = self;
         match kind {
             K::Shaper(s) if shaper_silent(s) => 0,
             K::Strip(s) if shaper_silent(&s.shaper) => 0,
             K::ColorSat(c) if c.mix <= 0.0 => 0,
-            K::Shaper(_) | K::Strip(_) | K::ColorSat(_) => halfband2,
+            K::Shaper(_) | K::Strip(_) | K::ColorSat(_) => halfband,
             K::AmpStack(_) | K::Superfast100(_) | K::Chainsaw(_) => halfband,
             K::EpPreamps(_) | K::Fuzz(_) | K::BigFuzz(_) => halfband,
             // The converter's 8-frame dry ring: 4 host frames inside the 2x halfband up to 48 kHz.

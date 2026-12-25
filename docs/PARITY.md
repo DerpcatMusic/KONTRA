@@ -30,26 +30,26 @@ PR: the squash merge that last changed each row's evidence line (`Parity: <row-i
 | File loading: every saved object type | 129 | 56 | 0 | 0 | 61 | 12 | 43.4 | 43.4 |
 | Scripting (Lua API) | 123 | 123 | 0 | 0 | 0 | 0 | 100.0 | 100.0 |
 | Instrument panels: widgets | 158 | 46 | 112 | 0 | 0 | 0 | 29.1 | 100.0 |
-| Effects and elements | 546 | 31 | 331 | 2 | 0 | 182 | 5.7 | 66.3 |
+| Effects and elements | 546 | 17 | 345 | 2 | 0 | 182 | 3.1 | 66.3 |
 |   UVI DSP: EQ | 15 | 2 | 8 | 0 | 0 | 5 | 13.3 | 66.7 |
 |   UVI DSP: convolution | 6 | 1 | 3 | 0 | 0 | 2 | 16.7 | 66.7 |
-|   UVI DSP: delay | 18 | 1 | 11 | 0 | 0 | 6 | 5.6 | 66.7 |
-|   UVI DSP: distortion | 36 | 2 | 22 | 0 | 0 | 12 | 5.6 | 66.7 |
+|   UVI DSP: delay | 18 | 0 | 12 | 0 | 0 | 6 | 0.0 | 66.7 |
+|   UVI DSP: distortion | 36 | 1 | 23 | 0 | 0 | 12 | 2.8 | 66.7 |
 |   UVI DSP: dynamics | 27 | 0 | 18 | 0 | 0 | 9 | 0.0 | 66.7 |
-|   UVI DSP: event processor | 15 | 3 | 7 | 0 | 0 | 5 | 20.0 | 66.7 |
-|   UVI DSP: filter | 63 | 2 | 40 | 0 | 0 | 21 | 3.2 | 66.7 |
+|   UVI DSP: event processor | 15 | 1 | 9 | 0 | 0 | 5 | 6.7 | 66.7 |
+|   UVI DSP: filter | 63 | 0 | 42 | 0 | 0 | 21 | 0.0 | 66.7 |
 |   UVI DSP: legacy | 96 | 0 | 64 | 0 | 0 | 32 | 0.0 | 66.7 |
-|   UVI DSP: modulation | 48 | 5 | 27 | 0 | 0 | 16 | 10.4 | 66.7 |
+|   UVI DSP: modulation | 48 | 2 | 30 | 0 | 0 | 16 | 4.2 | 66.7 |
 |   UVI DSP: modulation FX | 36 | 0 | 24 | 0 | 0 | 12 | 0.0 | 66.7 |
-|   UVI DSP: oscillator | 84 | 4 | 52 | 0 | 0 | 28 | 4.8 | 66.7 |
+|   UVI DSP: oscillator | 84 | 1 | 55 | 0 | 0 | 28 | 1.2 | 66.7 |
 |   UVI DSP: other | 24 | 7 | 7 | 2 | 0 | 8 | 29.2 | 58.3 |
 |   UVI DSP: reverb | 15 | 1 | 9 | 0 | 0 | 5 | 6.7 | 66.7 |
 |   UVI DSP: time-stretch / slicing | 12 | 0 | 8 | 0 | 0 | 4 | 0.0 | 66.7 |
-|   UVI DSP: utility | 51 | 3 | 31 | 0 | 0 | 17 | 5.9 | 66.7 |
+|   UVI DSP: utility | 51 | 1 | 33 | 0 | 0 | 17 | 2.0 | 66.7 |
 | Parameters | 3065 | 343 | 1201 | 30 | 0 | 1491 | 11.2 | 50.4 |
 | **Kontakt overall** | 2335 | 805 | 1291 | 166 | 61 | 12 | 34.5 | 89.8 |
-| **UVI overall** | 3892 | 543 | 1644 | 32 | 0 | 1673 | 14.0 | 56.2 |
-| **All** | 6227 | 1348 | 2935 | 198 | 61 | 1685 | 21.6 | 68.8 |
+| **UVI overall** | 3892 | 529 | 1658 | 32 | 0 | 1673 | 13.6 | 56.2 |
+| **All** | 6227 | 1334 | 2949 | 198 | 61 | 1685 | 21.4 | 68.8 |
 | **Kontakt corpus** (playable) | 1881 | 1820 | 0 | 61 | 0 | 0 | 96.8 | 96.8 |
 | **Kontakt corpus** (clean: 0 audible/script drops) | 1881 | 958 | 0 | 923 | 0 | 0 | 50.9 | 50.9 |
 | **UVI corpus** (playable) | 660 | 659 | 0 | 1 | 0 | 0 | 99.8 | 99.8 |
@@ -81,25 +81,25 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
-| tested | `kontakt.ksp.var.CC` | cc | [ksp_runtime_correctness.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_runtime_correctness.rs) | #353 | 2026-11-26 | Built-in Variables and Constants |
-| tested | `kontakt.ksp.var.CC_TOUCHED` | cc_touched | [edit_tab_pro_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/edit_tab_pro_proofs.rs) | #777 | 2026-12-08 | Built-in Variables and Constants |
+| tested | `kontakt.ksp.var.CC` | cc | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Built-in Variables and Constants |
+| tested | `kontakt.ksp.var.CC_TOUCHED` | cc_touched | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Built-in Variables and Constants |
 | done | `kontakt.ksp.var.CURRENT_EVENT` | current_event |  |  |  | Built-in Variables and Constants |
-| tested | `kontakt.ksp.var.CURRENT_SCRIPT_SLOT` | current_script_slot | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#842](https://github.com/DerpcatMusic/KONTRA/pull/842) | 2026-10-28 | Built-in Variables and Constants |
-| tested | `kontakt.ksp.var.EVENT_ID` | event_id | [ksp_runtime_correctness.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_runtime_correctness.rs) | #353 | 2026-11-26 | Built-in Variables and Constants |
-| tested | `kontakt.ksp.var.EVENT_NOTE` | event_note | [ksp_runtime_correctness.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_runtime_correctness.rs) | #353 | 2026-11-26 | Event Commands |
-| tested | `kontakt.ksp.var.EVENT_STATUS_INACTIVE` | event_status_inactive | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | #212 | 2026-11-25 | Event Commands |
+| tested | `kontakt.ksp.var.CURRENT_SCRIPT_SLOT` | current_script_slot | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Built-in Variables and Constants |
+| tested | `kontakt.ksp.var.EVENT_ID` | event_id | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Built-in Variables and Constants |
+| tested | `kontakt.ksp.var.EVENT_NOTE` | event_note | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Event Commands |
+| tested | `kontakt.ksp.var.EVENT_STATUS_INACTIVE` | event_status_inactive | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Event Commands |
 | done | `kontakt.ksp.var.EVENT_STATUS_MIDI_QUEUE` | event_status_midi_queue |  |  |  | Event Commands |
-| tested | `kontakt.ksp.var.EVENT_STATUS_NOTE_QUEUE` | event_status_note_queue | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | #212 | 2026-11-25 | Event Commands |
-| tested | `kontakt.ksp.var.EVENT_VELOCITY` | event_velocity | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) |  | 2026-10-27 | Event Commands |
-| tested | `kontakt.ksp.var.GROUPS_AFFECTED` | groups_affected | [ksp_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/tests/ksp_behavioral_proofs.rs) | #777 | 2026-12-08 | Built-in Variables and Constants |
+| tested | `kontakt.ksp.var.EVENT_STATUS_NOTE_QUEUE` | event_status_note_queue | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Event Commands |
+| tested | `kontakt.ksp.var.EVENT_VELOCITY` | event_velocity | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Event Commands |
+| tested | `kontakt.ksp.var.GROUPS_AFFECTED` | groups_affected | [ksp.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/tests/ksp.rs) | #1162 | 2026-12-25 | Built-in Variables and Constants |
 | done | `kontakt.ksp.var.GROUPS_SELECTED` | groups_selected | [builtins.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/ksp/src/builtins.rs) |  | 2026-10-27 | Built-in Variables and Constants |
-| tested | `kontakt.ksp.var.KEY_DOWN` | key_down | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1153](https://github.com/DerpcatMusic/KONTRA/pull/1153) | 2026-10-29 | Built-in Variables and Constants |
-| tested | `kontakt.ksp.var.KEY_DOWN_OCT` | key_down_oct | [ksp_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/tests/ksp_behavioral_proofs.rs) | #777 | 2026-12-08 | Built-in Variables and Constants |
-| tested | `kontakt.ksp.var.MARK_1` | mark_1 | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1529](https://github.com/DerpcatMusic/KONTRA/pull/1529) | 2026-11-14 | Built-in Variables and Constants |
-| tested | `kontakt.ksp.var.NI_ASYNC_EXIT_STATUS` | ni_async_exit_status | [rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/rack.rs) | [KONTRA#1262](https://github.com/DerpcatMusic/KONTRA/pull/1262) | 2026-10-30 | Built-in Variables and Constants |
-| tested | `kontakt.ksp.var.NI_ASYNC_ID` | ni_async_id | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) |  | 2026-10-28 | Built-in Variables and Constants |
-| tested | `kontakt.ksp.var.NI_BAR_START_POSITION` | ni_bar_start_position | [ksp_w1_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/tests/ksp_w1_parity.rs) |  | 2026-12-13 | Built-in Variables and Constants |
-| tested | `kontakt.ksp.var.NI_BEATMASHER_LENGTH_16TH` | ni_beatmasher_length_16th | [slicing_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/slicing_dsp_parity.rs) | #349 | 2026-11-26 | Engine Parameters |
+| tested | `kontakt.ksp.var.KEY_DOWN` | key_down | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Built-in Variables and Constants |
+| tested | `kontakt.ksp.var.KEY_DOWN_OCT` | key_down_oct | [ksp.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/tests/ksp.rs) | #1162 | 2026-12-25 | Built-in Variables and Constants |
+| tested | `kontakt.ksp.var.MARK_1` | mark_1 | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Built-in Variables and Constants |
+| tested | `kontakt.ksp.var.NI_ASYNC_EXIT_STATUS` | ni_async_exit_status | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Built-in Variables and Constants |
+| tested | `kontakt.ksp.var.NI_ASYNC_ID` | ni_async_id | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Built-in Variables and Constants |
+| tested | `kontakt.ksp.var.NI_BAR_START_POSITION` | ni_bar_start_position | [ksp.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/tests/ksp.rs) | #1162 | 2026-12-25 | Built-in Variables and Constants |
+| tested | `kontakt.ksp.var.NI_BEATMASHER_LENGTH_16TH` | ni_beatmasher_length_16th | [ksp_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_dsp_parity.rs) | #1162 | 2026-12-25 | Engine Parameters |
 | done | `kontakt.ksp.var.NI_BEATMASHER_LENGTH_32ND` | ni_beatmasher_length_32nd |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.var.NI_BEATMASHER_LENGTH_8TH` | ni_beatmasher_length_8th |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.var.NI_BEATMASHER_LENGTH_8TH_DOTTED` | ni_beatmasher_length_8th_dotted |  |  |  | Engine Parameters |
@@ -111,9 +111,9 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | done | `kontakt.ksp.var.NI_BITE_HPF_MODE_100` | ni_bite_hpf_mode_100 |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.var.NI_BITE_HPF_MODE_200` | ni_bite_hpf_mode_200 |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.var.NI_BITE_HPF_MODE_5` | ni_bite_hpf_mode_5 |  |  |  | Engine Parameters |
-| tested | `kontakt.ksp.var.NI_BUS_OFFSET` | ni_bus_offset | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#852](https://github.com/DerpcatMusic/KONTRA/pull/852) | 2026-10-28 | Built-in Variables and Constants |
-| tested | `kontakt.ksp.var.NI_CALLBACK_ID` | ni_callback_id | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#930](https://github.com/DerpcatMusic/KONTRA/pull/930) | 2026-10-28 | Built-in Variables and Constants |
-| tested | `kontakt.ksp.var.NI_CALLBACK_TYPE` | ni_callback_type | [ksp_runtime_correctness.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_runtime_correctness.rs) | #353 | 2026-11-26 | Built-in Variables and Constants |
+| tested | `kontakt.ksp.var.NI_BUS_OFFSET` | ni_bus_offset | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Built-in Variables and Constants |
+| tested | `kontakt.ksp.var.NI_CALLBACK_ID` | ni_callback_id | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Built-in Variables and Constants |
+| tested | `kontakt.ksp.var.NI_CALLBACK_TYPE` | ni_callback_type | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Built-in Variables and Constants |
 | done | `kontakt.ksp.var.NI_CB_TYPE_CONTROLLER` | ni_cb_type_controller |  |  |  | Built-in Variables and Constants |
 | done | `kontakt.ksp.var.NI_CB_TYPE_INIT` | ni_cb_type_init |  |  |  | Built-in Variables and Constants |
 | done | `kontakt.ksp.var.NI_CB_TYPE_LISTENER` | ni_cb_type_listener |  |  |  | Built-in Variables and Constants |
@@ -135,8 +135,8 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | done | `kontakt.ksp.var.NI_CHORAL_MODE_UNIVERSAL` | ni_choral_mode_universal |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.var.NI_COMP_TYPE_CLASSIC` | ni_comp_type_classic |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.var.NI_COMP_TYPE_ENHANCED` | ni_comp_type_enhanced |  |  |  | Engine Parameters |
-| tested | `kontakt.ksp.var.NI_COMP_TYPE_PRO` | ni_comp_type_pro | [ksp_parity_deliv4.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/tests/ksp_parity_deliv4.rs) | #777 | 2026-12-08 | Engine Parameters |
-| tested | `kontakt.ksp.var.NI_CONTROL_PAR_IDX` | ni_control_par_idx | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1286](https://github.com/DerpcatMusic/KONTRA/pull/1286) | 2026-11-02 | Control Parameters |
+| tested | `kontakt.ksp.var.NI_COMP_TYPE_PRO` | ni_comp_type_pro | [ksp.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/tests/ksp.rs) | #1162 | 2026-12-25 | Engine Parameters |
+| tested | `kontakt.ksp.var.NI_CONTROL_PAR_IDX` | ni_control_par_idx | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Control Parameters |
 | done | `kontakt.ksp.var.NI_CONTROL_TYPE_BUTTON` | ni_control_type_button |  |  |  | Control Parameters |
 | done | `kontakt.ksp.var.NI_CONTROL_TYPE_FILE_SELECTOR` | ni_control_type_file_selector |  |  |  | Control Parameters |
 | done | `kontakt.ksp.var.NI_CONTROL_TYPE_KNOB` | ni_control_type_knob |  |  |  | Control Parameters |
@@ -154,9 +154,9 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | done | `kontakt.ksp.var.NI_CONTROL_TYPE_WAVEFORM` | ni_control_type_waveform |  |  |  | Control Parameters |
 | done | `kontakt.ksp.var.NI_CONTROL_TYPE_WAVETABLE` | ni_control_type_wavetable |  |  |  | Control Parameters |
 | done | `kontakt.ksp.var.NI_CONTROL_TYPE_XY` | ni_control_type_xy |  |  |  | Control Parameters |
-| tested | `kontakt.ksp.var.NI_DATE_DAY` | ni_date_day | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1547](https://github.com/DerpcatMusic/KONTRA/pull/1547) | 2026-11-14 | Built-in Variables and Constants |
-| tested | `kontakt.ksp.var.NI_DATE_MONTH` | ni_date_month | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1547](https://github.com/DerpcatMusic/KONTRA/pull/1547) | 2026-11-14 | Built-in Variables and Constants |
-| tested | `kontakt.ksp.var.NI_DATE_YEAR` | ni_date_year | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1547](https://github.com/DerpcatMusic/KONTRA/pull/1547) | 2026-11-14 | Built-in Variables and Constants |
+| tested | `kontakt.ksp.var.NI_DATE_DAY` | ni_date_day | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | Built-in Variables and Constants |
+| tested | `kontakt.ksp.var.NI_DATE_MONTH` | ni_date_month | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | Built-in Variables and Constants |
+| tested | `kontakt.ksp.var.NI_DATE_YEAR` | ni_date_year | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | Built-in Variables and Constants |
 | done | `kontakt.ksp.var.NI_DIRT_MODE_I` | ni_dirt_mode_i |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.var.NI_DIRT_MODE_II` | ni_dirt_mode_ii |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.var.NI_DIRT_MODE_III` | ni_dirt_mode_iii |  |  |  | Engine Parameters |
@@ -167,7 +167,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | done | `kontakt.ksp.var.NI_DISTORTION_TYPE_TUBE` | ni_distortion_type_tube |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.var.NI_DND_ACCEPT_MULTIPLE` | ni_dnd_accept_multiple |  |  |  | Control Parameters |
 | done | `kontakt.ksp.var.NI_DND_ACCEPT_NONE` | ni_dnd_accept_none |  |  |  | Control Parameters |
-| tested | `kontakt.ksp.var.NI_DND_ACCEPT_ONE` | ni_dnd_accept_one | [ui.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui.rs) | [KONTRA#1592](https://github.com/DerpcatMusic/KONTRA/pull/1592) | 2026-11-15 | Control Parameters |
+| tested | `kontakt.ksp.var.NI_DND_ACCEPT_ONE` | ni_dnd_accept_one | [ui_and_edit_tab.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui_and_edit_tab.rs) | #1162 | 2026-12-25 | Control Parameters |
 | done | `kontakt.ksp.var.NI_EPP_DRIVE_MODE_BYPASS` | ni_epp_drive_mode_bypass |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.var.NI_EPP_DRIVE_MODE_DE_TUBE` | ni_epp_drive_mode_de_tube |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.var.NI_EPP_DRIVE_MODE_TAPE` | ni_epp_drive_mode_tape |  |  |  | Engine Parameters |
@@ -189,12 +189,12 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | done | `kontakt.ksp.var.NI_EPP_TREMOLO_WAVE_SINE` | ni_epp_tremolo_wave_sine |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.var.NI_EPP_TREMOLO_WAVE_SQUARE` | ni_epp_tremolo_wave_square |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.var.NI_EPP_TREMOLO_WAVE_TRIANGLE` | ni_epp_tremolo_wave_triangle |  |  |  | Engine Parameters |
-| tested | `kontakt.ksp.var.NI_FILE_EXTENSION` | ni_file_extension | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1529](https://github.com/DerpcatMusic/KONTRA/pull/1529) | 2026-11-14 | Zone Parameters |
+| tested | `kontakt.ksp.var.NI_FILE_EXTENSION` | ni_file_extension | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | Zone Parameters |
 | done | `kontakt.ksp.var.NI_FILE_FULL_PATH` | ni_file_full_path |  |  |  | Zone Parameters |
 | done | `kontakt.ksp.var.NI_FILE_FULL_PATH_OS` | ni_file_full_path_os |  |  |  | Zone Parameters |
-| tested | `kontakt.ksp.var.NI_FILE_NAME` | ni_file_name | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1529](https://github.com/DerpcatMusic/KONTRA/pull/1529) | 2026-11-14 | Zone Parameters |
+| tested | `kontakt.ksp.var.NI_FILE_NAME` | ni_file_name | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | Zone Parameters |
 | done | `kontakt.ksp.var.NI_FILE_TYPE_ARRAY` | ni_file_type_array |  |  |  | Control Parameters |
-| tested | `kontakt.ksp.var.NI_FILE_TYPE_AUDIO` | ni_file_type_audio | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | #242 | 2026-11-25 | Control Parameters |
+| tested | `kontakt.ksp.var.NI_FILE_TYPE_AUDIO` | ni_file_type_audio | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | Control Parameters |
 | done | `kontakt.ksp.var.NI_FILE_TYPE_MIDI` | ni_file_type_midi |  |  |  | Control Parameters |
 | done | `kontakt.ksp.var.NI_FLAIR_MODE_SCAN` | ni_flair_mode_scan |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.var.NI_FLAIR_MODE_STANDARD` | ni_flair_mode_standard |  |  |  | Engine Parameters |
@@ -220,14 +220,14 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | done | `kontakt.ksp.var.NI_KOLOR_TAPE` | ni_kolor_tape |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.var.NI_KONTAKT_IS_HEADLESS` | ni_kontakt_is_headless |  |  |  | Built-in Variables and Constants |
 | done | `kontakt.ksp.var.NI_KONTAKT_IS_STANDALONE` | ni_kontakt_is_standalone |  |  |  | Built-in Variables and Constants |
-| tested | `kontakt.ksp.var.NI_LOG_MESSAGE` | ni_log_message | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#946](https://github.com/DerpcatMusic/KONTRA/pull/946) | 2026-10-29 | General Commands |
+| tested | `kontakt.ksp.var.NI_LOG_MESSAGE` | ni_log_message | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | General Commands |
 | done | `kontakt.ksp.var.NI_LOG_WARNING` | ni_log_warning |  |  |  | General Commands |
 | done | `kontakt.ksp.var.NI_LOG_WATCHING` | ni_log_watching |  |  |  | General Commands |
-| tested | `kontakt.ksp.var.NI_MOUSE_EVENT_TYPE` | ni_mouse_event_type | [ui.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui.rs) | [KONTRA#1592](https://github.com/DerpcatMusic/KONTRA/pull/1592) | 2026-11-15 | Control Parameters |
-| tested | `kontakt.ksp.var.NI_MOUSE_EVENT_TYPE_DRAG` | ni_mouse_event_type_drag | [ui.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui.rs) | [KONTRA#1592](https://github.com/DerpcatMusic/KONTRA/pull/1592) | 2026-11-15 | Control Parameters |
+| tested | `kontakt.ksp.var.NI_MOUSE_EVENT_TYPE` | ni_mouse_event_type | [ui_and_edit_tab.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui_and_edit_tab.rs) | #1162 | 2026-12-25 | Control Parameters |
+| tested | `kontakt.ksp.var.NI_MOUSE_EVENT_TYPE_DRAG` | ni_mouse_event_type_drag | [ui_and_edit_tab.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui_and_edit_tab.rs) | #1162 | 2026-12-25 | Control Parameters |
 | done | `kontakt.ksp.var.NI_MOUSE_EVENT_TYPE_LEFT_BUTTON_DOWN` | ni_mouse_event_type_left_button_down |  |  |  | Control Parameters |
 | done | `kontakt.ksp.var.NI_MOUSE_EVENT_TYPE_LEFT_BUTTON_UP` | ni_mouse_event_type_left_button_up |  |  |  | Control Parameters |
-| tested | `kontakt.ksp.var.NI_MOUSE_OVER_CONTROL` | ni_mouse_over_control | [ui.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui.rs) | [KONTRA#1592](https://github.com/DerpcatMusic/KONTRA/pull/1592) | 2026-11-15 | Control Parameters |
+| tested | `kontakt.ksp.var.NI_MOUSE_OVER_CONTROL` | ni_mouse_over_control | [ui_and_edit_tab.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui_and_edit_tab.rs) | #1162 | 2026-12-25 | Control Parameters |
 | done | `kontakt.ksp.var.NI_RAUM_TYPE_AIRY` | ni_raum_type_airy |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.var.NI_RAUM_TYPE_COSMIC` | ni_raum_type_cosmic |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.var.NI_RAUM_TYPE_GROUNDED` | ni_raum_type_grounded |  |  |  | Engine Parameters |
@@ -236,7 +236,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | done | `kontakt.ksp.var.NI_REPLIKA_TYPE_MODERN` | ni_replika_type_modern |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.var.NI_REPLIKA_TYPE_TAPE` | ni_replika_type_tape |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.var.NI_REPLIKA_TYPE_VINTAGE` | ni_replika_type_vintage |  |  |  | Engine Parameters |
-| tested | `kontakt.ksp.var.NI_REVERB2_TYPE_HALL` | ni_reverb2_type_hall | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1056](https://github.com/DerpcatMusic/KONTRA/pull/1056) | 2026-10-29 | Engine Parameters |
+| tested | `kontakt.ksp.var.NI_REVERB2_TYPE_HALL` | ni_reverb2_type_hall | [ksp_params.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_params.rs) | #1162 | 2026-12-25 | Engine Parameters |
 | done | `kontakt.ksp.var.NI_REVERB2_TYPE_ROOM` | ni_reverb2_type_room |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.var.NI_RINGMOD_LFO_WAVE_SINE` | ni_ringmod_lfo_wave_sine |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.var.NI_RINGMOD_LFO_WAVE_SQUARE` | ni_ringmod_lfo_wave_square |  |  |  | Engine Parameters |
@@ -248,15 +248,15 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | done | `kontakt.ksp.var.NI_SHAPE_TYPE_CLASSIC` | ni_shape_type_classic |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.var.NI_SHAPE_TYPE_DRUMS` | ni_shape_type_drums |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.var.NI_SHAPE_TYPE_ENHANCED` | ni_shape_type_enhanced |  |  |  | Engine Parameters |
-| tested | `kontakt.ksp.var.NI_SIGNAL_TIMER_BEAT` | ni_signal_timer_beat | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#844](https://github.com/DerpcatMusic/KONTRA/pull/844) | 2026-10-28 | Built-in Variables and Constants |
-| tested | `kontakt.ksp.var.NI_SIGNAL_TIMER_MS` | ni_signal_timer_ms | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#844](https://github.com/DerpcatMusic/KONTRA/pull/844) | 2026-10-28 | Built-in Variables and Constants |
-| tested | `kontakt.ksp.var.NI_SIGNAL_TRANSP_START` | ni_signal_transp_start | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#852](https://github.com/DerpcatMusic/KONTRA/pull/852) | 2026-10-28 | Built-in Variables and Constants |
+| tested | `kontakt.ksp.var.NI_SIGNAL_TIMER_BEAT` | ni_signal_timer_beat | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Built-in Variables and Constants |
+| tested | `kontakt.ksp.var.NI_SIGNAL_TIMER_MS` | ni_signal_timer_ms | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Built-in Variables and Constants |
+| tested | `kontakt.ksp.var.NI_SIGNAL_TRANSP_START` | ni_signal_transp_start | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Built-in Variables and Constants |
 | done | `kontakt.ksp.var.NI_SIGNAL_TRANSP_STOP` | ni_signal_transp_stop |  |  |  | Built-in Variables and Constants |
-| tested | `kontakt.ksp.var.NI_SIGNAL_TYPE` | ni_signal_type | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#844](https://github.com/DerpcatMusic/KONTRA/pull/844) | 2026-10-28 | Built-in Variables and Constants |
+| tested | `kontakt.ksp.var.NI_SIGNAL_TYPE` | ni_signal_type | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Built-in Variables and Constants |
 | done | `kontakt.ksp.var.NI_SKDLX_MODE_CLASSIC` | ni_skdlx_mode_classic |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.var.NI_SKDLX_MODE_EQ` | ni_skdlx_mode_eq |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.var.NI_SKDLX_MODE_LED` | ni_skdlx_mode_led |  |  |  | Engine Parameters |
-| tested | `kontakt.ksp.var.NI_SONG_POSITION` | ni_song_position | [rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/rack.rs) | [KONTRA#1012](https://github.com/DerpcatMusic/KONTRA/pull/1012) | 2026-10-29 | Built-in Variables and Constants |
+| tested | `kontakt.ksp.var.NI_SONG_POSITION` | ni_song_position | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Built-in Variables and Constants |
 | done | `kontakt.ksp.var.NI_SOURCE_MODE_BEAT_MACHINE` | ni_source_mode_beat_machine |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.var.NI_SOURCE_MODE_DFD` | ni_source_mode_dfd |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.var.NI_SOURCE_MODE_MP60_MACHINE` | ni_source_mode_mp60_machine |  |  |  | Engine Parameters |
@@ -279,7 +279,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | done | `kontakt.ksp.var.NI_SUPERGT_SAT_MODE_HOT` | ni_supergt_sat_mode_hot |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.var.NI_SUPERGT_SAT_MODE_MILD` | ni_supergt_sat_mode_mild |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.var.NI_SUPERGT_SAT_MODE_MODERATE` | ni_supergt_sat_mode_moderate |  |  |  | Engine Parameters |
-| tested | `kontakt.ksp.var.NI_SYNC_UNIT_16TH` | ni_sync_unit_16th | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1392](https://github.com/DerpcatMusic/KONTRA/pull/1392) | 2026-11-13 | Built-in Variables and Constants |
+| tested | `kontakt.ksp.var.NI_SYNC_UNIT_16TH` | ni_sync_unit_16th | [ksp_params.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_params.rs) | #1162 | 2026-12-25 | Built-in Variables and Constants |
 | done | `kontakt.ksp.var.NI_SYNC_UNIT_16TH_TRIPLET` | ni_sync_unit_16th_triplet |  |  |  | Built-in Variables and Constants |
 | done | `kontakt.ksp.var.NI_SYNC_UNIT_256TH` | ni_sync_unit_256th |  |  |  | Built-in Variables and Constants |
 | done | `kontakt.ksp.var.NI_SYNC_UNIT_32ND` | ni_sync_unit_32nd |  |  |  | Built-in Variables and Constants |
@@ -288,7 +288,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | done | `kontakt.ksp.var.NI_SYNC_UNIT_64TH_TRIPLET` | ni_sync_unit_64th_triplet |  |  |  | Built-in Variables and Constants |
 | done | `kontakt.ksp.var.NI_SYNC_UNIT_8TH` | ni_sync_unit_8th |  |  |  | Built-in Variables and Constants |
 | done | `kontakt.ksp.var.NI_SYNC_UNIT_8TH_TRIPLET` | ni_sync_unit_8th_triplet |  |  |  | Built-in Variables and Constants |
-| tested | `kontakt.ksp.var.NI_SYNC_UNIT_ABS` | ni_sync_unit_abs | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1392](https://github.com/DerpcatMusic/KONTRA/pull/1392) | 2026-11-13 | Built-in Variables and Constants |
+| tested | `kontakt.ksp.var.NI_SYNC_UNIT_ABS` | ni_sync_unit_abs | [ksp_params.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_params.rs) | #1162 | 2026-12-25 | Built-in Variables and Constants |
 | done | `kontakt.ksp.var.NI_SYNC_UNIT_HALF` | ni_sync_unit_half |  |  |  | Built-in Variables and Constants |
 | done | `kontakt.ksp.var.NI_SYNC_UNIT_HALF_TRIPLET` | ni_sync_unit_half_triplet |  |  |  | Built-in Variables and Constants |
 | done | `kontakt.ksp.var.NI_SYNC_UNIT_QUARTER` | ni_sync_unit_quarter |  |  |  | Built-in Variables and Constants |
@@ -296,11 +296,11 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | done | `kontakt.ksp.var.NI_SYNC_UNIT_WHOLE` | ni_sync_unit_whole |  |  |  | Built-in Variables and Constants |
 | done | `kontakt.ksp.var.NI_SYNC_UNIT_WHOLE_TRIPLET` | ni_sync_unit_whole_triplet |  |  |  | Built-in Variables and Constants |
 | done | `kontakt.ksp.var.NI_SYNC_UNIT_ZONE` | ni_sync_unit_zone |  |  |  | Built-in Variables and Constants |
-| tested | `kontakt.ksp.var.NI_TIME_HOUR` | ni_time_hour | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1547](https://github.com/DerpcatMusic/KONTRA/pull/1547) | 2026-11-14 | Built-in Variables and Constants |
-| tested | `kontakt.ksp.var.NI_TIME_MINUTE` | ni_time_minute | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1547](https://github.com/DerpcatMusic/KONTRA/pull/1547) | 2026-11-14 | Built-in Variables and Constants |
-| tested | `kontakt.ksp.var.NI_TIME_SECOND` | ni_time_second | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1547](https://github.com/DerpcatMusic/KONTRA/pull/1547) | 2026-11-14 | Built-in Variables and Constants |
-| tested | `kontakt.ksp.var.NI_TRANSPORT_RUNNING` | ni_transport_running | [rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/rack.rs) | [KONTRA#1012](https://github.com/DerpcatMusic/KONTRA/pull/1012) | 2026-10-29 | Built-in Variables and Constants |
-| tested | `kontakt.ksp.var.NI_UI_ID` | ni_ui_id | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) |  | 2026-10-28 | Built-in Variables and Constants |
+| tested | `kontakt.ksp.var.NI_TIME_HOUR` | ni_time_hour | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | Built-in Variables and Constants |
+| tested | `kontakt.ksp.var.NI_TIME_MINUTE` | ni_time_minute | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | Built-in Variables and Constants |
+| tested | `kontakt.ksp.var.NI_TIME_SECOND` | ni_time_second | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | Built-in Variables and Constants |
+| tested | `kontakt.ksp.var.NI_TRANSPORT_RUNNING` | ni_transport_running | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Built-in Variables and Constants |
+| tested | `kontakt.ksp.var.NI_UI_ID` | ni_ui_id | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Built-in Variables and Constants |
 | done | `kontakt.ksp.var.NI_VC_COLOR_TYPE_A` | ni_vc_color_type_a |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.var.NI_VC_COLOR_TYPE_B` | ni_vc_color_type_b |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.var.NI_VC_COLOR_TYPE_C` | ni_vc_color_type_c |  |  |  | Engine Parameters |
@@ -310,7 +310,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | done | `kontakt.ksp.var.NI_VC_DEPTH_4` | ni_vc_depth_4 |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.var.NI_VC_DEPTH_5` | ni_vc_depth_5 |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.var.NI_VC_DEPTH_6` | ni_vc_depth_6 |  |  |  | Engine Parameters |
-| tested | `kontakt.ksp.var.NI_VL_TMPRO_STANDARD` | ni_vl_tmpro_standard | [ksp_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/tests/ksp_behavioral_proofs.rs) | #777 | 2026-12-08 | Built-in Variables and Constants |
+| tested | `kontakt.ksp.var.NI_VL_TMPRO_STANDARD` | ni_vl_tmpro_standard | [ksp.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/tests/ksp.rs) | #1162 | 2026-12-25 | Built-in Variables and Constants |
 | done | `kontakt.ksp.var.NI_WF_VIS_MODE_1` | ni_wf_vis_mode_1 |  |  |  | Control Parameters |
 | done | `kontakt.ksp.var.NI_WF_VIS_MODE_2` | ni_wf_vis_mode_2 | [widget.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/face/src/widget.rs) | [KONTRA#1538](https://github.com/DerpcatMusic/KONTRA/pull/1538) | 2026-11-14 | Control Parameters |
 | tested | `kontakt.ksp.var.NI_WF_VIS_MODE_3` | ni_wf_vis_mode_3 | [control_pars_1.kspp](https://github.com/DerpcatMusic/KONTRA/blob/main/tools/kontakt-oracle/probes/ksp/control_pars_1.kspp) | #211 | 2026-11-25 | Control Parameters |
@@ -326,7 +326,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | done | `kontakt.ksp.var.NI_WT_FORM_ASYMP` | ni_wt_form_asymp |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.var.NI_WT_FORM_BEND2M` | ni_wt_form_bend2m |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.var.NI_WT_FORM_BEND2MP` | ni_wt_form_bend2mp |  |  |  | Engine Parameters |
-| tested | `kontakt.ksp.var.NI_WT_FORM_BEND2P` | ni_wt_form_bend2p | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1402](https://github.com/DerpcatMusic/KONTRA/pull/1402) | 2026-11-13 | Engine Parameters |
+| tested | `kontakt.ksp.var.NI_WT_FORM_BEND2P` | ni_wt_form_bend2p | [ksp_params.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_params.rs) | #1162 | 2026-12-25 | Engine Parameters |
 | done | `kontakt.ksp.var.NI_WT_FORM_BENDM` | ni_wt_form_bendm |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.var.NI_WT_FORM_BENDMP` | ni_wt_form_bendmp |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.var.NI_WT_FORM_BENDP` | ni_wt_form_bendp |  |  |  | Engine Parameters |
@@ -339,7 +339,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | done | `kontakt.ksp.var.NI_WT_FORM_MIRROR` | ni_wt_form_mirror |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.var.NI_WT_FORM_PWM` | ni_wt_form_pwm |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.var.NI_WT_FORM_QUANTIZE` | ni_wt_form_quantize |  |  |  | Engine Parameters |
-| tested | `kontakt.ksp.var.NI_WT_FORM_SATURATE` | ni_wt_form_saturate | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1402](https://github.com/DerpcatMusic/KONTRA/pull/1402) | 2026-11-13 | Engine Parameters |
+| tested | `kontakt.ksp.var.NI_WT_FORM_SATURATE` | ni_wt_form_saturate | [ksp_params.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_params.rs) | #1162 | 2026-12-25 | Engine Parameters |
 | done | `kontakt.ksp.var.NI_WT_FORM_SEESAW` | ni_wt_form_seesaw |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.var.NI_WT_FORM_SYNC1` | ni_wt_form_sync1 |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.var.NI_WT_FORM_SYNC2` | ni_wt_form_sync2 |  |  |  | Engine Parameters |
@@ -348,7 +348,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | done | `kontakt.ksp.var.NI_WT_FORM_SYNC5` | ni_wt_form_sync5 |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.var.NI_WT_FORM_SYNC6` | ni_wt_form_sync6 |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.var.NI_WT_FORM_WRAP` | ni_wt_form_wrap |  |  |  | Engine Parameters |
-| tested | `kontakt.ksp.var.NI_WT_MOD_TUNE_UNIT_HZ` | ni_wt_mod_tune_unit_hz | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1544](https://github.com/DerpcatMusic/KONTRA/pull/1544) | 2026-11-14 | Engine Parameters |
+| tested | `kontakt.ksp.var.NI_WT_MOD_TUNE_UNIT_HZ` | ni_wt_mod_tune_unit_hz | [ksp_params.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_params.rs) | #1162 | 2026-12-25 | Engine Parameters |
 | done | `kontakt.ksp.var.NI_WT_MOD_TUNE_UNIT_RATIO` | ni_wt_mod_tune_unit_ratio |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.var.NI_WT_MOD_TUNE_UNIT_SEMITONES` | ni_wt_mod_tune_unit_semitones |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.var.NI_WT_MOD_TYPE_FM1` | ni_wt_mod_type_fm1 |  |  |  | Engine Parameters |
@@ -369,256 +369,256 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | done | `kontakt.ksp.var.NI_WT_MOD_WAVE_TX6` | ni_wt_mod_wave_tx6 |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.var.NI_WT_MOD_WAVE_TX7` | ni_wt_mod_wave_tx7 |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.var.NI_WT_MOD_WAVE_TX8` | ni_wt_mod_wave_tx8 |  |  |  | Engine Parameters |
-| tested | `kontakt.ksp.var.NI_WT_QUALITY_BEST` | ni_wt_quality_best | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1547](https://github.com/DerpcatMusic/KONTRA/pull/1547) | 2026-11-14 | Engine Parameters |
+| tested | `kontakt.ksp.var.NI_WT_QUALITY_BEST` | ni_wt_quality_best | [ksp_params.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_params.rs) | #1162 | 2026-12-25 | Engine Parameters |
 | done | `kontakt.ksp.var.NI_WT_QUALITY_HIGH` | ni_wt_quality_high |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.var.NI_WT_QUALITY_LOFI` | ni_wt_quality_lofi |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.var.NI_WT_QUALITY_MEDIUM` | ni_wt_quality_medium |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.var.NI_WT_VIS_2D` | ni_wt_vis_2d |  |  |  | Control Parameters |
 | done | `kontakt.ksp.var.NI_WT_VIS_3D` | ni_wt_vis_3d | [widget.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/face/src/widget.rs) | [KONTRA#1538](https://github.com/DerpcatMusic/KONTRA/pull/1538) | 2026-11-14 | Control Parameters |
 | done | `kontakt.ksp.var.NOTE_DURATION` | note_duration | [builtins.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/ksp/src/builtins.rs) | [KONTRA#1307](https://github.com/DerpcatMusic/KONTRA/pull/1307) | 2026-11-11 | Built-in Variables and Constants |
-| tested | `kontakt.ksp.var.NUM_GROUPS` | num_groups | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#909](https://github.com/DerpcatMusic/KONTRA/pull/909) | 2026-10-28 | Built-in Variables and Constants |
-| tested | `kontakt.ksp.var.NUM_OUTPUT_CHANNELS` | num_output_channels | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#946](https://github.com/DerpcatMusic/KONTRA/pull/946) | 2026-10-29 | Built-in Variables and Constants |
+| tested | `kontakt.ksp.var.NUM_GROUPS` | num_groups | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | Built-in Variables and Constants |
+| tested | `kontakt.ksp.var.NUM_OUTPUT_CHANNELS` | num_output_channels | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Built-in Variables and Constants |
 | done | `kontakt.ksp.var.NUM_ZONES` | num_zones | [builtins.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/ksp/src/builtins.rs) |  | 2026-10-27 | Built-in Variables and Constants |
 | done | `kontakt.ksp.var.POLY_AT` | poly_at | [lib.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/src/lib.rs) | [KONTRA#1302](https://github.com/DerpcatMusic/KONTRA/pull/1302) | 2026-11-11 | Built-in Variables and Constants |
 ### callbacks (13 tested, 1 done, 0 partial, 0 unseen, 0 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
-| tested | `kontakt.ksp.cb.async_complete` | async_complete | [rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/rack.rs) | [KONTRA#1255](https://github.com/DerpcatMusic/KONTRA/pull/1255) | 2026-10-30 | Callbacks |
-| tested | `kontakt.ksp.cb.controller` | controller | [edit_tab_pro_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/edit_tab_pro_proofs.rs) | #777 | 2026-12-08 | Callbacks |
-| tested | `kontakt.ksp.cb.init` | init | [edit_tab_pro_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/edit_tab_pro_proofs.rs) | #777 | 2026-12-08 | Callbacks |
-| tested | `kontakt.ksp.cb.listener` | listener | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#844](https://github.com/DerpcatMusic/KONTRA/pull/844) | 2026-10-28 | Callbacks |
-| tested | `kontakt.ksp.cb.note` | note | [ksp_runtime_correctness.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_runtime_correctness.rs) | #353 | 2026-11-26 | Callbacks |
-| tested | `kontakt.ksp.cb.note_controller` | note_controller | [ksp_runtime_correctness.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_runtime_correctness.rs) | #353 | 2026-11-26 | Callbacks |
-| tested | `kontakt.ksp.cb.persistence_changed` | persistence_changed | [ksp_runtime_correctness.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_runtime_correctness.rs) | #353 | 2026-11-26 | Callbacks |
-| tested | `kontakt.ksp.cb.pgs_changed` | pgs_changed | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#844](https://github.com/DerpcatMusic/KONTRA/pull/844) | 2026-10-28 | Callbacks |
+| tested | `kontakt.ksp.cb.async_complete` | async_complete | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Callbacks |
+| tested | `kontakt.ksp.cb.controller` | controller | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Callbacks |
+| tested | `kontakt.ksp.cb.init` | init | [formats.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/formats.rs) | #1162 | 2026-12-25 | Callbacks |
+| tested | `kontakt.ksp.cb.listener` | listener | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Callbacks |
+| tested | `kontakt.ksp.cb.note` | note | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Callbacks |
+| tested | `kontakt.ksp.cb.note_controller` | note_controller | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | Callbacks |
+| tested | `kontakt.ksp.cb.persistence_changed` | persistence_changed | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | Callbacks |
+| tested | `kontakt.ksp.cb.pgs_changed` | pgs_changed | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Callbacks |
 | done | `kontakt.ksp.cb.poly_at` | poly_at | [lib.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/src/lib.rs) | [KONTRA#1302](https://github.com/DerpcatMusic/KONTRA/pull/1302) | 2026-11-11 | Callbacks |
-| tested | `kontakt.ksp.cb.release` | release | [ksp_runtime_correctness.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_runtime_correctness.rs) | #353 | 2026-11-26 | Callbacks |
-| tested | `kontakt.ksp.cb.rpn` | rpn | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | #218 | 2026-11-25 | Callbacks |
-| tested | `kontakt.ksp.cb.ui_control` | ui_control | [ksp_runtime_correctness.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_runtime_correctness.rs) | #353 | 2026-11-26 | Callbacks |
-| tested | `kontakt.ksp.cb.ui_controls` | ui_controls | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) |  | 2026-10-28 | Callbacks |
-| tested | `kontakt.ksp.cb.ui_update` | ui_update | [edit_tab_pro_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/edit_tab_pro_proofs.rs) | #777 | 2026-12-08 | Callbacks |
+| tested | `kontakt.ksp.cb.release` | release | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Callbacks |
+| tested | `kontakt.ksp.cb.rpn` | rpn | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Callbacks |
+| tested | `kontakt.ksp.cb.ui_control` | ui_control | [formats.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/formats.rs) | #1162 | 2026-12-25 | Callbacks |
+| tested | `kontakt.ksp.cb.ui_controls` | ui_controls | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Callbacks |
+| tested | `kontakt.ksp.cb.ui_update` | ui_update | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Callbacks |
 ### commands (164 tested, 23 done, 0 partial, 0 unseen, 0 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
-| tested | `kontakt.ksp.cmd.add_menu_item` | add_menu_item | [rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/rack.rs) | #878 | 2026-12-13 | User Interface Widgets |
-| tested | `kontakt.ksp.cmd.add_text_line` | add_text_line | [ui.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui.rs) | [KONTRA#905](https://github.com/DerpcatMusic/KONTRA/pull/905) | 2026-10-28 | User Interface Widgets |
-| tested | `kontakt.ksp.cmd.allow_group` | allow_group | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | #248 | 2026-11-25 | Event Commands |
+| tested | `kontakt.ksp.cmd.add_menu_item` | add_menu_item | [formats.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/formats.rs) | #1162 | 2026-12-25 | User Interface Widgets |
+| tested | `kontakt.ksp.cmd.add_text_line` | add_text_line | [ui_and_edit_tab.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui_and_edit_tab.rs) | #1162 | 2026-12-25 | User Interface Widgets |
+| tested | `kontakt.ksp.cmd.allow_group` | allow_group | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Event Commands |
 | done | `kontakt.ksp.cmd.array_equal` | array_equal | [builtins.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/ksp/src/builtins.rs) |  | 2026-10-27 | Array Commands |
-| tested | `kontakt.ksp.cmd.attach_level_meter` | attach_level_meter | [ui.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui.rs) | [KONTRA#1120](https://github.com/DerpcatMusic/KONTRA/pull/1120) | 2026-10-29 | User Interface Widgets |
-| tested | `kontakt.ksp.cmd.attach_zone` | attach_zone | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1310](https://github.com/DerpcatMusic/KONTRA/pull/1310) | 2026-11-11 | User Interface Widgets |
-| tested | `kontakt.ksp.cmd.by_marks` | by_marks | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1529](https://github.com/DerpcatMusic/KONTRA/pull/1529) | 2026-11-14 | Event Commands |
-| tested | `kontakt.ksp.cmd.by_track` | by_track | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1529](https://github.com/DerpcatMusic/KONTRA/pull/1529) | 2026-11-14 | MIDI Object Commands |
-| tested | `kontakt.ksp.cmd.change_listener_par` | change_listener_par | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#844](https://github.com/DerpcatMusic/KONTRA/pull/844) | 2026-10-28 | Callbacks |
-| tested | `kontakt.ksp.cmd.change_note` | change_note | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | #212 | 2026-11-25 | Event Commands |
-| tested | `kontakt.ksp.cmd.change_pan` | change_pan | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1600](https://github.com/DerpcatMusic/KONTRA/pull/1600) | 2026-11-16 | Event Commands |
-| tested | `kontakt.ksp.cmd.change_tune` | change_tune | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | #359 | 2026-11-26 | Event Commands |
+| tested | `kontakt.ksp.cmd.attach_level_meter` | attach_level_meter | [ui_and_edit_tab.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui_and_edit_tab.rs) | #1162 | 2026-12-25 | User Interface Widgets |
+| tested | `kontakt.ksp.cmd.attach_zone` | attach_zone | [ksp_params.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_params.rs) | #1162 | 2026-12-25 | User Interface Widgets |
+| tested | `kontakt.ksp.cmd.by_marks` | by_marks | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | Event Commands |
+| tested | `kontakt.ksp.cmd.by_track` | by_track | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | MIDI Object Commands |
+| tested | `kontakt.ksp.cmd.change_listener_par` | change_listener_par | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Callbacks |
+| tested | `kontakt.ksp.cmd.change_note` | change_note | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Event Commands |
+| tested | `kontakt.ksp.cmd.change_pan` | change_pan | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Event Commands |
+| tested | `kontakt.ksp.cmd.change_tune` | change_tune | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Event Commands |
 | done | `kontakt.ksp.cmd.change_velo` | change_velo | [builtins.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/ksp/src/builtins.rs) |  | 2026-10-27 | Event Commands |
-| tested | `kontakt.ksp.cmd.change_vol` | change_vol | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1600](https://github.com/DerpcatMusic/KONTRA/pull/1600) | 2026-11-16 | Event Commands |
-| tested | `kontakt.ksp.cmd.delete_event_mark` | delete_event_mark | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | #212 | 2026-11-25 | Event Commands |
-| tested | `kontakt.ksp.cmd.detect_drum_type` | detect_drum_type | [ksp_parity_deliv4.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/tests/ksp_parity_deliv4.rs) | #777 | 2026-12-08 | Music Information Retrieval |
-| tested | `kontakt.ksp.cmd.detect_instrument_type` | detect_instrument_type | [ksp_parity_deliv4.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/tests/ksp_parity_deliv4.rs) | #777 | 2026-12-08 | Music Information Retrieval |
-| tested | `kontakt.ksp.cmd.detect_key` | detect_key | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1529](https://github.com/DerpcatMusic/KONTRA/pull/1529) | 2026-11-14 | Music Information Retrieval |
-| tested | `kontakt.ksp.cmd.detect_loudness` | detect_loudness | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | #212 | 2026-11-25 | Music Information Retrieval |
-| tested | `kontakt.ksp.cmd.detect_peak` | detect_peak | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1529](https://github.com/DerpcatMusic/KONTRA/pull/1529) | 2026-11-14 | Music Information Retrieval |
-| tested | `kontakt.ksp.cmd.detect_pitch` | detect_pitch | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1529](https://github.com/DerpcatMusic/KONTRA/pull/1529) | 2026-11-14 | Music Information Retrieval |
-| tested | `kontakt.ksp.cmd.detect_rms` | detect_rms | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | #212 | 2026-11-25 | Music Information Retrieval |
-| tested | `kontakt.ksp.cmd.detect_sample_type` | detect_sample_type | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1529](https://github.com/DerpcatMusic/KONTRA/pull/1529) | 2026-11-14 | Music Information Retrieval |
-| tested | `kontakt.ksp.cmd.detect_tempo` | detect_tempo | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | #218 | 2026-11-25 | Music Information Retrieval |
-| tested | `kontakt.ksp.cmd.disable_logging` | disable_logging | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#946](https://github.com/DerpcatMusic/KONTRA/pull/946) | 2026-10-29 | General Commands |
-| tested | `kontakt.ksp.cmd.disallow_group` | disallow_group | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | #248 | 2026-11-25 | Event Commands |
-| tested | `kontakt.ksp.cmd.dont_use_machine_mode` | dont_use_machine_mode | [w4_kontakt_l0_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/tests/w4_kontakt_l0_parity.rs) |  |  | Zone Commands |
-| tested | `kontakt.ksp.cmd.event_status` | event_status | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | #212 | 2026-11-25 | Event Commands |
-| tested | `kontakt.ksp.cmd.fade_in` | fade_in | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1286](https://github.com/DerpcatMusic/KONTRA/pull/1286) | 2026-11-02 | Event Commands |
-| tested | `kontakt.ksp.cmd.fade_out` | fade_out | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1286](https://github.com/DerpcatMusic/KONTRA/pull/1286) | 2026-11-02 | General Commands |
-| tested | `kontakt.ksp.cmd.find_zone` | find_zone | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1310](https://github.com/DerpcatMusic/KONTRA/pull/1310) | 2026-11-11 | Zone Commands |
-| tested | `kontakt.ksp.cmd.fs_get_filename` | fs_get_filename | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1557](https://github.com/DerpcatMusic/KONTRA/pull/1557) | 2026-11-14 | User Interface Commands |
-| tested | `kontakt.ksp.cmd.fs_navigate` | fs_navigate | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | #242 | 2026-11-25 | User Interface Widgets |
-| tested | `kontakt.ksp.cmd.get_control_par` | get_control_par | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) |  | 2026-10-27 | User Interface Commands |
-| tested | `kontakt.ksp.cmd.get_control_par_arr` | get_control_par_arr | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1115](https://github.com/DerpcatMusic/KONTRA/pull/1115) | 2026-10-29 | User Interface Commands |
-| tested | `kontakt.ksp.cmd.get_engine_par` | get_engine_par | [edit_tab_pro_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/edit_tab_pro_proofs.rs) | #777 | 2026-12-08 | Engine Parameter Commands |
-| tested | `kontakt.ksp.cmd.get_engine_par_disp` | get_engine_par_disp | [edit_tab_pro_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/edit_tab_pro_proofs.rs) | #777 | 2026-12-08 | Engine Parameter Commands |
-| tested | `kontakt.ksp.cmd.get_engine_par_disp_ext` | get_engine_par_disp_ext | [ksp_slices_and_mods.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_slices_and_mods.rs) | #359 | 2026-11-26 | Engine Parameter Commands |
-| tested | `kontakt.ksp.cmd.get_event_ids` | get_event_ids | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | #212 | 2026-11-25 | Event Commands |
-| tested | `kontakt.ksp.cmd.get_event_mark` | get_event_mark | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | #212 | 2026-11-25 | Event Commands |
-| tested | `kontakt.ksp.cmd.get_event_par` | get_event_par | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1600](https://github.com/DerpcatMusic/KONTRA/pull/1600) | 2026-11-16 | Callbacks |
-| tested | `kontakt.ksp.cmd.get_event_par_arr` | get_event_par_arr | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) |  | 2026-10-28 | Event Commands |
-| tested | `kontakt.ksp.cmd.get_folder` | get_folder | [ksp_slices_and_mods.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_slices_and_mods.rs) | #359 | 2026-11-26 | Load/Save Commands |
-| tested | `kontakt.ksp.cmd.get_font_id` | get_font_id | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1097](https://github.com/DerpcatMusic/KONTRA/pull/1097) | 2026-10-29 | User Interface Commands |
+| tested | `kontakt.ksp.cmd.change_vol` | change_vol | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Event Commands |
+| tested | `kontakt.ksp.cmd.delete_event_mark` | delete_event_mark | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Event Commands |
+| tested | `kontakt.ksp.cmd.detect_drum_type` | detect_drum_type | [ksp.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/tests/ksp.rs) | #1162 | 2026-12-25 | Music Information Retrieval |
+| tested | `kontakt.ksp.cmd.detect_instrument_type` | detect_instrument_type | [ksp.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/tests/ksp.rs) | #1162 | 2026-12-25 | Music Information Retrieval |
+| tested | `kontakt.ksp.cmd.detect_key` | detect_key | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | Music Information Retrieval |
+| tested | `kontakt.ksp.cmd.detect_loudness` | detect_loudness | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | Music Information Retrieval |
+| tested | `kontakt.ksp.cmd.detect_peak` | detect_peak | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | Music Information Retrieval |
+| tested | `kontakt.ksp.cmd.detect_pitch` | detect_pitch | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | Music Information Retrieval |
+| tested | `kontakt.ksp.cmd.detect_rms` | detect_rms | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | Music Information Retrieval |
+| tested | `kontakt.ksp.cmd.detect_sample_type` | detect_sample_type | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | Music Information Retrieval |
+| tested | `kontakt.ksp.cmd.detect_tempo` | detect_tempo | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | Music Information Retrieval |
+| tested | `kontakt.ksp.cmd.disable_logging` | disable_logging | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | General Commands |
+| tested | `kontakt.ksp.cmd.disallow_group` | disallow_group | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Event Commands |
+| tested | `kontakt.ksp.cmd.dont_use_machine_mode` | dont_use_machine_mode | [ksp.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/tests/ksp.rs) | #1162 | 2026-12-25 | Zone Commands |
+| tested | `kontakt.ksp.cmd.event_status` | event_status | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Event Commands |
+| tested | `kontakt.ksp.cmd.fade_in` | fade_in | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Event Commands |
+| tested | `kontakt.ksp.cmd.fade_out` | fade_out | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | General Commands |
+| tested | `kontakt.ksp.cmd.find_zone` | find_zone | [ksp_params.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_params.rs) | #1162 | 2026-12-25 | Zone Commands |
+| tested | `kontakt.ksp.cmd.fs_get_filename` | fs_get_filename | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | User Interface Commands |
+| tested | `kontakt.ksp.cmd.fs_navigate` | fs_navigate | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | User Interface Widgets |
+| tested | `kontakt.ksp.cmd.get_control_par` | get_control_par | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | User Interface Commands |
+| tested | `kontakt.ksp.cmd.get_control_par_arr` | get_control_par_arr | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | User Interface Commands |
+| tested | `kontakt.ksp.cmd.get_engine_par` | get_engine_par | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Engine Parameter Commands |
+| tested | `kontakt.ksp.cmd.get_engine_par_disp` | get_engine_par_disp | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Engine Parameter Commands |
+| tested | `kontakt.ksp.cmd.get_engine_par_disp_ext` | get_engine_par_disp_ext | [ksp_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_dsp_parity.rs) | #1162 | 2026-12-25 | Engine Parameter Commands |
+| tested | `kontakt.ksp.cmd.get_event_ids` | get_event_ids | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Event Commands |
+| tested | `kontakt.ksp.cmd.get_event_mark` | get_event_mark | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Event Commands |
+| tested | `kontakt.ksp.cmd.get_event_par` | get_event_par | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Callbacks |
+| tested | `kontakt.ksp.cmd.get_event_par_arr` | get_event_par_arr | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Event Commands |
+| tested | `kontakt.ksp.cmd.get_folder` | get_folder | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Load/Save Commands |
+| tested | `kontakt.ksp.cmd.get_font_id` | get_font_id | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | User Interface Commands |
 | done | `kontakt.ksp.cmd.get_group_idx` | get_group_idx | [builtins.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/ksp/src/builtins.rs) |  | 2026-10-27 | Group Commands |
-| tested | `kontakt.ksp.cmd.get_key_color` | get_key_color | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) |  | 2026-10-28 | Keyboard Commands |
-| tested | `kontakt.ksp.cmd.get_key_name` | get_key_name | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) |  | 2026-10-28 | Keyboard Commands |
+| tested | `kontakt.ksp.cmd.get_key_color` | get_key_color | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Keyboard Commands |
+| tested | `kontakt.ksp.cmd.get_key_name` | get_key_name | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Keyboard Commands |
 | done | `kontakt.ksp.cmd.get_key_triggerstate` | get_key_triggerstate | [builtins.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/ksp/src/builtins.rs) |  | 2026-10-27 | Keyboard Commands |
 | done | `kontakt.ksp.cmd.get_key_type` | get_key_type | [builtins.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/ksp/src/builtins.rs) |  | 2026-10-27 | Keyboard Commands |
 | done | `kontakt.ksp.cmd.get_keyrange_max_note` | get_keyrange_max_note | [builtins.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/ksp/src/builtins.rs) | [KONTRA#1527](https://github.com/DerpcatMusic/KONTRA/pull/1527) | 2026-11-14 | Keyboard Commands |
 | done | `kontakt.ksp.cmd.get_keyrange_min_note` | get_keyrange_min_note | [builtins.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/ksp/src/builtins.rs) | [KONTRA#1527](https://github.com/DerpcatMusic/KONTRA/pull/1527) | 2026-11-14 | Keyboard Commands |
 | done | `kontakt.ksp.cmd.get_keyrange_name` | get_keyrange_name | [builtins.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/ksp/src/builtins.rs) | [KONTRA#1527](https://github.com/DerpcatMusic/KONTRA/pull/1527) | 2026-11-14 | Keyboard Commands |
-| tested | `kontakt.ksp.cmd.get_loop_par` | get_loop_par | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1529](https://github.com/DerpcatMusic/KONTRA/pull/1529) | 2026-11-14 | Zone Commands |
-| tested | `kontakt.ksp.cmd.get_menu_item_str` | get_menu_item_str | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) |  | 2026-10-28 | User Interface Widgets |
-| tested | `kontakt.ksp.cmd.get_menu_item_value` | get_menu_item_value | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) |  | 2026-10-28 | User Interface Widgets |
-| tested | `kontakt.ksp.cmd.get_menu_item_visibility` | get_menu_item_visibility | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) |  | 2026-10-28 | User Interface Widgets |
-| tested | `kontakt.ksp.cmd.get_mod_idx` | get_mod_idx | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) |  | 2026-10-28 | Engine Parameter Commands |
-| tested | `kontakt.ksp.cmd.get_num_zones` | get_num_zones | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1535](https://github.com/DerpcatMusic/KONTRA/pull/1535) | 2026-11-14 | Zone Commands |
+| tested | `kontakt.ksp.cmd.get_loop_par` | get_loop_par | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | Zone Commands |
+| tested | `kontakt.ksp.cmd.get_menu_item_str` | get_menu_item_str | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | User Interface Widgets |
+| tested | `kontakt.ksp.cmd.get_menu_item_value` | get_menu_item_value | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | User Interface Widgets |
+| tested | `kontakt.ksp.cmd.get_menu_item_visibility` | get_menu_item_visibility | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | User Interface Widgets |
+| tested | `kontakt.ksp.cmd.get_mod_idx` | get_mod_idx | [ksp_params.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_params.rs) | #1162 | 2026-12-25 | Engine Parameter Commands |
+| tested | `kontakt.ksp.cmd.get_num_zones` | get_num_zones | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | Zone Commands |
 | done | `kontakt.ksp.cmd.get_purge_state` | get_purge_state | [builtins.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/ksp/src/builtins.rs) |  | 2026-10-27 | Group Commands |
-| tested | `kontakt.ksp.cmd.get_sample` | get_sample | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1529](https://github.com/DerpcatMusic/KONTRA/pull/1529) | 2026-11-14 | Zone Commands |
-| tested | `kontakt.ksp.cmd.get_sample_length` | get_sample_length | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1535](https://github.com/DerpcatMusic/KONTRA/pull/1535) | 2026-11-14 | Zone Commands |
-| tested | `kontakt.ksp.cmd.get_sel_zones_idx` | get_sel_zones_idx | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | #212 | 2026-11-25 | Zone Commands |
-| tested | `kontakt.ksp.cmd.get_target_idx` | get_target_idx | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | #221 | 2026-11-25 | Engine Parameter Commands |
-| tested | `kontakt.ksp.cmd.get_ui_id` | get_ui_id | [rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/rack.rs) | #878 | 2026-12-13 | User Interface Commands |
-| tested | `kontakt.ksp.cmd.get_ui_wf_property` | get_ui_wf_property | [ui.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui.rs) | [KONTRA#1549](https://github.com/DerpcatMusic/KONTRA/pull/1549) | 2026-11-14 | User Interface Widgets |
-| tested | `kontakt.ksp.cmd.get_voice_limit` | get_voice_limit | [pb_kontakt_ksp_modes_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/tests/pb_kontakt_ksp_modes_proofs.rs) | #777 | 2026-12-08 | Engine Parameter Commands |
-| tested | `kontakt.ksp.cmd.get_zone_id` | get_zone_id | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1529](https://github.com/DerpcatMusic/KONTRA/pull/1529) | 2026-11-14 | Zone Commands |
-| tested | `kontakt.ksp.cmd.get_zone_par` | get_zone_par | [ksp_slices_and_mods.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_slices_and_mods.rs) | #359 | 2026-11-26 | Zone Commands |
-| tested | `kontakt.ksp.cmd.get_zone_status` | get_zone_status | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1529](https://github.com/DerpcatMusic/KONTRA/pull/1529) | 2026-11-14 | Zone Commands |
-| tested | `kontakt.ksp.cmd.group_name` | group_name | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | #212 | 2026-11-25 | Group Commands |
-| tested | `kontakt.ksp.cmd.hide_part` | hide_part | [ui.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui.rs) | [KONTRA#905](https://github.com/DerpcatMusic/KONTRA/pull/905) | 2026-10-28 | User Interface Widgets |
-| tested | `kontakt.ksp.cmd.ignore_event` | ignore_event | [ksp_runtime_correctness.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_runtime_correctness.rs) | #353 | 2026-11-26 | Callbacks |
-| tested | `kontakt.ksp.cmd.int` | int | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) |  | 2026-10-27 | Variables |
-| tested | `kontakt.ksp.cmd.load_array` | load_array | [rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/rack.rs) | [KONTRA#1255](https://github.com/DerpcatMusic/KONTRA/pull/1255) | 2026-10-30 | Load/Save Commands |
-| tested | `kontakt.ksp.cmd.load_array_str` | load_array_str | [rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/rack.rs) | [KONTRA#1255](https://github.com/DerpcatMusic/KONTRA/pull/1255) | 2026-10-30 | Load/Save Commands |
-| tested | `kontakt.ksp.cmd.load_ir_sample` | load_ir_sample | [ksp_slices_and_mods.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_slices_and_mods.rs) | #359 | 2026-11-26 | Callbacks |
-| tested | `kontakt.ksp.cmd.load_komplete_ui` | load_komplete_ui | [w5_kontakt8_host_runtimes.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w5_kontakt8_host_runtimes.rs) |  |  | User Interface Commands |
-| tested | `kontakt.ksp.cmd.load_midi_file` | load_midi_file | [rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/rack.rs) | #212 | 2026-11-25 | MIDI Object Commands |
-| tested | `kontakt.ksp.cmd.load_performance_view` | load_performance_view | [ksp_slices_and_mods.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_slices_and_mods.rs) | #331, #359 | 2026-11-26 | User Interface Commands |
+| tested | `kontakt.ksp.cmd.get_sample` | get_sample | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | Zone Commands |
+| tested | `kontakt.ksp.cmd.get_sample_length` | get_sample_length | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | Zone Commands |
+| tested | `kontakt.ksp.cmd.get_sel_zones_idx` | get_sel_zones_idx | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Zone Commands |
+| tested | `kontakt.ksp.cmd.get_target_idx` | get_target_idx | [ksp_params.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_params.rs) | #1162 | 2026-12-25 | Engine Parameter Commands |
+| tested | `kontakt.ksp.cmd.get_ui_id` | get_ui_id | [formats.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/formats.rs) | #1162 | 2026-12-25 | User Interface Commands |
+| tested | `kontakt.ksp.cmd.get_ui_wf_property` | get_ui_wf_property | [ui_and_edit_tab.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui_and_edit_tab.rs) | #1162 | 2026-12-25 | User Interface Widgets |
+| tested | `kontakt.ksp.cmd.get_voice_limit` | get_voice_limit | [ksp.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/tests/ksp.rs) | #1162 | 2026-12-25 | Engine Parameter Commands |
+| tested | `kontakt.ksp.cmd.get_zone_id` | get_zone_id | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | Zone Commands |
+| tested | `kontakt.ksp.cmd.get_zone_par` | get_zone_par | [ksp_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_dsp_parity.rs) | #1162 | 2026-12-25 | Zone Commands |
+| tested | `kontakt.ksp.cmd.get_zone_status` | get_zone_status | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | Zone Commands |
+| tested | `kontakt.ksp.cmd.group_name` | group_name | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Group Commands |
+| tested | `kontakt.ksp.cmd.hide_part` | hide_part | [ui_and_edit_tab.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui_and_edit_tab.rs) | #1162 | 2026-12-25 | User Interface Widgets |
+| tested | `kontakt.ksp.cmd.ignore_event` | ignore_event | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Callbacks |
+| tested | `kontakt.ksp.cmd.int` | int | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | Variables |
+| tested | `kontakt.ksp.cmd.load_array` | load_array | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Load/Save Commands |
+| tested | `kontakt.ksp.cmd.load_array_str` | load_array_str | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Load/Save Commands |
+| tested | `kontakt.ksp.cmd.load_ir_sample` | load_ir_sample | [ksp_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_dsp_parity.rs) | #1162 | 2026-12-25 | Callbacks |
+| tested | `kontakt.ksp.cmd.load_komplete_ui` | load_komplete_ui | [formats.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/formats.rs) | #1162 | 2026-12-25 | User Interface Commands |
+| tested | `kontakt.ksp.cmd.load_midi_file` | load_midi_file | [rack_state_and_presets.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/rack_state_and_presets.rs) | #1162 | 2026-12-25 | MIDI Object Commands |
+| tested | `kontakt.ksp.cmd.load_performance_view` | load_performance_view | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #331, #1162 | 2026-12-25 | User Interface Commands |
 | done | `kontakt.ksp.cmd.lsb` | lsb | [action.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/vm/src/action.rs) |  | 2026-10-27 | Callbacks |
-| tested | `kontakt.ksp.cmd.make_instr_persistent` | make_instr_persistent | [rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/rack.rs) | #941 | 2026-12-18 | Variables |
-| tested | `kontakt.ksp.cmd.make_persistent` | make_persistent | [lifecycle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/lifecycle.rs) | #350 | 2026-11-26 | Callbacks |
-| tested | `kontakt.ksp.cmd.message` | message | [edit_tab_pro_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/edit_tab_pro_proofs.rs) | #777 | 2026-12-08 | General Commands |
-| tested | `kontakt.ksp.cmd.mf_copy_export_area` | mf_copy_export_area | [w3_ksp_recall_midi_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_ksp_recall_midi_proofs.rs) | #936 | 2026-12-18 | MIDI Object Commands |
-| tested | `kontakt.ksp.cmd.mf_get_buffer_size` | mf_get_buffer_size | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1529](https://github.com/DerpcatMusic/KONTRA/pull/1529) | 2026-11-14 | MIDI Object Commands |
-| tested | `kontakt.ksp.cmd.mf_get_event_par` | mf_get_event_par | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1529](https://github.com/DerpcatMusic/KONTRA/pull/1529) | 2026-11-14 | MIDI Object Commands |
-| tested | `kontakt.ksp.cmd.mf_get_first` | mf_get_first | [rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/rack.rs) | #212 | 2026-11-25 | MIDI Object Commands |
-| tested | `kontakt.ksp.cmd.mf_get_id` | mf_get_id | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1529](https://github.com/DerpcatMusic/KONTRA/pull/1529) | 2026-11-14 | MIDI Object Commands |
+| tested | `kontakt.ksp.cmd.make_instr_persistent` | make_instr_persistent | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | Variables |
+| tested | `kontakt.ksp.cmd.make_persistent` | make_persistent | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Callbacks |
+| tested | `kontakt.ksp.cmd.message` | message | [formats.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/formats.rs) | #1162 | 2026-12-25 | General Commands |
+| tested | `kontakt.ksp.cmd.mf_copy_export_area` | mf_copy_export_area | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | MIDI Object Commands |
+| tested | `kontakt.ksp.cmd.mf_get_buffer_size` | mf_get_buffer_size | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | MIDI Object Commands |
+| tested | `kontakt.ksp.cmd.mf_get_event_par` | mf_get_event_par | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | MIDI Object Commands |
+| tested | `kontakt.ksp.cmd.mf_get_first` | mf_get_first | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | MIDI Object Commands |
+| tested | `kontakt.ksp.cmd.mf_get_id` | mf_get_id | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | MIDI Object Commands |
 | done | `kontakt.ksp.cmd.mf_get_last` | mf_get_last | [builtins.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/ksp/src/builtins.rs) |  | 2026-10-27 | MIDI Object Commands |
-| tested | `kontakt.ksp.cmd.mf_get_last_filename` | mf_get_last_filename | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1529](https://github.com/DerpcatMusic/KONTRA/pull/1529) | 2026-11-14 | MIDI Object Commands |
-| tested | `kontakt.ksp.cmd.mf_get_mark` | mf_get_mark | [w3_ksp_recall_midi_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_ksp_recall_midi_proofs.rs) | #936 | 2026-12-18 | MIDI Object Commands |
-| tested | `kontakt.ksp.cmd.mf_get_next` | mf_get_next | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1529](https://github.com/DerpcatMusic/KONTRA/pull/1529) | 2026-11-14 | MIDI Object Commands |
-| tested | `kontakt.ksp.cmd.mf_get_next_at` | mf_get_next_at | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | #177 | 2026-11-24 | MIDI Object Commands |
-| tested | `kontakt.ksp.cmd.mf_get_num_tracks` | mf_get_num_tracks | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1529](https://github.com/DerpcatMusic/KONTRA/pull/1529) | 2026-11-14 | MIDI Object Commands |
+| tested | `kontakt.ksp.cmd.mf_get_last_filename` | mf_get_last_filename | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | MIDI Object Commands |
+| tested | `kontakt.ksp.cmd.mf_get_mark` | mf_get_mark | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | MIDI Object Commands |
+| tested | `kontakt.ksp.cmd.mf_get_next` | mf_get_next | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | MIDI Object Commands |
+| tested | `kontakt.ksp.cmd.mf_get_next_at` | mf_get_next_at | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | MIDI Object Commands |
+| tested | `kontakt.ksp.cmd.mf_get_num_tracks` | mf_get_num_tracks | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | MIDI Object Commands |
 | done | `kontakt.ksp.cmd.mf_get_prev` | mf_get_prev | [builtins.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/ksp/src/builtins.rs) |  | 2026-10-27 | MIDI Object Commands |
-| tested | `kontakt.ksp.cmd.mf_get_prev_at` | mf_get_prev_at | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | #177 | 2026-11-24 | MIDI Object Commands |
-| tested | `kontakt.ksp.cmd.mf_insert_event` | mf_insert_event | [rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/rack.rs) | #212 | 2026-11-25 | MIDI Object Commands |
-| tested | `kontakt.ksp.cmd.mf_insert_file` | mf_insert_file | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1529](https://github.com/DerpcatMusic/KONTRA/pull/1529) | 2026-11-14 | Callbacks |
-| tested | `kontakt.ksp.cmd.mf_remove_event` | mf_remove_event | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1529](https://github.com/DerpcatMusic/KONTRA/pull/1529) | 2026-11-14 | MIDI Object Commands |
-| tested | `kontakt.ksp.cmd.mf_reset` | mf_reset | [w3_ksp_recall_midi_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_ksp_recall_midi_proofs.rs) | #936 | 2026-12-18 | Callbacks |
-| tested | `kontakt.ksp.cmd.mf_set_buffer_size` | mf_set_buffer_size | [rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/rack.rs) | #212 | 2026-11-25 | Callbacks |
-| tested | `kontakt.ksp.cmd.mf_set_event_par` | mf_set_event_par | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1529](https://github.com/DerpcatMusic/KONTRA/pull/1529) | 2026-11-14 | MIDI Object Commands |
-| tested | `kontakt.ksp.cmd.mf_set_export_area` | mf_set_export_area | [rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/rack.rs) | #941 | 2026-12-18 | Load/Save Commands |
-| tested | `kontakt.ksp.cmd.mf_set_mark` | mf_set_mark | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1529](https://github.com/DerpcatMusic/KONTRA/pull/1529) | 2026-11-14 | MIDI Object Commands |
-| tested | `kontakt.ksp.cmd.mf_set_num_export_areas` | mf_set_num_export_areas | [w3_ksp_recall_midi_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_ksp_recall_midi_proofs.rs) | #936 | 2026-12-18 | MIDI Object Commands |
+| tested | `kontakt.ksp.cmd.mf_get_prev_at` | mf_get_prev_at | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | MIDI Object Commands |
+| tested | `kontakt.ksp.cmd.mf_insert_event` | mf_insert_event | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | MIDI Object Commands |
+| tested | `kontakt.ksp.cmd.mf_insert_file` | mf_insert_file | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | Callbacks |
+| tested | `kontakt.ksp.cmd.mf_remove_event` | mf_remove_event | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | MIDI Object Commands |
+| tested | `kontakt.ksp.cmd.mf_reset` | mf_reset | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | Callbacks |
+| tested | `kontakt.ksp.cmd.mf_set_buffer_size` | mf_set_buffer_size | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Callbacks |
+| tested | `kontakt.ksp.cmd.mf_set_event_par` | mf_set_event_par | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | MIDI Object Commands |
+| tested | `kontakt.ksp.cmd.mf_set_export_area` | mf_set_export_area | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | Load/Save Commands |
+| tested | `kontakt.ksp.cmd.mf_set_mark` | mf_set_mark | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | MIDI Object Commands |
+| tested | `kontakt.ksp.cmd.mf_set_num_export_areas` | mf_set_num_export_areas | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | MIDI Object Commands |
 | tested | `kontakt.ksp.cmd.move_control` | move_control | [control_pars_10.kspp](https://github.com/DerpcatMusic/KONTRA/blob/main/tools/kontakt-oracle/probes/ksp/control_pars_10.kspp) | #217 | 2026-11-25 | User Interface Commands |
-| tested | `kontakt.ksp.cmd.move_control_px` | move_control_px | [ui.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui.rs) | [KONTRA#905](https://github.com/DerpcatMusic/KONTRA/pull/905) | 2026-10-28 | User Interface Commands |
-| tested | `kontakt.ksp.cmd.ms_to_ticks` | ms_to_ticks | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#852](https://github.com/DerpcatMusic/KONTRA/pull/852) | 2026-10-28 | Time-Related Commands |
+| tested | `kontakt.ksp.cmd.move_control_px` | move_control_px | [ui_and_edit_tab.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui_and_edit_tab.rs) | #1162 | 2026-12-25 | User Interface Commands |
+| tested | `kontakt.ksp.cmd.ms_to_ticks` | ms_to_ticks | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Time-Related Commands |
 | done | `kontakt.ksp.cmd.msb` | msb | [action.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/vm/src/action.rs) |  | 2026-10-27 | Callbacks |
-| tested | `kontakt.ksp.cmd.note_off` | note_off | [edit_tab_pro_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/edit_tab_pro_proofs.rs) | #777 | 2026-12-08 | General Commands |
-| tested | `kontakt.ksp.cmd.num_elements` | num_elements | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1535](https://github.com/DerpcatMusic/KONTRA/pull/1535) | 2026-11-14 | Array Commands |
-| tested | `kontakt.ksp.cmd.num_slices_zone` | num_slices_zone | [ksp_slices_and_mods.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_slices_and_mods.rs) | #359 | 2026-11-26 | Zone Commands |
-| tested | `kontakt.ksp.cmd.output_channel_name` | output_channel_name | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1115](https://github.com/DerpcatMusic/KONTRA/pull/1115) | 2026-10-29 | Engine Parameter Commands |
-| tested | `kontakt.ksp.cmd.pgs_create_key` | pgs_create_key | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#844](https://github.com/DerpcatMusic/KONTRA/pull/844) | 2026-10-28 | Advanced Concepts |
-| tested | `kontakt.ksp.cmd.pgs_create_str_key` | pgs_create_str_key | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1292](https://github.com/DerpcatMusic/KONTRA/pull/1292) | 2026-11-02 | Advanced Concepts |
-| tested | `kontakt.ksp.cmd.pgs_get_key_val` | pgs_get_key_val | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#844](https://github.com/DerpcatMusic/KONTRA/pull/844) | 2026-10-28 | Advanced Concepts |
-| tested | `kontakt.ksp.cmd.pgs_get_str_key_val` | pgs_get_str_key_val | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | #212 | 2026-11-25 | Advanced Concepts |
+| tested | `kontakt.ksp.cmd.note_off` | note_off | [formats.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/formats.rs) | #1162 | 2026-12-25 | General Commands |
+| tested | `kontakt.ksp.cmd.num_elements` | num_elements | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | Array Commands |
+| tested | `kontakt.ksp.cmd.num_slices_zone` | num_slices_zone | [ksp_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_dsp_parity.rs) | #1162 | 2026-12-25 | Zone Commands |
+| tested | `kontakt.ksp.cmd.output_channel_name` | output_channel_name | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Engine Parameter Commands |
+| tested | `kontakt.ksp.cmd.pgs_create_key` | pgs_create_key | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Advanced Concepts |
+| tested | `kontakt.ksp.cmd.pgs_create_str_key` | pgs_create_str_key | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | Advanced Concepts |
+| tested | `kontakt.ksp.cmd.pgs_get_key_val` | pgs_get_key_val | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Advanced Concepts |
+| tested | `kontakt.ksp.cmd.pgs_get_str_key_val` | pgs_get_str_key_val | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | Advanced Concepts |
 | done | `kontakt.ksp.cmd.pgs_key_exists` | pgs_key_exists | [builtins.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/ksp/src/builtins.rs) |  | 2026-10-27 | Advanced Concepts |
-| tested | `kontakt.ksp.cmd.pgs_set_key_val` | pgs_set_key_val | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#844](https://github.com/DerpcatMusic/KONTRA/pull/844) | 2026-10-28 | Advanced Concepts |
-| tested | `kontakt.ksp.cmd.pgs_set_str_key_val` | pgs_set_str_key_val | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1292](https://github.com/DerpcatMusic/KONTRA/pull/1292) | 2026-11-02 | Advanced Concepts |
-| tested | `kontakt.ksp.cmd.pgs_str_key_exists` | pgs_str_key_exists | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | #248 | 2026-11-25 | Advanced Concepts |
-| tested | `kontakt.ksp.cmd.play_note` | play_note | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) |  | 2026-10-27 | General Commands |
-| tested | `kontakt.ksp.cmd.purge_group` | purge_group | [rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/rack.rs) | [KONTRA#1524](https://github.com/DerpcatMusic/KONTRA/pull/1524) | 2026-11-14 | Callbacks |
+| tested | `kontakt.ksp.cmd.pgs_set_key_val` | pgs_set_key_val | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Advanced Concepts |
+| tested | `kontakt.ksp.cmd.pgs_set_str_key_val` | pgs_set_str_key_val | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | Advanced Concepts |
+| tested | `kontakt.ksp.cmd.pgs_str_key_exists` | pgs_str_key_exists | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | Advanced Concepts |
+| tested | `kontakt.ksp.cmd.play_note` | play_note | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | General Commands |
+| tested | `kontakt.ksp.cmd.purge_group` | purge_group | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Callbacks |
 | done | `kontakt.ksp.cmd.random` | random | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/src/script.rs) |  | 2026-10-27 | Arithmetic Commands & Operators |
-| tested | `kontakt.ksp.cmd.read_persistent_var` | read_persistent_var | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1072](https://github.com/DerpcatMusic/KONTRA/pull/1072) | 2026-10-29 | Callbacks |
-| tested | `kontakt.ksp.cmd.real` | real | [ui.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui.rs) | #145 | 2026-11-24 | Variables |
-| tested | `kontakt.ksp.cmd.redirect_output` | redirect_output | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1529](https://github.com/DerpcatMusic/KONTRA/pull/1529) | 2026-11-14 | Event Commands |
+| tested | `kontakt.ksp.cmd.read_persistent_var` | read_persistent_var | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Callbacks |
+| tested | `kontakt.ksp.cmd.real` | real | [formats.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/formats.rs) | #1162 | 2026-12-25 | Variables |
+| tested | `kontakt.ksp.cmd.redirect_output` | redirect_output | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | Event Commands |
 | done | `kontakt.ksp.cmd.remove_keyrange` | remove_keyrange | [builtins.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/ksp/src/builtins.rs) |  | 2026-10-27 | Keyboard Commands |
-| tested | `kontakt.ksp.cmd.reset_rls_trig_counter` | reset_rls_trig_counter | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#930](https://github.com/DerpcatMusic/KONTRA/pull/930) | 2026-10-28 | Advanced Concepts |
-| tested | `kontakt.ksp.cmd.save_array` | save_array | [rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/rack.rs) | [KONTRA#1255](https://github.com/DerpcatMusic/KONTRA/pull/1255) | 2026-10-30 | Load/Save Commands |
-| tested | `kontakt.ksp.cmd.save_array_str` | save_array_str | [rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/rack.rs) | [KONTRA#1255](https://github.com/DerpcatMusic/KONTRA/pull/1255) | 2026-10-30 | Load/Save Commands |
-| tested | `kontakt.ksp.cmd.save_midi_file` | save_midi_file | [rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/rack.rs) | #212 | 2026-11-25 | Callbacks |
-| tested | `kontakt.ksp.cmd.search` | search | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1536](https://github.com/DerpcatMusic/KONTRA/pull/1536) | 2026-11-14 | Array Commands |
-| tested | `kontakt.ksp.cmd.set_control_help` | set_control_help | [ui.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui.rs) | [KONTRA#905](https://github.com/DerpcatMusic/KONTRA/pull/905) | 2026-10-28 | Keyboard Commands |
-| tested | `kontakt.ksp.cmd.set_control_par` | set_control_par | [rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/rack.rs) | #878 | 2026-12-13 | User Interface Widgets |
-| tested | `kontakt.ksp.cmd.set_control_par_arr` | set_control_par_arr | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1115](https://github.com/DerpcatMusic/KONTRA/pull/1115) | 2026-10-29 | User Interface Widgets |
-| tested | `kontakt.ksp.cmd.set_controller` | set_controller | [ksp_runtime_correctness.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_runtime_correctness.rs) | #331, #353 | 2026-11-26 | Callbacks |
-| tested | `kontakt.ksp.cmd.set_engine_par` | set_engine_par | [edit_tab_pro_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/edit_tab_pro_proofs.rs) | #777 | 2026-12-08 | Callbacks |
-| tested | `kontakt.ksp.cmd.set_event_mark` | set_event_mark | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | #212 | 2026-11-25 | Event Commands |
-| tested | `kontakt.ksp.cmd.set_event_par` | set_event_par | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#842](https://github.com/DerpcatMusic/KONTRA/pull/842) | 2026-10-28 | Callbacks |
-| tested | `kontakt.ksp.cmd.set_event_par_arr` | set_event_par_arr | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#842](https://github.com/DerpcatMusic/KONTRA/pull/842) | 2026-10-28 | Event Commands |
-| tested | `kontakt.ksp.cmd.set_key_color` | set_key_color | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) |  | 2026-10-28 | Keyboard Commands |
-| tested | `kontakt.ksp.cmd.set_key_name` | set_key_name | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) |  | 2026-10-28 | Keyboard Commands |
-| tested | `kontakt.ksp.cmd.set_key_pressed` | set_key_pressed | [ui.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui.rs) | [KONTRA#1240](https://github.com/DerpcatMusic/KONTRA/pull/1240) | 2026-10-30 | Keyboard Commands |
-| tested | `kontakt.ksp.cmd.set_key_pressed_support` | set_key_pressed_support | [ui.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui.rs) | [KONTRA#1240](https://github.com/DerpcatMusic/KONTRA/pull/1240) | 2026-10-30 | Keyboard Commands |
+| tested | `kontakt.ksp.cmd.reset_rls_trig_counter` | reset_rls_trig_counter | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Advanced Concepts |
+| tested | `kontakt.ksp.cmd.save_array` | save_array | [rack_state_and_presets.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/rack_state_and_presets.rs) | #1162 | 2026-12-25 | Load/Save Commands |
+| tested | `kontakt.ksp.cmd.save_array_str` | save_array_str | [rack_state_and_presets.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/rack_state_and_presets.rs) | #1162 | 2026-12-25 | Load/Save Commands |
+| tested | `kontakt.ksp.cmd.save_midi_file` | save_midi_file | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | Callbacks |
+| tested | `kontakt.ksp.cmd.search` | search | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Array Commands |
+| tested | `kontakt.ksp.cmd.set_control_help` | set_control_help | [ui_and_edit_tab.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui_and_edit_tab.rs) | #1162 | 2026-12-25 | Keyboard Commands |
+| tested | `kontakt.ksp.cmd.set_control_par` | set_control_par | [formats.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/formats.rs) | #1162 | 2026-12-25 | User Interface Widgets |
+| tested | `kontakt.ksp.cmd.set_control_par_arr` | set_control_par_arr | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | User Interface Widgets |
+| tested | `kontakt.ksp.cmd.set_controller` | set_controller | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #331, #1162 | 2026-12-25 | Callbacks |
+| tested | `kontakt.ksp.cmd.set_engine_par` | set_engine_par | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Callbacks |
+| tested | `kontakt.ksp.cmd.set_event_mark` | set_event_mark | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Event Commands |
+| tested | `kontakt.ksp.cmd.set_event_par` | set_event_par | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Callbacks |
+| tested | `kontakt.ksp.cmd.set_event_par_arr` | set_event_par_arr | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Event Commands |
+| tested | `kontakt.ksp.cmd.set_key_color` | set_key_color | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Keyboard Commands |
+| tested | `kontakt.ksp.cmd.set_key_name` | set_key_name | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Keyboard Commands |
+| tested | `kontakt.ksp.cmd.set_key_pressed` | set_key_pressed | [ui_and_edit_tab.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui_and_edit_tab.rs) | #1162 | 2026-12-25 | Keyboard Commands |
+| tested | `kontakt.ksp.cmd.set_key_pressed_support` | set_key_pressed_support | [ui_and_edit_tab.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui_and_edit_tab.rs) | #1162 | 2026-12-25 | Keyboard Commands |
 | done | `kontakt.ksp.cmd.set_key_type` | set_key_type | [builtins.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/ksp/src/builtins.rs) |  | 2026-10-27 | Keyboard Commands |
 | done | `kontakt.ksp.cmd.set_keyrange` | set_keyrange | [builtins.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/ksp/src/builtins.rs) |  | 2026-10-27 | Keyboard Commands |
 | done | `kontakt.ksp.cmd.set_knob_defval` | set_knob_defval | [builtins.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/ksp/src/builtins.rs) |  | 2026-10-27 | User Interface Commands |
 | tested | `kontakt.ksp.cmd.set_knob_label` | set_knob_label | [control_pars_7.kspp](https://github.com/DerpcatMusic/KONTRA/blob/main/tools/kontakt-oracle/probes/ksp/control_pars_7.kspp) | #217 | 2026-11-25 | User Interface Commands |
-| tested | `kontakt.ksp.cmd.set_knob_unit` | set_knob_unit | [ui.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui.rs) | [KONTRA#905](https://github.com/DerpcatMusic/KONTRA/pull/905) | 2026-10-28 | User Interface Commands |
-| tested | `kontakt.ksp.cmd.set_listener` | set_listener | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#844](https://github.com/DerpcatMusic/KONTRA/pull/844) | 2026-10-28 | Callbacks |
-| tested | `kontakt.ksp.cmd.set_loop_par` | set_loop_par | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1535](https://github.com/DerpcatMusic/KONTRA/pull/1535) | 2026-11-14 | Callbacks |
-| tested | `kontakt.ksp.cmd.set_map_editor_event_color` | set_map_editor_event_color | [w4_kontakt_l0_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/tests/w4_kontakt_l0_parity.rs) |  |  | Event Commands |
-| tested | `kontakt.ksp.cmd.set_menu_item_str` | set_menu_item_str | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) |  | 2026-10-28 | User Interface Widgets |
+| tested | `kontakt.ksp.cmd.set_knob_unit` | set_knob_unit | [ui_and_edit_tab.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui_and_edit_tab.rs) | #1162 | 2026-12-25 | User Interface Commands |
+| tested | `kontakt.ksp.cmd.set_listener` | set_listener | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Callbacks |
+| tested | `kontakt.ksp.cmd.set_loop_par` | set_loop_par | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | Callbacks |
+| tested | `kontakt.ksp.cmd.set_map_editor_event_color` | set_map_editor_event_color | [ksp.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/tests/ksp.rs) | #1162 | 2026-12-25 | Event Commands |
+| tested | `kontakt.ksp.cmd.set_menu_item_str` | set_menu_item_str | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | User Interface Widgets |
 | done | `kontakt.ksp.cmd.set_menu_item_value` | set_menu_item_value | [builtins.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/ksp/src/builtins.rs) |  | 2026-10-27 | User Interface Widgets |
-| tested | `kontakt.ksp.cmd.set_menu_item_visibility` | set_menu_item_visibility | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) |  | 2026-10-28 | User Interface Widgets |
-| tested | `kontakt.ksp.cmd.set_midi` | set_midi | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1534](https://github.com/DerpcatMusic/KONTRA/pull/1534) | 2026-11-14 | Multi Script |
-| tested | `kontakt.ksp.cmd.set_note_controller` | set_note_controller | [ksp_runtime_correctness.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_runtime_correctness.rs) | #353 | 2026-11-26 | Callbacks |
-| tested | `kontakt.ksp.cmd.set_num_user_zones` | set_num_user_zones | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1535](https://github.com/DerpcatMusic/KONTRA/pull/1535) | 2026-11-14 | Zone Commands |
+| tested | `kontakt.ksp.cmd.set_menu_item_visibility` | set_menu_item_visibility | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | User Interface Widgets |
+| tested | `kontakt.ksp.cmd.set_midi` | set_midi | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Multi Script |
+| tested | `kontakt.ksp.cmd.set_note_controller` | set_note_controller | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | Callbacks |
+| tested | `kontakt.ksp.cmd.set_num_user_zones` | set_num_user_zones | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | Zone Commands |
 | done | `kontakt.ksp.cmd.set_poly_at` | set_poly_at | [lib.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/src/lib.rs) | [KONTRA#1536](https://github.com/DerpcatMusic/KONTRA/pull/1536) | 2026-11-14 | General Commands |
-| tested | `kontakt.ksp.cmd.set_sample` | set_sample | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1535](https://github.com/DerpcatMusic/KONTRA/pull/1535) | 2026-11-14 | Callbacks |
-| tested | `kontakt.ksp.cmd.set_script_title` | set_script_title | [ui.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui.rs) | [KONTRA#905](https://github.com/DerpcatMusic/KONTRA/pull/905) | 2026-10-28 | User Interface Commands |
-| tested | `kontakt.ksp.cmd.set_skin_offset` | set_skin_offset | [ui.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui.rs) | [KONTRA#926](https://github.com/DerpcatMusic/KONTRA/pull/926) | 2026-10-28 | User Interface Commands |
-| tested | `kontakt.ksp.cmd.set_snapshot_type` | set_snapshot_type | [rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/rack.rs) | [KONTRA#1233](https://github.com/DerpcatMusic/KONTRA/pull/1233) | 2026-10-30 | Callbacks |
+| tested | `kontakt.ksp.cmd.set_sample` | set_sample | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | Callbacks |
+| tested | `kontakt.ksp.cmd.set_script_title` | set_script_title | [ui_and_edit_tab.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui_and_edit_tab.rs) | #1162 | 2026-12-25 | User Interface Commands |
+| tested | `kontakt.ksp.cmd.set_skin_offset` | set_skin_offset | [ui_and_edit_tab.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui_and_edit_tab.rs) | #1162 | 2026-12-25 | User Interface Commands |
+| tested | `kontakt.ksp.cmd.set_snapshot_type` | set_snapshot_type | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | Callbacks |
 | done | `kontakt.ksp.cmd.set_table_steps_shown` | set_table_steps_shown | [builtins.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/ksp/src/builtins.rs) |  | 2026-10-27 | User Interface Widgets |
-| tested | `kontakt.ksp.cmd.set_text` | set_text | [lifecycle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/lifecycle.rs) | #350 | 2026-11-26 | User Interface Widgets |
-| tested | `kontakt.ksp.cmd.set_ui_color` | set_ui_color | [ksp_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/tests/ksp_behavioral_proofs.rs) | #777 | 2026-12-08 | User Interface Commands |
+| tested | `kontakt.ksp.cmd.set_text` | set_text | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | User Interface Widgets |
+| tested | `kontakt.ksp.cmd.set_ui_color` | set_ui_color | [ksp.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/tests/ksp.rs) | #1162 | 2026-12-25 | User Interface Commands |
 | done | `kontakt.ksp.cmd.set_ui_height` | set_ui_height | [builtins.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/ksp/src/builtins.rs) |  | 2026-10-27 | User Interface Commands |
-| tested | `kontakt.ksp.cmd.set_ui_height_px` | set_ui_height_px | [ui.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui.rs) | [KONTRA#905](https://github.com/DerpcatMusic/KONTRA/pull/905) | 2026-10-28 | User Interface Commands |
-| tested | `kontakt.ksp.cmd.set_ui_wf_property` | set_ui_wf_property | [ui.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui.rs) | [KONTRA#1321](https://github.com/DerpcatMusic/KONTRA/pull/1321) | 2026-11-12 | User Interface Widgets |
-| tested | `kontakt.ksp.cmd.set_ui_width_px` | set_ui_width_px | [ui.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui.rs) | [KONTRA#905](https://github.com/DerpcatMusic/KONTRA/pull/905) | 2026-10-28 | User Interface Commands |
-| tested | `kontakt.ksp.cmd.set_voice_limit` | set_voice_limit | [ksp_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/tests/ksp_behavioral_proofs.rs) | #777 | 2026-12-08 | Callbacks |
-| tested | `kontakt.ksp.cmd.set_zone_par` | set_zone_par | [ksp_slices_and_mods.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_slices_and_mods.rs) | #359 | 2026-11-26 | Callbacks |
-| tested | `kontakt.ksp.cmd.sort` | sort | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1292](https://github.com/DerpcatMusic/KONTRA/pull/1292) | 2026-11-02 | Array Commands |
-| tested | `kontakt.ksp.cmd.stop_wait` | stop_wait | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#930](https://github.com/DerpcatMusic/KONTRA/pull/930) | 2026-10-28 | Callbacks |
-| tested | `kontakt.ksp.cmd.ticks_to_ms` | ticks_to_ms | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#852](https://github.com/DerpcatMusic/KONTRA/pull/852) | 2026-10-28 | Time-Related Commands |
-| tested | `kontakt.ksp.cmd.wait` | wait | [ksp_runtime_correctness.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_runtime_correctness.rs) | #353 | 2026-11-26 | Control Statements |
-| tested | `kontakt.ksp.cmd.wait_async` | wait_async | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1050](https://github.com/DerpcatMusic/KONTRA/pull/1050) | 2026-10-29 | Time-Related Commands |
-| tested | `kontakt.ksp.cmd.wait_ticks` | wait_ticks | [ksp_parity_deliv4.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/tests/ksp_parity_deliv4.rs) | #777 | 2026-12-08 | Control Statements |
-| tested | `kontakt.ksp.cmd.watch_array_idx` | watch_array_idx | [w4_kontakt_l0_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/tests/w4_kontakt_l0_parity.rs) |  |  | Variables |
-| tested | `kontakt.ksp.cmd.watch_var` | watch_var | [w4_kontakt_l0_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/tests/w4_kontakt_l0_parity.rs) |  |  | Variables |
-| tested | `kontakt.ksp.cmd.will_never_terminate` | will_never_terminate | [ksp_slices_and_mods.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_slices_and_mods.rs) | #359 | 2026-11-26 | Advanced Concepts |
-| tested | `kontakt.ksp.cmd.zone_slice_idx_loop_end` | zone_slice_idx_loop_end | [ksp_slices_and_mods.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_slices_and_mods.rs) | #359 | 2026-11-26 | Zone Commands |
-| tested | `kontakt.ksp.cmd.zone_slice_idx_loop_start` | zone_slice_idx_loop_start | [ksp_slices_and_mods.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_slices_and_mods.rs) | #359 | 2026-11-26 | Zone Commands |
-| tested | `kontakt.ksp.cmd.zone_slice_length` | zone_slice_length | [ksp_slices_and_mods.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_slices_and_mods.rs) | #359 | 2026-11-26 | Zone Commands |
-| tested | `kontakt.ksp.cmd.zone_slice_loop_count` | zone_slice_loop_count | [ksp_slices_and_mods.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_slices_and_mods.rs) | #359 | 2026-11-26 | Zone Commands |
-| tested | `kontakt.ksp.cmd.zone_slice_start` | zone_slice_start | [ksp_slices_and_mods.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_slices_and_mods.rs) | #359 | 2026-11-26 | Zone Commands |
+| tested | `kontakt.ksp.cmd.set_ui_height_px` | set_ui_height_px | [ui_and_edit_tab.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui_and_edit_tab.rs) | #1162 | 2026-12-25 | User Interface Commands |
+| tested | `kontakt.ksp.cmd.set_ui_wf_property` | set_ui_wf_property | [ui_and_edit_tab.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui_and_edit_tab.rs) | #1162 | 2026-12-25 | User Interface Widgets |
+| tested | `kontakt.ksp.cmd.set_ui_width_px` | set_ui_width_px | [ui_and_edit_tab.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui_and_edit_tab.rs) | #1162 | 2026-12-25 | User Interface Commands |
+| tested | `kontakt.ksp.cmd.set_voice_limit` | set_voice_limit | [ksp.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/tests/ksp.rs) | #1162 | 2026-12-25 | Callbacks |
+| tested | `kontakt.ksp.cmd.set_zone_par` | set_zone_par | [ksp_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_dsp_parity.rs) | #1162 | 2026-12-25 | Callbacks |
+| tested | `kontakt.ksp.cmd.sort` | sort | [arch_guards.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/tests/arch_guards.rs) | #353 | 2026-11-26 | Array Commands |
+| tested | `kontakt.ksp.cmd.stop_wait` | stop_wait | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Callbacks |
+| tested | `kontakt.ksp.cmd.ticks_to_ms` | ticks_to_ms | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Time-Related Commands |
+| tested | `kontakt.ksp.cmd.wait` | wait | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Control Statements |
+| tested | `kontakt.ksp.cmd.wait_async` | wait_async | [ksp_params.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_params.rs) | #1162 | 2026-12-25 | Time-Related Commands |
+| tested | `kontakt.ksp.cmd.wait_ticks` | wait_ticks | [ksp.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/tests/ksp.rs) | #1162 | 2026-12-25 | Control Statements |
+| tested | `kontakt.ksp.cmd.watch_array_idx` | watch_array_idx | [ksp.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/tests/ksp.rs) | #1162 | 2026-12-25 | Variables |
+| tested | `kontakt.ksp.cmd.watch_var` | watch_var | [ksp.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/tests/ksp.rs) | #1162 | 2026-12-25 | Variables |
+| tested | `kontakt.ksp.cmd.will_never_terminate` | will_never_terminate | [ksp_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_dsp_parity.rs) | #1162 | 2026-12-25 | Advanced Concepts |
+| tested | `kontakt.ksp.cmd.zone_slice_idx_loop_end` | zone_slice_idx_loop_end | [ksp_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_dsp_parity.rs) | #1162 | 2026-12-25 | Zone Commands |
+| tested | `kontakt.ksp.cmd.zone_slice_idx_loop_start` | zone_slice_idx_loop_start | [ksp_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_dsp_parity.rs) | #1162 | 2026-12-25 | Zone Commands |
+| tested | `kontakt.ksp.cmd.zone_slice_length` | zone_slice_length | [ksp_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_dsp_parity.rs) | #1162 | 2026-12-25 | Zone Commands |
+| tested | `kontakt.ksp.cmd.zone_slice_loop_count` | zone_slice_loop_count | [ksp_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_dsp_parity.rs) | #1162 | 2026-12-25 | Zone Commands |
+| tested | `kontakt.ksp.cmd.zone_slice_start` | zone_slice_start | [ksp_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_dsp_parity.rs) | #1162 | 2026-12-25 | Zone Commands |
 ### constants and names (59 tested, 155 done, 0 partial, 0 unseen, 0 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
-| tested | `kontakt.ksp.const.ALL_EVENTS` | $ALL_EVENTS | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) |  | 2026-10-28 | Built-in Variables and Constants |
-| tested | `kontakt.ksp.const.ALL_GROUPS` | $ALL_GROUPS | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | #248 | 2026-11-25 | Built-in Variables and Constants |
-| tested | `kontakt.ksp.const.CC_NUM` | $CC_NUM | [ksp_runtime_correctness.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_runtime_correctness.rs) | #353 | 2026-11-26 | Built-in Variables and Constants |
-| tested | `kontakt.ksp.const.DISTANCE_BAR_START` | $DISTANCE_BAR_START | [ksp_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/tests/ksp_behavioral_proofs.rs) | #777 | 2026-12-08 | Built-in Variables and Constants |
-| tested | `kontakt.ksp.const.DURATION_BAR` | $DURATION_BAR | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#852](https://github.com/DerpcatMusic/KONTRA/pull/852) | 2026-10-28 | Built-in Variables and Constants |
+| tested | `kontakt.ksp.const.ALL_EVENTS` | $ALL_EVENTS | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Built-in Variables and Constants |
+| tested | `kontakt.ksp.const.ALL_GROUPS` | $ALL_GROUPS | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Built-in Variables and Constants |
+| tested | `kontakt.ksp.const.CC_NUM` | $CC_NUM | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Built-in Variables and Constants |
+| tested | `kontakt.ksp.const.DISTANCE_BAR_START` | $DISTANCE_BAR_START | [ksp.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/tests/ksp.rs) | #1162 | 2026-12-25 | Built-in Variables and Constants |
+| tested | `kontakt.ksp.const.DURATION_BAR` | $DURATION_BAR | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Built-in Variables and Constants |
 | done | `kontakt.ksp.const.DURATION_EIGHTH` | $DURATION_EIGHTH | [builtins.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/ksp/src/builtins.rs) |  | 2026-10-27 | Built-in Variables and Constants |
 | done | `kontakt.ksp.const.DURATION_EIGHTH_TRIPLET` | $DURATION_EIGHTH_TRIPLET | [builtins.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/ksp/src/builtins.rs) |  | 2026-10-27 | Built-in Variables and Constants |
 | done | `kontakt.ksp.const.DURATION_QUARTER` | $DURATION_QUARTER | [builtins.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/ksp/src/builtins.rs) |  | 2026-10-27 | Built-in Variables and Constants |
 | done | `kontakt.ksp.const.DURATION_QUARTER_TRIPLET` | $DURATION_QUARTER_TRIPLET | [builtins.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/ksp/src/builtins.rs) |  | 2026-10-27 | Built-in Variables and Constants |
 | done | `kontakt.ksp.const.DURATION_SIXTEENTH` | $DURATION_SIXTEENTH | [builtins.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/ksp/src/builtins.rs) |  | 2026-10-27 | Built-in Variables and Constants |
 | done | `kontakt.ksp.const.DURATION_SIXTEENTH_TRIPLET` | $DURATION_SIXTEENTH_TRIPLET | [builtins.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/ksp/src/builtins.rs) |  | 2026-10-27 | Built-in Variables and Constants |
-| tested | `kontakt.ksp.const.EFFECT_TYPE_ACBOX` | $EFFECT_TYPE_ACBOX | [missing_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/missing_dsp_parity.rs) |  |  | Engine Parameters |
-| tested | `kontakt.ksp.const.EFFECT_TYPE_AET_FILTER` | $EFFECT_TYPE_AET_FILTER | [missing_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/missing_dsp_parity.rs) |  |  | Engine Parameters |
+| tested | `kontakt.ksp.const.EFFECT_TYPE_ACBOX` | $EFFECT_TYPE_ACBOX | [ksp_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_dsp_parity.rs) | #1162 | 2026-12-25 | Engine Parameters |
+| tested | `kontakt.ksp.const.EFFECT_TYPE_AET_FILTER` | $EFFECT_TYPE_AET_FILTER | [ksp_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_dsp_parity.rs) | #1162 | 2026-12-25 | Engine Parameters |
 | done | `kontakt.ksp.const.EFFECT_TYPE_BASSINVADER` | $EFFECT_TYPE_BASSINVADER |  |  |  | Engine Parameters |
-| tested | `kontakt.ksp.const.EFFECT_TYPE_BASSPRO` | $EFFECT_TYPE_BASSPRO | [missing_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/missing_dsp_parity.rs) |  |  | Engine Parameters |
-| tested | `kontakt.ksp.const.EFFECT_TYPE_BEATMASHER` | $EFFECT_TYPE_BEATMASHER | [slicing_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/slicing_dsp_parity.rs) | #349 | 2026-11-26 | Engine Parameters |
+| tested | `kontakt.ksp.const.EFFECT_TYPE_BASSPRO` | $EFFECT_TYPE_BASSPRO | [ksp_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_dsp_parity.rs) | #1162 | 2026-12-25 | Engine Parameters |
+| tested | `kontakt.ksp.const.EFFECT_TYPE_BEATMASHER` | $EFFECT_TYPE_BEATMASHER | [ksp_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_dsp_parity.rs) | #1162 | 2026-12-25 | Engine Parameters |
 | done | `kontakt.ksp.const.EFFECT_TYPE_BIGFUZZ` | $EFFECT_TYPE_BIGFUZZ |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.const.EFFECT_TYPE_BITE` | $EFFECT_TYPE_BITE |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.const.EFFECT_TYPE_BUS_COMP` | $EFFECT_TYPE_BUS_COMP |  |  |  | Engine Parameters |
-| tested | `kontakt.ksp.const.EFFECT_TYPE_CABINET` | $EFFECT_TYPE_CABINET | [missing_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/missing_dsp_parity.rs) |  |  | Engine Parameters |
-| tested | `kontakt.ksp.const.EFFECT_TYPE_CAT` | $EFFECT_TYPE_CAT | [missing_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/missing_dsp_parity.rs) |  |  | Engine Parameters |
+| tested | `kontakt.ksp.const.EFFECT_TYPE_CABINET` | $EFFECT_TYPE_CABINET | [ksp_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_dsp_parity.rs) | #1162 | 2026-12-25 | Engine Parameters |
+| tested | `kontakt.ksp.const.EFFECT_TYPE_CAT` | $EFFECT_TYPE_CAT | [ksp_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_dsp_parity.rs) | #1162 | 2026-12-25 | Engine Parameters |
 | done | `kontakt.ksp.const.EFFECT_TYPE_CHAINSAW` | $EFFECT_TYPE_CHAINSAW |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.const.EFFECT_TYPE_CHORAL` | $EFFECT_TYPE_CHORAL |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.const.EFFECT_TYPE_CHORUS` | $EFFECT_TYPE_CHORUS |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.const.EFFECT_TYPE_COMPRESSOR` | $EFFECT_TYPE_COMPRESSOR |  |  |  | Engine Parameters |
-| tested | `kontakt.ksp.const.EFFECT_TYPE_CRYWAH` | $EFFECT_TYPE_CRYWAH | [missing_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/missing_dsp_parity.rs) |  |  | Engine Parameters |
+| tested | `kontakt.ksp.const.EFFECT_TYPE_CRYWAH` | $EFFECT_TYPE_CRYWAH | [ksp_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_dsp_parity.rs) | #1162 | 2026-12-25 | Engine Parameters |
 | done | `kontakt.ksp.const.EFFECT_TYPE_DELAY` | $EFFECT_TYPE_DELAY |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.const.EFFECT_TYPE_DIRT` | $EFFECT_TYPE_DIRT |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.const.EFFECT_TYPE_DISTORTION` | $EFFECT_TYPE_DISTORTION |  |  |  | Engine Parameters |
@@ -631,43 +631,43 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | done | `kontakt.ksp.const.EFFECT_TYPE_FREAK` | $EFFECT_TYPE_FREAK |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.const.EFFECT_TYPE_FUZZ` | $EFFECT_TYPE_FUZZ |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.const.EFFECT_TYPE_GAINER` | $EFFECT_TYPE_GAINER |  |  |  | Engine Parameters |
-| tested | `kontakt.ksp.const.EFFECT_TYPE_HOTSOLO` | $EFFECT_TYPE_HOTSOLO | [missing_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/missing_dsp_parity.rs) |  |  | Engine Parameters |
+| tested | `kontakt.ksp.const.EFFECT_TYPE_HOTSOLO` | $EFFECT_TYPE_HOTSOLO | [ksp_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_dsp_parity.rs) | #1162 | 2026-12-25 | Engine Parameters |
 | done | `kontakt.ksp.const.EFFECT_TYPE_INVERTER` | $EFFECT_TYPE_INVERTER |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.const.EFFECT_TYPE_IRC` | $EFFECT_TYPE_IRC |  |  |  | Engine Parameters |
-| tested | `kontakt.ksp.const.EFFECT_TYPE_JUMP` | $EFFECT_TYPE_JUMP | [missing_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/missing_dsp_parity.rs) |  |  | Engine Parameters |
-| tested | `kontakt.ksp.const.EFFECT_TYPE_KOLOR` | $EFFECT_TYPE_KOLOR | [missing_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/missing_dsp_parity.rs) |  |  | Engine Parameters |
+| tested | `kontakt.ksp.const.EFFECT_TYPE_JUMP` | $EFFECT_TYPE_JUMP | [ksp_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_dsp_parity.rs) | #1162 | 2026-12-25 | Engine Parameters |
+| tested | `kontakt.ksp.const.EFFECT_TYPE_KOLOR` | $EFFECT_TYPE_KOLOR | [ksp_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_dsp_parity.rs) | #1162 | 2026-12-25 | Engine Parameters |
 | done | `kontakt.ksp.const.EFFECT_TYPE_LIMITER` | $EFFECT_TYPE_LIMITER |  |  |  | Engine Parameters |
-| tested | `kontakt.ksp.const.EFFECT_TYPE_LOFI` | $EFFECT_TYPE_LOFI | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1322](https://github.com/DerpcatMusic/KONTRA/pull/1322) | 2026-11-12 | Engine Parameters |
-| tested | `kontakt.ksp.const.EFFECT_TYPE_NONE` | $EFFECT_TYPE_NONE | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#974](https://github.com/DerpcatMusic/KONTRA/pull/974) | 2026-10-29 | Engine Parameters |
+| tested | `kontakt.ksp.const.EFFECT_TYPE_LOFI` | $EFFECT_TYPE_LOFI | [ksp_params.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_params.rs) | #1162 | 2026-12-25 | Engine Parameters |
+| tested | `kontakt.ksp.const.EFFECT_TYPE_NONE` | $EFFECT_TYPE_NONE | [ksp_params.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_params.rs) | #1162 | 2026-12-25 | Engine Parameters |
 | done | `kontakt.ksp.const.EFFECT_TYPE_PHASER` | $EFFECT_TYPE_PHASER |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.const.EFFECT_TYPE_PHASIS` | $EFFECT_TYPE_PHASIS |  |  |  | Engine Parameters |
-| tested | `kontakt.ksp.const.EFFECT_TYPE_PLATEREVERB` | $EFFECT_TYPE_PLATEREVERB | [missing_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/missing_dsp_parity.rs) |  |  | Engine Parameters |
+| tested | `kontakt.ksp.const.EFFECT_TYPE_PLATEREVERB` | $EFFECT_TYPE_PLATEREVERB | [ksp_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_dsp_parity.rs) | #1162 | 2026-12-25 | Engine Parameters |
 | done | `kontakt.ksp.const.EFFECT_TYPE_PSYCHEDELAY` | $EFFECT_TYPE_PSYCHEDELAY |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.const.EFFECT_TYPE_RAUM` | $EFFECT_TYPE_RAUM |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.const.EFFECT_TYPE_REPLIKA` | $EFFECT_TYPE_REPLIKA |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.const.EFFECT_TYPE_REVERB` | $EFFECT_TYPE_REVERB |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.const.EFFECT_TYPE_REVERB2` | $EFFECT_TYPE_REVERB2 |  |  |  | Engine Parameters |
-| tested | `kontakt.ksp.const.EFFECT_TYPE_RINGMOD` | $EFFECT_TYPE_RINGMOD | [missing_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/missing_dsp_parity.rs) |  |  | Engine Parameters |
-| tested | `kontakt.ksp.const.EFFECT_TYPE_ROTATOR` | $EFFECT_TYPE_ROTATOR | [slicing_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/slicing_dsp_parity.rs) | #349 | 2026-11-26 | Engine Parameters |
+| tested | `kontakt.ksp.const.EFFECT_TYPE_RINGMOD` | $EFFECT_TYPE_RINGMOD | [ksp_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_dsp_parity.rs) | #1162 | 2026-12-25 | Engine Parameters |
+| tested | `kontakt.ksp.const.EFFECT_TYPE_ROTATOR` | $EFFECT_TYPE_ROTATOR | [ksp_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_dsp_parity.rs) | #1162 | 2026-12-25 | Engine Parameters |
 | done | `kontakt.ksp.const.EFFECT_TYPE_SEND_LEVELS` | $EFFECT_TYPE_SEND_LEVELS |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.const.EFFECT_TYPE_SHAPER` | $EFFECT_TYPE_SHAPER |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.const.EFFECT_TYPE_SKREAMER` | $EFFECT_TYPE_SKREAMER |  |  |  | Engine Parameters |
-| tested | `kontakt.ksp.const.EFFECT_TYPE_SKREAMERDLX` | $EFFECT_TYPE_SKREAMERDLX | [missing_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/missing_dsp_parity.rs) |  |  | Engine Parameters |
+| tested | `kontakt.ksp.const.EFFECT_TYPE_SKREAMERDLX` | $EFFECT_TYPE_SKREAMERDLX | [ksp_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_dsp_parity.rs) | #1162 | 2026-12-25 | Engine Parameters |
 | tested | `kontakt.ksp.const.EFFECT_TYPE_SOLID_GEQ` | $EFFECT_TYPE_SOLID_GEQ | [w2_kt22_una_corda.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w2_kt22_una_corda.rs) | #936 | 2026-12-18 | Engine Parameters |
 | done | `kontakt.ksp.const.EFFECT_TYPE_STEREO` | $EFFECT_TYPE_STEREO |  |  |  | Engine Parameters |
-| tested | `kontakt.ksp.const.EFFECT_TYPE_STEREO_TUNE` | $EFFECT_TYPE_STEREO_TUNE | [missing_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/missing_dsp_parity.rs) |  |  | Engine Parameters |
+| tested | `kontakt.ksp.const.EFFECT_TYPE_STEREO_TUNE` | $EFFECT_TYPE_STEREO_TUNE | [ksp_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_dsp_parity.rs) | #1162 | 2026-12-25 | Engine Parameters |
 | done | `kontakt.ksp.const.EFFECT_TYPE_SUPERFAST100` | $EFFECT_TYPE_SUPERFAST100 |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.const.EFFECT_TYPE_SUPERGT` | $EFFECT_TYPE_SUPERGT |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.const.EFFECT_TYPE_SURROUND_PANNER` | $EFFECT_TYPE_SURROUND_PANNER |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.const.EFFECT_TYPE_TAPE_SAT` | $EFFECT_TYPE_TAPE_SAT |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.const.EFFECT_TYPE_TRANSLIM` | $EFFECT_TYPE_TRANSLIM |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.const.EFFECT_TYPE_TRANS_MASTER` | $EFFECT_TYPE_TRANS_MASTER |  |  |  | Engine Parameters |
-| tested | `kontakt.ksp.const.EFFECT_TYPE_TWANG` | $EFFECT_TYPE_TWANG | [missing_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/missing_dsp_parity.rs) |  |  | Engine Parameters |
-| tested | `kontakt.ksp.const.EFFECT_TYPE_TWINDELAY` | $EFFECT_TYPE_TWINDELAY | [missing_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/missing_dsp_parity.rs) |  |  | Engine Parameters |
-| tested | `kontakt.ksp.const.EFFECT_TYPE_VAN51` | $EFFECT_TYPE_VAN51 | [missing_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/missing_dsp_parity.rs) |  |  | Engine Parameters |
+| tested | `kontakt.ksp.const.EFFECT_TYPE_TWANG` | $EFFECT_TYPE_TWANG | [ksp_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_dsp_parity.rs) | #1162 | 2026-12-25 | Engine Parameters |
+| tested | `kontakt.ksp.const.EFFECT_TYPE_TWINDELAY` | $EFFECT_TYPE_TWINDELAY | [ksp_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_dsp_parity.rs) | #1162 | 2026-12-25 | Engine Parameters |
+| tested | `kontakt.ksp.const.EFFECT_TYPE_VAN51` | $EFFECT_TYPE_VAN51 | [ksp_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_dsp_parity.rs) | #1162 | 2026-12-25 | Engine Parameters |
 | done | `kontakt.ksp.const.EFFECT_TYPE_VIBRATO_CHORUS` | $EFFECT_TYPE_VIBRATO_CHORUS |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.const.EFFECT_TYPE_WOWFLUTTER` | $EFFECT_TYPE_WOWFLUTTER |  |  |  | Engine Parameters |
-| tested | `kontakt.ksp.const.ENGINE_UPTIME` | $ENGINE_UPTIME | [pb_kontakt_ksp_modes_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/tests/pb_kontakt_ksp_modes_proofs.rs) | #777 | 2026-12-08 | Built-in Variables and Constants |
+| tested | `kontakt.ksp.const.ENGINE_UPTIME` | $ENGINE_UPTIME | [ksp.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/tests/ksp.rs) | #1162 | 2026-12-25 | Built-in Variables and Constants |
 | done | `kontakt.ksp.const.ENV_TYPE_AHDSR` | $ENV_TYPE_AHDSR |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.const.ENV_TYPE_DBD` | $ENV_TYPE_DBD |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.const.ENV_TYPE_FLEX` | $ENV_TYPE_FLEX |  |  |  | Engine Parameters |
@@ -732,19 +732,19 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | done | `kontakt.ksp.const.FILTER_TYPE_VERSATILE` | $FILTER_TYPE_VERSATILE |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.const.FILTER_TYPE_VOWELA` | $FILTER_TYPE_VOWELA |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.const.FILTER_TYPE_VOWELB` | $FILTER_TYPE_VOWELB |  |  |  | Engine Parameters |
-| tested | `kontakt.ksp.const.GET_FOLDER_FACTORY_DIR` | $GET_FOLDER_FACTORY_DIR | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1286](https://github.com/DerpcatMusic/KONTRA/pull/1286) | 2026-11-02 | Built-in Variables and Constants |
-| tested | `kontakt.ksp.const.GET_FOLDER_LIBRARY_DIR` | $GET_FOLDER_LIBRARY_DIR | [ksp_slices_and_mods.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_slices_and_mods.rs) | #359 | 2026-11-26 | Built-in Variables and Constants |
-| tested | `kontakt.ksp.const.GET_FOLDER_PATCH_DIR` | $GET_FOLDER_PATCH_DIR | [ksp_slices_and_mods.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_slices_and_mods.rs) | #359 | 2026-11-26 | Built-in Variables and Constants |
-| tested | `kontakt.ksp.const.GET_FOLDER_RC_DIR` | $GET_FOLDER_RC_DIR | [ksp_slices_and_mods.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_slices_and_mods.rs) | #359 | 2026-11-26 | Built-in Variables and Constants |
-| tested | `kontakt.ksp.const.HIDE_PART_BG` | $HIDE_PART_BG | [ui.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui.rs) | [KONTRA#905](https://github.com/DerpcatMusic/KONTRA/pull/905) | 2026-10-28 | Control Parameters |
+| tested | `kontakt.ksp.const.GET_FOLDER_FACTORY_DIR` | $GET_FOLDER_FACTORY_DIR | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Built-in Variables and Constants |
+| tested | `kontakt.ksp.const.GET_FOLDER_LIBRARY_DIR` | $GET_FOLDER_LIBRARY_DIR | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Built-in Variables and Constants |
+| tested | `kontakt.ksp.const.GET_FOLDER_PATCH_DIR` | $GET_FOLDER_PATCH_DIR | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Built-in Variables and Constants |
+| tested | `kontakt.ksp.const.GET_FOLDER_RC_DIR` | $GET_FOLDER_RC_DIR | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Built-in Variables and Constants |
+| tested | `kontakt.ksp.const.HIDE_PART_BG` | $HIDE_PART_BG | [ui_and_edit_tab.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui_and_edit_tab.rs) | #1162 | 2026-12-25 | Control Parameters |
 | done | `kontakt.ksp.const.HIDE_PART_CURSOR` | $HIDE_PART_CURSOR | [lib.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/face/src/lib.rs) | #878 | 2026-12-13 | Control Parameters |
 | done | `kontakt.ksp.const.HIDE_PART_MOD_LIGHT` | $HIDE_PART_MOD_LIGHT | [lib.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/face/src/lib.rs) | #878 | 2026-12-13 | Control Parameters |
 | tested | `kontakt.ksp.const.HIDE_PART_NOTHING` | $HIDE_PART_NOTHING | [control_pars_10.kspp](https://github.com/DerpcatMusic/KONTRA/blob/main/tools/kontakt-oracle/probes/ksp/control_pars_10.kspp) | #217 | 2026-11-25 | Control Parameters |
 | done | `kontakt.ksp.const.HIDE_PART_TITLE` | $HIDE_PART_TITLE | [lib.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/face/src/lib.rs) | #434 | 2026-12-01 | Control Parameters |
 | done | `kontakt.ksp.const.HIDE_PART_VALUE` | $HIDE_PART_VALUE | [lib.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/face/src/lib.rs) | #434 | 2026-12-01 | Callbacks |
-| tested | `kontakt.ksp.const.HIDE_WHOLE_CONTROL` | $HIDE_WHOLE_CONTROL | [ui.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui.rs) | [KONTRA#905](https://github.com/DerpcatMusic/KONTRA/pull/905) | 2026-10-28 | Control Parameters |
+| tested | `kontakt.ksp.const.HIDE_WHOLE_CONTROL` | $HIDE_WHOLE_CONTROL | [ui_and_edit_tab.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui_and_edit_tab.rs) | #1162 | 2026-12-25 | Control Parameters |
 | done | `kontakt.ksp.const.INST_ICON_ID` | $INST_ICON_ID |  |  |  | Control Parameters |
-| tested | `kontakt.ksp.const.INST_WALLPAPER_ID` | $INST_WALLPAPER_ID | [ui.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui.rs) | [KONTRA#905](https://github.com/DerpcatMusic/KONTRA/pull/905) | 2026-10-28 | Control Parameters |
+| tested | `kontakt.ksp.const.INST_WALLPAPER_ID` | $INST_WALLPAPER_ID | [ui_and_edit_tab.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui_and_edit_tab.rs) | #1162 | 2026-12-25 | Control Parameters |
 | done | `kontakt.ksp.const.INTMOD_TYPE_ENVELOPE` | $INTMOD_TYPE_ENVELOPE |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.const.INTMOD_TYPE_ENV_FOLLOW` | $INTMOD_TYPE_ENV_FOLLOW |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.const.INTMOD_TYPE_GLIDE` | $INTMOD_TYPE_GLIDE |  |  |  | Engine Parameters |
@@ -752,59 +752,59 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | done | `kontakt.ksp.const.INTMOD_TYPE_NONE` | $INTMOD_TYPE_NONE |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.const.INTMOD_TYPE_STEPMOD` | $INTMOD_TYPE_STEPMOD |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.const.KNOB_UNIT_DB` | $KNOB_UNIT_DB |  |  |  | Built-in Variables and Constants |
-| tested | `kontakt.ksp.const.KNOB_UNIT_HZ` | $KNOB_UNIT_HZ | [ui.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui.rs) | [KONTRA#905](https://github.com/DerpcatMusic/KONTRA/pull/905) | 2026-10-28 | Built-in Variables and Constants |
+| tested | `kontakt.ksp.const.KNOB_UNIT_HZ` | $KNOB_UNIT_HZ | [ui_and_edit_tab.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui_and_edit_tab.rs) | #1162 | 2026-12-25 | Built-in Variables and Constants |
 | done | `kontakt.ksp.const.KNOB_UNIT_MS` | $KNOB_UNIT_MS |  |  |  | Built-in Variables and Constants |
 | done | `kontakt.ksp.const.KNOB_UNIT_NONE` | $KNOB_UNIT_NONE |  |  |  | Built-in Variables and Constants |
 | done | `kontakt.ksp.const.KNOB_UNIT_OCT` | $KNOB_UNIT_OCT |  |  |  | Built-in Variables and Constants |
 | done | `kontakt.ksp.const.KNOB_UNIT_PERCENT` | $KNOB_UNIT_PERCENT |  |  |  | Built-in Variables and Constants |
 | done | `kontakt.ksp.const.KNOB_UNIT_ST` | $KNOB_UNIT_ST |  |  |  | Built-in Variables and Constants |
-| tested | `kontakt.ksp.const.KSP_TIMER` | $KSP_TIMER | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | #212 | 2026-11-25 | Variables |
+| tested | `kontakt.ksp.const.KSP_TIMER` | $KSP_TIMER | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Variables |
 | done | `kontakt.ksp.const.LFO_TYPE_MULTI` | $LFO_TYPE_MULTI |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.const.LFO_TYPE_RANDOM` | $LFO_TYPE_RANDOM |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.const.LFO_TYPE_RECTANGLE` | $LFO_TYPE_RECTANGLE |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.const.LFO_TYPE_SAWTOOTH` | $LFO_TYPE_SAWTOOTH |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.const.LFO_TYPE_SINE` | $LFO_TYPE_SINE |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.const.LFO_TYPE_TRIANGLE` | $LFO_TYPE_TRIANGLE |  |  |  | Engine Parameters |
-| tested | `kontakt.ksp.const.LOOP_PAR_COUNT` | $LOOP_PAR_COUNT | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1529](https://github.com/DerpcatMusic/KONTRA/pull/1529) | 2026-11-14 | Zone Parameters |
-| tested | `kontakt.ksp.const.LOOP_PAR_LENGTH` | $LOOP_PAR_LENGTH | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1529](https://github.com/DerpcatMusic/KONTRA/pull/1529) | 2026-11-14 | Zone Parameters |
-| tested | `kontakt.ksp.const.LOOP_PAR_MODE` | $LOOP_PAR_MODE | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1535](https://github.com/DerpcatMusic/KONTRA/pull/1535) | 2026-11-14 | Zone Parameters |
-| tested | `kontakt.ksp.const.LOOP_PAR_START` | $LOOP_PAR_START | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1529](https://github.com/DerpcatMusic/KONTRA/pull/1529) | 2026-11-14 | Zone Parameters |
+| tested | `kontakt.ksp.const.LOOP_PAR_COUNT` | $LOOP_PAR_COUNT | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | Zone Parameters |
+| tested | `kontakt.ksp.const.LOOP_PAR_LENGTH` | $LOOP_PAR_LENGTH | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | Zone Parameters |
+| tested | `kontakt.ksp.const.LOOP_PAR_MODE` | $LOOP_PAR_MODE | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | Zone Parameters |
+| tested | `kontakt.ksp.const.LOOP_PAR_START` | $LOOP_PAR_START | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | Zone Parameters |
 | done | `kontakt.ksp.const.LOOP_PAR_TUNING` | $LOOP_PAR_TUNING |  |  |  | Zone Parameters |
 | done | `kontakt.ksp.const.LOOP_PAR_XFADE` | $LOOP_PAR_XFADE |  |  |  | Zone Parameters |
 | done | `kontakt.ksp.const.MOD_TARGET_INVERT_SOURCE` | $MOD_TARGET_INVERT_SOURCE |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.const.NOTE_HELD` | $NOTE_HELD | [builtins.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/ksp/src/builtins.rs) |  | 2026-10-27 | Built-in Variables and Constants |
-| tested | `kontakt.ksp.const.OUTPUT_TYPE_AUX_OUT` | $OUTPUT_TYPE_AUX_OUT | [audio_click_audit.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/tests/audio_click_audit.rs) | #878 | 2026-12-13 | Event Commands |
-| tested | `kontakt.ksp.const.OUTPUT_TYPE_BUS_OUT` | $OUTPUT_TYPE_BUS_OUT | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1529](https://github.com/DerpcatMusic/KONTRA/pull/1529) | 2026-11-14 | Event Commands |
-| tested | `kontakt.ksp.const.OUTPUT_TYPE_MASTER_OUT` | $OUTPUT_TYPE_MASTER_OUT | [ksp_w1_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/tests/ksp_w1_parity.rs) |  | 2026-12-13 | Event Commands |
+| tested | `kontakt.ksp.const.OUTPUT_TYPE_AUX_OUT` | $OUTPUT_TYPE_AUX_OUT | [ksp.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/tests/ksp.rs) | #1162 | 2026-12-25 | Event Commands |
+| tested | `kontakt.ksp.const.OUTPUT_TYPE_BUS_OUT` | $OUTPUT_TYPE_BUS_OUT | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | Event Commands |
+| tested | `kontakt.ksp.const.OUTPUT_TYPE_MASTER_OUT` | $OUTPUT_TYPE_MASTER_OUT | [ksp.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/tests/ksp.rs) | #1162 | 2026-12-25 | Event Commands |
 | done | `kontakt.ksp.const.PLAYED_VOICES_INST` | $PLAYED_VOICES_INST | [builtins.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/ksp/src/builtins.rs) |  | 2026-10-27 | Built-in Variables and Constants |
 | done | `kontakt.ksp.const.PLAYED_VOICES_TOTAL` | $PLAYED_VOICES_TOTAL | [builtins.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/ksp/src/builtins.rs) |  | 2026-10-27 | Built-in Variables and Constants |
 | done | `kontakt.ksp.const.POLY_AT_NUM` | $POLY_AT_NUM | [builtins.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/ksp/src/builtins.rs) |  | 2026-10-27 | Built-in Variables and Constants |
 | done | `kontakt.ksp.const.REF_GROUP_IDX` | $REF_GROUP_IDX |  |  |  | Built-in Variables and Constants |
-| tested | `kontakt.ksp.const.RPN_ADDRESS` | $RPN_ADDRESS | [ksp_runtime_correctness.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_runtime_correctness.rs) | #353 | 2026-11-26 | Built-in Variables and Constants |
-| tested | `kontakt.ksp.const.RPN_VALUE` | $RPN_VALUE | [ksp_runtime_correctness.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_runtime_correctness.rs) | #353 | 2026-11-26 | Built-in Variables and Constants |
-| tested | `kontakt.ksp.const.SIGNATURE_DENOM` | $SIGNATURE_DENOM | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#852](https://github.com/DerpcatMusic/KONTRA/pull/852) | 2026-10-28 | Built-in Variables and Constants |
-| tested | `kontakt.ksp.const.SIGNATURE_NUM` | $SIGNATURE_NUM | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#852](https://github.com/DerpcatMusic/KONTRA/pull/852) | 2026-10-28 | Built-in Variables and Constants |
-| tested | `kontakt.ksp.const.START_CRITERIA_AND_NEXT` | $START_CRITERIA_AND_NEXT | [ksp_parity_deliv4.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/tests/ksp_parity_deliv4.rs) | #777 | 2026-12-08 | Engine Parameters |
+| tested | `kontakt.ksp.const.RPN_ADDRESS` | $RPN_ADDRESS | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Built-in Variables and Constants |
+| tested | `kontakt.ksp.const.RPN_VALUE` | $RPN_VALUE | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Built-in Variables and Constants |
+| tested | `kontakt.ksp.const.SIGNATURE_DENOM` | $SIGNATURE_DENOM | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Built-in Variables and Constants |
+| tested | `kontakt.ksp.const.SIGNATURE_NUM` | $SIGNATURE_NUM | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Built-in Variables and Constants |
+| tested | `kontakt.ksp.const.START_CRITERIA_AND_NEXT` | $START_CRITERIA_AND_NEXT | [ksp.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/tests/ksp.rs) | #1162 | 2026-12-25 | Engine Parameters |
 | done | `kontakt.ksp.const.START_CRITERIA_AND_NOT_NEXT` | $START_CRITERIA_AND_NOT_NEXT |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.const.START_CRITERIA_CYCLE_RANDOM` | $START_CRITERIA_CYCLE_RANDOM |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.const.START_CRITERIA_CYCLE_ROUND_ROBIN` | $START_CRITERIA_CYCLE_ROUND_ROBIN |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.const.START_CRITERIA_NONE` | $START_CRITERIA_NONE |  |  |  | Engine Parameters |
-| tested | `kontakt.ksp.const.START_CRITERIA_ON_CONTROLLER` | $START_CRITERIA_ON_CONTROLLER | [ksp_parity_deliv4.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/tests/ksp_parity_deliv4.rs) | #777 | 2026-12-08 | Engine Parameters |
+| tested | `kontakt.ksp.const.START_CRITERIA_ON_CONTROLLER` | $START_CRITERIA_ON_CONTROLLER | [ksp.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/tests/ksp.rs) | #1162 | 2026-12-25 | Engine Parameters |
 | done | `kontakt.ksp.const.START_CRITERIA_ON_KEY` | $START_CRITERIA_ON_KEY |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.const.START_CRITERIA_OR_NEXT` | $START_CRITERIA_OR_NEXT |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.const.START_CRITERIA_SLICE_TRIGGER` | $START_CRITERIA_SLICE_TRIGGER |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.const.UI_WAVEFORM_TABLE_IS_BIPOLAR` | $UI_WAVEFORM_TABLE_IS_BIPOLAR |  |  |  | Control Parameters |
 | done | `kontakt.ksp.const.UI_WAVEFORM_USE_MIDI_DRAG` | $UI_WAVEFORM_USE_MIDI_DRAG |  |  |  | Control Parameters |
 | done | `kontakt.ksp.const.UI_WAVEFORM_USE_SLICES` | $UI_WAVEFORM_USE_SLICES |  |  |  | Control Parameters |
-| tested | `kontakt.ksp.const.UI_WAVEFORM_USE_TABLE` | $UI_WAVEFORM_USE_TABLE | [ui.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui.rs) | [KONTRA#1321](https://github.com/DerpcatMusic/KONTRA/pull/1321) | 2026-11-12 | Control Parameters |
+| tested | `kontakt.ksp.const.UI_WAVEFORM_USE_TABLE` | $UI_WAVEFORM_USE_TABLE | [ui_and_edit_tab.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui_and_edit_tab.rs) | #1162 | 2026-12-25 | Control Parameters |
 | tested | `kontakt.ksp.const.UI_WF_PROP_FLAGS` | $UI_WF_PROP_FLAGS | [wf_props.kspp](https://github.com/DerpcatMusic/KONTRA/blob/main/tools/kontakt-oracle/probes/ksp/wf_props.kspp) | #240 | 2026-11-25 | Control Parameters |
 | tested | `kontakt.ksp.const.UI_WF_PROP_MIDI_DRAG_START_NOTE` | $UI_WF_PROP_MIDI_DRAG_START_NOTE | [wf_props.kspp](https://github.com/DerpcatMusic/KONTRA/blob/main/tools/kontakt-oracle/probes/ksp/wf_props.kspp) | #240 | 2026-11-25 | Control Parameters |
-| tested | `kontakt.ksp.const.UI_WF_PROP_PLAY_CURSOR` | $UI_WF_PROP_PLAY_CURSOR | [ui.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui.rs) | [KONTRA#1321](https://github.com/DerpcatMusic/KONTRA/pull/1321) | 2026-11-12 | Control Parameters |
+| tested | `kontakt.ksp.const.UI_WF_PROP_PLAY_CURSOR` | $UI_WF_PROP_PLAY_CURSOR | [ui_and_edit_tab.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui_and_edit_tab.rs) | #1162 | 2026-12-25 | Control Parameters |
 | tested | `kontakt.ksp.const.UI_WF_PROP_TABLE_IDX_HIGHLIGHT` | $UI_WF_PROP_TABLE_IDX_HIGHLIGHT | [wf_props.kspp](https://github.com/DerpcatMusic/KONTRA/blob/main/tools/kontakt-oracle/probes/ksp/wf_props.kspp) | #240 | 2026-11-25 | Control Parameters |
 | tested | `kontakt.ksp.const.UI_WF_PROP_TABLE_VAL` | $UI_WF_PROP_TABLE_VAL | [wf_props.kspp](https://github.com/DerpcatMusic/KONTRA/blob/main/tools/kontakt-oracle/probes/ksp/wf_props.kspp) | #240 | 2026-11-25 | Control Parameters |
-| tested | `kontakt.ksp.const.VCC_MONO_AT` | $VCC_MONO_AT | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1517](https://github.com/DerpcatMusic/KONTRA/pull/1517) | 2026-11-14 | General Commands |
-| tested | `kontakt.ksp.const.VCC_PITCH_BEND` | $VCC_PITCH_BEND | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1517](https://github.com/DerpcatMusic/KONTRA/pull/1517) | 2026-11-14 | General Commands |
-| tested | `kontakt.ksp.const.VNC_PITCH_BEND` | $VNC_PITCH_BEND | [ksp_w1_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/tests/ksp_w1_parity.rs) |  | 2026-12-13 | General Commands |
+| tested | `kontakt.ksp.const.VCC_MONO_AT` | $VCC_MONO_AT | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | General Commands |
+| tested | `kontakt.ksp.const.VCC_PITCH_BEND` | $VCC_PITCH_BEND | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | General Commands |
+| tested | `kontakt.ksp.const.VNC_PITCH_BEND` | $VNC_PITCH_BEND | [ksp.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/tests/ksp.rs) | #1162 | 2026-12-25 | General Commands |
 | done | `kontakt.ksp.const.NI_MATH_E` | ~NI_MATH_E | [consts.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/ksp/src/consts.rs) |  | 2026-10-27 | Built-in Variables and Constants |
 | done | `kontakt.ksp.const.NI_MATH_PI` | ~NI_MATH_PI | [consts.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/ksp/src/consts.rs) |  | 2026-10-27 | Built-in Variables and Constants |
 
@@ -2587,221 +2587,221 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
-| tested | `uvi.api.browseForFile` | browseForFile | [rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/rack.rs) | [KONTRA#1453](https://github.com/DerpcatMusic/KONTRA/pull/1453) | 2026-11-13 | https://lua.uvi.net/group___async.html |
-| tested | `uvi.api.createMidiFile` | createMidiFile | [pb_uvi_lua_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/pb_uvi_lua_proofs.rs) | #777 | 2026-12-08 | https://lua.uvi.net/group___async.html |
-| tested | `uvi.api.listFiles` | listFiles | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/group___async.html |
-| tested | `uvi.api.loadData` | loadData | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___async.html |
-| tested | `uvi.api.loadImpulse` | loadImpulse | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1572](https://github.com/DerpcatMusic/KONTRA/pull/1572) | 2026-11-15 | https://lua.uvi.net/group___async.html |
-| tested | `uvi.api.loadMidi` | loadMidi | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/group___async.html |
-| tested | `uvi.api.loadSample` | loadSample | [uvi_runtime_swap.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_runtime_swap.rs) | #361 | 2026-11-26 | https://lua.uvi.net/group___async.html |
-| tested | `uvi.api.loadState` | loadState | [pb_uvi_lua_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/pb_uvi_lua_proofs.rs) | #777 | 2026-12-08 | https://lua.uvi.net/group___async.html |
-| tested | `uvi.api.loadTextData` | loadTextData | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/group___async.html |
-| tested | `uvi.api.purge` | purge | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/group___async.html |
-| tested | `uvi.api.saveData` | saveData | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___async.html |
-| tested | `uvi.api.saveMidi` | saveMidi | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/group___async.html |
-| tested | `uvi.api.saveState` | saveState | [pb_uvi_lua_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/pb_uvi_lua_proofs.rs) | #777 | 2026-12-08 | https://lua.uvi.net/group___async.html |
-| tested | `uvi.api.saveTextData` | saveTextData | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/group___async.html |
-| tested | `uvi.api.setPlaybackOptions` | setPlaybackOptions | [pb_uvi_lua_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/pb_uvi_lua_proofs.rs) | #777 | 2026-12-08 | https://lua.uvi.net/group___async.html |
-| tested | `uvi.api.unpurge` | unpurge | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/group___async.html |
+| tested | `uvi.api.browseForFile` | browseForFile | [rack_state_and_presets.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/rack_state_and_presets.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___async.html |
+| tested | `uvi.api.createMidiFile` | createMidiFile | [uvi_lua_core.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_core.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___async.html |
+| tested | `uvi.api.listFiles` | listFiles | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___async.html |
+| tested | `uvi.api.loadData` | loadData | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___async.html |
+| tested | `uvi.api.loadImpulse` | loadImpulse | [ksp_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_dsp_parity.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___async.html |
+| tested | `uvi.api.loadMidi` | loadMidi | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___async.html |
+| tested | `uvi.api.loadSample` | loadSample | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___async.html |
+| tested | `uvi.api.loadState` | loadState | [rack_state_and_presets.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/rack_state_and_presets.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___async.html |
+| tested | `uvi.api.loadTextData` | loadTextData | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___async.html |
+| tested | `uvi.api.purge` | purge | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___async.html |
+| tested | `uvi.api.saveData` | saveData | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___async.html |
+| tested | `uvi.api.saveMidi` | saveMidi | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___async.html |
+| tested | `uvi.api.saveState` | saveState | [rack_state_and_presets.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/rack_state_and_presets.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___async.html |
+| tested | `uvi.api.saveTextData` | saveTextData | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___async.html |
+| tested | `uvi.api.setPlaybackOptions` | setPlaybackOptions | [uvi_lua_core.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_core.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___async.html |
+| tested | `uvi.api.unpurge` | unpurge | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___async.html |
 ### AsyncBrowseForFileTask (1 tested, 0 done, 0 partial, 0 unseen, 0 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
-| tested | `uvi.api.AsyncBrowseForFileTask.cancel` | AsyncBrowseForFileTask.cancel | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_async_browse_for_file_task.html |
+| tested | `uvi.api.AsyncBrowseForFileTask.cancel` | AsyncBrowseForFileTask.cancel | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_async_browse_for_file_task.html |
 ### AsyncDataLoadTask (2 tested, 0 done, 0 partial, 0 unseen, 0 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
-| tested | `uvi.api.AsyncDataLoadTask.cancel` | AsyncDataLoadTask.cancel | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_async_data_load_task.html |
-| tested | `uvi.api.AsyncDataLoadTask.data` | AsyncDataLoadTask.data | [pb_uvi_format_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/pb_uvi_format_proofs.rs) | #777 | 2026-12-08 | https://lua.uvi.net/class_async_data_load_task.html |
+| tested | `uvi.api.AsyncDataLoadTask.cancel` | AsyncDataLoadTask.cancel | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_async_data_load_task.html |
+| tested | `uvi.api.AsyncDataLoadTask.data` | AsyncDataLoadTask.data | [uvi_lua_core.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_core.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_async_data_load_task.html |
 ### AsyncDataSaveTask (1 tested, 0 done, 0 partial, 0 unseen, 0 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
-| tested | `uvi.api.AsyncDataSaveTask.cancel` | AsyncDataSaveTask.cancel | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_async_data_save_task.html |
+| tested | `uvi.api.AsyncDataSaveTask.cancel` | AsyncDataSaveTask.cancel | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_async_data_save_task.html |
 ### AsyncListFilesTask (2 tested, 0 done, 0 partial, 0 unseen, 0 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
-| tested | `uvi.api.AsyncListFilesTask.cancel` | AsyncListFilesTask.cancel | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_async_list_files_task.html |
-| tested | `uvi.api.AsyncListFilesTask.result` | AsyncListFilesTask.result | [rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/rack.rs) | [KONTRA#1255](https://github.com/DerpcatMusic/KONTRA/pull/1255) | 2026-10-30 | https://lua.uvi.net/class_async_list_files_task.html |
+| tested | `uvi.api.AsyncListFilesTask.cancel` | AsyncListFilesTask.cancel | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_async_list_files_task.html |
+| tested | `uvi.api.AsyncListFilesTask.result` | AsyncListFilesTask.result | [rack_state_and_presets.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/rack_state_and_presets.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_async_list_files_task.html |
 ### AsyncMidiFileLoadTask (2 tested, 0 done, 0 partial, 0 unseen, 0 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
-| tested | `uvi.api.AsyncMidiFileLoadTask.cancel` | AsyncMidiFileLoadTask.cancel | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_async_midi_file_load_task.html |
-| tested | `uvi.api.AsyncMidiFileLoadTask.midi` | AsyncMidiFileLoadTask.midi | [pb_uvi_lua_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/pb_uvi_lua_proofs.rs) | #777 | 2026-12-08 | https://lua.uvi.net/class_async_midi_file_load_task.html |
+| tested | `uvi.api.AsyncMidiFileLoadTask.cancel` | AsyncMidiFileLoadTask.cancel | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_async_midi_file_load_task.html |
+| tested | `uvi.api.AsyncMidiFileLoadTask.midi` | AsyncMidiFileLoadTask.midi | [uvi_lua_core.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_core.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_async_midi_file_load_task.html |
 ### AsyncTask (1 tested, 0 done, 0 partial, 0 unseen, 0 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
-| tested | `uvi.api.AsyncTask.cancel` | AsyncTask.cancel | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_async_task.html |
+| tested | `uvi.api.AsyncTask.cancel` | AsyncTask.cancel | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_async_task.html |
 ### Context (13 tested, 0 done, 0 partial, 0 unseen, 0 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
-| tested | `uvi.api.getBarDuration` | getBarDuration | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___context.html |
-| tested | `uvi.api.getBeatDuration` | getBeatDuration | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___context.html |
-| tested | `uvi.api.getBeatTime` | getBeatTime | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___context.html |
-| tested | `uvi.api.getCC` | getCC | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___context.html |
-| tested | `uvi.api.getNoteDuration` | getNoteDuration | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___context.html |
-| tested | `uvi.api.getRunningBeatTime` | getRunningBeatTime | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___context.html |
-| tested | `uvi.api.getSamplingRate` | getSamplingRate | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___context.html |
-| tested | `uvi.api.getTempo` | getTempo | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___context.html |
-| tested | `uvi.api.getTime` | getTime | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1331](https://github.com/DerpcatMusic/KONTRA/pull/1331) | 2026-11-12 | https://lua.uvi.net/group___context.html |
-| tested | `uvi.api.getTimeSignature` | getTimeSignature | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___context.html |
-| tested | `uvi.api.isKeyDown` | isKeyDown | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___context.html |
-| tested | `uvi.api.isNoteHeld` | isNoteHeld | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___context.html |
-| tested | `uvi.api.isOctaveKeyDown` | isOctaveKeyDown | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___context.html |
+| tested | `uvi.api.getBarDuration` | getBarDuration | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___context.html |
+| tested | `uvi.api.getBeatDuration` | getBeatDuration | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___context.html |
+| tested | `uvi.api.getBeatTime` | getBeatTime | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___context.html |
+| tested | `uvi.api.getCC` | getCC | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___context.html |
+| tested | `uvi.api.getNoteDuration` | getNoteDuration | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___context.html |
+| tested | `uvi.api.getRunningBeatTime` | getRunningBeatTime | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___context.html |
+| tested | `uvi.api.getSamplingRate` | getSamplingRate | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___context.html |
+| tested | `uvi.api.getTempo` | getTempo | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___context.html |
+| tested | `uvi.api.getTime` | getTime | [uvi_lua_core.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_core.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___context.html |
+| tested | `uvi.api.getTimeSignature` | getTimeSignature | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___context.html |
+| tested | `uvi.api.isKeyDown` | isKeyDown | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___context.html |
+| tested | `uvi.api.isNoteHeld` | isNoteHeld | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___context.html |
+| tested | `uvi.api.isOctaveKeyDown` | isOctaveKeyDown | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___context.html |
 ### Conversions (4 tested, 0 done, 0 partial, 0 unseen, 0 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
-| tested | `uvi.api.beat2ms` | beat2ms | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___conversions.html |
-| tested | `uvi.api.ms2beat` | ms2beat | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___conversions.html |
-| tested | `uvi.api.ms2samples` | ms2samples | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___conversions.html |
-| tested | `uvi.api.samples2ms` | samples2ms | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___conversions.html |
+| tested | `uvi.api.beat2ms` | beat2ms | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___conversions.html |
+| tested | `uvi.api.ms2beat` | ms2beat | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___conversions.html |
+| tested | `uvi.api.ms2samples` | ms2samples | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___conversions.html |
+| tested | `uvi.api.samples2ms` | samples2ms | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___conversions.html |
 ### Element (9 tested, 0 done, 0 partial, 0 unseen, 0 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
-| tested | `uvi.api.Element.getParameter` | Element.getParameter | [edit_tab_pro_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/edit_tab_pro_proofs.rs) | #777 | 2026-12-08 | https://lua.uvi.net/class_element.html |
-| tested | `uvi.api.Element.getParameterConnections` | Element.getParameterConnections | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_element.html |
-| tested | `uvi.api.Element.hasParameter` | Element.hasParameter | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_element.html |
-| tested | `uvi.api.Element.insertEffect` | Element.insertEffect | [uvi_runtime_swap.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_runtime_swap.rs) | #361 | 2026-11-26 | https://lua.uvi.net/class_element.html |
-| tested | `uvi.api.Element.moveEffect` | Element.moveEffect | [uvi_runtime_swap.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_runtime_swap.rs) | #361 | 2026-11-26 | https://lua.uvi.net/class_element.html |
-| tested | `uvi.api.Element.parameterDefinitions` | Element.parameterDefinitions | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_element.html |
-| tested | `uvi.api.Element.removeEffect` | Element.removeEffect | [uvi_runtime_swap.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_runtime_swap.rs) | #361 | 2026-11-26 | https://lua.uvi.net/class_element.html |
-| tested | `uvi.api.Element.setParameter` | Element.setParameter | [edit_tab_pro_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/edit_tab_pro_proofs.rs) | #777 | 2026-12-08 | https://lua.uvi.net/class_element.html |
-| tested | `uvi.api.Element.synthChildren` | Element.synthChildren | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_element.html |
+| tested | `uvi.api.Element.getParameter` | Element.getParameter | [ui_and_edit_tab.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui_and_edit_tab.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_element.html |
+| tested | `uvi.api.Element.getParameterConnections` | Element.getParameterConnections | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_element.html |
+| tested | `uvi.api.Element.hasParameter` | Element.hasParameter | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_element.html |
+| tested | `uvi.api.Element.insertEffect` | Element.insertEffect | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_element.html |
+| tested | `uvi.api.Element.moveEffect` | Element.moveEffect | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_element.html |
+| tested | `uvi.api.Element.parameterDefinitions` | Element.parameterDefinitions | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_element.html |
+| tested | `uvi.api.Element.removeEffect` | Element.removeEffect | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_element.html |
+| tested | `uvi.api.Element.setParameter` | Element.setParameter | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_element.html |
+| tested | `uvi.api.Element.synthChildren` | Element.synthChildren | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_element.html |
 ### Event (1 tested, 0 done, 0 partial, 0 unseen, 0 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
-| tested | `uvi.api.Event.Type` | Event.Type | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_event.html |
+| tested | `uvi.api.Event.Type` | Event.Type | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_event.html |
 ### Event callbacks (12 tested, 0 done, 0 partial, 0 unseen, 0 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
-| tested | `uvi.api.onAfterTouch` | onAfterTouch | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1517](https://github.com/DerpcatMusic/KONTRA/pull/1517) | 2026-11-14 | https://lua.uvi.net/group___event_callbacks.html |
-| tested | `uvi.api.onController` | onController | [edit_tab_pro_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/edit_tab_pro_proofs.rs) | #777 | 2026-12-08 | https://lua.uvi.net/group___event_callbacks.html |
-| tested | `uvi.api.onEvent` | onEvent | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___event_callbacks.html |
-| tested | `uvi.api.onInit` | onInit | [pb_uvi_lua_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/pb_uvi_lua_proofs.rs) | #777 | 2026-12-08 | https://lua.uvi.net/group___event_callbacks.html |
-| tested | `uvi.api.onLoad` | onLoad | [rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/rack.rs) | [KONTRA#1128](https://github.com/DerpcatMusic/KONTRA/pull/1128) | 2026-10-29 | https://lua.uvi.net/group___event_callbacks.html |
-| tested | `uvi.api.onNote` | onNote | [pb_uvi_format_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/pb_uvi_format_proofs.rs) | #777 | 2026-12-08 | https://lua.uvi.net/group___event_callbacks.html |
-| tested | `uvi.api.onPitchBend` | onPitchBend | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1517](https://github.com/DerpcatMusic/KONTRA/pull/1517) | 2026-11-14 | https://lua.uvi.net/group___event_callbacks.html |
-| tested | `uvi.api.onPolyAfterTouch` | onPolyAfterTouch | [pb_uvi_lua_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/pb_uvi_lua_proofs.rs) | #777 | 2026-12-08 | https://lua.uvi.net/group___event_callbacks.html |
-| tested | `uvi.api.onProgramChange` | onProgramChange | [pb_uvi_lua_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/pb_uvi_lua_proofs.rs) | #777 | 2026-12-08 | https://lua.uvi.net/group___event_callbacks.html |
-| tested | `uvi.api.onRelease` | onRelease | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#849](https://github.com/DerpcatMusic/KONTRA/pull/849) | 2026-10-28 | https://lua.uvi.net/group___event_callbacks.html |
-| tested | `uvi.api.onSave` | onSave | [rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/rack.rs) | [KONTRA#1128](https://github.com/DerpcatMusic/KONTRA/pull/1128) | 2026-10-29 | https://lua.uvi.net/group___event_callbacks.html |
-| tested | `uvi.api.onTransport` | onTransport | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1517](https://github.com/DerpcatMusic/KONTRA/pull/1517) | 2026-11-14 | https://lua.uvi.net/group___event_callbacks.html |
+| tested | `uvi.api.onAfterTouch` | onAfterTouch | [uvi_lua_core.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_core.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___event_callbacks.html |
+| tested | `uvi.api.onController` | onController | [ui_and_edit_tab.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui_and_edit_tab.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___event_callbacks.html |
+| tested | `uvi.api.onEvent` | onEvent | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___event_callbacks.html |
+| tested | `uvi.api.onInit` | onInit | [rack_state_and_presets.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/rack_state_and_presets.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___event_callbacks.html |
+| tested | `uvi.api.onLoad` | onLoad | [rack_state_and_presets.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/rack_state_and_presets.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___event_callbacks.html |
+| tested | `uvi.api.onNote` | onNote | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___event_callbacks.html |
+| tested | `uvi.api.onPitchBend` | onPitchBend | [uvi_lua_core.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_core.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___event_callbacks.html |
+| tested | `uvi.api.onPolyAfterTouch` | onPolyAfterTouch | [uvi_lua_core.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_core.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___event_callbacks.html |
+| tested | `uvi.api.onProgramChange` | onProgramChange | [uvi_lua_core.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_core.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___event_callbacks.html |
+| tested | `uvi.api.onRelease` | onRelease | [uvi_lua_core.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_core.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___event_callbacks.html |
+| tested | `uvi.api.onSave` | onSave | [rack_state_and_presets.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/rack_state_and_presets.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___event_callbacks.html |
+| tested | `uvi.api.onTransport` | onTransport | [uvi_lua_core.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_core.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___event_callbacks.html |
 ### Events (3 tested, 0 done, 0 partial, 0 unseen, 0 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
-| tested | `uvi.api.playNote` | playNote | [pb_uvi_lua_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/pb_uvi_lua_proofs.rs) | #777 | 2026-12-08 | https://lua.uvi.net/group___events.html |
-| tested | `uvi.api.postEvent` | postEvent | [pb_uvi_lua_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/pb_uvi_lua_proofs.rs) | #777 | 2026-12-08 | https://lua.uvi.net/group___events.html |
-| tested | `uvi.api.releaseVoice` | releaseVoice | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1000](https://github.com/DerpcatMusic/KONTRA/pull/1000) | 2026-10-29 | https://lua.uvi.net/group___events.html |
+| tested | `uvi.api.playNote` | playNote | [uvi_lua_core.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_core.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___events.html |
+| tested | `uvi.api.postEvent` | postEvent | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___events.html |
+| tested | `uvi.api.releaseVoice` | releaseVoice | [uvi_lua_core.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_core.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___events.html |
 ### Keygroup (1 tested, 0 done, 0 partial, 0 unseen, 0 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
-| tested | `uvi.api.Keygroup.Parameters` | Keygroup.Parameters | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_keygroup.html |
+| tested | `uvi.api.Keygroup.Parameters` | Keygroup.Parameters | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_keygroup.html |
 ### MIDI (9 tested, 0 done, 0 partial, 0 unseen, 0 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
-| tested | `uvi.api.afterTouch` | afterTouch | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___m_i_d_i.html |
-| tested | `uvi.api.controlChange` | controlChange | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/group___m_i_d_i.html |
-| tested | `uvi.api.enable_data_entry_as_cc` | enable_data_entry_as_cc | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___m_i_d_i.html |
-| tested | `uvi.api.enable_nrpn_as_cc` | enable_nrpn_as_cc | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___m_i_d_i.html |
-| tested | `uvi.api.enable_rpn_as_cc` | enable_rpn_as_cc | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___m_i_d_i.html |
-| tested | `uvi.api.pitchBend` | pitchBend | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___m_i_d_i.html |
-| tested | `uvi.api.polyAfterTouch` | polyAfterTouch | [pb_uvi_lua_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/pb_uvi_lua_proofs.rs) | #777 | 2026-12-08 | https://lua.uvi.net/group___m_i_d_i.html |
-| tested | `uvi.api.postMidiEvent` | postMidiEvent | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___m_i_d_i.html |
-| tested | `uvi.api.programChange` | programChange | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___m_i_d_i.html |
+| tested | `uvi.api.afterTouch` | afterTouch | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___m_i_d_i.html |
+| tested | `uvi.api.controlChange` | controlChange | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___m_i_d_i.html |
+| tested | `uvi.api.enable_data_entry_as_cc` | enable_data_entry_as_cc | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___m_i_d_i.html |
+| tested | `uvi.api.enable_nrpn_as_cc` | enable_nrpn_as_cc | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___m_i_d_i.html |
+| tested | `uvi.api.enable_rpn_as_cc` | enable_rpn_as_cc | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___m_i_d_i.html |
+| tested | `uvi.api.pitchBend` | pitchBend | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___m_i_d_i.html |
+| tested | `uvi.api.polyAfterTouch` | polyAfterTouch | [uvi_lua_core.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_core.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___m_i_d_i.html |
+| tested | `uvi.api.postMidiEvent` | postMidiEvent | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___m_i_d_i.html |
+| tested | `uvi.api.programChange` | programChange | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___m_i_d_i.html |
 ### MidiEvent (1 tested, 0 done, 0 partial, 0 unseen, 0 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
-| tested | `uvi.api.MidiEvent.MidiEvent` | MidiEvent.MidiEvent | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_midi_event.html |
+| tested | `uvi.api.MidiEvent.MidiEvent` | MidiEvent.MidiEvent | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_midi_event.html |
 ### MidiSequence (6 tested, 0 done, 0 partial, 0 unseen, 0 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
-| tested | `uvi.api.MidiSequence.findAt` | MidiSequence.findAt | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_midi_sequence.html |
-| tested | `uvi.api.MidiSequence.findNextAt` | MidiSequence.findNextAt | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_midi_sequence.html |
-| tested | `uvi.api.MidiSequence.findPreviousAt` | MidiSequence.findPreviousAt | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_midi_sequence.html |
-| tested | `uvi.api.MidiSequence.getEvent` | MidiSequence.getEvent | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_midi_sequence.html |
-| tested | `uvi.api.MidiSequence.getNumEventsForTrack` | MidiSequence.getNumEventsForTrack | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_midi_sequence.html |
-| tested | `uvi.api.MidiSequence.insertEvent` | MidiSequence.insertEvent | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_midi_sequence.html |
+| tested | `uvi.api.MidiSequence.findAt` | MidiSequence.findAt | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_midi_sequence.html |
+| tested | `uvi.api.MidiSequence.findNextAt` | MidiSequence.findNextAt | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_midi_sequence.html |
+| tested | `uvi.api.MidiSequence.findPreviousAt` | MidiSequence.findPreviousAt | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_midi_sequence.html |
+| tested | `uvi.api.MidiSequence.getEvent` | MidiSequence.getEvent | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_midi_sequence.html |
+| tested | `uvi.api.MidiSequence.getNumEventsForTrack` | MidiSequence.getNumEventsForTrack | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_midi_sequence.html |
+| tested | `uvi.api.MidiSequence.insertEvent` | MidiSequence.insertEvent | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_midi_sequence.html |
 ### Oscillator (4 tested, 0 done, 0 partial, 0 unseen, 0 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
-| tested | `uvi.api.Oscillator.Parameters` | Oscillator.Parameters | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_oscillator.html |
-| tested | `uvi.api.Oscillator.getSliceInfo` | Oscillator.getSliceInfo | [uvi_runtime_swap.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_runtime_swap.rs) | #361 | 2026-11-26 | https://lua.uvi.net/class_oscillator.html |
-| tested | `uvi.api.Oscillator.looplabInfo` | Oscillator.looplabInfo | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_oscillator.html |
-| tested | `uvi.api.Oscillator.sampleInfo` | Oscillator.sampleInfo | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_oscillator.html |
+| tested | `uvi.api.Oscillator.Parameters` | Oscillator.Parameters | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_oscillator.html |
+| tested | `uvi.api.Oscillator.getSliceInfo` | Oscillator.getSliceInfo | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_oscillator.html |
+| tested | `uvi.api.Oscillator.looplabInfo` | Oscillator.looplabInfo | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_oscillator.html |
+| tested | `uvi.api.Oscillator.sampleInfo` | Oscillator.sampleInfo | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_oscillator.html |
 ### SampleBasedOscillator (4 tested, 0 done, 0 partial, 0 unseen, 0 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
-| tested | `uvi.api.SampleBasedOscillator.Parameters` | SampleBasedOscillator.Parameters | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_sample_based_oscillator.html |
-| tested | `uvi.api.SampleBasedOscillator.getSliceInfo` | SampleBasedOscillator.getSliceInfo | [uvi_runtime_swap.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_runtime_swap.rs) | #361 | 2026-11-26 | https://lua.uvi.net/class_sample_based_oscillator.html |
-| tested | `uvi.api.SampleBasedOscillator.looplabInfo` | SampleBasedOscillator.looplabInfo | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_sample_based_oscillator.html |
-| tested | `uvi.api.SampleBasedOscillator.sampleInfo` | SampleBasedOscillator.sampleInfo | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_sample_based_oscillator.html |
+| tested | `uvi.api.SampleBasedOscillator.Parameters` | SampleBasedOscillator.Parameters | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_sample_based_oscillator.html |
+| tested | `uvi.api.SampleBasedOscillator.getSliceInfo` | SampleBasedOscillator.getSliceInfo | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_sample_based_oscillator.html |
+| tested | `uvi.api.SampleBasedOscillator.looplabInfo` | SampleBasedOscillator.looplabInfo | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_sample_based_oscillator.html |
+| tested | `uvi.api.SampleBasedOscillator.sampleInfo` | SampleBasedOscillator.sampleInfo | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_sample_based_oscillator.html |
 ### SampleMappingOscillator (10 tested, 0 done, 0 partial, 0 unseen, 0 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
-| tested | `uvi.api.SampleMappingOscillator.Parameters` | SampleMappingOscillator.Parameters | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_sample_mapping_oscillator.html |
-| tested | `uvi.api.SampleMappingOscillator.getLoadingStatus` | SampleMappingOscillator.getLoadingStatus | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_sample_mapping_oscillator.html |
-| tested | `uvi.api.SampleMappingOscillator.getNumZones` | SampleMappingOscillator.getNumZones | [uvi_runtime_swap.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_runtime_swap.rs) | #361 | 2026-11-26 | https://lua.uvi.net/class_sample_mapping_oscillator.html |
-| tested | `uvi.api.SampleMappingOscillator.getSliceInfo` | SampleMappingOscillator.getSliceInfo | [uvi_runtime_swap.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_runtime_swap.rs) | #361 | 2026-11-26 | https://lua.uvi.net/class_sample_mapping_oscillator.html |
-| tested | `uvi.api.SampleMappingOscillator.loadMapping` | SampleMappingOscillator.loadMapping | [uvi_runtime_swap.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_runtime_swap.rs) | #361 | 2026-11-26 | https://lua.uvi.net/class_sample_mapping_oscillator.html |
-| tested | `uvi.api.SampleMappingOscillator.looplabInfo` | SampleMappingOscillator.looplabInfo | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_sample_mapping_oscillator.html |
-| tested | `uvi.api.SampleMappingOscillator.purgeZones` | SampleMappingOscillator.purgeZones | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_sample_mapping_oscillator.html |
-| tested | `uvi.api.SampleMappingOscillator.sampleInfo` | SampleMappingOscillator.sampleInfo | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_sample_mapping_oscillator.html |
-| tested | `uvi.api.SampleMappingOscillator.unpurgeZones` | SampleMappingOscillator.unpurgeZones | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_sample_mapping_oscillator.html |
-| tested | `uvi.api.SampleMappingOscillator.waitForLoading` | SampleMappingOscillator.waitForLoading | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_sample_mapping_oscillator.html |
+| tested | `uvi.api.SampleMappingOscillator.Parameters` | SampleMappingOscillator.Parameters | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_sample_mapping_oscillator.html |
+| tested | `uvi.api.SampleMappingOscillator.getLoadingStatus` | SampleMappingOscillator.getLoadingStatus | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_sample_mapping_oscillator.html |
+| tested | `uvi.api.SampleMappingOscillator.getNumZones` | SampleMappingOscillator.getNumZones | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_sample_mapping_oscillator.html |
+| tested | `uvi.api.SampleMappingOscillator.getSliceInfo` | SampleMappingOscillator.getSliceInfo | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_sample_mapping_oscillator.html |
+| tested | `uvi.api.SampleMappingOscillator.loadMapping` | SampleMappingOscillator.loadMapping | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_sample_mapping_oscillator.html |
+| tested | `uvi.api.SampleMappingOscillator.looplabInfo` | SampleMappingOscillator.looplabInfo | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_sample_mapping_oscillator.html |
+| tested | `uvi.api.SampleMappingOscillator.purgeZones` | SampleMappingOscillator.purgeZones | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_sample_mapping_oscillator.html |
+| tested | `uvi.api.SampleMappingOscillator.sampleInfo` | SampleMappingOscillator.sampleInfo | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_sample_mapping_oscillator.html |
+| tested | `uvi.api.SampleMappingOscillator.unpurgeZones` | SampleMappingOscillator.unpurgeZones | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_sample_mapping_oscillator.html |
+| tested | `uvi.api.SampleMappingOscillator.waitForLoading` | SampleMappingOscillator.waitForLoading | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_sample_mapping_oscillator.html |
 ### SamplePlayer (4 tested, 0 done, 0 partial, 0 unseen, 0 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
-| tested | `uvi.api.SamplePlayer.Parameters` | SamplePlayer.Parameters | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_sample_player.html |
-| tested | `uvi.api.SamplePlayer.getSliceInfo` | SamplePlayer.getSliceInfo | [uvi_runtime_swap.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_runtime_swap.rs) | #361 | 2026-11-26 | https://lua.uvi.net/class_sample_player.html |
-| tested | `uvi.api.SamplePlayer.looplabInfo` | SamplePlayer.looplabInfo | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_sample_player.html |
-| tested | `uvi.api.SamplePlayer.sampleInfo` | SamplePlayer.sampleInfo | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_sample_player.html |
+| tested | `uvi.api.SamplePlayer.Parameters` | SamplePlayer.Parameters | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_sample_player.html |
+| tested | `uvi.api.SamplePlayer.getSliceInfo` | SamplePlayer.getSliceInfo | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_sample_player.html |
+| tested | `uvi.api.SamplePlayer.looplabInfo` | SamplePlayer.looplabInfo | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_sample_player.html |
+| tested | `uvi.api.SamplePlayer.sampleInfo` | SamplePlayer.sampleInfo | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_sample_player.html |
 ### SampledReverb (1 tested, 0 done, 0 partial, 0 unseen, 0 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
-| tested | `uvi.api.SampledReverb.loadImpulse` | SampledReverb.loadImpulse | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#1572](https://github.com/DerpcatMusic/KONTRA/pull/1572) | 2026-11-15 | https://lua.uvi.net/class_sampled_reverb.html |
+| tested | `uvi.api.SampledReverb.loadImpulse` | SampledReverb.loadImpulse | [ksp_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_dsp_parity.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_sampled_reverb.html |
 ### Time (5 tested, 0 done, 0 partial, 0 unseen, 0 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
-| tested | `uvi.api.run` | run | [ksp_conformance.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_conformance.rs) | #212 | 2026-11-25 | https://lua.uvi.net/group___time.html |
-| tested | `uvi.api.spawn` | spawn | [rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/rack.rs) | [KONTRA#969](https://github.com/DerpcatMusic/KONTRA/pull/969) | 2026-10-29 | https://lua.uvi.net/group___time.html |
-| tested | `uvi.api.wait` | wait | [ksp_runtime_correctness.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_runtime_correctness.rs) | #353 | 2026-11-26 | https://lua.uvi.net/group___time.html |
-| tested | `uvi.api.waitBeat` | waitBeat | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___time.html |
-| tested | `uvi.api.waitForRelease` | waitForRelease | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | #342 | 2026-11-25 | https://lua.uvi.net/group___time.html |
+| tested | `uvi.api.run` | run | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___time.html |
+| tested | `uvi.api.spawn` | spawn | [rack_routing_and_audio.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/rack_routing_and_audio.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___time.html |
+| tested | `uvi.api.wait` | wait | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___time.html |
+| tested | `uvi.api.waitBeat` | waitBeat | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___time.html |
+| tested | `uvi.api.waitForRelease` | waitForRelease | [uvi_lua_core.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_core.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___time.html |
 ### Voice (11 tested, 0 done, 0 partial, 0 unseen, 0 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
-| tested | `uvi.api.changePan` | changePan | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___voice.html |
-| tested | `uvi.api.changeTune` | changeTune | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___voice.html |
-| tested | `uvi.api.changeVolume` | changeVolume | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___voice.html |
-| tested | `uvi.api.changeVolumedB` | changeVolumedB | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___voice.html |
-| tested | `uvi.api.fade` | fade | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/group___voice.html |
-| tested | `uvi.api.fade2` | fade2 | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___voice.html |
-| tested | `uvi.api.fadein` | fadein | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  |  | https://lua.uvi.net/group___voice.html |
-| tested | `uvi.api.fadeout` | fadeout | [pb_uvi_lua_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/pb_uvi_lua_proofs.rs) | #777 | 2026-12-08 | https://lua.uvi.net/group___voice.html |
-| tested | `uvi.api.sendScriptModulation` | sendScriptModulation | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#849](https://github.com/DerpcatMusic/KONTRA/pull/849) | 2026-10-28 | https://lua.uvi.net/group___voice.html |
-| tested | `uvi.api.sendScriptModulation2` | sendScriptModulation2 | [script.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/script.rs) | [KONTRA#849](https://github.com/DerpcatMusic/KONTRA/pull/849) | 2026-10-28 | https://lua.uvi.net/group___voice.html |
-| tested | `uvi.api.setSampleOffset` | setSampleOffset | [w4_uvi_lua_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w4_uvi_lua_parity.rs) |  | 2026-12-13 | https://lua.uvi.net/group___voice.html |
+| tested | `uvi.api.changePan` | changePan | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___voice.html |
+| tested | `uvi.api.changeTune` | changeTune | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___voice.html |
+| tested | `uvi.api.changeVolume` | changeVolume | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___voice.html |
+| tested | `uvi.api.changeVolumedB` | changeVolumedB | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___voice.html |
+| tested | `uvi.api.fade` | fade | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___voice.html |
+| tested | `uvi.api.fade2` | fade2 | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___voice.html |
+| tested | `uvi.api.fadein` | fadein | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___voice.html |
+| tested | `uvi.api.fadeout` | fadeout | [uvi_lua_core.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_core.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___voice.html |
+| tested | `uvi.api.sendScriptModulation` | sendScriptModulation | [uvi_lua_core.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_core.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___voice.html |
+| tested | `uvi.api.sendScriptModulation2` | sendScriptModulation2 | [uvi_lua_core.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_core.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___voice.html |
+| tested | `uvi.api.setSampleOffset` | setSampleOffset | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/group___voice.html |
 
 ## Instrument panels: widgets
 
@@ -2809,22 +2809,22 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
-| tested | `uvi.ui.AudioMeter.AudioMeter` | AudioMeter.AudioMeter | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_audio_meter.html |
+| tested | `uvi.ui.AudioMeter.AudioMeter` | AudioMeter.AudioMeter | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_audio_meter.html |
 | done | `uvi.ui.AudioMeter.backgroundColour` | AudioMeter.backgroundColour | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_audio_meter.html |
 | done | `uvi.ui.AudioMeter.foregroundColour` | AudioMeter.foregroundColour | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_audio_meter.html |
 | done | `uvi.ui.AudioMeter.overColour` | AudioMeter.overColour | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_audio_meter.html |
-| tested | `uvi.ui.AudioMeter.setLottieAnimation` | AudioMeter.setLottieAnimation | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_audio_meter.html |
+| tested | `uvi.ui.AudioMeter.setLottieAnimation` | AudioMeter.setLottieAnimation | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_audio_meter.html |
 | done | `uvi.ui.AudioMeter.setStripImage` | AudioMeter.setStripImage | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_audio_meter.html |
 | done | `uvi.ui.AudioMeter.textColour` | AudioMeter.textColour | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_audio_meter.html |
 ### Button (2 tested, 9 done, 0 partial, 0 unseen, 0 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
-| tested | `uvi.ui.Button.Button` | Button.Button | [uvi_runtime_swap.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_runtime_swap.rs) | #361 | 2026-11-26 | https://lua.uvi.net/class_button.html |
+| tested | `uvi.ui.Button.Button` | Button.Button | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_button.html |
 | done | `uvi.ui.Button.backgroundColourOff` | Button.backgroundColourOff | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_button.html |
 | done | `uvi.ui.Button.backgroundColourOn` | Button.backgroundColourOn | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_button.html |
 | done | `uvi.ui.Button.dragAndDropText` | Button.dragAndDropText | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_button.html |
-| tested | `uvi.ui.Button.push` | Button.push | [console_mixer.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/console_mixer.rs) |  | 2026-12-14 | https://lua.uvi.net/class_button.html |
+| tested | `uvi.ui.Button.push` | Button.push | [formats.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/formats.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_button.html |
 | done | `uvi.ui.Button.setLottieAnimation` | Button.setLottieAnimation | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_button.html |
 | done | `uvi.ui.Button.setStripImage` | Button.setStripImage | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_button.html |
 | done | `uvi.ui.Button.stripImage` | Button.stripImage | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_button.html |
@@ -2835,7 +2835,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
-| tested | `uvi.ui.DnDArea.DnDArea` | DnDArea.DnDArea | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_dn_d_area.html |
+| tested | `uvi.ui.DnDArea.DnDArea` | DnDArea.DnDArea | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_dn_d_area.html |
 | done | `uvi.ui.DnDArea.backgroundColour` | DnDArea.backgroundColour | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_dn_d_area.html |
 | done | `uvi.ui.DnDArea.droppingColour` | DnDArea.droppingColour | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_dn_d_area.html |
 ### FileFormat (0 tested, 1 done, 0 partial, 0 unseen, 0 missing)
@@ -2847,7 +2847,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
-| tested | `uvi.ui.FileSelector.FileSelector` | FileSelector.FileSelector | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_file_selector.html |
+| tested | `uvi.ui.FileSelector.FileSelector` | FileSelector.FileSelector | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_file_selector.html |
 | done | `uvi.ui.FileSelector.arrowColour` | FileSelector.arrowColour | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_file_selector.html |
 | done | `uvi.ui.FileSelector.backgroundColour` | FileSelector.backgroundColour | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_file_selector.html |
 | done | `uvi.ui.FileSelector.highlightColour` | FileSelector.highlightColour | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_file_selector.html |
@@ -2859,23 +2859,23 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
-| tested | `uvi.ui.Image.Image` | Image.Image | [w3_ksp_recall_midi_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_ksp_recall_midi_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_image.html |
+| tested | `uvi.ui.Image.Image` | Image.Image | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_image.html |
 ### Knob (2 tested, 5 done, 0 partial, 0 unseen, 0 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
-| tested | `uvi.ui.Knob.Knob` | Knob.Knob | [pb_uvi_format_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/pb_uvi_format_proofs.rs) | #777 | 2026-12-08 | https://lua.uvi.net/class_knob.html |
+| tested | `uvi.ui.Knob.Knob` | Knob.Knob | [formats.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/formats.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_knob.html |
 | done | `uvi.ui.Knob.fillColour` | Knob.fillColour | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_knob.html |
 | done | `uvi.ui.Knob.outlineColour` | Knob.outlineColour | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_knob.html |
 | done | `uvi.ui.Knob.setLottieAnimation` | Knob.setLottieAnimation | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_knob.html |
 | done | `uvi.ui.Knob.setRange` | Knob.setRange | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_knob.html |
 | done | `uvi.ui.Knob.setStripImage` | Knob.setStripImage | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_knob.html |
-| tested | `uvi.ui.Knob.setValue` | Knob.setValue | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_knob.html |
+| tested | `uvi.ui.Knob.setValue` | Knob.setValue | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_knob.html |
 ### Label (1 tested, 6 done, 0 partial, 0 unseen, 0 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
-| tested | `uvi.ui.Label.Label` | Label.Label | [pb_uvi_format_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/pb_uvi_format_proofs.rs) | #777 | 2026-12-08 | https://lua.uvi.net/class_label.html |
+| tested | `uvi.ui.Label.Label` | Label.Label | [ui_and_edit_tab.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui_and_edit_tab.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_label.html |
 | done | `uvi.ui.Label.backgroundColour` | Label.backgroundColour | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_label.html |
 | done | `uvi.ui.Label.backgroundColourWhenEditing` | Label.backgroundColourWhenEditing | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_label.html |
 | done | `uvi.ui.Label.editable` | Label.editable | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_label.html |
@@ -2891,7 +2891,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
-| tested | `uvi.ui.Menu.Menu` | Menu.Menu | [ui.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui.rs) | [KONTRA#905](https://github.com/DerpcatMusic/KONTRA/pull/905) | 2026-10-28 | https://lua.uvi.net/class_menu.html |
+| tested | `uvi.ui.Menu.Menu` | Menu.Menu | [ui_and_edit_tab.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui_and_edit_tab.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_menu.html |
 | done | `uvi.ui.Menu.addItem` | Menu.addItem | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_menu.html |
 | done | `uvi.ui.Menu.arrowColour` | Menu.arrowColour | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_menu.html |
 | done | `uvi.ui.Menu.backgroundColour` | Menu.backgroundColour | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_menu.html |
@@ -2911,7 +2911,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
-| tested | `uvi.ui.MultiStateButton.MultiStateButton` | MultiStateButton.MultiStateButton | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_multi_state_button.html |
+| tested | `uvi.ui.MultiStateButton.MultiStateButton` | MultiStateButton.MultiStateButton | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_multi_state_button.html |
 | done | `uvi.ui.MultiStateButton.addItem` | MultiStateButton.addItem | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_multi_state_button.html |
 | done | `uvi.ui.MultiStateButton.backgroundColour` | MultiStateButton.backgroundColour | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_multi_state_button.html |
 | done | `uvi.ui.MultiStateButton.getText` | MultiStateButton.getText | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_multi_state_button.html |
@@ -2922,7 +2922,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
-| tested | `uvi.ui.NumBox.NumBox` | NumBox.NumBox | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_num_box.html |
+| tested | `uvi.ui.NumBox.NumBox` | NumBox.NumBox | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_num_box.html |
 | done | `uvi.ui.NumBox.backgroundColour` | NumBox.backgroundColour | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_num_box.html |
 | done | `uvi.ui.NumBox.minimumHorizontalScale` | NumBox.minimumHorizontalScale | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_num_box.html |
 | done | `uvi.ui.NumBox.setRange` | NumBox.setRange | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_num_box.html |
@@ -2932,11 +2932,11 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
-| tested | `uvi.ui.OnOffButton.OnOffButton` | OnOffButton.OnOffButton | [pb_uvi_format_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/pb_uvi_format_proofs.rs) | #777 | 2026-12-08 | https://lua.uvi.net/class_on_off_button.html |
+| tested | `uvi.ui.OnOffButton.OnOffButton` | OnOffButton.OnOffButton | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_on_off_button.html |
 | done | `uvi.ui.OnOffButton.backgroundColourOff` | OnOffButton.backgroundColourOff | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_on_off_button.html |
 | done | `uvi.ui.OnOffButton.backgroundColourOn` | OnOffButton.backgroundColourOn | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_on_off_button.html |
-| tested | `uvi.ui.OnOffButton.setLottieAnimation` | OnOffButton.setLottieAnimation | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_on_off_button.html |
-| tested | `uvi.ui.OnOffButton.setStripImage` | OnOffButton.setStripImage | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_on_off_button.html |
+| tested | `uvi.ui.OnOffButton.setLottieAnimation` | OnOffButton.setLottieAnimation | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_on_off_button.html |
+| tested | `uvi.ui.OnOffButton.setStripImage` | OnOffButton.setStripImage | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_on_off_button.html |
 | done | `uvi.ui.OnOffButton.setValue` | OnOffButton.setValue | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_on_off_button.html |
 | done | `uvi.ui.OnOffButton.stripImage` | OnOffButton.stripImage | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_on_off_button.html |
 | done | `uvi.ui.OnOffButton.textColourOff` | OnOffButton.textColourOff | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_on_off_button.html |
@@ -2946,52 +2946,52 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
-| tested | `uvi.ui.Panel.Panel` | Panel.Panel | [ui.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui.rs) | [KONTRA#905](https://github.com/DerpcatMusic/KONTRA/pull/905) | 2026-10-28 | https://lua.uvi.net/class_panel.html |
+| tested | `uvi.ui.Panel.Panel` | Panel.Panel | [ui_and_edit_tab.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui_and_edit_tab.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_panel.html |
 | done | `uvi.ui.Panel.backgroundColour` | Panel.backgroundColour | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_panel.html |
 ### ParamKnob (4 tested, 1 done, 0 partial, 0 unseen, 0 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
-| tested | `uvi.ui.ParamKnob.ParamKnob` | ParamKnob.ParamKnob | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_param_knob.html |
-| tested | `uvi.ui.ParamKnob.bind` | ParamKnob.bind | [edit_tab_pro_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/edit_tab_pro_proofs.rs) | #777 | 2026-12-08 | https://lua.uvi.net/class_param_knob.html |
-| tested | `uvi.ui.ParamKnob.setLottieAnimation` | ParamKnob.setLottieAnimation | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_param_knob.html |
+| tested | `uvi.ui.ParamKnob.ParamKnob` | ParamKnob.ParamKnob | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_param_knob.html |
+| tested | `uvi.ui.ParamKnob.bind` | ParamKnob.bind | [ui_and_edit_tab.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui_and_edit_tab.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_param_knob.html |
+| tested | `uvi.ui.ParamKnob.setLottieAnimation` | ParamKnob.setLottieAnimation | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_param_knob.html |
 | done | `uvi.ui.ParamKnob.setRange` | ParamKnob.setRange | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_param_knob.html |
-| tested | `uvi.ui.ParamKnob.setStripImage` | ParamKnob.setStripImage | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_param_knob.html |
+| tested | `uvi.ui.ParamKnob.setStripImage` | ParamKnob.setStripImage | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_param_knob.html |
 ### ParamMenu (2 tested, 0 done, 0 partial, 0 unseen, 0 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
-| tested | `uvi.ui.ParamMenu.ParamMenu` | ParamMenu.ParamMenu | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_param_menu.html |
-| tested | `uvi.ui.ParamMenu.bind` | ParamMenu.bind | [edit_tab_pro_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/edit_tab_pro_proofs.rs) | #777 | 2026-12-08 | https://lua.uvi.net/class_param_menu.html |
+| tested | `uvi.ui.ParamMenu.ParamMenu` | ParamMenu.ParamMenu | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_param_menu.html |
+| tested | `uvi.ui.ParamMenu.bind` | ParamMenu.bind | [ui_and_edit_tab.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui_and_edit_tab.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_param_menu.html |
 ### ParamNumBox (2 tested, 0 done, 0 partial, 0 unseen, 0 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
-| tested | `uvi.ui.ParamNumBox.ParamNumBox` | ParamNumBox.ParamNumBox | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_param_num_box.html |
-| tested | `uvi.ui.ParamNumBox.bind` | ParamNumBox.bind | [edit_tab_pro_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/edit_tab_pro_proofs.rs) | #777 | 2026-12-08 | https://lua.uvi.net/class_param_num_box.html |
+| tested | `uvi.ui.ParamNumBox.ParamNumBox` | ParamNumBox.ParamNumBox | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_param_num_box.html |
+| tested | `uvi.ui.ParamNumBox.bind` | ParamNumBox.bind | [ui_and_edit_tab.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui_and_edit_tab.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_param_num_box.html |
 ### ParamOnOffButton (5 tested, 0 done, 0 partial, 0 unseen, 0 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
-| tested | `uvi.ui.ParamOnOffButton.ParamOnOffButton` | ParamOnOffButton.ParamOnOffButton | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_param_on_off_button.html |
-| tested | `uvi.ui.ParamOnOffButton.bind` | ParamOnOffButton.bind | [edit_tab_pro_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/edit_tab_pro_proofs.rs) | #777 | 2026-12-08 | https://lua.uvi.net/class_param_on_off_button.html |
-| tested | `uvi.ui.ParamOnOffButton.setLottieAnimation` | ParamOnOffButton.setLottieAnimation | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_param_on_off_button.html |
-| tested | `uvi.ui.ParamOnOffButton.setStripImage` | ParamOnOffButton.setStripImage | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_param_on_off_button.html |
-| tested | `uvi.ui.ParamOnOffButton.stripImage` | ParamOnOffButton.stripImage | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_param_on_off_button.html |
+| tested | `uvi.ui.ParamOnOffButton.ParamOnOffButton` | ParamOnOffButton.ParamOnOffButton | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_param_on_off_button.html |
+| tested | `uvi.ui.ParamOnOffButton.bind` | ParamOnOffButton.bind | [ui_and_edit_tab.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui_and_edit_tab.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_param_on_off_button.html |
+| tested | `uvi.ui.ParamOnOffButton.setLottieAnimation` | ParamOnOffButton.setLottieAnimation | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_param_on_off_button.html |
+| tested | `uvi.ui.ParamOnOffButton.setStripImage` | ParamOnOffButton.setStripImage | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_param_on_off_button.html |
+| tested | `uvi.ui.ParamOnOffButton.stripImage` | ParamOnOffButton.stripImage | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_param_on_off_button.html |
 ### ParamSlider (5 tested, 0 done, 0 partial, 0 unseen, 0 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
-| tested | `uvi.ui.ParamSlider.ParamSlider` | ParamSlider.ParamSlider | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_param_slider.html |
-| tested | `uvi.ui.ParamSlider.bind` | ParamSlider.bind | [edit_tab_pro_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/edit_tab_pro_proofs.rs) | #777 | 2026-12-08 | https://lua.uvi.net/class_param_slider.html |
-| tested | `uvi.ui.ParamSlider.setLottieAnimation` | ParamSlider.setLottieAnimation | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_param_slider.html |
-| tested | `uvi.ui.ParamSlider.setRange` | ParamSlider.setRange | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_param_slider.html |
-| tested | `uvi.ui.ParamSlider.setStripImage` | ParamSlider.setStripImage | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_param_slider.html |
+| tested | `uvi.ui.ParamSlider.ParamSlider` | ParamSlider.ParamSlider | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_param_slider.html |
+| tested | `uvi.ui.ParamSlider.bind` | ParamSlider.bind | [ui_and_edit_tab.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui_and_edit_tab.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_param_slider.html |
+| tested | `uvi.ui.ParamSlider.setLottieAnimation` | ParamSlider.setLottieAnimation | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_param_slider.html |
+| tested | `uvi.ui.ParamSlider.setRange` | ParamSlider.setRange | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_param_slider.html |
+| tested | `uvi.ui.ParamSlider.setStripImage` | ParamSlider.setStripImage | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_param_slider.html |
 ### ParameterValue (1 tested, 2 done, 0 partial, 0 unseen, 0 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
-| tested | `uvi.ui.ParameterValue.ParameterValue` | ParameterValue.ParameterValue | [edit_tab_pro_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/edit_tab_pro_proofs.rs) | #777 | 2026-12-08 | https://lua.uvi.net/class_parameter_value.html |
+| tested | `uvi.ui.ParameterValue.ParameterValue` | ParameterValue.ParameterValue | [ui_and_edit_tab.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui_and_edit_tab.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_parameter_value.html |
 | done | `uvi.ui.ParameterValue.bind` | ParameterValue.bind | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_parameter_value.html |
 | done | `uvi.ui.ParameterValue.toString` | ParameterValue.toString | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_parameter_value.html |
 ### RectanglePlacement (0 tested, 1 done, 0 partial, 0 unseen, 0 missing)
@@ -3003,17 +3003,17 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
-| tested | `uvi.ui.SVG.SVG` | SVG.SVG | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_s_v_g.html |
+| tested | `uvi.ui.SVG.SVG` | SVG.SVG | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_s_v_g.html |
 ### Slider (3 tested, 6 done, 0 partial, 0 unseen, 0 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
-| tested | `uvi.ui.Slider.Slider` | Slider.Slider | [ksp_runtime_correctness.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_runtime_correctness.rs) | #353 | 2026-11-26 | https://lua.uvi.net/class_slider.html |
+| tested | `uvi.ui.Slider.Slider` | Slider.Slider | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_slider.html |
 | done | `uvi.ui.Slider.backgroundColour` | Slider.backgroundColour | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_slider.html |
 | done | `uvi.ui.Slider.fillColour` | Slider.fillColour | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_slider.html |
-| tested | `uvi.ui.Slider.setLottieAnimation` | Slider.setLottieAnimation | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_slider.html |
+| tested | `uvi.ui.Slider.setLottieAnimation` | Slider.setLottieAnimation | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_slider.html |
 | done | `uvi.ui.Slider.setRange` | Slider.setRange | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_slider.html |
-| tested | `uvi.ui.Slider.setStripImage` | Slider.setStripImage | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_slider.html |
+| tested | `uvi.ui.Slider.setStripImage` | Slider.setStripImage | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_slider.html |
 | done | `uvi.ui.Slider.setValue` | Slider.setValue | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_slider.html |
 | done | `uvi.ui.Slider.thumbColour` | Slider.thumbColour | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_slider.html |
 | done | `uvi.ui.Slider.trackColour` | Slider.trackColour | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_slider.html |
@@ -3021,9 +3021,9 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
-| tested | `uvi.ui.Table.Table` | Table.Table | [pb_uvi_lua_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/pb_uvi_lua_proofs.rs) | #777 | 2026-12-08 | https://lua.uvi.net/class_table.html |
+| tested | `uvi.ui.Table.Table` | Table.Table | [ui_and_edit_tab.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui_and_edit_tab.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_table.html |
 | done | `uvi.ui.Table.backgroundColour` | Table.backgroundColour | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_table.html |
-| tested | `uvi.ui.Table.getValue` | Table.getValue | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_table.html |
+| tested | `uvi.ui.Table.getValue` | Table.getValue | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_table.html |
 | done | `uvi.ui.Table.innerEdgeColour` | Table.innerEdgeColour | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_table.html |
 | done | `uvi.ui.Table.setRange` | Table.setRange | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_table.html |
 | done | `uvi.ui.Table.setValue` | Table.setValue | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_table.html |
@@ -3049,7 +3049,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
-| tested | `uvi.ui.Viewport.Viewport` | Viewport.Viewport | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_viewport.html |
+| tested | `uvi.ui.Viewport.Viewport` | Viewport.Viewport | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_viewport.html |
 | done | `uvi.ui.Viewport.scrollBarBackgroundColour` | Viewport.scrollBarBackgroundColour | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_viewport.html |
 | done | `uvi.ui.Viewport.scrollBarThumbColour` | Viewport.scrollBarThumbColour | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_viewport.html |
 | done | `uvi.ui.Viewport.scrollBarTrackColour` | Viewport.scrollBarTrackColour | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_viewport.html |
@@ -3057,7 +3057,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
-| tested | `uvi.ui.WaveView.WaveView` | WaveView.WaveView | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_wave_view.html |
+| tested | `uvi.ui.WaveView.WaveView` | WaveView.WaveView | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_wave_view.html |
 | done | `uvi.ui.WaveView.axisColour` | WaveView.axisColour | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_wave_view.html |
 | done | `uvi.ui.WaveView.channelSeparatorColour` | WaveView.channelSeparatorColour | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_wave_view.html |
 | done | `uvi.ui.WaveView.hiWaveColour` | WaveView.hiWaveColour | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_wave_view.html |
@@ -3071,7 +3071,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
-| tested | `uvi.ui.Widget.changed` | Widget.changed | [edit_tab_pro_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/edit_tab_pro_proofs.rs) | #777 | 2026-12-08 | https://lua.uvi.net/class_widget.html |
+| tested | `uvi.ui.Widget.changed` | Widget.changed | [ui_and_edit_tab.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui_and_edit_tab.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_widget.html |
 | done | `uvi.ui.Widget.displayText` | Widget.displayText | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_widget.html |
 | done | `uvi.ui.Widget.interceptsMouseClicks` | Widget.interceptsMouseClicks | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_widget.html |
 | done | `uvi.ui.Widget.persistent` | Widget.persistent | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_widget.html |
@@ -3079,7 +3079,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
-| tested | `uvi.ui.XY.XY` | XY.XY | [w3_uvi_lua_behavioral_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/w3_uvi_lua_behavioral_proofs.rs) | #936 | 2026-12-18 | https://lua.uvi.net/class_x_y.html |
+| tested | `uvi.ui.XY.XY` | XY.XY | [uvi_lua_rack.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/uvi_lua_rack.rs) | #1162 | 2026-12-25 | https://lua.uvi.net/class_x_y.html |
 | done | `uvi.ui.XY.backgroundColour` | XY.backgroundColour | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_x_y.html |
 | done | `uvi.ui.XY.canOnlyDragHandle` | XY.canOnlyDragHandle | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_x_y.html |
 | done | `uvi.ui.XY.handleColour` | XY.handleColour | [probe.expected](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/script/lua/tests/uvi_ui/probe.expected) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/class_x_y.html |
@@ -3115,7 +3115,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | tested | `uvi.dsp.SampledReverb.ir` | IReverb: in IR | [ignored.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/ignored.rs) | #777 | 2026-12-08 | https://lua.uvi.net/_elements.html#SampledReverb |
 | done | `uvi.dsp.SampledReverb.driven` | IReverb: driven | [uvi-elements.tsv](https://github.com/DerpcatMusic/KONTRA/blob/main/docs/parity/snapshots/uvi-elements.tsv) | [KONTRA#64](https://github.com/DerpcatMusic/KONTRA/pull/64) | 2026-10-14 | mapped; runtime-consumed |
 | missing | `uvi.dsp.SampledReverb.measured` | IReverb: output vs oracle |  |  |  | no UVI oracle in the repo yet |
-### delay (1 tested, 11 done, 0 partial, 0 unseen, 6 missing)
+### delay (0 tested, 12 done, 0 partial, 0 unseen, 6 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
@@ -3134,10 +3134,10 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | done | `uvi.dsp.TapeEcho.ir` | Tape Echo: in IR | [time.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/models/time.rs) |  |  | https://lua.uvi.net/_elements.html#TapeEcho |
 | done | `uvi.dsp.TapeEcho.driven` | Tape Echo: driven | [uvi-elements.tsv](https://github.com/DerpcatMusic/KONTRA/blob/main/docs/parity/snapshots/uvi-elements.tsv) |  |  | mapped |
 | missing | `uvi.dsp.TapeEcho.measured` | Tape Echo: output vs oracle |  |  |  | no UVI oracle in the repo yet |
-| tested | `uvi.dsp.TrackDelay.ir` | Track Delay: in IR | [models.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/models.rs) | #777 | 2026-12-08 | https://lua.uvi.net/_elements.html#TrackDelay |
+| done | `uvi.dsp.TrackDelay.ir` | Track Delay: in IR | [models.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/models.rs) | #777 | 2026-12-08 | https://lua.uvi.net/_elements.html#TrackDelay |
 | done | `uvi.dsp.TrackDelay.driven` | Track Delay: driven | [uvi-elements.tsv](https://github.com/DerpcatMusic/KONTRA/blob/main/docs/parity/snapshots/uvi-elements.tsv) | [KONTRA#64](https://github.com/DerpcatMusic/KONTRA/pull/64) | 2026-10-14 | mapped + ignored/unsupported |
 | missing | `uvi.dsp.TrackDelay.measured` | Track Delay: output vs oracle |  |  |  | no UVI oracle in the repo yet |
-### distortion (2 tested, 22 done, 0 partial, 0 unseen, 12 missing)
+### distortion (1 tested, 23 done, 0 partial, 0 unseen, 12 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
@@ -3174,7 +3174,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | done | `uvi.dsp.TSDrive.ir` | TS Overdrive: in IR | [drives.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/models/drives.rs) |  |  | https://lua.uvi.net/_elements.html#TSDrive |
 | done | `uvi.dsp.TSDrive.driven` | TS Overdrive: driven | [uvi-elements.tsv](https://github.com/DerpcatMusic/KONTRA/blob/main/docs/parity/snapshots/uvi-elements.tsv) |  |  | mapped |
 | missing | `uvi.dsp.TSDrive.measured` | TS Overdrive: output vs oracle |  |  |  | no UVI oracle in the repo yet |
-| tested | `uvi.dsp.WaveShaper.ir` | Wave Shaper: in IR | [shaper.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/models/shaper.rs) | #200 | 2026-11-25 | https://lua.uvi.net/_elements.html#WaveShaper |
+| done | `uvi.dsp.WaveShaper.ir` | Wave Shaper: in IR | [shaper.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/models/shaper.rs) | #200 | 2026-11-25 | https://lua.uvi.net/_elements.html#WaveShaper |
 | done | `uvi.dsp.WaveShaper.driven` | Wave Shaper: driven | [uvi-elements.tsv](https://github.com/DerpcatMusic/KONTRA/blob/main/docs/parity/snapshots/uvi-elements.tsv) | [KONTRA#64](https://github.com/DerpcatMusic/KONTRA/pull/64) | 2026-10-14 | mapped + ignored/unsupported |
 | missing | `uvi.dsp.WaveShaper.measured` | Wave Shaper: output vs oracle |  |  |  | no UVI oracle in the repo yet |
 ### dynamics (0 tested, 18 done, 0 partial, 0 unseen, 9 missing)
@@ -3208,17 +3208,17 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | done | `uvi.dsp.ThreeBandLimiter.ir` | 3 Band Limiter: in IR | [dynamics.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/models/dynamics.rs) |  |  | https://lua.uvi.net/_elements.html#ThreeBandLimiter |
 | done | `uvi.dsp.ThreeBandLimiter.driven` | 3 Band Limiter: driven | [uvi-elements.tsv](https://github.com/DerpcatMusic/KONTRA/blob/main/docs/parity/snapshots/uvi-elements.tsv) |  |  | mapped |
 | missing | `uvi.dsp.ThreeBandLimiter.measured` | 3 Band Limiter: output vs oracle |  |  |  | no UVI oracle in the repo yet |
-### event processor (3 tested, 7 done, 0 partial, 0 unseen, 5 missing)
+### event processor (1 tested, 9 done, 0 partial, 0 unseen, 5 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
-| tested | `uvi.dsp.Arpeggiator.ir` | Arpeggiator: in IR | [event_proc.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/event_proc.rs) | #777 | 2026-12-08 | https://lua.uvi.net/_elements.html#Arpeggiator |
+| done | `uvi.dsp.Arpeggiator.ir` | Arpeggiator: in IR | [event_proc.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/event_proc.rs) | #777 | 2026-12-08 | https://lua.uvi.net/_elements.html#Arpeggiator |
 | done | `uvi.dsp.Arpeggiator.driven` | Arpeggiator: driven | [uvi-elements.tsv](https://github.com/DerpcatMusic/KONTRA/blob/main/docs/parity/snapshots/uvi-elements.tsv) |  |  | mapped |
 | missing | `uvi.dsp.Arpeggiator.measured` | Arpeggiator: output vs oracle |  |  |  | no UVI oracle in the repo yet |
 | done | `uvi.dsp.MicroTuner.ir` | Micro Tuner: in IR | [event_proc.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/event_proc.rs) | #777 | 2026-12-08 | https://lua.uvi.net/_elements.html#MicroTuner |
 | done | `uvi.dsp.MicroTuner.driven` | Micro Tuner: driven | [uvi-elements.tsv](https://github.com/DerpcatMusic/KONTRA/blob/main/docs/parity/snapshots/uvi-elements.tsv) |  |  | mapped |
 | missing | `uvi.dsp.MicroTuner.measured` | Micro Tuner: output vs oracle |  |  |  | no UVI oracle in the repo yet |
-| tested | `uvi.dsp.MidiOut.ir` | MIDI Out: in IR | [event_proc.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/event_proc.rs) | #777 | 2026-12-08 | https://lua.uvi.net/_elements.html#MidiOut |
+| done | `uvi.dsp.MidiOut.ir` | MIDI Out: in IR | [event_proc.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/event_proc.rs) | #777 | 2026-12-08 | https://lua.uvi.net/_elements.html#MidiOut |
 | done | `uvi.dsp.MidiOut.driven` | MIDI Out: driven | [uvi-elements.tsv](https://github.com/DerpcatMusic/KONTRA/blob/main/docs/parity/snapshots/uvi-elements.tsv) |  |  | mapped |
 | missing | `uvi.dsp.MidiOut.measured` | MIDI Out: output vs oracle |  |  |  | no UVI oracle in the repo yet |
 | done | `uvi.dsp.MidiPlayer.ir` | MIDI Player: in IR | [event_proc.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/event_proc.rs) | #777 | 2026-12-08 | https://lua.uvi.net/_elements.html#MidiPlayer |
@@ -3227,7 +3227,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | tested | `uvi.dsp.ScriptProcessor.ir` | Script Processor: in IR | [lib.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/lib.rs) | #132 | 2026-11-23 | https://lua.uvi.net/_elements.html#ScriptProcessor |
 | done | `uvi.dsp.ScriptProcessor.driven` | Script Processor: driven | [uvi-elements.tsv](https://github.com/DerpcatMusic/KONTRA/blob/main/docs/parity/snapshots/uvi-elements.tsv) | [KONTRA#64](https://github.com/DerpcatMusic/KONTRA/pull/64) | 2026-10-14 | runtime-consumed;parsed-only + runtime-consumed |
 | missing | `uvi.dsp.ScriptProcessor.measured` | Script Processor: output vs oracle |  |  |  | no UVI oracle in the repo yet |
-### filter (2 tested, 40 done, 0 partial, 0 unseen, 21 missing)
+### filter (0 tested, 42 done, 0 partial, 0 unseen, 21 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
@@ -3264,7 +3264,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | done | `uvi.dsp.MoogLadder.ir` | Ladder: in IR | [filters.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/models/filters.rs) | #878 | 2026-12-13 | https://lua.uvi.net/_elements.html#MoogLadder |
 | done | `uvi.dsp.MoogLadder.driven` | Ladder: driven | [uvi-elements.tsv](https://github.com/DerpcatMusic/KONTRA/blob/main/docs/parity/snapshots/uvi-elements.tsv) |  |  | mapped |
 | missing | `uvi.dsp.MoogLadder.measured` | Ladder: output vs oracle |  |  |  | no UVI oracle in the repo yet |
-| tested | `uvi.dsp.OnePole.ir` | One Pole: in IR | [filters.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/filters.rs) |  | 2026-10-28 | https://lua.uvi.net/_elements.html#OnePole |
+| done | `uvi.dsp.OnePole.ir` | One Pole: in IR | [filters.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/filters.rs) |  | 2026-10-28 | https://lua.uvi.net/_elements.html#OnePole |
 | done | `uvi.dsp.OnePole.driven` | One Pole: driven | [uvi-elements.tsv](https://github.com/DerpcatMusic/KONTRA/blob/main/docs/parity/snapshots/uvi-elements.tsv) | [KONTRA#64](https://github.com/DerpcatMusic/KONTRA/pull/64) | 2026-10-14 | mapped + ignored/unsupported |
 | missing | `uvi.dsp.OnePole.measured` | One Pole: output vs oracle |  |  |  | no UVI oracle in the repo yet |
 | done | `uvi.dsp.Retro.ir` | Analog Filter: in IR | [drives.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/models/drives.rs) |  |  | https://lua.uvi.net/_elements.html#Retro |
@@ -3291,7 +3291,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | done | `uvi.dsp.WahWah.ir` | WahWah: in IR | [filters.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/models/filters.rs) | #878 | 2026-12-13 | https://lua.uvi.net/_elements.html#WahWah |
 | done | `uvi.dsp.WahWah.driven` | WahWah: driven | [uvi-elements.tsv](https://github.com/DerpcatMusic/KONTRA/blob/main/docs/parity/snapshots/uvi-elements.tsv) |  |  | mapped |
 | missing | `uvi.dsp.WahWah.measured` | WahWah: output vs oracle |  |  |  | no UVI oracle in the repo yet |
-| tested | `uvi.dsp.XpanderFilter.ir` | Xpander Filter: in IR | [filters.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/filters.rs) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/_elements.html#XpanderFilter |
+| done | `uvi.dsp.XpanderFilter.ir` | Xpander Filter: in IR | [filters.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/filters.rs) | [KONTRA#1531](https://github.com/DerpcatMusic/KONTRA/pull/1531) | 2026-11-14 | https://lua.uvi.net/_elements.html#XpanderFilter |
 | done | `uvi.dsp.XpanderFilter.driven` | Xpander Filter: driven | [uvi-elements.tsv](https://github.com/DerpcatMusic/KONTRA/blob/main/docs/parity/snapshots/uvi-elements.tsv) | #361 | 2026-11-26 | mapped |
 | missing | `uvi.dsp.XpanderFilter.measured` | Xpander Filter: output vs oracle |  |  |  | no UVI oracle in the repo yet |
 ### legacy (0 tested, 64 done, 0 partial, 0 unseen, 32 missing)
@@ -3394,7 +3394,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | done | `uvi.dsp.UviDrive.ir` | UVI Drive: in IR | [drives.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/models/drives.rs) |  |  | https://lua.uvi.net/_elements.html#UviDrive |
 | done | `uvi.dsp.UviDrive.driven` | UVI Drive: driven | [uvi-elements.tsv](https://github.com/DerpcatMusic/KONTRA/blob/main/docs/parity/snapshots/uvi-elements.tsv) |  |  | mapped |
 | missing | `uvi.dsp.UviDrive.measured` | UVI Drive: output vs oracle |  |  |  | no UVI oracle in the repo yet |
-### modulation (5 tested, 27 done, 0 partial, 0 unseen, 16 missing)
+### modulation (2 tested, 30 done, 0 partial, 0 unseen, 16 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
@@ -3404,7 +3404,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | done | `uvi.dsp.AnalogADSR.ir` | Analog ADSR: in IR | [ignored.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/ignored.rs) | #777 | 2026-12-08 | https://lua.uvi.net/_elements.html#AnalogADSR |
 | done | `uvi.dsp.AnalogADSR.driven` | Analog ADSR: driven | [uvi-elements.tsv](https://github.com/DerpcatMusic/KONTRA/blob/main/docs/parity/snapshots/uvi-elements.tsv) | [KONTRA#64](https://github.com/DerpcatMusic/KONTRA/pull/64) | 2026-10-14 | mapped |
 | missing | `uvi.dsp.AnalogADSR.measured` | Analog ADSR: output vs oracle |  |  |  | no UVI oracle in the repo yet |
-| tested | `uvi.dsp.AttackDecayEnv.ir` | Attack Decay: in IR | [ignored.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/ignored.rs) |  |  | https://lua.uvi.net/_elements.html#AttackDecayEnv |
+| done | `uvi.dsp.AttackDecayEnv.ir` | Attack Decay: in IR | [ignored.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/ignored.rs) |  |  | https://lua.uvi.net/_elements.html#AttackDecayEnv |
 | done | `uvi.dsp.AttackDecayEnv.driven` | Attack Decay: driven | [uvi-elements.tsv](https://github.com/DerpcatMusic/KONTRA/blob/main/docs/parity/snapshots/uvi-elements.tsv) |  |  | mapped |
 | missing | `uvi.dsp.AttackDecayEnv.measured` | Attack Decay: output vs oracle |  |  |  | no UVI oracle in the repo yet |
 | done | `uvi.dsp.ConstantModulation.ir` | Macro: in IR | [lib.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/lib.rs) | #777 | 2026-12-08 | https://lua.uvi.net/_elements.html#ConstantModulation |
@@ -3416,7 +3416,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | done | `uvi.dsp.DataEnvelope.ir` | Data Envelope: in IR | [ignored.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/ignored.rs) | #777 | 2026-12-08 | https://lua.uvi.net/_elements.html#DataEnvelope |
 | done | `uvi.dsp.DataEnvelope.driven` | Data Envelope: driven | [uvi-elements.tsv](https://github.com/DerpcatMusic/KONTRA/blob/main/docs/parity/snapshots/uvi-elements.tsv) |  |  | mapped |
 | missing | `uvi.dsp.DataEnvelope.measured` | Data Envelope: output vs oracle |  |  |  | no UVI oracle in the repo yet |
-| tested | `uvi.dsp.Drunk.ir` | Drunk: in IR | [ignored.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/ignored.rs) | #777 | 2026-12-08 | https://lua.uvi.net/_elements.html#Drunk |
+| done | `uvi.dsp.Drunk.ir` | Drunk: in IR | [ignored.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/ignored.rs) | #777 | 2026-12-08 | https://lua.uvi.net/_elements.html#Drunk |
 | done | `uvi.dsp.Drunk.driven` | Drunk: driven | [uvi-elements.tsv](https://github.com/DerpcatMusic/KONTRA/blob/main/docs/parity/snapshots/uvi-elements.tsv) |  |  | mapped |
 | missing | `uvi.dsp.Drunk.measured` | Drunk: output vs oracle |  |  |  | no UVI oracle in the repo yet |
 | done | `uvi.dsp.InterpolationRandom.ir` | Flow Noise: in IR | [ignored.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/ignored.rs) | #777 | 2026-12-08 | https://lua.uvi.net/_elements.html#InterpolationRandom |
@@ -3437,7 +3437,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | done | `uvi.dsp.ScriptEventModulation.ir` | Script Event Modulation: in IR | [ignored.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/ignored.rs) | #777 | 2026-12-08 | https://lua.uvi.net/_elements.html#ScriptEventModulation |
 | done | `uvi.dsp.ScriptEventModulation.driven` | Script Event Modulation: driven | [uvi-elements.tsv](https://github.com/DerpcatMusic/KONTRA/blob/main/docs/parity/snapshots/uvi-elements.tsv) | [KONTRA#64](https://github.com/DerpcatMusic/KONTRA/pull/64) | 2026-10-14 | runtime-consumed |
 | missing | `uvi.dsp.ScriptEventModulation.measured` | Script Event Modulation: output vs oracle |  |  |  | no UVI oracle in the repo yet |
-| tested | `uvi.dsp.StdRandom.ir` | Smooth Random: in IR | [ignored.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/ignored.rs) | #777 | 2026-12-08 | https://lua.uvi.net/_elements.html#StdRandom |
+| done | `uvi.dsp.StdRandom.ir` | Smooth Random: in IR | [ignored.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/ignored.rs) | #777 | 2026-12-08 | https://lua.uvi.net/_elements.html#StdRandom |
 | done | `uvi.dsp.StdRandom.driven` | Smooth Random: driven | [uvi-elements.tsv](https://github.com/DerpcatMusic/KONTRA/blob/main/docs/parity/snapshots/uvi-elements.tsv) |  |  | mapped |
 | missing | `uvi.dsp.StdRandom.measured` | Smooth Random: output vs oracle |  |  |  | no UVI oracle in the repo yet |
 | done | `uvi.dsp.StepEnvelope.ir` | Step Envelope: in IR | [ignored.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/ignored.rs) | #777 | 2026-12-08 | https://lua.uvi.net/_elements.html#StepEnvelope |
@@ -3486,7 +3486,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | done | `uvi.dsp.WhiteChorus.ir` | Thorus: in IR | [extra.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/models/extra.rs) | #777 | 2026-12-08 | https://lua.uvi.net/_elements.html#WhiteChorus |
 | done | `uvi.dsp.WhiteChorus.driven` | Thorus: driven | [uvi-elements.tsv](https://github.com/DerpcatMusic/KONTRA/blob/main/docs/parity/snapshots/uvi-elements.tsv) |  |  | mapped |
 | missing | `uvi.dsp.WhiteChorus.measured` | Thorus: output vs oracle |  |  |  | no UVI oracle in the repo yet |
-### oscillator (4 tested, 52 done, 0 partial, 0 unseen, 28 missing)
+### oscillator (1 tested, 55 done, 0 partial, 0 unseen, 28 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
@@ -3508,7 +3508,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | done | `uvi.dsp.FmExplorerOscillator.ir` | FM Explorer: in IR | [ignored.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/ignored.rs) |  |  | https://lua.uvi.net/_elements.html#FmExplorerOscillator |
 | done | `uvi.dsp.FmExplorerOscillator.driven` | FM Explorer: driven | [uvi-elements.tsv](https://github.com/DerpcatMusic/KONTRA/blob/main/docs/parity/snapshots/uvi-elements.tsv) |  |  | mapped |
 | missing | `uvi.dsp.FmExplorerOscillator.measured` | FM Explorer: output vs oracle |  |  |  | no UVI oracle in the repo yet |
-| tested | `uvi.dsp.FmOscillator.ir` | FM: in IR | [ignored.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/ignored.rs) | #777 | 2026-12-08 | https://lua.uvi.net/_elements.html#FmOscillator |
+| done | `uvi.dsp.FmOscillator.ir` | FM: in IR | [ignored.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/ignored.rs) | #777 | 2026-12-08 | https://lua.uvi.net/_elements.html#FmOscillator |
 | done | `uvi.dsp.FmOscillator.driven` | FM: driven | [uvi-elements.tsv](https://github.com/DerpcatMusic/KONTRA/blob/main/docs/parity/snapshots/uvi-elements.tsv) |  |  | mapped |
 | missing | `uvi.dsp.FmOscillator.measured` | FM: output vs oracle |  |  |  | no UVI oracle in the repo yet |
 | done | `uvi.dsp.GranularOscillator.ir` | IRCAM Granular: in IR | [ignored.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/ignored.rs) | #777 | 2026-12-08 | https://lua.uvi.net/_elements.html#GranularOscillator |
@@ -3523,7 +3523,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | done | `uvi.dsp.LoopLabOscillator.ir` | Slice: in IR | [ignored.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/ignored.rs) | #777 | 2026-12-08 | https://lua.uvi.net/_elements.html#LoopLabOscillator |
 | done | `uvi.dsp.LoopLabOscillator.driven` | Slice: driven | [uvi-elements.tsv](https://github.com/DerpcatMusic/KONTRA/blob/main/docs/parity/snapshots/uvi-elements.tsv) |  |  | mapped |
 | missing | `uvi.dsp.LoopLabOscillator.measured` | Slice: output vs oracle |  |  |  | no UVI oracle in the repo yet |
-| tested | `uvi.dsp.MinBlepGenerator.ir` | Analog: in IR | [ignored.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/ignored.rs) | #777 | 2026-12-08 | https://lua.uvi.net/_elements.html#MinBlepGenerator |
+| done | `uvi.dsp.MinBlepGenerator.ir` | Analog: in IR | [ignored.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/ignored.rs) | #777 | 2026-12-08 | https://lua.uvi.net/_elements.html#MinBlepGenerator |
 | done | `uvi.dsp.MinBlepGenerator.driven` | Analog: driven | [uvi-elements.tsv](https://github.com/DerpcatMusic/KONTRA/blob/main/docs/parity/snapshots/uvi-elements.tsv) |  |  | mapped |
 | missing | `uvi.dsp.MinBlepGenerator.measured` | Analog: output vs oracle |  |  |  | no UVI oracle in the repo yet |
 | done | `uvi.dsp.MinBlepGeneratorStack.ir` | Analog Stack: in IR | [ignored.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/ignored.rs) | #777 | 2026-12-08 | https://lua.uvi.net/_elements.html#MinBlepGeneratorStack |
@@ -3541,7 +3541,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | done | `uvi.dsp.OmegaOscillator.ir` | Stretch: in IR | [ignored.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/ignored.rs) |  |  | https://lua.uvi.net/_elements.html#OmegaOscillator |
 | done | `uvi.dsp.OmegaOscillator.driven` | Stretch: driven | [uvi-elements.tsv](https://github.com/DerpcatMusic/KONTRA/blob/main/docs/parity/snapshots/uvi-elements.tsv) |  |  | mapped |
 | missing | `uvi.dsp.OmegaOscillator.measured` | Stretch: output vs oracle |  |  |  | no UVI oracle in the repo yet |
-| tested | `uvi.dsp.Organ.ir` | Organ: in IR | [ignored.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/ignored.rs) | #777 | 2026-12-08 | https://lua.uvi.net/_elements.html#Organ |
+| done | `uvi.dsp.Organ.ir` | Organ: in IR | [ignored.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/ignored.rs) | #777 | 2026-12-08 | https://lua.uvi.net/_elements.html#Organ |
 | done | `uvi.dsp.Organ.driven` | Organ: driven | [uvi-elements.tsv](https://github.com/DerpcatMusic/KONTRA/blob/main/docs/parity/snapshots/uvi-elements.tsv) |  |  | mapped |
 | missing | `uvi.dsp.Organ.measured` | Organ: output vs oracle |  |  |  | no UVI oracle in the repo yet |
 | done | `uvi.dsp.PdOscillator.ir` | Phase Shaper: in IR | [ignored.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/ignored.rs) |  |  | https://lua.uvi.net/_elements.html#PdOscillator |
@@ -3637,7 +3637,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | done | `uvi.dsp.Shifter.ir` | Shifter: in IR | [creative.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/models/creative.rs) | #878 | 2026-12-13 | https://lua.uvi.net/_elements.html#Shifter |
 | done | `uvi.dsp.Shifter.driven` | Shifter: driven | [uvi-elements.tsv](https://github.com/DerpcatMusic/KONTRA/blob/main/docs/parity/snapshots/uvi-elements.tsv) |  |  | mapped |
 | missing | `uvi.dsp.Shifter.measured` | Shifter: output vs oracle |  |  |  | no UVI oracle in the repo yet |
-### utility (3 tested, 31 done, 0 partial, 0 unseen, 17 missing)
+### utility (1 tested, 33 done, 0 partial, 0 unseen, 17 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
@@ -3653,13 +3653,13 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | done | `uvi.dsp.EffectRack.ir` | Effect Rack: in IR | [ignored.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/ignored.rs) |  |  | https://lua.uvi.net/_elements.html#EffectRack |
 | done | `uvi.dsp.EffectRack.driven` | Effect Rack: driven | [uvi-elements.tsv](https://github.com/DerpcatMusic/KONTRA/blob/main/docs/parity/snapshots/uvi-elements.tsv) | [KONTRA#64](https://github.com/DerpcatMusic/KONTRA/pull/64) | 2026-10-14 | mapped + ignored/unsupported |
 | missing | `uvi.dsp.EffectRack.measured` | Effect Rack: output vs oracle |  |  |  | no UVI oracle in the repo yet |
-| tested | `uvi.dsp.FeedbackMachine.ir` | Feedback Machine: in IR | [ignored.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/ignored.rs) |  |  | https://lua.uvi.net/_elements.html#FeedbackMachine |
+| done | `uvi.dsp.FeedbackMachine.ir` | Feedback Machine: in IR | [ignored.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/ignored.rs) |  |  | https://lua.uvi.net/_elements.html#FeedbackMachine |
 | done | `uvi.dsp.FeedbackMachine.driven` | Feedback Machine: driven | [uvi-elements.tsv](https://github.com/DerpcatMusic/KONTRA/blob/main/docs/parity/snapshots/uvi-elements.tsv) | #361 | 2026-11-26 | mapped + ignored/unsupported |
 | missing | `uvi.dsp.FeedbackMachine.measured` | Feedback Machine: output vs oracle |  |  |  | no UVI oracle in the repo yet |
 | tested | `uvi.dsp.Gain.ir` | Gain: in IR | [lib.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/lib.rs) | #132 | 2026-11-23 | https://lua.uvi.net/_elements.html#Gain |
 | done | `uvi.dsp.Gain.driven` | Gain: driven | [uvi-elements.tsv](https://github.com/DerpcatMusic/KONTRA/blob/main/docs/parity/snapshots/uvi-elements.tsv) | [KONTRA#64](https://github.com/DerpcatMusic/KONTRA/pull/64) | 2026-10-14 | mapped + ignored/unsupported |
 | missing | `uvi.dsp.Gain.measured` | Gain: output vs oracle |  |  |  | no UVI oracle in the repo yet |
-| tested | `uvi.dsp.GainMatrix.ir` | Gain Matrix: in IR | [ignored.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/ignored.rs) |  |  | https://lua.uvi.net/_elements.html#GainMatrix |
+| done | `uvi.dsp.GainMatrix.ir` | Gain Matrix: in IR | [ignored.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/ignored.rs) |  |  | https://lua.uvi.net/_elements.html#GainMatrix |
 | done | `uvi.dsp.GainMatrix.driven` | Gain Matrix: driven | [uvi-elements.tsv](https://github.com/DerpcatMusic/KONTRA/blob/main/docs/parity/snapshots/uvi-elements.tsv) | [KONTRA#64](https://github.com/DerpcatMusic/KONTRA/pull/64) | 2026-10-14 | mapped + ignored/unsupported |
 | missing | `uvi.dsp.GainMatrix.measured` | Gain Matrix: output vs oracle |  |  |  | no UVI oracle in the repo yet |
 | done | `uvi.dsp.LoudnessMeter.ir` | Loudness Meter: in IR | [dynamics.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/uvi/src/program/models/dynamics.rs) |  |  | https://lua.uvi.net/_elements.html#LoudnessMeter |

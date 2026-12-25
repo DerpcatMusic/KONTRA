@@ -129,7 +129,7 @@ static double quantile(const std::vector<double>& sorted, double q) {
     require(!sorted.empty(), "measured process calls");
     return sorted[std::min(sorted.size()-1, size_t(std::ceil(q * sorted.size())-1))];
 }
-// Match tools/cpu-audit-common.rs, including its floor-index p99.
+// Floor-index p99 and median quantile for CPU-audit process calls.
 static double audit_quantile(const std::vector<double>& sorted, bool p99) {
     require(!sorted.empty(), "audit process calls");
     return sorted[p99 ? (sorted.size()-1)*99/100 : sorted.size()/2];

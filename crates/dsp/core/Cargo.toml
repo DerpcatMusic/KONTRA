@@ -11,3 +11,4 @@ workspace = true
 [dependencies]
 kontra-law = { path = "../../base/law" }
 moose-dsp = { workspace = true }
+moose-simd = { workspace = true }

@@ -31,8 +31,7 @@ rights. [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0).
 | Format references | THIRD_PARTY.md records algorithm/constant overlaps with GPL-3.0 references. | Protectable copied expression and applicable license obligations need a provenance review; matching format facts alone do not decide this. |
 | Release notices | Nightlies stage LICENSE, NOTICE, THIRD_PARTY.md, this review, OFL, generated dependency texts, unchanged MOOSE/MORF licenses and MPL source archives, including the modified vendored PCM parser. | Notices address distribution obligations; they do not establish missing permission or lawful decryption. |
 
-The `license_info.rs` file in the parser contains comments about format
-properties; it is not an ownership verification implementation.
+The parser contains no ownership verification implementation.
 Disabling `library-access` does not remove the required `ni-file` parser
 or clear its provenance.
 
