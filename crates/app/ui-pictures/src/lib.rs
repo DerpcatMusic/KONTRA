@@ -17,10 +17,12 @@ mod metrics;
 mod outline;
 mod squash;
 pub mod stock;
+mod upscale;
 mod vector;
 pub use media::{Font, Image};
 pub use metrics::em_per_height;
 pub use squash::{MIN_SQUASH, has_width_axis, line_width};
+pub use upscale::upscale_glyph;
 pub use vector::VectorSvg;
 
 /// Async parse state of a native GPU vector `.svg` asset.
@@ -64,7 +66,7 @@ enum Done {
         f32,
         Option<(u32, u32)>,
         bool,
-        Option<Arc<Image>>,
+        Option<(Arc<Image>, f32)>,
     ),
     Outline(AssetRef, Option<Font>),
     VectorSvg(AssetRef, Option<Arc<VectorSvg>>),
@@ -119,7 +121,7 @@ mod shared {
 
     #[derive(Default)]
     struct Store {
-        images: HashMap<u64, Option<Arc<Image>>>,
+        images: HashMap<u64, Option<(Arc<Image>, f32)>>,
         bytes: usize,
         parsed: HashMap<u64, Parsed>,
         sheets: HashMap<u64, (u64, Arc<RawSheet>)>,
@@ -183,8 +185,8 @@ mod shared {
 
     pub(super) fn image(
         key: u64,
-        decode: impl FnOnce() -> Option<Arc<Image>>,
-    ) -> Option<Arc<Image>> {
+        decode: impl FnOnce() -> Option<(Arc<Image>, f32)>,
+    ) -> Option<(Arc<Image>, f32)> {
         if let Some(hit) = store().images.get(&key) {
             return hit.clone();
         }
@@ -192,11 +194,11 @@ mod shared {
         let image = decode();
         let mut s = store();
         let kept = s.images.entry(key).or_insert(image).clone();
-        s.bytes += kept.as_ref().map_or(0, |i| i.rgba.len());
+        s.bytes += kept.as_ref().map_or(0, |(i, _)| i.rgba.len());
         if s.bytes > BUDGET {
             s.images
-                .retain(|_, i| i.as_ref().is_some_and(|i| Arc::strong_count(i) > 1));
-            s.bytes = s.images.values().flatten().map(|i| i.rgba.len()).sum();
+                .retain(|_, i| i.as_ref().is_some_and(|(i, _)| Arc::strong_count(i) > 1));
+            s.bytes = s.images.values().flatten().map(|(i, _)| i.rgba.len()).sum();
         }
         kept
     }
@@ -347,16 +349,16 @@ pub struct Pictures {
     /// The path each asset was last asked for: an asset index the tree
     /// points at another file (a swapped drum) drops what it decoded.
     paths: HashMap<AssetRef, String>,
-    /// Decoded frames keyed by `(asset, frame, scale_bits)`.
-    ready: HashMap<ReadyKey, Option<Arc<Image>>>,
+    /// Decoded frames keyed by `(asset, frame, scale_bits)` with their actual applied density.
+    ready: HashMap<ReadyKey, Option<(Arc<Image>, f32)>>,
     /// Target-size rasterized vector frames (e.g. scaled SVGs) keyed by
     /// `(asset, frame, scale_bits, target_w, target_h)`.
     sized: HashMap<SizedKey, Option<Arc<Image>>>,
     /// Last decoded frame per `(asset, scale_bits)` for single-owner fallback while pending.
-    last: HashMap<(AssetRef, u32), Arc<Image>>,
+    last: HashMap<(AssetRef, u32), (Arc<Image>, f32)>,
     /// Per-widget last decoded frame keyed by `(widget_key, asset, scale_bits)`, preventing
     /// cross-widget flashing when multiple controls share one strip `AssetRef`.
-    widget_last: HashMap<(u64, AssetRef, u32), Arc<Image>>,
+    widget_last: HashMap<(u64, AssetRef, u32), (Arc<Image>, f32)>,
     /// Brightened copies keyed by `(source_image_id, boost)` (bounded LRU).
     boosted: ImageLru<(u64, u8)>,
     /// Cropped sub-rectangles keyed by `(source_image_id, x, y, w, h)` (bounded LRU).
@@ -370,6 +372,7 @@ pub struct Pictures {
     vectors: HashMap<AssetRef, Option<Option<Arc<VectorSvg>>>>,
     pending: usize,
     scale: f32,
+    small_scale: f32,
     /// Exact `begin_page` device-scale bits for superseding stale sized SVG jobs.
     device_bits: u64,
     /// Monotonic counter incremented whenever any decoded picture/font/vector arrives.
@@ -488,6 +491,7 @@ impl Pictures {
             vectors: HashMap::new(),
             pending: 0,
             scale: 1.,
+            small_scale: 1.,
             device_bits: 1.0_f64.to_bits(),
             arrivals: 0,
         }
@@ -520,19 +524,22 @@ impl Pictures {
     /// Auxiliary requests (e.g. tray thumbnails) cannot change the page scale.
     pub fn begin_page(&mut self, device: f64) {
         let scale = quarter(device);
+        let small_scale = quarter_small(device);
         let next_bits = device.to_bits();
-        if self.scale == scale && self.device_bits == next_bits {
+        if self.scale == scale && self.small_scale == small_scale && self.device_bits == next_bits {
             return;
         }
         let old_scale = std::mem::replace(&mut self.scale, scale);
+        let old_small = std::mem::replace(&mut self.small_scale, small_scale);
         let old_bits = std::mem::replace(&mut self.device_bits, next_bits);
         let mut queue = self.queue.0.lock().unwrap_or_else(PoisonError::into_inner);
         queue.pending.retain(|job| {
             if job.font || job.whole.is_some() {
                 return true;
             }
-            let drop_unsized =
-                job.target_size.is_none() && old_scale != scale && job.scale == old_scale;
+            let drop_unsized = job.target_size.is_none()
+                && ((old_scale != scale && job.scale == old_scale)
+                    || (old_small != small_scale && job.scale == old_small));
             let drop_sized = job.target_size.is_some() && job.page_device_bits == Some(old_bits);
             if !drop_unsized && !drop_sized {
                 return true;
@@ -632,7 +639,7 @@ impl Pictures {
         target_size: Option<(u32, u32)>,
     ) -> Option<(Arc<Image>, f32)> {
         self.bind(asset, path);
-        let scale = quarter(scale);
+        let scale = quarter_for_meta(scale, meta);
         let sb = scale.to_bits();
         let n = u32::try_from(n)
             .unwrap_or(u32::MAX)
@@ -642,7 +649,7 @@ impl Pictures {
             match self.sized.get(&(asset, n, sb, tw, th)) {
                 Some(Some(image)) => {
                     let hit = Arc::clone(image);
-                    self.remember_widget(widget_key, asset, sb, &hit);
+                    self.remember_widget(widget_key, asset, sb, &hit, scale);
                     return Some((hit, scale));
                 }
                 Some(None) => {}
@@ -667,16 +674,17 @@ impl Pictures {
                     });
                 }
             }
-            if let Some(hit) = self.ready.get(&(asset, n, sb)).and_then(Option::as_ref) {
-                return Some((Arc::clone(hit), scale));
+            if let Some((hit, density)) = self.ready.get(&(asset, n, sb)).and_then(Option::as_ref) {
+                return Some((Arc::clone(hit), *density));
             }
             return self.pending_fallback(widget_key, asset, n, sb);
         }
         match self.ready.get(&(asset, n, sb)) {
-            Some(Some(image)) => {
+            Some(Some((image, density))) => {
                 let hit = Arc::clone(image);
-                self.remember_widget(widget_key, asset, sb, &hit);
-                return Some((hit, scale));
+                let density = *density;
+                self.remember_widget(widget_key, asset, sb, &hit, density);
+                return Some((hit, density));
             }
             Some(None) => {}
             None => {
@@ -709,6 +717,7 @@ impl Pictures {
         asset: AssetRef,
         sb: u32,
         img: &Arc<Image>,
+        density: f32,
     ) {
         if let Some(wk) = widget_key {
             if self.widget_last.len() >= 2048 {
@@ -717,7 +726,8 @@ impl Pictures {
                     self.widget_last.clear();
                 }
             }
-            self.widget_last.insert((wk, asset, sb), Arc::clone(img));
+            self.widget_last
+                .insert((wk, asset, sb), (Arc::clone(img), density));
         }
     }
 
@@ -729,21 +739,21 @@ impl Pictures {
         sb: u32,
     ) -> Option<(Arc<Image>, f32)> {
         let wanted = f32::from_bits(sb);
-        // Only eight quarter steps exist. Probe those keys, even for a cold
-        // miss on a page with thousands of cached strip frames.
+        // Only twelve quarter steps exist (up to 3× for small sprites). Probe
+        // those keys, even for a cold miss on a page with thousands of cached frames.
         let nearest = |same_frame: bool| {
-            (1..=MAX_QUARTERS)
+            (1..=MAX_SMALL_QUARTERS)
                 .filter_map(|step| {
-                    let density = step as f32 * 0.25;
-                    let bits = density.to_bits();
-                    let img = if same_frame {
+                    let key_density = f32::from(step) * 0.25;
+                    let bits = key_density.to_bits();
+                    let (img, actual_density) = if same_frame {
                         self.ready.get(&(asset, frame, bits))?.as_ref()?
                     } else if let Some(wk) = widget_key {
                         self.widget_last.get(&(wk, asset, bits))?
                     } else {
                         self.last.get(&(asset, bits))?
                     };
-                    Some((img, density))
+                    Some((img, *actual_density))
                 })
                 .min_by(|(_, a), (_, b)| (a - wanted).abs().total_cmp(&(b - wanted).abs()))
         };
@@ -775,19 +785,22 @@ impl Pictures {
                     arrived = true;
                     self.vectors.insert(asset, Some(vector));
                 }
-                Done::Image(asset, _, _, _, true, image) => {
-                    let g = image.as_deref().and_then(glyphs);
+                Done::Image(asset, _, scale, _, true, image) => {
+                    let g = image
+                        .as_ref()
+                        .and_then(|(img, _)| glyphs_at_scale(img, scale));
                     arrived |= g.is_some();
                     self.fonts.insert(asset, g);
                 }
                 Done::Image(asset, n, scale, target_size, false, image) => {
                     let sb = scale.to_bits();
-                    if let Some(image) = &image {
-                        self.last.insert((asset, sb), image.clone());
+                    if let Some((img, density)) = &image {
+                        self.last.insert((asset, sb), (Arc::clone(img), *density));
                         arrived = true;
                     }
                     if let Some((tw, th)) = target_size {
-                        self.sized.insert((asset, n, sb, tw, th), image);
+                        self.sized
+                            .insert((asset, n, sb, tw, th), image.map(|(i, _)| i));
                     } else {
                         self.ready.insert((asset, n, sb), image);
                     }
@@ -892,16 +905,23 @@ impl Pictures {
     /// normalized coordinates `(u, v)` in `0.0..=1.0`, or `None` if not decoded yet.
     #[must_use]
     pub fn alpha_at(&self, asset: AssetRef, frame: u32, u: f64, v: f64) -> Option<u8> {
-        let sb = self.scale.to_bits();
+        let sb = self.small_scale.to_bits();
+        let sb_large = self.scale.to_bits();
         let img = self
             .ready
             .get(&(asset, frame, sb))
             .and_then(Option::as_ref)
             .or_else(|| {
                 self.ready
+                    .get(&(asset, frame, sb_large))
+                    .and_then(Option::as_ref)
+            })
+            .map(|(img, _)| img)
+            .or_else(|| {
+                self.ready
                     .iter()
                     .find(|((a, f, _), img)| *a == asset && *f == frame && img.is_some())
-                    .and_then(|(_, img)| img.as_ref())
+                    .and_then(|(_, img)| img.as_ref().map(|(i, _)| i))
             })
             .or_else(|| {
                 self.sized
@@ -909,7 +929,12 @@ impl Pictures {
                     .find(|((a, f, _, _, _), img)| *a == asset && *f == frame && img.is_some())
                     .and_then(|(_, img)| img.as_ref())
             })
-            .or_else(|| self.last.get(&(asset, sb)))?;
+            .or_else(|| {
+                self.last
+                    .get(&(asset, sb))
+                    .or_else(|| self.last.get(&(asset, sb_large)))
+                    .map(|(img, _)| img)
+            })?;
         image_alpha_at(img, u, v)
     }
 
@@ -989,8 +1014,9 @@ impl Pictures {
         let mut seen = std::collections::HashSet::new();
         self.ready
             .values()
-            .chain(self.sized.values())
             .flatten()
+            .map(|(i, _)| i)
+            .chain(self.sized.values().flatten())
             .filter(|i| seen.insert(Arc::as_ptr(i)))
             .map(|i| i.rgba.len())
             .sum()
@@ -1007,7 +1033,7 @@ fn frame_cache_key(
     content_hash.hash(&mut h);
     let axis = job.meta.axis == Orientation::Vertical;
     (job.frame, job.meta.frames, axis, job.meta.alpha, job.font).hash(&mut h);
-    if !job.font {
+    if !job.font || job.scale > 1. {
         (
             job.scale.to_bits(),
             job.target_size,
@@ -1061,12 +1087,26 @@ fn run_job(
             ),
         };
     }
-    let finish = |(image, got): (Image, f32)| {
+    let finish = |(image, got): (Image, f32)| -> Option<(Arc<Image>, f32)> {
         if job.font {
-            return Some(Arc::new(image));
+            if job.scale <= 1. {
+                return Some((Arc::new(image), 1.));
+            }
+            // Keep the raw 1× strip intact here so `glyphs_at_scale()` can slice
+            // exact 1px top-row red markers first and then upscale each glyph
+            // cell through Path 1 (`upscale_glyph`) with zero marker corruption
+            // or cross-glyph bleed.
+            return Some((Arc::new(image), job.scale));
         }
+        let logical_max = ((f64::from(image.width) / f64::from(got)).round() as u32)
+            .max((f64::from(image.height) / f64::from(got)).round() as u32);
+        let eff_scale = if logical_max <= upscale::SMALL_SPRITE_MAX_DIM {
+            job.scale
+        } else {
+            job.scale.min(f32::from(MAX_QUARTERS) * 0.25)
+        };
         let image = look(&image).unwrap_or(image);
-        at(image, job.scale / got).map(Arc::new)
+        at(image, eff_scale / got).map(|img| (Arc::new(img), eff_scale))
     };
     let image = if job.path.starts_with("@stock/") {
         stock::frame(&job.path, job.meta, job.frame).and_then(|i| finish((i, 1.)))
@@ -1172,7 +1212,15 @@ fn is_red_glyph_marker(p: &[u8; 4]) -> bool {
 }
 
 /// Cuts a Kontakt 256-glyph picture font by top-row red markers.
+#[cfg(test)]
 fn glyphs(image: &Image) -> Option<Glyphs> {
+    glyphs_at_scale(image, 1.0)
+}
+
+/// Cuts a Kontakt 256-glyph picture font by top-row red markers and, when
+/// `scale > 1.0`, upscales each glyph cell independently via Path 1
+/// (`upscale_glyph`) so top-row delimiters never distort and neighbors never bleed.
+fn glyphs_at_scale(image: &Image, scale: f32) -> Option<Glyphs> {
     let (w, h) = (image.width as usize, image.height as usize);
     if h < 2 {
         return None;
@@ -1192,11 +1240,21 @@ fn glyphs(image: &Image) -> Option<Glyphs> {
         .iter()
         .zip(ends)
         .map(|(&x0, x1)| {
+            let gw = (x1 - x0) as u32;
+            let gh = (h - 1) as u32;
             let mut rgba = Vec::with_capacity((x1 - x0) * (h - 1) * 4);
             for y in 1..h {
                 rgba.extend_from_slice(image.rgba.get((y * w + x0) * 4..(y * w + x1) * 4)?);
             }
-            Image::rgba((x1 - x0) as u32, (h - 1) as u32, rgba).map(Arc::new)
+            let glyph = Image::rgba(gw, gh, rgba)?;
+            let glyph = if scale > 1.0 {
+                let tw = ((f64::from(gw) * f64::from(scale)).round() as u32).max(1);
+                let th = ((f64::from(gh) * f64::from(scale)).round() as u32).max(1);
+                upscale::upscale_glyph(&glyph, tw, th)?
+            } else {
+                glyph
+            };
+            Some(Arc::new(glyph))
         })
         .collect()
 }
@@ -1828,16 +1886,37 @@ pub fn quantized_scale(scale: f64) -> f32 {
 }
 
 const MAX_QUARTERS: u8 = 8;
+const MAX_SMALL_QUARTERS: u8 = 12;
 
-fn quarter(scale: f64) -> f32 {
+fn quarter_capped(scale: f64, max_quarters: u8) -> f32 {
     let q = (scale * 4.).ceil() / 4.;
     if q.is_finite() {
-        // Cap decoded picture density at 2x device pixels: bigger large-kit
-        // artwork fills the GPU image atlas (and slows CPU resampling without
-        // a visible gain over the GPU's own upscale).
-        q.clamp(0.25, f64::from(MAX_QUARTERS) * 0.25) as f32
+        q.clamp(0.25, f64::from(max_quarters) * 0.25) as f32
     } else {
         1.
+    }
+}
+
+fn quarter(scale: f64) -> f32 {
+    // Cap large-artwork decoded density at 2× device pixels so large wallpapers
+    // stay within the 256 MiB decode cache budget.
+    quarter_capped(scale, MAX_QUARTERS)
+}
+
+fn quarter_small(scale: f64) -> f32 {
+    // Small UI sprites (<= 256 px) lift the cap to 3× (12 quarters) for crisp
+    // high-DPI / zoomed icons, switches, and knobs with minimal memory cost.
+    quarter_capped(scale, MAX_SMALL_QUARTERS)
+}
+
+fn quarter_for_meta(scale: f64, meta: ImageMeta) -> f32 {
+    if meta
+        .size
+        .is_some_and(|s| s.width.max(s.height) > f64::from(upscale::SMALL_SPRITE_MAX_DIM))
+    {
+        quarter(scale)
+    } else {
+        quarter_small(scale)
     }
 }
 
@@ -1866,18 +1945,16 @@ pub fn stock_face_bytes() -> Option<Vec<u8>> {
     stock::stock_face()
 }
 
-/// Scales `image` to `scale` (no-op at 1.0), using Catmull-Rom for upscales
-/// and Lanczos-2 for downscales with premultiplied-alpha clamping.
+/// Scales `image` to `scale` (no-op at 1.0), using the content-classified
+/// hybrid HiDPI upscaler for upscales and premultiplied Lanczos-2 for downscales.
 pub fn at(image: Image, scale: f32) -> Option<Image> {
-    if scale == 1. {
+    if (scale - 1.).abs() <= 1e-6 {
         return Some(image);
     }
     let size = |n: u32| ((f64::from(n) * f64::from(scale)).round() as u32).max(1);
     let (w, h) = (size(image.width), size(image.height));
     if scale > 1. {
-        // Catmull-Rom keeps edges and bitmap text noticeably crisper than
-        // bilinear when a 1000x636 library page is scaled up.
-        resample(&image, w, h)
+        upscale::upscale(&image, w, h)
     } else {
         // Lanczos-2 keeps fine text and dial ticks crisp when downscaling
         // @2x assets or scaled artwork, without bilinear tent mush.
@@ -1990,9 +2067,14 @@ pub fn rotate(img: &Image, degrees: f64) -> Option<Arc<Image>> {
     Image::rgba(out_w, out_h, out).map(Arc::new)
 }
 
-/// Resamples `img` to `w` × `h` via premultiplied Catmull-Rom.
+/// Resamples `img` to `w` × `h`, routing upscales through the content-classified
+/// hybrid HiDPI upscaler and non-upscales through premultiplied Catmull-Rom.
 pub fn resample(img: &Image, w: u32, h: u32) -> Option<Image> {
-    filtered(img, w, h, (catmull_rom, 2.))
+    if w > img.width || h > img.height {
+        upscale::upscale(img, w, h)
+    } else {
+        filtered(img, w, h, (catmull_rom, 2.))
+    }
 }
 
 fn filtered(img: &Image, w: u32, h: u32, kernel: (fn(f64) -> f64, f64)) -> Option<Image> {
@@ -3228,5 +3310,72 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn small_sprites_lift_hidpi_cap_to_3x_while_large_wallpapers_stay_at_2x() {
+        let small_bytes = png(32, 32, &[240, 140, 30, 255].repeat(32 * 32));
+        let large_bytes = png(320, 40, &[30, 32, 36, 255].repeat(320 * 40));
+        let mut pictures = Pictures::new(Box::new(move |p| match p {
+            "icon.png" => Some(small_bytes.clone()),
+            "wall.png" => Some(large_bytes.clone()),
+            _ => None,
+        }));
+        let meta = ImageMeta::default();
+        let _ = pictures.frame_with_density(AssetRef(0), "icon.png", meta, 0, 3.0);
+        let _ = pictures.frame_with_density(AssetRef(1), "wall.png", meta, 0, 3.0);
+        for _ in 0..2000 {
+            pictures.poll();
+            if pictures.pending() == 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let (icon, icon_density) = pictures
+            .frame_with_density(AssetRef(0), "icon.png", meta, 0, 3.0)
+            .expect("small sprite decoded");
+        assert_eq!((icon.width, icon.height), (96, 96));
+        assert_eq!(icon_density, 3.0);
+
+        let (wall, wall_density) = pictures
+            .frame_with_density(AssetRef(1), "wall.png", meta, 0, 3.0)
+            .expect("large wallpaper decoded");
+        assert_eq!((wall.width, wall.height), (640, 80));
+        assert_eq!(wall_density, 2.0);
+    }
+
+    #[test]
+    fn glyphs_at_scale_cuts_red_markers_and_upscales_smoothly() {
+        // 256 3x3 glyphs under top-row red delimiters; glyph 'A' (65) has a 1px diagonal.
+        let w = 256 * 3;
+        let h = 4;
+        let mut rgba = vec![0u8; w * h * 4];
+        for g in 0..256usize {
+            let x = g * 3;
+            rgba[x * 4..x * 4 + 4].copy_from_slice(&[255, 0, 0, 255]);
+            if g == 65 {
+                for i in 0..3usize {
+                    let off = ((i + 1) * w + x + i) * 4;
+                    rgba[off..off + 4].copy_from_slice(&[255, 255, 255, 255]);
+                }
+            }
+        }
+        let strip = Image::rgba(w as u32, h as u32, rgba).expect("valid font strip");
+        let cut_1x = glyphs_at_scale(&strip, 1.0).expect("1x glyphs");
+        assert_eq!((cut_1x[65].width, cut_1x[65].height), (3, 3));
+
+        let cut_2x = glyphs_at_scale(&strip, 2.0).expect("2x glyphs");
+        assert_eq!(cut_2x.len(), 256);
+        assert_eq!((cut_2x[65].width, cut_2x[65].height), (6, 6));
+        let has_aa_shoulder = cut_2x[65]
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|p| p[3] > 0 && p[3] < 255);
+        assert!(
+            has_aa_shoulder,
+            "2x glyph strip must reconstruct smooth anti-aliased diagonal contours"
+        );
     }
 }
