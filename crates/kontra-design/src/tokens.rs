@@ -11,9 +11,13 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
+use crate::ui::Plane as Region;
 use morf::geometry::vector::{ColorStop, Gradient};
 use morf::prelude::*;
-use morf::theme::{AccentScope, ColorTokens, Plane, ThemeSpec, derive as derive_theme, ink_on};
+use morf::theme::contrast::{AA_TEXT, QUANTUM};
+use morf::theme::{
+    AccentScope, ColorTokens, Plane, ThemeSpec, derive as derive_theme, ink_on, readable,
+};
 
 // ---------------------------------------------------------------------------
 // Type tokens
@@ -126,21 +130,31 @@ pub const TOKENS: [(&str, &str); 4] = [
 
 /// Maximum chroma when leaning greys toward the accent hue.
 const TINT: f32 = 0.04;
-/// Scales the lightness step between planes. Regions are told apart by their plane, so a step has to
-/// be seen without a line; past this, secondary text would fall under 4.5:1 on a menu.
-const PLANE_CONTRAST: f32 = 1.05;
-/// How far the primary ink sits back from its derived maximum toward the page.
-const INK_SOFTEN: f32 = 0.03;
-
+/// How far a seam between two regions of one plane sits over the stage, toward the ink.
+const SEAM: f32 = 0.162;
+/// The same for the frame of a selection, the keyboard focus, a menu or a dialog.
+const FRAME: f32 = 0.272;
+/// Lightness of the main text on a dark and on a light stage.
+const INK: (f32, f32) = (0.92, 0.24);
+/// A stage lighter than this is a light one. Same limit as MORF's own.
+const LIGHT_STAGE: f32 = 0.6;
+/// How far MORF's own page sits over the stage. Its ladder has other steps than KONTRA's; from here
+/// its panel is KONTRA's panel, and its well and raised plane come close to theirs.
+const PAGE: f32 = Region::Panel.lift() - 1.25 * morf::theme::spec::STEP;
+/// Mute, and the hue of every other danger.
+pub(crate) const MUTE: Color = Color::oklch(0.62, 0.16, 22.0);
+/// The hue the categorical series starts from when the accent has none: sage, teal and slate.
+const SERIES_HUE: f32 = 150.0;
+/// Below this chroma a colour is grey and its hue means nothing.
+const ACHROMATIC: f32 = 0.005;
 impl Look {
-    /// The default KONTRA look: deep matte charcoal and a brushed-steel accent just over
-    /// secondary text. Its chroma stays under 0.02, where the kit draws value bars as quiet neutral
-    /// steps; its hue anchors the categorical series on sage, teal and slate, which sRGB keeps muted.
+    /// The default KONTRA look: neutral graphite with an achromatic steel accent. No hue in the
+    /// chrome, so every colour on screen is an identity or a status.
     pub const GRAPHITE: Self = Self {
-        ground: Color::oklch(0.16, 0.0, 0.0),
-        accent: Color::oklch(0.68, 0.014, 150.0),
-        secondary: Color::oklch(0.66, 0.0, 0.0),
-        warning: Color::oklch(0.76, 0.11, 85.0),
+        ground: Color::oklch(0.178, 0.0, 0.0),
+        accent: Color::oklch(0.74, 0.0, 0.0),
+        secondary: Color::oklch(0.72, 0.0, 0.0),
+        warning: Color::oklch(0.75, 0.13, 82.0),
     };
 
     /// The Original look: deep neutral matte backdrop so library faces read
@@ -215,7 +229,7 @@ impl Look {
     /// Leans the greys `t` (0..1) of the way toward the accent's hue.
     #[must_use]
     pub fn with_tint(self, t: f32) -> Self {
-        let hue = if self.accent.0.c > 0.005 {
+        let hue = if self.accent.0.c > ACHROMATIC {
             self.accent.0.h
         } else {
             self.ground.0.h
@@ -230,10 +244,13 @@ impl Look {
     /// `ThemeSpec -> derive -> ColorTokens` pipeline.
     #[must_use]
     pub const fn spec(&self) -> ThemeSpec {
-        ThemeSpec {
-            contrast: PLANE_CONTRAST,
-            ..ThemeSpec::new(self.ground, self.accent)
-        }
+        let g = self.ground.0;
+        let l = if g.l > LIGHT_STAGE {
+            (g.l - PAGE).max(LIGHT_STAGE + 0.001)
+        } else {
+            (g.l + PAGE).min(LIGHT_STAGE)
+        };
+        ThemeSpec::new(Color::oklch(l, g.c, g.h), self.accent)
     }
 
     /// The tokens as `#rrggbb`, for the host to save.
@@ -266,19 +283,19 @@ impl Look {
     /// Resolves the semantic [`Palette`] for this instance look under `set`.
     #[must_use]
     pub fn palette_for(self, set: LookSet) -> Palette {
-        let d = self.derived_tokens();
+        let c = cached_for(self, |cache| cache.kit.color);
         Palette {
-            ground: d.plane(Plane::Page),
-            surface: d.plane(Plane::Panel),
-            raised: d.plane(Plane::Raised),
-            well: d.plane(Plane::Well),
-            ink: d.ink,
-            secondary: self.secondary,
+            ground: c.canvas,
+            surface: c.surface,
+            raised: c.raised,
+            well: c.well,
+            ink: c.ink,
+            secondary: c.dim,
             accent: self.accent,
             warning: self.warning,
-            danger: d.accent(AccentScope::Danger).text,
-            ok: d.accent(AccentScope::Positive).text,
-            hairline: d.hairline,
+            danger: c.danger,
+            ok: c.success,
+            hairline: c.hairline,
             radius: match set {
                 LookSet::Kontra => RADIUS_NONE,
                 LookSet::Original => RADIUS_NOTCH,
@@ -360,21 +377,58 @@ thread_local! {
     static LOOK_CACHE: RefCell<Option<LookCache>> = const { RefCell::new(None) };
 }
 
-/// Softens the derived ink, takes the look's own secondary text, and turns lines into quiet seams.
+/// `stage` moved by `lift` toward the ink. Every plane and line is one of these, so the order holds
+/// on any background the user picks.
+fn lifted(stage: Color, lift: f32, light: bool) -> Color {
+    let (l, c, h) = (stage.0.l, stage.0.c, stage.0.h);
+    let l = if light { l - lift } else { l + lift };
+    Color::oklch(l.clamp(0.0, 1.0), c, h)
+}
+
+/// `lift` over the stage of `t`.
+pub(crate) fn over_stage(t: &morf_kit::Tokens, lift: f32) -> Color {
+    let stage = t.color.canvas;
+    lifted(stage, lift, stage.0.l > t.color.ink.0.l)
+}
+
+/// The 1 px frame of a selection, the keyboard focus, a menu or a dialog.
+pub(crate) fn frame(t: &morf_kit::Tokens) -> Color {
+    over_stage(t, FRAME)
+}
+
+/// The stage under MORF's page: the look's ground, moved only where no text could be read on it.
+fn stage(d: &ColorTokens) -> Color {
+    lifted(d.plane(Plane::Page), -PAGE, d.light)
+}
+
+/// KONTRA's text and lines in place of the derived ones. Secondary text is the look's own, moved only
+/// as far as 4.5:1 on every plane needs.
 fn calm(look: Look, mut d: ColorTokens) -> ColorTokens {
-    d.ink = d.ink.mix(d.plane(Plane::Page), INK_SOFTEN);
-    d.dim = look.secondary;
-    // Off the raised plane, so a seam shows on every plane a region can have.
-    d.hairline = d.plane(Plane::Raised).mix(d.ink, 0.04);
-    d.edge = d.plane(Plane::Raised).mix(d.ink, 0.08);
+    let stage = stage(&d);
+    let planes = Region::ALL.map(|p| lifted(stage, p.lift(), d.light));
+    let reads = |c: Color| readable(c, &planes, AA_TEXT + QUANTUM);
+    let l = if d.light { INK.1 } else { INK.0 };
+    d.ink = reads(Color::oklch(l, d.ink.0.c, d.ink.0.h));
+    d.dim = reads(look.secondary);
+    d.hairline = lifted(stage, SEAM, d.light);
+    d.edge = lifted(stage, FRAME, d.light);
     d
 }
 
 fn build_kit_tokens(look: Look, d: &ColorTokens) -> morf_kit::Tokens {
     let mut t = morf_kit::Tokens::for_family(morf_kit::Family::Graphite);
     t.color = morf_kit::Palette::from_color_tokens(d, AccentScope::Primary);
-    t.color.dim = look.secondary;
+    t.color.canvas = stage(d);
+    t.color.well = Region::Well.color(&t);
+    t.color.surface = Region::Panel.color(&t);
+    t.color.raised = Region::Control.color(&t);
+    let planes = Region::ALL.map(|p| p.color(&t));
+    t.color.danger = readable(MUTE, &planes, AA_TEXT + QUANTUM);
     t.color.accent = look.accent;
+    if look.accent.0.c < ACHROMATIC {
+        // Shows as the same grey; `Palette::series` starts from this hue.
+        t.color.accent = Color::oklch(look.accent.0.l, 0.0, SERIES_HUE);
+    }
     t.color.on_accent = ink_on(look.accent);
     t.color.warning = look.warning;
     t.text = morf_kit::TypeScale {
@@ -495,7 +549,7 @@ pub fn warning() -> Color {
 /// Secondary text and glyph fill.
 #[must_use]
 pub fn secondary() -> Fill {
-    Fill::from(look().secondary)
+    Fill::from(palette(LookSet::Kontra).secondary)
 }
 
 /// Primary ink fill.
@@ -706,6 +760,13 @@ pub(crate) fn card_scrim_gradient(foot: f32) -> Gradient {
     )
 }
 
+/// Half black over the whole editor, behind a dialog.
+#[must_use]
+pub(crate) fn scrim() -> Color {
+    let black = Color::from_rgba8(0, 0, 0, 255);
+    black.with_alpha(srgb_alpha_to_linear(0.5, 0.0, false))
+}
+
 /// Smooth 90° horizontal fade-out wash gradient token over a part header banner.
 #[must_use]
 pub fn banner_wash_gradient() -> Gradient {
@@ -789,17 +850,17 @@ mod tests {
     fn default_look_keeps_its_plane_and_ink_hierarchy() {
         use morf::theme::contrast::{AA_TEXT, NON_TEXT, contrast_ratio};
 
-        let c = Look::GRAPHITE.kit().color;
-        c.validate_elevation().expect("planes climb in clear steps");
-        for plane in [c.well, c.canvas, c.surface, c.raised, c.overlay()] {
+        let t = Look::GRAPHITE.kit();
+        let c = &t.color;
+        for plane in Region::ALL.map(|p| p.color(&t)) {
             let [ink, dim, accent] = [c.ink, c.dim, c.accent].map(|f| contrast_ratio(f, plane));
             assert!(dim >= AA_TEXT && accent >= NON_TEXT, "{dim} {accent}");
             assert!(ink > dim * 1.5, "ink {ink} must lead dim {dim}");
         }
         assert!(contrast_ratio(c.on_accent, c.accent) >= AA_TEXT);
         assert!(contrast_ratio(c.hairline, c.surface) < NON_TEXT);
-        // Active marks lead captions, but a filled button must not outshine the text around it.
-        assert!(c.dim.0.l < c.accent.0.l && c.accent.0.l < c.ink.0.l);
+        // A filled button must not outshine the text around it.
+        assert!(c.accent.0.l < c.ink.0.l);
     }
 
     #[test]

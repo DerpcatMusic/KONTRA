@@ -8,6 +8,7 @@ pub mod layout;
 pub mod menus;
 pub mod musical;
 pub mod tokens;
+pub mod ui;
 
 pub use controls::{
     BoolVal, KNOB_STYLE, KnobSize, ScalarVal, WEDGE_FLOOR_DB, WEDGE_TOP_DB, button, entry, field,

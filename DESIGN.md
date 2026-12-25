@@ -2,10 +2,21 @@
 name: KONTRA
 description: A native multisampler editor with a compact graphite rack and local library artwork.
 colors:
-  ground: "oklch(0.16 0 0)"
-  accent: "oklch(0.68 0.014 150)"
-  secondary: "oklch(0.66 0 0)"
-  warning: "oklch(0.76 0.11 85)"
+  stage: "oklch(0.178 0 0)"
+  well: "oklch(0.201 0 0)"
+  sidebar: "oklch(0.226 0 0)"
+  panel: "oklch(0.269 0 0)"
+  modal: "oklch(0.269 0 0)"
+  shell: "oklch(0.293 0 0)"
+  popup: "oklch(0.305 0 0)"
+  control: "oklch(0.329 0 0)"
+  seam: "oklch(0.34 0 0)"
+  frame: "oklch(0.45 0 0)"
+  accent: "oklch(0.74 0 0)"
+  ink: "oklch(0.92 0 0)"
+  secondary: "oklch(0.72 0 0)"
+  warning: "oklch(0.75 0.13 82)"
+  mute: "oklch(0.62 0.16 22)"
 typography:
   body:
     fontFamily: "Google Sans Flex, Noto Sans, sans-serif"
@@ -53,15 +64,23 @@ Set `→` in Geist Mono, the only bundled face that has it; inside a label, writ
 
 ## 2. Colour
 
-Deep, calm graphite. The four seeds above make every other colour; the planes are neutral, and
-each is one small step lighter than the one below. The plane says what a region is for:
+Neutral graphite, with no hue in the chrome. A plane says what a region is for. Each one is a fixed
+lightness step over the stage (`Plane::lift`), so the order holds on any background the user picks. On
+a light background the steps go down.
 
-| Plane | Holds |
-|---|---|
-| `Well` | what you draw or edit in: curves, waveforms, maps, tables, code |
-| `Page` (ground) | the stage behind them |
-| `Panel` (surface) | what stands beside the stage: tree, inspector, parameter rail, title strip |
-| `Raised` | the top bar, and the one thing that is selected |
+| `ui::Plane` | Over stage | Default | Holds |
+|---|---|---|---|
+| `Stage` | 0 | `#111111` | the window ground, the rack surround, the mixer floor |
+| `Well` | +0.023 | `#161616` | inside a panel: curves, waveforms, maps, code, meters, parameters, text fields |
+| `Sidebar` | +0.048 | `#1c1c1c` | browser, structure tree, inspector, the tabs under a part |
+| `Panel` | +0.091 | `#262626` | part header, modules, parameter rails, every mixer strip |
+| `Modal` | +0.091 | `#262626` | a dialog's body, under a `Shell` header, over a half-black scrim |
+| `Shell` | +0.115 | `#2c2c2c` | the window's top bar and foot |
+| `Popup` | +0.127 | `#2f2f2f` | menus, lists that open, tips |
+| `Control` | +0.151 | `#353535` | the selected row or tab, an active switch, a main action, a bar's fill |
+
+A seam is +0.162 and a frame +0.272. The inside of a panel is always deeper than the panel, and no
+plane is black.
 
 
 - **Neutral selection.** Selected and active are a lighter graphite and full ink, never a hue.
@@ -108,28 +127,40 @@ The list is closed. If a value fits none of these, the value is wrong, not the l
    the macros in `Play` and `Macros`, an effect's cutoff, resonance, drive and mix, and the mixer's
    effect popup. At most 8 in a view and 4 in an effect. None in a tree, table or zone inspector.
    Never under 28 px (`KnobSize`), with one exception: the volume dial in a part's header row.
-2. **No-fill box** (`param_box`, `scalar_box`). For a value you would *say*: a key, a velocity, a
+2. **Box** (`ui::param`, `ParamKind::Box`). For a value you would *say*: a key, a velocity, a
    sample position, and every time, rate, frequency, pitch and phase. Muted name left, value right
-   in Geist Mono, nothing behind them. It drags up and down; a double click types. Modulation is a
-   line at the foot, in the source's colour. A fill would claim that 200 ms is a share of
-   something.
-3. **Bar** (`kit_bar`, the kit's `bar_slider().spread()`). Only where the filled share means
+   in Geist Mono, in a `Well`. It drags up and down; a double click types. Modulation is a
+   line at the foot, in the source's colour. It has no level fill: that would claim that 200 ms is a
+   share of something.
+3. **Bar** (`ui::param`, `ParamKind::Bar`). Only where the filled share means
    something: level, pan, mix, depth, key tracking. Name left,
-   value right, fill behind; a centre line when it goes both ways; modulation as a 2 px line at
+   value right, a `Control` fill in a `Well`; a centre line when it goes both ways; modulation as a 2 px line at
    the foot, in the source's colour.
-4. **Fader with meter, and pan bar.** Console strips only.
+4. **Fader with meter, and pan bar.** Channel strips only (`ui::strip`).
 5. **Canvas** (`CurveSurface`, `SignalPlot`, `mapping_grid_ranged`, `ResponsePlotCanvas`). For two
    linked values. Edit the shape itself; its numbers stand once, in a rail at its left.
 6. **Square toggles, buttons, segments and dropdowns.** Segments for up to about five short
    choices that matter side by side; a dropdown for a list.
 7. **Hairline.** 1 px between neighbours. It is the only divider.
 
-**The rail** (`param_rail`, `beside_rail`). The numbers of a curve are a stack of no-fill boxes
+**The rail** (`ui::rail`). The numbers of a curve are a stack of boxes
 directly left of it, one row each, a hairline between: `A H D S R` for an envelope, frequency, Q
 and gain for a filter, rate, fade and phase for an LFO. A stage goes by its letter; its full name is
 in the tip and for screen readers. The curve is as tall as its rail. Where a card is too narrow for
 a rail and a curve to edit (the LFO cards in `Mod`), the same boxes stand two by two under the
 curve.
+
+**One channel strip** (`ui::strip`). An instrument, its main, bus, aux and rack outputs, the master
+and the channels of the effects page are one strip: one neutral `Panel` face, never a tint. The rows
+stand at the same heights in all of them: header (name over what it is), effects, pan, fader with
+meter, `S M`, route. Only the fader takes the height that is left. A 3 px bar in the part's colour
+runs unbroken over an instrument and its children; master and console have a neutral one. The strip
+draws its own seam at the right, so strips stand in a plain `row`. Only the selected strip has a
+frame.
+
+**`S M`** (`ui::switch`). Solo, then mute, everywhere. Solo is amber (`Warning`): the rest is silent.
+Mute is red (`Danger`): this is silent. A strip that has neither shows both dim, so no row moves. Any
+other switch is `Plain`: `Control` when on.
 
 Gestures are the same on all of them: Shift is fine, Alt-click resets, Escape goes back.
 
@@ -138,12 +169,35 @@ Gestures are the same on all of them: Shift is fine, Alt-click resets, Escape go
 - **Planes first.** A change of plane separates two regions. See the table in section 2. A well
   never holds a well.
 - **Then a hairline.** One 1 px line (`rule`, `vrule`) where two regions or rows of the *same*
-  plane meet, and under a title strip (`band`). Neighbours share it; there is no gap.
-- **A frame is rare.** Only one thing gets a 1 px frame (`framed`): the selected slot or channel
-  (`picked`), or a box under the pointer. Never a panel, a graph or a group of controls. No box in a
-  box, no shadow, no rounded card, no bright line.
+  plane meet, and under a title strip. Neighbours share it; there is no gap.
+- **A frame is rare.** A 1 px frame (`ui::framed`) marks the selected slot or channel, the keyboard
+  focus, a menu and a dialog. Never a panel, a graph or a group of controls. No box in a box, no
+  rounded card, no bright line. Only a menu and a dialog have a shadow.
 - Corners are square. Spacing comes from the tokens; a knob gets 8 to 12 px of room.
 - Traces are about 1.5 px.
+
+### The vocabulary
+
+A view is written in `kontra_design::ui` and nothing else. Each function takes its `&Tokens`; none
+reads the thread's look.
+
+| Function | Is |
+|---|---|
+| `region(t, plane, child)` | a surface in one absolute colour, the same at any depth; `Popup` and `Modal` add their frame and shadow |
+| `menu(t)`, `framed(t, el)` | the tokens for a kit menu, and its frame |
+| `across`, `down` | neighbours with one seam between them, none at the ends |
+| `head(t, plane, start, end)` | the header row, one height everywhere |
+| `item` | a list or tree row; a 3 px identity mark, `Control` when selected |
+| `param` (`Box`, `Bar`) | the one parameter control; range, taper, unit and widest text live on the value |
+| `rail(t, width, params, canvas)` | a canvas with its numbers at the left; the canvas is always wider |
+| `dial` | the machined knob |
+| `press`, `switch`, `pick`, `entry` | a button, a switch, a list, a line of text |
+| `text`, `num` | words, and numbers that keep their width |
+| `strip` | the channel strip |
+
+A control without a fill lets its region show through. No view picks a relative kit role
+(`Role::Group`, `Role::Control`) for a region: it steps with depth, so the same rail gets another
+colour one level down.
 
 ## 6. Type
 

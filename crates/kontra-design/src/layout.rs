@@ -10,8 +10,8 @@ use morf_kit::{
 use crate::controls::icon_button;
 use crate::icons::Icon;
 use crate::tokens::{
-    CONTROL, HAIR, INSET, LookSet, SMALL, SPACE, TEXT, TIGHT, WEIGHT_SEMIBOLD,
-    card_fallback_gradient, card_scrim_gradient, kit, linear_alpha, palette,
+    CONTROL, HAIR, INSET, SMALL, SPACE, TEXT, TIGHT, WEIGHT_SEMIBOLD, card_fallback_gradient,
+    card_scrim_gradient, kit,
 };
 
 pub use morf_kit::activated;
@@ -95,9 +95,8 @@ pub fn framed(el: El) -> El {
 /// Translucent modal scrim backdrop wrapping `content`.
 #[must_use]
 pub fn scrim_backdrop(content: El) -> El {
-    let g = palette(LookSet::Kontra).ground;
     plate(
-        g.with_alpha(linear_alpha(g, 0.6)),
+        crate::tokens::scrim(),
         [row![content]
             .center()
             .pad(INSET)
@@ -309,7 +308,7 @@ mod tests {
     #[test]
     fn activated_guards_mods_and_focus_ring_preserves_stroke() {
         let mut ui = crate::ui();
-        let hair_color = Fill::from(palette(LookSet::Kontra).hairline);
+        let hair_color = Fill::from(crate::tokens::look().palette().hairline);
         let make = || {
             let b = super::focus_ring(
                 block(24.0, 24.0)
