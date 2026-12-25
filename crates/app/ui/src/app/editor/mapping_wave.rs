@@ -35,7 +35,8 @@ use super::super::Action;
 use super::tree::existing_sample_path;
 use super::widgets::{
     WorkbenchUiState, drag_tx_id, emit_edit, format_pan, kit_btn_danger, kit_btn_ghost,
-    kit_btn_primary, kit_btn_soft, kit_toggle, no_group, param_box, plot_style, selected_group,
+    kit_btn_primary, kit_btn_soft, kit_toggle, no_group, param_box, plot_style, readout_reserve,
+    selected_group,
 };
 use crate::keyboard::note_name;
 
@@ -68,12 +69,51 @@ impl ViewMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MapDragMode {
+    Body,
+    KeyLo,
+    KeyHi,
+    VelLo,
+    VelHi,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MapDragSession {
+    zone: usize,
+    mode: MapDragMode,
+    start_key_lo: u8,
+    start_key_hi: u8,
+    start_root: u8,
+    start_vel_lo: u8,
+    start_vel_hi: u8,
+    origin_px: Point,
+    last_key: (u8, u8, u8),
+    last_vel: (u8, u8),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WaveHandle {
+    SampleStart,
+    SampleEnd,
+    LoopStart,
+    LoopEnd,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct WaveDragSession {
+    zone: usize,
+    handle: WaveHandle,
+    total_frames: u32,
+    last_frame: u32,
+}
+
 struct MappingWaveLocal {
     mode: ViewMode,
     inspector_split: f32,
     map_zoom_mode: usize,
-    drag_accum_x: f32,
-    drag_accum_y: f32,
+    map_drag: Option<MapDragSession>,
+    wave_drag: Option<WaveDragSession>,
     collapsed_lanes: HashSet<usize>,
     piano_playing: Option<u8>,
 }
@@ -84,8 +124,8 @@ impl Default for MappingWaveLocal {
             mode: ViewMode::Mapping,
             inspector_split: 0.7,
             map_zoom_mode: 0,
-            drag_accum_x: 0.0,
-            drag_accum_y: 0.0,
+            map_drag: None,
+            wave_drag: None,
             collapsed_lanes: HashSet::new(),
             piano_playing: None,
         }
@@ -520,70 +560,151 @@ fn build_mapping_stage(
         };
     }
 
-    // Live drag-to-reposition selected zone directly on the Mapping Grid.
-    if ui.active(grid_id) {
-        let delta = ui.drag_delta_px(grid_id);
-        if (delta.x != 0.0 || delta.y != 0.0)
-            && let (Some(z), Some(rect)) = (selected_zone, ui.rect(grid_id))
-            && rect.w > 1.0
-            && rect.h > 1.0
-        {
-            local.drag_accum_x += delta.x;
-            local.drag_accum_y += delta.y;
-            let px_per_key = rect.w / key_span;
-            let px_per_vel = rect.h / 127.0;
+    // Live drag-to-resize (edges) or reposition (body) zones directly on the Mapping Grid.
+    let active_grid = ui.active(grid_id) && ui.last_buttons().primary;
+    let mut active_map_target: Option<(usize, MapDragMode)> = None;
+    if let Some(rect) = ui.rect(grid_id)
+        && rect.w > 1.0
+        && rect.h > 1.0
+    {
+        let edge_px = t.space.m;
+        let local_ptr = ui
+            .last_pointer()
+            .map(|p| Point::new(p.x - rect.x, p.y - rect.y));
 
-            if px_per_key > 0.5 && local.drag_accum_x.abs() >= px_per_key {
-                let step = (local.drag_accum_x / px_per_key).trunc() as i16;
-                local.drag_accum_x -= f32::from(step) * px_per_key;
-                let span_k = z.key_hi.saturating_sub(z.key_lo);
-                let next_lo = (i16::from(z.key_lo) + step)
-                    .clamp(0, i16::from(127u8.saturating_sub(span_k)))
-                    as u8;
-                let next_hi = next_lo.saturating_add(span_k).min(127);
-                let next_root = (i16::from(z.root) + step).clamp(0, 127) as u8;
-                if next_lo != z.key_lo || next_hi != z.key_hi {
+        if active_grid {
+            if local.map_drag.is_none()
+                && let Some(ptr) = local_ptr
+                && let Some((z, mode)) =
+                    hit_test_map_zone(zones, selected_idx, (view_lo, view_hi), rect, ptr, edge_px)
+            {
+                selection.scope = EditScope::Zone {
+                    part: part_u8,
+                    group: grp,
+                    zone: z.index,
+                };
+                local.map_drag = Some(MapDragSession {
+                    zone: z.index,
+                    mode,
+                    start_key_lo: z.key_lo,
+                    start_key_hi: z.key_hi,
+                    start_root: z.root,
+                    start_vel_lo: z.vel_lo,
+                    start_vel_hi: z.vel_hi,
+                    origin_px: ptr,
+                    last_key: (z.key_lo, z.key_hi, z.root),
+                    last_vel: (z.vel_lo, z.vel_hi),
+                });
+            }
+
+            if let (Some(sess), Some(ptr)) = (local.map_drag.as_mut(), local_ptr) {
+                active_map_target = Some((sess.zone, sess.mode));
+                let px_per_key = rect.w / key_span;
+                let px_per_vel = rect.h / 127.0;
+                let dx_keys = if px_per_key > 0.5 {
+                    ((ptr.x - sess.origin_px.x) / px_per_key).round() as i16
+                } else {
+                    0
+                };
+                let dy_vel = if px_per_vel > 0.25 {
+                    -((ptr.y - sess.origin_px.y) / px_per_vel).round() as i16
+                } else {
+                    0
+                };
+
+                let next_key = match sess.mode {
+                    MapDragMode::Body => {
+                        let span_k = sess.start_key_hi.saturating_sub(sess.start_key_lo);
+                        let lo = (i16::from(sess.start_key_lo) + dx_keys)
+                            .clamp(0, i16::from(127u8.saturating_sub(span_k)))
+                            as u8;
+                        let hi = lo.saturating_add(span_k).min(127);
+                        let delta_actual = i16::from(lo) - i16::from(sess.start_key_lo);
+                        let root = (i16::from(sess.start_root) + delta_actual).clamp(0, 127) as u8;
+                        (lo, hi, root)
+                    }
+                    MapDragMode::KeyLo => {
+                        let lo = (i16::from(sess.start_key_lo) + dx_keys)
+                            .clamp(0, i16::from(sess.start_key_hi))
+                            as u8;
+                        (lo, sess.start_key_hi, sess.start_root)
+                    }
+                    MapDragMode::KeyHi => {
+                        let hi = (i16::from(sess.start_key_hi) + dx_keys)
+                            .clamp(i16::from(sess.start_key_lo), 127)
+                            as u8;
+                        (sess.start_key_lo, hi, sess.start_root)
+                    }
+                    MapDragMode::VelLo | MapDragMode::VelHi => sess.last_key,
+                };
+
+                if next_key != sess.last_key {
+                    sess.last_key = next_key;
                     emit_edit(
                         out,
                         part,
-                        drag_tx_id(part, 10, grp, z.index),
+                        drag_tx_id(part, 10, grp, sess.zone),
                         EditOp::SetZoneKeyRange {
                             group: grp,
-                            zone: z.index,
-                            lo: next_lo,
-                            hi: next_hi,
-                            root: next_root,
+                            zone: sess.zone,
+                            lo: next_key.0,
+                            hi: next_key.1,
+                            root: next_key.2,
                         },
                     );
                 }
-            }
 
-            if px_per_vel > 0.25 && local.drag_accum_y.abs() >= px_per_vel * 2.0 {
-                let step = -(local.drag_accum_y / px_per_vel).trunc() as i16;
-                local.drag_accum_y += f32::from(step) * px_per_vel;
-                let span_v = z.vel_hi.saturating_sub(z.vel_lo);
-                let next_lo = (i16::from(z.vel_lo) + step)
-                    .clamp(1, i16::from(127u8.saturating_sub(span_v)))
-                    as u8;
-                let next_hi = next_lo.saturating_add(span_v).min(127);
-                if next_lo != z.vel_lo || next_hi != z.vel_hi {
+                let next_vel = match sess.mode {
+                    MapDragMode::Body => {
+                        let span_v = sess.start_vel_hi.saturating_sub(sess.start_vel_lo);
+                        let lo = (i16::from(sess.start_vel_lo) + dy_vel)
+                            .clamp(1, i16::from(127u8.saturating_sub(span_v)))
+                            as u8;
+                        let hi = lo.saturating_add(span_v).min(127);
+                        (lo, hi)
+                    }
+                    MapDragMode::VelLo => {
+                        let lo = (i16::from(sess.start_vel_lo) + dy_vel)
+                            .clamp(1, i16::from(sess.start_vel_hi))
+                            as u8;
+                        (lo, sess.start_vel_hi)
+                    }
+                    MapDragMode::VelHi => {
+                        let hi = (i16::from(sess.start_vel_hi) + dy_vel)
+                            .clamp(i16::from(sess.start_vel_lo), 127)
+                            as u8;
+                        (sess.start_vel_lo, hi)
+                    }
+                    MapDragMode::KeyLo | MapDragMode::KeyHi => sess.last_vel,
+                };
+
+                if next_vel != sess.last_vel {
+                    sess.last_vel = next_vel;
                     emit_edit(
                         out,
                         part,
-                        drag_tx_id(part, 11, grp, z.index),
+                        drag_tx_id(part, 11, grp, sess.zone),
                         EditOp::SetZoneVelRange {
                             group: grp,
-                            zone: z.index,
-                            lo: next_lo,
-                            hi: next_hi,
+                            zone: sess.zone,
+                            lo: next_vel.0,
+                            hi: next_vel.1,
                         },
                     );
                 }
             }
+        } else {
+            local.map_drag = None;
+            if ui.hovered(grid_id)
+                && let Some(ptr) = local_ptr
+                && let Some((z, mode)) =
+                    hit_test_map_zone(zones, selected_idx, (view_lo, view_hi), rect, ptr, edge_px)
+            {
+                active_map_target = Some((z.index, mode));
+            }
         }
-    } else {
-        local.drag_accum_x = 0.0;
-        local.drag_accum_y = 0.0;
+    } else if !active_grid {
+        local.map_drag = None;
     }
 
     // Horizontal velocity gridlines (v=96, 64, 32) + keyswitch strip + selected root-note dot.
@@ -613,6 +734,28 @@ fn build_mapping_stage(
         grid_layers.push(tiles(t, Arc::from(ks_tiles), Tone::Dim).pass_through());
     }
 
+    // Highlight hovered or actively dragged zone boundary edge.
+    if let Some((zi, mode)) = active_map_target
+        && let Some(z) = zones.iter().copied().find(|z| z.index == zi)
+    {
+        let x0 = ((f32::from(z.key_lo) - f32::from(view_lo)) / key_span).clamp(0.0, 1.0);
+        let x1 = ((f32::from(z.key_hi) + 1.0 - f32::from(view_lo)) / key_span).clamp(0.0, 1.0);
+        let y0 = (1.0 - f32::from(z.vel_hi) / 127.0).clamp(0.0, 1.0);
+        let y1 = (1.0 - f32::from(z.vel_lo) / 127.0).clamp(0.0, 1.0);
+        let edge_pts: Option<[(f32, f32); 2]> = match mode {
+            MapDragMode::KeyLo => Some([(x0, y0), (x0, y1)]),
+            MapDragMode::KeyHi => Some([(x1, y0), (x1, y1)]),
+            MapDragMode::VelHi => Some([(x0, y0), (x1, y0)]),
+            MapDragMode::VelLo => Some([(x0, y1), (x1, y1)]),
+            MapDragMode::Body => None,
+        };
+        if let Some(pts) = edge_pts {
+            grid_layers.push(
+                guide_line(Arc::from(pts), t.tone(Tone::Ink), t.stroke.bold, false).pass_through(),
+            );
+        }
+    }
+
     // Root-note dot on the selected zone (matching KODA's unobstructed mapping canvas).
     if let Some(z) = selected_zone
         && z.root >= view_lo
@@ -623,7 +766,14 @@ fn build_mapping_stage(
         grid_layers.push(nodes(t, vec![(rx, ry)], Tone::Ink, Some(0)));
     }
 
-    let grid_stack = stack(grid_layers).h(grid_h);
+    let grid_cursor = match active_map_target.map(|(_, m)| m) {
+        Some(MapDragMode::KeyLo | MapDragMode::KeyHi) => Cursor::EwResize,
+        Some(MapDragMode::VelLo | MapDragMode::VelHi) => Cursor::NsResize,
+        Some(MapDragMode::Body) if active_grid => Cursor::Grabbing,
+        Some(MapDragMode::Body) => Cursor::Grab,
+        None => Cursor::Default,
+    };
+    let grid_stack = stack(grid_layers).h(grid_h).cursor(grid_cursor);
 
     // 2. Top Chromatic Pitch Ruler aligned 1:1 with the Mapping Grid.
     let show_half_oct = (view_hi - view_lo) <= 48;
@@ -677,10 +827,67 @@ fn build_mapping_stage(
     )];
     if let Some(zone) = selected_zone {
         items.extend(build_pinned_waveform_strip(
-            ui, t, part, grp, zone, wave_h, state, out,
+            ui, t, part, grp, zone, wave_h, state, local, out,
         ));
     }
     stacked(t, items)
+}
+
+/// Hit-tests `local_ptr` against mapped zones in `rect` (preferring `selected_idx`), classifying
+/// edge resize handles (`KeyLo`, `KeyHi`, `VelLo`, `VelHi`) vs interior body move (`Body`).
+fn hit_test_map_zone<'a>(
+    zones: &[&'a EditorZone],
+    selected_idx: Option<usize>,
+    (view_lo, view_hi): (u8, u8),
+    rect: Rect,
+    local_ptr: Point,
+    base_edge_px: f32,
+) -> Option<(&'a EditorZone, MapDragMode)> {
+    let key_span = f32::from(view_hi.saturating_sub(view_lo) + 1).max(1.0);
+    let check = |z: &'a EditorZone| -> Option<MapDragMode> {
+        let x0 = ((f32::from(z.key_lo) - f32::from(view_lo)) / key_span) * rect.w;
+        let x1 = ((f32::from(z.key_hi) + 1.0 - f32::from(view_lo)) / key_span) * rect.w;
+        let y0 = (1.0 - f32::from(z.vel_hi) / 127.0) * rect.h;
+        let y1 = (1.0 - f32::from(z.vel_lo) / 127.0) * rect.h;
+        let edge_x = base_edge_px.min(((x1 - x0) * 0.25).max(2.0));
+        let edge_y = base_edge_px.min(((y1 - y0) * 0.25).max(2.0));
+        if local_ptr.x < x0 - edge_x
+            || local_ptr.x > x1 + edge_x
+            || local_ptr.y < y0 - edge_y
+            || local_ptr.y > y1 + edge_y
+        {
+            return None;
+        }
+        let in_y = local_ptr.y >= y0 - edge_y && local_ptr.y <= y1 + edge_y;
+        let in_x = local_ptr.x >= x0 - edge_x && local_ptr.x <= x1 + edge_x;
+        if in_y && (local_ptr.x - x0).abs() <= edge_x {
+            Some(MapDragMode::KeyLo)
+        } else if in_y && (local_ptr.x - x1).abs() <= edge_x {
+            Some(MapDragMode::KeyHi)
+        } else if in_x && (local_ptr.y - y0).abs() <= edge_y {
+            Some(MapDragMode::VelHi)
+        } else if in_x && (local_ptr.y - y1).abs() <= edge_y {
+            Some(MapDragMode::VelLo)
+        } else if local_ptr.x >= x0 && local_ptr.x <= x1 && local_ptr.y >= y0 && local_ptr.y <= y1 {
+            Some(MapDragMode::Body)
+        } else {
+            None
+        }
+    };
+    if let Some(sel) = selected_idx
+        && let Some(&z) = zones.iter().find(|z| z.index == sel)
+        && let Some(mode) = check(z)
+    {
+        return Some((z, mode));
+    }
+    for &z in zones {
+        if Some(z.index) != selected_idx
+            && let Some(mode) = check(z)
+        {
+            return Some((z, mode));
+        }
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -767,23 +974,231 @@ fn build_pinned_waveform_strip(
     zone: &EditorZone,
     plot_h: f32,
     state: &mut WorkbenchUiState,
+    local: &mut MappingWaveLocal,
     out: &mut Vec<Action>,
 ) -> Vec<El> {
     let plot_id = format!("ed-{part}-wave-plot-{}", zone.index);
     let pan_zoom = PanZoom::timeline(PanSpan::UNIT).min_span(0.02);
     let _ = Cx::new(ui).run(plot_id.as_str(), &pan_zoom, &mut state.wave_view);
 
+    let view_range = wave_window(state);
+    let active_handle = drive_wave_handle_drag(
+        ui, t, part, grp, &plot_id, zone, view_range, state, local, out,
+    );
+
     let mut rows = slice_rows(ui, t, part, grp, zone, state, out);
     let plot_el = build_zone_waveform_plot(
         t,
         &plot_id,
         zone,
-        wave_window(state),
+        view_range,
         Some(state.wave_slice_norm),
+        active_handle,
         plot_h,
     );
     rows.insert(1, flush_well(t, [plot_el]));
     rows
+}
+
+fn hit_test_wave_handle(
+    zone: &EditorZone,
+    view_range: [f32; 2],
+    rect: Rect,
+    local_ptr: Point,
+    hit_px: f32,
+) -> Option<WaveHandle> {
+    let frames = zone.end.max(zone.loop_end).max(1) as f32;
+    let [view_lo, view_hi] = view_range;
+    let span = (view_hi - view_lo).max(1e-4);
+    let x_of = |fr: u32| (((fr as f32 / frames) - view_lo) / span) * rect.w;
+
+    let mut candidates: Vec<(WaveHandle, f32, u8)> = Vec::with_capacity(4);
+    if zone.loop_end > zone.loop_start && !matches!(zone.loop_mode, LoopMode::OneShot) {
+        // Loop rails take slight tie-break priority when overlapping sample bounds.
+        candidates.push((
+            WaveHandle::LoopStart,
+            (local_ptr.x - x_of(zone.loop_start)).abs(),
+            0,
+        ));
+        candidates.push((
+            WaveHandle::LoopEnd,
+            (local_ptr.x - x_of(zone.loop_end)).abs(),
+            0,
+        ));
+    }
+    candidates.push((
+        WaveHandle::SampleStart,
+        (local_ptr.x - x_of(zone.start)).abs(),
+        1,
+    ));
+    candidates.push((
+        WaveHandle::SampleEnd,
+        (local_ptr.x - x_of(zone.end)).abs(),
+        1,
+    ));
+
+    candidates
+        .into_iter()
+        .filter(|(_, dist, _)| *dist <= hit_px)
+        .min_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.2.cmp(&b.2)))
+        .map(|(h, _, _)| h)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drive_wave_handle_drag(
+    ui: &Ui,
+    t: &Tokens,
+    part: usize,
+    grp: usize,
+    plot_id: &str,
+    zone: &EditorZone,
+    view_range: [f32; 2],
+    state: &WorkbenchUiState,
+    local: &mut MappingWaveLocal,
+    out: &mut Vec<Action>,
+) -> Option<WaveHandle> {
+    let rect = ui.rect(plot_id)?;
+    if rect.w <= 1.0 || rect.h <= 1.0 {
+        return None;
+    }
+    let local_ptr = ui
+        .last_pointer()
+        .map(|p| Point::new(p.x - rect.x, p.y - rect.y));
+    let dragging_this = ui.active(plot_id) && ui.last_buttons().primary && !ui.mods().alt;
+    let hit_px = t.space.m;
+
+    if dragging_this {
+        let same_zone = local.wave_drag.is_some_and(|s| s.zone == zone.index);
+        if !same_zone
+            && let Some(ptr) = local_ptr
+            && let Some(handle) = hit_test_wave_handle(zone, view_range, rect, ptr, hit_px)
+        {
+            let total_frames = zone.end.max(zone.loop_end).max(1);
+            let init_frame = match handle {
+                WaveHandle::SampleStart => zone.start,
+                WaveHandle::SampleEnd => zone.end,
+                WaveHandle::LoopStart => zone.loop_start,
+                WaveHandle::LoopEnd => zone.loop_end,
+            };
+            local.wave_drag = Some(WaveDragSession {
+                zone: zone.index,
+                handle,
+                total_frames,
+                last_frame: init_frame,
+            });
+        }
+
+        if let (Some(sess), Some(ptr)) = (local.wave_drag.as_mut(), local_ptr)
+            && sess.zone == zone.index
+        {
+            let [view_lo, view_hi] = view_range;
+            let span = (view_hi - view_lo).max(1e-4);
+            let norm = (view_lo + (ptr.x / rect.w).clamp(0.0, 1.0) * span).clamp(0.0, 1.0);
+            let raw_frame = (f64::from(norm) * f64::from(sess.total_frames)).round() as u32;
+
+            match sess.handle {
+                WaveHandle::SampleStart => {
+                    let max_start = zone.end.max(1).saturating_sub(1);
+                    let next = raw_frame.min(max_start);
+                    if next != sess.last_frame {
+                        sess.last_frame = next;
+                        emit_edit(
+                            out,
+                            part,
+                            drag_tx_id(part, 12, grp, zone.index),
+                            EditOp::SetZoneSampleStart {
+                                group: grp,
+                                zone: zone.index,
+                                start: next,
+                                end: zone.end.max(next + 1),
+                            },
+                        );
+                    }
+                }
+                WaveHandle::SampleEnd => {
+                    let min_end = zone.start.saturating_add(1).min(sess.total_frames);
+                    let next = raw_frame.clamp(min_end, sess.total_frames);
+                    if next != sess.last_frame {
+                        sess.last_frame = next;
+                        emit_edit(
+                            out,
+                            part,
+                            drag_tx_id(part, 12, grp, zone.index),
+                            EditOp::SetZoneSampleStart {
+                                group: grp,
+                                zone: zone.index,
+                                start: zone.start,
+                                end: next,
+                            },
+                        );
+                    }
+                }
+                WaveHandle::LoopStart => {
+                    let max_ls = zone.loop_end.max(1).saturating_sub(1);
+                    let mut next = raw_frame.min(max_ls);
+                    if state.wave_zero_cross_snap {
+                        next =
+                            snap_to_zero_crossing(&zone.peaks, next, sess.total_frames).min(max_ls);
+                    }
+                    if next != sess.last_frame {
+                        sess.last_frame = next;
+                        let end = zone.loop_end.max(next + 1).min(sess.total_frames);
+                        emit_edit(
+                            out,
+                            part,
+                            drag_tx_id(part, 13, grp, zone.index),
+                            EditOp::SetZoneLoop {
+                                group: grp,
+                                zone: zone.index,
+                                start: next,
+                                end,
+                                crossfade: zone.loop_crossfade.min(end.saturating_sub(next)),
+                                zero_crossing_snap: state.wave_zero_cross_snap,
+                                mode: zone.loop_mode,
+                            },
+                        );
+                    }
+                }
+                WaveHandle::LoopEnd => {
+                    let min_le = zone.loop_start.saturating_add(1).min(sess.total_frames);
+                    let mut next = raw_frame.clamp(min_le, sess.total_frames);
+                    if state.wave_zero_cross_snap {
+                        next = snap_to_zero_crossing(&zone.peaks, next, sess.total_frames)
+                            .clamp(min_le, sess.total_frames);
+                    }
+                    if next != sess.last_frame {
+                        sess.last_frame = next;
+                        emit_edit(
+                            out,
+                            part,
+                            drag_tx_id(part, 13, grp, zone.index),
+                            EditOp::SetZoneLoop {
+                                group: grp,
+                                zone: zone.index,
+                                start: zone.loop_start,
+                                end: next,
+                                crossfade: zone
+                                    .loop_crossfade
+                                    .min(next.saturating_sub(zone.loop_start)),
+                                zero_crossing_snap: state.wave_zero_cross_snap,
+                                mode: zone.loop_mode,
+                            },
+                        );
+                    }
+                }
+            }
+            return Some(sess.handle);
+        }
+    } else if local.wave_drag.is_some_and(|s| s.zone == zone.index) {
+        local.wave_drag = None;
+    }
+
+    if ui.hovered(plot_id)
+        && let Some(ptr) = local_ptr
+    {
+        return hit_test_wave_handle(zone, view_range, rect, ptr, hit_px);
+    }
+    None
 }
 
 /// The visible part of the sample, `0..=1`.
@@ -1045,12 +1460,25 @@ fn build_lane_edit_stage(
 
         let plot_id = format!("ed-{part}-wave-plot-{}", z.index);
         let plot_h = t.size.control * 4.0 + 2.0 * t.stroke.hairline;
+        let active_handle = drive_wave_handle_drag(
+            ui,
+            t,
+            part,
+            grp,
+            &plot_id,
+            z,
+            [view_lo, view_hi],
+            state,
+            local,
+            out,
+        );
         let plot_el = build_zone_waveform_plot(
             t,
             &plot_id,
             z,
             [view_lo, view_hi],
             is_sel.then_some(state.wave_slice_norm),
+            active_handle,
             plot_h,
         )
         .grow(1.0)
@@ -1123,13 +1551,15 @@ fn envelope(peaks: &[f32], [lo, hi]: [f32; 2], mid: f32, reach: f32) -> Arc<[(f3
 }
 
 /// Builds a live `signal_plot` with `zone.peaks`, translucent amber Loop Region & Crossfade ramp,
-/// Sample Start/End markers, and dashed Slice markers — preserving explicit height in scroll panes.
+/// draggable Sample Start/End and Loop Start/End rails, and dashed Slice markers — preserving
+/// explicit height in scroll panes.
 fn build_zone_waveform_plot(
     t: &Tokens,
     plot_id: &str,
     zone: &EditorZone,
     view_range: [f32; 2],
     head: Option<f32>,
+    active_handle: Option<WaveHandle>,
     plot_h: f32,
 ) -> El {
     let frames = zone.end.max(zone.loop_end).max(1);
@@ -1186,7 +1616,10 @@ fn build_zone_waveform_plot(
         }
     }
 
-    // 1. Loop Region + Crossfade ramp + crisp top bar & edge handles.
+    let mut handle_dots: Vec<(f32, f32)> = Vec::with_capacity(4);
+    let mut lit_dot: Option<usize> = None;
+
+    // 1. Loop Region + Crossfade ramp + crisp top bar & draggable edge handles.
     if zone.loop_end > zone.loop_start && !matches!(zone.loop_mode, LoopMode::OneShot) {
         let lx0 = to_screen_x(loop_s_norm).clamp(0.0, 1.0);
         let lx1 = to_screen_x(loop_e_norm).clamp(0.0, 1.0);
@@ -1231,41 +1664,76 @@ fn build_zone_waveform_plot(
                     ));
                 }
             }
-            // Crisp Loop Start & Loop End vertical rails.
-            let edge = t.tone(Tone::Accent);
+            // Crisp Loop Start & Loop End vertical rails (bold when hovered/dragged).
+            let ls_hot = active_handle == Some(WaveHandle::LoopStart);
+            let le_hot = active_handle == Some(WaveHandle::LoopEnd);
             layers.push(guide_line(
                 Arc::from([(lx0, top_y), (lx0, bot_y)]),
-                edge,
-                t.stroke.regular,
+                t.tone(if ls_hot { Tone::Ink } else { Tone::Accent }),
+                if ls_hot {
+                    t.stroke.bold
+                } else {
+                    t.stroke.regular
+                },
                 false,
             ));
             layers.push(guide_line(
                 Arc::from([(lx1, top_y), (lx1, bot_y)]),
-                edge,
-                t.stroke.regular,
+                t.tone(if le_hot { Tone::Ink } else { Tone::Accent }),
+                if le_hot {
+                    t.stroke.bold
+                } else {
+                    t.stroke.regular
+                },
                 false,
             ));
+            if ls_hot {
+                lit_dot = Some(handle_dots.len());
+            }
+            handle_dots.push((lx0, top_y));
+            if le_hot {
+                lit_dot = Some(handle_dots.len());
+            }
+            handle_dots.push((lx1, top_y));
         }
     }
 
-    // 2. Sample Start / End vertical markers.
+    // 2. Sample Start / End vertical markers (bold when hovered/dragged).
     let sx = to_screen_x(start_norm);
     if (0.0..=1.0).contains(&sx) {
+        let hot = active_handle == Some(WaveHandle::SampleStart);
         layers.push(guide_line(
             Arc::from([(sx, top_y), (sx, bot_y)]),
             t.tone(Tone::Ink),
-            t.stroke.regular,
+            if hot { t.stroke.bold } else { t.stroke.regular },
             false,
         ));
+        if hot {
+            lit_dot = Some(handle_dots.len());
+            handle_dots.push((sx, top_y));
+        }
     }
     let ex = to_screen_x(end_norm);
     if (0.0..=1.0).contains(&ex) {
+        let hot = active_handle == Some(WaveHandle::SampleEnd);
         layers.push(guide_line(
             Arc::from([(ex, top_y), (ex, bot_y)]),
-            t.tone(Tone::Dim),
-            t.stroke.hairline,
+            t.tone(if hot { Tone::Ink } else { Tone::Dim }),
+            if hot {
+                t.stroke.bold
+            } else {
+                t.stroke.hairline
+            },
             false,
         ));
+        if hot {
+            lit_dot = Some(handle_dots.len());
+            handle_dots.push((ex, top_y));
+        }
+    }
+
+    if !handle_dots.is_empty() {
+        layers.push(nodes(t, handle_dots, Tone::Ink, lit_dot));
     }
 
     // 3. Slice markers (dashed lines).
@@ -1283,7 +1751,16 @@ fn build_zone_waveform_plot(
         }
     }
 
-    stack(layers).min_h(plot_h).h(plot_h).shrink(0)
+    let cursor = if active_handle.is_some() {
+        Cursor::EwResize
+    } else {
+        Cursor::Default
+    };
+    stack(layers)
+        .min_h(plot_h)
+        .h(plot_h)
+        .shrink(0)
+        .cursor(cursor)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1984,7 +2461,12 @@ pub(super) fn compact_drag(
     readout: &str,
 ) -> (El, f64, bool) {
     let mut v = EditorVal::new(id, title, val, lo, hi, default, readout).steps(steps);
-    let el = bar_slider(&mut v).spread().el(ui, t).flex(1.0).min_w(0);
+    let el = bar_slider(&mut v)
+        .spread()
+        .reserve(readout_reserve(readout, lo, hi))
+        .el(ui, t)
+        .flex(1.0)
+        .min_w(0);
     (el, v.value, v.changed)
 }
 

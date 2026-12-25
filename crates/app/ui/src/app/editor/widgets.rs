@@ -11,7 +11,8 @@ use kontra_design::{
     BoolVal, KNOB_STYLE, KnobSize, ScalarVal as EditorVal, note_name, part_color, seam,
 };
 use kontra_protocol::edit::{
-    EditOp, EditScope, EditorEffectSlot, EditorPillar, EditorRack, EditorSelection, EditorSnapshot,
+    EditOp, EditScope, EditorEffectSlot, EditorModRoute, EditorPillar, EditorRack, EditorSelection,
+    EditorSnapshot,
 };
 use morf::geometry::Point;
 use morf::prelude::*;
@@ -24,6 +25,10 @@ use morf_kit_controls::{
 use morf_kit_curve::{CurveConstraints, CurveModel, CurveState, CurveSurface, Knot, SegmentMode};
 use morf_kit_data::s2_icon_font;
 use morf_kit_data::signal_plot::SignalPlotStyle;
+use morf_kit_mod::{
+    ModBadgeAction, ModDepthBadge, ModMode, ModPolarity, ModRouteSample, ModTargetSummary,
+    format_depth_percent, mod_depth_badge,
+};
 
 use super::super::Action;
 
@@ -102,6 +107,25 @@ pub(super) enum TreeContextTarget {
     Zone { group: usize, zone: usize },
 }
 
+/// Per-LFO interactive MSEG curve editing state.
+pub(super) struct LfoCurveState {
+    pub(super) surface: CurveSurface,
+    pub(super) model: CurveModel,
+    pub(super) snap_hash: u64,
+}
+
+impl LfoCurveState {
+    pub(super) fn new(model: CurveModel, snap_hash: u64) -> Self {
+        let mut st = CurveState::new();
+        st.ruler_height = 0.0;
+        Self {
+            surface: CurveSurface::new(st, 0),
+            model,
+            snap_hash,
+        }
+    }
+}
+
 /// Transient UI state owned per part via `ui.local::<WorkbenchUiState>(id)`.
 pub(super) struct WorkbenchUiState {
     pub(super) initialized: bool,
@@ -146,7 +170,7 @@ pub(super) struct WorkbenchUiState {
     pub(super) amp_env_model: CurveModel,
     pub(super) amp_env_hash: u64,
 
-    // Modulation matrix & shaper curve
+    // Modulation matrix, shaper curve & per-LFO MSEG curves
     pub(super) mod_drag_source: Option<String>,
     pub(super) mod_add_src_idx: usize,
     pub(super) mod_add_tgt_idx: usize,
@@ -154,6 +178,7 @@ pub(super) struct WorkbenchUiState {
     pub(super) mod_shaper_surface: CurveSurface,
     pub(super) mod_shaper_model: CurveModel,
     pub(super) mod_shaper_init: bool,
+    pub(super) lfo_curves: HashMap<(usize, usize), LfoCurveState>,
 
     // Macros & UI builder
     pub(super) macro_new_name: String,
@@ -216,6 +241,7 @@ impl Default for WorkbenchUiState {
             mod_shaper_surface: CurveSurface::new(shaper_state, 0),
             mod_shaper_model: default_shaper_curve(),
             mod_shaper_init: false,
+            lfo_curves: HashMap::new(),
             macro_new_name: String::new(),
             macro_selected: 0,
             macro_bind_target_idx: 0,
@@ -336,6 +362,46 @@ fn leading_number(text: &str) -> Option<f64> {
     number.parse::<f64>().ok().map(|n| n * scale)
 }
 
+/// Widest readout sample for `ValueControl::reserve()` so numeric drags never trigger Taffy
+/// relayout jitter across any editor bar slider.
+#[must_use]
+pub(super) fn readout_reserve(readout: &str, lo: f64, hi: f64) -> &'static str {
+    if readout.ends_with(" dB") {
+        "-60.0 dB"
+    } else if readout.ends_with(" st") {
+        "-24.0 st"
+    } else if readout.ends_with(" kHz") {
+        "20.0 kHz"
+    } else if readout.ends_with(" Hz") {
+        "20.00 Hz"
+    } else if readout.ends_with(" ms") {
+        "8000 ms"
+    } else if readout.ends_with(" s") {
+        "10.00 s"
+    } else if readout.ends_with('%') {
+        if lo < 0.0 {
+            "-100%"
+        } else if hi > 1.0 {
+            "200%"
+        } else {
+            "100%"
+        }
+    } else if readout.ends_with('\u{b0}') {
+        "360\u{b0}"
+    } else if readout.ends_with('x') {
+        "4.00x"
+    } else if readout == "C"
+        || readout.starts_with('L') && readout[1..].bytes().all(|b| b.is_ascii_digit())
+        || readout.starts_with('R') && readout[1..].bytes().all(|b| b.is_ascii_digit())
+    {
+        "L100"
+    } else if lo < 0.0 {
+        "-60.0"
+    } else {
+        "100.0"
+    }
+}
+
 /// The reach of a modulation `depth` from `at`, in its source's colour; `None` when it is nil.
 fn reach(at: f64, modulation: Option<(f32, Color)>) -> Option<ModReach> {
     let (depth, color) = modulation.filter(|(depth, _)| depth.abs() > 1e-4)?;
@@ -348,11 +414,12 @@ fn bar_el(
     ui: &mut Ui,
     t: &Tokens,
     v: &mut EditorVal,
+    reserve: &str,
     parse: impl Fn(&str) -> Option<f64>,
     modulation: Option<(f32, Color)>,
 ) -> El {
     let reach = reach(v.norm(), modulation);
-    let mut bar = bar_slider(v).spread().parse_with(parse);
+    let mut bar = bar_slider(v).spread().reserve(reserve).parse_with(parse);
     if let Some(reach) = reach {
         bar = bar.modulated(reach);
     }
@@ -434,7 +501,7 @@ pub(super) fn effect_controls(
         };
         let hero = knobs.len() < MAX_HEROES && is_hero(&pm.name);
         let control = if hero { hero_knob } else { kit_bar };
-        let (el, value, changed) = control(
+        let (mut el, value, changed) = control(
             ui,
             t,
             Id::from(format!("{id_prefix}-s-{}-p-{}", fx.slot, pm.id)),
@@ -456,6 +523,51 @@ pub(super) fn effect_controls(
                     value: value as f32,
                 },
             );
+        }
+        if hero
+            && let Some(g) = group
+            && let Some(route) = strongest_mod_route(snap, g, &pm.name)
+        {
+            let badge_id = format!("{id_prefix}-s-{}-p-{}-modbadge", fx.slot, pm.id);
+            let tip = format!(
+                "{} to {}: {} (drag depth, right-click remove)",
+                route.source,
+                route.target,
+                format_depth_percent(route.depth, ModPolarity::Bipolar)
+            );
+            let spec = ModDepthBadge::new(&badge_id, route.depth)
+                .polarity(ModPolarity::Bipolar)
+                .tone_slot(source_slot(&route.source))
+                .tooltip(Some(&tip))
+                .a11y_label(&route.source);
+            let (badge, action) = mod_depth_badge(ui, t, &spec);
+            match action {
+                ModBadgeAction::SetDepth(depth) | ModBadgeAction::CommitDepth(depth) => {
+                    emit_edit(
+                        out,
+                        part,
+                        drag_tx_id(part, 31, g, route.index),
+                        EditOp::SetModRouteDepth {
+                            group: g,
+                            route: route.index,
+                            depth,
+                        },
+                    );
+                }
+                ModBadgeAction::Remove => {
+                    emit_edit(
+                        out,
+                        part,
+                        0,
+                        EditOp::RemoveModRoute {
+                            group: g,
+                            route: route.index,
+                        },
+                    );
+                }
+                ModBadgeAction::None | ModBadgeAction::Inspect => {}
+            }
+            el = strip_nowrap(t, [el, badge]).align(Align::Start).shrink(0);
         }
         if hero { &mut knobs } else { &mut bars }.push(el);
     }
@@ -524,7 +636,14 @@ pub(in crate::app) fn kit_bar(
             .filter(|_| typed)
             .map(|n| (n.clamp(lo, hi) - lo) / (hi - lo))
     };
-    let el = bar_el(ui, t, &mut v, parse, modulation);
+    let el = bar_el(
+        ui,
+        t,
+        &mut v,
+        readout_reserve(readout, lo, hi),
+        parse,
+        modulation,
+    );
     (el, v.value, v.changed)
 }
 
@@ -544,7 +663,14 @@ pub(in crate::app) fn kit_bar_tapered(
     let top = hi.cbrt();
     let mut v = EditorVal::new(id, name, val.cbrt(), 0.0, top, default.cbrt(), readout);
     let parse = |text: &str| leading_number(text).map(|n| n.clamp(0.0, hi).cbrt() / top);
-    let el = bar_el(ui, t, &mut v, parse, modulation);
+    let el = bar_el(
+        ui,
+        t,
+        &mut v,
+        readout_reserve(readout, 0.0, hi),
+        parse,
+        modulation,
+    );
     let next = if v.changed { v.value.powi(3) } else { val };
     (el, next, v.changed)
 }
@@ -734,7 +860,27 @@ pub(super) fn bus_color(index: usize) -> Color {
     part_color(index)
 }
 
-/// The summed depth of the routes into `group`'s `target_key`, and the colour of the deepest one.
+/// Strongest active modulation route into `group`'s `target_key`.
+#[must_use]
+pub(super) fn strongest_mod_route<'a>(
+    snap: &'a EditorSnapshot,
+    group: usize,
+    target_key: &str,
+) -> Option<&'a EditorModRoute> {
+    let needle = target_key.to_ascii_lowercase();
+    snap.mod_routes
+        .iter()
+        .filter(|r| {
+            r.group == group && !r.bypassed && r.target.to_ascii_lowercase().contains(&needle)
+        })
+        .max_by(|a, b| a.depth.abs().total_cmp(&b.depth.abs()))
+}
+
+/// Sentinel palette slot for neutral played modulators inside [`ModRouteSample`].
+const NEUTRAL_MOD_SLOT: u8 = u8::MAX;
+
+/// The summed depth of the routes into `group`'s `target_key`, and the colour of the deepest one,
+/// aggregated through [`ModTargetSummary::from_routes`].
 #[must_use]
 pub(super) fn mod_ring_for_target(
     t: &Tokens,
@@ -743,14 +889,32 @@ pub(super) fn mod_ring_for_target(
     target_key: &str,
 ) -> Option<(f32, Color)> {
     let needle = target_key.to_ascii_lowercase();
-    let into = || {
-        snap.mod_routes.iter().filter(|r| {
-            r.group == group && !r.bypassed && r.target.to_ascii_lowercase().contains(&needle)
+    let samples: Vec<ModRouteSample> = snap
+        .mod_routes
+        .iter()
+        .filter(|r| r.group == group && r.target.to_ascii_lowercase().contains(&needle))
+        .map(|r| ModRouteSample {
+            depth: r.depth,
+            live_offset: 0.0,
+            polarity: if source_slot(&r.source) == Some(2) {
+                ModPolarity::Bipolar
+            } else {
+                ModPolarity::Unipolar
+            },
+            mode: ModMode::Add,
+            tone_slot: source_slot(&r.source).unwrap_or(NEUTRAL_MOD_SLOT),
+            enabled: !r.bypassed,
         })
+        .collect();
+    let summary = ModTargetSummary::from_routes(0.5, &samples);
+    if summary.active_count == 0 {
+        return None;
+    }
+    let color = match summary.primary_tone_slot {
+        Some(slot) if slot != NEUTRAL_MOD_SLOT => t.color.series(slot),
+        _ => t.tone(Tone::Dim),
     };
-    let deepest = into().max_by(|a, b| a.depth.abs().total_cmp(&b.depth.abs()))?;
-    let sum: f32 = into().map(|r| r.depth).sum();
-    Some((sum.clamp(-1.0, 1.0), source_color(t, &deepest.source)))
+    Some((summary.net_delta, color))
 }
 
 /// Pure-token vertical color accent notch for KODA-style articulation/group rows.

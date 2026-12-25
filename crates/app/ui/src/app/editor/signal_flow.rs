@@ -23,7 +23,7 @@ use morf_kit_overlay::{MenuItem, MenuPlace, action_menu_at, heading, item, separ
 use super::super::Action;
 use super::fx_chain;
 use super::mapping_wave::mono;
-use super::modulation::{LFO_SHAPES, lfo_value};
+use super::modulation::{LFO_SHAPES, lfo_curve_value, lfo_value};
 use super::widgets::{
     WorkbenchTab, WorkbenchUiState, cell_grid, columns, drag_tx_id, effect_controls, emit_edit,
     format_pan, hash_val, kit_bar, kit_bar_tapered, kit_btn_add, kit_btn_danger, kit_btn_ghost,
@@ -1092,7 +1092,7 @@ fn lfos(
             t,
             Role::Inset,
             stacked([guide_line(
-                lfo_preview_points(lfo.wave, lfo.phase),
+                lfo_preview_points(lfo),
                 source_color(t, "LFO"),
                 t.stroke.regular,
                 false,
@@ -1114,13 +1114,20 @@ fn lfos(
     stacked(rows)
 }
 
-/// One cycle as the engine plays it. Random has no fixed shape: it draws held steps.
-fn lfo_preview_points(wave: u8, phase: f32) -> Arc<[(f32, f32)]> {
+/// One cycle as the engine plays it. Uses live MSEG knots when present; Random draws held steps.
+fn lfo_preview_points(lfo: &kontra_protocol::edit::EditorLfo) -> Arc<[(f32, f32)]> {
     const STEPS: u32 = 96;
+    let use_curve = !matches!(lfo.wave, 5..=7) && lfo.curve.len() >= 2;
     (0..=STEPS)
         .map(|i| {
             let x = i as f32 / STEPS as f32;
-            let value = lfo_value(wave, phase, x.min(1.0 - f32::EPSILON)).unwrap_or_else(|| {
+            let at = x.min(1.0 - f32::EPSILON);
+            let value = if use_curve {
+                lfo_curve_value(&lfo.curve, lfo.phase, at)
+            } else {
+                lfo_value(lfo.wave, lfo.phase, at)
+            }
+            .unwrap_or_else(|| {
                 let held = i / 12;
                 (held.wrapping_mul(2_654_435_761) >> 24) as f32 / 127.5 - 1.0
             });

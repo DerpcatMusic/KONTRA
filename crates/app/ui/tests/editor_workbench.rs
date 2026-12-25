@@ -633,3 +633,315 @@ fn wave_editor_pan_zoom_wheel_zooms_and_fit_resets() {
         "Fit button must reset zoom back to 1.0x"
     );
 }
+
+#[test]
+fn lfo_mseg_preset_selection_and_knot_drag_emit_set_group_lfo_curve() {
+    let mut bench = Bench::new((1280.0, 900.0));
+    let mut app = editor_app();
+    app.view.editor_selection.pillar = EditorPillar::Modulation;
+    settle(&mut bench, &mut app);
+
+    // Scroll main pane so LFO 1 CurveSurface and its preset picker are in view.
+    if let (Some(sr), Some(cr)) = (
+        bench.ui.rect("ed-0-main-scroll"),
+        bench.ui.rect("ed-0-mod-lfo-0-curve"),
+    ) && cr.y + cr.h > sr.y + sr.h
+    {
+        bench.ui.set_scroll_y(
+            "ed-0-main-scroll",
+            (cr.y + cr.h - sr.y - sr.h + 32.0).max(0.0),
+        );
+        settle(&mut bench, &mut app);
+    }
+
+    // (a) Selecting a curated preset ("Ducking Pump" = row 14 in categorized 2-column preset menu)
+    // emits SetGroupLfoCurve with exact knots.
+    let _ = click_id(&mut bench, &mut app, "ed-0-mod-lfo-0-wave");
+    settle(&mut bench, &mut app);
+    let pick_acts = click_id(&mut bench, &mut app, "ed-0-mod-lfo-0-wave:14");
+    let pump_knots = pick_acts
+        .iter()
+        .find_map(|a| match a {
+            Action::Edit {
+                part: 0,
+                tx_id: 0,
+                op:
+                    EditOp::SetGroupLfoCurve {
+                        group: 0,
+                        lfo: 0,
+                        knots,
+                    },
+            } => Some(knots.clone()),
+            _ => None,
+        })
+        .expect("picking Ducking Pump preset must emit EditOp::SetGroupLfoCurve");
+    let [k0, k1, k2] = pump_knots.as_slice() else {
+        panic!("Ducking Pump must have 3 knots: {pump_knots:?}");
+    };
+    assert!((k0.x - 0.0).abs() < 1e-4 && (k0.y - 0.0).abs() < 1e-4);
+    assert!((k0.tension - (-0.25)).abs() < 1e-4 && k0.mode == 1);
+    assert!((k1.x - 0.75).abs() < 1e-4 && (k1.y - 1.0).abs() < 1e-4);
+    assert!((k2.x - 1.0).abs() < 1e-4 && (k2.y - 0.0).abs() < 1e-4);
+
+    // Also verify selecting "Trance Gate 8" (row 18) emits all 9 Hold knots.
+    let _ = click_id(&mut bench, &mut app, "ed-0-mod-lfo-0-wave");
+    settle(&mut bench, &mut app);
+    let gate_acts = click_id(&mut bench, &mut app, "ed-0-mod-lfo-0-wave:18");
+    let gate_knots = gate_acts
+        .iter()
+        .find_map(|a| match a {
+            Action::Edit {
+                part: 0,
+                op:
+                    EditOp::SetGroupLfoCurve {
+                        group: 0,
+                        lfo: 0,
+                        knots,
+                    },
+                ..
+            } => Some(knots.clone()),
+            _ => None,
+        })
+        .expect("picking Trance Gate 8 preset must emit EditOp::SetGroupLfoCurve");
+    assert_eq!(gate_knots.len(), 9);
+    assert!(gate_knots.iter().all(|k| k.mode == 3));
+
+    // Switch back to Ducking Pump (row 14; knot 1 at x=0.75, y=1.0) and drag knot 1 down and left.
+    let _ = click_id(&mut bench, &mut app, "ed-0-mod-lfo-0-wave");
+    settle(&mut bench, &mut app);
+    let _ = click_id(&mut bench, &mut app, "ed-0-mod-lfo-0-wave:14");
+    settle(&mut bench, &mut app);
+
+    let r = bench.rect("ed-0-mod-lfo-0-curve");
+    let knot1 = Vec2::new(r.x + r.w * 0.75, r.y + 1.0);
+    let target = Vec2::new(r.x + r.w * 0.50, r.y + r.h * 0.50);
+    let mut drag_acts = Vec::new();
+    bench.hover(knot1, &mut |ui| {
+        let resp = app::view(ui, &mut app);
+        drag_acts.extend(resp.changed);
+        resp.el
+    });
+    bench.press(knot1, &mut |ui| {
+        let resp = app::view(ui, &mut app);
+        drag_acts.extend(resp.changed);
+        resp.el
+    });
+    bench.move_held(target, false, &mut |ui| {
+        let resp = app::view(ui, &mut app);
+        drag_acts.extend(resp.changed);
+        resp.el
+    });
+    bench.release(target, &mut |ui| {
+        let resp = app::view(ui, &mut app);
+        drag_acts.extend(resp.changed);
+        resp.el
+    });
+
+    let dragged = drag_acts
+        .iter()
+        .rev()
+        .find_map(|a| match a {
+            Action::Edit {
+                part: 0,
+                tx_id,
+                op:
+                    EditOp::SetGroupLfoCurve {
+                        group: 0,
+                        lfo: 0,
+                        knots,
+                    },
+            } if *tx_id != 0 => Some(knots.clone()),
+            _ => None,
+        })
+        .expect("dragging a knot on CurveSurface must emit coalesced EditOp::SetGroupLfoCurve");
+    let k1 = dragged.get(1).expect("dragged curve must keep knot 1");
+    assert!(
+        (k1.x - 0.50).abs() < 0.08 && (k1.y - 0.50).abs() < 0.12,
+        "expected knot 1 near (0.50, 0.50), got {k1:?}"
+    );
+}
+
+#[test]
+fn map_grid_zone_drag_and_waveform_loop_sample_handle_drag_emit_edits() {
+    let mut bench = Bench::new((1280.0, 960.0));
+    let mut app = editor_app();
+    app.view.editor_selection.scope = EditScope::Zone {
+        part: 0,
+        group: 0,
+        zone: 0,
+    };
+    app.view.editor_selection.pillar = EditorPillar::Components;
+    settle(&mut bench, &mut app);
+
+    // 1. Drag Zone 0's body on the Mapping Grid -> emits coalesced SetZoneKeyRange.
+    // Zone 0 is key 36..=60 in Fit range 36..=95 (60 keys across), vel 1..=127.
+    let grid_r = bench.rect("ed-0-map-grid");
+    let zone0_body = Vec2::new(
+        grid_r.x + grid_r.w * (12.0 / 60.0),
+        grid_r.y + grid_r.h * 0.5,
+    );
+    let zone0_body_to = Vec2::new(zone0_body.x + grid_r.w * (4.0 / 60.0), zone0_body.y);
+    let mut grid_acts = Vec::new();
+    bench.hover(zone0_body, &mut |ui| {
+        let resp = app::view(ui, &mut app);
+        grid_acts.extend(resp.changed);
+        resp.el
+    });
+    bench.press(zone0_body, &mut |ui| {
+        let resp = app::view(ui, &mut app);
+        grid_acts.extend(resp.changed);
+        resp.el
+    });
+    bench.move_held(zone0_body_to, false, &mut |ui| {
+        let resp = app::view(ui, &mut app);
+        grid_acts.extend(resp.changed);
+        resp.el
+    });
+    bench.release(zone0_body_to, &mut |ui| {
+        let resp = app::view(ui, &mut app);
+        grid_acts.extend(resp.changed);
+        resp.el
+    });
+    assert!(
+        grid_acts.iter().any(|a| matches!(
+            a,
+            Action::Edit {
+                part: 0,
+                tx_id,
+                op: EditOp::SetZoneKeyRange {
+                    group: 0,
+                    zone: 0,
+                    lo,
+                    hi,
+                    ..
+                },
+            } if *tx_id != 0 && *lo > 36 && *hi > 60
+        )),
+        "dragging zone body on map grid must emit SetZoneKeyRange: {grid_acts:?}"
+    );
+
+    // 2. Drag Zone 0's top velocity boundary (vel_hi=127) downward -> emits SetZoneVelRange.
+    let vel_top = Vec2::new(grid_r.x + grid_r.w * (12.0 / 60.0), grid_r.y + 2.0);
+    let vel_top_to = Vec2::new(vel_top.x, grid_r.y + grid_r.h * 0.25);
+    let mut vel_acts = Vec::new();
+    bench.hover(vel_top, &mut |ui| {
+        let resp = app::view(ui, &mut app);
+        vel_acts.extend(resp.changed);
+        resp.el
+    });
+    bench.press(vel_top, &mut |ui| {
+        let resp = app::view(ui, &mut app);
+        vel_acts.extend(resp.changed);
+        resp.el
+    });
+    bench.move_held(vel_top_to, false, &mut |ui| {
+        let resp = app::view(ui, &mut app);
+        vel_acts.extend(resp.changed);
+        resp.el
+    });
+    bench.release(vel_top_to, &mut |ui| {
+        let resp = app::view(ui, &mut app);
+        vel_acts.extend(resp.changed);
+        resp.el
+    });
+    assert!(
+        vel_acts.iter().any(|a| matches!(
+            a,
+            Action::Edit {
+                part: 0,
+                tx_id,
+                op: EditOp::SetZoneVelRange {
+                    group: 0,
+                    zone: 0,
+                    lo: 1,
+                    hi,
+                },
+            } if *tx_id != 0 && *hi < 127
+        )),
+        "dragging zone top velocity edge must emit SetZoneVelRange: {vel_acts:?}"
+    );
+
+    // 3. Drag Loop Start (12_000 / 48_000 = 0.25) on the Waveform SignalPlot -> emits SetZoneLoop.
+    let wave_r = bench.rect("ed-0-wave-plot-0");
+    let ls_pt = Vec2::new(wave_r.x + wave_r.w * 0.25, wave_r.y + wave_r.h * 0.5);
+    let ls_to = Vec2::new(wave_r.x + wave_r.w * 0.40, ls_pt.y);
+    let mut loop_acts = Vec::new();
+    bench.hover(ls_pt, &mut |ui| {
+        let resp = app::view(ui, &mut app);
+        loop_acts.extend(resp.changed);
+        resp.el
+    });
+    bench.press(ls_pt, &mut |ui| {
+        let resp = app::view(ui, &mut app);
+        loop_acts.extend(resp.changed);
+        resp.el
+    });
+    bench.move_held(ls_to, false, &mut |ui| {
+        let resp = app::view(ui, &mut app);
+        loop_acts.extend(resp.changed);
+        resp.el
+    });
+    bench.release(ls_to, &mut |ui| {
+        let resp = app::view(ui, &mut app);
+        loop_acts.extend(resp.changed);
+        resp.el
+    });
+    assert!(
+        loop_acts.iter().any(|a| matches!(
+            a,
+            Action::Edit {
+                part: 0,
+                tx_id,
+                op: EditOp::SetZoneLoop {
+                    group: 0,
+                    zone: 0,
+                    start,
+                    end: 36_000,
+                    ..
+                },
+            } if *tx_id != 0 && *start > 12_000 && *start < 36_000
+        )),
+        "dragging waveform Loop Start rail must emit SetZoneLoop: {loop_acts:?}"
+    );
+
+    // 4. Drag Sample Start (0 / 48_000 = 0.0) right on the Waveform SignalPlot -> emits SetZoneSampleStart.
+    let ss_pt = Vec2::new(wave_r.x + 1.0, wave_r.y + wave_r.h * 0.5);
+    let ss_to = Vec2::new(wave_r.x + wave_r.w * 0.12, ss_pt.y);
+    let mut sample_acts = Vec::new();
+    bench.hover(ss_pt, &mut |ui| {
+        let resp = app::view(ui, &mut app);
+        sample_acts.extend(resp.changed);
+        resp.el
+    });
+    bench.press(ss_pt, &mut |ui| {
+        let resp = app::view(ui, &mut app);
+        sample_acts.extend(resp.changed);
+        resp.el
+    });
+    bench.move_held(ss_to, false, &mut |ui| {
+        let resp = app::view(ui, &mut app);
+        sample_acts.extend(resp.changed);
+        resp.el
+    });
+    bench.release(ss_to, &mut |ui| {
+        let resp = app::view(ui, &mut app);
+        sample_acts.extend(resp.changed);
+        resp.el
+    });
+    assert!(
+        sample_acts.iter().any(|a| matches!(
+            a,
+            Action::Edit {
+                part: 0,
+                tx_id,
+                op: EditOp::SetZoneSampleStart {
+                    group: 0,
+                    zone: 0,
+                    start,
+                    end: 48_000,
+                },
+            } if *tx_id != 0 && *start > 0 && *start < 48_000
+        )),
+        "dragging waveform Sample Start rail must emit SetZoneSampleStart: {sample_acts:?}"
+    );
+}

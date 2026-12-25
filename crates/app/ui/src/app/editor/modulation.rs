@@ -7,9 +7,12 @@
 //! Colour says what kind of modulator it is and nothing else: LFOs, envelopes, and ink for what is
 //! played.
 
+use std::sync::Arc;
+
 use kontra_design::{ScalarVal as EditorVal, a11y_button, rule, seam, vhair};
 use kontra_protocol::edit::{
-    EditOp, EditorEnvelope, EditorLfo, EditorModRoute, EditorSelection, EditorSnapshot,
+    EditOp, EditorCurveKnot, EditorEnvelope, EditorLfo, EditorModRoute, EditorSelection,
+    EditorSnapshot,
 };
 use morf::geometry::{Point, Rect as GeomRect};
 use morf::prelude::*;
@@ -19,14 +22,19 @@ use morf_kit::{
 };
 use morf_kit_controls::{ControlSize, bar_slider, segmented};
 use morf_kit_curve::{CurveConstraints, CurveModel, Knot, PointSpec, SegmentMode};
-use morf_kit_data::{ResponsePlotCanvas, nodes};
-use morf_kit_mod::{CablePreview, ModPolarity, cable_overlay, format_depth_percent};
+use morf_kit_data::{ResponsePlotCanvas, guide_line, nodes};
+use morf_kit_mod::{
+    CablePreview, ModBadgeAction, ModDepthBadge, ModPolarity, cable_overlay, format_depth_percent,
+    mod_depth_badge,
+};
+use morf_kit_overlay::{MenuItem, MenuPlace, action_menu_at, heading, item, separator};
 
 use super::super::Action;
 use super::mapping_wave::mono;
 use super::widgets::{
-    WorkbenchUiState, drag_tx_id, emit_edit, kit_btn_danger, kit_btn_ghost, kit_btn_soft, no_group,
-    selected_group, source_color, source_slot, target_groups,
+    LfoCurveState, WorkbenchUiState, drag_tx_id, emit_edit, hash_val, kit_btn_danger,
+    kit_btn_ghost, kit_btn_soft, no_group, readout_reserve, selected_group, source_color,
+    source_slot, target_groups,
 };
 use crate::kit::{self, Icon};
 use crate::theme::{HAIR, MICRO, TIGHT, secondary};
@@ -74,6 +82,288 @@ const SHAPER_PRESETS: [(&str, &str, [f32; 5]); 3] = [
 /// The LFO shapes that load as points, at the engine's own wave codes.
 pub(super) const LFO_SHAPES: [&str; 6] = ["Sine", "Triangle", "Saw", "Ramp", "Square", "Random"];
 
+/// Maximum knots per MSEG LFO curve (matching `ir::MAX_MSEG_KNOTS`).
+const MAX_LFO_KNOTS: usize = 32;
+
+/// One curated MSEG LFO curve preset `(name, knots)` matching `ir::MsegCurve::presets()` 1:1.
+/// Each tuple is `(x, unipolar_y, tension, mode_code)` with `0=Linear, 1=Smooth, 2=SCurve, 3=Hold, 4=Step`.
+type RawKnot = (f32, f32, f32, u8);
+
+pub(super) struct LfoCurvePreset {
+    pub(super) name: &'static str,
+    knots: &'static [RawKnot],
+}
+
+impl LfoCurvePreset {
+    #[must_use]
+    pub(super) fn knots(&self) -> Vec<EditorCurveKnot> {
+        self.knots
+            .iter()
+            .map(|&(x, y, tension, mode)| EditorCurveKnot {
+                x,
+                y,
+                tension,
+                mode,
+            })
+            .collect()
+    }
+}
+
+/// Curated 16-preset MSEG bank (`Classic`, `Envelopes`, `Steps / Gates`) aligned 1:1 with
+/// `kontra_ir::MsegCurve::presets()`.
+pub(super) const LFO_CURVE_PRESETS: [LfoCurvePreset; 16] = [
+    // Classic
+    LfoCurvePreset {
+        name: "Sine",
+        knots: &[
+            (0.0, 0.5, 0.0, 2),
+            (0.25, 1.0, 0.0, 2),
+            (0.75, 0.0, 0.0, 2),
+            (1.0, 0.5, 0.0, 2),
+        ],
+    },
+    LfoCurvePreset {
+        name: "Triangle",
+        knots: &[
+            (0.0, 0.5, 0.0, 0),
+            (0.25, 1.0, 0.0, 0),
+            (0.75, 0.0, 0.0, 0),
+            (1.0, 0.5, 0.0, 0),
+        ],
+    },
+    LfoCurvePreset {
+        name: "Saw Down",
+        knots: &[(0.0, 1.0, 0.0, 0), (1.0, 0.0, 0.0, 0)],
+    },
+    LfoCurvePreset {
+        name: "Saw Up",
+        knots: &[(0.0, 0.0, 0.0, 0), (1.0, 1.0, 0.0, 0)],
+    },
+    LfoCurvePreset {
+        name: "Square",
+        knots: &[(0.0, 1.0, 0.0, 3), (0.5, 0.0, 0.0, 3), (1.0, 0.0, 0.0, 3)],
+    },
+    LfoCurvePreset {
+        name: "Pulse 25%",
+        knots: &[(0.0, 1.0, 0.0, 3), (0.25, 0.0, 0.0, 3), (1.0, 0.0, 0.0, 3)],
+    },
+    LfoCurvePreset {
+        name: "Half Sine",
+        knots: &[(0.0, 0.0, 0.0, 2), (0.5, 1.0, 0.0, 2), (1.0, 0.0, 0.0, 0)],
+    },
+    LfoCurvePreset {
+        name: "Trapezoid",
+        knots: &[
+            (0.0, 0.0, 0.0, 0),
+            (0.2, 1.0, 0.0, 3),
+            (0.5, 1.0, 0.0, 0),
+            (0.7, 0.0, 0.0, 3),
+            (1.0, 0.0, 0.0, 0),
+        ],
+    },
+    LfoCurvePreset {
+        name: "Shark Fin",
+        knots: &[
+            (0.0, 0.0, -0.45, 1),
+            (0.75, 1.0, 0.0, 0),
+            (1.0, 0.0, 0.0, 0),
+        ],
+    },
+    // Envelopes
+    LfoCurvePreset {
+        name: "Rise Curve",
+        knots: &[(0.0, 0.0, 0.35, 1), (1.0, 1.0, 0.0, 0)],
+    },
+    LfoCurvePreset {
+        name: "Fall Curve",
+        knots: &[(0.0, 1.0, -0.35, 1), (1.0, 0.0, 0.0, 0)],
+    },
+    LfoCurvePreset {
+        name: "Pluck",
+        knots: &[
+            (0.0, 0.0, 0.0, 0),
+            (0.02, 1.0, -0.35, 1),
+            (1.0, 0.0, 0.0, 0),
+        ],
+    },
+    LfoCurvePreset {
+        name: "Ducking Pump",
+        knots: &[
+            (0.0, 0.0, -0.25, 1),
+            (0.75, 1.0, 0.0, 1),
+            (1.0, 0.0, 0.0, 0),
+        ],
+    },
+    // Steps / Gates
+    LfoCurvePreset {
+        name: "Stairs 4",
+        knots: &[
+            (0.0, 1.0, 0.0, 3),
+            (0.25, 0.625, 0.0, 3),
+            (0.5, 0.375, 0.0, 3),
+            (0.75, 0.0, 0.0, 3),
+            (1.0, 0.0, 0.0, 3),
+        ],
+    },
+    LfoCurvePreset {
+        name: "Stairs 8",
+        knots: &[
+            (0.0, 1.0, 0.0, 3),
+            (0.125, 0.75, 0.0, 3),
+            (0.25, 0.25, 0.0, 3),
+            (0.375, 0.875, 0.0, 3),
+            (0.5, 0.0, 0.0, 3),
+            (0.625, 0.625, 0.0, 3),
+            (0.75, 0.375, 0.0, 3),
+            (0.875, 0.125, 0.0, 3),
+            (1.0, 0.125, 0.0, 3),
+        ],
+    },
+    LfoCurvePreset {
+        name: "Trance Gate 8",
+        knots: &[
+            (0.0, 1.0, 0.0, 3),
+            (0.125, 0.0, 0.0, 3),
+            (0.25, 1.0, 0.0, 3),
+            (0.375, 1.0, 0.0, 3),
+            (0.5, 0.0, 0.0, 3),
+            (0.625, 1.0, 0.0, 3),
+            (0.75, 0.0, 0.0, 3),
+            (0.875, 1.0, 0.0, 3),
+            (1.0, 0.0, 0.0, 3),
+        ],
+    },
+];
+
+const fn lfo_curve_constraints() -> CurveConstraints {
+    CurveConstraints {
+        max_knots: MAX_LFO_KNOTS,
+        ..CurveConstraints::envelope()
+    }
+}
+
+const fn code_to_segment_mode(code: u8) -> SegmentMode {
+    match code {
+        0 => SegmentMode::Linear,
+        2 => SegmentMode::SCurve,
+        3 => SegmentMode::Hold,
+        4 => SegmentMode::Step,
+        _ => SegmentMode::Smooth,
+    }
+}
+
+const fn segment_mode_to_code(mode: SegmentMode) -> u8 {
+    match mode {
+        SegmentMode::Linear => 0,
+        SegmentMode::SCurve => 2,
+        SegmentMode::Hold => 3,
+        SegmentMode::Step => 4,
+        _ => 1,
+    }
+}
+
+const fn next_lfo_segment_mode(mode: SegmentMode) -> SegmentMode {
+    match mode {
+        SegmentMode::Linear => SegmentMode::Smooth,
+        SegmentMode::Smooth => SegmentMode::SCurve,
+        SegmentMode::SCurve => SegmentMode::Hold,
+        SegmentMode::Hold => SegmentMode::Step,
+        _ => SegmentMode::Linear,
+    }
+}
+
+pub(super) fn editor_knots_to_model(knots: &[EditorCurveKnot]) -> CurveModel {
+    let converted: Vec<Knot> = knots
+        .iter()
+        .take(MAX_LFO_KNOTS)
+        .map(|k| {
+            let mut knot = Knot::new(
+                k.x.clamp(0.0, 1.0),
+                k.y.clamp(0.0, 1.0),
+                code_to_segment_mode(k.mode),
+            );
+            knot.tension = k.tension.clamp(-1.0, 1.0);
+            knot
+        })
+        .collect();
+    let knots = if converted.len() >= 2 {
+        converted
+    } else {
+        kontra_protocol::edit::default_sine_curve_knots()
+            .into_iter()
+            .map(|k| Knot::new(k.x, k.y, code_to_segment_mode(k.mode)))
+            .collect()
+    };
+    CurveModel::new(knots, lfo_curve_constraints())
+}
+
+fn model_to_editor_knots(model: &CurveModel) -> Vec<EditorCurveKnot> {
+    model
+        .knots()
+        .iter()
+        .take(MAX_LFO_KNOTS)
+        .map(|k| EditorCurveKnot {
+            x: k.x.clamp(0.0, 1.0),
+            y: k.y.clamp(0.0, 1.0),
+            tension: k.tension.clamp(-1.0, 1.0),
+            mode: segment_mode_to_code(k.mode),
+        })
+        .collect()
+}
+
+fn lfo_fallback_knots(wave: u8) -> Vec<EditorCurveKnot> {
+    let idx = match wave {
+        1 => 1,
+        2 => 2,
+        3 => 3,
+        4 => 4,
+        _ => 0,
+    };
+    LFO_CURVE_PRESETS.get(idx).map_or_else(
+        kontra_protocol::edit::default_sine_curve_knots,
+        LfoCurvePreset::knots,
+    )
+}
+
+fn hash_lfo_curve(lfo: &EditorLfo) -> u64 {
+    let bits: Vec<(u32, u32, u32, u8)> = lfo
+        .curve
+        .iter()
+        .map(|k| (k.x.to_bits(), k.y.to_bits(), k.tension.to_bits(), k.mode))
+        .collect();
+    hash_val(&(lfo.wave, bits))
+}
+
+fn match_lfo_preset(model: &CurveModel) -> Option<usize> {
+    let ks = model.knots();
+    LFO_CURVE_PRESETS.iter().position(|preset| {
+        if preset.knots.len() != ks.len() {
+            return false;
+        }
+        preset
+            .knots
+            .iter()
+            .zip(ks.iter())
+            .all(|(&(x, y, t, m), k)| {
+                (k.x - x).abs() < 2e-3
+                    && (k.y - y).abs() < 2e-3
+                    && (k.tension - t).abs() < 2e-3
+                    && segment_mode_to_code(k.mode) == m
+            })
+    })
+}
+
+/// Evaluates an editable MSEG knot list in bipolar `[-1, 1]` for previewing in Setup.
+#[must_use]
+pub(super) fn lfo_curve_value(knots: &[EditorCurveKnot], phase: f32, x: f32) -> Option<f32> {
+    if knots.len() < 2 {
+        return None;
+    }
+    let model = editor_knots_to_model(knots);
+    let at = (x + phase).rem_euclid(1.0);
+    Some((model.eval(at).clamp(0.0, 1.0) * 2.0 - 1.0).clamp(-1.0, 1.0))
+}
+
 /// The points of a shape in [`LFO_SHAPES`]; `None` for one that no fixed curve describes.
 fn lfo_points(wave: u8) -> Option<CurveModel> {
     use SegmentMode::{Hold, Linear, SCurve};
@@ -109,6 +399,8 @@ struct ModStudioState {
     pulling: bool,
     /// The press landed on the modulator that was already armed, so a plain click disarms it.
     disarm: bool,
+    /// LFO card index whose categorized 16-preset bank menu is currently open.
+    lfo_preset_menu: Option<usize>,
 }
 
 /// The studio's tokens: KONTRA's kit on a dense row and a tight grid.
@@ -170,7 +462,18 @@ pub(super) fn view(
     let top = line * (routes.len() + 3).clamp(MATRIX_LINES.0, MATRIX_LINES.1) as f32;
     let rest = pane - top - line * DOCK_LINES - t.rhythm().pair * 2.0;
     let screen = rest.max(t.size.control * 4.0);
-    let dock = dock(ui, t, cx, &env, screen, state, &mut studio, out);
+    let mut popups: Vec<El> = Vec::new();
+    let dock = dock(
+        ui,
+        t,
+        cx,
+        &env,
+        screen,
+        state,
+        &mut studio,
+        &mut popups,
+        out,
+    );
     let drops = destinations(ui, t, cx, state, &mut studio, out);
 
     let table = matrix(ui, t, cx, top, state, out);
@@ -187,14 +490,16 @@ pub(super) fn view(
     let lower = col![drops, rule(), dock]
         .align(Align::Stretch)
         .id(format!("ed-{part}-mod-dock"));
-    let body = stack![
+    let mut layers = vec![
         col![upper, rule(), lower]
             .align(Align::Stretch)
             .w(Len::Fill),
-        pull_cable(ui, t, part, state)
-    ]
-    .shrink(0)
-    .id(format!("ed-{part}-mod-patchbay"));
+        pull_cable(ui, t, part, state),
+    ];
+    layers.extend(popups);
+    let body = stack(layers)
+        .shrink(0)
+        .id(format!("ed-{part}-mod-patchbay"));
     // The editor names the returned element and scrolls it, so ids go inside.
     Skin::new(Role::Group).apply(t, col![body].align(Align::Stretch))
 }
@@ -294,7 +599,6 @@ fn plot(t: &Tokens, ink: Color, curve: Vec<(f64, f64)>, zero: f32, height: f32) 
         .diverging(ink, ink)
         .plot_ink(ink)
         .el()
-        .w(Len::Fill)
         .h(height)
 }
 
@@ -430,6 +734,7 @@ fn route_row(
     );
     let mut bar = bar_slider(&mut depth)
         .spread()
+        .reserve("-100%")
         .size(ControlSize::Compact)
         .bipolar(true)
         .parse_with(|s| typed_norm(s, 100.0, -1.0, 1.0));
@@ -513,15 +818,60 @@ fn remap(
 ) -> El {
     let picked = picked_route(cx, state);
     let mut names = vec![caption(t, "Response", Tone::Dim)];
+    let mut header_end = Vec::new();
     match picked {
-        Some(r) => names.extend([
-            title(t, &r.source),
-            mono(t, "→", Tone::Dim),
-            title(t, &r.target),
-        ]),
+        Some(r) => {
+            names.extend([
+                title(t, &r.source),
+                mono(t, "→", Tone::Dim),
+                title(t, &r.target),
+            ]);
+            let badge_id = format!("ed-{}-mod-resp-depth-{}", cx.part, r.index);
+            let tip = format!(
+                "{} to {}: {} (drag depth, right-click remove)",
+                r.source,
+                r.target,
+                format_depth_percent(r.depth, ModPolarity::Bipolar)
+            );
+            let spec = ModDepthBadge::new(&badge_id, r.depth)
+                .polarity(ModPolarity::Bipolar)
+                .tone_slot(source_slot(&r.source))
+                .tooltip(Some(&tip))
+                .a11y_label(&r.source)
+                .selected(true)
+                .audible(!r.bypassed);
+            let (badge, action) = mod_depth_badge(ui, t, &spec);
+            match action {
+                ModBadgeAction::SetDepth(depth) | ModBadgeAction::CommitDepth(depth) => {
+                    emit_edit(
+                        out,
+                        cx.part,
+                        drag_tx_id(cx.part, 31, cx.grp, r.index),
+                        EditOp::SetModRouteDepth {
+                            group: cx.grp,
+                            route: r.index,
+                            depth,
+                        },
+                    );
+                }
+                ModBadgeAction::Remove => {
+                    emit_edit(
+                        out,
+                        cx.part,
+                        0,
+                        EditOp::RemoveModRoute {
+                            group: cx.grp,
+                            route: r.index,
+                        },
+                    );
+                }
+                ModBadgeAction::None | ModBadgeAction::Inspect => {}
+            }
+            header_end.push(badge);
+        }
         None => names.push(title(t, "Aftertouch, Slide")),
     }
-    let head = header(t, names, []);
+    let head = header(t, names, header_end);
     let drawn = picked.is_none_or(|r| is_expression(&r.source));
     let room = height
         - t.size.control * 2.0
@@ -755,6 +1105,7 @@ fn dock(
     screen: f32,
     state: &mut WorkbenchUiState,
     studio: &mut ModStudioState,
+    popups: &mut Vec<El>,
     out: &mut Vec<Action>,
 ) -> El {
     let part = cx.part;
@@ -765,12 +1116,14 @@ fn dock(
         .rect(format!("ed-{part}-mod-dock-scroll"))
         .map_or(0.0, |r| r.w);
     let seams = HAIR * (lfos + 1) as f32;
-    let wide = ((across - list - seams) / (lfos + 1) as f32).max(t.size.control * 8.0);
+    let wide = ((across - list - seams) / (lfos + 1) as f32).max(t.size.control * 10.5);
     let look = Card { wide, screen };
     let card = |el: El| el.w(wide).shrink(0);
     let mut cards: Vec<El> = Vec::new();
     for i in 0..lfos {
-        cards.push(card(lfo_card(ui, t, cx, i, look, state, studio, out)));
+        cards.push(card(lfo_card(
+            ui, t, cx, i, look, state, studio, popups, out,
+        )));
         cards.push(seam());
     }
     cards.push(card(env_card(ui, t, cx, env, look, state, studio, out)));
@@ -839,21 +1192,56 @@ fn add_lfo(cx: Ctx, wave: u8, out: &mut Vec<Action>) {
     }
 }
 
-/// The shape between two arrows that step through the list; a click on it opens the list.
-/// A narrow card has the list alone.
+/// Categorized 2-column preset bank menu items (`Classic`, `Envelopes`, `Steps / Gates` + `Random`).
+fn lfo_preset_menu_items(selected: usize) -> Vec<MenuItem<usize>> {
+    let mut rows: Vec<MenuItem<usize>> = Vec::with_capacity(LFO_CURVE_PRESETS.len() + 5);
+    for (title, range) in [
+        ("Classic", 0..9),
+        ("Envelopes", 9..13),
+        ("Steps / Gates", 13..16),
+    ] {
+        rows.push(heading(title));
+        for idx in range {
+            if let Some(preset) = LFO_CURVE_PRESETS.get(idx) {
+                rows.push(item(preset.name, idx).selected(selected == idx));
+            }
+        }
+    }
+    rows.push(separator());
+    let random_idx = LFO_CURVE_PRESETS.len();
+    rows.push(item("Random", random_idx).selected(selected == random_idx));
+    rows
+}
+
+/// KURV-style `< Preset ▾ >` picker: arrows step through the 16-preset bank + Random, while the
+/// center button opens a hoisted 2-column categorized preset menu so all 16 shapes are reachable
+/// in one click without scrolling or dock clipping.
+#[allow(clippy::too_many_arguments)]
 fn shape_picker(
     ui: &mut Ui,
     t: &Tokens,
     id: &str,
+    at: usize,
     shape: &mut usize,
-    shapes: &[&str],
+    shown: &str,
+    step_count: usize,
     arrows: bool,
+    studio: &mut ModStudioState,
+    popups: &mut Vec<El>,
 ) -> (El, bool) {
     let before = *shape;
+    let n = step_count.max(1);
+    let prev_idx = if before >= n {
+        n - 1
+    } else {
+        (before + n - 1) % n
+    };
+    let next_idx = if before >= n { 0 } else { (before + 1) % n };
     let mut arrow = |icon: Icon, name: &str, to: usize| {
         let key = format!("{id}-{name}");
         if activated(ui, &key) {
             *shape = to;
+            studio.lfo_preset_menu = None;
         }
         row![kit::glyph(icon, MICRO, secondary(), false)]
             .center()
@@ -863,21 +1251,66 @@ fn shape_picker(
             .id(&key)
             .control(a11y_button(format!("{name} shape")))
     };
-    let n = shapes.len();
-    let prev = arrow(Icon::Left, "previous", (before + n - 1) % n);
-    let next = arrow(Icon::Right, "next", (before + 1) % n);
-    let list = morf_kit_overlay::select(ui, t, id, shape, shapes);
+    let prev = arrow(Icon::Left, "previous", prev_idx);
+    let next = arrow(Icon::Right, "next", next_idx);
+
+    let hit = activated(ui, id);
+    let trigger = Skin::control(Emphasis::Tonal)
+        .apply(
+            t,
+            strip_nowrap(
+                t,
+                [
+                    caption(t, shown, Tone::Ink),
+                    kit::glyph(Icon::Down, MICRO, secondary(), false),
+                ],
+            )
+            .pad((t.space.s, 0.0))
+            .h(t.size.control),
+        )
+        .shrink(0)
+        .id(id)
+        .cursor(Cursor::Pointer)
+        .control(a11y_button(format!("LFO preset {shown}")));
+    if hit {
+        studio.lfo_preset_menu = if studio.lfo_preset_menu == Some(at) {
+            None
+        } else {
+            Some(at)
+        };
+    }
+
+    let mut open = studio.lfo_preset_menu == Some(at);
+    let (menu_el, picked) = action_menu_at(
+        ui,
+        t,
+        id,
+        MenuPlace::default().columns(2),
+        &mut open,
+        lfo_preset_menu_items(*shape),
+    );
+    if studio.lfo_preset_menu == Some(at) && !open {
+        studio.lfo_preset_menu = None;
+    }
+    if let Some(choice) = picked {
+        *shape = choice;
+        studio.lfo_preset_menu = None;
+    }
+    if open {
+        popups.push(menu_el);
+    }
+
     (
         if arrows {
-            strip_nowrap(t, [prev, list.el, next]).shrink(0)
+            strip_nowrap(t, [prev, trigger, next]).shrink(0)
         } else {
-            list.el
+            trigger
         },
         *shape != before,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn lfo_card(
     ui: &mut Ui,
     t: &Tokens,
@@ -886,6 +1319,7 @@ fn lfo_card(
     look: Card,
     state: &mut WorkbenchUiState,
     studio: &mut ModStudioState,
+    popups: &mut Vec<El>,
     out: &mut Vec<Action>,
 ) -> El {
     let part = cx.part;
@@ -899,21 +1333,107 @@ fn lfo_card(
         return col![card_head(t, grip, vec![el]), rule()].align(Align::Stretch);
     };
     let id = |what: &str| format!("ed-{part}-mod-lfo-{at}-{what}");
+    let lfo_key = (cx.grp, lfo.index);
+    let non_curve = matches!(lfo.wave, 5..=7);
 
-    // A shape that is not a preset is listed under its own name, so the picker never lies.
-    let mut shapes: Vec<&str> = LFO_SHAPES.to_vec();
-    let known = usize::from(lfo.wave) < shapes.len();
-    if !known {
-        shapes.push(&lfo.wave_name);
+    // Sync local CurveSurface model from snapshot whenever the snapshot's LFO curve changes
+    // (never overwriting while the user is actively dragging a knot or tension bow).
+    let snap_hash = hash_lfo_curve(lfo);
+    let entry = state.lfo_curves.entry(lfo_key).or_insert_with(|| {
+        let knots = if lfo.curve.len() >= 2 {
+            lfo.curve.clone()
+        } else {
+            lfo_fallback_knots(lfo.wave)
+        };
+        LfoCurveState::new(editor_knots_to_model(&knots), snap_hash)
+    });
+    if entry.snap_hash != snap_hash && !entry.surface.state.is_dragging() {
+        let knots = if lfo.curve.len() >= 2 {
+            lfo.curve.clone()
+        } else {
+            lfo_fallback_knots(lfo.wave)
+        };
+        entry.model = editor_knots_to_model(&knots);
+        entry.snap_hash = snap_hash;
     }
-    let mut shape = usize::from(lfo.wave).min(shapes.len() - 1);
+
+    // Drive live CurveSurface interaction (knot drag, segment tension drag, double-click add/del,
+    // right-click knot delete or segment mode cycle) before reading preset match so the picker
+    // reflects edits on the same frame.
+    let curve_id = id("curve");
+    let mut curve_edited = false;
+    if !non_curve {
+        let place = ui.rect(&curve_id).and_then(|rect| {
+            ui.last_pointer().map(|p| {
+                (
+                    Point::new(p.x - rect.x, p.y - rect.y),
+                    GeomRect::new(0.0, 0.0, rect.w, rect.h),
+                )
+            })
+        });
+        let edited = entry.surface.points(
+            ui,
+            &curve_id,
+            &mut entry.model,
+            place,
+            PointSpec {
+                mode: SegmentMode::Smooth,
+                step: [0.02, 0.02],
+                next_mode: Some(next_lfo_segment_mode),
+            },
+        );
+        if edited.changed {
+            curve_edited = true;
+            let knots = model_to_editor_knots(&entry.model);
+            for &group in cx.targets {
+                emit_edit(
+                    out,
+                    part,
+                    drag_tx_id(part, 35, group, lfo.index),
+                    EditOp::SetGroupLfoCurve {
+                        group,
+                        lfo: lfo.index,
+                        knots: knots.clone(),
+                    },
+                );
+            }
+        }
+    }
+
+    // Build honest KURV-style `< Preset ▾ >` picker: 16 MSEG presets + Random (+ Custom / imported).
+    let preset_count = LFO_CURVE_PRESETS.len();
+    let random_idx = preset_count;
+    let mut shapes: Vec<&str> = LFO_CURVE_PRESETS.iter().map(|p| p.name).collect();
+    shapes.push("Random");
+    let mut shape = if lfo.wave == 5 {
+        random_idx
+    } else if matches!(lfo.wave, 6 | 7) {
+        let label = if lfo.wave_name.is_empty() {
+            if lfo.wave == 6 { "Multi" } else { "Chaos" }
+        } else {
+            lfo.wave_name.as_str()
+        };
+        shapes.push(label);
+        shapes.len() - 1
+    } else if let Some(matched) = match_lfo_preset(&entry.model) {
+        matched
+    } else {
+        shapes.push("Custom");
+        shapes.len() - 1
+    };
+
+    let shown = shapes.get(shape).copied().unwrap_or("Custom");
     let (picker, picker_changed) = shape_picker(
         ui,
         t,
         &id("wave"),
+        at,
         &mut shape,
-        &shapes,
+        shown,
+        preset_count + 1,
         look.wide > t.size.control * 11.0,
+        studio,
+        popups,
     );
     let mut mode = usize::from(!lfo.free_clock);
     let mode_seg = segmented(ui, t, &id("mode"), &mut mode, &LFO_MODE_LABELS)
@@ -967,13 +1487,29 @@ fn lfo_card(
         1.0,
     );
 
-    let picked_shape = picker_changed && shape < LFO_SHAPES.len();
-    if picked_shape || mode_changed || rate_changed || phase_changed || fade_changed {
-        let wave = if picked_shape {
-            u8::try_from(shape).unwrap_or(lfo.wave)
-        } else {
-            lfo.wave
-        };
+    let mut picked_curve_preset = false;
+    if picker_changed && let Some(preset) = LFO_CURVE_PRESETS.get(shape) {
+        let knots = preset.knots();
+        entry.model = editor_knots_to_model(&knots);
+        entry.surface.state.selected.clear();
+        picked_curve_preset = true;
+        for &group in cx.targets {
+            emit_edit(
+                out,
+                part,
+                0,
+                EditOp::SetGroupLfoCurve {
+                    group,
+                    lfo: lfo.index,
+                    knots: knots.clone(),
+                },
+            );
+        }
+    }
+
+    let picked_random = picker_changed && shape == random_idx;
+    if picked_random || mode_changed || rate_changed || phase_changed || fade_changed {
+        let wave = if picked_random { 5 } else { lfo.wave };
         for &group in cx.targets {
             emit_edit(
                 out,
@@ -992,26 +1528,73 @@ fn lfo_card(
         }
     }
 
-    // One cycle from where a note starts it.
-    let curve: Vec<(f64, f64)> = (0..=PLOT_STEPS)
-        .filter_map(|i| {
-            let x = i as f32 / PLOT_STEPS as f32;
-            let y = lfo_value(lfo.wave, lfo.phase, x.min(1.0 - f32::EPSILON))?;
-            Some((f64::from(x), f64::from(0.5 - y * 0.46)))
-        })
-        .collect();
     let room = look.screen;
-    let screen = if curve.is_empty() {
-        col![caption(t, "No fixed shape", Tone::Dim)]
-            .center()
-            .h(room)
+    let screen = if non_curve && !picked_curve_preset && !curve_edited {
+        let msg = if lfo.wave == 5 {
+            "Random — pick a preset to draw".to_owned()
+        } else {
+            format!("{} — pick a preset to draw", lfo.wave_name)
+        };
+        col![caption(t, msg, Tone::Dim)].center().h(room)
     } else {
-        plot(t, source_color(t, &name), curve, 0.5, room)
+        // Bottom-up Y mapping (y=0 bottom, y=1 top) aligned 1:1 with `CurveSurface` hit testing.
+        let curve: Vec<(f64, f64)> = (0..=PLOT_STEPS)
+            .map(|i| {
+                let x = i as f32 / PLOT_STEPS as f32;
+                let y = entry.model.eval(x).clamp(0.0, 1.0);
+                (f64::from(x), f64::from(1.0 - y))
+            })
+            .collect();
+        let cursor = if entry.surface.state.is_dragging() {
+            Cursor::Grabbing
+        } else if entry.surface.state.hot_knot.is_some()
+            || entry.surface.state.hot_segment.is_some()
+        {
+            Cursor::Pointer
+        } else {
+            Cursor::Crosshair
+        };
+        let lfo_plot = plot(t, source_color(t, &name), curve, 0.5, room)
+            .id(&curve_id)
+            .cursor(cursor)
+            .tip("Drag knots or segments; double-click to add/delete; right-click segment to cycle mode")
+            .control(A11y::new(format!("{name} MSEG curve"), "slider"));
+
+        let knot_pts: Vec<(f32, f32)> = entry
+            .model
+            .knots()
+            .iter()
+            .map(|k| (k.x.clamp(0.0, 1.0), (1.0 - k.y).clamp(0.0, 1.0)))
+            .collect();
+        let lit_knot = entry
+            .surface
+            .state
+            .selected
+            .first()
+            .copied()
+            .or(entry.surface.state.hot_knot);
+        let knot_handles = nodes(t, knot_pts, Tone::Ink, lit_knot);
+
+        let mut layers = vec![lfo_plot];
+        let phase_x = lfo.phase.rem_euclid(1.0);
+        if phase_x > 1e-3 {
+            layers.push(
+                guide_line(
+                    Arc::from([(phase_x, 0.0), (phase_x, 1.0)]),
+                    t.tone(Tone::Dim),
+                    t.stroke.hairline,
+                    true,
+                )
+                .pass_through(),
+            );
+        }
+        layers.push(knot_handles);
+        stack(layers).w(Len::Fill)
     };
     col![
         card_head(t, grip, end),
         rule(),
-        well(t, [screen]),
+        well(t, [screen]).grow(1.0),
         rule(),
         split(t, [rate, phase]),
         rule(),
@@ -1165,6 +1748,7 @@ fn param_bar(
     let mut v = EditorVal::new(id, title, val, lo, hi, default, readout);
     let el = bar_slider(&mut v)
         .spread()
+        .reserve(readout_reserve(readout, lo, hi))
         .size(ControlSize::Compact)
         .parse_with(move |s| typed_norm(s, scale, lo, hi))
         .el(ui, t);
@@ -1426,6 +2010,24 @@ mod tests {
         let out = sample_mpe_5(&model);
         for (a, b) in src.into_iter().zip(out) {
             assert!((a - b).abs() < 1e-4, "mismatch {a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn all_sixteen_lfo_presets_roundtrip_and_match_by_index() {
+        assert_eq!(LFO_CURVE_PRESETS.len(), 16);
+        for (i, preset) in LFO_CURVE_PRESETS.iter().enumerate() {
+            let knots = preset.knots();
+            assert!(knots.len() >= 2, "{} needs >= 2 knots", preset.name);
+            let model = editor_knots_to_model(&knots);
+            assert_eq!(
+                match_lfo_preset(&model),
+                Some(i),
+                "preset {i} ({}) must match itself after model conversion",
+                preset.name
+            );
+            let back = model_to_editor_knots(&model);
+            assert_eq!(back.len(), knots.len());
         }
     }
 }

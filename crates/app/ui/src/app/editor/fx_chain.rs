@@ -68,7 +68,7 @@ enum FxMenuChoice {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EffectFamily {
+enum FxVisualKind {
     FilterEq,
     Dynamics,
     Waveshaper,
@@ -1089,7 +1089,7 @@ fn visual_effect_module_card(
 // 3. Real Mathematical Visual Effect Displays
 // ============================================================================
 
-fn render_effect_visual(t: &Tokens, fx: &EditorEffectSlot, family: EffectFamily) -> El {
+fn render_effect_visual(t: &Tokens, fx: &EditorEffectSlot, family: FxVisualKind) -> El {
     let plot_h = t.size.control * 5.2;
     let accent = t.tone(if fx.bypassed { Tone::Dim } else { Tone::Accent });
     let secondary = t.tone(if fx.bypassed {
@@ -1100,7 +1100,7 @@ fn render_effect_visual(t: &Tokens, fx: &EditorEffectSlot, family: EffectFamily)
     let contrast = t.tone(if fx.bypassed { Tone::Dim } else { Tone::Ink });
 
     match family {
-        EffectFamily::FilterEq => {
+        FxVisualKind::FilterEq => {
             let curve = compute_filter_eq_curve(&fx.kind, &fx.params, CURVE_SAMPLES);
             let freq_grid = [50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0]
                 .into_iter()
@@ -1115,7 +1115,6 @@ fn render_effect_visual(t: &Tokens, fx: &EditorEffectSlot, family: EffectFamily)
                     .diverging(accent, contrast)
                     .plot_ink(accent),
             )
-            .w(Len::Fill)
             .h(plot_h);
             let axis = ruler(
                 t,
@@ -1130,7 +1129,7 @@ fn render_effect_visual(t: &Tokens, fx: &EditorEffectSlot, family: EffectFamily)
             );
             flush_well(t, [plot, axis])
         }
-        EffectFamily::Dynamics => {
+        FxVisualKind::Dynamics => {
             let dyn_data = compute_dynamics_curve(&fx.kind, &fx.params, CURVE_SAMPLES);
             let grid_lines = vec![0.2, 0.4, 0.6, 0.8];
             let plot = response_plot_canvas(
@@ -1143,7 +1142,6 @@ fn render_effect_visual(t: &Tokens, fx: &EditorEffectSlot, family: EffectFamily)
                     .plot_ink(accent)
                     .edge_color(contrast),
             )
-            .w(Len::Fill)
             .h(plot_h);
             let axis = ruler(
                 t,
@@ -1165,7 +1163,7 @@ fn render_effect_visual(t: &Tokens, fx: &EditorEffectSlot, family: EffectFamily)
             );
             flush_well(t, [plot, axis, gr_meter])
         }
-        EffectFamily::Waveshaper => {
+        FxVisualKind::Waveshaper => {
             let ws = compute_waveshaper_curve(&fx.kind, &fx.params, CURVE_SAMPLES);
             let grid_lines = vec![0.25, 0.75];
             let plot = response_plot_canvas(
@@ -1177,7 +1175,6 @@ fn render_effect_visual(t: &Tokens, fx: &EditorEffectSlot, family: EffectFamily)
                     .diverging(accent, secondary)
                     .plot_ink(accent),
             )
-            .w(Len::Fill)
             .h(plot_h)
             .grow(1.0);
 
@@ -1206,7 +1203,7 @@ fn render_effect_visual(t: &Tokens, fx: &EditorEffectSlot, family: EffectFamily)
 
             flush_well(t, [panes([plot, harm_panel])])
         }
-        EffectFamily::Reverb => {
+        FxVisualKind::Reverb => {
             let rev = compute_reverb_decay(&fx.params, CURVE_SAMPLES);
             let plot = response_plot_canvas(
                 ResponsePlotCanvas::from_tokens(t)
@@ -1217,7 +1214,6 @@ fn render_effect_visual(t: &Tokens, fx: &EditorEffectSlot, family: EffectFamily)
                     .diverging(accent, accent)
                     .plot_ink(accent),
             )
-            .w(Len::Fill)
             .h(plot_h);
             let axis = ruler(
                 t,
@@ -1230,7 +1226,7 @@ fn render_effect_visual(t: &Tokens, fx: &EditorEffectSlot, family: EffectFamily)
             );
             flush_well(t, [plot, axis])
         }
-        EffectFamily::Delay => {
+        FxVisualKind::Delay => {
             let dly = compute_delay_taps(&fx.kind, &fx.params);
             let tap_bars: Vec<(f32, Color)> = dly
                 .taps
@@ -1265,7 +1261,7 @@ fn render_effect_visual(t: &Tokens, fx: &EditorEffectSlot, family: EffectFamily)
             );
             flush_well(t, [tap_view, axis])
         }
-        EffectFamily::StereoImager => {
+        FxVisualKind::StereoImager => {
             let st = compute_stereo_imager(&fx.params, CURVE_SAMPLES);
             // Left: M/S stereo vector field lobe + balance meter (KODA Stereo Imager left pane)
             let field_plot = response_plot_canvas(
@@ -1277,7 +1273,6 @@ fn render_effect_visual(t: &Tokens, fx: &EditorEffectSlot, family: EffectFamily)
                     .diverging(accent, accent)
                     .plot_ink(accent),
             )
-            .w(Len::Fill)
             .h(plot_h);
             let field_col = col([
                 field_plot,
@@ -1304,7 +1299,6 @@ fn render_effect_visual(t: &Tokens, fx: &EditorEffectSlot, family: EffectFamily)
                     .diverging(accent, secondary)
                     .plot_ink(accent),
             )
-            .w(Len::Fill)
             .h(plot_h);
             let width_axis = ruler(
                 t,
@@ -1324,7 +1318,7 @@ fn render_effect_visual(t: &Tokens, fx: &EditorEffectSlot, family: EffectFamily)
 
             flush_well(t, [panes([field_col, width_col])])
         }
-        EffectFamily::Modulation => {
+        FxVisualKind::Modulation => {
             let mod_data = compute_modulation_curve(&fx.kind, &fx.params, CURVE_SAMPLES);
             let plot = response_plot_canvas(
                 ResponsePlotCanvas::from_tokens(t)
@@ -1335,7 +1329,6 @@ fn render_effect_visual(t: &Tokens, fx: &EditorEffectSlot, family: EffectFamily)
                     .diverging(accent, secondary)
                     .plot_ink(accent),
             )
-            .w(Len::Fill)
             .h(plot_h);
             let axis = ruler(
                 t,
@@ -1641,13 +1634,13 @@ fn build_fx_menu_items(available: &[String], has_existing: bool) -> Vec<MenuItem
 
     for fx in source {
         match classify_effect(&fx) {
-            EffectFamily::FilterEq => eq_filter.push(fx),
-            EffectFamily::Dynamics => dynamics.push(fx),
-            EffectFamily::Waveshaper => drive.push(fx),
-            EffectFamily::Reverb
-            | EffectFamily::Delay
-            | EffectFamily::StereoImager
-            | EffectFamily::Modulation => space_mod.push(fx),
+            FxVisualKind::FilterEq => eq_filter.push(fx),
+            FxVisualKind::Dynamics => dynamics.push(fx),
+            FxVisualKind::Waveshaper => drive.push(fx),
+            FxVisualKind::Reverb
+            | FxVisualKind::Delay
+            | FxVisualKind::StereoImager
+            | FxVisualKind::Modulation => space_mod.push(fx),
         }
     }
 
@@ -1678,7 +1671,7 @@ fn build_fx_menu_items(available: &[String], has_existing: bool) -> Vec<MenuItem
 // 6. Pure Mathematical DSP Curve Evaluators (Unit-Tested)
 // ============================================================================
 
-fn classify_effect(kind: &str) -> EffectFamily {
+fn classify_effect(kind: &str) -> FxVisualKind {
     let k = kind.to_ascii_lowercase();
     if k.contains("eq")
         || k.contains("filter")
@@ -1689,7 +1682,7 @@ fn classify_effect(kind: &str) -> EffectFamily {
         || k.contains("cabinet")
         || k.contains("spectral")
     {
-        EffectFamily::FilterEq
+        FxVisualKind::FilterEq
     } else if k.contains("comp")
         || k.contains("limit")
         || k.contains("gate")
@@ -1697,7 +1690,7 @@ fn classify_effect(kind: &str) -> EffectFamily {
         || k.contains("maxim")
         || k.contains("strip")
     {
-        EffectFamily::Dynamics
+        FxVisualKind::Dynamics
     } else if k.contains("drive")
         || k.contains("sat")
         || k.contains("tape")
@@ -1714,15 +1707,15 @@ fn classify_effect(kind: &str) -> EffectFamily {
         || k.contains("crush")
         || k.contains("ring")
     {
-        EffectFamily::Waveshaper
+        FxVisualKind::Waveshaper
     } else if k.contains("reverb") || k.contains("convol") {
-        EffectFamily::Reverb
+        FxVisualKind::Reverb
     } else if k.contains("delay") || k.contains("grain") {
-        EffectFamily::Delay
+        FxVisualKind::Delay
     } else if k.contains("stereo") || k.contains("imager") || k.contains("surround") {
-        EffectFamily::StereoImager
+        FxVisualKind::StereoImager
     } else {
-        EffectFamily::Modulation
+        FxVisualKind::Modulation
     }
 }
 
