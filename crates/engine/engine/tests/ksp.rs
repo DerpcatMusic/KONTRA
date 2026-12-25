@@ -564,6 +564,8 @@ mod mir_mpe_and_meters {
         let mut plan = Plan::new(vec![zone], 8);
         plan.scripts = vec![script];
         let mut engine = Engine::new(Arc::new(plan), store.client(), RATE);
+        assert_eq!(engine.komplete_ui_request(), Some("custom.qml"));
+        assert_eq!(engine.komplete_ui_generation(), 1);
         let mut out = vec![[0.0f32; 2]; 4096];
         engine.process(&mut out, &[note_on_ch(0, 0, 60)]);
         assert_eq!(engine.stats().actions_unhandled, 0);
@@ -575,6 +577,51 @@ mod mir_mpe_and_meters {
             (hz - 440.0).abs() < 25.0,
             "Expected +12st MPE pitch -> ~440 Hz, got {hz} Hz"
         );
+    }
+
+    #[test]
+    fn load_komplete_ui_updates_generation_and_load_array_mode2_text_works_in_callbacks() {
+        let store = Store::new(StoreConfig::DEFAULT).unwrap();
+        let mut script = compile_ksp(
+            r#"
+        on init
+            declare !names[2]
+            load_komplete_ui("init.qml")
+            load_native_ui("entry.lua")
+            load_array(!names, 2)
+            message(!names[0] & ":" & !names[1])
+        end on
+        on note
+            load_komplete_ui("note.qml")
+            !names[0] := "dirty"
+            load_array(!names, 2)
+            message(!names[0] & ":" & !names[1])
+        end on
+        "#,
+        );
+        script.text_data = vec![(
+            0,
+            vec![
+                kontra_vm::Text::from_str_cut("alpha").0,
+                kontra_vm::Text::from_str_cut("beta").0,
+            ],
+        )];
+        let mut plan = Plan::new(vec![], 4);
+        plan.scripts = vec![script];
+        let mut engine = Engine::new(Arc::new(plan), store.client(), RATE);
+        assert_eq!(engine.stats().actions_unhandled, 0);
+        assert_eq!(engine.komplete_ui_request(), Some("init.qml"));
+        assert_eq!(engine.komplete_ui_generation(), 1);
+        assert_eq!(engine.native_ui_request(), Some("entry.lua"));
+        assert_eq!(engine.native_ui_generation(), 1);
+        assert_eq!(engine.last_message(), "alpha:beta");
+
+        let mut out = vec![[0.0f32; 2]; 128];
+        engine.process(&mut out, &[note_on_ch(0, 0, 60)]);
+        assert_eq!(engine.stats().actions_unhandled, 0);
+        assert_eq!(engine.komplete_ui_request(), Some("note.qml"));
+        assert_eq!(engine.komplete_ui_generation(), 2);
+        assert_eq!(engine.last_message(), "alpha:beta");
     }
 
     #[test]

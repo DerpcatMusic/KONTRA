@@ -34,6 +34,7 @@ use crate::{Error, container, laws, translate};
 
 const PROGRAM: u16 = 0x28;
 const PROGRAM_CONTAINER: u16 = 0x29;
+const ZONE_LIST: u16 = 0x34;
 const PROGRAM_LIST: u16 = 0x36;
 const FILE_TABLE: u16 = 0x4b;
 const OLD_FILE_TABLE: u16 = 0x3d;
@@ -387,7 +388,8 @@ fn slots_from_root(
             .map_or((0, Vec::new()), |m| (m.flag, m.values.clone()))
     };
     let translate = |program: Chunk| -> Result<ir::Instrument, Error> {
-        let tool = tool_container(&program, &special, installs);
+        let tool_ref = tool_container_ref(&program, &special);
+        let tool = tool_ref.and_then(|relative| resolve_tool_container(relative, installs));
         let at = tool.as_ref().map_or(path, PathBuf::as_path);
         let table = table.map(|t| Chunk {
             id: t.id,
@@ -397,22 +399,54 @@ fn slots_from_root(
         let mut instrument =
             translate::instrument(at, &stream, monolith.clone(), &[], encrypted, None)?;
         let folder = tool.as_deref().and_then(Path::parent);
+        let uninstalled_tool = tool.is_none()
+            && tool_ref.is_some_and(|r| {
+                r.components().any(|c| {
+                    matches!(c, std::path::Component::Normal(seg) if seg.eq_ignore_ascii_case("tools"))
+                })
+            });
         for s in &mut instrument.scripts {
             s.container = folder.map(Path::to_path_buf);
+            if uninstalled_tool {
+                fill_missing_tool_text_arrays(&s.source, &mut s.data);
+            }
         }
         Ok(instrument)
     };
-    // ponytail: `only` still translates every slot, since a MIDI player
-    // slot folds into the one asked for; skip sounding others if rereads
-    // of big multis get slow.
+    let want_channel = only.map(channel);
     let (mut slots, mut failed) = (Vec::new(), Vec::new());
     for (index, container) in containers {
-        let (programs, broken) = container
+        // When `only` asks for one slot, skip other slots that cannot fold into
+        // it: either they do not feed `want`'s MIDI channel, or their first
+        // program clearly holds a full sounding zone map rather than a MIDI
+        // player tool (0 zones or a single ghost-sample zone).
+        if let Some(want) = only
+            && index != want
+            && want_channel.is_some_and(|wc| !hears(wc, channel(index)))
+        {
+            continue;
+        }
+        let (mut programs, broken) = container
             .find_first(PROGRAM_LIST)
             .map(|l| programs(&l.data))
             .unwrap_or_default();
         if let Some(why) = broken {
             failed.push(format!("slot {}: program list: {why}", index + 1));
+        }
+        if let Some(want) = only
+            && index != want
+        {
+            // Non-target slots only matter if their first program is a silent
+            // MIDI player; skip translating clearly sounding instruments and
+            // ignore extra bank programs.
+            if programs
+                .first()
+                .and_then(|(_, chunk)| program_zone_count(chunk))
+                .is_some_and(|n| n > 4)
+            {
+                continue;
+            }
+            programs.truncate(1);
         }
         let mut translated = Vec::with_capacity(programs.len());
         for (program, chunk) in programs {
@@ -444,27 +478,59 @@ fn slots_from_root(
     Ok((slots, failed))
 }
 
-/// Slot `program`'s resource container when the multi's file table
-/// (`special`) names it relative to a Kontakt installation found above one
-/// of `installs` (`Content/Tools/Chords/Samples/Chords 1.0.nkr`).
-///
-/// A container named relative to the multi's library (`Samples/x.nkr`) is
-/// no file under an installation and gives `None`.
-fn tool_container(
-    program: &Chunk,
-    special: &HashMap<u32, String>,
-    installs: &[PathBuf],
-) -> Option<PathBuf> {
+/// Relative resource-container path recorded on `program`, when safe (normal
+/// components only).
+fn tool_container_ref<'a>(program: &Chunk, special: &'a HashMap<u32, String>) -> Option<&'a Path> {
     let record = Program::try_from(program).ok()?.public_record().ok()?;
     let at = u32::try_from(record.resource_container_filename_ref?).ok()?;
     let relative = Path::new(special.get(&at)?);
-    if !(relative.components()).all(|c| matches!(c, std::path::Component::Normal(_))) {
-        return None;
-    }
+    (relative.components())
+        .all(|c| matches!(c, std::path::Component::Normal(_)))
+        .then_some(relative)
+}
+
+/// Slot `program`'s resource container when `relative` exists under a Kontakt
+/// installation found above one of `installs`
+/// (`Content/Tools/Chords/Samples/Chords 1.0.nkr`).
+///
+/// A container named relative to the multi's library (`Samples/x.nkr`) is
+/// no file under an installation and gives `None`.
+fn resolve_tool_container(relative: &Path, installs: &[PathBuf]) -> Option<PathBuf> {
     (installs.iter())
         .flat_map(|p| p.ancestors().skip(1))
         .map(|root| root.join(relative))
         .find(|at| at.is_file())
+}
+
+/// Zone count stored in `program`'s `ZoneList` (`0x34`) header without running
+/// full instrument translation.
+fn program_zone_count(program: &Chunk) -> Option<u32> {
+    let parsed = Program::try_from(program).ok()?;
+    let zones = parsed.0.find_first(ZONE_LIST)?;
+    let head: [u8; 4] = zones.data.get(..4)?.try_into().ok()?;
+    Some(u32::from_le_bytes(head))
+}
+
+/// For a Kontakt factory MIDI tool (such as `Chords`) whose external `.nkr`
+/// container is not installed on this machine, register empty `.nka` headers
+/// for literal `load_array(!name, 2)` text tables missing from `data` so
+/// `on init` leaves those optional lookup tables cleanly empty instead of
+/// reporting `LoadArray` as an unhandled KSP action.
+fn fill_missing_tool_text_arrays(source: &str, data: &mut Vec<(String, Vec<u8>)>) {
+    for call in split_ascii_ci(source, "load_array(") {
+        let Some((array, mode)) = call.split_once(')').and_then(|(a, _)| a.split_once(',')) else {
+            continue;
+        };
+        let raw = array.trim();
+        let Some(stem_raw) = raw.strip_prefix('!') else {
+            continue;
+        };
+        let stem = stem_raw.to_ascii_lowercase();
+        if mode.trim() != "2" || stem.is_empty() || data.iter().any(|(s, _)| *s == stem) {
+            continue;
+        }
+        data.push((stem, format!("{raw}\n").into_bytes()));
+    }
 }
 
 /// Whether a zone of `instrument` plays something other than digital
@@ -1172,5 +1238,36 @@ mod tests {
             .map(|d| d.detail.split(':').next().unwrap_or_default().to_owned())
             .collect();
         assert_eq!(named, ["program change 5", "program change 9"]);
+    }
+
+    #[test]
+    fn fill_missing_tool_text_arrays_populates_only_missing_mode_two_text_tables() {
+        let source = "on init\n\
+            load_array(!note_names, 2)\n\
+            LOAD_ARRAY(!existing, 2)\n\
+            load_array(%numbers, 2)\n\
+            load_array(!from_disk, 1)\n\
+            load_array(!note_names, 2)\n\
+        end on";
+        let mut data = vec![("existing".to_owned(), b"!existing\nC\nD\n".to_vec())];
+        fill_missing_tool_text_arrays(source, &mut data);
+        assert_eq!(data.len(), 2);
+        assert_eq!(
+            data[0],
+            ("existing".to_owned(), b"!existing\nC\nD\n".to_vec())
+        );
+        assert_eq!(
+            data[1],
+            ("note_names".to_owned(), b"!note_names\n".to_vec())
+        );
+    }
+
+    #[test]
+    fn only_slot_load_skips_unrelated_slots_cleanly() {
+        let (slots, failed) = slots(&three_slots(), Some(1), &[]).unwrap();
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots[0].index, 1);
+        assert_eq!(level(&slots[0].instrument), (0.0, 0.0));
     }
 }

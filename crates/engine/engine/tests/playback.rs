@@ -1950,6 +1950,124 @@ fn stealing_honors_prefer_released_and_quietest_and_skips_self_note_exclusive_ch
 }
 
 #[test]
+fn voice_group_steal_priority_honors_prefer_released_and_per_key_limit() {
+    let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+
+    // 1. Voice-group limit (`limit_voice_group`): `prefer_released` must steal
+    // a releasing voice before any held voice across every kill mode, while
+    // `prefer_released = false` steals strictly by the mode and still counts
+    // releasing voices toward the group limit (CORE-RUNTIME-009 / voices.md).
+    let mut run_vg = |steal: kontra_ir::Steal, prefer_released: bool| {
+        let mut keyed = |key: u8, amp: f32| {
+            let mut z = zone(&mut store, 1.0);
+            z.gain = amp;
+            z.keys = key..=key;
+            z.voice_group = Some(0);
+            z
+        };
+        // Key 60 (oldest, lowest, quietest = 0.2) stays held;
+        // key 64 (newer, highest, loudest = 0.5) is released and still ringing;
+        // key 62 (0.1) triggers the 2-voice group limit.
+        let mut plan = Plan::new(vec![keyed(60, 0.2), keyed(64, 0.5), keyed(62, 0.1)], 8);
+        plan.groups[0].envelope.release = RATE * 2;
+        plan.voice_groups = vec![kontra_ir::VoiceGroup {
+            voices: 2,
+            steal,
+            prefer_released,
+            fade_ms: 1.0,
+            ..kontra_ir::VoiceGroup::DEFAULT
+        }];
+        let mut e = engine(&store, plan);
+        level(&mut e, &[on(60, 1.0)]);
+        level(&mut e, &[on(64, 1.0)]);
+        level(&mut e, &[off(64)]);
+        level(&mut e, &[on(62, 1.0)]);
+        level(&mut e, &[])[0]
+    };
+
+    for steal in [
+        kontra_ir::Steal::Oldest,
+        kontra_ir::Steal::Lowest,
+        kontra_ir::Steal::Quietest,
+    ] {
+        // prefer_released = true steals released 64 (0.5), leaving held 60 (0.2) + 62 (0.1) = 0.3.
+        let with_prefer = run_vg(steal, true);
+        assert!(
+            close(with_prefer, 0.3),
+            "{steal:?} with prefer_released=true must steal released 64: got {with_prefer}"
+        );
+        // prefer_released = false steals held 60 (0.2) by mode, leaving releasing 64 (~0.5) + 62 (0.1) > 0.5.
+        let without_prefer = run_vg(steal, false);
+        assert!(
+            without_prefer > 0.5,
+            "{steal:?} with prefer_released=false must steal 60 and keep releasing 64: got {without_prefer}"
+        );
+    }
+
+    // 2. Per-key voice-group limit (`limit_key`): `prefer_released = true` must
+    // steal a releasing voice on the same key before an older held voice on
+    // that key, while `prefer_released = false` steals the oldest voice.
+    let mut run_per_key = |prefer_released: bool| {
+        let mut vel_zone = |lo: u8, hi: u8, amp: f32| {
+            let mut z = zone(&mut store, 1.0);
+            z.keys = 60..=60;
+            z.velocities = lo..=hi;
+            z.gain = amp;
+            z.voice_group = Some(0);
+            z
+        };
+        let mut plan = Plan::new(
+            vec![
+                vel_zone(1, 40, 0.2),
+                vel_zone(41, 100, 0.5),
+                vel_zone(101, 127, 0.1),
+            ],
+            8,
+        );
+        plan.groups[0].envelope.release = RATE * 2;
+        plan.voice_groups = vec![kontra_ir::VoiceGroup {
+            voices: 8,
+            per_key: Some(2),
+            prefer_released,
+            fade_ms: 1.0,
+            ..kontra_ir::VoiceGroup::DEFAULT
+        }];
+        let mut e = engine(&store, plan);
+        // Distinct host notes on key 60: older n1 (0.2, held), newer n2 (0.5, released),
+        // then n3 (0.1) triggers `per_key: Some(2)` stealing.
+        let on_id = |id: i32, vel: f64| {
+            let mut ev = on(60, vel);
+            if let Event::NoteOn { note, .. } = &mut ev.body {
+                note.id = id;
+            }
+            ev
+        };
+        let mut n2_off = off(60);
+        if let Event::NoteOff(pat) = &mut n2_off.body {
+            pat.id = 102;
+        }
+        level(&mut e, &[on_id(101, 0.2)]);
+        level(&mut e, &[on_id(102, 0.6)]);
+        level(&mut e, &[n2_off]);
+        level(&mut e, &[on_id(103, 0.95)]);
+        level(&mut e, &[])[0]
+    };
+
+    let per_key_prefer = run_per_key(true);
+    let per_key_oldest = run_per_key(false);
+    // prefer_released=true steals released n2 (0.5), leaving n1 (0.2) + n3 (0.1) = 0.3.
+    assert!(
+        close(per_key_prefer, 0.3),
+        "per_key with prefer_released=true must steal released n2: got {per_key_prefer}"
+    );
+    // prefer_released=false steals oldest n1 (0.2), leaving releasing n2 (~0.5) + n3 (0.1) > 0.5.
+    assert!(
+        per_key_oldest > 0.5,
+        "per_key with prefer_released=false must steal oldest held n1: got {per_key_oldest}"
+    );
+}
+
+#[test]
 fn reverse_start_offset_and_negative_s_mod_clamp_and_offset_limited() {
     use kontra_engine::ir::{Mod, ModRoute, ParamAddr, Source};
     let mut store = Store::new(StoreConfig::DEFAULT).unwrap();

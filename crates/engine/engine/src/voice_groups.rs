@@ -323,14 +323,20 @@ impl Engine {
                 .filter(|(_, s)| rival(self, s))
                 .filter_map(|(i, s)| {
                     let v = s.note.and_then(|n| self.notes.get(n))?.velocity;
+                    let held = !(group.prefer_released && s.voice.is_released());
                     let order = if group.quieter_only {
-                        (v <= velocity).then_some((v, s.started.0))?
+                        (v <= velocity).then_some((held, v, s.started.0))?
                     } else {
-                        (0.0, s.started.0)
+                        (held, 0.0, s.started.0)
                     };
                     Some((i, order))
                 })
-                .min_by(|a, b| a.1.0.total_cmp(&b.1.0).then(a.1.1.cmp(&b.1.1)))
+                .min_by(|a, b| {
+                    a.1.0
+                        .cmp(&b.1.0)
+                        .then_with(|| a.1.1.total_cmp(&b.1.1))
+                        .then(a.1.2.cmp(&b.1.2))
+                })
                 .map(|(i, _)| i);
             let Some(index) = victim else {
                 return;

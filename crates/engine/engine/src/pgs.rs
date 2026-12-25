@@ -118,8 +118,23 @@ impl Pgs {
         }
     }
 
+    fn find_int(&self, key: &str) -> Result<usize, usize> {
+        let ints = &self.ints;
+        self.int_order.binary_search_by(|&n| {
+            ints.get(n as usize)
+                .map_or("", |e| e.name.as_str())
+                .cmp(key)
+        })
+    }
+
+    fn find_text(&self, key: &str) -> Result<usize, usize> {
+        let texts = &self.texts;
+        self.text_order
+            .binary_search_by(|&n| texts.get(n as usize).map_or("", |e| e.0.as_str()).cmp(key))
+    }
+
     fn create_int(&mut self, key: Text, len: usize) -> bool {
-        let Err(at) = find(&self.int_order, |n| self.ints.get(n).map(|e| e.name), key) else {
+        let Err(at) = self.find_int(key.as_str()) else {
             return true;
         };
         if self.ints.len() >= self.int_limit || self.values.len() + len > self.value_limit {
@@ -137,7 +152,7 @@ impl Pgs {
     }
 
     fn create_text(&mut self, key: Text) -> bool {
-        let Err(at) = find(&self.text_order, |n| self.texts.get(n).map(|e| e.0), key) else {
+        let Err(at) = self.find_text(key.as_str()) else {
             return true;
         };
         if self.texts.len() >= self.text_limit {
@@ -148,48 +163,40 @@ impl Pgs {
         true
     }
 
-    fn values(&mut self, key: Text) -> Option<&mut [i32]> {
-        let at = find(&self.int_order, |n| self.ints.get(n).map(|e| e.name), key).ok()?;
+    fn values(&mut self, key: &str) -> Option<&mut [i32]> {
+        let at = self.find_int(key).ok()?;
         let entry = self.ints.get(*self.int_order.get(at)? as usize)?;
         self.values.get_mut(entry.start..entry.start + entry.len)
     }
 
-    fn text(&mut self, key: Text) -> Option<&mut Text> {
-        let at = find(&self.text_order, |n| self.texts.get(n).map(|e| e.0), key).ok()?;
+    fn text(&mut self, key: &str) -> Option<&mut Text> {
+        let at = self.find_text(key).ok()?;
         let n = *self.text_order.get(at)? as usize;
         self.texts.get_mut(n).map(|(_, v)| v)
     }
 }
 
-/// Where `key` sits in `order` (positions sorted by their name), or where
-/// it would go.
-fn find(order: &[u32], name: impl Fn(usize) -> Option<Text>, key: Text) -> Result<usize, usize> {
-    order.binary_search_by(|&n| {
-        let name = name(n as usize).unwrap_or(Text::EMPTY);
-        name.as_str().cmp(key.as_str())
-    })
-}
-
 impl Engine {
     /// Answers a PGS action; `None` for any other.
     pub(crate) fn pgs_call(&mut self, call: &mut HostCall<'_>) -> Option<HostValue> {
-        let key = call.texts.first().copied().unwrap_or(Text::EMPTY);
         let int = |i: usize| call.ints.get(i).map_or(0, |&v| v as i32);
+        let key_str = || call.texts.first().map_or("", Text::as_str);
+        let key_text = || call.texts.first().copied().unwrap_or(Text::EMPTY);
         let flag = |b: bool| HostValue::Int(i32::from(b));
         Some(match call.action {
             Action::PgsCreateKey => {
                 let len = usize::try_from(int(0)).unwrap_or(0).clamp(1, MOST);
-                if !self.pgs.create_int(key, len) {
+                if !self.pgs.create_int(key_text(), len) {
                     self.count_unhandled(call.action);
                 }
                 HostValue::Nothing
             }
-            Action::PgsKeyExists => flag(self.pgs.values(key).is_some()),
+            Action::PgsKeyExists => flag(self.pgs.values(key_str()).is_some()),
             Action::PgsSetKeyVal => {
                 let (index, value) = (int(0), int(1));
                 let slot = self
                     .pgs
-                    .values(key)
+                    .values(key_str())
                     .and_then(|v| v.get_mut(usize::try_from(index).ok()?));
                 if let Some(slot) = slot {
                     *slot = value;
@@ -199,26 +206,29 @@ impl Engine {
             }
             Action::PgsGetKeyVal => {
                 let index = usize::try_from(int(0)).ok();
-                let v = self.pgs.values(key).and_then(|v| v.get(index?).copied());
+                let v = self
+                    .pgs
+                    .values(key_str())
+                    .and_then(|v| v.get(index?).copied());
                 HostValue::Int(v.unwrap_or(0))
             }
             Action::PgsCreateStrKey => {
-                if !self.pgs.create_text(key) {
+                if !self.pgs.create_text(key_text()) {
                     self.count_unhandled(call.action);
                 }
                 HostValue::Nothing
             }
-            Action::PgsStrKeyExists => flag(self.pgs.text(key).is_some()),
+            Action::PgsStrKeyExists => flag(self.pgs.text(key_str()).is_some()),
             Action::PgsSetStrKeyVal => {
                 let value = call.texts.get(1).copied().unwrap_or(Text::EMPTY);
-                if let Some(text) = self.pgs.text(key) {
+                if let Some(text) = self.pgs.text(key_str()) {
                     *text = value;
                     self.pgs_changed();
                 }
                 HostValue::Nothing
             }
             Action::PgsGetStrKeyVal => {
-                *call.text_out = self.pgs.text(key).copied().unwrap_or(Text::EMPTY);
+                *call.text_out = self.pgs.text(key_str()).copied().unwrap_or(Text::EMPTY);
                 HostValue::Text
             }
             _ => return None,
@@ -268,7 +278,7 @@ mod tests {
         let extra = Text::from_str_cut("overflow").0;
         assert!(pgs.create_int(existing, MOST));
         assert!(pgs.create_text(existing));
-        assert_eq!(pgs.values(existing).unwrap().len(), 1);
+        assert_eq!(pgs.values(existing.as_str()).unwrap().len(), 1);
         assert!(!pgs.create_int(extra, 1));
         assert!(!pgs.create_text(extra));
         pgs.prepare_runtime();
@@ -293,8 +303,8 @@ mod tests {
         let runs = 1000;
         for _ in 0..runs {
             for _ in 0..64 {
-                assert!(std::hint::black_box(pgs.values(last)).is_some());
-                assert!(std::hint::black_box(pgs.text(last)).is_some());
+                assert!(std::hint::black_box(pgs.values(last.as_str())).is_some());
+                assert!(std::hint::black_box(pgs.text(last.as_str())).is_some());
             }
         }
         let per_block = start.elapsed() / runs;

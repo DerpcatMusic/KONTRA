@@ -24,6 +24,20 @@ impl Text {
         (t, cut)
     }
 
+    /// Resets the text to empty in O(1) without zeroing unused buffer bytes.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    /// Replaces the text with `s`, cut at a character boundary if too long.
+    /// Returns whether it was cut.
+    #[inline]
+    pub fn set_str_cut(&mut self, s: &str) -> bool {
+        self.len = 0;
+        !self.push(s)
+    }
+
     #[must_use]
     pub fn as_str(&self) -> &str {
         let bytes = self.bytes.get(..usize::from(self.len)).unwrap_or_default();
@@ -186,6 +200,19 @@ mod tests {
         let long = "é".repeat(TEXT_CAPACITY);
         let (t, cut) = Text::from_str_cut(&long);
         assert!(cut);
+        assert_eq!(t.as_str().len(), TEXT_CAPACITY);
+        assert!(t.as_str().chars().all(|c| c == 'é'));
+    }
+
+    #[test]
+    fn clear_and_set_str_cut_reuse_buffer_cleanly() {
+        let mut t = Text::from_str_cut("hello world").0;
+        t.clear();
+        assert_eq!(t.as_str(), "");
+        assert!(!t.set_str_cut("ok"));
+        assert_eq!(t.as_str(), "ok");
+        let long = "é".repeat(TEXT_CAPACITY);
+        assert!(t.set_str_cut(&long));
         assert_eq!(t.as_str().len(), TEXT_CAPACITY);
         assert!(t.as_str().chars().all(|c| c == 'é'));
     }

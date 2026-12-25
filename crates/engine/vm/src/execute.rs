@@ -30,6 +30,9 @@ pub(crate) fn execute(
     let stack = &mut c.stack[..];
     let room = stack.len().saturating_sub(1);
     let mut tos = stack.get(sp).copied().unwrap_or(0);
+    // Reused across `Op::Host` calls so non-text host actions avoid zeroing
+    // 322 bytes on every iteration (`text_out.clear()` is a 2-byte store).
+    let mut text_out = Text::EMPTY;
     let loop_probe_at = LOOP_PROBE
         .max(u32::try_from(cells.len() + poly.len()).unwrap_or(u32::MAX))
         .min(LOOP_LIMIT);
@@ -583,7 +586,7 @@ pub(crate) fn execute(
                     }
                     continue;
                 }
-                let mut text_out = Text::EMPTY;
+                text_out.clear();
                 let value = host.call(HostCall {
                     action,
                     context: c.context,

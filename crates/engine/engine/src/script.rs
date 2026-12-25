@@ -834,6 +834,20 @@ impl Engine {
             Action::NumZones => self.plan.zones.len() as i32,
             Action::NumOutputChannels => i32::from(crate::Plan::STEMS),
             Action::EngineUptime => (self.now.0 * 1000 / u64::from(self.rate)) as i32,
+            Action::PlayedVoicesInst | Action::PlayedVoicesTotal => self.active_voices() as i32,
+            Action::GetPurgeState => {
+                i32::from(self.groups.get(int(0) as usize).is_some_and(|g| !g.purged))
+            }
+            Action::SetEventParArr if int(1) == event::ALLOW_GROUP => {
+                self.set_group(int(0), int(3), int(2) != 0);
+                0
+            }
+            Action::AllowGroup | Action::DisallowGroup => {
+                let mask_slot = self.active_mask_slot();
+                self.masks
+                    .set(mask_slot, int(0), action == Action::AllowGroup);
+                0
+            }
             _ => return None,
         };
         if let Some(n) = self.called.get_mut(usize::from(action.id())) {
@@ -884,8 +898,11 @@ pub(crate) struct EngineHost<'a, 'b, 'c> {
 }
 
 impl HostApi for EngineHost<'_, '_, '_> {
-    #[cfg(not(feature = "trace"))]
     fn group_run(&mut self, id: i32, first: u32, count: u8, allow: bool) -> bool {
+        #[cfg(feature = "trace")]
+        if self.engine.trace.is_some() {
+            return false;
+        }
         if id <= 0 || id & event::BY_MARKS != 0 {
             return false;
         }
@@ -917,37 +934,6 @@ impl HostApi for EngineHost<'_, '_, '_> {
     }
 
     fn call(&mut self, call: HostCall<'_>) -> HostValue {
-        // Per-note group-mask updates are the hottest host calls in kit scripts
-        // (KSP `while` loops over `$NUM_GROUPS` clear the mask one group at a
-        // time). Dispatch them straight to the mask so each iteration skips the
-        // generic sub-handler chain and action match. Traced builds still take
-        // the generic path to keep their action log complete.
-        #[cfg(not(feature = "trace"))]
-        {
-            let int = |i: usize| call.ints.get(i).map_or(0, |&v| v as i32);
-            match call.action {
-                kontra_vm::Action::SetEventParArr if int(1) == kontra_vm::event::ALLOW_GROUP => {
-                    if let Some(n) = self.engine.called.get_mut(usize::from(call.action.id())) {
-                        *n += 1;
-                    }
-                    self.engine.set_group(int(0), int(3), int(2) != 0);
-                    return HostValue::Nothing;
-                }
-                kontra_vm::Action::AllowGroup | kontra_vm::Action::DisallowGroup => {
-                    if let Some(n) = self.engine.called.get_mut(usize::from(call.action.id())) {
-                        *n += 1;
-                    }
-                    let mask_slot = self.engine.active_mask_slot();
-                    self.engine.masks.set(
-                        mask_slot,
-                        int(0),
-                        call.action == kontra_vm::Action::AllowGroup,
-                    );
-                    return HostValue::Nothing;
-                }
-                _ => {}
-            }
-        }
         self.engine
             .call_with_bridge(call, self.bridge.as_deref_mut())
     }
@@ -1086,20 +1072,19 @@ impl Engine {
         if let Some(n) = self.called.get_mut(usize::from(call.action.id())) {
             *n += 1;
         }
-        let sub_handlers: [fn(&mut Self, &mut HostCall<'_>) -> Option<HostValue>; 5] = [
-            Self::pgs_call,
-            Self::ui_call,
-            Self::runtime_call,
-            Self::midi_call,
-            Self::zone_call,
-        ];
-        for handler in sub_handlers {
-            if let Some(value) = handler(self, &mut call) {
-                return value;
-            }
+        // Direct dispatch in frequency order (avoids indirect fn-pointer calls).
+        if let Some(value) = self
+            .ui_call(&mut call)
+            .or_else(|| self.runtime_call(&mut call))
+            .or_else(|| self.pgs_call(&mut call))
+            .or_else(|| self.midi_call(&mut call))
+            .or_else(|| self.zone_call(&mut call))
+        {
+            return value;
         }
         let int = |i: usize| call.ints.get(i).map_or(0, |&v| v as i32);
         let text0 = || call.texts.first().copied().unwrap_or(Text::EMPTY);
+        let text0_str = || call.texts.first().map_or("", Text::as_str);
         if let Some(value) = self.transport_value(call.action, int(0)) {
             return value;
         }
@@ -1359,7 +1344,7 @@ impl Engine {
                 }),
             Action::NumZones => self.plan.zones.len(),
             Action::FindGroup | Action::GetGroupIdx => {
-                let name = text0(); let name = name.as_str();
+                let name = text0_str();
                 let found = self
                     .plan
                     .groups
@@ -1380,7 +1365,8 @@ impl Engine {
                     .ok()
                     .and_then(|g| self.plan.groups.get(g))
                     .map_or("", |g| g.name.as_str());
-                text_val(call.text_out, Text::from_str_cut(name).0)
+                call.text_out.set_str_cut(name);
+                HostValue::Text
             },
             Action::PurgeGroup => match u32::try_from(int(0)) {
                 Ok(group) if int(1) != 0 => self.unpurge(group),
@@ -1397,7 +1383,7 @@ impl Engine {
             Action::StopWait => self.stop_wait(int(0), int(1) != 0),
             Action::GetPurgeState => self.groups.get(int(0) as usize).is_some_and(|g| !g.purged),
             Action::FindMod | Action::GetModIdx => {
-                let name = text0(); let name = name.as_str();
+                let name = text0_str();
                 let found = self.groups.get(int(0) as usize).and_then(|g| {
                     g.routes
                         .iter()
@@ -1409,7 +1395,7 @@ impl Engine {
                 lookup_idx(found, call.action == Action::FindMod)
             },
             Action::FindTarget | Action::GetTargetIdx => {
-                let name = text0(); let name = name.as_str();
+                let name = text0_str();
                 let found = self.groups.get(int(0) as usize).and_then(|g| {
                     let routes = g.routes.iter().find(|r| i32::from(r.slot) == int(1))?;
                     routes.names.iter().position(|n| n == name).map(|n| n as i32)
@@ -1543,7 +1529,7 @@ impl Engine {
                 self.or_unhandled(Action::GlideKnob, ok);
             },
             Action::LoadImpulse => {
-                let name = text0(); let name = name.as_str();
+                let name = text0_str();
                 match self.load_placed_impulse(name, int(0), int(1), int(2)) {
                     Some(answer) => HostValue::Int(answer),
                     None => {
@@ -1553,7 +1539,7 @@ impl Engine {
                 }
             },
             Action::LoadIrSample => {
-                let name = text0(); let name = name.as_str();
+                let name = text0_str();
                 match self.load_ir_sample(name, int(0), int(1)) {
                     Some(answer) => answer,
                     None if self.building || self.running.is(Kind::Init) => -1,
@@ -1582,7 +1568,7 @@ impl Engine {
                     }
                 }
             },
-            Action::LoadArray if int(2) == 2 && int(3) == 2 && self.running.is(Kind::Init) => {
+            Action::LoadArray if int(2) == 2 && int(3) == 2 => {
                 if self.script().is_some_and(|s| {
                     s.load_text_data(int(0) as u32, int(1) as usize, call.text_cells)
                 }) {
@@ -1680,7 +1666,6 @@ impl Engine {
             Action::SetSnapshotType => {
                 self.recall = kontra_plan::Recall::of_type(i64::from(int(0)));
             },
-            Action::LoadKompleteUi | Action::LoadNativeUi => (),
             Action::EventStatus => {
                 let id = int(0);
                 if self.running.is(Kind::MidiIn) && self.running.midi_id() == Some(id) {
