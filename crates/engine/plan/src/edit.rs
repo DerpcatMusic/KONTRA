@@ -1542,6 +1542,12 @@ pub fn apply_effect_param_norm(effect: &mut ir::Effect, param: u16, norm: f32) -
     Some(if table.apply_returns_norm { norm } else { val })
 }
 
+/// Wire/UI wave code identifying [`ir::Wave::Multi`].
+pub const WAVE_CODE_MULTI: u8 = 6;
+
+/// Wire/UI wave code identifying [`ir::Wave::Chaos`].
+pub const WAVE_CODE_CHAOS: u8 = 7;
+
 /// Wire/UI wave code identifying [`ir::Wave::Curve`].
 pub const WAVE_CODE_CURVE: u8 = 8;
 
@@ -1557,8 +1563,8 @@ pub fn wave_to_code(w: &ir::Wave) -> u8 {
         ir::Wave::Ramp => 3,
         ir::Wave::Square { .. } => 4,
         ir::Wave::Random => 5,
-        ir::Wave::Multi { .. } => 6,
-        ir::Wave::Chaos { .. } => 7,
+        ir::Wave::Multi { .. } => WAVE_CODE_MULTI,
+        ir::Wave::Chaos { .. } => WAVE_CODE_CHAOS,
         ir::Wave::Curve(_) => WAVE_CODE_CURVE,
         ir::Wave::SmoothRandom => WAVE_CODE_SMOOTH_RANDOM,
     }
@@ -1572,6 +1578,20 @@ pub fn code_to_wave(code: u8) -> ir::Wave {
         3 => ir::Wave::Ramp,
         4 => ir::Wave::Square { width: 0.5 },
         5 => ir::Wave::Random,
+        WAVE_CODE_MULTI => ir::Wave::Multi {
+            weights: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            width: 0.5,
+            normalize: false,
+        },
+        WAVE_CODE_CHAOS => ir::Wave::Chaos {
+            attractor: ir::Attractor::Lorenz {
+                sigma: 10.0,
+                rho: 28.0,
+                beta: 8.0 / 3.0,
+            },
+            step: 1.0,
+            scale: 0.05,
+        },
         WAVE_CODE_CURVE => ir::Wave::Curve(ir::MsegCurve::sine()),
         WAVE_CODE_SMOOTH_RANDOM => ir::Wave::SmoothRandom,
         _ => ir::Wave::Sine,
@@ -1803,7 +1823,7 @@ pub fn apply_group_live_edit(
             let Some(l) = groups.get_mut(group).and_then(|g| g.lfos.get_mut(lfo)) else {
                 return (false, None, syncs, 0);
             };
-            if !(wave == WAVE_CODE_CURVE && matches!(l.wave, ir::Wave::Curve(_))) {
+            if wave_to_code(&l.wave) != wave {
                 l.wave = code_to_wave(wave);
             }
             l.rate = ir::Rate::Hz(rate_hz.clamp(0.01, 50.0));
@@ -1875,5 +1895,207 @@ pub fn apply_group_live_edit(
             (true, Some(group), syncs, n)
         }
         _ => (false, None, syncs, 0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::modulation::{Age, CHAOS_START, chaos_step, lfo as eval_lfo};
+
+    #[test]
+    fn code_to_wave_roundtrips_all_wave_codes() {
+        for code in 0..=WAVE_CODE_SMOOTH_RANDOM {
+            let wave = code_to_wave(code);
+            assert_eq!(
+                wave_to_code(&wave),
+                code,
+                "code_to_wave({code}) produced {wave:?} which maps back to code {}",
+                wave_to_code(&wave)
+            );
+        }
+
+        let multi = code_to_wave(6);
+        assert!(
+            matches!(multi, ir::Wave::Multi { .. }),
+            "code 6 must construct Wave::Multi, got {multi:?}"
+        );
+        let multi_lfo = ir::Lfo {
+            wave: multi,
+            rate: ir::Rate::Hz(1.0),
+            phase: 0.0,
+            fade_ms: 0.0,
+            clock: ir::Clock::Voice,
+        };
+        let multi_sample = eval_lfo(
+            &multi_lfo,
+            Age {
+                held: 0.25,
+                now: 0.25,
+                ..Age::START
+            },
+            0,
+            120.0,
+        );
+        assert!(
+            multi_sample.is_finite() && multi_sample.abs() > 0.5 && multi_sample.abs() <= 1.01,
+            "default Wave::Multi must produce finite bounded signal at quarter cycle, got {multi_sample}"
+        );
+
+        let chaos = code_to_wave(7);
+        assert!(
+            matches!(chaos, ir::Wave::Chaos { .. }),
+            "code 7 must construct Wave::Chaos, got {chaos:?}"
+        );
+        let chaos_lfo = ir::Lfo {
+            wave: chaos,
+            rate: ir::Rate::Hz(4.5),
+            phase: 0.0,
+            fade_ms: 0.0,
+            clock: ir::Clock::Voice,
+        };
+        let mut state = CHAOS_START;
+        let (mut lo, mut hi) = (0.0_f32, 0.0_f32);
+        for _ in 0..3000 {
+            state = chaos_step(&chaos_lfo, state, 64.0 / 48_000.0, 120.0);
+            assert!(
+                state.iter().all(|v| v.is_finite()),
+                "default Wave::Chaos must remain finite: {state:?}"
+            );
+            lo = lo.min(state[3]);
+            hi = hi.max(state[3]);
+        }
+        assert!(
+            lo < -0.5 && hi > 0.5 && lo > -1.5 && hi < 1.5,
+            "default Wave::Chaos must wander both lobes cleanly within bounded range: lo={lo}, hi={hi}"
+        );
+    }
+
+    #[test]
+    fn apply_group_live_edit_preserves_parameterized_waves_when_code_matches() {
+        let custom_multi = ir::Wave::Multi {
+            weights: [0.6, -0.4, 0.25, 0.15, 0.05, -0.1],
+            width: 0.3,
+            normalize: true,
+        };
+        let custom_chaos = ir::Wave::Chaos {
+            attractor: ir::Attractor::Rossler {
+                a: 0.15,
+                b: 0.2,
+                c: 10.0,
+            },
+            step: 2.91,
+            scale: 0.057,
+        };
+        let custom_square = ir::Wave::Square { width: 0.2 };
+        let custom_curve = ir::Wave::Curve(ir::MsegCurve::trance_gate_8());
+
+        let make_lfo = |wave| ir::Lfo {
+            wave,
+            rate: ir::Rate::Hz(1.0),
+            phase: 0.0,
+            fade_ms: 0.0,
+            clock: ir::Clock::Voice,
+        };
+
+        let mut group = Group::standard();
+        group.lfos = vec![
+            make_lfo(custom_multi),
+            make_lfo(custom_chaos),
+            make_lfo(custom_square),
+            make_lfo(custom_curve),
+        ];
+        let mut groups = vec![group];
+
+        let expected = [
+            (
+                0usize,
+                6u8,
+                custom_multi,
+                3.25_f32,
+                120.0_f32,
+                0.25_f32,
+                true,
+            ),
+            (1, 7, custom_chaos, 4.5, 250.0, 0.5, true),
+            (2, 4, custom_square, 2.0, 50.0, 0.75, false),
+            (3, WAVE_CODE_CURVE, custom_curve, 1.75, 10.0, 0.1, true),
+        ];
+
+        for &(lfo, wave, orig_wave, rate_hz, fade_ms, phase, free_clock) in &expected {
+            let (changed, touched, _, _) = apply_group_live_edit(
+                &mut groups,
+                1,
+                48_000,
+                LiveEdit::GroupLfo {
+                    group: 0,
+                    lfo,
+                    wave,
+                    rate_hz,
+                    fade_ms,
+                    phase,
+                    free_clock,
+                },
+            );
+            assert!(changed);
+            assert_eq!(touched, Some(0));
+            let after = groups[0].lfos[lfo];
+            assert_eq!(
+                after.wave, orig_wave,
+                "LFO {lfo} with matching wave code {wave} must preserve its exact wave parameters"
+            );
+            assert_eq!(after.rate, ir::Rate::Hz(rate_hz));
+            assert_eq!(after.fade_ms, fade_ms);
+            assert_eq!(after.phase, phase);
+            assert_eq!(
+                after.clock,
+                if free_clock {
+                    ir::Clock::Free
+                } else {
+                    ir::Clock::Voice
+                }
+            );
+        }
+
+        // Explicitly switching wave codes replaces the wave with the target code's wave.
+        for &(lfo, target_code) in &[(0usize, 2u8), (1, 1), (2, WAVE_CODE_SMOOTH_RANDOM), (3, 0)] {
+            let (changed, _, _, _) = apply_group_live_edit(
+                &mut groups,
+                1,
+                48_000,
+                LiveEdit::GroupLfo {
+                    group: 0,
+                    lfo,
+                    wave: target_code,
+                    rate_hz: 2.0,
+                    fade_ms: 0.0,
+                    phase: 0.0,
+                    free_clock: false,
+                },
+            );
+            assert!(changed);
+            assert_eq!(groups[0].lfos[lfo].wave, code_to_wave(target_code));
+        }
+
+        // Switching back to Multi (6) and Chaos (7) constructs default Multi/Chaos waves.
+        for &(lfo, target_code) in &[(0usize, 6u8), (1, 7)] {
+            let (changed, _, _, _) = apply_group_live_edit(
+                &mut groups,
+                1,
+                48_000,
+                LiveEdit::GroupLfo {
+                    group: 0,
+                    lfo,
+                    wave: target_code,
+                    rate_hz: 2.0,
+                    fade_ms: 0.0,
+                    phase: 0.0,
+                    free_clock: false,
+                },
+            );
+            assert!(changed);
+            assert_eq!(wave_to_code(&groups[0].lfos[lfo].wave), target_code);
+            assert_eq!(groups[0].lfos[lfo].wave, code_to_wave(target_code));
+        }
     }
 }

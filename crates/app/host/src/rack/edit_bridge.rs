@@ -12,8 +12,8 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use kontra_engine::edit::{
-    MAX_EFFECT_PARAMS, ParamUnit, WAVE_CODE_CURVE, apply_effect_param_norm, apply_group_live_edit,
-    code_to_wave, db_to_gain, effect_kind_name, gain_to_db, reflect_effect_params, wave_to_code,
+    MAX_EFFECT_PARAMS, ParamUnit, apply_effect_param_norm, apply_group_live_edit, code_to_wave,
+    db_to_gain, effect_kind_name, gain_to_db, reflect_effect_params, wave_to_code,
 };
 use kontra_engine::{
     Ahdsr, Callbacks, Controls, EffectRequest, Engine, EnginePars, Prepared, PreparedRacks,
@@ -3940,12 +3940,6 @@ impl Rack {
                             .enumerate()
                             .map(|(li, &x)| {
                                 let curve = match g.lfos.get(li) {
-                                    Some(plan_lfo)
-                                        if x.wave == WAVE_CODE_CURVE
-                                            && matches!(plan_lfo.wave, ir::Wave::Curve(_)) =>
-                                    {
-                                        ir::MsegCurve::for_wave(plan_lfo.wave)
-                                    }
                                     Some(plan_lfo) if wave_to_code(&plan_lfo.wave) == x.wave => {
                                         ir::MsegCurve::for_wave(plan_lfo.wave)
                                     }
@@ -4377,6 +4371,7 @@ mod lane_d_tests {
     use super::*;
     use crate::rack::RackAudio;
     use crate::state::Saved;
+    use kontra_engine::edit::{WAVE_CODE_CHAOS, WAVE_CODE_CURVE, WAVE_CODE_MULTI};
     use kontra_engine::{Event, HostNote, Loop};
     use kontra_stream::{Encoding, MemSource, SampleFmt, Store, StoreConfig};
 
@@ -6576,5 +6571,298 @@ mod lane_d_tests {
                 b.upward_max_gain_db
             );
         }
+    }
+
+    #[test]
+    fn set_group_lfo_preserves_multi_chaos_square_and_curve_waves_through_bridge() {
+        let (mut rack, mut audio) = build_rack_with_sine("lfo_wave_preserve");
+        pump(&mut rack, &mut audio, 2);
+
+        let custom_multi = ir::Wave::Multi {
+            weights: [0.6, -0.4, 0.25, 0.15, 0.05, -0.1],
+            width: 0.3,
+            normalize: true,
+        };
+        let custom_chaos = ir::Wave::Chaos {
+            attractor: ir::Attractor::Rossler {
+                a: 0.15,
+                b: 0.2,
+                c: 10.0,
+            },
+            step: 2.91,
+            scale: 0.057,
+        };
+        let custom_square = ir::Wave::Square { width: 0.2 };
+        let custom_curve = ir::Wave::Curve(ir::MsegCurve::trance_gate_8());
+
+        let make_lfo = |wave| ir::Lfo {
+            wave,
+            rate: ir::Rate::Hz(1.0),
+            phase: 0.0,
+            fade_ms: 0.0,
+            clock: ir::Clock::Voice,
+        };
+
+        let generation = rack.part_generation(0).expect("part generation");
+        rack.mutate_group_structural(0, generation, 0, |g| {
+            g.lfos = vec![
+                make_lfo(custom_multi),
+                make_lfo(custom_chaos),
+                make_lfo(custom_square),
+                make_lfo(custom_curve),
+            ];
+        });
+        pump(&mut rack, &mut audio, 3);
+
+        // Editing Rate/Fade/Phase/Retrigger via SetGroupLfo with matching wave code
+        // must preserve Multi, Chaos, Square { width: 0.2 }, and Curve(custom) verbatim.
+        let cases = [
+            (
+                0usize,
+                WAVE_CODE_MULTI,
+                "Multi",
+                custom_multi,
+                3.5_f32,
+                120.0_f32,
+                0.25_f32,
+                true,
+            ),
+            (
+                1,
+                WAVE_CODE_CHAOS,
+                "Chaos",
+                custom_chaos,
+                4.25,
+                250.0,
+                0.5,
+                true,
+            ),
+            (2, 4, "Square", custom_square, 2.5, 40.0, 0.75, false),
+            (
+                3,
+                WAVE_CODE_CURVE,
+                "Curve",
+                custom_curve,
+                1.75,
+                15.0,
+                0.1,
+                true,
+            ),
+        ];
+
+        for &(lfo, wave, _, _, rate_hz, fade_ms, phase, free_clock) in &cases {
+            assert!(
+                rack.apply_editor_op(
+                    0,
+                    0,
+                    EditOp::SetGroupLfo {
+                        group: 0,
+                        lfo,
+                        wave,
+                        rate_hz,
+                        fade_ms,
+                        phase,
+                        free_clock,
+                    },
+                )
+                .is_some()
+            );
+        }
+        pump(&mut rack, &mut audio, 3);
+
+        let snap = rack.editor_snapshot(0).expect("editor snapshot");
+        let plan_lfos = &rack.parts[0]
+            .as_ref()
+            .unwrap()
+            .plan
+            .as_ref()
+            .unwrap()
+            .groups[0]
+            .lfos;
+        for &(lfo, wave, name, expected_wave, rate_hz, fade_ms, phase, free_clock) in &cases {
+            assert_eq!(
+                plan_lfos[lfo].wave, expected_wave,
+                "Part.plan LFO {lfo} ({name}) must preserve exact wave after SetGroupLfo"
+            );
+            assert_eq!(plan_lfos[lfo].rate, ir::Rate::Hz(rate_hz));
+            assert_eq!(plan_lfos[lfo].fade_ms, fade_ms);
+            assert_eq!(plan_lfos[lfo].phase, phase);
+            assert_eq!(
+                plan_lfos[lfo].clock,
+                if free_clock {
+                    ir::Clock::Free
+                } else {
+                    ir::Clock::Voice
+                }
+            );
+
+            let snap_lfo = &snap.groups[0].lfos[lfo];
+            assert_eq!(
+                snap_lfo.wave, wave,
+                "live Engine EditFrame LFO {lfo} ({name}) must report matching wave code"
+            );
+            assert_eq!(snap_lfo.wave_name, name);
+            assert!((snap_lfo.rate_hz - rate_hz).abs() < 1e-4);
+            assert!((snap_lfo.fade_ms - fade_ms).abs() < 1e-4);
+            assert!((snap_lfo.phase - phase).abs() < 1e-4);
+            assert_eq!(snap_lfo.free_clock, free_clock);
+        }
+        assert_eq!(
+            snap.groups[0].lfos[2].curve,
+            mseg_curve_to_editor_knots(&ir::MsegCurve::square(0.2)),
+            "Square LFO with width=0.2 must keep 0.2 duty-cycle preview curve"
+        );
+        assert_eq!(
+            snap.groups[0].lfos[3].curve,
+            mseg_curve_to_editor_knots(&ir::MsegCurve::trance_gate_8()),
+            "Curve LFO must keep custom MSEG knots"
+        );
+
+        // Explicitly switching wave codes cleanly updates the wave, including to Multi (6) & Chaos (7).
+        assert!(
+            rack.apply_editor_op(
+                0,
+                0,
+                EditOp::SetGroupLfo {
+                    group: 0,
+                    lfo: 0,
+                    wave: 2, // Saw
+                    rate_hz: 2.0,
+                    fade_ms: 0.0,
+                    phase: 0.0,
+                    free_clock: false,
+                },
+            )
+            .is_some()
+        );
+        assert!(
+            rack.apply_editor_op(
+                0,
+                0,
+                EditOp::SetGroupLfo {
+                    group: 0,
+                    lfo: 0,
+                    wave: 6, // Multi
+                    rate_hz: 2.0,
+                    fade_ms: 0.0,
+                    phase: 0.0,
+                    free_clock: false,
+                },
+            )
+            .is_some()
+        );
+        assert!(
+            rack.apply_editor_op(
+                0,
+                0,
+                EditOp::SetGroupLfo {
+                    group: 0,
+                    lfo: 1,
+                    wave: 1, // Triangle
+                    rate_hz: 2.0,
+                    fade_ms: 0.0,
+                    phase: 0.0,
+                    free_clock: false,
+                },
+            )
+            .is_some()
+        );
+        assert!(
+            rack.apply_editor_op(
+                0,
+                0,
+                EditOp::SetGroupLfo {
+                    group: 0,
+                    lfo: 1,
+                    wave: 7, // Chaos
+                    rate_hz: 2.0,
+                    fade_ms: 0.0,
+                    phase: 0.0,
+                    free_clock: false,
+                },
+            )
+            .is_some()
+        );
+        pump(&mut rack, &mut audio, 3);
+
+        let snap_after = rack.editor_snapshot(0).expect("snap after switch");
+        let plan_after = &rack.parts[0]
+            .as_ref()
+            .unwrap()
+            .plan
+            .as_ref()
+            .unwrap()
+            .groups[0]
+            .lfos;
+        assert!(matches!(plan_after[0].wave, ir::Wave::Multi { .. }));
+        assert!(matches!(plan_after[1].wave, ir::Wave::Chaos { .. }));
+        assert_eq!(snap_after.groups[0].lfos[0].wave, WAVE_CODE_MULTI);
+        assert_eq!(snap_after.groups[0].lfos[0].wave_name, "Multi");
+        assert_eq!(snap_after.groups[0].lfos[1].wave, WAVE_CODE_CHAOS);
+        assert_eq!(snap_after.groups[0].lfos[1].wave_name, "Chaos");
+
+        // Undo the 4 wave switches restores the original custom Multi & Chaos waves cleanly.
+        for _ in 0..4 {
+            assert!(rack.undo_edit(0).is_some());
+        }
+        pump(&mut rack, &mut audio, 3);
+        let plan_undone = &rack.parts[0]
+            .as_ref()
+            .unwrap()
+            .plan
+            .as_ref()
+            .unwrap()
+            .groups[0]
+            .lfos;
+        assert_eq!(plan_undone[0].wave, custom_multi);
+        assert_eq!(plan_undone[1].wave, custom_chaos);
+        assert_eq!(plan_undone[2].wave, custom_square);
+        assert_eq!(plan_undone[3].wave, custom_curve);
+
+        // AddLfo with wave codes 6 (Multi) and 7 (Chaos) also creates real Multi/Chaos LFOs.
+        let (mut rack2, mut audio2) = build_rack_with_sine("lfo_add_multi_chaos");
+        pump(&mut rack2, &mut audio2, 2);
+        assert!(
+            rack2
+                .apply_editor_op(
+                    0,
+                    0,
+                    EditOp::AddLfo {
+                        group: 0,
+                        wave: WAVE_CODE_MULTI,
+                        rate_hz: 1.5,
+                    },
+                )
+                .is_some()
+        );
+        assert!(
+            rack2
+                .apply_editor_op(
+                    0,
+                    0,
+                    EditOp::AddLfo {
+                        group: 0,
+                        wave: WAVE_CODE_CHAOS,
+                        rate_hz: 3.0,
+                    },
+                )
+                .is_some()
+        );
+        pump(&mut rack2, &mut audio2, 3);
+        let snap2 = rack2.editor_snapshot(0).expect("snap2");
+        let plan2 = &rack2.parts[0]
+            .as_ref()
+            .unwrap()
+            .plan
+            .as_ref()
+            .unwrap()
+            .groups[0]
+            .lfos;
+        assert!(matches!(plan2[1].wave, ir::Wave::Multi { .. }));
+        assert!(matches!(plan2[2].wave, ir::Wave::Chaos { .. }));
+        assert_eq!(snap2.groups[0].lfos[1].wave, WAVE_CODE_MULTI);
+        assert_eq!(snap2.groups[0].lfos[1].wave_name, "Multi");
+        assert_eq!(snap2.groups[0].lfos[2].wave, WAVE_CODE_CHAOS);
+        assert_eq!(snap2.groups[0].lfos[2].wave_name, "Chaos");
     }
 }
