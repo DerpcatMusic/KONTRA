@@ -466,6 +466,20 @@ fn settings_about_report_mixer_mapping_pick_and_menus_scroll_with_wheel() {
         surface_info(&ui, &popup_rows)
     );
 
+    // Close the open KSP ui_menu via its scrim barrier before interacting with the rack.
+    frame(
+        &mut ui,
+        &mut app,
+        Input {
+            keys: vec![morf::prelude::KeyPress {
+                key: morf::prelude::Key::Escape,
+                mods: Mods::default(),
+            }],
+            ..Default::default()
+        },
+    );
+    settle(&mut ui, &mut app);
+
     // Tall part-needs popup scrolls with wheel and traps wheel from the rack.
     app.view.menu = None;
     if let Some(face) = app.parts[0].face.as_mut() {
