@@ -3,11 +3,17 @@
 //! settled page as `<out>/<name>-<slot>.png`, and the face before any control
 //! moves as `<out>/<name>-<slot>-initial.png`. `UI_SHOTS_SCALE` sets the zoom,
 //! `UI_SHOTS_LOOK=kontra` the KONTRA look.
-//! With `--app`, the page is also drawn where the user meets it, inside an
-//! open part of the rack, and saved as `<out>/<name>-<slot>-app.png`.
+//! With `--app` and instruments, each page is also drawn inside an open part
+//! of the rack as `<out>/<name>-<slot>-app.png`.
+//! With `--app <out-dir>` and no instruments, renders the full-app MORF 2
+//! gallery (Browser+Rack, Editor Signal Flow, Map & Wave, Modulation, Console Mixer):
+//! `cargo run --release -p ui-shots -- --app <out-dir> [--scale 1|2] [--width 1280] [--height 820]`
 //! `cargo run --release -p ui-shots -- [--press <control>] [--app] <out dir> <instrument>...`
 
+mod gallery;
+
 use std::cell::RefCell;
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -20,26 +26,108 @@ use kontra_ui::{Pictures, view};
 use kontra_ui_model::{Kind, PageRef, Presentation, WidgetRef};
 use morf::prelude::{Input, Size, Ui};
 
+#[derive(Debug, PartialEq)]
+struct CliArgs {
+    press: Option<String>,
+    app: bool,
+    gallery: gallery::GalleryOptions,
+    out: PathBuf,
+    instruments: Vec<PathBuf>,
+}
+
+fn parse_args<I>(iter: I) -> Result<CliArgs, Box<dyn std::error::Error>>
+where
+    I: IntoIterator<Item = OsString>,
+{
+    let mut press = None;
+    let mut app = false;
+    let mut opts = gallery::GalleryOptions::default();
+    let mut positional: Vec<OsString> = Vec::new();
+    let mut it = iter.into_iter();
+    while let Some(arg) = it.next() {
+        match arg.to_str() {
+            Some("--press") => {
+                let name = it.next().ok_or("--press requires a control name")?;
+                press = Some(name.to_string_lossy().into_owned());
+            }
+            Some("--app") => {
+                app = true;
+            }
+            Some("--scale") => {
+                let raw = it.next().ok_or("--scale requires a number (1 or 2)")?;
+                let val: f32 = raw
+                    .to_string_lossy()
+                    .parse()
+                    .map_err(|e| format!("invalid --scale `{}`: {e}", raw.to_string_lossy()))?;
+                if !(val.is_finite() && val > 0.0) {
+                    return Err("--scale must be positive".into());
+                }
+                opts.scale = val;
+            }
+            Some("--width") => {
+                let raw = it.next().ok_or("--width requires a pixel width")?;
+                let val: u16 = raw
+                    .to_string_lossy()
+                    .parse()
+                    .map_err(|e| format!("invalid --width `{}`: {e}", raw.to_string_lossy()))?;
+                if val < 320 {
+                    return Err("--width must be at least 320".into());
+                }
+                opts.width = val;
+            }
+            Some("--height") => {
+                let raw = it.next().ok_or("--height requires a pixel height")?;
+                let val: u16 = raw
+                    .to_string_lossy()
+                    .parse()
+                    .map_err(|e| format!("invalid --height `{}`: {e}", raw.to_string_lossy()))?;
+                if val < 240 {
+                    return Err("--height must be at least 240".into());
+                }
+                opts.height = val;
+            }
+            _ => positional.push(arg),
+        }
+    }
+    let mut pos = positional.into_iter();
+    let out = PathBuf::from(pos.next().ok_or(
+        "usage: ui-shots --app <out-dir> [--scale 1|2] [--width 1280] [--height 820] | ui-shots [--press <control>] [--app] <out-dir> <instrument>...",
+    )?);
+    let instruments: Vec<PathBuf> = pos.map(PathBuf::from).collect();
+    Ok(CliArgs {
+        press,
+        app,
+        gallery: opts,
+        out,
+        instruments,
+    })
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut args: Vec<_> = std::env::args_os().skip(1).collect();
-    // `--press <control>`: press that control before the pedal, so a page
-    // the source shows on a press is measured too.
-    let press = args.iter().position(|a| a == "--press").map(|i| {
-        let name = args.get(i + 1).map(|n| n.to_string_lossy().into_owned());
-        args.drain(i..(i + 2).min(args.len()));
-        name.unwrap_or_default()
-    });
-    let app = args
-        .iter()
-        .position(|a| a == "--app")
-        .map(|i| args.remove(i));
-    let mut args = args.into_iter();
-    let out = PathBuf::from(
-        args.next()
-            .ok_or("usage: ui-shots [--press <control>] <out dir> <instrument>...")?,
-    );
+    let cli = parse_args(std::env::args_os().skip(1))?;
+    if cli.app && cli.instruments.is_empty() {
+        let summaries = gallery::render_gallery(&cli.out, cli.gallery)?;
+        eprintln!(
+            "ui-shots --app: wrote {} screenshots to {}",
+            summaries.len(),
+            cli.out.display()
+        );
+        for s in &summaries {
+            eprintln!(
+                "  {} ({}x{}, {}+ colors)",
+                s.file.display(),
+                s.pixel_width,
+                s.pixel_height,
+                s.distinct_colors
+            );
+        }
+        return Ok(());
+    }
+    let press = cli.press;
+    let app = cli.app.then_some(());
+    let out = cli.out;
     std::fs::create_dir_all(&out)?;
-    for path in args.map(PathBuf::from) {
+    for path in cli.instruments {
         let t = Instant::now();
         let mut store = Store::new(StoreConfig::DEFAULT)?;
         let loaded = kontra_host::instrument::load(&path, 48_000, &mut store)?;
@@ -534,13 +622,55 @@ fn save(
     h: u16,
     rgba: &[u8],
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut png = png::Encoder::new(
-        std::io::BufWriter::new(std::fs::File::create(file)?),
-        w.into(),
-        h.into(),
-    );
-    png.set_color(png::ColorType::Rgba);
-    png.set_depth(png::BitDepth::Eight);
-    png.write_header()?.write_image_data(rgba)?;
-    Ok(())
+    gallery::save_png(file, w.into(), h.into(), rgba)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn os(items: &[&str]) -> Vec<OsString> {
+        items.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn parses_full_app_gallery_mode_and_options() {
+        let cli = parse_args(os(&[
+            "--app",
+            "/tmp/shots",
+            "--scale",
+            "2",
+            "--width",
+            "1440",
+            "--height",
+            "900",
+        ]));
+        assert!(cli.is_ok(), "{cli:?}");
+        if let Ok(cli) = cli {
+            assert!(cli.app);
+            assert!(cli.instruments.is_empty());
+            assert_eq!(cli.out, PathBuf::from("/tmp/shots"));
+            assert_eq!(cli.gallery.width, 1440);
+            assert_eq!(cli.gallery.height, 900);
+            assert!((cli.gallery.scale - 2.0).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn preserves_existing_instrument_face_cli_mode() {
+        let cli = parse_args(os(&[
+            "--press",
+            "btn_env",
+            "--app",
+            "/tmp/out",
+            "/libs/Dolce.nki",
+        ]));
+        assert!(cli.is_ok(), "{cli:?}");
+        if let Ok(cli) = cli {
+            assert!(cli.app);
+            assert_eq!(cli.press.as_deref(), Some("btn_env"));
+            assert_eq!(cli.out, PathBuf::from("/tmp/out"));
+            assert_eq!(cli.instruments, vec![PathBuf::from("/libs/Dolce.nki")]);
+        }
+    }
 }
