@@ -46,6 +46,7 @@ pub enum OscWaveSpec {
     Triangle,
     #[serde(alias = "random")]
     Noise,
+    SmoothRandom,
     Multi {
         weights: [f32; 6],
         width: f32,
@@ -71,6 +72,7 @@ pub(crate) fn map_wave(w: OscWaveSpec) -> ir::Wave {
         OscWaveSpec::Square { width } => ir::Wave::Square { width },
         OscWaveSpec::Triangle => ir::Wave::Triangle,
         OscWaveSpec::Noise => ir::Wave::Random,
+        OscWaveSpec::SmoothRandom => ir::Wave::SmoothRandom,
         OscWaveSpec::Multi {
             weights,
             width,
@@ -106,6 +108,7 @@ pub(crate) fn unmap_wave(w: ir::Wave) -> OscWaveSpec {
         ir::Wave::Square { width } => OscWaveSpec::Square { width },
         ir::Wave::Triangle => OscWaveSpec::Triangle,
         ir::Wave::Random => OscWaveSpec::Noise,
+        ir::Wave::SmoothRandom => OscWaveSpec::SmoothRandom,
         ir::Wave::Multi {
             weights,
             width,

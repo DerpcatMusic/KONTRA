@@ -667,7 +667,18 @@ effect_struct! {
 effect_struct! {
     /// Single band of a [`MultibandComp`] crossover dynamics processor.
     pub struct MultibandBand {
-        f32 => [threshold_db, ratio, knee_db, attack_ms, release_ms, makeup_db, gain_db];
+        f32 => [
+            threshold_db,
+            ratio,
+            knee_db,
+            attack_ms,
+            release_ms,
+            makeup_db,
+            gain_db,
+            upward_threshold_db,
+            upward_ratio,
+            upward_max_gain_db,
+        ];
         bool => [bypass, solo];
     }
 }
@@ -746,7 +757,8 @@ impl Compressor {
 }
 
 impl MultibandBand {
-    /// Builds a clamped single crossover dynamics band.
+    /// Builds a clamped single crossover dynamics band (downward-only by default,
+    /// `upward_ratio = 1.0`).
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub fn physical(
@@ -767,6 +779,9 @@ impl MultibandBand {
             release_ms: rel_ms.clamp(2.0, 2000.0),
             makeup_db: makeup_db.clamp(-24.0, 24.0),
             gain_db: gain_db.clamp(-24.0, 24.0),
+            upward_threshold_db: -40.0,
+            upward_ratio: 1.0,
+            upward_max_gain_db: 18.0,
             bypass: false,
             solo,
         }

@@ -128,9 +128,16 @@ pub fn format_readout(r: &ir::Readout, raw: i32, out: &mut Text) -> bool {
     write(readout, v, out)
 }
 
+/// Raw `0..=1_000_000` threshold below which cubic level dB readouts collapse
+/// to `"-inf"`. Matches Kontakt's `cubic_db` floor (`x³ < 1e-9`, i.e.
+/// `raw < 1_000` / `< -180 dB` below full scale) while keeping every measured
+/// Kontakt 8.13.1 probe point (`raw >= 1_000`) exact.
+const DB_FLOOR_RAW: i32 = 1_000;
+
 /// Writes the display of `par` at `raw` (0..=1000000); false when unknown.
 pub fn display(par: EnginePar, raw: i32, out: &mut Text) -> bool {
-    let x = f64::from(raw.clamp(0, 1_000_000)) / 1e6;
+    let clamped = raw.clamp(0, 1_000_000);
+    let x = f64::from(clamped) / 1e6;
     let readout = match par {
         // A Send Levels knob sets its level by the volume law
         // (`EffectPar::Send`), so it reads as a volume does.
@@ -146,7 +153,12 @@ pub fn display(par: EnginePar, raw: i32, out: &mut Text) -> bool {
         EnginePar::RouteDepth => Readout::Signed(100.0 * SIGNED_CUBE.eval_f64(x)),
         _ => return false,
     };
-    write(readout, x, out)
+    let effective_x = if matches!(readout, Readout::Db(_)) && clamped < DB_FLOOR_RAW {
+        0.0
+    } else {
+        x
+    };
+    write(readout, effective_x, out)
 }
 
 /// The point of an AHDSR's breakpoints a stage parameter sets, and its
@@ -454,5 +466,28 @@ mod tests {
                 assert_eq!(show(*par, raw), want, "{par:?} {raw}");
             }
         }
+    }
+
+    /// Near-zero cubic gain settings (`raw < 1_000`, `x³ < 1e-9`) must format as
+    /// `"-inf"` instead of absurd sub-floor readouts like `"-346.8"`, while
+    /// preserving every Kontakt 8.13.1 measured point at `raw >= 1_000`.
+    #[test]
+    fn sub_floor_db_readouts_format_as_neg_inf() {
+        use EnginePar as P;
+        for par in [
+            P::Volume,
+            P::SendLevel(0),
+            P::EffectOutput,
+            P::EffectDry,
+            P::GainerGain,
+            P::Sustain,
+        ] {
+            for raw in [-10, 0, 1, 2, 10, 100, 999] {
+                assert_eq!(show(par, raw), "-inf", "{par:?} at raw={raw}");
+            }
+        }
+        assert_eq!(show(P::Volume, 1_000), "-167.4");
+        assert_eq!(show(P::EffectOutput, 1_000), "-155.4");
+        assert_eq!(show(P::Sustain, 1_000), "-179.4");
     }
 }

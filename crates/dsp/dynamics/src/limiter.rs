@@ -172,4 +172,15 @@ impl Limiter {
             self.quiet_frames = 0;
         }
     }
+
+    /// Current peak gain reduction in signed dB (`<= 0.0`, `0.0` at rest; zero-alloc).
+    #[inline]
+    #[must_use]
+    pub fn gain_reduction_db(&self) -> f32 {
+        let gr = self
+            .maxima
+            .front()
+            .map_or(self.smooth[2], |&(_, v)| v.max(self.smooth[2]));
+        if gr > 0.0 && gr.is_finite() { -gr } else { 0.0 }
+    }
 }

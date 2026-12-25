@@ -101,6 +101,24 @@ impl Rack {
     pub fn editor_snapshot(&self, part: usize) -> Option<kontra_protocol::edit::EditorSnapshot> {
         self.build_editor_snapshot(part)
     }
+
+    /// Live per-slot FX gain-reduction telemetry (`<= 0.0 dB`) from the audio thread's
+    /// latest zero-alloc `EditFrame` readback for `part`.
+    #[must_use]
+    pub fn effect_meters(&self, part: usize) -> Vec<kontra_protocol::edit::EffectMeterSample> {
+        self.build_effect_meters(part)
+    }
+
+    /// Live gain-reduction telemetry (`<= 0.0 dB`) for one specific FX `(rack, slot)`.
+    #[must_use]
+    pub fn effect_meter(
+        &self,
+        part: usize,
+        rack: kontra_protocol::edit::EditorRack,
+        slot: u8,
+    ) -> Option<kontra_protocol::edit::EffectMeterSample> {
+        self.build_effect_meter(part, rack, slot)
+    }
 }
 
 pub(super) fn saves(vars: &[crate::persist::Vars], slot: u8, id: i32) -> bool {

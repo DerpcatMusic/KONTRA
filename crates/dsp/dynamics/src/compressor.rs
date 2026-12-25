@@ -556,6 +556,14 @@ impl Compressor {
         self.reduction
     }
 
+    /// Current peak gain reduction in signed dB (`<= 0.0`, `0.0` at rest; zero-alloc).
+    #[inline]
+    #[must_use]
+    pub fn gain_reduction_db(&self) -> f32 {
+        let gr = self.reduction[0].max(self.reduction[1]);
+        if gr > 0.0 && gr.is_finite() { -gr } else { 0.0 }
+    }
+
     /// Sets stereo detector linking (`COMP_LINK`).
     pub fn set_link(&mut self, link: bool) {
         self.s.link = link;

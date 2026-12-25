@@ -616,6 +616,9 @@ fn multiband_comp(m: ir::MultibandComp) -> MultibandSettings {
         gain_db: b.gain_db,
         bypass: b.bypass,
         solo: b.solo,
+        upward_threshold_db: b.upward_threshold_db,
+        upward_ratio: b.upward_ratio,
+        upward_max_gain_db: b.upward_max_gain_db,
     });
     map_fields!(m => MultibandSettings {
         bands: bands;

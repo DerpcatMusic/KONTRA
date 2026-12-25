@@ -16,6 +16,22 @@ const fn default_one_f32() -> f32 {
     1.0
 }
 
+const fn default_upward_threshold_db() -> f32 {
+    -40.0
+}
+
+const fn default_upward_max_gain_db() -> f32 {
+    18.0
+}
+
+fn is_default_upward_threshold(v: &f32) -> bool {
+    (*v - -40.0).abs() == 0.0
+}
+
+fn is_default_upward_max_gain(v: &f32) -> bool {
+    (*v - 18.0).abs() == 0.0
+}
+
 fn is_false(v: &bool) -> bool {
     !*v
 }
@@ -1056,6 +1072,18 @@ pub struct MultibandBandSpec {
     pub release_ms: f32,
     pub makeup_db: f32,
     pub gain_db: f32,
+    #[serde(
+        default = "default_upward_threshold_db",
+        skip_serializing_if = "is_default_upward_threshold"
+    )]
+    pub upward_threshold_db: f32,
+    #[serde(default = "default_one_f32", skip_serializing_if = "is_one_f32")]
+    pub upward_ratio: f32,
+    #[serde(
+        default = "default_upward_max_gain_db",
+        skip_serializing_if = "is_default_upward_max_gain"
+    )]
+    pub upward_max_gain_db: f32,
     #[serde(default, skip_serializing_if = "is_false")]
     pub bypass: bool,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -2701,6 +2729,9 @@ pub(crate) fn map_effect(spec: &EffectSpec, notes: &mut Notes) -> ir::Effect {
                 release_ms: b.release_ms,
                 makeup_db: b.makeup_db,
                 gain_db: b.gain_db,
+                upward_threshold_db: b.upward_threshold_db,
+                upward_ratio: b.upward_ratio,
+                upward_max_gain_db: b.upward_max_gain_db,
                 bypass: b.bypass,
                 solo: b.solo,
             }),
@@ -3460,6 +3491,9 @@ pub(crate) fn unmap_effect(effect: &ir::Effect) -> EffectSpec {
                 release_ms: b.release_ms,
                 makeup_db: b.makeup_db,
                 gain_db: b.gain_db,
+                upward_threshold_db: b.upward_threshold_db,
+                upward_ratio: b.upward_ratio,
+                upward_max_gain_db: b.upward_max_gain_db,
                 bypass: b.bypass,
                 solo: b.solo,
             }),

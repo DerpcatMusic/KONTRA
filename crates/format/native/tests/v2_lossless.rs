@@ -3149,3 +3149,118 @@ fn mseg_curve_lfo_round_trips_losslessly_in_kontra_v2_toml() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn smooth_random_lfo_roundtrips_losslessly_in_kontra_v2() {
+    let inst = ir::Instrument {
+        name: "SmoothRandomLfo".into(),
+        buses: vec![ir::Bus {
+            lfos: vec![ir::Lfo {
+                wave: ir::Wave::SmoothRandom,
+                rate: ir::Rate::Beats(1.0),
+                phase: 0.25,
+                fade_ms: 25.0,
+                clock: ir::Clock::Free,
+            }],
+            ..ir::Bus::new("Main")
+        }],
+        groups: vec![ir::Group {
+            name: "Pad".into(),
+            lfos: vec![ir::Lfo {
+                wave: ir::Wave::SmoothRandom,
+                rate: ir::Rate::Hz(1.75),
+                phase: 0.0,
+                fade_ms: 100.0,
+                clock: ir::Clock::Voice,
+            }],
+            ..ir::Group::DEFAULT
+        }],
+        ..ir::Instrument::DEFAULT
+    };
+
+    let dir = std::env::temp_dir().join(format!(
+        "kontra_smooth_random_v2_roundtrip_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let spec = from_ir(&inst, Some(&dir)).expect("convert SmoothRandom instrument");
+    let toml_text = to_toml(&spec).expect("serialize SmoothRandom LFO to TOML");
+    assert!(
+        toml_text.contains(r#"wave = "smooth_random""#),
+        "expected smooth_random wave tag in TOML:\n{toml_text}"
+    );
+    let parsed = parse_toml(&toml_text, &dir).expect("parse SmoothRandom TOML");
+    assert_eq!(parsed.groups[0].lfos[0], inst.groups[0].lfos[0]);
+    assert_eq!(parsed.buses[0].lfos[0], inst.buses[0].lfos[0]);
+    assert!(ir::validate(&parsed).is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn multiband_ott_upward_fields_roundtrip_and_default_compatibly_in_kontra_v2() {
+    let mut low = ir::MultibandBand::physical(-33.8, 4.0, 3.0, 48.0, 280.0, 0.0, 5.2, false);
+    low.upward_threshold_db = -40.8;
+    low.upward_ratio = 4.17;
+    low.upward_max_gain_db = 24.0;
+    let mut mid = ir::MultibandBand::physical(-30.2, 4.0, 3.0, 22.0, 280.0, 0.0, 5.7, false);
+    mid.upward_threshold_db = -41.8;
+    mid.upward_ratio = 4.17;
+    mid.upward_max_gain_db = 24.0;
+    let mut high = ir::MultibandBand::physical(-35.5, 4.0, 3.0, 13.0, 280.0, 0.0, 10.3, false);
+    high.upward_threshold_db = -40.8;
+    high.upward_ratio = 4.17;
+    high.upward_max_gain_db = 24.0;
+
+    let inst = ir::Instrument {
+        name: "OttMultiband".into(),
+        inserts: vec![Some(ir::Effect {
+            kind: ir::EffectKind::MultibandComp(ir::MultibandComp::three_band(
+                88.3,
+                2500.0,
+                0.0,
+                0.75,
+                [low, mid, high],
+            )),
+            bypass: false,
+            output: 1.0,
+            dry: 0.0,
+        })],
+        ..ir::Instrument::DEFAULT
+    };
+
+    let dir =
+        std::env::temp_dir().join(format!("kontra_ott_mb_v2_roundtrip_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let spec = from_ir(&inst, Some(&dir)).expect("convert OTT instrument");
+    let toml_text = to_toml(&spec).expect("serialize OTT MultibandComp to TOML");
+    assert!(toml_text.contains("upward_ratio = 4.17"));
+    let parsed = parse_toml(&toml_text, &dir).expect("parse OTT TOML");
+    assert_eq!(parsed.inserts[0], inst.inserts[0]);
+
+    // Legacy TOML without upward_* fields must deserialize cleanly with upward_ratio = 1.0.
+    let legacy_toml: String = toml_text
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("upward_"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let legacy = parse_toml(&legacy_toml, &dir).expect("parse legacy MultibandComp TOML");
+    let Some(ir::Effect {
+        kind: ir::EffectKind::MultibandComp(mc),
+        ..
+    }) = legacy.inserts[0].as_ref()
+    else {
+        panic!("expected MultibandComp");
+    };
+    for b in mc.bands {
+        assert_eq!(b.upward_ratio, 1.0);
+        assert_eq!(b.upward_threshold_db, -40.0);
+        assert_eq!(b.upward_max_gain_db, 18.0);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -185,6 +185,18 @@ impl Gate {
         self.last_gain
     }
 
+    /// Current gate attenuation in signed dB (`<= 0.0`, `0.0` when fully open; zero-alloc).
+    #[inline]
+    #[must_use]
+    pub fn gain_reduction_db(&self) -> f32 {
+        let g = self.last_gain[0].min(self.last_gain[1]);
+        if !g.is_finite() || g >= 1.0 {
+            0.0
+        } else {
+            gain_to_db_f32(g.max(FLOOR_GAIN)).min(0.0)
+        }
+    }
+
     /// Clears sidechain filters and gate state.
     pub fn reset(&mut self) {
         self.sc_hpf.reset();

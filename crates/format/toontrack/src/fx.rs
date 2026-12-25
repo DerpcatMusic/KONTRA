@@ -1063,6 +1063,9 @@ pub fn effect(slot: &EffectSlot) -> Option<(ir::Effect, Option<String>)> {
                 release_ms: b.release_ms.max(1.0),
                 makeup_db: mb.master_gain_db,
                 gain_db: b.level_db,
+                upward_threshold_db: -40.0,
+                upward_ratio: 1.0,
+                upward_max_gain_db: 18.0,
                 bypass: false,
                 solo: b.solo,
             };

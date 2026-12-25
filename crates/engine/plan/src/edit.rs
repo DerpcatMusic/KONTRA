@@ -45,10 +45,12 @@ impl ParamUnit {
                 }
             }
             Self::Db => {
-                if phys <= -59.9 {
+                if !phys.is_finite() || phys <= -59.9 {
                     "-inf dB".to_owned()
                 } else if phys > 0.05 {
                     format!("+{phys:.1} dB")
+                } else if phys > -0.05 {
+                    "0.0 dB".to_owned()
                 } else {
                     format!("{phys:.1} dB")
                 }
@@ -106,6 +108,12 @@ pub struct EditEffectLive {
     pub kind_name: &'static str,
     pub param_count: u8,
     pub params: [EditParamLive; MAX_EFFECT_PARAMS],
+    /// Live gain reduction in dB (`<= 0.0`, `0.0` at rest or for non-dynamics FX).
+    pub gain_reduction_db: f32,
+    /// Per-band gain reduction in dB (`[low, mid, high]`, `<= 0.0`) for 3-band dynamics FX.
+    pub band_gr_db: [f32; 3],
+    /// True when `band_gr_db` carries live 3-band telemetry (e.g. `MultibandComp`).
+    pub has_band_gr: bool,
 }
 
 impl Default for EditEffectLive {
@@ -118,6 +126,9 @@ impl Default for EditEffectLive {
             kind_name: "",
             param_count: 0,
             params: [EditParamLive::default(); MAX_EFFECT_PARAMS],
+            gain_reduction_db: 0.0,
+            band_gr_db: [0.0; 3],
+            has_band_gr: false,
         }
     }
 }
@@ -1301,6 +1312,30 @@ effect_params!(MULTIBAND_COMP_PARAMS, K::MultibandComp(m) => [
     7: "High Gain",  0.5,  Db,      Lin(-18.0, 18.0),     field m.bands[2].gain_db;
     8: "Mix",        1.0,  Percent, Unit,                 field m.mix;
     9: "Output",     0.67, Db,      Lin(-24.0, 12.0),     field m.output_db;
+    10: "Up Thr",    0.33, Db,      Lin(-60.0, 0.0),
+        get m.bands[1].upward_threshold_db,
+        set |v| {
+            for b in &mut m.bands {
+                b.upward_threshold_db = v;
+            }
+            v
+        };
+    11: "Up Ratio",  0.0,  Ratio,   Lin(1.0, 12.0),
+        get m.bands[1].upward_ratio,
+        set |v| {
+            for b in &mut m.bands {
+                b.upward_ratio = v;
+            }
+            v
+        };
+    12: "Up Max",    0.5,  Db,      Lin(0.0, 36.0),
+        get m.bands[1].upward_max_gain_db,
+        set |v| {
+            for b in &mut m.bands {
+                b.upward_max_gain_db = v;
+            }
+            v
+        };
 ]);
 
 effect_params!(SURROUND_PANNER_PARAMS, K::SurroundPanner(p) => [
@@ -1510,6 +1545,9 @@ pub fn apply_effect_param_norm(effect: &mut ir::Effect, param: u16, norm: f32) -
 /// Wire/UI wave code identifying [`ir::Wave::Curve`].
 pub const WAVE_CODE_CURVE: u8 = 8;
 
+/// Wire/UI wave code identifying [`ir::Wave::SmoothRandom`].
+pub const WAVE_CODE_SMOOTH_RANDOM: u8 = 9;
+
 #[must_use]
 pub fn wave_to_code(w: &ir::Wave) -> u8 {
     match w {
@@ -1522,6 +1560,7 @@ pub fn wave_to_code(w: &ir::Wave) -> u8 {
         ir::Wave::Multi { .. } => 6,
         ir::Wave::Chaos { .. } => 7,
         ir::Wave::Curve(_) => WAVE_CODE_CURVE,
+        ir::Wave::SmoothRandom => WAVE_CODE_SMOOTH_RANDOM,
     }
 }
 
@@ -1534,6 +1573,7 @@ pub fn code_to_wave(code: u8) -> ir::Wave {
         4 => ir::Wave::Square { width: 0.5 },
         5 => ir::Wave::Random,
         WAVE_CODE_CURVE => ir::Wave::Curve(ir::MsegCurve::sine()),
+        WAVE_CODE_SMOOTH_RANDOM => ir::Wave::SmoothRandom,
         _ => ir::Wave::Sine,
     }
 }
@@ -1566,6 +1606,20 @@ pub fn push_effect_slot(
     slot: u8,
     eff: Option<&ir::Effect>,
 ) {
+    push_effect_slot_metered(frame, rack, slot, eff, 0.0, [0.0; 3], false);
+}
+
+/// Pushes one reflected slot with live RT gain-reduction telemetry into
+/// `frame.effects` without allocating.
+pub fn push_effect_slot_metered(
+    frame: &mut EditFrame,
+    rack: ir::RackAt,
+    slot: u8,
+    eff: Option<&ir::Effect>,
+    gain_reduction_db: f32,
+    band_gr_db: [f32; 3],
+    has_band_gr: bool,
+) {
     if frame.effects.len() == frame.effects.capacity() {
         return;
     }
@@ -1573,6 +1627,9 @@ pub fn push_effect_slot(
         rack,
         slot,
         present: eff.is_some(),
+        gain_reduction_db,
+        band_gr_db,
+        has_band_gr,
         ..EditEffectLive::default()
     };
     if let Some(e) = eff {

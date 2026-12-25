@@ -22,7 +22,7 @@ use kontra_engine::{
 use kontra_protocol::edit::{
     EditOp, EditScope, EditorBus, EditorCurveKnot, EditorEffectSlot, EditorEnvelope, EditorGroup,
     EditorLfo, EditorMacro, EditorMacroBinding, EditorModRoute, EditorParam, EditorRack,
-    EditorScriptSlot, EditorSnapshot, EditorZone, LoopMode,
+    EditorScriptSlot, EditorSnapshot, EditorZone, EffectMeterSample, LoopMode,
 };
 use kontra_stream::BlobKey;
 
@@ -34,8 +34,17 @@ use crate::edit::{
 use super::command::{Command, GroupSwap, ScriptSwap};
 use super::{Mix, Part, Plan, Rack, ScriptState};
 
-const LFO_WAVE_NAMES: [&str; 9] = [
-    "Sine", "Triangle", "Saw", "Ramp", "Square", "Random", "Multi", "Chaos", "Curve",
+const LFO_WAVE_NAMES: [&str; 10] = [
+    "Sine",
+    "Triangle",
+    "Saw",
+    "Ramp",
+    "Square",
+    "Random",
+    "Multi",
+    "Chaos",
+    "Curve",
+    "Smooth Rnd",
 ];
 
 fn mseg_curve_to_editor_knots(curve: &ir::MsegCurve) -> Vec<EditorCurveKnot> {
@@ -3765,7 +3774,21 @@ impl Rack {
                 .map_or(0, |a| a.load(Ordering::Acquire));
             let epoch_moved = audio_epoch != 0 && audio_epoch != p.editor_state.edit_epoch_seen;
             let never_filled = p.editor_state.edit_frame.as_ref().is_none_or(|f| !f.filled);
-            if p.editor_state.edit_dirty || p.script.look_needed || epoch_moved || never_filled {
+            let audible = self
+                .channels
+                .part_audible
+                .get(part)
+                .is_some_and(|a| a.load(Ordering::Relaxed));
+            let gr_decaying = p.editor_state.edit_frame.as_ref().is_some_and(|f| {
+                f.active_voices > 0 || f.effects.iter().any(|e| e.gain_reduction_db < -1e-3)
+            });
+            if p.editor_state.edit_dirty
+                || p.script.look_needed
+                || epoch_moved
+                || never_filled
+                || audible
+                || gr_decaying
+            {
                 to_read.push(part);
             }
         }
@@ -4224,11 +4247,58 @@ impl Rack {
         }
         Some(snap)
     }
+
+    /// Projects live RT gain-reduction telemetry for all populated FX slots in `part`.
+    #[must_use]
+    pub(super) fn build_effect_meters(&self, part: usize) -> Vec<EffectMeterSample> {
+        let Some(Some(p)) = self.parts.get(part) else {
+            return Vec::new();
+        };
+        let Some(frame) = p.editor_state.edit_frame.as_deref().filter(|f| f.filled) else {
+            return Vec::new();
+        };
+        frame
+            .effects
+            .iter()
+            .filter(|e| e.present)
+            .map(|e| EffectMeterSample {
+                rack: rack_at_to_editor(e.rack),
+                slot: e.slot,
+                gain_reduction_db: e.gain_reduction_db,
+                band_gr_db: e.band_gr_db,
+                has_bands: e.has_band_gr,
+            })
+            .collect()
+    }
+
+    /// Projects live RT gain-reduction telemetry for one specific `(rack, slot)` in `part`.
+    #[must_use]
+    pub(super) fn build_effect_meter(
+        &self,
+        part: usize,
+        rack: EditorRack,
+        slot: u8,
+    ) -> Option<EffectMeterSample> {
+        let p = self.parts.get(part)?.as_ref()?;
+        let frame = p.editor_state.edit_frame.as_deref().filter(|f| f.filled)?;
+        frame.effects.iter().find_map(|e| {
+            (e.present && rack_at_to_editor(e.rack) == rack && e.slot == slot).then_some(
+                EffectMeterSample {
+                    rack,
+                    slot: e.slot,
+                    gain_reduction_db: e.gain_reduction_db,
+                    band_gr_db: e.band_gr_db,
+                    has_bands: e.has_band_gr,
+                },
+            )
+        })
+    }
 }
 
 /// Returns `true` when two live audio `EditFrame` readbacks differ in any
-/// editor-visible field (ignoring `ui_epoch` and pure script-run counter churn
-/// so no-op timer ticks never force an `EditorSnapshot` rebuild).
+/// editor-visible field (ignoring `ui_epoch`, live GR needle jitter, and pure
+/// script-run counter churn so no-op timer ticks never force an `EditorSnapshot`
+/// rebuild).
 fn edit_frame_changed(
     old: &kontra_engine::edit::EditFrame,
     new: &kontra_engine::edit::EditFrame,
@@ -4238,10 +4308,22 @@ fn edit_frame_changed(
         || old.instrument != new.instrument
         || old.buses != new.buses
         || old.groups != new.groups
-        || old.effects != new.effects
+        || old.effects.len() != new.effects.len()
         || old.mod_routes != new.mod_routes
         || old.scripts.len() != new.scripts.len()
     {
+        return true;
+    }
+    let effects_changed = old.effects.iter().zip(&new.effects).any(|(a, b)| {
+        a.rack != b.rack
+            || a.slot != b.slot
+            || a.present != b.present
+            || a.bypass != b.bypass
+            || a.kind_name != b.kind_name
+            || a.param_count != b.param_count
+            || a.params != b.params
+    });
+    if effects_changed {
         return true;
     }
     old.scripts.iter().zip(&new.scripts).any(|(a, b)| {
@@ -6221,5 +6303,278 @@ mod lane_d_tests {
             rack.editor_snapshot(0).unwrap().groups[0].lfos[0].curve,
             quiet_start_knots
         );
+    }
+
+    #[test]
+    fn fx_gain_reduction_telemetry_tracks_compressor_and_multiband_with_zero_rt_allocs() {
+        let (mut rack, mut audio) = build_rack_with_sine("fx_gr_telemetry");
+        pump(&mut rack, &mut audio, 2);
+
+        // Insert a Compressor on Inserts slot 0 and a Multiband Comp on Main slot 0.
+        let ins_scope = EditScope::Rack {
+            part: 0,
+            rack: EditorRack::Inserts,
+        };
+        let main_scope = EditScope::Rack {
+            part: 0,
+            rack: EditorRack::Main,
+        };
+        assert!(
+            rack.apply_editor_op(
+                0,
+                0,
+                EditOp::InsertEffect {
+                    scope: ins_scope,
+                    slot: 0,
+                    effect_kind: "Compressor".to_owned(),
+                },
+            )
+            .is_some()
+        );
+        assert!(
+            rack.apply_editor_op(
+                0,
+                0,
+                EditOp::InsertEffect {
+                    scope: main_scope,
+                    slot: 0,
+                    effect_kind: "Multiband Comp".to_owned(),
+                },
+            )
+            .is_some()
+        );
+        // Set aggressive thresholds & fast attack so loud sine immediately compresses both slots.
+        // Compressor: param 0 = Threshold (-60..0 dB -> norm 0.4 => -36 dB), param 1 = Ratio (norm 0.8),
+        // param 2 = Attack (norm 0.0 -> fast).
+        for (param, value) in [(0u16, 0.4_f32), (1, 0.8), (2, 0.0)] {
+            assert!(
+                rack.apply_editor_op(
+                    0,
+                    0,
+                    EditOp::SetEffectParam {
+                        scope: ins_scope,
+                        slot: 0,
+                        param,
+                        value,
+                    },
+                )
+                .is_some()
+            );
+        }
+        // Multiband Comp: param 2 = Low Thr, 3 = Mid Thr, 4 = High Thr -> norm 0.35 (-39 dB),
+        // param 5 = Ratio -> norm 0.8, param 6 = Attack -> norm 0.0.
+        for (param, value) in [(2u16, 0.35_f32), (3, 0.35), (4, 0.35), (5, 0.8), (6, 0.0)] {
+            assert!(
+                rack.apply_editor_op(
+                    0,
+                    0,
+                    EditOp::SetEffectParam {
+                        scope: main_scope,
+                        slot: 0,
+                        param,
+                        value,
+                    },
+                )
+                .is_some()
+            );
+        }
+        pump(&mut rack, &mut audio, 4);
+
+        // At rest (no active audio): GR must be 0.0 dB and EditFrame capacity fixed.
+        let cap_before = rack.parts[0]
+            .as_ref()
+            .unwrap()
+            .editor_state
+            .edit_frame
+            .as_ref()
+            .unwrap()
+            .effects
+            .capacity();
+        let comp_idle = rack
+            .effect_meter(0, EditorRack::Inserts, 0)
+            .expect("compressor meter at rest");
+        assert_eq!(comp_idle.gain_reduction_db, 0.0);
+        assert!(!comp_idle.has_bands);
+
+        // Play a loud note and pump blocks so both dynamics units compress on the live audio thread.
+        rack.play(note_on(60));
+        let mut comp_min_gr = 0.0_f32;
+        let mut mb_min_gr = 0.0_f32;
+        let mut mb_saw_bands = false;
+        let mut mb_band_min = 0.0_f32;
+        for _ in 0..8 {
+            pump(&mut rack, &mut audio, 2);
+            if let Some(m) = rack.effect_meter(0, EditorRack::Inserts, 0) {
+                comp_min_gr = comp_min_gr.min(m.gain_reduction_db);
+            }
+            if let Some(m) = rack.effect_meter(0, EditorRack::Main, 0) {
+                mb_min_gr = mb_min_gr.min(m.gain_reduction_db);
+                mb_saw_bands |= m.has_bands;
+                for b in m.band_gr_db {
+                    mb_band_min = mb_band_min.min(b);
+                }
+            }
+        }
+        let cap_after = rack.parts[0]
+            .as_ref()
+            .unwrap()
+            .editor_state
+            .edit_frame
+            .as_ref()
+            .unwrap()
+            .effects
+            .capacity();
+        assert_eq!(
+            cap_before, cap_after,
+            "fill_edit_frame must never grow/reallocate EditFrame.effects on the audio thread"
+        );
+        assert!(
+            comp_min_gr < -0.5,
+            "loud note through Compressor must report negative GR dB, got {comp_min_gr}"
+        );
+        assert!(
+            mb_saw_bands && mb_min_gr < -0.5 && mb_band_min < -0.5,
+            "loud note through Multiband Comp must report 3-band negative GR dB, got gr={mb_min_gr}, band_min={mb_band_min}, has_bands={mb_saw_bands}"
+        );
+
+        // Also check bulk Rack::effect_meters includes both slots.
+        let all = rack.effect_meters(0);
+        assert!(
+            all.iter()
+                .any(|m| m.rack == EditorRack::Inserts && m.slot == 0)
+        );
+        assert!(
+            all.iter()
+                .any(|m| m.rack == EditorRack::Main && m.slot == 0 && m.has_bands)
+        );
+    }
+
+    #[test]
+    fn smooth_random_lfo_and_ott_multiband_params_roundtrip_through_editor_bridge() {
+        let (mut rack, mut audio) = build_rack_with_sine("smooth_rnd_and_ott");
+        pump(&mut rack, &mut audio, 2);
+
+        // 1. Add and configure a SmoothRandom LFO (wave code 9) via EditOp -> EditorSnapshot.
+        let before_lfos = rack.editor_snapshot(0).expect("snap").groups[0].lfos.len();
+        assert!(
+            rack.apply_editor_op(
+                0,
+                0,
+                EditOp::AddLfo {
+                    group: 0,
+                    wave: kontra_engine::edit::WAVE_CODE_SMOOTH_RANDOM,
+                    rate_hz: 2.5,
+                },
+            )
+            .is_some()
+        );
+        pump(&mut rack, &mut audio, 3);
+        let snap = rack.editor_snapshot(0).expect("snap");
+        assert_eq!(snap.groups[0].lfos.len(), before_lfos + 1);
+        assert_eq!(
+            snap.groups[0].lfos[before_lfos].wave,
+            kontra_engine::edit::WAVE_CODE_SMOOTH_RANDOM
+        );
+        assert_eq!(snap.groups[0].lfos[before_lfos].wave_name, "Smooth Rnd");
+        assert_eq!(
+            rack.parts[0]
+                .as_ref()
+                .unwrap()
+                .plan
+                .as_ref()
+                .unwrap()
+                .groups[0]
+                .lfos[before_lfos]
+                .wave,
+            ir::Wave::SmoothRandom
+        );
+
+        // 2. Insert Multiband Comp and dial OTT upward compression params (Up Thr / Up Ratio / Up Max).
+        let scope = EditScope::Rack {
+            part: 0,
+            rack: EditorRack::Main,
+        };
+        assert!(
+            rack.apply_editor_op(
+                0,
+                0,
+                EditOp::InsertEffect {
+                    scope,
+                    slot: 0,
+                    effect_kind: "Multiband Comp".to_owned(),
+                },
+            )
+            .is_some()
+        );
+        pump(&mut rack, &mut audio, 3);
+        let mb_slot = rack
+            .editor_snapshot(0)
+            .expect("snap")
+            .effects
+            .into_iter()
+            .find(|e| e.rack == EditorRack::Main && e.slot == 0)
+            .expect("multiband slot");
+        let up_thr = mb_slot
+            .params
+            .iter()
+            .find(|p| p.name == "Up Thr")
+            .expect("Up Thr param")
+            .id;
+        let up_ratio = mb_slot
+            .params
+            .iter()
+            .find(|p| p.name == "Up Ratio")
+            .expect("Up Ratio param")
+            .id;
+        let up_max = mb_slot
+            .params
+            .iter()
+            .find(|p| p.name == "Up Max")
+            .expect("Up Max param")
+            .id;
+
+        for (param, value) in [(up_thr, 0.5_f32), (up_ratio, 0.35), (up_max, 0.5)] {
+            assert!(
+                rack.apply_editor_op(
+                    0,
+                    0,
+                    EditOp::SetEffectParam {
+                        scope,
+                        slot: 0,
+                        param,
+                        value,
+                    },
+                )
+                .is_some()
+            );
+        }
+        pump(&mut rack, &mut audio, 3);
+        let plan = rack.parts[0].as_ref().unwrap().plan.as_ref().unwrap();
+        let mb = plan
+            .main
+            .first()
+            .and_then(|s| s.as_ref())
+            .and_then(|e| match &e.kind {
+                ir::EffectKind::MultibandComp(mb) => Some(mb),
+                _ => None,
+            })
+            .expect("expected MultibandComp on Main slot 0");
+        for b in &mb.bands {
+            assert!(
+                (b.upward_threshold_db - (-30.0)).abs() < 0.25,
+                "Up Thr norm 0.5 must map to -30 dB, got {}",
+                b.upward_threshold_db
+            );
+            assert!(
+                b.upward_ratio > 2.5,
+                "Up Ratio norm 0.35 must engage upward compression (>2.5), got {}",
+                b.upward_ratio
+            );
+            assert!(
+                (b.upward_max_gain_db - 18.0).abs() < 0.25,
+                "Up Max norm 0.5 must map to 18 dB, got {}",
+                b.upward_max_gain_db
+            );
+        }
     }
 }

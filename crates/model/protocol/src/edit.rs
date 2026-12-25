@@ -6,7 +6,7 @@
 //! and `kontra-host` communicate through a single orthogonal contract.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -15,6 +15,9 @@ pub const DELTA_SCHEMA_VERSION: u32 = 1;
 
 /// Number of wait-free modulation telemetry lanes published for UI activity meters.
 pub const MOD_TELEMETRY_SLOTS: usize = 64;
+
+/// Number of wait-free FX gain-reduction telemetry lanes published for UI dynamics meters.
+pub const FX_METER_SLOTS: usize = 64;
 
 /// Which mode of the unified Editor Mode is active.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -858,6 +861,111 @@ impl ModTelemetry {
     }
 }
 
+/// Live gain-reduction telemetry sample for one FX slot (`<= 0.0 dB`, `0.0` at rest).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct EffectMeterSample {
+    pub rack: EditorRack,
+    pub slot: u8,
+    /// Peak/broadband gain reduction in dB (`<= 0.0`, `0.0` when idle or non-dynamics).
+    #[serde(default)]
+    pub gain_reduction_db: f32,
+    /// Per-band gain reduction in dB (`[low, mid, high]`, `<= 0.0`) for multiband dynamics.
+    #[serde(default)]
+    pub band_gr_db: [f32; 3],
+    /// True when `band_gr_db` carries live 3-band telemetry (e.g. `MultibandComp`).
+    #[serde(default)]
+    pub has_bands: bool,
+}
+
+/// Wait-free FX gain-reduction telemetry bank shared between audio and UI threads.
+///
+/// Mirrors [`ModTelemetry`]: audio thread publishes clamped signed dB values
+/// (`-96.0..=0.0`) with zero allocations and relaxed atomics; UI reads without locks.
+pub struct FxMeterTelemetry {
+    gr_db: [AtomicU32; FX_METER_SLOTS],
+    band_gr_db: [[AtomicU32; 3]; FX_METER_SLOTS],
+    has_bands_mask: AtomicU64,
+}
+
+impl Default for FxMeterTelemetry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FxMeterTelemetry {
+    /// Zero-initialized (`0.0 dB` at rest) FX telemetry bank.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            gr_db: [const { AtomicU32::new(0) }; FX_METER_SLOTS],
+            band_gr_db: [const { [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)] };
+                FX_METER_SLOTS],
+            has_bands_mask: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn sanitize_gr(db: f32) -> f32 {
+        if db.is_finite() {
+            db.clamp(-96.0, 0.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Audio-thread wait-free write of broadband gain reduction (`<= 0.0 dB`) for `slot`.
+    pub fn write(&self, slot: usize, gr_db: f32) {
+        if let Some(cell) = self.gr_db.get(slot) {
+            cell.store(Self::sanitize_gr(gr_db).to_bits(), Ordering::Relaxed);
+            if slot < 64 {
+                self.has_bands_mask
+                    .fetch_and(!(1u64 << slot), Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Audio-thread wait-free write of broadband + 3-band gain reduction (`<= 0.0 dB`) for `slot`.
+    pub fn write_bands(&self, slot: usize, gr_db: f32, bands_db: [f32; 3]) {
+        if let (Some(cell), Some(bcells)) = (self.gr_db.get(slot), self.band_gr_db.get(slot)) {
+            cell.store(Self::sanitize_gr(gr_db).to_bits(), Ordering::Relaxed);
+            for (dst, &val) in bcells.iter().zip(bands_db.iter()) {
+                dst.store(Self::sanitize_gr(val).to_bits(), Ordering::Relaxed);
+            }
+            if slot < 64 {
+                self.has_bands_mask
+                    .fetch_or(1u64 << slot, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// UI-thread wait-free read of broadband gain reduction in dB (`<= 0.0`).
+    #[must_use]
+    pub fn read(&self, slot: usize) -> f32 {
+        self.gr_db
+            .get(slot)
+            .map_or(0.0, |c| f32::from_bits(c.load(Ordering::Relaxed)))
+    }
+
+    /// UI-thread wait-free read of 3-band gain reduction in dB (`[low, mid, high]`, `<= 0.0`).
+    #[must_use]
+    pub fn read_bands(&self, slot: usize) -> [f32; 3] {
+        self.band_gr_db.get(slot).map_or([0.0; 3], |b| {
+            [
+                f32::from_bits(b[0].load(Ordering::Relaxed)),
+                f32::from_bits(b[1].load(Ordering::Relaxed)),
+                f32::from_bits(b[2].load(Ordering::Relaxed)),
+            ]
+        })
+    }
+
+    /// True if `slot` was last written with 3-band telemetry via [`Self::write_bands`].
+    #[must_use]
+    pub fn has_bands(&self, slot: usize) -> bool {
+        slot < 64 && (self.has_bands_mask.load(Ordering::Relaxed) & (1u64 << slot)) != 0
+    }
+}
+
 /// Non-destructive `.kontra.delta` overlay file replayed onto any base library
 /// without mutating read-only files.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -947,5 +1055,39 @@ mod tests {
         assert!((tel.read(3) - 1.0).abs() < 1e-6);
         assert!((tel.read(4) + 0.4).abs() < 1e-6);
         assert_eq!(tel.read(MOD_TELEMETRY_SLOTS + 5), 0.0);
+    }
+
+    #[test]
+    fn fx_meter_telemetry_clamps_tracks_bands_and_serde_defaults_compatibly() {
+        let tel = FxMeterTelemetry::new();
+        assert_eq!(tel.read(0), 0.0);
+        assert!(!tel.has_bands(0));
+
+        tel.write(2, -12.5);
+        assert!((tel.read(2) + 12.5).abs() < 1e-6);
+        assert!(!tel.has_bands(2));
+
+        // Positive or NaN values clamp cleanly to 0.0 dB; deep values clamp to -96.0 dB.
+        tel.write(3, 4.0);
+        assert_eq!(tel.read(3), 0.0);
+        tel.write(4, f32::NAN);
+        assert_eq!(tel.read(4), 0.0);
+        tel.write(5, -240.0);
+        assert!((tel.read(5) + 96.0).abs() < 1e-6);
+
+        tel.write_bands(6, -9.0, [-3.0, -9.0, -1.5]);
+        assert!(tel.has_bands(6));
+        assert!((tel.read(6) + 9.0).abs() < 1e-6);
+        assert_eq!(tel.read_bands(6), [-3.0, -9.0, -1.5]);
+        assert_eq!(tel.read(FX_METER_SLOTS + 1), 0.0);
+
+        // Minimal EffectMeterSample deserializes with 0.0 dB / has_bands = false defaults.
+        let minimal = "rack = \"Inserts\"\nslot = 1\n";
+        let sample: EffectMeterSample = toml::from_str(minimal).expect("parse minimal sample");
+        assert_eq!(sample.rack, EditorRack::Inserts);
+        assert_eq!(sample.slot, 1);
+        assert_eq!(sample.gain_reduction_db, 0.0);
+        assert_eq!(sample.band_gr_db, [0.0; 3]);
+        assert!(!sample.has_bands);
     }
 }

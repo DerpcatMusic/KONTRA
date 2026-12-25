@@ -740,6 +740,34 @@ pub fn lfo(l: &ir::Lfo, age: Age, seed: u32, tempo: f32) -> f32 {
     lfo_at(l, clock_time(l, age), age.held, seed, hz(l, tempo))
 }
 
+/// Maps an integer lattice coordinate `idx` and voice `seed` deterministically
+/// into `[-1.0, 1.0]` via a 64-bit avalanche finalizer (zero allocation).
+#[inline]
+fn smooth_random_lattice(idx: i64, seed: u32) -> f64 {
+    let mut x = (idx as u64) ^ (u64::from(seed).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    x = (x ^ (x >> 33)).wrapping_mul(0xff51_afd7_ed55_8ccd);
+    x = (x ^ (x >> 33)).wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    x ^= x >> 33;
+    ((x >> 40) as f64 / (1u64 << 24) as f64) * 2.0 - 1.0
+}
+
+/// Deterministic C2-continuous quintic Perlin value noise in `[-1.0, 1.0]`.
+#[inline]
+fn smooth_random_at(cycles: f64, seed: u32) -> f32 {
+    if !cycles.is_finite() {
+        return 0.0;
+    }
+    let base = cycles.floor();
+    let i0 = base as i64;
+    let i1 = i0.wrapping_add(1);
+    let u = (cycles - base).clamp(0.0, 1.0);
+    // Quintic smootherstep: zero 1st & 2nd derivatives at u = 0 and u = 1.
+    let s = u * u * u * (u * (u * 6.0 - 15.0) + 10.0);
+    let v0 = smooth_random_lattice(i0, seed);
+    let v1 = smooth_random_lattice(i1, seed);
+    (v0 + (v1 - v0) * s).clamp(-1.0, 1.0) as f32
+}
+
 /// Oscillator with resolved frequency and clock, also used by smoothing windows.
 #[inline]
 #[must_use]
@@ -777,6 +805,14 @@ pub fn lfo_at(l: &ir::Lfo, t: f32, held: f32, seed: u32, hz: f32) -> f32 {
         ir::Wave::Ramp => 2.0 * p - 1.0,
         ir::Wave::Square { width } => pulse(width),
         ir::Wave::Random => random(),
+        ir::Wave::SmoothRandom => {
+            let sc = if l.clock.is_oneshot() {
+                fraction
+            } else {
+                cycles
+            };
+            smooth_random_at(sc, seed)
+        }
         // Integrated per voice, not a function of time (at the current span).
         ir::Wave::Chaos { .. } => 0.0,
         ir::Wave::Multi {
@@ -2528,5 +2564,92 @@ mod tests {
         let after_fade = lfo_at(&faded, 0.5, 0.5, 0, 2.0);
         let full = lfo_at(&lfo, 0.5, 0.5, 0, 2.0);
         assert!((after_fade - full).abs() < 1e-5);
+    }
+
+    #[test]
+    fn smooth_random_lfo_matches_f64_oracle_and_is_c2_continuous_and_bounded() {
+        fn oracle_lattice(idx: i64, seed: u32) -> f64 {
+            let mut h = (idx as u64) ^ (u64::from(seed).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            h = (h ^ (h >> 33)).wrapping_mul(0xff51_afd7_ed55_8ccd);
+            h = (h ^ (h >> 33)).wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+            h ^= h >> 33;
+            ((h >> 40) as f64 / 16_777_216.0) * 2.0 - 1.0
+        }
+        fn oracle_smooth_random(cycles: f64, seed: u32) -> f64 {
+            let base = cycles.floor();
+            let u = (cycles - base).clamp(0.0, 1.0);
+            let fade = 6.0 * u.powi(5) - 15.0 * u.powi(4) + 10.0 * u.powi(3);
+            let a = oracle_lattice(base as i64, seed);
+            let b = oracle_lattice((base as i64).wrapping_add(1), seed);
+            (a + (b - a) * fade).clamp(-1.0, 1.0)
+        }
+
+        let lfo = ir::Lfo {
+            wave: ir::Wave::SmoothRandom,
+            rate: ir::Rate::Hz(3.5),
+            phase: 0.25,
+            fade_ms: 0.0,
+            clock: ir::Clock::Voice,
+        };
+
+        // 1. f64 differential oracle & strict [-1, 1] boundedness across seeds and cycles.
+        let mut min_v = f32::INFINITY;
+        let mut max_v = f32::NEG_INFINITY;
+        for seed in [0_u32, 1, 7, 42, 9_999] {
+            for step in 0..400 {
+                let t = step as f32 * 0.017;
+                let got = lfo_at(&lfo, t, t, seed, 3.5);
+                assert!(
+                    got.is_finite() && (-1.0..=1.0).contains(&got),
+                    "out of bounds: {got}"
+                );
+                let cycles = f64::from(lfo.phase) + f64::from(3.5_f32) * f64::from(t);
+                let want = oracle_smooth_random(cycles, seed);
+                assert!(
+                    (f64::from(got) - want).abs() < 1e-6,
+                    "seed={seed} step={step}: got={got}, want={want}"
+                );
+                min_v = min_v.min(got);
+                max_v = max_v.max(got);
+            }
+        }
+        assert!(
+            min_v < -0.7 && max_v > 0.7,
+            "expected wide excursion: [{min_v}, {max_v}]"
+        );
+
+        // 2. Zero clicks / jumps across 50 integer cycle boundaries (C0 + zero-slope C1).
+        let unit = ir::Lfo {
+            wave: ir::Wave::SmoothRandom,
+            rate: ir::Rate::Hz(1.0),
+            phase: 0.0,
+            fade_ms: 0.0,
+            clock: ir::Clock::Free,
+        };
+        let eps = 1e-3_f32;
+        for k in 1..=50 {
+            let kc = k as f32;
+            let left = lfo_at(&unit, kc - eps, kc, 17, 1.0);
+            let at = lfo_at(&unit, kc, kc, 17, 1.0);
+            let right = lfo_at(&unit, kc + eps, kc, 17, 1.0);
+            // Quintic fade has s(eps) ~ 10 * eps^3 = 1e-8 -> differences stay well below 1e-5.
+            assert!(
+                (left - at).abs() < 1e-5 && (right - at).abs() < 1e-5,
+                "discontinuity at cycle {k}: left={left} at={at} right={right}"
+            );
+        }
+
+        // 3. Different seeds produce distinct waveforms; fade-in starts at 0.
+        let diffs = (0..32)
+            .filter(|&i| {
+                let t = i as f32 * 0.13;
+                (lfo_at(&unit, t, t, 1, 1.0) - lfo_at(&unit, t, t, 2, 1.0)).abs() > 1e-3
+            })
+            .count();
+        assert!(diffs > 24, "distinct seeds must diverge (diffs={diffs})");
+
+        let mut faded = unit;
+        faded.fade_ms = 200.0;
+        assert!(lfo_at(&faded, 0.2, 0.0, 5, 1.0).abs() < 1e-6);
     }
 }

@@ -2016,6 +2016,14 @@ impl RackAudio {
                 .record_block(stage_ns, busy, frames, self.rate, stats.voices);
         }
         stats.perf = *self.perf.snapshot();
+        for (i, peak) in self.meters.parts.iter().enumerate() {
+            if let Some(flag) = self.channels.part_audible.get(i) {
+                let active = peak[0] > 1e-6
+                    || peak[1] > 1e-6
+                    || self.meters.active_notes.get(i).is_some_and(|&m| m != 0);
+                flag.store(active, Ordering::Relaxed);
+            }
+        }
         self.channels.meters.publish(&self.meters);
         self.channels.stats.publish(&stats);
         self.meters.clear();

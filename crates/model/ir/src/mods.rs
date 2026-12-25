@@ -741,7 +741,11 @@ impl MsegCurve {
             Wave::Saw => Self::saw(),
             Wave::Ramp => Self::ramp(),
             Wave::Square { width } => Self::square(width),
-            Wave::Sine | Wave::Random | Wave::Multi { .. } | Wave::Chaos { .. } => Self::sine(),
+            Wave::Sine
+            | Wave::Random
+            | Wave::SmoothRandom
+            | Wave::Multi { .. }
+            | Wave::Chaos { .. } => Self::sine(),
         }
     }
 }
@@ -761,6 +765,8 @@ pub enum Wave {
     },
     /// A new random level each half cycle.
     Random,
+    /// Smooth C2 quintic Perlin/Hermite value noise interpolated across integer cycles.
+    SmoothRandom,
     /// `−w0·sine + w1·saw(2p) + w2·triangle − w3·pulse(width) + w4·random
     /// + w5·ramp`, the saw rising twice a cycle, the triangle from −1 and
     /// the ramp falling once (`1 − 2p`); divided by `max(1, Σ|w|)` when

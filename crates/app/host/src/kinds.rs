@@ -110,6 +110,15 @@ fn own() -> Vec<ir::Effect> {
             dc_hz: 5.0,
             mono: false,
         })),
+        unit(K::MultibandComp(ir::MultibandComp {
+            low_hz: 200.0,
+            high_hz: 2_500.0,
+            output_db: 0.0,
+            mix: 1.0,
+            bands: [ir::MultibandBand::physical(-18.0, 4.0, 6.0, 10.0, 100.0, 0.0, 0.0, false); 3],
+            sidechain_hz: None,
+            sidechain_bus: None,
+        })),
     ]
 }
 
@@ -163,6 +172,9 @@ fn core_defaults() -> Vec<ir::Effect> {
         release_ms: 80.0,
         makeup_db: 0.0,
         gain_db: 0.0,
+        upward_threshold_db: -40.0,
+        upward_ratio: 1.0,
+        upward_max_gain_db: 18.0,
         bypass: false,
         solo: false,
     };

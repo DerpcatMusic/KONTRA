@@ -219,31 +219,21 @@ impl Engine {
             }
         }
         frame.effects.clear();
-        let push_rack = |frame: &mut EditFrame, at: ir::RackAt, slots: &[Option<ir::Effect>]| {
-            for (s, e) in slots.iter().enumerate().take(8) {
-                push_effect_slot(frame, at, s as u8, e.as_ref());
-            }
-        };
         for (gi, g) in self.groups.iter().enumerate() {
-            push_rack(frame, ir::RackAt::Group(gi as u32), &g.inserts);
+            kontra_racks::rack::push_group_edit_slots(frame, gi, &g.inserts, &self.chains);
         }
-        push_rack(frame, ir::RackAt::Inserts, &self.rack.slots);
+        self.rack.push_edit_slots(frame, ir::RackAt::Inserts);
         for (s, sr) in self.sends.iter().enumerate().take(8) {
-            push_effect_slot(
-                frame,
-                ir::RackAt::Sends,
-                s as u8,
-                sr.slots.first().and_then(Option::as_ref),
-            );
+            sr.push_edit_slot(frame, ir::RackAt::Sends, s as u8, 0);
         }
-        push_rack(frame, ir::RackAt::Main, &self.main.slots);
+        self.main.push_edit_slots(frame, ir::RackAt::Main);
         for (bi, b) in self.buses.iter().enumerate() {
             let at = if bi == 0 {
                 ir::RackAt::MainBus
             } else {
                 ir::RackAt::Bus((bi - 1) as u8)
             };
-            push_rack(frame, at, &b.rack.slots);
+            b.rack.push_edit_slots(frame, at);
         }
         frame.mod_routes.clear();
         for (gi, g) in self.groups.iter().enumerate() {

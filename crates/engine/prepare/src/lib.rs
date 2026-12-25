@@ -1338,7 +1338,10 @@ fn oscillator_of(
     if let ir::Generator::Oscillator { wave, .. } = g_spec
         && matches!(
             wave,
-            ir::Wave::Multi { .. } | ir::Wave::Chaos { .. } | ir::Wave::Curve(_)
+            ir::Wave::SmoothRandom
+                | ir::Wave::Multi { .. }
+                | ir::Wave::Chaos { .. }
+                | ir::Wave::Curve(_)
         )
     {
         diagnostics.push(ir::Diagnostic {

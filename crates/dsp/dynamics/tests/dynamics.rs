@@ -258,3 +258,247 @@ fn a_trigger_pulls_any_level_past_the_threshold_to_one_fixed_depth() {
         "{loud} {soft}"
     );
 }
+
+/// Independent `f64` steady-state upward boost transfer oracle matching
+/// `MultibandComp`'s soft-knee + `-72 dB` noise-floor gated upward law.
+fn upward_boost_oracle_f64(
+    level_db: f64,
+    upward_threshold_db: f64,
+    upward_ratio: f64,
+    knee_db: f64,
+    max_gain_db: f64,
+) -> f64 {
+    if upward_ratio <= 1.0 || max_gain_db <= 0.0 || level_db <= -72.0 {
+        return 0.0;
+    }
+    let under = upward_threshold_db - level_db;
+    let half_k = 0.5 * knee_db;
+    let eff_under = if knee_db <= 0.0 {
+        under.max(0.0)
+    } else if under <= -half_k {
+        0.0
+    } else if under >= half_k {
+        under
+    } else {
+        let t = under + half_k;
+        (t * t) / (2.0 * knee_db)
+    };
+    let slope = 1.0 - 1.0 / upward_ratio;
+    let raw = (eff_under * slope).min(max_gain_db);
+    let gate = if level_db >= -66.0 {
+        1.0
+    } else {
+        let t = ((level_db + 72.0) / 6.0).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    raw * gate
+}
+
+#[test]
+fn multiband_ott_upward_matches_f64_oracle_and_preserves_silence() {
+    use kontra_dsp_dynamics::{BandSettings, MultibandComp, MultibandSettings};
+
+    // 1. Silence (exact 0.0) and sub--72 dB noise stay completely unboosted (zero hiss).
+    let ott = MultibandSettings::ott(1.0, 1.0);
+    let mut mb_silent = MultibandComp::new(ott, RATE);
+    let mut zeros = vec![[0.0f32; 2]; RATE as usize / 2];
+    mb_silent.process(&mut zeros);
+    assert!(
+        zeros.iter().all(|f| f[0] == 0.0 && f[1] == 0.0),
+        "exact silence must remain exact zero"
+    );
+    assert_eq!(mb_silent.band_gain_reduction_db(), [0.0; 3]);
+    assert_eq!(mb_silent.gain_reduction_db(), 0.0);
+
+    // -80 dB tone (below -72 dB floor) receives zero upward boost.
+    let mut mb_floor = MultibandComp::new(
+        MultibandSettings {
+            bands: [BandSettings {
+                comp: CompressorSettings {
+                    threshold_db: 0.0,
+                    ratio: 1.0,
+                    knee_db: 0.0,
+                    attack_ms: 5.0,
+                    release_ms: 40.0,
+                    makeup_db: 0.0,
+                    link: true,
+                    mix: 1.0,
+                    detector: Detector::Input,
+                    sidechain_hz: None,
+                },
+                gain_db: 0.0,
+                bypass: false,
+                solo: false,
+                upward_threshold_db: -30.0,
+                upward_ratio: 4.0,
+                upward_max_gain_db: 24.0,
+            }; 3],
+            ..MultibandSettings::default()
+        },
+        RATE,
+    );
+    let floor_amp = 10f32.powf(-80.0 / 20.0);
+    let mut floor_io = sine(floor_amp, RATE as usize);
+    mb_floor.process(&mut floor_io);
+    let floor_out_db = peak_db(floor_io.get(RATE as usize / 2..).unwrap_or(&[]));
+    assert!(
+        (floor_out_db - (-80.0)).abs() < 0.25,
+        "-80 dB signal below -72 dB floor must not be boosted: got {floor_out_db:.2} dB"
+    );
+
+    // 2. Differential f64 oracle check on mid band (600 Hz) across quiet, knee, and loud levels.
+    let mut s = MultibandSettings {
+        low_hz: 150.0,
+        high_hz: 2500.0,
+        output_db: 0.0,
+        mix: 1.0,
+        bands: [BandSettings::default(); 3],
+    };
+    for b in &mut s.bands {
+        b.comp.threshold_db = -12.0;
+        b.comp.ratio = 1.0; // isolate upward transfer curve
+        b.comp.knee_db = 4.0;
+        b.comp.attack_ms = 2.0;
+        b.comp.release_ms = 25.0;
+        b.gain_db = 0.0;
+        b.upward_threshold_db = -30.0;
+        b.upward_ratio = 4.0;
+        b.upward_max_gain_db = 18.0;
+    }
+    for &in_db in &[-60.0_f64, -50.0, -40.0, -32.0, -20.0] {
+        let amp = 10f64.powf(in_db / 20.0) as f32;
+        let n = RATE as usize * 2;
+        let mut io: Vec<[f32; 2]> = (0..n)
+            .map(|i| {
+                let x = amp * (std::f64::consts::TAU * 600.0 * i as f64 / RATE as f64).sin() as f32;
+                [x, x]
+            })
+            .collect();
+        let mut mb = MultibandComp::new(s, RATE);
+        mb.process(&mut io);
+        let tail = io.get(n / 2..).unwrap_or(&[]);
+        let measured_boost = f64::from(peak_db(tail)) - in_db;
+        // Peak detector on a sine wave tracks the amplitude envelope (~in_db, small release ripple).
+        let want = upward_boost_oracle_f64(in_db, -30.0, 4.0, 4.0, 18.0);
+        assert!(
+            (measured_boost - want).abs() < 1.0,
+            "in_db={in_db}: measured_boost={measured_boost:.2} dB vs oracle={want:.2} dB"
+        );
+    }
+
+    // 3. Full OTT preset: quiet -52 dB mid tone gets boosted; loud -4 dB tone compresses downward.
+    let mut mb_quiet = MultibandComp::new(ott, RATE);
+    let mut quiet: Vec<[f32; 2]> = (0..RATE as usize * 2)
+        .map(|i| {
+            let amp = 10f32.powf(-52.0 / 20.0);
+            let x = amp * (std::f64::consts::TAU * 600.0 * i as f64 / RATE as f64).sin() as f32;
+            [x, x]
+        })
+        .collect();
+    mb_quiet.process(&mut quiet);
+    let quiet_gain = peak_db(quiet.get(RATE as usize..).unwrap_or(&[])) - (-52.0);
+    assert!(
+        quiet_gain > 8.0,
+        "OTT should strongly boost quiet -52 dB mid tone: got +{quiet_gain:.2} dB"
+    );
+    assert!(
+        mb_quiet.band_gain_reduction_db()[1] > 1.0,
+        "OTT mid band should report positive upward gain: {:?}",
+        mb_quiet.band_gain_reduction_db()
+    );
+
+    let mut mb_loud = MultibandComp::new(ott, RATE);
+    let mut loud = sine(0.65, RATE as usize);
+    mb_loud.process(&mut loud);
+    assert!(
+        mb_loud.gain_reduction_db() < -1.0,
+        "OTT on loud signal must report negative downward GR: {}",
+        mb_loud.gain_reduction_db()
+    );
+
+    // 4. Downward-only preset (upward_ratio = 1.0) stays bit-identical across runs & finite on hostile input.
+    let base = MultibandSettings::default();
+    let mut a = MultibandComp::new(base, RATE);
+    let mut b = MultibandComp::new(base, RATE);
+    let mut io_a = sine(0.5, 4096);
+    let mut io_b = io_a.clone();
+    a.process(&mut io_a);
+    b.process(&mut io_b);
+    assert_eq!(io_a, io_b);
+
+    let mut hostile = vec![[10.0f32, -10.0]; 1024];
+    hostile.extend(vec![[0.0; 2]; 1024]);
+    let mut mb_hostile = MultibandComp::new(ott, RATE);
+    mb_hostile.process(&mut hostile);
+    assert!(
+        hostile.iter().all(|f| f[0].is_finite() && f[1].is_finite()),
+        "OTT output must stay finite under hostile input"
+    );
+}
+
+#[test]
+fn dynamics_processors_report_signed_gain_reduction_db() {
+    use kontra_dsp_dynamics::{Gate, GateSettings};
+
+    // Compressor: 0 dB at rest, negative dB under loud input.
+    let mut c = Compressor::new(settings(), RATE);
+    assert_eq!(c.gain_reduction_db(), 0.0);
+    let mut io = sine(1.0, RATE as usize / 4);
+    c.process(&mut io);
+    assert!(
+        c.gain_reduction_db() < -5.0,
+        "compressor GR should be negative: {}",
+        c.gain_reduction_db()
+    );
+
+    // Limiter: 0 dB at rest, negative dB when exceeding ceiling.
+    let mut l = Limiter::new(
+        LimiterSettings {
+            input_db: 12.0,
+            ceiling_db: -3.0,
+            release_ms: 80.0,
+            knee_db: 0.0,
+            attack_ms: 0.0,
+            smooth_ms: 0.0,
+            slow: 0.0,
+            lookahead_ms: 1.0,
+            clip: true,
+        },
+        RATE,
+    );
+    assert_eq!(l.gain_reduction_db(), 0.0);
+    let mut io_l = sine(1.0, RATE as usize / 4);
+    l.process(&mut io_l);
+    assert!(
+        l.gain_reduction_db() < -5.0,
+        "limiter GR should be negative: {}",
+        l.gain_reduction_db()
+    );
+
+    // Gate: negative attenuation on silence below threshold, ~0 dB on loud input.
+    let mut g = Gate::new(
+        GateSettings {
+            threshold_db: -20.0,
+            range_db: -60.0,
+            attack_ms: 1.0,
+            hold_ms: 0.0,
+            release_ms: 10.0,
+            ..GateSettings::default()
+        },
+        RATE,
+    );
+    let mut quiet = vec![[1e-4_f32; 2]; RATE as usize / 4];
+    g.process(&mut quiet);
+    assert!(
+        g.gain_reduction_db() < -10.0,
+        "closed gate GR should be negative: {}",
+        g.gain_reduction_db()
+    );
+    let mut loud = sine(0.8, RATE as usize / 4);
+    g.process(&mut loud);
+    assert!(
+        g.gain_reduction_db() > -0.5,
+        "open gate GR should return near 0 dB: {}",
+        g.gain_reduction_db()
+    );
+}

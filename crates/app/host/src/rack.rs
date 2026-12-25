@@ -305,6 +305,9 @@ pub struct Channels {
     pub interfaces_shown: AtomicBool,
     /// Whether the Edit tab is open and actively needs `Command::ReadEdit` snapshots.
     pub edit_open: AtomicBool,
+    /// Per-part lock-free flag set by the audio thread while audio or notes are active,
+    /// allowing `pump_edit_frames` to refresh live FX GR meters without polling idle parts.
+    pub part_audible: [AtomicBool; MAX_PARTS],
 }
 
 /// A loaded part as the control thread knows it.
@@ -1112,6 +1115,7 @@ impl Rack {
             ),
             interfaces_shown: AtomicBool::new(true),
             edit_open: AtomicBool::new(false),
+            part_audible: std::array::from_fn(|_| AtomicBool::new(false)),
         });
         let audio = RackAudio::new(Arc::clone(&channels), store.client(), rate, max_block);
         let rack = Self {

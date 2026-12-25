@@ -13,8 +13,8 @@ use kontra_plan::modulation::{Age, BlendKeys, lfo};
 use kontra_time::SampleTime;
 
 use kontra_behaviour::Behaviour;
-use kontra_effects::processors::processor;
 pub use kontra_effects::processors::{Dsp, Responses};
+use kontra_effects::processors::{DspUnit, processor};
 
 pub struct Rack {
     /// The plan's slots as scripts have changed them.
@@ -64,6 +64,35 @@ pub struct Rack {
     /// Optional dedicated secondary DSP lane for direct `$OUTPUT_TYPE_AUX_OUT`
     /// aux stems so main send taps and aux stems never double-process shared state.
     pub aux: Option<Box<Rack>>,
+}
+
+/// Zero-alloc audio-thread push of one group's insert slots + live GR telemetry
+/// from its owning wet chain rack (if any) into `frame`.
+pub fn push_group_edit_slots(
+    frame: &mut kontra_plan::edit::EditFrame,
+    group_idx: usize,
+    inserts: &[Option<ir::Effect>],
+    chains: &[crate::chain::Chain],
+) {
+    let group_rack = chains.iter().find_map(|c| {
+        c.group
+            .as_ref()
+            .filter(|(owner, _)| *owner == group_idx)
+            .map(|(_, r)| r)
+    });
+    for (s, e) in inserts.iter().enumerate().take(8) {
+        let (gr, bands, has_bands) =
+            group_rack.map_or((0.0, [0.0; 3], false), |r| r.slot_gain_reduction(s));
+        kontra_plan::edit::push_effect_slot_metered(
+            frame,
+            ir::RackAt::Group(group_idx as u32),
+            s as u8,
+            e.as_ref(),
+            gr,
+            bands,
+            has_bands,
+        );
+    }
 }
 
 /// Whether `source` reads an oscillator, directly or in its blend.
@@ -218,6 +247,62 @@ impl Live<'_> {
 
 impl Rack {
     /// `impulses` are the plan's convolution responses. Not real-time.
+    /// Zero-alloc audio-thread read of the live gain reduction (`<= 0.0 dB`) on `slot`.
+    ///
+    /// Returns `(gain_reduction_db, band_gr_db, has_band_gr)`. Non-dynamics slots
+    /// and bypassed/empty slots return `(0.0, [0.0; 3], false)`.
+    #[must_use]
+    pub fn slot_gain_reduction(&self, slot: usize) -> (f32, [f32; 3], bool) {
+        let bypassed = self
+            .slots
+            .get(slot)
+            .and_then(Option::as_ref)
+            .is_none_or(|e| e.bypass);
+        if bypassed {
+            return (0.0, [0.0; 3], false);
+        }
+        match self.dsp.get(slot) {
+            Some(Dsp::Wet(DspUnit::Dynamics(d), _)) => (d.gain_reduction_db(), [0.0; 3], false),
+            Some(Dsp::Wet(DspUnit::Strip(c, ..) | DspUnit::CompressorSum(c, ..), _)) => {
+                (c.gain_reduction_db(), [0.0; 3], false)
+            }
+            Some(Dsp::Wet(DspUnit::Gate(g, _), _)) => (g.gain_reduction_db(), [0.0; 3], false),
+            Some(Dsp::Wet(DspUnit::MultibandComp(m, _), _)) => {
+                (m.gain_reduction_db(), m.band_gain_reduction_db(), true)
+            }
+            _ => (0.0, [0.0; 3], false),
+        }
+    }
+
+    /// Zero-alloc audio-thread push of up to 8 slots + live GR telemetry into `frame`.
+    pub fn push_edit_slots(&self, frame: &mut kontra_plan::edit::EditFrame, at: ir::RackAt) {
+        for (s, e) in self.slots.iter().enumerate().take(8) {
+            let (gr, bands, has_bands) = self.slot_gain_reduction(s);
+            kontra_plan::edit::push_effect_slot_metered(
+                frame,
+                at,
+                s as u8,
+                e.as_ref(),
+                gr,
+                bands,
+                has_bands,
+            );
+        }
+    }
+
+    /// Zero-alloc audio-thread push of one slot (`idx`) + live GR telemetry into `frame`.
+    pub fn push_edit_slot(
+        &self,
+        frame: &mut kontra_plan::edit::EditFrame,
+        at: ir::RackAt,
+        slot: u8,
+        idx: usize,
+    ) {
+        let (gr, bands, has_bands) = self.slot_gain_reduction(idx);
+        let eff = self.slots.get(idx).and_then(Option::as_ref);
+        kontra_plan::edit::push_effect_slot_metered(frame, at, slot, eff, gr, bands, has_bands);
+    }
+
     pub fn new(slots: &[Option<ir::Effect>], rate: u32, impulses: &[Option<Response>]) -> Self {
         Self::routed(slots, rate, Responses(impulses, &[]), &[], &[])
     }
@@ -616,6 +701,17 @@ impl Rack {
                     len
                 } else {
                     1
+                }
+            }
+            ir::Wave::SmoothRandom => {
+                // Quintic Perlin noise has |f''(c)| <= 11.55 globally (even across integer
+                // cycle boundaries where s'' = 0), so error <= 1.45 * (hz * sub_dt)^2 < 3e-5
+                // when hz * sub_dt <= 0.0045.
+                let max_sub_dt = 0.0045 / hz;
+                if dt <= max_sub_dt {
+                    len
+                } else {
+                    ((max_sub_dt / step).floor() as usize).clamp(1, len)
                 }
             }
             ir::Wave::Chaos { .. } => len,

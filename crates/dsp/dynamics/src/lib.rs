@@ -42,6 +42,17 @@ impl Dynamics {
             Self::Transient(t) => t.process_sidechain(io, key),
         }
     }
+
+    /// Current peak gain reduction in signed dB (`<= 0.0`, `0.0` at rest; zero-alloc).
+    #[inline]
+    #[must_use]
+    pub fn gain_reduction_db(&self) -> f32 {
+        match self {
+            Self::Compressor(c, _) => c.gain_reduction_db(),
+            Self::Limiter(l, _) => l.gain_reduction_db(),
+            Self::Transient(_) => 0.0,
+        }
+    }
 }
 
 /// `db` as a linear gain.
