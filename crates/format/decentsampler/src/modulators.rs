@@ -54,6 +54,7 @@ const VOICE_PARAMS: [&str; 5] = [
     "FX_DRIVE",
 ];
 
+#[allow(clippy::large_enum_variant)]
 enum BindingSource {
     Direct(ir::Source),
     Lfo(ir::Lfo),

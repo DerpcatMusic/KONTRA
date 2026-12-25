@@ -84,6 +84,7 @@ fn sample_snapshot() -> EditorSnapshot {
                     phase: 0.0,
                     free_clock: false,
                     synced: true,
+                    ..Default::default()
                 }],
             },
             EditorGroup {

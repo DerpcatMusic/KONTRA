@@ -291,7 +291,7 @@ impl BeforeSnapshot {
                     .map_or(0, |l| l.len() * size_of::<kontra_engine::Loop>())
             }
             Self::GroupLfo { .. } | Self::RemovedModRoute { .. } | Self::RemovedLfo { .. } => {
-                base + 128
+                base + size_of::<ir::Lfo>()
             }
             Self::MpeCurve { prev_groups, .. } => {
                 base + prev_groups

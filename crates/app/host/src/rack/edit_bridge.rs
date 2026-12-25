@@ -12,17 +12,17 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use kontra_engine::edit::{
-    MAX_EFFECT_PARAMS, ParamUnit, apply_effect_param_norm, apply_group_live_edit, code_to_wave,
-    db_to_gain, effect_kind_name, gain_to_db, reflect_effect_params,
+    MAX_EFFECT_PARAMS, ParamUnit, WAVE_CODE_CURVE, apply_effect_param_norm, apply_group_live_edit,
+    code_to_wave, db_to_gain, effect_kind_name, gain_to_db, reflect_effect_params, wave_to_code,
 };
 use kontra_engine::{
     Ahdsr, Callbacks, Controls, EffectRequest, Engine, EnginePars, Prepared, PreparedRacks,
     Program, Region, ScriptPlan, Vm, Zone, ir,
 };
 use kontra_protocol::edit::{
-    EditOp, EditScope, EditorBus, EditorEffectSlot, EditorEnvelope, EditorGroup, EditorLfo,
-    EditorMacro, EditorMacroBinding, EditorModRoute, EditorParam, EditorRack, EditorScriptSlot,
-    EditorSnapshot, EditorZone, LoopMode,
+    EditOp, EditScope, EditorBus, EditorCurveKnot, EditorEffectSlot, EditorEnvelope, EditorGroup,
+    EditorLfo, EditorMacro, EditorMacroBinding, EditorModRoute, EditorParam, EditorRack,
+    EditorScriptSlot, EditorSnapshot, EditorZone, LoopMode,
 };
 use kontra_stream::BlobKey;
 
@@ -34,9 +34,58 @@ use crate::edit::{
 use super::command::{Command, GroupSwap, ScriptSwap};
 use super::{Mix, Part, Plan, Rack, ScriptState};
 
-const LFO_WAVE_NAMES: [&str; 8] = [
-    "Sine", "Triangle", "Saw", "Ramp", "Square", "Random", "Multi", "Chaos",
+const LFO_WAVE_NAMES: [&str; 9] = [
+    "Sine", "Triangle", "Saw", "Ramp", "Square", "Random", "Multi", "Chaos", "Curve",
 ];
+
+fn mseg_curve_to_editor_knots(curve: &ir::MsegCurve) -> Vec<EditorCurveKnot> {
+    curve
+        .as_slice()
+        .iter()
+        .map(|k| EditorCurveKnot {
+            x: if k.x.is_finite() {
+                k.x.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+            y: if k.y.is_finite() {
+                (k.y.clamp(-1.0, 1.0) * 0.5 + 0.5).clamp(0.0, 1.0)
+            } else {
+                0.5
+            },
+            tension: if k.tension.is_finite() {
+                k.tension.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            },
+            mode: k.mode.code(),
+        })
+        .collect()
+}
+
+fn editor_knots_to_mseg_curve(knots: &[EditorCurveKnot]) -> ir::MsegCurve {
+    let mut buf = [ir::MsegKnot::default(); ir::MAX_MSEG_KNOTS];
+    let count = knots.len().min(ir::MAX_MSEG_KNOTS);
+    for (dst, src) in buf.iter_mut().zip(knots.iter().take(count)) {
+        let x = if src.x.is_finite() {
+            src.x.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let y = if src.y.is_finite() {
+            (src.y.clamp(0.0, 1.0) * 2.0 - 1.0).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let tension = if src.tension.is_finite() {
+            src.tension.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        *dst = ir::MsegKnot::new(x, y, tension, ir::MsegMode::from_code(src.mode));
+    }
+    ir::MsegCurve::from_knots(buf.get(..count).unwrap_or(&[]))
+}
 
 fn scope_to_rack_at(scope: EditScope) -> Option<ir::RackAt> {
     match scope {
@@ -894,7 +943,8 @@ impl Rack {
                     },
                 )
             }
-            EditOp::SetGroupLfo { group, lfo, .. } => plan
+            EditOp::SetGroupLfo { group, lfo, .. }
+            | EditOp::SetGroupLfoCurve { group, lfo, .. } => plan
                 .groups
                 .get(*group)
                 .and_then(|g| g.lfos.get(*lfo))
@@ -2432,6 +2482,14 @@ impl Rack {
                     edit,
                 });
             }
+            EditOp::SetGroupLfoCurve { group, lfo, knots } => {
+                let curve = editor_knots_to_mseg_curve(&knots);
+                self.mutate_group_structural(part, generation, group, |g| {
+                    if let Some(slot) = g.lfos.get_mut(lfo) {
+                        slot.wave = ir::Wave::Curve(curve);
+                    }
+                });
+            }
             EditOp::AddLfo {
                 group,
                 wave,
@@ -3857,38 +3915,59 @@ impl Rack {
                             .iter()
                             .take(usize::from(l.lfo_count))
                             .enumerate()
-                            .map(|(li, &x)| EditorLfo {
-                                index: li,
-                                wave: x.wave,
-                                wave_name: LFO_WAVE_NAMES
-                                    .get(usize::from(x.wave))
-                                    .copied()
-                                    .unwrap_or("Sine")
-                                    .to_owned(),
-                                rate_hz: x.rate_hz,
-                                fade_ms: x.fade_ms,
-                                phase: x.phase,
-                                free_clock: x.free_clock,
-                                synced: x.synced,
+                            .map(|(li, &x)| {
+                                let curve = match g.lfos.get(li) {
+                                    Some(plan_lfo)
+                                        if x.wave == WAVE_CODE_CURVE
+                                            && matches!(plan_lfo.wave, ir::Wave::Curve(_)) =>
+                                    {
+                                        ir::MsegCurve::for_wave(plan_lfo.wave)
+                                    }
+                                    Some(plan_lfo) if wave_to_code(&plan_lfo.wave) == x.wave => {
+                                        ir::MsegCurve::for_wave(plan_lfo.wave)
+                                    }
+                                    _ => ir::MsegCurve::for_wave(code_to_wave(x.wave)),
+                                };
+                                EditorLfo {
+                                    index: li,
+                                    wave: x.wave,
+                                    wave_name: LFO_WAVE_NAMES
+                                        .get(usize::from(x.wave))
+                                        .copied()
+                                        .unwrap_or("Sine")
+                                        .to_owned(),
+                                    rate_hz: x.rate_hz,
+                                    fade_ms: x.fade_ms,
+                                    phase: x.phase,
+                                    free_clock: x.free_clock,
+                                    synced: x.synced,
+                                    curve: mseg_curve_to_editor_knots(&curve),
+                                }
                             })
                             .collect()
                     } else {
                         g.lfos
                             .iter()
                             .enumerate()
-                            .map(|(li, x)| EditorLfo {
-                                index: li,
-                                wave: kontra_engine::edit::wave_to_code(&x.wave),
-                                wave_name: LFO_WAVE_NAMES
-                                    .get(usize::from(kontra_engine::edit::wave_to_code(&x.wave)))
-                                    .copied()
-                                    .unwrap_or("Sine")
-                                    .to_owned(),
-                                rate_hz: kontra_engine::edit::rate_to_hz(x.rate, 120.0),
-                                fade_ms: x.fade_ms,
-                                phase: x.phase,
-                                free_clock: matches!(x.clock, ir::Clock::Free),
-                                synced: !matches!(x.rate, ir::Rate::Hz(_)),
+                            .map(|(li, x)| {
+                                let code = wave_to_code(&x.wave);
+                                EditorLfo {
+                                    index: li,
+                                    wave: code,
+                                    wave_name: LFO_WAVE_NAMES
+                                        .get(usize::from(code))
+                                        .copied()
+                                        .unwrap_or("Sine")
+                                        .to_owned(),
+                                    rate_hz: kontra_engine::edit::rate_to_hz(x.rate, 120.0),
+                                    fade_ms: x.fade_ms,
+                                    phase: x.phase,
+                                    free_clock: matches!(x.clock, ir::Clock::Free),
+                                    synced: !matches!(x.rate, ir::Rate::Hz(_)),
+                                    curve: mseg_curve_to_editor_knots(&ir::MsegCurve::for_wave(
+                                        x.wave,
+                                    )),
+                                }
                             })
                             .collect()
                     };
@@ -5880,5 +5959,267 @@ mod lane_d_tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_group_lfo_curve_drives_real_audio_and_undoes_losslessly() {
+        let (mut rack, mut audio) = build_rack_with_sine("mseg_lfo_real_audio");
+
+        // Add an LFO and route it to Volume at full depth (1.0) so LFO bipolar output
+        // (-1..=+1 -> transfer input 0..=1) directly shapes rendered audio amplitude.
+        assert!(
+            rack.apply_editor_op(
+                0,
+                0,
+                EditOp::AddLfo {
+                    group: 0,
+                    wave: 0, // Sine
+                    rate_hz: 1.0,
+                },
+            )
+            .is_some()
+        );
+        assert!(
+            rack.apply_editor_op(
+                0,
+                0,
+                EditOp::AddModRoute {
+                    group: 0,
+                    source: "LFO 1".to_owned(),
+                    target: "Volume".to_owned(),
+                    depth: 1.0,
+                },
+            )
+            .is_some()
+        );
+        pump(&mut rack, &mut audio, 2);
+
+        // Snapshot of an analytic Sine LFO must still expose real editable preset knots.
+        let snap_before = rack.editor_snapshot(0).unwrap();
+        assert_eq!(snap_before.groups[0].lfos[0].wave, 0);
+        assert_eq!(snap_before.groups[0].lfos[0].wave_name, "Sine");
+        assert_eq!(snap_before.groups[0].lfos[0].curve.len(), 4);
+
+        // Preserve tempo-synced ir::Rate::Beats(0.5) across SetGroupLfoCurve + Undo.
+        {
+            let p = rack.parts[0].as_mut().unwrap();
+            let mut plan = (**p.plan.as_ref().unwrap()).clone();
+            plan.groups[0].lfos[0].rate = ir::Rate::Beats(0.5);
+            p.plan = Some(Arc::new(plan));
+        }
+
+        // Helper: trigger a fresh note and capture the first 4 blocks (~21ms @ 48kHz,
+        // well inside the first 10% of a 1 Hz / 0.5-beat cycle).
+        let capture_note_rms = |rack: &mut Rack, audio: &mut super::super::RackAudio| -> f32 {
+            rack.play(note_on(60));
+            let buf = pump(rack, audio, 4);
+            rack.play(Event::midi1(0x80, 60, 0));
+            pump(rack, audio, 6);
+            rms(&buf)
+        };
+
+        // Baseline: analytic Sine starts near 0.0 -> unit transfer 0.5 (mid gain).
+        let sine_rms = capture_note_rms(&mut rack, &mut audio);
+        assert!(
+            sine_rms > 0.05,
+            "baseline sine-LFO audio must be audible: {sine_rms}"
+        );
+
+        // Draw a custom MSEG curve that holds LOW (editor y = 0.0 -> bipolar -1.0 -> gain ~0)
+        // for the first half of the cycle, then jumps HIGH (editor y = 1.0 -> bipolar +1.0).
+        // Simulate a 2-step coalesced drag (same tx_id = 77) so both collapse into ONE undo step.
+        let mid_drag_knots = vec![
+            EditorCurveKnot {
+                x: 0.0,
+                y: 0.25,
+                tension: 0.0,
+                mode: 3,
+            },
+            EditorCurveKnot {
+                x: 0.5,
+                y: 1.0,
+                tension: 0.0,
+                mode: 3,
+            },
+            EditorCurveKnot {
+                x: 1.0,
+                y: 1.0,
+                tension: 0.0,
+                mode: 3,
+            },
+        ];
+        let quiet_start_knots = vec![
+            EditorCurveKnot {
+                x: 0.0,
+                y: 0.0,
+                tension: 0.0,
+                mode: 3,
+            }, // Hold -1.0
+            EditorCurveKnot {
+                x: 0.5,
+                y: 1.0,
+                tension: 0.0,
+                mode: 3,
+            }, // Hold +1.0
+            EditorCurveKnot {
+                x: 1.0,
+                y: 1.0,
+                tension: 0.0,
+                mode: 3,
+            },
+        ];
+        assert!(
+            rack.apply_editor_op(
+                0,
+                77,
+                EditOp::SetGroupLfoCurve {
+                    group: 0,
+                    lfo: 0,
+                    knots: mid_drag_knots,
+                },
+            )
+            .is_some()
+        );
+        assert!(
+            rack.apply_editor_op(
+                0,
+                77,
+                EditOp::SetGroupLfoCurve {
+                    group: 0,
+                    lfo: 0,
+                    knots: quiet_start_knots.clone(),
+                },
+            )
+            .is_some()
+        );
+        pump(&mut rack, &mut audio, 2);
+
+        // Verify plan & snapshot reflect Wave::Curve + preserved tempo-synced rate + dirty flag.
+        assert!(rack.parts[0].as_ref().unwrap().modified);
+        let snap_quiet = rack.editor_snapshot(0).unwrap();
+        assert_eq!(snap_quiet.groups[0].lfos[0].wave, WAVE_CODE_CURVE);
+        assert_eq!(snap_quiet.groups[0].lfos[0].wave_name, "Curve");
+        assert_eq!(snap_quiet.groups[0].lfos[0].curve, quiet_start_knots);
+        assert_eq!(snap_quiet.undo_label, "LFO Curve");
+        assert_eq!(
+            rack.parts[0]
+                .as_ref()
+                .unwrap()
+                .plan
+                .as_ref()
+                .unwrap()
+                .groups[0]
+                .lfos[0]
+                .rate,
+            ir::Rate::Beats(0.5),
+            "SetGroupLfoCurve must preserve tempo-synced ir::Rate::Beats"
+        );
+
+        let quiet_rms = capture_note_rms(&mut rack, &mut audio);
+        assert!(
+            quiet_rms < sine_rms * 0.25,
+            "MSEG curve holding y=0 at phase 0 must strongly attenuate early audio: quiet={quiet_rms}, sine={sine_rms}"
+        );
+
+        // Now draw the inverted MSEG curve: HIGH (editor y = 1.0 -> bipolar +1.0 -> unity gain)
+        // for the first half, LOW in the second half.
+        let loud_start_knots = vec![
+            EditorCurveKnot {
+                x: 0.0,
+                y: 1.0,
+                tension: 0.0,
+                mode: 3,
+            }, // Hold +1.0
+            EditorCurveKnot {
+                x: 0.5,
+                y: 0.0,
+                tension: 0.0,
+                mode: 3,
+            }, // Hold -1.0
+            EditorCurveKnot {
+                x: 1.0,
+                y: 0.0,
+                tension: 0.0,
+                mode: 3,
+            },
+        ];
+        assert!(
+            rack.apply_editor_op(
+                0,
+                88,
+                EditOp::SetGroupLfoCurve {
+                    group: 0,
+                    lfo: 0,
+                    knots: loud_start_knots.clone(),
+                },
+            )
+            .is_some()
+        );
+        pump(&mut rack, &mut audio, 2);
+        let loud_rms = capture_note_rms(&mut rack, &mut audio);
+        assert!(
+            loud_rms > sine_rms * 1.3 && loud_rms > quiet_rms * 4.0,
+            "MSEG curve holding y=1 at phase 0 must boost early audio above sine and quiet: loud={loud_rms}, sine={sine_rms}, quiet={quiet_rms}"
+        );
+
+        // Adjusting rate/phase via SetGroupLfo with wave=8 must NOT clobber the custom Curve!
+        assert!(
+            rack.apply_editor_op(
+                0,
+                99,
+                EditOp::SetGroupLfo {
+                    group: 0,
+                    lfo: 0,
+                    wave: WAVE_CODE_CURVE,
+                    rate_hz: 1.5,
+                    fade_ms: 0.0,
+                    phase: 0.0,
+                    free_clock: false,
+                },
+            )
+            .is_some()
+        );
+        pump(&mut rack, &mut audio, 2);
+        assert_eq!(
+            rack.editor_snapshot(0).unwrap().groups[0].lfos[0].curve,
+            loud_start_knots,
+            "SetGroupLfo with WAVE_CODE_CURVE must preserve custom MSEG knots"
+        );
+
+        // Undo 3 steps: SetGroupLfo(99) -> SetGroupLfoCurve(88) -> coalesced SetGroupLfoCurve(77).
+        assert!(rack.undo_edit(0).is_some()); // undo 99
+        assert!(rack.undo_edit(0).is_some()); // undo 88 -> back to quiet_start_knots
+        pump(&mut rack, &mut audio, 2);
+        assert_eq!(
+            rack.editor_snapshot(0).unwrap().groups[0].lfos[0].curve,
+            quiet_start_knots
+        );
+        assert!(rack.undo_edit(0).is_some()); // undo coalesced 77 -> back to original Sine + Beats(0.5)!
+        pump(&mut rack, &mut audio, 2);
+
+        let restored_lfo = rack.parts[0]
+            .as_ref()
+            .unwrap()
+            .plan
+            .as_ref()
+            .unwrap()
+            .groups[0]
+            .lfos[0];
+        assert_eq!(restored_lfo.wave, ir::Wave::Sine);
+        assert_eq!(restored_lfo.rate, ir::Rate::Beats(0.5));
+
+        let restored_rms = capture_note_rms(&mut rack, &mut audio);
+        assert!(
+            (restored_rms - sine_rms).abs() < sine_rms * 0.15,
+            "Undo must restore original Sine LFO audio: restored={restored_rms}, original={sine_rms}"
+        );
+
+        // Redo restores the quiet-start MSEG curve cleanly!
+        assert!(rack.redo_edit(0).is_some());
+        pump(&mut rack, &mut audio, 2);
+        assert_eq!(
+            rack.editor_snapshot(0).unwrap().groups[0].lfos[0].curve,
+            quiet_start_knots
+        );
     }
 }

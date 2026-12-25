@@ -3066,3 +3066,86 @@ fn preflight_linter_catches_all_broken_and_hostile_patch_conditions() {
         );
     }
 }
+
+#[test]
+fn mseg_curve_lfo_round_trips_losslessly_in_kontra_v2_toml() {
+    let custom_curve = ir::MsegCurve::from_knots(&[
+        ir::MsegKnot::new(0.0, -1.0, 0.35, ir::MsegMode::Smooth),
+        ir::MsegKnot::new(0.25, 0.8, -0.4, ir::MsegMode::SCurve),
+        ir::MsegKnot::new(0.5, -0.2, 0.0, ir::MsegMode::Hold),
+        ir::MsegKnot::new(0.75, 0.6, 0.0, ir::MsegMode::Step),
+        ir::MsegKnot::new(1.0, -1.0, 0.0, ir::MsegMode::Linear),
+    ]);
+    let trance_gate = ir::MsegCurve::trance_gate_8();
+    let pluck = ir::MsegCurve::pluck();
+
+    let inst = ir::Instrument {
+        name: "MSEG Curve LFO Roundtrip".into(),
+        buses: vec![ir::Bus {
+            name: "Main".into(),
+            lfos: vec![ir::Lfo {
+                wave: ir::Wave::Curve(trance_gate),
+                rate: ir::Rate::Beats(2.0),
+                phase: 0.125,
+                fade_ms: 15.0,
+                clock: ir::Clock::Free,
+            }],
+            ..ir::Bus::new("Main")
+        }],
+        groups: vec![ir::Group {
+            name: "Lead".into(),
+            lfos: vec![ir::Lfo {
+                wave: ir::Wave::Curve(custom_curve),
+                rate: ir::Rate::Hz(3.25),
+                phase: 0.0,
+                fade_ms: 0.0,
+                clock: ir::Clock::Voice,
+            }],
+            ..ir::Group::DEFAULT
+        }],
+        knob_lfos: vec![ir::Lfo {
+            wave: ir::Wave::Curve(pluck),
+            rate: ir::Rate::Hz(1.0),
+            phase: 0.5,
+            fade_ms: 0.0,
+            clock: ir::Clock::VoiceOneShot,
+        }],
+        ..ir::Instrument::DEFAULT
+    };
+
+    let dir = std::env::temp_dir().join(format!("kontra_mseg_v2_roundtrip_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let spec = from_ir(&inst, Some(&dir)).expect("convert MSEG instrument to InstrumentSpec");
+    let toml_text = to_toml(&spec).expect("serialize MSEG curve LFO to TOML");
+    assert!(
+        toml_text.contains(r#"wave = "curve""#),
+        "expected curve wave tag in TOML:\n{toml_text}"
+    );
+    // Compact serialization: must NOT dump 32 unused trailing slots for a 5-knot curve.
+    assert!(
+        toml_text.matches("x = ").count() == 5 + trance_gate.len() + pluck.len(),
+        "expected only active knots serialized, got {} occurrences in:\n{toml_text}",
+        toml_text.matches("x = ").count()
+    );
+
+    let parsed = parse_toml(&toml_text, &dir).expect("parse MSEG curve TOML");
+    let patch_path = dir.join("mseg.kontra.toml");
+    std::fs::write(&patch_path, &toml_text).unwrap();
+
+    let reloaded = load(&patch_path).expect("load MSEG patch");
+    assert_eq!(reloaded.groups[0].lfos[0], inst.groups[0].lfos[0]);
+    assert_eq!(reloaded.buses[0].lfos[0], inst.buses[0].lfos[0]);
+    assert_eq!(reloaded.knob_lfos[0], inst.knob_lfos[0]);
+    assert_eq!(parsed.groups[0].lfos[0], inst.groups[0].lfos[0]);
+    assert_eq!(parsed.buses[0].lfos[0], inst.buses[0].lfos[0]);
+    assert_eq!(parsed.knob_lfos[0], inst.knob_lfos[0]);
+    assert!(ir::validate(&reloaded).is_empty());
+
+    // Invalid knot count (< 2 knots) must fail TOML deserialization cleanly.
+    let bad_toml = toml_text.replace("[[groups.lfos.wave.knots]]", "# stripped");
+    assert!(parse_toml(&bad_toml, &dir).is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

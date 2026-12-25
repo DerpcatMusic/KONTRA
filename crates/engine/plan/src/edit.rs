@@ -1507,6 +1507,9 @@ pub fn apply_effect_param_norm(effect: &mut ir::Effect, param: u16, norm: f32) -
     Some(if table.apply_returns_norm { norm } else { val })
 }
 
+/// Wire/UI wave code identifying [`ir::Wave::Curve`].
+pub const WAVE_CODE_CURVE: u8 = 8;
+
 #[must_use]
 pub fn wave_to_code(w: &ir::Wave) -> u8 {
     match w {
@@ -1518,6 +1521,7 @@ pub fn wave_to_code(w: &ir::Wave) -> u8 {
         ir::Wave::Random => 5,
         ir::Wave::Multi { .. } => 6,
         ir::Wave::Chaos { .. } => 7,
+        ir::Wave::Curve(_) => WAVE_CODE_CURVE,
     }
 }
 
@@ -1529,6 +1533,7 @@ pub fn code_to_wave(code: u8) -> ir::Wave {
         3 => ir::Wave::Ramp,
         4 => ir::Wave::Square { width: 0.5 },
         5 => ir::Wave::Random,
+        WAVE_CODE_CURVE => ir::Wave::Curve(ir::MsegCurve::sine()),
         _ => ir::Wave::Sine,
     }
 }
@@ -1741,7 +1746,9 @@ pub fn apply_group_live_edit(
             let Some(l) = groups.get_mut(group).and_then(|g| g.lfos.get_mut(lfo)) else {
                 return (false, None, syncs, 0);
             };
-            l.wave = code_to_wave(wave);
+            if !(wave == WAVE_CODE_CURVE && matches!(l.wave, ir::Wave::Curve(_))) {
+                l.wave = code_to_wave(wave);
+            }
             l.rate = ir::Rate::Hz(rate_hz.clamp(0.01, 50.0));
             l.fade_ms = fade_ms.clamp(0.0, 5000.0);
             l.phase = phase.clamp(0.0, 1.0);

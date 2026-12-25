@@ -1336,7 +1336,10 @@ fn oscillator_of(
 ) -> Option<(Oscillator, f64)> {
     let g_spec = group.generator.as_ref()?;
     if let ir::Generator::Oscillator { wave, .. } = g_spec
-        && matches!(wave, ir::Wave::Multi { .. } | ir::Wave::Chaos { .. })
+        && matches!(
+            wave,
+            ir::Wave::Multi { .. } | ir::Wave::Chaos { .. } | ir::Wave::Curve(_)
+        )
     {
         diagnostics.push(ir::Diagnostic {
             impact: ir::Impact::Audible,

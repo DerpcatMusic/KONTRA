@@ -224,6 +224,11 @@ pub enum EditOp {
         phase: f32,
         free_clock: bool,
     },
+    SetGroupLfoCurve {
+        group: usize,
+        lfo: usize,
+        knots: Vec<EditorCurveKnot>,
+    },
     AddLfo {
         group: usize,
         wave: u8,
@@ -422,6 +427,7 @@ impl EditOp {
             Self::SetGroupSource { .. } => "Group Source",
             Self::SetGroupEnvelope { .. } => "Amp Envelope",
             Self::SetGroupLfo { .. } => "LFO",
+            Self::SetGroupLfoCurve { .. } => "LFO Curve",
             Self::AddLfo { .. } => "Add LFO",
             Self::RemoveLfo { .. } => "Remove LFO",
             Self::AddZone { .. } => "Add Zone",
@@ -473,6 +479,7 @@ impl EditOp {
                 | Self::SetGroupSource { .. }
                 | Self::SetGroupEnvelope { .. }
                 | Self::SetGroupLfo { .. }
+                | Self::SetGroupLfoCurve { .. }
                 | Self::SetEffectBypass { .. }
                 | Self::SetEffectParam { .. }
                 | Self::SetModRouteDepth { .. }
@@ -520,6 +527,61 @@ impl Default for EditorEnvelope {
     }
 }
 
+/// One MSEG curve control point transferred between UI and host.
+///
+/// Matches `morf_kit_curve::Knot` coordinates 1:1 (`x` in `0.0..=1.0`,
+/// unipolar `y` in `0.0..=1.0`, `tension` in `-1.0..=1.0`, and `mode`:
+/// `0 = Linear`, `1 = Smooth`, `2 = SCurve`, `3 = Hold`, `4 = Step`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct EditorCurveKnot {
+    pub x: f32,
+    pub y: f32,
+    pub tension: f32,
+    pub mode: u8,
+}
+
+impl Default for EditorCurveKnot {
+    fn default() -> Self {
+        Self {
+            x: 0.0,
+            y: 0.5,
+            tension: 0.0,
+            mode: 1,
+        }
+    }
+}
+
+/// Default Sine preset knots in normalized `0.0..=1.0` editor space.
+#[must_use]
+pub fn default_sine_curve_knots() -> Vec<EditorCurveKnot> {
+    vec![
+        EditorCurveKnot {
+            x: 0.0,
+            y: 0.5,
+            tension: 0.0,
+            mode: 2,
+        },
+        EditorCurveKnot {
+            x: 0.25,
+            y: 1.0,
+            tension: 0.0,
+            mode: 2,
+        },
+        EditorCurveKnot {
+            x: 0.75,
+            y: 0.0,
+            tension: 0.0,
+            mode: 2,
+        },
+        EditorCurveKnot {
+            x: 1.0,
+            y: 0.5,
+            tension: 0.0,
+            mode: 2,
+        },
+    ]
+}
+
 /// LFO snapshot for a group modulator.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EditorLfo {
@@ -531,6 +593,7 @@ pub struct EditorLfo {
     pub phase: f32,
     pub free_clock: bool,
     pub synced: bool,
+    pub curve: Vec<EditorCurveKnot>,
 }
 
 impl Default for EditorLfo {
@@ -544,6 +607,7 @@ impl Default for EditorLfo {
             phase: 0.0,
             free_clock: false,
             synced: false,
+            curve: default_sine_curve_knots(),
         }
     }
 }

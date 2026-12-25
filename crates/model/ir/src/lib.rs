@@ -49,8 +49,9 @@ pub use model::{
     EffectModel, ModelId, eval_model, eval_model_effect, model, register_model, register_test_model,
 };
 pub use mods::{
-    Attractor, Blend, EnvelopeFollower, Exp2, Factor, GainCurve, GainCurve as Curve, NoteExpr,
-    Source, Term, TimeScale, Transfer, Wave,
+    Attractor, Blend, EnvelopeFollower, Exp2, Factor, GainCurve, GainCurve as Curve,
+    MAX_MSEG_KNOTS, MsegCurve, MsegKnot, MsegMode, MsegPresetEntry, NoteExpr, Source, Term,
+    TimeScale, Transfer, Wave,
 };
 pub use output::{Balance, Output, OutputControllers};
 pub use readout::{Form, Readout};

@@ -269,6 +269,9 @@ pub fn validate(instrument: &Instrument) -> Vec<Diagnostic> {
             blends: g.blends.len(),
             followers: g.followers.len(),
         };
+        for (li, lfo) in g.lfos.iter().enumerate() {
+            check_lfo_wave(&lfo.wave, &format!("group {gi} lfo {li}"), &mut out);
+        }
         for (mi, m) in g.mods.iter().enumerate() {
             check_route(
                 &m.route,
@@ -317,6 +320,9 @@ pub fn validate(instrument: &Instrument) -> Vec<Diagnostic> {
             );
         }
         let limits = SourceLimits::lfos_and_blends(bus.lfos.len(), bus.blends.len());
+        for (li, lfo) in bus.lfos.iter().enumerate() {
+            check_lfo_wave(&lfo.wave, &format!("bus {bi} lfo {li}"), &mut out);
+        }
         for (mi, kind) in bus.mods.iter().enumerate() {
             check_route(kind, limits, 0, &format!("bus {bi} mod {mi}"), &mut out);
         }
@@ -335,6 +341,9 @@ pub fn validate(instrument: &Instrument) -> Vec<Diagnostic> {
 
     let knob_limits =
         SourceLimits::lfos_and_blends(instrument.knob_lfos.len(), instrument.knob_blends.len());
+    for (li, lfo) in instrument.knob_lfos.iter().enumerate() {
+        check_lfo_wave(&lfo.wave, &format!("knob_lfo {li}"), &mut out);
+    }
     for (ki, km) in instrument.knob_mods.iter().enumerate() {
         check_source(km.source, knob_limits, &format!("knob_mod {ki}"), &mut out);
     }
@@ -427,6 +436,52 @@ fn check_source(source: Source, limits: SourceLimits, where_: &str, out: &mut Ve
         feature,
         "{where_} references {noun} {idx} ({plural}: {limit})"
     );
+}
+
+fn check_lfo_wave(wave: &crate::Wave, where_: &str, out: &mut Vec<Diagnostic>) {
+    let crate::Wave::Curve(curve) = wave else {
+        return;
+    };
+    let count = usize::from(curve.len);
+    check!(
+        out,
+        !(2..=crate::MAX_MSEG_KNOTS).contains(&count),
+        "ir.lfo.curve_knot_count",
+        "{where_} curve has {count} knots (must be 2..={})",
+        crate::MAX_MSEG_KNOTS
+    );
+    let active = curve.as_slice();
+    let mut prev_x: Option<f32> = None;
+    for (ki, k) in active.iter().enumerate() {
+        let valid_coords = k.x.is_finite()
+            && k.y.is_finite()
+            && k.tension.is_finite()
+            && (0.0..=1.0).contains(&k.x)
+            && (-1.0..=1.0).contains(&k.y)
+            && (-1.0..=1.0).contains(&k.tension);
+        check!(
+            out,
+            !valid_coords,
+            "ir.lfo.curve_knot_range",
+            "{where_} curve knot {ki} out of range (x={}, y={}, tension={})",
+            k.x,
+            k.y,
+            k.tension
+        );
+        if let Some(px) = prev_x
+            && px.is_finite()
+            && k.x.is_finite()
+        {
+            check!(
+                out,
+                k.x < px,
+                "ir.lfo.curve_non_monotonic",
+                "{where_} curve knot {ki} x={} < previous x={px}",
+                k.x
+            );
+        }
+        prev_x = Some(k.x);
+    }
 }
 
 fn check_route(
@@ -954,5 +1009,87 @@ mod tests {
             ..Instrument::DEFAULT
         };
         assert!(validate(&with_slots).is_empty());
+    }
+
+    #[test]
+    fn validates_mseg_curve_lfo_invariants() {
+        use crate::{MAX_MSEG_KNOTS, MsegCurve, MsegKnot, MsegMode};
+
+        let mut valid_lfo = lfo();
+        valid_lfo.wave = Wave::Curve(MsegCurve::pluck());
+        let ok = Instrument {
+            samples: vec![sample()],
+            groups: vec![Group {
+                lfos: vec![valid_lfo],
+                zones: vec![zone(0)],
+                ..Group::DEFAULT
+            }],
+            ..Instrument::DEFAULT
+        };
+        assert!(validate(&ok).is_empty());
+
+        // Too few knots (len = 1)
+        let mut short_curve = MsegCurve::sine();
+        short_curve.len = 1;
+        let mut bad_short = lfo();
+        bad_short.wave = Wave::Curve(short_curve);
+        let diags = validate(&Instrument {
+            samples: vec![sample()],
+            groups: vec![Group {
+                lfos: vec![bad_short],
+                zones: vec![zone(0)],
+                ..Group::DEFAULT
+            }],
+            ..Instrument::DEFAULT
+        });
+        assert!(diags.iter().any(|d| d.feature == "ir.lfo.curve_knot_count"));
+
+        // Too many knots (len = MAX + 1)
+        let mut long_curve = MsegCurve::sine();
+        long_curve.len = (MAX_MSEG_KNOTS + 1) as u8;
+        let mut bad_long = lfo();
+        bad_long.wave = Wave::Curve(long_curve);
+        let diags = validate(&Instrument {
+            samples: vec![sample()],
+            groups: vec![Group {
+                lfos: vec![bad_long],
+                zones: vec![zone(0)],
+                ..Group::DEFAULT
+            }],
+            ..Instrument::DEFAULT
+        });
+        assert!(diags.iter().any(|d| d.feature == "ir.lfo.curve_knot_count"));
+
+        // Non-finite coordinate & non-monotonic x
+        let mut raw_curve = MsegCurve {
+            len: 3,
+            knots: [MsegKnot::default(); MAX_MSEG_KNOTS],
+        };
+        if let Some(k) = raw_curve.knots.get_mut(0) {
+            *k = MsegKnot::new(0.6, 0.0, 0.0, MsegMode::Linear);
+        }
+        if let Some(k) = raw_curve.knots.get_mut(1) {
+            *k = MsegKnot::new(0.3, f32::NAN, 0.0, MsegMode::Smooth);
+        }
+        if let Some(k) = raw_curve.knots.get_mut(2) {
+            *k = MsegKnot::new(1.0, 0.0, 0.0, MsegMode::Linear);
+        }
+        let mut bad_raw = lfo();
+        bad_raw.wave = Wave::Curve(raw_curve);
+        let diags = validate(&Instrument {
+            samples: vec![sample()],
+            groups: vec![Group {
+                lfos: vec![bad_raw],
+                zones: vec![zone(0)],
+                ..Group::DEFAULT
+            }],
+            ..Instrument::DEFAULT
+        });
+        assert!(diags.iter().any(|d| d.feature == "ir.lfo.curve_knot_range"));
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.feature == "ir.lfo.curve_non_monotonic")
+        );
     }
 }

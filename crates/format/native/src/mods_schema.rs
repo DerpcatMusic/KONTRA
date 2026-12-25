@@ -830,6 +830,141 @@ pub(crate) fn unmap_mod(m: &ir::Mod) -> ModSpec {
     }
 }
 
+/// Segment interpolation law for an inline MSEG LFO curve ([`ir::MsegMode`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MsegModeSpec {
+    Linear,
+    #[default]
+    Smooth,
+    #[serde(alias = "scurve")]
+    SCurve,
+    Hold,
+    Step,
+}
+
+/// One control point inside an inline MSEG LFO curve ([`ir::MsegKnot`]).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MsegKnotSpec {
+    pub x: f32,
+    pub y: f32,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub tension: f32,
+    #[serde(default)]
+    pub mode: MsegModeSpec,
+}
+
+impl Default for MsegKnotSpec {
+    fn default() -> Self {
+        Self {
+            x: 0.0,
+            y: 0.0,
+            tension: 0.0,
+            mode: MsegModeSpec::Linear,
+        }
+    }
+}
+
+/// Inline, `Copy` lossless TOML representation of [`ir::MsegCurve`].
+///
+/// Serializes as a compact variable-length array of only the active `len` knots
+/// while remaining `Copy` so [`LfoSpec`] and [`OscWaveSpec`] keep zero-alloc copies.
+#[derive(Clone, Copy, Debug)]
+pub struct MsegCurveSpec {
+    pub len: u8,
+    pub knots: [MsegKnotSpec; ir::MAX_MSEG_KNOTS],
+}
+
+impl MsegCurveSpec {
+    #[must_use]
+    pub fn as_slice(&self) -> &[MsegKnotSpec] {
+        let count = usize::from(self.len).min(ir::MAX_MSEG_KNOTS);
+        self.knots.get(..count).unwrap_or(&[])
+    }
+}
+
+impl PartialEq for MsegCurveSpec {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Serialize for MsegCurveSpec {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.as_slice().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for MsegCurveSpec {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let items = Vec::<MsegKnotSpec>::deserialize(deserializer)?;
+        if !(2..=ir::MAX_MSEG_KNOTS).contains(&items.len()) {
+            return Err(serde::de::Error::custom(format!(
+                "MSEG curve must contain 2..={} knots (got {})",
+                ir::MAX_MSEG_KNOTS,
+                items.len()
+            )));
+        }
+        let mut knots = [MsegKnotSpec::default(); ir::MAX_MSEG_KNOTS];
+        for (dst, src) in knots.iter_mut().zip(items.iter().copied()) {
+            *dst = src;
+        }
+        Ok(Self {
+            len: items.len() as u8,
+            knots,
+        })
+    }
+}
+
+pub(crate) const fn map_mseg_mode(m: MsegModeSpec) -> ir::MsegMode {
+    match m {
+        MsegModeSpec::Linear => ir::MsegMode::Linear,
+        MsegModeSpec::Smooth => ir::MsegMode::Smooth,
+        MsegModeSpec::SCurve => ir::MsegMode::SCurve,
+        MsegModeSpec::Hold => ir::MsegMode::Hold,
+        MsegModeSpec::Step => ir::MsegMode::Step,
+    }
+}
+
+pub(crate) const fn unmap_mseg_mode(m: ir::MsegMode) -> MsegModeSpec {
+    match m {
+        ir::MsegMode::Linear => MsegModeSpec::Linear,
+        ir::MsegMode::Smooth => MsegModeSpec::Smooth,
+        ir::MsegMode::SCurve => MsegModeSpec::SCurve,
+        ir::MsegMode::Hold => MsegModeSpec::Hold,
+        ir::MsegMode::Step => MsegModeSpec::Step,
+    }
+}
+
+pub(crate) fn map_mseg_curve(c: MsegCurveSpec) -> ir::MsegCurve {
+    let mut knots = [ir::MsegKnot::default(); ir::MAX_MSEG_KNOTS];
+    let len = usize::from(c.len).min(ir::MAX_MSEG_KNOTS);
+    for (dst, src) in knots.iter_mut().zip(c.knots.iter().take(len)) {
+        *dst = ir::MsegKnot::new(src.x, src.y, src.tension, map_mseg_mode(src.mode));
+    }
+    ir::MsegCurve {
+        len: len as u8,
+        knots,
+    }
+}
+
+pub(crate) fn unmap_mseg_curve(c: ir::MsegCurve) -> MsegCurveSpec {
+    let mut knots = [MsegKnotSpec::default(); ir::MAX_MSEG_KNOTS];
+    let len = usize::from(c.len).min(ir::MAX_MSEG_KNOTS);
+    for (dst, src) in knots.iter_mut().zip(c.knots.iter().take(len)) {
+        *dst = MsegKnotSpec {
+            x: src.x,
+            y: src.y,
+            tension: src.tension,
+            mode: unmap_mseg_mode(src.mode),
+        };
+    }
+    MsegCurveSpec {
+        len: len as u8,
+        knots,
+    }
+}
+
 /// Clock reset/one-shot mode for [`LfoSpec`] ([`ir::Clock`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -854,7 +989,7 @@ pub struct LfoSpec {
     pub clock: ClockSpec,
 }
 
-pub(crate) const fn map_lfo(l: LfoSpec) -> ir::Lfo {
+pub(crate) fn map_lfo(l: LfoSpec) -> ir::Lfo {
     ir::Lfo {
         wave: map_wave(l.wave),
         rate: map_rate(l.rate),
@@ -869,7 +1004,7 @@ pub(crate) const fn map_lfo(l: LfoSpec) -> ir::Lfo {
     }
 }
 
-pub(crate) const fn unmap_lfo(l: ir::Lfo) -> LfoSpec {
+pub(crate) fn unmap_lfo(l: ir::Lfo) -> LfoSpec {
     LfoSpec {
         wave: unmap_wave(l.wave),
         rate: unmap_rate(l.rate),

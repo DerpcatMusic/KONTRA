@@ -449,7 +449,9 @@ impl Group {
                     ir::Wave::Square { width } => OscWave::Square { width },
                     ir::Wave::Triangle => OscWave::Triangle,
                     ir::Wave::Random => OscWave::Noise,
-                    ir::Wave::Multi { .. } | ir::Wave::Chaos { .. } => OscWave::Sine,
+                    ir::Wave::Multi { .. } | ir::Wave::Chaos { .. } | ir::Wave::Curve(_) => {
+                        OscWave::Sine
+                    }
                 };
                 (
                     Some((Oscillator::new(ow, phase), finite(tune_semitones))),
@@ -1160,7 +1162,7 @@ impl Group {
                 ir::Wave::Saw | ir::Wave::Ramp => 3,
                 ir::Wave::Random => 4,
                 ir::Wave::Multi { .. } => 5,
-                ir::Wave::Chaos { .. } => 0,
+                ir::Wave::Chaos { .. } | ir::Wave::Curve(_) => 0,
             };
             return (1, sub);
         }

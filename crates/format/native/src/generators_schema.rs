@@ -5,6 +5,7 @@ use kontra_ir as ir;
 use serde::{Deserialize, Serialize};
 
 use crate::Error;
+use crate::mods_schema::{MsegCurveSpec, map_mseg_curve, unmap_mseg_curve};
 
 const fn default_half_f32() -> f32 {
     0.5
@@ -30,9 +31,10 @@ pub enum AttractorSpec {
     Rossler { a: f32, b: f32, c: f32 },
 }
 
-/// Complete waveform enum covering all 8 [`ir::Wave`] variants (v1-compatible).
+/// Complete waveform enum covering all 9 [`ir::Wave`] variants (v1-compatible).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "wave", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum OscWaveSpec {
     Sine,
     Saw,
@@ -56,9 +58,12 @@ pub enum OscWaveSpec {
         step: f32,
         scale: f32,
     },
+    Curve {
+        knots: MsegCurveSpec,
+    },
 }
 
-pub(crate) const fn map_wave(w: OscWaveSpec) -> ir::Wave {
+pub(crate) fn map_wave(w: OscWaveSpec) -> ir::Wave {
     match w {
         OscWaveSpec::Sine => ir::Wave::Sine,
         OscWaveSpec::Saw => ir::Wave::Saw,
@@ -89,10 +94,11 @@ pub(crate) const fn map_wave(w: OscWaveSpec) -> ir::Wave {
             step,
             scale,
         },
+        OscWaveSpec::Curve { knots } => ir::Wave::Curve(map_mseg_curve(knots)),
     }
 }
 
-pub(crate) const fn unmap_wave(w: ir::Wave) -> OscWaveSpec {
+pub(crate) fn unmap_wave(w: ir::Wave) -> OscWaveSpec {
     match w {
         ir::Wave::Sine => OscWaveSpec::Sine,
         ir::Wave::Saw => OscWaveSpec::Saw,
@@ -122,6 +128,9 @@ pub(crate) const fn unmap_wave(w: ir::Wave) -> OscWaveSpec {
             },
             step,
             scale,
+        },
+        ir::Wave::Curve(curve) => OscWaveSpec::Curve {
+            knots: unmap_mseg_curve(curve),
         },
     }
 }
@@ -432,6 +441,7 @@ const fn unmap_warp(w: ir::Warp) -> WarpSpec {
 /// Declarative group generator descriptor covering all 16 [`ir::Generator`] variants.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum GeneratorSpec {
     Pcm {
         sample: String,

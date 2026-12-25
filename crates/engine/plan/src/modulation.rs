@@ -799,6 +799,7 @@ pub fn lfo_at(l: &ir::Lfo, t: f32, held: f32, seed: u32, hz: f32) -> f32 {
                 .sum::<f32>();
             if normalize { y / sum.max(1.0) } else { y }
         }
+        ir::Wave::Curve(ref curve) => curve.eval(p),
     };
     let fade = if l.fade_ms > 0.0 {
         crate::par_laws::LFO_FADE_IN.eval_unclamped((held * 1000.0 / l.fade_ms).min(1.0))
@@ -2488,5 +2489,44 @@ mod tests {
             idx.timed_target_bits(&g, false, false),
             timed_target_bits(&g, false, false)
         );
+    }
+
+    #[test]
+    fn lfo_at_evaluates_mseg_curve_with_phase_and_fade() {
+        let curve = ir::MsegCurve::from_knots(&[
+            ir::MsegKnot::new(0.0, -0.5, 0.4, ir::MsegMode::Smooth),
+            ir::MsegKnot::new(0.4, 0.9, -0.25, ir::MsegMode::SCurve),
+            ir::MsegKnot::new(0.75, -0.8, 0.0, ir::MsegMode::Hold),
+            ir::MsegKnot::new(1.0, 0.2, 0.0, ir::MsegMode::Linear),
+        ]);
+        let lfo = ir::Lfo {
+            wave: ir::Wave::Curve(curve),
+            rate: ir::Rate::Hz(2.0),
+            phase: 0.125,
+            fade_ms: 0.0,
+            clock: ir::Clock::Voice,
+        };
+        for step in 0..40 {
+            let held = step as f32 * 0.0125;
+            let got = lfo_at(&lfo, held, held, 0, 2.0);
+            let p = (0.125 + 2.0 * held).rem_euclid(1.0);
+            let want = curve.eval(p);
+            assert!(
+                (got - want).abs() < 1e-5,
+                "held={held}: got={got}, want={want}"
+            );
+        }
+
+        // Fade-in scales curve cleanly from 0 at held=0 to full amplitude once faded in.
+        let mut faded = lfo;
+        faded.fade_ms = 200.0;
+        let at_zero = lfo_at(&faded, 0.0, 0.0, 0, 2.0);
+        assert!(
+            at_zero.abs() < 1e-6,
+            "fade_ms>0 at t=0 must be 0, got {at_zero}"
+        );
+        let after_fade = lfo_at(&faded, 0.5, 0.5, 0, 2.0);
+        let full = lfo_at(&lfo, 0.5, 0.5, 0, 2.0);
+        assert!((after_fade - full).abs() < 1e-5);
     }
 }

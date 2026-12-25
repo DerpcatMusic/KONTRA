@@ -620,6 +620,40 @@ impl Rack {
             }
             ir::Wave::Chaos { .. } => len,
             ir::Wave::Multi { .. } => 1,
+            ir::Wave::Curve(ref curve) => {
+                if c_lo.floor() != c_hi.floor() {
+                    return 1;
+                }
+                let knots = curve.as_slice();
+                let (Some(first), Some(last)) = (knots.first(), knots.last()) else {
+                    return len;
+                };
+                if knots.len() < 2 {
+                    return len;
+                }
+                let p0 = c_lo.rem_euclid(1.0) as f32;
+                let p1 = c_hi.rem_euclid(1.0) as f32;
+                if p0 > p1 || (p0 < first.x && p1 >= first.x) || (p0 <= last.x && p1 > last.x) {
+                    return 1;
+                }
+                let seg0 = curve.segment_at(p0);
+                let seg1 = curve.segment_at(p1);
+                if seg0 != seg1 {
+                    return 1;
+                }
+                match knots.get(seg0).map(|k| k.mode) {
+                    Some(ir::MsegMode::Hold | ir::MsegMode::Step) => len,
+                    Some(ir::MsegMode::Linear) => {
+                        if t.table.len() <= 2 {
+                            len
+                        } else {
+                            let bins = (c1 - c0) * (t.table.len() - 1) as f64;
+                            if bins <= 1.0 { len } else { 1 }
+                        }
+                    }
+                    Some(ir::MsegMode::Smooth | ir::MsegMode::SCurve) | None => 1,
+                }
+            }
         }
     }
 

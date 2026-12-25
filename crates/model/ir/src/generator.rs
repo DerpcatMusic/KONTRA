@@ -127,6 +127,7 @@ pub struct VintageDacSpec {
 /// Unified voice sound generator: PCM samples, wavetables, real-time synth
 /// oscillators, physical models, granular clouds, and spectral/texture engines.
 #[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum Generator {
     /// Sample playback from [`crate::Instrument::samples`].
     Pcm {
