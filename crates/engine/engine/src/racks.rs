@@ -254,10 +254,7 @@ impl Engine {
         } else {
             0
         };
-        let mut saved_slots: [(usize, Box<[Option<ir::Effect>]>); 64] =
-            std::array::from_fn(|_| (0, Box::default()));
-        let mut saved_count = 0usize;
-        if parallel_mask != 0
+        let ran_parallel = parallel_mask != 0
             && pool::with_active_pool(|rt_pool| {
                 if rt_pool.workers() == 0 || pool::is_in_rt_worker() {
                     return false;
@@ -267,27 +264,23 @@ impl Engine {
                     parallel_mask,
                     pool::BUS_PARALLEL_THRESHOLD,
                     |_bi, bus| {
+                        if bus.mono
+                            && let Some(mix) = bus.mix.get_mut(..len)
+                        {
+                            for s in mix.iter_mut() {
+                                let m = 0.5 * (s[0] + s[1]);
+                                *s = [m, m];
+                            }
+                        }
                         bus.rack.follow(&live);
                         if let Some(mix) = bus.mix.get_mut(..len) {
                             bus.rack.process(mix, &mut [], live.tempo);
                         }
+                        bus.rack_preprocessed = true;
                     },
                 );
                 true
-            })
-        {
-            let mut bits = parallel_mask;
-            while bits != 0 {
-                let bi = bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                if let (Some(bus), Some(entry)) =
-                    (self.buses.get_mut(bi), saved_slots.get_mut(saved_count))
-                {
-                    *entry = (bi, std::mem::take(&mut bus.rack.slots));
-                    saved_count += 1;
-                }
-            }
-        }
+            });
         let buses = kontra_racks::graph::Buses {
             buses: &mut self.buses,
             live: &live,
@@ -297,9 +290,14 @@ impl Engine {
         if let Some(active) = stems.get_mut(..count) {
             graph.process(len, self.tempo, Some(buses), active);
         }
-        for (bi, slots) in saved_slots.iter_mut().take(saved_count) {
-            if let Some(bus) = self.buses.get_mut(*bi) {
-                bus.rack.slots = std::mem::take(slots);
+        if ran_parallel {
+            let mut bits = parallel_mask;
+            while bits != 0 {
+                let bi = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                if let Some(bus) = self.buses.get_mut(bi) {
+                    bus.rack_preprocessed = false;
+                }
             }
         }
         let mut all_buses_asleep = true;

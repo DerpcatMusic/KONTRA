@@ -187,6 +187,10 @@ pub struct BusState {
     /// Latency target every parallel bus is aligned to.
     latency_target: usize,
     delays: Option<OversamplingDelays>,
+    /// Set by parallel bus pre-processing so [`run`] skips repeating mono sum
+    /// and `bus.rack` processing while still keeping `bus.rack.slots` intact
+    /// for live `rack_latency` compensation.
+    pub rack_preprocessed: bool,
 }
 
 /// A stereo bus delay built on the shared `DelayLine` primitive, with a
@@ -391,6 +395,7 @@ impl BusState {
             compensate,
             latency_target: target,
             delays,
+            rack_preprocessed: false,
         }
     }
 
@@ -442,7 +447,9 @@ pub fn run(
     let Some((bus, later)) = rest.split_first_mut() else {
         return;
     };
-    if bus.mono
+    let preprocessed = std::mem::take(&mut bus.rack_preprocessed);
+    if !preprocessed
+        && bus.mono
         && let Some(mix) = bus.mix.get_mut(..len)
     {
         for s in mix.iter_mut() {
@@ -490,7 +497,7 @@ pub fn run(
     }
     bus.scales = scales;
     if let Some(mix) = bus.mix.get_mut(..len) {
-        if !has_pre_fx {
+        if !has_pre_fx && !preprocessed {
             bus.rack.follow(live);
         }
         if let Some(delays) = bus.delays {
@@ -500,8 +507,10 @@ pub fn run(
             bus.compensate
                 .set_delay(bus.latency_target.saturating_sub(active));
         }
-        bus.rack
-            .process_with_sidechain_buses(mix, earlier, taps, live.tempo);
+        if !preprocessed {
+            bus.rack
+                .process_with_sidechain_buses(mix, earlier, taps, live.tempo);
+        }
         bus.compensate.process(mix);
     }
     if bus.idle(len) {
@@ -1326,5 +1335,190 @@ mod tests {
             burst_key_peak > quiet_key_peak * 1.4,
             "Transient sidechain_bus=Some(0) must modulate bus 1 from bus 0: quiet={quiet_key_peak}, burst={burst_key_peak}"
         );
+    }
+
+    #[test]
+    fn parallel_preprocessed_oversampled_bus_preserves_latency_compensation() {
+        let rate = 48_000;
+        let delays = OversamplingDelays::measure(rate);
+        let shaper = ir::Effect {
+            kind: ir::EffectKind::Shaper(ir::Shaper {
+                pre_lowpass_hz: None,
+                curve: ir::DriveCurve::Soft(0.5),
+                lowpass_hz: None,
+                highpass_hz: None,
+                sections: ir::Sections::NONE,
+            }),
+            bypass: false,
+            output: 1.0,
+            dry: 0.0,
+        };
+        let latency = delays.latency(&shaper.kind) as usize;
+        assert!(latency > 0, "oversampled shaper must have non-zero latency");
+
+        let make_bus = |name: &str, inserts: Vec<Option<ir::Effect>>| plan::Bus {
+            name: name.into(),
+            gain: 1.0,
+            pan: 0.0,
+            inserts,
+            sends: Vec::new(),
+            to_main: true,
+            output: 0,
+            muted: false,
+            solo: false,
+            solo_safe: false,
+            enabled: true,
+            mono: false,
+            mods: Vec::new(),
+            blends: Vec::new(),
+            lfos: Vec::new(),
+        };
+        let mut plan = plan::Plan::new(Vec::new(), 4);
+        plan.buses = vec![
+            make_bus("Dry", Vec::new()),
+            make_bus("Shaper", vec![Some(shaper)]),
+        ];
+        let behaviour = kontra_behaviour::Behaviour::new(&plan);
+        let live = Live {
+            behaviour: &behaviour,
+            scripts: &[],
+            now: kontra_time::SampleTime(0),
+            seconds: 0.0,
+            tempo: 120.0,
+        };
+
+        let mut seq_buses = BusState::all(&plan, rate);
+        let mut par_buses = BusState::all(&plan, rate);
+        let len = 32usize;
+        for buses in [&mut seq_buses, &mut par_buses] {
+            buses[0].mix[0] = [0.5, -0.5];
+            buses[1].mix[0] = [0.5, -0.5];
+        }
+
+        // Sequential baseline
+        run(&mut seq_buses, 0, &live, &mut [], rate, len);
+        run(&mut seq_buses, 1, &live, &mut [], rate, len);
+
+        // Parallel worker pre-processing of bus 1 (`rack_preprocessed = true`)
+        {
+            let bus1 = &mut par_buses[1];
+            bus1.rack.follow(&live);
+            bus1.rack.process(&mut bus1.mix[..len], &mut [], live.tempo);
+            bus1.rack_preprocessed = true;
+        }
+        run(&mut par_buses, 0, &live, &mut [], rate, len);
+        run(&mut par_buses, 1, &live, &mut [], rate, len);
+
+        // Regression check for board#410: preprocessed oversampled bus must keep
+        // `compensate.delay == 0` (NOT `latency`), and dry bus must keep `latency`.
+        assert_eq!(par_buses[0].compensate.delay, latency);
+        assert_eq!(par_buses[1].compensate.delay, 0);
+        assert!(!par_buses[1].rack_preprocessed);
+        assert_eq!(&par_buses[0].mix[..len], &seq_buses[0].mix[..len]);
+        assert_eq!(&par_buses[1].mix[..len], &seq_buses[1].mix[..len]);
+
+        // Phase alignment check: peak arrival index on dry bus (delayed by `latency`)
+        // matches the oversampled shaper bus's group-delay peak within 1 sample.
+        let peak_idx = |buf: &[[f32; 2]]| {
+            buf.iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| a[0].abs().total_cmp(&b[0].abs()))
+                .map(|(i, _)| i)
+                .unwrap_or(0)
+        };
+        let dry_peak = peak_idx(&par_buses[0].mix[..len]);
+        let wet_peak = peak_idx(&par_buses[1].mix[..len]);
+        assert_eq!(dry_peak, latency);
+        assert!(
+            dry_peak.abs_diff(wet_peak) <= 1,
+            "dry_peak={dry_peak} vs wet_peak={wet_peak} (expected aligned at latency={latency})"
+        );
+    }
+
+    #[test]
+    fn kt22_bus_phase_invert_and_lr_swap_audio_proof() {
+        let rate = 48_000;
+        let len = 16usize;
+        let make_bus_with_invert = |phase: bool, swap: bool| {
+            // Matches Kontakt translator KT-22 layout: 8 script-addressable slots
+            // followed by the post-rack Invert stage at slot 8.
+            let mut inserts: Vec<Option<ir::Effect>> = vec![None; 8];
+            inserts.push(Some(ir::Effect {
+                kind: ir::EffectKind::Invert { phase, swap },
+                bypass: false,
+                output: 1.0,
+                dry: 0.0,
+            }));
+            plan::Bus {
+                name: "KT22".into(),
+                gain: 1.0,
+                pan: 0.0,
+                inserts,
+                sends: Vec::new(),
+                to_main: true,
+                output: 0,
+                muted: false,
+                solo: false,
+                solo_safe: false,
+                enabled: true,
+                mono: false,
+                mods: Vec::new(),
+                blends: Vec::new(),
+                lfos: Vec::new(),
+            }
+        };
+
+        let input: Vec<[f32; 2]> = (0..len)
+            .map(|i| [0.25 + 0.03 * i as f32, -0.4 + 0.02 * i as f32])
+            .collect();
+
+        let run_mode = |phase: bool, swap: bool| -> Vec<[f32; 2]> {
+            let mut plan = plan::Plan::new(Vec::new(), 4);
+            plan.buses = vec![make_bus_with_invert(phase, swap)];
+            let behaviour = kontra_behaviour::Behaviour::new(&plan);
+            let live = Live {
+                behaviour: &behaviour,
+                scripts: &[],
+                now: kontra_time::SampleTime(0),
+                seconds: 0.0,
+                tempo: 120.0,
+            };
+            let mut buses = BusState::all(&plan, rate);
+            // Settle fader/balance before measuring exact polarity and channel swap.
+            for _ in 0..8 {
+                buses[0].mix[..len].fill([0.0; 2]);
+                run(&mut buses, 0, &live, &mut [], rate, len);
+            }
+            buses[0].mix[..len].copy_from_slice(&input);
+            run(&mut buses, 0, &live, &mut [], rate, len);
+            buses[0].mix[..len].to_vec()
+        };
+
+        let inv = run_mode(true, false);
+        let swp = run_mode(false, true);
+        let both = run_mode(true, true);
+
+        for i in 0..len {
+            let [l, r] = input[i];
+            assert!(
+                (inv[i][0] - (-l)).abs() < 1e-6 && (inv[i][1] - (-r)).abs() < 1e-6,
+                "phase invert mismatch at {i}: got {:?}, want [{}, {}]",
+                inv[i],
+                -l,
+                -r
+            );
+            assert!(
+                (swp[i][0] - r).abs() < 1e-6 && (swp[i][1] - l).abs() < 1e-6,
+                "L/R swap mismatch at {i}: got {:?}, want [{r}, {l}]",
+                swp[i]
+            );
+            assert!(
+                (both[i][0] - (-r)).abs() < 1e-6 && (both[i][1] - (-l)).abs() < 1e-6,
+                "phase+swap mismatch at {i}: got {:?}, want [{}, {}]",
+                both[i],
+                -r,
+                -l
+            );
+        }
     }
 }

@@ -1,17 +1,30 @@
-//! Runtime-dispatched AVX2+FMA SIMD span kernels for 31-line Network,
+//! Runtime-dispatched portable SIMD span kernels for 31-line Network,
 //! Hadamard/FWHT, and Plate reverbs (re-exported via `simd::reverb`).
+//!
+//! Unified [`moose_simd::vectorize`] kernels compile for SSE2, SSE4.2,
+//! AVX2+FMA, and AVX-512 on `x86_64`, and NEON+FMA on `aarch64`.
 
+#[cfg(target_arch = "x86_64")]
 use super::detect_tier;
 #[cfg(target_arch = "x86_64")]
 use super::reverb::transpose8x8_avx2;
-use crate::flush_f32;
 #[cfg(target_arch = "x86_64")]
 use moose_simd::Tier;
 use moose_simd::{Vectorize, vectorize};
 
 // ---------------------------------------------------------------------------
-// 3. Network Reverb & Hadamard AVX2+FMA Span Kernels
+// 3. Network Reverb & Hadamard Portable SIMD Span Kernels
 // ---------------------------------------------------------------------------
+
+#[inline(always)]
+fn flush_branchless_f32(u: f32) -> f32 {
+    let a = u.abs();
+    if (1e-20..f32::INFINITY).contains(&a) {
+        u
+    } else {
+        0.0
+    }
+}
 
 /// Linearly blends `x0` and `x1` using `d = swing * depth + base` over `n <= 64` frames.
 #[inline]
@@ -23,57 +36,52 @@ pub fn network_lerp_span(
     out: &mut [f32; 64],
     n: usize,
 ) {
-    let n = n.min(64);
-    #[cfg(target_arch = "x86_64")]
-    if detect_tier() >= 2 {
-        // SAFETY: `detect_tier() >= 2` verified avx2 + fma at runtime.
-        unsafe { network_lerp_span_avx2(d, i, x0, x1, out, n) };
-        return;
+    struct Work<'a> {
+        d: &'a [f32; 64],
+        i: &'a [i32; 64],
+        x0: &'a [f32; 64],
+        x1: &'a [f32; 64],
+        out: &'a mut [f32; 64],
+        vecs: usize,
     }
-    for f in 0..n {
-        if let (Some(&df), Some(&iv), Some(&a), Some(&b), Some(o)) =
-            (d.get(f), i.get(f), x0.get(f), x1.get(f), out.get_mut(f))
-        {
-            let frac = df - iv as f32;
-            *o = (1.0 - frac) * a + frac * b;
+    impl Vectorize for Work<'_> {
+        type Output = ();
+        #[inline(always)]
+        fn run(self) {
+            let (dc, _) = self.d.as_chunks::<8>();
+            let (ic, _) = self.i.as_chunks::<8>();
+            let (x0c, _) = self.x0.as_chunks::<8>();
+            let (x1c, _) = self.x1.as_chunks::<8>();
+            let (oc, _) = self.out.as_chunks_mut::<8>();
+            for ((((dv, iv), a), b), o) in dc
+                .iter()
+                .zip(ic.iter())
+                .zip(x0c.iter())
+                .zip(x1c.iter())
+                .zip(oc.iter_mut())
+                .take(self.vecs)
+            {
+                for k in 0..8 {
+                    let frac = dv[k].algebraic_sub(iv[k] as f32);
+                    o[k] = frac
+                        .algebraic_mul(b[k].algebraic_sub(a[k]))
+                        .algebraic_add(a[k]);
+                }
+            }
         }
     }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-fn network_lerp_span_avx2(
-    d: &[f32; 64],
-    i: &[i32; 64],
-    x0: &[f32; 64],
-    x1: &[f32; 64],
-    out: &mut [f32; 64],
-    n: usize,
-) {
-    use std::arch::x86_64::{__m256, __m256i, _mm256_cvtepi32_ps, _mm256_fmadd_ps, _mm256_sub_ps};
-    let vecs = n.div_ceil(8);
-    let (dc, _) = d.as_chunks::<8>();
-    let (ic, _) = i.as_chunks::<8>();
-    let (x0c, _) = x0.as_chunks::<8>();
-    let (x1c, _) = x1.as_chunks::<8>();
-    let (oc, _) = out.as_chunks_mut::<8>();
-    for ((((dv, iv), a), b), o) in dc
-        .iter()
-        .zip(ic.iter())
-        .zip(x0c.iter())
-        .zip(x1c.iter())
-        .zip(oc.iter_mut())
-        .take(vecs)
-    {
-        // SAFETY: `[f32; 8]`/`[i32; 8]` and `__m256`/`__m256i` have identical 32-byte layout.
-        let vd: __m256 = unsafe { std::mem::transmute(*dv) };
-        let vi: __m256i = unsafe { std::mem::transmute(*iv) };
-        let va: __m256 = unsafe { std::mem::transmute(*a) };
-        let vb: __m256 = unsafe { std::mem::transmute(*b) };
-        let frac = _mm256_sub_ps(vd, _mm256_cvtepi32_ps(vi));
-        let res = _mm256_fmadd_ps(frac, _mm256_sub_ps(vb, va), va);
-        *o = unsafe { std::mem::transmute::<__m256, [f32; 8]>(res) };
+    let n = n.min(64);
+    if n == 0 {
+        return;
     }
+    vectorize(Work {
+        d,
+        i,
+        x0,
+        x1,
+        out,
+        vecs: n.div_ceil(8),
+    });
 }
 
 /// 8-line parallel one-pole damping across `n <= 64` frames:
@@ -93,15 +101,39 @@ pub fn network_damp8(
         unsafe { network_damp8_avx2(held, a, b, reads, n) };
         return;
     }
-    for f in 0..n {
-        for c in 0..8 {
-            if let Some(r) = reads[c].get_mut(f) {
-                let h = *r * a[c] + b[c] * held[c];
-                held[c] = h;
-                *r = h;
+    struct Work<'a> {
+        held: &'a mut [f32; 8],
+        a: [f32; 8],
+        b: [f32; 8],
+        reads: &'a mut [[f32; 64]; 8],
+        n: usize,
+    }
+    impl Vectorize for Work<'_> {
+        type Output = ();
+        #[inline(always)]
+        fn run(self) {
+            let mut h = *self.held;
+            let (a, b) = (self.a, self.b);
+            for f in 0..self.n {
+                for c in 0..8 {
+                    let r = self.reads[c][f];
+                    let next = r
+                        .algebraic_mul(a[c])
+                        .algebraic_add(b[c].algebraic_mul(h[c]));
+                    h[c] = next;
+                    self.reads[c][f] = next;
+                }
             }
+            *self.held = h;
         }
     }
+    vectorize(Work {
+        held,
+        a,
+        b,
+        reads,
+        n,
+    });
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -162,17 +194,14 @@ fn network_damp8_avx2(
                 *reads[c].as_mut_ptr().add(f) = out[c];
             }
         }
+        *held = std::mem::transmute::<__m256, [f32; 8]>(vh);
     }
-    *held = unsafe { std::mem::transmute::<__m256, [f32; 8]>(vh) };
 }
 
-/// In-place unnormalised 32-point Walsh-Hadamard transform over `n <= 64` frames.
+/// 32-point in-place Walsh-Hadamard transform across `n <= 64` frames
+/// (vectorized across frames via `moose_simd::vectorize`).
 #[inline]
 pub fn hadamard32_span(t: &mut [[f32; 64]; 32], n: usize) {
-    let n = n.min(64);
-    if n == 0 {
-        return;
-    }
     struct Work<'a> {
         t: &'a mut [[f32; 64]; 32],
         n: usize,
@@ -214,110 +243,101 @@ pub fn network_feedback_span(
     half: f32,
     n: usize,
 ) -> f32 {
-    let n = n.min(64);
-    #[cfg(target_arch = "x86_64")]
-    if detect_tier() >= 2 {
-        // SAFETY: `detect_tier() >= 2` verified avx2 + fma at runtime.
-        return unsafe { network_feedback_span_avx2(sum, t_row, out, mean, half, n) };
+    struct Work<'a> {
+        sum: &'a [f32; 64],
+        t_row: &'a [f32; 64],
+        out: &'a mut [f32; 64],
+        mean: f32,
+        half: f32,
+        n: usize,
     }
-    let mut peak = 0.0f32;
-    for (o, (&s, &t)) in out.iter_mut().zip(sum.iter().zip(t_row.iter())).take(n) {
-        let u = flush_f32(mean * s + half * t);
-        peak = peak.max(u.abs());
-        *o = u;
-    }
-    peak
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-fn network_feedback_span_avx2(
-    sum: &[f32; 64],
-    t_row: &[f32; 64],
-    out: &mut [f32; 64],
-    mean: f32,
-    half: f32,
-    n: usize,
-) -> f32 {
-    use std::arch::x86_64::{
-        __m256, _CMP_GE_OQ, _CMP_LT_OQ, _mm256_and_ps, _mm256_castsi256_ps, _mm256_cmp_ps,
-        _mm256_fmadd_ps, _mm256_max_ps, _mm256_mul_ps, _mm256_set1_epi32, _mm256_set1_ps,
-        _mm256_setzero_ps,
-    };
-    let vecs = n.div_ceil(8);
-    let v_mean = _mm256_set1_ps(mean);
-    let v_half = _mm256_set1_ps(half);
-    let v_abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFF_FFFF));
-    let v_thresh = _mm256_set1_ps(1e-20);
-    let v_inf = _mm256_set1_ps(f32::INFINITY);
-    let mut v_peak = _mm256_setzero_ps();
-    let (sc, _) = sum.as_chunks::<8>();
-    let (tc, _) = t_row.as_chunks::<8>();
-    let (oc, _) = out.as_chunks_mut::<8>();
-    for (k, ((sv, tv), ov)) in sc
-        .iter()
-        .zip(tc.iter())
-        .zip(oc.iter_mut())
-        .take(vecs)
-        .enumerate()
-    {
-        // SAFETY: `[f32; 8]` and `__m256` have identical 32-byte layout.
-        let vs: __m256 = unsafe { std::mem::transmute(*sv) };
-        let vt: __m256 = unsafe { std::mem::transmute(*tv) };
-        let vu_raw = _mm256_fmadd_ps(v_half, vt, _mm256_mul_ps(v_mean, vs));
-        let vabs = _mm256_and_ps(vu_raw, v_abs_mask);
-        let vkeep = _mm256_and_ps(
-            _mm256_cmp_ps::<_CMP_GE_OQ>(vabs, v_thresh),
-            _mm256_cmp_ps::<_CMP_LT_OQ>(vabs, v_inf),
-        );
-        let vu = _mm256_and_ps(vu_raw, vkeep);
-        let arr: [f32; 8] = unsafe { std::mem::transmute(vu) };
-        *ov = arr;
-        if (k + 1) * 8 <= n {
-            v_peak = _mm256_max_ps(v_peak, _mm256_and_ps(vabs, vkeep));
-        } else {
-            let rem = n - k * 8;
-            let mut tail = [0.0f32; 8];
-            for (d, &s) in tail.iter_mut().zip(arr.iter()).take(rem) {
-                *d = s.abs();
+    impl Vectorize for Work<'_> {
+        type Output = f32;
+        #[inline(always)]
+        fn run(self) -> f32 {
+            let vecs = self.n.div_ceil(8);
+            let mut v_peak = [0.0f32; 8];
+            let (sc, _) = self.sum.as_chunks::<8>();
+            let (tc, _) = self.t_row.as_chunks::<8>();
+            let (oc, _) = self.out.as_chunks_mut::<8>();
+            for (k, ((sv, tv), ov)) in sc
+                .iter()
+                .zip(tc.iter())
+                .zip(oc.iter_mut())
+                .take(vecs)
+                .enumerate()
+            {
+                let mut res = [0.0f32; 8];
+                for j in 0..8 {
+                    let raw = self
+                        .half
+                        .algebraic_mul(tv[j])
+                        .algebraic_add(self.mean.algebraic_mul(sv[j]));
+                    res[j] = flush_branchless_f32(raw);
+                }
+                *ov = res;
+                if (k + 1) * 8 <= self.n {
+                    for j in 0..8 {
+                        let a = res[j].abs();
+                        v_peak[j] = if a > v_peak[j] { a } else { v_peak[j] };
+                    }
+                } else {
+                    let rem = self.n - k * 8;
+                    for j in 0..rem {
+                        let a = res[j].abs();
+                        v_peak[j] = if a > v_peak[j] { a } else { v_peak[j] };
+                    }
+                }
             }
-            let vt_peak: __m256 = unsafe { std::mem::transmute(tail) };
-            v_peak = _mm256_max_ps(v_peak, vt_peak);
+            v_peak.into_iter().fold(0.0f32, f32::max)
         }
     }
-    let p: [f32; 8] = unsafe { std::mem::transmute(v_peak) };
-    p.into_iter().fold(0.0f32, f32::max)
+    let n = n.min(64);
+    if n == 0 {
+        return 0.0;
+    }
+    vectorize(Work {
+        sum,
+        t_row,
+        out,
+        mean,
+        half,
+        n,
+    })
 }
 
 /// Accumulates `acc[f] += gain * line[f]` for `f in 0..n` (`n <= 64`).
 #[inline]
 pub fn network_taps_accum(acc: &mut [f32; 64], line: &[f32; 64], gain: f32, n: usize) {
+    struct Work<'a> {
+        acc: &'a mut [f32; 64],
+        line: &'a [f32; 64],
+        gain: f32,
+        vecs: usize,
+    }
+    impl Vectorize for Work<'_> {
+        type Output = ();
+        #[inline(always)]
+        fn run(self) {
+            let (ac, _) = self.acc.as_chunks_mut::<8>();
+            let (lc, _) = self.line.as_chunks::<8>();
+            for (av, lv) in ac.iter_mut().zip(lc.iter()).take(self.vecs) {
+                for j in 0..8 {
+                    av[j] = self.gain.algebraic_mul(lv[j]).algebraic_add(av[j]);
+                }
+            }
+        }
+    }
     let n = n.min(64);
-    #[cfg(target_arch = "x86_64")]
-    if detect_tier() >= 2 {
-        // SAFETY: `detect_tier() >= 2` verified avx2 + fma at runtime.
-        unsafe { network_taps_accum_avx2(acc, line, gain, n) };
+    if n == 0 {
         return;
     }
-    for (a, &v) in acc.iter_mut().zip(line.iter()).take(n) {
-        *a += gain * v;
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-fn network_taps_accum_avx2(acc: &mut [f32; 64], line: &[f32; 64], gain: f32, n: usize) {
-    use std::arch::x86_64::{__m256, _mm256_fmadd_ps, _mm256_set1_ps};
-    let vecs = n.div_ceil(8);
-    let vg = _mm256_set1_ps(gain);
-    let (ac, _) = acc.as_chunks_mut::<8>();
-    let (lc, _) = line.as_chunks::<8>();
-    for (av, lv) in ac.iter_mut().zip(lc.iter()).take(vecs) {
-        // SAFETY: `[f32; 8]` and `__m256` have identical 32-byte layout.
-        let va: __m256 = unsafe { std::mem::transmute(*av) };
-        let vl: __m256 = unsafe { std::mem::transmute(*lv) };
-        *av = unsafe { std::mem::transmute::<__m256, [f32; 8]>(_mm256_fmadd_ps(vg, vl, va)) };
-    }
+    vectorize(Work {
+        acc,
+        line,
+        gain,
+        vecs: n.div_ceil(8),
+    });
 }
 
 /// Computes the 3 coupled allpass-unit ring writes (`out_v[0..3]`) and updates
@@ -334,124 +354,96 @@ pub fn network_unit_ahead(
     r: f32,
     out_v: &mut [[f32; 64]; 3],
 ) -> f32 {
-    let n = x.len().min(64);
-    #[cfg(target_arch = "x86_64")]
-    if detect_tier() >= 2 {
-        // SAFETY: `detect_tier() >= 2` verified avx2 + fma at runtime.
-        return unsafe { network_unit_ahead_avx2(z0, z1, z2, x, cols, q, r, out_v, n) };
+    struct Work<'a> {
+        z0: &'a [f32; 64],
+        z1: &'a [f32; 64],
+        z2: &'a [f32; 64],
+        x: &'a mut [f32],
+        cols: &'a [[f32; 4]; 3],
+        q: f32,
+        r: f32,
+        out_v: &'a mut [[f32; 64]; 3],
+        n: usize,
     }
-    let mut peak = 0.0f32;
-    for (ov, &[a, b, c, e]) in out_v.iter_mut().zip(cols.iter()) {
-        for (v, (((&s0, &s1), &s2), &xv)) in ov
-            .iter_mut()
-            .zip(z0.iter().zip(z1.iter()).zip(z2.iter()).zip(x.iter()))
-            .take(n)
-        {
-            let val = flush_f32(a * s0 + b * s1 + c * s2 + e * xv);
-            peak = peak.max(val.abs());
-            *v = val;
-        }
-    }
-    for (xv, &s0) in x.iter_mut().zip(z0.iter()).take(n) {
-        *xv = *xv * q + s0 * r;
-    }
-    peak
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-#[allow(clippy::too_many_arguments)]
-fn network_unit_ahead_avx2(
-    z0: &[f32; 64],
-    z1: &[f32; 64],
-    z2: &[f32; 64],
-    x: &mut [f32],
-    cols: &[[f32; 4]; 3],
-    q: f32,
-    r: f32,
-    out_v: &mut [[f32; 64]; 3],
-    n: usize,
-) -> f32 {
-    use std::arch::x86_64::{
-        __m256, _CMP_GE_OQ, _CMP_LT_OQ, _mm256_and_ps, _mm256_castsi256_ps, _mm256_cmp_ps,
-        _mm256_fmadd_ps, _mm256_max_ps, _mm256_mul_ps, _mm256_set1_epi32, _mm256_set1_ps,
-        _mm256_setzero_ps,
-    };
-    let mut x_pad = [0.0f32; 64];
-    if let (Some(dst), Some(src)) = (x_pad.get_mut(..n), x.get(..n)) {
-        dst.copy_from_slice(src);
-    }
-    let vecs = n.div_ceil(8);
-    let v_abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFF_FFFF));
-    let v_thresh = _mm256_set1_ps(1e-20);
-    let v_inf = _mm256_set1_ps(f32::INFINITY);
-    let mut v_peak = _mm256_setzero_ps();
-
-    let (z0c, _) = z0.as_chunks::<8>();
-    let (z1c, _) = z1.as_chunks::<8>();
-    let (z2c, _) = z2.as_chunks::<8>();
-    let (xc, _) = x_pad.as_chunks::<8>();
-
-    for (ov, &[a, b, c, e]) in out_v.iter_mut().zip(cols.iter()) {
-        let va = _mm256_set1_ps(a);
-        let vb = _mm256_set1_ps(b);
-        let vc = _mm256_set1_ps(c);
-        let ve = _mm256_set1_ps(e);
-        let (ovc, _) = ov.as_chunks_mut::<8>();
-        for (k, (o, (((s0, s1), s2), xv))) in ovc
-            .iter_mut()
-            .zip(z0c.iter().zip(z1c.iter()).zip(z2c.iter()).zip(xc.iter()))
-            .take(vecs)
-            .enumerate()
-        {
-            // SAFETY: `[f32; 8]` and `__m256` have identical 32-byte layout.
-            let v0: __m256 = unsafe { std::mem::transmute(*s0) };
-            let v1: __m256 = unsafe { std::mem::transmute(*s1) };
-            let v2: __m256 = unsafe { std::mem::transmute(*s2) };
-            let vx: __m256 = unsafe { std::mem::transmute(*xv) };
-            let acc = _mm256_fmadd_ps(
-                ve,
-                vx,
-                _mm256_fmadd_ps(vc, v2, _mm256_fmadd_ps(vb, v1, _mm256_mul_ps(va, v0))),
-            );
-            let vabs = _mm256_and_ps(acc, v_abs_mask);
-            let vkeep = _mm256_and_ps(
-                _mm256_cmp_ps::<_CMP_GE_OQ>(vabs, v_thresh),
-                _mm256_cmp_ps::<_CMP_LT_OQ>(vabs, v_inf),
-            );
-            let vf = _mm256_and_ps(acc, vkeep);
-            let arr: [f32; 8] = unsafe { std::mem::transmute(vf) };
-            *o = arr;
-            if (k + 1) * 8 <= n {
-                v_peak = _mm256_max_ps(v_peak, _mm256_and_ps(vabs, vkeep));
-            } else {
-                let rem = n - k * 8;
-                let mut tail = [0.0f32; 8];
-                for (d, &s) in tail.iter_mut().zip(arr.iter()).take(rem) {
-                    *d = s.abs();
-                }
-                let vt_peak: __m256 = unsafe { std::mem::transmute(tail) };
-                v_peak = _mm256_max_ps(v_peak, vt_peak);
+    impl Vectorize for Work<'_> {
+        type Output = f32;
+        #[inline(always)]
+        fn run(self) -> f32 {
+            let mut x_pad = [0.0f32; 64];
+            if let (Some(dst), Some(src)) = (x_pad.get_mut(..self.n), self.x.get(..self.n)) {
+                dst.copy_from_slice(src);
             }
+            let vecs = self.n.div_ceil(8);
+            let mut v_peak = [0.0f32; 8];
+            let (z0c, _) = self.z0.as_chunks::<8>();
+            let (z1c, _) = self.z1.as_chunks::<8>();
+            let (z2c, _) = self.z2.as_chunks::<8>();
+            let (xc, _) = x_pad.as_chunks::<8>();
+
+            for (ov, &[a, b, c, e]) in self.out_v.iter_mut().zip(self.cols.iter()) {
+                let (ovc, _) = ov.as_chunks_mut::<8>();
+                for (k, (o, (((s0, s1), s2), xv))) in ovc
+                    .iter_mut()
+                    .zip(z0c.iter().zip(z1c.iter()).zip(z2c.iter()).zip(xc.iter()))
+                    .take(vecs)
+                    .enumerate()
+                {
+                    let mut res = [0.0f32; 8];
+                    for j in 0..8 {
+                        let raw = e.algebraic_mul(xv[j]).algebraic_add(
+                            c.algebraic_mul(s2[j]).algebraic_add(
+                                b.algebraic_mul(s1[j]).algebraic_add(a.algebraic_mul(s0[j])),
+                            ),
+                        );
+                        res[j] = flush_branchless_f32(raw);
+                    }
+                    *o = res;
+                    if (k + 1) * 8 <= self.n {
+                        for j in 0..8 {
+                            let av = res[j].abs();
+                            v_peak[j] = if av > v_peak[j] { av } else { v_peak[j] };
+                        }
+                    } else {
+                        let rem = self.n - k * 8;
+                        for j in 0..rem {
+                            let av = res[j].abs();
+                            v_peak[j] = if av > v_peak[j] { av } else { v_peak[j] };
+                        }
+                    }
+                }
+            }
+
+            let mut x_out = [0.0f32; 64];
+            let (xoc, _) = x_out.as_chunks_mut::<8>();
+            for ((xo, xv), s0) in xoc.iter_mut().zip(xc.iter()).zip(z0c.iter()).take(vecs) {
+                for j in 0..8 {
+                    xo[j] = self
+                        .r
+                        .algebraic_mul(s0[j])
+                        .algebraic_add(self.q.algebraic_mul(xv[j]));
+                }
+            }
+            if let (Some(dst), Some(src)) = (self.x.get_mut(..self.n), x_out.get(..self.n)) {
+                dst.copy_from_slice(src);
+            }
+            v_peak.into_iter().fold(0.0f32, f32::max)
         }
     }
-
-    let vq = _mm256_set1_ps(q);
-    let vr = _mm256_set1_ps(r);
-    let mut x_out = [0.0f32; 64];
-    let (xoc, _) = x_out.as_chunks_mut::<8>();
-    for ((xo, xv), s0) in xoc.iter_mut().zip(xc.iter()).zip(z0c.iter()).take(vecs) {
-        let vx: __m256 = unsafe { std::mem::transmute(*xv) };
-        let v0: __m256 = unsafe { std::mem::transmute(*s0) };
-        let res = _mm256_fmadd_ps(vr, v0, _mm256_mul_ps(vq, vx));
-        *xo = unsafe { std::mem::transmute::<__m256, [f32; 8]>(res) };
+    let n = x.len().min(64);
+    if n == 0 {
+        return 0.0;
     }
-    if let (Some(dst), Some(src)) = (x.get_mut(..n), x_out.get(..n)) {
-        dst.copy_from_slice(src);
-    }
-
-    let p: [f32; 8] = unsafe { std::mem::transmute(v_peak) };
-    p.into_iter().fold(0.0f32, f32::max)
+    vectorize(Work {
+        z0,
+        z1,
+        z2,
+        x,
+        cols,
+        q,
+        r,
+        out_v,
+        n,
+    })
 }
 
 #[inline(always)]
@@ -516,36 +508,37 @@ fn fwht_inplace_inner(y: &mut [f32]) {
                 y[i + 24] = a1.algebraic_sub(a3);
             }
         }
-        _ => {
-            let mut h = 1;
-            while h < y.len() {
-                for pair in y.chunks_exact_mut(2 * h) {
-                    let (a, b) = pair.split_at_mut(h);
-                    for (av, bv) in a.iter_mut().zip(b.iter_mut()) {
-                        (*av, *bv) = (*av + *bv, *av - *bv);
+        len => {
+            let mut h = 1usize;
+            while h < len {
+                for chunk in y.chunks_exact_mut(h * 2) {
+                    let (a, b) = chunk.split_at_mut(h);
+                    for (x, z) in a.iter_mut().zip(b.iter_mut()) {
+                        let u = *x;
+                        let v = *z;
+                        *x = u.algebraic_add(v);
+                        *z = u.algebraic_sub(v);
                     }
                 }
-                h *= 2;
+                h <<= 1;
             }
         }
     }
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-fn fwht_inplace_avx2_auto(y: &mut [f32]) {
+#[target_feature(enable = "avx2")]
+fn fwht_inplace_avx2(y: &mut [f32]) {
     fwht_inplace_inner(y);
 }
 
-/// Unnormalised fast Walsh-Hadamard transform in place (accelerated for 8, 16, 32).
+/// In-place unnormalized Walsh-Hadamard transform (power-of-two `y.len()`).
 #[inline]
 pub fn fwht_inplace(y: &mut [f32]) {
-    // 8-lane butterflies map cleanly to 256-bit YMM; capping x86_64 dispatch at
-    // `avx2,fma` avoids AVX-512 EVEX shuffle overhead measured at +11% on Zen 4.
     #[cfg(target_arch = "x86_64")]
     if moose_simd::tier() >= Tier::Avx2 {
-        // SAFETY: `moose_simd::tier() >= Tier::Avx2` verified AVX2+FMA at runtime.
-        unsafe { fwht_inplace_avx2_auto(y) };
+        // SAFETY: `tier() >= Tier::Avx2` verified avx2 at runtime.
+        unsafe { fwht_inplace_avx2(y) };
         return;
     }
     struct Work<'a>(&'a mut [f32]);
@@ -560,7 +553,8 @@ pub fn fwht_inplace(y: &mut [f32]) {
 }
 
 /// Fused 16-line low-shelf + uniform high-shelf + per-line gain + 16-point
-/// unnormalised Walsh-Hadamard transform (2x `__m256` AVX2+FMA with scalar fallback).
+/// unnormalised Walsh-Hadamard transform (AVX2+FMA on `x86_64`, unified
+/// `moose_simd::vectorize` NEON+FMA on `aarch64` / SSE elsewhere).
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub fn plate_shelves_gain_fwht16(
@@ -588,23 +582,58 @@ pub fn plate_shelves_gain_fwht16(
         }
         return;
     }
-    for i in 0..16 {
-        let x = y[i];
-        let ly = low_b0[i]
-            .algebraic_mul(x)
-            .algebraic_add(low_b1[i].algebraic_mul(low_x1[i]))
-            .algebraic_sub(low_a1[i].algebraic_mul(low_y1[i]));
-        low_x1[i] = x;
-        low_y1[i] = ly;
-        let hy = high_b0
-            .algebraic_mul(ly)
-            .algebraic_add(high_b1.algebraic_mul(high_x1[i]))
-            .algebraic_sub(high_a1.algebraic_mul(high_y1[i]));
-        high_x1[i] = ly;
-        high_y1[i] = hy;
-        y[i] = hy.algebraic_mul(gain[i]);
+    struct Work<'a> {
+        y: &'a mut [f32; 16],
+        low_b0: &'a [f32; 16],
+        low_b1: &'a [f32; 16],
+        low_a1: &'a [f32; 16],
+        low_x1: &'a mut [f32; 16],
+        low_y1: &'a mut [f32; 16],
+        high_b0: f32,
+        high_b1: f32,
+        high_a1: f32,
+        high_x1: &'a mut [f32; 16],
+        high_y1: &'a mut [f32; 16],
+        gain: &'a [f32; 16],
     }
-    fwht_inplace(y);
+    impl Vectorize for Work<'_> {
+        type Output = ();
+        #[inline(always)]
+        fn run(self) {
+            for i in 0..16 {
+                let x = self.y[i];
+                let ly = self.low_b0[i]
+                    .algebraic_mul(x)
+                    .algebraic_add(self.low_b1[i].algebraic_mul(self.low_x1[i]))
+                    .algebraic_sub(self.low_a1[i].algebraic_mul(self.low_y1[i]));
+                self.low_x1[i] = x;
+                self.low_y1[i] = ly;
+                let hy = self
+                    .high_b0
+                    .algebraic_mul(ly)
+                    .algebraic_add(self.high_b1.algebraic_mul(self.high_x1[i]))
+                    .algebraic_sub(self.high_a1.algebraic_mul(self.high_y1[i]));
+                self.high_x1[i] = ly;
+                self.high_y1[i] = hy;
+                self.y[i] = hy.algebraic_mul(self.gain[i]);
+            }
+            fwht_inplace_inner(self.y);
+        }
+    }
+    vectorize(Work {
+        y,
+        low_b0,
+        low_b1,
+        low_a1,
+        low_x1,
+        low_y1,
+        high_b0,
+        high_b1,
+        high_a1,
+        high_x1,
+        high_y1,
+        gain,
+    });
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -675,5 +704,180 @@ fn plate_shelves_gain_fwht16_avx2(
         let v1 = _mm256_sub_ps(halves[0], halves[1]);
         _mm256_storeu_ps(y.as_mut_ptr(), v0);
         _mm256_storeu_ps(y.as_mut_ptr().add(8), v1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn oracle_flush_f64(u: f64) -> f64 {
+        let a = u.abs();
+        if a >= 1e-20 && a.is_finite() { u } else { 0.0 }
+    }
+
+    #[test]
+    fn reverb_net_kernels_match_f64_oracle() {
+        let mut rng = super::super::tests::Rng::new(0xAE01_7711);
+        for &n in &[1usize, 7, 8, 13, 31, 64] {
+            // 1. network_lerp_span
+            let mut d = [0.0f32; 64];
+            let mut iv = [0i32; 64];
+            let mut x0 = [0.0f32; 64];
+            let mut x1 = [0.0f32; 64];
+            for k in 0..64 {
+                let base = rng.range(1.0, 20.0);
+                d[k] = base as f32;
+                iv[k] = base.floor() as i32;
+                x0[k] = rng.range(-1.0, 1.0) as f32;
+                x1[k] = rng.range(-1.0, 1.0) as f32;
+            }
+            let mut out = [0.0f32; 64];
+            network_lerp_span(&d, &iv, &x0, &x1, &mut out, n);
+            for k in 0..n {
+                let frac = f64::from(d[k]) - f64::from(iv[k]);
+                let want = f64::from(x0[k]) + frac * (f64::from(x1[k]) - f64::from(x0[k]));
+                let err = (f64::from(out[k]) - want).abs();
+                assert!(err <= 1e-5, "lerp n={n} k={k}: err={err}");
+            }
+
+            // 2. network_damp8
+            let held0: [f32; 8] = std::array::from_fn(|_| rng.range(-0.5, 0.5) as f32);
+            let a: [f32; 8] = std::array::from_fn(|_| rng.range(0.1, 0.9) as f32);
+            let b: [f32; 8] = std::array::from_fn(|c| 1.0 - a[c]);
+            let reads0: [[f32; 64]; 8] =
+                std::array::from_fn(|_| std::array::from_fn(|_| rng.range(-1.0, 1.0) as f32));
+            let mut held = held0;
+            let mut reads = reads0;
+            network_damp8(&mut held, a, b, &mut reads, n);
+            let mut ref_h = held0.map(f64::from);
+            for f in 0..n {
+                for c in 0..8 {
+                    ref_h[c] =
+                        f64::from(reads0[c][f]) * f64::from(a[c]) + f64::from(b[c]) * ref_h[c];
+                    let err = (f64::from(reads[c][f]) - ref_h[c]).abs();
+                    assert!(err <= 1e-5, "damp8 n={n} c={c} f={f}: err={err}");
+                }
+            }
+
+            // 3. network_feedback_span (including denormal/tail guard)
+            let mut sum = [0.0f32; 64];
+            let mut trow = [0.0f32; 64];
+            for k in 0..64 {
+                sum[k] = rng.range(-1.0, 1.0) as f32;
+                trow[k] = rng.range(-1.0, 1.0) as f32;
+            }
+            sum[0] = 1e-30;
+            trow[0] = 1e-30;
+            if n < 64 {
+                // Sentinel past `n` must never pollute returned peak.
+                sum[n] = 999.0;
+                trow[n] = 999.0;
+            }
+            let mut fb_out = [0.0f32; 64];
+            let peak = network_feedback_span(&sum, &trow, &mut fb_out, 0.25, 0.5, n);
+            let mut want_peak = 0.0f64;
+            for k in 0..n {
+                let w = oracle_flush_f64(0.25 * f64::from(sum[k]) + 0.5 * f64::from(trow[k]));
+                want_peak = want_peak.max(w.abs());
+                let err = (f64::from(fb_out[k]) - w).abs();
+                assert!(err <= 1e-5, "feedback n={n} k={k}: err={err}");
+            }
+            assert!(
+                (f64::from(peak) - want_peak).abs() <= 1e-5,
+                "feedback peak n={n}: got={peak} want={want_peak}"
+            );
+
+            // 4. network_taps_accum
+            let acc0: [f32; 64] = std::array::from_fn(|_| rng.range(-1.0, 1.0) as f32);
+            let line: [f32; 64] = std::array::from_fn(|_| rng.range(-1.0, 1.0) as f32);
+            let mut acc = acc0;
+            let gain = 0.37f32;
+            network_taps_accum(&mut acc, &line, gain, n);
+            for k in 0..n {
+                let want = f64::from(acc0[k]) + f64::from(gain) * f64::from(line[k]);
+                let err = (f64::from(acc[k]) - want).abs();
+                assert!(err <= 1e-5, "taps_accum n={n} k={k}: err={err}");
+            }
+
+            // 5. network_unit_ahead
+            let z0: [f32; 64] = std::array::from_fn(|_| rng.range(-1.0, 1.0) as f32);
+            let z1: [f32; 64] = std::array::from_fn(|_| rng.range(-1.0, 1.0) as f32);
+            let z2: [f32; 64] = std::array::from_fn(|_| rng.range(-1.0, 1.0) as f32);
+            let x_init: Vec<f32> = (0..n).map(|_| rng.range(-1.0, 1.0) as f32).collect();
+            let mut x_buf = x_init.clone();
+            let cols = [
+                [0.3, -0.4, 0.2, 0.5],
+                [-0.2, 0.6, -0.1, 0.3],
+                [0.5, 0.1, -0.5, -0.2],
+            ];
+            let (q, r) = (0.7f32, -0.3f32);
+            let mut out_v = [[0.0f32; 64]; 3];
+            let u_peak = network_unit_ahead(&z0, &z1, &z2, &mut x_buf, &cols, q, r, &mut out_v);
+            let mut ref_peak = 0.0f64;
+            for (ov, &[ca, cb, cc, ce]) in out_v.iter().zip(&cols) {
+                for k in 0..n {
+                    let w = oracle_flush_f64(
+                        f64::from(ca) * f64::from(z0[k])
+                            + f64::from(cb) * f64::from(z1[k])
+                            + f64::from(cc) * f64::from(z2[k])
+                            + f64::from(ce) * f64::from(x_init[k]),
+                    );
+                    ref_peak = ref_peak.max(w.abs());
+                    let err = (f64::from(ov[k]) - w).abs();
+                    assert!(err <= 1e-5, "unit_ahead n={n} k={k}: err={err}");
+                }
+            }
+            for k in 0..n {
+                let wx = f64::from(x_init[k]) * f64::from(q) + f64::from(z0[k]) * f64::from(r);
+                let err = (f64::from(x_buf[k]) - wx).abs();
+                assert!(err <= 1e-5, "unit_ahead x n={n} k={k}: err={err}");
+            }
+            assert!(
+                (f64::from(u_peak) - ref_peak).abs() <= 1e-5,
+                "unit_ahead peak n={n}: got={u_peak} want={ref_peak}"
+            );
+        }
+
+        // 6. plate_shelves_gain_fwht16
+        let y0: [f32; 16] = std::array::from_fn(|_| rng.range(-0.5, 0.5) as f32);
+        let lb0: [f32; 16] = std::array::from_fn(|_| rng.range(0.2, 0.8) as f32);
+        let lb1: [f32; 16] = std::array::from_fn(|_| rng.range(-0.3, 0.3) as f32);
+        let la1: [f32; 16] = std::array::from_fn(|_| rng.range(-0.4, 0.4) as f32);
+        let lx0: [f32; 16] = std::array::from_fn(|_| rng.range(-0.5, 0.5) as f32);
+        let ly0: [f32; 16] = std::array::from_fn(|_| rng.range(-0.5, 0.5) as f32);
+        let hx0: [f32; 16] = std::array::from_fn(|_| rng.range(-0.5, 0.5) as f32);
+        let hy0: [f32; 16] = std::array::from_fn(|_| rng.range(-0.5, 0.5) as f32);
+        let gain: [f32; 16] = std::array::from_fn(|_| rng.range(0.5, 0.95) as f32);
+        let (hb0, hb1, ha1) = (0.65f32, -0.25f32, 0.35f32);
+        let (mut y, mut lx, mut ly, mut hx, mut hy) = (y0, lx0, ly0, hx0, hy0);
+        plate_shelves_gain_fwht16(
+            &mut y, &lb0, &lb1, &la1, &mut lx, &mut ly, hb0, hb1, ha1, &mut hx, &mut hy, &gain,
+        );
+        let mut ref_y = [0.0f64; 16];
+        for i in 0..16 {
+            let x = f64::from(y0[i]);
+            let l = f64::from(lb0[i]) * x + f64::from(lb1[i]) * f64::from(lx0[i])
+                - f64::from(la1[i]) * f64::from(ly0[i]);
+            let h = f64::from(hb0) * l + f64::from(hb1) * f64::from(hx0[i])
+                - f64::from(ha1) * f64::from(hy0[i]);
+            ref_y[i] = h * f64::from(gain[i]);
+        }
+        let mut step = 1usize;
+        while step < 16 {
+            for chunk in ref_y.chunks_exact_mut(step * 2) {
+                let (lo, hi) = chunk.split_at_mut(step);
+                for (u, v) in lo.iter_mut().zip(hi.iter_mut()) {
+                    let (a, b) = (*u, *v);
+                    *u = a + b;
+                    *v = a - b;
+                }
+            }
+            step <<= 1;
+        }
+        for i in 0..16 {
+            let err = (f64::from(y[i]) - ref_y[i]).abs();
+            assert!(err <= 1e-5, "plate_fwht16 i={i}: err={err}");
+        }
     }
 }

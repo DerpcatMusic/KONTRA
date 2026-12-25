@@ -1662,15 +1662,57 @@ pub fn overdrive_stereo_chunk(
         }
         return;
     }
-    for frame in io {
-        if !settled {
-            for (g, s) in gain.iter_mut().zip(step) {
-                *g += s;
-            }
-        }
-        frame[0] = od_sample_scalar(&mut ch[0], frame[0], *gain, split, smooth, table);
-        frame[1] = od_sample_scalar(&mut ch[1], frame[1], *gain, split, smooth, table);
+    struct Work<'a> {
+        ch: &'a mut [[[f32; 4]; 8]; 2],
+        io: &'a mut [[f32; 2]],
+        gain: &'a mut [f32; 4],
+        step: [f32; 4],
+        settled: bool,
+        split: [f32; 4],
+        smooth: [f32; 4],
+        table: &'a [f32; 256],
     }
+    impl Vectorize for Work<'_> {
+        type Output = ();
+        #[inline(always)]
+        fn run(self) {
+            let mut g = *self.gain;
+            for frame in self.io {
+                if !self.settled {
+                    for k in 0..4 {
+                        g[k] = g[k].algebraic_add(self.step[k]);
+                    }
+                }
+                frame[0] = od_sample_scalar(
+                    &mut self.ch[0],
+                    frame[0],
+                    g,
+                    self.split,
+                    self.smooth,
+                    self.table,
+                );
+                frame[1] = od_sample_scalar(
+                    &mut self.ch[1],
+                    frame[1],
+                    g,
+                    self.split,
+                    self.smooth,
+                    self.table,
+                );
+            }
+            *self.gain = g;
+        }
+    }
+    vectorize(Work {
+        ch,
+        io,
+        gain,
+        step,
+        settled,
+        split,
+        smooth,
+        table,
+    });
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1899,12 +1941,54 @@ pub fn overdrive_4voice_chunk(
         unsafe { overdrive_4voice_chunk_avx2(states, io, gains, splits, smooths, table) };
         return;
     }
-    for v in 0..4 {
-        let mut g = gains[v];
-        overdrive_stereo_chunk(
-            states[v], io[v], &mut g, [0.0; 4], true, splits[v], smooths[v], table,
-        );
+    overdrive_4voice_chunk_vec(states, io, gains, splits, smooths, table);
+}
+
+fn overdrive_4voice_chunk_vec(
+    states: [&mut [[[f32; 4]; 8]; 2]; 4],
+    io: [&mut [[f32; 2]]; 4],
+    gains: [[f32; 4]; 4],
+    splits: [[f32; 4]; 4],
+    smooths: [[f32; 4]; 4],
+    table: &[f32; 256],
+) {
+    struct Work<'a> {
+        states: [&'a mut [[[f32; 4]; 8]; 2]; 4],
+        io: [&'a mut [[f32; 2]]; 4],
+        gains: [[f32; 4]; 4],
+        splits: [[f32; 4]; 4],
+        smooths: [[f32; 4]; 4],
+        table: &'a [f32; 256],
     }
+    impl Vectorize for Work<'_> {
+        type Output = ();
+        #[inline(always)]
+        fn run(self) {
+            let n = self.io.iter().map(|b| b.len()).min().unwrap_or(0);
+            if n == 0 {
+                return;
+            }
+            for i in 0..n {
+                for v in 0..4 {
+                    let g = self.gains[v];
+                    let sp = self.splits[v];
+                    let sm = self.smooths[v];
+                    let [xl, xr] = self.io[v][i];
+                    let ol = od_sample_scalar(&mut self.states[v][0], xl, g, sp, sm, self.table);
+                    let or = od_sample_scalar(&mut self.states[v][1], xr, g, sp, sm, self.table);
+                    self.io[v][i] = [ol, or];
+                }
+            }
+        }
+    }
+    vectorize(Work {
+        states,
+        io,
+        gains,
+        splits,
+        smooths,
+        table,
+    });
 }
 
 /// Processes 8 stereo settled `Overdrive` voices (sharing `table`) in lockstep
@@ -2418,14 +2502,22 @@ pub fn blend_stereo_settled(wet: &mut [[f32; 2]], dry: &[[f32; 2]], mix: f32) {
         unsafe { blend_stereo_settled_avx2(wet, dry, mix) };
         return;
     }
+    let n = wet.len().min(dry.len());
+    let (Some(w_all), Some(d_all)) = (wet.get_mut(..n), dry.get(..n)) else {
+        return;
+    };
     let inv = 1.0 - mix;
-    for (w, &d) in wet.iter_mut().zip(dry) {
-        w[0] = inv
-            .algebraic_mul(d[0])
-            .algebraic_add(mix.algebraic_mul(w[0]));
-        w[1] = inv
-            .algebraic_mul(d[1])
-            .algebraic_add(mix.algebraic_mul(w[1]));
+    let (w_chunks, w_rem) = w_all.as_flattened_mut().as_chunks_mut::<8>();
+    let (d_chunks, d_rem) = d_all.as_flattened().as_chunks::<8>();
+    for (wc, dc) in w_chunks.iter_mut().zip(d_chunks.iter()) {
+        for k in 0..8 {
+            wc[k] = inv
+                .algebraic_mul(dc[k])
+                .algebraic_add(mix.algebraic_mul(wc[k]));
+        }
+    }
+    for (w, &d) in w_rem.iter_mut().zip(d_rem.iter()) {
+        *w = inv.algebraic_mul(d).algebraic_add(mix.algebraic_mul(*w));
     }
 }
 
@@ -2729,6 +2821,97 @@ mod tests {
                 .map(|(x, y)| (x[0] - y[0]).abs().max((x[1] - y[1]).abs()))
                 .fold(0.0f32, f32::max);
             assert!(err < 1e-5, "rate={rate} err={err:e}");
+        }
+    }
+
+    #[test]
+    fn portable_overdrive_4voice_and_blend_match_f64_oracle() {
+        let table: [f32; 256] = std::array::from_fn(|i| ((i as f32 - 128.0) / 16.0).tanh());
+        let gains = [[1.4, 0.8, 1.1, 0.0]; 4];
+        let splits = [[0.2, 0.35, 0.5, 0.0]; 4];
+        let smooths = [[0.15, 0.25, 0.3, 0.0]; 4];
+        let src: Vec<Vec<[f32; 2]>> = (0..4)
+            .map(|v| {
+                (0..32)
+                    .map(|i| {
+                        let t = (i as f32 + v as f32 * 5.0) * 0.17;
+                        [0.4 * t.sin(), -0.35 * (t * 1.23).cos()]
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut st_vec = [[[[0.0f32; 4]; 8]; 2]; 4];
+        let mut st_ref = st_vec;
+        let mut out_vec = src.clone();
+        let mut out_ref = src.clone();
+        {
+            let [s0, s1, s2, s3] = &mut st_vec;
+            let [b0, b1, b2, b3] = out_vec.as_mut_slice() else {
+                return;
+            };
+            overdrive_4voice_chunk_vec(
+                [s0, s1, s2, s3],
+                [b0, b1, b2, b3],
+                gains,
+                splits,
+                smooths,
+                &table,
+            );
+        }
+        for v in 0..4 {
+            for frame in &mut out_ref[v] {
+                frame[0] = od_sample_scalar(
+                    &mut st_ref[v][0],
+                    frame[0],
+                    gains[v],
+                    splits[v],
+                    smooths[v],
+                    &table,
+                );
+                frame[1] = od_sample_scalar(
+                    &mut st_ref[v][1],
+                    frame[1],
+                    gains[v],
+                    splits[v],
+                    smooths[v],
+                    &table,
+                );
+            }
+        }
+        let max_err = out_vec
+            .iter()
+            .zip(&out_ref)
+            .flat_map(|(a, b)| a.iter().zip(b))
+            .map(|(x, y)| {
+                (f64::from(x[0]) - f64::from(y[0]))
+                    .abs()
+                    .max((f64::from(x[1]) - f64::from(y[1])).abs())
+            })
+            .fold(0.0f64, f64::max);
+        assert!(
+            max_err <= 1e-5,
+            "overdrive_4voice_chunk_vec max_err={max_err:e}"
+        );
+
+        // blend_stereo_settled across odd & even lengths against f64 oracle
+        for &n in &[1usize, 3, 7, 8, 13, 32, 65] {
+            let dry: Vec<[f32; 2]> = (0..n)
+                .map(|i| [0.1 + 0.01 * i as f32, -0.2 + 0.015 * i as f32])
+                .collect();
+            let wet0: Vec<[f32; 2]> = (0..n)
+                .map(|i| [-0.3 + 0.02 * i as f32, 0.4 - 0.01 * i as f32])
+                .collect();
+            let mix = 0.37f32;
+            let mut wet = wet0.clone();
+            blend_stereo_settled(&mut wet, &dry, mix);
+            for i in 0..n {
+                for ch in 0..2 {
+                    let want = (1.0 - f64::from(mix)) * f64::from(dry[i][ch])
+                        + f64::from(mix) * f64::from(wet0[i][ch]);
+                    let err = (f64::from(wet[i][ch]) - want).abs();
+                    assert!(err <= 1e-5, "blend n={n} i={i} ch={ch}: err={err:e}");
+                }
+            }
         }
     }
 }

@@ -199,9 +199,134 @@ pub fn sallen_key_4voice_block(
         unsafe { sallen_key_4voice_block_avx2(io, states, params) };
         return;
     }
-    for ((buf, st), p) in io.into_iter().zip(states).zip(params) {
-        sallen_key_block_scalar(buf, st, p.morph, p.curve, p.t, p.k, p.gain.max(1e-6));
+    sallen_key_4voice_block_vec(io, states, params);
+}
+
+fn sallen_key_4voice_block_vec(
+    io: [&mut [[f32; 2]]; 4],
+    states: [&mut [[f64; 6]; 2]; 4],
+    params: [SallenKeyVoiceParams; 4],
+) {
+    struct Work<'a> {
+        io: [&'a mut [[f32; 2]]; 4],
+        states: [&'a mut [[f64; 6]; 2]; 4],
+        params: [SallenKeyVoiceParams; 4],
     }
+    impl Vectorize for Work<'_> {
+        type Output = ();
+        #[inline(always)]
+        fn run(self) {
+            let n = self.io.iter().map(|b| b.len()).min().unwrap_or(0);
+            if n == 0 {
+                return;
+            }
+            let c4 = self.params.map(sallen_key_coeffs);
+            let all_lp = c4.iter().all(|c| c[1] == 0.0);
+            let all_linear = self.params.iter().all(|p| p.k == 0.0);
+            let c: [[f32; 8]; 11] = std::array::from_fn(|k| std::array::from_fn(|l| c4[l / 2][k]));
+            let [mut y1, mut y2, mut s1, mut s2, mut p1, mut p2]: [[f32; 8]; 6] =
+                std::array::from_fn(|idx| {
+                    std::array::from_fn(|l| self.states[l / 2][l & 1][idx] as f32)
+                });
+            for i in 0..n {
+                let x: [f32; 8] = std::array::from_fn(|l| self.io[l / 2][i][l & 1]);
+                let in1: [f32; 8] = std::array::from_fn(|l| c[0][l].algebraic_mul(x[l]));
+                let in2: [f32; 8] = if all_lp {
+                    [0.0; 8]
+                } else {
+                    std::array::from_fn(|l| c[1][l].algebraic_mul(x[l]))
+                };
+                let (mut o1, mut o2) = ([0.0f32; 8], [0.0f32; 8]);
+                for sub in 0..2 {
+                    let u1: [f32; 8] = if sub == 0 {
+                        std::array::from_fn(|l| 0.5f32.algebraic_mul(p1[l].algebraic_add(in1[l])))
+                    } else {
+                        in1
+                    };
+                    let u2: [f32; 8] = if all_lp {
+                        [0.0; 8]
+                    } else if sub == 0 {
+                        std::array::from_fn(|l| 0.5f32.algebraic_mul(p2[l].algebraic_add(in2[l])))
+                    } else {
+                        in2
+                    };
+                    let out = if sub == 0 { &mut o1 } else { &mut o2 };
+                    if all_linear {
+                        for l in 0..8 {
+                            y1[l] = c[3][l].algebraic_mul(u1[l].algebraic_sub(s1[l]));
+                            let mid = 0.5f32.algebraic_mul(y1[l]).algebraic_add(s1[l]);
+                            y2[l] = c[3][l]
+                                .algebraic_mul(mid.algebraic_sub(u2[l]).algebraic_sub(s2[l]));
+                            out[l] = u2[l]
+                                .algebraic_add(0.5f32.algebraic_mul(y2[l]).algebraic_add(s2[l]));
+                            s1[l] = s1[l].algebraic_add(y1[l]);
+                            s2[l] = s2[l].algebraic_add(y2[l]);
+                        }
+                    } else {
+                        let base2: [f32; 8] = std::array::from_fn(|l| u2[l].algebraic_add(s2[l]));
+                        let u1_m_s1: [f32; 8] = std::array::from_fn(|l| u1[l].algebraic_sub(s1[l]));
+                        let r: [f32; 8] = std::array::from_fn(|l| {
+                            let inner = c[4][l]
+                                .algebraic_mul(u1_m_s1[l])
+                                .algebraic_add(s1[l].algebraic_sub(base2[l]));
+                            c[4][l].algebraic_mul(inner).algebraic_add(base2[l])
+                        });
+                        let mut v2: [f32; 8] = std::array::from_fn(|l| {
+                            0.5f32.algebraic_mul(y2[l]).algebraic_add(base2[l])
+                        });
+                        for iter in 0..9 {
+                            let tol = if iter == 0 { 2e-3 } else { 1e-4 };
+                            let mut max_dv = 0.0f32;
+                            for l in 0..8 {
+                                let inv_q1 = 1.0
+                                    / c[6][l]
+                                        .algebraic_mul(v2[l].algebraic_mul(v2[l]))
+                                        .algebraic_add(1.0);
+                                let g = c[8][l]
+                                    .algebraic_sub(c[7][l].algebraic_mul(inv_q1))
+                                    .algebraic_mul(v2[l])
+                                    .algebraic_sub(r[l]);
+                                let tl3 = 1.0f32.algebraic_sub(4.0f32.algebraic_mul(inv_q1));
+                                let df = c[9][l]
+                                    .algebraic_sub(c[10][l].algebraic_mul(tl3.algebraic_mul(tl3)));
+                                let dv = g / df;
+                                v2[l] = v2[l].algebraic_sub(dv);
+                                max_dv = max_dv.max(dv.abs());
+                            }
+                            if max_dv < tol {
+                                break;
+                            }
+                        }
+                        for l in 0..8 {
+                            let dy = v2[l].algebraic_sub(base2[l]);
+                            y2[l] = dy.algebraic_add(dy);
+                            y1[l] = c[3][l]
+                                .algebraic_mul(u1_m_s1[l])
+                                .algebraic_sub(c[5][l].algebraic_mul(v2[l].algebraic_sub(r[l])));
+                            s1[l] = s1[l].algebraic_add(y1[l]);
+                            s2[l] = s2[l].algebraic_add(y2[l]);
+                        }
+                        *out = v2;
+                    }
+                }
+                (p1, p2) = (in1, in2);
+                for v in 0..4 {
+                    let (l0, l1) = (v * 2, v * 2 + 1);
+                    self.io[v][i] = [
+                        o1[l0].algebraic_add(o2[l0]).algebraic_mul(c[2][l0]),
+                        o1[l1].algebraic_add(o2[l1]).algebraic_mul(c[2][l1]),
+                    ];
+                }
+            }
+            let regs = [y1, y2, s1, s2, p1, p2];
+            for v in 0..4 {
+                *self.states[v] = std::array::from_fn(|ch| {
+                    std::array::from_fn(|idx| f64::from(regs[idx][v * 2 + ch]))
+                });
+            }
+        }
+    }
+    vectorize(Work { io, states, params });
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -762,34 +887,72 @@ fn huovilainen_block_scalar(
     weights: [f64; 5],
     gain: f64,
 ) {
-    let (g1, g2, h, k) = (g / 1.3, 0.3 * g / 1.3, 1.0 - g, 4.0 * feedback);
-    let lift_in = (1.0 + k * fat) * gain;
-    let makeup = 1.0 / huovilainen_saturate_scalar(gain).max(1e-9);
-    let w = weights.map(|v| v * makeup);
-    let mut st = *state;
-    let mut run = |frame: [f32; 2]| {
-        std::array::from_fn(|ch| {
-            let s = &mut st[ch];
-            let t = huovilainen_saturate_scalar(
-                lift_in.algebraic_mul(f64::from(frame[ch])) - k.algebraic_mul(s[4]),
-            );
-            let mut y = t;
-            let mut acc = w[0].algebraic_mul(t);
-            for i in 0..4 {
-                let prev = y;
-                y = prev.algebraic_mul(g1).algebraic_add(s[i]);
-                s[i] = h.algebraic_mul(y).algebraic_add(prev.algebraic_mul(g2));
-                acc = acc.algebraic_add(w[i + 1].algebraic_mul(y));
-            }
-            s[4] = y;
-            acc as f32
-        })
-    };
-    match halfband {
-        Some(hb) => hb.process(io, &mut run),
-        None => io.iter_mut().for_each(|frame| *frame = run(*frame)),
+    struct Work<'a> {
+        io: &'a mut [[f32; 2]],
+        state: &'a mut [[f64; 5]; 2],
+        halfband: Option<&'a mut Halfband>,
+        g: f64,
+        feedback: f64,
+        fat: f64,
+        weights: [f64; 5],
+        gain: f64,
     }
-    *state = st;
+    impl Vectorize for Work<'_> {
+        type Output = ();
+        #[inline(always)]
+        fn run(self) {
+            let (g1, g2, h) = (
+                (self.g / 1.3) as f32,
+                (0.3 * self.g / 1.3) as f32,
+                (1.0 - self.g) as f32,
+            );
+            let k_val = 4.0 * self.feedback;
+            let k = k_val as f32;
+            let lift_in = ((1.0 + k_val * self.fat) * self.gain) as f32;
+            let makeup = 1.0 / huovilainen_saturate_scalar(self.gain).max(1e-9);
+            let w = self.weights.map(|v| (v * makeup) as f32);
+            let mut st: [[f32; 2]; 5] =
+                std::array::from_fn(|i| [self.state[0][i] as f32, self.state[1][i] as f32]);
+            let mut step = |frame: [f32; 2]| -> [f32; 2] {
+                let mut out = [0.0f32; 2];
+                for ch in 0..2 {
+                    let u = lift_in
+                        .algebraic_mul(frame[ch])
+                        .algebraic_sub(k.algebraic_mul(st[4][ch]));
+                    let inv_q = 1.0 / u.algebraic_mul(u).algebraic_add(3.0);
+                    let t = u.algebraic_mul(
+                        (8.0f32 / 3.0).algebraic_mul(inv_q).algebraic_add(1.0 / 9.0),
+                    );
+                    let mut y = t;
+                    let mut acc = w[0].algebraic_mul(t);
+                    for i in 0..4 {
+                        let prev = y;
+                        y = prev.algebraic_mul(g1).algebraic_add(st[i][ch]);
+                        st[i][ch] = h.algebraic_mul(y).algebraic_add(prev.algebraic_mul(g2));
+                        acc = acc.algebraic_add(w[i + 1].algebraic_mul(y));
+                    }
+                    st[4][ch] = y;
+                    out[ch] = acc;
+                }
+                out
+            };
+            match self.halfband {
+                Some(hb) => hb.process_in_vectorize(self.io, &mut step),
+                None => self.io.iter_mut().for_each(|frame| *frame = step(*frame)),
+            }
+            *self.state = std::array::from_fn(|ch| std::array::from_fn(|i| f64::from(st[i][ch])));
+        }
+    }
+    vectorize(Work {
+        io,
+        state,
+        halfband,
+        g,
+        feedback,
+        fat,
+        weights,
+        gain,
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -949,37 +1112,80 @@ fn ladder_block_scalar(
     w: [f64; 5],
     gain: f64,
 ) {
-    const INV_48: f64 = 1.0 / 48.0;
-    let mut st = *state;
-    for frame in io {
-        for ch in 0..2 {
-            let s = &mut st[ch];
-            let held = a
-                .algebraic_mul(
-                    a.algebraic_mul(a.algebraic_mul(s[0]).algebraic_add(s[1]))
-                        .algebraic_add(s[2]),
-                )
-                .algebraic_add(s[3]);
-            let inp = gain.algebraic_mul(f64::from(frame[ch]));
-            let fb0 = k_in
-                .algebraic_mul(inp)
-                .algebraic_add(k_held.algebraic_mul(held));
-            let low = (fb0 - s[4].algebraic_mul(gcm1)).algebraic_mul(inv_1pgc);
-            let fb = (s[4] + low).algebraic_mul(gc_r2m1).algebraic_add(fb0);
-            s[4] = low;
-            let vc = (inp - fb).clamp(-24.0, 24.0);
-            let mut p = vc.algebraic_mul(1.0 - vc.abs().algebraic_mul(INV_48));
-            let mut acc = w[0].algebraic_mul(p);
-            for i in 0..4 {
-                let d = a.algebraic_mul(p - s[i]);
-                p = d + s[i];
-                s[i] = p + d;
-                acc = acc.algebraic_add(w[i + 1].algebraic_mul(p));
+    struct Work<'a> {
+        io: &'a mut [[f32; 2]],
+        state: &'a mut [[f64; 5]; 2],
+        a: f64,
+        k_in: f64,
+        k_held: f64,
+        inv_1pgc: f64,
+        gcm1: f64,
+        gc_r2m1: f64,
+        w: [f64; 5],
+        gain: f64,
+    }
+    impl Vectorize for Work<'_> {
+        type Output = ();
+        #[inline(always)]
+        fn run(self) {
+            const INV_48: f64 = 1.0 / 48.0;
+            let mut st: [[f64; 2]; 5] =
+                std::array::from_fn(|i| [self.state[0][i], self.state[1][i]]);
+            for frame in self.io.iter_mut() {
+                let mut out = [0.0f32; 2];
+                for ch in 0..2 {
+                    let held = self
+                        .a
+                        .algebraic_mul(
+                            self.a
+                                .algebraic_mul(
+                                    self.a.algebraic_mul(st[0][ch]).algebraic_add(st[1][ch]),
+                                )
+                                .algebraic_add(st[2][ch]),
+                        )
+                        .algebraic_add(st[3][ch]);
+                    let inp = self.gain.algebraic_mul(f64::from(frame[ch]));
+                    let fb0 = self
+                        .k_in
+                        .algebraic_mul(inp)
+                        .algebraic_add(self.k_held.algebraic_mul(held));
+                    let low = fb0
+                        .algebraic_sub(st[4][ch].algebraic_mul(self.gcm1))
+                        .algebraic_mul(self.inv_1pgc);
+                    let fb = st[4][ch]
+                        .algebraic_add(low)
+                        .algebraic_mul(self.gc_r2m1)
+                        .algebraic_add(fb0);
+                    st[4][ch] = low;
+                    let vc = inp.algebraic_sub(fb).clamp(-24.0, 24.0);
+                    let mut p =
+                        vc.algebraic_mul(1.0f64.algebraic_sub(vc.abs().algebraic_mul(INV_48)));
+                    let mut acc = self.w[0].algebraic_mul(p);
+                    for i in 0..4 {
+                        let d = self.a.algebraic_mul(p.algebraic_sub(st[i][ch]));
+                        p = d.algebraic_add(st[i][ch]);
+                        st[i][ch] = p.algebraic_add(d);
+                        acc = acc.algebraic_add(self.w[i + 1].algebraic_mul(p));
+                    }
+                    out[ch] = acc as f32;
+                }
+                *frame = out;
             }
-            frame[ch] = acc as f32;
+            *self.state = std::array::from_fn(|ch| std::array::from_fn(|i| st[i][ch]));
         }
     }
-    *state = st;
+    vectorize(Work {
+        io,
+        state,
+        a,
+        k_in,
+        k_held,
+        inv_1pgc,
+        gcm1,
+        gc_r2m1,
+        w,
+        gain,
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -2285,6 +2491,136 @@ mod tests {
                 sk_err < 1e-4,
                 "sallen_key_8voice(nonlinear={nonlinear}) max_err={sk_err:e}"
             );
+        }
+    }
+
+    #[test]
+    fn portable_filter_vectorize_paths_match_f64_oracle() {
+        // 1. sallen_key_4voice_block_vec (both linear and nonlinear resonant) vs f64 scalar oracle
+        for nonlinear in [false, true] {
+            let params: [SallenKeyVoiceParams; 4] = std::array::from_fn(|v| SallenKeyVoiceParams {
+                morph: [0.0, 0.25, 0.5, 1.0][v],
+                curve: [1.0, 1.0],
+                t: 0.14 + 0.04 * v as f64,
+                k: if nonlinear { 0.4 + 0.2 * v as f64 } else { 0.0 },
+                gain: 0.75 + 0.1 * v as f64,
+            });
+            let mut st_vec = [[[0.0f64; 6]; 2]; 4];
+            let mut st_ref = st_vec;
+            let mut bufs_vec: Vec<Vec<[f32; 2]>> = (0..4)
+                .map(|v| {
+                    (0..96)
+                        .map(|i| {
+                            let t = (i as f32 + v as f32 * 2.5) * 0.12;
+                            [0.35 * t.sin(), 0.3 * (t * 1.19).cos()]
+                        })
+                        .collect()
+                })
+                .collect();
+            let mut bufs_ref = bufs_vec.clone();
+            {
+                let [b0, b1, b2, b3] = bufs_vec.as_mut_slice() else {
+                    return;
+                };
+                let [s0, s1, s2, s3] = &mut st_vec;
+                sallen_key_4voice_block_vec([b0, b1, b2, b3], [s0, s1, s2, s3], params);
+            }
+            for ((buf, st), p) in bufs_ref.iter_mut().zip(&mut st_ref).zip(params) {
+                sallen_key_block_scalar(buf, st, p.morph, p.curve, p.t, p.k, p.gain);
+            }
+            let max_err = bufs_vec
+                .iter()
+                .zip(&bufs_ref)
+                .flat_map(|(a, b)| a.iter().zip(b))
+                .map(|(x, y)| {
+                    (f64::from(x[0]) - f64::from(y[0]))
+                        .abs()
+                        .max((f64::from(x[1]) - f64::from(y[1])).abs())
+                })
+                .fold(0.0f64, f64::max);
+            assert!(
+                max_err <= 1e-4,
+                "sallen_key_4voice_block_vec(nonlinear={nonlinear}) max_err={max_err:e}"
+            );
+        }
+
+        // 2. huovilainen_block_scalar (vectorize f32 stereo) vs f64 scalar oracle
+        let mut io_vec: Vec<[f32; 2]> = (0..96)
+            .map(|i| {
+                let t = i as f32 * 0.13;
+                [0.4 * t.sin(), 0.35 * (t * 1.31).cos()]
+            })
+            .collect();
+        let io_src = io_vec.clone();
+        let mut st_vec = [[0.0f64; 5]; 2];
+        let (g, fb, fat, w, gain) = (0.28, 0.55, 0.25, [0.0, 0.0, 0.0, 0.0, 1.0], 1.15);
+        huovilainen_block_scalar(&mut io_vec, &mut st_vec, None, g, fb, fat, w, gain);
+        let (g1, g2, h, k) = (g / 1.3, 0.3 * g / 1.3, 1.0 - g, 4.0 * fb);
+        let lift_in = (1.0 + k * fat) * gain;
+        let makeup = 1.0 / huovilainen_saturate_scalar(gain).max(1e-9);
+        let mut st_ref = [[0.0f64; 5]; 2];
+        for (i, (&src, &got)) in io_src.iter().zip(&io_vec).enumerate() {
+            for ch in 0..2 {
+                let s = &mut st_ref[ch];
+                let t = huovilainen_saturate_scalar(lift_in * f64::from(src[ch]) - k * s[4]);
+                let mut y = t;
+                for p in 0..4 {
+                    let prev = y;
+                    y = prev * g1 + s[p];
+                    s[p] = h * y + prev * g2;
+                }
+                s[4] = y;
+                let want = y * makeup;
+                let err = (f64::from(got[ch]) - want).abs();
+                assert!(err <= 1e-5, "huovilainen_vec i={i} ch={ch}: err={err:e}");
+            }
+        }
+
+        // 3. ladder_block_scalar (vectorize f64 stereo) vs f64 reference
+        let mut io_lad = io_src.clone();
+        let mut st_lad = [[0.0f64; 5]; 2];
+        let (a, k_in, k_held, inv_1pgc, gcm1, gc_r2m1, lw, lgain) = (
+            0.22,
+            0.05,
+            1.8,
+            0.85,
+            -0.7,
+            0.2,
+            [0.0, 0.0, 0.0, 0.0, 1.0],
+            1.2,
+        );
+        ladder_block_scalar(
+            &mut io_lad,
+            &mut st_lad,
+            a,
+            k_in,
+            k_held,
+            inv_1pgc,
+            gcm1,
+            gc_r2m1,
+            lw,
+            lgain,
+        );
+        let mut st_lad_ref = [[0.0f64; 5]; 2];
+        for (i, (&src, &got)) in io_src.iter().zip(&io_lad).enumerate() {
+            for ch in 0..2 {
+                let s = &mut st_lad_ref[ch];
+                let held = a * (a * (a * s[0] + s[1]) + s[2]) + s[3];
+                let inp = lgain * f64::from(src[ch]);
+                let fb0 = k_in * inp + k_held * held;
+                let low = (fb0 - s[4] * gcm1) * inv_1pgc;
+                let fb = (s[4] + low) * gc_r2m1 + fb0;
+                s[4] = low;
+                let vc = (inp - fb).clamp(-24.0, 24.0);
+                let mut p = vc * (1.0 - vc.abs() / 48.0);
+                for slot in &mut s[..4] {
+                    let d = a * (p - *slot);
+                    p = d + *slot;
+                    *slot = p + d;
+                }
+                let err = (f64::from(got[ch]) - p).abs();
+                assert!(err <= 1e-5, "ladder_vec i={i} ch={ch}: err={err:e}");
+            }
         }
     }
 }

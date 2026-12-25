@@ -6,7 +6,7 @@ use super::{AccessError, crypto, legacy_encryption_version};
 #[path = "ufs_cache.rs"]
 mod cache;
 use anyhow::{Context, Result, bail, ensure};
-#[cfg(any(not(unix), test))]
+#[cfg(any(not(any(unix, windows)), test))]
 use std::io::{Read, Seek, SeekFrom};
 use std::{
     collections::{HashMap, HashSet},
@@ -228,14 +228,13 @@ fn read_at(file: &mut File, offset: u64, size: usize) -> Result<Vec<u8>> {
 }
 
 fn read_exact_positioned(file: &mut File, offset: u64, bytes: &mut [u8]) -> std::io::Result<()> {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
-        use std::os::unix::fs::FileExt;
-        // One positioned read avoids a separate lseek for every scattered
-        // metadata/header range, without inflating bytes or changing framing.
-        file.read_exact_at(bytes, offset)
+        // Positioned read (`pread` on Unix, `seek_read` on Windows) avoids a
+        // separate seek syscall and leaves the file cursor untouched.
+        read_pinned(file, offset, bytes)
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         file.seek(SeekFrom::Start(offset))?;
         file.read_exact(bytes)

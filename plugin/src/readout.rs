@@ -101,16 +101,129 @@ fn mb(bytes: u64) -> u32 {
     u32::try_from(bytes >> 20).unwrap_or(u32::MAX)
 }
 
-/// The process's resident bytes.
+/// The process's resident / physical-footprint bytes.
 #[cfg(target_os = "linux")]
 fn resident() -> Option<u64> {
-    // ponytail: 4 KiB pages; a 16 KiB-page kernel reads a quarter.
-    let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
-    let pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
-    Some(pages * 4096)
+    // `/proc/self/status` reports `VmRSS` directly in kibibytes regardless of
+    // host page size (4 KiB x86_64, 16 KiB ARM64/Asahi, 64 KiB ARM64).
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            let kib: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return kib.checked_mul(1024);
+        }
+    }
+    None
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+#[expect(
+    unsafe_code,
+    reason = "macOS physical footprint requires proc_pid_rusage FFI"
+)]
+fn resident() -> Option<u64> {
+    use std::ffi::c_void;
+
+    const RUSAGE_INFO_V2: i32 = 2;
+
+    #[repr(C)]
+    struct RusageInfoV2 {
+        ri_uuid: [u8; 16],
+        ri_user_time: u64,
+        ri_system_time: u64,
+        ri_pkg_idle_wkups: u64,
+        ri_interrupt_wkups: u64,
+        ri_pageins: u64,
+        ri_wired_size: u64,
+        ri_resident_size: u64,
+        ri_phys_footprint: u64,
+        ri_proc_start_abstime: u64,
+        ri_proc_exit_abstime: u64,
+        ri_child_user_time: u64,
+        ri_child_system_time: u64,
+        ri_child_pkg_idle_wkups: u64,
+        ri_child_interrupt_wkups: u64,
+        ri_child_pageins: u64,
+        ri_child_elapsed_abstime: u64,
+        ri_diskio_bytesread: u64,
+        ri_diskio_byteswritten: u64,
+    }
+
+    unsafe extern "C" {
+        fn getpid() -> i32;
+        fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut c_void) -> i32;
+    }
+
+    // SAFETY: `RusageInfoV2` is POD integers; all-zero is valid and matches
+    // XNU's `rusage_info_v2` layout for `RUSAGE_INFO_V2`.
+    let mut info = unsafe { std::mem::zeroed::<RusageInfoV2>() };
+    // SAFETY: `getpid()` returns the current PID and `&mut info` points to a
+    // writable `RusageInfoV2` buffer valid for the duration of the call.
+    let rc = unsafe {
+        proc_pid_rusage(
+            getpid(),
+            RUSAGE_INFO_V2,
+            std::ptr::from_mut(&mut info).cast(),
+        )
+    };
+    if rc == 0 {
+        let bytes = if info.ri_phys_footprint > 0 {
+            info.ri_phys_footprint
+        } else {
+            info.ri_resident_size
+        };
+        (bytes > 0).then_some(bytes)
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+#[expect(
+    unsafe_code,
+    reason = "Windows working-set readout requires K32GetProcessMemoryInfo FFI"
+)]
+fn resident() -> Option<u64> {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ProcessMemoryCounters {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn K32GetProcessMemoryInfo(
+            process: *mut c_void,
+            ppsmemcounters: *mut ProcessMemoryCounters,
+            cb: u32,
+        ) -> i32;
+    }
+
+    let size = u32::try_from(std::mem::size_of::<ProcessMemoryCounters>()).ok()?;
+    let mut counters = ProcessMemoryCounters {
+        cb: size,
+        ..ProcessMemoryCounters::default()
+    };
+    // SAFETY: `GetCurrentProcess` returns a valid pseudo-handle requiring no
+    // close; `counters` is a writable `ProcessMemoryCounters` of `size` bytes
+    // with `cb == size` as required by `K32GetProcessMemoryInfo`.
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size) };
+    (ok != 0 && counters.working_set_size > 0).then_some(counters.working_set_size as u64)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn resident() -> Option<u64> {
     None
 }
@@ -165,9 +278,21 @@ mod tests {
         r.sample(&slow, &rack);
         assert_eq!(r.peak, 0.0);
         assert_eq!(r.cache_mb, 128);
-        if cfg!(target_os = "linux") {
+        if cfg!(any(target_os = "linux", target_os = "macos", windows)) {
             assert!(r.process_mb.is_some_and(|m| m > 0));
         }
+    }
+
+    #[test]
+    fn resident_reports_positive_bytes_on_supported_platforms() {
+        let bytes = resident();
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        assert!(
+            bytes.is_some_and(|b| b > 0),
+            "expected resident() > 0 bytes, got {bytes:?}"
+        );
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        assert_eq!(bytes, None);
     }
 
     #[test]
