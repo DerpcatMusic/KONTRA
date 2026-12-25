@@ -2069,6 +2069,59 @@ mod callbacks {
         }
     }
 
+    /// An instrument of KSP scripts, each at (instrument of the chain, slot).
+    fn placed(scripts: &[(usize, usize, &str)], folded: bool) -> Engine {
+        use kontra_engine::ir;
+        let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+        let instrument = ir::Instrument {
+            scripts: (scripts.iter())
+                .map(|&(_, slot, source)| ir::Script {
+                    name: String::new(),
+                    slot,
+                    dialect: ir::Dialect::Ksp,
+                    source: source.into(),
+                    saved: vec![],
+                    data: vec![],
+                    links: vec![],
+                    container: None,
+                    player: false,
+                    midi_channel: None,
+                })
+                .collect(),
+            script_places: (scripts.iter().filter(|_| folded))
+                .map(|&(of, slot, _)| (of, slot))
+                .collect(),
+            ..ir::Instrument::DEFAULT
+        };
+        let loaded = kontra_host::instrument::build(instrument, RATE, &mut store);
+        Engine::new(Arc::new(loaded.plan), store.client(), RATE)
+    }
+    const PASS_ON: &str = "on note
+            ignore_event($EVENT_ID)
+            play_note($EVENT_NOTE, $EVENT_VELOCITY, 0, -1)
+        end on";
+    const WHENCE: &str = "on note
+            message($CURRENT_SCRIPT_SLOT & \":\" & get_event_par($EVENT_ID, $EVENT_PAR_SOURCE))
+        end on";
+    /// Slot 0 is empty: the scripts after it keep their numbers.
+    #[test]
+    fn a_script_counts_the_empty_slots_before_it() {
+        let mut e = placed(&[(0, 1, PASS_ON), (0, 3, WHENCE)], false);
+        level(&mut e, &[on(60)]);
+        assert_eq!(e.last_message(), "3:1");
+    }
+    /// Players folded in front of a synth: each counts its own slots, and a
+    /// note from the one before it comes from outside.
+    #[test]
+    fn a_folded_players_note_comes_from_outside() {
+        let mut e = placed(&[(0, 0, PASS_ON), (1, 1, WHENCE)], true);
+        level(&mut e, &[on(60)]);
+        assert_eq!(e.last_message(), "1:-1");
+        let mut e = placed(&[(0, 0, PASS_ON), (1, 1, PASS_ON), (1, 2, WHENCE)], true);
+        level(&mut e, &[on(60)]);
+        assert_eq!(e.last_message(), "2:1");
+    }
+
     /// `get_folder` returns prepared library, patch, factory, and resource-container
     /// directories, or empty string when unset, with zero unhandled actions.
     #[test]

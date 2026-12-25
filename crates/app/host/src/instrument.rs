@@ -453,6 +453,11 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
     let mut origin: Option<(bool, Option<PathBuf>)> = None;
 
     for (n, script) in instrument.scripts.iter().enumerate() {
+        let (of, slot) = (instrument.script_places.get(n).copied()).unwrap_or((0, script.slot));
+        let place = (
+            u8::try_from(of).unwrap_or(u8::MAX),
+            u8::try_from(slot).unwrap_or(u8::MAX),
+        );
         if script.dialect == ir::Dialect::Lua {
             COMPILES.fetch_add(1, Ordering::Relaxed);
             match kontra_lua::compile(&script.source, &lua_modules(script), &script.saved) {
@@ -485,6 +490,7 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
                     let mut planned = crate::script::lua_plan(compiled);
                     planned.midi_channel = script.midi_channel;
                     plan.scripts.push(planned);
+                    plan.script_places.push(place);
                     script_meta.push((
                         if script.name.is_empty() {
                             format!("Slot {}", n + 1)
@@ -576,6 +582,7 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
                         }
                     }
                     plan.scripts.push(planned);
+                    plan.script_places.push(place);
                     script_meta.push((
                         if script.name.is_empty() {
                             format!("Slot {}", n + 1)

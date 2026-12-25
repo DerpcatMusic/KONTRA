@@ -424,7 +424,7 @@ impl Engine {
             event::OUTPUT_INDEX => n.output_index,
             event::SOURCE => match n.origin {
                 Origin::Host => -1,
-                Origin::Child(_) | Origin::Script => i32::from(n.first) - 1,
+                _ => self.plan.note_source(n.first, self.running.slot),
             },
             _ => 0,
         }
@@ -808,7 +808,7 @@ impl Engine {
             }
             Action::ByMarks => event::BY_MARKS | (int(0) & !event::BY_MARKS),
             Action::SignalType => i32::from(self.running.signal()),
-            Action::CurrentScriptSlot => i32::from(self.running.slot),
+            Action::CurrentScriptSlot => i32::from(self.plan.script_slot(self.running.slot)),
             Action::MidiChannel if self.running.is(Kind::MidiIn) => {
                 i32::from(self.running.midi().get(1).copied().unwrap_or(0))
             }
@@ -1288,7 +1288,7 @@ impl Engine {
             Action::ByMarks => event::BY_MARKS | (int(0) & !event::BY_MARKS),
             Action::SignalType => self.running.signal(),
             Action::SetListener | Action::ChangeListenerPar => self.set_listener(int(0), int(1)),
-            Action::CurrentScriptSlot => self.running.slot,
+            Action::CurrentScriptSlot => self.plan.script_slot(self.running.slot),
             Action::SampleRate => self.rate,
             Action::MidiChannel if self.running.is(Kind::MidiIn) => {
                 self.running.midi().get(1).copied().unwrap_or(0)

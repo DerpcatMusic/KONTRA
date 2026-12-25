@@ -1412,6 +1412,10 @@ pub struct Plan {
     /// The instrument's scripts in slot order: an event passes through each
     /// in turn, and a note one plays only through those after it.
     pub scripts: Vec<ScriptPlan>,
+    /// By script: (which instrument of the chain it belongs to, its slot
+    /// there), as scripts count them. One without an entry is the first's,
+    /// at its place in [`Self::scripts`].
+    pub script_places: Vec<(u8, u8)>,
     /// Effects on everything, by slot.
     pub inserts: Vec<Option<ir::Effect>>,
     /// Send effects, by send slot, and the main rack after them.
@@ -1611,6 +1615,28 @@ impl Plan {
         })
     }
 
+    /// The slot script `index` counts as its own (KSP `$CURRENT_SCRIPT_SLOT`).
+    #[must_use]
+    pub fn script_slot(&self, index: u8) -> u8 {
+        self.script_place(index).1
+    }
+
+    /// The slot of the script that played a note, as script `reader` counts
+    /// it; -1 from another instrument of the chain. `first` is the first
+    /// script that note passes, so the one after its player.
+    #[must_use]
+    pub fn note_source(&self, first: u8, reader: u8) -> i32 {
+        first.checked_sub(1).map_or(-1, |player| {
+            let (of, slot) = self.script_place(player);
+            let same = of == self.script_place(reader).0;
+            if same { i32::from(slot) } else { -1 }
+        })
+    }
+
+    fn script_place(&self, index: u8) -> (u8, u8) {
+        (self.script_places.get(usize::from(index)).copied()).unwrap_or((0, index))
+    }
+
     /// Note-table entries for a voice limit: a held or stolen note keeps its
     /// entry, so at least one per voice, 128 at least. The queue holds four per note.
     // ponytail: capped at 4096 (per-note group masks); raise if a library plays more.
@@ -1656,6 +1682,7 @@ impl Plan {
             // Room for every task a script may park ([`kontra_vm::TASKS`]).
             queue: (4 * Self::notes_for(voices)).max(1024) + kontra_vm::TASKS,
             scripts: Vec::new(),
+            script_places: Vec::new(),
             inserts: Vec::new(),
             sends: Vec::new(),
             main: Vec::new(),
