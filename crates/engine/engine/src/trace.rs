@@ -51,27 +51,36 @@ impl crate::Engine {
     ) {
         let Some(trace) = &self.trace else { return };
         let mut controllers = trace.routes.controllers();
+        if controllers == 0 {
+            return;
+        }
+        let source_kind = route.route.driver();
+        let group = self.groups.get(zone.group as usize);
+        let direct_mask = group.map_or(0, |g| source_kind.map_or(0, |s| g.reads_cc_mask(s)));
+        let related_mask = group.map_or(0, |g| {
+            source_kind.map_or(0, |s| g.reads_modulated_cc_mask(s))
+        });
+        let is_onset = trace.routes.is_onset();
+        if is_onset {
+            controllers &= related_mask;
+            if controllers == 0 {
+                return;
+            }
+        }
+        let callback = self
+            .running
+            .is(crate::Kind::Controller)
+            .then_some((self.running.slot, self.running.callback_id));
+        let is_script_channel = source_kind
+            .and_then(kontra_ir::Source::script_channel)
+            .is_some();
         while controllers != 0 {
             let cc = controllers.trailing_zeros() as u8;
             controllers &= controllers - 1;
-            let source_kind = route.route.driver();
-            let group = self.groups.get(zone.group as usize);
-            let direct = group.is_some_and(|g| source_kind.is_some_and(|s| g.reads(s, cc)));
-            let related =
-                group.is_some_and(|g| source_kind.is_some_and(|s| g.reads_modulated(s, cc)));
-            let callback = self
-                .running
-                .is(crate::Kind::Controller)
-                .then_some((self.running.slot, self.running.callback_id));
-            if trace.routes.is_onset() && !related {
-                continue;
-            }
-            if related
-                || callback.is_some()
-                || source_kind
-                    .and_then(kontra_ir::Source::script_channel)
-                    .is_some()
-            {
+            let bit = 1u128 << cc;
+            let direct = (direct_mask & bit) != 0;
+            let related = (related_mask & bit) != 0;
+            if related || callback.is_some() || is_script_channel {
                 trace.routes.push(kontra_trace::RouteSample {
                     frame: self.now.0,
                     controller: cc,

@@ -76,6 +76,7 @@ pub(crate) fn reset(app: &mut App) {
     app.view.menu = None;
     app.view.mixer_open = false;
     app.view.browser_hidden = false;
+    app.view.editor_selection = Default::default();
     app.pick = None;
     for p in &mut app.parts {
         p.open = false;

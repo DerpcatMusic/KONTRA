@@ -764,12 +764,22 @@ fn swap_tray(
     )
 }
 
+fn snap_integer_scale(raw: f64) -> f64 {
+    if (1.0..=1.04).contains(&raw) {
+        1.0
+    } else if (2.0..=2.04).contains(&raw) {
+        2.0
+    } else {
+        raw
+    }
+}
+
 fn fit_single(room: (f64, f64), size: (f64, f64)) -> f64 {
     if room.0 <= 0. || room.1 <= 0. || size.0 <= 0. || size.1 <= 0. {
         return 1.;
     }
     let raw = (room.0 / size.0).min(room.1 / size.1).clamp(0.1, 3.0);
-    if (1.0..1.02).contains(&raw) { 1. } else { raw }
+    snap_integer_scale(raw)
 }
 
 pub(crate) fn fit(chosen: f64, room: (f64, f64), size: (f64, f64)) -> f64 {
@@ -790,7 +800,7 @@ pub(crate) fn fit(chosen: f64, room: (f64, f64), size: (f64, f64)) -> f64 {
     if !raw.is_finite() || raw <= 0. {
         1.
     } else {
-        raw.clamp(0.25, 3.)
+        snap_integer_scale(raw.clamp(0.25, 3.))
     }
 }
 
@@ -1004,10 +1014,14 @@ mod tests {
     #[test]
     fn a_single_kit_view_scales_continuously_with_the_window() {
         assert_eq!(fit_single((1016., 646.), (1000., 636.)), 1.);
+        assert_eq!(fit_single((1035., 660.), (1000., 636.)), 1.);
+        assert_eq!(fit_single((2030., 1300.), (1000., 636.)), 2.);
         assert_eq!(fit_single((990., 636.), (1000., 636.)), 0.99);
         assert!((fit_single((1300., 800.), (1000., 636.)) - 1.258).abs() < 1e-3);
         assert!((fit_single((600., 400.), (1000., 636.)) - 0.6).abs() < 1e-9);
         assert_eq!(fit_single((0., 0.), (1000., 636.)), 1.);
+        assert_eq!(fit(0., (1035., 660.), (1000., 636.)), 1.);
+        assert_eq!(fit(0., (2030., 1300.), (1000., 636.)), 2.);
     }
 
     #[test]

@@ -915,36 +915,47 @@ impl Group {
         usize::from(self.amp_split).min(self.inserts.len())
     }
 
-    /// Whether `source` moves with controller `cc`, through its shaper or
-    /// any input of its blend.
-    pub fn reads(&self, source: ir::Source, cc: u8) -> bool {
+    /// Bitmask of MIDI controllers `0..128` that `source` reads directly,
+    /// through its shaper or any input of its blend.
+    #[must_use]
+    pub fn reads_cc_mask(&self, source: ir::Source) -> u128 {
+        let cc_bit = |s: ir::Source| match s.controller() {
+            Some(cc) if cc < 128 => 1u128 << cc,
+            _ => 0,
+        };
         let blend = |s: ir::Source| match s {
-            ir::Source::Blend(n) => self.blends.get(usize::from(n)).is_some_and(|b| {
-                b.terms.iter().any(|t| {
-                    t.input.source.controller() == Some(cc)
-                        || t.factors
-                            .iter()
-                            .any(|f| f.input.source.controller() == Some(cc))
-                })
+            ir::Source::Blend(n) => self.blends.get(usize::from(n)).map_or(0, |b| {
+                let mut mask = 0u128;
+                for t in &b.terms {
+                    mask |= cc_bit(t.input.source);
+                    for f in &t.factors {
+                        mask |= cc_bit(f.input.source);
+                    }
+                }
+                mask
             }),
-            s => s.controller() == Some(cc),
+            s => cc_bit(s),
         };
         match source {
             ir::Source::Shaped(n) => self
                 .shapers
                 .get(usize::from(n))
-                .is_some_and(|s| blend(s.source)),
+                .map_or(0, |s| blend(s.source)),
             s => blend(s),
         }
     }
 
-    /// Whether a timed source can also move through a controller-driven
-    /// intensity, phase or rate route. The direct source uses [`Self::reads`].
+    /// Whether `source` moves with controller `cc`, through its shaper or
+    /// any input of its blend.
+    pub fn reads(&self, source: ir::Source, cc: u8) -> bool {
+        cc < 128 && (self.reads_cc_mask(source) & (1u128 << cc)) != 0
+    }
+
+    /// Bitmask of MIDI controllers `0..128` that can move `source` directly or
+    /// through a controller-driven intensity, phase or rate route.
     #[must_use]
-    pub fn reads_modulated(&self, source: ir::Source, cc: u8) -> bool {
-        if self.reads(source, cc) {
-            return true;
-        }
+    pub fn reads_modulated_cc_mask(&self, source: ir::Source) -> u128 {
+        let mut mask = self.reads_cc_mask(source);
         let target_source = match source {
             ir::Source::Shaped(n) => self
                 .shapers
@@ -952,10 +963,8 @@ impl Group {
                 .map_or(source, |s| s.source),
             other => other,
         };
-        self.mods
-            .iter()
-            .filter(|m| !m.bypass)
-            .any(|m| match m.route.target {
+        for m in self.mods.iter().filter(|m| !m.bypass) {
+            let affects = match m.route.target {
                 ir::ParamAddr::RouteIntensity { of }
                     if of == target_source
                         && matches!(
@@ -963,28 +972,36 @@ impl Group {
                             ir::Source::Lfo(_) | ir::Source::Envelope(_)
                         ) =>
                 {
-                    self.reads(m.route.source, cc)
+                    true
                 }
                 ir::ParamAddr::LfoParam { lfo, .. } if target_source == ir::Source::Lfo(lfo) => {
-                    self.reads(m.route.source, cc)
+                    true
                 }
-                ir::ParamAddr::LegacyAddIntensity { of } if of == target_source => {
-                    self.reads(m.route.source, cc)
-                }
+                ir::ParamAddr::LegacyAddIntensity { of } if of == target_source => true,
                 ir::ParamAddr::FlexStageLevel { envelope, .. }
                 | ir::ParamAddr::FlexStageTime { envelope, .. }
                 | ir::ParamAddr::FlexStageSlope { envelope, .. }
                     if target_source == ir::Source::Envelope(envelope) =>
                 {
-                    self.reads(m.route.source, cc)
+                    true
                 }
-                ir::ParamAddr::StepModStepAmp { shaper, .. }
-                    if matches!(source, ir::Source::Shaped(n) if shaper.is_none_or(|s| s == n)) =>
-                {
-                    self.reads(m.route.source, cc)
+                ir::ParamAddr::StepModStepAmp { shaper, .. } if matches!(source, ir::Source::Shaped(n) if shaper.is_none_or(|s| s == n)) => {
+                    true
                 }
                 _ => false,
-            })
+            };
+            if affects {
+                mask |= self.reads_cc_mask(m.route.source);
+            }
+        }
+        mask
+    }
+
+    /// Whether a timed source can also move through a controller-driven
+    /// intensity, phase or rate route. The direct source uses [`Self::reads`].
+    #[must_use]
+    pub fn reads_modulated(&self, source: ir::Source, cc: u8) -> bool {
+        cc < 128 && (self.reads_modulated_cc_mask(source) & (1u128 << cc)) != 0
     }
 
     /// Velocity 24 dB down at zero, a gate envelope.
@@ -1768,5 +1785,51 @@ mod route_dependency_tests {
         assert!((fade_in.gain(80) - 1.0).abs() < 1e-6);
         assert!((fade_out.gain(40) - 1.0).abs() < 1e-6);
         assert!(fade_out.gain(80).abs() < 1e-6);
+    }
+
+    #[test]
+    fn reads_modulated_cc_mask_matches_direct_and_lfo_modulated_routes() {
+        let mut group = Group::standard();
+        group.mods = vec![
+            ir::Mod {
+                name: "rate".into(),
+                slot: 1,
+                target: 0,
+                bypass: false,
+                route: ir::ModRoute::new(
+                    ir::Source::Controller(1),
+                    ir::ParamAddr::LfoParam {
+                        lfo: 0,
+                        param: ir::LfoParam::Hz,
+                    },
+                    1.0,
+                ),
+            },
+            ir::Mod {
+                name: "intensity".into(),
+                slot: 2,
+                target: 0,
+                bypass: false,
+                route: ir::ModRoute::new(
+                    ir::Source::Controller(11),
+                    ir::ParamAddr::RouteIntensity {
+                        of: ir::Source::Lfo(0),
+                    },
+                    1.0,
+                ),
+            },
+        ];
+        assert_eq!(group.reads_cc_mask(ir::Source::Controller(7)), 1u128 << 7);
+        assert_eq!(
+            group.reads_modulated_cc_mask(ir::Source::Lfo(0)),
+            (1u128 << 1) | (1u128 << 11)
+        );
+        for cc in 0..128u8 {
+            assert_eq!(group.reads(ir::Source::Controller(7), cc), cc == 7);
+            assert_eq!(
+                group.reads_modulated(ir::Source::Lfo(0), cc),
+                cc == 1 || cc == 11
+            );
+        }
     }
 }

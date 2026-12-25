@@ -11,7 +11,7 @@ colors:
   popup: "oklch(0.305 0 0)"
   control: "oklch(0.329 0 0)"
   seam: "oklch(0.34 0 0)"
-  frame: "oklch(0.45 0 0)"
+  frame: "oklch(0.542 0 0)"
   accent: "oklch(0.74 0 0)"
   ink: "oklch(0.92 0 0)"
   secondary: "oklch(0.72 0 0)"
