@@ -470,25 +470,993 @@ pub fn effect_kind_name(kind: &ir::EffectKind) -> &'static str {
     }
 }
 
-fn push_param(
-    out: &mut [EditParamLive; MAX_EFFECT_PARAMS],
-    count: &mut usize,
+/// Mapping between a normalized `0..=1` control and an effect's stored value.
+#[derive(Clone, Copy, Debug)]
+enum ParamLaw {
+    /// Direct `0..=1` value.
+    Unit,
+    /// Linear `lo..=hi`.
+    Lin(f32, f32),
+    /// Logarithmic `lo..=hi`.
+    Log(f32, f32),
+    /// Linear `0..=max` scaled by `max` (`v / max` and `norm * max`).
+    Scale(f32),
+    /// Linear dB `lo..=hi` backed by linear gain (`gain_to_db` / `db_to_gain`).
+    /// `return_db`: `true` if [`apply_effect_param_norm`] returns dB, `false` if linear gain.
+    GainDb { lo: f32, hi: f32, return_db: bool },
+}
+
+#[derive(Clone, Copy)]
+enum ParamOps {
+    Standard {
+        law: ParamLaw,
+        get: fn(&ir::Effect) -> f32,
+        set: fn(&mut ir::Effect, f32) -> f32,
+    },
+    Custom {
+        reflect: fn(&ir::Effect) -> (f32, f32),
+        apply: fn(&mut ir::Effect, f32) -> f32,
+    },
+}
+
+/// Declarative descriptor for one editable effect parameter.
+#[derive(Clone, Copy)]
+struct EffectParamSpec {
+    id: u16,
     name: &'static str,
-    norm: f32,
     default_norm: f32,
-    phys: f32,
     unit: ParamUnit,
-) {
-    if let Some(slot) = out.get_mut(*count) {
-        *slot = EditParamLive {
-            id: *count as u16,
-            name,
-            norm: norm.clamp(0.0, 1.0),
-            default_norm: default_norm.clamp(0.0, 1.0),
-            phys,
-            unit,
+    ops: ParamOps,
+}
+
+impl EffectParamSpec {
+    #[inline]
+    fn reflect(&self, effect: &ir::Effect) -> (f32, f32) {
+        match self.ops {
+            ParamOps::Standard { law, get, .. } => {
+                let raw = get(effect);
+                match law {
+                    ParamLaw::Unit => (raw.clamp(0.0, 1.0), raw),
+                    ParamLaw::Lin(lo, hi) => (lin_to_norm(raw, lo, hi), raw),
+                    ParamLaw::Log(lo, hi) => (log_to_norm(raw, lo, hi), raw),
+                    ParamLaw::Scale(max) => (raw.clamp(0.0, max) / max, raw),
+                    ParamLaw::GainDb { lo, hi, .. } => {
+                        let db = gain_to_db(raw);
+                        (lin_to_norm(db, lo, hi), db)
+                    }
+                }
+            }
+            ParamOps::Custom { reflect, .. } => reflect(effect),
+        }
+    }
+
+    #[inline]
+    fn apply(&self, effect: &mut ir::Effect, norm: f32) -> f32 {
+        match self.ops {
+            ParamOps::Standard { law, set, .. } => match law {
+                ParamLaw::Unit => set(effect, norm),
+                ParamLaw::Lin(lo, hi) => set(effect, norm_to_lin(norm, lo, hi)),
+                ParamLaw::Log(lo, hi) => set(effect, norm_to_log(norm, lo, hi)),
+                ParamLaw::Scale(max) => set(effect, norm * max),
+                ParamLaw::GainDb { lo, hi, return_db } => {
+                    let db = norm_to_lin(norm, lo, hi);
+                    let gain = set(effect, db_to_gain(db));
+                    if return_db { db } else { gain }
+                }
+            },
+            ParamOps::Custom { apply, .. } => apply(effect, norm),
+        }
+    }
+}
+
+struct EffectParamTable {
+    params: &'static [EffectParamSpec],
+    /// `Compressor` and `Strip` return the clamped `norm` from [`apply_effect_param_norm`].
+    apply_returns_norm: bool,
+}
+
+#[inline]
+fn delay_time_ms(time: ir::DelayTime) -> f32 {
+    match time {
+        ir::DelayTime::Ms(ms) => ms,
+        ir::DelayTime::Beats(b) => b * 500.0,
+    }
+}
+
+fn reflect_shaper_drive(s: &ir::Shaper) -> (f32, f32) {
+    let amt = match &s.curve {
+        ir::DriveCurve::Soft(x)
+        | ir::DriveCurve::Power(x)
+        | ir::DriveCurve::Sine(x)
+        | ir::DriveCurve::Fold(x)
+        | ir::DriveCurve::Tanh(x)
+        | ir::DriveCurve::Atan(x)
+        | ir::DriveCurve::Saturate(x)
+        | ir::DriveCurve::Table { drive: x, .. }
+        | ir::DriveCurve::MonoTable { drive: x, .. }
+        | ir::DriveCurve::Blend { drive: x, .. }
+        | ir::DriveCurve::AsymBlend { t: x, .. } => *x,
+    };
+    let drive_n = match &s.curve {
+        ir::DriveCurve::Soft(_) => lin_to_norm(amt, -1.0, 1.0),
+        ir::DriveCurve::Power(_) | ir::DriveCurve::AsymBlend { .. } => amt.clamp(0.0, 1.0),
+        _ => log_to_norm(amt.max(0.1), 0.1, 20.0),
+    };
+    (drive_n, amt)
+}
+
+fn apply_shaper_drive(s: &mut ir::Shaper, norm: f32) -> f32 {
+    match &mut s.curve {
+        ir::DriveCurve::Soft(x) => {
+            *x = norm_to_lin(norm, -1.0, 1.0);
+            *x
+        }
+        ir::DriveCurve::Power(x) | ir::DriveCurve::AsymBlend { t: x, .. } => {
+            *x = norm;
+            *x
+        }
+        other => {
+            let x = other.amount_mut();
+            *x = norm_to_log(norm, 0.1, 20.0);
+            *x
+        }
+    }
+}
+
+const fn mix_param(id: u16, default_norm: f32) -> EffectParamSpec {
+    EffectParamSpec {
+        id,
+        name: "Mix",
+        default_norm,
+        unit: ParamUnit::Percent,
+        ops: ParamOps::Custom {
+            reflect: |e| {
+                let mix = (1.0 - e.dry).clamp(0.0, 1.0);
+                (mix, mix)
+            },
+            apply: |e, norm| {
+                e.dry = 1.0 - norm;
+                norm
+            },
+        },
+    }
+}
+
+const fn output_param(id: u16) -> EffectParamSpec {
+    EffectParamSpec {
+        id,
+        name: "Output",
+        default_norm: 0.75,
+        unit: ParamUnit::Db,
+        ops: ParamOps::Standard {
+            law: ParamLaw::GainDb {
+                lo: -36.0,
+                hi: 12.0,
+                return_db: false,
+            },
+            get: |e| e.output,
+            set: |e, g| {
+                e.output = g;
+                g
+            },
+        },
+    }
+}
+
+const fn assert_valid_table(specs: &[EffectParamSpec]) {
+    assert!(specs.len() <= MAX_EFFECT_PARAMS);
+    let mut i = 0;
+    while i < specs.len() {
+        assert!(specs[i].id == i as u16);
+        i += 1;
+    }
+}
+
+macro_rules! effect_params_munch {
+    ($pat:pat => [ $($out:expr,)* ]) => {
+        &[ $($out,)* ]
+    };
+    ($pat:pat => [ $($out:expr,)* ] $id:literal : mix($def:expr); $($rest:tt)*) => {
+        effect_params_munch!($pat => [ $($out,)* mix_param($id, $def), ] $($rest)*)
+    };
+    ($pat:pat => [ $($out:expr,)* ] $id:literal : output; $($rest:tt)*) => {
+        effect_params_munch!($pat => [ $($out,)* output_param($id), ] $($rest)*)
+    };
+    ($pat:pat => [ $($out:expr,)* ] $id:literal : $name:literal, $def:expr, $unit:ident, $law:expr, field $field:expr; $($rest:tt)*) => {
+        effect_params_munch!($pat => [
+            $($out,)*
+            EffectParamSpec {
+                id: $id,
+                name: $name,
+                default_norm: $def,
+                unit: ParamUnit::$unit,
+                ops: ParamOps::Standard {
+                    law: $law,
+                    get: |e| match &e.kind {
+                        #[allow(unused_variables)]
+                        $pat => $field,
+                        _ => 0.0,
+                    },
+                    set: |e, v| match &mut e.kind {
+                        #[allow(unused_variables)]
+                        $pat => {
+                            $field = v;
+                            v
+                        }
+                        _ => 0.0,
+                    },
+                },
+            },
+        ] $($rest)*)
+    };
+    ($pat:pat => [ $($out:expr,)* ] $id:literal : $name:literal, $def:expr, $unit:ident, $law:expr, delay_time $field:expr; $($rest:tt)*) => {
+        effect_params_munch!($pat => [
+            $($out,)*
+            EffectParamSpec {
+                id: $id,
+                name: $name,
+                default_norm: $def,
+                unit: ParamUnit::$unit,
+                ops: ParamOps::Standard {
+                    law: $law,
+                    get: |e| match &e.kind {
+                        #[allow(unused_variables)]
+                        $pat => delay_time_ms($field),
+                        _ => 0.0,
+                    },
+                    set: |e, ms| match &mut e.kind {
+                        #[allow(unused_variables)]
+                        $pat => {
+                            $field = ir::DelayTime::Ms(ms);
+                            ms
+                        }
+                        _ => 0.0,
+                    },
+                },
+            },
+        ] $($rest)*)
+    };
+    ($pat:pat => [ $($out:expr,)* ] $id:literal : $name:literal, $def:expr, $unit:ident, $law:expr, rate $field:expr; $($rest:tt)*) => {
+        effect_params_munch!($pat => [
+            $($out,)*
+            EffectParamSpec {
+                id: $id,
+                name: $name,
+                default_norm: $def,
+                unit: ParamUnit::$unit,
+                ops: ParamOps::Standard {
+                    law: $law,
+                    get: |e| match &e.kind {
+                        #[allow(unused_variables)]
+                        $pat => rate_to_hz($field, 120.0),
+                        _ => 0.0,
+                    },
+                    set: |e, hz| match &mut e.kind {
+                        #[allow(unused_variables)]
+                        $pat => {
+                            $field = ir::Rate::Hz(hz);
+                            hz
+                        }
+                        _ => 0.0,
+                    },
+                },
+            },
+        ] $($rest)*)
+    };
+    ($pat:pat => [ $($out:expr,)* ] $id:literal : $name:literal, $def:expr, $unit:ident, opt_log_above($lo:expr, $hi:expr, $thresh:expr), $field:expr; $($rest:tt)*) => {
+        effect_params_munch!($pat => [
+            $($out,)*
+            EffectParamSpec {
+                id: $id,
+                name: $name,
+                default_norm: $def,
+                unit: ParamUnit::$unit,
+                ops: ParamOps::Custom {
+                    reflect: |e| match &e.kind {
+                        #[allow(unused_variables)]
+                        $pat => {
+                            let hz = $field.unwrap_or($lo);
+                            (log_to_norm(hz, $lo, $hi), hz)
+                        }
+                        _ => (0.0, 0.0),
+                    },
+                    apply: |e, norm| match &mut e.kind {
+                        #[allow(unused_variables)]
+                        $pat => {
+                            let hz = norm_to_log(norm, $lo, $hi);
+                            $field = (norm > $thresh).then_some(hz);
+                            hz
+                        }
+                        _ => 0.0,
+                    },
+                },
+            },
+        ] $($rest)*)
+    };
+    ($pat:pat => [ $($out:expr,)* ] $id:literal : $name:literal, $def:expr, $unit:ident, opt_log_below($lo:expr, $hi:expr, $thresh:expr), $field:expr; $($rest:tt)*) => {
+        effect_params_munch!($pat => [
+            $($out,)*
+            EffectParamSpec {
+                id: $id,
+                name: $name,
+                default_norm: $def,
+                unit: ParamUnit::$unit,
+                ops: ParamOps::Custom {
+                    reflect: |e| match &e.kind {
+                        #[allow(unused_variables)]
+                        $pat => {
+                            let hz = $field.unwrap_or($hi);
+                            (log_to_norm(hz, $lo, $hi), hz)
+                        }
+                        _ => (0.0, 0.0),
+                    },
+                    apply: |e, norm| match &mut e.kind {
+                        #[allow(unused_variables)]
+                        $pat => {
+                            let hz = norm_to_log(norm, $lo, $hi);
+                            $field = (norm < $thresh).then_some(hz);
+                            hz
+                        }
+                        _ => 0.0,
+                    },
+                },
+            },
+        ] $($rest)*)
+    };
+    ($pat:pat => [ $($out:expr,)* ] $id:literal : $name:literal, $def:expr, $unit:ident, $law:expr, get $get:expr, set |$v:ident| $set:expr; $($rest:tt)*) => {
+        effect_params_munch!($pat => [
+            $($out,)*
+            EffectParamSpec {
+                id: $id,
+                name: $name,
+                default_norm: $def,
+                unit: ParamUnit::$unit,
+                ops: ParamOps::Standard {
+                    law: $law,
+                    get: |e| match &e.kind {
+                        #[allow(unused_variables)]
+                        $pat => $get,
+                        _ => 0.0,
+                    },
+                    set: |e, $v| match &mut e.kind {
+                        #[allow(unused_variables)]
+                        $pat => $set,
+                        _ => 0.0,
+                    },
+                },
+            },
+        ] $($rest)*)
+    };
+    ($pat:pat => [ $($out:expr,)* ] $id:literal : $name:literal, $def:expr, $unit:ident, reflect $ref:expr, apply |$n:ident| $app:expr; $($rest:tt)*) => {
+        effect_params_munch!($pat => [
+            $($out,)*
+            EffectParamSpec {
+                id: $id,
+                name: $name,
+                default_norm: $def,
+                unit: ParamUnit::$unit,
+                ops: ParamOps::Custom {
+                    reflect: |e| match &e.kind {
+                        #[allow(unused_variables)]
+                        $pat => $ref,
+                        _ => (0.0, 0.0),
+                    },
+                    apply: |e, $n| match &mut e.kind {
+                        #[allow(unused_variables)]
+                        $pat => $app,
+                        _ => 0.0,
+                    },
+                },
+            },
+        ] $($rest)*)
+    };
+}
+
+macro_rules! effect_params {
+    ($name:ident, $pat:pat => [ $($body:tt)* ]) => {
+        const $name: &[EffectParamSpec] = {
+            #[allow(unused_imports)]
+            use ParamLaw::*;
+            #[allow(unused_imports)]
+            use ir::EffectKind as K;
+            const ITEMS: &[EffectParamSpec] = effect_params_munch!($pat => [] $($body)*);
+            assert_valid_table(ITEMS);
+            ITEMS
         };
-        *count += 1;
+    };
+}
+
+macro_rules! compressor_params {
+    ($name:ident, $pat:pat => $c:expr) => {
+        effect_params!($name, $pat => [
+            0: "Threshold", 0.7,  Db,      Lin(-60.0, 0.0),  field $c.threshold_db;
+            1: "Ratio",     0.46, Ratio,   Log(1.0, 20.0),   field $c.ratio;
+            2: "Attack",    0.4,  Ms,      Log(0.1, 200.0),  field $c.attack_ms;
+            3: "Release",   0.45, Ms,      Log(5.0, 2000.0), field $c.release_ms;
+            4: "Knee",      0.25, Db,      Lin(0.0, 24.0),   field $c.knee_db;
+            5: "Makeup",    0.33, Db,      Lin(-12.0, 24.0), field $c.makeup_db;
+            6: "Mix",       1.0,  Percent, Unit,             field $c.mix;
+            7: output;
+        ]);
+    };
+}
+
+effect_params!(FILTER_PARAMS, K::Filter(f) => [
+    0: "Cutoff", 0.67, Hz, Log(20.0, 20_000.0), field f.hz;
+    1: "Resonance", 0.1, Plain, Log(0.5, 24.0),
+        get {
+            let last = usize::from(f.stages.max(1)).saturating_sub(1).min(2);
+            let damp = f.damping.get(last).copied().unwrap_or(1.0);
+            1.0 / damp.max(0.02)
+        },
+        set |q| {
+            let last = usize::from(f.stages.max(1)).saturating_sub(1).min(2);
+            let damp = f.damping.get(last).copied().unwrap_or(1.0);
+            let scale = (1.0 / q) / damp.max(1e-6);
+            for k in &mut f.damping {
+                *k = (*k * scale).clamp(0.02, 2.0);
+            }
+            q
+        };
+    2: "Gain", 0.5, Db, GainDb { lo: -24.0, hi: 24.0, return_db: true }, field f.gain;
+    3: mix(1.0);
+    4: output;
+]);
+
+effect_params!(EQ_PARAMS, K::Eq(bands) => [
+    0:  "Low Freq",   0.5,  Hz,    Log(20.0, 20_000.0), field bands[0].hz;
+    1:  "Low Gain",   0.5,  Db,    Lin(-24.0, 24.0),    field bands[0].gain_db;
+    2:  "Low Q",      0.33, Plain, Log(0.3, 12.0),      field bands[0].q;
+    3:  "LoMid Freq", 0.5,  Hz,    Log(20.0, 20_000.0), field bands[1].hz;
+    4:  "LoMid Gain", 0.5,  Db,    Lin(-24.0, 24.0),    field bands[1].gain_db;
+    5:  "LoMid Q",    0.33, Plain, Log(0.3, 12.0),      field bands[1].q;
+    6:  "HiMid Freq", 0.5,  Hz,    Log(20.0, 20_000.0), field bands[2].hz;
+    7:  "HiMid Gain", 0.5,  Db,    Lin(-24.0, 24.0),    field bands[2].gain_db;
+    8:  "HiMid Q",    0.33, Plain, Log(0.3, 12.0),      field bands[2].q;
+    9:  "High Freq",  0.5,  Hz,    Log(20.0, 20_000.0), field bands[3].hz;
+    10: "High Gain",  0.5,  Db,    Lin(-24.0, 24.0),    field bands[3].gain_db;
+    11: "High Q",     0.33, Plain, Log(0.3, 12.0),      field bands[3].q;
+    12: output;
+]);
+
+effect_params!(EQ_PASS_PARAMS, K::EqPass { bands, hp_hz, lp_hz } => [
+    0:  "B1 Freq", 0.5, Hz, Log(20.0, 20_000.0),              field bands[0].hz;
+    1:  "B1 Gain", 0.5, Db, Lin(-24.0, 24.0),                 field bands[0].gain_db;
+    2:  "B2 Freq", 0.5, Hz, Log(20.0, 20_000.0),              field bands[1].hz;
+    3:  "B2 Gain", 0.5, Db, Lin(-24.0, 24.0),                 field bands[1].gain_db;
+    4:  "B3 Freq", 0.5, Hz, Log(20.0, 20_000.0),              field bands[2].hz;
+    5:  "B3 Gain", 0.5, Db, Lin(-24.0, 24.0),                 field bands[2].gain_db;
+    6:  "B4 Freq", 0.5, Hz, Log(20.0, 20_000.0),              field bands[3].hz;
+    7:  "B4 Gain", 0.5, Db, Lin(-24.0, 24.0),                 field bands[3].gain_db;
+    8:  "HP Freq", 0.0, Hz, opt_log_above(20.0, 2_000.0, 0.01),   *hp_hz;
+    9:  "LP Freq", 1.0, Hz, opt_log_below(1_000.0, 20_000.0, 0.99), *lp_hz;
+    10: output;
+]);
+
+compressor_params!(COMPRESSOR_PARAMS, K::Compressor(c) => c);
+compressor_params!(STRIP_PARAMS, K::Strip(s) => s.compressor);
+
+effect_params!(LIMITER_PARAMS, K::Limiter(l) => [
+    0: "Input",   0.0, Db, Lin(0.0, 24.0),   field l.input_db;
+    1: "Ceiling", 1.0, Db, Lin(-24.0, 0.0),  field l.ceiling_db;
+    2: "Attack",  0.2, Ms, Log(0.1, 50.0),   field l.attack_ms;
+    3: "Release", 0.4, Ms, Log(1.0, 1000.0), field l.release_ms;
+    4: output;
+]);
+
+effect_params!(TRANSIENT_PARAMS, K::Transient(t) => [
+    0: "Attack",  0.5, Percent, Lin(-1.0, 1.0),   field t.attack;
+    1: "Sustain", 0.5, Percent, Lin(-1.0, 1.0),   field t.sustain;
+    2: "Gain",    0.5, Db,      Lin(-12.0, 12.0), field t.gain_db;
+    3: output;
+]);
+
+effect_params!(REVERB_PARAMS, K::Reverb(r) => [
+    0: "Decay", 0.45, Ms,
+        reflect (log_to_norm(r.seconds.max(0.1), 0.1, 20.0), r.seconds * 1000.0),
+        apply |norm| {
+            r.seconds = norm_to_log(norm, 0.1, 20.0);
+            r.seconds
+        };
+    1: "Size",      0.5,  Percent, Unit,                field r.size;
+    2: "Pre-Delay", 0.08, Ms,      Lin(0.0, 250.0),     field r.predelay_ms;
+    3: "Damping",   0.5,  Percent, Unit,                field r.damping;
+    4: "High Cut",  0.8,  Hz,      Log(500.0, 20_000.0), field r.high_cut_hz;
+    5: "Stereo",    1.0,  Percent, Unit,                field r.stereo;
+    6: mix(0.35);
+    7: output;
+]);
+
+effect_params!(DELAY_PARAMS, K::Delay(d) => [
+    0: "Time", 0.5, Ms, Log(1.0, 2000.0), delay_time d.time;
+    1: "Feedback", 0.35, Percent, Scale(0.98),
+        get d.feedback[0][0].abs().max(d.feedback[1][1].abs()),
+        set |fb| {
+            d.feedback[0][0] = fb;
+            d.feedback[1][1] = fb;
+            fb
+        };
+    2: "Damping",   0.75, Hz, Log(500.0, 20_000.0), field d.damping_hz;
+    3: "Low Cut",   0.15, Hz, Log(20.0, 2000.0),    field d.low_cut_hz;
+    4: "Mod Depth", 0.0,  Ms, Lin(0.0, 20.0),       field d.depth_ms;
+    5: mix(0.35);
+    6: output;
+]);
+
+effect_params!(DUAL_DELAY_PARAMS, K::DualDelay(d) => [
+    0: "Time L",   0.5,  Ms,      Log(1.0, 2000.0), delay_time d.time_l;
+    1: "Time R",   0.5,  Ms,      Log(1.0, 2000.0), delay_time d.time_r;
+    2: "FB L",     0.35, Percent, Scale(0.98),      field d.feedback_l;
+    3: "FB R",     0.35, Percent, Scale(0.98),      field d.feedback_r;
+    4: "Cross FB", 0.0,  Percent, Scale(0.98),      field d.cross_feedback;
+    5: mix(0.35);
+    6: output;
+]);
+
+effect_params!(PHASER_PARAMS, K::Phaser(p) => [
+    0: "Rate",     0.35, Hz,      Log(0.05, 16.0),   rate p.rate;
+    1: "Center",   0.5,  Hz,      Log(40.0, 8000.0), field p.hz;
+    2: "Spread",   0.5,  Hz,      Log(20.0, 8000.0), field p.spread_hz;
+    3: "Feedback", 0.5,  Percent, Lin(-0.95, 0.95),  field p.feedback;
+    4: mix(0.5);
+    5: output;
+]);
+
+effect_params!(NOTCHES_PARAMS, K::Notches(p) => [
+    0: "Rate",     0.35, Hz,      Log(0.05, 16.0),   rate p.rate;
+    1: "Center",   0.5,  Hz,      Log(40.0, 8000.0), field p.hz;
+    2: "Depth",    0.5,  Percent, Unit,              field p.depth;
+    3: "Feedback", 0.5,  Percent, Lin(-0.95, 0.95),  field p.feedback;
+    4: "Mix",      0.5,  Percent, Unit,              field p.mix;
+    5: output;
+]);
+
+effect_params!(ENSEMBLE_PARAMS, K::Ensemble(e) => [
+    0: "Rate",     0.35, Hz,      Log(0.05, 12.0), field e.hz;
+    1: "Depth",    0.5,  Percent, Unit,            field e.sweep;
+    2: "Feedback", 0.5,  Percent, Lin(-0.9, 0.9),  field e.feedback;
+    3: "Wet",      0.5,  Percent, Unit,            field e.wet;
+    4: output;
+]);
+
+effect_params!(OVERDRIVE_PARAMS, K::Overdrive(o) => [
+    0: "Drive", 0.35, Plain,   Log(0.5, 40.0),                                 field o.drive;
+    1: "Mix",   1.0,  Percent, Unit,                                           field o.mix;
+    2: "Level", 0.67, Db,      GainDb { lo: -24.0, hi: 12.0, return_db: true }, field o.level;
+    3: output;
+]);
+
+effect_params!(CLIPPER_PARAMS, K::Clipper(c) => [
+    0: "Drive",      0.35, Plain,   Log(0.5, 40.0),       field c.drive;
+    1: "Tone",       0.75, Hz,      Log(400.0, 20_000.0), field c.tone_hz;
+    2: "Saturation", 0.5,  Percent, Unit,                 field c.saturation;
+    3: mix(1.0);
+    4: output;
+]);
+
+effect_params!(CRUSH_PARAMS, K::Crush(c) => [
+    0: "Rate",  1.0,  Hz,      Log(200.0, 48_000.0), field c.rate;
+    1: "Bits",  0.65, Plain,   Lin(1.0, 24.0),       field c.bits;
+    2: "Noise", 0.0,  Percent, Unit,                 field c.noise;
+    3: output;
+]);
+
+effect_params!(RING_MOD_PARAMS, K::RingMod(r) => [
+    0: "Freq",  0.45, Hz,      Log(20.0, 8000.0), field r.hz;
+    1: "Drive", 0.25, Plain,   Lin(0.0, 4.0),     field r.drive;
+    2: "Wet",   0.5,  Percent, Unit,              field r.wet;
+    3: output;
+]);
+
+effect_params!(STEREO_PARAMS, K::Stereo { width, pan } => [
+    0: "Width", 0.5, Percent,
+        reflect (width.clamp(0.0, 1.0), *width * 2.0),
+        apply |norm| {
+            *width = norm;
+            *width
+        };
+    1: "Pan", 0.5, Pan, Lin(-1.0, 1.0), field *pan;
+    2: output;
+]);
+
+effect_params!(GAIN_PARAMS, K::Gain(g) => [
+    0: "Gain", (0.0_f32 - -60.0) / (24.0 - -60.0), Db,
+        GainDb { lo: -60.0, hi: 24.0, return_db: false }, field *g;
+]);
+
+effect_params!(FORMANT_PARAMS, K::Formant(f) => [
+    0: "Talk",  0.5, Percent, Unit, field f.talk;
+    1: "Sharp", 0.5, Percent, Unit, field f.sharp;
+    2: "Size",  0.5, Percent, Unit, field f.size;
+    3: mix(1.0);
+    4: output;
+]);
+
+effect_params!(ROTARY_PARAMS, K::Rotary(r) => [
+    0: "Slow Hz",  0.2, Hz,      Lin(0.2, 4.0),  field r.horn_slow_hz;
+    1: "Fast Hz",  0.5, Hz,      Lin(2.0, 12.0), field r.horn_fast_hz;
+    2: "Balance",  0.5, Pan,     Lin(-1.0, 1.0), field r.balance;
+    3: "Distance", 0.5, Percent, Unit,           field r.distance;
+    4: "Mix",      1.0, Percent, Unit,           field r.mix;
+]);
+
+effect_params!(SENDS_PARAMS, K::Sends(levels) => [
+    0: "Send 1", 0.0, Db, GainDb { lo: -60.0, hi: 12.0, return_db: false }, field levels[0];
+    1: "Send 2", 0.0, Db, GainDb { lo: -60.0, hi: 12.0, return_db: false }, field levels[1];
+    2: "Send 3", 0.0, Db, GainDb { lo: -60.0, hi: 12.0, return_db: false }, field levels[2];
+    3: "Send 4", 0.0, Db, GainDb { lo: -60.0, hi: 12.0, return_db: false }, field levels[3];
+    4: "Send 5", 0.0, Db, GainDb { lo: -60.0, hi: 12.0, return_db: false }, field levels[4];
+    5: "Send 6", 0.0, Db, GainDb { lo: -60.0, hi: 12.0, return_db: false }, field levels[5];
+    6: "Send 7", 0.0, Db, GainDb { lo: -60.0, hi: 12.0, return_db: false }, field levels[6];
+    7: "Send 8", 0.0, Db, GainDb { lo: -60.0, hi: 12.0, return_db: false }, field levels[7];
+]);
+
+effect_params!(SHAPER_PARAMS, K::Shaper(s) => [
+    0: "Drive", 0.5, Plain,
+        reflect reflect_shaper_drive(s),
+        apply |norm| apply_shaper_drive(s, norm);
+    1: "Tone LP", 1.0, Hz, opt_log_below(200.0, 20_000.0, 0.995), s.lowpass_hz;
+    2: "Low Cut", 0.0, Hz, opt_log_above(20.0, 2000.0, 0.005),    s.highpass_hz;
+    3: mix(1.0);
+    4: output;
+]);
+
+effect_params!(COLOR_SAT_PARAMS, K::ColorSat(c) => [
+    0: "Drive",  0.3, Percent, Unit,                field c.drive;
+    1: "Bass",   0.5, Db,      Lin(-18.0, 18.0),    field c.bass_db;
+    2: "Mid",    0.5, Db,      Lin(-18.0, 18.0),    field c.mid_db;
+    3: "Treble", 0.5, Db,      Lin(-18.0, 18.0),    field c.treble_db;
+    4: "LPF",    1.0, Hz,      Log(500.0, 20_000.0), field c.lpf_hz;
+    5: "HPF",    0.0, Hz,      Log(20.0, 2000.0),   field c.hpf_hz;
+    6: "Mix",    1.0, Percent, Unit,                field c.mix;
+    7: output;
+]);
+
+effect_params!(CABINET_PARAMS, K::Cabinet(c) => [
+    0: "Size",   0.5, Plain,   Lin(-1.0, 1.0),   field c.size;
+    1: "Air",    0.3, Percent, Unit,             field c.air;
+    2: "Bass",   0.5, Db,      Lin(-18.0, 18.0), field c.bass_db;
+    3: "Treble", 0.5, Db,      Lin(-18.0, 18.0), field c.treble_db;
+    4: mix(1.0);
+    5: output;
+]);
+
+effect_params!(AMP_STACK_PARAMS, K::AmpStack(a) => [
+    0: "Gain",     0.5, Percent, Unit,             field a.preamp_gain;
+    1: "Drive",    0.5, Percent, Unit,             field a.drive;
+    2: "Bass",     0.5, Db,      Lin(-15.0, 15.0), field a.bass_db;
+    3: "Mid",      0.5, Db,      Lin(-15.0, 15.0), field a.mid_db;
+    4: "Treble",   0.5, Db,      Lin(-15.0, 15.0), field a.treble_db;
+    5: "Presence", 0.5, Db,      Lin(-15.0, 15.0), field a.presence_db;
+    6: "Master",   0.7, Percent, Unit,             field a.master;
+    7: output;
+]);
+
+effect_params!(SUPERFAST100_PARAMS, K::Superfast100(a) => [
+    0: "Gain",     0.5,  Percent, Unit,             field a.gain;
+    1: "Bass",     0.5,  Db,      Lin(-15.0, 15.0), field a.bass_db;
+    2: "Mid",      0.5,  Db,      Lin(-15.0, 15.0), field a.mid_db;
+    3: "Treble",   0.5,  Db,      Lin(-15.0, 15.0), field a.treble_db;
+    4: "Presence", 0.5,  Db,      Lin(-15.0, 15.0), field a.presence_db;
+    5: "Master",   0.7,  Percent, Unit,             field a.master;
+    6: "Output",   0.67, Db,      Lin(-24.0, 12.0), field a.output_db;
+]);
+
+effect_params!(EP_PREAMPS_PARAMS, K::EpPreamps(e) => [
+    0: "Drive",      0.4,  Percent, Unit,             field e.drive;
+    1: "Bass",       0.5,  Db,      Lin(-15.0, 15.0), field e.bass_db;
+    2: "Mid",        0.5,  Db,      Lin(-15.0, 15.0), field e.mid_db;
+    3: "Treble",     0.5,  Db,      Lin(-15.0, 15.0), field e.treble_db;
+    4: "Trem Rate",  0.4,  Hz,      Log(0.2, 20.0),   rate e.trem_rate;
+    5: "Trem Depth", 0.0,  Percent, Unit,             field e.trem_depth;
+    6: "Output",     0.67, Db,      Lin(-24.0, 12.0), field e.output_db;
+]);
+
+effect_params!(FUZZ_PARAMS, K::Fuzz(f) => [
+    0: "Gain",   0.6, Percent, Unit,             field f.gain;
+    1: "Tone",   0.5, Percent, Unit,             field f.tone;
+    2: "Bias",   0.5, Percent, Unit,             field f.bias;
+    3: "Bass",   0.5, Db,      Lin(-15.0, 15.0), field f.bass_db;
+    4: "Treble", 0.5, Db,      Lin(-15.0, 15.0), field f.treble_db;
+    5: "Mix",    1.0, Percent, Unit,             field f.mix;
+    6: "Level",  0.7, Percent, Unit,             field f.level;
+]);
+
+effect_params!(BIG_FUZZ_PARAMS, K::BigFuzz(f) => [
+    0: "Sustain", 0.6, Percent, Unit,             field f.sustain;
+    1: "Tone",    0.5, Percent, Unit,             field f.tone;
+    2: "Bass",    0.5, Db,      Lin(-15.0, 15.0), field f.bass_db;
+    3: "Treble",  0.5, Db,      Lin(-15.0, 15.0), field f.treble_db;
+    4: "Mix",     1.0, Percent, Unit,             field f.mix;
+    5: "Level",   0.7, Percent, Unit,             field f.level;
+]);
+
+effect_params!(CHAINSAW_PARAMS, K::Chainsaw(c) => [
+    0: "Drive", 0.6, Percent, Unit, field c.drive;
+    1: "Low",   0.5, Percent, Unit, field c.low;
+    2: "High",  0.5, Percent, Unit, field c.high;
+    3: "Mix",   1.0, Percent, Unit, field c.mix;
+    4: "Level", 0.7, Percent, Unit, field c.level;
+]);
+
+effect_params!(COMB_BANK_PARAMS, K::CombBank(c) => [
+    0: "Rate",     0.3, Hz,      Log(0.05, 16.0),   rate c.rate;
+    1: "Depth",    0.5, Percent, Unit,              field c.depth;
+    2: "Freq",     0.4, Hz,      Log(40.0, 4000.0), field c.root_hz;
+    3: "Feedback", 0.6, Percent, Lin(-0.95, 0.95),  field c.feedback;
+    4: "Damping",  0.3, Percent, Unit,              field c.damping;
+    5: "Mix",      0.5, Percent, Unit,              field c.mix;
+]);
+
+effect_params!(WAH_PARAMS, K::Wah(w) => [
+    0: "Pedal",     0.5, Hz,    Log(200.0, 4500.0), field w.peak_hz;
+    1: "Resonance", 0.4, Plain, Log(0.5, 16.0),     field w.peak_q;
+    2: "Gain",      0.5, Plain, Lin(0.0, 4.0),      field w.peak_gain;
+    3: mix(1.0);
+    4: output;
+]);
+
+effect_params!(AUTO_WAH_PARAMS, K::AutoWah(w) => [
+    0: "Base Freq", 0.4,  Hz,      Log(100.0, 4000.0), field w.base_hz;
+    1: "Depth",     0.6,  Percent, Unit,               field w.depth;
+    2: "Sens",      0.5,  Percent, Unit,               field w.sensitivity;
+    3: "Resonance", 0.5,  Percent, Lin(0.05, 0.95),    field w.resonance;
+    4: "Attack",    0.2,  Ms,      Log(1.0, 200.0),    field w.attack_ms;
+    5: "Release",   0.35, Ms,      Log(10.0, 1000.0),  field w.release_ms;
+    6: "Mix",       1.0,  Percent, Unit,               field w.mix;
+]);
+
+effect_params!(GATE_PARAMS, K::Gate(g) => [
+    0: "Threshold", 0.55, Db,      Lin(-90.0, 0.0),  field g.threshold_db;
+    1: "Range",     0.0,  Db,      Lin(-90.0, 0.0),  field g.range_db;
+    2: "Attack",    0.2,  Ms,      Log(0.1, 100.0),  field g.attack_ms;
+    3: "Hold",      0.25, Ms,      Log(0.1, 500.0),  field g.hold_ms;
+    4: "Release",   0.35, Ms,      Log(5.0, 2000.0), field g.release_ms;
+    5: "Mix",       1.0,  Percent, Unit,             field g.mix;
+]);
+
+effect_params!(GATER_PARAMS, K::Gater(g) => [
+    0: "Rate",  0.45, Hz,      Log(0.25, 32.0), rate g.rate;
+    1: "Shape", 0.5,  Percent, Unit,            field g.shape;
+    2: "Noise", 0.0,  Percent, Unit,            field g.noise;
+    3: "Mix",   1.0,  Percent, Unit,            field g.mix;
+]);
+
+effect_params!(TREMOLO_PARAMS, K::Tremolo(t) => [
+    0: "Rate",   0.45, Hz,      Log(0.1, 25.0),                                  rate t.rate;
+    1: "Depth",  0.5,  Percent, Unit,                                            field t.depth;
+    2: "Phase",  0.0,  Plain,   Lin(0.0, 360.0),                                 field t.stereo_phase_deg;
+    3: "Smooth", 0.2,  Percent, Unit,                                            field t.smooth;
+    4: "Gain",   0.67, Db,      GainDb { lo: -24.0, hi: 12.0, return_db: false }, field t.gain;
+]);
+
+effect_params!(SCANNER_PARAMS, K::Scanner(s) => [
+    0: "Rate",  0.5, Hz,      Log(0.1, 20.0), field s.hz;
+    1: "Blend", 0.5, Percent, Unit,           field s.blend;
+    2: "High",  0.5, Percent, Unit,           field s.high;
+    3: "Mix",   1.0, Percent, Unit,           field s.mix;
+]);
+
+effect_params!(SHIFTER_PARAMS, K::Shifter(s) => [
+    0: "Pitch", 0.5, Semitones, Lin(-24.0, 24.0),
+        get s.speed[0].max(0.125).log2() * 12.0,
+        set |semi| {
+            let ratio = 2.0f32.powf(semi / 12.0);
+            s.speed = [ratio, ratio];
+            semi
+        };
+    1: "Time",     0.4,  Ms,      Log(1.0, 1000.0), delay_time s.time;
+    2: "Feedback", 0.25, Percent, Scale(0.95),      field s.feedback;
+    3: "Cross",    0.0,  Percent, Unit,             field s.cross;
+    4: mix(0.5);
+    5: output;
+]);
+
+effect_params!(STEREO_DETUNE_PARAMS, K::StereoDetune(d) => [
+    0: "Detune", 0.35, Percent, Unit,              field d.ratio;
+    1: "Spread", 0.5,  Percent, Unit,              field d.spread;
+    2: "Split",  0.35, Hz,      Log(80.0, 4000.0), field d.split_hz;
+    3: "Mix",    0.5,  Percent, Unit,              field d.mix;
+]);
+
+effect_params!(REVERB_DELIGHT_PARAMS, K::ReverbDelight(r) => [
+    0: "Reverb", 0.4, Percent, Unit,
+        get r.verb_volume,
+        set |v| {
+            r.verb_volume = v;
+            r.verb_on = v > 0.001;
+            r.verb_volume
+        };
+    1: "Bass",      0.5,  Db, Lin(-15.0, 15.0), field r.bass_db;
+    2: "Treble",    0.5,  Db, Lin(-15.0, 15.0), field r.treble_db;
+    3: "Trem Rate", 0.45, Hz, Log(0.2, 20.0),   rate r.trem_rate;
+    4: "Trem Depth", 0.0, Percent, Unit,
+        get r.trem_depth,
+        set |v| {
+            r.trem_depth = v;
+            r.trem_on = v > 0.001;
+            r.trem_depth
+        };
+    5: "Volume", 0.7, Percent, Unit, field r.volume;
+]);
+
+effect_params!(MULTIBAND_COMP_PARAMS, K::MultibandComp(m) => [
+    0: "Low Xover",  0.4,  Hz,      Log(40.0, 1000.0),    field m.low_hz;
+    1: "High Xover", 0.45, Hz,      Log(1000.0, 16_000.0), field m.high_hz;
+    2: "Low Thr",    0.67, Db,      Lin(-60.0, 0.0),      field m.bands[0].threshold_db;
+    3: "Mid Thr",    0.67, Db,      Lin(-60.0, 0.0),      field m.bands[1].threshold_db;
+    4: "High Thr",   0.67, Db,      Lin(-60.0, 0.0),      field m.bands[2].threshold_db;
+    5: "Low Gain",   0.5,  Db,      Lin(-18.0, 18.0),     field m.bands[0].gain_db;
+    6: "Mid Gain",   0.5,  Db,      Lin(-18.0, 18.0),     field m.bands[1].gain_db;
+    7: "High Gain",  0.5,  Db,      Lin(-18.0, 18.0),     field m.bands[2].gain_db;
+    8: "Mix",        1.0,  Percent, Unit,                 field m.mix;
+    9: "Output",     0.67, Db,      Lin(-24.0, 12.0),     field m.output_db;
+]);
+
+effect_params!(SURROUND_PANNER_PARAMS, K::SurroundPanner(p) => [
+    0: "Pan X",   0.5,  Pan,     Lin(-1.0, 1.0),                                  field p.offset_x;
+    1: "Depth Y", 0.5,  Plain,   Lin(-1.0, 1.0),                                  field p.offset_y;
+    2: "Size",    0.5,  Percent, Unit,                                            field p.size;
+    3: "Diverge", 0.5,  Percent, Unit,                                            field p.divergence;
+    4: "Gain",    0.67, Db,      GainDb { lo: -24.0, hi: 12.0, return_db: false }, field p.gain;
+]);
+
+effect_params!(BEAT_MASHER_PARAMS, K::BeatMasher(b) => [
+    0: "Length", 0.25, Plain,   Lin(0.125, 4.0), field b.length_beats;
+    1: "Rotate", 0.0,  Percent, Unit,            field b.rotate;
+    2: "Gate",   1.0,  Percent, Unit,            field b.gate;
+    3: "Mix",    1.0,  Percent, Unit,            field b.mix;
+]);
+
+effect_params!(BEAT_SLICER_PARAMS, K::BeatSlicer(b) => [
+    0: "Buzz", 0.0, Percent, Unit, field b.buzz;
+    1: "Style", 0.0, Plain, Lin(0.0, 7.0),
+        get f32::from(b.style),
+        set |v| {
+            b.style = v.round() as u8;
+            f32::from(b.style)
+        };
+    2: "Mix", 1.0, Percent, Unit, field b.mix;
+]);
+
+effect_params!(REVERSE_GRAIN_PARAMS, K::ReverseGrain(r) => [
+    0: "Speed", 0.2, Plain, Lin(0.25, 4.0), field r.speed;
+    1: "Grain", 0.5, Ms,    Log(5.0, 500.0), field r.grain_ms;
+    2: "Pitch", 0.5, Semitones, Lin(-24.0, 24.0),
+        get r.pitch_ratio.max(0.25).log2() * 12.0,
+        set |semi| {
+            r.pitch_ratio = 2.0f32.powf(semi / 12.0);
+            semi
+        };
+    3: "Mix", 1.0, Percent, Unit, field r.mix;
+]);
+
+effect_params!(TRANSPOSE_STRETCH_PARAMS, K::TransposeStretch(t) => [
+    0: "Pitch",   0.5,  Semitones, Lin(-24.0, 24.0), field t.semitones;
+    1: "Stretch", 0.5,  Percent,   Unit,             field t.amount;
+    2: "Grain",   0.45, Ms,        Log(5.0, 500.0),  field t.grain_ms;
+    3: "Mix",     1.0,  Percent,   Unit,             field t.mix;
+]);
+
+effect_params!(SPECTRAL_MORPH_PARAMS, K::SpectralMorph(s) => [
+    0: "Morph",  0.5, Percent, Unit, field s.morph;
+    1: "Amount", 0.5, Percent, Unit, field s.amount;
+    2: output;
+]);
+
+effect_params!(CASCADE_PARAMS, K::Cascade(c) => [
+    0: "Freq", 0.6, Hz, Log(20.0, 20_000.0),                             field c.hz;
+    1: "Gain", 0.5, Db, GainDb { lo: -24.0, hi: 24.0, return_db: false }, field c.gain;
+    2: mix(1.0);
+    3: output;
+]);
+
+effect_params!(CLOCKED_PARAMS, K::Clocked(c) => [
+    0: "Cutoff",    0.7, Percent, Unit, field c.cutoff;
+    1: "Resonance", 0.2, Percent, Unit, field c.resonance;
+    2: mix(1.0);
+    3: output;
+]);
+
+effect_params!(INVERT_PARAMS, K::Invert { phase, swap } => [
+    0: "Phase", 1.0, Percent, Unit,
+        get if *phase { 1.0 } else { 0.0 },
+        set |v| {
+            *phase = v >= 0.5;
+            if *phase { 1.0 } else { 0.0 }
+        };
+    1: "Swap LR", 0.0, Percent, Unit,
+        get if *swap { 1.0 } else { 0.0 },
+        set |v| {
+            *swap = v >= 0.5;
+            if *swap { 1.0 } else { 0.0 }
+        };
+    2: output;
+]);
+
+effect_params!(MATRIX_PARAMS, K::Matrix(m) => [
+    0: "L -> L", 1.0, Plain, Lin(-1.0, 1.0), field m[0][0];
+    1: "R -> L", 0.5, Plain, Lin(-1.0, 1.0), field m[0][1];
+    2: "L -> R", 0.5, Plain, Lin(-1.0, 1.0), field m[1][0];
+    3: "R -> R", 1.0, Plain, Lin(-1.0, 1.0), field m[1][1];
+    4: output;
+]);
+
+effect_params!(DEFAULT_PARAMS, _ => [
+    0: mix(1.0);
+    1: output;
+]);
+
+fn effect_param_table(kind: &ir::EffectKind) -> EffectParamTable {
+    use ir::EffectKind as K;
+    let params = match kind {
+        K::Filter(_) => FILTER_PARAMS,
+        K::Eq(_) => EQ_PARAMS,
+        K::EqPass { .. } => EQ_PASS_PARAMS,
+        K::Compressor(_) => {
+            return EffectParamTable {
+                params: COMPRESSOR_PARAMS,
+                apply_returns_norm: true,
+            };
+        }
+        K::Strip(_) => {
+            return EffectParamTable {
+                params: STRIP_PARAMS,
+                apply_returns_norm: true,
+            };
+        }
+        K::Limiter(_) => LIMITER_PARAMS,
+        K::Transient(_) => TRANSIENT_PARAMS,
+        K::Reverb(_) => REVERB_PARAMS,
+        K::Delay(_) => DELAY_PARAMS,
+        K::DualDelay(_) => DUAL_DELAY_PARAMS,
+        K::Phaser(_) => PHASER_PARAMS,
+        K::Notches(_) => NOTCHES_PARAMS,
+        K::Ensemble(_) => ENSEMBLE_PARAMS,
+        K::Overdrive(_) => OVERDRIVE_PARAMS,
+        K::Clipper(_) => CLIPPER_PARAMS,
+        K::Crush(_) => CRUSH_PARAMS,
+        K::RingMod(_) => RING_MOD_PARAMS,
+        K::Stereo { .. } => STEREO_PARAMS,
+        K::Gain(_) => GAIN_PARAMS,
+        K::Formant(_) => FORMANT_PARAMS,
+        K::Rotary(_) => ROTARY_PARAMS,
+        K::Sends(_) => SENDS_PARAMS,
+        K::Shaper(_) => SHAPER_PARAMS,
+        K::ColorSat(_) => COLOR_SAT_PARAMS,
+        K::Cabinet(_) => CABINET_PARAMS,
+        K::AmpStack(_) => AMP_STACK_PARAMS,
+        K::Superfast100(_) => SUPERFAST100_PARAMS,
+        K::EpPreamps(_) => EP_PREAMPS_PARAMS,
+        K::Fuzz(_) => FUZZ_PARAMS,
+        K::BigFuzz(_) => BIG_FUZZ_PARAMS,
+        K::Chainsaw(_) => CHAINSAW_PARAMS,
+        K::CombBank(_) => COMB_BANK_PARAMS,
+        K::Wah(_) => WAH_PARAMS,
+        K::AutoWah(_) => AUTO_WAH_PARAMS,
+        K::Gate(_) => GATE_PARAMS,
+        K::Gater(_) => GATER_PARAMS,
+        K::Tremolo(_) => TREMOLO_PARAMS,
+        K::Scanner(_) => SCANNER_PARAMS,
+        K::Shifter(_) => SHIFTER_PARAMS,
+        K::StereoDetune(_) => STEREO_DETUNE_PARAMS,
+        K::ReverbDelight(_) => REVERB_DELIGHT_PARAMS,
+        K::MultibandComp(_) => MULTIBAND_COMP_PARAMS,
+        K::SurroundPanner(_) => SURROUND_PANNER_PARAMS,
+        K::BeatMasher(_) => BEAT_MASHER_PARAMS,
+        K::BeatSlicer(_) => BEAT_SLICER_PARAMS,
+        K::ReverseGrain(_) => REVERSE_GRAIN_PARAMS,
+        K::TransposeStretch(_) => TRANSPOSE_STRETCH_PARAMS,
+        K::SpectralMorph(_) => SPECTRAL_MORPH_PARAMS,
+        K::Cascade(_) => CASCADE_PARAMS,
+        K::Clocked(_) => CLOCKED_PARAMS,
+        K::Invert { .. } => INVERT_PARAMS,
+        K::Matrix(_) => MATRIX_PARAMS,
+        _ => DEFAULT_PARAMS,
+    };
+    EffectParamTable {
+        params,
+        apply_returns_norm: false,
     }
 }
 
@@ -497,3460 +1465,36 @@ pub fn reflect_effect_params(
     effect: &ir::Effect,
     out: &mut [EditParamLive; MAX_EFFECT_PARAMS],
 ) -> u8 {
-    use ir::EffectKind as K;
+    let table = effect_param_table(&effect.kind);
     let mut n = 0usize;
-    let out_db = gain_to_db(effect.output);
-    let mix = (1.0 - effect.dry).clamp(0.0, 1.0);
-    let out_n = lin_to_norm(out_db, -36.0, 12.0);
-    match &effect.kind {
-        K::Filter(f) => {
-            let last = usize::from(f.stages.max(1)).saturating_sub(1).min(2);
-            let damp = f.damping.get(last).copied().unwrap_or(1.0);
-            let q = 1.0 / damp.max(0.02);
-            let gdb = gain_to_db(f.gain);
-            push_param(
-                out,
-                &mut n,
-                "Cutoff",
-                log_to_norm(f.hz, 20.0, 20_000.0),
-                0.67,
-                f.hz,
-                ParamUnit::Hz,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Resonance",
-                log_to_norm(q, 0.5, 24.0),
-                0.1,
-                q,
-                ParamUnit::Plain,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Gain",
-                lin_to_norm(gdb, -24.0, 24.0),
-                0.5,
-                gdb,
-                ParamUnit::Db,
-            );
-            push_param(out, &mut n, "Mix", mix, 1.0, mix, ParamUnit::Percent);
-            push_param(out, &mut n, "Output", out_n, 0.75, out_db, ParamUnit::Db);
-        }
-        K::Eq(bands) => {
-            let labels = [
-                ("Low Freq", "Low Gain", "Low Q"),
-                ("LoMid Freq", "LoMid Gain", "LoMid Q"),
-                ("HiMid Freq", "HiMid Gain", "HiMid Q"),
-                ("High Freq", "High Gain", "High Q"),
-            ];
-            for (b, (lf, lg, lq)) in bands.iter().zip(labels) {
-                push_param(
-                    out,
-                    &mut n,
-                    lf,
-                    log_to_norm(b.hz, 20.0, 20_000.0),
-                    0.5,
-                    b.hz,
-                    ParamUnit::Hz,
-                );
-                push_param(
-                    out,
-                    &mut n,
-                    lg,
-                    lin_to_norm(b.gain_db, -24.0, 24.0),
-                    0.5,
-                    b.gain_db,
-                    ParamUnit::Db,
-                );
-                push_param(
-                    out,
-                    &mut n,
-                    lq,
-                    log_to_norm(b.q, 0.3, 12.0),
-                    0.33,
-                    b.q,
-                    ParamUnit::Plain,
-                );
-            }
-            push_param(out, &mut n, "Output", out_n, 0.75, out_db, ParamUnit::Db);
-        }
-        K::EqPass {
-            bands,
-            hp_hz,
-            lp_hz,
-        } => {
-            let labels = [
-                ("B1 Freq", "B1 Gain"),
-                ("B2 Freq", "B2 Gain"),
-                ("B3 Freq", "B3 Gain"),
-                ("B4 Freq", "B4 Gain"),
-            ];
-            for (b, (lf, lg)) in bands.iter().zip(labels) {
-                push_param(
-                    out,
-                    &mut n,
-                    lf,
-                    log_to_norm(b.hz, 20.0, 20_000.0),
-                    0.5,
-                    b.hz,
-                    ParamUnit::Hz,
-                );
-                push_param(
-                    out,
-                    &mut n,
-                    lg,
-                    lin_to_norm(b.gain_db, -24.0, 24.0),
-                    0.5,
-                    b.gain_db,
-                    ParamUnit::Db,
-                );
-            }
-            let hp = hp_hz.unwrap_or(20.0);
-            let lp = lp_hz.unwrap_or(20_000.0);
-            push_param(
-                out,
-                &mut n,
-                "HP Freq",
-                log_to_norm(hp, 20.0, 2_000.0),
-                0.0,
-                hp,
-                ParamUnit::Hz,
-            );
-            push_param(
-                out,
-                &mut n,
-                "LP Freq",
-                log_to_norm(lp, 1_000.0, 20_000.0),
-                1.0,
-                lp,
-                ParamUnit::Hz,
-            );
-            push_param(out, &mut n, "Output", out_n, 0.75, out_db, ParamUnit::Db);
-        }
-        K::Compressor(c) => reflect_compressor(c, out_db, out, &mut n),
-        K::Strip(s) => reflect_compressor(&s.compressor, out_db, out, &mut n),
-        K::Limiter(l) => {
-            push_param(
-                out,
-                &mut n,
-                "Input",
-                lin_to_norm(l.input_db, 0.0, 24.0),
-                0.0,
-                l.input_db,
-                ParamUnit::Db,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Ceiling",
-                lin_to_norm(l.ceiling_db, -24.0, 0.0),
-                1.0,
-                l.ceiling_db,
-                ParamUnit::Db,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Attack",
-                log_to_norm(l.attack_ms.max(0.1), 0.1, 50.0),
-                0.2,
-                l.attack_ms,
-                ParamUnit::Ms,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Release",
-                log_to_norm(l.release_ms.max(1.0), 1.0, 1000.0),
-                0.4,
-                l.release_ms,
-                ParamUnit::Ms,
-            );
-            push_param(out, &mut n, "Output", out_n, 0.75, out_db, ParamUnit::Db);
-        }
-        K::Transient(t) => {
-            push_param(
-                out,
-                &mut n,
-                "Attack",
-                lin_to_norm(t.attack, -1.0, 1.0),
-                0.5,
-                t.attack,
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Sustain",
-                lin_to_norm(t.sustain, -1.0, 1.0),
-                0.5,
-                t.sustain,
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Gain",
-                lin_to_norm(t.gain_db, -12.0, 12.0),
-                0.5,
-                t.gain_db,
-                ParamUnit::Db,
-            );
-            push_param(out, &mut n, "Output", out_n, 0.75, out_db, ParamUnit::Db);
-        }
-        K::Reverb(r) => {
-            push_param(
-                out,
-                &mut n,
-                "Decay",
-                log_to_norm(r.seconds.max(0.1), 0.1, 20.0),
-                0.45,
-                r.seconds * 1000.0,
-                ParamUnit::Ms,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Size",
-                r.size.clamp(0.0, 1.0),
-                0.5,
-                r.size,
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Pre-Delay",
-                lin_to_norm(r.predelay_ms, 0.0, 250.0),
-                0.08,
-                r.predelay_ms,
-                ParamUnit::Ms,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Damping",
-                r.damping.clamp(0.0, 1.0),
-                0.5,
-                r.damping,
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "High Cut",
-                log_to_norm(r.high_cut_hz.max(500.0), 500.0, 20_000.0),
-                0.8,
-                r.high_cut_hz,
-                ParamUnit::Hz,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Stereo",
-                r.stereo.clamp(0.0, 1.0),
-                1.0,
-                r.stereo,
-                ParamUnit::Percent,
-            );
-            push_param(out, &mut n, "Mix", mix, 0.35, mix, ParamUnit::Percent);
-            push_param(out, &mut n, "Output", out_n, 0.75, out_db, ParamUnit::Db);
-        }
-        K::Delay(d) => {
-            let ms = match d.time {
-                ir::DelayTime::Ms(ms) => ms,
-                ir::DelayTime::Beats(b) => b * 500.0,
+    for spec in table.params {
+        let (norm, phys) = spec.reflect(effect);
+        if let Some(slot) = out.get_mut(n) {
+            *slot = EditParamLive {
+                id: spec.id,
+                name: spec.name,
+                norm: norm.clamp(0.0, 1.0),
+                default_norm: spec.default_norm.clamp(0.0, 1.0),
+                phys,
+                unit: spec.unit,
             };
-            let fb = d.feedback[0][0].abs().max(d.feedback[1][1].abs());
-            push_param(
-                out,
-                &mut n,
-                "Time",
-                log_to_norm(ms.max(1.0), 1.0, 2000.0),
-                0.5,
-                ms,
-                ParamUnit::Ms,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Feedback",
-                fb.clamp(0.0, 0.98) / 0.98,
-                0.35,
-                fb,
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Damping",
-                log_to_norm(d.damping_hz.max(500.0), 500.0, 20_000.0),
-                0.75,
-                d.damping_hz,
-                ParamUnit::Hz,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Low Cut",
-                log_to_norm(d.low_cut_hz.max(20.0), 20.0, 2000.0),
-                0.15,
-                d.low_cut_hz,
-                ParamUnit::Hz,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Mod Depth",
-                lin_to_norm(d.depth_ms, 0.0, 20.0),
-                0.0,
-                d.depth_ms,
-                ParamUnit::Ms,
-            );
-            push_param(out, &mut n, "Mix", mix, 0.35, mix, ParamUnit::Percent);
-            push_param(out, &mut n, "Output", out_n, 0.75, out_db, ParamUnit::Db);
-        }
-        K::DualDelay(d) => {
-            let ms_l = match d.time_l {
-                ir::DelayTime::Ms(ms) => ms,
-                ir::DelayTime::Beats(b) => b * 500.0,
-            };
-            let ms_r = match d.time_r {
-                ir::DelayTime::Ms(ms) => ms,
-                ir::DelayTime::Beats(b) => b * 500.0,
-            };
-            push_param(
-                out,
-                &mut n,
-                "Time L",
-                log_to_norm(ms_l.max(1.0), 1.0, 2000.0),
-                0.5,
-                ms_l,
-                ParamUnit::Ms,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Time R",
-                log_to_norm(ms_r.max(1.0), 1.0, 2000.0),
-                0.5,
-                ms_r,
-                ParamUnit::Ms,
-            );
-            push_param(
-                out,
-                &mut n,
-                "FB L",
-                d.feedback_l.clamp(0.0, 0.98) / 0.98,
-                0.35,
-                d.feedback_l,
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "FB R",
-                d.feedback_r.clamp(0.0, 0.98) / 0.98,
-                0.35,
-                d.feedback_r,
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Cross FB",
-                d.cross_feedback.clamp(0.0, 0.98) / 0.98,
-                0.0,
-                d.cross_feedback,
-                ParamUnit::Percent,
-            );
-            push_param(out, &mut n, "Mix", mix, 0.35, mix, ParamUnit::Percent);
-            push_param(out, &mut n, "Output", out_n, 0.75, out_db, ParamUnit::Db);
-        }
-        K::Phaser(p) => {
-            let hz = rate_to_hz(p.rate, 120.0);
-            push_param(
-                out,
-                &mut n,
-                "Rate",
-                log_to_norm(hz.max(0.05), 0.05, 16.0),
-                0.35,
-                hz,
-                ParamUnit::Hz,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Center",
-                log_to_norm(p.hz.max(40.0), 40.0, 8000.0),
-                0.5,
-                p.hz,
-                ParamUnit::Hz,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Spread",
-                log_to_norm(p.spread_hz.max(20.0), 20.0, 8000.0),
-                0.5,
-                p.spread_hz,
-                ParamUnit::Hz,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Feedback",
-                lin_to_norm(p.feedback, -0.95, 0.95),
-                0.5,
-                p.feedback,
-                ParamUnit::Percent,
-            );
-            push_param(out, &mut n, "Mix", mix, 0.5, mix, ParamUnit::Percent);
-            push_param(out, &mut n, "Output", out_n, 0.75, out_db, ParamUnit::Db);
-        }
-        K::Notches(p) => {
-            let hz = rate_to_hz(p.rate, 120.0);
-            push_param(
-                out,
-                &mut n,
-                "Rate",
-                log_to_norm(hz.max(0.05), 0.05, 16.0),
-                0.35,
-                hz,
-                ParamUnit::Hz,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Center",
-                log_to_norm(p.hz.max(40.0), 40.0, 8000.0),
-                0.5,
-                p.hz,
-                ParamUnit::Hz,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Depth",
-                p.depth.clamp(0.0, 1.0),
-                0.5,
-                p.depth,
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Feedback",
-                lin_to_norm(p.feedback, -0.95, 0.95),
-                0.5,
-                p.feedback,
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Mix",
-                p.mix.clamp(0.0, 1.0),
-                0.5,
-                p.mix,
-                ParamUnit::Percent,
-            );
-            push_param(out, &mut n, "Output", out_n, 0.75, out_db, ParamUnit::Db);
-        }
-        K::Ensemble(e) => {
-            push_param(
-                out,
-                &mut n,
-                "Rate",
-                log_to_norm(e.hz.max(0.05), 0.05, 12.0),
-                0.35,
-                e.hz,
-                ParamUnit::Hz,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Depth",
-                e.sweep.clamp(0.0, 1.0),
-                0.5,
-                e.sweep,
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Feedback",
-                lin_to_norm(e.feedback, -0.9, 0.9),
-                0.5,
-                e.feedback,
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Wet",
-                e.wet.clamp(0.0, 1.0),
-                0.5,
-                e.wet,
-                ParamUnit::Percent,
-            );
-            push_param(out, &mut n, "Output", out_n, 0.75, out_db, ParamUnit::Db);
-        }
-        K::Overdrive(o) => {
-            let ldb = gain_to_db(o.level);
-            push_param(
-                out,
-                &mut n,
-                "Drive",
-                log_to_norm(o.drive.max(0.5), 0.5, 40.0),
-                0.35,
-                o.drive,
-                ParamUnit::Plain,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Mix",
-                o.mix.clamp(0.0, 1.0),
-                1.0,
-                o.mix,
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Level",
-                lin_to_norm(ldb, -24.0, 12.0),
-                0.67,
-                ldb,
-                ParamUnit::Db,
-            );
-            push_param(out, &mut n, "Output", out_n, 0.75, out_db, ParamUnit::Db);
-        }
-        K::Clipper(c) => {
-            push_param(
-                out,
-                &mut n,
-                "Drive",
-                log_to_norm(c.drive.max(0.5), 0.5, 40.0),
-                0.35,
-                c.drive,
-                ParamUnit::Plain,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Tone",
-                log_to_norm(c.tone_hz.max(400.0), 400.0, 20_000.0),
-                0.75,
-                c.tone_hz,
-                ParamUnit::Hz,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Saturation",
-                c.saturation.clamp(0.0, 1.0),
-                0.5,
-                c.saturation,
-                ParamUnit::Percent,
-            );
-            push_param(out, &mut n, "Mix", mix, 1.0, mix, ParamUnit::Percent);
-            push_param(out, &mut n, "Output", out_n, 0.75, out_db, ParamUnit::Db);
-        }
-        K::Crush(c) => {
-            push_param(
-                out,
-                &mut n,
-                "Rate",
-                log_to_norm(c.rate.max(200.0), 200.0, 48_000.0),
-                1.0,
-                c.rate,
-                ParamUnit::Hz,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Bits",
-                lin_to_norm(c.bits, 1.0, 24.0),
-                0.65,
-                c.bits,
-                ParamUnit::Plain,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Noise",
-                c.noise.clamp(0.0, 1.0),
-                0.0,
-                c.noise,
-                ParamUnit::Percent,
-            );
-            push_param(out, &mut n, "Output", out_n, 0.75, out_db, ParamUnit::Db);
-        }
-        K::RingMod(r) => {
-            push_param(
-                out,
-                &mut n,
-                "Freq",
-                log_to_norm(r.hz.max(20.0), 20.0, 8000.0),
-                0.45,
-                r.hz,
-                ParamUnit::Hz,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Drive",
-                lin_to_norm(r.drive, 0.0, 4.0),
-                0.25,
-                r.drive,
-                ParamUnit::Plain,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Wet",
-                r.wet.clamp(0.0, 1.0),
-                0.5,
-                r.wet,
-                ParamUnit::Percent,
-            );
-            push_param(out, &mut n, "Output", out_n, 0.75, out_db, ParamUnit::Db);
-        }
-        K::Stereo { width, pan } => {
-            push_param(
-                out,
-                &mut n,
-                "Width",
-                width.clamp(0.0, 1.0),
-                0.5,
-                *width * 2.0,
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Pan",
-                lin_to_norm(*pan, -1.0, 1.0),
-                0.5,
-                *pan,
-                ParamUnit::Pan,
-            );
-            push_param(out, &mut n, "Output", out_n, 0.75, out_db, ParamUnit::Db);
-        }
-        K::Gain(g) => {
-            let db = gain_to_db(*g);
-            push_param(
-                out,
-                &mut n,
-                "Gain",
-                lin_to_norm(db, -60.0, 24.0),
-                lin_to_norm(0.0, -60.0, 24.0),
-                db,
-                ParamUnit::Db,
-            );
-        }
-        K::Formant(f) => {
-            push_param(
-                out,
-                &mut n,
-                "Talk",
-                f.talk.clamp(0.0, 1.0),
-                0.5,
-                f.talk,
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Sharp",
-                f.sharp.clamp(0.0, 1.0),
-                0.5,
-                f.sharp,
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Size",
-                f.size.clamp(0.0, 1.0),
-                0.5,
-                f.size,
-                ParamUnit::Percent,
-            );
-            push_param(out, &mut n, "Mix", mix, 1.0, mix, ParamUnit::Percent);
-            push_param(out, &mut n, "Output", out_n, 0.75, out_db, ParamUnit::Db);
-        }
-        K::Rotary(r) => {
-            push_param(
-                out,
-                &mut n,
-                "Slow Hz",
-                lin_to_norm(r.horn_slow_hz, 0.2, 4.0),
-                0.2,
-                r.horn_slow_hz,
-                ParamUnit::Hz,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Fast Hz",
-                lin_to_norm(r.horn_fast_hz, 2.0, 12.0),
-                0.5,
-                r.horn_fast_hz,
-                ParamUnit::Hz,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Balance",
-                lin_to_norm(r.balance, -1.0, 1.0),
-                0.5,
-                r.balance,
-                ParamUnit::Pan,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Distance",
-                r.distance.clamp(0.0, 1.0),
-                0.5,
-                r.distance,
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Mix",
-                r.mix.clamp(0.0, 1.0),
-                1.0,
-                r.mix,
-                ParamUnit::Percent,
-            );
-        }
-        K::Sends(levels) => {
-            let names = [
-                "Send 1", "Send 2", "Send 3", "Send 4", "Send 5", "Send 6", "Send 7", "Send 8",
-            ];
-            for (lvl, name) in levels.iter().zip(names) {
-                let db = gain_to_db(*lvl);
-                push_param(
-                    out,
-                    &mut n,
-                    name,
-                    lin_to_norm(db, -60.0, 12.0),
-                    0.0,
-                    db,
-                    ParamUnit::Db,
-                );
-            }
-        }
-        K::Shaper(s) => {
-            let amt = match &s.curve {
-                ir::DriveCurve::Soft(x)
-                | ir::DriveCurve::Power(x)
-                | ir::DriveCurve::Sine(x)
-                | ir::DriveCurve::Fold(x)
-                | ir::DriveCurve::Tanh(x)
-                | ir::DriveCurve::Atan(x)
-                | ir::DriveCurve::Saturate(x)
-                | ir::DriveCurve::Table { drive: x, .. }
-                | ir::DriveCurve::MonoTable { drive: x, .. }
-                | ir::DriveCurve::Blend { drive: x, .. }
-                | ir::DriveCurve::AsymBlend { t: x, .. } => *x,
-            };
-            let drive_n = match &s.curve {
-                ir::DriveCurve::Soft(_) => lin_to_norm(amt, -1.0, 1.0),
-                ir::DriveCurve::Power(_) | ir::DriveCurve::AsymBlend { .. } => amt.clamp(0.0, 1.0),
-                _ => log_to_norm(amt.max(0.1), 0.1, 20.0),
-            };
-            let lp = s.lowpass_hz.unwrap_or(20_000.0);
-            let hp = s.highpass_hz.unwrap_or(20.0);
-            push_param(out, &mut n, "Drive", drive_n, 0.5, amt, ParamUnit::Plain);
-            push_param(
-                out,
-                &mut n,
-                "Tone LP",
-                log_to_norm(lp, 200.0, 20_000.0),
-                1.0,
-                lp,
-                ParamUnit::Hz,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Low Cut",
-                log_to_norm(hp, 20.0, 2000.0),
-                0.0,
-                hp,
-                ParamUnit::Hz,
-            );
-            push_param(out, &mut n, "Mix", mix, 1.0, mix, ParamUnit::Percent);
-            push_param(out, &mut n, "Output", out_n, 0.75, out_db, ParamUnit::Db);
-        }
-        K::ColorSat(c) => {
-            push_param(
-                out,
-                &mut n,
-                "Drive",
-                lin_to_norm(c.drive, 0.0, 1.0),
-                0.3,
-                c.drive,
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Bass",
-                lin_to_norm(c.bass_db, -18.0, 18.0),
-                0.5,
-                c.bass_db,
-                ParamUnit::Db,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Mid",
-                lin_to_norm(c.mid_db, -18.0, 18.0),
-                0.5,
-                c.mid_db,
-                ParamUnit::Db,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Treble",
-                lin_to_norm(c.treble_db, -18.0, 18.0),
-                0.5,
-                c.treble_db,
-                ParamUnit::Db,
-            );
-            push_param(
-                out,
-                &mut n,
-                "LPF",
-                log_to_norm(c.lpf_hz, 500.0, 20_000.0),
-                1.0,
-                c.lpf_hz,
-                ParamUnit::Hz,
-            );
-            push_param(
-                out,
-                &mut n,
-                "HPF",
-                log_to_norm(c.hpf_hz, 20.0, 2000.0),
-                0.0,
-                c.hpf_hz,
-                ParamUnit::Hz,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Mix",
-                c.mix.clamp(0.0, 1.0),
-                1.0,
-                c.mix,
-                ParamUnit::Percent,
-            );
-            push_param(out, &mut n, "Output", out_n, 0.75, out_db, ParamUnit::Db);
-        }
-        K::Cabinet(c) => {
-            push_param(
-                out,
-                &mut n,
-                "Size",
-                lin_to_norm(c.size, -1.0, 1.0),
-                0.5,
-                c.size,
-                ParamUnit::Plain,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Air",
-                c.air.clamp(0.0, 1.0),
-                0.3,
-                c.air,
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Bass",
-                lin_to_norm(c.bass_db, -18.0, 18.0),
-                0.5,
-                c.bass_db,
-                ParamUnit::Db,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Treble",
-                lin_to_norm(c.treble_db, -18.0, 18.0),
-                0.5,
-                c.treble_db,
-                ParamUnit::Db,
-            );
-            push_param(out, &mut n, "Mix", mix, 1.0, mix, ParamUnit::Percent);
-            push_param(out, &mut n, "Output", out_n, 0.75, out_db, ParamUnit::Db);
-        }
-        K::AmpStack(a) => {
-            push_param(
-                out,
-                &mut n,
-                "Gain",
-                lin_to_norm(a.preamp_gain, 0.0, 1.0),
-                0.5,
-                a.preamp_gain,
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Drive",
-                lin_to_norm(a.drive, 0.0, 1.0),
-                0.5,
-                a.drive,
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Bass",
-                lin_to_norm(a.bass_db, -15.0, 15.0),
-                0.5,
-                a.bass_db,
-                ParamUnit::Db,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Mid",
-                lin_to_norm(a.mid_db, -15.0, 15.0),
-                0.5,
-                a.mid_db,
-                ParamUnit::Db,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Treble",
-                lin_to_norm(a.treble_db, -15.0, 15.0),
-                0.5,
-                a.treble_db,
-                ParamUnit::Db,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Presence",
-                lin_to_norm(a.presence_db, -15.0, 15.0),
-                0.5,
-                a.presence_db,
-                ParamUnit::Db,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Master",
-                lin_to_norm(a.master, 0.0, 1.0),
-                0.7,
-                a.master,
-                ParamUnit::Percent,
-            );
-            push_param(out, &mut n, "Output", out_n, 0.75, out_db, ParamUnit::Db);
-        }
-        K::Superfast100(a) => {
-            push_param(
-                out,
-                &mut n,
-                "Gain",
-                a.gain.clamp(0.0, 1.0),
-                0.5,
-                a.gain,
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Bass",
-                lin_to_norm(a.bass_db, -15.0, 15.0),
-                0.5,
-                a.bass_db,
-                ParamUnit::Db,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Mid",
-                lin_to_norm(a.mid_db, -15.0, 15.0),
-                0.5,
-                a.mid_db,
-                ParamUnit::Db,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Treble",
-                lin_to_norm(a.treble_db, -15.0, 15.0),
-                0.5,
-                a.treble_db,
-                ParamUnit::Db,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Presence",
-                lin_to_norm(a.presence_db, -15.0, 15.0),
-                0.5,
-                a.presence_db,
-                ParamUnit::Db,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Master",
-                a.master.clamp(0.0, 1.0),
-                0.7,
-                a.master,
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Output",
-                lin_to_norm(a.output_db, -24.0, 12.0),
-                0.67,
-                a.output_db,
-                ParamUnit::Db,
-            );
-        }
-        K::EpPreamps(e) => {
-            push_param(
-                out,
-                &mut n,
-                "Drive",
-                e.drive.clamp(0.0, 1.0),
-                0.4,
-                e.drive,
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Bass",
-                lin_to_norm(e.bass_db, -15.0, 15.0),
-                0.5,
-                e.bass_db,
-                ParamUnit::Db,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Mid",
-                lin_to_norm(e.mid_db, -15.0, 15.0),
-                0.5,
-                e.mid_db,
-                ParamUnit::Db,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Treble",
-                lin_to_norm(e.treble_db, -15.0, 15.0),
-                0.5,
-                e.treble_db,
-                ParamUnit::Db,
-            );
-            let hz = rate_to_hz(e.trem_rate, 120.0);
-            push_param(
-                out,
-                &mut n,
-                "Trem Rate",
-                log_to_norm(hz, 0.2, 20.0),
-                0.4,
-                hz,
-                ParamUnit::Hz,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Trem Depth",
-                e.trem_depth.clamp(0.0, 1.0),
-                0.0,
-                e.trem_depth,
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Output",
-                lin_to_norm(e.output_db, -24.0, 12.0),
-                0.67,
-                e.output_db,
-                ParamUnit::Db,
-            );
-        }
-        K::Fuzz(f) => {
-            push_param(
-                out,
-                &mut n,
-                "Gain",
-                f.gain.clamp(0.0, 1.0),
-                0.6,
-                f.gain,
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Tone",
-                f.tone.clamp(0.0, 1.0),
-                0.5,
-                f.tone,
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Bias",
-                f.bias.clamp(0.0, 1.0),
-                0.5,
-                f.bias,
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Bass",
-                lin_to_norm(f.bass_db, -15.0, 15.0),
-                0.5,
-                f.bass_db,
-                ParamUnit::Db,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Treble",
-                lin_to_norm(f.treble_db, -15.0, 15.0),
-                0.5,
-                f.treble_db,
-                ParamUnit::Db,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Mix",
-                f.mix.clamp(0.0, 1.0),
-                1.0,
-                f.mix,
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Level",
-                f.level.clamp(0.0, 1.0),
-                0.7,
-                f.level,
-                ParamUnit::Percent,
-            );
-        }
-        K::BigFuzz(f) => {
-            push_param(
-                out,
-                &mut n,
-                "Sustain",
-                f.sustain.clamp(0.0, 1.0),
-                0.6,
-                f.sustain,
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Tone",
-                f.tone.clamp(0.0, 1.0),
-                0.5,
-                f.tone,
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Bass",
-                lin_to_norm(f.bass_db, -15.0, 15.0),
-                0.5,
-                f.bass_db,
-                ParamUnit::Db,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Treble",
-                lin_to_norm(f.treble_db, -15.0, 15.0),
-                0.5,
-                f.treble_db,
-                ParamUnit::Db,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Mix",
-                f.mix.clamp(0.0, 1.0),
-                1.0,
-                f.mix,
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Level",
-                f.level.clamp(0.0, 1.0),
-                0.7,
-                f.level,
-                ParamUnit::Percent,
-            );
-        }
-        K::Chainsaw(c) => {
-            push_param(
-                out,
-                &mut n,
-                "Drive",
-                c.drive.clamp(0.0, 1.0),
-                0.6,
-                c.drive,
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Low",
-                c.low.clamp(0.0, 1.0),
-                0.5,
-                c.low,
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "High",
-                c.high.clamp(0.0, 1.0),
-                0.5,
-                c.high,
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Mix",
-                c.mix.clamp(0.0, 1.0),
-                1.0,
-                c.mix,
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Level",
-                c.level.clamp(0.0, 1.0),
-                0.7,
-                c.level,
-                ParamUnit::Percent,
-            );
-        }
-        K::CombBank(c) => {
-            let hz = rate_to_hz(c.rate, 120.0);
-            push_param(
-                out,
-                &mut n,
-                "Rate",
-                log_to_norm(hz, 0.05, 16.0),
-                0.3,
-                hz,
-                ParamUnit::Hz,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Depth",
-                c.depth.clamp(0.0, 1.0),
-                0.5,
-                c.depth,
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Freq",
-                log_to_norm(c.root_hz, 40.0, 4000.0),
-                0.4,
-                c.root_hz,
-                ParamUnit::Hz,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Feedback",
-                lin_to_norm(c.feedback, -0.95, 0.95),
-                0.6,
-                c.feedback,
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Damping",
-                c.damping.clamp(0.0, 1.0),
-                0.3,
-                c.damping,
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Mix",
-                c.mix.clamp(0.0, 1.0),
-                0.5,
-                c.mix,
-                ParamUnit::Percent,
-            );
-        }
-        K::Wah(w) => {
-            push_param(
-                out,
-                &mut n,
-                "Pedal",
-                log_to_norm(w.peak_hz, 200.0, 4500.0),
-                0.5,
-                w.peak_hz,
-                ParamUnit::Hz,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Resonance",
-                log_to_norm(w.peak_q, 0.5, 16.0),
-                0.4,
-                w.peak_q,
-                ParamUnit::Plain,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Gain",
-                lin_to_norm(w.peak_gain, 0.0, 4.0),
-                0.5,
-                w.peak_gain,
-                ParamUnit::Plain,
-            );
-            push_param(out, &mut n, "Mix", mix, 1.0, mix, ParamUnit::Percent);
-            push_param(out, &mut n, "Output", out_n, 0.75, out_db, ParamUnit::Db);
-        }
-        K::AutoWah(w) => {
-            push_param(
-                out,
-                &mut n,
-                "Base Freq",
-                log_to_norm(w.base_hz, 100.0, 4000.0),
-                0.4,
-                w.base_hz,
-                ParamUnit::Hz,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Depth",
-                w.depth.clamp(0.0, 1.0),
-                0.6,
-                w.depth,
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Sens",
-                w.sensitivity.clamp(0.0, 1.0),
-                0.5,
-                w.sensitivity,
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Resonance",
-                lin_to_norm(w.resonance, 0.05, 0.95),
-                0.5,
-                w.resonance,
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Attack",
-                log_to_norm(w.attack_ms, 1.0, 200.0),
-                0.2,
-                w.attack_ms,
-                ParamUnit::Ms,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Release",
-                log_to_norm(w.release_ms, 10.0, 1000.0),
-                0.35,
-                w.release_ms,
-                ParamUnit::Ms,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Mix",
-                w.mix.clamp(0.0, 1.0),
-                1.0,
-                w.mix,
-                ParamUnit::Percent,
-            );
-        }
-        K::Gate(g) => {
-            push_param(
-                out,
-                &mut n,
-                "Threshold",
-                lin_to_norm(g.threshold_db, -90.0, 0.0),
-                0.55,
-                g.threshold_db,
-                ParamUnit::Db,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Range",
-                lin_to_norm(g.range_db, -90.0, 0.0),
-                0.0,
-                g.range_db,
-                ParamUnit::Db,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Attack",
-                log_to_norm(g.attack_ms, 0.1, 100.0),
-                0.2,
-                g.attack_ms,
-                ParamUnit::Ms,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Hold",
-                log_to_norm(g.hold_ms.max(0.1), 0.1, 500.0),
-                0.25,
-                g.hold_ms,
-                ParamUnit::Ms,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Release",
-                log_to_norm(g.release_ms, 5.0, 2000.0),
-                0.35,
-                g.release_ms,
-                ParamUnit::Ms,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Mix",
-                g.mix.clamp(0.0, 1.0),
-                1.0,
-                g.mix,
-                ParamUnit::Percent,
-            );
-        }
-        K::Gater(g) => {
-            let hz = rate_to_hz(g.rate, 120.0);
-            push_param(
-                out,
-                &mut n,
-                "Rate",
-                log_to_norm(hz, 0.25, 32.0),
-                0.45,
-                hz,
-                ParamUnit::Hz,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Shape",
-                g.shape.clamp(0.0, 1.0),
-                0.5,
-                g.shape,
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Noise",
-                g.noise.clamp(0.0, 1.0),
-                0.0,
-                g.noise,
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Mix",
-                g.mix.clamp(0.0, 1.0),
-                1.0,
-                g.mix,
-                ParamUnit::Percent,
-            );
-        }
-        K::Tremolo(t) => {
-            let hz = rate_to_hz(t.rate, 120.0);
-            push_param(
-                out,
-                &mut n,
-                "Rate",
-                log_to_norm(hz, 0.1, 25.0),
-                0.45,
-                hz,
-                ParamUnit::Hz,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Depth",
-                t.depth.clamp(0.0, 1.0),
-                0.5,
-                t.depth,
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Phase",
-                lin_to_norm(t.stereo_phase_deg, 0.0, 360.0),
-                0.0,
-                t.stereo_phase_deg,
-                ParamUnit::Plain,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Smooth",
-                t.smooth.clamp(0.0, 1.0),
-                0.2,
-                t.smooth,
-                ParamUnit::Percent,
-            );
-            let gdb = gain_to_db(t.gain);
-            push_param(
-                out,
-                &mut n,
-                "Gain",
-                lin_to_norm(gdb, -24.0, 12.0),
-                0.67,
-                gdb,
-                ParamUnit::Db,
-            );
-        }
-        K::Scanner(s) => {
-            push_param(
-                out,
-                &mut n,
-                "Rate",
-                log_to_norm(s.hz, 0.1, 20.0),
-                0.5,
-                s.hz,
-                ParamUnit::Hz,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Blend",
-                s.blend.clamp(0.0, 1.0),
-                0.5,
-                s.blend,
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "High",
-                s.high.clamp(0.0, 1.0),
-                0.5,
-                s.high,
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Mix",
-                s.mix.clamp(0.0, 1.0),
-                1.0,
-                s.mix,
-                ParamUnit::Percent,
-            );
-        }
-        K::Shifter(s) => {
-            let ms = match s.time {
-                ir::DelayTime::Ms(ms) => ms,
-                ir::DelayTime::Beats(b) => b * 500.0,
-            };
-            let semi = s.speed[0].max(0.125).log2() * 12.0;
-            push_param(
-                out,
-                &mut n,
-                "Pitch",
-                lin_to_norm(semi, -24.0, 24.0),
-                0.5,
-                semi,
-                ParamUnit::Semitones,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Time",
-                log_to_norm(ms.max(1.0), 1.0, 1000.0),
-                0.4,
-                ms,
-                ParamUnit::Ms,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Feedback",
-                s.feedback.clamp(0.0, 0.95) / 0.95,
-                0.25,
-                s.feedback,
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Cross",
-                s.cross.clamp(0.0, 1.0),
-                0.0,
-                s.cross,
-                ParamUnit::Percent,
-            );
-            push_param(out, &mut n, "Mix", mix, 0.5, mix, ParamUnit::Percent);
-            push_param(out, &mut n, "Output", out_n, 0.75, out_db, ParamUnit::Db);
-        }
-        K::StereoDetune(d) => {
-            push_param(
-                out,
-                &mut n,
-                "Detune",
-                lin_to_norm(d.ratio, 0.0, 1.0),
-                0.35,
-                d.ratio,
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Spread",
-                d.spread.clamp(0.0, 1.0),
-                0.5,
-                d.spread,
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Split",
-                log_to_norm(d.split_hz, 80.0, 4000.0),
-                0.35,
-                d.split_hz,
-                ParamUnit::Hz,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Mix",
-                d.mix.clamp(0.0, 1.0),
-                0.5,
-                d.mix,
-                ParamUnit::Percent,
-            );
-        }
-        K::ReverbDelight(r) => {
-            push_param(
-                out,
-                &mut n,
-                "Reverb",
-                r.verb_volume.clamp(0.0, 1.0),
-                0.4,
-                r.verb_volume,
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Bass",
-                lin_to_norm(r.bass_db, -15.0, 15.0),
-                0.5,
-                r.bass_db,
-                ParamUnit::Db,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Treble",
-                lin_to_norm(r.treble_db, -15.0, 15.0),
-                0.5,
-                r.treble_db,
-                ParamUnit::Db,
-            );
-            let hz = rate_to_hz(r.trem_rate, 120.0);
-            push_param(
-                out,
-                &mut n,
-                "Trem Rate",
-                log_to_norm(hz, 0.2, 20.0),
-                0.45,
-                hz,
-                ParamUnit::Hz,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Trem Depth",
-                r.trem_depth.clamp(0.0, 1.0),
-                0.0,
-                r.trem_depth,
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Volume",
-                r.volume.clamp(0.0, 1.0),
-                0.7,
-                r.volume,
-                ParamUnit::Percent,
-            );
-        }
-        K::MultibandComp(m) => {
-            push_param(
-                out,
-                &mut n,
-                "Low Xover",
-                log_to_norm(m.low_hz, 40.0, 1000.0),
-                0.4,
-                m.low_hz,
-                ParamUnit::Hz,
-            );
-            push_param(
-                out,
-                &mut n,
-                "High Xover",
-                log_to_norm(m.high_hz, 1000.0, 16_000.0),
-                0.45,
-                m.high_hz,
-                ParamUnit::Hz,
-            );
-            let band_labels = ["Low Thr", "Mid Thr", "High Thr"];
-            for (b, label) in m.bands.iter().zip(band_labels) {
-                push_param(
-                    out,
-                    &mut n,
-                    label,
-                    lin_to_norm(b.threshold_db, -60.0, 0.0),
-                    0.67,
-                    b.threshold_db,
-                    ParamUnit::Db,
-                );
-            }
-            let gain_labels = ["Low Gain", "Mid Gain", "High Gain"];
-            for (b, label) in m.bands.iter().zip(gain_labels) {
-                push_param(
-                    out,
-                    &mut n,
-                    label,
-                    lin_to_norm(b.gain_db, -18.0, 18.0),
-                    0.5,
-                    b.gain_db,
-                    ParamUnit::Db,
-                );
-            }
-            push_param(
-                out,
-                &mut n,
-                "Mix",
-                m.mix.clamp(0.0, 1.0),
-                1.0,
-                m.mix,
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Output",
-                lin_to_norm(m.output_db, -24.0, 12.0),
-                0.67,
-                m.output_db,
-                ParamUnit::Db,
-            );
-        }
-        K::SurroundPanner(p) => {
-            push_param(
-                out,
-                &mut n,
-                "Pan X",
-                lin_to_norm(p.offset_x, -1.0, 1.0),
-                0.5,
-                p.offset_x,
-                ParamUnit::Pan,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Depth Y",
-                lin_to_norm(p.offset_y, -1.0, 1.0),
-                0.5,
-                p.offset_y,
-                ParamUnit::Plain,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Size",
-                p.size.clamp(0.0, 1.0),
-                0.5,
-                p.size,
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Diverge",
-                p.divergence.clamp(0.0, 1.0),
-                0.5,
-                p.divergence,
-                ParamUnit::Percent,
-            );
-            let gdb = gain_to_db(p.gain);
-            push_param(
-                out,
-                &mut n,
-                "Gain",
-                lin_to_norm(gdb, -24.0, 12.0),
-                0.67,
-                gdb,
-                ParamUnit::Db,
-            );
-        }
-        K::BeatMasher(b) => {
-            push_param(
-                out,
-                &mut n,
-                "Length",
-                lin_to_norm(b.length_beats, 0.125, 4.0),
-                0.25,
-                b.length_beats,
-                ParamUnit::Plain,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Rotate",
-                b.rotate.clamp(0.0, 1.0),
-                0.0,
-                b.rotate,
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Gate",
-                b.gate.clamp(0.0, 1.0),
-                1.0,
-                b.gate,
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Mix",
-                b.mix.clamp(0.0, 1.0),
-                1.0,
-                b.mix,
-                ParamUnit::Percent,
-            );
-        }
-        K::BeatSlicer(b) => {
-            push_param(
-                out,
-                &mut n,
-                "Buzz",
-                b.buzz.clamp(0.0, 1.0),
-                0.0,
-                b.buzz,
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Style",
-                lin_to_norm(f32::from(b.style), 0.0, 7.0),
-                0.0,
-                f32::from(b.style),
-                ParamUnit::Plain,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Mix",
-                b.mix.clamp(0.0, 1.0),
-                1.0,
-                b.mix,
-                ParamUnit::Percent,
-            );
-        }
-        K::ReverseGrain(r) => {
-            push_param(
-                out,
-                &mut n,
-                "Speed",
-                lin_to_norm(r.speed, 0.25, 4.0),
-                0.2,
-                r.speed,
-                ParamUnit::Plain,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Grain",
-                log_to_norm(r.grain_ms.max(5.0), 5.0, 500.0),
-                0.5,
-                r.grain_ms,
-                ParamUnit::Ms,
-            );
-            let semi = r.pitch_ratio.max(0.25).log2() * 12.0;
-            push_param(
-                out,
-                &mut n,
-                "Pitch",
-                lin_to_norm(semi, -24.0, 24.0),
-                0.5,
-                semi,
-                ParamUnit::Semitones,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Mix",
-                r.mix.clamp(0.0, 1.0),
-                1.0,
-                r.mix,
-                ParamUnit::Percent,
-            );
-        }
-        K::TransposeStretch(t) => {
-            push_param(
-                out,
-                &mut n,
-                "Pitch",
-                lin_to_norm(t.semitones, -24.0, 24.0),
-                0.5,
-                t.semitones,
-                ParamUnit::Semitones,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Stretch",
-                t.amount.clamp(0.0, 1.0),
-                0.5,
-                t.amount,
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Grain",
-                log_to_norm(t.grain_ms.max(5.0), 5.0, 500.0),
-                0.45,
-                t.grain_ms,
-                ParamUnit::Ms,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Mix",
-                t.mix.clamp(0.0, 1.0),
-                1.0,
-                t.mix,
-                ParamUnit::Percent,
-            );
-        }
-        K::SpectralMorph(s) => {
-            push_param(
-                out,
-                &mut n,
-                "Morph",
-                s.morph.clamp(0.0, 1.0),
-                0.5,
-                s.morph,
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Amount",
-                s.amount.clamp(0.0, 1.0),
-                0.5,
-                s.amount,
-                ParamUnit::Percent,
-            );
-            push_param(out, &mut n, "Output", out_n, 0.75, out_db, ParamUnit::Db);
-        }
-        K::Cascade(c) => {
-            push_param(
-                out,
-                &mut n,
-                "Freq",
-                log_to_norm(c.hz, 20.0, 20_000.0),
-                0.6,
-                c.hz,
-                ParamUnit::Hz,
-            );
-            let gdb = gain_to_db(c.gain);
-            push_param(
-                out,
-                &mut n,
-                "Gain",
-                lin_to_norm(gdb, -24.0, 24.0),
-                0.5,
-                gdb,
-                ParamUnit::Db,
-            );
-            push_param(out, &mut n, "Mix", mix, 1.0, mix, ParamUnit::Percent);
-            push_param(out, &mut n, "Output", out_n, 0.75, out_db, ParamUnit::Db);
-        }
-        K::Clocked(c) => {
-            push_param(
-                out,
-                &mut n,
-                "Cutoff",
-                c.cutoff.clamp(0.0, 1.0),
-                0.7,
-                c.cutoff,
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Resonance",
-                c.resonance.clamp(0.0, 1.0),
-                0.2,
-                c.resonance,
-                ParamUnit::Percent,
-            );
-            push_param(out, &mut n, "Mix", mix, 1.0, mix, ParamUnit::Percent);
-            push_param(out, &mut n, "Output", out_n, 0.75, out_db, ParamUnit::Db);
-        }
-        K::Invert { phase, swap } => {
-            push_param(
-                out,
-                &mut n,
-                "Phase",
-                if *phase { 1.0 } else { 0.0 },
-                1.0,
-                if *phase { 1.0 } else { 0.0 },
-                ParamUnit::Percent,
-            );
-            push_param(
-                out,
-                &mut n,
-                "Swap LR",
-                if *swap { 1.0 } else { 0.0 },
-                0.0,
-                if *swap { 1.0 } else { 0.0 },
-                ParamUnit::Percent,
-            );
-            push_param(out, &mut n, "Output", out_n, 0.75, out_db, ParamUnit::Db);
-        }
-        K::Matrix(m) => {
-            push_param(
-                out,
-                &mut n,
-                "L -> L",
-                lin_to_norm(m[0][0], -1.0, 1.0),
-                1.0,
-                m[0][0],
-                ParamUnit::Plain,
-            );
-            push_param(
-                out,
-                &mut n,
-                "R -> L",
-                lin_to_norm(m[0][1], -1.0, 1.0),
-                0.5,
-                m[0][1],
-                ParamUnit::Plain,
-            );
-            push_param(
-                out,
-                &mut n,
-                "L -> R",
-                lin_to_norm(m[1][0], -1.0, 1.0),
-                0.5,
-                m[1][0],
-                ParamUnit::Plain,
-            );
-            push_param(
-                out,
-                &mut n,
-                "R -> R",
-                lin_to_norm(m[1][1], -1.0, 1.0),
-                1.0,
-                m[1][1],
-                ParamUnit::Plain,
-            );
-            push_param(out, &mut n, "Output", out_n, 0.75, out_db, ParamUnit::Db);
-        }
-        _ => {
-            push_param(out, &mut n, "Mix", mix, 1.0, mix, ParamUnit::Percent);
-            push_param(out, &mut n, "Output", out_n, 0.75, out_db, ParamUnit::Db);
+            n += 1;
         }
     }
     n as u8
 }
 
-fn reflect_compressor(
-    c: &ir::Compressor,
-    out_db: f32,
-    out: &mut [EditParamLive; MAX_EFFECT_PARAMS],
-    n: &mut usize,
-) {
-    push_param(
-        out,
-        n,
-        "Threshold",
-        lin_to_norm(c.threshold_db, -60.0, 0.0),
-        0.7,
-        c.threshold_db,
-        ParamUnit::Db,
-    );
-    push_param(
-        out,
-        n,
-        "Ratio",
-        log_to_norm(c.ratio.max(1.0), 1.0, 20.0),
-        0.46,
-        c.ratio,
-        ParamUnit::Ratio,
-    );
-    push_param(
-        out,
-        n,
-        "Attack",
-        log_to_norm(c.attack_ms.max(0.1), 0.1, 200.0),
-        0.4,
-        c.attack_ms,
-        ParamUnit::Ms,
-    );
-    push_param(
-        out,
-        n,
-        "Release",
-        log_to_norm(c.release_ms.max(5.0), 5.0, 2000.0),
-        0.45,
-        c.release_ms,
-        ParamUnit::Ms,
-    );
-    push_param(
-        out,
-        n,
-        "Knee",
-        lin_to_norm(c.knee_db, 0.0, 24.0),
-        0.25,
-        c.knee_db,
-        ParamUnit::Db,
-    );
-    push_param(
-        out,
-        n,
-        "Makeup",
-        lin_to_norm(c.makeup_db, -12.0, 24.0),
-        0.33,
-        c.makeup_db,
-        ParamUnit::Db,
-    );
-    push_param(
-        out,
-        n,
-        "Mix",
-        c.mix.clamp(0.0, 1.0),
-        1.0,
-        c.mix,
-        ParamUnit::Percent,
-    );
-    push_param(
-        out,
-        n,
-        "Output",
-        lin_to_norm(out_db, -36.0, 12.0),
-        0.75,
-        out_db,
-        ParamUnit::Db,
-    );
-}
-
-fn apply_compressor_param(c: &mut ir::Compressor, output: &mut f32, param: u16, norm: f32) -> bool {
-    match param {
-        0 => c.threshold_db = norm_to_lin(norm, -60.0, 0.0),
-        1 => c.ratio = norm_to_log(norm, 1.0, 20.0),
-        2 => c.attack_ms = norm_to_log(norm, 0.1, 200.0),
-        3 => c.release_ms = norm_to_log(norm, 5.0, 2000.0),
-        4 => c.knee_db = norm_to_lin(norm, 0.0, 24.0),
-        5 => c.makeup_db = norm_to_lin(norm, -12.0, 24.0),
-        6 => c.mix = norm.clamp(0.0, 1.0),
-        7 => *output = db_to_gain(norm_to_lin(norm, -36.0, 12.0)),
-        _ => return false,
-    }
-    true
-}
-
 /// Applies normalized `norm` (`0..=1`) to parameter `param` of `effect` in-place.
 pub fn apply_effect_param_norm(effect: &mut ir::Effect, param: u16, norm: f32) -> Option<f32> {
-    use ir::EffectKind as K;
     let norm = if norm.is_finite() {
         norm.clamp(0.0, 1.0)
     } else {
         0.0
     };
-    let out_gain = |n: f32| db_to_gain(norm_to_lin(n, -36.0, 12.0));
-    match &mut effect.kind {
-        K::Filter(f) => match param {
-            0 => {
-                f.hz = norm_to_log(norm, 20.0, 20_000.0);
-                Some(f.hz)
-            }
-            1 => {
-                let q = norm_to_log(norm, 0.5, 24.0);
-                let last = usize::from(f.stages.max(1)).saturating_sub(1).min(2);
-                let damp = f.damping.get(last).copied().unwrap_or(1.0);
-                let scale = (1.0 / q) / damp.max(1e-6);
-                for k in &mut f.damping {
-                    *k = (*k * scale).clamp(0.02, 2.0);
-                }
-                Some(q)
-            }
-            2 => {
-                let db = norm_to_lin(norm, -24.0, 24.0);
-                f.gain = db_to_gain(db);
-                Some(db)
-            }
-            3 => {
-                effect.dry = 1.0 - norm;
-                Some(norm)
-            }
-            4 => {
-                effect.output = out_gain(norm);
-                Some(effect.output)
-            }
-            _ => None,
-        },
-        K::Eq(bands) => {
-            if param < 12 {
-                let b = bands.get_mut(usize::from(param / 3))?;
-                match param % 3 {
-                    0 => {
-                        b.hz = norm_to_log(norm, 20.0, 20_000.0);
-                        Some(b.hz)
-                    }
-                    1 => {
-                        b.gain_db = norm_to_lin(norm, -24.0, 24.0);
-                        Some(b.gain_db)
-                    }
-                    _ => {
-                        b.q = norm_to_log(norm, 0.3, 12.0);
-                        Some(b.q)
-                    }
-                }
-            } else if param == 12 {
-                effect.output = out_gain(norm);
-                Some(effect.output)
-            } else {
-                None
-            }
-        }
-        K::EqPass {
-            bands,
-            hp_hz,
-            lp_hz,
-        } => {
-            if param < 8 {
-                let b = bands.get_mut(usize::from(param / 2))?;
-                if param.is_multiple_of(2) {
-                    b.hz = norm_to_log(norm, 20.0, 20_000.0);
-                    Some(b.hz)
-                } else {
-                    b.gain_db = norm_to_lin(norm, -24.0, 24.0);
-                    Some(b.gain_db)
-                }
-            } else if param == 8 {
-                let hz = norm_to_log(norm, 20.0, 2_000.0);
-                *hp_hz = (norm > 0.01).then_some(hz);
-                Some(hz)
-            } else if param == 9 {
-                let hz = norm_to_log(norm, 1_000.0, 20_000.0);
-                *lp_hz = (norm < 0.99).then_some(hz);
-                Some(hz)
-            } else if param == 10 {
-                effect.output = out_gain(norm);
-                Some(effect.output)
-            } else {
-                None
-            }
-        }
-        K::Compressor(c) => {
-            apply_compressor_param(c, &mut effect.output, param, norm).then_some(norm)
-        }
-        K::Strip(s) => apply_compressor_param(&mut s.compressor, &mut effect.output, param, norm)
-            .then_some(norm),
-        K::Limiter(l) => match param {
-            0 => {
-                l.input_db = norm_to_lin(norm, 0.0, 24.0);
-                Some(l.input_db)
-            }
-            1 => {
-                l.ceiling_db = norm_to_lin(norm, -24.0, 0.0);
-                Some(l.ceiling_db)
-            }
-            2 => {
-                l.attack_ms = norm_to_log(norm, 0.1, 50.0);
-                Some(l.attack_ms)
-            }
-            3 => {
-                l.release_ms = norm_to_log(norm, 1.0, 1000.0);
-                Some(l.release_ms)
-            }
-            4 => {
-                effect.output = out_gain(norm);
-                Some(effect.output)
-            }
-            _ => None,
-        },
-        K::Transient(t) => match param {
-            0 => {
-                t.attack = norm_to_lin(norm, -1.0, 1.0);
-                Some(t.attack)
-            }
-            1 => {
-                t.sustain = norm_to_lin(norm, -1.0, 1.0);
-                Some(t.sustain)
-            }
-            2 => {
-                t.gain_db = norm_to_lin(norm, -12.0, 12.0);
-                Some(t.gain_db)
-            }
-            3 => {
-                effect.output = out_gain(norm);
-                Some(effect.output)
-            }
-            _ => None,
-        },
-        K::Reverb(r) => match param {
-            0 => {
-                r.seconds = norm_to_log(norm, 0.1, 20.0);
-                Some(r.seconds)
-            }
-            1 => {
-                r.size = norm;
-                Some(r.size)
-            }
-            2 => {
-                r.predelay_ms = norm_to_lin(norm, 0.0, 250.0);
-                Some(r.predelay_ms)
-            }
-            3 => {
-                r.damping = norm;
-                Some(r.damping)
-            }
-            4 => {
-                r.high_cut_hz = norm_to_log(norm, 500.0, 20_000.0);
-                Some(r.high_cut_hz)
-            }
-            5 => {
-                r.stereo = norm;
-                Some(r.stereo)
-            }
-            6 => {
-                effect.dry = 1.0 - norm;
-                Some(norm)
-            }
-            7 => {
-                effect.output = out_gain(norm);
-                Some(effect.output)
-            }
-            _ => None,
-        },
-        K::Delay(d) => match param {
-            0 => {
-                let ms = norm_to_log(norm, 1.0, 2000.0);
-                d.time = ir::DelayTime::Ms(ms);
-                Some(ms)
-            }
-            1 => {
-                let fb = norm * 0.98;
-                d.feedback[0][0] = fb;
-                d.feedback[1][1] = fb;
-                Some(fb)
-            }
-            2 => {
-                d.damping_hz = norm_to_log(norm, 500.0, 20_000.0);
-                Some(d.damping_hz)
-            }
-            3 => {
-                d.low_cut_hz = norm_to_log(norm, 20.0, 2000.0);
-                Some(d.low_cut_hz)
-            }
-            4 => {
-                d.depth_ms = norm_to_lin(norm, 0.0, 20.0);
-                Some(d.depth_ms)
-            }
-            5 => {
-                effect.dry = 1.0 - norm;
-                Some(norm)
-            }
-            6 => {
-                effect.output = out_gain(norm);
-                Some(effect.output)
-            }
-            _ => None,
-        },
-        K::DualDelay(d) => match param {
-            0 => {
-                let ms = norm_to_log(norm, 1.0, 2000.0);
-                d.time_l = ir::DelayTime::Ms(ms);
-                Some(ms)
-            }
-            1 => {
-                let ms = norm_to_log(norm, 1.0, 2000.0);
-                d.time_r = ir::DelayTime::Ms(ms);
-                Some(ms)
-            }
-            2 => {
-                d.feedback_l = norm * 0.98;
-                Some(d.feedback_l)
-            }
-            3 => {
-                d.feedback_r = norm * 0.98;
-                Some(d.feedback_r)
-            }
-            4 => {
-                d.cross_feedback = norm * 0.98;
-                Some(d.cross_feedback)
-            }
-            5 => {
-                effect.dry = 1.0 - norm;
-                Some(norm)
-            }
-            6 => {
-                effect.output = out_gain(norm);
-                Some(effect.output)
-            }
-            _ => None,
-        },
-        K::Phaser(p) => match param {
-            0 => {
-                let hz = norm_to_log(norm, 0.05, 16.0);
-                p.rate = ir::Rate::Hz(hz);
-                Some(hz)
-            }
-            1 => {
-                p.hz = norm_to_log(norm, 40.0, 8000.0);
-                Some(p.hz)
-            }
-            2 => {
-                p.spread_hz = norm_to_log(norm, 20.0, 8000.0);
-                Some(p.spread_hz)
-            }
-            3 => {
-                p.feedback = norm_to_lin(norm, -0.95, 0.95);
-                Some(p.feedback)
-            }
-            4 => {
-                effect.dry = 1.0 - norm;
-                Some(norm)
-            }
-            5 => {
-                effect.output = out_gain(norm);
-                Some(effect.output)
-            }
-            _ => None,
-        },
-        K::Notches(p) => match param {
-            0 => {
-                let hz = norm_to_log(norm, 0.05, 16.0);
-                p.rate = ir::Rate::Hz(hz);
-                Some(hz)
-            }
-            1 => {
-                p.hz = norm_to_log(norm, 40.0, 8000.0);
-                Some(p.hz)
-            }
-            2 => {
-                p.depth = norm;
-                Some(p.depth)
-            }
-            3 => {
-                p.feedback = norm_to_lin(norm, -0.95, 0.95);
-                Some(p.feedback)
-            }
-            4 => {
-                p.mix = norm;
-                Some(p.mix)
-            }
-            5 => {
-                effect.output = out_gain(norm);
-                Some(effect.output)
-            }
-            _ => None,
-        },
-        K::Ensemble(e) => match param {
-            0 => {
-                e.hz = norm_to_log(norm, 0.05, 12.0);
-                Some(e.hz)
-            }
-            1 => {
-                e.sweep = norm;
-                Some(e.sweep)
-            }
-            2 => {
-                e.feedback = norm_to_lin(norm, -0.9, 0.9);
-                Some(e.feedback)
-            }
-            3 => {
-                e.wet = norm;
-                Some(e.wet)
-            }
-            4 => {
-                effect.output = out_gain(norm);
-                Some(effect.output)
-            }
-            _ => None,
-        },
-        K::Overdrive(o) => match param {
-            0 => {
-                o.drive = norm_to_log(norm, 0.5, 40.0);
-                Some(o.drive)
-            }
-            1 => {
-                o.mix = norm;
-                Some(o.mix)
-            }
-            2 => {
-                let db = norm_to_lin(norm, -24.0, 12.0);
-                o.level = db_to_gain(db);
-                Some(db)
-            }
-            3 => {
-                effect.output = out_gain(norm);
-                Some(effect.output)
-            }
-            _ => None,
-        },
-        K::Clipper(c) => match param {
-            0 => {
-                c.drive = norm_to_log(norm, 0.5, 40.0);
-                Some(c.drive)
-            }
-            1 => {
-                c.tone_hz = norm_to_log(norm, 400.0, 20_000.0);
-                Some(c.tone_hz)
-            }
-            2 => {
-                c.saturation = norm;
-                Some(c.saturation)
-            }
-            3 => {
-                effect.dry = 1.0 - norm;
-                Some(norm)
-            }
-            4 => {
-                effect.output = out_gain(norm);
-                Some(effect.output)
-            }
-            _ => None,
-        },
-        K::Crush(c) => match param {
-            0 => {
-                c.rate = norm_to_log(norm, 200.0, 48_000.0);
-                Some(c.rate)
-            }
-            1 => {
-                c.bits = norm_to_lin(norm, 1.0, 24.0);
-                Some(c.bits)
-            }
-            2 => {
-                c.noise = norm;
-                Some(c.noise)
-            }
-            3 => {
-                effect.output = out_gain(norm);
-                Some(effect.output)
-            }
-            _ => None,
-        },
-        K::RingMod(r) => match param {
-            0 => {
-                r.hz = norm_to_log(norm, 20.0, 8000.0);
-                Some(r.hz)
-            }
-            1 => {
-                r.drive = norm_to_lin(norm, 0.0, 4.0);
-                Some(r.drive)
-            }
-            2 => {
-                r.wet = norm;
-                Some(r.wet)
-            }
-            3 => {
-                effect.output = out_gain(norm);
-                Some(effect.output)
-            }
-            _ => None,
-        },
-        K::Stereo { width, pan } => match param {
-            0 => {
-                *width = norm;
-                Some(*width)
-            }
-            1 => {
-                *pan = norm_to_lin(norm, -1.0, 1.0);
-                Some(*pan)
-            }
-            2 => {
-                effect.output = out_gain(norm);
-                Some(effect.output)
-            }
-            _ => None,
-        },
-        K::Gain(g) => (param == 0).then(|| {
-            *g = db_to_gain(norm_to_lin(norm, -60.0, 24.0));
-            *g
-        }),
-        K::Formant(f) => match param {
-            0 => {
-                f.talk = norm;
-                Some(f.talk)
-            }
-            1 => {
-                f.sharp = norm;
-                Some(f.sharp)
-            }
-            2 => {
-                f.size = norm;
-                Some(f.size)
-            }
-            3 => {
-                effect.dry = 1.0 - norm;
-                Some(norm)
-            }
-            4 => {
-                effect.output = out_gain(norm);
-                Some(effect.output)
-            }
-            _ => None,
-        },
-        K::Rotary(r) => match param {
-            0 => {
-                r.horn_slow_hz = norm_to_lin(norm, 0.2, 4.0);
-                Some(r.horn_slow_hz)
-            }
-            1 => {
-                r.horn_fast_hz = norm_to_lin(norm, 2.0, 12.0);
-                Some(r.horn_fast_hz)
-            }
-            2 => {
-                r.balance = norm_to_lin(norm, -1.0, 1.0);
-                Some(r.balance)
-            }
-            3 => {
-                r.distance = norm;
-                Some(r.distance)
-            }
-            4 => {
-                r.mix = norm;
-                Some(r.mix)
-            }
-            _ => None,
-        },
-        K::Sends(levels) => {
-            let s = levels.get_mut(usize::from(param))?;
-            *s = db_to_gain(norm_to_lin(norm, -60.0, 12.0));
-            Some(*s)
-        }
-        K::Shaper(s) => match param {
-            0 => {
-                let v = match &mut s.curve {
-                    ir::DriveCurve::Soft(x) => {
-                        *x = norm_to_lin(norm, -1.0, 1.0);
-                        *x
-                    }
-                    ir::DriveCurve::Power(x) | ir::DriveCurve::AsymBlend { t: x, .. } => {
-                        *x = norm;
-                        *x
-                    }
-                    other => {
-                        let x = other.amount_mut();
-                        *x = norm_to_log(norm, 0.1, 20.0);
-                        *x
-                    }
-                };
-                Some(v)
-            }
-            1 => {
-                let hz = norm_to_log(norm, 200.0, 20_000.0);
-                s.lowpass_hz = (norm < 0.995).then_some(hz);
-                Some(hz)
-            }
-            2 => {
-                let hz = norm_to_log(norm, 20.0, 2000.0);
-                s.highpass_hz = (norm > 0.005).then_some(hz);
-                Some(hz)
-            }
-            3 => {
-                effect.dry = 1.0 - norm;
-                Some(norm)
-            }
-            4 => {
-                effect.output = out_gain(norm);
-                Some(effect.output)
-            }
-            _ => None,
-        },
-        K::ColorSat(c) => match param {
-            0 => {
-                c.drive = norm;
-                Some(c.drive)
-            }
-            1 => {
-                c.bass_db = norm_to_lin(norm, -18.0, 18.0);
-                Some(c.bass_db)
-            }
-            2 => {
-                c.mid_db = norm_to_lin(norm, -18.0, 18.0);
-                Some(c.mid_db)
-            }
-            3 => {
-                c.treble_db = norm_to_lin(norm, -18.0, 18.0);
-                Some(c.treble_db)
-            }
-            4 => {
-                c.lpf_hz = norm_to_log(norm, 500.0, 20_000.0);
-                Some(c.lpf_hz)
-            }
-            5 => {
-                c.hpf_hz = norm_to_log(norm, 20.0, 2000.0);
-                Some(c.hpf_hz)
-            }
-            6 => {
-                c.mix = norm;
-                Some(c.mix)
-            }
-            7 => {
-                effect.output = out_gain(norm);
-                Some(effect.output)
-            }
-            _ => None,
-        },
-        K::Cabinet(c) => match param {
-            0 => {
-                c.size = norm_to_lin(norm, -1.0, 1.0);
-                Some(c.size)
-            }
-            1 => {
-                c.air = norm;
-                Some(c.air)
-            }
-            2 => {
-                c.bass_db = norm_to_lin(norm, -18.0, 18.0);
-                Some(c.bass_db)
-            }
-            3 => {
-                c.treble_db = norm_to_lin(norm, -18.0, 18.0);
-                Some(c.treble_db)
-            }
-            4 => {
-                effect.dry = 1.0 - norm;
-                Some(norm)
-            }
-            5 => {
-                effect.output = out_gain(norm);
-                Some(effect.output)
-            }
-            _ => None,
-        },
-        K::AmpStack(a) => match param {
-            0 => {
-                a.preamp_gain = norm;
-                Some(a.preamp_gain)
-            }
-            1 => {
-                a.drive = norm;
-                Some(a.drive)
-            }
-            2 => {
-                a.bass_db = norm_to_lin(norm, -15.0, 15.0);
-                Some(a.bass_db)
-            }
-            3 => {
-                a.mid_db = norm_to_lin(norm, -15.0, 15.0);
-                Some(a.mid_db)
-            }
-            4 => {
-                a.treble_db = norm_to_lin(norm, -15.0, 15.0);
-                Some(a.treble_db)
-            }
-            5 => {
-                a.presence_db = norm_to_lin(norm, -15.0, 15.0);
-                Some(a.presence_db)
-            }
-            6 => {
-                a.master = norm;
-                Some(a.master)
-            }
-            7 => {
-                effect.output = out_gain(norm);
-                Some(effect.output)
-            }
-            _ => None,
-        },
-        K::Superfast100(a) => match param {
-            0 => {
-                a.gain = norm;
-                Some(a.gain)
-            }
-            1 => {
-                a.bass_db = norm_to_lin(norm, -15.0, 15.0);
-                Some(a.bass_db)
-            }
-            2 => {
-                a.mid_db = norm_to_lin(norm, -15.0, 15.0);
-                Some(a.mid_db)
-            }
-            3 => {
-                a.treble_db = norm_to_lin(norm, -15.0, 15.0);
-                Some(a.treble_db)
-            }
-            4 => {
-                a.presence_db = norm_to_lin(norm, -15.0, 15.0);
-                Some(a.presence_db)
-            }
-            5 => {
-                a.master = norm;
-                Some(a.master)
-            }
-            6 => {
-                a.output_db = norm_to_lin(norm, -24.0, 12.0);
-                Some(a.output_db)
-            }
-            _ => None,
-        },
-        K::EpPreamps(e) => match param {
-            0 => {
-                e.drive = norm;
-                Some(e.drive)
-            }
-            1 => {
-                e.bass_db = norm_to_lin(norm, -15.0, 15.0);
-                Some(e.bass_db)
-            }
-            2 => {
-                e.mid_db = norm_to_lin(norm, -15.0, 15.0);
-                Some(e.mid_db)
-            }
-            3 => {
-                e.treble_db = norm_to_lin(norm, -15.0, 15.0);
-                Some(e.treble_db)
-            }
-            4 => {
-                let hz = norm_to_log(norm, 0.2, 20.0);
-                e.trem_rate = ir::Rate::Hz(hz);
-                Some(hz)
-            }
-            5 => {
-                e.trem_depth = norm;
-                Some(e.trem_depth)
-            }
-            6 => {
-                e.output_db = norm_to_lin(norm, -24.0, 12.0);
-                Some(e.output_db)
-            }
-            _ => None,
-        },
-        K::Fuzz(f) => match param {
-            0 => {
-                f.gain = norm;
-                Some(f.gain)
-            }
-            1 => {
-                f.tone = norm;
-                Some(f.tone)
-            }
-            2 => {
-                f.bias = norm;
-                Some(f.bias)
-            }
-            3 => {
-                f.bass_db = norm_to_lin(norm, -15.0, 15.0);
-                Some(f.bass_db)
-            }
-            4 => {
-                f.treble_db = norm_to_lin(norm, -15.0, 15.0);
-                Some(f.treble_db)
-            }
-            5 => {
-                f.mix = norm;
-                Some(f.mix)
-            }
-            6 => {
-                f.level = norm;
-                Some(f.level)
-            }
-            _ => None,
-        },
-        K::BigFuzz(f) => match param {
-            0 => {
-                f.sustain = norm;
-                Some(f.sustain)
-            }
-            1 => {
-                f.tone = norm;
-                Some(f.tone)
-            }
-            2 => {
-                f.bass_db = norm_to_lin(norm, -15.0, 15.0);
-                Some(f.bass_db)
-            }
-            3 => {
-                f.treble_db = norm_to_lin(norm, -15.0, 15.0);
-                Some(f.treble_db)
-            }
-            4 => {
-                f.mix = norm;
-                Some(f.mix)
-            }
-            5 => {
-                f.level = norm;
-                Some(f.level)
-            }
-            _ => None,
-        },
-        K::Chainsaw(c) => match param {
-            0 => {
-                c.drive = norm;
-                Some(c.drive)
-            }
-            1 => {
-                c.low = norm;
-                Some(c.low)
-            }
-            2 => {
-                c.high = norm;
-                Some(c.high)
-            }
-            3 => {
-                c.mix = norm;
-                Some(c.mix)
-            }
-            4 => {
-                c.level = norm;
-                Some(c.level)
-            }
-            _ => None,
-        },
-        K::CombBank(c) => match param {
-            0 => {
-                let hz = norm_to_log(norm, 0.05, 16.0);
-                c.rate = ir::Rate::Hz(hz);
-                Some(hz)
-            }
-            1 => {
-                c.depth = norm;
-                Some(c.depth)
-            }
-            2 => {
-                c.root_hz = norm_to_log(norm, 40.0, 4000.0);
-                Some(c.root_hz)
-            }
-            3 => {
-                c.feedback = norm_to_lin(norm, -0.95, 0.95);
-                Some(c.feedback)
-            }
-            4 => {
-                c.damping = norm;
-                Some(c.damping)
-            }
-            5 => {
-                c.mix = norm;
-                Some(c.mix)
-            }
-            _ => None,
-        },
-        K::Wah(w) => match param {
-            0 => {
-                w.peak_hz = norm_to_log(norm, 200.0, 4500.0);
-                Some(w.peak_hz)
-            }
-            1 => {
-                w.peak_q = norm_to_log(norm, 0.5, 16.0);
-                Some(w.peak_q)
-            }
-            2 => {
-                w.peak_gain = norm_to_lin(norm, 0.0, 4.0);
-                Some(w.peak_gain)
-            }
-            3 => {
-                effect.dry = 1.0 - norm;
-                Some(norm)
-            }
-            4 => {
-                effect.output = out_gain(norm);
-                Some(effect.output)
-            }
-            _ => None,
-        },
-        K::AutoWah(w) => match param {
-            0 => {
-                w.base_hz = norm_to_log(norm, 100.0, 4000.0);
-                Some(w.base_hz)
-            }
-            1 => {
-                w.depth = norm;
-                Some(w.depth)
-            }
-            2 => {
-                w.sensitivity = norm;
-                Some(w.sensitivity)
-            }
-            3 => {
-                w.resonance = norm_to_lin(norm, 0.05, 0.95);
-                Some(w.resonance)
-            }
-            4 => {
-                w.attack_ms = norm_to_log(norm, 1.0, 200.0);
-                Some(w.attack_ms)
-            }
-            5 => {
-                w.release_ms = norm_to_log(norm, 10.0, 1000.0);
-                Some(w.release_ms)
-            }
-            6 => {
-                w.mix = norm;
-                Some(w.mix)
-            }
-            _ => None,
-        },
-        K::Gate(g) => match param {
-            0 => {
-                g.threshold_db = norm_to_lin(norm, -90.0, 0.0);
-                Some(g.threshold_db)
-            }
-            1 => {
-                g.range_db = norm_to_lin(norm, -90.0, 0.0);
-                Some(g.range_db)
-            }
-            2 => {
-                g.attack_ms = norm_to_log(norm, 0.1, 100.0);
-                Some(g.attack_ms)
-            }
-            3 => {
-                g.hold_ms = norm_to_log(norm, 0.1, 500.0);
-                Some(g.hold_ms)
-            }
-            4 => {
-                g.release_ms = norm_to_log(norm, 5.0, 2000.0);
-                Some(g.release_ms)
-            }
-            5 => {
-                g.mix = norm;
-                Some(g.mix)
-            }
-            _ => None,
-        },
-        K::Gater(g) => match param {
-            0 => {
-                let hz = norm_to_log(norm, 0.25, 32.0);
-                g.rate = ir::Rate::Hz(hz);
-                Some(hz)
-            }
-            1 => {
-                g.shape = norm;
-                Some(g.shape)
-            }
-            2 => {
-                g.noise = norm;
-                Some(g.noise)
-            }
-            3 => {
-                g.mix = norm;
-                Some(g.mix)
-            }
-            _ => None,
-        },
-        K::Tremolo(t) => match param {
-            0 => {
-                let hz = norm_to_log(norm, 0.1, 25.0);
-                t.rate = ir::Rate::Hz(hz);
-                Some(hz)
-            }
-            1 => {
-                t.depth = norm;
-                Some(t.depth)
-            }
-            2 => {
-                t.stereo_phase_deg = norm_to_lin(norm, 0.0, 360.0);
-                Some(t.stereo_phase_deg)
-            }
-            3 => {
-                t.smooth = norm;
-                Some(t.smooth)
-            }
-            4 => {
-                t.gain = db_to_gain(norm_to_lin(norm, -24.0, 12.0));
-                Some(t.gain)
-            }
-            _ => None,
-        },
-        K::Scanner(s) => match param {
-            0 => {
-                s.hz = norm_to_log(norm, 0.1, 20.0);
-                Some(s.hz)
-            }
-            1 => {
-                s.blend = norm;
-                Some(s.blend)
-            }
-            2 => {
-                s.high = norm;
-                Some(s.high)
-            }
-            3 => {
-                s.mix = norm;
-                Some(s.mix)
-            }
-            _ => None,
-        },
-        K::Shifter(s) => match param {
-            0 => {
-                let semi = norm_to_lin(norm, -24.0, 24.0);
-                let ratio = 2.0f32.powf(semi / 12.0);
-                s.speed = [ratio, ratio];
-                Some(semi)
-            }
-            1 => {
-                let ms = norm_to_log(norm, 1.0, 1000.0);
-                s.time = ir::DelayTime::Ms(ms);
-                Some(ms)
-            }
-            2 => {
-                s.feedback = norm * 0.95;
-                Some(s.feedback)
-            }
-            3 => {
-                s.cross = norm;
-                Some(s.cross)
-            }
-            4 => {
-                effect.dry = 1.0 - norm;
-                Some(norm)
-            }
-            5 => {
-                effect.output = out_gain(norm);
-                Some(effect.output)
-            }
-            _ => None,
-        },
-        K::StereoDetune(d) => match param {
-            0 => {
-                d.ratio = norm;
-                Some(d.ratio)
-            }
-            1 => {
-                d.spread = norm;
-                Some(d.spread)
-            }
-            2 => {
-                d.split_hz = norm_to_log(norm, 80.0, 4000.0);
-                Some(d.split_hz)
-            }
-            3 => {
-                d.mix = norm;
-                Some(d.mix)
-            }
-            _ => None,
-        },
-        K::ReverbDelight(r) => match param {
-            0 => {
-                r.verb_volume = norm;
-                r.verb_on = norm > 0.001;
-                Some(r.verb_volume)
-            }
-            1 => {
-                r.bass_db = norm_to_lin(norm, -15.0, 15.0);
-                Some(r.bass_db)
-            }
-            2 => {
-                r.treble_db = norm_to_lin(norm, -15.0, 15.0);
-                Some(r.treble_db)
-            }
-            3 => {
-                let hz = norm_to_log(norm, 0.2, 20.0);
-                r.trem_rate = ir::Rate::Hz(hz);
-                Some(hz)
-            }
-            4 => {
-                r.trem_depth = norm;
-                r.trem_on = norm > 0.001;
-                Some(r.trem_depth)
-            }
-            5 => {
-                r.volume = norm;
-                Some(r.volume)
-            }
-            _ => None,
-        },
-        K::MultibandComp(m) => match param {
-            0 => {
-                m.low_hz = norm_to_log(norm, 40.0, 1000.0);
-                Some(m.low_hz)
-            }
-            1 => {
-                m.high_hz = norm_to_log(norm, 1000.0, 16_000.0);
-                Some(m.high_hz)
-            }
-            2..=4 => {
-                let b = m.bands.get_mut(usize::from(param - 2))?;
-                b.threshold_db = norm_to_lin(norm, -60.0, 0.0);
-                Some(b.threshold_db)
-            }
-            5..=7 => {
-                let b = m.bands.get_mut(usize::from(param - 5))?;
-                b.gain_db = norm_to_lin(norm, -18.0, 18.0);
-                Some(b.gain_db)
-            }
-            8 => {
-                m.mix = norm;
-                Some(m.mix)
-            }
-            9 => {
-                m.output_db = norm_to_lin(norm, -24.0, 12.0);
-                Some(m.output_db)
-            }
-            _ => None,
-        },
-        K::SurroundPanner(p) => match param {
-            0 => {
-                p.offset_x = norm_to_lin(norm, -1.0, 1.0);
-                Some(p.offset_x)
-            }
-            1 => {
-                p.offset_y = norm_to_lin(norm, -1.0, 1.0);
-                Some(p.offset_y)
-            }
-            2 => {
-                p.size = norm;
-                Some(p.size)
-            }
-            3 => {
-                p.divergence = norm;
-                Some(p.divergence)
-            }
-            4 => {
-                p.gain = db_to_gain(norm_to_lin(norm, -24.0, 12.0));
-                Some(p.gain)
-            }
-            _ => None,
-        },
-        K::BeatMasher(b) => match param {
-            0 => {
-                b.length_beats = norm_to_lin(norm, 0.125, 4.0);
-                Some(b.length_beats)
-            }
-            1 => {
-                b.rotate = norm;
-                Some(b.rotate)
-            }
-            2 => {
-                b.gate = norm;
-                Some(b.gate)
-            }
-            3 => {
-                b.mix = norm;
-                Some(b.mix)
-            }
-            _ => None,
-        },
-        K::BeatSlicer(b) => match param {
-            0 => {
-                b.buzz = norm;
-                Some(b.buzz)
-            }
-            1 => {
-                b.style = (norm * 7.0).round() as u8;
-                Some(f32::from(b.style))
-            }
-            2 => {
-                b.mix = norm;
-                Some(b.mix)
-            }
-            _ => None,
-        },
-        K::ReverseGrain(r) => match param {
-            0 => {
-                r.speed = norm_to_lin(norm, 0.25, 4.0);
-                Some(r.speed)
-            }
-            1 => {
-                r.grain_ms = norm_to_log(norm, 5.0, 500.0);
-                Some(r.grain_ms)
-            }
-            2 => {
-                let semi = norm_to_lin(norm, -24.0, 24.0);
-                r.pitch_ratio = 2.0f32.powf(semi / 12.0);
-                Some(semi)
-            }
-            3 => {
-                r.mix = norm;
-                Some(r.mix)
-            }
-            _ => None,
-        },
-        K::TransposeStretch(t) => match param {
-            0 => {
-                t.semitones = norm_to_lin(norm, -24.0, 24.0);
-                Some(t.semitones)
-            }
-            1 => {
-                t.amount = norm;
-                Some(t.amount)
-            }
-            2 => {
-                t.grain_ms = norm_to_log(norm, 5.0, 500.0);
-                Some(t.grain_ms)
-            }
-            3 => {
-                t.mix = norm;
-                Some(t.mix)
-            }
-            _ => None,
-        },
-        K::SpectralMorph(s) => match param {
-            0 => {
-                s.morph = norm;
-                Some(s.morph)
-            }
-            1 => {
-                s.amount = norm;
-                Some(s.amount)
-            }
-            2 => {
-                effect.output = out_gain(norm);
-                Some(effect.output)
-            }
-            _ => None,
-        },
-        K::Cascade(c) => match param {
-            0 => {
-                c.hz = norm_to_log(norm, 20.0, 20_000.0);
-                Some(c.hz)
-            }
-            1 => {
-                c.gain = db_to_gain(norm_to_lin(norm, -24.0, 24.0));
-                Some(c.gain)
-            }
-            2 => {
-                effect.dry = 1.0 - norm;
-                Some(norm)
-            }
-            3 => {
-                effect.output = out_gain(norm);
-                Some(effect.output)
-            }
-            _ => None,
-        },
-        K::Clocked(c) => match param {
-            0 => {
-                c.cutoff = norm;
-                Some(c.cutoff)
-            }
-            1 => {
-                c.resonance = norm;
-                Some(c.resonance)
-            }
-            2 => {
-                effect.dry = 1.0 - norm;
-                Some(norm)
-            }
-            3 => {
-                effect.output = out_gain(norm);
-                Some(effect.output)
-            }
-            _ => None,
-        },
-        K::Invert { phase, swap } => match param {
-            0 => {
-                *phase = norm >= 0.5;
-                Some(if *phase { 1.0 } else { 0.0 })
-            }
-            1 => {
-                *swap = norm >= 0.5;
-                Some(if *swap { 1.0 } else { 0.0 })
-            }
-            2 => {
-                effect.output = out_gain(norm);
-                Some(effect.output)
-            }
-            _ => None,
-        },
-        K::Matrix(m) => match param {
-            0 => {
-                m[0][0] = norm_to_lin(norm, -1.0, 1.0);
-                Some(m[0][0])
-            }
-            1 => {
-                m[0][1] = norm_to_lin(norm, -1.0, 1.0);
-                Some(m[0][1])
-            }
-            2 => {
-                m[1][0] = norm_to_lin(norm, -1.0, 1.0);
-                Some(m[1][0])
-            }
-            3 => {
-                m[1][1] = norm_to_lin(norm, -1.0, 1.0);
-                Some(m[1][1])
-            }
-            4 => {
-                effect.output = out_gain(norm);
-                Some(effect.output)
-            }
-            _ => None,
-        },
-        _ => match param {
-            0 => {
-                effect.dry = 1.0 - norm;
-                Some(norm)
-            }
-            1 => {
-                effect.output = out_gain(norm);
-                Some(effect.output)
-            }
-            _ => None,
-        },
-    }
+    let table = effect_param_table(&effect.kind);
+    let spec = table.params.get(usize::from(param))?;
+    let val = spec.apply(effect, norm);
+    Some(if table.apply_returns_norm { norm } else { val })
 }
 
 #[must_use]
