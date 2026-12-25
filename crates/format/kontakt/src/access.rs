@@ -1,16 +1,104 @@
 //! Library access: the keystream a library's own `.nicnt` describes, for its
 //! encrypted presets and archive members. Keys are never logged or kept.
 
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use ni_file::access::{DiscoveryConfig, KeyStore, resolve_credentials_for_path};
+use ni_file::access::{
+    DiscoveryConfig, KeyStore, LibraryIdentity, inspect_path_identity, resolve_credentials_for_path,
+};
 use ni_file::nis::LibraryKey;
 
 /// Maximum `.nicnt` prefix scanned for `<JDX>` / `<HU>` registration tags.
 const NICNT_SCAN_BYTES: u64 = 256 * 1024;
+/// Maximum cached root-scoped [`KeyStore`] snapshots kept in process memory.
+const MAX_KEYSTORE_CACHE_ENTRIES: usize = 32;
+/// Maximum cached expanded 64 KiB keystreams kept in process memory (256 × 64 KiB = 16 MiB).
+const MAX_KEYSTREAM_CACHE_ENTRIES: usize = 256;
+
+/// One-way 256-bit Davies-Meyer AES-256 commitment to `(jdx, hu)` used as the
+/// keystream cache lookup key so raw `JDX`/`HU` material is never stored in the map.
+/// Deliberately not `Debug`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct KeystreamDigest([u8; 32]);
+
+type KeystoreCache = Mutex<Vec<(Vec<PathBuf>, Arc<KeyStore>)>>;
+type KeystreamCache = Mutex<Vec<(KeystreamDigest, Arc<[u8]>)>>;
+
+fn roots_keystore_cache() -> &'static KeystoreCache {
+    static CACHE: OnceLock<KeystoreCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn keystream_cache() -> &'static KeystreamCache {
+    static CACHE: OnceLock<KeystreamCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Clears process-wide root [`KeyStore`] and expanded keystream caches (for rescans and tests).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn clear_caches() {
+    roots_keystore_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+    keystream_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+}
+
+fn normalize_roots_key(roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(roots.len());
+    for root in roots {
+        let norm = root
+            .canonicalize()
+            .or_else(|_| std::path::absolute(root))
+            .unwrap_or_else(|_| root.clone());
+        if seen.insert(norm.clone()) {
+            out.push(norm);
+        }
+    }
+    out
+}
+
+/// Returns a cached [`Arc<KeyStore>`] for `roots`, building it once on cache miss
+/// without holding the cache mutex during filesystem I/O.
+fn keystore_for_roots(roots: &[PathBuf]) -> Arc<KeyStore> {
+    let key = normalize_roots_key(roots);
+    {
+        let mut cache = roots_keystore_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(pos) = cache.iter().position(|(k, _)| k == &key) {
+            let entry = cache.remove(pos);
+            let store = Arc::clone(&entry.1);
+            cache.insert(0, entry);
+            return store;
+        }
+    }
+    let built = Arc::new(KeyStore::from_config(&DiscoveryConfig::from_roots(
+        roots, false,
+    )));
+    let mut cache = roots_keystore_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(pos) = cache.iter().position(|(k, _)| k == &key) {
+        let entry = cache.remove(pos);
+        let store = Arc::clone(&entry.1);
+        cache.insert(0, entry);
+        return store;
+    }
+    cache.insert(0, (key, Arc::clone(&built)));
+    if cache.len() > MAX_KEYSTORE_CACHE_ENTRIES {
+        cache.truncate(MAX_KEYSTORE_CACHE_ENTRIES);
+    }
+    built
+}
 
 /// Parsed metadata and optional decryption keystream from a `.nicnt` file.
 pub(crate) struct NicntInfo {
@@ -28,7 +116,15 @@ fn host_keystore() -> &'static KeyStore {
 
 /// Reads `<SNPID>`, `<Name>`, and `<JDX>`/`<HU>` keystream from a `.nicnt` file,
 /// falling back to cached Native Access registration stores when `.nicnt` omits keys.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn read_nicnt(path: &Path) -> Option<NicntInfo> {
+    read_nicnt_with_roots(path, &[])
+}
+
+/// Reads `<SNPID>`, `<Name>`, and `<JDX>`/`<HU>` keystream from a `.nicnt` file,
+/// falling back to the cached `roots` [`KeyStore`] and host OS Native Access stores
+/// when `.nicnt` omits embedded keys.
+pub(crate) fn read_nicnt_with_roots(path: &Path, roots: &[PathBuf]) -> Option<NicntInfo> {
     let mut bytes = Vec::new();
     File::open(path)
         .and_then(|f| f.take(NICNT_SCAN_BYTES).read_to_end(&mut bytes))
@@ -37,7 +133,19 @@ pub(crate) fn read_nicnt(path: &Path) -> Option<NicntInfo> {
     let name = text_tag(&bytes, b"Name");
     let keystream = field::<32>(&bytes, b"JDX")
         .zip(field::<16>(&bytes, b"HU"))
-        .or_else(|| resolve_credentials_for_path(path).map(|c| (c.jdx, c.hu)))
+        .or_else(|| {
+            if !roots.is_empty() {
+                let store = keystore_for_roots(roots);
+                let abs = std::path::absolute(path).ok();
+                let canon = path.canonicalize().ok();
+                let primary = canon.as_deref().or(abs.as_deref()).unwrap_or(path);
+                let alt = abs.as_deref().unwrap_or(path);
+                if let Some(c) = resolve_with_candidates(&store, primary, alt) {
+                    return Some((c.jdx, c.hu));
+                }
+            }
+            resolve_credentials_for_path(path).map(|c| (c.jdx, c.hu))
+        })
         .map(|(key, iv)| expand(key, iv));
     Some(NicntInfo {
         snpid,
@@ -51,12 +159,22 @@ pub(crate) fn key_from_stream(stream: Arc<[u8]>) -> Arc<dyn LibraryKey> {
     Arc::new(Key(stream))
 }
 
+fn strip_utf8_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes)
+}
+
 fn text_tag(bytes: &[u8], tag: &[u8]) -> Option<String> {
+    let bytes = strip_utf8_bom(bytes);
     let open = [b"<", tag, b">"].concat();
     let close = [b"</", tag, b">"].concat();
-    let start = bytes.windows(open.len()).position(|w| w == open)? + open.len();
+    let start = bytes
+        .windows(open.len())
+        .position(|w| w.eq_ignore_ascii_case(&open))?
+        + open.len();
     let rest = bytes.get(start..)?;
-    let end = rest.windows(close.len()).position(|w| w == close)?;
+    let end = rest
+        .windows(close.len())
+        .position(|w| w.eq_ignore_ascii_case(&close))?;
     let text = std::str::from_utf8(rest.get(..end)?.trim_ascii()).ok()?;
     (!text.is_empty()).then(|| text.to_owned())
 }
@@ -91,7 +209,7 @@ pub(crate) fn keystream_with_roots(path: &Path, roots: &[PathBuf]) -> Result<Arc
         return Ok(stream);
     }
     if !roots.is_empty() {
-        let store = KeyStore::from_config(&DiscoveryConfig::from_roots(roots, false));
+        let store = keystore_for_roots(roots);
         if let Some(creds) = resolve_with_candidates(&store, primary, &abs) {
             return Ok(expand(creds.jdx, creds.hu));
         }
@@ -99,7 +217,47 @@ pub(crate) fn keystream_with_roots(path: &Path, roots: &[PathBuf]) -> Result<Arc
     if let Some(creds) = resolve_with_candidates(host_keystore(), primary, &abs) {
         return Ok(expand(creds.jdx, creds.hu));
     }
-    Err(primary_err)
+    let identity = inspect_path_identity(primary).or_else(|| {
+        (primary != abs)
+            .then(|| inspect_path_identity(&abs))
+            .flatten()
+    });
+    Err(format_missing_key_error(
+        &primary_err,
+        identity.as_ref(),
+        roots,
+    ))
+}
+
+fn format_missing_key_error(
+    primary_err: &str,
+    identity: Option<&LibraryIdentity>,
+    roots: &[PathBuf],
+) -> String {
+    let mut details = Vec::new();
+    if let Some(id) = identity {
+        if let Some(name) = id.name.as_deref() {
+            details.push(format!("Name={name:?}"));
+        }
+        if let Some(snpid) = id.snpid.as_deref() {
+            details.push(format!("SNPID={snpid}"));
+        }
+    }
+    let mut stores = vec!["ancestor .nicnt".to_owned()];
+    if !roots.is_empty() {
+        stores.push(format!("{} configured search root(s)", roots.len()));
+    }
+    stores.push("host OS Native Access / Service Center / Wine stores".to_owned());
+
+    if details.is_empty() {
+        format!("{primary_err} (checked: {})", stores.join(", "))
+    } else {
+        format!(
+            "{primary_err} [library: {}] (checked: {})",
+            details.join(", "),
+            stores.join(", ")
+        )
+    }
 }
 
 /// Resolves the 64 KiB keystream for `path` against an explicit [`KeyStore`].
@@ -176,13 +334,19 @@ fn keystream_for(path: &Path) -> Result<Arc<[u8]>, String> {
     }
 }
 
-/// Exactly `N` hex-encoded bytes inside `<tag>…</tag>`.
+/// Exactly `N` hex-encoded bytes inside `<tag>…</tag>` (ASCII case-insensitive).
 fn field<const N: usize>(bytes: &[u8], tag: &[u8]) -> Option<[u8; N]> {
+    let bytes = strip_utf8_bom(bytes);
     let open = [b"<", tag, b">"].concat();
     let close = [b"</", tag, b">"].concat();
-    let start = bytes.windows(open.len()).position(|w| w == open)? + open.len();
+    let start = bytes
+        .windows(open.len())
+        .position(|w| w.eq_ignore_ascii_case(&open))?
+        + open.len();
     let rest = bytes.get(start..)?;
-    let end = rest.windows(close.len()).position(|w| w == close)?;
+    let end = rest
+        .windows(close.len())
+        .position(|w| w.eq_ignore_ascii_case(&close))?;
     let text = rest.get(..end)?.trim_ascii();
     if text.len() != N * 2 {
         return None;
@@ -194,10 +358,29 @@ fn field<const N: usize>(bytes: &[u8], tag: &[u8]) -> Option<[u8; N]> {
     Some(out)
 }
 
-/// AES-256 counter stream mixed with an LCG, expanded once; it repeats every 64 KiB.
-fn expand(key: [u8; 32], iv: [u8; 16]) -> Arc<[u8]> {
-    use aes::cipher::{BlockEncrypt, KeyInit};
-    let cipher = aes::Aes256::new((&key).into());
+fn keystream_digest(cipher: &aes::Aes256, iv: [u8; 16]) -> KeystreamDigest {
+    use aes::cipher::BlockEncrypt;
+    let mut b0 = iv.into();
+    cipher.encrypt_block(&mut b0);
+    let mut iv1 = iv;
+    for byte in &mut iv1 {
+        *byte ^= 0x5c;
+    }
+    let mut b1 = iv1.into();
+    cipher.encrypt_block(&mut b1);
+    let mut out = [0u8; 32];
+    let (lo, hi) = out.split_at_mut(16);
+    for ((dst, enc), orig) in lo.iter_mut().zip(b0.iter()).zip(iv.iter()) {
+        *dst = enc ^ orig;
+    }
+    for ((dst, enc), orig) in hi.iter_mut().zip(b1.iter()).zip(iv1.iter()) {
+        *dst = enc ^ orig;
+    }
+    KeystreamDigest(out)
+}
+
+fn expand_uncached(cipher: &aes::Aes256, iv: [u8; 16]) -> Arc<[u8]> {
+    use aes::cipher::BlockEncrypt;
     let mut counter = u128::from_be_bytes(iv);
     let mut stream = vec![0u8; 65_536];
     let mut seed = 0x608d_a0a2_u32;
@@ -211,6 +394,40 @@ fn expand(key: [u8; 32], iv: [u8; 16]) -> Arc<[u8]> {
         counter = counter.wrapping_add(1);
     }
     stream.into()
+}
+
+/// AES-256 counter stream mixed with an LCG, expanded once and memoized in a
+/// bounded process-wide cache; it repeats every 64 KiB.
+fn expand(key: [u8; 32], iv: [u8; 16]) -> Arc<[u8]> {
+    use aes::cipher::KeyInit;
+    let cipher = aes::Aes256::new((&key).into());
+    let digest = keystream_digest(&cipher, iv);
+    {
+        let mut cache = keystream_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(pos) = cache.iter().position(|(d, _)| *d == digest) {
+            let entry = cache.remove(pos);
+            let stream = Arc::clone(&entry.1);
+            cache.insert(0, entry);
+            return stream;
+        }
+    }
+    let built = expand_uncached(&cipher, iv);
+    let mut cache = keystream_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(pos) = cache.iter().position(|(d, _)| *d == digest) {
+        let entry = cache.remove(pos);
+        let stream = Arc::clone(&entry.1);
+        cache.insert(0, entry);
+        return stream;
+    }
+    cache.insert(0, (digest, Arc::clone(&built)));
+    if cache.len() > MAX_KEYSTREAM_CACHE_ENTRIES {
+        cache.truncate(MAX_KEYSTREAM_CACHE_ENTRIES);
+    }
+    built
 }
 
 /// A keystream as ni-file applies it. Deliberately not `Debug`.
@@ -240,19 +457,36 @@ pub(crate) fn repeat_keystream(stream: Arc<[u8]>, origin: u64) -> kontra_ir::Key
     kontra_ir::Keystream::new(Arc::new(RepeatXor { stream, origin }))
 }
 
+#[inline]
+fn xor_slice(dst: &mut [u8], key: &[u8]) {
+    let (dst_blocks, dst_rem) = dst.as_chunks_mut::<16>();
+    let (key_blocks, key_rem) = key.as_chunks::<16>();
+    for (d16, k16) in dst_blocks.iter_mut().zip(key_blocks) {
+        *d16 = (u128::from_ne_bytes(*d16) ^ u128::from_ne_bytes(*k16)).to_ne_bytes();
+    }
+    let (dst_words, dst_tail) = dst_rem.as_chunks_mut::<8>();
+    let (key_words, key_tail) = key_rem.as_chunks::<8>();
+    for (d8, k8) in dst_words.iter_mut().zip(key_words) {
+        *d8 = (u64::from_ne_bytes(*d8) ^ u64::from_ne_bytes(*k8)).to_ne_bytes();
+    }
+    for (b, &k) in dst_tail.iter_mut().zip(key_tail) {
+        *b ^= k;
+    }
+}
+
 fn repeat(stream: &[u8], origin: u64, at: u64, bytes: &mut [u8]) {
     let len = stream.len() as u64;
     if len == 0 {
         return;
     }
-    // Whole runs of the key at a time, so the XOR vectorises.
+    // Whole runs of the key at a time using word-wide u64 chunks.
     let mut position = (at.wrapping_sub(origin) % len) as usize;
     let mut rest = bytes;
     while !rest.is_empty() {
         let key = stream.get(position..).unwrap_or_default();
         let n = key.len().min(rest.len());
         let (head, tail) = std::mem::take(&mut rest).split_at_mut(n);
-        head.iter_mut().zip(key).for_each(|(b, k)| *b ^= k);
+        xor_slice(head, key.get(..n).unwrap_or_default());
         rest = tail;
         position = 0;
     }
@@ -458,5 +692,221 @@ mod tests {
         assert_eq!(stream, expand([0xab; 32], [0xcd; 16]));
 
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn keystream_and_roots_keystore_caches_reuse_allocations_and_invalidate_cleanly() {
+        clear_caches();
+        let a = expand([0x21; 32], [0x43; 16]);
+        let b = expand([0x21; 32], [0x43; 16]);
+        assert!(
+            Arc::ptr_eq(&a, &b),
+            "repeated expand() for identical credentials must return the cached Arc<[u8]>"
+        );
+        let c = expand([0x22; 32], [0x43; 16]);
+        assert!(!Arc::ptr_eq(&a, &c));
+        assert_ne!(&*a, &*c);
+
+        let base =
+            std::env::temp_dir().join(format!("kontra-access-cache-roots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let ks1 = keystore_for_roots(std::slice::from_ref(&base));
+        let ks2 = keystore_for_roots(std::slice::from_ref(&base));
+        assert!(
+            Arc::ptr_eq(&ks1, &ks2),
+            "repeated keystore_for_roots() must return the cached Arc<KeyStore>"
+        );
+
+        clear_caches();
+        let ks3 = keystore_for_roots(std::slice::from_ref(&base));
+        assert!(
+            !Arc::ptr_eq(&ks1, &ks3),
+            "clear_caches() must invalidate cached KeyStores"
+        );
+        let d = expand([0x21; 32], [0x43; 16]);
+        assert!(!Arc::ptr_eq(&a, &d));
+        assert_eq!(&*a, &*d);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn word_wide_repeat_xor_matches_bytewise_oracle_across_alignments_and_64kib_wraps() {
+        fn bytewise_oracle(stream: &[u8], origin: u64, at: u64, bytes: &mut [u8]) {
+            if stream.is_empty() {
+                return;
+            }
+            let len = stream.len() as u64;
+            for (i, b) in bytes.iter_mut().enumerate() {
+                let pos = (at.wrapping_sub(origin).wrapping_add(i as u64) % len) as usize;
+                *b ^= stream[pos];
+            }
+        }
+
+        let stream = expand([0x9a; 32], [0x55; 16]);
+        let origin = 137u64;
+        let lengths = [
+            0usize, 1, 2, 7, 8, 9, 15, 16, 31, 32, 33, 63, 64, 129, 1025, 65_535, 65_536, 65_537,
+            131_079,
+        ];
+        let offsets = [
+            origin,
+            origin + 1,
+            origin + 7,
+            origin + 31,
+            origin + 65_530,
+            origin + 65_535,
+            origin + 65_536,
+            origin + 65_539,
+        ];
+        for &len in &lengths {
+            let plain: Vec<u8> = (0..len)
+                .map(|i| (i.wrapping_mul(29).wrapping_add(7)) as u8)
+                .collect();
+            for &at in &offsets {
+                let mut expected = plain.clone();
+                let mut actual = plain.clone();
+                bytewise_oracle(&stream, origin, at, &mut expected);
+                repeat(&stream, origin, at, &mut actual);
+                assert_eq!(
+                    actual, expected,
+                    "repeat XOR mismatch at len={len}, at={at}"
+                );
+                // Symmetric roundtrip.
+                repeat(&stream, origin, at, &mut actual);
+                assert_eq!(actual, plain);
+            }
+        }
+    }
+
+    #[test]
+    fn case_insensitive_bom_nicnt_and_missing_key_error_names_snpid_and_checked_stores() {
+        let base =
+            std::env::temp_dir().join(format!("kontra-access-bom-and-err-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let bom_lib = base.join("BomLib");
+        let missing_lib = base.join("MissingLib");
+        std::fs::create_dir_all(bom_lib.join("Instruments")).unwrap();
+        std::fs::create_dir_all(missing_lib.join("Instruments")).unwrap();
+
+        let jdx = "33".repeat(32);
+        let hu = "44".repeat(16);
+        std::fs::write(
+            bom_lib.join("Bom.nicnt"),
+            format!(
+                "\u{FEFF}<ProductHints><name>BOM Library</name><snpid>b77</snpid><jdx>{jdx}</jdx><hu>{hu}</hu></ProductHints>"
+            ),
+        )
+        .unwrap();
+        let bom_info = read_nicnt(&bom_lib.join("Bom.nicnt")).expect("BOM + lowercase tags parse");
+        assert_eq!(bom_info.snpid, "b77");
+        assert_eq!(bom_info.name.as_deref(), Some("BOM Library"));
+        assert_eq!(bom_info.keystream, Some(expand([0x33; 32], [0x44; 16])));
+
+        std::fs::write(
+            missing_lib.join("Keyless.nicnt"),
+            "<ProductHints><Name>Unregistered Synth</Name><SNPID>z99</SNPID></ProductHints>",
+        )
+        .unwrap();
+        let patch = missing_lib.join("Instruments/Lead.nki");
+        std::fs::write(&patch, b"").unwrap();
+        let err = keystream_with_roots(&patch, std::slice::from_ref(&base))
+            .expect_err("keyless library must fail");
+        assert!(err.contains("Unregistered Synth"), "err={err}");
+        assert!(err.contains("SNPID=z99"), "err={err}");
+        assert!(err.contains("ancestor .nicnt"), "err={err}");
+        assert!(err.contains("1 configured search root(s)"), "err={err}");
+        assert!(err.contains("host OS Native Access"), "err={err}");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn bench_repeat_xor_and_keystream_cache_speedup() {
+        fn bytewise_repeat(stream: &[u8], origin: u64, at: u64, bytes: &mut [u8]) {
+            let len = stream.len() as u64;
+            if len == 0 {
+                return;
+            }
+            let mut position = (at.wrapping_sub(origin) % len) as usize;
+            let mut rest = bytes;
+            while !rest.is_empty() {
+                let key = stream.get(position..).unwrap_or_default();
+                let n = key.len().min(rest.len());
+                let (head, tail) = std::mem::take(&mut rest).split_at_mut(n);
+                head.iter_mut().zip(key).for_each(|(b, k)| *b ^= k);
+                rest = tail;
+                position = 0;
+            }
+        }
+
+        clear_caches();
+        let key = std::hint::black_box([0x77; 32]);
+        let iv = std::hint::black_box([0x88; 16]);
+        let expand_iters: usize = if cfg!(debug_assertions) { 4 } else { 200 };
+
+        let t_uncached = std::time::Instant::now();
+        let mut last_uncached = None;
+        for _ in 0..expand_iters {
+            use aes::cipher::KeyInit;
+            let cipher = aes::Aes256::new((&key).into());
+            last_uncached = Some(std::hint::black_box(expand_uncached(&cipher, iv)));
+        }
+        let uncached_dt = t_uncached.elapsed();
+
+        // Prime cache once, then time cache hits.
+        let primed = expand(key, iv);
+        let t_cached = std::time::Instant::now();
+        let mut last_cached = None;
+        for _ in 0..expand_iters {
+            last_cached = Some(std::hint::black_box(expand(key, iv)));
+        }
+        let cached_dt = t_cached.elapsed();
+        assert_eq!(last_uncached.as_deref(), last_cached.as_deref());
+        assert!(Arc::ptr_eq(&primed, last_cached.as_ref().unwrap()));
+
+        let buf_len: usize = if cfg!(debug_assertions) {
+            64 * 1024
+        } else {
+            16 * 1024 * 1024
+        };
+        let xor_iters: usize = if cfg!(debug_assertions) { 1 } else { 8 };
+        let init: Vec<u8> = (0..buf_len).map(|i| (i.wrapping_mul(17)) as u8).collect();
+        let mut byte_buf = init.clone();
+        let mut word_buf = init;
+
+        // Warm both buffers so OS page faults don't skew timing.
+        bytewise_repeat(&primed, 0, 13, std::hint::black_box(&mut byte_buf));
+        repeat(&primed, 0, 13, std::hint::black_box(&mut word_buf));
+
+        let t_byte = std::time::Instant::now();
+        for _ in 0..xor_iters {
+            bytewise_repeat(&primed, 0, 13, std::hint::black_box(&mut byte_buf));
+        }
+        let byte_dt = t_byte.elapsed();
+
+        let t_word = std::time::Instant::now();
+        for _ in 0..xor_iters {
+            repeat(&primed, 0, 13, std::hint::black_box(&mut word_buf));
+        }
+        let word_dt = t_word.elapsed();
+
+        assert_eq!(byte_buf, word_buf);
+        let total_mb = (buf_len * xor_iters) as f64 / (1024.0 * 1024.0);
+        eprintln!(
+            "kontakt expand ({expand_iters}x): uncached={:.2}ms vs cached={:.3}ms speedup={:.1}x",
+            uncached_dt.as_secs_f64() * 1e3,
+            cached_dt.as_secs_f64() * 1e3,
+            uncached_dt.as_secs_f64() / cached_dt.as_secs_f64().max(1e-9),
+        );
+        eprintln!(
+            "kontakt repeat XOR ({total_mb:.1} MiB): bytewise={:.2}ms ({:.1} MiB/s) vs u64-chunked={:.2}ms ({:.1} MiB/s) speedup={:.2}x",
+            byte_dt.as_secs_f64() * 1e3,
+            total_mb / byte_dt.as_secs_f64().max(1e-9),
+            word_dt.as_secs_f64() * 1e3,
+            total_mb / word_dt.as_secs_f64().max(1e-9),
+            byte_dt.as_secs_f64() / word_dt.as_secs_f64().max(1e-9),
+        );
     }
 }

@@ -5,6 +5,9 @@ use sha2::{Digest, Sha256};
 
 const MIX: u64 = 0xc6a4_a793_5bd1_e995;
 const STEP: u64 = 0x5851_f42d_4c95_7f2d;
+const STEP2: u64 = STEP.wrapping_mul(STEP);
+const STEP3: u64 = STEP2.wrapping_mul(STEP);
+const STEP4: u64 = STEP2.wrapping_mul(STEP2);
 pub const PROGRAM_XML_LIMIT: usize = crate::XML_LIMIT as usize;
 
 #[derive(Debug)]
@@ -51,20 +54,58 @@ pub fn metadata_key(namespace: &[u8], bank_name: &str) -> u64 {
     key_from_string(&hex)
 }
 
-/// Symmetric transform; nonce is the physical file offset for container members.
-pub fn transform(data: &mut [u8], key: u64, nonce: u64) {
-    let mut state = (mix(nonce) ^ key).wrapping_mul(MIX);
-    let (words, remainder) = data.as_chunks_mut::<4>();
+#[inline(always)]
+const fn output_word(state: u64) -> u32 {
+    (((state >> 22) ^ state) >> (22 + (state >> 61))) as u32
+}
+
+#[inline(always)]
+fn xor_word(chunk: &mut [u8; 4], state: u64) {
+    let value = u32::from_le_bytes(*chunk) ^ output_word(state);
+    *chunk = value.to_le_bytes();
+}
+
+/// 4-way unrolled PCG-XSH-RS word stream transform (16 bytes per step),
+/// falling back cleanly to 4-byte word and byte tail loops.
+#[inline]
+fn transform_from_state(data: &mut [u8], mut state: u64) {
+    let (quads, rem16) = data.as_chunks_mut::<16>();
+    if !quads.is_empty() {
+        let mut s0 = state;
+        let mut s1 = state.wrapping_mul(STEP);
+        let mut s2 = state.wrapping_mul(STEP2);
+        let mut s3 = state.wrapping_mul(STEP3);
+        for chunk in quads {
+            let mask0 = u64::from(output_word(s0)) | (u64::from(output_word(s1)) << 32);
+            s0 = s0.wrapping_mul(STEP4);
+            s1 = s1.wrapping_mul(STEP4);
+            let mask1 = u64::from(output_word(s2)) | (u64::from(output_word(s3)) << 32);
+            s2 = s2.wrapping_mul(STEP4);
+            s3 = s3.wrapping_mul(STEP4);
+            if let [lo, hi] = chunk.as_chunks_mut::<8>().0 {
+                *lo = (u64::from_le_bytes(*lo) ^ mask0).to_le_bytes();
+                *hi = (u64::from_le_bytes(*hi) ^ mask1).to_le_bytes();
+            }
+        }
+        state = s0;
+    }
+    let (words, remainder) = rem16.as_chunks_mut::<4>();
     for chunk in words {
-        let word = (((state >> 22) ^ state) >> (22 + (state >> 61))) as u32;
-        let value = u32::from_le_bytes(*chunk) ^ word;
-        *chunk = value.to_le_bytes();
+        xor_word(chunk, state);
         state = state.wrapping_mul(STEP);
     }
-    let word = (((state >> 22) ^ state) >> (22 + (state >> 61))) as u32;
-    for (byte, mask) in remainder.iter_mut().zip(word.to_le_bytes()) {
-        *byte ^= mask;
+    if !remainder.is_empty() {
+        let word = output_word(state);
+        for (byte, mask) in remainder.iter_mut().zip(word.to_le_bytes()) {
+            *byte ^= mask;
+        }
     }
+}
+
+/// Symmetric transform; nonce is the physical file offset for container members.
+pub fn transform(data: &mut [u8], key: u64, nonce: u64) {
+    let state = (mix(nonce) ^ key).wrapping_mul(MIX);
+    transform_from_state(data, state);
 }
 
 /// File data restarts the cipher at every 512-byte physical block.
@@ -99,7 +140,7 @@ fn transform_with_skip(mut data: &mut [u8], key: u64, nonce: u64, skip: u64) {
         .wrapping_mul(pow_step(skip / 4));
     let rem_skip = (skip % 4) as usize;
     if rem_skip != 0 {
-        let word = (((state >> 22) ^ state) >> (22 + (state >> 61))) as u32;
+        let word = output_word(state);
         state = state.wrapping_mul(STEP);
         let mask = word.to_le_bytes();
         let head_len = (4 - rem_skip).min(data.len());
@@ -109,18 +150,7 @@ fn transform_with_skip(mut data: &mut [u8], key: u64, nonce: u64, skip: u64) {
         }
         data = tail;
     }
-    let (words, remainder) = data.as_chunks_mut::<4>();
-    for chunk in words {
-        let word = (((state >> 22) ^ state) >> (22 + (state >> 61))) as u32;
-        *chunk = (u32::from_le_bytes(*chunk) ^ word).to_le_bytes();
-        state = state.wrapping_mul(STEP);
-    }
-    if !remainder.is_empty() {
-        let word = (((state >> 22) ^ state) >> (22 + (state >> 61))) as u32;
-        for (byte, mask) in remainder.iter_mut().zip(word.to_le_bytes()) {
-            *byte ^= mask;
-        }
-    }
+    transform_from_state(data, state);
 }
 
 /// Transforms `data` at container `offset` within a member starting at `origin`,
@@ -1009,5 +1039,124 @@ mod tests {
         let mut roundtrip = near_max;
         transform_range(&mut roundtrip, key, 0, 8, u64::MAX - 7);
         assert_eq!(roundtrip, [0x42u8; 16]);
+    }
+
+    #[test]
+    fn four_way_transform_matches_scalar_oracle_for_all_lengths_0_to_2048_and_unaligned_ranges() {
+        fn scalar_transform(data: &mut [u8], key: u64, nonce: u64) {
+            let mut state = (mix(nonce) ^ key).wrapping_mul(MIX);
+            let (words, remainder) = data.as_chunks_mut::<4>();
+            for chunk in words {
+                let word = (((state >> 22) ^ state) >> (22 + (state >> 61))) as u32;
+                *chunk = (u32::from_le_bytes(*chunk) ^ word).to_le_bytes();
+                state = state.wrapping_mul(STEP);
+            }
+            if !remainder.is_empty() {
+                let word = (((state >> 22) ^ state) >> (22 + (state >> 61))) as u32;
+                for (byte, mask) in remainder.iter_mut().zip(word.to_le_bytes()) {
+                    *byte ^= mask;
+                }
+            }
+        }
+
+        let key = 0xa5a5_5a5a_1357_9bdfu64;
+        let nonce = 0x1020_3040_5060_7080u64;
+        let master: Vec<u8> = (0..2048usize)
+            .map(|i| (i.wrapping_mul(73).wrapping_add(19)) as u8)
+            .collect();
+
+        // Exhaustive length sweep 0..=2048 for transform() and transform_blocks().
+        for len in 0..=2048 {
+            let mut expected = master[..len].to_vec();
+            let mut actual = expected.clone();
+            scalar_transform(&mut expected, key, nonce.wrapping_add(len as u64));
+            transform(&mut actual, key, nonce.wrapping_add(len as u64));
+            assert_eq!(actual, expected, "transform mismatch at len={len}");
+
+            let mut expected_blk = master[..len].to_vec();
+            let mut actual_blk = expected_blk.clone();
+            for (idx, block) in expected_blk.chunks_mut(512).enumerate() {
+                scalar_transform(block, key, nonce.wrapping_add((idx as u64) * 512));
+            }
+            transform_blocks(&mut actual_blk, key, nonce);
+            assert_eq!(
+                actual_blk, expected_blk,
+                "transform_blocks mismatch at len={len}"
+            );
+        }
+
+        // Unaligned transform_range offsets spanning block boundaries and all mod-16 alignments.
+        let mut full_cipher = master.clone();
+        transform_blocks(&mut full_cipher, key, nonce);
+        for skip in 0..=35usize {
+            for take in [0usize, 1, 3, 4, 15, 16, 17, 31, 32, 33, 511, 512, 513, 1029] {
+                let end = (skip + take).min(master.len());
+                let mut slice = full_cipher[skip..end].to_vec();
+                transform_range(&mut slice, key, nonce, 512, nonce + skip as u64);
+                assert_eq!(
+                    slice,
+                    master[skip..end],
+                    "transform_range mismatch at skip={skip}, len={}",
+                    end - skip
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bench_transform_blocks_4way_vs_scalar_oracle() {
+        fn scalar_transform_blocks(data: &mut [u8], key: u64, physical_offset: u64) {
+            for (index, block) in data.chunks_mut(512).enumerate() {
+                let nonce = physical_offset.wrapping_add((index as u64) * 512);
+                let mut state = (mix(nonce) ^ key).wrapping_mul(MIX);
+                let (words, remainder) = block.as_chunks_mut::<4>();
+                for chunk in words {
+                    let word = (((state >> 22) ^ state) >> (22 + (state >> 61))) as u32;
+                    *chunk = (u32::from_le_bytes(*chunk) ^ word).to_le_bytes();
+                    state = state.wrapping_mul(STEP);
+                }
+                if !remainder.is_empty() {
+                    let word = (((state >> 22) ^ state) >> (22 + (state >> 61))) as u32;
+                    for (byte, mask) in remainder.iter_mut().zip(word.to_le_bytes()) {
+                        *byte ^= mask;
+                    }
+                }
+            }
+        }
+
+        let buf_len: usize = if cfg!(debug_assertions) {
+            64 * 1024
+        } else {
+            16 * 1024 * 1024
+        };
+        let iters: usize = if cfg!(debug_assertions) { 1 } else { 8 };
+        let key = std::hint::black_box(0xfeed_face_cafe_beefu64);
+        let offset = std::hint::black_box(4096u64);
+        let init: Vec<u8> = (0..buf_len).map(|i| (i.wrapping_mul(31)) as u8).collect();
+        let mut scalar_buf = init.clone();
+        let mut unrolled_buf = init;
+
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            scalar_transform_blocks(std::hint::black_box(&mut scalar_buf), key, offset);
+        }
+        let scalar_dt = t0.elapsed();
+
+        let t1 = std::time::Instant::now();
+        for _ in 0..iters {
+            transform_blocks(std::hint::black_box(&mut unrolled_buf), key, offset);
+        }
+        let unrolled_dt = t1.elapsed();
+
+        assert_eq!(scalar_buf, unrolled_buf);
+        let total_mb = (buf_len * iters) as f64 / (1024.0 * 1024.0);
+        eprintln!(
+            "uvi transform_blocks ({total_mb:.1} MiB): scalar={:.2}ms ({:.1} MiB/s) vs 4-way={:.2}ms ({:.1} MiB/s) speedup={:.2}x",
+            scalar_dt.as_secs_f64() * 1e3,
+            total_mb / scalar_dt.as_secs_f64().max(1e-9),
+            unrolled_dt.as_secs_f64() * 1e3,
+            total_mb / unrolled_dt.as_secs_f64().max(1e-9),
+            scalar_dt.as_secs_f64() / unrolled_dt.as_secs_f64().max(1e-9),
+        );
     }
 }

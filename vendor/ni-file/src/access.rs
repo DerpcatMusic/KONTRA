@@ -137,11 +137,26 @@ impl DiscoveryConfig {
                 Path::new("installed_products"),
                 Path::new("Native Instruments/installed_products"),
                 Path::new("Documents/Native Instruments/installed_products"),
+                Path::new("Users/Shared/Native Instruments/installed_products"),
             ] {
                 let candidate = root.join(rel);
                 if candidate.is_dir() {
                     config.installed_products_dirs.push(candidate);
                 }
+            }
+            for ip in wine_installed_products_dirs(root) {
+                config.installed_products_dirs.push(ip);
+            }
+            for sc in wine_service_center_dirs(root) {
+                config.service_center_dirs.push(sc);
+            }
+            let mac_sc = root.join("Library/Application Support/Native Instruments/Service Center");
+            if mac_sc.is_dir() {
+                config.service_center_dirs.push(mac_sc);
+            }
+            let mac_prefs = root.join("Library/Preferences");
+            if mac_prefs.is_dir() {
+                config.plist_dirs.push(mac_prefs);
             }
             config.service_center_dirs.push(root.clone());
             config.plist_dirs.push(root.clone());
@@ -386,20 +401,13 @@ impl KeyStore {
             }
         }
         let drive_c = prefix.join("drive_c");
-        for pf in ["Program Files", "Program Files (x86)"] {
-            let sc = drive_c
-                .join(pf)
-                .join("Common Files")
-                .join("Native Instruments")
-                .join("Service Center");
-            if sc.is_dir() {
-                let before = self.entries.len();
-                self.load_service_center_dir(&sc);
-                for entry in &mut self.entries[before..] {
-                    if let Some(dir) = entry.identity.content_dir.take() {
-                        let raw = dir.to_string_lossy();
-                        entry.identity.content_dir = Some(wine_host_path(prefix, &raw));
-                    }
+        for sc in wine_service_center_dirs(&drive_c) {
+            let before = self.entries.len();
+            self.load_service_center_dir(&sc);
+            for entry in &mut self.entries[before..] {
+                if let Some(dir) = entry.identity.content_dir.take() {
+                    let raw = dir.to_string_lossy();
+                    entry.identity.content_dir = Some(wine_host_path(prefix, &raw));
                 }
             }
         }
@@ -591,9 +599,26 @@ pub fn resolve_credentials_for_path(path: &Path) -> Option<AccessCredentials> {
     cached_keystore().resolve_for_path(path)
 }
 
+/// Inspect ancestors of `path` for a library `.nicnt` or `*_info.nkx` and return its
+/// parsed [`LibraryIdentity`] (`SNPID`, `RegKey`, `Name`) without exposing key material.
+pub fn inspect_path_identity(path: &Path) -> Option<LibraryIdentity> {
+    let abs = std::path::absolute(path).ok();
+    let canon = path.canonicalize().ok();
+    for candidate in [canon.as_deref(), abs.as_deref(), Some(path)]
+        .into_iter()
+        .flatten()
+    {
+        if let Some((identity, _)) = inspect_ancestors(candidate) {
+            return Some(identity);
+        }
+    }
+    None
+}
+
 /// Read `<SNPID>`, `<RegKey>`, `<Name>`, and optional embedded `<JDX>`/`<HU>` from
 /// a `.nicnt` (or `*_info.nkx` product XML) byte buffer.
 pub fn parse_nicnt_metadata(bytes: &[u8]) -> (LibraryIdentity, Option<AccessCredentials>) {
+    let bytes = strip_utf8_bom_bytes(bytes);
     let snpid = xml_tag_bytes(bytes, b"SNPID");
     let reg_key = xml_tag_bytes(bytes, b"RegKey");
     let name = xml_tag_bytes(bytes, b"Name");
@@ -611,12 +636,13 @@ pub fn parse_nicnt_metadata(bytes: &[u8]) -> (LibraryIdentity, Option<AccessCred
 
 /// Parse one or more `<Product>` / `<ProductHints>` entries from a Service Center XML.
 pub fn parse_service_center_xml(text: &str) -> Vec<RegisteredLibrary> {
+    let text = strip_utf8_bom_str(text);
     let mut blocks: Vec<&str> = Vec::new();
     // Multi-product XMLs (like NativeAccess.xml) wrap each entry in <Product>...</Product>.
     let mut rest = text;
     while let Some(start) = find_tag_start(rest, "<Product") {
         let after = &rest[start..];
-        let Some(end) = after.find("</Product>") else {
+        let Some(end) = find_ascii_case_insensitive(after, "</Product>") else {
             break;
         };
         let block = &after[..end + "</Product>".len()];
@@ -660,6 +686,7 @@ pub fn parse_service_center_xml(text: &str) -> Vec<RegisteredLibrary> {
 /// retaining every candidate path returned by [`macos_hfs_paths`] (both
 /// `/Volumes/<BootVolume>/...` and root `/...` for colon-delimited HFS paths).
 pub fn parse_plist_xml(text: &str, filename_stem: Option<&str>) -> Vec<RegisteredLibrary> {
+    let text = strip_utf8_bom_str(text);
     let reg_key = filename_stem.and_then(|stem| {
         let lower = stem.to_ascii_lowercase();
         if lower.starts_with("com.native-instruments.") {
@@ -716,6 +743,7 @@ pub fn parse_installed_product_json(
     text: &str,
     filename_stem: Option<&str>,
 ) -> Vec<RegisteredLibrary> {
+    let text = strip_utf8_bom_str(text);
     let pairs = json_string_pairs(text);
     let lookup = |wanted: &str| -> Option<String> {
         pairs.iter().find_map(|(k, v)| {
@@ -787,6 +815,7 @@ pub fn parse_installed_product_json(
 
 /// Parse Native Instruments library entries from a Wine `system.reg` / `user.reg` file.
 pub fn parse_wine_reg(text: &str) -> Vec<RegisteredLibrary> {
+    let text = strip_utf8_bom_str(text);
     let mut out = Vec::new();
     let mut current_reg_key: Option<String> = None;
     let mut jdx: Option<String> = None;
@@ -1004,6 +1033,21 @@ fn is_macos_hfs_colon_path(raw: &str) -> bool {
             .is_some_and(|(vol, rest)| vol.len() > 1 && !rest.starts_with('/'))
 }
 
+fn wine_service_center_dirs(drive_c: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for pf in ["Program Files", "Program Files (x86)"] {
+        let candidate = drive_c
+            .join(pf)
+            .join("Common Files")
+            .join("Native Instruments")
+            .join("Service Center");
+        if candidate.is_dir() {
+            dirs.push(candidate);
+        }
+    }
+    dirs
+}
+
 fn wine_installed_products_dirs(drive_c: &Path) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     for users in ["users", "Users"] {
@@ -1170,12 +1214,36 @@ fn normalize_dir_key(path: &Path) -> String {
         .to_ascii_lowercase()
 }
 
+fn strip_utf8_bom_bytes(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes)
+}
+
+fn strip_utf8_bom_str(text: &str) -> &str {
+    text.strip_prefix('\u{FEFF}').unwrap_or(text)
+}
+
+fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.is_empty() {
+        return Some(0);
+    }
+    hb.windows(nb.len())
+        .position(|w| w.eq_ignore_ascii_case(nb))
+}
+
 fn xml_tag_bytes(bytes: &[u8], tag: &[u8]) -> Option<String> {
+    let bytes = strip_utf8_bom_bytes(bytes);
     let open = [b"<", tag, b">"].concat();
     let close = [b"</", tag, b">"].concat();
-    let start = bytes.windows(open.len()).position(|w| w == open)? + open.len();
+    let start = bytes
+        .windows(open.len())
+        .position(|w| w.eq_ignore_ascii_case(&open))?
+        + open.len();
     let rest = bytes.get(start..)?;
-    let end = rest.windows(close.len()).position(|w| w == close)?;
+    let end = rest
+        .windows(close.len())
+        .position(|w| w.eq_ignore_ascii_case(&close))?;
     let text = std::str::from_utf8(rest.get(..end)?.trim_ascii()).ok()?;
     let unescaped = unescape_xml(text);
     (!unescaped.is_empty()).then_some(unescaped)
@@ -1187,7 +1255,7 @@ fn xml_tag_str(text: &str, tag: &str) -> Option<String> {
 
 fn find_tag_start(haystack: &str, prefix: &str) -> Option<usize> {
     let mut offset = 0;
-    while let Some(rel) = haystack[offset..].find(prefix) {
+    while let Some(rel) = find_ascii_case_insensitive(&haystack[offset..], prefix) {
         let pos = offset + rel;
         let next = haystack.as_bytes().get(pos + prefix.len()).copied();
         if matches!(next, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/')) {
@@ -1200,10 +1268,14 @@ fn find_tag_start(haystack: &str, prefix: &str) -> Option<usize> {
 
 fn plist_string_value(text: &str, key: &str) -> Option<String> {
     let needle = format!("<key>{key}</key>");
-    let start = text.find(&needle)? + needle.len();
+    let start = find_ascii_case_insensitive(text, &needle)? + needle.len();
     let rest = text.get(start..)?.trim_start();
-    let after_open = rest.strip_prefix("<string>")?;
-    let (value, _) = after_open.split_once("</string>")?;
+    if rest.len() < "<string>".len() || !rest[.."<string>".len()].eq_ignore_ascii_case("<string>") {
+        return None;
+    }
+    let after_open = &rest["<string>".len()..];
+    let end = find_ascii_case_insensitive(after_open, "</string>")?;
+    let value = &after_open[..end];
     let unescaped = unescape_xml(value.trim());
     (!unescaped.is_empty()).then_some(unescaped)
 }
@@ -1544,25 +1616,37 @@ fn home_dir() -> Option<PathBuf> {
 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn discover_wine_prefixes(home: &Path) -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = std::env::var_os("WINEPREFIX")
-        .map(PathBuf::from)
-        .into_iter()
-        .collect();
+    let env_prefix = std::env::var_os("WINEPREFIX").map(PathBuf::from);
+    discover_wine_prefixes_with_env(home, env_prefix.as_deref())
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn discover_wine_prefixes_with_env(home: &Path, wineprefix_env: Option<&Path>) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = wineprefix_env.map(Path::to_path_buf).into_iter().collect();
     out.push(home.join(".wine"));
     for parent in [
         ".local/share/wineprefixes",
+        "WinePrefixes",
+        "wineprefixes",
         ".local/share/bottles/bottles",
         ".var/app/com.usebottles.bottles/data/bottles/bottles",
         "Games",
+        "Games/Heroic/Prefixes",
+        ".local/share/lutris/prefixes",
+        ".local/share/lutris/runners",
+        ".config/heroic/Prefixes",
+        ".var/app/com.heroicgameslauncher.hgl/config/heroic/Prefixes",
     ] {
         for dir in child_dirs(&home.join(parent)) {
             out.push(dir.join("prefix"));
+            out.push(dir.join("pfx"));
             out.push(dir);
         }
     }
     for compat in [
         ".steam/steam/steamapps/compatdata",
         ".local/share/Steam/steamapps/compatdata",
+        ".var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/compatdata",
     ] {
         for dir in child_dirs(&home.join(compat)) {
             out.push(dir.join("pfx"));
@@ -1570,10 +1654,12 @@ fn discover_wine_prefixes(home: &Path) -> Vec<PathBuf> {
     }
     let mut seen = BTreeSet::new();
     out.retain(|p| {
+        let drive_c = p.join("drive_c");
         let valid = p.join("system.reg").is_file()
             || p.join("user.reg").is_file()
-            || !wine_installed_products_dirs(&p.join("drive_c")).is_empty();
-        valid && seen.insert(p.clone())
+            || !wine_installed_products_dirs(&drive_c).is_empty()
+            || !wine_service_center_dirs(&drive_c).is_empty();
+        valid && seen.insert(normalize_dir_key(p))
     });
     out
 }
@@ -2010,5 +2096,146 @@ mod tests {
         );
         assert_eq!(parsed[0].credentials.as_ref().unwrap().jdx, [0xAB; 32]);
         assert_eq!(parsed[0].credentials.as_ref().unwrap().hu, [0xCD; 16]);
+    }
+
+    #[test]
+    fn parses_case_insensitive_xml_tags_and_utf8_bom_in_nicnt_and_service_center() {
+        let jdx = "42".repeat(32);
+        let hu = "99".repeat(16);
+        let nicnt_bytes = format!(
+            "\u{FEFF}<ProductHints><product><snpid>ab3</snpid><name>Case Mix Lib</name><jdx>{jdx}</jdx><hu>{hu}</hu></product></ProductHints>"
+        );
+        let (id, creds) = parse_nicnt_metadata(nicnt_bytes.as_bytes());
+        assert_eq!(id.snpid.as_deref(), Some("ab3"));
+        assert_eq!(id.name.as_deref(), Some("Case Mix Lib"));
+        let creds = creds.expect("lowercase <jdx>/<hu> with UTF-8 BOM must parse");
+        assert_eq!(creds.jdx, [0x42; 32]);
+        assert_eq!(creds.hu, [0x99; 16]);
+
+        let sc_xml = format!(
+            "\u{FEFF}<?xml version=\"1.0\"?>\
+             <ProductHints>\
+               <product><snpid>c01</snpid><name>Lower SC</name><jdx>{jdx}</jdx><hu>{hu}</hu></product>\
+             </ProductHints>"
+        );
+        let entries = parse_service_center_xml(&sc_xml);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].identity.snpid.as_deref(), Some("c01"));
+        assert_eq!(entries[0].identity.name.as_deref(), Some("Lower SC"));
+        assert_eq!(entries[0].credentials.as_ref().unwrap().jdx, [0x42; 32]);
+        assert_eq!(entries[0].credentials.as_ref().unwrap().hu, [0x99; 16]);
+
+        let plist = format!(
+            "\u{FEFF}<plist><dict>\
+               <key>snpid</key><string>p11</string>\
+               <key>jdx</key><string>{jdx}</string>\
+               <key>hu</key><string>{hu}</string>\
+             </dict></plist>"
+        );
+        let plist_entries = parse_plist_xml(&plist, Some("com.native-instruments.CasePlist"));
+        assert_eq!(plist_entries.len(), 1);
+        assert_eq!(plist_entries[0].identity.snpid.as_deref(), Some("p11"));
+        assert_eq!(
+            plist_entries[0].credentials.as_ref().unwrap().jdx,
+            [0x42; 32]
+        );
+    }
+
+    #[test]
+    fn from_roots_discovers_mounted_windows_dual_boot_drive_layout() {
+        let base = temp_dir("mounted-win-drive");
+        let win_root = base.join("mnt_windows");
+        let sc_dir = win_root.join("Program Files/Common Files/Native Instruments/Service Center");
+        let ip_dir = win_root.join("Users/Public/Documents/Native Instruments/installed_products");
+        let lib_dir = base.join("Libraries/MountedLib");
+        std::fs::create_dir_all(&sc_dir).unwrap();
+        std::fs::create_dir_all(&ip_dir).unwrap();
+        std::fs::create_dir_all(lib_dir.join("Instruments")).unwrap();
+
+        let jdx = "5a".repeat(32);
+        let hu = "c3".repeat(16);
+        std::fs::write(
+            sc_dir.join("MountedLib.xml"),
+            format!(
+                "<ProductHints><Product><SNPID>m01</SNPID><Name>Mounted Lib</Name><JDX>{jdx}</JDX><HU>{hu}</HU></Product></ProductHints>"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            ip_dir.join("MountedLib.json"),
+            format!(
+                "{{\"ContentDir\": \"{}\", \"SNPID\": \"m01\"}}",
+                lib_dir.to_string_lossy().replace('\\', "\\\\")
+            ),
+        )
+        .unwrap();
+        let patch = lib_dir.join("Instruments/Patch.nki");
+        std::fs::write(&patch, b"").unwrap();
+
+        let store = KeyStore::from_config(&DiscoveryConfig::from_roots(&[win_root], false));
+        let creds = store
+            .resolve_for_path(&patch)
+            .expect("mounted Windows drive root must resolve credentials");
+        assert_eq!(creds.jdx, [0x5a; 32]);
+        assert_eq!(creds.hu, [0xc3; 16]);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn discovers_wine_bottles_flatpak_lutris_heroic_and_proton_prefixes() {
+        let home = temp_dir("wine-prefix-discovery");
+        let env_pfx = home.join("custom-env-wine");
+        let dot_wine = home.join(".wine");
+        let bottles = home.join(".local/share/bottles/bottles/Audio");
+        let flatpak_bottles =
+            home.join(".var/app/com.usebottles.bottles/data/bottles/bottles/Studio");
+        let wine_prefixes = home.join("WinePrefixes/NativeAccess");
+        let lutris_games = home.join("Games/native-access");
+        let heroic = home.join(".config/heroic/Prefixes/AudioTools/pfx");
+        let proton = home.join(".local/share/Steam/steamapps/compatdata/12345/pfx");
+        let sc_only = home.join(".local/share/wineprefixes/ServiceCenterOnly");
+
+        for p in [
+            &env_pfx,
+            &dot_wine,
+            &bottles,
+            &flatpak_bottles,
+            &wine_prefixes,
+            &lutris_games,
+            &heroic,
+            &proton,
+        ] {
+            std::fs::create_dir_all(p).unwrap();
+            std::fs::write(p.join("system.reg"), "WINE REGISTRY Version 2\n").unwrap();
+        }
+        std::fs::create_dir_all(
+            sc_only.join("drive_c/Program Files/Common Files/Native Instruments/Service Center"),
+        )
+        .unwrap();
+
+        let found = discover_wine_prefixes_with_env(&home, Some(&env_pfx));
+        let keys: BTreeSet<String> = found.iter().map(|p| normalize_dir_key(p)).collect();
+        for expected in [
+            &env_pfx,
+            &dot_wine,
+            &bottles,
+            &flatpak_bottles,
+            &wine_prefixes,
+            &lutris_games,
+            &heroic,
+            &proton,
+            &sc_only,
+        ] {
+            assert!(
+                keys.contains(&normalize_dir_key(expected)),
+                "expected Wine prefix {} to be discovered; got {:?}",
+                expected.display(),
+                found
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 }
