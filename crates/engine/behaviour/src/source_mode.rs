@@ -745,26 +745,23 @@ fn render_sampler_hqi(
     } else {
         1.0
     };
-    let active_loop = region
-        .loops
-        .as_deref()
-        .and_then(|ls| ls.first())
-        .filter(|l| l.end > l.start);
+    let active_loop = playing_loop(region);
+    let (floor, ceil) = playing_bounds(region, active_loop);
     let mut pos = d[0];
     // Integral unity reads need no interpolation taps. Stay inside both
     // bounds so loop crossings and partial final blocks use the usual path.
     if step_inc == 0.0
         && step_start * spd == 1.0
         && pos.fract() == 0.0
-        && pos >= region.start as f64
-        && pos < region.end as f64
+        && pos >= floor
+        && pos < ceil
         && !out.is_empty()
     {
         let last = pos + dir * out.len().saturating_sub(1) as f64;
         let lo = pos.min(last);
         let hi = pos.max(last);
-        if lo >= region.start as f64
-            && hi < region.end as f64
+        if lo >= floor
+            && hi < ceil
             && active_loop.is_none_or(|lp| {
                 if region.reverse {
                     lo >= lp.start as f64
@@ -806,8 +803,8 @@ fn render_sampler_hqi(
     if cfg.hqi != HqiMode::Perfect
         && out.len() <= 64
         && pos < (1u64 << 52) as f64
-        && pos >= region.start as f64
-        && pos < region.end as f64
+        && pos >= floor
+        && pos < ceil
     {
         let mut positions = [0.0; 64];
         let mut next = pos;
@@ -823,8 +820,8 @@ fn render_sampler_hqi(
             next += dir * ((step_start + step_inc * i as f64) * spd).max(1e-6);
         }
         let (lo, hi) = (pos.min(last), pos.max(last));
-        if lo >= region.start as f64
-            && hi < region.end as f64
+        if lo >= floor
+            && hi < ceil
             && lo >= (first + 4) as f64
             && hi < (first + win_len - 5) as f64
             && active_loop.is_none_or(|lp| {
@@ -856,8 +853,8 @@ fn render_sampler_hqi(
     let mut win_first = i64::MIN;
 
     for (i, frame) in out.iter_mut().enumerate() {
-        wrap_loop(&mut pos, region);
-        if pos < region.start as f64 || pos >= region.end as f64 {
+        wrap_loop(&mut pos, region.reverse, active_loop);
+        if pos < floor || pos >= ceil {
             ended = true;
             break;
         }
@@ -966,7 +963,9 @@ fn fill_window_looped(
     let last = first.saturating_add(win.len() as i64);
     // Never decode a page only to overwrite it with wrapped taps. In
     // particular, the streamer need not make post-loop pages resident.
-    let (mut wrapped, mut offset, mut missing) = if !region.reverse && first < end && end < last {
+    let (mut wrapped, mut offset, mut missing) = if starts_inside(region, lp) {
+        (win, (first - start).rem_euclid(len), 0)
+    } else if !region.reverse && first < end && end < last {
         let (body, tail) = win.split_at_mut((end - first) as usize);
         (
             tail,
@@ -998,20 +997,48 @@ fn fill_window_looped(
     missing
 }
 
+/// The region's loop, if playback from its start reaches the loop's end.
+fn playing_loop(region: &Region) -> Option<&kontra_voice::Loop> {
+    region.loops_slice().first().filter(|l| {
+        l.end > l.start
+            && if region.reverse {
+                l.start < region.end
+                    && l.start >= region.start
+                    && l.end <= region.sample.frames().max(region.end)
+            } else {
+                l.end > region.start && l.end <= region.end
+            }
+    })
+}
+
+fn starts_inside(region: &Region, lp: &kontra_voice::Loop) -> bool {
+    if region.reverse {
+        region.end < lp.end
+    } else {
+        region.start > lp.start
+    }
+}
+
+/// The frames playback may reach: a start inside the loop wraps back past it.
+fn playing_bounds(region: &Region, active_loop: Option<&kontra_voice::Loop>) -> (f64, f64) {
+    let (start, end) = active_loop
+        .filter(|lp| starts_inside(region, lp))
+        .map_or((region.start, region.end), |lp| {
+            (region.start.min(lp.start), region.end.max(lp.end))
+        });
+    (start as f64, end as f64)
+}
+
 #[inline]
-fn wrap_loop(anchor: &mut f64, region: &Region) {
-    if let Some(lp) = region
-        .loops
-        .as_deref()
-        .and_then(|ls| ls.first())
-        .filter(|l| l.end > l.start)
-    {
+fn wrap_loop(anchor: &mut f64, reverse: bool, active_loop: Option<&kontra_voice::Loop>) {
+    if let Some(lp) = active_loop {
         let (l_lo, l_hi) = (lp.start as f64, lp.end as f64);
         let l_span = (l_hi - l_lo).max(1.0);
-        if !region.reverse && *anchor >= l_hi {
+        if !reverse && *anchor >= l_hi {
             *anchor = l_lo + (*anchor - l_lo) % l_span;
-        } else if region.reverse && *anchor < l_lo {
-            *anchor = l_hi - (l_lo - *anchor) % l_span;
+        } else if reverse && *anchor < l_lo {
+            let past = (l_lo - *anchor) % l_span;
+            *anchor = if past == 0.0 { l_lo } else { l_hi - past };
         }
     }
 }
@@ -1263,6 +1290,168 @@ mod window_tests {
                 assert_eq!(*frame, [position as f32 / 4096.0; 2]);
             }
             assert_eq!(missing, 0);
+        }
+    }
+
+    fn region_with_loop(start: u64, end: u64, lp: (u64, u64), reverse: bool) -> (Store, Region) {
+        let fmt = SampleFmt {
+            encoding: Encoding::F32,
+            channels: 1,
+        };
+        let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+        let key = BlobKey {
+            file: "loop".into(),
+            offset: 0,
+            fmt,
+        };
+        let bytes = (0..3072)
+            .flat_map(|n| (n as f32 / 4096.0).to_le_bytes())
+            .collect();
+        let sample = store
+            .load(
+                &key,
+                Arc::new(MemSource::new(fmt, bytes)),
+                3072,
+                std::slice::from_ref(&(0..3072)),
+            )
+            .unwrap();
+        let region = Region {
+            sample,
+            start,
+            end,
+            loops: Region::pack_loops([kontra_voice::Loop {
+                start: lp.0,
+                end: lp.1,
+                ..Default::default()
+            }]),
+            reverse,
+            mix: None,
+            table: None,
+        };
+        (store, region)
+    }
+
+    /// Plays up to `frames` in 64-frame blocks; stops where the voice ends.
+    fn play(store: &Store, region: &Region, hqi: HqiMode, step: f64, frames: usize) -> Vec<f32> {
+        let cfg = SourceConfig {
+            hqi,
+            ..Default::default()
+        };
+        let mut decoded = Decoded::new();
+        let mut state = [0.0; 6];
+        state[0] = if region.reverse {
+            region.end - 1
+        } else {
+            region.start
+        } as f64;
+        let mut heard = Vec::new();
+        while heard.len() < frames {
+            let mut out = [[0.0; 2]; 64];
+            let (missing, rendered, ended) = render_sampler_hqi(
+                &cfg,
+                &mut state,
+                region,
+                &store.client(),
+                None,
+                &mut decoded,
+                &mut [[0.0; 2]; 512],
+                1.0,
+                step,
+                0.0,
+                &mut out,
+            );
+            assert_eq!(missing, 0);
+            heard.extend(out[..rendered].iter().map(|f| f[0] * 4096.0));
+            if ended {
+                break;
+            }
+        }
+        heard
+    }
+
+    const QUALITIES: [HqiMode; 3] = [HqiMode::Standard, HqiMode::High, HqiMode::Perfect];
+
+    #[test]
+    fn a_start_inside_the_loop_wraps_to_the_loops_start() {
+        for (reverse, start, end) in [(false, 1500, 2048), (true, 1000, 1500)] {
+            let (store, region) = region_with_loop(start, end, (1024, 2000), reverse);
+            for hqi in QUALITIES {
+                let heard = play(&store, &region, hqi, 1.0, 2560);
+                assert_eq!(heard.len(), 2560, "{hqi:?} reverse {reverse} ended");
+                for (i, &frame) in heard.iter().enumerate() {
+                    let i = i as i64;
+                    let want = if reverse {
+                        1024 + (1499 - i - 1024).rem_euclid(976)
+                    } else {
+                        1024 + (1500 + i - 1024).rem_euclid(976)
+                    };
+                    assert!(
+                        (frame - want as f32).abs() < 0.1,
+                        "{hqi:?} reverse {reverse} frame {i}: {frame}, want {want}"
+                    );
+                }
+                let pitched = play(&store, &region, hqi, 0.75, 2560);
+                assert_eq!(pitched.len(), 2560, "{hqi:?} reverse {reverse} ended");
+                assert!(pitched.iter().all(|&f| f > 800.0), "{hqi:?} went silent");
+            }
+        }
+    }
+
+    #[test]
+    fn interpolation_wraps_at_both_ends_of_a_loop_started_inside() {
+        for (reverse, start, end) in [(false, 1500, 2048), (true, 1000, 1500)] {
+            let (store, region) = region_with_loop(start, end, (1024, 2000), reverse);
+            for first in [1016, 1992] {
+                let mut win = [[0.0; 2]; 16];
+                let missing = fill_window_looped(
+                    &region,
+                    playing_loop(&region),
+                    &store.client(),
+                    None,
+                    &mut Decoded::new(),
+                    first,
+                    &mut win,
+                );
+                assert_eq!(missing, 0);
+                for (i, frame) in win.iter().enumerate() {
+                    let want = 1024 + (first + i as i64 - 1024).rem_euclid(976);
+                    assert_eq!(frame[0] * 4096.0, want as f32, "reverse {reverse}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_reverse_loop_past_the_samples_end_does_not_play() {
+        let (store, region) = region_with_loop(1000, 1500, (1024, 4024), true);
+        for hqi in QUALITIES {
+            let heard = play(&store, &region, hqi, 1.0, 2560);
+            assert_eq!(heard.len(), 500, "{hqi:?}");
+        }
+    }
+
+    #[test]
+    fn a_reverse_step_of_a_whole_loop_lands_on_its_start() {
+        let (store, region) = region_with_loop(0, 1025, (1024, 1026), true);
+        for hqi in QUALITIES {
+            let heard = play(&store, &region, hqi, 2.0, 256);
+            assert_eq!(heard.len(), 256, "{hqi:?} ended");
+        }
+    }
+
+    #[test]
+    fn a_loop_the_start_is_past_does_not_play() {
+        for (reverse, start, end) in [(false, 1500, 2048), (true, 1000, 1500)] {
+            let lp = if reverse { (1600, 1900) } else { (1024, 1400) };
+            let (store, region) = region_with_loop(start, end, lp, reverse);
+            for hqi in QUALITIES {
+                let heard = play(&store, &region, hqi, 1.0, 2560);
+                assert_eq!(heard.len() as u64, end - start, "{hqi:?} {reverse}");
+                for (i, &frame) in heard.iter().enumerate() {
+                    let want = if reverse { 1499 - i } else { 1500 + i };
+                    assert!((frame - want as f32).abs() < 0.1, "{hqi:?} frame {i}");
+                }
+            }
         }
     }
 }
