@@ -6,7 +6,7 @@
 //! Closing the editor cancels its request. The dialog service joins its
 //! workers at plugin teardown.
 //!
-//! On macOS `NSOpenPanel`/`NSSavePanel` (`rfd::FileDialog`) is dispatched
+//! On macOS `NSOpenPanel`/`NSSavePanel` (`morf-native-dialog`) is dispatched
 //! asynchronously onto the next turn of the main queue via `dispatch2` so it
 //! runs on AppKit's main thread without blocking `KontraView::build` / `ui_probe`.
 //! On Windows the dialog runs on a dedicated worker thread owned by the host's
@@ -58,11 +58,11 @@ impl Wanted {
 
 #[cfg(target_os = "linux")]
 type Job = morf_native_dialog::DialogJob;
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(windows)]
 type Job = std::thread::JoinHandle<Option<PathBuf>>;
 
 enum Picker {
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(any(target_os = "linux", windows))]
     Open(Wanted, Job),
     #[cfg(any(target_os = "linux", target_os = "macos", test))]
     Ready(Wanted, PathBuf),
@@ -83,15 +83,21 @@ fn open_macos(
     if !is_macos_main_thread() {
         return Err("File picker on macOS must run on the host's main thread".into());
     }
-    let mut d = rfd::FileDialog::new().set_title(title);
-    if let Some(from) = from {
-        d = d.set_directory(from);
-    }
-    Ok(if let Some(file_name) = save_name {
-        d.set_file_name(file_name).save_file()
-    } else {
-        d.pick_folder()
-    })
+    use morf_native_dialog::{DialogKind, DialogRequest, run_blocking};
+    let kind = match save_name {
+        Some(file_name) => DialogKind::SaveFile {
+            file_name: Some(file_name.into()),
+        },
+        None => DialogKind::PickFolder { multiple: false },
+    };
+    let request = DialogRequest {
+        parent: None,
+        title: title.into(),
+        kind,
+        directory: from,
+        filters: Vec::new(),
+    };
+    run_blocking(&request).map(|paths| paths.and_then(|paths| paths.into_iter().next()))
 }
 
 #[cfg(target_os = "macos")]
@@ -175,7 +181,7 @@ impl Dialog {
 
     /// Opens the picker at `from` for a folder or save target `wanted`, unless
     /// one is already open.
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(any(target_os = "linux", windows))]
     pub fn ask(&self, wanted: Wanted, from: Option<PathBuf>) {
         let mut picker = lock(&self.picker);
         if matches!(*picker, Some(Picker::Open(..))) {
@@ -183,12 +189,18 @@ impl Dialog {
         }
         let title = wanted.title();
         let save_name = wanted.save_file_name();
-        *picker = Some(
-            match self.open(title, save_name, from.or_else(dirs::home_dir)) {
-                Ok(job) => Picker::Open(wanted, job),
-                Err(err) => Picker::Failed(err),
-            },
-        );
+        *picker = match self.open(title, save_name, from.or_else(dirs::home_dir)) {
+            Ok(Some(job)) => Some(Picker::Open(wanted, job)),
+            Ok(None) => None,
+            Err(err) => Some(Picker::Failed(err)),
+        };
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    pub fn ask(&self, _wanted: Wanted, _from: Option<PathBuf>) {
+        *lock(&self.picker) = Some(Picker::Failed(
+            "Native file dialogs are not supported on this platform".into(),
+        ));
     }
 
     /// Opens the picker at `from` for a folder or save target `wanted`, unless
@@ -220,6 +232,9 @@ impl Dialog {
         from: Option<PathBuf>,
         on_done: Option<Arc<dyn Fn() + Send + Sync>>,
     ) {
+        if morf_os::external::denied() {
+            return;
+        }
         if self
             .in_flight
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -284,7 +299,7 @@ impl Dialog {
         title: &str,
         save_name: Option<&str>,
         from: Option<PathBuf>,
-    ) -> Result<Job, String> {
+    ) -> Result<Option<Job>, String> {
         use morf_native_dialog::{DialogKind, DialogRequest, Parent};
         let xid = self.x11_parent.load(Ordering::Acquire);
         let kind = match save_name {
@@ -300,16 +315,19 @@ impl Dialog {
             directory: from,
             filters: Vec::new(),
         };
-        self.service.spawn(request)
+        self.service.spawn(request).map(Some)
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
     fn open(
         &self,
         title: &'static str,
         save_name: Option<&'static str>,
         from: Option<PathBuf>,
-    ) -> Result<Job, String> {
+    ) -> Result<Option<Job>, String> {
+        if morf_os::external::denied() {
+            return Ok(None);
+        }
         let owner = self.owner.load(Ordering::Acquire);
         std::thread::Builder::new()
             .name("kontra-folder-dialog".into())
@@ -318,7 +336,6 @@ impl Dialog {
                 if let Some(from) = from {
                     d = d.set_directory(from);
                 }
-                #[cfg(windows)]
                 if let Some(owner) = std::num::NonZeroIsize::new(owner) {
                     d = d.set_parent(&Owner(owner));
                 }
@@ -328,13 +345,14 @@ impl Dialog {
                     d.pick_folder()
                 }
             })
+            .map(Some)
             .map_err(|err| err.to_string())
     }
 
     /// Whether a picker answer or error is waiting for [`Self::picked`].
     pub fn has_result(&self) -> bool {
         match lock(&self.picker).as_ref() {
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(any(target_os = "linux", windows))]
             Some(Picker::Open(_, job)) => job.is_finished(),
             #[cfg(any(target_os = "linux", target_os = "macos", test))]
             Some(Picker::Ready(..)) => true,
@@ -348,7 +366,7 @@ impl Dialog {
     pub fn picked(&self) -> Option<Result<(Wanted, PathBuf), String>> {
         let picker = {
             let mut slot = lock(&self.picker);
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(any(target_os = "linux", windows))]
             if matches!(slot.as_ref(), Some(Picker::Open(_, job)) if !job.is_finished()) {
                 return None;
             }
@@ -364,7 +382,7 @@ impl Dialog {
                 .map(|paths| paths.and_then(|paths| paths.into_iter().next()))
                 .map(|path| path.map(|path| (wanted, path)))
                 .transpose(),
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            #[cfg(windows)]
             Picker::Open(wanted, job) => job
                 .join()
                 .map_err(|_| "Folder picker worker stopped unexpectedly".into())
@@ -404,6 +422,18 @@ impl Dialog {
     #[cfg(test)]
     pub(crate) fn record_error_for_test(&self, err: impl Into<String>) {
         *lock(&self.picker) = Some(Picker::Failed(err.into()));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn owner_for_test(&self) -> Option<isize> {
+        let hwnd = self.owner.load(Ordering::Acquire);
+        (hwnd != 0).then_some(hwnd)
+    }
+
+    #[cfg(all(target_os = "linux", test))]
+    pub(crate) fn x11_parent_for_test(&self) -> Option<u32> {
+        let xid = self.x11_parent.load(Ordering::Acquire);
+        (xid != 0).then_some(xid)
     }
 }
 

@@ -3357,18 +3357,23 @@ impl<E: Editor> Editor for KontraEditor<E> {
     }
 
     fn open(&mut self, parent: RawWindowHandle, context: PluginContext) {
-        // Add folder's picker is owned by the host's window.
-        match parent {
-            RawWindowHandle::X11(xid) => self.params.shared.folder.set_x11_parent(Some(xid as u32)),
-            RawWindowHandle::Win32(hwnd) if !hwnd.is_null() => {
-                self.params
-                    .shared
-                    .folder
-                    .set_owner(Some(hwnd.expose_provenance().cast_signed()));
-            }
-            _ => {}
-        }
         self.inner.open(parent, context);
+        if self.inner.is_open() {
+            // Set after `inner.open` because `PluginEditor::open` closes any
+            // prior session first (running `on_close`, which clears the parent).
+            match parent {
+                RawWindowHandle::X11(xid) => {
+                    self.params.shared.folder.set_x11_parent(Some(xid as u32));
+                }
+                RawWindowHandle::Win32(hwnd) if !hwnd.is_null() => {
+                    self.params
+                        .shared
+                        .folder
+                        .set_owner(Some(hwnd.expose_provenance().cast_signed()));
+                }
+                _ => {}
+            }
+        }
         self.pump_on_open(self.inner.is_open());
     }
 
@@ -3385,7 +3390,7 @@ impl<E: Editor> Drop for KontraEditor<E> {
     }
 }
 
-pub fn editor(params: Arc<KontraParams>) -> Box<dyn Editor> {
+pub(crate) fn build_plugin_editor(params: Arc<KontraParams>) -> moose_morf::PluginEditor {
     // The interface scale: text and controls at this percent of their size,
     // laid out into whatever window the host gives (not zoomed to fit it).
     let pct = saved_scale_percent(&params);
@@ -3423,11 +3428,15 @@ pub fn editor(params: Arc<KontraParams>) -> Box<dyn Editor> {
         shared.folder.set_x11_parent(None);
         shared.folder.set_owner(None);
     });
-    let inner = if crate::single::active().is_none() {
+    if crate::single::active().is_none() {
         inner.with_persisted_size("Matari Audio", "KONTRA")
     } else {
         inner
-    };
+    }
+}
+
+pub fn editor(params: Arc<KontraParams>) -> Box<dyn Editor> {
+    let inner = build_plugin_editor(Arc::clone(&params));
     Box::new(KontraEditor {
         inner,
         params,
@@ -5565,4 +5574,97 @@ mod tests {
             "actual Settings change must set look_dirty"
         );
     }
+
+    #[test]
+    fn open_retains_parent_handle_after_inner_pre_close_and_clears_on_close() {
+        struct PreClosingEditor {
+            params: Arc<KontraParams>,
+            open: bool,
+            allow_open: bool,
+        }
+        impl Editor for PreClosingEditor {
+            fn has_ui(&self) -> bool {
+                false
+            }
+            fn size(&self) -> (u32, u32) {
+                SIZE
+            }
+            fn open(&mut self, _parent: RawWindowHandle, _context: PluginContext) {
+                // Mirror `PluginEditor::open`, which closes any prior session
+                // (running `on_close`) before opening the new window.
+                self.close();
+                self.open = self.allow_open;
+            }
+            fn close(&mut self) {
+                self.open = false;
+                self.params.shared.folder.set_x11_parent(None);
+                self.params.shared.folder.set_owner(None);
+            }
+            fn is_open(&self) -> bool {
+                self.open
+            }
+        }
+
+        let params = Arc::new(KontraParams::new());
+        let store: Arc<dyn Params> = Arc::clone(&params) as _;
+        let test_ctx = || {
+            PluginContext::from_closures(
+                moose::core::editor::ClosureBridge {
+                    begin_edit: Box::new(|_| {}),
+                    set_param: Box::new(|_, _| {}),
+                    end_edit: Box::new(|_| {}),
+                    request_resize: Box::new(|_, _| false),
+                    get_param: Box::new(|_| 0.),
+                    get_param_plain: Box::new(|_| 0.),
+                    format_param: Box::new(|_| String::new()),
+                    get_meter: Box::new(|_| 0.),
+                    get_state: Box::new(Vec::new),
+                    set_state: Box::new(|_| {}),
+                    transport: Box::new(|| None),
+                },
+                Arc::clone(&store),
+            )
+        };
+
+        let mut editor = KontraEditor {
+            inner: PreClosingEditor {
+                params: Arc::clone(&params),
+                open: false,
+                allow_open: true,
+            },
+            params: Arc::clone(&params),
+            last_progress: None,
+        };
+
+        // Win32 HWND survives `inner.open`'s pre-close and clears on `close`.
+        let fake_hwnd = std::ptr::without_provenance_mut(0x1234_usize);
+        editor.open(RawWindowHandle::Win32(fake_hwnd), test_ctx());
+        assert_eq!(params.shared.folder.owner_for_test(), Some(0x1234));
+        editor.close();
+        assert_eq!(params.shared.folder.owner_for_test(), None);
+
+        // Linux X11 window ID survives `inner.open`'s pre-close and clears on `close`.
+        #[cfg(target_os = "linux")]
+        {
+            editor.open(RawWindowHandle::X11(0x0042_0001), test_ctx());
+            assert_eq!(
+                params.shared.folder.x11_parent_for_test(),
+                Some(0x0042_0001)
+            );
+            editor.close();
+            assert_eq!(params.shared.folder.x11_parent_for_test(), None);
+        }
+
+        // Failed open must not leave a dangling parent handle behind.
+        editor.inner.allow_open = false;
+        editor.open(RawWindowHandle::Win32(fake_hwnd), test_ctx());
+        assert_eq!(params.shared.folder.owner_for_test(), None);
+    }
+
+    moose_morf::ui_contract!(|| {
+        let params = Arc::new(KontraParams::new());
+        params.shared.open_editor();
+        crate::Tick.run(&params);
+        (build_plugin_editor(Arc::clone(&params)), params)
+    });
 }

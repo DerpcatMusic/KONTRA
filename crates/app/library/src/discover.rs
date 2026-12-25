@@ -1052,9 +1052,11 @@ mod compat_registrations {
     }
 }
 
+#[cfg(all(feature = "compat", unix, not(target_os = "macos")))]
+pub use compat_registrations::in_prefix;
 #[cfg(feature = "compat")]
 pub use compat_registrations::{
-    hfs_path, in_prefix, paths_in, plist_dirs, reg_file, reg_query, registered, service_center_xml,
+    hfs_path, paths_in, plist_dirs, reg_file, reg_query, registered, service_center_xml,
     uvi_reg_file, uvi_soundbank_folders, wine_path,
 };
 

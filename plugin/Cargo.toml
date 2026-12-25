@@ -60,14 +60,15 @@ moose-standalone = { workspace = true, features = ["gui"], optional = true }
 morf-native-dialog = { workspace = true, features = ["xdg-portal"] }
 libc = "0.2"
 
-[target.'cfg(not(target_os = "linux"))'.dependencies]
-rfd = { version = "0.17", default-features = false }
-
 [target.'cfg(target_os = "macos")'.dependencies]
+morf-native-dialog = { workspace = true }
+morf-os = { workspace = true }
 dispatch2 = "0.3"
 objc2 = { version = "0.6", default-features = false, features = ["std"] }
 
 [target.'cfg(windows)'.dependencies]
+morf-os = { workspace = true }
+rfd = { version = "0.17", default-features = false }
 raw-window-handle = "0.6"
 
 [dev-dependencies]
