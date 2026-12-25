@@ -2,8 +2,7 @@ use super::super::*;
 use super::*;
 
 use crate::kit::{
-    Role, Type, dim, hstrip, htight, ink_cap, on_plane, on_raised, tinted, txt, vgroup, vhair,
-    vtight,
+    Role, Type, dim, hstrip, htight, on_plane, on_raised, tinted, txt, vgroup, vhair, vtight,
 };
 use morf_kit::plate;
 
@@ -11,7 +10,11 @@ fn amber() -> Color {
     palette(LookSet::Kontra).star
 }
 
-const FOLDER: f32 = CONTROL + TIGHT;
+const FOLDER: f32 = CONTROL + NOTCH;
+/// A compact library row, its picture edge to edge.
+pub(super) const LIBRARY_ROW: f32 = CONTROL + NOTCH;
+/// Right of a row's last column: clear of the list's scrollbar.
+const GUTTER: f32 = SPACE + TIGHT;
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 const COVERS: usize = 4;
 
@@ -24,10 +27,17 @@ fn selection_mark(width: f32, on: bool) -> El {
     .shrink(0)
 }
 
-fn card_pill(inner: El, radius: f32) -> El {
+/// A list row's selection notch and the space before its text.
+fn lead(on: bool) -> El {
+    row![selection_mark(NOTCH, on)]
+        .w(SPACE - TIGHT)
+        .h(Len::Pct(100.))
+        .shrink(0)
+}
+
+fn card_pill(inner: El) -> El {
     morf_kit::plate(palette(LookSet::Kontra).card_pill, [inner])
-        .pad((NOTCH, TIGHT))
-        .radius(radius)
+        .pad((TIGHT, NOTCH))
         .shrink(0)
 }
 
@@ -39,14 +49,14 @@ pub(super) fn searchable_row(
     selected: bool,
 ) -> El {
     let label_ink = if selected { ink() } else { secondary() };
-    let body = hstrip([
-        selection_mark(NOTCH, selected),
+    let body = htight([
+        lead(selected),
         marked(label_text, query, f64::from(TEXT), label_ink)
             .grow(1)
             .min_w(0),
         marked(detail, query, f64::from(SMALL), secondary()).shrink(0),
     ])
-    .pad(kit::edges(0., SPACE, 0., 0.))
+    .pad(kit::edges(0., GUTTER, 0., 0.))
     .h(CONTROL)
     .w(Len::Pct(100.));
     let el = if selected { on_raised(body) } else { body };
@@ -147,24 +157,24 @@ pub(super) fn compact_library_row(
     chosen: bool,
     query: &str,
 ) -> El {
-    let thumb = picture(image, f64::from(CONTROL), name)
+    let thumb = picture(image, f64::from(LIBRARY_ROW), name)
         .w(CONTROL * 1.75)
-        .h(CONTROL)
-        .radius(NOTCH)
+        .h(LIBRARY_ROW)
         .clip()
         .shrink(0);
     let mut parts = vec![
-        selection_mark(MARK, chosen),
-        thumb,
+        row![selection_mark(NOTCH, chosen), thumb]
+            .h(Len::Pct(100.))
+            .shrink(0),
         marked(name, query, f64::from(TEXT), ink()).grow(1).min_w(0),
     ];
-    if let Some(tag) = format_badge {
-        parts.push(card_pill(dim(tag).text_size(SMALL * 0.78).lines(1), NOTCH));
-    }
     if protection.is_protected() {
         parts.push(glyph(Icon::Lock, SMALL * 0.9, Fill::from(amber()), false).shrink(0));
     }
-    parts.push(dim(count).text_size(SMALL * 0.9).lines(1).shrink(0));
+    if let Some(tag) = format_badge {
+        parts.push(tally(tag, "WAV", Tone::Dim).text_size(MICRO));
+    }
+    parts.push(tally(count, "0000", Tone::Dim));
 
     let a11y_name = match protection {
         super::super::Protection::Open => format!("{name}, {count} presets"),
@@ -173,8 +183,8 @@ pub(super) fn compact_library_row(
         }
     };
     let body = htight(parts)
-        .pad(kit::edges(0., SPACE, 0., 0.))
-        .h(CONTROL + TIGHT)
+        .pad(kit::edges(0., GUTTER, 0., 0.))
+        .h(LIBRARY_ROW)
         .w(Len::Pct(100.));
     let el = if chosen { on_raised(body) } else { body };
     el.control(a11y_button(a11y_name))
@@ -206,22 +216,21 @@ pub(super) fn card(
     };
     let foot = hstrip([
         marked(name, query, f64::from(size), ink()).grow(1).min_w(0),
-        ink_cap(count).text_size(SMALL * 0.9).shrink(0),
+        tally(count, "", Tone::Ink),
     ]);
 
     let mut top_badges = Vec::new();
     if let Some(tag) = format_badge {
-        top_badges.push(card_pill(
-            ink_cap(tag).text_size(SMALL * 0.78).lines(1),
-            NOTCH,
-        ));
+        top_badges.push(card_pill(kit::mono_cap(tag).text_size(MICRO).lines(1)));
     }
     if protection.is_protected() {
         let icon_size = if small { SMALL * 0.95 } else { TEXT * 0.95 };
-        top_badges.push(card_pill(
-            glyph(Icon::Lock, icon_size, Fill::from(amber()), false),
-            MARK,
-        ));
+        top_badges.push(card_pill(glyph(
+            Icon::Lock,
+            icon_size,
+            Fill::from(amber()),
+            false,
+        )));
     }
 
     let mut inner = Vec::new();
@@ -547,7 +556,12 @@ pub(super) fn presets(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
             if activated(ui, id.as_str()) {
                 open = Some(path.clone());
             }
-            rows.push(folder_row(&id, name, &path, *count));
+            let folder = folder_row(&id, name, &path, *count);
+            rows.push(if ui.hovered(id.as_str()) {
+                on_raised(folder)
+            } else {
+                folder
+            });
             visible_order.push((item_idx, id, None, y, folder_h));
         }
         y += folder_h;
@@ -615,9 +629,15 @@ pub(super) fn presets(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
                 }
                 b.el
             });
-            rows.push(match star_el {
+            let row = match star_el {
                 Some(star_el) => row![row.grow(1).min_w(0), star_el].align(Align::Center),
                 None => row,
+            };
+            // One surface under the name and its star.
+            rows.push(if on || ui.hovered(id.as_str()) {
+                on_raised(row)
+            } else {
+                row
             });
         }
         y += preset_h;
@@ -725,23 +745,17 @@ pub(super) fn presets(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
             .grow(1)
             .min_w(0)
             .tip(l.name.clone()),
-        dim(count)
-            .lines(1)
-            .shrink(0)
-            .tip(format!("{} presets", l.presets.len())),
+        tally(count, "", Tone::Dim).tip(format!("{} presets", l.presets.len())),
     ];
     if let super::super::Protection::Protected { system, detail } = &l.protection {
         head_items.push(
-            card_pill(
-                htight([
-                    glyph(Icon::Lock, SMALL * 0.85, Fill::from(amber()), false),
-                    tinted(system.clone(), Type::Caption, amber())
-                        .text_size(SMALL * 0.85)
-                        .lines(1)
-                        .min_w(0),
-                ]),
-                MARK,
-            )
+            card_pill(htight([
+                glyph(Icon::Lock, SMALL * 0.85, Fill::from(amber()), false),
+                tinted(system.clone(), Type::Caption, amber())
+                    .text_size(SMALL * 0.85)
+                    .lines(1)
+                    .min_w(0),
+            ]))
             .tip(detail.clone())
             .id("library-protection-badge"),
         );
@@ -760,8 +774,8 @@ pub(super) fn presets(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     head_items.push(star.el);
 
     let header = htight(head_items)
-        .pad(kit::edges(TIGHT * 0.5, SPACE, TIGHT * 0.5, SPACE))
-        .h(CONTROL + TIGHT)
+        .pad(kit::edges(0., SPACE, 0., SPACE))
+        .h(CONTROL)
         .w(Len::Pct(100.))
         .shrink(0)
         .id("preset-library-header");
@@ -815,11 +829,11 @@ fn folder_row(id: &str, name: &str, path: &[String], count: usize) -> El {
             .lines(1)
             .min_w(0)
             .grow(1),
-        dim(count.to_string()).shrink(0),
+        tally(count.to_string(), "", Tone::Dim),
     ])
     .h(FOLDER)
     .w(Len::Pct(100.))
-    .pad((SPACE, 0.0))
+    .pad(kit::edges(0., GUTTER, 0., SPACE))
     .control(a11y_button(name.to_owned()))
     .tip(path.join(" \u{203a} "))
     .id(id.to_owned())
@@ -858,18 +872,17 @@ fn back_row(id: &str, library: &str, path: &[String]) -> El {
 }
 
 fn preset_row(id: &str, (name, path, detail): (&str, &str, &str), query: &str, on: bool) -> El {
-    let body = hstrip([
-        selection_mark(NOTCH, on),
+    htight([
+        lead(on),
         marked(name, query, f64::from(TEXT), ink()).grow(1).min_w(0),
         dim(detail).lines(1).min_w(0).shrink(2),
     ])
-    .pad(kit::edges(0., SPACE, 0., 0.))
+    .pad(kit::edges(0., GUTTER, 0., 0.))
     .h(CONTROL)
-    .w(Len::Pct(100.));
-    let el = if on { on_raised(body) } else { body };
-    el.control(a11y_button(name.to_owned()))
-        .tip(path.to_owned())
-        .id(id.to_owned())
+    .w(Len::Pct(100.))
+    .control(a11y_button(name.to_owned()))
+    .tip(path.to_owned())
+    .id(id.to_owned())
 }
 
 /// The focused part: the first one open, else the first.

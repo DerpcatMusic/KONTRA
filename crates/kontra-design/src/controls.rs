@@ -540,7 +540,10 @@ pub fn pan_wedges(ui: &mut Ui, id: impl Into<Id>, value: &mut f64) -> Response {
         format!("R{:.0}", (*value * 100.0).round())
     };
     let mut v = ScalarVal::new(id, "Pan", *value, -1.0, 1.0, 0.0, &readout);
-    let el = morf_kit_controls::pan_wedges(ui, &kit(), &mut v)
+    // The resting wedges must read on a panel without outshining the value.
+    let mut t = kit();
+    t.color.raised = t.color.raised.mix(t.color.ink, 0.2);
+    let el = morf_kit_controls::pan_wedges(ui, &t, &mut v)
         .el()
         .size(TEXT * 3.25, CONTROL * 0.75)
         .cursor(Cursor::EwResize)
@@ -602,14 +605,19 @@ pub fn field(ui: &mut Ui, id: impl Into<Id>, hint: &str, value: &mut String) -> 
     });
     let cleared = clear_btn.as_ref().is_some_and(|b| b.changed);
     let empty = value.is_empty();
-    let mut r = entry(ui, id, "", value);
+    // The well is the field's one surface; the entry inside draws none.
+    let opts = EntryOpts {
+        bare: true,
+        ..EntryOpts::default()
+    };
+    let mut r = morf_kit_entry::entry(ui, &kit(), id.as_str(), value, &opts);
     r.changed |= cleared;
     let mut body_layers = vec![r.el.h(CONTROL).w(Len::Pct(100.0)).min_w(0)];
     if empty && !hint.is_empty() {
         body_layers.push(
             row![dim(hint).lines(1).min_w(0)]
                 .align(Align::Center)
-                .pad((TIGHT * 2.0, 0.0))
+                .pad((TIGHT, 0.0))
                 .w(Len::Pct(100.0))
                 .h(CONTROL)
                 .pass_through(),

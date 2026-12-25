@@ -145,6 +145,30 @@ pub fn rule() -> El {
     morf_kit::rule(&kit())
 }
 
+/// Vertical hairline seam filling the height of the strip it stands in.
+#[must_use]
+pub fn seam() -> El {
+    plate(kit().tone(Tone::Hairline), [])
+        .w(HAIR)
+        .align_self(Align::Stretch)
+        .shrink(0)
+}
+
+/// Caption-sized tabular number, right-aligned in the room `widest` takes, so
+/// digits line up down a column and never move their neighbours.
+#[must_use]
+pub fn tally(s: impl Into<String>, widest: &str, tone: Tone) -> El {
+    label(&kit(), s)
+        .ty(Type::Caption)
+        .face(Face::Mono)
+        .tone(tone)
+        .el()
+        .lines(1)
+        .reserve(widest)
+        .text_align(TextAlign::End)
+        .shrink(0)
+}
+
 /// Small sentence-case section caption label.
 #[must_use]
 pub fn section(label_text: impl Into<String>) -> El {

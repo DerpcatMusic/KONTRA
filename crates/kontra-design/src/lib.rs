@@ -17,7 +17,7 @@ pub use icons::{Icon, glyph};
 pub use layout::{
     Response, a11y_button, a11y_role, activated, card_fallback, card_scrim, dim, dim_body, hhair,
     hstrip, htight, ink_cap, mono_cap, on_plane, on_raised, place_at, pointer_local, rule,
-    scrim_backdrop, section, sheet, strip, tinted, txt, vgroup, vhair, vtight,
+    scrim_backdrop, seam, section, sheet, strip, tally, tinted, txt, vgroup, vhair, vtight,
 };
 pub use menus::{
     dropdown, dropdown_floating, list_row, menu, named_menu, popup, sectioned_menu, select,

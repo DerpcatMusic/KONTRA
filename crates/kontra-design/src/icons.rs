@@ -1,4 +1,4 @@
-//! Studio UI icons: 20 standard chrome glyphs backed by the bundled
+//! Studio UI icons: 21 standard chrome glyphs backed by the bundled
 //! Apache-2.0 Adobe Spectrum 2 icon font (`morf_kit_data::S2Icon`), plus 6
 //! audio/library-specific vector symbols via `morf_kit::art`.
 
@@ -22,6 +22,7 @@ pub enum Icon {
     Close,
     Sidebar,
     Search,
+    Scan,
     Star,
     Grid,
     Cards,
@@ -44,7 +45,7 @@ pub enum Icon {
 
 impl Icon {
     /// Every icon, for tests and pickers.
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 27] = [
         Self::Left,
         Self::Right,
         Self::Up,
@@ -53,6 +54,7 @@ impl Icon {
         Self::Close,
         Self::Sidebar,
         Self::Search,
+        Self::Scan,
         Self::Star,
         Self::Grid,
         Self::Cards,
@@ -85,6 +87,7 @@ impl Icon {
             Self::More => S2Icon::More,
             Self::Close => S2Icon::Close,
             Self::Search => S2Icon::Search,
+            Self::Scan => S2Icon::Refresh,
             Self::Star if active => S2Icon::StarFilled,
             Self::Star => S2Icon::Star,
             Self::Grid => S2Icon::Grid,

@@ -4,7 +4,7 @@
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use kontra_design::{a11y_button, a11y_role, activated};
+use kontra_design::{a11y_button, a11y_role, activated, tally};
 use morf::prelude::*;
 
 use super::browser::Carried;
@@ -17,7 +17,7 @@ use crate::theme::{CONTROL, HAIR, MARK, SMALL, SPACE, TEXT, TIGHT, ink, part_col
 use morf_kit::plate;
 
 const ROW: f32 = CONTROL + 2. * TIGHT;
-const FOOT: f32 = CONTROL + 2. * SPACE;
+const TABS: f32 = CONTROL + TIGHT;
 const BANNER: f32 = crate::artwork::BANNER.0 as f32;
 
 fn dropped_on_rack(ui: &mut Ui, out: &mut Vec<Action>) {
@@ -73,7 +73,7 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         if app.single {
             (h - f64::from(ROW) - f64::from(HAIR)).max(0.)
         } else {
-            (h - 2. * f64::from(ROW) - f64::from(TIGHT + SPACE + FOOT) - 2.).max(0.)
+            (h - f64::from(ROW + TABS) - f64::from(TIGHT + SPACE + ROW) - 2.).max(0.)
         }
     });
     let mut strips = Vec::new();
@@ -92,17 +92,17 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         let head = header(ui, app, n, out).h(ROW).shrink(1).min_w(0);
         let shows_tabs = open && !app.single;
         let head = if shows_tabs {
-            col![head, tabs(ui, app, n, out).h(ROW).shrink(1).min_w(0)]
+            col![head, tabs(ui, app, n, out).h(TABS).shrink(1).min_w(0)]
         } else {
             head
         };
         let edge = plate(part_color(n), []).w(MARK).h(Len::Pct(100.)).shrink(0);
-        let rows = if shows_tabs { 2 } else { 1 };
+        let tall = if shows_tabs { ROW + TABS } else { ROW };
         strips.push(
             band(
                 htight([edge, head.grow(1).min_w(0)]).align(Align::Stretch),
                 cover,
-                rows,
+                tall,
             )
             .when(over, |e| morf_kit::rim(e, HAIR, ink()))
             .id(id),
@@ -126,7 +126,7 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
             .w(MARK)
             .h(Len::Pct(100.))
             .shrink(0);
-        strips.push(band(hstrip([stripe, chip(app.load_progress)]), None, 1));
+        strips.push(band(hstrip([stripe, chip(app.load_progress)]), None, ROW));
         strips.push(rule());
     }
     if !app.single {
@@ -164,7 +164,7 @@ fn art(app: &mut App, n: usize) -> Option<Arc<kontra_ui_pictures::Image>> {
     super::browser::cover(app.banners.as_mut()?, lib, art)
 }
 
-fn band(content: El, art: Option<Arc<kontra_ui_pictures::Image>>, rows: u8) -> El {
+fn band(content: El, art: Option<Arc<kontra_ui_pictures::Image>>, tall: f32) -> El {
     let mut layers = Vec::new();
     if let Some(img) = art {
         layers.push(
@@ -183,12 +183,9 @@ fn band(content: El, art: Option<Arc<kontra_ui_pictures::Image>>, rows: u8) -> E
         );
     }
     layers.push(content.w(Len::Pct(100.)).h(Len::Pct(100.)));
-    on_plane(
-        SurfaceRole::Group,
-        stack(layers).w(Len::Pct(100.)).h(ROW * f32::from(rows)),
-    )
-    .clip()
-    .shrink(0)
+    on_plane(SurfaceRole::Group, stack(layers).w(Len::Pct(100.)).h(tall))
+        .clip()
+        .shrink(0)
 }
 
 /// The pan a part sits at, for its readout: C, or a side and how far.
@@ -489,7 +486,7 @@ fn header(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
         p.tune = (value * 100.).round() / 100.;
         out.push(Action::Tune(n, p.tune));
     }
-    let vol_readout = ink_cap(format!("{:.1}", p.volume)).reserve("-00.0");
+    let vol_readout = tally(format!("{:.1}", p.volume), "-00.0", Tone::Ink);
     let solo_mute = solo_mute(ui, p, n, &id("sm"), out);
     let playing = p.level.first().is_some_and(|l| l.iter().any(|&l| l > 0.));
     let dot = if playing {
@@ -578,13 +575,16 @@ fn header(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
         items.push(learn_btn.el);
     }
     let vol_pair = htight([vol.el, vol_readout]).shrink(0);
+    // Same cell for every channel and output name: columns hold from part to part.
+    let cell = |el: El, room: f32| row![el].justify(Justify::Center).min_w(room).shrink(0);
+    let (channel, output) = (cell(ch.el, TEXT * 5.5), cell(output, TEXT * 6.));
     if let Some(tempo_el) = tempo_el {
         items.extend([tempo_el, output, vol_pair]);
     } else {
         let secondary_wide =
-            htight([ch.el.clone(), output.clone(), pan.el.clone(), tune.el]).shrink(0);
-        let secondary_med = htight([ch.el.clone(), output.clone(), pan.el]).shrink(0);
-        let secondary_compact = htight([ch.el, output]).shrink(0);
+            htight([channel.clone(), output.clone(), pan.el.clone(), tune.el]).shrink(0);
+        let secondary_med = htight([channel.clone(), output.clone(), pan.el]).shrink(0);
+        let secondary_compact = htight([channel, output]).shrink(0);
         let secondary = fits![secondary_wide, secondary_med, secondary_compact, spacer()]
             .shrink(1)
             .min_w(0);
@@ -623,7 +623,8 @@ fn tabs(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
         return spacer();
     };
     let active_tab = part::resolved_tab(p);
-    let mut items = vec![block(CONTROL, 0).shrink(0)];
+    // Lines the first tab's label up with the part's name.
+    let mut items = vec![block(CONTROL - SPACE, 0).shrink(0)];
     for (which, label) in [
         (PartTab::Interface, "Interface"),
         (PartTab::Articulations, "Articulations"),
@@ -778,7 +779,7 @@ fn foot(ui: &mut Ui, app: &mut App) -> El {
         text,
     ])
     .justify(Justify::Center)
-    .h(FOOT)
+    .h(ROW)
     .w(Len::Pct(100.));
     let el = if dragging {
         on_plane(SurfaceRole::Group, body)

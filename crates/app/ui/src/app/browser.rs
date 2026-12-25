@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use kontra_design::{
     LookSet, a11y_button, a11y_role, activated, card_fallback, card_scrim, fade, palette,
-    resolve_fill,
+    resolve_fill, tally,
 };
 use kontra_ui_model::{AssetRef, ImageMeta};
 use morf::geometry::Point;
@@ -22,11 +22,12 @@ use super::find::{self, found};
 use super::{Action, App, Format, LibraryFilter, LibrarySort, LibraryView, Shelf, Tiles, tidy};
 use crate::Pictures;
 use crate::kit::{
-    self, Icon, Role as SurfaceRole, Tone, Type, button, dim, field, glyph, hhair, hstrip, htight,
-    icon_button, ink_cap, on_raised, rule, tinted, vgroup, vhair, vtight,
+    self, Icon, Tone, Type, button, dim, field, glyph, hhair, hstrip, htight, icon_button, ink_cap,
+    on_raised, rule, tinted, vgroup, vhair, vtight,
 };
 use crate::theme::{
-    CONTROL, HAIR, MARK, NOTCH, SIDEBAR, SMALL, SPACE, TEXT, TIGHT, accent, ink, secondary, warning,
+    CONTROL, HAIR, MARK, MICRO, NOTCH, SIDEBAR, SMALL, SPACE, TEXT, TIGHT, accent, ink, secondary,
+    warning,
 };
 use morf_kit::{Space, container, label, plate};
 
@@ -120,10 +121,10 @@ fn split(ui: &mut Ui, app: &mut App) -> El {
     let bar = plate(kontra_design::kit().tone(tone), [])
         .w(Len::Pct(100.))
         .h(HAIR);
+    // The seam is flush under the list; the room to aim at is the header's own space.
     col![bar]
-        .justify(Justify::Center)
         .w(Len::Pct(100.))
-        .h(2. * TIGHT + HAIR)
+        .h(TIGHT + HAIR)
         .shrink(0)
         .cursor(Cursor::NsResize)
         .tip("Drag to share out the height, double-click to reset")
@@ -483,7 +484,7 @@ pub(super) fn context_menu_overlay(
 }
 
 fn count_badge(n: usize) -> El {
-    dim(n.to_string()).text_size(SMALL * 0.9).lines(1)
+    tally(n.to_string(), "", Tone::Dim).text_size(MICRO)
 }
 
 fn shelf_chip(
@@ -551,17 +552,11 @@ fn format_chip(
     ];
     parts.extend(count.map(count_badge));
     let named = count.map_or_else(|| label_text.to_owned(), |n| format!("{label_text} ({n})"));
-    let body = htight(parts)
-        .pad((TIGHT * 1.5, TIGHT))
-        .radius(NOTCH)
-        .shrink(0);
-    let el = if current {
-        on_raised(body)
-    } else {
-        kit::on_plane(SurfaceRole::Group, body)
-    }
-    .control(a11y_button(named))
-    .id(id.to_owned());
+    let body = htight(parts).pad((TIGHT * 1.5, NOTCH)).shrink(0);
+    let lit = current || ui.hovered(id);
+    let el = if lit { on_raised(body) } else { body }
+        .control(a11y_button(named))
+        .id(id.to_owned());
     (el, hit)
 }
 
@@ -581,7 +576,7 @@ fn libraries(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         .count();
 
     let v = &mut app.view;
-    let search = field(ui, "search", "Search libraries and presets", &mut v.search);
+    let search = field(ui, "search", "Search libraries", &mut v.search);
     let add = icon_button(ui, "browser-add", Icon::Plus, "Add a library folder", false);
     if add.changed {
         out.push(Action::AddFolder);
@@ -590,7 +585,7 @@ fn libraries(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     let machine = icon_button(
         ui,
         "browser-scan-machine",
-        Icon::Search,
+        Icon::Scan,
         "Scan my machine: find every library on this computer's drives",
         scanning.as_ref().is_some_and(|s| s.machine),
     );
@@ -744,7 +739,7 @@ fn libraries(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
                 chips.push(chip);
             }
             let mut t = kontra_design::kit();
-            t.space = Space::on(TIGHT);
+            t.space = Space::on(HAIR);
             container::strip(&t, chips)
         });
 
@@ -770,12 +765,12 @@ fn libraries(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
             }
             on_raised(
                 htight([
-                    dim(text.clone()).wrap_text().min_w(0).grow(1).tip(text),
+                    dim(text.clone()).lines(1).min_w(0).grow(1).tip(text),
                     dismiss.el,
                 ])
-                .pad((SPACE, TIGHT)),
+                .pad(kit::edges(0., SPACE, 0., SPACE))
+                .h(CONTROL),
             )
-            .radius(NOTCH)
             .id("scan-summary-banner")
         });
 
@@ -822,11 +817,11 @@ fn libraries(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         banners.push(prog);
     }
     if let Some(banner) = scan_banner {
-        banners.push(banner.pad((SPACE, TIGHT * 0.5)));
+        banners.push(banner);
     }
     col![
         head,
-        col(banners).align(Align::Stretch),
+        col(banners).align(Align::Stretch).shrink(0),
         list.grow(1).min_h(0),
     ]
     .align(Align::Stretch)
@@ -1164,10 +1159,16 @@ fn library_grid_content(ui: &mut Ui, app: &mut App, starred_only: bool) -> Optio
     }
 
     let list_w = super::browser_width(&app.view, app.width);
-    let (gap, pad) = (f64::from(GRID_GAP), f64::from(GRID_PAD));
+    // Rows run edge to edge; tiles keep a notch around them.
+    let edge_pad = if tiles_mode == Tiles::Compact {
+        0.
+    } else {
+        GRID_PAD
+    };
+    let (gap, pad) = (f64::from(GRID_GAP), f64::from(edge_pad));
     let inner_w = (list_w - 2. * pad).max(1.);
     let (per_row, cell_w, height) = match tiles_mode {
-        Tiles::Compact => (1usize, inner_w, f64::from(CONTROL + TIGHT)),
+        Tiles::Compact => (1usize, inner_w, f64::from(cards::LIBRARY_ROW)),
         Tiles::Grid => {
             let fit = 2usize;
             let per_row = (((inner_w + gap) / (f64::from(SIDEBAR) / fit as f64 + gap)).floor()
@@ -1290,7 +1291,13 @@ fn library_grid_content(ui: &mut Ui, app: &mut App, starred_only: bool) -> Optio
                 .shrink(0),
             },
         );
-        if tiles_mode != Tiles::Compact && (chosen || hovered) {
+        if tiles_mode == Tiles::Compact {
+            el = if hovered && !chosen {
+                on_raised(el)
+            } else {
+                el
+            };
+        } else if chosen || hovered {
             let rim = if chosen && hovered {
                 0.28
             } else if chosen {
@@ -1349,7 +1356,7 @@ fn library_grid_content(ui: &mut Ui, app: &mut App, starred_only: bool) -> Optio
         );
     }
     Some((
-        vhair(rows).pad(GRID_PAD).w(Len::Pct(100.)).shrink(0),
+        vhair(rows).pad(edge_pad).w(Len::Pct(100.)).shrink(0),
         order_key,
     ))
 }

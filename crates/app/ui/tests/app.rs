@@ -3077,3 +3077,46 @@ fn right_click_open_file_location_works_for_library_folder_preset_part_and_sampl
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The rack reads as a table: a longer channel or output name in one part
+/// moves none of its columns. The telemetry stays in the header at the small
+/// window, and the keys meet the window's foot.
+#[test]
+fn rack_columns_and_header_telemetry_hold_their_places() {
+    let mut ui = kontra_ui::ui();
+    let part = |name: &str, channel, output| Part {
+        name: name.into(),
+        channel,
+        output,
+        ..Part::default()
+    };
+    let mut app = App {
+        parts: vec![part("Horns", 1, 1), part("Felt Piano", 48, 16)],
+        ..App::default()
+    };
+    let window = Size::new(1280., 820.);
+    for _ in 0..3 {
+        frame_at(&mut ui, &mut app, window, Input::default(), 1. / 60.);
+    }
+    for column in ["prev", "next", "pan", "volume", "sm-solo"] {
+        let x = |n: usize| ui.rect(format!("part-{n}-{column}")).expect(column).x;
+        assert!((x(0) - x(1)).abs() < 0.5, "{column}: {} {}", x(0), x(1));
+    }
+    let bed = ui.rect("keybed").expect("keybed");
+    assert!((bed.y + bed.h - window.h).abs() < 0.5, "{bed:?}");
+
+    let small = Size::new(900., 560.);
+    let mut ui = kontra_ui::ui();
+    for _ in 0..3 {
+        frame_at(&mut ui, &mut app, small, Input::default(), 1. / 60.);
+    }
+    let shown = [
+        "stat-CPU",
+        "stat-CPU-short",
+        "stat-CPU-slim",
+        "stat-CPU-only",
+    ]
+    .iter()
+    .any(|id| ui.rect(*id).is_some_and(|r| r.w > 0.));
+    assert!(shown, "no telemetry at {small:?}");
+}

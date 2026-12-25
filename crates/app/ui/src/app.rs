@@ -30,13 +30,17 @@ use morf_kit_shell::{Shell, ShellModal};
 use crate::Pictures;
 use crate::keyboard::{self, Keys, note_name};
 use crate::kit::{
-    self, Icon, Response, Role, Tone, button, dim, hstrip, htight, icon_button, mono_cap, on_plane,
-    rule, scrim_backdrop, section, strip, tab,
+    self, Icon, Response, Role, Tone, button, dim, hhair, hstrip, htight, icon_button, mono_cap,
+    on_plane, rule, scrim_backdrop, section, tab,
 };
 use crate::theme::{CONTROL, HAIR, MARK, SIDEBAR, SPACE, TEXT, TIGHT, secondary};
-use kontra_design::{a11y_role, activated};
+use kontra_design::{a11y_role, activated, seam, tally};
 
 const DESIGN_WIDTH: f64 = 1180.;
+/// The header strip.
+const BAR: f32 = CONTROL + 2. * TIGHT;
+/// The piano strip under the work area.
+const KEYBED: f32 = CONTROL * 2.;
 const BROWSER_SHARE: f64 = 0.25;
 
 /// Interface scales on offer, in percent.
@@ -1009,7 +1013,7 @@ pub fn single_window_size(app: &App) -> Option<(u32, u32)> {
     let row = f64::from(CONTROL + 2. * TIGHT);
     let width = page.size.width + 4. * f64::from(SPACE);
     let keyboard = if app.single_keyboard {
-        f64::from(CONTROL * 1.75 + 2. * TIGHT + HAIR)
+        f64::from(KEYBED + HAIR)
     } else {
         0.
     };
@@ -1069,13 +1073,17 @@ fn edge(ui: &mut Ui) -> El {
     } else {
         Tone::Hairline
     };
-    row![
-        morf_kit::plate(kontra_design::kit().tone(tone), [])
-            .w(HAIR)
-            .h(Len::Pct(100.))
-    ]
-    .justify(Justify::Center)
-    .w(2. * TIGHT + HAIR)
+    // The room to aim at is the browser's own surface; the seam is flush with the work.
+    on_plane(
+        Role::Group,
+        row![
+            morf_kit::plate(kontra_design::kit().tone(tone), [])
+                .w(HAIR)
+                .h(Len::Pct(100.))
+        ],
+    )
+    .justify(Justify::End)
+    .w(TIGHT + HAIR)
     .h(Len::Pct(100.))
     .shrink(0)
     .cursor(Cursor::EwResize)
@@ -1116,27 +1124,28 @@ fn main(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     if app.single {
         return rack::view(ui, app, out).w(Len::Pct(100.)).h(Len::Pct(100.));
     }
-    let mut tabs = vec![block(SPACE, HAIR).shrink(0)];
-    for (which, label, id) in [
+    match app.view.tab {
+        Tab::Rack => rack::view(ui, app, out),
+        Tab::Report => report::view(ui, app, out),
+    }
+    .w(Len::Pct(100.))
+    .h(Len::Pct(100.))
+}
+
+/// The work area's pages, standing on the header's bottom seam.
+fn pages(ui: &mut Ui, app: &mut App) -> El {
+    let tabs = [
         (Tab::Rack, "Rack", "tab-Rack"),
-        (Tab::Report, "Load Report", "tab-Report"),
-    ] {
+        (Tab::Report, "Report", "tab-Report"),
+    ]
+    .map(|(which, label, id)| {
         let t = tab(ui, id, label, app.view.tab == which);
         if t.changed {
             app.view.tab = which;
         }
-        tabs.push(t.el);
-    }
-    let shown = match app.view.tab {
-        Tab::Rack => rack::view(ui, app, out),
-        Tab::Report => report::view(ui, app, out),
-    };
-    col![
-        on_plane(Role::Group, htight(tabs).shrink(0)),
-        shown.grow(1).min_h(0).w(Len::Pct(100.))
-    ]
-    .w(Len::Pct(100.))
-    .h(Len::Pct(100.))
+        t.el.h(BAR)
+    });
+    row(tabs).shrink(0)
 }
 
 /// The playback-tempo readout/field: editable in the standalone runner, a
@@ -1209,7 +1218,7 @@ pub(crate) fn tempo(ui: &mut Ui, app: &mut App, id: &str, out: &mut Vec<Action>)
     } else if response.changed {
         ui.request_frame();
     }
-    response.el = response.el.w(TEXT * 4.5).h(CONTROL * 0.85).shrink(0);
+    response.el = response.el.w(TEXT * 3.5).h(CONTROL * 0.85).shrink(0);
     htight([
         kit::glyph(Icon::Clock, TEXT, secondary(), false),
         response.el,
@@ -1250,7 +1259,7 @@ fn header(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     const HEADER_STATS_MEMO: u64 = 0x6b6f_6e74_7261_0001;
     let load = ui.memo(HEADER_STATS_MEMO, stats_key, |_| {
         let stat = |label: &str, value: String, widest: &str, tip: String| {
-            htight([section(label), mono_cap(value).reserve(widest)])
+            htight([section(label), mono_cap(value).lines(1).reserve(widest)])
                 .shrink(0)
                 .tip(tip)
                 .id(format!("stat-{label}"))
@@ -1290,14 +1299,23 @@ fn header(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
             ),
         ]);
         fits![
-            full.justify(Justify::Center).w(Len::Pct(100.)),
+            full.justify(Justify::End).w(Len::Pct(100.)),
             hstrip([
                 cpu().id("stat-CPU-short"),
                 voices().id("stat-Voices-short"),
                 memory().id("stat-RAM-short"),
             ])
-            .justify(Justify::Center)
+            .justify(Justify::End)
             .w(Len::Pct(100.)),
+            hstrip([
+                cpu().id("stat-CPU-slim"),
+                voices().id("stat-Voices-slim"),
+            ])
+            .justify(Justify::End)
+            .w(Len::Pct(100.)),
+            hstrip([cpu().id("stat-CPU-only")])
+                .justify(Justify::End)
+                .w(Len::Pct(100.)),
             spacer(),
         ]
         .grow(1)
@@ -1331,7 +1349,7 @@ fn header(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     if keyboard.changed {
         app.view.keyboard_hidden = !app.view.keyboard_hidden;
     }
-    let thru = button(ui, "midi-thru", "MIDI Thru", app.midi_thru);
+    let thru = button(ui, "midi-thru", "Thru", app.midi_thru);
     if thru.changed {
         app.midi_thru = !app.midi_thru;
         out.push(Action::MidiThru(app.midi_thru));
@@ -1351,18 +1369,16 @@ fn header(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
             .text_size(TEXT + HAIR)
             .lines(1)
             .shrink(0),
+        pages(ui, app),
         load,
-        spacer().w(SPACE).shrink(0),
+        seam(),
         tempo(ui, app, "tempo", out),
-        spacer().w(SPACE).shrink(0),
+        seam(),
         section("Master").shrink(0),
         gain.el,
-        mono_cap(kit::wedge_text(app.master))
-            .reserve("188% · -88.8 dB")
-            .lines(1)
-            .shrink(0),
+        tally(db(app.master), "-88.8 dB", Tone::Ink),
         master_level_bar(app.level as f32).shrink(0),
-        spacer().w(SPACE).shrink(0),
+        seam(),
         mixer.el,
         keyboard.el,
         thru.el.tip("Pass MIDI through to the host"),
@@ -1393,7 +1409,15 @@ fn header(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         if open { "" } else { "Menu" },
         open,
     );
-    let mut header = vec![strip(items).grow(1).shrink(1).min_w(0), more.el];
+    let mut header = vec![
+        hstrip(items)
+            .pad((SPACE, 0.))
+            .h(BAR)
+            .grow(1)
+            .shrink(1)
+            .min_w(0),
+        more.el,
+    ];
     if open {
         let picked = kit::named_menu(
             ui,
@@ -1454,6 +1478,7 @@ fn keys(ui: &mut Ui, app: &mut App, width: f64, out: &mut Vec<Action>, pinned: b
         None => row![down.el, up.el],
     };
     let side = col![controls, note.lines(1).min_w(0).id("keys-range")]
+        .align(Align::Center)
         .w(CONTROL * 3.)
         .shrink(0);
 
@@ -1498,7 +1523,7 @@ fn keys(ui: &mut Ui, app: &mut App, width: f64, out: &mut Vec<Action>, pinned: b
         names: face.map(|f| f.tree.key_names.clone()).unwrap_or_default(),
     };
 
-    let height = CONTROL * 1.75;
+    let height = KEYBED;
     let mut pitch = v.pitch;
     let bend = kit::slider(
         ui,
@@ -1532,7 +1557,7 @@ fn keys(ui: &mut Ui, app: &mut App, width: f64, out: &mut Vec<Action>, pinned: b
     }
     let bed = keyboard::keyboard(ui, "keybed", &shown, &mut app.view.playing, height);
     out.extend(bed.changed.into_iter().map(|(n, on)| Action::Note(n, on)));
-    htight([bend.el, wheel.el, bed.el, side]).pad((SPACE, TIGHT))
+    hhair([bend.el, wheel.el, bed.el, side])
 }
 
 fn keyboard_range(octave: i8, octaves: u8) -> (u8, u8) {

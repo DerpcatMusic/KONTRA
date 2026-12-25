@@ -328,7 +328,7 @@ fn build_keybed_layers(
                     .lines(1)
             ]
             .align(Align::Start)
-            .pad(edges(0.0, 0.0, TIGHT, TIGHT))
+            .pad(edges(0.0, 0.0, HAIR, NOTCH))
             .grow(1.0)
             .basis(0.0)
             .w(0.0)
