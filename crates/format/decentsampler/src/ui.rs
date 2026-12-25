@@ -562,6 +562,14 @@ fn resolve_binding(
             },
             linear_or_direct(Some(0.0), Some(1.0)),
         ),
+        "FX_DRY_LEVEL" => (
+            scope,
+            ir::ParamAddr::EffectParam {
+                insert: effect_index,
+                param: ir::EffectParam::Dry,
+            },
+            linear_or_direct(Some(0.0), Some(1.0)),
+        ),
         "FX_REVERB_ROOM_SIZE" => (
             scope,
             ir::ParamAddr::EffectParam {
@@ -584,6 +592,14 @@ fn resolve_binding(
             },
             linear_or_direct(Some(0.0), Some(1.0)),
         ),
+        "FX_REVERB_PREDELAY" => (
+            scope,
+            ir::ParamAddr::EffectParam {
+                insert: effect_index,
+                param: ir::EffectParam::ReverbPredelay,
+            },
+            linear_or_direct(Some(0.0), Some(250.0)),
+        ),
         "FX_DELAY_TIME" => (
             scope,
             ir::ParamAddr::EffectParam {
@@ -601,6 +617,14 @@ fn resolve_binding(
                 },
             },
         ),
+        "FX_DELAY_CUTOFF" | "FX_FEEDBACK_CUTOFF" => (
+            scope,
+            ir::ParamAddr::EffectParam {
+                insert: effect_index,
+                param: ir::EffectParam::DelayDampingHz,
+            },
+            linear_or_direct(Some(20.0), Some(22_000.0)),
+        ),
         "FX_DRIVE" | "FX_GAIN" => (
             scope,
             ir::ParamAddr::EffectParam {
@@ -617,6 +641,14 @@ fn resolve_binding(
             },
             linear_or_direct(Some(1.0), Some(24.0)),
         ),
+        "FX_SAMPLE_RATE_REDUCTION" => (
+            scope,
+            ir::ParamAddr::EffectParam {
+                insert: effect_index,
+                param: ir::EffectParam::CrushRate,
+            },
+            linear_or_direct(Some(0.03), Some(1.0)),
+        ),
         "FX_MOD_RATE" => (
             scope,
             ir::ParamAddr::EffectParam {
@@ -632,6 +664,54 @@ fn resolve_binding(
                 param: ir::EffectParam::PhaserExponent,
             },
             linear_or_direct(Some(0.0), Some(3.453_877_6)),
+        ),
+        "FX_PHASER_FEEDBACK" => (
+            scope,
+            ir::ParamAddr::EffectParam {
+                insert: effect_index,
+                param: ir::EffectParam::PhaserFeedback,
+            },
+            linear_or_direct(Some(-0.99), Some(0.99)),
+        ),
+        "FX_COMPRESSOR_THRESHOLD" => (
+            scope,
+            ir::ParamAddr::EffectParam {
+                insert: effect_index,
+                param: ir::EffectParam::CompressorThreshold,
+            },
+            linear_or_direct(Some(-60.0), Some(0.0)),
+        ),
+        "FX_COMPRESSOR_RATIO" => (
+            scope,
+            ir::ParamAddr::EffectParam {
+                insert: effect_index,
+                param: ir::EffectParam::CompressorRatio,
+            },
+            linear_or_direct(Some(1.0), Some(20.0)),
+        ),
+        "FX_COMPRESSOR_ATTACK" => (
+            scope,
+            ir::ParamAddr::EffectParam {
+                insert: effect_index,
+                param: ir::EffectParam::CompressorAttack,
+            },
+            linear_or_direct(Some(0.1), Some(200.0)),
+        ),
+        "FX_COMPRESSOR_RELEASE" => (
+            scope,
+            ir::ParamAddr::EffectParam {
+                insert: effect_index,
+                param: ir::EffectParam::CompressorRelease,
+            },
+            linear_or_direct(Some(5.0), Some(2000.0)),
+        ),
+        "FX_COMPRESSOR_OUTPUT_GAIN" | "FX_COMPRESSOR_MAKEUP" => (
+            scope,
+            ir::ParamAddr::EffectParam {
+                insert: effect_index,
+                param: ir::EffectParam::CompressorMakeup,
+            },
+            linear_or_direct(Some(-24.0), Some(24.0)),
         ),
         _ => return None,
     };

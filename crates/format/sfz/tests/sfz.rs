@@ -405,11 +405,11 @@ fn loop_sustain_loops_until_release() {
 fn unknown_opcodes_are_collected_not_fatal() {
     let dir = scratch("unknown");
     wav(&dir.join("a.wav"), 10).expect("wav");
-    let inst = parse("<region> sample=a.wav lfo01_freq=2\n", &dir);
+    let inst = parse("<region> sample=a.wav vendor_unknown_op=2\n", &dir);
     let unknown = inst
         .diagnostics
         .iter()
-        .find(|d| d.feature == "opcode lfo01_freq");
+        .find(|d| d.feature == "opcode vendor_unknown_op");
     assert_eq!(unknown.map(|d| d.impact), Some(Impact::Audible));
     assert_eq!(
         inst.groups.first().map(|g| g.zones.len()),

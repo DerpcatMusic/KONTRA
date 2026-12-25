@@ -77,7 +77,8 @@ fn bank(
                     g.extend(a.to_le_bytes());
                 }
                 for _ in 0..*mods {
-                    m.extend([2, 2, 48, 0, 0x60, 1, 0, 0, 0, 0]);
+                    // Destination 32 = REVERB_SEND (genuinely unsupported in IR).
+                    m.extend([2, 2, 32, 0, 0x60, 1, 0, 0, 0, 0]);
                 }
                 nb += 1;
                 nm += *mods as u16;
@@ -701,4 +702,307 @@ fn zero_sample_rate_uses_a_practical_rate_and_reports_the_substitution() {
     assert_eq!((i.samples[0].rate, i.samples[1].rate), (400, 44_100));
     assert_eq!(zones(&i).len(), 2);
     assert!(features(&i).contains(&"sample rate 0"));
+}
+
+type RawMod = (u16, u16, i16, u16, u16);
+type CustomZone = (Vec<(u16, u16)>, Vec<RawMod>);
+
+/// Builds a custom SoundFont bank with explicit modulator records and optional raw `smpl` payload.
+fn custom_bank(
+    preset_zones: &[CustomZone],
+    inst_zones: &[CustomZone],
+    samples: &[Sample],
+    smpl_override: Option<&[u8]>,
+) -> Vec<u8> {
+    fn name(out: &mut Vec<u8>, s: &str) {
+        let mut b = [0u8; 20];
+        let n = s.len().min(20);
+        b[..n].copy_from_slice(&s.as_bytes()[..n]);
+        out.extend(b);
+    }
+    fn chunk(id: &[u8], body: &[u8]) -> Vec<u8> {
+        let mut out = id.to_vec();
+        out.extend((body.len() as u32).to_le_bytes());
+        out.extend(body);
+        if body.len() % 2 == 1 {
+            out.push(0);
+        }
+        out
+    }
+    fn list(kind: &[u8], chunks: &[Vec<u8>]) -> Vec<u8> {
+        let mut body = kind.to_vec();
+        chunks.iter().for_each(|c| body.extend(c));
+        chunk(b"LIST", &body)
+    }
+    fn build_level(
+        head_name: &str,
+        extra: &[u8],
+        zones: &[CustomZone],
+        size: usize,
+    ) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
+        let (mut hdr, mut bag, mut m, mut g) = (vec![], vec![], vec![], vec![]);
+        let (mut nb, mut nm, mut ng) = (0u16, 0u16, 0u16);
+        name(&mut hdr, head_name);
+        hdr.extend(extra);
+        hdr.extend(nb.to_le_bytes());
+        hdr.resize(hdr.len() + size - 22 - extra.len(), 0);
+        for (gens, mods) in zones {
+            bag.extend(ng.to_le_bytes());
+            bag.extend(nm.to_le_bytes());
+            for (o, a) in gens {
+                g.extend(o.to_le_bytes());
+                g.extend(a.to_le_bytes());
+            }
+            for &(src, dst, amt, amt_src, xform) in mods {
+                m.extend(src.to_le_bytes());
+                m.extend(dst.to_le_bytes());
+                m.extend(amt.to_le_bytes());
+                m.extend(amt_src.to_le_bytes());
+                m.extend(xform.to_le_bytes());
+            }
+            nb += 1;
+            nm += mods.len() as u16;
+            ng += gens.len() as u16;
+        }
+        name(&mut hdr, "EO");
+        hdr.resize(hdr.len() + size - 20, 0);
+        let end = hdr.len() - size + 20 + if size == 38 { 4 } else { 0 };
+        hdr[end..end + 2].copy_from_slice(&nb.to_le_bytes());
+        bag.extend(ng.to_le_bytes());
+        bag.extend(nm.to_le_bytes());
+        m.extend([0; 10]);
+        g.extend([0; 4]);
+        (hdr, bag, m, g)
+    }
+
+    let (phdr, pbag, pmod, pgen) = build_level("P", &[0, 0, 0, 0], preset_zones, 38);
+    let (inst, ibag, imod, igen) = build_level("I", &[], inst_zones, 22);
+    let mut shdr = vec![];
+    let eos = Sample {
+        name: "EOS",
+        start: 0,
+        end: 0,
+        loop_start: 0,
+        loop_end: 0,
+        kind: 0,
+        rate: 0,
+    };
+    for s in samples.iter().chain([&eos]) {
+        name(&mut shdr, s.name);
+        for v in [s.start, s.end, s.loop_start, s.loop_end, s.rate] {
+            shdr.extend(v.to_le_bytes());
+        }
+        shdr.extend([60, 0, 0, 0]);
+        shdr.extend(s.kind.to_le_bytes());
+    }
+    let default_smpl = vec![0u8; 4096];
+    let smpl_bytes = smpl_override.unwrap_or(&default_smpl);
+    let mut body = b"sfbk".to_vec();
+    body.extend(list(
+        b"INFO",
+        &[chunk(b"ifil", &[2, 0, 4, 0]), chunk(b"INAM", b"Test\0")],
+    ));
+    body.extend(list(b"sdta", &[chunk(b"smpl", smpl_bytes)]));
+    body.extend(list(
+        b"pdta",
+        &[
+            chunk(b"phdr", &phdr),
+            chunk(b"pbag", &pbag),
+            chunk(b"pmod", &pmod),
+            chunk(b"pgen", &pgen),
+            chunk(b"inst", &inst),
+            chunk(b"ibag", &ibag),
+            chunk(b"imod", &imod),
+            chunk(b"igen", &igen),
+            chunk(b"shdr", &shdr),
+        ],
+    ));
+    chunk(b"RIFF", &body)
+}
+
+/// Builds a minimal valid two-page Ogg Vorbis stream (`BOS` identification header + `EOS` granule page).
+fn minimal_ogg_vorbis(channels: u8, sample_rate: u32, frames: u64) -> Vec<u8> {
+    let serial: u32 = 0x1234_5678;
+    let mut out = Vec::new();
+    // Page 0: BOS with 30-byte Vorbis identification header.
+    out.extend_from_slice(b"OggS");
+    out.push(0); // version
+    out.push(0x02); // BOS
+    out.extend_from_slice(&0u64.to_le_bytes()); // granule
+    out.extend_from_slice(&serial.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // seq
+    out.extend_from_slice(&0u32.to_le_bytes()); // crc
+    out.push(1); // 1 segment
+    out.push(30); // segment length
+    out.extend_from_slice(b"\x01vorbis");
+    out.extend_from_slice(&0u32.to_le_bytes()); // vorbis version 0
+    out.push(channels);
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&0i32.to_le_bytes()); // bitrate max
+    out.extend_from_slice(&128_000i32.to_le_bytes()); // bitrate nominal
+    out.extend_from_slice(&0i32.to_le_bytes()); // bitrate min
+    out.push(0x88); // blocksize
+    out.push(0x01); // framing flag
+
+    // Page 1: EOS with total decoded frame count as granule position.
+    out.extend_from_slice(b"OggS");
+    out.push(0);
+    out.push(0x04); // EOS
+    out.extend_from_slice(&frames.to_le_bytes());
+    out.extend_from_slice(&serial.to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.push(1);
+    out.push(4);
+    out.extend_from_slice(&[0u8; 4]);
+    out
+}
+
+#[test]
+fn custom_modulators_translate_cc_cutoff_q_pan_tune_and_two_source_blend() {
+    // CC74 (0x0080 | 74 = 0x00CA) -> INITIAL_FILTER_FC (+2400 cents)
+    // CC71 (0x0080 | 71 = 0x00C7) -> INITIAL_FILTER_Q (+120 cB = +12 dB)
+    // CC10 (0x0080 | 10 = 0x008A) bipolar (0x0200) -> PAN (+500 = +1.0)
+    // CC21 (0x0080 | 21 = 0x0095) scaled by CC1 (0x0081) -> FINE_TUNE (+200 cents)
+    let imods = vec![
+        (0x00CA, INITIAL_FILTER_FC, 2400, 0x0000, 0),
+        (0x00C7, INITIAL_FILTER_Q, 120, 0x0000, 0),
+        (0x028A, PAN, 500, 0x0000, 0),
+        (0x0095, FINE_TUNE, 200, 0x0081, 0),
+    ];
+    // Preset modulator adds +1200 cents to CC74 -> INITIAL_FILTER_FC (total 3600 cents = 3 octaves).
+    let pmods = vec![(0x00CA, INITIAL_FILTER_FC, 1200, 0x0000, 0)];
+    let bytes = custom_bank(
+        &[(vec![(INSTRUMENT, 0)], pmods)],
+        &[(vec![(SAMPLE_ID, 0)], imods)],
+        &[mono(0, 1000)],
+        None,
+    );
+    let inst = translate_bytes(&bytes, Path::new("custom.sf2"), 0, 0).unwrap();
+    assert!(
+        !inst.diagnostics.iter().any(|d| d.feature == "modulator"),
+        "expected all custom modulators translated, got {:?}",
+        inst.diagnostics
+    );
+    let g = &inst.groups[0];
+    // Filter was created automatically because custom modulators target FC/Q.
+    assert_eq!(g.inserts.len(), 1);
+
+    let fc = g
+        .mods
+        .iter()
+        .find(|m| {
+            m.route.target == ir::ParamAddr::FilterCutoff { insert: 0 } && m.name.contains("0x00ca")
+        })
+        .expect("CC74 cutoff route");
+    assert_eq!(fc.route.source, ir::Source::Controller(74));
+    // 3600 cents / 1200 / 10 octaves = 0.3
+    assert!(
+        (fc.route.depth - 0.3).abs() < 1e-5,
+        "depth={}",
+        fc.route.depth
+    );
+
+    let q = g
+        .mods
+        .iter()
+        .find(|m| m.route.target == ir::ParamAddr::FilterResonance { insert: 0 })
+        .expect("CC71 Q route");
+    assert_eq!(q.route.source, ir::Source::Controller(71));
+    assert!(
+        q.route.depth > 0.24 && q.route.depth < 0.26,
+        "q depth={}",
+        q.route.depth
+    );
+
+    let pan = g
+        .mods
+        .iter()
+        .find(|m| m.route.target == ir::ParamAddr::Pan)
+        .expect("bipolar CC10 pan route");
+    assert!(matches!(pan.route.source, ir::Source::Shaped(_)));
+    assert!((pan.route.depth - 1.0).abs() < 1e-5);
+
+    let tune = g
+        .mods
+        .iter()
+        .find(|m| m.name.contains("0x0095"))
+        .expect("two-source CC21*CC1 pitch route");
+    assert!(matches!(tune.route.source, ir::Source::Blend(_)));
+    assert_eq!(tune.route.target, ir::ParamAddr::Pitch);
+    assert!((tune.route.span - 2.0).abs() < 1e-5);
+}
+
+#[test]
+fn instrument_modulator_can_disable_default_sf2_modulators() {
+    // Override default velocity->volume (0x0502), velocity->cutoff (0x0102), and CC1->vib (0x0081) with amount = 0.
+    let imods = vec![
+        (0x0502, INITIAL_ATTENUATION, 0, 0x0000, 0),
+        (0x0102, INITIAL_FILTER_FC, 0, 0x0000, 0),
+        (0x0081, VIB_LFO_TO_PITCH, 0, 0x0000, 0),
+    ];
+    let bytes = custom_bank(
+        &[(vec![(INSTRUMENT, 0)], vec![])],
+        &[(vec![(INITIAL_FILTER_FC, 8000), (SAMPLE_ID, 0)], imods)],
+        &[mono(0, 1000)],
+        None,
+    );
+    let inst = translate_bytes(&bytes, Path::new("override.sf2"), 0, 0).unwrap();
+    let g = &inst.groups[0];
+    assert!(!g.mods.iter().any(|m| m.name == "velocity"));
+    assert!(!g.mods.iter().any(|m| m.name == "velocity cutoff"));
+    // Mod wheel vibrato blend should still have Pressure (1 term), not CC1.
+    assert_eq!(g.blends.len(), 1);
+    assert_eq!(g.blends[0].terms.len(), 1);
+    assert_eq!(
+        g.blends[0].terms[0].factors[0].input.source,
+        ir::Source::Pressure
+    );
+}
+
+#[test]
+fn sf3_valid_ogg_vorbis_sample_wires_stream_and_unshifted_loops() {
+    let ogg = minimal_ogg_vorbis(1, 48_000, 2400);
+    let pad = 64usize;
+    let mut smpl = vec![0u8; pad];
+    smpl.extend_from_slice(&ogg);
+    let sample = Sample {
+        name: "sf3_piano",
+        start: pad as u32,
+        end: (pad + ogg.len()) as u32,
+        // Per SF3 spec, loop points are already frame offsets relative to 0 (not shifted by `start` byte offset).
+        loop_start: 100,
+        loop_end: 1500,
+        kind: 1 | crate::parser::OGG,
+        rate: 48_000,
+    };
+    let bytes = custom_bank(
+        &[(vec![(INSTRUMENT, 0)], vec![])],
+        &[(vec![(SAMPLE_MODES, 1), (SAMPLE_ID, 0)], vec![])],
+        &[sample],
+        Some(&smpl),
+    );
+    let inst = translate_bytes(&bytes, Path::new("bank.sf3"), 0, 0).unwrap();
+    assert!(
+        !inst
+            .diagnostics
+            .iter()
+            .any(|d| d.feature == "SF3 compressed sample"),
+        "unexpected SF3 diagnostic: {:?}",
+        inst.diagnostics
+    );
+    assert_eq!(inst.samples.len(), 1);
+    let s = &inst.samples[0];
+    assert_eq!(s.raw, None);
+    assert_eq!(s.channels, 1);
+    assert_eq!(s.rate, 48_000);
+    assert_eq!(s.frames, 2400);
+    assert_eq!(s.len, Some(ogg.len() as u64));
+    assert!(s.offset >= pad as u64);
+
+    let z = &zones(&inst)[0];
+    assert_eq!(z.start, 0);
+    assert_eq!(z.end, 2400);
+    assert_eq!(z.loops.len(), 1);
+    assert_eq!((z.loops[0].start, z.loops[0].end), (100, 1500));
 }

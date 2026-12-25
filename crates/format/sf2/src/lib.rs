@@ -5,16 +5,17 @@
 //! carry is an [`ir::Diagnostic`].
 //!
 //! Not carried, and why:
-//! - SF3 (Ogg Vorbis) and ROM samples: reported `Broken`, their zones dropped.
+//! - ROM samples: reported `Broken`, their zones dropped.
 //! - `sm24`: the low byte of 24-bit samples; played from the 16-bit words
 //!   (reported `Cosmetic`, it lies below -90 dB).
-//! - Modulators stored in `pmod`/`imod` other than the SF2 defaults, and the
+//! - Modulators targeting unsupported generators or linked modulators, and the
 //!   generators listed in `gens::UNSUPPORTED`: reported `Audible`.
 //! - The default CC91/CC93 (reverb/chorus send) modulators: an instrument
 //!   carries no send effects of its own.
 
 mod gens;
 mod laws;
+mod modulators;
 mod parser;
 mod translate;
 
@@ -86,7 +87,7 @@ pub fn list_presets(path: &Path) -> Result<Vec<PresetInfo>, Error> {
 /// is a diagnostic, not an error.
 pub fn read_preset(path: &Path, bank: u16, program: u16) -> Result<ir::Instrument, Error> {
     let sf = open(path)?;
-    translate::preset(&sf, find(&sf, bank, program)?, path)
+    translate::preset(&sf, find(&sf, bank, program)?, path, None)
 }
 
 /// The first preset (lowest bank, then program) of the file at `path`.
@@ -96,7 +97,7 @@ pub fn read_preset(path: &Path, bank: u16, program: u16) -> Result<ir::Instrumen
 pub fn read_first(path: &Path) -> Result<ir::Instrument, Error> {
     let sf = open(path)?;
     let first = presets(&sf).into_iter().next().ok_or(Error::NoPresets)?;
-    translate::preset(&sf, find(&sf, first.bank, first.program)?, path)
+    translate::preset(&sf, find(&sf, first.bank, first.program)?, path, None)
 }
 
 /// [`read_preset`] on a bank already in memory; samples point into
@@ -111,7 +112,7 @@ pub fn translate_bytes(
     program: u16,
 ) -> Result<ir::Instrument, Error> {
     let sf = parser::parse(&mut Cursor::new(bytes), file_path)?;
-    translate::preset(&sf, find(&sf, bank, program)?, file_path)
+    translate::preset(&sf, find(&sf, bank, program)?, file_path, Some(bytes))
 }
 
 /// Reads only the chunks the presets need; the sample data stays on disk.
@@ -194,7 +195,7 @@ fn read_first_with_summary(path: &Path) -> Result<ir::Instrument, Error> {
     let sf = open(path)?;
     let list = presets(&sf);
     let first = list.first().ok_or(Error::NoPresets)?;
-    let mut out = translate::preset(&sf, find(&sf, first.bank, first.program)?, path)?;
+    let mut out = translate::preset(&sf, find(&sf, first.bank, first.program)?, path, None)?;
     let rest: Vec<String> = list
         .iter()
         .skip(1)

@@ -1,5 +1,5 @@
 //! DecentSampler `<modulators>` (`<lfo>`, `<envelope>`) and `<midi>` (`<cc>`)
-//! bindings translated into [`kontra_ir::Mod`].
+//! bindings translated into [`kontra_ir::Mod`] and bus-level [`kontra_ir::ModRoute`].
 
 use std::collections::HashMap;
 
@@ -8,7 +8,9 @@ use kontra_format::math::gain_to_db;
 use kontra_ir as ir;
 use roxmltree::Node;
 
-use crate::effects::{FILTER_OCTAVES, attr_f32, attr_parse, gain_in_db};
+use crate::effects::{
+    FILTER_OCTAVES, PHASER_EXPONENT, attr_bool, attr_f32, attr_parse, gain_in_db,
+};
 
 /// Mapping context from DecentSampler XML positions/tags to emitted IR groups.
 pub(crate) struct TargetMap<'a> {
@@ -16,14 +18,19 @@ pub(crate) struct TargetMap<'a> {
     pub group_indices: &'a [Vec<usize>],
     /// Destination slots, indexed by IR group, for each promoted instrument insert.
     pub promoted_filters: HashMap<u8, Vec<u8>>,
-    /// Tag name -> `voice_group` index for `level="tag"` bindings.
+    /// Tag name -> `voice_group` index for fallback `level="tag"` bindings.
     pub tag_ids: &'a HashMap<String, usize>,
+    /// Tag name -> all emitted IR group indices carrying that tag (multi-tag groups).
+    pub tag_groups: &'a HashMap<String, Vec<usize>>,
 }
 
 /// Shared mutable state threaded through modulator and MIDI CC translation.
 pub(crate) struct ModCx<'a, 't> {
     pub groups: &'a mut [ir::Group],
-    pub global_inserts: &'a mut [Option<ir::Effect>],
+    pub global_inserts: &'a mut Vec<Option<ir::Effect>>,
+    /// Lazily populated master bus when an instrument-level binding targets a global effect
+    /// that cannot be promoted per-voice (reverb, delay, phaser, compressor, etc.).
+    pub master_bus: &'a mut Option<ir::Bus>,
     pub targets: &'a mut TargetMap<'t>,
     pub notes: &'a mut Notes,
 }
@@ -45,13 +52,39 @@ const LFO_SCOPES: &[(&str, ir::Clock)] = &[
     ("instrument", ir::Clock::Free),
 ];
 
-/// Effect parameters a route can move on a voice's own filter, EQ, shaper or reducer.
-const VOICE_PARAMS: [&str; 5] = [
+/// Effect parameters a route can move on a voice's own filter, EQ, shaper, reducer,
+/// or on a global bus effect.
+const EFFECT_PARAMS: &[&str] = &[
     "FX_FILTER_FREQUENCY",
+    "FX_CUTOFF",
+    "FX_FILTER_RESONANCE",
+    "FX_RESONANCE",
     "FX_FILTER_Q",
     "FX_FILTER_GAIN",
     "FX_BIT_DEPTH",
+    "FX_SAMPLE_RATE_REDUCTION",
     "FX_DRIVE",
+    "FX_GAIN",
+    "FX_REVERB_WET_LEVEL",
+    "FX_DELAY_WET_LEVEL",
+    "FX_MIX",
+    "FX_WET_LEVEL",
+    "FX_DRY_LEVEL",
+    "FX_REVERB_ROOM_SIZE",
+    "FX_REVERB_DAMPING",
+    "FX_REVERB_PREDELAY",
+    "FX_DELAY_TIME",
+    "FX_DELAY_CUTOFF",
+    "FX_FEEDBACK_CUTOFF",
+    "FX_MOD_RATE",
+    "FX_MOD_DEPTH",
+    "FX_PHASER_FEEDBACK",
+    "FX_COMPRESSOR_THRESHOLD",
+    "FX_COMPRESSOR_RATIO",
+    "FX_COMPRESSOR_ATTACK",
+    "FX_COMPRESSOR_RELEASE",
+    "FX_COMPRESSOR_OUTPUT_GAIN",
+    "FX_COMPRESSOR_MAKEUP",
 ];
 
 #[allow(clippy::large_enum_variant)]
@@ -208,11 +241,43 @@ impl ModCx<'_, '_> {
         label: &str,
     ) {
         let param = binding.attribute("parameter").unwrap_or("").trim();
-        if let Some(translation) = binding.attribute("translation")
-            && !translation.trim().eq_ignore_ascii_case("linear")
-        {
-            self.notes
-                .add(ir::Impact::Audible, "binding translation", translation);
+        let mut table_curve: Option<Vec<f32>> = None;
+        let mut out_min = attr_f32(binding, "translationOutputMin");
+        let mut out_max = attr_f32(binding, "translationOutputMax");
+
+        if let Some(translation) = binding.attribute("translation") {
+            let mode = translation.trim().to_ascii_lowercase();
+            match mode.as_str() {
+                "linear" => {}
+                "table" => {
+                    if let Some((norm_tbl, t_min, t_max)) =
+                        binding.attribute("translationTable").and_then(parse_table)
+                    {
+                        table_curve = Some(norm_tbl);
+                        out_min = out_min.or(Some(t_min));
+                        out_max = out_max.or(Some(t_max));
+                    } else {
+                        self.notes
+                            .add(ir::Impact::Audible, "binding translation", translation);
+                    }
+                }
+                _ => {
+                    self.notes
+                        .add(ir::Impact::Audible, "binding translation", translation);
+                }
+            }
+        }
+        if attr_bool(binding, "translationReversed") == Some(true) {
+            match (out_min, out_max) {
+                (Some(lo), Some(hi)) => {
+                    out_min = Some(hi);
+                    out_max = Some(lo);
+                }
+                _ => {
+                    out_min = Some(1.0);
+                    out_max = Some(0.0);
+                }
+            }
         }
 
         let level = binding
@@ -225,8 +290,6 @@ impl ModCx<'_, '_> {
             return;
         }
 
-        let out_min = attr_f32(binding, "translationOutputMin");
-        let out_max = attr_f32(binding, "translationOutputMax");
         // At instrument level `position` names the effect; at group level, the group.
         let effect_index = binding
             .attribute("effectIndex")
@@ -239,13 +302,36 @@ impl ModCx<'_, '_> {
             .unwrap_or(0);
 
         let normalized_param = param.to_ascii_uppercase();
-        // A modulated instrument-level filter or EQ is promoted to per-voice
-        // group inserts, where cutoff and effect routes move it on every voice.
-        let slots = if VOICE_PARAMS.contains(&normalized_param.as_str()) {
+        let is_effect_param = EFFECT_PARAMS.contains(&normalized_param.as_str());
+
+        // For instrument-level bindings targeting a non-Filter/non-EQ global effect
+        // (reverb, delay, phaser, compressor, crush, shaper, convolution, gain), route
+        // directly onto a lazily allocated master `ir::Bus` (`buses[0]`).
+        if is_effect_param
+            && matches!(level.as_str(), "instrument" | "")
+            && self.is_bus_global_effect(effect_index, &normalized_param, binding)
+        {
+            self.apply_bus_effect_binding(
+                binding,
+                binding_source,
+                effect_index,
+                &normalized_param,
+                out_min,
+                out_max,
+                mod_amount,
+                tau_ms,
+                table_curve.as_deref(),
+                label,
+                param,
+            );
+            return;
+        }
+
+        let slots = if is_effect_param {
             let Some(slot) = self.ensure_voice_effect(&target_indices, effect_index, &level) else {
                 self.notes.add(
                     ir::Impact::Audible,
-                    "effect binding without a per-voice filter, EQ, shaper or reducer",
+                    "binding target is not a voice filter, EQ, shaper or reducer",
                     format!("{label}:{param} -> slot {effect_index}"),
                 );
                 return;
@@ -260,7 +346,7 @@ impl ModCx<'_, '_> {
             let Some(group) = self.groups.get_mut(g_idx) else {
                 continue;
             };
-            let source = match binding_source {
+            let raw_source = match binding_source {
                 BindingSource::Direct(src) => *src,
                 BindingSource::Lfo(lfo) => {
                     let idx = u8::try_from(group.lfos.len()).unwrap_or(u8::MAX);
@@ -272,6 +358,17 @@ impl ModCx<'_, '_> {
                     group.envelopes.push(bp.clone());
                     ir::Source::Envelope(idx)
                 }
+            };
+            let source = if let Some(ref tbl) = table_curve {
+                let idx = u8::try_from(group.shapers.len()).unwrap_or(u8::MAX);
+                group.shapers.push(ir::Transfer {
+                    source: raw_source,
+                    table: tbl.clone(),
+                    ..ir::Transfer::default()
+                });
+                ir::Source::Shaped(idx)
+            } else {
+                raw_source
             };
 
             let target = group
@@ -290,7 +387,7 @@ impl ModCx<'_, '_> {
                         (Some(lo), Some(hi)) => (hi - lo) * mod_amount,
                         _ => mod_amount,
                     };
-                    let curve = match source {
+                    let curve = match raw_source {
                         ir::Source::Controller(_) => ir::Curve::Depth { power: 1 },
                         _ => ir::Curve::Signed,
                     };
@@ -298,7 +395,47 @@ impl ModCx<'_, '_> {
                         .law(ir::RouteLaw::Gain(curve))
                         .smooth(tau_ms)
                 }
-                "FX_FILTER_FREQUENCY"
+                "ENV_ATTACK" | "AMP_ATTACK" => env_time_route(
+                    source,
+                    ir::EnvStage::Attack,
+                    out_min,
+                    out_max,
+                    mod_amount,
+                    tau_ms,
+                ),
+                "ENV_DECAY" | "AMP_DECAY" => env_time_route(
+                    source,
+                    ir::EnvStage::Decay,
+                    out_min,
+                    out_max,
+                    mod_amount,
+                    tau_ms,
+                ),
+                "ENV_RELEASE" | "AMP_RELEASE" => env_time_route(
+                    source,
+                    ir::EnvStage::Release,
+                    out_min,
+                    out_max,
+                    mod_amount,
+                    tau_ms,
+                ),
+                "ENV_SUSTAIN" | "AMP_SUSTAIN" => {
+                    let span = match (out_min, out_max) {
+                        (Some(lo), Some(hi)) => (hi - lo) * mod_amount,
+                        _ => mod_amount,
+                    };
+                    ir::ModRoute::new(
+                        source,
+                        ir::ParamAddr::EnvelopeStage {
+                            envelope: None,
+                            stage: ir::EnvStage::Sustain,
+                        },
+                        span.clamp(-1.0, 1.0),
+                    )
+                    .law(ir::RouteLaw::Gain(ir::Curve::Depth { power: 1 }))
+                    .smooth(tau_ms)
+                }
+                "FX_FILTER_FREQUENCY" | "FX_CUTOFF"
                     if is_filter
                         && binding.attribute("modBehavior") == Some("add")
                         && let (Some(lo), Some(hi)) = (out_min, out_max) =>
@@ -311,8 +448,9 @@ impl ModCx<'_, '_> {
                         1.0,
                     )
                     .law(ir::RouteLaw::Range([lo * mod_amount, hi * mod_amount]))
+                    .smooth(tau_ms)
                 }
-                "FX_FILTER_FREQUENCY" if is_filter => {
+                "FX_FILTER_FREQUENCY" | "FX_CUTOFF" if is_filter => {
                     let octaves = target
                         .and_then(|e| match e.kind {
                             ir::EffectKind::Filter(f) if f.octaves > 0.0 => Some(f.octaves),
@@ -332,11 +470,35 @@ impl ModCx<'_, '_> {
                         },
                         depth.clamp(-1.0, 1.0),
                     )
+                    .smooth(tau_ms)
+                }
+                "FX_FILTER_RESONANCE" | "FX_RESONANCE" | "FX_FILTER_Q" if is_filter => {
+                    let q_octaves = target
+                        .and_then(|e| match e.kind {
+                            ir::EffectKind::Filter(f) if f.q_octaves > 0.0 => Some(f.q_octaves),
+                            _ => None,
+                        })
+                        .unwrap_or(4.0);
+                    let depth = match (out_min, out_max) {
+                        (Some(lo), Some(hi)) if lo > 0.0 && hi > 0.0 => {
+                            ((hi / lo).log2() / q_octaves) * mod_amount
+                        }
+                        (Some(lo), Some(hi)) => ((hi - lo) / q_octaves) * mod_amount,
+                        _ => mod_amount,
+                    };
+                    ir::ModRoute::new(
+                        source,
+                        ir::ParamAddr::FilterResonance {
+                            insert: resolved_insert,
+                        },
+                        depth.clamp(-1.0, 1.0),
+                    )
+                    .smooth(tau_ms)
                 }
                 "PITCH" | "GROUP_TUNING" | "GLOBAL_TUNING" => {
                     let semitones = match (out_min, out_max) {
                         (Some(lo), Some(hi)) => {
-                            if matches!(source, ir::Source::Controller(_)) {
+                            if matches!(raw_source, ir::Source::Controller(_)) {
                                 group.tune += f64::from(lo * mod_amount);
                             }
                             (hi - lo) * mod_amount
@@ -353,6 +515,7 @@ impl ModCx<'_, '_> {
                         _ => mod_amount,
                     };
                     ir::ModRoute::new(source, ir::ParamAddr::Pan, amount.clamp(-1.0, 1.0))
+                        .smooth(tau_ms)
                 }
                 _ => {
                     let Some(law) = &fx_route else {
@@ -365,7 +528,7 @@ impl ModCx<'_, '_> {
                         law.at(out_max.unwrap_or(1.0)),
                     );
                     // A controller sets the value outright, from `lo` up.
-                    if matches!(source, ir::Source::Controller(_))
+                    if matches!(raw_source, ir::Source::Controller(_))
                         && let Some(Some(fx)) = group.inserts.get_mut(usize::from(resolved_insert))
                     {
                         param.set(fx, lo);
@@ -378,6 +541,7 @@ impl ModCx<'_, '_> {
                         },
                         (hi - lo) * mod_amount,
                     )
+                    .smooth(tau_ms)
                 }
             };
 
@@ -406,21 +570,163 @@ impl ModCx<'_, '_> {
                 .cloned()
                 .unwrap_or_default(),
             "tag" => {
-                let tag = binding.attribute("tags").unwrap_or("").trim();
-                let Some(&vg_idx) = self.targets.tag_ids.get(tag) else {
-                    return Vec::new();
-                };
-                self.groups
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, g)| (g.voice_group == Some(vg_idx)).then_some(i))
-                    .collect()
+                let raw = binding.attribute("tags").unwrap_or("");
+                let mut out = Vec::new();
+                for tag in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Some(indices) = self.targets.tag_groups.get(tag) {
+                        for &idx in indices {
+                            if !out.contains(&idx) {
+                                out.push(idx);
+                            }
+                        }
+                    } else if let Some(&vg_idx) = self.targets.tag_ids.get(tag) {
+                        for (i, g) in self.groups.iter().enumerate() {
+                            if g.voice_group == Some(vg_idx) && !out.contains(&i) {
+                                out.push(i);
+                            }
+                        }
+                    }
+                }
+                out
             }
             other => {
                 self.notes.add(ir::Impact::Audible, "binding level", other);
                 Vec::new()
             }
         }
+    }
+
+    fn global_rack(&self) -> &[Option<ir::Effect>] {
+        match self.master_bus.as_ref() {
+            Some(bus) => &bus.inserts,
+            None => self.global_inserts,
+        }
+    }
+
+    fn global_rack_mut(&mut self) -> &mut [Option<ir::Effect>] {
+        match self.master_bus.as_mut() {
+            Some(bus) => &mut bus.inserts,
+            None => self.global_inserts,
+        }
+    }
+
+    /// Returns `true` if instrument-level slot `effect_index` holds a non-Filter/non-EQ
+    /// effect that `effect_route` knows how to modulate on a master bus.
+    fn is_bus_global_effect(
+        &self,
+        effect_index: u8,
+        normalized_param: &str,
+        binding: Node<'_, '_>,
+    ) -> bool {
+        let Some(Some(fx)) = self.global_rack().get(usize::from(effect_index)) else {
+            return false;
+        };
+        if matches!(fx.kind, ir::EffectKind::Filter(_) | ir::EffectKind::Eq(_)) {
+            return false;
+        }
+        let decibels = effect_node(binding, "instrument", effect_index).is_some_and(gain_in_db);
+        effect_route(normalized_param, fx, decibels).is_some()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_bus_effect_binding(
+        &mut self,
+        binding: Node<'_, '_>,
+        binding_source: &BindingSource,
+        effect_index: u8,
+        normalized_param: &str,
+        out_min: Option<f32>,
+        out_max: Option<f32>,
+        mod_amount: f32,
+        tau_ms: f32,
+        table_curve: Option<&[f32]>,
+        label: &str,
+        raw_param: &str,
+    ) {
+        if matches!(binding_source, BindingSource::Envelope(_)) {
+            self.notes.add(
+                ir::Impact::Audible,
+                "envelope binding cannot modulate instrument bus effect",
+                format!("{label}:{raw_param} -> slot {effect_index}"),
+            );
+            return;
+        }
+        let decibels = effect_node(binding, "instrument", effect_index).is_some_and(gain_in_db);
+        let bus = self.ensure_master_bus();
+        let Some(Some(fx)) = bus.inserts.get_mut(usize::from(effect_index)) else {
+            return;
+        };
+        let Some(law) = effect_route(normalized_param, fx, decibels) else {
+            self.notes
+                .add(ir::Impact::Audible, &format!("binding {raw_param}"), label);
+            return;
+        };
+        let (lo, hi) = (
+            law.at(out_min.unwrap_or(0.0)),
+            law.at(out_max.unwrap_or(1.0)),
+        );
+        let raw_source = match binding_source {
+            BindingSource::Direct(src) => *src,
+            BindingSource::Lfo(lfo) => {
+                let mut free_lfo = *lfo;
+                free_lfo.clock = ir::Clock::Free;
+                let idx = u8::try_from(bus.lfos.len()).unwrap_or(u8::MAX);
+                bus.lfos.push(free_lfo);
+                ir::Source::Lfo(idx)
+            }
+            BindingSource::Envelope(_) => return,
+        };
+        if matches!(raw_source, ir::Source::Controller(_)) {
+            law.param.set(fx, lo);
+        }
+        let source = if let Some(tbl) = table_curve {
+            let idx = u8::try_from(bus.blends.len()).unwrap_or(u8::MAX);
+            bus.blends.push(ir::Blend {
+                base: 0.0,
+                terms: vec![ir::Term {
+                    input: ir::Transfer {
+                        source: raw_source,
+                        table: tbl.to_vec(),
+                        ..ir::Transfer::default()
+                    },
+                    amount: 1.0,
+                    factors: Vec::new(),
+                }],
+            });
+            ir::Source::Blend(idx)
+        } else {
+            raw_source
+        };
+        bus.mods.push(
+            ir::ModRoute::new(
+                source,
+                ir::ParamAddr::EffectParam {
+                    insert: effect_index,
+                    param: law.param,
+                },
+                (hi - lo) * mod_amount,
+            )
+            .smooth(tau_ms),
+        );
+    }
+
+    fn ensure_master_bus(&mut self) -> &mut ir::Bus {
+        let global_inserts = &mut self.global_inserts;
+        self.master_bus.get_or_insert_with(|| ir::Bus {
+            name: "Master FX".to_owned(),
+            volume_db: 0.0,
+            pan: 0.0,
+            inserts: std::mem::take(global_inserts),
+            sends: Vec::new(),
+            to_main: true,
+            output: 0,
+            muted: false,
+            solo: false,
+            solo_safe: false,
+            mods: Vec::new(),
+            blends: Vec::new(),
+            lfos: Vec::new(),
+        })
     }
 
     /// Ensures target groups have an insert at `effect_index` for a cutoff or
@@ -456,22 +762,27 @@ impl ModCx<'_, '_> {
         }
 
         let reordered = self
-            .global_inserts
+            .global_rack()
             .get(..idx)
             .into_iter()
             .flatten()
             .flatten()
             .any(|fx| !fx.bypass);
 
-        let global_fx = self.global_inserts.get_mut(idx)?.as_mut()?;
-        if !matches!(
-            global_fx.kind,
-            ir::EffectKind::Filter(_) | ir::EffectKind::Eq(_)
-        ) {
-            return None;
-        }
+        let promoted = {
+            let global_fx = self.global_rack_mut().get_mut(idx)?.as_mut()?;
+            if !matches!(
+                global_fx.kind,
+                ir::EffectKind::Filter(_) | ir::EffectKind::Eq(_)
+            ) {
+                return None;
+            }
+            let clone = global_fx.clone();
+            global_fx.bypass = true;
+            clone
+        };
 
-        // Validate all destinations before mutating either rack.
+        // Validate all destinations before mutating groups.
         let slots: Vec<u8> = self
             .groups
             .iter()
@@ -479,8 +790,6 @@ impl ModCx<'_, '_> {
             .collect::<Result<_, _>>()
             .ok()?;
         let resolved = resolve_slots(&slots)?;
-        let promoted = global_fx.clone();
-        global_fx.bypass = true;
         for group in self.groups.iter_mut() {
             group.inserts.push(Some(promoted.clone()));
         }
@@ -494,6 +803,98 @@ impl ModCx<'_, '_> {
         self.targets.promoted_filters.insert(effect_index, slots);
         Some(resolved)
     }
+}
+
+fn env_time_route(
+    source: ir::Source,
+    stage: ir::EnvStage,
+    out_min: Option<f32>,
+    out_max: Option<f32>,
+    mod_amount: f32,
+    tau_ms: f32,
+) -> ir::ModRoute {
+    let depth = match (out_min, out_max) {
+        (Some(lo), Some(hi)) if hi > 0.0 => ((hi - lo) / hi.max(1e-4)) * mod_amount,
+        (Some(lo), Some(hi)) => (hi - lo) * mod_amount,
+        _ => mod_amount,
+    };
+    ir::ModRoute::new(
+        source,
+        ir::ParamAddr::EnvelopeStage {
+            envelope: None,
+            stage,
+        },
+        depth.clamp(-1.0, 1.0),
+    )
+    .law(ir::RouteLaw::Time(ir::TimeScale::Linear { power: 1 }))
+    .smooth(tau_ms)
+}
+
+/// Parses DecentSampler `translationTable="x1,y1;x2,y2;..."` into a 128-entry
+/// normalized `[0, 1]` transfer table plus `(min_y, max_y)`.
+fn parse_table(raw: &str) -> Option<(Vec<f32>, f32, f32)> {
+    let mut pts: Vec<(f32, f32)> = Vec::new();
+    for pair in raw.split(';') {
+        let pair = pair.trim();
+        if pair.is_empty() {
+            continue;
+        }
+        let (xs, ys) = pair.split_once(',')?;
+        let x: f32 = xs.trim().parse().ok()?;
+        let y: f32 = ys.trim().parse().ok()?;
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        pts.push((x, y));
+    }
+    if pts.len() < 2 {
+        return None;
+    }
+    pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let x_min = pts.first()?.0;
+    let x_max = pts.last()?.0;
+    let x_span = (x_max - x_min).max(1e-6);
+    let mut y_min = f32::INFINITY;
+    let mut y_max = f32::NEG_INFINITY;
+    for &(_, y) in &pts {
+        y_min = y_min.min(y);
+        y_max = y_max.max(y);
+    }
+    let y_span = y_max - y_min;
+    let table: Vec<f32> = (0..128)
+        .map(|i| {
+            let x = x_min + (i as f32 / 127.0) * x_span;
+            let y = interp_points(&pts, x);
+            if y_span.abs() <= 1e-6 {
+                0.0
+            } else {
+                ((y - y_min) / y_span).clamp(0.0, 1.0)
+            }
+        })
+        .collect();
+    Some((table, y_min, y_max))
+}
+
+fn interp_points(pts: &[(f32, f32)], x: f32) -> f32 {
+    let Some(&(first_x, first_y)) = pts.first() else {
+        return 0.0;
+    };
+    if x <= first_x {
+        return first_y;
+    }
+    for win in pts.windows(2) {
+        if let [(x0, y0), (x1, y1)] = *win
+            && x <= x1
+        {
+            let dx = x1 - x0;
+            if dx <= 1e-9 {
+                return y1;
+            }
+            let t = ((x - x0) / dx).clamp(0.0, 1.0);
+            return y0 + (y1 - y0) * t;
+        }
+    }
+    pts.last().map_or(first_y, |&(_, y)| y)
 }
 
 fn lookup_attr<T: Copy>(
@@ -522,41 +923,104 @@ fn effect_route(param: &str, effect: &ir::Effect, decibels: bool) -> Option<Effe
     let law = |param, scale| EffectLaw {
         param,
         scale,
-        to_db: false,
+        offset: 0.0,
+        kind: ValueKind::Linear,
     };
     Some(match (param, &effect.kind) {
-        ("FX_FILTER_FREQUENCY", K::Eq(_)) => law(ir::EffectParam::BellHz(0), 1.0),
+        ("FX_FILTER_FREQUENCY" | "FX_CUTOFF", K::Eq(_)) => law(ir::EffectParam::BellHz(0), 1.0),
         ("FX_FILTER_Q", K::Eq(b)) if b[0].shape == ir::Shape::Peak => {
             law(ir::EffectParam::BellQ(0), 1.0)
         }
         ("FX_FILTER_GAIN", K::Eq(_)) => EffectLaw {
-            to_db: !decibels,
+            kind: if decibels {
+                ValueKind::Linear
+            } else {
+                ValueKind::LinearToDb
+            },
             ..law(ir::EffectParam::BellGain(0), 1.0)
         },
         ("FX_BIT_DEPTH", K::Crush(_)) => law(ir::EffectParam::CrushBits, 1.0),
-        ("FX_DRIVE", K::Shaper(s)) => match s.curve {
+        ("FX_SAMPLE_RATE_REDUCTION", K::Crush(_)) => EffectLaw {
+            kind: ValueKind::CrushRate,
+            ..law(ir::EffectParam::CrushRate, 1.0)
+        },
+        ("FX_DRIVE" | "FX_GAIN", K::Shaper(s)) => match s.curve {
             ir::DriveCurve::Tanh(_) => law(ir::EffectParam::ShaperAmount, 1.0),
             ir::DriveCurve::Fold(_) => {
                 law(ir::EffectParam::ShaperAmount, 1.0 / effect.output.max(1e-6))
             }
             _ => return None,
         },
+        ("FX_GAIN", K::Gain(_)) => law(ir::EffectParam::Output, 1.0),
+        (
+            "FX_REVERB_WET_LEVEL" | "FX_DELAY_WET_LEVEL" | "FX_MIX" | "FX_WET_LEVEL",
+            K::Reverb(_)
+            | K::Delay(_)
+            | K::Phaser(_)
+            | K::Convolution { .. }
+            | K::Shifter(_)
+            | K::Crush(_)
+            | K::Shaper(_)
+            | K::OtherWet,
+        ) => law(ir::EffectParam::Output, 1.0),
+        (
+            "FX_DRY_LEVEL",
+            K::Reverb(_) | K::Delay(_) | K::Phaser(_) | K::Convolution { .. } | K::Shifter(_),
+        ) => law(ir::EffectParam::Dry, 1.0),
+        ("FX_REVERB_ROOM_SIZE", K::Reverb(_)) => EffectLaw {
+            param: ir::EffectParam::ReverbSeconds,
+            scale: 5.6,
+            offset: 0.4,
+            kind: ValueKind::Linear,
+        },
+        ("FX_REVERB_DAMPING", K::Reverb(_)) => law(ir::EffectParam::ReverbDamping, 1.0),
+        ("FX_REVERB_PREDELAY", K::Reverb(_)) => law(ir::EffectParam::ReverbPredelay, 1.0),
+        ("FX_DELAY_TIME", K::Delay(_)) => law(ir::EffectParam::DelayMs, 1000.0),
+        ("FX_DELAY_CUTOFF" | "FX_FEEDBACK_CUTOFF", K::Delay(_)) => {
+            law(ir::EffectParam::DelayDampingHz, 1.0)
+        }
+        ("FX_MOD_RATE", K::Phaser(_)) => law(ir::EffectParam::ModRate, 1.0),
+        ("FX_MOD_DEPTH", K::Phaser(_)) => law(ir::EffectParam::PhaserExponent, PHASER_EXPONENT),
+        ("FX_PHASER_FEEDBACK", K::Phaser(_)) => law(ir::EffectParam::PhaserFeedback, 1.0),
+        ("FX_COMPRESSOR_THRESHOLD", K::Compressor(_)) => {
+            law(ir::EffectParam::CompressorThreshold, 1.0)
+        }
+        ("FX_COMPRESSOR_RATIO", K::Compressor(_)) => law(ir::EffectParam::CompressorRatio, 1.0),
+        ("FX_COMPRESSOR_ATTACK", K::Compressor(_)) => law(ir::EffectParam::CompressorAttack, 1.0),
+        ("FX_COMPRESSOR_RELEASE", K::Compressor(_)) => law(ir::EffectParam::CompressorRelease, 1.0),
+        ("FX_COMPRESSOR_OUTPUT_GAIN" | "FX_COMPRESSOR_MAKEUP", K::Compressor(_)) => {
+            law(ir::EffectParam::CompressorMakeup, 1.0)
+        }
         _ => return None,
     })
+}
+
+enum ValueKind {
+    Linear,
+    LinearToDb,
+    CrushRate,
 }
 
 struct EffectLaw {
     param: ir::EffectParam,
     scale: f32,
-    to_db: bool,
+    offset: f32,
+    kind: ValueKind,
 }
 
 impl EffectLaw {
     fn at(&self, v: f32) -> f32 {
-        if self.to_db {
-            gain_to_db(v.clamp(0.0001, 10.0))
-        } else {
-            v * self.scale
+        match self.kind {
+            ValueKind::Linear => self.offset + v * self.scale,
+            ValueKind::LinearToDb => gain_to_db(v.clamp(0.0001, 10.0)),
+            ValueKind::CrushRate => {
+                let factor = v.clamp(1.0, 32.0);
+                if factor > 1.0 {
+                    1.0 / (factor - 1.0)
+                } else {
+                    1.0
+                }
+            }
         }
     }
 }

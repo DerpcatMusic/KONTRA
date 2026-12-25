@@ -1,6 +1,6 @@
 //! SFZ text into regions: comments out, `#define` and `#include` expanded,
-//! opcodes inherited control/global → master → group → region (sfzformat.com).
-//! Nothing here knows the instrument model.
+//! `<curve>` tables parsed, opcodes inherited control/global → master → group → region
+//! (sfzformat.com). Nothing here knows the instrument model.
 
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
@@ -14,6 +14,13 @@ const MAX_INCLUDE_DEPTH: u8 = 8;
 /// How many `#include`s one document may read in all, so a file that
 /// includes another many times cannot fan out without bound.
 const MAX_INCLUDES: u16 = 256;
+/// Maximum iterative passes when expanding nested `#define` macros.
+const MAX_DEFINE_DEPTH: u8 = 16;
+/// Hard cap on one expanded line's byte length to guard against exponential
+/// macro growth (`#define $A $A$A`).
+const MAX_EXPANDED_LINE_BYTES: usize = 65_536;
+/// First custom `<curve>` index per ARIA SFZ v2 (indices `0..=6` are built-in).
+const FIRST_CUSTOM_CURVE_INDEX: u16 = 7;
 
 const SCOPE_HEADERS: [&str; 4] = ["global", "master", "group", "region"];
 
@@ -21,6 +28,8 @@ const SCOPE_HEADERS: [&str; 4] = ["global", "master", "group", "region"];
 pub(crate) struct Document {
     /// The opcodes of `<control>`.
     pub control: Opcodes,
+    /// Custom `<curve>` tables (128 points over MIDI `0..=127`), keyed by `curve_index`.
+    pub curves: BTreeMap<u16, Vec<f32>>,
     /// One per `<region>`: every opcode it inherits, its own last.
     pub regions: Vec<Opcodes>,
     /// What the text holds that is not read (feature, detail): other headers,
@@ -47,6 +56,7 @@ pub(crate) fn document(text: &str, base: &Path) -> Document {
     let mut chunks = pre.out.split('<');
     let mut doc = Document {
         control: Opcodes::new(),
+        curves: BTreeMap::new(),
         regions: Vec::new(),
         problems: pre.problems,
     };
@@ -59,12 +69,22 @@ pub(crate) fn document(text: &str, base: &Path) -> Document {
     // Scopes by level: global, master, group, region. A header replaces its
     // own level and clears every level below it.
     let mut scopes: [Opcodes; 4] = Default::default();
+    let mut next_curve_index = FIRST_CUSTOM_CURVE_INDEX;
     for chunk in chunks {
         let (name, body) = chunk.split_once('>').unwrap_or((chunk, ""));
         let ops = opcodes(body);
         let header = name.trim();
         if header == "control" {
             doc.control.extend(ops);
+            continue;
+        }
+        if header == "curve" {
+            parse_curve(
+                &ops,
+                &mut doc.curves,
+                &mut next_curve_index,
+                &mut doc.problems,
+            );
             continue;
         }
         let Some(level) = SCOPE_HEADERS.iter().position(|&h| h == header) else {
@@ -89,6 +109,86 @@ pub(crate) fn document(text: &str, base: &Path) -> Document {
         }
     }
     doc
+}
+
+/// Parses a `<curve>` header (`curve_index=N`, `v000`..`v127`) into a 128-point
+/// linearly interpolated table per SFZ v2 / ARIA (`sfzformat.com/headers/curve/`).
+fn parse_curve(
+    ops: &Opcodes,
+    curves: &mut BTreeMap<u16, Vec<f32>>,
+    next_auto: &mut u16,
+    problems: &mut Vec<(String, String)>,
+) {
+    let index = if let Some(raw_idx) = ops.get("curve_index") {
+        match raw_idx.trim().parse::<u16>() {
+            Ok(idx) if idx <= 255 => idx,
+            _ => {
+                problems.push(("curve_index".into(), raw_idx.clone()));
+                return;
+            }
+        }
+    } else {
+        while curves.contains_key(next_auto) && *next_auto < 255 {
+            *next_auto += 1;
+        }
+        let assigned = *next_auto;
+        *next_auto = next_auto.saturating_add(1);
+        assigned
+    };
+
+    if index < FIRST_CUSTOM_CURVE_INDEX {
+        problems.push((
+            "built-in curve_index".into(),
+            format!("curve {index} is reserved by ARIA (0..=6)"),
+        ));
+        return;
+    }
+
+    let mut knots: BTreeMap<usize, f32> = BTreeMap::new();
+    for (k, v) in ops {
+        if k == "curve_index" {
+            continue;
+        }
+        if let Some(rest) = k.strip_prefix('v')
+            && !rest.is_empty()
+            && rest.len() <= 3
+            && rest.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(idx) = rest.parse::<usize>()
+            && idx <= 127
+        {
+            match v.trim().parse::<f32>() {
+                Ok(val) if val.is_finite() => {
+                    knots.insert(idx, val);
+                }
+                _ => problems.push((format!("curve {k}"), v.clone())),
+            }
+        } else {
+            problems.push((format!("curve {k}"), v.clone()));
+        }
+    }
+
+    // SFZ v2 default endpoints: v000=0 and v127=1 when unspecified.
+    knots.entry(0).or_insert(0.0);
+    knots.entry(127).or_insert(1.0);
+
+    let points: Vec<(usize, f32)> = knots.into_iter().collect();
+    let mut table = vec![0.0f32; 128];
+    for pair in points.windows(2) {
+        let [(x0, y0), (x1, y1)] = *pair else {
+            continue;
+        };
+        let span = (x1 - x0) as f32;
+        for x in x0..=x1 {
+            if let Some(slot) = table.get_mut(x) {
+                *slot = if span <= 0.0 {
+                    y1
+                } else {
+                    y0 + (y1 - y0) * ((x - x0) as f32 / span)
+                };
+            }
+        }
+    }
+    curves.insert(index, table);
 }
 
 /// The `name=value` pairs of a header body. A value runs to the next `name=`
@@ -139,23 +239,91 @@ impl Preprocess {
             let trimmed = line.trim_start();
             if let Some(rest) = trimmed.strip_prefix("#define") {
                 match rest.trim().split_once(char::is_whitespace) {
-                    Some((name, value)) if name.starts_with('$') => {
-                        self.defines.push((name.into(), value.trim().into()));
-                        self.defines.sort_by_key(|(name, _)| Reverse(name.len()));
+                    Some((name, value))
+                        if name.starts_with('$')
+                            && name.len() > 1
+                            && name
+                                .bytes()
+                                .skip(1)
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'_') =>
+                    {
+                        self.set_define(name, value.trim());
                     }
                     _ => self.problems.push(("#define".into(), trimmed.into())),
                 }
             } else if let Some(rest) = trimmed.strip_prefix("#include") {
-                self.include(rest.trim().trim_matches('"'), dir, depth);
+                let expanded_inc = self.substitute(rest.trim());
+                let target = expanded_inc.trim().trim_matches('"');
+                self.include(target, dir, depth);
             } else {
-                let expanded = self
-                    .defines
-                    .iter()
-                    .fold(line.to_string(), |acc, (k, v)| acc.replace(k.as_str(), v));
+                let expanded = self.substitute(line);
                 self.out.push_str(&expanded);
                 self.out.push('\n');
             }
         }
+    }
+
+    fn set_define(&mut self, name: &str, value: &str) {
+        if let Some(existing) = self.defines.iter_mut().find(|(k, _)| k == name) {
+            existing.1 = value.to_owned();
+        } else {
+            self.defines.push((name.to_owned(), value.to_owned()));
+            self.defines.sort_by_key(|(k, _)| Reverse(k.len()));
+        }
+    }
+
+    /// Expands `#define` macros iteratively with bounded depth and output size
+    /// to prevent cycles (`$A -> $B -> $A`) or exponential blowup (`$A -> $A$A`).
+    fn substitute(&mut self, line: &str) -> String {
+        if self.defines.is_empty() || !line.contains('$') {
+            return line.to_owned();
+        }
+        let mut current = line.to_owned();
+        for pass in 0..=MAX_DEFINE_DEPTH {
+            if !current.contains('$') {
+                return current;
+            }
+            let mut next = String::with_capacity(current.len());
+            let mut pos = 0usize;
+            let mut changed = false;
+            let bytes = current.as_bytes();
+            while pos < bytes.len() {
+                if bytes.get(pos) == Some(&b'$') {
+                    let tail = current.get(pos..).unwrap_or_default();
+                    if let Some((k, v)) = self
+                        .defines
+                        .iter()
+                        .find(|(k, _)| tail.starts_with(k.as_str()))
+                    {
+                        if next.len().saturating_add(v.len()) > MAX_EXPANDED_LINE_BYTES {
+                            self.problems
+                                .push(("#define expansion limit".into(), k.clone()));
+                            return current;
+                        }
+                        next.push_str(v);
+                        pos += k.len();
+                        changed = true;
+                        continue;
+                    }
+                }
+                if let Some(ch) = current.get(pos..).and_then(|s| s.chars().next()) {
+                    next.push(ch);
+                    pos += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if !changed {
+                return next;
+            }
+            current = next;
+            if pass == MAX_DEFINE_DEPTH {
+                self.problems
+                    .push(("#define depth".into(), current.chars().take(60).collect()));
+                return current;
+            }
+        }
+        current
     }
 
     fn include(&mut self, name: &str, dir: &Path, depth: u8) {

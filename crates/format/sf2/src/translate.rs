@@ -12,7 +12,8 @@ use kontra_ir as ir;
 use crate::Error;
 use crate::gens::{self, Gens};
 use crate::laws;
-use crate::parser::{self, LEFT, OGG, RIGHT, ROM, SoundFont, ZoneRecords, malformed};
+use crate::modulators;
+use crate::parser::{self, LEFT, Modulator, OGG, RIGHT, ROM, SoundFont, ZoneRecords, malformed};
 
 /// Octaves a cutoff route's depth of 1 moves the filter: the generators' ±12000 cents.
 const CUTOFF_OCTAVES: f32 = 10.0;
@@ -54,11 +55,16 @@ struct ZoneWalk<'a> {
 }
 
 /// The preset whose header is `index` (not the terminal one) of `sf`.
-pub(crate) fn preset(sf: &SoundFont, index: usize, path: &Path) -> Result<ir::Instrument, Error> {
+pub(crate) fn preset(
+    sf: &SoundFont,
+    index: usize,
+    path: &Path,
+    bytes: Option<&[u8]>,
+) -> Result<ir::Instrument, Error> {
     let (Some(head), Some(next)) = (sf.presets.get(index), sf.presets.get(index + 1)) else {
         return Err(malformed("phdr", format!("no preset {index}")));
     };
-    let mut build = Build::new(sf, path);
+    let mut build = Build::new(sf, path, bytes);
     if sf.sm24.is_some() {
         build.notes.add(
             ir::Impact::Cosmetic,
@@ -77,7 +83,7 @@ pub(crate) fn preset(sf: &SoundFont, index: usize, path: &Path) -> Result<ir::In
             owner_name: &head.name,
             warn_inst_only: true,
         },
-        |b, inst, merged| b.instrument(inst, merged),
+        |b, inst, merged, pmods| b.instrument(inst, merged, pmods),
     )?;
     Ok(build.finish(head.name.clone()))
 }
@@ -85,6 +91,7 @@ pub(crate) fn preset(sf: &SoundFont, index: usize, path: &Path) -> Result<ir::In
 struct Build<'a> {
     sf: &'a SoundFont,
     path: &'a Path,
+    bytes: Option<&'a [u8]>,
     samples: Vec<ir::Sample>,
     /// Each sample header read so far: its index in `samples`, or `None` when unplayable.
     sample_index: HashMap<u16, Option<usize>>,
@@ -99,10 +106,11 @@ struct Build<'a> {
 }
 
 impl<'a> Build<'a> {
-    fn new(sf: &'a SoundFont, path: &'a Path) -> Self {
+    fn new(sf: &'a SoundFont, path: &'a Path, bytes: Option<&'a [u8]>) -> Self {
         Self {
             sf,
             path,
+            bytes,
             samples: Vec::new(),
             sample_index: HashMap::new(),
             groups: Vec::new(),
@@ -114,15 +122,17 @@ impl<'a> Build<'a> {
         }
     }
 
-    /// Walks preset or instrument zones: charges record budget, reports modulators,
-    /// tracks the optional index-0 global zone, and invokes `on_target` on each local zone.
+    /// Walks preset or instrument zones: charges record budget, merges zone
+    /// modulators (global + local), tracks the optional index-0 global zone,
+    /// and invokes `on_target` on each local zone.
     fn walk_zones(
         &mut self,
         zones: &[ZoneRecords<'_>],
         cfg: ZoneWalk<'_>,
-        mut on_target: impl FnMut(&mut Self, u16, &Gens) -> Result<(), Error>,
+        mut on_target: impl FnMut(&mut Self, u16, &Gens, &[Modulator]) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let mut global = Gens::default();
+        let mut global_mods: Vec<Modulator> = Vec::new();
         for (i, zone) in zones.iter().enumerate() {
             charge(
                 &mut self.record_visits,
@@ -130,7 +140,13 @@ impl<'a> Build<'a> {
                 MAX_EXPANDED_RECORDS,
                 cfg.record_unit,
             )?;
-            self.modulators(zone, cfg.level);
+            if zone.modulators_broken {
+                self.notes.add(
+                    ir::Impact::Audible,
+                    "modulator indices out of bounds",
+                    cfg.level,
+                );
+            }
             let (gens, target) = Gens::read(zone.generators, cfg.terminal, &mut self.notes);
             if cfg.warn_inst_only {
                 for g in gens.set().filter(|&g| gens::instrument_only(g)) {
@@ -142,8 +158,14 @@ impl<'a> Build<'a> {
                 }
             }
             match target {
-                Some(id) => on_target(self, id, &global.over(&gens))?,
-                None if i == 0 => global = gens,
+                Some(id) => {
+                    let merged_mods = modulators::merge_zone_mods(&global_mods, zone.modulators);
+                    on_target(self, id, &global.over(&gens), &merged_mods)?;
+                }
+                None if i == 0 => {
+                    global = gens;
+                    global_mods = modulators::merge_zone_mods(&[], zone.modulators);
+                }
                 None => self
                     .notes
                     .add(ir::Impact::Cosmetic, cfg.missing_feature, cfg.owner_name),
@@ -152,8 +174,13 @@ impl<'a> Build<'a> {
         Ok(())
     }
 
-    /// The voices of instrument `inst` under the preset generators `preset`.
-    fn instrument(&mut self, inst: u16, preset: &Gens) -> Result<(), Error> {
+    /// The voices of instrument `inst` under the preset generators `preset` and modulators `preset_mods`.
+    fn instrument(
+        &mut self,
+        inst: u16,
+        preset: &Gens,
+        preset_mods: &[Modulator],
+    ) -> Result<(), Error> {
         let sf = self.sf;
         let i = usize::from(inst);
         let real = sf.inst.len().saturating_sub(1);
@@ -180,12 +207,22 @@ impl<'a> Build<'a> {
                 owner_name: &head.name,
                 warn_inst_only: false,
             },
-            |b, sample_id, merged| b.voice(&head.name, merged, preset, sample_id),
+            |b, sample_id, merged, imods| {
+                b.voice(&head.name, merged, preset, imods, preset_mods, sample_id)
+            },
         )
     }
 
     /// One voice: instrument zone `inst` with the preset's offsets `preset`.
-    fn voice(&mut self, name: &str, inst: &Gens, preset: &Gens, id: u16) -> Result<(), Error> {
+    fn voice(
+        &mut self,
+        name: &str,
+        inst: &Gens,
+        preset: &Gens,
+        inst_mods: &[Modulator],
+        preset_mods: &[Modulator],
+        id: u16,
+    ) -> Result<(), Error> {
         let v = |g| gens::value(inst, preset, g);
         let (Some(keys), Some(velocities)) = (
             range(inst, preset, gens::KEY_RANGE),
@@ -216,7 +253,15 @@ impl<'a> Build<'a> {
             );
         }
 
-        let frames = i64::from(head.end - head.start);
+        let is_ogg = head.kind & OGG != 0;
+        let frames = if is_ogg {
+            self.samples
+                .get(sample)
+                .and_then(|s| i64::try_from(s.frames).ok())
+                .unwrap_or(i64::MAX)
+        } else {
+            i64::from(head.end - head.start)
+        };
         let offset = |fine, coarse| i64::from(v(fine)) + 32_768 * i64::from(v(coarse));
         let mut clamp = |at: i64, lo: i64| {
             let held = at.clamp(lo, frames);
@@ -231,15 +276,23 @@ impl<'a> Build<'a> {
             frames + offset(gens::END_OFFSET, gens::END_COARSE_OFFSET),
             start as i64,
         );
+        // Per SF3 spec (FluidSynth RFC), Ogg Vorbis loop_start/loop_end are already
+        // frame offsets from 0 of the decoded sample, whereas start/end are byte offsets.
+        let (base_loop_start, base_loop_end) = if is_ogg {
+            (i64::from(head.loop_start), i64::from(head.loop_end))
+        } else {
+            (
+                i64::from(head.loop_start) - i64::from(head.start),
+                i64::from(head.loop_end) - i64::from(head.start),
+            )
+        };
         let loop_start = clamp(
-            i64::from(head.loop_start) - i64::from(head.start)
-                + offset(gens::START_LOOP_OFFSET, gens::START_LOOP_COARSE_OFFSET),
+            base_loop_start + offset(gens::START_LOOP_OFFSET, gens::START_LOOP_COARSE_OFFSET),
             0,
         )
         .clamp(start, end);
         let loop_end = clamp(
-            i64::from(head.loop_end) - i64::from(head.start)
-                + offset(gens::END_LOOP_OFFSET, gens::END_LOOP_COARSE_OFFSET),
+            base_loop_end + offset(gens::END_LOOP_OFFSET, gens::END_LOOP_COARSE_OFFSET),
             0,
         )
         .clamp(start, end);
@@ -262,7 +315,7 @@ impl<'a> Build<'a> {
             _ if head.original_pitch <= 127 => head.original_pitch,
             _ => 60,
         };
-        let (settings, swing_db) = self.settings(name, &v);
+        let (settings, swing_db) = self.settings(name, &v, inst_mods, preset_mods);
         let zone = ir::Zone {
             id: self.zone_id,
             sample,
@@ -296,7 +349,20 @@ impl<'a> Build<'a> {
 
     /// The group-level settings of a voice: envelopes, oscillators, filter,
     /// routes and exclusive class; and the dB the volume LFO's swing is centred by.
-    fn settings(&mut self, name: &str, v: &impl Fn(u16) -> i32) -> (ir::Group, f32) {
+    fn settings(
+        &mut self,
+        name: &str,
+        v: &impl Fn(u16) -> i32,
+        inst_mods: &[Modulator],
+        preset_mods: &[Modulator],
+    ) -> (ir::Group, f32) {
+        let ov_vel_vol = modulators::overrides_default(inst_mods, modulators::DEF_VEL_TO_VOL);
+        let ov_vel_fc = modulators::overrides_default(inst_mods, modulators::DEF_VEL_TO_FC);
+        let ov_cc1_vib = modulators::overrides_default(inst_mods, modulators::DEF_CC1_TO_VIB);
+        let ov_pres_vib = modulators::overrides_default(inst_mods, modulators::DEF_PRESSURE_TO_VIB);
+        let (mods_need_filter, mods_need_lfo, mods_need_env) =
+            modulators::needs_resources(inst_mods, preset_mods);
+
         let vol_delay = laws::delay(v(gens::DELAY_VOL_ENV));
         let mut g = ir::Group {
             name: name.to_owned(),
@@ -320,11 +386,13 @@ impl<'a> Build<'a> {
             },
             ..ir::Group::DEFAULT
         };
-        g.mods.push(route(
-            "velocity",
-            ir::ModRoute::new(ir::Source::Velocity, ir::ParamAddr::Volume, 1.0)
-                .law(ir::RouteLaw::Gain(ir::Curve::Squared)),
-        ));
+        if !ov_vel_vol {
+            g.mods.push(route(
+                "velocity",
+                ir::ModRoute::new(ir::Source::Velocity, ir::ParamAddr::Volume, 1.0)
+                    .law(ir::RouteLaw::Gain(ir::Curve::Squared)),
+            ));
+        }
         g.mods.push(route(
             "pitch wheel",
             ir::ModRoute::new(ir::Source::PitchBend, ir::ParamAddr::Pitch, 1.0)
@@ -337,7 +405,7 @@ impl<'a> Build<'a> {
             v(gens::MOD_LFO_TO_VOLUME),
         );
         let mut swing_db = 0.0;
-        let mod_lfo = (lfo_pitch != 0 || lfo_cutoff != 0 || lfo_volume != 0)
+        let mod_lfo = (lfo_pitch != 0 || lfo_cutoff != 0 || lfo_volume != 0 || mods_need_lfo)
             .then(|| self.lfo(&mut g, v(gens::FREQ_MOD_LFO), v(gens::DELAY_MOD_LFO)));
         if let Some(lfo) = mod_lfo {
             if lfo_pitch != 0 {
@@ -354,7 +422,7 @@ impl<'a> Build<'a> {
             }
         }
 
-        // The vibrato LFO, always: the mod wheel and pressure deepen it.
+        // The vibrato LFO, always: the mod wheel and pressure deepen it unless overridden.
         let vib = self.lfo(&mut g, v(gens::FREQ_VIB_LFO), v(gens::DELAY_VIB_LFO));
         if v(gens::VIB_LFO_TO_PITCH) != 0 {
             g.mods
@@ -375,26 +443,32 @@ impl<'a> Build<'a> {
                 depth: 1.0,
             }],
         };
-        g.blends.push(ir::Blend {
-            base: 0.0,
-            terms: vec![
-                wheel(ir::Source::Controller(1)),
-                wheel(ir::Source::Pressure),
-            ],
-        });
-        g.mods.push(route(
-            "mod wheel vibrato",
-            ir::ModRoute::new(
-                ir::Source::Blend(index(g.blends.len() - 1)),
-                ir::ParamAddr::Pitch,
-                1.0,
-            )
-            .span(WHEEL_VIBRATO_CENTS / 100.0),
-        ));
+        let mut vib_terms = Vec::new();
+        if !ov_cc1_vib {
+            vib_terms.push(wheel(ir::Source::Controller(1)));
+        }
+        if !ov_pres_vib {
+            vib_terms.push(wheel(ir::Source::Pressure));
+        }
+        if !vib_terms.is_empty() {
+            g.blends.push(ir::Blend {
+                base: 0.0,
+                terms: vib_terms,
+            });
+            g.mods.push(route(
+                "mod wheel vibrato",
+                ir::ModRoute::new(
+                    ir::Source::Blend(index(g.blends.len() - 1)),
+                    ir::ParamAddr::Pitch,
+                    1.0,
+                )
+                .span(WHEEL_VIBRATO_CENTS / 100.0),
+            ));
+        }
 
         // The modulation envelope, when anything reads it.
         let (env_pitch, env_cutoff) = (v(gens::MOD_ENV_TO_PITCH), v(gens::MOD_ENV_TO_FILTER_FC));
-        let mod_env = (env_pitch != 0 || env_cutoff != 0).then(|| {
+        let mod_env = (env_pitch != 0 || env_cutoff != 0 || mods_need_env).then(|| {
             g.envelopes.push(mod_envelope(v));
             ir::Source::Envelope(index(g.envelopes.len() - 1))
         });
@@ -404,7 +478,8 @@ impl<'a> Build<'a> {
 
         // The low-pass, when it is below the top or something moves it.
         let fc = v(gens::INITIAL_FILTER_FC);
-        if fc < 13_500 || lfo_cutoff != 0 || env_cutoff != 0 {
+        let has_filter = fc < 13_500 || lfo_cutoff != 0 || env_cutoff != 0 || mods_need_filter;
+        if has_filter {
             g.inserts.push(Some(ir::Effect {
                 kind: ir::EffectKind::Filter(ir::Filter {
                     pass: ir::Pass::Low,
@@ -414,7 +489,7 @@ impl<'a> Build<'a> {
                     damping: [laws::damping(v(gens::INITIAL_FILTER_Q)); 3],
                     gain: 1.0,
                     octaves: CUTOFF_OCTAVES,
-                    q_octaves: 0.0,
+                    q_octaves: modulators::RESONANCE_Q_OCTAVES,
                     band_2v1: false,
                 }),
                 bypass: false,
@@ -429,17 +504,34 @@ impl<'a> Build<'a> {
                     g.mods.push(cutoff(label, source, cents as f32));
                 }
             }
-            // §8.4.2: velocity below 64 leaves cutoff; from 64 it falls by 2400·(1 − v/127) cents.
-            g.shapers.push(ir::Transfer {
-                source: ir::Source::Velocity,
-                table: (0..128)
-                    .map(|i| if i < 64 { 0.0 } else { 1.0 - i as f32 / 127.0 })
-                    .collect(),
-                ..ir::Transfer::default()
-            });
-            let shaped = ir::Source::Shaped(index(g.shapers.len() - 1));
-            g.mods
-                .push(cutoff("velocity cutoff", shaped, VELOCITY_CUTOFF_CENTS));
+            if !ov_vel_fc {
+                // §8.4.2: velocity below 64 leaves cutoff; from 64 it falls by 2400·(1 − v/127) cents.
+                g.shapers.push(ir::Transfer {
+                    source: ir::Source::Velocity,
+                    table: (0..128)
+                        .map(|i| if i < 64 { 0.0 } else { 1.0 - i as f32 / 127.0 })
+                        .collect(),
+                    ..ir::Transfer::default()
+                });
+                let shaped = ir::Source::Shaped(index(g.shapers.len() - 1));
+                g.mods
+                    .push(cutoff("velocity cutoff", shaped, VELOCITY_CUTOFF_CENTS));
+            }
+        }
+
+        // Custom instrument + preset modulators (SF2 2.01 §8.2 / §9.4).
+        if !inst_mods.is_empty() || !preset_mods.is_empty() {
+            let mut cx = modulators::ModEmitCx {
+                group: &mut g,
+                swing_db: &mut swing_db,
+                cutoff_octaves: CUTOFF_OCTAVES,
+                mod_lfo,
+                vib_lfo: vib,
+                mod_env,
+                has_filter,
+                notes: &mut self.notes,
+            };
+            modulators::apply_custom_modulators(inst_mods, preset_mods, &mut cx);
         }
 
         if let Ok(class @ 1..) = u16::try_from(v(gens::EXCLUSIVE_CLASS)) {
@@ -486,14 +578,70 @@ impl<'a> Build<'a> {
             .get(usize::from(id))
             .filter(|_| usize::from(id) < real)
             .ok_or_else(|| malformed("igen", format!("sample {id} of {real}")))?;
-        let words = self.sf.smpl.map_or(0, |s| s.len / 2);
+        let smpl_bytes = self.sf.smpl.map_or(0, |s| s.len);
+        let words = smpl_bytes / 2;
         let playable = if head.kind & ROM != 0 {
             self.notes.add(ir::Impact::Broken, "ROM sample", &head.name);
             None
         } else if head.kind & OGG != 0 {
-            self.notes
-                .add(ir::Impact::Broken, "SF3 compressed sample", &head.name);
-            None
+            // SF3 compressed Ogg Vorbis sample: start/end are byte offsets into `smpl`.
+            if head.start >= head.end || u64::from(head.end) > smpl_bytes {
+                self.notes.add(
+                    ir::Impact::Broken,
+                    "sample outside smpl",
+                    format!(
+                        "{} {}..{} of {smpl_bytes} bytes",
+                        head.name, head.start, head.end
+                    ),
+                );
+                None
+            } else {
+                let offset = self.sf.smpl.map_or(0, |s| s.offset) + u64::from(head.start);
+                let byte_len = u64::from(head.end - head.start);
+                let probed = if let Some(buf) = self.bytes {
+                    let s = usize::try_from(offset).ok();
+                    let e = offset
+                        .checked_add(byte_len)
+                        .and_then(|end| usize::try_from(end).ok());
+                    match (s, e) {
+                        (Some(s), Some(e)) => buf
+                            .get(s..e)
+                            .and_then(|slice| kontra_format::header::probe_bytes(slice).ok()),
+                        _ => None,
+                    }
+                } else {
+                    kontra_format::header::probe_region(self.path, offset, Some(byte_len)).ok()
+                };
+                if let Some(hdr) =
+                    probed.filter(|h| h.frames > 0 && h.channels > 0 && h.sample_rate > 0)
+                {
+                    let rate = if head.rate == 0 {
+                        hdr.sample_rate.max(MIN_PRACTICAL_RATE)
+                    } else {
+                        head.rate
+                    };
+                    let channels = u8::try_from(hdr.channels).unwrap_or(1);
+                    self.samples.push(ir::Sample {
+                        name: head.name.clone(),
+                        file: kontra_format::moved(self.path),
+                        offset,
+                        len: Some(byte_len),
+                        channels,
+                        frames: hdr.frames,
+                        rate,
+                        keystream: None,
+                        raw: None,
+                    });
+                    Some(self.samples.len() - 1)
+                } else {
+                    self.notes.add(
+                        ir::Impact::Broken,
+                        "SF3 compressed sample",
+                        format!("{}: unreadable Ogg Vorbis stream", head.name),
+                    );
+                    None
+                }
+            }
         } else if head.start >= head.end || u64::from(head.end) > words {
             self.notes.add(
                 ir::Impact::Broken,
@@ -529,29 +677,6 @@ impl<'a> Build<'a> {
         };
         self.sample_index.insert(id, playable);
         Ok(playable)
-    }
-
-    /// Reports a zone's stored modulators: the IR carries only the defaults.
-    fn modulators(&mut self, zone: &ZoneRecords<'_>, level: &str) {
-        if zone.modulators_broken {
-            self.notes.add(
-                ir::Impact::Audible,
-                "modulator indices out of bounds",
-                level,
-            );
-        }
-        for m in zone.modulators {
-            self.notes.add(
-                ir::Impact::Audible,
-                "modulator",
-                format!(
-                    "{level}: source {:#06x} → {} by {}",
-                    m.source,
-                    gens::name(m.destination),
-                    m.amount
-                ),
-            );
-        }
     }
 
     fn finish(self, name: String) -> ir::Instrument {
@@ -710,7 +835,7 @@ mod tests {
             slot: 0,
             envelopes: Vec::new(),
         };
-        let mut build = Build::new(&sf, Path::new("t.sf2"));
+        let mut build = Build::new(&sf, Path::new("t.sf2"), None);
         build.groups.push((ir::Group::DEFAULT, vec![zone]));
         let out = build.finish("t".into());
         let features: Vec<_> = out.diagnostics.iter().map(|d| d.feature.as_str()).collect();

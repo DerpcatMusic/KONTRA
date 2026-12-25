@@ -1,7 +1,7 @@
 //! Core `.dspreset` XML translation into [`kontra_ir::Instrument`] using the
 //! `kontra-format` SDK (`SamplePool`, `InstrumentBuilder`, `GroupBuilder`, `ZoneBuilder`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::Path;
 
@@ -70,6 +70,7 @@ enum LoopCrossfadeMode {
     #[default]
     Linear,
     EqualPower,
+    None,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,7 +89,13 @@ enum SilencingMode {
 const LOOP_CROSSFADE_MODES: &[(&str, LoopCrossfadeMode)] = &[
     ("linear", LoopCrossfadeMode::Linear),
     ("equal_power", LoopCrossfadeMode::EqualPower),
+    ("equalpower", LoopCrossfadeMode::EqualPower),
+    ("equal-power", LoopCrossfadeMode::EqualPower),
+    ("constant_power", LoopCrossfadeMode::EqualPower),
+    ("constantpower", LoopCrossfadeMode::EqualPower),
     ("power", LoopCrossfadeMode::EqualPower),
+    ("none", LoopCrossfadeMode::None),
+    ("off", LoopCrossfadeMode::None),
 ];
 
 const SEQ_MODES: &[(&str, SeqMode)] = &[
@@ -110,11 +117,16 @@ const SILENCING_MODES: &[(&str, SilencingMode)] = &[
     ("fast", SilencingMode::Fast),
 ];
 
-/// Maps DecentSampler tag names to [`ir::VoiceGroup`] indices.
+/// Maps DecentSampler tag names to [`ir::VoiceGroup`] indices and tracks which
+/// tags participate in polyphony/choke rules as well as all IR groups per tag.
 #[derive(Default)]
 struct TagRegistry {
     index: HashMap<String, usize>,
     voice_groups: Vec<ir::VoiceGroup>,
+    /// Tags referenced by `<tag polyphony=...>` or `silencedByTags`.
+    active_voice_tags: HashSet<String>,
+    /// All emitted IR group indices carrying each tag (supports multi-tag groups).
+    tag_groups: HashMap<String, Vec<usize>>,
 }
 
 impl TagRegistry {
@@ -130,8 +142,22 @@ impl TagRegistry {
 
     fn set_polyphony(&mut self, tag: &str, voices: u16) {
         let idx = self.intern(tag);
+        self.active_voice_tags.insert(tag.to_owned());
         if let Some(vg) = self.voice_groups.get_mut(idx) {
             vg.voices = voices;
+        }
+    }
+
+    fn mark_active_voice_tag(&mut self, tag: &str) {
+        self.active_voice_tags.insert(tag.to_owned());
+    }
+
+    fn record_group_tags(&mut self, group_idx: usize, tags: &[String]) {
+        for tag in tags {
+            let entry = self.tag_groups.entry(tag.clone()).or_default();
+            if !entry.contains(&group_idx) {
+                entry.push(group_idx);
+            }
         }
     }
 
@@ -184,6 +210,12 @@ pub(crate) fn translate(
         }
     }
 
+    // Pre-scan `silencedByTags` across `<groups>`/`<group>`/`<sample>` so multi-tag
+    // groups can prioritize voice-group-active tags over purely modulation/UI tags.
+    for &groups_node in &groups_nodes {
+        collect_silencing_tags(groups_node, &mut tags);
+    }
+
     let mut xml_group_map: Vec<Vec<usize>> = Vec::new();
     let single_groups = groups_nodes.len() == 1;
     for groups_node in groups_nodes {
@@ -234,13 +266,16 @@ pub(crate) fn translate(
     let mut target_map = TargetMap {
         group_indices: &xml_group_map,
         tag_ids: &tags.index,
+        tag_groups: &tags.tag_groups,
         promoted_filters: HashMap::new(),
     };
+    let mut master_bus: Option<ir::Bus> = None;
     {
         let mut global_inserts = std::mem::take(builder.inserts_mut());
         let mut cx = ModCx {
             groups: builder.groups_mut(),
             global_inserts: &mut global_inserts,
+            master_bus: &mut master_bus,
             targets: &mut target_map,
             notes: &mut notes,
         };
@@ -258,9 +293,23 @@ pub(crate) fn translate(
     }
 
     let mut instrument = builder.samples(assets.pool.into_samples()).build(notes);
+    if let Some(bus) = master_bus {
+        instrument.buses.push(bus);
+    }
     instrument.impulses = assets.impulses;
     instrument.diagnostics.extend(ir::validate(&instrument));
     instrument
+}
+
+fn collect_silencing_tags(node: Node<'_, '_>, tags: &mut TagRegistry) {
+    if let Some(raw) = node.attribute("silencedByTags") {
+        for tag in split_tags(raw) {
+            tags.mark_active_voice_tag(&tag);
+        }
+    }
+    for child in node.children().filter(Node::is_element) {
+        collect_silencing_tags(child, tags);
+    }
 }
 
 fn parse_tags_section(node: Node<'_, '_>, tags: &mut TagRegistry, notes: &mut Notes) {
@@ -356,10 +405,10 @@ fn translate_group(
             .unwrap_or(if lo_note == hi_note { lo_note } else { 60 });
         let lo_vel = attr_parse::<i32>(sample_node, "loVel").map_or(1, clamp_midi);
         let hi_vel = attr_parse::<i32>(sample_node, "hiVel").map_or(127, clamp_midi);
-        let start = attr_parse::<u64>(sample_node, "start")
+        let start = attr_u64_lenient(sample_node, "start")
             .unwrap_or(0)
             .min(total_frames);
-        let end = attr_parse::<u64>(sample_node, "end")
+        let end = attr_u64_lenient(sample_node, "end")
             .unwrap_or(total_frames)
             .min(total_frames);
         let zone_vol = sample_node
@@ -381,8 +430,13 @@ fn translate_group(
         let loop_mode =
             parse_loop_crossfade_mode(sample_node, notes).unwrap_or(group_cfg.loop_crossfade_mode);
         if attr_bool(sample_node, "loopEnabled").unwrap_or(group_cfg.loop_enabled) {
-            let crossfade =
-                attr_parse::<u64>(sample_node, "loopCrossfade").unwrap_or(group_cfg.loop_crossfade);
+            let raw_crossfade =
+                attr_u64_lenient(sample_node, "loopCrossfade").unwrap_or(group_cfg.loop_crossfade);
+            let crossfade = if loop_mode == LoopCrossfadeMode::None {
+                0
+            } else {
+                raw_crossfade
+            };
             if crossfade > 0 && loop_mode == LoopCrossfadeMode::EqualPower {
                 notes.add(
                     ir::Impact::Cosmetic,
@@ -390,8 +444,8 @@ fn translate_group(
                     "carried as linear loop crossfade",
                 );
             }
-            let explicit_start = attr_parse::<u64>(sample_node, "loopStart");
-            let explicit_end = attr_parse::<u64>(sample_node, "loopEnd");
+            let explicit_start = attr_u64_lenient(sample_node, "loopStart");
+            let explicit_end = attr_u64_lenient(sample_node, "loopEnd");
             if explicit_start.is_none() && explicit_end.is_none() && !embedded_loops.is_empty() {
                 let loops = embedded_loops
                     .iter()
@@ -441,11 +495,15 @@ fn translate_group(
             tags,
             notes,
         );
-        emitted_indices.push(builder.push_group(ir_group));
+        let idx = builder.push_group(ir_group);
+        tags.record_group_tags(idx, &group_cfg.tags);
+        emitted_indices.push(idx);
     }
     for (cfg, zone) in split_groups {
         let ir_group = build_ir_group(&group_name, &cfg, &group_effects, vec![zone], tags, notes);
-        emitted_indices.push(builder.push_group(ir_group));
+        let idx = builder.push_group(ir_group);
+        tags.record_group_tags(idx, &cfg.tags);
+        emitted_indices.push(idx);
     }
     emitted_indices
 }
@@ -495,23 +553,36 @@ fn build_ir_group(
     }
 
     // Voice-group tags and choke rules.
+    // All tags are recorded in `tags.tag_groups` for `level="tag"` modulation bindings.
+    // For the single `ir::Group::voice_group` slot, prioritize tags with polyphony/choke rules.
     if let Some(first_tag) = cfg.tags.first() {
-        let vg_idx = tags.intern(first_tag);
-        tags.apply_silencing_mode(vg_idx, cfg.silencing_mode);
-        gb = gb.voice_group(Some(vg_idx));
-        if cfg.tags.len() > 1 {
-            notes.add(ir::Impact::Audible, "multiple tags", cfg.tags.join(","));
+        let mut active_matches = Vec::new();
+        for tag in &cfg.tags {
+            let vg_idx = tags.intern(tag);
+            if tags.active_voice_tags.contains(tag) {
+                active_matches.push((tag.as_str(), vg_idx));
+            }
+        }
+        let chosen_vg = active_matches
+            .first()
+            .map(|&(_, idx)| idx)
+            .unwrap_or_else(|| tags.intern(first_tag));
+        tags.apply_silencing_mode(chosen_vg, cfg.silencing_mode);
+        gb = gb.voice_group(Some(chosen_vg));
+        if active_matches.len() > 1 {
+            let names: Vec<&str> = active_matches.iter().map(|&(n, _)| n).collect();
+            notes.add(ir::Impact::Audible, "multiple tags", names.join(","));
         }
     }
-    if let Some(first_choke) = cfg.silenced_by_tags.first() {
-        gb = gb.off_by(vec![tags.intern(first_choke)]);
-        if cfg.silenced_by_tags.len() > 1 {
-            notes.add(
-                ir::Impact::Audible,
-                "multiple silencedByTags",
-                cfg.silenced_by_tags.join(","),
-            );
+    if !cfg.silenced_by_tags.is_empty() {
+        let mut chokes: Vec<usize> = Vec::with_capacity(cfg.silenced_by_tags.len());
+        for tag in &cfg.silenced_by_tags {
+            let vg_idx = tags.intern(tag);
+            if !chokes.contains(&vg_idx) {
+                chokes.push(vg_idx);
+            }
         }
+        gb = gb.off_by(chokes);
     }
 
     for zone in zones {
@@ -557,7 +628,7 @@ fn apply_inherited(cfg: &mut Inherited, node: Node<'_, '_>, notes: &mut Notes) {
     if let Some(loop_enabled) = attr_bool(node, "loopEnabled") {
         cfg.loop_enabled = loop_enabled;
     }
-    if let Some(xfade) = attr_parse::<u64>(node, "loopCrossfade") {
+    if let Some(xfade) = attr_u64_lenient(node, "loopCrossfade") {
         cfg.loop_crossfade = xfade;
     }
     if let Some(mode) = parse_loop_crossfade_mode(node, notes) {
@@ -641,4 +712,249 @@ fn split_tags(raw: &str) -> Vec<String> {
 
 fn attr_f64(node: Node<'_, '_>, name: &str) -> Option<f64> {
     attr_parse::<f64>(node, name).filter(|v| v.is_finite())
+}
+
+/// Parses a non-negative integer frame attribute, accepting floating-point strings like `"512.0"`.
+fn attr_u64_lenient(node: Node<'_, '_>, name: &str) -> Option<u64> {
+    if let Some(v) = attr_parse::<u64>(node, name) {
+        return Some(v);
+    }
+    attr_f64(node, name)
+        .filter(|&v| v >= 0.0)
+        .map(|v| v.round() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+    use std::path::Path;
+
+    use kontra_format::header::AudioHeader;
+    use kontra_ir as ir;
+
+    fn parse_xml(xml: &str) -> ir::Instrument {
+        let doc = roxmltree::Document::parse(xml).unwrap();
+        let probe = |_p: &Path| {
+            Ok(AudioHeader {
+                sample_rate: 48_000,
+                channels: 2,
+                frames: 48_000,
+                loops: Vec::new(),
+            })
+        };
+        super::translate(doc.root_element(), Path::new("/tmp"), &probe)
+    }
+
+    #[test]
+    fn multi_tag_groups_route_all_chokes_and_tag_bindings() {
+        let xml = r#"
+<DecentSampler>
+  <tags>
+    <tag name="hihat_open" polyphony="1"/>
+  </tags>
+  <groups>
+    <group name="OpenHat" tags="cymbal,hihat_open" silencedByTags="hihat_closed,hihat_pedal">
+      <sample path="open.wav" rootNote="46"/>
+    </group>
+    <group name="ClosedHat" tags="cymbal,hihat_closed">
+      <sample path="closed.wav" rootNote="42"/>
+    </group>
+    <group name="PedalHat" tags="hihat_pedal">
+      <sample path="pedal.wav" rootNote="44"/>
+    </group>
+  </groups>
+  <midi>
+    <cc number="1">
+      <binding level="tag" tags="cymbal" parameter="AMP_VOLUME" translationOutputMin="0" translationOutputMax="1"/>
+    </cc>
+    <cc number="11">
+      <binding level="tag" tags="hihat_open,hihat_pedal" parameter="PAN" translationOutputMin="-50" translationOutputMax="50"/>
+    </cc>
+  </midi>
+</DecentSampler>"#;
+        let inst = parse_xml(xml);
+        assert!(
+            !inst
+                .diagnostics
+                .iter()
+                .any(|d| d.feature == "multiple tags" || d.feature == "multiple silencedByTags"),
+            "unexpected tag diagnostics: {:?}",
+            inst.diagnostics
+        );
+        // OpenHat should be silenced by BOTH hihat_closed and hihat_pedal.
+        assert_eq!(inst.groups[0].off_by.len(), 2);
+        // OpenHat should prioritize active voice-group tag `hihat_open` (polyphony 1) over non-VG tag `cymbal`.
+        let open_vg = inst.groups[0].voice_group.unwrap();
+        assert_eq!(inst.voice_groups[open_vg].voices, 1);
+
+        // CC1 `tags="cymbal"` hits both OpenHat (0) and ClosedHat (1), not PedalHat (2).
+        assert!(
+            inst.groups[0]
+                .mods
+                .iter()
+                .any(|m| m.name == "cc1:AMP_VOLUME")
+        );
+        assert!(
+            inst.groups[1]
+                .mods
+                .iter()
+                .any(|m| m.name == "cc1:AMP_VOLUME")
+        );
+        assert!(
+            !inst.groups[2]
+                .mods
+                .iter()
+                .any(|m| m.name == "cc1:AMP_VOLUME")
+        );
+
+        // CC11 `tags="hihat_open,hihat_pedal"` hits OpenHat (0) and PedalHat (2).
+        assert!(inst.groups[0].mods.iter().any(|m| m.name == "cc11:PAN"));
+        assert!(!inst.groups[1].mods.iter().any(|m| m.name == "cc11:PAN"));
+        assert!(inst.groups[2].mods.iter().any(|m| m.name == "cc11:PAN"));
+    }
+
+    #[test]
+    fn loop_crossfade_mode_aliases_and_float_frame_values() {
+        let xml = r#"
+<DecentSampler>
+  <groups>
+    <group name="A" loopEnabled="true" loopCrossfade="512.0" loopCrossfadeMode="equalpower">
+      <sample path="a.wav" start="10.0" end="20000.0" loopStart="100.0" loopEnd="15000.0"/>
+    </group>
+    <group name="B" loopEnabled="true" loopCrossfade="512" loopCrossfadeMode="none">
+      <sample path="b.wav" loopStart="100" loopEnd="15000"/>
+    </group>
+  </groups>
+</DecentSampler>"#;
+        let inst = parse_xml(xml);
+        assert!(
+            !inst
+                .diagnostics
+                .iter()
+                .any(|d| d.feature == "loopCrossfadeMode"),
+            "aliases should not emit unknown loopCrossfadeMode: {:?}",
+            inst.diagnostics
+        );
+        assert_eq!(inst.groups[0].zones[0].start, 10);
+        assert_eq!(inst.groups[0].zones[0].end, 20_000);
+        assert_eq!(inst.groups[0].zones[0].loops[0].start, 100);
+        assert_eq!(inst.groups[0].zones[0].loops[0].end, 15_000);
+        assert_eq!(inst.groups[0].zones[0].loops[0].crossfade, 512);
+        // Mode "none" clears loop crossfade.
+        assert_eq!(inst.groups[1].zones[0].loops[0].crossfade, 0);
+    }
+
+    #[test]
+    fn env_filter_q_table_and_bus_global_effect_bindings() {
+        let xml = r#"
+<DecentSampler>
+  <groups>
+    <group name="Lead">
+      <effects>
+        <effect type="lowpass" frequency="4000" resonance="0.7"/>
+        <effect type="bit_crusher" bitDepth="16" sampleRateReduction="1"/>
+      </effects>
+      <sample path="lead.wav" rootNote="60"/>
+    </group>
+  </groups>
+  <effects>
+    <effect type="reverb" roomSize="0.5" damping="0.3" wetLevel="0.2" dryLevel="0.8"/>
+    <effect type="delay" delayTime="0.3" feedback="0.4" wetLevel="0.2"/>
+    <effect type="phaser" modRate="0.5" modDepth="0.3" feedback="0.4"/>
+    <effect type="compressor" threshold="-12" ratio="4" attack="5" release="100"/>
+  </effects>
+  <midi>
+    <cc number="73"><binding level="group" position="0" parameter="ENV_ATTACK" translationOutputMin="0.01" translationOutputMax="2.0"/></cc>
+    <cc number="72"><binding level="group" position="0" parameter="ENV_RELEASE" translationOutputMin="0.05" translationOutputMax="3.0"/></cc>
+    <cc number="71"><binding level="group" position="0" effectIndex="0" parameter="FX_FILTER_RESONANCE" translationOutputMin="0.7" translationOutputMax="5.6"/></cc>
+    <cc number="74"><binding level="group" position="0" effectIndex="0" parameter="FX_CUTOFF" translation="table" translationTable="0,200;0.5,1000;1,12000"/></cc>
+    <cc number="75"><binding level="group" position="0" effectIndex="1" parameter="FX_SAMPLE_RATE_REDUCTION" translationOutputMin="1" translationOutputMax="16"/></cc>
+    <cc number="91"><binding level="instrument" effectIndex="0" parameter="FX_REVERB_WET_LEVEL" translationOutputMin="0" translationOutputMax="1"/></cc>
+    <cc number="92"><binding level="instrument" effectIndex="0" parameter="FX_REVERB_ROOM_SIZE" translationOutputMin="0" translationOutputMax="1"/></cc>
+    <cc number="93"><binding level="instrument" effectIndex="1" parameter="FX_DELAY_TIME" translationOutputMin="0.1" translationOutputMax="1.0"/></cc>
+    <cc number="94"><binding level="instrument" effectIndex="2" parameter="FX_MOD_DEPTH" translationOutputMin="0" translationOutputMax="1"/></cc>
+    <cc number="95"><binding level="instrument" effectIndex="3" parameter="FX_COMPRESSOR_THRESHOLD" translationOutputMin="-40" translationOutputMax="-6"/></cc>
+  </midi>
+</DecentSampler>"#;
+        let inst = parse_xml(xml);
+        assert!(
+            inst.diagnostics.is_empty(),
+            "expected zero diagnostics on valid bindings & IR validation, got: {:?}",
+            inst.diagnostics
+        );
+        let g = &inst.groups[0];
+        assert!(g.mods.iter().any(|m| {
+            m.route.target
+                == ir::ParamAddr::EnvelopeStage {
+                    envelope: None,
+                    stage: ir::EnvStage::Attack,
+                }
+        }));
+        assert!(g.mods.iter().any(|m| {
+            m.route.target
+                == ir::ParamAddr::EnvelopeStage {
+                    envelope: None,
+                    stage: ir::EnvStage::Release,
+                }
+        }));
+        assert!(
+            g.mods
+                .iter()
+                .any(|m| m.route.target == ir::ParamAddr::FilterResonance { insert: 0 })
+        );
+        let cutoff = g
+            .mods
+            .iter()
+            .find(|m| m.route.target == ir::ParamAddr::FilterCutoff { insert: 0 })
+            .unwrap();
+        assert!(matches!(cutoff.route.source, ir::Source::Shaped(_)));
+        assert!(g.mods.iter().any(|m| {
+            m.route.target
+                == ir::ParamAddr::EffectParam {
+                    insert: 1,
+                    param: ir::EffectParam::CrushRate,
+                }
+        }));
+
+        // Global effects moved onto master bus with 5 bus modulation routes.
+        assert_eq!(inst.buses.len(), 1);
+        assert!(inst.inserts.is_empty());
+        assert_eq!(inst.buses[0].mods.len(), 5);
+        assert!(inst.buses[0].mods.iter().any(|r| {
+            r.target
+                == ir::ParamAddr::EffectParam {
+                    insert: 0,
+                    param: ir::EffectParam::Output,
+                }
+        }));
+        assert!(inst.buses[0].mods.iter().any(|r| {
+            r.target
+                == ir::ParamAddr::EffectParam {
+                    insert: 0,
+                    param: ir::EffectParam::ReverbSeconds,
+                }
+        }));
+        assert!(inst.buses[0].mods.iter().any(|r| {
+            r.target
+                == ir::ParamAddr::EffectParam {
+                    insert: 1,
+                    param: ir::EffectParam::DelayMs,
+                }
+        }));
+        assert!(inst.buses[0].mods.iter().any(|r| {
+            r.target
+                == ir::ParamAddr::EffectParam {
+                    insert: 2,
+                    param: ir::EffectParam::PhaserExponent,
+                }
+        }));
+        assert!(inst.buses[0].mods.iter().any(|r| {
+            r.target
+                == ir::ParamAddr::EffectParam {
+                    insert: 3,
+                    param: ir::EffectParam::CompressorThreshold,
+                }
+        }));
+    }
 }

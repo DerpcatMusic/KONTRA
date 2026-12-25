@@ -1,10 +1,26 @@
 //! SFZ value laws (sfzformat.com): units, defaults and the shapes the IR can
 //! carry. Pure functions; `translate` calls them.
 
+use std::f32::consts::FRAC_PI_2;
+use std::f64::consts::LN_2;
 use std::ops::RangeInclusive;
 
 use kontra_ir as ir;
 use kontra_law::common::DB_GAIN;
+
+/// Octaves a [`ir::ParamAddr::FilterCutoff`] route of depth 1 moves the filter
+/// (±12000 cents = ±10 octaves, matching `fileg_depth` and `cutoff_oncc*`).
+pub const CUTOFF_OCTAVES: f32 = 10.0;
+
+/// Octaves of Q a [`ir::ParamAddr::FilterResonance`] route of depth 1 moves
+/// the filter (~48 dB range at 6.0206 dB per octave of Q).
+pub const RESONANCE_Q_OCTAVES: f32 = 8.0;
+
+/// Decibels per octave of filter Q (`20 * log10(2)`).
+const DB_PER_Q_OCTAVE: f64 = 6.020_599_913_279_624;
+
+/// Default SFZ 3-band EQ center frequencies in Hz (`eq1_freq`, `eq2_freq`, `eq3_freq`).
+pub const EQ_DEFAULT_HZ: [f64; 3] = [50.0, 500.0, 5_000.0];
 
 /// The amplitude envelope a region gets without `ampeg_*`: attack, hold and
 /// decay 0, sustain 100 %, release 1 ms.
@@ -56,7 +72,7 @@ pub fn seconds(value: f64) -> f32 {
     value.max(0.0) as f32
 }
 
-/// `ampeg_sustain` is a percentage.
+/// `ampeg_sustain` / `pitcheg_sustain` / `fileg_sustain` is a percentage.
 pub fn sustain(percent: f64) -> f32 {
     (percent / 100.0).clamp(0.0, 1.0) as f32
 }
@@ -99,6 +115,15 @@ pub fn trigger(name: &str) -> Option<ir::Trigger> {
     })
 }
 
+/// `sustain_sw` (`on` / `off`).
+pub fn sustain_sw(name: &str) -> Option<bool> {
+    match name {
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => None,
+    }
+}
+
 /// `rt_decay` (sfzformat.com): release-trigger attenuation in dB per second
 /// the key was held (`0..=200`).
 pub fn rt_decay(db_per_sec: f64) -> f32 {
@@ -135,8 +160,8 @@ pub fn voice_filter((pass, stages): (ir::Pass, u8), hz: f64, k: f64) -> ir::Filt
         ladder: None,
         damping: [k; 3],
         gain: if pass == ir::Pass::Band { k } else { 1.0 },
-        octaves: 0.0,
-        q_octaves: 0.0,
+        octaves: CUTOFF_OCTAVES,
+        q_octaves: RESONANCE_Q_OCTAVES,
         band_2v1: false,
     }
 }
@@ -145,6 +170,55 @@ pub fn voice_filter((pass, stages): (ir::Pass, u8), hz: f64, k: f64) -> ir::Filt
 /// 0.707 (sfzformat.com: resonance is dB above flat, default 0).
 pub fn damping(resonance_db: f64) -> f64 {
     1.0 / DB_GAIN.eval_unclamped_f64(resonance_db).max(0.707)
+}
+
+/// Cutoff modulation in cents converted to `FilterCutoff` route depth.
+pub fn cutoff_cents_depth(cents: f64) -> f32 {
+    ((cents / 1200.0) as f32) / CUTOFF_OCTAVES
+}
+
+/// Resonance modulation in dB converted to `FilterResonance` route depth.
+pub fn resonance_db_depth(db: f64) -> f32 {
+    ((db / DB_PER_Q_OCTAVE) as f32) / RESONANCE_Q_OCTAVES
+}
+
+/// Converts SFZ `eqN_bw` (bandwidth in octaves, `0.001..=4.0`) to peaking-filter Q
+/// using the Audio EQ Cookbook exact relation `Q = 1 / (2 · sinh(ln(2)/2 · BW))`.
+pub fn bw_to_q(bw_octaves: f64) -> f32 {
+    let bw = bw_octaves.clamp(0.001, 4.0);
+    (1.0 / (2.0 * (0.5 * LN_2 * bw).sinh())).clamp(0.1, 100.0) as f32
+}
+
+/// SFZ v2 / ARIA `lfoN_wave` waveform selector (`sfzformat.com/opcodes/lfoN_wave/`).
+pub fn lfo_wave(code: i32) -> Option<ir::Wave> {
+    Some(match code {
+        -1 | 12 => ir::Wave::Random,
+        0 => ir::Wave::Triangle,
+        1 => ir::Wave::Sine,
+        2 => ir::Wave::Square { width: 0.75 },
+        3 => ir::Wave::Square { width: 0.5 },
+        4 => ir::Wave::Square { width: 0.25 },
+        5 => ir::Wave::Square { width: 0.125 },
+        6 => ir::Wave::Ramp,
+        7 => ir::Wave::Saw,
+        _ => return None,
+    })
+}
+
+/// ARIA built-in `<curve>` tables `0..=6` (`sfzformat.com/headers/curve/`).
+pub fn builtin_curve(index: u16) -> Option<Vec<f32>> {
+    let sample =
+        |f: fn(f32) -> f32| -> Vec<f32> { (0..128).map(|i| f(i as f32 / 127.0)).collect() };
+    Some(match index {
+        0 => sample(|t| t),
+        1 => sample(|t| 2.0 * t - 1.0),
+        2 => sample(|t| 1.0 - t),
+        3 => sample(|t| 1.0 - 2.0 * t),
+        4 => sample(|t| t * t),
+        5 => sample(|t| (FRAC_PI_2 * t).sin()),
+        6 => sample(|t| (FRAC_PI_2 * t).cos()),
+        _ => return None,
+    })
 }
 
 /// A key or velocity range with its crossfades. `xfin_lo*` fades in up to

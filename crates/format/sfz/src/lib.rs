@@ -3,6 +3,7 @@
 //! says that the IR cannot carry is an [`ir::Diagnostic`].
 
 mod laws;
+mod mods;
 mod parse;
 mod translate;
 
