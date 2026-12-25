@@ -454,29 +454,29 @@ pub(super) fn caption(w: &model::Widget) -> String {
         let title = if w.hide.title { "" } else { w.text.trim() };
         return format!("{title} {}", readout(w)).trim().to_owned();
     }
+    if let Kind::Menu { items } = &w.kind {
+        let at = match w.value {
+            Some(model::Value::Integer(v)) => v,
+            _ => w.initial_value as i32,
+        };
+        let text = items
+            .iter()
+            .find(|i| i.value == at)
+            .map(|i| i.text.as_str());
+        // A sub-menu's item names its leaf, as UVI's closed menu does
+        // (Augmented Orchestra's IRs are "Spaces/Church/04 Chapelle").
+        let text = match (text, &w.menu_hierarchy) {
+            (Some(t), Some(_)) => t.rsplit('/').next(),
+            (t, None) => t,
+            (None, Some(_)) => None,
+        };
+        return text.map_or(String::new(), str::to_owned);
+    }
     if w.hide.title {
         return String::new();
     }
     match &w.kind {
         Kind::Label | Kind::Button { .. } | Kind::Switch | Kind::TextEdit => w.text.clone(),
-        Kind::Menu { items } => {
-            let at = match w.value {
-                Some(model::Value::Integer(v)) => v,
-                _ => w.initial_value as i32,
-            };
-            let text = items
-                .iter()
-                .find(|i| i.value == at)
-                .map(|i| i.text.as_str());
-            // A sub-menu's item names its leaf, as UVI's closed menu does
-            // (Augmented Orchestra's IRs are "Spaces/Church/04 Chapelle").
-            let text = match (text, &w.menu_hierarchy) {
-                (Some(t), Some(_)) => t.rsplit('/').next(),
-                (t, None) => t,
-                (None, Some(_)) => None,
-            };
-            text.map_or(String::new(), str::to_owned)
-        }
         _ => String::new(),
     }
 }
@@ -540,11 +540,17 @@ pub(super) fn text_insets(
             && !widget.images.is_empty()
             && style.is_some_and(|s| s.align != model::Align::Center);
         match widget.kind {
-            model::Kind::Menu { .. } if !kontakt_pictured_edge_aligned => (
-                f64::from(policy.menu_inset[0]) * scale,
-                f64::from(policy.menu_inset[1]) * scale
-                    + height * f64::from(policy.menu_arrow_height_factor),
-            ),
+            model::Kind::Menu { .. } if !kontakt_pictured_edge_aligned => {
+                let arrow_reserve = if widget.menu_arrow {
+                    height * f64::from(policy.menu_arrow_height_factor)
+                } else {
+                    0.0
+                };
+                (
+                    f64::from(policy.menu_inset[0]) * scale,
+                    f64::from(policy.menu_inset[1]) * scale + arrow_reserve,
+                )
+            }
             model::Kind::Label => (
                 f64::from(policy.label_inset[0]) * scale,
                 f64::from(policy.label_inset[1]) * scale,
@@ -873,6 +879,53 @@ mod tests {
         assert!(t.line >= t.size * 1.25);
         let k = text("Mode", None, &w, (20., 1., 1.), &model::TextPolicy::KONTAKT);
         assert_eq!(k.inset, (2., 2.));
+
+        let mut no_arrow = w.clone();
+        no_arrow.menu_arrow = false;
+        let t_no_arrow = text(
+            "Mode",
+            None,
+            &no_arrow,
+            (20., 1., 1.),
+            &model::TextPolicy::FALCON_LUA,
+        );
+        assert_eq!(
+            t_no_arrow.inset,
+            (6., 1.),
+            "hidden menu arrow must not reserve arrow width on the right"
+        );
+    }
+
+    #[test]
+    fn menu_caption_ignores_hide_title_for_flat_and_hierarchical_items() {
+        let mut w = model::Widget::new(
+            "HarmonizerScaleMenu",
+            PageRef(0),
+            model::Rect::new(0, 0, 74, 12),
+            model::Kind::Menu {
+                items: vec![
+                    model::MenuItem {
+                        text: "Chromatic".into(),
+                        value: 1,
+                        visible: true,
+                    },
+                    model::MenuItem {
+                        text: "Spaces/Church/04 Chapelle".into(),
+                        value: 2,
+                        visible: true,
+                    },
+                ],
+            },
+        );
+        w.hide.title = true;
+        w.value = Some(model::Value::Integer(1));
+        assert_eq!(caption(&w), "Chromatic");
+
+        w.value = Some(model::Value::Integer(2));
+        if let model::Kind::Menu { items } = &w.kind {
+            w.menu_hierarchy = model::menu_hierarchy(items).ok();
+        }
+        assert_eq!(caption(&w), "04 Chapelle");
     }
 
     /// A page that shows rows above its y 0 draws a label placed there

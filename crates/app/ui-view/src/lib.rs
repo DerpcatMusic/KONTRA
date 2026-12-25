@@ -3,8 +3,8 @@
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock};
 
 use kontra_design::{a11y_button, place_at, srgb, srgba};
 use kontra_ui_model::{self as model, Interface, Kind, PageRef, Presentation, Role};
@@ -37,6 +37,11 @@ const METER_LIGHT: f64 = 3.;
 const METER_STRIPE: u32 = 0x5E_5E5E;
 
 static BUILT: AtomicUsize = AtomicUsize::new(0);
+static NOTO_FACE: LazyLock<Option<Font>> = LazyLock::new(|| Font::new(NOTO_SANS).ok());
+
+pub(crate) fn noto_face() -> Option<morf::Font> {
+    NOTO_FACE.as_ref().map(Font::morf)
+}
 
 /// One channel of a meter as it shows (normal + inverted ballistics).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -1937,8 +1942,10 @@ pub fn readout(w: &model::Widget) -> String {
         Kind::ValueEdit { display, .. } if display.ratio == 0. => {
             kontra_design::note_name(w.number().clamp(0., 127.) as u8)
         }
-        Kind::Knob { display, .. } | Kind::ValueEdit { display, .. } => {
-            display.format_value(w.number(), true)
+        Kind::Knob { range, display, .. } | Kind::ValueEdit { range, display, .. } => {
+            let integer = matches!(w.value, Some(model::Value::Integer(_)))
+                || range.step.is_some_and(|s| s >= 1.0 && s.fract() == 0.0);
+            display.format_value(w.number(), integer)
         }
         _ => String::new(),
     }
@@ -2048,7 +2055,8 @@ fn words_el(
     let ink = geometry.color.map_or(srgb(1., 1., 1.), color);
     let justify = justify_for(geometry.align);
     let room = (width - inset.0 - inset.1).max(0.);
-    let styled_text = |s: &str, sz: f64| {
+    let face = font.or(NOTO_FACE.as_ref());
+    let styled_text_axes = |s: &str, sz: f64, wdth: Option<f32>| {
         let el = morf_kit::ink_text(
             &kontra_design::kit(),
             s.to_owned(),
@@ -2057,15 +2065,17 @@ fn words_el(
             ink,
         )
         .text_size(sz);
-        let el = match wght {
-            Some(v) => el.axes(&[("wght", v)]),
-            None => el,
+        let weight = wght.unwrap_or(400.0);
+        let el = match wdth {
+            Some(d) => el.axes(&[("wght", weight), ("wdth", d)]),
+            None => el.axes(&[("wght", weight)]),
         };
-        match font {
+        match face {
             Some(font) => el.font(font.morf()),
             None => el,
         }
     };
+    let styled_text = |s: &str, sz: f64| styled_text_axes(s, sz, None);
     if geometry.multiline {
         let lines: Vec<El> = words
             .split('\n')
@@ -2085,31 +2095,15 @@ fn words_el(
         return clipped(lines, width, height);
     }
     if let model::TextFit::Squash { min_scale } = policy.fit
-        && let Some((f, sx)) = font
+        && let Some((f, sx)) = face
             .and_then(|f| Some((f, room / kontra_ui_pictures::line_width(f, words, size)?)))
             .filter(|&(_, sx)| (f64::from(min_scale)..1.).contains(&sx))
     {
         let condensed = kontra_ui_pictures::has_width_axis(f);
         let (inner, baseline_dy) = if condensed {
             let wdth = (sx * 100.0).clamp(50.0, 100.0) as f32;
-            let mut axes: Vec<(&str, f32)> = Vec::with_capacity(2);
-            if let Some(v) = wght {
-                axes.push(("wght", v));
-            }
-            axes.push(("wdth", wdth));
             (
-                morf_kit::ink_text(
-                    &kontra_design::kit(),
-                    words.to_owned(),
-                    morf_kit::Type::Caption,
-                    morf_kit::Face::Body,
-                    ink,
-                )
-                .text_size(size)
-                .axes(&axes)
-                .font(f.morf())
-                .lines(1)
-                .min_w(0.),
+                styled_text_axes(words, size, Some(wdth)).lines(1).min_w(0.),
                 0.0,
             )
         } else {
@@ -2134,10 +2128,13 @@ fn words_el(
         (styled_text(words, size).lines(1).min_w(0.), line)
     } else {
         let small = size * px < TEXT_FLOOR;
+        // OpenType fonts like Noto Sans report line height ~1.36*size; ensure
+        // `fits()` has enough vertical headroom so it only steps down for
+        // horizontal overflow, never rejecting `1.0x` on font ascent+descent.
         let line_h = if small {
-            line.max(grown(size) * 1.25)
+            line.max(grown(size) * 1.4)
         } else {
-            line
+            line.max(size * 1.4)
         };
         let mut steps = Vec::new();
         if small {
@@ -2147,9 +2144,23 @@ fn words_el(
             styled_text(words, size),
             styled_text(words, size * 0.9),
             styled_text(words, size * 0.8),
-            styled_text(words, size * 0.75).lines(1).min_w(0.),
         ]);
-        (fits(steps).h(line_h), line_h)
+        if face.is_some_and(kontra_ui_pictures::has_width_axis) {
+            steps.extend([
+                styled_text_axes(words, size * 0.85, Some(78.0)),
+                styled_text_axes(words, size * 0.75, Some(70.0)),
+            ]);
+        }
+        steps.push(styled_text(words, size * 0.75).lines(1).min_w(0.));
+        // Do NOT force `.h(line_h)` on `fits(steps)`: `fits` lays out its chosen
+        // child at `y = 0` inside itself, so expanding `fits` to `line_h` defeats
+        // `row.align(Align::Center)` and pins tall/tight UVI NumBox text to the top.
+        (fits(steps), line_h)
+    };
+    let top_y = if top > 0. {
+        top - (line_h - line) / 2.
+    } else {
+        top
     };
     let el = place_at(
         row([inner])
@@ -2158,7 +2169,7 @@ fn words_el(
             .w(room)
             .h(line_h),
         inset.0 as f32,
-        top as f32,
+        top_y as f32,
     );
     clipped(vec![el], width, height)
 }

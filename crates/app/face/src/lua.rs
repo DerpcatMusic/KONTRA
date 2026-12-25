@@ -510,9 +510,12 @@ fn widget(
     out.menu_arrow = prop(w, "displayArrow") != Some("false");
     out.intercepts_mouse = prop(w, "interceptsMouseClicks") != Some("false");
     out.activate_on_press = prop(w, "triggeredOnMouseDown") == Some("true");
+    let is_numbox = matches!(w.kind.as_str(), "NumBox" | "ParamNumBox");
     out.hide = ui::Parts {
         background: false,
-        value: prop(w, "showValue") == Some("false"),
+        // `NumBox`/`ParamNumBox` IS a value readout; UVI's `showValue = false`
+        // suppresses secondary readouts on knobs/sliders, never a NumBox's own value.
+        value: !is_numbox && prop(w, "showValue") == Some("false"),
         title: prop(w, "showLabel") == Some("false"),
         unit: false,
     };
@@ -985,8 +988,24 @@ pub fn apply_widget(tree: &mut ui::Interface, n: usize, src: &Widget) -> bool {
         w.enabled = src.enabled;
         changed = true;
     }
-    if (w.opacity - new_alpha).abs() > 1e-6 {
+    if w.opacity != new_alpha && (w.opacity - new_alpha).abs() > 1e-6 {
         w.opacity = new_alpha;
+        changed = true;
+    }
+    let is_numbox = matches!(src.kind.as_str(), "NumBox" | "ParamNumBox");
+    let new_hide_value = !is_numbox && prop(src, "showValue") == Some("false");
+    let new_hide_title = prop(src, "showLabel") == Some("false");
+    if w.hide.value != new_hide_value {
+        w.hide.value = new_hide_value;
+        changed = true;
+    }
+    if w.hide.title != new_hide_title {
+        w.hide.title = new_hide_title;
+        changed = true;
+    }
+    let new_menu_arrow = prop(src, "displayArrow") != Some("false");
+    if w.menu_arrow != new_menu_arrow {
+        w.menu_arrow = new_menu_arrow;
         changed = true;
     }
 
@@ -1002,9 +1021,11 @@ pub fn apply_widget(tree: &mut ui::Interface, n: usize, src: &Widget) -> bool {
                 .collect();
             if *items != now {
                 *items = now;
-                if prop(src, "hierarchical") == Some("true") {
-                    w.menu_hierarchy = ui::menu_hierarchy(items).ok();
-                }
+                w.menu_hierarchy = if prop(src, "hierarchical") == Some("true") {
+                    ui::menu_hierarchy(items).ok()
+                } else {
+                    None
+                };
                 changed = true;
             }
         }
@@ -1092,11 +1113,6 @@ pub fn apply_widget(tree: &mut ui::Interface, n: usize, src: &Widget) -> bool {
         changed = true;
     }
 
-    let new_intercepts = prop(src, "interceptsMouseClicks") != Some("false");
-    if w.intercepts_mouse != new_intercepts {
-        w.intercepts_mouse = new_intercepts;
-        changed = true;
-    }
     let new_press = prop(src, "triggeredOnMouseDown") == Some("true");
     if w.activate_on_press != new_press {
         w.activate_on_press = new_press;
@@ -2427,5 +2443,47 @@ mod tests {
                 ("Artwork/DIN-Medium.ttf", true),
             ]
         );
+    }
+
+    #[test]
+    fn numbox_ignores_show_value_false_and_apply_widget_syncs_hide_and_arrow() {
+        // Mirrors Augmented Orchestra / VWinds: `NumBox` with `showValue = false`
+        // must keep `hide.value == false` so its readout stays visible, while
+        // `Knob`/`Slider` still honor `showValue = false`.
+        let compiled = kontra_lua::compile(
+            r#"
+            local voices = NumBox{"MasterPolyphony", 16, 1, 64, true, showValue = false, showLabel = false, bounds = {0, 0, 30, 12}}
+            local mix = Knob{"Mix", 0.5, 0, 1, showValue = false, showLabel = false, bounds = {40, 0, 32, 32}}
+            local scale = Menu{"HarmonizerScaleMenu", {"Chromatic", "Major"}, 1, showLabel = false, displayArrow = false, bounds = {80, 0, 74, 12}}
+        "#,
+            &[],
+            &[],
+        )
+        .unwrap();
+
+        let mut ui_tree = tree(&compiled.ui, &|_| None);
+        ui_tree.validate().unwrap();
+        assert!(!ui_tree.widgets[0].hide.value);
+        assert!(ui_tree.widgets[0].hide.title);
+        assert!(ui_tree.widgets[1].hide.value);
+        assert!(ui_tree.widgets[1].hide.title);
+        assert!(ui_tree.widgets[2].hide.title);
+        assert!(!ui_tree.widgets[2].menu_arrow);
+
+        // Runtime mutations via `apply_widget` sync `hide` and `menu_arrow`
+        // while keeping `NumBox` values visible.
+        let mut updated = compiled.ui.clone();
+        updated.widgets[1]
+            .props
+            .retain(|(k, _)| k != "showValue" && k != "showLabel");
+        updated.widgets[2]
+            .props
+            .retain(|(k, _)| k != "displayArrow");
+        assert!(!apply_widget(&mut ui_tree, 0, &updated.widgets[0]));
+        assert!(apply_widget(&mut ui_tree, 1, &updated.widgets[1]));
+        assert!(!ui_tree.widgets[1].hide.value);
+        assert!(!ui_tree.widgets[1].hide.title);
+        assert!(apply_widget(&mut ui_tree, 2, &updated.widgets[2]));
+        assert!(ui_tree.widgets[2].menu_arrow);
     }
 }

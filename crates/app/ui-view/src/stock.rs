@@ -1070,7 +1070,7 @@ fn words(text: &str, ink: Color, align: model::Align, w: f64, h: f64, s: f64) ->
 }
 
 fn text_el(t: &str, size: f64, ink: Color) -> El {
-    morf_kit::ink_text(
+    let el = morf_kit::ink_text(
         &kontra_design::kit(),
         t.to_owned(),
         morf_kit::Type::Caption,
@@ -1078,8 +1078,13 @@ fn text_el(t: &str, size: f64, ink: Color) -> El {
         ink,
     )
     .text_size(size)
+    .axes(&[("wght", 400.0)])
     .lines(1)
-    .min_w(0.)
+    .min_w(0.);
+    match super::noto_face() {
+        Some(f) => el.font(f),
+        None => el,
+    }
 }
 
 fn rgb(c: u32) -> Color {

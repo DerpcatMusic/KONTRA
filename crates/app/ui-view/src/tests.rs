@@ -2374,3 +2374,302 @@ fn stock_skin_minimal_emits_visible_bodies_for_all_core_controls() {
          (minimal_cmds={minimal_cmds}, none_cmds={none_cmds})"
     );
 }
+
+#[test]
+fn menu_with_hide_title_still_renders_selected_item_pixels() {
+    let mut tree = Interface {
+        text_policy: model::TextPolicy::FALCON_LUA,
+        ..Interface::default()
+    };
+    tree.pages.push(model::Page {
+        size: model::Size {
+            width: 100.,
+            height: 24.,
+        },
+        ..Default::default()
+    });
+    tree.styles.push(model::TextStyle {
+        font: model::Font::Default,
+        size: Some(11.),
+        color: model::Rgba::rgb(0xFF_FFFF),
+        align: model::Align::Center,
+        ..model::TextStyle::default()
+    });
+    let mut menu = Widget::new(
+        "HarmonizerScaleMenu",
+        PageRef(0),
+        Rect::new(0, 0, 100, 24),
+        Kind::Menu {
+            items: vec![model::MenuItem {
+                text: "Chromatic".into(),
+                value: 1,
+                visible: true,
+            }],
+        },
+    );
+    menu.hide.title = true;
+    menu.menu_arrow = false;
+    menu.value = Some(model::Value::Integer(1));
+    menu.style = Some(model::StyleRef(0));
+    menu.colors.background = Some(model::Rgba::rgb(0x10_1010));
+    tree.widgets.push(menu);
+
+    let mut ui = crate::ui();
+    let mut store = Pictures::new(Box::new(|_| None));
+    let (el, _) = crate::page(&mut ui, 0, &tree, PageRef(0), &mut store, (1.0, &[]));
+    let frame = ui
+        .frame(
+            el.clone(),
+            Some(ViewSize::new(100.0, 24.0)),
+            Input::default(),
+            1. / 60.,
+        )
+        .expect("frame renders");
+    let saw_item = frame.scene.commands.iter().any(|cmd| {
+        matches!(
+            cmd,
+            morf::PaintCmd::Text { text, .. } if text.as_str() == "Chromatic"
+        )
+    });
+    assert!(
+        saw_item,
+        "Menu with hide.title=true must still emit PaintCmd::Text for its selected item"
+    );
+
+    let pixels = paint(&mut ui, el, 100, 24);
+    let bright_pixels = pixels
+        .iter()
+        .filter(|p| p[0] > 100 && p[1] > 100 && p[2] > 100)
+        .count();
+    assert!(
+        bright_pixels > 20,
+        "Menu selected item must paint visible text pixels (got {bright_pixels})"
+    );
+}
+
+#[test]
+fn readout_preserves_float_precision_for_non_integer_compact_value_edit() {
+    let make_box = |step: Option<f64>, val: f64| {
+        let mut w = Widget::new(
+            "num",
+            PageRef(0),
+            Rect::new(0, 0, 40, 16),
+            Kind::ValueEdit {
+                range: model::Range {
+                    min: 0.0,
+                    max: 64.0,
+                    default: val,
+                    step,
+                },
+                display: model::Display {
+                    ratio: 1.0,
+                    unit: "Generic".into(),
+                    format: model::ValueFormat::CompactTrimmed,
+                },
+                arrows: false,
+            },
+        );
+        w.value = Some(model::Value::Real(val));
+        w
+    };
+
+    assert_eq!(crate::readout(&make_box(None, 1.25)), "1.25");
+    assert_eq!(crate::readout(&make_box(Some(1.0), 16.0)), "16");
+}
+
+#[test]
+fn library_face_uses_noto_sans_and_condenses_tight_kontakt_labels_without_ellipsis() {
+    let text_cmds = |tree: &Interface, w: f32, h: f32| -> Vec<(String, f32, Option<usize>, bool)> {
+        let mut ui = crate::ui();
+        let mut store = Pictures::new(Box::new(|_| None));
+        let (el, _) = crate::page(&mut ui, 0, tree, PageRef(0), &mut store, (1.0, &[]));
+        let frame = ui
+            .frame(el, Some(ViewSize::new(w, h)), Input::default(), 1. / 60.)
+            .expect("frame renders");
+        frame
+            .scene
+            .commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                morf::PaintCmd::Text {
+                    text,
+                    size_px,
+                    max_lines,
+                    axes,
+                    ..
+                } => Some((
+                    text.as_str().to_owned(),
+                    *size_px,
+                    *max_lines,
+                    axes.iter().any(|(tag, v)| tag == b"wdth" && *v < 99.0),
+                )),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // 1. Conflux NUI "Velocity" tab label (`47.88×15`, 12px bold — exact Noto Sans
+    //    `wght=700` HVAR advance width emitted by `face::nui::layout`): fits at full
+    //    size in Noto Sans without stepping down.
+    let mut conflux = Interface {
+        text_policy: model::TextPolicy::KONTAKT,
+        ..Interface::default()
+    };
+    conflux.pages.push(model::Page {
+        size: model::Size {
+            width: 60.,
+            height: 20.,
+        },
+        ..Default::default()
+    });
+    conflux.styles.push(model::TextStyle {
+        font: model::Font::Default,
+        size: Some(12.0),
+        weight: Some(700.0),
+        inset: Some([0.0, 0.0]),
+        color: model::Rgba::rgb(0xFF_FFFF),
+        align: model::Align::Center,
+    });
+    let mut vel = Widget::new(
+        "Velocity",
+        PageRef(0),
+        Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 47.88,
+            height: 15.0,
+        },
+        Kind::Label,
+    );
+    vel.text = "Velocity".into();
+    vel.style = Some(model::StyleRef(0));
+    conflux.widgets.push(vel);
+    let conflux_cmds = text_cmds(&conflux, 60.0, 20.0);
+    assert_eq!(conflux_cmds.len(), 1);
+    assert_eq!(conflux_cmds[0].0, "Velocity");
+    assert!(
+        (conflux_cmds[0].1 - 12.0).abs() < 0.05,
+        "Conflux 'Velocity' must fit at full 12px in Noto Sans (got {:?})",
+        conflux_cmds[0]
+    );
+    assert_eq!(conflux_cmds[0].2, None);
+
+    // 2. Afflatus "Mono Spd" (`56×17`, Stock(23) bold 11.5px, Kontakt 7px insets):
+    //    condenses via Noto Sans `wdth` axis instead of falling back to ellipsized
+    //    `max_lines = Some(1)`.
+    let mut afflatus = Interface {
+        text_policy: model::TextPolicy::KONTAKT,
+        ..Interface::default()
+    };
+    afflatus.pages.push(model::Page {
+        size: model::Size {
+            width: 60.,
+            height: 20.,
+        },
+        ..Default::default()
+    });
+    afflatus.styles.push(model::TextStyle {
+        font: model::Font::Stock(23),
+        size: Some(11.5),
+        weight: Some(600.0),
+        inset: None,
+        color: model::Rgba::rgb(0xFF_FFFF),
+        align: model::Align::Left,
+    });
+    let mut mono = Widget::new(
+        "$label_mono_speed",
+        PageRef(0),
+        Rect::new(0, 0, 56, 17),
+        Kind::Label,
+    );
+    mono.text = "Mono Spd".into();
+    mono.hide.background = true;
+    mono.style = Some(model::StyleRef(0));
+    afflatus.widgets.push(mono);
+    let afflatus_cmds = text_cmds(&afflatus, 60.0, 20.0);
+    assert_eq!(afflatus_cmds.len(), 1);
+    assert_eq!(afflatus_cmds[0].0, "Mono Spd");
+    assert_eq!(
+        afflatus_cmds[0].2, None,
+        "Afflatus 'Mono Spd' must fit without ellipsizing (got {:?})",
+        afflatus_cmds[0]
+    );
+    assert!(
+        afflatus_cmds[0].3,
+        "Afflatus 'Mono Spd' should engage condensed wdth axis (got {:?})",
+        afflatus_cmds[0]
+    );
+}
+
+#[test]
+fn uvi_numbox_vertically_centers_text_instead_of_pinning_to_top() {
+    // Mirrors Augmented Orchestra `MasterPolyphony` (32×30) and `KeyboardRangeLow_1_1`
+    // (24×9): `fits(steps)` must keep tight text height so `row.align(Align::Center)`
+    // centers the text vertically instead of pinning it to the top of `line_h`.
+    let mut tree = Interface {
+        text_policy: model::TextPolicy::FALCON_LUA,
+        ..Interface::default()
+    };
+    tree.pages.push(model::Page {
+        size: model::Size {
+            width: 80.,
+            height: 40.,
+        },
+        ..Default::default()
+    });
+    tree.styles.push(model::TextStyle {
+        font: model::Font::Default,
+        size: Some(11.0),
+        color: model::Rgba::rgb(0xFF_FFFF),
+        align: model::Align::Center,
+        ..model::TextStyle::default()
+    });
+    let mut tall = Widget::new(
+        "MasterPolyphony",
+        PageRef(0),
+        Rect::new(0, 0, 32, 30),
+        Kind::ValueEdit {
+            range: model::Range {
+                min: 1.0,
+                max: 64.0,
+                default: 16.0,
+                step: Some(1.0),
+            },
+            display: model::Display {
+                ratio: 1.0,
+                unit: "Generic".into(),
+                format: model::ValueFormat::CompactTrimmed,
+            },
+            arrows: false,
+        },
+    );
+    tall.value = Some(model::Value::Real(16.0));
+    tall.style = Some(model::StyleRef(0));
+    tree.widgets.push(tall);
+
+    let mut ui = crate::ui();
+    let mut store = Pictures::new(Box::new(|_| None));
+    let (el, _) = crate::page(&mut ui, 0, &tree, PageRef(0), &mut store, (1.0, &[]));
+    let frame = ui
+        .frame(
+            el,
+            Some(ViewSize::new(80.0, 40.0)),
+            Input::default(),
+            1. / 60.,
+        )
+        .expect("frame renders");
+    let rect = frame
+        .scene
+        .commands
+        .iter()
+        .find_map(|cmd| match cmd {
+            morf::PaintCmd::Text { text, rect, .. } if text.as_str() == "16" => Some(*rect),
+            _ => None,
+        })
+        .expect("NumBox '16' must emit PaintCmd::Text");
+    let mid_y = rect.y + rect.h * 0.5;
+    assert!(
+        (mid_y - 15.0).abs() < 1.5,
+        "30px NumBox text must center around y=15 (got rect={rect:?}, mid_y={mid_y})"
+    );
+}

@@ -330,11 +330,32 @@ const NOTO_ASCII_ADVANCE_MILLE: [u16; 128] = [
     413, 479, 361, 618, 508, 786, 529, 510, 470, 380, 551, 380, 572, 600,
 ];
 
-fn char_advance_em(c: char) -> f64 {
-    if let Some(&mille) = NOTO_ASCII_ADVANCE_MILLE.get(c as usize) {
-        return f64::from(mille) / 1000.0;
+const NOTO_BOLD_ASCII_ADVANCE_MILLE: [u16; 128] = [
+    0, 589, 589, 589, 589, 589, 589, 589, 589, 589, 589, 589, 589, 260, 589, 589, 589, 589, 589,
+    589, 589, 589, 589, 589, 589, 589, 589, 589, 589, 589, 589, 589, 260, 282, 479, 646, 572, 902,
+    750, 266, 339, 339, 542, 572, 285, 320, 281, 415, 572, 572, 572, 572, 572, 572, 572, 572, 572,
+    572, 281, 285, 572, 572, 572, 477, 898, 692, 665, 642, 732, 560, 549, 724, 765, 389, 331, 664,
+    559, 943, 813, 791, 621, 791, 656, 551, 577, 756, 650, 967, 670, 626, 579, 331, 415, 331, 572,
+    411, 365, 599, 632, 516, 632, 597, 387, 632, 650, 299, 298, 620, 298, 975, 650, 625, 632, 632,
+    447, 502, 434, 650, 571, 856, 578, 571, 493, 394, 551, 394, 572, 589,
+];
+
+fn char_advance_em(c: char, weight: Option<f32>) -> f64 {
+    if let (Some(&reg), Some(&bold)) = (
+        NOTO_ASCII_ADVANCE_MILLE.get(c as usize),
+        NOTO_BOLD_ASCII_ADVANCE_MILLE.get(c as usize),
+    ) {
+        let t = weight.map_or(0.0, |w| ((f64::from(w) - 400.0) / 300.0).clamp(0.0, 1.5));
+        let reg = f64::from(reg) / 1000.0;
+        let bold = f64::from(bold) / 1000.0;
+        return reg + (bold - reg) * t;
     }
-    match c {
+    let bold_scale = if weight.is_some_and(|w| w >= 600.0) {
+        1.06
+    } else {
+        1.0
+    };
+    let base = match c {
         '·' => 0.268,
         '–' => 0.500,
         '—' => 1.000,
@@ -345,7 +366,8 @@ fn char_advance_em(c: char) -> f64 {
         '™' => 0.773,
         '©' | '®' => 0.832,
         _ => 0.65,
-    }
+    };
+    base * bold_scale
 }
 
 #[cfg(test)]
@@ -353,39 +375,42 @@ mod noto_metrics_tests {
     use super::*;
     use skrifa::instance::{LocationRef, Size};
     use skrifa::metrics::GlyphMetrics;
-    use skrifa::{FontRef, MetadataProvider};
+    use skrifa::{FontRef, MetadataProvider, Tag};
 
     #[test]
     fn ascii_advance_table_matches_skrifa_noto_sans_exactly() {
         let bytes = include_bytes!("../../../../../assets/NotoSans.ttf");
         let face = FontRef::new(bytes).expect("parse NotoSans.ttf");
-        let metrics = GlyphMetrics::new(&face, Size::unscaled(), LocationRef::default());
         let charmap = face.charmap();
         let upem = f64::from(
             face.metrics(Size::unscaled(), LocationRef::default())
                 .units_per_em,
         );
+        let reg_metrics = GlyphMetrics::new(&face, Size::unscaled(), LocationRef::default());
+        let bold_loc = face.axes().location([(Tag::new(b"wght"), 700.0_f32)]);
+        let bold_metrics = GlyphMetrics::new(&face, Size::unscaled(), &bold_loc);
         for cp in 0u8..128 {
             let c = char::from(cp);
             let gid = charmap.map(c).unwrap_or_default();
-            let expected = f64::from(metrics.advance_width(gid).unwrap_or(600.0)) / upem;
-            let actual = char_advance_em(c);
+            let expected_reg = f64::from(reg_metrics.advance_width(gid).unwrap_or(600.0)) / upem;
+            let actual_reg = char_advance_em(c, None);
             assert!(
-                (actual - expected).abs() < 1e-6,
-                "ASCII {cp} ({c:?}): table {actual} != skrifa {expected}"
+                (actual_reg - expected_reg).abs() < 1e-6,
+                "ASCII {cp} ({c:?}) reg: table {actual_reg} != skrifa {expected_reg}"
+            );
+            let expected_bold = f64::from(bold_metrics.advance_width(gid).unwrap_or(600.0)) / upem;
+            let actual_bold = char_advance_em(c, Some(700.0));
+            assert!(
+                (actual_bold - expected_bold).abs() <= 0.001,
+                "ASCII {cp} ({c:?}) bold700: table {actual_bold} != skrifa {expected_bold}"
             );
         }
     }
 }
 
 fn line_width(line: &str, env: Env) -> f64 {
-    let bold_scale = if env.weight.is_some_and(|w| w >= 600.0) {
-        1.06
-    } else {
-        1.0
-    };
     line.chars()
-        .map(|c| char_advance_em(c) * env.font * bold_scale)
+        .map(|c| char_advance_em(c, env.weight) * env.font)
         .sum()
 }
 
