@@ -90,10 +90,17 @@ pub fn prepare(
         .collect::<Vec<_>>()
         .into();
     let total_zones: usize = instrument.groups.iter().map(|g| g.zones.len()).sum();
+    let resident_zones: usize = instrument
+        .groups
+        .iter()
+        .filter(|g| !g.purged)
+        .map(|g| g.zones.len())
+        .sum();
     let client = store.client();
-    let (mut zones, mut switches, mut polyphony, mut dormant) = (
-        Vec::new(),
+    let (mut zones, mut switches, mut switch_ids, mut polyphony, mut dormant) = (
+        Vec::with_capacity(resident_zones),
         Vec::<RangeInclusive<u8>>::new(),
+        HashMap::<(u8, u8), u16>::new(),
         Vec::new(),
         Vec::new(),
     );
@@ -113,14 +120,10 @@ pub fn prepare(
         if let Some(voices) = group.polyphony {
             polyphony.push((group_id, voices));
         }
-        for (_, rule) in &group.start {
-            if let ir::StartRule::Keyswitch { range } = rule
-                && !switches.contains(range)
-            {
-                switches.push(range.clone());
-            }
-        }
-        let rules = rules(group, &switches);
+        register_switches(group, &mut switches, &mut switch_ids);
+        let rules = rules_with_lookup(group, |range| {
+            switch_ids.get(&(*range.start(), *range.end())).copied()
+        });
         for (member, z) in group.zones.iter().enumerate() {
             let member = u16::try_from(member).unwrap_or(u16::MAX);
             if let Some((_, tune_semitones)) = osc_info {
@@ -189,11 +192,12 @@ pub fn prepare(
             let Some(Some(sample)) = loaded.get(sample_idx) else {
                 continue;
             };
-            let mut z_eff = z.clone();
-            if granular_info.is_some() && z_eff.end == 0 {
-                z_eff.end = source.frames;
-            }
-            let mut out = zone((group, group_id, &rules), &z_eff, source, sample, &client);
+            let z_end = if granular_info.is_some() && z.end == 0 {
+                source.frames
+            } else {
+                z.end
+            };
+            let mut out = zone((group, group_id, &rules), z, z_end, source, sample, &client);
             out.member = member;
             zones.push(out);
         }
@@ -407,9 +411,10 @@ pub fn apply_snapshot(
             .into();
         let total_zones: usize = instrument.groups.iter().map(|g| g.zones.len()).sum();
         let mut zone_table = kontra_engine::ZoneTable::with_capacity(total_zones, shared);
-        let (mut zones, mut switches, mut polyphony) = (
+        let (mut zones, mut switches, mut switch_ids, mut polyphony) = (
             Vec::with_capacity(plan.zones.len()),
             Vec::<RangeInclusive<u8>>::new(),
+            HashMap::<(u8, u8), u16>::new(),
             Vec::new(),
         );
         let n_groups = instrument.groups.len();
@@ -427,14 +432,10 @@ pub fn apply_snapshot(
             if let Some(voices) = group.polyphony {
                 polyphony.push((group_id, voices));
             }
-            for (_, rule) in &group.start {
-                if let ir::StartRule::Keyswitch { range } = rule
-                    && !switches.contains(range)
-                {
-                    switches.push(range.clone());
-                }
-            }
-            let rules = rules(group, &switches);
+            register_switches(group, &mut switches, &mut switch_ids);
+            let rules = rules_with_lookup(group, |range| {
+                switch_ids.get(&(*range.start(), *range.end())).copied()
+            });
             for (member_idx, z) in group.zones.iter().enumerate() {
                 let member = u16::try_from(member_idx).unwrap_or(u16::MAX);
                 if let Some((_, tune_semitones)) = osc_info {
@@ -501,11 +502,12 @@ pub fn apply_snapshot(
                 let Some(sample) = resident.get(&(group_id, member)) else {
                     continue;
                 };
-                let mut z_eff = z.clone();
-                if granular_info.is_some() && z_eff.end == 0 {
-                    z_eff.end = source.frames;
-                }
-                let mut out = zone((group, group_id, &rules), &z_eff, source, sample, client);
+                let z_end = if granular_info.is_some() && z.end == 0 {
+                    source.frames
+                } else {
+                    z.end
+                };
+                let mut out = zone((group, group_id, &rules), z, z_end, source, sample, client);
                 out.member = member;
                 zones.push(out);
             }
@@ -611,11 +613,16 @@ pub fn effects(
         .iter()
         .filter_map(|(name, i)| Some((name.clone(), instrument.samples.get(*i)?.clone())))
         .collect();
-    for ((name, _), i) in plan.impulse_laws.iter().zip(&instrument.impulses) {
-        if !plan.responses.iter().any(|(n, _)| n == name)
-            && let Some(s) = instrument.samples.get(i.sample)
-        {
-            plan.responses.push((name.clone(), s.clone()));
+    if !instrument.impulses.is_empty() {
+        let mut seen_responses: std::collections::HashSet<String> =
+            plan.responses.iter().map(|(n, _)| n.clone()).collect();
+        for ((name, _), i) in plan.impulse_laws.iter().zip(&instrument.impulses) {
+            if !seen_responses.contains(name)
+                && let Some(s) = instrument.samples.get(i.sample)
+            {
+                seen_responses.insert(name.clone());
+                plan.responses.push((name.clone(), s.clone()));
+            }
         }
     }
 }
@@ -695,11 +702,12 @@ pub fn wake(
                 else {
                     continue;
                 };
-                let mut z_eff = z.clone();
-                if granular_info.is_some() && z_eff.end == 0 {
-                    z_eff.end = from.frames;
-                }
-                let mut built = zone((source, group, &rules), &z_eff, from, sample, &client);
+                let z_end = if granular_info.is_some() && z.end == 0 {
+                    from.frames
+                } else {
+                    z.end
+                };
+                let mut built = zone((source, group, &rules), z, z_end, from, sample, &client);
                 built.member = u16::try_from(member).unwrap_or(u16::MAX);
                 out.zones.push(built);
             }
@@ -792,6 +800,7 @@ pub fn user_zones(
         let mut built = zone(
             (&ir::Group::DEFAULT, f.group, &rules),
             z,
+            z.end,
             from,
             sample,
             &client,
@@ -927,6 +936,40 @@ pub fn kept_heads_bytes() -> u64 {
     kept().bytes()
 }
 
+/// Caches [`kontra_stream::fast_storage`] probes within a single load by parent
+/// directory (and filesystem device ID on Unix) so loose-file libraries probe
+/// once per storage device instead of once per sample file.
+#[derive(Default)]
+struct StorageSpeedCache<'a> {
+    by_dir: HashMap<&'a Path, bool>,
+    #[cfg(unix)]
+    by_dev: HashMap<u64, bool>,
+}
+
+impl<'a> StorageSpeedCache<'a> {
+    fn is_fast(&mut self, file: &'a Path) -> bool {
+        self.is_fast_with(file, kontra_stream::fast_storage)
+    }
+
+    fn is_fast_with(&mut self, file: &'a Path, mut probe: impl FnMut(&Path) -> bool) -> bool {
+        let dir = file.parent().unwrap_or(Path::new(""));
+        if let Some(&fast) = self.by_dir.get(dir) {
+            return fast;
+        }
+        #[cfg(unix)]
+        if let Ok(meta) = std::fs::metadata(file) {
+            use std::os::unix::fs::MetadataExt as _;
+            let dev = meta.dev();
+            let fast = *self.by_dev.entry(dev).or_insert_with(|| probe(file));
+            self.by_dir.insert(dir, fast);
+            return fast;
+        }
+        let fast = probe(file);
+        self.by_dir.insert(dir, fast);
+        fast
+    }
+}
+
 #[allow(
     clippy::single_range_in_vec_init,
     reason = "each zone lists the sample ranges to preload; one range is a list of one"
@@ -937,7 +980,20 @@ fn load_samples(
     open: &Open<'_>,
     diagnostics: &mut Vec<ir::Diagnostic>,
 ) -> Vec<Option<Arc<Sample>>> {
-    let mut used: HashMap<usize, Vec<(&ir::Zone, Option<ir::Stream>)>> = HashMap::new();
+    let resident_zones: usize = instrument
+        .groups
+        .iter()
+        .filter(|g| {
+            !g.purged
+                && !g
+                    .generator
+                    .as_ref()
+                    .is_some_and(ir::Generator::is_synth_without_sample)
+        })
+        .map(|g| g.zones.len())
+        .sum();
+    let mut used: HashMap<usize, Vec<(&ir::Zone, Option<ir::Stream>)>> =
+        HashMap::with_capacity(resident_zones.min(instrument.samples.len()));
     for group in instrument.groups.iter().filter(|g| {
         !g.purged
             && !g
@@ -962,8 +1018,8 @@ fn load_samples(
             .for_each(|z| used.entry(z.sample).or_default().push((z, group.stream)));
     }
     let mut used: Vec<_> = used.into_iter().collect();
-    used.sort_by_key(|(_, zones)| {
-        zones
+    used.sort_by_key(|(index, zones)| {
+        let dist = zones
             .iter()
             .map(|(z, _)| {
                 z.keys
@@ -972,14 +1028,10 @@ fn load_samples(
                     .max(48u8.saturating_sub(*z.keys.end()))
             })
             .min()
-            .unwrap_or(u8::MAX)
+            .unwrap_or(u8::MAX);
+        (dist, *index)
     });
-    let mut speeds: HashMap<std::path::PathBuf, bool> = HashMap::new();
-    let mut fast = |s: &ir::Sample| {
-        *speeds
-            .entry(s.file.clone())
-            .or_insert_with(|| kontra_stream::fast_storage(&s.file))
-    };
+    let mut speeds = StorageSpeedCache::default();
     let opened = parallel(&used, |(index, _)| match instrument.samples.get(*index) {
         Some(sample) => open(sample),
         None => Err(io::Error::new(
@@ -989,13 +1041,29 @@ fn load_samples(
     });
     let wavetable = |g: &ir::Group| !g.purged && g.effective_wavetable().is_some();
     let any_table = instrument.groups.iter().any(wavetable);
-    let tabled: Vec<usize> = instrument
-        .groups
-        .iter()
-        .filter(|g| wavetable(g) || (any_table && !g.purged && g.stream.is_none()))
-        .flat_map(|g| g.zones.iter().map(|z| z.sample))
-        .collect();
-    let (mut requests, mut slots) = (Vec::new(), Vec::new());
+    let mut tabled = if any_table {
+        vec![false; instrument.samples.len()]
+    } else {
+        Vec::new()
+    };
+    if any_table {
+        for g in instrument
+            .groups
+            .iter()
+            .filter(|g| wavetable(g) || (!g.purged && g.stream.is_none()))
+        {
+            for z in &g.zones {
+                if let Some(slot) = tabled.get_mut(z.sample) {
+                    *slot = true;
+                }
+            }
+        }
+    }
+    let is_tabled = |index: usize| tabled.get(index).copied().unwrap_or(false);
+    let (mut requests, mut slots) = (
+        Vec::with_capacity(used.len()),
+        Vec::with_capacity(used.len()),
+    );
     let mut missing: std::collections::BTreeMap<&Path, (usize, &Path)> = Default::default();
     let mut told: std::collections::HashSet<(&Path, String)> = Default::default();
     for ((index, zones), result) in used.iter().zip(opened) {
@@ -1028,7 +1096,33 @@ fn load_samples(
         let Some(sample) = instrument.samples.get(*index) else {
             continue;
         };
-        let fast = fast(sample);
+        let pin = if is_tabled(*index) {
+            std::iter::once(0..sample.frames).collect()
+        } else {
+            let fast =
+                zones.iter().any(|(_, stream)| stream.is_some()) && speeds.is_fast(&sample.file);
+            zones
+                .iter()
+                .flat_map(|&(z, stream)| match stream {
+                    Some(stream) => {
+                        let win = window(z, sample.frames, fmt, head(stream, fast));
+                        let head_frames = (win.end.saturating_sub(win.start)).max(1);
+                        let mut ranges = vec![win];
+                        for l in &z.loops {
+                            if z.reverse && l.end > z.end && l.end <= sample.frames {
+                                ranges.push(l.end.saturating_sub(head_frames)..l.end);
+                            } else if !z.reverse && l.start < z.start && l.start < sample.frames {
+                                ranges.push(
+                                    l.start..l.start.saturating_add(head_frames).min(sample.frames),
+                                );
+                            }
+                        }
+                        ranges
+                    }
+                    None => vec![0..sample.frames],
+                })
+                .collect()
+        };
         requests.push(LoadRequest {
             key: BlobKey {
                 file: format!("{}#{}", sample.file.display(), sample.offset).into(),
@@ -1037,35 +1131,7 @@ fn load_samples(
             },
             source,
             frames: sample.frames,
-            pin: if tabled.contains(index) {
-                std::iter::once(0..sample.frames).collect()
-            } else {
-                zones
-                    .iter()
-                    .flat_map(|&(z, stream)| match stream {
-                        Some(stream) => {
-                            let win = window(z, sample.frames, fmt, head(stream, fast));
-                            let head_frames = (win.end.saturating_sub(win.start)).max(1);
-                            let mut ranges = vec![win];
-                            for l in &z.loops {
-                                if z.reverse && l.end > z.end && l.end <= sample.frames {
-                                    ranges.push(l.end.saturating_sub(head_frames)..l.end);
-                                } else if !z.reverse && l.start < z.start && l.start < sample.frames
-                                {
-                                    ranges.push(
-                                        l.start
-                                            ..l.start
-                                                .saturating_add(head_frames)
-                                                .min(sample.frames),
-                                    );
-                                }
-                            }
-                            ranges
-                        }
-                        None => vec![0..sample.frames],
-                    })
-                    .collect()
-            },
+            pin,
         });
         slots.push(*index);
     }
@@ -1073,7 +1139,7 @@ fn load_samples(
     let (now, later): (Vec<_>, Vec<_>) = slots
         .into_iter()
         .zip(requests)
-        .partition(|(index, _)| tabled.contains(index));
+        .partition(|(index, _)| is_tabled(*index));
     for (batch, whole) in [(now, true), (later, false)] {
         let (indices, batch): (Vec<_>, Vec<_>) = batch.into_iter().unzip();
         let results = if whole {
@@ -1402,11 +1468,12 @@ pub fn tables(plan: &Plan, client: &StreamClient) -> Option<Plan> {
 fn zone(
     (group, group_id, rules): (&ir::Group, u32, &ZoneRules),
     z: &ir::Zone,
+    z_end: u64,
     source: &ir::Sample,
     sample: &Arc<Sample>,
     client: &StreamClient,
 ) -> Zone {
-    let end = z.end.min(source.frames);
+    let end = z_end.min(source.frames);
     let region = Region {
         sample: Arc::clone(sample),
         start: z.start,
@@ -1436,7 +1503,34 @@ fn zone(
     build_zone(region, pitch, group_id, rules, z, 0.0, z.start_mod)
 }
 
+fn register_switches(
+    group: &ir::Group,
+    switches: &mut Vec<RangeInclusive<u8>>,
+    switch_ids: &mut HashMap<(u8, u8), u16>,
+) {
+    for (_, rule) in &group.start {
+        if let ir::StartRule::Keyswitch { range } = rule {
+            let key = (*range.start(), *range.end());
+            if let std::collections::hash_map::Entry::Vacant(slot) = switch_ids.entry(key) {
+                if let Ok(id) = u16::try_from(switches.len()) {
+                    slot.insert(id);
+                }
+                switches.push(range.clone());
+            }
+        }
+    }
+}
+
 fn rules(group: &ir::Group, switches: &[RangeInclusive<u8>]) -> ZoneRules {
+    rules_with_lookup(group, |range| {
+        u16::try_from(switches.iter().position(|r| r == range)?).ok()
+    })
+}
+
+fn rules_with_lookup(
+    group: &ir::Group,
+    switch_id: impl Fn(&RangeInclusive<u8>) -> Option<u16>,
+) -> ZoneRules {
     let mut slots: Vec<u16> = group.zones.iter().map(|z| z.slot).collect();
     slots.sort_unstable();
     slots.dedup();
@@ -1447,9 +1541,7 @@ fn rules(group: &ir::Group, switches: &[RangeInclusive<u8>]) -> ZoneRules {
         .iter()
         .filter_map(|(join, rule)| {
             let atom = match rule {
-                ir::StartRule::Keyswitch { range } => {
-                    Atom::Switch(u16::try_from(switches.iter().position(|r| r == range)?).ok()?)
-                }
+                ir::StartRule::Keyswitch { range } => Atom::Switch(switch_id(range)?),
                 ir::StartRule::Controller { cc, range } => Atom::Cc(*cc, range.clone()),
                 ir::StartRule::RoundRobin {
                     scope,
@@ -2018,6 +2110,210 @@ mod tests {
                 .iter()
                 .any(|d| d.feature == "ir.group.bus_out_of_bounds"),
             "expected bus_out_of_bounds diagnostic, got {diags:?}"
+        );
+    }
+
+    #[test]
+    fn storage_speed_cache_probes_once_per_device_across_many_loose_files() {
+        let root =
+            std::env::temp_dir().join(format!("kontra-prepare-speed-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut files = Vec::new();
+        for dir_idx in 0..10usize {
+            let dir = root.join(format!("sub-{dir_idx}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            for file_idx in 0..20usize {
+                let p = dir.join(format!("sample-{file_idx}.ncw"));
+                std::fs::write(&p, [0u8; 4]).unwrap();
+                files.push(p);
+            }
+        }
+        let mut cache = StorageSpeedCache::default();
+        let mut probes = 0usize;
+        for p in &files {
+            assert!(cache.is_fast_with(p, |_| {
+                probes += 1;
+                true
+            }));
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        #[cfg(unix)]
+        assert_eq!(
+            probes, 1,
+            "expected 1 storage probe across 200 files on one Unix device, got {probes}"
+        );
+        #[cfg(not(unix))]
+        assert_eq!(
+            probes, 10,
+            "expected 1 storage probe per directory on non-Unix, got {probes}"
+        );
+    }
+
+    #[test]
+    fn prepare_scales_linearly_for_large_synthetic_instrument() {
+        const GROUPS: usize = 500;
+        const ZONES_PER_GROUP: usize = 20;
+        const TOTAL_ZONES: usize = GROUPS * ZONES_PER_GROUP;
+        let fmt = SampleFmt {
+            encoding: Encoding::F32,
+            channels: 1,
+        };
+        let pcm = vec![0u8; 64 * 4];
+        let mem: Arc<dyn Source> = Arc::new(MemSource::new(fmt, pcm));
+        let samples: Vec<ir::Sample> = (0..TOTAL_ZONES)
+            .map(|i| ir::Sample {
+                name: format!("s{i}.ncw"),
+                file: format!("/virtual/dir{}/s{i}.ncw", i % 8).into(),
+                offset: 0,
+                len: Some(256),
+                frames: 64,
+                rate: 48_000,
+                channels: 1,
+                keystream: None,
+                raw: None,
+            })
+            .collect();
+        let groups: Vec<ir::Group> = (0..GROUPS)
+            .map(|g| {
+                let key = u8::try_from(g % 64).unwrap_or(0);
+                let zones = (0..ZONES_PER_GROUP)
+                    .map(|z| {
+                        let idx = g * ZONES_PER_GROUP + z;
+                        let mut zone = at(0, 0);
+                        zone.id = u32::try_from(idx).unwrap_or(u32::MAX);
+                        zone.sample = idx;
+                        zone.end = 64;
+                        zone
+                    })
+                    .collect();
+                ir::Group {
+                    start: vec![(ir::Join::And, ir::StartRule::Keyswitch { range: key..=key })],
+                    stream: Some(DFD),
+                    zones,
+                    ..ir::Group::DEFAULT
+                }
+            })
+            .collect();
+        let inst = ir::Instrument {
+            samples,
+            groups,
+            ..ir::Instrument::DEFAULT
+        };
+        let mut store = Store::new(kontra_stream::StoreConfig::DEFAULT).unwrap();
+        let start = std::time::Instant::now();
+        let (plan, diags) = prepare(&inst, 48_000, &mut store, &|_| Ok((Arc::clone(&mem), fmt)));
+        let elapsed = start.elapsed();
+        assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
+        assert_eq!(plan.groups.len(), GROUPS);
+        assert_eq!(plan.zones.len(), TOTAL_ZONES);
+        assert_eq!(plan.switches.len(), 64);
+        assert_eq!(plan.zones.first().map(|z| z.id), Some(0));
+        assert_eq!(
+            plan.zones.last().map(|z| z.id),
+            Some(u32::try_from(TOTAL_ZONES - 1).unwrap_or(u32::MAX))
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "preparing {TOTAL_ZONES} zones across {GROUPS} groups took {elapsed:?} (expected linear scaling)"
+        );
+    }
+
+    #[test]
+    fn prepare_wavetable_with_many_bank_zones_avoids_quadratic_tabled_scan() {
+        const BANK_ZONES: usize = 4_000;
+        let fmt = SampleFmt {
+            encoding: Encoding::F32,
+            channels: 1,
+        };
+        let wt_frames = 2048u64;
+        let wt_pcm: Vec<u8> = (0..wt_frames)
+            .flat_map(|i| {
+                (i as f32 / wt_frames as f32 * std::f32::consts::TAU)
+                    .sin()
+                    .to_le_bytes()
+            })
+            .collect();
+        let wt_source: Arc<dyn Source> = Arc::new(MemSource::new(fmt, wt_pcm));
+        let bank_source: Arc<dyn Source> = Arc::new(MemSource::new(fmt, vec![0u8; 64 * 4]));
+        let mut samples = Vec::with_capacity(BANK_ZONES + 1);
+        samples.push(ir::Sample {
+            name: "wt.wav".into(),
+            file: "wt.wav".into(),
+            offset: 0,
+            len: Some(wt_frames * 4),
+            frames: wt_frames,
+            rate: 48_000,
+            channels: 1,
+            keystream: None,
+            raw: None,
+        });
+        for i in 0..BANK_ZONES {
+            samples.push(ir::Sample {
+                name: format!("bank{i}.wav"),
+                file: format!("/virtual/bank/bank{i}.wav").into(),
+                offset: 0,
+                len: Some(256),
+                frames: 64,
+                rate: 48_000,
+                channels: 1,
+                keystream: None,
+                raw: None,
+            });
+        }
+        let mut wt_zone = at(0, 0);
+        wt_zone.id = 0;
+        wt_zone.sample = 0;
+        wt_zone.end = wt_frames;
+        let bank_zones: Vec<ir::Zone> = (0..BANK_ZONES)
+            .map(|i| {
+                let mut z = at(0, 0);
+                z.id = u32::try_from(i + 1).unwrap_or(u32::MAX);
+                z.sample = i + 1;
+                z.end = 64;
+                z
+            })
+            .collect();
+        let wt = ir::Wavetable {
+            position: 0.0,
+            phase: 0.0,
+            phase_random: 0.0,
+            gain: 1.0,
+            inharmonic: ir::Inharmonic::OFF,
+            modosc: ir::ModOsc::OFF,
+            quality: ir::Quality::High,
+            warps: [ir::Warp::OFF; 2],
+        };
+        let inst = ir::Instrument {
+            samples,
+            groups: vec![
+                ir::Group {
+                    generator: Some(ir::Generator::Wavetable(wt)),
+                    zones: vec![wt_zone],
+                    ..ir::Group::DEFAULT
+                },
+                ir::Group {
+                    zones: bank_zones,
+                    ..ir::Group::DEFAULT
+                },
+            ],
+            ..ir::Instrument::DEFAULT
+        };
+        let mut store = Store::new(kontra_stream::StoreConfig::DEFAULT).unwrap();
+        let start = std::time::Instant::now();
+        let (plan, diags) = prepare(&inst, 48_000, &mut store, &|s| {
+            if s.name == "wt.wav" {
+                Ok((Arc::clone(&wt_source), fmt))
+            } else {
+                Ok((Arc::clone(&bank_source), fmt))
+            }
+        });
+        let elapsed = start.elapsed();
+        assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
+        assert_eq!(plan.zones.len(), BANK_ZONES + 1);
+        assert!(plan.zones[0].region.table.is_some());
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "preparing wavetable + {BANK_ZONES} bank zones took {elapsed:?}"
         );
     }
 }
