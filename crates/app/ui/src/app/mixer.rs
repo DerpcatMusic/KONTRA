@@ -14,6 +14,7 @@ use kontra_protocol::mixer::{
     MixerStrip, SendTarget, SlotChoice, SlotEdit, StripKind,
 };
 use morf::prelude::*;
+use morf_kit::behavior::DragValue;
 
 use super::rack::{outputs, solo_mute};
 use super::{Action, App, OpenFx, db};
@@ -217,20 +218,17 @@ fn bounds(ui: &Ui, chrome: f32) -> (f32, f32) {
 
 fn edge(ui: &mut Ui, app: &mut App, min_h: f32, max_h: f32) -> El {
     let id = "mixer-edge";
-    let delta = ui.drag_delta_px(id);
-    if ui.active(id) && delta.y.abs() > 0.0 {
-        let now = if app.view.mixer_height > 0. {
-            app.view.mixer_height as f32
-        } else {
-            ui.rect("mixer-dock")
-                .map(|r| r.h)
-                .filter(|&h| h > 0.)
-                .unwrap_or(MIXER_CHROME_BASE + MIXER_CONTENT_DEFAULT_H)
-        };
-        app.view.mixer_height = f64::from((now - delta.y).clamp(min_h, max_h));
-    }
-    if ui.double_click(id) {
-        app.view.mixer_height = 0.;
+    let now = if app.view.mixer_height > 0. {
+        app.view.mixer_height as f32
+    } else {
+        ui.rect("mixer-dock")
+            .map(|r| r.h)
+            .filter(|&h| h > 0.)
+            .unwrap_or(MIXER_CHROME_BASE + MIXER_CONTENT_DEFAULT_H)
+    };
+    let range = (f64::from(min_h), f64::from(max_h));
+    if let Some(h) = super::divider(ui, id, DragValue::vertical(), f64::from(now), range) {
+        app.view.mixer_height = h;
     }
     let lit = ui.hovered(id) || ui.active(id);
     col![block(Len::Pct(100.), HAIR).fill(if lit {
@@ -532,14 +530,13 @@ fn master_channel(
 
     let ctx_id = "mix-master-ctx";
     let right_click = secondary_hit(ui, &["mix-master", "mix-master-title", vol_id]);
-    if kit::toggle(ui, &mut app.view.menu, ctx_id, right_click) {
+    if kit::toggle(&mut app.view.menu, ctx_id, right_click) {
         let items = ["Reset Master fader", "Clear Master inserts"];
-        let m = kit::menu(ui, ctx_id, &items, 1, None);
+        let m = kit::named_menu(ui, &mut app.view.menu, ctx_id, &items, None);
         match m.changed {
             Some(0) => {
                 app.master = 0.0;
                 out.push(Action::Master(0.0));
-                app.view.menu = None;
             }
             Some(1) => {
                 let slots: Vec<u8> = app
@@ -566,7 +563,6 @@ fn master_channel(
                 ) {
                     app.view.open_fx = None;
                 }
-                app.view.menu = None;
             }
             _ => {}
         }
@@ -648,16 +644,21 @@ fn channel(
         format!("st.{part_out}")
     };
     let out_hov = ui.hovered(&out_id);
-    if kit::toggle(ui, &mut app.view.menu, &out_id, activated(ui, &out_id)) {
+    if kit::toggle(&mut app.view.menu, &out_id, activated(ui, &out_id)) {
         let labels = outputs(&app.parts);
         let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-        let m = kit::menu(ui, &out_id, &refs, 1, Some(usize::from(part_out)));
+        let m = kit::named_menu(
+            ui,
+            &mut app.view.menu,
+            &out_id,
+            &refs,
+            Some(usize::from(part_out)),
+        );
         if let Some(k) = m.changed.and_then(|k| u8::try_from(k).ok()) {
             out.push(Action::Output(n, k));
             if let Some(p) = app.parts.get_mut(n) {
                 p.output = k;
             }
-            app.view.menu = None;
         }
         overlays.push(m.el.overlay());
     }
@@ -786,7 +787,7 @@ fn channel(
             &strip_id, &title_id, &pan_id, &vol_id, &solo_id, &mute_id, &out_id, &expand_id,
         ],
     );
-    if kit::toggle(ui, &mut app.view.menu, &ctx_id, right_click) {
+    if kit::toggle(&mut app.view.menu, &ctx_id, right_click) {
         let mut labels: Vec<String> = Vec::new();
         enum CtxOp {
             ToggleExpand,
@@ -820,7 +821,7 @@ fn channel(
         labels.push("Reset pan (Center)".to_owned());
         ops.push(CtxOp::ResetPan);
         let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-        let m = kit::menu(ui, &ctx_id, &refs, 1, None);
+        let m = kit::named_menu(ui, &mut app.view.menu, &ctx_id, &refs, None);
         if let Some(op) = m.changed.and_then(|i| ops.get(i)) {
             match *op {
                 CtxOp::ToggleExpand => {
@@ -845,7 +846,6 @@ fn channel(
                     out.push(Action::Pan(n, 0.0));
                 }
             }
-            app.view.menu = None;
         }
         overlays.push(m.el.overlay());
     }
@@ -1102,7 +1102,7 @@ fn bus_channel(
         && reachable_stems > 1
         && let Some(bus) = bus_id
     {
-        if kit::toggle(ui, menu, &out_id, activated(ui, &out_id)) {
+        if kit::toggle(menu, &out_id, activated(ui, &out_id)) {
             let names: Vec<String> = (0..reachable_stems)
                 .map(|s| {
                     let ch = part_output.saturating_add(s);
@@ -1114,11 +1114,10 @@ fn bus_channel(
                 })
                 .collect();
             let items: Vec<&str> = names.iter().map(String::as_str).collect();
-            let m = kit::menu(ui, &out_id, &items, 1, Some(usize::from(strip.output)));
+            let m = kit::named_menu(ui, menu, &out_id, &items, Some(usize::from(strip.output)));
             if let Some(output) = m.changed.and_then(|i| u8::try_from(i).ok()) {
                 strip.output = output;
                 out.push(Action::BusOutput { part, bus, output });
-                *menu = None;
             }
             overlays.push(m.el.overlay());
         }
@@ -1182,7 +1181,7 @@ fn bus_channel(
             &strip_id, &title_id, &pan_id, &vol_id, &solo_id, &mute_id, &ro_id, &out_id, &mode_id,
         ],
     );
-    if editable && kit::toggle(ui, menu, &ctx_id, right_click) {
+    if editable && kit::toggle(menu, &ctx_id, right_click) {
         enum CtxOp {
             ToggleMode,
             AutoAssign { skip_aux: bool },
@@ -1219,7 +1218,7 @@ fn bus_channel(
             ops.push(CtxOp::ClearInserts);
         }
         let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-        let m = kit::menu(ui, &ctx_id, &refs, 1, None);
+        let m = kit::named_menu(ui, menu, &ctx_id, &refs, None);
         if let Some(op) = m.changed.and_then(|i| ops.get(i)) {
             match *op {
                 CtxOp::ToggleMode => {
@@ -1283,7 +1282,6 @@ fn bus_channel(
                     }
                 }
             }
-            *menu = None;
         }
         overlays.push(m.el.overlay());
     }
@@ -1559,7 +1557,7 @@ fn console_channel(
             &strip_id, &title_id, &pan_id, &vol_id, &solo_id, &mute_id, &route_id, &mode_id,
         ],
     );
-    if kit::toggle(ui, &mut app.view.menu, &ctx_id, right_click) {
+    if kit::toggle(&mut app.view.menu, &ctx_id, right_click) {
         enum CtxOp {
             ToggleMode,
             ToggleRoute,
@@ -1597,7 +1595,7 @@ fn console_channel(
             ops.push(CtxOp::Remove);
         }
         let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-        let m = kit::menu(ui, &ctx_id, &refs, 1, None);
+        let m = kit::named_menu(ui, &mut app.view.menu, &ctx_id, &refs, None);
         if let Some(op) = m.changed.and_then(|i| ops.get(i)) {
             match *op {
                 CtxOp::ToggleMode => {
@@ -1675,7 +1673,6 @@ fn console_channel(
                     out.push(Action::ConsoleRemoveChannel(ch_u8));
                 }
             }
-            app.view.menu = None;
         }
         overlays.push(m.el.overlay());
     }
@@ -1846,7 +1843,8 @@ fn console_effects(
         }
         rows.push(row(foot).gap(HAIR).w(Len::Pct(100.)).h(MIXER_FX_SLOT_H));
 
-        if kit::toggle(ui, menu, &more_id, activated(ui, &more_id)) {
+        let hit = activated(ui, &more_id);
+        if kit::toggle_popup(ui, menu, &more_id, hit) {
             let mut pop_rows = Vec::new();
             for insert in ch.inserts.iter_mut().filter(|i| !i.empty) {
                 let slot = insert.slot;
@@ -1933,7 +1931,7 @@ fn console_insert_menu(
     kinds: &[SlotChoice],
     out: &mut Vec<Action>,
 ) -> Option<El> {
-    if !kit::toggle(ui, menu, id, activated(ui, id)) {
+    if !kit::toggle(menu, id, activated(ui, id)) {
         return None;
     }
     let slot = insert.slot;
@@ -1948,7 +1946,7 @@ fn console_insert_menu(
         .chain(replace.iter().map(|k| format!("Replace: {}", k.name)))
         .collect();
     let items: Vec<&str> = labels.iter().map(String::as_str).collect();
-    let m = kit::menu(ui, id, &items, 1, None);
+    let m = kit::named_menu(ui, menu, id, &items, None);
     let picked = match m.changed {
         Some(0) => {
             insert.bypassed = !insert.bypassed;
@@ -1977,7 +1975,6 @@ fn console_insert_menu(
     };
     if let Some(action) = picked {
         out.push(action);
-        *menu = None;
     }
     Some(m.el)
 }
@@ -1993,12 +1990,12 @@ fn console_add_menu(
     kinds: &[SlotChoice],
     out: &mut Vec<Action>,
 ) -> Option<El> {
-    if !kit::toggle(ui, menu, id, activated(ui, id)) {
+    if !kit::toggle(menu, id, activated(ui, id)) {
         return None;
     }
     let picks: Vec<&SlotChoice> = kinds.iter().filter(|k| !k.empty).collect();
     let names: Vec<&str> = picks.iter().map(|k| k.name.as_str()).collect();
-    let m = kit::menu(ui, id, &names, 1, None);
+    let m = kit::named_menu(ui, menu, id, &names, None);
     if let Some(k) = m.changed.and_then(|i| picks.get(i)) {
         *open_fx = Some(OpenFx::Console { target, slot });
         out.push(Action::ConsoleFxSwap {
@@ -2006,7 +2003,6 @@ fn console_add_menu(
             slot,
             ty: Some(k.ty),
         });
-        *menu = None;
     }
     Some(m.el)
 }
@@ -2135,7 +2131,8 @@ fn patch_effects(
         }
         rows.push(row(foot).gap(HAIR).w(Len::Pct(100.)).h(MIXER_FX_SLOT_H));
 
-        if kit::toggle(ui, menu, &more_id, activated(ui, &more_id)) {
+        let hit = activated(ui, &more_id);
+        if kit::toggle_popup(ui, menu, &more_id, hit) {
             let mut pop_rows = Vec::new();
             for (n, insert) in strip
                 .inserts
@@ -2244,12 +2241,12 @@ fn patch_add_menu(
     kinds: &[SlotChoice],
     out: &mut Vec<Action>,
 ) -> Option<El> {
-    if !kit::toggle(ui, menu, id, activated(ui, id)) {
+    if !kit::toggle(menu, id, activated(ui, id)) {
         return None;
     }
     let picks: Vec<&SlotChoice> = kinds.iter().filter(|k| !k.empty).collect();
     let names: Vec<&str> = picks.iter().map(|k| k.name.as_str()).collect();
-    let m = kit::menu(ui, id, &names, 1, None);
+    let m = kit::named_menu(ui, menu, id, &names, None);
     if let Some(k) = m.changed.and_then(|i| picks.get(i)) {
         *open_fx = Some(OpenFx::Patch { part, rack, slot });
         out.push(Action::SlotSwap {
@@ -2258,7 +2255,6 @@ fn patch_add_menu(
             slot,
             ty: Some(k.ty),
         });
-        *menu = None;
     }
     Some(m.el)
 }
@@ -2413,7 +2409,7 @@ fn insert_row(
     let Some(rack) = rack else {
         return (pill, None);
     };
-    if !kit::toggle(ui, menu, id, activated(ui, id)) {
+    if !kit::toggle(menu, id, activated(ui, id)) {
         return (pill, None);
     }
     let toggle = if insert.bypassed { "Turn on" } else { "Bypass" };
@@ -2426,7 +2422,7 @@ fn insert_row(
         .chain(replace.iter().map(|k| format!("Replace: {}", k.name)))
         .collect();
     let items: Vec<&str> = labels.iter().map(String::as_str).collect();
-    let m = kit::menu(ui, id, &items, 1, None);
+    let m = kit::named_menu(ui, menu, id, &items, None);
     let picked = match m.changed {
         Some(0) => {
             insert.bypassed = !insert.bypassed;
@@ -2458,7 +2454,6 @@ fn insert_row(
     };
     if let Some(action) = picked {
         out.push(action);
-        *menu = None;
     }
     (pill, Some(m.el))
 }
@@ -2587,8 +2582,7 @@ pub(super) fn fx_popup(
         &anchor_byp_id,
         &fallback_anchor,
         "fx-micro-swap",
-        "fx-micro-swap-popup",
-        "fx-micro-swap/list",
+        "fx-micro-swap:menu",
     ]);
     if !just_opened && app.view.menu.as_deref() != Some("fx-micro-swap") && (outside || esc) {
         app.view.open_fx = None;

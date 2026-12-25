@@ -50,14 +50,14 @@ fn clicks_drive_the_editor_and_idle_costs_no_frames() {
     click(&mut ui, &mut app, "part-0-channel");
     assert_eq!(app.view.menu.as_deref(), Some("part-0-channel"));
     assert_eq!(
-        click(&mut ui, &mut app, "part-0-channel/list/0"),
+        click(&mut ui, &mut app, "part-0-channel:0"),
         vec![Action::Channel(0, 0)],
         "the first cell is every channel"
     );
     assert_eq!(app.view.menu, None, "a pick closes the menu");
     click(&mut ui, &mut app, "part-0-output");
     assert_eq!(
-        click(&mut ui, &mut app, "part-0-output/list/2"),
+        click(&mut ui, &mut app, "part-0-output:2"),
         vec![Action::Output(0, 2)]
     );
     click(&mut ui, &mut app, "mixer");
@@ -1305,7 +1305,7 @@ fn settings_and_about_draw_no_empty_glyph_boxes() {
                     .is_some()
                 || ui
                     .surfaces()
-                    .and_then(|s| s.surface(&format!("{id}/list")))
+                    .and_then(|s| s.surface(&format!("{id}:menu")))
                     .is_some(),
             "{id} opened"
         );
@@ -1953,7 +1953,7 @@ fn patch_strip_inserts_and_sends_emit_slot_actions() {
     let mut pick = |row: &str, item: usize| {
         click(&mut ui, &mut app, row);
         settle(&mut ui, &mut app);
-        click(&mut ui, &mut app, &format!("{row}-popup/{item}"))
+        click(&mut ui, &mut app, &format!("{row}:{item}"))
     };
     let edit = |slot, edit| Action::SlotEdit {
         part: 0,
@@ -2126,7 +2126,7 @@ fn a_strip_output_menu_reroutes_its_bus_and_its_labels_tip_on_hover() {
     // The menu offers every stem; picking one routes the bus.
     click(&mut ui, &mut app, "mix-0-bus-1-output");
     settle(&mut ui, &mut app);
-    let picked = click(&mut ui, &mut app, "mix-0-bus-1-output-popup/3");
+    let picked = click(&mut ui, &mut app, "mix-0-bus-1-output:3");
     assert!(
         picked.contains(&Action::BusOutput {
             part: 0,
@@ -2137,7 +2137,7 @@ fn a_strip_output_menu_reroutes_its_bus_and_its_labels_tip_on_hover() {
     );
     assert_eq!(app.parts[0].mixer.strips[1].output, 3);
     assert!(
-        ui.rect("mix-0-bus-2-output-popup").is_none(),
+        ui.rect("mix-0-bus-2-output:menu").is_none(),
         "a read-only strip has no output menu"
     );
 }
@@ -2412,7 +2412,7 @@ fn console_mixer_channels_and_small_fx_ui_knobs_emit_actions_and_pass_audit() {
     click(&mut ui, &mut app, "fx-micro-swap");
     assert_eq!(app.view.menu.as_deref(), Some("fx-micro-swap"));
     assert!(
-        ui.rect("fx-micro-swap/list").is_some(),
+        ui.rect("fx-micro-swap:menu").is_some(),
         "hoisted swap menu must paint above floating FX popup"
     );
     let esc_input = || Input {
@@ -2678,10 +2678,10 @@ fn mixer_stepped_layout_mono_toggle_overflow_context_menu_and_live_db() {
     );
     settle(&mut ui, &mut app);
     assert!(
-        ui.rect("mix-0-ctx-popup").is_some(),
+        ui.rect("mix-0-ctx:menu").is_some(),
         "right-click context menu opens"
     );
-    let picked = click(&mut ui, &mut app, "mix-0-ctx-popup/1");
+    let picked = click(&mut ui, &mut app, "mix-0-ctx:1");
     assert!(
         picked.contains(&Action::BusAutoAssign {
             part: 0,

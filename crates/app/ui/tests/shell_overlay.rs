@@ -20,7 +20,7 @@ fn the_app_menu_opens_each_surface() {
         let (mut ui, mut app) = (kontra_ui::ui(), about_app());
         settle(&mut ui, &mut app);
         click(&mut ui, &mut app, "app-menu");
-        click(&mut ui, &mut app, &format!("app-menu-popup/{n}"));
+        click(&mut ui, &mut app, &format!("app-menu:{n}"));
         assert_eq!(app.shell.active(), modal);
     }
 }

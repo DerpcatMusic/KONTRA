@@ -5,7 +5,9 @@ use std::hash::{Hash, Hasher};
 
 use kontra_design::{a11y_button, activated};
 use kontra_ui_model::{Kind, PageRef};
+use morf::geometry::Point;
 use morf::prelude::*;
+use morf_kit::behavior::{Cx, Edit, Reorder, Target, edge_scroll, move_item, moved_index};
 
 use super::{Action, FACE_SCALES, Part, PartTab, View};
 use crate::keyboard::note_name;
@@ -76,24 +78,22 @@ fn build_cc_learn_menu(
     }
     let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
     let menu_id = format!("kontra-cc-learn-{part}-{widget_idx}");
-    let popup_id = format!("{menu_id}-popup");
-    if !gesture.learn_menu_just_opened && ui.dismissed(&[&menu_id, &popup_id]) {
+    let mut open = true;
+    let m = kontra_design::menu_at(
+        ui,
+        &mut open,
+        &menu_id,
+        Point::new(mx as f32, my as f32),
+        &refs,
+    );
+    if let Some(act) = m.changed.and_then(|pick| actions.into_iter().nth(pick)) {
+        out.push(act);
+    }
+    if !open {
         gesture.close_learn_menu();
         return None;
     }
-    let m = kit::menu(ui, &menu_id, &refs, 1, None);
-    if let Some(pick) = m.changed {
-        if let Some(act) = actions.into_iter().nth(pick) {
-            out.push(act);
-        }
-        gesture.close_learn_menu();
-        return None;
-    }
-    if ui.keys().iter().any(|k| k.key == Key::Escape) {
-        gesture.close_learn_menu();
-        return None;
-    }
-    Some(kontra_design::place_at(m.el, mx as f32, my as f32))
+    Some(m.el)
 }
 
 /// `room`: the width and height the rack has for a library's view (0 while unknown).
@@ -658,6 +658,43 @@ fn info(p: &Part) -> El {
     vtight(rows).align(Align::Start).pad(SPACE)
 }
 
+fn grip_id(part: usize, name: &str) -> Id {
+    Id::from(format!("part-{part}-grip-{name}"))
+}
+
+/// Rows move while the hand holds one; the drop is one action, and Escape puts them back.
+fn drag_articulations(ui: &mut Ui, p: &mut Part, n: usize, v: &mut View, out: &mut Vec<Action>) {
+    let grips: Vec<Id> = p
+        .articulations
+        .iter()
+        .map(|(name, _)| grip_id(n, name))
+        .collect();
+    let mut cx = Cx::new(ui);
+    let slots = cx.rects(&grips);
+    let list = Target::new(format!("part-{n}-articulations")).handles(&grips);
+    let drag = cx.run(list, &Reorder::vertical(&slots), &mut ());
+    for edit in drag.out {
+        let to = *edit.value();
+        if let Edit::Begin { before } = edit {
+            v.grip = before;
+        }
+        move_item(&mut p.articulations, v.grip, to);
+        for i in [&mut p.articulation, &mut p.default_articulation] {
+            *i = moved_index(*i, v.grip, to);
+        }
+        v.grip = to;
+        if let Some((&from, &to)) = edit.committed() {
+            out.push(Action::MoveArticulation { part: n, from, to });
+        }
+    }
+    if drag.open
+        && let Some(at) = ui.last_pointer()
+        && edge_scroll(ui, "rack", at, CONTROL, SPACE) == Some(true)
+    {
+        ui.request_frame();
+    }
+}
+
 fn articulations(ui: &mut Ui, p: &mut Part, n: usize, v: &mut View, out: &mut Vec<Action>) -> El {
     let keys = latch(
         ui,
@@ -674,7 +711,8 @@ fn articulations(ui: &mut Ui, p: &mut Part, n: usize, v: &mut View, out: &mut Ve
             .align(Align::Center)
             .pad((TIGHT, 0.0)),
     ];
-    let (mut picked, mut moved) = (None, None);
+    drag_articulations(ui, p, n, v, out);
+    let mut picked = None;
     for a in 0..p.articulations.len() {
         let Some((name, key)) = p.articulations.get(a) else {
             continue;
@@ -684,21 +722,7 @@ fn articulations(ui: &mut Ui, p: &mut Part, n: usize, v: &mut View, out: &mut Ve
         if activated(ui, &id) {
             picked = Some(a);
         }
-        let grip = format!("part-{n}-grip-{name}");
-        if ui.active(&grip) {
-            let from = match &v.grip {
-                Some((g, start)) if *g == grip => *start,
-                _ => a,
-            };
-            v.grip = Some((grip.clone(), from));
-            let step = (ui.drag_travel(&grip, 1.0).y / CONTROL).round() as i64;
-            let to = (from as i64 + step).clamp(0, p.articulations.len() as i64 - 1) as usize;
-            if to != a {
-                moved = Some((a, to));
-            }
-        } else if v.grip.as_ref().is_some_and(|(g, _)| *g == grip) {
-            v.grip = None;
-        }
+        let grip = grip_id(n, name);
         let more_id = format!("{id}-more");
         let open = v.menu.as_deref() == Some(more_id.as_str());
         let more = icon_button(
@@ -736,12 +760,11 @@ fn articulations(ui: &mut Ui, p: &mut Part, n: usize, v: &mut View, out: &mut Ve
             );
         }
         cells.push(more.el);
-        if kit::toggle(ui, &mut v.menu, &more_id, more.changed) {
-            let m = kit::menu(ui, &more_id, &["Make default"], 1, None);
+        if kit::toggle(&mut v.menu, &more_id, more.changed) {
+            let m = kit::named_menu(ui, &mut v.menu, &more_id, &["Make default"], None);
             if m.changed.is_some() {
                 p.default_articulation = a;
                 out.push(Action::DefaultArticulation(n, a));
-                v.menu = None;
             }
             cells.push(m.el);
         }
@@ -760,21 +783,9 @@ fn articulations(ui: &mut Ui, p: &mut Part, n: usize, v: &mut View, out: &mut Ve
         p.articulation = a;
         out.push(Action::Articulation(n, a));
     }
-    if let Some((from, to)) = moved {
-        let item = p.articulations.remove(from);
-        p.articulations.insert(to, item);
-        for i in [&mut p.articulation, &mut p.default_articulation] {
-            if *i == from {
-                *i = to;
-            } else if from < *i && *i <= to {
-                *i -= 1;
-            } else if to <= *i && *i < from {
-                *i += 1;
-            }
-        }
-        out.push(Action::MoveArticulation { part: n, from, to });
-    }
-    col(rows).w(Len::Pct(100.))
+    col(rows)
+        .w(Len::Pct(100.))
+        .id(format!("part-{n}-articulations"))
 }
 
 #[cfg(test)]

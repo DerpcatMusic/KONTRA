@@ -14,6 +14,7 @@ use kontra_design::{
 };
 use kontra_ui_model::{AssetRef, ImageMeta};
 use morf::prelude::*;
+use morf_kit::behavior::DragValue;
 
 use super::find::{self, found};
 use super::{Action, App, Format, LibraryFilter, LibrarySort, LibraryView, Shelf, Tiles, tidy};
@@ -93,22 +94,21 @@ fn shared(split: f64) -> f64 {
 /// Draggable divider between libraries and presets; double-click resets.
 fn split(ui: &mut Ui, app: &mut App) -> El {
     let id = "browser-split";
-    let delta = ui.drag_delta_px(id);
     let height = column_height(ui).unwrap_or(600.).max(1.);
-    if ui.active(id) && delta.y.abs() > 0.0 {
-        let at = if app.view.split <= 0. {
-            ui.rect(id)
-                .zip(ui.rect("browser-column"))
-                .map_or(shared(app.view.split), |(edge, top)| {
-                    f64::from(edge.y - top.y) / height
-                })
-        } else {
-            shared(app.view.split)
-        };
-        app.view.split = (at + f64::from(delta.y) / height).clamp(SPLIT_MIN, SPLIT_MAX);
-    }
-    if ui.double_click(id) {
-        app.view.split = 0.;
+    let at = if app.view.split <= 0. {
+        ui.rect(id)
+            .zip(ui.rect("browser-column"))
+            .map_or(shared(app.view.split), |(edge, top)| {
+                f64::from(edge.y - top.y) / height
+            })
+    } else {
+        shared(app.view.split)
+    };
+    // Down gives the libraries more, so the drag runs from the bottom.
+    let range = ((1. - SPLIT_MAX) * height, (1. - SPLIT_MIN) * height);
+    let below = (1. - at) * height;
+    if let Some(px) = super::divider(ui, id, DragValue::vertical(), below, range) {
+        app.view.split = if px > 0. { 1. - px / height } else { 0. };
     }
     let bar = if ui.hovered(id) || ui.active(id) {
         tone_box(Len::Pct(100.), HAIR, Tone::Accent)

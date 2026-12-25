@@ -16,6 +16,7 @@ morf-kit = { workspace = true }
 morf-kit-controls = { workspace = true }
 morf-kit-data = { workspace = true }
 morf-kit-entry = { workspace = true }
+morf-kit-overlay = { workspace = true }
 
 # The editor composes kit widgets and this crate only (`tools/check-design-system.py`).
 [package.metadata.morf-kit]

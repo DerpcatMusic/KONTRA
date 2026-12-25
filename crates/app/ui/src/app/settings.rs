@@ -6,7 +6,7 @@ use morf::prelude::*;
 use morf_kit_overlay::{FilePathAction, FilePathMenuActions, file_path_menu};
 use morf_kit_shell::{
     AboutModal, ActivityItem, ActivitySeverity, DiagnosticsMetrics, DiagnosticsModal, ReportTarget,
-    SettingsSpec, SettingsTab, ShellModal, ShellPage, consume_escape, matari, settings_row,
+    SettingsSpec, SettingsTab, ShellModal, ShellPage, matari, settings_row,
 };
 
 use super::{Action, App, Presentation, SCALES, Sheet};
@@ -425,7 +425,7 @@ pub fn page(
     out: &mut Vec<Action>,
 ) -> ShellPage<'static> {
     if ui.keys().iter().any(|k| k.key == Key::Escape) && app.view.menu.take().is_some() {
-        consume_escape(ui);
+        morf_kit::behavior::consume_escape(ui);
     }
     match modal {
         ShellModal::Settings => settings(ui, app, out).into(),

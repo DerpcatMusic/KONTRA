@@ -13,7 +13,7 @@ pub use kontra_design::tokens::{
     MIXER_SM_H, MIXER_TOOLBAR_RULE_H, MIXER_VLABEL_W, MIXER_WIDE_EXTRA, MIXER_WORK_MIN, NOTCH,
     NOTO_SANS, Palette, RADIUS_NONE, SIDEBAR, SMALL, SPACE, TEXT, TIGHT, TOKENS, accent,
     channel_color, danger, fade, fade_color, fx_category_border, fx_category_color, ground,
-    hairline, hex, ink, lift, look, mixer_floor, ok, palette, parse_hex, part_color, patch_aux_bg,
+    hairline, hex, ink, lift, look, mixer_floor, ok, palette, part_color, patch_aux_bg,
     patch_child_bg, patch_ctrl_bg, patch_edge, patch_parent_bg, patch_slot_active_bg,
     patch_slot_bg, raised, secondary, set_look, srgb, srgba, surface, sync, warning, well,
 };

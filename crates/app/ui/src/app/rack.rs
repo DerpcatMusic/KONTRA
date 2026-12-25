@@ -583,22 +583,19 @@ fn header(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
             .min_w(0);
         items.extend([secondary, vol_pair, solo_mute, dot, more.el, close.el]);
     }
-    if !app.single && kit::toggle(ui, menu, &id("more"), more.changed) {
+    if !app.single && kit::toggle(menu, &id("more"), more.changed) {
         let mut more_items: Vec<&str> = edits.to_vec();
         if !p.cc_bindings.is_empty() {
             more_items.push("Clear MIDI CCs");
         }
         more_items.extend(["Duplicate", "Remove"]);
-        let m = kit::menu(ui, &id("more"), &more_items, 1, None);
+        let m = kit::named_menu(ui, menu, &id("more"), &more_items, None);
         match m.changed.and_then(|i| more_items.get(i)).copied() {
             Some("Clear MIDI CCs") => out.push(Action::CcClearAll(n)),
             Some("Duplicate") => out.push(Action::Duplicate(n)),
             Some("Remove") => out.push(Action::Remove(n)),
             Some(pick) => edit = Some((pick, named.as_deref().unwrap_or(&p.name).to_owned())),
             None => {}
-        }
-        if m.changed.is_some() {
-            *menu = None;
         }
         items.push(m.el);
     }
@@ -686,14 +683,13 @@ fn tabs(ui: &mut Ui, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
             false,
         );
         items.push(r.el);
-        if kit::toggle(ui, menu, &id, r.changed) {
+        if kit::toggle_popup(ui, menu, &id, r.changed) {
             let lines: Vec<El> = p
                 .needs
                 .iter()
                 .map(|l| ink_cap(l.clone()).wrap_text().w(TEXT * 22.))
                 .collect();
             items.push(kit::popup(
-                ui,
                 &id,
                 vtight(lines)
                     .pad(TIGHT)

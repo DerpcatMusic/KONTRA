@@ -528,7 +528,7 @@ fn right_click_opens_context_swap_menu_and_selection_emits_rebuild() {
         Some(center),
         Buttons::default(),
     );
-    let item_id = format!("{}-popup/1", view::surface(0, 2));
+    let item_id = format!("{}:1", view::surface(0, 2));
     let item_center = morf_ui
         .rect(&item_id)
         .map(|r| Point::new(r.x + r.w / 2.0, r.y + r.h / 2.0))

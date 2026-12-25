@@ -366,7 +366,7 @@ impl Look {
     pub fn from_tokens(tokens: &BTreeMap<String, String>) -> Self {
         let mut look = Self::GRAPHITE;
         for (k, v) in tokens {
-            if let Some(c) = parse_hex(v) {
+            if let Some(c) = morf_kit_entry::parse_hex(v) {
                 look.set(k, c);
             }
         }
@@ -586,17 +586,6 @@ pub fn fade(role: Role, alpha: f32) -> Fill {
 pub fn hex(c: Color) -> String {
     let [r, g, b, _] = c.to_srgb_rgba8();
     format!("#{r:02x}{g:02x}{b:02x}")
-}
-
-/// `#rrggbb` (the `#` optional) as a colour.
-#[must_use]
-pub fn parse_hex(s: &str) -> Option<Color> {
-    let s = s.trim().trim_start_matches('#');
-    if s.len() != 6 || !s.is_ascii() {
-        return None;
-    }
-    let byte = |i: usize| u8::from_str_radix(s.get(i..i + 2)?, 16).ok();
-    Some(Color::from_rgba8(byte(0)?, byte(2)?, byte(4)?, 255))
 }
 
 /// Builds a `Color` from normalised sRGB channels (0..1) and opaque alpha.
@@ -1146,7 +1135,10 @@ mod tests {
                 assert_eq!(a.map(hex), b.map(hex), "{name} {k}");
             }
         }
-        assert_eq!(parse_hex("#ff8000").map(hex).as_deref(), Some("#ff8000"));
+        assert_eq!(
+            morf_kit_entry::parse_hex("#ff8000").map(hex).as_deref(),
+            Some("#ff8000")
+        );
     }
 
     #[test]

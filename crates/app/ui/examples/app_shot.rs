@@ -986,14 +986,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         s.click("tab-Rack")?;
         s.click("app-menu")?;
         s.save("app-menu")?;
-        s.click("app-menu-popup/0")?;
+        s.click("app-menu:0")?;
         s.save("settings")?;
         s.click("theme-accent")?;
         s.save("settings-accent-picker")?;
         s.click("theme-accent")?;
         s.click("theme-preset")?;
         s.save("settings-presets")?;
-        s.click("theme-preset/list/1")?;
+        s.click("theme-preset:1")?;
         s.save("settings-midnight")?;
         s.click("theme-reset")?;
         // Below the fold of a long folder list: open it as its button does.

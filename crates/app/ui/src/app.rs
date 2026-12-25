@@ -24,6 +24,7 @@ pub use sound::{Envelope, Filter, Lower, Param, Pass, Sound};
 use kontra_ui_model::Interface;
 use morf::{col, dsl::*, fits, row, runtime::*, stack};
 
+use morf_kit::behavior::{Cx, DragValue};
 use morf_kit_shell::{Shell, ShellModal};
 
 use crate::Pictures;
@@ -394,7 +395,8 @@ pub struct View {
     pub report_search: String,
     pub report_open: Option<usize>,
     pub report_developer: bool,
-    pub grip: Option<(String, usize)>,
+    /// Where the held articulation is now.
+    pub grip: usize,
     pub picked: Option<(usize, usize)>,
     pub clicked: Option<std::time::Instant>,
     pub mapping_group: Option<usize>,
@@ -919,20 +921,31 @@ pub fn browser_width(view: &View, window: f64) -> f64 {
     wanted.clamp(sidebar, max)
 }
 
-fn browser_edge(ui: &mut Ui, app: &mut App) -> f64 {
-    let delta = ui.drag_delta_px("browser-edge");
-    let now = browser_width(&app.view, app.width);
-    if ui.active("browser-edge") && delta.x.abs() > 0.0 {
-        app.view.browser_width = browser_width(
-            &View {
-                browser_width: now + f64::from(delta.x),
-                ..View::default()
-            },
-            app.width,
-        );
+/// Drags the divider `id` between `lo` and `hi` px. Returns its new place, or 0 on a double click:
+/// the view's own size.
+fn divider(
+    ui: &mut Ui,
+    id: &'static str,
+    drag: DragValue<'_>,
+    now: f64,
+    (lo, hi): (f64, f64),
+) -> Option<f64> {
+    let span = (hi - lo).max(1.);
+    let mut at = ((now - lo) / span).clamp(0., 1.);
+    let drag = drag.throw(span as f32).default(at).no_wheel();
+    let moved = Cx::new(ui).run(id, &drag, &mut at).changed();
+    if ui.double_click(id) {
+        return Some(0.);
     }
-    if ui.double_click("browser-edge") {
-        app.view.browser_width = 0.;
+    moved.then(|| (lo + at * span).min(hi))
+}
+
+fn browser_edge(ui: &mut Ui, app: &mut App) -> f64 {
+    let now = browser_width(&app.view, app.width);
+    let sidebar = f64::from(SIDEBAR);
+    let range = (sidebar, (app.width * 0.5).max(sidebar));
+    if let Some(width) = divider(ui, "browser-edge", DragValue::horizontal(), now, range) {
+        app.view.browser_width = width;
     }
     browser_width(&app.view, app.width)
 }
@@ -1245,7 +1258,7 @@ fn header(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         items.push(warn.el);
     }
     let hit = activated(ui, "app-menu");
-    let open = kit::toggle(ui, &mut app.view.menu, "app-menu", hit);
+    let open = kit::toggle(&mut app.view.menu, "app-menu", hit);
     let more = icon_button(
         ui,
         "app-menu",
@@ -1255,15 +1268,14 @@ fn header(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     );
     let mut header = vec![strip(items).grow(1).shrink(1).min_w(0), more.el];
     if open {
-        let picked = kit::menu(
+        let picked = kit::named_menu(
             ui,
+            &mut app.view.menu,
             "app-menu",
             &["Settings", "About", "Diagnostics"],
-            1,
             None,
         );
         if let Some(n) = picked.changed {
-            app.view.menu = None;
             let surfaces = [
                 ShellModal::Settings,
                 ShellModal::About,

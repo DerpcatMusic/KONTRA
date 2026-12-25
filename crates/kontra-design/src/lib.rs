@@ -24,8 +24,8 @@ pub use layout::{
     tone_box, txt, vgroup, vhair, vrule, vtight, warn_cap,
 };
 pub use menus::{
-    dropdown, dropdown_floating, list_row, menu, popup, sectioned_menu, select, toggle_menu,
-    tree_row,
+    dropdown, dropdown_floating, list_row, menu, menu_at, named_menu, popup, sectioned_menu,
+    select, toggle_menu, toggle_popup, tree_row,
 };
 pub use morf_kit::{AccentScope, Emphasis, Plane, Role, Skin, Tone, Type, card, container};
 pub use morf_kit_controls::{
@@ -55,7 +55,7 @@ pub use tokens::{
     fade_color, fallback_font, fx_category_border, fx_category_color, ground, hairline, head_font,
     hex, ink, key_black_held, key_tint_color, kit, kit_for_nudge, kit_hair, kit_scrim, kit_tight,
     kit_with_ink, lift, linear_alpha, look, mixer_floor, mono_font, ok, on_color, palette,
-    parse_hex, part_color, patch_aux_bg, patch_child_bg, patch_ctrl_bg, patch_edge,
-    patch_parent_bg, patch_slot_active_bg, patch_slot_bg, raised, resolve_fill, secondary,
-    set_look, srgb, srgba, stage_color, surface, sync, tween, ui, use_fonts, warning, well,
+    part_color, patch_aux_bg, patch_child_bg, patch_ctrl_bg, patch_edge, patch_parent_bg,
+    patch_slot_active_bg, patch_slot_bg, raised, resolve_fill, secondary, set_look, srgb, srgba,
+    stage_color, surface, sync, tween, ui, use_fonts, warning, well,
 };

@@ -183,6 +183,231 @@ mod bus_fx_and_repeats {
     }
 
     #[test]
+    fn group_output_channel_bus_offset_fallback_and_valid_routing() {
+        let mut store = Store::new(StoreConfig::DEFAULT).expect("store");
+        let mut z = dc_zone(&mut store, "out_ch_fallback_dc", 0.5, 32_768);
+        z.group = 0;
+
+        let mut plan = Plan::new(vec![z], 16);
+        plan.groups[0].mods.clear();
+        // Main (bus 0) + 16 instrument buses (KSP `$NI_BUS_OFFSET + 0..15`), each
+        // with a distinct gain so audio output proves exact routing.
+        plan.buses = vec![kontra_plan::Bus {
+            enabled: true,
+            name: "Main".into(),
+            gain: 1.0,
+            pan: 0.0,
+            inserts: Vec::new(),
+            sends: Vec::new(),
+            to_main: true,
+            output: 0,
+            muted: false,
+            solo: false,
+            solo_safe: false,
+            mono: false,
+            mods: Vec::new(),
+            blends: Vec::new(),
+            lfos: Vec::new(),
+        }];
+        for i in 0..16usize {
+            plan.buses.push(kontra_plan::Bus {
+                enabled: true,
+                name: format!("Bus {}", i + 1),
+                // Bus 0..15 gains 0.20..0.50 so every bus is audibly distinct from
+                // main (0.50 * 0.50 insert = 0.25) and bypass (-2 -> 0.50).
+                gain: 0.20 + (i as f32) * 0.02,
+                pan: 0.0,
+                inserts: Vec::new(),
+                sends: Vec::new(),
+                to_main: true,
+                output: 0,
+                muted: false,
+                solo: false,
+                solo_safe: false,
+                mono: false,
+                mods: Vec::new(),
+                blends: Vec::new(),
+                lfos: Vec::new(),
+            });
+        }
+        plan.inserts = vec![Some(ir::Effect {
+            kind: ir::EffectKind::Gain(0.5),
+            bypass: false,
+            output: 1.0,
+            dry: 0.0,
+        })];
+        plan.scripts.push(compile_min_ksp(
+            r#"
+        on init
+            set_engine_par($ENGINE_PAR_OUTPUT_CHANNEL, $NI_BUS_OFFSET + (-1), 0, -1, -1)
+            message(get_engine_par($ENGINE_PAR_OUTPUT_CHANNEL, 0, -1, -1))
+        end on
+        on controller
+            if (%CC[22] < 16)
+                set_engine_par($ENGINE_PAR_OUTPUT_CHANNEL, $NI_BUS_OFFSET + %CC[22], 0, -1, -1)
+            end if
+            if (%CC[22] = 16)
+                set_engine_par($ENGINE_PAR_OUTPUT_CHANNEL, $NI_BUS_OFFSET + (-1), 0, -1, -1)
+            end if
+            if (%CC[22] = 17)
+                set_engine_par($ENGINE_PAR_OUTPUT_CHANNEL, $NI_BUS_OFFSET + 16, 0, -1, -1)
+            end if
+            if (%CC[22] = 18)
+                set_engine_par($ENGINE_PAR_OUTPUT_CHANNEL, -1, 0, -1, -1)
+            end if
+            if (%CC[22] = 19)
+                set_engine_par($ENGINE_PAR_OUTPUT_CHANNEL, -2, 0, -1, -1)
+            end if
+            if (%CC[22] = 20)
+                set_engine_par($ENGINE_PAR_OUTPUT_CHANNEL, 2, 0, -1, -1)
+            end if
+            if (%CC[22] = 21)
+                set_engine_par($ENGINE_PAR_OUTPUT_CHANNEL, 0, 0, -1, -1)
+            end if
+            message(get_engine_par($ENGINE_PAR_OUTPUT_CHANNEL, 0, -1, -1))
+        end on
+        "#,
+            &[(
+                "$ENGINE_PAR_OUTPUT_CHANNEL",
+                ir::Drives::Engine(EnginePar::OutputChannel),
+            )],
+        ));
+
+        let mut engine = Engine::new(Arc::new(plan), store.client(), RATE);
+        assert_eq!(
+            engine.last_message(),
+            "-1",
+            "on init $NI_BUS_OFFSET + (-1) must fall back to default instrument output (-1)"
+        );
+        assert_eq!(
+            engine.unhandled_actions(),
+            [],
+            "on init $NI_BUS_OFFSET + (-1) must not emit unhandled_actions"
+        );
+        assert_eq!(
+            engine.unanswered_pars(),
+            [],
+            "on init $NI_BUS_OFFSET + (-1) must not emit unanswered_pars"
+        );
+
+        let mut stem0 = vec![[0.0f32; 2]; 256];
+        let mut stem1 = vec![[0.0f32; 2]; 256];
+        let mut stem2 = vec![[0.0f32; 2]; 256];
+        let on = Timed {
+            at: SampleTime(0),
+            body: Event::NoteOn {
+                note: HostNote {
+                    port: 0,
+                    channel: 0,
+                    key: 60,
+                    id: 1,
+                    clap: false,
+                },
+                velocity: 1.0,
+                tune: 0.0,
+            },
+        };
+        engine.process_multi(&mut [&mut stem0, &mut stem1, &mut stem2], &[on]);
+        // Default main output: 0.50 DC * 0.50 Insert FX = 0.25 on stem 0.
+        assert!(
+            (stem0[128][0] - 0.25).abs() < 0.02,
+            "on init $NI_BUS_OFFSET + (-1) must route to default main output (0.25): got {}",
+            stem0[128][0]
+        );
+
+        let send_cc = |eng: &mut Engine,
+                       val: u8,
+                       s0: &mut [[f32; 2]],
+                       s1: &mut [[f32; 2]],
+                       s2: &mut [[f32; 2]]| {
+            let ev = Timed {
+                at: eng.now(),
+                body: Event::midi1(0xB0, 22, val),
+            };
+            eng.process_multi(&mut [s0, s1, s2], &[ev]);
+        };
+
+        // Valid instrument buses `$NI_BUS_OFFSET + 0..15` route cleanly and read back `1024 + i`.
+        for i in 0..16u8 {
+            send_cc(&mut engine, i, &mut stem0, &mut stem1, &mut stem2);
+            let want_read = (1024 + i32::from(i)).to_string();
+            assert_eq!(engine.last_message(), want_read, "bus {i} readback");
+            let bus_gain = 0.20 + f32::from(i) * 0.02;
+            let want_lvl = 0.5 * bus_gain * 0.5;
+            assert!(
+                (stem0[128][0] - want_lvl).abs() < 0.02,
+                "bus {i} level: want {want_lvl}, got {}",
+                stem0[128][0]
+            );
+        }
+
+        // `$NI_BUS_OFFSET + (-1)` from an active bus returns to default main output (-1, ~0.25).
+        send_cc(&mut engine, 16, &mut stem0, &mut stem1, &mut stem2);
+        assert_eq!(engine.last_message(), "-1");
+        assert!(
+            (stem0[128][0] - 0.25).abs() < 0.02,
+            "runtime $NI_BUS_OFFSET + (-1) must return to main output: got {}",
+            stem0[128][0]
+        );
+
+        // Route onto bus 0 first, then verify out-of-range `$NI_BUS_OFFSET + 16` falls back to main.
+        send_cc(&mut engine, 0, &mut stem0, &mut stem1, &mut stem2);
+        assert_eq!(engine.last_message(), "1024");
+        send_cc(&mut engine, 17, &mut stem0, &mut stem1, &mut stem2);
+        assert_eq!(engine.last_message(), "-1");
+        assert!(
+            (stem0[128][0] - 0.25).abs() < 0.02,
+            "out-of-range $NI_BUS_OFFSET + 16 must fall back to default main output: got {}",
+            stem0[128][0]
+        );
+
+        // Explicit `-1` routes cleanly to main output (~0.25).
+        send_cc(&mut engine, 0, &mut stem0, &mut stem1, &mut stem2);
+        send_cc(&mut engine, 18, &mut stem0, &mut stem1, &mut stem2);
+        assert_eq!(engine.last_message(), "-1");
+        assert!((stem0[128][0] - 0.25).abs() < 0.02);
+
+        // `-2` bypasses Instrument Insert FX (0.5x) -> ~0.50 on stem 0 and reads back `-2`.
+        send_cc(&mut engine, 19, &mut stem0, &mut stem1, &mut stem2);
+        assert_eq!(engine.last_message(), "-2");
+        assert!(
+            (stem0[128][0] - 0.50).abs() < 0.02,
+            "group -2 must bypass Instrument Insert FX (0.50): got {}",
+            stem0[128][0]
+        );
+
+        // Direct output stem `2` routes to stem 2 (~0.50) and silences stem 0.
+        send_cc(&mut engine, 20, &mut stem0, &mut stem1, &mut stem2);
+        assert_eq!(engine.last_message(), "2");
+        assert!(stem0[128][0].abs() < 1e-4);
+        assert!((stem2[128][0] - 0.50).abs() < 0.02);
+
+        // `$NI_BUS_OFFSET + (-1)` from a direct stem clears direct_out and returns to main output!
+        send_cc(&mut engine, 16, &mut stem0, &mut stem1, &mut stem2);
+        assert_eq!(engine.last_message(), "-1");
+        assert!(stem2[128][0].abs() < 1e-4);
+        assert!((stem0[128][0] - 0.25).abs() < 0.02);
+
+        // `0` also routes to main output (~0.25).
+        send_cc(&mut engine, 20, &mut stem0, &mut stem1, &mut stem2);
+        send_cc(&mut engine, 21, &mut stem0, &mut stem1, &mut stem2);
+        assert_eq!(engine.last_message(), "-1");
+        assert!(stem2[128][0].abs() < 1e-4);
+        assert!((stem0[128][0] - 0.25).abs() < 0.02);
+
+        assert_eq!(
+            engine.unhandled_actions(),
+            [],
+            "all valid and fallback $ENGINE_PAR_OUTPUT_CHANNEL calls must emit zero unhandled_actions"
+        );
+        assert_eq!(
+            engine.unanswered_pars(),
+            [],
+            "all valid and fallback $ENGINE_PAR_OUTPUT_CHANNEL calls must emit zero unanswered_pars"
+        );
+    }
+
+    #[test]
     fn runtime_fx_load_type_stages_next_line_knobs_and_supports_group_slots() {
         let mut store = Store::new(StoreConfig::DEFAULT).expect("store");
         let mut z = dc_zone(&mut store, "fx_stage_dc", 0.5, 16_384);

@@ -20,7 +20,7 @@ fn a_theme_preset_applies_at_once_and_is_saved() {
     settle(&mut ui, &mut app);
     click(&mut ui, &mut app, "theme-preset");
     settle(&mut ui, &mut app);
-    let mut actions = click(&mut ui, &mut app, "theme-preset/list/1");
+    let mut actions = click(&mut ui, &mut app, "theme-preset:1");
     actions.extend(settle(&mut ui, &mut app));
     let midnight = Look::PRESETS[1].1;
     assert_eq!(theme::look(), midnight);

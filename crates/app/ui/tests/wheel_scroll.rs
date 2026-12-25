@@ -457,7 +457,7 @@ fn settings_about_report_mixer_mapping_pick_and_menus_scroll_with_wheel() {
     settle(&mut ui, &mut app);
     let menu_id = kontra_ui::input::surface(0, 1);
     click(&mut ui, &mut app, &menu_id);
-    let popup_rows = format!("{menu_id}-popup/rows");
+    let popup_rows = format!("{menu_id}:menu::rows");
     let pos = center(&ui, &popup_rows);
     wheel_at(&mut ui, &mut app, pos, Vec2::new(0., 80.), Mods::default());
     assert!(

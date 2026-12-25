@@ -15,7 +15,7 @@ use crate::layout::{
 };
 use crate::tokens::{
     CONTROL, HAIR, LookSet, MIXER_FX_KNOB_SIZE, SPACE, TEXT, TIGHT, WEIGHT_SEMIBOLD, edges, hex,
-    ink, kit, kit_for_nudge, palette, parse_hex, secondary, warning,
+    ink, kit, kit_for_nudge, palette, secondary, warning,
 };
 
 /// Top of KONTRA's wedge fader scale (+6 dB).
@@ -831,7 +831,7 @@ pub fn color_picker(ui: &mut Ui, id: &str, color: &mut Color) -> Response<bool> 
         let resp = entry(ui, &hex_id, "#rrggbb", &mut hex_text);
         let mut edited = false;
         if resp.changed
-            && let Some(parsed) = parse_hex(&hex_text)
+            && let Some(parsed) = morf_kit_entry::parse_hex(&hex_text)
         {
             *color = parsed;
             edited = true;
