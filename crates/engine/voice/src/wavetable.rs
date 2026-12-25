@@ -505,8 +505,13 @@ fn read_level_unscaled(slice: &[i16], q: f32, lofi: bool) -> f32 {
 /// Hermite cuts Hermite evaluations from 4 -> 2 per sample.
 #[inline(always)]
 fn read_morphed_level_unscaled(s0: &[i16], s1: &[i16], morph: f32, q: f32, lofi: bool) -> f32 {
-    if s0.is_empty() || s1.len() != s0.len() {
+    if s0.is_empty() || s1.is_empty() {
         return 0.0;
+    }
+    if s1.len() != s0.len() {
+        let a = read_level_unscaled(s0, q, lofi);
+        let b = read_level_unscaled(s1, q, lofi);
+        return a.algebraic_add((b - a).algebraic_mul(morph));
     }
     eval_taps(s0.len(), q, lofi, |idx| {
         let a = f32::from(s0.get(idx).copied().unwrap_or(0));
@@ -1337,6 +1342,35 @@ mod tests {
         assert!(Table::new((vec![0; 8].into(), 1.0), spans.clone(), read).is_some());
         assert!(Table::new((vec![0; 4].into(), 1.0), spans, read).is_none());
         assert!(Table::new((vec![0; 8].into(), 1.0), vec![(0, 8); 3].into(), read).is_none());
+    }
+
+    #[test]
+    fn read_morphed_level_unscaled_handles_mismatched_span_lengths() {
+        let s0: Vec<i16> = (0..4096)
+            .map(|i| {
+                let p = i as f64 / 4096.0;
+                ((std::f64::consts::TAU * p).sin() * 24_000.0).round() as i16
+            })
+            .collect();
+        let s1: Vec<i16> = (0..512)
+            .map(|i| {
+                let p = i as f64 / 512.0;
+                ((std::f64::consts::TAU * 2.0 * p).cos() * 20_000.0).round() as i16
+            })
+            .collect();
+        let morph = 0.5f32;
+        for lofi in [false, true] {
+            for k in 0..32 {
+                let q = (k as f64 + 0.37) / 32.0;
+                let got = read_morphed_level_unscaled(&s0, &s1, morph, q as f32, lofi);
+                let want = ((std::f64::consts::TAU * q).sin() * 24_000.0) * 0.5
+                    + ((std::f64::consts::TAU * 2.0 * q).cos() * 20_000.0) * 0.5;
+                assert!(
+                    (f64::from(got) - want).abs() < 40.0,
+                    "lofi={lofi} q={q}: got={got}, want={want}"
+                );
+            }
+        }
     }
 
     fn osc(unit: Unit, tune: f32) -> ModOsc {

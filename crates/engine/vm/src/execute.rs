@@ -316,7 +316,7 @@ pub(crate) fn execute(
             }
             Op::TFromReal => {
                 let mut t = Text::EMPTY;
-                t.push_fmt(format_args!("{:.6}", pop_real!()));
+                t.push_real(pop_real!());
                 push_text!(t);
             }
             Op::TConcat => {

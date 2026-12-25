@@ -642,7 +642,12 @@ fn demo_strings_ir() -> ir::Instrument {
                     },
                 ],
                 inserts: vec![
-                    demo_effect("Filter", ir::RackAt::Group(gi as u32)),
+                    demo_effect("Filter", ir::RackAt::Group(gi as u32)).map(|mut fx| {
+                        if let ir::EffectKind::Filter(f) = &mut fx.kind {
+                            f.hz = 4_200.0;
+                        }
+                        fx
+                    }),
                     demo_effect("Tape", ir::RackAt::Group(gi as u32)),
                     demo_effect("EQ", ir::RackAt::Group(gi as u32)),
                 ],
@@ -1319,5 +1324,23 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn demo_strings_group_filter_uses_musical_cutoff() {
+        let inst = demo_strings_ir();
+        let fx = inst.groups[0].inserts[0]
+            .as_ref()
+            .expect("group 0 insert 0 is Filter");
+        match &fx.kind {
+            ir::EffectKind::Filter(f) => {
+                assert!(
+                    (f.hz - 4_200.0).abs() < 1e-3,
+                    "02-editor-signal-flow demo Filter cutoff must be 4.2 kHz, got {} Hz",
+                    f.hz
+                );
+            }
+            other => panic!("expected Filter in group 0 insert 0, got {other:?}"),
+        }
     }
 }

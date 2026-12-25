@@ -110,6 +110,21 @@ fn own() -> Vec<ir::Effect> {
             dc_hz: 5.0,
             mono: false,
         })),
+        unit(K::Filter(ir::Filter {
+            pass: ir::Pass::Low,
+            hz: 1_200.0,
+            stages: 1,
+            ladder: Some(ir::Ladder::Ar {
+                mode: ir::ArMode::Low,
+                pole_morph: 0.0,
+                curve: [2.065_561, 1.749_079],
+            }),
+            damping: [2.0, std::f32::consts::SQRT_2, std::f32::consts::SQRT_2],
+            gain: 1.0,
+            band_2v1: false,
+            octaves: 12.0,
+            q_octaves: 4.0,
+        })),
         unit(K::MultibandComp(ir::MultibandComp {
             low_hz: 200.0,
             high_hz: 2_500.0,
@@ -184,21 +199,6 @@ fn core_defaults() -> Vec<ir::Effect> {
             pan: 0.0,
         }),
         unit(K::Eq([ir::Bell::FLAT; 4])),
-        unit(K::Filter(ir::Filter {
-            pass: ir::Pass::Low,
-            hz: 26.0,
-            stages: 1,
-            ladder: Some(ir::Ladder::Ar {
-                mode: ir::ArMode::Low,
-                pole_morph: 0.0,
-                curve: [2.065_561, 1.749_079],
-            }),
-            damping: [2.0, std::f32::consts::SQRT_2, std::f32::consts::SQRT_2],
-            gain: 1.0,
-            band_2v1: false,
-            octaves: 12.0,
-            q_octaves: 4.0,
-        })),
         unit(K::Shaper(default_shaper.clone())),
         unit(K::Crush(ir::Crush {
             rate: 4_000.0,
@@ -505,6 +505,21 @@ fn core_defaults() -> Vec<ir::Effect> {
             smooth: 0.0,
             gain: 1.0,
         })),
+        unit(K::Filter(ir::Filter {
+            pass: ir::Pass::Low,
+            hz: 1_200.0,
+            stages: 1,
+            ladder: Some(ir::Ladder::Ar {
+                mode: ir::ArMode::Low,
+                pole_morph: 0.0,
+                curve: [2.065_561, 1.749_079],
+            }),
+            damping: [2.0, std::f32::consts::SQRT_2, std::f32::consts::SQRT_2],
+            gain: 1.0,
+            band_2v1: false,
+            octaves: 12.0,
+            q_octaves: 4.0,
+        })),
         unit(K::MultibandComp(ir::MultibandComp {
             low_hz: 200.0,
             high_hz: 2_500.0,
@@ -616,4 +631,25 @@ pub fn unit(name: &str, at: ir::RackAt) -> Option<ir::Effect> {
         ir::RackAt::Sends => ir::Effect { dry: 0.0, ..e },
         _ => e,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_filter_cutoff_is_musical_not_sub_bass() {
+        let effect = unit("Filter", ir::RackAt::MainBus).expect("Filter kind exists");
+        match effect.kind {
+            ir::EffectKind::Filter(f) => {
+                assert_eq!(f.pass, ir::Pass::Low);
+                assert!(
+                    (f.hz - 1_200.0).abs() < 1e-3,
+                    "newly inserted Filter must open at 1.2 kHz, got {} Hz",
+                    f.hz
+                );
+            }
+            other => panic!("expected Filter effect, got {other:?}"),
+        }
+    }
 }

@@ -4410,8 +4410,16 @@ unsafe fn wt_warped_mod_loop_avx512<
 
 #[inline]
 fn read_morphed_scalar(s0: &[i16], s1: &[i16], morph: f32, q: f32) -> f32 {
-    if s0.is_empty() || s1.len() != s0.len() || !q.is_finite() {
+    if s0.is_empty() || !q.is_finite() {
         return 0.0;
+    }
+    if morph != 0.0 && s1.len() != s0.len() {
+        if s1.is_empty() {
+            return 0.0;
+        }
+        let a = read_morphed_scalar(s0, s0, 0.0, q);
+        let b = read_morphed_scalar(s1, s1, 0.0, q);
+        return a + (b - a) * morph;
     }
     let q = q - q.floor();
     let mask = s0.len() - 1;

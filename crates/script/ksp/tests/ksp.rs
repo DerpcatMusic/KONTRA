@@ -148,8 +148,24 @@ fn arithmetic_loops_select_and_text() {
     assert_eq!(r.int("$big"), i32::MIN);
     assert_eq!(r.int("$pick"), 2);
     assert_eq!(r.int("$i"), 17);
-    assert_eq!(r.text("@s"), "sum 25 r 3.000000");
-    assert_eq!(r.host.messages, ["sum 25 r 3.000000"]);
+    assert_eq!(r.text("@s"), "sum 25 r 3");
+    assert_eq!(r.host.messages, ["sum 25 r 3"]);
+}
+
+/// Real-to-string conversion matches Kontakt 8.13's C `%.*g` (precision 15),
+/// trimming trailing fractional zeros (e.g. `-346.8dB`, not `-346.800000dB`).
+#[test]
+fn real_to_string_trims_trailing_zeros_like_kontakt() {
+    let r = Run::new(
+        "on init
+            declare @db
+            declare @sci
+            @db := -346.8 & \"dB\"
+            @sci := 0.0001 & \" / \" & 0.00001
+        end on",
+    );
+    assert_eq!(r.text("@db"), "-346.8dB");
+    assert_eq!(r.text("@sci"), "0.0001 / 1e-05");
 }
 
 /// Division and `mod` by zero, as Kontakt 8.13 does (oracle probes,

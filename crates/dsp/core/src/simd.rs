@@ -1137,8 +1137,13 @@ fn wt_read_one(s: &[i16], q: f32, lofi: bool) -> f32 {
 #[inline(always)]
 fn wt_read_morphed(s0: &[i16], s1: &[i16], morph: f32, q: f32, lofi: bool) -> f32 {
     let len = s0.len();
-    if len == 0 || s1.len() != len {
+    if len == 0 || s1.is_empty() {
         return 0.0;
+    }
+    if s1.len() != len {
+        let a = wt_read_one(s0, q, lofi);
+        let b = wt_read_one(s1, q, lofi);
+        return a.algebraic_add((b - a).algebraic_mul(morph));
     }
     let mask = len - 1;
     let at = (len as f32).algebraic_mul(q);
@@ -1796,5 +1801,167 @@ mod tests {
         for frame in &dst {
             assert!(frame[0].is_finite() && frame[1].is_finite());
         }
+    }
+
+    #[test]
+    fn wavetable_mismatched_mip_spans_match_f64_oracle() {
+        use crate::simd::wavetable::{
+            WtModParams, WtWarpSpec, wavetable_fast_const_simd, wavetable_ramped_const_simd,
+            wavetable_warped_mod_simd,
+        };
+
+        let make_sine = |n: usize| -> Vec<i16> {
+            (0..n)
+                .map(|i| {
+                    let p = i as f64 / n as f64;
+                    ((std::f64::consts::TAU * p).sin() * 24_000.0).round() as i16
+                })
+                .collect()
+        };
+        let make_cos2 = |n: usize| -> Vec<i16> {
+            (0..n)
+                .map(|i| {
+                    let p = i as f64 / n as f64;
+                    ((std::f64::consts::TAU * 2.0 * p).cos() * 20_000.0).round() as i16
+                })
+                .collect()
+        };
+
+        // Mismatched span sizes across adjacent cycles (e.g. 4096 vs 512).
+        let s00 = make_sine(4096);
+        let s01 = make_sine(4096);
+        let s10 = make_cos2(512);
+        let s11 = make_cos2(256);
+
+        let morph = 0.4f32;
+        let blend = 0.35f32;
+        let start_p = 0.07f64;
+        let step_p = 440.0 / 48_000.0;
+        let scale = 1.0f32 / 32_767.0;
+        let n = 128usize;
+
+        let oracle: Vec<f64> = (0..n)
+            .map(|i| {
+                let raw = start_p + step_p * i as f64;
+                let p = raw - raw.floor();
+                let a = (std::f64::consts::TAU * p).sin() * 24_000.0;
+                let b = (std::f64::consts::TAU * 2.0 * p).cos() * 20_000.0;
+                (a + (b - a) * f64::from(morph)) * f64::from(scale)
+            })
+            .collect();
+
+        for lofi in [false, true] {
+            let mut out = vec![[0.0f32; 2]; n];
+            let mut tail = [0.0f32; 4];
+            let mut last = 0.0f32;
+            wavetable_fast_const(
+                &s00, &s01, &s10, &s11, morph, blend, lofi, start_p, step_p, scale, None,
+                &mut tail, &mut last, &mut out,
+            );
+            let max_err = out
+                .iter()
+                .zip(&oracle)
+                .map(|(g, &w)| (f64::from(g[0]) - w).abs())
+                .fold(0.0f64, f64::max);
+            assert!(
+                max_err < 2e-3,
+                "wavetable_fast_const(lofi={lofi}) mismatched-span error too high: {max_err}"
+            );
+        }
+
+        let mut out_fast = vec![[0.0f32; 2]; n];
+        let (mut tail, mut last) = ([0.0f32; 4], 0.0f32);
+        wavetable_fast_const_simd(
+            &s00,
+            &s01,
+            &s10,
+            &s11,
+            morph,
+            blend,
+            false,
+            start_p,
+            step_p,
+            scale,
+            None,
+            &mut tail,
+            &mut last,
+            &mut out_fast,
+        );
+        let max_err_fast = out_fast
+            .iter()
+            .zip(&oracle)
+            .map(|(g, &w)| (f64::from(g[0]) - w).abs())
+            .fold(0.0f64, f64::max);
+        assert!(
+            max_err_fast < 2e-3,
+            "wavetable_fast_const_simd mismatched-span error too high: {max_err_fast}"
+        );
+
+        let mut out_ramp = vec![[0.0f32; 2]; n];
+        let (mut tail, mut last) = ([0.0f32; 4], 0.0f32);
+        wavetable_ramped_const_simd(
+            &s00,
+            &s01,
+            &s10,
+            &s11,
+            morph,
+            0.0,
+            blend,
+            start_p,
+            step_p,
+            0.0,
+            scale,
+            0.0,
+            None,
+            &mut tail,
+            &mut last,
+            &mut out_ramp,
+        );
+        let max_err_ramp = out_ramp
+            .iter()
+            .zip(&oracle)
+            .map(|(g, &w)| (f64::from(g[0]) - w).abs())
+            .fold(0.0f64, f64::max);
+        assert!(
+            max_err_ramp < 2e-3,
+            "wavetable_ramped_const_simd mismatched-span error too high: {max_err_ramp}"
+        );
+
+        let mut out_warp = vec![[0.0f32; 2]; n];
+        let (mut mp, mut off, mut tail, mut last) = (0.0f64, 0.0f64, [0.0f32; 4], 0.0f32);
+        wavetable_warped_mod_simd(
+            &s00,
+            &s01,
+            &s10,
+            &s11,
+            morph,
+            0.0,
+            blend,
+            start_p,
+            step_p,
+            0.0,
+            scale,
+            1.0,
+            0.0,
+            WtWarpSpec::OFF,
+            WtWarpSpec::OFF,
+            WtModParams::OFF,
+            None,
+            None,
+            &mut mp,
+            &mut off,
+            &mut tail,
+            &mut last,
+            &mut out_warp,
+        );
+        let max_err_warp = out_warp
+            .iter()
+            .zip(&oracle)
+            .map(|(g, &w)| (f64::from(g[0]) - w).abs())
+            .fold(0.0f64, f64::max);
+        assert!(
+            max_err_warp < 2e-3,
+            "wavetable_warped_mod_simd mismatched-span error too high: {max_err_warp}"
+        );
     }
 }

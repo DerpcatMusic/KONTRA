@@ -628,18 +628,9 @@ mod ui {
             widget(&live.tree, "$out").text.clone()
         };
         let _ = send(&mut engine, &mut live, 0, 0.25, 1);
-        assert_eq!(
-            send(&mut engine, &mut live, 1, 0.75, 1),
-            "1 0.250000 0.750000"
-        );
-        assert_eq!(
-            send(&mut engine, &mut live, 1, 0.8, 3),
-            "3 0.250000 0.800000"
-        );
-        assert_eq!(
-            send(&mut engine, &mut live, 0, 0.25, 2),
-            "2 0.250000 0.800000"
-        );
+        assert_eq!(send(&mut engine, &mut live, 1, 0.75, 1), "1 0.25 0.75");
+        assert_eq!(send(&mut engine, &mut live, 1, 0.8, 3), "3 0.25 0.8");
+        assert_eq!(send(&mut engine, &mut live, 0, 0.25, 2), "2 0.25 0.8");
     }
 
     /// A label's tab advances one space in the pixel font's family and about two

@@ -62,6 +62,107 @@ impl Text {
         let _ = fmt::write(&mut sink, args);
         sink.1
     }
+
+    /// Formats a KSP real (`f64`) identically to Kontakt 8.13's
+    /// `snprintf(buf, cap, "%.*g", 15, v)` without heap allocation. False if cut.
+    pub fn push_real(&mut self, v: f64) -> bool {
+        if !v.is_finite() {
+            return self.push(if v.is_nan() {
+                "nan"
+            } else if v.is_sign_negative() {
+                "-inf"
+            } else {
+                "inf"
+            });
+        }
+        struct Buf {
+            data: [u8; 32],
+            len: usize,
+        }
+        impl fmt::Write for Buf {
+            fn write_str(&mut self, s: &str) -> fmt::Result {
+                let bytes = s.as_bytes();
+                let take = bytes.len().min(self.data.len().saturating_sub(self.len));
+                if let (Some(dst), Some(src)) = (
+                    self.data.get_mut(self.len..self.len + take),
+                    bytes.get(..take),
+                ) {
+                    dst.copy_from_slice(src);
+                    self.len += take;
+                }
+                Ok(())
+            }
+        }
+        let mut buf = Buf {
+            data: [0; 32],
+            len: 0,
+        };
+        let _ = fmt::write(&mut buf, format_args!("{v:.14e}"));
+        let raw = buf
+            .data
+            .get(..buf.len)
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .unwrap_or("0");
+        let (neg, rest) = match raw.strip_prefix('-') {
+            Some(r) => (true, r),
+            None => (false, raw),
+        };
+        let Some((mant, exp_str)) = rest.split_once('e') else {
+            return self.push(raw);
+        };
+        let exp: i32 = exp_str.parse().unwrap_or(0);
+        let mut digits = [0u8; 16];
+        let mut dlen = 0usize;
+        for b in mant.bytes() {
+            if b != b'.'
+                && let Some(slot) = digits.get_mut(dlen)
+            {
+                *slot = b;
+                dlen += 1;
+            }
+        }
+        while dlen > 1 && digits.get(dlen - 1) == Some(&b'0') {
+            dlen -= 1;
+        }
+        let dstr = digits
+            .get(..dlen)
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .unwrap_or("0");
+        let mut ok = true;
+        if neg {
+            ok &= self.push("-");
+        }
+        if (-4..15).contains(&exp) {
+            if exp < 0 {
+                ok &= self.push("0.");
+                for _ in 0..(-exp - 1) {
+                    ok &= self.push("0");
+                }
+                ok &= self.push(dstr);
+            } else {
+                let int_digits = (exp + 1) as usize;
+                if int_digits >= dlen {
+                    ok &= self.push(dstr);
+                    for _ in 0..(int_digits - dlen) {
+                        ok &= self.push("0");
+                    }
+                } else if let Some((head, tail)) = dstr.split_at_checked(int_digits) {
+                    ok &= self.push(head);
+                    ok &= self.push(".");
+                    ok &= self.push(tail);
+                }
+            }
+        } else if let Some((first, rest)) = dstr.split_at_checked(1) {
+            ok &= self.push(first);
+            if !rest.is_empty() {
+                ok &= self.push(".");
+                ok &= self.push(rest);
+            }
+            let sign = if exp < 0 { '-' } else { '+' };
+            ok &= self.push_fmt(format_args!("e{sign}{:02}", exp.unsigned_abs()));
+        }
+        ok
+    }
 }
 
 impl PartialEq for Text {
@@ -94,5 +195,37 @@ mod tests {
         let mut t = Text::from_str_cut("gain ").0;
         assert!(t.push_fmt(format_args!("{}", -12)));
         assert_eq!(t.as_str(), "gain -12");
+    }
+
+    #[test]
+    fn push_real_matches_kontakt_printf_g15() {
+        let cases = [
+            (0.0, "0"),
+            (-0.0, "-0"),
+            (3.0, "3"),
+            (-346.8, "-346.8"),
+            (1.5, "1.5"),
+            (0.123456789012345, "0.123456789012345"),
+            (0.1234567890123456, "0.123456789012346"),
+            (0.0001, "0.0001"),
+            (9.99999999999999e-5, "9.99999999999999e-05"),
+            (9.999999999999999e-5, "0.0001"),
+            (1e-5, "1e-05"),
+            (1.23e-5, "1.23e-05"),
+            (1e14, "100000000000000"),
+            (999_999_999_999_999.0, "999999999999999"),
+            (1e15, "1e+15"),
+            (1.23456789012345e15, "1.23456789012345e+15"),
+            (-1e-6, "-1e-06"),
+            (1e100, "1e+100"),
+            (f64::INFINITY, "inf"),
+            (f64::NEG_INFINITY, "-inf"),
+            (f64::NAN, "nan"),
+        ];
+        for (val, want) in cases {
+            let mut t = Text::EMPTY;
+            assert!(t.push_real(val));
+            assert_eq!(t.as_str(), want, "push_real({val:?})");
+        }
     }
 }
