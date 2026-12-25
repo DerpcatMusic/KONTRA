@@ -10,7 +10,7 @@ PR: the squash merge that last changed each row's evidence line (`Parity: <row-i
 
 | Criterion | Items | tested | done | partial | unseen | missing | % tested | % passing |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Scripting (KSP): commands, callbacks and variables | 714 | 348 | 366 | 0 | 0 | 0 | 48.7 | 100.0 |
+| Scripting (KSP): commands, callbacks and variables | 714 | 373 | 341 | 0 | 0 | 0 | 52.2 | 100.0 |
 | Script parameters: engine, control and zone | 966 | 135 | 692 | 139 | 0 | 0 | 14.0 | 85.6 |
 | Instrument panels: each control type and property | 292 | 247 | 41 | 4 | 0 | 0 | 84.6 | 98.6 |
 | Effects and modulators | 234 | 78 | 133 | 23 | 0 | 0 | 33.3 | 90.2 |
@@ -47,9 +47,9 @@ PR: the squash merge that last changed each row's evidence line (`Parity: <row-i
 |   UVI DSP: time-stretch / slicing | 12 | 0 | 8 | 0 | 0 | 4 | 0.0 | 66.7 |
 |   UVI DSP: utility | 51 | 5 | 29 | 0 | 0 | 17 | 9.8 | 66.7 |
 | Parameters | 3065 | 325 | 1230 | 30 | 0 | 1480 | 10.6 | 50.7 |
-| **Kontakt overall** | 2335 | 864 | 1232 | 166 | 61 | 12 | 37.0 | 89.8 |
+| **Kontakt overall** | 2335 | 889 | 1207 | 166 | 61 | 12 | 38.1 | 89.8 |
 | **UVI overall** | 3892 | 561 | 1637 | 32 | 0 | 1662 | 14.4 | 56.5 |
-| **All** | 6227 | 1425 | 2869 | 198 | 61 | 1674 | 22.9 | 69.0 |
+| **All** | 6227 | 1450 | 2844 | 198 | 61 | 1674 | 23.3 | 69.0 |
 | **Kontakt corpus** (playable) | 1881 | 1820 | 0 | 61 | 0 | 0 | 96.8 | 96.8 |
 | **Kontakt corpus** (clean: 0 audible/script drops) | 1881 | 958 | 0 | 923 | 0 | 0 | 50.9 | 50.9 |
 | **UVI corpus** (playable) | 660 | 659 | 0 | 1 | 0 | 0 | 99.8 | 99.8 |
@@ -167,7 +167,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | done | `kontakt.ksp.var.NI_DISTORTION_TYPE_TUBE` | ni_distortion_type_tube |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.var.NI_DND_ACCEPT_MULTIPLE` | ni_dnd_accept_multiple |  |  |  | Control Parameters |
 | done | `kontakt.ksp.var.NI_DND_ACCEPT_NONE` | ni_dnd_accept_none |  |  |  | Control Parameters |
-| tested | `kontakt.ksp.var.NI_DND_ACCEPT_ONE` | ni_dnd_accept_one | [ui_and_edit_tab.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui_and_edit_tab.rs) | #1162 | 2026-12-25 | Control Parameters |
+| tested | `kontakt.ksp.var.NI_DND_ACCEPT_ONE` | ni_dnd_accept_one | [parity_l2_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/parity_l2_proofs.rs) | #1282 | 2026-12-25 | Control Parameters |
 | done | `kontakt.ksp.var.NI_EPP_DRIVE_MODE_BYPASS` | ni_epp_drive_mode_bypass |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.var.NI_EPP_DRIVE_MODE_DE_TUBE` | ni_epp_drive_mode_de_tube |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.var.NI_EPP_DRIVE_MODE_TAPE` | ni_epp_drive_mode_tape |  |  |  | Engine Parameters |
@@ -223,7 +223,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | tested | `kontakt.ksp.var.NI_LOG_MESSAGE` | ni_log_message | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | General Commands |
 | done | `kontakt.ksp.var.NI_LOG_WARNING` | ni_log_warning |  |  |  | General Commands |
 | done | `kontakt.ksp.var.NI_LOG_WATCHING` | ni_log_watching |  |  |  | General Commands |
-| tested | `kontakt.ksp.var.NI_MOUSE_EVENT_TYPE` | ni_mouse_event_type | [ui_and_edit_tab.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui_and_edit_tab.rs) | #1162 | 2026-12-25 | Control Parameters |
+| tested | `kontakt.ksp.var.NI_MOUSE_EVENT_TYPE` | ni_mouse_event_type | [parity_l2_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/parity_l2_proofs.rs) | #1282 | 2026-12-25 | Control Parameters |
 | tested | `kontakt.ksp.var.NI_MOUSE_EVENT_TYPE_DRAG` | ni_mouse_event_type_drag | [ui_and_edit_tab.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui_and_edit_tab.rs) | #1162 | 2026-12-25 | Control Parameters |
 | done | `kontakt.ksp.var.NI_MOUSE_EVENT_TYPE_LEFT_BUTTON_DOWN` | ni_mouse_event_type_left_button_down |  |  |  | Control Parameters |
 | done | `kontakt.ksp.var.NI_MOUSE_EVENT_TYPE_LEFT_BUTTON_UP` | ni_mouse_event_type_left_button_up |  |  |  | Control Parameters |
@@ -589,7 +589,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | tested | `kontakt.ksp.cmd.zone_slice_length` | zone_slice_length | [ksp_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_dsp_parity.rs) | #1162 | 2026-12-25 | Zone Commands |
 | tested | `kontakt.ksp.cmd.zone_slice_loop_count` | zone_slice_loop_count | [ksp_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_dsp_parity.rs) | #1162 | 2026-12-25 | Zone Commands |
 | tested | `kontakt.ksp.cmd.zone_slice_start` | zone_slice_start | [ksp_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_dsp_parity.rs) | #1162 | 2026-12-25 | Zone Commands |
-### constants and names (91 tested, 123 done, 0 partial, 0 unseen, 0 missing)
+### constants and names (116 tested, 98 done, 0 partial, 0 unseen, 0 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
@@ -606,62 +606,62 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | tested | `kontakt.ksp.const.DURATION_SIXTEENTH_TRIPLET` | $DURATION_SIXTEENTH_TRIPLET | [parity_l2_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/parity_l2_proofs.rs) | #1239 | 2026-12-25 | Built-in Variables and Constants |
 | tested | `kontakt.ksp.const.EFFECT_TYPE_ACBOX` | $EFFECT_TYPE_ACBOX | [ksp_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_dsp_parity.rs) | #1162 | 2026-12-25 | Engine Parameters |
 | tested | `kontakt.ksp.const.EFFECT_TYPE_AET_FILTER` | $EFFECT_TYPE_AET_FILTER | [ksp_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_dsp_parity.rs) | #1162 | 2026-12-25 | Engine Parameters |
-| done | `kontakt.ksp.const.EFFECT_TYPE_BASSINVADER` | $EFFECT_TYPE_BASSINVADER |  |  |  | Engine Parameters |
+| tested | `kontakt.ksp.const.EFFECT_TYPE_BASSINVADER` | $EFFECT_TYPE_BASSINVADER | [parity_l2_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/parity_l2_proofs.rs) | #1282 | 2026-12-25 | Engine Parameters |
 | tested | `kontakt.ksp.const.EFFECT_TYPE_BASSPRO` | $EFFECT_TYPE_BASSPRO | [ksp_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_dsp_parity.rs) | #1162 | 2026-12-25 | Engine Parameters |
 | tested | `kontakt.ksp.const.EFFECT_TYPE_BEATMASHER` | $EFFECT_TYPE_BEATMASHER | [ksp_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_dsp_parity.rs) | #1162 | 2026-12-25 | Engine Parameters |
-| done | `kontakt.ksp.const.EFFECT_TYPE_BIGFUZZ` | $EFFECT_TYPE_BIGFUZZ |  |  |  | Engine Parameters |
+| tested | `kontakt.ksp.const.EFFECT_TYPE_BIGFUZZ` | $EFFECT_TYPE_BIGFUZZ | [parity_l2_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/parity_l2_proofs.rs) | #1282 | 2026-12-25 | Engine Parameters |
 | tested | `kontakt.ksp.const.EFFECT_TYPE_BITE` | $EFFECT_TYPE_BITE | [parity_l2_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/parity_l2_proofs.rs) | #1239 | 2026-12-25 | Engine Parameters |
 | tested | `kontakt.ksp.const.EFFECT_TYPE_BUS_COMP` | $EFFECT_TYPE_BUS_COMP | [parity_l2_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/parity_l2_proofs.rs) | #1239 | 2026-12-25 | Engine Parameters |
 | tested | `kontakt.ksp.const.EFFECT_TYPE_CABINET` | $EFFECT_TYPE_CABINET | [ksp_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_dsp_parity.rs) | #1162 | 2026-12-25 | Engine Parameters |
 | tested | `kontakt.ksp.const.EFFECT_TYPE_CAT` | $EFFECT_TYPE_CAT | [ksp_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_dsp_parity.rs) | #1162 | 2026-12-25 | Engine Parameters |
-| done | `kontakt.ksp.const.EFFECT_TYPE_CHAINSAW` | $EFFECT_TYPE_CHAINSAW |  |  |  | Engine Parameters |
+| tested | `kontakt.ksp.const.EFFECT_TYPE_CHAINSAW` | $EFFECT_TYPE_CHAINSAW | [parity_l2_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/parity_l2_proofs.rs) | #1282 | 2026-12-25 | Engine Parameters |
 | tested | `kontakt.ksp.const.EFFECT_TYPE_CHORAL` | $EFFECT_TYPE_CHORAL | [parity_l2_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/parity_l2_proofs.rs) | #1239 | 2026-12-25 | Engine Parameters |
-| done | `kontakt.ksp.const.EFFECT_TYPE_CHORUS` | $EFFECT_TYPE_CHORUS |  |  |  | Engine Parameters |
+| tested | `kontakt.ksp.const.EFFECT_TYPE_CHORUS` | $EFFECT_TYPE_CHORUS | [parity_l2_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/parity_l2_proofs.rs) | #1282 | 2026-12-25 | Engine Parameters |
 | tested | `kontakt.ksp.const.EFFECT_TYPE_COMPRESSOR` | $EFFECT_TYPE_COMPRESSOR | [parity_l2_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/parity_l2_proofs.rs) | #1239 | 2026-12-25 | Engine Parameters |
 | tested | `kontakt.ksp.const.EFFECT_TYPE_CRYWAH` | $EFFECT_TYPE_CRYWAH | [ksp_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_dsp_parity.rs) | #1162 | 2026-12-25 | Engine Parameters |
-| done | `kontakt.ksp.const.EFFECT_TYPE_DELAY` | $EFFECT_TYPE_DELAY |  |  |  | Engine Parameters |
-| done | `kontakt.ksp.const.EFFECT_TYPE_DIRT` | $EFFECT_TYPE_DIRT |  |  |  | Engine Parameters |
-| done | `kontakt.ksp.const.EFFECT_TYPE_DISTORTION` | $EFFECT_TYPE_DISTORTION |  |  |  | Engine Parameters |
-| done | `kontakt.ksp.const.EFFECT_TYPE_DSTORTION` | $EFFECT_TYPE_DSTORTION |  |  |  | Engine Parameters |
-| done | `kontakt.ksp.const.EFFECT_TYPE_EP_PREAMPS` | $EFFECT_TYPE_EP_PREAMPS |  |  |  | Engine Parameters |
-| done | `kontakt.ksp.const.EFFECT_TYPE_FB_COMP` | $EFFECT_TYPE_FB_COMP |  |  |  | Engine Parameters |
+| tested | `kontakt.ksp.const.EFFECT_TYPE_DELAY` | $EFFECT_TYPE_DELAY | [parity_l2_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/parity_l2_proofs.rs) | #1282 | 2026-12-25 | Engine Parameters |
+| tested | `kontakt.ksp.const.EFFECT_TYPE_DIRT` | $EFFECT_TYPE_DIRT | [parity_l2_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/parity_l2_proofs.rs) | #1282 | 2026-12-25 | Engine Parameters |
+| tested | `kontakt.ksp.const.EFFECT_TYPE_DISTORTION` | $EFFECT_TYPE_DISTORTION | [parity_l2_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/parity_l2_proofs.rs) | #1282 | 2026-12-25 | Engine Parameters |
+| tested | `kontakt.ksp.const.EFFECT_TYPE_DSTORTION` | $EFFECT_TYPE_DSTORTION | [parity_l2_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/parity_l2_proofs.rs) | #1282 | 2026-12-25 | Engine Parameters |
+| tested | `kontakt.ksp.const.EFFECT_TYPE_EP_PREAMPS` | $EFFECT_TYPE_EP_PREAMPS | [parity_l2_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/parity_l2_proofs.rs) | #1282 | 2026-12-25 | Engine Parameters |
+| tested | `kontakt.ksp.const.EFFECT_TYPE_FB_COMP` | $EFFECT_TYPE_FB_COMP | [parity_l2_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/parity_l2_proofs.rs) | #1282 | 2026-12-25 | Engine Parameters |
 | tested | `kontakt.ksp.const.EFFECT_TYPE_FILTER` | $EFFECT_TYPE_FILTER | [parity_l2_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/parity_l2_proofs.rs) | #1239 | 2026-12-25 | Engine Parameters |
 | tested | `kontakt.ksp.const.EFFECT_TYPE_FLAIR` | $EFFECT_TYPE_FLAIR | [parity_l2_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/parity_l2_proofs.rs) | #1239 | 2026-12-25 | Engine Parameters |
-| done | `kontakt.ksp.const.EFFECT_TYPE_FLANGER` | $EFFECT_TYPE_FLANGER |  |  |  | Engine Parameters |
+| tested | `kontakt.ksp.const.EFFECT_TYPE_FLANGER` | $EFFECT_TYPE_FLANGER | [parity_l2_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/parity_l2_proofs.rs) | #1282 | 2026-12-25 | Engine Parameters |
 | tested | `kontakt.ksp.const.EFFECT_TYPE_FREAK` | $EFFECT_TYPE_FREAK | [parity_l2_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/parity_l2_proofs.rs) | #1239 | 2026-12-25 | Engine Parameters |
-| done | `kontakt.ksp.const.EFFECT_TYPE_FUZZ` | $EFFECT_TYPE_FUZZ |  |  |  | Engine Parameters |
+| tested | `kontakt.ksp.const.EFFECT_TYPE_FUZZ` | $EFFECT_TYPE_FUZZ | [parity_l2_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/parity_l2_proofs.rs) | #1282 | 2026-12-25 | Engine Parameters |
 | tested | `kontakt.ksp.const.EFFECT_TYPE_GAINER` | $EFFECT_TYPE_GAINER | [parity_l2_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/parity_l2_proofs.rs) | #1239 | 2026-12-25 | Engine Parameters |
 | tested | `kontakt.ksp.const.EFFECT_TYPE_HOTSOLO` | $EFFECT_TYPE_HOTSOLO | [ksp_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_dsp_parity.rs) | #1162 | 2026-12-25 | Engine Parameters |
-| done | `kontakt.ksp.const.EFFECT_TYPE_INVERTER` | $EFFECT_TYPE_INVERTER |  |  |  | Engine Parameters |
+| tested | `kontakt.ksp.const.EFFECT_TYPE_INVERTER` | $EFFECT_TYPE_INVERTER | [parity_l2_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/parity_l2_proofs.rs) | #1282 | 2026-12-25 | Engine Parameters |
 | done | `kontakt.ksp.const.EFFECT_TYPE_IRC` | $EFFECT_TYPE_IRC |  |  |  | Engine Parameters |
 | tested | `kontakt.ksp.const.EFFECT_TYPE_JUMP` | $EFFECT_TYPE_JUMP | [ksp_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_dsp_parity.rs) | #1162 | 2026-12-25 | Engine Parameters |
 | tested | `kontakt.ksp.const.EFFECT_TYPE_KOLOR` | $EFFECT_TYPE_KOLOR | [ksp_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_dsp_parity.rs) | #1162 | 2026-12-25 | Engine Parameters |
-| done | `kontakt.ksp.const.EFFECT_TYPE_LIMITER` | $EFFECT_TYPE_LIMITER |  |  |  | Engine Parameters |
+| tested | `kontakt.ksp.const.EFFECT_TYPE_LIMITER` | $EFFECT_TYPE_LIMITER | [parity_l2_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/parity_l2_proofs.rs) | #1282 | 2026-12-25 | Engine Parameters |
 | tested | `kontakt.ksp.const.EFFECT_TYPE_LOFI` | $EFFECT_TYPE_LOFI | [ksp_params.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_params.rs) | #1162 | 2026-12-25 | Engine Parameters |
 | tested | `kontakt.ksp.const.EFFECT_TYPE_NONE` | $EFFECT_TYPE_NONE | [ksp_params.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_params.rs) | #1162 | 2026-12-25 | Engine Parameters |
-| done | `kontakt.ksp.const.EFFECT_TYPE_PHASER` | $EFFECT_TYPE_PHASER |  |  |  | Engine Parameters |
+| tested | `kontakt.ksp.const.EFFECT_TYPE_PHASER` | $EFFECT_TYPE_PHASER | [parity_l2_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/parity_l2_proofs.rs) | #1282 | 2026-12-25 | Engine Parameters |
 | tested | `kontakt.ksp.const.EFFECT_TYPE_PHASIS` | $EFFECT_TYPE_PHASIS | [parity_l2_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/parity_l2_proofs.rs) | #1239 | 2026-12-25 | Engine Parameters |
 | tested | `kontakt.ksp.const.EFFECT_TYPE_PLATEREVERB` | $EFFECT_TYPE_PLATEREVERB | [ksp_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_dsp_parity.rs) | #1162 | 2026-12-25 | Engine Parameters |
 | tested | `kontakt.ksp.const.EFFECT_TYPE_PSYCHEDELAY` | $EFFECT_TYPE_PSYCHEDELAY | [parity_l2_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/parity_l2_proofs.rs) | #1239 | 2026-12-25 | Engine Parameters |
 | tested | `kontakt.ksp.const.EFFECT_TYPE_RAUM` | $EFFECT_TYPE_RAUM | [parity_l2_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/parity_l2_proofs.rs) | #1239 | 2026-12-25 | Engine Parameters |
 | tested | `kontakt.ksp.const.EFFECT_TYPE_REPLIKA` | $EFFECT_TYPE_REPLIKA | [parity_l2_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/parity_l2_proofs.rs) | #1239 | 2026-12-25 | Engine Parameters |
-| done | `kontakt.ksp.const.EFFECT_TYPE_REVERB` | $EFFECT_TYPE_REVERB |  |  |  | Engine Parameters |
+| tested | `kontakt.ksp.const.EFFECT_TYPE_REVERB` | $EFFECT_TYPE_REVERB | [parity_l2_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/parity_l2_proofs.rs) | #1239 | 2026-12-25 | Engine Parameters |
 | tested | `kontakt.ksp.const.EFFECT_TYPE_REVERB2` | $EFFECT_TYPE_REVERB2 | [parity_l2_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/parity_l2_proofs.rs) | #1239 | 2026-12-25 | Engine Parameters |
 | tested | `kontakt.ksp.const.EFFECT_TYPE_RINGMOD` | $EFFECT_TYPE_RINGMOD | [ksp_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_dsp_parity.rs) | #1162 | 2026-12-25 | Engine Parameters |
 | tested | `kontakt.ksp.const.EFFECT_TYPE_ROTATOR` | $EFFECT_TYPE_ROTATOR | [ksp_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_dsp_parity.rs) | #1162 | 2026-12-25 | Engine Parameters |
 | tested | `kontakt.ksp.const.EFFECT_TYPE_SEND_LEVELS` | $EFFECT_TYPE_SEND_LEVELS | [parity_l2_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/parity_l2_proofs.rs) | #1239 | 2026-12-25 | Engine Parameters |
-| done | `kontakt.ksp.const.EFFECT_TYPE_SHAPER` | $EFFECT_TYPE_SHAPER |  |  |  | Engine Parameters |
-| done | `kontakt.ksp.const.EFFECT_TYPE_SKREAMER` | $EFFECT_TYPE_SKREAMER |  |  |  | Engine Parameters |
+| tested | `kontakt.ksp.const.EFFECT_TYPE_SHAPER` | $EFFECT_TYPE_SHAPER | [parity_l2_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/parity_l2_proofs.rs) | #1282 | 2026-12-25 | Engine Parameters |
+| tested | `kontakt.ksp.const.EFFECT_TYPE_SKREAMER` | $EFFECT_TYPE_SKREAMER | [parity_l2_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/parity_l2_proofs.rs) | #1282 | 2026-12-25 | Engine Parameters |
 | tested | `kontakt.ksp.const.EFFECT_TYPE_SKREAMERDLX` | $EFFECT_TYPE_SKREAMERDLX | [ksp_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_dsp_parity.rs) | #1162 | 2026-12-25 | Engine Parameters |
 | tested | `kontakt.ksp.const.EFFECT_TYPE_SOLID_GEQ` | $EFFECT_TYPE_SOLID_GEQ | [parity_l2_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/parity_l2_proofs.rs) | #1239 | 2026-12-25 | Engine Parameters |
 | tested | `kontakt.ksp.const.EFFECT_TYPE_STEREO` | $EFFECT_TYPE_STEREO | [parity_l2_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/parity_l2_proofs.rs) | #1239 | 2026-12-25 | Engine Parameters |
 | tested | `kontakt.ksp.const.EFFECT_TYPE_STEREO_TUNE` | $EFFECT_TYPE_STEREO_TUNE | [ksp_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_dsp_parity.rs) | #1162 | 2026-12-25 | Engine Parameters |
-| done | `kontakt.ksp.const.EFFECT_TYPE_SUPERFAST100` | $EFFECT_TYPE_SUPERFAST100 |  |  |  | Engine Parameters |
+| tested | `kontakt.ksp.const.EFFECT_TYPE_SUPERFAST100` | $EFFECT_TYPE_SUPERFAST100 | [parity_l2_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/parity_l2_proofs.rs) | #1282 | 2026-12-25 | Engine Parameters |
 | tested | `kontakt.ksp.const.EFFECT_TYPE_SUPERGT` | $EFFECT_TYPE_SUPERGT | [parity_l2_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/parity_l2_proofs.rs) | #1239 | 2026-12-25 | Engine Parameters |
-| done | `kontakt.ksp.const.EFFECT_TYPE_SURROUND_PANNER` | $EFFECT_TYPE_SURROUND_PANNER |  |  |  | Engine Parameters |
+| tested | `kontakt.ksp.const.EFFECT_TYPE_SURROUND_PANNER` | $EFFECT_TYPE_SURROUND_PANNER | [parity_l2_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/parity_l2_proofs.rs) | #1282 | 2026-12-25 | Engine Parameters |
 | tested | `kontakt.ksp.const.EFFECT_TYPE_TAPE_SAT` | $EFFECT_TYPE_TAPE_SAT | [parity_l2_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/parity_l2_proofs.rs) | #1239 | 2026-12-25 | Engine Parameters |
-| done | `kontakt.ksp.const.EFFECT_TYPE_TRANSLIM` | $EFFECT_TYPE_TRANSLIM |  |  |  | Engine Parameters |
-| done | `kontakt.ksp.const.EFFECT_TYPE_TRANS_MASTER` | $EFFECT_TYPE_TRANS_MASTER |  |  |  | Engine Parameters |
+| tested | `kontakt.ksp.const.EFFECT_TYPE_TRANSLIM` | $EFFECT_TYPE_TRANSLIM | [parity_l2_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/parity_l2_proofs.rs) | #1282 | 2026-12-25 | Engine Parameters |
+| tested | `kontakt.ksp.const.EFFECT_TYPE_TRANS_MASTER` | $EFFECT_TYPE_TRANS_MASTER | [parity_l2_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/parity_l2_proofs.rs) | #1282 | 2026-12-25 | Engine Parameters |
 | tested | `kontakt.ksp.const.EFFECT_TYPE_TWANG` | $EFFECT_TYPE_TWANG | [ksp_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_dsp_parity.rs) | #1162 | 2026-12-25 | Engine Parameters |
 | tested | `kontakt.ksp.const.EFFECT_TYPE_TWINDELAY` | $EFFECT_TYPE_TWINDELAY | [ksp_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_dsp_parity.rs) | #1162 | 2026-12-25 | Engine Parameters |
 | tested | `kontakt.ksp.const.EFFECT_TYPE_VAN51` | $EFFECT_TYPE_VAN51 | [ksp_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_dsp_parity.rs) | #1162 | 2026-12-25 | Engine Parameters |
@@ -687,7 +687,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | done | `kontakt.ksp.const.FILTER_TYPE_DAFT_LP` | $FILTER_TYPE_DAFT_LP |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.const.FILTER_TYPE_EQ1BAND` | $FILTER_TYPE_EQ1BAND |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.const.FILTER_TYPE_EQ2BAND` | $FILTER_TYPE_EQ2BAND |  |  |  | Engine Parameters |
-| done | `kontakt.ksp.const.FILTER_TYPE_EQ3BAND` | $FILTER_TYPE_EQ3BAND |  |  |  | Engine Parameters |
+| tested | `kontakt.ksp.const.FILTER_TYPE_EQ3BAND` | $FILTER_TYPE_EQ3BAND | [parity_l2_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/parity_l2_proofs.rs) | #1282 | 2026-12-25 | Engine Parameters |
 | tested | `kontakt.ksp.const.FILTER_TYPE_FORMANT_1` | $FILTER_TYPE_FORMANT_1 | [parity_l2_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/parity_l2_proofs.rs) | #1239 | 2026-12-25 | Engine Parameters |
 | done | `kontakt.ksp.const.FILTER_TYPE_FORMANT_2` | $FILTER_TYPE_FORMANT_2 |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.const.FILTER_TYPE_HP1POLE` | $FILTER_TYPE_HP1POLE |  |  |  | Engine Parameters |
@@ -712,7 +712,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | done | `kontakt.ksp.const.FILTER_TYPE_LP6POLE` | $FILTER_TYPE_LP6POLE |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.const.FILTER_TYPE_PHASER` | $FILTER_TYPE_PHASER |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.const.FILTER_TYPE_PRO52` | $FILTER_TYPE_PRO52 |  |  |  | Engine Parameters |
-| done | `kontakt.ksp.const.FILTER_TYPE_SIMPLE_LPHP` | $FILTER_TYPE_SIMPLE_LPHP |  |  |  | Engine Parameters |
+| tested | `kontakt.ksp.const.FILTER_TYPE_SIMPLE_LPHP` | $FILTER_TYPE_SIMPLE_LPHP | [parity_l2_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/parity_l2_proofs.rs) | #1282 | 2026-12-25 | Engine Parameters |
 | done | `kontakt.ksp.const.FILTER_TYPE_SV_BP2` | $FILTER_TYPE_SV_BP2 |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.const.FILTER_TYPE_SV_BP4` | $FILTER_TYPE_SV_BP4 |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.const.FILTER_TYPE_SV_BP6` | $FILTER_TYPE_SV_BP6 |  |  |  | Engine Parameters |
@@ -729,7 +729,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | done | `kontakt.ksp.const.FILTER_TYPE_SV_PAR_BPBP` | $FILTER_TYPE_SV_PAR_BPBP |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.const.FILTER_TYPE_SV_PAR_LPHP` | $FILTER_TYPE_SV_PAR_LPHP |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.const.FILTER_TYPE_SV_SER_LPHP` | $FILTER_TYPE_SV_SER_LPHP |  |  |  | Engine Parameters |
-| done | `kontakt.ksp.const.FILTER_TYPE_VERSATILE` | $FILTER_TYPE_VERSATILE |  |  |  | Engine Parameters |
+| tested | `kontakt.ksp.const.FILTER_TYPE_VERSATILE` | $FILTER_TYPE_VERSATILE | [parity_l2_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/parity_l2_proofs.rs) | #1282 | 2026-12-25 | Engine Parameters |
 | done | `kontakt.ksp.const.FILTER_TYPE_VOWELA` | $FILTER_TYPE_VOWELA |  |  |  | Engine Parameters |
 | done | `kontakt.ksp.const.FILTER_TYPE_VOWELB` | $FILTER_TYPE_VOWELB |  |  |  | Engine Parameters |
 | tested | `kontakt.ksp.const.GET_FOLDER_FACTORY_DIR` | $GET_FOLDER_FACTORY_DIR | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Built-in Variables and Constants |
@@ -1767,7 +1767,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | done | `kontakt.par.MOD_vfBypass` | vfBypass (target 53) | [modulation.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/modulation.rs) | #777 | 2026-12-08 | law ✓ range ✗ acts ✓ |
 | done | `kontakt.par.MOD_cutoffLP` | cutoffLP (target 55) | [modulation.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/modulation.rs) | #777 | 2026-12-08 | law ✓ range ✗ acts ✓ |
 | done | `kontakt.par.MOD_cutoffHP` | cutoffHP (target 56) | [modulation.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/modulation.rs) | #777 | 2026-12-08 | law ✓ range ✗ acts ✓ |
-| done | `kontakt.par.MOD_resoLP` | resoLP (target 57) | [modulation.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/modulation.rs) | #777 | 2026-12-08 | law ✓ range ✗ acts ✓ |
+| done | `kontakt.par.MOD_resoLP` | resoLP (target 57) | [modulation.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/modulation.rs) | #1282 | 2026-12-25 | law ✓ range ✗ acts ✓ |
 | done | `kontakt.par.MOD_resoHP` | resoHP (target 58) | [modulation.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/modulation.rs) | #777 | 2026-12-08 | law ✓ range ✗ acts ✓ |
 | done | `kontakt.par.MOD_pitch` | pitch (target 6) | [modulation.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/modulation.rs) | #777 | 2026-12-08 | law ✓ range ✗ acts ✓ |
 | done | `kontakt.par.MOD_crywahPedal` | crywahPedal (target 61) | [modulation.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/modulation.rs) | #777 | 2026-12-08 | law ✓ range ✗ acts ✓ |

@@ -1143,6 +1143,17 @@ def compute_ledger(
 
     # ---------------- KONTAKT ----------------
     # 1. KSP Commands (267)
+    # Parameterless KSP statements/keywords are written without `(...)` in valid KSP.
+    zero_arg_ksp_cmds = frozenset(
+        {
+            "continue",
+            "exit",
+            "ignore_controller",
+            "ignore_midi",
+            "make_perfview",
+            "reset_ksp_timer",
+        }
+    )
     for item in k_abi["commands"]:
         name = item["name"]
         sid = f"kontakt.ksp.cmd.{name}"
@@ -1153,7 +1164,10 @@ def compute_ledger(
             disq = f"ksp_status reports {st}"
         l2 = None
         if wired and not disq:
-            rx = re.compile(rf"\b{re.escape(name)}\s*\(", re.I)
+            if name.lower() in zero_arg_ksp_cmds:
+                rx = re.compile(rf"(?:^|[\s;]){re.escape(name)}(?:\s*\(\s*\))?(?:$|[\s;])", re.I | re.M)
+            else:
+                rx = re.compile(rf"\b{re.escape(name)}\s*\(", re.I)
             l2 = _find_matching_test(ksp_tests, test_hashes, rx)
             if not l2:
                 for prel, ptxt, psha in measured_probes:
@@ -1212,6 +1226,12 @@ def compute_ledger(
         add_entry(sid, "kontakt", "ksp.engine_pars", name, wired, l2, disq, "kontakt.engine_pars", name)
 
     # 5. $EVENT_PAR_* (34)
+    # Template family entries (`EVENT_PAR_#`, `EVENT_PAR_MIDI_BYTE_#`) are only L2
+    # when EVERY concrete family member is proved in real-Engine KSP tests.
+    event_par_families: dict[str, tuple[str, ...]] = {
+        "EVENT_PAR_#": ("EVENT_PAR_0", "EVENT_PAR_1", "EVENT_PAR_2", "EVENT_PAR_3"),
+        "EVENT_PAR_MIDI_BYTE_#": ("EVENT_PAR_MIDI_BYTE_1", "EVENT_PAR_MIDI_BYTE_2"),
+    }
     for item in k_abi["event_pars"]:
         bare = item["bare"]
         name = item["name"]
@@ -1219,8 +1239,16 @@ def compute_ledger(
         wired = bare in handled_ev_pars
         l2 = None
         if wired:
-            rx = re.compile(rf"\${re.escape(bare)}\b", re.I)
-            l2 = _find_matching_test(ksp_tests, test_hashes, rx)
+            if bare in event_par_families:
+                member_receipts = [
+                    _find_matching_test(ksp_tests, test_hashes, re.compile(rf"\${re.escape(m)}\b", re.I))
+                    for m in event_par_families[bare]
+                ]
+                if all(member_receipts):
+                    l2 = member_receipts[0]
+            else:
+                rx = re.compile(rf"\${re.escape(bare)}\b", re.I)
+                l2 = _find_matching_test(ksp_tests, test_hashes, rx)
         add_entry(sid, "kontakt", "ksp.event_pars", name, wired, l2, "", "kontakt.event_pars", name)
 
     # 6. $CONTROL_PAR_* (94)
@@ -1553,11 +1581,20 @@ def _evaluate_kontakt_host_rows(
     )
     rows.append(("kontakt.host.midi_cc_learn", "MIDI CC Learn (Arm, Bind, Drive, Save/Restore, Unlearn)", cc_wired, cc_l2, ""))
 
-    # 5. .nksn Snapshots & Persistence (recall + save; set_snapshot_type 2|3 save scope still partial)
+    # 5. .nksn Snapshots & Persistence (recall + save verified on real Engine)
     snap_wired = _has("crates/format/kontakt/src/snapshot.rs", "pub fn save") and _has(
         "crates/engine/engine/src/recall.rs", "Recall"
     )
-    rows.append(("kontakt.host.nksn_snapshots", ".nksn Snapshots & Persistence Recall", snap_wired, None, ""))
+    snap_l2 = (
+        _find_rust_unit_test_receipt(
+            repo_root,
+            ("crates/app/host/tests/parity_l2_proofs.rs",),
+            r"nksn_snapshot_save_load_and_audio_recall",
+        )
+        if snap_wired
+        else None
+    )
+    rows.append(("kontakt.host.nksn_snapshots", ".nksn Snapshots & Persistence Recall", snap_wired, snap_l2, ""))
 
     # 6. Resource Containers (Loose Resources/ precedence + Documents/Factory fallback)
     res_wired = _has("crates/format/kontakt/src/resources.rs", "kontakt_fallback_dirs") and _has(

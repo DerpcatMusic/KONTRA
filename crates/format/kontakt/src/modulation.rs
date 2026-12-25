@@ -169,7 +169,7 @@ targets! {
     (53, "vfBypass", false, Effect { param: EP::CascadeWet(0), scale: -1.0 }),
     (55, "cutoffLP", true, FilterCutoff),
     (56, "cutoffHP", true, Effect { param: EP::SecondaryCutoffOctaves, scale: 100.0 / 12.0 }),
-    (57, "resoLP", true, FilterResonance),
+    (57, "resoLP", true, Effect { param: EP::PrimaryResonance, scale: 1.0 }),
     (58, "resoHP", true, Effect { param: EP::SecondaryResonance, scale: 1.0 }),
     // Legacy 1/2/3-band EQ (`source scale` from compiler table)
     (40, "eqFreq1", true, Effect { param: EP::BellOctaves(0), scale: 0.5 * 9.965_784 }),
@@ -528,7 +528,30 @@ pub fn target_route(
             },
             intensity,
         )),
-        _ => None,
+        "intensity" => Some(ir::ModRoute::new(
+            source,
+            ir::ParamAddr::RouteIntensity {
+                of: ir::Source::Lfo(idx),
+            },
+            intensity,
+        )),
+        "loopStart" => Some(ir::ModRoute::new(
+            source,
+            ir::ParamAddr::LoopShift { length: false },
+            intensity,
+        )),
+        "loopLength" => Some(ir::ModRoute::new(
+            source,
+            ir::ParamAddr::LoopShift { length: true },
+            intensity,
+        )),
+        "playPos" => Some(ir::ModRoute::new(
+            source,
+            ir::ParamAddr::SampleStart,
+            intensity,
+        )),
+        _ => crate::wavetable::target(param)
+            .map(|value| ir::ModRoute::new(source, ir::ParamAddr::Wavetable(value), intensity)),
     }
 }
 

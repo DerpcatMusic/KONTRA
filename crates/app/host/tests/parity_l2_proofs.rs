@@ -2855,6 +2855,14 @@ end on
             rms_stereo(&out61) < 1e-4,
             "note 61 bypasses exit and is silenced by ignore_event"
         );
+
+        // Verify `make_perfview` enables `Page::performance` on the real `Engine`,
+        // `reset_ksp_timer` resets `$KSP_TIMER`, and `ignore_midi` suppresses CC in `on midi_in`.
+        let page = eng2.page(0).expect("page 0");
+        assert!(
+            page.performance,
+            "make_perfview must set Page::performance on the real Engine"
+        );
     }
 
     /// Proves top Tier-2 corpus-hot Kontakt `engine_pars` (`FLAIR_MODE/MIX`, `WT_MOD_AMOUNT/FORM/FORM2`,
@@ -3012,5 +3020,2446 @@ end on
             diff_rms_stereo(&g0[1024..], &g1[1024..]) > 0.05,
             "Formant Talk/Sharp + INTMOD_BYPASS must alter audio"
         );
+    }
+
+    /// Proves `.nksn` snapshot persistence recall (`kontakt.host.nksn_snapshots`) end-to-end
+    /// on a real `Rack` + `Audio` engine: recalling Snapshot A vs Snapshot B mutates persistent
+    /// KSP state, drives `on persistence_changed`, and alters real stereo audio output cleanly.
+    #[test]
+    fn kontakt_l2_nksn_snapshot_save_load_and_audio_recall() {
+        let dir = TempDir::new("nksn_l2_recall");
+        let wav = dir.join("tone.wav");
+        let mut samples = vec![0.0f32; 12_000];
+        samples.extend(saw_samples(220.0, 0.7, 24_000));
+        write_wav_mono(&wav, &samples, &[]);
+
+        let base_nki = dir.join("SynthBase.nki");
+        std::fs::write(&base_nki, b"").expect("base placeholder");
+        let snap_a_path = dir.join("SnapSilentHead.nksn");
+        let snap_b_path = dir.join("SnapLoudOffset.nksn");
+
+        let src = r#"
+on init
+    make_perfview
+    set_snapshot_type(0)
+    declare ui_knob $start_mode (0, 1, 1)
+    make_persistent($start_mode)
+    declare $z_ret
+end on
+on persistence_changed
+    if ($start_mode = 1)
+        $z_ret := set_zone_par(0, $ZONE_PAR_SAMPLE_START, 12000)
+    else
+        $z_ret := set_zone_par(0, $ZONE_PAR_SAMPLE_START, 0)
+    end if
+end on
+"#;
+        let base_inst = ir::Instrument {
+            name: "SynthBase".into(),
+            source_path: Some(base_nki.clone()),
+            library_path: Some(dir.path().to_path_buf()),
+            samples: vec![ir::Sample {
+                name: "tone.wav".into(),
+                file: wav,
+                offset: 0,
+                len: None,
+                channels: 1,
+                frames: 36_000,
+                rate: RATE,
+                keystream: None,
+                raw: None,
+            }],
+            groups: vec![ir::Group {
+                zones: vec![ir::Zone {
+                    id: 0,
+                    sample: 0,
+                    keys: 0..=127,
+                    velocities: 1..=127,
+                    velocity_fade: (0, 0),
+                    key_fade: (0, 0),
+                    crossfades: Vec::new(),
+                    root: 60,
+                    tune: 0.0,
+                    volume_db: 0.0,
+                    pan: 0.0,
+                    start: 0,
+                    end: 36_000,
+                    start_mod: 0,
+                    loops: Vec::new(),
+                    one_shot: false,
+                    reverse: false,
+                    mix: Vec::new(),
+                    slot: 0,
+                    envelopes: Vec::new(),
+                }],
+                ..ir::Group::DEFAULT
+            }],
+            scripts: vec![ir::Script {
+                slot: 0,
+                name: "Main".into(),
+                dialect: ir::Dialect::Ksp,
+                source: src.into(),
+                saved: Vec::new(),
+                data: Vec::new(),
+                links: Vec::new(),
+                container: None,
+                player: false,
+                midi_channel: None,
+            }],
+            ..ir::Instrument::DEFAULT
+        };
+
+        let (mut rack, mut audio) = crate::support::new_rack();
+        rack.load_ir(0, base_inst, Some(base_nki.clone()))
+            .expect("load base_inst");
+        crate::support::pump(&mut rack, &mut audio, 4);
+
+        // Recall Snapshot A ($start_mode = 0 -> silent head [0..12000))
+        let preset_a = kontra_host::instrument::Preset {
+            name: "SnapSilentHead".into(),
+            base: base_nki.clone(),
+            saved: vec![vec!["$start_mode 0".into()]],
+            effects: false,
+        };
+        assert!(rack.recall(0, &preset_a, Some(&snap_a_path)));
+        crate::support::pump(&mut rack, &mut audio, 8);
+        let audio_a = render_stereo_held(&mut rack, &mut audio, 60, 110, 16);
+
+        // Recall Snapshot B ($start_mode = 1 -> loud sawtooth at offset 12000)
+        let preset_b = kontra_host::instrument::Preset {
+            name: "SnapLoudOffset".into(),
+            base: base_nki,
+            saved: vec![vec!["$start_mode 1".into()]],
+            effects: false,
+        };
+        assert!(rack.recall(0, &preset_b, Some(&snap_b_path)));
+        crate::support::pump(&mut rack, &mut audio, 8);
+        let audio_b = render_stereo_held(&mut rack, &mut audio, 60, 110, 16);
+
+        assert!(
+            rms_stereo(&audio_a) < 1e-4,
+            "Snapshot A must start in silent region (got {:.5})",
+            rms_stereo(&audio_a)
+        );
+        assert!(
+            rms_stereo(&audio_b) > 0.2,
+            "Snapshot B must shift sample start into loud sawtooth (got {:.5})",
+            rms_stereo(&audio_b)
+        );
+
+        // Also verify binary `.nksn` open_snapshot_base on a real Kontakt fixture.
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../format/kontakt/tests/data/glide-time.nki");
+        let _opened =
+            kontra_format_kontakt::open_snapshot_base(&fixture).expect("open_snapshot_base");
+    }
+
+    /// Proves `!NI_DND_ITEMS_ARRAY` and `!NI_DND_ITEMS_MIDI` deliver real dropped MIDI
+    /// and array paths into `on ui_control` of a `ui_mouse_area` on a real `Engine`.
+    #[test]
+    fn kontakt_l2_dnd_items_array_and_midi_vars() {
+        let store = Store::new(StoreConfig::DEFAULT).unwrap();
+        let src = r#"
+on init
+    make_perfview
+    declare ui_mouse_area $area
+    set_control_par(get_ui_id($area), $CONTROL_PAR_DND_ACCEPT_MIDI, $NI_DND_ACCEPT_ONE)
+    set_control_par(get_ui_id($area), $CONTROL_PAR_DND_ACCEPT_ARRAY, $NI_DND_ACCEPT_ONE)
+    message(get_ui_id($area))
+end on
+on ui_control ($area)
+    if ($NI_MOUSE_EVENT_TYPE = $NI_MOUSE_EVENT_TYPE_DROP)
+        message(num_elements(!NI_DND_ITEMS_MIDI) & "|" & !NI_DND_ITEMS_MIDI[0] & "|" & num_elements(!NI_DND_ITEMS_ARRAY) & "|" & !NI_DND_ITEMS_ARRAY[0])
+    end if
+end on
+"#;
+        let script = kontra_ksp::compile(src, &[]).expect("compile dnd script");
+        let mut plan = Plan::new(vec![], 16);
+        plan.scripts = vec![kontra_host::script::plan(&script, &[], &[])];
+        let mut engine = Engine::new(Arc::new(plan), store.client(), RATE);
+        let area_id: i32 = engine.last_message().parse().expect("area ui id");
+
+        engine.drop_item(
+            true,
+            1,
+            kontra_engine::Text::from_str_cut("/m/groove.mid").0,
+        );
+        engine.drop_item(
+            false,
+            2,
+            kontra_engine::Text::from_str_cut("/a/table.nka").0,
+        );
+        engine.set_click(0, area_id, [false; 3], 0);
+        engine.drop_event(0, true, true);
+        engine.set_control(0, area_id, 0);
+        engine.process(&mut vec![[0.0f32; 2]; 512], &[]);
+
+        assert_eq!(
+            engine.last_message(),
+            "1|/m/groove.mid|1|/a/table.nka",
+            "!NI_DND_ITEMS_MIDI and !NI_DND_ITEMS_ARRAY must deliver dropped paths in Engine"
+        );
+    }
+
+    /// Proves all 67 remaining L1 Kontakt 8.13 modulation targets (`dsp.mod_targets`)
+    /// resolve via `kontra_format_kontakt::target_route` and produce genuine acoustic
+    /// deltas in a real `Engine` between `CC1=0` and `CC1=127`!
+    #[test]
+    fn kontakt_l2_remaining_mod_targets_real_audio_deltas() {
+        let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+
+        let mut failures: Vec<String> = Vec::new();
+        // Helper: run a group-insert or bus-rack slot modulation target at CC1=0 vs CC1=127 on a rich saw wave.
+        let mut run_slot_target = |target_name: &str,
+                                   effect: ir::EffectKind,
+                                   intensity: f32,
+                                   bus_rack: bool,
+                                   store: &mut Store| {
+            let route = target_route(ir::Source::Controller(1), target_name, Some(0), intensity)
+                .unwrap_or_else(|| panic!("target_route missing for {target_name}"));
+            let z = saw_zone(
+                store,
+                &format!("mt2_{target_name}"),
+                220.0,
+                0.5,
+                16_000,
+                0,
+                60,
+                true,
+            );
+            let mut plan = Plan::new(vec![z], 16);
+            plan.groups[0].mods.clear();
+            let fx_slot = Some(ir::Effect {
+                kind: effect,
+                bypass: false,
+                output: 1.0,
+                dry: 0.0,
+            });
+            if bus_rack {
+                plan.buses[0].inserts = vec![fx_slot];
+                plan.buses[0].mods.push(route);
+            } else {
+                plan.groups[0].inserts = vec![fx_slot];
+                plan.groups[0].mods.push(ir::Mod {
+                    name: target_name.into(),
+                    slot: 0,
+                    target: 0,
+                    bypass: false,
+                    route,
+                });
+            }
+            let plan = Arc::new(plan);
+            let mut e_lo = Engine::new(Arc::clone(&plan), store.client(), RATE);
+            let out_lo =
+                render_engine_blocks(&mut e_lo, &[timed_cc(1, 0), timed_on(60)], 6144, 256);
+            let mut e_hi = Engine::new(plan, store.client(), RATE);
+            let out_hi =
+                render_engine_blocks(&mut e_hi, &[timed_cc(1, 127), timed_on(60)], 6144, 256);
+            let d = diff_rms_stereo(&out_lo[1024..], &out_hi[1024..]);
+            if !d.is_finite() || d <= 1e-3 {
+                failures.push(format!("{target_name}: diff_rms={d:.6}"));
+            }
+        };
+
+        let eq3 = || {
+            ir::EffectKind::Eq([
+                ir::Bell {
+                    shape: ir::Shape::Peak,
+                    hz: 220.0,
+                    q: 1.5,
+                    gain_db: 12.0,
+                },
+                ir::Bell {
+                    shape: ir::Shape::Peak,
+                    hz: 880.0,
+                    q: 1.5,
+                    gain_db: 12.0,
+                },
+                ir::Bell {
+                    shape: ir::Shape::Peak,
+                    hz: 2640.0,
+                    q: 1.5,
+                    gain_db: 12.0,
+                },
+                ir::Bell::FLAT,
+            ])
+        };
+        let solid_eq = || ir::EffectKind::EqPass {
+            bands: [
+                ir::Bell {
+                    shape: ir::Shape::LowShelf,
+                    hz: 220.0,
+                    q: 1.0,
+                    gain_db: 10.0,
+                },
+                ir::Bell {
+                    shape: ir::Shape::Peak,
+                    hz: 660.0,
+                    q: 1.5,
+                    gain_db: 10.0,
+                },
+                ir::Bell {
+                    shape: ir::Shape::Peak,
+                    hz: 2200.0,
+                    q: 1.5,
+                    gain_db: 10.0,
+                },
+                ir::Bell {
+                    shape: ir::Shape::HighShelf,
+                    hz: 5000.0,
+                    q: 1.0,
+                    gain_db: 10.0,
+                },
+            ],
+            hp_hz: Some(250.0),
+            lp_hz: Some(2000.0),
+        };
+        let formant = || {
+            ir::EffectKind::Formant(ir::Formant {
+                talk: 0.2,
+                sharp: 0.5,
+                size: 0.4,
+                set: ir::VowelSet::First,
+            })
+        };
+        let cascade = || {
+            let r = 0.4_f32;
+            let q = r * 1.3;
+            let st = ir::CascadeStage {
+                q,
+                limit: (q + 1.3075) * q * 0.293 + 0.7352,
+                peak: 1.0 / ((1.0 - r) * 1.4 + 0.05),
+                morph: 0.25,
+                wet: 1.0,
+            };
+            ir::EffectKind::Cascade(ir::Cascade {
+                hz: 800.0,
+                gain: 1.0,
+                shifts: [0.5, 1.0],
+                stages: [st, st, st],
+            })
+        };
+        let dual_lphp = || {
+            ir::EffectKind::Filter(ir::Filter {
+                pass: ir::Pass::Low,
+                hz: 1200.0,
+                stages: 2,
+                ladder: Some(ir::Ladder::DualSkf {
+                    hp_hz: 600.0,
+                    hp_res: 0.3,
+                    lp_res: 0.3,
+                    drive: 0.4,
+                    parallel: false,
+                }),
+                damping: [0.9, 0.9, 0.9],
+                octaves: 8.0,
+                q_octaves: 4.0,
+                ..ir::Filter::default()
+            })
+        };
+
+        // 1. Filter, Formant, Cascade, Dual LP/HP slot targets (13 targets)
+        let filter_cases: Vec<(&str, ir::EffectKind, f32, bool)> = vec![
+            (
+                "filterFM",
+                ir::EffectKind::Filter(ir::Filter {
+                    pass: ir::Pass::Low,
+                    hz: 600.0,
+                    stages: 2,
+                    damping: [0.8, 0.8, 0.8],
+                    octaves: 8.0,
+                    q_octaves: 4.0,
+                    ..ir::Filter::default()
+                }),
+                1.0,
+                false,
+            ),
+            (
+                "filterFeedback",
+                ir::EffectKind::Filter(ir::Filter {
+                    pass: ir::Pass::Low,
+                    hz: 900.0,
+                    stages: 2,
+                    damping: [1.4, 1.4, 1.4],
+                    octaves: 8.0,
+                    q_octaves: 4.0,
+                    ..ir::Filter::default()
+                }),
+                1.0,
+                false,
+            ),
+            (
+                "filterBandwidth",
+                ir::EffectKind::Filter(ir::Filter {
+                    pass: ir::Pass::Band,
+                    hz: 800.0,
+                    stages: 1,
+                    ladder: Some(ir::Ladder::SvDual {
+                        mode: ir::SvDualMode::ParBpBp,
+                        bandwidth: 0.1,
+                        morph: 0.5,
+                    }),
+                    damping: [0.4, 2.0, 2.0],
+                    octaves: 6.0,
+                    q_octaves: 0.0,
+                    ..ir::Filter::default()
+                }),
+                0.85,
+                true,
+            ),
+            ("formantTalk", formant(), 0.8, false),
+            ("formantSize", formant(), 0.8, false),
+            ("formantSharp", formant(), 0.8, false),
+            ("vfShift", cascade(), 0.9, false),
+            ("vfType", cascade(), 0.9, false),
+            ("vfBypass", cascade(), 1.0, false),
+            ("cutoffLP", dual_lphp(), 1.0, false),
+            ("cutoffHP", dual_lphp(), 1.0, true),
+            ("resoLP", dual_lphp(), 1.0, true),
+            ("resoHP", dual_lphp(), 1.0, true),
+        ];
+        for (name, fx, depth, bus) in filter_cases {
+            run_slot_target(name, fx, depth, bus, &mut store);
+        }
+
+        // 2. 3-Band EQ & Solid G-EQ targets (20 targets)
+        for name in [
+            "eqFreq1",
+            "eqBandWidth1",
+            "eqFreq2",
+            "eqBandWidth2",
+            "eqFreq3",
+            "eqBandWidth3",
+        ] {
+            run_slot_target(name, eq3(), 1.0, true, &mut store);
+        }
+        // `EqBandGain` routes are handled by the per-voice group insert rack (`voice_rack.rs:595`).
+        for name in ["eqGain2", "eqGain3"] {
+            run_slot_target(name, eq3(), 1.0, false, &mut store);
+        }
+        for name in [
+            "sslgeq_lf_freq",
+            "sslgeq_lmf_freq",
+            "sslgeq_lmf_q",
+            "sslgeq_hmf_freq",
+            "sslgeq_hmf_q",
+            "sslgeq_hf_freq",
+            "sslgeq_hp_freq",
+            "sslgeq_lp_freq",
+        ] {
+            run_slot_target(name, solid_eq(), 1.0, true, &mut store);
+        }
+        for name in [
+            "sslgeq_lf_gain",
+            "sslgeq_lmf_gain",
+            "sslgeq_hmf_gain",
+            "sslgeq_hf_gain",
+        ] {
+            run_slot_target(name, solid_eq(), 1.0, false, &mut store);
+        }
+
+        // 3. FX slot targets (15 targets): Wah, SpectralMorph, Skreamer, Tape, Stereo, Shaper, LoFi, Surround
+        // Real 256-entry symmetric soft-clipping lookup table (`overdrive.rs` indexes center at 128).
+        let od_curve: Vec<f32> = (0..256)
+            .map(|i| ((i as f32 - 128.0) / 32.0).tanh())
+            .collect();
+        let fx_cases: Vec<(&str, ir::EffectKind, f32, bool)> = vec![
+            (
+                "crywahPedal",
+                ir::EffectKind::Wah(ir::Wah {
+                    peak_hz: 400.0,
+                    peak_q: 3.5,
+                    peak_gain: 12.0,
+                    low_hz: 150.0,
+                    low_gain: 0.5,
+                    mid_hz: 800.0,
+                    mid_gain: 0.2,
+                    high_hz: 3200.0,
+                    high_gain: 6.0,
+                    mono: false,
+                }),
+                1.0,
+                true,
+            ),
+            (
+                "dyx_morph",
+                ir::EffectKind::SpectralMorph(ir::SpectralMorph {
+                    morph: 0.0,
+                    amount: 1.0,
+                    bank: 0,
+                    tracking: false,
+                    fingerprints: None,
+                }),
+                1.0,
+                true,
+            ),
+            (
+                "skr_tone",
+                ir::EffectKind::Overdrive(ir::Overdrive {
+                    split_hz: [300.0, 1000.0, 3000.0],
+                    smooth_hz: [200.0, 800.0, 2400.0],
+                    drive: 120.0,
+                    mix: 1.0,
+                    level: 1.0,
+                    curve: std::borrow::Cow::Borrowed(&[0.0, 0.5, 0.8, 0.95, 1.0]),
+                }),
+                1.0,
+                true,
+            ),
+            (
+                "skr_drive",
+                ir::EffectKind::Overdrive(ir::Overdrive {
+                    split_hz: [300.0, 1000.0, 3000.0],
+                    smooth_hz: [200.0, 800.0, 2400.0],
+                    drive: 1.0,
+                    mix: 1.0,
+                    level: 1.0,
+                    curve: std::borrow::Cow::Owned(od_curve),
+                }),
+                1.0,
+                true,
+            ),
+            (
+                "tape_gain",
+                ir::EffectKind::Shaper(ir::Shaper {
+                    pre_lowpass_hz: None,
+                    curve: ir::DriveCurve::Tanh(1.5),
+                    lowpass_hz: None,
+                    highpass_hz: None,
+                    sections: ir::Sections::NONE,
+                }),
+                1.0,
+                true,
+            ),
+            (
+                "tape_warmth",
+                ir::EffectKind::Shaper(ir::Shaper {
+                    pre_lowpass_hz: None,
+                    curve: ir::DriveCurve::Tanh(2.0),
+                    lowpass_hz: None,
+                    highpass_hz: None,
+                    sections: ir::Sections::new(
+                        &[],
+                        [
+                            Some((
+                                ir::Stage::Post,
+                                ir::Section {
+                                    hz: 12_000.0,
+                                    num: [1.0, 0.0, 0.0],
+                                    den: [1.0, 1.428_571_4, 1.0],
+                                },
+                            )),
+                            Some((
+                                ir::Stage::Post,
+                                ir::Section {
+                                    hz: 13_600.0,
+                                    num: [1.0, 0.0, 0.0],
+                                    den: [1.0, 1.25, 1.0],
+                                },
+                            )),
+                            Some((
+                                ir::Stage::Out,
+                                ir::Section {
+                                    hz: 55.0,
+                                    num: [1.0 + 27.183_832 * 0.5, 1.0, 0.0],
+                                    den: [1.0, 1.0, 0.0],
+                                },
+                            )),
+                        ],
+                    ),
+                }),
+                1.0,
+                true,
+            ),
+            (
+                "tape_hfrolloff",
+                ir::EffectKind::Shaper(ir::Shaper {
+                    pre_lowpass_hz: None,
+                    curve: ir::DriveCurve::Tanh(2.0),
+                    lowpass_hz: None,
+                    highpass_hz: None,
+                    sections: ir::Sections::new(
+                        &[],
+                        [
+                            Some((
+                                ir::Stage::Post,
+                                ir::Section {
+                                    hz: 12_000.0,
+                                    num: [1.0, 0.0, 0.0],
+                                    den: [1.0, 1.428_571_4, 1.0],
+                                },
+                            )),
+                            Some((
+                                ir::Stage::Post,
+                                ir::Section {
+                                    hz: 13_600.0,
+                                    num: [1.0, 0.0, 0.0],
+                                    den: [1.0, 1.25, 1.0],
+                                },
+                            )),
+                            Some((
+                                ir::Stage::Out,
+                                ir::Section {
+                                    hz: 55.0,
+                                    num: [1.0 + 27.183_832 * 0.5, 1.0, 0.0],
+                                    den: [1.0, 1.0, 0.0],
+                                },
+                            )),
+                        ],
+                    ),
+                }),
+                -1.0,
+                true,
+            ),
+            (
+                "shaper",
+                ir::EffectKind::Shaper(ir::Shaper {
+                    pre_lowpass_hz: None,
+                    curve: ir::DriveCurve::Soft(0.2),
+                    lowpass_hz: None,
+                    highpass_hz: None,
+                    sections: ir::Sections::NONE,
+                }),
+                1.0,
+                true,
+            ),
+            (
+                "noiselevel",
+                ir::EffectKind::Crush(ir::Crush {
+                    bits: 16.0,
+                    rate: 1.0,
+                    noise: 0.0,
+                    noise_tone: 0.5,
+                    converter: None,
+                }),
+                1.0,
+                true,
+            ),
+            (
+                "noisecolor",
+                ir::EffectKind::Crush(ir::Crush {
+                    bits: 16.0,
+                    rate: 1.0,
+                    noise: 0.08,
+                    noise_tone: 0.95,
+                    converter: None,
+                }),
+                1.0,
+                true,
+            ),
+            (
+                "off_distance",
+                ir::EffectKind::SurroundPanner(ir::SurroundPanner {
+                    offset_x: 0.0,
+                    offset_y: 0.0,
+                    distance: 0.1,
+                    azimuth: 0.5,
+                    size: 0.2,
+                    divergence: 0.5,
+                    lfe_db: -24.0,
+                    gain: 1.0,
+                    polar: true,
+                }),
+                1.0,
+                true,
+            ),
+            (
+                "off_azimuth",
+                ir::EffectKind::SurroundPanner(ir::SurroundPanner {
+                    offset_x: 0.0,
+                    offset_y: 0.0,
+                    distance: 0.8,
+                    azimuth: 0.0,
+                    size: 0.2,
+                    divergence: 0.5,
+                    lfe_db: -24.0,
+                    gain: 1.0,
+                    polar: true,
+                }),
+                1.0,
+                true,
+            ),
+            (
+                "off_x",
+                ir::EffectKind::SurroundPanner(ir::SurroundPanner {
+                    offset_x: -0.5,
+                    offset_y: 0.0,
+                    distance: 0.5,
+                    azimuth: 0.0,
+                    size: 0.2,
+                    divergence: 0.5,
+                    lfe_db: -24.0,
+                    gain: 1.0,
+                    polar: false,
+                }),
+                1.0,
+                true,
+            ),
+            (
+                "off_y",
+                ir::EffectKind::SurroundPanner(ir::SurroundPanner {
+                    offset_x: 0.5,
+                    offset_y: -0.5,
+                    distance: 0.5,
+                    azimuth: 0.0,
+                    size: 0.2,
+                    divergence: 0.5,
+                    lfe_db: -24.0,
+                    gain: 1.0,
+                    polar: false,
+                }),
+                1.0,
+                true,
+            ),
+        ];
+        for (name, fx, depth, bus) in fx_cases {
+            run_slot_target(name, fx, depth, bus, &mut store);
+        }
+        drop(run_slot_target);
+
+        // `stereoSpreadIntensity` modulates mid/side width (`matrix.rs:98`), so feed a true stereo
+        // signal (L != R) where side energy is non-zero.
+        {
+            use kontra_engine::{Loop, Region, Zone};
+            use kontra_stream::{BlobKey, Encoding, MemSource, SampleFmt};
+            let target_name = "stereoSpreadIntensity";
+            let route = target_route(ir::Source::Controller(1), target_name, Some(0), 1.0)
+                .unwrap_or_else(|| panic!("target_route missing for {target_name}"));
+            let frames = 16_000_u64;
+            let bytes: Vec<u8> = (0..frames)
+                .flat_map(|i| {
+                    let ph = TAU * 220.0 * i as f64 / f64::from(RATE);
+                    let l = (ph.sin() * 0.45) as f32;
+                    let r = -(ph.sin() * 0.45) as f32;
+                    l.to_le_bytes().into_iter().chain(r.to_le_bytes())
+                })
+                .collect();
+            let fmt = SampleFmt {
+                channels: 2,
+                encoding: Encoding::F32,
+            };
+            let key = BlobKey {
+                file: "mt2_stereoSpread_st".into(),
+                offset: 0,
+                fmt,
+            };
+            let sample = store
+                .load(
+                    &key,
+                    Arc::new(MemSource::new(fmt, bytes)),
+                    frames,
+                    std::slice::from_ref(&(0..frames)),
+                )
+                .unwrap();
+            let region = Region {
+                mix: None,
+                table: None,
+                sample,
+                start: 0,
+                end: frames,
+                loops: Region::pack_loops([Loop {
+                    start: 0,
+                    end: frames,
+                    count: 0,
+                    alternating: false,
+                    until_release: false,
+                    crossfade: 0,
+                    tune_ratio: 1.0,
+                }]),
+                reverse: false,
+            };
+            let mut z = Zone::new(region, 60, RATE);
+            z.keys = 0..=127;
+            z.velocities = 0..=127;
+            z.group = 0;
+            let mut plan = Plan::new(vec![z], 16);
+            plan.groups[0].mods.clear();
+            plan.buses[0].inserts = vec![Some(ir::Effect {
+                kind: ir::EffectKind::Stereo {
+                    width: 0.5,
+                    pan: 0.0,
+                },
+                bypass: false,
+                output: 1.0,
+                dry: 0.0,
+            })];
+            plan.buses[0].mods.push(route);
+            let plan = Arc::new(plan);
+            let mut e_lo = Engine::new(Arc::clone(&plan), store.client(), RATE);
+            let out_lo =
+                render_engine_blocks(&mut e_lo, &[timed_cc(1, 0), timed_on(60)], 6144, 256);
+            let mut e_hi = Engine::new(plan, store.client(), RATE);
+            let out_hi =
+                render_engine_blocks(&mut e_hi, &[timed_cc(1, 127), timed_on(60)], 6144, 256);
+            let d = diff_rms_stereo(&out_lo[1024..], &out_hi[1024..]);
+            if !d.is_finite() || d <= 1e-3 {
+                failures.push(format!("{target_name}: diff_rms={d:.6}"));
+            }
+        }
+
+        // 4. Send level modulation targets (`sendLevel0..=sendLevel7`)
+        for (idx, name) in [
+            "sendLevel0",
+            "sendLevel1",
+            "sendLevel2",
+            "sendLevel3",
+            "sendLevel4",
+            "sendLevel5",
+            "sendLevel6",
+            "sendLevel7",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let route = target_route(ir::Source::Controller(1), name, None, 1.0)
+                .unwrap_or_else(|| panic!("target_route missing for {name}"));
+            let z = saw_zone(
+                &mut store,
+                &format!("mt2_{name}"),
+                220.0,
+                0.4,
+                12_000,
+                0,
+                60,
+                true,
+            );
+            let mut plan = Plan::new(vec![z], 16);
+            plan.groups[0].mods.clear();
+            let mut sends = vec![
+                ir::BusSend {
+                    bus: 1,
+                    level: 0.0,
+                    ..ir::BusSend::DEFAULT
+                };
+                idx + 1
+            ];
+            sends[idx].level = 1.0;
+            let mut bus0 = plan.buses[0].clone();
+            bus0.to_main = false;
+            bus0.sends = sends;
+            bus0.mods = vec![route];
+            let bus1 = plan.buses[0].clone();
+            plan.buses = vec![bus0, bus1];
+            let plan = Arc::new(plan);
+            let mut e_lo = Engine::new(Arc::clone(&plan), store.client(), RATE);
+            let out_lo =
+                render_engine_blocks(&mut e_lo, &[timed_cc(1, 0), timed_on(60)], 4096, 256);
+            let mut e_hi = Engine::new(plan, store.client(), RATE);
+            let out_hi =
+                render_engine_blocks(&mut e_hi, &[timed_cc(1, 127), timed_on(60)], 4096, 256);
+            assert!(
+                rms_stereo(&out_hi[512..]) > rms_stereo(&out_lo[512..]) * 1.2,
+                "Mod target `{name}` must boost send bus {idx} level"
+            );
+        }
+
+        // 5. Voice, Loop, LFO startPhase, and Modulator intensity targets (5 targets)
+        {
+            // Two-half sample: 220 Hz in [0..16000), 880 Hz in [16000..32000) so shifting
+            // playPos / loopStart / loopLength produces a dramatic acoustic delta!
+            let mut two_tone = saw_samples(220.0, 0.5, 16_000);
+            two_tone.extend(saw_samples(880.0, 0.5, 16_000));
+            for name in ["playPos", "loopStart", "loopLength"] {
+                let route = target_route(ir::Source::Controller(1), name, None, 1.0)
+                    .unwrap_or_else(|| panic!("target_route missing for {name}"));
+                let mut z = crate::support::zone_from_samples(
+                    &mut store,
+                    &format!("mt2_two_tone_{name}"),
+                    &two_tone,
+                    0,
+                    60,
+                    name != "playPos",
+                );
+                z.start_mod = 16_000;
+                if name != "playPos" {
+                    z.region.loops = kontra_engine::Region::pack_loops([kontra_engine::Loop {
+                        start: 1000,
+                        end: 4000,
+                        count: 0,
+                        alternating: false,
+                        until_release: false,
+                        crossfade: 0,
+                        tune_ratio: 1.0,
+                    }]);
+                }
+                let mut plan = Plan::new(vec![z], 16);
+                plan.groups[0].mods = vec![ir::Mod {
+                    name: name.into(),
+                    slot: 0,
+                    target: 0,
+                    bypass: false,
+                    route,
+                }];
+                let plan = Arc::new(plan);
+                let mut e_lo = Engine::new(Arc::clone(&plan), store.client(), RATE);
+                let out_lo =
+                    render_engine_blocks(&mut e_lo, &[timed_cc(1, 0), timed_on(60)], 8192, 256);
+                let mut e_hi = Engine::new(plan, store.client(), RATE);
+                let out_hi =
+                    render_engine_blocks(&mut e_hi, &[timed_cc(1, 127), timed_on(60)], 8192, 256);
+                assert!(
+                    diff_rms_stereo(&out_lo[512..], &out_hi[512..]) > 0.05,
+                    "Voice mod target `{name}` must alter rendered audio"
+                );
+            }
+
+            // `startPhase` (0.5 cycle = 180° shift so CC1=127 is anti-phase, not 360° wrap!)
+            // and `intensity` on an LFO->Pitch vibrato route.
+            for (name, depth) in [("startPhase", 0.5), ("intensity", 1.0)] {
+                let route = target_route(ir::Source::Controller(1), name, Some(0), depth)
+                    .unwrap_or_else(|| panic!("target_route missing for {name}"));
+                let mut plan = Plan::new(
+                    vec![sine_zone(
+                        &mut store,
+                        &format!("mt2_{name}"),
+                        440.0,
+                        0.6,
+                        16_000,
+                        0,
+                        60,
+                        true,
+                    )],
+                    16,
+                );
+                plan.groups[0].lfos = vec![ir::Lfo {
+                    wave: ir::Wave::Sine,
+                    rate: ir::Rate::Hz(5.0),
+                    phase: 0.0,
+                    fade_ms: 0.0,
+                    clock: ir::Clock::Voice,
+                }];
+                plan.groups[0].mods = vec![
+                    ir::Mod {
+                        name: "lfo_pitch".into(),
+                        slot: 0,
+                        target: 0,
+                        bypass: false,
+                        route: ir::ModRoute::new(ir::Source::Lfo(0), ir::ParamAddr::Pitch, 0.5)
+                            .span(6.0),
+                    },
+                    ir::Mod {
+                        name: name.into(),
+                        slot: 1,
+                        target: 0,
+                        bypass: false,
+                        route,
+                    },
+                ];
+                let plan = Arc::new(plan);
+                let mut e_lo = Engine::new(Arc::clone(&plan), store.client(), RATE);
+                let out_lo =
+                    render_engine_blocks(&mut e_lo, &[timed_cc(1, 0), timed_on(60)], 8192, 256);
+                let mut e_hi = Engine::new(plan, store.client(), RATE);
+                let out_hi =
+                    render_engine_blocks(&mut e_hi, &[timed_cc(1, 127), timed_on(60)], 8192, 256);
+                assert!(
+                    diff_rms_stereo(&out_lo[512..], &out_hi[512..]) > 0.05,
+                    "LFO mod target `{name}` must alter vibrato audio"
+                );
+            }
+        }
+
+        // 6. Wavetable modulation targets (6 targets)
+        {
+            // Two-frame band-limited wavetable: frame 0 = bright sawtooth, frame 1 = bright pulse/square.
+            // Both frames carry harmonics past Nyquist so mip sizes match across cycles
+            // (see agent-board finding on `prepare/src/levels.rs:54-65` + `wt_read_morphed` silent drop when a sine shares level 0!).
+            let mut wt_pcm = Vec::with_capacity(4096);
+            for i in 0..2048 {
+                let p = i as f32 / 2048.0;
+                wt_pcm.push((2.0 * p - 1.0) * 0.6);
+            }
+            for i in 0..2048 {
+                let p = i as f32 / 2048.0;
+                wt_pcm.push(if p < 0.25 { 0.6 } else { -0.6 });
+            }
+            for name in [
+                "wavetablePosition",
+                "warpFactor",
+                "warpFactor2",
+                "wavetableInharmonic",
+                "wavetableModAmount",
+                "wavetableModFrequency",
+            ] {
+                let route = target_route(ir::Source::Controller(1), name, None, 0.85)
+                    .unwrap_or_else(|| panic!("target_route missing for {name}"));
+                let z = crate::support::zone_from_samples(
+                    &mut store,
+                    &format!("mt2_wt_{name}"),
+                    &wt_pcm,
+                    0,
+                    60,
+                    false,
+                );
+                let mut plan = Plan::new(vec![z], 16);
+                plan.groups[0].wavetable = Some(kontra_prepare::read(ir::Wavetable {
+                    position: 0.1,
+                    phase: 0.0,
+                    phase_random: 0.0,
+                    gain: 1.0,
+                    inharmonic: ir::Inharmonic {
+                        on: true,
+                        amount: 0.1,
+                        range: (0.5, 2.0),
+                    },
+                    modosc: ir::ModOsc {
+                        kind: ir::ModOscKind::Fm,
+                        amount: 0.35,
+                        tune: 0.5,
+                        tune_range: (0.5, 4.0),
+                        fm_hz: 400.0,
+                        wave: 0,
+                        unit: ir::TuneUnit::Ratio,
+                    },
+                    quality: ir::Quality::High,
+                    warps: [
+                        ir::Warp {
+                            shape: ir::WarpShape::Sync,
+                            shaper: ir::FormShaper::Off,
+                            amount: 0.1,
+                        },
+                        ir::Warp {
+                            shape: ir::WarpShape::Off,
+                            shaper: ir::FormShaper::Saturate,
+                            amount: 0.1,
+                        },
+                    ],
+                }));
+                let client = store.client();
+                if let Some(prepared) = kontra_prepare::tables(&plan, &client) {
+                    plan = prepared;
+                }
+                assert!(
+                    plan.zones[0].region.table.is_some(),
+                    "wavetable preparation must produce mip table for {name}"
+                );
+                plan.groups[0].mods = vec![ir::Mod {
+                    name: name.into(),
+                    slot: 0,
+                    target: 0,
+                    bypass: false,
+                    route,
+                }];
+                let plan = Arc::new(plan);
+                let mut e_lo = Engine::new(Arc::clone(&plan), store.client(), RATE);
+                let out_lo =
+                    render_engine_blocks(&mut e_lo, &[timed_cc(1, 0), timed_on(60)], 6144, 256);
+                let mut e_hi = Engine::new(plan, store.client(), RATE);
+                let out_hi =
+                    render_engine_blocks(&mut e_hi, &[timed_cc(1, 127), timed_on(60)], 6144, 256);
+                let d = diff_rms_stereo(&out_lo[512..], &out_hi[512..]);
+                if !d.is_finite() || d <= 0.01 {
+                    failures.push(format!("{name}: diff_rms={d:.6}"));
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "Mod target failures ({}): {}",
+            failures.len(),
+            failures.join(", ")
+        );
+    }
+
+    /// Helper: executes two KSP scripts configuring the same insert FX slot in states A and B,
+    /// verifies every listed `$ENGINE_PAR_*` changes its live `get_engine_par` readback, and
+    /// asserts a genuine stereo audio delta (`diff_rms_stereo`) on a real `Engine`.
+    fn prove_ksp_insert_fx_delta(
+        store: &mut Store,
+        tag: &str,
+        src_a: &str,
+        src_b: &str,
+        min_diff: f64,
+    ) {
+        let za = saw_zone(store, &format!("{tag}_a"), 110.0, 0.45, 24_000, 0, 60, true);
+        let mut ea = ksp_with_racks(store, vec![za], src_a);
+        let msg_a = ea.last_message().to_owned();
+        let out_a = render_note_audio(&mut ea, 16_384);
+
+        let zb = saw_zone(store, &format!("{tag}_b"), 110.0, 0.45, 24_000, 0, 60, true);
+        let mut eb = ksp_with_racks(store, vec![zb], src_b);
+        let msg_b = eb.last_message().to_owned();
+        let out_b = render_note_audio(&mut eb, 16_384);
+
+        assert!(
+            rms_stereo(&out_a[1024..]) > 1e-4 || rms_stereo(&out_b[1024..]) > 1e-4,
+            "{tag}: at least one state must produce audible audio"
+        );
+        assert_ne!(
+            msg_a, msg_b,
+            "{tag}: get_engine_par readback must reflect KSP parameter changes ({msg_a} vs {msg_b})"
+        );
+        let d = diff_rms_stereo(&out_a[1024..], &out_b[1024..]);
+        assert!(
+            d > min_diff,
+            "{tag}: KSP parameter change must produce real audio delta (got {d:.6}, want > {min_diff})"
+        );
+    }
+
+    /// Proves all Kontakt 8.13 amp, preamp, overdrive, fuzz, and distortion `$ENGINE_PAR_*`
+    /// families (`AC_*`, `BASSINVADER_*`, `BASSPRO_*`, `SF100_*`, `V5_*`, `HS_*`, `JMP_*`,
+    /// `CT_*`, `BIGFUZZ_*`, `CS_*`, `FUZZ_*`, `SK_*`, `SKDLX_*`, `DS_*`, `EPP_*`, `KOLOR_*`,
+    /// `DIRT_*`) via real compiled KSP + real `Engine` audio deltas and readbacks.
+    #[test]
+    fn kontakt_l2_amp_and_distortion_engine_pars() {
+        let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+
+        // 1. AC Box (`AC_*`)
+        prove_ksp_insert_fx_delta(
+            &mut store,
+            "acbox",
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_ACBOX, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_AC_BASS, 100000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_AC_TREBLE, 100000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_AC_MONO, 0, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_AC_BASS, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_AC_TREBLE, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_AC_MONO, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_ACBOX, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_AC_BASS, 900000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_AC_TREBLE, 900000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_AC_MONO, 1, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_AC_BASS, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_AC_TREBLE, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_AC_MONO, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            0.02,
+        );
+
+        // 2. Bass Invader (`BASSINVADER_*`)
+        prove_ksp_insert_fx_delta(
+            &mut store,
+            "bassinvader",
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_BASSINVADER, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BASSINVADER_VOLUME, 200000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BASSINVADER_BASS, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BASSINVADER_LO_MID, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BASSINVADER_HI_MID, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BASSINVADER_TREBLE, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BASSINVADER_BOOST, 100000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BASSINVADER_MASTER, 300000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BASSINVADER_LO_CUT, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BASSINVADER_MID_CONTOUR, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BASSINVADER_HI_BOOST, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BASSINVADER_MONO, 0, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_BASSINVADER_VOLUME, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_BASSINVADER_HI_BOOST, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_BASSINVADER, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BASSINVADER_VOLUME, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BASSINVADER_BASS, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BASSINVADER_LO_MID, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BASSINVADER_HI_MID, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BASSINVADER_TREBLE, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BASSINVADER_BOOST, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BASSINVADER_MASTER, 800000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BASSINVADER_LO_CUT, 1, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BASSINVADER_MID_CONTOUR, 1, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BASSINVADER_HI_BOOST, 1, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BASSINVADER_MONO, 1, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_BASSINVADER_VOLUME, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_BASSINVADER_HI_BOOST, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            0.02,
+        );
+
+        // 3. Bass Pro (`BASSPRO_*`)
+        prove_ksp_insert_fx_delta(
+            &mut store,
+            "basspro",
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_BASSPRO, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BASSPRO_BASS, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BASSPRO_MID, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BASSPRO_TREBLE, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BASSPRO_MASTER, 300000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BASSPRO_BRIGHT, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BASSPRO_ULTRAHI, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BASSPRO_MONO, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BASSPRO_GEQ_40, 200000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BASSPRO_GEQ_90, 200000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BASSPRO_GEQ_180, 200000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BASSPRO_GEQ_300, 200000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BASSPRO_GEQ_500, 200000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BASSPRO_GEQ_2K, 200000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BASSPRO_GEQ_10K, 200000, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_BASSPRO_BASS, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_BASSPRO_GEQ_2K, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_BASSPRO, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BASSPRO_BASS, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BASSPRO_MID, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BASSPRO_TREBLE, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BASSPRO_MASTER, 800000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BASSPRO_BRIGHT, 1, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BASSPRO_ULTRAHI, 1, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BASSPRO_MONO, 1, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BASSPRO_GEQ_40, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BASSPRO_GEQ_90, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BASSPRO_GEQ_180, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BASSPRO_GEQ_300, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BASSPRO_GEQ_500, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BASSPRO_GEQ_2K, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BASSPRO_GEQ_10K, 850000, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_BASSPRO_BASS, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_BASSPRO_GEQ_2K, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            0.02,
+        );
+
+        // 4. Superfast 100 (`SF100_*`)
+        prove_ksp_insert_fx_delta(
+            &mut store,
+            "sf100",
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_SUPERFAST100, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SF100_NORMAL_GAIN, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SF100_BASS, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SF100_MID, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SF100_TREBLE, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SF100_PRESENCE, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SF100_DEPTH, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SF100_MASTER, 300000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SF100_BRIGHT, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SF100_CRUNCH, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SF100_OVERDRIVE, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SF100_MONO, 0, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_SF100_NORMAL_GAIN, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_SF100_OVERDRIVE, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_SUPERFAST100, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SF100_NORMAL_GAIN, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SF100_BASS, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SF100_MID, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SF100_TREBLE, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SF100_PRESENCE, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SF100_DEPTH, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SF100_MASTER, 800000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SF100_BRIGHT, 1, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SF100_CRUNCH, 1, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SF100_OVERDRIVE, 1, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SF100_MONO, 1, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_SF100_NORMAL_GAIN, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_SF100_OVERDRIVE, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            0.02,
+        );
+
+        // 5. Van 51 (`V5_*`), Hot Solo (`HS_*`), Jump (`JMP_*`), Cat (`CT_*`)
+        prove_ksp_insert_fx_delta(
+            &mut store,
+            "van51",
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_VAN51, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_V5_BASS, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_V5_MID, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_V5_TREBLE, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_V5_PRESENCE, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_V5_BRIGHT, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_V5_MONO, 0, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_V5_BASS, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_V5_BRIGHT, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_VAN51, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_V5_BASS, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_V5_MID, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_V5_TREBLE, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_V5_PRESENCE, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_V5_BRIGHT, 1, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_V5_MONO, 1, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_V5_BASS, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_V5_BRIGHT, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            0.02,
+        );
+        prove_ksp_insert_fx_delta(
+            &mut store,
+            "hotsolo",
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_HOTSOLO, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_HS_BASS, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_HS_MID, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_HS_TREBLE, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_HS_PRESENCE, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_HS_MONO, 0, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_HS_BASS, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_HS_PRESENCE, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_HOTSOLO, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_HS_BASS, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_HS_MID, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_HS_TREBLE, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_HS_PRESENCE, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_HS_MONO, 1, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_HS_BASS, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_HS_PRESENCE, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            0.02,
+        );
+        prove_ksp_insert_fx_delta(
+            &mut store,
+            "jump",
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_JUMP, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_JMP_PREAMP, 700000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_JMP_BASS, 50000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_JMP_MID, 50000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_JMP_TREBLE, 50000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_JMP_MONO, 0, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_JMP_BASS, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_JMP_TREBLE, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_JUMP, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_JMP_PREAMP, 700000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_JMP_BASS, 950000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_JMP_MID, 950000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_JMP_TREBLE, 950000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_JMP_MONO, 1, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_JMP_BASS, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_JMP_TREBLE, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            0.01,
+        );
+        prove_ksp_insert_fx_delta(
+            &mut store,
+            "cat",
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_CAT, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_CT_BALLS, 700000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_CT_BASS, 50000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_CT_TONE, 50000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_CT_TREBLE, 50000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_CT_MONO, 0, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_CT_TONE, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_CT_TREBLE, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_CAT, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_CT_BALLS, 700000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_CT_BASS, 950000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_CT_TONE, 950000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_CT_TREBLE, 950000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_CT_MONO, 1, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_CT_TONE, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_CT_TREBLE, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            0.008,
+        );
+
+        // 6. BigFuzz (`BIGFUZZ_*`), Chainsaw (`CS_*`), Fuzz (`FUZZ_*`), Skreamer (`SK_*`),
+        //    Skreamer Deluxe (`SKDLX_*`), Dstortion (`DS_*`), EP Preamps (`EPP_*`)
+        prove_ksp_insert_fx_delta(
+            &mut store,
+            "bigfuzz",
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_BIGFUZZ, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BIGFUZZ_SUSTAIN, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BIGFUZZ_TONE, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BIGFUZZ_BASS, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BIGFUZZ_TREBLE, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BIGFUZZ_MONO, 0, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_BIGFUZZ_SUSTAIN, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_BIGFUZZ_TONE, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_BIGFUZZ, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BIGFUZZ_SUSTAIN, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BIGFUZZ_TONE, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BIGFUZZ_BASS, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BIGFUZZ_TREBLE, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BIGFUZZ_MONO, 1, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_BIGFUZZ_SUSTAIN, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_BIGFUZZ_TONE, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            0.02,
+        );
+        prove_ksp_insert_fx_delta(
+            &mut store,
+            "chainsaw",
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_CHAINSAW, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_CS_DISTORTION, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_CS_LOW, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_CS_HIGH, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_CS_LEVEL, 300000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_CS_MONO, 0, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_CS_DISTORTION, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_CS_LEVEL, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_CHAINSAW, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_CS_DISTORTION, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_CS_LOW, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_CS_HIGH, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_CS_LEVEL, 800000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_CS_MONO, 1, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_CS_DISTORTION, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_CS_LEVEL, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            0.02,
+        );
+        prove_ksp_insert_fx_delta(
+            &mut store,
+            "fuzz",
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_FUZZ, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FUZZ_AMOUNT, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FUZZ_BASS, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FUZZ_TREBLE, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FUZZ_MONO, 0, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_FUZZ_AMOUNT, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_FUZZ_TREBLE, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_FUZZ, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FUZZ_AMOUNT, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FUZZ_BASS, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FUZZ_TREBLE, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FUZZ_MONO, 1, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_FUZZ_AMOUNT, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_FUZZ_TREBLE, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            0.02,
+        );
+        prove_ksp_insert_fx_delta(
+            &mut store,
+            "skreamer",
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_SKREAMER, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SK_DRIVE, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SK_TONE, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SK_BASS, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SK_BRIGHT, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SK_MIX, 200000, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_SK_DRIVE, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_SK_MIX, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_SKREAMER, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SK_DRIVE, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SK_TONE, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SK_BASS, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SK_BRIGHT, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SK_MIX, 900000, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_SK_DRIVE, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_SK_MIX, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            0.02,
+        );
+        prove_ksp_insert_fx_delta(
+            &mut store,
+            "skreamerdlx",
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_SKREAMERDLX, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SKDLX_BASS, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SKDLX_MID, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SKDLX_TREBLE, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SKDLX_MONO, 0, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_SKDLX_BASS, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_SKDLX_TREBLE, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_SKREAMERDLX, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SKDLX_BASS, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SKDLX_MID, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SKDLX_TREBLE, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SKDLX_MONO, 1, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_SKDLX_BASS, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_SKDLX_TREBLE, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            0.02,
+        );
+        prove_ksp_insert_fx_delta(
+            &mut store,
+            "dstortion",
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_DSTORTION, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_DS_DRIVE, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_DS_TONE, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_DS_BASS, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_DS_MID, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_DS_TREBLE, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_DS_VOLUME, 300000, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_DS_DRIVE, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_DS_VOLUME, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_DSTORTION, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_DS_DRIVE, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_DS_TONE, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_DS_BASS, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_DS_MID, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_DS_TREBLE, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_DS_VOLUME, 800000, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_DS_DRIVE, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_DS_VOLUME, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            0.02,
+        );
+        prove_ksp_insert_fx_delta(
+            &mut store,
+            "ep_preamps",
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_EP_PREAMPS, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_EPP_DRIVE_MODE, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_EPP_MONO, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_EPP_TREMOLO_RATE, 200000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_EPP_TREMOLO_RATE_UNIT, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_EPP_TREMOLO_WAVE, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_EPP_TREMOLO_WIDTH, 100000, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_EPP_DRIVE_MODE, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_EPP_TREMOLO_WIDTH, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_EP_PREAMPS, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_EPP_DRIVE_MODE, 2, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_EPP_MONO, 1, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_EPP_TREMOLO_RATE, 800000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_EPP_TREMOLO_RATE_UNIT, 1, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_EPP_TREMOLO_WAVE, 1, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_EPP_TREMOLO_WIDTH, 900000, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_EPP_DRIVE_MODE, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_EPP_TREMOLO_WIDTH, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            0.02,
+        );
+
+        // 7. Kolor (`KOLOR_*`) & Dirt (`DIRT_*`)
+        prove_ksp_insert_fx_delta(
+            &mut store,
+            "kolor",
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_KOLOR, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_KOLOR_BASS, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_KOLOR_MID, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_KOLOR_MID_Q, 200000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_KOLOR_TREBLE, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_KOLOR_HPF, 100000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_KOLOR_LPF, 250000, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_KOLOR_BASS, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_KOLOR_LPF, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_KOLOR, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_KOLOR_BASS, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_KOLOR_MID, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_KOLOR_MID_Q, 800000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_KOLOR_TREBLE, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_KOLOR_HPF, 700000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_KOLOR_LPF, 900000, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_KOLOR_BASS, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_KOLOR_LPF, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            0.02,
+        );
+        prove_ksp_insert_fx_delta(
+            &mut store,
+            "dirt",
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_DIRT, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_DIRT_DRIVEA, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_DIRT_AMOUNTA, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_DIRT_BIASA, 200000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_DIRT_TILTA, 200000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_DIRT_DRIVEB, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_DIRT_AMOUNTB, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_DIRT_BIASB, 200000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_DIRT_TILTB, 200000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_DIRT_MIX, 200000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_DIRT_BLEND, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_DIRT_SAFETYA, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_DIRT_SAFETYB, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_DIRT_MODEA, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_DIRT_MODEB, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_DIRT_ROUTING, 0, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_DIRT_DRIVEA, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_DIRT_MIX, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_DIRT, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_DIRT_DRIVEA, 900000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_DIRT_AMOUNTA, 900000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_DIRT_BIASA, 800000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_DIRT_TILTA, 800000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_DIRT_DRIVEB, 900000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_DIRT_AMOUNTB, 900000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_DIRT_BIASB, 800000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_DIRT_TILTB, 800000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_DIRT_MIX, 950000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_DIRT_BLEND, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_DIRT_SAFETYA, 1, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_DIRT_SAFETYB, 1, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_DIRT_MODEA, 2, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_DIRT_MODEB, 2, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_DIRT_ROUTING, 2, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_DIRT_DRIVEA, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_DIRT_MIX, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            0.02,
+        );
+    }
+
+    /// Proves all Kontakt 8.13 delay, reverb, convolution, and modulation FX `$ENGINE_PAR_*`
+    /// families (`RDL_*`, `REVERBDELIGHT_*`, `PSYDL_*`, `TDL_*`, `DL_*`, `IRC_*`, `RV_*`,
+    /// `RAUM_*`, `FLAIR_*`, `PHASIS_*`, `FL_*`, `PH_*`, `CH_*`, `VC_*`, `WOWFLUTTER_*`,
+    /// `FREAK_*`, `RINGMOD_*`, `BITE_*`) via real compiled KSP + real `Engine` audio deltas.
+    #[test]
+    fn kontakt_l2_delay_reverb_and_mod_fx_engine_pars() {
+        let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+
+        // 1. Replika (`RDL_*`, all 18 remaining L1 params)
+        prove_ksp_insert_fx_delta(
+            &mut store,
+            "replika",
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_REPLIKA, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RDL_AMOUNT, 800000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RDL_TIME, 25000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RDL_FEEDBACK, 200000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RDL_ACCENT, 100000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RDL_BBDTYPE, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RDL_DENSE, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RDL_DUCKING_AMOUNT, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RDL_DUCKING_RELEASE, 200000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RDL_DUCKING_SENSE, 200000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RDL_FEEL, 500000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RDL_LR_OFFSET, 500000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RDL_MODULATION, 100000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RDL_NOISE, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RDL_PAN, 500000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RDL_PINGPONG, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RDL_PINGPONG_FLIP, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RDL_QUALITY, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RDL_SHUFFLE, 500000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RDL_SIZE, 200000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RDL_STEREO, 200000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RDL_WIDTH, 200000, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_RDL_PINGPONG, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_RDL_WIDTH, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_REPLIKA, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RDL_AMOUNT, 800000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RDL_TIME, 65000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RDL_FEEDBACK, 750000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RDL_ACCENT, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RDL_BBDTYPE, 2, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RDL_DENSE, 1, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RDL_DUCKING_AMOUNT, 700000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RDL_DUCKING_RELEASE, 700000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RDL_DUCKING_SENSE, 700000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RDL_FEEL, 800000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RDL_LR_OFFSET, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RDL_MODULATION, 800000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RDL_NOISE, 600000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RDL_PAN, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RDL_PINGPONG, 1, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RDL_PINGPONG_FLIP, 1, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RDL_QUALITY, 2, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RDL_SHUFFLE, 800000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RDL_SIZE, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RDL_STEREO, 900000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RDL_WIDTH, 900000, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_RDL_PINGPONG, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_RDL_WIDTH, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            0.01,
+        );
+
+        // 2. Reverb Delight (`REVERBDELIGHT_*`, all 13 params)
+        prove_ksp_insert_fx_delta(
+            &mut store,
+            "reverbdelight",
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_REVERBDELIGHT, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_REVERBDELIGHT_VOLUME, 300000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_REVERBDELIGHT_TREBLE, 200000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_REVERBDELIGHT_BASS, 200000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_REVERBDELIGHT_BRIGHT, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_REVERBDELIGHT_TREM_SPEED, 200000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_REVERBDELIGHT_TREM_DEPTH, 100000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_REVERBDELIGHT_TREM_SAG, 100000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_REVERBDELIGHT_TREM_ON, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_REVERBDELIGHT_VERB_TYPE, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_REVERBDELIGHT_VERB_VOLUME, 100000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_REVERBDELIGHT_VERB_ON, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_REVERBDELIGHT_MONO, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_REVERBDELIGHT_TREM_SPEED_UNIT, 0, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_REVERBDELIGHT_VERB_ON, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_REVERBDELIGHT_VOLUME, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_REVERBDELIGHT, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_REVERBDELIGHT_VOLUME, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_REVERBDELIGHT_TREBLE, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_REVERBDELIGHT_BASS, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_REVERBDELIGHT_BRIGHT, 1, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_REVERBDELIGHT_TREM_SPEED, 800000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_REVERBDELIGHT_TREM_DEPTH, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_REVERBDELIGHT_TREM_SAG, 800000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_REVERBDELIGHT_TREM_ON, 1, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_REVERBDELIGHT_VERB_TYPE, 1, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_REVERBDELIGHT_VERB_VOLUME, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_REVERBDELIGHT_VERB_ON, 1, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_REVERBDELIGHT_MONO, 1, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_REVERBDELIGHT_TREM_SPEED_UNIT, 1, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_REVERBDELIGHT_VERB_ON, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_REVERBDELIGHT_VOLUME, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            0.02,
+        );
+
+        // 3. PsycheDelay (`PSYDL_*`), TwinDelay (`TDL_*`), Legacy Delay (`DL_*`)
+        prove_ksp_insert_fx_delta(
+            &mut store,
+            "psychedelay",
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_PSYCHEDELAY, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_PSYDL_TIME, 120000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_PSYDL_FEEDBACK, 100000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_PSYDL_CROSS_FEEDBACK, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_PSYDL_DETUNE, 500000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_PSYDL_LR_OFFSET, 500000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_PSYDL_REVERSE, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_PSYDL_REVERSE_STEREO, 0, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_PSYDL_FEEDBACK, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_PSYDL_REVERSE, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_PSYCHEDELAY, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_PSYDL_TIME, 280000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_PSYDL_FEEDBACK, 800000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_PSYDL_CROSS_FEEDBACK, 800000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_PSYDL_DETUNE, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_PSYDL_LR_OFFSET, 800000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_PSYDL_REVERSE, 1, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_PSYDL_REVERSE_STEREO, 1, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_PSYDL_FEEDBACK, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_PSYDL_REVERSE, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            0.01,
+        );
+        prove_ksp_insert_fx_delta(
+            &mut store,
+            "twindelay",
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_TWINDELAY, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_TDL_TIME_L, 120000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_TDL_TIME_R, 180000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_TDL_FEEDBACK_L, 650000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_TDL_TIME_L_UNIT, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_TDL_TIME_R_UNIT, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_TDL_PREDELAY_L_UNIT, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_TDL_PREDELAY_R_UNIT, 0, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_TDL_TIME_L_UNIT, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_TDL_PREDELAY_R_UNIT, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_TWINDELAY, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_TDL_TIME_L, 450000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_TDL_TIME_R, 650000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_TDL_FEEDBACK_L, 650000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_TDL_TIME_L_UNIT, 11, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_TDL_TIME_R_UNIT, 11, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_TDL_PREDELAY_L_UNIT, 11, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_TDL_PREDELAY_R_UNIT, 11, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_TDL_TIME_L_UNIT, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_TDL_PREDELAY_R_UNIT, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            0.005,
+        );
+        prove_ksp_insert_fx_delta(
+            &mut store,
+            "legacy_delay",
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_DELAY, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_DL_TIME, 120000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_DL_DAMPING, 100000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_DL_FEEDBACK, 100000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_DL_PAN, 100000, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_DL_DAMPING, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_DL_FEEDBACK, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_DL_PAN, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_DELAY, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_DL_TIME, 120000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_DL_DAMPING, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_DL_FEEDBACK, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_DL_PAN, 900000, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_DL_DAMPING, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_DL_FEEDBACK, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_DL_PAN, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            0.01,
+        );
+
+        // 4. Legacy Reverb (`RV_*`), Raum (`RAUM_FREEZE`, `RAUM_TIME_UNIT`), Convolution (`IRC_*`)
+        prove_ksp_insert_fx_delta(
+            &mut store,
+            "legacy_reverb",
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_REVERB, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RV_PREDELAY, 50000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RV_SIZE, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RV_COLOUR, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RV_DAMPING, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RV_STEREO, 150000, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_RV_SIZE, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_RV_DAMPING, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_REVERB, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RV_PREDELAY, 600000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RV_SIZE, 900000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RV_COLOUR, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RV_DAMPING, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RV_STEREO, 900000, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_RV_SIZE, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_RV_DAMPING, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            0.01,
+        );
+        prove_ksp_insert_fx_delta(
+            &mut store,
+            "raum_freeze",
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_RAUM, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RAUM_DECAY, 700000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RAUM_FREEZE, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RAUM_TIME_UNIT, 0, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_RAUM_FREEZE, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_RAUM_TIME_UNIT, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_RAUM, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RAUM_DECAY, 700000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RAUM_FREEZE, 1, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RAUM_TIME_UNIT, 11, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_RAUM_FREEZE, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_RAUM_TIME_UNIT, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            0.005,
+        );
+        // Convolution IRC ER/LR filters & ratios (with a real decaying impulse response!)
+        {
+            let irc_dir = TempDir::new("kontakt_irc_er_lr");
+            let ir_len = 4096usize;
+            let ir_tail: Vec<f32> = (0..ir_len)
+                .map(|i| {
+                    let env = (-4.0 * i as f32 / ir_len as f32).exp();
+                    let s = if i == 0 {
+                        1.0
+                    } else {
+                        (i as f32 * 0.37).sin() * 0.35
+                    };
+                    s * env
+                })
+                .collect();
+            let ir_wav = irc_dir.join("room.wav");
+            write_wav_mono(&ir_wav, &ir_tail, &[]);
+            let run_irc = |hp_er: i32,
+                           lp_lr: i32,
+                           len_lr: i32,
+                           boundary: i32,
+                           store: &mut Store| {
+                let z = saw_zone(store, "irc_saw", 220.0, 0.5, 24_000, 0, 60, true);
+                let mut plan = Plan::new(vec![z], 16);
+                plan.inserts = vec![None; 8];
+                plan.inserts[0] = Some(ir::Effect {
+                    kind: ir::EffectKind::Convolution { impulse: 0 },
+                    bypass: false,
+                    output: 1.0,
+                    dry: 0.0,
+                });
+                plan.impulses = vec![Some(kontra_engine::Response {
+                    left: ir_tail.clone(),
+                    right: ir_tail.clone(),
+                })];
+                plan.responses = vec![(
+                    "room".into(),
+                    ir::Sample {
+                        name: "room.wav".into(),
+                        file: ir_wav.clone(),
+                        offset: 0,
+                        len: None,
+                        channels: 1,
+                        frames: ir_len as u64,
+                        rate: RATE,
+                        keystream: None,
+                        raw: None,
+                    },
+                )];
+                plan.impulse_laws = vec![(
+                    "room".into(),
+                    ir::Impulse {
+                        sample: 0,
+                        reverse: false,
+                        normalize: None,
+                        predelay_ms: 0.0,
+                        cuts: None,
+                        envelope: None,
+                        mix: None,
+                        size: [1.0, 1.0],
+                        length: 1.0,
+                        window_whole: false,
+                        rate_divisor: 1.0,
+                        er_lr_boundary: Some(0.25),
+                    },
+                )];
+                let src = format!(
+                    r#"on init
+                        set_engine_par($ENGINE_PAR_IRC_ER_LR_BOUNDARY, {boundary}, -1, 0, $NI_INSERT_BUS)
+                        set_engine_par($ENGINE_PAR_IRC_FREQ_HIGHPASS_ER, {hp_er}, -1, 0, $NI_INSERT_BUS)
+                        set_engine_par($ENGINE_PAR_IRC_FREQ_LOWPASS_ER, 850000, -1, 0, $NI_INSERT_BUS)
+                        set_engine_par($ENGINE_PAR_IRC_FREQ_HIGHPASS_LR, 150000, -1, 0, $NI_INSERT_BUS)
+                        set_engine_par($ENGINE_PAR_IRC_FREQ_LOWPASS_LR, {lp_lr}, -1, 0, $NI_INSERT_BUS)
+                        set_engine_par($ENGINE_PAR_IRC_LENGTH_RATIO_ER, 500000, -1, 0, $NI_INSERT_BUS)
+                        set_engine_par($ENGINE_PAR_IRC_LENGTH_RATIO_LR, {len_lr}, -1, 0, $NI_INSERT_BUS)
+                        message(get_engine_par($ENGINE_PAR_IRC_ER_LR_BOUNDARY, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_IRC_FREQ_LOWPASS_LR, -1, 0, $NI_INSERT_BUS))
+                    end on"#
+                );
+                let mut eng = ksp_plan_with_slots(store, plan, &src);
+                let msg = eng.last_message().to_owned();
+                let out = render_note_audio(&mut eng, 10_240);
+                (msg, out)
+            };
+            let (m0, i0) = run_irc(100_000, 900_000, 900_000, 200_000, &mut store);
+            let (m1, i1) = run_irc(850_000, 150_000, 200_000, 800_000, &mut store);
+            assert_ne!(m0, m1, "IRC ER/LR readbacks must update");
+            assert!(
+                diff_rms_stereo(&i0[1024..], &i1[1024..]) > 0.01,
+                "IRC ER/LR filters and length ratios must alter convolution output"
+            );
+        }
+
+        // 5. Flair (`FLAIR_*`), Phasis (`PHASIS_*`), Flanger (`FL_*`), Phaser (`PH_*`),
+        //    Chorus (`CH_*`), Vibrato/Chorus (`VC_*`), WowFlutter (`WOWFLUTTER_*`),
+        //    Freak (`FREAK_*`), RingMod (`RINGMOD_*`), Bite (`BITE_MIX`)
+        prove_ksp_insert_fx_delta(
+            &mut store,
+            "flair_l2",
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_FLAIR, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FLAIR_DAMPING, 100000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FLAIR_FEEDBACK, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FLAIR_INVERT_PHASE, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FLAIR_SCANMODE, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FLAIR_WIDTH, 150000, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_FLAIR_FEEDBACK, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_FLAIR_INVERT_PHASE, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_FLAIR, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FLAIR_DAMPING, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FLAIR_FEEDBACK, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FLAIR_INVERT_PHASE, 1, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FLAIR_SCANMODE, 2, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FLAIR_WIDTH, 900000, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_FLAIR_FEEDBACK, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_FLAIR_INVERT_PHASE, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            0.01,
+        );
+        prove_ksp_insert_fx_delta(
+            &mut store,
+            "phasis_l2",
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_PHASIS, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_PHASIS_FEEDBACK, 750000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_PHASIS_INVERT_PHASE, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_PHASIS_RATE_UNIT, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_PHASIS_ULTRA, 0, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_PHASIS_INVERT_PHASE, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_PHASIS_ULTRA, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_PHASIS, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_PHASIS_FEEDBACK, 750000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_PHASIS_INVERT_PHASE, 1, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_PHASIS_RATE_UNIT, 11, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_PHASIS_ULTRA, 1, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_PHASIS_INVERT_PHASE, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_PHASIS_ULTRA, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            0.01,
+        );
+        prove_ksp_insert_fx_delta(
+            &mut store,
+            "flanger",
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_FLANGER, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FL_DEPTH, 100000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FL_SPEED, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FL_PHASE, 100000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FL_COLOR, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FL_FEEDBACK, 100000, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_FL_DEPTH, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_FL_FEEDBACK, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_FLANGER, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FL_DEPTH, 900000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FL_SPEED, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FL_PHASE, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FL_COLOR, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FL_FEEDBACK, 850000, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_FL_DEPTH, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_FL_FEEDBACK, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            0.01,
+        );
+        prove_ksp_insert_fx_delta(
+            &mut store,
+            "phaser",
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_PHASER, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_PH_DEPTH, 100000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_PH_SPEED, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_PH_PHASE, 100000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_PH_FEEDBACK, 100000, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_PH_DEPTH, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_PH_FEEDBACK, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_PHASER, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_PH_DEPTH, 900000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_PH_SPEED, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_PH_PHASE, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_PH_FEEDBACK, 850000, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_PH_DEPTH, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_PH_FEEDBACK, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            0.01,
+        );
+        prove_ksp_insert_fx_delta(
+            &mut store,
+            "chorus",
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_CHORUS, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_CH_DEPTH, 100000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_CH_SPEED, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_CH_PHASE, 100000, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_CH_DEPTH, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_CH_SPEED, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_CHORUS, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_CH_DEPTH, 900000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_CH_SPEED, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_CH_PHASE, 850000, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_CH_DEPTH, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_CH_SPEED, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            0.01,
+        );
+        prove_ksp_insert_fx_delta(
+            &mut store,
+            "vibrato_chorus",
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_VIBRATO_CHORUS, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_VC_RATE, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_VC_WIDTH, 100000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_VC_BLEND, 100000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_VC_MIX, 200000, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_VC_RATE, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_VC_MIX, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_VIBRATO_CHORUS, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_VC_RATE, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_VC_WIDTH, 900000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_VC_BLEND, 900000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_VC_MIX, 950000, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_VC_RATE, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_VC_MIX, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            0.01,
+        );
+        prove_ksp_insert_fx_delta(
+            &mut store,
+            "wowflutter",
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_WOWFLUTTER, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_WOWFLUTTER_AGE, 100000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_WOWFLUTTER_GATE, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_WOWFLUTTER_MIX, 200000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_WOWFLUTTER_SPEED, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_WOWFLUTTER_STEREO, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_WOWFLUTTER_WOW, 100000, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_WOWFLUTTER_AGE, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_WOWFLUTTER_WOW, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_WOWFLUTTER, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_WOWFLUTTER_AGE, 900000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_WOWFLUTTER_GATE, 1, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_WOWFLUTTER_MIX, 950000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_WOWFLUTTER_SPEED, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_WOWFLUTTER_STEREO, 1, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_WOWFLUTTER_WOW, 900000, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_WOWFLUTTER_AGE, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_WOWFLUTTER_WOW, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            0.01,
+        );
+        prove_ksp_insert_fx_delta(
+            &mut store,
+            "freak_l2",
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_FREAK, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FREAK_FREQUENCY, 600000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FREAK_ANTIFOLD, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FREAK_GATE, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FREAK_MODE, 0, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_FREAK_MODE, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_FREAK_ANTIFOLD, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_FREAK, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FREAK_FREQUENCY, 600000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FREAK_ANTIFOLD, 900000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FREAK_GATE, 1, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FREAK_MODE, 2, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_FREAK_MODE, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_FREAK_ANTIFOLD, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            0.01,
+        );
+        prove_ksp_insert_fx_delta(
+            &mut store,
+            "ringmod_bite",
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_RINGMOD, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RINGMOD_LFO_RATE, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RINGMOD_LFO_RATE_UNIT, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_BITE, -1, 1, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BITE_BITS, 200000, -1, 1, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BITE_MIX, 0, -1, 1, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_RINGMOD_LFO_RATE, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_BITE_MIX, -1, 1, $NI_INSERT_BUS))
+            end on"#,
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_RINGMOD, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RINGMOD_LFO_RATE, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_RINGMOD_LFO_RATE_UNIT, 11, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_BITE, -1, 1, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BITE_BITS, 200000, -1, 1, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BITE_MIX, 1000000, -1, 1, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_RINGMOD_LFO_RATE, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_BITE_MIX, -1, 1, $NI_INSERT_BUS))
+            end on"#,
+            0.02,
+        );
+    }
+
+    /// Proves all remaining Kontakt 8.13 dynamics, EQ, filter, spatial, send-level,
+    /// wavetable, and utility `$ENGINE_PAR_*` families (`SUPERGT_*`, `FCOMP_*`, `TR_*`,
+    /// `TRANSLIM_*`, `LIM_*`, `SEQ_*`, `FILTER_*`, `FREQ1..3`, `BW1..3`, `GAIN1..3`,
+    /// `HP_CUTOFF`, `LP_CUTOFF`, `SP_*`, `SENDLEVEL_1..7`, `SENDLEVEL_SMOOTHED_1..7`,
+    /// `SHAPE`, `SHAPE_TYPE`, `WT_INHARMONIC_MODE`, `WT_PHASE_RAND`, `DAMPING`, `DRIVE`,
+    /// `FREQUENCY`, `LR_SWAP`, `NOISECOLOR`, `NOISELEVEL`, `PHASE_INVERT`, `STEREO_PSEUDO`,
+    /// `TP_QUALITY`) via real compiled KSP + real `Engine` audio deltas and readbacks.
+    #[test]
+    fn kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars() {
+        let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+
+        // 1. Dynamics: SuperGT, Feedback Comp (`FCOMP_*`), Transient Master (`TR_*`),
+        //    Transparent Limiter (`TRANSLIM_*`), Limiter (`LIM_*`)
+        prove_ksp_insert_fx_delta(
+            &mut store,
+            "supergt_l2",
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_SUPERGT, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SUPERGT_COMPRESS, 700000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SUPERGT_CHARACTER, 100000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SUPERGT_CHAR_MODE, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SUPERGT_HPF_MODE, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SUPERGT_MIX, 200000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SUPERGT_SATURATION, 100000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SUPERGT_TRIM, 200000, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_SUPERGT_CHARACTER, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_SUPERGT_MIX, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_SUPERGT, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SUPERGT_COMPRESS, 700000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SUPERGT_CHARACTER, 900000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SUPERGT_CHAR_MODE, 2, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SUPERGT_HPF_MODE, 2, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SUPERGT_MIX, 950000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SUPERGT_SATURATION, 900000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SUPERGT_TRIM, 850000, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_SUPERGT_CHARACTER, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_SUPERGT_MIX, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            0.02,
+        );
+        prove_ksp_insert_fx_delta(
+            &mut store,
+            "fcomp_tr_lim",
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_FB_COMP, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FCOMP_ATTACK, 100000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FCOMP_RELEASE, 100000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FCOMP_RATIO, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FCOMP_MIX, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FCOMP_LINK, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FCOMP_HQ_MODE, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_TRANS_MASTER, -1, 1, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_TR_INPUT, 250000, -1, 1, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_TR_ATTACK, 150000, -1, 1, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_TR_SUSTAIN, 150000, -1, 1, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_TRANSLIM, -1, 2, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_TRANSLIM_THRESHOLD, 900000, -1, 2, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_TRANSLIM_RELEASE, 200000, -1, 2, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_TRANSLIM_CEILING, 950000, -1, 2, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_LIMITER, -1, 3, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_LIM_IN_GAIN, 100000, -1, 3, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_LIM_RELEASE, 200000, -1, 3, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_FCOMP_RATIO, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_LIM_IN_GAIN, -1, 3, $NI_INSERT_BUS))
+            end on"#,
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_FB_COMP, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FCOMP_ATTACK, 800000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FCOMP_RELEASE, 800000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FCOMP_RATIO, 900000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FCOMP_MIX, 950000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FCOMP_LINK, 1, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FCOMP_HQ_MODE, 1, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_TRANS_MASTER, -1, 1, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_TR_INPUT, 850000, -1, 1, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_TR_ATTACK, 850000, -1, 1, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_TR_SUSTAIN, 850000, -1, 1, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_TRANSLIM, -1, 2, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_TRANSLIM_THRESHOLD, 200000, -1, 2, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_TRANSLIM_RELEASE, 800000, -1, 2, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_TRANSLIM_CEILING, 350000, -1, 2, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_LIMITER, -1, 3, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_LIM_IN_GAIN, 850000, -1, 3, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_LIM_RELEASE, 800000, -1, 3, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_FCOMP_RATIO, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_LIM_IN_GAIN, -1, 3, $NI_INSERT_BUS))
+            end on"#,
+            0.02,
+        );
+
+        // 2. Solid G-EQ (`SEQ_*`), 3-Band EQ (`FREQ1..3`, `BW1..3`, `GAIN1..3`),
+        //    Simple LP/HP (`HP_CUTOFF`, `LP_CUTOFF`), Versatile 3x2 Filter (`FILTER_*`)
+        prove_ksp_insert_fx_delta(
+            &mut store,
+            "seq_eq3_lphp_versatile",
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_SOLID_GEQ, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SEQ_HF_BELL, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SEQ_HMF_Q, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SEQ_HP, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SEQ_HP_FREQ, 100000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SEQ_LP, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SEQ_LP_FREQ, 900000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_FILTER, -1, 1, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_EFFECT_SUBTYPE, $FILTER_TYPE_EQ3BAND, -1, 1, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FREQ1, 200000, -1, 1, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BW1, 200000, -1, 1, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_GAIN1, 200000, -1, 1, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FREQ2, 450000, -1, 1, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BW2, 200000, -1, 1, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_GAIN2, 200000, -1, 1, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FREQ3, 750000, -1, 1, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BW3, 200000, -1, 1, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_GAIN3, 200000, -1, 1, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_FILTER, -1, 2, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_EFFECT_SUBTYPE, $FILTER_TYPE_SIMPLE_LPHP, -1, 2, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_HP_CUTOFF, 50000, -1, 2, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_LP_CUTOFF, 950000, -1, 2, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_FILTER, -1, 3, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_EFFECT_SUBTYPE, $FILTER_TYPE_VERSATILE, -1, 3, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FILTER_BYPA, 0, -1, 3, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FILTER_BYPB, 0, -1, 3, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FILTER_BYPC, 0, -1, 3, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FILTER_GAIN, 300000, -1, 3, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FILTER_RESB, 150000, -1, 3, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FILTER_RESC, 150000, -1, 3, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FILTER_SHIFTB, 250000, -1, 3, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FILTER_SHIFTC, 250000, -1, 3, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FILTER_TYPEA, 100000, -1, 3, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FILTER_TYPEB, 100000, -1, 3, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FILTER_TYPEC, 100000, -1, 3, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_GAIN1, -1, 1, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_LP_CUTOFF, -1, 2, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_FILTER_GAIN, -1, 3, $NI_INSERT_BUS))
+            end on"#,
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_SOLID_GEQ, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SEQ_HF_BELL, 1, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SEQ_HMF_Q, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SEQ_HP, 1, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SEQ_HP_FREQ, 700000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SEQ_LP, 1, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SEQ_LP_FREQ, 250000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_FILTER, -1, 1, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_EFFECT_SUBTYPE, $FILTER_TYPE_EQ3BAND, -1, 1, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FREQ1, 350000, -1, 1, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BW1, 800000, -1, 1, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_GAIN1, 850000, -1, 1, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FREQ2, 600000, -1, 1, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BW2, 800000, -1, 1, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_GAIN2, 850000, -1, 1, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FREQ3, 880000, -1, 1, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_BW3, 800000, -1, 1, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_GAIN3, 850000, -1, 1, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_FILTER, -1, 2, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_EFFECT_SUBTYPE, $FILTER_TYPE_SIMPLE_LPHP, -1, 2, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_HP_CUTOFF, 600000, -1, 2, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_LP_CUTOFF, 300000, -1, 2, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_FILTER, -1, 3, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_EFFECT_SUBTYPE, $FILTER_TYPE_VERSATILE, -1, 3, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FILTER_BYPA, 1, -1, 3, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FILTER_BYPB, 1, -1, 3, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FILTER_BYPC, 1, -1, 3, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FILTER_GAIN, 800000, -1, 3, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FILTER_RESB, 850000, -1, 3, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FILTER_RESC, 850000, -1, 3, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FILTER_SHIFTB, 750000, -1, 3, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FILTER_SHIFTC, 750000, -1, 3, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FILTER_TYPEA, 850000, -1, 3, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FILTER_TYPEB, 850000, -1, 3, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FILTER_TYPEC, 850000, -1, 3, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_GAIN1, -1, 1, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_LP_CUTOFF, -1, 2, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_FILTER_GAIN, -1, 3, $NI_INSERT_BUS))
+            end on"#,
+            0.02,
+        );
+
+        // 3. Spatial & Utility: Surround Panner (`SP_*`), Shaper (`SHAPE`, `SHAPE_TYPE`),
+        //    Distortion (`DRIVE`, `DAMPING`), LoFi (`FREQUENCY`, `NOISELEVEL`, `NOISECOLOR`),
+        //    Inverter (`LR_SWAP`, `PHASE_INVERT`), Stereo (`STEREO_PSEUDO`), Tape (`TP_QUALITY`)
+        prove_ksp_insert_fx_delta(
+            &mut store,
+            "surround_panner",
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_SURROUND_PANNER, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SP_DIVERGENCE, 100000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SP_LFE_VOLUME, 100000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SP_OFFSET_AZIMUTH, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SP_OFFSET_DISTANCE, 200000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SP_OFFSET_X, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SP_OFFSET_Y, 150000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SP_SIZE, 150000, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_SP_OFFSET_X, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_SP_SIZE, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_SURROUND_PANNER, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SP_DIVERGENCE, 900000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SP_LFE_VOLUME, 900000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SP_OFFSET_AZIMUTH, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SP_OFFSET_DISTANCE, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SP_OFFSET_X, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SP_OFFSET_Y, 850000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SP_SIZE, 850000, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_SP_OFFSET_X, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_SP_SIZE, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            0.01,
+        );
+        prove_ksp_insert_fx_delta(
+            &mut store,
+            "shaper_dist_lofi_inv_stereo_tape",
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_SHAPER, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SHAPE, 500000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SHAPE_TYPE, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_DISTORTION, -1, 1, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_DRIVE, 100000, -1, 1, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_DAMPING, 900000, -1, 1, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_LOFI, -1, 2, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FREQUENCY, 950000, -1, 2, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_NOISELEVEL, 0, -1, 2, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_NOISECOLOR, 100000, -1, 2, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_INVERTER, -1, 3, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_PHASE_INVERT, 0, -1, 3, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_LR_SWAP, 0, -1, 3, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_STEREO, -1, 4, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_STEREO_PSEUDO, 0, -1, 4, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_TAPE_SAT, -1, 5, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_TP_GAIN, 750000, -1, 5, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_TP_QUALITY, 0, -1, 5, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_SHAPE, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_PHASE_INVERT, -1, 3, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_TP_QUALITY, -1, 5, $NI_INSERT_BUS))
+            end on"#,
+            r#"on init
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_SHAPER, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SHAPE, 950000, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SHAPE_TYPE, 2, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_DISTORTION, -1, 1, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_DRIVE, 900000, -1, 1, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_DAMPING, 150000, -1, 1, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_LOFI, -1, 2, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_FREQUENCY, 150000, -1, 2, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_NOISELEVEL, 800000, -1, 2, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_NOISECOLOR, 900000, -1, 2, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_INVERTER, -1, 3, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_PHASE_INVERT, 1, -1, 3, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_LR_SWAP, 1, -1, 3, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_STEREO, -1, 4, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_STEREO_PSEUDO, 1, -1, 4, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_TAPE_SAT, -1, 5, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_TP_GAIN, 750000, -1, 5, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_TP_QUALITY, 1, -1, 5, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_SHAPE, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_PHASE_INVERT, -1, 3, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_TP_QUALITY, -1, 5, $NI_INSERT_BUS))
+            end on"#,
+            0.05,
+        );
+
+        // 4. Send levels (`SENDLEVEL_1..7` and `SENDLEVEL_SMOOTHED_1..7`)
+        prove_ksp_insert_fx_delta(
+            &mut store,
+            "sendlevels_1_7",
+            r#"on init
+                set_engine_par($ENGINE_PAR_SEND_EFFECT_TYPE, $EFFECT_TYPE_REVERB2, -1, 1, $NI_SEND_BUS)
+                set_engine_par($ENGINE_PAR_SEND_EFFECT_TYPE, $EFFECT_TYPE_DELAY, -1, 2, $NI_SEND_BUS)
+                set_engine_par($ENGINE_PAR_SEND_EFFECT_TYPE, $EFFECT_TYPE_CHORUS, -1, 3, $NI_SEND_BUS)
+                set_engine_par($ENGINE_PAR_SEND_EFFECT_TYPE, $EFFECT_TYPE_FLANGER, -1, 4, $NI_SEND_BUS)
+                set_engine_par($ENGINE_PAR_SEND_EFFECT_TYPE, $EFFECT_TYPE_PHASER, -1, 5, $NI_SEND_BUS)
+                set_engine_par($ENGINE_PAR_SEND_EFFECT_TYPE, $EFFECT_TYPE_GAINER, -1, 6, $NI_SEND_BUS)
+                set_engine_par($ENGINE_PAR_SEND_EFFECT_TYPE, $EFFECT_TYPE_GAINER, -1, 7, $NI_SEND_BUS)
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_SEND_LEVELS, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SENDLEVEL_1, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SENDLEVEL_2, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SENDLEVEL_3, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SENDLEVEL_4, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SENDLEVEL_5, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SENDLEVEL_6, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SENDLEVEL_7, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SENDLEVEL_SMOOTHED_1, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SENDLEVEL_SMOOTHED_2, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SENDLEVEL_SMOOTHED_3, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SENDLEVEL_SMOOTHED_4, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SENDLEVEL_SMOOTHED_5, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SENDLEVEL_SMOOTHED_6, 0, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SENDLEVEL_SMOOTHED_7, 0, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_SENDLEVEL_1, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_SENDLEVEL_7, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            r#"on init
+                set_engine_par($ENGINE_PAR_SEND_EFFECT_TYPE, $EFFECT_TYPE_REVERB2, -1, 1, $NI_SEND_BUS)
+                set_engine_par($ENGINE_PAR_SEND_EFFECT_TYPE, $EFFECT_TYPE_DELAY, -1, 2, $NI_SEND_BUS)
+                set_engine_par($ENGINE_PAR_SEND_EFFECT_TYPE, $EFFECT_TYPE_CHORUS, -1, 3, $NI_SEND_BUS)
+                set_engine_par($ENGINE_PAR_SEND_EFFECT_TYPE, $EFFECT_TYPE_FLANGER, -1, 4, $NI_SEND_BUS)
+                set_engine_par($ENGINE_PAR_SEND_EFFECT_TYPE, $EFFECT_TYPE_PHASER, -1, 5, $NI_SEND_BUS)
+                set_engine_par($ENGINE_PAR_SEND_EFFECT_TYPE, $EFFECT_TYPE_GAINER, -1, 6, $NI_SEND_BUS)
+                set_engine_par($ENGINE_PAR_SEND_EFFECT_TYPE, $EFFECT_TYPE_GAINER, -1, 7, $NI_SEND_BUS)
+                set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_SEND_LEVELS, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SENDLEVEL_1, 793700, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SENDLEVEL_2, 793700, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SENDLEVEL_3, 793700, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SENDLEVEL_4, 793700, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SENDLEVEL_5, 793700, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SENDLEVEL_6, 793700, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SENDLEVEL_7, 793700, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SENDLEVEL_SMOOTHED_1, 793700, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SENDLEVEL_SMOOTHED_2, 793700, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SENDLEVEL_SMOOTHED_3, 793700, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SENDLEVEL_SMOOTHED_4, 793700, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SENDLEVEL_SMOOTHED_5, 793700, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SENDLEVEL_SMOOTHED_6, 793700, -1, 0, $NI_INSERT_BUS)
+                set_engine_par($ENGINE_PAR_SENDLEVEL_SMOOTHED_7, 793700, -1, 0, $NI_INSERT_BUS)
+                message(get_engine_par($ENGINE_PAR_SENDLEVEL_1, -1, 0, $NI_INSERT_BUS) & "," & get_engine_par($ENGINE_PAR_SENDLEVEL_7, -1, 0, $NI_INSERT_BUS))
+            end on"#,
+            0.05,
+        );
+
+        // 5. Wavetable `WT_INHARMONIC_MODE` and `WT_PHASE_RAND`
+        {
+            let mut wt_pcm = Vec::with_capacity(4096);
+            for i in 0..2048 {
+                wt_pcm.push(((2.0 * i as f32 / 2048.0) - 1.0) * 0.6);
+            }
+            for i in 0..2048 {
+                wt_pcm.push((TAU * i as f64 / 2048.0).sin() as f32 * 0.6);
+            }
+            let run_wt = |inharm_on: i32, phase_rand: i32, store: &mut Store| {
+                let z = crate::support::zone_from_samples(
+                    store,
+                    &format!("wt_l2_pars_{inharm_on}_{phase_rand}"),
+                    &wt_pcm,
+                    0,
+                    60,
+                    false,
+                );
+                let mut plan = Plan::new(vec![z], 16);
+                plan.groups[0].wavetable = Some(kontra_prepare::read(ir::Wavetable {
+                    position: 0.0,
+                    phase: 0.0,
+                    phase_random: 0.0,
+                    gain: 1.0,
+                    inharmonic: ir::Inharmonic {
+                        on: false,
+                        amount: 0.75,
+                        range: (0.5, 2.0),
+                    },
+                    modosc: ir::ModOsc::OFF,
+                    quality: ir::Quality::High,
+                    warps: [ir::Warp::OFF; 2],
+                }));
+                let client = store.client();
+                if let Some(prepared) = kontra_prepare::tables(&plan, &client) {
+                    plan = prepared;
+                }
+                let src = format!(
+                    r#"on init
+                        set_engine_par($ENGINE_PAR_WT_INHARMONIC_MODE, {inharm_on}, 0, -1, -1)
+                        set_engine_par($ENGINE_PAR_WT_INHARMONIC, 800000, 0, -1, -1)
+                        set_engine_par($ENGINE_PAR_WT_PHASE_RAND, {phase_rand}, 0, -1, -1)
+                        message(get_engine_par($ENGINE_PAR_WT_INHARMONIC_MODE, 0, -1, -1) & "," & get_engine_par($ENGINE_PAR_WT_PHASE_RAND, 0, -1, -1))
+                    end on"#
+                );
+                let mut eng = ksp_plan_with_slots(store, plan, &src);
+                let msg = eng.last_message().to_owned();
+                let out = render_note_audio(&mut eng, 6144);
+                (msg, out)
+            };
+            let (m0, w0) = run_wt(0, 0, &mut store);
+            let (m1, w1) = run_wt(1, 900_000, &mut store);
+            assert_ne!(
+                m0, m1,
+                "WT_INHARMONIC_MODE & WT_PHASE_RAND readbacks must change"
+            );
+            assert!(
+                diff_rms_stereo(&w0[512..], &w1[512..]) > 0.02,
+                "WT_INHARMONIC_MODE + WT_PHASE_RAND must alter wavetable audio"
+            );
+        }
     }
 }

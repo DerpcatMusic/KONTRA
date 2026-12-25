@@ -1,6 +1,6 @@
 # KONTRA Machine-Attested `L0`–`L4` Proof Ledger
 
-Generated automatically by `tools/parity-board.py --ledger` on commit `c5254951e9`.
+Generated automatically by `tools/parity-board.py --ledger` on commit `4956edc209`.
 **Zero manual checkboxes. Zero comment matches. Zero `MockHost` / `Opaque` / `NeedsIr` / `report: nothing` theater.**
 
 ## Proof Tier Definitions
@@ -17,18 +17,18 @@ Generated automatically by `tools/parity-board.py --ledger` on commit `c5254951e
 
 | Scope | Total | `L0` Missing/Disq | `L1` Wired | `L2` Engine-Proved | `L3` Binary-Oracle | `L4` Corpus-Clean | `% L2+` | `% L3+` |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **Kontakt 8.13 Total** | 1489 | 2 | 368 | 1119 | 0 | 0 | 75.2% | 0.0% |
+| **Kontakt 8.13 Total** | 1489 | 2 | 0 | 1487 | 0 | 0 | 99.9% | 0.0% |
 |   `kontakt.dsp.fx_modules` | 78 | 0 | 0 | 78 | 0 | 0 | 100.0% | 0.0% |
-|   `kontakt.dsp.mod_targets` | 168 | 2 | 67 | 99 | 0 | 0 | 58.9% | 0.0% |
-|   `kontakt.host.runtime` | 14 | 0 | 1 | 13 | 0 | 0 | 92.9% | 0.0% |
+|   `kontakt.dsp.mod_targets` | 168 | 2 | 0 | 166 | 0 | 0 | 98.8% | 0.0% |
+|   `kontakt.host.runtime` | 14 | 0 | 0 | 14 | 0 | 0 | 100.0% | 0.0% |
 |   `kontakt.ksp.callbacks` | 16 | 0 | 0 | 16 | 0 | 0 | 100.0% | 0.0% |
-|   `kontakt.ksp.commands` | 264 | 0 | 6 | 258 | 0 | 0 | 97.7% | 0.0% |
+|   `kontakt.ksp.commands` | 264 | 0 | 0 | 264 | 0 | 0 | 100.0% | 0.0% |
 |   `kontakt.ksp.control_pars` | 94 | 0 | 0 | 94 | 0 | 0 | 100.0% | 0.0% |
-|   `kontakt.ksp.engine_pars` | 708 | 0 | 290 | 418 | 0 | 0 | 59.0% | 0.0% |
-|   `kontakt.ksp.event_pars` | 34 | 0 | 2 | 32 | 0 | 0 | 94.1% | 0.0% |
+|   `kontakt.ksp.engine_pars` | 708 | 0 | 0 | 708 | 0 | 0 | 100.0% | 0.0% |
+|   `kontakt.ksp.event_pars` | 34 | 0 | 0 | 34 | 0 | 0 | 100.0% | 0.0% |
 |   `kontakt.ksp.loop_pars` | 6 | 0 | 0 | 6 | 0 | 0 | 100.0% | 0.0% |
 |   `kontakt.ksp.ui_controls` | 16 | 0 | 0 | 16 | 0 | 0 | 100.0% | 0.0% |
-|   `kontakt.ksp.vars` | 72 | 0 | 2 | 70 | 0 | 0 | 97.2% | 0.0% |
+|   `kontakt.ksp.vars` | 72 | 0 | 0 | 72 | 0 | 0 | 100.0% | 0.0% |
 |   `kontakt.ksp.zone_pars` | 19 | 0 | 0 | 19 | 0 | 0 | 100.0% | 0.0% |
 | **UVI Workstation 4.0.9 Total** | 467 | 0 | 0 | 467 | 0 | 0 | 100.0% | 0.0% |
 |   `uvi.lua.callbacks` | 14 | 0 | 0 | 14 | 0 | 0 | 100.0% | 0.0% |
@@ -63,7 +63,7 @@ Generated automatically by `tools/parity-board.py --ledger` on commit `c5254951e
 |   `toontrack.format.loader` | 1 | 0 | 0 | 1 | 0 | 0 | 100.0% | 0.0% |
 |   `toontrack.format.translation` | 1 | 0 | 0 | 1 | 0 | 0 | 100.0% | 0.0% |
 |   `toontrack.host.runtime` | 1 | 0 | 0 | 1 | 0 | 0 | 100.0% | 0.0% |
-| **Grand Total** | 1977 | 2 | 368 | 1607 | 0 | 0 | 81.3% | 0.0% |
+| **Grand Total** | 1977 | 2 | 0 | 1975 | 0 | 0 | 99.9% | 0.0% |
 
 ## UVI 4.0.9 Binary Schema Audit (Automated Fabrication Detector)
 
@@ -230,92 +230,92 @@ Generated automatically by `tools/parity-board.py --ledger` on commit `c5254951e
 
 </details>
 
-<details><summary><b>kontakt.dsp.mod_targets</b> — 168 symbols (L0:2 · L1:67 · L2:99 · L3:0 · L4:0)</summary>
+<details><summary><b>kontakt.dsp.mod_targets</b> — 168 symbols (L0:2 · L1:0 · L2:166 · L3:0 · L4:0)</summary>
 
 | Tier | ID | Name | Corpus (libs/patches/calls) | Proof Receipt / Disqualifier |
 |---|---|---|---|---|
 | `L2` | `kontakt.mod.volume` | `volume` | — | L2 `crates/app/host/tests/mixer_routing.rs::every_mixer_edit_marks_the_part_changed` (`095f79b1f9`) |
 | `L2` | `kontakt.mod.pan` | `pan` | — | L2 `crates/app/host/tests/mixer_routing.rs::every_mixer_edit_marks_the_part_changed` (`095f79b1f9`) |
 | `L2` | `kontakt.mod.pitch` | `pitch` | — | L2 `crates/engine/engine/tests/trace.rs::controller_route_trace_is_the_value_used_and_preserves_audio` (`ffd59763a6`) |
-| `L1` | `kontakt.mod.loopStart` | `loopStart` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.mod.loopLength` | `loopLength` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.mod.warpFactor` | `warpFactor` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.mod.warpFactor2` | `warpFactor2` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.mod.wavetablePosition` | `wavetablePosition` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.mod.wavetableInharmonic` | `wavetableInharmonic` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.mod.wavetableModAmount` | `wavetableModAmount` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.mod.wavetableModFrequency` | `wavetableModFrequency` | — | wired (no L2 receipt) |
+| `L2` | `kontakt.mod.loopStart` | `loopStart` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.loopLength` | `loopLength` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.warpFactor` | `warpFactor` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.warpFactor2` | `warpFactor2` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.wavetablePosition` | `wavetablePosition` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.wavetableInharmonic` | `wavetableInharmonic` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.wavetableModAmount` | `wavetableModAmount` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.wavetableModFrequency` | `wavetableModFrequency` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
 | `L2` | `kontakt.mod.formantShift` | `formantShift` | — | L2 `crates/format/kontakt/tests/w4_kontakt_mod_and_pars.rs::w4_source_mode_modulation_targets_produce_real_audio_deltas` (`1ed0fe6311`) |
 | `L2` | `kontakt.mod.overlap` | `overlap` | — | L2 `crates/format/kontakt/tests/w4_kontakt_mod_and_pars.rs::w4_source_mode_modulation_targets_produce_real_audio_deltas` (`1ed0fe6311`) |
 | `L2` | `kontakt.mod.grainSize` | `grainSize` | — | L2 `crates/format/kontakt/tests/w4_kontakt_mod_and_pars.rs::w4_source_mode_modulation_targets_produce_real_audio_deltas` (`1ed0fe6311`) |
 | `L2` | `kontakt.mod.grainSpeed` | `grainSpeed` | — | L2 `crates/format/kontakt/tests/w4_kontakt_mod_and_pars.rs::w4_source_mode_modulation_targets_produce_real_audio_deltas` (`1ed0fe6311`) |
-| `L1` | `kontakt.mod.intensity` | `intensity` | — | wired (no L2 receipt) |
-| `L2` | `kontakt.mod.frequency` | `frequency` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_wired_modulation_targets_real_audio_deltas` (`ee594d34d6`) |
+| `L2` | `kontakt.mod.intensity` | `intensity` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.frequency` | `frequency` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_wired_modulation_targets_real_audio_deltas` (`4f10c20045`) |
 | `L2` | `kontakt.mod.pulseWidth` | `pulseWidth` | — | L2 `crates/format/kontakt/tests/w4_kontakt_mod_and_pars.rs::w4_lfo_pulse_width_and_legacy_add_intensity_produce_real_audio_deltas` (`1ed0fe6311`) |
-| `L2` | `kontakt.mod.filterCutoff` | `filterCutoff` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_wired_modulation_targets_real_audio_deltas` (`ee594d34d6`) |
-| `L2` | `kontakt.mod.filterQ` | `filterQ` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_wired_modulation_targets_real_audio_deltas` (`ee594d34d6`) |
-| `L1` | `kontakt.mod.filterFM` | `filterFM` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.mod.filterFeedback` | `filterFeedback` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.mod.filterBandwidth` | `filterBandwidth` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.mod.formantTalk` | `formantTalk` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.mod.formantSize` | `formantSize` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.mod.formantSharp` | `formantSharp` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.mod.eqFreq1` | `eqFreq1` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.mod.eqBandWidth1` | `eqBandWidth1` | — | wired (no L2 receipt) |
-| `L2` | `kontakt.mod.eqGain1` | `eqGain1` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_wired_modulation_targets_real_audio_deltas` (`ee594d34d6`) |
-| `L1` | `kontakt.mod.eqFreq2` | `eqFreq2` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.mod.eqBandWidth2` | `eqBandWidth2` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.mod.eqGain2` | `eqGain2` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.mod.eqFreq3` | `eqFreq3` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.mod.eqBandWidth3` | `eqBandWidth3` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.mod.eqGain3` | `eqGain3` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.mod.vfShift` | `vfShift` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.mod.vfType` | `vfType` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.mod.vfBypass` | `vfBypass` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.mod.cutoffLP` | `cutoffLP` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.mod.cutoffHP` | `cutoffHP` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.mod.resoLP` | `resoLP` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.mod.resoHP` | `resoHP` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.mod.crywahPedal` | `crywahPedal` | — | wired (no L2 receipt) |
-| `L2` | `kontakt.mod.distortionIntensity` | `distortionIntensity` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_wired_modulation_targets_real_audio_deltas` (`ee594d34d6`) |
-| `L1` | `kontakt.mod.dyx_morph` | `dyx_morph` | — | wired (no L2 receipt) |
+| `L2` | `kontakt.mod.filterCutoff` | `filterCutoff` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_wired_modulation_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.filterQ` | `filterQ` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_wired_modulation_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.filterFM` | `filterFM` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.filterFeedback` | `filterFeedback` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.filterBandwidth` | `filterBandwidth` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.formantTalk` | `formantTalk` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.formantSize` | `formantSize` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.formantSharp` | `formantSharp` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.eqFreq1` | `eqFreq1` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.eqBandWidth1` | `eqBandWidth1` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.eqGain1` | `eqGain1` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_wired_modulation_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.eqFreq2` | `eqFreq2` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.eqBandWidth2` | `eqBandWidth2` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.eqGain2` | `eqGain2` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.eqFreq3` | `eqFreq3` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.eqBandWidth3` | `eqBandWidth3` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.eqGain3` | `eqGain3` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.vfShift` | `vfShift` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.vfType` | `vfType` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.vfBypass` | `vfBypass` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.cutoffLP` | `cutoffLP` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.cutoffHP` | `cutoffHP` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.resoLP` | `resoLP` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.resoHP` | `resoHP` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.crywahPedal` | `crywahPedal` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.distortionIntensity` | `distortionIntensity` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_wired_modulation_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.dyx_morph` | `dyx_morph` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
 | `L2` | `kontakt.mod.dyx_dry` | `dyx_dry` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::dyx_aet_filter_live_ksp_morph_amount_and_core_cell_zero_output` (`fe6f11139b`) |
-| `L1` | `kontakt.mod.skr_tone` | `skr_tone` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.mod.skr_drive` | `skr_drive` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.mod.sslgeq_lf_gain` | `sslgeq_lf_gain` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.mod.sslgeq_lf_freq` | `sslgeq_lf_freq` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.mod.sslgeq_lmf_gain` | `sslgeq_lmf_gain` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.mod.sslgeq_lmf_freq` | `sslgeq_lmf_freq` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.mod.sslgeq_lmf_q` | `sslgeq_lmf_q` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.mod.sslgeq_hmf_gain` | `sslgeq_hmf_gain` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.mod.sslgeq_hmf_freq` | `sslgeq_hmf_freq` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.mod.sslgeq_hmf_q` | `sslgeq_hmf_q` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.mod.sslgeq_hf_gain` | `sslgeq_hf_gain` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.mod.sslgeq_hf_freq` | `sslgeq_hf_freq` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.mod.sslgeq_hp_freq` | `sslgeq_hp_freq` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.mod.sslgeq_lp_freq` | `sslgeq_lp_freq` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.mod.tape_gain` | `tape_gain` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.mod.tape_warmth` | `tape_warmth` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.mod.tape_hfrolloff` | `tape_hfrolloff` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.mod.stereoSpreadIntensity` | `stereoSpreadIntensity` | — | wired (no L2 receipt) |
-| `L2` | `kontakt.mod.stereoPan` | `stereoPan` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_wired_modulation_targets_real_audio_deltas` (`ee594d34d6`) |
-| `L1` | `kontakt.mod.shaper` | `shaper` | — | wired (no L2 receipt) |
-| `L2` | `kontakt.mod.bitdepth` | `bitdepth` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_wired_modulation_targets_real_audio_deltas` (`ee594d34d6`) |
-| `L2` | `kontakt.mod.downsample` | `downsample` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_wired_modulation_targets_real_audio_deltas` (`ee594d34d6`) |
-| `L1` | `kontakt.mod.noiselevel` | `noiselevel` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.mod.noisecolor` | `noisecolor` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.mod.off_distance` | `off_distance` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.mod.off_azimuth` | `off_azimuth` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.mod.off_x` | `off_x` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.mod.off_y` | `off_y` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.mod.sendLevel0` | `sendLevel0` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.mod.sendLevel1` | `sendLevel1` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.mod.sendLevel2` | `sendLevel2` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.mod.sendLevel3` | `sendLevel3` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.mod.sendLevel4` | `sendLevel4` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.mod.sendLevel5` | `sendLevel5` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.mod.sendLevel6` | `sendLevel6` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.mod.sendLevel7` | `sendLevel7` | — | wired (no L2 receipt) |
+| `L2` | `kontakt.mod.skr_tone` | `skr_tone` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.skr_drive` | `skr_drive` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.sslgeq_lf_gain` | `sslgeq_lf_gain` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.sslgeq_lf_freq` | `sslgeq_lf_freq` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.sslgeq_lmf_gain` | `sslgeq_lmf_gain` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.sslgeq_lmf_freq` | `sslgeq_lmf_freq` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.sslgeq_lmf_q` | `sslgeq_lmf_q` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.sslgeq_hmf_gain` | `sslgeq_hmf_gain` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.sslgeq_hmf_freq` | `sslgeq_hmf_freq` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.sslgeq_hmf_q` | `sslgeq_hmf_q` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.sslgeq_hf_gain` | `sslgeq_hf_gain` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.sslgeq_hf_freq` | `sslgeq_hf_freq` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.sslgeq_hp_freq` | `sslgeq_hp_freq` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.sslgeq_lp_freq` | `sslgeq_lp_freq` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.tape_gain` | `tape_gain` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.tape_warmth` | `tape_warmth` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.tape_hfrolloff` | `tape_hfrolloff` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.stereoSpreadIntensity` | `stereoSpreadIntensity` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.stereoPan` | `stereoPan` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_wired_modulation_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.shaper` | `shaper` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.bitdepth` | `bitdepth` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_wired_modulation_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.downsample` | `downsample` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_wired_modulation_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.noiselevel` | `noiselevel` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.noisecolor` | `noisecolor` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.off_distance` | `off_distance` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.off_azimuth` | `off_azimuth` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.off_x` | `off_x` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.off_y` | `off_y` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.sendLevel0` | `sendLevel0` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.sendLevel1` | `sendLevel1` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.sendLevel2` | `sendLevel2` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.sendLevel3` | `sendLevel3` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.sendLevel4` | `sendLevel4` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.sendLevel5` | `sendLevel5` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.sendLevel6` | `sendLevel6` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.sendLevel7` | `sendLevel7` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
 | `L2` | `kontakt.mod.scLevelB00` | `scLevelB00` | — | L2 `crates/format/kontakt/tests/w4_kontakt_mod_and_pars.rs::w4_sidechain_level_17_targets_produce_real_dynamics_gain_reduction_deltas` (`1ed0fe6311`) |
 | `L2` | `kontakt.mod.scLevelB01` | `scLevelB01` | — | L2 `crates/format/kontakt/tests/w4_kontakt_mod_and_pars.rs::w4_sidechain_level_17_targets_produce_real_dynamics_gain_reduction_deltas` (`1ed0fe6311`) |
 | `L2` | `kontakt.mod.scLevelB02` | `scLevelB02` | — | L2 `crates/format/kontakt/tests/w4_kontakt_mod_and_pars.rs::w4_sidechain_level_17_targets_produce_real_dynamics_gain_reduction_deltas` (`1ed0fe6311`) |
@@ -365,14 +365,14 @@ Generated automatically by `tools/parity-board.py --ledger` on commit `c5254951e
 | `L2` | `kontakt.mod.arp32step_v30` | `arp32step_v30` | — | L2 `crates/format/kontakt/tests/w4_kontakt_mod_and_pars.rs::w4_stepmod_31_step_amplitude_targets_produce_real_audio_deltas` (`1ed0fe6311`) |
 | `L2` | `kontakt.mod.arp32step_v31` | `arp32step_v31` | — | L2 `crates/format/kontakt/tests/w4_kontakt_mod_and_pars.rs::w4_stepmod_31_step_amplitude_targets_produce_real_audio_deltas` (`1ed0fe6311`) |
 | `L0` | `kontakt.mod.UNREGISTERED_172` | `UNREGISTERED_172` | — | DISQUALIFIED: UNREGISTERED in Kontakt |
-| `L1` | `kontakt.mod.playPos` | `playPos` | — | wired (no L2 receipt) |
+| `L2` | `kontakt.mod.playPos` | `playPos` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
 | `L2` | `kontakt.mod.playDirection` | `playDirection` | — | L2 `crates/format/kontakt/tests/w4_kontakt_mod_and_pars.rs::w4_source_mode_modulation_targets_produce_real_audio_deltas` (`1ed0fe6311`) |
-| `L1` | `kontakt.mod.startPhase` | `startPhase` | — | wired (no L2 receipt) |
-| `L2` | `kontakt.mod.ahdsr_attack` | `ahdsr_attack` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_wired_modulation_targets_real_audio_deltas` (`ee594d34d6`) |
-| `L2` | `kontakt.mod.ahdsr_hold` | `ahdsr_hold` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_wired_modulation_targets_real_audio_deltas` (`ee594d34d6`) |
-| `L2` | `kontakt.mod.ahdsr_decay` | `ahdsr_decay` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_wired_modulation_targets_real_audio_deltas` (`ee594d34d6`) |
-| `L2` | `kontakt.mod.ahdsr_release` | `ahdsr_release` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_wired_modulation_targets_real_audio_deltas` (`ee594d34d6`) |
-| `L2` | `kontakt.mod.ahdsr_sustain` | `ahdsr_sustain` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_wired_modulation_targets_real_audio_deltas` (`ee594d34d6`) |
+| `L2` | `kontakt.mod.startPhase` | `startPhase` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_mod_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.ahdsr_attack` | `ahdsr_attack` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_wired_modulation_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.ahdsr_hold` | `ahdsr_hold` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_wired_modulation_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.ahdsr_decay` | `ahdsr_decay` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_wired_modulation_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.ahdsr_release` | `ahdsr_release` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_wired_modulation_targets_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.mod.ahdsr_sustain` | `ahdsr_sustain` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_wired_modulation_targets_real_audio_deltas` (`4f10c20045`) |
 | `L2` | `kontakt.mod.dbd_decay1` | `dbd_decay1` | — | L2 `crates/format/kontakt/tests/w4_kontakt_mod_and_pars.rs::w4_dbd_envelope_modulation_targets_produce_real_audio_deltas` (`1ed0fe6311`) |
 | `L2` | `kontakt.mod.dbd_decay2` | `dbd_decay2` | — | L2 `crates/format/kontakt/tests/w4_kontakt_mod_and_pars.rs::w4_dbd_envelope_modulation_targets_produce_real_audio_deltas` (`1ed0fe6311`) |
 | `L2` | `kontakt.mod.dbd_break` | `dbd_break` | — | L2 `crates/format/kontakt/tests/w4_kontakt_mod_and_pars.rs::w4_dbd_envelope_modulation_targets_produce_real_audio_deltas` (`1ed0fe6311`) |
@@ -405,7 +405,7 @@ Generated automatically by `tools/parity-board.py --ledger` on commit `c5254951e
 
 </details>
 
-<details><summary><b>kontakt.host.runtime</b> — 14 symbols (L0:0 · L1:1 · L2:13 · L3:0 · L4:0)</summary>
+<details><summary><b>kontakt.host.runtime</b> — 14 symbols (L0:0 · L1:0 · L2:14 · L3:0 · L4:0)</summary>
 
 | Tier | ID | Name | Corpus (libs/patches/calls) | Proof Receipt / Disqualifier |
 |---|---|---|---|---|
@@ -413,7 +413,7 @@ Generated automatically by `tools/parity-board.py --ledger` on commit `c5254951e
 | `L2` | `kontakt.host.nkm_multi_64_parts` | `.nkm Multi 64-Part Cap, Aux Strips & MIDI Ports` | — | L2 `crates/app/host/tests/rack_routing_and_audio.rs::nkm_multi_64_parts_and_port_aux_routing` (`ec1ac53524`) |
 | `L2` | `kontakt.host.automation_slots` | `Host Automation Pool (>=512), ui_xy & ui_button Guard` | — | L2 `plugin/src/macros.rs::a_scripts_automation_ids_take_their_slots_and_unwind_when_taken` (`12082ec480`) |
 | `L2` | `kontakt.host.midi_cc_learn` | `MIDI CC Learn (Arm, Bind, Drive, Save/Restore, Unlearn)` | — | L2 `crates/app/host/tests/rack_state_and_presets.rs::midi_cc_learn_arm_bind_drive_save_restore_unlearn` (`3f7d5d6236`) |
-| `L1` | `kontakt.host.nksn_snapshots` | `.nksn Snapshots & Persistence Recall` | — | wired (no L2 receipt) |
+| `L2` | `kontakt.host.nksn_snapshots` | `.nksn Snapshots & Persistence Recall` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_nksn_snapshot_save_load_and_audio_recall` (`4f10c20045`) |
 | `L2` | `kontakt.host.resource_containers` | `Resource Containers (Loose Precedence & Documents Fallback)` | — | L2 `crates/format/kontakt/src/resources.rs::documents_fallback_resolves_pictures_after_library_sources` (`05c12572d2`) |
 | `L2` | `kontakt.host.legacy_xml_nki` | `Kontakt 1-4.1 Legacy XML .nki Loader` | — | L2 `crates/format/kontakt/src/lib.rs::legacy_xml_nki_parses_k2_program_groups_and_zones` (`c8301b2b9d`) |
 | `L2` | `kontakt.host.kon8_header` | `Kontakt 8 "Kon8" Container Schema` | — | L2 `vendor/ni-file/src/kontakt/schemas/preset.rs::nis_readers_known_instrument_schemas_keep_decoding_and_return_errors` (`82cfa3aaa3`) |
@@ -440,7 +440,7 @@ Generated automatically by `tools/parity-board.py --ledger` on commit `c5254951e
 | `L2` | `kontakt.ksp.cb.nrpn` | `on nrpn` | 1/13/26 | L2 `crates/app/host/tests/ksp_callbacks.rs::rpn_and_nrpn_run_on_the_data_entry_lsb` (`a5546fd367`) |
 | `L2` | `kontakt.ksp.cb.persistence_changed` | `on persistence_changed` | 8/106/160 | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::a_load_time_wait_chain_is_done_before_the_first_note` (`688d7d8e2d`) |
 | `L2` | `kontakt.ksp.cb.pgs_changed` | `on pgs_changed` | 8/134/173 | L2 `crates/app/host/tests/ksp_callbacks.rs::a_pgs_key_carries_a_value_between_slots` (`a5546fd367`) |
-| `L2` | `kontakt.ksp.cb.poly_at` | `on poly_at` | 1/25/62 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_on_poly_at_change_velo_find_group_and_find_target` (`ee594d34d6`) |
+| `L2` | `kontakt.ksp.cb.poly_at` | `on poly_at` | 1/25/62 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_on_poly_at_change_velo_find_group_and_find_target` (`4f10c20045`) |
 | `L2` | `kontakt.ksp.cb.release` | `on release` | 10/162/300 | L2 `crates/app/host/tests/ksp_callbacks.rs::an_ignored_note_plays_its_child_until_released` (`a5546fd367`) |
 | `L2` | `kontakt.ksp.cb.rpn` | `on rpn` | 1/17/30 | L2 `crates/app/host/tests/ksp_callbacks.rs::rpn_and_nrpn_run_on_the_data_entry_lsb` (`a5546fd367`) |
 | `L2` | `kontakt.ksp.cb.ui_control` | `on ui_control` | 11/163/43967 | L2 `crates/app/host/tests/formats.rs::nks2_nav_ksp_and_control_par_live_mapping` (`ff8ee6eef6`) |
@@ -449,33 +449,33 @@ Generated automatically by `tools/parity-board.py --ledger` on commit `c5254951e
 
 </details>
 
-<details><summary><b>kontakt.ksp.commands</b> — 264 symbols (L0:0 · L1:6 · L2:258 · L3:0 · L4:0)</summary>
+<details><summary><b>kontakt.ksp.commands</b> — 264 symbols (L0:0 · L1:0 · L2:264 · L3:0 · L4:0)</summary>
 
 | Tier | ID | Name | Corpus (libs/patches/calls) | Proof Receipt / Disqualifier |
 |---|---|---|---|---|
-| `L2` | `kontakt.ksp.cmd.abs` | `abs` | 11/157/21834 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_all_math_bitwise_array_and_control_flow_builtins` (`ee594d34d6`) |
-| `L2` | `kontakt.ksp.cmd.acos` | `acos` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_all_math_bitwise_array_and_control_flow_builtins` (`ee594d34d6`) |
+| `L2` | `kontakt.ksp.cmd.abs` | `abs` | 11/157/21834 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_all_math_bitwise_array_and_control_flow_builtins` (`4f10c20045`) |
+| `L2` | `kontakt.ksp.cmd.acos` | `acos` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_all_math_bitwise_array_and_control_flow_builtins` (`4f10c20045`) |
 | `L2` | `kontakt.ksp.cmd.add_menu_item` | `add_menu_item` | 11/163/7866 | L2 `crates/app/host/tests/formats.rs::nks2_nav_ksp_and_control_par_live_mapping` (`ff8ee6eef6`) |
 | `L2` | `kontakt.ksp.cmd.add_text_line` | `add_text_line` | 5/95/16150 | L2 `crates/app/host/tests/ui_and_edit_tab.rs::the_tree_carries_what_init_set` (`f877594410`) |
 | `L2` | `kontakt.ksp.cmd.allow_group` | `allow_group` | 10/158/12953 | L2 `crates/app/host/tests/ksp_callbacks.rs::and_or_skip_their_right_side_once_the_left_decides` (`a5546fd367`) |
-| `L2` | `kontakt.ksp.cmd.array_equal` | `array_equal` | 1/4/16 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_all_math_bitwise_array_and_control_flow_builtins` (`ee594d34d6`) |
-| `L2` | `kontakt.ksp.cmd.asin` | `asin` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_all_math_bitwise_array_and_control_flow_builtins` (`ee594d34d6`) |
-| `L2` | `kontakt.ksp.cmd.atan` | `atan` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_all_math_bitwise_array_and_control_flow_builtins` (`ee594d34d6`) |
+| `L2` | `kontakt.ksp.cmd.array_equal` | `array_equal` | 1/4/16 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_all_math_bitwise_array_and_control_flow_builtins` (`4f10c20045`) |
+| `L2` | `kontakt.ksp.cmd.asin` | `asin` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_all_math_bitwise_array_and_control_flow_builtins` (`4f10c20045`) |
+| `L2` | `kontakt.ksp.cmd.atan` | `atan` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_all_math_bitwise_array_and_control_flow_builtins` (`4f10c20045`) |
 | `L2` | `kontakt.ksp.cmd.attach_level_meter` | `attach_level_meter` | 4/28/173 | L2 `crates/app/host/tests/ui_and_edit_tab.rs::an_attached_level_meter_shows_its_channel` (`f877594410`) |
 | `L2` | `kontakt.ksp.cmd.attach_zone` | `attach_zone` | — | L2 `crates/app/host/tests/ksp_params.rs::a_script_finds_zones_and_reads_their_slots_types` (`423b91c058`) |
 | `L2` | `kontakt.ksp.cmd.by_marks` | `by_marks` | 2/14/25 | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::midi_events_are_addressed_by_track_and_by_mark` (`688d7d8e2d`) |
 | `L2` | `kontakt.ksp.cmd.by_track` | `by_track` | 1/11/44 | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::midi_events_are_addressed_by_track_and_by_mark` (`688d7d8e2d`) |
-| `L2` | `kontakt.ksp.cmd.cbrt` | `cbrt` | 1/25/50 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_all_math_bitwise_array_and_control_flow_builtins` (`ee594d34d6`) |
-| `L2` | `kontakt.ksp.cmd.ceil` | `ceil` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_all_math_bitwise_array_and_control_flow_builtins` (`ee594d34d6`) |
+| `L2` | `kontakt.ksp.cmd.cbrt` | `cbrt` | 1/25/50 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_all_math_bitwise_array_and_control_flow_builtins` (`4f10c20045`) |
+| `L2` | `kontakt.ksp.cmd.ceil` | `ceil` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_all_math_bitwise_array_and_control_flow_builtins` (`4f10c20045`) |
 | `L2` | `kontakt.ksp.cmd.change_listener_par` | `change_listener_par` | 1/24/48 | L2 `crates/app/host/tests/ksp_callbacks.rs::millisecond_and_beat_timers_run_side_by_side_and_keep_their_signal` (`a5546fd367`) |
 | `L2` | `kontakt.ksp.cmd.change_note` | `change_note` | 3/75/282 | L2 `crates/app/host/tests/ksp_callbacks.rs::ksp_event_pars_marks_and_status` (`a5546fd367`) |
 | `L2` | `kontakt.ksp.cmd.change_pan` | `change_pan` | 3/27/661 | L2 `crates/app/host/tests/ksp_callbacks.rs::change_vol_tune_pan_mode_two_and_clamps_across_slots` (`a5546fd367`) |
 | `L2` | `kontakt.ksp.cmd.change_tune` | `change_tune` | 8/130/4069 | L2 `crates/app/host/tests/ksp_callbacks.rs::change_vol_tune_pan_mode_two_and_clamps_across_slots` (`a5546fd367`) |
-| `L2` | `kontakt.ksp.cmd.change_velo` | `change_velo` | 1/25/25 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_on_poly_at_change_velo_find_group_and_find_target` (`ee594d34d6`) |
+| `L2` | `kontakt.ksp.cmd.change_velo` | `change_velo` | 1/25/25 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_on_poly_at_change_velo_find_group_and_find_target` (`4f10c20045`) |
 | `L2` | `kontakt.ksp.cmd.change_vol` | `change_vol` | 6/53/701 | L2 `crates/app/host/tests/ksp_callbacks.rs::change_vol_tune_pan_mode_two_and_clamps_across_slots` (`a5546fd367`) |
-| `L1` | `kontakt.ksp.cmd.continue` | `continue` | — | wired (no L2 receipt) |
-| `L2` | `kontakt.ksp.cmd.cos` | `cos` | 2/26/28 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_all_math_bitwise_array_and_control_flow_builtins` (`ee594d34d6`) |
-| `L2` | `kontakt.ksp.cmd.dec` | `dec` | 11/141/94085 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_all_math_bitwise_array_and_control_flow_builtins` (`ee594d34d6`) |
+| `L2` | `kontakt.ksp.cmd.continue` | `continue` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_all_math_bitwise_array_and_control_flow_builtins` (`4f10c20045`) |
+| `L2` | `kontakt.ksp.cmd.cos` | `cos` | 2/26/28 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_all_math_bitwise_array_and_control_flow_builtins` (`4f10c20045`) |
+| `L2` | `kontakt.ksp.cmd.dec` | `dec` | 11/141/94085 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_all_math_bitwise_array_and_control_flow_builtins` (`4f10c20045`) |
 | `L2` | `kontakt.ksp.cmd.delete_event_mark` | `delete_event_mark` | — | L2 `crates/app/host/tests/ksp_callbacks.rs::ksp_event_pars_marks_and_status` (`a5546fd367`) |
 | `L2` | `kontakt.ksp.cmd.detect_drum_type` | `detect_drum_type` | — | L2 `crates/engine/engine/tests/ksp.rs::detect_sample_drum_and_instrument_types_classify_audio` (`c2d8e6ddc8`) |
 | `L2` | `kontakt.ksp.cmd.detect_instrument_type` | `detect_instrument_type` | — | L2 `crates/engine/engine/tests/ksp.rs::detect_sample_drum_and_instrument_types_classify_audio` (`c2d8e6ddc8`) |
@@ -490,17 +490,17 @@ Generated automatically by `tools/parity-board.py --ledger` on commit `c5254951e
 | `L2` | `kontakt.ksp.cmd.disallow_group` | `disallow_group` | 11/159/977 | L2 `crates/app/host/tests/ksp_callbacks.rs::and_or_skip_their_right_side_once_the_left_decides` (`a5546fd367`) |
 | `L2` | `kontakt.ksp.cmd.dont_use_machine_mode` | `dont_use_machine_mode` | — | L2 `crates/engine/engine/tests/ksp.rs::w4_ksp_commands_math_menu_pers_watch_zones_and_runtime_flags` (`c2d8e6ddc8`) |
 | `L2` | `kontakt.ksp.cmd.event_status` | `event_status` | 5/31/287 | L2 `crates/app/host/tests/ksp_callbacks.rs::event_status_reports_midi_queue_and_inactive_on_ignored` (`a5546fd367`) |
-| `L1` | `kontakt.ksp.cmd.exit` | `exit` | — | wired (no L2 receipt) |
-| `L2` | `kontakt.ksp.cmd.exp` | `exp` | 2/46/92 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_all_math_bitwise_array_and_control_flow_builtins` (`ee594d34d6`) |
-| `L2` | `kontakt.ksp.cmd.exp2` | `exp2` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_all_math_bitwise_array_and_control_flow_builtins` (`ee594d34d6`) |
+| `L2` | `kontakt.ksp.cmd.exit` | `exit` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`4f10c20045`) |
+| `L2` | `kontakt.ksp.cmd.exp` | `exp` | 2/46/92 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_all_math_bitwise_array_and_control_flow_builtins` (`4f10c20045`) |
+| `L2` | `kontakt.ksp.cmd.exp2` | `exp2` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_all_math_bitwise_array_and_control_flow_builtins` (`4f10c20045`) |
 | `L2` | `kontakt.ksp.cmd.expose_controls` | `expose_controls` | — | L2 `crates/engine/engine/tests/ksp.rs::w4_ksp_commands_math_menu_pers_watch_zones_and_runtime_flags` (`c2d8e6ddc8`) |
 | `L2` | `kontakt.ksp.cmd.fade_in` | `fade_in` | 4/30/291 | L2 `crates/app/host/tests/ksp_callbacks.rs::a_fade_out_without_stop_comes_back_with_a_fade_in` (`a5546fd367`) |
 | `L2` | `kontakt.ksp.cmd.fade_out` | `fade_out` | 10/147/2998 | L2 `crates/app/host/tests/ksp_callbacks.rs::a_shorter_fade_out_ends_a_stolen_voice_sooner` (`a5546fd367`) |
-| `L2` | `kontakt.ksp.cmd.find_group` | `find_group` | 5/55/128 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_on_poly_at_change_velo_find_group_and_find_target` (`ee594d34d6`) |
+| `L2` | `kontakt.ksp.cmd.find_group` | `find_group` | 5/55/128 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_on_poly_at_change_velo_find_group_and_find_target` (`4f10c20045`) |
 | `L2` | `kontakt.ksp.cmd.find_mod` | `find_mod` | 9/135/222611 | L2 `crates/app/host/tests/ksp_params.rs::a_script_finds_a_modulation_by_name_and_drives_it` (`423b91c058`) |
-| `L2` | `kontakt.ksp.cmd.find_target` | `find_target` | 2/2/4 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_on_poly_at_change_velo_find_group_and_find_target` (`ee594d34d6`) |
+| `L2` | `kontakt.ksp.cmd.find_target` | `find_target` | 2/2/4 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_on_poly_at_change_velo_find_group_and_find_target` (`4f10c20045`) |
 | `L2` | `kontakt.ksp.cmd.find_zone` | `find_zone` | 1/1/1 | L2 `crates/app/host/tests/ksp_params.rs::a_script_finds_zones_and_reads_their_slots_types` (`423b91c058`) |
-| `L2` | `kontakt.ksp.cmd.floor` | `floor` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_all_math_bitwise_array_and_control_flow_builtins` (`ee594d34d6`) |
+| `L2` | `kontakt.ksp.cmd.floor` | `floor` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_all_math_bitwise_array_and_control_flow_builtins` (`4f10c20045`) |
 | `L2` | `kontakt.ksp.cmd.fs_get_filename` | `fs_get_filename` | 2/7/16 | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::a_picked_file_runs_the_selector_callback_with_its_names` (`688d7d8e2d`) |
 | `L2` | `kontakt.ksp.cmd.fs_navigate` | `fs_navigate` | 2/7/14 | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::fs_navigate_asks_to_step_from_the_picked_file` (`688d7d8e2d`) |
 | `L2` | `kontakt.ksp.cmd.get_control_par` | `get_control_par` | 11/163/180816 | L2 `crates/app/host/tests/ksp_callbacks.rs::a_script_reads_its_restored_controls` (`a5546fd367`) |
@@ -508,7 +508,7 @@ Generated automatically by `tools/parity-board.py --ledger` on commit `c5254951e
 | `L2` | `kontakt.ksp.cmd.get_control_par_real` | `get_control_par_real` | — | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::const_real_mod_and_comparisons_fold_and_finite_guard_sanitizes_nan_inf` (`688d7d8e2d`) |
 | `L2` | `kontakt.ksp.cmd.get_control_par_real_arr` | `get_control_par_real_arr` | — | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::const_real_mod_and_comparisons_fold_and_finite_guard_sanitizes_nan_inf` (`688d7d8e2d`) |
 | `L2` | `kontakt.ksp.cmd.get_control_par_str` | `get_control_par_str` | 1/25/543 | L2 `crates/app/host/tests/ksp_callbacks.rs::a_script_reads_back_its_menus_texts_and_keys` (`a5546fd367`) |
-| `L2` | `kontakt.ksp.cmd.get_control_par_str_arr` | `get_control_par_str_arr` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`ee594d34d6`) |
+| `L2` | `kontakt.ksp.cmd.get_control_par_str_arr` | `get_control_par_str_arr` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`4f10c20045`) |
 | `L2` | `kontakt.ksp.cmd.get_engine_par` | `get_engine_par` | 6/80/9025 | L2 `crates/app/host/tests/ksp_callbacks.rs::a_script_reads_a_groups_start_criteria_and_keeps_only_its_voice_group` (`a5546fd367`) |
 | `L2` | `kontakt.ksp.cmd.get_engine_par_disp` | `get_engine_par_disp` | 11/163/2872 | L2 `crates/app/host/tests/ksp_callbacks.rs::a_script_reads_a_groups_start_criteria_and_keeps_only_its_voice_group` (`a5546fd367`) |
 | `L2` | `kontakt.ksp.cmd.get_engine_par_disp_ext` | `get_engine_par_disp_ext` | 1/25/875 | L2 `crates/app/host/tests/ksp_dsp_parity.rs::ksp_ahdsr_and_dbd_modulator_pars_act_on_audio` (`fe6f11139b`) |
@@ -520,21 +520,21 @@ Generated automatically by `tools/parity-board.py --ledger` on commit `c5254951e
 | `L2` | `kontakt.ksp.cmd.get_event_par_arr` | `get_event_par_arr` | 1/25/25 | L2 `crates/app/host/tests/ksp_callbacks.rs::event_parameter_arrays_hold_group_custom_and_modulation_values` (`a5546fd367`) |
 | `L2` | `kontakt.ksp.cmd.get_folder` | `get_folder` | 4/32/51 | L2 `crates/app/host/tests/ksp_callbacks.rs::get_folder_returns_prepared_directories` (`a5546fd367`) |
 | `L2` | `kontakt.ksp.cmd.get_font_id` | `get_font_id` | 4/76/153 | L2 `crates/app/host/tests/ksp_callbacks.rs::a_saved_text_array_reads_back_mid_init_and_fonts_get_ids` (`a5546fd367`) |
-| `L2` | `kontakt.ksp.cmd.get_group_idx` | `get_group_idx` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_on_poly_at_change_velo_find_group_and_find_target` (`ee594d34d6`) |
+| `L2` | `kontakt.ksp.cmd.get_group_idx` | `get_group_idx` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_on_poly_at_change_velo_find_group_and_find_target` (`4f10c20045`) |
 | `L2` | `kontakt.ksp.cmd.get_key_color` | `get_key_color` | — | L2 `crates/app/host/tests/ksp_callbacks.rs::a_script_reads_back_its_menus_texts_and_keys` (`a5546fd367`) |
 | `L2` | `kontakt.ksp.cmd.get_key_name` | `get_key_name` | — | L2 `crates/app/host/tests/ksp_callbacks.rs::a_script_reads_back_its_menus_texts_and_keys` (`a5546fd367`) |
-| `L2` | `kontakt.ksp.cmd.get_key_triggerstate` | `get_key_triggerstate` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`ee594d34d6`) |
-| `L2` | `kontakt.ksp.cmd.get_key_type` | `get_key_type` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`ee594d34d6`) |
-| `L2` | `kontakt.ksp.cmd.get_keyrange_max_note` | `get_keyrange_max_note` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`ee594d34d6`) |
-| `L2` | `kontakt.ksp.cmd.get_keyrange_min_note` | `get_keyrange_min_note` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`ee594d34d6`) |
-| `L2` | `kontakt.ksp.cmd.get_keyrange_name` | `get_keyrange_name` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`ee594d34d6`) |
+| `L2` | `kontakt.ksp.cmd.get_key_triggerstate` | `get_key_triggerstate` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`4f10c20045`) |
+| `L2` | `kontakt.ksp.cmd.get_key_type` | `get_key_type` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`4f10c20045`) |
+| `L2` | `kontakt.ksp.cmd.get_keyrange_max_note` | `get_keyrange_max_note` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`4f10c20045`) |
+| `L2` | `kontakt.ksp.cmd.get_keyrange_min_note` | `get_keyrange_min_note` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`4f10c20045`) |
+| `L2` | `kontakt.ksp.cmd.get_keyrange_name` | `get_keyrange_name` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`4f10c20045`) |
 | `L2` | `kontakt.ksp.cmd.get_loop_par` | `get_loop_par` | — | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::a_script_reads_a_zones_sample_status_and_loop` (`688d7d8e2d`) |
 | `L2` | `kontakt.ksp.cmd.get_menu_item_str` | `get_menu_item_str` | 3/29/253 | L2 `crates/app/host/tests/ksp_callbacks.rs::a_script_reads_back_its_menus_texts_and_keys` (`a5546fd367`) |
 | `L2` | `kontakt.ksp.cmd.get_menu_item_value` | `get_menu_item_value` | 2/26/155 | L2 `crates/app/host/tests/ksp_callbacks.rs::a_script_reads_back_its_menus_texts_and_keys` (`a5546fd367`) |
 | `L2` | `kontakt.ksp.cmd.get_menu_item_visibility` | `get_menu_item_visibility` | — | L2 `crates/app/host/tests/ksp_callbacks.rs::a_script_reads_back_its_menus_texts_and_keys` (`a5546fd367`) |
 | `L2` | `kontakt.ksp.cmd.get_mod_idx` | `get_mod_idx` | 2/26/1272 | L2 `crates/app/host/tests/ksp_params.rs::ksp_engine_par_init_readback_cases` (`423b91c058`) |
 | `L2` | `kontakt.ksp.cmd.get_num_zones` | `get_num_zones` | — | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::a_user_zone_takes_parameters_a_sample_and_a_loop_in_init` (`688d7d8e2d`) |
-| `L2` | `kontakt.ksp.cmd.get_purge_state` | `get_purge_state` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_on_poly_at_change_velo_find_group_and_find_target` (`ee594d34d6`) |
+| `L2` | `kontakt.ksp.cmd.get_purge_state` | `get_purge_state` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_on_poly_at_change_velo_find_group_and_find_target` (`4f10c20045`) |
 | `L2` | `kontakt.ksp.cmd.get_sample` | `get_sample` | — | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::a_script_reads_a_zones_sample_status_and_loop` (`688d7d8e2d`) |
 | `L2` | `kontakt.ksp.cmd.get_sample_length` | `get_sample_length` | — | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::a_user_zone_takes_parameters_a_sample_and_a_loop_in_init` (`688d7d8e2d`) |
 | `L2` | `kontakt.ksp.cmd.get_scale` | `get_scale` | 1/11/48 | L2 `crates/engine/engine/tests/ksp.rs::ksp_scales_global_key_and_subscribe_async_mutate_real_state` (`c2d8e6ddc8`) |
@@ -550,10 +550,10 @@ Generated automatically by `tools/parity-board.py --ledger` on commit `c5254951e
 | `L2` | `kontakt.ksp.cmd.group_name` | `group_name` | 6/102/9687 | L2 `crates/app/host/tests/ksp_callbacks.rs::group_names_selected_zones_and_the_event_par_array` (`a5546fd367`) |
 | `L2` | `kontakt.ksp.cmd.hide_inst_icon` | `hide_inst_icon` | — | L2 `crates/engine/engine/tests/ksp.rs::w4_ksp_commands_math_menu_pers_watch_zones_and_runtime_flags` (`c2d8e6ddc8`) |
 | `L2` | `kontakt.ksp.cmd.hide_part` | `hide_part` | 1/25/212 | L2 `crates/app/host/tests/ui_and_edit_tab.rs::the_tree_carries_what_init_set` (`f877594410`) |
-| `L1` | `kontakt.ksp.cmd.ignore_controller` | `ignore_controller` | — | wired (no L2 receipt) |
+| `L2` | `kontakt.ksp.cmd.ignore_controller` | `ignore_controller` | — | L2 `crates/app/host/tests/ksp_callbacks.rs::the_controller_callback_sees_and_can_swallow_a_controller` (`a5546fd367`) |
 | `L2` | `kontakt.ksp.cmd.ignore_event` | `ignore_event` | 10/158/1048 | L2 `crates/app/host/tests/ksp_callbacks.rs::an_ignored_note_plays_its_child_until_released` (`a5546fd367`) |
-| `L1` | `kontakt.ksp.cmd.ignore_midi` | `ignore_midi` | — | wired (no L2 receipt) |
-| `L2` | `kontakt.ksp.cmd.in_range` | `in_range` | 10/162/2954 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_all_math_bitwise_array_and_control_flow_builtins` (`ee594d34d6`) |
+| `L2` | `kontakt.ksp.cmd.ignore_midi` | `ignore_midi` | — | L2 `crates/app/host/tests/ksp_callbacks.rs::wildcard_note_off_ends_note_on_port_b` (`a5546fd367`) |
+| `L2` | `kontakt.ksp.cmd.in_range` | `in_range` | 10/162/2954 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_all_math_bitwise_array_and_control_flow_builtins` (`4f10c20045`) |
 | `L2` | `kontakt.ksp.cmd.inc` | `inc` | 11/163/886686 | L2 `crates/app/host/tests/ksp_callbacks.rs::pedal_up_runs_on_release_again_for_the_notes_it_held` (`a5546fd367`) |
 | `L2` | `kontakt.ksp.cmd.instpers` | `instpers` | — | L2 `crates/engine/engine/tests/ksp.rs::w4_ksp_commands_math_menu_pers_watch_zones_and_runtime_flags` (`c2d8e6ddc8`) |
 | `L2` | `kontakt.ksp.cmd.int` | `int` | 2/26/1189 | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::const_real_mod_and_comparisons_fold_and_finite_guard_sanitizes_nan_inf` (`688d7d8e2d`) |
@@ -565,24 +565,24 @@ Generated automatically by `tools/parity-board.py --ledger` on commit `c5254951e
 | `L2` | `kontakt.ksp.cmd.load_midi_file` | `load_midi_file` | — | L2 `crates/app/host/tests/rack_state_and_presets.rs::a_midi_object_saves_and_a_midi_file_loads_after_init` (`3f7d5d6236`) |
 | `L2` | `kontakt.ksp.cmd.load_native_ui` | `load_native_ui` | 1/25/49 | L2 `crates/app/host/tests/formats.rs::komplete_ui_kscript_and_native_ui_live_session` (`ff8ee6eef6`) |
 | `L2` | `kontakt.ksp.cmd.load_performance_view` | `load_performance_view` | 2/26/26 | L2 `crates/app/host/tests/ksp_callbacks.rs::a_scripts_own_controller_moves_a_view_switch_linked_to_it` (`a5546fd367`) |
-| `L2` | `kontakt.ksp.cmd.log` | `log` | 3/23/584 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_all_math_bitwise_array_and_control_flow_builtins` (`ee594d34d6`) |
-| `L2` | `kontakt.ksp.cmd.log10` | `log10` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_all_math_bitwise_array_and_control_flow_builtins` (`ee594d34d6`) |
-| `L2` | `kontakt.ksp.cmd.log2` | `log2` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_all_math_bitwise_array_and_control_flow_builtins` (`ee594d34d6`) |
-| `L2` | `kontakt.ksp.cmd.lsb` | `lsb` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_all_math_bitwise_array_and_control_flow_builtins` (`ee594d34d6`) |
+| `L2` | `kontakt.ksp.cmd.log` | `log` | 3/23/584 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_all_math_bitwise_array_and_control_flow_builtins` (`4f10c20045`) |
+| `L2` | `kontakt.ksp.cmd.log10` | `log10` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_all_math_bitwise_array_and_control_flow_builtins` (`4f10c20045`) |
+| `L2` | `kontakt.ksp.cmd.log2` | `log2` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_all_math_bitwise_array_and_control_flow_builtins` (`4f10c20045`) |
+| `L2` | `kontakt.ksp.cmd.lsb` | `lsb` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_all_math_bitwise_array_and_control_flow_builtins` (`4f10c20045`) |
 | `L2` | `kontakt.ksp.cmd.make_instr_persistent` | `make_instr_persistent` | 4/30/826 | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::a_script_maps_zone_indices_to_ids_and_reads_lengths` (`688d7d8e2d`) |
-| `L1` | `kontakt.ksp.cmd.make_perfview` | `make_perfview` | — | wired (no L2 receipt) |
+| `L2` | `kontakt.ksp.cmd.make_perfview` | `make_perfview` | — | L2 `crates/app/host/tests/formats.rs::nks2_nav_ksp_and_control_par_live_mapping` (`ff8ee6eef6`) |
 | `L2` | `kontakt.ksp.cmd.make_persistent` | `make_persistent` | 11/163/54047 | L2 `crates/app/host/tests/ksp_callbacks.rs::a_script_reads_its_restored_controls` (`a5546fd367`) |
 | `L2` | `kontakt.ksp.cmd.message` | `message` | 11/163/40236 | L2 `crates/app/host/tests/formats.rs::nks2_nav_ksp_and_control_par_live_mapping` (`ff8ee6eef6`) |
 | `L2` | `kontakt.ksp.cmd.mf_copy_export_area` | `mf_copy_export_area` | 1/11/44 | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::midi_object_rescales_ticks_to_960_ppq_honors_export_area_idx_and_keeps_mf_get_mark_zero` (`688d7d8e2d`) |
 | `L2` | `kontakt.ksp.cmd.mf_get_buffer_size` | `mf_get_buffer_size` | — | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::the_midi_object_inserts_into_its_buffer` (`688d7d8e2d`) |
 | `L2` | `kontakt.ksp.cmd.mf_get_byte_one` | `mf_get_byte_one` | 1/11/140 | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::a_midi_file_loads_in_init_and_the_marker_walks_its_events` (`688d7d8e2d`) |
-| `L2` | `kontakt.ksp.cmd.mf_get_byte_two` | `mf_get_byte_two` | 1/11/125 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`ee594d34d6`) |
-| `L2` | `kontakt.ksp.cmd.mf_get_channel` | `mf_get_channel` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`ee594d34d6`) |
-| `L2` | `kontakt.ksp.cmd.mf_get_command` | `mf_get_command` | 1/11/85 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`ee594d34d6`) |
+| `L2` | `kontakt.ksp.cmd.mf_get_byte_two` | `mf_get_byte_two` | 1/11/125 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`4f10c20045`) |
+| `L2` | `kontakt.ksp.cmd.mf_get_channel` | `mf_get_channel` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`4f10c20045`) |
+| `L2` | `kontakt.ksp.cmd.mf_get_command` | `mf_get_command` | 1/11/85 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`4f10c20045`) |
 | `L2` | `kontakt.ksp.cmd.mf_get_event_par` | `mf_get_event_par` | 1/11/154 | L2 `crates/app/host/tests/ksp_callbacks.rs::ksp_event_pars_marks_and_status` (`a5546fd367`) |
 | `L2` | `kontakt.ksp.cmd.mf_get_first` | `mf_get_first` | 1/11/26 | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::a_midi_file_loads_in_init_and_the_marker_walks_its_events` (`688d7d8e2d`) |
 | `L2` | `kontakt.ksp.cmd.mf_get_id` | `mf_get_id` | 1/11/110 | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::a_midi_file_loads_in_init_and_the_marker_walks_its_events` (`688d7d8e2d`) |
-| `L2` | `kontakt.ksp.cmd.mf_get_last` | `mf_get_last` | 1/11/11 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`ee594d34d6`) |
+| `L2` | `kontakt.ksp.cmd.mf_get_last` | `mf_get_last` | 1/11/11 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`4f10c20045`) |
 | `L2` | `kontakt.ksp.cmd.mf_get_last_filename` | `mf_get_last_filename` | 1/11/11 | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::a_midi_file_loads_in_init_and_the_marker_walks_its_events` (`688d7d8e2d`) |
 | `L2` | `kontakt.ksp.cmd.mf_get_length` | `mf_get_length` | — | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::a_midi_file_loads_in_init_and_the_marker_walks_its_events` (`688d7d8e2d`) |
 | `L2` | `kontakt.ksp.cmd.mf_get_mark` | `mf_get_mark` | — | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::midi_object_rescales_ticks_to_960_ppq_honors_export_area_idx_and_keeps_mf_get_mark_zero` (`688d7d8e2d`) |
@@ -590,29 +590,29 @@ Generated automatically by `tools/parity-board.py --ledger` on commit `c5254951e
 | `L2` | `kontakt.ksp.cmd.mf_get_next_at` | `mf_get_next_at` | 1/11/11 | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::the_midi_marker_at_a_position_includes_an_event_there` (`688d7d8e2d`) |
 | `L2` | `kontakt.ksp.cmd.mf_get_num_tracks` | `mf_get_num_tracks` | — | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::a_midi_file_loads_in_init_and_the_marker_walks_its_events` (`688d7d8e2d`) |
 | `L2` | `kontakt.ksp.cmd.mf_get_pos` | `mf_get_pos` | 1/11/121 | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::a_midi_file_loads_in_init_and_the_marker_walks_its_events` (`688d7d8e2d`) |
-| `L2` | `kontakt.ksp.cmd.mf_get_prev` | `mf_get_prev` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`ee594d34d6`) |
+| `L2` | `kontakt.ksp.cmd.mf_get_prev` | `mf_get_prev` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`4f10c20045`) |
 | `L2` | `kontakt.ksp.cmd.mf_get_prev_at` | `mf_get_prev_at` | — | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::the_midi_marker_at_a_position_includes_an_event_there` (`688d7d8e2d`) |
-| `L2` | `kontakt.ksp.cmd.mf_get_track_idx` | `mf_get_track_idx` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`ee594d34d6`) |
+| `L2` | `kontakt.ksp.cmd.mf_get_track_idx` | `mf_get_track_idx` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`4f10c20045`) |
 | `L2` | `kontakt.ksp.cmd.mf_insert_event` | `mf_insert_event` | 1/11/22 | L2 `crates/app/host/tests/ksp_callbacks.rs::ksp_event_pars_marks_and_status` (`a5546fd367`) |
 | `L2` | `kontakt.ksp.cmd.mf_insert_file` | `mf_insert_file` | 1/11/11 | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::a_midi_file_loads_in_init_and_the_marker_walks_its_events` (`688d7d8e2d`) |
 | `L2` | `kontakt.ksp.cmd.mf_remove_event` | `mf_remove_event` | 1/11/55 | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::the_midi_object_inserts_into_its_buffer` (`688d7d8e2d`) |
 | `L2` | `kontakt.ksp.cmd.mf_reset` | `mf_reset` | — | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::midi_export_areas_support_1_based_slots_1_through_512_and_clear_on_mf_reset` (`688d7d8e2d`) |
 | `L2` | `kontakt.ksp.cmd.mf_set_buffer_size` | `mf_set_buffer_size` | 1/11/11 | L2 `crates/app/host/tests/ksp_callbacks.rs::ksp_event_pars_marks_and_status` (`a5546fd367`) |
-| `L2` | `kontakt.ksp.cmd.mf_set_byte_one` | `mf_set_byte_one` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`ee594d34d6`) |
-| `L2` | `kontakt.ksp.cmd.mf_set_byte_two` | `mf_set_byte_two` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`ee594d34d6`) |
-| `L2` | `kontakt.ksp.cmd.mf_set_channel` | `mf_set_channel` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`ee594d34d6`) |
-| `L2` | `kontakt.ksp.cmd.mf_set_command` | `mf_set_command` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`ee594d34d6`) |
+| `L2` | `kontakt.ksp.cmd.mf_set_byte_one` | `mf_set_byte_one` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`4f10c20045`) |
+| `L2` | `kontakt.ksp.cmd.mf_set_byte_two` | `mf_set_byte_two` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`4f10c20045`) |
+| `L2` | `kontakt.ksp.cmd.mf_set_channel` | `mf_set_channel` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`4f10c20045`) |
+| `L2` | `kontakt.ksp.cmd.mf_set_command` | `mf_set_command` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`4f10c20045`) |
 | `L2` | `kontakt.ksp.cmd.mf_set_event_par` | `mf_set_event_par` | 1/11/154 | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::the_midi_object_inserts_into_its_buffer` (`688d7d8e2d`) |
 | `L2` | `kontakt.ksp.cmd.mf_set_export_area` | `mf_set_export_area` | 1/11/44 | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::midi_object_rescales_ticks_to_960_ppq_honors_export_area_idx_and_keeps_mf_get_mark_zero` (`688d7d8e2d`) |
-| `L2` | `kontakt.ksp.cmd.mf_set_length` | `mf_set_length` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`ee594d34d6`) |
+| `L2` | `kontakt.ksp.cmd.mf_set_length` | `mf_set_length` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`4f10c20045`) |
 | `L2` | `kontakt.ksp.cmd.mf_set_mark` | `mf_set_mark` | — | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::midi_events_are_addressed_by_track_and_by_mark` (`688d7d8e2d`) |
 | `L2` | `kontakt.ksp.cmd.mf_set_num_export_areas` | `mf_set_num_export_areas` | 1/11/11 | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::midi_object_rescales_ticks_to_960_ppq_honors_export_area_idx_and_keeps_mf_get_mark_zero` (`688d7d8e2d`) |
-| `L2` | `kontakt.ksp.cmd.mf_set_pos` | `mf_set_pos` | 1/11/22 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`ee594d34d6`) |
-| `L2` | `kontakt.ksp.cmd.mf_set_track_idx` | `mf_set_track_idx` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`ee594d34d6`) |
+| `L2` | `kontakt.ksp.cmd.mf_set_pos` | `mf_set_pos` | 1/11/22 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`4f10c20045`) |
+| `L2` | `kontakt.ksp.cmd.mf_set_track_idx` | `mf_set_track_idx` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`4f10c20045`) |
 | `L2` | `kontakt.ksp.cmd.move_control` | `move_control` | 2/26/1857 | L2 `crates/app/host/tests/oracle_probes.rs::tools/kontakt-oracle/probes/ksp/control_pars_10.kspp` (`4e42c00aba`) |
 | `L2` | `kontakt.ksp.cmd.move_control_px` | `move_control_px` | 8/158/19127 | L2 `crates/app/host/tests/ui_and_edit_tab.rs::the_tree_carries_what_init_set` (`f877594410`) |
 | `L2` | `kontakt.ksp.cmd.ms_to_ticks` | `ms_to_ticks` | 1/1/1 | L2 `crates/app/host/tests/ksp_callbacks.rs::the_transport_starts_the_listener_and_answers_its_queries` (`a5546fd367`) |
-| `L2` | `kontakt.ksp.cmd.msb` | `msb` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_all_math_bitwise_array_and_control_flow_builtins` (`ee594d34d6`) |
+| `L2` | `kontakt.ksp.cmd.msb` | `msb` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_all_math_bitwise_array_and_control_flow_builtins` (`4f10c20045`) |
 | `L2` | `kontakt.ksp.cmd.note_off` | `note_off` | 11/149/3246 | L2 `crates/app/host/tests/ksp_callbacks.rs::a_child_whose_own_release_is_ignored_rings_until_its_note_off` (`a5546fd367`) |
 | `L2` | `kontakt.ksp.cmd.num_elements` | `num_elements` | 9/159/69430 | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::a_user_zone_takes_parameters_a_sample_and_a_loop_in_init` (`688d7d8e2d`) |
 | `L2` | `kontakt.ksp.cmd.num_slices_zone` | `num_slices_zone` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::ksp_zone_slice_queries_match_kontakt_8_13_1` (`fe6f11139b`) |
@@ -622,23 +622,23 @@ Generated automatically by `tools/parity-board.py --ledger` on commit `c5254951e
 | `L2` | `kontakt.ksp.cmd.pgs_create_str_key` | `pgs_create_str_key` | — | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::pgs_init_is_sized_for_every_key_and_shared_between_slots` (`688d7d8e2d`) |
 | `L2` | `kontakt.ksp.cmd.pgs_get_key_val` | `pgs_get_key_val` | 4/30/739 | L2 `crates/app/host/tests/ksp_callbacks.rs::a_pgs_key_carries_a_value_between_slots` (`a5546fd367`) |
 | `L2` | `kontakt.ksp.cmd.pgs_get_str_key_val` | `pgs_get_str_key_val` | — | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::pgs_init_is_sized_for_every_key_and_shared_between_slots` (`688d7d8e2d`) |
-| `L2` | `kontakt.ksp.cmd.pgs_key_exists` | `pgs_key_exists` | 2/26/340 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`ee594d34d6`) |
+| `L2` | `kontakt.ksp.cmd.pgs_key_exists` | `pgs_key_exists` | 2/26/340 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`4f10c20045`) |
 | `L2` | `kontakt.ksp.cmd.pgs_set_key_val` | `pgs_set_key_val` | 9/137/1158 | L2 `crates/app/host/tests/ksp_callbacks.rs::a_pgs_key_carries_a_value_between_slots` (`a5546fd367`) |
 | `L2` | `kontakt.ksp.cmd.pgs_set_str_key_val` | `pgs_set_str_key_val` | — | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::pgs_init_is_sized_for_every_key_and_shared_between_slots` (`688d7d8e2d`) |
 | `L2` | `kontakt.ksp.cmd.pgs_str_key_exists` | `pgs_str_key_exists` | — | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::pgs_creation_in_note_controller_and_ui_callbacks_is_shared` (`688d7d8e2d`) |
 | `L2` | `kontakt.ksp.cmd.play_note` | `play_note` | 11/159/3951 | L2 `crates/app/host/tests/ksp_callbacks.rs::an_ignored_note_plays_its_child_until_released` (`a5546fd367`) |
-| `L2` | `kontakt.ksp.cmd.pow` | `pow` | 4/28/334 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_all_math_bitwise_array_and_control_flow_builtins` (`ee594d34d6`) |
+| `L2` | `kontakt.ksp.cmd.pow` | `pow` | 4/28/334 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_all_math_bitwise_array_and_control_flow_builtins` (`4f10c20045`) |
 | `L2` | `kontakt.ksp.cmd.purge_group` | `purge_group` | 11/163/62351 | L2 `crates/app/host/tests/ksp_callbacks.rs::ksp_init_and_callback_message_cases` (`a5546fd367`) |
-| `L2` | `kontakt.ksp.cmd.random` | `random` | 8/106/2180 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_all_math_bitwise_array_and_control_flow_builtins` (`ee594d34d6`) |
+| `L2` | `kontakt.ksp.cmd.random` | `random` | 8/106/2180 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_all_math_bitwise_array_and_control_flow_builtins` (`4f10c20045`) |
 | `L2` | `kontakt.ksp.cmd.read_persistent_var` | `read_persistent_var` | 10/148/20787 | L2 `crates/app/host/tests/ksp_callbacks.rs::a_saved_menu_restores_the_entry_at_its_index` (`a5546fd367`) |
 | `L2` | `kontakt.ksp.cmd.real` | `real` | 2/26/2203 | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::const_real_mod_and_comparisons_fold_and_finite_guard_sanitizes_nan_inf` (`688d7d8e2d`) |
 | `L2` | `kontakt.ksp.cmd.real_to_int` | `real_to_int` | 7/99/273119 | L2 `crates/app/host/tests/ksp_callbacks.rs::a_real_zero_over_zero_converts_as_kontakt_does` (`a5546fd367`) |
 | `L2` | `kontakt.ksp.cmd.redirect_output` | `redirect_output` | — | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::a_note_can_be_redirected_to_a_bus` (`688d7d8e2d`) |
-| `L2` | `kontakt.ksp.cmd.remove_keyrange` | `remove_keyrange` | 5/89/34420 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`ee594d34d6`) |
-| `L1` | `kontakt.ksp.cmd.reset_ksp_timer` | `reset_ksp_timer` | — | wired (no L2 receipt) |
+| `L2` | `kontakt.ksp.cmd.remove_keyrange` | `remove_keyrange` | 5/89/34420 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`4f10c20045`) |
+| `L2` | `kontakt.ksp.cmd.reset_ksp_timer` | `reset_ksp_timer` | — | L2 `crates/app/host/tests/ksp_callbacks.rs::ksp_init_and_callback_message_cases` (`a5546fd367`) |
 | `L2` | `kontakt.ksp.cmd.reset_nks_nav` | `reset_nks_nav` | 1/25/49 | L2 `crates/app/host/tests/formats.rs::nks2_nav_ksp_and_control_par_live_mapping` (`ff8ee6eef6`) |
 | `L2` | `kontakt.ksp.cmd.reset_rls_trig_counter` | `reset_rls_trig_counter` | 5/84/184 | L2 `crates/app/host/tests/ksp_callbacks.rs::reset_rls_trig_counter_restarts_the_release_triggers_decay` (`a5546fd367`) |
-| `L2` | `kontakt.ksp.cmd.round` | `round` | 7/103/43638 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_all_math_bitwise_array_and_control_flow_builtins` (`ee594d34d6`) |
+| `L2` | `kontakt.ksp.cmd.round` | `round` | 7/103/43638 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_all_math_bitwise_array_and_control_flow_builtins` (`4f10c20045`) |
 | `L2` | `kontakt.ksp.cmd.save_array` | `save_array` | 6/84/143 | L2 `crates/app/host/tests/rack_state_and_presets.rs::an_array_saved_by_dialog_loads_back_from_the_file_picked` (`3f7d5d6236`) |
 | `L2` | `kontakt.ksp.cmd.save_array_str` | `save_array_str` | 2/7/61 | L2 `crates/app/host/tests/rack_state_and_presets.rs::an_array_saved_by_path_loads_back_and_a_file_of_another_array_does_not` (`3f7d5d6236`) |
 | `L2` | `kontakt.ksp.cmd.save_midi_file` | `save_midi_file` | — | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::midi_object_rescales_ticks_to_960_ppq_honors_export_area_idx_and_keeps_mf_get_mark_zero` (`688d7d8e2d`) |
@@ -649,7 +649,7 @@ Generated automatically by `tools/parity-board.py --ledger` on commit `c5254951e
 | `L2` | `kontakt.ksp.cmd.set_control_par_real` | `set_control_par_real` | — | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::const_real_mod_and_comparisons_fold_and_finite_guard_sanitizes_nan_inf` (`688d7d8e2d`) |
 | `L2` | `kontakt.ksp.cmd.set_control_par_real_arr` | `set_control_par_real_arr` | — | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::const_real_mod_and_comparisons_fold_and_finite_guard_sanitizes_nan_inf` (`688d7d8e2d`) |
 | `L2` | `kontakt.ksp.cmd.set_control_par_str` | `set_control_par_str` | 11/163/469875 | L2 `crates/app/host/tests/formats.rs::nks2_nav_ksp_and_control_par_live_mapping` (`ff8ee6eef6`) |
-| `L2` | `kontakt.ksp.cmd.set_control_par_str_arr` | `set_control_par_str_arr` | 2/26/1226 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`ee594d34d6`) |
+| `L2` | `kontakt.ksp.cmd.set_control_par_str_arr` | `set_control_par_str_arr` | 2/26/1226 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`4f10c20045`) |
 | `L2` | `kontakt.ksp.cmd.set_controller` | `set_controller` | 9/145/2698 | L2 `crates/app/host/tests/ksp_callbacks.rs::a_scripts_own_controller_moves_a_view_switch_linked_to_it` (`a5546fd367`) |
 | `L2` | `kontakt.ksp.cmd.set_engine_par` | `set_engine_par` | 11/163/232156 | L2 `crates/app/host/tests/ksp_callbacks.rs::a_script_reads_a_groups_start_criteria_and_keeps_only_its_voice_group` (`a5546fd367`) |
 | `L2` | `kontakt.ksp.cmd.set_engine_par_m` | `set_engine_par_m` | — | L2 `crates/engine/engine/tests/ksp.rs::ksp_multi_engine_par_m_changes_rendered_audio_and_reads_back` (`c2d8e6ddc8`) |
@@ -662,16 +662,16 @@ Generated automatically by `tools/parity-board.py --ledger` on commit `c5254951e
 | `L2` | `kontakt.ksp.cmd.set_key_name` | `set_key_name` | 6/112/124343 | L2 `crates/app/host/tests/ksp_callbacks.rs::a_script_reads_back_its_menus_texts_and_keys` (`a5546fd367`) |
 | `L2` | `kontakt.ksp.cmd.set_key_pressed` | `set_key_pressed` | 7/127/55664 | L2 `crates/app/host/tests/ui_and_edit_tab.rs::script_key_colours_reach_the_keybed` (`f877594410`) |
 | `L2` | `kontakt.ksp.cmd.set_key_pressed_support` | `set_key_pressed_support` | 6/126/150 | L2 `crates/app/host/tests/ui_and_edit_tab.rs::script_key_colours_reach_the_keybed` (`f877594410`) |
-| `L2` | `kontakt.ksp.cmd.set_key_type` | `set_key_type` | 8/130/295340 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`ee594d34d6`) |
-| `L2` | `kontakt.ksp.cmd.set_keyrange` | `set_keyrange` | 5/87/158295 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`ee594d34d6`) |
-| `L2` | `kontakt.ksp.cmd.set_knob_defval` | `set_knob_defval` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`ee594d34d6`) |
+| `L2` | `kontakt.ksp.cmd.set_key_type` | `set_key_type` | 8/130/295340 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`4f10c20045`) |
+| `L2` | `kontakt.ksp.cmd.set_keyrange` | `set_keyrange` | 5/87/158295 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`4f10c20045`) |
+| `L2` | `kontakt.ksp.cmd.set_knob_defval` | `set_knob_defval` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`4f10c20045`) |
 | `L2` | `kontakt.ksp.cmd.set_knob_label` | `set_knob_label` | 4/58/1247 | L2 `crates/app/host/tests/oracle_probes.rs::tools/kontakt-oracle/probes/ksp/control_pars_7.kspp` (`90ac94d104`) |
 | `L2` | `kontakt.ksp.cmd.set_knob_unit` | `set_knob_unit` | 4/58/307 | L2 `crates/app/host/tests/ui_and_edit_tab.rs::the_tree_carries_what_init_set` (`f877594410`) |
 | `L2` | `kontakt.ksp.cmd.set_listener` | `set_listener` | 10/136/380 | L2 `crates/app/host/tests/ksp_callbacks.rs::a_listener_timer_runs_its_callback` (`a5546fd367`) |
 | `L2` | `kontakt.ksp.cmd.set_loop_par` | `set_loop_par` | — | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::a_user_zone_takes_parameters_a_sample_and_a_loop_in_init` (`688d7d8e2d`) |
 | `L2` | `kontakt.ksp.cmd.set_map_editor_event_color` | `set_map_editor_event_color` | — | L2 `crates/engine/engine/tests/ksp.rs::w4_ksp_commands_math_menu_pers_watch_zones_and_runtime_flags` (`c2d8e6ddc8`) |
 | `L2` | `kontakt.ksp.cmd.set_menu_item_str` | `set_menu_item_str` | 7/105/46605 | L2 `crates/app/host/tests/ksp_callbacks.rs::a_script_reads_back_its_menus_texts_and_keys` (`a5546fd367`) |
-| `L2` | `kontakt.ksp.cmd.set_menu_item_value` | `set_menu_item_value` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`ee594d34d6`) |
+| `L2` | `kontakt.ksp.cmd.set_menu_item_value` | `set_menu_item_value` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`4f10c20045`) |
 | `L2` | `kontakt.ksp.cmd.set_menu_item_visibility` | `set_menu_item_visibility` | 7/105/185066 | L2 `crates/app/host/tests/ksp_callbacks.rs::a_script_reads_back_its_menus_texts_and_keys` (`a5546fd367`) |
 | `L2` | `kontakt.ksp.cmd.set_midi` | `set_midi` | — | L2 `crates/app/host/tests/ksp_callbacks.rs::wildcard_note_off_ends_note_on_port_b` (`a5546fd367`) |
 | `L2` | `kontakt.ksp.cmd.set_nks_nav_name` | `set_nks_nav_name` | 1/25/1298 | L2 `crates/app/host/tests/formats.rs::nks2_nav_ksp_and_control_par_live_mapping` (`ff8ee6eef6`) |
@@ -679,7 +679,7 @@ Generated automatically by `tools/parity-board.py --ledger` on commit `c5254951e
 | `L2` | `kontakt.ksp.cmd.set_note_controller` | `set_note_controller` | — | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::note_controller_reaches_the_other_slots_only` (`688d7d8e2d`) |
 | `L2` | `kontakt.ksp.cmd.set_nrpn` | `set_nrpn` | — | L2 `crates/engine/engine/tests/ksp.rs::ksp_set_rpn_and_set_nrpn_emit_real_14bit_midi_cc_sequences` (`c2d8e6ddc8`) |
 | `L2` | `kontakt.ksp.cmd.set_num_user_zones` | `set_num_user_zones` | — | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::a_user_zone_takes_parameters_a_sample_and_a_loop_in_init` (`688d7d8e2d`) |
-| `L2` | `kontakt.ksp.cmd.set_poly_at` | `set_poly_at` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_on_poly_at_change_velo_find_group_and_find_target` (`ee594d34d6`) |
+| `L2` | `kontakt.ksp.cmd.set_poly_at` | `set_poly_at` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_on_poly_at_change_velo_find_group_and_find_target` (`4f10c20045`) |
 | `L2` | `kontakt.ksp.cmd.set_rpn` | `set_rpn` | 1/11/77 | L2 `crates/engine/engine/tests/ksp.rs::ksp_set_rpn_and_set_nrpn_emit_real_14bit_midi_cc_sequences` (`c2d8e6ddc8`) |
 | `L2` | `kontakt.ksp.cmd.set_sample` | `set_sample` | — | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::a_user_zone_takes_parameters_a_sample_and_a_loop_in_init` (`688d7d8e2d`) |
 | `L2` | `kontakt.ksp.cmd.set_script_title` | `set_script_title` | 11/163/307 | L2 `crates/app/host/tests/ui_and_edit_tab.rs::the_tree_carries_what_init_set` (`f877594410`) |
@@ -688,23 +688,23 @@ Generated automatically by `tools/parity-board.py --ledger` on commit `c5254951e
 | `L2` | `kontakt.ksp.cmd.set_table_steps_shown` | `set_table_steps_shown` | 2/26/398 | L2 `crates/app/host/tests/oracle_probes.rs::tools/ksp-ui/probes/hiding.ksp` (`dcc933a451`) |
 | `L2` | `kontakt.ksp.cmd.set_text` | `set_text` | 6/78/9730 | L2 `crates/app/host/tests/rack_routing_and_audio.rs::lifecycle_zero_idle_look_and_capture_across_100_blocks` (`ec1ac53524`) |
 | `L2` | `kontakt.ksp.cmd.set_ui_color` | `set_ui_color` | 2/50/50 | L2 `crates/engine/engine/tests/ksp.rs::ksp_control_par_real_and_page_look_round_trip_in_ui_store` (`c2d8e6ddc8`) |
-| `L2` | `kontakt.ksp.cmd.set_ui_height` | `set_ui_height` | 2/14/28 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`ee594d34d6`) |
+| `L2` | `kontakt.ksp.cmd.set_ui_height` | `set_ui_height` | 2/14/28 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`4f10c20045`) |
 | `L2` | `kontakt.ksp.cmd.set_ui_height_px` | `set_ui_height_px` | 11/163/224 | L2 `crates/app/host/tests/ui_and_edit_tab.rs::the_tree_carries_what_init_set` (`f877594410`) |
 | `L2` | `kontakt.ksp.cmd.set_ui_wf_property` | `set_ui_wf_property` | — | L2 `crates/app/host/tests/ui_and_edit_tab.rs::waveform_text_lines_custom_ids_and_messages_reach_the_tree` (`f877594410`) |
 | `L2` | `kontakt.ksp.cmd.set_ui_width_px` | `set_ui_width_px` | 8/128/153 | L2 `crates/app/host/tests/ui_and_edit_tab.rs::the_tree_carries_what_init_set` (`f877594410`) |
 | `L2` | `kontakt.ksp.cmd.set_voice_limit` | `set_voice_limit` | 1/1/2 | L2 `crates/engine/engine/tests/ksp.rs::ksp_scales_global_key_and_subscribe_async_mutate_real_state` (`c2d8e6ddc8`) |
 | `L2` | `kontakt.ksp.cmd.set_zone_par` | `set_zone_par` | 1/25/150 | L2 `crates/app/host/tests/ksp_dsp_parity.rs::ksp_partial_commands_and_will_never_terminate` (`fe6f11139b`) |
-| `L2` | `kontakt.ksp.cmd.sgn` | `sgn` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_all_math_bitwise_array_and_control_flow_builtins` (`ee594d34d6`) |
-| `L2` | `kontakt.ksp.cmd.sh_left` | `sh_left` | 7/113/1070 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_all_math_bitwise_array_and_control_flow_builtins` (`ee594d34d6`) |
-| `L2` | `kontakt.ksp.cmd.sh_right` | `sh_right` | 7/127/6796 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_all_math_bitwise_array_and_control_flow_builtins` (`ee594d34d6`) |
+| `L2` | `kontakt.ksp.cmd.sgn` | `sgn` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_all_math_bitwise_array_and_control_flow_builtins` (`4f10c20045`) |
+| `L2` | `kontakt.ksp.cmd.sh_left` | `sh_left` | 7/113/1070 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_all_math_bitwise_array_and_control_flow_builtins` (`4f10c20045`) |
+| `L2` | `kontakt.ksp.cmd.sh_right` | `sh_right` | 7/127/6796 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_all_math_bitwise_array_and_control_flow_builtins` (`4f10c20045`) |
 | `L2` | `kontakt.ksp.cmd.show_library_tab` | `show_library_tab` | — | L2 `crates/app/host/tests/ksp_callbacks.rs::a_saved_text_array_reads_back_mid_init_and_fonts_get_ids` (`a5546fd367`) |
-| `L2` | `kontakt.ksp.cmd.signbit` | `signbit` | 1/25/175 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_all_math_bitwise_array_and_control_flow_builtins` (`ee594d34d6`) |
-| `L2` | `kontakt.ksp.cmd.sin` | `sin` | 5/101/105 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_all_math_bitwise_array_and_control_flow_builtins` (`ee594d34d6`) |
-| `L2` | `kontakt.ksp.cmd.sort` | `sort` | 3/26/118 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_all_math_bitwise_array_and_control_flow_builtins` (`ee594d34d6`) |
-| `L2` | `kontakt.ksp.cmd.sqrt` | `sqrt` | 2/26/151 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_all_math_bitwise_array_and_control_flow_builtins` (`ee594d34d6`) |
+| `L2` | `kontakt.ksp.cmd.signbit` | `signbit` | 1/25/175 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_all_math_bitwise_array_and_control_flow_builtins` (`4f10c20045`) |
+| `L2` | `kontakt.ksp.cmd.sin` | `sin` | 5/101/105 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_all_math_bitwise_array_and_control_flow_builtins` (`4f10c20045`) |
+| `L2` | `kontakt.ksp.cmd.sort` | `sort` | 3/26/118 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_all_math_bitwise_array_and_control_flow_builtins` (`4f10c20045`) |
+| `L2` | `kontakt.ksp.cmd.sqrt` | `sqrt` | 2/26/151 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_all_math_bitwise_array_and_control_flow_builtins` (`4f10c20045`) |
 | `L2` | `kontakt.ksp.cmd.stop_wait` | `stop_wait` | 3/75/1028 | L2 `crates/app/host/tests/ksp_callbacks.rs::stop_wait_ends_the_current_wait_or_every_wait` (`a5546fd367`) |
 | `L2` | `kontakt.ksp.cmd.subscribe_async` | `subscribe_async` | 1/11/22 | L2 `crates/engine/engine/tests/ksp.rs::ksp_scales_global_key_and_subscribe_async_mutate_real_state` (`c2d8e6ddc8`) |
-| `L2` | `kontakt.ksp.cmd.tan` | `tan` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_7_ksp_commands_to_100_percent` (`ee594d34d6`) |
+| `L2` | `kontakt.ksp.cmd.tan` | `tan` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_remaining_7_ksp_commands_to_100_percent` (`4f10c20045`) |
 | `L2` | `kontakt.ksp.cmd.ticks_to_ms` | `ticks_to_ms` | 3/50/168 | L2 `crates/app/host/tests/ksp_callbacks.rs::the_transport_starts_the_listener_and_answers_its_queries` (`a5546fd367`) |
 | `L2` | `kontakt.ksp.cmd.wait` | `wait` | 11/145/5360 | L2 `crates/app/host/tests/ksp_callbacks.rs::a_callback_knows_its_event_after_a_wait` (`a5546fd367`) |
 | `L2` | `kontakt.ksp.cmd.wait_async` | `wait_async` | 3/32/156 | L2 `crates/app/host/tests/ksp_params.rs::wait_async_holds_until_the_effect_type_is_installed` (`423b91c058`) |
@@ -821,19 +821,19 @@ Generated automatically by `tools/parity-board.py --ledger` on commit `c5254951e
 
 </details>
 
-<details><summary><b>kontakt.ksp.engine_pars</b> — 708 symbols (L0:0 · L1:290 · L2:418 · L3:0 · L4:0)</summary>
+<details><summary><b>kontakt.ksp.engine_pars</b> — 708 symbols (L0:0 · L1:0 · L2:708 · L3:0 · L4:0)</summary>
 
 | Tier | ID | Name | Corpus (libs/patches/calls) | Proof Receipt / Disqualifier |
 |---|---|---|---|---|
-| `L1` | `kontakt.par.ENGINE_PAR_AC_BASS` | `$ENGINE_PAR_AC_BASS` | 1/1/1 | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_AC_BASS` | `$ENGINE_PAR_AC_BASS` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_AC_BRILLIANTVOLUME` | `$ENGINE_PAR_AC_BRILLIANTVOLUME` | 1/1/1 | L2 `crates/app/host/tests/ksp_dsp_parity.rs::amps_and_distortion_live_ksp_and_smooth_drags` (`fe6f11139b`) |
-| `L1` | `kontakt.par.ENGINE_PAR_AC_MONO` | `$ENGINE_PAR_AC_MONO` | 1/1/1 | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_AC_MONO` | `$ENGINE_PAR_AC_MONO` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_AC_NORMALVOLUME` | `$ENGINE_PAR_AC_NORMALVOLUME` | 1/1/1 | L2 `crates/app/host/tests/ksp_dsp_parity.rs::amps_and_distortion_live_ksp_and_smooth_drags` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_AC_TONECUT` | `$ENGINE_PAR_AC_TONECUT` | 1/1/1 | L2 `crates/app/host/tests/ksp_dsp_parity.rs::amps_and_distortion_live_ksp_and_smooth_drags` (`fe6f11139b`) |
-| `L1` | `kontakt.par.ENGINE_PAR_AC_TREBLE` | `$ENGINE_PAR_AC_TREBLE` | 1/1/1 | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_AC_TREBLE` | `$ENGINE_PAR_AC_TREBLE` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_AC_TREMOLODEPTH` | `$ENGINE_PAR_AC_TREMOLODEPTH` | 1/1/1 | L2 `crates/app/host/tests/ksp_dsp_parity.rs::amps_and_distortion_live_ksp_and_smooth_drags` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_AC_TREMOLOSPEED` | `$ENGINE_PAR_AC_TREMOLOSPEED` | 1/1/1 | L2 `crates/app/host/tests/ksp_dsp_parity.rs::amps_and_distortion_live_ksp_and_smooth_drags` (`fe6f11139b`) |
-| `L2` | `kontakt.par.ENGINE_PAR_ATK_CURVE` | `$ENGINE_PAR_ATK_CURVE` | 7/91/60998 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_atk_curve_reshapes_amp_envelope_audio` (`ee594d34d6`) |
+| `L2` | `kontakt.par.ENGINE_PAR_ATK_CURVE` | `$ENGINE_PAR_ATK_CURVE` | 7/91/60998 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_atk_curve_reshapes_amp_envelope_audio` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_ATTACK` | `$ENGINE_PAR_ATTACK` | 10/142/64625 | L2 `crates/app/host/tests/ksp_dsp_parity.rs::ksp_ahdsr_and_dbd_modulator_pars_act_on_audio` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_ATTACK_UNIT` | `$ENGINE_PAR_ATTACK_UNIT` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::ksp_ahdsr_and_dbd_modulator_pars_act_on_audio` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_AUX_LEVEL_0` | `$ENGINE_PAR_AUX_LEVEL_0` | — | L2 `crates/engine/engine/tests/ksp.rs::w4_live_start_criteria_aux_levels_post_fx_midi_ch_vg_envf_and_group_dynamics_audio_proof` (`c2d8e6ddc8`) |
@@ -841,38 +841,38 @@ Generated automatically by `tools/parity-board.py --ledger` on commit `c5254951e
 | `L2` | `kontakt.par.ENGINE_PAR_AUX_LEVEL_2` | `$ENGINE_PAR_AUX_LEVEL_2` | — | L2 `crates/engine/engine/tests/ksp.rs::w4_live_start_criteria_aux_levels_post_fx_midi_ch_vg_envf_and_group_dynamics_audio_proof` (`c2d8e6ddc8`) |
 | `L2` | `kontakt.par.ENGINE_PAR_AUX_LEVEL_3` | `$ENGINE_PAR_AUX_LEVEL_3` | — | L2 `crates/engine/engine/tests/ksp.rs::w4_live_start_criteria_aux_levels_post_fx_midi_ch_vg_envf_and_group_dynamics_audio_proof` (`c2d8e6ddc8`) |
 | `L2` | `kontakt.par.ENGINE_PAR_BANDWIDTH` | `$ENGINE_PAR_BANDWIDTH` | 1/25/100 | L2 `crates/format/kontakt/tests/pb_kontakt_fx_mod_proofs.rs::ksp_sendlevel_smoothed_gain_bandwidth_dl_time_unit_and_start_criteria_prove_audio_deltas` (`bc22afe2f7`) |
-| `L1` | `kontakt.par.ENGINE_PAR_BASSINVADER_BASS` | `$ENGINE_PAR_BASSINVADER_BASS` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_BASSINVADER_BOOST` | `$ENGINE_PAR_BASSINVADER_BOOST` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_BASSINVADER_HI_BOOST` | `$ENGINE_PAR_BASSINVADER_HI_BOOST` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_BASSINVADER_HI_MID` | `$ENGINE_PAR_BASSINVADER_HI_MID` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_BASSINVADER_LO_CUT` | `$ENGINE_PAR_BASSINVADER_LO_CUT` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_BASSINVADER_LO_MID` | `$ENGINE_PAR_BASSINVADER_LO_MID` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_BASSINVADER_MASTER` | `$ENGINE_PAR_BASSINVADER_MASTER` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_BASSINVADER_MID_CONTOUR` | `$ENGINE_PAR_BASSINVADER_MID_CONTOUR` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_BASSINVADER_MONO` | `$ENGINE_PAR_BASSINVADER_MONO` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_BASSINVADER_TREBLE` | `$ENGINE_PAR_BASSINVADER_TREBLE` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_BASSINVADER_VOLUME` | `$ENGINE_PAR_BASSINVADER_VOLUME` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_BASSPRO_BASS` | `$ENGINE_PAR_BASSPRO_BASS` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_BASSPRO_BRIGHT` | `$ENGINE_PAR_BASSPRO_BRIGHT` | — | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_BASSINVADER_BASS` | `$ENGINE_PAR_BASSINVADER_BASS` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_BASSINVADER_BOOST` | `$ENGINE_PAR_BASSINVADER_BOOST` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_BASSINVADER_HI_BOOST` | `$ENGINE_PAR_BASSINVADER_HI_BOOST` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_BASSINVADER_HI_MID` | `$ENGINE_PAR_BASSINVADER_HI_MID` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_BASSINVADER_LO_CUT` | `$ENGINE_PAR_BASSINVADER_LO_CUT` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_BASSINVADER_LO_MID` | `$ENGINE_PAR_BASSINVADER_LO_MID` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_BASSINVADER_MASTER` | `$ENGINE_PAR_BASSINVADER_MASTER` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_BASSINVADER_MID_CONTOUR` | `$ENGINE_PAR_BASSINVADER_MID_CONTOUR` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_BASSINVADER_MONO` | `$ENGINE_PAR_BASSINVADER_MONO` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_BASSINVADER_TREBLE` | `$ENGINE_PAR_BASSINVADER_TREBLE` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_BASSINVADER_VOLUME` | `$ENGINE_PAR_BASSINVADER_VOLUME` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_BASSPRO_BASS` | `$ENGINE_PAR_BASSPRO_BASS` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_BASSPRO_BRIGHT` | `$ENGINE_PAR_BASSPRO_BRIGHT` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_BASSPRO_DRIVE` | `$ENGINE_PAR_BASSPRO_DRIVE` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::amps_and_distortion_live_ksp_and_smooth_drags` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_BASSPRO_GAIN` | `$ENGINE_PAR_BASSPRO_GAIN` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::amps_and_distortion_live_ksp_and_smooth_drags` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_BASSPRO_GEQ` | `$ENGINE_PAR_BASSPRO_GEQ` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::amps_and_distortion_live_ksp_and_smooth_drags` (`fe6f11139b`) |
-| `L1` | `kontakt.par.ENGINE_PAR_BASSPRO_GEQ_10K` | `$ENGINE_PAR_BASSPRO_GEQ_10K` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_BASSPRO_GEQ_180` | `$ENGINE_PAR_BASSPRO_GEQ_180` | — | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_BASSPRO_GEQ_10K` | `$ENGINE_PAR_BASSPRO_GEQ_10K` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_BASSPRO_GEQ_180` | `$ENGINE_PAR_BASSPRO_GEQ_180` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_BASSPRO_GEQ_1K` | `$ENGINE_PAR_BASSPRO_GEQ_1K` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::amps_and_distortion_live_ksp_and_smooth_drags` (`fe6f11139b`) |
-| `L1` | `kontakt.par.ENGINE_PAR_BASSPRO_GEQ_2K` | `$ENGINE_PAR_BASSPRO_GEQ_2K` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_BASSPRO_GEQ_300` | `$ENGINE_PAR_BASSPRO_GEQ_300` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_BASSPRO_GEQ_40` | `$ENGINE_PAR_BASSPRO_GEQ_40` | — | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_BASSPRO_GEQ_2K` | `$ENGINE_PAR_BASSPRO_GEQ_2K` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_BASSPRO_GEQ_300` | `$ENGINE_PAR_BASSPRO_GEQ_300` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_BASSPRO_GEQ_40` | `$ENGINE_PAR_BASSPRO_GEQ_40` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_BASSPRO_GEQ_4K` | `$ENGINE_PAR_BASSPRO_GEQ_4K` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::amps_and_distortion_live_ksp_and_smooth_drags` (`fe6f11139b`) |
-| `L1` | `kontakt.par.ENGINE_PAR_BASSPRO_GEQ_500` | `$ENGINE_PAR_BASSPRO_GEQ_500` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_BASSPRO_GEQ_90` | `$ENGINE_PAR_BASSPRO_GEQ_90` | — | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_BASSPRO_GEQ_500` | `$ENGINE_PAR_BASSPRO_GEQ_500` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_BASSPRO_GEQ_90` | `$ENGINE_PAR_BASSPRO_GEQ_90` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_BASSPRO_GEQ_VOLUME` | `$ENGINE_PAR_BASSPRO_GEQ_VOLUME` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::amps_and_distortion_live_ksp_and_smooth_drags` (`fe6f11139b`) |
-| `L1` | `kontakt.par.ENGINE_PAR_BASSPRO_MASTER` | `$ENGINE_PAR_BASSPRO_MASTER` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_BASSPRO_MID` | `$ENGINE_PAR_BASSPRO_MID` | — | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_BASSPRO_MASTER` | `$ENGINE_PAR_BASSPRO_MASTER` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_BASSPRO_MID` | `$ENGINE_PAR_BASSPRO_MID` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_BASSPRO_MIDFREQ` | `$ENGINE_PAR_BASSPRO_MIDFREQ` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::amps_and_distortion_live_ksp_and_smooth_drags` (`fe6f11139b`) |
-| `L1` | `kontakt.par.ENGINE_PAR_BASSPRO_MONO` | `$ENGINE_PAR_BASSPRO_MONO` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_BASSPRO_TREBLE` | `$ENGINE_PAR_BASSPRO_TREBLE` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_BASSPRO_ULTRAHI` | `$ENGINE_PAR_BASSPRO_ULTRAHI` | — | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_BASSPRO_MONO` | `$ENGINE_PAR_BASSPRO_MONO` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_BASSPRO_TREBLE` | `$ENGINE_PAR_BASSPRO_TREBLE` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_BASSPRO_ULTRAHI` | `$ENGINE_PAR_BASSPRO_ULTRAHI` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_BASSPRO_ULTRALO` | `$ENGINE_PAR_BASSPRO_ULTRALO` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::amps_and_distortion_live_ksp_and_smooth_drags` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_BEATMASHER_GATE` | `$ENGINE_PAR_BEATMASHER_GATE` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::live_ksp_loads_all_six_modules_and_round_trips_all_42_parameters_and_readouts` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_BEATMASHER_LENGTH` | `$ENGINE_PAR_BEATMASHER_LENGTH` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::live_ksp_loads_all_six_modules_and_round_trips_all_42_parameters_and_readouts` (`fe6f11139b`) |
@@ -888,103 +888,103 @@ Generated automatically by `tools/parity-board.py --ledger` on commit `c5254951e
 | `L2` | `kontakt.par.ENGINE_PAR_BEATSLICER_SLICE` | `$ENGINE_PAR_BEATSLICER_SLICE` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::live_ksp_loads_all_six_modules_and_round_trips_all_42_parameters_and_readouts` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_BEATSLICER_STYLE` | `$ENGINE_PAR_BEATSLICER_STYLE` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::live_ksp_loads_all_six_modules_and_round_trips_all_42_parameters_and_readouts` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_BEATSLICER_TWOBARS` | `$ENGINE_PAR_BEATSLICER_TWOBARS` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::live_ksp_loads_all_six_modules_and_round_trips_all_42_parameters_and_readouts` (`fe6f11139b`) |
-| `L1` | `kontakt.par.ENGINE_PAR_BIGFUZZ_BASS` | `$ENGINE_PAR_BIGFUZZ_BASS` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_BIGFUZZ_MONO` | `$ENGINE_PAR_BIGFUZZ_MONO` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_BIGFUZZ_SUSTAIN` | `$ENGINE_PAR_BIGFUZZ_SUSTAIN` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_BIGFUZZ_TONE` | `$ENGINE_PAR_BIGFUZZ_TONE` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_BIGFUZZ_TREBLE` | `$ENGINE_PAR_BIGFUZZ_TREBLE` | — | wired (no L2 receipt) |
-| `L2` | `kontakt.par.ENGINE_PAR_BITE_BITS` | `$ENGINE_PAR_BITE_BITS` | 1/25/100 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_bite_all_10_engine_pars_real_audio_deltas` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_BITE_CRUNCH` | `$ENGINE_PAR_BITE_CRUNCH` | 1/25/25 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_bite_all_10_engine_pars_real_audio_deltas` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_BITE_DC_QUANT` | `$ENGINE_PAR_BITE_DC_QUANT` | 1/25/125 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_bite_all_10_engine_pars_real_audio_deltas` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_BITE_DITHER` | `$ENGINE_PAR_BITE_DITHER` | 1/25/100 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_bite_all_10_engine_pars_real_audio_deltas` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_BITE_EXPAND` | `$ENGINE_PAR_BITE_EXPAND` | 1/25/125 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_bite_all_10_engine_pars_real_audio_deltas` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_BITE_FREQUENCY` | `$ENGINE_PAR_BITE_FREQUENCY` | 1/25/50 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_bite_all_10_engine_pars_real_audio_deltas` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_BITE_HPF` | `$ENGINE_PAR_BITE_HPF` | 1/25/125 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_bite_all_10_engine_pars_real_audio_deltas` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_BITE_JITTER` | `$ENGINE_PAR_BITE_JITTER` | 1/25/125 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_bite_all_10_engine_pars_real_audio_deltas` (`ee594d34d6`) |
-| `L1` | `kontakt.par.ENGINE_PAR_BITE_MIX` | `$ENGINE_PAR_BITE_MIX` | — | wired (no L2 receipt) |
-| `L2` | `kontakt.par.ENGINE_PAR_BITE_POSTFILTER` | `$ENGINE_PAR_BITE_POSTFILTER` | 1/25/50 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_bite_all_10_engine_pars_real_audio_deltas` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_BITE_PREFILTER` | `$ENGINE_PAR_BITE_PREFILTER` | 1/25/100 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_bite_all_10_engine_pars_real_audio_deltas` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_BITE_SATURATE` | `$ENGINE_PAR_BITE_SATURATE` | 1/25/50 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`ee594d34d6`) |
+| `L2` | `kontakt.par.ENGINE_PAR_BIGFUZZ_BASS` | `$ENGINE_PAR_BIGFUZZ_BASS` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_BIGFUZZ_MONO` | `$ENGINE_PAR_BIGFUZZ_MONO` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_BIGFUZZ_SUSTAIN` | `$ENGINE_PAR_BIGFUZZ_SUSTAIN` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_BIGFUZZ_TONE` | `$ENGINE_PAR_BIGFUZZ_TONE` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_BIGFUZZ_TREBLE` | `$ENGINE_PAR_BIGFUZZ_TREBLE` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_BITE_BITS` | `$ENGINE_PAR_BITE_BITS` | 1/25/100 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_bite_all_10_engine_pars_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_BITE_CRUNCH` | `$ENGINE_PAR_BITE_CRUNCH` | 1/25/25 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_bite_all_10_engine_pars_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_BITE_DC_QUANT` | `$ENGINE_PAR_BITE_DC_QUANT` | 1/25/125 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_bite_all_10_engine_pars_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_BITE_DITHER` | `$ENGINE_PAR_BITE_DITHER` | 1/25/100 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_bite_all_10_engine_pars_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_BITE_EXPAND` | `$ENGINE_PAR_BITE_EXPAND` | 1/25/125 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_bite_all_10_engine_pars_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_BITE_FREQUENCY` | `$ENGINE_PAR_BITE_FREQUENCY` | 1/25/50 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_bite_all_10_engine_pars_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_BITE_HPF` | `$ENGINE_PAR_BITE_HPF` | 1/25/125 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_bite_all_10_engine_pars_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_BITE_JITTER` | `$ENGINE_PAR_BITE_JITTER` | 1/25/125 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_bite_all_10_engine_pars_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_BITE_MIX` | `$ENGINE_PAR_BITE_MIX` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_BITE_POSTFILTER` | `$ENGINE_PAR_BITE_POSTFILTER` | 1/25/50 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_bite_all_10_engine_pars_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_BITE_PREFILTER` | `$ENGINE_PAR_BITE_PREFILTER` | 1/25/100 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_bite_all_10_engine_pars_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_BITE_SATURATE` | `$ENGINE_PAR_BITE_SATURATE` | 1/25/50 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_BITS` | `$ENGINE_PAR_BITS` | 2/2/5 | L2 `crates/app/host/tests/ksp_params.rs::ksp_engine_par_init_readback_cases` (`423b91c058`) |
 | `L2` | `kontakt.par.ENGINE_PAR_BREAK` | `$ENGINE_PAR_BREAK` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::ksp_ahdsr_and_dbd_modulator_pars_act_on_audio` (`fe6f11139b`) |
-| `L1` | `kontakt.par.ENGINE_PAR_BW1` | `$ENGINE_PAR_BW1` | 2/2/4 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_BW2` | `$ENGINE_PAR_BW2` | 2/2/4 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_BW3` | `$ENGINE_PAR_BW3` | 2/2/4 | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_BW1` | `$ENGINE_PAR_BW1` | 2/2/4 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_BW2` | `$ENGINE_PAR_BW2` | 2/2/4 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_BW3` | `$ENGINE_PAR_BW3` | 2/2/4 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_CABINET_TYPE` | `$ENGINE_PAR_CABINET_TYPE` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::cabinet_live_ksp_models_size_air_and_bipolar_tone` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_CB_AIR` | `$ENGINE_PAR_CB_AIR` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::cabinet_live_ksp_models_size_air_and_bipolar_tone` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_CB_BASS` | `$ENGINE_PAR_CB_BASS` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::cabinet_live_ksp_models_size_air_and_bipolar_tone` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_CB_SIZE` | `$ENGINE_PAR_CB_SIZE` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::cabinet_live_ksp_models_size_air_and_bipolar_tone` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_CB_TREBLE` | `$ENGINE_PAR_CB_TREBLE` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::cabinet_live_ksp_models_size_air_and_bipolar_tone` (`fe6f11139b`) |
-| `L2` | `kontakt.par.ENGINE_PAR_CHORAL_AMOUNT` | `$ENGINE_PAR_CHORAL_AMOUNT` | 3/27/56 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_CHORAL_DELAY` | `$ENGINE_PAR_CHORAL_DELAY` | 2/26/101 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_CHORAL_FEEDBACK` | `$ENGINE_PAR_CHORAL_FEEDBACK` | 3/27/131 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_CHORAL_INVERT_PHASE` | `$ENGINE_PAR_CHORAL_INVERT_PHASE` | 2/26/101 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_CHORAL_MIX` | `$ENGINE_PAR_CHORAL_MIX` | 3/27/56 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_CHORAL_MODE` | `$ENGINE_PAR_CHORAL_MODE` | 2/26/101 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_CHORAL_RATE` | `$ENGINE_PAR_CHORAL_RATE` | 3/27/74 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_CHORAL_SCATTER` | `$ENGINE_PAR_CHORAL_SCATTER` | 2/26/101 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_CHORAL_VOICES` | `$ENGINE_PAR_CHORAL_VOICES` | 3/27/149 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_CHORAL_WIDTH` | `$ENGINE_PAR_CHORAL_WIDTH` | 3/27/38 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`ee594d34d6`) |
-| `L1` | `kontakt.par.ENGINE_PAR_CH_DEPTH` | `$ENGINE_PAR_CH_DEPTH` | 2/2/2 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_CH_PHASE` | `$ENGINE_PAR_CH_PHASE` | 2/2/2 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_CH_SPEED` | `$ENGINE_PAR_CH_SPEED` | 2/2/2 | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_CHORAL_AMOUNT` | `$ENGINE_PAR_CHORAL_AMOUNT` | 3/27/56 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_CHORAL_DELAY` | `$ENGINE_PAR_CHORAL_DELAY` | 2/26/101 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_CHORAL_FEEDBACK` | `$ENGINE_PAR_CHORAL_FEEDBACK` | 3/27/131 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_CHORAL_INVERT_PHASE` | `$ENGINE_PAR_CHORAL_INVERT_PHASE` | 2/26/101 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_CHORAL_MIX` | `$ENGINE_PAR_CHORAL_MIX` | 3/27/56 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_CHORAL_MODE` | `$ENGINE_PAR_CHORAL_MODE` | 2/26/101 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_CHORAL_RATE` | `$ENGINE_PAR_CHORAL_RATE` | 3/27/74 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_CHORAL_SCATTER` | `$ENGINE_PAR_CHORAL_SCATTER` | 2/26/101 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_CHORAL_VOICES` | `$ENGINE_PAR_CHORAL_VOICES` | 3/27/149 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_CHORAL_WIDTH` | `$ENGINE_PAR_CHORAL_WIDTH` | 3/27/38 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_CH_DEPTH` | `$ENGINE_PAR_CH_DEPTH` | 2/2/2 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_CH_PHASE` | `$ENGINE_PAR_CH_PHASE` | 2/2/2 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_CH_SPEED` | `$ENGINE_PAR_CH_SPEED` | 2/2/2 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_CH_SPEED_UNIT` | `$ENGINE_PAR_CH_SPEED_UNIT` | — | L2 `crates/format/kontakt/tests/w1_filter_fx_format_parity.rs::flair_and_legacy_mod_fx_sync_units_switch_between_hz_and_beats` (`ee06081d4e`) |
 | `L2` | `kontakt.par.ENGINE_PAR_COMP_ATTACK` | `$ENGINE_PAR_COMP_ATTACK` | 3/5/34 | L2 `crates/app/host/tests/ksp_params.rs::effect_subtype_switches_a_filter_to_its_slots_shape` (`423b91c058`) |
 | `L2` | `kontakt.par.ENGINE_PAR_COMP_DECAY` | `$ENGINE_PAR_COMP_DECAY` | 3/5/34 | L2 `crates/app/host/tests/ksp_params.rs::effect_subtype_switches_a_filter_to_its_slots_shape` (`423b91c058`) |
 | `L2` | `kontakt.par.ENGINE_PAR_COMP_LINK` | `$ENGINE_PAR_COMP_LINK` | — | L2 `crates/engine/engine/tests/ksp.rs::start_criteria_voice_group_comp_and_filter_ladder_hq_dispatch` (`c2d8e6ddc8`) |
 | `L2` | `kontakt.par.ENGINE_PAR_COMP_TYPE` | `$ENGINE_PAR_COMP_TYPE` | — | L2 `crates/engine/engine/tests/ksp.rs::start_criteria_voice_group_comp_and_filter_ladder_hq_dispatch` (`c2d8e6ddc8`) |
-| `L1` | `kontakt.par.ENGINE_PAR_CS_DISTORTION` | `$ENGINE_PAR_CS_DISTORTION` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_CS_HIGH` | `$ENGINE_PAR_CS_HIGH` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_CS_LEVEL` | `$ENGINE_PAR_CS_LEVEL` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_CS_LOW` | `$ENGINE_PAR_CS_LOW` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_CS_MONO` | `$ENGINE_PAR_CS_MONO` | — | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_CS_DISTORTION` | `$ENGINE_PAR_CS_DISTORTION` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_CS_HIGH` | `$ENGINE_PAR_CS_HIGH` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_CS_LEVEL` | `$ENGINE_PAR_CS_LEVEL` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_CS_LOW` | `$ENGINE_PAR_CS_LOW` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_CS_MONO` | `$ENGINE_PAR_CS_MONO` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_CT_BALLS` | `$ENGINE_PAR_CT_BALLS` | 1/1/1 | L2 `crates/app/host/tests/ksp_dsp_parity.rs::amps_and_distortion_live_ksp_and_smooth_drags` (`fe6f11139b`) |
-| `L1` | `kontakt.par.ENGINE_PAR_CT_BASS` | `$ENGINE_PAR_CT_BASS` | 1/1/1 | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_CT_BASS` | `$ENGINE_PAR_CT_BASS` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_CT_DISTORTION` | `$ENGINE_PAR_CT_DISTORTION` | 1/1/1 | L2 `crates/app/host/tests/ksp_dsp_parity.rs::amps_and_distortion_live_ksp_and_smooth_drags` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_CT_FILTER` | `$ENGINE_PAR_CT_FILTER` | 1/1/1 | L2 `crates/app/host/tests/ksp_dsp_parity.rs::amps_and_distortion_live_ksp_and_smooth_drags` (`fe6f11139b`) |
-| `L1` | `kontakt.par.ENGINE_PAR_CT_MONO` | `$ENGINE_PAR_CT_MONO` | 1/1/1 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_CT_TONE` | `$ENGINE_PAR_CT_TONE` | 1/1/1 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_CT_TREBLE` | `$ENGINE_PAR_CT_TREBLE` | 1/1/1 | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_CT_MONO` | `$ENGINE_PAR_CT_MONO` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_CT_TONE` | `$ENGINE_PAR_CT_TONE` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_CT_TREBLE` | `$ENGINE_PAR_CT_TREBLE` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_CT_VOLUME` | `$ENGINE_PAR_CT_VOLUME` | 1/1/1 | L2 `crates/app/host/tests/ksp_dsp_parity.rs::amps_and_distortion_live_ksp_and_smooth_drags` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_CUTOFF` | `$ENGINE_PAR_CUTOFF` | 4/30/296 | L2 `crates/app/host/tests/ksp_params.rs::slot_knobs_move_a_filters_fields_through_the_slots_own_laws` (`423b91c058`) |
 | `L2` | `kontakt.par.ENGINE_PAR_CW_MONO` | `$ENGINE_PAR_CW_MONO` | 1/1/1 | L2 `crates/app/host/tests/ksp_dsp_parity.rs::cry_wah_live_ksp_sweeps_peak_frequency_and_drags_smoothly` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_CW_PEDAL` | `$ENGINE_PAR_CW_PEDAL` | 1/1/1 | L2 `crates/app/host/tests/ksp_dsp_parity.rs::cry_wah_live_ksp_sweeps_peak_frequency_and_drags_smoothly` (`fe6f11139b`) |
-| `L1` | `kontakt.par.ENGINE_PAR_DAMPING` | `$ENGINE_PAR_DAMPING` | 3/3/15 | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_DAMPING` | `$ENGINE_PAR_DAMPING` | 3/3/15 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_DECAY` | `$ENGINE_PAR_DECAY` | 9/145/14976 | L2 `crates/app/host/tests/ksp_dsp_parity.rs::ksp_ahdsr_and_dbd_modulator_pars_act_on_audio` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_DECAY1` | `$ENGINE_PAR_DECAY1` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::ksp_ahdsr_and_dbd_modulator_pars_act_on_audio` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_DECAY1_UNIT` | `$ENGINE_PAR_DECAY1_UNIT` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::ksp_ahdsr_and_dbd_modulator_pars_act_on_audio` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_DECAY2` | `$ENGINE_PAR_DECAY2` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::ksp_ahdsr_and_dbd_modulator_pars_act_on_audio` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_DECAY2_UNIT` | `$ENGINE_PAR_DECAY2_UNIT` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::ksp_ahdsr_and_dbd_modulator_pars_act_on_audio` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_DECAY_UNIT` | `$ENGINE_PAR_DECAY_UNIT` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::ksp_ahdsr_and_dbd_modulator_pars_act_on_audio` (`fe6f11139b`) |
-| `L1` | `kontakt.par.ENGINE_PAR_DIRT_AMOUNTA` | `$ENGINE_PAR_DIRT_AMOUNTA` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_DIRT_AMOUNTB` | `$ENGINE_PAR_DIRT_AMOUNTB` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_DIRT_BIASA` | `$ENGINE_PAR_DIRT_BIASA` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_DIRT_BIASB` | `$ENGINE_PAR_DIRT_BIASB` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_DIRT_BLEND` | `$ENGINE_PAR_DIRT_BLEND` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_DIRT_DRIVEA` | `$ENGINE_PAR_DIRT_DRIVEA` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_DIRT_DRIVEB` | `$ENGINE_PAR_DIRT_DRIVEB` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_DIRT_MIX` | `$ENGINE_PAR_DIRT_MIX` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_DIRT_MODEA` | `$ENGINE_PAR_DIRT_MODEA` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_DIRT_MODEB` | `$ENGINE_PAR_DIRT_MODEB` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_DIRT_ROUTING` | `$ENGINE_PAR_DIRT_ROUTING` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_DIRT_SAFETYA` | `$ENGINE_PAR_DIRT_SAFETYA` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_DIRT_SAFETYB` | `$ENGINE_PAR_DIRT_SAFETYB` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_DIRT_TILTA` | `$ENGINE_PAR_DIRT_TILTA` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_DIRT_TILTB` | `$ENGINE_PAR_DIRT_TILTB` | — | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_DIRT_AMOUNTA` | `$ENGINE_PAR_DIRT_AMOUNTA` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_DIRT_AMOUNTB` | `$ENGINE_PAR_DIRT_AMOUNTB` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_DIRT_BIASA` | `$ENGINE_PAR_DIRT_BIASA` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_DIRT_BIASB` | `$ENGINE_PAR_DIRT_BIASB` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_DIRT_BLEND` | `$ENGINE_PAR_DIRT_BLEND` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_DIRT_DRIVEA` | `$ENGINE_PAR_DIRT_DRIVEA` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_DIRT_DRIVEB` | `$ENGINE_PAR_DIRT_DRIVEB` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_DIRT_MIX` | `$ENGINE_PAR_DIRT_MIX` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_DIRT_MODEA` | `$ENGINE_PAR_DIRT_MODEA` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_DIRT_MODEB` | `$ENGINE_PAR_DIRT_MODEB` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_DIRT_ROUTING` | `$ENGINE_PAR_DIRT_ROUTING` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_DIRT_SAFETYA` | `$ENGINE_PAR_DIRT_SAFETYA` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_DIRT_SAFETYB` | `$ENGINE_PAR_DIRT_SAFETYB` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_DIRT_TILTA` | `$ENGINE_PAR_DIRT_TILTA` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_DIRT_TILTB` | `$ENGINE_PAR_DIRT_TILTB` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_DISTORTION_TYPE` | `$ENGINE_PAR_DISTORTION_TYPE` | 2/2/13 | L2 `crates/format/kontakt/tests/pb_kontakt_fx_mod_proofs.rs::ksp_distortion_type_and_ds_mono_produce_audio_deltas` (`bc22afe2f7`) |
-| `L1` | `kontakt.par.ENGINE_PAR_DL_DAMPING` | `$ENGINE_PAR_DL_DAMPING` | 1/1/1 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_DL_FEEDBACK` | `$ENGINE_PAR_DL_FEEDBACK` | 2/2/10 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_DL_PAN` | `$ENGINE_PAR_DL_PAN` | 2/2/4 | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_DL_DAMPING` | `$ENGINE_PAR_DL_DAMPING` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_DL_FEEDBACK` | `$ENGINE_PAR_DL_FEEDBACK` | 2/2/10 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_DL_PAN` | `$ENGINE_PAR_DL_PAN` | 2/2/4 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_DL_TIME` | `$ENGINE_PAR_DL_TIME` | 2/2/8 | L2 `crates/app/host/tests/ksp_params.rs::effect_subtype_keeps_the_cutoff_setting_through_the_new_law` (`423b91c058`) |
 | `L2` | `kontakt.par.ENGINE_PAR_DL_TIME_UNIT` | `$ENGINE_PAR_DL_TIME_UNIT` | 1/1/2 | L2 `crates/format/kontakt/tests/pb_kontakt_fx_mod_proofs.rs::ksp_sendlevel_smoothed_gain_bandwidth_dl_time_unit_and_start_criteria_prove_audio_deltas` (`bc22afe2f7`) |
-| `L1` | `kontakt.par.ENGINE_PAR_DRIVE` | `$ENGINE_PAR_DRIVE` | 3/3/15 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_DS_BASS` | `$ENGINE_PAR_DS_BASS` | 1/1/1 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_DS_DRIVE` | `$ENGINE_PAR_DS_DRIVE` | 2/2/19 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_DS_MID` | `$ENGINE_PAR_DS_MID` | 2/2/19 | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_DRIVE` | `$ENGINE_PAR_DRIVE` | 3/3/15 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_DS_BASS` | `$ENGINE_PAR_DS_BASS` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_DS_DRIVE` | `$ENGINE_PAR_DS_DRIVE` | 2/2/19 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_DS_MID` | `$ENGINE_PAR_DS_MID` | 2/2/19 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_DS_MONO` | `$ENGINE_PAR_DS_MONO` | 1/1/1 | L2 `crates/format/kontakt/tests/pb_kontakt_fx_mod_proofs.rs::ksp_distortion_type_and_ds_mono_produce_audio_deltas` (`bc22afe2f7`) |
-| `L1` | `kontakt.par.ENGINE_PAR_DS_TONE` | `$ENGINE_PAR_DS_TONE` | 2/2/19 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_DS_TREBLE` | `$ENGINE_PAR_DS_TREBLE` | 2/2/19 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_DS_VOLUME` | `$ENGINE_PAR_DS_VOLUME` | 1/1/1 | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_DS_TONE` | `$ENGINE_PAR_DS_TONE` | 2/2/19 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_DS_TREBLE` | `$ENGINE_PAR_DS_TREBLE` | 2/2/19 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_DS_VOLUME` | `$ENGINE_PAR_DS_VOLUME` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_EFFECT_BYPASS` | `$ENGINE_PAR_EFFECT_BYPASS` | 9/131/650 | L2 `crates/app/host/tests/ksp_dsp_parity.rs::lfo_sine_send_dry_irc_predelay_and_bypass_displays_and_law_table` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_EFFECT_SUBTYPE` | `$ENGINE_PAR_EFFECT_SUBTYPE` | 5/31/339 | L2 `crates/app/host/tests/ksp_params.rs::effect_subtype_switches_a_filter_to_its_slots_shape` (`423b91c058`) |
 | `L2` | `kontakt.par.ENGINE_PAR_EFFECT_TYPE` | `$ENGINE_PAR_EFFECT_TYPE` | 6/102/224 | L2 `crates/app/host/tests/ksp_dsp_parity.rs::ring_modulator_live_ksp_sidebands_and_smooth_drags` (`fe6f11139b`) |
@@ -996,7 +996,7 @@ Generated automatically by `tools/parity-board.py --ledger` on commit `c5254951e
 | `L2` | `kontakt.par.ENGINE_PAR_ENV_AHD` | `$ENGINE_PAR_ENV_AHD` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::ksp_ahdsr_and_dbd_modulator_pars_act_on_audio` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_ENV_DBD_EASY` | `$ENGINE_PAR_ENV_DBD_EASY` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::ksp_ahdsr_and_dbd_modulator_pars_act_on_audio` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_EPP_DRIVE` | `$ENGINE_PAR_EPP_DRIVE` | — | L2 `crates/engine/engine/tests/arch_guards.rs::all_kontakt_effect_modules_register_unique_ids_and_roundtrip_saved` (`ba65f10a4b`) |
-| `L1` | `kontakt.par.ENGINE_PAR_EPP_DRIVE_MODE` | `$ENGINE_PAR_EPP_DRIVE_MODE` | — | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_EPP_DRIVE_MODE` | `$ENGINE_PAR_EPP_DRIVE_MODE` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_EPP_ELECTRIC_C_BRILLIANT` | `$ENGINE_PAR_EPP_ELECTRIC_C_BRILLIANT` | — | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::ep_preamps_8_13_constants_compile_and_drive_dsp_modes` (`688d7d8e2d`) |
 | `L2` | `kontakt.par.ENGINE_PAR_EPP_ELECTRIC_C_MEDIUM` | `$ENGINE_PAR_EPP_ELECTRIC_C_MEDIUM` | — | L2 `crates/engine/engine/tests/arch_guards.rs::all_kontakt_effect_modules_register_unique_ids_and_roundtrip_saved` (`ba65f10a4b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_EPP_ELECTRIC_C_SOFT` | `$ENGINE_PAR_EPP_ELECTRIC_C_SOFT` | — | L2 `crates/engine/engine/tests/arch_guards.rs::all_kontakt_effect_modules_register_unique_ids_and_roundtrip_saved` (`ba65f10a4b`) |
@@ -1005,55 +1005,55 @@ Generated automatically by `tools/parity-board.py --ledger` on commit `c5254951e
 | `L2` | `kontakt.par.ENGINE_PAR_EPP_EQ_MID` | `$ENGINE_PAR_EPP_EQ_MID` | — | L2 `crates/engine/engine/tests/arch_guards.rs::all_kontakt_effect_modules_register_unique_ids_and_roundtrip_saved` (`ba65f10a4b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_EPP_EQ_MODE` | `$ENGINE_PAR_EPP_EQ_MODE` | — | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::ep_preamps_8_13_constants_compile_and_drive_dsp_modes` (`688d7d8e2d`) |
 | `L2` | `kontakt.par.ENGINE_PAR_EPP_EQ_TREBLE` | `$ENGINE_PAR_EPP_EQ_TREBLE` | — | L2 `crates/engine/engine/tests/arch_guards.rs::all_kontakt_effect_modules_register_unique_ids_and_roundtrip_saved` (`ba65f10a4b`) |
-| `L1` | `kontakt.par.ENGINE_PAR_EPP_MONO` | `$ENGINE_PAR_EPP_MONO` | — | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_EPP_MONO` | `$ENGINE_PAR_EPP_MONO` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_EPP_PASSIVE_BASS` | `$ENGINE_PAR_EPP_PASSIVE_BASS` | — | L2 `crates/engine/engine/tests/arch_guards.rs::all_kontakt_effect_modules_register_unique_ids_and_roundtrip_saved` (`ba65f10a4b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_EPP_TREMOLO_AMOUNT` | `$ENGINE_PAR_EPP_TREMOLO_AMOUNT` | — | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::ep_preamps_8_13_constants_compile_and_drive_dsp_modes` (`688d7d8e2d`) |
 | `L2` | `kontakt.par.ENGINE_PAR_EPP_TREMOLO_MODE` | `$ENGINE_PAR_EPP_TREMOLO_MODE` | — | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::ep_preamps_8_13_constants_compile_and_drive_dsp_modes` (`688d7d8e2d`) |
-| `L1` | `kontakt.par.ENGINE_PAR_EPP_TREMOLO_RATE` | `$ENGINE_PAR_EPP_TREMOLO_RATE` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_EPP_TREMOLO_RATE_UNIT` | `$ENGINE_PAR_EPP_TREMOLO_RATE_UNIT` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_EPP_TREMOLO_WAVE` | `$ENGINE_PAR_EPP_TREMOLO_WAVE` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_EPP_TREMOLO_WIDTH` | `$ENGINE_PAR_EPP_TREMOLO_WIDTH` | — | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_EPP_TREMOLO_RATE` | `$ENGINE_PAR_EPP_TREMOLO_RATE` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_EPP_TREMOLO_RATE_UNIT` | `$ENGINE_PAR_EPP_TREMOLO_RATE_UNIT` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_EPP_TREMOLO_WAVE` | `$ENGINE_PAR_EPP_TREMOLO_WAVE` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_EPP_TREMOLO_WIDTH` | `$ENGINE_PAR_EPP_TREMOLO_WIDTH` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_EXP_FILTER_AMOUNT` | `$ENGINE_PAR_EXP_FILTER_AMOUNT` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::dyx_aet_filter_live_ksp_morph_amount_and_core_cell_zero_output` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_EXP_FILTER_MORPH` | `$ENGINE_PAR_EXP_FILTER_MORPH` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::dyx_aet_filter_live_ksp_morph_amount_and_core_cell_zero_output` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_EXTMOD_INTENSITY` | `$ENGINE_PAR_EXTMOD_INTENSITY` | — | L2 `crates/format/kontakt/tests/w4_kontakt_mod_and_pars.rs::w4_all_43_kontakt_engine_pars_are_active_and_drive_real_engine_state_and_audio` (`1ed0fe6311`) |
-| `L1` | `kontakt.par.ENGINE_PAR_FCOMP_ATTACK` | `$ENGINE_PAR_FCOMP_ATTACK` | 2/4/10 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_FCOMP_HQ_MODE` | `$ENGINE_PAR_FCOMP_HQ_MODE` | 1/1/1 | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_FCOMP_ATTACK` | `$ENGINE_PAR_FCOMP_ATTACK` | 2/4/10 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_FCOMP_HQ_MODE` | `$ENGINE_PAR_FCOMP_HQ_MODE` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_FCOMP_INPUT` | `$ENGINE_PAR_FCOMP_INPUT` | 2/4/10 | L2 `crates/app/host/tests/ksp_params.rs::interacting_knobs_rebuild_the_slot_in_any_order` (`423b91c058`) |
-| `L1` | `kontakt.par.ENGINE_PAR_FCOMP_LINK` | `$ENGINE_PAR_FCOMP_LINK` | 1/1/1 | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_FCOMP_LINK` | `$ENGINE_PAR_FCOMP_LINK` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_FCOMP_MAKEUP` | `$ENGINE_PAR_FCOMP_MAKEUP` | 2/4/10 | L2 `crates/app/host/tests/ksp_params.rs::interacting_knobs_rebuild_the_slot_in_any_order` (`423b91c058`) |
-| `L1` | `kontakt.par.ENGINE_PAR_FCOMP_MIX` | `$ENGINE_PAR_FCOMP_MIX` | 2/4/10 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_FCOMP_RATIO` | `$ENGINE_PAR_FCOMP_RATIO` | 2/4/11 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_FCOMP_RELEASE` | `$ENGINE_PAR_FCOMP_RELEASE` | 2/4/10 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_FILTER_BYPA` | `$ENGINE_PAR_FILTER_BYPA` | 1/3/9 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_FILTER_BYPB` | `$ENGINE_PAR_FILTER_BYPB` | 1/3/9 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_FILTER_BYPC` | `$ENGINE_PAR_FILTER_BYPC` | 1/3/9 | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_FCOMP_MIX` | `$ENGINE_PAR_FCOMP_MIX` | 2/4/10 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_FCOMP_RATIO` | `$ENGINE_PAR_FCOMP_RATIO` | 2/4/11 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_FCOMP_RELEASE` | `$ENGINE_PAR_FCOMP_RELEASE` | 2/4/10 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_FILTER_BYPA` | `$ENGINE_PAR_FILTER_BYPA` | 1/3/9 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_FILTER_BYPB` | `$ENGINE_PAR_FILTER_BYPB` | 1/3/9 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_FILTER_BYPC` | `$ENGINE_PAR_FILTER_BYPC` | 1/3/9 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_FILTER_FEEDBACK` | `$ENGINE_PAR_FILTER_FEEDBACK` | — | L2 `crates/format/kontakt/tests/w1_filter_fx_format_parity.rs::dual_skf_and_monark_new_engine_pars_audibly_shape_audio_through_engine` (`ee06081d4e`) |
 | `L2` | `kontakt.par.ENGINE_PAR_FILTER_FEEDBACK_TYPE` | `$ENGINE_PAR_FILTER_FEEDBACK_TYPE` | — | L2 `crates/format/kontakt/tests/w1_filter_fx_format_parity.rs::dual_skf_and_monark_new_engine_pars_audibly_shape_audio_through_engine` (`ee06081d4e`) |
 | `L2` | `kontakt.par.ENGINE_PAR_FILTER_FM` | `$ENGINE_PAR_FILTER_FM` | — | L2 `crates/format/kontakt/tests/w1_filter_fx_format_parity.rs::dual_skf_and_monark_new_engine_pars_audibly_shape_audio_through_engine` (`ee06081d4e`) |
-| `L1` | `kontakt.par.ENGINE_PAR_FILTER_GAIN` | `$ENGINE_PAR_FILTER_GAIN` | 1/3/9 | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_FILTER_GAIN` | `$ENGINE_PAR_FILTER_GAIN` | 1/3/9 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_FILTER_LADDER_HQ` | `$ENGINE_PAR_FILTER_LADDER_HQ` | — | L2 `crates/engine/engine/tests/ksp.rs::start_criteria_voice_group_comp_and_filter_ladder_hq_dispatch` (`c2d8e6ddc8`) |
-| `L1` | `kontakt.par.ENGINE_PAR_FILTER_RESB` | `$ENGINE_PAR_FILTER_RESB` | 1/3/9 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_FILTER_RESC` | `$ENGINE_PAR_FILTER_RESC` | 1/3/9 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_FILTER_SHIFTB` | `$ENGINE_PAR_FILTER_SHIFTB` | 1/3/9 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_FILTER_SHIFTC` | `$ENGINE_PAR_FILTER_SHIFTC` | 1/3/9 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_FILTER_TYPEA` | `$ENGINE_PAR_FILTER_TYPEA` | 1/3/9 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_FILTER_TYPEB` | `$ENGINE_PAR_FILTER_TYPEB` | 1/3/9 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_FILTER_TYPEC` | `$ENGINE_PAR_FILTER_TYPEC` | 1/3/9 | wired (no L2 receipt) |
-| `L2` | `kontakt.par.ENGINE_PAR_FLAIR_AMOUNT` | `$ENGINE_PAR_FLAIR_AMOUNT` | 3/27/56 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_FLAIR_CHORD` | `$ENGINE_PAR_FLAIR_CHORD` | 3/27/112 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`ee594d34d6`) |
-| `L1` | `kontakt.par.ENGINE_PAR_FLAIR_DAMPING` | `$ENGINE_PAR_FLAIR_DAMPING` | 1/1/1 | wired (no L2 receipt) |
-| `L2` | `kontakt.par.ENGINE_PAR_FLAIR_DETUNE` | `$ENGINE_PAR_FLAIR_DETUNE` | 2/26/101 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`ee594d34d6`) |
-| `L1` | `kontakt.par.ENGINE_PAR_FLAIR_FEEDBACK` | `$ENGINE_PAR_FLAIR_FEEDBACK` | 2/26/26 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_FLAIR_INVERT_PHASE` | `$ENGINE_PAR_FLAIR_INVERT_PHASE` | 2/26/26 | wired (no L2 receipt) |
-| `L2` | `kontakt.par.ENGINE_PAR_FLAIR_MIX` | `$ENGINE_PAR_FLAIR_MIX` | 3/27/52 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_FLAIR_MODE` | `$ENGINE_PAR_FLAIR_MODE` | 3/27/113 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_FLAIR_OFFSET` | `$ENGINE_PAR_FLAIR_OFFSET` | 2/26/102 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_FLAIR_PITCH` | `$ENGINE_PAR_FLAIR_PITCH` | 3/27/99 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_FLAIR_RATE` | `$ENGINE_PAR_FLAIR_RATE` | 3/27/74 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`ee594d34d6`) |
+| `L2` | `kontakt.par.ENGINE_PAR_FILTER_RESB` | `$ENGINE_PAR_FILTER_RESB` | 1/3/9 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_FILTER_RESC` | `$ENGINE_PAR_FILTER_RESC` | 1/3/9 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_FILTER_SHIFTB` | `$ENGINE_PAR_FILTER_SHIFTB` | 1/3/9 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_FILTER_SHIFTC` | `$ENGINE_PAR_FILTER_SHIFTC` | 1/3/9 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_FILTER_TYPEA` | `$ENGINE_PAR_FILTER_TYPEA` | 1/3/9 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_FILTER_TYPEB` | `$ENGINE_PAR_FILTER_TYPEB` | 1/3/9 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_FILTER_TYPEC` | `$ENGINE_PAR_FILTER_TYPEC` | 1/3/9 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_FLAIR_AMOUNT` | `$ENGINE_PAR_FLAIR_AMOUNT` | 3/27/56 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_FLAIR_CHORD` | `$ENGINE_PAR_FLAIR_CHORD` | 3/27/112 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_FLAIR_DAMPING` | `$ENGINE_PAR_FLAIR_DAMPING` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_FLAIR_DETUNE` | `$ENGINE_PAR_FLAIR_DETUNE` | 2/26/101 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_FLAIR_FEEDBACK` | `$ENGINE_PAR_FLAIR_FEEDBACK` | 2/26/26 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_FLAIR_INVERT_PHASE` | `$ENGINE_PAR_FLAIR_INVERT_PHASE` | 2/26/26 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_FLAIR_MIX` | `$ENGINE_PAR_FLAIR_MIX` | 3/27/52 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_FLAIR_MODE` | `$ENGINE_PAR_FLAIR_MODE` | 3/27/113 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_FLAIR_OFFSET` | `$ENGINE_PAR_FLAIR_OFFSET` | 2/26/102 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_FLAIR_PITCH` | `$ENGINE_PAR_FLAIR_PITCH` | 3/27/99 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_FLAIR_RATE` | `$ENGINE_PAR_FLAIR_RATE` | 3/27/74 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_FLAIR_RATE_UNIT` | `$ENGINE_PAR_FLAIR_RATE_UNIT` | — | L2 `crates/format/kontakt/tests/w1_filter_fx_format_parity.rs::flair_and_legacy_mod_fx_sync_units_switch_between_hz_and_beats` (`ee06081d4e`) |
-| `L1` | `kontakt.par.ENGINE_PAR_FLAIR_SCANMODE` | `$ENGINE_PAR_FLAIR_SCANMODE` | 1/1/1 | wired (no L2 receipt) |
-| `L2` | `kontakt.par.ENGINE_PAR_FLAIR_VOICES` | `$ENGINE_PAR_FLAIR_VOICES` | 3/27/149 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`ee594d34d6`) |
-| `L1` | `kontakt.par.ENGINE_PAR_FLAIR_WIDTH` | `$ENGINE_PAR_FLAIR_WIDTH` | 2/26/26 | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_FLAIR_SCANMODE` | `$ENGINE_PAR_FLAIR_SCANMODE` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_FLAIR_VOICES` | `$ENGINE_PAR_FLAIR_VOICES` | 3/27/149 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_FLAIR_WIDTH` | `$ENGINE_PAR_FLAIR_WIDTH` | 2/26/26 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_FLEXENV_LOOP` | `$ENGINE_PAR_FLEXENV_LOOP` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::ksp_flex_stepmod_glide_and_lfo_pars` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_FLEXENV_LOOP_END` | `$ENGINE_PAR_FLEXENV_LOOP_END` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::ksp_flex_stepmod_glide_and_lfo_pars` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_FLEXENV_LOOP_START` | `$ENGINE_PAR_FLEXENV_LOOP_START` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::ksp_flex_stepmod_glide_and_lfo_pars` (`fe6f11139b`) |
@@ -1062,47 +1062,47 @@ Generated automatically by `tools/parity-board.py --ledger` on commit `c5254951e
 | `L2` | `kontakt.par.ENGINE_PAR_FLEXENV_STAGE_LEVEL` | `$ENGINE_PAR_FLEXENV_STAGE_LEVEL` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::ksp_flex_stepmod_glide_and_lfo_pars` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_FLEXENV_STAGE_SLOPE` | `$ENGINE_PAR_FLEXENV_STAGE_SLOPE` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::ksp_flex_stepmod_glide_and_lfo_pars` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_FLEXENV_STAGE_TIME` | `$ENGINE_PAR_FLEXENV_STAGE_TIME` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::ksp_flex_stepmod_glide_and_lfo_pars` (`fe6f11139b`) |
-| `L1` | `kontakt.par.ENGINE_PAR_FL_COLOR` | `$ENGINE_PAR_FL_COLOR` | 1/1/1 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_FL_DEPTH` | `$ENGINE_PAR_FL_DEPTH` | 1/1/1 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_FL_FEEDBACK` | `$ENGINE_PAR_FL_FEEDBACK` | 1/1/1 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_FL_PHASE` | `$ENGINE_PAR_FL_PHASE` | 1/1/1 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_FL_SPEED` | `$ENGINE_PAR_FL_SPEED` | 1/1/1 | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_FL_COLOR` | `$ENGINE_PAR_FL_COLOR` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_FL_DEPTH` | `$ENGINE_PAR_FL_DEPTH` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_FL_FEEDBACK` | `$ENGINE_PAR_FL_FEEDBACK` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_FL_PHASE` | `$ENGINE_PAR_FL_PHASE` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_FL_SPEED` | `$ENGINE_PAR_FL_SPEED` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_FL_SPEED_UNIT` | `$ENGINE_PAR_FL_SPEED_UNIT` | — | L2 `crates/format/kontakt/tests/w1_filter_fx_format_parity.rs::flair_and_legacy_mod_fx_sync_units_switch_between_hz_and_beats` (`ee06081d4e`) |
 | `L2` | `kontakt.par.ENGINE_PAR_FORMANT` | `$ENGINE_PAR_FORMANT` | — | L2 `crates/engine/engine/tests/sampler_modes.rs::source_mode_held_hashes_match_ir_held_key` (`e491a321cf`) |
-| `L2` | `kontakt.par.ENGINE_PAR_FORMANT_SHARP` | `$ENGINE_PAR_FORMANT_SHARP` | 1/25/50 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`ee594d34d6`) |
+| `L2` | `kontakt.par.ENGINE_PAR_FORMANT_SHARP` | `$ENGINE_PAR_FORMANT_SHARP` | 1/25/50 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_FORMANT_SHIFT` | `$ENGINE_PAR_FORMANT_SHIFT` | — | L2 `crates/engine/engine/tests/sampler_modes.rs::source_mode_held_hashes_match_ir_held_key` (`e491a321cf`) |
-| `L2` | `kontakt.par.ENGINE_PAR_FORMANT_SIZE` | `$ENGINE_PAR_FORMANT_SIZE` | 2/26/102 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_FORMANT_TALK` | `$ENGINE_PAR_FORMANT_TALK` | 2/26/52 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`ee594d34d6`) |
-| `L1` | `kontakt.par.ENGINE_PAR_FREAK_ANTIFOLD` | `$ENGINE_PAR_FREAK_ANTIFOLD` | — | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_FORMANT_SIZE` | `$ENGINE_PAR_FORMANT_SIZE` | 2/26/102 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_FORMANT_TALK` | `$ENGINE_PAR_FORMANT_TALK` | 2/26/52 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_FREAK_ANTIFOLD` | `$ENGINE_PAR_FREAK_ANTIFOLD` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_FREAK_BP_FILTER` | `$ENGINE_PAR_FREAK_BP_FILTER` | — | L2 `crates/engine/engine/tests/arch_guards.rs::all_kontakt_effect_modules_register_unique_ids_and_roundtrip_saved` (`ba65f10a4b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_FREAK_BP_FREQ` | `$ENGINE_PAR_FREAK_BP_FREQ` | — | L2 `crates/engine/engine/tests/arch_guards.rs::all_kontakt_effect_modules_register_unique_ids_and_roundtrip_saved` (`ba65f10a4b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_FREAK_CARRIER` | `$ENGINE_PAR_FREAK_CARRIER` | 1/25/25 | L2 `crates/engine/engine/tests/arch_guards.rs::all_kontakt_effect_modules_register_unique_ids_and_roundtrip_saved` (`ba65f10a4b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_FREAK_CONTOUR` | `$ENGINE_PAR_FREAK_CONTOUR` | — | L2 `crates/engine/engine/tests/arch_guards.rs::all_kontakt_effect_modules_register_unique_ids_and_roundtrip_saved` (`ba65f10a4b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_FREAK_DEMOD` | `$ENGINE_PAR_FREAK_DEMOD` | 1/25/25 | L2 `crates/engine/engine/tests/arch_guards.rs::all_kontakt_effect_modules_register_unique_ids_and_roundtrip_saved` (`ba65f10a4b`) |
-| `L2` | `kontakt.par.ENGINE_PAR_FREAK_FEEDBACK` | `$ENGINE_PAR_FREAK_FEEDBACK` | 1/25/50 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_FREAK_FREQUENCY` | `$ENGINE_PAR_FREAK_FREQUENCY` | 1/25/50 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`ee594d34d6`) |
-| `L1` | `kontakt.par.ENGINE_PAR_FREAK_GATE` | `$ENGINE_PAR_FREAK_GATE` | — | wired (no L2 receipt) |
-| `L2` | `kontakt.par.ENGINE_PAR_FREAK_HARMONICS` | `$ENGINE_PAR_FREAK_HARMONICS` | 1/25/75 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_FREAK_MIX` | `$ENGINE_PAR_FREAK_MIX` | 1/25/75 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`ee594d34d6`) |
-| `L1` | `kontakt.par.ENGINE_PAR_FREAK_MODE` | `$ENGINE_PAR_FREAK_MODE` | 1/25/25 | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_FREAK_FEEDBACK` | `$ENGINE_PAR_FREAK_FEEDBACK` | 1/25/50 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_FREAK_FREQUENCY` | `$ENGINE_PAR_FREAK_FREQUENCY` | 1/25/50 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_FREAK_GATE` | `$ENGINE_PAR_FREAK_GATE` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_FREAK_HARMONICS` | `$ENGINE_PAR_FREAK_HARMONICS` | 1/25/75 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_FREAK_MIX` | `$ENGINE_PAR_FREAK_MIX` | 1/25/75 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_FREAK_MODE` | `$ENGINE_PAR_FREAK_MODE` | 1/25/25 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_FREAK_RELEASE` | `$ENGINE_PAR_FREAK_RELEASE` | — | L2 `crates/engine/engine/tests/arch_guards.rs::all_kontakt_effect_modules_register_unique_ids_and_roundtrip_saved` (`ba65f10a4b`) |
-| `L2` | `kontakt.par.ENGINE_PAR_FREAK_STEREO` | `$ENGINE_PAR_FREAK_STEREO` | 1/25/50 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`ee594d34d6`) |
+| `L2` | `kontakt.par.ENGINE_PAR_FREAK_STEREO` | `$ENGINE_PAR_FREAK_STEREO` | 1/25/50 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_FREAK_TUNING` | `$ENGINE_PAR_FREAK_TUNING` | 1/25/25 | L2 `crates/engine/engine/tests/arch_guards.rs::all_kontakt_effect_modules_register_unique_ids_and_roundtrip_saved` (`ba65f10a4b`) |
-| `L2` | `kontakt.par.ENGINE_PAR_FREAK_TYPE` | `$ENGINE_PAR_FREAK_TYPE` | 1/25/100 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_FREAK_WIDE_RANGE` | `$ENGINE_PAR_FREAK_WIDE_RANGE` | 1/25/50 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`ee594d34d6`) |
+| `L2` | `kontakt.par.ENGINE_PAR_FREAK_TYPE` | `$ENGINE_PAR_FREAK_TYPE` | 1/25/100 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_FREAK_WIDE_RANGE` | `$ENGINE_PAR_FREAK_WIDE_RANGE` | 1/25/50 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_FREAK_WIDTH` | `$ENGINE_PAR_FREAK_WIDTH` | 1/25/25 | L2 `crates/engine/engine/tests/arch_guards.rs::all_kontakt_effect_modules_register_unique_ids_and_roundtrip_saved` (`ba65f10a4b`) |
-| `L1` | `kontakt.par.ENGINE_PAR_FREQ1` | `$ENGINE_PAR_FREQ1` | 3/3/23 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_FREQ2` | `$ENGINE_PAR_FREQ2` | 3/3/23 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_FREQ3` | `$ENGINE_PAR_FREQ3` | 2/2/4 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_FREQUENCY` | `$ENGINE_PAR_FREQUENCY` | 2/2/5 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_FUZZ_AMOUNT` | `$ENGINE_PAR_FUZZ_AMOUNT` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_FUZZ_BASS` | `$ENGINE_PAR_FUZZ_BASS` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_FUZZ_MONO` | `$ENGINE_PAR_FUZZ_MONO` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_FUZZ_TREBLE` | `$ENGINE_PAR_FUZZ_TREBLE` | — | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_FREQ1` | `$ENGINE_PAR_FREQ1` | 3/3/23 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_FREQ2` | `$ENGINE_PAR_FREQ2` | 3/3/23 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_FREQ3` | `$ENGINE_PAR_FREQ3` | 2/2/4 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_FREQUENCY` | `$ENGINE_PAR_FREQUENCY` | 2/2/5 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_FUZZ_AMOUNT` | `$ENGINE_PAR_FUZZ_AMOUNT` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_FUZZ_BASS` | `$ENGINE_PAR_FUZZ_BASS` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_FUZZ_MONO` | `$ENGINE_PAR_FUZZ_MONO` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_FUZZ_TREBLE` | `$ENGINE_PAR_FUZZ_TREBLE` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_GAIN` | `$ENGINE_PAR_GAIN` | 1/25/100 | L2 `crates/format/kontakt/tests/pb_kontakt_fx_mod_proofs.rs::ksp_sendlevel_smoothed_gain_bandwidth_dl_time_unit_and_start_criteria_prove_audio_deltas` (`bc22afe2f7`) |
-| `L1` | `kontakt.par.ENGINE_PAR_GAIN1` | `$ENGINE_PAR_GAIN1` | 3/3/30 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_GAIN2` | `$ENGINE_PAR_GAIN2` | 3/3/30 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_GAIN3` | `$ENGINE_PAR_GAIN3` | 2/2/4 | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_GAIN1` | `$ENGINE_PAR_GAIN1` | 3/3/30 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_GAIN2` | `$ENGINE_PAR_GAIN2` | 3/3/30 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_GAIN3` | `$ENGINE_PAR_GAIN3` | 2/2/4 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_GATER_GATE` | `$ENGINE_PAR_GATER_GATE` | 1/1/10 | L2 `crates/app/host/tests/ksp_dsp_parity.rs::live_ksp_loads_all_six_modules_and_round_trips_all_42_parameters_and_readouts` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_GATER_MIX` | `$ENGINE_PAR_GATER_MIX` | 1/1/12 | L2 `crates/app/host/tests/ksp_dsp_parity.rs::live_ksp_loads_all_six_modules_and_round_trips_all_42_parameters_and_readouts` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_GATER_MUTE_INPUT` | `$ENGINE_PAR_GATER_MUTE_INPUT` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::live_ksp_loads_all_six_modules_and_round_trips_all_42_parameters_and_readouts` (`fe6f11139b`) |
@@ -1113,26 +1113,26 @@ Generated automatically by `tools/parity-board.py --ledger` on commit `c5254951e
 | `L2` | `kontakt.par.ENGINE_PAR_GATER_STUTTER` | `$ENGINE_PAR_GATER_STUTTER` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::live_ksp_loads_all_six_modules_and_round_trips_all_42_parameters_and_readouts` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_GLIDE_COEF` | `$ENGINE_PAR_GLIDE_COEF` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::ksp_flex_stepmod_glide_and_lfo_pars` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_GLIDE_COEF_UNIT` | `$ENGINE_PAR_GLIDE_COEF_UNIT` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::ksp_flex_stepmod_glide_and_lfo_pars` (`fe6f11139b`) |
-| `L2` | `kontakt.par.ENGINE_PAR_GN_GAIN` | `$ENGINE_PAR_GN_GAIN` | 5/59/151 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_insert_output_send_bypass_type_rv2_gainer_tune_stereo` (`ee594d34d6`) |
+| `L2` | `kontakt.par.ENGINE_PAR_GN_GAIN` | `$ENGINE_PAR_GN_GAIN` | 5/59/151 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_insert_output_send_bypass_type_rv2_gainer_tune_stereo` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_GRAIN_LENGTH` | `$ENGINE_PAR_GRAIN_LENGTH` | — | L2 `crates/engine/engine/tests/sampler_modes.rs::source_mode_held_hashes_match_ir_held_key` (`e491a321cf`) |
 | `L2` | `kontakt.par.ENGINE_PAR_GROUP_DYNAMICS` | `$ENGINE_PAR_GROUP_DYNAMICS` | — | L2 `crates/engine/engine/tests/ksp.rs::w4_live_start_criteria_aux_levels_post_fx_midi_ch_vg_envf_and_group_dynamics_audio_proof` (`c2d8e6ddc8`) |
 | `L2` | `kontakt.par.ENGINE_PAR_HOLD` | `$ENGINE_PAR_HOLD` | 3/51/4401 | L2 `crates/app/host/tests/ksp_dsp_parity.rs::ksp_ahdsr_and_dbd_modulator_pars_act_on_audio` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_HOLD_UNIT` | `$ENGINE_PAR_HOLD_UNIT` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::ksp_ahdsr_and_dbd_modulator_pars_act_on_audio` (`fe6f11139b`) |
-| `L1` | `kontakt.par.ENGINE_PAR_HP_CUTOFF` | `$ENGINE_PAR_HP_CUTOFF` | — | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_HP_CUTOFF` | `$ENGINE_PAR_HP_CUTOFF` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_HP_RESONANCE` | `$ENGINE_PAR_HP_RESONANCE` | — | L2 `crates/format/kontakt/tests/w1_filter_fx_format_parity.rs::dual_skf_and_monark_new_engine_pars_audibly_shape_audio_through_engine` (`ee06081d4e`) |
 | `L2` | `kontakt.par.ENGINE_PAR_HQI_MODE` | `$ENGINE_PAR_HQI_MODE` | — | L2 `crates/engine/engine/tests/sampler_modes.rs::source_mode_held_hashes_match_ir_held_key` (`e491a321cf`) |
-| `L1` | `kontakt.par.ENGINE_PAR_HS_BASS` | `$ENGINE_PAR_HS_BASS` | 1/1/1 | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_HS_BASS` | `$ENGINE_PAR_HS_BASS` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_HS_DEPTH` | `$ENGINE_PAR_HS_DEPTH` | 1/1/1 | L2 `crates/app/host/tests/ksp_dsp_parity.rs::amps_and_distortion_live_ksp_and_smooth_drags` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_HS_MASTER` | `$ENGINE_PAR_HS_MASTER` | 1/1/1 | L2 `crates/app/host/tests/ksp_dsp_parity.rs::all_new_dsp_modules_allocate_zero_bytes_on_audio_thread` (`fe6f11139b`) |
-| `L1` | `kontakt.par.ENGINE_PAR_HS_MID` | `$ENGINE_PAR_HS_MID` | 1/1/1 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_HS_MONO` | `$ENGINE_PAR_HS_MONO` | 1/1/1 | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_HS_MID` | `$ENGINE_PAR_HS_MID` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_HS_MONO` | `$ENGINE_PAR_HS_MONO` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_HS_OVERDRIVE` | `$ENGINE_PAR_HS_OVERDRIVE` | 1/1/1 | L2 `crates/app/host/tests/ksp_dsp_parity.rs::amps_and_distortion_live_ksp_and_smooth_drags` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_HS_PRENORMAL` | `$ENGINE_PAR_HS_PRENORMAL` | 1/1/1 | L2 `crates/app/host/tests/ksp_dsp_parity.rs::amps_and_distortion_live_ksp_and_smooth_drags` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_HS_PREOVERDRIVE` | `$ENGINE_PAR_HS_PREOVERDRIVE` | 1/1/1 | L2 `crates/app/host/tests/ksp_dsp_parity.rs::amps_and_distortion_live_ksp_and_smooth_drags` (`fe6f11139b`) |
-| `L1` | `kontakt.par.ENGINE_PAR_HS_PRESENCE` | `$ENGINE_PAR_HS_PRESENCE` | 1/1/1 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_HS_TREBLE` | `$ENGINE_PAR_HS_TREBLE` | 1/1/1 | wired (no L2 receipt) |
-| `L2` | `kontakt.par.ENGINE_PAR_INSERT_EFFECT_OUTPUT_GAIN` | `$ENGINE_PAR_INSERT_EFFECT_OUTPUT_GAIN` | 7/63/654 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_insert_output_send_bypass_type_rv2_gainer_tune_stereo` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_INTMOD_BYPASS` | `$ENGINE_PAR_INTMOD_BYPASS` | 2/2/35 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`ee594d34d6`) |
+| `L2` | `kontakt.par.ENGINE_PAR_HS_PRESENCE` | `$ENGINE_PAR_HS_PRESENCE` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_HS_TREBLE` | `$ENGINE_PAR_HS_TREBLE` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_INSERT_EFFECT_OUTPUT_GAIN` | `$ENGINE_PAR_INSERT_EFFECT_OUTPUT_GAIN` | 7/63/654 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_insert_output_send_bypass_type_rv2_gainer_tune_stereo` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_INTMOD_BYPASS` | `$ENGINE_PAR_INTMOD_BYPASS` | 2/2/35 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_INTMOD_FREQUENCY` | `$ENGINE_PAR_INTMOD_FREQUENCY` | 4/28/313 | L2 `crates/app/host/tests/ksp_params.rs::ksp_engine_par_init_readback_cases` (`423b91c058`) |
 | `L2` | `kontakt.par.ENGINE_PAR_INTMOD_FREQUENCY_UNIT` | `$ENGINE_PAR_INTMOD_FREQUENCY_UNIT` | 2/26/254 | L2 `crates/app/host/tests/ksp_params.rs::ksp_engine_par_init_readback_cases` (`423b91c058`) |
 | `L2` | `kontakt.par.ENGINE_PAR_INTMOD_INTENSITY` | `$ENGINE_PAR_INTMOD_INTENSITY` | 2/2/51 | L2 `crates/app/host/tests/ksp_params.rs::route_intensities_follow_kontakts_laws` (`423b91c058`) |
@@ -1141,75 +1141,75 @@ Generated automatically by `tools/parity-board.py --ledger` on commit `c5254951e
 | `L2` | `kontakt.par.ENGINE_PAR_INTMOD_SUBTYPE` | `$ENGINE_PAR_INTMOD_SUBTYPE` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::ksp_ahdsr_and_dbd_modulator_pars_act_on_audio` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_INTMOD_TYPE` | `$ENGINE_PAR_INTMOD_TYPE` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::ksp_ahdsr_and_dbd_modulator_pars_act_on_audio` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_IRC_AUTO_GAIN` | `$ENGINE_PAR_IRC_AUTO_GAIN` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::a_scripts_convolution_reverse_and_auto_gain_prepare_its_response_again` (`fe6f11139b`) |
-| `L1` | `kontakt.par.ENGINE_PAR_IRC_ER_LR_BOUNDARY` | `$ENGINE_PAR_IRC_ER_LR_BOUNDARY` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_IRC_FREQ_HIGHPASS_ER` | `$ENGINE_PAR_IRC_FREQ_HIGHPASS_ER` | 3/5/27 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_IRC_FREQ_HIGHPASS_LR` | `$ENGINE_PAR_IRC_FREQ_HIGHPASS_LR` | 4/6/24 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_IRC_FREQ_LOWPASS_ER` | `$ENGINE_PAR_IRC_FREQ_LOWPASS_ER` | 3/5/27 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_IRC_FREQ_LOWPASS_LR` | `$ENGINE_PAR_IRC_FREQ_LOWPASS_LR` | 4/6/24 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_IRC_LENGTH_RATIO_ER` | `$ENGINE_PAR_IRC_LENGTH_RATIO_ER` | 4/6/40 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_IRC_LENGTH_RATIO_LR` | `$ENGINE_PAR_IRC_LENGTH_RATIO_LR` | 4/6/39 | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_IRC_ER_LR_BOUNDARY` | `$ENGINE_PAR_IRC_ER_LR_BOUNDARY` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_IRC_FREQ_HIGHPASS_ER` | `$ENGINE_PAR_IRC_FREQ_HIGHPASS_ER` | 3/5/27 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_IRC_FREQ_HIGHPASS_LR` | `$ENGINE_PAR_IRC_FREQ_HIGHPASS_LR` | 4/6/24 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_IRC_FREQ_LOWPASS_ER` | `$ENGINE_PAR_IRC_FREQ_LOWPASS_ER` | 3/5/27 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_IRC_FREQ_LOWPASS_LR` | `$ENGINE_PAR_IRC_FREQ_LOWPASS_LR` | 4/6/24 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_IRC_LENGTH_RATIO_ER` | `$ENGINE_PAR_IRC_LENGTH_RATIO_ER` | 4/6/40 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_IRC_LENGTH_RATIO_LR` | `$ENGINE_PAR_IRC_LENGTH_RATIO_LR` | 4/6/39 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_IRC_PREDELAY` | `$ENGINE_PAR_IRC_PREDELAY` | 4/6/48 | L2 `crates/app/host/tests/ksp_dsp_parity.rs::lfo_sine_send_dry_irc_predelay_and_bypass_displays_and_law_table` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_IRC_REVERSE` | `$ENGINE_PAR_IRC_REVERSE` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::a_scripts_convolution_reverse_and_auto_gain_prepare_its_response_again` (`fe6f11139b`) |
-| `L1` | `kontakt.par.ENGINE_PAR_JMP_BASS` | `$ENGINE_PAR_JMP_BASS` | 2/2/2 | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_JMP_BASS` | `$ENGINE_PAR_JMP_BASS` | 2/2/2 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_JMP_HIGAIN` | `$ENGINE_PAR_JMP_HIGAIN` | 1/1/1 | L2 `crates/app/host/tests/ksp_dsp_parity.rs::amps_and_distortion_live_ksp_and_smooth_drags` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_JMP_MASTER` | `$ENGINE_PAR_JMP_MASTER` | 1/1/1 | L2 `crates/app/host/tests/ksp_dsp_parity.rs::amps_and_distortion_live_ksp_and_smooth_drags` (`fe6f11139b`) |
-| `L1` | `kontakt.par.ENGINE_PAR_JMP_MID` | `$ENGINE_PAR_JMP_MID` | 2/2/2 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_JMP_MONO` | `$ENGINE_PAR_JMP_MONO` | 1/1/1 | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_JMP_MID` | `$ENGINE_PAR_JMP_MID` | 2/2/2 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_JMP_MONO` | `$ENGINE_PAR_JMP_MONO` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_JMP_PREAMP` | `$ENGINE_PAR_JMP_PREAMP` | 2/2/2 | L2 `crates/app/host/tests/ksp_dsp_parity.rs::amps_and_distortion_live_ksp_and_smooth_drags` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_JMP_PRESENCE` | `$ENGINE_PAR_JMP_PRESENCE` | 1/1/1 | L2 `crates/app/host/tests/ksp_dsp_parity.rs::amps_and_distortion_live_ksp_and_smooth_drags` (`fe6f11139b`) |
-| `L1` | `kontakt.par.ENGINE_PAR_JMP_TREBLE` | `$ENGINE_PAR_JMP_TREBLE` | 2/2/2 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_KOLOR_BASS` | `$ENGINE_PAR_KOLOR_BASS` | — | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_JMP_TREBLE` | `$ENGINE_PAR_JMP_TREBLE` | 2/2/2 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_KOLOR_BASS` | `$ENGINE_PAR_KOLOR_BASS` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_KOLOR_BASS_SAVER` | `$ENGINE_PAR_KOLOR_BASS_SAVER` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::kolor_live_ksp_all_ten_modes_bass_saver_boost_and_mix` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_KOLOR_BOOST` | `$ENGINE_PAR_KOLOR_BOOST` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::kolor_live_ksp_all_ten_modes_bass_saver_boost_and_mix` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_KOLOR_BOOST_LEVEL` | `$ENGINE_PAR_KOLOR_BOOST_LEVEL` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::kolor_live_ksp_all_ten_modes_bass_saver_boost_and_mix` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_KOLOR_DRIVE` | `$ENGINE_PAR_KOLOR_DRIVE` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::kolor_live_ksp_all_ten_modes_bass_saver_boost_and_mix` (`fe6f11139b`) |
-| `L1` | `kontakt.par.ENGINE_PAR_KOLOR_HPF` | `$ENGINE_PAR_KOLOR_HPF` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_KOLOR_LPF` | `$ENGINE_PAR_KOLOR_LPF` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_KOLOR_MID` | `$ENGINE_PAR_KOLOR_MID` | — | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_KOLOR_HPF` | `$ENGINE_PAR_KOLOR_HPF` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_KOLOR_LPF` | `$ENGINE_PAR_KOLOR_LPF` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_KOLOR_MID` | `$ENGINE_PAR_KOLOR_MID` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_KOLOR_MID_FREQ` | `$ENGINE_PAR_KOLOR_MID_FREQ` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::kolor_live_ksp_all_ten_modes_bass_saver_boost_and_mix` (`fe6f11139b`) |
-| `L1` | `kontakt.par.ENGINE_PAR_KOLOR_MID_Q` | `$ENGINE_PAR_KOLOR_MID_Q` | — | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_KOLOR_MID_Q` | `$ENGINE_PAR_KOLOR_MID_Q` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_KOLOR_MIX` | `$ENGINE_PAR_KOLOR_MIX` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::kolor_live_ksp_all_ten_modes_bass_saver_boost_and_mix` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_KOLOR_MODE` | `$ENGINE_PAR_KOLOR_MODE` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::kolor_live_ksp_all_ten_modes_bass_saver_boost_and_mix` (`fe6f11139b`) |
-| `L1` | `kontakt.par.ENGINE_PAR_KOLOR_TREBLE` | `$ENGINE_PAR_KOLOR_TREBLE` | — | wired (no L2 receipt) |
-| `L2` | `kontakt.par.ENGINE_PAR_LFO_DELAY` | `$ENGINE_PAR_LFO_DELAY` | 3/27/162 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_lfo_multi_weights_and_delay_fade` (`ee594d34d6`) |
+| `L2` | `kontakt.par.ENGINE_PAR_KOLOR_TREBLE` | `$ENGINE_PAR_KOLOR_TREBLE` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_LFO_DELAY` | `$ENGINE_PAR_LFO_DELAY` | 3/27/162 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_lfo_multi_weights_and_delay_fade` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_LFO_DELAY_UNIT` | `$ENGINE_PAR_LFO_DELAY_UNIT` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::ksp_flex_stepmod_glide_and_lfo_pars` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_LFO_NORMALIZE` | `$ENGINE_PAR_LFO_NORMALIZE` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::ksp_flex_stepmod_glide_and_lfo_pars` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_LFO_PHASE` | `$ENGINE_PAR_LFO_PHASE` | 1/25/100 | L2 `crates/app/host/tests/ksp_params.rs::ksp_engine_par_init_readback_cases` (`423b91c058`) |
-| `L2` | `kontakt.par.ENGINE_PAR_LFO_RAND` | `$ENGINE_PAR_LFO_RAND` | 3/27/102 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_lfo_multi_weights_and_delay_fade` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_LFO_RECT` | `$ENGINE_PAR_LFO_RECT` | 3/27/452 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_lfo_multi_weights_and_delay_fade` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_LFO_SAW` | `$ENGINE_PAR_LFO_SAW` | 3/27/102 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_lfo_multi_weights_and_delay_fade` (`ee594d34d6`) |
+| `L2` | `kontakt.par.ENGINE_PAR_LFO_RAND` | `$ENGINE_PAR_LFO_RAND` | 3/27/102 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_lfo_multi_weights_and_delay_fade` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_LFO_RECT` | `$ENGINE_PAR_LFO_RECT` | 3/27/452 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_lfo_multi_weights_and_delay_fade` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_LFO_SAW` | `$ENGINE_PAR_LFO_SAW` | 3/27/102 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_lfo_multi_weights_and_delay_fade` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_LFO_SINE` | `$ENGINE_PAR_LFO_SINE` | 3/27/102 | L2 `crates/app/host/tests/ksp_dsp_parity.rs::lfo_sine_send_dry_irc_predelay_and_bypass_displays_and_law_table` (`fe6f11139b`) |
-| `L2` | `kontakt.par.ENGINE_PAR_LFO_TRI` | `$ENGINE_PAR_LFO_TRI` | 3/27/102 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_lfo_multi_weights_and_delay_fade` (`ee594d34d6`) |
-| `L1` | `kontakt.par.ENGINE_PAR_LIM_IN_GAIN` | `$ENGINE_PAR_LIM_IN_GAIN` | 2/2/2 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_LIM_RELEASE` | `$ENGINE_PAR_LIM_RELEASE` | 2/2/2 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_LP_CUTOFF` | `$ENGINE_PAR_LP_CUTOFF` | — | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_LFO_TRI` | `$ENGINE_PAR_LFO_TRI` | 3/27/102 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_lfo_multi_weights_and_delay_fade` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_LIM_IN_GAIN` | `$ENGINE_PAR_LIM_IN_GAIN` | 2/2/2 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_LIM_RELEASE` | `$ENGINE_PAR_LIM_RELEASE` | 2/2/2 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_LP_CUTOFF` | `$ENGINE_PAR_LP_CUTOFF` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_LP_RESONANCE` | `$ENGINE_PAR_LP_RESONANCE` | — | L2 `crates/format/kontakt/tests/w1_filter_fx_format_parity.rs::dual_skf_and_monark_new_engine_pars_audibly_shape_audio_through_engine` (`ee06081d4e`) |
-| `L1` | `kontakt.par.ENGINE_PAR_LR_SWAP` | `$ENGINE_PAR_LR_SWAP` | 1/1/1 | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_LR_SWAP` | `$ENGINE_PAR_LR_SWAP` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_MIDI_CHANNEL` | `$ENGINE_PAR_MIDI_CHANNEL` | — | L2 `crates/engine/engine/tests/ksp.rs::w4_live_start_criteria_aux_levels_post_fx_midi_ch_vg_envf_and_group_dynamics_audio_proof` (`c2d8e6ddc8`) |
 | `L2` | `kontakt.par.ENGINE_PAR_MOD_TARGET_INTENSITY` | `$ENGINE_PAR_MOD_TARGET_INTENSITY` | 10/156/16695 | L2 `crates/app/host/tests/ksp_params.rs::a_script_finds_a_modulation_by_name_and_drives_it` (`423b91c058`) |
 | `L2` | `kontakt.par.ENGINE_PAR_MOD_TARGET_MP_INTENSITY` | `$ENGINE_PAR_MOD_TARGET_MP_INTENSITY` | 1/25/350 | L2 `crates/app/host/tests/ksp_params.rs::route_intensities_follow_kontakts_laws` (`423b91c058`) |
-| `L1` | `kontakt.par.ENGINE_PAR_NOISECOLOR` | `$ENGINE_PAR_NOISECOLOR` | 1/1/1 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_NOISELEVEL` | `$ENGINE_PAR_NOISELEVEL` | 1/1/1 | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_NOISECOLOR` | `$ENGINE_PAR_NOISECOLOR` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_NOISELEVEL` | `$ENGINE_PAR_NOISELEVEL` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_OUTPUT_CHANNEL` | `$ENGINE_PAR_OUTPUT_CHANNEL` | 8/134/1253 | L2 `crates/app/host/tests/ksp_params.rs::a_script_moves_a_group_onto_a_bus` (`423b91c058`) |
 | `L2` | `kontakt.par.ENGINE_PAR_PAN` | `$ENGINE_PAR_PAN` | 8/134/794 | L2 `crates/app/host/tests/ksp_params.rs::a_bus_pan_glides_in_a_line_over_50_ms` (`423b91c058`) |
-| `L1` | `kontakt.par.ENGINE_PAR_PHASE_INVERT` | `$ENGINE_PAR_PHASE_INVERT` | 1/1/1 | wired (no L2 receipt) |
-| `L2` | `kontakt.par.ENGINE_PAR_PHASIS_AMOUNT` | `$ENGINE_PAR_PHASIS_AMOUNT` | 3/27/56 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_PHASIS_CENTER` | `$ENGINE_PAR_PHASIS_CENTER` | 2/26/51 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_PHASIS_FEEDBACK` | `$ENGINE_PAR_PHASIS_FEEDBACK` | 3/27/74 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`ee594d34d6`) |
+| `L2` | `kontakt.par.ENGINE_PAR_PHASE_INVERT` | `$ENGINE_PAR_PHASE_INVERT` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_PHASIS_AMOUNT` | `$ENGINE_PAR_PHASIS_AMOUNT` | 3/27/56 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_PHASIS_CENTER` | `$ENGINE_PAR_PHASIS_CENTER` | 2/26/51 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_PHASIS_FEEDBACK` | `$ENGINE_PAR_PHASIS_FEEDBACK` | 3/27/74 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_PHASIS_INVERT_MOD_MIX` | `$ENGINE_PAR_PHASIS_INVERT_MOD_MIX` | 2/26/101 | L2 `crates/engine/engine/tests/arch_guards.rs::all_kontakt_effect_modules_register_unique_ids_and_roundtrip_saved` (`ba65f10a4b`) |
-| `L1` | `kontakt.par.ENGINE_PAR_PHASIS_INVERT_PHASE` | `$ENGINE_PAR_PHASIS_INVERT_PHASE` | 2/26/26 | wired (no L2 receipt) |
-| `L2` | `kontakt.par.ENGINE_PAR_PHASIS_MIX` | `$ENGINE_PAR_PHASIS_MIX` | 3/27/60 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_PHASIS_MOD_MIX` | `$ENGINE_PAR_PHASIS_MOD_MIX` | 2/26/101 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_PHASIS_NOTCHES` | `$ENGINE_PAR_PHASIS_NOTCHES` | 3/27/149 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_PHASIS_RATE` | `$ENGINE_PAR_PHASIS_RATE` | 3/27/74 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`ee594d34d6`) |
-| `L1` | `kontakt.par.ENGINE_PAR_PHASIS_RATE_UNIT` | `$ENGINE_PAR_PHASIS_RATE_UNIT` | — | wired (no L2 receipt) |
-| `L2` | `kontakt.par.ENGINE_PAR_PHASIS_SPREAD` | `$ENGINE_PAR_PHASIS_SPREAD` | 2/26/101 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_PHASIS_STEREO` | `$ENGINE_PAR_PHASIS_STEREO` | 3/27/50 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`ee594d34d6`) |
-| `L1` | `kontakt.par.ENGINE_PAR_PHASIS_ULTRA` | `$ENGINE_PAR_PHASIS_ULTRA` | 1/1/1 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_PH_DEPTH` | `$ENGINE_PAR_PH_DEPTH` | 2/2/2 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_PH_FEEDBACK` | `$ENGINE_PAR_PH_FEEDBACK` | 2/2/2 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_PH_PHASE` | `$ENGINE_PAR_PH_PHASE` | 1/1/1 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_PH_SPEED` | `$ENGINE_PAR_PH_SPEED` | 2/2/2 | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_PHASIS_INVERT_PHASE` | `$ENGINE_PAR_PHASIS_INVERT_PHASE` | 2/26/26 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_PHASIS_MIX` | `$ENGINE_PAR_PHASIS_MIX` | 3/27/60 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_PHASIS_MOD_MIX` | `$ENGINE_PAR_PHASIS_MOD_MIX` | 2/26/101 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_PHASIS_NOTCHES` | `$ENGINE_PAR_PHASIS_NOTCHES` | 3/27/149 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_PHASIS_RATE` | `$ENGINE_PAR_PHASIS_RATE` | 3/27/74 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_PHASIS_RATE_UNIT` | `$ENGINE_PAR_PHASIS_RATE_UNIT` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_PHASIS_SPREAD` | `$ENGINE_PAR_PHASIS_SPREAD` | 2/26/101 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_PHASIS_STEREO` | `$ENGINE_PAR_PHASIS_STEREO` | 3/27/50 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_PHASIS_ULTRA` | `$ENGINE_PAR_PHASIS_ULTRA` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_PH_DEPTH` | `$ENGINE_PAR_PH_DEPTH` | 2/2/2 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_PH_FEEDBACK` | `$ENGINE_PAR_PH_FEEDBACK` | 2/2/2 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_PH_PHASE` | `$ENGINE_PAR_PH_PHASE` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_PH_SPEED` | `$ENGINE_PAR_PH_SPEED` | 2/2/2 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_PH_SPEED_UNIT` | `$ENGINE_PAR_PH_SPEED_UNIT` | — | L2 `crates/format/kontakt/tests/w1_filter_fx_format_parity.rs::flair_and_legacy_mod_fx_sync_units_switch_between_hz_and_beats` (`ee06081d4e`) |
 | `L2` | `kontakt.par.ENGINE_PAR_POST_FX_SLOT` | `$ENGINE_PAR_POST_FX_SLOT` | — | L2 `crates/app/host/tests/ksp_callbacks.rs::a_script_reads_a_groups_start_criteria_and_keeps_only_its_voice_group` (`a5546fd367`) |
 | `L2` | `kontakt.par.ENGINE_PAR_PR_DECAY` | `$ENGINE_PAR_PR_DECAY` | 1/1/1 | L2 `crates/app/host/tests/ksp_dsp_parity.rs::plate_reverb_live_ksp_decay_stereo_and_smooth_drags` (`fe6f11139b`) |
@@ -1217,80 +1217,80 @@ Generated automatically by `tools/parity-board.py --ledger` on commit `c5254951e
 | `L2` | `kontakt.par.ENGINE_PAR_PR_LOWSHELF` | `$ENGINE_PAR_PR_LOWSHELF` | 1/1/1 | L2 `crates/app/host/tests/ksp_dsp_parity.rs::plate_reverb_live_ksp_decay_stereo_and_smooth_drags` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_PR_PREDELAY` | `$ENGINE_PAR_PR_PREDELAY` | 1/1/1 | L2 `crates/app/host/tests/ksp_dsp_parity.rs::plate_reverb_live_ksp_decay_stereo_and_smooth_drags` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_PR_STEREO` | `$ENGINE_PAR_PR_STEREO` | 1/1/1 | L2 `crates/app/host/tests/ksp_dsp_parity.rs::plate_reverb_live_ksp_decay_stereo_and_smooth_drags` (`fe6f11139b`) |
-| `L1` | `kontakt.par.ENGINE_PAR_PSYDL_CROSS_FEEDBACK` | `$ENGINE_PAR_PSYDL_CROSS_FEEDBACK` | 1/25/25 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_PSYDL_DETUNE` | `$ENGINE_PAR_PSYDL_DETUNE` | 1/25/25 | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_PSYDL_CROSS_FEEDBACK` | `$ENGINE_PAR_PSYDL_CROSS_FEEDBACK` | 1/25/25 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_PSYDL_DETUNE` | `$ENGINE_PAR_PSYDL_DETUNE` | 1/25/25 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_PSYDL_DETUNE_STEREO` | `$ENGINE_PAR_PSYDL_DETUNE_STEREO` | — | L2 `crates/engine/engine/tests/arch_guards.rs::all_kontakt_effect_modules_register_unique_ids_and_roundtrip_saved` (`ba65f10a4b`) |
-| `L1` | `kontakt.par.ENGINE_PAR_PSYDL_FEEDBACK` | `$ENGINE_PAR_PSYDL_FEEDBACK` | 1/25/25 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_PSYDL_LR_OFFSET` | `$ENGINE_PAR_PSYDL_LR_OFFSET` | 1/25/25 | wired (no L2 receipt) |
-| `L2` | `kontakt.par.ENGINE_PAR_PSYDL_PITCH` | `$ENGINE_PAR_PSYDL_PITCH` | 1/25/100 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`ee594d34d6`) |
-| `L1` | `kontakt.par.ENGINE_PAR_PSYDL_REVERSE` | `$ENGINE_PAR_PSYDL_REVERSE` | 1/25/25 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_PSYDL_REVERSE_STEREO` | `$ENGINE_PAR_PSYDL_REVERSE_STEREO` | — | wired (no L2 receipt) |
-| `L2` | `kontakt.par.ENGINE_PAR_PSYDL_TIME` | `$ENGINE_PAR_PSYDL_TIME` | 1/25/100 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_PSYDL_TIME_UNIT` | `$ENGINE_PAR_PSYDL_TIME_UNIT` | 1/25/50 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_RATIO` | `$ENGINE_PAR_RATIO` | 3/5/34 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_RAUM_DAMPING` | `$ENGINE_PAR_RAUM_DAMPING` | 1/25/50 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_raum_engine_pars_real_audio_deltas` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_RAUM_DECAY` | `$ENGINE_PAR_RAUM_DECAY` | 1/25/75 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_raum_engine_pars_real_audio_deltas` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_RAUM_DIFFUSION` | `$ENGINE_PAR_RAUM_DIFFUSION` | 1/25/75 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_raum_engine_pars_real_audio_deltas` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_RAUM_FEEDBACK` | `$ENGINE_PAR_RAUM_FEEDBACK` | 1/25/125 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_raum_engine_pars_real_audio_deltas` (`ee594d34d6`) |
-| `L1` | `kontakt.par.ENGINE_PAR_RAUM_FREEZE` | `$ENGINE_PAR_RAUM_FREEZE` | — | wired (no L2 receipt) |
-| `L2` | `kontakt.par.ENGINE_PAR_RAUM_HIGHCUT` | `$ENGINE_PAR_RAUM_HIGHCUT` | 1/25/25 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_raum_engine_pars_real_audio_deltas` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_RAUM_LOWSHELF` | `$ENGINE_PAR_RAUM_LOWSHELF` | 1/25/50 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_raum_engine_pars_real_audio_deltas` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_RAUM_MOD` | `$ENGINE_PAR_RAUM_MOD` | 1/25/125 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_raum_engine_pars_real_audio_deltas` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_RAUM_PREDELAY` | `$ENGINE_PAR_RAUM_PREDELAY` | 1/25/125 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_raum_engine_pars_real_audio_deltas` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_RAUM_PREDELAY_UNIT` | `$ENGINE_PAR_RAUM_PREDELAY_UNIT` | 1/25/50 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_RAUM_RATE` | `$ENGINE_PAR_RAUM_RATE` | 1/25/100 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_raum_engine_pars_real_audio_deltas` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_RAUM_REVERB` | `$ENGINE_PAR_RAUM_REVERB` | 1/25/25 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_raum_engine_pars_real_audio_deltas` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_RAUM_SIZE` | `$ENGINE_PAR_RAUM_SIZE` | 1/25/125 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_raum_engine_pars_real_audio_deltas` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_RAUM_SPARSE` | `$ENGINE_PAR_RAUM_SPARSE` | 1/25/125 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_raum_engine_pars_real_audio_deltas` (`ee594d34d6`) |
-| `L1` | `kontakt.par.ENGINE_PAR_RAUM_TIME_UNIT` | `$ENGINE_PAR_RAUM_TIME_UNIT` | — | wired (no L2 receipt) |
-| `L2` | `kontakt.par.ENGINE_PAR_RAUM_TYPE` | `$ENGINE_PAR_RAUM_TYPE` | 1/25/200 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_raum_engine_pars_real_audio_deltas` (`ee594d34d6`) |
-| `L1` | `kontakt.par.ENGINE_PAR_RDL_ACCENT` | `$ENGINE_PAR_RDL_ACCENT` | — | wired (no L2 receipt) |
-| `L2` | `kontakt.par.ENGINE_PAR_RDL_AMOUNT` | `$ENGINE_PAR_RDL_AMOUNT` | 1/1/2 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`ee594d34d6`) |
-| `L1` | `kontakt.par.ENGINE_PAR_RDL_BBDTYPE` | `$ENGINE_PAR_RDL_BBDTYPE` | 2/26/27 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_RDL_DENSE` | `$ENGINE_PAR_RDL_DENSE` | 1/1/1 | wired (no L2 receipt) |
-| `L2` | `kontakt.par.ENGINE_PAR_RDL_DEPTH` | `$ENGINE_PAR_RDL_DEPTH` | 3/27/63 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`ee594d34d6`) |
-| `L1` | `kontakt.par.ENGINE_PAR_RDL_DUCKING_AMOUNT` | `$ENGINE_PAR_RDL_DUCKING_AMOUNT` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_RDL_DUCKING_RELEASE` | `$ENGINE_PAR_RDL_DUCKING_RELEASE` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_RDL_DUCKING_SENSE` | `$ENGINE_PAR_RDL_DUCKING_SENSE` | — | wired (no L2 receipt) |
-| `L2` | `kontakt.par.ENGINE_PAR_RDL_FEEDBACK` | `$ENGINE_PAR_RDL_FEEDBACK` | 3/27/50 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`ee594d34d6`) |
-| `L1` | `kontakt.par.ENGINE_PAR_RDL_FEEL` | `$ENGINE_PAR_RDL_FEEL` | — | wired (no L2 receipt) |
-| `L2` | `kontakt.par.ENGINE_PAR_RDL_FLUTTER` | `$ENGINE_PAR_RDL_FLUTTER` | 2/26/51 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_RDL_HIGHCUT` | `$ENGINE_PAR_RDL_HIGHCUT` | 2/26/101 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_RDL_LOWCUT` | `$ENGINE_PAR_RDL_LOWCUT` | 2/26/101 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`ee594d34d6`) |
-| `L1` | `kontakt.par.ENGINE_PAR_RDL_LR_OFFSET` | `$ENGINE_PAR_RDL_LR_OFFSET` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_RDL_MODULATION` | `$ENGINE_PAR_RDL_MODULATION` | 1/1/1 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_RDL_NOISE` | `$ENGINE_PAR_RDL_NOISE` | 1/1/1 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_RDL_PAN` | `$ENGINE_PAR_RDL_PAN` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_RDL_PINGPONG` | `$ENGINE_PAR_RDL_PINGPONG` | 2/26/26 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_RDL_PINGPONG_FLIP` | `$ENGINE_PAR_RDL_PINGPONG_FLIP` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_RDL_QUALITY` | `$ENGINE_PAR_RDL_QUALITY` | 2/26/27 | wired (no L2 receipt) |
-| `L2` | `kontakt.par.ENGINE_PAR_RDL_RATE` | `$ENGINE_PAR_RDL_RATE` | 3/27/101 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_RDL_SATURATION` | `$ENGINE_PAR_RDL_SATURATION` | 2/26/52 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`ee594d34d6`) |
-| `L1` | `kontakt.par.ENGINE_PAR_RDL_SHUFFLE` | `$ENGINE_PAR_RDL_SHUFFLE` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_RDL_SIZE` | `$ENGINE_PAR_RDL_SIZE` | 1/1/1 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_RDL_STEREO` | `$ENGINE_PAR_RDL_STEREO` | 1/1/1 | wired (no L2 receipt) |
-| `L2` | `kontakt.par.ENGINE_PAR_RDL_TAPEAGE` | `$ENGINE_PAR_RDL_TAPEAGE` | 2/26/77 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_RDL_TIME` | `$ENGINE_PAR_RDL_TIME` | 3/27/127 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_RDL_TIME_UNIT` | `$ENGINE_PAR_RDL_TIME_UNIT` | 2/26/52 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_RDL_TYPE` | `$ENGINE_PAR_RDL_TYPE` | 3/27/113 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`ee594d34d6`) |
-| `L1` | `kontakt.par.ENGINE_PAR_RDL_WIDTH` | `$ENGINE_PAR_RDL_WIDTH` | — | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_PSYDL_FEEDBACK` | `$ENGINE_PAR_PSYDL_FEEDBACK` | 1/25/25 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_PSYDL_LR_OFFSET` | `$ENGINE_PAR_PSYDL_LR_OFFSET` | 1/25/25 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_PSYDL_PITCH` | `$ENGINE_PAR_PSYDL_PITCH` | 1/25/100 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_PSYDL_REVERSE` | `$ENGINE_PAR_PSYDL_REVERSE` | 1/25/25 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_PSYDL_REVERSE_STEREO` | `$ENGINE_PAR_PSYDL_REVERSE_STEREO` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_PSYDL_TIME` | `$ENGINE_PAR_PSYDL_TIME` | 1/25/100 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_PSYDL_TIME_UNIT` | `$ENGINE_PAR_PSYDL_TIME_UNIT` | 1/25/50 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RATIO` | `$ENGINE_PAR_RATIO` | 3/5/34 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RAUM_DAMPING` | `$ENGINE_PAR_RAUM_DAMPING` | 1/25/50 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_raum_engine_pars_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RAUM_DECAY` | `$ENGINE_PAR_RAUM_DECAY` | 1/25/75 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_raum_engine_pars_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RAUM_DIFFUSION` | `$ENGINE_PAR_RAUM_DIFFUSION` | 1/25/75 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_raum_engine_pars_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RAUM_FEEDBACK` | `$ENGINE_PAR_RAUM_FEEDBACK` | 1/25/125 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_raum_engine_pars_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RAUM_FREEZE` | `$ENGINE_PAR_RAUM_FREEZE` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RAUM_HIGHCUT` | `$ENGINE_PAR_RAUM_HIGHCUT` | 1/25/25 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_raum_engine_pars_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RAUM_LOWSHELF` | `$ENGINE_PAR_RAUM_LOWSHELF` | 1/25/50 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_raum_engine_pars_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RAUM_MOD` | `$ENGINE_PAR_RAUM_MOD` | 1/25/125 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_raum_engine_pars_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RAUM_PREDELAY` | `$ENGINE_PAR_RAUM_PREDELAY` | 1/25/125 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_raum_engine_pars_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RAUM_PREDELAY_UNIT` | `$ENGINE_PAR_RAUM_PREDELAY_UNIT` | 1/25/50 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RAUM_RATE` | `$ENGINE_PAR_RAUM_RATE` | 1/25/100 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_raum_engine_pars_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RAUM_REVERB` | `$ENGINE_PAR_RAUM_REVERB` | 1/25/25 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_raum_engine_pars_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RAUM_SIZE` | `$ENGINE_PAR_RAUM_SIZE` | 1/25/125 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_raum_engine_pars_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RAUM_SPARSE` | `$ENGINE_PAR_RAUM_SPARSE` | 1/25/125 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_raum_engine_pars_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RAUM_TIME_UNIT` | `$ENGINE_PAR_RAUM_TIME_UNIT` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RAUM_TYPE` | `$ENGINE_PAR_RAUM_TYPE` | 1/25/200 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_raum_engine_pars_real_audio_deltas` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RDL_ACCENT` | `$ENGINE_PAR_RDL_ACCENT` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RDL_AMOUNT` | `$ENGINE_PAR_RDL_AMOUNT` | 1/1/2 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RDL_BBDTYPE` | `$ENGINE_PAR_RDL_BBDTYPE` | 2/26/27 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RDL_DENSE` | `$ENGINE_PAR_RDL_DENSE` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RDL_DEPTH` | `$ENGINE_PAR_RDL_DEPTH` | 3/27/63 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RDL_DUCKING_AMOUNT` | `$ENGINE_PAR_RDL_DUCKING_AMOUNT` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RDL_DUCKING_RELEASE` | `$ENGINE_PAR_RDL_DUCKING_RELEASE` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RDL_DUCKING_SENSE` | `$ENGINE_PAR_RDL_DUCKING_SENSE` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RDL_FEEDBACK` | `$ENGINE_PAR_RDL_FEEDBACK` | 3/27/50 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RDL_FEEL` | `$ENGINE_PAR_RDL_FEEL` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RDL_FLUTTER` | `$ENGINE_PAR_RDL_FLUTTER` | 2/26/51 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RDL_HIGHCUT` | `$ENGINE_PAR_RDL_HIGHCUT` | 2/26/101 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RDL_LOWCUT` | `$ENGINE_PAR_RDL_LOWCUT` | 2/26/101 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RDL_LR_OFFSET` | `$ENGINE_PAR_RDL_LR_OFFSET` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RDL_MODULATION` | `$ENGINE_PAR_RDL_MODULATION` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RDL_NOISE` | `$ENGINE_PAR_RDL_NOISE` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RDL_PAN` | `$ENGINE_PAR_RDL_PAN` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RDL_PINGPONG` | `$ENGINE_PAR_RDL_PINGPONG` | 2/26/26 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RDL_PINGPONG_FLIP` | `$ENGINE_PAR_RDL_PINGPONG_FLIP` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RDL_QUALITY` | `$ENGINE_PAR_RDL_QUALITY` | 2/26/27 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RDL_RATE` | `$ENGINE_PAR_RDL_RATE` | 3/27/101 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RDL_SATURATION` | `$ENGINE_PAR_RDL_SATURATION` | 2/26/52 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RDL_SHUFFLE` | `$ENGINE_PAR_RDL_SHUFFLE` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RDL_SIZE` | `$ENGINE_PAR_RDL_SIZE` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RDL_STEREO` | `$ENGINE_PAR_RDL_STEREO` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RDL_TAPEAGE` | `$ENGINE_PAR_RDL_TAPEAGE` | 2/26/77 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RDL_TIME` | `$ENGINE_PAR_RDL_TIME` | 3/27/127 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RDL_TIME_UNIT` | `$ENGINE_PAR_RDL_TIME_UNIT` | 2/26/52 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RDL_TYPE` | `$ENGINE_PAR_RDL_TYPE` | 3/27/113 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RDL_WIDTH` | `$ENGINE_PAR_RDL_WIDTH` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_RELEASE` | `$ENGINE_PAR_RELEASE` | 10/131/50046 | L2 `crates/app/host/tests/ksp_callbacks.rs::ksp_init_and_callback_message_cases` (`a5546fd367`) |
 | `L2` | `kontakt.par.ENGINE_PAR_RELEASE_TRIGGER` | `$ENGINE_PAR_RELEASE_TRIGGER` | 2/26/29 | L2 `crates/app/host/tests/ksp_params.rs::route_intensities_follow_kontakts_laws` (`423b91c058`) |
 | `L2` | `kontakt.par.ENGINE_PAR_RELEASE_UNIT` | `$ENGINE_PAR_RELEASE_UNIT` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::ksp_ahdsr_and_dbd_modulator_pars_act_on_audio` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_RESONANCE` | `$ENGINE_PAR_RESONANCE` | 4/30/176 | L2 `crates/app/host/tests/ksp_params.rs::slot_knobs_move_a_filters_fields_through_the_slots_own_laws` (`423b91c058`) |
-| `L1` | `kontakt.par.ENGINE_PAR_REVERBDELIGHT_BASS` | `$ENGINE_PAR_REVERBDELIGHT_BASS` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_REVERBDELIGHT_BRIGHT` | `$ENGINE_PAR_REVERBDELIGHT_BRIGHT` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_REVERBDELIGHT_MONO` | `$ENGINE_PAR_REVERBDELIGHT_MONO` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_REVERBDELIGHT_TREBLE` | `$ENGINE_PAR_REVERBDELIGHT_TREBLE` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_REVERBDELIGHT_TREM_DEPTH` | `$ENGINE_PAR_REVERBDELIGHT_TREM_DEPTH` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_REVERBDELIGHT_TREM_ON` | `$ENGINE_PAR_REVERBDELIGHT_TREM_ON` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_REVERBDELIGHT_TREM_SAG` | `$ENGINE_PAR_REVERBDELIGHT_TREM_SAG` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_REVERBDELIGHT_TREM_SPEED` | `$ENGINE_PAR_REVERBDELIGHT_TREM_SPEED` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_REVERBDELIGHT_TREM_SPEED_UNIT` | `$ENGINE_PAR_REVERBDELIGHT_TREM_SPEED_UNIT` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_REVERBDELIGHT_VERB_ON` | `$ENGINE_PAR_REVERBDELIGHT_VERB_ON` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_REVERBDELIGHT_VERB_TYPE` | `$ENGINE_PAR_REVERBDELIGHT_VERB_TYPE` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_REVERBDELIGHT_VERB_VOLUME` | `$ENGINE_PAR_REVERBDELIGHT_VERB_VOLUME` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_REVERBDELIGHT_VOLUME` | `$ENGINE_PAR_REVERBDELIGHT_VOLUME` | — | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_REVERBDELIGHT_BASS` | `$ENGINE_PAR_REVERBDELIGHT_BASS` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_REVERBDELIGHT_BRIGHT` | `$ENGINE_PAR_REVERBDELIGHT_BRIGHT` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_REVERBDELIGHT_MONO` | `$ENGINE_PAR_REVERBDELIGHT_MONO` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_REVERBDELIGHT_TREBLE` | `$ENGINE_PAR_REVERBDELIGHT_TREBLE` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_REVERBDELIGHT_TREM_DEPTH` | `$ENGINE_PAR_REVERBDELIGHT_TREM_DEPTH` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_REVERBDELIGHT_TREM_ON` | `$ENGINE_PAR_REVERBDELIGHT_TREM_ON` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_REVERBDELIGHT_TREM_SAG` | `$ENGINE_PAR_REVERBDELIGHT_TREM_SAG` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_REVERBDELIGHT_TREM_SPEED` | `$ENGINE_PAR_REVERBDELIGHT_TREM_SPEED` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_REVERBDELIGHT_TREM_SPEED_UNIT` | `$ENGINE_PAR_REVERBDELIGHT_TREM_SPEED_UNIT` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_REVERBDELIGHT_VERB_ON` | `$ENGINE_PAR_REVERBDELIGHT_VERB_ON` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_REVERBDELIGHT_VERB_TYPE` | `$ENGINE_PAR_REVERBDELIGHT_VERB_TYPE` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_REVERBDELIGHT_VERB_VOLUME` | `$ENGINE_PAR_REVERBDELIGHT_VERB_VOLUME` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_REVERBDELIGHT_VOLUME` | `$ENGINE_PAR_REVERBDELIGHT_VOLUME` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_RG_FORWARD` | `$ENGINE_PAR_RG_FORWARD` | 1/1/24 | L2 `crates/app/host/tests/ksp_dsp_parity.rs::live_ksp_loads_all_six_modules_and_round_trips_all_42_parameters_and_readouts` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_RG_GRAIN` | `$ENGINE_PAR_RG_GRAIN` | 1/1/12 | L2 `crates/app/host/tests/ksp_dsp_parity.rs::live_ksp_loads_all_six_modules_and_round_trips_all_42_parameters_and_readouts` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_RG_INVERT_GRAINS` | `$ENGINE_PAR_RG_INVERT_GRAINS` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::live_ksp_loads_all_six_modules_and_round_trips_all_42_parameters_and_readouts` (`fe6f11139b`) |
@@ -1303,8 +1303,8 @@ Generated automatically by `tools/parity-board.py --ledger` on commit `c5254951e
 | `L2` | `kontakt.par.ENGINE_PAR_RINGMOD_FM` | `$ENGINE_PAR_RINGMOD_FM` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::ring_modulator_live_ksp_sidebands_and_smooth_drags` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_RINGMOD_FREQUENCY` | `$ENGINE_PAR_RINGMOD_FREQUENCY` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::ring_modulator_live_ksp_sidebands_and_smooth_drags` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_RINGMOD_LFO_AMOUNT` | `$ENGINE_PAR_RINGMOD_LFO_AMOUNT` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::ring_modulator_live_ksp_sidebands_and_smooth_drags` (`fe6f11139b`) |
-| `L1` | `kontakt.par.ENGINE_PAR_RINGMOD_LFO_RATE` | `$ENGINE_PAR_RINGMOD_LFO_RATE` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_RINGMOD_LFO_RATE_UNIT` | `$ENGINE_PAR_RINGMOD_LFO_RATE_UNIT` | — | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_RINGMOD_LFO_RATE` | `$ENGINE_PAR_RINGMOD_LFO_RATE` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RINGMOD_LFO_RATE_UNIT` | `$ENGINE_PAR_RINGMOD_LFO_RATE_UNIT` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_RINGMOD_LFO_WAVE` | `$ENGINE_PAR_RINGMOD_LFO_WAVE` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::ring_modulator_live_ksp_sidebands_and_smooth_drags` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_RINGMOD_RING` | `$ENGINE_PAR_RINGMOD_RING` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::ring_modulator_live_ksp_sidebands_and_smooth_drags` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_RT_ACCEL_HI` | `$ENGINE_PAR_RT_ACCEL_HI` | 1/1/1 | L2 `crates/app/host/tests/ksp_dsp_parity.rs::live_ksp_loads_all_six_modules_and_round_trips_all_42_parameters_and_readouts` (`fe6f11139b`) |
@@ -1313,104 +1313,104 @@ Generated automatically by `tools/parity-board.py --ledger` on commit `c5254951e
 | `L2` | `kontakt.par.ENGINE_PAR_RT_DISTANCE` | `$ENGINE_PAR_RT_DISTANCE` | 1/1/1 | L2 `crates/app/host/tests/ksp_dsp_parity.rs::live_ksp_loads_all_six_modules_and_round_trips_all_42_parameters_and_readouts` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_RT_MIX` | `$ENGINE_PAR_RT_MIX` | 1/1/2 | L2 `crates/app/host/tests/ksp_dsp_parity.rs::live_ksp_loads_all_six_modules_and_round_trips_all_42_parameters_and_readouts` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_RT_SPEED` | `$ENGINE_PAR_RT_SPEED` | 1/1/2 | L2 `crates/app/host/tests/ksp_dsp_parity.rs::live_ksp_loads_all_six_modules_and_round_trips_all_42_parameters_and_readouts` (`fe6f11139b`) |
-| `L2` | `kontakt.par.ENGINE_PAR_RV2_DAMPING` | `$ENGINE_PAR_RV2_DAMPING` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_insert_output_send_bypass_type_rv2_gainer_tune_stereo` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_RV2_DIFF` | `$ENGINE_PAR_RV2_DIFF` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_insert_output_send_bypass_type_rv2_gainer_tune_stereo` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_RV2_HIGHCUT` | `$ENGINE_PAR_RV2_HIGHCUT` | 1/1/3 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_insert_output_send_bypass_type_rv2_gainer_tune_stereo` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_RV2_LOWSHELF` | `$ENGINE_PAR_RV2_LOWSHELF` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_insert_output_send_bypass_type_rv2_gainer_tune_stereo` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_RV2_MOD` | `$ENGINE_PAR_RV2_MOD` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_insert_output_send_bypass_type_rv2_gainer_tune_stereo` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_RV2_PREDELAY` | `$ENGINE_PAR_RV2_PREDELAY` | 4/76/151 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_insert_output_send_bypass_type_rv2_gainer_tune_stereo` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_RV2_SIZE` | `$ENGINE_PAR_RV2_SIZE` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_insert_output_send_bypass_type_rv2_gainer_tune_stereo` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_RV2_STEREO` | `$ENGINE_PAR_RV2_STEREO` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_insert_output_send_bypass_type_rv2_gainer_tune_stereo` (`ee594d34d6`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RV2_DAMPING` | `$ENGINE_PAR_RV2_DAMPING` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_insert_output_send_bypass_type_rv2_gainer_tune_stereo` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RV2_DIFF` | `$ENGINE_PAR_RV2_DIFF` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_insert_output_send_bypass_type_rv2_gainer_tune_stereo` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RV2_HIGHCUT` | `$ENGINE_PAR_RV2_HIGHCUT` | 1/1/3 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_insert_output_send_bypass_type_rv2_gainer_tune_stereo` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RV2_LOWSHELF` | `$ENGINE_PAR_RV2_LOWSHELF` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_insert_output_send_bypass_type_rv2_gainer_tune_stereo` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RV2_MOD` | `$ENGINE_PAR_RV2_MOD` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_insert_output_send_bypass_type_rv2_gainer_tune_stereo` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RV2_PREDELAY` | `$ENGINE_PAR_RV2_PREDELAY` | 4/76/151 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_insert_output_send_bypass_type_rv2_gainer_tune_stereo` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RV2_SIZE` | `$ENGINE_PAR_RV2_SIZE` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_insert_output_send_bypass_type_rv2_gainer_tune_stereo` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RV2_STEREO` | `$ENGINE_PAR_RV2_STEREO` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_insert_output_send_bypass_type_rv2_gainer_tune_stereo` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_RV2_TIME` | `$ENGINE_PAR_RV2_TIME` | 4/76/376 | L2 `crates/app/host/tests/ksp_params.rs::a_script_moves_a_playing_reverbs_time` (`423b91c058`) |
 | `L2` | `kontakt.par.ENGINE_PAR_RV2_TYPE` | `$ENGINE_PAR_RV2_TYPE` | 4/76/301 | L2 `crates/app/host/tests/ksp_params.rs::a_reverb_type_change_rebuilds_the_reverb_with_its_network` (`423b91c058`) |
-| `L1` | `kontakt.par.ENGINE_PAR_RV_COLOUR` | `$ENGINE_PAR_RV_COLOUR` | 1/1/1 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_RV_DAMPING` | `$ENGINE_PAR_RV_DAMPING` | 1/1/1 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_RV_PREDELAY` | `$ENGINE_PAR_RV_PREDELAY` | 2/2/3 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_RV_SIZE` | `$ENGINE_PAR_RV_SIZE` | 2/2/3 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_RV_STEREO` | `$ENGINE_PAR_RV_STEREO` | 1/1/1 | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_RV_COLOUR` | `$ENGINE_PAR_RV_COLOUR` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RV_DAMPING` | `$ENGINE_PAR_RV_DAMPING` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RV_PREDELAY` | `$ENGINE_PAR_RV_PREDELAY` | 2/2/3 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RV_SIZE` | `$ENGINE_PAR_RV_SIZE` | 2/2/3 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_RV_STEREO` | `$ENGINE_PAR_RV_STEREO` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_S1200_FILTER_MODE` | `$ENGINE_PAR_S1200_FILTER_MODE` | — | L2 `crates/engine/engine/tests/sampler_modes.rs::source_mode_held_hashes_match_ir_held_key` (`e491a321cf`) |
-| `L2` | `kontakt.par.ENGINE_PAR_SCOMP_ATTACK` | `$ENGINE_PAR_SCOMP_ATTACK` | 3/29/85 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`ee594d34d6`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SCOMP_ATTACK` | `$ENGINE_PAR_SCOMP_ATTACK` | 3/29/85 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_SCOMP_LINK` | `$ENGINE_PAR_SCOMP_LINK` | 1/1/1 | L2 `crates/format/kontakt/tests/pb_kontakt_fx_mod_proofs.rs::ksp_scomp_link_supergt_link_and_tr_smooth_produce_audio_deltas` (`bc22afe2f7`) |
-| `L2` | `kontakt.par.ENGINE_PAR_SCOMP_MAKEUP` | `$ENGINE_PAR_SCOMP_MAKEUP` | 3/29/35 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_SCOMP_MIX` | `$ENGINE_PAR_SCOMP_MIX` | 3/29/85 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_SCOMP_RATIO` | `$ENGINE_PAR_SCOMP_RATIO` | 3/29/86 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_SCOMP_RELEASE` | `$ENGINE_PAR_SCOMP_RELEASE` | 3/29/85 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_SCOMP_THRESHOLD` | `$ENGINE_PAR_SCOMP_THRESHOLD` | 3/29/35 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`ee594d34d6`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SCOMP_MAKEUP` | `$ENGINE_PAR_SCOMP_MAKEUP` | 3/29/35 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SCOMP_MIX` | `$ENGINE_PAR_SCOMP_MIX` | 3/29/85 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SCOMP_RATIO` | `$ENGINE_PAR_SCOMP_RATIO` | 3/29/86 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SCOMP_RELEASE` | `$ENGINE_PAR_SCOMP_RELEASE` | 3/29/85 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SCOMP_THRESHOLD` | `$ENGINE_PAR_SCOMP_THRESHOLD` | 3/29/35 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_SENDLEVEL_0` | `$ENGINE_PAR_SENDLEVEL_0` | 5/79/194 | L2 `crates/app/host/tests/ksp_params.rs::a_script_sets_a_send_level_by_the_volume_law` (`423b91c058`) |
-| `L1` | `kontakt.par.ENGINE_PAR_SENDLEVEL_1` | `$ENGINE_PAR_SENDLEVEL_1` | 1/1/8 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_SENDLEVEL_2` | `$ENGINE_PAR_SENDLEVEL_2` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_SENDLEVEL_3` | `$ENGINE_PAR_SENDLEVEL_3` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_SENDLEVEL_4` | `$ENGINE_PAR_SENDLEVEL_4` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_SENDLEVEL_5` | `$ENGINE_PAR_SENDLEVEL_5` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_SENDLEVEL_6` | `$ENGINE_PAR_SENDLEVEL_6` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_SENDLEVEL_7` | `$ENGINE_PAR_SENDLEVEL_7` | — | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_SENDLEVEL_1` | `$ENGINE_PAR_SENDLEVEL_1` | 1/1/8 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SENDLEVEL_2` | `$ENGINE_PAR_SENDLEVEL_2` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SENDLEVEL_3` | `$ENGINE_PAR_SENDLEVEL_3` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SENDLEVEL_4` | `$ENGINE_PAR_SENDLEVEL_4` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SENDLEVEL_5` | `$ENGINE_PAR_SENDLEVEL_5` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SENDLEVEL_6` | `$ENGINE_PAR_SENDLEVEL_6` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SENDLEVEL_7` | `$ENGINE_PAR_SENDLEVEL_7` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_SENDLEVEL_SMOOTHED_0` | `$ENGINE_PAR_SENDLEVEL_SMOOTHED_0` | 1/1/1 | L2 `crates/format/kontakt/tests/pb_kontakt_fx_mod_proofs.rs::ksp_sendlevel_smoothed_gain_bandwidth_dl_time_unit_and_start_criteria_prove_audio_deltas` (`bc22afe2f7`) |
-| `L1` | `kontakt.par.ENGINE_PAR_SENDLEVEL_SMOOTHED_1` | `$ENGINE_PAR_SENDLEVEL_SMOOTHED_1` | 1/1/1 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_SENDLEVEL_SMOOTHED_2` | `$ENGINE_PAR_SENDLEVEL_SMOOTHED_2` | 1/1/1 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_SENDLEVEL_SMOOTHED_3` | `$ENGINE_PAR_SENDLEVEL_SMOOTHED_3` | 1/1/1 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_SENDLEVEL_SMOOTHED_4` | `$ENGINE_PAR_SENDLEVEL_SMOOTHED_4` | 1/1/1 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_SENDLEVEL_SMOOTHED_5` | `$ENGINE_PAR_SENDLEVEL_SMOOTHED_5` | 1/1/1 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_SENDLEVEL_SMOOTHED_6` | `$ENGINE_PAR_SENDLEVEL_SMOOTHED_6` | 1/1/1 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_SENDLEVEL_SMOOTHED_7` | `$ENGINE_PAR_SENDLEVEL_SMOOTHED_7` | 1/1/1 | wired (no L2 receipt) |
-| `L2` | `kontakt.par.ENGINE_PAR_SEND_EFFECT_BYPASS` | `$ENGINE_PAR_SEND_EFFECT_BYPASS` | 7/105/404 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_insert_output_send_bypass_type_rv2_gainer_tune_stereo` (`ee594d34d6`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SENDLEVEL_SMOOTHED_1` | `$ENGINE_PAR_SENDLEVEL_SMOOTHED_1` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SENDLEVEL_SMOOTHED_2` | `$ENGINE_PAR_SENDLEVEL_SMOOTHED_2` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SENDLEVEL_SMOOTHED_3` | `$ENGINE_PAR_SENDLEVEL_SMOOTHED_3` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SENDLEVEL_SMOOTHED_4` | `$ENGINE_PAR_SENDLEVEL_SMOOTHED_4` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SENDLEVEL_SMOOTHED_5` | `$ENGINE_PAR_SENDLEVEL_SMOOTHED_5` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SENDLEVEL_SMOOTHED_6` | `$ENGINE_PAR_SENDLEVEL_SMOOTHED_6` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SENDLEVEL_SMOOTHED_7` | `$ENGINE_PAR_SENDLEVEL_SMOOTHED_7` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SEND_EFFECT_BYPASS` | `$ENGINE_PAR_SEND_EFFECT_BYPASS` | 7/105/404 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_insert_output_send_bypass_type_rv2_gainer_tune_stereo` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_SEND_EFFECT_DRY_LEVEL` | `$ENGINE_PAR_SEND_EFFECT_DRY_LEVEL` | 8/130/361 | L2 `crates/app/host/tests/ksp_dsp_parity.rs::lfo_sine_send_dry_irc_predelay_and_bypass_displays_and_law_table` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_SEND_EFFECT_OUTPUT_GAIN` | `$ENGINE_PAR_SEND_EFFECT_OUTPUT_GAIN` | 9/131/399 | L2 `crates/app/host/tests/ksp_params.rs::a_script_sets_a_send_effects_wet_and_dry_levels` (`423b91c058`) |
-| `L2` | `kontakt.par.ENGINE_PAR_SEND_EFFECT_TYPE` | `$ENGINE_PAR_SEND_EFFECT_TYPE` | 5/77/121 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_insert_output_send_bypass_type_rv2_gainer_tune_stereo` (`ee594d34d6`) |
-| `L1` | `kontakt.par.ENGINE_PAR_SEQ_HF_BELL` | `$ENGINE_PAR_SEQ_HF_BELL` | 2/4/10 | wired (no L2 receipt) |
-| `L2` | `kontakt.par.ENGINE_PAR_SEQ_HF_FREQ` | `$ENGINE_PAR_SEQ_HF_FREQ` | 3/29/35 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_SEQ_HF_GAIN` | `$ENGINE_PAR_SEQ_HF_GAIN` | 3/29/90 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`ee594d34d6`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SEND_EFFECT_TYPE` | `$ENGINE_PAR_SEND_EFFECT_TYPE` | 5/77/121 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_insert_output_send_bypass_type_rv2_gainer_tune_stereo` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SEQ_HF_BELL` | `$ENGINE_PAR_SEQ_HF_BELL` | 2/4/10 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SEQ_HF_FREQ` | `$ENGINE_PAR_SEQ_HF_FREQ` | 3/29/35 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SEQ_HF_GAIN` | `$ENGINE_PAR_SEQ_HF_GAIN` | 3/29/90 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_SEQ_HMF_FREQ` | `$ENGINE_PAR_SEQ_HMF_FREQ` | 3/29/35 | L2 `crates/format/kontakt/tests/w2_kt22_una_corda.rs::una_corda_runtime_solid_geq_load_preserves_immediate_seq_hm_gain` (`d150b7ad06`) |
 | `L2` | `kontakt.par.ENGINE_PAR_SEQ_HMF_GAIN` | `$ENGINE_PAR_SEQ_HMF_GAIN` | 3/29/113 | L2 `crates/format/kontakt/tests/w2_kt22_una_corda.rs::una_corda_runtime_solid_geq_load_preserves_immediate_seq_hm_gain` (`d150b7ad06`) |
-| `L1` | `kontakt.par.ENGINE_PAR_SEQ_HMF_Q` | `$ENGINE_PAR_SEQ_HMF_Q` | 2/4/10 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_SEQ_HP` | `$ENGINE_PAR_SEQ_HP` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_SEQ_HP_FREQ` | `$ENGINE_PAR_SEQ_HP_FREQ` | — | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_SEQ_HMF_Q` | `$ENGINE_PAR_SEQ_HMF_Q` | 2/4/10 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SEQ_HP` | `$ENGINE_PAR_SEQ_HP` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SEQ_HP_FREQ` | `$ENGINE_PAR_SEQ_HP_FREQ` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_SEQ_LF_BELL` | `$ENGINE_PAR_SEQ_LF_BELL` | 2/4/10 | L2 `crates/app/host/tests/ksp_params.rs::a_bell_switch_reads_one_and_shows_nothing` (`423b91c058`) |
-| `L2` | `kontakt.par.ENGINE_PAR_SEQ_LF_FREQ` | `$ENGINE_PAR_SEQ_LF_FREQ` | 3/29/35 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`ee594d34d6`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SEQ_LF_FREQ` | `$ENGINE_PAR_SEQ_LF_FREQ` | 3/29/35 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_SEQ_LF_GAIN` | `$ENGINE_PAR_SEQ_LF_GAIN` | 3/29/90 | L2 `crates/app/host/tests/ksp_params.rs::a_bell_switch_reads_one_and_shows_nothing` (`423b91c058`) |
-| `L2` | `kontakt.par.ENGINE_PAR_SEQ_LMF_FREQ` | `$ENGINE_PAR_SEQ_LMF_FREQ` | 2/4/46 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_SEQ_LMF_GAIN` | `$ENGINE_PAR_SEQ_LMF_GAIN` | 2/4/100 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_SEQ_LMF_Q` | `$ENGINE_PAR_SEQ_LMF_Q` | 2/4/46 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`ee594d34d6`) |
-| `L1` | `kontakt.par.ENGINE_PAR_SEQ_LP` | `$ENGINE_PAR_SEQ_LP` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_SEQ_LP_FREQ` | `$ENGINE_PAR_SEQ_LP_FREQ` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_SF100_BASS` | `$ENGINE_PAR_SF100_BASS` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_SF100_BRIGHT` | `$ENGINE_PAR_SF100_BRIGHT` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_SF100_CRUNCH` | `$ENGINE_PAR_SF100_CRUNCH` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_SF100_DEPTH` | `$ENGINE_PAR_SF100_DEPTH` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_SF100_MASTER` | `$ENGINE_PAR_SF100_MASTER` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_SF100_MID` | `$ENGINE_PAR_SF100_MID` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_SF100_MONO` | `$ENGINE_PAR_SF100_MONO` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_SF100_NORMAL_GAIN` | `$ENGINE_PAR_SF100_NORMAL_GAIN` | — | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_SEQ_LMF_FREQ` | `$ENGINE_PAR_SEQ_LMF_FREQ` | 2/4/46 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SEQ_LMF_GAIN` | `$ENGINE_PAR_SEQ_LMF_GAIN` | 2/4/100 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SEQ_LMF_Q` | `$ENGINE_PAR_SEQ_LMF_Q` | 2/4/46 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SEQ_LP` | `$ENGINE_PAR_SEQ_LP` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SEQ_LP_FREQ` | `$ENGINE_PAR_SEQ_LP_FREQ` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SF100_BASS` | `$ENGINE_PAR_SF100_BASS` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SF100_BRIGHT` | `$ENGINE_PAR_SF100_BRIGHT` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SF100_CRUNCH` | `$ENGINE_PAR_SF100_CRUNCH` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SF100_DEPTH` | `$ENGINE_PAR_SF100_DEPTH` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SF100_MASTER` | `$ENGINE_PAR_SF100_MASTER` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SF100_MID` | `$ENGINE_PAR_SF100_MID` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SF100_MONO` | `$ENGINE_PAR_SF100_MONO` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SF100_NORMAL_GAIN` | `$ENGINE_PAR_SF100_NORMAL_GAIN` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_SF100_OD_GAIN` | `$ENGINE_PAR_SF100_OD_GAIN` | — | L2 `crates/engine/engine/tests/arch_guards.rs::all_kontakt_effect_modules_register_unique_ids_and_roundtrip_saved` (`ba65f10a4b`) |
-| `L1` | `kontakt.par.ENGINE_PAR_SF100_OVERDRIVE` | `$ENGINE_PAR_SF100_OVERDRIVE` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_SF100_PRESENCE` | `$ENGINE_PAR_SF100_PRESENCE` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_SF100_TREBLE` | `$ENGINE_PAR_SF100_TREBLE` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_SHAPE` | `$ENGINE_PAR_SHAPE` | 3/5/12 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_SHAPE_TYPE` | `$ENGINE_PAR_SHAPE_TYPE` | 1/1/1 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_SKDLX_BASS` | `$ENGINE_PAR_SKDLX_BASS` | — | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_SF100_OVERDRIVE` | `$ENGINE_PAR_SF100_OVERDRIVE` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SF100_PRESENCE` | `$ENGINE_PAR_SF100_PRESENCE` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SF100_TREBLE` | `$ENGINE_PAR_SF100_TREBLE` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SHAPE` | `$ENGINE_PAR_SHAPE` | 3/5/12 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SHAPE_TYPE` | `$ENGINE_PAR_SHAPE_TYPE` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SKDLX_BASS` | `$ENGINE_PAR_SKDLX_BASS` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_SKDLX_DRIVE` | `$ENGINE_PAR_SKDLX_DRIVE` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::amps_and_distortion_live_ksp_and_smooth_drags` (`fe6f11139b`) |
-| `L1` | `kontakt.par.ENGINE_PAR_SKDLX_MID` | `$ENGINE_PAR_SKDLX_MID` | — | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_SKDLX_MID` | `$ENGINE_PAR_SKDLX_MID` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_SKDLX_MODE` | `$ENGINE_PAR_SKDLX_MODE` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::amps_and_distortion_live_ksp_and_smooth_drags` (`fe6f11139b`) |
-| `L1` | `kontakt.par.ENGINE_PAR_SKDLX_MONO` | `$ENGINE_PAR_SKDLX_MONO` | — | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_SKDLX_MONO` | `$ENGINE_PAR_SKDLX_MONO` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_SKDLX_TONE` | `$ENGINE_PAR_SKDLX_TONE` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::amps_and_distortion_live_ksp_and_smooth_drags` (`fe6f11139b`) |
-| `L1` | `kontakt.par.ENGINE_PAR_SKDLX_TREBLE` | `$ENGINE_PAR_SKDLX_TREBLE` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_SK_BASS` | `$ENGINE_PAR_SK_BASS` | 2/4/10 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_SK_BRIGHT` | `$ENGINE_PAR_SK_BRIGHT` | 2/4/10 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_SK_DRIVE` | `$ENGINE_PAR_SK_DRIVE` | 2/4/10 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_SK_MIX` | `$ENGINE_PAR_SK_MIX` | 2/4/10 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_SK_TONE` | `$ENGINE_PAR_SK_TONE` | 2/4/10 | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_SKDLX_TREBLE` | `$ENGINE_PAR_SKDLX_TREBLE` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SK_BASS` | `$ENGINE_PAR_SK_BASS` | 2/4/10 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SK_BRIGHT` | `$ENGINE_PAR_SK_BRIGHT` | 2/4/10 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SK_DRIVE` | `$ENGINE_PAR_SK_DRIVE` | 2/4/10 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SK_MIX` | `$ENGINE_PAR_SK_MIX` | 2/4/10 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SK_TONE` | `$ENGINE_PAR_SK_TONE` | 2/4/10 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_SLICE_ATTACK` | `$ENGINE_PAR_SLICE_ATTACK` | — | L2 `crates/engine/engine/tests/sampler_modes.rs::source_mode_held_hashes_match_ir_held_key` (`e491a321cf`) |
 | `L2` | `kontakt.par.ENGINE_PAR_SLICE_RELEASE` | `$ENGINE_PAR_SLICE_RELEASE` | — | L2 `crates/engine/engine/tests/sampler_modes.rs::source_mode_held_hashes_match_ir_held_key` (`e491a321cf`) |
 | `L2` | `kontakt.par.ENGINE_PAR_SMOOTH` | `$ENGINE_PAR_SMOOTH` | — | L2 `crates/engine/engine/tests/sampler_modes.rs::source_mode_held_hashes_match_ir_held_key` (`e491a321cf`) |
 | `L2` | `kontakt.par.ENGINE_PAR_SOURCE_MODE` | `$ENGINE_PAR_SOURCE_MODE` | — | L2 `crates/engine/engine/tests/sampler_modes.rs::source_mode_held_hashes_match_ir_held_key` (`e491a321cf`) |
 | `L2` | `kontakt.par.ENGINE_PAR_SPEED` | `$ENGINE_PAR_SPEED` | 1/1/6 | L2 `crates/app/host/tests/ksp_params.rs::ksp_engine_par_init_readback_cases` (`423b91c058`) |
 | `L2` | `kontakt.par.ENGINE_PAR_SPEED_UNIT` | `$ENGINE_PAR_SPEED_UNIT` | — | L2 `crates/format/kontakt/tests/w4_kontakt_mod_and_pars.rs::w4_all_43_kontakt_engine_pars_are_active_and_drive_real_engine_state_and_audio` (`1ed0fe6311`) |
-| `L1` | `kontakt.par.ENGINE_PAR_SP_DIVERGENCE` | `$ENGINE_PAR_SP_DIVERGENCE` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_SP_LFE_VOLUME` | `$ENGINE_PAR_SP_LFE_VOLUME` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_SP_OFFSET_AZIMUTH` | `$ENGINE_PAR_SP_OFFSET_AZIMUTH` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_SP_OFFSET_DISTANCE` | `$ENGINE_PAR_SP_OFFSET_DISTANCE` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_SP_OFFSET_X` | `$ENGINE_PAR_SP_OFFSET_X` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_SP_OFFSET_Y` | `$ENGINE_PAR_SP_OFFSET_Y` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_SP_SIZE` | `$ENGINE_PAR_SP_SIZE` | — | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_SP_DIVERGENCE` | `$ENGINE_PAR_SP_DIVERGENCE` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SP_LFE_VOLUME` | `$ENGINE_PAR_SP_LFE_VOLUME` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SP_OFFSET_AZIMUTH` | `$ENGINE_PAR_SP_OFFSET_AZIMUTH` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SP_OFFSET_DISTANCE` | `$ENGINE_PAR_SP_OFFSET_DISTANCE` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SP_OFFSET_X` | `$ENGINE_PAR_SP_OFFSET_X` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SP_OFFSET_Y` | `$ENGINE_PAR_SP_OFFSET_Y` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SP_SIZE` | `$ENGINE_PAR_SP_SIZE` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_START_CRITERIA_CC_MAX` | `$ENGINE_PAR_START_CRITERIA_CC_MAX` | — | L2 `crates/engine/engine/tests/ksp.rs::start_criteria_voice_group_comp_and_filter_ladder_hq_dispatch` (`c2d8e6ddc8`) |
 | `L2` | `kontakt.par.ENGINE_PAR_START_CRITERIA_CC_MIN` | `$ENGINE_PAR_START_CRITERIA_CC_MIN` | — | L2 `crates/engine/engine/tests/ksp.rs::start_criteria_voice_group_comp_and_filter_ladder_hq_dispatch` (`c2d8e6ddc8`) |
 | `L2` | `kontakt.par.ENGINE_PAR_START_CRITERIA_CONTROLLER` | `$ENGINE_PAR_START_CRITERIA_CONTROLLER` | — | L2 `crates/engine/engine/tests/ksp.rs::start_criteria_voice_group_comp_and_filter_ladder_hq_dispatch` (`c2d8e6ddc8`) |
@@ -1425,24 +1425,24 @@ Generated automatically by `tools/parity-board.py --ledger` on commit `c5254951e
 | `L2` | `kontakt.par.ENGINE_PAR_STEPSEQ_NUM_STEPS` | `$ENGINE_PAR_STEPSEQ_NUM_STEPS` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::ksp_flex_stepmod_glide_and_lfo_pars` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_STEPSEQ_ONESHOT` | `$ENGINE_PAR_STEPSEQ_ONESHOT` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::ksp_flex_stepmod_glide_and_lfo_pars` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_STEPSEQ_STEP_VALUE` | `$ENGINE_PAR_STEPSEQ_STEP_VALUE` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::ksp_flex_stepmod_glide_and_lfo_pars` (`fe6f11139b`) |
-| `L2` | `kontakt.par.ENGINE_PAR_STEREO` | `$ENGINE_PAR_STEREO` | 5/31/99 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_insert_output_send_bypass_type_rv2_gainer_tune_stereo` (`ee594d34d6`) |
+| `L2` | `kontakt.par.ENGINE_PAR_STEREO` | `$ENGINE_PAR_STEREO` | 5/31/99 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_insert_output_send_bypass_type_rv2_gainer_tune_stereo` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_STEREOTUNE_DRIFT` | `$ENGINE_PAR_STEREOTUNE_DRIFT` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::stereo_tune_live_ksp_widens_highs_and_drags_smoothly` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_STEREOTUNE_MIX` | `$ENGINE_PAR_STEREOTUNE_MIX` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::stereo_tune_live_ksp_widens_highs_and_drags_smoothly` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_STEREOTUNE_SPLIT` | `$ENGINE_PAR_STEREOTUNE_SPLIT` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::stereo_tune_live_ksp_widens_highs_and_drags_smoothly` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_STEREOTUNE_SPREAD` | `$ENGINE_PAR_STEREOTUNE_SPREAD` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::stereo_tune_live_ksp_widens_highs_and_drags_smoothly` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_STEREO_PAN` | `$ENGINE_PAR_STEREO_PAN` | 4/6/33 | L2 `crates/app/host/tests/ksp_params.rs::ksp_engine_par_init_readback_cases` (`423b91c058`) |
-| `L1` | `kontakt.par.ENGINE_PAR_STEREO_PSEUDO` | `$ENGINE_PAR_STEREO_PSEUDO` | 2/2/13 | wired (no L2 receipt) |
-| `L2` | `kontakt.par.ENGINE_PAR_SUPERGT_ATTACK` | `$ENGINE_PAR_SUPERGT_ATTACK` | 2/26/51 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`ee594d34d6`) |
+| `L2` | `kontakt.par.ENGINE_PAR_STEREO_PSEUDO` | `$ENGINE_PAR_STEREO_PSEUDO` | 2/2/13 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SUPERGT_ATTACK` | `$ENGINE_PAR_SUPERGT_ATTACK` | 2/26/51 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_SUPERGT_CHANNEL_LINK_MODE` | `$ENGINE_PAR_SUPERGT_CHANNEL_LINK_MODE` | 2/26/26 | L2 `crates/app/host/tests/ksp_params.rs::ksp_engine_par_init_readback_cases` (`423b91c058`) |
-| `L1` | `kontakt.par.ENGINE_PAR_SUPERGT_CHARACTER` | `$ENGINE_PAR_SUPERGT_CHARACTER` | 2/26/26 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_SUPERGT_CHAR_MODE` | `$ENGINE_PAR_SUPERGT_CHAR_MODE` | 2/26/26 | wired (no L2 receipt) |
-| `L2` | `kontakt.par.ENGINE_PAR_SUPERGT_COMPRESS` | `$ENGINE_PAR_SUPERGT_COMPRESS` | 2/26/51 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`ee594d34d6`) |
-| `L1` | `kontakt.par.ENGINE_PAR_SUPERGT_HPF_MODE` | `$ENGINE_PAR_SUPERGT_HPF_MODE` | 1/1/2 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_SUPERGT_MIX` | `$ENGINE_PAR_SUPERGT_MIX` | 2/26/26 | wired (no L2 receipt) |
-| `L2` | `kontakt.par.ENGINE_PAR_SUPERGT_RELEASE` | `$ENGINE_PAR_SUPERGT_RELEASE` | 2/26/51 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`ee594d34d6`) |
-| `L1` | `kontakt.par.ENGINE_PAR_SUPERGT_SATURATION` | `$ENGINE_PAR_SUPERGT_SATURATION` | 2/26/26 | wired (no L2 receipt) |
-| `L2` | `kontakt.par.ENGINE_PAR_SUPERGT_SAT_MODE` | `$ENGINE_PAR_SUPERGT_SAT_MODE` | 2/26/52 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`ee594d34d6`) |
-| `L1` | `kontakt.par.ENGINE_PAR_SUPERGT_TRIM` | `$ENGINE_PAR_SUPERGT_TRIM` | 2/26/26 | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_SUPERGT_CHARACTER` | `$ENGINE_PAR_SUPERGT_CHARACTER` | 2/26/26 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SUPERGT_CHAR_MODE` | `$ENGINE_PAR_SUPERGT_CHAR_MODE` | 2/26/26 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SUPERGT_COMPRESS` | `$ENGINE_PAR_SUPERGT_COMPRESS` | 2/26/51 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SUPERGT_HPF_MODE` | `$ENGINE_PAR_SUPERGT_HPF_MODE` | 1/1/2 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SUPERGT_MIX` | `$ENGINE_PAR_SUPERGT_MIX` | 2/26/26 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SUPERGT_RELEASE` | `$ENGINE_PAR_SUPERGT_RELEASE` | 2/26/51 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SUPERGT_SATURATION` | `$ENGINE_PAR_SUPERGT_SATURATION` | 2/26/26 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SUPERGT_SAT_MODE` | `$ENGINE_PAR_SUPERGT_SAT_MODE` | 2/26/52 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_SUPERGT_TRIM` | `$ENGINE_PAR_SUPERGT_TRIM` | 2/26/26 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_SUSTAIN` | `$ENGINE_PAR_SUSTAIN` | 8/124/11726 | L2 `crates/app/host/tests/ksp_params.rs::a_script_sets_the_stages_of_a_routed_ahdsr` (`423b91c058`) |
 | `L2` | `kontakt.par.ENGINE_PAR_TDL_CROSS_FEEDBACK` | `$ENGINE_PAR_TDL_CROSS_FEEDBACK` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::twin_delay_live_ksp_echo_timing_width_and_smooth_drags` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_TDL_FEEDBACK_L` | `$ENGINE_PAR_TDL_FEEDBACK_L` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::twin_delay_live_ksp_echo_timing_width_and_smooth_drags` (`fe6f11139b`) |
@@ -1450,30 +1450,30 @@ Generated automatically by `tools/parity-board.py --ledger` on commit `c5254951e
 | `L2` | `kontakt.par.ENGINE_PAR_TDL_LEVEL_L` | `$ENGINE_PAR_TDL_LEVEL_L` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::twin_delay_live_ksp_echo_timing_width_and_smooth_drags` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_TDL_LEVEL_R` | `$ENGINE_PAR_TDL_LEVEL_R` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::twin_delay_live_ksp_echo_timing_width_and_smooth_drags` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_TDL_PREDELAY_L` | `$ENGINE_PAR_TDL_PREDELAY_L` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::twin_delay_live_ksp_echo_timing_width_and_smooth_drags` (`fe6f11139b`) |
-| `L1` | `kontakt.par.ENGINE_PAR_TDL_PREDELAY_L_UNIT` | `$ENGINE_PAR_TDL_PREDELAY_L_UNIT` | — | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_TDL_PREDELAY_L_UNIT` | `$ENGINE_PAR_TDL_PREDELAY_L_UNIT` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_TDL_PREDELAY_R` | `$ENGINE_PAR_TDL_PREDELAY_R` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::twin_delay_live_ksp_echo_timing_width_and_smooth_drags` (`fe6f11139b`) |
-| `L1` | `kontakt.par.ENGINE_PAR_TDL_PREDELAY_R_UNIT` | `$ENGINE_PAR_TDL_PREDELAY_R_UNIT` | — | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_TDL_PREDELAY_R_UNIT` | `$ENGINE_PAR_TDL_PREDELAY_R_UNIT` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_TDL_TIME_L` | `$ENGINE_PAR_TDL_TIME_L` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::twin_delay_live_ksp_echo_timing_width_and_smooth_drags` (`fe6f11139b`) |
-| `L1` | `kontakt.par.ENGINE_PAR_TDL_TIME_L_UNIT` | `$ENGINE_PAR_TDL_TIME_L_UNIT` | — | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_TDL_TIME_L_UNIT` | `$ENGINE_PAR_TDL_TIME_L_UNIT` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_TDL_TIME_R` | `$ENGINE_PAR_TDL_TIME_R` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::twin_delay_live_ksp_echo_timing_width_and_smooth_drags` (`fe6f11139b`) |
-| `L1` | `kontakt.par.ENGINE_PAR_TDL_TIME_R_UNIT` | `$ENGINE_PAR_TDL_TIME_R_UNIT` | — | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_TDL_TIME_R_UNIT` | `$ENGINE_PAR_TDL_TIME_R_UNIT` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_TDL_WIDTH` | `$ENGINE_PAR_TDL_WIDTH` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::twin_delay_live_ksp_echo_timing_width_and_smooth_drags` (`fe6f11139b`) |
-| `L2` | `kontakt.par.ENGINE_PAR_THRESHOLD` | `$ENGINE_PAR_THRESHOLD` | 3/5/34 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`ee594d34d6`) |
+| `L2` | `kontakt.par.ENGINE_PAR_THRESHOLD` | `$ENGINE_PAR_THRESHOLD` | 3/5/34 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_TMPRO_KEEP_FORMANTS` | `$ENGINE_PAR_TMPRO_KEEP_FORMANTS` | — | L2 `crates/engine/engine/tests/sampler_modes.rs::source_mode_held_hashes_match_ir_held_key` (`e491a321cf`) |
 | `L2` | `kontakt.par.ENGINE_PAR_TM_LEGATO` | `$ENGINE_PAR_TM_LEGATO` | — | L2 `crates/engine/engine/tests/sampler_modes.rs::source_mode_held_hashes_match_ir_held_key` (`e491a321cf`) |
-| `L2` | `kontakt.par.ENGINE_PAR_TP_GAIN` | `$ENGINE_PAR_TP_GAIN` | 4/30/119 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_TP_HF_ROLLOFF` | `$ENGINE_PAR_TP_HF_ROLLOFF` | 4/30/68 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`ee594d34d6`) |
-| `L1` | `kontakt.par.ENGINE_PAR_TP_QUALITY` | `$ENGINE_PAR_TP_QUALITY` | 2/2/13 | wired (no L2 receipt) |
-| `L2` | `kontakt.par.ENGINE_PAR_TP_WARMTH` | `$ENGINE_PAR_TP_WARMTH` | 4/30/68 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`ee594d34d6`) |
+| `L2` | `kontakt.par.ENGINE_PAR_TP_GAIN` | `$ENGINE_PAR_TP_GAIN` | 4/30/119 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_TP_HF_ROLLOFF` | `$ENGINE_PAR_TP_HF_ROLLOFF` | 4/30/68 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_TP_QUALITY` | `$ENGINE_PAR_TP_QUALITY` | 2/2/13 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_TP_WARMTH` | `$ENGINE_PAR_TP_WARMTH` | 4/30/68 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_TRACKING` | `$ENGINE_PAR_TRACKING` | — | L2 `crates/app/host/tests/ksp_params.rs::a_groups_controls_take_sets_as_kontakt_takes_them` (`423b91c058`) |
 | `L2` | `kontakt.par.ENGINE_PAR_TRANSIENT_SIZE` | `$ENGINE_PAR_TRANSIENT_SIZE` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::ksp_flex_stepmod_glide_and_lfo_pars` (`fe6f11139b`) |
-| `L1` | `kontakt.par.ENGINE_PAR_TRANSLIM_CEILING` | `$ENGINE_PAR_TRANSLIM_CEILING` | 1/1/1 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_TRANSLIM_RELEASE` | `$ENGINE_PAR_TRANSLIM_RELEASE` | 1/1/1 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_TRANSLIM_THRESHOLD` | `$ENGINE_PAR_TRANSLIM_THRESHOLD` | 1/1/1 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_TR_ATTACK` | `$ENGINE_PAR_TR_ATTACK` | 2/4/10 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_TR_INPUT` | `$ENGINE_PAR_TR_INPUT` | 1/1/1 | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_TRANSLIM_CEILING` | `$ENGINE_PAR_TRANSLIM_CEILING` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_TRANSLIM_RELEASE` | `$ENGINE_PAR_TRANSLIM_RELEASE` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_TRANSLIM_THRESHOLD` | `$ENGINE_PAR_TRANSLIM_THRESHOLD` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_TR_ATTACK` | `$ENGINE_PAR_TR_ATTACK` | 2/4/10 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_TR_INPUT` | `$ENGINE_PAR_TR_INPUT` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_TR_SMOOTH` | `$ENGINE_PAR_TR_SMOOTH` | 1/1/1 | L2 `crates/format/kontakt/tests/pb_kontakt_fx_mod_proofs.rs::ksp_scomp_link_supergt_link_and_tr_smooth_produce_audio_deltas` (`bc22afe2f7`) |
-| `L1` | `kontakt.par.ENGINE_PAR_TR_SUSTAIN` | `$ENGINE_PAR_TR_SUSTAIN` | 2/4/10 | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_TR_SUSTAIN` | `$ENGINE_PAR_TR_SUSTAIN` | 2/4/10 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_TS_AMOUNT` | `$ENGINE_PAR_TS_AMOUNT` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::live_ksp_loads_all_six_modules_and_round_trips_all_42_parameters_and_readouts` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_TS_GRAIN` | `$ENGINE_PAR_TS_GRAIN` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::live_ksp_loads_all_six_modules_and_round_trips_all_42_parameters_and_readouts` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_TS_KEY` | `$ENGINE_PAR_TS_KEY` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::live_ksp_loads_all_six_modules_and_round_trips_all_42_parameters_and_readouts` (`fe6f11139b`) |
@@ -1481,66 +1481,66 @@ Generated automatically by `tools/parity-board.py --ledger` on commit `c5254951e
 | `L2` | `kontakt.par.ENGINE_PAR_TS_SIZE` | `$ENGINE_PAR_TS_SIZE` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::live_ksp_loads_all_six_modules_and_round_trips_all_42_parameters_and_readouts` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_TS_STRETCH` | `$ENGINE_PAR_TS_STRETCH` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::live_ksp_loads_all_six_modules_and_round_trips_all_42_parameters_and_readouts` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_TS_TWOBARS` | `$ENGINE_PAR_TS_TWOBARS` | — | L2 `crates/app/host/tests/ksp_dsp_parity.rs::live_ksp_loads_all_six_modules_and_round_trips_all_42_parameters_and_readouts` (`fe6f11139b`) |
-| `L2` | `kontakt.par.ENGINE_PAR_TUNE` | `$ENGINE_PAR_TUNE` | 4/30/118 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_insert_output_send_bypass_type_rv2_gainer_tune_stereo` (`ee594d34d6`) |
+| `L2` | `kontakt.par.ENGINE_PAR_TUNE` | `$ENGINE_PAR_TUNE` | 4/30/118 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_insert_output_send_bypass_type_rv2_gainer_tune_stereo` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_TW_BASS` | `$ENGINE_PAR_TW_BASS` | 1/1/1 | L2 `crates/app/host/tests/ksp_dsp_parity.rs::twang_live_ksp_bright_tone_and_smooth_drags` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_TW_BRIGHT` | `$ENGINE_PAR_TW_BRIGHT` | 1/1/1 | L2 `crates/app/host/tests/ksp_dsp_parity.rs::twang_live_ksp_bright_tone_and_smooth_drags` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_TW_MID` | `$ENGINE_PAR_TW_MID` | 1/1/1 | L2 `crates/app/host/tests/ksp_dsp_parity.rs::twang_live_ksp_bright_tone_and_smooth_drags` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_TW_MONO` | `$ENGINE_PAR_TW_MONO` | 1/1/1 | L2 `crates/app/host/tests/ksp_dsp_parity.rs::twang_live_ksp_bright_tone_and_smooth_drags` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_TW_TREBLE` | `$ENGINE_PAR_TW_TREBLE` | 1/1/1 | L2 `crates/app/host/tests/ksp_dsp_parity.rs::twang_live_ksp_bright_tone_and_smooth_drags` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_TW_VOLUME` | `$ENGINE_PAR_TW_VOLUME` | 1/1/1 | L2 `crates/app/host/tests/ksp_dsp_parity.rs::twang_live_ksp_bright_tone_and_smooth_drags` (`fe6f11139b`) |
-| `L1` | `kontakt.par.ENGINE_PAR_V5_BASS` | `$ENGINE_PAR_V5_BASS` | 1/1/1 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_V5_BRIGHT` | `$ENGINE_PAR_V5_BRIGHT` | 1/1/1 | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_V5_BASS` | `$ENGINE_PAR_V5_BASS` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_V5_BRIGHT` | `$ENGINE_PAR_V5_BRIGHT` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_V5_CRUNCH` | `$ENGINE_PAR_V5_CRUNCH` | 1/1/1 | L2 `crates/app/host/tests/ksp_dsp_parity.rs::amps_and_distortion_live_ksp_and_smooth_drags` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_V5_HIGAIN` | `$ENGINE_PAR_V5_HIGAIN` | 1/1/1 | L2 `crates/app/host/tests/ksp_dsp_parity.rs::amps_and_distortion_live_ksp_and_smooth_drags` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_V5_LEADCHANNEL` | `$ENGINE_PAR_V5_LEADCHANNEL` | 1/1/1 | L2 `crates/app/host/tests/ksp_dsp_parity.rs::amps_and_distortion_live_ksp_and_smooth_drags` (`fe6f11139b`) |
-| `L1` | `kontakt.par.ENGINE_PAR_V5_MID` | `$ENGINE_PAR_V5_MID` | 1/1/1 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_V5_MONO` | `$ENGINE_PAR_V5_MONO` | 1/1/1 | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_V5_MID` | `$ENGINE_PAR_V5_MID` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_V5_MONO` | `$ENGINE_PAR_V5_MONO` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_V5_POSTGAIN` | `$ENGINE_PAR_V5_POSTGAIN` | 1/1/1 | L2 `crates/app/host/tests/ksp_dsp_parity.rs::all_new_dsp_modules_allocate_zero_bytes_on_audio_thread` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_V5_PREGAINLEAD` | `$ENGINE_PAR_V5_PREGAINLEAD` | 1/1/1 | L2 `crates/app/host/tests/ksp_dsp_parity.rs::amps_and_distortion_live_ksp_and_smooth_drags` (`fe6f11139b`) |
 | `L2` | `kontakt.par.ENGINE_PAR_V5_PREGAINRHYTHM` | `$ENGINE_PAR_V5_PREGAINRHYTHM` | 1/1/1 | L2 `crates/app/host/tests/ksp_dsp_parity.rs::amps_and_distortion_live_ksp_and_smooth_drags` (`fe6f11139b`) |
-| `L1` | `kontakt.par.ENGINE_PAR_V5_PRESENCE` | `$ENGINE_PAR_V5_PRESENCE` | 1/1/1 | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_V5_PRESENCE` | `$ENGINE_PAR_V5_PRESENCE` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_V5_RESONANCE` | `$ENGINE_PAR_V5_RESONANCE` | 1/1/1 | L2 `crates/app/host/tests/ksp_dsp_parity.rs::amps_and_distortion_live_ksp_and_smooth_drags` (`fe6f11139b`) |
-| `L1` | `kontakt.par.ENGINE_PAR_V5_TREBLE` | `$ENGINE_PAR_V5_TREBLE` | 1/1/1 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_VC_BLEND` | `$ENGINE_PAR_VC_BLEND` | 1/25/25 | wired (no L2 receipt) |
-| `L2` | `kontakt.par.ENGINE_PAR_VC_COLOR` | `$ENGINE_PAR_VC_COLOR` | 1/25/100 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_VC_DEPTH` | `$ENGINE_PAR_VC_DEPTH` | 1/25/100 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`ee594d34d6`) |
-| `L1` | `kontakt.par.ENGINE_PAR_VC_MIX` | `$ENGINE_PAR_VC_MIX` | 1/25/25 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_VC_RATE` | `$ENGINE_PAR_VC_RATE` | 1/25/25 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_VC_WIDTH` | `$ENGINE_PAR_VC_WIDTH` | 1/25/25 | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_V5_TREBLE` | `$ENGINE_PAR_V5_TREBLE` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_amp_and_distortion_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_VC_BLEND` | `$ENGINE_PAR_VC_BLEND` | 1/25/25 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_VC_COLOR` | `$ENGINE_PAR_VC_COLOR` | 1/25/100 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_VC_DEPTH` | `$ENGINE_PAR_VC_DEPTH` | 1/25/100 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_VC_MIX` | `$ENGINE_PAR_VC_MIX` | 1/25/25 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_VC_RATE` | `$ENGINE_PAR_VC_RATE` | 1/25/25 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_VC_WIDTH` | `$ENGINE_PAR_VC_WIDTH` | 1/25/25 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_VOICE_GROUP` | `$ENGINE_PAR_VOICE_GROUP` | — | L2 `crates/app/host/tests/ksp_callbacks.rs::a_script_reads_a_groups_start_criteria_and_keeps_only_its_voice_group` (`a5546fd367`) |
 | `L2` | `kontakt.par.ENGINE_PAR_VOLUME` | `$ENGINE_PAR_VOLUME` | 11/163/2166 | L2 `crates/app/host/tests/ksp_params.rs::ksp_engine_par_init_readback_cases` (`423b91c058`) |
-| `L1` | `kontakt.par.ENGINE_PAR_WOWFLUTTER_AGE` | `$ENGINE_PAR_WOWFLUTTER_AGE` | 1/25/25 | wired (no L2 receipt) |
-| `L2` | `kontakt.par.ENGINE_PAR_WOWFLUTTER_FLUTTER` | `$ENGINE_PAR_WOWFLUTTER_FLUTTER` | 1/25/100 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`ee594d34d6`) |
-| `L1` | `kontakt.par.ENGINE_PAR_WOWFLUTTER_GATE` | `$ENGINE_PAR_WOWFLUTTER_GATE` | — | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_WOWFLUTTER_MIX` | `$ENGINE_PAR_WOWFLUTTER_MIX` | 1/25/25 | wired (no L2 receipt) |
-| `L2` | `kontakt.par.ENGINE_PAR_WOWFLUTTER_SATURATION` | `$ENGINE_PAR_WOWFLUTTER_SATURATION` | 1/25/50 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_WOWFLUTTER_SCRAPE` | `$ENGINE_PAR_WOWFLUTTER_SCRAPE` | 1/25/100 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`ee594d34d6`) |
-| `L1` | `kontakt.par.ENGINE_PAR_WOWFLUTTER_SPEED` | `$ENGINE_PAR_WOWFLUTTER_SPEED` | 1/25/25 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_WOWFLUTTER_STEREO` | `$ENGINE_PAR_WOWFLUTTER_STEREO` | 1/25/25 | wired (no L2 receipt) |
-| `L1` | `kontakt.par.ENGINE_PAR_WOWFLUTTER_WOW` | `$ENGINE_PAR_WOWFLUTTER_WOW` | 1/25/25 | wired (no L2 receipt) |
-| `L2` | `kontakt.par.ENGINE_PAR_WT_FORM` | `$ENGINE_PAR_WT_FORM` | 2/26/55 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`ee594d34d6`) |
-| `L2` | `kontakt.par.ENGINE_PAR_WT_FORM2` | `$ENGINE_PAR_WT_FORM2` | 2/26/55 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`ee594d34d6`) |
+| `L2` | `kontakt.par.ENGINE_PAR_WOWFLUTTER_AGE` | `$ENGINE_PAR_WOWFLUTTER_AGE` | 1/25/25 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_WOWFLUTTER_FLUTTER` | `$ENGINE_PAR_WOWFLUTTER_FLUTTER` | 1/25/100 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_WOWFLUTTER_GATE` | `$ENGINE_PAR_WOWFLUTTER_GATE` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_WOWFLUTTER_MIX` | `$ENGINE_PAR_WOWFLUTTER_MIX` | 1/25/25 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_WOWFLUTTER_SATURATION` | `$ENGINE_PAR_WOWFLUTTER_SATURATION` | 1/25/50 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_WOWFLUTTER_SCRAPE` | `$ENGINE_PAR_WOWFLUTTER_SCRAPE` | 1/25/100 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_WOWFLUTTER_SPEED` | `$ENGINE_PAR_WOWFLUTTER_SPEED` | 1/25/25 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_WOWFLUTTER_STEREO` | `$ENGINE_PAR_WOWFLUTTER_STEREO` | 1/25/25 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_WOWFLUTTER_WOW` | `$ENGINE_PAR_WOWFLUTTER_WOW` | 1/25/25 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_delay_reverb_and_mod_fx_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_WT_FORM` | `$ENGINE_PAR_WT_FORM` | 2/26/55 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_WT_FORM2` | `$ENGINE_PAR_WT_FORM2` | 2/26/55 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_WT_FORM2_MODE` | `$ENGINE_PAR_WT_FORM2_MODE` | 2/26/30 | L2 `crates/app/host/tests/ksp_params.rs::ksp_engine_par_init_readback_cases` (`423b91c058`) |
 | `L2` | `kontakt.par.ENGINE_PAR_WT_FORM_MODE` | `$ENGINE_PAR_WT_FORM_MODE` | 2/26/30 | L2 `crates/app/host/tests/ksp_params.rs::ksp_engine_par_init_readback_cases` (`423b91c058`) |
 | `L2` | `kontakt.par.ENGINE_PAR_WT_INHARMONIC` | `$ENGINE_PAR_WT_INHARMONIC` | 2/26/60 | L2 `crates/app/host/tests/ksp_params.rs::ksp_engine_par_init_readback_cases` (`423b91c058`) |
-| `L1` | `kontakt.par.ENGINE_PAR_WT_INHARMONIC_MODE` | `$ENGINE_PAR_WT_INHARMONIC_MODE` | 1/25/25 | wired (no L2 receipt) |
-| `L2` | `kontakt.par.ENGINE_PAR_WT_MOD_AMOUNT` | `$ENGINE_PAR_WT_MOD_AMOUNT` | 2/26/55 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`ee594d34d6`) |
+| `L2` | `kontakt.par.ENGINE_PAR_WT_INHARMONIC_MODE` | `$ENGINE_PAR_WT_INHARMONIC_MODE` | 1/25/25 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
+| `L2` | `kontakt.par.ENGINE_PAR_WT_MOD_AMOUNT` | `$ENGINE_PAR_WT_MOD_AMOUNT` | 2/26/55 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_corpus_hot_tier2_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_WT_MOD_TUNE` | `$ENGINE_PAR_WT_MOD_TUNE` | 2/26/55 | L2 `crates/app/host/tests/ksp_params.rs::ksp_engine_par_init_readback_cases` (`423b91c058`) |
 | `L2` | `kontakt.par.ENGINE_PAR_WT_MOD_TUNE_UNIT` | `$ENGINE_PAR_WT_MOD_TUNE_UNIT` | 1/25/25 | L2 `crates/app/host/tests/ksp_params.rs::ksp_engine_par_init_readback_cases` (`423b91c058`) |
-| `L2` | `kontakt.par.ENGINE_PAR_WT_MOD_TYPE` | `$ENGINE_PAR_WT_MOD_TYPE` | 2/26/80 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`ee594d34d6`) |
+| `L2` | `kontakt.par.ENGINE_PAR_WT_MOD_TYPE` | `$ENGINE_PAR_WT_MOD_TYPE` | 2/26/80 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_phasis_flair_choral_replika_tape_scomp_seq_freak_psydl_vc_wowflutter` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_WT_MOD_WAVE` | `$ENGINE_PAR_WT_MOD_WAVE` | 2/26/30 | L2 `crates/app/host/tests/ksp_params.rs::ksp_engine_par_init_readback_cases` (`423b91c058`) |
 | `L2` | `kontakt.par.ENGINE_PAR_WT_PHASE` | `$ENGINE_PAR_WT_PHASE` | 1/1/5 | L2 `crates/app/host/tests/ksp_params.rs::ksp_engine_par_init_readback_cases` (`423b91c058`) |
-| `L1` | `kontakt.par.ENGINE_PAR_WT_PHASE_RAND` | `$ENGINE_PAR_WT_PHASE_RAND` | 1/1/5 | wired (no L2 receipt) |
+| `L2` | `kontakt.par.ENGINE_PAR_WT_PHASE_RAND` | `$ENGINE_PAR_WT_PHASE_RAND` | 1/1/5 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dynamics_eq_filter_spatial_and_send_engine_pars` (`4f10c20045`) |
 | `L2` | `kontakt.par.ENGINE_PAR_WT_POSITION` | `$ENGINE_PAR_WT_POSITION` | 2/26/55 | L2 `crates/app/host/tests/ksp_params.rs::ksp_engine_par_init_readback_cases` (`423b91c058`) |
 | `L2` | `kontakt.par.ENGINE_PAR_WT_QUALITY` | `$ENGINE_PAR_WT_QUALITY` | — | L2 `crates/app/host/tests/ksp_params.rs::ksp_engine_par_init_readback_cases` (`423b91c058`) |
 
 </details>
 
-<details><summary><b>kontakt.ksp.event_pars</b> — 34 symbols (L0:0 · L1:2 · L2:32 · L3:0 · L4:0)</summary>
+<details><summary><b>kontakt.ksp.event_pars</b> — 34 symbols (L0:0 · L1:0 · L2:34 · L3:0 · L4:0)</summary>
 
 | Tier | ID | Name | Corpus (libs/patches/calls) | Proof Receipt / Disqualifier |
 |---|---|---|---|---|
-| `L1` | `kontakt.evpar.EVENT_PAR_#` | `$EVENT_PAR_#` | — | wired (no L2 receipt) |
+| `L2` | `kontakt.evpar.EVENT_PAR_#` | `$EVENT_PAR_#` | — | L2 `crates/app/host/tests/ksp_callbacks.rs::ksp_event_pars_marks_and_status` (`a5546fd367`) |
 | `L2` | `kontakt.evpar.EVENT_PAR_0` | `$EVENT_PAR_0` | 7/128/2135 | L2 `crates/app/host/tests/ksp_callbacks.rs::ksp_event_pars_marks_and_status` (`a5546fd367`) |
 | `L2` | `kontakt.evpar.EVENT_PAR_1` | `$EVENT_PAR_1` | 6/106/1631 | L2 `crates/app/host/tests/ksp_callbacks.rs::ksp_event_pars_marks_and_status` (`a5546fd367`) |
 | `L2` | `kontakt.evpar.EVENT_PAR_2` | `$EVENT_PAR_2` | 4/51/262 | L2 `crates/app/host/tests/ksp_callbacks.rs::group_names_selected_zones_and_the_event_par_array` (`a5546fd367`) |
@@ -1548,7 +1548,7 @@ Generated automatically by `tools/parity-board.py --ledger` on commit `c5254951e
 | `L2` | `kontakt.evpar.EVENT_PAR_ALLOW_GROUP` | `$EVENT_PAR_ALLOW_GROUP` | 8/121/6166 | L2 `crates/app/host/tests/ksp_callbacks.rs::event_parameter_arrays_hold_group_custom_and_modulation_values` (`a5546fd367`) |
 | `L2` | `kontakt.evpar.EVENT_PAR_CUSTOM` | `$EVENT_PAR_CUSTOM` | — | L2 `crates/app/host/tests/ksp_callbacks.rs::group_names_selected_zones_and_the_event_par_array` (`a5546fd367`) |
 | `L2` | `kontakt.evpar.EVENT_PAR_ID` | `$EVENT_PAR_ID` | — | L2 `crates/app/host/tests/ksp_callbacks.rs::ksp_event_pars_marks_and_status` (`a5546fd367`) |
-| `L1` | `kontakt.evpar.EVENT_PAR_MIDI_BYTE_#` | `$EVENT_PAR_MIDI_BYTE_#` | — | wired (no L2 receipt) |
+| `L2` | `kontakt.evpar.EVENT_PAR_MIDI_BYTE_#` | `$EVENT_PAR_MIDI_BYTE_#` | — | L2 `crates/app/host/tests/ksp_callbacks.rs::wildcard_note_off_ends_note_on_port_b` (`a5546fd367`) |
 | `L2` | `kontakt.evpar.EVENT_PAR_MIDI_BYTE_1` | `$EVENT_PAR_MIDI_BYTE_1` | 1/11/44 | L2 `crates/app/host/tests/ksp_callbacks.rs::wildcard_note_off_ends_note_on_port_b` (`a5546fd367`) |
 | `L2` | `kontakt.evpar.EVENT_PAR_MIDI_BYTE_2` | `$EVENT_PAR_MIDI_BYTE_2` | 1/11/44 | L2 `crates/app/host/tests/ksp_callbacks.rs::ksp_event_pars_marks_and_status` (`a5546fd367`) |
 | `L2` | `kontakt.evpar.EVENT_PAR_MIDI_CHANNEL` | `$EVENT_PAR_MIDI_CHANNEL` | 1/1/77 | L2 `crates/app/host/tests/ksp_callbacks.rs::ksp_event_pars_marks_and_status` (`a5546fd367`) |
@@ -1585,8 +1585,8 @@ Generated automatically by `tools/parity-board.py --ledger` on commit `c5254951e
 | `L2` | `kontakt.looppar.LOOP_PAR_LENGTH` | `$LOOP_PAR_LENGTH` | — | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::a_script_reads_a_zones_sample_status_and_loop` (`688d7d8e2d`) |
 | `L2` | `kontakt.looppar.LOOP_PAR_MODE` | `$LOOP_PAR_MODE` | — | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::a_user_zone_takes_parameters_a_sample_and_a_loop_in_init` (`688d7d8e2d`) |
 | `L2` | `kontakt.looppar.LOOP_PAR_START` | `$LOOP_PAR_START` | — | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::a_script_reads_a_zones_sample_status_and_loop` (`688d7d8e2d`) |
-| `L2` | `kontakt.looppar.LOOP_PAR_TUNING` | `$LOOP_PAR_TUNING` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`ee594d34d6`) |
-| `L2` | `kontakt.looppar.LOOP_PAR_XFADE` | `$LOOP_PAR_XFADE` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`ee594d34d6`) |
+| `L2` | `kontakt.looppar.LOOP_PAR_TUNING` | `$LOOP_PAR_TUNING` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`4f10c20045`) |
+| `L2` | `kontakt.looppar.LOOP_PAR_XFADE` | `$LOOP_PAR_XFADE` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`4f10c20045`) |
 
 </details>
 
@@ -1613,23 +1613,23 @@ Generated automatically by `tools/parity-board.py --ledger` on commit `c5254951e
 
 </details>
 
-<details><summary><b>kontakt.ksp.vars</b> — 72 symbols (L0:0 · L1:2 · L2:70 · L3:0 · L4:0)</summary>
+<details><summary><b>kontakt.ksp.vars</b> — 72 symbols (L0:0 · L1:0 · L2:72 · L3:0 · L4:0)</summary>
 
 | Tier | ID | Name | Corpus (libs/patches/calls) | Proof Receipt / Disqualifier |
 |---|---|---|---|---|
-| `L1` | `kontakt.ksp.var.NI_DND_ITEMS_ARRAY` | `!NI_DND_ITEMS_ARRAY` | — | wired (no L2 receipt) |
+| `L2` | `kontakt.ksp.var.NI_DND_ITEMS_ARRAY` | `!NI_DND_ITEMS_ARRAY` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dnd_items_array_and_midi_vars` (`4f10c20045`) |
 | `L2` | `kontakt.ksp.var.NI_DND_ITEMS_AUDIO` | `!NI_DND_ITEMS_AUDIO` | — | L2 `crates/app/host/tests/ui_and_edit_tab.rs::a_file_dropped_on_a_mouse_area_reaches_its_callback` (`f877594410`) |
-| `L1` | `kontakt.ksp.var.NI_DND_ITEMS_MIDI` | `!NI_DND_ITEMS_MIDI` | — | wired (no L2 receipt) |
+| `L2` | `kontakt.ksp.var.NI_DND_ITEMS_MIDI` | `!NI_DND_ITEMS_MIDI` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dnd_items_array_and_midi_vars` (`4f10c20045`) |
 | `L2` | `kontakt.ksp.var.CC_NUM` | `$CC_NUM` | 10/146/1516 | L2 `crates/app/host/tests/ksp_callbacks.rs::at_pedal_up_a_script_sees_the_keys_it_held_as_up` (`a5546fd367`) |
 | `L2` | `kontakt.ksp.var.CURRENT_SCRIPT_SLOT` | `$CURRENT_SCRIPT_SLOT` | 5/101/384 | L2 `crates/app/host/tests/ksp_callbacks.rs::a_note_played_in_one_slot_passes_the_slots_after_it` (`a5546fd367`) |
 | `L2` | `kontakt.ksp.var.DISTANCE_BAR_START` | `$DISTANCE_BAR_START` | — | L2 `crates/engine/engine/tests/ksp.rs::ksp_live_runtime_vars_reflect_real_midi_transport_and_group_state` (`c2d8e6ddc8`) |
 | `L2` | `kontakt.ksp.var.DURATION_BAR` | `$DURATION_BAR` | — | L2 `crates/app/host/tests/ksp_callbacks.rs::the_transport_starts_the_listener_and_answers_its_queries` (`a5546fd367`) |
-| `L2` | `kontakt.ksp.var.DURATION_EIGHTH` | `$DURATION_EIGHTH` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`ee594d34d6`) |
-| `L2` | `kontakt.ksp.var.DURATION_EIGHTH_TRIPLET` | `$DURATION_EIGHTH_TRIPLET` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`ee594d34d6`) |
-| `L2` | `kontakt.ksp.var.DURATION_QUARTER` | `$DURATION_QUARTER` | 3/5/38 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`ee594d34d6`) |
-| `L2` | `kontakt.ksp.var.DURATION_QUARTER_TRIPLET` | `$DURATION_QUARTER_TRIPLET` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`ee594d34d6`) |
-| `L2` | `kontakt.ksp.var.DURATION_SIXTEENTH` | `$DURATION_SIXTEENTH` | 1/3/3 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`ee594d34d6`) |
-| `L2` | `kontakt.ksp.var.DURATION_SIXTEENTH_TRIPLET` | `$DURATION_SIXTEENTH_TRIPLET` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`ee594d34d6`) |
+| `L2` | `kontakt.ksp.var.DURATION_EIGHTH` | `$DURATION_EIGHTH` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`4f10c20045`) |
+| `L2` | `kontakt.ksp.var.DURATION_EIGHTH_TRIPLET` | `$DURATION_EIGHTH_TRIPLET` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`4f10c20045`) |
+| `L2` | `kontakt.ksp.var.DURATION_QUARTER` | `$DURATION_QUARTER` | 3/5/38 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`4f10c20045`) |
+| `L2` | `kontakt.ksp.var.DURATION_QUARTER_TRIPLET` | `$DURATION_QUARTER_TRIPLET` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`4f10c20045`) |
+| `L2` | `kontakt.ksp.var.DURATION_SIXTEENTH` | `$DURATION_SIXTEENTH` | 1/3/3 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`4f10c20045`) |
+| `L2` | `kontakt.ksp.var.DURATION_SIXTEENTH_TRIPLET` | `$DURATION_SIXTEENTH_TRIPLET` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`4f10c20045`) |
 | `L2` | `kontakt.ksp.var.ENGINE_UPTIME` | `$ENGINE_UPTIME` | 10/142/1773 | L2 `crates/engine/engine/tests/ksp.rs::wait_ticks_tracks_live_bpm_changes_and_wait_zero_does_not_sleep` (`c2d8e6ddc8`) |
 | `L2` | `kontakt.ksp.var.EVENT_ID` | `$EVENT_ID` | 10/158/4190 | L2 `crates/app/host/tests/ksp_callbacks.rs::an_ignored_note_plays_its_child_until_released` (`a5546fd367`) |
 | `L2` | `kontakt.ksp.var.EVENT_NOTE` | `$EVENT_NOTE` | 10/158/31296 | L2 `crates/app/host/tests/ksp_callbacks.rs::an_ignored_note_plays_its_child_until_released` (`a5546fd367`) |
@@ -1647,7 +1647,7 @@ Generated automatically by `tools/parity-board.py --ledger` on commit `c5254951e
 | `L2` | `kontakt.ksp.var.NI_ASYNC_ID` | `$NI_ASYNC_ID` | 5/36/102 | L2 `crates/app/host/tests/ksp_callbacks.rs::an_array_file_named_by_path_loads_in_init` (`a5546fd367`) |
 | `L2` | `kontakt.ksp.var.NI_ASYNC_STR_VALUE` | `$NI_ASYNC_STR_VALUE` | — | L2 `crates/engine/engine/tests/ksp.rs::w4_ksp_commands_math_menu_pers_watch_zones_and_runtime_flags` (`c2d8e6ddc8`) |
 | `L2` | `kontakt.ksp.var.NI_BAR_START_POSITION` | `$NI_BAR_START_POSITION` | — | L2 `crates/engine/engine/tests/ksp.rs::ksp5_mir_key_constants_and_dynamic_bar_start_position` (`c2d8e6ddc8`) |
-| `L2` | `kontakt.ksp.var.NI_BPM` | `$NI_BPM` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`ee594d34d6`) |
+| `L2` | `kontakt.ksp.var.NI_BPM` | `$NI_BPM` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`4f10c20045`) |
 | `L2` | `kontakt.ksp.var.NI_CALLBACK_ID` | `$NI_CALLBACK_ID` | 6/102/10149 | L2 `crates/app/host/tests/ksp_callbacks.rs::stop_wait_ends_the_current_wait_or_every_wait` (`a5546fd367`) |
 | `L2` | `kontakt.ksp.var.NI_CALLBACK_TYPE` | `$NI_CALLBACK_TYPE` | 2/26/169 | L2 `crates/app/host/tests/ksp_callbacks.rs::moving_a_control_runs_ui_controls_then_its_ui_control` (`a5546fd367`) |
 | `L2` | `kontakt.ksp.var.NI_CONTROL_PAR_IDX` | `$NI_CONTROL_PAR_IDX` | 1/25/2979 | L2 `crates/app/host/tests/ksp_callbacks.rs::a_table_click_sets_its_cell_and_names_it` (`a5546fd367`) |
@@ -1655,26 +1655,26 @@ Generated automatically by `tools/parity-board.py --ledger` on commit `c5254951e
 | `L2` | `kontakt.ksp.var.NI_DATE_MONTH` | `$NI_DATE_MONTH` | — | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::the_date_and_time_variables_read_the_clock` (`688d7d8e2d`) |
 | `L2` | `kontakt.ksp.var.NI_DATE_YEAR` | `$NI_DATE_YEAR` | — | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::the_date_and_time_variables_read_the_clock` (`688d7d8e2d`) |
 | `L2` | `kontakt.ksp.var.NI_DB3_DATABASE_DIR` | `$NI_DB3_DATABASE_DIR` | — | L2 `crates/engine/engine/tests/ksp.rs::w4_ksp_vars_perfview_async_str_db3_root_panel_sqlite` (`c2d8e6ddc8`) |
-| `L2` | `kontakt.ksp.var.NI_MOUSE_EVENT_TYPE` | `$NI_MOUSE_EVENT_TYPE` | — | L2 `crates/app/host/tests/ui_and_edit_tab.rs::a_file_dropped_on_a_mouse_area_reaches_its_callback` (`f877594410`) |
+| `L2` | `kontakt.ksp.var.NI_MOUSE_EVENT_TYPE` | `$NI_MOUSE_EVENT_TYPE` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_dnd_items_array_and_midi_vars` (`4f10c20045`) |
 | `L2` | `kontakt.ksp.var.NI_MOUSE_OVER_CONTROL` | `$NI_MOUSE_OVER_CONTROL` | — | L2 `crates/app/host/tests/ui_and_edit_tab.rs::a_file_dropped_on_a_mouse_area_reaches_its_callback` (`f877594410`) |
 | `L2` | `kontakt.ksp.var.NI_ROOT_PANEL` | `$NI_ROOT_PANEL` | — | L2 `crates/engine/engine/tests/ksp.rs::w4_ksp_vars_perfview_async_str_db3_root_panel_sqlite` (`c2d8e6ddc8`) |
 | `L2` | `kontakt.ksp.var.NI_SIGNAL_TYPE` | `$NI_SIGNAL_TYPE` | 7/127/310 | L2 `crates/app/host/tests/ksp_callbacks.rs::a_listener_timer_runs_its_callback` (`a5546fd367`) |
 | `L2` | `kontakt.ksp.var.NI_SONG_POSITION` | `$NI_SONG_POSITION` | 3/50/82 | L2 `crates/app/host/tests/ksp_callbacks.rs::the_transport_starts_the_listener_and_answers_its_queries` (`a5546fd367`) |
 | `L2` | `kontakt.ksp.var.NI_SQLITE_PATH` | `$NI_SQLITE_PATH` | — | L2 `crates/engine/engine/tests/ksp.rs::w4_ksp_vars_perfview_async_str_db3_root_panel_sqlite` (`c2d8e6ddc8`) |
-| `L2` | `kontakt.ksp.var.NI_TEMPO` | `$NI_TEMPO` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`ee594d34d6`) |
+| `L2` | `kontakt.ksp.var.NI_TEMPO` | `$NI_TEMPO` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`4f10c20045`) |
 | `L2` | `kontakt.ksp.var.NI_TIME_HOUR` | `$NI_TIME_HOUR` | — | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::the_date_and_time_variables_read_the_clock` (`688d7d8e2d`) |
 | `L2` | `kontakt.ksp.var.NI_TIME_MINUTE` | `$NI_TIME_MINUTE` | — | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::the_date_and_time_variables_read_the_clock` (`688d7d8e2d`) |
 | `L2` | `kontakt.ksp.var.NI_TIME_SECOND` | `$NI_TIME_SECOND` | — | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::the_date_and_time_variables_read_the_clock` (`688d7d8e2d`) |
 | `L2` | `kontakt.ksp.var.NI_TRANSPORT_RUNNING` | `$NI_TRANSPORT_RUNNING` | 3/26/196 | L2 `crates/app/host/tests/ksp_callbacks.rs::the_transport_starts_the_listener_and_answers_its_queries` (`a5546fd367`) |
 | `L2` | `kontakt.ksp.var.NI_UI_ID` | `$NI_UI_ID` | 1/11/334 | L2 `crates/app/host/tests/ksp_callbacks.rs::moving_a_control_runs_ui_controls_then_its_ui_control` (`a5546fd367`) |
-| `L2` | `kontakt.ksp.var.NOTE_HELD` | `$NOTE_HELD` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`ee594d34d6`) |
+| `L2` | `kontakt.ksp.var.NOTE_HELD` | `$NOTE_HELD` | 1/1/1 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`4f10c20045`) |
 | `L2` | `kontakt.ksp.var.NUM_GROUPS` | `$NUM_GROUPS` | 10/138/81649 | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::the_date_and_time_variables_read_the_clock` (`688d7d8e2d`) |
 | `L2` | `kontakt.ksp.var.NUM_OUTPUT_CHANNELS` | `$NUM_OUTPUT_CHANNELS` | 7/133/768 | L2 `crates/app/host/tests/ksp_callbacks.rs::ksp_init_and_callback_message_cases` (`a5546fd367`) |
-| `L2` | `kontakt.ksp.var.NUM_ZONES` | `$NUM_ZONES` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`ee594d34d6`) |
+| `L2` | `kontakt.ksp.var.NUM_ZONES` | `$NUM_ZONES` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`4f10c20045`) |
 | `L2` | `kontakt.ksp.var.PITCH_BEND` | `$PITCH_BEND` | — | L2 `crates/engine/engine/tests/ksp.rs::ksp_live_runtime_vars_reflect_real_midi_transport_and_group_state` (`c2d8e6ddc8`) |
-| `L2` | `kontakt.ksp.var.PLAYED_VOICES_INST` | `$PLAYED_VOICES_INST` | 3/27/57 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`ee594d34d6`) |
-| `L2` | `kontakt.ksp.var.PLAYED_VOICES_TOTAL` | `$PLAYED_VOICES_TOTAL` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`ee594d34d6`) |
-| `L2` | `kontakt.ksp.var.POLY_AT_NUM` | `$POLY_AT_NUM` | 1/25/412 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_on_poly_at_change_velo_find_group_and_find_target` (`ee594d34d6`) |
+| `L2` | `kontakt.ksp.var.PLAYED_VOICES_INST` | `$PLAYED_VOICES_INST` | 3/27/57 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`4f10c20045`) |
+| `L2` | `kontakt.ksp.var.PLAYED_VOICES_TOTAL` | `$PLAYED_VOICES_TOTAL` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`4f10c20045`) |
+| `L2` | `kontakt.ksp.var.POLY_AT_NUM` | `$POLY_AT_NUM` | 1/25/412 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_on_poly_at_change_velo_find_group_and_find_target` (`4f10c20045`) |
 | `L2` | `kontakt.ksp.var.RPN_ADDRESS` | `$RPN_ADDRESS` | 1/17/394 | L2 `crates/app/host/tests/ksp_callbacks.rs::rpn_and_nrpn_run_on_the_data_entry_lsb` (`a5546fd367`) |
 | `L2` | `kontakt.ksp.var.RPN_VALUE` | `$RPN_VALUE` | 1/17/202 | L2 `crates/app/host/tests/ksp_callbacks.rs::rpn_and_nrpn_run_on_the_data_entry_lsb` (`a5546fd367`) |
 | `L2` | `kontakt.ksp.var.SIGNATURE_DENOM` | `$SIGNATURE_DENOM` | 1/1/11 | L2 `crates/app/host/tests/ksp_callbacks.rs::the_transport_starts_the_listener_and_answers_its_queries` (`a5546fd367`) |
@@ -1683,12 +1683,12 @@ Generated automatically by `tools/parity-board.py --ledger` on commit `c5254951e
 | `L2` | `kontakt.ksp.var.CC_TOUCHED` | `%CC_TOUCHED` | 2/28/33 | L2 `crates/app/host/tests/ksp_callbacks.rs::ksp_init_and_callback_message_cases` (`a5546fd367`) |
 | `L2` | `kontakt.ksp.var.EVENT_PAR` | `%EVENT_PAR` | 3/29/615 | L2 `crates/app/host/tests/ksp_callbacks.rs::group_names_selected_zones_and_the_event_par_array` (`a5546fd367`) |
 | `L2` | `kontakt.ksp.var.GROUPS_AFFECTED` | `%GROUPS_AFFECTED` | — | L2 `crates/engine/engine/tests/ksp.rs::ksp_live_runtime_vars_reflect_real_midi_transport_and_group_state` (`c2d8e6ddc8`) |
-| `L2` | `kontakt.ksp.var.GROUPS_SELECTED` | `%GROUPS_SELECTED` | 3/75/1229 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`ee594d34d6`) |
+| `L2` | `kontakt.ksp.var.GROUPS_SELECTED` | `%GROUPS_SELECTED` | 3/75/1229 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`4f10c20045`) |
 | `L2` | `kontakt.ksp.var.KEY_DOWN` | `%KEY_DOWN` | 8/122/6991 | L2 `crates/app/host/tests/ksp_callbacks.rs::at_pedal_up_a_script_sees_the_keys_it_held_as_up` (`a5546fd367`) |
 | `L2` | `kontakt.ksp.var.KEY_DOWN_OCT` | `%KEY_DOWN_OCT` | — | L2 `crates/engine/engine/tests/ksp.rs::ksp_live_runtime_vars_reflect_real_midi_transport_and_group_state` (`c2d8e6ddc8`) |
 | `L2` | `kontakt.ksp.var.NI_USER_ZONE_IDS` | `%NI_USER_ZONE_IDS` | — | L2 `crates/app/host/tests/ksp_objects_and_recall.rs::a_user_zone_takes_parameters_a_sample_and_a_loop_in_init` (`688d7d8e2d`) |
-| `L2` | `kontakt.ksp.var.NOTE_DURATION` | `%NOTE_DURATION` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`ee594d34d6`) |
-| `L2` | `kontakt.ksp.var.POLY_AT` | `%POLY_AT` | 1/25/179 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_on_poly_at_change_velo_find_group_and_find_target` (`ee594d34d6`) |
+| `L2` | `kontakt.ksp.var.NOTE_DURATION` | `%NOTE_DURATION` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_ksp_commands_keyrange_ui_pgs_mf_loop_pars_and_vars` (`4f10c20045`) |
+| `L2` | `kontakt.ksp.var.POLY_AT` | `%POLY_AT` | 1/25/179 | L2 `crates/app/host/tests/parity_l2_proofs.rs::kontakt_l2_on_poly_at_change_velo_find_group_and_find_target` (`4f10c20045`) |
 
 </details>
 
@@ -2102,7 +2102,7 @@ Generated automatically by `tools/parity-board.py --ledger` on commit `c5254951e
 | `L2` | `uvi.lua.fn.saveMidi` | `saveMidi` | — | L2 `crates/app/host/tests/uvi_lua_rack.rs::w3_owner_qualified_uvi_lua_classes_complete_behavioral_proof` (`0287fce2c6`) |
 | `L2` | `uvi.lua.fn.saveState` | `saveState` | 25/25/25 | L2 `crates/app/host/tests/rack_state_and_presets.rs::a_script_preset_saved_to_disk_loads_after_a_reload` (`3f7d5d6236`) |
 | `L2` | `uvi.lua.fn.saveTextData` | `saveTextData` | — | L2 `crates/app/host/tests/uvi_lua_rack.rs::w3_owner_qualified_uvi_lua_classes_complete_behavioral_proof` (`0287fce2c6`) |
-| `L2` | `uvi.lua.fn.sendScriptModulation` | `sendScriptModulation` | 26/26/1561 | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_script_event_modulation_drives_live_pitch` (`ee594d34d6`) |
+| `L2` | `uvi.lua.fn.sendScriptModulation` | `sendScriptModulation` | 26/26/1561 | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_script_event_modulation_drives_live_pitch` (`4f10c20045`) |
 | `L2` | `uvi.lua.fn.sendScriptModulation2` | `sendScriptModulation2` | 25/25/368 | L2 `crates/app/host/tests/uvi_lua_core.rs::a_script_modulation_ramps_to_its_value` (`d4b884578e`) |
 | `L2` | `uvi.lua.fn.setBackground` | `setBackground` | 25/25/25 | L2 `crates/app/host/tests/uvi_lua_rack.rs::l2_all_remaining_timing_voice_midi_key_and_purge_globals` (`0287fce2c6`) |
 | `L2` | `uvi.lua.fn.setBackgroundColour` | `setBackgroundColour` | 1/1/1 | L2 `crates/app/host/tests/uvi_lua_rack.rs::l2_all_remaining_timing_voice_midi_key_and_purge_globals` (`0287fce2c6`) |
@@ -2124,18 +2124,18 @@ Generated automatically by `tools/parity-board.py --ledger` on commit `c5254951e
 
 | Tier | ID | Name | Corpus (libs/patches/calls) | Proof Receipt / Disqualifier |
 |---|---|---|---|---|
-| `L2` | `uvi.xml.elem.AHD` | `AHD` | 1/124/496 | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_ahd_amp_envelope_and_no_double_application` (`ee594d34d6`) |
+| `L2` | `uvi.xml.elem.AHD` | `AHD` | 1/124/496 | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_ahd_amp_envelope_and_no_double_application` (`4f10c20045`) |
 | `L2` | `uvi.xml.elem.ARP4023` | `ARP4023` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_filters_and_eqs_all_28_render_audibly_through_engine` (`2cdb18ee26`) |
 | `L2` | `uvi.xml.elem.Additive` | `Additive` | — | L2 `crates/format/uvi/tests/w5_uvi_oscillators_parity.rs::uvi_synth_and_part_containers_l2_audio_parity` (`e1f085f180`) |
-| `L2` | `uvi.xml.elem.AnalogADSR` | `AnalogADSR` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_analog_adsr_multi_envelope_and_data_envelope` (`ee594d34d6`) |
+| `L2` | `uvi.xml.elem.AnalogADSR` | `AnalogADSR` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_analog_adsr_multi_envelope_and_data_envelope` (`4f10c20045`) |
 | `L2` | `uvi.xml.elem.AnalogChorus` | `AnalogChorus` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_delays_reverbs_modulation_and_spatial_all_32_render_audibly_through_engine` (`2cdb18ee26`) |
 | `L2` | `uvi.xml.elem.AnalogFlanger` | `AnalogFlanger` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_delays_reverbs_modulation_and_spatial_all_32_render_audibly_through_engine` (`2cdb18ee26`) |
-| `L2` | `uvi.xml.elem.Arpeggiator` | `Arpeggiator` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_organ_fm_oscillator_attack_decay_env_arpeggiator_and_midi_out` (`ee594d34d6`) |
-| `L2` | `uvi.xml.elem.AttackDecayEnv` | `AttackDecayEnv` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_organ_fm_oscillator_attack_decay_env_arpeggiator_and_midi_out` (`ee594d34d6`) |
-| `L2` | `uvi.xml.elem.AutoWah` | `AutoWah` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_autowah_ringmod_microtuner_and_midiplayer` (`ee594d34d6`) |
+| `L2` | `uvi.xml.elem.Arpeggiator` | `Arpeggiator` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_organ_fm_oscillator_attack_decay_env_arpeggiator_and_midi_out` (`4f10c20045`) |
+| `L2` | `uvi.xml.elem.AttackDecayEnv` | `AttackDecayEnv` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_organ_fm_oscillator_attack_decay_env_arpeggiator_and_midi_out` (`4f10c20045`) |
+| `L2` | `uvi.xml.elem.AutoWah` | `AutoWah` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_autowah_ringmod_microtuner_and_midiplayer` (`4f10c20045`) |
 | `L2` | `uvi.xml.elem.Autopan` | `Autopan` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_delays_reverbs_modulation_and_spatial_all_32_render_audibly_through_engine` (`2cdb18ee26`) |
-| `L2` | `uvi.xml.elem.AuxEffect` | `AuxEffect` | 26/164/1700 | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_flanger_phasor_and_effect_rack` (`ee594d34d6`) |
-| `L2` | `uvi.xml.elem.BassDrumOscillator` | `BassDrumOscillator` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_drum_bassdrum_and_minblep_stack` (`ee594d34d6`) |
+| `L2` | `uvi.xml.elem.AuxEffect` | `AuxEffect` | 26/164/1700 | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_flanger_phasor_and_effect_rack` (`4f10c20045`) |
+| `L2` | `uvi.xml.elem.BassDrumOscillator` | `BassDrumOscillator` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_drum_bassdrum_and_minblep_stack` (`4f10c20045`) |
 | `L2` | `uvi.xml.elem.BeatRepeat` | `BeatRepeat` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_pitch_spectral_and_creative_all_9_render_audibly_through_engine` (`2cdb18ee26`) |
 | `L2` | `uvi.xml.elem.BigMuffTone` | `BigMuffTone` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_filters_and_eqs_all_28_render_audibly_through_engine` (`2cdb18ee26`) |
 | `L2` | `uvi.xml.elem.BiquadFilter` | `BiquadFilter` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_filters_and_eqs_all_28_render_audibly_through_engine` (`2cdb18ee26`) |
@@ -2146,57 +2146,57 @@ Generated automatically by `tools/parity-board.py --ledger` on commit `c5254951e
 | `L2` | `uvi.xml.elem.BrickwallFilter` | `BrickwallFilter` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_filters_and_eqs_all_28_render_audibly_through_engine` (`2cdb18ee26`) |
 | `L2` | `uvi.xml.elem.BrickwallLimiter` | `BrickwallLimiter` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_dynamics_mastering_and_analyzers_all_17_render_through_engine` (`2cdb18ee26`) |
 | `L2` | `uvi.xml.elem.BuchlaOscillator` | `BuchlaOscillator` | — | L2 `crates/format/uvi/tests/w5_uvi_oscillators_parity.rs::uvi_oscillators_hostile_extreme_params_zero_nan_and_honest_unmodelled_diagnostics` (`e1f085f180`) |
-| `L2` | `uvi.xml.elem.BusRouter` | `BusRouter` | 26/164/201652 | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_bus_router_onepole_xpander_gainmatrix_waveshaper_trackdelay_feedback_digitaleq` (`ee594d34d6`) |
+| `L2` | `uvi.xml.elem.BusRouter` | `BusRouter` | 26/164/201652 | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_bus_router_onepole_xpander_gainmatrix_waveshaper_trackdelay_feedback_digitaleq` (`4f10c20045`) |
 | `L2` | `uvi.xml.elem.Buzz` | `Buzz` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_drives_amps_and_lofi_all_16_render_audibly_through_engine` (`2cdb18ee26`) |
 | `L2` | `uvi.xml.elem.Chorus` | `Chorus` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_delays_reverbs_modulation_and_spatial_all_32_render_audibly_through_engine` (`2cdb18ee26`) |
 | `L2` | `uvi.xml.elem.ChorusBBD` | `ChorusBBD` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_delays_reverbs_modulation_and_spatial_all_32_render_audibly_through_engine` (`2cdb18ee26`) |
-| `L2` | `uvi.xml.elem.CombFilter` | `CombFilter` | 1/124/48236 | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_comb_filter_resonance_and_mode_polarity` (`ee594d34d6`) |
+| `L2` | `uvi.xml.elem.CombFilter` | `CombFilter` | 1/124/48236 | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_comb_filter_resonance_and_mode_polarity` (`4f10c20045`) |
 | `L2` | `uvi.xml.elem.CompExp` | `CompExp` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_dynamics_mastering_and_analyzers_all_17_render_through_engine` (`2cdb18ee26`) |
 | `L2` | `uvi.xml.elem.Compressor` | `Compressor` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_dynamics_mastering_and_analyzers_all_17_render_through_engine` (`2cdb18ee26`) |
-| `L2` | `uvi.xml.elem.ConstantModulation` | `ConstantModulation` | 26/164/539 | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_gain_three_band_shelves_and_constant_modulation` (`ee594d34d6`) |
-| `L2` | `uvi.xml.elem.Convolver` | `Convolver` | 25/40/376 | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_convolver_real_ir_convolution_echo` (`ee594d34d6`) |
+| `L2` | `uvi.xml.elem.ConstantModulation` | `ConstantModulation` | 26/164/539 | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_gain_three_band_shelves_and_constant_modulation` (`4f10c20045`) |
+| `L2` | `uvi.xml.elem.Convolver` | `Convolver` | 25/40/376 | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_convolver_real_ir_convolution_echo` (`4f10c20045`) |
 | `L2` | `uvi.xml.elem.CrossOverFilter` | `CrossOverFilter` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_filters_and_eqs_all_28_render_audibly_through_engine` (`2cdb18ee26`) |
 | `L2` | `uvi.xml.elem.CrossPhaser` | `CrossPhaser` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_delays_reverbs_modulation_and_spatial_all_32_render_audibly_through_engine` (`2cdb18ee26`) |
 | `L2` | `uvi.xml.elem.DAHDSR` | `DAHDSR` | 1/124/992 | L2 `crates/app/host/tests/uvi_lua_rack.rs::w3_run_spawned_coroutines_wake_on_note_release_without_10_minute_hang` (`0287fce2c6`) |
-| `L2` | `uvi.xml.elem.DataEnvelope` | `DataEnvelope` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_analog_adsr_multi_envelope_and_data_envelope` (`ee594d34d6`) |
+| `L2` | `uvi.xml.elem.DataEnvelope` | `DataEnvelope` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_analog_adsr_multi_envelope_and_data_envelope` (`4f10c20045`) |
 | `L2` | `uvi.xml.elem.DelayBBD` | `DelayBBD` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_delays_reverbs_modulation_and_spatial_all_32_render_audibly_through_engine` (`2cdb18ee26`) |
 | `L2` | `uvi.xml.elem.DelayedReverb` | `DelayedReverb` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_delays_reverbs_modulation_and_spatial_all_32_render_audibly_through_engine` (`2cdb18ee26`) |
 | `L2` | `uvi.xml.elem.DiffuseDelay` | `DiffuseDelay` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_delays_reverbs_modulation_and_spatial_all_32_render_audibly_through_engine` (`2cdb18ee26`) |
 | `L2` | `uvi.xml.elem.DiffuseDelayNested` | `DiffuseDelayNested` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_delays_reverbs_modulation_and_spatial_all_32_render_audibly_through_engine` (`2cdb18ee26`) |
 | `L2` | `uvi.xml.elem.Diffusion` | `Diffusion` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_delays_reverbs_modulation_and_spatial_all_32_render_audibly_through_engine` (`2cdb18ee26`) |
-| `L2` | `uvi.xml.elem.DigitalEq` | `DigitalEq` | 25/40/80 | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_bus_router_onepole_xpander_gainmatrix_waveshaper_trackdelay_feedback_digitaleq` (`ee594d34d6`) |
+| `L2` | `uvi.xml.elem.DigitalEq` | `DigitalEq` | 25/40/80 | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_bus_router_onepole_xpander_gainmatrix_waveshaper_trackdelay_feedback_digitaleq` (`4f10c20045`) |
 | `L2` | `uvi.xml.elem.DigitalFilter` | `DigitalFilter` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_filters_and_eqs_all_28_render_audibly_through_engine` (`2cdb18ee26`) |
-| `L2` | `uvi.xml.elem.DiodeClipper` | `DiodeClipper` | 1/124/124 | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_diode_clipper_dual_delay_and_maximizer` (`ee594d34d6`) |
+| `L2` | `uvi.xml.elem.DiodeClipper` | `DiodeClipper` | 1/124/124 | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_diode_clipper_dual_delay_and_maximizer` (`4f10c20045`) |
 | `L2` | `uvi.xml.elem.Dispersor` | `Dispersor` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_delays_reverbs_modulation_and_spatial_all_32_render_audibly_through_engine` (`2cdb18ee26`) |
 | `L2` | `uvi.xml.elem.DoubleDrive` | `DoubleDrive` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_drives_amps_and_lofi_all_16_render_audibly_through_engine` (`2cdb18ee26`) |
 | `L2` | `uvi.xml.elem.Drive` | `Drive` | 1/124/124 | L2 `crates/format/uvi/tests/w5_uvi_oscillators_parity.rs::uvi_synth_and_part_containers_l2_audio_parity` (`e1f085f180`) |
-| `L2` | `uvi.xml.elem.DrumOscillator` | `DrumOscillator` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_drum_bassdrum_and_minblep_stack` (`ee594d34d6`) |
-| `L2` | `uvi.xml.elem.Drunk` | `Drunk` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_drunk_parametric_lfo_voice_mod_std_and_interp_random` (`ee594d34d6`) |
-| `L2` | `uvi.xml.elem.DualDelay` | `DualDelay` | 1/124/124 | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_diode_clipper_dual_delay_and_maximizer` (`ee594d34d6`) |
+| `L2` | `uvi.xml.elem.DrumOscillator` | `DrumOscillator` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_drum_bassdrum_and_minblep_stack` (`4f10c20045`) |
+| `L2` | `uvi.xml.elem.Drunk` | `Drunk` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_drunk_parametric_lfo_voice_mod_std_and_interp_random` (`4f10c20045`) |
+| `L2` | `uvi.xml.elem.DualDelay` | `DualDelay` | 1/124/124 | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_diode_clipper_dual_delay_and_maximizer` (`4f10c20045`) |
 | `L2` | `uvi.xml.elem.DualDelayX` | `DualDelayX` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_delays_reverbs_modulation_and_spatial_all_32_render_audibly_through_engine` (`2cdb18ee26`) |
-| `L2` | `uvi.xml.elem.EffectRack` | `EffectRack` | 25/40/440 | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_flanger_phasor_and_effect_rack` (`ee594d34d6`) |
+| `L2` | `uvi.xml.elem.EffectRack` | `EffectRack` | 25/40/440 | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_flanger_phasor_and_effect_rack` (`4f10c20045`) |
 | `L2` | `uvi.xml.elem.Engine` | `Engine` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_engine_root_element_parses_tune_and_bypass_cleanly` (`2cdb18ee26`) |
 | `L2` | `uvi.xml.elem.Ensemble` | `Ensemble` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_delays_reverbs_modulation_and_spatial_all_32_render_audibly_through_engine` (`2cdb18ee26`) |
 | `L2` | `uvi.xml.elem.Exciter` | `Exciter` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_drives_amps_and_lofi_all_16_render_audibly_through_engine` (`2cdb18ee26`) |
 | `L2` | `uvi.xml.elem.FETCompressor` | `FETCompressor` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_dynamics_mastering_and_analyzers_all_17_render_through_engine` (`2cdb18ee26`) |
 | `L2` | `uvi.xml.elem.FatDelay` | `FatDelay` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_delays_reverbs_modulation_and_spatial_all_32_render_audibly_through_engine` (`2cdb18ee26`) |
 | `L2` | `uvi.xml.elem.FeedbackCompressor` | `FeedbackCompressor` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_dynamics_mastering_and_analyzers_all_17_render_through_engine` (`2cdb18ee26`) |
-| `L2` | `uvi.xml.elem.FeedbackMachine` | `FeedbackMachine` | 1/124/124 | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_bus_router_onepole_xpander_gainmatrix_waveshaper_trackdelay_feedback_digitaleq` (`ee594d34d6`) |
+| `L2` | `uvi.xml.elem.FeedbackMachine` | `FeedbackMachine` | 1/124/124 | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_bus_router_onepole_xpander_gainmatrix_waveshaper_trackdelay_feedback_digitaleq` (`4f10c20045`) |
 | `L2` | `uvi.xml.elem.FeedforwardCompressor` | `FeedforwardCompressor` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_dynamics_mastering_and_analyzers_all_17_render_through_engine` (`2cdb18ee26`) |
 | `L2` | `uvi.xml.elem.FilteredReverb` | `FilteredReverb` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_delays_reverbs_modulation_and_spatial_all_32_render_audibly_through_engine` (`2cdb18ee26`) |
-| `L2` | `uvi.xml.elem.Flanger` | `Flanger` | 1/124/496 | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_flanger_phasor_and_effect_rack` (`ee594d34d6`) |
+| `L2` | `uvi.xml.elem.Flanger` | `Flanger` | 1/124/496 | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_flanger_phasor_and_effect_rack` (`4f10c20045`) |
 | `L2` | `uvi.xml.elem.FmExplorerOscillator` | `FmExplorerOscillator` | — | L2 `crates/format/uvi/tests/w5_uvi_oscillators_parity.rs::uvi_oscillators_hostile_extreme_params_zero_nan_and_honest_unmodelled_diagnostics` (`e1f085f180`) |
-| `L2` | `uvi.xml.elem.FmOscillator` | `FmOscillator` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_organ_fm_oscillator_attack_decay_env_arpeggiator_and_midi_out` (`ee594d34d6`) |
+| `L2` | `uvi.xml.elem.FmOscillator` | `FmOscillator` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_organ_fm_oscillator_attack_decay_env_arpeggiator_and_midi_out` (`4f10c20045`) |
 | `L2` | `uvi.xml.elem.FormantCrusher` | `FormantCrusher` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_filters_and_eqs_all_28_render_audibly_through_engine` (`2cdb18ee26`) |
 | `L2` | `uvi.xml.elem.FreqShifter` | `FreqShifter` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_pitch_spectral_and_creative_all_9_render_audibly_through_engine` (`2cdb18ee26`) |
 | `L2` | `uvi.xml.elem.FxDelay` | `FxDelay` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_delays_reverbs_modulation_and_spatial_all_32_render_audibly_through_engine` (`2cdb18ee26`) |
 | `L2` | `uvi.xml.elem.FxFilter` | `FxFilter` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_filters_and_eqs_all_28_render_audibly_through_engine` (`2cdb18ee26`) |
-| `L2` | `uvi.xml.elem.Gain` | `Gain` | 26/164/1112 | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_gain_three_band_shelves_and_constant_modulation` (`ee594d34d6`) |
-| `L2` | `uvi.xml.elem.GainMatrix` | `GainMatrix` | 25/40/6180 | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_bus_router_onepole_xpander_gainmatrix_waveshaper_trackdelay_feedback_digitaleq` (`ee594d34d6`) |
+| `L2` | `uvi.xml.elem.Gain` | `Gain` | 26/164/1112 | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_gain_three_band_shelves_and_constant_modulation` (`4f10c20045`) |
+| `L2` | `uvi.xml.elem.GainMatrix` | `GainMatrix` | 25/40/6180 | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_bus_router_onepole_xpander_gainmatrix_waveshaper_trackdelay_feedback_digitaleq` (`4f10c20045`) |
 | `L2` | `uvi.xml.elem.GarageFuzz` | `GarageFuzz` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_drives_amps_and_lofi_all_16_render_audibly_through_engine` (`2cdb18ee26`) |
 | `L2` | `uvi.xml.elem.Gate` | `Gate` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_dynamics_mastering_and_analyzers_all_17_render_through_engine` (`2cdb18ee26`) |
 | `L2` | `uvi.xml.elem.GateReverb` | `GateReverb` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_delays_reverbs_modulation_and_spatial_all_32_render_audibly_through_engine` (`2cdb18ee26`) |
-| `L2` | `uvi.xml.elem.GranularOscillator` | `GranularOscillator` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_granular_multigrain_and_new_granular_oscillators` (`ee594d34d6`) |
+| `L2` | `uvi.xml.elem.GranularOscillator` | `GranularOscillator` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_granular_multigrain_and_new_granular_oscillators` (`4f10c20045`) |
 | `L2` | `uvi.xml.elem.Granulizer` | `Granulizer` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_pitch_spectral_and_creative_all_9_render_audibly_through_engine` (`2cdb18ee26`) |
 | `L2` | `uvi.xml.elem.HarmonicResonators` | `HarmonicResonators` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_pitch_spectral_and_creative_all_9_render_audibly_through_engine` (`2cdb18ee26`) |
 | `L2` | `uvi.xml.elem.HarmonicResonatorsOscillator` | `HarmonicResonatorsOscillator` | — | L2 `crates/format/uvi/tests/w5_uvi_oscillators_parity.rs::uvi_oscillators_hostile_extreme_params_zero_nan_and_honest_unmodelled_diagnostics` (`e1f085f180`) |
@@ -2204,43 +2204,43 @@ Generated automatically by `tools/parity-board.py --ledger` on commit `c5254951e
 | `L2` | `uvi.xml.elem.HighpassFilterRL` | `HighpassFilterRL` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_filters_and_eqs_all_28_render_audibly_through_engine` (`2cdb18ee26`) |
 | `L2` | `uvi.xml.elem.HyperSaw` | `HyperSaw` | — | L2 `crates/format/uvi/tests/w5_uvi_oscillators_parity.rs::uvi_synth_and_part_containers_l2_audio_parity` (`e1f085f180`) |
 | `L2` | `uvi.xml.elem.IIRLFOFilter` | `IIRLFOFilter` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_filters_and_eqs_all_28_render_audibly_through_engine` (`2cdb18ee26`) |
-| `L2` | `uvi.xml.elem.InterpolationRandom` | `InterpolationRandom` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_drunk_parametric_lfo_voice_mod_std_and_interp_random` (`ee594d34d6`) |
+| `L2` | `uvi.xml.elem.InterpolationRandom` | `InterpolationRandom` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_drunk_parametric_lfo_voice_mod_std_and_interp_random` (`4f10c20045`) |
 | `L2` | `uvi.xml.elem.JCMAmp` | `JCMAmp` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_drives_amps_and_lofi_all_16_render_audibly_through_engine` (`2cdb18ee26`) |
 | `L2` | `uvi.xml.elem.Keygroup` | `Keygroup` | 26/164/55212 | L2 `crates/app/host/tests/formats.rs::fresh_machine_scans_mixed_uvi_banks_and_renders_real_audio` (`ff8ee6eef6`) |
 | `L2` | `uvi.xml.elem.LA2A` | `LA2A` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_dynamics_mastering_and_analyzers_all_17_render_through_engine` (`2cdb18ee26`) |
-| `L2` | `uvi.xml.elem.LFO` | `LFO` | 26/164/235 | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_lfo_and_multi_lfo_pitch_modulation` (`ee594d34d6`) |
+| `L2` | `uvi.xml.elem.LFO` | `LFO` | 26/164/235 | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_lfo_and_multi_lfo_pitch_modulation` (`4f10c20045`) |
 | `L2` | `uvi.xml.elem.Layer` | `Layer` | 26/164/616 | L2 `crates/app/host/tests/formats.rs::fresh_machine_scans_mixed_uvi_banks_and_renders_real_audio` (`ff8ee6eef6`) |
 | `L2` | `uvi.xml.elem.Limiter` | `Limiter` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_dynamics_mastering_and_analyzers_all_17_render_through_engine` (`2cdb18ee26`) |
-| `L2` | `uvi.xml.elem.LoopLabOscillator` | `LoopLabOscillator` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_sample_mapping_time_pitch_phase_vocoder_and_looplab` (`ee594d34d6`) |
+| `L2` | `uvi.xml.elem.LoopLabOscillator` | `LoopLabOscillator` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_sample_mapping_time_pitch_phase_vocoder_and_looplab` (`4f10c20045`) |
 | `L2` | `uvi.xml.elem.LoudnessMeter` | `LoudnessMeter` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_dynamics_mastering_and_analyzers_all_17_render_through_engine` (`2cdb18ee26`) |
 | `L2` | `uvi.xml.elem.LowpassGateFX` | `LowpassGateFX` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_filters_and_eqs_all_28_render_audibly_through_engine` (`2cdb18ee26`) |
-| `L2` | `uvi.xml.elem.MS20` | `MS20` | 1/124/48112 | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_ms20_cutoff_and_morph_spectral_delta` (`ee594d34d6`) |
+| `L2` | `uvi.xml.elem.MS20` | `MS20` | 1/124/48112 | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_ms20_cutoff_and_morph_spectral_delta` (`4f10c20045`) |
 | `L2` | `uvi.xml.elem.MS20Dual` | `MS20Dual` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_filters_and_eqs_all_28_render_audibly_through_engine` (`2cdb18ee26`) |
-| `L2` | `uvi.xml.elem.Maximizer` | `Maximizer` | 1/124/124 | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_diode_clipper_dual_delay_and_maximizer` (`ee594d34d6`) |
-| `L2` | `uvi.xml.elem.MicroTuner` | `MicroTuner` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_autowah_ringmod_microtuner_and_midiplayer` (`ee594d34d6`) |
-| `L2` | `uvi.xml.elem.MidiOut` | `MidiOut` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_organ_fm_oscillator_attack_decay_env_arpeggiator_and_midi_out` (`ee594d34d6`) |
-| `L2` | `uvi.xml.elem.MidiPlayer` | `MidiPlayer` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_autowah_ringmod_microtuner_and_midiplayer` (`ee594d34d6`) |
+| `L2` | `uvi.xml.elem.Maximizer` | `Maximizer` | 1/124/124 | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_diode_clipper_dual_delay_and_maximizer` (`4f10c20045`) |
+| `L2` | `uvi.xml.elem.MicroTuner` | `MicroTuner` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_autowah_ringmod_microtuner_and_midiplayer` (`4f10c20045`) |
+| `L2` | `uvi.xml.elem.MidiOut` | `MidiOut` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_organ_fm_oscillator_attack_decay_env_arpeggiator_and_midi_out` (`4f10c20045`) |
+| `L2` | `uvi.xml.elem.MidiPlayer` | `MidiPlayer` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_autowah_ringmod_microtuner_and_midiplayer` (`4f10c20045`) |
 | `L2` | `uvi.xml.elem.MinBlepGenerator` | `MinBlepGenerator` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_engine_root_element_parses_tune_and_bypass_cleanly` (`2cdb18ee26`) |
-| `L2` | `uvi.xml.elem.MinBlepGeneratorStack` | `MinBlepGeneratorStack` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_drum_bassdrum_and_minblep_stack` (`ee594d34d6`) |
+| `L2` | `uvi.xml.elem.MinBlepGeneratorStack` | `MinBlepGeneratorStack` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_drum_bassdrum_and_minblep_stack` (`4f10c20045`) |
 | `L2` | `uvi.xml.elem.MoogFilter` | `MoogFilter` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_filters_and_eqs_all_28_render_audibly_through_engine` (`2cdb18ee26`) |
 | `L2` | `uvi.xml.elem.MoogLadder` | `MoogLadder` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_filters_and_eqs_all_28_render_audibly_through_engine` (`2cdb18ee26`) |
-| `L2` | `uvi.xml.elem.MultiEnvelope` | `MultiEnvelope` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_analog_adsr_multi_envelope_and_data_envelope` (`ee594d34d6`) |
-| `L2` | `uvi.xml.elem.MultiGrainOscillator` | `MultiGrainOscillator` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_granular_multigrain_and_new_granular_oscillators` (`ee594d34d6`) |
-| `L2` | `uvi.xml.elem.MultiLFO` | `MultiLFO` | 1/124/124 | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_lfo_and_multi_lfo_pitch_modulation` (`ee594d34d6`) |
-| `L2` | `uvi.xml.elem.NewGranularOscillator` | `NewGranularOscillator` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_granular_multigrain_and_new_granular_oscillators` (`ee594d34d6`) |
-| `L2` | `uvi.xml.elem.NoiseOscillator` | `NoiseOscillator` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_noise_oscillator_color_and_stereo` (`ee594d34d6`) |
+| `L2` | `uvi.xml.elem.MultiEnvelope` | `MultiEnvelope` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_analog_adsr_multi_envelope_and_data_envelope` (`4f10c20045`) |
+| `L2` | `uvi.xml.elem.MultiGrainOscillator` | `MultiGrainOscillator` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_granular_multigrain_and_new_granular_oscillators` (`4f10c20045`) |
+| `L2` | `uvi.xml.elem.MultiLFO` | `MultiLFO` | 1/124/124 | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_lfo_and_multi_lfo_pitch_modulation` (`4f10c20045`) |
+| `L2` | `uvi.xml.elem.NewGranularOscillator` | `NewGranularOscillator` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_granular_multigrain_and_new_granular_oscillators` (`4f10c20045`) |
+| `L2` | `uvi.xml.elem.NoiseOscillator` | `NoiseOscillator` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_noise_oscillator_color_and_stereo` (`4f10c20045`) |
 | `L2` | `uvi.xml.elem.OmegaOscillator` | `OmegaOscillator` | — | L2 `crates/format/uvi/tests/w5_uvi_oscillators_parity.rs::uvi_oscillators_hostile_extreme_params_zero_nan_and_honest_unmodelled_diagnostics` (`e1f085f180`) |
-| `L2` | `uvi.xml.elem.OnePole` | `OnePole` | 26/164/54430 | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_bus_router_onepole_xpander_gainmatrix_waveshaper_trackdelay_feedback_digitaleq` (`ee594d34d6`) |
+| `L2` | `uvi.xml.elem.OnePole` | `OnePole` | 26/164/54430 | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_bus_router_onepole_xpander_gainmatrix_waveshaper_trackdelay_feedback_digitaleq` (`4f10c20045`) |
 | `L2` | `uvi.xml.elem.OneWayRotarySpeaker` | `OneWayRotarySpeaker` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_delays_reverbs_modulation_and_spatial_all_32_render_audibly_through_engine` (`2cdb18ee26`) |
-| `L2` | `uvi.xml.elem.Organ` | `Organ` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_organ_fm_oscillator_attack_decay_env_arpeggiator_and_midi_out` (`ee594d34d6`) |
+| `L2` | `uvi.xml.elem.Organ` | `Organ` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_organ_fm_oscillator_attack_decay_env_arpeggiator_and_midi_out` (`4f10c20045`) |
 | `L2` | `uvi.xml.elem.ParametricEQ` | `ParametricEQ` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_filters_and_eqs_all_28_render_audibly_through_engine` (`2cdb18ee26`) |
-| `L2` | `uvi.xml.elem.ParametricLFO` | `ParametricLFO` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_drunk_parametric_lfo_voice_mod_std_and_interp_random` (`ee594d34d6`) |
+| `L2` | `uvi.xml.elem.ParametricLFO` | `ParametricLFO` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_drunk_parametric_lfo_voice_mod_std_and_interp_random` (`4f10c20045`) |
 | `L2` | `uvi.xml.elem.Part` | `Part` | — | L2 `crates/app/host/tests/formats.rs::fresh_machine_scans_mixed_uvi_banks_and_renders_real_audio` (`ff8ee6eef6`) |
 | `L2` | `uvi.xml.elem.PdOscillator` | `PdOscillator` | — | L2 `crates/format/uvi/tests/w5_uvi_oscillators_parity.rs::uvi_synth_and_part_containers_l2_audio_parity` (`e1f085f180`) |
 | `L2` | `uvi.xml.elem.PhaseMeter` | `PhaseMeter` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_dynamics_mastering_and_analyzers_all_17_render_through_engine` (`2cdb18ee26`) |
-| `L2` | `uvi.xml.elem.PhaseVocoderOscillator` | `PhaseVocoderOscillator` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_sample_mapping_time_pitch_phase_vocoder_and_looplab` (`ee594d34d6`) |
+| `L2` | `uvi.xml.elem.PhaseVocoderOscillator` | `PhaseVocoderOscillator` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_sample_mapping_time_pitch_phase_vocoder_and_looplab` (`4f10c20045`) |
 | `L2` | `uvi.xml.elem.Phaser` | `Phaser` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_delays_reverbs_modulation_and_spatial_all_32_render_audibly_through_engine` (`2cdb18ee26`) |
-| `L2` | `uvi.xml.elem.Phasor` | `Phasor` | 1/124/496 | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_flanger_phasor_and_effect_rack` (`ee594d34d6`) |
+| `L2` | `uvi.xml.elem.Phasor` | `Phasor` | 1/124/496 | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_flanger_phasor_and_effect_rack` (`4f10c20045`) |
 | `L2` | `uvi.xml.elem.PhasorFilter` | `PhasorFilter` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_filters_and_eqs_all_28_render_audibly_through_engine` (`2cdb18ee26`) |
 | `L2` | `uvi.xml.elem.PingPongDelay` | `PingPongDelay` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_delays_reverbs_modulation_and_spatial_all_32_render_audibly_through_engine` (`2cdb18ee26`) |
 | `L2` | `uvi.xml.elem.PlainReverb` | `PlainReverb` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_delays_reverbs_modulation_and_spatial_all_32_render_audibly_through_engine` (`2cdb18ee26`) |
@@ -2251,26 +2251,26 @@ Generated automatically by `tools/parity-board.py --ledger` on commit `c5254951e
 | `L2` | `uvi.xml.elem.Redux2` | `Redux2` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_drives_amps_and_lofi_all_16_render_audibly_through_engine` (`2cdb18ee26`) |
 | `L2` | `uvi.xml.elem.Retro` | `Retro` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_drives_amps_and_lofi_all_16_render_audibly_through_engine` (`2cdb18ee26`) |
 | `L2` | `uvi.xml.elem.Rez` | `Rez` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_pitch_spectral_and_creative_all_9_render_audibly_through_engine` (`2cdb18ee26`) |
-| `L2` | `uvi.xml.elem.RingModulator` | `RingModulator` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_autowah_ringmod_microtuner_and_midiplayer` (`ee594d34d6`) |
+| `L2` | `uvi.xml.elem.RingModulator` | `RingModulator` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_autowah_ringmod_microtuner_and_midiplayer` (`4f10c20045`) |
 | `L2` | `uvi.xml.elem.Robotizer` | `Robotizer` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_pitch_spectral_and_creative_all_9_render_audibly_through_engine` (`2cdb18ee26`) |
 | `L2` | `uvi.xml.elem.Rotary` | `Rotary` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_delays_reverbs_modulation_and_spatial_all_32_render_audibly_through_engine` (`2cdb18ee26`) |
 | `L2` | `uvi.xml.elem.Rotary2` | `Rotary2` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_delays_reverbs_modulation_and_spatial_all_32_render_audibly_through_engine` (`2cdb18ee26`) |
 | `L2` | `uvi.xml.elem.SKF` | `SKF` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_filters_and_eqs_all_28_render_audibly_through_engine` (`2cdb18ee26`) |
 | `L2` | `uvi.xml.elem.SVF` | `SVF` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_filters_and_eqs_all_28_render_audibly_through_engine` (`2cdb18ee26`) |
-| `L2` | `uvi.xml.elem.SampleMappingOscillator` | `SampleMappingOscillator` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_sample_mapping_time_pitch_phase_vocoder_and_looplab` (`ee594d34d6`) |
+| `L2` | `uvi.xml.elem.SampleMappingOscillator` | `SampleMappingOscillator` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_sample_mapping_time_pitch_phase_vocoder_and_looplab` (`4f10c20045`) |
 | `L2` | `uvi.xml.elem.SamplePlayer` | `SamplePlayer` | 26/164/880224 | L2 `crates/app/host/tests/formats.rs::fresh_machine_scans_mixed_uvi_banks_and_renders_real_audio` (`ff8ee6eef6`) |
 | `L2` | `uvi.xml.elem.SampledReverb` | `SampledReverb` | 26/164/364 | L2 `crates/app/host/tests/uvi_lua_rack.rs::w3_owner_qualified_uvi_lua_classes_complete_behavioral_proof` (`0287fce2c6`) |
-| `L2` | `uvi.xml.elem.ScriptEventModulation` | `ScriptEventModulation` | 26/164/1524 | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_script_event_modulation_drives_live_pitch` (`ee594d34d6`) |
-| `L2` | `uvi.xml.elem.ScriptProcessor` | `ScriptProcessor` | 26/164/164 | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_script_event_modulation_drives_live_pitch` (`ee594d34d6`) |
+| `L2` | `uvi.xml.elem.ScriptEventModulation` | `ScriptEventModulation` | 26/164/1524 | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_script_event_modulation_drives_live_pitch` (`4f10c20045`) |
+| `L2` | `uvi.xml.elem.ScriptProcessor` | `ScriptProcessor` | 26/164/164 | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_script_event_modulation_drives_live_pitch` (`4f10c20045`) |
 | `L2` | `uvi.xml.elem.Shifter` | `Shifter` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_pitch_spectral_and_creative_all_9_render_audibly_through_engine` (`2cdb18ee26`) |
 | `L2` | `uvi.xml.elem.SimpleDelay` | `SimpleDelay` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_delays_reverbs_modulation_and_spatial_all_32_render_audibly_through_engine` (`2cdb18ee26`) |
 | `L2` | `uvi.xml.elem.SmoothOverdrive` | `SmoothOverdrive` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_drives_amps_and_lofi_all_16_render_audibly_through_engine` (`2cdb18ee26`) |
 | `L2` | `uvi.xml.elem.SparkVerb` | `SparkVerb` | 1/124/248 | L2 `crates/app/host/tests/uvi_lua_rack.rs::l2_oscillator_mapping_element_and_sample_apis` (`0287fce2c6`) |
 | `L2` | `uvi.xml.elem.SpectrogramAnalyzer` | `SpectrogramAnalyzer` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_dynamics_mastering_and_analyzers_all_17_render_through_engine` (`2cdb18ee26`) |
 | `L2` | `uvi.xml.elem.SpectrumAnalyzer` | `SpectrumAnalyzer` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_dynamics_mastering_and_analyzers_all_17_render_through_engine` (`2cdb18ee26`) |
-| `L2` | `uvi.xml.elem.StdRandom` | `StdRandom` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_drunk_parametric_lfo_voice_mod_std_and_interp_random` (`ee594d34d6`) |
+| `L2` | `uvi.xml.elem.StdRandom` | `StdRandom` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_drunk_parametric_lfo_voice_mod_std_and_interp_random` (`4f10c20045`) |
 | `L2` | `uvi.xml.elem.Steiner` | `Steiner` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_filters_and_eqs_all_28_render_audibly_through_engine` (`2cdb18ee26`) |
-| `L2` | `uvi.xml.elem.StepEnvelope` | `StepEnvelope` | 1/124/248 | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_step_envelope_stepped_and_interpolated` (`ee594d34d6`) |
+| `L2` | `uvi.xml.elem.StepEnvelope` | `StepEnvelope` | 1/124/248 | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_step_envelope_stepped_and_interpolated` (`4f10c20045`) |
 | `L2` | `uvi.xml.elem.StereoDelay` | `StereoDelay` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_delays_reverbs_modulation_and_spatial_all_32_render_audibly_through_engine` (`2cdb18ee26`) |
 | `L2` | `uvi.xml.elem.StraightFuzz` | `StraightFuzz` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_drives_amps_and_lofi_all_16_render_audibly_through_engine` (`2cdb18ee26`) |
 | `L2` | `uvi.xml.elem.SuperVPScrub` | `SuperVPScrub` | — | L2 `crates/format/uvi/tests/w5_uvi_oscillators_parity.rs::uvi_oscillators_hostile_extreme_params_zero_nan_and_honest_unmodelled_diagnostics` (`e1f085f180`) |
@@ -2282,11 +2282,11 @@ Generated automatically by `tools/parity-board.py --ledger` on commit `c5254951e
 | `L2` | `uvi.xml.elem.ThreeBandComp` | `ThreeBandComp` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_dynamics_mastering_and_analyzers_all_17_render_through_engine` (`2cdb18ee26`) |
 | `L2` | `uvi.xml.elem.ThreeBandEq` | `ThreeBandEq` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_filters_and_eqs_all_28_render_audibly_through_engine` (`2cdb18ee26`) |
 | `L2` | `uvi.xml.elem.ThreeBandLimiter` | `ThreeBandLimiter` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_dynamics_mastering_and_analyzers_all_17_render_through_engine` (`2cdb18ee26`) |
-| `L2` | `uvi.xml.elem.ThreeBandShelves` | `ThreeBandShelves` | 26/164/780 | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_gain_three_band_shelves_and_constant_modulation` (`ee594d34d6`) |
+| `L2` | `uvi.xml.elem.ThreeBandShelves` | `ThreeBandShelves` | 26/164/780 | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_gain_three_band_shelves_and_constant_modulation` (`4f10c20045`) |
 | `L2` | `uvi.xml.elem.Tilt` | `Tilt` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_engine_root_element_parses_tune_and_bypass_cleanly` (`2cdb18ee26`) |
-| `L2` | `uvi.xml.elem.TimeAndPitchOscillator` | `TimeAndPitchOscillator` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_sample_mapping_time_pitch_phase_vocoder_and_looplab` (`ee594d34d6`) |
+| `L2` | `uvi.xml.elem.TimeAndPitchOscillator` | `TimeAndPitchOscillator` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_sample_mapping_time_pitch_phase_vocoder_and_looplab` (`4f10c20045`) |
 | `L2` | `uvi.xml.elem.ToneStack` | `ToneStack` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_filters_and_eqs_all_28_render_audibly_through_engine` (`2cdb18ee26`) |
-| `L2` | `uvi.xml.elem.TrackDelay` | `TrackDelay` | 25/40/160 | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_bus_router_onepole_xpander_gainmatrix_waveshaper_trackdelay_feedback_digitaleq` (`ee594d34d6`) |
+| `L2` | `uvi.xml.elem.TrackDelay` | `TrackDelay` | 25/40/160 | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_bus_router_onepole_xpander_gainmatrix_waveshaper_trackdelay_feedback_digitaleq` (`4f10c20045`) |
 | `L2` | `uvi.xml.elem.Tremolo` | `Tremolo` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_delays_reverbs_modulation_and_spatial_all_32_render_audibly_through_engine` (`2cdb18ee26`) |
 | `L2` | `uvi.xml.elem.Tuner` | `Tuner` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_dynamics_mastering_and_analyzers_all_17_render_through_engine` (`2cdb18ee26`) |
 | `L2` | `uvi.xml.elem.TwoBandEq` | `TwoBandEq` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_filters_and_eqs_all_28_render_audibly_through_engine` (`2cdb18ee26`) |
@@ -2295,17 +2295,17 @@ Generated automatically by `tools/parity-board.py --ledger` on commit `c5254951e
 | `L2` | `uvi.xml.elem.UviDrive` | `UviDrive` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_drives_amps_and_lofi_all_16_render_audibly_through_engine` (`2cdb18ee26`) |
 | `L2` | `uvi.xml.elem.UviFilter` | `UviFilter` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_filters_and_eqs_all_28_render_audibly_through_engine` (`2cdb18ee26`) |
 | `L2` | `uvi.xml.elem.Vinyl` | `Vinyl` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_drives_amps_and_lofi_all_16_render_audibly_through_engine` (`2cdb18ee26`) |
-| `L2` | `uvi.xml.elem.VoiceModulator` | `VoiceModulator` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_drunk_parametric_lfo_voice_mod_std_and_interp_random` (`ee594d34d6`) |
+| `L2` | `uvi.xml.elem.VoiceModulator` | `VoiceModulator` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_drunk_parametric_lfo_voice_mod_std_and_interp_random` (`4f10c20045`) |
 | `L2` | `uvi.xml.elem.VosimOscillator` | `VosimOscillator` | — | L2 `crates/format/uvi/tests/w5_uvi_oscillators_parity.rs::uvi_synth_and_part_containers_l2_audio_parity` (`e1f085f180`) |
 | `L2` | `uvi.xml.elem.VowelFilter` | `VowelFilter` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_filters_and_eqs_all_28_render_audibly_through_engine` (`2cdb18ee26`) |
 | `L2` | `uvi.xml.elem.Vowels` | `Vowels` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_filters_and_eqs_all_28_render_audibly_through_engine` (`2cdb18ee26`) |
 | `L2` | `uvi.xml.elem.WahWah` | `WahWah` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_filters_and_eqs_all_28_render_audibly_through_engine` (`2cdb18ee26`) |
-| `L2` | `uvi.xml.elem.WaveShaper` | `WaveShaper` | 1/124/496 | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_bus_router_onepole_xpander_gainmatrix_waveshaper_trackdelay_feedback_digitaleq` (`ee594d34d6`) |
-| `L2` | `uvi.xml.elem.WaveTableOscillator` | `WaveTableOscillator` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_wavetable_oscillator_wave_index_and_fm` (`ee594d34d6`) |
+| `L2` | `uvi.xml.elem.WaveShaper` | `WaveShaper` | 1/124/496 | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_bus_router_onepole_xpander_gainmatrix_waveshaper_trackdelay_feedback_digitaleq` (`4f10c20045`) |
+| `L2` | `uvi.xml.elem.WaveTableOscillator` | `WaveTableOscillator` | — | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_wavetable_oscillator_wave_index_and_fm` (`4f10c20045`) |
 | `L2` | `uvi.xml.elem.WavefolderFX` | `WavefolderFX` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_drives_amps_and_lofi_all_16_render_audibly_through_engine` (`2cdb18ee26`) |
 | `L2` | `uvi.xml.elem.WhiteChorus` | `WhiteChorus` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_delays_reverbs_modulation_and_spatial_all_32_render_audibly_through_engine` (`2cdb18ee26`) |
 | `L2` | `uvi.xml.elem.Widener` | `Widener` | — | L2 `crates/format/uvi/tests/w4_uvi_fx_parity.rs::uvi_delays_reverbs_modulation_and_spatial_all_32_render_audibly_through_engine` (`2cdb18ee26`) |
-| `L2` | `uvi.xml.elem.XpanderFilter` | `XpanderFilter` | 1/124/48236 | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_bus_router_onepole_xpander_gainmatrix_waveshaper_trackdelay_feedback_digitaleq` (`ee594d34d6`) |
+| `L2` | `uvi.xml.elem.XpanderFilter` | `XpanderFilter` | 1/124/48236 | L2 `crates/app/host/tests/parity_l2_proofs.rs::uvi_l2_bus_router_onepole_xpander_gainmatrix_waveshaper_trackdelay_feedback_digitaleq` (`4f10c20045`) |
 
 </details>
 

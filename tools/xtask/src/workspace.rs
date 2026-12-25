@@ -3,9 +3,11 @@
 use cargo_metadata::{Metadata, MetadataCommand, Package};
 use std::path::{Path, PathBuf};
 
-/// Metadata for the workspace in the current directory.
+/// Metadata for the `plugins/kontra` workspace, independent of the caller's CWD.
 pub fn load() -> Result<Metadata, String> {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");
     MetadataCommand::new()
+        .manifest_path(manifest)
         .exec()
         .map_err(|error| format!("cargo metadata failed: {error}"))
 }

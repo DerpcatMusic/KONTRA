@@ -1190,8 +1190,21 @@ impl Interface {
                         && size.width > 0.0
                         && size.height > 0.0
                 });
+                // A non-full-page picture-only `ui_label` with empty text and
+                // visible background art acts as a decorative card/strip
+                // backdrop (e.g. Shreddage 3.5 Console's `$ChannelBG0`/`1`).
+                // Paint it behind level meters and text labels on the same Z
+                // layer while preserving declaration order among sibling
+                // picture backdrops (e.g. `$ChannelOutputBG0` over `$ChannelBG0`).
+                let picture_backdrop = matches!(w.kind, Kind::Label)
+                    && !w.hide.background
+                    && w.text.is_empty()
+                    && w.value_text.is_none()
+                    && w.images.iter().any(|img| img.role == Role::Background);
                 if covers_page {
                     1
+                } else if picture_backdrop {
+                    7
                 } else {
                     i16::from(global_paint_rank(&w.kind)) * 2
                 }
@@ -1780,6 +1793,112 @@ mod tests {
         assert!(
             browser < small,
             "ordinary labels keep their native priority above file selectors: {order:?}"
+        );
+    }
+
+    #[test]
+    fn picture_backdrop_labels_paint_behind_text_labels_and_level_meters() {
+        // Reproduces Shreddage 3.5 Console (slot 1): `$ChannelName0` ("DI") and
+        // `$ChannelLeftLevel0` are declared before `$ChannelBG0` (opaque
+        // picture-only backdrop label), while `$ChannelOutputBG0` (sibling
+        // picture label) is declared after `$ChannelBG0`. All share `z == 0`.
+        let mut ui = sample();
+        let page = PageRef(0);
+        ui.z_order = ZOrder::Global;
+        let page_size = ui.pages[0].size;
+
+        let mut bg = Widget::new(
+            "$BG",
+            page,
+            Rect::new(0, 0, page_size.width as u32, page_size.height as u32),
+            Kind::Label,
+        );
+        bg.images.push(ImageUse::new(AssetRef(0), Role::Background));
+
+        let mut name = Widget::new(
+            "$ChannelName0",
+            page,
+            Rect::new(27, 580, 70, 15),
+            Kind::Label,
+        );
+        name.text = "DI".into();
+        name.hide.background = true;
+
+        let meter = Widget::new(
+            "$ChannelLeftLevel0",
+            page,
+            Rect::new(43, 432, 3, 129),
+            Kind::LevelMeter {
+                orientation: Orientation::Vertical,
+                channel: Some(0),
+                bus: Some(1),
+            },
+        );
+
+        let mut channel_bg = Widget::new(
+            "$ChannelBG0",
+            page,
+            Rect::new(6, 153, 107, 449),
+            Kind::Label,
+        );
+        channel_bg
+            .images
+            .push(ImageUse::new(AssetRef(1), Role::Background));
+
+        let mut output_bg = Widget::new(
+            "$ChannelOutputBG0",
+            page,
+            Rect::new(13, 535, 22, 28),
+            Kind::Label,
+        );
+        output_bg
+            .images
+            .push(ImageUse::new(AssetRef(1), Role::Background));
+
+        let mut status_bar = Widget::new("$Display", page, Rect::new(0, 617, 600, 20), Kind::Label);
+        status_bar.text = "Console v2.0".into();
+        status_bar
+            .images
+            .push(ImageUse::new(AssetRef(1), Role::Background));
+
+        let slider = Widget::new(
+            "$ChannelVolume0",
+            page,
+            Rect::new(49, 430, 22, 134),
+            Kind::Slider {
+                range: Range::default(),
+                orientation: Orientation::Vertical,
+            },
+        );
+
+        ui.widgets = vec![bg, name, meter, channel_bg, output_bg, status_bar, slider];
+        // Expected back-to-front:
+        // 0 ($BG, covers_page=1)
+        // -> 3 ($ChannelBG0, picture_backdrop=7, decl 3)
+        // -> 4 ($ChannelOutputBG0, picture_backdrop=7, decl 4)
+        // -> 2 ($ChannelLeftLevel0, LevelMeter=8)
+        // -> 1 ($ChannelName0, text Label=10, decl 1)
+        // -> 5 ($Display, picture+text Label=10, decl 5)
+        // -> 6 ($ChannelVolume0, Slider=14)
+        assert_eq!(
+            ui.draw_order(page),
+            [
+                WidgetRef(0),
+                WidgetRef(3),
+                WidgetRef(4),
+                WidgetRef(2),
+                WidgetRef(1),
+                WidgetRef(5),
+                WidgetRef(6),
+            ]
+        );
+
+        // Explicit CONTROL_PAR_Z_LAYER still overrides same-layer paint rank.
+        ui.widgets[3].z = 1;
+        assert_eq!(
+            ui.draw_order(page).last().copied(),
+            Some(WidgetRef(3)),
+            "explicit z_layer=1 lifts a picture backdrop above z=0 widgets"
         );
     }
 

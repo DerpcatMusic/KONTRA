@@ -1,12 +1,15 @@
 //! Headless full-app MORF 2 screenshot gallery exporter (`ui-shots --app <out-dir>`).
 //!
-//! Renders five crisp, settled full-application frames via `kontra_ui::app::view`
+//! Renders eight crisp, settled full-application frames via `kontra_ui::app::view`
 //! and `morf::SoftwareRenderer`:
 //! 1. `01-browser-rack.png` — Browser sidebar + Rack with loaded multi-format parts
 //! 2. `02-editor-signal-flow.png` — Mega-Patcher Editor Workbench (Signal Flow + Tree)
 //! 3. `03-editor-mapping-wave.png` — Mega-Patcher Editor Workbench (Map & Wave + peaks)
-//! 4. `04-editor-modulation.png` — Mega-Patcher Editor Workbench (Modulation cables + MPE)
+//! 4. `04-editor-modulation.png` — Mega-Patcher Editor Workbench (Modulation studio + MPE)
 //! 5. `05-console-mixer.png` — Unified MORF 2 Console Mixer with multi-mic strips & FX
+//! 6. `06-editor-fx-buses.png` — Mega-Patcher Editor Workbench (FX Chain & Buses)
+//! 7. `07-editor-macros.png` — Mega-Patcher Editor Workbench (Macros & Host Parameters)
+//! 8. `08-editor-scripts.png` — Mega-Patcher Editor Workbench (Scripts & Diagnostics)
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -61,14 +64,14 @@ pub struct ShotSummary {
     pub distinct_colors: usize,
 }
 
-/// Renders all five full-app views into `out_dir` and verifies every PNG is non-blank.
+/// Renders all eight full-app views into `out_dir` and verifies every PNG is non-blank.
 pub fn render_gallery(
     out_dir: &Path,
     opts: GalleryOptions,
 ) -> Result<Vec<ShotSummary>, Box<dyn std::error::Error>> {
     std::fs::create_dir_all(out_dir)?;
     let mut app = build_demo_app(opts.width)?;
-    let mut summaries = Vec::with_capacity(5);
+    let mut summaries = Vec::with_capacity(8);
 
     // 1. Main Browser sidebar open + Rack with loaded parts & header.
     {
@@ -84,8 +87,8 @@ pub fn render_gallery(
         summaries.push(render_shot(&mut ui, &mut app, opts, &file)?);
     }
 
-    // 2. Mega-Patcher Editor Workbench — Signal Flow tab + Structure Tree.
-    {
+    // 2, 3, 4, 6, 7, 8. Mega-Patcher Editor Workbench tabs.
+    let (fx_summary, macros_summary, scripts_summary) = {
         let mut ui = kontra_ui::ui();
         app.view.browser_hidden = true;
         app.view.mixer_open = false;
@@ -105,14 +108,68 @@ pub fn render_gallery(
             return Err("Map & Wave tab did not activate (`ed-0-map-grid` missing)".into());
         }
 
+        // 6. Mega-Patcher Editor Workbench — FX & Buses tab (tab index 2).
+        click_widget(&mut ui, &mut app, opts, "ed-0-tabs:2")?;
+        let file = out_dir.join("06-editor-fx-buses.png");
+        let fx_summary = render_shot(&mut ui, &mut app, opts, &file)?;
+        if !any_rect_present(
+            &ui,
+            &[
+                "ed-0-fxc-scope",
+                "ed-0-fxc-rack",
+                "ed-0-fxc-bus-add",
+                "ed-0-fxc-scroll",
+            ],
+        ) {
+            return Err("FX & Buses tab did not activate (no `ed-0-fxc-*` sentinel found)".into());
+        }
+
         // 4. Mega-Patcher Editor Workbench — Modulation tab (tab index 3).
         click_widget(&mut ui, &mut app, opts, "ed-0-tabs:3")?;
         let file = out_dir.join("04-editor-modulation.png");
         summaries.push(render_shot(&mut ui, &mut app, opts, &file)?);
-        if ui.rect("ed-0-mod-src-pill-0").is_none() {
-            return Err("Modulation tab did not activate (`ed-0-mod-src-pill-0` missing)".into());
+        if !any_rect_present(
+            &ui,
+            &[
+                "ed-0-mod-src-pill-0",
+                "ed-0-mod-patchbay",
+                "ed-0-mod-canvas",
+                "ed-0-mod-dock",
+                "ed-0-mod-lfo-add",
+                "ed-0-mod-routes-scroll",
+                "ed-0-mod-shaper-curve",
+                "ed-0-mod-matrix",
+            ],
+        ) {
+            return Err("Modulation tab did not activate (no `ed-0-mod-*` sentinel found)".into());
         }
-    }
+
+        // 7. Mega-Patcher Editor Workbench — Macros tab (tab index 4).
+        click_widget(&mut ui, &mut app, opts, "ed-0-tabs:4")?;
+        let file = out_dir.join("07-editor-macros.png");
+        let macros_summary = render_shot(&mut ui, &mut app, opts, &file)?;
+        if !any_rect_present(
+            &ui,
+            &[
+                "ed-0-macro-add",
+                "ed-0-macro-strip",
+                "ed-0-params-filter",
+                "ed-0-macro-new-name",
+            ],
+        ) {
+            return Err("Macros tab did not activate (no `ed-0-macro-*` sentinel found)".into());
+        }
+
+        // 8. Mega-Patcher Editor Workbench — Scripts tab (tab index 5).
+        click_widget(&mut ui, &mut app, opts, "ed-0-tabs:5")?;
+        let file = out_dir.join("08-editor-scripts.png");
+        let scripts_summary = render_shot(&mut ui, &mut app, opts, &file)?;
+        if !any_rect_present(&ui, &["ed-0-scr-slots", "ed-0-scr-new", "ed-0-scr-0-src"]) {
+            return Err("Scripts tab did not activate (no `ed-0-scr-*` sentinel found)".into());
+        }
+
+        (fx_summary, macros_summary, scripts_summary)
+    };
 
     // 5. Unified MORF 2 Console Mixer open with multi-mic strips, meters & FX bays.
     {
@@ -130,7 +187,15 @@ pub fn render_gallery(
         summaries.push(render_shot(&mut ui, &mut app, opts, &file)?);
     }
 
+    summaries.push(fx_summary);
+    summaries.push(macros_summary);
+    summaries.push(scripts_summary);
+
     Ok(summaries)
+}
+
+fn any_rect_present(ui: &Ui, ids: &[&str]) -> bool {
+    ids.iter().any(|id| ui.rect(*id).is_some())
 }
 
 fn render_shot(
@@ -1005,11 +1070,7 @@ fn scan_real_libraries(root: &Path) -> Vec<Library> {
         .iter()
         .map(|l| {
             let fmt_name = format!("{:?}", l.format);
-            let format = match fmt_name.as_str() {
-                "Uvi" => Format::Uvi,
-                "Toontrack" => Format::Toontrack,
-                _ => Format::Kontakt,
-            };
+            let format = map_library_format(fmt_name.as_str());
             let prot_dbg = format!("{:?}", l.protection);
             let protection = if prot_dbg.starts_with("Protected") {
                 Protection::Protected {
@@ -1039,6 +1100,22 @@ fn scan_real_libraries(root: &Path) -> Vec<Library> {
             }
         })
         .collect()
+}
+
+fn map_library_format(debug_name: &str) -> Format {
+    match debug_name {
+        "Kontra" | "Native" => Format::Kontra,
+        "Sfz" => Format::Sfz,
+        "Sf2" => Format::Sf2,
+        "DecentSampler" => Format::DecentSampler,
+        "Hydrogen" => Format::Hydrogen,
+        "Samples" => Format::Samples,
+        "Kontakt" => Format::Kontakt,
+        "Uvi" => Format::Uvi,
+        "Toontrack" => Format::Toontrack,
+        "Ample" => Format::Ample,
+        _ => Format::Kontakt,
+    }
 }
 
 fn mock_libraries() -> Vec<Library> {
@@ -1168,7 +1245,27 @@ mod tests {
     }
 
     #[test]
-    fn render_gallery_produces_five_distinct_non_blank_pngs()
+    fn map_library_format_maps_all_known_formats() {
+        let cases = [
+            ("Kontra", Format::Kontra),
+            ("Native", Format::Kontra),
+            ("Sfz", Format::Sfz),
+            ("Sf2", Format::Sf2),
+            ("DecentSampler", Format::DecentSampler),
+            ("Hydrogen", Format::Hydrogen),
+            ("Samples", Format::Samples),
+            ("Kontakt", Format::Kontakt),
+            ("Uvi", Format::Uvi),
+            ("Toontrack", Format::Toontrack),
+            ("Ample", Format::Ample),
+        ];
+        for (name, expected) in cases {
+            assert_eq!(map_library_format(name), expected, "format {name}");
+        }
+    }
+
+    #[test]
+    fn render_gallery_produces_eight_distinct_non_blank_pngs()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir =
             std::env::temp_dir().join(format!("ui-shots-gallery-test-{}", std::process::id()));
@@ -1185,9 +1282,24 @@ mod tests {
                 return Err(e);
             }
         };
-        assert_eq!(summaries.len(), 5);
+        assert_eq!(summaries.len(), 8);
+        let expected_files = [
+            "01-browser-rack.png",
+            "02-editor-signal-flow.png",
+            "03-editor-mapping-wave.png",
+            "04-editor-modulation.png",
+            "05-console-mixer.png",
+            "06-editor-fx-buses.png",
+            "07-editor-macros.png",
+            "08-editor-scripts.png",
+        ];
         let mut digests = std::collections::HashSet::new();
-        for s in &summaries {
+        for (s, expected) in summaries.iter().zip(expected_files) {
+            assert_eq!(
+                s.file.file_name().and_then(|f| f.to_str()),
+                Some(expected),
+                "unexpected gallery filename"
+            );
             assert!(s.file.exists(), "missing {}", s.file.display());
             assert_eq!(s.pixel_width, 1280);
             assert_eq!(s.pixel_height, 820);
@@ -1202,8 +1314,8 @@ mod tests {
         }
         assert_eq!(
             digests.len(),
-            5,
-            "all 5 gallery shots must be visually distinct"
+            8,
+            "all 8 gallery shots must be visually distinct"
         );
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())

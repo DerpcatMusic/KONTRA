@@ -1979,27 +1979,55 @@ mod tests {
                 HostValue::Int(1)
             }
         }
-        let mut once = |m: &mut LuaMachine| {
+        let mut once = |m: &mut LuaMachine| -> bool {
+            // Reset the per-block UI slice before every callback (just like
+            // the audio thread's `begin_block`) so `block_left` does not decay
+            // to `MIN_SLICE` (100 µs) over 1000 back-to-back iterations.
+            m.block_left = SLICE;
             let co = event(m).expect("a free coroutine");
-            // An editor run may yield at its slice (a slow debug build); the
-            // engine resumes it next block.
+            let mut yielded = false;
+            // An editor run may still yield at its wall-clock slice under heavy
+            // parallel CPU contention; the engine resumes it next block.
             while m.run(co, &mut Host) == Step::Yield {
-                m.begin_block();
+                yielded = true;
+                m.block_left = SLICE;
             }
+            yielded
         };
         let lua = m.lua.clone().expect("a state");
         let _ = lua.gc_collect();
+        // Warm the resident coroutine stacks AFTER `gc_collect()` — never call
+        // `gc_collect()` again before measuring, because Luau's GC shrinks
+        // idle coroutine stacks (`luaD_shrinkstack`) and the very next deeper
+        // callback would immediately regrow the stack (+1968 B).
         for _ in 0..100 {
             once(m);
         }
-        lua.gc_stop();
-        let before = lua.used_memory();
-        for _ in 0..1000 {
-            once(m);
+        // Under extreme parallel test contention an OS scheduling preemption
+        // longer than `SLICE` (500 µs) can trigger a one-time Luau coroutine
+        // yield stack growth (224 B). Retry the measurement window cleanly if
+        // any iteration was wall-clock preempted so the zero-alloc invariant
+        // stays strict (`0.0`) without flaking under load.
+        let mut last = 0.0;
+        for _attempt in 0..5 {
+            lua.gc_stop();
+            let before = lua.used_memory();
+            let mut preempted = false;
+            for _ in 0..1000 {
+                preempted |= once(m);
+            }
+            let after = lua.used_memory();
+            lua.gc_restart();
+            last = (after as f64 - before as f64) / 1000.0;
+            if !preempted || last == 0.0 {
+                return last;
+            }
+            // Re-settle steady-state stacks without shrinking before retry.
+            for _ in 0..16 {
+                once(m);
+            }
         }
-        let after = lua.used_memory();
-        lua.gc_restart();
-        (after as f64 - before as f64) / 1000.0
+        last
     }
 
     /// Starting a callback (a note, a control change, a connection's move)

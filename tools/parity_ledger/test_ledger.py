@@ -521,6 +521,22 @@ class TestCorpusHarvester(unittest.TestCase):
         self.assertEqual(by_id["kontakt.host.komplete_ui"]["tier"], "L2")
         self.assertEqual(by_id["kontakt.host.k8_tools_leap"]["tier"], "L2")
         self.assertEqual(by_id["kontakt.host.microtuning_scala"]["tier"], "L2")
+        self.assertEqual(by_id["kontakt.host.nksn_snapshots"]["tier"], "L2")
+        # Wave 7D: zero-arg KSP statements & _# event_par families & Kontakt >= 90% L2+
+        for sym in (
+            "kontakt.ksp.cmd.continue",
+            "kontakt.ksp.cmd.exit",
+            "kontakt.ksp.cmd.ignore_controller",
+            "kontakt.ksp.cmd.ignore_midi",
+            "kontakt.ksp.cmd.make_perfview",
+            "kontakt.ksp.cmd.reset_ksp_timer",
+            "kontakt.evpar.EVENT_PAR_#",
+            "kontakt.evpar.EVENT_PAR_MIDI_BYTE_#",
+            "kontakt.ksp.var.NI_DND_ITEMS_ARRAY",
+            "kontakt.ksp.var.NI_DND_ITEMS_MIDI",
+        ):
+            self.assertEqual(by_id[sym]["tier"], "L2", f"Wave 7D expected L2 for {sym}")
+        self.assertGreaterEqual(data["summary"]["by_format"]["kontakt"]["pct_L2_plus"], 90.0)
 
 
 if __name__ == "__main__":
