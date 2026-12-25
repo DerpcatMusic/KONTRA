@@ -1,24 +1,42 @@
 //! The Perf page: voices, memory, scripts and the groups they come from, read from
 //! [`EditorSnapshot`]. `Copy report` puts the same numbers on the clipboard as text.
 
-use kontra_design::tally;
+use kontra_design::ui::{self, Plane, PressTone, TextSize, TextTone};
+use kontra_design::{CONTROL, SPACE};
 use kontra_protocol::edit::EditorSnapshot;
 use morf::prelude::*;
 use morf_kit::container::strip_nowrap;
-use morf_kit::{Tokens, Tone};
+use morf_kit::{Face, Tokens, Tone, Type, label};
 
 use super::super::Part;
-use super::mapping_wave::{caption, flush_well, head, mono, stacked};
-use super::widgets::{cell_grid, format_bytes, kit_btn_ghost};
+use super::grid;
+use super::widgets::format_bytes;
 
-/// A name and what was measured for it. Nothing here can be set, so it sits on the plane.
-fn reading(t: &Tokens, name: &str, value: impl Into<String>, tone: Tone) -> El {
+/// A name and what was measured for it. Nothing here can be set, so it sits on `Plane::Panel`.
+fn reading(t: &Tokens, name: &str, value: impl Into<String>, widest: &str, danger: bool) -> El {
+    let val = if danger {
+        label(t, value)
+            .ty(Type::Caption)
+            .face(Face::Mono)
+            .tone(Tone::Danger)
+            .el()
+            .lines(1)
+            .reserve(widest)
+            .text_align(TextAlign::End)
+            .shrink(0)
+    } else {
+        ui::num(t, value, widest)
+    };
     strip_nowrap(
         t,
-        [caption(t, name, Tone::Dim), spacer(), mono(t, value, tone)],
+        [
+            ui::text(t, name, TextSize::Caption, TextTone::Secondary),
+            spacer(),
+            val,
+        ],
     )
-    .pad((t.space.s, 0.0))
-    .h(t.size.control)
+    .pad((SPACE, 0.0))
+    .h(CONTROL)
 }
 
 pub(super) fn view(ui: &mut Ui, t: &Tokens, p: &Part, snap: &EditorSnapshot, part: usize) -> El {
@@ -29,22 +47,33 @@ pub(super) fn view(ui: &mut Ui, t: &Tokens, p: &Part, snap: &EditorSnapshot, par
     let faults: u64 = snap.scripts.iter().map(|s| u64::from(s.faults)).sum();
     let cpu_us: f32 = snap.scripts.iter().map(|s| s.cpu_us).sum();
     let peak = p.level.iter().flatten().copied().fold(0.0, f64::max);
-    let fault_tone = if faults > 0 { Tone::Danger } else { Tone::Ink };
 
     let readings = [
-        ("Voices", snap.active_voices.to_string(), Tone::Ink),
-        ("Memory", format_bytes(snap.ram_bytes), Tone::Ink),
-        ("Zones", loaded_zones.to_string(), Tone::Ink),
-        ("Script time", format!("{cpu_us:.1} µs"), Tone::Ink),
-        ("Peak", format!("{:+.1} dB", level_to_db(peak)), Tone::Ink),
-        ("Disk", format_bytes(snap.disk_bytes), Tone::Ink),
-        ("Purged", purged_zones.to_string(), Tone::Ink),
-        ("Script faults", faults.to_string(), fault_tone),
+        ("Voices", snap.active_voices.to_string(), "000", false),
+        ("Memory", format_bytes(snap.ram_bytes), "0000.0 MiB", false),
+        ("Zones", loaded_zones.to_string(), "00000", false),
+        ("Script time", format!("{cpu_us:.1} µs"), "0000.0 µs", false),
+        (
+            "Peak",
+            format!("{:+.1} dB", level_to_db(peak)),
+            "-120.0 dB",
+            false,
+        ),
+        ("Disk", format_bytes(snap.disk_bytes), "0000.0 MiB", false),
+        ("Purged", purged_zones.to_string(), "00000", false),
+        ("Script faults", faults.to_string(), "000", faults > 0),
     ]
-    .map(|(name, value, tone)| reading(t, name, value, tone));
+    .map(|(name, value, widest, danger)| reading(t, name, value, widest, danger));
 
-    let (copy_el, copy_hit) = kit_btn_ghost(ui, t, format!("ed-{part}-prof-copy"), "Copy report");
-    if copy_hit {
+    let copy = ui::press(
+        ui,
+        t,
+        format!("ed-{part}-prof-copy"),
+        None,
+        "Copy report",
+        PressTone::Quiet,
+    );
+    if copy.changed {
         ui.set_clipboard(build_diagnostic_report(
             snap,
             loaded_zones,
@@ -55,50 +84,56 @@ pub(super) fn view(ui: &mut Ui, t: &Tokens, p: &Part, snap: &EditorSnapshot, par
         ));
     }
 
-    let groups = snap.groups.iter().map(|g| {
-        let (state, tone) = if g.purged {
-            ("Purged", Tone::Dim)
-        } else if g.muted {
-            ("Muted", Tone::Dim)
-        } else {
-            ("", Tone::Ink)
-        };
+    let groups: Vec<El> = snap
+        .groups
+        .iter()
+        .map(|g| {
+            let (state, tone) = if g.purged {
+                ("Purged", TextTone::Secondary)
+            } else if g.muted {
+                ("Muted", TextTone::Secondary)
+            } else {
+                ("", TextTone::Primary)
+            };
+            strip_nowrap(
+                t,
+                [
+                    ui::text(t, &g.name, TextSize::Caption, tone)
+                        .shrink(1.0)
+                        .tip(g.name.clone()),
+                    ui::text(t, state, TextSize::Caption, TextTone::Secondary),
+                    spacer(),
+                    ui::num(t, format!("{} voices", g.active_voices), "000 voices"),
+                    ui::num(t, format!("{} zones", g.zone_count), "00000 zones"),
+                    ui::num(t, format_bytes(g.ram_bytes), "0000.0 MiB"),
+                ],
+            )
+            .pad((SPACE, 0.0))
+            .h(CONTROL)
+            .shrink(0)
+        })
+        .collect();
+
+    let metrics_panel = ui::region(t, Plane::Panel, grid(t, readings.into(), 4));
+    let groups_head = ui::head(
+        t,
+        Plane::Panel,
         strip_nowrap(
             t,
             [
-                caption(t, &g.name, tone).shrink(1.0).tip(g.name.clone()),
-                caption(t, state, Tone::Dim),
-                spacer(),
-                tally(format!("{} voices", g.active_voices), "000 voices", tone),
-                tally(format!("{} zones", g.zone_count), "00000 zones", Tone::Dim),
-                tally(format_bytes(g.ram_bytes), "0000.0 MiB", Tone::Dim),
+                ui::text(t, "Groups", TextSize::Caption, TextTone::Secondary),
+                ui::num(
+                    t,
+                    format!("{} · {purged_groups} purged", snap.groups.len()),
+                    "00 · 00 purged",
+                ),
             ],
-        )
-        .pad((t.space.s, 0.0))
-        .h(t.size.control)
-        .shrink(0)
-    });
-    let groups: Vec<El> = groups.collect();
+        ),
+        copy.el.tip("Copy these readings as text"),
+    );
+    let groups_well = ui::region(t, Plane::Well, ui::down(t, groups));
 
-    stacked(
-        t,
-        [
-            cell_grid(t, readings.into(), 4),
-            head(
-                t,
-                [
-                    caption(t, "Groups", Tone::Dim),
-                    mono(
-                        t,
-                        format!("{} · {purged_groups} purged", snap.groups.len()),
-                        Tone::Dim,
-                    ),
-                ],
-                [copy_el.tip("Copy these readings as text")],
-            ),
-            flush_well(t, groups),
-        ],
-    )
+    ui::down(t, [metrics_panel, groups_head, groups_well])
 }
 
 fn level_to_db(linear: f64) -> f64 {

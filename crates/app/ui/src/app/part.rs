@@ -1,23 +1,26 @@
 //! An open part's stage under its strip: its own face, what it is played with, or the editor.
 
-use kontra_design::{a11y_button, activated, tally};
+use kontra_design::ui::{self, Plane, PressTone, SwitchKind, TextSize, TextTone};
+use kontra_design::{
+    CONTROL, Icon, SMALL, SPACE, TEXT, TIGHT, a11y_button, activated, edges, part_color,
+};
 use kontra_protocol::edit::EditorPillar;
 use kontra_ui_model::{Kind, PageRef};
 use morf::geometry::Point;
 use morf::prelude::*;
 use morf_kit::behavior::{Cx, Edit, Reorder, Target, edge_scroll, move_item, moved_index};
+use morf_kit::container::{group, strip_nowrap};
+use morf_kit::{Tokens, Tone};
+use morf_kit_controls::s2_glyph;
+use morf_kit_data::S2Icon;
+use morf_kit_overlay::{
+    MenuItem, MenuPlace, action_menu_at, context_menu, heading, item, separator,
+};
 
-use super::editor::{band, stacked, title};
+use super::editor::frame_menu;
 use super::{Action, App, FACE_SCALES, Part, PartTab, View};
 use crate::keyboard::note_name;
-use crate::kit::{
-    self, Icon, dim, glyph, hstrip, htight, icon_button, ink_cap, latch, on_raised, vgroup, vtight,
-};
-use crate::theme::{CONTROL, MARK, SMALL, SPACE, TEXT, TIGHT, part_color, secondary};
 use crate::{input, view};
-use morf_kit::container::strip_nowrap;
-use morf_kit::{Tone, Type, label, plate, rule};
-use morf_kit_overlay::{MenuItem, context_menu, heading, item, separator};
 
 #[derive(Default)]
 struct PartHeaderMenuState {
@@ -82,20 +85,22 @@ pub(super) fn header_context_menu(ui: &mut Ui, app: &mut App, out: &mut Vec<Acti
         rows.push(separator());
     }
     rows.push(item("Duplicate", PartHeaderCtxAction::Duplicate(part_idx)));
-    rows.push(item("Mute", PartHeaderCtxAction::Mute(part_idx, !p.mute)).toggle(p.mute));
     rows.push(item("Solo", PartHeaderCtxAction::Solo(part_idx, !p.solo)).toggle(p.solo));
+    rows.push(item("Mute", PartHeaderCtxAction::Mute(part_idx, !p.mute)).toggle(p.mute));
     if !app.single {
         rows.push(separator());
         rows.push(item("Remove", PartHeaderCtxAction::Remove(part_idx)));
     }
+    let t = kontra_design::kit();
     let (el, picked) = context_menu(
         ui,
-        &kontra_design::kit(),
+        &ui::menu(&t),
         "part-header-ctx-menu",
         pos,
         &mut open,
         rows,
     );
+    let el = frame_menu(&t, el);
     if let Some(action) = picked {
         match action {
             PartHeaderCtxAction::Reveal(path) => out.push(Action::RevealPath(path)),
@@ -123,8 +128,10 @@ pub(super) fn header_context_menu(ui: &mut Ui, app: &mut App, out: &mut Vec<Acti
     Some(el)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_cc_learn_menu(
     ui: &mut Ui,
+    t: &Tokens,
     part: usize,
     tree: &kontra_ui_model::Interface,
     armed: &Option<(String, Option<usize>)>,
@@ -189,12 +196,13 @@ fn build_cc_learn_menu(
         .map(|(i, lbl)| item(lbl.clone(), i));
     let (el, picked) = context_menu(
         ui,
-        &kontra_design::kit(),
+        &ui::menu(t),
         &menu_id,
         Point::new(mx as f32, my as f32),
         &mut open,
         rows,
     );
+    let el = frame_menu(t, el);
     if let Some(act) = picked.and_then(|pick| actions.into_iter().nth(pick)) {
         out.push(act);
     }
@@ -255,6 +263,7 @@ pub(super) fn open_in_editor(p: &mut Part, v: &mut View) {
 }
 
 /// `room`: the width and height the rack has for a library's view (0 while unknown).
+#[allow(clippy::too_many_lines)]
 pub(super) fn view(
     ui: &mut Ui,
     p: &mut Part,
@@ -267,6 +276,7 @@ pub(super) fn view(
     let stage = Stage::of(p);
     let el = match (stage, &mut p.face) {
         (Stage::Face, Some(face)) => {
+            let t = kontra_design::kit();
             let pads = if single { 0. } else { f64::from(TIGHT + SPACE) };
             let room = (room.0, (room.1 - pads).max(0.));
             let size = face
@@ -346,6 +356,7 @@ pub(super) fn view(
             );
             let learn_popup = build_cc_learn_menu(
                 ui,
+                &t,
                 n,
                 &face.tree,
                 &p.cc_learn_armed,
@@ -363,11 +374,11 @@ pub(super) fn view(
             let overflow_y = size.1 * scale + tray_h > room.1 + 0.5 && room.1 > 0.;
             let tray = swap_tray(
                 ui,
+                &t,
                 &face.tree,
                 &mut face.pictures,
                 swaps,
                 (n, room.0),
-                v,
                 out,
             );
             if let Some(id) = opened {
@@ -452,10 +463,10 @@ pub(super) fn view(
             };
             out.extend(edits.into_iter().filter_map(edit_to_action));
             let with_tray = |base: El, tray: Option<El>| match tray {
-                Some(t) => vgroup([base, t]).w(Len::Pct(100.)),
+                Some(tr) => group(&t, [base, tr]).w(Len::Pct(100.)),
                 None => base,
             };
-            match (overflow_x, overflow_y) {
+            let face_body = match (overflow_x, overflow_y) {
                 (true, true) => {
                     let face_h = if tray.is_some() {
                         (room.1 - tray_h).max(f64::from(CONTROL) * 4.)
@@ -468,7 +479,7 @@ pub(super) fn view(
                         .scroll_both()
                         .id(format!("part-{n}-face-y"));
                     match tray {
-                        Some(t) => col![s, t].w(Len::Pct(100.)),
+                        Some(tr) => col![s, tr].w(Len::Pct(100.)),
                         None => s,
                     }
                 }
@@ -495,21 +506,20 @@ pub(super) fn view(
                         .id(format!("part-{n}-face-x")),
                     tray,
                 ),
-            }
+            };
+            ui::region(
+                &t,
+                Plane::Stage,
+                face_body.pad(edges(TIGHT, SPACE, SPACE, SPACE)),
+            )
         }
         (Stage::Edit, _) => super::editor::view(ui, p, n, room.1 as f32, v, out),
         // Clear of the rack's scroll thumb, as the editor's pane is.
         (Stage::Face | Stage::Play, _) => {
-            super::sound::view(ui, p, n, v, out).pad(kit::edges(0., SPACE, 0., 0.))
+            super::sound::view(ui, p, n, v, out).pad(edges(0., SPACE, 0., 0.))
         }
     };
-    let el = el.w(Len::Pct(100.));
-    if stage == Stage::Face {
-        el.pad(kit::edges(TIGHT, SPACE, SPACE, SPACE))
-    } else {
-        // Panels of their own, flush with the part's header.
-        el
-    }
+    el.w(Len::Pct(100.))
 }
 
 const TRAY_CELL: f64 = TEXT as f64 * 15.;
@@ -537,28 +547,31 @@ fn tray_height(count: usize, width: f64, has_indicators: bool) -> f64 {
     space + rows * row_h + (rows - 1.) * space
 }
 
-fn swap_badge(text: String, lit: bool, tip: String, id: String) -> El {
-    let lbl = if lit { ink_cap(text) } else { dim(text) }
-        .text_size(SMALL * 0.85)
-        .lines(1);
-    on_raised(
-        row![lbl]
-            .align(Align::Center)
-            .pad((TIGHT * 0.35, TIGHT))
-            .radius(MARK),
+fn swap_badge(t: &Tokens, text: String, lit: bool, tip: String, id: String) -> El {
+    let tone = if lit {
+        TextTone::Primary
+    } else {
+        TextTone::Secondary
+    };
+    let lbl = ui::text(t, text, TextSize::Caption, tone).text_size(SMALL * 0.85);
+    ui::region(
+        t,
+        if lit { Plane::Control } else { Plane::Panel },
+        row![lbl].align(Align::Center).pad((TIGHT * 0.35, TIGHT)),
     )
     .shrink(0)
     .tip(tip)
     .id(id)
 }
 
+#[allow(clippy::too_many_lines)]
 fn swap_tray(
     ui: &mut Ui,
+    t: &Tokens,
     tree: &kontra_ui_model::Interface,
     pictures: &mut kontra_ui_pictures::Pictures,
     swaps: &[usize],
     (n, width): (usize, f64),
-    v: &mut View,
     out: &mut Vec<Action>,
 ) -> Option<El> {
     if swaps.is_empty() {
@@ -580,11 +593,14 @@ fn swap_tray(
         let shown: Vec<&kontra_ui_model::MenuItem> = items.iter().filter(|i| i.visible).collect();
         let labels: Vec<&str> = shown.iter().map(|i| i.text.as_str()).collect();
         let current = shown.iter().position(|i| i.value == w.number() as i32);
+        let mut sel = current.unwrap_or(0);
         let title = current.and_then(|c| labels.get(c)).copied().unwrap_or("");
         let full = format!("{}: {title}", w.text);
         let id = crate::view::surface(n, m);
-        let pick = kit::select(ui, &mut v.menu, &id, (title, &full), &labels, current);
-        if let Some(item) = pick.changed.and_then(|k| shown.get(k)) {
+        let pick = ui::pick(ui, t, &id, &full, &mut sel, &labels);
+        if pick.changed
+            && let Some(item) = shown.get(sel)
+        {
             let value = usize::try_from(item.value)
                 .ok()
                 .and_then(|i| w.rebuild_values.get(i))
@@ -624,16 +640,14 @@ fn swap_tray(
             head_items.push(thumb_el);
         }
         head_items.push(
-            dim(w.text.clone())
-                .lines(1)
-                .min_w(0)
+            ui::text(t, &w.text, TextSize::Caption, TextTone::Secondary)
                 .max_w(TRAY_CELL * 0.4)
                 .tip(w.text.clone()),
         );
         // The selector normally fills a whole row. Here it shares that row
         // with a thumbnail and title, so only claim the remaining width.
         head_items.push(pick.el.grow(1).shrink(1).basis(0.).min_w(0));
-        let head = htight(head_items).min_w(0).w(Len::Pct(100.));
+        let head = strip_nowrap(t, head_items).min_w(0).w(Len::Pct(100.));
 
         let mut badges = Vec::new();
         if let Some(suffix) = w.name.strip_prefix("swap_") {
@@ -654,6 +668,7 @@ fn swap_tray(
                     mic.tooltip.clone()
                 };
                 badges.push(swap_badge(
+                    t,
                     text.to_owned(),
                     false,
                     tip,
@@ -670,6 +685,7 @@ fn swap_tray(
                     bleed.tooltip.clone()
                 };
                 badges.push(swap_badge(
+                    t,
                     label.to_owned(),
                     active,
                     tip,
@@ -715,7 +731,7 @@ fn swap_tray(
                     prev.tooltip.clone()
                 };
                 badges.push(
-                    swap_badge(label.clone(), true, tip, btn_id)
+                    swap_badge(t, label.clone(), true, tip, btn_id)
                         .control(a11y_button(format!("Audition {label}"))),
                 );
             }
@@ -724,11 +740,15 @@ fn swap_tray(
         let cell = if badges.is_empty() {
             head.grow(1).basis(0.)
         } else {
-            let strip = htight(badges)
+            let strip = strip_nowrap(t, badges)
                 .w(Len::Pct(100.))
                 .scroll_x()
                 .id(format!("part-{n}-swap-strip-{m}"));
-            vtight([head, strip]).min_w(0).grow(1).basis(0.)
+            col([head, strip])
+                .align(Align::Stretch)
+                .min_w(0)
+                .grow(1)
+                .basis(0.)
         };
         cells.push(cell);
     }
@@ -737,9 +757,13 @@ fn swap_tray(
     while cells.peek().is_some() {
         let mut line: Vec<El> = cells.by_ref().take(cols).collect();
         line.extend((line.len()..cols).map(|_| spacer().grow(1).basis(0.)));
-        rows.push(hstrip(line).w(Len::Pct(100.)));
+        rows.push(strip_nowrap(t, line).w(Len::Pct(100.)));
     }
-    Some(vgroup(rows).w(Len::Pct(100.)).id(format!("part-{n}-swaps")))
+    Some(
+        group(t, rows)
+            .w(Len::Pct(100.))
+            .id(format!("part-{n}-swaps")),
+    )
 }
 
 fn fit_single(room: (f64, f64), size: (f64, f64)) -> f64 {
@@ -816,37 +840,45 @@ fn drag_articulations(ui: &mut Ui, p: &mut Part, n: usize, v: &mut View, out: &m
     }
 }
 
-/// The part's articulations: click one to play it, drag its grip to move it.
+/// The part's articulations on `Plane::Panel`: click one to play it, drag its grip to move it.
 pub(super) fn articulations(
     ui: &mut Ui,
+    t: &Tokens,
     p: &mut Part,
     n: usize,
     v: &mut View,
     out: &mut Vec<Action>,
 ) -> El {
-    let t = kontra_design::kit();
-    let keys = latch(
+    let mut show_keys = !v.keys_hidden;
+    let keys = ui::switch(
         ui,
+        t,
         format!("part-{n}-keys"),
+        SwitchKind::Plain,
         "Keys",
-        "Show keyswitch notes",
-        !v.keys_hidden,
+        &mut show_keys,
+        true,
     );
     if keys.changed {
-        v.keys_hidden = !v.keys_hidden;
+        v.keys_hidden = !show_keys;
     }
-    let head = band(
-        &t,
-        [
-            title(&t, "Keyswitches"),
-            tally(p.articulations.len().to_string(), "0", Tone::Dim),
-        ],
-        [keys.el],
+    let head = ui::head(
+        t,
+        Plane::Panel,
+        strip_nowrap(
+            t,
+            [
+                ui::text(t, "Keyswitches", TextSize::Caption, TextTone::Secondary),
+                ui::num(t, p.articulations.len().to_string(), "0"),
+            ],
+        ),
+        keys.el.tip("Show keyswitch notes"),
     );
 
     drag_articulations(ui, p, n, v, out);
     let mut picked = None;
     let mut rows: Vec<El> = Vec::new();
+    let mut menus: Vec<El> = Vec::new();
     for a in 0..p.articulations.len() {
         let Some((name, key)) = p.articulations.get(a) else {
             continue;
@@ -858,68 +890,84 @@ pub(super) fn articulations(
         }
         let grip = grip_id(n, name);
         let more_id = format!("{id}-more");
-        let open = v.menu.as_deref() == Some(more_id.as_str());
-        let more = icon_button(
+        let mut open = v.menu.as_deref() == Some(more_id.as_str());
+        let more = ui::press(
             ui,
+            t,
             more_id.clone(),
-            Icon::More,
+            Some(Icon::More),
             if open { "" } else { "More" },
-            false,
+            PressTone::Quiet,
         );
-        let mut cells = vec![
-            stack![glyph(Icon::Grip, TEXT, secondary(), false).centered()]
-                .size(CONTROL, CONTROL)
-                .cursor(Cursor::Grab)
-                .tip("Drag to reorder")
-                .id(grip),
-            plate(part_color(a), []).w(MARK).h(CONTROL).shrink(0),
-            label(&t, name.as_str())
-                .ty(Type::Label)
-                .tone(if selected { Tone::Ink } else { Tone::Dim })
-                .el()
-                .lines(1)
-                .min_w(0)
-                .grow(1)
-                .tip(name.clone()),
-        ];
+        if more.changed {
+            open = !open;
+            v.menu = open.then(|| more_id.clone());
+        }
+        let mut end_items: Vec<El> = Vec::new();
         if a == p.default_articulation {
-            cells.push(
-                label(&t, "Default")
-                    .ty(Type::Caption)
-                    .tone(Tone::Dim)
-                    .el()
-                    .shrink(0),
-            );
+            end_items
+                .push(ui::text(t, "Default", TextSize::Caption, TextTone::Secondary).shrink(0));
         }
         if !v.keys_hidden
             && let Some(ks) = key
         {
-            cells.push(tally(
-                note_name(*ks),
-                "C#-2",
-                if selected { Tone::Ink } else { Tone::Dim },
-            ));
+            end_items.push(ui::num(t, note_name(*ks), "C#-2"));
         }
-        cells.push(more.el);
-        if kit::toggle(&mut v.menu, &more_id, more.changed) {
-            let m = kit::named_menu(ui, &mut v.menu, &more_id, &["Make default"], None);
-            if m.changed.is_some() {
+        end_items.push(more.el);
+        if open {
+            let (menu_el, chosen) = action_menu_at(
+                ui,
+                &ui::menu(t),
+                &more_id,
+                MenuPlace::default(),
+                &mut open,
+                vec![item("Make default", ())],
+            );
+            if chosen.is_some() {
                 p.default_articulation = a;
                 out.push(Action::DefaultArticulation(n, a));
             }
-            cells.push(m.el);
+            if !open {
+                v.menu = None;
+            }
+            menus.push(frame_menu(t, menu_el));
         }
-        let body = strip_nowrap(&t, cells)
-            .h(CONTROL)
-            .w(Len::Pct(100.))
-            .pad((TIGHT, 0.))
-            .control(a11y_button(name.clone()))
-            .id(id);
-        rows.push(if selected {
-            on_raised(body).radius(0)
-        } else {
-            body
-        });
+
+        let grip_el = stack![s2_glyph(t, S2Icon::DragHandle, t.tone(Tone::Dim), TEXT).centered()]
+            .size(CONTROL, CONTROL)
+            .shrink(0)
+            .cursor(Cursor::Grab)
+            .tip("Drag to reorder")
+            .id(grip);
+        let lead = strip_nowrap(
+            t,
+            [
+                grip_el,
+                ui::text(
+                    t,
+                    name.as_str(),
+                    TextSize::Body,
+                    if selected {
+                        TextTone::Primary
+                    } else {
+                        TextTone::Secondary
+                    },
+                )
+                .tip(name.clone()),
+            ],
+        )
+        .flex(1.0)
+        .min_w(0);
+        let row_el = ui::item(
+            t,
+            &id,
+            selected,
+            Some(part_color(a)),
+            lead,
+            strip_nowrap(t, end_items),
+        )
+        .control(a11y_button(name.clone()));
+        rows.push(row_el);
     }
     if let Some(a) = picked {
         p.articulation = a;
@@ -931,7 +979,13 @@ pub(super) fn articulations(
         .max_h(CONTROL * LISTED)
         .scroll_y()
         .id(articulations_id(n));
-    stacked([head, rule(&t), list]).id(format!("part-{n}-articulations"))
+    let panel = ui::region(t, Plane::Panel, ui::down(t, [head, list]))
+        .id(format!("part-{n}-articulations"));
+    if menus.is_empty() {
+        panel
+    } else {
+        stack([panel].into_iter().chain(menus))
+    }
 }
 
 #[cfg(test)]

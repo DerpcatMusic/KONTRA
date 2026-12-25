@@ -1,27 +1,26 @@
-//! The structure tree: one flush panel of control-high rows, a hairline between its tiers.
+//! The structure tree: one flush `Plane::Sidebar` (`#1c1c1c`) panel of control-high rows
+//! (`ui::item`), a hairline between its tiers.
 //!
-//! Keyswitches, buses, groups with their zones, scripts and macros, over a filter at the foot.
-//! Right-click a bus, group or zone for its menu (a zone's holds `Open Sample Location`).
+//! Keyswitches, buses, groups with their zones, scripts and macros, over a `Plane::Well` filter
+//! (`ui::entry`) at the foot. Solo always stands left of mute (`S M`). Right-click a bus, group
+//! or zone for its framed `Plane::Popup` menu (a zone's holds `Open Sample Location`).
 
-use kontra_design::{Icon, glyph, hhair, note_name, tally};
+use kontra_design::ui::{self, Plane, PressTone, SwitchKind, TextSize, TextTone};
+use kontra_design::{Icon, activated, note_name, part_color};
 use kontra_protocol::edit::{
     EditOp, EditScope, EditorPillar, EditorRack, EditorSelection, EditorSnapshot,
 };
 use morf::geometry::Point;
 use morf::prelude::*;
 use morf_kit::container::strip_nowrap;
-use morf_kit::{Face, Role, Tokens, Tone, Type, activated, dot, label, plate, rule};
-use morf_kit_controls::ToggleStyle;
-use morf_kit_entry::{EntryOpts, entry};
+use morf_kit::{Tokens, Tone, dot};
 use morf_kit_overlay::{MenuItem, context_menu, heading, item, separator, submenu};
 
 use super::super::{Action, Part};
+use super::frame_menu;
 use super::widgets::{
-    TreeContextTarget, WorkbenchTab, WorkbenchUiState, accent_notch, bus_color, emit_edit,
-    kit_btn_add, kit_btn_danger, kit_btn_ghost, kit_toggle, line, plane, selected_group, stacked,
-    status_dot, title,
+    TreeContextTarget, WorkbenchTab, WorkbenchUiState, bus_color, emit_edit, selected_group,
 };
-use crate::theme::{TEXT, part_color, secondary};
 
 #[derive(Debug, Clone)]
 enum TreeCtxAction {
@@ -76,27 +75,15 @@ pub(super) fn existing_sample_path(raw: &str) -> Option<String> {
     None
 }
 
-/// A row of the tree; the selected one steps up a plane.
-fn tree_row(t: &Tokens, selected: bool, body: El) -> El {
-    if selected {
-        plane(t, Role::Control, body)
-    } else {
-        body
-    }
-}
-
-/// A row whose `lead` takes all the room its `end` controls leave.
-fn led_row(t: &Tokens, lead: El, end: impl IntoIterator<Item = El>) -> El {
-    let end = end.into_iter().map(|e| e.shrink(0));
-    strip_nowrap(t, [lead.grow(1.0).min_w(0)].into_iter().chain(end))
-        .min_h(t.size.control)
-        .pad((t.space.m, 0.0))
-        .shrink(0)
-}
-
 /// A tier's name and how many it holds.
-fn tier(t: &Tokens, name: &str, count: usize) -> [El; 2] {
-    [title(t, name), tally(count.to_string(), "0", Tone::Dim)]
+fn tier(t: &Tokens, name: &str, count: usize) -> El {
+    strip_nowrap(
+        t,
+        [
+            ui::text(t, name, TextSize::Caption, TextTone::Secondary),
+            ui::num(t, count.to_string(), "0"),
+        ],
+    )
 }
 
 fn collect_articulations(p: &Part, snap: &EditorSnapshot) -> Vec<ArticulationEntry> {
@@ -213,39 +200,40 @@ pub(super) fn view(
     } else {
         snap.library_name.as_str()
     };
-    let inst_row = tree_row(
+    let inst_row = ui::item(
         t,
+        &inst_id,
         inst_sel,
-        line(
-            t,
-            [label(t, inst_name)
-                .ty(Type::Label)
-                .tone(Tone::Ink)
-                .el()
-                .lines(1)
-                .min_w(0)],
-            [],
-        ),
+        None,
+        ui::text(t, inst_name, TextSize::Body, TextTone::Primary),
+        row([]),
     )
-    .id(&inst_id)
     .control(A11y::new("Select instrument root", "button"));
     sections.push(inst_row);
 
     // --- 1. TIER 1: ARTICULATIONS / KEYSWITCHES ---
     let articulations = collect_articulations(p, snap);
     if !articulations.is_empty() {
-        let mut art_header_end: Vec<El> = Vec::new();
-        if state.tree_art_filter.is_some() {
-            let (clear_el, clear_hit) =
-                kit_btn_ghost(ui, t, format!("ed-{part}-tree-art-clear"), "All");
-            if clear_hit {
+        let art_header_end = if state.tree_art_filter.is_some() {
+            let clear = ui::press(
+                ui,
+                t,
+                format!("ed-{part}-tree-art-clear"),
+                None,
+                "All",
+                PressTone::Quiet,
+            );
+            if clear.changed {
                 state.tree_art_filter = None;
             }
-            art_header_end.push(clear_el);
-        }
+            clear.el
+        } else {
+            row([])
+        };
 
-        let mut art_rows: Vec<El> = vec![line(
+        let mut art_rows: Vec<El> = vec![ui::head(
             t,
+            Plane::Sidebar,
             tier(t, "Keyswitches", articulations.len()),
             art_header_end,
         )];
@@ -272,42 +260,40 @@ pub(super) fn view(
                 }
             }
 
-            let notch = accent_notch(t, part_color(i));
-            let name_el = label(t, &art.name)
-                .ty(Type::Label)
-                .tone(if is_active { Tone::Ink } else { Tone::Dim })
-                .el()
-                .lines(1)
-                .min_w(0);
-
-            let mut trailing: Vec<El> = Vec::new();
-            if let Some(ks) = &art.keyswitch {
-                trailing.push(
-                    label(t, ks)
-                        .ty(Type::Caption)
-                        .face(Face::Mono)
-                        .tone(if is_active { Tone::Ink } else { Tone::Dim })
-                        .el(),
-                );
-            }
+            let name_el = ui::text(
+                t,
+                &art.name,
+                TextSize::Body,
+                if is_active {
+                    TextTone::Primary
+                } else {
+                    TextTone::Secondary
+                },
+            );
+            let end = art
+                .keyswitch
+                .as_deref()
+                .map_or_else(|| row([]), |ks| ui::num(t, ks, "C#-2"));
             art_rows.push(
-                tree_row(t, is_active, line(t, [notch, name_el], trailing))
-                    .id(&art_id)
-                    .control(A11y::new(
-                        format!("Select articulation {}", art.name),
-                        "button",
-                    )),
+                ui::item(t, &art_id, is_active, Some(part_color(i)), name_el, end).control(
+                    A11y::new(format!("Select articulation {}", art.name), "button"),
+                ),
             );
         }
 
-        sections.push(rule(t));
-        sections.push(stacked(art_rows));
+        sections.push(col(art_rows).align(Align::Stretch).shrink(0));
     }
 
     // --- 2. TIER 2: BUSES / SIGNALS ---
-    let (add_bus_el, add_bus_hit) =
-        kit_btn_add(ui, t, format!("ed-{part}-tree-add-bus"), "Add bus");
-    if add_bus_hit {
+    let add_bus = ui::press(
+        ui,
+        t,
+        format!("ed-{part}-tree-add-bus"),
+        Some(Icon::Plus),
+        "Add bus",
+        PressTone::Quiet,
+    );
+    if add_bus.changed {
         emit_edit(
             out,
             part,
@@ -317,135 +303,136 @@ pub(super) fn view(
             },
         );
     }
-    let mut bus_rows: Vec<El> = vec![line(t, tier(t, "Buses", snap.buses.len()), [add_bus_el])];
+    let mut bus_rows: Vec<El> = vec![ui::head(
+        t,
+        Plane::Sidebar,
+        tier(t, "Buses", snap.buses.len()),
+        add_bus.el,
+    )];
 
-    {
-        for b in &snap.buses {
-            if !filter_q.is_empty() && !b.name.to_ascii_lowercase().contains(&filter_q) {
-                continue;
-            }
-            let row_id = format!("ed-{part}-tree-bus-{}", b.index);
-            if activated(ui, &row_id) {
-                selection.scope = EditScope::Bus {
-                    part: part_u8,
-                    bus: b.index,
-                };
-                selection.active_rack = EditorRack::Bus(b.index);
-            }
-            if ui.clicked_with(&row_id, Button::Secondary) {
-                state.tree_menu_target = Some(TreeContextTarget::Bus(b.index));
-                state.tree_menu_open = true;
-                if let Some(pos) = ui.last_pointer() {
-                    state.tree_menu_pos = Point::new(pos.x, pos.y);
-                }
-            }
-            let is_sel = matches!(selection.scope, EditScope::Bus { bus, .. } if bus == b.index);
-
-            let (out_el, out_hit) = kit_btn_ghost(
-                ui,
-                t,
-                format!("ed-{part}-tree-bus-{}-out", b.index),
-                &format!("st.{}", u16::from(b.output) + 1),
-            );
-            if out_hit {
-                emit_edit(
-                    out,
-                    part,
-                    0,
-                    EditOp::SetBusOutput {
-                        bus: b.index,
-                        output: (b.output + 1) % 16,
-                    },
-                );
-            }
-
-            let (mute_el, mute_hit) = kit_toggle(
-                ui,
-                t,
-                format!("ed-{part}-tree-bus-{}-m", b.index),
-                "M",
-                b.muted,
-                ToggleStyle::latch(Tone::Warning),
-            );
-            if mute_hit {
-                emit_edit(
-                    out,
-                    part,
-                    0,
-                    EditOp::SetBusMute {
-                        bus: b.index,
-                        muted: !b.muted,
-                    },
-                );
-            }
-
-            let (solo_el, solo_hit) = kit_toggle(
-                ui,
-                t,
-                format!("ed-{part}-tree-bus-{}-s", b.index),
-                "S",
-                b.solo,
-                ToggleStyle::latch(Tone::Accent),
-            );
-            if solo_hit {
-                emit_edit(
-                    out,
-                    part,
-                    0,
-                    EditOp::SetBusSolo {
-                        bus: b.index,
-                        solo: !b.solo,
-                    },
-                );
-            }
-
-            let (del_el, del_hit) =
-                kit_btn_danger(ui, t, format!("ed-{part}-tree-bus-{}-del", b.index), "×");
-            if del_hit {
-                emit_edit(out, part, 0, EditOp::RemoveBus { bus: b.index });
-            }
-
-            let indicator_color = if b.muted {
-                t.tone(Tone::Dim)
-            } else if b.solo {
-                t.tone(Tone::Accent)
-            } else {
-                bus_color(b.index)
-            };
-            let bus_dot = plate(indicator_color, [])
-                .size(t.size.dot, t.size.dot)
-                .shrink(0);
-
-            let name_el = strip_nowrap(
-                t,
-                [
-                    bus_dot,
-                    label(t, &b.name)
-                        .ty(Type::Label)
-                        .tone(if b.muted { Tone::Dim } else { Tone::Ink })
-                        .el()
-                        .lines(1)
-                        .min_w(0),
-                ],
-            )
-            .min_h(t.size.control)
-            .id(&row_id)
-            .control(A11y::new(format!("Select bus {}", b.name), "button"));
-
-            bus_rows.push(tree_row(
-                t,
-                is_sel,
-                led_row(t, name_el, [hhair([out_el, mute_el, solo_el, del_el])]),
-            ));
+    for b in &snap.buses {
+        if !filter_q.is_empty() && !b.name.to_ascii_lowercase().contains(&filter_q) {
+            continue;
         }
+        let row_id = format!("ed-{part}-tree-bus-{}", b.index);
+        if activated(ui, &row_id) {
+            selection.scope = EditScope::Bus {
+                part: part_u8,
+                bus: b.index,
+            };
+            selection.active_rack = EditorRack::Bus(b.index);
+        }
+        if ui.clicked_with(&row_id, Button::Secondary) {
+            state.tree_menu_target = Some(TreeContextTarget::Bus(b.index));
+            state.tree_menu_open = true;
+            if let Some(pos) = ui.last_pointer() {
+                state.tree_menu_pos = Point::new(pos.x, pos.y);
+            }
+        }
+        let is_sel = matches!(selection.scope, EditScope::Bus { bus, .. } if bus == b.index);
+
+        let out_r = ui::press(
+            ui,
+            t,
+            format!("ed-{part}-tree-bus-{}-out", b.index),
+            None,
+            &format!("st.{}", u16::from(b.output) + 1),
+            PressTone::Quiet,
+        );
+        if out_r.changed {
+            emit_edit(
+                out,
+                part,
+                0,
+                EditOp::SetBusOutput {
+                    bus: b.index,
+                    output: (b.output + 1) % 16,
+                },
+            );
+        }
+
+        // S stands left of M, always.
+        let mut solo = b.solo;
+        let solo_r = ui::switch(
+            ui,
+            t,
+            format!("ed-{part}-tree-bus-{}-s", b.index),
+            SwitchKind::Solo,
+            "Solo bus",
+            &mut solo,
+            true,
+        );
+        if solo_r.changed {
+            emit_edit(out, part, 0, EditOp::SetBusSolo { bus: b.index, solo });
+        }
+
+        let mut muted = b.muted;
+        let mute_r = ui::switch(
+            ui,
+            t,
+            format!("ed-{part}-tree-bus-{}-m", b.index),
+            SwitchKind::Mute,
+            "Mute bus",
+            &mut muted,
+            true,
+        );
+        if mute_r.changed {
+            emit_edit(
+                out,
+                part,
+                0,
+                EditOp::SetBusMute {
+                    bus: b.index,
+                    muted,
+                },
+            );
+        }
+
+        let del_r = ui::press(
+            ui,
+            t,
+            format!("ed-{part}-tree-bus-{}-del", b.index),
+            Some(Icon::Close),
+            "Remove bus",
+            PressTone::Danger,
+        );
+        if del_r.changed {
+            emit_edit(out, part, 0, EditOp::RemoveBus { bus: b.index });
+        }
+
+        let mark = if b.muted {
+            t.tone(Tone::Dim)
+        } else {
+            bus_color(b.index)
+        };
+        let name_el = ui::text(
+            t,
+            &b.name,
+            TextSize::Body,
+            if b.muted {
+                TextTone::Secondary
+            } else {
+                TextTone::Primary
+            },
+        );
+        let controls = ui::across(t, [out_r.el, solo_r.el, mute_r.el, del_r.el]);
+        bus_rows.push(
+            ui::item(t, &row_id, is_sel, Some(mark), name_el, controls)
+                .control(A11y::new(format!("Select bus {}", b.name), "button")),
+        );
     }
-    sections.push(rule(t));
-    sections.push(stacked(bus_rows));
+    sections.push(col(bus_rows).align(Align::Stretch).shrink(0));
 
     // --- 3. TIER 3: GROUPS & NESTED ZONES ---
-    let (add_grp_el, add_grp_hit) =
-        kit_btn_add(ui, t, format!("ed-{part}-tree-add-grp"), "Add group");
-    if add_grp_hit {
+    let add_grp = ui::press(
+        ui,
+        t,
+        format!("ed-{part}-tree-add-grp"),
+        Some(Icon::Plus),
+        "Add group",
+        PressTone::Quiet,
+    );
+    if add_grp.changed {
         emit_edit(
             out,
             part,
@@ -460,322 +447,347 @@ pub(super) fn view(
     let art_matches_any =
         active_art.is_some_and(|art| snap.groups.iter().any(|g| group_matches_art(g, art)));
 
-    let mut grp_head = tier(t, "Groups", snap.groups.len()).to_vec();
+    let mut grp_head_parts = vec![tier(t, "Groups", snap.groups.len())];
     if selection.edit_all_groups {
-        grp_head.push(dot(t, Tone::Warning));
+        grp_head_parts.push(dot(t, Tone::Warning));
     }
-    let (all_el, all_hit) = kit_toggle(
+    let mut edit_all = selection.edit_all_groups;
+    let all_r = ui::switch(
         ui,
         t,
         format!("ed-{part}-edit-all-groups"),
+        SwitchKind::Plain,
         "All",
-        selection.edit_all_groups,
-        ToggleStyle::latch(Tone::Warning),
+        &mut edit_all,
+        true,
     );
-    if all_hit {
-        selection.edit_all_groups = !selection.edit_all_groups;
+    if all_r.changed {
+        selection.edit_all_groups = edit_all;
     }
-    let all_el = all_el.tip("Edits reach every group");
-    let mut grp_rows: Vec<El> = vec![line(t, grp_head, [hhair([all_el, add_grp_el])])];
+    let mut grp_rows: Vec<El> = vec![ui::head(
+        t,
+        Plane::Sidebar,
+        strip_nowrap(t, grp_head_parts),
+        ui::across(t, [all_r.el.tip("Edits reach every group"), add_grp.el]),
+    )];
 
     let cur_grp = selected_group(selection);
-    {
-        for g in &snap.groups {
-            if let Some(art) = active_art
-                && art_matches_any
-                && !group_matches_art(g, art)
-            {
-                continue;
-            }
-            let matching_zones: Vec<_> = snap
-                .zones
-                .iter()
-                .filter(|z| {
-                    z.group == g.index
-                        && (filter_q.is_empty()
-                            || z.sample_name.to_ascii_lowercase().contains(&filter_q))
-                })
-                .collect();
-            let grp_name_matches = filter_q.is_empty()
-                || g.name.to_ascii_lowercase().contains(&filter_q)
-                || g.start_rule_summary
-                    .to_ascii_lowercase()
-                    .contains(&filter_q);
-            if !grp_name_matches && matching_zones.is_empty() {
-                continue;
-            }
+    for g in &snap.groups {
+        if let Some(art) = active_art
+            && art_matches_any
+            && !group_matches_art(g, art)
+        {
+            continue;
+        }
+        let matching_zones: Vec<_> = snap
+            .zones
+            .iter()
+            .filter(|z| {
+                z.group == g.index
+                    && (filter_q.is_empty()
+                        || z.sample_name.to_ascii_lowercase().contains(&filter_q))
+            })
+            .collect();
+        let grp_name_matches = filter_q.is_empty()
+            || g.name.to_ascii_lowercase().contains(&filter_q)
+            || g.start_rule_summary
+                .to_ascii_lowercase()
+                .contains(&filter_q);
+        if !grp_name_matches && matching_zones.is_empty() {
+            continue;
+        }
 
-            let row_id = format!("ed-{part}-tree-grp-{}", g.index);
-            if activated(ui, &row_id) {
+        let row_id = format!("ed-{part}-tree-grp-{}", g.index);
+        if activated(ui, &row_id) {
+            selection.scope = EditScope::Group {
+                part: part_u8,
+                group: g.index,
+            };
+        }
+        if ui.double_click(&row_id) {
+            state.renaming_group = Some(g.index);
+            state.rename_buf = g.name.clone();
+        }
+        if ui.clicked_with(&row_id, Button::Secondary) {
+            state.tree_menu_target = Some(TreeContextTarget::Group(g.index));
+            state.tree_menu_open = true;
+            if let Some(pos) = ui.last_pointer() {
+                state.tree_menu_pos = Point::new(pos.x, pos.y);
+            }
+        }
+        let is_sel = matches!(
+            selection.scope,
+            EditScope::Group { group, .. } | EditScope::Zone { group, .. } if group == g.index
+        );
+        let is_expanded = (is_sel || Some(g.index) == cur_grp || !filter_q.is_empty())
+            && !state.tree_collapsed_groups.contains(&g.index);
+
+        let exp_id = format!("ed-{part}-tree-grp-{}-exp", g.index);
+        let arrow = if is_expanded { Icon::Down } else { Icon::Right };
+        let exp_r = ui::press(
+            ui,
+            t,
+            &exp_id,
+            Some(arrow),
+            &format!("Toggle zones for {}", g.name),
+            PressTone::Quiet,
+        );
+        if exp_r.changed {
+            if is_expanded {
+                state.tree_collapsed_groups.insert(g.index);
+            } else {
+                state.tree_collapsed_groups.remove(&g.index);
                 selection.scope = EditScope::Group {
                     part: part_u8,
                     group: g.index,
                 };
             }
-            if ui.double_click(&row_id) {
-                state.renaming_group = Some(g.index);
-                state.rename_buf = g.name.clone();
-            }
-            if ui.clicked_with(&row_id, Button::Secondary) {
-                state.tree_menu_target = Some(TreeContextTarget::Group(g.index));
-                state.tree_menu_open = true;
-                if let Some(pos) = ui.last_pointer() {
-                    state.tree_menu_pos = Point::new(pos.x, pos.y);
-                }
-            }
-            let is_sel = matches!(
-                selection.scope,
-                EditScope::Group { group, .. } | EditScope::Zone { group, .. } if group == g.index
+        }
+
+        // S stands left of M, always.
+        let mut solo = g.solo;
+        let solo_r = ui::switch(
+            ui,
+            t,
+            format!("ed-{part}-tree-grp-{}-s", g.index),
+            SwitchKind::Solo,
+            "Solo group",
+            &mut solo,
+            true,
+        );
+        if solo_r.changed {
+            emit_edit(
+                out,
+                part,
+                0,
+                EditOp::SetGroupSolo {
+                    group: g.index,
+                    solo,
+                },
             );
-            let is_expanded = (is_sel || Some(g.index) == cur_grp || !filter_q.is_empty())
-                && !state.tree_collapsed_groups.contains(&g.index);
+        }
 
-            let exp_id = format!("ed-{part}-tree-grp-{}-exp", g.index);
-            if activated(ui, &exp_id) {
-                if is_expanded {
-                    state.tree_collapsed_groups.insert(g.index);
-                } else {
-                    state.tree_collapsed_groups.remove(&g.index);
-                    selection.scope = EditScope::Group {
-                        part: part_u8,
-                        group: g.index,
-                    };
+        let mut muted = g.muted;
+        let mute_r = ui::switch(
+            ui,
+            t,
+            format!("ed-{part}-tree-grp-{}-m", g.index),
+            SwitchKind::Mute,
+            "Mute group",
+            &mut muted,
+            true,
+        );
+        if mute_r.changed {
+            emit_edit(
+                out,
+                part,
+                0,
+                EditOp::SetGroupMute {
+                    group: g.index,
+                    muted,
+                },
+            );
+        }
+
+        let mut purged = g.purged;
+        let purge_r = ui::switch(
+            ui,
+            t,
+            format!("ed-{part}-tree-grp-{}-p", g.index),
+            SwitchKind::Plain,
+            "P",
+            &mut purged,
+            true,
+        );
+        if purge_r.changed {
+            emit_edit(
+                out,
+                part,
+                0,
+                EditOp::SetGroupPurged {
+                    group: g.index,
+                    purged,
+                },
+            );
+        }
+
+        let del_r = ui::press(
+            ui,
+            t,
+            format!("ed-{part}-tree-grp-{}-del", g.index),
+            Some(Icon::Close),
+            "Remove group",
+            PressTone::Danger,
+        );
+        if del_r.changed {
+            emit_edit(out, part, 0, EditOp::RemoveGroup { group: g.index });
+        }
+
+        let mark = if g.muted || g.purged {
+            t.tone(Tone::Dim)
+        } else {
+            bus_color(g.bus)
+        };
+        let end = ui::across(
+            t,
+            [
+                solo_r.el,
+                mute_r.el,
+                purge_r.el.tip("Purge group samples"),
+                del_r.el,
+            ],
+        );
+
+        let grp_row = if state.renaming_group == Some(g.index) {
+            let rename_id = format!("ed-{part}-tree-grp-{}-rename", g.index);
+            let r = ui::entry(ui, t, &rename_id, "Group name", &mut state.rename_buf);
+            if r.submitted {
+                let trimmed = state.rename_buf.trim().to_owned();
+                if !trimmed.is_empty() {
+                    emit_edit(
+                        out,
+                        part,
+                        0,
+                        EditOp::RenameGroup {
+                            group: g.index,
+                            name: trimmed,
+                        },
+                    );
                 }
+                state.renaming_group = None;
             }
-            let arrow = if is_expanded { Icon::Down } else { Icon::Right };
-            let exp_el = row![glyph(arrow, TEXT, secondary(), false)]
-                .center()
-                .min_h(t.size.control)
-                .shrink(0)
-                .id(&exp_id)
-                .control(A11y::new(format!("Toggle zones for {}", g.name), "button"));
-
-            let (mute_el, mute_hit) = kit_toggle(
+            let ok = ui::press(
                 ui,
                 t,
-                format!("ed-{part}-tree-grp-{}-m", g.index),
-                "M",
-                g.muted,
-                ToggleStyle::latch(Tone::Warning),
+                format!("ed-{part}-tree-grp-{}-rename-ok", g.index),
+                None,
+                "OK",
+                PressTone::Primary,
             );
-            if mute_hit {
-                emit_edit(
-                    out,
-                    part,
-                    0,
-                    EditOp::SetGroupMute {
-                        group: g.index,
-                        muted: !g.muted,
-                    },
-                );
-            }
-
-            let (solo_el, solo_hit) = kit_toggle(
-                ui,
-                t,
-                format!("ed-{part}-tree-grp-{}-s", g.index),
-                "S",
-                g.solo,
-                ToggleStyle::latch(Tone::Accent),
-            );
-            if solo_hit {
-                emit_edit(
-                    out,
-                    part,
-                    0,
-                    EditOp::SetGroupSolo {
-                        group: g.index,
-                        solo: !g.solo,
-                    },
-                );
-            }
-
-            let (purge_el, purge_hit) = kit_toggle(
-                ui,
-                t,
-                format!("ed-{part}-tree-grp-{}-p", g.index),
-                "P",
-                g.purged,
-                ToggleStyle::neutral(),
-            );
-            if purge_hit {
-                emit_edit(
-                    out,
-                    part,
-                    0,
-                    EditOp::SetGroupPurged {
-                        group: g.index,
-                        purged: !g.purged,
-                    },
-                );
-            }
-
-            let (del_el, del_hit) =
-                kit_btn_danger(ui, t, format!("ed-{part}-tree-grp-{}-del", g.index), "×");
-            if del_hit {
-                emit_edit(out, part, 0, EditOp::RemoveGroup { group: g.index });
-            }
-
-            let badge = tally(g.zone_count.to_string(), "00", Tone::Dim);
-
-            let notch_color = if g.muted || g.purged {
-                t.tone(Tone::Dim)
-            } else {
-                bus_color(g.bus)
-            };
-
-            let lead = if state.renaming_group == Some(g.index) {
-                let rename_id = format!("ed-{part}-tree-grp-{}-rename", g.index);
-                let opts = EntryOpts {
-                    placeholder: "Group name".to_owned(),
-                    ..EntryOpts::default()
-                };
-                let r = entry(ui, t, &rename_id, &mut state.rename_buf, &opts);
-                if r.submitted {
-                    let trimmed = state.rename_buf.trim().to_owned();
-                    if !trimmed.is_empty() {
-                        emit_edit(
-                            out,
-                            part,
-                            0,
-                            EditOp::RenameGroup {
-                                group: g.index,
-                                name: trimmed,
-                            },
-                        );
-                    }
-                    state.renaming_group = None;
+            if ok.changed {
+                let trimmed = state.rename_buf.trim().to_owned();
+                if !trimmed.is_empty() {
+                    emit_edit(
+                        out,
+                        part,
+                        0,
+                        EditOp::RenameGroup {
+                            group: g.index,
+                            name: trimmed,
+                        },
+                    );
                 }
-                let (ok_el, ok_hit) = kit_btn_ghost(
-                    ui,
-                    t,
-                    format!("ed-{part}-tree-grp-{}-rename-ok", g.index),
-                    "OK",
-                );
-                if ok_hit {
-                    let trimmed = state.rename_buf.trim().to_owned();
-                    if !trimmed.is_empty() {
-                        emit_edit(
-                            out,
-                            part,
-                            0,
-                            EditOp::RenameGroup {
-                                group: g.index,
-                                name: trimmed,
-                            },
-                        );
-                    }
-                    state.renaming_group = None;
-                }
-                strip_nowrap(t, [r.el.grow(1.0), ok_el]).grow(1.0)
-            } else {
-                strip_nowrap(
-                    t,
-                    [
-                        accent_notch(t, notch_color),
-                        exp_el,
-                        label(t, &g.name)
-                            .ty(Type::Label)
-                            .tone(if g.muted || g.purged {
-                                Tone::Dim
-                            } else {
-                                Tone::Ink
-                            })
-                            .el()
-                            .lines(1)
-                            .min_w(0),
-                        spacer(),
-                        badge,
-                    ],
-                )
-                .min_h(t.size.control)
-                .id(&row_id)
-                .control(A11y::new(format!("Select group {}", g.name), "button"))
-            };
-
-            grp_rows.push(tree_row(
+                state.renaming_group = None;
+            }
+            ui::item(
                 t,
-                is_sel || selection.edit_all_groups,
-                led_row(t, lead, [hhair([mute_el, solo_el, purge_el, del_el])]),
-            ));
-
-            // Nested Zones directly under the expanded group (preserves right-click Reveal!)
-            if is_expanded {
-                let zones_to_show: Vec<_> = if grp_name_matches && !filter_q.is_empty() {
-                    snap.zones.iter().filter(|z| z.group == g.index).collect()
-                } else {
-                    matching_zones
-                };
-                if !zones_to_show.is_empty() {
-                    let mut z_els: Vec<El> = Vec::with_capacity(zones_to_show.len());
-                    for z in zones_to_show {
-                        let zid = format!("ed-{part}-tree-zone-{}-{}", z.group, z.index);
-                        if activated(ui, &zid) {
-                            selection.scope = EditScope::Zone {
-                                part: part_u8,
-                                group: z.group,
-                                zone: z.index,
-                            };
-                            selection.pillar = EditorPillar::Components;
-                            state.sub_tab = WorkbenchTab::MapWave;
-                            state.last_pillar = EditorPillar::Components;
-                        }
-                        if ui.clicked_with(&zid, Button::Secondary) {
-                            state.tree_menu_target = Some(TreeContextTarget::Zone {
-                                group: z.group,
-                                zone: z.index,
-                            });
-                            state.tree_menu_open = true;
-                            if let Some(pos) = ui.last_pointer() {
-                                state.tree_menu_pos = Point::new(pos.x, pos.y);
-                            }
-                        }
-                        let z_sel = matches!(
-                            selection.scope,
-                            EditScope::Zone { group, zone, .. } if group == z.group && zone == z.index
-                        );
-                        let z_name = if z.sample_name.is_empty() {
-                            format!("Zone {}", z.index + 1)
+                &row_id,
+                true,
+                Some(mark),
+                strip_nowrap(t, [r.el.grow(1.0), ok.el]).grow(1.0),
+                end,
+            )
+        } else {
+            let lead = strip_nowrap(
+                t,
+                [
+                    exp_r.el,
+                    ui::text(
+                        t,
+                        &g.name,
+                        TextSize::Body,
+                        if g.muted || g.purged {
+                            TextTone::Secondary
                         } else {
-                            z.sample_name.clone()
-                        };
-                        let range_str = format!("{} {}", note_name(z.key_lo), note_name(z.key_hi));
-                        z_els.push(
-                            tree_row(
-                                t,
-                                z_sel,
-                                line(
-                                    t,
-                                    [label(t, z_name)
-                                        .ty(Type::Caption)
-                                        .tone(if z.purged { Tone::Dim } else { Tone::Ink })
-                                        .el()
-                                        .lines(1)
-                                        .min_w(0)],
-                                    [tally(range_str, "C-2", Tone::Dim)],
-                                )
-                                .pad((
-                                    0.0,
-                                    t.space.m,
-                                    0.0,
-                                    t.space.xxl(),
-                                )),
-                            )
-                            .id(&zid)
-                            .control(A11y::new(format!("Select zone {}", z.index + 1), "button")),
-                        );
-                    }
-                    grp_rows.extend(z_els);
+                            TextTone::Primary
+                        },
+                    ),
+                    spacer(),
+                    ui::num(t, g.zone_count.to_string(), "00"),
+                ],
+            )
+            .flex(1.0)
+            .min_w(0);
+            ui::item(
+                t,
+                &row_id,
+                is_sel || selection.edit_all_groups,
+                Some(mark),
+                lead,
+                end,
+            )
+            .control(A11y::new(format!("Select group {}", g.name), "button"))
+        };
+        grp_rows.push(grp_row);
+
+        // Nested Zones directly under the expanded group (preserves right-click Reveal!)
+        if is_expanded {
+            let zones_to_show: Vec<_> = if grp_name_matches && !filter_q.is_empty() {
+                snap.zones.iter().filter(|z| z.group == g.index).collect()
+            } else {
+                matching_zones
+            };
+            for z in zones_to_show {
+                let zid = format!("ed-{part}-tree-zone-{}-{}", z.group, z.index);
+                if activated(ui, &zid) {
+                    selection.scope = EditScope::Zone {
+                        part: part_u8,
+                        group: z.group,
+                        zone: z.index,
+                    };
+                    selection.pillar = EditorPillar::Components;
+                    state.sub_tab = WorkbenchTab::MapWave;
+                    state.last_pillar = EditorPillar::Components;
                 }
+                if ui.clicked_with(&zid, Button::Secondary) {
+                    state.tree_menu_target = Some(TreeContextTarget::Zone {
+                        group: z.group,
+                        zone: z.index,
+                    });
+                    state.tree_menu_open = true;
+                    if let Some(pos) = ui.last_pointer() {
+                        state.tree_menu_pos = Point::new(pos.x, pos.y);
+                    }
+                }
+                let z_sel = matches!(
+                    selection.scope,
+                    EditScope::Zone { group, zone, .. } if group == z.group && zone == z.index
+                );
+                let z_name = if z.sample_name.is_empty() {
+                    format!("Zone {}", z.index + 1)
+                } else {
+                    z.sample_name.clone()
+                };
+                let range_str = format!("{} {}", note_name(z.key_lo), note_name(z.key_hi));
+                let z_lead = row([ui::text(
+                    t,
+                    z_name,
+                    TextSize::Caption,
+                    if z.purged {
+                        TextTone::Secondary
+                    } else {
+                        TextTone::Primary
+                    },
+                )])
+                .pad((0.0, 0.0, 0.0, t.space.l))
+                .min_w(0);
+                grp_rows.push(
+                    ui::item(t, &zid, z_sel, None, z_lead, ui::num(t, range_str, "C-2"))
+                        .control(A11y::new(format!("Select zone {}", z.index + 1), "button")),
+                );
             }
         }
     }
-    sections.push(rule(t));
-    sections.push(stacked(grp_rows));
+    sections.push(col(grp_rows).align(Align::Stretch).shrink(0));
 
     // --- 4. Compact Scripts & Macros Footer inside scroll tree ---
     if !snap.scripts.is_empty() {
-        let mut script_rows: Vec<El> = vec![line(t, tier(t, "Scripts", snap.scripts.len()), [])];
+        let mut script_rows: Vec<El> = vec![ui::head(
+            t,
+            Plane::Sidebar,
+            tier(t, "Scripts", snap.scripts.len()),
+            row([]),
+        )];
         for s in &snap.scripts {
             let sid = format!("ed-{part}-tree-scr-{}", s.slot);
             if activated(ui, &sid) {
@@ -790,41 +802,38 @@ pub(super) fn view(
             }
             let is_sel = matches!(selection.scope, EditScope::Script { slot, .. } if slot == s.slot)
                 && state.sub_tab == WorkbenchTab::Scripts;
+            let tone = if s.bypassed {
+                Tone::Dim
+            } else if s.faults > 0 {
+                Tone::Warning
+            } else {
+                Tone::Success
+            };
+            let lead = strip_nowrap(
+                t,
+                [
+                    dot(t, tone),
+                    ui::text(t, s.name.as_str(), TextSize::Caption, TextTone::Primary),
+                ],
+            );
             script_rows.push(
-                tree_row(
-                    t,
-                    is_sel,
-                    line(
-                        t,
-                        [
-                            status_dot(t, s.bypassed, s.faults),
-                            label(t, s.name.as_str())
-                                .ty(Type::Caption)
-                                .tone(Tone::Ink)
-                                .el()
-                                .lines(1),
-                        ],
-                        [label(t, &s.language)
-                            .ty(Type::Caption)
-                            .face(Face::Mono)
-                            .tone(Tone::Dim)
-                            .el()],
-                    ),
-                )
-                .id(&sid)
-                .control(A11y::new(
-                    format!("Select script slot {}", s.slot + 1),
-                    "button",
-                )),
+                ui::item(t, &sid, is_sel, None, lead, ui::num(t, &s.language, "Luau")).control(
+                    A11y::new(format!("Select script slot {}", s.slot + 1), "button"),
+                ),
             );
         }
-        sections.push(rule(t));
-        sections.push(stacked(script_rows));
+        sections.push(col(script_rows).align(Align::Stretch).shrink(0));
     }
 
-    let (add_mac_el, add_mac_hit) =
-        kit_btn_add(ui, t, format!("ed-{part}-tree-add-macro"), "Add macro");
-    if add_mac_hit {
+    let add_mac = ui::press(
+        ui,
+        t,
+        format!("ed-{part}-tree-add-macro"),
+        Some(Icon::Plus),
+        "Add macro",
+        PressTone::Quiet,
+    );
+    if add_mac.changed {
         emit_edit(
             out,
             part,
@@ -836,7 +845,12 @@ pub(super) fn view(
         );
         state.sub_tab = WorkbenchTab::MacrosUi;
     }
-    let mut macro_rows: Vec<El> = vec![line(t, tier(t, "Macros", snap.macros.len()), [add_mac_el])];
+    let mut macro_rows: Vec<El> = vec![ui::head(
+        t,
+        Plane::Sidebar,
+        tier(t, "Macros", snap.macros.len()),
+        add_mac.el,
+    )];
     for m in &snap.macros {
         let mid = format!("ed-{part}-tree-macro-{}", m.index);
         if activated(ui, &mid) {
@@ -845,60 +859,61 @@ pub(super) fn view(
         }
         let is_sel = state.sub_tab == WorkbenchTab::MacrosUi && state.macro_selected == m.index;
         macro_rows.push(
-            tree_row(
+            ui::item(
                 t,
+                &mid,
                 is_sel,
-                line(
-                    t,
-                    [label(t, &m.name).ty(Type::Caption).tone(Tone::Ink).el()],
-                    [tally(m.bindings.len().to_string(), "0", Tone::Dim)],
-                ),
+                None,
+                ui::text(t, &m.name, TextSize::Caption, TextTone::Primary),
+                ui::num(t, m.bindings.len().to_string(), "0"),
             )
-            .id(&mid)
             .control(A11y::new(format!("Select macro {}", m.name), "button")),
         );
     }
-    sections.push(rule(t));
-    sections.push(stacked(macro_rows));
+    sections.push(col(macro_rows).align(Align::Stretch).shrink(0));
 
-    // --- 5. Bottom Pinned Filter Input (KODA-style "Filter Groups") ---
-    let filter_opts = EntryOpts {
-        placeholder: "Filter".to_owned(),
-        ..EntryOpts::default()
-    };
-    let filter_r = entry(
+    // --- 5. Bottom Pinned Filter Input (`Plane::Well` via `ui::entry`) ---
+    let filter_r = ui::entry(
         ui,
         t,
         &format!("ed-{part}-tree-filter"),
+        "Filter",
         &mut state.tree_filter,
-        &filter_opts,
     );
     let filter_bar = if state.tree_filter.is_empty() {
         filter_r.el
     } else {
-        let (clr_el, clr_hit) = kit_btn_ghost(ui, t, format!("ed-{part}-tree-filter-clear"), "×");
-        if clr_hit {
+        let clr = ui::press(
+            ui,
+            t,
+            format!("ed-{part}-tree-filter-clear"),
+            Some(Icon::Close),
+            "Clear filter",
+            PressTone::Quiet,
+        );
+        if clr.changed {
             state.tree_filter.clear();
         }
-        strip_nowrap(t, [filter_r.el.grow(1.0), clr_el])
+        strip_nowrap(t, [filter_r.el.grow(1.0), clr.el])
     };
 
-    // --- 6. Right-Click Context Menu (`morf_kit_overlay::context_menu`) ---
+    // --- 6. Right-Click Context Menu (`Plane::Popup` framed via `ui::menu` + `ui::framed`) ---
     let menu_anchor = format!("ed-{part}-tree-ctx");
     let menu_items = build_context_menu_items(snap, state.tree_menu_target);
     let (menu_el, picked_action) = context_menu(
         ui,
-        t,
+        &ui::menu(t),
         &menu_anchor,
         state.tree_menu_pos,
         &mut state.tree_menu_open,
         menu_items,
     );
+    let menu_el = frame_menu(t, menu_el);
     if let Some(action) = picked_action {
         apply_context_action(action, part, part_u8, selection, state, out);
     }
 
-    let scroll_tree = stacked(sections)
+    let scroll_tree = ui::down(t, sections)
         .shrink(1.0)
         // Clear of the scroll thumb.
         .pad((0.0, t.space.s, 0.0, 0.0))
@@ -907,16 +922,11 @@ pub(super) fn view(
         .scroll_y()
         .id(format!("ed-{part}-tree-scroll"));
 
-    let panel_col = col![
-        scroll_tree,
-        rule(t),
-        filter_bar.shrink(0).pad((0.0, 0.0, 0.0, t.space.s))
-    ]
-    .align(Align::Stretch)
-    .w(Len::Pct(100.0))
-    .min_w(0)
-    .h(Len::Pct(100.0));
-    stack![panel_col, menu_el]
+    let panel_col = ui::down(t, [scroll_tree, filter_bar.shrink(0)])
+        .w(Len::Pct(100.0))
+        .min_w(0)
+        .h(Len::Pct(100.0));
+    stack![ui::region(t, Plane::Sidebar, panel_col), menu_el]
 }
 
 fn build_context_menu_items(
@@ -942,12 +952,12 @@ fn build_context_menu_items(
                 item("Inspect Bus FX", TreeCtxAction::FocusBusFx(bus_idx)),
                 submenu("Output Pair", outs),
                 separator(),
+                item("Solo Bus", TreeCtxAction::ToggleBusSolo(bus_idx, !bus.solo)).toggle(bus.solo),
                 item(
                     "Mute Bus",
                     TreeCtxAction::ToggleBusMute(bus_idx, !bus.muted),
                 )
                 .toggle(bus.muted),
-                item("Solo Bus", TreeCtxAction::ToggleBusSolo(bus_idx, !bus.solo)).toggle(bus.solo),
                 separator(),
                 item("Remove Bus", TreeCtxAction::RemoveBus(bus_idx)),
             ]
@@ -966,15 +976,15 @@ fn build_context_menu_items(
                 item("Add Zone", TreeCtxAction::AddZoneToGroup(grp_idx)),
                 separator(),
                 item(
-                    "Mute Group",
-                    TreeCtxAction::ToggleGroupMute(grp_idx, !grp.muted),
-                )
-                .toggle(grp.muted),
-                item(
                     "Solo Group",
                     TreeCtxAction::ToggleGroupSolo(grp_idx, !grp.solo),
                 )
                 .toggle(grp.solo),
+                item(
+                    "Mute Group",
+                    TreeCtxAction::ToggleGroupMute(grp_idx, !grp.muted),
+                )
+                .toggle(grp.muted),
                 item(
                     "Purge Group Samples",
                     TreeCtxAction::ToggleGroupPurge(grp_idx, !grp.purged),

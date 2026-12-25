@@ -1,12 +1,15 @@
-//! The `Setup` tab: one flush panel split by hairlines.
+//! The `Setup` tab: `Plane::Panel` (`#262626`) modules separated by crisp 1 px seams over
+//! `Plane::Stage` (`#111111`).
 //!
 //! Path and master line, then `Amplifier | Insert FX` side by side, the selected effect's own
-//! band, the envelope with its stages in a rail left of its curve, then `LFO | Modulation`.
-//! Every value shows once, inside the control that sets it.
+//! band (with machined hero `ui::dial` only on Filter `Cutoff / Resonance / Mix` and a recessed
+//! `Plane::Well` response curve), the envelope with its `A H D S R` vertical rail left of its
+//! `Plane::Well` curve, then `LFO | Modulation`.
 
 use std::sync::Arc;
 
-use kontra_design::{hhair, htight, tally};
+use kontra_design::ui::{self, ParamKind, Plane, PressTone, SwitchKind, TextSize, TextTone};
+use kontra_design::{CONTROL, HAIR, Icon, KnobSize, SPACE, activated};
 use kontra_protocol::edit::{
     EditOp, EditScope, EditorEffectSlot, EditorEnvelope, EditorGroup, EditorPillar, EditorRack,
     EditorSelection, EditorSnapshot,
@@ -14,22 +17,24 @@ use kontra_protocol::edit::{
 use morf::geometry::{Point, Rect as GeomRect};
 use morf::prelude::*;
 use morf_kit::container::strip_nowrap;
-use morf_kit::{Role, Tokens, Tone, Type, activated, dot, label, rule};
-use morf_kit_controls::{SignalGlyph, ToggleStyle, signal_glyph};
+use morf_kit::{Face, ScalarValue, Taper, Tokens, Tone, Type, Value, dot, label};
+use morf_kit_controls::{SignalGlyph, signal_glyph};
 use morf_kit_curve::{CurveConstraints, CurveModel, Knot, PointSpec, SegmentMode};
 use morf_kit_data::{ResponsePlotCanvas, curve_filled, guide_line, response_plot_canvas};
+use morf_kit_mod::{
+    ModBadgeAction, ModDepthBadge, ModPolarity, format_depth_percent, mod_depth_badge,
+};
 use morf_kit_overlay::{MenuItem, MenuPlace, action_menu_at, heading, item, separator};
 
 use super::super::Action;
 use super::fx_chain;
-use super::mapping_wave::mono;
 use super::modulation::{LFO_SHAPES, is_shapeless, lfo_curve_value, lfo_value, random_sample};
 use super::widgets::{
-    WorkbenchTab, WorkbenchUiState, band, beside_rail, cell_grid, columns, drag_tx_id,
-    effect_controls, emit_edit, format_pan, hash_val, kit_bar, kit_btn_add, kit_btn_danger,
-    kit_btn_ghost, kit_toggle, line, mod_ring_for_target, param_rail, picked, plane, scalar_box,
-    scalar_box_tapered, selected_group, source_color, stacked, target_groups, title,
+    WorkbenchTab, WorkbenchUiState, drag_tx_id, emit_edit, format_pan, hash_val, is_q,
+    mod_ring_for_target, selected_group, source_color, source_slot, strongest_mod_route,
+    target_groups,
 };
+use super::{columns, frame_menu, grid, mod_reach};
 
 const QUICK_EFFECTS: [&str; 12] = [
     "LP Filter",
@@ -50,6 +55,72 @@ const QUICK_EFFECTS: [&str; 12] = [
 enum QuickFxChoice {
     Insert(String),
     Clear,
+}
+
+/// Geist Mono glyph for signal arrows (`→` is only bundled in Geist Mono).
+fn mono(t: &Tokens, s: &str) -> El {
+    label(t, s)
+        .ty(Type::Caption)
+        .face(Face::Mono)
+        .tone(Tone::Dim)
+        .el()
+        .lines(1)
+        .shrink(0)
+}
+
+/// Parses a number with optional unit scaling (`s` / `k` / `kHz` => ×1000).
+fn leading_number(text: &str) -> Option<f64> {
+    let text = text.trim();
+    let end = text
+        .find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+')))
+        .unwrap_or(text.len());
+    let (number, unit) = text.split_at(end);
+    let scale = match unit.trim() {
+        "s" | "k" | "kHz" => 1000.0,
+        _ => 1.0,
+    };
+    number.parse::<f64>().ok().map(|n| n * scale)
+}
+
+fn shown_scale(readout: &str, val: f64) -> Option<f64> {
+    let scale = if readout.ends_with('%') {
+        100.0
+    } else if readout.ends_with('\u{b0}') {
+        360.0
+    } else {
+        1.0
+    };
+    leading_number(readout)
+        .is_some_and(|n| (n - val * scale).abs() < 0.6_f64.min(0.06 * scale))
+        .then_some(scale)
+}
+
+fn is_spoken(name: &str, readout: &str) -> bool {
+    if is_q(name) {
+        return true;
+    }
+    let unit = readout.trim_start_matches(|c: char| !c.is_alphabetic() && c != '\u{b0}');
+    matches!(
+        unit,
+        "ms" | "s" | "Hz" | "kHz" | "st" | "ct" | "x" | "\u{b0}"
+    )
+}
+
+/// Machined hero dial only on Filter `Cutoff / Resonance / Mix`.
+fn is_filter_hero(name: &str) -> bool {
+    ["cutoff", "resonance", "mix"]
+        .iter()
+        .any(|hero| name.eq_ignore_ascii_case(hero))
+}
+
+fn dial_row(t: &Tokens, dials: impl IntoIterator<Item = El>) -> El {
+    let shares = dials
+        .into_iter()
+        .map(|d| row![d].justify(Justify::Center).flex(1.0).min_w(0));
+    row(shares)
+        .align(Align::Center)
+        .pad((t.space.s, t.space.s))
+        .shrink(0)
 }
 
 pub(super) fn view(
@@ -94,37 +165,30 @@ pub(super) fn view(
         bands.push(fx_chain::bus_right_inspector(
             ui, t, snap, part, bus, selection, state, out,
         ));
-        return ruled(t, bands);
+        return ui::down(t, bands);
     }
     let Some(g) = active_group else {
-        bands.push(line(t, [title(t, "No groups")], []));
-        return ruled(t, bands);
+        bands.push(ui::head(
+            t,
+            Plane::Panel,
+            ui::text(t, "No groups", TextSize::Caption, TextTone::Secondary),
+            row([]),
+        ));
+        return ui::down(t, bands);
     };
     let targets = target_groups(snap, selection.edit_all_groups, g.index);
 
     let amp = amplifier(ui, t, snap, part, g, &targets, out);
     let (fx, detail, picker) = insert_fx(ui, t, snap, part, part_u8, g, selection, state, out);
-    bands.push(columns([amp, fx]));
+    bands.push(columns(t, [amp, fx]));
     bands.extend(detail);
     bands.push(envelope(ui, t, snap, part, g, &targets, state, out));
     let lfo = lfos(ui, t, part, g, &targets, out);
     let routes = mod_routes(ui, t, snap, part, g.index, out);
-    bands.push(columns([lfo, routes]));
+    bands.push(columns(t, [lfo, routes]));
     bands.push(spacer());
 
-    stack![ruled(t, bands).w(Len::Pct(100.0)), picker]
-}
-
-/// `bands` one under the other, a hairline between each two.
-fn ruled(t: &Tokens, bands: Vec<El>) -> El {
-    let mut out = Vec::with_capacity(bands.len() * 2);
-    for band in bands {
-        if !out.is_empty() {
-            out.push(rule(t));
-        }
-        out.push(band);
-    }
-    stacked(out)
+    stack![ui::down(t, bands).w(Len::Pct(100.0)), picker]
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -144,24 +208,42 @@ fn path_line(
     } else {
         snap.library_name.as_str()
     };
-    let (inst_btn, inst_hit) = kit_btn_ghost(ui, t, format!("ed-{part}-sf-bc-inst"), inst_name);
-    if inst_hit {
+    let inst = ui::press(
+        ui,
+        t,
+        format!("ed-{part}-sf-bc-inst"),
+        None,
+        inst_name,
+        PressTone::Quiet,
+    );
+    if inst.changed {
         selection.scope = EditScope::Part(part_u8);
     }
-    let mut crumbs: Vec<El> = vec![inst_btn];
+    let mut crumbs: Vec<El> = vec![inst.el];
     let here = |name: &str| {
-        let name = label(t, name).ty(Type::Label).tone(Tone::Ink).el();
-        row![name.lines(1).min_w(0)].min_w(0).pad((t.space.s, 0.0))
+        row![ui::text(t, name, TextSize::Body, TextTone::Primary)]
+            .min_w(0)
+            .pad((t.space.s, 0.0))
     };
     let named = |bus: usize| {
         let bus = snap.buses.iter().find(|b| b.index == bus);
         bus.map_or("Main", |b| b.name.as_str())
     };
     if let Some(bus) = bus {
-        crumbs.extend([title(t, "›"), here(named(bus))]);
+        crumbs.extend([
+            ui::text(t, "›", TextSize::Caption, TextTone::Secondary),
+            here(named(bus)),
+        ]);
     } else if let Some(g) = active_group {
-        let (bus_btn, bus_hit) = kit_btn_ghost(ui, t, format!("ed-{part}-sf-bc-bus"), named(g.bus));
-        if bus_hit {
+        let bus_r = ui::press(
+            ui,
+            t,
+            format!("ed-{part}-sf-bc-bus"),
+            None,
+            named(g.bus),
+            PressTone::Quiet,
+        );
+        if bus_r.changed {
             selection.scope = EditScope::Bus {
                 part: part_u8,
                 bus: g.bus,
@@ -170,24 +252,22 @@ fn path_line(
         }
         // A group plays into its bus; it is not inside it.
         crumbs.extend([
-            title(t, "›"),
+            ui::text(t, "›", TextSize::Caption, TextTone::Secondary),
             here(&g.name),
-            mono(t, "→", Tone::Dim),
-            bus_btn,
+            mono(t, "→"),
+            bus_r.el,
         ]);
     }
-    let (master_btn, master_hit) = kit_toggle(
+    let master = ui::switch(
         ui,
         t,
         format!("ed-{part}-sf-inst-toggle"),
+        SwitchKind::Plain,
         "Master",
-        state.setup_master_open,
-        ToggleStyle::neutral(),
+        &mut state.setup_master_open,
+        true,
     );
-    if master_hit {
-        state.setup_master_open = !state.setup_master_open;
-    }
-    band(t, [hhair(crumbs)], [master_btn])
+    ui::head(t, Plane::Panel, strip_nowrap(t, crumbs), master.el)
 }
 
 fn master_bars(
@@ -197,43 +277,52 @@ fn master_bars(
     part: usize,
     out: &mut Vec<Action>,
 ) -> El {
-    let (vol, pan, tune) = (
-        f64::from(snap.instrument_volume_db),
-        f64::from(snap.instrument_pan),
-        f64::from(snap.instrument_tune_semitones),
-    );
+    let mut vol = f64::from(snap.instrument_volume_db);
+    let mut pan = f64::from(snap.instrument_pan);
+    let mut tune = f64::from(snap.instrument_tune_semitones);
     let prefix = format!("ed-{part}-sf-inst");
-    let (vol_el, vol, c0) = kit_bar(
+
+    let vol_r = ui::param(
         ui,
         t,
-        format!("{prefix}-vol"),
-        "Volume",
-        vol,
-        (-60.0, 12.0, 0.0),
-        &format!("{vol:+.1} dB"),
+        ParamKind::Bar,
+        &mut ScalarValue::new(format!("{prefix}-vol"), &mut vol, -60.0..=12.0)
+            .label("Volume")
+            .default(0.0)
+            .unit(" dB")
+            .format(|v| format!("{v:+.1} dB"))
+            .widest_text("-60.0 dB"),
         None,
     );
-    let (pan_el, pan, c1) = kit_bar(
+
+    let pan_r = ui::param(
         ui,
         t,
-        format!("{prefix}-pan"),
-        "Pan",
-        pan,
-        (-1.0, 1.0, 0.0),
-        &format_pan(pan),
+        ParamKind::Bar,
+        &mut ScalarValue::new(format!("{prefix}-pan"), &mut pan, -1.0..=1.0)
+            .label("Pan")
+            .default(0.0)
+            .bipolar(true)
+            .format(format_pan)
+            .no_parse()
+            .widest_text("L100"),
         None,
     );
-    let (tune_el, tune, c2) = scalar_box(
+
+    let tune_r = ui::param(
         ui,
         t,
-        format!("{prefix}-tune"),
-        ("Tune", "Tune"),
-        tune,
-        (-24.0, 24.0, 0.0),
-        &format!("{tune:+.1} st"),
+        ParamKind::Box,
+        &mut ScalarValue::new(format!("{prefix}-tune"), &mut tune, -24.0..=24.0)
+            .label("Tune")
+            .default(0.0)
+            .unit(" st")
+            .format(|v| format!("{v:+.1} st"))
+            .widest_text("-24.0 st"),
         None,
     );
-    if c0 || c1 || c2 {
+
+    if vol_r.changed || pan_r.changed || tune_r.changed {
         emit_edit(
             out,
             part,
@@ -245,9 +334,10 @@ fn master_bars(
             },
         );
     }
-    columns([vol_el, pan_el, tune_el])
+    ui::region(t, Plane::Panel, columns(t, [vol_r.el, pan_r.el, tune_r.el]))
 }
 
+#[allow(clippy::too_many_lines)]
 fn amplifier(
     ui: &mut Ui,
     t: &Tokens,
@@ -257,103 +347,96 @@ fn amplifier(
     targets: &[usize],
     out: &mut Vec<Action>,
 ) -> El {
-    let (mute_el, mute_hit) = kit_toggle(
-        ui,
-        t,
-        format!("ed-{part}-sf-grp-{}-m", g.index),
-        "M",
-        g.muted,
-        ToggleStyle::latch(Tone::Warning),
-    );
-    if mute_hit {
-        for &gid in targets {
-            emit_edit(
-                out,
-                part,
-                0,
-                EditOp::SetGroupMute {
-                    group: gid,
-                    muted: !g.muted,
-                },
-            );
-        }
-    }
-    let (solo_el, solo_hit) = kit_toggle(
+    // S stands left of M, always.
+    let mut solo = g.solo;
+    let solo_r = ui::switch(
         ui,
         t,
         format!("ed-{part}-sf-grp-{}-s", g.index),
-        "S",
-        g.solo,
-        ToggleStyle::latch(Tone::Accent),
+        SwitchKind::Solo,
+        "Solo group",
+        &mut solo,
+        true,
     );
-    if solo_hit {
+    if solo_r.changed {
         for &gid in targets {
-            emit_edit(
-                out,
-                part,
-                0,
-                EditOp::SetGroupSolo {
-                    group: gid,
-                    solo: !g.solo,
-                },
-            );
+            emit_edit(out, part, 0, EditOp::SetGroupSolo { group: gid, solo });
         }
     }
-    let (purge_el, purge_hit) = kit_toggle(
+
+    let mut muted = g.muted;
+    let mute_r = ui::switch(
+        ui,
+        t,
+        format!("ed-{part}-sf-grp-{}-m", g.index),
+        SwitchKind::Mute,
+        "Mute group",
+        &mut muted,
+        true,
+    );
+    if mute_r.changed {
+        for &gid in targets {
+            emit_edit(out, part, 0, EditOp::SetGroupMute { group: gid, muted });
+        }
+    }
+
+    let mut purged = g.purged;
+    let purge_r = ui::switch(
         ui,
         t,
         format!("ed-{part}-sf-grp-{}-p", g.index),
+        SwitchKind::Plain,
         "P",
-        g.purged,
-        ToggleStyle::neutral(),
+        &mut purged,
+        true,
     );
-    if purge_hit {
+    if purge_r.changed {
         for &gid in targets {
-            emit_edit(
-                out,
-                part,
-                0,
-                EditOp::SetGroupPurged {
-                    group: gid,
-                    purged: !g.purged,
-                },
-            );
+            emit_edit(out, part, 0, EditOp::SetGroupPurged { group: gid, purged });
         }
     }
 
     let prefix = format!("ed-{part}-sf-grp-{}", g.index);
     let ring = |key: &str| mod_ring_for_target(t, snap, g.index, key);
-    let (vol_el, vol, vol_chg) = kit_bar(
-        ui,
-        t,
-        format!("{prefix}-vol"),
-        "Volume",
-        f64::from(g.volume_db),
-        (-60.0, 12.0, 0.0),
-        &format!("{:+.1} dB", g.volume_db),
-        ring("vol"),
-    );
-    let (pan_el, pan, pan_chg) = kit_bar(
-        ui,
-        t,
-        format!("{prefix}-pan"),
-        "Pan",
-        f64::from(g.pan),
-        (-1.0, 1.0, 0.0),
-        &format_pan(f64::from(g.pan)),
-        ring("pan"),
-    );
-    let (tune_el, tune, tune_chg) = scalar_box(
-        ui,
-        t,
-        format!("{prefix}-tune"),
-        ("Tune", "Tune"),
-        f64::from(g.tune_semitones),
-        (-24.0, 24.0, 0.0),
-        &format!("{:+.1} st", g.tune_semitones),
-        ring("pitch").or_else(|| ring("tune")),
-    );
-    if vol_chg || pan_chg || tune_chg {
+
+    let mut vol = f64::from(g.volume_db);
+    let vol_r = {
+        let mut vol_v = ScalarValue::new(format!("{prefix}-vol"), &mut vol, -60.0..=12.0)
+            .label("Volume")
+            .default(0.0)
+            .unit(" dB")
+            .format(|v| format!("{v:+.1} dB"))
+            .widest_text("-60.0 dB");
+        let reach = mod_reach(vol_v.norm(), ring("vol"));
+        ui::param(ui, t, ParamKind::Bar, &mut vol_v, reach)
+    };
+
+    let mut pan = f64::from(g.pan);
+    let pan_r = {
+        let mut pan_v = ScalarValue::new(format!("{prefix}-pan"), &mut pan, -1.0..=1.0)
+            .label("Pan")
+            .default(0.0)
+            .bipolar(true)
+            .format(format_pan)
+            .no_parse()
+            .widest_text("L100");
+        let reach = mod_reach(pan_v.norm(), ring("pan"));
+        ui::param(ui, t, ParamKind::Bar, &mut pan_v, reach)
+    };
+
+    let mut tune = f64::from(g.tune_semitones);
+    let tune_r = {
+        let mut tune_v = ScalarValue::new(format!("{prefix}-tune"), &mut tune, -24.0..=24.0)
+            .label("Tune")
+            .default(0.0)
+            .unit(" st")
+            .format(|v| format!("{v:+.1} st"))
+            .widest_text("-24.0 st");
+        let reach = mod_reach(tune_v.norm(), ring("pitch").or_else(|| ring("tune")));
+        ui::param(ui, t, ParamKind::Box, &mut tune_v, reach)
+    };
+
+    if vol_r.changed || pan_r.changed || tune_r.changed {
         for &gid in targets {
             emit_edit(
                 out,
@@ -369,40 +452,59 @@ fn amplifier(
         }
     }
 
-    let (kt_el, keytrack, kt_chg) = kit_bar(
+    let mut keytrack = f64::from(g.keytrack);
+    let kt_r = ui::param(
         ui,
         t,
-        format!("{prefix}-kt"),
-        "Keytrack",
-        f64::from(g.keytrack),
-        (0.0, 2.0, 1.0),
-        &format!("{:.0}%", g.keytrack * 100.0),
+        ParamKind::Bar,
+        &mut ScalarValue::new(format!("{prefix}-kt"), &mut keytrack, 0.0..=2.0)
+            .label("Keytrack")
+            .default(1.0)
+            .format(|v| format!("{:.0}%", v * 100.0))
+            .parse(|s| leading_number(s).map(|n| n / 100.0))
+            .widest_text("200%"),
         None,
     );
-    let (spd_el, speed, spd_chg) = scalar_box(
-        ui,
-        t,
-        format!("{prefix}-spd"),
-        ("Speed", "Speed"),
-        f64::from(g.speed),
-        (0.25, 4.0, 1.0),
-        &format!("{:.2}x", g.speed),
-        ring("speed"),
-    );
+
+    let mut speed = f64::from(g.speed);
+    let spd_r = {
+        let mut spd_v = ScalarValue::new(format!("{prefix}-spd"), &mut speed, 0.25..=4.0)
+            .label("Speed")
+            .default(1.0)
+            .unit("x")
+            .format(|v| format!("{v:.2}x"))
+            .widest_text("4.00x");
+        let reach = mod_reach(spd_v.norm(), ring("speed"));
+        ui::param(ui, t, ParamKind::Box, &mut spd_v, reach)
+    };
+
     let bus_refs: Vec<&str> = if snap.buses.is_empty() {
         vec!["Main"]
     } else {
         snap.buses.iter().map(|b| b.name.as_str()).collect()
     };
     let mut bus = g.bus.min(bus_refs.len().saturating_sub(1));
-    let bus_r = morf_kit_overlay::select(ui, t, &format!("{prefix}-bus"), &mut bus, &bus_refs);
-    let output = plane(
+    let bus_r = ui::pick(
+        ui,
         t,
-        Role::Inset,
-        strip_nowrap(t, [title(t, "Output"), bus_r.el.grow(1.0).min_w(0)])
-            .pad((0.0, 0.0, 0.0, t.space.s)),
+        &format!("{prefix}-bus"),
+        "Output bus",
+        &mut bus,
+        &bus_refs,
     );
-    if kt_chg || spd_chg || bus_r.changed {
+    let output = ui::region(
+        t,
+        Plane::Well,
+        strip_nowrap(
+            t,
+            [
+                ui::text(t, "Output", TextSize::Caption, TextTone::Secondary),
+                bus_r.el.grow(1.0).min_w(0),
+            ],
+        )
+        .pad((0.0, 0.0, 0.0, SPACE)),
+    );
+    if kt_r.changed || spd_r.changed || bus_r.changed {
         for &gid in targets {
             emit_edit(
                 out,
@@ -418,18 +520,24 @@ fn amplifier(
         }
     }
 
-    stacked([
-        band(
+    let head = ui::head(
+        t,
+        Plane::Panel,
+        ui::text(t, "Amplifier", TextSize::Caption, TextTone::Secondary),
+        ui::across(
             t,
-            [title(t, "Amplifier")],
-            [hhair([mute_el, solo_el, purge_el])],
+            [solo_r.el, mute_r.el, purge_r.el.tip("Purge group samples")],
         ),
-        rule(t),
-        cell_grid(t, vec![vol_el, pan_el, tune_el, kt_el, spd_el, output], 2),
-    ])
+    );
+    let body = grid(
+        t,
+        vec![vol_r.el, pan_r.el, tune_r.el, kt_r.el, spd_r.el, output],
+        2,
+    );
+    ui::region(t, Plane::Panel, ui::down(t, [head, body]))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn envelope(
     ui: &mut Ui,
     t: &Tokens,
@@ -503,36 +611,79 @@ fn envelope(
 
     let prefix = format!("ed-{part}-sf-env-{}", g.index);
     let ring = |key: &str| mod_ring_for_target(t, snap, g.index, key);
-    let mut time = |slug: &str, name: &str, ms: f32, hi: f64, default: f64, key: &str| {
-        scalar_box_tapered(
-            ui,
-            t,
-            format!("{prefix}-{slug}"),
-            (&name[..1], name),
-            f64::from(ms),
-            (hi, default),
-            &format!("{ms:.0} ms"),
-            ring(key),
-        )
+
+    let mut a = f64::from(env.attack_ms);
+    let a_r = {
+        let mut a_v = ScalarValue::new(format!("{prefix}-a"), &mut a, 0.0..=5000.0)
+            .label("A")
+            .description("Attack")
+            .default(5.0)
+            .taper(Taper::CubeRoot)
+            .format(|v| format!("{v:.0} ms"))
+            .parse(leading_number)
+            .widest_text("5000 ms");
+        let reach = mod_reach(a_v.norm(), ring("attack"));
+        ui::param(ui, t, ParamKind::Box, &mut a_v, reach)
     };
-    let (a_el, a, a_chg) = time("a", "Attack", env.attack_ms, 5000.0, 5.0, "attack");
-    let (h_el, h, h_chg) = time("h", "Hold", env.hold_ms, 2000.0, 0.0, "hold");
-    let (d_el, d, d_chg) = time("d", "Decay", env.decay_ms, 5000.0, 250.0, "decay");
-    let (r_el, r, r_chg) = time("r", "Release", env.release_ms, 8000.0, 150.0, "release");
-    let (s_el, s, s_chg) = scalar_box(
-        ui,
-        t,
-        format!("{prefix}-s"),
-        ("S", "Sustain"),
-        f64::from(env.sustain),
-        (0.0, 1.0, 1.0),
-        &format!("{:.0}%", env.sustain * 100.0),
-        ring("sustain"),
-    );
+
+    let mut h = f64::from(env.hold_ms);
+    let h_r = {
+        let mut h_v = ScalarValue::new(format!("{prefix}-h"), &mut h, 0.0..=2000.0)
+            .label("H")
+            .description("Hold")
+            .default(0.0)
+            .taper(Taper::CubeRoot)
+            .format(|v| format!("{v:.0} ms"))
+            .parse(leading_number)
+            .widest_text("2000 ms");
+        let reach = mod_reach(h_v.norm(), ring("hold"));
+        ui::param(ui, t, ParamKind::Box, &mut h_v, reach)
+    };
+
+    let mut d = f64::from(env.decay_ms);
+    let d_r = {
+        let mut d_v = ScalarValue::new(format!("{prefix}-d"), &mut d, 0.0..=5000.0)
+            .label("D")
+            .description("Decay")
+            .default(250.0)
+            .taper(Taper::CubeRoot)
+            .format(|v| format!("{v:.0} ms"))
+            .parse(leading_number)
+            .widest_text("5000 ms");
+        let reach = mod_reach(d_v.norm(), ring("decay"));
+        ui::param(ui, t, ParamKind::Box, &mut d_v, reach)
+    };
+
+    let mut s = f64::from(env.sustain);
+    let s_r = {
+        let mut s_v = ScalarValue::new(format!("{prefix}-s"), &mut s, 0.0..=1.0)
+            .label("S")
+            .description("Sustain")
+            .default(1.0)
+            .format(|v| format!("{:.0}%", v * 100.0))
+            .parse(|text| leading_number(text).map(|n| n / 100.0))
+            .widest_text("100%");
+        let reach = mod_reach(s_v.norm(), ring("sustain"));
+        ui::param(ui, t, ParamKind::Box, &mut s_v, reach)
+    };
+
+    let mut r = f64::from(env.release_ms);
+    let r_r = {
+        let mut r_v = ScalarValue::new(format!("{prefix}-r"), &mut r, 0.0..=8000.0)
+            .label("R")
+            .description("Release")
+            .default(150.0)
+            .taper(Taper::CubeRoot)
+            .format(|v| format!("{v:.0} ms"))
+            .parse(leading_number)
+            .widest_text("8000 ms");
+        let reach = mod_reach(r_v.norm(), ring("release"));
+        ui::param(ui, t, ParamKind::Box, &mut r_v, reach)
+    };
 
     let next = if edited.changed {
         Some((curve_to_env(&state.amp_env_model, env), 1))
-    } else if a_chg || h_chg || d_chg || s_chg || r_chg {
+    } else if a_r.changed || h_r.changed || d_r.changed || s_r.changed || r_r.changed {
         let set = EditorEnvelope {
             attack_ms: a as f32,
             hold_ms: h as f32,
@@ -562,18 +713,18 @@ fn envelope(
         }
     }
 
-    let plot = plane(
+    let head = ui::head(
         t,
-        Role::Inset,
-        stack![env_curve, note_off]
-            .h((t.size.control + t.stroke.hairline) * 5.0)
-            .w(Len::Pct(100.0)),
+        Plane::Panel,
+        ui::text(t, "Envelope", TextSize::Caption, TextTone::Secondary),
+        row([]),
     );
-    stacked([
-        band(t, [title(t, "Envelope")], []),
-        rule(t),
-        beside_rail(param_rail(t, false, [a_el, h_el, d_el, s_el, r_el]), plot),
-    ])
+    let rail_boxes = ui::down(t, [a_r.el, h_r.el, d_r.el, s_r.el, r_r.el]);
+    let canvas = stack![env_curve, note_off]
+        .h((CONTROL + HAIR) * 5.0)
+        .w(Len::Pct(100.0));
+    let body = ui::rail(t, CONTROL * 4.5, rail_boxes, canvas);
+    ui::region(t, Plane::Panel, ui::down(t, [head, body]))
 }
 
 fn fx_signal_glyph(kind: &str) -> SignalGlyph {
@@ -609,7 +760,7 @@ fn is_filter_or_eq(kind: &str) -> bool {
 }
 
 /// Computes a smooth normalized `(x, y)` response curve (`y = 0.0` top, `1.0` bottom) for
-/// inline Filter / EQ slot previews inside the KODA Setup view.
+/// inline Filter / EQ slot previews inside the Setup view.
 fn filter_eq_response_curve(fx: &EditorEffectSlot) -> Vec<(f64, f64)> {
     let lower = fx.kind.to_ascii_lowercase();
     let find_param = |keys: &[&str], fallback: f64| -> f64 {
@@ -707,25 +858,35 @@ fn insert_fx(
         .unwrap_or(0)
         .max(8);
 
-    let (reorder_btn, reorder_hit) = kit_toggle(
+    let reorder = ui::switch(
         ui,
         t,
         format!("ed-{part}-sf-fx-reorder"),
+        SwitchKind::Plain,
         "Move",
-        state.setup_fx_reorder_mode,
-        ToggleStyle::neutral(),
+        &mut state.setup_fx_reorder_mode,
+        true,
     );
-    if reorder_hit {
-        state.setup_fx_reorder_mode = !state.setup_fx_reorder_mode;
-    }
-    let (rack_btn, rack_hit) = kit_btn_ghost(ui, t, format!("ed-{part}-sf-fx-open-rack"), "Rack");
-    if rack_hit {
+    let rack = ui::press(
+        ui,
+        t,
+        format!("ed-{part}-sf-fx-open-rack"),
+        None,
+        "Rack",
+        PressTone::Quiet,
+    );
+    if rack.changed {
         selection.active_rack = rack_kind;
         selection.pillar = EditorPillar::Processing;
         state.sub_tab = WorkbenchTab::FxBuses;
         state.last_pillar = EditorPillar::Processing;
     }
-    let head = band(t, [title(t, "Insert FX")], [hhair([reorder_btn, rack_btn])]);
+    let head = ui::head(
+        t,
+        Plane::Panel,
+        ui::text(t, "Insert FX", TextSize::Caption, TextTone::Secondary),
+        ui::across(t, [reorder.el, rack.el]),
+    );
 
     // Dragging slots about is the FX tab's own strip, shown in place of the bay.
     if state.setup_fx_reorder_mode {
@@ -739,7 +900,7 @@ fn insert_fx(
             state,
             out,
         );
-        return (stacked([head, rule(t)]), Some(strip), spacer());
+        return (ui::region(t, Plane::Panel, head), Some(strip), spacer());
     }
 
     let id_prefix = format!("ed-{part}-sf-grpfx-{}", g.index);
@@ -755,7 +916,7 @@ fn insert_fx(
                 state.fx_picker_open = true;
             }
         }
-        let number = tally(format!("{}", idx + 1), "0", Tone::Dim);
+        let number = ui::num(t, format!("{}", idx + 1), "0");
         let (body, name) = if let Some(fx) = entry {
             let power_id = format!("{slot_id}-byp");
             if activated(ui, &power_id) {
@@ -770,7 +931,6 @@ fn insert_fx(
                     },
                 );
             }
-            let ink = if fx.bypassed { Tone::Dim } else { Tone::Ink };
             let level = fx.params.first().map_or(0.62, |p| p.norm.clamp(0.15, 0.95));
             let led = row![dot(
                 t,
@@ -781,45 +941,62 @@ fn insert_fx(
                 }
             )]
             .center()
-            .size(t.size.control, t.size.control)
+            .size(CONTROL, CONTROL)
             .shrink(0)
             .tip("Power")
             .control(A11y::new(format!("Power, slot {}", idx + 1), "switch"))
             .id(&power_id);
-            let lead = htight([
-                number,
-                signal_glyph(t, fx_signal_glyph(&fx.kind), level, !fx.bypassed)
-                    .size(t.size.icon, t.size.icon)
-                    .shrink(0),
-                label(t, &fx.kind)
-                    .ty(Type::Caption)
-                    .tone(ink)
-                    .el()
-                    .lines(1)
-                    .min_w(0),
-            ])
+            let lead = strip_nowrap(
+                t,
+                [
+                    number,
+                    signal_glyph(t, fx_signal_glyph(&fx.kind), level, !fx.bypassed)
+                        .size(t.size.icon, t.size.icon)
+                        .shrink(0),
+                    ui::text(
+                        t,
+                        &fx.kind,
+                        TextSize::Caption,
+                        if fx.bypassed {
+                            TextTone::Secondary
+                        } else {
+                            TextTone::Primary
+                        },
+                    ),
+                ],
+            )
             .grow(1.0)
             .min_w(0);
             (row![lead, led], format!("Slot {}: {}", idx + 1, fx.kind))
         } else {
             (
-                strip_nowrap(t, [number, title(t, "+")]),
+                strip_nowrap(
+                    t,
+                    [
+                        number,
+                        ui::text(t, "+", TextSize::Caption, TextTone::Secondary),
+                    ],
+                ),
                 format!("Add to slot {}", idx + 1),
             )
         };
         let body = body
             .align(Align::Center)
             // Two rows of slots stand as tall as the amplifier's three of bars.
-            .min_h(t.size.control * 1.5)
-            .pad((0.0, 0.0, 0.0, t.space.m))
+            .min_h(CONTROL * 1.5)
+            .pad((0.0, 0.0, 0.0, SPACE))
             .control(A11y::new(name, "button"))
             .id(&slot_id);
         let selected = entry.is_some() && selection.group_fx_slot == slot;
-        cells.push(if selected { picked(body) } else { body });
+        cells.push(if selected {
+            ui::framed(t, ui::region(t, Plane::Control, body))
+        } else {
+            body
+        });
     }
-    let bay = stacked([head, rule(t), cell_grid(t, cells, 4)]);
+    let bay = ui::region(t, Plane::Panel, ui::down(t, [head, grid(t, cells, 4)]));
 
-    // The picker opens at the slot it fills.
+    // The picker opens at the slot it fills, framed on `Plane::Popup`.
     let target = state
         .fx_picker_target
         .filter(|(s, _)| state.fx_picker_open && *s == scope);
@@ -827,12 +1004,13 @@ fn insert_fx(
     let anchor = format!("{id_prefix}-slot-{}", target.map_or(0, |(_, slot)| slot));
     let (picker, picked) = action_menu_at(
         ui,
-        t,
+        &ui::menu(t),
         &anchor,
         MenuPlace::default().columns(3),
         &mut open,
         build_quick_fx_menu(snap),
     );
+    let picker = frame_menu(t, picker);
     if target.is_some() && !open {
         state.fx_picker_open = false;
     }
@@ -858,7 +1036,125 @@ fn insert_fx(
     (bay, detail, picker)
 }
 
-/// The selected effect: its response, where it has one, beside its parameters.
+/// Builds an effect's controls using `kontra_design::ui`: machined hero `ui::dial` only on Filter
+/// `Cutoff / Resonance / Mix`, and `ui::param` (`Box` or `Bar`) for all remaining parameters.
+#[allow(clippy::too_many_arguments)]
+fn build_effect_controls(
+    ui: &mut Ui,
+    t: &Tokens,
+    snap: &EditorSnapshot,
+    part: usize,
+    id_prefix: &str,
+    scope: EditScope,
+    fx: &EditorEffectSlot,
+    filter_hero_allowed: bool,
+    out: &mut Vec<Action>,
+) -> (Vec<El>, Vec<El>) {
+    let group = match fx.rack {
+        EditorRack::Group(group) => Some(group),
+        _ => None,
+    };
+    let (mut dials, mut params) = (Vec::new(), Vec::new());
+    for pm in &fx.params {
+        let readout = if pm.display.is_empty() {
+            format!("{:.0}%", pm.norm * 100.0)
+        } else {
+            pm.display.clone()
+        };
+        let hero = filter_hero_allowed && dials.len() < 3 && is_filter_hero(&pm.name);
+        let id = Id::from(format!("{id_prefix}-s-{}-p-{}", fx.slot, pm.id));
+        let mut val = f64::from(pm.norm);
+        let default = f64::from(pm.default_norm);
+        let scale = shown_scale(&readout, val);
+        let shown_text = readout.clone();
+        let r = {
+            let mut sv = ScalarValue::new(id, &mut val, 0.0..=1.0)
+                .label(pm.name.clone())
+                .default(default)
+                .format_with(move |_| shown_text.clone());
+            sv = if let Some(s) = scale {
+                sv.parse_with(move |text| leading_number(text).map(|n| n / s))
+            } else {
+                sv.no_parse()
+            };
+            let reach = group
+                .and_then(|g| mod_ring_for_target(t, snap, g, &pm.name))
+                .and_then(|m| mod_reach(sv.norm(), Some(m)));
+
+            if hero {
+                ui::dial(ui, t, KnobSize::Hero, &mut sv, reach)
+            } else if is_spoken(&pm.name, &readout) {
+                ui::param(ui, t, ParamKind::Box, &mut sv, reach)
+            } else {
+                ui::param(ui, t, ParamKind::Bar, &mut sv, reach)
+            }
+        };
+        if r.changed {
+            emit_edit(
+                out,
+                part,
+                drag_tx_id(part, 20, usize::from(fx.slot), usize::from(pm.id)),
+                EditOp::SetEffectParam {
+                    scope,
+                    slot: fx.slot,
+                    param: pm.id,
+                    value: val as f32,
+                },
+            );
+        }
+        let mut el = r.el;
+        if hero
+            && let Some(g) = group
+            && let Some(route) = strongest_mod_route(snap, g, &pm.name)
+        {
+            let badge_id = format!("{id_prefix}-s-{}-p-{}-modbadge", fx.slot, pm.id);
+            let tip = format!(
+                "{} to {}: {} (drag depth, right-click remove)",
+                route.source,
+                route.target,
+                format_depth_percent(route.depth, ModPolarity::Bipolar)
+            );
+            let spec = ModDepthBadge::new(&badge_id, route.depth)
+                .polarity(ModPolarity::Bipolar)
+                .tone_slot(source_slot(&route.source))
+                .tooltip(Some(&tip))
+                .a11y_label(&route.source);
+            let (badge, action) = mod_depth_badge(ui, t, &spec);
+            match action {
+                ModBadgeAction::SetDepth(depth) | ModBadgeAction::CommitDepth(depth) => {
+                    emit_edit(
+                        out,
+                        part,
+                        drag_tx_id(part, 31, g, route.index),
+                        EditOp::SetModRouteDepth {
+                            group: g,
+                            route: route.index,
+                            depth,
+                        },
+                    );
+                }
+                ModBadgeAction::Remove => {
+                    emit_edit(
+                        out,
+                        part,
+                        0,
+                        EditOp::RemoveModRoute {
+                            group: g,
+                            route: route.index,
+                        },
+                    );
+                }
+                ModBadgeAction::None | ModBadgeAction::Inspect => {}
+            }
+            el = strip_nowrap(t, [el, badge]).align(Align::Start).shrink(0);
+        }
+        if hero { &mut dials } else { &mut params }.push(el);
+    }
+    (dials, params)
+}
+
+/// The selected effect: its response, where it has one, with vertical param rail left of its
+/// recessed `Plane::Well` plot and hero dials on Filter `Cutoff / Resonance / Mix`.
 #[allow(clippy::too_many_arguments)]
 fn effect_band(
     ui: &mut Ui,
@@ -871,14 +1167,27 @@ fn effect_band(
     state: &mut WorkbenchUiState,
     out: &mut Vec<Action>,
 ) -> El {
-    let (swap_btn, swap_hit) = kit_btn_ghost(ui, t, format!("{id_prefix}-sel-replace"), "Replace");
-    if swap_hit {
+    let swap = ui::press(
+        ui,
+        t,
+        format!("{id_prefix}-sel-replace"),
+        None,
+        "Replace",
+        PressTone::Quiet,
+    );
+    if swap.changed {
         state.fx_picker_target = Some((scope, fx.slot));
         state.fx_picker_open = true;
     }
-    let (remove_btn, remove_hit) =
-        kit_btn_danger(ui, t, format!("{id_prefix}-sel-remove"), "Remove");
-    if remove_hit {
+    let remove = ui::press(
+        ui,
+        t,
+        format!("{id_prefix}-sel-remove"),
+        None,
+        "Remove",
+        PressTone::Danger,
+    );
+    if remove.changed {
         emit_edit(
             out,
             part,
@@ -890,18 +1199,17 @@ fn effect_band(
         );
     }
 
-    let (knobs, bars) = effect_controls(ui, t, snap, part, id_prefix, scope, fx, out);
-    let has_controls = knobs.is_some() || !bars.is_empty();
-    let controls = |across: usize| {
-        let bars = (!bars.is_empty()).then(|| cell_grid(t, bars, across));
-        ruled(t, knobs.into_iter().chain(bars).collect())
-    };
+    let filter = is_filter_or_eq(&fx.kind);
+    let (dials, params) =
+        build_effect_controls(ui, t, snap, part, id_prefix, scope, fx, filter, out);
 
-    let mut parts = vec![
-        band(t, [title(t, &fx.kind)], [hhair([swap_btn, remove_btn])]),
-        rule(t),
-    ];
-    if is_filter_or_eq(&fx.kind) {
+    let mut sections = vec![ui::head(
+        t,
+        Plane::Panel,
+        ui::text(t, &fx.kind, TextSize::Caption, TextTone::Secondary),
+        ui::across(t, [swap.el, remove.el]),
+    )];
+    if filter {
         let pts = filter_eq_response_curve(fx);
         let ink = t.tone(if fx.bypassed { Tone::Dim } else { Tone::Accent });
         let spec = ResponsePlotCanvas::from_tokens(t)
@@ -911,20 +1219,21 @@ fn effect_band(
             .curve(pts)
             .grid(vec![0.25, 0.5, 0.75], vec![0.2, 0.4, 0.6, 0.8])
             .zero(0.5);
-        let plot = plane(
-            t,
-            Role::Inset,
-            stacked([response_plot_canvas(spec).h(t.size.control * 3.0).grow(1.0)]),
-        );
-        parts.push(if has_controls {
-            columns([plot, controls(1)])
+        let canvas = response_plot_canvas(spec).h(CONTROL * 3.5).grow(1.0);
+        let plot_row = if params.is_empty() {
+            ui::region(t, Plane::Well, canvas)
         } else {
-            plot
-        });
-    } else if has_controls {
-        parts.push(controls(4));
+            ui::rail(t, CONTROL * 6.0, ui::down(t, params), canvas)
+        };
+        if dials.is_empty() {
+            sections.push(plot_row);
+        } else {
+            sections.push(columns(t, [plot_row, dial_row(t, dials)]));
+        }
+    } else if !params.is_empty() {
+        sections.push(grid(t, params, 4));
     }
-    stacked(parts)
+    ui::region(t, Plane::Panel, ui::down(t, sections))
 }
 
 fn build_quick_fx_menu(snap: &EditorSnapshot) -> Vec<MenuItem<QuickFxChoice>> {
@@ -985,6 +1294,7 @@ fn curve_to_env(model: &CurveModel, fallback: EditorEnvelope) -> EditorEnvelope 
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn lfos(
     ui: &mut Ui,
     t: &Tokens,
@@ -993,8 +1303,15 @@ fn lfos(
     targets: &[usize],
     out: &mut Vec<Action>,
 ) -> El {
-    let (add_el, add_hit) = kit_btn_add(ui, t, format!("ed-{part}-sf-lfo-add-{}", g.index), "LFO");
-    if add_hit {
+    let add = ui::press(
+        ui,
+        t,
+        format!("ed-{part}-sf-lfo-add-{}", g.index),
+        Some(Icon::Plus),
+        "Add LFO",
+        PressTone::Quiet,
+    );
+    if add.changed {
         for &gid in targets {
             emit_edit(
                 out,
@@ -1008,11 +1325,16 @@ fn lfos(
             );
         }
     }
-    let mut rows = vec![band(t, [title(t, "LFO")], [add_el])];
+    let mut rows = vec![ui::head(
+        t,
+        Plane::Panel,
+        ui::text(t, "LFO", TextSize::Caption, TextTone::Secondary),
+        add.el,
+    )];
     for lfo in &g.lfos {
         let prefix = format!("ed-{part}-sf-lfo-{}-{}", g.index, lfo.index);
-        // A drawn curve or an imported shape stands last, under its own name, and stays what it is
-        // until another shape is picked.
+        // A drawn curve (`wave = 8`) or `Smooth Rnd` (`wave = 9`) stands last under its own name
+        // and stays what it is until another shape is picked.
         let mut names: Vec<&str> = LFO_SHAPES.iter().map(|&(name, _)| name).collect();
         let known = LFO_SHAPES.iter().position(|&(_, code)| code == lfo.wave);
         let mut at = known.unwrap_or(names.len());
@@ -1023,50 +1345,80 @@ fn lfos(
                 &lfo.wave_name
             });
         }
-        let pick = morf_kit_overlay::select(ui, t, &format!("{prefix}-wave"), &mut at, &names);
+        let pick = ui::pick(
+            ui,
+            t,
+            &format!("{prefix}-wave"),
+            "LFO wave",
+            &mut at,
+            &names,
+        );
         let wave_changed = pick.changed;
         let wave = LFO_SHAPES.get(at).map_or(lfo.wave, |&(_, code)| code);
-        let (rate_el, rate, rate_chg) = scalar_box(
+
+        let mut rate = f64::from(lfo.rate_hz);
+        let rate_r = ui::param(
             ui,
             t,
-            format!("{prefix}-rate"),
-            ("Rate", "Rate"),
-            f64::from(lfo.rate_hz),
-            (0.05, 20.0, 2.0),
-            &format!("{:.2} Hz", lfo.rate_hz),
+            ParamKind::Box,
+            &mut ScalarValue::new(format!("{prefix}-rate"), &mut rate, 0.05..=20.0)
+                .label("Rate")
+                .default(2.0)
+                .unit(" Hz")
+                .format(|v| format!("{v:.2} Hz"))
+                .widest_text("20.00 Hz"),
             None,
         );
-        let (fade_el, fade, fade_chg) = scalar_box_tapered(
+
+        let mut fade = f64::from(lfo.fade_ms);
+        let fade_r = ui::param(
             ui,
             t,
-            format!("{prefix}-fade"),
-            ("Fade", "Fade"),
-            f64::from(lfo.fade_ms),
-            (3000.0, 0.0),
-            &format!("{:.0} ms", lfo.fade_ms),
+            ParamKind::Box,
+            &mut ScalarValue::new(format!("{prefix}-fade"), &mut fade, 0.0..=3000.0)
+                .label("Fade")
+                .default(0.0)
+                .taper(Taper::CubeRoot)
+                .format(|v| format!("{v:.0} ms"))
+                .parse(leading_number)
+                .widest_text("3000 ms"),
             None,
         );
-        let (phase_el, phase, phase_chg) = scalar_box(
+
+        let mut phase = f64::from(lfo.phase);
+        let phase_r = ui::param(
             ui,
             t,
-            format!("{prefix}-phase"),
-            ("Phase", "Phase"),
-            f64::from(lfo.phase),
-            (0.0, 1.0, 0.0),
-            &format!("{:.0}°", lfo.phase * 360.0),
+            ParamKind::Box,
+            &mut ScalarValue::new(format!("{prefix}-phase"), &mut phase, 0.0..=1.0)
+                .label("Phase")
+                .default(0.0)
+                .format(|v| format!("{:.0}\u{b0}", v * 360.0))
+                .parse(|s| leading_number(s).map(|n| n / 360.0))
+                .widest_text("360\u{b0}"),
             None,
         );
-        let (free_el, free_hit) = kit_toggle(
+
+        let mut free_clock = lfo.free_clock;
+        let free_r = ui::switch(
             ui,
             t,
             format!("{prefix}-free"),
+            SwitchKind::Plain,
             if lfo.free_clock { "Free" } else { "Sync" },
-            lfo.free_clock,
-            ToggleStyle::neutral(),
+            &mut free_clock,
+            true,
         );
-        let (del_el, del_hit) = kit_btn_danger(ui, t, format!("{prefix}-del"), "×");
+        let del_r = ui::press(
+            ui,
+            t,
+            format!("{prefix}-del"),
+            Some(Icon::Close),
+            "Remove LFO",
+            PressTone::Danger,
+        );
         for &gid in targets {
-            if del_hit {
+            if del_r.changed {
                 emit_edit(
                     out,
                     part,
@@ -1077,7 +1429,8 @@ fn lfos(
                     },
                 );
             }
-            if wave_changed || rate_chg || fade_chg || phase_chg || free_hit {
+            if wave_changed || rate_r.changed || fade_r.changed || phase_r.changed || free_r.changed
+            {
                 emit_edit(
                     out,
                     part,
@@ -1089,35 +1442,32 @@ fn lfos(
                         rate_hz: rate as f32,
                         fade_ms: fade as f32,
                         phase: phase as f32,
-                        free_clock: lfo.free_clock != free_hit,
+                        free_clock,
                     },
                 );
             }
         }
-        let shape = plane(
+        let shape = guide_line(
+            lfo_preview_points(lfo),
+            source_color(t, "LFO"),
+            t.stroke.regular,
+            false,
+        )
+        .h((CONTROL + HAIR) * 3.0);
+        rows.push(ui::head(
             t,
-            Role::Inset,
-            stacked([guide_line(
-                lfo_preview_points(lfo),
-                source_color(t, "LFO"),
-                t.stroke.regular,
-                false,
-            )
-            .h((t.size.control + t.stroke.hairline) * 3.0)
-            .grow(1.0)]),
-        );
-        rows.extend([
-            rule(t),
-            line(
-                t,
-                [tally(format!("{}", lfo.index + 1), "0", Tone::Dim), pick.el],
-                [hhair([free_el, del_el])],
-            ),
-            rule(t),
-            beside_rail(param_rail(t, true, [rate_el, fade_el, phase_el]), shape),
-        ]);
+            Plane::Panel,
+            strip_nowrap(t, [ui::num(t, format!("{}", lfo.index + 1), "0"), pick.el]),
+            ui::across(t, [free_r.el, del_r.el]),
+        ));
+        rows.push(ui::rail(
+            t,
+            CONTROL * 6.0,
+            ui::down(t, [rate_r.el, fade_r.el, phase_r.el]),
+            shape,
+        ));
     }
-    stacked(rows)
+    ui::region(t, Plane::Panel, ui::down(t, rows))
 }
 
 /// One cycle as the engine plays it. Uses live MSEG knots when present; a random wave has no cycle,
@@ -1150,17 +1500,25 @@ fn mod_routes(
 ) -> El {
     let mut bars: Vec<El> = Vec::new();
     for r in snap.mod_routes.iter().filter(|r| r.group == grp) {
-        let (el, depth, changed) = kit_bar(
+        let mut depth = f64::from(r.depth);
+        let resp = ui::param(
             ui,
             t,
-            format!("ed-{part}-sf-mtx-{grp}-r-{}-depth", r.index),
-            &format!("{} to {}", r.source, r.target),
-            f64::from(r.depth),
-            (-1.0, 1.0, 0.0),
-            &format!("{:+.0}%", r.depth * 100.0),
+            ParamKind::Bar,
+            &mut ScalarValue::new(
+                format!("ed-{part}-sf-mtx-{grp}-r-{}-depth", r.index),
+                &mut depth,
+                -1.0..=1.0,
+            )
+            .label(format!("{} to {}", r.source, r.target))
+            .default(0.0)
+            .bipolar(true)
+            .format(|v| format!("{:+.0}%", v * 100.0))
+            .parse(|s| leading_number(s).map(|n| n / 100.0))
+            .widest_text("+100%"),
             None,
         );
-        if changed {
+        if resp.changed {
             emit_edit(
                 out,
                 part,
@@ -1172,12 +1530,17 @@ fn mod_routes(
                 },
             );
         }
-        bars.push(el);
+        bars.push(resp.el);
     }
-    let count = tally(format!("{}", bars.len()), "00", Tone::Dim);
-    stacked([
-        band(t, [title(t, "Modulation")], [count]),
-        rule(t),
-        cell_grid(t, bars, 1),
-    ])
+    let head = ui::head(
+        t,
+        Plane::Panel,
+        ui::text(t, "Modulation", TextSize::Caption, TextTone::Secondary),
+        ui::num(t, format!("{}", bars.len()), "00"),
+    );
+    let mut sections = vec![head];
+    if !bars.is_empty() {
+        sections.push(ui::down(t, bars));
+    }
+    ui::region(t, Plane::Panel, ui::down(t, sections))
 }

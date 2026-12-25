@@ -1,24 +1,24 @@
-//! A part's `Play` stage: one flush panel split by hairlines. Articulations beside macros, the
-//! picked group's envelope beside its filter, then its effects and zone map.
+//! A part's `Play` stage on `Plane::Stage`: `Keyswitches`, `Macros`, `Envelope`, `Filter`,
+//! `Effects`, `Zones`, and `Info` modules on `Plane::Panel` separated by crisp 1 px seams, with
+//! vertical left `ui::rail` param-box rails beside `Plane::Well` curves and a `Plane::Well`
+//! zones canvas.
 
 use std::collections::BTreeSet;
 
-use kontra_design::{ZoneBox, a11y_role, mapping_grid, pointer_local, sound_graph, tally};
+use kontra_design::ui::{self, ParamKind, Plane, PressTone, SwitchKind, TextSize, TextTone};
+use kontra_design::{
+    CONTROL, HAIR, Icon, KnobSize, SPACE, ZoneBox, a11y_role, mapping_grid, part_color,
+    pointer_local, sound_graph,
+};
 use kontra_protocol::edit::{EditOp, EditScope, EditorRack};
 use morf::prelude::*;
 use morf_kit::container::strip_nowrap;
-use morf_kit::{AxisScale, Role, Tokens, Tone, Type, dot, label, rule};
-use morf_kit_controls::{Variant, button as kit_button};
+use morf_kit::{AxisScale, ScalarValue, Taper, Tokens, Tone, dot};
 
-use super::editor::{
-    band, beside_rail, cell_grid, columns, hero_knob, kit_bar, knob_row, line, param_rail, plane,
-    scalar_box, scalar_box_tapered, stacked, title,
-};
+use super::editor::{columns, grid};
 use super::part::articulations;
 use super::{Action, Part, View};
 use crate::keyboard::note_name;
-use crate::kit::{Icon, dim, hhair, htight, icon_button, latch, txt};
-use crate::theme::{CONTROL, HAIR, SPACE, part_color};
 
 /// A group's sound as the engine plays it.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -131,6 +131,19 @@ impl Param {
             _ => format!("{:.0} ms", v * 1000.),
         }
     }
+}
+
+fn leading_number(text: &str) -> Option<f64> {
+    let text = text.trim();
+    let end = text
+        .find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+')))
+        .unwrap_or(text.len());
+    let (number, unit) = text.split_at(end);
+    let scale = match unit.trim() {
+        "s" | "k" | "kHz" => 1000.0,
+        _ => 1.0,
+    };
+    number.parse::<f64>().ok().map(|n| n * scale)
 }
 
 fn span(e: &Envelope) -> f64 {
@@ -268,8 +281,18 @@ fn sound_macro_tx_id(part: usize, macro_idx: usize) -> u64 {
     ((part as u64 + 1) << 48) | (21u64 << 32) | ((macro_idx as u64) & 0xFFFF)
 }
 
-/// The most macros that get a dial; the rest are bars.
+/// The most macros that get a machined dial; the rest are bars.
 const DIALS: usize = 8;
+
+fn dial_row(t: &Tokens, dials: impl IntoIterator<Item = El>) -> El {
+    let shares = dials
+        .into_iter()
+        .map(|d| row![d].justify(Justify::Center).flex(1.0).min_w(0));
+    row(shares)
+        .align(Align::Center)
+        .pad((t.space.s, t.space.s))
+        .shrink(0)
+}
 
 fn macro_performance_deck(
     ui: &mut Ui,
@@ -284,20 +307,26 @@ fn macro_performance_deck(
     }
     let (mut dials, mut bars) = (Vec::new(), Vec::new());
     for (i, m) in macros.iter().enumerate() {
-        let pct_text = format!("{:.0}%", m.value * 100.0);
-        let control = if i < DIALS { hero_knob } else { kit_bar };
-        let (el, value, changed) = control(
-            ui,
-            t,
-            Id::from(format!("part-{n}-stage-macro-{}", m.index)),
-            &m.name,
-            f64::from(m.value),
-            (0.0, 1.0, f64::from(m.default_value)),
-            &pct_text,
-            None,
-        );
-        if i < DIALS { &mut dials } else { &mut bars }.push(el);
-        if changed {
+        let mut value = f64::from(m.value);
+        let resp = {
+            let mut sv = ScalarValue::new(
+                Id::from(format!("part-{n}-stage-macro-{}", m.index)),
+                &mut value,
+                0.0..=1.0,
+            )
+            .label(m.name.clone())
+            .default(f64::from(m.default_value))
+            .format(|v| format!("{:.0}%", v * 100.0))
+            .parse(|s| leading_number(s).map(|n| n / 100.0))
+            .widest_text("100%");
+            if i < DIALS {
+                ui::dial(ui, t, KnobSize::Hero, &mut sv, None)
+            } else {
+                ui::param(ui, t, ParamKind::Bar, &mut sv, None)
+            }
+        };
+        if i < DIALS { &mut dials } else { &mut bars }.push(resp.el);
+        if resp.changed {
             let next = value as f32;
             if let Some(ed) = p.editor.as_mut()
                 && let Some(slot) = ed.macros.iter_mut().find(|item| item.index == m.index)
@@ -314,15 +343,24 @@ fn macro_performance_deck(
             });
         }
     }
-    let mut rows = vec![band(t, [title(t, "Macros")], []), rule(t)];
+    let mut rows = vec![ui::head(
+        t,
+        Plane::Panel,
+        ui::text(t, "Macros", TextSize::Caption, TextTone::Secondary),
+        row([]),
+    )];
+    let mut dial_rows = Vec::new();
     let mut dials = dials.into_iter().peekable();
     while dials.peek().is_some() {
-        rows.push(knob_row(t, dials.by_ref().take(DIALS / 2)));
+        dial_rows.push(dial_row(t, dials.by_ref().take(DIALS / 2)));
+    }
+    if !dial_rows.is_empty() {
+        rows.push(col(dial_rows).align(Align::Stretch).shrink(0));
     }
     if !bars.is_empty() {
-        rows.extend([rule(t), cell_grid(t, bars, 2)]);
+        rows.push(grid(t, bars, 2));
     }
-    Some(stacked(rows))
+    Some(ui::region(t, Plane::Panel, ui::down(t, rows)))
 }
 
 /// The effects this group plays through, and quick inserts.
@@ -347,14 +385,18 @@ fn effects_panel(
                         Tone::Success
                     },
                 ),
-                label(t, kind)
-                    .ty(Type::Caption)
-                    .tone(if bypassed { Tone::Dim } else { Tone::Ink })
-                    .el()
-                    .lines(1)
-                    .min_w(0),
+                ui::text(
+                    t,
+                    kind,
+                    TextSize::Caption,
+                    if bypassed {
+                        TextTone::Secondary
+                    } else {
+                        TextTone::Primary
+                    },
+                ),
                 spacer(),
-                dim(rack).shrink(0),
+                ui::text(t, rack, TextSize::Caption, TextTone::Secondary).shrink(0),
             ],
         )
         .pad((SPACE, 0.))
@@ -396,11 +438,15 @@ fn effects_panel(
         ("reverb", "+ Reverb", "Convolution Reverb"),
     ]
     .map(|(slug, name, kind)| {
-        let btn = kit_button(ui, t, format!("part-{n}-stage-add-fx-{slug}"), name)
-            .label(name)
-            .variant(Variant::Ghost)
-            .tone(Tone::Ink);
-        if btn.clicked() {
+        let btn = ui::press(
+            ui,
+            t,
+            format!("part-{n}-stage-add-fx-{slug}"),
+            None,
+            name,
+            PressTone::Quiet,
+        );
+        if btn.changed {
             out.push(Action::Edit {
                 part: n,
                 tx_id: 0,
@@ -411,41 +457,70 @@ fn effects_panel(
                 },
             });
         }
-        btn.el().shrink(0)
+        btn.el
     });
-    stacked([
-        band(t, [title(t, "Effects")], [hhair(quick)]),
-        rule(t),
-        cell_grid(t, cells, 3),
-    ])
+    let head = ui::head(
+        t,
+        Plane::Panel,
+        ui::text(t, "Effects", TextSize::Caption, TextTone::Secondary),
+        ui::across(t, quick),
+    );
+    let mut sections = vec![head];
+    if !cells.is_empty() {
+        sections.push(grid(t, cells, 3));
+    }
+    ui::region(t, Plane::Panel, ui::down(t, sections))
 }
 
-#[allow(clippy::too_many_lines)]
 pub(super) fn view(ui: &mut Ui, p: &mut Part, n: usize, v: &mut View, out: &mut Vec<Action>) -> El {
     let t = kontra_design::kit();
-    let keys = (!p.articulations.is_empty()).then(|| articulations(ui, p, n, v, out));
+    let keys = (!p.articulations.is_empty()).then(|| articulations(ui, &t, p, n, v, out));
     let macros = macro_performance_deck(ui, &t, p, n, out);
     let perform: Vec<El> = keys.into_iter().chain(macros).collect();
     let mut bands: Vec<El> = Vec::new();
     if !perform.is_empty() {
-        bands.extend([columns(perform), rule(&t)]);
+        bands.push(columns(&t, perform));
     }
     if !p.sounds.is_empty() {
         bands.extend(group_sound(ui, &t, p, n, v, out));
     }
     if !p.info.is_empty() {
-        let facts = p.info.iter().map(|(name, value)| {
-            let value = dim(value.clone()).lines(1).min_w(0).tip(value.clone());
-            line(&t, [title(&t, name)], [value])
-        });
-        bands.extend([
-            band(&t, [title(&t, "Info")], []),
-            rule(&t),
-            cell_grid(&t, facts.collect(), 2),
-            rule(&t),
-        ]);
+        let facts = p
+            .info
+            .iter()
+            .map(|(name, value)| {
+                strip_nowrap(
+                    &t,
+                    [
+                        ui::text(&t, name, TextSize::Caption, TextTone::Secondary).shrink(0),
+                        spacer(),
+                        ui::text(&t, value, TextSize::Caption, TextTone::Secondary)
+                            .tip(value.clone()),
+                    ],
+                )
+                .pad((SPACE, 0.0))
+                .h(CONTROL)
+            })
+            .collect();
+        let info_panel = ui::region(
+            &t,
+            Plane::Panel,
+            ui::down(
+                &t,
+                [
+                    ui::head(
+                        &t,
+                        Plane::Panel,
+                        ui::text(&t, "Info", TextSize::Caption, TextTone::Secondary),
+                        row([]),
+                    ),
+                    grid(&t, facts, 2),
+                ],
+            ),
+        );
+        bands.push(info_panel);
     }
-    plane(&t, Role::Canvas, stacked(bands)).w(Len::Pct(100.))
+    ui::region(&t, Plane::Stage, ui::down(&t, bands)).w(Len::Pct(100.))
 }
 
 /// The picked group's envelope, filter, effects and zones.
@@ -459,19 +534,21 @@ fn group_sound(
 ) -> Vec<El> {
     let count = p.sounds.len();
     let g = v.sound_group.min(count - 1);
-    let prev = icon_button(
+    let prev = ui::press(
         ui,
+        t,
         format!("part-{n}-sound-prev"),
-        Icon::Left,
+        Some(Icon::Left),
         "Previous group",
-        false,
+        PressTone::Quiet,
     );
-    let next = icon_button(
+    let next = ui::press(
         ui,
+        t,
         format!("part-{n}-sound-next"),
-        Icon::Right,
+        Some(Icon::Right),
         "Next group",
-        false,
+        PressTone::Quiet,
     );
     let g = if prev.changed {
         (g + count - 1) % count
@@ -481,19 +558,25 @@ fn group_sound(
         g
     };
     v.sound_group = g;
-    let all = latch(
+    let mut is_all = !v.sound_one;
+    let all = ui::switch(
         ui,
+        t,
         format!("part-{n}-sound-all"),
+        SwitchKind::Plain,
         "All",
-        "Edits set every group",
-        !v.sound_one,
+        &mut is_all,
+        true,
     );
-    let one = latch(
+    let mut is_one = v.sound_one;
+    let one = ui::switch(
         ui,
+        t,
         format!("part-{n}-sound-one"),
+        SwitchKind::Plain,
         "One",
-        "Edits set this group alone",
-        v.sound_one,
+        &mut is_one,
+        true,
     );
     if all.changed || one.changed {
         v.sound_one = one.changed;
@@ -503,17 +586,25 @@ fn group_sound(
         .get(g)
         .cloned()
         .unwrap_or_else(|| format!("Group {}", g + 1));
-    let group_line = band(
+    let group_line = ui::head(
         t,
-        [
-            htight([
+        Plane::Panel,
+        strip_nowrap(
+            t,
+            [
                 prev.el,
-                tally(format!("{}/{count}", g + 1), "00/00", Tone::Dim),
+                ui::num(t, format!("{}/{count}", g + 1), "00/00"),
                 next.el,
-            ]),
-            txt(name).lines(1).min_w(0),
-        ],
-        [hhair([all.el, one.el])],
+                ui::text(t, name, TextSize::Body, TextTone::Primary),
+            ],
+        ),
+        ui::across(
+            t,
+            [
+                all.el.tip("Edits set every group"),
+                one.el.tip("Edits set this group alone"),
+            ],
+        ),
     );
 
     let mut edits = Vec::new();
@@ -541,17 +632,24 @@ fn group_sound(
     }
 
     let (note, map) = zones(ui, p, g, tint);
-    vec![
-        group_line,
-        rule(t),
-        columns(graphs),
-        rule(t),
-        effects,
-        rule(t),
-        band(t, [title(t, "Zones")], [tally(note, "0", Tone::Dim)]),
-        plane(t, Role::Inset, map),
-        rule(t),
-    ]
+    let zones_panel = ui::region(
+        t,
+        Plane::Panel,
+        ui::down(
+            t,
+            [
+                ui::head(
+                    t,
+                    Plane::Panel,
+                    ui::text(t, "Zones", TextSize::Caption, TextTone::Secondary),
+                    ui::num(t, note, "000  C-2-G8"),
+                ),
+                ui::region(t, Plane::Well, map),
+            ],
+        ),
+    );
+
+    vec![group_line, columns(t, graphs), effects, zones_panel]
 }
 
 fn drag(
@@ -603,7 +701,6 @@ fn drag(
 #[allow(clippy::too_many_arguments)]
 fn curve_graph(
     ui: &Ui,
-    t: &Tokens,
     id: &str,
     title: &str,
     hint: &str,
@@ -617,7 +714,7 @@ fn curve_graph(
 ) -> El {
     let pts: Vec<(f32, f32)> = line.iter().map(|p| (p[0] as f32, p[1] as f32)).collect();
     let hpts: Vec<(f32, f32)> = handles.iter().map(|p| (p[0] as f32, p[1] as f32)).collect();
-    let graph = sound_graph(
+    sound_graph(
         ui,
         id,
         GRAPH,
@@ -628,48 +725,134 @@ fn curve_graph(
         grid_x,
         grid_y,
         close_to_floor,
-    );
-    plane(t, Role::Inset, graph)
-        .cursor(Cursor::Grab)
-        .a11y(a11y_role(format!("{title} graph"), "group", None))
-        .tip(hint.to_owned())
+    )
+    .cursor(Cursor::Grab)
+    .a11y(a11y_role(format!("{title} graph"), "group", None))
+    .tip(hint.to_owned())
 }
 
-/// The rail of boxes for `cells`, edits pushed to `edits`.
+/// The vertical left rail of `ParamKind::Box` controls for `cells`, edits pushed to `edits`.
 fn param_boxes(
     ui: &mut Ui,
     t: &Tokens,
     prefix: &str,
     cells: Vec<(Param, f64)>,
     edits: &mut Vec<(Param, f64)>,
-) -> El {
+) -> (f32, El) {
     let named = cells.iter().any(|(p, _)| p.shown().len() > 1);
     let boxes: Vec<El> = cells
         .into_iter()
         .map(|(p, v)| {
-            let (names, text) = ((p.shown(), p.label()), p.text(v));
             let id = format!("{prefix}-{}", p.label());
-            let (el, next, changed) = match p {
-                Param::Sustain => scalar_box(ui, t, id, names, v, (0., 1., 1.), &text, None),
-                Param::Gain(_) => scalar_box(ui, t, id, names, v, (-24., 18., 0.), &text, None),
-                Param::Q(_) => scalar_box(ui, t, id, names, v, (0.3, 30., 0.7), &text, None),
+            let (shown, full) = (p.shown(), p.label());
+            match p {
+                Param::Sustain => {
+                    let mut val = v;
+                    let r = ui::param(
+                        ui,
+                        t,
+                        ParamKind::Box,
+                        &mut ScalarValue::new(id, &mut val, 0.0..=1.0)
+                            .label(shown)
+                            .description(full)
+                            .default(1.0)
+                            .format_with(move |x| p.text(x))
+                            .parse(|s| leading_number(s).map(|n| n / 100.0))
+                            .widest_text("100%"),
+                        None,
+                    );
+                    if r.changed {
+                        edits.push((p, val));
+                    }
+                    r.el
+                }
+                Param::Gain(_) => {
+                    let mut val = v;
+                    let r = ui::param(
+                        ui,
+                        t,
+                        ParamKind::Box,
+                        &mut ScalarValue::new(id, &mut val, -24.0..=18.0)
+                            .label(shown)
+                            .description(full)
+                            .default(0.0)
+                            .unit(" dB")
+                            .format_with(move |x| p.text(x))
+                            .widest_text("-24.0 dB"),
+                        None,
+                    );
+                    if r.changed {
+                        edits.push((p, val));
+                    }
+                    r.el
+                }
+                Param::Q(_) => {
+                    let mut val = v;
+                    let r = ui::param(
+                        ui,
+                        t,
+                        ParamKind::Box,
+                        &mut ScalarValue::new(id, &mut val, 0.3..=30.0)
+                            .label(shown)
+                            .description(full)
+                            .default(0.7)
+                            .taper(Taper::Log)
+                            .format_with(move |x| p.text(x))
+                            .widest_text("30.00"),
+                        None,
+                    );
+                    if r.changed {
+                        edits.push((p, val));
+                    }
+                    r.el
+                }
                 Param::Hz(_) => {
-                    scalar_box_tapered(ui, t, id, names, v, (20_000., 1000.), &text, None)
+                    let mut val = v;
+                    let r = ui::param(
+                        ui,
+                        t,
+                        ParamKind::Box,
+                        &mut ScalarValue::new(id, &mut val, 20.0..=20_000.0)
+                            .label(shown)
+                            .description(full)
+                            .default(1000.0)
+                            .taper(Taper::Log)
+                            .format_with(move |x| p.text(x))
+                            .parse(leading_number)
+                            .widest_text("20.00 kHz"),
+                        None,
+                    );
+                    if r.changed {
+                        edits.push((p, val));
+                    }
+                    r.el
                 }
                 Param::Attack | Param::Hold | Param::Decay | Param::Release => {
-                    let ms = v * 1000.;
-                    let (el, ms, changed) =
-                        scalar_box_tapered(ui, t, id, names, ms, (10_000., 0.), &text, None);
-                    (el, ms / 1000., changed)
+                    let mut ms = v * 1000.0;
+                    let r = ui::param(
+                        ui,
+                        t,
+                        ParamKind::Box,
+                        &mut ScalarValue::new(id, &mut ms, 0.0..=10_000.0)
+                            .label(shown)
+                            .description(full)
+                            .default(0.0)
+                            .taper(Taper::CubeRoot)
+                            .format_with(move |m| p.text(m / 1000.0))
+                            .parse(leading_number)
+                            .widest_text("10.00 s"),
+                        None,
+                    );
+                    if r.changed {
+                        edits.push((p, ms / 1000.0));
+                    }
+                    r.el
                 }
-            };
-            if changed {
-                edits.push((p, next));
             }
-            el
         })
         .collect();
-    param_rail(t, named, boxes)
+    let width = if named { CONTROL * 6.0 } else { CONTROL * 4.5 };
+    (width, ui::down(t, boxes))
 }
 
 fn envelope_panel(
@@ -682,7 +865,12 @@ fn envelope_panel(
     edits: &mut Vec<(Param, f64)>,
 ) -> El {
     let Some(e) = s.envelope else {
-        return band(t, [title(t, "Envelope")], [dim("None")]);
+        return ui::head(
+            t,
+            Plane::Panel,
+            ui::text(t, "Envelope", TextSize::Caption, TextTone::Secondary),
+            ui::text(t, "None", TextSize::Caption, TextTone::Secondary),
+        );
     };
     let id = format!("part-{n}-envelope");
     let span = v
@@ -697,7 +885,6 @@ fn envelope_panel(
     let focus = v.sound_focus.get(ENVELOPE).copied().unwrap_or(0);
     let graph = curve_graph(
         ui,
-        t,
         &id,
         "Envelope",
         "Drag a handle",
@@ -716,11 +903,18 @@ fn envelope_panel(
         (Param::Sustain, e.sustain),
         (Param::Release, e.release),
     ];
-    let rail = param_boxes(ui, t, &id, cells, edits);
-    stacked([
-        band(t, [title(t, "Envelope")], []),
-        beside_rail(rail, graph),
-    ])
+    let (rail_w, rail_boxes) = param_boxes(ui, t, &id, cells, edits);
+    let head = ui::head(
+        t,
+        Plane::Panel,
+        ui::text(t, "Envelope", TextSize::Caption, TextTone::Secondary),
+        row([]),
+    );
+    ui::region(
+        t,
+        Plane::Panel,
+        ui::down(t, [head, ui::rail(t, rail_w, rail_boxes, graph)]),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -765,7 +959,6 @@ fn response_panel(
     ];
     let graph = curve_graph(
         ui,
-        t,
         &id,
         "Filter",
         "Drag a handle: across for frequency, up for gain or resonance",
@@ -777,11 +970,18 @@ fn response_panel(
         &gy,
         true,
     );
-    let rail = param_boxes(ui, t, &id, shown, edits);
-    stacked([
-        band(t, [title(t, "Filter")], [dim(what)]),
-        beside_rail(rail, graph),
-    ])
+    let (rail_w, rail_boxes) = param_boxes(ui, t, &id, shown, edits);
+    let head = ui::head(
+        t,
+        Plane::Panel,
+        ui::text(t, "Filter", TextSize::Caption, TextTone::Secondary),
+        ui::text(t, what, TextSize::Caption, TextTone::Secondary),
+    );
+    ui::region(
+        t,
+        Plane::Panel,
+        ui::down(t, [head, ui::rail(t, rail_w, rail_boxes, graph)]),
+    )
 }
 
 fn kind(f: &Filter) -> String {
