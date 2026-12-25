@@ -198,6 +198,7 @@ impl Look {
         (artwork, button): (Option<&[Arc<Image>; 3]>, Option<&Arc<Image>>),
         glyphs: Option<&kontra_ui_pictures::Glyphs>,
         stock_font: Option<&kontra_ui_pictures::Font>,
+        policy: &model::TextPolicy,
     ) -> Vec<El> {
         let bg = bare || !wd.hide.background || matches!(self, Self::Button { .. });
         let ink = |default: u32| style.map_or(rgb(default), |s| super::color(s.color));
@@ -278,6 +279,7 @@ impl Look {
                     [7., 7., 1. - text_drop(wd.text_y)],
                     (w - 4. * scale).max(0.),
                     style.and_then(|s| s.size),
+                    policy,
                 );
                 let offset = if *shift { scale } else { 0. };
                 parts.push(if offset > 0. {
@@ -349,7 +351,7 @@ impl Look {
                 skin: Skin::Minimal,
                 caption,
                 pictured,
-            } => minimal_menu(wd, caption, *pictured, style, (w, h, scale), bg),
+            } => minimal_menu(wd, caption, *pictured, style, (w, h, scale), bg, policy),
             Self::Menu {
                 skin: Skin::Classic,
                 caption,
@@ -367,14 +369,25 @@ impl Look {
                     }
                 }
                 let text_ink = ink(0xfe_fefe);
-                let right_inset = if wd.menu_arrow {
+                let arrow_visible = wd.menu_arrow && wd.colors.arrow.is_none_or(|c| c.a > 0);
+                let draws_stock_arrow = arrow_visible && !pictured;
+                let kontakt_pictured_arrow = arrow_visible
+                    && *pictured
+                    && policy.vertical_align == model::VerticalAlign::Top;
+                let reserve_arrow = draws_stock_arrow || kontakt_pictured_arrow;
+                let right_inset = if reserve_arrow {
                     let h_pt = if scale > 0. { h / scale } else { h };
-                    (h_pt * f64::from(model::TextPolicy::KONTAKT.menu_arrow_height_factor)).max(16.)
-                        + f64::from(model::TextPolicy::KONTAKT.menu_inset[1])
+                    let proportional = h_pt * f64::from(policy.menu_arrow_height_factor);
+                    let arrow_w = if policy.vertical_align == model::VerticalAlign::Top {
+                        proportional.max(16.)
+                    } else {
+                        proportional
+                    };
+                    arrow_w + f64::from(policy.menu_inset[1])
                 } else {
-                    1.
+                    f64::from(policy.menu_inset[1])
                 };
-                let fallback_w = if wd.menu_arrow {
+                let fallback_w = if reserve_arrow {
                     (w - right_inset * scale).max(0.)
                 } else {
                     w
@@ -393,9 +406,10 @@ impl Look {
                     wd.text_y,
                     [7., right_inset, 1. - text_drop(wd.text_y)],
                     fallback_w,
-                    None,
+                    style.and_then(|s| s.size),
+                    policy,
                 ));
-                if wd.menu_arrow && !pictured {
+                if draws_stock_arrow {
                     let arrow_ink = wd.colors.arrow.map_or(text_ink, super::color);
                     parts.extend(arrow(arrow_ink, w, h, scale));
                 }
@@ -472,6 +486,7 @@ fn render_caption(
     insets: [f64; 3],
     fallback_w: f64,
     fallback_size: Option<f32>,
+    policy: &model::TextPolicy,
 ) -> El {
     let use_hidpi_stock_vector = device > 1.0
         && stock_font.is_some()
@@ -485,6 +500,13 @@ fn render_caption(
     } else if let Some(el) = label_words(caption, style, wd, dims, stock_font, insets[1]) {
         el
     } else {
+        let squash_min = wd
+            .text_min_scale
+            .filter(|s| s.is_finite() && *s > 0.0 && *s < 1.0)
+            .or(match policy.fit {
+                model::TextFit::Squash { min_scale } => Some(min_scale),
+                _ => None,
+            });
         words_at_with_font(
             caption,
             ink,
@@ -493,6 +515,7 @@ fn render_caption(
             wd.text_y,
             fallback_size,
             stock_font,
+            squash_min,
         )
     }
 }
@@ -1168,9 +1191,10 @@ fn words_at(
     y_override: Option<i32>,
     size: Option<f32>,
 ) -> El {
-    words_at_with_font(text, ink, align, (w, h, s), y_override, size, None)
+    words_at_with_font(text, ink, align, (w, h, s), y_override, size, None, None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn words_at_with_font(
     text: &str,
     ink: Color,
@@ -1179,9 +1203,27 @@ fn words_at_with_font(
     y_override: Option<i32>,
     size: Option<f32>,
     font: Option<&kontra_ui_pictures::Font>,
+    squash_min: Option<f32>,
 ) -> El {
-    let size = size.map_or(super::TEXT - 1., f64::from) * s;
-    let row = row([text_el_with_font(text, size, ink, font)])
+    let base_size = size.map_or(super::TEXT - 1., f64::from) * s;
+    let pad_x = 4. * s;
+    let room = (w - 2. * pad_x).max(0.);
+    let (eff_size, wdth) = if let Some(min_scale) = squash_min
+        && room > 0.0
+        && let Some(face) = font.or(super::noto_font())
+        && let Some(line_w) = kontra_ui_pictures::line_width(face, text, base_size)
+        && line_w > room
+    {
+        let sx = (room / line_w).max(f64::from(min_scale));
+        if kontra_ui_pictures::has_width_axis(face) {
+            (base_size, Some((sx * 100.0).clamp(50.0, 100.0) as f32))
+        } else {
+            ((base_size * sx).max(super::TEXT_FLOOR), None)
+        }
+    } else {
+        (base_size, None)
+    };
+    let row = row([text_el_with_font_axes(text, eff_size, ink, font, wdth)])
         .align(Align::Center)
         .justify(match align {
             model::Align::Left => Justify::Start,
@@ -1189,12 +1231,16 @@ fn words_at_with_font(
             model::Align::Right => Justify::End,
         })
         .w(w)
-        .pad(((4. * s) as f32, 0.));
+        .pad((pad_x as f32, 0.));
     match y_override {
-        Some(y) => stack([place_at(row.h(size * 1.25), 0.0, (f64::from(y) * s) as f32)])
-            .w(w)
-            .h(h)
-            .clip(),
+        Some(y) => stack([place_at(
+            row.h(eff_size * 1.25),
+            0.0,
+            (f64::from(y) * s) as f32,
+        )])
+        .w(w)
+        .h(h)
+        .clip(),
         None => row.h(h),
     }
 }
@@ -1209,6 +1255,16 @@ fn text_el_with_font(
     ink: Color,
     font: Option<&kontra_ui_pictures::Font>,
 ) -> El {
+    text_el_with_font_axes(t, size, ink, font, None)
+}
+
+fn text_el_with_font_axes(
+    t: &str,
+    size: f64,
+    ink: Color,
+    font: Option<&kontra_ui_pictures::Font>,
+    wdth: Option<f32>,
+) -> El {
     let el = morf_kit::ink_text(
         &kontra_design::kit(),
         t.to_owned(),
@@ -1217,9 +1273,12 @@ fn text_el_with_font(
         ink,
     )
     .text_size(size)
-    .axes(&[("wght", 400.0)])
     .lines(1)
     .min_w(0.);
+    let el = match wdth {
+        Some(d) => el.axes(&[("wght", 400.0), ("wdth", d)]),
+        None => el.axes(&[("wght", 400.0)]),
+    };
     match font
         .map(kontra_ui_pictures::Font::morf)
         .or_else(super::noto_face)
@@ -1255,11 +1314,11 @@ pub(super) fn label_face(
     w: &Widget,
     (width, height, s): (f64, f64, f64),
 ) -> Option<El> {
-    if !matches!(w.kind, Kind::Label) || w.hide.background || !unpictured(tree, w) {
+    if !matches!(w.kind, Kind::Label | Kind::Panel) || w.hide.background || !unpictured(tree, w) {
         return None;
     }
     match tree.stock_skin {
-        StockSkin::Classic => w.source_id.is_some().then(|| {
+        StockSkin::Classic => (matches!(w.kind, Kind::Label) && w.source_id.is_some()).then(|| {
             place_at(
                 morf_kit::plate(srgba(0., 0., 0., 129. / 255.), [])
                     .w((width - 2. * s).max(0.))
@@ -1270,20 +1329,17 @@ pub(super) fn label_face(
             )
         }),
         StockSkin::Minimal => {
-            let wants_plate = w.source_id.is_some()
+            let wants_plate = (matches!(w.kind, Kind::Label) && w.source_id.is_some())
                 || w.colors.background.is_some()
                 || w.colors.outline.is_some();
             wants_plate.then(|| {
-                let fill = w
-                    .colors
-                    .background
-                    .map_or(rgb(MINIMAL_SURFACE), super::color);
-                let edge = w.colors.outline.map_or(rgb(MINIMAL_BORDER), super::color);
+                let fill = w.colors.background.map_or(rgb(MINIMAL_PANEL), super::color);
+                let edge = w.colors.outline.map_or(rgb(MINIMAL_SEAM), super::color);
                 morf_kit::rim(
                     morf_kit::plate(fill, [])
                         .w(width.max(0.))
                         .h(height.max(0.))
-                        .radius((3. * s) as f32),
+                        .radius(0.0),
                     s.max(1.) as f32,
                     edge,
                 )
@@ -1303,13 +1359,15 @@ fn unpictured(tree: &Interface, w: &Widget) -> bool {
         })
 }
 
-const MINIMAL_SURFACE: u32 = 0x1F_232B;
-const MINIMAL_WELL: u32 = 0x15_1920;
-const MINIMAL_BORDER: u32 = 0x3A_4354;
-const MINIMAL_ACCENT: u32 = 0x4F_C3F7;
-const MINIMAL_INK: u32 = 0xEC_EFF4;
-const MINIMAL_MUTED: u32 = 0x98_A2B3;
-const MINIMAL_DARK_INK: u32 = 0x12_151C;
+/// KONTRA sharp 0px-radius 8-plane achromatic graphite palette for `StockSkin::Minimal`.
+const MINIMAL_WELL: u32 = 0x16_1616;
+const MINIMAL_PANEL: u32 = 0x26_2626;
+const MINIMAL_CONTROL: u32 = 0x35_3535;
+const MINIMAL_SEAM: u32 = 0x2E_2E2E;
+const MINIMAL_ACCENT: u32 = 0xAD_ADAD;
+const MINIMAL_INK: u32 = 0xEA_EAEA;
+const MINIMAL_MUTED: u32 = 0x9A_9A9A;
+const MINIMAL_DARK_INK: u32 = 0x11_1111;
 
 fn minimal_is_light(c: model::Rgba) -> bool {
     // Perceived luma (ITU-R BT.709) to pick crisp dark vs light foreground ink.
@@ -1330,24 +1388,24 @@ fn minimal_button(
         wd.colors
             .on
             .or(wd.colors.background)
-            .unwrap_or(model::Rgba::rgb(MINIMAL_ACCENT))
+            .unwrap_or(model::Rgba::rgb(MINIMAL_CONTROL))
     } else {
         wd.colors
             .off
             .or(wd.colors.background)
-            .unwrap_or(model::Rgba::rgb(MINIMAL_SURFACE))
+            .unwrap_or(model::Rgba::rgb(MINIMAL_PANEL))
     };
     let edge_rgba = wd.colors.outline.unwrap_or(if on {
-        fill_rgba
+        wd.colors.on.unwrap_or(model::Rgba::rgb(MINIMAL_ACCENT))
     } else {
-        model::Rgba::rgb(MINIMAL_BORDER)
+        model::Rgba::rgb(MINIMAL_SEAM)
     });
     if bg {
         parts.push(morf_kit::rim(
             morf_kit::plate(super::color(fill_rgba), [])
                 .w(w.max(0.))
                 .h(h.max(0.))
-                .radius((4. * s).min(h * 0.35) as f32),
+                .radius(0.0),
             s.max(1.) as f32,
             super::color(edge_rgba),
         ));
@@ -1360,7 +1418,16 @@ fn minimal_button(
         };
         let align = style.map_or(model::Align::Center, |st| st.align);
         let size = style.and_then(|st| st.size);
-        parts.push(words_at(caption, ink, align, (w, h, s), wd.text_y, size));
+        parts.push(words_at_with_font(
+            caption,
+            ink,
+            align,
+            (w, h, s),
+            wd.text_y,
+            size,
+            None,
+            wd.text_min_scale.or(Some(0.7)),
+        ));
     }
     parts
 }
@@ -1376,12 +1443,12 @@ fn minimal_field(
     let mut parts = Vec::new();
     if bg {
         let fill = wd.colors.background.map_or(rgb(MINIMAL_WELL), super::color);
-        let edge = wd.colors.outline.map_or(rgb(MINIMAL_BORDER), super::color);
+        let edge = wd.colors.outline.map_or(rgb(MINIMAL_SEAM), super::color);
         parts.push(morf_kit::rim(
             morf_kit::plate(fill, [])
                 .w(w.max(0.))
                 .h(h.max(0.))
-                .radius((3. * s).min(h * 0.35) as f32),
+                .radius(0.0),
             s.max(1.) as f32,
             edge,
         ));
@@ -1419,16 +1486,17 @@ fn minimal_menu(
     style: Option<&TextStyle>,
     (w, h, s): (f64, f64, f64),
     bg: bool,
+    policy: &model::TextPolicy,
 ) -> Vec<El> {
     let mut parts = Vec::new();
     if bg && !pictured {
         let fill = wd.colors.background.map_or(rgb(MINIMAL_WELL), super::color);
-        let edge = wd.colors.outline.map_or(rgb(MINIMAL_BORDER), super::color);
+        let edge = wd.colors.outline.map_or(rgb(MINIMAL_SEAM), super::color);
         parts.push(morf_kit::rim(
             morf_kit::plate(fill, [])
                 .w(w.max(0.))
                 .h(h.max(0.))
-                .radius((3. * s).min(h * 0.35) as f32),
+                .radius(0.0),
             s.max(1.) as f32,
             edge,
         ));
@@ -1436,22 +1504,32 @@ fn minimal_menu(
     let ink = style.map_or(rgb(MINIMAL_INK), |st| super::color(st.color));
     let align = style.map_or(model::Align::Left, |st| st.align);
     let size = style.and_then(|st| st.size);
+    let has_visible_arrow = wd.menu_arrow && !pictured && wd.colors.arrow.is_none_or(|c| c.a > 0);
     if !caption.is_empty() {
-        let text_w = if wd.menu_arrow && !pictured {
+        let text_w = if has_visible_arrow {
             (w - 14. * s).max(0.)
         } else {
             w
         };
-        parts.push(words_at(
+        let squash_min = wd
+            .text_min_scale
+            .filter(|v| v.is_finite() && *v > 0.0 && *v < 1.0)
+            .or(match policy.fit {
+                model::TextFit::Squash { min_scale } => Some(min_scale),
+                _ => Some(0.7),
+            });
+        parts.push(words_at_with_font(
             caption,
             ink,
             align,
             (text_w, h, s),
             wd.text_y,
             size,
+            None,
+            squash_min,
         ));
     }
-    if wd.menu_arrow && !pictured {
+    if has_visible_arrow {
         let arrow_ink = wd.colors.arrow.map_or(ink, super::color);
         parts.extend(arrow(arrow_ink, w, h, s));
     }
@@ -1488,10 +1566,7 @@ fn minimal_knob(
         .colors
         .background
         .unwrap_or(model::Rgba::rgb(MINIMAL_WELL));
-    let rim_rgba = wd
-        .colors
-        .outline
-        .unwrap_or(model::Rgba::rgb(MINIMAL_BORDER));
+    let rim_rgba = wd.colors.outline.unwrap_or(model::Rgba::rgb(MINIMAL_SEAM));
     let kit = kontra_design::kit();
     let dial = knob_face(&kit, t)
         .ring_color(super::color(accent_rgba))
@@ -1513,13 +1588,15 @@ fn minimal_knob(
     if show_title {
         let ty = if show_value { 0.0 } else { dial_y + side };
         parts.push(place_at(
-            words_at(
+            words_at_with_font(
                 title,
                 rgb(MINIMAL_MUTED),
                 model::Align::Center,
                 (w, title_h, s),
                 None,
                 Some(10.5),
+                None,
+                Some(0.7),
             ),
             0.0,
             ty as f32,
@@ -1527,13 +1604,15 @@ fn minimal_knob(
     }
     if show_value {
         parts.push(place_at(
-            words_at(
+            words_at_with_font(
                 value,
                 rgb(MINIMAL_INK),
                 model::Align::Center,
                 (w, value_h, s),
                 None,
                 Some(10.0),
+                None,
+                Some(0.7),
             ),
             0.0,
             (h - value_h).max(0.) as f32,

@@ -2854,3 +2854,336 @@ fn hidpi_pixel_font_upscale_uses_smooth_catmull_rom_instead_of_2x2_blocks() {
         "2x pixel-font upscale should produce smooth Catmull-Rom anti-aliased edges rather than pure 2x2 binary blocks"
     );
 }
+
+#[test]
+fn uvi_menu_keeps_full_centered_caption_without_kontakt_stock_font_leak() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let leaked_kontakt_font = Arc::new(AtomicBool::new(false));
+    let leak_flag = Arc::clone(&leaked_kontakt_font);
+
+    let mut tree = Interface {
+        stock_skin: model::StockSkin::None,
+        text_policy: model::TextPolicy::FALCON_LUA,
+        ..Interface::default()
+    };
+    tree.pages.push(Page {
+        size: Size {
+            width: 120.,
+            height: 40.,
+        },
+        ..Default::default()
+    });
+    tree.styles.push(model::TextStyle {
+        font: model::Font::Default,
+        size: Some(11.0),
+        weight: None,
+        inset: None,
+        color: Rgba::rgb(0xFF_FFFF),
+        align: model::Align::Center,
+    });
+    let mut menu = Widget::new(
+        "autoVibOn",
+        PageRef(0),
+        Rect::new(10, 10, 75, 21),
+        Kind::Menu {
+            items: vec![
+                model::MenuItem {
+                    text: "Auto Time".into(),
+                    value: 1,
+                    visible: true,
+                },
+                model::MenuItem {
+                    text: "Manual".into(),
+                    value: 2,
+                    visible: true,
+                },
+            ],
+        },
+    );
+    menu.value = Some(model::Value::Integer(1));
+    menu.style = Some(model::StyleRef(0));
+    menu.menu_arrow = true;
+    menu.colors.arrow = Some(Rgba {
+        r: 0,
+        g: 0,
+        b: 0,
+        a: 0,
+    });
+    tree.widgets.push(menu);
+
+    let mut ui = crate::ui();
+    let mut store = Pictures::new(Box::new(move |path: &str| {
+        if path == "@stock/stock-face" {
+            leak_flag.store(true, Ordering::Relaxed);
+        }
+        None
+    }));
+    // Render at HiDPI 2x (`device = 2.0`), where PR #1350 previously leaked `@stock/stock-face`.
+    let (el, _) = crate::page(&mut ui, 0, &tree, PageRef(0), &mut store, (2.0, &[]));
+    let frame = ui
+        .frame(
+            el,
+            Some(ViewSize::new(240.0, 80.0)),
+            Input::default(),
+            1. / 60.,
+        )
+        .expect("frame renders");
+
+    assert!(
+        !leaked_kontakt_font.load(Ordering::Relaxed),
+        "UVI (StockSkin::None) menus must never request Kontakt's @stock/stock-face"
+    );
+    let text_rect = frame
+        .scene
+        .commands
+        .iter()
+        .find_map(|cmd| match cmd {
+            morf::PaintCmd::Text { text, rect, .. } if text.as_str() == "Auto Time" => Some(*rect),
+            _ => None,
+        })
+        .expect("UVI menu caption must emit PaintCmd::Text for 'Auto Time'");
+    // At 2x scale, widget spans x=[20..170] (width=150, center=95). Text must be centered
+    // across the full box (not pushed left by a phantom 46px arrow inset).
+    let text_center = text_rect.x + text_rect.w * 0.5;
+    assert!(
+        (text_center - 95.0).abs() <= 6.0,
+        "UVI 'Auto Time' must stay centered in its 75pt rect without phantom arrow inset (rect={text_rect:?}, center={text_center})"
+    );
+    assert!(
+        text_rect.w >= 90.0,
+        "UVI 'Auto Time' at 2x must not ellipsize to narrow 'Auto...' (rect={text_rect:?})"
+    );
+}
+
+#[test]
+fn widget_text_min_scale_propagates_to_narrow_uvi_menu_squash() {
+    let mut tree = Interface {
+        stock_skin: model::StockSkin::None,
+        text_policy: model::TextPolicy::FALCON_LUA,
+        ..Interface::default()
+    };
+    tree.pages.push(Page {
+        size: Size {
+            width: 120.,
+            height: 40.,
+        },
+        ..Default::default()
+    });
+    tree.styles.push(model::TextStyle {
+        font: model::Font::Default,
+        size: Some(12.0),
+        weight: None,
+        inset: None,
+        color: Rgba::rgb(0xFF_FFFF),
+        align: model::Align::Center,
+    });
+    let mut menu = Widget::new(
+        "longMenu",
+        PageRef(0),
+        Rect::new(0, 0, 72, 20),
+        Kind::Menu {
+            items: vec![model::MenuItem {
+                text: "Virtual Space Hall".into(),
+                value: 1,
+                visible: true,
+            }],
+        },
+    );
+    menu.value = Some(model::Value::Integer(1));
+    menu.style = Some(model::StyleRef(0));
+    menu.menu_arrow = false;
+    menu.text_min_scale = Some(0.55);
+    tree.widgets.push(menu);
+
+    let mut ui = crate::ui();
+    let mut store = Pictures::new(Box::new(|_| None));
+    let (el, _) = crate::page(&mut ui, 0, &tree, PageRef(0), &mut store, (1.0, &[]));
+    let frame = ui
+        .frame(
+            el,
+            Some(ViewSize::new(120.0, 40.0)),
+            Input::default(),
+            1. / 60.,
+        )
+        .expect("frame renders");
+    let wdth = frame
+        .scene
+        .commands
+        .iter()
+        .find_map(|cmd| match cmd {
+            morf::PaintCmd::Text { text, axes, .. } if text.as_str() == "Virtual Space Hall" => {
+                axes.iter().find(|(tag, _)| tag == b"wdth").map(|(_, v)| *v)
+            }
+            _ => None,
+        })
+        .expect("narrow UVI menu must engage Noto Sans wdth condensing");
+    assert!(
+        (55.0..70.0).contains(&wdth),
+        "menu with text_min_scale=0.55 must condense below default 70% floor (got wdth={wdth})"
+    );
+}
+
+#[test]
+fn stock_skin_minimal_uses_sharp_zero_radius_graphite_surfaces_and_panels() {
+    let mut tree = Interface {
+        source: model::Source::Generated,
+        performance: true,
+        stock_skin: model::StockSkin::Minimal,
+        text_policy: model::TextPolicy::FALCON_LUA,
+        pages: vec![Page {
+            name: "Graphite".into(),
+            size: Size {
+                width: 320.0,
+                height: 120.0,
+            },
+            ..Default::default()
+        }],
+        ..Interface::default()
+    };
+    let mut panel = Widget::new("card", PageRef(0), Rect::new(8, 8, 304, 104), Kind::Panel);
+    panel.colors.background = Some(Rgba::rgb(0x26_2626));
+    panel.colors.outline = Some(Rgba::rgb(0x2E_2E2E));
+
+    let mut btn = Widget::new(
+        "active_btn",
+        PageRef(0),
+        Rect::new(16, 16, 90, 28),
+        Kind::Button { momentary: false },
+    );
+    btn.text = "Active".into();
+    btn.value = Some(model::Value::Integer(1));
+
+    let mut menu = Widget::new(
+        "mode_menu",
+        PageRef(0),
+        Rect::new(116, 16, 110, 28),
+        Kind::Menu {
+            items: vec![model::MenuItem {
+                text: "Poly".into(),
+                value: 0,
+                visible: true,
+            }],
+        },
+    );
+    menu.value = Some(model::Value::Integer(0));
+
+    let meter = Widget::new(
+        "lvl_meter",
+        PageRef(0),
+        Rect::new(240, 16, 12, 80),
+        Kind::LevelMeter {
+            orientation: model::Orientation::Vertical,
+            channel: Some(0),
+            bus: None,
+        },
+    );
+
+    tree.widgets = vec![panel, btn, menu, meter];
+    assert_eq!(tree.validate(), Ok(()));
+    assert!(
+        crate::stock::label_face(&tree, &tree.widgets[0], (304.0, 104.0, 1.0)).is_some(),
+        "StockSkin::Minimal Panel with graphite colors must render a visible plate"
+    );
+
+    let mut ui = crate::ui();
+    let mut store = Pictures::new(Box::new(|_| None));
+    let (el, _) = crate::page(
+        &mut ui,
+        0,
+        &tree,
+        PageRef(0),
+        &mut store,
+        (
+            1.0,
+            &[[Shown {
+                level: 0.5,
+                ..Shown::default()
+            }; 2]],
+        ),
+    );
+    let frame = ui
+        .frame(
+            el,
+            Some(ViewSize::new(320.0, 120.0)),
+            Input::default(),
+            1. / 60.,
+        )
+        .expect("frame renders");
+
+    let rounded_quads: Vec<_> = frame
+        .scene
+        .commands
+        .iter()
+        .filter_map(|cmd| match cmd {
+            morf::PaintCmd::Quad { radius, .. } if radius.iter().any(|&r| r > 0.0) => Some(*radius),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        rounded_quads.is_empty(),
+        "StockSkin::Minimal panels, buttons, menus, and meters must use sharp 0px corners (got radii={rounded_quads:?})"
+    );
+}
+
+#[test]
+fn narrow_kontakt_stock_face_label_scales_continuously_without_overflow() {
+    let mut tree = Interface {
+        stock_skin: model::StockSkin::Classic,
+        text_policy: model::TextPolicy::KONTAKT,
+        ..Interface::default()
+    };
+    tree.pages.push(Page {
+        size: Size {
+            width: 80.,
+            height: 40.,
+        },
+        ..Default::default()
+    });
+    tree.styles.push(model::TextStyle {
+        font: model::Font::Stock(23),
+        size: Some(11.5),
+        weight: Some(600.0),
+        inset: None,
+        color: Rgba::rgb(0xFF_FFFF),
+        align: model::Align::Center,
+    });
+    // Narrow 44pt centered label (30pt room after 7+7 Kontakt insets) holding "volume":
+    // stock-face.ttf (10.0px ppem) would otherwise overflow or coarsely jump.
+    let mut lbl = Widget::new(
+        "volume_lbl",
+        PageRef(0),
+        Rect::new(0, 0, 44, 24),
+        Kind::Label,
+    );
+    lbl.text = "volume".into();
+    lbl.hide.background = true;
+    lbl.style = Some(model::StyleRef(0));
+    tree.widgets.push(lbl);
+
+    let mut ui = crate::ui();
+    let mut store = Pictures::new(Box::new(|_| None));
+    let (el, _) = crate::page(&mut ui, 0, &tree, PageRef(0), &mut store, (2.0, &[]));
+    let frame = ui
+        .frame(
+            el,
+            Some(ViewSize::new(160.0, 80.0)),
+            Input::default(),
+            1. / 60.,
+        )
+        .expect("frame renders");
+    let text_rect = frame
+        .scene
+        .commands
+        .iter()
+        .find_map(|cmd| match cmd {
+            morf::PaintCmd::Text { text, rect, .. } if text.as_str() == "volume" => Some(*rect),
+            _ => None,
+        })
+        .expect("label emits PaintCmd::Text");
+    // At 2x scale, 44pt widget spans x=[0..88]; text must remain cleanly inside the ring bounds.
+    assert!(
+        text_rect.x >= 10.0 && text_rect.x + text_rect.w <= 78.0,
+        "narrow centered Kontakt label must stay clear of outer ring (rect={text_rect:?})"
+    );
+}

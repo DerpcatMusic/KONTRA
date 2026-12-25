@@ -541,7 +541,9 @@ pub(super) fn text_insets(
             && style.is_some_and(|s| s.align != model::Align::Center);
         match widget.kind {
             model::Kind::Menu { .. } => {
-                let arrow_reserve = if widget.menu_arrow && policy.menu_arrow_height_factor > 0.0 {
+                let has_visible_arrow =
+                    widget.menu_arrow && widget.colors.arrow.is_none_or(|c| c.a > 0);
+                let arrow_reserve = if has_visible_arrow && policy.menu_arrow_height_factor > 0.0 {
                     let proportional = height * f64::from(policy.menu_arrow_height_factor);
                     if policy.vertical_align == model::VerticalAlign::Top {
                         proportional.max(16.0 * scale)

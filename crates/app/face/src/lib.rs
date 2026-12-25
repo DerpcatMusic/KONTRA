@@ -13,6 +13,7 @@ use kontra_ksp::{Cells, Control, ControlKind, FIRST_UI_ID, SYMBOL_BASE, Script};
 use crate::perf_view::{View, ViewControl};
 
 pub mod color;
+pub mod drum_kit;
 pub mod native;
 #[cfg(feature = "compat")]
 pub mod perf_view;
@@ -44,9 +45,9 @@ mod waves;
 #[cfg(feature = "compat")]
 mod widget;
 
-/// Open/native core instrument faces (`native` Auto-Macro, `sfz`, `decentsampler`).
+/// Open/native core instrument faces (`native` Auto-Macro, `drum_kit`, `sfz`, `decentsampler`).
 pub mod core {
-    pub use crate::{decentsampler, native, sfz};
+    pub use crate::{decentsampler, drum_kit, native, sfz};
 }
 
 /// Third-party compatibility instrument faces (`kontakt`/`perf_view`/`komplete_ui`/`nks`, `lua`, `ample`, `toontrack`).

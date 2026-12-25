@@ -49,19 +49,35 @@ pub struct NativeFaceSpec {
 
 const PAGE_W: f64 = 720.0;
 const PAD: f64 = 16.0;
-const HEADER_H: f64 = 48.0;
+const HEADER_H: f64 = 68.0;
+const HEADER_KNOB_W: f64 = 76.0;
 const TAB_BAR_H: f64 = 28.0;
 const PER_ROW: usize = 4;
 const KNOB_H: f64 = 96.0;
 const GAP: f64 = 12.0;
 
-const BG_PAGE: ui::Rgba = ui::Rgba::rgb(0x14_17_1D);
-const BG_CARD: ui::Rgba = ui::Rgba::rgb(0x1D_21_2A);
-const BORDER_CARD: ui::Rgba = ui::Rgba::rgb(0x2E_35_44);
-const TEXT_PRIMARY: ui::Rgba = ui::Rgba::rgb(0xEC_EF_F4);
-const TEXT_MUTED: ui::Rgba = ui::Rgba::rgb(0x98_A2_B3);
-const ACCENT_CYAN: ui::Rgba = ui::Rgba::rgb(0x4F_C3_F7);
-const ACCENT_AMBER: ui::Rgba = ui::Rgba::rgb(0xF5_A6_23);
+// KONTRA 8-plane achromatic graphite palette
+const BG_PAGE: ui::Rgba = ui::Rgba::rgb(0x11_1111);
+const BG_WELL: ui::Rgba = ui::Rgba::rgb(0x16_1616);
+const BG_CARD: ui::Rgba = ui::Rgba::rgb(0x26_2626);
+const BORDER_CARD: ui::Rgba = ui::Rgba::rgb(0x2E_2E2E);
+const TEXT_PRIMARY: ui::Rgba = ui::Rgba::rgb(0xEA_EAEA);
+const TEXT_MUTED: ui::Rgba = ui::Rgba::rgb(0x9A_9A9A);
+const ACCENT_STEEL: ui::Rgba = ui::Rgba::rgb(0xAD_ADAD);
+const ACCENT_AMBER: ui::Rgba = ui::Rgba::rgb(0xD4_9B54);
+
+/// Synthesizes the appropriate sharp graphite performance [`ui::Interface`] for
+/// an open/native [`ir::Instrument`]: auto-dispatches percussion kits (Hydrogen,
+/// Bank-128 GM drums, multi-piece single-key kits) to [`crate::drum_kit::from_instrument`],
+/// and melodic instruments to [`build`].
+#[must_use]
+pub fn build_for_instrument(inst: &ir::Instrument, spec: &NativeFaceSpec) -> ui::Interface {
+    if crate::drum_kit::is_drum_kit(inst) {
+        crate::drum_kit::from_instrument(inst)
+    } else {
+        build(spec)
+    }
+}
 
 /// Synthesizes a native `.kontra` Auto-Macro [`ui::Interface`] with `StockSkin::Minimal`.
 #[must_use]
@@ -139,7 +155,7 @@ pub fn build(spec: &NativeFaceSpec) -> ui::Interface {
                 tab.initial_value = if active { 1.0 } else { 0.0 };
                 tab.value = Some(ui::Value::Integer(i32::from(active)));
                 tab.binding = ui::Binding::SwitchPage(ui::PageRef(target_idx));
-                tab.colors.on = Some(ACCENT_CYAN);
+                tab.colors.on = Some(ACCENT_AMBER);
                 tab.colors.off = Some(BG_CARD);
                 tab.colors.outline = Some(BORDER_CARD);
                 iface.widgets.push(tab);
@@ -198,9 +214,9 @@ pub fn build(spec: &NativeFaceSpec) -> ui::Interface {
         "kontra_master_vol",
         main_page,
         ui::Rect {
-            x: PAGE_W - PAD - 72.0,
+            x: PAGE_W - PAD - HEADER_KNOB_W,
             y: header_y,
-            width: 72.0,
+            width: HEADER_KNOB_W,
             height: HEADER_H,
         },
         ui::Kind::Knob {
@@ -225,9 +241,11 @@ pub fn build(spec: &NativeFaceSpec) -> ui::Interface {
         ir::ParamAddr::Volume,
     ));
     vol.colors.on = Some(ACCENT_AMBER);
+    vol.colors.background = Some(BG_WELL);
+    vol.colors.outline = Some(BORDER_CARD);
     iface.widgets.push(vol);
 
-    // Macro deck card
+    // Macro deck card (sharp 0px-radius KONTRA graphite)
     let card_y = header_y + HEADER_H + 12.0;
     let card_w = PAGE_W - PAD * 2.0;
     let card_h = grid_h + PAD * 2.0;
@@ -240,7 +258,7 @@ pub fn build(spec: &NativeFaceSpec) -> ui::Interface {
             width: card_w,
             height: card_h,
         },
-        ui::Kind::Shape(ui::Shape::Rect { radius: 8.0 }),
+        ui::Kind::Panel,
     );
     card.colors.background = Some(BG_CARD);
     card.colors.outline = Some(BORDER_CARD);
@@ -286,10 +304,12 @@ pub fn build(spec: &NativeFaceSpec) -> ui::Interface {
         knob.value = Some(ui::Value::Real(m.value));
         knob.binding = ui::Binding::Macro(m.index);
         knob.colors.on = Some(if idx % 2 == 0 {
-            ACCENT_CYAN
+            ACCENT_STEEL
         } else {
             ACCENT_AMBER
         });
+        knob.colors.background = Some(BG_WELL);
+        knob.colors.outline = Some(BORDER_CARD);
         iface.widgets.push(knob);
     }
 
@@ -333,5 +353,56 @@ mod tests {
                 .iter()
                 .any(|w| w.binding == ui::Binding::SwitchPage(ui::PageRef(1)))
         );
+    }
+
+    #[test]
+    fn build_for_instrument_auto_dispatches_drum_kits_to_drum_pad_grid() {
+        let zone = |id: u32, key: u8| ir::Zone {
+            id,
+            sample: 0,
+            keys: key..=key,
+            velocities: 1..=127,
+            velocity_fade: (0, 0),
+            key_fade: (0, 0),
+            crossfades: Vec::new(),
+            root: key,
+            tune: 0.0,
+            volume_db: 0.0,
+            pan: 0.0,
+            start: 0,
+            end: 0,
+            start_mod: 0,
+            loops: Vec::new(),
+            one_shot: false,
+            reverse: false,
+            mix: Vec::new(),
+            slot: 0,
+            envelopes: Vec::new(),
+        };
+        let drum_inst = ir::Instrument {
+            name: "Test Kit".into(),
+            source_path: Some(std::path::PathBuf::from("Test.h2drumkit")),
+            groups: vec![
+                ir::Group {
+                    name: "Kick".into(),
+                    one_shot: true,
+                    keytrack: 0.0,
+                    zones: vec![zone(0, 36)],
+                    ..ir::Group::DEFAULT
+                },
+                ir::Group {
+                    name: "Snare".into(),
+                    one_shot: true,
+                    keytrack: 0.0,
+                    zones: vec![zone(1, 38)],
+                    ..ir::Group::DEFAULT
+                },
+            ],
+            ..ir::Instrument::DEFAULT
+        };
+        let iface = build_for_instrument(&drum_inst, &NativeFaceSpec::default());
+        assert_eq!(iface.validate(), Ok(()));
+        assert!(iface.widgets.iter().any(|w| w.name == "drum_pad_0"));
+        assert!(iface.widgets.iter().any(|w| w.name == "drum_pad_1"));
     }
 }

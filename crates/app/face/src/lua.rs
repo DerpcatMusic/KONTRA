@@ -506,6 +506,7 @@ fn widget(
         out.rect.height = mh;
     }
     out.opacity = w.alpha.clamp(0., 1.) as f32;
+    out.text_min_scale = parse_min_horizontal_scale(w);
     out.menu_cycle = w.kind == "MultiStateButton";
     out.menu_arrow = prop(w, "displayArrow") != Some("false");
     out.intercepts_mouse = prop(w, "interceptsMouseClicks") != Some("false");
@@ -772,6 +773,13 @@ fn prop<'a>(w: &'a Widget, key: &str) -> Option<&'a str> {
         .map(|(_, v)| v.as_str())
 }
 
+fn parse_min_horizontal_scale(w: &Widget) -> Option<f32> {
+    prop(w, "minimumHorizontalScale")
+        .and_then(|s| s.parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| v.clamp(0.05, 1.0))
+}
+
 /// The `Mapper` enumerator a widget carries, by its reference name.
 fn mapper(w: &Widget) -> Option<String> {
     const NAMES: [&str; 10] = [
@@ -1006,6 +1014,11 @@ pub fn apply_widget(tree: &mut ui::Interface, n: usize, src: &Widget) -> bool {
     let new_menu_arrow = prop(src, "displayArrow") != Some("false");
     if w.menu_arrow != new_menu_arrow {
         w.menu_arrow = new_menu_arrow;
+        changed = true;
+    }
+    let new_min_scale = parse_min_horizontal_scale(src);
+    if w.text_min_scale != new_min_scale {
+        w.text_min_scale = new_min_scale;
         changed = true;
     }
 
@@ -2485,5 +2498,35 @@ mod tests {
         assert!(!ui_tree.widgets[1].hide.title);
         assert!(apply_widget(&mut ui_tree, 2, &updated.widgets[2]));
         assert!(ui_tree.widgets[2].menu_arrow);
+    }
+
+    #[test]
+    fn propagates_minimum_horizontal_scale_on_build_and_runtime_apply() {
+        let compiled = kontra_lua::compile(
+            r#"
+            local m = Menu{"AutoVib", {"Auto Time", "Manual"}, 1, minimumHorizontalScale = 0.65, bounds = {10, 10, 75, 21}}
+            local l = Label{"Caption", text = "Vibrato", minimumHorizontalScale = 0.5, bounds = {10, 40, 60, 16}}
+            local n = NumBox{"Depth", 0, 0, 100, minimumHorizontalScale = 0.8, bounds = {10, 64, 50, 16}}
+            "#,
+            &[],
+            &[],
+        )
+        .unwrap();
+
+        let mut ui_tree = tree(&compiled.ui, &|_| None);
+        ui_tree.validate().unwrap();
+        assert_eq!(ui_tree.widgets[0].text_min_scale, Some(0.65));
+        assert_eq!(ui_tree.widgets[1].text_min_scale, Some(0.5));
+        assert_eq!(ui_tree.widgets[2].text_min_scale, Some(0.8));
+
+        let mut updated = compiled.ui.clone();
+        updated.widgets[0]
+            .props
+            .retain(|(k, _)| k != "minimumHorizontalScale");
+        updated.widgets[0]
+            .props
+            .push(("minimumHorizontalScale".into(), "0.55".into()));
+        assert!(apply_widget(&mut ui_tree, 0, &updated.widgets[0]));
+        assert_eq!(ui_tree.widgets[0].text_min_scale, Some(0.55));
     }
 }

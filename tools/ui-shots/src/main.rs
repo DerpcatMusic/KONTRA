@@ -30,6 +30,7 @@ use morf::prelude::{Input, Size, Ui};
 struct CliArgs {
     press: Option<String>,
     app: bool,
+    scale_override: Option<f64>,
     gallery: gallery::GalleryOptions,
     out: PathBuf,
     instruments: Vec<PathBuf>,
@@ -41,6 +42,7 @@ where
 {
     let mut press = None;
     let mut app = false;
+    let mut scale_override = None;
     let mut opts = gallery::GalleryOptions::default();
     let mut positional: Vec<OsString> = Vec::new();
     let mut it = iter.into_iter();
@@ -63,6 +65,7 @@ where
                     return Err("--scale must be positive".into());
                 }
                 opts.scale = val;
+                scale_override = Some(f64::from(val));
             }
             Some("--width") => {
                 let raw = it.next().ok_or("--width requires a pixel width")?;
@@ -97,6 +100,7 @@ where
     Ok(CliArgs {
         press,
         app,
+        scale_override,
         gallery: opts,
         out,
         instruments,
@@ -125,6 +129,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let press = cli.press;
     let app = cli.app.then_some(());
+    let shot_scale = cli.scale_override.unwrap_or_else(scale);
     let out = cli.out;
     std::fs::create_dir_all(&out)?;
     for path in cli.instruments {
@@ -144,6 +149,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     slot as u8,
                     &mut engine,
                     app.is_some(),
+                    shot_scale,
                 )?;
             }
         }
@@ -166,7 +172,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let Some(p) = live.tree.pages.first() else {
                 continue;
             };
-            let scale = scale();
+            let scale = shot_scale;
             let (w, h) = (
                 (p.size.width * scale).ceil() as u16,
                 (p.shown_height() * scale).ceil() as u16,
@@ -235,6 +241,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &untouched,
                 &path,
                 &out.join(format!("{stem}-{slot}-initial.png")),
+                scale,
             )?;
             controls(
                 &untouched,
@@ -277,6 +284,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     std::thread::sleep(Duration::from_micros(500));
                 }
                 frame(&mut ui, &mut pictures, &live)?;
+            } else if let Some(target) = press.as_deref() {
+                eprintln!(
+                    "ui-shots: --press control {target:?} not found in {:?} slot {slot}",
+                    loaded.name
+                );
             }
             // The sustain pedal down, then up: what a controller callback
             // lights (Una Corda's pedal light), and what that repaints.
@@ -422,6 +434,7 @@ fn in_rack(
 /// A Lua script's page as the engine left it, `<name>-<slot>.png`; then its
 /// first shown knob (or `UI_SHOTS_KNOB`) turned to the top,
 /// `<name>-<slot>-knob.png`.
+#[allow(clippy::too_many_arguments)]
 fn lua_page(
     out: &std::path::Path,
     path: &std::path::Path,
@@ -430,6 +443,7 @@ fn lua_page(
     slot: u8,
     engine: &mut Engine,
     app: bool,
+    scale: f64,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use kontra_host::ui::lua;
     let library = RefCell::new(Library::open(path));
@@ -460,6 +474,7 @@ fn lua_page(
         &untouched,
         path,
         &out.join(format!("{stem}-{slot}-initial.png")),
+        scale,
     )?;
     controls(
         &untouched,
@@ -486,7 +501,12 @@ fn lua_page(
         settle(engine, &mut tree);
         let now = tree.widgets.get(*n).and_then(|w| w.value.clone());
         moved = format!("{{\"knob\":{knob:?},\"to\":{top},\"now\":{now:?}}}");
-        shot(&tree, path, &out.join(format!("{stem}-{slot}-knob.png")))?;
+        shot(
+            &tree,
+            path,
+            &out.join(format!("{stem}-{slot}-knob.png")),
+            scale,
+        )?;
     }
     let shown = (0..tree.widgets.len())
         .filter(|&n| tree.visible(WidgetRef(n)))
@@ -515,11 +535,11 @@ fn shot(
     tree: &kontra_ui_model::Interface,
     path: &std::path::Path,
     file: &std::path::Path,
+    scale: f64,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let Some(p) = tree.pages.first() else {
         return Ok(());
     };
-    let scale = scale();
     let (w, h) = (
         (p.size.width * scale).ceil() as u16,
         (p.shown_height() * scale).ceil() as u16,
@@ -690,6 +710,8 @@ mod tests {
             "--press",
             "btn_env",
             "--app",
+            "--scale",
+            "2",
             "/tmp/out",
             "/libs/Dolce.nki",
         ]));
@@ -697,6 +719,7 @@ mod tests {
         if let Ok(cli) = cli {
             assert!(cli.app);
             assert_eq!(cli.press.as_deref(), Some("btn_env"));
+            assert_eq!(cli.scale_override, Some(2.0));
             assert_eq!(cli.out, PathBuf::from("/tmp/out"));
             assert_eq!(cli.instruments, vec![PathBuf::from("/libs/Dolce.nki")]);
         }

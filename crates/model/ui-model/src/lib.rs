@@ -571,6 +571,10 @@ define_widget! {
             binding: Binding,
             text: String,
             text_y: Option<i32>,
+            /// Optional per-widget horizontal text squash floor (`0.0 < s <= 1.0`),
+            /// propagated from UVI `minimumHorizontalScale` to override [`TextPolicy::fit`].
+            #[serde(default)]
+            text_min_scale: Option<f32>,
             text_shift_on_press: bool,
             activate_on_press: bool,
             value_y: Option<i32>,

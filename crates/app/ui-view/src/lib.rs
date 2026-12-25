@@ -43,6 +43,10 @@ pub(crate) fn noto_face() -> Option<morf::Font> {
     NOTO_FACE.as_ref().map(Font::morf)
 }
 
+pub(crate) fn noto_font() -> Option<&'static Font> {
+    NOTO_FACE.as_ref()
+}
+
 /// One channel of a meter as it shows (normal + inverted ballistics).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Shown {
@@ -1147,7 +1151,8 @@ fn render_planned_page(
             }
             _ => None,
         };
-        let stock_font = if look.is_some()
+        let stock_font = if tree.stock_skin == model::StockSkin::Classic
+            && look.is_some()
             && (device > 1.0
                 || style.is_some_and(
                     |s| matches!(s.font, model::Font::Stock(id) if pixel_atlas(id).is_none()),
@@ -1412,6 +1417,7 @@ fn render_planned_page(
             ),
             (
                 wd.text_y,
+                wd.text_min_scale.map(f32::to_bits),
                 wd.value_y,
                 wd.menu_arrow,
                 item.text_shift,
@@ -1694,6 +1700,7 @@ fn render_planned_page(
                 ));
             }
             if let Some((o, left_lit, right_lit)) = lit {
+                let minimal_meter = tree.stock_skin == model::StockSkin::Minimal;
                 if let Some(right_lit) = right_lit {
                     let gap = scale.max(1.0);
                     match o {
@@ -1705,9 +1712,17 @@ fn render_planned_page(
                                 left_lit,
                                 wd.meter_range,
                                 (half, h, scale),
+                                minimal_meter,
                             ));
                             parts.push(place_at(
-                                meter(&wd.colors, o, right_lit, wd.meter_range, (half, h, scale)),
+                                meter(
+                                    &wd.colors,
+                                    o,
+                                    right_lit,
+                                    wd.meter_range,
+                                    (half, h, scale),
+                                    minimal_meter,
+                                ),
                                 (half + gap) as f32,
                                 0.0,
                             ));
@@ -1720,9 +1735,17 @@ fn render_planned_page(
                                 left_lit,
                                 wd.meter_range,
                                 (w, half, scale),
+                                minimal_meter,
                             ));
                             parts.push(place_at(
-                                meter(&wd.colors, o, right_lit, wd.meter_range, (w, half, scale)),
+                                meter(
+                                    &wd.colors,
+                                    o,
+                                    right_lit,
+                                    wd.meter_range,
+                                    (w, half, scale),
+                                    minimal_meter,
+                                ),
                                 0.0,
                                 (half + gap) as f32,
                             ));
@@ -1735,10 +1758,12 @@ fn render_planned_page(
                         left_lit,
                         wd.meter_range,
                         (w, h, scale),
+                        minimal_meter,
                     ));
                 }
             }
             let (out_w, out_h) = look.as_ref().map_or((box_w, box_h), |look| {
+                let look_font = stock_font.as_ref().or(outline.as_ref());
                 parts.extend(look.draw(
                     pictures,
                     wd,
@@ -1747,7 +1772,8 @@ fn render_planned_page(
                     bare,
                     (stock_art.as_ref(), button_art.as_ref()),
                     stock_glyphs.as_ref(),
-                    stock_font.as_ref(),
+                    look_font,
+                    &tree.text_policy,
                 ));
                 look.size(w, h, scale)
             });
@@ -1893,14 +1919,41 @@ fn meter(
     (t, peak, over): (f64, f64, bool),
     range: Option<[i32; 2]>,
     (w, h, s): (f64, f64, f64),
+    minimal: bool,
 ) -> El {
     let vertical = matches!(o, model::Orientation::Vertical);
-    let off = c.off.map_or(srgb(0.1, 0.1, 0.1), color);
-    let stripe = color(c.background.unwrap_or(model::Rgba::rgb(METER_STRIPE)));
-    let on = c.on.or(c.bar).map_or(srgb(0.45, 0.8, 0.45), color);
+    let off = c.off.map_or_else(
+        || {
+            if minimal {
+                color(model::Rgba::rgb(0x16_1616))
+            } else {
+                srgb(0.1, 0.1, 0.1)
+            }
+        },
+        color,
+    );
+    let stripe = color(c.background.unwrap_or(model::Rgba::rgb(if minimal {
+        0x26_2626
+    } else {
+        METER_STRIPE
+    })));
+    let on = c.on.or(c.bar).map_or_else(
+        || {
+            if minimal {
+                color(model::Rgba::rgb(0xAD_ADAD))
+            } else {
+                srgb(0.45, 0.8, 0.45)
+            }
+        },
+        color,
+    );
     let shown = ranged(t, range);
     let light = if over || shown > 1. {
-        color(c.overload.unwrap_or(model::Rgba::rgb(0xFF_0000)))
+        color(c.overload.unwrap_or(model::Rgba::rgb(if minimal {
+            0xD4_9B54
+        } else {
+            0xFF_0000
+        })))
     } else {
         off
     };
@@ -2166,20 +2219,28 @@ fn words_el(
             .collect();
         return clipped(lines, width, height);
     }
-    if let model::TextFit::Squash { min_scale } = policy.fit
+    let squash_min = w
+        .text_min_scale
+        .filter(|s| s.is_finite() && *s > 0.0 && *s < 1.0)
+        .or(match policy.fit {
+            model::TextFit::Squash { min_scale } => Some(min_scale),
+            _ => None,
+        });
+    if let Some(min_scale) = squash_min
         && let Some((f, sx)) = face
             .and_then(|f| Some((f, room / kontra_ui_pictures::line_width(f, words, size)?)))
-            .filter(|&(_, sx)| (f64::from(min_scale)..1.).contains(&sx))
+            .filter(|&(_, sx)| sx < 1.0)
     {
+        let clamped_sx = sx.max(f64::from(min_scale));
         let condensed = kontra_ui_pictures::has_width_axis(f);
         let (inner, baseline_dy) = if condensed {
-            let wdth = (sx * 100.0).clamp(50.0, 100.0) as f32;
+            let wdth = (clamped_sx * 100.0).clamp(50.0, 100.0) as f32;
             (
                 styled_text_axes(words, size, Some(wdth)).lines(1).min_w(0.),
                 0.0,
             )
         } else {
-            let eff = (size * sx).max(TEXT_FLOOR);
+            let eff = (size * clamped_sx).max(TEXT_FLOOR);
             (
                 styled_text(words, eff).lines(1).min_w(0.),
                 (size - eff) * 0.2,
@@ -2187,6 +2248,29 @@ fn words_el(
         };
         let el = place_at(
             row([inner])
+                .align(Align::Center)
+                .justify(justify)
+                .w(room)
+                .h(line),
+            inset.0 as f32,
+            (top + baseline_dy) as f32,
+        );
+        return clipped(vec![el], width, height);
+    }
+    // For non-variable Kontakt stock-face labels (e.g. narrow centered knob labels
+    // like Analog Strings "volume" or tight labels beside adjacent knobs) that exceed
+    // their room, continuously scale to exact fit instead of coarse stepping.
+    if squash_min.is_none()
+        && matches!(w.kind, Kind::Label)
+        && let Some(f) = face.filter(|f| !kontra_ui_pictures::has_width_axis(f))
+        && room > 0.0
+        && let Some(line_w) = kontra_ui_pictures::line_width(f, words, size)
+        && line_w > room
+    {
+        let eff = (size * (room / line_w).clamp(0.72, 1.0)).max(TEXT_FLOOR);
+        let baseline_dy = (size - eff) * 0.2;
+        let el = place_at(
+            row([styled_text(words, eff).lines(1).min_w(0.)])
                 .align(Align::Center)
                 .justify(justify)
                 .w(room)
