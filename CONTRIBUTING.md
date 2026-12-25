@@ -135,23 +135,28 @@ titled with the pull request's title and number and credited to its authors.
 
 ### Versions and releases
 
-Versions are semver, `0.MINOR.PATCH` until 1.0. The version is
-`plugin/Cargo.toml`'s, and `CHANGELOG.md`'s newest section names the same one
-(the About test fails otherwise). Nobody edits either by hand: once a day the
-monorepo's `kontra release` job runs `tools/version.py cut`, which raises the
-version and writes its `CHANGELOG.md` section from the pull requests merged
-since the version last changed, and lands both in one pull request. Every
-release raises PATCH (0.6.1, 0.6.2, ...). Only a major feature raises MINOR:
-mark its title with `!` (`feat!: ...` or `feat(scope)!: ...`), and say so in
-the description.
+Versions follow SemVer (`MAJOR.MINOR.PATCH`). The version lives in
+`plugin/Cargo.toml`, and `CHANGELOG.md`'s newest section names the same one
+(the About test fails otherwise). Nobody edits either by hand:
+
+- Every pull request changing KONTRA adds a changeset fragment from the
+  monorepo root:
+  `python3 tools/matari.py change new kontra --bump <patch|minor|major> --category <feat|fix|improvement|optimization> --public "<user-facing note>"`
+  (or `--bump none --reason "<why>"` for internal/test-only work).
+- Once a day, when releasable fragments exist in `.changes/kontra/`, the
+  monorepo's `kontra release` job runs `matari release cut kontra`, which
+  computes the next version, consumes `.changes/kontra/*.toml`, updates
+  `plugin/Cargo.toml`, `Cargo.lock`, and `CHANGELOG.md` (keeping technical
+  internals in `CHANGELOG.internal.md`), and opens one release pull request.
+- Every release raises PATCH (`1.2.1`, `1.2.2`, ...); MINOR rises for major
+  features; MAJOR marks breaking or milestone releases.
 
 When a new version reaches `main` here, the Release workflow builds and tests
 every platform, signs and notarizes the macOS installer, tags the commit
-`vX.Y.Z` and publishes a release whose notes are that version's
-`CHANGELOG.md` section (`tools/version.py notes`). Each pull request's
-`Release note:` line leads its section; work without one is listed by title.
-Write both for a musician. Never move a published tag or replace its
-downloads.
+`vX.Y.Z` (`tools/version.py current`) and publishes a release whose notes are
+that version's `CHANGELOG.md` section (`tools/version.py notes`). Write
+public changelog notes for a musician. Never move a published tag or replace
+its downloads.
 
 Mac publication needs the `APPLE_*` signing secrets listed in
 `.github/workflows/release.yml`; without them the release fails and the

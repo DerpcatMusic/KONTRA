@@ -4,13 +4,14 @@ Newest first. Every release, with its full notes, is also on the
 [releases page](https://github.com/DerpcatMusic/KONTRA/releases). The editor's
 About box shows this file, embedded when the plugin is built.
 
-- **Versions** follow SemVer (`MAJOR.MINOR.PATCH`, managed by `tools/version.py`).
-  Every release raises PATCH; MINOR rises for major features; MAJOR marks milestone releases. "v3" names
+- **Versions** follow SemVer (`MAJOR.MINOR.PATCH`). Every release raises PATCH;
+  MINOR rises for major features; MAJOR marks milestone releases. "v3" names
   the engine architecture, not the version.
-- **A release is cut once a day** when KONTRA changed: `tools/version.py cut`
-  raises the version in `plugin/Cargo.toml` and writes its section here in
-  the same pull request, from the `Release note:` lines (then the titles) of
-  the pull requests merged since. The release's notes are that section.
+- **Releases are cut** via `matari release cut kontra` from the monorepo root
+  (consuming `.changes/kontra/*.toml` fragments), which raises the version in
+  `plugin/Cargo.toml` and writes the release's user-facing section here.
+  `tools/version.py current` and `tools/version.py notes` read the version and
+  its section for GitHub releases.
 
 How a change gets from a pull request into the notes:
 [CONTRIBUTING.md](CONTRIBUTING.md#pull-requests-commits-and-releases).

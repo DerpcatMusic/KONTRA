@@ -1,23 +1,20 @@
 #!/usr/bin/env python3
-"""KONTRA's version and its changelog, kept as one thing.
+"""KONTRA's version and release-notes helper.
 
-    tools/version.py current        0.6.30   (plugin/Cargo.toml)
-    tools/version.py pending        3        changes since the version last changed
-    tools/version.py cut            0.6.31   writes the version and its CHANGELOG section
-    tools/version.py notes 0.6.31   that section as GitHub release notes
+    tools/version.py current        1.2.1   (plugin/Cargo.toml)
+    tools/version.py pending        3       changes since the version last changed
+    tools/version.py notes 1.2.1    that section as GitHub release notes
+    tools/version.py cut            (retired; use `matari release cut kontra`)
 
 The version lives in `plugin/Cargo.toml`; the newest `## ` heading of
 CHANGELOG.md names the same version (the plugin's About test fails
-otherwise). `cut` writes both, plus Cargo.lock, in one change: the
-monorepo's daily release job lands it as a pull request, and the public
-mirror publishes a version once it has no `v` tag yet.
-
-Versions are semver, 0.MINOR.PATCH while KONTRA is pre-1.0. Every release
-raises PATCH. MINOR rises only for a major feature: a merged pull request
-whose title is marked `!` (`feat!: ...`, `feat(ui)!: ...`).
+otherwise). Releases are cut from the monorepo root with
+`python3 tools/matari.py release cut kontra`, consuming `.changes/kontra/*.toml`
+fragments so public `CHANGELOG.md` and `CHANGELOG.internal.md` stay cleanly
+separated. `current` and `notes` remain active for the public mirror's
+release workflow.
 """
 import argparse
-import datetime as dt
 from pathlib import Path
 import re
 import subprocess
@@ -80,24 +77,18 @@ def lines(entries):
     return notes + titles
 
 
+RETIRED_CUT_MESSAGE = (
+    "error: `tools/version.py cut` is retired and disabled.\n"
+    "Cut KONTRA releases from the monorepo root with `matari release cut kontra`:\n"
+    "    python3 tools/matari.py release cut kontra\n"
+    "This consumes `.changes/kontra/*.toml` fragments so public `CHANGELOG.md` and\n"
+    "`CHANGELOG.internal.md` stay cleanly separated."
+)
+
+
 def cut(today=None):
-    """Raise the version and add its CHANGELOG section; '' when nothing changed."""
-    entries = changes()
-    if not entries:
-        return ''
-    old = current()
-    new = bump(old, [s for s, _ in entries])
-    MANIFEST.write_text(VERSION_LINE.sub(f'version = "{new}"', MANIFEST.read_text(encoding='utf-8'), count=1),
-                        encoding='utf-8')
-    lock = LOCK.read_text(encoding='utf-8')
-    LOCK.write_text(lock.replace(f'name = "kontra-plugin"\nversion = "{old}"',
-                                 f'name = "kontra-plugin"\nversion = "{new}"'), encoding='utf-8')
-    date = today or dt.date.today().isoformat()
-    section = '\n'.join([f'## {new} — {date}', '', *lines(entries), '', ''])
-    text = CHANGELOG.read_text(encoding='utf-8')
-    at = text.index('\n## ') + 1
-    CHANGELOG.write_text(text[:at] + section + text[at:], encoding='utf-8')
-    return new
+    """Retired: fail loudly and point callers to `matari release cut kontra`."""
+    raise SystemExit(RETIRED_CUT_MESSAGE)
 
 
 def section(version, text=None):
