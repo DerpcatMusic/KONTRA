@@ -743,10 +743,16 @@ impl PreparedGroupRacks {
     }
 }
 
+/// One pre-allocated stereo send-tap scratch buffer (`MAX_SPAN` frames).
+pub type TapBuffer = Box<[[f32; 2]]>;
+
 /// Off-thread pre-built rack replacements swapped into the live engine with zero RT allocs.
 #[derive(Default)]
 pub struct PreparedRacks {
     pub program: Option<Rack>,
+    pub sends: Option<Box<[Rack]>>,
+    pub taps: Option<Box<[TapBuffer]>>,
+    pub main: Option<Rack>,
     pub buses: Vec<(usize, Rack)>,
     pub groups: Option<PreparedGroupRacks>,
     pub knobs: Option<Vec<(ir::RackAt, u8, kontra_behaviour::Positions)>>,
@@ -808,12 +814,50 @@ impl PreparedRacks {
         );
         Self {
             program: prog_rack,
+            sends: None,
+            taps: None,
+            main: None,
             buses: bus_racks,
             groups,
             knobs: Some(knobs),
             dirty_knobs,
             route: None,
         }
+    }
+
+    /// Rebuilds the instrument send-FX rack array and matching tap buffers off the audio thread.
+    #[must_use]
+    pub fn with_sends(mut self, plan: &plan::Plan, rate: u32) -> Self {
+        let rate = rate.max(1);
+        let impulses = Responses(&plan.impulses, &[]);
+        let mut sends: Box<[Rack]> = plan
+            .sends
+            .iter()
+            .map(|slot| Rack::new(std::slice::from_ref(slot), rate, &plan.impulses))
+            .collect();
+        for send in sends.iter_mut().take(4) {
+            send.ensure_aux_lane(rate, impulses);
+        }
+        let taps: Box<[TapBuffer]> = (0..sends.len())
+            .map(|_| vec![[0.0; 2]; MAX_SPAN as usize].into_boxed_slice())
+            .collect();
+        if !self.dirty_knobs.contains(&ir::RackAt::Sends) {
+            self.dirty_knobs.push(ir::RackAt::Sends);
+        }
+        self.sends = Some(sends);
+        self.taps = Some(taps);
+        self
+    }
+
+    /// Rebuilds the instrument master/main FX rack off the audio thread.
+    #[must_use]
+    pub fn with_main(mut self, plan: &plan::Plan, rate: u32) -> Self {
+        let rate = rate.max(1);
+        if !self.dirty_knobs.contains(&ir::RackAt::Main) {
+            self.dirty_knobs.push(ir::RackAt::Main);
+        }
+        self.main = Some(Rack::new(&plan.main, rate, &plan.impulses));
+        self
     }
 
     #[must_use]
@@ -833,6 +877,8 @@ impl PreparedRacks {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.program.is_none()
+            && self.sends.is_none()
+            && self.main.is_none()
             && self.buses.is_empty()
             && self.groups.is_none()
             && self.route.is_none()
@@ -1171,5 +1217,28 @@ mod tests {
             dry: 1.0,
         };
         assert_eq!(rack_latency(&[Some(strip)], delays), 0);
+    }
+
+    #[test]
+    fn prepared_racks_with_sends_and_main_builds_sends_taps_and_main() {
+        let rate = 48_000;
+        let mut plan = plan::Plan::new(Vec::new(), 4);
+        let gain_fx = ir::Effect {
+            kind: ir::EffectKind::Gain(0.5),
+            bypass: false,
+            output: 1.0,
+            dry: 0.0,
+        };
+        plan.sends = vec![Some(gain_fx.clone()), None, Some(gain_fx.clone())];
+        plan.main = vec![Some(gain_fx)];
+        let racks = PreparedRacks::build(&plan, rate, false, &[], &[])
+            .with_sends(&plan, rate)
+            .with_main(&plan, rate);
+        assert!(!racks.is_empty());
+        assert_eq!(racks.sends.as_ref().map(|s| s.len()), Some(3));
+        assert_eq!(racks.taps.as_ref().map(|t| t.len()), Some(3));
+        assert!(racks.main.as_ref().is_some_and(|m| m.slots.len() == 1));
+        assert!(racks.dirty_knobs.contains(&ir::RackAt::Sends));
+        assert!(racks.dirty_knobs.contains(&ir::RackAt::Main));
     }
 }

@@ -5,6 +5,7 @@
 //! Kept strictly decoupled from `kontra-ir` and `kontra-engine` so `kontra-ui`
 //! and `kontra-host` communicate through a single orthogonal contract.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use serde::{Deserialize, Serialize};
@@ -117,8 +118,29 @@ pub enum EditOp {
         send: u8,
         level_db: f32,
     },
+    AddBus {
+        name: String,
+    },
+    RemoveBus {
+        bus: usize,
+    },
+    SetBusOutput {
+        bus: usize,
+        /// Output pair index `0..16` (`st.1`..`st.16`).
+        output: u8,
+    },
 
     // --- Group & Source ---
+    AddGroup {
+        name: String,
+    },
+    RemoveGroup {
+        group: usize,
+    },
+    RenameGroup {
+        group: usize,
+        name: String,
+    },
     SetGroupName {
         group: usize,
         name: String,
@@ -164,8 +186,43 @@ pub enum EditOp {
         phase: f32,
         free_clock: bool,
     },
+    AddLfo {
+        group: usize,
+        wave: u8,
+        rate_hz: f32,
+    },
+    RemoveLfo {
+        group: usize,
+        lfo: usize,
+    },
 
     // --- Zones & Mapping ---
+    AddZone {
+        group: usize,
+        path: String,
+        key_lo: u8,
+        key_hi: u8,
+        root: u8,
+        vel_lo: u8,
+        vel_hi: u8,
+    },
+    RemoveZone {
+        group: usize,
+        zone: usize,
+    },
+    SetZoneCrossfade {
+        group: usize,
+        zone: usize,
+        key_in: u8,
+        key_out: u8,
+        vel_in: u8,
+        vel_out: u8,
+    },
+    SetZoneSlice {
+        group: usize,
+        zone: usize,
+        slices: Vec<u32>,
+    },
     SetZoneKeyRange {
         group: usize,
         zone: usize,
@@ -263,6 +320,16 @@ pub enum EditOp {
     SetMpeCurve {
         points: [f32; 5],
     },
+    AddMacro {
+        name: String,
+        default_value: f32,
+    },
+    BindMacro {
+        macro_index: usize,
+        target_id: String,
+        min: f32,
+        max: f32,
+    },
 
     // --- Scripting ---
     SetScriptSource {
@@ -293,7 +360,12 @@ impl EditOp {
             Self::SetBusMute { .. } => "Bus Mute",
             Self::SetBusSolo { .. } => "Bus Solo",
             Self::SetBusSend { .. } => "Bus Send",
-            Self::SetGroupName { .. } => "Rename Group",
+            Self::AddBus { .. } => "Add Bus",
+            Self::RemoveBus { .. } => "Remove Bus",
+            Self::SetBusOutput { .. } => "Bus Output",
+            Self::AddGroup { .. } => "Add Group",
+            Self::RemoveGroup { .. } => "Remove Group",
+            Self::RenameGroup { .. } | Self::SetGroupName { .. } => "Rename Group",
             Self::SetGroupMute { .. } => "Mute Group",
             Self::SetGroupSolo { .. } => "Solo Group",
             Self::SetGroupPurged { .. } => "Purge Group",
@@ -301,6 +373,12 @@ impl EditOp {
             Self::SetGroupSource { .. } => "Group Source",
             Self::SetGroupEnvelope { .. } => "Amp Envelope",
             Self::SetGroupLfo { .. } => "LFO",
+            Self::AddLfo { .. } => "Add LFO",
+            Self::RemoveLfo { .. } => "Remove LFO",
+            Self::AddZone { .. } => "Add Zone",
+            Self::RemoveZone { .. } => "Remove Zone",
+            Self::SetZoneCrossfade { .. } => "Zone Crossfade",
+            Self::SetZoneSlice { .. } => "Zone Slices",
             Self::SetZoneKeyRange { .. } => "Zone Key Range",
             Self::SetZoneVelRange { .. } => "Zone Velocity",
             Self::SetZoneMix { .. } => "Zone Mix",
@@ -318,6 +396,8 @@ impl EditOp {
             Self::AddModRoute { .. } => "Add Modulation",
             Self::RemoveModRoute { .. } => "Remove Modulation",
             Self::SetMpeCurve { .. } => "MPE Curve",
+            Self::AddMacro { .. } => "Add Macro",
+            Self::BindMacro { .. } => "Bind Macro",
             Self::SetScriptSource { .. } => "Edit Script",
             Self::SetScriptBypass { .. } => "Bypass Script",
             Self::RecompileScript { .. } => "Compile Script",
@@ -425,6 +505,8 @@ pub struct EditorBus {
     pub pan: f32,
     pub muted: bool,
     pub solo: bool,
+    /// Multi-out destination pair `0..16` (`st.1`..`st.16`).
+    pub output: u8,
     pub sends: Vec<(u8, String, f32)>,
 }
 
@@ -473,7 +555,30 @@ pub struct EditorZone {
     pub loop_end: u32,
     pub loop_crossfade: u32,
     pub purged: bool,
-    pub peaks: Vec<f32>,
+    /// `(key_in, key_out, vel_in, vel_out)` crossfade spans in semitones / velocity units.
+    pub crossfade: (u8, u8, u8, u8),
+    /// Slice marker frame offsets inside the sample.
+    pub slices: Vec<u32>,
+    /// Cached downsampled waveform peak envelope (zero-copy `Arc<[f32]>`).
+    pub peaks: Arc<[f32]>,
+}
+
+/// One target binding driven by an [`EditorMacro`].
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EditorMacroBinding {
+    pub target_id: String,
+    pub min: f32,
+    pub max: f32,
+}
+
+/// Authorable performance macro exposed to the editor and DAW automation.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EditorMacro {
+    pub index: usize,
+    pub name: String,
+    pub value: f32,
+    pub default_value: f32,
+    pub bindings: Vec<EditorMacroBinding>,
 }
 
 /// Effect slot entry in the typed `EditorSnapshot`.
@@ -533,6 +638,7 @@ pub struct EditorSnapshot {
     /// All effect kinds available to insert/swap into any slot.
     pub available_effects: Vec<String>,
     pub mod_routes: Vec<EditorModRoute>,
+    pub macros: Vec<EditorMacro>,
     pub scripts: Vec<EditorScriptSlot>,
     pub mpe_curve: [f32; 5],
     pub can_undo: bool,
@@ -564,6 +670,7 @@ impl Default for EditorSnapshot {
             effects: Vec::new(),
             available_effects: Vec::new(),
             mod_routes: Vec::new(),
+            macros: Vec::new(),
             scripts: Vec::new(),
             mpe_curve: [0.0, 0.25, 0.5, 0.75, 1.0],
             can_undo: false,

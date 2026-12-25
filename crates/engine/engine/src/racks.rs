@@ -28,6 +28,15 @@ impl Engine {
         if let Some(prog) = &mut racks.program {
             std::mem::swap(&mut self.rack, prog);
         }
+        if let Some(sends) = &mut racks.sends {
+            std::mem::swap(&mut self.sends, sends);
+        }
+        if let Some(taps) = &mut racks.taps {
+            std::mem::swap(&mut self.taps, taps);
+        }
+        if let Some(main) = &mut racks.main {
+            std::mem::swap(&mut self.main, main);
+        }
         for (b, rack) in &mut racks.buses {
             if let Some(bus) = self.buses.get_mut(*b) {
                 std::mem::swap(&mut bus.rack, rack);

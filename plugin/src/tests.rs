@@ -4850,9 +4850,10 @@ fn overlay_preserves_edit_undo_redo_and_toggle_ab_while_rack_locked() {
     params.shared.request(crate::Request::ToggleAb(0));
     params.capture();
     let after_ab_orig = Saved::parse(&params.saved.read().unwrap()).expect("valid JSON");
-    assert!(
-        after_ab_orig.parts[0].editor_ops.is_empty(),
-        "ToggleAb to Original must hide active editor_ops"
+    assert_eq!(
+        after_ab_orig.parts[0].editor_ops,
+        vec![op2.clone()],
+        "ToggleAb to Original must NEVER erase committed editor_ops from DAW state"
     );
 
     params.shared.request(crate::Request::ToggleAb(0));

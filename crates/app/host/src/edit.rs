@@ -1,72 +1,502 @@
-//! Host-side unified Editor Mode engine: invertible undo/redo history with
-//! gesture coalescing, A/B original-vs-edited compare, `UserOverrideMask`
-//! preventing script clobbering, single-in-flight `SwapGate` for RT-safe
-//! `Plan` swaps, and batch filename auto-mapping.
+//! Host-side single `PatchDocument` Editor Mode engine:
+//! - Bounded, lossless undo/redo backed by [`moose_core::undo::History`] with
+//!   `tx_id` gesture coalescing (`Begin..Commit`) and exact [`BeforeSnapshot`]s
+//! - Real A/B Original-vs-Edited compare backed by [`moose_core::compare::Compare`]
+//! - Cached downsampled waveform peak envelopes (`Arc<[f32]>`)
+//! - Crash-safe `.kontra.delta` persistence via [`moose_core::file::write`]
+//! - Batch filename auto-mapping (`auto_map_filenames`)
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use kontra_engine::edit::EditFrame;
-use kontra_protocol::edit::{DeltaPatch, EditOp, EditScope};
+use kontra_engine::{Plan, ir};
+use kontra_protocol::edit::{DeltaPatch, EditOp, EditScope, EditorMacro};
+use moose_core::compare::Compare;
+use moose_core::undo::{History, StatePart, Step};
 
-/// One undoable transaction (potentially coalesced across a continuous drag).
-#[derive(Debug, Clone, PartialEq)]
-pub struct EditTx {
+/// Maximum undo steps retained per part in [`EditHistory`].
+pub const MAX_UNDO_STEPS: usize = 256;
+
+/// Maximum memory budget per part undo stack (16 MiB) enforced by [`History`].
+pub const MAX_UNDO_BYTES: usize = 16 * 1024 * 1024;
+
+/// Default number of bins in a cached downsampled zone waveform peak envelope.
+pub const DEFAULT_PEAK_BINS: usize = 256;
+
+/// Maximum cached waveform peak arrays per part before clearing.
+const MAX_CACHED_PEAKS: usize = 512;
+
+/// Saved zone entry captured before a destructive group removal so Undo
+/// restores the zone and its metadata losslessly.
+#[derive(Clone)]
+pub struct SavedZoneSnapshot {
+    pub index: usize,
+    pub zone: kontra_engine::Zone,
+    pub sample_name: String,
+    pub purged: Option<(u8, u8)>,
+    pub slices: Vec<u32>,
+}
+
+/// Exact pre-mutation snapshot captured before executing an [`EditOp`] so every
+/// Undo and Redo round-trips 100% losslessly.
+#[derive(Clone)]
+pub enum BeforeSnapshot {
+    /// Pure self-invertible parameter/metadata edit whose inverse is an `EditOp`.
+    Op(EditOp),
+    /// Previous effect slot state (including all params & bypass) plus any
+    /// group modulation routes orphaned when an effect was removed.
+    EffectSlot {
+        at: ir::RackAt,
+        slot: u8,
+        previous: Option<ir::Effect>,
+        orphaned_mods: Vec<(usize, usize, ir::Mod)>,
+    },
+    /// Previous slot order and group modulation routes before `MoveEffect`.
+    MovedEffect {
+        at: ir::RackAt,
+        from: u8,
+        to: u8,
+        prev_mods: Vec<(usize, Vec<ir::Mod>)>,
+    },
+    /// Exact loop array (preserving `count`, `alternating`, `until_release`,
+    /// `tune_ratio`, and secondary loops) before `SetZoneLoop`.
+    ZoneLoop {
+        zone: usize,
+        previous: Option<Arc<[kontra_engine::Loop]>>,
+    },
+    /// Index of a newly appended modulation route before `AddModRoute`.
+    AddedModRoute { group: usize, route_index: usize },
+    /// Exact removed modulation route and its original index before `RemoveModRoute`.
+    RemovedModRoute {
+        group: usize,
+        route_index: usize,
+        route: ir::Mod,
+    },
+    /// Exact compiled script plan & diagnostics before `RecompileScript`.
+    ScriptCompile {
+        slot: u8,
+        prev_plan: Option<Box<kontra_engine::ScriptPlan>>,
+        prev_diagnostics: Vec<(u32, String)>,
+    },
+    /// Zone count and sample names before `AutoMapZones`.
+    AutoMappedZones {
+        prev_zone_count: usize,
+        prev_sample_names: Vec<String>,
+    },
+    /// Index of a newly appended group before `AddGroup`.
+    AddedGroup { group_index: usize },
+    /// Removed group, its zones, and mute/solo flags before `RemoveGroup`.
+    RemovedGroup {
+        group_index: usize,
+        group: Box<kontra_engine::Group>,
+        zones: Vec<SavedZoneSnapshot>,
+        mute: bool,
+        solo: bool,
+    },
+    /// Index of a newly appended zone before `AddZone`.
+    AddedZone { zone_index: usize },
+    /// Removed zone and its metadata before `RemoveZone`.
+    RemovedZone {
+        zone_index: usize,
+        zone: Box<kontra_engine::Zone>,
+        sample_name: String,
+        purged: Option<(u8, u8)>,
+        slices: Vec<u32>,
+    },
+    /// Index of a newly appended bus before `AddBus`.
+    AddedBus { bus_index: usize },
+    /// Removed bus and every group's previous bus index before `RemoveBus`.
+    RemovedBus {
+        bus_index: usize,
+        bus: Box<kontra_engine::Bus>,
+        group_buses: Vec<usize>,
+    },
+    /// Index of a newly appended LFO before `AddLfo`.
+    AddedLfo { group: usize, lfo_index: usize },
+    /// Removed LFO and its original index before `RemoveLfo`.
+    RemovedLfo {
+        group: usize,
+        lfo_index: usize,
+        lfo: ir::Lfo,
+    },
+    /// Index of a newly appended macro before `AddMacro`.
+    AddedMacro { macro_index: usize },
+    /// Previous macro state before `BindMacro`.
+    MacroState {
+        macro_index: usize,
+        previous: EditorMacro,
+    },
+}
+
+impl fmt::Debug for BeforeSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Op(op) => f.debug_tuple("Op").field(op).finish(),
+            Self::EffectSlot {
+                at,
+                slot,
+                previous,
+                orphaned_mods,
+            } => f
+                .debug_struct("EffectSlot")
+                .field("at", at)
+                .field("slot", slot)
+                .field("had_effect", &previous.is_some())
+                .field("orphaned_mods", &orphaned_mods.len())
+                .finish(),
+            Self::MovedEffect { at, from, to, .. } => f
+                .debug_struct("MovedEffect")
+                .field("at", at)
+                .field("from", from)
+                .field("to", to)
+                .finish(),
+            Self::ZoneLoop { zone, previous } => f
+                .debug_struct("ZoneLoop")
+                .field("zone", zone)
+                .field("loops", &previous.as_ref().map(|l| l.len()))
+                .finish(),
+            Self::AddedModRoute { group, route_index } => f
+                .debug_struct("AddedModRoute")
+                .field("group", group)
+                .field("route_index", route_index)
+                .finish(),
+            Self::RemovedModRoute {
+                group, route_index, ..
+            } => f
+                .debug_struct("RemovedModRoute")
+                .field("group", group)
+                .field("route_index", route_index)
+                .finish(),
+            Self::ScriptCompile { slot, .. } => {
+                f.debug_struct("ScriptCompile").field("slot", slot).finish()
+            }
+            Self::AutoMappedZones {
+                prev_zone_count, ..
+            } => f
+                .debug_struct("AutoMappedZones")
+                .field("prev_zone_count", prev_zone_count)
+                .finish(),
+            Self::AddedGroup { group_index } => f
+                .debug_struct("AddedGroup")
+                .field("group_index", group_index)
+                .finish(),
+            Self::RemovedGroup {
+                group_index, zones, ..
+            } => f
+                .debug_struct("RemovedGroup")
+                .field("group_index", group_index)
+                .field("zones", &zones.len())
+                .finish(),
+            Self::AddedZone { zone_index } => f
+                .debug_struct("AddedZone")
+                .field("zone_index", zone_index)
+                .finish(),
+            Self::RemovedZone { zone_index, .. } => f
+                .debug_struct("RemovedZone")
+                .field("zone_index", zone_index)
+                .finish(),
+            Self::AddedBus { bus_index } => f
+                .debug_struct("AddedBus")
+                .field("bus_index", bus_index)
+                .finish(),
+            Self::RemovedBus { bus_index, .. } => f
+                .debug_struct("RemovedBus")
+                .field("bus_index", bus_index)
+                .finish(),
+            Self::AddedLfo { group, lfo_index } => f
+                .debug_struct("AddedLfo")
+                .field("group", group)
+                .field("lfo_index", lfo_index)
+                .finish(),
+            Self::RemovedLfo {
+                group, lfo_index, ..
+            } => f
+                .debug_struct("RemovedLfo")
+                .field("group", group)
+                .field("lfo_index", lfo_index)
+                .finish(),
+            Self::AddedMacro { macro_index } => f
+                .debug_struct("AddedMacro")
+                .field("macro_index", macro_index)
+                .finish(),
+            Self::MacroState { macro_index, .. } => f
+                .debug_struct("MacroState")
+                .field("macro_index", macro_index)
+                .finish(),
+        }
+    }
+}
+
+impl BeforeSnapshot {
+    #[must_use]
+    pub fn estimated_bytes(&self) -> usize {
+        let base = size_of::<Self>();
+        match self {
+            Self::Op(_)
+            | Self::AddedModRoute { .. }
+            | Self::AddedGroup { .. }
+            | Self::AddedZone { .. }
+            | Self::AddedBus { .. }
+            | Self::AddedLfo { .. }
+            | Self::AddedMacro { .. } => base,
+            Self::EffectSlot { orphaned_mods, .. } => {
+                base + orphaned_mods.len() * size_of::<(usize, usize, ir::Mod)>()
+            }
+            Self::MovedEffect { prev_mods, .. } => {
+                base + prev_mods
+                    .iter()
+                    .map(|(_, v)| v.len() * size_of::<ir::Mod>())
+                    .sum::<usize>()
+            }
+            Self::ZoneLoop { previous, .. } => {
+                base + previous
+                    .as_ref()
+                    .map_or(0, |l| l.len() * size_of::<kontra_engine::Loop>())
+            }
+            Self::RemovedModRoute { .. } | Self::RemovedLfo { .. } => base + 128,
+            Self::ScriptCompile {
+                prev_diagnostics, ..
+            } => base + 2048 + prev_diagnostics.len() * 64,
+            Self::AutoMappedZones {
+                prev_sample_names, ..
+            } => base + prev_sample_names.iter().map(String::len).sum::<usize>(),
+            Self::RemovedGroup { zones, .. } => {
+                base + size_of::<kontra_engine::Group>()
+                    + zones.len() * (size_of::<kontra_engine::Zone>() + 64)
+            }
+            Self::RemovedZone {
+                sample_name,
+                slices,
+                ..
+            } => {
+                base + size_of::<kontra_engine::Zone>()
+                    + sample_name.len()
+                    + slices.len() * size_of::<u32>()
+            }
+            Self::RemovedBus { group_buses, .. } => {
+                base + size_of::<kontra_engine::Bus>() + group_buses.len() * size_of::<usize>()
+            }
+            Self::MacroState { previous, .. } => {
+                base + previous.name.len() + previous.bindings.len() * 64
+            }
+        }
+    }
+}
+
+/// One lossless undoable edit transaction (potentially coalesced across a
+/// continuous drag via `tx_id`).
+#[derive(Clone, Debug)]
+pub struct EditDelta {
     pub tx_id: u64,
     pub label: &'static str,
     pub forward: EditOp,
-    pub inverse: EditOp,
+    pub before: BeforeSnapshot,
 }
 
-/// Invertible undo/redo history with `tx_id` gesture coalescing and A/B compare.
-#[derive(Debug, Default, Clone)]
+impl EditDelta {
+    #[must_use]
+    pub fn estimated_bytes(&self) -> usize {
+        size_of::<Self>() + self.before.estimated_bytes()
+    }
+}
+
+#[derive(Default)]
+struct JournalState {
+    active: Vec<Arc<Mutex<EditDelta>>>,
+    last_swapped: Option<EditDelta>,
+}
+
+struct DeltaPart {
+    delta: Arc<Mutex<EditDelta>>,
+    journal: Arc<Mutex<JournalState>>,
+    applied: bool,
+}
+
+impl StatePart for DeltaPart {
+    fn swap(&mut self) -> bool {
+        let mut journal = self.journal.lock().unwrap_or_else(PoisonError::into_inner);
+        let snapshot = self
+            .delta
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if self.applied {
+            // Undo: pop this step from the active journal.
+            if let Some(pos) = journal
+                .active
+                .iter()
+                .rposition(|d| Arc::ptr_eq(d, &self.delta))
+            {
+                journal.active.remove(pos);
+            }
+            self.applied = false;
+        } else {
+            // Redo: push this step back onto the active journal.
+            journal.active.push(Arc::clone(&self.delta));
+            self.applied = true;
+        }
+        journal.last_swapped = Some(snapshot);
+        true
+    }
+
+    fn bytes(&self) -> usize {
+        size_of::<Self>()
+            + self
+                .delta
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .estimated_bytes()
+    }
+}
+
+/// Bounded, lossless undo/redo history backed by [`moose_core::undo::History`]
+/// with `tx_id` gesture coalescing (`Begin..Commit`).
 pub struct EditHistory {
-    undo: Vec<EditTx>,
-    redo: Vec<EditTx>,
+    inner: History,
+    journal: Arc<Mutex<JournalState>>,
+    coalescing_tx: Option<(u64, Arc<Mutex<EditDelta>>)>,
     ab_original: bool,
 }
 
+impl fmt::Debug for EditHistory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EditHistory")
+            .field("undo_len", &self.inner.undo_len())
+            .field("can_redo", &self.inner.can_redo())
+            .field("ab_original", &self.ab_original)
+            .finish()
+    }
+}
+
+impl Default for EditHistory {
+    fn default() -> Self {
+        Self::with_limits(MAX_UNDO_STEPS, MAX_UNDO_BYTES)
+    }
+}
+
 impl EditHistory {
-    /// Records an applied edit. If `tx_id != 0` matches the top undo entry, the
-    /// forward op is updated in place while preserving the original `inverse`
-    /// so a 120-frame knob drag collapses into one undo step.
-    pub fn push(&mut self, tx_id: u64, forward: EditOp, inverse: EditOp) {
+    #[must_use]
+    pub fn with_limits(max_steps: usize, max_bytes: usize) -> Self {
+        Self {
+            inner: History::new(max_steps, max_bytes),
+            journal: Arc::new(Mutex::new(JournalState::default())),
+            coalescing_tx: None,
+            ab_original: false,
+        }
+    }
+
+    /// Explicitly closes any open drag transaction so the next edit opens a
+    /// fresh undo step even if it reuses a `tx_id`.
+    pub fn commit_tx(&mut self) {
+        self.coalescing_tx = None;
+    }
+
+    /// Records an applied lossless edit delta. If `tx_id != 0` matches the
+    /// active top drag transaction, `forward` updates in place while preserving
+    /// the original `BeforeSnapshot` so a 120-frame knob drag collapses into
+    /// one [`Step`].
+    pub fn push_delta(&mut self, tx_id: u64, forward: EditOp, before: BeforeSnapshot) {
         self.ab_original = false;
-        self.redo.clear();
         if tx_id != 0
-            && let Some(top) = self.undo.last_mut()
-            && top.tx_id == tx_id
+            && !self.inner.can_redo()
+            && let Some((active_tx, cell)) = &self.coalescing_tx
+            && *active_tx == tx_id
         {
-            top.label = forward.label();
-            top.forward = forward;
+            let mut d = cell.lock().unwrap_or_else(PoisonError::into_inner);
+            d.label = forward.label();
+            d.forward = forward;
             return;
         }
-        self.undo.push(EditTx {
+        let label = forward.label();
+        let delta = Arc::new(Mutex::new(EditDelta {
             tx_id,
-            label: forward.label(),
+            label,
             forward,
-            inverse,
-        });
+            before,
+        }));
+        {
+            let mut journal = self.journal.lock().unwrap_or_else(PoisonError::into_inner);
+            journal.active.push(Arc::clone(&delta));
+        }
+        let mut step = Step::new(label);
+        step.part(Box::new(DeltaPart {
+            delta: Arc::clone(&delta),
+            journal: Arc::clone(&self.journal),
+            applied: true,
+        }));
+        self.inner.push(step);
+        // Trim active journal if `History` evicted oldest steps under step/byte limits.
+        let keep = self.inner.undo_len();
+        {
+            let mut journal = self.journal.lock().unwrap_or_else(PoisonError::into_inner);
+            if journal.active.len() > keep {
+                let excess = journal.active.len() - keep;
+                journal.active.drain(0..excess);
+            }
+        }
+        self.coalescing_tx = if tx_id != 0 {
+            Some((tx_id, delta))
+        } else {
+            None
+        };
     }
 
-    /// Pops the latest transaction and returns its inverse op to apply.
+    /// Convenience wrapper for pure invertible `EditOp` pairs.
+    pub fn push(&mut self, tx_id: u64, forward: EditOp, inverse: EditOp) {
+        self.push_delta(tx_id, forward, BeforeSnapshot::Op(inverse));
+    }
+
+    /// Undoes the latest step via [`History::undo`] and returns its exact
+    /// [`EditDelta`] so the bridge can restore [`BeforeSnapshot`] losslessly.
+    pub fn undo_delta(&mut self) -> Option<EditDelta> {
+        self.coalescing_tx = None;
+        self.inner.undo()?;
+        self.ab_original = false;
+        self.journal
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .last_swapped
+            .take()
+    }
+
+    /// Redoes the latest undone step via [`History::redo`] and returns its
+    /// exact [`EditDelta`].
+    pub fn redo_delta(&mut self) -> Option<EditDelta> {
+        self.coalescing_tx = None;
+        self.inner.redo()?;
+        self.ab_original = false;
+        self.journal
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .last_swapped
+            .take()
+    }
+
+    /// Pops the latest transaction and returns its inverse `EditOp` when the
+    /// step is a pure `BeforeSnapshot::Op` (for simple callers/tests).
     pub fn undo(&mut self) -> Option<EditOp> {
-        let tx = self.undo.pop()?;
-        let op = tx.inverse.clone();
-        self.redo.push(tx);
-        self.ab_original = false;
-        Some(op)
+        let delta = self.undo_delta()?;
+        match delta.before {
+            BeforeSnapshot::Op(inv) => Some(inv),
+            _ => Some(delta.forward),
+        }
     }
 
-    /// Re-applies the latest undone transaction and returns its forward op.
+    /// Re-applies the latest undone transaction and returns its forward `EditOp`.
     pub fn redo(&mut self) -> Option<EditOp> {
-        let tx = self.redo.pop()?;
-        let op = tx.forward.clone();
-        self.undo.push(tx);
-        self.ab_original = false;
-        Some(op)
+        Some(self.redo_delta()?.forward)
     }
 
-    /// Toggles A/B comparison between Original (unmodified library) and Edited.
+    /// Sets whether the A/B compare view is currently previewing Original.
+    pub fn set_ab_original(&mut self, original: bool) {
+        self.ab_original = original;
+    }
+
+    /// Toggles the A/B flag (callers should prefer `PartEditorState::ab` via
+    /// [`moose_core::compare::Compare`] which swaps real snapshots).
     pub fn toggle_ab(&mut self) -> bool {
         self.ab_original = !self.ab_original;
         self.ab_original
@@ -79,36 +509,51 @@ impl EditHistory {
 
     #[must_use]
     pub fn can_undo(&self) -> bool {
-        !self.undo.is_empty()
+        self.inner.can_undo()
     }
 
     #[must_use]
     pub fn can_redo(&self) -> bool {
-        !self.redo.is_empty()
+        self.inner.can_redo()
     }
 
     #[must_use]
     pub fn undo_label(&self) -> &str {
-        self.undo.last().map_or("", |t| t.label)
+        self.inner.next_undo().map_or("", Step::label)
     }
 
     #[must_use]
     pub fn redo_label(&self) -> &str {
-        self.redo.last().map_or("", |t| t.label)
+        self.inner.next_redo().map_or("", Step::label)
     }
 
     #[must_use]
     pub fn delta_count(&self) -> usize {
-        self.undo.len()
+        self.inner.undo_len()
     }
 
-    /// Returns the active edit ops (empty while A/B is toggled to Original).
+    /// Returns all committed edit ops regardless of A/B preview state so
+    /// DAW project save NEVER erases edits when toggled to Original.
+    #[must_use]
+    pub fn committed_ops(&self) -> Vec<EditOp> {
+        let journal = self.journal.lock().unwrap_or_else(PoisonError::into_inner);
+        journal
+            .active
+            .iter()
+            .map(|d| {
+                d.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .forward
+                    .clone()
+            })
+            .collect()
+    }
+
+    /// Alias for [`Self::committed_ops`]: toggling A/B to Original NEVER wipes
+    /// persisted `editor_ops`.
+    #[must_use]
     pub fn active_ops(&self) -> Vec<EditOp> {
-        if self.ab_original {
-            Vec::new()
-        } else {
-            self.undo.iter().map(|t| t.forward.clone()).collect()
-        }
+        self.committed_ops()
     }
 
     /// Exports the current edit stack as a non-destructive `.kontra.delta` overlay.
@@ -118,84 +563,272 @@ impl EditHistory {
         base_path: impl Into<String>,
         base_hash: impl Into<String>,
     ) -> DeltaPatch {
-        DeltaPatch::new(
-            base_path,
-            base_hash,
-            self.undo.iter().map(|t| t.forward.clone()).collect(),
-        )
+        DeltaPatch::new(base_path, base_hash, self.committed_ops())
+    }
+
+    /// Clears all undo/redo steps (for preset recall / fresh load).
+    pub fn clear(&mut self) {
+        self.inner.clear();
+        self.coalescing_tx = None;
+        self.ab_original = false;
+        let mut journal = self.journal.lock().unwrap_or_else(PoisonError::into_inner);
+        journal.active.clear();
+        journal.last_swapped = None;
     }
 }
 
-/// Arbitrates user Editor Mode edits vs live KSP/Lua script mutations so
-/// scripts cannot silently clobber parameters the user explicitly pinned.
-#[derive(Debug, Default, Clone)]
-pub struct UserOverrideMask {
-    pinned: HashSet<(EditScope, u16)>,
+/// Complete patch state swapped by [`moose_core::compare::Compare`] on A/B toggle.
+#[derive(Clone)]
+pub struct AbSnapshot {
+    pub plan: Arc<Plan>,
+    /// `(gain, pan, tune_semitones)`.
+    pub instrument_mix: (f32, f32, f32),
+    pub group_mutes: Vec<bool>,
+    pub group_solos: Vec<bool>,
+    pub mpe_curve: [f32; 5],
+    pub script_sources: Vec<String>,
+    pub script_bypassed: Vec<bool>,
+    pub zone_purged: Vec<Option<(u8, u8)>>,
+    pub zone_slices: Vec<Vec<u32>>,
+    pub zone_sample_names: Vec<String>,
+    pub macros: Vec<EditorMacro>,
 }
 
-impl UserOverrideMask {
-    pub fn pin(&mut self, scope: EditScope, param: u16) {
-        self.pinned.insert((scope, param));
+impl fmt::Debug for AbSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AbSnapshot")
+            .field("groups", &self.plan.groups.len())
+            .field("zones", &self.plan.zones.len())
+            .field("buses", &self.plan.buses.len())
+            .field("instrument_mix", &self.instrument_mix)
+            .finish()
     }
+}
 
-    pub fn unpin(&mut self, scope: EditScope, param: u16) {
-        self.pinned.remove(&(scope, param));
+/// Thread-safe cache of downsampled zone waveform peak envelopes (`Arc<[f32]>`),
+/// keyed by `Arc<Sample>` identity pointer.
+#[derive(Default)]
+pub struct PeakCache {
+    entries: Mutex<HashMap<usize, Arc<[f32]>>>,
+}
+
+impl fmt::Debug for PeakCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let len = self
+            .entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len();
+        f.debug_struct("PeakCache").field("entries", &len).finish()
     }
+}
 
+impl PeakCache {
+    /// Returns the cached peak envelope for `sample`, or computes and caches a
+    /// downsampled `bins`-bucket envelope using `client`.
     #[must_use]
-    pub fn is_pinned(&self, scope: EditScope, param: u16) -> bool {
-        self.pinned.contains(&(scope, param))
+    pub fn get_or_compute(
+        &self,
+        sample: &Arc<kontra_stream::Sample>,
+        client: &kontra_stream::StreamClient,
+        bins: usize,
+    ) -> Arc<[f32]> {
+        let frames = sample.frames();
+        if frames == 0 || bins == 0 {
+            return Arc::from([]);
+        }
+        let key = Arc::as_ptr(sample) as usize;
+        if let Some(hit) = self
+            .entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            .cloned()
+        {
+            return hit;
+        }
+        let peaks = compute_sample_peaks(sample, client, bins);
+        let mut map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        if map.len() >= MAX_CACHED_PEAKS {
+            map.clear();
+        }
+        map.insert(key, Arc::clone(&peaks));
+        peaks
     }
 
-    #[must_use]
-    pub fn count(&self) -> usize {
-        self.pinned.len()
+    pub fn clear(&self) {
+        self.entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
     }
 }
 
-/// Enforces at most one in-flight structural `ZoneSwap` per part so rapid
-/// structural edits or undo/redo bursts coalesce on the control thread and the
-/// audio thread never drops the last `Arc<Plan>`.
-#[derive(Debug, Default, Clone)]
-pub struct SwapGate {
-    in_flight: bool,
-    dirty_pending: bool,
-    revision: u64,
-}
-
-impl SwapGate {
-    /// Requests a structural swap. Returns `Some(rev)` if it can be dispatched
-    /// immediately, or `None` if coalesced behind an in-flight swap.
-    pub fn request(&mut self) -> Option<u64> {
-        if self.in_flight {
-            self.dirty_pending = true;
-            None
-        } else {
-            self.in_flight = true;
-            self.dirty_pending = false;
-            self.revision = self.revision.saturating_add(1);
-            Some(self.revision)
+/// Computes a downsampled `bins`-bucket peak amplitude envelope (`0.0..=1.0`)
+/// directly from a loaded [`kontra_stream::Sample`].
+#[must_use]
+pub fn compute_sample_peaks(
+    sample: &kontra_stream::Sample,
+    client: &kontra_stream::StreamClient,
+    bins: usize,
+) -> Arc<[f32]> {
+    let frames = sample.frames();
+    if frames == 0 || bins == 0 {
+        return Arc::from([]);
+    }
+    let bin_count = bins.min(usize::try_from(frames).unwrap_or(bins));
+    let mut peaks = vec![0.0f32; bin_count];
+    // Sample up to 64k frames spread across the file so huge multi-minute
+    // samples compute instantaneously while short samples read every frame.
+    let stride = (frames / 65_536).max(1);
+    let mut chunk = vec![[0.0f32; 2]; 2048];
+    if stride == 1 {
+        let mut pos = 0u64;
+        while pos < frames {
+            let take = usize::try_from((frames - pos).min(chunk.len() as u64)).unwrap_or(0);
+            if take == 0 {
+                break;
+            }
+            if let Some(buf) = chunk.get_mut(..take) {
+                let _ = sample.read(client, pos, buf);
+                for (i, &[l, r]) in buf.iter().enumerate() {
+                    let frame = pos + i as u64;
+                    let bin = usize::try_from((frame * bin_count as u64) / frames)
+                        .unwrap_or(0)
+                        .min(bin_count - 1);
+                    let amp = l.abs().max(r.abs()).min(1.0);
+                    if let Some(cell) = peaks.get_mut(bin)
+                        && amp > *cell
+                    {
+                        *cell = amp;
+                    }
+                }
+            }
+            pos = pos.saturating_add(take as u64);
+        }
+    } else {
+        let mut probe = [[0.0f32; 2]; 64];
+        for (bin, cell) in peaks.iter_mut().enumerate() {
+            let start = (bin as u64 * frames) / bin_count as u64;
+            let end = (((bin as u64 + 1) * frames) / bin_count as u64).max(start + 1);
+            let span = (end - start).min(probe.len() as u64);
+            let take = usize::try_from(span).unwrap_or(1);
+            if let Some(buf) = probe.get_mut(..take) {
+                let _ = sample.read(client, start, buf);
+                let mut mx = 0.0f32;
+                for &[l, r] in buf.iter() {
+                    mx = mx.max(l.abs().max(r.abs()));
+                }
+                *cell = mx.min(1.0);
+            }
         }
     }
+    Arc::from(peaks)
+}
 
-    /// Marks the in-flight swap retired on the control thread. Returns
-    /// `Some(next_rev)` if a coalesced follow-up swap should now be dispatched.
-    pub fn complete(&mut self) -> Option<u64> {
-        self.in_flight = false;
-        if self.dirty_pending {
-            self.dirty_pending = false;
-            self.in_flight = true;
-            self.revision = self.revision.saturating_add(1);
-            Some(self.revision)
-        } else {
-            None
+/// Finds the nearest zero-crossing frame within `±window` of `target` in
+/// `sample`, clamped to `lo..=hi`.
+#[must_use]
+pub fn snap_to_zero_crossing(
+    sample: &kontra_stream::Sample,
+    client: &kontra_stream::StreamClient,
+    target: u64,
+    lo: u64,
+    hi: u64,
+    window: u64,
+) -> u64 {
+    let clamped = target.clamp(lo, hi);
+    let frames = sample.frames();
+    if frames < 2 || hi <= lo {
+        return clamped;
+    }
+    let scan_lo = clamped.saturating_sub(window).max(lo);
+    let scan_hi = clamped
+        .saturating_add(window)
+        .min(hi)
+        .min(frames.saturating_sub(1));
+    if scan_hi <= scan_lo {
+        return clamped;
+    }
+    let count = usize::try_from(scan_hi - scan_lo + 1)
+        .unwrap_or(0)
+        .min(2048);
+    if count < 2 {
+        return clamped;
+    }
+    let mut buf = vec![[0.0f32; 2]; count];
+    let _ = sample.read(client, scan_lo, &mut buf);
+    let mono = |f: [f32; 2]| 0.5 * (f[0] + f[1]);
+    let mut best_crossing: Option<(u64, u64)> = None;
+    let mut best_quiet: (f32, u64) = (f32::MAX, clamped);
+    for i in 0..count {
+        let Some(&cur_f) = buf.get(i) else { break };
+        let cur = mono(cur_f);
+        let pos = scan_lo + i as u64;
+        if cur.abs() < best_quiet.0 {
+            best_quiet = (cur.abs(), pos);
+        }
+        if let Some(&next_f) = buf.get(i + 1) {
+            let next = mono(next_f);
+            if (cur <= 0.0 && next >= 0.0) || (cur >= 0.0 && next <= 0.0) {
+                let pick = if cur.abs() <= next.abs() {
+                    pos
+                } else {
+                    pos + 1
+                };
+                let dist = pick.abs_diff(clamped);
+                if best_crossing.is_none_or(|(d, _)| dist < d) {
+                    best_crossing = Some((dist, pick));
+                }
+            }
         }
     }
+    best_crossing.map_or(best_quiet.1, |(_, pos)| pos)
+}
 
-    #[must_use]
-    pub const fn is_in_flight(&self) -> bool {
-        self.in_flight
+/// Resolves the default disk location for a part's `.kontra.delta` overlay.
+#[must_use]
+pub fn default_delta_path(part_path: Option<&Path>, part_name: &str) -> PathBuf {
+    if let Some(p) = part_path
+        && let Some(parent) = p.parent()
+        && !parent.as_os_str().is_empty()
+        && parent.is_dir()
+    {
+        let stem = p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("patch");
+        return parent.join(format!("{stem}.kontra.delta"));
     }
+    let dir = dirs::data_local_dir()
+        .map(|d| d.join("KONTRA").join("deltas"))
+        .unwrap_or_else(|| std::env::temp_dir().join("kontra-deltas"));
+    let safe = moose_core::slugify(part_name);
+    let stem = if safe.is_empty() {
+        "patch"
+    } else {
+        safe.as_str()
+    };
+    dir.join(format!("{stem}.kontra.delta"))
+}
+
+/// Atomically persists a [`DeltaPatch`] to `path` via [`moose_core::file::write`].
+///
+/// # Errors
+/// Returns a human-readable error if TOML serialization or atomic file I/O fails.
+pub fn write_delta_patch(path: &Path, patch: &DeltaPatch) -> Result<(), String> {
+    let toml = patch.to_toml().map_err(|e| e.to_string())?;
+    moose_core::file::write(path, toml.as_bytes()).map_err(|e| e.to_string())
+}
+
+/// Loads and parses a `.kontra.delta` overlay from `path`.
+///
+/// # Errors
+/// Returns a human-readable error if reading or parsing fails.
+pub fn read_delta_patch(path: &Path) -> Result<DeltaPatch, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    DeltaPatch::from_toml(&text).map_err(|e| e.to_string())
 }
 
 /// One auto-mapped zone derived from a sample filename.
@@ -327,23 +960,41 @@ fn parse_rr_token(stem: &str) -> Option<u8> {
     None
 }
 
-/// Per-part live Editor Mode session combining `EditHistory`, `UserOverrideMask`,
-/// `SwapGate`, group solo/mute arbitration, script source/diagnostic buffers,
-/// and `.kontra.delta` serialization.
-#[derive(Debug, Clone)]
+/// Per-part authoritative `PatchDocument` session state: `moose_core::undo::History`,
+/// `moose_core::compare::Compare<AbSnapshot>`, group/zone authoring metadata,
+/// cached waveform peak envelopes, script source/diagnostic buffers, and
+/// `.kontra.delta` serialization.
+#[derive(Debug)]
 pub struct PartEditorState {
     pub base_path: String,
     pub base_hash: String,
     pub format_tag: String,
     pub history: EditHistory,
-    pub overrides: UserOverrideMask,
-    pub swap_gate: SwapGate,
+    /// Real A/B Original-vs-Edited compare state (`second() == true` => Original live).
+    pub ab: Compare<AbSnapshot>,
+    /// Unmodified baseline captured at load (before the first user edit).
+    pub baseline: Option<AbSnapshot>,
+    /// Authoritative instrument mix `(gain, pan, tune_semitones)` kept in lockstep with Engine.
+    pub instrument_mix: (f32, f32, f32),
+    /// Pinned user overrides (for `EditOp::PinOverride`).
+    pub pinned_overrides: HashSet<(EditScope, u16)>,
     pub group_mutes: Vec<bool>,
     pub group_solos: Vec<bool>,
     pub mpe_curve: [f32; 5],
+    /// Real sample display names indexed by zone index.
+    pub zone_sample_names: Vec<String>,
+    /// Saved `(vel_lo, vel_hi)` for each purged zone (`None` = active, `Some` = purged).
+    pub zone_purged: Vec<Option<(u8, u8)>>,
+    /// Slice marker frame offsets indexed by zone index.
+    pub zone_slices: Vec<Vec<u32>>,
+    /// Authorable performance macros on this part.
+    pub macros: Vec<EditorMacro>,
+    /// Cached downsampled waveform peaks (`Arc<[f32]>`).
+    pub peak_cache: PeakCache,
     pub script_names: Vec<String>,
     pub script_languages: Vec<String>,
     pub script_sources: Vec<String>,
+    pub script_bypassed: Vec<bool>,
     pub script_diagnostics: Vec<Vec<(u32, String)>>,
     pub revision: u64,
     /// Latest live engine readback frame returned from the audio thread.
@@ -367,14 +1018,22 @@ impl Default for PartEditorState {
             base_hash: String::new(),
             format_tag: String::new(),
             history: EditHistory::default(),
-            overrides: UserOverrideMask::default(),
-            swap_gate: SwapGate::default(),
+            ab: Compare::default(),
+            baseline: None,
+            instrument_mix: (1.0, 0.0, 0.0),
+            pinned_overrides: HashSet::new(),
             group_mutes: Vec::new(),
             group_solos: Vec::new(),
             mpe_curve: [0.0, 0.25, 0.5, 0.75, 1.0],
+            zone_sample_names: Vec::new(),
+            zone_purged: Vec::new(),
+            zone_slices: Vec::new(),
+            macros: Vec::new(),
+            peak_cache: PeakCache::default(),
             script_names: Vec::new(),
             script_languages: Vec::new(),
             script_sources: Vec::new(),
+            script_bypassed: Vec::new(),
             script_diagnostics: Vec::new(),
             revision: 0,
             edit_frame: None,
@@ -426,7 +1085,13 @@ impl PartEditorState {
     pub fn clear_for_recall(&mut self) {
         self.sound_edits.clear();
         self.direct_controls.clear();
-        self.history = EditHistory::default();
+        self.history.clear();
+        self.ab = Compare::default();
+        self.baseline = None;
+        self.zone_purged.clear();
+        self.zone_slices.clear();
+        self.macros.clear();
+        self.pinned_overrides.clear();
     }
 
     /// Records and coalesces a direct-bound face widget edit (`Binding::Param` / `Cc` / `Macro`).
@@ -446,6 +1111,7 @@ impl PartEditorState {
             value,
         });
     }
+
     /// Initializes group/script metadata when a part loads.
     pub fn init_for_load(
         &mut self,
@@ -459,11 +1125,13 @@ impl PartEditorState {
         self.script_names.clear();
         self.script_languages.clear();
         self.script_sources.clear();
+        self.script_bypassed.clear();
         self.script_diagnostics.clear();
         for (name, lang, src) in scripts {
             self.script_names.push(name);
             self.script_languages.push(lang);
             self.script_sources.push(src);
+            self.script_bypassed.push(false);
             self.script_diagnostics.push(Vec::new());
         }
         self.revision = self.revision.wrapping_add(1);
@@ -478,26 +1146,56 @@ impl PartEditorState {
         muted || (any_solo && !solo)
     }
 
-    /// Applies an edit operation, recording its inverse in `EditHistory`,
-    /// updating `UserOverrideMask` for pin ops, and returning `(is_rt_lane, swap_rev)`.
-    pub fn apply(&mut self, tx_id: u64, forward: EditOp, inverse: EditOp) -> (bool, Option<u64>) {
+    /// Sets or clears a pinned parameter override.
+    pub fn set_override_pinned(&mut self, scope: EditScope, param: u16, pinned: bool) {
+        if pinned {
+            self.pinned_overrides.insert((scope, param));
+        } else {
+            self.pinned_overrides.remove(&(scope, param));
+        }
+    }
+
+    #[must_use]
+    pub fn is_override_pinned(&self, scope: EditScope, param: u16) -> bool {
+        self.pinned_overrides.contains(&(scope, param))
+    }
+
+    #[must_use]
+    pub fn override_count(&self) -> usize {
+        self.pinned_overrides.len()
+    }
+
+    #[must_use]
+    pub fn is_zone_purged(&self, zone: usize) -> bool {
+        self.zone_purged.get(zone).is_some_and(Option::is_some)
+    }
+
+    /// Records an edit delta into the `moose_core::undo::History`-backed log
+    /// and returns `(is_rt_lane, swap_revision)`.
+    pub fn record_delta(
+        &mut self,
+        tx_id: u64,
+        forward: EditOp,
+        before: BeforeSnapshot,
+    ) -> (bool, Option<u64>) {
         if let EditOp::PinOverride {
             scope,
             param,
             pinned,
         } = forward
         {
-            if pinned {
-                self.overrides.pin(scope, param);
-            } else {
-                self.overrides.unpin(scope, param);
-            }
+            self.set_override_pinned(scope, param, pinned);
         }
         let rt = forward.is_rt_param_lane();
-        self.history.push(tx_id, forward, inverse);
+        self.history.push_delta(tx_id, forward, before);
         self.revision = self.revision.wrapping_add(1);
-        let rev = if rt { None } else { self.swap_gate.request() };
+        let rev = (!rt).then_some(self.revision);
         (rt, rev)
+    }
+
+    /// Applies an edit operation with a pure `EditOp` inverse.
+    pub fn apply(&mut self, tx_id: u64, forward: EditOp, inverse: EditOp) -> (bool, Option<u64>) {
+        self.record_delta(tx_id, forward, BeforeSnapshot::Op(inverse))
     }
 
     /// Exports the current session as a `.kontra.delta` TOML string.
@@ -517,7 +1215,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn edit_history_coalesces_drags_and_supports_undo_redo_and_ab() {
+    fn edit_history_uses_moose_undo_coalesces_drags_and_preserves_ops_across_ab() {
         let mut h = EditHistory::default();
         let inv = EditOp::SetModRouteDepth {
             group: 0,
@@ -547,15 +1245,19 @@ mod tests {
             },
         );
         assert_eq!(h.delta_count(), 1);
+        assert_eq!(h.undo_label(), "Modulation Depth");
         assert!(!h.is_ab_original());
         assert!(h.toggle_ab());
-        assert!(h.active_ops().is_empty());
+        // Toggling to Original MUST NEVER erase committed_ops / active_ops!
+        assert_eq!(h.committed_ops().len(), 1);
+        assert_eq!(h.active_ops().len(), 1);
         assert!(!h.toggle_ab());
         assert_eq!(h.active_ops().len(), 1);
 
         let undone = h.undo().expect("undo op");
         assert_eq!(undone, inv);
         assert!(h.can_redo());
+        assert_eq!(h.redo_label(), "Modulation Depth");
         let redone = h.redo().expect("redo op");
         assert_eq!(
             redone,
@@ -568,14 +1270,23 @@ mod tests {
     }
 
     #[test]
-    fn swap_gate_coalesces_bursts_to_single_in_flight() {
-        let mut gate = SwapGate::default();
-        assert_eq!(gate.request(), Some(1));
-        assert_eq!(gate.request(), None);
-        assert_eq!(gate.request(), None);
-        assert_eq!(gate.complete(), Some(2));
-        assert_eq!(gate.complete(), None);
-        assert!(!gate.is_in_flight());
+    fn edit_history_enforces_step_bound() {
+        let mut h = EditHistory::with_limits(3, MAX_UNDO_BYTES);
+        for i in 0..5u8 {
+            h.push(
+                0,
+                EditOp::SetGroupMute {
+                    group: usize::from(i),
+                    muted: true,
+                },
+                EditOp::SetGroupMute {
+                    group: usize::from(i),
+                    muted: false,
+                },
+            );
+        }
+        assert_eq!(h.delta_count(), 3);
+        assert_eq!(h.committed_ops().len(), 3);
     }
 
     #[test]
@@ -598,15 +1309,26 @@ mod tests {
     }
 
     #[test]
-    fn user_override_mask_tracks_pinned_params() {
-        let mut mask = UserOverrideMask::default();
-        let scope = EditScope::Group { part: 0, group: 2 };
-        assert!(!mask.is_pinned(scope, 7));
-        mask.pin(scope, 7);
-        assert!(mask.is_pinned(scope, 7));
-        assert_eq!(mask.count(), 1);
-        mask.unpin(scope, 7);
-        assert_eq!(mask.count(), 0);
+    fn delta_patch_atomic_write_and_read_roundtrips() {
+        let dir = std::env::temp_dir().join(format!(
+            "kontra_delta_io_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let path = dir.join("test.kontra.delta");
+        let patch = DeltaPatch::new(
+            "strings.nki",
+            "sha256:0011",
+            vec![EditOp::SetInstrumentMix {
+                volume_db: -3.5,
+                pan: 0.2,
+                tune_semitones: 1.0,
+            }],
+        );
+        write_delta_patch(&path, &patch).expect("atomic write delta");
+        let loaded = read_delta_patch(&path).expect("read delta");
+        assert_eq!(loaded, patch);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -644,8 +1366,9 @@ mod tests {
                 pinned: false,
             },
         );
-        assert!(!rt2 && rev2 == Some(1));
-        assert!(st.overrides.is_pinned(scope, 3));
+        assert!(!rt2 && rev2.is_some());
+        assert!(st.is_override_pinned(scope, 3));
+        assert_eq!(st.override_count(), 1);
         let toml = st.save_delta_toml().expect("delta toml");
         let parsed = DeltaPatch::from_toml(&toml).expect("parse delta");
         assert_eq!(parsed.ops.len(), 2);
