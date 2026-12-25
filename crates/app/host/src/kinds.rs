@@ -318,6 +318,7 @@ fn core_defaults() -> Vec<ir::Effect> {
             sustain: 0.0,
             gain_db: 0.0,
             clip: false,
+            sidechain_bus: None,
         })),
         unit(K::Rotary(ir::Rotary {
             fast: false,

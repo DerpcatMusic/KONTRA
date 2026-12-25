@@ -1491,7 +1491,10 @@ fn cover_thumb(image: &kontra_ui::pictures::Image) -> Option<kontra_ui::pictures
 /// The bytes of the cover picture `key` names (see [`art`]).
 pub(crate) fn cover(key: &str) -> Option<Vec<u8>> {
     match key.split_once('\0') {
+        #[cfg(feature = "compat")]
         Some((bank, "")) => kontra_host::bank_cover(bank.as_ref()),
+        #[cfg(not(feature = "compat"))]
+        Some((_, "")) => None,
         Some((container, name)) => Library::open(AsRef::<Path>::as_ref(container)).read(name),
         None => {
             let file = std::fs::File::open(key).ok()?;

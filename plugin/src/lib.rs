@@ -34,6 +34,26 @@ use kontra_host::view::Interfaces;
 use moose::core::{BusActivation, BusRouting, LosslessEventRef};
 use moose::prelude::*;
 
+/// Plugin vendor identity (matches `moose.toml` `[vendor]`).
+pub const VENDOR: &str = "Matari Audio";
+
+/// Plugin display name (matches `moose.toml` `[[plugin]].name`).
+pub const NAME: &str = "KONTRA";
+
+/// Homepage URL for this build edition (`matari` / zero-DRM open-source vs default `compat`).
+#[cfg(any(feature = "matari", not(feature = "compat")))]
+pub const URL: &str = "https://github.com/Matari-Audio/KONTRA";
+/// Homepage URL for this build edition (`matari` / zero-DRM open-source vs default `compat`).
+#[cfg(all(feature = "compat", not(feature = "matari")))]
+pub const URL: &str = "https://github.com/DerpcatMusic/KONTRA";
+
+/// Human-readable edition label (`Matari Audio Open Source` when built without `compat`).
+#[cfg(not(feature = "compat"))]
+pub const EDITION: &str = "Matari Audio Open Source";
+/// Human-readable edition label (`Compat` when proprietary format adapters are enabled).
+#[cfg(feature = "compat")]
+pub const EDITION: &str = "Compat";
+
 /// The build as About shows it (stamped by build.rs), with the changelog.
 pub const BUILD: kontra_ui::app::Build = kontra_ui::app::Build {
     version: env!("CARGO_PKG_VERSION"),

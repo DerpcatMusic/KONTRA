@@ -35,7 +35,7 @@ serde_json = "1"
 
 [dev-dependencies]
 kontra-ui-pictures = { path = "../ui-pictures", default-features = false }
-kontra-ui-view = { path = "../ui-view" }
+kontra-ui-view = { path = "../ui-view", default-features = false }
 skrifa = "0.46.2"
 
 [[test]]

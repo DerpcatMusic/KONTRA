@@ -17,8 +17,21 @@ use crate::kit::{
 use crate::theme::{CONTROL, Look, SPACE, TEXT, TOKENS};
 use kontra_design::activated;
 
+#[cfg(any(feature = "matari", not(feature = "compat")))]
+const REPO_URL: &str = "https://github.com/Matari-Audio/KONTRA";
+#[cfg(all(feature = "compat", not(feature = "matari")))]
 const REPO_URL: &str = "https://github.com/DerpcatMusic/KONTRA";
+
+#[cfg(any(feature = "matari", not(feature = "compat")))]
+const CHANGELOG_URL: &str = "https://github.com/Matari-Audio/KONTRA/blob/main/CHANGELOG.md";
+#[cfg(all(feature = "compat", not(feature = "matari")))]
 const CHANGELOG_URL: &str = "https://github.com/DerpcatMusic/KONTRA/blob/main/CHANGELOG.md";
+
+#[cfg(feature = "compat")]
+const ABOUT_TAGLINE: &str =
+    "One engine that plays Kontakt, UVI and SFZ libraries as they were written.";
+#[cfg(not(feature = "compat"))]
+const ABOUT_TAGLINE: &str = "Open-source Matari Audio sampler for .kontra, SFZ, DecentSampler, SoundFont, and Hydrogen instruments.";
 
 fn line(label_text: &str, control: El) -> El {
     settings_row(&kontra_design::kit(), label_text, control)
@@ -459,18 +472,14 @@ pub fn page(
 fn about(app: &App) -> AboutModal {
     let build = &app.build;
     // The box leaves out a fact that this build does not know.
-    matari::about_unlisted(
-        "KONTRA",
-        build.version,
-        "One engine that plays Kontakt, UVI and SFZ libraries as they were written.",
-    )
-    .revision(build.revision)
-    .built_at(build.built)
-    .target(build.target)
-    .formats(build.formats)
-    .link("GitHub", REPO_URL)
-    .changelog(build.changelog)
-    .full_changelog_url(CHANGELOG_URL)
+    matari::about_unlisted("KONTRA", build.version, ABOUT_TAGLINE)
+        .revision(build.revision)
+        .built_at(build.built)
+        .target(build.target)
+        .formats(build.formats)
+        .link("GitHub", REPO_URL)
+        .changelog(build.changelog)
+        .full_changelog_url(CHANGELOG_URL)
 }
 
 fn diagnostics(app: &App, parts: usize) -> DiagnosticsModal<'static> {

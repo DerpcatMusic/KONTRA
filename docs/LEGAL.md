@@ -1,9 +1,9 @@
 # Licensing and interoperability review
 
-Reviewed 2026-10-02 for an Israel-based publisher. This is a source-linked
-technical and licensing review, not a legal opinion or permission from
-Native Instruments. It does not establish that every library, use or
-distribution is lawful.
+Reviewed 2026-10-02 and updated 2026-12-25 for an Israel-based publisher.
+This is a source-linked technical and licensing review, not a legal opinion
+or permission from Native Instruments or UVI. It does not establish that
+every library, use or distribution is lawful.
 
 ## Project purpose and license
 
@@ -23,17 +23,30 @@ rights. [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0).
 
 | Area | Finding | Consequence |
 |---|---|---|
-| Default builds | `Cargo.toml` enables `library-access`; the nightly workflow explicitly includes it. | Public builds include encrypted-content access, not just unencrypted parsing. |
-| Local access data | `src/access.rs::library_key` reads `.nicnt` metadata and constructs a symmetric keystream. Import, audio and resource readers use it. | This is decryption capability, not a purchase, account or activation check. Local access data is not evidence of a user's license. |
-| Third-party parser | `vendor/ni-file` is a required dependency with no explicit redistribution license found at the pinned upstream commit. | Project-authored Apache-2.0 licensing does not clear redistribution of the parser or binaries containing it. |
-| Content supplied | No commercial Kontakt instrument library is supplied; the tree does contain vendored NCW/WAV codec fixtures and an OFL font. | Avoid blanket claims that the repository contains no third-party samples or assets. Fixture recording provenance still needs verification. |
-| Local copies and exports | `src/cache.rs` stores instrument scripts and decoded impulse responses. Creator/state exports can contain library-derived data. | A cache, conversion or saved state does not acquire a new content license. Do not share those files merely because KONTRA produced them. |
-| Format references | THIRD_PARTY.md records algorithm/constant overlaps with GPL-3.0 references. | Protectable copied expression and applicable license obligations need a provenance review; matching format facts alone do not decide this. |
-| Release notices | Nightlies stage LICENSE, NOTICE, THIRD_PARTY.md, this review, OFL, generated dependency texts, unchanged MOOSE/MORF licenses and MPL source archives, including the modified vendored PCM parser. | Notices address distribution obligations; they do not establish missing permission or lawful decryption. |
+| Default (`compat`) builds vs. zero-DRM open-source build | `plugin/Cargo.toml` and the app crates default-enable the `compat` feature (`default = ["clap", "vst3", "compat"]`). Building with `--no-default-features --features clap,vst3,matari` (or `standalone,matari`) disables `compat` completely. | Default `compat` builds include proprietary/encrypted-format adapters (`kontakt`, `uvi`, `ample`, `toontrack`, `ksp`, `ni-file`, `uvi-file`, `ncw`, `kontra-fastlz`, `aes`). The zero-DRM `matari` build excludes all of them from the normal dependency graph (enforced mechanically by `cargo xtask deps-check` against `tools/xtask/dag.toml`), retaining only open/native formats (`.kontra` v2, SFZ, DecentSampler, SoundFont 2, Hydrogen). |
+| Local access data (`compat` only) | Under `compat`, `crates/format/kontakt` (`ni-file`) reads `.nicnt` / Native Access metadata and constructs a symmetric keystream; `vendor/uvi-file` decodes `.ufs` containers and recovers/applies local UFS member keys (rejecting iLok-bound modes). | This is local decryption capability, not a purchase, account or activation check. Local access data is not evidence of a user's license. None of this code is compiled or linked in the zero-DRM `matari` build. |
+| Third-party & vendored format parsers (`compat` only) | `vendor/ni-file` is a `compat`-only dependency with no explicit redistribution license found at the pinned upstream commit. `vendor/uvi-file` is project-authored Apache-2.0 code extracted from KONTRA (see `THIRD_PARTY.md`). | Project-authored Apache-2.0 licensing does not clear redistribution of `vendor/ni-file` or `compat` binaries containing it. Disabling `compat` (`--no-default-features --features clap,vst3,matari`) removes `ni-file`, `uvi-file`, `ncw`, `kontra-fastlz`, and `aes` from the build entirely. |
+| Content supplied | No commercial Kontakt or UVI instrument library is supplied; the tree does contain vendored NCW/WAV codec fixtures (`vendor/ncw`, `compat`-only) and an OFL font. | Avoid blanket claims that the repository contains no third-party samples or assets. Fixture recording provenance still needs verification before redistributing `vendor/ncw`. |
+| Local copies and exports | Local caches can store instrument scripts, directory metadata, and decoded impulse responses. Creator/state exports can contain library-derived data. | A cache, conversion or saved state does not acquire a new content license. Do not share those files merely because KONTRA produced them. |
+| Format references (`compat` only) | THIRD_PARTY.md records algorithm/constant overlaps with GPL-3.0 references in the Kontakt archive/keystream paths. | Protectable copied expression and applicable license obligations need a provenance review; matching format facts alone do not decide this. |
+| Framework license (`moose`) | `frameworks/moose` is licensed under `LicenseRef-TruceLicense-1.0` (MIT or Apache-2.0 with the Truce Framework Rider). | Under Section 2.2, audio plug-ins and plug-in suites are explicitly NOT Covered Framework Offerings and receive the plain MIT/Apache-2.0 grant in Section 1. Under Section 2.3, free, OSI-licensed, non-commercial frameworks are likewise exempt. |
+| Release notices | Nightlies stage LICENSE, NOTICE, THIRD_PARTY.md, this review, OFL, generated dependency texts, unchanged MOOSE/MORF licenses and MPL source archives, including the modified vendored Symphonia crates. | Notices address distribution obligations; they do not establish missing permission or lawful decryption. |
 
-The parser contains no ownership verification implementation.
-Disabling `library-access` does not remove the required `ni-file` parser
-or clear its provenance.
+The `compat` parsers contain no ownership verification implementation.
+Building without `compat` — specifically:
+
+```sh
+cargo build -p kontra-plugin --no-default-features --features clap,vst3,matari
+# or standalone:
+cargo build -p kontra-plugin --no-default-features --features standalone,matari --bin kontra-standalone
+```
+
+removes `kontra-format-kontakt`, `kontra-format-uvi`, `kontra-format-ample`,
+`kontra-format-toontrack`, `kontra-kontakt-effects`, `kontra-ksp`,
+`ni-file`, `uvi-file`, `ncw`, `kontra-fastlz`, and `aes` from the normal
+dependency tree (verified by `cargo xtask deps-check`). Those crates remain
+present in the monorepo source tree until the Stage 2 physical repository
+split (`docs/CORE-SPLIT-ROADMAP.md`).
 
 Installed-library discovery reads Native Access-related local paths;
 discovery is not entitlement verification. The access path is shared by

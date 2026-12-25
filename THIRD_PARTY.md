@@ -11,9 +11,13 @@ confirmation that every distribution obligation has been satisfied.
 
 That inventory is historical. Current releases regenerate the notice/source
 bundle from the exact locked graph with `tools/licenses.py`; its generated
-package inventory is authoritative for that snapshot. The 2026-10-12 lockfile
-contains eight MPL package/version entries, including `symphonia-bundle-flac`
-and `symphonia-utils-xiph`; both are included in fresh covered-source bundles.
+package inventory is authoritative for that snapshot. As of 2026-12-25,
+`Cargo.lock` contains ten MPL-2.0 package/version entries across Symphonia
+and `option-ext` (`symphonia`, `symphonia-core`, `symphonia-metadata`,
+`symphonia-bundle-flac`, `symphonia-bundle-mp3` added in PR #1191,
+`symphonia-codec-vorbis`, `symphonia-format-ogg`, `symphonia-format-riff`,
+`symphonia-utils-xiph`, and `option-ext`); every MPL-2.0 crate in the active
+locked graph is bundled into covered-source archives by `tools/licenses.py`.
 
 ## Upstream metadata: vendor/ni-file
 
@@ -41,7 +45,28 @@ Native Instruments' [2024-04-04 takedown notice](https://github.com/github/dmca/
 targets `monomadic/ni-file`. On 2026-10-02, GitHub's API reported that
 upstream as blocked for DMCA reasons. This records an allegation and a
 hosting action, not a judicial determination. The fork's availability does
-not resolve that dispute. See [the legal review](docs/LEGAL.md).
+not resolve that dispute. `vendor/ni-file` is gated behind the `compat`
+feature and excluded from the zero-DRM open-source build
+(`--no-default-features --features clap,vst3,matari`). See
+[the legal review](docs/LEGAL.md).
+
+## Provenance: vendor/uvi-file
+
+`vendor/uvi-file` (`uvi-file` 0.1.0, `Apache-2.0`, `publish = false`) is
+project-authored Rust code extracted from KONTRA rather than an upstream
+third-party fork (see `vendor/uvi-file/README.md`). It decodes UVI `.ufs`
+(UFS2 v1/v2/v3) soundbank containers, `.uvip` programs, and UFS member
+encryption (offset-seeded block transform with local content-key recovery
+verified against PNG CRCs; iLok-bound protection modes are rejected with a
+diagnostic).
+
+Like `vendor/ni-file`, `vendor/uvi-file` is gated behind the `compat`
+feature and completely excluded from the zero-DRM open-source build
+(`--no-default-features --features clap,vst3,matari`, enforced by
+`cargo xtask deps-check`). Apache-2.0 covers KONTRA's authored source code
+only; it does not grant permission from UVI or third-party library vendors
+or resolve separate interoperability, contract, or encrypted-content
+questions documented in [the legal review](docs/LEGAL.md).
 
 ## Format references (not vendored)
 
@@ -76,20 +101,25 @@ question, not a conclusion that matching format facts require GPL.
 | morf-baseview | MORF git dependency | MIT | Copyright Matari Audio. |
 | MORF | git dependency `Matari-Audio/MORF` | MIT | |
 | vello 0.11.0 | MORF git dependency | Apache-2.0 OR MIT | linebender/vello. |
-| ncw 0.4.0 | `vendor/ncw` | MIT OR Apache-2.0 | monomadic/ncw `75af0c0`. Test data in `vendor/ncw/tests/data` is part of that crate. |
+| ncw 0.4.0 | `vendor/ncw` | MIT OR Apache-2.0 | monomadic/ncw `75af0c0` (`compat`-only; removed from `kontra-stream` in PR #1186). Test data in `vendor/ncw/tests/data` is part of that crate. |
+| uvi-file 0.1.0 | `vendor/uvi-file` | Apache-2.0 | Project-authored UVI `.ufs`/`.uvip` decoder extracted from KONTRA (`compat`-only). See provenance section above and `docs/LEGAL.md`. |
 | Noto Sans | `assets/NotoSans.ttf` | SIL Open Font License 1.1 | Full text in `assets/OFL.txt`. |
 | Retired v2 BUFFR support integration | `v2-final` tag | ISC | Adapted from owner-maintained BUFFR commit `fd2fdba92f3f71cee24c0c72a39aa190fc9ee414`; retained notice and integration scope in `licenses/BUFFR/LICENSE` and `licenses/BUFFR/SOURCE.md`. |
 
 ### The Truce License rider
 
-The Truce License is MIT or Apache-2.0 at your option, except that
-offering truce (or a derivative) **as a commercial plug-in framework or
-framework service to other developers** needs written permission
-(section 2.1). Section 2.2 names audio plug-ins and plug-in suites as
-not covered, so KONTRA, an audio plug-in, has the plain MIT/Apache-2.0
-grant. The rider would matter only if the `moose-*` crates were
-split out and sold as a framework. The name "truce" may not be used for
-KONTRA (section 3), and it is not.
+The Truce License (`LicenseRef-TruceLicense-1.0`) is MIT or Apache-2.0 at
+your option, except that offering truce (or a derivative) **as a commercial
+plug-in framework or framework service to other developers** needs written
+permission (Section 2.1). Section 2.2 explicitly excludes audio plug-ins,
+plug-in suites, analyzers, and validators from Covered Framework Offerings,
+so KONTRA, an audio plug-in, receives the plain MIT/Apache-2.0 grant in
+Section 1. Section 2.3 additionally exempts free, OSI-licensed,
+non-commercial frameworks (complete source published under an OSI-approved
+license, offered free of charge, not a Commercial Offering under Section
+2.4). The rider would matter only if the `moose-*` crates were split out
+and offered as a commercial framework. The name "truce" may not be used for
+KONTRA (Section 3), and it is not.
 
 ### Plug-in interfaces
 
@@ -115,7 +145,7 @@ separate entries. Source-specific components are described above.
 | MIT | 84 crates |
 | LicenseRef-TruceLicense-1.0 | 17 `moose-*` crates (above) |
 | Apache-2.0 | cpal, hound, moose-font, gethostname, gl_generator, glutin_wgl_sys, khronos_api, spirv, codespan-reporting, unicode-linebreak |
-| MPL-2.0 | symphonia, symphonia-core, symphonia-codec-pcm, symphonia-format-riff, symphonia-metadata, symphonia-bundle-flac, symphonia-utils-xiph, option-ext |
+| MPL-2.0 | symphonia, symphonia-core, symphonia-metadata, symphonia-bundle-flac, symphonia-bundle-mp3 (added PR #1191), symphonia-codec-vorbis, symphonia-format-ogg, symphonia-format-riff, symphonia-utils-xiph, option-ext (covered source bundled by `tools/licenses.py`) |
 | MIT OR Unlicense | memchr, same-file, walkdir, winapi-util |
 | Zlib | foldhash, slotmap |
 | BSD-3-Clause | tiny-skia, tiny-skia-path |
