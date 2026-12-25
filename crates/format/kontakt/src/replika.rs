@@ -268,15 +268,15 @@ const fn unit_slope(mut curve: [f32; 17]) -> [f32; 17] {
     curve
 }
 
-static SAT_MILD: [f32; 17] = unit_slope([
+const SAT_MILD: [f32; 17] = unit_slope([
     -1.0000, -0.9672, -0.9199, -0.8543, -0.7662, -0.6524, -0.5117, -0.3465, 0.0000, 0.3465, 0.5117,
     0.6524, 0.7662, 0.8543, 0.9199, 0.9672, 1.0000,
 ]);
-static SAT_MED: [f32; 17] = unit_slope([
+const SAT_MED: [f32; 17] = unit_slope([
     -1.0000, -0.9942, -0.9806, -0.9539, -0.9052, -0.8224, -0.6924, -0.4932, 0.0000, 0.4932, 0.6924,
     0.8224, 0.9052, 0.9539, 0.9806, 0.9942, 1.0000,
 ]);
-static SAT_HARD: [f32; 17] = unit_slope([
+const SAT_HARD: [f32; 17] = unit_slope([
     -1.0000, -0.9990, -0.9960, -0.9873, -0.9640, -0.9051, -0.7779, -0.5563, 0.0000, 0.5563, 0.7779,
     0.9051, 0.9640, 0.9873, 0.9960, 0.9990, 1.0000,
 ]);
@@ -314,7 +314,7 @@ static VINTAGE_SHAPE: [f32; 97] = [
     0.5061,
 ];
 #[rustfmt::skip]
-static TAPE_SHAPE: [f32; 97] = [
+const TAPE_SHAPE: [f32; 97] = [
     -0.7215, -0.7106, -0.7050, -0.6973, -0.6898, -0.6812, -0.6733, -0.6641,
     -0.6551, -0.6456, -0.6358, -0.6258, -0.6148, -0.6039, -0.5919, -0.5805,
     -0.5683, -0.5555, -0.5432, -0.5291, -0.5155, -0.5012, -0.4869, -0.4710,
@@ -388,20 +388,88 @@ fn modulation(r: Replika) -> (f32, f32, Option<f32>) {
     }
 }
 
+/// Steps of the SATURATION knob the blended curves are laid out for.
+const SAT_STEPS: usize = 200;
+
+/// Curves for every knob step, blended between those at `anchors` so no step jumps.
+#[allow(
+    clippy::indexing_slicing,
+    reason = "runs at compile time over fixed-size tables"
+)]
+const fn blended(anchors: [(f32, [f32; 17]); 4]) -> [[f32; 17]; SAT_STEPS + 1] {
+    let mut out = [anchors[0].1; SAT_STEPS + 1];
+    let mut step = 0;
+    while step <= SAT_STEPS {
+        let sat = step as f32 / SAT_STEPS as f32;
+        let mut n = 1;
+        while n < anchors.len() {
+            let ((from, a), (to, b)) = (anchors[n - 1], anchors[n]);
+            if sat > from {
+                let t = if sat < to {
+                    (sat - from) / (to - from)
+                } else {
+                    1.0
+                };
+                let mut i = 0;
+                while i < 17 {
+                    out[step][i] = a[i] + (b[i] - a[i]) * t;
+                    i += 1;
+                }
+            }
+            n += 1;
+        }
+        step += 1;
+    }
+    out
+}
+
+/// Every sixth point of the measured Tape curve, or a straight line.
+#[allow(
+    clippy::indexing_slicing,
+    reason = "runs at compile time over fixed-size tables"
+)]
+const fn start_curve(tape: bool) -> [f32; 17] {
+    let mut out = [0.0; 17];
+    let mut i = 0;
+    while i < 17 {
+        out[i] = if tape {
+            TAPE_SHAPE[i * 6]
+        } else {
+            i as f32 / 8.0 - 1.0
+        };
+        i += 1;
+    }
+    out
+}
+
+static MODERN_SAT: [[f32; 17]; SAT_STEPS + 1] = blended([
+    (0.15, start_curve(false)),
+    (0.265, SAT_MILD),
+    (0.54, SAT_MED),
+    (0.85, SAT_HARD),
+]);
+static TAPE_SAT: [[f32; 17]; SAT_STEPS + 1] = blended([
+    (0.35, start_curve(true)),
+    (0.54, SAT_MED),
+    (0.85, SAT_HARD),
+    (1.0, SAT_HARD),
+]);
+
 /// Saturation curve on what is written into the delay line. Kontakt's manual
 /// gives only Modern and Tape a SATURATION control, and calls Diffusion clean.
 fn shape_curve(r: Replika) -> &'static [f32] {
     let sat = r.saturation.clamp(0.0, 1.0);
-    match r.mode {
-        1 => &ANALOGUE_SHAPE,
-        2 if sat <= 0.35 => &TAPE_SHAPE,
-        3 => &VINTAGE_SHAPE,
-        4 => &[],
-        _ if sat >= 0.70 => &SAT_HARD,
-        _ if sat >= 0.38 => &SAT_MED,
-        _ if sat > 0.15 => &SAT_MILD,
-        _ => &[],
-    }
+    let table = match r.mode {
+        1 => return &ANALOGUE_SHAPE,
+        2 if sat <= 0.35 => return &TAPE_SHAPE,
+        3 => return &VINTAGE_SHAPE,
+        4 => return &[],
+        2 => &TAPE_SAT,
+        _ if sat > 0.15 => &MODERN_SAT,
+        _ => return &[],
+    };
+    let step = (sat * SAT_STEPS as f32).round() as usize;
+    table.get(step).map_or(&[], |curve| curve)
 }
 
 /// The HIGHCUT shelf's corner by knob (measured every 0.1; open at 1).
@@ -829,6 +897,30 @@ mod tests {
             assert_eq!(saved(version, &record[..len - 1]), None, "{version:#x}");
         }
         assert_eq!(saved(0x13, &record), None);
+    }
+
+    #[test]
+    fn saturation_bends_loud_sound_without_a_jump_on_the_knob() {
+        for mode in [0, 2] {
+            let bent = |saturation: f32| -> [f32; 17] {
+                let curve = shape_curve(Replika {
+                    mode,
+                    saturation,
+                    ..INIT
+                });
+                std::array::from_fn(|i| match curve.len() {
+                    0 => i as f32 / 8.0 - 1.0,
+                    n => curve[i * (n - 1) / 16],
+                })
+            };
+            for step in 0..200u8 {
+                let at = f32::from(step) / 200.0;
+                for (a, b) in bent(at).into_iter().zip(bent(at + 0.005)) {
+                    assert!((a - b).abs() < 0.03, "mode {mode} at {at}: {a} then {b}");
+                }
+            }
+            assert!(bent(1.0)[16] < 0.5 * bent(0.0)[16], "mode {mode}");
+        }
     }
 
     #[test]
