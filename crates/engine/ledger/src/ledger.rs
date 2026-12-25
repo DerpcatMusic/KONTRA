@@ -440,6 +440,17 @@ impl Ledger {
             .as_ref()
     }
 
+    /// Whether the release of `r` is still to come: its key's, its own
+    /// scheduled end or its parent's.
+    pub fn awaits_release(&self, r: NoteRef) -> bool {
+        self.get(r).is_some_and(|n| match n.origin {
+            Origin::Host => !n.is_up() || n.pedal_held || n.sostenuto_held,
+            _ if n.is_up() => false,
+            Origin::Script => n.end_epoch != 0,
+            Origin::Child(parent) => n.end_epoch != 0 || self.awaits_release(parent),
+        })
+    }
+
     /// As [`Self::get`], to change it.
     pub fn get_mut(&mut self, r: NoteRef) -> Option<&mut Note> {
         self.version += 1;
