@@ -449,6 +449,11 @@ pub(super) fn reach(
                     }
                 }
                 "VoiceModulator" => {
+                    // IR limitation (`kontra-ir/src/mods.rs:948-1018`): `ir::Source` has no
+                    // deterministic `VoiceIndex` / `PolyCount` / round-robin voice counter variant
+                    // yet. Use per-note held `Random { bipolar: false }` rather than dropping the
+                    // route or fabricating a deterministic source; revisit once `kontra-ir` adds
+                    // `Source::VoiceIndex`.
                     Route::fixed(ir::Source::Random { bipolar: false }, ratio * sign)
                 }
                 "AHD" | "AttackDecayEnv" | "DAHDSR" | "AnalogADSR" | "MultiEnvelope"
@@ -880,10 +885,15 @@ fn multi_env(node: Node) -> Option<ir::Breakpoints> {
         1.0
     };
     let mut points = Vec::new();
+    let mut point_sustain = None;
     for pt in node
         .children()
         .filter(|c| c.is_element() && (c.has_tag_name("Point") || c.has_tag_name("Breakpoint")))
     {
+        let idx = points.len();
+        if flag(pt, "Sustain") || flag(pt, "IsSustain") {
+            point_sustain = Some(idx);
+        }
         let ms =
             ((num(pt, "Time", num(pt, "X", 0.1).ok()?).ok()?.max(0.0) * 1000.0) as f32) / speed;
         let level = (num(pt, "Level", num(pt, "Y", 1.0).ok()?)
@@ -896,6 +906,7 @@ fn multi_env(node: Node) -> Option<ir::Breakpoints> {
             curve: curve(pt, "Curve").unwrap_or(0.0),
         });
     }
+    let loop_enabled = num(node, "LoopMode", 0.0).ok().is_some_and(|m| m != 0.0);
     if points.is_empty() {
         let mut bp = env_breakpoints(
             node,
@@ -903,19 +914,46 @@ fn multi_env(node: Node) -> Option<ir::Breakpoints> {
                 ("AttackTime", 0.01, 1.0, "AttackCurve"),
                 ("DecayTime", 0.1, 0.0, "DecayCurve"),
             ],
-            None,
+            loop_enabled.then_some(1),
         )?;
         for p in &mut bp.points {
             p.ms /= speed;
             p.level *= depth;
         }
+        if loop_enabled {
+            bp.loop_from = Some(0);
+        }
         return Some(bp);
     }
+    let last = points.len() - 1;
+    let node_sustain = node
+        .attribute("SustainPoint")
+        .or_else(|| node.attribute("SustainIndex"))
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|x| x.is_finite() && *x >= 0.0)
+        .map(|x| (x.round() as usize).min(last));
+    let (sustain, loop_from) = if loop_enabled {
+        let loop_end = node
+            .attribute("LoopEnd")
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|x| x.is_finite() && *x > 0.0)
+            .map(|x| (x.round() as usize).min(last))
+            .or(point_sustain)
+            .or(node_sustain)
+            .unwrap_or(last);
+        let loop_start = num(node, "LoopStart", 0.0)
+            .ok()
+            .map_or(0, |x| x.max(0.0).round() as usize)
+            .min(loop_end);
+        (Some(loop_end), Some(loop_start))
+    } else {
+        (point_sustain.or(node_sustain), None)
+    };
     Some(ir::Breakpoints {
         start: 0.0,
         points,
-        sustain: None,
-        loop_from: None,
+        sustain,
+        loop_from,
         stages: false,
     })
 }

@@ -29,7 +29,7 @@ const AUDIBLE_TAGS: &str = "Additive HyperSaw BuchlaOscillator PdOscillator FmEx
 /// `models::ALL`, whose `attrs` + `"Bypass"` are registered automatically).
 const TAG_ATTRS: &str = "\
 Engine: Bypass GlobalTune
-ParametricEQ: Enable7 Enable8
+ParametricEQ: Bypass Enable Freq Gain Q
 ThreeBandComp: Mix0 Mix1 Mix2 Solo0 Solo1 Solo2
 CompExp: GateRatio GateThreshold
 Redux: FilterMode FilterRes
@@ -41,7 +41,10 @@ HarmonicResonators: BandEnable5 BandEnable6 KeyTracking
 Program: Bypass Gain Pan Polyphony Streaming TransposeOctaves TransposeSemiTones
 Layer: Bypass BypassInsertFX CustomPolyphony Gain GlideMode GlideTime LowKey HighKey LowVelocity HighVelocity Mute NotePolyphony NumVoices NumVoicesPerNote Pan PlayMode Polyphony PortamentoCurve PortamentoMode PortamentoTime Solo VelocityCurve
 Keygroup: Bypass CoarseTune ExclusiveGroup FadeCurve FadeIn FadeOut FineTune Gain HighKey HighKeyFade HighVelocity HighVelocityFade LowKey LowKeyFade LowVelocity LowVelocityFade Mute Pan ReleaseTrigger TriggerMode TriggerRule TriggerSync
-SamplePlayer: BaseNote Bypass CoarseTune FineTune Gain InterpolationMode LoopCrossfade LoopEnd LoopMode LoopStart NoteTracking Pan Pitch Reverse SampleEnd SamplePath SampleStart SampleStartMillisecond Start UseLoop
+SamplePlayer: BaseNote Bypass CoarseTune FineTune Gain LoopCrossfade LoopEnd LoopMode LoopStart NoteTracking Pan Pitch Reverse SampleEnd SamplePath SampleStart SampleStartMillisecond UseLoop
+PlaybackOptions: CrossFade End LinkLoopStart LoopEnd LoopMode LoopStart PlayDirection PlayRelease Start Stop
+Loop: End Start Type
+CrossFade: Length
 SampleMappingOscillator: BaseNote Bypass CoarseTune FineTune Gain NoteTracking Pitch SamplePath
 TimeAndPitchOscillator: BaseNote Bypass CoarseTune FineTune Gain NoteTracking Pitch SamplePath SampleStart SampleStartMillisecond Speed
 PhaseVocoderOscillator: BaseNote Bypass CoarseTune FineTune Gain NoteTracking Pitch SamplePath SampleStart Speed
@@ -88,12 +91,12 @@ LFO: Bipolar Bypass DelayTime Depth Freq ManualTrigger Phase Retrigger RiseTime 
 MultiLFO: Bipolar Bypass Depth Freq Invert ManualTrigger NoiseDepth NormalizeOutput Phase PulseWidth Retrigger RiseTime SawDepth SineDepth Smooth SquareDepth SyncToHost TriangleDepth
 ParametricLFO: Bipolar Bypass Depth Freq Phase Retrigger RiseTime Shape Smooth SyncToHost
 StepEnvelope: Bipolar Bypass Depth Freq InterpolationMode Level Levels ManualTrigger NumSteps Retrigger Smooth SyncToHost
-Drunk: Bipolar Bypass Rate Step TriggerMode
-StdRandom: Bipolar Bypass Depth Rate TriggerMode
-InterpolationRandom: Bipolar Bypass Depth Rate TriggerMode
-DataEnvelope: Bypass Depth LoopEnd LoopMode LoopStart Speed
-MultiEnvelope: Bipolar Bypass NumSteps Retrigger Smooth Speed SyncToHost VelocityAmount VelocitySens
-VoiceModulator: Bypass Legato NumSteps
+Drunk: Bipolar Bypass Rate Step
+StdRandom: Bipolar Bypass Depth Rate
+InterpolationRandom: Bipolar Bypass Depth Rate
+DataEnvelope: Bypass Depth LoopEnd LoopMode LoopStart Speed SustainIndex SustainPoint
+MultiEnvelope: Bipolar Bypass LoopEnd LoopMode LoopStart Speed SustainIndex SustainPoint
+VoiceModulator: Bypass
 ConstantModulation: Bipolar Bypass Style Value
 ScriptEventModulation: Bipolar Bypass EventId Name
 SignalConnection: Bypass ConnectionMode Destination Inverted Mapper Ratio Source
@@ -103,8 +106,8 @@ MidiPlayer: AutoPlay BaseNote Bypass ChannelBypass File Loop Transpose
 MidiOut: Bypass MidiChannel
 MicroTuner: Bypass File Path ScalePath
 Placement: HighKey HighVelocity LowKey LowVelocity
-Point: Curve Level Time X Y
-Breakpoint: Curve Level Time X Y
+Point: Curve IsSustain Level Sustain Time X Y
+Breakpoint: Curve IsSustain Level Sustain Time X Y
 Zone: HighKey HighVelocity LowKey LowVelocity SamplePath";
 
 fn has_word(list: &str, needle: &str) -> bool {

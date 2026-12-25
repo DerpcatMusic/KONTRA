@@ -105,7 +105,12 @@ fn b_filtered_reverb(v: &[f32], c: &ir::Effect) -> Option<ir::Effect> { let m = 
 #[rustfmt::skip]
 fn b_delayed_reverb(v: &[f32], c: &ir::Effect) -> Option<ir::Effect> { let m = p(v, 2, 0.4).clamp(0.0, 1.0); Some(eff(ir::EffectKind::Reverb(ir::Reverb::basic(p(v, 0, 1.5), p(v, 1, 0.3), p(v, 3, 0.03) * 1000.0, 18_000.0)), c, m, 1.0 - m)) }
 #[rustfmt::skip]
-fn b_gate_reverb(v: &[f32], c: &ir::Effect) -> Option<ir::Effect> { let m = p(v, 2, 0.4).clamp(0.0, 1.0); Some(eff(ir::EffectKind::Reverb(ir::Reverb::basic(p(v, 0, 1.5).min(p(v, 5, 0.3).clamp(0.02, 5.0)), p(v, 1, 0.3), p(v, 3, 0.0) * 1000.0, 18_000.0)), c, m, 1.0 - m)) }
+fn b_gate_reverb(v: &[f32], c: &ir::Effect) -> Option<ir::Effect> {
+    let m = p(v, 2, 0.4).clamp(0.0, 1.0);
+    let sync = p(v, 4, 0.0) > 0.5;
+    let pre_s = if sync { p(v, 3, 0.0).clamp(0.0, 4.0) * 0.5 } else { p(v, 3, 0.0).clamp(0.0, 2.0) };
+    Some(eff(ir::EffectKind::Reverb(ir::Reverb::basic(p(v, 0, 1.5).clamp(0.05, 20.0), p(v, 1, 0.3), pre_s * 1000.0, 18_000.0)), c, m, 1.0 - m))
+}
 #[rustfmt::skip]
 fn b_diffuse_delay(v: &[f32], c: &ir::Effect) -> Option<ir::Effect> {
     let (fb, xt, m) = (p(v, 2, 0.4).clamp(-0.98, 0.98), p(v, 6, 0.0).clamp(0.0, 1.0), p(v, 3, 0.5).clamp(0.0, 1.0));

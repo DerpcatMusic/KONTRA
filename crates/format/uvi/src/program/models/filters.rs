@@ -1,17 +1,33 @@
 //! UVI filter and equalizer modules (27 elements).
 //! Every XML tag and attribute name matches UVI Workstation 4.0.9 (`uvi_abi.toml`).
 
-use kontra_format::Notes;
 use kontra_ir as ir;
 use roxmltree::Node;
 
-use super::{Attr, UviModule, db_lin, eff, flag, ids, mk_bell, mk_filter, p, report_uvi_modifiers};
+use super::{
+    Attr, UviModule, db_lin, eff, flag, ids, mk_bell, mk_filter, num, p, report_analyzer,
+    report_uvi_modifiers,
+};
 
-fn parametric_eq_report(node: Node, notes: &mut Notes) -> Result<(), String> {
-    if flag(node, "Enable7") || flag(node, "Enable8") {
-        notes.add(ir::Impact::Audible, "ParametricEQ bands 7-8", "");
-    }
-    Ok(())
+/// Per-band default shapes and frequencies (`Freq1..=Freq8`) of UVI's 8-band `ParametricEQ`
+/// (`uvi-reference.tsv`: 1=HP, 2=LShelf, 3..6=Peak 1..4, 7=HShelf, 8=LP).
+#[rustfmt::skip]
+const PEQ_BAND_DEFAULTS: [(ir::Shape, f32); 8] = [
+    (ir::Shape::HighPass, 80.0), (ir::Shape::LowShelf, 200.0), (ir::Shape::Peak, 500.0), (ir::Shape::Peak, 1000.0),
+    (ir::Shape::Peak, 2000.0), (ir::Shape::Peak, 4000.0), (ir::Shape::HighShelf, 8000.0), (ir::Shape::LowPass, 16_000.0),
+];
+
+#[rustfmt::skip]
+fn peq_bell(band_idx: usize, enabled: f32, hz: f32, gain_db: f32, q: f32) -> ir::Bell {
+    if enabled <= 0.5 { return ir::Bell::FLAT; }
+    let shape = PEQ_BAND_DEFAULTS.get(band_idx).map_or(ir::Shape::Peak, |&(s, _)| s);
+    let q_c = q.clamp(0.05, 24.0);
+    let (bell_q, bell_gain) = match shape {
+        ir::Shape::HighPass | ir::Shape::LowPass => (q_c, 0.0),
+        ir::Shape::LowShelf | ir::Shape::HighShelf => ((2.0 * q_c * q_c).clamp(0.01, 1.0), gain_db.clamp(-30.0, 30.0)),
+        ir::Shape::Peak => (q_c, gain_db.clamp(-30.0, 30.0)),
+    };
+    ir::Bell { shape, hz: hz.clamp(20.0, 20_000.0), q: bell_q, gain_db: bell_gain }
 }
 
 #[rustfmt::skip]
@@ -21,29 +37,54 @@ fn q_damp(q: f32) -> f32 { (1.0 / q.max(0.1)).clamp(0.05, 4.0) }
 #[rustfmt::skip]
 fn res_damp(q: f32) -> f32 { let r = if q > 1.0 { 1.0 - 1.0 / q } else { q }; (2.0 * (1.0 - r.clamp(0.0, 0.995))).clamp(0.01, 2.0) }
 
+/// Builds one 4-band chunk of UVI's 8-band `ParametricEQ` (`[chunk (0|1), (en, f, g, q) × 4]`).
+#[rustfmt::skip]
 fn b_parametric_eq(v: &[f32], cur: &ir::Effect) -> Option<ir::Effect> {
-    let mut act = [(0.0f32, ir::Bell::FLAT); 6];
-    let mut len = 0usize;
-    for i in 0..6usize {
-        if p(v, i, 0.0) > 0.5
-            && let Some(slot) = act.get_mut(len)
-        {
-            let g = p(v, 12 + i, 0.0).clamp(-30.0, 30.0);
-            *slot = (
-                g.abs(),
-                mk_bell(ir::Shape::Peak, p(v, 6 + i, 1000.0), p(v, 18 + i, 1.0), g),
-            );
-            len += 1;
-        }
-    }
-    if let Some(slice) = act.get_mut(..len) {
-        slice.sort_by(|a, b| b.0.total_cmp(&a.0));
-    }
+    let base = (p(v, 0, 0.0).round() as usize).min(1) * 4;
     let mut bands = [ir::Bell::FLAT; 4];
-    for (dst, &(_, b)) in bands.iter_mut().zip(act.get(..len).unwrap_or_default()) {
-        *dst = b;
+    for (i, dst) in bands.iter_mut().enumerate() {
+        let (o, def_hz) = (1 + i * 4, PEQ_BAND_DEFAULTS.get(base + i).map_or(1000.0, |&(_, hz)| hz));
+        *dst = peq_bell(base + i, p(v, o, 0.0), p(v, o + 1, def_hz), p(v, o + 2, 0.0), p(v, o + 3, 1.0));
     }
     Some(eff(ir::EffectKind::Eq(bands), cur, 1.0, 0.0))
+}
+
+/// Builds 1 or 2 `EffectKind::Eq` slots for an 8-band `ParametricEQ` XML node.
+#[rustfmt::skip]
+pub(in crate::program) fn parametric_eq_chunks(node: Node, keep_both: bool) -> Result<Vec<ir::Effect>, String> {
+    let (bypass, mut all, mut upper) = (flag(node, "Bypass"), [ir::Bell::FLAT; 8], false);
+    for (idx, dst) in all.iter_mut().enumerate() {
+        let (n, en) = (idx + 1, flag(node, &format!("Enable{}", idx + 1)));
+        upper |= idx >= 4 && en;
+        let def_hz = f64::from(PEQ_BAND_DEFAULTS.get(idx).map_or(1000.0, |&(_, hz)| hz));
+        *dst = peq_bell(idx, f32::from(u8::from(en)), num(node, &format!("Freq{n}"), def_hz)? as f32, num(node, &format!("Gain{n}"), 0.0)? as f32, num(node, &format!("Q{n}"), 1.0)? as f32);
+    }
+    let mut out = vec![ir::Effect { kind: ir::EffectKind::Eq([all[0], all[1], all[2], all[3]]), bypass, output: 1.0, dry: 0.0 }];
+    if upper || keep_both {
+        out.push(ir::Effect { kind: ir::EffectKind::Eq([all[4], all[5], all[6], all[7]]), bypass, output: 1.0, dry: 0.0 });
+    }
+    Ok(out)
+}
+
+/// Decodes one 4-band chunk (`eq_chunk` 0 = bands 1..=4, 1 = bands 5..=8) of `ParametricEQ`.
+#[rustfmt::skip]
+pub(super) fn decode_parametric_eq_model(node: Node, eq_chunk: usize) -> Option<(ir::KnobModel, Vec<(String, u8)>)> {
+    if eq_chunk >= 2 { return None; }
+    let (mut saved, mut map) = ([0.0f32; 17], Vec::with_capacity(16));
+    saved[0] = eq_chunk as f32;
+    for i in 0..4usize {
+        let (bi, o) = (eq_chunk * 4 + i, 1 + i * 4);
+        let (n, def_hz) = (bi + 1, f64::from(PEQ_BAND_DEFAULTS.get(bi).map_or(1000.0, |&(_, hz)| hz)));
+        if let Some([en, hz, gain, q]) = saved.get_mut(o..o + 4) {
+            *en = f32::from(u8::from(flag(node, &format!("Enable{n}"))));
+            *hz = num(node, &format!("Freq{n}"), def_hz).unwrap_or(def_hz) as f32;
+            *gain = num(node, &format!("Gain{n}"), 0.0).unwrap_or(0.0) as f32;
+            *q = num(node, &format!("Q{n}"), 1.0).unwrap_or(1.0) as f32;
+        }
+        let base = u8::try_from(o).ok()?;
+        map.extend([(format!("Enable{n}"), base), (format!("Freq{n}"), base + 1), (format!("Gain{n}"), base + 2), (format!("Q{n}"), base + 3)]);
+    }
+    Some((PARAMETRIC_EQ.knob_model(17, &saved), map))
 }
 #[rustfmt::skip]
 fn b_moog_filter(v: &[f32], c: &ir::Effect) -> Option<ir::Effect> { Some(eff(ir::EffectKind::Filter(mk_filter(ir::Pass::Low, p(v, 0, 1000.0), 0, Some(ir::Ladder::ZeroDelay(4)), res_damp(p(v, 2, 0.0)), 1.0)), c, 1.0, 0.0)) }
@@ -160,8 +201,8 @@ fn b_three_band_eq(v: &[f32], c: &ir::Effect) -> Option<ir::Effect> { Some(eff(i
 fn b_two_band_eq(v: &[f32], c: &ir::Effect) -> Option<ir::Effect> { Some(eff(ir::EffectKind::Eq([mk_bell(ir::Shape::LowShelf, p(v, 3, 200.0), 0.7, p(v, 1, 0.0).clamp(-24.0, 24.0)), mk_bell(ir::Shape::HighShelf, p(v, 2, 4000.0), 0.7, p(v, 0, 0.0).clamp(-24.0, 24.0)), ir::Bell::FLAT, ir::Bell::FLAT]), c, 1.0, 0.0)) }
 
 #[rustfmt::skip]
-pub static PARAMETRIC_EQ: UviModule = UviModule { id: ids::PARAMETRIC_EQ, tag: "ParametricEQ", report: parametric_eq_report, build_effect: b_parametric_eq,
-    attrs: &[Attr::flag("Enable1"), Attr::flag("Enable2"), Attr::flag("Enable3"), Attr::flag("Enable4"), Attr::flag("Enable5"), Attr::flag("Enable6"), Attr::num("Freq1", 80.0), Attr::num("Freq2", 200.0), Attr::num("Freq3", 500.0), Attr::num("Freq4", 1000.0), Attr::num("Freq5", 2000.0), Attr::num("Freq6", 4000.0), Attr::num("Gain1", 0.0), Attr::num("Gain2", 0.0), Attr::num("Gain3", 0.0), Attr::num("Gain4", 0.0), Attr::num("Gain5", 0.0), Attr::num("Gain6", 0.0), Attr::num("Q1", 1.0), Attr::num("Q2", 1.0), Attr::num("Q3", 1.0), Attr::num("Q4", 1.0), Attr::num("Q5", 1.0), Attr::num("Q6", 1.0)],
+pub static PARAMETRIC_EQ: UviModule = UviModule { id: ids::PARAMETRIC_EQ, tag: "ParametricEQ", report: report_analyzer, build_effect: b_parametric_eq,
+    attrs: &[],
 };
 #[rustfmt::skip]
 pub static MOOG_FILTER: UviModule = UviModule { id: ids::F_LADDER, tag: "MoogFilter", report: report_uvi_modifiers, build_effect: b_moog_filter,

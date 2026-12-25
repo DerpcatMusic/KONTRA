@@ -297,9 +297,11 @@ const SILENT_OSC_DB: f32 = -1000.0;
 
 struct PlaybackSpec {
     start: u64,
+    start_ms: f64,
     end: Option<u64>,
     reverse: bool,
     loop_crossfade: u64,
+    link_loop_start: bool,
     loops: LoopSpec,
 }
 
@@ -311,10 +313,12 @@ enum LoopSpec {
 
 fn parse_playback_options(player: Node) -> Result<PlaybackSpec, String> {
     let mut start = num(player, "SampleStart", 0.0)?.max(0.0).round() as u64;
+    let start_ms = num(player, "SampleStartMillisecond", 0.0)?.max(0.0);
     let direct_end = num(player, "SampleEnd", 0.0)?.max(0.0).round() as u64;
     let mut end = (direct_end > 0).then_some(direct_end);
     let mut reverse = flag(player, "Reverse");
     let loop_crossfade = num(player, "LoopCrossfade", 0.0)?.max(0.0).round() as u64;
+    let mut link_loop_start = false;
     let mut loops = LoopSpec::PreserveFile;
     let mut opts_set_loop = false;
 
@@ -393,7 +397,8 @@ fn parse_playback_options(player: Node) -> Result<PlaybackSpec, String> {
                 loops = LoopSpec::Disabled;
             } else {
                 let mut l_start = num(opts, "LoopStart", 0.0)?.max(0.0).round() as u64;
-                if flag(opts, "LinkLoopStart") && l_start < start {
+                link_loop_start = flag(opts, "LinkLoopStart");
+                if link_loop_start && l_start < start {
                     l_start = start;
                 }
                 let l_end = num(opts, "LoopEnd", 0.0)?.max(0.0).round() as u64;
@@ -440,9 +445,11 @@ fn parse_playback_options(player: Node) -> Result<PlaybackSpec, String> {
     }
     Ok(PlaybackSpec {
         start,
+        start_ms,
         end,
         reverse,
         loop_crossfade,
+        link_loop_start,
         loops,
     })
 }
@@ -922,7 +929,8 @@ impl<L: Library> Translator<'_, '_, L> {
                     continue;
                 }
             };
-            let (frames, channels) = (sample.frames, usize::from(sample.channels));
+            let (frames, channels, rate) =
+                (sample.frames, usize::from(sample.channels), sample.rate);
             let channels = first..first + channels;
             first = channels.end;
             let mut routes = Vec::new();
@@ -959,8 +967,13 @@ impl<L: Library> Translator<'_, '_, L> {
                     ),
                 });
             }
+            let ms_frames = if playback.start_ms > 0.0 && rate > 0 {
+                (playback.start_ms * 0.001 * f64::from(rate)).round() as u64
+            } else {
+                0
+            };
             let zone_end = playback.end.map_or(frames, |e| e.min(frames));
-            let zone_start = playback.start.min(zone_end);
+            let zone_start = playback.start.saturating_add(ms_frames).min(zone_end);
             let zone_loops = match playback.loops {
                 LoopSpec::PreserveFile => {
                     let mut out = loops;
@@ -981,6 +994,9 @@ impl<L: Library> Translator<'_, '_, L> {
                     } else {
                         lp.end.min(frames)
                     };
+                    if playback.link_loop_start && lp.start < zone_start {
+                        lp.start = zone_start;
+                    }
                     lp.start = lp.start.min(lp.end);
                     lp.crossfade = lp.crossfade.min(lp.end.saturating_sub(lp.start));
                     if lp.start < lp.end {

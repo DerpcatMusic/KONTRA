@@ -125,10 +125,10 @@ pub(super) fn trim_curve(trim: f64) -> [f32; 2] {
     [lo[0] + f * (hi[0] - lo[0]), lo[1] + f * (hi[1] - lo[1])]
 }
 
-/// An `XpanderFilter` on the ladder solver (`Mode 0..=11`, `Algorithm 0..=1`).
+/// An `XpanderFilter` on the carried solver (`Mode 0..=14`, `Algorithm 0..=1`).
 fn ladder_shape(node: Node) -> bool {
     matches!(num(node, "Algorithm", 0.0), Ok(a) if a == 0.0 || a == 1.0)
-        && num(node, "Mode", 3.0).is_ok_and(|m| (0.0..=11.0).contains(&m) && m.fract() == 0.0)
+        && num(node, "Mode", 3.0).is_ok_and(|m| (0.0..=14.0).contains(&m) && m.fract() == 0.0)
 }
 
 /// A keygroup insert this crate carries: a `OnePole`, `XpanderFilter`,
@@ -174,6 +174,28 @@ pub(super) fn on_bus(node: Node) -> bool {
     node.has_tag_name("XpanderFilter") && ladder_shape(node)
 }
 
+/// Builds an `XpanderFilter` across all 15 Oberheim/Falcon modes (`0..=14`):
+/// `0..=11` = 4-pole ladder tap selectors `1..=12` (`Explicit` / `ZeroDelay`);
+/// `12` = Notch+LP (`ParLpHp`); `13` = LP+HP (`SerLpHp`); `14` = Dual-peak Phaser/BP (`ParBpBp`).
+#[rustfmt::skip]
+pub(super) fn xpander_filter(hz: f32, q: f32, drive_db: f32, mode: f32, algorithm: f32, fat: f32) -> ir::Filter {
+    let (q, m) = (q.clamp(0.0, 1.0), mode.round().clamp(0.0, 14.0) as u8);
+    let (pass, ladder) = match m {
+        0..=11 => (
+            if m == 1 { ir::Pass::High } else { ir::Pass::Low },
+            if (algorithm - 1.0).abs() < 0.5 { ir::Ladder::ZeroDelay(m + 1) } else { ir::Ladder::Explicit { taps: m + 1, fat: fat.clamp(0.0, 1.0) } },
+        ),
+        12 => (ir::Pass::Notch, ir::Ladder::SvDual { mode: ir::SvDualMode::ParLpHp, bandwidth: (0.5 + q * 0.35).clamp(0.1, 1.0), morph: 0.5 }),
+        13 => (ir::Pass::Band, ir::Ladder::SvDual { mode: ir::SvDualMode::SerLpHp, bandwidth: (1.0 - q * 0.6).clamp(0.15, 1.0), morph: 0.5 }),
+        _ => (ir::Pass::Notch, ir::Ladder::SvDual { mode: ir::SvDualMode::ParBpBp, bandwidth: (0.25 + (1.0 - q) * 0.5).clamp(0.1, 1.0), morph: 0.5 }),
+    };
+    ir::Filter {
+        pass, hz: hz.clamp(20.0, 20_000.0), stages: 0, ladder: Some(ladder),
+        damping: [2.0 * (1.0 - q); 3], gain: DB_GAIN.eval_unclamped(drive_db.clamp(-20.0, 20.0)),
+        octaves: FREQ_OCTAVES, q_octaves: 0.0, band_2v1: false,
+    }
+}
+
 /// The filter at `node` (one `carried` or `on_bus` accepts), for slot `slot`.
 pub(super) fn effect(node: Node, slot: usize) -> ir::Effect {
     let bypass = flag(node, "Bypass");
@@ -216,21 +238,16 @@ pub(super) fn effect(node: Node, slot: usize) -> ir::Effect {
         filter.ladder = Some(ir::Ladder::OnePole);
     }
     if node.has_tag_name("XpanderFilter") {
-        let q = num(node, "Q", 0.0).unwrap_or(0.0).clamp(0.0, 1.0) as f32;
-        let drive = num(node, "Drive", 0.0).unwrap_or(0.0).clamp(-20.0, 20.0) as f32;
-        let taps = mode as u8 + 1;
         // Algorithm I is the classic solver, the feedback a sample late;
         // II the zero-delay one (UVI Falcon manual, Xpander Filter).
-        filter.ladder = Some(if num(node, "Algorithm", 0.0) == Ok(1.0) {
-            ir::Ladder::ZeroDelay(taps)
-        } else {
-            ir::Ladder::Explicit {
-                taps,
-                fat: num(node, "Fat", 1.0).unwrap_or(1.0).clamp(0.0, 1.0) as f32,
-            }
-        });
-        filter.damping = [2.0 * (1.0 - q); 3];
-        filter.gain = DB_GAIN.eval_unclamped(drive);
+        filter = xpander_filter(
+            hz,
+            num(node, "Q", 0.0).unwrap_or(0.0) as f32,
+            num(node, "Drive", 0.0).unwrap_or(0.0) as f32,
+            mode as f32,
+            num(node, "Algorithm", 0.0).unwrap_or(0.0) as f32,
+            num(node, "Fat", 1.0).unwrap_or(1.0) as f32,
+        );
     }
     if node.has_tag_name("MS20") {
         let q = num(node, "Q", 0.0).unwrap_or(0.0).clamp(0.0, 1.0) as f32;

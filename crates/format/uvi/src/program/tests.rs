@@ -3952,3 +3952,502 @@ fn user_table_is_known_and_unread_attrs_are_no_longer_silently_suppressed() {
         out.diagnostics
     );
 }
+
+#[test]
+fn w11_sampled_reverb_live_damping_width_and_convolver_normalize_power() {
+    let xml = r#"<Program Gain="1">
+      <Scripts><ScriptProcessor Bypass="0"><script><![CDATA[
+        local rev = Program.auxEffects[1].inserts[1]
+        rev:setParameter("Wet", 0.8)
+        rev:setParameter("DampingLow", 0.5)
+        rev:setParameter("DampingHigh", 0.8)
+        rev:setParameter("Width", 0.75)
+        local conv = Program.auxEffects[2].inserts[1]
+        conv:setParameter("NormalizePower", 1)
+      ]]></script></ScriptProcessor></Scripts>
+      <Auxs>
+        <AuxEffect Name="VerbAux" Bypass="0" Gain="1" Pan="0">
+          <Inserts>
+            <SampledReverb SamplePath="./hall.wav" Wet="0.6" Dry="0" NormalizePower="1"
+              DampingLow="0.0" DampingHigh="0.0" Width="0.0"/>
+          </Inserts>
+        </AuxEffect>
+        <AuxEffect Name="ConvAux" Bypass="0" Gain="1" Pan="0">
+          <Inserts>
+            <Convolver SamplePath="./ir.wav" Wet="0.8" Dry="0.2" NormalizePower="0"/>
+          </Inserts>
+        </AuxEffect>
+      </Auxs>
+    </Program>"#;
+    let doc = roxmltree::Document::parse(xml).unwrap();
+    let out = translate(doc.root_element(), "Presets", &Stub, &|_| Vec::new()).unwrap();
+    assert!(ir::validate(&out).is_empty(), "{:?}", ir::validate(&out));
+
+    // VerbAux emits [Convolution, Eq(damp), Matrix(width)] with live KnobModels on all 3.
+    let verb_bus_idx = out
+        .buses
+        .iter()
+        .position(|b| b.name == "VerbAux")
+        .expect("VerbAux bus");
+    let verb_bus = &out.buses[verb_bus_idx];
+    assert_eq!(verb_bus.inserts.len(), 3);
+    assert!(matches!(
+        verb_bus.inserts[0].as_ref().map(|e| &e.kind),
+        Some(ir::EffectKind::Convolution { .. })
+    ));
+    assert!(matches!(
+        verb_bus.inserts[1].as_ref().map(|e| &e.kind),
+        Some(ir::EffectKind::Eq(_))
+    ));
+    assert!(matches!(
+        verb_bus.inserts[2].as_ref().map(|e| &e.kind),
+        Some(ir::EffectKind::Matrix(_))
+    ));
+    // Companion slots carry live damping & width, so the impulse does not double-apply cuts/mix.
+    assert_eq!(out.impulses[0].cuts, None);
+    assert_eq!(out.impulses[0].mix, None);
+
+    // Live DampingLow / DampingHigh knob updates change Eq bands from FLAT to HighPass / LowPass.
+    let damp_km = out
+        .slot_models
+        .iter()
+        .find(|(at, slot, _)| *at == ir::RackAt::Bus((verb_bus_idx - 1) as u8) && *slot == 1)
+        .map(|(_, _, km)| km)
+        .expect("SampledReverb damping KnobModel");
+    let damp_cur = verb_bus.inserts[1].as_ref().unwrap();
+    let damp_moved = ir::eval_model_effect(damp_km.id, &[0.5, 0.8], damp_cur).unwrap();
+    let ir::EffectKind::Eq(bells) = damp_moved.kind else {
+        panic!("expected Eq, got {:?}", damp_moved.kind);
+    };
+    assert_eq!(bells[0].shape, ir::Shape::HighPass);
+    assert!((bells[0].hz - 200.0).abs() < 1e-2, "lo hz={}", bells[0].hz);
+    assert_eq!(bells[1].shape, ir::Shape::LowPass);
+    let expected_hi = 20_000.0 * 0.025_f32.powf(0.8);
+    assert!(
+        (bells[1].hz - expected_hi).abs() < 1.0,
+        "hi hz={} vs {expected_hi}",
+        bells[1].hz
+    );
+
+    // Live Width knob updates change Matrix from identity to widened / mono-collapsed stereo.
+    let width_km = out
+        .slot_models
+        .iter()
+        .find(|(at, slot, _)| *at == ir::RackAt::Bus((verb_bus_idx - 1) as u8) && *slot == 2)
+        .map(|(_, _, km)| km)
+        .expect("SampledReverb width KnobModel");
+    let width_cur = verb_bus.inserts[2].as_ref().unwrap();
+    let width_wide = ir::eval_model_effect(width_km.id, &[0.75], width_cur).unwrap();
+    let width_mono = ir::eval_model_effect(width_km.id, &[-1.0], width_cur).unwrap();
+    assert_ne!(width_wide.kind, width_cur.kind);
+    assert_ne!(width_mono.kind, width_wide.kind);
+
+    // Live Convolver.NormalizePower toggle compensates output gain relative to load state.
+    let conv_bus_idx = out
+        .buses
+        .iter()
+        .position(|b| b.name == "ConvAux")
+        .expect("ConvAux bus");
+    let conv_km = out
+        .slot_models
+        .iter()
+        .find(|(at, slot, _)| *at == ir::RackAt::Bus((conv_bus_idx - 1) as u8) && *slot == 0)
+        .map(|(_, _, km)| km)
+        .expect("Convolver KnobModel");
+    let conv_cur = out.buses[conv_bus_idx].inserts[0].as_ref().unwrap();
+    let mut params = conv_km.saved.to_vec();
+    let at_load = ir::eval_model_effect(conv_km.id, &params, conv_cur).unwrap();
+    assert!((at_load.output - 0.8).abs() < 1e-6);
+    params[2] = 1.0; // NormalizePower: 0 -> 1
+    let normalized_live = ir::eval_model_effect(conv_km.id, &params, conv_cur).unwrap();
+    assert!(
+        (normalized_live.output - 0.8 * models::RAW_WET).abs() < 1e-6,
+        "expected NormalizePower 0->1 to scale wet by RAW_WET, got {}",
+        normalized_live.output
+    );
+}
+
+#[test]
+fn w11_sample_player_sample_start_millisecond_offsets_zone_start() {
+    struct LongStub;
+    impl Library for LongStub {
+        fn sample(&self, _: &str, reference: &str) -> Result<Sampled, String> {
+            Ok(Sampled {
+                sample: ir::Sample {
+                    name: reference.into(),
+                    file: "bank.ufs".into(),
+                    offset: 0,
+                    len: None,
+                    channels: 1,
+                    frames: 96_000,
+                    rate: 48_000,
+                    keystream: None,
+                    raw: None,
+                },
+                loops: Vec::new(),
+            })
+        }
+        fn modules(&self) -> Vec<(String, Vec<u8>)> {
+            Vec::new()
+        }
+    }
+
+    let xml = r#"<Program Name="StartMs">
+      <Layers><Layer><Keygroups><Keygroup><Oscillators>
+        <SamplePlayer Bypass="0" SampleStartMillisecond="250" SamplePath="./tone.wav"/>
+        <SamplePlayer Bypass="0" SampleStart="500" SampleStartMillisecond="100" SamplePath="./tone.wav"/>
+        <SamplePlayer Bypass="0" SampleStartMillisecond="5000" SamplePath="./tone.wav"/>
+      </Oscillators></Keygroup></Keygroups></Layer></Layers>
+    </Program>"#;
+    let doc = roxmltree::Document::parse(xml).unwrap();
+    let out = translate(doc.root_element(), "Presets", &LongStub, &|_| Vec::new()).unwrap();
+    let zones = &out.groups[0].zones;
+    assert_eq!(zones.len(), 3);
+    assert_eq!(zones[0].start, 12_000); // 0.25 s * 48_000 Hz
+    assert_eq!(zones[1].start, 5_300); // 500 + 0.1 s * 48_000 Hz
+    assert_eq!(zones[2].start, 96_000); // clamped to sample frames
+    assert!(
+        !out.diagnostics
+            .iter()
+            .any(|d| d.feature.contains("SampleStartMillisecond")),
+        "unexpected diagnostic: {:?}",
+        out.diagnostics
+    );
+}
+
+#[test]
+fn w11_xpander_filter_all_modes_0_through_14_and_drive_all_modes() {
+    models::register_all();
+    // All 15 XpanderFilter modes (0..=14) must build cleanly on keygroup, bus, and live KnobModel.
+    for mode in 0..=14u8 {
+        let xml = format!(
+            r#"<Program Gain="1">
+              <Auxs><AuxEffect Name="A" Bypass="0" Gain="1"><Inserts>
+                <XpanderFilter Bypass="0" Freq="1200" Q="0.4" Drive="3" Mode="{mode}" Algorithm="0" Fat="0.8"/>
+              </Inserts></AuxEffect></Auxs>
+              <Layers><Layer Gain="1"><Keygroups><Keygroup>
+                <Inserts>
+                  <XpanderFilter Bypass="0" Freq="1200" Q="0.4" Drive="3" Mode="{mode}" Algorithm="1" Fat="0.8"/>
+                </Inserts>
+                <Oscillators><SamplePlayer Bypass="0" SamplePath="./a.wav"/></Oscillators>
+              </Keygroup></Keygroups></Layer></Layers>
+            </Program>"#
+        );
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        let out = translate(doc.root_element(), "Presets", &Stub, &|_| Vec::new()).unwrap();
+        let kg_eff = out.groups[0].inserts[0]
+            .as_ref()
+            .unwrap_or_else(|| panic!("keygroup XpanderFilter mode {mode} dropped"));
+        let bus_eff = out
+            .buses
+            .iter()
+            .find(|b| b.name == "A")
+            .and_then(|b| b.inserts.first())
+            .and_then(Option::as_ref)
+            .unwrap_or_else(|| panic!("bus XpanderFilter mode {mode} dropped"));
+        for eff in [kg_eff, bus_eff] {
+            let ir::EffectKind::Filter(f) = &eff.kind else {
+                panic!("mode {mode}: expected Filter, got {:?}", eff.kind);
+            };
+            match mode {
+                0..=11 => assert!(matches!(
+                    f.ladder,
+                    Some(ir::Ladder::Explicit { taps, .. } | ir::Ladder::ZeroDelay(taps)) if taps == mode + 1
+                )),
+                12 => assert!(matches!(
+                    f.ladder,
+                    Some(ir::Ladder::SvDual {
+                        mode: ir::SvDualMode::ParLpHp,
+                        ..
+                    })
+                )),
+                13 => assert!(matches!(
+                    f.ladder,
+                    Some(ir::Ladder::SvDual {
+                        mode: ir::SvDualMode::SerLpHp,
+                        ..
+                    })
+                )),
+                14 => assert!(matches!(
+                    f.ladder,
+                    Some(ir::Ladder::SvDual {
+                        mode: ir::SvDualMode::ParBpBp,
+                        ..
+                    })
+                )),
+                _ => panic!("unexpected mode {mode}"),
+            }
+        }
+        // Live KnobModel evaluation matches across all modes 0..=14.
+        let live = models::XPANDER_FILTER
+            .build_fresh(&[1200.0, 0.4, 3.0, f32::from(mode), 0.0, 0.8])
+            .unwrap_or_else(|| panic!("live XPANDER_FILTER mode {mode} returned None"));
+        assert_eq!(live.kind, bus_eff.kind);
+    }
+
+    // All Drive modes 0..=3 map onto distinct saturation curves (never None).
+    let mut curves = Vec::new();
+    for mode in 0..=3u8 {
+        let xml = format!(
+            r#"<Program Gain="1"><Inserts><Drive Bypass="0" DriveAmount="0.6" Mode="{mode}"/></Inserts></Program>"#
+        );
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        let out = translate(doc.root_element(), "Presets", &Stub, &|_| Vec::new()).unwrap();
+        assert!(
+            out.diagnostics.is_empty(),
+            "Drive mode {mode} emitted diagnostics: {:?}",
+            out.diagnostics
+        );
+        let eff = out.inserts[0]
+            .as_ref()
+            .unwrap_or_else(|| panic!("Drive mode {mode} dropped"));
+        assert!(eff.output.is_finite() && eff.output > 0.0);
+        let ir::EffectKind::Shaper(s) = &eff.kind else {
+            panic!("Drive mode {mode}: expected Shaper, got {:?}", eff.kind);
+        };
+        curves.push(s.curve.clone());
+    }
+    assert!(matches!(curves[0], ir::DriveCurve::Tanh(_)));
+    assert!(matches!(curves[1], ir::DriveCurve::Saturate(_)));
+    assert!(matches!(curves[2], ir::DriveCurve::Atan(_)));
+    assert!(matches!(curves[3], ir::DriveCurve::Fold(_)));
+}
+
+#[test]
+fn w11_gate_reverb_parametric_eq_8band_dual_delay_and_multi_envelope() {
+    // 1. GateReverb on bus: wet path gets Reverb + Gate (dry stays ungated in parallel).
+    let gr_xml = r#"<Program Gain="1">
+      <Scripts><ScriptProcessor Bypass="0"><script><![CDATA[
+        Program.auxEffects[1].inserts[1]:setParameter("GateTime", 0.5)
+      ]]></script></ScriptProcessor></Scripts>
+      <Auxs><AuxEffect Name="Gated" Bypass="0" Gain="1"><Inserts>
+        <GateReverb Bypass="0" DecayTime="2.0" GateTime="0.25" HighDamp="0.3" PreDelay="0.01" SyncToHost="0" Mix="0.5"/>
+      </Inserts></AuxEffect></Auxs>
+    </Program>"#;
+    let gr_out = translate(
+        roxmltree::Document::parse(gr_xml).unwrap().root_element(),
+        "Presets",
+        &Stub,
+        &|_| Vec::new(),
+    )
+    .unwrap();
+    assert!(ir::validate(&gr_out).is_empty());
+    let wet_bus_idx = gr_out
+        .buses
+        .iter()
+        .position(|b| {
+            b.inserts.len() == 2
+                && matches!(
+                    b.inserts[0].as_ref().map(|e| &e.kind),
+                    Some(ir::EffectKind::Reverb(_))
+                )
+                && matches!(
+                    b.inserts[1].as_ref().map(|e| &e.kind),
+                    Some(ir::EffectKind::Gate(_))
+                )
+        })
+        .expect("GateReverb wet bus with [Reverb, Gate]");
+    let Some(ir::EffectKind::Gate(g)) = gr_out.buses[wet_bus_idx].inserts[1]
+        .as_ref()
+        .map(|e| &e.kind)
+    else {
+        panic!("expected Gate on wet bus slot 1");
+    };
+    assert!((g.hold_ms - 250.0).abs() < 1e-3);
+    // Live GateTime knob updates the companion Gate slot's hold_ms.
+    let gate_km = gr_out
+        .slot_models
+        .iter()
+        .find(|(at, slot, _)| *at == ir::RackAt::Bus((wet_bus_idx - 1) as u8) && *slot == 1)
+        .map(|(_, _, km)| km)
+        .expect("GateReverb companion Gate KnobModel");
+    let moved_gate = ir::eval_model_effect(
+        gate_km.id,
+        &[0.5, 0.0],
+        gr_out.buses[wet_bus_idx].inserts[1].as_ref().unwrap(),
+    )
+    .unwrap();
+    let ir::EffectKind::Gate(g2) = moved_gate.kind else {
+        panic!("expected Gate");
+    };
+    assert!((g2.hold_ms - 500.0).abs() < 1e-3);
+
+    // 2. ParametricEQ: all 8 bands wired across 2 Eq slots with per-band shapes.
+    let peq_xml = r#"<Program Gain="1">
+      <Auxs><AuxEffect Name="EQ" Bypass="0" Gain="1"><Inserts>
+        <ParametricEQ Bypass="0"
+          Enable1="1" Freq1="80" Gain1="0" Q1="0.707"
+          Enable2="1" Freq2="200" Gain2="4" Q2="0.707"
+          Enable3="1" Freq3="500" Gain3="-3" Q3="1.2"
+          Enable4="1" Freq4="1000" Gain4="2" Q4="1.5"
+          Enable5="1" Freq5="2000" Gain5="-2" Q5="1.0"
+          Enable6="1" Freq6="4000" Gain6="3" Q6="1.4"
+          Enable7="1" Freq7="8000" Gain7="5" Q7="0.707"
+          Enable8="1" Freq8="14000" Gain8="0" Q8="0.707"/>
+      </Inserts></AuxEffect></Auxs>
+    </Program>"#;
+    let peq_out = translate(
+        roxmltree::Document::parse(peq_xml).unwrap().root_element(),
+        "Presets",
+        &Stub,
+        &|_| Vec::new(),
+    )
+    .unwrap();
+    assert!(
+        peq_out.diagnostics.is_empty(),
+        "8-band ParametricEQ emitted diagnostics: {:?}",
+        peq_out.diagnostics
+    );
+    let eq_bus = peq_out.buses.iter().find(|b| b.name == "EQ").unwrap();
+    assert_eq!(eq_bus.inserts.len(), 2);
+    let Some(ir::EffectKind::Eq(lo4)) = eq_bus.inserts[0].as_ref().map(|e| &e.kind) else {
+        panic!("expected Eq slot 0");
+    };
+    let Some(ir::EffectKind::Eq(hi4)) = eq_bus.inserts[1].as_ref().map(|e| &e.kind) else {
+        panic!("expected Eq slot 1");
+    };
+    assert_eq!(
+        lo4.map(|b| b.shape),
+        [
+            ir::Shape::HighPass,
+            ir::Shape::LowShelf,
+            ir::Shape::Peak,
+            ir::Shape::Peak
+        ]
+    );
+    assert_eq!(
+        hi4.map(|b| b.shape),
+        [
+            ir::Shape::Peak,
+            ir::Shape::Peak,
+            ir::Shape::HighShelf,
+            ir::Shape::LowPass
+        ]
+    );
+    assert!((hi4[2].gain_db - 5.0).abs() < 1e-6);
+    assert!((hi4[3].hz - 14_000.0).abs() < 1e-3);
+
+    // 3. DualDelay: DelayRatio, PeakFreq/PeakGain/PeakQ, and ModDepth wired.
+    let dd_xml = r#"<Program Gain="1"><Inserts>
+      <DualDelay Bypass="0" SyncToHost="0" DelayTime="0.4" DelayRatio="0.5"
+        Feedback="0.4" Mix="0.5" PeakFreq="2500" PeakGain="6" PeakQ="2.0" ModDepth="0.4"/>
+    </Inserts></Program>"#;
+    let dd_out = translate(
+        roxmltree::Document::parse(dd_xml).unwrap().root_element(),
+        "Presets",
+        &Stub,
+        &|_| Vec::new(),
+    )
+    .unwrap();
+    assert!(
+        dd_out.diagnostics.is_empty(),
+        "DualDelay emitted diagnostics: {:?}",
+        dd_out.diagnostics
+    );
+    let Some(ir::EffectKind::Delay(d)) = dd_out.inserts[0].as_ref().map(|e| &e.kind) else {
+        panic!("expected Delay");
+    };
+    // base=400 ms, DelayRatio=0.5 -> L=400 ms, R=200 ms => mid=300 ms, spread=-100 ms.
+    assert_eq!(d.time, ir::DelayTime::Ms(300.0));
+    assert!((d.spread_ms - (-100.0)).abs() < 1e-4);
+    assert!((d.depth_ms - 4.0).abs() < 1e-4);
+    let shelf = d.high_shelf.expect("DualDelay Peak EQ wired");
+    assert_eq!(shelf.shape, ir::Shape::Peak);
+    assert!((shelf.hz - 2500.0).abs() < 1e-3);
+    assert!((shelf.gain_db - 6.0).abs() < 1e-4);
+    assert!((shelf.q - 2.0).abs() < 1e-4);
+
+    // 4. DataEnvelope / MultiEnvelope preserve sustain & loop start/end.
+    let env_xml = r#"<Program Gain="1">
+      <Modulators>
+        <DataEnvelope Name="LoopEnv" Bypass="0" Speed="1" Depth="1" LoopMode="1" LoopStart="1" LoopEnd="2">
+          <Point Time="0.05" Level="0.5" Curve="0"/>
+          <Point Time="0.10" Level="1.0" Curve="0"/>
+          <Point Time="0.20" Level="0.4" Curve="0"/>
+          <Point Time="0.30" Level="0.0" Curve="0"/>
+        </DataEnvelope>
+        <MultiEnvelope Name="SusEnv" Bypass="0" Speed="1">
+          <Point Time="0.05" Level="1.0" Curve="0"/>
+          <Point Time="0.15" Level="0.6" Curve="0" Sustain="1"/>
+          <Point Time="0.25" Level="0.0" Curve="0"/>
+        </MultiEnvelope>
+      </Modulators>
+      <Layers><Layer Gain="1"><Keygroups><Keygroup>
+        <Connections>
+          <SignalConnection Ratio="1" Source="$Program/LoopEnv" Destination="Pan" ConnectionMode="0" Bypass="0"/>
+        </Connections>
+        <Oscillators><SamplePlayer Bypass="0" SamplePath="./a.wav">
+          <Connections>
+            <SignalConnection Ratio="12" Source="$Program/SusEnv" Destination="Pitch" ConnectionMode="0" Bypass="0"/>
+          </Connections>
+        </SamplePlayer></Oscillators>
+      </Keygroup></Keygroups></Layer></Layers>
+    </Program>"#;
+    let env_out = translate(
+        roxmltree::Document::parse(env_xml).unwrap().root_element(),
+        "Presets",
+        &Stub,
+        &|_| Vec::new(),
+    )
+    .unwrap();
+    assert!(
+        env_out.diagnostics.is_empty(),
+        "DataEnvelope/MultiEnvelope emitted diagnostics: {:?}",
+        env_out.diagnostics
+    );
+    let envs = &env_out.groups[0].envelopes;
+    assert_eq!(envs.len(), 2);
+    let loop_bp = envs
+        .iter()
+        .find(|e| e.points.len() == 4)
+        .expect("LoopEnv breakpoints");
+    assert_eq!(loop_bp.sustain, Some(2));
+    assert_eq!(loop_bp.loop_from, Some(1));
+    let sus_bp = envs
+        .iter()
+        .find(|e| e.points.len() == 3)
+        .expect("SusEnv breakpoints");
+    assert_eq!(sus_bp.sustain, Some(1));
+    assert_eq!(sus_bp.loop_from, None);
+}
+
+#[test]
+fn w11_ignored_rs_honestly_reports_unread_attrs_and_accepts_wired_attrs() {
+    let xml = r#"<Program Gain="1">
+      <Modulators>
+        <VoiceModulator Name="VM" Bypass="0" NumSteps="4"/>
+        <Drunk Name="DR" Bypass="0" Rate="2" Step="0.5" TriggerMode="1"/>
+        <MultiEnvelope Name="ME" Bypass="0" Speed="1" Smooth="0.2">
+          <Point Time="0.1" Level="1" Sustain="1"/>
+        </MultiEnvelope>
+      </Modulators>
+      <Layers><Layer Gain="1"><Keygroups><Keygroup>
+        <Oscillators>
+          <SamplePlayer Bypass="0" SamplePath="./a.wav" InterpolationMode="2" SampleStartMillisecond="10"/>
+        </Oscillators>
+      </Keygroup></Keygroups></Layer></Layers>
+    </Program>"#;
+    let doc = roxmltree::Document::parse(xml).unwrap();
+    let out = translate(doc.root_element(), "Presets", &Stub, &|_| Vec::new()).unwrap();
+    let feats: Vec<&str> = out.diagnostics.iter().map(|d| d.feature.as_str()).collect();
+    for expected in [
+        "ignored VoiceModulator.NumSteps",
+        "ignored Drunk.TriggerMode",
+        "ignored MultiEnvelope.Smooth",
+        "ignored SamplePlayer.InterpolationMode",
+    ] {
+        assert!(
+            feats.contains(&expected),
+            "expected honest diagnostic {expected:?}, got {feats:?}"
+        );
+    }
+    for forbidden in [
+        "ignored SamplePlayer.SampleStartMillisecond",
+        "ignored Point.Sustain",
+    ] {
+        assert!(
+            !feats.contains(&forbidden),
+            "wired attr should not be ignored: {forbidden:?}, got {feats:?}"
+        );
+    }
+}

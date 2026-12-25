@@ -178,7 +178,12 @@ impl<L: Library> Translator<'_, '_, L> {
         }
         let prog_inserts: Vec<Node> = children(program, "Inserts", "").collect();
         let has_post_insert_aux = aux_nodes.iter().any(|&a| !flag(a, "PreInsert"));
-        let split_post_insert = !prog_inserts.is_empty() && has_post_insert_aux;
+        let needs_bus_for_prog_insert = !layer_ends.is_empty()
+            && prog_inserts.iter().any(|&n| {
+                n.has_tag_name("SampledReverb") && self.script_moves_sampled_reverb_tone_or_width()
+            });
+        let split_post_insert =
+            !prog_inserts.is_empty() && (has_post_insert_aux || needs_bus_for_prog_insert);
 
         let mut entries = Vec::with_capacity(aux_nodes.len());
         if split_post_insert {
@@ -254,13 +259,40 @@ impl<L: Library> Translator<'_, '_, L> {
                 }
             }
             self.out.inserts = Vec::new();
-            for (n, node) in prog_inserts.into_iter().enumerate() {
+            for node in prog_inserts {
+                if node.has_tag_name("ParametricEQ") {
+                    let chunks = models::parametric_eq_chunks(node, !self.script_words.is_empty())?;
+                    let first = self.out.inserts.len();
+                    for (ci, eff) in chunks.into_iter().enumerate() {
+                        let place = u8::try_from(self.out.inserts.len())
+                            .ok()
+                            .map(|s| (ir::RackAt::Inserts, s));
+                        if ci == 0 {
+                            self.fx_of.insert(node.id(), Fx::Instrument(first));
+                            if let Some(set) = self.knobs(node, 0, place) {
+                                self.knobs_of.insert(node.id(), set);
+                            }
+                        } else {
+                            let _ = self.knobs(node, ci, place);
+                        }
+                        self.out.inserts.push(Some(eff));
+                    }
+                    continue;
+                }
+                let n = self.out.inserts.len();
                 let place = u8::try_from(n).ok().map(|s| (ir::RackAt::Inserts, s));
                 let slot = self.slot(node, place)?;
                 if slot.is_some() {
                     self.fx_of.insert(node.id(), Fx::Instrument(n));
                 }
                 self.out.inserts.push(slot);
+                if node.has_tag_name("GateReverb") {
+                    self.out.inserts.push(Some(models::gate_reverb_gate_effect(
+                        num(node, "GateTime", 0.3)? as f32,
+                        f32::from(u8::from(flag(node, "SyncToHost"))),
+                        flag(node, "Bypass"),
+                    )));
+                }
             }
         }
         for &layer in &layers {
@@ -357,6 +389,20 @@ impl<L: Library> Translator<'_, '_, L> {
                 self.routed_eq(node, at, force_bypass)?;
                 continue;
             }
+            if node.has_tag_name("ParametricEQ") {
+                self.routed_parametric_eq(node, at, force_bypass)?;
+                continue;
+            }
+            if node.has_tag_name("SampledReverb")
+                && self.script_moves_sampled_reverb_tone_or_width()
+            {
+                at = self.routed_sampled_reverb(node, at, force_bypass)?;
+                continue;
+            }
+            if node.has_tag_name("GateReverb") {
+                at = self.routed_gate_reverb(node, at, force_bypass)?;
+                continue;
+            }
             if node.has_tag_name("EffectRack") || node.has_tag_name("FeedbackMachine") {
                 at = self.lay_rack(node, at, force_bypass)?;
                 continue;
@@ -432,14 +478,34 @@ impl<L: Library> Translator<'_, '_, L> {
                 }
                 continue;
             }
+            if node.has_tag_name("ParametricEQ") {
+                let chunks = models::parametric_eq_chunks(node, false)?;
+                if let Some(b) = self.out.buses.get_mut(at) {
+                    b.inserts.extend(chunks.into_iter().map(Some));
+                }
+                continue;
+            }
             if node.has_tag_name("EffectRack") || node.has_tag_name("FeedbackMachine") {
                 at = self.lay_rack(node, at, false)?;
                 continue;
             }
             let bypass = flag(node, "Bypass");
             let slot = self.built(node)?.map(|e| ir::Effect { bypass, ..e });
+            let gate = node
+                .has_tag_name("GateReverb")
+                .then(|| {
+                    Ok::<_, String>(models::gate_reverb_gate_effect(
+                        num(node, "GateTime", 0.3)? as f32,
+                        f32::from(u8::from(flag(node, "SyncToHost"))),
+                        bypass,
+                    ))
+                })
+                .transpose()?;
             if let Some(b) = self.out.buses.get_mut(at) {
                 b.inserts.push(slot);
+                if let Some(g) = gate {
+                    b.inserts.push(Some(g));
+                }
             }
         }
         Ok(at)
@@ -563,6 +629,112 @@ impl<L: Library> Translator<'_, '_, L> {
             self.routed_knobs.insert(node.id(), (at, slots));
         }
         Ok(())
+    }
+
+    /// Whether the program's Lua scripts address `SampledReverb` tone/width controls.
+    fn script_moves_sampled_reverb_tone_or_width(&self) -> bool {
+        ["DampingLow", "DampingHigh", "Width"]
+            .iter()
+            .any(|w| self.script_words.contains(*w))
+    }
+
+    /// Splits bus `at` into a parallel `(wet_bus, out_bus)` pair with a dry `Gain(dry_gain)` bypass bus.
+    fn split_wet_dry_bus(&mut self, node: Node, at: usize, dry_gain: f32) -> (usize, usize) {
+        let (wet_bus, dry_bus, out_bus) = (self.push(node), self.push(node), self.push(node));
+        self.feed(at, wet_bus, 1.0, false);
+        self.feed(at, dry_bus, 1.0, false);
+        if let Some(b) = self.out.buses.get_mut(dry_bus) {
+            b.inserts
+                .push(Some(effect(ir::EffectKind::Gain(dry_gain), 1.0, 0.0)));
+        }
+        self.feed(wet_bus, out_bus, 1.0, true);
+        self.feed(dry_bus, out_bus, 1.0, true);
+        (wet_bus, out_bus)
+    }
+
+    /// Registers a custom [`ir::KnobModel`] onto `rack[slot]` and pushes `(slot, set)` into `routed`.
+    #[rustfmt::skip]
+    fn push_custom_knob(&mut self, rack: Option<ir::RackAt>, slot: usize, model: ir::KnobModel, attrs: &[(&str, u8)], routed: &mut Vec<(usize, usize)>) {
+        if self.script_words.is_empty() { return; }
+        let Some((rack, s)) = rack.zip(u8::try_from(slot).ok()) else { return };
+        let out: KnobMap = attrs.iter().filter(|(n, _)| self.script_words.contains(*n)).map(|&(n, i)| (n.to_owned(), i)).collect();
+        if out.is_empty() { return; }
+        self.out.slot_models.push((rack, s, model));
+        let set = self.knob_sets.iter().position(|x| x == &out).unwrap_or_else(|| { self.knob_sets.push(out); self.knob_sets.len() - 1 });
+        routed.push((slot, set));
+    }
+
+    /// An 8-band `ParametricEQ` on bus `at` (up to 2 four-band EQ slots) with `routed_knobs`.
+    #[rustfmt::skip]
+    fn routed_parametric_eq(&mut self, node: Node, at: usize, force_bypass: bool) -> Result<(), String> {
+        let mut chunks = models::parametric_eq_chunks(node, !self.script_words.is_empty())?;
+        if force_bypass { chunks.iter_mut().for_each(|e| e.bypass = true); }
+        let Some(b) = self.out.buses.get_mut(at) else { return Ok(()) };
+        let insert = u8::try_from(b.inserts.len()).map_err(|e| e.to_string())?;
+        u8::try_from(b.inserts.len() + chunks.len() - 1).map_err(|e| e.to_string())?;
+        b.inserts.extend(chunks.iter().cloned().map(Some));
+        self.fx_of.insert(node.id(), Fx::Bus(at, usize::from(insert)));
+        let rack = bus_rack(at);
+        let slots: Vec<_> = (0..chunks.len()).filter_map(|c| {
+            let slot = usize::from(insert) + c;
+            Some((slot, self.knobs(node, c, rack.zip(u8::try_from(slot).ok()))?))
+        }).collect();
+        if !slots.is_empty() { self.routed_knobs.insert(node.id(), (at, slots)); }
+        Ok(())
+    }
+
+    /// A `SampledReverb` on bus `at` with live companion damping (`Eq`) and stereo width
+    /// (`Matrix`) slots wired through `routed_knobs` (splitting static `Dry > 0` onto a dry bus).
+    #[rustfmt::skip]
+    fn routed_sampled_reverb(&mut self, node: Node, at: usize, force_bypass: bool) -> Result<usize, String> {
+        let bypass = force_bypass || flag(node, "Bypass");
+        let wet = num(node, "Wet", 1.0)? as f32 * if flag(node, "NormalizePower") { 1.0 } else { RAW_WET };
+        let dry = num(node, "Dry", 0.0)? as f32;
+        let damp_lo = num(node, "DampingLow", 0.0)?.clamp(0.0, 1.0) as f32;
+        let damp_hi = num(node, "DampingHigh", 0.0)?.clamp(0.0, 1.0) as f32;
+        let width = num(node, "Width", 0.0)?.clamp(-1.0, 1.0) as f32;
+        let isolate_dry = dry > 0.0 && !self.script_words.contains("Dry");
+        let conv_dry = if isolate_dry { 0.0 } else { dry };
+        let empty_byp = flag(node, "Bypass") && node.attribute("SamplePath").unwrap_or_default().is_empty();
+        let mut conv = match (!empty_byp).then(|| self.impulse_with_opts(node, true)).transpose()?.flatten() {
+            Some(impulse) => effect(ir::EffectKind::Convolution { impulse }, wet, conv_dry),
+            None => effect(ir::EffectKind::OtherWet, 1.0, conv_dry),
+        };
+        conv.bypass = bypass;
+        let (target, next) = if isolate_dry { self.split_wet_dry_bus(node, at, dry) } else { (at, at) };
+        let Some(b) = self.out.buses.get_mut(target) else { return Ok(next) };
+        let slot = b.inserts.len();
+        b.inserts.extend([Some(conv), Some(models::sampled_reverb_damp_effect(damp_lo, damp_hi, bypass)), Some(models::sampled_reverb_width_effect(width, bypass))]);
+        self.fx_of.insert(node.id(), Fx::Bus(target, slot));
+        let (rack, mut routed) = (bus_rack(target), Vec::new());
+        if let Ok(saved) = models::SAMPLED_REVERB.saved(node) {
+            let km = models::SAMPLED_REVERB.knob_model(saved.len(), &saved);
+            self.push_custom_knob(rack, slot, km, &[("Wet", 0), ("Dry", 1), ("NormalizePower", 2)], &mut routed);
+        }
+        self.push_custom_knob(rack, slot + 1, models::sampled_reverb_damp_model(damp_lo, damp_hi), &[("DampingLow", 0), ("DampingHigh", 1)], &mut routed);
+        self.push_custom_knob(rack, slot + 2, models::sampled_reverb_width_model(width), &[("Width", 0)], &mut routed);
+        if !routed.is_empty() { self.routed_knobs.insert(node.id(), (target, routed)); }
+        Ok(next)
+    }
+
+    /// A `GateReverb` on bus `at`: `Reverb` + live `Gate` stage keyed by `GateTime` (splitting dry when `Mix < 1`).
+    #[rustfmt::skip]
+    fn routed_gate_reverb(&mut self, node: Node, at: usize, force_bypass: bool) -> Result<usize, String> {
+        let bypass = force_bypass || flag(node, "Bypass");
+        let mix = (num(node, "Mix", 0.4)? as f32).clamp(0.0, 1.0);
+        let (gate_time, sync) = (num(node, "GateTime", 0.3)? as f32, f32::from(u8::from(flag(node, "SyncToHost"))));
+        let Some(mut rev) = models::UviModule::load(node, &mut self.notes)? else { return Ok(at) };
+        rev.bypass = bypass;
+        let (target, next) = if mix < 1.0 - 1e-6 { rev.output = mix; rev.dry = 0.0; self.split_wet_dry_bus(node, at, 1.0 - mix) } else { (at, at) };
+        let Some(b) = self.out.buses.get_mut(target) else { return Ok(next) };
+        let slot = b.inserts.len();
+        b.inserts.extend([Some(rev), Some(models::gate_reverb_gate_effect(gate_time, sync, bypass))]);
+        self.fx_of.insert(node.id(), Fx::Bus(target, slot));
+        let (rack, mut routed) = (bus_rack(target), Vec::new());
+        if let Some(set) = self.knobs(node, 0, rack.zip(u8::try_from(slot).ok())) { routed.push((slot, set)); }
+        self.push_custom_knob(rack, slot + 1, models::gate_reverb_gate_model(gate_time, sync), &[("GateTime", 0), ("SyncToHost", 1)], &mut routed);
+        if !routed.is_empty() { self.routed_knobs.insert(node.id(), (target, routed)); }
+        Ok(next)
     }
 
     fn rack_share(&mut self, node: Node, gain: f64) -> usize {
@@ -778,6 +950,10 @@ impl<L: Library> Translator<'_, '_, L> {
                 }
                 bands.effects.into_iter().next()
             }
+            "ParametricEQ" => {
+                let chunks = models::parametric_eq_chunks(node, false)?;
+                chunks.into_iter().next()
+            }
             "TrackDelay" | "GainMatrix" => models::UviModule::load(node, &mut self.notes)?,
             "Convolver" | "SampledReverb" => {
                 let raw = node.has_tag_name("SampledReverb") && !flag(node, "NormalizePower");
@@ -797,8 +973,6 @@ impl<L: Library> Translator<'_, '_, L> {
             tag => {
                 if let Some(e) = inserts::bus_effect(node, &mut self.notes)? {
                     Some(e)
-                } else if tag == "XpanderFilter" {
-                    None
                 } else if let Some(e) = models::UviModule::load(node, &mut self.notes)? {
                     Some(e)
                 } else if tag == "FeedbackMachine" {
@@ -822,6 +996,17 @@ impl<L: Library> Translator<'_, '_, L> {
 
     /// A Convolver's or SampledReverb's response, `None` (reported) when missing.
     fn impulse(&mut self, node: Node) -> Result<Option<u16>, String> {
+        self.impulse_with_opts(node, false)
+    }
+
+    /// Builds an [`ir::Impulse`] for `Convolver`/`SampledReverb`. When `skip_tone_width`
+    /// is true (live companion EQ/Matrix slots are wired on the bus), omits static `cuts`
+    /// and `mix` so damping and width are not double-applied.
+    fn impulse_with_opts(
+        &mut self,
+        node: Node,
+        skip_tone_width: bool,
+    ) -> Result<Option<u16>, String> {
         let path = node.attribute("SamplePath").unwrap_or_default();
         let sample = match self.sample(path) {
             Ok(s) => s,
@@ -836,20 +1021,29 @@ impl<L: Library> Translator<'_, '_, L> {
         };
         let reverb = node.has_tag_name("SampledReverb");
         let (time, width, predelay_ms, cuts) = if reverb {
-            let damp_lo = num(node, "DampingLow", 0.0)?.clamp(0.0, 1.0) as f32;
-            let damp_hi = num(node, "DampingHigh", 0.0)?.clamp(0.0, 1.0) as f32;
-            let cuts = (damp_lo > 0.0 || damp_hi > 0.0).then(|| {
-                let lo_hz = 20.0 * 100.0_f32.powf(damp_lo);
-                let hi_hz = 20_000.0 * 0.025_f32.powf(damp_hi);
-                ir::ImpulseCuts {
-                    early: [20.0, 20_000.0],
-                    late: [lo_hz.clamp(20.0, 2000.0), hi_hz.clamp(500.0, 20_000.0)],
-                    crossover: None,
-                }
-            });
+            let cuts = if skip_tone_width {
+                None
+            } else {
+                let damp_lo = num(node, "DampingLow", 0.0)?.clamp(0.0, 1.0) as f32;
+                let damp_hi = num(node, "DampingHigh", 0.0)?.clamp(0.0, 1.0) as f32;
+                (damp_lo > 0.0 || damp_hi > 0.0).then(|| {
+                    let lo_hz = 20.0 * 100.0_f32.powf(damp_lo);
+                    let hi_hz = 20_000.0 * 0.025_f32.powf(damp_hi);
+                    ir::ImpulseCuts {
+                        early: [20.0, 20_000.0],
+                        late: [lo_hz.clamp(20.0, 2000.0), hi_hz.clamp(500.0, 20_000.0)],
+                        crossover: None,
+                    }
+                })
+            };
+            let width = if skip_tone_width {
+                0.0
+            } else {
+                num(node, "Width", 0.0)?.clamp(-1.0, 1.0) as f32
+            };
             (
                 num(node, "Time", 1.0)?.clamp(0.0, 1.0) as f32,
-                num(node, "Width", 0.0)?.clamp(-1.0, 1.0) as f32,
+                width,
                 num(node, "PreDelay", 0.0)?.max(0.0) as f32,
                 cuts,
             )
@@ -967,10 +1161,7 @@ const POWER: ir::Normalize = ir::Normalize {
 
 /// A sampled reverb's `Width` (-1..1) on a stereo response.
 fn widen(w: f32) -> [[f32; 2]; 2] {
-    let (c, d) = (-w, 2.0 + w);
-    let n = c.hypot(d).recip();
-    let (c, d) = (c * n, d * n);
-    [[d, c], [c * d, d + c * c]]
+    models::sampled_reverb_widen(w)
 }
 
 const SILENT: f32 = -200.0;

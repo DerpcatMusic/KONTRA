@@ -39,6 +39,16 @@ pub fn build_effect_by_type(effect_type: &str) -> Option<(ir::Effect, Option<ir:
         .copied()
         .find(|m| m.tag.eq_ignore_ascii_case(effect_type))?;
     if m.attrs.is_empty() {
+        if m.tag == "ParametricEQ" {
+            let defaults = [
+                0.0, 0.0, 80.0, 0.0, 1.0, 0.0, 200.0, 0.0, 1.0, 0.0, 500.0, 0.0, 1.0, 0.0, 1000.0,
+                0.0, 1.0,
+            ];
+            return Some((
+                m.build_fresh(&defaults)?,
+                Some(m.knob_model(defaults.len(), &defaults)),
+            ));
+        }
         return m.build_fresh(&[0.0; 17]).map(|e| (e, None));
     }
     let defaults: Vec<f32> = m.attrs.iter().map(|a| a.default).collect();

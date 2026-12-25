@@ -26,77 +26,44 @@ use super::{Attr, DELAY_BASE, DUAL_DELAY_MAX_S, UviModule, eff, ids, num};
 /// DualDelay: `[DelayTime, HighCut, LowCut, ModRate, Mix, Feedback, FeedbackRatio,
 /// InputWidth, InputRotation, Rotation, OutputWidth, OutputRotation, SyncToHost,
 /// PeakFreq, PeakGain, PeakQ, ModDepth, ModChannelOffset, DelayRatio, Interpolation]`.
+#[rustfmt::skip]
 pub static DUAL_DELAY: UviModule = UviModule {
-    id: ids::DUAL_DELAY,
-    tag: "DualDelay",
+    id: ids::DUAL_DELAY, tag: "DualDelay", report: dual_delay_report,
     attrs: &[
-        Attr::num("DelayTime", 0.5),
-        Attr::num("HighCut", 20_000.0),
-        Attr::num("LowCut", 0.0),
-        Attr::num("ModRate", 1.0),
-        Attr::num("Mix", 1.0),
-        Attr::num("Feedback", 0.3),
-        Attr::num("FeedbackRatio", 0.0),
-        Attr::num("InputWidth", 1.0),
-        Attr::num("InputRotation", 0.0),
-        Attr::num("Rotation", 0.0),
-        Attr::num("OutputWidth", 1.0),
-        Attr::num("OutputRotation", 0.0),
-        Attr::flag("SyncToHost"),
-        Attr::num("PeakFreq", 1000.0),
-        Attr::num("PeakGain", 0.0),
-        Attr::num("PeakQ", 1.0),
-        Attr::num("ModDepth", 0.0),
-        Attr::num("ModChannelOffset", 0.0),
-        Attr::num("DelayRatio", 0.0),
-        Attr::num("Interpolation", 1.0),
+        Attr::num("DelayTime", 0.5), Attr::num("HighCut", 20_000.0), Attr::num("LowCut", 0.0), Attr::num("ModRate", 1.0),
+        Attr::num("Mix", 1.0), Attr::num("Feedback", 0.3), Attr::num("FeedbackRatio", 0.0), Attr::num("InputWidth", 1.0),
+        Attr::num("InputRotation", 0.0), Attr::num("Rotation", 0.0), Attr::num("OutputWidth", 1.0), Attr::num("OutputRotation", 0.0),
+        Attr::flag("SyncToHost"), Attr::num("PeakFreq", 1000.0), Attr::num("PeakGain", 0.0), Attr::num("PeakQ", 1.0),
+        Attr::num("ModDepth", 0.0), Attr::num("ModChannelOffset", 0.0), Attr::num("DelayRatio", 0.0), Attr::num("Interpolation", 1.0),
     ],
-    report: dual_delay_report,
     build_effect: |p, current| {
-        #[rustfmt::skip]
-        let [time, high_cut, low_cut, mod_rate, mix, feedback, ratio, in_width, in_rot, rot_deg, out_width, out_rot, synced, _peak_freq, _peak_gain, _peak_q, mod_depth, mod_offset, _delay_ratio, _interp] = *p else { return None };
-        let rot = |rad: f32| -> ir::Matrix {
-            let (s, c) = rad.sin_cos();
-            [[c, -s], [s, c]]
-        };
-        let wid = |w: f32| -> ir::Matrix {
-            let (same, other) = ((1.0 + w) / 2.0, (1.0 - w) / 2.0);
-            [[same, other], [other, same]]
-        };
-        let mul = |a: ir::Matrix, [[b00, b01], [b10, b11]]: ir::Matrix| -> ir::Matrix {
-            a.map(|[x, y]| [x * b00 + y * b10, x * b01 + y * b11])
-        };
+        let [time, high_cut, low_cut, mod_rate, mix, feedback, ratio, in_width, in_rot, rot_deg, out_width, out_rot, synced, peak_freq, peak_gain, peak_q, mod_depth, mod_offset, delay_ratio, _interp] = *p else { return None };
+        let rot = |rad: f32| -> ir::Matrix { let (s, c) = rad.sin_cos(); [[c, -s], [s, c]] };
+        let wid = |w: f32| -> ir::Matrix { let (a, b) = ((1.0 + w) / 2.0, (1.0 - w) / 2.0); [[a, b], [b, a]] };
+        let mul = |a: ir::Matrix, [[b00, b01], [b10, b11]]: ir::Matrix| a.map(|[x, y]| [x * b00 + y * b10, x * b01 + y * b11]);
         let ratio = ratio.clamp(-1.0, 1.0);
-        let [fb0, fb1] = if ratio <= 0.0 {
-            [(1.0 + ratio) * feedback, feedback]
-        } else {
-            [feedback, (1.0 - ratio) * feedback]
-        };
+        let [fb0, fb1] = if ratio <= 0.0 { [(1.0 + ratio) * feedback, feedback] } else { [feedback, (1.0 - ratio) * feedback] };
         let quarter = FRAC_PI_4 as f32;
-        let input = mul(rot(in_rot * quarter), wid(in_width));
-        let output = mul(wid(out_width), rot(out_rot * quarter));
-        let fb_rot = rot(rot_deg.to_radians());
+        let (input, output, fb_rot) = (mul(rot(in_rot * quarter), wid(in_width)), mul(wid(out_width), rot(out_rot * quarter)), rot(rot_deg.to_radians()));
         let scale = |[top, bottom]: ir::Matrix| [top.map(|x| x * fb0), bottom.map(|x| x * fb1)];
-        let time = f64::from(time).max(0.0);
-        let mix = mix.clamp(0.0, 1.0);
-        let phase = if mod_depth > 0.0 {
-            mod_offset.clamp(0.0, 1.0) * 0.5
+        let (time, mix, dr) = (f64::from(time).max(0.0), mix.clamp(0.0, 1.0), delay_ratio.clamp(-1.0, 1.0));
+        // DelayRatio (-1..=1) scales L (<0) or R (>0) relative to `time` (`L = base - spread`, `R = base + spread`).
+        let (delay_time, spread_ms) = if synced > 0.5 {
+            let beats = time as f32;
+            (ir::DelayTime::Beats(beats * (1.0 - 0.5 * dr.abs())), -0.5 * dr * (beats * 500.0))
         } else {
-            0.0
+            let base_ms = (time.min(DUAL_DELAY_MAX_S) * 1000.0) as f32;
+            (ir::DelayTime::Ms(base_ms * (1.0 - 0.5 * dr.abs())), -0.5 * dr * base_ms)
         };
+        let depth_ms = mod_depth.clamp(0.0, 1.0) * 10.0;
+        let phase = if mod_depth > 0.0 { mod_offset.clamp(0.0, 1.0) * 0.5 } else { 0.0 };
+        let high_shelf = (peak_gain.abs() > 1e-4).then(|| ir::Bell {
+            shape: ir::Shape::Peak, hz: peak_freq.clamp(20.0, 20_000.0), q: peak_q.clamp(0.1, 10.0), gain_db: peak_gain.clamp(-24.0, 24.0),
+        });
         let delay = ir::Delay {
-            time: if synced > 0.5 {
-                ir::DelayTime::Beats(time as f32)
-            } else {
-                ir::DelayTime::Ms((time.min(DUAL_DELAY_MAX_S) * 1000.0) as f32)
-            },
-            input: scale(input),
-            feedback: scale(fb_rot),
-            output,
-            damping_hz: high_cut,
-            low_cut_hz: low_cut.max(0.0),
-            rate: ir::Rate::Hz(mod_rate),
-            phase,
+            time: delay_time, depth_ms, input: scale(input), feedback: scale(fb_rot), output,
+            damping_hz: high_cut, low_cut_hz: low_cut.max(0.0), high_shelf, spread_ms,
+            rate: ir::Rate::Hz(mod_rate), phase,
             ..DELAY_BASE
         };
         Some(eff(
@@ -108,18 +75,10 @@ pub static DUAL_DELAY: UviModule = UviModule {
     },
 };
 
-/// Parameters every corpus program leaves at rest (`DelayRatio`, `ModDepth`,
-/// `PeakGain`) and non-linear `Interpolation` are reported when set.
+/// Non-linear `Interpolation` modes (other than 1) are reported when set.
 fn dual_delay_report(node: Node, notes: &mut Notes) -> Result<(), String> {
-    for (name, rest) in [
-        ("DelayRatio", 0.0),
-        ("ModDepth", 0.0),
-        ("PeakGain", 0.0),
-        ("Interpolation", 1.0),
-    ] {
-        if num(node, name, rest)? != rest {
-            notes.add(ir::Impact::Audible, &format!("dual delay {name}"), "");
-        }
+    if num(node, "Interpolation", 1.0)? != 1.0 {
+        notes.add(ir::Impact::Audible, "dual delay Interpolation", "");
     }
     Ok(())
 }
@@ -206,8 +165,9 @@ mod tests {
             panic!("{mod_e:?}")
         };
         assert!((mod_d.phase - 0.5).abs() < 1e-6, "{}", mod_d.phase);
+        assert!((mod_d.depth_ms - 5.0).abs() < 1e-6, "{}", mod_d.depth_ms);
         let diags = mod_notes.finish();
-        assert!(diags.iter().any(|d| d.feature == "dual delay ModDepth"));
+        assert!(!diags.iter().any(|d| d.feature == "dual delay ModDepth"));
         assert!(
             diags
                 .iter()
