@@ -16,9 +16,9 @@ mod callbacks {
     use kontra_stream::{BlobKey, MemSource, Store, StoreConfig};
 
     use super::support::{
-        MONO_F32 as FMT, RATE, dc_zone as zone, engine_level as level, ksp_engine as engine,
-        ksp_engine_plan, ksp_engine_with_files as engine_with_files, timed_cc as cc,
-        timed_off as off, timed_on as on,
+        MONO_F32 as FMT, RATE, dc_zone as zone, dc_zone_tagged, engine_level as level,
+        ksp_engine as engine, ksp_engine_plan, ksp_engine_with_files as engine_with_files,
+        timed_cc as cc, timed_off as off, timed_on as on,
     };
 
     /// The events sent in each block of one case.
@@ -164,9 +164,9 @@ mod callbacks {
             end if
         end on";
 
-    /// `zone` played through `sources`, one script slot each.
-    fn scripted(store: &Store, zone: Zone, sources: &[&str]) -> Engine {
-        let mut plan = Plan::new(vec![zone], 16);
+    /// `zones` played through `sources`, one script slot each.
+    fn scripted(store: &Store, zones: Vec<Zone>, sources: &[&str]) -> Engine {
+        let mut plan = Plan::new(zones, 16);
         for g in &mut plan.groups {
             g.mods.clear();
         }
@@ -186,7 +186,7 @@ mod callbacks {
         z.keys = 72..=72;
         let mut e = scripted(
             &store,
-            z,
+            vec![z],
             &[
                 "on note
             ignore_event($EVENT_ID)
@@ -203,6 +203,76 @@ mod callbacks {
         assert_eq!(e.last_message(), "released");
         assert_eq!(e.active_voices(), 0);
     }
+    /// The ignored child of a note with no set length waits as long as that one
+    /// sounds: `end` is what its script does at key-up; its sample is short.
+    fn child_of_untimed(end: &str) -> (Engine, usize) {
+        let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+        let mut parent = dc_zone_tagged(&mut store, "short", 0.5, 0, 12_000);
+        (parent.keys, parent.root) = (84..=84, 84);
+        let mut own = zone(&mut store, 0.5, 0);
+        (own.keys, own.root) = (72..=72, 72);
+        let first = format!(
+            "on init
+            declare $parent
+        end on
+        on note
+            ignore_event($EVENT_ID)
+            $parent := play_note(84, $EVENT_VELOCITY, 0, 0)
+        end on
+        on release
+            {end}
+        end on"
+        );
+        let mut e = scripted(
+            &store,
+            vec![parent, own],
+            &[
+                &first,
+                "on note
+            if ($EVENT_NOTE = 84)
+                play_note(72, $EVENT_VELOCITY, 0, -1)
+            end if
+        end on",
+                "on init
+            declare $own
+        end on
+        on note
+            if ($EVENT_NOTE = 72)
+                ignore_event($EVENT_ID)
+                $own := play_note(72, $EVENT_VELOCITY, 0, 0)
+            end if
+        end on
+        on release
+            if ($EVENT_NOTE = 72)
+                message(\"released\")
+                note_off($own)
+            end if
+        end on",
+            ],
+        );
+        assert!((level(&mut e, &[on(60)]) - 1.0).abs() < 1e-3);
+        assert!((level(&mut e, &[]) - 1.0).abs() < 1e-3);
+        let mut ended = 0;
+        for events in [&[off(60)][..], &[], &[]] {
+            level(&mut e, events);
+            ended += e.ended().len();
+        }
+        (e, ended)
+    }
+    #[test]
+    fn an_ignored_child_hears_its_untimed_parents_note_off() {
+        let (e, _) = child_of_untimed("note_off($parent)");
+        assert_eq!(e.last_message(), "released");
+        assert_eq!(e.active_voices(), 0);
+    }
+    #[test]
+    fn an_ignored_child_goes_with_a_parent_that_fell_silent() {
+        let (e, ended) = child_of_untimed("");
+        assert_eq!(e.last_message(), "");
+        assert_eq!(e.active_voices(), 1);
+        // The key's note, the parent and the child; only `$own` is left.
+        assert_eq!(ended, 3);
+    }
     /// An arpeggiator's timed note, ignored by the script after it: its length
     /// still ends in `on release`, with the key down.
     #[test]
@@ -212,7 +282,7 @@ mod callbacks {
         z.keys = 72..=72;
         let mut e = scripted(
             &store,
-            z,
+            vec![z],
             &[
                 "on note
             ignore_event($EVENT_ID)
