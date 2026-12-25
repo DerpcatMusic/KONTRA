@@ -1,25 +1,22 @@
-//! A part's KODA-style Performance & Sound Stage: studio stage header,
-//! clickable keyswitches/articulations deck, live performance macro dials,
-//! draggable AHDSR amplitude envelope & filter/EQ response (or active FX
-//! chain + quick-insert tone chips), plus interactive zone keybar & mod badges.
+//! A part's `Sound` tab: one flush panel split by hairlines. Keyswitches beside macros, the
+//! group's envelope beside its effects or filter response, and the zone map at the foot.
 
 use std::collections::BTreeSet;
 
 use kontra_design::{
-    ScalarVal, ZoneBox, a11y_button, a11y_role, activated, mapping_grid, pointer_local, sound_graph,
+    ZoneBox, a11y_button, a11y_role, activated, mapping_grid, pointer_local, sound_graph, tally,
 };
 use kontra_protocol::edit::{EditOp, EditScope, EditorRack};
 use morf::prelude::*;
-use morf_kit::container::{bar, block_of, card, group, strip, strip_nowrap, well};
-use morf_kit::{AxisScale, Face, Role, Skin, Tokens, Tone, Type, dot, label, plate};
-use morf_kit_controls::{Variant, button as kit_button, knob as kit_knob};
+use morf_kit::container::strip_nowrap;
+use morf_kit::{AxisScale, Role, Tokens, Tone, Type, dot, label, plate, rule};
+use morf_kit_controls::{Variant, button as kit_button};
 
+use super::editor::{cell_grid, columns, kit_bar, kit_bar_tapered, line, plane, stacked, title};
 use super::{Action, Part, View};
 use crate::keyboard::note_name;
-use crate::kit::{
-    Icon, dim, dim_body, hhair, hstrip, htight, icon_button, latch, section, txt, vhair, vtight,
-};
-use crate::theme::{CONTROL, MARK, SPACE, TEXT, TIGHT, part_color};
+use crate::kit::{Icon, dim, hhair, htight, icon_button, latch, txt};
+use crate::theme::{CONTROL, HAIR, MARK, SPACE, part_color};
 
 /// A group's sound as the engine plays it.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -83,6 +80,9 @@ pub enum Lower {
     Modulation,
     Effects,
 }
+
+/// Graph height: the five envelope bars beside it, and the hairlines between them.
+const GRAPH: f32 = CONTROL * 5. + HAIR * 4.;
 
 const ENVELOPE: usize = 0;
 const RESPONSE: usize = 1;
@@ -263,50 +263,7 @@ fn sound_macro_tx_id(part: usize, macro_idx: usize) -> u64 {
     ((part as u64 + 1) << 48) | (21u64 << 32) | ((macro_idx as u64) & 0xFFFF)
 }
 
-fn short_target_label(target_id: &str) -> String {
-    let trimmed = target_id
-        .trim_start_matches("editor:")
-        .trim_start_matches("group.0.")
-        .trim_start_matches("inst.")
-        .trim_start_matches("instrument.");
-    if trimmed.contains("cutoff") {
-        "Filter Cutoff".to_owned()
-    } else if trimmed.contains("volume") {
-        "Volume".to_owned()
-    } else if trimmed.contains("lfo") && trimmed.contains("depth") {
-        "LFO Depth".to_owned()
-    } else if trimmed.contains("send") {
-        "FX Send".to_owned()
-    } else if trimmed.contains("pan") {
-        "Pan".to_owned()
-    } else if trimmed.contains("tune") {
-        "Tune".to_owned()
-    } else if trimmed.is_empty() {
-        "Unbound".to_owned()
-    } else {
-        trimmed.replace('.', " · ")
-    }
-}
-
-fn format_ram_compact(bytes: u64) -> String {
-    const MIB: f64 = 1024.0 * 1024.0;
-    const GIB: f64 = MIB * 1024.0;
-    let b = bytes as f64;
-    if b >= GIB {
-        format!("{:.1} GB", b / GIB)
-    } else if b >= MIB {
-        format!("{:.0} MB", b / MIB)
-    } else {
-        format!("{} KB", (bytes / 1024).max(1))
-    }
-}
-
 fn keyswitch_deck(ui: &mut Ui, t: &Tokens, p: &mut Part, n: usize, out: &mut Vec<Action>) -> El {
-    let active_name = p
-        .articulations
-        .get(p.articulation)
-        .map_or("None", |(name, _)| name.as_str())
-        .to_owned();
     let mut picked = None;
     let mut chips: Vec<El> = Vec::with_capacity(p.articulations.len());
     for a in 0..p.articulations.len() {
@@ -318,59 +275,41 @@ fn keyswitch_deck(ui: &mut Ui, t: &Tokens, p: &mut Part, n: usize, out: &mut Vec
         if activated(ui, &id) {
             picked = Some(a);
         }
-        let stripe = plate(part_color(a), []).w(MARK).h(CONTROL * 0.8).shrink(0);
-        let title_el = label(t, name.as_str())
-            .ty(Type::Label)
-            .tone(if selected { Tone::Ink } else { Tone::Dim })
-            .el()
-            .lines(1)
-            .min_w(0);
-        let mut cells = vec![stripe, title_el];
+        let ink = if selected { Tone::Ink } else { Tone::Dim };
+        let mut cells = vec![
+            plate(part_color(a), []).w(MARK).h(CONTROL).shrink(0),
+            label(t, name.as_str())
+                .ty(Type::Label)
+                .tone(ink)
+                .el()
+                .lines(1)
+                .min_w(0),
+            spacer(),
+        ];
         if let Some(ks) = key {
-            cells.push(
-                label(t, note_name(*ks))
-                    .ty(Type::Caption)
-                    .face(Face::Mono)
-                    .tone(if selected { Tone::Accent } else { Tone::Dim })
-                    .el()
-                    .shrink(0),
-            );
+            cells.push(tally(note_name(*ks), "C0", ink));
         }
-        let body = strip_nowrap(t, cells).pad((TIGHT * 0.5, TIGHT));
-        chips.push(
-            Skin::new(if selected { Role::Control } else { Role::Inset })
-                .apply(t, body)
-                .control(a11y_button(format!("Select articulation {name}")))
-                .tip(match key {
-                    Some(ks) => format!("{name} (Keyswitch {})", note_name(*ks)),
-                    None => name.clone(),
-                })
-                .id(id),
-        );
+        let body = strip_nowrap(t, cells)
+            .pad((0., SPACE, 0., 0.))
+            .control(a11y_button(name.clone()))
+            .tip(name.clone())
+            .id(id);
+        chips.push(if selected {
+            plane(t, Role::Control, body)
+        } else {
+            body
+        });
     }
     if let Some(a) = picked {
         p.articulation = a;
         out.push(Action::Articulation(n, a));
     }
 
-    card(
-        t,
-        [
-            bar(
-                t,
-                [label(t, "Keyswitches & Articulations")
-                    .ty(Type::Label)
-                    .tone(Tone::Ink)
-                    .el()],
-                [label(t, active_name)
-                    .ty(Type::Caption)
-                    .face(Face::Mono)
-                    .tone(Tone::Accent)
-                    .el()],
-            ),
-            strip(t, chips),
-        ],
-    )
+    stacked([
+        line(t, [title(t, "Keyswitches")], []),
+        rule(t),
+        cell_grid(t, chips, 3),
+    ])
 }
 
 fn macro_performance_deck(
@@ -384,22 +323,22 @@ fn macro_performance_deck(
     if macros.is_empty() {
         return None;
     }
-    let count = macros.len();
-    let mut dials: Vec<El> = Vec::with_capacity(count);
+    let mut bars: Vec<El> = Vec::with_capacity(macros.len());
     for m in &macros {
         let pct_text = format!("{:.0}%", m.value * 100.0);
-        let mut val = ScalarVal::new(
+        let (el, value, changed) = kit_bar(
+            ui,
+            t,
             format!("part-{n}-stage-macro-{}", m.index),
             &m.name,
             f64::from(m.value),
-            0.0,
-            1.0,
-            f64::from(m.default_value),
+            (0.0, 1.0, f64::from(m.default_value)),
             &pct_text,
+            None,
         );
-        let knob_el = kit_knob(ui, t, &mut val).el();
-        if val.changed {
-            let next = val.value as f32;
+        bars.push(el);
+        if changed {
+            let next = value as f32;
             if let Some(ed) = p.editor.as_mut()
                 && let Some(slot) = ed.macros.iter_mut().find(|item| item.index == m.index)
             {
@@ -414,46 +353,16 @@ fn macro_performance_deck(
                 },
             });
         }
-        let target_text = m
-            .bindings
-            .first()
-            .map_or_else(|| "Macro".to_owned(), |b| short_target_label(&b.target_id));
-        let cell = block_of(
-            t,
-            [
-                knob_el,
-                label(t, target_text)
-                    .ty(Type::Caption)
-                    .face(Face::Mono)
-                    .tone(Tone::Dim)
-                    .el()
-                    .lines(1),
-            ],
-        )
-        .align(Align::Center);
-        dials.push(Skin::new(Role::Inset).apply(t, cell.pad(TIGHT)));
     }
-    Some(card(
-        t,
-        [
-            bar(
-                t,
-                [label(t, "Performance Macros")
-                    .ty(Type::Label)
-                    .tone(Tone::Ink)
-                    .el()],
-                [label(t, format!("{count} live"))
-                    .ty(Type::Caption)
-                    .face(Face::Mono)
-                    .tone(Tone::Dim)
-                    .el()],
-            ),
-            strip(t, dials),
-        ],
-    ))
+    Some(stacked([
+        line(t, [title(t, "Macros")], []),
+        rule(t),
+        cell_grid(t, bars, 2),
+    ]))
 }
 
-fn active_fx_stage_panel(
+/// The effects this group plays through, and quick inserts.
+fn effects_panel(
     ui: &mut Ui,
     t: &Tokens,
     p: &Part,
@@ -462,255 +371,97 @@ fn active_fx_stage_panel(
     g: usize,
     out: &mut Vec<Action>,
 ) -> El {
-    // Collect primary active FX from EditorSnapshot (deduplicated & capped to 6 chips so
-    // the Tone stage stays balanced alongside the AHDSR envelope) and Sound::effects.
-    let mut fx_badges: Vec<El> = Vec::new();
-    let mut next_group_slot: u8 = 0;
-    let mut extra_fx: usize = 0;
-
-    if let Some(ed) = p.editor.as_ref() {
-        let mut seen: BTreeSet<(String, &'static str)> = BTreeSet::new();
-        for fx in &ed.effects {
-            if fx.empty || fx.kind.is_empty() {
-                continue;
-            }
-            if fx.rack == EditorRack::Group(g) {
-                next_group_slot = next_group_slot.max(fx.slot.saturating_add(1));
-            }
-            let rack_tag = match fx.rack {
-                EditorRack::Group(gi) if gi == g => "Grp",
-                EditorRack::Group(_) => continue,
-                EditorRack::Inserts => "Ins",
-                EditorRack::Sends => "Send",
-                EditorRack::Main => "Main",
-                EditorRack::Bus(_) => "Bus",
-            };
-            if !seen.insert((fx.kind.clone(), rack_tag)) {
-                continue;
-            }
-            if fx_badges.len() >= 6 {
-                extra_fx += 1;
-                continue;
-            }
-            let badge_body = strip_nowrap(
-                t,
-                [
-                    dot(t, if fx.bypassed { Tone::Dim } else { Tone::Accent }),
-                    label(t, fx.kind.as_str())
-                        .ty(Type::Caption)
-                        .tone(if fx.bypassed { Tone::Dim } else { Tone::Ink })
-                        .el()
-                        .lines(1),
-                    label(t, rack_tag)
-                        .ty(Type::Caption)
-                        .face(Face::Mono)
-                        .tone(Tone::Dim)
-                        .el(),
-                ],
-            )
-            .pad((TIGHT * 0.45, TIGHT));
-            fx_badges.push(Skin::new(Role::Group).apply(t, badge_body).shrink(0));
+    let cell = |kind: &str, rack: &str, bypassed: bool| {
+        strip_nowrap(
+            t,
+            [
+                dot(
+                    t,
+                    if bypassed {
+                        Tone::Hairline
+                    } else {
+                        Tone::Success
+                    },
+                ),
+                label(t, kind)
+                    .ty(Type::Caption)
+                    .tone(if bypassed { Tone::Dim } else { Tone::Ink })
+                    .el()
+                    .lines(1)
+                    .min_w(0),
+                spacer(),
+                dim(rack).shrink(0),
+            ],
+        )
+        .pad((SPACE, 0.))
+    };
+    let mut cells: Vec<El> = Vec::new();
+    let mut next_slot: u8 = 0;
+    let mut seen: BTreeSet<(&str, &str)> = BTreeSet::new();
+    for fx in p.editor.iter().flat_map(|ed| &ed.effects) {
+        if fx.empty || fx.kind.is_empty() {
+            continue;
         }
-        if extra_fx > 0 {
-            fx_badges.push(
-                Skin::new(Role::Group)
-                    .apply(
-                        t,
-                        row![
-                            label(t, format!("+{extra_fx} more"))
-                                .ty(Type::Caption)
-                                .face(Face::Mono)
-                                .tone(Tone::Dim)
-                                .el()
-                        ]
-                        .pad((TIGHT * 0.45, TIGHT)),
-                    )
-                    .shrink(0),
-            );
+        let rack = match fx.rack {
+            EditorRack::Group(of) if of == g => {
+                next_slot = next_slot.max(fx.slot.saturating_add(1));
+                "Group"
+            }
+            EditorRack::Group(_) => continue,
+            EditorRack::Inserts => "Insert",
+            EditorRack::Sends => "Send",
+            EditorRack::Main => "Main",
+            EditorRack::Bus(_) => "Bus",
+        };
+        if seen.insert((fx.kind.as_str(), rack)) {
+            cells.push(cell(&fx.kind, rack, fx.bypassed));
         }
     }
-
-    if fx_badges.is_empty() {
-        for (i, fx_name) in s.effects.iter().enumerate() {
-            next_group_slot = u8::try_from(i + 1).unwrap_or(u8::MAX);
-            let badge_body = strip_nowrap(
-                t,
-                [
-                    dot(t, Tone::Accent),
-                    label(t, fx_name.as_str())
-                        .ty(Type::Caption)
-                        .tone(Tone::Ink)
-                        .el()
-                        .lines(1),
-                ],
-            )
-            .pad((TIGHT * 0.45, TIGHT));
-            fx_badges.push(Skin::new(Role::Group).apply(t, badge_body).shrink(0));
-        }
+    if cells.is_empty() {
+        next_slot = u8::try_from(s.effects.len()).unwrap_or(u8::MAX);
+        cells.extend(s.effects.iter().map(|kind| cell(kind, "Group", false)));
     }
 
-    // Quick-insert Filter / EQ / Reverb chips (real EditOp::InsertEffect!)
-    let part_u8 = u8::try_from(n).unwrap_or(0);
-    let insert_scope = EditScope::Group {
-        part: part_u8,
+    let scope = EditScope::Group {
+        part: u8::try_from(n).unwrap_or(0),
         group: g,
     };
-    let quick_fx = [
+    let quick = [
         ("filter", "+ Filter", "LP Filter"),
         ("eq", "+ EQ", "Solid EQ"),
         ("reverb", "+ Reverb", "Convolution Reverb"),
-    ];
-    let mut quick_chips: Vec<El> = Vec::with_capacity(quick_fx.len());
-    for (slug, btn_label, kind_name) in quick_fx {
-        let btn = kit_button(ui, t, format!("part-{n}-stage-add-fx-{slug}"), btn_label)
-            .label(btn_label)
-            .variant(Variant::Soft)
+    ]
+    .map(|(slug, name, kind)| {
+        let btn = kit_button(ui, t, format!("part-{n}-stage-add-fx-{slug}"), name)
+            .label(name)
+            .variant(Variant::Ghost)
             .tone(Tone::Ink);
         if btn.clicked() {
             out.push(Action::Edit {
                 part: n,
                 tx_id: 0,
                 op: EditOp::InsertEffect {
-                    scope: insert_scope,
-                    slot: next_group_slot.min(7),
-                    effect_kind: kind_name.to_owned(),
+                    scope,
+                    slot: next_slot.min(7),
+                    effect_kind: kind.to_owned(),
                 },
             });
         }
-        quick_chips.push(btn.el().shrink(0));
-    }
-
-    // Sample Map & Engine summary pills
-    let total_zones = p
-        .editor
-        .as_ref()
-        .map_or(p.zones.len(), |e| e.zones.len().max(p.zones.len()));
-    let (key_lo, key_hi, vel_layers) = sample_map_summary(p);
-    let key_span = if key_lo <= key_hi {
-        format!("{} – {}", note_name(key_lo), note_name(key_hi))
-    } else {
-        "Full range".to_owned()
-    };
-    let mut stat_pills = vec![
-        summary_pill(t, "Groups", &p.groups.len().max(p.sounds.len()).to_string()),
-        summary_pill(t, "Zones", &total_zones.to_string()),
-        summary_pill(t, "Range", &key_span),
-        summary_pill(t, "Vel Layers", &vel_layers.max(1).to_string()),
-    ];
-    if let Some(ed) = p.editor.as_ref()
-        && ed.ram_bytes > 0
-    {
-        stat_pills.push(summary_pill(t, "Memory", &format_ram_compact(ed.ram_bytes)));
-    }
-
-    let fx_section = if fx_badges.is_empty() {
-        well(
-            t,
-            [label(
-                t,
-                "Clean signal path — insert a Filter, EQ, or Reverb below to shape tone.",
-            )
-            .ty(Type::Caption)
-            .tone(Tone::Dim)
-            .el()],
-        )
-    } else {
-        well(t, [strip(t, fx_badges)])
-    };
-
-    card(
-        t,
-        [
-            bar(
-                t,
-                [label(t, "Active FX & Tone Chain")
-                    .ty(Type::Label)
-                    .tone(Tone::Ink)
-                    .el()],
-                [strip_nowrap(t, quick_chips)],
-            ),
-            fx_section,
-            strip(t, stat_pills),
-        ],
-    )
-}
-
-fn summary_pill(t: &Tokens, caption: &str, value: &str) -> El {
-    Skin::new(Role::Inset)
-        .apply(
-            t,
-            strip_nowrap(
-                t,
-                [
-                    label(t, caption)
-                        .ty(Type::Caption)
-                        .tone(Tone::Dim)
-                        .el()
-                        .lines(1)
-                        .shrink(0),
-                    label(t, value)
-                        .ty(Type::Caption)
-                        .face(Face::Mono)
-                        .tone(Tone::Ink)
-                        .el()
-                        .lines(1)
-                        .shrink(0),
-                ],
-            )
-            .pad((TIGHT * 0.4, TIGHT)),
-        )
-        .shrink(0)
-}
-
-fn sample_map_summary(p: &Part) -> (u8, u8, usize) {
-    let mut lo = u8::MAX;
-    let mut hi = 0u8;
-    let mut vel_bands: BTreeSet<(u8, u8)> = BTreeSet::new();
-    if let Some(ed) = p.editor.as_ref()
-        && !ed.zones.is_empty()
-    {
-        for z in &ed.zones {
-            lo = lo.min(z.key_lo);
-            hi = hi.max(z.key_hi);
-            vel_bands.insert((z.vel_lo, z.vel_hi));
-        }
-    } else {
-        for z in &p.zones {
-            lo = lo.min(z.keys.0);
-            hi = hi.max(z.keys.1);
-            vel_bands.insert(z.velocities);
-        }
-    }
-    if lo > hi
-        && let Some(&(klo, khi)) = p.keys.first()
-    {
-        lo = klo;
-        hi = khi;
-    }
-    (lo, hi, vel_bands.len())
+        btn.el().shrink(0)
+    });
+    stacked([
+        line(t, [title(t, "Effects")], [hhair(quick)]),
+        rule(t),
+        cell_grid(t, cells, 3),
+    ])
 }
 
 #[allow(clippy::too_many_lines)]
 pub(super) fn view(ui: &mut Ui, p: &mut Part, n: usize, v: &mut View, out: &mut Vec<Action>) -> El {
     let t = kontra_design::kit();
     if p.sounds.is_empty() {
-        return group(
-            &t,
-            [
-                super::part::stage_header(ui, p, n, out),
-                card(
-                    &t,
-                    [
-                        section("Sound"),
-                        dim_body("This instrument has no groups to edit."),
-                    ],
-                ),
-            ],
-        )
-        .w(Len::Pct(100.));
+        return plane(&t, Role::Group, line(&t, [title(&t, "No groups")], []));
     }
-
-    let stage_head = super::part::stage_header(ui, p, n, out);
 
     let count = p.sounds.len();
     let g = v.sound_group.min(count - 1);
@@ -739,14 +490,14 @@ pub(super) fn view(ui: &mut Ui, p: &mut Part, n: usize, v: &mut View, out: &mut 
     let all = latch(
         ui,
         format!("part-{n}-sound-all"),
-        "All groups",
+        "All",
         "Edits set every group",
         !v.sound_one,
     );
     let one = latch(
         ui,
         format!("part-{n}-sound-one"),
-        "This group",
+        "One",
         "Edits set this group alone",
         v.sound_one,
     );
@@ -758,36 +509,29 @@ pub(super) fn view(ui: &mut Ui, p: &mut Part, n: usize, v: &mut View, out: &mut 
         .get(g)
         .cloned()
         .unwrap_or_else(|| format!("Group {}", g + 1));
-    let group_bar = bar(
+    let group_line = line(
         &t,
-        [strip_nowrap(
-            &t,
-            [
-                htight([prev.el, txt(name).lines(1).min_w(0).w(TEXT * 14.), next.el]),
-                hhair([all.el, one.el]),
-            ],
-        )],
-        [dim(format!("Group {} of {count}", g + 1))],
+        [
+            htight([
+                prev.el,
+                tally(format!("{}/{count}", g + 1), "00/00", Tone::Dim),
+                next.el,
+            ]),
+            txt(name).lines(1).min_w(0),
+        ],
+        [hhair([all.el, one.el])],
     );
 
-    // KODA Performance Deck: Articulations/Keyswitches + Live Performance Macros
-    let ks_el = (!p.articulations.is_empty()).then(|| keyswitch_deck(ui, &t, p, n, out));
-    let macro_el = macro_performance_deck(ui, &t, p, n, out);
-    let perf_row = match (ks_el, macro_el) {
-        (Some(ks), Some(mc)) => {
-            Some(hstrip([ks.flex(1).min_w(0), mc.flex(1).min_w(0)]).align(Align::Stretch))
-        }
-        (Some(ks), None) => Some(ks),
-        (None, Some(mc)) => Some(mc),
-        (None, None) => None,
-    };
+    let keys = (!p.articulations.is_empty()).then(|| keyswitch_deck(ui, &t, p, n, out));
+    let macros = macro_performance_deck(ui, &t, p, n, out);
+    let perform: Vec<El> = keys.into_iter().chain(macros).collect();
 
     let mut edits = Vec::new();
     let tint = part_color(g);
     let sound = p.sounds.get(g).cloned().unwrap_or_default();
     let envelope = envelope_panel(ui, &t, &sound, n, v, tint, &mut edits);
     let tone_panel = if sound.filters.is_empty() {
-        active_fx_stage_panel(ui, &t, p, &sound, n, g, out)
+        effects_panel(ui, &t, p, &sound, n, g, out)
     } else {
         response_panel(ui, &t, &sound, n, v, tint, &mut edits)
     };
@@ -806,17 +550,19 @@ pub(super) fn view(ui: &mut Ui, p: &mut Part, n: usize, v: &mut View, out: &mut 
         });
     }
 
-    let mut stack_items: Vec<El> = vec![stage_head];
-    if let Some(pr) = perf_row {
-        stack_items.push(pr);
+    let mut bands: Vec<El> = Vec::new();
+    if !perform.is_empty() {
+        bands.extend([columns(perform), rule(&t)]);
     }
-    stack_items.push(group_bar);
-    stack_items.push(
-        hstrip([envelope.flex(1).min_w(0), tone_panel.flex(1).min_w(0)]).align(Align::Stretch),
-    );
-    stack_items.push(lower(ui, &t, p, n, g, v, tint));
-
-    group(&t, stack_items).w(Len::Pct(100.))
+    bands.extend([
+        group_line,
+        rule(&t),
+        columns([envelope, tone_panel]),
+        rule(&t),
+        lower(ui, &t, p, n, g, v),
+        rule(&t),
+    ]);
+    plane(&t, Role::Group, stacked(bands)).w(Len::Pct(100.))
 }
 
 fn drag(
@@ -868,6 +614,7 @@ fn drag(
 #[allow(clippy::too_many_arguments)]
 fn curve_graph(
     ui: &Ui,
+    t: &Tokens,
     id: &str,
     title: &str,
     hint: &str,
@@ -881,10 +628,10 @@ fn curve_graph(
 ) -> El {
     let pts: Vec<(f32, f32)> = line.iter().map(|p| (p[0] as f32, p[1] as f32)).collect();
     let hpts: Vec<(f32, f32)> = handles.iter().map(|p| (p[0] as f32, p[1] as f32)).collect();
-    sound_graph(
+    let graph = sound_graph(
         ui,
         id,
-        TEXT * 9.0,
+        GRAPH,
         &pts,
         &hpts,
         focus,
@@ -892,16 +639,42 @@ fn curve_graph(
         grid_x,
         grid_y,
         close_to_floor,
-    )
-    .cursor(Cursor::Grab)
-    .a11y(a11y_role(format!("{title} graph"), "group", None))
-    .tip(hint.to_owned())
+    );
+    plane(t, Role::Inset, graph)
+        .cursor(Cursor::Grab)
+        .a11y(a11y_role(format!("{title} graph"), "group", None))
+        .tip(hint.to_owned())
 }
 
-fn readouts(cells: Vec<(Param, f64)>) -> El {
-    hstrip(cells.into_iter().map(|(p, v)| {
-        vhair([section(p.label()), txt(p.text(v)).reserve("00.00 kHz")]).align(Align::Start)
-    }))
+/// Bars for `cells`, edits pushed to `edits`.
+fn param_bars(
+    ui: &mut Ui,
+    t: &Tokens,
+    prefix: &str,
+    cells: Vec<(Param, f64)>,
+    edits: &mut Vec<(Param, f64)>,
+) -> El {
+    let bars = cells.into_iter().map(|(p, v)| {
+        let (name, text) = (p.label(), p.text(v));
+        let id = format!("{prefix}-{name}");
+        let (el, next, changed) = match p {
+            Param::Sustain => kit_bar(ui, t, id, name, v, (0., 1., 1.), &text, None),
+            Param::Gain(_) => kit_bar(ui, t, id, name, v, (-24., 18., 0.), &text, None),
+            Param::Q(_) => kit_bar(ui, t, id, name, v, (0.3, 30., 0.7), &text, None),
+            Param::Hz(_) => kit_bar_tapered(ui, t, id, name, v, (20_000., 1000.), &text, None),
+            Param::Attack | Param::Hold | Param::Decay | Param::Release => {
+                let (el, ms, changed) =
+                    kit_bar_tapered(ui, t, id, name, v * 1000., (10_000., 0.), &text, None);
+                (el, ms / 1000., changed)
+            }
+        };
+        if changed {
+            edits.push((p, next));
+        }
+        el
+    });
+    let bars = bars.collect();
+    cell_grid(t, bars, 1)
 }
 
 fn envelope_panel(
@@ -914,16 +687,7 @@ fn envelope_panel(
     edits: &mut Vec<(Param, f64)>,
 ) -> El {
     let Some(e) = s.envelope else {
-        return card(
-            t,
-            [
-                label(t, "Amplitude AHDSR")
-                    .ty(Type::Label)
-                    .tone(Tone::Ink)
-                    .el(),
-                dim("No volume envelope: notes start and stop at once."),
-            ],
-        );
+        return line(t, [title(t, "Envelope")], [dim("None")]);
     };
     let id = format!("part-{n}-envelope");
     let span = v
@@ -934,46 +698,37 @@ fn envelope_panel(
     if let Some((i, at, span)) = drag(ui, &id, ENVELOPE, &handles, span, v) {
         edits.extend(envelope_edit(&e, span, i, [at[0] * span, at[1]]));
     }
-    let line = envelope_line(&e, span);
+    let line_pts = envelope_line(&e, span);
     let focus = v.sound_focus.get(ENVELOPE).copied().unwrap_or(0);
-    card(
+    let graph = curve_graph(
+        ui,
         t,
-        [
-            bar(
-                t,
-                [label(t, "Amplitude AHDSR")
-                    .ty(Type::Label)
-                    .tone(Tone::Ink)
-                    .el()],
-                [label(t, "Drag handles to sculpt")
-                    .ty(Type::Caption)
-                    .tone(Tone::Dim)
-                    .el()],
-            ),
-            curve_graph(
-                ui,
-                &id,
-                "Envelope",
-                "Drag a handle to shape the envelope",
-                &line,
-                &handles,
-                focus,
-                tint,
-                &[],
-                &[],
-                false,
-            ),
-            readouts(vec![
-                (Param::Attack, e.attack),
-                (Param::Hold, e.hold),
-                (Param::Decay, e.decay),
-                (Param::Sustain, e.sustain),
-                (Param::Release, e.release),
-            ]),
-        ],
-    )
+        &id,
+        "Envelope",
+        "Drag a handle",
+        &line_pts,
+        &handles,
+        focus,
+        tint,
+        &[],
+        &[],
+        false,
+    );
+    let cells = vec![
+        (Param::Attack, e.attack),
+        (Param::Hold, e.hold),
+        (Param::Decay, e.decay),
+        (Param::Sustain, e.sustain),
+        (Param::Release, e.release),
+    ];
+    let bars = param_bars(ui, t, &id, cells, edits);
+    stacked([
+        line(t, [title(t, "Envelope")], []),
+        columns([graph.flex(2.), bars]),
+    ])
 }
 
+#[allow(clippy::too_many_arguments)]
 fn response_panel(
     ui: &mut Ui,
     t: &Tokens,
@@ -988,7 +743,7 @@ fn response_panel(
     if let Some((i, at, _)) = drag(ui, &id, RESPONSE, &handles, 0., v) {
         edits.extend(response_edit(&s.filters, i, at));
     }
-    let line = response(&s.filters);
+    let line_pts = response(&s.filters);
     let focus = v.sound_focus.get(RESPONSE).copied().unwrap_or(0);
     let shown = match s.filters.get(focus) {
         Some(f) if is_band(f) => vec![
@@ -999,10 +754,9 @@ fn response_panel(
         Some(f) => vec![(Param::Hz(focus), f.hz), (Param::Q(focus), f.q)],
         None => Vec::new(),
     };
-    let what = s.filters.get(focus).map_or_else(
-        || "Active Filter".to_owned(),
-        |f| format!("{} {} of {}", kind(f), focus + 1, s.filters.len()),
-    );
+    let what = s.filters.get(focus).map_or_else(String::new, |f| {
+        format!("{} {}/{}", kind(f), focus + 1, s.filters.len())
+    });
     let gx = [
         AxisScale::AUDIO.place(100.) as f32,
         AxisScale::AUDIO.place(1000.) as f32,
@@ -1014,41 +768,25 @@ fn response_panel(
         LEVEL.place_in(0.) as f32,
         LEVEL.place_in(12.) as f32,
     ];
-    card(
+    let graph = curve_graph(
+        ui,
         t,
-        [
-            bar(
-                t,
-                [label(t, "Filter · EQ").ty(Type::Label).tone(Tone::Ink).el()],
-                [label(t, what)
-                    .ty(Type::Caption)
-                    .face(Face::Mono)
-                    .tone(Tone::Accent)
-                    .el()],
-            ),
-            curve_graph(
-                ui,
-                &id,
-                "Filter · EQ",
-                "Drag a handle: across for frequency, up for gain or resonance",
-                &line,
-                &handles,
-                focus,
-                tint,
-                &gx,
-                &gy,
-                true,
-            ),
-            row![
-                dim("20 Hz"),
-                spacer(),
-                dim("1 kHz"),
-                spacer(),
-                dim("20 kHz")
-            ],
-            readouts(shown),
-        ],
-    )
+        &id,
+        "Filter",
+        "Drag a handle: across for frequency, up for gain or resonance",
+        &line_pts,
+        &handles,
+        focus,
+        tint,
+        &gx,
+        &gy,
+        true,
+    );
+    let bars = param_bars(ui, t, &id, shown, edits);
+    stacked([
+        line(t, [title(t, "Filter")], [dim(what)]),
+        columns([graph.flex(2.), bars]),
+    ])
 }
 
 fn kind(f: &Filter) -> String {
@@ -1064,202 +802,99 @@ fn kind(f: &Filter) -> String {
     format!("{pass} {}-pole", f.poles.max(1))
 }
 
-fn lower(ui: &mut Ui, t: &Tokens, p: &Part, n: usize, g: usize, v: &mut View, tint: Color) -> El {
-    const TABS: [(Lower, &str, &str); 3] = [
-        (
-            Lower::Zones,
-            "Zone Keybar",
-            "Mapped key ranges & velocity layers",
-        ),
-        (Lower::Modulation, "Modulation", "Active modulation routes"),
-        (Lower::Effects, "Effects", "Group & instrument effects"),
+fn lower(ui: &mut Ui, t: &Tokens, p: &Part, n: usize, g: usize, v: &mut View) -> El {
+    const TABS: [(Lower, &str); 3] = [
+        (Lower::Zones, "Zones"),
+        (Lower::Modulation, "Modulation"),
+        (Lower::Effects, "Effects"),
     ];
-    let latches: Vec<_> = TABS
-        .iter()
-        .map(|&(which, label_text, name)| {
-            let r = latch(
-                ui,
-                format!("part-{n}-sound-{which:?}"),
-                label_text,
-                name,
-                v.sound_lower == which,
-            );
-            if r.changed {
-                v.sound_lower = which;
-            }
-            r.el
-        })
-        .collect();
+    let latches = TABS.map(|(which, name)| {
+        let r = latch(
+            ui,
+            format!("part-{n}-sound-{which:?}"),
+            name,
+            "",
+            v.sound_lower == which,
+        );
+        if r.changed {
+            v.sound_lower = which;
+        }
+        r.el
+    });
     let sound = p.sounds.get(g);
-
-    // Live modulation route chips visible at a glance beside the switcher
-    let mod_chips: Vec<El> = if let Some(ed) = p.editor.as_ref()
-        && !ed.mod_routes.is_empty()
-    {
-        ed.mod_routes
-            .iter()
-            .filter(|r| !r.bypassed)
-            .take(4)
-            .map(|r| {
-                let pct = format!("{:+.0}%", r.depth * 100.0);
-                Skin::new(Role::Inset).apply(
-                    t,
-                    strip_nowrap(
-                        t,
-                        [
-                            label(t, format!("{} -> {}", r.source, r.target))
-                                .ty(Type::Caption)
-                                .tone(Tone::Ink)
-                                .el()
-                                .lines(1),
-                            label(t, pct)
-                                .ty(Type::Caption)
-                                .face(Face::Mono)
-                                .tone(Tone::Accent)
-                                .el(),
-                        ],
-                    )
-                    .pad((TIGHT * 0.35, TIGHT * 0.8)),
-                )
-            })
-            .collect()
-    } else {
-        sound
-            .map(|s| {
-                s.mods
+    let entry = |on: bool, name: String, value: String| {
+        line(
+            t,
+            [
+                dot(t, if on { Tone::Success } else { Tone::Hairline }),
+                label(t, name)
+                    .ty(Type::Caption)
+                    .tone(if on { Tone::Ink } else { Tone::Dim })
+                    .el()
+                    .lines(1)
+                    .min_w(0),
+            ],
+            [tally(value, "+00%", Tone::Dim)],
+        )
+    };
+    let ed = p.editor.as_ref();
+    let (note, body) = match v.sound_lower {
+        Lower::Zones => zones(ui, p, g, part_color(g)),
+        Lower::Modulation => {
+            let routes = ed.map(|ed| ed.mod_routes.as_slice()).unwrap_or_default();
+            let rows: Vec<El> = if routes.is_empty() {
+                sound
                     .iter()
-                    .take(4)
-                    .map(|(a, b, c)| {
-                        Skin::new(Role::Inset).apply(
-                            t,
-                            strip_nowrap(
-                                t,
-                                [
-                                    label(t, format!("{a} -> {b}"))
-                                        .ty(Type::Caption)
-                                        .tone(Tone::Ink)
-                                        .el()
-                                        .lines(1),
-                                    label(t, c.as_str())
-                                        .ty(Type::Caption)
-                                        .face(Face::Mono)
-                                        .tone(Tone::Accent)
-                                        .el(),
-                                ],
-                            )
-                            .pad((TIGHT * 0.35, TIGHT * 0.8)),
+                    .flat_map(|s| &s.mods)
+                    .map(|(from, to, by)| entry(true, format!("{from} > {to}"), by.clone()))
+                    .collect()
+            } else {
+                routes
+                    .iter()
+                    .map(|r| {
+                        entry(
+                            !r.bypassed,
+                            format!("{} > {}", r.source, r.target),
+                            format!("{:+.0}%", r.depth * 100.0),
                         )
                     })
                     .collect()
-            })
-            .unwrap_or_default()
-    };
-
-    let body = match v.sound_lower {
-        Lower::Zones => zones(ui, t, p, g, tint),
-        Lower::Modulation => {
-            let mut rows: Vec<El> = Vec::new();
-            if let Some(ed) = p.editor.as_ref()
-                && !ed.mod_routes.is_empty()
-            {
-                for r in &ed.mod_routes {
-                    rows.push(bar(
-                        t,
-                        [strip_nowrap(
-                            t,
-                            [
-                                dot(t, if r.bypassed { Tone::Dim } else { Tone::Accent }),
-                                label(t, format!("{} -> {}", r.source, r.target))
-                                    .ty(Type::Caption)
-                                    .tone(if r.bypassed { Tone::Dim } else { Tone::Ink })
-                                    .el(),
-                            ],
-                        )],
-                        [label(t, format!("{:+.0}%", r.depth * 100.0))
-                            .ty(Type::Caption)
-                            .face(Face::Mono)
-                            .tone(Tone::Accent)
-                            .el()],
-                    ));
-                }
-            } else if let Some(s) = sound {
-                for (a, b, c) in &s.mods {
-                    rows.push(bar(
-                        t,
-                        [label(t, format!("{a} -> {b}"))
-                            .ty(Type::Caption)
-                            .tone(Tone::Ink)
-                            .el()],
-                        [label(t, c.as_str())
-                            .ty(Type::Caption)
-                            .face(Face::Mono)
-                            .tone(Tone::Accent)
-                            .el()],
-                    ));
-                }
-            }
-            if rows.is_empty() {
-                well(t, [dim("Nothing modulates this group.")])
-            } else {
-                well(t, rows)
-            }
+            };
+            (rows.len().to_string(), cell_grid(t, rows, 2))
         }
         Lower::Effects => {
-            let mut rows: Vec<El> = Vec::new();
-            if let Some(ed) = p.editor.as_ref()
-                && !ed.effects.is_empty()
-            {
-                for fx in ed
-                    .effects
+            let slots = ed.map(|ed| ed.effects.as_slice()).unwrap_or_default();
+            let rows: Vec<El> = if slots.is_empty() {
+                sound
+                    .iter()
+                    .flat_map(|s| &s.effects)
+                    .map(|kind| entry(true, kind.clone(), String::new()))
+                    .collect()
+            } else {
+                slots
                     .iter()
                     .filter(|fx| !fx.empty && !fx.kind.is_empty())
-                {
-                    rows.push(bar(
-                        t,
-                        [strip_nowrap(
-                            t,
-                            [
-                                dot(t, if fx.bypassed { Tone::Dim } else { Tone::Accent }),
-                                label(t, fx.kind.as_str())
-                                    .ty(Type::Caption)
-                                    .tone(if fx.bypassed { Tone::Dim } else { Tone::Ink })
-                                    .el(),
-                            ],
-                        )],
-                        [label(t, format!("{:?}", fx.rack))
-                            .ty(Type::Caption)
-                            .face(Face::Mono)
-                            .tone(Tone::Dim)
-                            .el()],
-                    ));
-                }
-            } else if let Some(s) = sound {
-                for (i, e) in s.effects.iter().enumerate() {
-                    rows.push(
-                        label(t, format!("{} · {e}", i + 1))
-                            .ty(Type::Caption)
-                            .tone(Tone::Ink)
-                            .el(),
-                    );
-                }
-            }
-            if rows.is_empty() {
-                well(t, [dim("This group has no effects.")])
-            } else {
-                well(t, rows)
-            }
+                    .map(|fx| {
+                        let rack = match fx.rack {
+                            EditorRack::Group(of) => format!("Group {}", of + 1),
+                            EditorRack::Bus(of) => format!("Bus {}", of + 1),
+                            EditorRack::Inserts => "Insert".to_owned(),
+                            EditorRack::Sends => "Send".to_owned(),
+                            EditorRack::Main => "Main".to_owned(),
+                        };
+                        entry(!fx.bypassed, fx.kind.clone(), rack)
+                    })
+                    .collect()
+            };
+            (rows.len().to_string(), cell_grid(t, rows, 2))
         }
     };
-
-    let head = if mod_chips.is_empty() {
-        hhair(latches)
-    } else {
-        bar(t, [hhair(latches)], [strip(t, mod_chips)])
-    };
-    card(t, [head, body])
+    let head = line(t, [hhair(latches)], [tally(note, "0", Tone::Dim)]);
+    stacked([head, rule(t), body])
 }
 
-fn zones(ui: &mut Ui, t: &Tokens, p: &Part, g: usize, tint: Color) -> El {
+/// The group's key and velocity map, and the keys it spans.
+fn zones(ui: &mut Ui, p: &Part, g: usize, tint: Color) -> (String, El) {
     let boxes: Vec<ZoneBox> = if let Some(ed) = p.editor.as_ref()
         && !ed.zones.is_empty()
     {
@@ -1309,35 +944,15 @@ fn zones(ui: &mut Ui, t: &Tokens, p: &Part, g: usize, tint: Color) -> El {
         &boxes,
         None,
         tint,
-        CONTROL * 2.5,
+        CONTROL * 4.,
     );
-    let count_text = if boxes.is_empty() {
-        "No zones in this group".to_owned()
-    } else {
-        let lo = boxes.iter().map(|b| b.key_lo).min().unwrap_or(0);
-        let hi = boxes.iter().map(|b| b.key_hi).max().unwrap_or(127);
-        format!(
-            "{} zones · {} – {}",
-            boxes.len(),
-            note_name(lo),
-            note_name(hi)
-        )
-    };
-    vtight([
-        map,
-        bar(
-            t,
-            [dim(note_name(0))],
-            [
-                label(t, count_text)
-                    .ty(Type::Caption)
-                    .face(Face::Mono)
-                    .tone(Tone::Dim)
-                    .el(),
-                dim(note_name(127)),
-            ],
-        ),
-    ])
+    let lo = boxes.iter().map(|b| b.key_lo).min();
+    let hi = boxes.iter().map(|b| b.key_hi).max();
+    let note = lo.zip(hi).map_or_else(
+        || "0".to_owned(),
+        |(lo, hi)| format!("{}  {}-{}", boxes.len(), note_name(lo), note_name(hi)),
+    );
+    (note, map)
 }
 
 #[cfg(test)]
@@ -1448,7 +1063,8 @@ mod tests {
             ui.end_frame(el);
         }
 
-        assert!(ui.rect("part-0-stage-bar").is_some());
+        // The rack's part header carries the name and mix; the stage does not repeat them.
+        assert!(ui.rect("part-0-stage-bar").is_none());
         assert!(ui.rect("part-0-stage-ks-1").is_some());
         assert!(ui.rect("part-0-stage-macro-0").is_some());
         assert!(ui.rect("part-0-stage-add-fx-filter").is_some());

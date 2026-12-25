@@ -1,42 +1,34 @@
-//! KODA-Style Center `SETUP` Studio View (`WorkbenchTab::SignalFlow`):
-//! - Clean top Breadcrumb Bar (`Instrument > Bus > Group` + active articulation badge +
-//!   collapsible Instrument Master strip)
-//! - Collapsible `AMPLIFIER` studio card: single-label knobs with live colored modulation rings
-//!   (`Volume`, `Pan`, `Tune`, `Keytrack`, `Speed`) + Output bus selector + `Mute / Solo / Purge`
-//! - Collapsible `AHDSR ENVELOPE` studio card: full-width recessed `Well` curve (right-side-up!)
-//!   with amber/accent under-fill, dashed `NOTE OFF` vertical guide line, dB/ms markers,
-//!   interactive `CurveSurface` drag editing, and single-label `Attack | Hold | Decay | Sustain | Release` knobs
-//! - Collapsible `INSERT FX` 8-slot visual card strip (`1..8`) with `morf_kit_controls::signal_glyph`,
-//!   slot index, power toggle LED, empty `+` quick-insert cards, and inline live selected-slot
-//!   controls + Filter/EQ `response_plot_canvas` frequency curve preview
-//! - Collapsible `LFO Modulators` and `Active Modulation Routes` cards (preserving all test IDs).
+//! The `Setup` tab: one flush panel split by hairlines.
+//!
+//! Path and master line, then `Amplifier | Insert FX` side by side, the selected effect's own
+//! band, the envelope with its curve full bleed over its bars, then `LFO | Modulation`.
+//! Every value shows once, inside the bar that sets it.
 
 use std::sync::Arc;
 
+use kontra_design::{hhair, htight, tally};
 use kontra_protocol::edit::{
     EditOp, EditScope, EditorEffectSlot, EditorEnvelope, EditorGroup, EditorPillar, EditorRack,
     EditorSelection, EditorSnapshot,
 };
 use morf::geometry::{Point, Rect as GeomRect};
 use morf::prelude::*;
-use morf_kit::container::{
-    bar, block_of, card, cells, field_row, group, strip, strip_nowrap, well,
-};
-use morf_kit::{Face, Role, Skin, Tokens, Tone, Type, activated, dot, label, rule};
+use morf_kit::container::strip_nowrap;
+use morf_kit::{Role, Tokens, Tone, Type, activated, dot, label, rule};
 use morf_kit_controls::{SignalGlyph, ToggleStyle, segmented, signal_glyph};
 use morf_kit_curve::{CurveConstraints, CurveModel, Knot, PointSpec, SegmentMode};
 use morf_kit_data::{ResponsePlotCanvas, curve, curve_filled, guide_line, response_plot_canvas};
 use morf_kit_overlay::{MenuItem, MenuPlace, action_menu_at, heading, item, separator};
 
-use super::super::{Action, Part};
+use super::super::Action;
 use super::fx_chain;
 use super::widgets::{
-    WorkbenchTab, WorkbenchUiState, drag_tx_id, emit_edit, format_pan, hash_val, kit_btn_danger,
-    kit_btn_ghost, kit_btn_soft, kit_knob_toned, kit_knob_val, kit_mix_knobs, kit_slider_val,
-    kit_toggle, midi_note_label, mod_ring_for_target, selected_group, target_groups,
+    WorkbenchTab, WorkbenchUiState, cell_grid, columns, drag_tx_id, emit_edit, format_pan,
+    hash_val, kit_bar, kit_bar_tapered, kit_btn_add, kit_btn_danger, kit_btn_ghost, kit_toggle,
+    line, mod_ring_for_target, plane, selected_group, stacked, target_groups, title,
 };
 
-const LFO_WAVES: [&str; 5] = ["Sine", "Triangle", "Saw", "Square", "Random"];
+const LFO_WAVES: [&str; 5] = ["Sine", "Tri", "Saw", "Sqr", "Rnd"];
 
 const QUICK_EFFECTS: [&str; 12] = [
     "LP Filter",
@@ -59,11 +51,9 @@ enum QuickFxChoice {
     Clear,
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(super) fn view(
     ui: &mut Ui,
     t: &Tokens,
-    p: &Part,
     snap: &EditorSnapshot,
     part: usize,
     selection: &mut EditorSelection,
@@ -78,110 +68,54 @@ pub(super) fn view(
         .find(|g| g.index == grp_idx)
         .or_else(|| snap.groups.first());
 
-    let mut sections: Vec<El> = Vec::new();
-
-    // --- 0. Top Breadcrumb Bar (`Instrument > Bus > Group`) + Collapsible Master Mix ---
-    sections.push(breadcrumb_bar(
+    let mut bands = vec![path_line(
         ui,
         t,
-        p,
         snap,
         part,
         part_u8,
         active_group,
         selection,
         state,
-    ));
-
+    )];
     if state.setup_master_open {
-        let mut inst_mix = [
-            f64::from(snap.instrument_volume_db),
-            f64::from(snap.instrument_pan),
-            f64::from(snap.instrument_tune_semitones),
-        ];
-        let (inst_changed, inst_knobs) = kit_mix_knobs(
-            ui,
-            t,
-            &format!("ed-{part}-sf-inst"),
-            ["Master Vol", "Master Pan", "Master Tune"],
-            &mut inst_mix,
-            [None, None, None],
-        );
-        if inst_changed {
-            emit_edit(
-                out,
-                part,
-                drag_tx_id(part, 1, 0, 0),
-                EditOp::SetInstrumentMix {
-                    volume_db: inst_mix[0] as f32,
-                    pan: inst_mix[1] as f32,
-                    tune_semitones: inst_mix[2] as f32,
-                },
-            );
-        }
-        sections.push(card(
-            t,
-            [bar(
-                t,
-                [
-                    label(t, "Instrument Master")
-                        .ty(Type::Label)
-                        .tone(Tone::Ink)
-                        .el(),
-                    inst_knobs,
-                ],
-                [label(t, format!("{} active voices", snap.active_voices))
-                    .ty(Type::Caption)
-                    .face(Face::Mono)
-                    .tone(Tone::Dim)
-                    .el()],
-            )],
-        ));
+        bands.push(master_bars(ui, t, snap, part, out));
     }
-
     let Some(g) = active_group else {
-        sections.push(card(
-            t,
-            [label(
-                t,
-                "No groups in patch — click + Group in the Structure Tree.",
-            )
-            .ty(Type::Body)
-            .tone(Tone::Dim)
-            .el()],
-        ));
-        return group(t, sections);
+        bands.push(line(t, [title(t, "No groups")], []));
+        return ruled(t, bands);
     };
-
     let targets = target_groups(snap, selection.edit_all_groups, g.index);
 
-    // --- 1. AMPLIFIER Card ---
-    sections.push(amplifier_card(ui, t, snap, part, g, &targets, state, out));
+    let amp = amplifier(ui, t, snap, part, g, &targets, out);
+    let (fx, detail, picker) = insert_fx(ui, t, snap, part, part_u8, g, selection, state, out);
+    bands.push(columns([amp, fx]));
+    bands.extend(detail);
+    bands.push(envelope(ui, t, snap, part, g, &targets, state, out));
+    let lfo = lfos(ui, t, part, g, &targets, out);
+    let routes = mod_routes(ui, t, snap, part, g.index, out);
+    bands.push(columns([lfo, routes]));
+    bands.push(spacer());
 
-    // --- 2. AHDSR ENVELOPE Card ---
-    sections.push(amp_envelope_card(
-        ui, t, snap, part, g, &targets, state, out,
-    ));
+    stack![ruled(t, bands).w(Len::Pct(100.0)), picker]
+}
 
-    // --- 3. INSERT FX Quick-Access 8-Slot Visual Card Strip + Inline Preview ---
-    sections.push(insert_fx_card(
-        ui, t, snap, part, part_u8, g, selection, state, out,
-    ));
-
-    // --- 4. LFO Modulators Card (Collapsible) ---
-    sections.push(lfo_card(ui, t, part, g, &targets, state, out));
-
-    // --- 5. Active Modulation Routes Card (preserves `ed-{part}-sf-mtx-{grp}-r-{idx}-depth`) ---
-    sections.push(compact_mod_summary(ui, t, snap, part, g.index, state, out));
-
-    group(t, sections)
+/// `bands` one under the other, a hairline between each two.
+fn ruled(t: &Tokens, bands: Vec<El>) -> El {
+    let mut out = Vec::with_capacity(bands.len() * 2);
+    for band in bands {
+        if !out.is_empty() {
+            out.push(rule(t));
+        }
+        out.push(band);
+    }
+    stacked(out)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn breadcrumb_bar(
+fn path_line(
     ui: &mut Ui,
     t: &Tokens,
-    p: &Part,
     snap: &EditorSnapshot,
     part: usize,
     part_u8: u8,
@@ -198,16 +132,13 @@ fn breadcrumb_bar(
     if inst_hit {
         selection.scope = EditScope::Part(part_u8);
     }
-
     let mut crumbs: Vec<El> = vec![inst_btn];
-
     if let Some(g) = active_group {
         let bus_name = snap
             .buses
             .iter()
             .find(|b| b.index == g.bus)
-            .map_or("Main Mix", |b| b.name.as_str());
-        crumbs.push(label(t, ">").ty(Type::Caption).tone(Tone::Dim).el());
+            .map_or("Main", |b| b.name.as_str());
         let (bus_btn, bus_hit) = kit_btn_ghost(ui, t, format!("ed-{part}-sf-bc-bus"), bus_name);
         if bus_hit {
             selection.scope = EditScope::Bus {
@@ -216,102 +147,108 @@ fn breadcrumb_bar(
             };
             selection.active_rack = EditorRack::Bus(g.bus);
         }
-        crumbs.push(bus_btn);
-
-        crumbs.push(label(t, ">").ty(Type::Caption).tone(Tone::Dim).el());
-        crumbs.push(
-            label(t, &g.name)
-                .ty(Type::Label)
-                .tone(Tone::Ink)
-                .el()
-                .lines(1),
-        );
+        crumbs.extend([
+            title(t, "/"),
+            bus_btn,
+            title(t, "/"),
+            row![
+                label(t, &g.name)
+                    .ty(Type::Label)
+                    .tone(Tone::Ink)
+                    .el()
+                    .lines(1)
+                    .min_w(0)
+            ]
+            .min_w(0)
+            .pad((t.space.s, 0.0)),
+        ]);
     }
-
-    let mut right_items: Vec<El> = Vec::new();
-    if let Some((art_name, ks)) = p.articulations.get(p.articulation) {
-        let art_text = match ks {
-            Some(note) => format!("{} · {}", midi_note_label(*note), art_name),
-            None => art_name.clone(),
-        };
-        right_items.push(strip_nowrap(
-            t,
-            [
-                dot(t, Tone::Warning),
-                label(t, art_text)
-                    .ty(Type::Caption)
-                    .face(Face::Mono)
-                    .tone(Tone::Warning)
-                    .el(),
-            ],
-        ));
-    }
-
-    let master_label = format!(
-        "Master {:+.1} dB · {}",
-        snap.instrument_volume_db,
-        format_pan(f64::from(snap.instrument_pan))
-    );
     let (master_btn, master_hit) = kit_toggle(
         ui,
         t,
         format!("ed-{part}-sf-inst-toggle"),
-        &master_label,
+        "Master",
         state.setup_master_open,
         ToggleStyle::neutral(),
     );
     if master_hit {
         state.setup_master_open = !state.setup_master_open;
     }
-    right_items.push(master_btn);
-
-    Skin::new(Role::Group).apply(t, bar(t, [strip_nowrap(t, crumbs)], right_items))
+    line(t, [hhair(crumbs)], [master_btn])
 }
 
-fn collapsible_header(
+fn master_bars(
     ui: &mut Ui,
     t: &Tokens,
-    id: String,
-    title: &str,
-    subtitle: &str,
-    open: &mut bool,
-    trailing: Vec<El>,
+    snap: &EditorSnapshot,
+    part: usize,
+    out: &mut Vec<Action>,
 ) -> El {
-    let prefix = if *open { "v" } else { ">" };
-    let (toggle_btn, hit) = kit_btn_ghost(ui, t, id, &format!("{prefix} {title}"));
-    if hit {
-        *open = !*open;
-    }
-    let mut left = vec![toggle_btn];
-    if !subtitle.is_empty() {
-        left.push(
-            label(t, subtitle)
-                .ty(Type::Caption)
-                .face(Face::Mono)
-                .tone(Tone::Dim)
-                .el()
-                .lines(1),
+    let (vol, pan, tune) = (
+        f64::from(snap.instrument_volume_db),
+        f64::from(snap.instrument_pan),
+        f64::from(snap.instrument_tune_semitones),
+    );
+    let prefix = format!("ed-{part}-sf-inst");
+    let (vol_el, vol, c0) = kit_bar(
+        ui,
+        t,
+        format!("{prefix}-vol"),
+        "Volume",
+        vol,
+        (-60.0, 12.0, 0.0),
+        &format!("{vol:+.1} dB"),
+        None,
+    );
+    let (pan_el, pan, c1) = kit_bar(
+        ui,
+        t,
+        format!("{prefix}-pan"),
+        "Pan",
+        pan,
+        (-1.0, 1.0, 0.0),
+        &format_pan(pan),
+        None,
+    );
+    let (tune_el, tune, c2) = kit_bar(
+        ui,
+        t,
+        format!("{prefix}-tune"),
+        "Tune",
+        tune,
+        (-24.0, 24.0, 0.0),
+        &format!("{tune:+.1} st"),
+        None,
+    );
+    if c0 || c1 || c2 {
+        emit_edit(
+            out,
+            part,
+            drag_tx_id(part, 1, 0, 0),
+            EditOp::SetInstrumentMix {
+                volume_db: vol as f32,
+                pan: pan as f32,
+                tune_semitones: tune as f32,
+            },
         );
     }
-    bar(t, [strip_nowrap(t, left)], trailing)
+    columns([vol_el, pan_el, tune_el])
 }
 
-#[allow(clippy::too_many_arguments)]
-fn amplifier_card(
+fn amplifier(
     ui: &mut Ui,
     t: &Tokens,
     snap: &EditorSnapshot,
     part: usize,
     g: &EditorGroup,
     targets: &[usize],
-    state: &mut WorkbenchUiState,
     out: &mut Vec<Action>,
 ) -> El {
     let (mute_el, mute_hit) = kit_toggle(
         ui,
         t,
         format!("ed-{part}-sf-grp-{}-m", g.index),
-        "Mute",
+        "M",
         g.muted,
         ToggleStyle::latch(Tone::Warning),
     );
@@ -332,7 +269,7 @@ fn amplifier_card(
         ui,
         t,
         format!("ed-{part}-sf-grp-{}-s", g.index),
-        "Solo",
+        "S",
         g.solo,
         ToggleStyle::latch(Tone::Accent),
     );
@@ -353,7 +290,7 @@ fn amplifier_card(
         ui,
         t,
         format!("ed-{part}-sf-grp-{}-p", g.index),
-        "Purge",
+        "P",
         g.purged,
         ToggleStyle::neutral(),
     );
@@ -371,37 +308,9 @@ fn amplifier_card(
         }
     }
 
-    let subtitle = format!(
-        "{} · {}z · {}",
-        if g.source_mode.is_empty() {
-            "Sampler"
-        } else {
-            g.source_mode.as_str()
-        },
-        g.zone_count,
-        if g.start_rule_summary.is_empty() {
-            "Always"
-        } else {
-            g.start_rule_summary.as_str()
-        }
-    );
-
-    let header = collapsible_header(
-        ui,
-        t,
-        format!("ed-{part}-sf-amp-toggle"),
-        "Amplifier",
-        &subtitle,
-        &mut state.setup_amp_open,
-        vec![strip_nowrap(t, [mute_el, solo_el, purge_el])],
-    );
-
-    if !state.setup_amp_open {
-        return card(t, [header]);
-    }
-
     let prefix = format!("ed-{part}-sf-grp-{}", g.index);
-    let (vol_el, vol_val, vol_chg) = kit_knob_toned(
+    let ring = |key: &str| mod_ring_for_target(snap, g.index, key);
+    let (vol_el, vol, vol_chg) = kit_bar(
         ui,
         t,
         format!("{prefix}-vol"),
@@ -409,9 +318,9 @@ fn amplifier_card(
         f64::from(g.volume_db),
         (-60.0, 12.0, 0.0),
         &format!("{:+.1} dB", g.volume_db),
-        mod_ring_for_target(snap, g.index, "vol"),
+        ring("vol"),
     );
-    let (pan_el, pan_val, pan_chg) = kit_knob_toned(
+    let (pan_el, pan, pan_chg) = kit_bar(
         ui,
         t,
         format!("{prefix}-pan"),
@@ -419,9 +328,9 @@ fn amplifier_card(
         f64::from(g.pan),
         (-1.0, 1.0, 0.0),
         &format_pan(f64::from(g.pan)),
-        mod_ring_for_target(snap, g.index, "pan"),
+        ring("pan"),
     );
-    let (tune_el, tune_val, tune_chg) = kit_knob_toned(
+    let (tune_el, tune, tune_chg) = kit_bar(
         ui,
         t,
         format!("{prefix}-tune"),
@@ -429,8 +338,7 @@ fn amplifier_card(
         f64::from(g.tune_semitones),
         (-24.0, 24.0, 0.0),
         &format!("{:+.1} st", g.tune_semitones),
-        mod_ring_for_target(snap, g.index, "pitch")
-            .or_else(|| mod_ring_for_target(snap, g.index, "tune")),
+        ring("pitch").or_else(|| ring("tune")),
     );
     if vol_chg || pan_chg || tune_chg {
         for &gid in targets {
@@ -440,15 +348,15 @@ fn amplifier_card(
                 drag_tx_id(part, 2, gid, 0),
                 EditOp::SetGroupGainPanTune {
                     group: gid,
-                    volume_db: vol_val as f32,
-                    pan: pan_val as f32,
-                    tune_semitones: tune_val as f32,
+                    volume_db: vol as f32,
+                    pan: pan as f32,
+                    tune_semitones: tune as f32,
                 },
             );
         }
     }
 
-    let (kt_el, kt_val, kt_chg) = kit_knob_toned(
+    let (kt_el, keytrack, kt_chg) = kit_bar(
         ui,
         t,
         format!("{prefix}-kt"),
@@ -458,7 +366,7 @@ fn amplifier_card(
         &format!("{:.0}%", g.keytrack * 100.0),
         None,
     );
-    let (spd_el, spd_val, spd_chg) = kit_knob_toned(
+    let (spd_el, speed, spd_chg) = kit_bar(
         ui,
         t,
         format!("{prefix}-spd"),
@@ -466,18 +374,21 @@ fn amplifier_card(
         f64::from(g.speed),
         (0.25, 4.0, 1.0),
         &format!("{:.2}x", g.speed),
-        mod_ring_for_target(snap, g.index, "speed"),
+        ring("speed"),
     );
-
-    let bus_names: Vec<String> = if snap.buses.is_empty() {
-        vec!["Main Bus".to_owned()]
+    let bus_refs: Vec<&str> = if snap.buses.is_empty() {
+        vec!["Main"]
     } else {
-        snap.buses.iter().map(|b| b.name.clone()).collect()
+        snap.buses.iter().map(|b| b.name.as_str()).collect()
     };
-    let bus_refs: Vec<&str> = bus_names.iter().map(String::as_str).collect();
-    let mut bus_sel = g.bus.min(bus_refs.len().saturating_sub(1));
-    let bus_r = morf_kit_overlay::select(ui, t, &format!("{prefix}-bus"), &mut bus_sel, &bus_refs);
-
+    let mut bus = g.bus.min(bus_refs.len().saturating_sub(1));
+    let bus_r = morf_kit_overlay::select(ui, t, &format!("{prefix}-bus"), &mut bus, &bus_refs);
+    let output = plane(
+        t,
+        Role::Inset,
+        strip_nowrap(t, [title(t, "Output"), bus_r.el.grow(1.0).min_w(0)])
+            .pad((0.0, 0.0, 0.0, t.space.s)),
+    );
     if kt_chg || spd_chg || bus_r.changed {
         for &gid in targets {
             emit_edit(
@@ -486,25 +397,27 @@ fn amplifier_card(
                 drag_tx_id(part, 3, gid, 0),
                 EditOp::SetGroupSource {
                     group: gid,
-                    keytrack: kt_val as f32,
-                    speed: spd_val as f32,
-                    bus: bus_sel,
+                    keytrack: keytrack as f32,
+                    speed: speed as f32,
+                    bus,
                 },
             );
         }
     }
 
-    let body = bar(
-        t,
-        [strip(t, [vol_el, pan_el, tune_el, kt_el, spd_el])],
-        [field_row(t, "Output", bus_r.el)],
-    );
-
-    card(t, [header, body])
+    stacked([
+        line(
+            t,
+            [title(t, "Amplifier")],
+            [hhair([mute_el, solo_el, purge_el])],
+        ),
+        rule(t),
+        cell_grid(t, vec![vol_el, pan_el, tune_el, kt_el, spd_el, output], 2),
+    ])
 }
 
 #[allow(clippy::too_many_arguments)]
-fn amp_envelope_card(
+fn envelope(
     ui: &mut Ui,
     t: &Tokens,
     snap: &EditorSnapshot,
@@ -515,28 +428,6 @@ fn amp_envelope_card(
     out: &mut Vec<Action>,
 ) -> El {
     let env = g.envelope;
-    let summary = format!(
-        "A {:.0}ms · H {:.0}ms · D {:.0}ms · S {:.0}% · R {:.0}ms",
-        env.attack_ms,
-        env.hold_ms,
-        env.decay_ms,
-        env.sustain * 100.0,
-        env.release_ms
-    );
-    let header = collapsible_header(
-        ui,
-        t,
-        format!("ed-{part}-sf-env-toggle"),
-        "AHDSR Envelope",
-        &summary,
-        &mut state.setup_env_open,
-        Vec::new(),
-    );
-
-    if !state.setup_env_open {
-        return card(t, [header]);
-    }
-
     let env_key = hash_val(&(
         g.index,
         env.attack_ms.to_bits(),
@@ -582,16 +473,14 @@ fn amp_envelope_card(
             })
             .collect::<Vec<_>>(),
     );
-
     let ks = state.amp_env_model.knots();
     let note_off_x = ks
         .get(ks.len().saturating_sub(2))
         .map_or(0.72, |k| k.x.clamp(0.15, 0.92));
-
-    let env_curve = curve_filled(t, pts, Tone::Warning, t.stroke.regular, 0.28)
+    let env_curve = curve_filled(t, pts, Tone::Accent, t.stroke.regular, 0.2)
         .id(&curve_id)
-        .control(A11y::new("Amplitude AHDSR envelope curve", "slider"));
-    let note_off_guide = guide_line(
+        .control(A11y::new("Envelope", "slider"));
+    let note_off = guide_line(
         Arc::from([(note_off_x, 0.0), (note_off_x, 1.0)]),
         t.tone(Tone::Dim),
         t.stroke.hairline,
@@ -599,137 +488,55 @@ fn amp_envelope_card(
     )
     .pass_through();
 
-    let plot_h = t.size.control * 3.0;
-    let plot_stack = stack![env_curve, note_off_guide].h(plot_h).grow(1.0);
-
-    let db_scale = col![
-        label(t, "0 dB")
-            .ty(Type::Caption)
-            .face(Face::Mono)
-            .tone(Tone::Dim)
-            .el(),
-        spacer(),
-        label(t, "-6")
-            .ty(Type::Caption)
-            .face(Face::Mono)
-            .tone(Tone::Dim)
-            .el(),
-        spacer(),
-        label(t, "-12")
-            .ty(Type::Caption)
-            .face(Face::Mono)
-            .tone(Tone::Dim)
-            .el(),
-        spacer(),
-        label(t, "-inf")
-            .ty(Type::Caption)
-            .face(Face::Mono)
-            .tone(Tone::Dim)
-            .el(),
-    ]
-    .h(plot_h)
-    .align(Align::End)
-    .shrink(0);
-
-    let time_footer = bar(
-        t,
-        [strip_nowrap(
+    let prefix = format!("ed-{part}-sf-env-{}", g.index);
+    let ring = |key: &str| mod_ring_for_target(snap, g.index, key);
+    let mut time = |slug: &str, name: &str, ms: f32, hi: f64, default: f64, key: &str| {
+        kit_bar_tapered(
+            ui,
             t,
-            [
-                label(t, "0 ms")
-                    .ty(Type::Caption)
-                    .face(Face::Mono)
-                    .tone(Tone::Dim)
-                    .el(),
-                label(t, format!("A {:.0}ms", env.attack_ms))
-                    .ty(Type::Caption)
-                    .face(Face::Mono)
-                    .tone(Tone::Accent)
-                    .el(),
-                label(t, format!("D {:.0}ms", env.decay_ms))
-                    .ty(Type::Caption)
-                    .face(Face::Mono)
-                    .tone(Tone::Dim)
-                    .el(),
-            ],
-        )],
-        [strip_nowrap(
-            t,
-            [
-                label(t, "NOTE OFF")
-                    .ty(Type::Caption)
-                    .face(Face::Mono)
-                    .tone(Tone::Warning)
-                    .el(),
-                label(t, format!("+{:.0}ms", env.release_ms))
-                    .ty(Type::Caption)
-                    .face(Face::Mono)
-                    .tone(Tone::Dim)
-                    .el(),
-            ],
-        )],
-    );
-
-    let env_plot = well(t, [strip_nowrap(t, [db_scale, plot_stack]), time_footer]);
-
-    let (a_el, a_val, a_chg) = kit_knob_toned(
+            format!("{prefix}-{slug}"),
+            name,
+            f64::from(ms),
+            (hi, default),
+            &format!("{ms:.0} ms"),
+            ring(key),
+        )
+    };
+    let (a_el, a, a_chg) = time("a", "Attack", env.attack_ms, 5000.0, 5.0, "attack");
+    let (h_el, h, h_chg) = time("h", "Hold", env.hold_ms, 2000.0, 0.0, "hold");
+    let (d_el, d, d_chg) = time("d", "Decay", env.decay_ms, 5000.0, 250.0, "decay");
+    let (r_el, r, r_chg) = time("r", "Release", env.release_ms, 8000.0, 150.0, "release");
+    let (s_el, s, s_chg) = kit_bar(
         ui,
         t,
-        format!("ed-{part}-sf-env-{}-a", g.index),
-        "Attack",
-        f64::from(env.attack_ms),
-        (0.0, 5000.0, 5.0),
-        &format!("{:.0} ms", env.attack_ms),
-        mod_ring_for_target(snap, g.index, "attack"),
-    );
-    let (h_el, h_val, h_chg) = kit_knob_toned(
-        ui,
-        t,
-        format!("ed-{part}-sf-env-{}-h", g.index),
-        "Hold",
-        f64::from(env.hold_ms),
-        (0.0, 2000.0, 0.0),
-        &format!("{:.0} ms", env.hold_ms),
-        None,
-    );
-    let (d_el, d_val, d_chg) = kit_knob_toned(
-        ui,
-        t,
-        format!("ed-{part}-sf-env-{}-d", g.index),
-        "Decay",
-        f64::from(env.decay_ms),
-        (1.0, 5000.0, 250.0),
-        &format!("{:.0} ms", env.decay_ms),
-        mod_ring_for_target(snap, g.index, "decay"),
-    );
-    let (s_el, s_val, s_chg) = kit_knob_toned(
-        ui,
-        t,
-        format!("ed-{part}-sf-env-{}-s", g.index),
+        format!("{prefix}-s"),
         "Sustain",
         f64::from(env.sustain),
         (0.0, 1.0, 1.0),
         &format!("{:.0}%", env.sustain * 100.0),
-        None,
-    );
-    let (r_el, r_val, r_chg) = kit_knob_toned(
-        ui,
-        t,
-        format!("ed-{part}-sf-env-{}-r", g.index),
-        "Release",
-        f64::from(env.release_ms),
-        (1.0, 8000.0, 150.0),
-        &format!("{:.0} ms", env.release_ms),
-        mod_ring_for_target(snap, g.index, "release"),
+        ring("sustain"),
     );
 
-    if edited.changed {
-        let next = curve_to_env(&state.amp_env_model, env);
+    let next = if edited.changed {
+        Some((curve_to_env(&state.amp_env_model, env), 1))
+    } else if a_chg || h_chg || d_chg || s_chg || r_chg {
+        let set = EditorEnvelope {
+            attack_ms: a as f32,
+            hold_ms: h as f32,
+            decay_ms: d.max(1.0) as f32,
+            sustain: s as f32,
+            release_ms: r.max(1.0) as f32,
+        };
+        Some((set, 0))
+    } else {
+        None
+    };
+    if let Some((next, source)) = next {
         for &gid in targets {
             emit_edit(
                 out,
                 part,
-                drag_tx_id(part, 4, gid, 1),
+                drag_tx_id(part, 4, gid, source),
                 EditOp::SetGroupEnvelope {
                     group: gid,
                     attack_ms: next.attack_ms,
@@ -740,28 +547,21 @@ fn amp_envelope_card(
                 },
             );
         }
-    } else if a_chg || h_chg || d_chg || s_chg || r_chg {
-        for &gid in targets {
-            emit_edit(
-                out,
-                part,
-                drag_tx_id(part, 4, gid, 0),
-                EditOp::SetGroupEnvelope {
-                    group: gid,
-                    attack_ms: a_val as f32,
-                    hold_ms: h_val as f32,
-                    decay_ms: d_val as f32,
-                    sustain: s_val as f32,
-                    release_ms: r_val as f32,
-                },
-            );
-        }
     }
 
-    card(
+    let plot = plane(
         t,
-        [header, env_plot, strip(t, [a_el, h_el, d_el, s_el, r_el])],
-    )
+        Role::Inset,
+        stack![env_curve, note_off]
+            .h(t.size.control * 5.0)
+            .w(Len::Pct(100.0)),
+    );
+    stacked([
+        line(t, [title(t, "Envelope")], []),
+        plot,
+        rule(t),
+        columns([a_el, h_el, d_el, s_el, r_el]),
+    ])
 }
 
 fn fx_signal_glyph(kind: &str) -> SignalGlyph {
@@ -865,8 +665,9 @@ fn filter_eq_response_curve(fx: &EditorEffectSlot) -> Vec<(f64, f64)> {
     pts
 }
 
+/// The slot bay beside the amplifier, the selected effect's band, and the open picker.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-fn insert_fx_card(
+fn insert_fx(
     ui: &mut Ui,
     t: &Tokens,
     snap: &EditorSnapshot,
@@ -876,7 +677,7 @@ fn insert_fx_card(
     selection: &mut EditorSelection,
     state: &mut WorkbenchUiState,
     out: &mut Vec<Action>,
-) -> El {
+) -> (El, Option<El>, El) {
     let rack_kind = EditorRack::Group(g.index);
     let scope = EditScope::Rack {
         part: part_u8,
@@ -885,13 +686,9 @@ fn insert_fx_card(
     let existing: Vec<&EditorEffectSlot> = snap
         .effects
         .iter()
-        .filter(|e| e.rack == rack_kind)
+        .filter(|e| e.rack == rack_kind && !e.empty && !e.kind.is_empty())
         .collect();
-    let active_count = existing
-        .iter()
-        .filter(|e| !e.empty && !e.kind.is_empty())
-        .count();
-    let max_slot = existing
+    let slots = existing
         .iter()
         .map(|e| usize::from(e.slot) + 1)
         .max()
@@ -902,40 +699,25 @@ fn insert_fx_card(
         ui,
         t,
         format!("ed-{part}-sf-fx-reorder"),
-        "Reorder",
+        "Move",
         state.setup_fx_reorder_mode,
         ToggleStyle::neutral(),
     );
     if reorder_hit {
         state.setup_fx_reorder_mode = !state.setup_fx_reorder_mode;
     }
-
-    let (open_rack_btn, open_rack_hit) =
-        kit_btn_ghost(ui, t, format!("ed-{part}-sf-fx-open-rack"), "FX Rack");
-    if open_rack_hit {
+    let (rack_btn, rack_hit) = kit_btn_ghost(ui, t, format!("ed-{part}-sf-fx-open-rack"), "Rack");
+    if rack_hit {
         selection.active_rack = rack_kind;
         selection.pillar = EditorPillar::Processing;
         state.sub_tab = WorkbenchTab::FxBuses;
         state.last_pillar = EditorPillar::Processing;
     }
+    let head = line(t, [title(t, "Insert FX")], [hhair([reorder_btn, rack_btn])]);
 
-    let header = collapsible_header(
-        ui,
-        t,
-        format!("ed-{part}-sf-fx-toggle"),
-        "Insert FX",
-        &format!("{active_count}/{max_slot} slots"),
-        &mut state.setup_fx_open,
-        vec![strip_nowrap(t, [reorder_btn, open_rack_btn])],
-    );
-
-    if !state.setup_fx_open {
-        return card(t, [header]);
-    }
-
-    // Full drag-to-reorder delegate when user toggles Reorder mode (keeps `fx_chain::group_fx_strip` live!)
+    // Dragging slots about is the FX tab's own strip, shown in place of the bay.
     if state.setup_fx_reorder_mode {
-        let rack_el = fx_chain::group_fx_strip(
+        let strip = fx_chain::group_fx_strip(
             ui,
             t,
             snap,
@@ -945,310 +727,229 @@ fn insert_fx_card(
             state,
             out,
         );
-        return card(t, [header, rule(t), rack_el]);
+        return (stacked([head, rule(t)]), Some(strip), spacer());
     }
 
     let id_prefix = format!("ed-{part}-sf-grpfx-{}", g.index);
-    let picker_anchor = format!("{id_prefix}-picker");
-    let mut slot_cards: Vec<El> = Vec::with_capacity(max_slot);
-
-    for idx in 0..max_slot {
-        let slot_u8 = u8::try_from(idx).unwrap_or(u8::MAX);
+    let mut cells: Vec<El> = Vec::with_capacity(slots);
+    for idx in 0..slots {
+        let slot = u8::try_from(idx).unwrap_or(u8::MAX);
         let slot_id = format!("{id_prefix}-slot-{idx}");
-        let entry = existing.iter().copied().find(|e| e.slot == slot_u8);
-        let is_empty = entry.is_none_or(|e| e.empty || e.kind.is_empty());
-        let is_sel = selection.group_fx_slot == slot_u8;
-
+        let entry = existing.iter().copied().find(|e| e.slot == slot);
         if activated(ui, &slot_id) {
-            selection.group_fx_slot = slot_u8;
-            if is_empty {
-                state.fx_picker_target = Some((scope, slot_u8));
+            selection.group_fx_slot = slot;
+            if entry.is_none() {
+                state.fx_picker_target = Some((scope, slot));
                 state.fx_picker_open = true;
             }
         }
-
-        let card_el = if let Some(fx) = entry.filter(|e| !e.empty && !e.kind.is_empty()) {
-            let (pwr_el, pwr_hit) = kit_toggle(
-                ui,
-                t,
-                format!("{slot_id}-byp"),
-                if fx.bypassed { "Off" } else { "On" },
-                !fx.bypassed,
-                ToggleStyle::latch(Tone::Warning),
-            );
-            if pwr_hit {
+        let number = tally(format!("{}", idx + 1), "0", Tone::Dim);
+        let (body, name) = if let Some(fx) = entry {
+            let power_id = format!("{slot_id}-byp");
+            if activated(ui, &power_id) {
                 emit_edit(
                     out,
                     part,
                     0,
                     EditOp::SetEffectBypass {
                         scope,
-                        slot: slot_u8,
+                        slot,
                         bypassed: !fx.bypassed,
                     },
                 );
             }
-
+            let ink = if fx.bypassed { Tone::Dim } else { Tone::Ink };
             let level = fx.params.first().map_or(0.62, |p| p.norm.clamp(0.15, 0.95));
-            let glyph_el = signal_glyph(t, fx_signal_glyph(&fx.kind), level, !fx.bypassed)
-                .size(t.size.control, t.size.control)
-                .align_self(Align::Center);
-
-            let top_row = bar(
+            let led = row![dot(
                 t,
-                [label(t, format!("{}", idx + 1))
+                if fx.bypassed {
+                    Tone::Hairline
+                } else {
+                    Tone::Success
+                }
+            )]
+            .center()
+            .size(t.size.control, t.size.control)
+            .shrink(0)
+            .tip("Power")
+            .control(A11y::new(format!("Power, slot {}", idx + 1), "switch"))
+            .id(&power_id);
+            let lead = htight([
+                number,
+                signal_glyph(t, fx_signal_glyph(&fx.kind), level, !fx.bypassed)
+                    .size(t.size.icon, t.size.icon)
+                    .shrink(0),
+                label(t, &fx.kind)
                     .ty(Type::Caption)
-                    .face(Face::Mono)
-                    .tone(if is_sel { Tone::Warning } else { Tone::Dim })
-                    .el()],
-                [pwr_el],
-            );
-            let name_el = label(t, &fx.kind)
-                .ty(Type::Caption)
-                .tone(if fx.bypassed { Tone::Dim } else { Tone::Ink })
-                .el()
-                .lines(1)
-                .align_self(Align::Center);
-
-            let role = if is_sel { Role::Control } else { Role::Group };
-            Skin::new(role)
-                .apply(
-                    t,
-                    block_of(t, [top_row, glyph_el, name_el]).align(Align::Stretch),
-                )
-                .grow(1.0)
-                .min_w(t.size.control * 3.0)
-                .id(&slot_id)
-                .control(A11y::new(
-                    format!("FX slot {}: {}", idx + 1, fx.kind),
-                    "button",
-                ))
+                    .tone(ink)
+                    .el()
+                    .lines(1)
+                    .min_w(0),
+            ])
+            .grow(1.0)
+            .min_w(0);
+            (row![lead, led], format!("Slot {}: {}", idx + 1, fx.kind))
         } else {
-            let top_row = bar(
-                t,
-                [label(t, format!("{}", idx + 1))
-                    .ty(Type::Caption)
-                    .face(Face::Mono)
-                    .tone(Tone::Dim)
-                    .el()],
-                Vec::<El>::new(),
-            );
-            let plus_el = label(t, "+")
-                .ty(Type::Title)
-                .tone(Tone::Dim)
-                .el()
-                .align_self(Align::Center);
-            let sub_el = label(t, if idx < 4 { "Pre" } else { "Post" })
-                .ty(Type::Caption)
-                .face(Face::Mono)
-                .tone(Tone::Dim)
-                .el()
-                .align_self(Align::Center);
-
-            Skin::new(Role::Inset)
-                .apply(
-                    t,
-                    block_of(t, [top_row, plus_el, sub_el]).align(Align::Stretch),
-                )
-                .grow(1.0)
-                .min_w(t.size.control * 3.0)
-                .id(&slot_id)
-                .control(A11y::new(format!("Add FX to slot {}", idx + 1), "button"))
+            (
+                strip_nowrap(t, [number, title(t, "+")]),
+                format!("Add to slot {}", idx + 1),
+            )
         };
-
-        slot_cards.push(card_el);
+        let body = body
+            .align(Align::Center)
+            // Two rows of slots stand as tall as the amplifier's three of bars.
+            .min_h(t.size.control * 1.5)
+            .pad((0.0, 0.0, 0.0, t.space.m))
+            .control(A11y::new(name, "button"))
+            .id(&slot_id);
+        let selected = entry.is_some() && selection.group_fx_slot == slot;
+        cells.push(if selected {
+            plane(t, Role::Control, body)
+        } else {
+            body
+        });
     }
+    let bay = stacked([head, rule(t), cell_grid(t, cells, 4)]);
 
-    let slots_strip = if max_slot <= 8 {
-        cells(t, slot_cards)
-    } else {
-        strip_nowrap(t, slot_cards)
-            .scroll_x()
-            .id(format!("{id_prefix}-scroll"))
-    };
-
-    // Quick FX picker popover when clicking an empty slot or Replace button
-    let picker_open_here =
-        state.fx_picker_open && matches!(state.fx_picker_target, Some((s, _)) if s == scope);
-    let mut local_open = picker_open_here;
-    let menu_items = build_quick_fx_menu(snap);
-    let (picker_el, picked) = action_menu_at(
+    // The picker opens at the slot it fills.
+    let target = state
+        .fx_picker_target
+        .filter(|(s, _)| state.fx_picker_open && *s == scope);
+    let mut open = target.is_some();
+    let anchor = format!("{id_prefix}-slot-{}", target.map_or(0, |(_, slot)| slot));
+    let (picker, picked) = action_menu_at(
         ui,
         t,
-        &picker_anchor,
+        &anchor,
         MenuPlace::default().columns(3),
-        &mut local_open,
-        menu_items,
+        &mut open,
+        build_quick_fx_menu(snap),
     );
-    if picker_open_here && !local_open {
+    if target.is_some() && !open {
         state.fx_picker_open = false;
     }
-    if let Some(choice) = picked
-        && let Some((target_scope, target_slot)) = state.fx_picker_target
-    {
-        match choice {
-            QuickFxChoice::Insert(effect_kind) => emit_edit(
-                out,
-                part,
-                0,
-                EditOp::InsertEffect {
-                    scope: target_scope,
-                    slot: target_slot,
-                    effect_kind,
-                },
-            ),
-            QuickFxChoice::Clear => emit_edit(
-                out,
-                part,
-                0,
-                EditOp::RemoveEffect {
-                    scope: target_scope,
-                    slot: target_slot,
-                },
-            ),
-        }
+    if let (Some(choice), Some((scope, slot))) = (picked, target) {
+        let op = match choice {
+            QuickFxChoice::Insert(effect_kind) => EditOp::InsertEffect {
+                scope,
+                slot,
+                effect_kind,
+            },
+            QuickFxChoice::Clear => EditOp::RemoveEffect { scope, slot },
+        };
+        emit_edit(out, part, 0, op);
         state.fx_picker_open = false;
         state.fx_picker_target = None;
     }
 
-    // Inline Selected Slot Controls + Filter/EQ Response Curve Preview directly below 1..8 strip
-    let mut body_items: Vec<El> = vec![header, slots_strip];
-
-    if let Some(sel_fx) = existing
+    let detail = existing
         .iter()
         .copied()
-        .find(|e| e.slot == selection.group_fx_slot && !e.empty && !e.kind.is_empty())
-    {
-        let (rep_btn, rep_hit) =
-            kit_btn_soft(ui, t, format!("{id_prefix}-sel-replace"), "Change FX");
-        if rep_hit {
-            state.fx_picker_target = Some((scope, sel_fx.slot));
-            state.fx_picker_open = true;
-        }
-        let (rem_btn, rem_hit) = kit_btn_danger(ui, t, format!("{id_prefix}-sel-remove"), "Remove");
-        if rem_hit {
+        .find(|e| e.slot == selection.group_fx_slot)
+        .map(|fx| effect_band(ui, t, snap, part, g, scope, &id_prefix, fx, state, out));
+    (bay, detail, picker)
+}
+
+/// The selected effect: its response, where it has one, beside its parameters.
+#[allow(clippy::too_many_arguments)]
+fn effect_band(
+    ui: &mut Ui,
+    t: &Tokens,
+    snap: &EditorSnapshot,
+    part: usize,
+    g: &EditorGroup,
+    scope: EditScope,
+    id_prefix: &str,
+    fx: &EditorEffectSlot,
+    state: &mut WorkbenchUiState,
+    out: &mut Vec<Action>,
+) -> El {
+    let (swap_btn, swap_hit) = kit_btn_ghost(ui, t, format!("{id_prefix}-sel-replace"), "Replace");
+    if swap_hit {
+        state.fx_picker_target = Some((scope, fx.slot));
+        state.fx_picker_open = true;
+    }
+    let (remove_btn, remove_hit) =
+        kit_btn_danger(ui, t, format!("{id_prefix}-sel-remove"), "Remove");
+    if remove_hit {
+        emit_edit(
+            out,
+            part,
+            0,
+            EditOp::RemoveEffect {
+                scope,
+                slot: fx.slot,
+            },
+        );
+    }
+
+    let mut bars: Vec<El> = Vec::with_capacity(fx.params.len());
+    for pm in &fx.params {
+        let readout = if pm.display.is_empty() {
+            format!("{:.0}%", pm.norm * 100.0)
+        } else {
+            pm.display.clone()
+        };
+        let (el, value, changed) = kit_bar(
+            ui,
+            t,
+            format!("{id_prefix}-s{}-p{}", fx.slot, pm.id),
+            &pm.name,
+            f64::from(pm.norm),
+            (0.0, 1.0, f64::from(pm.default_norm)),
+            &readout,
+            mod_ring_for_target(snap, g.index, &pm.name),
+        );
+        if changed {
             emit_edit(
                 out,
                 part,
-                0,
-                EditOp::RemoveEffect {
+                drag_tx_id(part, 12, usize::from(fx.slot), usize::from(pm.id)),
+                EditOp::SetEffectParam {
                     scope,
-                    slot: sel_fx.slot,
+                    slot: fx.slot,
+                    param: pm.id,
+                    value: value as f32,
                 },
             );
         }
-
-        let stage_tag = if sel_fx.slot < 4 {
-            "Pre-Amp"
-        } else {
-            "Post-Amp"
-        };
-        let sel_hdr = bar(
-            t,
-            [strip_nowrap(
-                t,
-                [
-                    dot(
-                        t,
-                        if sel_fx.bypassed {
-                            Tone::Dim
-                        } else {
-                            Tone::Success
-                        },
-                    ),
-                    label(t, &sel_fx.kind)
-                        .ty(Type::Label)
-                        .tone(if sel_fx.bypassed {
-                            Tone::Dim
-                        } else {
-                            Tone::Ink
-                        })
-                        .el(),
-                    label(t, format!("Slot {} · {stage_tag}", sel_fx.slot + 1))
-                        .ty(Type::Caption)
-                        .face(Face::Mono)
-                        .tone(Tone::Dim)
-                        .el(),
-                ],
-            )],
-            [strip_nowrap(t, [rep_btn.id(&picker_anchor), rem_btn])],
-        );
-
-        let mut detail_items: Vec<El> = vec![sel_hdr];
-
-        if is_filter_or_eq(&sel_fx.kind) {
-            let curve_pts = filter_eq_response_curve(sel_fx);
-            let plot_tone = if sel_fx.bypassed {
-                Tone::Dim
-            } else {
-                Tone::Warning
-            };
-            let spec = ResponsePlotCanvas::from_tokens(t)
-                .plot_ink(t.tone(plot_tone))
-                .edge_color(t.tone(plot_tone))
-                .reduction(vec![curve_pts.clone()])
-                .curve(curve_pts)
-                .grid(vec![0.25, 0.5, 0.75], vec![0.2, 0.4, 0.6, 0.8])
-                .zero(0.5);
-            detail_items.push(well(
-                t,
-                [response_plot_canvas(spec).h(t.size.control * 2.5)],
-            ));
-        }
-
-        if !sel_fx.params.is_empty() {
-            let mut param_knobs: Vec<El> = Vec::with_capacity(sel_fx.params.len());
-            for pm in &sel_fx.params {
-                let readout = if pm.display.is_empty() {
-                    format!("{:.0}%", pm.norm * 100.0)
-                } else {
-                    pm.display.clone()
-                };
-                let (k_el, k_val, k_chg) = kit_knob_toned(
-                    ui,
-                    t,
-                    format!("{id_prefix}-s{}-p{}", sel_fx.slot, pm.id),
-                    &pm.name,
-                    f64::from(pm.norm),
-                    (0.0, 1.0, f64::from(pm.default_norm)),
-                    &readout,
-                    mod_ring_for_target(snap, g.index, &pm.name),
-                );
-                if k_chg {
-                    emit_edit(
-                        out,
-                        part,
-                        drag_tx_id(part, 12, usize::from(sel_fx.slot), usize::from(pm.id)),
-                        EditOp::SetEffectParam {
-                            scope,
-                            slot: sel_fx.slot,
-                            param: pm.id,
-                            value: k_val as f32,
-                        },
-                    );
-                }
-                param_knobs.push(k_el);
-            }
-            detail_items.push(strip(t, param_knobs));
-        }
-
-        body_items.push(Skin::new(Role::Inset).apply(t, group(t, detail_items)));
-    } else {
-        body_items.push(bar(
-            t,
-            [label(t, "Click any empty + slot to insert an effect.")
-                .ty(Type::Caption)
-                .tone(Tone::Dim)
-                .el()],
-            [label(t, "").el().id(&picker_anchor)],
-        ));
+        bars.push(el);
     }
 
-    stack![card(t, body_items).w(Len::Pct(100.0)), picker_el]
+    let mut parts = vec![
+        line(t, [title(t, &fx.kind)], [hhair([swap_btn, remove_btn])]),
+        rule(t),
+    ];
+    if is_filter_or_eq(&fx.kind) {
+        let pts = filter_eq_response_curve(fx);
+        let ink = t.tone(if fx.bypassed { Tone::Dim } else { Tone::Accent });
+        let spec = ResponsePlotCanvas::from_tokens(t)
+            .plot_ink(ink)
+            .edge_color(ink)
+            .reduction(vec![pts.clone()])
+            .curve(pts)
+            .grid(vec![0.25, 0.5, 0.75], vec![0.2, 0.4, 0.6, 0.8])
+            .zero(0.5);
+        let plot = plane(
+            t,
+            Role::Inset,
+            stacked([response_plot_canvas(spec)
+                .min_h(t.size.control * 3.0)
+                .grow(1.0)]),
+        );
+        parts.push(if bars.is_empty() {
+            plot
+        } else {
+            columns([plot, cell_grid(t, bars, 1)])
+        });
+    } else if !bars.is_empty() {
+        parts.push(cell_grid(t, bars, 4));
+    }
+    stacked(parts)
 }
 
 fn build_quick_fx_menu(snap: &EditorSnapshot) -> Vec<MenuItem<QuickFxChoice>> {
-    let mut rows = vec![heading("Insert Effect")];
+    let mut rows = vec![heading("Insert")];
     if snap.available_effects.is_empty() {
         for fx in QUICK_EFFECTS {
             rows.push(item(fx, QuickFxChoice::Insert(fx.to_owned())));
@@ -1259,7 +960,7 @@ fn build_quick_fx_menu(snap: &EditorSnapshot) -> Vec<MenuItem<QuickFxChoice>> {
         }
     }
     rows.push(separator());
-    rows.push(item("Clear Slot", QuickFxChoice::Clear));
+    rows.push(item("Clear", QuickFxChoice::Clear));
     rows
 }
 
@@ -1305,23 +1006,16 @@ fn curve_to_env(model: &CurveModel, fallback: EditorEnvelope) -> EditorEnvelope 
     }
 }
 
-fn lfo_card(
+fn lfos(
     ui: &mut Ui,
     t: &Tokens,
     part: usize,
     g: &EditorGroup,
     targets: &[usize],
-    state: &mut WorkbenchUiState,
     out: &mut Vec<Action>,
 ) -> El {
-    let (add_el, add_hit) = kit_btn_soft(
-        ui,
-        t,
-        format!("ed-{part}-sf-lfo-add-{}", g.index),
-        "+ Add LFO",
-    );
+    let (add_el, add_hit) = kit_btn_add(ui, t, format!("ed-{part}-sf-lfo-add-{}", g.index), "LFO");
     if add_hit {
-        state.setup_lfo_open = true;
         for &gid in targets {
             emit_edit(
                 out,
@@ -1335,157 +1029,107 @@ fn lfo_card(
             );
         }
     }
-
-    let header = collapsible_header(
-        ui,
-        t,
-        format!("ed-{part}-sf-lfo-toggle"),
-        "LFO Modulators",
-        &format!("{} active", g.lfos.len()),
-        &mut state.setup_lfo_open,
-        vec![add_el],
-    );
-
-    if !state.setup_lfo_open {
-        return card(t, [header]);
-    }
-
-    let mut rows: Vec<El> = vec![header, rule(t)];
-    if g.lfos.is_empty() {
-        rows.push(
-            label(t, "No LFOs on this group — click + Add LFO to create one.")
-                .ty(Type::Caption)
-                .tone(Tone::Dim)
-                .el(),
+    let mut rows = vec![line(t, [title(t, "LFO")], [add_el])];
+    for lfo in &g.lfos {
+        let prefix = format!("ed-{part}-sf-lfo-{}-{}", g.index, lfo.index);
+        let mut wave = usize::from(lfo.wave).min(LFO_WAVES.len() - 1);
+        let wave_seg = segmented(ui, t, &format!("{prefix}-wave"), &mut wave, &LFO_WAVES).neutral();
+        let wave_changed = wave_seg.changed();
+        let (rate_el, rate, rate_chg) = kit_bar(
+            ui,
+            t,
+            format!("{prefix}-rate"),
+            "Rate",
+            f64::from(lfo.rate_hz),
+            (0.05, 20.0, 2.0),
+            &format!("{:.2} Hz", lfo.rate_hz),
+            None,
         );
-    } else {
-        for lfo in &g.lfos {
-            let mut wave_idx = usize::from(lfo.wave).min(LFO_WAVES.len() - 1);
-            let wave_seg = segmented(
-                ui,
-                t,
-                &format!("ed-{part}-sf-lfo-{}-{}-wave", g.index, lfo.index),
-                &mut wave_idx,
-                &LFO_WAVES,
-            )
-            .neutral();
-            let wave_changed = wave_seg.changed();
-
-            let (rate_el, rate_val, rate_chg) = kit_knob_val(
-                ui,
-                t,
-                format!("ed-{part}-sf-lfo-{}-{}-rate", g.index, lfo.index),
-                "Rate",
-                f64::from(lfo.rate_hz),
-                (0.05, 20.0, 2.0),
-                &format!("{:.2} Hz", lfo.rate_hz),
-                None,
-            );
-            let (fade_el, fade_val, fade_chg) = kit_knob_val(
-                ui,
-                t,
-                format!("ed-{part}-sf-lfo-{}-{}-fade", g.index, lfo.index),
-                "Fade",
-                f64::from(lfo.fade_ms),
-                (0.0, 3000.0, 0.0),
-                &format!("{:.0} ms", lfo.fade_ms),
-                None,
-            );
-            let (phase_el, phase_val, phase_chg) = kit_knob_val(
-                ui,
-                t,
-                format!("ed-{part}-sf-lfo-{}-{}-phase", g.index, lfo.index),
-                "Phase",
-                f64::from(lfo.phase),
-                (0.0, 1.0, 0.0),
-                &format!("{:.0} deg", lfo.phase * 360.0),
-                None,
-            );
-
-            let (free_el, free_hit) = kit_toggle(
-                ui,
-                t,
-                format!("ed-{part}-sf-lfo-{}-{}-free", g.index, lfo.index),
-                if lfo.free_clock { "Free" } else { "Sync" },
-                lfo.free_clock,
-                ToggleStyle::neutral(),
-            );
-            let (del_el, del_hit) = kit_btn_danger(
-                ui,
-                t,
-                format!("ed-{part}-sf-lfo-{}-{}-del", g.index, lfo.index),
-                "×",
-            );
+        let (fade_el, fade, fade_chg) = kit_bar_tapered(
+            ui,
+            t,
+            format!("{prefix}-fade"),
+            "Fade",
+            f64::from(lfo.fade_ms),
+            (3000.0, 0.0),
+            &format!("{:.0} ms", lfo.fade_ms),
+            None,
+        );
+        let (phase_el, phase, phase_chg) = kit_bar(
+            ui,
+            t,
+            format!("{prefix}-phase"),
+            "Phase",
+            f64::from(lfo.phase),
+            (0.0, 1.0, 0.0),
+            &format!("{:.0}°", lfo.phase * 360.0),
+            None,
+        );
+        let (free_el, free_hit) = kit_toggle(
+            ui,
+            t,
+            format!("{prefix}-free"),
+            if lfo.free_clock { "Free" } else { "Sync" },
+            lfo.free_clock,
+            ToggleStyle::neutral(),
+        );
+        let (del_el, del_hit) = kit_btn_danger(ui, t, format!("{prefix}-del"), "×");
+        for &gid in targets {
             if del_hit {
-                for &gid in targets {
-                    emit_edit(
-                        out,
-                        part,
-                        0,
-                        EditOp::RemoveLfo {
-                            group: gid,
-                            lfo: lfo.index,
-                        },
-                    );
-                }
+                emit_edit(
+                    out,
+                    part,
+                    0,
+                    EditOp::RemoveLfo {
+                        group: gid,
+                        lfo: lfo.index,
+                    },
+                );
             }
-
             if wave_changed || rate_chg || fade_chg || phase_chg || free_hit {
-                let next_free = if free_hit {
-                    !lfo.free_clock
-                } else {
-                    lfo.free_clock
-                };
-                for &gid in targets {
-                    emit_edit(
-                        out,
-                        part,
-                        drag_tx_id(part, 5, gid, lfo.index),
-                        EditOp::SetGroupLfo {
-                            group: gid,
-                            lfo: lfo.index,
-                            wave: u8::try_from(wave_idx).unwrap_or(0),
-                            rate_hz: rate_val as f32,
-                            fade_ms: fade_val as f32,
-                            phase: phase_val as f32,
-                            free_clock: next_free,
-                        },
-                    );
-                }
+                emit_edit(
+                    out,
+                    part,
+                    drag_tx_id(part, 5, gid, lfo.index),
+                    EditOp::SetGroupLfo {
+                        group: gid,
+                        lfo: lfo.index,
+                        wave: u8::try_from(wave).unwrap_or(0),
+                        rate_hz: rate as f32,
+                        fade_ms: fade as f32,
+                        phase: phase as f32,
+                        free_clock: lfo.free_clock != free_hit,
+                    },
+                );
             }
-
-            let preview_pts = lfo_preview_points(wave_idx, lfo.phase);
-            let preview_el = well(t, [curve(t, preview_pts, Tone::Accent, t.stroke.regular)])
-                .h(t.size.control * 2.0);
-
-            rows.push(
-                Skin::new(Role::Inset).apply(
-                    t,
-                    group(
-                        t,
-                        [
-                            bar(
-                                t,
-                                [
-                                    label(t, format!("LFO {}", lfo.index + 1))
-                                        .ty(Type::Caption)
-                                        .face(Face::Mono)
-                                        .tone(Tone::Ink)
-                                        .el(),
-                                    wave_seg.el(),
-                                ],
-                                [free_el, del_el],
-                            ),
-                            preview_el,
-                            strip(t, [rate_el, fade_el, phase_el]),
-                        ],
-                    ),
-                ),
-            );
         }
+        let shape = plane(
+            t,
+            Role::Inset,
+            stacked([curve(
+                t,
+                lfo_preview_points(wave, lfo.phase),
+                Tone::Accent,
+                t.stroke.regular,
+            )
+            .h(t.size.control * 3.0)
+            .grow(1.0)]),
+        );
+        rows.extend([
+            rule(t),
+            line(
+                t,
+                [
+                    tally(format!("{}", lfo.index + 1), "0", Tone::Dim),
+                    wave_seg.el(),
+                ],
+                [hhair([free_el, del_el])],
+            ),
+            rule(t),
+            columns([shape, cell_grid(t, vec![rate_el, fade_el, phase_el], 1)]),
+        ]);
     }
-
-    card(t, rows)
+    stacked(rows)
 }
 
 fn lfo_preview_points(wave: usize, phase: f32) -> Arc<[(f32, f32)]> {
@@ -1515,59 +1159,27 @@ fn lfo_preview_points(wave: usize, phase: f32) -> Arc<[(f32, f32)]> {
     Arc::from(pts)
 }
 
-fn compact_mod_summary(
+fn mod_routes(
     ui: &mut Ui,
     t: &Tokens,
     snap: &EditorSnapshot,
     part: usize,
     grp: usize,
-    state: &mut WorkbenchUiState,
     out: &mut Vec<Action>,
 ) -> El {
-    let routes: Vec<_> = snap.mod_routes.iter().filter(|r| r.group == grp).collect();
-    let header = collapsible_header(
-        ui,
-        t,
-        format!("ed-{part}-sf-mod-toggle"),
-        "Active Modulation Routes",
-        &format!("{} routes", routes.len()),
-        &mut state.setup_mod_open,
-        Vec::new(),
-    );
-
-    if !state.setup_mod_open {
-        return card(t, [header]);
-    }
-
-    if routes.is_empty() {
-        return card(
-            t,
-            [
-                header,
-                rule(t),
-                label(
-                    t,
-                    "No routes on this group — open the Modulation tab to drag or add routes.",
-                )
-                .ty(Type::Caption)
-                .tone(Tone::Dim)
-                .el(),
-            ],
-        );
-    }
-
-    let mut rows: Vec<El> = Vec::with_capacity(routes.len());
-    for r in routes {
-        let (sl_el, dv_val, dv_chg) = kit_slider_val(
+    let mut bars: Vec<El> = Vec::new();
+    for r in snap.mod_routes.iter().filter(|r| r.group == grp) {
+        let (el, depth, changed) = kit_bar(
             ui,
             t,
             format!("ed-{part}-sf-mtx-{grp}-r-{}-depth", r.index),
-            &format!("{} -> {}", r.source, r.target),
+            &format!("{} > {}", r.source, r.target),
             f64::from(r.depth),
-            (-1.0, 1.0, 0.0, 0),
+            (-1.0, 1.0, 0.0),
             &format!("{:+.0}%", r.depth * 100.0),
+            None,
         );
-        if dv_chg {
+        if changed {
             emit_edit(
                 out,
                 part,
@@ -1575,22 +1187,16 @@ fn compact_mod_summary(
                 EditOp::SetModRouteDepth {
                     group: grp,
                     route: r.index,
-                    depth: dv_val as f32,
+                    depth: depth as f32,
                 },
             );
         }
-        rows.push(sl_el);
+        bars.push(el);
     }
-
-    card(
-        t,
-        [
-            header,
-            rule(t),
-            group(t, rows)
-                .max_h(t.size.control * 7.0)
-                .scroll_y()
-                .id(format!("ed-{part}-sf-mtx-scroll")),
-        ],
-    )
+    let count = tally(format!("{}", bars.len()), "00", Tone::Dim);
+    stacked([
+        line(t, [title(t, "Modulation")], [count]),
+        rule(t),
+        cell_grid(t, bars, 1),
+    ])
 }

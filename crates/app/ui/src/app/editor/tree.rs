@@ -1,20 +1,16 @@
-//! KODA-Style 3-Tier Left Hierarchy Panel:
-//! 1. `Articulations / Keyswitches` (color-coded left accent notch, keyswitch note badge, active dot)
-//! 2. `Buses / Signals` (color indicator dot, output stem, M/S toggles, `+ Bus`)
-//! 3. `Groups & Zones` (color-coded notch, expand/collapse zones, M/S/P toggles, `+ Group`,
-//!    preserving right-click `"Open Sample Location"` on sample zones)
-//! + pinned bottom filter input (`Filter groups & zones...`).
+//! The structure tree: one flush panel of control-high rows, a hairline between its tiers.
 //!
-//! 100% live-wired to `EditOp`s and `Action::Articulation` / `Action::RevealPath`, with
-//! zero design-system violations (`0/0/0/0/0/0`).
+//! Keyswitches, buses, groups with their zones, scripts and macros, over a filter at the foot.
+//! Right-click a bus, group or zone for its menu (a zone's holds `Open Sample Location`).
 
+use kontra_design::{Icon, glyph, hhair, note_name, tally};
 use kontra_protocol::edit::{
     EditOp, EditScope, EditorPillar, EditorRack, EditorSelection, EditorSnapshot,
 };
 use morf::geometry::Point;
 use morf::prelude::*;
-use morf_kit::container::{self, group, inspector, strip_nowrap, well};
-use morf_kit::{Face, Role, Skin, Tokens, Tone, Type, activated, dot, label, plate, rule};
+use morf_kit::container::strip_nowrap;
+use morf_kit::{Face, Role, Tokens, Tone, Type, activated, dot, label, plate, rule};
 use morf_kit_controls::ToggleStyle;
 use morf_kit_entry::{EntryOpts, entry};
 use morf_kit_overlay::{MenuItem, context_menu, heading, item, separator, submenu};
@@ -22,9 +18,10 @@ use morf_kit_overlay::{MenuItem, context_menu, heading, item, separator, submenu
 use super::super::{Action, Part};
 use super::widgets::{
     TreeContextTarget, WorkbenchTab, WorkbenchUiState, accent_notch, articulation_color, bus_color,
-    emit_edit, kit_btn_danger, kit_btn_ghost, kit_btn_soft, kit_toggle, midi_note_label,
-    selected_group, status_dot,
+    emit_edit, kit_btn_add, kit_btn_danger, kit_btn_ghost, kit_toggle, line, plane, selected_group,
+    stacked, status_dot, title,
 };
+use crate::theme::{TEXT, secondary};
 
 #[derive(Debug, Clone)]
 enum TreeCtxAction {
@@ -79,9 +76,27 @@ pub(super) fn existing_sample_path(raw: &str) -> Option<String> {
     None
 }
 
-fn tree_row_shell(t: &Tokens, selected: bool, body: El) -> El {
-    let role = if selected { Role::Control } else { Role::Group };
-    Skin::new(role).apply(t, body)
+/// A row of the tree; the selected one steps up a plane.
+fn tree_row(t: &Tokens, selected: bool, body: El) -> El {
+    if selected {
+        plane(t, Role::Control, body)
+    } else {
+        body
+    }
+}
+
+/// A row whose `lead` takes all the room its `end` controls leave.
+fn led_row(t: &Tokens, lead: El, end: impl IntoIterator<Item = El>) -> El {
+    let end = end.into_iter().map(|e| e.shrink(0));
+    strip_nowrap(t, [lead.grow(1.0).min_w(0)].into_iter().chain(end))
+        .min_h(t.size.control)
+        .pad((t.space.m, 0.0))
+        .shrink(0)
+}
+
+/// A tier's name and how many it holds.
+fn tier(t: &Tokens, name: &str, count: usize) -> [El; 2] {
+    [title(t, name), tally(count.to_string(), "0", Tone::Dim)]
 }
 
 fn collect_articulations(p: &Part, snap: &EditorSnapshot) -> Vec<ArticulationEntry> {
@@ -104,7 +119,7 @@ fn collect_articulations(p: &Part, snap: &EditorSnapshot) -> Vec<ArticulationEnt
                 });
                 ArticulationEntry {
                     name: name.clone(),
-                    keyswitch: ks.map(midi_note_label),
+                    keyswitch: ks.map(note_name),
                     part_index: Some(i),
                     group_index,
                     active: i == p.articulation,
@@ -198,24 +213,18 @@ pub(super) fn view(
     } else {
         snap.library_name.as_str()
     };
-    let inst_row = tree_row_shell(
+    let inst_row = tree_row(
         t,
         inst_sel,
-        container::bar(
+        line(
             t,
-            [
-                dot(t, Tone::Accent),
-                label(t, inst_name)
-                    .ty(Type::Label)
-                    .tone(Tone::Ink)
-                    .el()
-                    .lines(1),
-            ],
-            [label(t, format!("{}v", snap.active_voices))
-                .ty(Type::Caption)
-                .face(Face::Mono)
-                .tone(Tone::Dim)
-                .el()],
+            [label(t, inst_name)
+                .ty(Type::Label)
+                .tone(Tone::Ink)
+                .el()
+                .lines(1)
+                .min_w(0)],
+            [],
         ),
     )
     .id(&inst_id)
@@ -225,13 +234,7 @@ pub(super) fn view(
     // --- 1. TIER 1: ARTICULATIONS / KEYSWITCHES ---
     let articulations = collect_articulations(p, snap);
     if !articulations.is_empty() {
-        let mut art_header_end: Vec<El> = vec![
-            label(t, format!("{}", articulations.len()))
-                .ty(Type::Caption)
-                .face(Face::Mono)
-                .tone(Tone::Dim)
-                .el(),
-        ];
+        let mut art_header_end: Vec<El> = Vec::new();
         if state.tree_art_filter.is_some() {
             let (clear_el, clear_hit) =
                 kit_btn_ghost(ui, t, format!("ed-{part}-tree-art-clear"), "All");
@@ -241,12 +244,9 @@ pub(super) fn view(
             art_header_end.push(clear_el);
         }
 
-        let mut art_rows: Vec<El> = vec![container::bar(
+        let mut art_rows: Vec<El> = vec![line(
             t,
-            [label(t, "Articulations / Keyswitches")
-                .ty(Type::Caption)
-                .tone(Tone::Dim)
-                .el()],
+            tier(t, "Keyswitches", articulations.len()),
             art_header_end,
         )];
 
@@ -273,18 +273,12 @@ pub(super) fn view(
             }
 
             let notch = accent_notch(t, articulation_color(t, i));
-            let idx_el = label(t, format!("{}", i + 1))
-                .ty(Type::Caption)
-                .face(Face::Mono)
-                .tone(Tone::Dim)
-                .el()
-                .shrink(0);
             let name_el = label(t, &art.name)
                 .ty(Type::Label)
                 .tone(if is_active { Tone::Ink } else { Tone::Dim })
                 .el()
                 .lines(1)
-                .grow(1.0);
+                .min_w(0);
 
             let mut trailing: Vec<El> = Vec::new();
             if let Some(ks) = &art.keyswitch {
@@ -292,38 +286,27 @@ pub(super) fn view(
                     label(t, ks)
                         .ty(Type::Caption)
                         .face(Face::Mono)
-                        .tone(if is_active { Tone::Warning } else { Tone::Dim })
+                        .tone(if is_active { Tone::Ink } else { Tone::Dim })
                         .el(),
                 );
             }
-            if is_active {
-                trailing.push(dot(t, Tone::Warning));
-            }
-
             art_rows.push(
-                tree_row_shell(
-                    t,
-                    is_active,
-                    container::bar(
-                        t,
-                        [strip_nowrap(t, [notch, idx_el, name_el]).grow(1.0)],
-                        trailing,
-                    ),
-                )
-                .id(&art_id)
-                .control(A11y::new(
-                    format!("Select articulation {}", art.name),
-                    "button",
-                )),
+                tree_row(t, is_active, line(t, [notch, name_el], trailing))
+                    .id(&art_id)
+                    .control(A11y::new(
+                        format!("Select articulation {}", art.name),
+                        "button",
+                    )),
             );
         }
 
         sections.push(rule(t));
-        sections.push(group(t, art_rows));
+        sections.push(stacked(art_rows));
     }
 
     // --- 2. TIER 2: BUSES / SIGNALS ---
-    let (add_bus_el, add_bus_hit) = kit_btn_soft(ui, t, format!("ed-{part}-tree-add-bus"), "+ Bus");
+    let (add_bus_el, add_bus_hit) =
+        kit_btn_add(ui, t, format!("ed-{part}-tree-add-bus"), "Add bus");
     if add_bus_hit {
         emit_edit(
             out,
@@ -334,23 +317,9 @@ pub(super) fn view(
             },
         );
     }
-    let mut bus_rows: Vec<El> = vec![container::bar(
-        t,
-        [label(t, format!("Buses / Signals ({})", snap.buses.len()))
-            .ty(Type::Caption)
-            .tone(Tone::Dim)
-            .el()],
-        [add_bus_el],
-    )];
+    let mut bus_rows: Vec<El> = vec![line(t, tier(t, "Buses", snap.buses.len()), [add_bus_el])];
 
-    if snap.buses.is_empty() {
-        bus_rows.push(
-            label(t, "No buses — click + Bus to create one.")
-                .ty(Type::Caption)
-                .tone(Tone::Dim)
-                .el(),
-        );
-    } else {
+    {
         for b in &snap.buses {
             if !filter_q.is_empty() && !b.name.to_ascii_lowercase().contains(&filter_q) {
                 continue;
@@ -445,7 +414,6 @@ pub(super) fn view(
             };
             let bus_dot = plate(indicator_color, [])
                 .size(t.size.dot, t.size.dot)
-                .pill()
                 .shrink(0);
 
             let name_el = strip_nowrap(
@@ -457,26 +425,26 @@ pub(super) fn view(
                         .tone(if b.muted { Tone::Dim } else { Tone::Ink })
                         .el()
                         .lines(1)
-                        .grow(1.0),
+                        .min_w(0),
                 ],
             )
-            .grow(1.0)
+            .min_h(t.size.control)
             .id(&row_id)
             .control(A11y::new(format!("Select bus {}", b.name), "button"));
 
-            bus_rows.push(tree_row_shell(
+            bus_rows.push(tree_row(
                 t,
                 is_sel,
-                container::bar(t, [name_el], [out_el, mute_el, solo_el, del_el]),
+                led_row(t, name_el, [hhair([out_el, mute_el, solo_el, del_el])]),
             ));
         }
     }
     sections.push(rule(t));
-    sections.push(group(t, bus_rows));
+    sections.push(stacked(bus_rows));
 
     // --- 3. TIER 3: GROUPS & NESTED ZONES ---
     let (add_grp_el, add_grp_hit) =
-        kit_btn_soft(ui, t, format!("ed-{part}-tree-add-grp"), "+ Group");
+        kit_btn_add(ui, t, format!("ed-{part}-tree-add-grp"), "Add group");
     if add_grp_hit {
         emit_edit(
             out,
@@ -492,33 +460,14 @@ pub(super) fn view(
     let art_matches_any =
         active_art.is_some_and(|art| snap.groups.iter().any(|g| group_matches_art(g, art)));
 
-    let grp_title = if selection.edit_all_groups {
-        format!("Groups & Zones ({}) · ALL", snap.groups.len())
-    } else {
-        format!("Groups & Zones ({})", snap.groups.len())
-    };
-    let mut grp_rows: Vec<El> = vec![container::bar(
-        t,
-        [label(t, grp_title)
-            .ty(Type::Caption)
-            .tone(if selection.edit_all_groups {
-                Tone::Warning
-            } else {
-                Tone::Dim
-            })
-            .el()],
-        [add_grp_el],
-    )];
+    let mut grp_head = tier(t, "Groups", snap.groups.len()).to_vec();
+    if selection.edit_all_groups {
+        grp_head.push(dot(t, Tone::Warning));
+    }
+    let mut grp_rows: Vec<El> = vec![line(t, grp_head, [add_grp_el])];
 
     let cur_grp = selected_group(selection);
-    if snap.groups.is_empty() {
-        grp_rows.push(
-            label(t, "No groups — click + Group to create one.")
-                .ty(Type::Caption)
-                .tone(Tone::Dim)
-                .el(),
-        );
-    } else {
+    {
         for g in &snap.groups {
             if let Some(art) = active_art
                 && art_matches_any
@@ -581,11 +530,10 @@ pub(super) fn view(
                     };
                 }
             }
-            let exp_el = label(t, if is_expanded { "v" } else { ">" })
-                .ty(Type::Caption)
-                .face(Face::Mono)
-                .tone(Tone::Dim)
-                .el()
+            let arrow = if is_expanded { Icon::Down } else { Icon::Right };
+            let exp_el = row![glyph(arrow, TEXT, secondary(), false)]
+                .center()
+                .min_h(t.size.control)
                 .shrink(0)
                 .id(&exp_id)
                 .control(A11y::new(format!("Toggle zones for {}", g.name), "button"));
@@ -656,13 +604,7 @@ pub(super) fn view(
                 emit_edit(out, part, 0, EditOp::RemoveGroup { group: g.index });
             }
 
-            let badge = if g.active_voices > 0 {
-                format!("{}z·{}v", g.zone_count, g.active_voices)
-            } else if g.purged {
-                format!("{}z·PRG", g.zone_count)
-            } else {
-                format!("{}z", g.zone_count)
-            };
+            let badge = tally(g.zone_count.to_string(), "00", Tone::Dim);
 
             let notch_color = if g.muted || g.purged {
                 t.tone(Tone::Dim)
@@ -729,24 +671,20 @@ pub(super) fn view(
                             })
                             .el()
                             .lines(1)
-                            .grow(1.0),
-                        label(t, badge)
-                            .ty(Type::Caption)
-                            .face(Face::Mono)
-                            .tone(Tone::Dim)
-                            .el()
-                            .shrink(0),
+                            .min_w(0),
+                        spacer(),
+                        badge,
                     ],
                 )
-                .grow(1.0)
+                .min_h(t.size.control)
                 .id(&row_id)
                 .control(A11y::new(format!("Select group {}", g.name), "button"))
             };
 
-            grp_rows.push(tree_row_shell(
+            grp_rows.push(tree_row(
                 t,
                 is_sel || selection.edit_all_groups,
-                container::bar(t, [lead], [mute_el, solo_el, purge_el, del_el]),
+                led_row(t, lead, [hhair([mute_el, solo_el, purge_el, del_el])]),
             ));
 
             // Nested Zones directly under the expanded group (preserves right-click Reveal!)
@@ -789,49 +727,43 @@ pub(super) fn view(
                         } else {
                             z.sample_name.clone()
                         };
-                        let range_str = format!(
-                            "{}-{}",
-                            midi_note_label(z.key_lo),
-                            midi_note_label(z.key_hi)
-                        );
+                        let range_str = format!("{} {}", note_name(z.key_lo), note_name(z.key_hi));
                         z_els.push(
-                            tree_row_shell(
+                            tree_row(
                                 t,
                                 z_sel,
-                                container::bar(
+                                line(
                                     t,
                                     [label(t, z_name)
                                         .ty(Type::Caption)
                                         .tone(if z.purged { Tone::Dim } else { Tone::Ink })
                                         .el()
-                                        .lines(1)],
-                                    [label(t, range_str)
-                                        .ty(Type::Caption)
-                                        .face(Face::Mono)
-                                        .tone(Tone::Dim)
-                                        .el()],
-                                ),
+                                        .lines(1)
+                                        .min_w(0)],
+                                    [tally(range_str, "C-2", Tone::Dim)],
+                                )
+                                .pad((
+                                    0.0,
+                                    t.space.m,
+                                    0.0,
+                                    t.space.xxl(),
+                                )),
                             )
                             .id(&zid)
                             .control(A11y::new(format!("Select zone {}", z.index + 1), "button")),
                         );
                     }
-                    grp_rows.push(well(t, z_els));
+                    grp_rows.extend(z_els);
                 }
             }
         }
     }
     sections.push(rule(t));
-    sections.push(group(t, grp_rows));
+    sections.push(stacked(grp_rows));
 
     // --- 4. Compact Scripts & Macros Footer inside scroll tree ---
     if !snap.scripts.is_empty() {
-        let mut script_rows: Vec<El> = vec![
-            label(t, format!("Scripts ({})", snap.scripts.len()))
-                .ty(Type::Caption)
-                .tone(Tone::Dim)
-                .el(),
-        ];
+        let mut script_rows: Vec<El> = vec![line(t, tier(t, "Scripts", snap.scripts.len()), [])];
         for s in &snap.scripts {
             let sid = format!("ed-{part}-tree-scr-{}", s.slot);
             if activated(ui, &sid) {
@@ -847,14 +779,14 @@ pub(super) fn view(
             let is_sel = matches!(selection.scope, EditScope::Script { slot, .. } if slot == s.slot)
                 && state.sub_tab == WorkbenchTab::Scripts;
             script_rows.push(
-                tree_row_shell(
+                tree_row(
                     t,
                     is_sel,
-                    container::bar(
+                    line(
                         t,
                         [
                             status_dot(t, s.bypassed, s.faults),
-                            label(t, format!("{}. {}", s.slot + 1, s.name))
+                            label(t, s.name.as_str())
                                 .ty(Type::Caption)
                                 .tone(Tone::Ink)
                                 .el()
@@ -875,11 +807,11 @@ pub(super) fn view(
             );
         }
         sections.push(rule(t));
-        sections.push(group(t, script_rows));
+        sections.push(stacked(script_rows));
     }
 
     let (add_mac_el, add_mac_hit) =
-        kit_btn_soft(ui, t, format!("ed-{part}-tree-add-macro"), "+ Macro");
+        kit_btn_add(ui, t, format!("ed-{part}-tree-add-macro"), "Add macro");
     if add_mac_hit {
         emit_edit(
             out,
@@ -892,14 +824,7 @@ pub(super) fn view(
         );
         state.sub_tab = WorkbenchTab::MacrosUi;
     }
-    let mut macro_rows: Vec<El> = vec![container::bar(
-        t,
-        [label(t, format!("Macros ({})", snap.macros.len()))
-            .ty(Type::Caption)
-            .tone(Tone::Dim)
-            .el()],
-        [add_mac_el],
-    )];
+    let mut macro_rows: Vec<El> = vec![line(t, tier(t, "Macros", snap.macros.len()), [add_mac_el])];
     for m in &snap.macros {
         let mid = format!("ed-{part}-tree-macro-{}", m.index);
         if activated(ui, &mid) {
@@ -908,17 +833,13 @@ pub(super) fn view(
         }
         let is_sel = state.sub_tab == WorkbenchTab::MacrosUi && state.macro_selected == m.index;
         macro_rows.push(
-            tree_row_shell(
+            tree_row(
                 t,
                 is_sel,
-                container::bar(
+                line(
                     t,
                     [label(t, &m.name).ty(Type::Caption).tone(Tone::Ink).el()],
-                    [label(t, format!("{} binds", m.bindings.len()))
-                        .ty(Type::Caption)
-                        .face(Face::Mono)
-                        .tone(Tone::Dim)
-                        .el()],
+                    [tally(m.bindings.len().to_string(), "0", Tone::Dim)],
                 ),
             )
             .id(&mid)
@@ -926,11 +847,11 @@ pub(super) fn view(
         );
     }
     sections.push(rule(t));
-    sections.push(group(t, macro_rows));
+    sections.push(stacked(macro_rows));
 
     // --- 5. Bottom Pinned Filter Input (KODA-style "Filter Groups") ---
     let filter_opts = EntryOpts {
-        placeholder: "Filter groups & zones...".to_owned(),
+        placeholder: "Filter".to_owned(),
         ..EntryOpts::default()
     };
     let filter_r = entry(
@@ -965,13 +886,24 @@ pub(super) fn view(
         apply_context_action(action, part, part_u8, selection, state, out);
     }
 
-    let scroll_tree = inspector(t, sections)
+    let scroll_tree = stacked(sections)
+        .shrink(1.0)
+        // Clear of the scroll thumb.
+        .pad((0.0, t.space.s, 0.0, 0.0))
         .grow(1.0)
         .min_h(0)
         .scroll_y()
         .id(format!("ed-{part}-tree-scroll"));
 
-    let panel_col = col![scroll_tree, rule(t), filter_bar].align(Align::Stretch);
+    let panel_col = col![
+        scroll_tree,
+        rule(t),
+        filter_bar.shrink(0).pad((0.0, 0.0, 0.0, t.space.s))
+    ]
+    .align(Align::Stretch)
+    .w(Len::Pct(100.0))
+    .min_w(0)
+    .h(Len::Pct(100.0));
     stack![panel_col, menu_el]
 }
 

@@ -2,10 +2,8 @@
 //!
 //! 100% live-wired to `kontra_protocol::edit::{EditOp, EditorSnapshot}` with zero
 //! design-system violations (`0 stroke, 0 fill, 0 gap, 0 px, 0 raw, 0 chrome`):
-//! - Top Workbench Toolbar: 7 progressive-disclosure tabs (`Signal Flow | Map & Wave |
-//!   FX & Buses | Modulation | Macros & UI | Scripts | Profiler`), live `[Undo]`,
-//!   `[Redo]`, `[A/B]`, `[Save Delta]`, and `[Edit All Groups]` toggle with prominent
-//!   warning banner when active.
+//! - One flush panel: a toolbar (tabs, all-groups latch, undo, redo, A/B, save), a warning
+//!   line while edits reach every group, then the tree and the active tab, split by hairlines.
 //! - Resizable Structure Tree (`tree.rs`) + Workbench Body (`morf_kit_data::splitter`).
 
 mod fx_chain;
@@ -20,20 +18,21 @@ mod widgets;
 
 use std::borrow::Cow;
 
-use kontra_design::kit;
+use kontra_design::{hhair, kit, tally};
 use kontra_protocol::edit::{
     EditScope, EditorEffectSlot, EditorGroup, EditorModRoute, EditorRack, EditorScriptSlot,
     EditorSnapshot, EditorZone,
 };
 use morf::prelude::*;
-use morf_kit::container::{bar, card, group, strip_nowrap};
-use morf_kit::{Face, Role, Skin, Tokens, Tone, Type, dot, label};
+use morf_kit::container::strip_nowrap;
+use morf_kit::{Role, Tokens, Tone, Type, dot, label, rule};
 use morf_kit_controls::{ToggleStyle, segmented};
 use morf_kit_data::splitter;
 
 use super::{Action, Part, View};
-use widgets::{
-    WorkbenchTab, WorkbenchUiState, kit_btn_ghost, kit_btn_primary, kit_btn_soft, kit_toggle,
+use widgets::{WorkbenchTab, WorkbenchUiState, kit_btn_ghost, kit_btn_primary, kit_toggle};
+pub(super) use widgets::{
+    cell_grid, columns, kit_bar, kit_bar_tapered, line, plane, stacked, title,
 };
 
 fn project_snapshot(p: &Part, part_idx: usize) -> Cow<'_, EditorSnapshot> {
@@ -172,7 +171,7 @@ pub(super) fn view(ui: &mut Ui, p: &Part, n: usize, v: &mut View, out: &mut Vec<
         ui,
         &t,
         format!("ed-{n}-edit-all-groups"),
-        "Edit All Groups",
+        "All groups",
         v.editor_selection.edit_all_groups,
         ToggleStyle::latch(Tone::Warning),
     );
@@ -180,81 +179,52 @@ pub(super) fn view(ui: &mut Ui, p: &Part, n: usize, v: &mut View, out: &mut Vec<
         v.editor_selection.edit_all_groups = !v.editor_selection.edit_all_groups;
     }
 
-    let undo_lbl = if snap.undo_label.is_empty() {
-        "Undo".to_owned()
-    } else {
-        format!("Undo: {}", snap.undo_label)
-    };
-    let (undo_el, undo_hit) = kit_btn_soft(ui, &t, format!("ed-{n}-undo"), &undo_lbl);
+    let (undo_el, undo_hit) = kit_btn_ghost(ui, &t, format!("ed-{n}-undo"), "Undo");
     if undo_hit && snap.can_undo {
         out.push(Action::Undo(n));
     }
-
-    let redo_lbl = if snap.redo_label.is_empty() {
-        "Redo".to_owned()
-    } else {
-        format!("Redo: {}", snap.redo_label)
-    };
-    let (redo_el, redo_hit) = kit_btn_soft(ui, &t, format!("ed-{n}-redo"), &redo_lbl);
+    let (redo_el, redo_hit) = kit_btn_ghost(ui, &t, format!("ed-{n}-redo"), "Redo");
     if redo_hit && snap.can_redo {
         out.push(Action::Redo(n));
     }
+    // What each would change shows on hover, so the toolbar never moves.
+    let undo_el = undo_el
+        .opacity(if snap.can_undo { 1.0 } else { 0.4 })
+        .tip(snap.undo_label.clone());
+    let redo_el = redo_el
+        .opacity(if snap.can_redo { 1.0 } else { 0.4 })
+        .tip(snap.redo_label.clone());
 
     let (ab_el, ab_hit) = kit_toggle(
         ui,
         &t,
         format!("ed-{n}-ab"),
-        if snap.ab_original {
-            "A/B: Orig"
-        } else {
-            "A/B: Edit"
-        },
+        "A/B",
         snap.ab_original,
         ToggleStyle::latch(Tone::Accent),
     );
+    let ab_el = ab_el.tip("Hear the original");
     if ab_hit {
         out.push(Action::ToggleAB(n));
     }
 
-    let (save_el, save_hit) = kit_btn_primary(ui, &t, format!("ed-{n}-save-delta"), "Save Delta");
+    let (save_el, save_hit) = kit_btn_primary(ui, &t, format!("ed-{n}-save-delta"), "Save");
     if save_hit {
         out.push(Action::SaveDelta(n));
     }
 
-    let edit_word = if snap.delta_count == 1 {
-        "edit"
+    let edits = if snap.delta_count == 0 {
+        spacer()
     } else {
-        "edits"
+        tally(format!("{} edits", snap.delta_count), "00 edits", Tone::Dim)
     };
-    let status_el = label(
-        &t,
-        format!(
-            "{} · {}v · {}g · {}z · {} {edit_word}",
-            if snap.format_tag.is_empty() {
-                "Instrument"
-            } else {
-                snap.format_tag.as_str()
-            },
-            snap.active_voices,
-            snap.groups.len(),
-            snap.zones.len(),
-            snap.delta_count,
-        ),
-    )
-    .ty(Type::Caption)
-    .face(Face::Mono)
-    .tone(Tone::Dim)
-    .el()
-    .lines(1)
-    .shrink(0);
-
-    let toolbar = bar(
+    let toolbar = line(
         &t,
         [tabs_seg.el(), all_grp_el],
-        [status_el, undo_el, redo_el, ab_el, save_el],
+        [edits, hhair([undo_el, redo_el, ab_el, save_el])],
     );
 
-    let mut shell_items: Vec<El> = vec![toolbar];
+    let mut shell_items: Vec<El> = vec![toolbar, rule(&t)];
 
     // --- 2. Prominent Warning Banner when `Edit All Groups` is active ---
     if v.editor_selection.edit_all_groups {
@@ -267,39 +237,32 @@ pub(super) fn view(ui: &mut Ui, p: &Part, n: usize, v: &mut View, out: &mut Vec<
         if exit_all_hit {
             v.editor_selection.edit_all_groups = false;
         }
-        let banner = Skin::new(Role::Control)
-            .apply(
+        shell_items.push(
+            line(
                 &t,
-                bar(
+                [strip_nowrap(
                     &t,
-                    [strip_nowrap(
-                        &t,
-                        [
-                            dot(&t, Tone::Warning),
-                            label(
-                                &t,
-                                format!(
-                                    "EDITING ALL {} GROUPS — changes affect every group",
-                                    snap.groups.len()
-                                ),
-                            )
+                    [
+                        dot(&t, Tone::Warning),
+                        label(&t, format!("Editing all {} groups", snap.groups.len()))
                             .ty(Type::Label)
                             .tone(Tone::Warning)
                             .el(),
-                        ],
-                    )],
-                    [exit_all_el],
-                ),
+                    ],
+                )],
+                [exit_all_el],
             )
-            .id(format!("ed-{n}-edit-all-banner"));
-        shell_items.push(banner);
+            .id(format!("ed-{n}-edit-all-banner")),
+        );
+        shell_items.push(rule(&t));
     }
 
     // --- 3. Resizable Tree + Active Sub-Tab Body ---
     let body_id = format!("ed-{n}-wb-body");
     let body_w = ui.rect(&body_id).map_or(960.0, |r| r.w.max(320.0));
+    // The part's own two header rows, this toolbar and the next part's header stay in view.
     let pane_h = ui.rect("rack").map_or(t.size.control * 20.0, |r| {
-        (r.h - t.size.control * 6.0).max(t.size.control * 12.0)
+        (r.h - t.size.control * 5.5).max(t.size.control * 12.0)
     });
     let (_, split_handle) = splitter(
         ui,
@@ -326,16 +289,9 @@ pub(super) fn view(ui: &mut Ui, p: &Part, n: usize, v: &mut View, out: &mut Vec<
     .shrink(0);
 
     let main_view = match state.sub_tab {
-        WorkbenchTab::SignalFlow => signal_flow::view(
-            ui,
-            &t,
-            p,
-            &snap,
-            n,
-            &mut v.editor_selection,
-            &mut state,
-            out,
-        ),
+        WorkbenchTab::SignalFlow => {
+            signal_flow::view(ui, &t, &snap, n, &mut v.editor_selection, &mut state, out)
+        }
         WorkbenchTab::MapWave => {
             mapping_wave::view(ui, &t, &snap, n, &mut v.editor_selection, &mut state, out)
         }
@@ -355,6 +311,8 @@ pub(super) fn view(ui: &mut Ui, p: &Part, n: usize, v: &mut View, out: &mut Vec<
     let main_pane = main_view
         .grow(1.0)
         .min_w(0)
+        // Clear of the scroll thumb.
+        .pad((0.0, t.space.s, 0.0, 0.0))
         .max_h(pane_h)
         .scroll_y()
         .id(format!("ed-{n}-main-scroll"));
@@ -368,5 +326,5 @@ pub(super) fn view(ui: &mut Ui, p: &Part, n: usize, v: &mut View, out: &mut Vec<
     // Put state back into `ui.local`
     *ui.local::<WorkbenchUiState>(state_id) = state;
 
-    card(&t, [group(&t, shell_items)])
+    plane(&t, Role::Group, stacked(shell_items))
 }

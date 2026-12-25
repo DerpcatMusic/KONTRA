@@ -7,18 +7,18 @@
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
-use kontra_design::{BoolVal, ScalarVal as EditorVal};
+use kontra_design::{BoolVal, ScalarVal as EditorVal, seam};
 use kontra_protocol::edit::{EditOp, EditScope, EditorPillar, EditorSelection, EditorSnapshot};
 use morf::geometry::Point;
 use morf::prelude::*;
 use morf_kit::behavior::View as PanView;
-use morf_kit::container::{self, field_row, strip_nowrap};
-use morf_kit::{Face, ModSpan, Tokens, Tone, Type, dot, label, plate};
-use morf_kit_controls::{KnobStyle, ToggleStyle, Variant, button, knob, slider, toggle};
+use morf_kit::container::strip_nowrap;
+use morf_kit::{ModSpan, Role, Skin, Tokens, Tone, Type, dot, label, plate, rule};
+use morf_kit_controls::{ToggleStyle, Variant, bar_slider, button, toggle};
 use morf_kit_curve::{CurveConstraints, CurveModel, CurveState, CurveSurface, Knot, SegmentMode};
 use morf_kit_data::s2_icon_font;
 use morf_kit_data::signal_plot::SignalPlotStyle;
-use morf_kit_mod::{ModMode, ModPolarity, ring_arc_angles};
+use morf_kit_mod::{ModMode, ModPolarity};
 
 use super::super::Action;
 
@@ -37,11 +37,11 @@ pub(super) enum WorkbenchTab {
 
 impl WorkbenchTab {
     pub(super) const LABELS: [&'static str; 7] = [
-        "Signal Flow",
-        "Map & Wave",
-        "FX & Buses",
+        "Setup",
+        "Mapping",
+        "FX",
         "Modulation",
-        "Macros & UI",
+        "Macros",
         "Scripts",
         "Profiler",
     ];
@@ -121,14 +121,9 @@ pub(super) struct WorkbenchUiState {
     pub(super) tree_menu_open: bool,
     pub(super) tree_menu_pos: Point,
 
-    // Setup view collapsible cards
+    // Setup view
     pub(super) setup_master_open: bool,
-    pub(super) setup_amp_open: bool,
-    pub(super) setup_env_open: bool,
-    pub(super) setup_fx_open: bool,
     pub(super) setup_fx_reorder_mode: bool,
-    pub(super) setup_lfo_open: bool,
-    pub(super) setup_mod_open: bool,
 
     // Mapping & Wave workbench
     pub(super) automap_open: bool,
@@ -203,12 +198,7 @@ impl Default for WorkbenchUiState {
             tree_menu_open: false,
             tree_menu_pos: Point::new(0.0, 0.0),
             setup_master_open: false,
-            setup_amp_open: true,
-            setup_env_open: true,
-            setup_fx_open: true,
             setup_fx_reorder_mode: false,
-            setup_lfo_open: false,
-            setup_mod_open: true,
             automap_open: false,
             automap_paths: Vec::new(),
             automap_draft: String::new(),
@@ -279,122 +269,145 @@ pub(super) fn default_shaper_curve() -> CurveModel {
     )
 }
 
-/// Builds a sleek single-label MORF 2 rotary knob with optional KODA-style outer
-/// modulation ring (`ModSpan` + `KnobStyle::mod_lane`).
-///
-/// `morf_kit_controls::knob` already renders its own single label (`val.label()`) and
-/// formatted value readout (`val.text()`) directly beneath the dial — never wrap it in
-/// duplicate label or readout text rows.
-#[must_use]
-fn kit_knob(
-    ui: &mut Ui,
+/// Edge-to-edge surface: a tonal plane with square corners and no padding of its own.
+pub(in crate::app) fn plane(t: &Tokens, role: Role, el: El) -> El {
+    Skin::new(role).apply(t, el).radius(0)
+}
+
+/// Rows and bands stacked with nothing between them.
+pub(in crate::app) fn stacked(children: impl IntoIterator<Item = El>) -> El {
+    col(children).align(Align::Stretch).shrink(0)
+}
+
+/// One control-high row of a flush region: `start` and `end` at either side, no surface.
+pub(in crate::app) fn line(
     t: &Tokens,
-    val: &mut EditorVal,
-    mod_delta: Option<f32>,
-    mod_tone: Option<Tone>,
-    bipolar: bool,
+    start: impl IntoIterator<Item = El>,
+    end: impl IntoIterator<Item = El>,
 ) -> El {
-    let mut style = KnobStyle::from_tokens(t);
-    let mut k = knob(ui, t, val).bipolar(bipolar);
-    if let Some(delta) = mod_delta
-        && delta.abs() > 1e-4
-    {
-        let _ = ring_arc_angles(delta, ModPolarity::Bipolar);
-        style.mod_lane = 0.08;
-        let span = match mod_tone {
-            Some(tone) => ModSpan::new(delta).with_tone(tone),
-            None => ModSpan::new(delta),
-        };
-        k = k.style(style).mod_span(span);
+    strip_nowrap(t, start.into_iter().chain([spacer()]).chain(end))
+        .min_h(t.size.control)
+        .pad((t.space.m, 0.0))
+        .shrink(0)
+}
+
+/// The name of a region, for the `start` of its [`line`].
+pub(in crate::app) fn title(t: &Tokens, text: &str) -> El {
+    label(t, text)
+        .ty(Type::Caption)
+        .tone(Tone::Dim)
+        .el()
+        .lines(1)
+        .shrink(0)
+}
+
+/// Regions side by side in equal columns, one hairline between neighbours. A child that already
+/// has a `flex` share keeps it.
+pub(in crate::app) fn columns(children: impl IntoIterator<Item = El>) -> El {
+    let mut out = Vec::new();
+    for child in children {
+        if !out.is_empty() {
+            out.push(seam());
+        }
+        let share = if child.grow > 1.0 { child.grow } else { 1.0 };
+        out.push(child.flex(share).min_w(0));
     }
-    k.el()
+    row(out).align(Align::Stretch).shrink(0)
 }
 
-/// Shorthand for `EditorVal::new` + [`kit_knob`], returning `(el, next_value, changed)`.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn kit_knob_val(
-    ui: &mut Ui,
-    t: &Tokens,
-    id: impl Into<Id>,
-    title: &str,
-    val: f64,
-    (lo, hi, default): (f64, f64, f64),
-    readout: &str,
-    mod_delta: Option<f32>,
-) -> (El, f64, bool) {
-    let mut v = EditorVal::new(id, title, val, lo, hi, default, readout);
-    let el = kit_knob(ui, t, &mut v, mod_delta, None, lo < 0.0 && hi > 0.0);
-    (el, v.value, v.changed)
+/// Equal cells, `across` to a row, with hairlines between them.
+pub(in crate::app) fn cell_grid(t: &Tokens, cells: Vec<El>, across: usize) -> El {
+    let across = across.max(1);
+    let mut rows = Vec::new();
+    let mut cells = cells.into_iter().peekable();
+    while cells.peek().is_some() {
+        if !rows.is_empty() {
+            rows.push(rule(t));
+        }
+        let mut cols: Vec<El> = cells.by_ref().take(across).collect();
+        while cols.len() < across {
+            cols.push(spacer());
+        }
+        rows.push(columns(cols).min_h(t.size.control));
+    }
+    stacked(rows)
 }
 
-/// Like [`kit_knob_val`], with an explicit KODA-style colored modulation ring tone
-/// (derived from the active modulator source).
-#[allow(clippy::too_many_arguments)]
-pub(super) fn kit_knob_toned(
-    ui: &mut Ui,
-    t: &Tokens,
-    id: impl Into<Id>,
-    title: &str,
-    val: f64,
-    (lo, hi, default): (f64, f64, f64),
-    readout: &str,
-    mod_info: Option<(f32, Tone)>,
-) -> (El, f64, bool) {
-    let mut v = EditorVal::new(id, title, val, lo, hi, default, readout);
-    let (delta, tone) = match mod_info {
-        Some((d, tn)) => (Some(d), Some(tn)),
-        None => (None, None),
+/// The number a readout starts with, in its base unit (`1.2 s` is 1200, `8 kHz` is 8000).
+fn leading_number(text: &str) -> Option<f64> {
+    let text = text.trim();
+    let end = text
+        .find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+')))
+        .unwrap_or(text.len());
+    let (number, unit) = text.split_at(end);
+    let scale = match unit.trim() {
+        "s" | "k" | "kHz" => 1000.0,
+        _ => 1.0,
     };
-    let el = kit_knob(ui, t, &mut v, delta, tone, lo < 0.0 && hi > 0.0);
-    (el, v.value, v.changed)
+    number.parse::<f64>().ok().map(|n| n * scale)
 }
 
-/// Builds a tokenized horizontal slider with label and mono readout.
-#[must_use]
-fn kit_slider(
+fn bar_el(
     ui: &mut Ui,
     t: &Tokens,
-    val: &mut EditorVal,
-    title: &str,
-    readout: &str,
-    mod_delta: Option<f32>,
+    v: &mut EditorVal,
+    parse: impl Fn(&str) -> Option<f64>,
+    modulation: Option<(f32, Tone)>,
 ) -> El {
-    let mut s = slider(ui, t, val);
-    if let Some(delta) = mod_delta
+    let mut bar = bar_slider(v).spread().parse_with(parse);
+    if let Some((delta, tone)) = modulation
         && delta.abs() > 1e-4
     {
-        s = s.mod_span(ModSpan::new(delta));
+        bar = bar.modulated(ModSpan::new(delta).with_tone(tone));
     }
-    let body = strip_nowrap(
-        t,
-        [
-            s.el().grow(1.0),
-            label(t, readout)
-                .ty(Type::Caption)
-                .face(Face::Mono)
-                .tone(Tone::Ink)
-                .el()
-                .shrink(0),
-        ],
-    )
-    .grow(1.0);
-    field_row(t, title, body)
+    bar.el(ui, t)
 }
 
-/// Shorthand for `EditorVal::new` + [`kit_slider`], returning `(el, next_value, changed)`.
+/// A flush parameter bar: name at the left, value at the right, modulation along the foot.
+/// Returns `(el, next_value, changed)`. A value can be typed only where the readout shows
+/// the value itself; a percentage or pan side resets on a double click instead.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn kit_slider_val(
+pub(in crate::app) fn kit_bar(
     ui: &mut Ui,
     t: &Tokens,
     id: impl Into<Id>,
-    title: &str,
+    name: &str,
     val: f64,
-    (lo, hi, default, steps): (f64, f64, f64, usize),
+    (lo, hi, default): (f64, f64, f64),
     readout: &str,
+    modulation: Option<(f32, Tone)>,
 ) -> (El, f64, bool) {
-    let mut v = EditorVal::new(id, title, val, lo, hi, default, readout).steps(steps);
-    let el = kit_slider(ui, t, &mut v, title, readout, None);
+    let mut v =
+        EditorVal::new(id, name, val, lo, hi, default, readout).bipolar(lo < 0.0 && hi > 0.0);
+    let typed = leading_number(readout).is_some_and(|n| (n - val).abs() < 0.06);
+    let parse = |text: &str| {
+        leading_number(text)
+            .filter(|_| typed)
+            .map(|n| (n.clamp(lo, hi) - lo) / (hi - lo))
+    };
+    let el = bar_el(ui, t, &mut v, parse, modulation);
     (el, v.value, v.changed)
+}
+
+/// A [`kit_bar`] from zero to `hi` whose travel follows the cube root, so short times and low
+/// frequencies get most of the bar. `val` is in the readout's base unit (ms or Hz).
+#[allow(clippy::too_many_arguments)]
+pub(in crate::app) fn kit_bar_tapered(
+    ui: &mut Ui,
+    t: &Tokens,
+    id: impl Into<Id>,
+    name: &str,
+    val: f64,
+    (hi, default): (f64, f64),
+    readout: &str,
+    modulation: Option<(f32, Tone)>,
+) -> (El, f64, bool) {
+    let top = hi.cbrt();
+    let mut v = EditorVal::new(id, name, val.cbrt(), 0.0, top, default.cbrt(), readout);
+    let parse = |text: &str| leading_number(text).map(|n| n.clamp(0.0, hi).cbrt() / top);
+    let el = bar_el(ui, t, &mut v, parse, modulation);
+    let next = if v.changed { v.value.powi(3) } else { val };
+    (el, next, v.changed)
 }
 
 /// Builds a compact neutral or toned toggle button.
@@ -456,47 +469,14 @@ pub(super) fn kit_btn_danger(ui: &mut Ui, t: &Tokens, id: impl Into<Id>, text: &
     kit_btn(ui, t, id, text, Variant::Ghost, Tone::Danger)
 }
 
-/// Shared Volume / Pan / Tune rotary knob triplet with live modulation rings.
-pub(super) fn kit_mix_knobs(
-    ui: &mut Ui,
-    t: &Tokens,
-    prefix: &str,
-    labels: [&str; 3],
-    values: &mut [f64; 3],
-    mod_deltas: [Option<f32>; 3],
-) -> (bool, El) {
-    let (k_vol, v0, c0) = kit_knob_val(
-        ui,
-        t,
-        format!("{prefix}-vol"),
-        labels[0],
-        values[0],
-        (-60.0, 12.0, 0.0),
-        &format!("{:+.1} dB", values[0]),
-        mod_deltas[0],
-    );
-    let (k_pan, v1, c1) = kit_knob_val(
-        ui,
-        t,
-        format!("{prefix}-pan"),
-        labels[1],
-        values[1],
-        (-1.0, 1.0, 0.0),
-        &format_pan(values[1]),
-        mod_deltas[1],
-    );
-    let (k_tune, v2, c2) = kit_knob_val(
-        ui,
-        t,
-        format!("{prefix}-tune"),
-        labels[2],
-        values[2],
-        (-24.0, 24.0, 0.0),
-        &format!("{:+.1} st", values[2]),
-        mod_deltas[2],
-    );
-    *values = [v0, v1, v2];
-    (c0 || c1 || c2, container::strip(t, [k_vol, k_pan, k_tune]))
+/// Quiet `+` that says what it adds.
+pub(super) fn kit_btn_add(ui: &mut Ui, t: &Tokens, id: impl Into<Id>, name: &str) -> (El, bool) {
+    let b = button(ui, t, id, name)
+        .label("+")
+        .variant(Variant::Ghost)
+        .tone(Tone::Ink);
+    let clicked = b.clicked();
+    (b.el().tip(name.to_owned()), clicked)
 }
 
 /// Derives a pure token-driven `SignalPlotStyle` (zero color literals).
@@ -629,11 +609,7 @@ pub(super) fn mod_ring_for_target(
 /// Pure-token vertical color accent notch for KODA-style articulation/group rows.
 #[must_use]
 pub(super) fn accent_notch(t: &Tokens, color: Color) -> El {
-    plate(color, [])
-        .w(t.stroke.bold)
-        .h(t.space.l)
-        .pill()
-        .shrink(0)
+    plate(color, []).w(t.stroke.bold).h(t.space.l).shrink(0)
 }
 
 /// Distinct pure-token color palette for articulations/keyswitches (zero color literals).
@@ -668,17 +644,6 @@ pub(super) fn bus_color(t: &Tokens, index: usize) -> Color {
     }
 }
 
-/// Formats a MIDI note (`0..=127`) into scientific pitch notation (`24 -> "C1"`, `60 -> "C4"`).
-#[must_use]
-pub(super) fn midi_note_label(note: u8) -> String {
-    const NAMES: [&str; 12] = [
-        "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
-    ];
-    let pitch = NAMES.get(usize::from(note % 12)).copied().unwrap_or("C");
-    let octave = i16::from(note / 12) - 1;
-    format!("{pitch}{octave}")
-}
-
 #[must_use]
 pub(super) fn drag_tx_id(part: usize, kind: u64, a: usize, b: usize) -> u64 {
     ((part as u64 + 1) << 48) | (kind << 32) | (((a as u64) & 0xFFFF) << 16) | ((b as u64) & 0xFFFF)
@@ -710,5 +675,25 @@ pub(super) fn format_bytes(bytes: u64) -> String {
         format!("{:.0} KiB", b / KIB)
     } else {
         format!("{bytes} B")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::leading_number;
+
+    #[test]
+    fn typed_readouts_read_back_in_their_base_unit() {
+        for (text, want) in [
+            ("42 ms", Some(42.0)),
+            ("1.20 s", Some(1200.0)),
+            ("8.00 kHz", Some(8000.0)),
+            ("-1.2 dB", Some(-1.2)),
+            ("+3", Some(3.0)),
+            ("L22", None),
+            ("C", None),
+        ] {
+            assert_eq!(leading_number(text), want, "{text}");
+        }
     }
 }

@@ -3,23 +3,23 @@
 
 use std::hash::{Hash, Hasher};
 
-use kontra_design::{a11y_button, activated};
+use kontra_design::{a11y_button, activated, tally};
 use kontra_ui_model::{Kind, PageRef};
 use morf::geometry::Point;
 use morf::prelude::*;
 use morf_kit::behavior::{Cx, Edit, Reorder, Target, edge_scroll, move_item, moved_index};
 
+use super::editor::{line, plane, stacked, title};
 use super::{Action, App, FACE_SCALES, Part, PartTab, View};
 use crate::keyboard::note_name;
 use crate::kit::{
-    self, Icon, dim, dim_body, glyph, hhair, hstrip, htight, icon_button, ink_cap, latch,
-    on_raised, section, txt, vgroup, vtight,
+    self, Icon, dim, dim_body, glyph, hstrip, htight, icon_button, ink_cap, latch, on_raised,
+    section, txt, vgroup, vtight,
 };
 use crate::theme::{CONTROL, MARK, SMALL, SPACE, TEXT, TIGHT, part_color, secondary};
 use crate::{input, view};
-use morf_kit::container::{bar, card, group, strip_nowrap, well};
-use morf_kit::{Face, Role, Skin, Tone, Type, label, plate};
-use morf_kit_controls::{Variant, button as kit_button, knob as kit_knob};
+use morf_kit::container::strip_nowrap;
+use morf_kit::{Role, Tone, Type, label, plate, rule};
 use morf_kit_overlay::{MenuItem, context_menu, heading, item, separator};
 
 #[derive(Default)]
@@ -47,7 +47,6 @@ pub(super) fn header_context_menu(ui: &mut Ui, app: &mut App, out: &mut Vec<Acti
             format!("part-{n}-fold"),
             format!("part-{n}-preset"),
             format!("part-{n}-more"),
-            format!("part-{n}-stage-bar"),
         ]
         .iter()
         .any(|id| ui.clicked_with(id.as_str(), Button::Secondary));
@@ -242,234 +241,6 @@ pub(super) fn resolved_tab(p: &Part) -> PartTab {
     } else {
         PartTab::Editor
     }
-}
-
-fn channel_badge(ch: u8) -> String {
-    if ch == 0 {
-        "Omni".to_owned()
-    } else {
-        let zero = ch.saturating_sub(1);
-        format!("{}{}", char::from(b'A' + (zero / 16).min(3)), zero % 16 + 1)
-    }
-}
-
-fn output_badge(out: u8) -> String {
-    if out == 0 {
-        "Auto".to_owned()
-    } else {
-        format!("st.{out}")
-    }
-}
-
-fn pan_short(pan: f64) -> String {
-    let pct = (pan * 100.0).round() as i32;
-    if pct.abs() <= 1 {
-        "C".to_owned()
-    } else if pct < 0 {
-        format!("L{}", -pct)
-    } else {
-        format!("R{pct}")
-    }
-}
-
-/// Compact, studio-grade KODA stage header strip for an open part:
-/// color-coded left accent bar, patch & library metadata, MIDI channel & output badges,
-/// live `S` / `M` latches, compact Pan / Vol / Tune controls, and quick `Edit` jump.
-/// Right-clicking the bar triggers `header_context_menu` (`Open File Location`).
-pub(super) fn stage_header(ui: &mut Ui, p: &mut Part, n: usize, out: &mut Vec<Action>) -> El {
-    let t = kontra_design::kit();
-    let accent = part_color(n);
-    let color_bar = plate(accent, []).w(MARK).h(CONTROL).shrink(0);
-
-    let title_text = if p.name.is_empty() {
-        format!("Part {}", n + 1)
-    } else {
-        p.name.clone()
-    };
-    let meta_text = {
-        let mut parts = Vec::new();
-        if let Some(ed) = p.editor.as_ref()
-            && !ed.format_tag.is_empty()
-        {
-            parts.push(ed.format_tag.clone());
-        }
-        if !p.library.is_empty() {
-            parts.push(p.library.clone());
-        }
-        if let Some(ed) = p.editor.as_ref()
-            && ed.active_voices > 0
-        {
-            parts.push(format!("{} voices", ed.active_voices));
-        }
-        parts.join(" · ")
-    };
-
-    let title_block = if meta_text.is_empty() {
-        label(&t, title_text)
-            .ty(Type::Label)
-            .tone(Tone::Ink)
-            .el()
-            .lines(1)
-            .min_w(0)
-    } else {
-        vtight([
-            label(&t, title_text)
-                .ty(Type::Label)
-                .tone(Tone::Ink)
-                .el()
-                .lines(1)
-                .min_w(0),
-            label(&t, meta_text)
-                .ty(Type::Caption)
-                .tone(Tone::Dim)
-                .el()
-                .lines(1)
-                .min_w(0),
-        ])
-        .align(Align::Start)
-        .min_w(0)
-    };
-
-    let ch_pill = Skin::new(Role::Inset)
-        .apply(
-            &t,
-            row![
-                label(&t, format!("MIDI {}", channel_badge(p.channel)))
-                    .ty(Type::Caption)
-                    .face(Face::Mono)
-                    .tone(Tone::Ink)
-                    .el()
-            ]
-            .pad((TIGHT * 0.4, TIGHT)),
-        )
-        .shrink(0);
-    let out_pill = Skin::new(Role::Inset)
-        .apply(
-            &t,
-            row![
-                label(&t, output_badge(p.output))
-                    .ty(Type::Caption)
-                    .face(Face::Mono)
-                    .tone(Tone::Ink)
-                    .el()
-            ]
-            .pad((TIGHT * 0.4, TIGHT)),
-        )
-        .shrink(0);
-
-    let solo = latch(ui, format!("part-{n}-stage-solo"), "S", "Solo part", p.solo);
-    let mute = latch(ui, format!("part-{n}-stage-mute"), "M", "Mute part", p.mute);
-    if solo.changed {
-        p.solo = !p.solo;
-        out.push(Action::Solo(n, p.solo));
-    }
-    if mute.changed {
-        p.mute = !p.mute;
-        out.push(Action::Mute(n, p.mute));
-    }
-
-    let vol_text = format!("{:+.1} dB", p.volume);
-    let mut vol_val = kontra_design::ScalarVal::new(
-        format!("part-{n}-stage-vol"),
-        "Volume",
-        p.volume,
-        -48.0,
-        12.0,
-        0.0,
-        &vol_text,
-    );
-    let vol_el = kit_knob(ui, &t, &mut vol_val).capsule(
-        CONTROL * 0.85,
-        label(&t, &vol_text)
-            .ty(Type::Caption)
-            .face(Face::Mono)
-            .tone(Tone::Ink)
-            .el()
-            .reserve("-48.0 dB"),
-    );
-    if vol_val.changed {
-        p.volume = vol_val.value;
-        out.push(Action::Volume(n, p.volume));
-    }
-
-    let pan_text = pan_short(p.pan);
-    let mut pan_val = kontra_design::ScalarVal::new(
-        format!("part-{n}-stage-pan"),
-        "Pan",
-        p.pan,
-        -1.0,
-        1.0,
-        0.0,
-        &pan_text,
-    )
-    .bipolar(true);
-    let pan_el = kit_knob(ui, &t, &mut pan_val).capsule(
-        CONTROL * 0.85,
-        label(&t, &pan_text)
-            .ty(Type::Caption)
-            .face(Face::Mono)
-            .tone(Tone::Dim)
-            .el()
-            .reserve("L100"),
-    );
-    if pan_val.changed {
-        p.pan = pan_val.value;
-        out.push(Action::Pan(n, p.pan));
-    }
-
-    let tune_text = format!("{:+.2} st", p.tune);
-    let mut tune_val = kontra_design::ScalarVal::new(
-        format!("part-{n}-stage-tune"),
-        "Tune",
-        p.tune,
-        -24.0,
-        24.0,
-        0.0,
-        &tune_text,
-    )
-    .bipolar(true);
-    let tune_el = kit_knob(ui, &t, &mut tune_val).capsule(
-        CONTROL * 0.85,
-        label(&t, &tune_text)
-            .ty(Type::Caption)
-            .face(Face::Mono)
-            .tone(Tone::Dim)
-            .el()
-            .reserve("-24.00 st"),
-    );
-    if tune_val.changed {
-        p.tune = tune_val.value;
-        out.push(Action::Tune(n, p.tune));
-    }
-
-    let edit_btn = kit_button(ui, &t, format!("part-{n}-stage-edit"), "Edit")
-        .label("Edit")
-        .variant(Variant::Soft)
-        .tone(Tone::Ink);
-    if edit_btn.clicked() {
-        p.tab = PartTab::Editor;
-    }
-
-    Skin::new(Role::Group)
-        .apply(
-            &t,
-            bar(
-                &t,
-                [strip_nowrap(&t, [color_bar, title_block, ch_pill, out_pill]).min_w(0)],
-                [strip_nowrap(
-                    &t,
-                    [
-                        hhair([solo.el, mute.el]).shrink(0),
-                        pan_el,
-                        vol_el,
-                        tune_el,
-                        edit_btn.el(),
-                    ],
-                )],
-            )
-            .pad((TIGHT, SPACE)),
-        )
-        .id(format!("part-{n}-stage-bar"))
 }
 
 /// `room`: the width and height the rack has for a library's view (0 while unknown).
@@ -730,8 +501,12 @@ pub(super) fn view(
         (PartTab::Sound, _) => super::sound::view(ui, p, n, v, out),
         (PartTab::Editor, _) => super::editor::view(ui, p, n, v, out),
     };
-    el.w(Len::Pct(100.))
-        .pad(kit::edges(TIGHT, SPACE, SPACE, SPACE))
+    let el = el.w(Len::Pct(100.));
+    match tab {
+        // Panels of their own, flush with the part's header.
+        PartTab::Articulations | PartTab::Sound | PartTab::Editor => el,
+        _ => el.pad(kit::edges(TIGHT, SPACE, SPACE, SPACE)),
+    }
 }
 
 fn hash_memo_id(tag: &str, part: usize) -> u64 {
@@ -1069,7 +844,6 @@ fn drag_articulations(ui: &mut Ui, p: &mut Part, n: usize, v: &mut View, out: &m
 
 fn articulations(ui: &mut Ui, p: &mut Part, n: usize, v: &mut View, out: &mut Vec<Action>) -> El {
     let t = kontra_design::kit();
-    let stage = stage_header(ui, p, n, out);
     let keys = latch(
         ui,
         format!("part-{n}-keys"),
@@ -1080,35 +854,18 @@ fn articulations(ui: &mut Ui, p: &mut Part, n: usize, v: &mut View, out: &mut Ve
     if keys.changed {
         v.keys_hidden = !v.keys_hidden;
     }
-    let active_name = p
-        .articulations
-        .get(p.articulation)
-        .map_or("None", |(name, _)| name.as_str());
-    let header_bar = bar(
+    let head = line(
         &t,
-        [strip_nowrap(
-            &t,
-            [
-                label(
-                    &t,
-                    format!("Articulations & Keyswitches ({})", p.articulations.len()),
-                )
-                .ty(Type::Title)
-                .tone(Tone::Ink)
-                .el(),
-                label(&t, format!("Active: {active_name}"))
-                    .ty(Type::Caption)
-                    .face(Face::Mono)
-                    .tone(Tone::Accent)
-                    .el(),
-            ],
-        )],
+        [
+            title(&t, "Keyswitches"),
+            tally(p.articulations.len().to_string(), "0", Tone::Dim),
+        ],
         [keys.el],
     );
 
     drag_articulations(ui, p, n, v, out);
     let mut picked = None;
-    let mut cards: Vec<El> = Vec::with_capacity(p.articulations.len());
+    let mut rows: Vec<El> = vec![head];
     for a in 0..p.articulations.len() {
         let Some((name, key)) = p.articulations.get(a) else {
             continue;
@@ -1134,7 +891,7 @@ fn articulations(ui: &mut Ui, p: &mut Part, n: usize, v: &mut View, out: &mut Ve
                 .cursor(Cursor::Grab)
                 .tip("Drag to reorder")
                 .id(grip),
-            plate(part_color(a), []).w(MARK).h(CONTROL * 0.85).shrink(0),
+            plate(part_color(a), []).w(MARK).h(CONTROL).shrink(0),
             label(&t, name.as_str())
                 .ty(Type::Label)
                 .tone(if selected { Tone::Ink } else { Tone::Dim })
@@ -1156,22 +913,11 @@ fn articulations(ui: &mut Ui, p: &mut Part, n: usize, v: &mut View, out: &mut Ve
         if !v.keys_hidden
             && let Some(ks) = key
         {
-            cells.push(
-                Skin::new(Role::Inset)
-                    .apply(
-                        &t,
-                        row![
-                            label(&t, note_name(*ks))
-                                .ty(Type::Caption)
-                                .face(Face::Mono)
-                                .tone(if selected { Tone::Accent } else { Tone::Ink })
-                                .el()
-                                .reserve("C#-2")
-                        ]
-                        .pad((TIGHT * 0.4, TIGHT)),
-                    )
-                    .shrink(0),
-            );
+            cells.push(tally(
+                note_name(*ks),
+                "C#-2",
+                if selected { Tone::Ink } else { Tone::Dim },
+            ));
         }
         cells.push(more.el);
         if kit::toggle(&mut v.menu, &more_id, more.changed) {
@@ -1182,24 +928,27 @@ fn articulations(ui: &mut Ui, p: &mut Part, n: usize, v: &mut View, out: &mut Ve
             }
             cells.push(m.el);
         }
-        let row_body = strip_nowrap(&t, cells).h(CONTROL).w(Len::Pct(100.));
-        cards.push(
-            Skin::new(if selected { Role::Control } else { Role::Group })
-                .apply(&t, row_body.pad((TIGHT * 0.5, TIGHT)))
-                .control(a11y_button(name.clone()))
-                .id(id),
-        );
+        let body = strip_nowrap(&t, cells)
+            .h(CONTROL)
+            .w(Len::Pct(100.))
+            .pad((TIGHT, 0.))
+            .control(a11y_button(name.clone()))
+            .id(id);
+        rows.push(rule(&t));
+        rows.push(if selected {
+            plane(&t, Role::Control, body)
+        } else {
+            body
+        });
     }
     if let Some(a) = picked {
         p.articulation = a;
         out.push(Action::Articulation(n, a));
     }
 
-    let deck = card(&t, [header_bar, well(&t, cards)])
+    plane(&t, Role::Group, stacked(rows))
         .w(Len::Pct(100.))
-        .id(format!("part-{n}-articulations"));
-
-    group(&t, [stage, deck]).w(Len::Pct(100.))
+        .id(format!("part-{n}-articulations"))
 }
 
 #[cfg(test)]
