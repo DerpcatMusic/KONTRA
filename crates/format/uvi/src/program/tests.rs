@@ -3772,3 +3772,183 @@ fn step_envelope_levels_and_depth_translate_with_zero_ignored_diagnostics() {
         assert!((shaper.apply((x + 1.0) / 2.0) - level).abs() < 1e-6, "{p}");
     }
 }
+
+#[test]
+fn layer_glide_note_polyphony_and_velocity_curve_wire_into_ir() {
+    let xml = r#"<Program Gain="1">
+      <Layers>
+        <Layer Gain="1" Pan="0" GlideMode="3" GlideTime="0.25" NotePolyphony="2" VelocityCurve="1">
+          <Keygroups><Keygroup LowKey="0" HighKey="127">
+            <Oscillators><SamplePlayer Bypass="0" SamplePath="./a.wav"/></Oscillators>
+          </Keygroup></Keygroups>
+        </Layer>
+      </Layers>
+    </Program>"#;
+    let doc = roxmltree::Document::parse(xml).unwrap();
+    let out = translate(doc.root_element(), "Presets", &Stub, &|_| Vec::new()).unwrap();
+    assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+
+    let g = &out.groups[0];
+    let glide = g.glide.expect("GlideMode=3 enables legato glide");
+    assert_eq!(glide.depth, 1.0);
+    assert!((glide.seconds - 0.25).abs() < 1e-6);
+    assert!(glide.legato);
+
+    let vg_idx = g.voice_group.expect("voice group allocated");
+    let vg = &out.voice_groups[vg_idx];
+    assert_eq!(vg.voices, 1);
+    assert_eq!(vg.per_key, Some(2));
+
+    let shaper = g
+        .shapers
+        .iter()
+        .find(|s| s.source == ir::Source::Velocity)
+        .expect("VelocityCurve shaper");
+    // VelocityCurve=1 => exponent 2^1 = 2 => mid velocity ~ 0.25
+    assert!(
+        (shaper.apply(0.5) - 0.25).abs() < 0.02,
+        "{}",
+        shaper.apply(0.5)
+    );
+    assert!(g.mods.iter().any(|m| {
+        matches!(m.route.source, ir::Source::Shaped(_)) && m.route.target == ir::ParamAddr::Volume
+    }));
+}
+
+#[test]
+fn keygroup_fade_release_trigger_and_trigger_sync_wire_correctly() {
+    let xml = r#"<Program Gain="1">
+      <Layers><Layer Gain="1" Pan="0"><Keygroups>
+        <Keygroup LowKey="0" HighKey="60" FadeIn="0.15" FadeOut="0.4" ReleaseTrigger="1" TriggerSync="0">
+          <Oscillators><SamplePlayer Bypass="0" SamplePath="./a.wav"/></Oscillators>
+        </Keygroup>
+        <Keygroup LowKey="61" HighKey="127" TriggerSync="2">
+          <Oscillators><SamplePlayer Bypass="0" SamplePath="./b.wav"/></Oscillators>
+        </Keygroup>
+      </Keygroups></Layer></Layers>
+    </Program>"#;
+    let doc = roxmltree::Document::parse(xml).unwrap();
+    let out = translate(doc.root_element(), "Presets", &Stub, &|_| Vec::new()).unwrap();
+
+    let g0 = &out.groups[0];
+    assert_eq!(g0.trigger, ir::Trigger::Release);
+    assert!((g0.envelope.attack - 0.15).abs() < 1e-6);
+    assert!((g0.envelope.release - 0.4).abs() < 1e-6);
+
+    assert_eq!(out.groups[1].trigger, ir::Trigger::Attack);
+    assert_eq!(out.diagnostics.len(), 1, "{:?}", out.diagnostics);
+    assert_eq!(
+        out.diagnostics[0].feature,
+        "unmodelled Keygroup.TriggerSync"
+    );
+    assert_eq!(out.diagnostics[0].impact, ir::Impact::Audible);
+}
+
+#[test]
+fn sample_player_end_use_loop_and_loop_crossfade_wire_correctly() {
+    let xml = r#"<Program Gain="1">
+      <Layers><Layer Gain="1" Pan="0"><Keygroups>
+        <Keygroup LowKey="0" HighKey="60">
+          <Oscillators><SamplePlayer Bypass="0" SamplePath="./looped.wav" SampleEnd="800" UseLoop="0"/></Oscillators>
+        </Keygroup>
+        <Keygroup LowKey="61" HighKey="127">
+          <Oscillators><SamplePlayer Bypass="0" SamplePath="./looped.wav" UseLoop="1" LoopCrossfade="128"/></Oscillators>
+        </Keygroup>
+      </Keygroups></Layer></Layers>
+    </Program>"#;
+    let doc = roxmltree::Document::parse(xml).unwrap();
+    let out = translate(doc.root_element(), "Presets", &Stub, &|_| Vec::new()).unwrap();
+    assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+
+    let z0 = &out.groups[0].zones[0];
+    assert_eq!(z0.end, 800);
+    assert!(z0.loops.is_empty(), "UseLoop=0 must disable file loop");
+
+    let z1 = &out.groups[1].zones[0];
+    assert_eq!(z1.loops.len(), 1);
+    assert_eq!(z1.loops[0].crossfade, 128);
+}
+
+#[test]
+fn analog_adsr_punch_and_key_vel_time_scaling_wire_correctly() {
+    let xml = r#"<Program Gain="1">
+      <Modulators>
+        <AnalogADSR Name="Amp. Env" AttackTime="0.1" DecayTime="0.5" SustainLevel="0.7"
+          ReleaseTime="0.2" Punch="0.5" KeyToAttack="0.4" KeyToDecay="-0.6"
+          VelToAttack="0.8" VelToDecay="0.3"/>
+      </Modulators>
+      <Layers><Layer Gain="1" Pan="0"><Keygroups>
+        <Keygroup LowKey="0" HighKey="127">
+          <Connections>
+            <SignalConnection Ratio="1" Source="$Program/Amp. Env" Destination="Gain" Mapper="" ConnectionMode="0" Bypass="0" Inverted="0"/>
+          </Connections>
+          <Oscillators><SamplePlayer Bypass="0" SamplePath="./a.wav"/></Oscillators>
+        </Keygroup>
+      </Keygroups></Layer></Layers>
+    </Program>"#;
+    let doc = roxmltree::Document::parse(xml).unwrap();
+    let out = translate(doc.root_element(), "Presets", &Stub, &|_| Vec::new()).unwrap();
+    assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+
+    let g = &out.groups[0];
+    assert!((g.envelope.attack_shape - (-2.0)).abs() < 1e-6);
+    assert!((g.envelope.decay_shape - (-2.0)).abs() < 1e-6);
+
+    let find_stage = |src: ir::Source, stage: ir::EnvStage| {
+        g.mods
+            .iter()
+            .find(|m| {
+                m.route.source == src
+                    && m.route.target
+                        == ir::ParamAddr::EnvelopeStage {
+                            envelope: None,
+                            stage,
+                        }
+            })
+            .map(|m| m.route.depth)
+    };
+    assert!((find_stage(ir::Source::Key, ir::EnvStage::Attack).unwrap() - (-0.2)).abs() < 1e-6);
+    assert!((find_stage(ir::Source::Key, ir::EnvStage::Decay).unwrap() - 0.3).abs() < 1e-6);
+    assert!(
+        (find_stage(ir::Source::Velocity, ir::EnvStage::Attack).unwrap() - (-0.8)).abs() < 1e-6
+    );
+    assert!((find_stage(ir::Source::Velocity, ir::EnvStage::Decay).unwrap() - (-0.3)).abs() < 1e-6);
+}
+
+#[test]
+fn user_table_is_known_and_unread_attrs_are_no_longer_silently_suppressed() {
+    let xml = r#"<Program Gain="1">
+      <Modulators>
+        <LFO Name="LFO 1" Freq="1" WaveFormType="0">
+          <UserTable Data="0 0.5 1"/>
+        </LFO>
+      </Modulators>
+      <Layers><Layer Gain="1" Pan="0"><Keygroups>
+        <Keygroup LowKey="0" HighKey="127">
+          <Oscillators>
+            <SamplePlayer Bypass="0" SamplePath="./a.wav">
+              <Connections>
+                <SignalConnection Ratio="1" Offset="0.25" Source="$Program/LFO 1" Destination="Pitch" Mapper="" ConnectionMode="0" Bypass="0" Inverted="0"/>
+              </Connections>
+            </SamplePlayer>
+          </Oscillators>
+        </Keygroup>
+      </Keygroups></Layer></Layers>
+    </Program>"#;
+    let doc = roxmltree::Document::parse(xml).unwrap();
+    let out = translate(doc.root_element(), "Presets", &Stub, &|_| Vec::new()).unwrap();
+    assert!(
+        !out.diagnostics
+            .iter()
+            .any(|d| d.feature == "ignored element UserTable"),
+        "UserTable should be recognized, got {:?}",
+        out.diagnostics
+    );
+    assert!(
+        out.diagnostics
+            .iter()
+            .any(|d| d.feature == "ignored SignalConnection.Offset"),
+        "unread SignalConnection.Offset must no longer be suppressed, got {:?}",
+        out.diagnostics
+    );
+}

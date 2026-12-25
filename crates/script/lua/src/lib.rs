@@ -462,6 +462,154 @@ impl Compiled {
             {
                 let _ = g.raw_set("__group_run", batch);
             }
+            let mut target_lists: Vec<Box<[(i64, i64)]>> = Vec::new();
+            if let Ok(lists) = g.raw_get::<Table>("__target_lists") {
+                for i in 1..=lists.raw_len() {
+                    let mut pairs = Vec::new();
+                    if let Ok(tbl) = lists.raw_get::<Table>(i) {
+                        for j in 2..=tbl.raw_len() {
+                            if let Ok(pair) = tbl.raw_get::<Table>(j)
+                                && let (Ok(group), Ok(idx)) =
+                                    (pair.raw_get::<i64>(1), pair.raw_get::<i64>(2))
+                            {
+                                pairs.push((group, idx));
+                            }
+                        }
+                    }
+                    target_lists.push(pairs.into_boxed_slice());
+                }
+                let _ = g.raw_set("__target_lists", Value::Nil);
+            }
+            let target_lists = Arc::new(target_lists);
+            let lfo_lend = lend.clone();
+            let lfo_targets = Arc::clone(&target_lists);
+            if let Ok(lfo_batch) = lua.create_function(
+                move |_,
+                      (tid, w1, w2, w3, w4, w5, w6, kind, speed, clock): (
+                    usize,
+                    i64,
+                    i64,
+                    i64,
+                    i64,
+                    i64,
+                    i64,
+                    i64,
+                    i64,
+                    i64,
+                )| {
+                    let Some(pairs) = tid.checked_sub(1).and_then(|i| lfo_targets.get(i)) else {
+                        return Ok(());
+                    };
+                    let mut out = Text::EMPTY;
+                    lfo_lend.with(|lent| {
+                        for &(group, idx) in pairs.iter() {
+                            let _ = lent.host.call(HostCall {
+                                action: Action::LfoSet,
+                                context: lent.context,
+                                ints: &[group, idx, w1, w2, w3, w4, w5, w6, kind, speed, clock],
+                                texts: &[],
+                                cells: &mut [],
+                                text_cells: &mut [],
+                                text_out: &mut out,
+                            });
+                        }
+                    });
+                    Ok(())
+                },
+            ) {
+                let _ = g.raw_set("__lfo_set_batch", lfo_batch);
+            }
+            let env_lend = lend.clone();
+            let env_targets = target_lists;
+            if let Ok(env_batch) = lua.create_function(
+                move |_,
+                      (
+                    tid,
+                    is_ahd,
+                    delay,
+                    attack,
+                    hold,
+                    decay,
+                    sust,
+                    release,
+                    ac,
+                    dc,
+                    rc,
+                    fall,
+                ): (
+                    usize,
+                    bool,
+                    i64,
+                    i64,
+                    i64,
+                    i64,
+                    i64,
+                    i64,
+                    i64,
+                    i64,
+                    i64,
+                    i64,
+                )| {
+                    let Some(pairs) = tid.checked_sub(1).and_then(|i| env_targets.get(i)) else {
+                        return Ok(());
+                    };
+                    let mut out = Text::EMPTY;
+                    env_lend.with(|lent| {
+                        for &(group, idx) in pairs.iter() {
+                            if idx < 0 {
+                                let _ = lent.host.call(HostCall {
+                                    action: Action::AmpEnvelope,
+                                    context: lent.context,
+                                    ints: &[
+                                        group, attack, hold, decay, sust, release, ac, fall, delay,
+                                    ],
+                                    texts: &[],
+                                    cells: &mut [],
+                                    text_cells: &mut [],
+                                    text_out: &mut out,
+                                });
+                            } else if is_ahd {
+                                for (k, ms, lvl, crv) in [
+                                    (0, attack, 1_000_000, ac),
+                                    (1, hold, 1_000_000, 0),
+                                    (2, decay, 0, dc),
+                                ] {
+                                    let _ = lent.host.call(HostCall {
+                                        action: Action::EnvelopePoint,
+                                        context: lent.context,
+                                        ints: &[group, idx, k, ms, lvl, crv],
+                                        texts: &[],
+                                        cells: &mut [],
+                                        text_cells: &mut [],
+                                        text_out: &mut out,
+                                    });
+                                }
+                            } else {
+                                for (k, ms, lvl, crv) in [
+                                    (0, delay, 0, 0),
+                                    (1, attack, 1_000_000, ac),
+                                    (2, hold, 1_000_000, 0),
+                                    (3, decay, sust, dc),
+                                    (4, release, 0, rc),
+                                ] {
+                                    let _ = lent.host.call(HostCall {
+                                        action: Action::EnvelopePoint,
+                                        context: lent.context,
+                                        ints: &[group, idx, k, ms, lvl, crv],
+                                        texts: &[],
+                                        cells: &mut [],
+                                        text_cells: &mut [],
+                                        text_out: &mut out,
+                                    });
+                                }
+                            }
+                        }
+                    });
+                    Ok(())
+                },
+            ) {
+                let _ = g.raw_set("__env_set_batch", env_batch);
+            }
             let lend_begin = lend.clone();
             let checkpoints_begin = Arc::clone(&checkpoints);
             if let Ok(begin_run) = lua.create_function(move |_, thread: Thread| {
@@ -3461,5 +3609,56 @@ mod tests {
         assert_eq!(machine.faults().bad_code, 0);
         let msgs = log.0.iter().filter(|(a, _)| *a == Action::Message).count();
         assert_eq!(msgs, 2);
+    }
+
+    #[test]
+    fn lfo_batch_dedups_noop_writes_and_skips_non_engine_params() {
+        let tree = "return {params={},db=0,pan=0,auxs={},layers={{params={},
+            modulations={{params={Name='LFO 1',Freq='1',WaveFormType='0'},lfo={'LFO',{2,1},{3,1},{4,1}}}}}}}";
+        let source = "local l = Program.layers[1].modulations['LFO 1']
+            l:setParameter('Depth', 0.5)
+            l:setParameter('Phase', 0.25)
+            l:setParameter('Freq', 2)
+            l:setParameter('Freq', 2)
+            l:setParameter('Freq', 2)
+            l:setParameter('Freq', 4)";
+        let modules = [("__program.lua".to_string(), tree.to_string())];
+        let mut m = compile(source, &modules, &[]).unwrap().machine();
+        let co = m.start(Callbacks::INIT, 0).expect("start");
+        let mut log = Log(Vec::new());
+        assert_eq!(finish!(m, co, &mut log), Step::Done);
+        let sent: Vec<_> = (log.0.iter())
+            .filter(|(a, _)| *a == Action::LfoSet)
+            .map(|(_, i)| (i[0], i[1], i[9]))
+            .collect();
+        // Only the two distinct Freq writes (2 Hz and 4 Hz) hit the 3 target groups:
+        // Depth/Phase are non-engine params and repeated Freq=2 writes are deduplicated.
+        assert_eq!(
+            sent,
+            [
+                (2, 1, 2_000_000),
+                (3, 1, 2_000_000),
+                (4, 1, 2_000_000),
+                (2, 1, 4_000_000),
+                (3, 1, 4_000_000),
+                (4, 1, 4_000_000),
+            ]
+        );
+    }
+
+    #[test]
+    fn non_sustain_control_change_skips_midi_channel_host_call() {
+        let source = "function onController(e) controlChange(104, 64) end";
+        let mut m = compile(source, &[], &[]).unwrap().machine();
+        let co = m.start(Callbacks::CONTROLLER, 0).expect("start");
+        let mut log = Log(Vec::new());
+        assert_eq!(finish!(m, co, &mut log), Step::Done);
+        assert_eq!(m.faults().bad_code, 0);
+        // Should emit SetController without ever querying MidiChannel.
+        assert!(
+            log.0
+                .iter()
+                .any(|(a, i)| *a == Action::SetController && i == &[104, 64])
+        );
     }
 }

@@ -1196,6 +1196,15 @@ local ENVELOPE_PARAMS = {
 	VelToAttack = true, VelToDecay = true,
 	Bipolar = true, NumSteps = true, SyncToHost = true, Depth = true,
 }
+local ENV_ENGINE_PARAMS = {
+	DelayTime = true, Delay = true,
+	AttackTime = true, Attack = true,
+	HoldTime = true, Hold = true,
+	DecayTime = true, Decay = true,
+	SustainLevel = true, Sustain = true,
+	ReleaseTime = true, Release = true,
+	AttackCurve = true, DecayCurve = true, ReleaseCurve = true,
+}
 local ENV_ALIAS_GROUPS = {
 	{ "DelayTime", "Delay" },
 	{ "AttackTime", "Attack" },
@@ -1216,56 +1225,68 @@ end
 local function micro(x)
 	return math.floor(x * 1e6 + 0.5)
 end
+local function env_seconds(p, name, default, alt)
+	local raw = p[name]
+	if raw == nil and alt ~= nil then
+		raw = p[alt]
+	end
+	return math.max(0, math.min(30, tonumber(raw) or default))
+end
+local function env_curve(p, name)
+	local c = math.max(-0.9998, math.min(0.9998, tonumber(p[name]) or 0))
+	return 2 * math.log((1 + c) / (1 - c))
+end
 local function set_envelope(p, env)
-	local function seconds(name, default, alt)
-		local raw = p[name]
-		if raw == nil and alt ~= nil then
-			raw = p[alt]
-		end
-		return math.max(0, math.min(30, tonumber(raw) or default))
-	end
-	local function curve(name)
-		local c = math.max(-0.9998, math.min(0.9998, tonumber(p[name]) or 0))
-		return 2 * math.log((1 + c) / (1 - c))
-	end
 	local raw_sustain = p.SustainLevel
 	if raw_sustain == nil then
 		raw_sustain = p.Sustain
 	end
 	local sustain = math.max(0, math.min(1, tonumber(raw_sustain) or 1))
-	local points
-	if env[1] == "AHD" or env[1] == "AttackDecayEnv" then
-		local hold_default = env[1] == "AttackDecayEnv" and 0 or 1
-		points = {
-			{ seconds("AttackTime", 0, "Attack"), 1, curve("AttackCurve") },
-			{ seconds("HoldTime", hold_default, "Hold"), 1, 0 },
-			{ seconds("DecayTime", 0.1, "Decay"), 0, curve("DecayCurve") },
-		}
-	else
-		points = {
-			{ seconds("DelayTime", 0, "Delay"), 0, 0 },
-			{ seconds("AttackTime", 0, "Attack"), 1, curve("AttackCurve") },
-			{ seconds("HoldTime", 0, "Hold"), 1, 0 },
-			{ seconds("DecayTime", 0, "Decay"), sustain, curve("DecayCurve") },
-			{ seconds("ReleaseTime", 0, "Release"), 0, curve("ReleaseCurve") },
-		}
+	local tag = env[1]
+	local is_ahd = tag == "AHD" or tag == "AttackDecayEnv"
+	local delay_s = is_ahd and 0 or env_seconds(p, "DelayTime", 0, "Delay")
+	local attack_s = env_seconds(p, "AttackTime", 0, "Attack")
+	local hold_default = tag == "AHD" and 1 or 0
+	local hold_s = env_seconds(p, "HoldTime", hold_default, "Hold")
+	local decay_default = is_ahd and 0.1 or 0
+	local decay_s = env_seconds(p, "DecayTime", decay_default, "Decay")
+	local release_s = is_ahd and 0 or env_seconds(p, "ReleaseTime", 0, "Release")
+	local ac = micro(env_curve(p, "AttackCurve"))
+	local dc = micro(env_curve(p, "DecayCurve"))
+	local rc = is_ahd and 0 or micro(env_curve(p, "ReleaseCurve"))
+	local delay = micro(delay_s)
+	local attack = micro(attack_s)
+	local hold = micro(hold_s)
+	local decay = micro(decay_s)
+	local sust = micro(sustain)
+	local release = micro(release_s)
+	local decays = sustain < 1 and decay_s > 0
+	local fall = (decays and release_s == 0) and dc or rc
+	if env._dl == delay and env._at == attack and env._hd == hold and env._dc == decay
+		and env._su == sust and env._rl == release and env._ac == ac and env._dcc == dc
+		and env._rc == rc and env._fl == fall then
+		return
+	end
+	env._dl, env._at, env._hd, env._dc, env._su, env._rl, env._ac, env._dcc, env._rc, env._fl =
+		delay, attack, hold, decay, sust, release, ac, dc, rc, fall
+	if __host and __env_set_batch and env._tid then
+		__env_set_batch(env._tid, is_ahd, delay, attack, hold, decay, sust, release, ac, dc, rc, fall)
+		return
 	end
 	for i = 2, #env do
 		local group, index = env[i][1], env[i][2]
 		if index < 0 then
-			-- Decay and release share the release's curve, the decay's when
-			-- only it moves.
-			local delay = points[1][1]
-			local decays = sustain < 1 and points[4][1] > 0
-			local fall = curve((decays and points[5][1] == 0) and "DecayCurve" or "ReleaseCurve")
-			host_call("AmpEnvelope", group, micro(points[2][1]), micro(points[3][1]),
-				micro(points[4][1]), micro(sustain), micro(points[5][1]), micro(points[2][3]),
-				micro(fall), micro(delay))
+			host_call("AmpEnvelope", group, attack, hold, decay, sust, release, ac, fall, delay)
+		elseif is_ahd then
+			host_call("EnvelopePoint", group, index, 0, attack, 1000000, ac)
+			host_call("EnvelopePoint", group, index, 1, hold, 1000000, 0)
+			host_call("EnvelopePoint", group, index, 2, decay, 0, dc)
 		else
-			for k, point in ipairs(points) do
-				host_call("EnvelopePoint", group, index, k - 1, micro(point[1]), micro(point[2]),
-					micro(point[3]))
-			end
+			host_call("EnvelopePoint", group, index, 0, delay, 0, 0)
+			host_call("EnvelopePoint", group, index, 1, attack, 1000000, ac)
+			host_call("EnvelopePoint", group, index, 2, hold, 1000000, 0)
+			host_call("EnvelopePoint", group, index, 3, decay, sust, dc)
+			host_call("EnvelopePoint", group, index, 4, release, 0, rc)
 		end
 	end
 end
@@ -1336,15 +1357,29 @@ local LFO_WAVES = {
 	[7] = { 6, CHAOS_TEN, 1105199104, 1076535230, 1065353216, 1028730567 },
 	[8] = { 7, 1041865114, 1045220557, CHAOS_TEN, 1077558641, 1030475397 },
 }
+local LFO_ENGINE_PARAMS = {
+	Freq = true,
+	Rate = true,
+	Frequency = true,
+	Speed = true,
+	SyncToHost = true,
+	WaveFormType = true,
+	Waveform = true,
+	WaveForm = true,
+	Retrigger = true,
+	NumSteps = true,
+	ManualTrigger = true,
+}
+local WAVE_NONE = { -1 }
 local function set_lfo(p, lfo)
 	local tag = lfo[1]
-	local wave = { -1 }
+	local wave = WAVE_NONE
 	if tag == "LFO" and not lfo.fixed then
 		local raw_wave = p.WaveFormType
 		if raw_wave == nil then
 			raw_wave = p.Waveform ~= nil and p.Waveform or p.WaveForm
 		end
-		wave = LFO_WAVES[math.floor(tonumber(raw_wave) or 0)] or wave
+		wave = LFO_WAVES[math.floor(tonumber(raw_wave) or 0)] or WAVE_NONE
 	end
 	local sync = p.SyncToHost == true or (tonumber(p.SyncToHost) or 0) ~= 0
 	local steps = tag == "StepEnvelope"
@@ -1361,9 +1396,21 @@ local function set_lfo(p, lfo)
 		retrigger = 1
 	end
 	local clock = (retrigger == 0 or retrigger == 1) and retrigger or -1
+	local speed_int = math.floor(speed * 1e6 + 0.5)
+	local w1, w2, w3, w4, w5, w6 = wave[1], wave[2] or 0, wave[3] or 0, wave[4] or 0, wave[5] or 0, wave[6] or 0
+	if lfo._w1 == w1 and lfo._w2 == w2 and lfo._w3 == w3 and lfo._w4 == w4
+		and lfo._w5 == w5 and lfo._w6 == w6 and lfo._k == kind
+		and lfo._s == speed_int and lfo._c == clock then
+		return
+	end
+	lfo._w1, lfo._w2, lfo._w3, lfo._w4, lfo._w5, lfo._w6, lfo._k, lfo._s, lfo._c =
+		w1, w2, w3, w4, w5, w6, kind, speed_int, clock
+	if __host and __lfo_set_batch and lfo._tid then
+		__lfo_set_batch(lfo._tid, w1, w2, w3, w4, w5, w6, kind, speed_int, clock)
+		return
+	end
 	for i = 2, #lfo do
-		host_call("LfoSet", lfo[i][1], lfo[i][2], wave[1], wave[2] or 0, wave[3] or 0, wave[4] or 0,
-			wave[5] or 0, wave[6] or 0, kind, math.floor(speed * 1e6 + 0.5), clock)
+		host_call("LfoSet", lfo[i][1], lfo[i][2], w1, w2, w3, w4, w5, w6, kind, speed_int, clock)
 	end
 end
 
@@ -1642,14 +1689,16 @@ function Element.setParameter(self, name, value)
 	end
 	local env = fields.env
 	if env and ENVELOPE_PARAMS[name] then
-		if tonumber(value) or type(value) == "boolean" then
+		if ENV_ENGINE_PARAMS[name] and (tonumber(value) or type(value) == "boolean") then
 			set_envelope(self.params, env)
 		end
 		return
 	end
 	local lfo = fields.lfo
 	if lfo and is_lfo_param(name) then
-		set_lfo(self.params, lfo)
+		if LFO_ENGINE_PARAMS[name] then
+			set_lfo(self.params, lfo)
+		end
 		return
 	end
 	local line = fields.line
@@ -2558,8 +2607,18 @@ end
 
 -- Macros the engine reads live, and their setter ([`set_macro`]).
 local macros, set_macro = {}, nil
+__target_lists = {}
+local function register_target_list(tbl)
+	if tbl and #tbl >= 2 and tbl._tid == nil then
+		local id = #__target_lists + 1
+		__target_lists[id] = tbl
+		tbl._tid = id
+	end
+end
 function element(node, default_kind)
 	node = node or {}
+	register_target_list(node.env)
+	register_target_list(node.lfo)
 	-- The format's params, converted in place.
 	local params = node.params or {}
 	for name, text in pairs(params) do
@@ -3268,34 +3327,37 @@ local function send(e, delta)
 		else
 			host_call("SetController", e.controller, e.value, later)
 		end
-		local ech = norm_midi_ch(e.channel or (host_midi_ch_inp()))
-		if e.controller == 64 then
-			local down = (tonumber(e.value) or 0) >= 64
-			if later > 0 then
-				spawn(function()
-					wait(delta)
+		local cc = e.controller
+		if cc == 64 or cc == 121 or cc == 120 or cc == 123 then
+			local ech = norm_midi_ch(e.channel or (host_midi_ch_inp()))
+			if cc == 64 then
+				local down = (tonumber(e.value) or 0) >= 64
+				if later > 0 then
+					spawn(function()
+						wait(delta)
+						set_sustain(ech, down)
+					end)
+				else
 					set_sustain(ech, down)
-				end)
-			else
-				set_sustain(ech, down)
-			end
-		elseif e.controller == 121 then
-			if later > 0 then
-				spawn(function()
-					wait(delta)
+				end
+			elseif cc == 121 then
+				if later > 0 then
+					spawn(function()
+						wait(delta)
+						set_sustain(ech, false)
+					end)
+				else
 					set_sustain(ech, false)
-				end)
+				end
 			else
-				set_sustain(ech, false)
-			end
-		elseif e.controller == 120 or e.controller == 123 then
-			if later > 0 then
-				spawn(function()
-					wait(delta)
+				if later > 0 then
+					spawn(function()
+						wait(delta)
+						flush_sustain_deferred(ech)
+					end)
+				else
 					flush_sustain_deferred(ech)
-				end)
-			else
-				flush_sustain_deferred(ech)
+				end
 			end
 		end
 	elseif e.type == Event.PitchBend then
@@ -3355,13 +3417,16 @@ decide = function()
 		end
 	end
 	if out.type == Event.ControlChange then
-		local och = norm_midi_ch(out.channel or (host_midi_ch_inp()))
-		if out.controller == 64 then
-			set_sustain(och, (tonumber(out.value) or 0) >= 64)
-		elseif out.controller == 121 then
-			set_sustain(och, false)
-		elseif out.controller == 120 or out.controller == 123 then
-			flush_sustain_deferred(och)
+		local cc = out.controller
+		if cc == 64 or cc == 121 or cc == 120 or cc == 123 then
+			local och = norm_midi_ch(out.channel or (host_midi_ch_inp()))
+			if cc == 64 then
+				set_sustain(och, (tonumber(out.value) or 0) >= 64)
+			elseif cc == 121 then
+				set_sustain(och, false)
+			else
+				flush_sustain_deferred(och)
+			end
 		end
 	end
 end
@@ -3851,13 +3916,15 @@ function controlChange(cc, value, channel, input)
 	else
 		host_call("SetController", cc, value)
 	end
-	local ech = norm_midi_ch(channel or (host_midi_ch_inp()))
-	if cc == 64 then
-		set_sustain(ech, (tonumber(value) or 0) >= 64)
-	elseif cc == 121 then
-		set_sustain(ech, false)
-	elseif cc == 120 or cc == 123 then
-		flush_sustain_deferred(ech)
+	if cc == 64 or cc == 121 or cc == 120 or cc == 123 then
+		local ech = norm_midi_ch(channel or (host_midi_ch_inp()))
+		if cc == 64 then
+			set_sustain(ech, (tonumber(value) or 0) >= 64)
+		elseif cc == 121 then
+			set_sustain(ech, false)
+		else
+			flush_sustain_deferred(ech)
+		end
 	end
 end
 

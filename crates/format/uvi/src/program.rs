@@ -299,6 +299,7 @@ struct PlaybackSpec {
     start: u64,
     end: Option<u64>,
     reverse: bool,
+    loop_crossfade: u64,
     loops: LoopSpec,
 }
 
@@ -310,9 +311,12 @@ enum LoopSpec {
 
 fn parse_playback_options(player: Node) -> Result<PlaybackSpec, String> {
     let mut start = num(player, "SampleStart", 0.0)?.max(0.0).round() as u64;
-    let mut end = None;
+    let direct_end = num(player, "SampleEnd", 0.0)?.max(0.0).round() as u64;
+    let mut end = (direct_end > 0).then_some(direct_end);
     let mut reverse = flag(player, "Reverse");
+    let loop_crossfade = num(player, "LoopCrossfade", 0.0)?.max(0.0).round() as u64;
     let mut loops = LoopSpec::PreserveFile;
+    let mut opts_set_loop = false;
 
     if let Some(opts) = player
         .children()
@@ -369,12 +373,17 @@ fn parse_playback_options(player: Node) -> Result<PlaybackSpec, String> {
             loops = LoopSpec::Authored(ir::Loop {
                 start: l_start,
                 end: l_end,
-                crossfade,
+                crossfade: if crossfade > 0 {
+                    crossfade
+                } else {
+                    loop_crossfade
+                },
                 count: 0,
                 alternating: l_type == 1,
                 until_release,
                 tune_ratio: 1.0,
             });
+            opts_set_loop = true;
         } else if opts.attribute("LoopMode").is_some()
             || opts.attribute("LoopStart").is_some()
             || opts.attribute("LoopEnd").is_some()
@@ -392,10 +401,38 @@ fn parse_playback_options(player: Node) -> Result<PlaybackSpec, String> {
                 loops = LoopSpec::Authored(ir::Loop {
                     start: l_start,
                     end: l_end,
-                    crossfade,
+                    crossfade: if crossfade > 0 {
+                        crossfade
+                    } else {
+                        loop_crossfade
+                    },
                     count: 0,
                     alternating: mode == 2,
                     until_release,
+                    tune_ratio: 1.0,
+                });
+            }
+            opts_set_loop = true;
+        }
+    }
+    if !opts_set_loop {
+        if player.attribute("UseLoop").is_some() && !flag(player, "UseLoop") {
+            loops = LoopSpec::Disabled;
+        } else if player.attribute("LoopMode").is_some()
+            || player.attribute("LoopStart").is_some()
+            || player.attribute("LoopEnd").is_some()
+        {
+            let mode = num(player, "LoopMode", 1.0)? as i32;
+            if mode == 0 && !flag(player, "UseLoop") {
+                loops = LoopSpec::Disabled;
+            } else {
+                loops = LoopSpec::Authored(ir::Loop {
+                    start: num(player, "LoopStart", 0.0)?.max(0.0).round() as u64,
+                    end: num(player, "LoopEnd", 0.0)?.max(0.0).round() as u64,
+                    crossfade: loop_crossfade,
+                    count: 0,
+                    alternating: mode == 2,
+                    until_release: true,
                     tune_ratio: 1.0,
                 });
             }
@@ -405,6 +442,7 @@ fn parse_playback_options(player: Node) -> Result<PlaybackSpec, String> {
         start,
         end,
         reverse,
+        loop_crossfade,
         loops,
     })
 }
@@ -438,6 +476,7 @@ impl<L: Library> Translator<'_, '_, L> {
             return Ok(());
         }
         let keys = (midi_or(layer, "LowKey", 0), midi_or(layer, "HighKey", 127));
+        let vel_curve = num(layer, "VelocityCurve", 0.0)?.clamp(-1.0, 1.0) as f32;
         let (voice_group, glide) = self.layer_polyphony(layer)?;
         for keygroup in layer.descendants().filter(|n| n.has_tag_name("Keygroup")) {
             let before = self.out.groups.len();
@@ -448,6 +487,32 @@ impl<L: Library> Translator<'_, '_, L> {
                     group.voice_group = voice_group;
                 }
                 group.glide = glide;
+                if vel_curve != 0.0 {
+                    let exp = 2.0f32.powf(vel_curve);
+                    let table = (0..=127u8)
+                        .map(|n| (f32::from(n) / 127.0).powf(exp))
+                        .collect();
+                    let shaped = index_of(
+                        &mut group.shapers,
+                        ir::Transfer {
+                            source: ir::Source::Velocity,
+                            table,
+                            ..Default::default()
+                        },
+                    );
+                    group.mods.push(ir::Mod {
+                        name: String::new(),
+                        slot: u16::MAX,
+                        target: 0,
+                        bypass: false,
+                        route: ir::ModRoute::new(
+                            ir::Source::Shaped(shaped),
+                            ir::ParamAddr::Volume,
+                            1.0,
+                        )
+                        .law(ir::RouteLaw::Gain(ir::Curve::Depth { power: 1 })),
+                    });
+                }
                 self.made.insert(keygroup.id(), before);
             }
         }
@@ -487,11 +552,17 @@ impl<L: Library> Translator<'_, '_, L> {
             self.notes
                 .add(ir::Impact::Audible, "unmodelled Layer.NumVoicesPerNote", v);
         }
-        let mode = num(layer, "PlayMode", 0.0)? as u8;
+        let mode = if layer.attribute("PlayMode").is_some() {
+            num(layer, "PlayMode", 0.0)?
+        } else {
+            num(layer, "GlideMode", 0.0)?
+        } as u8;
         let mono = matches!(mode, 2..=4);
         let slides = matches!(mode, 1 | 3 | 4);
         let live = [
             "PlayMode",
+            "GlideMode",
+            "GlideTime",
             "PortamentoTime",
             "PortamentoMode",
             "PortamentoCurve",
@@ -499,12 +570,17 @@ impl<L: Library> Translator<'_, '_, L> {
         .iter()
         .any(|w| self.script_words.contains(*w));
         let glide = (slides || live).then(|| -> Result<_, String> {
+            let seconds = if layer.attribute("PortamentoTime").is_some() {
+                num(layer, "PortamentoTime", 0.03)?
+            } else {
+                num(layer, "GlideTime", 0.03)?
+            };
             Ok(ir::Glide {
                 scope: self.glide_scopes,
                 depth: if slides { 1.0 } else { 0.0 },
                 range: f32::INFINITY,
                 from_heard: false,
-                seconds: num(layer, "PortamentoTime", 0.03)?.max(0.0) as f32,
+                seconds: seconds.max(0.0) as f32,
                 per_semitone: num(layer, "PortamentoMode", 0.0)? != 0.0,
                 legato: mode == 3,
                 resume: mode != 1,
@@ -516,8 +592,9 @@ impl<L: Library> Translator<'_, '_, L> {
             self.glide_scopes = self.glide_scopes.saturating_add(1);
         }
         let custom = num(layer, "CustomPolyphony", 0.0)?.clamp(0.0, 256.0) as u16;
+        let per_key = num(layer, "NotePolyphony", 0.0)?.clamp(0.0, 256.0) as u16;
         let notes = if mono { 1 } else { custom };
-        if notes == 0 && !live {
+        if notes == 0 && per_key == 0 && !live {
             return Ok((None, glide));
         }
         self.out.voice_groups.push(ir::VoiceGroup {
@@ -529,6 +606,7 @@ impl<L: Library> Translator<'_, '_, L> {
             per_note: true,
             legato: matches!(mode, 3 | 4),
             returns: mono,
+            per_key: (per_key > 0).then_some(per_key),
             ..ir::VoiceGroup::DEFAULT
         });
         let vg = self.out.voice_groups.len() - 1;
@@ -560,10 +638,24 @@ impl<L: Library> Translator<'_, '_, L> {
         }
         self.keygroup_effects_and_modes(kg);
         let trigger_mode = num(kg, "TriggerMode", 0.0)? as i32;
-        let trigger = match trigger_mode {
-            1..=4 => ir::Trigger::Release,
-            _ => ir::Trigger::Attack,
+        let trigger = if matches!(trigger_mode, 1..=4) || flag(kg, "ReleaseTrigger") {
+            ir::Trigger::Release
+        } else {
+            ir::Trigger::Attack
         };
+        if let Some(v) = kg.attribute("TriggerSync")
+            && num(kg, "TriggerSync", 0.0)? != 0.0
+        {
+            self.notes
+                .add(ir::Impact::Audible, "unmodelled Keygroup.TriggerSync", v);
+        }
+        let (mut envelope, env_mods) = self
+            .envelope(kg)?
+            .unwrap_or_else(|| (ir::Envelope::GATE, Vec::new()));
+        let fade_in = num(kg, "FadeIn", 0.0)?.clamp(0.0, 30.0) as f32;
+        let fade_out = num(kg, "FadeOut", 0.0)?.clamp(0.0, 30.0) as f32;
+        envelope.attack = envelope.attack.max(fade_in);
+        envelope.release = envelope.release.max(fade_out);
         let latch = flag(kg, "LatchTrigger");
         let exclusive_vg = {
             let ex = num(kg, "ExclusiveGroup", 0.0)?.max(0.0).round() as u32;
@@ -593,7 +685,8 @@ impl<L: Library> Translator<'_, '_, L> {
             pan: (num(kg, "Pan", 0.0)? + layer.1 + f64::from(self.base.pan)).clamp(-1.0, 1.0)
                 as f32,
             tune: self.base.tune,
-            envelope: self.envelope(kg)?.unwrap_or(ir::Envelope::GATE),
+            envelope,
+            mods: env_mods,
             trigger,
             one_shot: latch,
             repeat_cuts: latch,
@@ -869,7 +962,18 @@ impl<L: Library> Translator<'_, '_, L> {
             let zone_end = playback.end.map_or(frames, |e| e.min(frames));
             let zone_start = playback.start.min(zone_end);
             let zone_loops = match playback.loops {
-                LoopSpec::PreserveFile => loops,
+                LoopSpec::PreserveFile => {
+                    let mut out = loops;
+                    if playback.loop_crossfade > 0 {
+                        for lp in &mut out {
+                            if lp.crossfade == 0 {
+                                lp.crossfade =
+                                    playback.loop_crossfade.min(lp.end.saturating_sub(lp.start));
+                            }
+                        }
+                    }
+                    out
+                }
                 LoopSpec::Disabled => Vec::new(),
                 LoopSpec::Authored(mut lp) => {
                     lp.end = if lp.end == 0 {

@@ -29,6 +29,14 @@ const MAX_LINES: usize = 16;
 const MAX_PRIME: usize = 191_999;
 /// The loop filters' highest corner, of the rate.
 const MAX_CORNER: f32 = 0.499;
+/// Parameter ramp duration for live updates (10 ms).
+const RAMP_S: f32 = 0.010;
+/// Minimum pre-allocated room crossing headroom (s) so live size growth never reallocates.
+const MIN_LIVE_SIZE_S: f32 = 0.15;
+/// Minimum pre-allocated modulation swing headroom (ms) for live depth increases.
+const MIN_LIVE_SWING_MS: f32 = 5.0;
+/// Minimum pre-allocated predelay headroom (ms) for live predelay increases.
+const MIN_LIVE_PREDELAY_MS: f32 = 250.0;
 /// Frames added to each channel's allpasses, in order.
 const SKEW: [[usize; 4]; 2] = [[0, 23, 0, 23], [23, 0, 23, 0]];
 
@@ -109,6 +117,7 @@ struct Tap {
     /// The read delay at the end of the last block.
     delay: f32,
     gain: f32,
+    gain_target: f32,
     low: Section,
     high: Section,
     dc: f32,
@@ -119,45 +128,58 @@ pub struct Hadamard {
     rate: f32,
     taps: Box<[Tap]>,
     pre: [DelayLine; 2],
+    pre_delay: f32,
+    pre_target: f32,
     diffusers: [[DelayLine; 4]; 2],
     diffusion: f32,
+    diffusion_target: f32,
     input: f32,
+    input_target: f32,
     /// Even lines' and odd lines' weights into each channel.
     out: [[f32; 2]; 2],
+    out_target: [[f32; 2]; 2],
     dc_pole: f32,
-    rolloff: Option<f32>,
+    rolloff: f32,
+    rolloff_target: f32,
     rolled: [f32; 2],
+    ramp_frames: usize,
+    ramp_left: usize,
     last: Option<Settings>,
     w: usize,
 }
 
 impl Hadamard {
-    /// Not real-time: allocates the lines for `s`'s size, swing and
-    /// predelay.
+    /// Not real-time: allocates the delay lines with headroom for live size,
+    /// swing, and predelay updates so [`Self::set`] never allocates on the
+    /// audio thread.
     #[must_use]
     pub fn new(law: HadamardNetwork, s: Settings, rate: u32) -> Self {
         let rate = rate.max(1) as f32;
-        let lens = lengths(&law, s.size, rate);
+        let alloc_size = s.size.max(MIN_LIVE_SIZE_S);
+        let alloc_lens = lengths(&law, alloc_size, rate);
         let n = lines(&law);
-        // ponytail: sized for the patch's room, swing and predelay; a script
-        // that grows them later is held at what was allocated.
-        let taps = lens
+        let min_swing_frames = MIN_LIVE_SWING_MS * 0.001 * rate;
+        let taps = alloc_lens
             .iter()
             .take(n)
-            .map(|&len| Tap {
-                line: DelayLine::new(len + swing(s, len as f32).ceil() as usize + 2),
-                len: len as f32,
-                depth: 0.0,
-                inc: 0.0,
-                phase: 0.0,
-                delay: len as f32,
-                gain: 0.0,
-                low: Section::default(),
-                high: Section::default(),
-                dc: 0.0,
+            .map(|&cap_len| {
+                let cap_swing = swing(s, cap_len as f32).max(min_swing_frames);
+                Tap {
+                    line: DelayLine::new(cap_len + cap_swing.ceil() as usize + 2),
+                    len: cap_len as f32,
+                    depth: 0.0,
+                    inc: 0.0,
+                    phase: 0.0,
+                    delay: cap_len as f32,
+                    gain: 0.0,
+                    gain_target: 0.0,
+                    low: Section::default(),
+                    high: Section::default(),
+                    dc: 0.0,
+                }
             })
             .collect();
-        let pre = (s.predelay_ms.max(0.0) * 0.001 * rate) as usize;
+        let pre_cap = (s.predelay_ms.max(MIN_LIVE_PREDELAY_MS) * 0.001 * rate).ceil() as usize + 2;
         let diffuser = |c: usize| {
             std::array::from_fn(|k| {
                 let skew = SKEW.get(c).and_then(|s| s.get(k)).copied().unwrap_or(0);
@@ -169,14 +191,22 @@ impl Hadamard {
             law,
             rate,
             taps,
-            pre: [DelayLine::new(pre), DelayLine::new(pre)],
+            pre: [DelayLine::new(pre_cap), DelayLine::new(pre_cap)],
+            pre_delay: 0.0,
+            pre_target: 0.0,
             diffusers: [diffuser(0), diffuser(1)],
             diffusion: 0.0,
+            diffusion_target: 0.0,
             input: 0.0,
+            input_target: 0.0,
             out: [[0.0; 2]; 2],
+            out_target: [[0.0; 2]; 2],
             dc_pole: (-TAU / rate).exp(),
-            rolloff: None,
+            rolloff: 0.0,
+            rolloff_target: 0.0,
             rolled: [0.0; 2],
+            ramp_frames: (RAMP_S * rate).round().max(1.0) as usize,
+            ramp_left: 0,
             last: None,
             w: 0,
         };
@@ -187,13 +217,14 @@ impl Hadamard {
         h
     }
 
-    /// Never allocates. The gains step (natively they ramp 10 ms): nothing
-    /// moves a network's settings after load, as the translator gives
-    /// scripts no SparkVerb control; its wet and dry levels glide in the rack.
+    /// Updates network parameters in place with zero allocations. On live
+    /// updates after load, gains, diffusion, stereo weights, output rolloff,
+    /// and predelay glide smoothly over 10 ms to avoid clicks.
     pub fn set(&mut self, s: Settings) {
         if self.last == Some(s) {
             return;
         }
+        let initial = self.last.is_none();
         self.last = Some(s);
         let (law, rate) = (self.law, self.rate);
         let lens = lengths(&law, s.size, rate);
@@ -215,7 +246,7 @@ impl Hadamard {
             let loss = t.len / rate * per_s;
             let mid = 10f32.powf(loss / 20.0);
             let band = |decay: f32| 10f32.powf(loss / (20.0 * decay.max(1e-3)));
-            t.gain = mid / n.sqrt();
+            t.gain_target = mid / n.sqrt();
             t.low.retune(if law.low_cut {
                 Section::high_pass(fl)
             } else {
@@ -229,20 +260,36 @@ impl Hadamard {
             power += mid * mid;
         }
         let m = power / n;
-        self.input = ((1.0 - m) / (1.0 + m)).max(0.0).sqrt();
+        self.input_target = ((1.0 - m) / (1.0 + m)).max(0.0).sqrt();
         let (sin, cos) = ((1.0 - s.stereo.clamp(0.0, 1.0)) * FRAC_PI_4).sin_cos();
         let g = (2.0 / n).sqrt();
-        self.out = [[cos * g, sin * g], [sin * g, cos * g]];
-        self.diffusion = s.diffusion.clamp(0.0, 0.99);
-        let pre = (s.predelay_ms.max(0.0) * 0.001 * rate) as usize;
-        for p in &mut self.pre {
-            p.set_len(pre.min(p.reach()));
-        }
-        if self.rolloff.is_none() {
+        self.out_target = [[cos * g, sin * g], [sin * g, cos * g]];
+        self.diffusion_target = s.diffusion.clamp(0.0, 0.99);
+        let max_pre = self
+            .pre
+            .first()
+            .map_or(0, DelayLine::reach)
+            .saturating_sub(2) as f32;
+        self.pre_target = (s.predelay_ms.max(0.0) * 0.001 * rate).clamp(0.0, max_pre);
+        self.rolloff_target = if s.high_cut_hz < 19_999.0 {
+            (-TAU * s.high_cut_hz.clamp(1.0, 0.49 * rate) / rate).exp()
+        } else {
+            0.0
+        };
+        if initial {
+            for t in self.taps.iter_mut() {
+                t.gain = t.gain_target;
+            }
+            self.input = self.input_target;
+            self.out = self.out_target;
+            self.diffusion = self.diffusion_target;
+            self.pre_delay = self.pre_target;
+            self.rolloff = self.rolloff_target;
             self.rolled = [0.0; 2];
+            self.ramp_left = 0;
+        } else {
+            self.ramp_left = self.ramp_frames;
         }
-        self.rolloff = (s.high_cut_hz < 19_999.0)
-            .then(|| (-TAU * s.high_cut_hz.clamp(1.0, 0.49 * rate) / rate).exp());
     }
 
     pub fn process(&mut self, io: &mut [[f32; 2]]) {
@@ -258,6 +305,20 @@ impl Hadamard {
         }
         let frames = len as f32;
         let n = self.taps.len();
+        let ramping = self.ramp_left > 0;
+        let (ramp_take, ramp_inv) = if ramping {
+            (len.min(self.ramp_left), 1.0 / self.ramp_left as f32)
+        } else {
+            (0, 0.0)
+        };
+        // Smoothly glide predelay at most 1 frame/frame so live predelay changes
+        // never jump the read pointer.
+        let pre_change = (self.pre_target - self.pre_delay).clamp(-(frames - 1e-3), frames - 1e-3);
+        let pre_from = self.pre_delay;
+        let pre_step = pre_change / frames;
+        self.pre_delay += pre_change;
+        let pre_active = pre_from > 0.0 || self.pre_delay > 0.0;
+
         // Each line's delay glides to where its LFO is at the block's end,
         // moving at most a frame per frame.
         let mut from = [0.0; MAX_LINES];
@@ -275,7 +336,11 @@ impl Hadamard {
             min_delay = min_delay.min(d0).min(d1);
         }
 
-        let (g, input, keep) = (self.diffusion, self.input, 1.0 - self.dc_pole);
+        let keep = 1.0 - self.dc_pole;
+        let in_start = self.input;
+        let in_delta = self.input_target - in_start;
+        let diff_start = self.diffusion;
+        let diff_delta = self.diffusion_target - diff_start;
         // Pre-pass: predelay + 4 stereo allpass diffusers (decoupled from FDN
         // delay lines so each diffuser ring streams hot in L1).
         let mut fed = [[0.0f32; 2]; BLOCK];
@@ -288,14 +353,31 @@ impl Hadamard {
             if let Some(dst) = chan.get_mut(..len) {
                 for (k, (d, frame)) in dst.iter_mut().zip(io.iter()).enumerate() {
                     let w = w0.wrapping_add(k);
-                    let sample = frame.get(c).copied().unwrap_or(0.0);
-                    pre.write_at(w, sample * input);
-                    *d = pre.read_at(w);
+                    let inp = if ramping {
+                        let frac = ((k + 1).min(ramp_take) as f32) * ramp_inv;
+                        in_start + in_delta * frac
+                    } else {
+                        in_start
+                    };
+                    let sample = frame.get(c).copied().unwrap_or(0.0) * inp;
+                    pre.write_at(w, sample);
+                    *d = if pre_active {
+                        let pd = (pre_from + pre_step * (k + 1) as f32).max(0.0);
+                        pre.read_linear_at(w, pd)
+                    } else {
+                        sample
+                    };
                 }
                 if self.law.diffusers {
                     for ap in aps {
                         for (k, v) in dst.iter_mut().enumerate() {
                             let w = w0.wrapping_add(k);
+                            let g = if ramping {
+                                let frac = ((k + 1).min(ramp_take) as f32) * ramp_inv;
+                                diff_start + diff_delta * frac
+                            } else {
+                                diff_start
+                            };
                             let held = ap.read_at(w);
                             let u = *v - g * held;
                             ap.write_at(w, flush(u));
@@ -311,16 +393,17 @@ impl Hadamard {
             }
         }
 
-        // Fast SIMD SoA path for 16-line and 8-line networks when every delay
-        // line exceeds the block length (`floor(delay) >= len` guarantees block
-        // reads never alias current-block writes).
-        if min_delay >= (len as f32 + 1.0) && (n == 16 || n == 8) {
+        // Fast SIMD SoA path for steady-state 16-line and 8-line networks when
+        // every delay line exceeds the block length (`floor(delay) >= len`
+        // guarantees block reads never alias current-block writes).
+        if !ramping && min_delay >= (len as f32 + 1.0) && (n == 16 || n == 8) {
             if n == 16 {
                 self.block_simd_16(io, &fed, &from, &step, keep);
             } else {
                 self.block_simd_8(io, &fed, &from, &step, keep);
             }
-            if let Some(p) = self.rolloff {
+            if self.rolloff > 0.0 {
+                let p = self.rolloff;
                 for frame in io.iter_mut() {
                     for (r, wet) in self.rolled.iter_mut().zip(frame.iter_mut()) {
                         *r = flush(*wet + p * (*r - *wet));
@@ -332,19 +415,45 @@ impl Hadamard {
             return;
         }
 
-        // General scalar fallback (2/4 lines or tiny rooms with delay < block).
+        // General scalar path (2/4 lines, tiny rooms, or active 10 ms live
+        // parameter ramp with per-sample gain/stereo/rolloff interpolation).
+        let roll_start = self.rolloff;
+        let roll_delta = self.rolloff_target - roll_start;
+        let roll_active = roll_start > 0.0 || self.rolloff_target > 0.0;
+        let [[o00, o01], [o10, o11]] = self.out;
+        let [[t00, t01], [t10, t11]] = self.out_target;
+        let out_delta = [[t00 - o00, t01 - o01], [t10 - o10, t11 - o11]];
+        let [[d00, d01], [d10, d11]] = out_delta;
         for (k, (frame, fed_k)) in io.iter_mut().zip(&fed).enumerate() {
             let w = w0.wrapping_add(k);
+            let frac = if ramping {
+                ((k + 1).min(ramp_take) as f32) * ramp_inv
+            } else {
+                0.0
+            };
             let mut y = [0.0; MAX_LINES];
             let at = (k + 1) as f32;
             for (((y, t), from), step) in y.iter_mut().zip(&*self.taps).zip(&from).zip(&step) {
-                *y = t.line.read_linear_at(w, (from + step * at).max(1.0)) * t.gain;
+                let gain = if ramping {
+                    t.gain + (t.gain_target - t.gain) * frac
+                } else {
+                    t.gain
+                };
+                *y = t.line.read_linear_at(w, (from + step * at).max(1.0)) * gain;
             }
             let lines = y.get_mut(..n).unwrap_or_default();
             fwht(lines);
+            let out_k = if ramping {
+                [
+                    [o00 + d00 * frac, o01 + d01 * frac],
+                    [o10 + d10 * frac, o11 + d11 * frac],
+                ]
+            } else {
+                [[o00, o01], [o10, o11]]
+            };
             let mut wet = [0.0; 2];
             for (i, y) in lines.iter().enumerate() {
-                let weights = self.out.get(i % 2).copied().unwrap_or_default();
+                let weights = out_k.get(i % 2).copied().unwrap_or_default();
                 for (wet, weight) in wet.iter_mut().zip(weights) {
                     *wet += y * weight;
                 }
@@ -355,13 +464,44 @@ impl Hadamard {
                 let back = v - t.dc + fed_k.get(i % 2).copied().unwrap_or(0.0);
                 t.line.write_at(w, flush(back));
             }
-            if let Some(p) = self.rolloff {
+            if roll_active {
+                let p = if ramping {
+                    roll_start + roll_delta * frac
+                } else {
+                    roll_start
+                };
                 for (r, wet) in self.rolled.iter_mut().zip(&mut wet) {
                     *r = flush(*wet + p * (*r - *wet));
                     *wet = *r;
                 }
             }
             *frame = wet;
+        }
+        if ramping {
+            if ramp_take >= self.ramp_left {
+                for t in self.taps.iter_mut() {
+                    t.gain = t.gain_target;
+                }
+                self.input = self.input_target;
+                self.diffusion = self.diffusion_target;
+                self.out = self.out_target;
+                self.rolloff = self.rolloff_target;
+                self.ramp_left = 0;
+            } else {
+                let alpha = ramp_take as f32 * ramp_inv;
+                for t in self.taps.iter_mut() {
+                    t.gain += (t.gain_target - t.gain) * alpha;
+                }
+                self.input += in_delta * alpha;
+                self.diffusion += diff_delta * alpha;
+                for (row, d_row) in self.out.iter_mut().zip(&out_delta) {
+                    for (slot, &d) in row.iter_mut().zip(d_row) {
+                        *slot += d * alpha;
+                    }
+                }
+                self.rolloff += roll_delta * alpha;
+                self.ramp_left -= ramp_take;
+            }
         }
         self.w = w0.wrapping_add(len);
     }
@@ -628,5 +768,101 @@ mod tests {
         fwht(&mut y);
         fwht(&mut y);
         assert_eq!(y, [8.0, 16.0, 24.0, 32.0, 40.0, 48.0, 56.0, 64.0]);
+    }
+
+    #[test]
+    fn live_updates_ramp_smoothly_and_honor_grown_predelay_and_size() {
+        let law = HadamardNetwork {
+            lines: 8,
+            shape: 0.0,
+            diffusers: true,
+            diffuser_ms: 5.0,
+            decay_low: 1.0,
+            decay_high: 1.0,
+            low_hz: 250.0,
+            high_hz: 12_000.0,
+            low_cut: false,
+            high_cut: false,
+            freeze: false,
+        };
+        let initial = Settings {
+            seconds: 1.0,
+            size: 10.0 / 340.0,
+            damping: 0.0,
+            diffusion: 0.4,
+            predelay_ms: 0.0,
+            high_cut_hz: 20_000.0,
+            low_shelf_db: 0.0,
+            stereo: 1.0,
+            modulation_ms: 0.0,
+            modulation_hz: 1.0,
+        };
+        let mut h = Hadamard::new(law, initial, 48_000);
+        // Prime the tank with a smooth sine burst so the tail is populated.
+        let mut buf = [[0.0f32; 2]; 256];
+        for (i, frame) in buf.iter_mut().enumerate() {
+            let s = (i as f32 * 0.04).sin() * 0.25;
+            *frame = [s, s];
+        }
+        h.process(&mut buf);
+        let tail_before = buf[255];
+
+        // Live parameter change: longer decay, larger room, non-zero predelay,
+        // higher diffusion, narrower stereo, active rolloff, non-zero modulation.
+        let updated = Settings {
+            seconds: 6.0,
+            size: 40.0 / 340.0,
+            damping: 0.0,
+            diffusion: 0.85,
+            predelay_ms: 40.0,
+            high_cut_hz: 4_000.0,
+            low_shelf_db: 0.0,
+            stereo: 0.2,
+            modulation_ms: 3.0,
+            modulation_hz: 0.8,
+        };
+        h.set(updated);
+        assert!(
+            h.ramp_left > 0,
+            "live update should engage smooth 10 ms ramp"
+        );
+        // Headroom allocation must let grown predelay and room length take effect.
+        assert!(
+            (h.pre_target - 40.0 * 48.0).abs() < 1.0,
+            "grown predelay should not be clamped to 0: {}",
+            h.pre_target
+        );
+        let expected_lens = lengths(&law, updated.size, 48_000.0);
+        assert!(
+            (h.taps[7].len - expected_lens[7] as f32).abs() < 1.0,
+            "grown room length should not be clamped: {} vs {}",
+            h.taps[7].len,
+            expected_lens[7]
+        );
+
+        // Process across the 10 ms ramp and verify finite, click-free output.
+        let mut max_jump = 0.0f32;
+        let mut prev = tail_before;
+        let mut out = [[0.0f32; 2]; 1024];
+        h.process(&mut out);
+        for frame in &out {
+            assert!(frame[0].is_finite() && frame[1].is_finite());
+            max_jump = max_jump
+                .max((frame[0] - prev[0]).abs())
+                .max((frame[1] - prev[1]).abs());
+            prev = *frame;
+        }
+        assert_eq!(
+            h.ramp_left, 0,
+            "10 ms ramp must complete within 1024 frames"
+        );
+        assert!(
+            max_jump < 0.25,
+            "live update produced click/jump={max_jump}"
+        );
+        assert!(
+            (h.diffusion - 0.85).abs() < 1e-5 && h.rolloff > 0.0,
+            "targets must settle cleanly after ramp"
+        );
     }
 }

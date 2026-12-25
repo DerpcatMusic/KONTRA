@@ -10,8 +10,12 @@ use super::{Library, Translator, blend, flag, index_of, matrix, num, source_node
 
 impl<L: Library> Translator<'_, '_, L> {
     /// The amplitude envelope: `DAHDSR`, `AHD`, `AttackDecayEnv`, or `AnalogADSR`
-    /// connected to keygroup `Gain` (non-zero ratio).
-    pub(super) fn envelope(&mut self, kg: Node) -> Result<Option<ir::Envelope>, String> {
+    /// connected to keygroup `Gain` (non-zero ratio), plus any `AnalogADSR`
+    /// key/velocity stage-time modulation routes.
+    pub(super) fn envelope(
+        &mut self,
+        kg: Node,
+    ) -> Result<Option<(ir::Envelope, Vec<ir::Mod>)>, String> {
         let Some(connection) = kg.descendants().find(|c| {
             c.has_tag_name("SignalConnection")
                 && c.attribute("Destination") == Some("Gain")
@@ -33,16 +37,22 @@ impl<L: Library> Translator<'_, '_, L> {
         let depth = ratio.abs().clamp(0.0, 1.0) as f32;
         let floor = (1.0 - depth).max(0.0);
         let is_ad = env.has_tag_name("AttackDecayEnv");
+        let is_analog = env.has_tag_name("AnalogADSR");
         let one_shot = env.has_tag_name("AHD")
             || is_ad
             || flag(env, "OneShot")
-            || (env.has_tag_name("AnalogADSR") && flag(env, "AttackDecayMode"));
+            || (is_analog && flag(env, "AttackDecayMode"));
         let seconds = |name| num(env, name, 0.0).map(|t| t.clamp(0.0, 30.0) as f32);
         let shape = |name| curve(env, name).unwrap_or(0.0);
         let sustain = if one_shot {
             0.0
         } else {
             num(env, "SustainLevel", 1.0)?.clamp(0.0, 1.0) as f32
+        };
+        let punch = if is_analog {
+            num(env, "Punch", 0.0)?.clamp(0.0, 1.0) as f32
+        } else {
+            0.0
         };
         let result = ir::Envelope {
             attack: if is_ad {
@@ -55,8 +65,20 @@ impl<L: Library> Translator<'_, '_, L> {
             sustain,
             release: if is_ad { 0.0 } else { seconds("ReleaseTime")? },
             release_delay: 0.0,
-            attack_shape: if is_ad { 0.0 } else { shape("AttackCurve") },
-            decay_shape: if is_ad { 0.0 } else { shape("DecayCurve") },
+            attack_shape: if punch > 0.0 {
+                -4.0 * punch
+            } else if is_ad {
+                0.0
+            } else {
+                shape("AttackCurve")
+            },
+            decay_shape: if punch > 0.0 {
+                -4.0 * punch
+            } else if is_ad {
+                0.0
+            } else {
+                shape("DecayCurve")
+            },
             release_shape: if is_ad { 0.0 } else { shape("ReleaseCurve") },
             lag: 0.0,
             delay: if is_ad { 0.0 } else { seconds("DelayTime")? },
@@ -64,8 +86,41 @@ impl<L: Library> Translator<'_, '_, L> {
             depth,
             one_shot,
         };
+        let mut mods = Vec::new();
+        if is_analog {
+            for (attr, scale, src, stage) in [
+                ("KeyToAttack", 0.5, ir::Source::Key, ir::EnvStage::Attack),
+                ("KeyToDecay", 0.5, ir::Source::Key, ir::EnvStage::Decay),
+                (
+                    "VelToAttack",
+                    1.0,
+                    ir::Source::Velocity,
+                    ir::EnvStage::Attack,
+                ),
+                ("VelToDecay", 1.0, ir::Source::Velocity, ir::EnvStage::Decay),
+            ] {
+                let raw = num(env, attr, 0.0)?;
+                if raw != 0.0 {
+                    mods.push(ir::Mod {
+                        name: String::new(),
+                        slot: 0,
+                        target: 0,
+                        bypass: false,
+                        route: ir::ModRoute::new(
+                            src,
+                            ir::ParamAddr::EnvelopeStage {
+                                envelope: None,
+                                stage,
+                            },
+                            (-raw * scale).clamp(-1.0, 1.0) as f32,
+                        )
+                        .law(ir::RouteLaw::Time(ir::TimeScale::Linear { power: 1 })),
+                    });
+                }
+            }
+        }
         super::provenance::record("uvi.amp_envelope.v1", env, &source, &result);
-        Ok(Some(result))
+        Ok(Some((result, mods)))
     }
 
     /// A script's modulation (Script Event Modulation) on a gain or pitch:
@@ -898,13 +953,13 @@ pub(super) fn ahd(node: Node) -> Option<ir::Breakpoints> {
     result
 }
 
-/// A `DAHDSR` as a modulation source.
+/// A `DAHDSR` or `AnalogADSR` as a modulation source.
 fn dahdsr(node: Node) -> Option<ir::Breakpoints> {
     if flag(node, "Bypass") || flag(node, "VelocityAmount") || flag(node, "VelocitySens") {
         return None;
     }
     let sustain = num(node, "SustainLevel", 1.0).ok()?.clamp(0.0, 1.0) as f32;
-    env_breakpoints(
+    let mut bp = env_breakpoints(
         node,
         &[
             ("DelayTime", 0.0, 0.0, ""),
@@ -914,7 +969,19 @@ fn dahdsr(node: Node) -> Option<ir::Breakpoints> {
             ("ReleaseTime", 0.0, 0.0, "ReleaseCurve"),
         ],
         Some(3),
-    )
+    )?;
+    if node.has_tag_name("AnalogADSR") {
+        let punch = num(node, "Punch", 0.0).ok()?.clamp(0.0, 1.0) as f32;
+        if punch > 0.0 {
+            if let Some(p) = bp.points.get_mut(1) {
+                p.curve = -4.0 * punch;
+            }
+            if let Some(p) = bp.points.get_mut(3) {
+                p.curve = -4.0 * punch;
+            }
+        }
+    }
+    Some(bp)
 }
 
 /// An envelope segment's curve attribute `name` as the IR's shape `k`.
