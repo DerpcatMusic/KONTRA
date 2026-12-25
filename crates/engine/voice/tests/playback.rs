@@ -1402,4 +1402,270 @@ mod silent_culling {
         // ... and came back within float noise of the voice that kept filtering.
         assert!(worst <= 1e-6, "off by {worst}");
     }
+
+    fn dummy_hook(
+        (d, _, _): &mut kontra_voice::HookState,
+        ctx: kontra_voice::HookCtx<'_>,
+        step: f64,
+        _step_inc: f64,
+        out: &mut [[f32; 2]],
+    ) -> (u32, usize, bool) {
+        let mut pos = d[0].max(ctx.region.start as f64);
+        let end = ctx.region.end as f64;
+        let active_loop = ctx
+            .region
+            .loops
+            .as_deref()
+            .and_then(|ls| ls.first())
+            .filter(|l| l.end > l.start);
+        let mut written = 0usize;
+        for frame in out.iter_mut() {
+            if let Some(lp) = active_loop
+                && pos >= lp.end as f64
+            {
+                pos = lp.start as f64 + (pos - lp.start as f64) % (lp.end - lp.start) as f64;
+            }
+            if pos >= end {
+                d[0] = pos;
+                return (0, written, true);
+            }
+            *frame = [0.25, -0.25];
+            pos += step * ctx.speed;
+            written += 1;
+        }
+        d[0] = pos;
+        (0, written, false)
+    }
+
+    #[test]
+    fn culled_plain_and_custom_mode_non_looping_voices_terminate_at_region_end() {
+        let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+        let client = store.client();
+        let len = 4_096u64;
+        let mut scratch = Scratch::allocate();
+        let mut out = vec![[0.0f32; 2]; 256];
+
+        // 1. Plain non-looping culled voice terminates right at region.end.
+        let mut plain = voice(
+            region(&mut store, len, len, Vec::new()).unwrap(),
+            1.0,
+            ZERO,
+            Ahdsr::GATE,
+        );
+        for b in 0..32 {
+            plain.render(&mut scratch, &client, b * 256, &mut out);
+        }
+        assert!(!plain.is_active(), "culled plain non-looping voice leaked");
+
+        // 2. Source-hook (HQI-style) non-looping culled voice terminates at region.end.
+        let mut hooked = voice(
+            region(&mut store, len, len, Vec::new()).unwrap(),
+            1.0,
+            ZERO,
+            Ahdsr::GATE,
+        );
+        hooked.set_source_hook(Some((dummy_hook, ([0.0; 6], [0.0; 20], [0; 3]))));
+        for b in 0..32 {
+            hooked.render(&mut scratch, &client, b * 256, &mut out);
+        }
+        assert!(
+            !hooked.is_active(),
+            "culled source_hook non-looping voice leaked at pos {}",
+            hooked.position()
+        );
+
+        // 3. Every SourceModeEngine non-looping culled voice terminates cleanly.
+        let specs: [(&str, kontra_voice::SourceModeSpec); 6] = [
+            (
+                "TM1",
+                kontra_voice::SourceModeSpec::TimeMachine1(kontra_voice::TimeMachine1Spec {
+                    speed: 1.0,
+                    grain_ms: 20.0,
+                    smooth: 0.5,
+                    out_rate: 48_000,
+                }),
+            ),
+            (
+                "TM2",
+                kontra_voice::SourceModeSpec::TimeMachine2(kontra_voice::TimeMachine2Spec {
+                    speed: 1.0,
+                    grain_ms: 20.0,
+                    transient_copy: true,
+                    out_rate: 48_000,
+                }),
+            ),
+            (
+                "TMPro",
+                kontra_voice::SourceModeSpec::TimeMachinePro(kontra_voice::TimeMachineProSpec {
+                    speed: 1.0,
+                    keep_formants: true,
+                    formant_shift: 0.0,
+                    envelope_order: 0.5,
+                    out_rate: 48_000,
+                }),
+            ),
+            (
+                "ToneMachine",
+                kontra_voice::SourceModeSpec::ToneMachine(kontra_voice::ToneMachineSpec {
+                    speed: 1.0,
+                    formant: 0.0,
+                    smooth: 0.5,
+                    dc_filter: true,
+                    out_rate: 48_000,
+                }),
+            ),
+            (
+                "Vintage",
+                kontra_voice::SourceModeSpec::Vintage(kontra_voice::VintageDacSpec {
+                    model: kontra_voice::VintageModel::S1200,
+                    filter_mode: 0,
+                    out_rate: 48_000,
+                }),
+            ),
+            (
+                "BeatMachine",
+                kontra_voice::SourceModeSpec::BeatMachine(Box::new(
+                    kontra_voice::BeatMachineSpec::from_slices(
+                        &[kontra_voice::BeatSlice {
+                            start_frame: 0,
+                            end_frame: len,
+                            beat_offset: 0.0,
+                        }],
+                        120.0,
+                        48_000,
+                    ),
+                )),
+            ),
+        ];
+        for (name, spec) in specs {
+            let mut v = voice(
+                region(&mut store, len, len, Vec::new()).unwrap(),
+                1.0,
+                ZERO,
+                Ahdsr::GATE,
+            );
+            v.configure_source_mode(Some(&spec));
+            for b in 0..80 {
+                v.render(&mut scratch, &client, b * 256, &mut out);
+            }
+            assert!(
+                !v.is_active(),
+                "culled {name} non-looping voice leaked at pos {}",
+                v.position()
+            );
+        }
+
+        // 4. TimeMachinePro pitched up +1 octave (`step = 2.0`) at half speed (`speed = 0.5`)
+        //    must NOT be killed prematurely at 2048 frames (step*t = 4096), and MUST terminate
+        //    once stretched cursor passes region.end (8192 output frames).
+        let mut stretched_tmp = voice(
+            region(&mut store, len, len, Vec::new()).unwrap(),
+            2.0,
+            ZERO,
+            Ahdsr::GATE,
+        );
+        stretched_tmp.configure_source_mode(Some(&kontra_voice::SourceModeSpec::TimeMachinePro(
+            kontra_voice::TimeMachineProSpec {
+                speed: 0.5,
+                keep_formants: true,
+                formant_shift: 0.0,
+                envelope_order: 0.5,
+                out_rate: 48_000,
+            },
+        )));
+        for b in 0..16 {
+            // 4096 output frames -> stretched read_pos = 2048 < 4096, still alive!
+            stretched_tmp.render(&mut scratch, &client, b * 256, &mut out);
+        }
+        assert!(
+            stretched_tmp.is_active(),
+            "half-speed TMPro voice must stay alive while stretched cursor < region.end"
+        );
+        for b in 16..40 {
+            // 10240 output frames -> stretched read_pos = 5120 >= 4096, finished!
+            stretched_tmp.render(&mut scratch, &client, b * 256, &mut out);
+        }
+        assert!(
+            !stretched_tmp.is_active(),
+            "half-speed TMPro voice must terminate once stretched cursor passes region.end"
+        );
+    }
+
+    #[test]
+    fn culled_looping_held_voices_stay_alive_and_swell_back_on_cc() {
+        let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+        let client = store.client();
+        let len = 4_096u64;
+        let lp = vec![Loop {
+            start: 512,
+            end: 2_048,
+            crossfade: 64,
+            ..Loop::default()
+        }];
+        let mut scratch = Scratch::allocate();
+
+        // Plain, source_hook, and BeatMachine held looping voices all stay alive well past
+        // region.end while silent, and produce audible signal once gain swells back up.
+        let mut plain = voice(
+            region(&mut store, len, len, lp.clone()).unwrap(),
+            1.0,
+            ZERO,
+            Ahdsr::GATE,
+        );
+        let mut hooked = voice(
+            region(&mut store, len, len, lp.clone()).unwrap(),
+            1.0,
+            ZERO,
+            Ahdsr::GATE,
+        );
+        hooked.set_source_hook(Some((dummy_hook, ([0.0; 6], [0.0; 20], [0; 3]))));
+        let mut beat = voice(
+            region(&mut store, len, len, lp).unwrap(),
+            1.0,
+            ZERO,
+            Ahdsr::GATE,
+        );
+        beat.configure_beat_machine(&kontra_voice::BeatMachineSpec::from_slices(
+            &[kontra_voice::BeatSlice {
+                start_frame: 0,
+                end_frame: len,
+                beat_offset: 0.0,
+            }],
+            120.0,
+            48_000,
+        ));
+
+        for (label, v) in [
+            ("plain", &mut plain),
+            ("source_hook", &mut hooked),
+            ("BeatMachine", &mut beat),
+        ] {
+            let mut out = vec![[0.0f32; 2]; 256];
+            for b in 0..64 {
+                // 16,384 frames >> len (4,096) while silent and held.
+                v.render(&mut scratch, &client, b * 256, &mut out);
+            }
+            assert!(
+                v.is_active(),
+                "held looping {label} voice died while silent"
+            );
+            // Simulate CC1/CC11 swell back up.
+            v.set_gain(UNITY);
+            let mut peak = 0.0f32;
+            for b in 64..72 {
+                out.fill([0.0; 2]);
+                v.render(&mut scratch, &client, b * 256, &mut out);
+                peak = peak.max(
+                    out.as_flattened()
+                        .iter()
+                        .map(|x| x.abs())
+                        .fold(0.0f32, f32::max),
+                );
+            }
+            assert!(
+                peak > 1e-3,
+                "held looping {label} voice failed to swell back audibly (peak={peak})"
+            );
+        }
+    }
 }

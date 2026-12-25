@@ -1445,8 +1445,12 @@ impl Voice {
             // the decoded window into the amp/mix stage with zero `scratch.raw` copy.
             let mut unity_src: Option<(WindowBuf, usize)> = None;
             let filled = if silent {
-                let (cursor, ramp) = self.scaled_cursor_ramp();
-                window_frames(scratch, n, cursor, ramp)
+                if custom_mode {
+                    n
+                } else {
+                    let (cursor, ramp) = self.scaled_cursor_ramp();
+                    window_frames(scratch, n, cursor, ramp)
+                }
             } else if let Some(mut osc) = self.osc.take() {
                 let raw = scratch.raw.get_mut(..n).unwrap_or_default();
                 let sr = self.sample_rate;
@@ -1780,10 +1784,23 @@ impl Voice {
                 self.gain = gain;
                 self.silent_tail = silent_tail;
             }
+            let pos_before = self.at(0);
             self.elapsed += n as u64;
-            if !synth && !custom_mode && region.finished_with(&self.loops, self.at(0), released) {
-                alive = false;
-            }
+            let ended = if silent && self.source_engine.is_active() {
+                let motion = (self.at(0) - pos_before, self.speed, self.rate_ratio);
+                self.source_engine.advance_silent(
+                    &region,
+                    &self.loops,
+                    released.is_some(),
+                    n,
+                    motion,
+                )
+            } else {
+                !synth
+                    && (!custom_mode || silent)
+                    && region.finished_with(&self.loops, self.at(0), released)
+            };
+            alive &= !ended;
             done += n;
         }
         if alive {
