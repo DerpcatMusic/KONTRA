@@ -609,7 +609,12 @@ impl Compiled {
             // bytes so OOM stays deterministic without spilling to System.
             machine.arena.reserve(HEADROOM.max(2 * live));
             let free = machine.arena.free_bytes();
-            let arena_ceiling = live.saturating_add(free.saturating_sub(1 << 20));
+            // Keep Luau's soft memory_limit strictly below half the arena's
+            // free bytes (minus 512 KiB) so mlua's catchable MemoryError fires
+            // before TLSF padding/fragmentation could return null and trigger
+            // mlua 0.12.2's `handle_alloc_error` abort.
+            let headroom = (free / 2).saturating_sub(512 << 10);
+            let arena_ceiling = live.saturating_add(headroom);
             let limit = MEMORY
                 .max(3 * live)
                 .min(arena_ceiling.max(live + (256 << 10)));

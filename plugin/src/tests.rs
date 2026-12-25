@@ -56,6 +56,80 @@ fn v3_has_its_own_identity() {
     }
 }
 
+/// Shipped plugin builds (every non-`rt-paranoid` configuration) MUST install
+/// `kontra_lua::alloc::Routed` as the crate's real `#[global_allocator]`, so
+/// Luau audio callbacks allocate strictly inside per-state TLSF arenas with
+/// zero `System.alloc` calls and zero spills.
+#[cfg(not(feature = "rt-paranoid"))]
+#[test]
+fn shipped_plugin_routes_lua_audio_allocations_through_tlsf_arena() {
+    use kontra_lua::{alloc, compile};
+
+    // 1. Direct proof that `kontra-plugin`'s real crate `#[global_allocator]` is `Routed`:
+    // allocations inside `Claim::audio()` land in the TLSF arena; outside land on System.
+    let arena = alloc::Claim::arena();
+    arena.reserve(4 << 20);
+    let outside = vec![0xAAu8; 256];
+    assert!(
+        !alloc::is_arena_ptr(outside.as_ptr()),
+        "allocations outside a Lua scope must go to the system heap"
+    );
+    let sys_before = alloc::audio_system_allocs();
+    let spills_before = alloc::spills();
+    let inside = {
+        let _audio = arena.audio();
+        let v = vec![0x55u8; 4096];
+        assert!(
+            alloc::is_arena_ptr(v.as_ptr()),
+            "kontra-plugin must route audio-scope allocations through Routed's TLSF arena"
+        );
+        v
+    };
+    assert!(alloc::is_arena_ptr(inside.as_ptr()));
+    drop(inside);
+    assert_eq!(alloc::audio_system_allocs(), sys_before);
+    assert_eq!(alloc::spills(), spills_before);
+
+    // 2. End-to-end Luau script execution inside a live `kontra_engine::Engine`:
+    // `onNote` allocates tables/strings on the audio thread with 0 system allocs and 0 spills.
+    let source = "function onNote(e) local t = {} for i = 1, 64 do t[i] = {i, tostring(i)} end end";
+    let compiled = compile(source, &[], &[]).expect("compile Luau script");
+    let mut plan = kontra_engine::Plan::new(Vec::new(), 16);
+    plan.scripts = vec![kontra_host::script::lua_plan(compiled)];
+    let store = kontra_stream::Store::new(kontra_stream::StoreConfig::DEFAULT).expect("store");
+    let mut engine = kontra_engine::Engine::new(std::sync::Arc::new(plan), store.client(), 48_000);
+    let mut out = vec![[0.0f32; 2]; 64];
+    let note_on = kontra_engine::Timed {
+        at: kontra_engine::SampleTime(0),
+        body: kontra_engine::Event::NoteOn {
+            note: kontra_engine::HostNote {
+                port: 0,
+                channel: 0,
+                key: 60,
+                id: 1,
+                clap: true,
+            },
+            velocity: 0.8,
+            tune: 0.0,
+        },
+    };
+    let sys_before = alloc::audio_system_allocs();
+    let spills_before = alloc::spills();
+    for _ in 0..32 {
+        engine.process(&mut out, &[note_on]);
+    }
+    assert_eq!(
+        alloc::audio_system_allocs(),
+        sys_before,
+        "Luau audio callbacks in kontra-plugin must perform zero System.alloc calls"
+    );
+    assert_eq!(
+        alloc::spills(),
+        spills_before,
+        "Luau audio callbacks in kontra-plugin must stay inside their TLSF arena"
+    );
+}
+
 /// A plugin as a host has it after loading `saved` and activating.
 pub(super) fn activate(saved: &str) -> (KontraParams, Dsp) {
     let params = KontraParams::new();

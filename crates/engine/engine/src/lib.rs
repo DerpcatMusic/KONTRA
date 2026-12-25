@@ -87,12 +87,13 @@ pub use kontra_time::SampleTime;
 pub use kontra_vm::{
     Action, Faults, Foreign, Op, PageGeom, Program, Text, Vm, WidgetGeom, WidgetLook,
 };
-pub use kontra_voice::{Ahdsr, Envelope, Loop, Region, RenderMode};
+pub use kontra_voice::{Ahdsr, Envelope, Loop, Region, RenderMode, drain_retired, retired_len};
 pub use ledger::NoteRef;
 pub use pgs::PgsBudget;
 pub use plan::{
     Atom, Bus, Control, Crossfade, Dormant, Group, GroupStart, Level, ModSync, Plan, ReleaseZones,
-    Response, RoundRobin, RrCounter, SustainPedal, Trigger, Zone, compute_mod_mask, mod_bits,
+    Response, RoundRobin, RrCounter, SustainPedal, Trigger, Zone, ZoneIndex, compute_mod_mask,
+    mod_bits,
 };
 pub use queue::Timed;
 pub use racks::PreparedRacks;

@@ -38,7 +38,7 @@ kontra-host = ["kontra-align", "kontra-engine", "kontra-face", "kontra-format", 
 kontra-ksp = ["kontra-events", "kontra-ui-model", "kontra-vm"]
 kontra-lua = ["kontra-events", "kontra-ui-model", "kontra-vm"]
 kontra-native-host = ["morf"]
-kontra-plugin = ["kontra-align", "kontra-design", "kontra-host", "kontra-library", "kontra-protocol", "kontra-ui", "kontra-ui-model", "moose-clap", "moose-vst3"]
+kontra-plugin = ["kontra-align", "kontra-design", "kontra-host", "kontra-library", "kontra-lua", "kontra-protocol", "kontra-ui", "kontra-ui-model", "moose-clap", "moose-vst3"]
 kontra-params = ["kontra-law", "kontra-macros"]
 kontra-inspect = ["kontra-engine", "kontra-format-kontakt", "kontra-format-uvi", "kontra-host", "kontra-ksp", "kontra-law", "kontra-library", "kontra-lua", "kontra-prepare", "kontra-stream", "kontra-ui-model"]
 kontra-library = ["kontra-format"]
@@ -137,6 +137,10 @@ crates = [
 [[zero_drm.checks]]
 package = "kontra-plugin"
 features = ["clap", "vst3", "matari"]
+
+[[zero_drm.checks]]
+package = "kontra-plugin"
+features = ["standalone", "matari"]
 
 [[zero_drm.checks]]
 package = "kontra-host"

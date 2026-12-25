@@ -435,10 +435,6 @@ pub fn look() -> Look {
     ACTIVE_LOOK.with(Cell::get)
 }
 
-/// No-op compatibility shim retained for callers outside this crate; each
-/// editor instance loads and owns its own [`Look`] via [`with_look`] / [`Look::sync`].
-pub fn set_look(_look: Look) {}
-
 /// Pushes the active instance look's derived [`ColorTokens`] into `ui`.
 pub fn sync(ui: &mut Ui) {
     look().sync(ui);

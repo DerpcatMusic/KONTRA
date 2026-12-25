@@ -33,6 +33,5 @@ pub use tokens::{
     CONTROL, HAIR, INSET, Look, LookSet, MARK, MICRO, NOTCH, NOTO_SANS, Palette, RADIUS_NONE,
     SIDEBAR, SMALL, SPACE, TEXT, TIGHT, TOKENS, WEIGHT_SEMIBOLD, accent, banner_wash_gradient,
     default_font, edges, fade, hex, ink, kit, look, mono_font, palette, part_color, patch_tint,
-    resolve_fill, secondary, set_look, srgb, srgba, stage_color, sync, ui, use_fonts, warning,
-    with_look,
+    resolve_fill, secondary, srgb, srgba, stage_color, sync, ui, use_fonts, warning, with_look,
 };

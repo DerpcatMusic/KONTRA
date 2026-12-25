@@ -1627,8 +1627,6 @@ fn browse(shared: &Shared) -> kontra_host::browser::Browser {
     if let Some(user) = config.and_then(|_| kontra_host::presets::folder()) {
         browser.set_user(user);
     }
-    // The saved colours, for every editor in this process.
-    kontra_ui::theme::set_look(kontra_ui::theme::Look::from_tokens(&browser.theme()));
     browser
 }
 
@@ -2884,6 +2882,13 @@ fn build_rack(
     }
     Some(audio)
 }
+
+// Shipped plugin and standalone builds route Luau's allocations through per-state
+// TLSF arenas (`kontra_lua::alloc::Routed`). Under `rt-paranoid`, moose installs
+// its counting allocator instead (only one `#[global_allocator]` may link).
+#[cfg(not(feature = "rt-paranoid"))]
+#[global_allocator]
+static ROUTED: kontra_lua::alloc::Routed = kontra_lua::alloc::Routed;
 
 moose::enable_rt_paranoid!();
 

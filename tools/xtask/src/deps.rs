@@ -524,6 +524,15 @@ kontra-plugin v1.2.1 (/path/to/plugin)
                     .zero_drm
                     .checks
                     .iter()
+                    .any(|c| c.package == "kontra-plugin"
+                        && c.features == ["standalone", "matari"]),
+                "dag.toml must guard kontra-plugin standalone,matari"
+            );
+            assert!(
+                loaded
+                    .zero_drm
+                    .checks
+                    .iter()
                     .any(|c| c.package == "kontra-host" && c.features.is_empty()),
                 "dag.toml must guard kontra-host --no-default-features"
             );

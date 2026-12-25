@@ -215,6 +215,32 @@ fn audio_mode_timeout_does_not_allocate_spill_or_abort() {
     assert_eq!(alloc::audio_system_allocs(), host.sys_at_loop);
 }
 
+#[test]
+fn audio_callback_runaway_alloc_hits_soft_memory_limit_without_abort() {
+    let source = "function onNote(e) local t = {} local i = 1 while true do t[i] = {i, 'payload'} i = i + 1 end end";
+    let mut machine = compile(source, &[], &[]).unwrap().machine();
+    let sys_before = alloc::audio_system_allocs();
+    let spills_before = alloc::spills();
+    machine.begin_block();
+    let co = machine.start(Callbacks::NOTE, 0).unwrap();
+    let step = machine.run(co, &mut Host);
+    assert_eq!(step, Step::Done);
+    assert!(
+        machine.faults().bad_code >= 1,
+        "runaway Luau allocation must fail cleanly via catchable MemoryError"
+    );
+    assert_eq!(
+        alloc::audio_system_allocs(),
+        sys_before,
+        "runaway Luau allocation must never fall back to System.alloc"
+    );
+    assert_eq!(
+        alloc::spills(),
+        spills_before,
+        "soft memory_limit must fire before TLSF arena exhaustion/spill"
+    );
+}
+
 /// What the routing global allocator adds to an allocation outside any Lua
 /// scope (the rest of the plugin), against the system heap direct.
 /// `cargo test --release -p kontra-lua --test realtime -- --ignored --nocapture`

@@ -1501,6 +1501,266 @@ mod rack {
 
         audio.process(64, &[]);
     }
+
+    #[test]
+    fn runtime_purge_group_drains_beyond_16_groups_and_evicts_off_thread() {
+        use kontra_engine::Group;
+        use kontra_stream::{LoadRequest, Sample};
+        use std::sync::Weak;
+
+        const PURGE_GROUPS: usize = 20; // > 16-entry Engine::purges queue cap
+        let (mut rack, mut audio) = rack();
+        let fmt = SampleFmt {
+            encoding: Encoding::F32,
+            channels: 1,
+        };
+        let pcm: Vec<u8> = [0.5f32; 1024]
+            .iter()
+            .flat_map(|s| s.to_le_bytes())
+            .collect();
+
+        // Build 20 purgeable groups (keys 40..60) + 1 marker group 20 (key 80).
+        let mut zones = Vec::with_capacity(PURGE_GROUPS + 1);
+        let mut weak_samples: Vec<Weak<Sample>> = Vec::with_capacity(PURGE_GROUPS);
+        for g in 0..=PURGE_GROUPS {
+            let req = LoadRequest {
+                key: BlobKey {
+                    file: format!("<purge-test-{g}>").into(),
+                    offset: 0,
+                    fmt,
+                },
+                source: Arc::new(MemSource::new(fmt, pcm.clone())),
+                frames: 1024,
+                pin: std::iter::once(0..1024).collect(),
+            };
+            let sample = rack
+                .store_mut()
+                .load_many_now(vec![req])
+                .into_iter()
+                .next()
+                .unwrap()
+                .unwrap();
+            if g < PURGE_GROUPS {
+                weak_samples.push(Arc::downgrade(&sample));
+            }
+            let key = if g < PURGE_GROUPS { 40 + g as u8 } else { 80 };
+            let mut z = Zone::new(
+                Region {
+                    sample,
+                    start: 0,
+                    end: 1024,
+                    loops: None,
+                    mix: None,
+                    table: None,
+                    reverse: false,
+                },
+                key,
+                RATE,
+            );
+            z.group = g as u32;
+            z.keys = key..=key;
+            zones.push(z);
+        }
+
+        let ksp = "on init
+            declare $done_count
+            declare $id
+        end on
+        on controller
+            if ($CC_NUM = 1)
+                $id := purge_group(%CC[1], 0)
+                wait_async($id)
+                $done_count := $done_count + 1
+                if ($done_count = 20)
+                    play_note(80, 127, 0, 200000)
+                end if
+            end if
+        end on";
+        let compiled = kontra_ksp::compile(ksp, &[]).expect("compile KSP");
+        let mut plan = Plan::new(zones, 32);
+        plan.groups = (0..=PURGE_GROUPS).map(|_| Group::standard()).collect();
+        plan.scripts = vec![kontra_host::script::plan(&compiled, &[], &[])];
+        let plan_arc = Arc::new(plan);
+        let engine = Box::new(Engine::new(
+            Arc::clone(&plan_arc),
+            rack.store_mut().client(),
+            RATE,
+        ));
+        let mut p = part("purge-20");
+        p.plan = Some(Arc::clone(&plan_arc));
+        drop(plan_arc);
+        rack.install(0, engine, p);
+        audio.process(BLOCK, &[]);
+
+        // Start an active voice on group 0 before purging it so drain_purges defers through fade.
+        let note_on = |key: u8| Event::NoteOn {
+            note: HostNote {
+                port: 0,
+                channel: 0,
+                key,
+                id: -1,
+                clap: true,
+            },
+            velocity: 1.0,
+            tune: 0.0,
+        };
+        audio.process(BLOCK, &[(0, note_on(40))]);
+        assert!(
+            level(&audio, 0).abs() > 0.1,
+            "group 0 must sound before purge"
+        );
+
+        // Trigger purge_group(g, 0) + wait_async for ALL 20 groups (>16 queue cap).
+        let mut marker_peak = 0.0f32;
+        for g in 0..PURGE_GROUPS {
+            let cc = Event::Ump([(0x20u32 << 24) | (0xB0u32 << 16) | (1 << 8) | (g as u32), 0]);
+            audio.process(BLOCK, &[(0, cc)]);
+            for _ in 0..16 {
+                rack.tick();
+                audio.process(BLOCK, &[]);
+                marker_peak = marker_peak.max(level(&audio, 0).abs());
+            }
+        }
+        // Final drain so last ZonesDone drops off-thread and marker note plays.
+        for _ in 0..16 {
+            rack.tick();
+            audio.process(BLOCK, &[]);
+            marker_peak = marker_peak.max(level(&audio, 0).abs());
+        }
+        assert!(
+            marker_peak > 0.1,
+            "all 20 wait_async(purge_group(g, 0)) calls must complete without stalling (marker_peak={marker_peak})"
+        );
+        // Every purged group's Arc<Sample> must be completely evicted & dropped off-thread.
+        for (g, w) in weak_samples.iter().enumerate() {
+            assert_eq!(
+                w.strong_count(),
+                0,
+                "purged group {g} sample refcount must drop to 0 off-thread"
+            );
+        }
+        // Wait for marker note to end, then confirm purged groups stay silent.
+        for _ in 0..24 {
+            audio.process(BLOCK, &[]);
+        }
+        for g in [0usize, 10, 19] {
+            audio.process(BLOCK, &[(0, note_on(40 + g as u8))]);
+            assert!(
+                level(&audio, 0).abs() < 1e-6,
+                "purged group {g} must stay silent"
+            );
+        }
+    }
+
+    #[test]
+    fn off_thread_zone_index_swap_and_tick_drains_retired_voices() {
+        use kontra_engine::Group;
+        use kontra_stream::LoadRequest;
+
+        let (mut rack, mut audio) = rack();
+        let fmt = SampleFmt {
+            encoding: Encoding::F32,
+            channels: 1,
+        };
+        let pcm: Vec<u8> = [0.5f32; 4096]
+            .iter()
+            .flat_map(|s| s.to_le_bytes())
+            .collect();
+        let req = LoadRequest {
+            key: BlobKey {
+                file: "<zone-index-retire>".into(),
+                offset: 0,
+                fmt,
+            },
+            source: Arc::new(MemSource::new(fmt, pcm)),
+            frames: 4096,
+            pin: std::iter::once(0..4096).collect(),
+        };
+        let sample = rack
+            .store_mut()
+            .load_many_now(vec![req])
+            .into_iter()
+            .next()
+            .unwrap()
+            .unwrap();
+        let mut z = Zone::new(
+            Region {
+                sample,
+                start: 0,
+                end: 4096,
+                loops: None,
+                mix: None,
+                table: None,
+                reverse: false,
+            },
+            60,
+            RATE,
+        );
+        z.keys = 60..=60;
+        let ksp = "on controller
+            if ($CC_NUM = 1)
+                set_zone_par(0, $ZONE_PAR_LOW_KEY, 72)
+                set_zone_par(0, $ZONE_PAR_HIGH_KEY, 72)
+            end if
+        end on";
+        let compiled = kontra_ksp::compile(ksp, &[]).expect("compile KSP");
+        let mut plan = Plan::new(vec![z], 16);
+        plan.groups = vec![Group::standard()];
+        plan.scripts = vec![kontra_host::script::plan(&compiled, &[], &[])];
+        let plan_arc = Arc::new(plan);
+        let engine = Box::new(Engine::new(
+            Arc::clone(&plan_arc),
+            rack.store_mut().client(),
+            RATE,
+        ));
+        let mut p = part("zindex");
+        p.plan = Some(Arc::clone(&plan_arc));
+        drop(plan_arc);
+        rack.install(0, engine, p);
+        audio.process(BLOCK, &[]);
+
+        let note_on = |key: u8| Event::NoteOn {
+            note: HostNote {
+                port: 0,
+                channel: 0,
+                key,
+                id: -1,
+                clap: true,
+            },
+            velocity: 1.0,
+            tune: 0.0,
+        };
+        // Move zone from key 60 -> key 72 via off-thread ZoneIndex swap (`swap_plan_with_index`).
+        let cc = Event::Ump([(0x20u32 << 24) | (0xB0u32 << 16) | (1 << 8) | 127, 0]);
+        audio.process(BLOCK, &[(0, cc)]);
+        for _ in 0..4 {
+            rack.tick();
+            audio.process(BLOCK, &[]);
+        }
+        audio.process(BLOCK, &[(0, note_on(60))]);
+        assert!(
+            level(&audio, 0).abs() < 1e-6,
+            "old key 60 must be silent after off-thread ZoneIndex swap"
+        );
+        audio.process(BLOCK, &[(0, note_on(72))]);
+        assert!(
+            level(&audio, 0).abs() > 0.1,
+            "new key 72 must play via off-thread swapped ZoneIndex"
+        );
+
+        // Remove part while voice is playing, let it fade & retire, then verify Rack::tick()
+        // drains kontra_voice::drain_retired() without needing another instrument load.
+        rack.remove(0);
+        for _ in 0..32 {
+            audio.process(BLOCK, &[]);
+        }
+        rack.tick();
+        assert_eq!(
+            kontra_engine::retired_len(),
+            0,
+            "Rack::tick() must drain retired voice payloads promptly"
+        );
+    }
 }
 
 mod click_regressions {

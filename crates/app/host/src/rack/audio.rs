@@ -1567,6 +1567,7 @@ impl RackAudio {
                 };
             }
             drain_ok!(drain_zone_edits, self.channels.zones.edits);
+            drain_ok!(drain_purges, self.channels.zones.purges);
             drain_ok!(drain_unpurges, self.channels.unpurges);
             drain_ok!(drain_files, self.channels.files);
             let fp = script_fingerprint(&p.engine);
@@ -2235,7 +2236,14 @@ impl RackAudio {
                 mut swap,
             } => {
                 if let Some(p) = self.live_part_mut(part, generation) {
-                    p.engine.swap_plan(&mut swap.plan, &swap.edits);
+                    if let Some((purge, took)) = swap.purge {
+                        p.engine.complete_purge(&mut swap.plan, purge, took);
+                    } else if let Some(zone_index) = &mut swap.zone_index {
+                        p.engine
+                            .swap_plan_with_index(&mut swap.plan, zone_index, &swap.edits);
+                    } else {
+                        p.engine.swap_plan(&mut swap.plan, &swap.edits);
+                    }
                     if let Some(racks) = &mut swap.racks {
                         p.engine.swap_racks(racks);
                     }

@@ -4,7 +4,7 @@
 pub use kontra_design::tokens::{
     CONTROL, HAIR, INSET, Look, LookSet, MARK, MICRO, NOTCH, NOTO_SANS, Palette, RADIUS_NONE,
     SIDEBAR, SMALL, SPACE, TEXT, TIGHT, TOKENS, accent, fade, hex, ink, look, palette, part_color,
-    resolve_fill, secondary, set_look, srgb, srgba, sync, warning, with_look,
+    resolve_fill, secondary, srgb, srgba, sync, warning, with_look,
 };
 
 /// A MORF 2 [`morf::Ui`] in KONTRA's look with stock Kontakt face art

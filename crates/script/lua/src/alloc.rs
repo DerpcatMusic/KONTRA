@@ -585,6 +585,13 @@ pub fn is_audio_mode() -> bool {
     mode().0 == Mode::Audio
 }
 
+/// Whether `p` points inside one of [`Routed`]'s TLSF arena pools.
+#[inline]
+#[must_use]
+pub fn is_arena_ptr(p: *const u8) -> bool {
+    owner(p.cast_mut()).is_some()
+}
+
 /// This thread's audio-scope allocations that did not fit their arena.
 /// Zero is the target (audio mode returns null instead of calling `System.alloc`).
 pub fn spills() -> u64 {

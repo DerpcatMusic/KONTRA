@@ -1818,6 +1818,7 @@ dependencies = [
  "kontra-host",
  "kontra-ksp",
  "kontra-library",
+ "kontra-lua",
  "kontra-protocol",
  "kontra-stream",
  "kontra-ui",
