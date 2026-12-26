@@ -355,7 +355,7 @@ pub fn param<V: Value>(
     let (changed, el) = match kind {
         ParamKind::Bar | ParamKind::Level => {
             // The kit fills a neutral bar a step over its overlay.
-            let (fill, well) = (Plane::Panel.color(t).0.l, t.color.well.0.l);
+            let (fill, well) = (Plane::Control.color(t).0.l, t.color.well.0.l);
             let under = if well < 0.5 { -BAR_STEP } else { BAR_STEP };
             let face = with_overlay(t, fill + under);
             // The kit writes a bar's name in the ink of its value, so the name is written here.
@@ -1042,7 +1042,7 @@ mod tests {
             let resting = |x: f32| pixel(&px, r.x + r.w * x, r.y + 2.0);
             assert!(close(resting(0.7), well), "{kind:?}");
             if kind != ParamKind::Box {
-                let fill = Plane::Panel.color(&t).to_srgb_rgba8();
+                let fill = Plane::Control.color(&t).to_srgb_rgba8();
                 assert!(close(resting(0.2), fill), "{:?}", resting(0.2));
             }
             let from = centre(r);
@@ -1110,7 +1110,7 @@ mod tests {
     #[test]
     fn a_level_fills_from_the_left_edge_up_to_its_value() {
         let t = Look::GRAPHITE.kit();
-        let [fill, well] = [Plane::Panel, Plane::Well].map(|p| p.color(&t).to_srgb_rgba8());
+        let [fill, well] = [Plane::Control, Plane::Well].map(|p| p.color(&t).to_srgb_rgba8());
         for db in [-42.0, -24.0, 0.0, 6.0] {
             let (mut bench, r) = level_bar(ParamKind::Level, db, None);
             let px = bench.render(1.0);

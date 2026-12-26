@@ -73,11 +73,11 @@ a light background the steps go down.
 | `Stage` | 0 | `#111111` | the window ground, the rack surround, the mixer floor |
 | `Well` | +0.023 | `#161616` | inside a panel: curves, waveforms, maps, code, meters, parameters, text fields |
 | `Sidebar` | +0.048 | `#1c1c1c` | browser, structure tree, inspector, the tabs under a part |
-| `Panel` | +0.091 | `#262626` | part header, modules, parameter rails, every mixer strip, a bar's fill |
+| `Panel` | +0.091 | `#262626` | part header, modules, parameter rails, every mixer strip |
 | `Modal` | +0.091 | `#262626` | a dialog's body, under a `Shell` header, over a half-black scrim |
 | `Shell` | +0.115 | `#2c2c2c` | the window's top bar and foot |
 | `Popup` | +0.127 | `#2f2f2f` | menus, lists that open, tips |
-| `Control` | +0.151 | `#353535` | the selected row or tab, an active switch, a main action |
+| `Control` | +0.151 | `#353535` | the selected row or tab, an active switch, a main action, a bar's fill |
 
 A seam is +0.162 and a frame +0.272. The inside of a panel is always deeper than the panel, and no
 plane is black.
@@ -132,7 +132,7 @@ The list is closed. If a value fits none of these, the value is wrong, not the l
    in Geist Mono, in a `Well`. It drags up and down; a double click types. It has no level fill: that would claim that 200 ms is a
    share of something.
 3. **Bar** (`ui::param`, `ParamKind::Bar`). Only where the filled share means
-   something: pan, mix, depth, key tracking. Muted name left, value right, a `Panel` fill in a `Well`;
+   something: pan, mix, depth, key tracking. Muted name left, value right, a `Control` fill in a `Well`;
    a centre line when it goes both ways. A level in decibels is `ParamKind::Level`: it fills from the
    left edge, because 0 dB is no centre.
 4. **Fader with meter, and pan bar.** Channel strips only (`ui::strip`).
