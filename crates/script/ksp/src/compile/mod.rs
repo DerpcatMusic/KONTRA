@@ -30,6 +30,8 @@ const CALLBACK_KINDS: &[(&str, CallbackKind)] = &[
     ("ui_update", CallbackKind::UiUpdate),
     ("listener", CallbackKind::Listener),
     ("pgs_changed", CallbackKind::PgsChanged),
+    // Kontakt 8 takes this older spelling of no other callback tried (`_note` is a syntax error).
+    ("_pgs_changed", CallbackKind::PgsChanged),
     ("persistence_changed", CallbackKind::PersistenceChanged),
     ("async_complete", CallbackKind::AsyncComplete),
     ("rpn", CallbackKind::Rpn),

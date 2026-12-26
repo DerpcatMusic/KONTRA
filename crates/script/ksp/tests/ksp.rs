@@ -313,6 +313,20 @@ fn controls_ids_callbacks_and_persistence() {
     assert_eq!(r.int("$last"), 1);
 }
 
+/// Hypha's portamento script spells it `on _pgs_changed`. Kontakt 8 reads that as
+/// `on pgs_changed`, and `on _note` as a syntax error.
+#[test]
+fn pgs_changed_may_have_an_underscore() {
+    for name in ["pgs_changed", "_pgs_changed"] {
+        let source = format!("on init\n declare $x\nend on\non {name}\n $x := 5\nend on");
+        let mut r = Run::new(&source);
+        assert_eq!(r.callback(CallbackKind::PgsChanged, None), Step::Done);
+        assert_eq!(r.int("$x"), 5, "{name}");
+    }
+    let error = compile("on _note\nend on", &[]).unwrap_err();
+    assert_eq!(error.message, "unknown callback _note");
+}
+
 #[test]
 fn note_callback_plays_waits_and_reads_event() {
     let mut r = Run::new(
