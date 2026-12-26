@@ -330,10 +330,22 @@ fn modulation_dual_mode_macros_and_explicit_script_compile() {
     app.view.editor_selection.pillar = EditorPillar::Modulation;
     settle(&mut bench, &mut app);
 
-    // Click source pill then target pill patches a live AddModRoute
+    // Click source pill then an already-routed target (`Filter Cutoff`) must not duplicate it;
+    // clicking an open target (`Filter Resonance`) patches a live AddModRoute.
     let _ = click_id(&mut bench, &mut app, "ed-0-mod-src-pill-0");
     settle(&mut bench, &mut app);
-    let acts = click_id(&mut bench, &mut app, "ed-0-mod-tgt-pill-3");
+    let dup = click_id(&mut bench, &mut app, "ed-0-mod-tgt-pill-3");
+    assert!(
+        !dup.iter().any(|a| matches!(
+            a,
+            Action::Edit {
+                op: EditOp::AddModRoute { .. },
+                ..
+            }
+        )),
+        "already-routed LFO 1 -> Cutoff must not emit duplicate AddModRoute"
+    );
+    let acts = click_id(&mut bench, &mut app, "ed-0-mod-tgt-pill-4");
     assert!(acts.iter().any(|a| matches!(
         a,
         Action::Edit {
@@ -345,7 +357,7 @@ fn modulation_dual_mode_macros_and_explicit_script_compile() {
                 ..
             },
             ..
-        } if source == "LFO 1" && target == "Filter Cutoff"
+        } if source == "LFO 1" && target == "Filter Resonance"
     )));
 
     // Switch to Macros & UI tab (index 4 in ed-0-tabs)
@@ -606,26 +618,34 @@ fn every_canvas_is_wider_than_its_param_rail() {
         settle(&mut bench, &mut app);
         let _ = click_id(&mut bench, &mut app, "ed-0-tabs:3");
         settle(&mut bench, &mut app);
-        let wider = |canvas: &str, param: &str| {
+        let wider = |bench: &Bench, canvas: &str, param: &str| {
             let (canvas, param) = (bench.rect(canvas), bench.rect(param));
             assert!(canvas.w > param.w, "{size:?}: {canvas:?} beside {param:?}");
             canvas
         };
-        let env = wider("ed-0-mod-env-curve", "ed-0-mod-env-a");
+        // Two LFO tiles and the Amp Env tile stand side by side inside the dock without scrolling.
+        let dock = bench.rect("ed-0-mod-dock-scroll");
+        let lfo0_tile = bench.rect("ed-0-mod-tile-lfo-0");
+        let lfo1_tile = bench.rect("ed-0-mod-tile-lfo-1");
+        let env_tile = bench.rect("ed-0-mod-tile-env");
+        assert!(lfo0_tile.x + lfo0_tile.w <= lfo1_tile.x + 0.5);
+        assert!(lfo1_tile.x + lfo1_tile.w <= env_tile.x + 0.5);
+        assert!(
+            env_tile.x + env_tile.w <= dock.x + dock.w + 0.5,
+            "{size:?}: {env_tile:?} ends outside {dock:?}"
+        );
+        // Selecting each modulator opens its precision curve wider than its parameter fields.
         for lfo in 0..2 {
+            let _ = click_id(&mut bench, &mut app, &format!("ed-0-mod-tile-lfo-{lfo}"));
+            settle(&mut bench, &mut app);
             let id = |what: &str| format!("ed-0-mod-lfo-{lfo}-{what}");
             for param in ["freq", "phase", "fade"] {
-                wider(&id("curve"), &id(param));
+                wider(&bench, &id("curve"), &id(param));
             }
         }
-        // Two LFOs, the envelope and the played sources stand side by side without scrolling.
-        let dock = bench.rect("ed-0-mod-dock-scroll");
-        let last = bench.rect("ed-0-mod-played-scroll");
-        assert!(env.x + env.w <= last.x);
-        assert!(
-            last.x + last.w <= dock.x + dock.w + 0.5,
-            "{size:?}: {last:?} ends outside {dock:?}"
-        );
+        let _ = click_id(&mut bench, &mut app, "ed-0-mod-tile-env");
+        settle(&mut bench, &mut app);
+        wider(&bench, "ed-0-mod-env-curve", "ed-0-mod-env-a");
 
         let _ = click_id(&mut bench, &mut app, "ed-0-tabs:2");
         settle(&mut bench, &mut app);

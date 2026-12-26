@@ -49,7 +49,7 @@ struct Held {
 #[derive(Debug, Clone, PartialEq)]
 struct Socket {
     id: Id,
-    key: &'static str,
+    key: String,
     groups: Vec<usize>,
 }
 
@@ -73,6 +73,12 @@ impl ModLinkState {
     pub(super) fn take_inspected(&mut self) -> Option<(usize, usize)> {
         self.inspected.take()
     }
+
+    /// The name of the modulator currently in flight, if any.
+    #[must_use]
+    pub(super) fn held_source(&self) -> Option<&str> {
+        self.held.as_ref().map(|h| h.name.as_str())
+    }
 }
 
 /// How a [`source`] looks.
@@ -86,22 +92,160 @@ pub(super) enum SourceFace {
 
 // --- What may drive what ---
 
-/// The host's own name of the destination `target`, where it can make a route to it. This list and
-/// [`can_drive`] mirror `parse_mod_target` and `parse_mod_source` in `host/src/rack/edit_bridge.rs`.
-fn routable(target: &str) -> Option<&'static str> {
-    Some(match target_key(target).as_str() {
-        "volume" => "Volume",
-        "pitch" => "Pitch",
-        "pan" => "Pan",
-        "filter cutoff" => "Filter Cutoff",
-        "filter resonance" => "Filter Resonance",
-        "sample start" => "Sample Start",
-        "attack time" => "Attack Time",
-        "decay time" => "Decay Time",
-        "release time" => "Release Time",
-        "lfo rate" => "LFO Rate",
+/// Maximum LFO count mirrored from `kontra_plan::edit::MAX_GROUP_LFOS`.
+pub(super) const MAX_MOD_LFOS: usize = 16;
+
+fn normalize_fx_slug(name: &str) -> String {
+    name.trim()
+        .to_ascii_lowercase()
+        .replace(['-', '_'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("_")
+}
+
+/// Canonical FX parameter slugs supported by `edit_bridge.rs::parse_fx_mod_param`.
+fn canonical_fx_slug(raw: &str) -> Option<&'static str> {
+    let norm = normalize_fx_slug(raw);
+    Some(match norm.as_str() {
+        "output" => "output",
+        "mix" | "dry" => "mix",
+        "drive" => "drive",
+        "tone_lp" => "tone_lp",
+        "warmth" => "warmth",
+        "rolloff" => "rolloff",
+        "tone" => "tone",
+        "threshold" => "threshold",
+        "ratio" => "ratio",
+        "attack" => "attack",
+        "release" => "release",
+        "makeup" => "makeup",
+        "knee" => "knee",
+        "sustain" => "sustain",
+        "gain" => "gain",
+        "input" => "input",
+        "talk" => "talk",
+        "sharp" => "sharp",
+        "size" => "size",
+        "rate" => "rate",
+        "bits" => "bits",
+        "noise" => "noise",
+        "noise_tone" => "noise_tone",
+        "phase" => "phase",
+        "spread" => "spread",
+        "feedback" => "feedback",
+        "decay" => "decay",
+        "damping" => "damping",
+        "stereo" => "stereo",
+        "high_cut" => "high_cut",
+        "pre_delay" | "predelay" => "pre_delay",
+        "time" => "time",
+        "low_cut" => "low_cut",
+        "shelf_hz" => "shelf_hz",
+        "shelf_db" => "shelf_db",
+        "cutoff" => "cutoff",
+        "resonance" | "reso" => "resonance",
+        "bandwidth" => "bandwidth",
+        "fm" => "fm",
+        "freq" => "freq",
+        "width" => "width",
+        "pan" => "pan",
+        "wah" | "peak" => "wah",
+        "morph" => "morph",
+        "surround_x" => "surround_x",
+        "surround_y" => "surround_y",
+        "distance" => "distance",
+        "azimuth" => "azimuth",
+        "hp_freq" => "hp_freq",
+        "lp_freq" => "lp_freq",
+        "low_freq" | "b1_freq" => "low_freq",
+        "lomid_freq" | "b2_freq" => "lomid_freq",
+        "himid_freq" | "b3_freq" => "himid_freq",
+        "high_freq" | "b4_freq" => "high_freq",
+        "low_gain" | "b1_gain" => "low_gain",
+        "lomid_gain" | "b2_gain" => "lomid_gain",
+        "himid_gain" | "b3_gain" => "himid_gain",
+        "high_gain" | "b4_gain" => "high_gain",
+        "low_q" => "low_q",
+        "lomid_q" => "lomid_q",
+        "himid_q" => "himid_q",
+        "high_q" => "high_q",
         _ => return None,
     })
+}
+
+/// The host's own name of the destination `target`, where it can make a route to it. This list and
+/// [`can_drive`] mirror `parse_mod_target` and `parse_mod_source` in `host/src/rack/edit_bridge.rs`.
+fn routable(target: &str) -> Option<String> {
+    let key = target_key(target);
+    let fixed = match key.as_str() {
+        "volume" => Some("Volume"),
+        "pitch" => Some("Pitch"),
+        "pan" => Some("Pan"),
+        "filter cutoff" => Some("Filter Cutoff"),
+        "filter resonance" => Some("Filter Resonance"),
+        "sample start" => Some("Sample Start"),
+        "attack time" => Some("Attack Time"),
+        "decay time" => Some("Decay Time"),
+        "release time" => Some("Release Time"),
+        "lfo rate" => Some("LFO Rate"),
+        _ => None,
+    };
+    if let Some(name) = fixed {
+        return Some(name.to_owned());
+    }
+
+    // "LFO N Rate" (1..=MAX_MOD_LFOS)
+    if let Some(rest) = key
+        .strip_prefix("lfo ")
+        .and_then(|s| s.strip_suffix(" rate"))
+        && let Ok(n) = rest.trim().parse::<u8>()
+        && (1..=MAX_MOD_LFOS as u8).contains(&n)
+    {
+        return Some(if n == 1 {
+            "LFO Rate".to_owned()
+        } else {
+            format!("LFO {n} Rate")
+        });
+    }
+
+    // "Filter N Cutoff" / "Filter N Reso" (1..=8)
+    if let Some(rest) = key.strip_prefix("filter ") {
+        if let Some(n_str) = rest.strip_suffix(" cutoff")
+            && let Ok(n) = n_str.trim().parse::<u8>()
+            && (1..=8).contains(&n)
+        {
+            return Some(if n == 1 {
+                "Filter Cutoff".to_owned()
+            } else {
+                format!("Filter {n} Cutoff")
+            });
+        }
+        if let Some(n_str) = rest
+            .strip_suffix(" reso")
+            .or_else(|| rest.strip_suffix(" resonance"))
+            && let Ok(n) = n_str.trim().parse::<u8>()
+            && (1..=8).contains(&n)
+        {
+            return Some(if n == 1 {
+                "Filter Resonance".to_owned()
+            } else {
+                format!("Filter {n} Reso")
+            });
+        }
+    }
+
+    // "fx:<slot>:<param>" (slot 0..8, mirrored 1:1 with `edit_bridge.rs::parse_fx_mod_param`).
+    if let Some(rest) = key.strip_prefix("fx:")
+        && let Some((slot_str, param_raw)) = rest.split_once(':')
+        && let Ok(slot) = slot_str.trim().parse::<u8>()
+        && slot < 8
+    {
+        let slug = canonical_fx_slug(param_raw)?;
+        return Some(format!("fx:{slot}:{slug}"));
+    }
+
+    None
 }
 
 /// Whether the host can make a route from `source`. A script's own modulators it cannot.
@@ -134,14 +278,17 @@ fn is_open(snap: &EditorSnapshot, group: usize, source: &str, target: &str) -> b
 }
 
 fn accepts(snap: &EditorSnapshot, part: usize, socket: &Socket, held: &Held) -> bool {
-    let open = |&group: &usize| is_open(snap, group, &held.name, socket.key);
+    let open = |&group: &usize| is_open(snap, group, &held.name, &socket.key);
     held.part == part && socket.groups.iter().any(open)
 }
 
-/// The destination name of the parameter `name` of the group effect in `slot`, where a route can name
-/// it at all. Only the first slot's take new routes; the others still show theirs.
+/// The destination name of the parameter `name` of the group effect in `slot`, matching
+/// `edit_bridge.rs::parse_mod_target` 1:1.
 #[must_use]
 pub(super) fn effect_target(slot: u8, name: &str) -> Option<String> {
+    if slot >= 8 {
+        return None;
+    }
     let first = slot == 0;
     let n = usize::from(slot) + 1;
     match target_key(name).as_str() {
@@ -149,8 +296,52 @@ pub(super) fn effect_target(slot: u8, name: &str) -> Option<String> {
         "filter cutoff" => Some(format!("Filter {n} Cutoff")),
         "filter resonance" if first => Some("Filter Resonance".to_owned()),
         "filter resonance" => Some(format!("Filter {n} Reso")),
-        _ => None,
+        // Never alias a group-level Volume parameter to an effect slot.
+        "volume" => None,
+        _ => {
+            let slug = canonical_fx_slug(name)?;
+            Some(format!("fx:{slot}:{slug}"))
+        }
     }
+}
+
+/// Human-friendly display label for a route destination (`fx:1:low_gain` -> `FX 2 Low Gain`).
+#[must_use]
+pub(super) fn format_target_label(target: &str) -> String {
+    if let Some(rest) = target
+        .strip_prefix("fx:")
+        .or_else(|| target.strip_prefix("FX:"))
+        && let Some((slot_str, param_raw)) = rest.split_once(':')
+        && let Ok(slot) = slot_str.trim().parse::<u8>()
+    {
+        let pretty: Vec<String> = param_raw
+            .split(['_', '-', ' '])
+            .filter(|w| !w.is_empty())
+            .map(|w| match w.to_ascii_lowercase().as_str() {
+                "lp" => "LP".to_owned(),
+                "hp" => "HP".to_owned(),
+                "fm" => "FM".to_owned(),
+                "hz" => "Hz".to_owned(),
+                "db" => "dB".to_owned(),
+                "q" => "Q".to_owned(),
+                "lomid" => "LoMid".to_owned(),
+                "himid" => "HiMid".to_owned(),
+                other => {
+                    let mut chars = other.chars();
+                    match chars.next() {
+                        Some(first) => {
+                            let mut s = first.to_uppercase().to_string();
+                            s.push_str(chars.as_str());
+                            s
+                        }
+                        None => String::new(),
+                    }
+                }
+            })
+            .collect();
+        return format!("FX {} {}", usize::from(slot) + 1, pretty.join(" "));
+    }
+    target.to_owned()
 }
 
 // --- The nearest destination ---
@@ -264,7 +455,7 @@ pub(super) fn target(
     };
     let socket = Socket {
         id: Id::from(id),
-        key,
+        key: key.clone(),
         groups: cx.groups.to_vec(),
     };
     let drop = mod_drop_target(ui, t, socket.id, body, |held: &Held| {
@@ -277,11 +468,11 @@ pub(super) fn target(
     };
     if let Some(held) = connected {
         for &group in cx.groups {
-            if is_open(cx.snap, group, &held.name, key) {
+            if is_open(cx.snap, group, &held.name, &key) {
                 let op = EditOp::AddModRoute {
                     group,
                     source: held.name.clone(),
-                    target: key.to_owned(),
+                    target: key.clone(),
                     depth: NEW_DEPTH,
                 };
                 emit_edit(out, cx.part, 0, op);
@@ -338,6 +529,13 @@ fn depth_badge(
         .audible(!r.bypassed);
     let (badge, action) = mod_depth_badge(ui, t, &spec);
     let route = r.index;
+    let key_remove = ui.focus_visible(badge_id(r))
+        && ui.keys().iter().any(|k| {
+            matches!(k.key, Key::Delete | Key::Backspace)
+                && !k.mods.ctrl
+                && !k.mods.meta
+                && !k.mods.alt
+        });
     match action {
         ModBadgeAction::SetDepth(depth) | ModBadgeAction::CommitDepth(depth) => {
             let op = EditOp::SetModRouteDepth {
@@ -351,6 +549,9 @@ fn depth_badge(
             emit_edit(out, cx.part, 0, EditOp::RemoveModRoute { group, route });
         }
         ModBadgeAction::Inspect => link.inspected = Some((group, route)),
+        ModBadgeAction::None if key_remove => {
+            emit_edit(out, cx.part, 0, EditOp::RemoveModRoute { group, route });
+        }
         ModBadgeAction::None => {}
     }
     Some(badge.shrink(0))
@@ -396,7 +597,7 @@ mod tests {
 
     const LFO: &str = "lfo";
     /// Three destinations under each other, a wide space between them: the last takes no route.
-    const TARGETS: [(&str, &str); 3] = [("a", "vol"), ("b", "Pan"), ("c", "Filter 3 Cutoff")];
+    const TARGETS: [(&str, &str); 3] = [("a", "vol"), ("b", "Pan"), ("c", "Nonexistent Param")];
     const STEP: f32 = 100.0;
 
     struct Rig {
@@ -628,7 +829,21 @@ mod tests {
             effect_target(2, "Cutoff").as_deref(),
             Some("Filter 3 Cutoff")
         );
+        assert_eq!(
+            routable("Filter 3 Cutoff").as_deref(),
+            Some("Filter 3 Cutoff")
+        );
+        assert_eq!(effect_target(1, "Drive").as_deref(), Some("fx:1:drive"));
+        assert_eq!(routable("fx:1:drive").as_deref(), Some("fx:1:drive"));
+        assert_eq!(
+            effect_target(2, "Low Gain").as_deref(),
+            Some("fx:2:low_gain")
+        );
+        assert_eq!(routable("fx:2:low_gain").as_deref(), Some("fx:2:low_gain"));
+        assert_eq!(format_target_label("fx:2:low_gain"), "FX 3 Low Gain");
+        assert_eq!(format_target_label("fx:0:tone_lp"), "FX 1 Tone LP");
         assert_eq!(effect_target(1, "Volume"), None, "not the group's volume");
-        assert!(routable("Filter 3 Cutoff").is_none());
+        assert_eq!(effect_target(8, "Drive"), None, "out of 0..8 rack slots");
+        assert!(routable("fx:0:bogus_knob").is_none());
     }
 }

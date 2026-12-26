@@ -12,8 +12,8 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use kontra_engine::edit::{
-    MAX_EFFECT_PARAMS, ParamUnit, apply_effect_param_norm, apply_group_live_edit, code_to_wave,
-    db_to_gain, effect_kind_name, gain_to_db, reflect_effect_params, wave_to_code,
+    MAX_EFFECT_PARAMS, MAX_GROUP_LFOS, ParamUnit, apply_effect_param_norm, apply_group_live_edit,
+    code_to_wave, db_to_gain, effect_kind_name, gain_to_db, reflect_effect_params, wave_to_code,
 };
 use kontra_engine::{
     Ahdsr, Callbacks, Controls, EffectRequest, Engine, EnginePars, Prepared, PreparedRacks,
@@ -251,60 +251,359 @@ fn parse_mod_source(name: &str) -> Option<ir::Source> {
     }
 }
 
-fn parse_mod_target(name: &str) -> Option<(ir::ParamAddr, ir::RouteLaw, f32)> {
-    match name.trim() {
-        "Volume" => Some((
-            ir::ParamAddr::Volume,
-            ir::RouteLaw::Gain(ir::Curve::Depth { power: 1 }),
-            1.0,
-        )),
-        "Pitch" => Some((ir::ParamAddr::Pitch, ir::RouteLaw::Linear, 12.0)),
-        "Pan" => Some((ir::ParamAddr::Pan, ir::RouteLaw::Linear, 1.0)),
-        "Filter Cutoff" | "FilterCutoff" | "Filter 1 Cutoff" => Some((
-            ir::ParamAddr::FilterCutoff { insert: 0 },
-            ir::RouteLaw::Linear,
-            1.0,
-        )),
-        "Filter Resonance" | "Filter Reso" | "Filter 1 Reso" => Some((
-            ir::ParamAddr::FilterResonance { insert: 0 },
-            ir::RouteLaw::Linear,
-            1.0,
-        )),
-        "Sample Start" => Some((ir::ParamAddr::SampleStart, ir::RouteLaw::Linear, 1.0)),
-        "Attack Time" | "Amp Attack" => Some((
-            ir::ParamAddr::EnvelopeStage {
-                envelope: None,
-                stage: ir::EnvStage::Attack,
-            },
-            ir::RouteLaw::Time(ir::TimeScale::Linear { power: 1 }),
-            1.0,
-        )),
-        "Decay Time" | "Amp Decay" => Some((
-            ir::ParamAddr::EnvelopeStage {
-                envelope: None,
-                stage: ir::EnvStage::Decay,
-            },
-            ir::RouteLaw::Time(ir::TimeScale::Linear { power: 1 }),
-            1.0,
-        )),
-        "Release Time" | "Amp Release" => Some((
-            ir::ParamAddr::EnvelopeStage {
-                envelope: None,
-                stage: ir::EnvStage::Release,
-            },
-            ir::RouteLaw::Time(ir::TimeScale::Linear { power: 1 }),
-            1.0,
-        )),
-        "LFO Rate" | "LFO 1 Rate" => Some((
+fn normalize_fx_param_slug(raw: &str) -> String {
+    raw.trim()
+        .to_ascii_lowercase()
+        .replace(['-', '_'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("_")
+}
+
+/// Canonical `fx:<slot>:<slug>` parameter name matching `mod_link::effect_target` 1:1.
+fn effect_param_slug(param: ir::EffectParam) -> &'static str {
+    use ir::EffectParam as E;
+    match param {
+        E::Output => "output",
+        E::Dry | E::CompressorMix => "mix",
+        E::ShaperAmount | E::OverdriveDrive => "drive",
+        E::ShaperLowpassHz => "tone_lp",
+        E::ShaperWarmth => "warmth",
+        E::ShaperRolloff => "rolloff",
+        E::OverdriveTone => "tone",
+        E::CompressorThreshold => "threshold",
+        E::CompressorRatio => "ratio",
+        E::CompressorAttack | E::TransientAttack => "attack",
+        E::CompressorRelease | E::LimiterRelease => "release",
+        E::CompressorMakeup => "makeup",
+        E::CompressorKnee => "knee",
+        E::TransientSustain => "sustain",
+        E::TransientGain | E::FilterGain | E::CascadeGain => "gain",
+        E::LimiterInput => "input",
+        E::FormantTalk => "talk",
+        E::FormantSharp => "sharp",
+        E::FormantSize => "size",
+        E::CrushRate | E::ModRate | E::ModBeats => "rate",
+        E::CrushBits => "bits",
+        E::CrushNoise => "noise",
+        E::CrushNoiseTone => "noise_tone",
+        E::ModPhase => "phase",
+        E::PhaserExponent => "spread",
+        E::PhaserFeedback => "feedback",
+        E::ReverbSeconds => "decay",
+        E::ReverbDamping | E::DelayDampingHz => "damping",
+        E::ReverbStereo => "stereo",
+        E::ReverbHighCut => "high_cut",
+        E::ReverbPredelay => "pre_delay",
+        E::DelayMs => "time",
+        E::DelayLowCutHz => "low_cut",
+        E::DelayShelfHz => "shelf_hz",
+        E::DelayShelfDb => "shelf_db",
+        E::FilterHz | E::ClockedCutoff => "cutoff",
+        E::PrimaryResonance | E::FilterLastDamping | E::ClockedResonance => "resonance",
+        E::FilterBandwidth => "bandwidth",
+        E::FilterFm => "fm",
+        E::FilterFeedback => "feedback",
+        E::CascadeHz => "freq",
+        E::StereoWidth => "width",
+        E::StereoPan => "pan",
+        E::WahPeakHz => "wah",
+        E::SpectralMorphPos => "morph",
+        E::SurroundX => "surround_x",
+        E::SurroundY => "surround_y",
+        E::SurroundDistance => "distance",
+        E::SurroundAzimuth => "azimuth",
+        E::EqPassHpHz | E::EqPassHpOctaves => "hp_freq",
+        E::EqPassLpHz | E::EqPassLpOctaves => "lp_freq",
+        E::BellOctaves(0) | E::BellHz(0) => "low_freq",
+        E::BellOctaves(1) | E::BellHz(1) => "lomid_freq",
+        E::BellOctaves(2) | E::BellHz(2) => "himid_freq",
+        E::BellOctaves(3) | E::BellHz(3) => "high_freq",
+        E::BellGain(0) => "low_gain",
+        E::BellGain(1) => "lomid_gain",
+        E::BellGain(2) => "himid_gain",
+        E::BellGain(3) => "high_gain",
+        E::BellQ(0) => "low_q",
+        E::BellQ(1) => "lomid_q",
+        E::BellQ(2) => "himid_q",
+        E::BellQ(3) => "high_q",
+        _ => "param",
+    }
+}
+
+/// Resolves a `fx:<slot>:<param>` modulation target to `(ir::EffectParam, ir::RouteLaw, span)`.
+fn parse_fx_mod_param(
+    slug: &str,
+    effect: Option<&ir::Effect>,
+) -> Option<(ir::EffectParam, ir::RouteLaw, f32)> {
+    use ir::{EffectKind as K, EffectParam as E, RouteLaw};
+    let kind = effect.map(|e| &e.kind);
+    let hit = match slug {
+        "output" => (E::Output, RouteLaw::Linear, 1.0),
+        "mix" | "dry" => {
+            if matches!(kind, Some(K::Compressor(_) | K::Strip(_))) {
+                (E::CompressorMix, RouteLaw::Linear, 1.0)
+            } else {
+                (E::Dry, RouteLaw::Linear, -1.0)
+            }
+        }
+        "drive" => {
+            if matches!(kind, Some(K::Overdrive(_))) {
+                (E::OverdriveDrive, RouteLaw::Linear, 1.0)
+            } else {
+                (E::ShaperAmount, RouteLaw::Linear, 1.0)
+            }
+        }
+        "tone_lp" => (E::ShaperLowpassHz, RouteLaw::Linear, 4000.0),
+        "warmth" => (E::ShaperWarmth, RouteLaw::Linear, 1.0),
+        "rolloff" => (E::ShaperRolloff, RouteLaw::Linear, 2.0),
+        "tone" => (E::OverdriveTone, RouteLaw::Linear, 2.0),
+        "threshold" => (E::CompressorThreshold, RouteLaw::Linear, 24.0),
+        "ratio" => (E::CompressorRatio, RouteLaw::Linear, 8.0),
+        "attack" => {
+            if matches!(kind, Some(K::Transient(_))) {
+                (E::TransientAttack, RouteLaw::Linear, 1.0)
+            } else {
+                (E::CompressorAttack, RouteLaw::Linear, 100.0)
+            }
+        }
+        "release" => {
+            if matches!(kind, Some(K::Limiter(_))) {
+                (E::LimiterRelease, RouteLaw::Linear, 250.0)
+            } else {
+                (E::CompressorRelease, RouteLaw::Linear, 250.0)
+            }
+        }
+        "makeup" => (E::CompressorMakeup, RouteLaw::Linear, 12.0),
+        "knee" => (E::CompressorKnee, RouteLaw::Linear, 12.0),
+        "sustain" => (E::TransientSustain, RouteLaw::Linear, 1.0),
+        "gain" => match kind {
+            Some(K::Transient(_)) => (E::TransientGain, RouteLaw::Linear, 12.0),
+            Some(K::Cascade(_)) => (E::CascadeGain, RouteLaw::Linear, 12.0),
+            _ => (E::FilterGain, RouteLaw::Linear, 12.0),
+        },
+        "input" => (E::LimiterInput, RouteLaw::Linear, 12.0),
+        "talk" => (E::FormantTalk, RouteLaw::Linear, 1.0),
+        "sharp" => (E::FormantSharp, RouteLaw::Linear, 1.0),
+        "size" => (E::FormantSize, RouteLaw::Linear, 1.0),
+        "rate" => {
+            if matches!(kind, Some(K::Crush(_))) {
+                (E::CrushRate, RouteLaw::Linear, 10_000.0)
+            } else {
+                (E::ModRate, RouteLaw::Linear, 5.0)
+            }
+        }
+        "bits" => (E::CrushBits, RouteLaw::Linear, 8.0),
+        "noise" => (E::CrushNoise, RouteLaw::Linear, 1.0),
+        "noise_tone" => (E::CrushNoiseTone, RouteLaw::Linear, 1.0),
+        "phase" => (E::ModPhase, RouteLaw::Linear, 1.0),
+        "spread" => (E::PhaserExponent, RouteLaw::Linear, 1.0),
+        "feedback" => {
+            if matches!(kind, Some(K::Filter(_))) {
+                (E::FilterFeedback, RouteLaw::Linear, 1.0)
+            } else {
+                (E::PhaserFeedback, RouteLaw::Linear, 0.9)
+            }
+        }
+        "decay" => (E::ReverbSeconds, RouteLaw::Linear, 4.0),
+        "damping" => {
+            if matches!(kind, Some(K::Delay(_))) {
+                (E::DelayDampingHz, RouteLaw::Linear, 4000.0)
+            } else {
+                (E::ReverbDamping, RouteLaw::Linear, 1.0)
+            }
+        }
+        "stereo" => (E::ReverbStereo, RouteLaw::Linear, 1.0),
+        "high_cut" => (E::ReverbHighCut, RouteLaw::Linear, 6000.0),
+        "pre_delay" | "predelay" => (E::ReverbPredelay, RouteLaw::Linear, 100.0),
+        "time" => (E::DelayMs, RouteLaw::Linear, 250.0),
+        "low_cut" => (E::DelayLowCutHz, RouteLaw::Linear, 500.0),
+        "shelf_hz" => (E::DelayShelfHz, RouteLaw::Linear, 2000.0),
+        "shelf_db" => (E::DelayShelfDb, RouteLaw::Linear, 12.0),
+        "cutoff" => {
+            if matches!(kind, Some(K::Clocked(_))) {
+                (E::ClockedCutoff, RouteLaw::Linear, 1.0)
+            } else {
+                (E::FilterHz, RouteLaw::Linear, 4000.0)
+            }
+        }
+        "resonance" | "reso" => {
+            if matches!(kind, Some(K::Clocked(_))) {
+                (E::ClockedResonance, RouteLaw::Linear, 1.0)
+            } else {
+                (E::PrimaryResonance, RouteLaw::Linear, 1.0)
+            }
+        }
+        "bandwidth" => (E::FilterBandwidth, RouteLaw::Linear, 1.0),
+        "fm" => (E::FilterFm, RouteLaw::Linear, 1.0),
+        "freq" => (E::CascadeHz, RouteLaw::Linear, 4000.0),
+        "width" => (E::StereoWidth, RouteLaw::Linear, 1.0),
+        "pan" => (E::StereoPan, RouteLaw::Linear, 1.0),
+        "wah" | "peak" => (E::WahPeakHz, RouteLaw::Linear, 2000.0),
+        "morph" => (E::SpectralMorphPos, RouteLaw::Linear, 1.0),
+        "surround_x" => (E::SurroundX, RouteLaw::Linear, 1.0),
+        "surround_y" => (E::SurroundY, RouteLaw::Linear, 1.0),
+        "distance" => (E::SurroundDistance, RouteLaw::Linear, 1.0),
+        "azimuth" => (E::SurroundAzimuth, RouteLaw::Linear, 180.0),
+        "hp_freq" => (E::EqPassHpOctaves, RouteLaw::Linear, 4.0),
+        "lp_freq" => (E::EqPassLpOctaves, RouteLaw::Linear, 4.0),
+        "low_freq" | "b1_freq" => (E::BellOctaves(0), RouteLaw::Linear, 3.0),
+        "lomid_freq" | "b2_freq" => (E::BellOctaves(1), RouteLaw::Linear, 3.0),
+        "himid_freq" | "b3_freq" => (E::BellOctaves(2), RouteLaw::Linear, 3.0),
+        "high_freq" | "b4_freq" => (E::BellOctaves(3), RouteLaw::Linear, 3.0),
+        "low_gain" | "b1_gain" => (E::BellGain(0), RouteLaw::Linear, 12.0),
+        "lomid_gain" | "b2_gain" => (E::BellGain(1), RouteLaw::Linear, 12.0),
+        "himid_gain" | "b3_gain" => (E::BellGain(2), RouteLaw::Linear, 12.0),
+        "high_gain" | "b4_gain" => (E::BellGain(3), RouteLaw::Linear, 12.0),
+        "low_q" => (E::BellQ(0), RouteLaw::Linear, 4.0),
+        "lomid_q" => (E::BellQ(1), RouteLaw::Linear, 4.0),
+        "himid_q" => (E::BellQ(2), RouteLaw::Linear, 4.0),
+        "high_q" => (E::BellQ(3), RouteLaw::Linear, 4.0),
+        _ => return None,
+    };
+    Some(hit)
+}
+
+fn parse_mod_target(
+    name: &str,
+    inserts: Option<&[Option<ir::Effect>]>,
+) -> Option<(ir::ParamAddr, ir::RouteLaw, f32)> {
+    let trimmed = name.trim();
+    match trimmed {
+        "Volume" => {
+            return Some((
+                ir::ParamAddr::Volume,
+                ir::RouteLaw::Gain(ir::Curve::Depth { power: 1 }),
+                1.0,
+            ));
+        }
+        "Pitch" => return Some((ir::ParamAddr::Pitch, ir::RouteLaw::Linear, 12.0)),
+        "Pan" => return Some((ir::ParamAddr::Pan, ir::RouteLaw::Linear, 1.0)),
+        "Filter Cutoff" | "FilterCutoff" | "Filter 1 Cutoff" => {
+            return Some((
+                ir::ParamAddr::FilterCutoff { insert: 0 },
+                ir::RouteLaw::Linear,
+                1.0,
+            ));
+        }
+        "Filter Resonance" | "Filter Reso" | "Filter 1 Reso" | "Filter 1 Resonance" => {
+            return Some((
+                ir::ParamAddr::FilterResonance { insert: 0 },
+                ir::RouteLaw::Linear,
+                1.0,
+            ));
+        }
+        "Sample Start" => return Some((ir::ParamAddr::SampleStart, ir::RouteLaw::Linear, 1.0)),
+        "Attack Time" | "Amp Attack" => {
+            return Some((
+                ir::ParamAddr::EnvelopeStage {
+                    envelope: None,
+                    stage: ir::EnvStage::Attack,
+                },
+                ir::RouteLaw::Time(ir::TimeScale::Linear { power: 1 }),
+                1.0,
+            ));
+        }
+        "Decay Time" | "Amp Decay" => {
+            return Some((
+                ir::ParamAddr::EnvelopeStage {
+                    envelope: None,
+                    stage: ir::EnvStage::Decay,
+                },
+                ir::RouteLaw::Time(ir::TimeScale::Linear { power: 1 }),
+                1.0,
+            ));
+        }
+        "Release Time" | "Amp Release" => {
+            return Some((
+                ir::ParamAddr::EnvelopeStage {
+                    envelope: None,
+                    stage: ir::EnvStage::Release,
+                },
+                ir::RouteLaw::Time(ir::TimeScale::Linear { power: 1 }),
+                1.0,
+            ));
+        }
+        "LFO Rate" | "LFO 1 Rate" => {
+            return Some((
+                ir::ParamAddr::LfoParam {
+                    lfo: 0,
+                    param: ir::LfoParam::Rate,
+                },
+                ir::RouteLaw::Range([0.05, 50.0]),
+                4.0,
+            ));
+        }
+        _ => {}
+    }
+
+    // Numbered LFO rate targets: "LFO N Rate" (1..=MAX_GROUP_LFOS).
+    if let Some(rest) = trimmed
+        .strip_prefix("LFO ")
+        .and_then(|s| s.strip_suffix(" Rate"))
+        && let Ok(n) = rest.trim().parse::<u8>()
+        && (1..=MAX_GROUP_LFOS as u8).contains(&n)
+    {
+        return Some((
             ir::ParamAddr::LfoParam {
-                lfo: 0,
+                lfo: n - 1,
                 param: ir::LfoParam::Rate,
             },
             ir::RouteLaw::Range([0.05, 50.0]),
             4.0,
-        )),
-        _ => None,
+        ));
     }
+
+    // Numbered filter slot targets: "Filter N Cutoff" / "Filter N Reso" (1..=8).
+    if let Some(rest) = trimmed.strip_prefix("Filter ") {
+        if let Some(n_str) = rest.strip_suffix(" Cutoff")
+            && let Ok(n) = n_str.trim().parse::<u8>()
+            && (1..=8).contains(&n)
+        {
+            return Some((
+                ir::ParamAddr::FilterCutoff { insert: n - 1 },
+                ir::RouteLaw::Linear,
+                1.0,
+            ));
+        }
+        if let Some(n_str) = rest
+            .strip_suffix(" Reso")
+            .or_else(|| rest.strip_suffix(" Resonance"))
+            && let Ok(n) = n_str.trim().parse::<u8>()
+            && (1..=8).contains(&n)
+        {
+            return Some((
+                ir::ParamAddr::FilterResonance { insert: n - 1 },
+                ir::RouteLaw::Linear,
+                1.0,
+            ));
+        }
+    }
+
+    // Generic FX parameter targets: "fx:<slot>:<param>" (case-insensitive).
+    if let Some(rest) = trimmed
+        .strip_prefix("fx:")
+        .or_else(|| trimmed.strip_prefix("FX:"))
+        && let Some((slot_str, param_raw)) = rest.split_once(':')
+        && let Ok(slot) = slot_str.trim().parse::<u8>()
+        && slot < 8
+    {
+        let slug = normalize_fx_param_slug(param_raw);
+        let effect = inserts
+            .and_then(|s| s.get(usize::from(slot)))
+            .and_then(Option::as_ref);
+        let (param, law, span) = parse_fx_mod_param(&slug, effect)?;
+        return Some((
+            ir::ParamAddr::EffectParam {
+                insert: slot,
+                param,
+            },
+            law,
+            span,
+        ));
+    }
+
+    None
 }
 
 fn format_mod_source(src: &ir::Source) -> String {
@@ -368,7 +667,9 @@ fn format_mod_target(addr: &ir::ParamAddr) -> String {
         ir::ParamAddr::EqBandGain { insert, band } => {
             format!("EQ {} Band {}", insert + 1, band + 1)
         }
-        ir::ParamAddr::EffectParam { insert, .. } => format!("FX {} Param", insert + 1),
+        ir::ParamAddr::EffectParam { insert, param } => {
+            format!("fx:{insert}:{}", effect_param_slug(*param))
+        }
         ir::ParamAddr::Wavetable(_) => "Wavetable".to_owned(),
         ir::ParamAddr::BusSend { send } => format!("Send {}", send + 1),
         ir::ParamAddr::RouteIntensity { of } => format!("{} Depth", format_mod_source(of)),
@@ -2504,6 +2805,14 @@ impl Rack {
                 wave,
                 rate_hz,
             } => {
+                let can_add = self
+                    .part(part)
+                    .and_then(|p| p.plan.as_deref())
+                    .and_then(|pl| pl.groups.get(group))
+                    .is_some_and(|g| g.lfos.len() < MAX_GROUP_LFOS);
+                if !can_add {
+                    return false;
+                }
                 let lfo = ir::Lfo {
                     wave: code_to_wave(wave),
                     rate: ir::Rate::Hz(rate_hz.clamp(0.01, 50.0)),
@@ -2512,7 +2821,9 @@ impl Rack {
                     clock: ir::Clock::Voice,
                 };
                 self.mutate_group_structural(part, generation, group, |g| {
-                    g.lfos.push(lfo);
+                    if g.lfos.len() < MAX_GROUP_LFOS {
+                        g.lfos.push(lfo);
+                    }
                 });
             }
             EditOp::RemoveLfo { group, lfo } => {
@@ -2668,7 +2979,12 @@ impl Rack {
                 let Some(src) = parse_mod_source(&source) else {
                     return false;
                 };
-                let Some((addr, law, span)) = parse_mod_target(&target) else {
+                let inserts: Option<Vec<Option<ir::Effect>>> = self
+                    .part(part)
+                    .and_then(|p| p.plan.as_deref())
+                    .and_then(|pl| pl.groups.get(group))
+                    .map(|g| g.inserts.clone());
+                let Some((addr, law, span)) = parse_mod_target(&target, inserts.as_deref()) else {
                     return false;
                 };
                 self.mutate_group_structural(part, generation, group, |g| {
@@ -6864,5 +7180,177 @@ mod lane_d_tests {
         assert_eq!(snap2.groups[0].lfos[1].wave_name, "Multi");
         assert_eq!(snap2.groups[0].lfos[2].wave, WAVE_CODE_CHAOS);
         assert_eq!(snap2.groups[0].lfos[2].wave_name, "Chaos");
+    }
+
+    #[test]
+    fn add_lfo_exposes_sixteen_lfos_and_rejects_overflow_without_bogus_undo() {
+        let (mut rack, mut audio) = build_rack_with_sine("lfo_cap_16");
+        pump(&mut rack, &mut audio, 2);
+
+        let initial = rack.editor_snapshot(0).expect("snap").groups[0].lfos.len();
+        assert!(initial < MAX_GROUP_LFOS);
+
+        for i in initial..MAX_GROUP_LFOS {
+            assert!(
+                rack.apply_editor_op(
+                    0,
+                    0,
+                    EditOp::AddLfo {
+                        group: 0,
+                        wave: (i % 5) as u8,
+                        rate_hz: 0.5 + i as f32 * 0.25,
+                    },
+                )
+                .is_some(),
+                "AddLfo #{i} must succeed up to MAX_GROUP_LFOS ({MAX_GROUP_LFOS})"
+            );
+        }
+        pump(&mut rack, &mut audio, 3);
+        let snap = rack.editor_snapshot(0).expect("snap after 16");
+        assert_eq!(snap.groups[0].lfos.len(), MAX_GROUP_LFOS);
+        let deltas_at_cap = snap.delta_count;
+
+        // Adding a 17th LFO must be cleanly rejected with zero hidden LFOs and zero bogus Undo.
+        assert!(
+            rack.apply_editor_op(
+                0,
+                0,
+                EditOp::AddLfo {
+                    group: 0,
+                    wave: 0,
+                    rate_hz: 2.0,
+                },
+            )
+            .is_none(),
+            "AddLfo past MAX_GROUP_LFOS must return None"
+        );
+        pump(&mut rack, &mut audio, 2);
+        let snap_after = rack.editor_snapshot(0).expect("snap after cap rejection");
+        assert_eq!(snap_after.groups[0].lfos.len(), MAX_GROUP_LFOS);
+        assert_eq!(snap_after.delta_count, deltas_at_cap);
+    }
+
+    #[test]
+    fn fx_slot_param_mod_targets_route_to_effect_param_and_roundtrip() {
+        let (mut rack, mut audio) = build_rack_with_sine("fx_mod_targets");
+        pump(&mut rack, &mut audio, 2);
+
+        // Insert Overdrive at slot 0 and Compressor at slot 1 on Group 0.
+        let scope = EditScope::Group { part: 0, group: 0 };
+        assert!(
+            rack.apply_editor_op(
+                0,
+                0,
+                EditOp::InsertEffect {
+                    scope,
+                    slot: 0,
+                    effect_kind: "Overdrive".to_owned(),
+                },
+            )
+            .is_some()
+        );
+        assert!(
+            rack.apply_editor_op(
+                0,
+                0,
+                EditOp::InsertEffect {
+                    scope,
+                    slot: 1,
+                    effect_kind: "Compressor".to_owned(),
+                },
+            )
+            .is_some()
+        );
+        pump(&mut rack, &mut audio, 2);
+
+        let cases = [
+            (
+                "fx:0:drive",
+                ir::ParamAddr::EffectParam {
+                    insert: 0,
+                    param: ir::EffectParam::OverdriveDrive,
+                },
+                "fx:0:drive",
+            ),
+            (
+                "fx:1:threshold",
+                ir::ParamAddr::EffectParam {
+                    insert: 1,
+                    param: ir::EffectParam::CompressorThreshold,
+                },
+                "fx:1:threshold",
+            ),
+            (
+                "fx:1:mix",
+                ir::ParamAddr::EffectParam {
+                    insert: 1,
+                    param: ir::EffectParam::CompressorMix,
+                },
+                "fx:1:mix",
+            ),
+            (
+                "fx:2:output",
+                ir::ParamAddr::EffectParam {
+                    insert: 2,
+                    param: ir::EffectParam::Output,
+                },
+                "fx:2:output",
+            ),
+            (
+                "fx:3:low_gain",
+                ir::ParamAddr::EffectParam {
+                    insert: 3,
+                    param: ir::EffectParam::BellGain(0),
+                },
+                "fx:3:low_gain",
+            ),
+        ];
+
+        for &(target, expected_addr, expected_formatted) in &cases {
+            assert!(
+                rack.apply_editor_op(
+                    0,
+                    0,
+                    EditOp::AddModRoute {
+                        group: 0,
+                        source: "LFO 1".to_owned(),
+                        target: target.to_owned(),
+                        depth: 0.45,
+                    },
+                )
+                .is_some(),
+                "AddModRoute must accept {target}"
+            );
+            let plan = rack.parts[0].as_ref().unwrap().plan.as_ref().unwrap();
+            let last = plan.groups[0].mods.last().expect("added route");
+            assert_eq!(last.route.target, expected_addr, "target {target}");
+            pump(&mut rack, &mut audio, 2);
+            let snap = rack.editor_snapshot(0).expect("snap");
+            let snap_last = snap.mod_routes.last().expect("snap route");
+            assert_eq!(snap_last.target, expected_formatted);
+        }
+
+        // Unknown FX param or out-of-range slot must be rejected cleanly.
+        let before = rack.editor_snapshot(0).expect("snap").mod_routes.len();
+        for bad in ["fx:0:nonexistent_knob", "fx:9:drive", "fx:bad:drive"] {
+            assert!(
+                rack.apply_editor_op(
+                    0,
+                    0,
+                    EditOp::AddModRoute {
+                        group: 0,
+                        source: "LFO 1".to_owned(),
+                        target: bad.to_owned(),
+                        depth: 0.5,
+                    },
+                )
+                .is_none(),
+                "invalid FX mod target {bad} must be rejected"
+            );
+        }
+        assert_eq!(
+            rack.editor_snapshot(0).expect("snap").mod_routes.len(),
+            before
+        );
     }
 }

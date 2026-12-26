@@ -12,7 +12,7 @@ use crate::{Group, Plan};
 pub const MAX_EFFECT_PARAMS: usize = 16;
 
 /// Maximum LFOs captured per group in [`EditGroupLive`].
-pub const MAX_GROUP_LFOS: usize = 4;
+pub const MAX_GROUP_LFOS: usize = 16;
 
 /// Maximum sends captured per bus in [`EditBusLive`].
 pub const MAX_BUS_SENDS: usize = 8;
@@ -2096,6 +2096,37 @@ mod tests {
             assert!(changed);
             assert_eq!(wave_to_code(&groups[0].lfos[lfo].wave), target_code);
             assert_eq!(groups[0].lfos[lfo].wave, code_to_wave(target_code));
+        }
+    }
+
+    #[test]
+    fn snapshot_group_live_captures_all_sixteen_lfos_and_stays_compact() {
+        assert_eq!(MAX_GROUP_LFOS, 16);
+        assert!(
+            std::mem::size_of::<EditGroupLive>() <= 512,
+            "EditGroupLive grew to {} bytes",
+            std::mem::size_of::<EditGroupLive>()
+        );
+        let mut g = Group::standard();
+        g.lfos = (0..20)
+            .map(|i| ir::Lfo {
+                wave: code_to_wave((i % 5) as u8),
+                rate: ir::Rate::Hz(0.5 + i as f32 * 0.25),
+                phase: (i as f32) * 0.05,
+                fade_ms: (i as f32) * 10.0,
+                clock: if i % 2 == 0 {
+                    ir::Clock::Free
+                } else {
+                    ir::Clock::Voice
+                },
+            })
+            .collect();
+        let live = snapshot_group_live(&g, 3, 120.0);
+        assert_eq!(usize::from(live.lfo_count), MAX_GROUP_LFOS);
+        for (i, lfo) in live.lfos.iter().enumerate().take(MAX_GROUP_LFOS) {
+            assert_eq!(lfo.wave, (i % 5) as u8);
+            assert!((lfo.rate_hz - (0.5 + i as f32 * 0.25)).abs() < 1e-4);
+            assert_eq!(lfo.free_clock, i % 2 == 0);
         }
     }
 }

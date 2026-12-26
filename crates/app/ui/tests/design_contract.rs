@@ -372,7 +372,7 @@ const RAILS: [(usize, &str, &str); 5] = [
     (0, "ed-0-sf-env-0-a", "ed-0-sf-env-curve-0"),
     (0, "ed-0-sf-lfo-0-0-rate", "ed-0-sf-lfo-0-0-curve"),
     (2, "ed-0-fxc-rack-params-0", "ed-0-fxc-rack-plot-0"),
-    (3, "ed-0-mod-env-a", "ed-0-mod-env-curve"),
+    (3, "ed-0-mod-lfo-0-freq", "ed-0-mod-lfo-0-curve"),
 ];
 
 #[test]
