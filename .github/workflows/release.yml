@@ -293,6 +293,7 @@ jobs:
 
   validate-pc:
     needs: freeze-release
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -312,16 +313,21 @@ jobs:
           artifact-ids: ${{ needs.freeze-release.outputs[matrix.platform] || 'missing' }}
       - name: Verify Linux plugin loads
         if: runner.os == 'Linux'
+        shell: bash
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            binutils unzip libx11-xcb1 libxcb-icccm4 libxcursor1 libxkbcommon-x11-0 \
-            libxrandr2 libgl1 libvulkan1 libwayland-client0 libasound2 libjack-jackd2-0
+            binutils unzip build-essential cmake ninja-build \
+            libx11-xcb1 libxcb-icccm4 libxcursor1 libxkbcommon-x11-0 \
+            libxrandr2 libgl1 libvulkan1 libwayland-client0 libasound2 libjack-jackd2-0 \
+            libfontconfig1 libfreetype6 xvfb xauth
           stage="$RUNNER_TEMP/kontra-linux-check"
+          rm -rf "$stage"
           unzip -q KONTRA-linux-x86_64.zip -d "$stage"
           python3 .github/scripts/check_glibc.py "$stage/KONTRA.clap" "$stage/KONTRA.vst3/Contents/x86_64-linux/KONTRA.so"
           python3 .github/scripts/check_plugin_load.py --platform linux-x86_64 --bundles "$stage"
+          echo "KONTRA_VALIDATE_DIR=$stage" >> "$GITHUB_ENV"
       - name: Verify Windows installation and removal
         if: runner.os == 'Windows'
         shell: pwsh
@@ -348,11 +354,256 @@ jobs:
           foreach ($plugin in @('CLAP\KONTRA.clap', 'VST3\KONTRA.vst3')) {
             if (Test-Path (Join-Path $common $plugin)) { throw "Uninstall left $plugin" }
           }
+          Add-Content -Path $env:GITHUB_ENV -Value "KONTRA_VALIDATE_DIR=$stage"
+      - name: Cache pinned format validators
+        id: validator-cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ runner.temp }}/kontra-validators
+          key: kontra-validators-v1-${{ matrix.os }}-${{ runner.arch }}-cv-6d51e062aa90-vst3-3cdf9ca5d1f5-pv-v1.0.4
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        if: steps.validator-cache.outputs.cache-hit != 'true'
+        with:
+          toolchain: 1.100.1
+      - name: Install pinned format validators
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import os
+          import platform
+          import shutil
+          import subprocess
+          import tempfile
+          import zipfile
+          from pathlib import Path
+
+          CLAP_REPO = "https://github.com/free-audio/clap-validator.git"
+          CLAP_REV = "6d51e062aa90f99688966f61d95517d7cd78c3f0"
+          VST3_REPO = "https://github.com/steinbergmedia/vst3sdk.git"
+          VST3_REV = "3cdf9ca5d1f5b1b21e0a86832aa4abe55607bd96"
+          VST3_SUBMODULES = ["base", "cmake", "pluginterfaces", "public.sdk"]
+          PLUGINVAL_TAG = "v1.0.4"
+          PLUGINVAL_SHA256 = {
+              "Linux": "c01c49d8063965c4c2dea8324468336768f5c9139e0b1caebde14c2400b55352",
+              "Windows": "c08e61ce3b96db41636f8ec7e76f4c7e2c13ebdac7fa1b5a1f52b4f32ec715ab",
+          }
+
+          sys_name = platform.system()
+          if sys_name not in PLUGINVAL_SHA256:
+              raise SystemExit(f"Unsupported OS: {sys_name}")
+          is_win = sys_name == "Windows"
+          suffix = ".exe" if is_win else ""
+
+          dest = Path(os.environ["RUNNER_TEMP"]) / "kontra-validators"
+          bin_dir = dest / "bin"
+          bin_dir.mkdir(parents=True, exist_ok=True)
+
+          clap_bin = bin_dir / f"clap-validator{suffix}"
+          vst3_bin = bin_dir / f"vst3validator{suffix}"
+          pv_bin = bin_dir / f"pluginval{suffix}"
+
+          def ready(path: Path) -> bool:
+              return path.is_file() and (is_win or os.access(path, os.X_OK))
+
+          if not ready(clap_bin):
+              with tempfile.TemporaryDirectory(prefix="clap-val-", ignore_cleanup_errors=True) as tmp:
+                  subprocess.run(
+                      [
+                          "cargo", "install", "--locked",
+                          "--git", CLAP_REPO, "--rev", CLAP_REV,
+                          "--root", tmp, "clap-validator",
+                      ],
+                      check=True,
+                  )
+                  built = Path(tmp) / "bin" / f"clap-validator{suffix}"
+                  if not built.is_file():
+                      raise RuntimeError(f"cargo install did not produce {built}")
+                  shutil.copy2(built, clap_bin)
+              if not is_win:
+                  clap_bin.chmod(clap_bin.stat().st_mode | 0o755)
+
+          if not ready(vst3_bin):
+              with tempfile.TemporaryDirectory(prefix="vst3-", ignore_cleanup_errors=True) as tmp:
+                  src = Path(tmp) / "sdk"
+                  bld = Path(tmp) / "build"
+                  subprocess.run(["git", "init", "-q", str(src)], check=True)
+                  subprocess.run(["git", "-C", str(src), "remote", "add", "origin", VST3_REPO], check=True)
+                  subprocess.run(["git", "-C", str(src), "fetch", "-q", "--depth", "1", "origin", VST3_REV], check=True)
+                  fetched = subprocess.check_output(
+                      ["git", "-C", str(src), "rev-parse", "FETCH_HEAD^{commit}"],
+                      text=True,
+                  ).strip()
+                  if fetched != VST3_REV:
+                      raise RuntimeError(f"Unexpected vst3sdk commit: expected {VST3_REV}, got {fetched}")
+                  subprocess.run(["git", "-C", str(src), "checkout", "-q", "--detach", VST3_REV], check=True)
+                  subprocess.run(
+                      ["git", "-C", str(src), "submodule", "update", "--init", "--depth", "1", "--jobs=4", *VST3_SUBMODULES],
+                      check=True,
+                  )
+                  cmake_cmd = [
+                      "cmake", "-S", str(src), "-B", str(bld),
+                      "-DCMAKE_BUILD_TYPE=Release",
+                      "-DSMTG_ENABLE_VSTGUI_SUPPORT=OFF",
+                      "-DSMTG_ENABLE_VST3_PLUGIN_EXAMPLES=OFF",
+                      "-DSMTG_ENABLE_VST3_HOSTING_EXAMPLES=OFF",
+                      "-DSMTG_RUN_VST_VALIDATOR=OFF",
+                  ]
+                  if not is_win and shutil.which("ninja"):
+                      cmake_cmd[5:5] = ["-G", "Ninja"]
+                  subprocess.run(cmake_cmd, check=True)
+                  subprocess.run(
+                      ["cmake", "--build", str(bld), "--config", "Release", "--target", "validator", "--parallel", "4"],
+                      check=True,
+                  )
+                  src_name = f"validator{suffix}"
+                  matches = sorted(p for p in (bld / "bin").rglob(src_name) if p.is_file())
+                  if len(matches) != 1:
+                      raise RuntimeError(f"Expected 1 built {src_name} under {bld / 'bin'}, found {matches}")
+                  shutil.copy2(matches[0], vst3_bin)
+              if not is_win:
+                  vst3_bin.chmod(vst3_bin.stat().st_mode | 0o755)
+
+          if not ready(pv_bin):
+              url = f"https://github.com/Tracktion/pluginval/releases/download/{PLUGINVAL_TAG}/pluginval_{sys_name}.zip"
+              expected = PLUGINVAL_SHA256[sys_name]
+              with tempfile.TemporaryDirectory(prefix="pv-", ignore_cleanup_errors=True) as tmp:
+                  zip_path = Path(tmp) / f"pluginval_{sys_name}.zip"
+                  extract_dir = Path(tmp) / "extract"
+                  subprocess.run(["curl", "--retry", "3", "-fsSL", "-o", str(zip_path), url], check=True)
+                  actual = hashlib.sha256(zip_path.read_bytes()).hexdigest()
+                  if actual != expected:
+                      raise RuntimeError(f"SHA-256 mismatch for {url}: expected {expected}, got {actual}")
+                  with zipfile.ZipFile(zip_path) as zf:
+                      zf.extractall(extract_dir)
+                  exe_name = f"pluginval{suffix}"
+                  matches = sorted(p for p in extract_dir.rglob(exe_name) if p.is_file())
+                  if not matches:
+                      raise RuntimeError(f"{exe_name} not found inside {url}")
+                  shutil.copy2(matches[0], pv_bin)
+              if not is_win:
+                  pv_bin.chmod(pv_bin.stat().st_mode | 0o755)
+
+          for name, path in (("CLAP_VALIDATOR", clap_bin), ("VST3_VALIDATOR", vst3_bin), ("PLUGINVAL", pv_bin)):
+              if not ready(path):
+                  raise RuntimeError(f"{name} is missing or not executable: {path}")
+              with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fh:
+                  fh.write(f"{name}={path}\n")
+              print(f"Ready: {name}={path}", flush=True)
+          PY
+      - name: Validate CLAP and VST3 bundles (clap-validator, vst3validator, pluginval)
+        shell: bash
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import platform
+          import shlex
+          import shutil
+          import subprocess
+          import sys
+          import tempfile
+          from pathlib import Path
+
+          is_linux = platform.system() == "Linux"
+          is_win = platform.system() == "Windows"
+
+          stage = Path(os.environ["KONTRA_VALIDATE_DIR"])
+          clap_bundle = stage / "KONTRA.clap"
+          vst3_bundle = stage / "KONTRA.vst3"
+          for bundle in (clap_bundle, vst3_bundle):
+              if not bundle.exists():
+                  raise SystemExit(f"Missing plugin bundle to validate: {bundle}")
+
+          def require_tool(env_name: str) -> str:
+              raw = (os.environ.get(env_name) or "").strip()
+              path = Path(raw) if raw else None
+              if not path or not path.is_file() or (not is_win and not os.access(path, os.X_OK)):
+                  raise SystemExit(f"{env_name} is missing or not executable: {raw!r}")
+              return str(path)
+
+          clap_val = require_tool("CLAP_VALIDATOR")
+          vst3_val = require_tool("VST3_VALIDATOR")
+          pluginval = require_tool("PLUGINVAL")
+
+          failed: list[str] = []
+
+          def run_cmd(label: str, cmd: list[str]) -> int:
+              print(f"::group::{label}", flush=True)
+              print(f"+ {shlex.join(cmd)}", flush=True)
+              try:
+                  return subprocess.run(cmd, check=False).returncode
+              finally:
+                  print("::endgroup::", flush=True)
+
+          rc = run_cmd("clap-validator KONTRA.clap", [clap_val, "validate", str(clap_bundle)])
+          if rc != 0:
+              print(f"::error::clap-validator failed (exit {rc})", file=sys.stderr, flush=True)
+              failed.append("clap-validator")
+
+          rc = run_cmd("vst3validator KONTRA.vst3", [vst3_val, str(vst3_bundle)])
+          if rc != 0:
+              print(f"::error::vst3validator failed (exit {rc})", file=sys.stderr, flush=True)
+              failed.append("vst3validator")
+
+          with tempfile.TemporaryDirectory(prefix="pv-report-", ignore_cleanup_errors=True) as report_tmp:
+              report_dir = Path(report_tmp)
+              pv_cmd = [
+                  pluginval,
+                  "--strictness-level", "5",
+                  "--validate-in-process",
+                  "--timeout-ms", "120000",
+                  "--skip-gui-tests",
+                  "--output-dir", str(report_dir),
+                  "--validate", str(vst3_bundle),
+              ]
+              if is_linux:
+                  if not shutil.which("xvfb-run"):
+                      raise SystemExit("xvfb-run is required on Linux for pluginval")
+                  pv_cmd = ["xvfb-run", "-a", "-s", "-screen 0 1280x800x24", *pv_cmd]
+              rc = run_cmd("pluginval KONTRA.vst3", pv_cmd)
+              report_files = sorted(p for p in report_dir.rglob("*") if p.is_file())
+              lines: list[str] = []
+              for rf in report_files:
+                  text = rf.read_text(encoding="utf-8", errors="replace")
+                  if text.strip():
+                      lines.extend(text.splitlines())
+              completed = [ln.strip() for ln in lines if "Completed tests in" in ln]
+              has_success = any(ln.strip() == "SUCCESS" for ln in lines)
+              errors = [ln.strip() for ln in lines if ln.strip() == "FAILED" or ln.strip().startswith("!!! Test")]
+              print(
+                  f"[pluginval report] files={[rf.name for rf in report_files]} "
+                  f"completed_suites={len(completed)} success={has_success}",
+                  flush=True,
+              )
+              for ln in completed:
+                  print(f"  {ln}", flush=True)
+              for ln in errors[:20]:
+                  print(f"  [error] {ln}", flush=True)
+              if rc != 0:
+                  print(f"::error::pluginval failed (exit {rc})", file=sys.stderr, flush=True)
+                  failed.append("pluginval")
+              elif not report_files or not lines:
+                  print("::error::pluginval produced no non-empty report file (fail-closed)", file=sys.stderr, flush=True)
+                  failed.append("pluginval-empty-report")
+              elif not completed or errors or not has_success:
+                  print("::error::pluginval report did not confirm passing suites and SUCCESS (fail-closed)", file=sys.stderr, flush=True)
+                  failed.append("pluginval-report-failed")
+
+          if failed:
+              raise SystemExit(f"Format validation failed: {', '.join(failed)}")
+          PY
 
   validate-macos:
     needs: freeze-release
     runs-on: macos-15-intel
+    timeout-minutes: 45
     steps:
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           artifact-ids: ${{ needs.freeze-release.outputs.macos || 'missing' }}
@@ -372,6 +623,224 @@ jobs:
           killall -9 AudioComponentRegistrar 2>/dev/null || true
           auval -v aumu Knt3 Mtri | tee "$RUNNER_TEMP/kontra-auval.txt"
           grep -q 'VALIDATION SUCCEEDED' "$RUNNER_TEMP/kontra-auval.txt"
+      - name: Cache pinned format validators
+        id: validator-cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ runner.temp }}/kontra-validators
+          key: kontra-validators-v1-macos-15-intel-${{ runner.arch }}-cv-6d51e062aa90-vst3-3cdf9ca5d1f5-pv-v1.0.4
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        if: steps.validator-cache.outputs.cache-hit != 'true'
+        with:
+          toolchain: 1.100.1
+      - name: Install pinned format validators
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import os
+          import shutil
+          import subprocess
+          import tempfile
+          from pathlib import Path
+
+          CLAP_REPO = "https://github.com/free-audio/clap-validator.git"
+          CLAP_REV = "6d51e062aa90f99688966f61d95517d7cd78c3f0"
+          VST3_REPO = "https://github.com/steinbergmedia/vst3sdk.git"
+          VST3_REV = "3cdf9ca5d1f5b1b21e0a86832aa4abe55607bd96"
+          VST3_SUBMODULES = ["base", "cmake", "pluginterfaces", "public.sdk"]
+          PLUGINVAL_TAG = "v1.0.4"
+          PLUGINVAL_MACOS_SHA256 = "3c4c533bda0c5059eea3ddaea752d757ee2025041f0f47e6bcb0e87f6082b29f"
+
+          dest = Path(os.environ["RUNNER_TEMP"]) / "kontra-validators"
+          bin_dir = dest / "bin"
+          bin_dir.mkdir(parents=True, exist_ok=True)
+
+          clap_bin = bin_dir / "clap-validator"
+          vst3_bin = bin_dir / "vst3validator"
+          pv_bin = dest / "pluginval.app" / "Contents" / "MacOS" / "pluginval"
+
+          def ready(path: Path) -> bool:
+              return path.is_file() and os.access(path, os.X_OK)
+
+          if not ready(clap_bin):
+              with tempfile.TemporaryDirectory(prefix="clap-val-", ignore_cleanup_errors=True) as tmp:
+                  subprocess.run(
+                      [
+                          "cargo", "install", "--locked",
+                          "--git", CLAP_REPO, "--rev", CLAP_REV,
+                          "--root", tmp, "clap-validator",
+                      ],
+                      check=True,
+                  )
+                  built = Path(tmp) / "bin" / "clap-validator"
+                  if not built.is_file():
+                      raise RuntimeError(f"cargo install did not produce {built}")
+                  shutil.copy2(built, clap_bin)
+              clap_bin.chmod(clap_bin.stat().st_mode | 0o755)
+
+          if not ready(vst3_bin):
+              with tempfile.TemporaryDirectory(prefix="vst3-", ignore_cleanup_errors=True) as tmp:
+                  src = Path(tmp) / "sdk"
+                  bld = Path(tmp) / "build"
+                  subprocess.run(["git", "init", "-q", str(src)], check=True)
+                  subprocess.run(["git", "-C", str(src), "remote", "add", "origin", VST3_REPO], check=True)
+                  subprocess.run(["git", "-C", str(src), "fetch", "-q", "--depth", "1", "origin", VST3_REV], check=True)
+                  fetched = subprocess.check_output(
+                      ["git", "-C", str(src), "rev-parse", "FETCH_HEAD^{commit}"],
+                      text=True,
+                  ).strip()
+                  if fetched != VST3_REV:
+                      raise RuntimeError(f"Unexpected vst3sdk commit: expected {VST3_REV}, got {fetched}")
+                  subprocess.run(["git", "-C", str(src), "checkout", "-q", "--detach", VST3_REV], check=True)
+                  subprocess.run(
+                      ["git", "-C", str(src), "submodule", "update", "--init", "--depth", "1", "--jobs=4", *VST3_SUBMODULES],
+                      check=True,
+                  )
+                  cmake_cmd = [
+                      "cmake", "-S", str(src), "-B", str(bld),
+                      "-DCMAKE_BUILD_TYPE=Release",
+                      "-DSMTG_ENABLE_VSTGUI_SUPPORT=OFF",
+                      "-DSMTG_ENABLE_VST3_PLUGIN_EXAMPLES=OFF",
+                      "-DSMTG_ENABLE_VST3_HOSTING_EXAMPLES=OFF",
+                      "-DSMTG_RUN_VST_VALIDATOR=OFF",
+                  ]
+                  if shutil.which("ninja"):
+                      cmake_cmd[5:5] = ["-G", "Ninja"]
+                  subprocess.run(cmake_cmd, check=True)
+                  subprocess.run(
+                      ["cmake", "--build", str(bld), "--config", "Release", "--target", "validator", "--parallel", "4"],
+                      check=True,
+                  )
+                  matches = sorted(p for p in (bld / "bin").rglob("validator") if p.is_file())
+                  if len(matches) != 1:
+                      raise RuntimeError(f"Expected 1 built validator under {bld / 'bin'}, found {matches}")
+                  shutil.copy2(matches[0], vst3_bin)
+              vst3_bin.chmod(vst3_bin.stat().st_mode | 0o755)
+
+          if not ready(pv_bin):
+              url = f"https://github.com/Tracktion/pluginval/releases/download/{PLUGINVAL_TAG}/pluginval_macOS.zip"
+              with tempfile.TemporaryDirectory(prefix="pv-", ignore_cleanup_errors=True) as tmp:
+                  zip_path = Path(tmp) / "pluginval_macOS.zip"
+                  extract_dir = Path(tmp) / "extract"
+                  extract_dir.mkdir()
+                  subprocess.run(["curl", "--retry", "3", "-fsSL", "-o", str(zip_path), url], check=True)
+                  actual = hashlib.sha256(zip_path.read_bytes()).hexdigest()
+                  if actual != PLUGINVAL_MACOS_SHA256:
+                      raise RuntimeError(f"SHA-256 mismatch for {url}: expected {PLUGINVAL_MACOS_SHA256}, got {actual}")
+                  subprocess.run(["ditto", "-x", "-k", str(zip_path), str(extract_dir)], check=True)
+                  apps = sorted(p for p in extract_dir.rglob("pluginval.app") if p.is_dir())
+                  if not apps:
+                      raise RuntimeError(f"pluginval.app not found inside {url}")
+                  target_app = dest / "pluginval.app"
+                  if target_app.exists():
+                      shutil.rmtree(target_app)
+                  shutil.copytree(apps[0], target_app, symlinks=True)
+              if not pv_bin.is_file():
+                  raise RuntimeError(f"pluginval executable missing inside {dest / 'pluginval.app'}")
+              pv_bin.chmod(pv_bin.stat().st_mode | 0o755)
+
+          for name, path in (("CLAP_VALIDATOR", clap_bin), ("VST3_VALIDATOR", vst3_bin), ("PLUGINVAL", pv_bin)):
+              if not ready(path):
+                  raise RuntimeError(f"{name} is missing or not executable: {path}")
+              with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fh:
+                  fh.write(f"{name}={path}\n")
+              print(f"Ready: {name}={path}", flush=True)
+          PY
+      - name: Validate installed CLAP and VST3 bundles (clap-validator, vst3validator, pluginval)
+        shell: bash
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import shlex
+          import subprocess
+          import sys
+          import tempfile
+          from pathlib import Path
+
+          clap_bundle = Path("/Library/Audio/Plug-Ins/CLAP/KONTRA.clap")
+          vst3_bundle = Path("/Library/Audio/Plug-Ins/VST3/KONTRA.vst3")
+          for bundle in (clap_bundle, vst3_bundle):
+              if not bundle.exists():
+                  raise SystemExit(f"Missing installed plugin bundle to validate: {bundle}")
+
+          def require_tool(env_name: str) -> str:
+              raw = (os.environ.get(env_name) or "").strip()
+              path = Path(raw) if raw else None
+              if not path or not path.is_file() or not os.access(path, os.X_OK):
+                  raise SystemExit(f"{env_name} is missing or not executable: {raw!r}")
+              return str(path)
+
+          clap_val = require_tool("CLAP_VALIDATOR")
+          vst3_val = require_tool("VST3_VALIDATOR")
+          pluginval = require_tool("PLUGINVAL")
+
+          failed: list[str] = []
+
+          def run_cmd(label: str, cmd: list[str]) -> int:
+              print(f"::group::{label}", flush=True)
+              print(f"+ {shlex.join(cmd)}", flush=True)
+              try:
+                  return subprocess.run(cmd, check=False).returncode
+              finally:
+                  print("::endgroup::", flush=True)
+
+          rc = run_cmd("clap-validator KONTRA.clap", [clap_val, "validate", str(clap_bundle)])
+          if rc != 0:
+              print(f"::error::clap-validator failed (exit {rc})", file=sys.stderr, flush=True)
+              failed.append("clap-validator")
+
+          rc = run_cmd("vst3validator KONTRA.vst3", [vst3_val, str(vst3_bundle)])
+          if rc != 0:
+              print(f"::error::vst3validator failed (exit {rc})", file=sys.stderr, flush=True)
+              failed.append("vst3validator")
+
+          with tempfile.TemporaryDirectory(prefix="pv-report-", ignore_cleanup_errors=True) as report_tmp:
+              report_dir = Path(report_tmp)
+              pv_cmd = [
+                  pluginval,
+                  "--strictness-level", "5",
+                  "--validate-in-process",
+                  "--timeout-ms", "120000",
+                  "--skip-gui-tests",
+                  "--output-dir", str(report_dir),
+                  "--validate", str(vst3_bundle),
+              ]
+              rc = run_cmd("pluginval KONTRA.vst3", pv_cmd)
+              report_files = sorted(p for p in report_dir.rglob("*") if p.is_file())
+              lines: list[str] = []
+              for rf in report_files:
+                  text = rf.read_text(encoding="utf-8", errors="replace")
+                  if text.strip():
+                      lines.extend(text.splitlines())
+              completed = [ln.strip() for ln in lines if "Completed tests in" in ln]
+              has_success = any(ln.strip() == "SUCCESS" for ln in lines)
+              errors = [ln.strip() for ln in lines if ln.strip() == "FAILED" or ln.strip().startswith("!!! Test")]
+              print(
+                  f"[pluginval report] files={[rf.name for rf in report_files]} "
+                  f"completed_suites={len(completed)} success={has_success}",
+                  flush=True,
+              )
+              for ln in completed:
+                  print(f"  {ln}", flush=True)
+              for ln in errors[:20]:
+                  print(f"  [error] {ln}", flush=True)
+              if rc != 0:
+                  print(f"::error::pluginval failed (exit {rc})", file=sys.stderr, flush=True)
+                  failed.append("pluginval")
+              elif not report_files or not lines:
+                  print("::error::pluginval produced no non-empty report file (fail-closed)", file=sys.stderr, flush=True)
+                  failed.append("pluginval-empty-report")
+              elif not completed or errors or not has_success:
+                  print("::error::pluginval report did not confirm passing suites and SUCCESS (fail-closed)", file=sys.stderr, flush=True)
+                  failed.append("pluginval-report-failed")
+
+          if failed:
+              raise SystemExit(f"Format validation failed: {', '.join(failed)}")
+          PY
 
   publish:
     needs: [verify, freeze-release, validate-pc, validate-macos]
