@@ -3,6 +3,7 @@
 //! Where the bytes are is the format's job ([`ir::Sample`]).
 
 use std::collections::HashMap;
+#[cfg(test)]
 use std::fs::File;
 use std::io;
 use std::ops::Range;
@@ -19,7 +20,7 @@ use symphonia::core::io::MediaSourceStream;
 use symphonia::default::codecs::{FlacDecoder, MpaDecoder, VorbisDecoder};
 use symphonia::default::formats::{FlacReader, MpaReader, OggReader};
 
-use crate::codec::{ByteRegion, ByteTransform, SampleCodecRegistry};
+use crate::codec::{ByteRegion, ByteTransform, FilePool, SampleCodecRegistry};
 use crate::sniff::{Layout, Pcm, parse_mp3_header, sniff};
 use crate::store::MAX_PAGES;
 use crate::{Encoding, PAGE_FRAMES, SampleFmt, Source};
@@ -77,49 +78,56 @@ pub fn header(sample: &ir::Sample) -> io::Result<(u8, u64, u32)> {
     Ok((o.fmt.channels, o.frames, o.rate))
 }
 
-/// The files an instrument's samples live in, each opened once: a monolith
-/// or bank holds thousands of samples, and each opening its own handle
-/// opened the file thousands of times per load and kept as many open.
-pub struct Files(HashMap<PathBuf, Arc<File>>);
+/// The files an instrument's samples live in, deduplicated by path and backed
+/// by the process-wide bounded [`FilePool`]: monoliths share one handle while
+/// loose-file instruments never exhaust low OS file-descriptor limits (such as
+/// macOS `AUHostingService`'s 256-FD soft limit).
+pub struct Files {
+    paths: HashMap<PathBuf, Arc<Path>>,
+    verified: Mutex<HashMap<Arc<Path>, u64>>,
+}
 
 impl Files {
-    /// Opens each of `paths` once; one that fails is opened again, and its
-    /// error reported, by the sample that asks for it.
+    /// Interns each unique path in `paths` without eagerly opening OS handles.
     pub fn new<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Self {
-        let mut files = HashMap::new();
+        let mut interned = HashMap::new();
         for path in paths {
-            if !files.contains_key(path)
-                && let Ok(file) = random_access(path)
-            {
-                files.insert(path.to_path_buf(), Arc::new(file));
+            if !interned.contains_key(path) {
+                interned.insert(path.to_path_buf(), Arc::from(path));
             }
         }
-        Self(files)
+        Self {
+            paths: interned,
+            verified: Mutex::new(HashMap::new()),
+        }
     }
 
-    /// [`open`], reading through the file's shared handle. Safe from
+    /// [`open`], reading through the file's pooled handle. Safe from
     /// several loader threads at once.
     ///
     /// # Errors
     /// As [`open`].
     pub fn open(&self, sample: &ir::Sample) -> io::Result<(Arc<dyn Source>, SampleFmt)> {
-        let file = match self.0.get(&sample.file) {
-            Some(file) => Arc::clone(file),
-            None => Arc::new(random_access(&sample.file)?),
+        let path = self
+            .paths
+            .get(&sample.file)
+            .cloned()
+            .unwrap_or_else(|| Arc::from(sample.file.as_path()));
+        let cached_len = {
+            let guard = self.verified.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.get(&path).copied()
         };
-        opened_in(sample, file).map(|o| (o.source, o.fmt))
+        let file_len = match cached_len {
+            Some(len) => len,
+            None => {
+                let (_file, len) = FilePool::global().open_fresh(&path, true)?;
+                let mut guard = self.verified.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.insert(Arc::clone(&path), len);
+                len
+            }
+        };
+        opened_pooled(sample, path, file_len).map(|o| (o.source, o.fmt))
     }
-}
-
-/// Opens `path` for a preload's short, scattered reads.
-fn random_access(path: &Path) -> io::Result<File> {
-    let file = File::open(path)?;
-    // Preloads read short, scattered ranges: no read-ahead until the
-    // preload is in ([`Region::loaded`]). With it the kernel read 7.3 GB
-    // from disk to pin 3.0 GB of David And Goliath's heads; without, 3.1 GB.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    let _ = rustix::fs::fadvise(&file, 0, None, rustix::fs::Advice::Random);
-    Ok(file)
 }
 
 /// The whole of `sample` as stereo frames, and its rate; for short files
@@ -154,19 +162,21 @@ struct Opened {
 }
 
 fn opened(sample: &ir::Sample) -> io::Result<Opened> {
-    opened_in(sample, Arc::new(random_access(&sample.file)?))
+    let path: Arc<Path> = Arc::from(sample.file.as_path());
+    let (_file, file_len) = FilePool::global().open_fresh(&path, true)?;
+    opened_pooled(sample, path, file_len)
 }
 
-fn opened_in(sample: &ir::Sample, file: Arc<File>) -> io::Result<Opened> {
+fn opened_pooled(sample: &ir::Sample, path: Arc<Path>, file_len: u64) -> io::Result<Opened> {
     let len = match sample.len {
         Some(len) => len,
-        None => file.metadata()?.len().saturating_sub(sample.offset),
+        None => file_len.saturating_sub(sample.offset),
     };
     let transform: Option<Arc<dyn ByteTransform>> = sample
         .keystream
         .clone()
         .map(|k| Arc::new(k) as Arc<dyn ByteTransform>);
-    let region = ByteRegion::new(file, sample.offset, len, transform);
+    let region = ByteRegion::pooled(path, sample.offset, len, transform);
     let size = region.len();
     let layout = match sample.raw {
         Some(ir::RawPcm::I16Le) => Layout::Pcm {
