@@ -1,23 +1,26 @@
-//! A part's `Play` stage on `Plane::Stage`: `Keyswitches`, `Macros`, `Envelope`, `Filter`,
-//! `Effects`, `Zones`, and `Info` modules on `Plane::Panel` separated by crisp 1 px seams, with
-//! vertical left `ui::rail` param-box rails beside `Plane::Well` curves and a `Plane::Well`
-//! zones canvas.
+//! A part's `Play` stage on `Plane::Stage`: left-packed `Macros` and wrapping `Articulations`
+//! pills, a 2-column `Sound` card (compact `Amp Envelope` with horizontal `A H D S R` fields beside
+//! `Filter & Amp`), an ordered `Signal Chain` (`GROUP → BUS → MAIN [+]`) backed by the searchable
+//! `ui::effect_picker`, and a 1-line `Mapping` summary.
 
 use std::collections::BTreeSet;
 
-use kontra_design::ui::{self, ParamKind, Plane, PressTone, SwitchKind, TextSize, TextTone};
+use kontra_design::ui::{
+    self, EffectKind, ParamKind, PickerState, Plane, PressTone, SwitchKind, TextSize, TextTone,
+};
 use kontra_design::{
-    CONTROL, HAIR, Icon, KnobSize, SPACE, ZoneBox, a11y_role, mapping_grid, note_name, part_color,
+    CONTROL, Icon, KnobSize, SPACE, TIGHT, ZoneBox, a11y_role, activated, note_name, part_color,
     pointer_local, sound_graph,
 };
-use kontra_protocol::edit::{EditOp, EditScope, EditorRack};
+use kontra_protocol::edit::{
+    EditOp, EditScope, EditorEffectSlot, EditorPillar, EditorRack, EditorSnapshot,
+};
 use morf::prelude::*;
-use morf_kit::container::strip_nowrap;
-use morf_kit::{AxisScale, ScalarValue, Taper, Tokens, Tone, dot};
+use morf_kit::container::{group, strip, strip_nowrap};
+use morf_kit::{AxisScale, Face, ScalarValue, Taper, Tokens, Tone, Type, dot, label};
 
-use super::editor::{columns, grid};
 use super::part::articulations;
-use super::{Action, Part, View};
+use super::{Action, Part, PartTab, View};
 
 /// A group's sound as the engine plays it.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -73,11 +76,302 @@ pub enum Param {
     Gain(usize),
 }
 
-/// Graph height: the five boxes of the envelope's rail, each with its hairline.
-const GRAPH: f32 = (CONTROL + HAIR) * 5.;
+/// Compact graph height (`4 * CONTROL = 96 px`) so curves stay legible without a black void.
+const GRAPH: f32 = CONTROL * 4.0;
+/// Maximum number of machined dials in the Macros deck; additional macros fall back to bars.
+const DIALS: usize = 8;
+/// Maximum slots per rack before `+` disables cleanly.
+const MAX_FX_SLOTS: u8 = 8;
+/// Floor in dB for Sustain level readout / drag.
+const SUSTAIN_FLOOR_DB: f64 = -60.0;
+/// Opacity of a disabled `+` button when all 8 slots are occupied.
+const DISABLED_OPACITY: f32 = 0.42;
 
 const ENVELOPE: usize = 0;
 const RESPONSE: usize = 1;
+
+const PASS_OPTIONS: [(&str, Pass); 7] = [
+    ("Low-pass", Pass::Low),
+    ("High-pass", Pass::High),
+    ("Band-pass", Pass::Band),
+    ("Notch", Pass::Notch),
+    ("Bell", Pass::Peak),
+    ("Low shelf", Pass::LowShelf),
+    ("High shelf", Pass::HighShelf),
+];
+
+/// Fallback catalog when `EditorSnapshot::available_effects` is empty.
+const DEFAULT_PLAY_EFFECTS: [EffectKind<'static>; 24] = [
+    EffectKind {
+        name: "LP Filter",
+        family: "Filter",
+    },
+    EffectKind {
+        name: "HP Filter",
+        family: "Filter",
+    },
+    EffectKind {
+        name: "BP Filter",
+        family: "Filter",
+    },
+    EffectKind {
+        name: "Formant",
+        family: "Filter",
+    },
+    EffectKind {
+        name: "Solid EQ",
+        family: "EQ",
+    },
+    EffectKind {
+        name: "Console EQ",
+        family: "EQ",
+    },
+    EffectKind {
+        name: "Compressor",
+        family: "Dynamics",
+    },
+    EffectKind {
+        name: "Multiband Comp",
+        family: "Dynamics",
+    },
+    EffectKind {
+        name: "Limiter",
+        family: "Dynamics",
+    },
+    EffectKind {
+        name: "Transient",
+        family: "Dynamics",
+    },
+    EffectKind {
+        name: "Gate",
+        family: "Dynamics",
+    },
+    EffectKind {
+        name: "Tape Saturator",
+        family: "Saturation",
+    },
+    EffectKind {
+        name: "Tube Amp",
+        family: "Saturation",
+    },
+    EffectKind {
+        name: "Overdrive",
+        family: "Saturation",
+    },
+    EffectKind {
+        name: "Clipper",
+        family: "Saturation",
+    },
+    EffectKind {
+        name: "Lo-Fi",
+        family: "Saturation",
+    },
+    EffectKind {
+        name: "Chorus",
+        family: "Modulation",
+    },
+    EffectKind {
+        name: "Phaser",
+        family: "Modulation",
+    },
+    EffectKind {
+        name: "Flanger",
+        family: "Modulation",
+    },
+    EffectKind {
+        name: "Tremolo",
+        family: "Modulation",
+    },
+    EffectKind {
+        name: "Delay",
+        family: "Space",
+    },
+    EffectKind {
+        name: "Convolution Reverb",
+        family: "Space",
+    },
+    EffectKind {
+        name: "Gain",
+        family: "Utility",
+    },
+    EffectKind {
+        name: "Stereo Modeler",
+        family: "Utility",
+    },
+];
+
+/// Which stage in the ordered Signal Chain the `+` picker targets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PlayFxStage {
+    #[default]
+    Group,
+    Bus,
+    Main,
+}
+
+impl PlayFxStage {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Group => "Group",
+            Self::Bus => "Bus",
+            Self::Main => "Main",
+        }
+    }
+}
+
+/// Per-part transient state for the Play stage, kept in `ui.local`.
+#[derive(Default)]
+struct PlayUiState {
+    picker: PickerState,
+    picker_stage: PlayFxStage,
+    selected_fx: Option<(EditorRack, u8)>,
+    manage_articulations: bool,
+}
+
+/// Geist Mono glyph for signal arrows (`→` is only bundled in Geist Mono).
+fn mono(t: &Tokens, s: &str) -> El {
+    label(t, s)
+        .ty(Type::Caption)
+        .face(Face::Mono)
+        .tone(Tone::Dim)
+        .el()
+        .lines(1)
+        .shrink(0)
+}
+
+fn effect_family(name: &str) -> &'static str {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("filter")
+        || lower.contains("formant")
+        || lower.contains("wah")
+        || lower.contains("comb")
+        || lower.contains("ladder")
+        || lower.contains("spectral")
+        || lower.starts_with("lp ")
+        || lower.starts_with("hp ")
+        || lower.starts_with("bp ")
+    {
+        "Filter"
+    } else if lower.contains("eq") || lower.contains("shelf") || lower.contains("channel strip") {
+        "EQ"
+    } else if lower.contains("comp")
+        || lower.contains("limit")
+        || lower.contains("gate")
+        || lower.contains("transient")
+    {
+        "Dynamics"
+    } else if lower.contains("sat")
+        || lower.contains("tube")
+        || lower.contains("amp")
+        || lower.contains("overdrive")
+        || lower.contains("drive")
+        || lower.contains("fuzz")
+        || lower.contains("clip")
+        || lower.contains("shaper")
+        || lower.contains("lo-fi")
+        || lower.contains("crush")
+        || lower.contains("cabinet")
+        || lower.contains("preamp")
+        || lower.contains("chainsaw")
+    {
+        "Saturation"
+    } else if lower.contains("chorus")
+        || lower.contains("flang")
+        || lower.contains("phas")
+        || lower.contains("vibrato")
+        || lower.contains("tremolo")
+        || lower.contains("rotary")
+        || lower.contains("ring mod")
+        || lower.contains("detune")
+        || lower.contains("beat")
+        || lower.contains("reverse")
+        || lower.contains("pitch stretch")
+    {
+        "Modulation"
+    } else if lower.contains("reverb")
+        || lower.contains("delay")
+        || lower.contains("convolution")
+        || lower.contains("echo")
+    {
+        "Space"
+    } else {
+        "Utility"
+    }
+}
+
+fn effect_catalog(snap: Option<&EditorSnapshot>) -> Vec<EffectKind<'_>> {
+    if let Some(ed) = snap
+        && !ed.available_effects.is_empty()
+    {
+        return ed
+            .available_effects
+            .iter()
+            .map(|name| EffectKind {
+                name: name.as_str(),
+                family: effect_family(name),
+            })
+            .collect();
+    }
+    DEFAULT_PLAY_EFFECTS.to_vec()
+}
+
+fn sustain_to_db(linear: f64) -> f64 {
+    if linear <= 1e-3 {
+        SUSTAIN_FLOOR_DB
+    } else {
+        (20.0 * linear.log10()).clamp(SUSTAIN_FLOOR_DB, 0.0)
+    }
+}
+
+fn db_to_sustain(db: f64) -> f64 {
+    if db <= SUSTAIN_FLOOR_DB + 0.05 {
+        0.0
+    } else {
+        10.0_f64.powf(db.clamp(SUSTAIN_FLOOR_DB, 0.0) / 20.0)
+    }
+}
+
+fn format_sustain_db(db: f64) -> String {
+    if db <= SUSTAIN_FLOOR_DB + 0.05 {
+        "-\u{221e} dB".to_owned()
+    } else {
+        format!("{db:.1} dB")
+    }
+}
+
+fn format_pan(pan: f64) -> String {
+    let pct = (pan * 100.0).round() as i32;
+    if pct.abs() <= 1 {
+        "C".to_owned()
+    } else if pct < 0 {
+        format!("L{}", -pct)
+    } else {
+        format!("R{pct}")
+    }
+}
+
+fn is_level_param(name: &str, readout: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    readout.trim().ends_with("dB")
+        && (lower.contains("vol")
+            || lower.contains("level")
+            || lower.contains("output")
+            || lower.contains("thresh")
+            || lower.contains("ceil")
+            || lower.contains("input")
+            || lower.contains("sustain"))
+}
+
+fn is_spoken_param(name: &str, readout: &str) -> bool {
+    if name.rsplit(' ').next() == Some("Q") {
+        return true;
+    }
+    let unit = readout.trim_start_matches(|c: char| !c.is_alphabetic() && c != '\u{b0}');
+    matches!(
+        unit,
+        "ms" | "s" | "Hz" | "kHz" | "st" | "ct" | "x" | "\u{b0}"
+    )
+}
 
 impl Param {
     fn slot(self, s: &mut Sound) -> Option<&mut f64> {
@@ -107,7 +401,6 @@ impl Param {
         }
     }
 
-    /// What a rail beside the graph calls it: the stages by their letter, the rest in full.
     fn shown(self) -> &'static str {
         match self {
             Self::Attack => "A",
@@ -115,13 +408,15 @@ impl Param {
             Self::Decay => "D",
             Self::Sustain => "S",
             Self::Release => "R",
-            Self::Hz(_) | Self::Q(_) | Self::Gain(_) => self.label(),
+            Self::Hz(_) => "Cutoff",
+            Self::Q(_) => "Reso",
+            Self::Gain(_) => "Gain",
         }
     }
 
     fn text(self, v: f64) -> String {
         match self {
-            Self::Sustain => format!("{:.0}%", v * 100.),
+            Self::Sustain => format_sustain_db(sustain_to_db(v)),
             Self::Hz(_) if v >= 1000. => format!("{:.2} kHz", v / 1000.),
             Self::Hz(_) => format!("{v:.0} Hz"),
             Self::Q(_) => format!("{v:.2}"),
@@ -280,19 +575,15 @@ fn sound_macro_tx_id(part: usize, macro_idx: usize) -> u64 {
     ((part as u64 + 1) << 48) | (21u64 << 32) | ((macro_idx as u64) & 0xFFFF)
 }
 
-/// The most macros that get a machined dial; the rest are bars.
-const DIALS: usize = 8;
-
-fn dial_row(t: &Tokens, dials: impl IntoIterator<Item = El>) -> El {
-    let shares = dials
-        .into_iter()
-        .map(|d| row![d].justify(Justify::Center).flex(1.0).min_w(0));
-    row(shares)
-        .align(Align::Center)
-        .pad((t.space.s, t.space.s))
-        .shrink(0)
+fn fx_param_tx_id(part: usize, slot: u8, param: u16) -> u64 {
+    ((part as u64 + 1) << 48) | (22u64 << 32) | (u64::from(slot) << 16) | u64::from(param)
 }
 
+fn group_mix_tx_id(part: usize, group: usize) -> u64 {
+    ((part as u64 + 1) << 48) | (23u64 << 32) | ((group as u64) & 0xFFFF)
+}
+
+/// Left-packed performance macros deck (only rendered when non-empty).
 fn macro_performance_deck(
     ui: &mut Ui,
     t: &Tokens,
@@ -342,195 +633,635 @@ fn macro_performance_deck(
             });
         }
     }
-    let mut rows = vec![ui::head(
-        t,
-        Plane::Panel,
-        ui::text(t, "Macros", TextSize::Caption, TextTone::Secondary),
-        row([]),
-    )];
-    let mut dial_rows = Vec::new();
-    let mut dials = dials.into_iter().peekable();
-    while dials.peek().is_some() {
-        dial_rows.push(dial_row(t, dials.by_ref().take(DIALS / 2)));
-    }
-    if !dial_rows.is_empty() {
-        rows.push(col(dial_rows).align(Align::Stretch).shrink(0));
+    let mut parts_body: Vec<El> = Vec::new();
+    if !dials.is_empty() {
+        parts_body.push(
+            strip(t, dials)
+                .justify(Justify::Start)
+                .pad((SPACE, SPACE))
+                .shrink(0),
+        );
     }
     if !bars.is_empty() {
-        rows.push(grid(t, bars, 2));
+        parts_body.push(ui::fields(t, CONTROL * 6.0, bars));
     }
-    Some(ui::region(t, Plane::Panel, ui::down(t, rows)))
+    let count = ui::num(t, format!("{}", macros.len()), "00");
+    Some(ui::section(t, "Macros", count, ui::down(t, parts_body)))
 }
 
-/// The effects this group plays through, and quick inserts.
-fn effects_panel(
+/// Clean horizontal pill strip of keyswitches/articulations (with an optional Manage toggle for
+/// drag-reorder and default-keyswitch assignment).
+fn articulation_strip(
+    ui: &mut Ui,
+    t: &Tokens,
+    p: &mut Part,
+    n: usize,
+    v: &mut View,
+    state: &mut PlayUiState,
+    out: &mut Vec<Action>,
+) -> Option<El> {
+    if p.articulations.is_empty() {
+        return None;
+    }
+    let manage = ui::switch(
+        ui,
+        t,
+        format!("part-{n}-play-art-manage"),
+        SwitchKind::Plain,
+        "Manage",
+        &mut state.manage_articulations,
+        true,
+    );
+    if state.manage_articulations {
+        return Some(ui::down(
+            t,
+            [
+                ui::head(
+                    t,
+                    Plane::Panel,
+                    ui::text(t, "Articulations", TextSize::Body, TextTone::Primary),
+                    manage.el,
+                ),
+                articulations(ui, t, p, n, v, out),
+            ],
+        ));
+    }
+
+    let mut picked = None;
+    let mut pills: Vec<El> = Vec::with_capacity(p.articulations.len());
+    for (a, (name, key)) in p.articulations.iter().enumerate() {
+        let id = format!("part-{n}-art-{a}");
+        let selected = a == p.articulation;
+        if activated(ui, &id) {
+            picked = Some(a);
+        }
+        let mut inner = vec![ui::text(
+            t,
+            name,
+            TextSize::Caption,
+            if selected {
+                TextTone::Primary
+            } else {
+                TextTone::Secondary
+            },
+        )];
+        if !v.keys_hidden
+            && let Some(ks) = key
+        {
+            inner.push(ui::num(t, note_name(*ks), "C#-2"));
+        }
+        let pill_body = strip_nowrap(t, inner).pad((SPACE, 0.0)).h(CONTROL);
+        let plane = if selected {
+            Plane::Control
+        } else {
+            Plane::Well
+        };
+        let pill = ui::region(t, plane, pill_body)
+            .shrink(0)
+            .cursor(Cursor::Pointer)
+            .control(A11y::new(name.as_str(), "button"))
+            .tip(name.clone())
+            .id(&id);
+        pills.push(if selected { ui::framed(t, pill) } else { pill });
+    }
+    if let Some(a) = picked {
+        p.articulation = a;
+        out.push(Action::Articulation(n, a));
+    }
+
+    let pill_strip = col([ui::fields(t, CONTROL * 6.0, pills)])
+        .align(Align::Stretch)
+        .max_h(CONTROL * 3.0)
+        .scroll_y()
+        .id(format!("part-{n}-articulations-list"));
+    let count = ui::num(t, format!("{}", p.articulations.len()), "00");
+    Some(ui::section(
+        t,
+        "Articulations",
+        strip_nowrap(t, [count, manage.el]),
+        pill_strip,
+    ))
+}
+
+/// Ordered Signal Chain: `GROUP [chips...] → BUS (<name>) [chips...] → MAIN [chips...] [+]`
+/// backed by `ui::effect_picker`. Tracks effects strictly by `(rack, slot)` (never dedupes by kind)
+/// and disables `+` when all 8 slots of the target stage are full.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn signal_chain_section(
     ui: &mut Ui,
     t: &Tokens,
     p: &Part,
     s: &Sound,
     n: usize,
     g: usize,
+    state: &mut PlayUiState,
     out: &mut Vec<Action>,
-) -> El {
-    let cell = |kind: &str, rack: &str, bypassed: bool| {
-        strip_nowrap(
-            t,
-            [
-                dot(
-                    t,
-                    if bypassed {
-                        Tone::Hairline
-                    } else {
-                        Tone::Success
-                    },
-                ),
-                ui::text(
-                    t,
-                    kind,
-                    TextSize::Caption,
-                    if bypassed {
-                        TextTone::Secondary
-                    } else {
-                        TextTone::Primary
-                    },
-                ),
-                spacer(),
-                ui::text(t, rack, TextSize::Caption, TextTone::Secondary).shrink(0),
-            ],
-        )
-        .pad((SPACE, 0.))
-    };
-    let mut cells: Vec<El> = Vec::new();
-    let mut next_slot: u8 = 0;
-    let mut seen: BTreeSet<(&str, &str)> = BTreeSet::new();
-    for fx in p.editor.iter().flat_map(|ed| &ed.effects) {
-        if fx.empty || fx.kind.is_empty() {
-            continue;
-        }
-        let rack = match fx.rack {
-            EditorRack::Group(of) if of == g => {
-                next_slot = next_slot.max(fx.slot.saturating_add(1));
-                "Group"
-            }
-            EditorRack::Group(_) => continue,
-            EditorRack::Inserts => "Insert",
-            EditorRack::Sends => "Send",
-            EditorRack::Main => "Main",
-            EditorRack::Bus(_) => "Bus",
-        };
-        if seen.insert((fx.kind.as_str(), rack)) {
-            cells.push(cell(&fx.kind, rack, fx.bypassed));
-        }
-    }
-    if cells.is_empty() {
-        next_slot = u8::try_from(s.effects.len()).unwrap_or(u8::MAX);
-        cells.extend(s.effects.iter().map(|kind| cell(kind, "Group", false)));
-    }
+) -> (El, El) {
+    let part_u8 = u8::try_from(n).unwrap_or(0);
+    let bus_idx = p
+        .editor
+        .as_ref()
+        .and_then(|ed| ed.groups.iter().find(|grp| grp.index == g))
+        .map_or(0, |grp| grp.bus);
+    let bus_name = p
+        .editor
+        .as_ref()
+        .and_then(|ed| ed.buses.iter().find(|b| b.index == bus_idx))
+        .map_or("Main", |b| b.name.as_str());
 
-    let scope = EditScope::Group {
-        part: u8::try_from(n).unwrap_or(0),
-        group: g,
+    // Collect effects by stage WITHOUT deduping by kind: each `(rack, slot)` is distinct.
+    let mut group_fx: Vec<&EditorEffectSlot> = Vec::new();
+    let mut bus_fx: Vec<&EditorEffectSlot> = Vec::new();
+    let mut main_fx: Vec<&EditorEffectSlot> = Vec::new();
+    if let Some(ed) = p.editor.as_ref() {
+        for fx in &ed.effects {
+            if fx.empty || fx.kind.is_empty() {
+                continue;
+            }
+            match fx.rack {
+                EditorRack::Group(of) if of == g => group_fx.push(fx),
+                EditorRack::Bus(of) if of == bus_idx => bus_fx.push(fx),
+                EditorRack::Inserts | EditorRack::Sends | EditorRack::Main => main_fx.push(fx),
+                EditorRack::Group(_) | EditorRack::Bus(_) => {}
+            }
+        }
+    }
+    group_fx.sort_by_key(|fx| fx.slot);
+    bus_fx.sort_by_key(|fx| fx.slot);
+    main_fx.sort_by_key(|fx| fx.slot);
+
+    let fallback_group_fx: Vec<&str> = if p.editor.is_none() {
+        s.effects.iter().map(String::as_str).collect()
+    } else {
+        Vec::new()
     };
-    let quick = [
-        ("filter", "+ Filter", "LP Filter"),
-        ("eq", "+ EQ", "Solid EQ"),
-        ("reverb", "+ Reverb", "Convolution Reverb"),
-    ]
-    .map(|(slug, name, kind)| {
+
+    // Determine target rack, scope, and first free slot in `0..8` for the `+` button.
+    let (target_rack, target_scope) = match state.picker_stage {
+        PlayFxStage::Group => (
+            EditorRack::Group(g),
+            EditScope::Group {
+                part: part_u8,
+                group: g,
+            },
+        ),
+        PlayFxStage::Bus => (
+            EditorRack::Bus(bus_idx),
+            EditScope::Rack {
+                part: part_u8,
+                rack: EditorRack::Bus(bus_idx),
+            },
+        ),
+        PlayFxStage::Main => (
+            EditorRack::Main,
+            EditScope::Rack {
+                part: part_u8,
+                rack: EditorRack::Main,
+            },
+        ),
+    };
+    let occupied_slots: BTreeSet<u8> = match state.picker_stage {
+        PlayFxStage::Group => {
+            if p.editor.is_some() {
+                group_fx.iter().map(|fx| fx.slot).collect()
+            } else {
+                (0..u8::try_from(fallback_group_fx.len()).unwrap_or(MAX_FX_SLOTS)).collect()
+            }
+        }
+        PlayFxStage::Bus => bus_fx.iter().map(|fx| fx.slot).collect(),
+        PlayFxStage::Main => main_fx
+            .iter()
+            .filter(|fx| fx.rack == EditorRack::Main)
+            .map(|fx| fx.slot)
+            .collect(),
+    };
+    let next_free_slot: Option<u8> = (0..MAX_FX_SLOTS).find(|s| !occupied_slots.contains(s));
+    let can_add = next_free_slot.is_some();
+
+    let add_id = format!("part-{n}-play-fx-add");
+    let add_el = if can_add {
         let btn = ui::press(
             ui,
             t,
-            format!("part-{n}-stage-add-fx-{slug}"),
-            None,
-            name,
-            PressTone::Quiet,
+            &add_id,
+            Some(Icon::Plus),
+            &format!("Add effect to {}", state.picker_stage.label()),
+            PressTone::Primary,
         );
         if btn.changed {
+            state.picker.show();
+        }
+        btn.el
+    } else {
+        let mut dummy = false;
+        ui::switch(ui, t, &add_id, SwitchKind::Plain, "+", &mut dummy, false)
+            .el
+            .opacity(DISABLED_OPACITY)
+            .tip(format!(
+                "All {MAX_FX_SLOTS} slots in {} are full — remove an effect to add another",
+                state.picker_stage.label()
+            ))
+    };
+
+    let catalog = effect_catalog(p.editor.as_ref());
+    let (picker_el, picked_idx) = ui::effect_picker(ui, t, &add_id, &mut state.picker, &catalog);
+    if let (Some(idx), Some(slot)) = (picked_idx, next_free_slot)
+        && let Some(kind) = catalog.get(idx)
+    {
+        out.push(Action::Edit {
+            part: n,
+            tx_id: 0,
+            op: EditOp::InsertEffect {
+                scope: target_scope,
+                slot,
+                effect_kind: kind.name.to_owned(),
+            },
+        });
+        state.selected_fx = Some((target_rack, slot));
+    }
+
+    // Build one ordered stage block: clickable stage badge + its active effect chips.
+    let mut stage_block = |stage: PlayFxStage,
+                           title: String,
+                           slug: &str,
+                           fx_slots: &[&EditorEffectSlot],
+                           fallback: &[&str]| {
+        let stage_id = format!("part-{n}-play-stage-{slug}");
+        let active_stage = state.picker_stage == stage;
+        if activated(ui, &stage_id) {
+            state.picker_stage = stage;
+        }
+        let stage_lbl = ui::region(
+            t,
+            if active_stage {
+                Plane::Control
+            } else {
+                Plane::Panel
+            },
+            row![ui::text(
+                t,
+                &title,
+                TextSize::Caption,
+                if active_stage {
+                    TextTone::Primary
+                } else {
+                    TextTone::Secondary
+                }
+            )]
+            .align(Align::Center)
+            .pad((SPACE, 0.0))
+            .h(CONTROL),
+        )
+        .shrink(0)
+        .cursor(Cursor::Pointer)
+        .control(A11y::new(format!("Target {title} stage"), "button"))
+        .tip(format!("Click to target {title} when clicking +"))
+        .id(&stage_id);
+        let stage_lbl = if active_stage {
+            ui::framed(t, stage_lbl)
+        } else {
+            stage_lbl
+        };
+
+        let mut items = vec![stage_lbl];
+        for fx in fx_slots {
+            let chip_id = format!("part-{n}-play-fx-{slug}-{}", fx.slot);
+            let is_sel = state.selected_fx == Some((fx.rack, fx.slot));
+            if activated(ui, &chip_id) {
+                state.selected_fx = if is_sel {
+                    None
+                } else {
+                    Some((fx.rack, fx.slot))
+                };
+            }
+            let chip_inner = strip_nowrap(
+                t,
+                [
+                    dot(
+                        t,
+                        if fx.bypassed {
+                            Tone::Hairline
+                        } else {
+                            Tone::Success
+                        },
+                    ),
+                    ui::text(
+                        t,
+                        &fx.kind,
+                        TextSize::Caption,
+                        if fx.bypassed {
+                            TextTone::Secondary
+                        } else {
+                            TextTone::Primary
+                        },
+                    ),
+                ],
+            )
+            .pad((SPACE, 0.0))
+            .h(CONTROL);
+            let chip = ui::region(
+                t,
+                if is_sel { Plane::Control } else { Plane::Well },
+                chip_inner,
+            )
+            .shrink(0)
+            .cursor(Cursor::Pointer)
+            .control(A11y::new(
+                format!("{} slot {}", fx.kind, fx.slot + 1),
+                "button",
+            ))
+            .tip(format!(
+                "Slot {}: {} — click to inspect",
+                fx.slot + 1,
+                fx.kind
+            ))
+            .id(&chip_id);
+            items.push(if is_sel { ui::framed(t, chip) } else { chip });
+        }
+        if fx_slots.is_empty() && !fallback.is_empty() {
+            for (slot_i, kind_name) in fallback.iter().enumerate() {
+                let chip_id = format!("part-{n}-play-fx-{slug}-{slot_i}");
+                let chip = ui::region(
+                    t,
+                    Plane::Well,
+                    strip_nowrap(
+                        t,
+                        [
+                            dot(t, Tone::Success),
+                            ui::text(t, *kind_name, TextSize::Caption, TextTone::Primary),
+                        ],
+                    )
+                    .pad((SPACE, 0.0))
+                    .h(CONTROL),
+                )
+                .shrink(0)
+                .id(&chip_id);
+                items.push(chip);
+            }
+        }
+        if fx_slots.is_empty() && fallback.is_empty() {
+            items.push(
+                ui::text(t, "Empty", TextSize::Caption, TextTone::Secondary)
+                    .pad((TIGHT, 0.0))
+                    .shrink(0),
+            );
+        }
+        strip(t, items).justify(Justify::Start)
+    };
+
+    let group_lane = stage_block(
+        PlayFxStage::Group,
+        "GROUP".to_owned(),
+        "grp",
+        &group_fx,
+        &fallback_group_fx,
+    );
+    let bus_lane = stage_block(
+        PlayFxStage::Bus,
+        format!("BUS ({bus_name})"),
+        "bus",
+        &bus_fx,
+        &[],
+    );
+    let main_lane = stage_block(PlayFxStage::Main, "MAIN".to_owned(), "main", &main_fx, &[]);
+
+    let flow_row = strip(
+        t,
+        [
+            group_lane,
+            mono(t, "→"),
+            bus_lane,
+            mono(t, "→"),
+            main_lane,
+            add_el,
+        ],
+    )
+    .justify(Justify::Start)
+    .pad(SPACE);
+
+    let mut body_rows = vec![flow_row];
+
+    // If an active effect chip is selected, expand its compact inline parameter drawer.
+    if let Some((sel_rack, sel_slot)) = state.selected_fx
+        && let Some(fx) = p.editor.as_ref().and_then(|ed| {
+            ed.effects
+                .iter()
+                .find(|e| e.rack == sel_rack && e.slot == sel_slot && !e.empty)
+        })
+    {
+        let fx_scope = match fx.rack {
+            EditorRack::Group(grp) => EditScope::Group {
+                part: part_u8,
+                group: grp,
+            },
+            other => EditScope::Rack {
+                part: part_u8,
+                rack: other,
+            },
+        };
+        let mut bypassed = fx.bypassed;
+        let byp = ui::switch(
+            ui,
+            t,
+            format!("part-{n}-play-fx-sel-byp"),
+            SwitchKind::Plain,
+            if fx.bypassed { "Bypassed" } else { "Active" },
+            &mut bypassed,
+            true,
+        );
+        if byp.changed {
             out.push(Action::Edit {
                 part: n,
                 tx_id: 0,
-                op: EditOp::InsertEffect {
-                    scope,
-                    slot: next_slot.min(7),
-                    effect_kind: kind.to_owned(),
+                op: EditOp::SetEffectBypass {
+                    scope: fx_scope,
+                    slot: fx.slot,
+                    bypassed,
                 },
             });
         }
-        btn.el
-    });
-    let head = ui::head(
-        t,
-        Plane::Panel,
-        ui::text(t, "Effects", TextSize::Caption, TextTone::Secondary),
-        ui::across(t, quick),
-    );
-    let mut sections = vec![head];
-    if !cells.is_empty() {
-        sections.push(grid(t, cells, 3));
+        let rem = ui::press(
+            ui,
+            t,
+            format!("part-{n}-play-fx-sel-remove"),
+            Some(Icon::Close),
+            "Remove effect",
+            PressTone::Danger,
+        );
+        if rem.changed {
+            out.push(Action::Edit {
+                part: n,
+                tx_id: 0,
+                op: EditOp::RemoveEffect {
+                    scope: fx_scope,
+                    slot: fx.slot,
+                },
+            });
+            state.selected_fx = None;
+        }
+        let rack_tag = match fx.rack {
+            EditorRack::Group(_) => "Group",
+            EditorRack::Bus(_) => bus_name,
+            EditorRack::Inserts | EditorRack::Sends | EditorRack::Main => "Main",
+        };
+        let drawer_head = ui::head(
+            t,
+            Plane::Panel,
+            strip_nowrap(
+                t,
+                [
+                    ui::text(t, &fx.kind, TextSize::Body, TextTone::Primary),
+                    ui::text(
+                        t,
+                        format!("{rack_tag} · Slot {}", fx.slot + 1),
+                        TextSize::Caption,
+                        TextTone::Secondary,
+                    ),
+                ],
+            ),
+            ui::across(t, [byp.el, rem.el]),
+        );
+        let drawer_body = if fx.params.is_empty() {
+            row![ui::text(
+                t,
+                "No inline parameters \u{2014} open Edit / FX for full controls",
+                TextSize::Caption,
+                TextTone::Secondary,
+            )]
+            .pad(SPACE)
+        } else {
+            let mut param_cells = Vec::with_capacity(fx.params.len());
+            for pm in &fx.params {
+                let readout = if pm.display.is_empty() {
+                    format!("{:.0}%", pm.norm * 100.0)
+                } else {
+                    pm.display.clone()
+                };
+                let shown = readout.clone();
+                let mut val = f64::from(pm.norm);
+                let kind = if is_level_param(&pm.name, &readout) {
+                    ParamKind::Level
+                } else if is_spoken_param(&pm.name, &readout) {
+                    ParamKind::Box
+                } else {
+                    ParamKind::Bar
+                };
+                let resp = {
+                    let mut sv = ScalarValue::new(
+                        format!("part-{n}-play-fx-s-{}-p-{}", fx.slot, pm.id),
+                        &mut val,
+                        0.0..=1.0,
+                    )
+                    .label(pm.name.clone())
+                    .default(f64::from(pm.default_norm))
+                    .format_with(move |_| shown.clone())
+                    .no_parse();
+                    ui::param(ui, t, kind, &mut sv, None)
+                };
+                if resp.changed {
+                    out.push(Action::Edit {
+                        part: n,
+                        tx_id: fx_param_tx_id(n, fx.slot, pm.id),
+                        op: EditOp::SetEffectParam {
+                            scope: fx_scope,
+                            slot: fx.slot,
+                            param: pm.id,
+                            value: val as f32,
+                        },
+                    });
+                }
+                param_cells.push(resp.el);
+            }
+            ui::fields(t, CONTROL * 6.0, param_cells)
+        };
+        body_rows.push(ui::down(t, [drawer_head, drawer_body]));
     }
-    ui::region(t, Plane::Panel, ui::down(t, sections))
+
+    let stage_hint = ui::text(
+        t,
+        format!("Adding to {}", state.picker_stage.label()),
+        TextSize::Caption,
+        TextTone::Secondary,
+    );
+    let section = ui::section(t, "Signal Chain", stage_hint, ui::down(t, body_rows));
+    (section, picker_el)
 }
 
 pub(super) fn view(ui: &mut Ui, p: &mut Part, n: usize, v: &mut View, out: &mut Vec<Action>) -> El {
     let t = kontra_design::kit();
-    let keys = (!p.articulations.is_empty()).then(|| articulations(ui, &t, p, n, v, out));
-    let macros = macro_performance_deck(ui, &t, p, n, out);
-    let perform: Vec<El> = keys.into_iter().chain(macros).collect();
+    let state_id = format!("part-{n}-play-ui-state");
+    let mut state = std::mem::take(ui.local::<PlayUiState>(state_id.as_str()));
+
     let mut bands: Vec<El> = Vec::new();
-    if !perform.is_empty() {
-        bands.push(columns(&t, perform));
+    let mut overlays: Vec<El> = Vec::new();
+
+    // 1. Performance Macros (only if non-empty) + Articulations pill strip (only if non-empty)
+    if let Some(macros) = macro_performance_deck(ui, &t, p, n, out) {
+        bands.push(macros);
     }
+    if let Some(arts) = articulation_strip(ui, &t, p, n, v, &mut state, out) {
+        bands.push(arts);
+    }
+
+    // 2. Sound card + Ordered Signal Chain + 1-line Mapping Summary
     if !p.sounds.is_empty() {
-        bands.extend(group_sound(ui, &t, p, n, v, out));
+        let (sound_bands, fx_picker_el) = group_sound(ui, &t, p, n, v, &mut state, out);
+        bands.extend(sound_bands);
+        overlays.push(fx_picker_el);
     }
+
+    // 3. Compact Info facts (only if non-empty)
     if !p.info.is_empty() {
-        let facts = p
+        let facts: Vec<El> = p
             .info
             .iter()
             .map(|(name, value)| {
-                strip_nowrap(
+                ui::region(
                     &t,
-                    [
-                        ui::text(&t, name, TextSize::Caption, TextTone::Secondary).shrink(0),
-                        spacer(),
-                        ui::text(&t, value, TextSize::Caption, TextTone::Secondary)
-                            .tip(value.clone()),
-                    ],
+                    Plane::Well,
+                    strip_nowrap(
+                        &t,
+                        [
+                            ui::text(&t, name, TextSize::Caption, TextTone::Secondary).shrink(0),
+                            spacer(),
+                            ui::text(&t, value, TextSize::Caption, TextTone::Primary)
+                                .tip(value.clone()),
+                        ],
+                    )
+                    .pad((SPACE, 0.0))
+                    .h(CONTROL),
                 )
-                .pad((SPACE, 0.0))
-                .h(CONTROL)
             })
             .collect();
-        let info_panel = ui::region(
+        bands.push(ui::section(
             &t,
-            Plane::Panel,
-            ui::down(
-                &t,
-                [
-                    ui::head(
-                        &t,
-                        Plane::Panel,
-                        ui::text(&t, "Info", TextSize::Caption, TextTone::Secondary),
-                        row([]),
-                    ),
-                    grid(&t, facts, 2),
-                ],
-            ),
-        );
-        bands.push(info_panel);
+            "Info",
+            row([]),
+            ui::fields(&t, CONTROL * 18.0, facts),
+        ));
     }
-    ui::region(&t, Plane::Stage, ui::down(&t, bands)).w(Len::Pct(100.))
+
+    *ui.local::<PlayUiState>(state_id.as_str()) = state;
+
+    let stage = ui::region(&t, Plane::Stage, group(&t, bands).pad(SPACE)).w(Len::Pct(100.));
+    if overlays.is_empty() {
+        stage
+    } else {
+        stack([stage].into_iter().chain(overlays)).w(Len::Pct(100.))
+    }
 }
 
-/// The picked group's envelope, filter, effects and zones.
+/// The picked group's Sound card (Envelope + Filter & Amp), Signal Chain, and 1-line Mapping bar.
+#[allow(clippy::too_many_lines)]
 fn group_sound(
     ui: &mut Ui,
     t: &Tokens,
     p: &mut Part,
     n: usize,
     v: &mut View,
+    state: &mut PlayUiState,
     out: &mut Vec<Action>,
-) -> Vec<El> {
+) -> (Vec<El>, El) {
     let count = p.sounds.len();
     let g = v.sound_group.min(count - 1);
     let prev = ui::press(
@@ -557,6 +1288,7 @@ fn group_sound(
         g
     };
     v.sound_group = g;
+
     let mut is_all = !v.sound_one;
     let all = ui::switch(
         ui,
@@ -585,37 +1317,74 @@ fn group_sound(
         .get(g)
         .cloned()
         .unwrap_or_else(|| format!("Group {}", g + 1));
-    let group_line = ui::head(
-        t,
-        Plane::Panel,
+
+    let group_end = if count > 1 {
         strip_nowrap(
             t,
             [
                 prev.el,
                 ui::num(t, format!("{}/{count}", g + 1), "00/00"),
                 next.el,
-                ui::text(t, name, TextSize::Body, TextTone::Primary),
+                ui::text(t, &name, TextSize::Caption, TextTone::Secondary),
+                ui::across(
+                    t,
+                    [
+                        all.el.tip("Edits set every group"),
+                        one.el.tip("Edits set this group alone"),
+                    ],
+                ),
             ],
-        ),
-        ui::across(
-            t,
-            [
-                all.el.tip("Edits set every group"),
-                one.el.tip("Edits set this group alone"),
-            ],
-        ),
-    );
+        )
+    } else {
+        ui::text(t, &name, TextSize::Caption, TextTone::Secondary)
+    };
 
     let mut edits = Vec::new();
+    let mut pass_edit: Option<(usize, Pass)> = None;
     let tint = part_color(g);
     let sound = p.sounds.get(g).cloned().unwrap_or_default();
-    let envelope = envelope_panel(ui, t, &sound, n, v, tint, &mut edits);
-    let mut graphs = vec![envelope];
-    if !sound.filters.is_empty() {
-        graphs.push(response_panel(ui, t, &sound, n, v, tint, &mut edits));
-    }
-    let effects = effects_panel(ui, t, p, &sound, n, g, out);
+
+    let env_col = envelope_column(ui, t, &sound, n, v, tint, &mut edits);
+    let filter_amp_col = filter_and_amp_column(
+        ui,
+        t,
+        p,
+        &sound,
+        n,
+        g,
+        v,
+        tint,
+        &mut edits,
+        &mut pass_edit,
+        out,
+    );
+
+    let sound_body = strip(
+        t,
+        [
+            env_col.grow(1.0).shrink(1.0).basis(CONTROL * 16.0).min_w(0),
+            filter_amp_col
+                .grow(1.0)
+                .shrink(1.0)
+                .basis(CONTROL * 16.0)
+                .min_w(0),
+        ],
+    )
+    .align(Align::Stretch)
+    .pad(SPACE);
+    let sound_card = ui::section(t, "Sound", group_end, sound_body);
+
+    let (signal_chain, picker_el) = signal_chain_section(ui, t, p, &sound, n, g, state, out);
+
+    // Apply Sound curve/param edits across target group range.
     let range = if v.sound_one { g..g + 1 } else { 0..count };
+    if let Some((fi, new_pass)) = pass_edit {
+        for target in range.clone() {
+            if let Some(f) = p.sounds.get_mut(target).and_then(|s| s.filters.get_mut(fi)) {
+                f.pass = new_pass;
+            }
+        }
+    }
     for (param, value) in edits {
         for target in range.clone() {
             if let Some(slot) = p.sounds.get_mut(target).and_then(|s| param.slot(s)) {
@@ -630,25 +1399,8 @@ fn group_sound(
         });
     }
 
-    let (note, map) = zones(ui, p, g, tint);
-    let zones_panel = ui::region(
-        t,
-        Plane::Panel,
-        ui::down(
-            t,
-            [
-                ui::head(
-                    t,
-                    Plane::Panel,
-                    ui::text(t, "Zones", TextSize::Caption, TextTone::Secondary),
-                    ui::num(t, note, "000  C-2-G8"),
-                ),
-                ui::region(t, Plane::Well, map),
-            ],
-        ),
-    );
-
-    vec![group_line, columns(t, graphs), effects, zones_panel]
+    let mapping_bar = mapping_summary_bar(ui, t, p, n, g, v);
+    (vec![sound_card, signal_chain, mapping_bar], picker_el)
 }
 
 fn drag(
@@ -730,131 +1482,66 @@ fn curve_graph(
     .tip(hint.to_owned())
 }
 
-/// The vertical left rail of `ParamKind::Box` controls for `cells`, edits pushed to `edits`.
-fn param_boxes(
+fn envelope_param_cell(
     ui: &mut Ui,
     t: &Tokens,
     prefix: &str,
-    cells: Vec<(Param, f64)>,
+    p: Param,
+    v: f64,
     edits: &mut Vec<(Param, f64)>,
-) -> (f32, El) {
-    let named = cells.iter().any(|(p, _)| p.shown().len() > 1);
-    let boxes: Vec<El> = cells
-        .into_iter()
-        .map(|(p, v)| {
-            let id = format!("{prefix}-{}", p.label());
-            let (shown, full) = (p.shown(), p.label());
-            match p {
-                Param::Sustain => {
-                    let mut val = v;
-                    let r = ui::param(
-                        ui,
-                        t,
-                        ParamKind::Box,
-                        &mut ScalarValue::new(id, &mut val, 0.0..=1.0)
-                            .label(shown)
-                            .description(full)
-                            .default(1.0)
-                            .format_with(move |x| p.text(x))
-                            .parse(|s| leading_number(s).map(|n| n / 100.0))
-                            .widest_text("100%"),
-                        None,
-                    );
-                    if r.changed {
-                        edits.push((p, val));
-                    }
-                    r.el
-                }
-                Param::Gain(_) => {
-                    let mut val = v;
-                    let r = ui::param(
-                        ui,
-                        t,
-                        ParamKind::Box,
-                        &mut ScalarValue::new(id, &mut val, -24.0..=18.0)
-                            .label(shown)
-                            .description(full)
-                            .default(0.0)
-                            .unit(" dB")
-                            .format_with(move |x| p.text(x))
-                            .widest_text("-24.0 dB"),
-                        None,
-                    );
-                    if r.changed {
-                        edits.push((p, val));
-                    }
-                    r.el
-                }
-                Param::Q(_) => {
-                    let mut val = v;
-                    let r = ui::param(
-                        ui,
-                        t,
-                        ParamKind::Box,
-                        &mut ScalarValue::new(id, &mut val, 0.3..=30.0)
-                            .label(shown)
-                            .description(full)
-                            .default(0.7)
-                            .taper(Taper::Log)
-                            .format_with(move |x| p.text(x))
-                            .widest_text("30.00"),
-                        None,
-                    );
-                    if r.changed {
-                        edits.push((p, val));
-                    }
-                    r.el
-                }
-                Param::Hz(_) => {
-                    let mut val = v;
-                    let r = ui::param(
-                        ui,
-                        t,
-                        ParamKind::Box,
-                        &mut ScalarValue::new(id, &mut val, 20.0..=20_000.0)
-                            .label(shown)
-                            .description(full)
-                            .default(1000.0)
-                            .taper(Taper::Log)
-                            .format_with(move |x| p.text(x))
-                            .parse(leading_number)
-                            .widest_text("20.00 kHz"),
-                        None,
-                    );
-                    if r.changed {
-                        edits.push((p, val));
-                    }
-                    r.el
-                }
-                Param::Attack | Param::Hold | Param::Decay | Param::Release => {
-                    let mut ms = v * 1000.0;
-                    let r = ui::param(
-                        ui,
-                        t,
-                        ParamKind::Box,
-                        &mut ScalarValue::new(id, &mut ms, 0.0..=10_000.0)
-                            .label(shown)
-                            .description(full)
-                            .default(0.0)
-                            .taper(Taper::CubeRoot)
-                            .format_with(move |m| p.text(m / 1000.0))
-                            .parse(leading_number)
-                            .widest_text("10.00 s"),
-                        None,
-                    );
-                    if r.changed {
-                        edits.push((p, ms / 1000.0));
-                    }
-                    r.el
-                }
+) -> El {
+    let id = format!("{prefix}-{}", p.label());
+    let (shown, full) = (p.shown(), p.label());
+    match p {
+        Param::Sustain => {
+            let mut db = sustain_to_db(v);
+            let r = ui::param(
+                ui,
+                t,
+                ParamKind::Level,
+                &mut ScalarValue::new(id, &mut db, SUSTAIN_FLOOR_DB..=0.0)
+                    .label(shown)
+                    .description(full)
+                    .default(0.0)
+                    .unit(" dB")
+                    .format(format_sustain_db)
+                    .parse(leading_number)
+                    .widest_text("-60.0 dB"),
+                None,
+            );
+            if r.changed {
+                edits.push((p, db_to_sustain(db)));
             }
-        })
-        .collect();
-    let width = if named { CONTROL * 6.0 } else { CONTROL * 4.5 };
-    (width, ui::down(t, boxes))
+            r.el
+        }
+        Param::Attack | Param::Hold | Param::Decay | Param::Release => {
+            let mut ms = v * 1000.0;
+            let r = ui::param(
+                ui,
+                t,
+                ParamKind::Box,
+                &mut ScalarValue::new(id, &mut ms, 0.0..=10_000.0)
+                    .label(shown)
+                    .description(full)
+                    .default(0.0)
+                    .taper(Taper::CubeRoot)
+                    .format_with(move |m| p.text(m / 1000.0))
+                    .parse(leading_number)
+                    .widest_text("10.00 s"),
+                None,
+            );
+            if r.changed {
+                edits.push((p, ms / 1000.0));
+            }
+            r.el
+        }
+        Param::Hz(_) | Param::Q(_) | Param::Gain(_) => row([]),
+    }
 }
 
-fn envelope_panel(
+/// Compact Amp Envelope plot (`Plane::Well`) with a single clean horizontal row of `A | H | D | S | R`
+/// fields (`ui::fields`) directly beneath it.
+fn envelope_column(
     ui: &mut Ui,
     t: &Tokens,
     s: &Sound,
@@ -864,11 +1551,15 @@ fn envelope_panel(
     edits: &mut Vec<(Param, f64)>,
 ) -> El {
     let Some(e) = s.envelope else {
-        return ui::head(
+        return ui::region(
             t,
             Plane::Panel,
-            ui::text(t, "Envelope", TextSize::Caption, TextTone::Secondary),
-            ui::text(t, "None", TextSize::Caption, TextTone::Secondary),
+            ui::head(
+                t,
+                Plane::Panel,
+                ui::text(t, "Amp Envelope", TextSize::Caption, TextTone::Secondary),
+                ui::text(t, "None", TextSize::Caption, TextTone::Secondary),
+            ),
         );
     };
     let id = format!("part-{n}-envelope");
@@ -885,8 +1576,8 @@ fn envelope_panel(
     let graph = curve_graph(
         ui,
         &id,
-        "Envelope",
-        "Drag a handle",
+        "Amp Envelope",
+        "Drag a handle to shape Attack, Hold, Decay, Sustain, or Release",
         &line_pts,
         &handles,
         focus,
@@ -895,92 +1586,289 @@ fn envelope_panel(
         &[],
         false,
     );
-    let cells = vec![
+    let cells = [
         (Param::Attack, e.attack),
         (Param::Hold, e.hold),
         (Param::Decay, e.decay),
         (Param::Sustain, e.sustain),
         (Param::Release, e.release),
-    ];
-    let (rail_w, rail_boxes) = param_boxes(ui, t, &id, cells, edits);
+    ]
+    .into_iter()
+    .map(|(p, val)| envelope_param_cell(ui, t, &id, p, val, edits))
+    .collect();
+
     let head = ui::head(
         t,
         Plane::Panel,
-        ui::text(t, "Envelope", TextSize::Caption, TextTone::Secondary),
+        ui::text(t, "Amp Envelope", TextSize::Caption, TextTone::Secondary),
         row([]),
     );
     ui::region(
         t,
         Plane::Panel,
-        ui::down(t, [head, ui::rail(t, rail_w, rail_boxes, graph)]),
+        ui::down(
+            t,
+            [
+                head,
+                ui::region(t, Plane::Well, graph),
+                ui::fields(t, CONTROL * 3.0, cells),
+            ],
+        ),
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn response_panel(
+/// Filter response curve (when present) + breathable `Filter & Amp` fields (`Cutoff`, `Resonance`,
+/// `Filter Type`, `Volume` as `Level`, `Pan` as `Bar`, `Tune` as `Box`).
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn filter_and_amp_column(
     ui: &mut Ui,
     t: &Tokens,
+    p: &mut Part,
     s: &Sound,
     n: usize,
+    g: usize,
     v: &mut View,
     tint: Color,
     edits: &mut Vec<(Param, f64)>,
+    pass_edit: &mut Option<(usize, Pass)>,
+    out: &mut Vec<Action>,
 ) -> El {
-    let id = format!("part-{n}-response");
-    let handles = response_handles(&s.filters);
-    if let Some((i, at, _)) = drag(ui, &id, RESPONSE, &handles, 0., v) {
-        edits.extend(response_edit(&s.filters, i, at));
+    let mut rows: Vec<El> = Vec::new();
+    let mut field_cells: Vec<El> = Vec::new();
+    let mut subtitle = String::new();
+
+    if !s.filters.is_empty() {
+        let id = format!("part-{n}-response");
+        let handles = response_handles(&s.filters);
+        if let Some((i, at, _)) = drag(ui, &id, RESPONSE, &handles, 0., v) {
+            edits.extend(response_edit(&s.filters, i, at));
+        }
+        let line_pts = response(&s.filters);
+        let focus = v
+            .sound_focus
+            .get(RESPONSE)
+            .copied()
+            .unwrap_or(0)
+            .min(s.filters.len().saturating_sub(1));
+        if let Some(f) = s.filters.get(focus) {
+            subtitle = if s.filters.len() > 1 {
+                format!("{} {}/{}", kind(f), focus + 1, s.filters.len())
+            } else {
+                kind(f)
+            };
+        }
+        let gx = [
+            AxisScale::AUDIO.place(100.) as f32,
+            AxisScale::AUDIO.place(1000.) as f32,
+            AxisScale::AUDIO.place(10_000.) as f32,
+        ];
+        let gy = [
+            LEVEL.place_in(-24.) as f32,
+            LEVEL.place_in(-12.) as f32,
+            LEVEL.place_in(0.) as f32,
+            LEVEL.place_in(12.) as f32,
+        ];
+        let graph = curve_graph(
+            ui,
+            &id,
+            "Filter",
+            "Drag a handle: across for frequency, up for gain or resonance",
+            &line_pts,
+            &handles,
+            focus,
+            tint,
+            &gx,
+            &gy,
+            true,
+        );
+        rows.push(ui::region(t, Plane::Well, graph));
+
+        if let Some(f) = s.filters.get(focus) {
+            let mut hz = f.hz;
+            let hz_r = ui::param(
+                ui,
+                t,
+                ParamKind::Box,
+                &mut ScalarValue::new(format!("{id}-Frequency"), &mut hz, 20.0..=20_000.0)
+                    .label("Cutoff")
+                    .description("Frequency")
+                    .default(1000.0)
+                    .taper(Taper::Log)
+                    .format_with(|x| Param::Hz(0).text(x))
+                    .parse(leading_number)
+                    .widest_text("20.00 kHz"),
+                None,
+            );
+            if hz_r.changed {
+                edits.push((Param::Hz(focus), hz));
+            }
+            field_cells.push(hz_r.el);
+
+            let mut q = f.q;
+            let q_r = ui::param(
+                ui,
+                t,
+                ParamKind::Box,
+                &mut ScalarValue::new(format!("{id}-Q"), &mut q, 0.3..=30.0)
+                    .label("Resonance")
+                    .description("Q")
+                    .default(0.7)
+                    .taper(Taper::Log)
+                    .format_with(|x| Param::Q(0).text(x))
+                    .widest_text("30.00"),
+                None,
+            );
+            if q_r.changed {
+                edits.push((Param::Q(focus), q));
+            }
+            field_cells.push(q_r.el);
+
+            if is_band(f) {
+                let mut db = f.gain_db;
+                let g_r = ui::param(
+                    ui,
+                    t,
+                    ParamKind::Bar,
+                    &mut ScalarValue::new(format!("{id}-Gain"), &mut db, -24.0..=18.0)
+                        .label("Gain")
+                        .description("Band Gain")
+                        .default(0.0)
+                        .bipolar(true)
+                        .unit(" dB")
+                        .format_with(|x| Param::Gain(0).text(x))
+                        .widest_text("-24.0 dB"),
+                    None,
+                );
+                if g_r.changed {
+                    edits.push((Param::Gain(focus), db));
+                }
+                field_cells.push(g_r.el);
+            }
+
+            let labels: Vec<&str> = PASS_OPTIONS.iter().map(|&(name, _)| name).collect();
+            let mut pass_idx = PASS_OPTIONS
+                .iter()
+                .position(|&(_, pass)| pass == f.pass)
+                .unwrap_or(0);
+            let pick = ui::pick(
+                ui,
+                t,
+                &format!("part-{n}-play-filter-type"),
+                "Filter Type",
+                &mut pass_idx,
+                &labels,
+            );
+            if pick.changed
+                && let Some(&(_, next_pass)) = PASS_OPTIONS.get(pass_idx)
+            {
+                *pass_edit = Some((focus, next_pass));
+            }
+            field_cells.push(pick.el);
+        }
     }
-    let line_pts = response(&s.filters);
-    let focus = v.sound_focus.get(RESPONSE).copied().unwrap_or(0);
-    let shown = match s.filters.get(focus) {
-        Some(f) if is_band(f) => vec![
-            (Param::Hz(focus), f.hz),
-            (Param::Gain(focus), f.gain_db),
-            (Param::Q(focus), f.q),
-        ],
-        Some(f) => vec![(Param::Hz(focus), f.hz), (Param::Q(focus), f.q)],
-        None => Vec::new(),
-    };
-    let what = s.filters.get(focus).map_or_else(String::new, |f| {
-        format!("{} {}/{}", kind(f), focus + 1, s.filters.len())
-    });
-    let gx = [
-        AxisScale::AUDIO.place(100.) as f32,
-        AxisScale::AUDIO.place(1000.) as f32,
-        AxisScale::AUDIO.place(10_000.) as f32,
-    ];
-    let gy = [
-        LEVEL.place_in(-24.) as f32,
-        LEVEL.place_in(-12.) as f32,
-        LEVEL.place_in(0.) as f32,
-        LEVEL.place_in(12.) as f32,
-    ];
-    let graph = curve_graph(
+
+    // Amp: Volume (`ParamKind::Level`), Pan (`ParamKind::Bar`), Tune (`ParamKind::Box`)
+    let group_mix = p
+        .editor
+        .as_ref()
+        .and_then(|ed| ed.groups.iter().find(|grp| grp.index == g))
+        .map(|grp| {
+            (
+                f64::from(grp.volume_db),
+                f64::from(grp.pan),
+                f64::from(grp.tune_semitones),
+            )
+        });
+    let (mut vol, mut pan, mut tune) = group_mix.unwrap_or((p.volume, p.pan, p.tune));
+
+    let vol_r = ui::param(
         ui,
-        &id,
-        "Filter",
-        "Drag a handle: across for frequency, up for gain or resonance",
-        &line_pts,
-        &handles,
-        focus,
-        tint,
-        &gx,
-        &gy,
-        true,
+        t,
+        ParamKind::Level,
+        &mut ScalarValue::new(format!("part-{n}-play-vol"), &mut vol, -60.0..=12.0)
+            .label("Volume")
+            .default(0.0)
+            .unit(" dB")
+            .format(|v| format!("{v:+.1} dB"))
+            .widest_text("-60.0 dB"),
+        None,
     );
-    let (rail_w, rail_boxes) = param_boxes(ui, t, &id, shown, edits);
+    let pan_r = ui::param(
+        ui,
+        t,
+        ParamKind::Bar,
+        &mut ScalarValue::new(format!("part-{n}-play-pan"), &mut pan, -1.0..=1.0)
+            .label("Pan")
+            .default(0.0)
+            .bipolar(true)
+            .format(format_pan)
+            .no_parse()
+            .widest_text("L100"),
+        None,
+    );
+    let tune_r = ui::param(
+        ui,
+        t,
+        ParamKind::Box,
+        &mut ScalarValue::new(format!("part-{n}-play-tune"), &mut tune, -24.0..=24.0)
+            .label("Tune")
+            .default(0.0)
+            .unit(" st")
+            .format(|v| format!("{v:+.1} st"))
+            .widest_text("-24.0 st"),
+        None,
+    );
+
+    if vol_r.changed || pan_r.changed || tune_r.changed {
+        if group_mix.is_some() {
+            if let Some(ed) = p.editor.as_mut()
+                && let Some(grp) = ed.groups.iter_mut().find(|grp| grp.index == g)
+            {
+                grp.volume_db = vol as f32;
+                grp.pan = pan as f32;
+                grp.tune_semitones = tune as f32;
+            }
+            out.push(Action::Edit {
+                part: n,
+                tx_id: group_mix_tx_id(n, g),
+                op: EditOp::SetGroupGainPanTune {
+                    group: g,
+                    volume_db: vol as f32,
+                    pan: pan as f32,
+                    tune_semitones: tune as f32,
+                },
+            });
+        } else {
+            if vol_r.changed {
+                p.volume = vol;
+                out.push(Action::Volume(n, vol));
+            }
+            if pan_r.changed {
+                p.pan = pan;
+                out.push(Action::Pan(n, pan));
+            }
+            if tune_r.changed {
+                p.tune = tune;
+                out.push(Action::Tune(n, tune));
+            }
+        }
+    }
+
+    let amp_cells = vec![vol_r.el, pan_r.el, tune_r.el];
+
     let head = ui::head(
         t,
         Plane::Panel,
-        ui::text(t, "Filter", TextSize::Caption, TextTone::Secondary),
-        ui::text(t, what, TextSize::Caption, TextTone::Secondary),
+        ui::text(t, "Filter & Amp", TextSize::Caption, TextTone::Secondary),
+        ui::text(t, subtitle, TextSize::Caption, TextTone::Secondary),
     );
-    ui::region(
-        t,
-        Plane::Panel,
-        ui::down(t, [head, ui::rail(t, rail_w, rail_boxes, graph)]),
-    )
+    let mut stack_rows = vec![head];
+    stack_rows.extend(rows);
+    if !field_cells.is_empty() {
+        stack_rows.push(ui::fields(t, CONTROL * 5.0, field_cells));
+    }
+    stack_rows.push(ui::fields(t, CONTROL * 5.0, amp_cells));
+    ui::region(t, Plane::Panel, ui::down(t, stack_rows))
 }
 
 fn kind(f: &Filter) -> String {
@@ -996,15 +1884,20 @@ fn kind(f: &Filter) -> String {
     format!("{pass} {}-pole", f.poles.max(1))
 }
 
-/// The group's key and velocity map, and the keys it spans.
-fn zones(ui: &mut Ui, p: &Part, g: usize, tint: Color) -> (String, El) {
+/// Compact 1-line Mapping / Zone summary (`24 zones · C2–C6 · 4 groups` + `Open Map` action).
+fn mapping_summary_bar(
+    ui: &mut Ui,
+    t: &Tokens,
+    p: &mut Part,
+    n: usize,
+    g: usize,
+    v: &mut View,
+) -> El {
     let boxes: Vec<ZoneBox> = if let Some(ed) = p.editor.as_ref()
         && !ed.zones.is_empty()
     {
-        let group_boxes: Vec<ZoneBox> = ed
-            .zones
+        ed.zones
             .iter()
-            .filter(|z| z.group == g)
             .map(|z| ZoneBox {
                 index: z.index,
                 key_lo: z.key_lo,
@@ -1012,26 +1905,11 @@ fn zones(ui: &mut Ui, p: &Part, g: usize, tint: Color) -> (String, El) {
                 vel_lo: z.vel_lo,
                 vel_hi: z.vel_hi,
             })
-            .collect();
-        if group_boxes.is_empty() {
-            ed.zones
-                .iter()
-                .map(|z| ZoneBox {
-                    index: z.index,
-                    key_lo: z.key_lo,
-                    key_hi: z.key_hi,
-                    vel_lo: z.vel_lo,
-                    vel_hi: z.vel_hi,
-                })
-                .collect()
-        } else {
-            group_boxes
-        }
+            .collect()
     } else {
         p.zones
             .iter()
             .enumerate()
-            .filter(|(_, z)| z.group == g)
             .map(|(i, z)| ZoneBox {
                 index: i,
                 key_lo: z.keys.0,
@@ -1041,21 +1919,55 @@ fn zones(ui: &mut Ui, p: &Part, g: usize, tint: Color) -> (String, El) {
             })
             .collect()
     };
-    let (map, _) = mapping_grid(
-        ui,
-        &format!("sound-zones-{g}"),
-        &boxes,
-        None,
-        tint,
-        CONTROL * 4.,
-    );
+
+    let group_count = p
+        .editor
+        .as_ref()
+        .map_or(p.groups.len(), |ed| ed.groups.len())
+        .max(p.sounds.len());
     let lo = boxes.iter().map(|b| b.key_lo).min();
     let hi = boxes.iter().map(|b| b.key_hi).max();
-    let note = lo.zip(hi).map_or_else(
-        || "0".to_owned(),
-        |(lo, hi)| format!("{}  {}-{}", boxes.len(), note_name(lo), note_name(hi)),
+    let range_text = lo.zip(hi).map_or_else(
+        || "No range".to_owned(),
+        |(lo, hi)| format!("{}\u{2013}{}", note_name(lo), note_name(hi)),
     );
-    (note, map)
+    let summary = format!(
+        "{} {} \u{b7} {range_text} \u{b7} {group_count} {}",
+        boxes.len(),
+        if boxes.len() == 1 { "zone" } else { "zones" },
+        if group_count == 1 { "group" } else { "groups" },
+    );
+
+    let open_map = ui::press(
+        ui,
+        t,
+        format!("part-{n}-play-open-map"),
+        None,
+        "Open Map",
+        PressTone::Quiet,
+    );
+    if open_map.changed {
+        p.tab = PartTab::Editor;
+        v.editor_selection.scope = EditScope::Group {
+            part: u8::try_from(n).unwrap_or(0),
+            group: g,
+        };
+        v.editor_selection.pillar = EditorPillar::Components;
+    }
+
+    ui::head(
+        t,
+        Plane::Panel,
+        strip_nowrap(
+            t,
+            [
+                ui::text(t, "Mapping", TextSize::Caption, TextTone::Secondary),
+                ui::text(t, summary, TextSize::Caption, TextTone::Primary),
+            ],
+        ),
+        open_map.el,
+    )
+    .id(format!("part-{n}-play-mapping-bar"))
 }
 
 #[cfg(test)]
@@ -1119,9 +2031,11 @@ mod tests {
     }
 
     #[test]
-    fn koda_performance_stage_renders_keyswitches_macros_and_quick_fx_insert() {
+    fn play_stage_renders_keyswitches_macros_and_searchable_effect_picker() {
         use kontra_protocol::edit::{EditorMacro, EditorSnapshot};
-        use morf::prelude::{Button, Buttons, Input, PointerInput, Size, Vec2};
+        use morf::prelude::{
+            Button, Buttons, Input, Key, KeyPress, Mods, PointerInput, Size, Vec2,
+        };
 
         let mut part = Part {
             name: "Dolce Strings".into(),
@@ -1166,11 +2080,12 @@ mod tests {
             ui.end_frame(el);
         }
 
-        // The rack's part header carries the name and mix; the stage does not repeat them.
+        // Old hardcoded quick-add buttons are gone; unified `+` button is live.
         assert!(ui.rect("part-0-stage-bar").is_none());
+        assert!(ui.rect("part-0-stage-add-fx-filter").is_none());
         assert!(ui.rect("part-0-art-1").is_some());
         assert!(ui.rect("part-0-stage-macro-0").is_some());
-        assert!(ui.rect("part-0-stage-add-fx-filter").is_some());
+        assert!(ui.rect("part-0-play-fx-add").is_some());
 
         // Clicking keyswitch 1 selects articulation 1
         let ks_rect = ui.rect("part-0-art-1").expect("keyswitch 1 rect");
@@ -1199,14 +2114,12 @@ mod tests {
         }
         assert!(
             ks_acts.contains(&Action::Articulation(0, 1)),
-            "clicking keyswitch card must emit Action::Articulation(0, 1)"
+            "clicking keyswitch pill must emit Action::Articulation(0, 1)"
         );
 
-        // Clicking + Filter emits real EditOp::InsertEffect
-        let fx_rect = ui
-            .rect("part-0-stage-add-fx-filter")
-            .expect("quick filter rect");
-        let fx_pt = Vec2::new(fx_rect.x + fx_rect.w * 0.5, fx_rect.y + fx_rect.h * 0.5);
+        // Clicking `+` opens the searchable effect picker, typing "reverb" + Enter emits InsertEffect
+        let add_rect = ui.rect("part-0-play-fx-add").expect("add fx button");
+        let add_pt = Vec2::new(add_rect.x + add_rect.w * 0.5, add_rect.y + add_rect.h * 0.5);
         let mut fx_acts = Vec::new();
         for (down, pressed, released) in [
             (Buttons::PRIMARY, Some(Button::Primary), None),
@@ -1215,7 +2128,7 @@ mod tests {
             ui.begin_frame(
                 Input {
                     pointer: PointerInput {
-                        pos: Some(fx_pt),
+                        pos: Some(add_pt),
                         down,
                         pressed,
                         released,
@@ -1229,16 +2142,35 @@ mod tests {
             let el = view(&mut ui, &mut part, 0, &mut v, &mut fx_acts);
             ui.end_frame(el);
         }
+        // Frame to settle popup + focus search entry, then type and press Enter
+        for input in [
+            Input::default(),
+            Input {
+                text: "reverb".into(),
+                ..Default::default()
+            },
+            Input {
+                keys: vec![KeyPress {
+                    key: Key::Enter,
+                    mods: Mods::default(),
+                }],
+                ..Default::default()
+            },
+        ] {
+            ui.begin_frame(input, size, 1.0 / 60.0);
+            let el = view(&mut ui, &mut part, 0, &mut v, &mut fx_acts);
+            ui.end_frame(el);
+        }
         assert!(
             fx_acts.iter().any(|a| matches!(
                 a,
                 Action::Edit {
                     part: 0,
-                    op: EditOp::InsertEffect { effect_kind, .. },
+                    op: EditOp::InsertEffect { effect_kind, slot: 0, .. },
                     ..
-                } if effect_kind == "LP Filter"
+                } if effect_kind.to_ascii_lowercase().contains("reverb")
             )),
-            "clicking + Filter must emit EditOp::InsertEffect"
+            "searchable effect picker must emit EditOp::InsertEffect for Reverb: {fx_acts:?}"
         );
     }
 }
