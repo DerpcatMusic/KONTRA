@@ -452,8 +452,13 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
     #[cfg(feature = "compat")]
     let mut origin: Option<(bool, Option<PathBuf>)> = None;
 
+    // A native file may leave slots out: numbers that repeat are no slots.
+    let mut slots: Vec<usize> = instrument.scripts.iter().map(|s| s.slot).collect();
+    slots.sort_unstable();
+    let numbered = slots.is_sorted_by(|a, b| a < b);
     for (n, script) in instrument.scripts.iter().enumerate() {
-        let (of, slot) = (instrument.script_places.get(n).copied()).unwrap_or((0, script.slot));
+        let own = if numbered { script.slot } else { n };
+        let (of, slot) = (instrument.script_places.get(n).copied()).unwrap_or((0, own));
         let place = (
             u8::try_from(of).unwrap_or(u8::MAX),
             u8::try_from(slot).unwrap_or(u8::MAX),

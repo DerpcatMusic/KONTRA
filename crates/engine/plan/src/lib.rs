@@ -1641,7 +1641,8 @@ impl Plan {
             return reader;
         };
         let place = (self.script_place(reader).0, slot);
-        (0..u8::MAX)
+        let count = u8::try_from(self.scripts.len()).unwrap_or(u8::MAX);
+        (0..count)
             .find(|&i| self.script_place(i) == place)
             .unwrap_or(u8::MAX)
     }

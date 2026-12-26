@@ -2133,6 +2133,39 @@ mod callbacks {
         level(&mut e, &[on(60)]);
         assert_eq!(e.last_message(), "5");
         assert_eq!((e.script_channel(0), e.script_channel(1)), (None, Some(5)));
+        let init = "on init
+            set_engine_par($ENGINE_PAR_MIDI_CHANNEL, 5, -1, $CURRENT_SCRIPT_SLOT, -1)
+        end on";
+        let e = placed(&[(0, 0, PASS_ON), (1, 2, init)], true);
+        assert_eq!((e.script_channel(0), e.script_channel(1)), (None, Some(5)));
+        // Slots that repeat are no slots (a file that left them out): places count.
+        let mut e = placed(&[(0, 0, PASS_ON), (0, 0, gate)], false);
+        level(&mut e, &[on(60)]);
+        assert_eq!(e.last_message(), "5");
+        assert_eq!((e.script_channel(0), e.script_channel(1)), (None, Some(5)));
+    }
+    #[test]
+    fn a_channel_gate_on_an_empty_slot_is_not_kept() {
+        let gate = "on note
+            set_engine_par($ENGINE_PAR_MIDI_CHANNEL, 5, -1, 1, -1)
+            message(get_engine_par($ENGINE_PAR_MIDI_CHANNEL, -1, 1, -1))
+        end on";
+        let mut e = placed(&[(0, 3, gate)], false);
+        level(&mut e, &[on(60)]);
+        assert_eq!(e.last_message(), "-1");
+        assert_eq!(e.script_channel(1), None);
+    }
+    /// From outside a script (a multi's script through the rack) a gate is
+    /// addressed by the script's place in the plan.
+    #[test]
+    fn the_rack_addresses_a_channel_gate_by_place() {
+        use kontra_engine::EnginePar;
+        let mut e = placed(&[(0, 0, PASS_ON), (1, 0, WHENCE)], true);
+        level(&mut e, &[on(60)]);
+        assert!(e.set_resolved_engine_par(EnginePar::MidiChannel, 5, -1, 1, -1));
+        assert_eq!((e.script_channel(0), e.script_channel(1)), (None, Some(5)));
+        let read = e.get_resolved_engine_par(EnginePar::MidiChannel, -1, 1, -1);
+        assert_eq!(read, Some(5));
     }
 
     /// `get_folder` returns prepared library, patch, factory, and resource-container
