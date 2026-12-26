@@ -1880,16 +1880,13 @@ fn phaser_stages_vec<const S: usize>(
             for (frame, (&a_l, &a_r)) in self.io.iter_mut().zip(self.al.iter().zip(self.ar)) {
                 let a = [a_l, a_r];
                 let mut inp = [
-                    frame[0].algebraic_add(self.fb.algebraic_mul(ys[last][0])),
-                    frame[1].algebraic_add(self.fb.algebraic_mul(ys[last][1])),
+                    frame[0] + self.fb * ys[last][0],
+                    frame[1] + self.fb * ys[last][1],
                 ];
                 for s in 0..S {
                     let mut out = [0.0f32; 2];
                     for ch in 0..2 {
-                        let raw = inp[ch]
-                            .algebraic_add(ys[s][ch])
-                            .algebraic_mul(a[ch])
-                            .algebraic_sub(xs[s][ch]);
+                        let raw = (inp[ch] + ys[s][ch]) * a[ch] - xs[s][ch];
                         out[ch] = if raw.abs() >= 1e-20 { raw } else { 0.0 };
                     }
                     xs[s] = inp;
