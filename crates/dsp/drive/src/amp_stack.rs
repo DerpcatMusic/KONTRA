@@ -108,11 +108,11 @@ fn circuit_spec(v: AmpVoicing) -> CircuitSpec {
             pre_mid_hz: 2200.0,
             pre_mid_q: 0.9,
             pre_mid_db: 2.2,
-            bright_hz: 2300.0,
+            bright_hz: 1900.0,
             bass_hz: 115.0,
             mid_q: 0.72,
-            treble_hz: 2100.0,
-            voice_eq: (460.0, 0.85, -2.8),
+            treble_hz: 1280.0,
+            voice_eq: (520.0, 1.1, -1.8),
             stages: 1,
             inter_hp_hz: 60.0,
             inter_lp_hz: 8000.0,
@@ -124,82 +124,82 @@ fn circuit_spec(v: AmpVoicing) -> CircuitSpec {
             fet_stage: false,
         },
         AmpVoicing::BritishHighGain => CircuitSpec {
-            pre_hp_hz: 62.0,
-            pre_mid_hz: 1450.0,
+            pre_hp_hz: 58.0,
+            pre_mid_hz: 1650.0,
             pre_mid_q: 0.95,
-            pre_mid_db: 1.8,
-            bright_hz: 920.0,
+            pre_mid_db: 1.6,
+            bright_hz: 880.0,
             bass_hz: 145.0,
             mid_q: 0.95,
-            treble_hz: 1900.0,
-            voice_eq: (720.0, 1.0, 2.2),
+            treble_hz: 1800.0,
+            voice_eq: (900.0, 1.2, 1.5),
             stages: 2,
-            inter_hp_hz: 115.0,
-            inter_lp_hz: 5400.0,
-            stage2_gain: 1.85,
+            inter_hp_hz: 90.0,
+            inter_lp_hz: 5600.0,
+            stage2_gain: 1.65,
             stage2_asym: 0.22,
             stage3_gain: 1.0,
-            sag_depth: 0.24,
+            sag_depth: 0.22,
             sub_clean_mix: 0.0,
             fet_stage: false,
         },
         AmpVoicing::ModernHighGain => CircuitSpec {
-            pre_hp_hz: 105.0,
+            pre_hp_hz: 90.0,
             pre_mid_hz: 1150.0,
             pre_mid_q: 1.0,
-            pre_mid_db: 2.5,
-            bright_hz: 2400.0,
+            pre_mid_db: 2.2,
+            bright_hz: 2200.0,
             bass_hz: 125.0,
             mid_q: 1.15,
-            treble_hz: 2400.0,
-            voice_eq: (340.0, 1.1, -2.0),
+            treble_hz: 2000.0,
+            voice_eq: (560.0, 1.25, -1.5),
             stages: 3,
-            inter_hp_hz: 150.0,
-            inter_lp_hz: 4900.0,
-            stage2_gain: 2.25,
-            stage2_asym: 0.30,
-            stage3_gain: 1.65,
+            inter_hp_hz: 90.0,
+            inter_lp_hz: 5200.0,
+            stage2_gain: 1.65,
+            stage2_asym: 0.24,
+            stage3_gain: 1.35,
             sag_depth: 0.20,
             sub_clean_mix: 0.0,
             fet_stage: false,
         },
         AmpVoicing::ClassACombo => CircuitSpec {
             pre_hp_hz: 42.0,
-            pre_mid_hz: 1850.0,
+            pre_mid_hz: 1650.0,
             pre_mid_q: 0.85,
-            pre_mid_db: 1.4,
-            bright_hz: 2200.0,
+            pre_mid_db: 1.2,
+            bright_hz: 2000.0,
             bass_hz: 135.0,
             mid_q: 0.85,
-            treble_hz: 2600.0,
-            voice_eq: (3100.0, 0.9, 2.4),
+            treble_hz: 1750.0,
+            voice_eq: (3100.0, 1.0, 1.5),
             stages: 2,
-            inter_hp_hz: 85.0,
+            inter_hp_hz: 75.0,
             inter_lp_hz: 6400.0,
-            stage2_gain: 1.45,
+            stage2_gain: 1.40,
             stage2_asym: 0.34,
             stage3_gain: 1.0,
-            sag_depth: 0.34,
+            sag_depth: 0.32,
             sub_clean_mix: 0.0,
             fet_stage: false,
         },
         AmpVoicing::LeadHighGain => CircuitSpec {
-            pre_hp_hz: 85.0,
+            pre_hp_hz: 82.0,
             pre_mid_hz: 1550.0,
             pre_mid_q: 1.1,
-            pre_mid_db: 3.0,
-            bright_hz: 1850.0,
+            pre_mid_db: 2.5,
+            bright_hz: 1800.0,
             bass_hz: 130.0,
             mid_q: 1.10,
-            treble_hz: 2100.0,
-            voice_eq: (1350.0, 1.15, 2.8),
+            treble_hz: 2000.0,
+            voice_eq: (1350.0, 1.2, 2.2),
             stages: 2,
-            inter_hp_hz: 125.0,
-            inter_lp_hz: 4400.0,
-            stage2_gain: 2.15,
-            stage2_asym: 0.26,
+            inter_hp_hz: 100.0,
+            inter_lp_hz: 4600.0,
+            stage2_gain: 1.80,
+            stage2_asym: 0.24,
             stage3_gain: 1.0,
-            sag_depth: 0.26,
+            sag_depth: 0.24,
             sub_clean_mix: 0.0,
             fet_stage: false,
         },
@@ -224,23 +224,23 @@ fn circuit_spec(v: AmpVoicing) -> CircuitSpec {
             fet_stage: false,
         },
         AmpVoicing::BassTube => CircuitSpec {
-            pre_hp_hz: 32.0,
-            pre_mid_hz: 240.0,
-            pre_mid_q: 0.85,
-            pre_mid_db: 1.2,
-            bright_hz: 1600.0,
-            bass_hz: 85.0,
+            pre_hp_hz: 40.0,
+            pre_mid_hz: 260.0,
+            pre_mid_q: 0.9,
+            pre_mid_db: 0.8,
+            bright_hz: 1500.0,
+            bass_hz: 90.0,
             mid_q: 0.80,
-            treble_hz: 2300.0,
-            voice_eq: (140.0, 0.85, 2.2),
+            treble_hz: 2200.0,
+            voice_eq: (110.0, 0.9, 1.4),
             stages: 2,
-            inter_hp_hz: 95.0,
-            inter_lp_hz: 4200.0,
-            stage2_gain: 1.55,
+            inter_hp_hz: 80.0,
+            inter_lp_hz: 4400.0,
+            stage2_gain: 1.45,
             stage2_asym: 0.20,
             stage3_gain: 1.0,
             sag_depth: 0.22,
-            sub_clean_mix: 0.35,
+            sub_clean_mix: 0.25,
             fet_stage: false,
         },
         AmpVoicing::BassInvader => CircuitSpec {
@@ -378,40 +378,47 @@ fn resolve_soft(s: &AmpStackSettings, preamp: f32, drive: f32) -> SoftStageCoeff
     let spec = circuit_spec(s.voicing);
     let g = preamp.clamp(0.0, 256.0);
     let d = drive.clamp(0.0, 24.0);
-    let (sat_gain, clean_mix, ceiling, asym, stage2_mult) = match s.voicing {
-        AmpVoicing::CleanCombo => (g, 0.0, 0.240, 0.05, 1.0),
+    let (total_gain, clean_mix, ceiling, asym, stage2_mult) = match s.voicing {
+        AmpVoicing::CleanCombo => (g * 1.04, 0.0, 0.236, 0.05, 1.0),
         AmpVoicing::BritishHighGain => {
             let (boost, c, a, s2) = if s.high_gain {
-                (22.0, 0.175, 0.14, 1.45)
+                (33.5, 0.160, 0.16, 1.35)
             } else {
-                (1.15, 0.265, 0.05, 0.85)
+                (1.06, 0.265, 0.05, 0.90)
             };
             (g * boost, 0.0, c, a, s2)
         }
         AmpVoicing::ModernHighGain => {
-            let boost = if s.high_gain { 2.4 } else { 1.0 } * if s.low_boost { 1.35 } else { 1.0 };
-            let s2 = if s.high_boost { 1.35 } else { 0.95 };
+            let boost = if s.high_gain { 2.75 } else { 1.0 } * if s.low_boost { 1.35 } else { 1.0 };
+            let s2 = if s.high_boost { 1.20 } else { 0.95 };
             (
-                g * boost,
+                g * boost * 1.30,
                 0.0,
-                0.400,
-                if s.high_boost { 0.18 } else { 0.06 },
+                0.530,
+                if s.high_boost { 0.16 } else { 0.05 },
                 s2,
             )
         }
-        AmpVoicing::ClassACombo => (g * 1.15, 0.0, 0.215, 0.14, 1.0 + 0.35 * d.min(1.0)),
+        AmpVoicing::ClassACombo => (g * 1.13, 0.0, 0.232, 0.14, 1.0 + 0.20 * d.min(1.0)),
         AmpVoicing::LeadHighGain => {
             let (boost, a, s2) = if s.high_gain {
-                (8.5, 0.18, 1.4)
+                (11.2, 0.18, 1.30)
             } else {
-                (1.2, 0.05, 0.85)
+                (1.14, 0.05, 0.90)
             };
-            (g * boost, 0.0, 0.56, a, s2)
+            (g * boost, 0.0, 0.68, a, s2)
         }
         AmpVoicing::BassTube => {
-            let drive_pre = 1.0 + 0.45 * (d - 0.35).max(0.0);
-            let ceiling = (0.72 - 0.42 * (d - 0.35).max(0.0)).max(0.32);
-            (g * drive_pre, 0.0, ceiling, 0.14, 1.0 + 0.4 * d.min(1.0))
+            let wet = (1.0 - spec.sub_clean_mix).max(0.25);
+            let drive_pre = 1.0 + 0.38 * (d - 0.5);
+            let ceiling = (0.84 - 0.88 * (d - 0.5).max(0.0)).max(0.34) / wet;
+            (
+                g * drive_pre * 0.94 / wet,
+                0.0,
+                ceiling,
+                0.12,
+                1.0 + 0.35 * d.min(1.0),
+            )
         }
         AmpVoicing::BassInvader => {
             let drive_pre = 1.15 + 0.65 * d.min(1.5);
@@ -429,14 +436,22 @@ fn resolve_soft(s: &AmpStackSettings, preamp: f32, drive: f32) -> SoftStageCoeff
         AmpVoicing::HardClipPedal => (g, 0.0, 0.025, 0.0, 1.0),
     };
     let c = ceiling.max(1e-3);
+    let stage2_gain = spec.stage2_gain * stage2_mult;
+    // Distribute small-signal gain across cascaded stages to keep linear calibration.
+    let cascade_div = match spec.stages {
+        3.. => stage2_gain * spec.stage3_gain,
+        2 => stage2_gain,
+        _ => 1.0,
+    }
+    .max(1e-3);
     SoftStageCoeffs {
-        sat_gain,
+        sat_gain: total_gain / cascade_div,
         clean_mix,
         ceiling: c,
         inv_ceiling: 1.0 / c,
         asym,
         stages: spec.stages,
-        stage2_gain: spec.stage2_gain * stage2_mult,
+        stage2_gain,
         stage2_asym: spec.stage2_asym,
         stage3_gain: spec.stage3_gain,
         sub_clean_mix: spec.sub_clean_mix,
@@ -495,7 +510,7 @@ impl InterstageState {
         };
         self.hp_a = pole(hp_hz);
         self.lp_a = pole(lp_hz);
-        self.sub_a = pole(120.0);
+        self.sub_a = pole(90.0);
     }
 
     fn reset(&mut self) {
@@ -642,59 +657,26 @@ impl AmpStack {
             AmpVoicing::BassInvader if s.low_boost => spec.pre_mid_db - 1.5,
             _ => spec.pre_mid_db,
         };
+        let br = |on: f32, off: f32| if s.bright { on } else { off };
         let bright_db = match s.voicing {
-            AmpVoicing::CleanCombo => {
-                if s.bright {
-                    3.5
-                } else {
-                    0.0
-                }
-            }
-            AmpVoicing::BritishHighGain => {
-                (if s.high_gain { 2.5 } else { 11.0 }) + if s.bright { 3.0 } else { 0.0 }
-            }
-            AmpVoicing::ModernHighGain => {
-                if s.bright {
-                    4.0
-                } else {
-                    -2.4
-                }
-            }
-            AmpVoicing::ClassACombo => {
-                if s.bright {
-                    4.8
-                } else {
-                    -1.8
-                }
-            }
-            AmpVoicing::LeadHighGain => {
-                if s.bright {
-                    7.2
-                } else {
-                    4.2
-                }
-            }
-            AmpVoicing::HardClipPedal => {
-                if s.bright {
-                    0.0
-                } else {
-                    -5.8
-                }
-            }
+            AmpVoicing::CleanCombo => br(4.2, 0.0),
+            AmpVoicing::BritishHighGain => (if s.high_gain { 2.5 } else { 12.8 }) + br(3.0, 0.0),
+            AmpVoicing::ModernHighGain => br(4.0, -2.4),
+            AmpVoicing::ClassACombo => br(4.6, -2.2),
+            AmpVoicing::LeadHighGain => br(7.4, 4.4),
+            AmpVoicing::HardClipPedal => br(0.0, -5.8),
             AmpVoicing::BassTube => {
-                4.5 + if s.low_boost { 3.0 } else { 0.0 }
-                    + if s.high_boost { 3.5 } else { 0.0 }
-                    + if s.bright { 4.0 } else { 0.0 }
+                5.2 + if s.low_boost { 3.0 } else { 0.0 }
+                    + if s.high_boost { 5.2 } else { 0.0 }
+                    + br(4.0, 0.0)
             }
-            AmpVoicing::BassInvader => {
-                6.4 + if s.high_boost { 4.2 } else { 0.0 } + if s.bright { 3.5 } else { 0.0 }
-            }
+            AmpVoicing::BassInvader => 6.4 + if s.high_boost { 4.2 } else { 0.0 } + br(3.5, 0.0),
             AmpVoicing::MidOverdrive(mode) => {
                 (match mode {
                     1 => 6.0,
                     2 => 1.2,
                     _ => -5.0,
-                }) + if s.bright { 3.0 } else { 0.0 }
+                }) + br(3.0, 0.0)
             }
         };
         let low_extra = if s.low_boost {
