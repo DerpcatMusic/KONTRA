@@ -615,7 +615,8 @@ fn fold_players(slots: &mut Vec<Slot>) {
     let heard = |s: &Slot, slots: &[Slot]| {
         !s.sounds && (slots.iter()).any(|t| t.sounds && hears(t.channel, s.channel))
     };
-    let players: Vec<(u16, Vec<ir::Script>)> = (slots.iter())
+    let places = |i: &ir::Instrument| i.scripts.iter().map(|s| s.slot).collect::<Vec<_>>();
+    let players: Vec<(u16, Vec<ir::Script>, Vec<usize>)> = (slots.iter())
         .filter(|s| heard(s, slots))
         .map(|s| {
             let mut scripts = s.instrument.scripts.clone();
@@ -624,7 +625,7 @@ fn fold_players(slots: &mut Vec<Slot>) {
                 script.player = true;
                 script.midi_channel = ch;
             }
-            (s.channel, scripts)
+            (s.channel, scripts, places(&s.instrument))
         })
         .collect();
     let folded: Vec<u16> = (slots.iter())
@@ -634,13 +635,19 @@ fn fold_players(slots: &mut Vec<Slot>) {
     slots.retain(|s| !folded.contains(&s.index));
     for slot in slots.iter_mut().filter(|s| s.sounds) {
         let mut chain: Vec<ir::Script> = (players.iter())
-            .filter(|(c, _)| hears(slot.channel, *c))
-            .flat_map(|(_, scripts)| scripts.iter().cloned())
+            .filter(|(c, ..)| hears(slot.channel, *c))
+            .flat_map(|(_, scripts, _)| scripts.iter().cloned())
             .collect();
         // Presets save values by script place: each keeps its own.
         for (n, s) in chain.iter_mut().enumerate() {
             s.slot = n;
         }
+        slot.instrument.script_places = (players.iter())
+            .filter(|(c, ..)| hears(slot.channel, *c))
+            .chain([&(0, Vec::new(), places(&slot.instrument))])
+            .enumerate()
+            .flat_map(|(of, (.., places))| places.iter().map(move |&p| (of, p)))
+            .collect();
         let ahead = chain.len();
         for s in &mut slot.instrument.scripts {
             s.slot += ahead;
@@ -927,6 +934,7 @@ mod tests {
             .map(|s| s.player)
             .collect();
         assert_eq!(players, [true, true, false]);
+        assert_eq!(slots[0].instrument.script_places, [(0, 0), (0, 2), (1, 0)]);
     }
 
     /// Notes reach only slots that hear the player's channel: one on
@@ -965,6 +973,7 @@ mod tests {
         fold_players(&mut slots);
         assert_eq!(slots.len(), 1);
         assert_eq!(chain(&slots[0]), [("a", 0), ("b", 1)]);
+        assert_eq!(slots[0].instrument.script_places, [(0, 0), (1, 0)]);
         let mut silent = vec![
             slot(0, 0, false, &[("a", 0)]),
             slot(1, 0, false, &[("b", 0)]),

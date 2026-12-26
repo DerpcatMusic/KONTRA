@@ -1731,7 +1731,7 @@ impl Rack {
                         if let Some(cell) = plan.scripts.get_mut(idx) {
                             *cell = sp;
                         } else {
-                            plan.scripts.push(sp);
+                            plan.push_script(sp);
                         }
                         Some(vm)
                     } else {
@@ -3962,9 +3962,9 @@ impl Rack {
                     *cell = planned;
                 } else {
                     while plan.scripts.len() < idx {
-                        plan.scripts.push(empty_inert_script_plan());
+                        plan.push_script(empty_inert_script_plan());
                     }
-                    plan.scripts.push(planned);
+                    plan.push_script(planned);
                 }
                 let plan_arc = Arc::new(plan);
                 if let Some(Some(p)) = self.parts.get_mut(part) {
@@ -6025,6 +6025,35 @@ mod lane_d_tests {
                 "open-source build must default to Luau and compile cleanly"
             );
         }
+    }
+
+    /// A script added after imported ones belongs to the last one's
+    /// instrument, in the slot after it.
+    #[test]
+    fn an_added_script_gets_a_slot_of_its_own() {
+        let (mut rack, mut audio) = build_rack_with_sine("added_script_place");
+        let part = rack.parts[0].as_mut().unwrap();
+        let mut plan = part.plan.as_deref().cloned().unwrap();
+        plan.scripts = vec![empty_inert_script_plan()];
+        plan.script_places = vec![(1, 3)];
+        part.plan = Some(Arc::new(plan));
+        for op in [
+            EditOp::SetScriptLanguage {
+                slot: 1,
+                language: "Luau".to_owned(),
+            },
+            EditOp::SetScriptSource {
+                slot: 1,
+                source: "function onNote(e) end".to_owned(),
+            },
+            EditOp::RecompileScript { slot: 1 },
+        ] {
+            assert!(rack.apply_editor_op(0, 0, op).is_some());
+        }
+        pump(&mut rack, &mut audio, 2);
+        let plan = rack.parts[0].as_ref().unwrap().plan.as_ref().unwrap();
+        assert_eq!(plan.scripts.len(), 2);
+        assert_eq!(plan.script_places, [(1, 3), (1, 4)]);
     }
 
     #[test]

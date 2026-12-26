@@ -79,6 +79,10 @@ pub struct Instrument {
     /// Output buses; group `bus` indexes here. Empty means one main bus.
     pub buses: Vec<Bus>,
     pub scripts: Vec<Script>,
+    /// Where each of [`Self::scripts`] sat before a multi's players were
+    /// folded in front: (which instrument of the chain, its slot there).
+    /// Empty when all are this instrument's own.
+    pub script_places: Vec<(usize, usize)>,
     /// Voices the instrument may sound at once.
     pub voices: u16,
     /// Which voice makes room at [`Self::voices`], released ones first when
@@ -209,6 +213,7 @@ impl Instrument {
         groups: Vec::new(),
         buses: Vec::new(),
         scripts: Vec::new(),
+        script_places: Vec::new(),
         voices: 64,
         steal: Steal::Oldest,
         steal_released_first: true,
