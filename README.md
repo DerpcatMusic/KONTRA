@@ -1,16 +1,12 @@
 # KONTRA
 
+<p align="center">
+  <a href="https://derpcatmusic.github.io/KONTRA/"><img src=".github/kontra-hero.webp" alt="KONTRA with two instruments loaded" width="100%"></a>
+</p>
+
 **One free, open-source sampler for the libraries you paid for.**
 
 KONTRA is a plugin that plays Kontakt and UVI / Falcon sample libraries, aiming to sound and behave like the originals and then to do more.
-
-<!-- derpcat-support -->
-<p align="center">
-  <a href="https://www.patreon.com/checkout/derpcatmusic?rid=9896858">
-    <img src=".github/support-derpcat.svg" alt="Donate on Patreon" width="480">
-  </a>
-</p>
-<!-- /derpcat-support -->
 
 [Website](https://derpcatmusic.github.io/KONTRA/) · [Progress and roadmap](https://derpcatmusic.github.io/KONTRA/progress.html) · [Releases](https://github.com/DerpcatMusic/KONTRA/releases)
 
@@ -21,6 +17,14 @@ KONTRA is a plugin that plays Kontakt and UVI / Falcon sample libraries, aiming 
 [![Download for Linux x64](https://img.shields.io/badge/Download-Linux%20x64-E8A317?style=for-the-badge&logo=linux&logoColor=white)](https://github.com/DerpcatMusic/KONTRA/releases/latest/download/KONTRA-linux-x86_64.zip)
 
 A new release most days · CLAP, VST3 and Standalone · [All releases and what changed in each](https://github.com/DerpcatMusic/KONTRA/releases)
+
+<!-- derpcat-support -->
+<p align="center">
+  <a href="https://www.patreon.com/checkout/derpcatmusic?rid=9896858">
+    <img src=".github/support-derpcat.svg" alt="Donate on Patreon" width="480">
+  </a>
+</p>
+<!-- /derpcat-support -->
 
 **Alpha software.** It loads and plays many Kontakt and UVI libraries, some of them closely, none of them perfectly yet. Expect wrong sounds, dead controls and changes between releases; it is not yet a replacement for Kontakt or Falcon.
 
