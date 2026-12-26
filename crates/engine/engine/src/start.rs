@@ -130,9 +130,9 @@ impl Engine {
                     n.draw,
                     step,
                     |lo, hi| {
-                        self.notes
-                            .live()
-                            .any(|(_, ln)| !ln.released && (lo..=hi).contains(&ln.key))
+                        self.notes.live().any(|(_, ln)| {
+                            !ln.released && !ln.only_awaits_release() && (lo..=hi).contains(&ln.key)
+                        })
                     },
                 )
             } else {

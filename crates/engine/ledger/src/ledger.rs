@@ -207,6 +207,12 @@ impl Note {
         }
     }
 
+    /// A script's note another ignored, kept only to hear its release: no
+    /// key is down for it.
+    pub fn only_awaits_release(&self) -> bool {
+        self.ignored && self.origin != Origin::Host
+    }
+
     /// The key went up, whether or not its release was ignored.
     pub fn is_up(&self) -> bool {
         self.released || self.key_up
