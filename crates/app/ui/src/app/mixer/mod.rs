@@ -136,6 +136,7 @@ impl Layout {
 pub(super) fn dock(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> Option<(El, El, Vec<El>)> {
     if !app.view.mixer_open {
         app.view.open_fx = None;
+        fx_bay::clear_picker(ui);
         return None;
     }
     let t = app.look.kit();

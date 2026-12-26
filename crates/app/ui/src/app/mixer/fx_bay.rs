@@ -1,7 +1,7 @@
 //! ONE unified MORF 2 FX bay (4-slot + `+N` overflow popover + Pre/Post send rows)
 //! and ONE anchored Small FX UI knob popup, shared across Master, Console, and Patch strips.
 
-use kontra_design::ui::{self, Plane, PressTone, TextSize, TextTone};
+use kontra_design::ui::{self, EffectKind, PickerState, Plane, PressTone, TextSize, TextTone};
 use kontra_design::{
     Icon, KNOB_STYLE, KnobSize, ScalarVal, WEIGHT_SEMIBOLD, a11y_button, activated, glyph, hhair,
     htight, toggle_popup, vtight,
@@ -16,6 +16,7 @@ use morf_kit::{Face, Tokens, Tone, Type, label};
 use morf_kit_controls::{knob, send_bar};
 use morf_kit_overlay::item;
 
+use super::super::editor::fx_stack::{EFFECT_FAMILIES, effect_family};
 use super::super::{Action, App, OpenFx, db};
 use super::{FX_MAX_ROWS, LED_BOX_W, ROW_H, centered_row, run_action_menu, tipped};
 use crate::meter;
@@ -27,6 +28,21 @@ const FX_KNOB_CELL_W: f32 = TEXT * 4.5;
 const OVERFLOW_BTN_W: f32 = TEXT * 1.5;
 const OVERFLOW_POPUP_W: f32 = TEXT * 15.0;
 const FX_POPUP_MAX_KNOBS_H: f32 = CONTROL * 8.5;
+const MIXER_FX_PICKER_ID: &str = "mixer-fx-picker";
+
+/// Transient state for the Console Mixer's shared searchable `ui::effect_picker`.
+#[derive(Default)]
+struct MixerFxPicker {
+    anchor: Option<String>,
+    state: PickerState,
+}
+
+/// Clears any open Console Mixer effect picker (called when the mixer dock closes).
+pub(super) fn clear_picker(ui: &mut Ui) {
+    let picker = ui.local::<MixerFxPicker>(MIXER_FX_PICKER_ID);
+    picker.anchor = None;
+    picker.state.close();
+}
 
 fn slot_surface(t: &Tokens, inner: El, lit: bool) -> El {
     ui::region(t, if lit { Plane::Control } else { Plane::Well }, inner)
@@ -634,26 +650,67 @@ fn add_fx_menu(
     kinds: &[SlotChoice],
     out: &mut Vec<Action>,
 ) -> Option<El> {
-    let (m_el, picked) = run_action_menu(ui, t, menu, anchor, activated(ui, anchor), || {
-        kinds
-            .iter()
-            .filter(|k| !k.empty)
-            .map(|k| item(k.name.clone(), k.ty))
-            .collect()
-    });
-    if let Some(ty) = picked {
-        scope.emit_swap(None, slot, Some(ty), kinds, out);
-        *open_fx = match scope {
-            FxScope::Console(target) => Some(OpenFx::Console { target, slot }),
-            FxScope::Patch {
-                part,
-                strip_rack: Some(rack),
-                ..
-            } => Some(OpenFx::Patch { part, rack, slot }),
-            FxScope::Patch { .. } => None,
-        };
+    let trigger = activated(ui, anchor);
+    let mut picker = std::mem::take(ui.local::<MixerFxPicker>(MIXER_FX_PICKER_ID));
+    if menu.is_some() && !trigger {
+        if picker.anchor.as_deref() == Some(anchor) {
+            picker.anchor = None;
+            picker.state.close();
+        }
+        *ui.local::<MixerFxPicker>(MIXER_FX_PICKER_ID) = picker;
+        return None;
     }
-    m_el
+    if trigger {
+        *menu = None;
+        if picker.anchor.as_deref() == Some(anchor) && picker.state.open {
+            picker.anchor = None;
+            picker.state.close();
+        } else {
+            picker.anchor = Some(anchor.to_owned());
+            picker.state.show();
+        }
+    }
+
+    let mut overlay = None;
+    if picker.anchor.as_deref() == Some(anchor) && picker.state.open {
+        let mut ordered: Vec<&SlotChoice> = Vec::with_capacity(kinds.len());
+        for &family in &EFFECT_FAMILIES {
+            for k in kinds.iter().filter(|k| !k.empty) {
+                if effect_family(&k.name) == family {
+                    ordered.push(k);
+                }
+            }
+        }
+        let effect_kinds: Vec<EffectKind<'_>> = ordered
+            .iter()
+            .map(|k| EffectKind {
+                name: k.name.as_str(),
+                family: effect_family(&k.name),
+            })
+            .collect();
+        let (el, picked) = ui::effect_picker(ui, t, anchor, &mut picker.state, &effect_kinds);
+        if let Some(idx) = picked
+            && let Some(choice) = ordered.get(idx)
+        {
+            scope.emit_swap(None, slot, Some(choice.ty), kinds, out);
+            *open_fx = match scope {
+                FxScope::Console(target) => Some(OpenFx::Console { target, slot }),
+                FxScope::Patch {
+                    part,
+                    strip_rack: Some(rack),
+                    ..
+                } => Some(OpenFx::Patch { part, rack, slot }),
+                FxScope::Patch { .. } => None,
+            };
+            picker.anchor = None;
+        } else if !picker.state.open {
+            picker.anchor = None;
+        } else {
+            overlay = Some(el);
+        }
+    }
+    *ui.local::<MixerFxPicker>(MIXER_FX_PICKER_ID) = picker;
+    overlay
 }
 
 fn send_row(

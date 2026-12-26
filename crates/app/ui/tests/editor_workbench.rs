@@ -543,10 +543,14 @@ fn fx_chain_bypass_move_remove_and_multi_column_menu_insert() {
         }
     )));
 
-    // Open multi-column action_menu on slot 1 and pick row 1 ("LP Filter", after heading row 0)
-    let _ = click_id(&mut bench, &mut app, "ed-0-fxc-rack-pick-1");
+    // Open searchable + Add Effect picker and pick row 0 ("LP Filter") into first free slot (slot 1)
+    let _ = click_id(&mut bench, &mut app, "ed-0-fxc-rack-add");
     settle(&mut bench, &mut app);
-    let acts = click_id(&mut bench, &mut app, "ed-0-fxc-rack-pick-1:1");
+    assert!(
+        bench.ui.rect("ed-0-fxc-rack-add-popup-search").is_some(),
+        "searchable effect_picker must open"
+    );
+    let acts = click_id(&mut bench, &mut app, "ed-0-fxc-rack-add-popup-0");
     assert!(acts.iter().any(|a| matches!(
         a,
         Action::Edit {
@@ -630,12 +634,16 @@ fn every_canvas_is_wider_than_its_param_rail() {
             bench.rect("ed-0-fxc-rack-params-0"),
         );
         assert!(plot.w > rail.w, "{size:?}: {plot:?} beside {rail:?}");
-        // All eight slots stand in the pane.
-        let bar = bench.rect("ed-0-fxc-rack-scroll");
-        let slot = bench.rect("ed-0-fxc-rack-slot-7");
+        // Only populated slots render in the vertical stack (no empty 8-slot tab void).
+        let stack_scroll = bench.rect("ed-0-fxc-scroll");
+        let card0 = bench.rect("ed-0-fxc-rack-card-0");
         assert!(
-            slot.x + slot.w <= bar.x + bar.w + 0.5,
-            "{slot:?} in {bar:?}"
+            card0.x + card0.w <= stack_scroll.x + stack_scroll.w + 0.5,
+            "{card0:?} in {stack_scroll:?}"
+        );
+        assert!(
+            bench.ui.rect("ed-0-fxc-rack-card-7").is_none(),
+            "empty slot 7 must not render a card"
         );
     }
 }
@@ -675,10 +683,18 @@ fn group_and_bus_strips_line_up() {
     settle(&mut bench, &mut app);
     let _ = click_id(&mut bench, &mut app, "ed-0-tabs:2");
     settle(&mut bench, &mut app);
-    for part in ["strip", "fx", "pan", "vol", "s", "m"] {
-        let group = bench.rect(&format!("ed-0-fxc-sig-0-{part}"));
-        let bus = bench.rect(&format!("ed-0-fxc-bus-0-{part}"));
-        assert_eq!((group.y, group.w, group.h), (bus.y, bus.w, bus.h), "{part}");
+    let parts = ["strip", "pan", "volume", "solo", "mute"];
+    let _ = click_id(&mut bench, &mut app, "ed-0-fxc-crumb-group");
+    settle(&mut bench, &mut app);
+    let group_rects: Vec<Rect> = parts
+        .iter()
+        .map(|part| bench.rect(&format!("ed-0-fxc-ch-{part}")))
+        .collect();
+    let _ = click_id(&mut bench, &mut app, "ed-0-fxc-crumb-bus");
+    settle(&mut bench, &mut app);
+    for (part, group) in parts.iter().zip(group_rects) {
+        let bus = bench.rect(&format!("ed-0-fxc-ch-{part}"));
+        assert_eq!((group.x, group.w), (bus.x, bus.w), "{part}");
     }
 }
 

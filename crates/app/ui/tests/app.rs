@@ -1987,12 +1987,6 @@ fn patch_strip_inserts_and_sends_emit_slot_actions() {
     );
     assert!(pick(fx, 1).contains(&swap(0, empty_ty)), "remove");
     assert!(pick(fx, 2).contains(&swap(0, other("Reverb"))), "replace");
-    let first = kinds.iter().find(|k| !k.empty).map(|k| k.ty);
-    assert!(
-        pick("mix-0-bus-1-fx-add", 0).contains(&swap(1, first)),
-        "add"
-    );
-
     let main_bus = Action::SlotEdit {
         part: 0,
         rack: MixerRack::Bus(0),
@@ -2012,6 +2006,18 @@ fn patch_strip_inserts_and_sends_emit_slot_actions() {
     assert!(
         pick("mix-0-bus-0-fx-u1", 0).contains(&group),
         "a group chain's unit takes edits on its own rack"
+    );
+
+    let first = kinds.iter().find(|k| !k.empty).map(|k| k.ty);
+    click(&mut ui, &mut app, "mix-0-bus-1-fx-add");
+    settle(&mut ui, &mut app);
+    assert!(
+        ui.rect("mix-0-bus-1-fx-add-popup-search").is_some(),
+        "add opens shared searchable effect_picker"
+    );
+    assert!(
+        click(&mut ui, &mut app, "mix-0-bus-1-fx-add-popup-0").contains(&swap(1, first)),
+        "add"
     );
 
     // The send knob's double-click resets it to its floor: the send is off.
