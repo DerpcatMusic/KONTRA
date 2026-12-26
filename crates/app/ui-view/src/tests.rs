@@ -3187,3 +3187,129 @@ fn narrow_kontakt_stock_face_label_scales_continuously_without_overflow() {
         "narrow centered Kontakt label must stay clear of outer ring (rect={text_rect:?})"
     );
 }
+
+#[test]
+fn kontakt_inset_switch_bottom_and_right_border_rows_render_unclipped() {
+    // 26×13 switch picture with bright 1px border around all 4 edges (like Areia's `^|v` switch)
+    // and an 11×11 toggle picture with bright 1px border (like Areia's `[o]` Sordino/Niente).
+    let bordered_png = |w: u32, h: u32, border: [u8; 4]| {
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let on_edge = x == 0 || y == 0 || x + 1 == w || y + 1 == h;
+                rgba.extend_from_slice(if on_edge { &border } else { &[20, 20, 20, 255] });
+            }
+        }
+        png(w, h, &rgba)
+    };
+    let sw_bytes = bordered_png(26, 13, [240, 210, 80, 255]);
+    let tg_bytes = bordered_png(11, 11, [120, 220, 250, 255]);
+
+    let mut tree = Interface::default();
+    tree.pages.push(Page {
+        size: Size {
+            width: 80.,
+            height: 30.,
+        },
+        ..Default::default()
+    });
+    tree.assets.push(Asset {
+        path: "sw.png".into(),
+        kind: AssetKind::Image(ImageMeta {
+            size: Some(Size {
+                width: 26.,
+                height: 13.,
+            }),
+            frames: 1,
+            stretch: [false, false],
+            ..Default::default()
+        }),
+    });
+    tree.assets.push(Asset {
+        path: "tg.png".into(),
+        kind: AssetKind::Image(ImageMeta {
+            size: Some(Size {
+                width: 11.,
+                height: 11.,
+            }),
+            frames: 1,
+            stretch: [false, false],
+            ..Default::default()
+        }),
+    });
+
+    // Resolved widget rects after `layout::resolve` accounts for `inset = [1.0, 1.0]`:
+    // 26×13 -> 27×14 at (4, 4), and 11×11 -> 12×12 at (40, 4).
+    let mut sw = Widget::new(
+        "$switch_neighbor_borrow_mode",
+        PageRef(0),
+        Rect::new(4, 4, 27, 14),
+        Kind::Switch,
+    );
+    let mut sw_use = ImageUse::new(AssetRef(0), Role::Background);
+    sw_use.inset = [1.0, 1.0];
+    sw.images.push(sw_use);
+
+    let mut tg = Widget::new(
+        "$switch_sordino",
+        PageRef(0),
+        Rect::new(40, 4, 12, 12),
+        Kind::Switch,
+    );
+    let mut tg_use = ImageUse::new(AssetRef(1), Role::Background);
+    tg_use.inset = [1.0, 1.0];
+    tg.images.push(tg_use);
+
+    tree.widgets.extend([sw, tg]);
+
+    let mut store = Pictures::new(Box::new(move |p| match p {
+        "sw.png" => Some(sw_bytes.clone()),
+        "tg.png" => Some(tg_bytes.clone()),
+        _ => None,
+    }));
+    let mut ui = crate::ui();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let el = loop {
+        let _ = crate::page(&mut ui, 0, &tree, PageRef(0), &mut store, (1.0, &[]));
+        store.poll();
+        if store.pending() == 0 {
+            let (el, _) = crate::page(&mut ui, 0, &tree, PageRef(0), &mut store, (1.0, &[]));
+            break el;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "pictures must finish decoding (pending={})",
+            store.pending()
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    };
+
+    let pixels = paint(&mut ui, el, 80, 30);
+    let px = |x: usize, y: usize| pixels[y * 80 + x];
+
+    // 26×13 switch placed at (4 + 1, 4 + 1) = (5, 5): spans x=[5..=30], y=[5..=17].
+    // Row 12 of the sprite sits at y = 5 + 12 = 17; col 25 sits at x = 5 + 25 = 30.
+    assert_eq!(
+        px(18, 17),
+        [240, 210, 80, 255],
+        "26×13 switch bottom border (row 12 -> y=17) must render unclipped"
+    );
+    assert_eq!(
+        px(30, 11),
+        [240, 210, 80, 255],
+        "26×13 switch right border (col 25 -> x=30) must render unclipped"
+    );
+
+    // 11×11 toggle placed at (40 + 1, 4 + 1) = (41, 5): spans x=[41..=51], y=[5..=15].
+    // Row 10 sits at y = 15; col 10 sits at x = 51.
+    assert_eq!(
+        px(46, 15),
+        [120, 220, 250, 255],
+        "11×11 toggle bottom border (row 10 -> y=15) must render unclipped"
+    );
+    assert_eq!(
+        px(51, 10),
+        [120, 220, 250, 255],
+        "11×11 toggle right border (col 10 -> x=51) must render unclipped"
+    );
+}

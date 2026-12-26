@@ -28,6 +28,7 @@ use plan::caption;
 #[cfg(test)]
 use plan::cuts;
 
+pub use stock::{AmpleFretboardSpec, ample_fret_norm, ample_fretboard, ample_fretboard_hit};
 pub use theme::{NOTO_SANS, ui};
 
 const MARK: f64 = 0.01;
@@ -1019,7 +1020,7 @@ fn render_planned_page(
             None
         } else {
             item.picture.as_ref().and_then(|p| {
-                let target = svg_target_size(p.path, p.meta, p.size, dpr, device);
+                let target = sprite_target_size(p.path, p.meta, p.size, dpr, device);
                 let img = pictures.frame_at_size_for(
                     Some(memo_id),
                     p.use_.asset,
@@ -1034,7 +1035,7 @@ fn render_planned_page(
                 } else {
                     img
                 };
-                Some((img, p.meta))
+                Some((img, p.meta, target))
             })
         };
         // Decode highlight overlays eagerly when they serve as alpha hit masks;
@@ -1258,7 +1259,7 @@ fn render_planned_page(
         } else {
             (r.x, r.y)
         };
-        let rotated_picture = if let (Some((img, _)), Some(a)) = (&picture, art)
+        let rotated_picture = if let (Some((img, _, _)), Some(a)) = (&picture, art)
             && wd.rotation.abs() > 1e-4
         {
             pictures.rotated(img, wd.rotation).map(|rot| {
@@ -1333,7 +1334,8 @@ fn render_planned_page(
             [r.width, r.height, scale, device].map(f64::to_bits),
             art.map(|a| [a.width, a.height].map(f64::to_bits)),
             (
-                img_id(picture.as_ref().map(|(i, _)| i)),
+                img_id(picture.as_ref().map(|(i, _, _)| i)),
+                picture.as_ref().and_then(|(_, _, t)| *t),
                 vector_picture.as_ref().map(|(v, ox, oy, sx, sy, a)| {
                     (
                         v.content_hash,
@@ -1522,10 +1524,23 @@ fn render_planned_page(
                     .w(box_w)
                     .h(box_h),
                 );
-            } else if let (Some((img, meta)), Some(a)) = (&picture, art) {
+            } else if let (Some((img, meta, target)), Some(a)) = (&picture, art) {
                 let [ix, iy] = pic_inset.map(|v| snap_device(f64::from(v) * scale, dpr));
+                // When a small non-9-sliced sprite was resampled directly to exact
+                // physical pixels `(tw, th)`, draw it at `(tw / dpr, th / dpr)` so
+                // GPU sampling stays 1:1 texel-to-pixel with zero second bilinear pass.
+                let draw_size = match target {
+                    Some((tw, th))
+                        if meta.margins == model::Margins::default()
+                            && img.width == *tw
+                            && img.height == *th =>
+                    {
+                        (f64::from(*tw) / dpr, f64::from(*th) / dpr)
+                    }
+                    _ => (a.width, a.height),
+                };
                 let pic = place_at(
-                    sliced(pictures, img, meta, (a.width, a.height), scale, pic_fit),
+                    sliced(pictures, img, meta, draw_size, scale, pic_fit),
                     ix as f32,
                     iy as f32,
                 );
@@ -2513,6 +2528,35 @@ fn svg_target_size(
     Some((tw as u32, th as u32))
 }
 
+/// Returns an exact physical-pixel target `(tw, th)` for either unmargined `.svg`
+/// assets or small non-9-sliced raster sprites at fractional device scales so
+/// resampling runs once (OmniScale / Lanczos-2) at 1:1 texel-to-pixel density
+/// without a second GPU bilinear pass.
+fn sprite_target_size(
+    path: &str,
+    meta: model::ImageMeta,
+    view_size: model::Size,
+    dpr: f64,
+    device: f64,
+) -> Option<(u32, u32)> {
+    if let Some(svg) = svg_target_size(path, meta, view_size, dpr, device) {
+        return Some(svg);
+    }
+    if meta.margins != model::Margins::default() || (device - device.round()).abs() <= 1e-3 {
+        return None;
+    }
+    let intrinsic = meta.size?;
+    if intrinsic.width.max(intrinsic.height) > f64::from(kontra_ui_pictures::SMALL_SPRITE_MAX_DIM) {
+        return None;
+    }
+    let tw = (view_size.width * dpr).round();
+    let th = (view_size.height * dpr).round();
+    if !tw.is_finite() || !th.is_finite() || tw < 1.0 || th < 1.0 {
+        return None;
+    }
+    Some((tw as u32, th as u32))
+}
+
 #[inline]
 fn srgb_to_lin(c: f32) -> f32 {
     let c = c.clamp(0.0, 1.0);
@@ -2632,6 +2676,76 @@ mod lifecycle_memo_tests {
             Some((240, 120))
         );
         assert_eq!(svg_target_size("dial.png", meta, view, 2., 3.), None);
+
+        // Small non-9-sliced raster sprite at fractional device scale gets exact target.
+        let small = model::ImageMeta {
+            size: Some(model::Size {
+                width: 26.,
+                height: 13.,
+            }),
+            frames: 6,
+            ..Default::default()
+        };
+        let small_view = model::Size {
+            width: 26. * 1.12375,
+            height: 13. * 1.12375,
+        };
+        assert_eq!(
+            sprite_target_size("switch.png", small, small_view, 1.0, 1.12375),
+            Some((29, 15))
+        );
+        // Integer device scales skip exact-target indirection.
+        assert_eq!(
+            sprite_target_size(
+                "switch.png",
+                small,
+                model::Size {
+                    width: 26.,
+                    height: 13.
+                },
+                1.0,
+                1.0
+            ),
+            None
+        );
+        assert_eq!(
+            sprite_target_size(
+                "switch.png",
+                small,
+                model::Size {
+                    width: 26.,
+                    height: 13.
+                },
+                2.0,
+                2.0
+            ),
+            None
+        );
+        // Large or 9-sliced rasters stay on the standard density path.
+        let large = model::ImageMeta {
+            size: Some(model::Size {
+                width: 800.,
+                height: 500.,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            sprite_target_size("bg.png", large, view, 1.0, 1.12375),
+            None
+        );
+        let sliced_small = model::ImageMeta {
+            margins: model::Margins {
+                left: 4,
+                right: 4,
+                top: 4,
+                bottom: 4,
+            },
+            ..small
+        };
+        assert_eq!(
+            sprite_target_size("btn9.png", sliced_small, small_view, 1.0, 1.12375),
+            None
+        );
     }
 
     #[test]

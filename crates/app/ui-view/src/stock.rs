@@ -1364,16 +1364,9 @@ const MINIMAL_WELL: u32 = 0x16_1616;
 const MINIMAL_PANEL: u32 = 0x26_2626;
 const MINIMAL_CONTROL: u32 = 0x35_3535;
 const MINIMAL_SEAM: u32 = 0x2E_2E2E;
-const MINIMAL_ACCENT: u32 = 0xAD_ADAD;
+const MINIMAL_FRAME: u32 = 0x52_5252;
 const MINIMAL_INK: u32 = 0xEA_EAEA;
 const MINIMAL_MUTED: u32 = 0x9A_9A9A;
-const MINIMAL_DARK_INK: u32 = 0x11_1111;
-
-fn minimal_is_light(c: model::Rgba) -> bool {
-    // Perceived luma (ITU-R BT.709) to pick crisp dark vs light foreground ink.
-    let luma = 0.2126 * f32::from(c.r) + 0.7152 * f32::from(c.g) + 0.0722 * f32::from(c.b);
-    luma >= 140.0
-}
 
 fn minimal_button(
     wd: &Widget,
@@ -1384,22 +1377,22 @@ fn minimal_button(
     bg: bool,
 ) -> Vec<El> {
     let mut parts = Vec::new();
+    // Calm KONTRA graphite states: Plane::Control when active, Panel/Well when resting.
+    // Never flood buttons with bright solid hue slabs; keep active state authoritative
+    // via tonal elevation, crisp frame, and high-contrast primary ink.
     let fill_rgba = if on {
-        wd.colors
-            .on
-            .or(wd.colors.background)
-            .unwrap_or(model::Rgba::rgb(MINIMAL_CONTROL))
+        model::Rgba::rgb(MINIMAL_CONTROL)
     } else {
-        wd.colors
-            .off
-            .or(wd.colors.background)
-            .unwrap_or(model::Rgba::rgb(MINIMAL_PANEL))
+        match wd.colors.off.or(wd.colors.background) {
+            Some(c) if c.r <= 0x1A && c.g <= 0x1A && c.b <= 0x1A => model::Rgba::rgb(MINIMAL_WELL),
+            _ => model::Rgba::rgb(MINIMAL_PANEL),
+        }
     };
-    let edge_rgba = wd.colors.outline.unwrap_or(if on {
-        wd.colors.on.unwrap_or(model::Rgba::rgb(MINIMAL_ACCENT))
+    let edge_rgba = if on {
+        model::Rgba::rgb(MINIMAL_FRAME)
     } else {
         model::Rgba::rgb(MINIMAL_SEAM)
-    });
+    };
     if bg {
         parts.push(morf_kit::rim(
             morf_kit::plate(super::color(fill_rgba), [])
@@ -1411,10 +1404,12 @@ fn minimal_button(
         ));
     }
     if !caption.is_empty() {
-        let ink = if on && minimal_is_light(fill_rgba) {
-            rgb(MINIMAL_DARK_INK)
+        let ink = if on {
+            rgb(MINIMAL_INK)
         } else {
-            style.map_or(rgb(MINIMAL_INK), |st| super::color(st.color))
+            style
+                .map(|st| super::color(st.color))
+                .unwrap_or_else(|| rgb(MINIMAL_MUTED))
         };
         let align = style.map_or(model::Align::Center, |st| st.align);
         let size = style.and_then(|st| st.size);
@@ -1557,33 +1552,14 @@ fn minimal_knob(
     };
 
     let t = (f64::from(turn) / 1000.).clamp(0., 1.) as f32;
-    let accent_rgba = wd
-        .colors
-        .on
-        .or(wd.colors.bar)
-        .unwrap_or(model::Rgba::rgb(MINIMAL_ACCENT));
-    let well_rgba = wd
-        .colors
-        .background
-        .unwrap_or(model::Rgba::rgb(MINIMAL_WELL));
-    let rim_rgba = wd.colors.outline.unwrap_or(model::Rgba::rgb(MINIMAL_SEAM));
     let kit = kontra_design::kit();
+    // Use KONTRA's canonical machined graphite knob style (cylinder cap, recessed moat,
+    // indicator groove, crisp outer ring) without solid bright hue fills.
     let dial = knob_face(&kit, t)
-        .ring_color(super::color(accent_rgba))
+        .style(kontra_design::KNOB_STYLE)
         .size(side as f32)
         .el();
-    let backdrop = morf_kit::rim(
-        morf_kit::plate(super::color(well_rgba), [])
-            .w(side)
-            .h(side)
-            .pill(),
-        s.max(1.) as f32,
-        super::color(rim_rgba),
-    );
-    let mut parts = vec![
-        place_at(backdrop, dial_x as f32, dial_y as f32),
-        place_at(dial, dial_x as f32, dial_y as f32),
-    ];
+    let mut parts = vec![place_at(dial, dial_x as f32, dial_y as f32)];
 
     if show_title {
         let ty = if show_value { 0.0 } else { dial_y + side };
@@ -1950,6 +1926,268 @@ pub(super) fn table(
         }
     }
     stack(layers).w(width).h(height)
+}
+
+/// Parameters for the native KONTRA achromatic graphite fretboard canvas.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct AmpleFretboardSpec {
+    /// Number of strings (`4..=9`, index `0` = highest treble string).
+    pub strings: usize,
+    /// Active capo fret (`0..=12`).
+    pub capo: i8,
+    /// Effective open-string MIDI pitches (high-to-low, length == `strings`).
+    pub open_pitches: Vec<u8>,
+    /// Currently sounding MIDI notes (displayed as restrained graphite/ink markers).
+    pub active_notes: Vec<u8>,
+    /// Hovered `(string_idx, fret)` cell (`fret` in `1..=22`) when pointer is over the neck.
+    pub hover_cell: Option<(usize, usize)>,
+}
+
+const AMPLE_FRETS: usize = 22;
+
+/// Logarithmic fret X position in `0.0..=1.0` across 22 frets (`1 - 2^(-fret/12)`).
+#[inline]
+pub fn ample_fret_norm(fret: usize) -> f32 {
+    if fret == 0 {
+        return 0.0;
+    }
+    let scale = 1.0 - 2.0_f32.powf(-(AMPLE_FRETS as f32) / 12.0);
+    let pos = 1.0 - 2.0_f32.powf(-(fret as f32) / 12.0);
+    (pos / scale).clamp(0.0, 1.0)
+}
+
+/// Maps a local pointer `(px, py)` inside the fretted neck canvas (`width × height`)
+/// to `(string_idx, fret)` where `string_idx` is `0..strings` and `fret` is `1..=22`.
+#[must_use]
+pub fn ample_fretboard_hit(
+    width: f32,
+    height: f32,
+    strings: usize,
+    px: f32,
+    py: f32,
+) -> Option<(usize, usize)> {
+    let count = strings.clamp(4, 9);
+    if width <= 4.0 || height <= 8.0 || px < 0.0 || px > width || py < 0.0 || py > height {
+        return None;
+    }
+    let nut_pad = 3.0_f32;
+    let right_pad = 6.0_f32;
+    let span_w = (width - nut_pad - right_pad).max(1.0);
+    let nx = (px - nut_pad) / span_w;
+    if !(0.0..=1.0).contains(&nx) {
+        return None;
+    }
+    let mut fret = AMPLE_FRETS;
+    for f in 1..=AMPLE_FRETS {
+        if nx <= ample_fret_norm(f) {
+            fret = f;
+            break;
+        }
+    }
+    let string_idx = if count <= 1 {
+        0
+    } else {
+        let step = height / (count as f32);
+        ((py / step).floor()).clamp(0.0, (count - 1) as f32) as usize
+    };
+    Some((string_idx, fret))
+}
+
+fn ample_note_to_string_fret(note: u8, open_pitches: &[u8], capo: i8) -> Option<(usize, usize)> {
+    let capo_off = i16::from(capo.max(0));
+    let mut best: Option<(usize, usize)> = None;
+    for (s, &open_midi) in open_pitches.iter().enumerate() {
+        let uncapo = i16::from(open_midi) - capo_off;
+        let diff = i16::from(note) - uncapo;
+        if diff >= capo_off && diff <= AMPLE_FRETS as i16 {
+            let fret = diff as usize;
+            let better = match best {
+                None => true,
+                Some((_, prev_fret)) => fret < prev_fret,
+            };
+            if better {
+                best = Some((s, fret));
+            }
+        }
+    }
+    best
+}
+
+/// Renders KONTRA's calm, achromatic-graphite 4–9 string guitar/bass fretboard
+/// via `canvas_keyed` (no neon/cartoon colors; hairline graphite frets, steel
+/// strings with realistic gauge taper, dim fret inlays, clean steel capo bar,
+/// and restrained active-note rings).
+#[must_use]
+pub fn ample_fretboard(t: &morf_kit::Tokens, spec: AmpleFretboardSpec) -> El {
+    let key = CanvasKey::new(0x414D_504C_4546_4201_u64).of(&spec).finish();
+    let well = kontra_design::ui::Plane::Well.color(t);
+    let control = kontra_design::ui::Plane::Control.color(t);
+    let stage = kontra_design::ui::Plane::Stage.color(t);
+    let ink = t.tone(morf_kit::Tone::Ink);
+    let dim = t.tone(morf_kit::Tone::Dim);
+    let hairline = t.tone(morf_kit::Tone::Hairline);
+    let accent = t.tone(morf_kit::Tone::Accent);
+    let solid = |c: Color| Paint::Solid(c.to_linear_rgba().to_array());
+    let stroke = |width: f32| StrokeStyle {
+        width,
+        cap: Cap::Butt,
+        join: Join::Miter,
+        ..StrokeStyle::default()
+    };
+    let rect_path = |x: f32, y: f32, rw: f32, rh: f32| {
+        let mut p = Path::new();
+        p.rect(morf::geometry::Rect::new(x, y, rw, rh));
+        p
+    };
+    let circle_path = |cx: f32, cy: f32, r: f32| {
+        let mut p = Path::new();
+        p.circle(morf::geometry::Point::new(cx, cy), r);
+        p
+    };
+    let line_path = |x0: f32, y0: f32, x1: f32, y1: f32| {
+        let mut p = Path::new();
+        p.move_to(morf::geometry::Point::new(x0, y0))
+            .line_to(morf::geometry::Point::new(x1, y1));
+        p
+    };
+    canvas_keyed(key, move |sz| {
+        let (w, h) = (sz.w, sz.h);
+        let mut cmds = Vec::with_capacity(96);
+        let count = spec.strings.clamp(4, 9);
+        let nut_pad = 3.0_f32;
+        let right_pad = 6.0_f32;
+        let span_w = (w - nut_pad - right_pad).max(1.0);
+        let fx = |f: usize| nut_pad + ample_fret_norm(f) * span_w;
+        let row_h = h / (count as f32);
+        let sy = |s: usize| (s as f32 + 0.5) * row_h;
+
+        // Fingerboard well ground.
+        cmds.push(Draw::fill(rect_path(0.0, 0.0, w, h), solid(well)));
+
+        // Subtle darkened zone behind an active capo.
+        let clamped_capo = spec.capo.clamp(0, 12) as usize;
+        if clamped_capo > 0 {
+            let cx = fx(clamped_capo);
+            cmds.push(Draw::fill(
+                rect_path(nut_pad, 0.0, (cx - nut_pad).max(0.0), h),
+                solid(stage.with_alpha(0.50)),
+            ));
+        }
+
+        // Subtle hover cell highlight before frets & strings.
+        if let Some((hs, hf)) = spec.hover_cell
+            && hs < count
+            && (1..=AMPLE_FRETS).contains(&hf)
+        {
+            let x0 = fx(hf - 1);
+            let x1 = fx(hf);
+            let step = row_h;
+            let cy = sy(hs);
+            cmds.push(Draw::fill(
+                rect_path(
+                    x0,
+                    (cy - step * 0.45).max(0.0),
+                    (x1 - x0).max(1.0),
+                    step * 0.9,
+                ),
+                solid(ink.with_alpha(0.07)),
+            ));
+        }
+
+        // Dim pearl-graphite fret inlay dots (3, 5, 7, 9, 12 double, 15, 17, 19, 21).
+        let inlay_r = (h * 0.022).clamp(2.4, 3.6);
+        let inlay_paint = solid(dim.with_alpha(0.32));
+        for fret in [3usize, 5, 7, 9, 12, 15, 17, 19, 21] {
+            let mx = (fx(fret - 1) + fx(fret)) * 0.5;
+            if fret == 12 {
+                cmds.push(Draw::fill(
+                    circle_path(mx, h * 0.30, inlay_r),
+                    inlay_paint.clone(),
+                ));
+                cmds.push(Draw::fill(
+                    circle_path(mx, h * 0.70, inlay_r),
+                    inlay_paint.clone(),
+                ));
+            } else {
+                cmds.push(Draw::fill(
+                    circle_path(mx, h * 0.5, inlay_r),
+                    inlay_paint.clone(),
+                ));
+            }
+        }
+
+        // Hairline graphite fret wires (`1..=22`).
+        for fret in 1..=AMPLE_FRETS {
+            let x = fx(fret).round() + 0.5;
+            let wire_col = if fret == 12 {
+                dim.with_alpha(0.55)
+            } else {
+                hairline.with_alpha(0.85)
+            };
+            cmds.push(Draw::stroke(
+                line_path(x, 0.0, x, h),
+                solid(wire_col),
+                stroke(1.0),
+            ));
+        }
+
+        // Crisp machined graphite nut bar at x = 0..nut_pad.
+        cmds.push(Draw::fill(
+            rect_path(0.0, 0.0, nut_pad, h),
+            solid(dim.with_alpha(0.75)),
+        ));
+
+        // Strings (subtle brushed-steel thickness progression from treble to bass).
+        for s in 0..count {
+            let y = sy(s);
+            let frac = if count > 1 {
+                s as f32 / (count - 1) as f32
+            } else {
+                0.5
+            };
+            let gauge = 0.95 + frac * 1.15;
+            cmds.push(Draw::stroke(
+                line_path(nut_pad, y + 1.0, w, y + 1.0),
+                solid(stage.with_alpha(0.65)),
+                stroke(gauge),
+            ));
+            let alpha = 0.52 + frac * 0.24;
+            cmds.push(Draw::stroke(
+                line_path(nut_pad, y, w, y),
+                solid(ink.with_alpha(alpha)),
+                stroke(gauge),
+            ));
+        }
+
+        // Clean brushed-graphite vertical capo clamp bar (no orange slab!).
+        if clamped_capo > 0 {
+            let cx = fx(clamped_capo) - 2.5;
+            let bar = rect_path(cx, 1.0, 4.0, (h - 2.0).max(1.0));
+            cmds.push(Draw::fill(bar.clone(), solid(control)));
+            cmds.push(Draw::stroke(bar, solid(ink.with_alpha(0.75)), stroke(1.0)));
+        }
+
+        // Active sounding note markers (restrained machined ink/accent rings).
+        let marker_r = (row_h * 0.34).clamp(4.0, 6.5);
+        for &note in &spec.active_notes {
+            if let Some((s, fret)) = ample_note_to_string_fret(note, &spec.open_pitches, spec.capo)
+                && s < count
+            {
+                let cy = sy(s);
+                let cx = if fret == 0 {
+                    nut_pad + marker_r + 2.0
+                } else {
+                    (fx(fret - 1) + fx(fret)) * 0.5
+                };
+                let outer = circle_path(cx, cy, marker_r);
+                cmds.push(Draw::fill(outer.clone(), solid(control)));
+                cmds.push(Draw::stroke(outer, solid(accent), stroke(1.5)));
+                cmds.push(Draw::fill(circle_path(cx, cy, marker_r * 0.42), solid(ink)));
+            }
+        }
+
+        cmds
+    })
 }
 
 #[cfg(test)]

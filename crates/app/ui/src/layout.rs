@@ -92,28 +92,30 @@ pub fn resolve(tree: &mut Interface, changed: impl IntoIterator<Item = usize>) {
             .iter()
             .filter(|i| i.role != Role::Handle)
             .find_map(|i| match &tree.assets.get(i.asset.0)?.kind {
-                AssetKind::Image(m) => m.size.map(|s| (s, m.stretch)),
+                AssetKind::Image(m) => m.size.map(|s| (s, m.stretch, i.inset)),
                 AssetKind::BitmapFont | AssetKind::TrueTypeFont => None,
             });
         // An XY pad keeps its own size over a smaller picture: its cursors
         // travel the whole pad (Kontakt 8 oracle, probe/xy2.ksp).
-        if let Some((size, stretch)) = meta.filter(|_| !matches!(w.kind, Kind::Xy { .. })) {
+        if let Some((size, stretch, inset)) = meta.filter(|_| !matches!(w.kind, Kind::Xy { .. })) {
+            let pic_w = size.width + f64::from(inset[0]);
+            let pic_h = size.height + f64::from(inset[1]);
             // A resizable picture stretches only over a size the script set;
             // on a stock-sized axis the control takes the picture's frame, as
             // Kontakt sizes a pictured slider it never sized (Piano in Blue's
             // dials and faders are resizable 127-frame strips, drawn whole).
             if (!stretch[0] || stock[0]) && !explicit_axes[0] {
                 w.rect.width = if matches!(w.kind, Kind::Label) && has_visible_label_text {
-                    w.rect.width.max(size.width)
+                    w.rect.width.max(pic_w)
                 } else {
-                    size.width
+                    pic_w
                 };
             }
             if (!stretch[1] || stock[1]) && !explicit_axes[1] {
                 w.rect.height = if matches!(w.kind, Kind::Label) && has_visible_label_text {
-                    w.rect.height.max(size.height)
+                    w.rect.height.max(pic_h)
                 } else {
-                    size.height
+                    pic_h
                 };
             }
         }
@@ -288,5 +290,75 @@ mod tests {
         resolve(&mut tree, 0..2);
         assert_eq!(tree.widgets[0].rect, Rect::new(10, 20, 50, 50));
         assert_eq!(tree.widgets[1].rect, Rect::new(0, 0, 120, 30));
+    }
+
+    #[test]
+    fn kontakt_button_and_switch_inset_adds_to_unstretched_picture_rect() {
+        let mut tree = Interface {
+            pages: vec![Page::default()],
+            assets: vec![
+                kontra_ui_model::Asset {
+                    path: "Resources/pictures/neighbor_borrow_mode.png".into(),
+                    kind: AssetKind::Image(kontra_ui_model::ImageMeta {
+                        size: Some(kontra_ui_model::Size {
+                            width: 26.,
+                            height: 13.,
+                        }),
+                        frames: 6,
+                        stretch: [false, false],
+                        ..Default::default()
+                    }),
+                },
+                kontra_ui_model::Asset {
+                    path: "Resources/pictures/toggle_dot.png".into(),
+                    kind: AssetKind::Image(kontra_ui_model::ImageMeta {
+                        size: Some(kontra_ui_model::Size {
+                            width: 11.,
+                            height: 11.,
+                        }),
+                        frames: 6,
+                        stretch: [false, false],
+                        ..Default::default()
+                    }),
+                },
+            ],
+            ..Interface::default()
+        };
+
+        let mut sw = Widget::new(
+            "$switch_neighbor_borrow_mode",
+            PageRef(0),
+            Rect::new(10, 20, 85, 18),
+            Kind::Switch,
+        );
+        let mut sw_img =
+            kontra_ui_model::ImageUse::new(kontra_ui_model::AssetRef(0), Role::Background);
+        sw_img.inset = [1.0, 1.0];
+        sw.images.push(sw_img);
+
+        let mut toggle = Widget::new(
+            "$switch_sordino",
+            PageRef(0),
+            Rect::new(50, 20, 85, 18),
+            Kind::Switch,
+        );
+        let mut tg_img =
+            kontra_ui_model::ImageUse::new(kontra_ui_model::AssetRef(1), Role::Background);
+        tg_img.inset = [1.0, 1.0];
+        toggle.images.push(tg_img);
+
+        tree.widgets.extend([sw, toggle]);
+        resolve(&mut tree, 0..2);
+
+        assert_eq!(
+            tree.widgets[0].rect,
+            Rect::new(10, 20, 27, 14),
+            "26x13 switch with [1, 1] inset must resolve to 27x14 so bottom/right border rows are never clipped"
+        );
+        assert_eq!(
+            tree.widgets[1].rect,
+            Rect::new(50, 20, 12, 12),
+            "11x11 toggle with [1, 1] inset must resolve to 12x12 so bottom/right edges are never clipped"
+        );
     }
 }

@@ -19,7 +19,7 @@ use crate::media::Image;
 
 /// Maximum logical dimension (width or height) eligible for small-sprite
 /// edge-directed upscaling and the 3× (`12`-quarter) HiDPI cap.
-pub(crate) const SMALL_SPRITE_MAX_DIM: u32 = 256;
+pub const SMALL_SPRITE_MAX_DIM: u32 = 256;
 
 /// Maximum logical dimension eligible for monochrome alpha-mask glyph
 /// contour upscaling (covers wide single-line bitmap labels and flat icons).

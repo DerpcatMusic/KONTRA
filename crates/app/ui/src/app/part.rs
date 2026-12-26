@@ -18,6 +18,8 @@ use morf_kit_overlay::{
     MenuItem, MenuPlace, action_menu_at, context_menu, heading, item, separator, submenu,
 };
 
+mod ample;
+
 use super::{Action, App, FACE_SCALES, Part, PartTab, View};
 use crate::{input, view};
 
@@ -276,6 +278,28 @@ pub(super) fn view(
     let el = match (stage, &mut p.face) {
         (Stage::Face, Some(face)) => {
             let t = kontra_design::kit();
+            if ample::is_ample(&face.tree) {
+                let now_s = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0.0, |d| d.as_secs_f64());
+                let (shown, moving) = face.meters.update(&p.level, now_s);
+                if moving {
+                    ui.request_frame();
+                }
+                let pair: [view::Shown; 2] = shown.first().copied().unwrap_or_default();
+                return ample::view(
+                    ui,
+                    &t,
+                    &p.name,
+                    p.mute,
+                    n,
+                    &mut face.tree,
+                    &pair,
+                    single,
+                    out,
+                )
+                .w(Len::Pct(100.));
+            }
             // The rack already took the sides off `room`; what the foot and head
             // take here comes off it too, or a lone face overflows by that much.
             let pad = if single {
@@ -293,11 +317,17 @@ pub(super) fn view(
             let dock_h = if drums.is_empty() { 0. } else { DOCK_H + HAIR };
             let below = room.1 - f64::from(pad.0[0] + pad.0[2] + dock_h);
             let room = (room.0, below.max(0.));
+            let raw_dpr = ui.viewport().ui_scale();
+            let dpr = if raw_dpr.is_finite() && raw_dpr > 0.0 {
+                raw_dpr.clamp(0.5, 4.0)
+            } else {
+                1.0
+            };
             let scale = if single {
-                fit_single(room, size)
+                fit_single_for_dpr(room, size, dpr)
             } else {
                 let chosen = FACE_SCALES.get(v.face_scale).copied().unwrap_or(0.);
-                fit(chosen, room, size)
+                fit_for_dpr(chosen, room, size, dpr)
             };
             let look = p.look.unwrap_or(v.face_look);
             face.gesture.latest = v.pointer;
@@ -1080,8 +1110,12 @@ impl DrumBench<'_> {
     }
 }
 
-fn snap_integer_scale(raw: f64) -> f64 {
-    if (1.0..=1.04).contains(&raw) {
+fn snap_integer_scale(raw: f64, dpr: f64) -> f64 {
+    // At 1× display density (`dpr <= 1.0`), keep 1.0..=1.15 snapped to native 1.0×
+    // so an 800 px Kontakt face inside an ~899 px rack stays razor-sharp 1:1 instead
+    // of micro-zooming to 1.12375×.
+    let one_hi = if dpr <= 1.0 + 1e-3 { 1.15 } else { 1.04 };
+    if (1.0..=one_hi).contains(&raw) {
         1.0
     } else if (2.0..=2.04).contains(&raw) {
         2.0
@@ -1090,15 +1124,20 @@ fn snap_integer_scale(raw: f64) -> f64 {
     }
 }
 
-fn fit_single(room: (f64, f64), size: (f64, f64)) -> f64 {
+fn fit_single_for_dpr(room: (f64, f64), size: (f64, f64), dpr: f64) -> f64 {
     if room.0 <= 0. || room.1 <= 0. || size.0 <= 0. || size.1 <= 0. {
         return 1.;
     }
     let raw = (room.0 / size.0).min(room.1 / size.1).clamp(0.1, 3.0);
-    snap_integer_scale(raw)
+    snap_integer_scale(raw, dpr)
 }
 
-pub(crate) fn fit(chosen: f64, room: (f64, f64), size: (f64, f64)) -> f64 {
+#[cfg(test)]
+fn fit_single(room: (f64, f64), size: (f64, f64)) -> f64 {
+    fit_single_for_dpr(room, size, 1.0)
+}
+
+pub(crate) fn fit_for_dpr(chosen: f64, room: (f64, f64), size: (f64, f64), dpr: f64) -> f64 {
     if chosen > 0. {
         return chosen;
     }
@@ -1116,8 +1155,13 @@ pub(crate) fn fit(chosen: f64, room: (f64, f64), size: (f64, f64)) -> f64 {
     if !raw.is_finite() || raw <= 0. {
         1.
     } else {
-        snap_integer_scale(raw.clamp(0.25, 3.))
+        snap_integer_scale(raw.clamp(0.25, 3.), dpr)
     }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn fit(chosen: f64, room: (f64, f64), size: (f64, f64)) -> f64 {
+    fit_for_dpr(chosen, room, size, 1.0)
 }
 
 /// Articulations shown before their list scrolls.
@@ -1338,6 +1382,12 @@ mod tests {
         assert_eq!(fit_single((0., 0.), (1000., 636.)), 1.);
         assert_eq!(fit(0., (1035., 660.), (1000., 636.)), 1.);
         assert_eq!(fit(0., (2030., 1300.), (1000., 636.)), 2.);
+        // At 1× DPR, an 800 px Kontakt face inside an 899 px rack snaps to crisp native 1.0×.
+        assert_eq!(super::fit_for_dpr(0., (899., 600.), (800., 500.), 1.0), 1.0);
+        // At 2× Retina DPR, smooth fit is preserved past 1.04.
+        assert!(
+            (super::fit_for_dpr(0., (899., 600.), (800., 500.), 2.0) - 899. / 800.).abs() < 1e-9
+        );
     }
 
     #[test]

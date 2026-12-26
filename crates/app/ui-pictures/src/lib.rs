@@ -22,7 +22,7 @@ mod vector;
 pub use media::{Font, Image};
 pub use metrics::em_per_height;
 pub use squash::{MIN_SQUASH, has_width_axis, line_width};
-pub use upscale::upscale_glyph;
+pub use upscale::{SMALL_SPRITE_MAX_DIM, upscale_glyph};
 pub use vector::VectorSvg;
 
 /// Async parse state of a native GPU vector `.svg` asset.
@@ -1106,6 +1106,9 @@ fn run_job(
             job.scale.min(f32::from(MAX_QUARTERS) * 0.25)
         };
         let image = look(&image).unwrap_or(image);
+        if let Some((tw, th)) = job.target_size {
+            return resize_to(image, tw, th).map(|img| (Arc::new(img), eff_scale));
+        }
         at(image, eff_scale / got).map(|img| (Arc::new(img), eff_scale))
     };
     let image = if job.path.starts_with("@stock/") {
@@ -1889,7 +1892,11 @@ const MAX_QUARTERS: u8 = 8;
 const MAX_SMALL_QUARTERS: u8 = 12;
 
 fn quarter_capped(scale: f64, max_quarters: u8) -> f32 {
-    let q = (scale * 4.).ceil() / 4.;
+    let q = if scale < 1.0 {
+        (scale * 4.).round() / 4.
+    } else {
+        (scale * 4.).ceil() / 4.
+    };
     if q.is_finite() {
         q.clamp(0.25, f64::from(max_quarters) * 0.25) as f32
     } else {
@@ -1943,6 +1950,23 @@ pub fn image_hits_alpha(img: &Image, u: f64, v: f64, threshold: u8) -> bool {
 #[must_use]
 pub fn stock_face_bytes() -> Option<Vec<u8>> {
     stock::stock_face()
+}
+
+/// Resamples `image` directly to exact `(tw, th)` pixels in a single pass:
+/// no-op when already exact, content-classified hybrid HiDPI upscale when
+/// enlarging, and premultiplied Lanczos-2 when downscaling.
+fn resize_to(image: Image, tw: u32, th: u32) -> Option<Image> {
+    if tw == 0 || th == 0 {
+        return None;
+    }
+    if image.width == tw && image.height == th {
+        return Some(image);
+    }
+    if tw >= image.width && th >= image.height {
+        upscale::upscale(&image, tw, th)
+    } else {
+        filtered(&image, tw, th, (lanczos2, 2.))
+    }
 }
 
 /// Scales `image` to `scale` (no-op at 1.0), using the content-classified
@@ -2565,6 +2589,14 @@ mod tests {
         assert_eq!(quarter(1.23), 1.25);
         assert_eq!(quarter(1.), 1.);
         assert_eq!(quarter(4.), 2.);
+        assert_eq!(quarter(0.85), 0.75);
+        assert_eq!(quarter(0.6), 0.5);
+        // Exact target-size single-pass resample for small sprites.
+        let small_src = Image::rgba(26, 13, [200u8, 180, 160, 255].repeat(26 * 13)).unwrap();
+        let exact_up = resize_to(small_src.clone(), 29, 15).unwrap();
+        assert_eq!((exact_up.width, exact_up.height), (29, 15));
+        let exact_down = resize_to(small_src, 22, 11).unwrap();
+        assert_eq!((exact_down.width, exact_down.height), (22, 11));
         // Shrunk by half, a flat picture stays flat.
         let grey = Image::rgba(4, 4, [90u8, 90, 90, 255].repeat(16));
         let small = grey.and_then(|i| at(i, 0.5));

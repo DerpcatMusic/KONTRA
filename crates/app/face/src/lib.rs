@@ -1283,7 +1283,7 @@ fn effective_control_size(ui: &ui::Interface, w: &ui::Widget, r: ui::Rect) -> (f
         .iter()
         .filter(|i| i.role != ui::Role::Handle)
         .find_map(|i| match &ui.assets.get(i.asset.0)?.kind {
-            ui::AssetKind::Image(m) => m.size.map(|s| (s, m.stretch)),
+            ui::AssetKind::Image(m) => m.size.map(|s| (s, m.stretch, i.inset)),
             ui::AssetKind::BitmapFont | ui::AssetKind::TrueTypeFont => None,
         });
     let mut stock = [false; 2];
@@ -1302,12 +1302,12 @@ fn effective_control_size(ui: &ui::Interface, w: &ui::Widget, r: ui::Rect) -> (f
             stock[1] = true;
         }
     }
-    if let Some((size, stretch)) = pic.filter(|_| !matches!(w.kind, ui::Kind::Xy { .. })) {
+    if let Some((size, stretch, inset)) = pic.filter(|_| !matches!(w.kind, ui::Kind::Xy { .. })) {
         if !stretch[0] || stock[0] {
-            ew = size.width;
+            ew = size.width + f64::from(inset[0]);
         }
         if !stretch[1] || stock[1] {
-            eh = size.height;
+            eh = size.height + f64::from(inset[1]);
         }
     }
     (ew, eh)
