@@ -16,9 +16,9 @@ mod callbacks {
     use kontra_stream::{BlobKey, MemSource, Store, StoreConfig};
 
     use super::support::{
-        MONO_F32 as FMT, RATE, dc_zone as zone, engine_level as level, ksp_engine as engine,
-        ksp_engine_plan, ksp_engine_with_files as engine_with_files, timed_cc as cc,
-        timed_off as off, timed_on as on,
+        MONO_F32 as FMT, RATE, dc_zone as zone, dc_zone_tagged, engine_level as level,
+        ksp_engine as engine, ksp_engine_plan, ksp_engine_with_files as engine_with_files,
+        timed_cc as cc, timed_off as off, timed_on as on,
     };
 
     /// The events sent in each block of one case.
@@ -148,6 +148,230 @@ mod callbacks {
         assert_eq!(e.last_message(), "heard 72");
         assert_eq!(level(&mut e, &[off(60)]), 0.0);
         assert_eq!(e.active_voices(), 0);
+    }
+    /// Ignores the note it is handed and sounds its own until that one's release.
+    const PORTAMENTO: &str = "on init
+            declare $own
+        end on
+        on note
+            ignore_event($EVENT_ID)
+            $own := play_note($EVENT_NOTE, $EVENT_VELOCITY, 0, 0)
+        end on
+        on release
+            if ($EVENT_NOTE = 72)
+                message(\"released\")
+                note_off($own)
+            end if
+        end on";
+
+    /// `zones` played through `sources`, one script slot each.
+    fn scripted(store: &Store, zones: Vec<Zone>, sources: &[&str]) -> Engine {
+        Engine::new(
+            Arc::new(scripted_plan(zones, sources)),
+            store.client(),
+            RATE,
+        )
+    }
+    fn scripted_plan(zones: Vec<Zone>, sources: &[&str]) -> Plan {
+        let mut plan = Plan::new(zones, 16);
+        for g in &mut plan.groups {
+            g.mods.clear();
+        }
+        plan.scripts = sources
+            .iter()
+            .map(|s| kontra_host::script::plan(&kontra_ksp::compile(s, &[]).unwrap(), &[], &[]))
+            .collect();
+        plan
+    }
+    /// A portamento script after another one ignores the note it is handed and
+    /// sounds its own until that note's release: the ignored child has no voice,
+    /// yet hears the key go up.
+    #[test]
+    fn an_ignored_child_still_hears_its_keys_release() {
+        let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+        let mut z = zone(&mut store, 0.5, 0);
+        z.keys = 72..=72;
+        let mut e = scripted(
+            &store,
+            vec![z],
+            &[
+                "on note
+            ignore_event($EVENT_ID)
+            play_note($EVENT_NOTE + 12, $EVENT_VELOCITY, 0, -1)
+        end on",
+                PORTAMENTO,
+            ],
+        );
+        assert!((level(&mut e, &[on(60)]) - 0.5).abs() < 1e-3);
+        assert!((level(&mut e, &[]) - 0.5).abs() < 1e-3);
+        assert_eq!(e.last_message(), "");
+        assert!((level(&mut e, &[cc(64, 127), off(60)]) - 0.5).abs() < 1e-3);
+        assert_eq!(level(&mut e, &[cc(64, 0)]), 0.0);
+        assert_eq!(e.last_message(), "released");
+        assert_eq!(e.active_voices(), 0);
+    }
+    /// The ignored child of a note with no set length waits as long as that one
+    /// sounds: `end` is what its script does at key-up; its sample is short.
+    fn child_of_untimed(end: &str) -> (Engine, usize) {
+        let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+        let mut parent = dc_zone_tagged(&mut store, "short", 0.5, 0, 12_000);
+        (parent.keys, parent.root) = (84..=84, 84);
+        let mut own = zone(&mut store, 0.5, 0);
+        (own.keys, own.root) = (72..=72, 72);
+        let first = format!(
+            "on init
+            declare $parent
+        end on
+        on note
+            ignore_event($EVENT_ID)
+            $parent := play_note(84, $EVENT_VELOCITY, 0, 0)
+        end on
+        on release
+            {end}
+        end on"
+        );
+        let mut e = scripted(
+            &store,
+            vec![parent, own],
+            &[
+                &first,
+                "on note
+            if ($EVENT_NOTE = 84)
+                play_note(72, $EVENT_VELOCITY, 0, -1)
+            end if
+        end on",
+                "on init
+            declare $own
+        end on
+        on note
+            if ($EVENT_NOTE = 72)
+                ignore_event($EVENT_ID)
+                $own := play_note(72, $EVENT_VELOCITY, 0, 0)
+            end if
+        end on
+        on release
+            if ($EVENT_NOTE = 72)
+                message(\"released\")
+                note_off($own)
+            end if
+        end on",
+            ],
+        );
+        assert!((level(&mut e, &[on(60)]) - 1.0).abs() < 1e-3);
+        assert!((level(&mut e, &[]) - 1.0).abs() < 1e-3);
+        let mut ended = 0;
+        for events in [&[off(60)][..], &[], &[]] {
+            level(&mut e, events);
+            ended += e.ended().len();
+        }
+        (e, ended)
+    }
+    #[test]
+    fn an_ignored_child_hears_its_untimed_parents_note_off() {
+        let (e, _) = child_of_untimed("note_off($parent)");
+        assert_eq!(e.last_message(), "released");
+        assert_eq!(e.active_voices(), 0);
+    }
+    #[test]
+    fn an_ignored_child_goes_with_a_parent_that_fell_silent() {
+        let (e, ended) = child_of_untimed("");
+        assert_eq!(e.last_message(), "");
+        assert_eq!(e.active_voices(), 1);
+        // The key's note, the parent and the child; only `$own` is left.
+        assert_eq!(ended, 3);
+    }
+    /// An arpeggiator's timed note, ignored by the script after it: its length
+    /// still ends in `on release`, with the key down.
+    #[test]
+    fn an_ignored_timed_note_still_hears_its_end() {
+        let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+        let mut z = zone(&mut store, 0.5, 0);
+        z.keys = 72..=72;
+        let mut e = scripted(
+            &store,
+            vec![z],
+            &[
+                "on note
+            ignore_event($EVENT_ID)
+            play_note($EVENT_NOTE + 12, $EVENT_VELOCITY, 0, 200000)
+        end on",
+                PORTAMENTO,
+            ],
+        );
+        assert!((level(&mut e, &[on(60)]) - 0.5).abs() < 1e-3);
+        assert!((level(&mut e, &[]) - 0.5).abs() < 1e-3);
+        // 200 ms = 9600 frames: inside the third 4096-frame block.
+        level(&mut e, &[]);
+        assert_eq!(level(&mut e, &[]), 0.0);
+        assert_eq!(e.last_message(), "released");
+        assert_eq!(e.active_voices(), 0);
+    }
+    /// A script's note that is only kept for its release is not a held key:
+    /// with the pedal down, the key itself still sounds.
+    #[test]
+    fn an_ignored_script_note_does_not_stop_its_key() {
+        let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+        let mut z = zone(&mut store, 0.5, 0);
+        z.keys = 60..=60;
+        let mut plan = scripted_plan(
+            vec![z],
+            &[
+                "on note
+            if ($EVENT_NOTE = 36)
+                play_note(60, $EVENT_VELOCITY, 0, 200000)
+            end if
+        end on",
+                "on note
+            if (get_event_par($EVENT_ID, $EVENT_PAR_SOURCE) # -1)
+                ignore_event($EVENT_ID)
+            end if
+        end on
+        on release
+            message(\"released \" & $EVENT_NOTE)
+        end on",
+            ],
+        );
+        plan.sustain_pedal = kontra_engine::SustainPedal::SustainNoRetrigger;
+        let mut e = Engine::new(Arc::new(plan), store.client(), RATE);
+        assert_eq!(level(&mut e, &[on(36)]), 0.0);
+        assert!((level(&mut e, &[cc(64, 127), on(60)]) - 0.5).abs() < 1e-3);
+        level(&mut e, &[]);
+        assert!((level(&mut e, &[]) - 0.5).abs() < 1e-3);
+        assert_eq!(e.last_message(), "released 60");
+    }
+    /// Nor does such a note meet a group's "start on key" condition.
+    #[test]
+    fn an_ignored_script_note_is_no_held_key_to_a_group() {
+        let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+        let mut z = zone(&mut store, 0.5, 0);
+        z.keys = 60..=60;
+        let mut e = scripted(
+            &store,
+            vec![z],
+            &[
+                "on note
+            if ($EVENT_NOTE = 36)
+                play_note(40, $EVENT_VELOCITY, 0, 200000)
+            end if
+        end on",
+                "on init
+            set_engine_par($ENGINE_PAR_START_CRITERIA_MODE, $START_CRITERIA_ON_KEY, 0, 0, -1)
+            set_engine_par($ENGINE_PAR_START_CRITERIA_KEY_MIN, 40, 0, 0, -1)
+            set_engine_par($ENGINE_PAR_START_CRITERIA_KEY_MAX, 40, 0, 0, -1)
+        end on
+        on note
+            if (get_event_par($EVENT_ID, $EVENT_PAR_SOURCE) # -1)
+                ignore_event($EVENT_ID)
+            end if
+        end on
+        on release
+        end on",
+            ],
+        );
+        assert_eq!(level(&mut e, &[on(36)]), 0.0);
+        assert_eq!(level(&mut e, &[on(60)]), 0.0);
+        assert_eq!(level(&mut e, &[off(60), on(40)]), 0.0);
+        assert!((level(&mut e, &[on(60)]) - 0.5).abs() < 1e-3);
     }
     /// Una Corda: the script ignores the key's note and plays a child for its
     /// length, then ignores the key's release too (it only tracks its own ids).

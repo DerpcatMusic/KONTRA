@@ -1494,7 +1494,10 @@ impl Engine {
         {
             let mut hits = std::mem::take(&mut self.hits);
             self.notes.select(&mut hits, |n| {
-                !n.released && n.host.port_channel() == host.port_channel() && n.key == host.key
+                !n.released
+                    && !n.only_awaits_release()
+                    && n.host.port_channel() == host.port_channel()
+                    && n.key == host.key
             });
             let suppressed = !hits.is_empty();
             for &nr in &hits {

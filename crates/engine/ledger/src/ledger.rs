@@ -207,6 +207,12 @@ impl Note {
         }
     }
 
+    /// A script's note another ignored, kept only to hear its release: no
+    /// key is down for it.
+    pub fn only_awaits_release(&self) -> bool {
+        self.ignored && self.origin != Origin::Host
+    }
+
     /// The key went up, whether or not its release was ignored.
     pub fn is_up(&self) -> bool {
         self.released || self.key_up
@@ -438,6 +444,21 @@ impl Ledger {
             .filter(|e| e.generation == r.generation)?
             .note
             .as_ref()
+    }
+
+    /// Whether the release of `r` is still to come: its key's, its own
+    /// scheduled end or its parent's. A parent with no set end counts while
+    /// it `sounds`: a silent one stays only for its children.
+    pub fn awaits_release(&self, r: NoteRef, sounds: &impl Fn(NoteRef) -> bool) -> bool {
+        self.get(r).is_some_and(|n| match n.origin {
+            Origin::Host => !n.is_up() || n.pedal_held || n.sostenuto_held,
+            _ if n.is_up() => false,
+            Origin::Script => n.end_epoch != 0,
+            Origin::Child(p) => {
+                let ends = |p| sounds(p) && self.get(p).is_some_and(|n| !n.is_up());
+                n.end_epoch != 0 || ends(p) || self.awaits_release(p, sounds)
+            }
+        })
     }
 
     /// As [`Self::get`], to change it.

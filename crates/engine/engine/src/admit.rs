@@ -349,8 +349,9 @@ impl Engine {
                 continue;
             }
             let waiting = release_triggers
-                && self.notes.get(note).is_some_and(|n| {
-                    n.origin == Origin::Host && (!n.is_up() || n.pedal_held || n.sostenuto_held)
+                && (self.notes.get(note)).is_some_and(|n| n.origin == Origin::Host || n.ignored)
+                && (self.notes).awaits_release(note, &|n| {
+                    self.admission.get(n.slot()).is_some_and(|m| m.playing)
                 });
             if !waiting
                 && !self.has_callback(note)
