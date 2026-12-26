@@ -29,11 +29,34 @@ pub struct BankSource {
     pub name: String,
 }
 
+/// Whether `dir` is Toontrack's empty `"Dummy ERROR"` sentinel (`SL-Dummy`).
+#[must_use]
+pub fn is_dummy_library(dir: &Path) -> bool {
+    if dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("SL-Dummy"))
+    {
+        return true;
+    }
+    let Ok(bytes) = std::fs::read(dir.join("Name")) else {
+        return false;
+    };
+    let Ok(nodes) = text::parse_bytes(&bytes) else {
+        return false;
+    };
+    config::library_name(&nodes).is_some_and(|parsed| {
+        parsed.id.eq_ignore_ascii_case("SL-Dummy")
+            || parsed.title.eq_ignore_ascii_case("Dummy ERROR")
+    })
+}
+
 /// Whether `dir` is a library: a `Name` file and at least one sound bank
-/// (loose `Sounds/soundb*.obw` or inside a `StackPack*` `ttfs` archive).
+/// (loose `Sounds/soundb*.obw` or inside a `StackPack*` `ttfs` archive),
+/// excluding Toontrack's empty `"Dummy ERROR"` (`SL-Dummy`) sentinel.
 #[must_use]
 pub fn is_library(dir: &Path) -> bool {
-    dir.join("Name").is_file() && !bank_sources(dir).is_empty()
+    !is_dummy_library(dir) && dir.join("Name").is_file() && !bank_sources(dir).is_empty()
 }
 
 /// The library's loose banks, sorted by number (`soundb2` before `soundb10`).
@@ -386,6 +409,28 @@ mod tests {
         let (ezx_src, ezx_got) = read_soundstats(&ezx_dir).unwrap();
         assert!(ezx_src.ends_with("StackPack0"));
         assert_eq!(ezx_got, stats_bytes);
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn dummy_sentinel_library_is_rejected_by_is_library() {
+        let root = std::env::temp_dir().join(format!("kontra-tt-dummy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let by_dir = root.join("SL-Dummy");
+        std::fs::create_dir_all(by_dir.join("Sounds")).unwrap();
+        std::fs::write(by_dir.join("Name"), b"\"Dummy ERROR\" SL-Dummy\n").unwrap();
+        std::fs::write(by_dir.join("Sounds/soundb0.obw"), b"RIFF").unwrap();
+        assert!(is_dummy_library(&by_dir));
+        assert!(!is_library(&by_dir));
+
+        let by_name = root.join("RenamedDummy");
+        std::fs::create_dir_all(by_name.join("Sounds")).unwrap();
+        std::fs::write(by_name.join("Name"), b"\"Dummy ERROR\" SL-Dummy\n").unwrap();
+        std::fs::write(by_name.join("Sounds/soundb0.obw"), b"RIFF").unwrap();
+        assert!(is_dummy_library(&by_name));
+        assert!(!is_library(&by_name));
 
         std::fs::remove_dir_all(&root).unwrap();
     }

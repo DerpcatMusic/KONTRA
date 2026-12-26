@@ -3,7 +3,7 @@
 //! presets with the SDX/EZX library (or libraries, for cross-library X-drums)
 //! they name.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
@@ -127,13 +127,40 @@ fn children(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// Maximum directory depth searched beneath each root in [`find_library`].
+/// Covers common nested layouts such as `<root>/Superior Drummer/EZDrummer/SL-Avatar` (depth 3)
+/// with one extra level of headroom.
+const MAX_SEARCH_DEPTH: usize = 4;
+
+fn skip_search_dir(dir: &Path) -> bool {
+    let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if name.starts_with('.') {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("graphics")
+        || matches!(
+            lower.as_str(),
+            "samples"
+                | "midi"
+                | "audio"
+                | "sounds"
+                | "sampleprojs"
+                | "combinedpresets"
+                | "presets"
+                | "node_modules"
+        )
+}
+
 fn names_library(dir: &Path, id: &str) -> bool {
     library::is_library(dir) && Library::open(dir).is_ok_and(|l| l.name.id.eq_ignore_ascii_case(id))
 }
 
 /// The folder of the library `id` (`SL-AVATAR`): a library among the
 /// preset's ancestors (a project in the library's `SampleProjs`), their
-/// children, or under `roots`.
+/// children, or a bounded breadth-first search up to depth 4 under `roots`.
 #[must_use]
 pub fn find_library(preset: &Path, id: &str, roots: &[PathBuf]) -> Option<PathBuf> {
     for a in preset.ancestors().skip(1).take(4) {
@@ -144,13 +171,26 @@ pub fn find_library(preset: &Path, id: &str, roots: &[PathBuf]) -> Option<PathBu
             return Some(c);
         }
     }
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
     for root in roots {
-        for dir in std::iter::once(root.clone()).chain(children(root)) {
-            if names_library(&dir, id) {
+        if visited.insert(root.clone()) {
+            queue.push_back((root.clone(), 0usize));
+        }
+    }
+    while let Some((dir, depth)) = queue.pop_front() {
+        if library::is_library(&dir) {
+            if Library::open(&dir).is_ok_and(|l| l.name.id.eq_ignore_ascii_case(id)) {
                 return Some(dir);
             }
-            if let Some(c) = children(&dir).into_iter().find(|c| names_library(c, id)) {
-                return Some(c);
+            continue;
+        }
+        if depth >= MAX_SEARCH_DEPTH {
+            continue;
+        }
+        for child in children(&dir) {
+            if !skip_search_dir(&child) && visited.insert(child.clone()) {
+                queue.push_back((child, depth + 1));
             }
         }
     }
@@ -1064,5 +1104,45 @@ mod tests {
         assert!(!is_compound_file(Path::new(
             "Toontrack/CombinedPresets/SL-Avatar/Cover.png"
         )));
+    }
+
+    #[test]
+    fn find_library_discovers_depth_3_and_4_and_skips_heavy_subdirs() {
+        let root = std::env::temp_dir().join(format!("kontra-tt-find-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Depth 3: <root>/Superior Drummer/EZDrummer/SL-Avatar
+        let avatar = root.join("Superior Drummer/EZDrummer/SL-Avatar");
+        std::fs::create_dir_all(avatar.join("Sounds")).unwrap();
+        std::fs::write(avatar.join("Name"), b"\"N.Y. - AVATAR\" SL-AVATAR\n").unwrap();
+        std::fs::write(avatar.join("Sounds/soundb0.obw"), b"RIFF").unwrap();
+
+        // Depth 4: <root>/A/B/C/SL-Deep
+        let deep = root.join("A/B/C/SL-Deep");
+        std::fs::create_dir_all(deep.join("Sounds")).unwrap();
+        std::fs::write(deep.join("Name"), b"\"Deep\" SL-DEEP\n").unwrap();
+        std::fs::write(deep.join("Sounds/soundb0.obw"), b"RIFF").unwrap();
+
+        // Skipped heavy subtree (`Samples/SL-Skipped`) must not be traversed.
+        let skipped = root.join("Samples/SL-Skipped");
+        std::fs::create_dir_all(skipped.join("Sounds")).unwrap();
+        std::fs::write(skipped.join("Name"), b"\"Skipped\" SL-SKIPPED\n").unwrap();
+        std::fs::write(skipped.join("Sounds/soundb0.obw"), b"RIFF").unwrap();
+
+        let preset = Path::new("/nonexistent/CombinedPresets/SL-Avatar/Pack/Kit");
+        assert_eq!(
+            find_library(preset, "SL-Avatar", std::slice::from_ref(&root)),
+            Some(avatar)
+        );
+        assert_eq!(
+            find_library(preset, "SL-DEEP", std::slice::from_ref(&root)),
+            Some(deep)
+        );
+        assert_eq!(
+            find_library(preset, "SL-SKIPPED", std::slice::from_ref(&root)),
+            None
+        );
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

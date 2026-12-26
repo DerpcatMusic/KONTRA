@@ -600,6 +600,7 @@ mod compat_registrations {
                 let text = String::from_utf8_lossy(&b);
                 wins.extend(reg_file(&text));
                 wins.extend(uvi_reg_file(&text));
+                wins.extend(toontrack_reg_file(&text));
             }
         }
         let c = prefix.join("drive_c");
@@ -1217,36 +1218,77 @@ mod compat_registrations {
         out
     }
 
-    /// Parses Toontrack path values (`HomePath`, `SoundPath`, `SLPath`, `Path`)
-    /// from Windows `reg query` output.
+    fn is_toontrack_path_key(key: &str) -> bool {
+        let lower = key.to_ascii_lowercase();
+        matches!(lower.as_str(), "homepath" | "soundpath" | "slpath" | "path")
+            || lower.starts_with("sl_path_")
+            || lower.starts_with("sl_pathb_")
+    }
+
+    /// Parses Toontrack path values (`HomePath`, `SoundPath`, `SLPath`, `Path`,
+    /// `SL_Path_*`, `SL_PathB_*`) from Windows `reg query` output.
     #[must_use]
     pub fn toontrack_reg_query(text: &str) -> Vec<String> {
         let mut out = Vec::new();
-        for key in ["HomePath", "SoundPath", "SLPath", "Path"] {
-            for v in reg_query_value(text, key) {
-                if looks_like_dir_path(&v) && !out.contains(&v) {
-                    out.push(v);
+        for l in text.lines() {
+            let trimmed = l.trim();
+            let Some((key, rest)) = trimmed.split_once(char::is_whitespace) else {
+                continue;
+            };
+            if !is_toontrack_path_key(key) {
+                continue;
+            }
+            let rest = rest.trim_start();
+            let Some(value) = rest
+                .strip_prefix("REG_SZ")
+                .or_else(|| rest.strip_prefix("REG_EXPAND_SZ"))
+                .map(str::trim)
+            else {
+                continue;
+            };
+            if value.is_empty() || value.starts_with('<') {
+                continue;
+            }
+            for part in value.split(';') {
+                let cleaned = part.trim();
+                if looks_like_dir_path(cleaned) && !out.iter().any(|p| p == cleaned) {
+                    out.push(cleaned.to_owned());
                 }
             }
         }
         out
     }
 
-    /// Parses Toontrack path values from Wine `.reg` text.
+    /// Parses Toontrack path values (`HomePath`, `SoundPath`, `SLPath`, `Path`,
+    /// `SL_Path_*`, `SL_PathB_*`) from Wine `.reg` text (`Superior2` / `Superior3`
+    /// / `EZDrummer` under `[Software\\...\\Toontrack\\...]`).
     #[must_use]
     pub fn toontrack_reg_file(text: &str) -> Vec<String> {
         let mut out = Vec::new();
-        for prefix in [
-            "\"HomePath\"=\"",
-            "\"SoundPath\"=\"",
-            "\"SLPath\"=\"",
-            "\"Path\"=\"",
-        ] {
-            for v in reg_section_values(text, "toontrack", prefix) {
-                let cleaned = v.strip_suffix('"').unwrap_or(v).replace("\\\\", "\\");
-                if looks_like_dir_path(&cleaned) && !out.contains(&cleaned) {
-                    out.push(cleaned);
-                }
+        let mut active = false;
+        for line in text.lines().map(str::trim) {
+            if line.starts_with('[') {
+                active = line.to_ascii_lowercase().contains("toontrack");
+                continue;
+            }
+            if !active {
+                continue;
+            }
+            let Some(rest) = line.strip_prefix('"') else {
+                continue;
+            };
+            let Some((key, after_key)) = rest.split_once("\"=\"") else {
+                continue;
+            };
+            if !is_toontrack_path_key(key) {
+                continue;
+            }
+            let cleaned = after_key
+                .strip_suffix('"')
+                .unwrap_or(after_key)
+                .replace("\\\\", "\\");
+            if looks_like_dir_path(&cleaned) && !out.contains(&cleaned) {
+                out.push(cleaned);
             }
         }
         out
@@ -2421,10 +2463,22 @@ HKEY_LOCAL_MACHINE\SOFTWARE\Toontrack\Superior\Superior3
         let wine_reg = r#"
 [Software\\Toontrack\\Superior\\EZDrummer] 1700000000
 "HomePath"="C:\\ProgramData\\Toontrack\\EZDrummer"
+
+[Software\\Wow6432Node\\Toontrack\\Superior\\Superior2] 1795613472
+"SDIVersion"="2.5"
+"SL_Path_SL-AVATAR"="D:\\Libraries\\Superior Drummer\\EZDrummer\\SL-Avatar"
+"SL_PathB_SL-AVATAR"="D:\\Libraries\\Superior Drummer\\EZDrummer\\SL-Avatar"
+
+[Software\\Wow6432Node\\Toontrack\\Superior\\Superior3] 1795613473
+"SL_Path_SL-ROOMS"="E:\\Audio\\Toontrack\\SL-Rooms"
 "#;
         assert_eq!(
             toontrack_reg_file(wine_reg),
-            vec![r"C:\ProgramData\Toontrack\EZDrummer"]
+            vec![
+                r"C:\ProgramData\Toontrack\EZDrummer",
+                r"D:\Libraries\Superior Drummer\EZDrummer\SL-Avatar",
+                r"E:\Audio\Toontrack\SL-Rooms",
+            ]
         );
 
         let plist = r#"

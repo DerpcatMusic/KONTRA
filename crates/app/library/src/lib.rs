@@ -669,12 +669,139 @@ pub fn scan_incremental(
     if progress.canceled() {
         return None;
     }
+    reconcile_toontrack_combined_presets(&mut libraries);
     cache.forget_unseen();
     Some(Catalog {
         libraries: unique(libraries),
         issues,
         roots: statuses,
     })
+}
+
+/// Extracts the lowercase `<LIB_ID>` segment from a Toontrack `CombinedPresets/<LIB_ID>/...` path.
+fn combined_preset_lib_id(path: &Path) -> Option<String> {
+    let mut saw_combined = false;
+    for comp in path.components() {
+        let std::path::Component::Normal(seg) = comp else {
+            continue;
+        };
+        let s = seg.to_string_lossy();
+        if saw_combined {
+            return (!s.is_empty()).then(|| s.to_ascii_lowercase());
+        }
+        if s.eq_ignore_ascii_case("CombinedPresets") {
+            saw_combined = true;
+        }
+    }
+    None
+}
+
+/// Collects lowercase library IDs for an installed Toontrack sound library
+/// (`Name` file ID plus folder name), returning empty when `dir` is missing
+/// sound banks or is the `SL-Dummy` sentinel.
+fn installed_toontrack_ids(dir: &Path) -> Vec<String> {
+    if !has_toontrack_sounds(dir) {
+        return Vec::new();
+    }
+    let Ok(bytes) = std::fs::read(dir.join("Name")) else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let first = text.lines().next().unwrap_or_default();
+    let (title, id) = parse_toontrack_name_line(first);
+    if is_toontrack_dummy(dir, &title, id.as_deref()) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if let Some(id) = id {
+        out.push(id.to_ascii_lowercase());
+    }
+    if let Some(folder) = dir.file_name().and_then(|n| n.to_str()) {
+        let lower = folder.to_ascii_lowercase();
+        if !lower.is_empty() && !out.contains(&lower) {
+            out.push(lower);
+        }
+    }
+    out
+}
+
+/// Drops `CombinedPresets/<LIB_ID>/*` entries whose `<LIB_ID>` is not among
+/// the scanned installed Toontrack libraries, and folds installed ones cleanly
+/// into their owning library.
+fn reconcile_toontrack_combined_presets(libraries: &mut Vec<Library>) {
+    let mut installed: HashMap<String, usize> = HashMap::new();
+    for (idx, lib) in libraries.iter().enumerate() {
+        if lib.format != Format::Toontrack || lib.dir.is_file() {
+            continue;
+        }
+        for id in installed_toontrack_ids(&lib.dir) {
+            installed.entry(id).or_insert(idx);
+        }
+    }
+
+    #[derive(Default)]
+    struct FoldedPresets {
+        presets: Vec<PathBuf>,
+        stamps: Vec<(PathBuf, u128)>,
+    }
+
+    let mut folded: HashMap<usize, FoldedPresets> = HashMap::new();
+    for (idx, lib) in libraries.iter_mut().enumerate() {
+        if !lib
+            .presets
+            .iter()
+            .any(|p| combined_preset_lib_id(p).is_some())
+        {
+            continue;
+        }
+        let stamps = lib.stamps.clone();
+        let mut kept = Vec::with_capacity(lib.presets.len());
+        for preset in std::mem::take(&mut lib.presets) {
+            let Some(lib_id) = combined_preset_lib_id(&preset) else {
+                kept.push(preset);
+                continue;
+            };
+            match installed.get(&lib_id).copied() {
+                Some(target) if target == idx => kept.push(preset),
+                Some(target) => {
+                    let entry = folded.entry(target).or_default();
+                    if let Some(parent) = preset.parent()
+                        && let Some(stamp) = stamps.iter().find(|(p, _)| p == parent)
+                        && !entry.stamps.iter().any(|(p, _)| p == &stamp.0)
+                    {
+                        entry.stamps.push(stamp.clone());
+                    }
+                    entry.presets.push(preset);
+                }
+                None => {}
+            }
+        }
+        lib.presets = kept;
+    }
+
+    for (target, extra) in folded {
+        let Some(lib) = libraries.get_mut(target) else {
+            continue;
+        };
+        let mut seen: BTreeSet<PathBuf> = lib.presets.iter().cloned().collect();
+        for p in extra.presets {
+            if seen.insert(p.clone()) {
+                lib.presets.push(p);
+            }
+        }
+        for (p, t) in extra.stamps {
+            if !lib.stamps.iter().any(|(sp, _)| sp == &p) {
+                lib.stamps.push((p, t));
+            }
+        }
+        let dir = lib.dir.clone();
+        lib.presets.sort_by_cached_key(|p| {
+            let inside = p.strip_prefix(&dir).unwrap_or(p);
+            (natural(&inside.to_string_lossy()), p.clone())
+        });
+    }
+
+    libraries.retain(|lib| !lib.presets.is_empty() || lib.protection.is_protected());
 }
 
 /// Per-format `(format, libraries, patches)` counts for `libraries`, sorted by
@@ -1021,8 +1148,33 @@ fn synthesized_toontrack_kits(dir: &Path, title: &str) -> Vec<PathBuf> {
     vec![container.join(fallback)]
 }
 
+fn parse_toontrack_name_line(first: &str) -> (String, Option<String>) {
+    let mut parts = first.split('"');
+    let _before = parts.next();
+    if let Some(quoted) = parts.next() {
+        let title = quoted.trim().to_owned();
+        let id = parts
+            .next()
+            .and_then(|rest| rest.split_whitespace().next())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        (title, id)
+    } else {
+        (first.trim().to_owned(), None)
+    }
+}
+
+fn is_toontrack_dummy(dir: &Path, title: &str, id: Option<&str>) -> bool {
+    dir.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("SL-Dummy"))
+        || id.is_some_and(|s| s.eq_ignore_ascii_case("SL-Dummy"))
+        || title.eq_ignore_ascii_case("Dummy ERROR")
+}
+
 /// The title of the Toontrack (SDX / EZX / SD3) library in `dir`: a `Name` file
-/// (`"N.Y. - AVATAR" SL-AVATAR`) beside `Sounds/*.obw` or `StackPack*` banks.
+/// (`"N.Y. - AVATAR" SL-AVATAR`) beside `Sounds/*.obw` or `StackPack*` banks,
+/// excluding Toontrack's empty `"Dummy ERROR"` (`SL-Dummy`) sentinel.
 #[must_use]
 pub fn toontrack_title(dir: &Path) -> Option<String> {
     if !has_toontrack_sounds(dir) {
@@ -1031,11 +1183,11 @@ pub fn toontrack_title(dir: &Path) -> Option<String> {
     let text = std::fs::read(dir.join("Name")).ok()?;
     let text = String::from_utf8_lossy(&text);
     let first = text.lines().next().unwrap_or_default();
-    let title = first
-        .split('"')
-        .nth(1)
-        .map_or_else(|| first.trim(), str::trim);
-    Some(title.to_owned())
+    let (title, id) = parse_toontrack_name_line(first);
+    if is_toontrack_dummy(dir, &title, id.as_deref()) {
+        return None;
+    }
+    Some(title)
 }
 
 pub(crate) fn ext(path: &Path) -> String {
@@ -2209,5 +2361,95 @@ mod tests {
             ..RootStatus::default()
         };
         assert_eq!(other.health(), FolderHealth::Error("i/o fault".into()));
+    }
+
+    #[test]
+    fn toontrack_scan_filters_dummy_and_uninstalled_combined_presets_and_folds_installed() {
+        let root =
+            std::env::temp_dir().join(format!("kontra-lib-tt-combined-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Root A: Wine ProgramData/Toontrack with SL-Dummy + CombinedPresets (1 installed, 2 uninstalled)
+        let root_a = root.join("ProgramData/Toontrack");
+        let dummy = root_a.join("Superior Drummer 3/SL-Dummy");
+        std::fs::create_dir_all(dummy.join("Sounds")).unwrap();
+        std::fs::write(dummy.join("Name"), b"\"Dummy ERROR\" SL-Dummy\n").unwrap();
+        std::fs::write(dummy.join("Sounds/soundb0.obw"), b"RIFF").unwrap();
+        std::fs::write(dummy.join("Configs"), b"").unwrap();
+        assert_eq!(toontrack_title(&dummy), None);
+
+        let cp = root_a.join("Superior2/CombinedPresets");
+        for (lib_id, pack, preset_name) in [
+            ("SL-Avatar", "Joe Sturgis Avatar Pack", "Re-Rock"),
+            ("SL-Allaire", "Allaire Pack", "Fake Allaire Kit"),
+            ("EZPOPROCK", "PopRock Pack", "Fake PopRock Kit"),
+        ] {
+            let dir = cp.join(lib_id);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join(pack),
+                format!("\"{preset_name}\" {{\nHQ {{ soundlib {lib_id} }}\n}}\n"),
+            )
+            .unwrap();
+        }
+
+        // Root B: Installed SL-Avatar library in a separate nested folder
+        let root_b = root.join("Libraries");
+        let avatar = root_b.join("Superior Drummer/EZDrummer/SL-Avatar");
+        std::fs::create_dir_all(avatar.join("Sounds")).unwrap();
+        std::fs::write(avatar.join("Name"), b"\"N.Y. - AVATAR\" SL-AVATAR\n").unwrap();
+        std::fs::write(avatar.join("Sounds/soundb0.obw"), b"RIFF").unwrap();
+        std::fs::write(
+            avatar.join("compoundpresetconf"),
+            "\"Avatar Default\" {\nHQ { soundlib SL-AVATAR }\n}\n",
+        )
+        .unwrap();
+
+        let mut cache = Cache::default();
+        let progress = Progress::default();
+        let catalog = scan(
+            &[
+                Root {
+                    path: root_a,
+                    single: false,
+                    auto: false,
+                },
+                Root {
+                    path: root_b,
+                    single: false,
+                    auto: false,
+                },
+            ],
+            &progress,
+            &mut cache,
+            &|_| Ok(Vec::new()),
+        )
+        .expect("scan completed");
+
+        // Only SL-Avatar should survive: SL-Dummy, SL-Allaire, and EZPOPROCK are filtered out.
+        assert_eq!(
+            catalog.libraries.len(),
+            1,
+            "got: {:?}",
+            catalog
+                .libraries
+                .iter()
+                .map(|l| &l.name)
+                .collect::<Vec<_>>()
+        );
+        let lib = &catalog.libraries[0];
+        assert_eq!(lib.name, "N.Y. - AVATAR");
+        assert_eq!(lib.format, Format::Toontrack);
+        let names: Vec<String> = lib
+            .presets
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.contains(&"Avatar Default".to_owned()), "{names:?}");
+        assert!(names.contains(&"Re-Rock".to_owned()), "{names:?}");
+        assert!(!names.contains(&"Fake Allaire Kit".to_owned()), "{names:?}");
+        assert!(!names.contains(&"Fake PopRock Kit".to_owned()), "{names:?}");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

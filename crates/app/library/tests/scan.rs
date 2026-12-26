@@ -977,6 +977,7 @@ fn scans_ezx_stackpack_compound_presets_presetless_sd3_configs_and_hydrogen_drum
     assert_eq!(
         ezx.presets,
         vec![
+            dir.join("Toontrack/CombinedPresets/EZX_POP/ArtistPack/Tight Pop"),
             dir.join("Toontrack/EZX_Pop/compoundpresetconf/Original Mix"),
             dir.join("Toontrack/EZX_Pop/compoundpresetconf/Punchy Rock"),
         ]
@@ -994,15 +995,12 @@ fn scans_ezx_stackpack_compound_presets_presetless_sd3_configs_and_hydrogen_drum
         vec![dir.join("Toontrack/SL-SD3_Electronic/Configs/SD3 Electronic")]
     );
 
-    let combined = catalog
-        .libraries
-        .iter()
-        .find(|l| l.dir == dir.join("Toontrack/CombinedPresets/EZX_POP"))
-        .expect("CombinedPresets folder");
-    assert_eq!(combined.format, Format::Toontrack);
-    assert_eq!(
-        combined.presets,
-        vec![dir.join("Toontrack/CombinedPresets/EZX_POP/ArtistPack/Tight Pop")]
+    assert!(
+        !catalog
+            .libraries
+            .iter()
+            .any(|l| l.dir == dir.join("Toontrack/CombinedPresets/EZX_POP")),
+        "installed CombinedPresets/EZX_POP should fold into EZX_Pop without a duplicate stub library"
     );
 
     let user = catalog
@@ -1130,6 +1128,12 @@ fn combined_presets_ignores_png_artwork_and_loads_sd3p_as_regular_preset() {
     let dir = tree(
         "combined-presets-ext",
         &[
+            ("Toontrack/EZX_POP/Name", "\"Pop!\" EZX_POP\n"),
+            ("Toontrack/EZX_POP/Sounds/soundb0.obw", "RIFF"),
+            (
+                "Toontrack/EZX_POP/compoundpresetconf",
+                "\"Pop Default\" {\nversion 4\n}\n",
+            ),
             (
                 "Toontrack/CombinedPresets/EZX_POP/ArtistPack",
                 "#Version 1.4.0\n\"Tight Pop\" {\nversion 4\n}\n",
@@ -1142,20 +1146,45 @@ fn combined_presets_ignores_png_artwork_and_loads_sd3p_as_regular_preset() {
                 "Toontrack/CombinedPresets/EZX_POP/Cover.png",
                 "not_a_compound_container { fake }",
             ),
+            (
+                "Toontrack/CombinedPresets/EZX_UNINSTALLED/FakePack",
+                "#Version 1.4.0\n\"Should Be Hidden\" {\nversion 4\n}\n",
+            ),
         ],
     );
     let catalog = run(&[root(&dir)], &mut Cache::default());
-    let combined = catalog
+    let pop = catalog
         .libraries
         .iter()
-        .find(|l| l.dir == dir.join("Toontrack/CombinedPresets/EZX_POP"))
-        .expect("CombinedPresets library");
-    assert_eq!(
-        combined.presets,
-        vec![
-            dir.join("Toontrack/CombinedPresets/EZX_POP/ArtistPack/Tight Pop"),
-            dir.join("Toontrack/CombinedPresets/EZX_POP/SinglePreset.sd3p"),
-        ]
+        .find(|l| l.dir == dir.join("Toontrack/EZX_POP"))
+        .expect("installed EZX_POP library");
+    assert!(
+        pop.presets
+            .contains(&dir.join("Toontrack/CombinedPresets/EZX_POP/ArtistPack/Tight Pop")),
+        "expected ArtistPack preset folded into installed EZX_POP: {:?}",
+        pop.presets
+    );
+    assert!(
+        pop.presets
+            .contains(&dir.join("Toontrack/CombinedPresets/EZX_POP/SinglePreset.sd3p")),
+        "expected .sd3p loaded as regular preset: {:?}",
+        pop.presets
+    );
+    assert!(
+        !pop.presets
+            .iter()
+            .any(|p| p.to_string_lossy().contains("Cover.png")
+                || p.to_string_lossy().contains("InnerBlockShouldNotSplit")),
+        "artwork and inner .sd3p blocks must not be treated as compound presets: {:?}",
+        pop.presets
+    );
+    assert!(
+        !catalog
+            .libraries
+            .iter()
+            .any(|l| l.dir.to_string_lossy().contains("EZX_UNINSTALLED")),
+        "uninstalled CombinedPresets packs must be hidden: {:?}",
+        catalog.libraries.iter().map(|l| &l.dir).collect::<Vec<_>>()
     );
     std::fs::remove_dir_all(dir).unwrap();
 }

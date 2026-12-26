@@ -710,9 +710,69 @@ impl View {
         }
     }
 
+    /// Updates radio-exclusive keyswitch buttons (`Kind::Button { momentary: false }`
+    /// bound to `Binding::Note`) when any pressed note matches a keyswitch key.
+    fn sync_radio_keyswitches(tree: &mut model::Interface, notes: &[u8]) -> Vec<usize> {
+        let active_key = notes.iter().rev().copied().find(|&note| {
+            tree.widgets.iter().any(|w| {
+                matches!(w.kind, model::Kind::Button { momentary: false })
+                    && matches!(w.binding, model::Binding::Note { key, .. } if key == note)
+            })
+        });
+        let Some(active_key) = active_key else {
+            return Vec::new();
+        };
+        let mut dirty = Vec::new();
+        for (idx, w) in tree.widgets.iter_mut().enumerate() {
+            let model::Kind::Button { momentary: false } = w.kind else {
+                continue;
+            };
+            let model::Binding::Note { key, .. } = w.binding else {
+                continue;
+            };
+            let on = key == active_key;
+            let next_val = Some(model::Value::Integer(i32::from(on)));
+            let next_init = if on { 1.0 } else { 0.0 };
+            if w.value != next_val || (w.initial_value - next_init).abs() > f64::EPSILON {
+                w.value = next_val;
+                w.initial_value = next_init;
+                dirty.push(idx);
+            }
+        }
+        dirty
+    }
+
+    /// Syncs a live MIDI keyswitch note onto radio-exclusive `Binding::Note`
+    /// keyswitch buttons (Ample Sound, SFZ), pushing an incremental patch if
+    /// any button changed.
+    pub fn sync_active_keyswitch(&mut self, note: u8) -> bool {
+        let dirty = Self::sync_radio_keyswitches(self.tree_mut(), &[note]);
+        if dirty.is_empty() {
+            return false;
+        }
+        let from = self.revision;
+        self.revision += 1;
+        let updates = dirty
+            .into_iter()
+            .filter_map(|i| Some((i, self.tree().widgets.get(i)?.clone())))
+            .collect();
+        self.push_patch(TreePatch {
+            from_revision: from,
+            to_revision: self.revision,
+            page: None,
+            paint_order: None,
+            keys: None,
+            assets: Vec::new(),
+            styles: Vec::new(),
+            widgets: WidgetPatch::InPlace(updates),
+        });
+        true
+    }
+
     /// Feeds live active MIDI notes into direct faces that visualize note state
-    /// (Ample Sound fretboard canvas and Toontrack/SD3 pedal strips), pushing an
-    /// incremental patch whenever any widget changes.
+    /// (Ample Sound fretboard canvas & keyswitch bar, SFZ keyswitches, and
+    /// Toontrack/SD3 pedal strips), pushing an incremental patch whenever any
+    /// widget changes.
     pub fn sync_active_notes(&mut self, notes: &[u8]) -> bool {
         let mut changed = false;
         let next_pressed = Some(notes.to_vec());
@@ -720,9 +780,9 @@ impl View {
             self.tree_mut().key_pressed = next_pressed;
             changed = true;
         }
+        let mut dirty_widgets = Self::sync_radio_keyswitches(self.tree_mut(), notes);
         #[cfg(feature = "compat")]
         {
-            let mut dirty_widgets = Vec::new();
             if let Some(idx) = kontra_face::ample::update_fretboard(self.tree_mut(), notes) {
                 dirty_widgets.push(idx);
             }
@@ -731,26 +791,28 @@ impl View {
                 notes,
                 None,
             ));
-            if !dirty_widgets.is_empty() {
-                let from = self.revision;
-                self.revision += 1;
-                let updates = dirty_widgets
-                    .into_iter()
-                    .filter_map(|i| Some((i, self.tree().widgets.get(i)?.clone())))
-                    .collect();
-                let keys = changed.then(|| KeyState::from_tree(self.tree()));
-                self.push_patch(TreePatch {
-                    from_revision: from,
-                    to_revision: self.revision,
-                    page: None,
-                    paint_order: None,
-                    keys,
-                    assets: Vec::new(),
-                    styles: Vec::new(),
-                    widgets: WidgetPatch::InPlace(updates),
-                });
-                return true;
-            }
+        }
+        if !dirty_widgets.is_empty() {
+            dirty_widgets.sort_unstable();
+            dirty_widgets.dedup();
+            let from = self.revision;
+            self.revision += 1;
+            let updates = dirty_widgets
+                .into_iter()
+                .filter_map(|i| Some((i, self.tree().widgets.get(i)?.clone())))
+                .collect();
+            let keys = changed.then(|| KeyState::from_tree(self.tree()));
+            self.push_patch(TreePatch {
+                from_revision: from,
+                to_revision: self.revision,
+                page: None,
+                paint_order: None,
+                keys,
+                assets: Vec::new(),
+                styles: Vec::new(),
+                widgets: WidgetPatch::InPlace(updates),
+            });
+            return true;
         }
         if changed {
             let from = self.revision;
@@ -2060,5 +2122,90 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "compat")]
+    #[test]
+    fn sync_live_midi_updates_ample_keyswitch_radio_buttons_and_fretboard() {
+        use kontra_engine::ir;
+        let mut inst = ir::Instrument::DEFAULT;
+        inst.name = "AGM Test".into();
+        inst.default_keyswitch = Some(24);
+        let make_zone = |id: u32| ir::Zone {
+            id,
+            sample: 0,
+            keys: 40..=64,
+            velocities: 1..=127,
+            velocity_fade: (0, 0),
+            key_fade: (0, 0),
+            crossfades: Vec::new(),
+            root: 52,
+            tune: 0.0,
+            volume_db: 0.0,
+            pan: 0.0,
+            start: 0,
+            end: 0,
+            start_mod: 0,
+            loops: Vec::new(),
+            one_shot: false,
+            reverse: false,
+            mix: Vec::new(),
+            slot: 0,
+            envelopes: Vec::new(),
+        };
+        inst.groups = vec![
+            ir::Group {
+                name: "fg:Sus1".into(),
+                start: vec![(ir::Join::And, ir::StartRule::Keyswitch { range: 24..=24 })],
+                zones: vec![make_zone(0)],
+                ..ir::Group::DEFAULT
+            },
+            ir::Group {
+                name: "fg:PM1".into(),
+                start: vec![(ir::Join::And, ir::StartRule::Keyswitch { range: 26..=26 })],
+                zones: vec![make_zone(1)],
+                ..ir::Group::DEFAULT
+            },
+        ];
+        let iface = kontra_face::ample::interface_default(&inst);
+        let mut view = View::direct(iface);
+        let rev_before = view.revision;
+
+        // Play keyswitch note 26 (PM) + pitched note 52 (E3).
+        let mask = (1u128 << 26) | (1u128 << 52);
+        assert!(view.sync_live_midi(mask, 0));
+        assert!(view.revision > rev_before);
+
+        let ks_states: Vec<(u8, i32)> = view
+            .tree()
+            .widgets
+            .iter()
+            .filter_map(|w| match (&w.binding, &w.value) {
+                (model::Binding::Note { key, .. }, Some(model::Value::Integer(v)))
+                    if matches!(w.kind, model::Kind::Button { momentary: false }) =>
+                {
+                    Some((*key, *v))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ks_states, vec![(24, 0), (26, 1)]);
+
+        // Direct `sync_active_keyswitch` back to 24 switches radio selection cleanly.
+        assert!(view.sync_active_keyswitch(24));
+        let ks_back: Vec<(u8, i32)> = view
+            .tree()
+            .widgets
+            .iter()
+            .filter_map(|w| match (&w.binding, &w.value) {
+                (model::Binding::Note { key, .. }, Some(model::Value::Integer(v)))
+                    if matches!(w.kind, model::Kind::Button { momentary: false }) =>
+                {
+                    Some((*key, *v))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ks_back, vec![(24, 1), (26, 0)]);
     }
 }

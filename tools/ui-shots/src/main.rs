@@ -132,6 +132,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let shot_scale = cli.scale_override.unwrap_or_else(scale);
     let out = cli.out;
     std::fs::create_dir_all(&out)?;
+    let total_instruments = cli.instruments.len();
+    let mut written_pngs = 0usize;
     for path in cli.instruments {
         let t = Instant::now();
         let mut store = Store::new(StoreConfig::DEFAULT)?;
@@ -139,9 +141,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut engine = Engine::new(Arc::new(loaded.plan), store.client(), 48_000);
         let load = t.elapsed();
         let mut block = vec![[0f32; 2]; 512];
+        let mut instrument_shots = 0usize;
         for (slot, page) in loaded.pages.iter().enumerate() {
             if let Some(page) = page {
-                lua_page(
+                instrument_shots += lua_page(
                     &out,
                     &path,
                     &loaded.name,
@@ -237,12 +240,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let untouched = live.tree.clone();
             // The face before anything moves: what the oracle's screenshot shows.
             let stem = loaded.name.replace(['/', ' '], "_");
-            shot(
+            if shot(
                 &untouched,
                 &path,
                 &out.join(format!("{stem}-{slot}-initial.png")),
                 scale,
-            )?;
+            )? {
+                instrument_shots += 1;
+            }
             controls(
                 &untouched,
                 &out.join(format!("{stem}-{slot}-controls.jsonl")),
@@ -324,6 +329,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 loaded.name.replace(['/', ' '], "_")
             ));
             save(&file, w, h, &rgba)?;
+            instrument_shots += 1;
             let drawn = (0..live.tree.widgets.len())
                 .filter(|&n| live.tree.visible(kontra_ui_model::WidgetRef(n)))
                 .count();
@@ -354,8 +360,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     untouched
                 };
                 in_rack(&loaded.name, tree, pictures, &file)?;
+                instrument_shots += 1;
             }
         }
+        // Direct faces without KSP/Lua scripts (Toontrack/SD3, Ample Sound,
+        // DecentSampler, SFZ, UVI macro pages, DrumKit).
+        if instrument_shots == 0 {
+            instrument_shots +=
+                direct_face(&out, &path, &loaded.name, load, app.is_some(), shot_scale)?;
+        }
+        written_pngs += instrument_shots;
         // The slot the editor opens on: its choice between the pages above.
         let shown = kontra_host::view::View::of(&loaded.faces, &loaded.pages, &engine, Some(&path));
         if let Some(view) = shown {
@@ -365,7 +379,73 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
     }
+    if written_pngs == 0 {
+        return Err(format!(
+            "ui-shots: wrote 0 PNG images for {total_instruments} instrument(s) into {} — no KSP, Lua, or direct face was available",
+            out.display()
+        )
+        .into());
+    }
     Ok(())
+}
+
+/// Renders a direct-face instrument (`View::direct` — Toontrack/SD3, Ample Sound,
+/// DecentSampler, SFZ, UVI macro page, or DrumKit) through `Rack::load`,
+/// returning the number of PNG files written.
+fn direct_face(
+    out: &std::path::Path,
+    path: &std::path::Path,
+    fallback_name: &str,
+    load_elapsed: Duration,
+    app: bool,
+    scale: f64,
+) -> Result<usize, Box<dyn std::error::Error>> {
+    let store = Store::new(StoreConfig::DEFAULT)?;
+    let (mut rack, _audio) = kontra_host::rack::Rack::new(48_000, store, 512);
+    rack.load(0, path)?;
+    let Some(part) = rack.parts().first().and_then(Option::as_ref) else {
+        return Ok(0);
+    };
+    let Some(direct_view) = part.view.as_ref() else {
+        return Ok(0);
+    };
+    let mut tree = direct_view.tree().clone();
+    let all = 0..tree.widgets.len();
+    kontra_ui::layout::resolve(&mut tree, all);
+    let name = if part.name.is_empty() {
+        fallback_name
+    } else {
+        part.name.as_str()
+    };
+    let stem = name.replace(['/', ' '], "_");
+    let file = out.join(format!("{stem}-direct.png"));
+    let mut written = 0usize;
+    if shot(&tree, path, &file, scale)? {
+        written += 1;
+    }
+    controls(&tree, &out.join(format!("{stem}-direct-controls.jsonl")))?;
+    let shown = (0..tree.widgets.len())
+        .filter(|&n| tree.visible(WidgetRef(n)))
+        .count();
+    println!(
+        "{{\"name\":{name:?},\"direct\":true,\"widgets\":{},\"shown\":{shown},\"pictures\":{},\"load_ms\":{:.0},\"shot\":{file:?}}}",
+        tree.widgets.len(),
+        tree.assets.len(),
+        ms(load_elapsed),
+    );
+    if app {
+        let (reader, library) = (path.to_path_buf(), std::sync::Mutex::new(None));
+        let pictures = Pictures::new(Box::new(move |p: &str| {
+            let mut library = library.lock().ok()?;
+            library
+                .get_or_insert_with(|| Library::open(&reader))
+                .read(p)
+        }));
+        let app_file = out.join(format!("{stem}-direct-app.png"));
+        in_rack(name, tree, pictures, &app_file)?;
+        written += 1;
+    }
+    Ok(written)
 }
 
 /// The page inside an open part of the editor, 1180×900, saved to `file`
@@ -444,8 +524,9 @@ fn lua_page(
     engine: &mut Engine,
     app: bool,
     scale: f64,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<usize, Box<dyn std::error::Error>> {
     use kontra_host::ui::lua;
+    let mut written = 0usize;
     let library = RefCell::new(Library::open(path));
     let meta = |p: &str| library.borrow_mut().meta(p);
     // As init left it, as the editor reads it.
@@ -470,12 +551,14 @@ fn lua_page(
     settle(engine, &mut tree);
     let untouched = tree.clone();
     let stem = name.replace(['/', ' '], "_");
-    shot(
+    if shot(
         &untouched,
         path,
         &out.join(format!("{stem}-{slot}-initial.png")),
         scale,
-    )?;
+    )? {
+        written += 1;
+    }
     controls(
         &untouched,
         &out.join(format!("{stem}-{slot}-controls.jsonl")),
@@ -501,12 +584,14 @@ fn lua_page(
         settle(engine, &mut tree);
         let now = tree.widgets.get(*n).and_then(|w| w.value.clone());
         moved = format!("{{\"knob\":{knob:?},\"to\":{top},\"now\":{now:?}}}");
-        shot(
+        if shot(
             &tree,
             path,
             &out.join(format!("{stem}-{slot}-knob.png")),
             scale,
-        )?;
+        )? {
+            written += 1;
+        }
     }
     let shown = (0..tree.widgets.len())
         .filter(|&n| tree.visible(WidgetRef(n)))
@@ -526,19 +611,21 @@ fn lua_page(
         }));
         let file = out.join(format!("{stem}-{slot}-app.png"));
         in_rack(name, untouched, pictures, &file)?;
+        written += 1;
     }
-    Ok(())
+    Ok(written)
 }
 
 /// Draws page 0 of `tree` once its pictures are in, and saves it.
+/// Returns `true` when a PNG file was written, or `false` if `tree` has no pages.
 fn shot(
     tree: &kontra_ui_model::Interface,
     path: &std::path::Path,
     file: &std::path::Path,
     scale: f64,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<bool, Box<dyn std::error::Error>> {
     let Some(p) = tree.pages.first() else {
-        return Ok(());
+        return Ok(false);
     };
     let (w, h) = (
         (p.size.width * scale).ceil() as u16,
@@ -574,7 +661,8 @@ fn shot(
         }
         frame(&mut ui, &mut pictures)?;
     }
-    save(file, w, h, &paint(&ui, w, h)?)
+    save(file, w, h, &paint(&ui, w, h)?)?;
+    Ok(true)
 }
 
 /// The page size, then every shown control a player can move, one JSON line

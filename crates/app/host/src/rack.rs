@@ -518,6 +518,12 @@ pub struct Rack {
     captures_sent: u64,
     edit_reads_sent: u64,
     console: crate::channel_mixer::ConsoleState,
+    /// Browser-initiated async loads waiting for `install_built` to succeed before
+    /// recording in `prefs.recent`. Control-thread only (never touched on audio thread).
+    pending_recent: std::sync::Mutex<Vec<(usize, PathBuf)>>,
+    /// Paths of browser-initiated loads that completed `Ok(())` and are ready to be
+    /// drained into `Browser::loaded`.
+    completed_recent: std::sync::Mutex<Vec<PathBuf>>,
 }
 
 /// An instrument read and prepared, ready to install ([`Rack::build_part`]).
@@ -530,6 +536,7 @@ pub(crate) struct Built {
     waves: crate::ui::Waves,
     #[cfg(feature = "compat")]
     ample_face: Option<kontra_ui_model::Interface>,
+    drum_kit_face: Option<kontra_ui_model::Interface>,
     /// A saved project's group levels; empty for a fresh load.
     levels: Vec<kontra_engine::Level>,
     /// Missing-sample relink offers precomputed off the rack lock by the loader thread.
@@ -539,6 +546,9 @@ pub(crate) struct Built {
 #[cfg(feature = "compat")]
 fn is_ample_source(path: &Path) -> bool {
     use kontra_format::{Confidence, Format as _};
+    if kontra_format_ample::is_ample_preset_ext(path) {
+        return true;
+    }
     if path.is_dir() {
         return std::fs::read_dir(path).is_ok_and(|entries| {
             entries.flatten().take(256).any(|entry| {
@@ -1157,6 +1167,8 @@ impl Rack {
             notices: Vec::new(),
             woken: mpsc::channel(),
             console: crate::channel_mixer::ConsoleState::new(),
+            pending_recent: std::sync::Mutex::new(Vec::new()),
+            completed_recent: std::sync::Mutex::new(Vec::new()),
         };
         (rack, audio)
     }
@@ -2072,10 +2084,55 @@ impl Rack {
         }
         self.moved.clone_from(&browser.prefs.moved);
         kontra_format::set_moved(&self.moved);
-        self.roots = Arc::new(browser.roots().into_iter().map(|r| r.path).collect());
+        let mut roots: Vec<PathBuf> = browser.roots().into_iter().map(|r| r.path).collect();
+        #[cfg(feature = "compat")]
+        for lib in &browser.catalog.libraries {
+            if matches!(
+                lib.format,
+                kontra_library::Format::Toontrack | kontra_library::Format::Ample
+            ) && lib.dir.is_dir()
+                && !roots.contains(&lib.dir)
+            {
+                roots.push(lib.dir.clone());
+            }
+        }
+        self.roots = Arc::new(roots);
         if changed && !self.awaiting.is_empty() {
             self.load_pending();
         }
+    }
+
+    /// Whether loads currently execute asynchronously on the background loader thread.
+    #[must_use]
+    pub fn has_background_loader(&self) -> bool {
+        self.background_loads()
+    }
+
+    /// Registers a browser-initiated async load on `part` so its path is only
+    /// emitted by [`Self::take_completed_recent`] if the load lands `Ok(())`.
+    pub fn track_recent_load(&self, part: usize, path: PathBuf) {
+        let mut pending = self
+            .pending_recent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pending.retain(|(p, _)| *p != part);
+        pending.push((part, path));
+    }
+
+    /// Drains browser-initiated load paths that completed `Ok(())` since the last call.
+    pub fn take_completed_recent(&self) -> Vec<PathBuf> {
+        if self.in_flight() == 0 {
+            let mut pending = self
+                .pending_recent
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pending.clear();
+        }
+        let mut completed = self
+            .completed_recent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::take(&mut *completed)
     }
 
     pub fn take_notices(&mut self) -> Vec<String> {
@@ -2364,6 +2421,21 @@ impl Rack {
         let ample_face = (instrument.scripts.is_empty()
             && source.as_deref().is_some_and(is_ample_source))
         .then(|| crate::ui::ample::interface(&instrument, overrides));
+        #[cfg(feature = "compat")]
+        let is_toontrack = source
+            .as_deref()
+            .is_some_and(kontra_format_toontrack::format::is_preset);
+        #[cfg(not(feature = "compat"))]
+        let is_toontrack = false;
+        #[cfg(feature = "compat")]
+        let has_ample = ample_face.is_some();
+        #[cfg(not(feature = "compat"))]
+        let has_ample = false;
+        let drum_kit_face = (instrument.scripts.is_empty()
+            && !is_toontrack
+            && !has_ample
+            && crate::ui::drum_kit::is_drum_kit(&instrument))
+        .then(|| crate::ui::drum_kit::from_instrument(&instrument));
         #[cfg(not(feature = "compat"))]
         let _ = overrides;
         let mut loaded = crate::instrument::build(instrument, rate, store);
@@ -2402,6 +2474,7 @@ impl Rack {
             waves,
             #[cfg(feature = "compat")]
             ample_face,
+            drum_kit_face,
             levels: Vec::new(),
             offers: None,
         }
@@ -2426,6 +2499,7 @@ impl Rack {
             waves,
             #[cfg(feature = "compat")]
             ample_face,
+            drum_kit_face,
             levels,
             offers,
         } = built;
@@ -2493,9 +2567,11 @@ impl Rack {
                 let tree = crate::ui::lua::macro_page(&mp, &|p| lib.borrow_mut().meta(p));
                 Some(crate::view::View::direct(tree))
             })
-            .or_else(|| ample_face.map(crate::view::View::direct));
+            .or_else(|| ample_face.map(crate::view::View::direct))
+            .or_else(|| drum_kit_face.map(crate::view::View::direct));
         #[cfg(not(feature = "compat"))]
-        let view = crate::view::View::of(&loaded.pages, &engine, near);
+        let view = crate::view::View::of(&loaded.pages, &engine, near)
+            .or_else(|| drum_kit_face.map(crate::view::View::direct));
         let sounds = crate::sound::Sounds::new(self.rate, engine.group_sounds());
         let mixer = crate::mixer::Mixer::with_edits(engine.plan(), edits);
         let lua_runtimes = std::mem::take(&mut loaded.lua_runtimes);
@@ -2536,6 +2612,7 @@ impl Rack {
                 ..ScriptState::default()
             },
         };
+        let landed_path = part_info.path.clone();
         let base_source = part_info.source.clone();
         self.install_with_lua(
             part,
@@ -2544,6 +2621,24 @@ impl Rack {
             lua_runtimes,
             lua_slot_samples,
         );
+        if let Some(landed) = landed_path {
+            let mut pending = self
+                .pending_recent
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(idx) = pending.iter().position(|(p, _)| *p == part) {
+                let (_, tracked) = pending.remove(idx);
+                let mut completed = self
+                    .completed_recent
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                completed.push(if tracked.as_os_str().is_empty() {
+                    landed
+                } else {
+                    tracked
+                });
+            }
+        }
         if let Some(slot) = self.base_plans.get_mut(part) {
             *slot = Some((base_source, clean_base));
         }
@@ -4523,5 +4618,138 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "compat")]
+    #[test]
+    fn ample_state_extensions_are_recognized_for_direct_face_dispatch() {
+        use std::path::Path;
+        for name in [
+            "Default.agmstate",
+            "Clean.agvcstate",
+            "Metal.amhstate",
+            "Custom.aspreset",
+            "Factory.amp",
+            "Studio.acpf",
+        ] {
+            assert!(
+                super::is_ample_source(Path::new(name)),
+                "expected Ample face dispatch for {name}"
+            );
+        }
+        assert!(!super::is_ample_source(Path::new("Kit.sd3p")));
+        assert!(!super::is_ample_source(Path::new("Piano.sfz")));
+    }
+
+    #[test]
+    fn failed_async_load_does_not_record_completed_recent_while_success_does() {
+        use super::Rack;
+        use kontra_stream::{Store, StoreConfig};
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let dir = std::env::temp_dir().join(format!("kontra-recent-async-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let good_sfz = dir.join("good.sfz");
+        let bad_path = dir.join("missing.sfz");
+        std::fs::write(&good_sfz, "<region> sample=*sine key=60\n").unwrap();
+
+        let store = Store::new(StoreConfig::DEFAULT).unwrap();
+        let (mut rack, _audio) = Rack::new(48_000, store, 512);
+        let (tx, rx) = mpsc::channel();
+        rack.load_in_background(move || {
+            let _ = tx.send(());
+        });
+
+        // 1. Failing load must NOT emit into `take_completed_recent`.
+        rack.load(0, &bad_path).unwrap();
+        rack.track_recent_load(0, bad_path.clone());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && rack.in_flight() > 0 {
+            let _ = rx.recv_timeout(Duration::from_millis(25));
+            let _ = rack.finish_loads();
+        }
+        assert!(rack.parts()[0].is_none());
+        assert!(
+            rack.take_completed_recent().is_empty(),
+            "failed async load must never record recent"
+        );
+
+        // 2. Succeeding load MUST emit into `take_completed_recent`.
+        rack.load(0, &good_sfz).unwrap();
+        rack.track_recent_load(0, good_sfz.clone());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && rack.in_flight() > 0 {
+            let _ = rx.recv_timeout(Duration::from_millis(25));
+            let _ = rack.finish_loads();
+        }
+        assert!(rack.parts()[0].is_some());
+        assert_eq!(rack.take_completed_recent(), vec![good_sfz]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drum_kit_instrument_auto_dispatches_to_drum_kit_face() {
+        use super::Rack;
+        use kontra_engine::ir;
+        use kontra_stream::{Store, StoreConfig};
+        use std::path::PathBuf;
+
+        let mut kit = ir::Instrument::DEFAULT;
+        kit.name = "Hydrogen Mini Kit".into();
+        kit.source_path = Some(PathBuf::from("/kits/mini/drumkit.xml"));
+        let make_zone = |id: u32, key: u8| ir::Zone {
+            id,
+            sample: 0,
+            keys: key..=key,
+            velocities: 1..=127,
+            velocity_fade: (0, 0),
+            key_fade: (0, 0),
+            crossfades: Vec::new(),
+            root: key,
+            tune: 0.0,
+            volume_db: 0.0,
+            pan: 0.0,
+            start: 0,
+            end: 0,
+            start_mod: 0,
+            loops: Vec::new(),
+            one_shot: true,
+            reverse: false,
+            mix: Vec::new(),
+            slot: 0,
+            envelopes: Vec::new(),
+        };
+        kit.groups = vec![
+            ir::Group {
+                name: "Kick".into(),
+                one_shot: true,
+                keytrack: 0.0,
+                zones: vec![make_zone(0, 36)],
+                ..ir::Group::DEFAULT
+            },
+            ir::Group {
+                name: "Snare".into(),
+                one_shot: true,
+                keytrack: 0.0,
+                zones: vec![make_zone(1, 38)],
+                ..ir::Group::DEFAULT
+            },
+        ];
+        let store = Store::new(StoreConfig::DEFAULT).unwrap();
+        let (mut rack, _audio) = Rack::new(48_000, store, 512);
+        rack.load_ir(0, kit, Some(PathBuf::from("/kits/mini/drumkit.xml")))
+            .unwrap();
+        let view = rack.parts()[0]
+            .as_ref()
+            .and_then(|p| p.view.as_ref())
+            .expect("drum kit direct face attached");
+        assert!(view.tree().performance);
+        assert!(
+            view.tree().widgets.iter().any(|w| w.text.contains("Kick")),
+            "expected drum pad widgets in face"
+        );
     }
 }

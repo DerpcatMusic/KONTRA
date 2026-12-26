@@ -24,9 +24,10 @@
 //! and the last ends at the end of `data`. The stored offset is that start in
 //! SL-Avatar; SD3 banks store it masked by a per-bank constant (start XOR the
 //! first take's stored value), so positions come from the sizes and the
-//! stored values are only checked. A take's size can exceed its RIFF by 8
-//! bytes (8488 of SL-Perc's 10200 takes: near-silent values outside the
-//! RIFF, not a chunk); the RIFF's own size bounds what is read.
+//! stored values are only checked. Some SD3 banks (8,488 of SL-Perc's 10,200
+//! takes, each carrying a `smpl` chunk) undercount the outer RIFF header size
+//! by 8 bytes relative to the `data` chunk end and `take.size`, so `Head::riff`
+//! takes `max(riff_total, data_end).min(take.size)`.
 
 use std::io;
 
@@ -288,7 +289,8 @@ pub fn head(file: &impl ReadAt, offset: u64, size: u64) -> io::Result<Head> {
     let form = riff.get(8..12).unwrap_or_default();
     let mut pos = 12;
     let mut fmt = None;
-    while pos + 8 <= total {
+    let mut data_end = 0u64;
+    while pos + 8 <= size {
         let mut chunk = [0; 8];
         file.read_exact_at(offset + pos, &mut chunk)?;
         let len = u64::from(le32(&chunk, 4));
@@ -298,18 +300,28 @@ pub fn head(file: &impl ReadAt, offset: u64, size: u64) -> io::Result<Head> {
                 let n = usize::try_from(len.min(20)).unwrap_or(0);
                 file.read_exact_at(offset + pos + 8, f.get_mut(..n).unwrap_or_default())?;
                 fmt = Some(f);
-                if form == b"ttpw" {
+            }
+            Some(b"data") => {
+                data_end = pos.saturating_add(8).saturating_add(len).min(size);
+                if form != b"ttpw" {
+                    let f = fmt.ok_or_else(|| invalid("take data before its format"))?;
+                    let block = u64::from(u16::from_le_bytes([f[12], f[13]])).max(1);
+                    return wave_head(&f, len / block, total.max(data_end).min(size));
+                }
+                if fmt.is_some() {
                     break;
                 }
             }
-            Some(b"data") => {
-                let f = fmt.ok_or_else(|| invalid("take data before its format"))?;
-                let block = u64::from(u16::from_le_bytes([f[12], f[13]])).max(1);
-                return wave_head(&f, len / block, total);
-            }
             _ => {}
         }
-        pos += 8 + len + (len & 1);
+        let next = pos
+            .saturating_add(8)
+            .saturating_add(len)
+            .saturating_add(len & 1);
+        if next <= pos || next > size {
+            break;
+        }
+        pos = next;
     }
     match (form, fmt) {
         (b"ttpw", Some(f)) => {
@@ -318,7 +330,7 @@ pub fn head(file: &impl ReadAt, offset: u64, size: u64) -> io::Result<Head> {
                 channels,
                 rate: le32(&f, 4),
                 frames: u64::from(le32(&f, 12)),
-                riff: total,
+                riff: total.max(data_end).min(size),
             })
         }
         _ => Err(invalid("take without a usable format")),
@@ -609,5 +621,21 @@ mod tests {
         let wave = super::fixture::riff(b"WAVE", &[(b"fmt ", &fmt), (b"data", &[0; 40])]);
         let h = head(&wave, 0, wave.len() as u64 + 2).unwrap();
         assert_eq!((h.channels, h.rate, h.frames), (2, 48_000, 10));
+    }
+
+    /// Reproduces SD3 `SL-Perc` takes where an intervening `smpl` chunk causes
+    /// the outer RIFF header size to undercount `data` end by 8 bytes.
+    #[test]
+    fn ttpw_take_with_8_byte_short_riff_header_preserves_full_data_end() {
+        let mut take = super::fixture::ttpw(1, 64, 1234);
+        let full_len = take.len() as u64;
+        // Undercount the RIFF payload size by 8 bytes, matching 8,488/10,200 SL-Perc takes.
+        let orig_riff_len = u32::from_le_bytes(take[4..8].try_into().unwrap());
+        take[4..8].copy_from_slice(&(orig_riff_len - 8).to_le_bytes());
+
+        let h = head(&take, 0, full_len).unwrap();
+        assert_eq!(h.channels, 1);
+        assert_eq!(h.frames, 64);
+        assert_eq!(h.riff, full_len);
     }
 }

@@ -522,6 +522,7 @@ pub(crate) struct RackExtract {
     stream_stats: kontra_host::rack::StreamStats,
     pinned_bytes: u64,
     editor_changed: bool,
+    completed_recent: Vec<PathBuf>,
 }
 
 /// Browser data pulled after releasing the rack lock.
@@ -808,12 +809,11 @@ impl Snapshot {
             stream_stats: rack.store().stats(),
             pinned_bytes: rack.store().pinned_bytes(),
             editor_changed,
+            completed_recent: rack.take_completed_recent(),
         }
     }
 
-    /// Resolves browser library names/indices for parts whose path changed or
-    /// after a rescan. Runs after releasing the rack lock.
-    pub(crate) fn resolve_part_libraries(extract: &mut RackExtract, browser: &Browser) {
+    fn resolve_part_libraries_readonly(extract: &mut RackExtract, browser: &Browser) {
         for (part, need_lookup) in &mut extract.parts {
             if *need_lookup {
                 let found = part.path.as_deref().and_then(|path| browser.find(path));
@@ -823,6 +823,16 @@ impl Snapshot {
                 *need_lookup = false;
             }
         }
+    }
+
+    /// Resolves browser library names/indices for parts whose path changed or
+    /// after a rescan, and records any async browser loads that completed
+    /// `Ok(())` into `prefs.recent`. Runs after releasing the rack lock.
+    pub(crate) fn resolve_part_libraries(extract: &mut RackExtract, browser: &mut Browser) {
+        for path in std::mem::take(&mut extract.completed_recent) {
+            browser.loaded(&path);
+        }
+        Self::resolve_part_libraries_readonly(extract, browser);
     }
 
     /// Applies extracted rack and browser data onto `self` without holding any
@@ -887,7 +897,7 @@ impl Snapshot {
         report: Vec<String>,
     ) -> bool {
         let mut extract = Self::extract(self, rack, meters, browser.generation);
-        Self::resolve_part_libraries(&mut extract, browser);
+        Self::resolve_part_libraries_readonly(&mut extract, browser);
         let browser_extract = BrowserExtract::from_browser(self, browser);
         self.apply_extract(extract, browser_extract, report)
     }
@@ -1575,8 +1585,9 @@ pub(crate) fn cover(key: &str) -> Option<Vec<u8>> {
 }
 
 /// Places a part the browser added where the player's prefs say: the
-/// lowest MIDI channel no other part has, its own output pair.
-pub fn place(rack: &mut Rack, browser: &Browser, part: usize) {
+/// lowest MIDI channel no other part has, its own output pair. Also records
+/// any async browser loads that landed `Ok(())` into `prefs.recent`.
+pub fn place(rack: &mut Rack, browser: &mut Browser, part: usize) {
     let parts = rack.parts();
     let Some(mut mix) = parts.get(part).and_then(Option::as_ref).map(|p| p.mix) else {
         return;
@@ -1592,6 +1603,9 @@ pub fn place(rack: &mut Rack, browser: &Browser, part: usize) {
         mix.output = u8::try_from(part.min(crate::OUTPUTS - 1)).unwrap_or(0);
     }
     rack.set_mix(part, mix);
+    for path in rack.take_completed_recent() {
+        browser.loaded(&path);
+    }
 }
 
 /// The largest cover file read.
@@ -1602,13 +1616,17 @@ fn load_and_record(
     browser: &mut Browser,
     part: usize,
     path: &Path,
-    after: impl FnOnce(&mut Rack, &Browser, usize),
+    after: impl FnOnce(&mut Rack, &mut Browser, usize),
     report: &mut Vec<String>,
 ) {
     match rack.load(part, path) {
         Ok(()) => {
             after(rack, browser, part);
-            browser.loaded(path);
+            if rack.has_background_loader() {
+                rack.track_recent_load(part, path.to_path_buf());
+            } else {
+                browser.loaded(path);
+            }
         }
         Err(e) => report.push(format!("{}: {e}", path.display())),
     }
