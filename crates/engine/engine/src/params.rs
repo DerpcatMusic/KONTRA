@@ -474,7 +474,7 @@ impl Engine {
                 {
                     return Some(g.midi_channel.map_or(-1, i32::from));
                 }
-                let s = u8::try_from(slot).unwrap_or(self.running.slot);
+                let s = self.plan.script_index(slot, self.running.slot);
                 return Some(self.script_channel(s).map_or(-1, i32::from));
             }
             EnginePar::AuxLevel(ch) => {
@@ -847,7 +847,7 @@ impl Engine {
                 {
                     g.midi_channel = u8::try_from(value).ok().filter(|&c| c < 64);
                 } else {
-                    let s = u8::try_from(slot).unwrap_or(self.running.slot);
+                    let s = self.plan.script_index(slot, self.running.slot);
                     self.set_script_channel(s, u8::try_from(value).ok().filter(|&c| c < 64));
                 }
                 return true;
@@ -1383,7 +1383,7 @@ impl Engine {
                 .map(|z| z.voice_group.map_or(-1, |v| v as i32));
         }
         if key == ep::PAR_MIDI_CHANNEL {
-            let s = u8::try_from(slot).unwrap_or(self.running.slot);
+            let s = self.plan.script_index(slot, self.running.slot);
             return Some(self.script_channel(s).map_or(-1, i32::from));
         }
         if let Some(e) = self.effect_mut(group, slot, generic)
@@ -1414,7 +1414,7 @@ impl Engine {
             return Some(true);
         }
         if key == ep::PAR_MIDI_CHANNEL {
-            let s = u8::try_from(slot).unwrap_or(self.running.slot);
+            let s = self.plan.script_index(slot, self.running.slot);
             self.set_script_channel(s, u8::try_from(value).ok().filter(|&c| c < 64));
             return Some(true);
         }

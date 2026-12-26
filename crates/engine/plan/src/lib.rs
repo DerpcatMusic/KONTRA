@@ -1633,6 +1633,33 @@ impl Plan {
         })
     }
 
+    /// The index in [`Self::scripts`] of what script `reader` calls `slot`;
+    /// its own for a negative one.
+    #[must_use]
+    pub fn script_index(&self, slot: i32, reader: u8) -> u8 {
+        let Ok(slot) = u8::try_from(slot) else {
+            return reader;
+        };
+        let place = (self.script_place(reader).0, slot);
+        (0..u8::MAX)
+            .find(|&i| self.script_place(i) == place)
+            .unwrap_or(u8::MAX)
+    }
+
+    /// Adds a script after the last one, in its instrument's next slot.
+    pub fn push_script(&mut self, script: ScriptPlan) {
+        let count = u8::try_from(self.scripts.len()).unwrap_or(u8::MAX);
+        let next = count.checked_sub(1).map_or((0, 0), |last| {
+            let (of, slot) = self.script_place(last);
+            (of, slot.saturating_add(1))
+        });
+        self.script_places = (0..count)
+            .map(|i| self.script_place(i))
+            .chain([next])
+            .collect();
+        self.scripts.push(script);
+    }
+
     fn script_place(&self, index: u8) -> (u8, u8) {
         (self.script_places.get(usize::from(index)).copied()).unwrap_or((0, index))
     }

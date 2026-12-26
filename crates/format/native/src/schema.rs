@@ -466,6 +466,9 @@ pub struct InstrumentSpec {
     pub responses: Vec<ResponseSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scripts: Vec<ScriptSpec>,
+    /// See [`kontra_ir::Instrument::script_places`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub script_places: Vec<(usize, usize)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub knob_mods: Vec<KnobModSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -507,6 +510,7 @@ impl Default for InstrumentSpec {
             impulses: Vec::new(),
             responses: Vec::new(),
             scripts: Vec::new(),
+            script_places: Vec::new(),
             knob_mods: Vec::new(),
             knob_blends: Vec::new(),
             knob_lfos: Vec::new(),

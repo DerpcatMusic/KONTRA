@@ -2122,6 +2122,19 @@ mod callbacks {
         assert_eq!(e.last_message(), "2:1");
     }
 
+    /// `$CURRENT_SCRIPT_SLOT` as an address reaches the script's own channel gate.
+    #[test]
+    fn a_script_gates_its_own_midi_channel_by_its_slot() {
+        let gate = "on note
+            set_engine_par($ENGINE_PAR_MIDI_CHANNEL, 5, -1, $CURRENT_SCRIPT_SLOT, -1)
+            message(get_engine_par($ENGINE_PAR_MIDI_CHANNEL, -1, -1, -1))
+        end on";
+        let mut e = placed(&[(0, 0, PASS_ON), (1, 2, gate)], true);
+        level(&mut e, &[on(60)]);
+        assert_eq!(e.last_message(), "5");
+        assert_eq!((e.script_channel(0), e.script_channel(1)), (None, Some(5)));
+    }
+
     /// `get_folder` returns prepared library, patch, factory, and resource-container
     /// directories, or empty string when unset, with zero unhandled actions.
     #[test]
