@@ -3762,4 +3762,176 @@ mod advanced_modulators {
     // ============================================================================
     // 5. Group Amp Phase Invert, L/R Swap, Direct Out & Bus `-2` Bypass Insert FX
     // ============================================================================
+
+    /// On an instrument with a `PitchBend -> Pitch` route, per-note MPE/CLAP
+    /// `NoteExpression::Tune` must tune ONLY that voice by its exact semitone
+    /// offset (via `compute_base_step`, without double-counting through the
+    /// `PitchBend -> Pitch` route), while channel pitch bend stacks cleanly.
+    #[test]
+    fn note_expression_tune_with_pitch_bend_route_is_not_double_counted() {
+        use std::sync::Arc;
+
+        use kontra_engine::{Engine, Event, Plan, SampleTime, Timed};
+        use kontra_events::{HostPattern, NoteExpression};
+        use kontra_stream::{Store, StoreConfig};
+
+        let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+        let mut zones = Vec::new();
+        for key in [60u8, 64u8] {
+            let mut z = crate::common::zone(&mut store, 0.5);
+            z.keys = key..=key;
+            z.root = key;
+            zones.push(z);
+        }
+        let mut plan = Plan::new(zones, 8);
+        plan.groups[0].mods = vec![ir::Mod {
+            name: String::new(),
+            slot: 0,
+            target: 0,
+            bypass: false,
+            route: ir::ModRoute::new(ir::Source::PitchBend, ir::ParamAddr::Pitch, 1.0).span(12.0),
+        }];
+        let mut engine = Engine::new(Arc::new(plan), store.client(), crate::common::RATE);
+
+        let step = (crate::common::RATE / 10) as usize;
+        let mut at = 0u64;
+        let mut run = |eng: &mut Engine, events: &[Timed<Event>]| {
+            let shifted: Vec<_> = events
+                .iter()
+                .map(|e| Timed {
+                    at: SampleTime(at),
+                    body: e.body,
+                })
+                .collect();
+            let mut out = vec![[0.0; 2]; step];
+            for (i, chunk) in out.chunks_mut(512).enumerate() {
+                let input: Vec<_> = shifted.iter().copied().filter(|_| i == 0).collect();
+                eng.process(chunk, &input);
+            }
+            at += step as u64;
+            let mut pos = [0.0f64; 2];
+            for (z, p, _) in eng.voices() {
+                if let Some(slot) = pos.get_mut(z) {
+                    *slot = p;
+                }
+            }
+            pos
+        };
+
+        let a = run(
+            &mut engine,
+            &[
+                crate::common::on_at(0, 60, 1.0),
+                crate::common::on_at(0, 64, 1.0),
+            ],
+        );
+        let b = run(&mut engine, &[]);
+        let tune = Timed {
+            at: SampleTime(0),
+            body: Event::Expression(
+                HostPattern {
+                    port: 0,
+                    channel: 0,
+                    key: 60,
+                    id: -1,
+                    clap: true,
+                },
+                NoteExpression::Tune(12.0),
+            ),
+        };
+        let c = run(&mut engine, &[tune]);
+        let d = run(&mut engine, &[]);
+        let pace = |x: [f64; 2], y: [f64; 2], n: usize| y[n] - x[n];
+        let low = pace(c, d, 0) / pace(a, b, 0);
+        let high = pace(c, d, 1) / pace(a, b, 1);
+        assert!(
+            (low - 2.0).abs() < 0.05,
+            "NoteExpression::Tune(12.0) with PitchBend->Pitch(12 st) must give exact 2.0x pace (not double-counted 2.38x): low={low}"
+        );
+        assert!(
+            (high - 1.0).abs() < 0.01,
+            "sibling note must remain at 1.0x pace: high={high}"
+        );
+    }
+
+    /// Tempo-synced Kontakt LFOs use `ir::Rate::Steps { beats, count }`;
+    /// `LfoParam::Division` modulation must shift their note division on the
+    /// ladder and change oscillation speed (previously ignored `Rate::Steps`).
+    #[test]
+    fn lfo_division_modulation_changes_rate_steps_speed() {
+        let sample = dc_sample(0, 0.5, 0.5, 48_000);
+        let render_with_cc1 = |cc1: u8| {
+            let group = ir::Group {
+                envelope: ir::Envelope::GATE,
+                lfos: vec![ir::Lfo {
+                    wave: ir::Wave::Sine,
+                    rate: ir::Rate::Steps {
+                        beats: 1.0,
+                        count: 1.0,
+                    },
+                    phase: 0.0,
+                    fade_ms: 0.0,
+                    clock: ir::Clock::Voice,
+                }],
+                mods: vec![
+                    ir::Mod {
+                        name: String::new(),
+                        slot: 0,
+                        target: 0,
+                        bypass: false,
+                        route: ir::ModRoute::new(ir::Source::Lfo(0), ir::ParamAddr::Pan, 1.0),
+                    },
+                    ir::Mod {
+                        name: String::new(),
+                        slot: 1,
+                        target: 0,
+                        bypass: false,
+                        route: ir::ModRoute::new(
+                            ir::Source::Controller(1),
+                            ir::ParamAddr::LfoParam {
+                                lfo: 0,
+                                param: ir::LfoParam::Division,
+                            },
+                            0.25,
+                        ),
+                    },
+                ],
+                zones: vec![zone_for(0, 0..=127, 60, 48_000)],
+                ..ir::Group::DEFAULT
+            };
+            let inst = ir::Instrument {
+                samples: vec![sample.ir.clone()],
+                groups: vec![group],
+                ..ir::Instrument::DEFAULT
+            };
+            let (mut eng, _store) = build_engine(&inst, std::slice::from_ref(&sample.source));
+            eng.set_tempo(120.0);
+            let out = render_blocks(
+                &mut eng,
+                24_000,
+                256,
+                &[crate::common::cc_ch(0, 0, 1, cc1), note_on(0, 0, 60, 1.0)],
+            );
+            // Count zero-crossings of (R - L) stereo balance delta over 0.5 s.
+            let mut crossings = 0usize;
+            let mut prev = 0.0f32;
+            for &[l, r] in &out[256..] {
+                let diff = r - l;
+                if prev != 0.0 && diff != 0.0 && prev.signum() != diff.signum() {
+                    crossings += 1;
+                }
+                if diff.abs() > 1e-4 {
+                    prev = diff;
+                }
+            }
+            crossings
+        };
+
+        let base_crossings = render_with_cc1(0);
+        let mod_crossings = render_with_cc1(127);
+        assert_ne!(
+            base_crossings, mod_crossings,
+            "LfoParam::Division must modulate ir::Rate::Steps speed: base={base_crossings}, mod={mod_crossings}"
+        );
+    }
 }

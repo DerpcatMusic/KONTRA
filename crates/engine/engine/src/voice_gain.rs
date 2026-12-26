@@ -405,6 +405,7 @@ impl Engine {
                         let st = if r.depth == 0.0 || r.span == 0.0 {
                             Some(0.0)
                         } else if matches!(r.source, ir::Source::PitchBend) {
+                            // Channel wheel only: `compute_base_step` already applies `expression_tune`.
                             Some(
                                 self.behaviour.bend(channel)
                                     * self.scale(zone, r.source, note, end_age)
@@ -688,6 +689,7 @@ impl Engine {
                                     && !matches!(r.source, ir::Source::PitchBend))) =>
                     {
                         let input = match r.source {
+                            // Channel wheel only: `compute_base_step` already applies `expression_tune`.
                             ir::Source::PitchBend => Some(
                                 self.behaviour.bend(note.host.port_channel())
                                     * self.scale(zone, r.source, note, end_age),

@@ -56,7 +56,7 @@ fn engine_par<'a>(
 const CONTROL_VALUE: &str = "$CONTROL_PAR_VALUE";
 
 /// Callbacks a script may have running or waiting at once.
-const COROUTINES: usize = 64;
+const COROUTINES: usize = 256;
 
 /// The script's arrays, by first cell, for the array files it names.
 #[cfg(feature = "compat")]
@@ -806,5 +806,18 @@ mod folder_tests {
             "all synthetic LookPars ids must be unique (no LOOK.len() collisions)"
         );
         assert_eq!(c.declared_grid[0], [6, 2]);
+    }
+
+    #[test]
+    fn script_plan_allows_256_concurrent_coroutines() {
+        let compiled = kontra_ksp::compile(
+            "on note
+                wait(10000)
+            end on",
+            &[],
+        )
+        .unwrap();
+        let sp = super::plan(&compiled, &[], &[]);
+        assert_eq!(sp.coroutines, 256);
     }
 }

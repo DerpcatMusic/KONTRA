@@ -524,6 +524,7 @@ pub(crate) fn execute(
             Op::Wait => {
                 let micros = pop!();
                 loop_count = 0;
+                c.host_waiting = false;
                 if !c.no_wait && micros > 0 {
                     c.waits = c.waits.wrapping_add(1);
                     leave!(Step::Wait(micros as u64));
@@ -596,14 +597,19 @@ pub(crate) fn execute(
                     text_cells: texts,
                     text_out: &mut text_out,
                 });
-                if let HostValue::Wait(micros) = value
-                    && !c.no_wait
-                {
-                    cold_path();
-                    pc -= 1;
-                    loop_count = 0;
-                    c.waits = c.waits.wrapping_add(1);
-                    leave!(Step::Wait(micros));
+                if let HostValue::Wait(micros) = value {
+                    if !c.no_wait && !std::mem::take(&mut c.skip_host_wait) {
+                        cold_path();
+                        c.host_waiting = true;
+                        pc -= 1;
+                        loop_count = 0;
+                        c.waits = c.waits.wrapping_add(1);
+                        leave!(Step::Wait(micros));
+                    }
+                    c.host_waiting = false;
+                } else {
+                    c.host_waiting = false;
+                    c.skip_host_wait = false;
                 }
                 sp = int_from;
                 tos = stack.get(sp).copied().unwrap_or(0);

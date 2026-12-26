@@ -579,7 +579,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | tested | `kontakt.ksp.cmd.stop_wait` | stop_wait | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Callbacks |
 | tested | `kontakt.ksp.cmd.ticks_to_ms` | ticks_to_ms | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Time-Related Commands |
 | tested | `kontakt.ksp.cmd.wait` | wait | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Control Statements |
-| tested | `kontakt.ksp.cmd.wait_async` | wait_async | [ksp_params.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_params.rs) | #1162 | 2026-12-25 | Time-Related Commands |
+| tested | `kontakt.ksp.cmd.wait_async` | wait_async | [ksp_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_dsp_parity.rs) | #1402 | 2026-12-26 | Time-Related Commands |
 | tested | `kontakt.ksp.cmd.wait_ticks` | wait_ticks | [ksp.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/tests/ksp.rs) | #1162 | 2026-12-25 | Control Statements |
 | missing | `kontakt.ksp.cmd.watch_array_idx` | watch_array_idx |  |  |  | Variables (stub_noop) |
 | missing | `kontakt.ksp.cmd.watch_var` | watch_var |  |  |  | Variables (stub_noop) |

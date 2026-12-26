@@ -144,7 +144,7 @@ impl Engine {
         let group = (self.voices.iter())
             .filter(|s| s.note == Some(from))
             .filter_map(|s| self.plan.zones.get(s.zone))
-            .find(|z| z.voice_group == Some(vg as u32))?
+            .find(|z| self.zone_voice_group(z) == Some(vg as u32))?
             .group;
         let key = self.notes.get(to)?.key;
         self.slide_for(group, to, key)
@@ -161,21 +161,23 @@ impl Engine {
                     .plan
                     .zones
                     .get(s.zone)
-                    .is_some_and(|z| z.voice_group == Some(vg as u32))
+                    .is_some_and(|z| self.zone_voice_group(z) == Some(vg as u32))
         })
     }
 
     /// `from`'s held voices in `vg` become `to`'s and move to its pitch.
     fn hand_over(&mut self, vg: usize, from: NoteRef, to: NoteRef, slide: Option<Slide>) {
-        let plan = self.plan.clone();
+        let (plan, gvg) = (&self.plan, &self.group_voice_group);
         for slot in self.voices.iter_mut().filter(|s| {
             s.note == Some(from)
                 && s.voice.is_active()
                 && !s.voice.is_released()
-                && plan
-                    .zones
-                    .get(s.zone)
-                    .is_some_and(|z| z.voice_group == Some(vg as u32))
+                && plan.zones.get(s.zone).is_some_and(|z| {
+                    gvg.get(z.group as usize)
+                        .and_then(|&v| v)
+                        .map_or(z.voice_group, |v| u32::try_from(v).ok())
+                        == Some(vg as u32)
+                })
         }) {
             slot.note = Some(to);
             slot.slide = slide;

@@ -2437,4 +2437,282 @@ mod ksp_convolution {
             "{gained} / {plain_steady} want {gain}"
         );
     }
+
+    /// `load_ir_sample` outside `on init` must resolve external disk paths
+    /// (both absolute and relative to `$GET_FOLDER_RC_DIR/ir_samples`), swap
+    /// the live convolution DSP, and fire `on async_complete` with exit status 1.
+    #[test]
+    fn load_ir_sample_resolves_disk_paths_outside_on_init() {
+        use kontra_engine::{Response, ir};
+        let tmp = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("w11_ir_runtime");
+        let ir_dir = tmp.join("ir_samples").join("sub");
+        std::fs::create_dir_all(&ir_dir).unwrap();
+        let abs_file = tmp.join("ext_quarter.wav");
+        std::fs::write(&abs_file, wav_stereo_i16_bytes(RATE, &[[8_192, 8_192]])).unwrap();
+        let rel_file = ir_dir.join("eighth.wav");
+        std::fs::write(&rel_file, wav_stereo_i16_bytes(RATE, &[[4_096, 4_096]])).unwrap();
+
+        let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+        let mut plan = Plan::new(vec![zone(&mut store, 0.5, 0)], 16);
+        plan.inserts = vec![Some(super::support::fx(ir::EffectKind::Convolution {
+            impulse: 0,
+        }))];
+        plan.impulses = vec![Some(Response {
+            left: vec![1.0],
+            right: vec![1.0],
+        })];
+        plan.impulse_laws = vec![(
+            "unity".into(),
+            ir::Impulse {
+                sample: 0,
+                reverse: false,
+                normalize: None,
+                predelay_ms: 0.0,
+                cuts: None,
+                envelope: None,
+                mix: None,
+                size: [1.0, 1.0],
+                length: 1.0,
+                window_whole: false,
+                rate_divisor: 1.0,
+                er_lr_boundary: None,
+            },
+        )];
+        let abs_str = abs_file.to_string_lossy().replace('\\', "/");
+        let script = kontra_ksp::compile(
+            &format!(
+                "on init
+                    declare $id
+                end on
+                on note
+                    if ($EVENT_NOTE = 60)
+                        $id := load_ir_sample(\"{abs_str}\", 0, $NI_INSERT_BUS)
+                    else
+                        $id := load_ir_sample(\"sub/eighth.wav\", 0, $NI_INSERT_BUS)
+                    end if
+                end on
+                on async_complete
+                    message($id & \" \" & $NI_ASYNC_ID & \" \" & $NI_ASYNC_EXIT_STATUS)
+                end on"
+            ),
+            &[],
+        )
+        .unwrap();
+        let mut sp = kontra_host::script::plan(&script, &[], &[]);
+        sp.rc_folder = Some(kontra_engine::Text::from_str_cut(&tmp.to_string_lossy()).0);
+        plan.scripts = vec![sp];
+
+        let mut e = Engine::new(Arc::new(plan), store.client(), RATE);
+        // Note 60 loads external absolute path (quarter scale -> 0.5 * 0.25 = 0.125).
+        let l1 = level(&mut e, &[on(60)]);
+        assert!(
+            (l1 - 0.125).abs() < 1e-3,
+            "runtime absolute disk IR must swap live convolution: got {l1}"
+        );
+        assert_eq!(e.last_message(), "1 1 1");
+
+        // Note 64 loads relative path from rc_folder/ir_samples (eighth scale -> 0.5 * 0.125 = 0.0625).
+        let off60 = kontra_engine::Timed {
+            at: kontra_engine::SampleTime(0),
+            body: kontra_engine::Event::NoteOff(kontra_engine::HostPattern {
+                port: 0,
+                channel: 0,
+                key: 60,
+                id: -1,
+                clap: false,
+            }),
+        };
+        let l2 = level(&mut e, &[off60, on(64)]);
+        assert!(
+            (l2 - 0.0625).abs() < 1e-3,
+            "runtime relative disk IR must resolve against rc_folder/ir_samples: got {l2}"
+        );
+        assert_eq!(e.last_message(), "2 2 1");
+    }
+
+    /// `stop_wait($cb_id, 0)` must unblock a callback suspended in `wait_async()`
+    /// without disabling subsequent waits in that same callback.
+    #[test]
+    fn stop_wait_zero_unblocks_wait_async_in_ksp_script() {
+        use kontra_engine::{Response, ir};
+        let wav = wav_stereo_i16_bytes(RATE, &[[16_384, 16_384]]);
+        let file = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("w11_stop_wait.wav");
+        std::fs::write(&file, wav).unwrap();
+
+        let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+        let mut plan = Plan::new(vec![zone(&mut store, 0.5, 0)], 16);
+        plan.inserts = vec![Some(super::support::fx(ir::EffectKind::Convolution {
+            impulse: 0,
+        }))];
+        plan.impulses = vec![Some(Response {
+            left: vec![1.0],
+            right: vec![1.0],
+        })];
+        plan.impulse_laws = vec![(
+            "unity".into(),
+            ir::Impulse {
+                sample: 0,
+                reverse: false,
+                normalize: None,
+                predelay_ms: 0.0,
+                cuts: None,
+                envelope: None,
+                mix: None,
+                size: [1.0, 1.0],
+                length: 1.0,
+                window_whole: false,
+                rate_divisor: 1.0,
+                er_lr_boundary: None,
+            },
+        )];
+        plan.responses = vec![(
+            "slow_ir".into(),
+            ir::Sample {
+                name: "slow_ir.wav".into(),
+                file,
+                offset: 0,
+                len: None,
+                channels: 0,
+                frames: 0,
+                rate: 0,
+                keystream: None,
+                raw: None,
+            },
+        )];
+        let script = kontra_ksp::compile(
+            "on init
+                declare $cb
+                declare $stage := 0
+            end on
+            on note
+                if ($EVENT_NOTE = 60)
+                    $cb := $NI_CALLBACK_ID
+                    declare $aid := load_ir_sample(\"slow_ir.wav\", 0, $NI_INSERT_BUS)
+                    wait_async($aid)
+                    $stage := 1
+                    message(\"unblocked\")
+                    wait(200000)
+                    $stage := 2
+                    message(\"finished\")
+                else
+                    stop_wait($cb, 0)
+                end if
+            end on",
+            &[],
+        )
+        .unwrap();
+        plan.scripts = vec![kontra_host::script::plan(&script, &[], &[])];
+
+        let mut e = Engine::new(Arc::new(plan), store.client(), RATE);
+        let mut out = vec![[0.0f32; 2]; 512];
+        // Note 60 starts async load (host never installs it) and suspends in wait_async.
+        e.process(&mut out, &[on(60)]);
+        for _ in 0..4 {
+            e.process(&mut out, &[]);
+        }
+        assert_eq!(
+            e.last_message(),
+            "",
+            "callback must remain suspended in wait_async while async is pending"
+        );
+
+        // Note 62 calls stop_wait($cb, 0) -> must unblock wait_async immediately,
+        // print "unblocked", AND still pause on `wait(200000)` (200 ms).
+        e.process(&mut out, &[on(62)]);
+        e.process(&mut out, &[]);
+        assert_eq!(
+            e.last_message(),
+            "unblocked",
+            "stop_wait($cb, 0) must release wait_async without skipping subsequent wait"
+        );
+
+        // Advance >200 ms -> second wait finishes and prints "finished".
+        for _ in 0..25 {
+            e.process(&mut out, &[]);
+        }
+        assert_eq!(e.last_message(), "finished");
+    }
+
+    /// `$ENGINE_PAR_VOICE_GROUP` live reassignment in KSP must take effect in
+    /// mono/legato held-key return (`holds`, `hand_over`, `slide_back`), even
+    /// when the zone's static `z.voice_group` was `None`.
+    #[test]
+    fn live_voice_group_reassignment_enables_mono_return_to_held_key() {
+        use kontra_engine::{Event, HostPattern, SampleTime, Timed, ir};
+        let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+        let mut z = zone(&mut store, 0.5, 0);
+        z.keys = 48..=84;
+        z.root = 60;
+        z.voice_group = None; // static voice group is unassigned
+
+        let mut plan = Plan::new(vec![z], 8);
+        plan.voice_groups = vec![ir::VoiceGroup {
+            voices: 1,
+            legato: true,
+            returns: true,
+            ..ir::VoiceGroup::DEFAULT
+        }];
+        let script = kontra_ksp::compile(
+            "on init
+                set_engine_par($ENGINE_PAR_VOICE_GROUP, 0, 0, -1, -1)
+            end on",
+            &[],
+        )
+        .unwrap();
+        plan.scripts = vec![kontra_host::script::plan(&script, &[], &[])];
+
+        let mut engine = Engine::new(Arc::new(plan), store.client(), RATE);
+        let step = (RATE / 10) as usize;
+        let mut at = 0u64;
+        let mut run = |eng: &mut Engine, events: &[Timed<Event>]| {
+            let shifted: Vec<_> = events
+                .iter()
+                .map(|e| Timed {
+                    at: SampleTime(at),
+                    body: e.body,
+                })
+                .collect();
+            let mut out = vec![[0.0; 2]; step];
+            for (i, chunk) in out.chunks_mut(512).enumerate() {
+                let input: Vec<_> = shifted.iter().copied().filter(|_| i == 0).collect();
+                eng.process(chunk, &input);
+            }
+            at += step as u64;
+            eng.voices().next().map(|(_, pos, _)| pos).unwrap_or(0.0)
+        };
+        let off = |key: u8| Timed {
+            at: SampleTime(0),
+            body: Event::NoteOff(HostPattern {
+                port: 0,
+                channel: 0,
+                key: i32::from(key),
+                id: -1,
+                clap: false,
+            }),
+        };
+
+        // Hold C4 (60), press C5 (72) legato -> pace doubles (2.0x).
+        let p0 = run(&mut engine, &[on(60)]);
+        let p1 = run(&mut engine, &[]);
+        let p2 = run(&mut engine, &[on(72)]);
+        let p3 = run(&mut engine, &[]);
+        // Release C5 (72) while C4 (60) is held -> mono hands voice back to C4 (1.0x pace).
+        let p4 = run(&mut engine, &[off(72)]);
+        let p5 = run(&mut engine, &[]);
+
+        let base_pace = p1 - p0;
+        let high_pace = p3 - p2;
+        let return_pace = p5 - p4;
+        assert!(base_pace > 1000.0, "voice must play on C4: {base_pace}");
+        assert!(
+            (high_pace / base_pace - 2.0).abs() < 0.1,
+            "C5 legato must double pace: ratio={}",
+            high_pace / base_pace
+        );
+        assert!(
+            (return_pace / base_pace - 1.0).abs() < 0.1,
+            "releasing C5 must return mono voice to held C4 via live voice_group: ratio={}",
+            return_pace / base_pace
+        );
+    }
 }

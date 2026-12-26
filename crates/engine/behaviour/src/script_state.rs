@@ -10,7 +10,7 @@ use crate::nks_nav::NksNavState;
 use crate::start_criteria::StartCriterion;
 
 pub const AUX_CHANNELS: usize = 4;
-const MAX_CONTROL_BINDINGS: usize = 256;
+const MAX_CONTROL_BINDINGS: usize = 2048;
 const MAX_WATCH_ENTRIES: usize = 256;
 const MAX_SELECTED_ZONES: usize = 64;
 const MAX_NON_TERM: usize = 32;
@@ -419,5 +419,37 @@ pub fn fill_selected_zones(
         && let Some(slot) = cells.get_mut(written)
     {
         *slot = -1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_bindings_retain_more_than_256_entries() {
+        let mut extras = ScriptExtras::new(1, &[]);
+        for i in 0..512i32 {
+            extras.set_control_key(0, i, i % 128);
+            extras.set_control_wavetable(0, i, i % 16);
+            extras.set_control_identifier(0, i, &format!("ctrl_{i}"));
+        }
+        for i in 0..512i32 {
+            assert_eq!(
+                extras.control_key(0, i),
+                Some(i % 128),
+                "control_key binding {i} dropped"
+            );
+            assert_eq!(
+                extras.control_wavetable_group(0, i),
+                Some(i % 16),
+                "control_wavetable binding {i} dropped"
+            );
+            assert_eq!(
+                extras.find_control_by_identifier(0, &format!("ctrl_{i}")),
+                Some(i),
+                "control_identifier binding {i} dropped"
+            );
+        }
     }
 }

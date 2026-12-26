@@ -5,10 +5,12 @@ pub(crate) mod pool;
 
 use crate::Engine;
 pub(crate) use kontra_effects::processors::{Dsp, Responses, convolver, processor};
-use kontra_effects::stem;
 use kontra_ir as ir;
 pub use kontra_racks::bus::PreparedRacks;
-pub(crate) use kontra_racks::bus::{PreparedGroupRacks, independent_active_bus_mask};
+pub(crate) use kontra_racks::bus::{
+    PreparedGroupRacks, cache_response, independent_active_bus_mask, install_convolver,
+    locate_ir_sample, mark_active_buses, sanitize_stems, sanitize_stereo,
+};
 pub(crate) use kontra_racks::rack::{Live, Rack};
 use std::any::Any;
 use std::ops::Range;
@@ -129,66 +131,53 @@ impl Engine {
 impl Engine {
     /// Loads a library or file impulse response into convolution `(slot, generic)`.
     pub(crate) fn load_ir_sample(&mut self, name: &str, slot: i32, generic: i32) -> Option<i32> {
-        let stem = stem(name);
         let plan = Arc::clone(&self.plan);
-        let Some(found) = plan
-            .responses
-            .iter()
-            .position(|(n, _)| n.eq_ignore_ascii_case(stem))
-        else {
-            return self.load_ir_file(name, slot, generic);
-        };
-        let (_, sample) = plan.responses.get(found)?;
+        let init = self.building || self.running.is(crate::script::Kind::Init);
         let (playing, law) = self.playing(slot, generic)?;
-        if playing.map(usize::from) == Some(found) && !self.pending(slot, generic) {
+        let (key, disk, fi) = match locate_ir_sample(&plan.responses, name, self.script()) {
+            Ok(fi) if playing.map(usize::from) == Some(fi) && !self.pending(slot, generic) => {
+                return Some(0);
+            }
+            Ok(fi) if !init => return self.ask(slot, generic, u16::try_from(fi).ok()?, law),
+            Ok(fi) => (plan.responses.get(fi)?.0.clone(), None, Some(fi)),
+            Err(Some(path)) => (path.to_str()?.to_lowercase(), Some(path), None),
+            Err(None) => return None,
+        };
+        let rate = self.rate;
+        self.wanted.retain(|p| (p.0, p.1) != (slot, generic));
+        let idx = cache_response(
+            &mut self.loaded,
+            &key,
+            law,
+            crate::fx_types::REQUESTS,
+            || {
+                let owned;
+                let sample = match (fi, disk.as_deref().and_then(std::path::Path::to_str)) {
+                    (Some(i), _) => &plan.responses.get(i)?.1,
+                    (_, Some(p)) => {
+                        owned = crate::zone_edits::describe(p)?;
+                        &owned
+                    }
+                    _ => return None,
+                };
+                crate::response(sample, &law, rate).ok()
+            },
+        )?;
+        let impulse = u16::try_from(self.plan.impulses.len() + idx).ok()?;
+        let eff = {
+            let e = self.effect_mut(-1, slot, generic)?;
+            e.kind = ir::EffectKind::Convolution { impulse };
+            e.clone()
+        };
+        if init || fi.is_some() {
             return Some(0);
         }
-        if !self.building && !self.running.is(crate::script::Kind::Init) {
-            return self.ask(slot, generic, u16::try_from(found).ok()?, law);
+        let at = crate::knobs::rack_at(-1, generic)?;
+        let resp = self.loaded.get(idx)?.2.clone();
+        if let Some((rack, ri)) = self.rack_slot(at, u8::try_from(slot).ok()?) {
+            install_convolver(rack, ri, eff, &resp, at == ir::RackAt::Sends);
         }
-        self.wanted.retain(|p| (p.0, p.1) != (slot, generic));
-        self.install_response(stem, sample, (slot, generic), law)
-    }
-
-    fn load_ir_file(&mut self, path: &str, slot: i32, generic: i32) -> Option<i32> {
-        if (!self.building && !self.running.is(crate::script::Kind::Init))
-            || !path.contains(['/', '\\'])
-        {
-            return None;
-        }
-        let (sample, (_, law)) = (
-            crate::zone_edits::describe(path)?,
-            self.playing(slot, generic)?,
-        );
-        self.wanted.retain(|p| (p.0, p.1) != (slot, generic));
-        self.install_response(&path.to_lowercase(), &sample, (slot, generic), law)
-    }
-
-    fn install_response(
-        &mut self,
-        key: &str,
-        sample: &ir::Sample,
-        (slot, generic): (i32, i32),
-        law: ir::Impulse,
-    ) -> Option<i32> {
-        let index = match self
-            .loaded
-            .iter()
-            .position(|(n, l, _)| n.eq_ignore_ascii_case(key) && *l == law)
-        {
-            Some(j) => j,
-            None => {
-                let r = crate::response(sample, &law, self.rate).ok()?;
-                self.loaded.push((key.to_lowercase(), law, r));
-                self.loaded.reserve(crate::fx_types::REQUESTS);
-                self.loaded.len() - 1
-            }
-        };
-        let index = u16::try_from(self.plan.impulses.len() + index).ok()?;
-        if let Some(e) = self.effect_mut(-1, slot, generic) {
-            e.kind = ir::EffectKind::Convolution { impulse: index };
-        }
-        Some(0)
+        Some(self.start_async(crate::queue::Exit::Done))
     }
 
     pub(crate) fn rebuild_racks(&mut self) {
@@ -300,24 +289,13 @@ impl Engine {
                 }
             }
         }
-        let mut all_buses_asleep = true;
-        if !has_group_inputs {
-            let (dl, db) = (&mut self.bus_dirty_len, &mut self.dirty_buses);
-            for (bi, bus) in self.buses.iter().enumerate() {
-                let asleep = bus.rack.is_asleep();
-                all_buses_asleep &= asleep;
-                if bus.rack.active() && !asleep {
-                    crate::filters::mark_dirty(dl, db, bi, len);
-                }
-                if !asleep || dl.get(bi).copied().unwrap_or(0) > 0 {
-                    for s in bus.sends.iter().filter(|s| s.bus > bi) {
-                        crate::filters::mark_dirty(dl, db, s.bus, len);
-                    }
-                }
-            }
-        } else {
-            all_buses_asleep = self.buses.iter().all(|b| b.rack.is_asleep());
-        }
+        let all_buses_asleep = mark_active_buses(
+            &mut self.buses,
+            has_group_inputs,
+            &mut self.bus_dirty_len,
+            &mut self.dirty_buses,
+            len,
+        );
         let is_silent = |buf: &[[f32; 2]]| buf.iter().all(|&f| f == [0.0; 2]);
         for (bi, pb) in self.plan.buses.iter().enumerate() {
             let Some(ov) = self.bus_outputs.get(bi).copied().flatten() else {
@@ -396,6 +374,7 @@ impl Engine {
                         false
                     } else {
                         r.process(io, taps, tempo);
+                        sanitize_stereo(io);
                         true
                     }
                 };
@@ -508,6 +487,7 @@ impl Engine {
                 if let Some(send) = aux_send.filter(|s| s.active()) {
                     send.process(src, &mut [], self.tempo);
                 }
+                sanitize_stereo(src);
                 let mut peak = self.aux_peaks.get(aux).copied().unwrap_or([0.0; 2]);
                 for &[l, r] in src.iter() {
                     (peak[0], peak[1]) = (peak[0].max(l.abs()), peak[1].max(r.abs()));
@@ -520,6 +500,9 @@ impl Engine {
                 }
                 src.fill([0.0; 2]);
             }
+        }
+        if let Some(active) = stems.get_mut(..count) {
+            sanitize_stems(active);
         }
     }
 

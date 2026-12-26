@@ -385,6 +385,13 @@ struct Coroutine {
     waits: u32,
     /// `stop_wait` with 1: every later wait passes at once.
     no_wait: bool,
+    /// Suspended on a host-action wait (`wait_async`), where `pc` was rewound
+    /// to re-poll the same instruction on resume.
+    host_waiting: bool,
+    /// Set by `stop_wait(id, 0)` while `host_waiting` so the immediate resume
+    /// skips one `HostValue::Wait` and advances past `wait_async` without
+    /// disabling subsequent waits in the same callback.
+    skip_host_wait: bool,
 }
 
 /// One script's live state: cells, texts and its callback coroutines.
@@ -426,6 +433,8 @@ impl Instance {
                 hosted: false,
                 waits: 0,
                 no_wait: false,
+                host_waiting: false,
+                skip_host_wait: false,
             })
             .collect();
         let polys = PolyTable::new(program.poly_cells);
@@ -513,6 +522,8 @@ impl Instance {
         co.loop_hash = 0;
         co.hosted = false;
         co.no_wait = false;
+        co.host_waiting = false;
+        co.skip_host_wait = false;
         Some(CoId {
             index,
             generation: co.generation,
@@ -572,6 +583,9 @@ impl Instance {
             .get_mut(usize::from(co.index))
             .filter(|c| c.busy && c.generation == co.generation)?;
         c.waits = c.waits.wrapping_add(1);
+        if c.host_waiting {
+            c.skip_host_wait = true;
+        }
         c.no_wait |= rest;
         Some(c.waits)
     }
@@ -624,5 +638,119 @@ impl Instance {
             polys.free(c.poly);
         }
         step
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct WaitAsyncHost {
+        still_running: bool,
+        calls: usize,
+    }
+
+    impl HostApi for WaitAsyncHost {
+        fn call(&mut self, call: HostCall<'_>) -> HostValue {
+            if call.action == Action::WaitAsync {
+                self.calls += 1;
+                if self.still_running {
+                    return HostValue::Wait(1000);
+                }
+            }
+            HostValue::Nothing
+        }
+    }
+
+    #[test]
+    fn stop_wait_zero_cancels_wait_async_without_skipping_later_waits() {
+        // Bytecode:
+        //   0: Host(WaitAsync, 0, 0, Nothing)
+        //   1: Push(1); Store(0)        -- proves execution passed wait_async
+        //   2: Push(5000); Wait         -- subsequent wait MUST still suspend!
+        //   3: Push(2); Store(0)        -- proves execution resumes after second wait
+        //   4: End
+        let program = Program {
+            code: vec![
+                Op::Host {
+                    action: Action::WaitAsync,
+                    ints: 0,
+                    texts: 0,
+                    returns: Returns::Nothing,
+                },
+                Op::Int(1),
+                Op::Store(0),
+                Op::Int(5000),
+                Op::Wait,
+                Op::Int(2),
+                Op::Store(0),
+                Op::Exit,
+            ],
+            cells: 1,
+            text_cells: 0,
+            poly_cells: 0,
+            max_stack: 8,
+            max_depth: 1,
+            texts: Vec::new(),
+        };
+        let mut vm = Instance::new(&program, 4);
+        let co = vm.start(0, 1).unwrap();
+        let mut host = WaitAsyncHost {
+            still_running: true,
+            calls: 0,
+        };
+        // Initial run suspends on wait_async.
+        assert_eq!(vm.run(&program, co, &mut host), Step::Wait(1000));
+        assert_eq!(vm.cell(0), Some(0));
+
+        // Normal poll while async is still running stays suspended.
+        assert_eq!(vm.run(&program, co, &mut host), Step::Wait(1000));
+        assert_eq!(vm.cell(0), Some(0));
+
+        // stop_wait($cb_id, 0) (`rest = false`) MUST release wait_async cleanly,
+        // execute cell[0] = 1, AND still pause on the subsequent `wait(5000)`.
+        assert!(vm.stop_wait(co, false).is_some());
+        assert_eq!(vm.run(&program, co, &mut host), Step::Wait(5000));
+        assert_eq!(
+            vm.cell(0),
+            Some(1),
+            "stop_wait(0) must advance past wait_async"
+        );
+
+        // Resuming the second wait finishes the callback cleanly.
+        assert_eq!(vm.run(&program, co, &mut host), Step::Done);
+        assert_eq!(vm.cell(0), Some(2));
+    }
+
+    #[test]
+    fn instance_runs_more_than_64_concurrent_coroutines() {
+        let program = Program {
+            code: vec![Op::Int(1000), Op::Wait, Op::Exit],
+            cells: 0,
+            text_cells: 0,
+            poly_cells: 0,
+            max_stack: 4,
+            max_depth: 1,
+            texts: Vec::new(),
+        };
+        let mut vm = Instance::new(&program, 256);
+        let mut host = WaitAsyncHost {
+            still_running: false,
+            calls: 0,
+        };
+        let mut cos = Vec::with_capacity(128);
+        for i in 0..128u64 {
+            let co = vm
+                .start(0, i)
+                .expect("must allocate >64 concurrent coroutines");
+            assert_eq!(vm.run(&program, co, &mut host), Step::Wait(1000));
+            cos.push(co);
+        }
+        assert_eq!(vm.busy(), 128);
+        assert_eq!(vm.faults().no_coroutine, 0);
+        for co in cos {
+            assert_eq!(vm.run(&program, co, &mut host), Step::Done);
+        }
+        assert_eq!(vm.busy(), 0);
     }
 }

@@ -435,13 +435,16 @@ impl Engine {
                 *w = wrap(*w + ((f + hz).clamp(lo, hi) - f) * span);
             }
             if places != 0.0
-                && let ir::Rate::Beats(b) = lfo.rate
+                && let Some(rate) = match lfo.rate {
+                    ir::Rate::Beats(b) => Some(ir::Rate::Beats(ir::ladder_beats(b, places))),
+                    ir::Rate::Steps { beats, count } => Some(ir::Rate::Steps {
+                        beats: ir::ladder_beats(beats, places),
+                        count,
+                    }),
+                    ir::Rate::Hz(_) => None,
+                }
             {
-                let moved = ir::Lfo {
-                    rate: ir::Rate::Beats(ir::ladder_beats(b, places)),
-                    ..*lfo
-                };
-                let extra = kontra_plan::modulation::hz(&moved, self.tempo)
+                let extra = kontra_plan::modulation::hz(&ir::Lfo { rate, ..*lfo }, self.tempo)
                     - kontra_plan::modulation::hz(lfo, self.tempo);
                 *w = wrap(*w + extra * span);
             }

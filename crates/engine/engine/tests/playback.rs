@@ -4327,4 +4327,84 @@ mod sustain_and_channel {
             "SustainNoRetrigger re-latched CLAP note must release on Note 2 NoteOff (no hang): tail_peak={tail_peak}"
         );
     }
+
+    /// Regression test for the `Morphology/Alarm Shimmers.nksn` live `+Inf` blowup:
+    /// a parallel bus with gain > 0 dB, a stateless insert rack (`is_asleep() == true`),
+    /// and positive latency-compensation delay (from a sibling bus with an oversampled
+    /// Shaper) must clear its mix after draining its delay tail instead of feeding
+    /// uncleared samples back through the >1.0 bus fader until they overflow to `inf`.
+    #[test]
+    fn parallel_bus_latency_compensation_with_positive_gain_never_blows_up_after_voice_ends() {
+        let sample = dc_sample(0, 0.01, 0.01, 2000);
+        let group = ir::Group {
+            bus: 1,
+            envelope: ir::Envelope {
+                attack: 0.0,
+                hold: 0.0,
+                decay: 0.0,
+                sustain: 1.0,
+                release: 0.005,
+                ..ir::Envelope::GATE
+            },
+            zones: vec![zone_for(0, 0..=127, 60, 2000)],
+            ..ir::Group::DEFAULT
+        };
+        let mut bus_pos_gain = ir::Bus::new("PosGain");
+        bus_pos_gain.volume_db = 6.1; // gain ~= 2.018 > 1.0
+        bus_pos_gain.inserts = vec![Some(ir::Effect {
+            kind: ir::EffectKind::Stereo {
+                width: 1.0,
+                pan: 0.0,
+            },
+            bypass: false,
+            output: 1.0,
+            dry: 0.0,
+        })];
+        let mut bus_oversampled = ir::Bus::new("Oversampled");
+        bus_oversampled.inserts = vec![Some(ir::Effect {
+            kind: ir::EffectKind::Shaper(ir::Shaper {
+                pre_lowpass_hz: None,
+                curve: ir::DriveCurve::Soft(0.5),
+                lowpass_hz: None,
+                highpass_hz: None,
+                sections: ir::Sections::NONE,
+            }),
+            bypass: false,
+            output: 1.0,
+            dry: 0.0,
+        })];
+        let inst = ir::Instrument {
+            samples: vec![sample.ir],
+            groups: vec![group],
+            buses: vec![ir::Bus::new("Main"), bus_pos_gain, bus_oversampled],
+            ..ir::Instrument::DEFAULT
+        };
+        let (mut engine, _store) = build_engine(&inst, &[sample.source]);
+        // Short note followed by 4 seconds of silence (3000+ spans of 64 frames).
+        let out = render_blocks(
+            &mut engine,
+            48_000 * 4,
+            512,
+            &[note_on(0, 0, 60, 1.0), note_off(2000, 0, 60)],
+        );
+        let non_finite = out
+            .iter()
+            .filter(|f| !f[0].is_finite() || !f[1].is_finite())
+            .count();
+        let peak = out
+            .iter()
+            .fold(0.0f32, |m, f| m.max(f[0].abs()).max(f[1].abs()));
+        let late_peak = out[48_000..]
+            .iter()
+            .fold(0.0f32, |m, f| m.max(f[0].abs()).max(f[1].abs()));
+        assert_eq!(non_finite, 0, "must produce zero NaN/Inf samples");
+        assert!(
+            peak > 0.005 && peak < 1.0,
+            "note audio must be finite and audible without blowup: peak={peak}"
+        );
+        assert!(
+            late_peak < 1e-6,
+            "output must decay cleanly to silence after note ends: late_peak={late_peak}"
+        );
+    }
 }

@@ -191,6 +191,252 @@ pub struct BusState {
     /// and `bus.rack` processing while still keeping `bus.rack.slots` intact
     /// for live `rack_latency` compensation.
     pub rack_preprocessed: bool,
+    /// Set whenever [`run`] leaves non-zero audio in `mix` (or a send writes
+    /// into this bus's `mix`), so the engine always clears `mix` before the
+    /// next span even after all voices stop and `rack.is_asleep()` is true.
+    mix_dirty: bool,
+}
+
+/// Replaces any non-finite (`NaN` / `±Inf`) stereo sample with `0.0` in-place.
+/// Single-pass, branch-light, zero allocations, and performs no writes when the
+/// buffer is already finite.
+#[inline]
+pub fn sanitize_stereo(buf: &mut [[f32; 2]]) {
+    for frame in buf.iter_mut() {
+        if !frame[0].is_finite() {
+            frame[0] = 0.0;
+        }
+        if !frame[1].is_finite() {
+            frame[1] = 0.0;
+        }
+    }
+}
+
+/// Case-insensitive path comparison treating `\` and `/` as equivalent (zero allocs).
+fn eq_ir_path_ci(a: &str, b: &str) -> bool {
+    let norm = |c: u8| {
+        if c == b'\\' {
+            b'/'
+        } else {
+            c.to_ascii_lowercase()
+        }
+    };
+    a.len() == b.len() && a.bytes().zip(b.bytes()).all(|(x, y)| norm(x) == norm(y))
+}
+
+/// Strips leading `./` or `/` and a trailing file extension without allocating.
+fn strip_ir_ext(name: &str) -> &str {
+    let s = name.trim();
+    let s = s
+        .strip_prefix("./")
+        .or_else(|| s.strip_prefix(".\\"))
+        .unwrap_or(s)
+        .trim_start_matches(['/', '\\']);
+    match s.rsplit_once('.') {
+        Some((head, ext)) if !ext.contains(['/', '\\']) => head,
+        _ => s,
+    }
+}
+
+/// Returns the suffix following the last `ir_samples/` path segment (zero allocs).
+fn after_ir_samples(rel: &str) -> Option<&str> {
+    const NEEDLE: &[u8] = b"ir_samples/";
+    let bytes = rel.as_bytes();
+    if bytes.len() < NEEDLE.len() {
+        return None;
+    }
+    let norm = |c: u8| {
+        if c == b'\\' {
+            b'/'
+        } else {
+            c.to_ascii_lowercase()
+        }
+    };
+    for start in (0..=bytes.len() - NEEDLE.len()).rev() {
+        let boundary_ok = start == 0 || matches!(bytes.get(start - 1), Some(b'/' | b'\\'));
+        if boundary_ok
+            && bytes
+                .get(start..start + NEEDLE.len())
+                .is_some_and(|w| w.iter().zip(NEEDLE).all(|(&a, &b)| norm(a) == b))
+        {
+            return rel.get(start + NEEDLE.len()..);
+        }
+    }
+    None
+}
+
+/// Finds `name` in `responses` without allocating or touching disk, preferring
+/// exact subpath, `ir_samples/` suffix, and `sample.file` matches over bare stem.
+#[must_use]
+pub fn find_plan_response(responses: &[(String, ir::Sample)], name: &str) -> Option<usize> {
+    let rel = strip_ir_ext(name);
+    if let Some(pos) = responses.iter().position(|(n, _)| eq_ir_path_ci(n, rel)) {
+        return Some(pos);
+    }
+    if let Some(after) = after_ir_samples(rel)
+        && let Some(pos) = responses.iter().position(|(n, _)| eq_ir_path_ci(n, after))
+    {
+        return Some(pos);
+    }
+    let trimmed = name.trim();
+    if trimmed.contains(['/', '\\'])
+        && let Some(pos) = responses
+            .iter()
+            .position(|(_, s)| s.file.to_str().is_some_and(|f| eq_ir_path_ci(f, trimmed)))
+    {
+        return Some(pos);
+    }
+    let bare = kontra_effects::stem(name);
+    responses
+        .iter()
+        .position(|(n, _)| n.eq_ignore_ascii_case(bare))
+}
+
+/// Resolves a disk IR path (absolute or relative to the script's known folders),
+/// normalizing Windows separators on Unix.
+#[must_use]
+pub fn resolve_ir_path(raw: &str, folders: &[Option<&str>]) -> Option<std::path::PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let direct = std::path::Path::new(trimmed);
+    if direct.is_file() {
+        return Some(direct.to_path_buf());
+    }
+    let norm = trimmed.replace('\\', "/");
+    if norm != trimmed {
+        let p = std::path::Path::new(&norm);
+        if p.is_file() {
+            return Some(p.to_path_buf());
+        }
+    }
+    if std::path::Path::new(&norm).is_absolute() {
+        return None;
+    }
+    let rel = norm.trim_start_matches("./");
+    for base_str in folders.iter().flatten().map(|s| s.trim()) {
+        if base_str.is_empty() {
+            continue;
+        }
+        let base_dir = std::path::PathBuf::from(base_str.replace('\\', "/"));
+        for candidate in [base_dir.join(rel), base_dir.join("ir_samples").join(rel)] {
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Resolves `name` against `responses` (zero-alloc) or `script`'s disk folders;
+/// returns `Ok(index)` when indexed in `responses` or `Err(Some(path))` for an external disk file.
+pub fn locate_ir_sample(
+    responses: &[(String, ir::Sample)],
+    name: &str,
+    script: Option<&plan::ScriptPlan>,
+) -> Result<usize, Option<std::path::PathBuf>> {
+    if let Some(found) = find_plan_response(responses, name) {
+        return Ok(found);
+    }
+    let folders = script.map_or([None; 4], |s| {
+        [
+            s.rc_folder.as_ref().map(|t| t.as_str()),
+            s.source_folder.as_ref().map(|t| t.as_str()),
+            s.library_folder.as_ref().map(|t| t.as_str()),
+            s.factory_folder.as_ref().map(|t| t.as_str()),
+        ]
+    });
+    let Some(path) = resolve_ir_path(name, &folders) else {
+        return Err(None);
+    };
+    if let Some(found) = responses.iter().position(|(_, s)| s.file == path) {
+        return Ok(found);
+    }
+    Err(Some(path))
+}
+
+/// Updates dirty-bus markers for every bus whose mix was written (delay tail,
+/// sends, or awake rack) and returns `true` iff every bus is asleep and clean.
+pub fn mark_active_buses(
+    buses: &mut [BusState],
+    has_group_inputs: bool,
+    bus_dirty_len: &mut [usize],
+    dirty_buses: &mut Vec<usize>,
+    len: usize,
+) -> bool {
+    let mark = |bi: usize, dl: &mut [usize], db: &mut Vec<usize>| {
+        if let Some(slot) = dl.get_mut(bi) {
+            if *slot == 0 && db.len() < db.capacity() {
+                db.push(bi);
+            }
+            if len > *slot {
+                *slot = len;
+            }
+        }
+    };
+    let mut all_asleep = true;
+    for (bi, bus) in buses.iter_mut().enumerate() {
+        let (dirty, asleep) = (bus.take_mix_dirty(), bus.is_asleep());
+        all_asleep &= asleep && !dirty;
+        if dirty || !asleep {
+            mark(bi, bus_dirty_len, dirty_buses);
+        }
+        if !has_group_inputs
+            && (dirty || !asleep || bus_dirty_len.get(bi).copied().unwrap_or(0) > 0)
+        {
+            for s in bus.sends.iter().filter(|s| s.bus > bi) {
+                mark(s.bus, bus_dirty_len, dirty_buses);
+            }
+        }
+    }
+    all_asleep
+}
+
+/// Looks up `(key, law)` in `loaded`, decoding via `decode` on miss and reserving headroom.
+pub fn cache_response(
+    loaded: &mut Vec<(String, ir::Impulse, Response)>,
+    key: &str,
+    law: ir::Impulse,
+    reserve: usize,
+    decode: impl FnOnce() -> Option<Response>,
+) -> Option<usize> {
+    if let Some(j) = loaded
+        .iter()
+        .position(|(n, l, _)| n.eq_ignore_ascii_case(key) && *l == law)
+    {
+        return Some(j);
+    }
+    loaded.push((key.to_lowercase(), law, decode()?));
+    loaded.reserve(reserve);
+    Some(loaded.len() - 1)
+}
+
+/// Swaps a freshly built convolver (and optional aux lane) into `rack[idx]`.
+pub fn install_convolver(
+    rack: &mut Rack,
+    idx: usize,
+    effect: ir::Effect,
+    response: &Response,
+    with_aux: bool,
+) {
+    let dsp = kontra_effects::processors::convolver(response);
+    let _ = rack.install(idx, Some(effect.clone()), dsp);
+    if with_aux && let Some(aux) = rack.aux.as_deref_mut() {
+        let _ = aux.install(
+            idx,
+            Some(effect),
+            kontra_effects::processors::convolver(response),
+        );
+    }
+}
+
+/// Replaces non-finite samples across every active stem slice.
+#[inline]
+pub fn sanitize_stems(stems: &mut [&mut [[f32; 2]]]) {
+    for stem in stems.iter_mut() {
+        sanitize_stereo(stem);
+    }
 }
 
 /// A stereo bus delay built on the shared `DelayLine` primitive, with a
@@ -200,6 +446,8 @@ struct StereoDelay {
     right: kontra_dsp::core::DelayLine,
     delay: usize,
     max: usize,
+    /// Remaining frames until the delay line is guaranteed silent.
+    tail: usize,
 }
 
 impl StereoDelay {
@@ -211,6 +459,7 @@ impl StereoDelay {
             right,
             delay: 0,
             max: max_frames,
+            tail: 0,
         }
     }
 
@@ -221,23 +470,42 @@ impl StereoDelay {
     }
 
     #[inline]
+    fn is_asleep(&self) -> bool {
+        self.tail == 0
+    }
+
+    #[inline]
     fn process(&mut self, io: &mut [[f32; 2]]) {
         if self.max == 0 {
             return;
         }
+        let has_input = io.iter().any(|&[l, r]| l != 0.0 || r != 0.0);
+        if !has_input && self.tail == 0 {
+            return;
+        }
         if self.delay == 0 {
-            for frame in io {
+            for frame in io.iter() {
                 self.left.push(frame[0]);
                 self.right.push(frame[1]);
             }
+            self.tail = if has_input {
+                self.max
+            } else {
+                self.tail.saturating_sub(io.len())
+            };
             return;
         }
-        for frame in io {
+        for frame in io.iter_mut() {
             let out = [self.left.read_len(), self.right.read_len()];
             self.left.push(frame[0]);
             self.right.push(frame[1]);
             *frame = out;
         }
+        self.tail = if has_input {
+            self.max
+        } else {
+            self.tail.saturating_sub(io.len())
+        };
     }
 }
 
@@ -396,7 +664,21 @@ impl BusState {
             latency_target: target,
             delays,
             rack_preprocessed: false,
+            mix_dirty: false,
         }
+    }
+
+    /// True when both the bus insert rack and its parallel-latency compensation
+    /// delay have drained to silence.
+    #[must_use]
+    pub fn is_asleep(&self) -> bool {
+        self.rack.is_asleep() && self.compensate.is_asleep()
+    }
+
+    /// Takes and clears the dirty flag set whenever [`run`] wrote non-silent
+    /// audio into `mix` (including from latency-compensation tail or bus sends).
+    pub fn take_mix_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.mix_dirty)
     }
 
     /// Whether this span of `len` frames leaves the bus as it is: its mix
@@ -468,6 +750,7 @@ pub fn run(
                 let Some(to) = send.bus.checked_sub(at + 1).and_then(|k| later.get_mut(k)) else {
                     continue;
                 };
+                to.mix_dirty = true;
                 let [[pl, _], [_, pr]] = balance(send.pan);
                 if bus.rack.send_moves(n) {
                     let sc = scales.get_mut(..len).unwrap_or_default();
@@ -511,11 +794,16 @@ pub fn run(
             bus.rack
                 .process_with_sidechain_buses(mix, earlier, taps, live.tempo);
         }
+        // Sanitize before latency compensation so non-finite FX output cannot
+        // poison `StereoDelay`'s ring buffer across subsequent blocks.
+        sanitize_stereo(mix);
         bus.compensate.process(mix);
+        sanitize_stereo(mix);
     }
     if bus.idle(len) {
         return;
     }
+    bus.mix_dirty = true;
     let Some(mix) = bus.mix.get_mut(..len) else {
         return;
     };
@@ -529,6 +817,7 @@ pub fn run(
             let Some(to) = send.bus.checked_sub(at + 1).and_then(|k| later.get_mut(k)) else {
                 continue;
             };
+            to.mix_dirty = true;
             let [[pl, _], [_, pr]] = balance(send.pan);
             if bus.rack.send_moves(n) {
                 // An oscillator moves the level every frame, so the result
@@ -559,6 +848,7 @@ pub fn run(
     }
     let [[l, _], [_, r]] = balance(bus.pan);
     bus.balance.process(mix, 1.0, [l, r]);
+    sanitize_stereo(mix);
     for m in mix.iter() {
         bus.peak = [bus.peak[0].max(m[0].abs()), bus.peak[1].max(m[1].abs())];
     }
@@ -1520,5 +1810,85 @@ mod tests {
                 -l
             );
         }
+    }
+
+    #[test]
+    fn sanitize_stereo_zeroes_non_finite_and_preserves_finite() {
+        let mut buf = [
+            [0.25, -0.5],
+            [f32::NAN, 0.75],
+            [f32::INFINITY, f32::NEG_INFINITY],
+            [-0.125, f32::NAN],
+        ];
+        sanitize_stereo(&mut buf);
+        assert_eq!(buf[0], [0.25, -0.5]);
+        assert_eq!(buf[1], [0.0, 0.75]);
+        assert_eq!(buf[2], [0.0, 0.0]);
+        assert_eq!(buf[3], [-0.125, 0.0]);
+    }
+
+    #[test]
+    fn bus_delay_tail_marks_mix_dirty_and_sleeps_after_drain() {
+        let rate = 48_000u32;
+        let len = 32usize;
+        let mut plan = plan::Plan::new(Vec::new(), 8);
+        let second = plan.buses[0].clone();
+        plan.buses.push(second);
+        plan.buses[0].gain = 2.0; // +6 dB
+        plan.buses[0].inserts = Vec::new();
+        plan.buses[1].inserts = vec![Some(ir::Effect {
+            kind: ir::EffectKind::Shaper(ir::Shaper {
+                pre_lowpass_hz: None,
+                curve: ir::DriveCurve::Soft(0.5),
+                lowpass_hz: None,
+                highpass_hz: None,
+                sections: ir::Sections::NONE,
+            }),
+            bypass: false,
+            output: 1.0,
+            dry: 0.0,
+        })];
+
+        let mut buses = BusState::all(&plan, rate);
+        assert!(
+            buses[0].latency_target > 0,
+            "parallel oversampled shaper must create non-zero latency target"
+        );
+        let behaviour = kontra_behaviour::Behaviour::new(&plan);
+        let live = Live {
+            behaviour: &behaviour,
+            scripts: &[],
+            now: kontra_time::SampleTime(0),
+            seconds: 0.0,
+            tempo: 120.0,
+        };
+        // Feed a single impulse into bus 0, then clear mix before every subsequent block.
+        buses[0].mix[0] = [0.25, 0.25];
+        run(&mut buses, 0, &live, &mut [], rate, len);
+        assert!(
+            !buses[0].is_asleep(),
+            "delay line must remain awake until its latency tail drains"
+        );
+        let _ = buses[0].take_mix_dirty();
+
+        let mut saw_tail_dirty = false;
+        for _ in 0..8 {
+            buses[0].mix[..len].fill([0.0; 2]);
+            run(&mut buses, 0, &live, &mut [], rate, len);
+            if buses[0].take_mix_dirty() {
+                saw_tail_dirty = true;
+            }
+            for &[l, r] in &buses[0].mix[..len] {
+                assert!(l.is_finite() && r.is_finite());
+            }
+        }
+        assert!(
+            saw_tail_dirty,
+            "delay tail output must set mix_dirty so the engine clears mix before next span"
+        );
+        assert!(
+            buses[0].is_asleep(),
+            "delay line must return to sleep once silent frames exceed max delay"
+        );
     }
 }
