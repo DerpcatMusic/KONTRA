@@ -48,10 +48,8 @@ pub(super) fn build_uvi_effect(effect_type: &str) -> (ir::Effect, Option<ir::Kno
 fn target_rack_at(target: EffectTarget) -> Option<ir::RackAt> {
     match target {
         EffectTarget::Keygroup(g) => Some(ir::RackAt::Group(g)),
-        EffectTarget::Bus(b) => b
-            .checked_sub(1)
-            .and_then(|v| u8::try_from(v).ok())
-            .map(ir::RackAt::Bus),
+        EffectTarget::Bus(0) => Some(ir::RackAt::MainBus),
+        EffectTarget::Bus(b) => u8::try_from(b - 1).ok().map(ir::RackAt::Bus),
         EffectTarget::Program => Some(ir::RackAt::Inserts),
     }
 }
@@ -362,4 +360,29 @@ pub(super) fn probe_wav_cues(sample: &ir::Sample) -> Vec<(u64, u64)> {
         }
     }
     Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn target_rack_at_maps_bus_zero_to_main_bus() {
+        assert_eq!(
+            target_rack_at(EffectTarget::Bus(0)),
+            Some(ir::RackAt::MainBus)
+        );
+        assert_eq!(
+            target_rack_at(EffectTarget::Bus(1)),
+            Some(ir::RackAt::Bus(0))
+        );
+        assert_eq!(
+            target_rack_at(EffectTarget::Keygroup(4)),
+            Some(ir::RackAt::Group(4))
+        );
+        assert_eq!(
+            target_rack_at(EffectTarget::Program),
+            Some(ir::RackAt::Inserts)
+        );
+    }
 }

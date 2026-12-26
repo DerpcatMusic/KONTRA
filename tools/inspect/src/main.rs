@@ -34,7 +34,24 @@ mod ui;
 /// The engine's sample rate for every subcommand.
 const RATE: u32 = 48_000;
 
-const USAGE: &str = "usage: kontra-inspect law [NAME] | programs <bank.ufs|multi.nkm> | load <instrument> [--json FILE|-] | ui <instrument> [--json FILE|-] | play <instrument> [--scenario user|FILE] [--fresh-state] [--oracle] [--json FILE|-] | migrate-chunk <chunk.nkm> [--root DIR]... [--index FILE] [--out-state FILE] | migrate-batch <manifest.json> [--root DIR]... [--index FILE]";
+const USAGE: &str = "\
+usage: kontra-inspect <command> [args]
+  law [NAME]
+  programs <bank.ufs|multi.nkm>
+  script <instrument> [--slot N [--base CELL]]
+  load <instrument> [--json FILE|-]
+  ui <instrument> [--lean] [--seconds SEC] [--json FILE|-]
+  play <instrument> [--scenario user|FILE] [--fresh-state] [--oracle] [--lean] [--seconds SEC] [--json FILE|-]
+  migrate-chunk <chunk.nkm> [--root DIR]... [--index FILE] [--out-state FILE]
+  migrate-batch <manifest.json> [--root DIR]... [--index FILE]
+
+env:
+  KONTRA_INSPECT_DUMP=DIR          dump loaded script sources & modules to DIR
+  KONTRA_INSPECT_LEAN=1            omit play traces & per-block JSON (same as play --lean)
+  KONTRA_INSPECT_WAV=FILE          write rendered audio WAV for play
+  KONTRA_INSPECT_UI_LIST=1         list UI controls and target values without moving them
+  KONTRA_INSPECT_UI_LEAN=1         keep UI verdicts without move traces (same as ui --lean)
+  KONTRA_INSPECT_UI_SECONDS=SEC    stop UI control sweep after SEC seconds (same as ui --seconds)";
 
 fn main() -> ExitCode {
     match run() {
@@ -133,44 +150,32 @@ fn run() -> Result<()> {
         }
         return Ok(());
     }
-    let mut path = None;
-    let mut json = None;
-    let mut scenario = String::from("user");
-    let mut oracle = false;
-    let mut fresh = false;
-    while let Some(a) = args.next() {
-        match a.as_str() {
-            "--oracle" => oracle = true,
-            "--fresh-state" => fresh = true,
-            "--scenario" => scenario = args.next().context("--scenario needs a value")?,
-            "--json" => json = Some(PathBuf::from(args.next().context("--json needs a file")?)),
-            "--help" | "-h" => {
-                println!("{USAGE}");
-                return Ok(());
-            }
-            _ if a.starts_with('-') => bail!("unknown option {a}\n{USAGE}"),
-            _ if path.is_none() => path = Some(PathBuf::from(a)),
-            _ => bail!("unexpected argument {a}\n{USAGE}"),
+    let opts = parse_instrument_opts(&command, args)?;
+    if opts.show_help {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    if opts.lean {
+        match command.as_str() {
+            "ui" => set_startup_env("KONTRA_INSPECT_UI_LEAN", "1"),
+            "play" => set_startup_env("KONTRA_INSPECT_LEAN", "1"),
+            _ => {}
         }
     }
-    let path = path.context(USAGE)?;
-    ensure!(
-        !oracle || command == "play",
-        "--oracle is only available for play"
-    );
-    ensure!(
-        !fresh || (command == "play" && scenario == "user"),
-        "--fresh-state requires play --scenario user"
-    );
+    if let Some(secs) = opts.seconds {
+        let rounded = secs.ceil().max(1.0) as u64;
+        set_startup_env("KONTRA_INSPECT_UI_SECONDS", &rounded.to_string());
+    }
+    let path = opts.path.context(USAGE)?;
+    let json = opts.json;
+    let scenario = opts.scenario;
+    let oracle = opts.oracle;
+    let fresh = opts.fresh;
     let (report, summary) = match command.as_str() {
         "load" => load::run(&path)?,
         "play" if fresh => fresh_play(&path, oracle)?,
         "play" => play::run(&path, &scenario, oracle)?,
         "ui" => ui::run(&path)?,
-        "--help" | "-h" => {
-            println!("{USAGE}");
-            return Ok(());
-        }
         other => bail!("unknown command {other}\n{USAGE}"),
     };
     emit_output(
@@ -209,6 +214,92 @@ fn run() -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Parsed CLI options for `load`, `ui`, and `play`.
+struct InstrumentOpts {
+    path: Option<PathBuf>,
+    json: Option<PathBuf>,
+    scenario: String,
+    oracle: bool,
+    fresh: bool,
+    lean: bool,
+    seconds: Option<f64>,
+    show_help: bool,
+}
+
+fn parse_instrument_opts(
+    command: &str,
+    mut args: impl Iterator<Item = String>,
+) -> Result<InstrumentOpts> {
+    let mut opts = InstrumentOpts {
+        path: None,
+        json: None,
+        scenario: String::from("user"),
+        oracle: false,
+        fresh: false,
+        lean: false,
+        seconds: None,
+        show_help: false,
+    };
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--oracle" => opts.oracle = true,
+            "--fresh-state" => opts.fresh = true,
+            "--lean" => opts.lean = true,
+            "--seconds" => {
+                let raw = args.next().context("--seconds needs a number")?;
+                let secs: f64 = raw
+                    .parse()
+                    .with_context(|| format!("invalid --seconds value {raw:?}"))?;
+                ensure!(
+                    secs.is_finite() && secs > 0.0,
+                    "--seconds must be a positive finite number, got {raw:?}"
+                );
+                opts.seconds = Some(secs);
+            }
+            "--scenario" => opts.scenario = args.next().context("--scenario needs a value")?,
+            "--json" => {
+                opts.json = Some(PathBuf::from(args.next().context("--json needs a file")?));
+            }
+            "--help" | "-h" => {
+                opts.show_help = true;
+                return Ok(opts);
+            }
+            _ if a.starts_with('-') => bail!("unknown option {a}\n{USAGE}"),
+            _ if opts.path.is_none() => opts.path = Some(PathBuf::from(a)),
+            _ => bail!("unexpected argument {a}\n{USAGE}"),
+        }
+    }
+    ensure!(
+        !opts.oracle || command == "play",
+        "--oracle is only available for play"
+    );
+    ensure!(
+        !opts.fresh || (command == "play" && opts.scenario == "user"),
+        "--fresh-state requires play --scenario user"
+    );
+    ensure!(
+        !opts.lean || matches!(command, "ui" | "play"),
+        "--lean is only available for ui and play"
+    );
+    ensure!(
+        opts.seconds.is_none() || matches!(command, "ui" | "play"),
+        "--seconds is only available for ui and play"
+    );
+    Ok(opts)
+}
+
+#[expect(
+    unsafe_code,
+    reason = "single-threaded CLI startup before any worker threads are spawned"
+)]
+fn set_startup_env(key: &str, value: &str) {
+    // SAFETY: called only once during single-threaded CLI option parsing in
+    // `run()` before any engine, stream store, or background thread is created.
+    unsafe {
+        std::env::set_var(key, value);
+    }
 }
 
 fn fresh_play(path: &std::path::Path, oracle: bool) -> Result<(serde_json::Value, String)> {
@@ -295,5 +386,66 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let parsed: serde_json::Value = serde_json::from_str(&file_text).expect("valid JSON");
         assert_eq!(parsed, report);
+    }
+
+    #[test]
+    fn usage_documents_script_and_inspect_env_vars() {
+        for needle in [
+            "script <instrument>",
+            "--lean",
+            "--seconds",
+            "KONTRA_INSPECT_DUMP",
+            "KONTRA_INSPECT_UI_LIST",
+            "KONTRA_INSPECT_UI_LEAN",
+            "KONTRA_INSPECT_UI_SECONDS",
+        ] {
+            assert!(
+                USAGE.contains(needle),
+                "USAGE must document {needle:?}:\n{USAGE}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_instrument_opts_accepts_lean_and_seconds_for_ui_and_play() {
+        let ui = parse_instrument_opts(
+            "ui",
+            ["inst.uvip", "--lean", "--seconds", "12.5"]
+                .into_iter()
+                .map(str::to_owned),
+        )
+        .expect("ui --lean --seconds");
+        assert!(ui.lean);
+        assert_eq!(ui.seconds, Some(12.5));
+        assert_eq!(ui.path, Some(PathBuf::from("inst.uvip")));
+
+        let play = parse_instrument_opts(
+            "play",
+            ["inst.uvip", "--lean", "--seconds", "5"]
+                .into_iter()
+                .map(str::to_owned),
+        )
+        .expect("play --lean --seconds");
+        assert!(play.lean);
+        assert_eq!(play.seconds, Some(5.0));
+
+        assert!(
+            parse_instrument_opts(
+                "load",
+                ["inst.uvip", "--lean"].into_iter().map(str::to_owned)
+            )
+            .is_err(),
+            "--lean must be rejected for load"
+        );
+        assert!(
+            parse_instrument_opts(
+                "ui",
+                ["inst.uvip", "--seconds", "-1"]
+                    .into_iter()
+                    .map(str::to_owned)
+            )
+            .is_err(),
+            "negative --seconds must be rejected"
+        );
     }
 }

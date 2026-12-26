@@ -42,6 +42,50 @@ pub(super) struct CachedSample {
     pub(super) slices: Vec<(u64, u64)>,
 }
 
+/// Preserves pre-mute zone gains across `OscParamKind::{Mute,Bypass}` and
+/// `KeygroupParamKind::{Mute,Bypass}` mutations.
+#[derive(Default)]
+struct ZoneMuteState {
+    /// Per-zone `(saved_gain, mute_mask)`: bit 0 = osc mute, bit 1 = osc bypass,
+    /// bit 2 = kg mute, bit 3 = kg bypass.
+    zones: HashMap<usize, (f32, u8)>,
+}
+
+impl ZoneMuteState {
+    const OSC_MUTE: u8 = 1 << 0;
+    const OSC_BYPASS: u8 = 1 << 1;
+    const KG_MUTE: u8 = 1 << 2;
+    const KG_BYPASS: u8 = 1 << 3;
+
+    fn clear(&mut self) {
+        self.zones.clear();
+    }
+
+    fn set_gain(&mut self, zone_idx: usize, zone_gain: &mut f32, new_gain: f32) {
+        if let Some((saved, _)) = self.zones.get_mut(&zone_idx) {
+            *saved = new_gain;
+            *zone_gain = 0.0;
+        } else {
+            *zone_gain = new_gain;
+        }
+    }
+
+    fn set_muted(&mut self, zone_idx: usize, zone_gain: &mut f32, bit: u8, muted: bool) {
+        if muted {
+            let entry = self.zones.entry(zone_idx).or_insert((*zone_gain, 0));
+            entry.1 |= bit;
+            *zone_gain = 0.0;
+        } else if let Some((saved, mask)) = self.zones.get_mut(&zone_idx) {
+            *mask &= !bit;
+            if *mask == 0 {
+                let restored = *saved;
+                self.zones.remove(&zone_idx);
+                *zone_gain = restored;
+            }
+        }
+    }
+}
+
 /// Control-thread runtime swap state for one rack part's UVI Lua scripts.
 #[derive(Default)]
 pub(super) struct PartLuaRuntime {
@@ -52,6 +96,7 @@ pub(super) struct PartLuaRuntime {
     slot_sample: HashMap<(u32, u16), (PathBuf, u64)>,
     mapping_samples: HashMap<(u32, u16), Vec<(PathBuf, u64)>>,
     woken_dormant: HashMap<u32, Dormant>,
+    zone_mutes: ZoneMuteState,
     pending_replies: Vec<(usize, RuntimeReply)>,
     midi_flags: Option<Arc<AtomicU8>>,
 }
@@ -68,6 +113,7 @@ impl PartLuaRuntime {
         self.slot_sample.clear();
         self.mapping_samples.clear();
         self.woken_dormant.clear();
+        self.zone_mutes.clear();
         self.pending_replies.clear();
         if let Some(flags) = &self.midi_flags {
             flags.store(0, Ordering::Release);
@@ -615,6 +661,7 @@ impl Rack {
                     }
                     apply_osc_param(
                         edited_plan.get_or_insert_with(|| (*base_plan).clone()),
+                        &mut rt.zone_mutes,
                         group,
                         slot,
                         param,
@@ -627,6 +674,7 @@ impl Rack {
                     value,
                 } => apply_keygroup_param(
                     edited_plan.get_or_insert_with(|| (*base_plan).clone()),
+                    &mut rt.zone_mutes,
                     group,
                     param,
                     value,
@@ -1588,11 +1636,19 @@ fn set_loop_bound(z: &mut Zone, value: f64, is_start: bool) {
     z.region.loops = (!loops.is_empty()).then(|| loops.into());
 }
 
-fn apply_osc_param(plan: &mut Plan, group: u32, slot: u16, param: OscParamKind, value: f64) {
-    for z in plan
+fn apply_osc_param(
+    plan: &mut Plan,
+    mutes: &mut ZoneMuteState,
+    group: u32,
+    slot: u16,
+    param: OscParamKind,
+    value: f64,
+) {
+    for (idx, z) in plan
         .zones
         .iter_mut()
-        .filter(|z| z.group == group && z.slot == slot)
+        .enumerate()
+        .filter(|(_, z)| z.group == group && z.slot == slot)
     {
         match param {
             OscParamKind::BaseNote => z.root = value.round().clamp(0.0, 127.0) as u8,
@@ -1604,7 +1660,7 @@ fn apply_osc_param(plan: &mut Plan, group: u32, slot: u16, param: OscParamKind, 
                 let coarse = z.tune.round();
                 z.tune = (coarse + (value * 0.01).clamp(-12.0, 12.0)).clamp(-96.0, 96.0);
             }
-            OscParamKind::Gain => z.gain = (value as f32).clamp(0.0, 16.0),
+            OscParamKind::Gain => mutes.set_gain(idx, &mut z.gain, (value as f32).clamp(0.0, 16.0)),
             OscParamKind::Pan => z.pan = (value as f32).clamp(-1.0, 1.0),
             OscParamKind::Reverse => z.region.reverse = value != 0.0,
             OscParamKind::SampleStart | OscParamKind::StartOffset => {
@@ -1615,21 +1671,31 @@ fn apply_osc_param(plan: &mut Plan, group: u32, slot: u16, param: OscParamKind, 
             }
             OscParamKind::LoopStart => set_loop_bound(z, value, true),
             OscParamKind::LoopEnd => set_loop_bound(z, value, false),
-            OscParamKind::Bypass | OscParamKind::Mute => {
-                if value != 0.0 {
-                    z.gain = 0.0;
-                } else if z.gain == 0.0 {
-                    z.gain = 1.0;
-                }
+            OscParamKind::Bypass => {
+                mutes.set_muted(idx, &mut z.gain, ZoneMuteState::OSC_BYPASS, value != 0.0);
+            }
+            OscParamKind::Mute => {
+                mutes.set_muted(idx, &mut z.gain, ZoneMuteState::OSC_MUTE, value != 0.0);
             }
             OscParamKind::LoopCrossfade | OscParamKind::NoteTracking | OscParamKind::LoopMode => {}
         }
     }
 }
 
-fn apply_keygroup_param(plan: &mut Plan, group: u32, param: KeygroupParamKind, value: f64) {
+fn apply_keygroup_param(
+    plan: &mut Plan,
+    mutes: &mut ZoneMuteState,
+    group: u32,
+    param: KeygroupParamKind,
+    value: f64,
+) {
     let key = value.round().clamp(0.0, 127.0) as u8;
-    for z in plan.zones.iter_mut().filter(|z| z.group == group) {
+    for (idx, z) in plan
+        .zones
+        .iter_mut()
+        .enumerate()
+        .filter(|(_, z)| z.group == group)
+    {
         match param {
             KeygroupParamKind::LowKey => {
                 z.keys = key..=(*z.keys.end()).max(key);
@@ -1658,14 +1724,15 @@ fn apply_keygroup_param(plan: &mut Plan, group: u32, param: KeygroupParamKind, v
                 let coarse = z.tune.round();
                 z.tune = (coarse + (value * 0.01).clamp(-12.0, 12.0)).clamp(-96.0, 96.0);
             }
-            KeygroupParamKind::Gain => z.gain = (value as f32).clamp(0.0, 16.0),
+            KeygroupParamKind::Gain => {
+                mutes.set_gain(idx, &mut z.gain, (value as f32).clamp(0.0, 16.0));
+            }
             KeygroupParamKind::Pan => z.pan = (value as f32).clamp(-1.0, 1.0),
-            KeygroupParamKind::Mute | KeygroupParamKind::Bypass => {
-                if value != 0.0 {
-                    z.gain = 0.0;
-                } else if z.gain == 0.0 {
-                    z.gain = 1.0;
-                }
+            KeygroupParamKind::Mute => {
+                mutes.set_muted(idx, &mut z.gain, ZoneMuteState::KG_MUTE, value != 0.0);
+            }
+            KeygroupParamKind::Bypass => {
+                mutes.set_muted(idx, &mut z.gain, ZoneMuteState::KG_BYPASS, value != 0.0);
             }
             KeygroupParamKind::Polyphony
             | KeygroupParamKind::ExclusiveGroup
@@ -1788,24 +1855,25 @@ mod tests {
     #[test]
     fn osc_coarse_tune_preserves_fine_tune_and_vice_versa() {
         let mut plan = test_plan();
-        apply_osc_param(&mut plan, 0, 0, OscParamKind::FineTune, 25.0);
+        let mut mutes = ZoneMuteState::default();
+        apply_osc_param(&mut plan, &mut mutes, 0, 0, OscParamKind::FineTune, 25.0);
         assert!((plan.zones[0].tune - 0.25).abs() < 1e-9);
 
-        apply_osc_param(&mut plan, 0, 0, OscParamKind::CoarseTune, 5.0);
+        apply_osc_param(&mut plan, &mut mutes, 0, 0, OscParamKind::CoarseTune, 5.0);
         assert!(
             (plan.zones[0].tune - 5.25).abs() < 1e-9,
             "CoarseTune=5 must preserve FineTune=+25c, got {}",
             plan.zones[0].tune
         );
 
-        apply_osc_param(&mut plan, 0, 0, OscParamKind::FineTune, -15.0);
+        apply_osc_param(&mut plan, &mut mutes, 0, 0, OscParamKind::FineTune, -15.0);
         assert!(
             (plan.zones[0].tune - 4.85).abs() < 1e-9,
             "FineTune=-15c must preserve CoarseTune=5, got {}",
             plan.zones[0].tune
         );
 
-        apply_osc_param(&mut plan, 0, 0, OscParamKind::CoarseTune, -3.0);
+        apply_osc_param(&mut plan, &mut mutes, 0, 0, OscParamKind::CoarseTune, -3.0);
         assert!(
             (plan.zones[0].tune - (-3.15)).abs() < 1e-9,
             "CoarseTune=-3 must preserve FineTune=-15c, got {}",
@@ -1816,14 +1884,42 @@ mod tests {
     #[test]
     fn keygroup_coarse_tune_preserves_fine_tune_and_vice_versa() {
         let mut plan = test_plan();
-        apply_keygroup_param(&mut plan, 0, KeygroupParamKind::FineTune, -20.0);
+        let mut mutes = ZoneMuteState::default();
+        apply_keygroup_param(&mut plan, &mut mutes, 0, KeygroupParamKind::FineTune, -20.0);
         assert!((plan.zones[0].tune - (-0.20)).abs() < 1e-9);
 
-        apply_keygroup_param(&mut plan, 0, KeygroupParamKind::CoarseTune, 7.0);
+        apply_keygroup_param(&mut plan, &mut mutes, 0, KeygroupParamKind::CoarseTune, 7.0);
         assert!(
             (plan.zones[0].tune - 6.80).abs() < 1e-9,
             "Keygroup CoarseTune=7 must preserve FineTune=-20c, got {}",
             plan.zones[0].tune
         );
+    }
+
+    #[test]
+    fn osc_and_keygroup_mute_bypass_preserve_non_unity_gain() {
+        let mut plan = test_plan();
+        let mut mutes = ZoneMuteState::default();
+        plan.zones[0].gain = 0.35;
+
+        // Osc Mute -> Unmute restores 0.35 instead of clobbering to 1.0.
+        apply_osc_param(&mut plan, &mut mutes, 0, 0, OscParamKind::Mute, 1.0);
+        assert_eq!(plan.zones[0].gain, 0.0);
+        apply_osc_param(&mut plan, &mut mutes, 0, 0, OscParamKind::Mute, 0.0);
+        assert!((plan.zones[0].gain - 0.35).abs() < 1e-6);
+
+        // Composed Osc Bypass + Keygroup Mute + Gain update while muted.
+        apply_osc_param(&mut plan, &mut mutes, 0, 0, OscParamKind::Bypass, 1.0);
+        apply_keygroup_param(&mut plan, &mut mutes, 0, KeygroupParamKind::Mute, 1.0);
+        apply_keygroup_param(&mut plan, &mut mutes, 0, KeygroupParamKind::Gain, 0.62);
+        assert_eq!(plan.zones[0].gain, 0.0);
+
+        // Clearing only Osc Bypass keeps zone silent while Keygroup Mute is active.
+        apply_osc_param(&mut plan, &mut mutes, 0, 0, OscParamKind::Bypass, 0.0);
+        assert_eq!(plan.zones[0].gain, 0.0);
+
+        // Clearing Keygroup Mute restores the updated 0.62 gain.
+        apply_keygroup_param(&mut plan, &mut mutes, 0, KeygroupParamKind::Mute, 0.0);
+        assert!((plan.zones[0].gain - 0.62).abs() < 1e-6);
     }
 }

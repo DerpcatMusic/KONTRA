@@ -426,7 +426,7 @@ impl Compiled {
             }
         }
         let lend = bridge::Lend::default();
-        // `__host`'s key exists from the start ([`set_host`]); `__begin_run`
+        // `__host`'s key exists from the start ([`set_run_globals`]); `__begin_run`
         // and `__end_run` are pre-allocated once so `run()` allocates no Rust
         // closures when assigning a child coroutine's `CoId` / `CallbackId`
         // before its initial `coroutine.resume`.
@@ -1231,6 +1231,8 @@ struct Entries {
     key_nrpn: Option<mlua::LuaString>,
     key_rpn: Option<mlua::LuaString>,
     key_load_into_slot: Option<mlua::LuaString>,
+    key_host: Option<mlua::LuaString>,
+    key_editing: Option<mlua::LuaString>,
 }
 
 impl Entries {
@@ -1251,6 +1253,8 @@ impl Entries {
             key_nrpn: lua.create_string("nrpn_as_cc").ok(),
             key_rpn: lua.create_string("rpn_as_cc").ok(),
             key_load_into_slot: lua.create_string("__load_into_slot").ok(),
+            key_host: lua.create_string("__host").ok(),
+            key_editing: lua.create_string("__editing").ok(),
             globals: Some(g),
         }
     }
@@ -1630,16 +1634,16 @@ impl Machine for LuaMachine {
             ui,
             active_cb_id: slot_cb_id,
         };
+        let key_host = self.entries.key_host.as_ref();
+        let key_editing = self.entries.key_editing.as_ref();
         let resumed = self.lend.lend(&mut lent, || {
-            set_host(&lua, globals, call)?;
-            set_global(&lua, globals, "__editing", ui)?;
+            set_run_globals(&lua, globals, key_host, call, key_editing, ui, ui)?;
             let result = match first {
                 First::Nothing => thread.resume::<Value>(()),
                 First::Control(id, value) => thread.resume::<Value>((id, value)),
                 First::ControlMod(id, scale, m) => thread.resume::<Value>((id, scale, m)),
             };
-            set_host(&lua, globals, false)?;
-            set_global(&lua, globals, "__editing", false)?;
+            set_run_globals(&lua, globals, key_host, false, key_editing, false, ui)?;
             result
         });
         if ui {
@@ -1987,22 +1991,33 @@ impl Machine for LuaMachine {
     }
 }
 
-/// Sets the `__host` global without triggering mlua's memory guard.
-fn set_host(lua: &Lua, globals: &Table, value: impl mlua::IntoLua) -> mlua::Result<()> {
-    set_global(lua, globals, "__host", value)
-}
-
-/// Sets global `name`, whose key exists from the start, as [`set_host`].
-fn set_global(
+/// Sets `__host` (and optionally `__editing`) using pre-interned keys in a
+/// single memory-limit suspension to avoid per-resume `&str` hashing and
+/// redundant `__editing = false` writes on audio-thread callbacks.
+fn set_run_globals(
     lua: &Lua,
     globals: &Table,
-    name: &str,
-    value: impl mlua::IntoLua,
+    key_host: Option<&mlua::LuaString>,
+    host_value: impl mlua::IntoLua,
+    key_editing: Option<&mlua::LuaString>,
+    editing_value: bool,
+    write_editing: bool,
 ) -> mlua::Result<()> {
     let limit = lua.set_memory_limit(0)?;
-    let set = globals.raw_set(name, value);
+    let set = match key_host {
+        Some(k) => globals.raw_set(k, host_value),
+        None => globals.raw_set("__host", host_value),
+    };
+    let set_edit = if write_editing {
+        match key_editing {
+            Some(k) => globals.raw_set(k, editing_value),
+            None => globals.raw_set("__editing", editing_value),
+        }
+    } else {
+        Ok(())
+    };
     lua.set_memory_limit(limit)?;
-    set
+    set.and(set_edit)
 }
 
 /// A Lua number, whichever way the state holds it.

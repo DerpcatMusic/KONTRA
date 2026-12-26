@@ -809,3 +809,305 @@ fn wait_for_release_is_event_driven_with_zero_polling_when_callback_id_present()
     assert_eq!(m.run(note_co, &mut host), Step::Done);
     assert_eq!(m.faults().bad_code, 0, "{}", m.faults().last_error.as_str());
 }
+
+#[test]
+fn release_voice_releases_immediately_under_sustain_while_midi_note_off_defers() {
+    let source = r#"
+        function onNote(e)
+            -- Press sustain pedal CC64=127 on channel 1.
+            postEvent({ type = Event.ControlChange, controller = 64, value = 127, channel = 1 })
+            -- Explicit releaseVoice(101) MUST emit NoteOff immediately even under sustain.
+            releaseVoice(101)
+            -- Incoming MIDI NoteOff for 102 MUST defer while sustain is held.
+            postEvent({ type = Event.NoteOff, id = 102, channel = 1 })
+        end
+        function onRelease(e)
+            -- Release sustain pedal -> flushes deferred NoteOff(102) without re-sending 101.
+            postEvent({ type = Event.ControlChange, controller = 64, value = 0, channel = 1 })
+        end
+    "#;
+    let compiled = compile(source, &[], &[]).unwrap();
+    let mut m = compiled.machine();
+    let mut host = MockHost::new();
+
+    let co = m.start(Callbacks::NOTE, 1).expect("note");
+    run_to_done(&mut m, co, &mut host);
+    assert_eq!(m.faults().bad_code, 0, "{}", m.faults().last_error.as_str());
+    assert_eq!(
+        host.actions(Action::NoteOff),
+        vec![vec![101]],
+        "releaseVoice must fire NoteOff immediately under CC64 sustain while NoteOff event defers"
+    );
+
+    let rel = m.start(Callbacks::RELEASE, 2).expect("release");
+    run_to_done(&mut m, rel, &mut host);
+    assert_eq!(m.faults().bad_code, 0, "{}", m.faults().last_error.as_str());
+    assert_eq!(
+        host.actions(Action::NoteOff),
+        vec![vec![101], vec![102]],
+        "releasing sustain must flush only deferred MIDI NoteOff(102)"
+    );
+}
+
+#[test]
+fn layer_scoped_play_note_and_post_event_default_to_scope_layer() {
+    let tree = r#"return {
+        params = {}, db = 0, pan = 0,
+        layers = {
+            { params = { Name = "L1" }, keygroups = { { params = { Name = "K1" }, group = 0 } } },
+            { params = { Name = "L2" }, keygroups = { { params = { Name = "K2" }, group = 1 } } },
+        },
+    }"#;
+    let modules = vec![
+        ("__program.lua".to_owned(), tree.to_owned()),
+        ("__scope.lua".to_owned(), "return { layer = 2 }".to_owned()),
+    ];
+    let source = r#"
+        function onNote(e)
+            playNote(60, 100)
+            postEvent({ type = Event.NoteOn, note = 62, velocity = 90 })
+            -- Explicit layer = -1 still plays all layers.
+            playNote(64, 80, -1, -1)
+        end
+    "#;
+    let compiled = compile(source, &modules, &[]).unwrap();
+    let mut m = compiled.machine();
+    let mut host = MockHost::new();
+
+    let co = m.start(Callbacks::NOTE, 1).expect("note");
+    run_to_done(&mut m, co, &mut host);
+    assert_eq!(m.faults().bad_code, 0, "{}", m.faults().last_error.as_str());
+
+    let group_sets = host.actions(Action::SetEventParArr);
+    let allow_group1_count = group_sets
+        .iter()
+        .filter(|args| *args == &[99, 10, 1, 1])
+        .count();
+    let allow_group0_count = group_sets
+        .iter()
+        .filter(|args| *args == &[99, 10, 1, 0])
+        .count();
+    assert_eq!(
+        allow_group1_count, 2,
+        "scoped playNote and postEvent NoteOn must allow layer 2 (group 1): {group_sets:?}"
+    );
+    assert_eq!(
+        allow_group0_count, 0,
+        "layer 1 (group 0) must not be targeted by layer-2 scoped playNote: {group_sets:?}"
+    );
+}
+
+#[test]
+fn change_note_run_sync_run_async_and_running_beat_time_across_tempo_changes() {
+    struct ClockHost {
+        engine_ms: i32,
+        quarter_us: i32,
+        calls: Vec<(Action, Vec<i64>)>,
+    }
+    impl HostApi for ClockHost {
+        fn call(&mut self, call: HostCall<'_>) -> HostValue {
+            self.calls.push((call.action, call.ints.to_vec()));
+            match call.action {
+                Action::EngineMs => HostValue::Int(self.engine_ms),
+                Action::DurationQuarter => HostValue::Int(self.quarter_us),
+                Action::PlayNote => HostValue::Int(77),
+                _ => HostValue::Int(0),
+            }
+        }
+    }
+    let source = r#"
+        order = ""
+        beats = {}
+        function onInit()
+            beats[1] = getRunningBeatTime()
+            runSync(function() order = order .. "S" end)
+            runAsync(function() order = order .. "A" end)
+            order = order .. "M"
+        end
+        function onNote(e)
+            beats[2] = getRunningBeatTime()
+            changeNote(77, 67)
+        end
+        function onRelease(e)
+            beats[3] = getRunningBeatTime()
+            assert(order == "SMA", "runSync must run before caller, runAsync after: " .. order)
+            assert(math.abs(beats[1] - 5.0) < 1e-6, "b1=" .. tostring(beats[1]))
+            assert(math.abs(beats[2] - 5.5) < 1e-6, "b2=" .. tostring(beats[2]))
+            assert(math.abs(beats[3] - 7.5) < 1e-6, "b3=" .. tostring(beats[3]))
+        end
+    "#;
+    let compiled = compile(source, &[], &[]).unwrap();
+    let mut m = compiled.machine();
+    // Start at t=2500ms, 120 BPM (500_000 us/quarter) => 5.0 beats.
+    let mut host = ClockHost {
+        engine_ms: 2500,
+        quarter_us: 500_000,
+        calls: Vec::new(),
+    };
+    fn run_to_done_with(m: &mut Box<dyn Machine>, co: kontra_vm::CoId, host: &mut dyn HostApi) {
+        while matches!(m.run(co, host), Step::Yield | Step::Wait(_)) {
+            m.begin_block();
+        }
+    }
+
+    let init = m.start(Callbacks::INIT, 0).expect("init");
+    run_to_done_with(&mut m, init, &mut host);
+    while let Some((co, _)) = m.spawned() {
+        run_to_done_with(&mut m, co, &mut host);
+    }
+    assert_eq!(m.faults().bad_code, 0, "{}", m.faults().last_error.as_str());
+
+    // Advance 500ms at 60 BPM (1_000_000 us/quarter) => +0.5 beats = 5.5 (NOT backwards to 3.0!).
+    host.engine_ms = 3000;
+    host.quarter_us = 1_000_000;
+    let note = m.start(Callbacks::NOTE, 1).expect("note");
+    run_to_done_with(&mut m, note, &mut host);
+    assert_eq!(m.faults().bad_code, 0, "{}", m.faults().last_error.as_str());
+    assert!(
+        host.calls
+            .iter()
+            .any(|(a, ints)| *a == Action::ChangeNote && ints == &[77, 67]),
+        "changeNote(77, 67) must emit Action::ChangeNote: {:?}",
+        host.calls
+    );
+
+    // Advance 500ms at 240 BPM (250_000 us/quarter) => +2.0 beats = 7.5.
+    host.engine_ms = 3500;
+    host.quarter_us = 250_000;
+    let rel = m.start(Callbacks::RELEASE, 2).expect("release");
+    run_to_done_with(&mut m, rel, &mut host);
+    assert_eq!(m.faults().bad_code, 0, "{}", m.faults().last_error.as_str());
+}
+
+#[test]
+fn fade2_intermediate_ramp_steps_smoothly_and_cancels_on_release() {
+    let source = r#"
+        function onNote(e)
+            fade2(50, 0.25, 0.75, 20)
+            fade2(51, 0.25, 0.75, 20)
+        end
+        function onRelease(e)
+            releaseVoice(51)
+        end
+    "#;
+    let compiled = compile(source, &[], &[]).unwrap();
+    let mut m = compiled.machine();
+    let mut host = MockHost::new();
+
+    let note = m.start(Callbacks::NOTE, 1).expect("note");
+    run_to_done(&mut m, note, &mut host);
+
+    let mut ramps = Vec::new();
+    while let Some((co, _)) = m.spawned() {
+        ramps.push(co);
+    }
+    assert_eq!(ramps.len(), 2, "both intermediate ramps should spawn");
+
+    // First step on both voices: each yields Wait(5_000 us) for 4 steps over 20ms.
+    for &co in &ramps {
+        assert_eq!(m.run(co, &mut host), Step::Wait(5_000));
+    }
+    // Release voice 51 before its ramp advances.
+    let rel = m.start(Callbacks::RELEASE, 2).expect("release");
+    run_to_done(&mut m, rel, &mut host);
+
+    // Finish both ramp coroutines.
+    for co in ramps {
+        let mut step = m.run(co, &mut host);
+        while matches!(step, Step::Yield | Step::Wait(_)) {
+            m.begin_block();
+            step = m.run(co, &mut host);
+        }
+    }
+    assert_eq!(m.faults().bad_code, 0, "{}", m.faults().last_error.as_str());
+
+    let v50: Vec<i64> = host
+        .actions(Action::ChangeVol)
+        .into_iter()
+        .filter(|a| a.first() == Some(&50))
+        .map(|a| a[1])
+        .collect();
+    assert!(
+        v50.len() >= 4,
+        "fade2 over 20ms must emit multiple smooth ramp steps, got {v50:?}"
+    );
+    assert_eq!(v50.first(), Some(&-12041));
+    assert_eq!(v50.last(), Some(&-2499));
+    assert!(
+        v50.windows(2).all(|w| w[0] < w[1]),
+        "ramp mdb values must strictly increase from 0.25 to 0.75: {v50:?}"
+    );
+
+    let v51: Vec<i64> = host
+        .actions(Action::ChangeVol)
+        .into_iter()
+        .filter(|a| a.first() == Some(&51))
+        .map(|a| a[1])
+        .collect();
+    assert_eq!(
+        v51,
+        vec![-12041],
+        "releaseVoice must cancel in-flight ramp before further ChangeVol steps: {v51:?}"
+    );
+}
+
+#[test]
+fn unimplemented_kg_osc_env_lfo_params_increment_dropped_param_count_and_save_escapes_cr() {
+    let tree = r#"return {
+        params = {}, db = 0, pan = 0,
+        layers = { {
+            params = { Name = "L1" },
+            keygroups = { {
+                params = { Name = "KG1" }, group = 0,
+                oscillators = { { params = { Name = "Osc1" } } },
+                modulations = {
+                    { params = { Name = "Env1" }, env = { "AHDSR", { 0, -1 } } },
+                    { params = { Name = "Lfo1" }, lfo = { "LFO", { 0, 0 } } },
+                },
+            } },
+        } },
+    }"#;
+    let modules = vec![("__program.lua".to_owned(), tree.to_owned())];
+    let source = r#"
+        function onInit()
+            local kg = Program.layers[1].keygroups[1]
+            local osc = kg.oscillators[1]
+            local env = kg.modulations[1]
+            local lfo = kg.modulations[2]
+            -- Implemented params must not increment __dropped_param_count.
+            kg:setParameter("Gain", 0.5)
+            osc:setParameter("Pan", 0.2)
+            env:setParameter("AttackTime", 0.1)
+            lfo:setParameter("Freq", 2.0)
+            assert(__dropped_param_count == 0, "implemented params dropped: " .. tostring(__dropped_param_count))
+            -- Unimplemented no-op params must honestly increment __dropped_param_count.
+            kg:setParameter("Polyphony", 4)
+            osc:setParameter("LoopMode", 1)
+            env:setParameter("Punch", true)
+            lfo:setParameter("Phase", 0.5)
+            assert(__dropped_param_count == 4, "expected 4 dropped params, got " .. tostring(__dropped_param_count))
+        end
+        function onSave()
+            return { text = "line1\r\nline2" }
+        end
+    "#;
+    let compiled = compile(source, &modules, &[]).unwrap();
+    let mut m = compiled.machine();
+    let mut host = MockHost::new();
+
+    let init = m.start(Callbacks::INIT, 0).expect("init");
+    run_to_done(&mut m, init, &mut host);
+    assert_eq!(m.faults().bad_code, 0, "{}", m.faults().last_error.as_str());
+
+    let mut buf = [0u8; 256];
+    let n = m.save_state(&mut buf).expect("onSave serialized");
+    let saved = std::str::from_utf8(&buf[..n]).expect("utf8 saved state");
+    assert!(
+        saved.contains(r"line1\r\nline2"),
+        "save.rs must escape \\r as \\\\r, got: {saved}"
+    );
+    assert!(
+        !saved.contains('\r'),
+        "raw CR byte must not appear in serialized Lua literal: {saved:?}"
+    );
+}

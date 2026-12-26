@@ -45,6 +45,7 @@ fn write(w: &mut &mut [u8], v: &Value, depth: usize) -> std::io::Result<()> {
                 match b {
                     b'"' | b'\\' => w.write_all(&[b'\\', b])?,
                     b'\n' => w.write_all(b"\\n")?,
+                    b'\r' => w.write_all(b"\\r")?,
                     b => w.write_all(&[b])?,
                 }
             }

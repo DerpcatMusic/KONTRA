@@ -129,13 +129,44 @@ unpack = unpack or table.unpack
 loadstring = loadstring or load
 
 -- Calls made while the script loads, before any callback, wait for init.
+local ACT = Action
+local _rt = {
+	arrived = {},
+	posted = {},
+	fade_gen = {},
+	voice_gain = {},
+	voice_gain_count = 0,
+	beat_acc = 0,
+	beat_last_ms = nil,
+	woke_from_release = setmetatable({}, { __mode = "k" }),
+	lfo_ext = { Invert = true, Bipolar = true },
+	osc_impl = {
+		BaseNote = true, CoarseTune = true, FineTune = true, Pitch = true,
+		Gain = true, Reverse = true, SampleStart = true, LoopStart = true,
+		LoopEnd = true, Bypass = true, StartOffset = true, SampleEnd = true,
+		Mute = true, Pan = true,
+	},
+	kg_impl = {
+		LowKey = true, HighKey = true, LowVelocity = true, HighVelocity = true,
+		Tune = true, CoarseTune = true, FineTune = true, Gain = true,
+		Pan = true, Mute = true, Bypass = true,
+	},
+}
 local pending, pending_routes = {}, {}
-local host_call = function(name, ...)
+local function host_call_id(act, ...)
 	if not __host then
-		table.insert(pending, table.pack(Action[name], ...))
+		table.insert(pending, table.pack(act, ...))
 		return
 	end
-	return __host(Action[name], ...)
+	return __host(act, ...)
+end
+local host_call = function(name, ...)
+	local act = ACT[name]
+	if not __host then
+		table.insert(pending, table.pack(act, ...))
+		return
+	end
+	return __host(act, ...)
 end
 
 -- UVI's event types are MIDI status bytes: scripts build events with
@@ -1052,6 +1083,21 @@ local found, tree = pcall(require, "__program")
 if not found or type(tree) ~= "table" then
 	tree = { params = {}, db = 0, pan = 0, layers = {} }
 end
+do
+	local ok, s = pcall(require, "__scope")
+	if ok and type(s) == "table" and __scope == nil then
+		__scope = s
+	end
+end
+function _rt.scoped_layer()
+	if type(__scope) == "table" then
+		local sl = __scope.layer
+		if sl ~= nil and sl ~= -1 and sl ~= 0 then
+			return sl
+		end
+	end
+	return nil
+end
 
 local flags = { Bypass = true, Mute = true, Solo = true, MidiMute = true, Streaming = true }
 
@@ -1410,7 +1456,7 @@ local function set_lfo(p, lfo)
 		return
 	end
 	for i = 2, #lfo do
-		host_call("LfoSet", lfo[i][1], lfo[i][2], w1, w2, w3, w4, w5, w6, kind, speed_int, clock)
+		host_call_id(ACT.LfoSet, lfo[i][1], lfo[i][2], w1, w2, w3, w4, w5, w6, kind, speed_int, clock)
 	end
 end
 
@@ -1691,6 +1737,8 @@ function Element.setParameter(self, name, value)
 	if env and ENVELOPE_PARAMS[name] then
 		if ENV_ENGINE_PARAMS[name] and (tonumber(value) or type(value) == "boolean") then
 			set_envelope(self.params, env)
+		else
+			record_dropped_param(self, name)
 		end
 		return
 	end
@@ -1698,6 +1746,8 @@ function Element.setParameter(self, name, value)
 	if lfo and is_lfo_param(name) then
 		if LFO_ENGINE_PARAMS[name] then
 			set_lfo(self.params, lfo)
+		elseif not (_rt.lfo_ext[name] or (type(name) == "string" and string.match(name, "^Level%d+$") ~= nil)) then
+			record_dropped_param(self, name)
 		end
 		return
 	end
@@ -1732,9 +1782,11 @@ function Element.setParameter(self, name, value)
 			if code ~= nil then
 				local n = to_param_number(value)
 				if n ~= nil then
-					forwarded = true
-					if runtime_connected() then
-						__runtime_kg_param(fields.group, code, n)
+					if _rt.kg_impl[name] then
+						forwarded = true
+						if runtime_connected() then
+							__runtime_kg_param(fields.group, code, n)
+						end
 					end
 				end
 			end
@@ -1752,9 +1804,11 @@ function Element.setParameter(self, name, value)
 					if code ~= nil then
 						local n = to_param_number(value)
 						if n ~= nil then
-							forwarded = true
-							if runtime_connected() then
-								__runtime_osc_param(pg, (fields.index or 1) - 1, code, n)
+							if _rt.osc_impl[name] then
+								forwarded = true
+								if runtime_connected() then
+									__runtime_osc_param(pg, (fields.index or 1) - 1, code, n)
+								end
 							end
 						end
 					end
@@ -2883,7 +2937,7 @@ local function set_layer_groups(id, layer, allow)
 		if count > 1 then
 			__group_run(id, allow == 1, first, count)
 		else
-			host_call("SetEventParArr", id, ALLOW_GROUP, allow, first)
+			host_call_id(ACT.SetEventParArr, id, ALLOW_GROUP, allow, first)
 		end
 		i = i + count
 	end
@@ -2894,7 +2948,7 @@ end
 -- Moves script modulation `id` to `value` over `ramp` ms, for one voice or all.
 function sendScriptModulation(id, value, ramp, voice)
 	local micros = math.floor(math.max(0, ramp or 0) * 1000)
-	host_call("SetEventParArr", voice or ALL_EVENTS, MOD_VALUE, math.floor((value or 0) * 1e6), id, micros)
+	host_call_id(ACT.SetEventParArr, voice or ALL_EVENTS, MOD_VALUE, math.floor((value or 0) * 1e6), id, micros)
 end
 
 function sendScriptModulation2(id, from, to, ramp, voice)
@@ -2903,12 +2957,16 @@ function sendScriptModulation2(id, from, to, ramp, voice)
 end
 
 function wait(ms)
+	local co = coroutine.running()
+	if co ~= nil then
+		_rt.woke_from_release[co] = nil
+	end
 	if hearing ~= nil then decide() end
 	coroutine.yield(math.max(0, ms or 0) * 1000)
 end
 
 function getTime()
-	return host_call("EngineMs") or 0
+	return host_call_id(ACT.EngineMs) or 0
 end
 
 -- ponytail: no engine action reports the rate; the engine's default rate
@@ -2931,7 +2989,7 @@ function getSamplingRate()
 end
 
 function getTempo()
-	local quarter = host_call("DurationQuarter")
+	local quarter = host_call_id(ACT.DurationQuarter)
 	return quarter and quarter > 0 and 60e6 / quarter or 120
 end
 
@@ -2957,9 +3015,17 @@ function samples2ms(samples)
 	return (samples or 0) * 1000 / getSamplingRate()
 end
 
--- Beats since the engine started, at the current tempo.
+-- Monotonically integrated beats since the engine started across tempo changes.
 function getRunningBeatTime()
-	return getTime() / beat2ms(1)
+	local now_ms = getTime()
+	local tempo = getTempo()
+	if _rt.beat_last_ms == nil or now_ms < _rt.beat_last_ms then
+		_rt.beat_acc = now_ms * tempo / 60000
+	elseif now_ms > _rt.beat_last_ms then
+		_rt.beat_acc = _rt.beat_acc + (now_ms - _rt.beat_last_ms) * tempo / 60000
+	end
+	_rt.beat_last_ms = now_ms
+	return _rt.beat_acc
 end
 
 -- The host's song position in beats (960 ticks a beat).
@@ -3031,10 +3097,18 @@ function waitForRelease()
 			if hearing ~= nil then decide() end
 			coroutine.yield(600000000)
 		end
+		local co = coroutine.running()
+		if co ~= nil then
+			_rt.woke_from_release[co] = true
+		end
 		return
 	end
 	while isNoteHeld() do
 		wait(1)
+	end
+	local co = coroutine.running()
+	if co ~= nil then
+		_rt.woke_from_release[co] = true
 	end
 end
 
@@ -3159,6 +3233,9 @@ function playNote(note, velocity, duration, layer, channel, input, vol, pan, tun
 		vol, pan, tune = t.vol or t[7], t.pan or t[8], t.tune or t[9]
 		slice, oscIndex = t.slice or t[10], t.oscIndex or t[11]
 	end
+	if layer == nil then
+		layer = _rt.scoped_layer()
+	end
 	duration = duration or -1
 	local micros = duration > 0 and math.floor(duration * 1000) or (duration < 0 and -1 or 0)
 	local offset_us = resolve_slice_offset_us(layer, oscIndex, slice)
@@ -3168,8 +3245,8 @@ function playNote(note, velocity, duration, layer, channel, input, vol, pan, tun
 			offset_us = z_us
 		end
 	end
-	local raw_ch = math.max(0, host_call("MidiChannel") or 0)
-	local id = host_call("PlayNote", note, velocity or 100, offset_us, micros)
+	local raw_ch = math.max(0, host_call_id(ACT.MidiChannel) or 0)
+	local id = host_call_id(ACT.PlayNote, note, velocity or 100, offset_us, micros)
 	if id and id > 0 then
 		local cur_ch, cur_inp = (raw_ch % 16) + 1, math.floor(raw_ch / 16) + 1
 		local vch = cur_ch
@@ -3180,22 +3257,22 @@ function playNote(note, velocity, duration, layer, channel, input, vol, pan, tun
 		record_voice_channel(id, vch)
 		if channel ~= nil or input ~= nil then
 			local vinp = math.max(1, math.min(4, math.floor(tonumber(input) or cur_inp)))
-			host_call("SetEventPar", id, 11, (vinp - 1) * 16 + (vch - 1))
+			host_call_id(ACT.SetEventPar, id, 11, (vinp - 1) * 16 + (vch - 1))
 		end
 		local li = resolve_layer_index(layer)
 		if li ~= nil then
 			voice_layer[id] = li
 		end
 		if offset_us > 0 then
-			host_call("SetEventPar", id, START_OFFSET, offset_us)
+			host_call_id(ACT.SetEventPar, id, START_OFFSET, offset_us)
 		end
 	end
 	if oscIndex and oscIndex >= 0 then
-		host_call("SetEventPar", id, ZONE_SLOT, oscIndex)
+		host_call_id(ACT.SetEventPar, id, ZONE_SLOT, oscIndex)
 	end
 	if layer ~= nil and layer ~= -1 and layer ~= 0 then
 		local li = resolve_layer_index(layer)
-		host_call("SetEventParArr", id, ALLOW_GROUP, 0, ALL_GROUPS)
+		host_call_id(ACT.SetEventParArr, id, ALLOW_GROUP, 0, ALL_GROUPS)
 		if not (li ~= nil and inactive_layers[li]) then
 			set_layer_groups(id, layer, 1)
 		end
@@ -3293,6 +3370,40 @@ local function set_sustain(ch, down)
 	end
 end
 
+function _rt.set_voice_gain(id, g)
+	if type(id) ~= "number" or id <= 0 then
+		return
+	end
+	local vg = _rt.voice_gain
+	if g == nil then
+		if vg[id] ~= nil then
+			vg[id] = nil
+			_rt.voice_gain_count = _rt.voice_gain_count - 1
+		end
+		return
+	end
+	if vg[id] == nil then
+		if _rt.voice_gain_count >= 512 then
+			table.clear(vg)
+			_rt.voice_gain_count = 0
+		end
+		_rt.voice_gain_count = _rt.voice_gain_count + 1
+	end
+	vg[id] = g
+end
+function _rt.cancel_voice_fade(id)
+	if id ~= nil then
+		_rt.fade_gen[id] = nil
+	end
+end
+function _rt.copy_into(dst, src)
+	table.clear(dst)
+	for k, v in pairs(src) do
+		dst[k] = v
+	end
+	return dst
+end
+
 function __reset_runtime()
 	for c = 1, 16 do
 		sustain_down[c] = false
@@ -3301,21 +3412,33 @@ function __reset_runtime()
 	end
 	table.clear(voice_channel)
 	table.clear(voice_layer)
+	table.clear(_rt.fade_gen)
+	table.clear(_rt.voice_gain)
+	_rt.voice_gain_count = 0
 	table.clear(waiting_release)
+	table.clear(_rt.woke_from_release)
+	_rt.beat_acc, _rt.beat_last_ms = 0, nil
 	hearing, posted = nil, nil
 end
 
+-- Explicit `releaseVoice(id)` (e.g. legato/mono voice replacement, arp step
+-- release, controller cut) releases immediately even while CC64 sustain is
+-- down. Only a `releaseVoice(id)` directly following `waitForRelease()` on
+-- that coroutine (physical key-up lifecycle) defers until sustain lifts.
 function releaseVoice(id)
-	voice_layer[id] = nil
-	if type(id) == "number" and id > 0 then
+	local co = coroutine.running()
+	if co ~= nil and _rt.woke_from_release[co] and type(id) == "number" and id > 0 then
 		local vch = resolve_voice_ch(id)
 		if sustain_down[vch] then
 			defer_sustain_note_off(vch, id)
 			return
 		end
-		voice_channel[id] = nil
 	end
-	host_call("NoteOff", id)
+	voice_layer[id] = nil
+	_rt.cancel_voice_fade(id)
+	_rt.set_voice_gain(id, nil)
+	cancel_sustain_deferred(id)
+	host_call_id(ACT.NoteOff, id)
 end
 
 -- A controller-type event's value, sent to the instrument `delta` ms on.
@@ -3323,9 +3446,9 @@ local function send(e, delta)
 	local later = math.floor(math.max(0, delta or 0) * 1000)
 	if e.type == Event.ControlChange then
 		if e.channel ~= nil or e.input ~= nil then
-			host_call("SetController", e.controller, e.value, later, e.channel or 1, e.input or 1)
+			host_call_id(ACT.SetController, e.controller, e.value, later, e.channel or 1, e.input or 1)
 		else
-			host_call("SetController", e.controller, e.value, later)
+			host_call_id(ACT.SetController, e.controller, e.value, later)
 		end
 		local cc = e.controller
 		if cc == 64 or cc == 121 or cc == 120 or cc == 123 then
@@ -3363,15 +3486,15 @@ local function send(e, delta)
 	elseif e.type == Event.PitchBend then
 		local pb = math.floor((e.bend or 0) * 8192 + 0.5)
 		if e.channel ~= nil or e.input ~= nil then
-			host_call("SetController", 128, pb, later, e.channel or 1, e.input or 1)
+			host_call_id(ACT.SetController, 128, pb, later, e.channel or 1, e.input or 1)
 		else
-			host_call("SetController", 128, pb, later)
+			host_call_id(ACT.SetController, 128, pb, later)
 		end
 	elseif e.type == Event.AfterTouch then
 		if e.channel ~= nil or e.input ~= nil then
-			host_call("SetController", 129, e.value, later, e.channel or 1, e.input or 1)
+			host_call_id(ACT.SetController, 129, e.value, later, e.channel or 1, e.input or 1)
 		else
-			host_call("SetController", 129, e.value, later)
+			host_call_id(ACT.SetController, 129, e.value, later)
 		end
 	elseif e.type == Event.PolyAfterTouch then
 		if e.channel ~= nil or e.input ~= nil then
@@ -3393,7 +3516,7 @@ end
 -- the instrument unless posted, replaced by the posted one if it changed.
 local function hear(handler, e)
 	if handler == nil then return end
-	arrived, hearing, posted = table.copy(e), e, nil
+	arrived, hearing, posted = _rt.copy_into(_rt.arrived, e), e, nil
 	handler(e)
 	if hearing == e then decide() end
 end
@@ -3402,17 +3525,17 @@ decide = function()
 	local out, delta = posted, posted_delta
 	hearing, posted = nil, nil
 	if out == nil then
-		host_call("IgnoreController")
+		host_call_id(ACT.IgnoreController)
 		return
 	end
 	-- Posted later, or changed: the posted one stands in for it.
 	if delta > 0 then
-		host_call("IgnoreController")
+		host_call_id(ACT.IgnoreController)
 		return send(out, delta)
 	end
 	for k, v in pairs(out) do
 		if arrived[k] ~= v then
-			host_call("IgnoreController")
+			host_call_id(ACT.IgnoreController)
 			return send(out)
 		end
 	end
@@ -3433,11 +3556,15 @@ end
 
 local function post_note_event(e)
 	if e.type == Event.NoteOn then
-		if (e.layer ~= nil and e.layer ~= -1 and e.layer ~= 0) or e.vol ~= nil or e.pan ~= nil or e.tune ~= nil or e.oscIndex ~= nil or e.slice ~= nil or e.duration ~= nil or e.channel ~= nil or e.input ~= nil then
-			return playNote(e.note, e.velocity, e.duration or -1, e.layer, e.channel, e.input, e.vol, e.pan, e.tune, e.slice, e.oscIndex)
+		local eff_layer = e.layer
+		if eff_layer == nil then
+			eff_layer = _rt.scoped_layer()
+		end
+		if (eff_layer ~= nil and eff_layer ~= -1 and eff_layer ~= 0) or has_inactive_layers or e.vol ~= nil or e.pan ~= nil or e.tune ~= nil or e.oscIndex ~= nil or e.slice ~= nil or e.duration ~= nil or e.channel ~= nil or e.input ~= nil then
+			return playNote(e.note, e.velocity, e.duration or -1, eff_layer, e.channel, e.input, e.vol, e.pan, e.tune, e.slice, e.oscIndex)
 		end
 		local cur_ch = (host_midi_ch_inp())
-		local id = host_call("PlayNote", e.note, e.velocity, 0, -1)
+		local id = host_call_id(ACT.PlayNote, e.note, e.velocity, 0, -1)
 		if id and id > 0 then
 			record_voice_channel(id, cur_ch)
 		end
@@ -3452,13 +3579,15 @@ local function post_note_event(e)
 			end
 			voice_channel[id] = nil
 		end
-		host_call("NoteOff", id)
+		_rt.cancel_voice_fade(id)
+		_rt.set_voice_gain(id, nil)
+		host_call_id(ACT.NoteOff, id)
 	end
 end
 
 function postEvent(e, delta)
 	if e == hearing then
-		posted, posted_delta = table.copy(e), delta or 0
+		posted, posted_delta = _rt.copy_into(_rt.posted, e), delta or 0
 		return
 	end
 	-- Per-layer CC 120 (All Sound Off) panic scoping: only kill voices on `e.layer`.
@@ -3507,35 +3636,45 @@ local function millidecibels(gain)
 end
 
 function changeVolume(id, gain, relative, immediate)
+	if not relative then
+		_rt.set_voice_gain(id, math.max(0, tonumber(gain) or 0))
+	end
 	if immediate ~= nil then
-		host_call("ChangeVol", id, millidecibels(gain), relative and 1 or 0, immediate and 1 or 0)
+		host_call_id(ACT.ChangeVol, id, millidecibels(gain), relative and 1 or 0, immediate and 1 or 0)
 	else
-		host_call("ChangeVol", id, millidecibels(gain), relative and 1 or 0)
+		host_call_id(ACT.ChangeVol, id, millidecibels(gain), relative and 1 or 0)
 	end
 end
 
 function changeVolumedB(id, db, relative, immediate)
+	if not relative then
+		_rt.set_voice_gain(id, 10 ^ ((tonumber(db) or 0) / 20))
+	end
 	if immediate ~= nil then
-		host_call("ChangeVol", id, math.floor(db * 1000), relative and 1 or 0, immediate and 1 or 0)
+		host_call_id(ACT.ChangeVol, id, math.floor(db * 1000), relative and 1 or 0, immediate and 1 or 0)
 	else
-		host_call("ChangeVol", id, math.floor(db * 1000), relative and 1 or 0)
+		host_call_id(ACT.ChangeVol, id, math.floor(db * 1000), relative and 1 or 0)
 	end
 end
 
 function changeTune(id, semitones, relative, immediate)
 	if immediate ~= nil then
-		host_call("ChangeTune", id, math.floor(semitones * 100000), relative and 1 or 0, immediate and 1 or 0)
+		host_call_id(ACT.ChangeTune, id, math.floor(semitones * 100000), relative and 1 or 0, immediate and 1 or 0)
 	else
-		host_call("ChangeTune", id, math.floor(semitones * 100000), relative and 1 or 0)
+		host_call_id(ACT.ChangeTune, id, math.floor(semitones * 100000), relative and 1 or 0)
 	end
 end
 
 function changePan(id, pan, relative, immediate)
 	if immediate ~= nil then
-		host_call("ChangePan", id, math.floor(pan * 1000), relative and 1 or 0, immediate and 1 or 0)
+		host_call_id(ACT.ChangePan, id, math.floor(pan * 1000), relative and 1 or 0, immediate and 1 or 0)
 	else
-		host_call("ChangePan", id, math.floor(pan * 1000), relative and 1 or 0)
+		host_call_id(ACT.ChangePan, id, math.floor(pan * 1000), relative and 1 or 0)
 	end
+end
+
+function changeNote(id, note)
+	host_call_id(ACT.ChangeNote, id, math.floor(tonumber(note) or 0))
 end
 
 -- killVoice defaults to false (UVI's own prelude): the voice plays on silent.
@@ -3553,13 +3692,17 @@ function fadeout(id, ms, kill, reset, layer)
 	if not fade_layer_matches(id, layer) then
 		return
 	end
+	_rt.cancel_voice_fade(id)
 	if reset then
-		host_call("ChangeVol", id, 0, 0, 1)
+		host_call_id(ACT.ChangeVol, id, 0, 0, 1)
 	end
-	host_call("FadeOut", id, math.floor((ms or 0) * 1000), kill and 1 or 0)
+	host_call_id(ACT.FadeOut, id, math.floor((ms or 0) * 1000), kill and 1 or 0)
 	if kill then
 		voice_layer[id] = nil
+		_rt.set_voice_gain(id, nil)
 		cancel_sustain_deferred(id)
+	else
+		_rt.set_voice_gain(id, 0)
 	end
 end
 
@@ -4160,14 +4303,16 @@ function fadein(id, ms, reset, layer)
 	if not fade_layer_matches(id, layer) then
 		return
 	end
+	_rt.cancel_voice_fade(id)
 	if reset then
-		host_call("ChangeVol", id, 0, 0, 1)
+		host_call_id(ACT.ChangeVol, id, 0, 0, 1)
 	end
-	host_call("FadeIn", id, math.floor((ms or 0) * 1000))
+	host_call_id(ACT.FadeIn, id, math.floor((ms or 0) * 1000))
+	_rt.set_voice_gain(id, 1)
 end
 
--- UVI's fade gain uses native engine sample-accurate fades (zero 2 ms stepped
--- Lua polling zipper noise and zero per-voice table leaks).
+-- Native sample-accurate fades for endpoints (0 / 1 from silence) and a bounded
+-- generational coroutine ramp for intermediate targets (`0 < to < 1`, `dur > 0`).
 local function fade_mdb(g)
 	if g <= 0 then
 		return -100000
@@ -4184,28 +4329,71 @@ local function start_fade(id, from, to, ms, reset, layer)
 	local dur = math.max(0, tonumber(ms) or 0)
 	local micros = math.floor(dur * 1000)
 	if reset then
-		host_call("ChangeVol", id, 0, 0, 1)
+		host_call_id(ACT.ChangeVol, id, 0, 0, 1)
+		_rt.set_voice_gain(id, 1)
 	end
 	if target <= 0 then
-		host_call("FadeOut", id, micros, 0)
-		return
-	end
-	if target >= 1 then
+		_rt.cancel_voice_fade(id)
 		if start ~= nil and start > 0 and start < 1 then
-			host_call("ChangeVol", id, 0, 0, dur <= 0 and 1 or 0)
+			host_call_id(ACT.ChangeVol, id, fade_mdb(start), 0, 1)
 		end
-		host_call("FadeIn", id, micros)
+		host_call_id(ACT.FadeOut, id, micros, 0)
+		_rt.set_voice_gain(id, 0)
 		return
 	end
-	-- Intermediate target (0 < target < 1): set voice target gain cleanly and use
-	-- native engine FadeIn when ramping up from silence.
-	local target_mdb = fade_mdb(target)
-	if start ~= nil and start <= 0 then
-		host_call("ChangeVol", id, target_mdb, 0, 1)
-		host_call("FadeIn", id, micros)
-	else
-		host_call("ChangeVol", id, target_mdb, 0, dur <= 0 and 1 or 0)
+	if target >= 1 and (start == nil or start <= 0) then
+		_rt.cancel_voice_fade(id)
+		host_call_id(ACT.FadeIn, id, micros)
+		_rt.set_voice_gain(id, 1)
+		return
 	end
+	local target_mdb = fade_mdb(target)
+	if dur <= 0 then
+		_rt.cancel_voice_fade(id)
+		host_call_id(ACT.ChangeVol, id, target_mdb, 0, 1)
+		_rt.set_voice_gain(id, target)
+		return
+	end
+	-- Ramping up from silence to an intermediate target uses native FadeIn.
+	if start ~= nil and start <= 0 then
+		_rt.cancel_voice_fade(id)
+		host_call_id(ACT.ChangeVol, id, target_mdb, 0, 1)
+		host_call_id(ACT.FadeIn, id, micros)
+		_rt.set_voice_gain(id, target)
+		return
+	end
+	-- Intermediate ramp (`0 < target < 1`, or `target == 1` from `0 < start < 1`):
+	-- step smoothly over `dur` ms via a bounded coroutine ramp cancelled on newer fades/release.
+	local start_val = start ~= nil and start or (_rt.voice_gain[id] or 1)
+	if math.abs(target - start_val) < 1e-6 then
+		_rt.cancel_voice_fade(id)
+		host_call_id(ACT.ChangeVol, id, target_mdb, 0, 1)
+		_rt.set_voice_gain(id, target)
+		return
+	end
+	if start ~= nil then
+		host_call_id(ACT.ChangeVol, id, fade_mdb(start_val), 0, 1)
+		_rt.set_voice_gain(id, start_val)
+	end
+	local gen = (_rt.fade_gen[id] or 0) + 1
+	_rt.fade_gen[id] = gen
+	local steps = dur >= 6 and math.max(2, math.min(32, math.ceil(dur / 5))) or 1
+	local step_ms = dur / steps
+	spawn(function()
+		for step = 1, steps do
+			wait(step_ms)
+			if _rt.fade_gen[id] ~= gen then
+				return
+			end
+			local frac = step / steps
+			local g = step == steps and target or (start_val + (target - start_val) * frac)
+			host_call_id(ACT.ChangeVol, id, fade_mdb(g), 0, 0)
+			_rt.set_voice_gain(id, g)
+		end
+		if _rt.fade_gen[id] == gen then
+			_rt.fade_gen[id] = nil
+		end
+	end)
 end
 
 -- UVI 4.0.9 signature: fade(voiceId, targetValue, duration, layer)
@@ -4307,6 +4495,9 @@ function run(f, ...)
 		end
 	end
 end
+
+runSync = run
+runAsync = spawn
 
 -- A path a script names, relative to its own folder in the bank (`__dir`),
 -- as the bank path its data file is carried under.
