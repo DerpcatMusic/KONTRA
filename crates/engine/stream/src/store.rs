@@ -1062,39 +1062,40 @@ impl<'a> Scheduler<'a> {
         for (p, chunk) in (read.page..read.page + data.len().div_ceil(size)).zip(data.chunks(size))
         {
             let waiting = self.flying.remove(&(read.id, p)).unwrap_or(0);
+            if let Some(entry) = sample.streamed.get(p) {
+                if !read.ok {
+                    let err = u64::from(p == read.page);
+                    self.shared.read_errors.fetch_add(err, Ordering::Relaxed);
+                    read.stats.read_errors.fetch_add(err, Ordering::Relaxed);
+                    entry.store(ABSENT, Ordering::Release);
+                } else {
+                    let victim = clock(cache, &mut self.hand);
+                    if let Some(Some((old, old_page))) =
+                        self.owners.get_mut(victim as usize).map(Option::take)
+                        && let Some(old_entry) = old
+                            .upgrade()
+                            .as_ref()
+                            .and_then(|s| s.streamed.get(old_page))
+                    {
+                        let _ = old_entry.compare_exchange(
+                            victim + RESIDENT,
+                            ABSENT,
+                            Ordering::Release,
+                            Ordering::Relaxed,
+                        );
+                    }
+                    cache.write(victim, tag(read.id, p as u32), chunk);
+                    entry.store(victim + RESIDENT, Ordering::Release);
+                    if let Some(owner) = self.owners.get_mut(victim as usize) {
+                        *owner = Some((Arc::downgrade(sample), p));
+                    }
+                    self.shared.pages_read.fetch_add(1, Ordering::Relaxed);
+                    read.stats.pages_read.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            // Publish completion only after the page is resident and stats are updated so
+            // `StreamClient::settle` observes both the cache write and the updated entry.
             self.shared.outstanding.fetch_sub(waiting, Ordering::AcqRel);
-            let Some(entry) = sample.streamed.get(p) else {
-                continue;
-            };
-            if !read.ok {
-                let err = u64::from(p == read.page);
-                self.shared.read_errors.fetch_add(err, Ordering::Relaxed);
-                read.stats.read_errors.fetch_add(err, Ordering::Relaxed);
-                entry.store(ABSENT, Ordering::Relaxed);
-                continue;
-            }
-            let victim = clock(cache, &mut self.hand);
-            if let Some(Some((old, old_page))) =
-                self.owners.get_mut(victim as usize).map(Option::take)
-                && let Some(old_entry) = old
-                    .upgrade()
-                    .as_ref()
-                    .and_then(|s| s.streamed.get(old_page))
-            {
-                let _ = old_entry.compare_exchange(
-                    victim + RESIDENT,
-                    ABSENT,
-                    Ordering::Release,
-                    Ordering::Relaxed,
-                );
-            }
-            cache.write(victim, tag(read.id, p as u32), chunk);
-            entry.store(victim + RESIDENT, Ordering::Release);
-            if let Some(owner) = self.owners.get_mut(victim as usize) {
-                *owner = Some((Arc::downgrade(sample), p));
-            }
-            self.shared.pages_read.fetch_add(1, Ordering::Relaxed);
-            read.stats.pages_read.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -1330,7 +1331,13 @@ mod tests {
 
     #[test]
     fn hostile_huge_frame_count_returns_err_without_oom() {
-        let mut store = Store::new(StoreConfig::DEFAULT).expect("store");
+        // Use an isolated StoreConfig so running `cargo test` in parallel never races
+        // against `default_stores_share_pool_join_on_last_drop_and_recreate_cleanly`.
+        let mut store = Store::new(StoreConfig {
+            cache_bytes: 2 * PAGE_FRAMES as usize * 8,
+            ..StoreConfig::DEFAULT
+        })
+        .expect("store");
         let fmt = SampleFmt {
             encoding: Encoding::F32,
             channels: 2,

@@ -3694,18 +3694,12 @@ unsafe fn wt_warped_mod_loop_avx2<
         s01.len().saturating_sub(1),
     );
     let v_lane = _mm256_setr_ps(0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0);
+    let mut v_idx = v_lane;
+    let v_idx_step = _mm256_set1_ps(8.0);
     let mut v_morph = _mm256_fmadd_ps(_mm256_set1_ps(morph_step), v_lane, _mm256_set1_ps(morph0));
     let mut v_gain = _mm256_fmadd_ps(_mm256_set1_ps(gain_step), v_lane, _mm256_set1_ps(gain0));
-    let mut v_w1a = _mm256_fmadd_ps(
-        _mm256_set1_ps(w1.amount_step),
-        v_lane,
-        _mm256_set1_ps(w1.amount0),
-    );
-    let mut v_w2a = _mm256_fmadd_ps(
-        _mm256_set1_ps(w2.amount_step),
-        v_lane,
-        _mm256_set1_ps(w2.amount0),
-    );
+    let (v_w1a0, v_w1as) = (_mm256_set1_ps(w1.amount0), _mm256_set1_ps(w1.amount_step));
+    let (v_w2a0, v_w2as) = (_mm256_set1_ps(w2.amount0), _mm256_set1_ps(w2.amount_step));
     let mut v_ma = _mm256_fmadd_ps(
         _mm256_set1_ps(modp.amount_step),
         v_lane,
@@ -3836,6 +3830,10 @@ unsafe fn wt_warped_mod_loop_avx2<
             _mm256_castps128_ps256(_mm256_cvtpd_ps(_mm256_sub_pd(r0, _mm256_floor_pd(r0)))),
             _mm256_cvtpd_ps(_mm256_sub_pd(r1, _mm256_floor_pd(r1))),
         );
+        // Compute warp amounts directly from exact integer sample index `v_idx` so long
+        // ramps never accumulate chunk-addition drift across 16x sync wrap boundaries.
+        let v_w1a = _mm256_add_ps(v_w1a0, _mm256_mul_ps(v_w1as, v_idx));
+        let v_w2a = _mm256_add_ps(v_w2a0, _mm256_mul_ps(v_w2as, v_idx));
         let vwarped = warp8_avx2(
             w2.shape,
             w2.reach,
@@ -3968,10 +3966,9 @@ unsafe fn wt_warped_mod_loop_avx2<
             vs
         };
         unsafe { store_stereo8_avx2(vy, dst8) };
+        v_idx = _mm256_add_ps(v_idx, v_idx_step);
         v_morph = _mm256_add_ps(v_morph, _mm256_set1_ps(morph_step * 8.0));
         v_gain = _mm256_add_ps(v_gain, _mm256_set1_ps(gain_step * 8.0));
-        v_w1a = _mm256_add_ps(v_w1a, _mm256_set1_ps(w1.amount_step * 8.0));
-        v_w2a = _mm256_add_ps(v_w2a, _mm256_set1_ps(w2.amount_step * 8.0));
         v_ma = _mm256_add_ps(v_ma, _mm256_set1_ps(modp.amount_step * 8.0));
     }
     *mod_phase = cur_mp;
@@ -4074,18 +4071,12 @@ unsafe fn wt_warped_mod_loop_avx512<
     let v_lane = _mm512_setr_ps(
         0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0,
     );
+    let mut v_idx = v_lane;
+    let v_idx_step = _mm512_set1_ps(16.0);
     let mut v_morph = _mm512_fmadd_ps(_mm512_set1_ps(morph_step), v_lane, _mm512_set1_ps(morph0));
     let mut v_gain = _mm512_fmadd_ps(_mm512_set1_ps(gain_step), v_lane, _mm512_set1_ps(gain0));
-    let mut v_w1a = _mm512_fmadd_ps(
-        _mm512_set1_ps(w1.amount_step),
-        v_lane,
-        _mm512_set1_ps(w1.amount0),
-    );
-    let mut v_w2a = _mm512_fmadd_ps(
-        _mm512_set1_ps(w2.amount_step),
-        v_lane,
-        _mm512_set1_ps(w2.amount0),
-    );
+    let (v_w1a0, v_w1as) = (_mm512_set1_ps(w1.amount0), _mm512_set1_ps(w1.amount_step));
+    let (v_w2a0, v_w2as) = (_mm512_set1_ps(w2.amount0), _mm512_set1_ps(w2.amount_step));
     let mut v_ma = _mm512_fmadd_ps(
         _mm512_set1_ps(modp.amount_step),
         v_lane,
@@ -4215,6 +4206,8 @@ unsafe fn wt_warped_mod_loop_avx512<
         let f0 = _mm512_cvtpd_ps(_mm512_sub_pd(r0, _mm512_roundscale_pd::<0x09>(r0)));
         let f1 = _mm512_cvtpd_ps(_mm512_sub_pd(r1, _mm512_roundscale_pd::<0x09>(r1)));
         let vp = _mm512_insertf32x8::<1>(_mm512_castps256_ps512(f0), f1);
+        let v_w1a = _mm512_add_ps(v_w1a0, _mm512_mul_ps(v_w1as, v_idx));
+        let v_w2a = _mm512_add_ps(v_w2a0, _mm512_mul_ps(v_w2as, v_idx));
         let vwarped = warp16_avx512(
             w2.shape,
             w2.reach,
@@ -4343,10 +4336,9 @@ unsafe fn wt_warped_mod_loop_avx512<
             vs
         };
         unsafe { store_stereo16_avx512(vy, v_lo_idx, v_hi_idx, dst16) };
+        v_idx = _mm512_add_ps(v_idx, v_idx_step);
         v_morph = _mm512_add_ps(v_morph, _mm512_set1_ps(morph_step * 16.0));
         v_gain = _mm512_add_ps(v_gain, _mm512_set1_ps(gain_step * 16.0));
-        v_w1a = _mm512_add_ps(v_w1a, _mm512_set1_ps(w1.amount_step * 16.0));
-        v_w2a = _mm512_add_ps(v_w2a, _mm512_set1_ps(w2.amount_step * 16.0));
         v_ma = _mm512_add_ps(v_ma, _mm512_set1_ps(modp.amount_step * 16.0));
     }
     *mod_phase = cur_mp;
@@ -5173,6 +5165,51 @@ mod tests {
                 worst < 1e-5,
                 "warp shape={shape} mismatch vs scalar: {worst:e}"
             );
+
+            // Also explicitly exercise AVX2 even on AVX-512 hosts so both tiers stay locked.
+            #[cfg(target_arch = "x86_64")]
+            if detect_tier() >= 2 {
+                let mut oa2 = vec![[0.0f32; 2]; 139];
+                let (mut mp2, mut of2, mut t2, mut l2) = (0.0, 0.0, [0.0f32; 4], 0.0);
+                unsafe {
+                    wt_warped_mod_loop_avx2::<true, true, false>(
+                        &s00,
+                        &s01,
+                        &s10,
+                        &s11,
+                        0.25,
+                        0.002,
+                        0.3,
+                        0.073,
+                        0.0191,
+                        1.2e-5,
+                        1.0 / 32768.0,
+                        0.85,
+                        0.0005,
+                        w1,
+                        WtWarpSpec::OFF,
+                        WtModParams::OFF,
+                        None,
+                        0.0,
+                        0.0,
+                        &mut mp2,
+                        &mut of2,
+                        &mut t2,
+                        &mut l2,
+                        &mut oa2,
+                    );
+                }
+                let worst_avx2 = oa2
+                    .iter()
+                    .flatten()
+                    .zip(or.iter().flatten())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    worst_avx2 < 1e-5,
+                    "warp shape={shape} avx2 mismatch vs scalar: {worst_avx2:e}"
+                );
+            }
         }
 
         // Test every single shaper (0..=9), including nonlinear Fold/Wrap/Saturate and Blinds(5)/Edges.
