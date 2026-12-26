@@ -4407,4 +4407,244 @@ mod sustain_and_channel {
             "output must decay cleanly to silence after note ends: late_peak={late_peak}"
         );
     }
+
+    /// Regression test for the `VWinds Bb Clarinet V2` cubic `t^3` bus-cascade
+    /// runaway (`board#530`): when an upstream bus with a decaying tail effect
+    /// (`Reverb`) sends through a multi-hop bus cascade (`Bus 0 -> Bus 1 -> Bus 2 -> Main`)
+    /// and transitions `is_asleep(): false -> true` on its final sub-`SILENT` tail span,
+    /// `BusState::mix_dirty` + `mark_active_buses` must still mark the upstream bus and
+    /// every downstream send target dirty so `bus.mix[..64]` is cleared before the next
+    /// span instead of re-accumulating cubically forever.
+    #[test]
+    fn multi_bus_reverb_send_cascade_decays_to_zero_after_upstream_sleeps() {
+        let sample = dc_sample(0, 0.2, 0.2, 2000);
+        let group = ir::Group {
+            bus: 0,
+            envelope: ir::Envelope {
+                attack: 0.0,
+                hold: 0.0,
+                decay: 0.0,
+                sustain: 1.0,
+                release: 0.005,
+                ..ir::Envelope::GATE
+            },
+            zones: vec![zone_for(0, 0..=127, 60, 2000)],
+            ..ir::Group::DEFAULT
+        };
+
+        let mut bus0 = ir::Bus::new("TailSource");
+        bus0.to_main = false;
+        bus0.inserts = vec![Some(ir::Effect {
+            kind: ir::EffectKind::Reverb(ir::Reverb {
+                seconds: 0.15,
+                size: 0.4,
+                network: None,
+                damping: 0.5,
+                diffusion: 0.7,
+                predelay_ms: 0.0,
+                high_cut_hz: 12_000.0,
+                low_shelf_db: 0.0,
+                stereo: 1.0,
+                modulation_ms: 0.0,
+                modulation_hz: 0.0,
+            }),
+            bypass: false,
+            output: 0.6,
+            dry: 0.4,
+        })];
+        bus0.sends.push(ir::BusSend {
+            bus: 1,
+            level: 1.0,
+            post_fader: true,
+            pre_fx: false,
+            pan: 0.0,
+        });
+
+        let mut bus1 = ir::Bus::new("Cascade1");
+        bus1.to_main = false;
+        bus1.sends.push(ir::BusSend {
+            bus: 2,
+            level: 1.0,
+            post_fader: true,
+            pre_fx: false,
+            pan: 0.0,
+        });
+
+        let mut bus2 = ir::Bus::new("Cascade2");
+        bus2.to_main = false;
+        bus2.sends.push(ir::BusSend {
+            bus: 3,
+            level: 1.0,
+            post_fader: false,
+            pre_fx: false,
+            pan: 0.0,
+        });
+
+        let bus3 = ir::Bus::new("MainOut");
+
+        let inst = ir::Instrument {
+            samples: vec![sample.ir],
+            groups: vec![group],
+            buses: vec![bus0, bus1, bus2, bus3],
+            ..ir::Instrument::DEFAULT
+        };
+        let (mut engine, _store) = build_engine(&inst, &[sample.source]);
+
+        // Short note followed by 6 seconds of silence (4,500 spans of 64 frames).
+        let out = render_blocks(
+            &mut engine,
+            48_000 * 6,
+            128,
+            &[note_on(0, 0, 60, 1.0), note_off(2000, 0, 60)],
+        );
+        let non_finite = out
+            .iter()
+            .filter(|f| !f[0].is_finite() || !f[1].is_finite())
+            .count();
+        let clipped = out
+            .iter()
+            .filter(|f| f[0].abs() > 1.0 || f[1].abs() > 1.0)
+            .count();
+        let window_peak = |sec: usize| {
+            out[sec * 48_000..(sec + 1) * 48_000]
+                .iter()
+                .fold(0.0f32, |m, f| m.max(f[0].abs()).max(f[1].abs()))
+        };
+        let peaks: Vec<f32> = (0..6).map(window_peak).collect();
+
+        assert_eq!(non_finite, 0, "must produce zero NaN/Inf samples");
+        assert_eq!(
+            clipped, 0,
+            "multi-bus send cascade must not clip: peaks={peaks:?}"
+        );
+        assert!(
+            peaks[0] > 0.05 && peaks[0] < 1.0,
+            "note + reverb cascade must be audible and bounded: peaks={peaks:?}"
+        );
+        for w in peaks.windows(2) {
+            assert!(
+                w[1] <= w[0] + 1e-7,
+                "post-note cascade tail must decay monotonically without cubic regrowth: peaks={peaks:?}"
+            );
+        }
+        assert!(
+            peaks[4] == 0.0 && peaks[5] == 0.0,
+            "cascade must reach exact 0.0 silence after upstream reverb sleeps: peaks={peaks:?}"
+        );
+    }
+
+    /// Regression test verifying pre-FX and pre-fader multi-bus send cascades paired
+    /// with parallel latency compensation (`StereoDelay`) drain cleanly to exact silence
+    /// without leaving residual samples in downstream bus mix buffers.
+    #[test]
+    fn pre_fx_and_pre_fader_bus_send_cascade_with_latency_comp_decays_to_zero() {
+        let sample = dc_sample(0, 0.15, 0.15, 2000);
+        let group = ir::Group {
+            bus: 0,
+            envelope: ir::Envelope {
+                attack: 0.0,
+                hold: 0.0,
+                decay: 0.0,
+                sustain: 1.0,
+                release: 0.005,
+                ..ir::Envelope::GATE
+            },
+            zones: vec![zone_for(0, 0..=127, 60, 2000)],
+            ..ir::Group::DEFAULT
+        };
+
+        let mut bus0 = ir::Bus::new("PreFxSource");
+        bus0.to_main = false;
+        bus0.sends.push(ir::BusSend {
+            bus: 1,
+            level: 0.8,
+            post_fader: false,
+            pre_fx: true,
+            pan: 0.0,
+        });
+        bus0.sends.push(ir::BusSend {
+            bus: 2,
+            level: 0.8,
+            post_fader: false,
+            pre_fx: false,
+            pan: 0.0,
+        });
+
+        let mut bus1 = ir::Bus::new("PreFxTarget");
+        bus1.to_main = false;
+        bus1.sends.push(ir::BusSend {
+            bus: 2,
+            level: 0.8,
+            post_fader: true,
+            pre_fx: false,
+            pan: 0.0,
+        });
+
+        let mut bus2 = ir::Bus::new("CascadeMerge");
+        bus2.to_main = false;
+        bus2.sends.push(ir::BusSend {
+            bus: 3,
+            level: 1.0,
+            post_fader: true,
+            pre_fx: false,
+            pan: 0.0,
+        });
+
+        let bus3 = ir::Bus::new("MainOut");
+
+        let mut bus4 = ir::Bus::new("OversampledSibling");
+        bus4.to_main = false;
+        bus4.inserts = vec![Some(ir::Effect {
+            kind: ir::EffectKind::Shaper(ir::Shaper {
+                pre_lowpass_hz: None,
+                curve: ir::DriveCurve::Soft(0.5),
+                lowpass_hz: None,
+                highpass_hz: None,
+                sections: ir::Sections::NONE,
+            }),
+            bypass: false,
+            output: 1.0,
+            dry: 0.0,
+        })];
+
+        let inst = ir::Instrument {
+            samples: vec![sample.ir],
+            groups: vec![group],
+            buses: vec![bus0, bus1, bus2, bus3, bus4],
+            ..ir::Instrument::DEFAULT
+        };
+        let (mut engine, _store) = build_engine(&inst, &[sample.source]);
+
+        let out = render_blocks(
+            &mut engine,
+            48_000 * 4,
+            128,
+            &[note_on(0, 0, 60, 1.0), note_off(2000, 0, 60)],
+        );
+        let non_finite = out
+            .iter()
+            .filter(|f| !f[0].is_finite() || !f[1].is_finite())
+            .count();
+        let clipped = out
+            .iter()
+            .filter(|f| f[0].abs() > 1.0 || f[1].abs() > 1.0)
+            .count();
+        let early_peak = out[..48_000]
+            .iter()
+            .fold(0.0f32, |m, f| m.max(f[0].abs()).max(f[1].abs()));
+        let late_peak = out[48_000 * 2..]
+            .iter()
+            .fold(0.0f32, |m, f| m.max(f[0].abs()).max(f[1].abs()));
+
+        assert_eq!(non_finite, 0, "must produce zero NaN/Inf samples");
+        assert_eq!(clipped, 0, "must not clip: early_peak={early_peak}");
+        assert!(
+            early_peak > 0.05 && early_peak < 1.0,
+            "cascade must produce bounded audio: early_peak={early_peak}"
+        );
+        assert_eq!(
+            late_peak, 0.0,
+            "pre-FX/pre-fader cascade with latency comp must reach exact 0.0 silence: late_peak={late_peak}"
+        );
+    }
 }
