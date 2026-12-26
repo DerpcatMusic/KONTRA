@@ -56,6 +56,10 @@ cargo run -p kontra-plugin --features standalone --bin kontra-standalone
 
 [Open an issue](https://github.com/DerpcatMusic/KONTRA/issues/new/choose) with the library, what you did and what you heard or saw. Questions and ideas go in [Discussions](https://github.com/DerpcatMusic/KONTRA/discussions).
 
+## More from the maker
+
+KONTRA is made by [Derpcat](https://github.com/DerpcatMusic), who also makes the plugins at [Matari Audio](https://matari-audio.com). [RELAY](https://matari-audio.com/relay) and [KORREKT](https://matari-audio.com/korrekt) are free, and buying [BUFFR](https://matari-audio.com/buffr) or [KORRELATE](https://matari-audio.com/korrelate) supports this work too.
+
 ## How it is built
 
 One engine plays everything; each format is translated into the same description of an instrument. [docs/ENGINE.md](docs/ENGINE.md) explains the design and [docs/architecture-v3/VISION.md](docs/architecture-v3/VISION.md) why.
