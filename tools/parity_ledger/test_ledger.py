@@ -262,21 +262,29 @@ class TestAbiManifestsAndLiveLedger(unittest.TestCase):
         self.assertEqual(by_id["kontakt.mod.UNREGISTERED_172"]["tier"], "L0")
         self.assertIn(by_id["kontakt.mod.formantShift"]["tier"], ("L1", "L2", "L3", "L4"))
         self.assertIn(by_id["kontakt.mod.scLevelB00"]["tier"], ("L1", "L2", "L3", "L4"))
-        # 2. Wave 4 & Wave 5 NKS2 / Komplete UI commands now wired with real-Engine L2 proofs
+        # 2. Audit 3: Dead-store/unconsumed host-request & stub KSP builtins MUST stay L0!
         for sym in (
             "kontakt.ksp.cmd.set_nks_nav_name",
             "kontakt.ksp.cmd.set_nks_nav_par",
             "kontakt.ksp.cmd.reset_nks_nav",
             "kontakt.ksp.cmd.load_komplete_ui",
             "kontakt.ksp.cmd.load_native_ui",
+            "kontakt.ksp.cmd.show_library_tab",
+            "kontakt.ksp.cmd.disable_logging",
+            "kontakt.ksp.cmd.expose_controls",
+            "kontakt.ksp.cmd.hide_inst_icon",
+            "kontakt.ksp.cmd.set_map_editor_event_color",
+            "kontakt.ksp.cmd.watch_var",
+            "kontakt.ksp.cmd.watch_array_idx",
+            "kontakt.ksp.var.NI_ROOT_PANEL",
         ):
-            self.assertEqual(by_id[sym]["tier"], "L2", f"Wave 5 wired {sym} should be L2")
+            self.assertEqual(by_id[sym]["tier"], "L0", f"Stub/dead-store {sym} MUST be L0")
+            self.assertTrue(by_id[sym]["disqualifier"], f"{sym} must carry a disqualifier")
         for sym in (
             "kontakt.ksp.cmd.set_voice_limit",
             "kontakt.ksp.cmd.set_global_key",
             "kontakt.ksp.cmd.set_global_scale",
             "kontakt.ksp.cmd.subscribe_async",
-            "kontakt.ksp.cmd.show_library_tab",
         ):
             self.assertEqual(by_id[sym]["tier"], "L2", f"Wave 4 wired {sym} should be L2")
         # 3. Phase B fixed %GROUPS_AFFECTED / %GROUPS_SELECTED to dense group index lists (>= L1)
@@ -514,7 +522,29 @@ class TestCorpusHarvester(unittest.TestCase):
         self.assertEqual(by_id["kontakt.ctrlpar.CONTROL_PAR_NKS_STYLE"]["tier"], "L2")
         self.assertEqual(by_id["kontakt.ctrlpar.CONTROL_PAR_IDENTIFIER"]["tier"], "L2")
         self.assertEqual(by_id["kontakt.dsp.reverb"]["tier"], "L2")
-        self.assertEqual(by_id["kontakt.dsp.reverb2"]["tier"], "L2")
+        # Audit 1: w5_kontakt_dsp_fx_oracle.rs smoke-only rows MUST grade L1 (never L2),
+        # and silent Gain(0.0) placeholder `core_cell` MUST grade L0.
+        self.assertEqual(by_id["kontakt.dsp.reverb2"]["tier"], "L1")
+        self.assertEqual(by_id["kontakt.dsp.core_cell"]["tier"], "L0")
+        self.assertIn("Gain(0.0)", by_id["kontakt.dsp.core_cell"]["disqualifier"])
+        # Audit 6: UVI denominator includes all 3,065 XML params + 182 missing DSP oracles,
+        # and refuses `ignored/unsupported` coverage in uvi-elements.tsv as wired L1/L2.
+        self.assertEqual(data["summary"]["by_category"]["uvi.xml.params"]["total"], 3065)
+        self.assertGreater(data["summary"]["by_category"]["uvi.xml.params"]["L0"], 1000)
+        self.assertEqual(data["summary"]["by_category"]["uvi.dsp.oracle"]["total"], 182)
+        self.assertEqual(data["summary"]["by_category"]["uvi.dsp.oracle"]["L0"], 182)
+        for partial_el in ("CompExp", "Convolver", "AuxEffect", "DigitalEq", "LFO"):
+            eid = f"uvi.xml.elem.{partial_el}"
+            self.assertEqual(by_id[eid]["tier"], "L0", f"ignored/unsupported {eid} MUST be L0")
+            self.assertIn("ignored/unsupported", by_id[eid]["disqualifier"])
+        self.assertEqual(data["summary"]["overall"]["pct_L3_plus"], 0.0)
+        self.assertEqual(data["summary"]["overall"]["pct_L4"], 0.0)
+        md = ledger.render_ledger_markdown(data)
+        self.assertIn("L3` Binary Differential Oracle", md)
+        self.assertIn("L4` Commercial Corpus Clean", md)
+        self.assertIn("% L2+` (Unit)", md)
+        self.assertIn("% L3+` (Oracle)", md)
+        self.assertIn("% L4` (Corpus)", md)
         self.assertEqual(by_id["kontakt.host.nkb_bank_switching"]["tier"], "L2")
         self.assertEqual(by_id["kontakt.host.midi_cc_learn"]["tier"], "L2")
         self.assertEqual(by_id["kontakt.host.nks2_nav"]["tier"], "L2")

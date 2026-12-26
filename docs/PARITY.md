@@ -10,23 +10,23 @@ PR: the squash merge that last changed each row's evidence line (`Parity: <row-i
 
 | Criterion | Items | tested | done | partial | unseen | missing | % tested | % passing |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Scripting (KSP): commands, callbacks and variables | 714 | 373 | 341 | 0 | 0 | 0 | 52.2 | 100.0 |
+| Scripting (KSP): commands, callbacks and variables | 714 | 368 | 341 | 1 | 0 | 4 | 51.5 | 99.3 |
 | Script parameters: engine, control and zone | 966 | 135 | 692 | 139 | 0 | 0 | 14.0 | 85.6 |
 | Instrument panels: each control type and property | 292 | 247 | 41 | 4 | 0 | 0 | 84.6 | 98.6 |
-| Effects and modulators | 234 | 78 | 133 | 23 | 0 | 0 | 33.3 | 90.2 |
+| Effects and modulators | 234 | 30 | 133 | 70 | 0 | 1 | 12.8 | 69.7 |
 |   Kontakt DSP: EQ | 3 | 1 | 1 | 1 | 0 | 0 | 33.3 | 66.7 |
-|   Kontakt DSP: LFO | 3 | 1 | 2 | 0 | 0 | 0 | 33.3 | 100.0 |
-|   Kontakt DSP: convolution | 3 | 1 | 1 | 1 | 0 | 0 | 33.3 | 66.7 |
+|   Kontakt DSP: LFO | 3 | 0 | 2 | 1 | 0 | 0 | 0.0 | 66.7 |
+|   Kontakt DSP: convolution | 3 | 0 | 1 | 2 | 0 | 0 | 0.0 | 33.3 |
 |   Kontakt DSP: delay | 12 | 4 | 8 | 0 | 0 | 0 | 33.3 | 100.0 |
-|   Kontakt DSP: distortion | 75 | 25 | 42 | 8 | 0 | 0 | 33.3 | 89.3 |
-|   Kontakt DSP: dynamics | 21 | 7 | 12 | 2 | 0 | 0 | 33.3 | 90.5 |
-|   Kontakt DSP: envelope | 15 | 5 | 10 | 0 | 0 | 0 | 33.3 | 100.0 |
+|   Kontakt DSP: distortion | 75 | 6 | 42 | 26 | 0 | 1 | 8.0 | 64.0 |
+|   Kontakt DSP: dynamics | 21 | 5 | 12 | 4 | 0 | 0 | 23.8 | 81.0 |
+|   Kontakt DSP: envelope | 15 | 1 | 10 | 4 | 0 | 0 | 6.7 | 73.3 |
 |   Kontakt DSP: filter | 6 | 2 | 2 | 2 | 0 | 0 | 33.3 | 66.7 |
-|   Kontakt DSP: modulation FX | 36 | 12 | 23 | 1 | 0 | 0 | 33.3 | 97.2 |
-|   Kontakt DSP: modulation source | 12 | 4 | 8 | 0 | 0 | 0 | 33.3 | 100.0 |
-|   Kontakt DSP: reverb | 15 | 5 | 10 | 0 | 0 | 0 | 33.3 | 100.0 |
-|   Kontakt DSP: time-stretch / slicing | 15 | 5 | 5 | 5 | 0 | 0 | 33.3 | 66.7 |
-|   Kontakt DSP: utility | 18 | 6 | 9 | 3 | 0 | 0 | 33.3 | 83.3 |
+|   Kontakt DSP: modulation FX | 36 | 8 | 23 | 5 | 0 | 0 | 22.2 | 86.1 |
+|   Kontakt DSP: modulation source | 12 | 0 | 8 | 4 | 0 | 0 | 0.0 | 66.7 |
+|   Kontakt DSP: reverb | 15 | 1 | 10 | 4 | 0 | 0 | 6.7 | 73.3 |
+|   Kontakt DSP: time-stretch / slicing | 15 | 0 | 5 | 10 | 0 | 0 | 0.0 | 33.3 |
+|   Kontakt DSP: utility | 18 | 2 | 9 | 7 | 0 | 0 | 11.1 | 61.1 |
 | File loading: every saved object type | 129 | 56 | 0 | 0 | 61 | 12 | 43.4 | 43.4 |
 | Scripting (Lua API) | 123 | 123 | 0 | 0 | 0 | 0 | 100.0 | 100.0 |
 | Instrument panels: widgets | 158 | 46 | 112 | 0 | 0 | 0 | 29.1 | 100.0 |
@@ -47,9 +47,9 @@ PR: the squash merge that last changed each row's evidence line (`Parity: <row-i
 |   UVI DSP: time-stretch / slicing | 12 | 0 | 8 | 0 | 0 | 4 | 0.0 | 66.7 |
 |   UVI DSP: utility | 51 | 5 | 29 | 0 | 0 | 17 | 9.8 | 66.7 |
 | Parameters | 3065 | 320 | 1216 | 30 | 0 | 1499 | 10.4 | 50.1 |
-| **Kontakt overall** | 2335 | 889 | 1207 | 166 | 61 | 12 | 38.1 | 89.8 |
+| **Kontakt overall** | 2335 | 836 | 1207 | 214 | 61 | 17 | 35.8 | 87.5 |
 | **UVI overall** | 3892 | 556 | 1623 | 32 | 0 | 1681 | 14.3 | 56.0 |
-| **All** | 6227 | 1445 | 2830 | 198 | 61 | 1693 | 23.2 | 68.7 |
+| **All** | 6227 | 1392 | 2830 | 246 | 61 | 1698 | 22.4 | 67.8 |
 | **Kontakt corpus** (playable) | 1881 | 1820 | 0 | 61 | 0 | 0 | 96.8 | 96.8 |
 | **Kontakt corpus** (clean: 0 audible/script drops) | 1881 | 958 | 0 | 923 | 0 | 0 | 50.9 | 50.9 |
 | **UVI corpus** (playable) | 660 | 659 | 0 | 1 | 0 | 0 | 99.8 | 99.8 |
@@ -398,7 +398,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | tested | `kontakt.ksp.cb.ui_control` | ui_control | [formats.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/formats.rs) | #1162 | 2026-12-25 | Callbacks |
 | tested | `kontakt.ksp.cb.ui_controls` | ui_controls | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Callbacks |
 | tested | `kontakt.ksp.cb.ui_update` | ui_update | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Callbacks |
-### commands (186 tested, 1 done, 0 partial, 0 unseen, 0 missing)
+### commands (181 tested, 1 done, 1 partial, 0 unseen, 4 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
@@ -426,7 +426,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | tested | `kontakt.ksp.cmd.detect_rms` | detect_rms | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | Music Information Retrieval |
 | tested | `kontakt.ksp.cmd.detect_sample_type` | detect_sample_type | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | Music Information Retrieval |
 | tested | `kontakt.ksp.cmd.detect_tempo` | detect_tempo | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | Music Information Retrieval |
-| tested | `kontakt.ksp.cmd.disable_logging` | disable_logging | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | General Commands |
+| missing | `kontakt.ksp.cmd.disable_logging` | disable_logging |  |  |  | General Commands (stub_noop) |
 | tested | `kontakt.ksp.cmd.disallow_group` | disallow_group | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Event Commands |
 | tested | `kontakt.ksp.cmd.dont_use_machine_mode` | dont_use_machine_mode | [ksp.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/tests/ksp.rs) | #1162 | 2026-12-25 | Zone Commands |
 | tested | `kontakt.ksp.cmd.event_status` | event_status | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Event Commands |
@@ -478,7 +478,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | tested | `kontakt.ksp.cmd.load_array` | load_array | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Load/Save Commands |
 | tested | `kontakt.ksp.cmd.load_array_str` | load_array_str | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Load/Save Commands |
 | tested | `kontakt.ksp.cmd.load_ir_sample` | load_ir_sample | [ksp_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_dsp_parity.rs) | #1162 | 2026-12-25 | Callbacks |
-| tested | `kontakt.ksp.cmd.load_komplete_ui` | load_komplete_ui | [formats.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/formats.rs) | #1162 | 2026-12-25 | User Interface Commands |
+| partial | `kontakt.ksp.cmd.load_komplete_ui` | load_komplete_ui |  |  |  | User Interface Commands (held_noop) |
 | tested | `kontakt.ksp.cmd.load_midi_file` | load_midi_file | [rack_state_and_presets.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/rack_state_and_presets.rs) | #1162 | 2026-12-25 | MIDI Object Commands |
 | tested | `kontakt.ksp.cmd.load_performance_view` | load_performance_view | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #331, #1162 | 2026-12-25 | User Interface Commands |
 | tested | `kontakt.ksp.cmd.lsb` | lsb | [parity_l2_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/parity_l2_proofs.rs) | #1239 | 2026-12-25 | Callbacks |
@@ -554,7 +554,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | tested | `kontakt.ksp.cmd.set_knob_unit` | set_knob_unit | [ui_and_edit_tab.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ui_and_edit_tab.rs) | #1162 | 2026-12-25 | User Interface Commands |
 | tested | `kontakt.ksp.cmd.set_listener` | set_listener | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Callbacks |
 | tested | `kontakt.ksp.cmd.set_loop_par` | set_loop_par | [ksp_objects_and_recall.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_objects_and_recall.rs) | #1162 | 2026-12-25 | Callbacks |
-| tested | `kontakt.ksp.cmd.set_map_editor_event_color` | set_map_editor_event_color | [ksp.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/tests/ksp.rs) | #1162 | 2026-12-25 | Event Commands |
+| missing | `kontakt.ksp.cmd.set_map_editor_event_color` | set_map_editor_event_color |  |  |  | Event Commands (stub_noop) |
 | tested | `kontakt.ksp.cmd.set_menu_item_str` | set_menu_item_str | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | User Interface Widgets |
 | tested | `kontakt.ksp.cmd.set_menu_item_value` | set_menu_item_value | [parity_l2_proofs.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/parity_l2_proofs.rs) | #1239 | 2026-12-25 | User Interface Widgets |
 | tested | `kontakt.ksp.cmd.set_menu_item_visibility` | set_menu_item_visibility | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | User Interface Widgets |
@@ -581,8 +581,8 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | tested | `kontakt.ksp.cmd.wait` | wait | [ksp_callbacks.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_callbacks.rs) | #1162 | 2026-12-25 | Control Statements |
 | tested | `kontakt.ksp.cmd.wait_async` | wait_async | [ksp_params.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_params.rs) | #1162 | 2026-12-25 | Time-Related Commands |
 | tested | `kontakt.ksp.cmd.wait_ticks` | wait_ticks | [ksp.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/tests/ksp.rs) | #1162 | 2026-12-25 | Control Statements |
-| tested | `kontakt.ksp.cmd.watch_array_idx` | watch_array_idx | [ksp.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/tests/ksp.rs) | #1162 | 2026-12-25 | Variables |
-| tested | `kontakt.ksp.cmd.watch_var` | watch_var | [ksp.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/tests/ksp.rs) | #1162 | 2026-12-25 | Variables |
+| missing | `kontakt.ksp.cmd.watch_array_idx` | watch_array_idx |  |  |  | Variables (stub_noop) |
+| missing | `kontakt.ksp.cmd.watch_var` | watch_var |  |  |  | Variables (stub_noop) |
 | tested | `kontakt.ksp.cmd.will_never_terminate` | will_never_terminate | [ksp_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_dsp_parity.rs) | #1162 | 2026-12-25 | Advanced Concepts |
 | tested | `kontakt.ksp.cmd.zone_slice_idx_loop_end` | zone_slice_idx_loop_end | [ksp_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_dsp_parity.rs) | #1162 | 2026-12-25 | Zone Commands |
 | tested | `kontakt.ksp.cmd.zone_slice_idx_loop_start` | zone_slice_idx_loop_start | [ksp_dsp_parity.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/app/host/tests/ksp_dsp_parity.rs) | #1162 | 2026-12-25 | Zone Commands |
@@ -2165,20 +2165,20 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | done | `kontakt.dsp.solid_g_eq.ir` | Solid G-EQ: in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #362 | 2026-11-26 |  |
 | partial | `kontakt.dsp.solid_g_eq.driven` | Solid G-EQ: driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) |  |  | no binding TSV (unverified live pars) |
 | tested | `kontakt.dsp.solid_g_eq.measured` | Solid G-EQ: output vs oracle | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #395 | 2026-11-27 | [binary-re/scalar-spot] max 0.4 dB (solid_g_eq_matches_kontakt_oracle_bands) |
-### LFO (1 tested, 2 done, 0 partial, 0 unseen, 0 missing)
+### LFO (0 tested, 2 done, 1 partial, 0 unseen, 0 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
 | done | `kontakt.dsp.lfo.ir` | BParLFO: in IR | [timed.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/timed.rs) | [KONTRA#1178](https://github.com/DerpcatMusic/KONTRA/pull/1178) | 2026-10-29 |  |
 | done | `kontakt.dsp.lfo.driven` | BParLFO: driven | [voice_gain.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/src/voice_gain.rs) | #95 | 2026-11-22 |  |
-| tested | `kontakt.dsp.lfo.measured` | BParLFO: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | [physics/scalar-spot] max 0.5 dB (mod_40_bpar_lfo_l2) |
-### convolution (1 tested, 1 done, 1 partial, 0 unseen, 0 missing)
+| partial | `kontakt.dsp.lfo.measured` | BParLFO: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | partial: [synthetic-approx/sanity] max nan dB (mod_40_bpar_lfo_l2) |
+### convolution (0 tested, 1 done, 2 partial, 0 unseen, 0 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
 | done | `kontakt.dsp.convolution.ir` | Convolution: in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #434 | 2026-12-01 |  |
 | partial | `kontakt.dsp.convolution.driven` | Convolution: driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) |  |  | no binding TSV (unverified live pars) |
-| tested | `kontakt.dsp.convolution.measured` | Convolution: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | [physics/scalar-spot] max 0.5 dB (fx_02_convolution_l2) |
+| partial | `kontakt.dsp.convolution.measured` | Convolution: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | partial: [synthetic-approx/sanity] max nan dB (fx_02_convolution_l2) |
 ### delay (4 tested, 8 done, 0 partial, 0 unseen, 0 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
@@ -2195,7 +2195,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | done | `kontakt.dsp.twin_delay.ir` | Twin Delay: in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #363 | 2026-11-26 |  |
 | done | `kontakt.dsp.twin_delay.driven` | Twin Delay: driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #363 | 2026-11-26 |  |
 | tested | `kontakt.dsp.twin_delay.measured` | Twin Delay: output vs oracle | [oracle_dsp_measured.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/effects/tests/oracle_dsp_measured.rs) |  |  | [black-box-lut/scalar-spot] max 0.05 dB (twin_delay_matches_kontakt_oracle_timing_feedback_cross_and_width) |
-### distortion (25 tested, 42 done, 8 partial, 0 unseen, 0 missing)
+### distortion (6 tested, 42 done, 26 partial, 0 unseen, 1 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
@@ -2207,74 +2207,74 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | tested | `kontakt.dsp.distortion.measured` | Distortion: output vs oracle | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #362 | 2026-11-26 | [black-box-lut/scalar-spot] max 0.35 dB (distortion_matches_kontakt_oracle_tube_and_dc_blocker) |
 | done | `kontakt.dsp.lo_fi.ir` | Lo-Fi: in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #1354 | 2026-12-25 |  |
 | done | `kontakt.dsp.lo_fi.driven` | Lo-Fi: driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #1354 | 2026-12-25 |  |
-| tested | `kontakt.dsp.lo_fi.measured` | Lo-Fi: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | [physics/scalar-spot] max 0.5 dB (fx_06_lo_fi_l2) |
+| partial | `kontakt.dsp.lo_fi.measured` | Lo-Fi: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | partial: [synthetic-approx/sanity] max nan dB (fx_06_lo_fi_l2) |
 | done | `kontakt.dsp.skreamer.ir` | Skreamer: in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #192 | 2026-11-24 |  |
 | done | `kontakt.dsp.skreamer.driven` | Skreamer: driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #192 | 2026-11-24 |  |
 | tested | `kontakt.dsp.skreamer.measured` | Skreamer: output vs oracle | [overdrive.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/dsp/drive/src/overdrive.rs) |  | 2026-10-28 | [binary-re/waveform-vector] max 0.01 dB (a_sine_matches_the_native_core) |
 | done | `kontakt.dsp.twang.ir` | Twang: in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #363 | 2026-11-26 |  |
 | done | `kontakt.dsp.twang.driven` | Twang: driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #363 | 2026-11-26 |  |
-| tested | `kontakt.dsp.twang.measured` | Twang: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | [physics/scalar-spot] max 0.5 dB (fx_08_twang_l2) |
+| partial | `kontakt.dsp.twang.measured` | Twang: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | partial: [synthetic-approx/sanity] max nan dB (fx_08_twang_l2) |
 | done | `kontakt.dsp.cabinet.ir` | Cabinet: in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #363 | 2026-11-26 |  |
 | done | `kontakt.dsp.cabinet.driven` | Cabinet: driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #363 | 2026-11-26 |  |
-| tested | `kontakt.dsp.cabinet.measured` | Cabinet: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | [physics/scalar-spot] max 0.5 dB (fx_09_cabinet_l2) |
+| partial | `kontakt.dsp.cabinet.measured` | Cabinet: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | partial: [synthetic-approx/sanity] max nan dB (fx_09_cabinet_l2) |
 | done | `kontakt.dsp.tape_saturator.ir` | Tape Saturator: in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #192 | 2026-11-24 |  |
 | done | `kontakt.dsp.tape_saturator.driven` | Tape Saturator: driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #192 | 2026-11-24 |  |
 | tested | `kontakt.dsp.tape_saturator.measured` | Tape Saturator: output vs oracle | [oracle_dsp_measured.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/effects/tests/oracle_dsp_measured.rs) | #362 | 2026-11-26 | [black-box-lut/scalar-spot] max 0.1 dB (tape_saturator_matches_kontakt_oracle_curve_and_hf_rolloff) |
 | done | `kontakt.dsp.jump.ir` | Jump: in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #363 | 2026-11-26 |  |
 | done | `kontakt.dsp.jump.driven` | Jump: driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #363 | 2026-11-26 |  |
-| tested | `kontakt.dsp.jump.measured` | Jump: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | [physics/scalar-spot] max 0.5 dB (fx_11_jump_l2) |
+| partial | `kontakt.dsp.jump.measured` | Jump: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | partial: [synthetic-approx/sanity] max nan dB (fx_11_jump_l2) |
 | done | `kontakt.dsp.van51.ir` | Van51: in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #363 | 2026-11-26 |  |
 | done | `kontakt.dsp.van51.driven` | Van51: driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #363 | 2026-11-26 |  |
-| tested | `kontakt.dsp.van51.measured` | Van51: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | [physics/scalar-spot] max 0.5 dB (fx_12_van51_l2) |
+| partial | `kontakt.dsp.van51.measured` | Van51: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | partial: [synthetic-approx/sanity] max nan dB (fx_12_van51_l2) |
 | done | `kontakt.dsp.ac_box.ir` | AC Box: in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #363 | 2026-11-26 |  |
 | done | `kontakt.dsp.ac_box.driven` | AC Box: driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #363 | 2026-11-26 |  |
-| tested | `kontakt.dsp.ac_box.measured` | AC Box: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | [physics/scalar-spot] max 0.5 dB (fx_13_ac_box_l2) |
+| partial | `kontakt.dsp.ac_box.measured` | AC Box: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | partial: [synthetic-approx/sanity] max nan dB (fx_13_ac_box_l2) |
 | done | `kontakt.dsp.hot_solo.ir` | Hot Solo: in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #363 | 2026-11-26 |  |
 | done | `kontakt.dsp.hot_solo.driven` | Hot Solo: driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #363 | 2026-11-26 |  |
-| tested | `kontakt.dsp.hot_solo.measured` | Hot Solo: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | [physics/scalar-spot] max 0.5 dB (fx_14_hot_solo_l2) |
+| partial | `kontakt.dsp.hot_solo.measured` | Hot Solo: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | partial: [synthetic-approx/sanity] max nan dB (fx_14_hot_solo_l2) |
 | done | `kontakt.dsp.bass_invader.ir` | Bass Invader: in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #777 | 2026-12-08 |  |
 | done | `kontakt.dsp.bass_invader.driven` | Bass Invader: driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #777 | 2026-12-08 |  |
-| tested | `kontakt.dsp.bass_invader.measured` | Bass Invader: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | [physics/scalar-spot] max 0.5 dB (fx_15_bass_invader_l2) |
+| partial | `kontakt.dsp.bass_invader.measured` | Bass Invader: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | partial: [synthetic-approx/sanity] max nan dB (fx_15_bass_invader_l2) |
 | done | `kontakt.dsp.cat.ir` | Cat: in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #1354 | 2026-12-25 |  |
 | done | `kontakt.dsp.cat.driven` | Cat: driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #1354 | 2026-12-25 |  |
-| tested | `kontakt.dsp.cat.measured` | Cat: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | [physics/scalar-spot] max 0.5 dB (fx_16_cat_l2) |
+| partial | `kontakt.dsp.cat.measured` | Cat: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | partial: [synthetic-approx/sanity] max nan dB (fx_16_cat_l2) |
 | done | `kontakt.dsp.dstortion.ir` | DStortion: in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #192 | 2026-11-24 |  |
 | done | `kontakt.dsp.dstortion.driven` | DStortion: driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #192 | 2026-11-24 |  |
-| tested | `kontakt.dsp.dstortion.measured` | DStortion: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | [physics/scalar-spot] max 0.5 dB (fx_17_dstortion_l2) |
+| partial | `kontakt.dsp.dstortion.measured` | DStortion: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | partial: [synthetic-approx/sanity] max nan dB (fx_17_dstortion_l2) |
 | done | `kontakt.dsp.core_cell.ir` | Core Cell: in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #363 | 2026-11-26 |  |
 | partial | `kontakt.dsp.core_cell.driven` | Core Cell: driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) |  |  | no binding TSV (unverified live pars) |
-| tested | `kontakt.dsp.core_cell.measured` | Core Cell: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | [physics/scalar-spot] max 0.5 dB (fx_20_core_cell_l2) |
+| missing | `kontakt.dsp.core_cell.measured` | Core Cell: output vs oracle |  |  |  |  |
 | done | `kontakt.dsp.supercharger.ir` | Supercharger: in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #192 | 2026-11-24 |  |
 | done | `kontakt.dsp.supercharger.driven` | Supercharger: driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #192 | 2026-11-24 |  |
 | tested | `kontakt.dsp.supercharger.measured` | Supercharger: output vs oracle | [oracle_dsp_measured.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/effects/tests/oracle_dsp_measured.rs) | #362 | 2026-11-26 | [black-box-lut/scalar-spot] max 0.35 dB (supercharger_gt_matches_kontakt_oracle_saturator_ceilings_and_compressor) |
 | done | `kontakt.dsp.bass_pro.ir` | Bass Pro: in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #363 | 2026-11-26 |  |
 | done | `kontakt.dsp.bass_pro.driven` | Bass Pro: driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #363 | 2026-11-26 |  |
-| tested | `kontakt.dsp.bass_pro.measured` | Bass Pro: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | [physics/scalar-spot] max 0.5 dB (fx_21_bass_pro_l2) |
+| partial | `kontakt.dsp.bass_pro.measured` | Bass Pro: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | partial: [synthetic-approx/sanity] max nan dB (fx_21_bass_pro_l2) |
 | done | `kontakt.dsp.bite.ir` | Bite: in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #192 | 2026-11-24 |  |
 | done | `kontakt.dsp.bite.driven` | Bite: driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #192 | 2026-11-24 |  |
 | tested | `kontakt.dsp.bite.measured` | Bite: output vs oracle | [oracle_dsp_measured.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/effects/tests/oracle_dsp_measured.rs) | #362 | 2026-11-26 | [black-box-lut/spectrum-sweep] max 0.8 dB (bite_matches_kontakt_oracle_sinc2_hpf_and_filter_rolloff) |
 | done | `kontakt.dsp.skreamer_deluxe.ir` | Skreamer Deluxe: in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #363 | 2026-11-26 |  |
 | partial | `kontakt.dsp.skreamer_deluxe.driven` | Skreamer Deluxe: driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) |  |  | no binding TSV (unverified live pars) |
-| tested | `kontakt.dsp.skreamer_deluxe.measured` | Skreamer Deluxe: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | [physics/scalar-spot] max 0.5 dB (fx_30_skreamer_deluxe_l2) |
+| partial | `kontakt.dsp.skreamer_deluxe.measured` | Skreamer Deluxe: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | partial: [synthetic-approx/sanity] max nan dB (fx_30_skreamer_deluxe_l2) |
 | done | `kontakt.dsp.dirt.ir` | Dirt: in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #777 | 2026-12-08 |  |
 | done | `kontakt.dsp.dirt.driven` | Dirt: driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #777 | 2026-12-08 |  |
-| tested | `kontakt.dsp.dirt.measured` | Dirt: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | [physics/scalar-spot] max 0.5 dB (fx_31_dirt_l2) |
+| partial | `kontakt.dsp.dirt.measured` | Dirt: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | partial: [synthetic-approx/sanity] max nan dB (fx_31_dirt_l2) |
 | done | `kontakt.dsp.kolor.ir` | Kolor: in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #777 | 2026-12-08 |  |
 | partial | `kontakt.dsp.kolor.driven` | Kolor: driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) |  |  | no binding TSV (unverified live pars) |
-| tested | `kontakt.dsp.kolor.measured` | Kolor: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | [physics/scalar-spot] max 0.5 dB (fx_32_kolor_l2) |
+| partial | `kontakt.dsp.kolor.measured` | Kolor: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | partial: [synthetic-approx/sanity] max nan dB (fx_32_kolor_l2) |
 | done | `kontakt.dsp.chainsaw.ir` | Chainsaw: in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #777 | 2026-12-08 |  |
 | partial | `kontakt.dsp.chainsaw.driven` | Chainsaw: driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) |  |  | no binding TSV (unverified live pars) |
-| tested | `kontakt.dsp.chainsaw.measured` | Chainsaw: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | [physics/scalar-spot] max 0.5 dB (fx_34_chainsaw_l2) |
+| partial | `kontakt.dsp.chainsaw.measured` | Chainsaw: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | partial: [synthetic-approx/sanity] max nan dB (fx_34_chainsaw_l2) |
 | done | `kontakt.dsp.ep_preamps.ir` | EP Preamps: in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #777 | 2026-12-08 |  |
 | partial | `kontakt.dsp.ep_preamps.driven` | EP Preamps: driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) |  |  | no binding TSV (unverified live pars) |
-| tested | `kontakt.dsp.ep_preamps.measured` | EP Preamps: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | [physics/scalar-spot] max 0.5 dB (fx_35_ep_preamps_l2) |
+| partial | `kontakt.dsp.ep_preamps.measured` | EP Preamps: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | partial: [synthetic-approx/sanity] max nan dB (fx_35_ep_preamps_l2) |
 | done | `kontakt.dsp.fuzz.ir` | Fuzz: in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #777 | 2026-12-08 |  |
 | partial | `kontakt.dsp.fuzz.driven` | Fuzz: driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) |  |  | no binding TSV (unverified live pars) |
-| tested | `kontakt.dsp.fuzz.measured` | Fuzz: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | [physics/scalar-spot] max 0.5 dB (fx_36_fuzz_l2) |
+| partial | `kontakt.dsp.fuzz.measured` | Fuzz: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | partial: [synthetic-approx/sanity] max nan dB (fx_36_fuzz_l2) |
 | done | `kontakt.dsp.big_fuzz.ir` | Big Fuzz: in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #777 | 2026-12-08 |  |
 | partial | `kontakt.dsp.big_fuzz.driven` | Big Fuzz: driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) |  |  | no binding TSV (unverified live pars) |
-| tested | `kontakt.dsp.big_fuzz.measured` | Big Fuzz: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | [physics/scalar-spot] max 0.5 dB (fx_37_big_fuzz_l2) |
-### dynamics (7 tested, 12 done, 2 partial, 0 unseen, 0 missing)
+| partial | `kontakt.dsp.big_fuzz.measured` | Big Fuzz: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | partial: [synthetic-approx/sanity] max nan dB (fx_37_big_fuzz_l2) |
+### dynamics (5 tested, 12 done, 4 partial, 0 unseen, 0 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
@@ -2286,7 +2286,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | tested | `kontakt.dsp.compressor.measured` | Compressor: output vs oracle | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #395 | 2026-11-27 | [binary-re/waveform-vector] max 0.001 dB (enhanced_compressor_matches_kontakt_oracle_golden_vectors) |
 | done | `kontakt.dsp.limiter.ir` | Limiter: in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #434 | 2026-12-01 |  |
 | partial | `kontakt.dsp.limiter.driven` | Limiter: driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) |  |  | no binding TSV (unverified live pars) |
-| tested | `kontakt.dsp.limiter.measured` | Limiter: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | [physics/scalar-spot] max 0.5 dB (fx_05_limiter_l2) |
+| partial | `kontakt.dsp.limiter.measured` | Limiter: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | partial: [synthetic-approx/sanity] max nan dB (fx_05_limiter_l2) |
 | done | `kontakt.dsp.transient_master.ir` | Transient Master: in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #777 | 2026-12-08 |  |
 | done | `kontakt.dsp.transient_master.driven` | Transient Master: driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #777 | 2026-12-08 |  |
 | tested | `kontakt.dsp.transient_master.measured` | Transient Master: output vs oracle | [dynamics.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/dsp/dynamics/tests/dynamics.rs) |  | 2026-10-28 | [binary-re/waveform-vector] max 0.02 dB (the_transient_shaper_matches_the_native_core) |
@@ -2295,29 +2295,29 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | tested | `kontakt.dsp.solid_bus_comp.measured` | Solid Bus Comp: output vs oracle | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #395 | 2026-11-27 | [binary-re/scalar-spot] max 0.2 dB (solid_bus_comp_matches_kontakt_oracle_auto_release_and_ratio) |
 | done | `kontakt.dsp.feedback_compressor.ir` | Feedback Compressor: in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #362 | 2026-11-26 |  |
 | done | `kontakt.dsp.feedback_compressor.driven` | Feedback Compressor: driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #362 | 2026-11-26 |  |
-| tested | `kontakt.dsp.feedback_compressor.measured` | Feedback Compressor: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | [physics/scalar-spot] max 0.5 dB (fx_10_feedback_compressor_l2) |
+| partial | `kontakt.dsp.feedback_compressor.measured` | Feedback Compressor: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | partial: [synthetic-approx/sanity] max nan dB (fx_10_feedback_compressor_l2) |
 | done | `kontakt.dsp.hilbert_limiter.ir` | Hilbert Limiter: in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #434 | 2026-12-01 |  |
 | done | `kontakt.dsp.hilbert_limiter.driven` | Hilbert Limiter: driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #434 | 2026-12-01 |  |
 | tested | `kontakt.dsp.hilbert_limiter.measured` | Hilbert Limiter: output vs oracle | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #362 | 2026-11-26 | [black-box-lut/scalar-spot] max 0.6 dB (limiters_lofi_raum_wowflutter_and_bus_comp_match_oracle_laws) |
-### envelope (5 tested, 10 done, 0 partial, 0 unseen, 0 missing)
+### envelope (1 tested, 10 done, 4 partial, 0 unseen, 0 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
 | done | `kontakt.dsp.envf.ir` | BParEnvF: in IR | [timed.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/timed.rs) | #363 | 2026-11-26 |  |
 | done | `kontakt.dsp.envf.driven` | BParEnvF: driven | [voice_gain.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/src/voice_gain.rs) | #878 | 2026-12-13 |  |
-| tested | `kontakt.dsp.envf.measured` | BParEnvF: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | [physics/scalar-spot] max 0.5 dB (mod_42_bpar_envf_l2) |
+| partial | `kontakt.dsp.envf.measured` | BParEnvF: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | partial: [synthetic-approx/sanity] max nan dB (mod_42_bpar_envf_l2) |
 | done | `kontakt.dsp.zonelevelenv.ir` | BZoneLevelEnv: in IR | [laws.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/laws.rs) | #93 | 2026-11-22 |  |
 | done | `kontakt.dsp.zonelevelenv.driven` | BZoneLevelEnv: driven | [voice_gain.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/src/voice_gain.rs) | #93 | 2026-11-22 |  |
-| tested | `kontakt.dsp.zonelevelenv.measured` | BZoneLevelEnv: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | [physics/scalar-spot] max 0.5 dB (mod_46_bzone_level_env_l2) |
+| partial | `kontakt.dsp.zonelevelenv.measured` | BZoneLevelEnv: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | partial: [synthetic-approx/sanity] max nan dB (mod_46_bzone_level_env_l2) |
 | done | `kontakt.dsp.ahdsr.ir` | BParEnv_AHDSR: in IR | [timed.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/timed.rs) | [KONTRA#1178](https://github.com/DerpcatMusic/KONTRA/pull/1178) | 2026-10-29 |  |
 | done | `kontakt.dsp.ahdsr.driven` | BParEnv_AHDSR: driven | [voice_gain.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/src/voice_gain.rs) | #777 | 2026-12-08 |  |
 | tested | `kontakt.dsp.ahdsr.measured` | BParEnv_AHDSR: output vs oracle | [voice_gain.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/src/voice_gain.rs) | #191 | 2026-11-24 | [binary-re/scalar-spot] max 0.01 dB (kt01_ahdsr_time_route_and_sustain_match_binary_fcubic_values) |
 | done | `kontakt.dsp.fm7.ir` | BParEnv_FM7: in IR | [timed.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/timed.rs) | [KONTRA#1178](https://github.com/DerpcatMusic/KONTRA/pull/1178) | 2026-10-29 |  |
 | done | `kontakt.dsp.fm7.driven` | BParEnv_FM7: driven | [voice_gain.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/src/voice_gain.rs) | #777 | 2026-12-08 |  |
-| tested | `kontakt.dsp.fm7.measured` | BParEnv_FM7: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | [physics/scalar-spot] max 0.5 dB (mod_47_bpar_env_fm7_flex_l2) |
+| partial | `kontakt.dsp.fm7.measured` | BParEnv_FM7: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | partial: [synthetic-approx/sanity] max nan dB (mod_47_bpar_env_fm7_flex_l2) |
 | done | `kontakt.dsp.dbd.ir` | BParEnv_DBD: in IR | [timed.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/timed.rs) | #95 | 2026-11-22 |  |
 | done | `kontakt.dsp.dbd.driven` | BParEnv_DBD: driven | [voice_gain.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/src/voice_gain.rs) | #777 | 2026-12-08 |  |
-| tested | `kontakt.dsp.dbd.measured` | BParEnv_DBD: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | [physics/scalar-spot] max 0.5 dB (mod_48_bpar_env_dbd_l2) |
+| partial | `kontakt.dsp.dbd.measured` | BParEnv_DBD: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | partial: [synthetic-approx/sanity] max nan dB (mod_48_bpar_env_dbd_l2) |
 ### filter (2 tested, 2 done, 2 partial, 0 unseen, 0 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
@@ -2328,7 +2328,7 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | done | `kontakt.dsp.cry_wah.ir` | Cry Wah: in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #363 | 2026-11-26 |  |
 | partial | `kontakt.dsp.cry_wah.driven` | Cry Wah: driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) |  |  | no binding TSV (unverified live pars) |
 | tested | `kontakt.dsp.cry_wah.measured` | Cry Wah: output vs oracle | [oracle_dsp_measured.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/effects/tests/oracle_dsp_measured.rs) |  |  | [black-box-lut/spectrum-sweep] max 0.25 dB (cry_wah_matches_kontakt_oracle_frequency_response_across_pedal_sweep) |
-### modulation FX (12 tested, 23 done, 1 partial, 0 unseen, 0 missing)
+### modulation FX (8 tested, 23 done, 5 partial, 0 unseen, 0 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
@@ -2340,10 +2340,10 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | tested | `kontakt.dsp.flanger.measured` | Flanger (legacy): output vs oracle | [delay.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/dsp/delay/tests/delay.rs) |  | 2026-10-28 | [binary-re/waveform-vector] max 0.2 dB (legacy_chorus_and_flanger_land_near_the_native_vectors) |
 | done | `kontakt.dsp.phaser.ir` | Phaser (legacy): in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #878 | 2026-12-13 |  |
 | done | `kontakt.dsp.phaser.driven` | Phaser (legacy): driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #878 | 2026-12-13 |  |
-| tested | `kontakt.dsp.phaser.measured` | Phaser (legacy): output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | [physics/scalar-spot] max 0.5 dB (fx_01_phaser_legacy_l2) |
+| partial | `kontakt.dsp.phaser.measured` | Phaser (legacy): output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | partial: [synthetic-approx/sanity] max nan dB (fx_01_phaser_legacy_l2) |
 | done | `kontakt.dsp.rotator.ir` | Rotator: in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #349 | 2026-11-26 |  |
 | done | `kontakt.dsp.rotator.driven` | Rotator: driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #349 | 2026-11-26 |  |
-| tested | `kontakt.dsp.rotator.measured` | Rotator: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | [physics/scalar-spot] max 0.5 dB (fx_07_rotator_l2) |
+| partial | `kontakt.dsp.rotator.measured` | Rotator: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | partial: [synthetic-approx/sanity] max nan dB (fx_07_rotator_l2) |
 | done | `kontakt.dsp.phasis.ir` | Phasis: in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #192 | 2026-11-24 |  |
 | done | `kontakt.dsp.phasis.driven` | Phasis: driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #192 | 2026-11-24 |  |
 | tested | `kontakt.dsp.phasis.measured` | Phasis: output vs oracle | [oracle_dsp_measured.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/effects/tests/oracle_dsp_measured.rs) | #362 | 2026-11-26 | [binary-re/scalar-spot] max 0.2 dB (phasis_matches_kontakt_oracle_notches_mix_and_feedback) |
@@ -2361,30 +2361,30 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | tested | `kontakt.dsp.freak.measured` | Freak: output vs oracle | [oracle_dsp_measured.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/effects/tests/oracle_dsp_measured.rs) | #362 | 2026-11-26 | [black-box-lut/spectrum-sweep] max 0.5 dB (freak_matches_kontakt_oracle_ssb_frequency_shift_and_am_envelope) |
 | done | `kontakt.dsp.vibrato_chorus.ir` | Vibrato Chorus: in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #192 | 2026-11-24 |  |
 | done | `kontakt.dsp.vibrato_chorus.driven` | Vibrato Chorus: driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #192 | 2026-11-24 |  |
-| tested | `kontakt.dsp.vibrato_chorus.measured` | Vibrato Chorus: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | [physics/scalar-spot] max 0.5 dB (fx_23_vibrato_chorus_l2) |
+| partial | `kontakt.dsp.vibrato_chorus.measured` | Vibrato Chorus: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | partial: [synthetic-approx/sanity] max nan dB (fx_23_vibrato_chorus_l2) |
 | done | `kontakt.dsp.wow_flutter.ir` | Wow / Flutter: in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #195 | 2026-11-25 |  |
 | done | `kontakt.dsp.wow_flutter.driven` | Wow / Flutter: driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #195 | 2026-11-25 |  |
-| tested | `kontakt.dsp.wow_flutter.measured` | Wow / Flutter: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | [physics/scalar-spot] max 0.5 dB (fx_24_wow_flutter_l2) |
+| partial | `kontakt.dsp.wow_flutter.measured` | Wow / Flutter: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | partial: [synthetic-approx/sanity] max nan dB (fx_24_wow_flutter_l2) |
 | done | `kontakt.dsp.stereo_tune.ir` | Stereo Tune: in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #363 | 2026-11-26 |  |
 | partial | `kontakt.dsp.stereo_tune.driven` | Stereo Tune: driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) |  |  | no binding TSV (unverified live pars) |
 | tested | `kontakt.dsp.stereo_tune.measured` | Stereo Tune: output vs oracle | [oracle_dsp_measured.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/effects/tests/oracle_dsp_measured.rs) |  |  | [black-box-lut/scalar-spot] max 0.05 dB (stereo_tune_matches_kontakt_oracle_detune_ratio_split_spread_and_mix) |
-### modulation source (4 tested, 8 done, 0 partial, 0 unseen, 0 missing)
+### modulation source (0 tested, 8 done, 4 partial, 0 unseen, 0 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
 | done | `kontakt.dsp.arp.ir` | BParArp: in IR | [timed.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/timed.rs) | #362 | 2026-11-26 |  |
 | done | `kontakt.dsp.arp.driven` | BParArp: driven | [voice_gain.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/src/voice_gain.rs) | #434 | 2026-12-01 |  |
-| tested | `kontakt.dsp.arp.measured` | BParArp: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | [physics/scalar-spot] max 0.5 dB (mod_41_bpar_arp_stepmod_l2) |
+| partial | `kontakt.dsp.arp.measured` | BParArp: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | partial: [synthetic-approx/sanity] max nan dB (mod_41_bpar_arp_stepmod_l2) |
 | done | `kontakt.dsp.glide.ir` | BParGlide: in IR | [translate.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/translate.rs) | #115 | 2026-11-22 |  |
 | done | `kontakt.dsp.glide.driven` | BParGlide: driven | [glide.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/src/glide.rs) | [KONTRA#1568](https://github.com/DerpcatMusic/KONTRA/pull/1568) | 2026-11-14 |  |
-| tested | `kontakt.dsp.glide.measured` | BParGlide: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | [physics/scalar-spot] max 0.5 dB (mod_43_bpar_glide_l2) |
+| partial | `kontakt.dsp.glide.measured` | BParGlide: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | partial: [synthetic-approx/sanity] max nan dB (mod_43_bpar_glide_l2) |
 | done | `kontakt.dsp.externalmod.ir` | BParExternalMod: in IR | [external.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/external.rs) |  | 2026-10-28 |  |
 | done | `kontakt.dsp.externalmod.driven` | BParExternalMod: driven | [voice_gain.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/src/voice_gain.rs) | #434 | 2026-12-01 |  |
-| tested | `kontakt.dsp.externalmod.measured` | BParExternalMod: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | [physics/scalar-spot] max 0.5 dB (mod_44_bpar_external_mod_l2) |
+| partial | `kontakt.dsp.externalmod.measured` | BParExternalMod: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | partial: [synthetic-approx/sanity] max nan dB (mod_44_bpar_external_mod_l2) |
 | done | `kontakt.dsp.internalmod.ir` | BParInternalMod: in IR | [timed.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/timed.rs) | [KONTRA#1178](https://github.com/DerpcatMusic/KONTRA/pull/1178) | 2026-10-29 |  |
 | done | `kontakt.dsp.internalmod.driven` | BParInternalMod: driven | [voice_gain.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/engine/src/voice_gain.rs) | #95 | 2026-11-22 |  |
-| tested | `kontakt.dsp.internalmod.measured` | BParInternalMod: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | [physics/scalar-spot] max 0.5 dB (mod_45_bpar_internal_mod_l2) |
-### reverb (5 tested, 10 done, 0 partial, 0 unseen, 0 missing)
+| partial | `kontakt.dsp.internalmod.measured` | BParInternalMod: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | partial: [synthetic-approx/sanity] max nan dB (mod_45_bpar_internal_mod_l2) |
+### reverb (1 tested, 10 done, 4 partial, 0 unseen, 0 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
@@ -2393,57 +2393,57 @@ UVI corpus checks: clean 653/660, load_s_p50 1.72, load_s_p95 2.93, loads 660/66
 | tested | `kontakt.dsp.reverb.measured` | Reverb (legacy): output vs oracle | [legacy_reverb_measured.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/effects/tests/legacy_reverb_measured.rs) | #288 | 2026-11-25 | [binary-re/waveform-vector] max 0.8 dB (the_legacy_reverb_matches_the_reference_render) |
 | done | `kontakt.dsp.plate_reverb.ir` | Plate Reverb: in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #363 | 2026-11-26 |  |
 | done | `kontakt.dsp.plate_reverb.driven` | Plate Reverb: driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #363 | 2026-11-26 |  |
-| tested | `kontakt.dsp.plate_reverb.measured` | Plate Reverb: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | [physics/scalar-spot] max 0.5 dB (fx_18_plate_reverb_l2) |
+| partial | `kontakt.dsp.plate_reverb.measured` | Plate Reverb: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | partial: [synthetic-approx/sanity] max nan dB (fx_18_plate_reverb_l2) |
 | done | `kontakt.dsp.reverb2.ir` | Reverb: in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #192 | 2026-11-24 |  |
 | done | `kontakt.dsp.reverb2.driven` | Reverb: driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #192 | 2026-11-24 |  |
-| tested | `kontakt.dsp.reverb2.measured` | Reverb: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | [physics/scalar-spot] max 0.5 dB (fx_19_reverb2_l2) |
+| partial | `kontakt.dsp.reverb2.measured` | Reverb: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | partial: [synthetic-approx/sanity] max nan dB (fx_19_reverb2_l2) |
 | done | `kontakt.dsp.raum.ir` | Raum: in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #192 | 2026-11-24 |  |
 | done | `kontakt.dsp.raum.driven` | Raum: driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #192 | 2026-11-24 |  |
-| tested | `kontakt.dsp.raum.measured` | Raum: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | [physics/scalar-spot] max 0.5 dB (fx_22_raum_l2) |
+| partial | `kontakt.dsp.raum.measured` | Raum: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | partial: [synthetic-approx/sanity] max nan dB (fx_22_raum_l2) |
 | done | `kontakt.dsp.reverb_delight.ir` | Reverb Delight: in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #777 | 2026-12-08 |  |
 | done | `kontakt.dsp.reverb_delight.driven` | Reverb Delight: driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #777 | 2026-12-08 |  |
-| tested | `kontakt.dsp.reverb_delight.measured` | Reverb Delight: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | [physics/scalar-spot] max 0.5 dB (fx_38_reverb_delight_l2) |
-### time-stretch / slicing (5 tested, 5 done, 5 partial, 0 unseen, 0 missing)
+| partial | `kontakt.dsp.reverb_delight.measured` | Reverb Delight: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | partial: [synthetic-approx/sanity] max nan dB (fx_38_reverb_delight_l2) |
+### time-stretch / slicing (0 tested, 5 done, 10 partial, 0 unseen, 0 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
 | done | `kontakt.dsp.beat_masher.ir` | Beat Masher: in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #349 | 2026-11-26 |  |
 | partial | `kontakt.dsp.beat_masher.driven` | Beat Masher: driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) |  |  | no binding TSV (unverified live pars) |
-| tested | `kontakt.dsp.beat_masher.measured` | Beat Masher: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | [physics/scalar-spot] max 0.5 dB (fx_25_beat_masher_l2) |
+| partial | `kontakt.dsp.beat_masher.measured` | Beat Masher: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | partial: [synthetic-approx/sanity] max nan dB (fx_25_beat_masher_l2) |
 | done | `kontakt.dsp.gater.ir` | Gater: in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #349 | 2026-11-26 |  |
 | partial | `kontakt.dsp.gater.driven` | Gater: driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) |  |  | no binding TSV (unverified live pars) |
-| tested | `kontakt.dsp.gater.measured` | Gater: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | [physics/scalar-spot] max 0.5 dB (fx_26_gater_l2) |
+| partial | `kontakt.dsp.gater.measured` | Gater: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | partial: [synthetic-approx/sanity] max nan dB (fx_26_gater_l2) |
 | done | `kontakt.dsp.beat_slicer.ir` | Beat Slicer: in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #349 | 2026-11-26 |  |
 | partial | `kontakt.dsp.beat_slicer.driven` | Beat Slicer: driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) |  |  | no binding TSV (unverified live pars) |
-| tested | `kontakt.dsp.beat_slicer.measured` | Beat Slicer: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | [physics/scalar-spot] max 0.5 dB (fx_27_beat_slicer_l2) |
+| partial | `kontakt.dsp.beat_slicer.measured` | Beat Slicer: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | partial: [synthetic-approx/sanity] max nan dB (fx_27_beat_slicer_l2) |
 | done | `kontakt.dsp.reverse_grain.ir` | Reverse Grain: in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #349 | 2026-11-26 |  |
 | partial | `kontakt.dsp.reverse_grain.driven` | Reverse Grain: driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) |  |  | no binding TSV (unverified live pars) |
-| tested | `kontakt.dsp.reverse_grain.measured` | Reverse Grain: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | [physics/scalar-spot] max 0.5 dB (fx_28_reverse_grain_l2) |
+| partial | `kontakt.dsp.reverse_grain.measured` | Reverse Grain: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | partial: [synthetic-approx/sanity] max nan dB (fx_28_reverse_grain_l2) |
 | done | `kontakt.dsp.transpose_stretch.ir` | Transpose Stretch: in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #349 | 2026-11-26 |  |
 | partial | `kontakt.dsp.transpose_stretch.driven` | Transpose Stretch: driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) |  |  | no binding TSV (unverified live pars) |
-| tested | `kontakt.dsp.transpose_stretch.measured` | Transpose Stretch: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | [physics/scalar-spot] max 0.5 dB (fx_29_transpose_stretch_l2) |
-### utility (6 tested, 9 done, 3 partial, 0 unseen, 0 missing)
+| partial | `kontakt.dsp.transpose_stretch.measured` | Transpose Stretch: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | partial: [synthetic-approx/sanity] max nan dB (fx_29_transpose_stretch_l2) |
+### utility (2 tested, 9 done, 7 partial, 0 unseen, 0 missing)
 
 | Status | Row | Item | Evidence | PR | Changed | Note |
 |---|---|---|---|---|---|---|
 | done | `kontakt.dsp.send_levels.ir` | Send Levels: in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #192 | 2026-11-24 |  |
 | done | `kontakt.dsp.send_levels.driven` | Send Levels: driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #192 | 2026-11-24 |  |
-| tested | `kontakt.dsp.send_levels.measured` | Send Levels: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | [physics/scalar-spot] max 0.5 dB (fx_03_send_levels_l2) |
+| partial | `kontakt.dsp.send_levels.measured` | Send Levels: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | partial: [synthetic-approx/sanity] max nan dB (fx_03_send_levels_l2) |
 | done | `kontakt.dsp.inverter.ir` | Inverter: in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #434 | 2026-12-01 |  |
 | partial | `kontakt.dsp.inverter.driven` | Inverter: driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) |  |  | no binding TSV (unverified live pars) |
 | tested | `kontakt.dsp.inverter.measured` | Inverter: output vs oracle | [oracle_dsp_measured.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/engine/effects/tests/oracle_dsp_measured.rs) | #362 | 2026-11-26 | [physics/scalar-spot] max 0.001 dB (dynamics_rotator_phaser_utility_and_convolution_match_oracle_laws) |
 | done | `kontakt.dsp.dyx.ir` | DYX: in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #363 | 2026-11-26 |  |
 | partial | `kontakt.dsp.dyx.driven` | DYX: driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) |  |  | no binding TSV (unverified live pars) |
-| tested | `kontakt.dsp.dyx.measured` | DYX: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | [physics/scalar-spot] max 0.5 dB (fx_04_dyx_aet_filter_l2) |
+| partial | `kontakt.dsp.dyx.measured` | DYX: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | partial: [synthetic-approx/sanity] max nan dB (fx_04_dyx_aet_filter_l2) |
 | done | `kontakt.dsp.stereo_modeller.ir` | Stereo Modeller: in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #362 | 2026-11-26 |  |
 | done | `kontakt.dsp.stereo_modeller.driven` | Stereo Modeller: driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #362 | 2026-11-26 |  |
 | tested | `kontakt.dsp.stereo_modeller.measured` | Stereo Modeller: output vs oracle | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #395 | 2026-11-27 | [binary-re/scalar-spot] max 0.05 dB (stereo_modeller_matches_kontakt_oracle_width_pan_and_pseudo_haas) |
 | done | `kontakt.dsp.superfast_100.ir` | SuperFast 100: in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #777 | 2026-12-08 |  |
 | partial | `kontakt.dsp.superfast_100.driven` | SuperFast 100: driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) |  |  | no binding TSV (unverified live pars) |
-| tested | `kontakt.dsp.superfast_100.measured` | SuperFast 100: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | [physics/scalar-spot] max 0.5 dB (fx_33_superfast_100_l2) |
+| partial | `kontakt.dsp.superfast_100.measured` | SuperFast 100: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | partial: [synthetic-approx/sanity] max nan dB (fx_33_superfast_100_l2) |
 | done | `kontakt.dsp.surround_panner.ir` | Surround Panner: in IR | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #777 | 2026-12-08 |  |
 | done | `kontakt.dsp.surround_panner.driven` | Surround Panner: driven live | [effects.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/src/effects.rs) | #777 | 2026-12-08 |  |
-| tested | `kontakt.dsp.surround_panner.measured` | Surround Panner: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | [physics/scalar-spot] max 0.5 dB (fx_39_surround_panner_l2) |
+| partial | `kontakt.dsp.surround_panner.measured` | Surround Panner: output vs oracle | [w5_kontakt_dsp_fx_oracle.rs](https://github.com/DerpcatMusic/KONTRA/blob/main/crates/format/kontakt/tests/w5_kontakt_dsp_fx_oracle.rs) |  |  | partial: [synthetic-approx/sanity] max nan dB (fx_39_surround_panner_l2) |
 
 ## File loading: every saved object type
 

@@ -62,10 +62,10 @@ manual, status = board.ksp_inputs()
 dsp_rows = {r["id"]: r for r in board.kontakt_dsp(status)}
 for mangled in ("beat_masher", "gater", "beat_slicer", "reverse_grain", "transpose_stretch"):
     assert f"kontakt.dsp.{mangled}.ir" in dsp_rows, f"mangling module missing: {mangled}"
-assert dsp_rows["kontakt.dsp.core_cell.measured"]["status"] == "tested", dsp_rows["kontakt.dsp.core_cell.measured"]
-assert dsp_rows["kontakt.dsp.dyx.measured"]["status"] == "tested", dsp_rows["kontakt.dsp.dyx.measured"]
-assert dsp_rows["kontakt.dsp.jump.measured"]["status"] == "tested", dsp_rows["kontakt.dsp.jump.measured"]
-assert dsp_rows["kontakt.dsp.kolor.measured"]["status"] == "tested", dsp_rows["kontakt.dsp.kolor.measured"]
+assert dsp_rows["kontakt.dsp.core_cell.measured"]["status"] == "missing", dsp_rows["kontakt.dsp.core_cell.measured"]
+assert dsp_rows["kontakt.dsp.dyx.measured"]["status"] == "partial", dsp_rows["kontakt.dsp.dyx.measured"]
+assert dsp_rows["kontakt.dsp.jump.measured"]["status"] == "partial", dsp_rows["kontakt.dsp.jump.measured"]
+assert dsp_rows["kontakt.dsp.kolor.measured"]["status"] == "partial", dsp_rows["kontakt.dsp.kolor.measured"]
 assert dsp_rows["kontakt.dsp.compressor.measured"]["status"] == "tested", dsp_rows["kontakt.dsp.compressor.measured"]
 assert dsp_rows["kontakt.dsp.cry_wah.measured"]["status"] == "tested", dsp_rows["kontakt.dsp.cry_wah.measured"]
 assert dsp_rows["kontakt.dsp.solid_g_eq.measured"]["status"] == "tested", dsp_rows["kontakt.dsp.solid_g_eq.measured"]
@@ -122,7 +122,7 @@ assert "acts" in par_by_id["kontakt.par.ENGINE_PAR_POST_FX_SLOT"]["note"], par_b
 assert ksp_by_id["kontakt.ksp.cmd.set_voice_limit"]["status"] == "tested"
 assert ksp_by_id["kontakt.ksp.cmd.dont_use_machine_mode"]["status"] in ("done", "tested")
 assert ksp_by_id["kontakt.ksp.cmd.will_never_terminate"]["status"] in ("done", "tested")
-assert ksp_by_id["kontakt.ksp.cmd.load_komplete_ui"]["status"] in ("done", "tested")
+assert ksp_by_id["kontakt.ksp.cmd.load_komplete_ui"]["status"] == "partial", ksp_by_id["kontakt.ksp.cmd.load_komplete_ui"]
 
 # 5. Wave 4 & Wave 5 UVI synthesis oscillators, FX & Lua fixes pass.
 uvi_rows = {r["id"]: r for r in board.uvi()}
@@ -162,15 +162,18 @@ class ParityBoardHonestyTests(unittest.TestCase):
         self.assertEqual(by_id["kontakt.ctrlpar.CONTROL_PAR_IDENTIFIER"]["tier"], "L2")
 
     def test_reverb2_distinct_and_15_unverified_dsp_effects_honestly_tracked(self) -> None:
-        # Both legacy Reverb and Reverb2 appear as distinct non-colliding rows.
+        # Both legacy Reverb and Reverb2 appear as distinct non-colliding rows:
+        # legacy Reverb has a real measured waveform-vector oracle (`tested`);
+        # Reverb2 has only a smoke/sanity test (`partial`).
         self.assertIn("kontakt.dsp.reverb.ir", dsp_rows)
         self.assertIn("kontakt.dsp.reverb2.ir", dsp_rows)
         self.assertEqual(dsp_rows["kontakt.dsp.reverb.measured"]["status"], "tested")
-        self.assertEqual(dsp_rows["kontakt.dsp.reverb2.measured"]["status"], "tested")
+        self.assertEqual(dsp_rows["kontakt.dsp.reverb2.measured"]["status"], "partial")
 
         ledger_path = HERE.parent / "docs/parity/proof-ledger.json"
         data = json.loads(ledger_path.read_text(encoding="utf-8"))
         fx_ids = {e["id"]: e for e in data["entries"] if e["category"] == "dsp.fx_modules"}
+        self.assertEqual(fx_ids["kontakt.dsp.core_cell"]["tier"], "L0")
         for slug in (
             "ep_preamps",
             "superfast_100",
@@ -192,8 +195,8 @@ class ParityBoardHonestyTests(unittest.TestCase):
             self.assertIn(eid, fx_ids, f"missing DSP module in proof-ledger: {eid}")
             self.assertEqual(
                 fx_ids[eid]["tier"],
-                "L2",
-                f"Wave 5 verified DSP module should be L2: {fx_ids[eid]}",
+                "L1",
+                f"Smoke-only DSP module without Kontakt oracle MUST stay L1: {fx_ids[eid]}",
             )
 
     def test_host_multi_bank_automation_cc_learn_rows_present(self) -> None:

@@ -1,35 +1,86 @@
 //! Honest KSP capability status probe for the KONTRA parity ledger (`tools/parity-board.py`).
 //!
-//! Emits one tab-separated line per builtin (`fn`), callback (`cb`), concrete `$ENGINE_PAR_*`
-//! (`par`), and `$ZONE_PAR_*` (`zpar`).
+//! Anti-Goodharting guarantees:
+//! - Never counts `Action::* => ()` silent no-ops, dead-store writes with 0 production
+//!   consumers, or constant-dummy returns as `wired` — those are graded `stub_noop`
+//!   or `held_noop`.
+//! - Never counts `ir::ParRole::HeldOnly` (`Opaque` / `GroupHeld`) engine parameters as `wired`.
+//! - Never blends `$ZONE_PAR_*` into `$ENGINE_PAR_*` (`zpar` vs `par`).
+//! - Never prints callbacks as blindly `wired`: every [`CallbackKind`] is compiled, lowered
+//!   into [`kontra_engine::ScriptPlan`], and exercised on a real [`Engine`].
 //!
-//! Statuses (strict, anti-Goodharting):
-//! - `proved`: verified with an observable behavioral/oracle assertion inside this probe (never
-//!   granted by a bare smoke call; `L2`/`L3` proof tiers live in the Proof Ledger).
-//! - `wired`: lowered by the VM or handled by live engine/UI state (neither a silent no-op nor a
-//!   dead-store field).
-//! - `held_noop`: readback-only store (`ParRole::HeldOnly` / `EnginePar::Opaque` / `GroupHeld`, or
-//!   dead-store engine fields like `global_key` / `global_scale` / `async_subs` / `voice_limits`)
-//!   with zero audio/MIDI/UI effect.
-//! - `stub_noop`: compiles/answers without error, but body is a silent `=> ()` no-op, 0-op compile,
-//!   or constant dummy return (`get_sel_zones_idx` -> `-1`).
-//! - `missing`: unhandled action or compile failure.
-//!
+//! Run:
 //! `build-slot cargo run -p kontra-host --example ksp_status | LC_ALL=C sort -u > docs/parity/snapshots/ksp-status.tsv`
 
 use std::sync::Arc;
 
-use kontra_engine::{Action, Engine, ir};
+use kontra_engine::{
+    Action, Callbacks, Engine, Event, HostNote, HostPattern, SampleTime, Saved, Timed, ir,
+};
 use kontra_ksp::{Builtin, CallbackKind};
 use kontra_stream::{Store, StoreConfig};
 
 const RATE: u32 = 48_000;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Builtins whose runtime handler is a literal no-op, a hardcoded dummy constant,
+/// or a dead-store write with zero production consumers outside tests.
+///
+/// Every entry MUST cite exact production `file:line` evidence from `HEAD`.
+const STUB_NOOP_BUILTINS: &[&str] = &[
+    // `crates/engine/engine/src/runtime.rs:161`: `Action::RootPanel => 0i32` (dummy constant 0).
+    "$NI_ROOT_PANEL",
+    // `crates/engine/engine/src/script.rs:1381`: `Action::WaitAsync | Action::DisableLogging => ()`.
+    "disable_logging",
+    // `crates/engine/engine/src/runtime.rs:102`: writes `self.extras.exposed_controls = true`,
+    // 0 production readers (`crates/engine/behaviour/src/script_state.rs:82`).
+    "expose_controls",
+    // `crates/engine/engine/src/runtime.rs:103`: writes `self.extras.inst_icon_hidden = true`,
+    // 0 production readers (`crates/engine/behaviour/src/script_state.rs:83`).
+    "hide_inst_icon",
+    // `crates/engine/engine/src/runtime.rs:104`: writes `self.extras.map_editor_event_color`,
+    // 0 production readers (`crates/engine/behaviour/src/script_state.rs:84`).
+    "set_map_editor_event_color",
+    // `crates/engine/engine/src/runtime.rs:105` and `crates/engine/engine/src/controls.rs:68-71`:
+    // writes `self.extras.library_tab_requested = true`, 0 production readers
+    // (`crates/engine/behaviour/src/script_state.rs:85`).
+    "show_library_tab",
+    // `crates/engine/engine/src/runtime.rs:129-138`: pushes to `self.extras.watch_log`,
+    // 0 production readers (`crates/engine/behaviour/src/script_state.rs:88,178-182`).
+    "watch_array_idx",
+    // `crates/engine/engine/src/runtime.rs:125-128`: pushes to `self.extras.watch_log`,
+    // 0 production readers (`crates/engine/behaviour/src/script_state.rs:88,178-182`).
+    "watch_var",
+];
+
+/// Builtins whose runtime handler stores state or queues requests in `Engine::extras`
+/// without any live production consumer in `Rack`, `Editor`, or `plugin/src`
+/// (library helpers exist for unit tests only).
+///
+/// Every entry MUST cite exact production `file:line` evidence from `HEAD`.
+const HELD_NOOP_BUILTINS: &[&str] = &[
+    // `crates/engine/engine/src/runtime.rs:95-97`: records `self.extras.komplete_ui_request`,
+    // but `crates/app/host/src/komplete_ui.rs:131` (`load_komplete_ui_request`) has 0
+    // production callers in `host/src` or `plugin/src`.
+    "load_komplete_ui",
+    // `crates/engine/engine/src/runtime.rs:98-100`: records `self.extras.native_ui_request`,
+    // but `crates/app/host/src/komplete_ui.rs:177` (`load_native_ui_request`) has 0
+    // production callers in `host/src` or `plugin/src`.
+    "load_native_ui",
+    // `crates/engine/engine/src/runtime.rs:94`: mutates `self.extras.nks_nav`,
+    // but `crates/app/host/src/nks.rs:9-66` (`NksHostBridge`) has 0 production callers.
+    "reset_nks_nav",
+    // `crates/engine/engine/src/runtime.rs:88-92`: mutates `self.extras.nks_nav`,
+    // 0 production callers of `NksHostBridge` in `host/src` or `plugin/src`.
+    "set_nks_nav_name",
+    // `crates/engine/engine/src/runtime.rs:93`: mutates `self.extras.nks_nav`,
+    // 0 production callers of `NksHostBridge` in `host/src` or `plugin/src`.
+    "set_nks_nav_par",
+];
+
+#[derive(Clone, Copy)]
 enum Status {
-    #[allow(dead_code)]
-    Proved,
     Wired,
+    Partial,
     HeldNoop,
     StubNoop,
     Missing,
@@ -38,8 +89,8 @@ enum Status {
 impl Status {
     const fn as_str(self) -> &'static str {
         match self {
-            Self::Proved => "proved",
             Self::Wired => "wired",
+            Self::Partial => "partial",
             Self::HeldNoop => "held_noop",
             Self::StubNoop => "stub_noop",
             Self::Missing => "missing",
@@ -47,12 +98,183 @@ impl Status {
     }
 }
 
-/// Builtins whose handler is a silent `=> ()` no-op, 0-op lowering, or constant dummy stub.
-/// They MUST NOT be graded `wired` / `answered`.
-const STUB_NOOP_BUILTINS: &[&str] = &[];
+fn callback_bound(cbs: &Callbacks, kind: CallbackKind) -> bool {
+    match kind {
+        CallbackKind::Init => cbs.init.is_some(),
+        CallbackKind::Note => cbs.note.is_some(),
+        CallbackKind::Release => cbs.release.is_some(),
+        CallbackKind::Controller => cbs.controller.is_some(),
+        CallbackKind::PolyAt => cbs.poly_at.is_some(),
+        CallbackKind::UiControl => cbs.ui_control.iter().any(|(_, entry)| entry.is_some()),
+        CallbackKind::UiControls => cbs.ui_controls.is_some(),
+        CallbackKind::UiUpdate => cbs.ui_update.is_some(),
+        CallbackKind::Listener => cbs.listener.is_some(),
+        CallbackKind::PgsChanged => cbs.pgs_changed.is_some(),
+        CallbackKind::PersistenceChanged => cbs.persistence_changed.is_some(),
+        CallbackKind::AsyncComplete => cbs.async_complete.is_some(),
+        CallbackKind::Rpn => cbs.rpn.is_some(),
+        CallbackKind::Nrpn => cbs.nrpn.is_some(),
+        CallbackKind::NoteController => cbs.note_controller.is_some(),
+        CallbackKind::MidiIn => cbs.midi_in.is_some(),
+    }
+}
 
-/// Builtins that only write/read dead fields on `Engine` that zero audio, MIDI, or callback code consumes.
-const HELD_NOOP_BUILTINS: &[&str] = &[];
+fn timed(at: u64, body: Event) -> Timed<Event> {
+    Timed {
+        at: SampleTime(at),
+        body,
+    }
+}
+
+fn note_on(at: u64, key: u8) -> Timed<Event> {
+    timed(
+        at,
+        Event::NoteOn {
+            note: HostNote {
+                port: 0,
+                channel: 0,
+                key,
+                id: i32::from(key),
+                clap: false,
+            },
+            velocity: 0.8,
+            tune: 0.0,
+        },
+    )
+}
+
+fn note_off(at: u64, key: u8) -> Timed<Event> {
+    timed(
+        at,
+        Event::NoteOff(HostPattern {
+            port: 0,
+            channel: 0,
+            key: i32::from(key),
+            id: i32::from(key),
+            clap: false,
+        }),
+    )
+}
+
+fn probe_callback(kind: CallbackKind, view: &[(String, Vec<u8>)]) -> Status {
+    let primary_src: &str = match kind {
+        CallbackKind::Init => "on init\n message(\"fired\")\nend on",
+        CallbackKind::Note => "on note\n message(\"fired\")\nend on",
+        CallbackKind::Release => "on release\n message(\"fired\")\nend on",
+        CallbackKind::Controller => "on controller\n message(\"fired\")\nend on",
+        CallbackKind::PolyAt => "on poly_at\n message(\"fired\")\nend on",
+        CallbackKind::UiControl => {
+            "on init\n declare ui_knob $k(0, 100, 1)\nend on\non ui_control($k)\n message(\"fired\")\nend on"
+        }
+        CallbackKind::UiControls => {
+            "on init\n declare ui_knob $k(0, 100, 1)\nend on\non ui_controls\n message(\"fired\")\nend on"
+        }
+        CallbackKind::UiUpdate => {
+            "on init\n declare ui_knob $k(0, 100, 1)\nend on\non ui_update\n message(\"fired\")\nend on"
+        }
+        CallbackKind::Listener => {
+            "on init\n set_listener($NI_SIGNAL_TIMER_MS, 1000)\nend on\non listener\n message(\"fired\")\nend on"
+        }
+        CallbackKind::PgsChanged => {
+            "on init\n pgs_create_key(PROBE_KEY, 1)\n pgs_set_key_val(PROBE_KEY, 0, 1)\nend on\non pgs_changed\n message(\"fired\")\nend on"
+        }
+        CallbackKind::PersistenceChanged => {
+            "on init\n declare $k\n make_persistent($k)\nend on\non persistence_changed\n message(\"fired\")\nend on"
+        }
+        CallbackKind::AsyncComplete => {
+            "on init\n set_voice_limit($NI_VL_TMPRO_STANDARD, 8)\nend on\non async_complete\n message(\"fired\")\nend on"
+        }
+        CallbackKind::Rpn => "on rpn\n message(\"fired\")\nend on",
+        CallbackKind::Nrpn => "on nrpn\n message(\"fired\")\nend on",
+        CallbackKind::NoteController => "on note_controller\n message(\"fired\")\nend on",
+        CallbackKind::MidiIn => "on midi_in\n message(\"fired\")\nend on",
+    };
+
+    let Ok(script) = kontra_ksp::compile(primary_src, &[]) else {
+        return Status::Missing;
+    };
+    let script_plan = kontra_host::script::plan(&script, &[], view);
+    if !callback_bound(&script_plan.callbacks, kind) {
+        return Status::Missing;
+    }
+
+    let first_control_id = script_plan.callbacks.ui_control.first().map(|&(id, _)| id);
+
+    let Ok(mut store) = Store::new(StoreConfig::DEFAULT) else {
+        return Status::Partial;
+    };
+    let mut plan = kontra_host::instrument::build(ir::Instrument::DEFAULT, RATE, &mut store).plan;
+    if kind == CallbackKind::NoteController {
+        let sender_src = "on note\n set_note_controller(1, 60, 64)\nend on";
+        let Ok(sender) = kontra_ksp::compile(sender_src, &[]) else {
+            return Status::Partial;
+        };
+        plan.scripts = vec![kontra_host::script::plan(&sender, &[], view), script_plan];
+    } else {
+        plan.scripts = vec![script_plan];
+    }
+
+    let mut engine = Engine::new(Arc::new(plan), store.client(), RATE);
+    let mut buf = [[0.0f32; 2]; 128];
+
+    match kind {
+        CallbackKind::Init => {}
+        CallbackKind::Note | CallbackKind::NoteController => {
+            engine.process(&mut buf, &[note_on(0, 60)]);
+        }
+        CallbackKind::Release => {
+            engine.process(&mut buf, &[note_on(0, 60), note_off(32, 60)]);
+        }
+        CallbackKind::Controller => {
+            engine.process(&mut buf, &[timed(0, Event::midi1(0xB0, 1, 64))]);
+        }
+        CallbackKind::PolyAt => {
+            engine.process(&mut buf, &[timed(0, Event::midi1(0xA0, 60, 80))]);
+        }
+        CallbackKind::UiControl | CallbackKind::UiControls | CallbackKind::UiUpdate => {
+            if let Some(id) = first_control_id {
+                engine.set_control(0, id, 42);
+            }
+        }
+        CallbackKind::Listener | CallbackKind::PgsChanged | CallbackKind::AsyncComplete => {
+            engine.process(&mut buf, &[]);
+        }
+        CallbackKind::PersistenceChanged => {
+            let _ = engine.recall(vec![Saved::default()].into_boxed_slice());
+        }
+        CallbackKind::Rpn => {
+            engine.process(
+                &mut buf,
+                &[
+                    timed(0, Event::midi1(0xB0, 101, 0)),
+                    timed(1, Event::midi1(0xB0, 100, 0)),
+                    timed(2, Event::midi1(0xB0, 6, 64)),
+                    timed(3, Event::midi1(0xB0, 38, 0)),
+                ],
+            );
+        }
+        CallbackKind::Nrpn => {
+            engine.process(
+                &mut buf,
+                &[
+                    timed(0, Event::midi1(0xB0, 99, 0)),
+                    timed(1, Event::midi1(0xB0, 98, 1)),
+                    timed(2, Event::midi1(0xB0, 6, 64)),
+                    timed(3, Event::midi1(0xB0, 38, 0)),
+                ],
+            );
+        }
+        CallbackKind::MidiIn => {
+            engine.midi_in(Event::midi1(0xB0, 1, 64), &mut |_| {});
+        }
+    }
+
+    if engine.last_message() == "fired" && engine.unhandled_actions().is_empty() {
+        Status::Wired
+    } else {
+        Status::Partial
+    }
+}
 
 fn main() -> std::io::Result<()> {
     let mut store = Store::new(StoreConfig::DEFAULT)?;
@@ -210,7 +432,8 @@ fn main() -> std::io::Result<()> {
     }
 
     for c in CallbackKind::ALL {
-        println!("cb\t{c:?}\twired");
+        let status = probe_callback(c, &view);
+        println!("cb\t{c:?}\t{}", status.as_str());
     }
 
     // Separate `$ZONE_PAR_*` (`zpar`) from `$ENGINE_PAR_*` (`par`) so `$ENGINE_PAR_*` counts are

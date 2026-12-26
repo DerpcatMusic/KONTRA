@@ -407,7 +407,16 @@ def _detect_kontakt_disqualifiers(repo_root: pathlib.Path) -> dict[str, str]:
                 bad["kontakt.ksp.cmd.watch_var"] = "0-op compiler no-op"
                 bad["kontakt.ksp.cmd.watch_array_idx"] = "0-op compiler no-op"
 
-    # 7. Dead-stored / readback-only $CONTROL_PAR_* controls: any CONTROL_PAR listed
+    # 7. Silent `core_cell` Gain(0.0) placeholder stub in `kontakt-effects/src/core_cell.rs`
+    cc_path = repo_root / "crates/format/kontakt-effects/src/core_cell.rs"
+    if cc_path.is_file():
+        cc_txt = rust_scan.strip_rust_comments(cc_path.read_text(encoding="utf-8", errors="ignore"))
+        if "ir::EffectKind::Gain(0.0)" in cc_txt:
+            bad["kontakt.dsp.core_cell"] = (
+                "silent stub: ir::EffectKind::Gain(0.0) placeholder in crates/format/kontakt-effects/src/core_cell.rs"
+            )
+
+    # 8. Dead-stored / readback-only $CONTROL_PAR_* controls: any CONTROL_PAR listed
     #    only in face/src/lib.rs CARRIED (without a real consumer in widget.rs,
     #    script-ui, ui-view, ui, or plugin) or NKS_* metadata-only controls MUST NOT
     #    receive L2 from readback-only `control_pars_*.kspp` probes.
@@ -1074,16 +1083,35 @@ def compute_ledger(
     lua_clean = prelude_clean + "\n" + widgets_clean
     lua_fns_defined = rust_scan.parse_lua_functions(lua_clean)
 
-    uvi_fmt_clean = "\n".join(
-        rust_scan.strip_rust_comments(p.read_text(encoding="utf-8", errors="ignore"))
-        for p in sorted((repo_root / "crates/format/uvi/src").rglob("*.rs"))
-        if p.name != "tests.rs"
-    )
+    uvi_fmt_non_ignored_chunks: list[str] = []
+    uvi_mod_attrs: dict[str, set[str]] = {}
+    for p in sorted((repo_root / "crates/format/uvi/src").rglob("*.rs")):
+        if p.name in ("tests.rs", "ignored.rs"):
+            continue
+        raw_txt = p.read_text(encoding="utf-8", errors="ignore")
+        uvi_fmt_non_ignored_chunks.append(rust_scan.strip_rust_comments(raw_txt))
+        for mod in rust_scan.parse_uvi_modules_rs(raw_txt, p.relative_to(repo_root).as_posix()):
+            uvi_mod_attrs.setdefault(mod.tag, set()).update(mod.attrs)
+    uvi_fmt_clean = "\n".join(uvi_fmt_non_ignored_chunks)
     uvi_elements_tsv = {
         r["name"]: r.get("coverage", "")
         for r in _read_tsv(repo_root / "docs/parity/snapshots/uvi-elements.tsv")
         if r.get("kind") == "element"
     }
+
+    # Pre-index `(Tag, Attr)` pairs exercised in real-Engine UVI XML tests (`<Tag ... Attr=...>`).
+    uvi_xml_tested_pairs: dict[tuple[str, str], dict[str, str]] = {}
+    xml_tag_re = re.compile(r"<([A-Z][A-Za-z0-9_]*)\b([^>]*)>")
+    xml_attr_re = re.compile(r"\b([A-Za-z][A-Za-z0-9_]*)\s*=")
+    for t in uvi_xml_tests:
+        receipt = {
+            "test_id": f"{t.file}::{t.fn_name}",
+            "source_sha256": test_hashes.get(t.file, ""),
+        }
+        for tm in xml_tag_re.finditer(t.body):
+            tg, attrs_str = tm.group(1), tm.group(2)
+            for am in xml_attr_re.finditer(attrs_str):
+                uvi_xml_tested_pairs.setdefault((tg, am.group(1)), receipt)
 
     # Corpus cleanliness for L4 (currently 0/11 Kontakt and 0/660 UVI unless corpus-census proves 100%)
     corpus_clean_fmt: dict[str, bool] = {fmt: False for fmt in _discover_sampler_formats(repo_root)}
@@ -1176,7 +1204,7 @@ def compute_ledger(
                         break
         add_entry(sid, "kontakt", "ksp.commands", name, wired, l2, disq, "kontakt.commands", name.lower())
 
-    # 2. KSP Vars (71)
+    # 2. KSP Vars (72)
     for item in k_abi["vars"]:
         name = item["name"]
         bare = item["bare"]
@@ -1184,6 +1212,8 @@ def compute_ledger(
         st = ksp_status.get(("fn", name.lower()), "missing")
         wired = item["in_builtins"] and st in ("wired", "proved", "vm", "answered")
         disq = k_disq.get(sid, "")
+        if not disq and st in ("held_noop", "stub_noop"):
+            disq = f"ksp_status reports {st}"
         l2 = None
         if wired and not disq:
             rx = re.compile(rf"[$%~@!]{re.escape(bare)}\b", re.I)
@@ -1199,12 +1229,16 @@ def compute_ledger(
     for item in k_abi["callbacks"]:
         cb = item["name"]
         sid = f"kontakt.ksp.cb.{cb}"
-        wired = cb in plan_cbs
+        cb_st = ksp_status.get(("cb", cb.replace("_", "").lower()), "missing")
+        disq = ""
+        if cb in plan_cbs and cb_st not in ("wired", "proved", "vm", "answered"):
+            disq = f"ksp_status reports callback {cb_st}"
+        wired = (cb in plan_cbs) and (cb_st in ("wired", "proved", "vm", "answered"))
         l2 = None
         if wired:
             rx = re.compile(rf"\bon\s+{re.escape(cb)}\b", re.I)
             l2 = _find_matching_test(ksp_tests, test_hashes, rx)
-        add_entry(sid, "kontakt", "ksp.callbacks", f"on {cb}", wired, l2, "", "kontakt.callbacks", cb)
+        add_entry(sid, "kontakt", "ksp.callbacks", f"on {cb}", wired, l2, disq, "kontakt.callbacks", cb)
 
     # 4. Concrete $ENGINE_PAR_* (708)
     for item in k_abi["engine_pars"]:
@@ -1357,13 +1391,14 @@ def compute_ledger(
         slug = item["slug"]
         name = item["name"]
         sid = f"kontakt.dsp.{slug}"
-        wired = (slug in eff_ir_ok) if item["kind"] == "fx" else True
+        disq = k_disq.get(sid, "")
+        wired = ((slug in eff_ir_ok) if item["kind"] == "fx" else True) and not disq
         l2 = None
         if wired and slug in dsp_oracle:
             hit = dsp_oracle[slug]
             tpath = hit["test_name"].split("::", 1)[0]
             l2 = {"test_id": hit["test_name"], "source_sha256": _sha256_file(repo_root / tpath)}
-        add_entry(sid, "kontakt", "dsp.fx_modules", name, wired, l2)
+        add_entry(sid, "kontakt", "dsp.fx_modules", name, wired, l2, disq)
 
     # 12. Kontakt Host / Multi / Bank / Automation / MIDI-Learn / Snapshot / Resource / Format rows
     for h_sid, h_name, h_wired, h_l2, h_disq in _evaluate_kontakt_host_rows(repo_root):
@@ -1415,13 +1450,17 @@ def compute_ledger(
             add_entry(sid, "uvi", "lua.classes", full, defined, l2, "", "uvi.lua_members", full)
 
     # 4. UVI Official XML Elements (182)
+    # Refuse `ignored/unsupported` in `uvi-elements.tsv` as fully wired L1/L2.
     for item in u_abi["xml_elements"]:
         name = item["name"]
         sid = f"uvi.xml.elem.{name}"
         disq = u_disq.get(sid, "")
         cov = uvi_elements_tsv.get(name, "")
+        has_ignored = "ignored/unsupported" in cov
+        if has_ignored and not disq:
+            disq = f"uvi-elements.tsv coverage={cov!r} (contains ignored/unsupported parameters)"
         in_code = (f'"{name}"' in uvi_fmt_clean) or (f"<{name}" in uvi_fmt_clean)
-        wired = in_code and any(w in cov for w in ("mapped", "runtime-consumed")) and not disq
+        wired = in_code and any(w in cov for w in ("mapped", "runtime-consumed")) and not has_ignored and not disq
         l2 = None
         if wired:
             xml_rx = re.compile(rf"<{re.escape(name)}\b")
@@ -1430,6 +1469,29 @@ def compute_ledger(
                 lua_rx = re.compile(rf'(?:insertEffect|addEffect|createEffect)\s*\(\s*"{re.escape(name)}"')
                 l2 = _find_matching_test(uvi_lua_tests, test_hashes, lua_rx)
         add_entry(sid, "uvi", "xml.elements", name, wired, l2, disq, "uvi.xml_elements", name)
+
+    # 5. UVI Official XML Parameters (3,065 from uvi_abi.toml / uvi-reference.tsv)
+    # Stops hiding missing UVI XML attributes behind the 467-symbol subset.
+    for item in u_abi["xml_elements"]:
+        tag = item["name"]
+        el_disq = u_disq.get(f"uvi.xml.elem.{tag}", "")
+        tag_in_code = (f'"{tag}"' in uvi_fmt_clean) or (f"<{tag}" in uvi_fmt_clean)
+        for attr in item["attrs"]:
+            sid = f"uvi.xml.param.{tag}.{attr}"
+            if tag in uvi_mod_attrs:
+                wired = (not el_disq) and ((attr in uvi_mod_attrs[tag]) or (attr == "Bypass"))
+            else:
+                wired = (not el_disq) and tag_in_code and (f'"{attr}"' in uvi_fmt_clean)
+            l2 = uvi_xml_tested_pairs.get((tag, attr)) if wired else None
+            add_entry(sid, "uvi", "xml.params", f"{tag}.{attr}", wired, l2, el_disq)
+
+    # 6. UVI DSP Output-vs-Oracle (182 official elements — 0/182 audio oracles exist in repo)
+    for item in u_abi["xml_elements"]:
+        tag = item["name"]
+        sid = f"uvi.dsp.{tag}.measured"
+        has_l3 = sid in l3_receipts
+        disq = "" if has_l3 else "no UVI Workstation 4.0.9 DSP audio oracle in repo"
+        add_entry(sid, "uvi", "dsp.oracle", f"{tag}: output vs oracle", has_l3, None, disq)
 
     # ---------------- DYNAMIC MULTI-FORMAT EVALUATION ----------------
     all_formats = _discover_sampler_formats(repo_root)
@@ -1744,32 +1806,42 @@ def render_ledger_markdown(ledger_data: dict[str, Any]) -> str:
     audit = ledger_data["uvi_schema_audit"]
     entries = ledger_data["entries"]
 
+    overall = summ["overall"]
+    k_tot = summ["by_format"].get("kontakt", {})
+    u_tot = summ["by_format"].get("uvi", {})
     lines: list[str] = [
         "# KONTRA Machine-Attested `L0`–`L4` Proof Ledger",
         "",
         f"Generated automatically by `tools/parity-board.py --ledger` on commit `{sha}`.",
-        "**Zero manual checkboxes. Zero comment matches. Zero `MockHost` / `Opaque` / `NeedsIr` / `report: nothing` theater.**",
+        "**Zero manual checkboxes. Zero comment matches. Zero `MockHost` / `Opaque` / `NeedsIr` / `report: nothing` / denominator-erasure theater.**",
+        "",
+        "## Executive Reality Check (`L2` Unit vs `L3` Binary Oracle vs `L4` Corpus-Clean)",
+        "",
+        f"- **`L3` Binary Differential Oracle (Kontakt 8.13 / UVI 4.0.9 audio & UI parity):** **`{overall['L3'] + overall['L4']} / {overall['total']} ({overall['pct_L3_plus']:.1f}%)`**",
+        f"- **`L4` Commercial Corpus Clean (0 audible/script/parse drops):** **`{overall['L4']} / {overall['total']} ({overall['pct_L4']:.1f}%)`**",
+        f"- **`L2` Unit / Real-Engine Behavioral Tests (NOT binary oracle parity):** **`{overall['L2'] + overall['L3'] + overall['L4']} / {overall['total']} ({overall['pct_L2_plus']:.1f}%)`** "
+        f"(Kontakt `{k_tot.get('pct_L2_plus', 0.0):.1f}%` across `{k_tot.get('total', 0)}` symbols; UVI `{u_tot.get('pct_L2_plus', 0.0):.1f}%` across `{u_tot.get('total', 0)}` symbols including all `3,065` XML params and `182` DSP oracle slots)",
         "",
         "## Proof Tier Definitions",
         "",
         "| Tier | Meaning | Strict Machine Requirement |",
         "|---|---|---|",
-        "| **`L0`** | Missing / Unwired / Disqualified | Unimplemented, `HeldOnly`/`Opaque`, `NeedsIr`/`Sidechain`, silent `=> ()` no-op, dead-store, fabricated XML attr, or wrong Lua signature |",
-        "| **`L1`** | Wired (Unproved) | Live VM + Engine/IR wiring passing all anti-theater disqualifiers |",
-        "| **`L2`** | Real-Engine Behavioral Proof | Compiled KSP/Lua script executed in real `Engine`/`Rack` (never `MockHost`), linked to exact `file::test_fn` + SHA-256 |",
+        "| **`L0`** | Missing / Unwired / Disqualified | Unimplemented, `HeldOnly`/`Opaque`, `NeedsIr`/`Sidechain`, silent `=> ()` no-op, dead-store (`stub_noop`/`held_noop`), `ignored/unsupported` UVI coverage, silent `Gain(0.0)` stub, fabricated XML attr, missing UVI DSP oracle, or wrong Lua signature |",
+        "| **`L1`** | Wired (Unproved) | Live VM + Engine/IR wiring passing all anti-theater disqualifiers (includes smoke/sanity-only DSP modules without Kontakt oracle measurements) |",
+        "| **`L2`** | Real-Engine Unit Proof (**NOT** Binary Oracle) | Compiled KSP/Lua/XML executed in real `Engine`/`Rack` (never `MockHost`) or measured Kontakt DSP law test, linked to exact `file::test_fn` + SHA-256 |",
         "| **`L3`** | Signed Offline Differential Oracle | Passing `tools/oracle/receipts/*.json` comparing real Kontakt 8.13 / UVI Workstation 4.0.9 vs KONTRA |",
         "| **`L4`** | Commercial Corpus Clean | `L3` + `0` Broken/Audible/Unsupported diagnostics across every commercial corpus patch using the symbol |",
         "",
         "## Honest Baseline Scorecard",
         "",
-        "| Scope | Total | `L0` Missing/Disq | `L1` Wired | `L2` Engine-Proved | `L3` Binary-Oracle | `L4` Corpus-Clean | `% L2+` | `% L3+` |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| Scope | Total | `L0` Missing/Disq | `L1` Wired | `L2` Unit/Engine | `L3` Binary-Oracle | `L4` Corpus-Clean | `% L2+` (Unit) | `% L3+` (Oracle) | `% L4` (Corpus) |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
 
     def fmt_row(label: str, s: dict[str, Any]) -> str:
         return (
             f"| {label} | {s['total']} | {s['L0']} | {s['L1']} | {s['L2']} | {s['L3']} | {s['L4']} | "
-            f"{s['pct_L2_plus']:.1f}% | {s['pct_L3_plus']:.1f}% |"
+            f"{s['pct_L2_plus']:.1f}% | {s['pct_L3_plus']:.1f}% | {s['pct_L4']:.1f}% |"
         )
 
     for fmt, fmt_s in summ["by_format"].items():

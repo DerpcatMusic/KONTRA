@@ -85,7 +85,7 @@ class TestOracleLedgerInterop(unittest.TestCase):
                 patch="micro_volume.nki",
                 symbols_exercised=[
                     "kontakt.par.ENGINE_PAR_VOLUME",
-                    "kontakt.par.ENGINE_PAR_POST_FX_SLOT",  # HeldOnly -> MUST stay L0!
+                    "kontakt.dsp.core_cell",  # Silent Gain(0.0) stub (L0) -> MUST stay L0!
                 ],
             )
             self.assertTrue(audio_rec["verdict"]["passed"])
@@ -126,7 +126,7 @@ class TestOracleLedgerInterop(unittest.TestCase):
             self.assertEqual(by_id["kontakt.ui.ui_knob"]["tier"], "L3")
             self.assertEqual(by_id["uvi.lua.fn.playNote"]["tier"], "L3")
             # Disqualified L0 symbol MUST NEVER be promoted by an L3 receipt
-            self.assertEqual(by_id["kontakt.par.ENGINE_PAR_POST_FX_SLOT"]["tier"], "L0")
+            self.assertEqual(by_id["kontakt.dsp.core_cell"]["tier"], "L0")
 
     def test_rejects_failing_tampered_wrong_commit_and_empty_metrics_receipts(self) -> None:
         with tempfile.TemporaryDirectory() as td:
