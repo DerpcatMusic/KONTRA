@@ -365,19 +365,23 @@ impl<'a> Compiler<'a> {
     }
 
     /// Every knob, slider and value edit's constant range, set as `on init` starts.
+    /// So is a table's constant 0, as its stored 0 defers to the runtime range.
     pub(super) fn declared_ranges(&mut self) {
         let bounds: Vec<(u32, usize, i32)> = self
             .controls
             .iter()
             .zip(&self.constant_params)
-            .filter(|(c, _)| ranged(c.kind))
             .flat_map(|(c, &constant)| {
                 c.params
                     .iter()
-                    .take(2)
+                    .take(3)
                     .enumerate()
                     .filter(move |&(i, _)| constant & (1 << i) != 0)
-                    .map(|(i, &v)| (c.variable, i, v))
+                    .filter_map(|(i, &v)| match (c.kind, i) {
+                        (ControlKind::Table, 2) if v == 0 => Some((c.variable, 1, v)),
+                        (kind, 0 | 1) if ranged(kind) => Some((c.variable, i, v)),
+                        _ => None,
+                    })
             })
             .collect();
         if bounds.is_empty() {
@@ -396,18 +400,20 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    /// A knob, slider or value edit whose range comes from variables gets it
-    /// set where the declaration runs.
+    /// A knob, slider, value edit or table whose range comes from variables
+    /// gets it set where the declaration runs.
     pub(super) fn control_params(&mut self, d: &Declare<'a>, control: u32) -> Result<(), Error> {
-        let is_ranged = self
-            .controls
-            .get(control as usize)
-            .is_some_and(|c| ranged(c.kind));
+        let kind = self.controls.get(control as usize).map(|c| c.kind);
         for (i, p) in d.params.iter().enumerate() {
             if self.fold_int(p).is_ok() {
                 continue;
             }
-            let Some(par) = RANGE_PARS.get(i).filter(|_| is_ranged) else {
+            let par = match kind {
+                Some(ControlKind::Table) if i == 2 => Some(&RANGE_PARS[1]),
+                Some(kind) if ranged(kind) => RANGE_PARS.get(i),
+                _ => None,
+            };
+            let Some(par) = par else {
                 return Err(Error::new(p.span, "expected a constant"));
             };
             let par = self.symbol(par);
