@@ -60,6 +60,7 @@ impl Archive {
         let mut member_count = 0;
         let mut visited = HashSet::new();
         let mut issues = Vec::new();
+        let mut root_offset = 0u64;
         if length >= 4 {
             reader.seek(SeekFrom::Start(0))?;
             let head_magic = reader.read_u32_le()?;
@@ -81,10 +82,44 @@ impl Archive {
                     issues,
                 });
             }
+            // Monolith-prefixed `.nkx` archives lead with an NKS `BPatchHeader`
+            // (36 / 170 / 222 bytes) immediately followed by a standard
+            // `0x5e70ac54` NKX directory whose member offsets are absolute file
+            // offsets.
+            let nks_be = match head_magic {
+                0xB36EE55E | 0x7FA89012 | 0xA4D6E55A | 0x10874353 | 0xAB85EF01 | 0x74B5A69B => {
+                    Some(false)
+                }
+                0x5EE56EB3 | 0x1290A87F | 0x5AE5D6A4 | 0x53438710 | 0x01EF85AB | 0x9BA6B574 => {
+                    Some(true)
+                }
+                _ => None,
+            };
+            if let Some(big_endian) = nks_be {
+                if length >= 10 {
+                    let _compressed_len = reader.read_u32_le()?;
+                    let header_version = if big_endian {
+                        reader.read_u16_be()?
+                    } else {
+                        reader.read_u16_le()?
+                    };
+                    let header_len: u64 = match header_version {
+                        0..=255 => 36,
+                        256..=271 => 170,
+                        _ => 222,
+                    };
+                    if header_len + 4 <= length {
+                        reader.seek(SeekFrom::Start(header_len))?;
+                        if reader.read_u32_le()? == 0x5e70ac54 {
+                            root_offset = header_len;
+                        }
+                    }
+                }
+            }
         }
         directory(
             &mut reader,
-            0,
+            root_offset,
             "",
             length,
             &mut visited,
@@ -423,7 +458,7 @@ fn directory<R: ReadBytesExt>(
                 issues,
                 depth + 1,
             )?,
-            0 | 2 | 4 => {
+            0 | 2 | 3 | 4 => {
                 if *member_count >= 1_000_000 {
                     return Err(invalid("Excessive NKX member"));
                 }
@@ -1294,6 +1329,89 @@ mod stale_offset_tests {
             .read_entry_with_key(Cursor::new(&nks_arch), "member_0000", Some(&key))
             .unwrap();
         assert_eq!(decrypted, plain);
+    }
+
+    #[test]
+    fn reads_monolith_prefixed_nkx_with_kind3_nki_entry() {
+        // Synthetic 222-byte Kontakt 4.2 monolith header (magic 0x7fa89012,
+        // header_version 0x0110) followed immediately by a standard 0x5e70ac54
+        // NKX directory with both a kind=2 sample member and a kind=3 NKI member.
+        let mut buf = vec![0u8; 222];
+        buf[0..4].copy_from_slice(&0x7fa8_9012u32.to_le_bytes());
+        buf[8..10].copy_from_slice(&0x0110u16.to_le_bytes());
+
+        let dir_off = buf.len();
+        assert_eq!(dir_off, 222);
+
+        let sample_name: Vec<u8> = "sample.ncw\0"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let nki_name: Vec<u8> = "batch.nki\0"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let e0_size = (8 + sample_name.len()) as u16;
+        let e1_size = (8 + nki_name.len()) as u16;
+
+        let sample_off = (dir_off + 22 + e0_size as usize + e1_size as usize) as u32;
+        let sample_payload = b"RIFFsample-bytes";
+        let nki_off = sample_off + 31 + sample_payload.len() as u32;
+        let nki_payload = b"nki-header-bytes";
+
+        // Directory header (22 bytes)
+        buf.extend_from_slice(&0x5e70_ac54u32.to_le_bytes());
+        buf.extend_from_slice(&0x0110u16.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&0xffu32.to_le_bytes());
+        buf.extend_from_slice(&2u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+
+        // Entry 0: kind=2 (XOR-obfuscated offset), pointing to 0x16ccf80a member
+        buf.extend_from_slice(&e0_size.to_le_bytes());
+        buf.extend_from_slice(&(sample_off ^ 0x1f4e_0c8d).to_le_bytes());
+        buf.extend_from_slice(&2u16.to_le_bytes());
+        buf.extend_from_slice(&sample_name);
+
+        // Entry 1: kind=3 (embedded NKI, direct offset), pointing to 0x4916e63c member
+        buf.extend_from_slice(&e1_size.to_le_bytes());
+        buf.extend_from_slice(&nki_off.to_le_bytes());
+        buf.extend_from_slice(&3u16.to_le_bytes());
+        buf.extend_from_slice(&nki_name);
+
+        assert_eq!(buf.len(), sample_off as usize);
+        // Sample member header (31 bytes, magic 0x16ccf80a, key_index 0xff = plaintext)
+        buf.extend_from_slice(&0x16cc_f80au32.to_le_bytes());
+        buf.extend_from_slice(&0x0110u16.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&0xffu32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.push(0);
+        buf.extend_from_slice(&(sample_payload.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(sample_payload);
+
+        assert_eq!(buf.len(), nki_off as usize);
+        // Embedded NKI member header (27 bytes, magic 0x4916e63c, key_index 0xff = plaintext)
+        buf.extend_from_slice(&0x4916_e63cu32.to_le_bytes());
+        buf.extend_from_slice(&0x0110u16.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&0xffu32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.push(0);
+        buf.extend_from_slice(&(nki_payload.len() as u64).to_le_bytes());
+        buf.extend_from_slice(nki_payload);
+
+        let archive = Archive::read(Cursor::new(&buf)).unwrap();
+        assert!(archive.issues.is_empty(), "issues: {:?}", archive.issues);
+        assert_eq!(
+            archive.read_entry(Cursor::new(&buf), "sample.ncw").unwrap(),
+            sample_payload
+        );
+        assert_eq!(
+            archive.read_entry(Cursor::new(&buf), "batch.nki").unwrap(),
+            nki_payload
+        );
     }
 
     #[test]

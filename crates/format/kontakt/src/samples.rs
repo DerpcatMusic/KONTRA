@@ -1025,6 +1025,116 @@ mod tests {
     }
 
     #[test]
+    fn resolves_monolith_prefixed_nkx_with_kind3_entry() {
+        let _moved = MOVED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = std::env::temp_dir().join(format!("kontra-monolith-nkx-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Instruments")).unwrap();
+        std::fs::create_dir_all(dir.join("Samples")).unwrap();
+
+        // Build a synthetic 222-byte BPatchHeaderV42 (0x7fa89012, version 0x0110)
+        // followed at offset 222 by an NKX directory containing a Samples/ subdir
+        // with a kind=2 sample member and a root kind=3 embedded .nki entry.
+        let mut buf = vec![0u8; 222];
+        buf[0..4].copy_from_slice(&0x7fa8_9012u32.to_le_bytes());
+        buf[8..10].copy_from_slice(&0x0110u16.to_le_bytes());
+
+        let samples_dir_name: Vec<u8> = "Samples\0"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let nki_name: Vec<u8> = "batch.nki\0"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let sample_name: Vec<u8> = "tone.ncw\0"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+
+        let root_e0_size = (8 + samples_dir_name.len()) as u16;
+        let root_e1_size = (8 + nki_name.len()) as u16;
+        let sub_dir_off = (222 + 22 + root_e0_size as usize + root_e1_size as usize) as u32;
+        let sub_e0_size = (8 + sample_name.len()) as u16;
+        let sample_off = sub_dir_off + 22 + u32::from(sub_e0_size);
+        let sample_payload = b"RIFFsample-data!";
+        let nki_off = sample_off + 31 + sample_payload.len() as u32;
+        let nki_payload = b"nki-bytes";
+
+        // Root directory at offset 222
+        buf.extend_from_slice(&0x5e70_ac54u32.to_le_bytes());
+        buf.extend_from_slice(&0x0110u16.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&0xffu32.to_le_bytes());
+        buf.extend_from_slice(&2u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        // Entry 0: kind=1 ("Samples")
+        buf.extend_from_slice(&root_e0_size.to_le_bytes());
+        buf.extend_from_slice(&sub_dir_off.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&samples_dir_name);
+        // Entry 1: kind=3 ("batch.nki")
+        buf.extend_from_slice(&root_e1_size.to_le_bytes());
+        buf.extend_from_slice(&nki_off.to_le_bytes());
+        buf.extend_from_slice(&3u16.to_le_bytes());
+        buf.extend_from_slice(&nki_name);
+
+        assert_eq!(buf.len(), sub_dir_off as usize);
+        // Sub-directory ("Samples")
+        buf.extend_from_slice(&0x5e70_ac54u32.to_le_bytes());
+        buf.extend_from_slice(&0x0110u16.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&0xffu32.to_le_bytes());
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        // Sub-entry 0: kind=2 ("tone.ncw")
+        buf.extend_from_slice(&sub_e0_size.to_le_bytes());
+        buf.extend_from_slice(&(sample_off ^ 0x1f4e_0c8d).to_le_bytes());
+        buf.extend_from_slice(&2u16.to_le_bytes());
+        buf.extend_from_slice(&sample_name);
+
+        assert_eq!(buf.len(), sample_off as usize);
+        // Sample member (0x16ccf80a, 31-byte header, key_index=0xff plaintext)
+        buf.extend_from_slice(&0x16cc_f80au32.to_le_bytes());
+        buf.extend_from_slice(&0x0110u16.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&0xffu32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.push(0);
+        buf.extend_from_slice(&(sample_payload.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(sample_payload);
+
+        assert_eq!(buf.len(), nki_off as usize);
+        // Embedded NKI member (0x4916e63c, 27-byte header, key_index=0xff plaintext)
+        buf.extend_from_slice(&0x4916_e63cu32.to_le_bytes());
+        buf.extend_from_slice(&0x0110u16.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&0xffu32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.push(0);
+        buf.extend_from_slice(&(nki_payload.len() as u64).to_le_bytes());
+        buf.extend_from_slice(nki_payload);
+
+        std::fs::write(dir.join("Samples/batch_0.nkx"), &buf).unwrap();
+        let instrument = dir.join("Instruments/patch.nki");
+        std::fs::write(&instrument, b"").unwrap();
+
+        let mut resolver = Resolver::new(&instrument, None).unwrap();
+        let loc = resolver
+            .resolve("../Samples/batch_0.nkx/Samples/tone.ncw")
+            .unwrap()
+            .expect("sample inside monolith-prefixed NKX must resolve");
+        assert_eq!(loc.offset, u64::from(sample_off) + 31);
+        assert_eq!(loc.size, Some(sample_payload.len() as u64));
+        assert!(loc.keystream.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn resolves_case_insensitive_windows_and_foreign_paths_on_linux() {
         let root =
             std::env::temp_dir().join(format!("kontra-samples-linux-{}", std::process::id()));
