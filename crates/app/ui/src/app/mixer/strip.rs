@@ -15,11 +15,11 @@ use morf_kit_overlay::{MenuItem, context_menu, item};
 use super::super::rack::outputs;
 use super::super::{Action, App, OpenFx, db};
 use super::{
-    LED_BOX_W, Layout, ROW_H, centered_row, db_scale_rail, fx_bay, live_db_badge, mode_dots,
-    run_action_menu, secondary_hit, tipped,
+    LED_BOX_W, Layout, METER_MIN_H, ROW_H, STRIP_W, centered_row, db_scale_rail, fx_bay, fx_height,
+    live_db_badge, mode_dots, run_action_menu, secondary_hit, tipped,
 };
 use crate::meter;
-use crate::theme::{CONTROL, MICRO, NOTCH, TEXT, TIGHT, ink, part_color, secondary};
+use crate::theme::{CONTROL, MICRO, NOTCH, SPACE, TEXT, TIGHT, ink, part_color, secondary};
 
 #[derive(Clone, Copy, Default)]
 struct ClipLatch {
@@ -40,12 +40,12 @@ enum StripOp {
     Remove,
 }
 
-enum PanSlot {
+pub(in crate::app) enum PanSlot {
     Editable { id: String, value: f64 },
     Static(&'static str),
 }
 
-enum SmSlot {
+pub(in crate::app) enum SmSlot {
     Toggles {
         solo_id: String,
         mute_id: String,
@@ -57,46 +57,169 @@ enum SmSlot {
     },
 }
 
-struct ModeSlot {
-    id: String,
-    mono: bool,
-    editable: bool,
-    mono_tip: &'static str,
-    stereo_tip: &'static str,
+pub(in crate::app) struct ModeSlot {
+    pub(in crate::app) id: String,
+    pub(in crate::app) mono: bool,
+    pub(in crate::app) editable: bool,
+    pub(in crate::app) mono_tip: &'static str,
+    pub(in crate::app) stereo_tip: &'static str,
 }
 
-struct StripSpec {
-    strip_id: String,
-    title_id: String,
-    vol_id: String,
-    name: String,
-    kind: &'static str,
-    badge: Option<El>,
-    color: Option<Color>,
-    width: f32,
-    full_h: f32,
-    meter_w: f32,
-    fx_h: f32,
-    fader_h: f32,
-    editable: bool,
-    mono: bool,
-    show_db_scale: bool,
-    volume_db: f64,
-    levels: [f32; 2],
-    fx_bay: El,
-    pan: PanSlot,
-    sm: SmSlot,
-    mode: Option<ModeSlot>,
-    route_el: El,
+/// One channel, for [`render_channel_strip`]. Start from [`StripSpec::channel`] outside the mixer.
+pub(in crate::app) struct StripSpec {
+    pub(in crate::app) strip_id: String,
+    pub(in crate::app) title_id: String,
+    pub(in crate::app) vol_id: String,
+    pub(in crate::app) name: String,
+    pub(in crate::app) kind: &'static str,
+    pub(in crate::app) badge: Option<El>,
+    pub(in crate::app) color: Option<Color>,
+    /// `None` where a strip cannot be selected.
+    pub(in crate::app) selected: Option<bool>,
+    pub(in crate::app) width: f32,
+    pub(in crate::app) full_h: f32,
+    pub(in crate::app) meter_w: f32,
+    pub(in crate::app) fx_h: f32,
+    pub(in crate::app) fader_h: f32,
+    pub(in crate::app) editable: bool,
+    pub(in crate::app) mono: bool,
+    pub(in crate::app) show_db_scale: bool,
+    pub(in crate::app) volume_db: f64,
+    /// The metered peaks, linear, 1.0 at 0 dBFS. `None` where nothing meters the channel: the meter
+    /// then rests. Never derive one from a voice count or a fader.
+    pub(in crate::app) levels: Option<[f32; 2]>,
+    pub(in crate::app) fx_bay: El,
+    pub(in crate::app) pan: PanSlot,
+    pub(in crate::app) sm: SmSlot,
+    pub(in crate::app) mode: Option<ModeSlot>,
+    pub(in crate::app) route_el: El,
 }
 
+/// What was done to a strip this frame. The caller applies it.
 #[derive(Default)]
-struct StripEvents {
-    volume: Option<f64>,
-    pan: Option<f64>,
-    solo_hit: bool,
-    mute_hit: bool,
-    mode_hit: bool,
+pub(in crate::app) struct StripEvents {
+    /// A press on the header, which selects the channel.
+    #[allow(
+        dead_code,
+        reason = "Wave 12 lanes 12-1 and 12-2 select with it; the mixer keeps its own selection"
+    )]
+    pub(in crate::app) head_hit: bool,
+    pub(in crate::app) volume: Option<f64>,
+    pub(in crate::app) pan: Option<f64>,
+    pub(in crate::app) solo_hit: bool,
+    pub(in crate::app) mute_hit: bool,
+    pub(in crate::app) mode_hit: bool,
+}
+
+#[allow(
+    dead_code,
+    reason = "Wave 12 lanes 12-1 and 12-2 build their strips with it"
+)]
+impl StripSpec {
+    /// A channel of the mixer's own proportions, `height` high, for a page outside the mixer: `prefix`
+    /// gives its ids (`{prefix}-strip`, `-title`, `-volume`, `-pan`, `-solo`, `-mute`). Set the rest
+    /// with `..StripSpec::channel(..)`; until then it is centred, at 0 dB, unmetered and without effects.
+    pub(in crate::app) fn channel(
+        prefix: &str,
+        name: impl Into<String>,
+        kind: &'static str,
+        height: f32,
+    ) -> Self {
+        let id = |what: &str| format!("{prefix}-{what}");
+        let fx_h = fx_height(FX_SUMMARY_ROWS);
+        let fader_h = (height - ui::STRIP_CHROME - fx_h).max(METER_MIN_H);
+        Self {
+            strip_id: id("strip"),
+            title_id: id("title"),
+            vol_id: id("volume"),
+            name: name.into(),
+            kind,
+            badge: None,
+            color: None,
+            selected: None,
+            width: STRIP_W,
+            full_h: ui::STRIP_CHROME + fx_h + fader_h,
+            meter_w: (STRIP_W - SPACE * 2.0).max(CONTROL),
+            fx_h,
+            fader_h,
+            editable: true,
+            mono: false,
+            show_db_scale: false,
+            volume_db: 0.0,
+            levels: None,
+            fx_bay: row([]),
+            pan: PanSlot::Editable {
+                id: id("pan"),
+                value: 0.0,
+            },
+            sm: SmSlot::Toggles {
+                solo_id: id("solo"),
+                mute_id: id("mute"),
+                solo_tip: "Solo",
+                mute_tip: "Mute",
+                solo: false,
+                mute: false,
+                enabled: true,
+            },
+            mode: None,
+            route_el: row([]),
+        }
+    }
+}
+
+/// The lines [`fx_summary`] has.
+const FX_SUMMARY_ROWS: usize = 3;
+
+/// The effects of a channel by name, each with whether it is bypassed, for [`StripSpec::fx_bay`]. What
+/// does not fit is counted in the last line.
+#[allow(
+    dead_code,
+    reason = "Wave 12 lanes 12-1 and 12-2 fill `StripSpec::fx_bay` with it"
+)]
+pub(in crate::app) fn fx_summary(t: &Tokens, effects: &[(&str, bool)]) -> El {
+    let shown = if effects.len() > FX_SUMMARY_ROWS {
+        FX_SUMMARY_ROWS - 1
+    } else {
+        effects.len()
+    };
+    let line = |s: String, tone| {
+        row![ui::text(t, s, TextSize::Caption, tone)]
+            .align(Align::Center)
+            .pad((TIGHT, 0.0))
+            .h(ROW_H)
+            .shrink(0)
+    };
+    let mut rows: Vec<El> = effects
+        .iter()
+        .take(shown)
+        .map(|&(name, bypassed)| {
+            let tone = if bypassed {
+                TextTone::Secondary
+            } else {
+                TextTone::Primary
+            };
+            line(name.to_owned(), tone).tip(name)
+        })
+        .collect();
+    if effects.len() > shown {
+        rows.push(line(
+            format!("+{} more", effects.len() - shown),
+            TextTone::Secondary,
+        ));
+    }
+    ui::down(t, rows)
+}
+
+/// Where a channel plays, for [`StripSpec::route_el`].
+#[allow(
+    dead_code,
+    reason = "Wave 12 lanes 12-1 and 12-2 fill `StripSpec::route_el` with it"
+)]
+pub(in crate::app) fn output_label(t: &Tokens, output: &str) -> El {
+    strip_chip(t, output, false, true)
+        .grow(1)
+        .min_w(0)
+        .tip(output)
 }
 
 const fn kind_label(kind: StripKind) -> &'static str {
@@ -154,27 +277,31 @@ fn strip_chip(t: &Tokens, text_str: impl Into<String>, lit: bool, mono: bool) ->
     }
 }
 
-fn render_channel_strip(
+/// Whether the mixer's strip `strip_id` is the selected one. A press on its header selects it, and a
+/// second one clears the selection.
+fn mixer_selected(ui: &mut Ui, title_id: &str, strip_id: &str) -> Option<bool> {
+    let hit = activated(ui, title_id);
+    let picked = ui.local::<Option<String>>("mixer-selected-strip");
+    let was = picked.as_deref() == Some(strip_id);
+    if hit {
+        *picked = (!was).then(|| strip_id.to_owned());
+    }
+    Some(was != hit)
+}
+
+/// The one channel strip with its fader, meter, pan and switches, wherever a channel is shown. The
+/// mixer, the effects page and the setup page all draw this; `overlays` takes the live readout.
+pub(in crate::app) fn render_channel_strip(
     ui: &mut Ui,
     t: &Tokens,
     spec: StripSpec,
     overlays: &mut Vec<El>,
 ) -> (El, StripEvents) {
-    let mut ev = StripEvents::default();
-
-    // Clicking the strip header selects this strip (only the selected strip gets a 1px frame).
-    if activated(ui, &spec.title_id) {
-        let sel = ui.local::<Option<String>>("mixer-selected-strip");
-        if sel.as_deref() == Some(spec.strip_id.as_str()) {
-            *sel = None;
-        } else {
-            *sel = Some(spec.strip_id.clone());
-        }
-    }
-    let selected = ui
-        .local::<Option<String>>("mixer-selected-strip")
-        .as_deref()
-        == Some(spec.strip_id.as_str());
+    let mut ev = StripEvents {
+        head_hit: spec.selected.is_some() && activated(ui, &spec.title_id),
+        ..StripEvents::default()
+    };
+    let levels = spec.levels.unwrap_or_default();
 
     let pan_el = match spec.pan {
         PanSlot::Editable { id, value } => {
@@ -215,24 +342,23 @@ fn render_channel_strip(
             *st = ClipLatch::default();
         }
         if spec.mono {
-            if spec.levels[0].max(spec.levels[1]) > 1.0 {
+            if levels[0].max(levels[1]) > 1.0 {
                 *st = ClipLatch {
                     left: true,
                     right: true,
                 };
             }
         } else {
-            st.left |= spec.levels[0] > 1.0;
-            st.right |= spec.levels[1] > 1.0;
+            st.left |= levels[0] > 1.0;
+            st.right |= levels[1] > 1.0;
         }
         *st
     };
     let peaks = if spec.mono {
-        let n = meter::peak_to_norm(f64::from(spec.levels[0].max(spec.levels[1]))) as f32;
+        let n = meter::peak_to_norm(f64::from(levels[0].max(levels[1]))) as f32;
         [n, n]
     } else {
-        spec.levels
-            .map(|p| meter::peak_to_norm(f64::from(p)) as f32)
+        levels.map(|p| meter::peak_to_norm(f64::from(p)) as f32)
     };
     let ticks = [-48.0, -24.0, -12.0, -6.0].map(|d| meter::db_to_norm(d) as f32);
     let mut vol_val = spec.volume_db;
@@ -373,7 +499,7 @@ fn render_channel_strip(
             kind: spec.kind,
             badge: spec.badge,
             color: spec.color,
-            selected: Some(selected),
+            selected: spec.selected,
             effects: (spec.fx_bay, spec.fx_h),
             pan: pan_el,
             fader: fader_slot,
@@ -501,6 +627,7 @@ pub(super) fn master_channel(
         overlays,
         out,
     );
+    let selected = mixer_selected(ui, "mix-master-title", "mix-master");
     let levels = if app.master_level[0] > 0.0 || app.master_level[1] > 0.0 {
         [app.master_level[0] as f32, app.master_level[1] as f32]
     } else {
@@ -518,6 +645,7 @@ pub(super) fn master_channel(
             kind: "Master",
             badge: None,
             color: None,
+            selected,
             width: lay.master_w,
             full_h: lay.full_strip_h(),
             meter_w: lay.master_meter_w,
@@ -527,7 +655,7 @@ pub(super) fn master_channel(
             mono: false,
             show_db_scale: true,
             volume_db: app.master,
-            levels,
+            levels: Some(levels),
             fx_bay,
             pan: PanSlot::Static("L · R"),
             sm: SmSlot::Toggles {
@@ -682,6 +810,7 @@ pub(super) fn part_channel(
 
     let (fx_h, fader_h) = lay.fx_and_fader();
     let [l, r] = p.level.first().copied().unwrap_or_default();
+    let selected = mixer_selected(ui, &title_id, &strip_id);
     let (el, ev) = render_channel_strip(
         ui,
         t,
@@ -693,6 +822,7 @@ pub(super) fn part_channel(
             kind: "Instrument",
             badge,
             color: Some(part_color(n)),
+            selected,
             width: lay.part_w,
             full_h: lay.full_strip_h(),
             meter_w: lay.part_meter_w,
@@ -702,7 +832,7 @@ pub(super) fn part_channel(
             mono: false,
             show_db_scale: false,
             volume_db: p.volume,
-            levels: [l as f32, r as f32],
+            levels: Some([l as f32, r as f32]),
             fx_bay: block(Len::Pct(100.), fx_h).shrink(0),
             pan: PanSlot::Editable {
                 id: pan_id.clone(),
@@ -975,6 +1105,7 @@ fn bus_channel(
             reason.clone(),
         )
     });
+    let selected = mixer_selected(ui, &title_id, &strip_id);
     let (el, ev) = render_channel_strip(
         ui,
         t,
@@ -986,6 +1117,7 @@ fn bus_channel(
             kind: kind_label(strip.kind),
             badge,
             color: Some(part_color(part)),
+            selected,
             width: lay.strip_w,
             full_h: lay.full_strip_h(),
             meter_w: lay.meter_w,
@@ -995,7 +1127,7 @@ fn bus_channel(
             mono: is_mono,
             show_db_scale: false,
             volume_db: f64::from(strip.volume_db),
-            levels: [l as f32, r as f32],
+            levels: Some([l as f32, r as f32]),
             fx_bay,
             pan: PanSlot::Editable {
                 id: pan_id.clone(),
@@ -1256,6 +1388,7 @@ pub(super) fn console_channel(
             .id(route_id.clone())
     };
 
+    let selected = mixer_selected(ui, &title_id, &strip_id);
     let (el, ev) = render_channel_strip(
         ui,
         t,
@@ -1267,6 +1400,7 @@ pub(super) fn console_channel(
             kind: "Channel",
             badge,
             color: None,
+            selected,
             width: lay.strip_w,
             full_h: lay.full_strip_h(),
             meter_w: lay.meter_w,
@@ -1276,7 +1410,7 @@ pub(super) fn console_channel(
             mono: is_mono,
             show_db_scale: false,
             volume_db: f64::from(ch.volume_db),
-            levels: [l as f32, r as f32],
+            levels: Some([l as f32, r as f32]),
             fx_bay,
             pan: PanSlot::Editable {
                 id: pan_id.clone(),
@@ -1440,4 +1574,42 @@ pub(super) fn console_channel(
         }
     }
     el
+}
+
+#[cfg(test)]
+mod tests {
+    use kontra_design::Look;
+    use morf_kit::testing::{Bench, centre};
+
+    use super::*;
+
+    #[test]
+    fn a_strip_outside_the_mixer_reports_its_header_and_never_selects_itself() {
+        let t = Look::GRAPHITE.kit();
+        let mut bench = Bench::new((200.0, 400.0));
+        Look::GRAPHITE.sync(&mut bench.ui);
+        for selected in [Some(false), None] {
+            let mut hits = 0;
+            let mut build = |ui: &mut Ui| {
+                let spec = StripSpec {
+                    selected,
+                    fx_bay: fx_summary(&t, &[("Filter", false), ("Delay", true)]),
+                    route_el: output_label(&t, "Main"),
+                    ..StripSpec::channel("bus-0", "Strings", "Bus", 360.0)
+                };
+                let (el, ev) = render_channel_strip(ui, &t, spec, &mut Vec::new());
+                hits += usize::from(ev.head_hit);
+                row([el]).align(Align::Start)
+            };
+            for _ in 0..2 {
+                bench.frame(Input::default(), &mut build);
+            }
+            assert!((bench.rect("bus-0-strip").h - 360.0).abs() < 0.01);
+            let head = centre(bench.rect("bus-0-title"));
+            bench.click(head, &mut build);
+            assert_eq!(hits, usize::from(selected.is_some()), "{selected:?}");
+            let picked = bench.ui.local::<Option<String>>("mixer-selected-strip");
+            assert_eq!(*picked, None, "the mixer's selection is its own");
+        }
+    }
 }

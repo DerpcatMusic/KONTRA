@@ -73,11 +73,11 @@ a light background the steps go down.
 | `Stage` | 0 | `#111111` | the window ground, the rack surround, the mixer floor |
 | `Well` | +0.023 | `#161616` | inside a panel: curves, waveforms, maps, code, meters, parameters, text fields |
 | `Sidebar` | +0.048 | `#1c1c1c` | browser, structure tree, inspector, the tabs under a part |
-| `Panel` | +0.091 | `#262626` | part header, modules, parameter rails, every mixer strip |
+| `Panel` | +0.091 | `#262626` | part header, modules, parameter rails, every mixer strip, a bar's fill |
 | `Modal` | +0.091 | `#262626` | a dialog's body, under a `Shell` header, over a half-black scrim |
 | `Shell` | +0.115 | `#2c2c2c` | the window's top bar and foot |
 | `Popup` | +0.127 | `#2f2f2f` | menus, lists that open, tips |
-| `Control` | +0.151 | `#353535` | the selected row or tab, an active switch, a main action, a bar's fill |
+| `Control` | +0.151 | `#353535` | the selected row or tab, an active switch, a main action |
 
 A seam is +0.162 and a frame +0.272. The inside of a panel is always deeper than the panel, and no
 plane is black.
@@ -129,13 +129,12 @@ The list is closed. If a value fits none of these, the value is wrong, not the l
    Never under 28 px (`KnobSize`), with one exception: the volume dial in a part's header row.
 2. **Box** (`ui::param`, `ParamKind::Box`). For a value you would *say*: a key, a velocity, a
    sample position, and every time, rate, frequency, pitch and phase. Muted name left, value right
-   in Geist Mono, in a `Well`. It drags up and down; a double click types. Modulation is a
-   line at the foot, in the source's colour. It has no level fill: that would claim that 200 ms is a
+   in Geist Mono, in a `Well`. It drags up and down; a double click types. It has no level fill: that would claim that 200 ms is a
    share of something.
 3. **Bar** (`ui::param`, `ParamKind::Bar`). Only where the filled share means
-   something: level, pan, mix, depth, key tracking. Name left,
-   value right, a `Control` fill in a `Well`; a centre line when it goes both ways; modulation as a 2 px line at
-   the foot, in the source's colour.
+   something: pan, mix, depth, key tracking. Muted name left, value right, a `Panel` fill in a `Well`;
+   a centre line when it goes both ways. A level in decibels is `ParamKind::Level`: it fills from the
+   left edge, because 0 dB is no centre.
 4. **Fader with meter, and pan bar.** Channel strips only (`ui::strip`).
 5. **Canvas** (`CurveSurface`, `SignalPlot`, `mapping_grid_ranged`, `ResponsePlotCanvas`). For two
    linked values. Edit the shape itself; its numbers stand once, in a rail at its left.
@@ -161,6 +160,11 @@ frame.
 **`S M`** (`ui::switch`). Solo, then mute, everywhere. Solo is amber (`Warning`): the rest is silent.
 Mute is red (`Danger`): this is silent. A strip that has neither shows both dim, so no row moves. Any
 other switch is `Plain`: `Control` when on.
+
+**Modulation** (`mod_link`). A modulated box or bar has a round depth badge at its right edge, in the
+source's colour; no strip along its foot. Drag the badge for the depth, click it for the route,
+right-click it to remove the route. Pull a modulator's `+` near a parameter to make a route: only what
+can take it lights up, and the drop snaps to the nearest.
 
 Gestures are the same on all of them: Shift is fine, Alt-click resets, Escape goes back.
 
@@ -188,9 +192,12 @@ reads the thread's look.
 | `across`, `down` | neighbours with one seam between them, none at the ends |
 | `head(t, plane, start, end)` | the header row, one height everywhere |
 | `item` | a list or tree row; a 3 px identity mark, `Control` when selected |
-| `param` (`Box`, `Bar`) | the one parameter control; range, taper, unit and widest text live on the value |
+| `section(t, title, end, body)` | a titled module: a head, a seam, a body on `Panel` |
+| `fields(t, min_col, cells)` | parameter cells that wrap: 4 px between them, 8 px around |
+| `param` (`Box`, `Bar`, `Level`) | the one parameter control; range, taper, unit and widest text live on the value |
 | `rail(t, width, params, canvas)` | a canvas with its numbers at the left; the canvas is always wider |
 | `dial` | the machined knob |
+| `effect_picker` | the searchable list of effects under a `+` |
 | `press`, `switch`, `pick`, `entry` | a button, a switch, a list, a line of text |
 | `text`, `num` | words, and numbers that keep their width |
 | `strip` | the channel strip |

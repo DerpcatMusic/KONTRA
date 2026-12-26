@@ -5,7 +5,7 @@
 //! indicators, `Alt+Click` exclusive solo, and anchored Small FX UI.
 
 mod fx_bay;
-mod strip;
+pub(in crate::app) mod strip;
 
 use kontra_design::ui::{self, Plane, PressTone, STRIP_CHROME, TextSize, TextTone};
 use kontra_design::{

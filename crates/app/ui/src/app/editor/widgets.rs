@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
 use kontra_design::part_color;
+use kontra_design::ui::PickerState;
 use kontra_protocol::edit::{
     EditOp, EditScope, EditorModRoute, EditorPillar, EditorRack, EditorSelection, EditorSnapshot,
 };
@@ -18,6 +19,7 @@ use morf_kit_data::signal_plot::SignalPlotStyle;
 use morf_kit_mod::{ModMode, ModPolarity, ModRouteSample, ModTargetSummary};
 
 use super::super::Action;
+use super::mod_link::ModLinkState;
 
 /// Progressive-disclosure top-level workbench tabs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -113,6 +115,18 @@ impl LfoCurveState {
     }
 }
 
+/// The one modulation object the modulation page shows in full.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[allow(dead_code, reason = "Wave 12 lane 12-3 picks a source by its name")]
+pub(super) enum ModSelection {
+    #[default]
+    None,
+    /// A modulator, by the name its routes carry (`LFO 1`, `Amp Env`).
+    Source(String),
+    /// A route, by its [`EditorModRoute::index`].
+    Route { group: usize, route: usize },
+}
+
 /// Transient UI state owned per part via `ui.local::<WorkbenchUiState>(id)`.
 pub(super) struct WorkbenchUiState {
     pub(super) initialized: bool,
@@ -151,6 +165,12 @@ pub(super) struct WorkbenchUiState {
     pub(super) fx_picker_target: Option<(EditScope, u8)>,
     pub(super) fx_picker_open: bool,
     pub(super) fx_reorder_from: Option<(EditScope, usize)>,
+    /// The searchable `+` list; `fx_picker_target` says which slot it fills.
+    #[allow(dead_code, reason = "Wave 12 lane 12-2 opens it")]
+    pub(super) fx_picker: PickerState,
+    /// The effect of the rack that stands open.
+    #[allow(dead_code, reason = "Wave 12 lane 12-2 reads it")]
+    pub(super) selected_fx_slot: Option<usize>,
 
     // Amp AHDSR interactive CurveSurface
     pub(super) amp_env_surface: CurveSurface,
@@ -162,6 +182,9 @@ pub(super) struct WorkbenchUiState {
     pub(super) mod_add_src_idx: usize,
     pub(super) mod_add_tgt_idx: usize,
     pub(super) mod_selected_route: Option<usize>,
+    pub(super) selected_mod: ModSelection,
+    /// The pull of a modulator onto a parameter, on every page.
+    pub(super) mod_link: ModLinkState,
     pub(super) mod_shaper_surface: CurveSurface,
     pub(super) mod_shaper_model: CurveModel,
     pub(super) mod_shaper_init: bool,
@@ -180,6 +203,9 @@ pub(super) struct WorkbenchUiState {
     pub(super) script_synced_rev: HashMap<u8, u64>,
     pub(super) script_dirty: HashMap<u8, bool>,
     pub(super) script_active_line: HashMap<u8, usize>,
+    /// The line the caret is on, by script slot.
+    #[allow(dead_code, reason = "Wave 12 lane 12-4 reads it")]
+    pub(super) script_cursor_line: HashMap<u8, usize>,
 }
 
 impl Default for WorkbenchUiState {
@@ -217,6 +243,8 @@ impl Default for WorkbenchUiState {
             fx_picker_target: None,
             fx_picker_open: false,
             fx_reorder_from: None,
+            fx_picker: PickerState::default(),
+            selected_fx_slot: None,
             amp_env_surface: CurveSurface::new(amp_state, 0),
             amp_env_model: default_env_curve(),
             amp_env_hash: 0,
@@ -224,6 +252,8 @@ impl Default for WorkbenchUiState {
             mod_add_src_idx: 0,
             mod_add_tgt_idx: 0,
             mod_selected_route: None,
+            selected_mod: ModSelection::None,
+            mod_link: ModLinkState::default(),
             mod_shaper_surface: CurveSurface::new(shaper_state, 0),
             mod_shaper_model: default_shaper_curve(),
             mod_shaper_init: false,
@@ -238,6 +268,7 @@ impl Default for WorkbenchUiState {
             script_synced_rev: HashMap::new(),
             script_dirty: HashMap::new(),
             script_active_line: HashMap::new(),
+            script_cursor_line: HashMap::new(),
         }
     }
 }
@@ -414,6 +445,41 @@ pub(super) fn bus_color(index: usize) -> Color {
     part_color(index)
 }
 
+/// The one spelling of a route's destination, so that two names compare as wholes. A control's short
+/// label (`vol`, `Cutoff`) and the host's own aliases (`Filter 1 Cutoff`) read as the same thing;
+/// anything else is itself in lower case.
+#[must_use]
+pub(super) fn target_key(name: &str) -> String {
+    let name = name.trim().to_ascii_lowercase();
+    let one = match name.as_str() {
+        "vol" => "volume",
+        "tune" => "pitch",
+        "cutoff" | "filtercutoff" | "filter 1 cutoff" => "filter cutoff",
+        "resonance" | "reso" | "filter reso" | "filter 1 reso" => "filter resonance",
+        "attack" | "amp attack" => "attack time",
+        "hold" => "env hold",
+        "decay" | "amp decay" => "decay time",
+        "sustain" => "env sustain",
+        "release" | "amp release" => "release time",
+        "lfo 1 rate" => "lfo rate",
+        _ => return name,
+    };
+    one.to_owned()
+}
+
+/// Every route into `group`'s `target`, bypassed ones too. The names match whole ([`target_key`]), so
+/// `Pan` never takes the routes of `Expansion`.
+pub(super) fn routes_into<'a>(
+    snap: &'a EditorSnapshot,
+    group: usize,
+    target: &str,
+) -> impl Iterator<Item = &'a EditorModRoute> {
+    let key = target_key(target);
+    snap.mod_routes
+        .iter()
+        .filter(move |r| r.group == group && target_key(&r.target) == key)
+}
+
 /// Strongest active modulation route into `group`'s `target_key`.
 #[must_use]
 pub(super) fn strongest_mod_route<'a>(
@@ -421,12 +487,8 @@ pub(super) fn strongest_mod_route<'a>(
     group: usize,
     target_key: &str,
 ) -> Option<&'a EditorModRoute> {
-    let needle = target_key.to_ascii_lowercase();
-    snap.mod_routes
-        .iter()
-        .filter(|r| {
-            r.group == group && !r.bypassed && r.target.to_ascii_lowercase().contains(&needle)
-        })
+    routes_into(snap, group, target_key)
+        .filter(|r| !r.bypassed)
         .max_by(|a, b| a.depth.abs().total_cmp(&b.depth.abs()))
 }
 
@@ -442,11 +504,7 @@ pub(super) fn mod_ring_for_target(
     group: usize,
     target_key: &str,
 ) -> Option<(f32, Color)> {
-    let needle = target_key.to_ascii_lowercase();
-    let samples: Vec<ModRouteSample> = snap
-        .mod_routes
-        .iter()
-        .filter(|r| r.group == group && r.target.to_ascii_lowercase().contains(&needle))
+    let samples: Vec<ModRouteSample> = routes_into(snap, group, target_key)
         .map(|r| ModRouteSample {
             depth: r.depth,
             live_offset: 0.0,
@@ -507,8 +565,13 @@ pub(super) fn format_bytes(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_spoken, leading_number, selected_group, shown_scale};
-    use kontra_protocol::edit::{EditScope, EditorRack, EditorSelection};
+    use super::{
+        is_spoken, leading_number, mod_ring_for_target, selected_group, shown_scale,
+        strongest_mod_route,
+    };
+    use kontra_protocol::edit::{
+        EditScope, EditorModRoute, EditorRack, EditorSelection, EditorSnapshot,
+    };
 
     #[test]
     fn typed_readouts_read_back_in_their_base_unit() {
@@ -551,6 +614,41 @@ mod tests {
         for text in ["-1.2 dB", "78%", "L22", "C", "0.50", "On"] {
             assert!(!is_spoken("Any", text), "{text}");
         }
+    }
+
+    #[test]
+    fn a_target_takes_only_the_routes_that_name_it_whole() {
+        let t = kontra_design::Look::GRAPHITE.kit();
+        let routes = [
+            ("Volume", 0.2),
+            ("Filter 2 Cutoff", 0.9),
+            ("Expansion", 0.8),
+            ("Filter Cutoff", 0.4),
+        ];
+        let snap = EditorSnapshot {
+            mod_routes: routes
+                .into_iter()
+                .enumerate()
+                .map(|(index, (target, depth))| EditorModRoute {
+                    index,
+                    source: "LFO 1".into(),
+                    target: target.into(),
+                    depth,
+                    ..EditorModRoute::default()
+                })
+                .collect(),
+            ..EditorSnapshot::default()
+        };
+        let depth = |key| mod_ring_for_target(&t, &snap, 0, key).map(|(depth, _)| depth);
+        assert_eq!(depth("vol"), Some(0.2), "a short label is the same target");
+        assert_eq!(depth("Cutoff"), Some(0.4), "not the second filter's 0.9");
+        assert_eq!(depth("filter 2 cutoff"), Some(0.9));
+        for other in ["pan", "filter", "", "o"] {
+            assert_eq!(depth(other), None, "{other:?} is part of a name only");
+        }
+        let strongest = strongest_mod_route(&snap, 0, "Cutoff").map(|r| r.index);
+        assert_eq!(strongest, Some(3));
+        assert!(mod_ring_for_target(&t, &snap, 1, "vol").is_none());
     }
 
     #[test]

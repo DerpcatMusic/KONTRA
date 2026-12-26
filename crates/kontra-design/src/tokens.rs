@@ -612,6 +612,47 @@ pub fn stage_color(stage: usize) -> Color {
     Color::oklch(l, c, h)
 }
 
+/// Colours for source code on [`Region::Well`]: calm hues told apart by hue, not by glare. Each reads
+/// at 4.5:1 or more on the well of any look.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SyntaxPalette {
+    /// `on init`, `end on`: the callbacks a script is made of.
+    pub callback: Color,
+    pub keyword: Color,
+    pub builtin: Color,
+    pub variable: Color,
+    pub number: Color,
+    pub string: Color,
+    pub comment: Color,
+}
+
+impl SyntaxPalette {
+    /// The most chroma a code colour has.
+    const CHROMA: f32 = 0.06;
+
+    /// The palette for the well of `t`.
+    #[must_use]
+    pub fn of(t: &morf_kit::Tokens) -> Self {
+        let well = Region::Well.color(t);
+        let dark = well.0.l < LIGHT_STAGE;
+        let tone = |lift: f32, chroma: f32, hue: f32| {
+            let l = if dark { 0.76 + lift } else { 0.44 - lift };
+            readable(Color::oklch(l, chroma, hue), &[well], AA_TEXT + QUANTUM)
+        };
+        let c = Self::CHROMA;
+        // Hues skip 15 to 105, which stand for danger and warnings.
+        Self {
+            callback: tone(0.04, c, 195.0),
+            keyword: tone(0.0, c, 295.0),
+            builtin: tone(0.0, c, 245.0),
+            variable: tone(0.10, 0.0, 0.0),
+            number: tone(0.02, c, 345.0),
+            string: tone(0.0, c, 145.0),
+            comment: tone(-0.16, 0.0, 0.0),
+        }
+    }
+}
+
 #[inline]
 fn srgb_to_lin(c: f32) -> f32 {
     let c = c.clamp(0.0, 1.0);
@@ -838,6 +879,33 @@ mod tests {
         assert!(contrast_ratio(c.hairline, c.surface) < NON_TEXT);
         // A filled button must not outshine the text around it.
         assert!(c.accent.0.l < c.ink.0.l);
+    }
+
+    #[test]
+    fn code_colours_are_calm_distinct_and_readable_on_every_well() {
+        use morf::theme::contrast::contrast_ratio;
+
+        let light = Look {
+            ground: Color::oklch(0.92, 0.0, 0.0),
+            secondary: Color::oklch(0.42, 0.0, 0.0),
+            ..Look::GRAPHITE
+        };
+        let looks = Look::PRESETS.map(|(_, look)| look);
+        for look in looks.into_iter().chain([light, Look::ORIGINAL]) {
+            let t = look.kit();
+            let p = SyntaxPalette::of(&t);
+            let all = [
+                p.callback, p.keyword, p.builtin, p.variable, p.number, p.string, p.comment,
+            ];
+            let well = Region::Well.color(&t);
+            for (i, c) in all.into_iter().enumerate() {
+                assert!(contrast_ratio(c, well) >= AA_TEXT, "{i} {c:?} on {well:?}");
+                assert!(c.0.c <= SyntaxPalette::CHROMA + 1e-3, "{i} is neon: {c:?}");
+                for other in all.into_iter().skip(i + 1) {
+                    assert_ne!(hex(c), hex(other), "two kinds look alike");
+                }
+            }
+        }
     }
 
     #[test]

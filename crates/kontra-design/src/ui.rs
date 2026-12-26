@@ -14,7 +14,9 @@ use morf_kit_entry::EntryOpts;
 use crate::controls::{BoolVal, KNOB_STYLE, KnobSize};
 use crate::icons::{Icon, glyph_in};
 use crate::layout::{Response, activated};
-use crate::tokens::{CONTROL, HAIR, MARK, MUTE, NOTCH, SPACE, TEXT, TIGHT, frame, over_stage};
+use crate::tokens::{CONTROL, HAIR, MARK, MUTE, SPACE, TEXT, TIGHT, frame, over_stage};
+
+pub use crate::menus::{EffectKind, PickerState, effect_picker};
 
 // ---------------------------------------------------------------------------
 // Regions
@@ -37,7 +39,7 @@ pub enum Plane {
     Shell,
     /// Menus, lists that open, tips.
     Popup,
-    /// The selected row or tab, an active switch, a main action, the fill of a bar.
+    /// The selected row or tab, an active switch, a main action.
     Control,
 }
 
@@ -189,6 +191,36 @@ pub fn head(t: &Tokens, plane: Plane, start: El, end: El) -> El {
     region(t, plane, line(t, start, end)).h(CONTROL).shrink(0)
 }
 
+/// A titled block, the one way to build a module: `title` and `end` in a [`head`], a seam, and `body`
+/// on the same [`Plane::Panel`]. `body` is usually [`fields`], a [`rail`] or a list.
+#[must_use]
+pub fn section(t: &Tokens, title: &str, end: El, body: El) -> El {
+    let title = text(t, title, TextSize::Body, TextTone::Primary);
+    region(
+        t,
+        Plane::Panel,
+        down(t, [head(t, Plane::Panel, title, end), body]),
+    )
+}
+
+/// Parameter cells on [`Plane::Panel`], with [`TIGHT`] between them and [`SPACE`] around them, so that
+/// the panel shows between the wells.
+///
+/// Each cell is at least `min_col` wide, less only where the whole block is narrower. The cells of a
+/// line share its width equally; what does not fit starts the next line.
+#[must_use]
+pub fn fields(t: &Tokens, min_col: f32, cells: Vec<El>) -> El {
+    let cells = cells
+        .into_iter()
+        .map(|cell| cell.grow(1.0).shrink(1.0).basis(min_col).min_w(0));
+    // The kit's `cells` owns the gutter: its `pair` rhythm is TIGHT in KONTRA's tokens.
+    region(
+        t,
+        Plane::Panel,
+        container::cells(t, cells).wrap().pad(SPACE),
+    )
+}
+
 fn line(t: &Tokens, start: El, end: El) -> El {
     // The start has all the room the end leaves; a spacer beside it would take half of that.
     let start = row([start.min_w(0)])
@@ -283,8 +315,12 @@ pub fn num(t: &Tokens, s: impl Into<String>, widest: &str) -> El {
 pub enum ParamKind {
     /// A value one would say: a time, a frequency, a pitch, a key. It has no fill.
     Box,
-    /// A share of a whole: level, pan, mix, depth. The fill is the share.
+    /// A share of a whole: pan, mix, depth. The fill is the share, from the centre where the range
+    /// has two signs.
     Bar,
+    /// A level in decibels. It fills from the left edge although its range runs from below zero to
+    /// above it: 0 dB is no centre.
+    Level,
 }
 
 /// The value's full name, where its label is only a letter.
@@ -302,32 +338,42 @@ fn full_name(v: &impl Value) -> String {
 ///
 /// Range, taper, unit, parsing and [`Value::widest_text`] belong to `v`, usually a
 /// [`morf_kit::ScalarValue`]. A rail labels it `A` and describes it as `Attack`: the description is
-/// then its tip and its spoken name. `reach` is modulation, drawn along the foot in its source's
-/// colour.
+/// then its tip and its spoken name. The name is always secondary and the value primary.
+///
+/// `_reach` paints nothing: a modulated parameter has a depth badge at its right, which the editor's
+/// `mod_link::target` adds. The argument stays until every caller has moved there.
 pub fn param<V: Value>(
     ui: &mut Ui,
     t: &Tokens,
     kind: ParamKind,
     v: &mut V,
-    reach: Option<ModReach>,
+    _reach: Option<ModReach>,
 ) -> Response<bool> {
     let name = full_name(v);
     let short = v.label() != name;
+    let said = A11y::new(name.as_str(), "slider");
     let (changed, el) = match kind {
-        ParamKind::Bar => {
+        ParamKind::Bar | ParamKind::Level => {
             // The kit fills a neutral bar a step over its overlay.
-            let (fill, well) = (Plane::Control.color(t).0.l, t.color.well.0.l);
+            let (fill, well) = (Plane::Panel.color(t).0.l, t.color.well.0.l);
             let under = if well < 0.5 { -BAR_STEP } else { BAR_STEP };
-            let t = with_overlay(t, fill + under);
+            let face = with_overlay(t, fill + under);
+            // The kit writes a bar's name in the ink of its value, so the name is written here.
+            let label = v.label().into_owned();
+            let widest = v.widest_text().map(std::borrow::Cow::into_owned);
             let mut bar = bar_slider(&mut *v)
                 .spread()
+                .label("")
                 .accent(Tone::Dim)
                 .auto_reserve();
-            if let Some(reach) = reach {
-                bar = bar.modulated(reach);
+            if kind == ParamKind::Level {
+                bar = bar.bipolar(false);
             }
-            let r = bar.show(ui, &t);
-            (r.changed, r.el)
+            let r = bar.show(ui, &face);
+            let written = bar_name(t, &label, &widest.unwrap_or_else(|| v.text()));
+            let bar = r.el.radius(0).control(said.value(v.text()));
+            let bar = bar.when(short, |e| e.tip(name.as_str()));
+            (r.changed, stack([bar.w(Len::Fill), written]))
         }
         ParamKind::Box => {
             // The kit marks the level with a line this wide, and its caret too: keep only the caret.
@@ -341,14 +387,9 @@ pub fn param<V: Value>(
                 .inline_edit()
                 .auto_reserve()
                 .show(ui, &t);
-            (r.changed, r.el)
+            let el = r.el.radius(0).control(said.value(v.text()));
+            (r.changed, el.when(short, |e| e.tip(name.as_str())))
         }
-    };
-    let said = A11y::new(name.as_str(), "slider").value(v.text());
-    let el = el.radius(0).control(said).when(short, |e| e.tip(name));
-    let el = match (kind, reach) {
-        (ParamKind::Box, Some(reach)) => with_foot(t, el, reach),
-        _ => el,
     };
     Response {
         changed,
@@ -359,25 +400,23 @@ pub fn param<V: Value>(
 /// How far over its overlay the kit fills a neutral bar.
 const BAR_STEP: f32 = 0.035;
 
-/// `el` with the reach of its modulation along its lower edge.
-fn with_foot(t: &Tokens, el: El, reach: ModReach) -> El {
-    let Some((lo, hi)) = reach.bounds() else {
-        return el;
-    };
-    let color = reach
-        .color
-        .unwrap_or_else(|| t.tone(reach.tone.unwrap_or(t.chrome.mod_tone)));
-    let share = |n: f32| row([]).flex(n);
-    let foot = row([share(lo), plate(color, []).flex(hi - lo), share(1.0 - hi)])
-        .align(Align::Stretch)
-        .h(NOTCH);
-    stack([
-        el.w(Len::Fill),
-        col([spacer(), foot])
-            .align(Align::Stretch)
-            .full()
-            .pass_through(),
-    ])
+/// The name of a bar, over it and clear of the room its value keeps.
+fn bar_name(t: &Tokens, name: &str, widest: &str) -> El {
+    // As large as the kit writes the name of a box.
+    let name = morf_kit::ink_text(t, name, Type::Caption, Face::Body, t.tone(Tone::Dim))
+        .lines(1)
+        .min_w(0);
+    let value = morf_kit::ink_text(t, "", Type::Label, Face::Mono, t.tone(Tone::Ink))
+        .lines(1)
+        .reserve(widest)
+        .shrink(0);
+    container::cells(
+        t,
+        [row([name]).align(Align::Center).flex(1.0).min_w(0), value],
+    )
+    .pad((t.space.s, 0.0))
+    .full()
+    .pass_through()
 }
 
 /// The machined knob, for the few values a view is about. The readout stands above, the name below.
@@ -981,7 +1020,7 @@ mod tests {
     #[test]
     fn a_param_lies_in_a_well_and_moves_through_its_own_taper() {
         let t = Look::GRAPHITE.kit();
-        for kind in [ParamKind::Box, ParamKind::Bar] {
+        for kind in [ParamKind::Box, ParamKind::Bar, ParamKind::Level] {
             let mut bench = bench((160.0, 40.0), Look::GRAPHITE);
             let mut hz = 632.0;
             let mut edits = 0;
@@ -1002,8 +1041,8 @@ mod tests {
             let well = Plane::Well.color(&t).to_srgb_rgba8();
             let resting = |x: f32| pixel(&px, r.x + r.w * x, r.y + 2.0);
             assert!(close(resting(0.7), well), "{kind:?}");
-            if kind == ParamKind::Bar {
-                let fill = Plane::Control.color(&t).to_srgb_rgba8();
+            if kind != ParamKind::Box {
+                let fill = Plane::Panel.color(&t).to_srgb_rgba8();
                 assert!(close(resting(0.2), fill), "{:?}", resting(0.2));
             }
             let from = centre(r);
@@ -1049,5 +1088,139 @@ mod tests {
         let middle = list.y + list.h * 0.5;
         let shown = [0.5, 1.5].map(|dx| pixel(&px, list.x + list.w - dx, middle));
         assert!(close(shown[0], edge) && close(shown[1], face), "{shown:?}");
+    }
+
+    /// A `-60..=+12 dB` bar at `at` dB, `0.9` of the way down where no text stands.
+    fn level_bar(kind: ParamKind, at: f64, reach: Option<ModReach>) -> (Bench, Rect) {
+        let t = Look::GRAPHITE.kit();
+        let mut bench = bench((200.0, 40.0), Look::GRAPHITE);
+        let mut db = at;
+        show(&mut bench, &mut |ui| {
+            let mut v = ScalarValue::new("vol", &mut db, -60.0..=12.0)
+                .label("Volume")
+                .unit(" dB")
+                .widest_text("-60.0 dB");
+            let el = param(ui, &t, kind, &mut v, reach).el;
+            region(&t, Plane::Stage, el).w(200.0).h(40.0)
+        });
+        let r = bench.rect("vol");
+        (bench, r)
+    }
+
+    #[test]
+    fn a_level_fills_from_the_left_edge_up_to_its_value() {
+        let t = Look::GRAPHITE.kit();
+        let [fill, well] = [Plane::Panel, Plane::Well].map(|p| p.color(&t).to_srgb_rgba8());
+        for db in [-42.0, -24.0, 0.0, 6.0] {
+            let (mut bench, r) = level_bar(ParamKind::Level, db, None);
+            let px = bench.render(1.0);
+            let norm = ((db + 60.0) / 72.0) as f32;
+            let at = |x: f32| pixel(&px, r.x + r.w * x, r.y + 1.5);
+            for x in [0.02, norm * 0.5, norm - 0.03] {
+                assert!(close(at(x), fill), "{db} dB at {x}: {:?}", at(x));
+            }
+            assert!(close(at(norm + 0.03), well), "{db} dB ends at its value");
+        }
+    }
+
+    #[test]
+    fn a_modulated_param_paints_no_strip_along_its_foot() {
+        let reach = ModReach::new(0.1, 0.9).with_color(part_color(0));
+        for kind in [ParamKind::Bar, ParamKind::Level, ParamKind::Box] {
+            let (mut plain, _) = level_bar(kind, -12.0, None);
+            let (mut modulated, r) = level_bar(kind, -12.0, Some(reach));
+            let (a, b) = (plain.render(1.0), modulated.render(1.0));
+            for x in 0..r.w as usize {
+                let foot = |px| pixel(px, r.x + x as f32, r.y + r.h - 1.0);
+                assert_eq!(foot(&a), foot(&b), "{kind:?} at {x}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_bar_and_a_box_name_themselves_in_the_same_secondary_tone() {
+        let t = Look::GRAPHITE.kit();
+        // The lightest pixel left of the value: the core of the name's strokes.
+        let name_ink = |kind| {
+            let (mut bench, r) = level_bar(kind, -60.0, None);
+            let px = bench.render(4.0);
+            let lightest = |x0: f32, x1: f32| {
+                let steps = |a: f32, b: f32| (a as usize..b as usize).map(|i| i as f32);
+                steps((r.y + 2.0) * 4.0, (r.y + r.h - 2.0) * 4.0)
+                    .flat_map(|y| steps(x0 * 4.0, x1 * 4.0).map(move |x| (x, y)))
+                    .map(|(x, y)| pixel(&px, x, y)[0])
+                    .max()
+                    .unwrap_or_default()
+            };
+            (
+                lightest(r.x, r.x + 60.0),
+                lightest(r.x + r.w - 60.0, r.x + r.w),
+            )
+        };
+        let dim = t.tone(Tone::Dim).to_srgb_rgba8()[0];
+        for kind in [ParamKind::Bar, ParamKind::Level, ParamKind::Box] {
+            let (name, value) = name_ink(kind);
+            assert!(name.abs_diff(dim) <= 4, "{kind:?}: {name} is not {dim}");
+            assert!(
+                value > name + 20,
+                "{kind:?}: the value {value} leads {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn fields_keep_tight_gutters_and_a_space_around_and_wrap_by_their_least_width() {
+        let t = Look::GRAPHITE.kit();
+        let (count, least) = (5, CONTROL * 5.0);
+        for width in [160.0, 300.0, 420.0, 900.0] {
+            let mut bench = bench((width, 300.0), Look::GRAPHITE);
+            show(&mut bench, &mut |_| {
+                let cells = (0..count)
+                    .map(|i| region(&t, Plane::Well, row([]).h(CONTROL)).id(format!("c{i}")))
+                    .collect();
+                col([fields(&t, least, cells).w(width).id("fields")])
+            });
+            let outer = bench.rect("fields");
+            let cells: Vec<_> = (0..count).map(|i| bench.rect(&format!("c{i}"))).collect();
+            assert_eq!((cells[0].x, cells[0].y), (outer.x + SPACE, outer.y + SPACE));
+            let last = cells[count - 1];
+            assert!((last.y + last.h + SPACE - outer.y - outer.h).abs() < 0.01);
+            for pair in cells.windows(2) {
+                let (a, b) = (pair[0], pair[1]);
+                if a.y == b.y {
+                    assert!(
+                        (b.x - a.x - a.w - TIGHT).abs() < 0.01,
+                        "{width}: {a:?} {b:?}"
+                    );
+                } else {
+                    assert!(
+                        (b.y - a.y - a.h - TIGHT).abs() < 0.01,
+                        "{width}: {a:?} {b:?}"
+                    );
+                    let right = outer.x + outer.w - SPACE;
+                    assert!(
+                        (a.x + a.w - right).abs() < 0.01,
+                        "a full line fills the panel"
+                    );
+                }
+            }
+            let room = width - SPACE * 2.0;
+            for c in &cells {
+                assert!(c.w >= least.min(room) - 0.01, "{width}: {c:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_section_is_a_head_a_seam_and_its_body() {
+        let t = Look::GRAPHITE.kit();
+        let mut bench = bench((200.0, 100.0), Look::GRAPHITE);
+        show(&mut bench, &mut |_| {
+            let body = row([]).h(CONTROL).id("body");
+            section(&t, "Amplifier", row([]).w(TEXT).id("end"), body).w(200.0)
+        });
+        let (body, end) = (bench.rect("body"), bench.rect("end"));
+        assert!((body.y - CONTROL - HAIR).abs() < 1e-3, "{body:?}");
+        assert!((end.x + end.w - (200.0 - SPACE)).abs() < 1e-3, "{end:?}");
     }
 }
