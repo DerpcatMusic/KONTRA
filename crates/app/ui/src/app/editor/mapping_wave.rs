@@ -1,12 +1,22 @@
-//! Mapping and lane editing: flush square panes on exact `kontra_design::ui::Plane` surfaces.
+//! Mapping and sample/waveform editing: clear spatial split on exact `kontra_design::ui::Plane`
+//! surfaces following Falcon / Ableton Sampler / Kontakt clarity.
 //!
-//! - Toolbar: `Mapping | Lanes`, key zoom (or fold all lanes), zero-crossing `Snap`, `+ Zone`, and
-//!   `Auto-Map` on `Plane::Panel`.
-//! - `Mapping`: Key×Velocity grid with a 1:1 piano beneath it, then the selected zone's waveform
-//!   with loop, crossfade and slice markers — both recessed on `Plane::Well` (`#161616`).
-//! - `Lanes`: one waveform lane per zone on a shared time ruler and `PanZoom`.
-//! - Inspector: zone & loop coordinates on `Plane::Sidebar` (`#1c1c1c`) using `ParamKind::Box` for
-//!   spoken coordinates and `ParamKind::Bar` for Vol/Pan/Slice shares, then the zone list.
+//! - Toolbar (`Plane::Panel`): `Mapping | Lanes`, key zoom (or fold/unfold lanes), zero-crossing
+//!   `Snap`, and `Auto-Map`.
+//! - Top row — **Zone Mapping**:
+//!   - Left: 2D Key×Velocity mapping grid + 1:1 aligned octave piano on recessed `Plane::Well`
+//!     (or per-zone stacked DAW lanes in `Lanes` mode).
+//!   - Right (`Plane::Sidebar`): explicit scope header (`Zone X of N · <sample>`,
+//!     `N Zones Selected (batch edit)`, or `No Zone Selected`), breathable `ui::fields` grid with
+//!     ONLY Zone Mapping parameters (`Vol` as left-to-right `ParamKind::Level`, `Pan`, `Tune`,
+//!     `Root`, `Key lo/hi`, `Vel lo/hi`, `Fade key/vel in/out`), and scrollable `Zones in Group`
+//!     list with single `[Sample path] [+ Zone]` entry.
+//! - Bottom row — **Waveform & Sample Editor** (full width):
+//!   - Sample Header Bar (`Plane::Panel`): `Sample · <filename>`, sample length metadata, Loop
+//!     Mode segmented selector (`Off | Fwd | Ping | 1-Shot`), `Rev` toggle, and slice actions.
+//!   - Recessed Waveform Canvas (`Plane::Well`): interactive start/end/loop handles & zoom/pan.
+//!   - Sample / Loop Footer Bar (`ui::fields` on `Plane::Panel`): `Start`, `End`, `Loop start`,
+//!     `Loop end`, `Xfade`, and `Slice %`, visually attached directly beneath the waveform.
 //! - Auto-Map preview: floating `Plane::Modal` + `ui::framed` over a 50% scrim.
 
 use std::collections::HashSet;
@@ -117,6 +127,8 @@ struct MappingWaveLocal {
     map_drag: Option<MapDragSession>,
     wave_drag: Option<WaveDragSession>,
     collapsed_lanes: HashSet<usize>,
+    selected_zones: HashSet<usize>,
+    selected_zones_group: Option<usize>,
     piano_playing: Option<u8>,
 }
 
@@ -124,11 +136,13 @@ impl Default for MappingWaveLocal {
     fn default() -> Self {
         Self {
             mode: ViewMode::Mapping,
-            inspector_split: 0.7,
+            inspector_split: 0.66,
             map_zoom_mode: 0,
             map_drag: None,
             wave_drag: None,
             collapsed_lanes: HashSet::new(),
+            selected_zones: HashSet::new(),
+            selected_zones_group: None,
             piano_playing: None,
         }
     }
@@ -199,6 +213,45 @@ fn format_vol_short(v: f64) -> String {
     format!("{v:+.1}")
 }
 
+fn format_sample_meta(frames: u32) -> String {
+    if frames <= 1 {
+        return String::new();
+    }
+    let secs = f64::from(frames) / 48_000.0;
+    if secs >= 1.0 {
+        format!("{frames} smpl · {secs:.2} s")
+    } else {
+        format!("{frames} smpl · {:.0} ms", secs * 1000.0)
+    }
+}
+
+fn select_zone_click(
+    ui: &Ui,
+    part_u8: u8,
+    grp: usize,
+    zone_index: usize,
+    selection: &mut EditorSelection,
+    local: &mut MappingWaveLocal,
+) {
+    let mods = ui.mods();
+    let multi = mods.ctrl || mods.meta || mods.shift;
+    if multi {
+        if local.selected_zones.contains(&zone_index) && local.selected_zones.len() > 1 {
+            local.selected_zones.remove(&zone_index);
+        } else {
+            local.selected_zones.insert(zone_index);
+        }
+    } else {
+        local.selected_zones.clear();
+        local.selected_zones.insert(zone_index);
+    }
+    selection.scope = EditScope::Zone {
+        part: part_u8,
+        group: grp,
+        zone: zone_index,
+    };
+}
+
 #[allow(clippy::too_many_lines)]
 pub(super) fn view(
     ui: &mut Ui,
@@ -239,6 +292,22 @@ pub(super) fn view(
     // Pull per-part local workbench view state out so `&mut Ui` stays freely borrowable.
     let local_id = Id::from(format!("ed-{part}-mw-local"));
     let mut local = std::mem::take(ui.local::<MappingWaveLocal>(local_id));
+
+    // Keep multi-select set coherent with the active group & primary selection.
+    if local.selected_zones_group != Some(grp) {
+        local.selected_zones.clear();
+        local.selected_zones_group = Some(grp);
+    }
+    local
+        .selected_zones
+        .retain(|zi| group_zones.iter().any(|z| z.index == *zi));
+    if let Some(zi) = selected_zone_idx {
+        if local.selected_zones.is_empty() {
+            local.selected_zones.insert(zi);
+        }
+    } else {
+        local.selected_zones.clear();
+    }
 
     // --- Inbound OS File Drop on Mapping Grid ---
     let drop_id = format!("ed-{part}-map-grid");
@@ -307,18 +376,6 @@ pub(super) fn view(
         true,
     );
     let snap_toggled = snap_r.changed;
-
-    let add_zone_top = press(
-        ui,
-        t,
-        format!("ed-{part}-mw-add-zone"),
-        None,
-        "+ Zone",
-        PressTone::Quiet,
-    );
-    if add_zone_top.changed {
-        try_add_zone(ui, &path_entry_id, part, grp, group_zones.len(), state, out);
-    }
 
     let automap_r = press(
         ui,
@@ -404,7 +461,7 @@ pub(super) fn view(
             ],
         )
         .align(Align::Center),
-        strip_nowrap(t, [add_zone_top.el, automap_r.el]).align(Align::Center),
+        automap_r.el,
     );
 
     // --- 2. Optional Auto-Map preview modal (`Plane::Modal` + `ui::framed` over scrim) ---
@@ -414,9 +471,41 @@ pub(super) fn view(
         // `Map` and `Cancel` close it: leave this frame's layout without it.
         .filter(|_| state.automap_open);
 
+    // --- 3. Spatial Height Split: Top Row (Zone Mapping) vs Bottom Row (Sample & Waveform) ---
     let stage_h = stage_height(ui, part);
+    let show_waveform_canvas = local.mode == ViewMode::Mapping && selected_zone.is_some();
+    let wave_h = (stage_h * 0.17).clamp(CONTROL * 3.2, CONTROL * 4.5);
+    let has_slices = selected_zone.is_some_and(|z| !z.slices.is_empty());
+    let bottom_chrome_est = if selected_zone.is_some() {
+        let hdr = CONTROL + HAIR * 2.0;
+        let chips = if has_slices {
+            CONTROL + TIGHT * 2.0 + HAIR
+        } else {
+            0.0
+        };
+        let footer = CONTROL + SPACE * 2.0 + HAIR;
+        hdr + chips + footer
+    } else {
+        CONTROL + HAIR
+    };
+    let measured_non_wave = selected_zone.and_then(|z| {
+        let head_r = ui.rect(format!("ed-{part}-sample-head"))?;
+        let foot_r = ui.rect(format!("ed-{part}-sample-fields"))?;
+        let total = (foot_r.y + foot_r.h - head_r.y).max(CONTROL);
+        let prev_wave = ui
+            .rect(format!("ed-{part}-wave-plot-{}", z.index))
+            .map_or(0.0, |w| w.h);
+        Some((total - prev_wave).max(CONTROL))
+    });
+    let bottom_h = if selected_zone.is_some() {
+        measured_non_wave.unwrap_or(bottom_chrome_est)
+            + if show_waveform_canvas { wave_h } else { 0.0 }
+    } else {
+        CONTROL + HAIR
+    };
+    let top_h = (stage_h - bottom_h - HAIR * 2.0 - TIGHT).max(CONTROL * 12.5);
 
-    // --- 3. Stage | Inspector (`Plane::Sidebar`) ---
+    // --- 4. Top Row: 2D Mapping Grid (Left) | Zone Mapping Inspector (Right) ---
     let split_body_id = format!("ed-{part}-mw-split-body");
     let body_w = ui.rect(&split_body_id).map_or(880.0, |r| r.w.max(360.0));
     let (_, split_handle) = splitter(
@@ -425,7 +514,7 @@ pub(super) fn view(
         &format!("ed-{part}-mw-split"),
         &mut local.inspector_split,
         body_w,
-        0.24,
+        0.26,
         true,
     );
 
@@ -443,9 +532,8 @@ pub(super) fn view(
             selected_zone,
             (view_lo, view_hi),
             &keyswitches,
-            stage_h,
+            top_h,
             selection,
-            state,
             &mut local,
             out,
         ),
@@ -460,7 +548,7 @@ pub(super) fn view(
             (view_lo, view_hi),
             &keyswitches,
             &ctx_state_key,
-            stage_h,
+            top_h,
             selection,
             state,
             &mut local,
@@ -468,7 +556,7 @@ pub(super) fn view(
         ),
     };
 
-    let right_inspector = build_right_inspector(
+    let right_inspector = build_zone_mapping_inspector(
         ui,
         t,
         part,
@@ -478,10 +566,25 @@ pub(super) fn view(
         &ctx_state_key,
         &group_zones,
         selected_zone,
-        snap_toggled,
-        stage_h,
+        top_h,
         selection,
         state,
+        &mut local,
+        out,
+    );
+
+    // --- 5. Bottom Row: Full-Width Sample & Waveform Editor (`Plane::Panel` + `Plane::Well`) ---
+    let sample_editor = build_sample_waveform_editor(
+        ui,
+        t,
+        part,
+        grp,
+        selected_zone,
+        show_waveform_canvas,
+        wave_h,
+        snap_toggled,
+        state,
+        &mut local,
         out,
     );
 
@@ -491,19 +594,26 @@ pub(super) fn view(
     let center_pane = center_view.grow(1.0).min_w(0);
     let right_pane = region(t, Plane::Sidebar, right_inspector)
         .w(Len::Pct(
-            ((1.0 - local.inspector_split) * 100.0).clamp(24.0, 44.0),
+            ((1.0 - local.inspector_split) * 100.0).clamp(28.0, 44.0),
         ))
-        .min_w(CONTROL * 11.0)
+        .min_w(CONTROL * 11.5)
+        .h(top_h)
         .shrink(0);
 
     let split_body = row![center_pane, split_handle, right_pane]
         .align(Align::Stretch)
+        .h(top_h)
+        .shrink(0)
         .id(&split_body_id);
 
     // Persist local workbench state back into `ui.local`.
     *ui.local::<MappingWaveLocal>(local_id) = local;
 
-    let base = region(t, Plane::Stage, down(t, [toolbar, split_body]));
+    let base = region(
+        t,
+        Plane::Stage,
+        down(t, [toolbar, split_body, sample_editor]),
+    );
 
     let mut layers: Vec<El> = vec![base];
     if let Some(modal) = automap_el_opt {
@@ -619,28 +729,24 @@ fn build_mapping_stage(
     selected_zone: Option<&EditorZone>,
     (view_lo, view_hi): (u8, u8),
     keyswitches: &[KeyswitchInfo],
-    stage_h: f32,
+    top_h: f32,
     selection: &mut EditorSelection,
-    state: &mut WorkbenchUiState,
     local: &mut MappingWaveLocal,
     out: &mut Vec<Action>,
 ) -> El {
     let selected_idx = selected_zone.map(|z| z.index);
     let key_span = f32::from(view_hi.saturating_sub(view_lo) + 1).max(1.0);
     let piano_h = CONTROL * 2.0;
-    let wave_h = (stage_h * 0.22).clamp(CONTROL * 3.5, CONTROL * 7.0);
-    let slice_rows_count =
-        selected_zone.map_or(0.0, |z| if z.slices.is_empty() { 1.0 } else { 2.0 });
-    let grid_h =
-        (stage_h - t.size.line - piano_h - wave_h - slice_rows_count * (CONTROL + HAIR) - TIGHT)
-            .max(CONTROL * 6.0);
+    let grid_h = (top_h - t.size.line - piano_h).max(CONTROL * 6.5);
 
     // 1. Interactive 2D Key × Velocity Grid (`kontra_design::mapping_grid_ranged`)
     let zone_boxes: Vec<(ZoneBox, Color)> = zones
         .iter()
         .map(|z| {
             let tint = t.tone(if z.purged { Tone::Dim } else { Tone::Accent });
-            let tint = if Some(z.index) == selected_idx {
+            let is_selected =
+                Some(z.index) == selected_idx || local.selected_zones.contains(&z.index);
+            let tint = if is_selected {
                 tint
             } else {
                 tint.mix(Plane::Well.color(t), 0.4)
@@ -667,11 +773,7 @@ fn build_mapping_stage(
         grid_h,
     );
     if let Some(hit) = clicked_zone {
-        selection.scope = EditScope::Zone {
-            part: part_u8,
-            group: grp,
-            zone: hit,
-        };
+        select_zone_click(ui, part_u8, grp, hit, selection, local);
     }
 
     // Live drag-to-resize (edges) or reposition (body) zones directly on the Mapping Grid.
@@ -692,6 +794,10 @@ fn build_mapping_stage(
                 && let Some((z, mode)) =
                     hit_test_map_zone(zones, selected_idx, (view_lo, view_hi), rect, ptr, edge_px)
             {
+                if !(ui.mods().ctrl || ui.mods().meta || ui.mods().shift) {
+                    local.selected_zones.clear();
+                    local.selected_zones.insert(z.index);
+                }
                 selection.scope = EditScope::Zone {
                     part: part_u8,
                     group: grp,
@@ -913,7 +1019,7 @@ fn build_mapping_stage(
         part_u8,
         grp,
         selection,
-        &mut local.piano_playing,
+        local,
         piano_h,
     );
 
@@ -923,9 +1029,9 @@ fn build_mapping_stage(
         .map(|v| (1.0 - f32::from(v) / 127.0, v.to_string()))
         .collect();
     let vel_col = col![
-        spacer().h(t.size.line),
-        axis(t, vel_ticks, true).h(grid_h),
-        spacer().h(piano_h),
+        row![].h(t.size.line).shrink(0),
+        axis(t, vel_ticks, true).h(grid_h).shrink(0),
+        row![].h(piano_h).shrink(0),
     ]
     .align(Align::End)
     .shrink(0);
@@ -935,18 +1041,11 @@ fn build_mapping_stage(
         .grow(1.0)
         .min_w(0);
 
-    // Both the Mapping Grid and the Waveform Editor sit in exact recessed `Plane::Well` (`#161616`).
-    let mut items = vec![region(
+    region(
         t,
         Plane::Well,
         row![vel_col, aligned_map_col].align(Align::Start),
-    )];
-    if let Some(zone) = selected_zone {
-        items.extend(build_pinned_waveform_strip(
-            ui, t, part, grp, zone, wave_h, state, local, out,
-        ));
-    }
-    down(t, items)
+    )
 }
 
 /// Hit-tests `local_ptr` against mapped zones in `rect` (preferring `selected_idx`), classifying
@@ -1018,7 +1117,7 @@ fn build_aligned_piano(
     part_u8: u8,
     grp: usize,
     selection: &mut EditorSelection,
-    piano_playing: &mut Option<u8>,
+    local: &mut MappingWaveLocal,
     height: f32,
 ) -> El {
     let mut spans: Vec<(Vec<(u8, u8)>, Color)> = Vec::new();
@@ -1054,7 +1153,7 @@ fn build_aligned_piano(
     }
 
     let mut held = Vec::new();
-    if let Some(n) = *piano_playing {
+    if let Some(n) = local.piano_playing {
         held.push(n);
     }
 
@@ -1067,9 +1166,11 @@ fn build_aligned_piano(
         ..Keys::default()
     };
 
-    let resp = keyboard(ui, id, &keys, piano_playing, height);
+    let resp = keyboard(ui, id, &keys, &mut local.piano_playing, height);
     for (note, down) in resp.changed {
         if down && let Some(hit) = zones.iter().find(|z| note >= z.key_lo && note <= z.key_hi) {
+            local.selected_zones.clear();
+            local.selected_zones.insert(hit.index);
             selection.scope = EditScope::Zone {
                 part: part_u8,
                 group: grp,
@@ -1080,40 +1181,344 @@ fn build_aligned_piano(
     resp.el.h(height).shrink(0)
 }
 
-/// The selected zone's rows under the map: name and slice actions, waveform (`Plane::Well`), slice list.
-#[allow(clippy::too_many_arguments)]
-fn build_pinned_waveform_strip(
+/// Full-width bottom **Waveform & Sample Editor** (`Plane::Panel` header + recessed `Plane::Well`
+/// waveform + `ui::fields` Sample / Loop / Slice footer).
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn build_sample_waveform_editor(
     ui: &mut Ui,
     t: &Tokens,
     part: usize,
     grp: usize,
-    zone: &EditorZone,
+    selected_zone: Option<&EditorZone>,
+    show_canvas: bool,
     plot_h: f32,
+    snap_toggled: bool,
     state: &mut WorkbenchUiState,
     local: &mut MappingWaveLocal,
     out: &mut Vec<Action>,
-) -> Vec<El> {
-    let plot_id = format!("ed-{part}-wave-plot-{}", zone.index);
-    let pan_zoom = PanZoom::timeline(PanSpan::UNIT).min_span(0.02);
-    let _ = Cx::new(ui).run(plot_id.as_str(), &pan_zoom, &mut state.wave_view);
+) -> El {
+    let Some(zone) = selected_zone else {
+        return ui::head(
+            t,
+            Plane::Panel,
+            text(
+                t,
+                "Sample · No zone selected",
+                TextSize::Caption,
+                TextTone::Secondary,
+            ),
+            row![],
+        )
+        .id(format!("ed-{part}-sample-head"));
+    };
 
-    let view_range = wave_window(state);
-    let active_handle = drive_wave_handle_drag(
-        ui, t, part, grp, &plot_id, zone, view_range, state, local, out,
-    );
+    let z = zone.index;
+    let frames = zone.end.max(zone.loop_end).max(1);
+    let frames_f = f64::from(frames);
 
-    let mut rows = slice_rows(ui, t, part, grp, zone, state, out);
-    let plot_el = build_zone_waveform_plot(
+    // 1. Sample Header Bar: `"Sample · <filename>"` + metadata + Loop Mode + Rev + Slice triggers.
+    if state.wave_loop_zone != Some((grp, z)) {
+        state.wave_loop_mode = zone.loop_mode.index();
+        state.wave_loop_zone = Some((grp, z));
+    }
+    let prev_mode = state.wave_loop_mode;
+    let mode_seg = segmented(
+        ui,
         t,
-        &plot_id,
-        zone,
-        view_range,
-        Some(state.wave_slice_norm),
-        active_handle,
-        plot_h,
+        &format!("ed-{part}-z-{z}-loop-mode"),
+        &mut state.wave_loop_mode,
+        &LOOP_MODES,
+    )
+    .neutral()
+    .el();
+
+    let mut reverse = zone.reverse;
+    let rev_r = switch(
+        ui,
+        t,
+        format!("ed-{part}-z-{z}-rev"),
+        SwitchKind::Plain,
+        "Rev",
+        &mut reverse,
+        true,
     );
-    rows.insert(1, region(t, Plane::Well, plot_el));
-    rows
+    if rev_r.changed {
+        emit_edit(
+            out,
+            part,
+            drag_tx_id(part, 14, grp, z),
+            EditOp::SetZoneMix {
+                group: grp,
+                zone: z,
+                volume_db: zone.volume_db,
+                pan: zone.pan,
+                tune_semitones: zone.tune_semitones,
+                reverse,
+            },
+        );
+    }
+
+    let (slice_actions, slice_chips) =
+        build_slice_controls(ui, t, part, grp, zone, frames, state, out);
+
+    // PanZoom + handle drag on the waveform plot (when visible in Mapping mode).
+    let plot_id = format!("ed-{part}-wave-plot-{z}");
+    let active_handle = if show_canvas {
+        let pan_zoom = PanZoom::timeline(PanSpan::UNIT).min_span(0.02);
+        let _ = Cx::new(ui).run(plot_id.as_str(), &pan_zoom, &mut state.wave_view);
+        let view_range = wave_window(state);
+        drive_wave_handle_drag(
+            ui, t, part, grp, &plot_id, zone, view_range, state, local, out,
+        )
+    } else {
+        None
+    };
+
+    let [lo, hi] = wave_window(state);
+    let zoom = 1.0 / (hi - lo).max(0.02);
+    let mut header_end: Vec<El> = Vec::with_capacity(slice_actions.len() + 3);
+    if zoom > 1.02 {
+        let fit_r = press(
+            ui,
+            t,
+            format!("ed-{part}-wave-fit-{z}"),
+            None,
+            &format!("Fit {}×", format_zoom(zoom)),
+            PressTone::Quiet,
+        );
+        if fit_r.changed {
+            state.wave_view = PanView::default();
+        }
+        header_end.push(fit_r.el);
+    }
+    header_end.push(mode_seg);
+    header_end.push(rev_r.el.tip("Play the sample in reverse"));
+    header_end.extend(slice_actions);
+
+    let short = short_sample_name(&zone.sample_name, z);
+    let meta = format_sample_meta(frames);
+    let mut header_start: Vec<El> = vec![
+        text(
+            t,
+            format!("Sample · {short}"),
+            TextSize::Body,
+            TextTone::Primary,
+        )
+        .shrink(1.0)
+        .tip(zone.sample_name.clone()),
+    ];
+    if !meta.is_empty() {
+        header_start.push(
+            label(t, meta)
+                .ty(Type::Caption)
+                .face(Face::Mono)
+                .tone(Tone::Dim)
+                .el()
+                .lines(1)
+                .shrink(0),
+        );
+    }
+
+    let sample_head = ui::head(
+        t,
+        Plane::Panel,
+        strip_nowrap(t, header_start).align(Align::Center),
+        strip_nowrap(t, header_end).align(Align::Center),
+    )
+    .id(format!("ed-{part}-sample-head"));
+
+    // 2. Sample / Loop / Slice numeric fields directly under the waveform.
+    let mut s_val = f64::from(zone.start);
+    let start_r = param(
+        ui,
+        t,
+        ParamKind::Box,
+        &mut ScalarValue::new(format!("ed-{part}-z-{z}-start"), &mut s_val, 0.0..=frames_f)
+            .label("Start")
+            .default(0.0)
+            .widest_text("999999")
+            .format(format_int),
+        None,
+    );
+
+    let mut e_val = f64::from(zone.end);
+    let end_r = param(
+        ui,
+        t,
+        ParamKind::Box,
+        &mut ScalarValue::new(
+            format!("ed-{part}-z-{z}-end"),
+            &mut e_val,
+            0.0..=frames_f.max(1.0),
+        )
+        .label("End")
+        .default(frames_f.max(1.0))
+        .widest_text("999999")
+        .format(format_int),
+        None,
+    );
+
+    if start_r.changed || end_r.changed {
+        let s = (s_val.round().max(0.0) as u32).min(frames);
+        let e = (e_val.round().max(1.0) as u32).max(s + 1);
+        emit_edit(
+            out,
+            part,
+            drag_tx_id(part, 12, grp, z),
+            EditOp::SetZoneSampleStart {
+                group: grp,
+                zone: z,
+                start: s,
+                end: e,
+            },
+        );
+    }
+
+    let mut ls_val = f64::from(zone.loop_start);
+    let ls_r = param(
+        ui,
+        t,
+        ParamKind::Box,
+        &mut ScalarValue::new(
+            format!("ed-{part}-z-{z}-lstart"),
+            &mut ls_val,
+            0.0..=frames_f,
+        )
+        .label("Loop start")
+        .default(0.0)
+        .widest_text("999999")
+        .format(format_int),
+        None,
+    );
+
+    let mut le_val = f64::from(zone.loop_end);
+    let le_r = param(
+        ui,
+        t,
+        ParamKind::Box,
+        &mut ScalarValue::new(format!("ed-{part}-z-{z}-lend"), &mut le_val, 0.0..=frames_f)
+            .label("Loop end")
+            .default(0.0)
+            .widest_text("999999")
+            .format(format_int),
+        None,
+    );
+
+    let mut lx_val = f64::from(zone.loop_crossfade);
+    let lx_r = param(
+        ui,
+        t,
+        ParamKind::Box,
+        &mut ScalarValue::new(
+            format!("ed-{part}-z-{z}-lxfade"),
+            &mut lx_val,
+            0.0..=(frames_f * 0.25).max(16.0),
+        )
+        .label("Xfade")
+        .default(0.0)
+        .widest_text("99999")
+        .format(format_int),
+        None,
+    );
+
+    if ls_r.changed
+        || le_r.changed
+        || lx_r.changed
+        || snap_toggled
+        || state.wave_loop_mode != prev_mode
+    {
+        let mode = LoopMode::from_index(state.wave_loop_mode);
+        let (mut ls, mut le) = match mode {
+            LoopMode::Off | LoopMode::OneShot => (0u32, 0u32),
+            LoopMode::Forward | LoopMode::PingPong => {
+                let s = (ls_val.round().max(0.0) as u32).min(frames);
+                let e = (le_val.round().max(0.0) as u32)
+                    .max(if le_val <= 0.0 { frames } else { s })
+                    .min(frames);
+                (s, e)
+            }
+        };
+        if state.wave_zero_cross_snap && le > ls {
+            ls = snap_to_zero_crossing(&zone.peaks, ls, frames);
+            le = snap_to_zero_crossing(&zone.peaks, le, frames)
+                .max(ls + 1)
+                .min(frames);
+        }
+        emit_edit(
+            out,
+            part,
+            drag_tx_id(part, 13, grp, z),
+            EditOp::SetZoneLoop {
+                group: grp,
+                zone: z,
+                start: ls,
+                end: le,
+                crossfade: lx_val.round().max(0.0) as u32,
+                zero_crossing_snap: state.wave_zero_cross_snap,
+                mode,
+            },
+        );
+    }
+
+    let mut sp_val = f64::from(state.wave_slice_norm);
+    let slice_pos_r = param(
+        ui,
+        t,
+        ParamKind::Bar,
+        &mut ScalarValue::new(
+            format!("ed-{part}-z-{z}-slice-pos"),
+            &mut sp_val,
+            0.01..=0.99,
+        )
+        .label("Slice")
+        .default(0.5)
+        .widest_text("100%")
+        .format(format_pct)
+        .parse(parse_percent),
+        None,
+    );
+    if slice_pos_r.changed {
+        state.wave_slice_norm = sp_val as f32;
+    }
+
+    let sample_footer = ui::fields(
+        t,
+        CONTROL * 4.5,
+        vec![
+            start_r.el,
+            end_r.el,
+            ls_r.el,
+            le_r.el,
+            lx_r.el,
+            slice_pos_r.el,
+        ],
+    )
+    .id(format!("ed-{part}-sample-fields"));
+
+    let mut rows: Vec<El> = vec![sample_head];
+    if show_canvas {
+        let view_range = wave_window(state);
+        let plot_el = build_zone_waveform_plot(
+            t,
+            &plot_id,
+            zone,
+            view_range,
+            Some(state.wave_slice_norm),
+            active_handle,
+            plot_h,
+        );
+        rows.push(region(t, Plane::Well, plot_el));
+    }
+    if !slice_chips.is_empty() {
+        rows.push(region(
+            t,
+            Plane::Panel,
+            strip(t, slice_chips).pad((SPACE, TIGHT)),
+        ));
+    }
+    rows.push(sample_footer);
+
+    region(t, Plane::Panel, down(t, rows)).id(format!("ed-{part}-sample-editor"))
 }
 
 fn hit_test_wave_handle(
@@ -1324,56 +1729,6 @@ fn wave_window(state: &WorkbenchUiState) -> [f32; 2] {
     [lo as f32, hi as f32]
 }
 
-/// Zone name with its zoom and slice actions, then one button per slice.
-fn slice_rows(
-    ui: &mut Ui,
-    t: &Tokens,
-    part: usize,
-    grp: usize,
-    zone: &EditorZone,
-    state: &mut WorkbenchUiState,
-    out: &mut Vec<Action>,
-) -> Vec<El> {
-    let frames = zone.end.max(zone.loop_end).max(1);
-    let (mut actions, chips) = build_slice_controls(ui, t, part, grp, zone, frames, state, out);
-
-    let [lo, hi] = wave_window(state);
-    let zoom = 1.0 / (hi - lo).max(0.02);
-    if zoom > 1.02 {
-        let fit_r = press(
-            ui,
-            t,
-            format!("ed-{part}-wave-fit-{}", zone.index),
-            None,
-            &format!("Fit {}×", format_zoom(zoom)),
-            PressTone::Quiet,
-        );
-        if fit_r.changed {
-            state.wave_view = PanView::default();
-        }
-        actions.insert(0, fit_r.el);
-    }
-
-    let name = text(
-        t,
-        short_sample_name(&zone.sample_name, zone.index),
-        TextSize::Caption,
-        TextTone::Primary,
-    )
-    .shrink(1.0)
-    .tip(zone.sample_name.clone());
-    let mut rows = vec![ui::head(
-        t,
-        Plane::Panel,
-        name,
-        strip_nowrap(t, actions).align(Align::Center),
-    )];
-    if !chips.is_empty() {
-        rows.push(region(t, Plane::Panel, strip(t, chips).pad((SPACE, TIGHT))));
-    }
-    rows
-}
-
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn build_lane_edit_stage(
     ui: &mut Ui,
@@ -1386,7 +1741,7 @@ fn build_lane_edit_stage(
     (view_lo_key, view_hi_key): (u8, u8),
     keyswitches: &[KeyswitchInfo],
     ctx_state_key: &str,
-    stage_h: f32,
+    top_h: f32,
     selection: &mut EditorSelection,
     state: &mut WorkbenchUiState,
     local: &mut MappingWaveLocal,
@@ -1400,7 +1755,7 @@ fn build_lane_edit_stage(
         .unwrap_or(48_000)
         .max(1);
 
-    // Synchronized horizontal PanZoom across all zone lanes (anchored on selected lane + any hovered lane).
+    // Synchronized horizontal PanZoom across all zone lanes.
     let pan_zoom = PanZoom::timeline(PanSpan::UNIT).min_span(0.02);
     for z in zones {
         let lid = format!("ed-{part}-wave-plot-{}", z.index);
@@ -1434,23 +1789,15 @@ fn build_lane_edit_stage(
     // Stacked Collapsible Per-Zone DAW Waveform Lanes.
     let mut lane_rows: Vec<El> = Vec::with_capacity(zones.len());
     for z in zones {
-        let is_sel = selected_idx == Some(z.index);
+        let is_sel = selected_idx == Some(z.index) || local.selected_zones.contains(&z.index);
         let collapsed = local.collapsed_lanes.contains(&z.index);
         let lane_hdr_id = format!("ed-{part}-lane-hdr-{}", z.index);
 
         if activated(ui, &lane_hdr_id) {
-            selection.scope = EditScope::Zone {
-                part: part_u8,
-                group: grp,
-                zone: z.index,
-            };
+            select_zone_click(ui, part_u8, grp, z.index, selection, local);
         }
         if ui.clicked_with(&lane_hdr_id, Button::Secondary) {
-            selection.scope = EditScope::Zone {
-                part: part_u8,
-                group: grp,
-                zone: z.index,
-            };
+            select_zone_click(ui, part_u8, grp, z.index, selection, local);
             let pos = ui
                 .last_pointer()
                 .map_or(Point::new(0.0, 0.0), |p| Point::new(p.x, p.y));
@@ -1560,12 +1907,12 @@ fn build_lane_edit_stage(
             continue;
         }
 
-        // Collapsible DAW Lane Body: left mix controls + right live `signal_plot` in `Plane::Well`.
+        // Collapsible DAW Lane Body: left mix controls (`Vol` as left-to-right `ParamKind::Level`).
         let mut vol_v = f64::from(z.volume_db);
         let vol_r = param(
             ui,
             t,
-            ParamKind::Bar,
+            ParamKind::Level,
             &mut ScalarValue::new(
                 format!("ed-{part}-lane-{}-vol", z.index),
                 &mut vol_v,
@@ -1670,10 +2017,8 @@ fn build_lane_edit_stage(
         ));
     }
 
-    let slices =
-        selected_zone.map_or_else(Vec::new, |z| slice_rows(ui, t, part, grp, z, state, out));
     let piano_h = CONTROL * 2.0;
-    let lanes_h = stage_h - t.size.line - piano_h - slices.len() as f32 * (CONTROL + HAIR) - TIGHT;
+    let lanes_h = (top_h - t.size.line - piano_h - HAIR * 2.0).max(CONTROL * 6.0);
 
     let piano_el = build_aligned_piano(
         ui,
@@ -1686,19 +2031,15 @@ fn build_lane_edit_stage(
         part_u8,
         grp,
         selection,
-        &mut local.piano_playing,
+        local,
         piano_h,
     );
     let lanes = beside_thumb(down(t, lane_rows))
-        .max_h(lanes_h.max(CONTROL * 6.0))
+        .max_h(lanes_h)
         .scroll_y()
         .id(format!("ed-{part}-lanes-scroll"));
 
-    let rows = [beside_thumb(ruler_row), lanes]
-        .into_iter()
-        .chain(slices)
-        .chain([piano_el]);
-    down(t, rows)
+    down(t, [beside_thumb(ruler_row), lanes, piano_el])
 }
 
 /// The upper edge of the peak envelope inside `[lo, hi]`, in plot fractions: `x` across, `y` down
@@ -2080,8 +2421,11 @@ fn build_slice_controls(
     )
 }
 
+/// Right-hand **Zone Mapping Inspector** attached exclusively to the 2D Mapping Grid:
+/// explicit scope header + breathable `ui::fields` of ONLY Zone Mapping controls + scrollable
+/// `Zones in Group` list.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-fn build_right_inspector(
+fn build_zone_mapping_inspector(
     ui: &mut Ui,
     t: &Tokens,
     part: usize,
@@ -2091,37 +2435,57 @@ fn build_right_inspector(
     ctx_state_key: &str,
     zones: &[&EditorZone],
     selected_zone: Option<&EditorZone>,
-    snap_toggled: bool,
-    stage_h: f32,
+    top_h: f32,
     selection: &mut EditorSelection,
     state: &mut WorkbenchUiState,
+    local: &mut MappingWaveLocal,
     out: &mut Vec<Action>,
 ) -> El {
     let mut blocks: Vec<El> = Vec::new();
+    let multi_count = local.selected_zones.len();
 
     if let Some(zone) = selected_zone {
         let z = zone.index;
-        let frames = zone.end.max(zone.loop_end).max(1);
-        let frames_f = f64::from(frames);
+        let zone_pos = zones
+            .iter()
+            .position(|item| item.index == z)
+            .map_or(1, |pos| pos + 1);
+        let short = short_sample_name(&zone.sample_name, z);
+        let scope_title = if multi_count > 1 {
+            format!("{multi_count} Zones Selected (batch edit)")
+        } else {
+            format!("Zone {zone_pos} of {} · {short}", zones.len())
+        };
+        let target_zones: Vec<&EditorZone> = if multi_count > 1 {
+            zones
+                .iter()
+                .copied()
+                .filter(|item| local.selected_zones.contains(&item.index))
+                .collect()
+        } else {
+            vec![zone]
+        };
 
-        // --- A. Zone Header & Reverse Toggle ---
-        let mut reverse = zone.reverse;
-        let rev_r = switch(
-            ui,
-            t,
-            format!("ed-{part}-z-{z}-rev"),
-            SwitchKind::Plain,
-            "Rev",
-            &mut reverse,
-            true,
+        // --- A. Explicit Scope Header ---
+        blocks.push(
+            ui::head(
+                t,
+                Plane::Panel,
+                text(t, scope_title, TextSize::Body, TextTone::Primary)
+                    .shrink(1.0)
+                    .tip(zone.sample_name.clone()),
+                row![],
+            )
+            .id(format!("ed-{part}-zone-scope-head")),
         );
 
-        // --- B. Zone Properties (`ParamKind::Bar` for Vol/Pan shares; `ParamKind::Box` for coordinates) ---
+        // --- B. Breathable Zone Mapping Fields (`ui::fields` on `Plane::Panel`) ---
+        // `Vol` uses `ParamKind::Level` (fills cleanly left-to-right, NEVER bipolar from center!).
         let mut vol_v = f64::from(zone.volume_db);
         let vol_r = param(
             ui,
             t,
-            ParamKind::Bar,
+            ParamKind::Level,
             &mut ScalarValue::new(format!("ed-{part}-z-{z}-vol"), &mut vol_v, -60.0..=12.0)
                 .label("Vol")
                 .default(0.0)
@@ -2159,20 +2523,30 @@ fn build_right_inspector(
             None,
         );
 
-        if vol_r.changed || pan_r.changed || tune_r.changed || rev_r.changed {
-            emit_edit(
-                out,
-                part,
-                drag_tx_id(part, 14, grp, z),
-                EditOp::SetZoneMix {
-                    group: grp,
-                    zone: z,
-                    volume_db: vol_v as f32,
-                    pan: pan_v as f32,
-                    tune_semitones: tune_v as f32,
-                    reverse,
-                },
-            );
+        if vol_r.changed || pan_r.changed || tune_r.changed {
+            for tz in &target_zones {
+                emit_edit(
+                    out,
+                    part,
+                    drag_tx_id(part, 14, grp, tz.index),
+                    EditOp::SetZoneMix {
+                        group: grp,
+                        zone: tz.index,
+                        volume_db: if vol_r.changed {
+                            vol_v as f32
+                        } else {
+                            tz.volume_db
+                        },
+                        pan: if pan_r.changed { pan_v as f32 } else { tz.pan },
+                        tune_semitones: if tune_r.changed {
+                            tune_v as f32
+                        } else {
+                            tz.tune_semitones
+                        },
+                        reverse: tz.reverse,
+                    },
+                );
+            }
         }
 
         let mut root_v = f64::from(zone.root);
@@ -2221,20 +2595,26 @@ fn build_right_inspector(
         );
 
         if klo_r.changed || khi_r.changed || root_r.changed {
-            let lo = (klo_v.round() as u8).min(127);
-            let hi = (khi_v.round() as u8).max(lo).min(127);
-            emit_edit(
-                out,
-                part,
-                drag_tx_id(part, 10, grp, z),
-                EditOp::SetZoneKeyRange {
-                    group: grp,
-                    zone: z,
-                    lo,
-                    hi,
-                    root: (root_v.round() as u8).min(127),
-                },
-            );
+            let new_lo = (klo_v.round() as u8).min(127);
+            let new_hi = (khi_v.round() as u8).max(new_lo).min(127);
+            let new_root = (root_v.round() as u8).min(127);
+            for tz in &target_zones {
+                let lo = if klo_r.changed { new_lo } else { tz.key_lo };
+                let hi = if khi_r.changed { new_hi } else { tz.key_hi }.max(lo);
+                let root = if root_r.changed { new_root } else { tz.root };
+                emit_edit(
+                    out,
+                    part,
+                    drag_tx_id(part, 10, grp, tz.index),
+                    EditOp::SetZoneKeyRange {
+                        group: grp,
+                        zone: tz.index,
+                        lo,
+                        hi,
+                        root,
+                    },
+                );
+            }
         }
 
         let mut vlo_v = f64::from(zone.vel_lo);
@@ -2266,19 +2646,23 @@ fn build_right_inspector(
         );
 
         if vlo_r.changed || vhi_r.changed {
-            let lo = (vlo_v.round() as u8).clamp(1, 127);
-            let hi = (vhi_v.round() as u8).clamp(lo, 127);
-            emit_edit(
-                out,
-                part,
-                drag_tx_id(part, 11, grp, z),
-                EditOp::SetZoneVelRange {
-                    group: grp,
-                    zone: z,
-                    lo,
-                    hi,
-                },
-            );
+            let new_lo = (vlo_v.round() as u8).clamp(1, 127);
+            let new_hi = (vhi_v.round() as u8).clamp(new_lo, 127);
+            for tz in &target_zones {
+                let lo = if vlo_r.changed { new_lo } else { tz.vel_lo };
+                let hi = if vhi_r.changed { new_hi } else { tz.vel_hi }.max(lo);
+                emit_edit(
+                    out,
+                    part,
+                    drag_tx_id(part, 11, grp, tz.index),
+                    EditOp::SetZoneVelRange {
+                        group: grp,
+                        zone: tz.index,
+                        lo,
+                        hi,
+                    },
+                );
+            }
         }
 
         let (xf_ki, xf_ko, xf_vi, xf_vo) = zone.crossfade;
@@ -2339,218 +2723,74 @@ fn build_right_inspector(
         );
 
         if ki_r.changed || ko_r.changed || vi_r.changed || vo_r.changed {
-            emit_edit(
-                out,
-                part,
-                drag_tx_id(part, 15, grp, z),
-                EditOp::SetZoneCrossfade {
-                    group: grp,
-                    zone: z,
-                    key_in: ki_v.round().clamp(0.0, 24.0) as u8,
-                    key_out: ko_v.round().clamp(0.0, 24.0) as u8,
-                    vel_in: vi_v.round().clamp(0.0, 64.0) as u8,
-                    vel_out: vo_v.round().clamp(0.0, 64.0) as u8,
-                },
-            );
-        }
-
-        // --- C. Loop & Sample Bounds ---
-        if state.wave_loop_zone != Some((grp, z)) {
-            state.wave_loop_mode = zone.loop_mode.index();
-            state.wave_loop_zone = Some((grp, z));
-        }
-        let prev_mode = state.wave_loop_mode;
-        let mode_seg = segmented(
-            ui,
-            t,
-            &format!("ed-{part}-z-{z}-loop-mode"),
-            &mut state.wave_loop_mode,
-            &LOOP_MODES,
-        )
-        .neutral()
-        .fill()
-        .el();
-
-        let mut s_val = f64::from(zone.start);
-        let start_r = param(
-            ui,
-            t,
-            ParamKind::Box,
-            &mut ScalarValue::new(format!("ed-{part}-z-{z}-start"), &mut s_val, 0.0..=frames_f)
-                .label("Start")
-                .default(0.0)
-                .widest_text("999999")
-                .format(format_int),
-            None,
-        );
-
-        let mut e_val = f64::from(zone.end);
-        let end_r = param(
-            ui,
-            t,
-            ParamKind::Box,
-            &mut ScalarValue::new(
-                format!("ed-{part}-z-{z}-end"),
-                &mut e_val,
-                0.0..=frames_f.max(1.0),
-            )
-            .label("End")
-            .default(frames_f.max(1.0))
-            .widest_text("999999")
-            .format(format_int),
-            None,
-        );
-
-        if start_r.changed || end_r.changed {
-            let s = (s_val.round().max(0.0) as u32).min(frames);
-            let e = (e_val.round().max(1.0) as u32).max(s + 1);
-            emit_edit(
-                out,
-                part,
-                drag_tx_id(part, 12, grp, z),
-                EditOp::SetZoneSampleStart {
-                    group: grp,
-                    zone: z,
-                    start: s,
-                    end: e,
-                },
-            );
-        }
-
-        let mut ls_val = f64::from(zone.loop_start);
-        let ls_r = param(
-            ui,
-            t,
-            ParamKind::Box,
-            &mut ScalarValue::new(
-                format!("ed-{part}-z-{z}-lstart"),
-                &mut ls_val,
-                0.0..=frames_f,
-            )
-            .label("Loop start")
-            .default(0.0)
-            .widest_text("999999")
-            .format(format_int),
-            None,
-        );
-
-        let mut le_val = f64::from(zone.loop_end);
-        let le_r = param(
-            ui,
-            t,
-            ParamKind::Box,
-            &mut ScalarValue::new(format!("ed-{part}-z-{z}-lend"), &mut le_val, 0.0..=frames_f)
-                .label("Loop end")
-                .default(0.0)
-                .widest_text("999999")
-                .format(format_int),
-            None,
-        );
-
-        let mut lx_val = f64::from(zone.loop_crossfade);
-        let lx_r = param(
-            ui,
-            t,
-            ParamKind::Box,
-            &mut ScalarValue::new(
-                format!("ed-{part}-z-{z}-lxfade"),
-                &mut lx_val,
-                0.0..=(frames_f * 0.25).max(16.0),
-            )
-            .label("Xfade")
-            .default(0.0)
-            .widest_text("99999")
-            .format(format_int),
-            None,
-        );
-
-        if ls_r.changed
-            || le_r.changed
-            || lx_r.changed
-            || snap_toggled
-            || state.wave_loop_mode != prev_mode
-        {
-            let mode = LoopMode::from_index(state.wave_loop_mode);
-            let (mut ls, mut le) = match mode {
-                LoopMode::Off | LoopMode::OneShot => (0u32, 0u32),
-                LoopMode::Forward | LoopMode::PingPong => {
-                    let s = (ls_val.round().max(0.0) as u32).min(frames);
-                    let e = (le_val.round().max(0.0) as u32)
-                        .max(if le_val <= 0.0 { frames } else { s })
-                        .min(frames);
-                    (s, e)
-                }
-            };
-            if state.wave_zero_cross_snap && le > ls {
-                ls = snap_to_zero_crossing(&zone.peaks, ls, frames);
-                le = snap_to_zero_crossing(&zone.peaks, le, frames)
-                    .max(ls + 1)
-                    .min(frames);
+            let new_ki = ki_v.round().clamp(0.0, 24.0) as u8;
+            let new_ko = ko_v.round().clamp(0.0, 24.0) as u8;
+            let new_vi = vi_v.round().clamp(0.0, 64.0) as u8;
+            let new_vo = vo_v.round().clamp(0.0, 64.0) as u8;
+            for tz in &target_zones {
+                emit_edit(
+                    out,
+                    part,
+                    drag_tx_id(part, 15, grp, tz.index),
+                    EditOp::SetZoneCrossfade {
+                        group: grp,
+                        zone: tz.index,
+                        key_in: if ki_r.changed { new_ki } else { tz.crossfade.0 },
+                        key_out: if ko_r.changed { new_ko } else { tz.crossfade.1 },
+                        vel_in: if vi_r.changed { new_vi } else { tz.crossfade.2 },
+                        vel_out: if vo_r.changed { new_vo } else { tz.crossfade.3 },
+                    },
+                );
             }
-            emit_edit(
-                out,
-                part,
-                drag_tx_id(part, 13, grp, z),
-                EditOp::SetZoneLoop {
-                    group: grp,
-                    zone: z,
-                    start: ls,
-                    end: le,
-                    crossfade: lx_val.round().max(0.0) as u32,
-                    zero_crossing_snap: state.wave_zero_cross_snap,
-                    mode,
-                },
-            );
         }
 
-        let mut sp_val = f64::from(state.wave_slice_norm);
-        let slice_pos_r = param(
-            ui,
-            t,
-            ParamKind::Bar,
-            &mut ScalarValue::new(
-                format!("ed-{part}-z-{z}-slice-pos"),
-                &mut sp_val,
-                0.01..=0.99,
+        blocks.push(
+            ui::fields(
+                t,
+                CONTROL * 5.0,
+                vec![
+                    vol_r.el, pan_r.el, tune_r.el, root_r.el, klo_r.el, khi_r.el, vlo_r.el,
+                    vhi_r.el, ki_r.el, ko_r.el, vi_r.el, vo_r.el,
+                ],
             )
-            .label("Slice")
-            .default(0.5)
-            .widest_text("100%")
-            .format(format_pct)
-            .parse(parse_percent),
-            None,
+            .id(format!("ed-{part}-zone-mapping-fields")),
         );
-        if slice_pos_r.changed {
-            state.wave_slice_norm = sp_val as f32;
-        }
-
-        let pair_row = |a: El, b: El| across(t, [a.flex(1.0), b.flex(1.0)]);
-        blocks.extend([
+    } else {
+        blocks.push(
             ui::head(
                 t,
                 Plane::Panel,
-                text(
-                    t,
-                    format!("Zone {}", z + 1),
-                    TextSize::Body,
-                    TextTone::Primary,
-                ),
-                rev_r.el.tip("Play the sample in reverse"),
-            ),
-            pair_row(vol_r.el, pan_r.el),
-            pair_row(tune_r.el, root_r.el),
-            pair_row(klo_r.el, khi_r.el),
-            pair_row(vlo_r.el, vhi_r.el),
-            pair_row(ki_r.el, ko_r.el),
-            pair_row(vi_r.el, vo_r.el),
-            mode_seg,
-            pair_row(start_r.el, end_r.el),
-            pair_row(ls_r.el, le_r.el),
-            pair_row(lx_r.el, slice_pos_r.el),
-        ]);
+                text(t, "No Zone Selected", TextSize::Body, TextTone::Secondary),
+                row![],
+            )
+            .id(format!("ed-{part}-zone-scope-head")),
+        );
+        blocks.push(region(
+            t,
+            Plane::Panel,
+            row![text(
+                t,
+                "Drop audio files on the grid or add a sample below",
+                TextSize::Caption,
+                TextTone::Secondary
+            )]
+            .pad(SPACE),
+        ));
     }
 
-    // --- D. Compact Zone List & Sample Path Input (zero `.take` cap + right-click Reveal) ---
+    // --- C. Zones in Group: single clean `[Sample path] [+ Zone]` + scrollable zone list ---
+    blocks.push(ui::head(
+        t,
+        Plane::Sidebar,
+        text(
+            t,
+            format!("Zones in Group ({})", zones.len()),
+            TextSize::Caption,
+            TextTone::Secondary,
+        ),
+        row![],
+    ));
+
     let path_entry = entry(
         ui,
         t,
@@ -2573,23 +2813,24 @@ fn build_right_inspector(
         try_add_zone(ui, path_entry_id, part, grp, zones.len(), state, out);
     }
 
+    blocks.push(across(t, [path_entry.el.flex(1.0).min_w(0), add_r.el]).shrink(0));
+    if let Some(hint) = &state.add_zone_hint {
+        blocks.push(
+            row![text(t, hint, TextSize::Caption, TextTone::Danger)]
+                .pad((SPACE, TIGHT))
+                .id(format!("ed-{part}-zone-add-hint")),
+        );
+    }
+
     let selected_idx = selected_zone.map(|z| z.index);
     let mut zone_rows: Vec<El> = Vec::with_capacity(zones.len());
     for z in zones {
         let row_id = format!("ed-{part}-zone-row-{}", z.index);
         if activated(ui, &row_id) {
-            selection.scope = EditScope::Zone {
-                part: part_u8,
-                group: grp,
-                zone: z.index,
-            };
+            select_zone_click(ui, part_u8, grp, z.index, selection, local);
         }
         if ui.clicked_with(&row_id, Button::Secondary) {
-            selection.scope = EditScope::Zone {
-                part: part_u8,
-                group: grp,
-                zone: z.index,
-            };
+            select_zone_click(ui, part_u8, grp, z.index, selection, local);
             let pos = ui
                 .last_pointer()
                 .map_or(Point::new(0.0, 0.0), |p| Point::new(p.x, p.y));
@@ -2643,7 +2884,7 @@ fn build_right_inspector(
         }
 
         let name = short_sample_name(&z.sample_name, z.index);
-        let is_sel = selected_idx == Some(z.index);
+        let is_sel = selected_idx == Some(z.index) || local.selected_zones.contains(&z.index);
         let lead = cells(
             t,
             [
@@ -2676,19 +2917,21 @@ fn build_right_inspector(
         );
     }
 
-    blocks.push(across(t, [path_entry.el.flex(1.0).min_w(0), add_r.el]).shrink(0));
-    if let Some(hint) = &state.add_zone_hint {
-        blocks.push(
-            row![text(t, hint, TextSize::Caption, TextTone::Danger)]
-                .pad((SPACE, TIGHT))
-                .id(format!("ed-{part}-zone-add-hint")),
-        );
-    }
-    let above = blocks.len() as f32 * (CONTROL + HAIR) + SPACE;
+    // Reserve exact height above the scrollable list (scope header + fields + list header + add row).
+    let fields_h_est = if selected_zone.is_some() {
+        CONTROL * 6.0 + TIGHT * 5.0 + SPACE * 2.0 + HAIR
+    } else {
+        CONTROL + SPACE * 2.0 + HAIR
+    };
+    let fields_h = ui
+        .rect(format!("ed-{part}-zone-mapping-fields"))
+        .map_or(fields_h_est, |r| r.h + HAIR);
+    let chrome_above = (CONTROL + HAIR) * 3.0 + fields_h;
+    let list_max_h = (top_h - chrome_above).max(CONTROL * 2.0);
     blocks.push(
         col(zone_rows)
             .align(Align::Stretch)
-            .max_h((stage_h - above).max(CONTROL * 4.0))
+            .max_h(list_max_h)
             .scroll_y()
             .id(format!("ed-{part}-zone-list-scroll")),
     );
