@@ -17,6 +17,20 @@ How a change gets from a pull request into the notes:
 [CONTRIBUTING.md](CONTRIBUTING.md#pull-requests-commits-and-releases).
 The hand-written notes of the 0.3 series (the previous engine) live in git history (`docs/history/CHANGELOG-0.3.md`).
 
+## 1.3.0 — 2026-12-26
+
+- feat: **Modulation Studio & drag-to-modulate:** Live-thumbnail modulator dock supporting up to 16 LFOs, single precision curve/MSEG editor, drag-to-modulate cable with legal-target highlighting and magnetic snap, parameter depth badges, and effect parameter modulation targets.
+- feat: **Drum kits & Ample Sound integration:** Right-click any drum to swap, audition, solo, or mute it and shape tune, bleed, and decay in a compact inspector under the kit; native graphite Ample Sound instrument view with real `.a*state` preset loading, interactive fretboard, keyswitches, and mechanics/FX bays.
+- feat: **Map & Wave split + Script syntax highlighting:** Separated the Zone Mapping inspector beside the 2D key/velocity grid from Sample/Loop/Slice controls attached to the Waveform editor, and added KSP and Luau syntax highlighting with inline row editing.
+- feat: **Library folder management & auto-detect:** Add, replace, and normalize library roots with cross-platform auto-detection for installed Kontakt, UVI, Toontrack, Ample Sound, and SFZ libraries.
+- feat: **Lossless `.kontra` v2 native format:** Full round-trip serialization for effects, generators, UI schemas, and seekable sample bundles.
+- improvement: **Play, Setup, and FX editor overhaul:** Rebuilt Play view with ordered signal-chain hierarchy and a single searchable effect picker across Play, Edit, and the Console Mixer; rebuilt Edit → Setup as a clear `Source & Amp → Group FX → Output` flow; replaced duplicate Edit → FX mixers with stacked active effect modules and the shared Console Mixer channel strip; added breathable parameter grids and unipolar level bars.
+- improvement: **HiDPI library face crispness:** Content-classified hybrid HiDPI upscaling, integer-scale snapping, crisp stock vector controls, and fixed Kontakt button/switch 1 px bottom-inset clipping and fractional-scale icon blur.
+- optimization: **Apple Silicon SIMD & load/RT performance:** Added ARM64 NEON SIMD parity across DSP kernels, sped up large patch preparation up to 38×, cut UVI Lua audio-thread overhead by 28–42%, and optimized KSP/VM hot paths.
+- fix: **Kontakt & DSP accuracy:** Calibrated multi-stage guitar/bass amp preamp gain staging, sub-bass blend, and tone-stack corners; fixed wavetable mip-mismatch silence, parallel-bus latency compensation, delayed bus-tail runaway/NaN blowups, SurroundPanner routing, runtime `load_ir_sample` disk paths, `stop_wait(0)` with `wait_async`, KSP coroutine/binding limits, live voice-group mono tracking, MPE pitch bend, tempo-synced LFO rate modulation, and bit-exact IEEE-754 phaser determinism.
+- fix: **UVI / Falcon parity:** Wired live `SampledReverb` damping/width, `SampleStartMillisecond`, `XpanderFilter` modes, `Drive` modes, 8-band `ParametricEQ`, `DualDelay` ratio/EQ, `GateReverb`, and `MultiEnvelope` loop/sustain; fixed Lua `releaseVoice` under sustain, layer-scoped `playNote`, `changeNote`, tempo-integrated `getRunningBeatTime`, `fade2` ramps, and host mute/bypass gain preservation.
+- fix: **SFZ, DecentSampler, SoundFont & Superior Drummer parity:** Added SFZ v2/ARIA `#define`, `<curve>`, keyswitches, `<control> set_ccN` initial CCs, and SF2/SF3 custom modulators; fixed silent SFZ/DecentSampler patches on case-sensitive Unix paths, `//` inside SFZ sample paths, FLAC/Ogg seek fallbacks, Superior Drummer `CombinedPresets` discovery/loading, `SL-Perc` sample truncation, and hiding uninstalled SDX packs.
+
 ## 1.2.1 — 2026-12-23
 
 - optimization: Keep upcoming sample audio available during dense retriggers on heavily layered instruments.
