@@ -2241,6 +2241,7 @@ impl Rack {
         }
         self.moved.clone_from(&browser.prefs.moved);
         kontra_format::set_moved(&self.moved);
+        #[cfg_attr(not(feature = "compat"), allow(unused_mut))]
         let mut roots: Vec<PathBuf> = browser.roots().into_iter().map(|r| r.path).collect();
         #[cfg(feature = "compat")]
         for lib in &browser.catalog.libraries {

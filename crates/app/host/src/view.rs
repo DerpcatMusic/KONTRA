@@ -196,6 +196,7 @@ pub struct View {
     alt_slots: Vec<SlotView>,
     #[cfg(feature = "compat")]
     library: Option<Library>,
+    #[cfg(feature = "compat")]
     preferred_container: Option<String>,
     #[cfg(feature = "compat")]
     pub(crate) waves: Waves,
@@ -765,6 +766,7 @@ impl View {
             alt_slots: Vec::new(),
             #[cfg(feature = "compat")]
             library: None,
+            #[cfg(feature = "compat")]
             preferred_container: None,
             #[cfg(feature = "compat")]
             waves: Waves::default(),
