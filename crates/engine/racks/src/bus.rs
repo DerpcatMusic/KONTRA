@@ -195,6 +195,8 @@ pub struct BusState {
     /// into this bus's `mix`), so the engine always clears `mix` before the
     /// next span even after all voices stop and `rack.is_asleep()` is true.
     mix_dirty: bool,
+    /// True if any later bus reads this bus's mix as an external sidechain key.
+    pub has_sidechain_reader: bool,
 }
 
 /// Replaces any non-finite (`NaN` / `±Inf`) stereo sample with `0.0` in-place.
@@ -595,6 +597,10 @@ fn mix_bus_send_smoothed(
     *level = cur;
 }
 
+/// Bus gain threshold at or below -119.9 dB (`<= 1.01e-6`), matching UVI's
+/// -120 dB muted bus floor so output-isolated silent buses skip inert FX work.
+const SILENT_BUS_GAIN: f32 = 1.01e-6;
+
 impl BusState {
     /// Every bus of `plan`, each starting muted when the plan silences it
     /// ([`plan::Plan::silenced_buses`]).
@@ -607,12 +613,35 @@ impl BusState {
             .map(|b| rack_max_latency(&b.inserts, delays))
             .max()
             .unwrap_or(0);
+        let mut sc_readers = vec![false; plan.buses.len()];
+        for b in &plan.buses {
+            for e in b.inserts.iter().flatten() {
+                let sc = match &e.kind {
+                    ir::EffectKind::Compressor(c) => c.sidechain_bus,
+                    ir::EffectKind::Gate(g) => g.sidechain_bus,
+                    ir::EffectKind::MultibandComp(m) => m.sidechain_bus,
+                    ir::EffectKind::Transient(t) => t.sidechain_bus,
+                    _ => None,
+                };
+                if let Some(src) = sc.map(usize::from)
+                    && let Some(flag) = sc_readers.get_mut(src)
+                {
+                    *flag = true;
+                }
+            }
+        }
         plan.buses
             .iter()
             .zip(plan.silenced_buses())
-            .map(|(b, muted)| Self {
-                muted,
-                ..Self::new_with_delay(b, rate, (max > 0).then_some(delays), max)
+            .enumerate()
+            .map(|(bi, (b, muted))| {
+                let mut state = Self {
+                    muted,
+                    has_sidechain_reader: sc_readers.get(bi).copied().unwrap_or(false),
+                    ..Self::new_with_delay(b, rate, (max > 0).then_some(delays), max)
+                };
+                state.rack.set_phase_stagger(bi);
+                state
             })
             .collect()
     }
@@ -665,7 +694,21 @@ impl BusState {
             delays,
             rack_preprocessed: false,
             mix_dirty: false,
+            has_sidechain_reader: false,
         }
+    }
+
+    /// True when this bus's output fader is settled at or below -120 dB (`<= 1.01e-6`)
+    /// and nothing taps audio before the fader (pre-FX sends, pre-fader sends,
+    /// rack aux sends, or downstream bus sidechains).
+    #[must_use]
+    #[inline]
+    pub fn is_output_silenced(&self) -> bool {
+        let effective_gain = if self.muted { 0.0 } else { self.gain };
+        self.fader.is_silent_at(effective_gain, SILENT_BUS_GAIN)
+            && !self.has_sidechain_reader
+            && !self.sends.iter().any(|s| s.pre_fx || !s.post_fader)
+            && !self.rack.has_sends()
     }
 
     /// True when both the bus insert rack and its parallel-latency compensation
@@ -730,78 +773,122 @@ pub fn run(
         return;
     };
     let preprocessed = std::mem::take(&mut bus.rack_preprocessed);
-    if !preprocessed
-        && bus.mono
-        && let Some(mix) = bus.mix.get_mut(..len)
-    {
-        for s in mix.iter_mut() {
-            let m = 0.5 * (s[0] + s[1]);
-            *s = [m, m];
+    let mut skipped_asleep_rack = false;
+    let mut followed = false;
+    if !preprocessed && bus.is_asleep() {
+        // Apply live bypass/send updates before inspecting `has_sends()`,
+        // `has_external_sidechain()`, and active rack latency.
+        bus.rack.follow(live);
+        followed = true;
+        let mix_silent = bus
+            .mix
+            .get(..len)
+            .is_none_or(|m| m.iter().all(|f| *f == [0.0; 2]));
+        if mix_silent && !bus.rack.has_external_sidechain() {
+            if let Some(delays) = bus.delays {
+                let active = rack_latency(&bus.rack.slots, delays);
+                bus.compensate
+                    .set_delay(bus.latency_target.saturating_sub(active));
+            }
+            bus.rack.tick_asleep(len);
+            if bus.idle(len) {
+                return;
+            }
+            skipped_asleep_rack = true;
+        } else if bus.is_output_silenced() {
+            if let Some(delays) = bus.delays {
+                let active = rack_latency(&bus.rack.slots, delays);
+                bus.compensate
+                    .set_delay(bus.latency_target.saturating_sub(active));
+            }
+            if let Some(mix) = bus.mix.get_mut(..len) {
+                mix.fill([0.0; 2]);
+            }
+            let effective_gain = if bus.muted { 0.0 } else { bus.gain };
+            bus.fader.settle_silent(effective_gain);
+            bus.rack.tick_asleep(len);
+            let _ = bus.idle(len);
+            return;
         }
     }
-    let mut scales = std::mem::take(&mut bus.scales);
-    let has_pre_fx = bus.sends.iter().any(|s| s.pre_fx);
-    if has_pre_fx {
-        bus.rack.follow(live);
-        if let Some(mix) = bus.mix.get(..len)
-            && !mix.iter().all(|m| *m == [0.0; 2])
+    if !skipped_asleep_rack {
+        if !preprocessed
+            && bus.mono
+            && let Some(mix) = bus.mix.get_mut(..len)
         {
-            for (n, send) in bus.sends.iter().enumerate().filter(|(_, s)| s.pre_fx) {
-                let Some(to) = send.bus.checked_sub(at + 1).and_then(|k| later.get_mut(k)) else {
-                    continue;
-                };
-                to.mix_dirty = true;
-                let [[pl, _], [_, pr]] = balance(send.pan);
-                if bus.rack.send_moves(n) {
-                    let sc = scales.get_mut(..len).unwrap_or_default();
-                    bus.rack.send_scales(live, n, 1.0 / rate as f32, sc);
-                    for ((o, m), g) in to.mix.iter_mut().zip(mix.iter()).zip(sc.iter()) {
-                        let level = send.level * g;
-                        o[0] += m[0] * level * pl;
-                        o[1] += m[1] * level * pr;
+            for s in mix.iter_mut() {
+                let m = 0.5 * (s[0] + s[1]);
+                *s = [m, m];
+            }
+        }
+        let mut scales = std::mem::take(&mut bus.scales);
+        let has_pre_fx = bus.sends.iter().any(|s| s.pre_fx);
+        if has_pre_fx {
+            if !followed {
+                bus.rack.follow(live);
+                followed = true;
+            }
+            if let Some(mix) = bus.mix.get(..len)
+                && !mix.iter().all(|m| *m == [0.0; 2])
+            {
+                for (n, send) in bus.sends.iter().enumerate().filter(|(_, s)| s.pre_fx) {
+                    let Some(to) = send.bus.checked_sub(at + 1).and_then(|k| later.get_mut(k))
+                    else {
+                        continue;
+                    };
+                    to.mix_dirty = true;
+                    let [[pl, _], [_, pr]] = balance(send.pan);
+                    if bus.rack.send_moves(n) {
+                        let sc = scales.get_mut(..len).unwrap_or_default();
+                        bus.rack.send_scales(live, n, 1.0 / rate as f32, sc);
+                        for ((o, m), g) in to.mix.iter_mut().zip(mix.iter()).zip(sc.iter()) {
+                            let level = send.level * g;
+                            o[0] += m[0] * level * pl;
+                            o[1] += m[1] * level * pr;
+                        }
+                        if let (Some(slot), Some(&last)) = (bus.send_levels.get_mut(n), sc.last()) {
+                            *slot = Some(send.level * last);
+                        }
+                    } else {
+                        let target = send.level * bus.rack.send_scale(n);
+                        mix_bus_send_smoothed(
+                            to.mix.get_mut(..len).unwrap_or_default(),
+                            mix,
+                            bus.send_levels.get_mut(n),
+                            target,
+                            bus.send_smooth,
+                            pl,
+                            pr,
+                        );
                     }
-                    if let (Some(slot), Some(&last)) = (bus.send_levels.get_mut(n), sc.last()) {
-                        *slot = Some(send.level * last);
-                    }
-                } else {
-                    let target = send.level * bus.rack.send_scale(n);
-                    mix_bus_send_smoothed(
-                        to.mix.get_mut(..len).unwrap_or_default(),
-                        mix,
-                        bus.send_levels.get_mut(n),
-                        target,
-                        bus.send_smooth,
-                        pl,
-                        pr,
-                    );
                 }
             }
         }
-    }
-    bus.scales = scales;
-    if let Some(mix) = bus.mix.get_mut(..len) {
-        if !has_pre_fx && !preprocessed {
-            bus.rack.follow(live);
+        bus.scales = scales;
+        if let Some(mix) = bus.mix.get_mut(..len) {
+            if !followed && !preprocessed {
+                bus.rack.follow(live);
+            }
+            if let Some(delays) = bus.delays {
+                // Live bypass / output edits change the active rack delay; keep
+                // the bus aligned to the same global target without reallocating.
+                let active = rack_latency(&bus.rack.slots, delays);
+                bus.compensate
+                    .set_delay(bus.latency_target.saturating_sub(active));
+            }
+            if !preprocessed {
+                bus.rack
+                    .process_with_sidechain_buses(mix, earlier, taps, live.tempo);
+            }
+            // Sanitize before latency compensation so non-finite FX output cannot
+            // poison `StereoDelay`'s ring buffer across subsequent blocks.
+            sanitize_stereo(mix);
+            bus.compensate.process(mix);
+            sanitize_stereo(mix);
         }
-        if let Some(delays) = bus.delays {
-            // Live bypass / output edits change the active rack delay; keep
-            // the bus aligned to the same global target without reallocating.
-            let active = rack_latency(&bus.rack.slots, delays);
-            bus.compensate
-                .set_delay(bus.latency_target.saturating_sub(active));
+        if bus.idle(len) {
+            return;
         }
-        if !preprocessed {
-            bus.rack
-                .process_with_sidechain_buses(mix, earlier, taps, live.tempo);
-        }
-        // Sanitize before latency compensation so non-finite FX output cannot
-        // poison `StereoDelay`'s ring buffer across subsequent blocks.
-        sanitize_stereo(mix);
-        bus.compensate.process(mix);
-        sanitize_stereo(mix);
-    }
-    if bus.idle(len) {
-        return;
     }
     bus.mix_dirty = true;
     let Some(mix) = bus.mix.get_mut(..len) else {
@@ -1275,7 +1362,10 @@ pub fn independent_active_bus_mask(buses: &[BusState], len: usize) -> u64 {
             .mix
             .get(..len)
             .is_some_and(|m| m.iter().any(|&f| f != [0.0; 2]));
-        if (!has_audio && bus.rack.is_asleep()) || !rack_is_parallel_safe(&bus.rack) {
+        if (!has_audio && bus.rack.is_asleep())
+            || (bus.is_asleep() && bus.is_output_silenced())
+            || !rack_is_parallel_safe(&bus.rack)
+        {
             continue;
         }
         eligible_mask |= 1u64 << bi;
@@ -2028,5 +2118,72 @@ mod tests {
             assert!(built.chains[idx].group.is_some());
             assert_eq!(built.chains[idx].bus, target_bus);
         }
+    }
+
+    #[test]
+    fn silenced_bus_skips_asleep_convolver_and_ramps_smoothly_on_unmute() {
+        let rate = 48_000;
+        let ir = Response {
+            left: vec![1.0; 256],
+            right: vec![1.0; 256],
+        };
+        let bus_plan = plan::Bus {
+            name: "MutedConv".into(),
+            gain: 1e-6, // -120 dB (UVI muted bus floor)
+            pan: 0.0,
+            inserts: vec![Some(ir::Effect {
+                kind: ir::EffectKind::Convolution { impulse: 0 },
+                bypass: false,
+                output: 1.0,
+                dry: 0.0,
+            })],
+            sends: Vec::new(),
+            to_main: true,
+            output: 0,
+            muted: false,
+            solo: false,
+            solo_safe: false,
+            enabled: true,
+            mono: false,
+            mods: Vec::new(),
+            blends: Vec::new(),
+            lfos: Vec::new(),
+        };
+        let mut plan = plan::Plan::new(Vec::new(), 4);
+        plan.buses = vec![bus_plan];
+        let mut buses = BusState::all(&plan, rate);
+        buses[0].rack.rebuild(rate, Responses(&[Some(ir)], &[]));
+        assert!(buses[0].is_asleep());
+        assert!(buses[0].is_output_silenced());
+
+        let behaviour = kontra_behaviour::Behaviour::new(&plan);
+        let live = Live {
+            behaviour: &behaviour,
+            scripts: &[],
+            now: kontra_time::SampleTime(0),
+            seconds: 0.0,
+            tempo: 120.0,
+        };
+        buses[0].mix[..64].fill([0.5, -0.5]);
+        run(&mut buses, 0, &live, &mut [], rate, 64);
+
+        // Convolver must stay asleep and output must be zeroed.
+        assert!(buses[0].is_asleep(), "muted -120 dB bus woke convolver");
+        assert!(buses[0].mix[..64].iter().all(|&f| f == [0.0; 2]));
+
+        // Now unmute to 1.0: fader must glide smoothly from ~0.0 rather than stepping to 0.5.
+        buses[0].gain = 1.0;
+        buses[0].mix[..64].fill([0.5, 0.5]);
+        run(&mut buses, 0, &live, &mut [], rate, 64);
+        assert!(!buses[0].is_asleep());
+        assert!(
+            buses[0].mix[0][0] < 0.05,
+            "expected smooth ramp from silence on unmute, got {}",
+            buses[0].mix[0][0]
+        );
+        assert!(
+            buses[0].mix[63][0] > buses[0].mix[0][0],
+            "expected monotonically rising gain on unmute"
+        );
     }
 }

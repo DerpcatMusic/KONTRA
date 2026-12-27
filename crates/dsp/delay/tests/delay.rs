@@ -468,3 +468,111 @@ fn the_line_bends_what_it_writes_and_its_noise_rides_on_sound() {
         "{peak} {err}"
     );
 }
+
+#[test]
+fn positive_high_shelf_with_high_feedback_decays_without_runaway() {
+    // Reproduces City Hunter DualDelay: Feedback=0.98 with +7.52 dB boost.
+    let s = Settings {
+        ms: 280.0,
+        input: [[0.98, 0.0], [0.0, 0.973]],
+        feedback: [[0.98, 0.0], [0.0, 0.973]],
+        damping_hz: 11_800.0,
+        low_cut_hz: 244.0,
+        high_shelf: Some(Shelf {
+            hz: 973.0,
+            gain_db: 7.52,
+            slope: 0.26,
+        }),
+        ..echo()
+    };
+    let mut d = ModDelay::new(s, RATE, 500.0);
+    let mut buf = vec![[0.0f32; 2]; RATE as usize * 15];
+    for (i, frame) in buf.iter_mut().take(4800).enumerate() {
+        let x = 0.5 * (i as f32 * 0.2).sin();
+        *frame = [x, x];
+    }
+    for chunk in buf.chunks_mut(128) {
+        d.process(chunk);
+    }
+    assert!(
+        buf.iter().all(|f| f[0].is_finite() && f[1].is_finite()),
+        "delay output must remain finite"
+    );
+    let peak = buf
+        .iter()
+        .fold(0.0f32, |m, f| m.max(f[0].abs()).max(f[1].abs()));
+    let tail_peak = buf[buf.len() - 4800..]
+        .iter()
+        .fold(0.0f32, |m, f| m.max(f[0].abs()).max(f[1].abs()));
+    assert!(peak < 4.0, "expected bounded peak, got {peak}");
+    assert!(
+        tail_peak < peak * 0.5,
+        "expected decaying tail, got peak={peak} tail={tail_peak}"
+    );
+}
+
+#[test]
+fn replika_positive_high_shelf_applies_post_feedback_without_runaway() {
+    use kontra_dsp_delay::ReplikaSettings;
+    let base = Settings {
+        ms: 60.0,
+        input: [[0.95, 0.0], [0.0, 0.95]],
+        feedback: [[0.95, 0.0], [0.0, 0.95]],
+        damping_hz: 16_000.0,
+        low_cut_hz: 40.0,
+        direct: 0.0,
+        ..echo()
+    };
+    let boosted = Settings {
+        high_shelf: Some(Shelf {
+            hz: 1200.0,
+            gain_db: 8.0,
+            slope: 0.5,
+        }),
+        ..base.clone()
+    };
+    let ext = ReplikaSettings {
+        duck_amount: 0.0,
+        duck_sense: 0.0,
+        duck_release: 0.0,
+        shuffle: 0.0,
+        feel: 0.0,
+        accent: 0.0,
+        diffuse: false,
+        diffuse_size: 0.0,
+        diffuse_amount: 0.0,
+        diffuse_dense: false,
+    };
+    let mut flat = ModDelay::new(base.clone(), RATE, 500.0);
+    flat.set_replika(base, ext);
+    let mut shelf = ModDelay::new(boosted.clone(), RATE, 500.0);
+    shelf.set_replika(boosted, ext);
+    let mut buf_flat = vec![[0.0f32; 2]; RATE as usize * 3];
+    for (i, frame) in buf_flat.iter_mut().take(1024).enumerate() {
+        let x = 0.25 * (i as f32 * 0.9).sin();
+        *frame = [x, x];
+    }
+    let mut buf_shelf = buf_flat.clone();
+    for (cf, cs) in buf_flat.chunks_mut(128).zip(buf_shelf.chunks_mut(128)) {
+        flat.process(cf);
+        shelf.process(cs);
+    }
+    let rms = |b: &[[f32; 2]]| -> f32 {
+        (b.iter().map(|f| f[0] * f[0] + f[1] * f[1]).sum::<f32>() / (2.0 * b.len() as f32)).sqrt()
+    };
+    assert!(
+        buf_shelf
+            .iter()
+            .all(|f| f[0].is_finite() && f[1].is_finite())
+    );
+    let peak_shelf = buf_shelf
+        .iter()
+        .fold(0.0f32, |m, f| m.max(f[0].abs()).max(f[1].abs()));
+    assert!(peak_shelf < 4.0, "expected bounded peak, got {peak_shelf}");
+    assert!(
+        rms(&buf_shelf) > rms(&buf_flat) * 1.3,
+        "positive high_shelf must boost Replika HF output (flat={}, shelf={})",
+        rms(&buf_flat),
+        rms(&buf_shelf)
+    );
+}

@@ -117,6 +117,22 @@ impl Fader {
         }
     }
 
+    /// True when both `target_gain` and the fader's current gain are at or
+    /// below `eps` (an un-aimed fader snaps directly to `target_gain`).
+    #[must_use]
+    #[inline]
+    pub fn is_silent_at(&self, target_gain: f32, eps: f32) -> bool {
+        target_gain.abs() <= eps && (!self.aimed || self.gain.abs() <= eps)
+    }
+
+    /// Snaps the fader's gain to a silent target (`<= eps`) and marks it aimed
+    /// so any subsequent unmute glides smoothly from silence rather than stepping.
+    #[inline]
+    pub fn settle_silent(&mut self, target_gain: f32) {
+        self.gain = target_gain;
+        self.aimed = true;
+    }
+
     /// `io` at `gain`, its channels at `balance`. The first call lands at once.
     pub fn process(&mut self, io: &mut [[f32; 2]], gain: f32, balance: [f32; 2]) {
         if !self.aimed {

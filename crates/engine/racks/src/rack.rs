@@ -61,6 +61,8 @@ pub struct Rack {
     /// External/group-modulated program sidechain gain multiplier (`scLevelPGM`), default `1.0`.
     sc_pgm_gain: f32,
     rate: u32,
+    /// Deterministic stagger index applied to partitioned-FFT convolvers.
+    phase_stagger: usize,
     /// Optional dedicated secondary DSP lane for direct `$OUTPUT_TYPE_AUX_OUT`
     /// aux stems so main send taps and aux stems never double-process shared state.
     pub aux: Option<Box<Rack>>,
@@ -352,6 +354,7 @@ impl Rack {
             sc_bus_gains: [1.0; 16],
             sc_pgm_gain: 1.0,
             rate,
+            phase_stagger: 0,
             aux: None,
         }
     }
@@ -377,6 +380,57 @@ impl Rack {
         self
     }
 
+    /// Staggers partitioned-FFT block boundaries across parallel racks/buses.
+    pub fn set_phase_stagger(&mut self, base: usize) {
+        self.phase_stagger = base;
+        for (idx, dsp) in self.dsp.iter_mut().enumerate() {
+            dsp.set_phase_stagger(base.wrapping_mul(3).wrapping_add(idx));
+        }
+        if let Some(aux) = self.aux.as_deref_mut() {
+            aux.set_phase_stagger(base.wrapping_add(17));
+        }
+    }
+
+    /// True if any unbypassed slot taps audio into instrument send buses.
+    #[must_use]
+    #[inline]
+    pub fn has_sends(&self) -> bool {
+        self.slots.iter().any(|s| {
+            s.as_ref()
+                .is_some_and(|e| !e.bypass && matches!(e.kind, ir::EffectKind::Sends(_)))
+        })
+    }
+
+    /// True if any unbypassed dynamics slot keys off an external bus sidechain.
+    #[must_use]
+    #[inline]
+    pub fn has_external_sidechain(&self) -> bool {
+        self.slots.iter().any(|s| {
+            s.as_ref().is_some_and(|e| {
+                !e.bypass
+                    && matches!(
+                        e.kind,
+                        ir::EffectKind::Compressor(c) if c.sidechain_bus.is_some()
+                    )
+                    || !e.bypass
+                        && matches!(
+                            e.kind,
+                            ir::EffectKind::Gate(g) if g.sidechain_bus.is_some()
+                        )
+                    || !e.bypass
+                        && matches!(
+                            e.kind,
+                            ir::EffectKind::MultibandComp(m) if m.sidechain_bus.is_some()
+                        )
+                    || !e.bypass
+                        && matches!(
+                            e.kind,
+                            ir::EffectKind::Transient(t) if t.sidechain_bus.is_some()
+                        )
+            })
+        })
+    }
+
     /// Rebuilds its processors from its slots and routes. Not real-time.
     pub fn rebuild(&mut self, rate: u32, impulses: Responses<'_>) {
         let (mods, blends, lfos) = (
@@ -384,8 +438,12 @@ impl Rack {
             std::mem::take(&mut self.blends),
             std::mem::take(&mut self.lfos),
         );
+        let stagger = self.phase_stagger;
         let had_aux = self.aux.is_some();
         *self = Self::routed(&self.slots, rate, impulses, &mods, &blends).with_lfos(&lfos);
+        if stagger != 0 {
+            self.set_phase_stagger(stagger);
+        }
         if had_aux {
             self.ensure_aux_lane(rate, impulses);
         }
@@ -395,10 +453,10 @@ impl Rack {
     /// descriptors for direct `$OUTPUT_TYPE_AUX_OUT` aux stems so main send taps
     /// and aux stems never double-process shared DSP state. Not real-time.
     pub fn ensure_aux_lane(&mut self, rate: u32, impulses: Responses<'_>) {
-        self.aux = Some(Box::new(
-            Self::routed(&self.slots, rate, impulses, &self.mods, &self.blends)
-                .with_lfos(&self.lfos),
-        ));
+        let mut aux = Self::routed(&self.slots, rate, impulses, &self.mods, &self.blends)
+            .with_lfos(&self.lfos);
+        aux.set_phase_stagger(self.phase_stagger.wrapping_add(17));
+        self.aux = Some(Box::new(aux));
     }
 
     /// Puts `effect` and its processor in slot `n`; the old pair comes back.
@@ -406,11 +464,12 @@ impl Rack {
         &mut self,
         n: usize,
         effect: Option<ir::Effect>,
-        dsp: Dsp,
+        mut dsp: Dsp,
     ) -> Result<(Option<ir::Effect>, Dsp), Dsp> {
         let (Some(slot), Some(old)) = (self.slots.get_mut(n), self.dsp.get_mut(n)) else {
             return Err(dsp);
         };
+        dsp.set_phase_stagger(self.phase_stagger.wrapping_mul(3).wrapping_add(n));
         if let Some(cached) = self.last_wet.get_mut(n) {
             *cached = None;
         }

@@ -876,6 +876,610 @@ fn huovilainen_block_avx2(
     *state = std::array::from_fn(|ch| std::array::from_fn(|i| f64::from(a[i][ch])));
 }
 
+/// Per-voice parameters for batched 4-voice / 8-voice Huovilainen ladder processing.
+#[derive(Clone, Copy, Debug)]
+pub struct HuovilainenParams {
+    pub g: f64,
+    pub feedback: f64,
+    pub fat: f64,
+    pub weights: [f64; 5],
+    pub gain: f64,
+}
+
+#[inline(always)]
+fn huovilainen_coeffs(p: &HuovilainenParams) -> [f32; 10] {
+    let g1 = (p.g / 1.3) as f32;
+    let g2 = (0.3 * p.g / 1.3) as f32;
+    let h = (1.0 - p.g) as f32;
+    let k_val = 4.0 * p.feedback;
+    let k = k_val as f32;
+    let lift = ((1.0 + k_val * p.fat) * p.gain) as f32;
+    let makeup = 1.0 / huovilainen_saturate_scalar(p.gain).max(1e-9);
+    let w = p.weights.map(|v| (v * makeup) as f32);
+    [g1, g2, h, k, lift, w[0], w[1], w[2], w[3], w[4]]
+}
+
+/// Processes 4 independent stereo Huovilainen 4-pole ladder filters in lockstep
+/// using 8-lane AVX2+FMA SoA (including lockstep 2x HIIR halfband oversampling).
+pub fn huovilainen_4voice_block(
+    io: [&mut [[f32; 2]]; 4],
+    states: [&mut [[f64; 5]; 2]; 4],
+    halfbands: [Option<&mut Halfband>; 4],
+    params: &[HuovilainenParams; 4],
+) {
+    let all_same_len = io.iter().all(|b| b.len() == io[0].len());
+    #[cfg(target_arch = "x86_64")]
+    if all_same_len && tier() >= Tier::Avx2 {
+        let all_hb = halfbands.iter().all(Option::is_some);
+        let no_hb = halfbands.iter().all(Option::is_none);
+        if all_hb || no_hb {
+            let coefs_match = !all_hb || {
+                let first = halfbands[0].as_deref().map(|h| h.coefs);
+                halfbands
+                    .iter()
+                    .all(|h| h.as_deref().map(|x| x.coefs) == first)
+            };
+            if coefs_match {
+                // SAFETY: `tier() >= Tier::Avx2` verified avx2 + fma at runtime.
+                unsafe { huovilainen_4voice_block_avx2(io, states, halfbands, params) };
+                return;
+            }
+        }
+    }
+    let _ = all_same_len;
+    for (((buf, st), hb), p) in io.into_iter().zip(states).zip(halfbands).zip(params) {
+        huovilainen_block(buf, st, hb, p.g, p.feedback, p.fat, p.weights, p.gain);
+    }
+}
+
+/// Processes 8 independent stereo Huovilainen 4-pole ladder filters in lockstep
+/// using 16-lane AVX-512F SoA (or two 4-voice AVX2 passes on AVX2-only CPUs).
+pub fn huovilainen_8voice_block(
+    io: [&mut [[f32; 2]]; 8],
+    states: [&mut [[f64; 5]; 2]; 8],
+    halfbands: [Option<&mut Halfband>; 8],
+    params: &[HuovilainenParams; 8],
+) {
+    let all_same_len = io.iter().all(|b| b.len() == io[0].len());
+    #[cfg(target_arch = "x86_64")]
+    if all_same_len && tier() >= Tier::Avx512 {
+        let all_hb = halfbands.iter().all(Option::is_some);
+        let no_hb = halfbands.iter().all(Option::is_none);
+        if all_hb || no_hb {
+            let coefs_match = !all_hb || {
+                let first = halfbands[0].as_deref().map(|h| h.coefs);
+                halfbands
+                    .iter()
+                    .all(|h| h.as_deref().map(|x| x.coefs) == first)
+            };
+            if coefs_match {
+                // SAFETY: `tier() >= Tier::Avx512` verified avx512f at runtime.
+                unsafe { huovilainen_8voice_block_avx512(io, states, halfbands, params) };
+                return;
+            }
+        }
+    }
+    let _ = all_same_len;
+    let [i0, i1, i2, i3, i4, i5, i6, i7] = io;
+    let [s0, s1, s2, s3, s4, s5, s6, s7] = states;
+    let [h0, h1, h2, h3, h4, h5, h6, h7] = halfbands;
+    let p_lo = [params[0], params[1], params[2], params[3]];
+    let p_hi = [params[4], params[5], params[6], params[7]];
+    huovilainen_4voice_block([i0, i1, i2, i3], [s0, s1, s2, s3], [h0, h1, h2, h3], &p_lo);
+    huovilainen_4voice_block([i4, i5, i6, i7], [s4, s5, s6, s7], [h4, h5, h6, h7], &p_hi);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(
+    clippy::indexing_slicing,
+    reason = "fixed-length 4-voice SIMD arrays and caller-verified equal slice lengths"
+)]
+fn huovilainen_4voice_block_avx2(
+    mut io: [&mut [[f32; 2]]; 4],
+    mut states: [&mut [[f64; 5]; 2]; 4],
+    mut halfbands: [Option<&mut Halfband>; 4],
+    params: &[HuovilainenParams; 4],
+) {
+    use std::arch::x86_64::*;
+
+    let n = io[0].len();
+    if n == 0 {
+        return;
+    }
+    let c4 = [
+        huovilainen_coeffs(&params[0]),
+        huovilainen_coeffs(&params[1]),
+        huovilainen_coeffs(&params[2]),
+        huovilainen_coeffs(&params[3]),
+    ];
+    let c: [__m256; 10] = std::array::from_fn(|k| unsafe {
+        std::mem::transmute(std::array::from_fn::<f32, 8, _>(|lane| c4[lane / 2][k]))
+    });
+    let [mut s0, mut s1, mut s2, mut s3, mut s4]: [__m256; 5] = std::array::from_fn(|idx| unsafe {
+        std::mem::transmute(std::array::from_fn::<f32, 8, _>(|lane| {
+            states[lane / 2][lane & 1][idx] as f32
+        }))
+    });
+
+    let all_lp4 = c4
+        .iter()
+        .all(|v| v[5] == 0.0 && v[6] == 0.0 && v[7] == 0.0 && v[8] == 0.0);
+    let any_resonant = params.iter().any(|p| p.feedback != 0.0);
+    let v3 = _mm256_set1_ps(3.0);
+    let v_ninth = _mm256_set1_ps(1.0 / 9.0);
+    let v_8thirds = _mm256_set1_ps(8.0 / 3.0);
+    let half = _mm256_set1_ps(0.5);
+
+    macro_rules! step8 {
+        ($x:expr, $lp4:expr, $resonant:expr) => {{
+            let u = if $resonant {
+                _mm256_fmsub_ps(c[4], $x, _mm256_mul_ps(c[3], s4))
+            } else {
+                _mm256_mul_ps(c[4], $x)
+            };
+            let inv_q = _mm256_rcp_ps(_mm256_add_ps(_mm256_mul_ps(u, u), v3));
+            let t = _mm256_mul_ps(u, _mm256_fmadd_ps(v_8thirds, inv_q, v_ninth));
+            let y0 = _mm256_fmadd_ps(t, c[0], s0);
+            s0 = _mm256_fmadd_ps(c[2], y0, _mm256_mul_ps(t, c[1]));
+            let y1 = _mm256_fmadd_ps(y0, c[0], s1);
+            s1 = _mm256_fmadd_ps(c[2], y1, _mm256_mul_ps(y0, c[1]));
+            let y2 = _mm256_fmadd_ps(y1, c[0], s2);
+            s2 = _mm256_fmadd_ps(c[2], y2, _mm256_mul_ps(y1, c[1]));
+            let y3 = _mm256_fmadd_ps(y2, c[0], s3);
+            s3 = _mm256_fmadd_ps(c[2], y3, _mm256_mul_ps(y2, c[1]));
+            s4 = y3;
+            if $lp4 {
+                _mm256_mul_ps(c[9], y3)
+            } else {
+                _mm256_fmadd_ps(
+                    c[9],
+                    y3,
+                    _mm256_fmadd_ps(
+                        c[8],
+                        y2,
+                        _mm256_fmadd_ps(
+                            c[7],
+                            y1,
+                            _mm256_fmadd_ps(c[6], y0, _mm256_mul_ps(c[5], t)),
+                        ),
+                    ),
+                )
+            }
+        }};
+    }
+
+    let [b0, b1, b2, b3] = &mut io;
+    if let [Some(h0), Some(h1), Some(h2), Some(h3)] = &mut halfbands {
+        let mut hbs: [&mut Halfband; 4] = [h0, h1, h2, h3];
+        let coefs = hbs[0].coefs;
+        let ca = [
+            _mm256_set1_ps(coefs[0][0]),
+            _mm256_set1_ps(coefs[1][0]),
+            _mm256_set1_ps(coefs[2][0]),
+        ];
+        let cb = [
+            _mm256_set1_ps(coefs[0][2]),
+            _mm256_set1_ps(coefs[1][2]),
+            _mm256_set1_ps(coefs[2][2]),
+        ];
+        let load_hb = |is_down: bool, pair: usize, xy: usize, br_off: usize| -> __m256 {
+            unsafe {
+                std::mem::transmute(std::array::from_fn::<f32, 8, _>(|lane| {
+                    let h = &hbs[lane / 2];
+                    let arr = if is_down { &h.down } else { &h.up };
+                    arr[pair][xy][br_off + (lane & 1)]
+                }))
+            }
+        };
+        let mut ux_a = [
+            load_hb(false, 0, 0, 0),
+            load_hb(false, 1, 0, 0),
+            load_hb(false, 2, 0, 0),
+        ];
+        let mut uy_a = [
+            load_hb(false, 0, 1, 0),
+            load_hb(false, 1, 1, 0),
+            load_hb(false, 2, 1, 0),
+        ];
+        let mut ux_b = [
+            load_hb(false, 0, 0, 2),
+            load_hb(false, 1, 0, 2),
+            load_hb(false, 2, 0, 2),
+        ];
+        let mut uy_b = [
+            load_hb(false, 0, 1, 2),
+            load_hb(false, 1, 1, 2),
+            load_hb(false, 2, 1, 2),
+        ];
+        let mut dx_a = [
+            load_hb(true, 0, 0, 0),
+            load_hb(true, 1, 0, 0),
+            load_hb(true, 2, 0, 0),
+        ];
+        let mut dy_a = [
+            load_hb(true, 0, 1, 0),
+            load_hb(true, 1, 1, 0),
+            load_hb(true, 2, 1, 0),
+        ];
+        let mut dx_b = [
+            load_hb(true, 0, 0, 2),
+            load_hb(true, 1, 0, 2),
+            load_hb(true, 2, 0, 2),
+        ];
+        let mut dy_b = [
+            load_hb(true, 0, 1, 2),
+            load_hb(true, 1, 1, 2),
+            load_hb(true, 2, 1, 2),
+        ];
+
+        macro_rules! ap8 {
+            ($v:expr, $c:expr, $x:expr, $y:expr) => {{
+                let t = _mm256_fmadd_ps(_mm256_sub_ps($v, $y), $c, $x);
+                $x = $v;
+                $y = t;
+                t
+            }};
+        }
+
+        macro_rules! run_os8 {
+            ($lp4:expr, $res:expr) => {
+                for i in 0..n {
+                    let x: __m256 = unsafe {
+                        std::mem::transmute([
+                            b0[i][0], b0[i][1], b1[i][0], b1[i][1], b2[i][0], b2[i][1], b3[i][0],
+                            b3[i][1],
+                        ])
+                    };
+                    let mut a = ap8!(x, ca[0], ux_a[0], uy_a[0]);
+                    a = ap8!(a, ca[1], ux_a[1], uy_a[1]);
+                    a = ap8!(a, ca[2], ux_a[2], uy_a[2]);
+                    let mut b = ap8!(x, cb[0], ux_b[0], uy_b[0]);
+                    b = ap8!(b, cb[1], ux_b[1], uy_b[1]);
+                    b = ap8!(b, cb[2], ux_b[2], uy_b[2]);
+                    let sa = step8!(a, $lp4, $res);
+                    let sb = step8!(b, $lp4, $res);
+                    let mut oa = ap8!(sb, ca[0], dx_a[0], dy_a[0]);
+                    oa = ap8!(oa, ca[1], dx_a[1], dy_a[1]);
+                    oa = ap8!(oa, ca[2], dx_a[2], dy_a[2]);
+                    let mut ob = ap8!(sa, cb[0], dx_b[0], dy_b[0]);
+                    ob = ap8!(ob, cb[1], dx_b[1], dy_b[1]);
+                    ob = ap8!(ob, cb[2], dx_b[2], dy_b[2]);
+                    let o: [f32; 8] =
+                        unsafe { std::mem::transmute(_mm256_mul_ps(half, _mm256_add_ps(oa, ob))) };
+                    b0[i] = [o[0], o[1]];
+                    b1[i] = [o[2], o[3]];
+                    b2[i] = [o[4], o[5]];
+                    b3[i] = [o[6], o[7]];
+                }
+            };
+        }
+
+        match (all_lp4, any_resonant) {
+            (true, false) => run_os8!(true, false),
+            (false, false) => run_os8!(false, false),
+            (true, true) => run_os8!(true, true),
+            (false, true) => run_os8!(false, true),
+        }
+
+        for pair in 0..3 {
+            let uxa: [f32; 8] = unsafe { std::mem::transmute(ux_a[pair]) };
+            let uya: [f32; 8] = unsafe { std::mem::transmute(uy_a[pair]) };
+            let uxb: [f32; 8] = unsafe { std::mem::transmute(ux_b[pair]) };
+            let uyb: [f32; 8] = unsafe { std::mem::transmute(uy_b[pair]) };
+            let dxa: [f32; 8] = unsafe { std::mem::transmute(dx_a[pair]) };
+            let dya: [f32; 8] = unsafe { std::mem::transmute(dy_a[pair]) };
+            let dxb: [f32; 8] = unsafe { std::mem::transmute(dx_b[pair]) };
+            let dyb: [f32; 8] = unsafe { std::mem::transmute(dy_b[pair]) };
+            for (v, h) in hbs.iter_mut().enumerate() {
+                let l = 2 * v;
+                h.up[pair][0] = [uxa[l], uxa[l + 1], uxb[l], uxb[l + 1]];
+                h.up[pair][1] = [uya[l], uya[l + 1], uyb[l], uyb[l + 1]];
+                h.down[pair][0] = [dxa[l], dxa[l + 1], dxb[l], dxb[l + 1]];
+                h.down[pair][1] = [dya[l], dya[l + 1], dyb[l], dyb[l + 1]];
+            }
+        }
+        for h in hbs {
+            h.flush_states();
+        }
+    } else {
+        macro_rules! run_plain8 {
+            ($lp4:expr, $res:expr) => {
+                for i in 0..n {
+                    let x: __m256 = unsafe {
+                        std::mem::transmute([
+                            b0[i][0], b0[i][1], b1[i][0], b1[i][1], b2[i][0], b2[i][1], b3[i][0],
+                            b3[i][1],
+                        ])
+                    };
+                    let o: [f32; 8] = unsafe { std::mem::transmute(step8!(x, $lp4, $res)) };
+                    b0[i] = [o[0], o[1]];
+                    b1[i] = [o[2], o[3]];
+                    b2[i] = [o[4], o[5]];
+                    b3[i] = [o[6], o[7]];
+                }
+            };
+        }
+        match (all_lp4, any_resonant) {
+            (true, false) => run_plain8!(true, false),
+            (false, false) => run_plain8!(false, false),
+            (true, true) => run_plain8!(true, true),
+            (false, true) => run_plain8!(false, true),
+        }
+    }
+
+    let out_s: [[f32; 8]; 5] = [s0, s1, s2, s3, s4].map(|v| unsafe { std::mem::transmute(v) });
+    for (v, st) in states.iter_mut().enumerate() {
+        for idx in 0..5 {
+            st[0][idx] = f64::from(out_s[idx][2 * v]);
+            st[1][idx] = f64::from(out_s[idx][2 * v + 1]);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[allow(
+    clippy::indexing_slicing,
+    reason = "fixed-length 8-voice SIMD arrays and caller-verified equal slice lengths"
+)]
+fn huovilainen_8voice_block_avx512(
+    mut io: [&mut [[f32; 2]]; 8],
+    mut states: [&mut [[f64; 5]; 2]; 8],
+    mut halfbands: [Option<&mut Halfband>; 8],
+    params: &[HuovilainenParams; 8],
+) {
+    use std::arch::x86_64::*;
+
+    let n = io[0].len();
+    if n == 0 {
+        return;
+    }
+    let c8: [[f32; 10]; 8] = std::array::from_fn(|v| huovilainen_coeffs(&params[v]));
+    let c: [__m512; 10] = std::array::from_fn(|k| unsafe {
+        std::mem::transmute(std::array::from_fn::<f32, 16, _>(|lane| c8[lane / 2][k]))
+    });
+    let [mut s0, mut s1, mut s2, mut s3, mut s4]: [__m512; 5] = std::array::from_fn(|idx| unsafe {
+        std::mem::transmute(std::array::from_fn::<f32, 16, _>(|lane| {
+            states[lane / 2][lane & 1][idx] as f32
+        }))
+    });
+
+    let all_lp4 = c8
+        .iter()
+        .all(|v| v[5] == 0.0 && v[6] == 0.0 && v[7] == 0.0 && v[8] == 0.0);
+    let any_resonant = params.iter().any(|p| p.feedback != 0.0);
+    let v3 = _mm512_set1_ps(3.0);
+    let v_ninth = _mm512_set1_ps(1.0 / 9.0);
+    let v_8thirds = _mm512_set1_ps(8.0 / 3.0);
+    let half = _mm512_set1_ps(0.5);
+
+    macro_rules! step16 {
+        ($x:expr, $lp4:expr, $resonant:expr) => {{
+            let u = if $resonant {
+                _mm512_fmsub_ps(c[4], $x, _mm512_mul_ps(c[3], s4))
+            } else {
+                _mm512_mul_ps(c[4], $x)
+            };
+            let inv_q = _mm512_rcp14_ps(_mm512_add_ps(_mm512_mul_ps(u, u), v3));
+            let t = _mm512_mul_ps(u, _mm512_fmadd_ps(v_8thirds, inv_q, v_ninth));
+            let y0 = _mm512_fmadd_ps(t, c[0], s0);
+            s0 = _mm512_fmadd_ps(c[2], y0, _mm512_mul_ps(t, c[1]));
+            let y1 = _mm512_fmadd_ps(y0, c[0], s1);
+            s1 = _mm512_fmadd_ps(c[2], y1, _mm512_mul_ps(y0, c[1]));
+            let y2 = _mm512_fmadd_ps(y1, c[0], s2);
+            s2 = _mm512_fmadd_ps(c[2], y2, _mm512_mul_ps(y1, c[1]));
+            let y3 = _mm512_fmadd_ps(y2, c[0], s3);
+            s3 = _mm512_fmadd_ps(c[2], y3, _mm512_mul_ps(y2, c[1]));
+            s4 = y3;
+            if $lp4 {
+                _mm512_mul_ps(c[9], y3)
+            } else {
+                _mm512_fmadd_ps(
+                    c[9],
+                    y3,
+                    _mm512_fmadd_ps(
+                        c[8],
+                        y2,
+                        _mm512_fmadd_ps(
+                            c[7],
+                            y1,
+                            _mm512_fmadd_ps(c[6], y0, _mm512_mul_ps(c[5], t)),
+                        ),
+                    ),
+                )
+            }
+        }};
+    }
+
+    let [b0, b1, b2, b3, b4, b5, b6, b7] = &mut io;
+    if let [
+        Some(h0),
+        Some(h1),
+        Some(h2),
+        Some(h3),
+        Some(h4),
+        Some(h5),
+        Some(h6),
+        Some(h7),
+    ] = &mut halfbands
+    {
+        let mut hbs: [&mut Halfband; 8] = [h0, h1, h2, h3, h4, h5, h6, h7];
+        let coefs = hbs[0].coefs;
+        let ca = [
+            _mm512_set1_ps(coefs[0][0]),
+            _mm512_set1_ps(coefs[1][0]),
+            _mm512_set1_ps(coefs[2][0]),
+        ];
+        let cb = [
+            _mm512_set1_ps(coefs[0][2]),
+            _mm512_set1_ps(coefs[1][2]),
+            _mm512_set1_ps(coefs[2][2]),
+        ];
+        let load_hb = |is_down: bool, pair: usize, xy: usize, br_off: usize| -> __m512 {
+            unsafe {
+                std::mem::transmute(std::array::from_fn::<f32, 16, _>(|lane| {
+                    let h = &hbs[lane / 2];
+                    let arr = if is_down { &h.down } else { &h.up };
+                    arr[pair][xy][br_off + (lane & 1)]
+                }))
+            }
+        };
+        let mut ux_a = [
+            load_hb(false, 0, 0, 0),
+            load_hb(false, 1, 0, 0),
+            load_hb(false, 2, 0, 0),
+        ];
+        let mut uy_a = [
+            load_hb(false, 0, 1, 0),
+            load_hb(false, 1, 1, 0),
+            load_hb(false, 2, 1, 0),
+        ];
+        let mut ux_b = [
+            load_hb(false, 0, 0, 2),
+            load_hb(false, 1, 0, 2),
+            load_hb(false, 2, 0, 2),
+        ];
+        let mut uy_b = [
+            load_hb(false, 0, 1, 2),
+            load_hb(false, 1, 1, 2),
+            load_hb(false, 2, 1, 2),
+        ];
+        let mut dx_a = [
+            load_hb(true, 0, 0, 0),
+            load_hb(true, 1, 0, 0),
+            load_hb(true, 2, 0, 0),
+        ];
+        let mut dy_a = [
+            load_hb(true, 0, 1, 0),
+            load_hb(true, 1, 1, 0),
+            load_hb(true, 2, 1, 0),
+        ];
+        let mut dx_b = [
+            load_hb(true, 0, 0, 2),
+            load_hb(true, 1, 0, 2),
+            load_hb(true, 2, 0, 2),
+        ];
+        let mut dy_b = [
+            load_hb(true, 0, 1, 2),
+            load_hb(true, 1, 1, 2),
+            load_hb(true, 2, 1, 2),
+        ];
+
+        macro_rules! ap16 {
+            ($v:expr, $c:expr, $x:expr, $y:expr) => {{
+                let t = _mm512_fmadd_ps(_mm512_sub_ps($v, $y), $c, $x);
+                $x = $v;
+                $y = t;
+                t
+            }};
+        }
+
+        macro_rules! run_os16 {
+            ($lp4:expr, $res:expr) => {
+                for i in 0..n {
+                    let x: __m512 = unsafe {
+                        std::mem::transmute([
+                            b0[i][0], b0[i][1], b1[i][0], b1[i][1], b2[i][0], b2[i][1], b3[i][0],
+                            b3[i][1], b4[i][0], b4[i][1], b5[i][0], b5[i][1], b6[i][0], b6[i][1],
+                            b7[i][0], b7[i][1],
+                        ])
+                    };
+                    let mut a = ap16!(x, ca[0], ux_a[0], uy_a[0]);
+                    a = ap16!(a, ca[1], ux_a[1], uy_a[1]);
+                    a = ap16!(a, ca[2], ux_a[2], uy_a[2]);
+                    let mut b = ap16!(x, cb[0], ux_b[0], uy_b[0]);
+                    b = ap16!(b, cb[1], ux_b[1], uy_b[1]);
+                    b = ap16!(b, cb[2], ux_b[2], uy_b[2]);
+                    let sa = step16!(a, $lp4, $res);
+                    let sb = step16!(b, $lp4, $res);
+                    let mut oa = ap16!(sb, ca[0], dx_a[0], dy_a[0]);
+                    oa = ap16!(oa, ca[1], dx_a[1], dy_a[1]);
+                    oa = ap16!(oa, ca[2], dx_a[2], dy_a[2]);
+                    let mut ob = ap16!(sa, cb[0], dx_b[0], dy_b[0]);
+                    ob = ap16!(ob, cb[1], dx_b[1], dy_b[1]);
+                    ob = ap16!(ob, cb[2], dx_b[2], dy_b[2]);
+                    let o: [f32; 16] =
+                        unsafe { std::mem::transmute(_mm512_mul_ps(half, _mm512_add_ps(oa, ob))) };
+                    b0[i] = [o[0], o[1]];
+                    b1[i] = [o[2], o[3]];
+                    b2[i] = [o[4], o[5]];
+                    b3[i] = [o[6], o[7]];
+                    b4[i] = [o[8], o[9]];
+                    b5[i] = [o[10], o[11]];
+                    b6[i] = [o[12], o[13]];
+                    b7[i] = [o[14], o[15]];
+                }
+            };
+        }
+
+        match (all_lp4, any_resonant) {
+            (true, false) => run_os16!(true, false),
+            (false, false) => run_os16!(false, false),
+            (true, true) => run_os16!(true, true),
+            (false, true) => run_os16!(false, true),
+        }
+
+        for pair in 0..3 {
+            let uxa: [f32; 16] = unsafe { std::mem::transmute(ux_a[pair]) };
+            let uya: [f32; 16] = unsafe { std::mem::transmute(uy_a[pair]) };
+            let uxb: [f32; 16] = unsafe { std::mem::transmute(ux_b[pair]) };
+            let uyb: [f32; 16] = unsafe { std::mem::transmute(uy_b[pair]) };
+            let dxa: [f32; 16] = unsafe { std::mem::transmute(dx_a[pair]) };
+            let dya: [f32; 16] = unsafe { std::mem::transmute(dy_a[pair]) };
+            let dxb: [f32; 16] = unsafe { std::mem::transmute(dx_b[pair]) };
+            let dyb: [f32; 16] = unsafe { std::mem::transmute(dy_b[pair]) };
+            for (v, h) in hbs.iter_mut().enumerate() {
+                let l = 2 * v;
+                h.up[pair][0] = [uxa[l], uxa[l + 1], uxb[l], uxb[l + 1]];
+                h.up[pair][1] = [uya[l], uya[l + 1], uyb[l], uyb[l + 1]];
+                h.down[pair][0] = [dxa[l], dxa[l + 1], dxb[l], dxb[l + 1]];
+                h.down[pair][1] = [dya[l], dya[l + 1], dyb[l], dyb[l + 1]];
+            }
+        }
+        for h in hbs {
+            h.flush_states();
+        }
+    } else {
+        macro_rules! run_plain16 {
+            ($lp4:expr, $res:expr) => {
+                for i in 0..n {
+                    let x: __m512 = unsafe {
+                        std::mem::transmute([
+                            b0[i][0], b0[i][1], b1[i][0], b1[i][1], b2[i][0], b2[i][1], b3[i][0],
+                            b3[i][1], b4[i][0], b4[i][1], b5[i][0], b5[i][1], b6[i][0], b6[i][1],
+                            b7[i][0], b7[i][1],
+                        ])
+                    };
+                    let o: [f32; 16] = unsafe { std::mem::transmute(step16!(x, $lp4, $res)) };
+                    b0[i] = [o[0], o[1]];
+                    b1[i] = [o[2], o[3]];
+                    b2[i] = [o[4], o[5]];
+                    b3[i] = [o[6], o[7]];
+                    b4[i] = [o[8], o[9]];
+                    b5[i] = [o[10], o[11]];
+                    b6[i] = [o[12], o[13]];
+                    b7[i] = [o[14], o[15]];
+                }
+            };
+        }
+        match (all_lp4, any_resonant) {
+            (true, false) => run_plain16!(true, false),
+            (false, false) => run_plain16!(false, false),
+            (true, true) => run_plain16!(true, true),
+            (false, true) => run_plain16!(false, true),
+        }
+    }
+
+    let out_s: [[f32; 16]; 5] = [s0, s1, s2, s3, s4].map(|v| unsafe { std::mem::transmute(v) });
+    for (v, st) in states.iter_mut().enumerate() {
+        for idx in 0..5 {
+            st[0][idx] = f64::from(out_s[idx][2 * v]);
+            st[1][idx] = f64::from(out_s[idx][2 * v + 1]);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn huovilainen_block_scalar(
     io: &mut [[f32; 2]],

@@ -188,6 +188,15 @@ impl Space {
         }
     }
 
+    /// Staggers partitioned-FFT block boundaries across parallel instances.
+    pub fn set_phase_stagger(&mut self, index: usize) {
+        match self {
+            Self::Convolver(c) => c.set_phase_stagger(index),
+            Self::Hybrid { early, .. } => early.set_phase_stagger(index),
+            _ => {}
+        }
+    }
+
     /// Updates algorithmic/diffusion parameters in place (no-op for pure convolution).
     pub fn set(&mut self, s: Settings) {
         space_dispatch!(self, Fdn, Combs, Hadamard, Network, Plate, Diffuser => |u| u.set(s);

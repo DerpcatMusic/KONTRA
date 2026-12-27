@@ -265,6 +265,9 @@ pub struct ModDelay {
     hp: [[f32; 2]; 2],
     cut: Option<Biquad>,
     shelf: Option<Biquad>,
+    /// True when `shelf` has positive gain (`> 0 dB`) so it shapes the wet
+    /// output rather than creating unstable `> 1` feedback loop gain.
+    shelf_post: bool,
     body: [Option<Biquad>; 4],
     written: f32,
     power: [f32; 2],
@@ -292,6 +295,7 @@ impl ModDelay {
             hp: [[0.0; 2]; 2],
             cut: None,
             shelf: None,
+            shelf_post: false,
             body: Default::default(),
             written: 0.0,
             power: [0.0; 2],
@@ -324,6 +328,7 @@ impl ModDelay {
         let tone = s
             .high_shelf
             .map(|t| shelf(t.hz, t.gain_db, t.slope, Side::High, rate));
+        self.shelf_post = s.high_shelf.is_some_and(|t| t.gain_db > 0.0);
         let mut sections = s.body.iter().map(|&b| Biquad::analog(b, rate));
         let body: [Option<Biquad>; 4] = std::array::from_fn(|_| sections.next());
         self.s = s;
@@ -540,8 +545,10 @@ impl ModDelay {
         let mut hp = self.hp;
         let damping = self.damping;
         let low_cut = self.low_cut;
-        let has_filters =
-            self.cut.is_some() || self.shelf.is_some() || self.body.iter().any(Option::is_some);
+        let has_pre_filters = self.cut.is_some()
+            || (!self.shelf_post && self.shelf.is_some())
+            || self.body.iter().any(Option::is_some);
+        let has_post_shelf = self.shelf_post && self.shelf.is_some();
         let inp_m = self.s.input;
         let fb_m = self.s.feedback;
         let out_m = self.s.output;
@@ -569,7 +576,7 @@ impl ModDelay {
                 y[0] += l0 - h0;
                 y[1] += l1 - h1;
             }
-            if has_filters {
+            if has_pre_filters {
                 self.filter_head(&mut y);
             }
             let [a, b] = apply(inp_m, *frame);
@@ -584,6 +591,9 @@ impl ModDelay {
             if at_idx >= len {
                 at_idx = 0;
             }
+            if has_post_shelf && let Some(filt) = &mut self.shelf {
+                filt.process(std::slice::from_mut(&mut y));
+            }
             let [l, r] = apply(out_m, y);
             *frame = [l + direct * frame[0], r + direct * frame[1]];
         }
@@ -597,7 +607,9 @@ impl ModDelay {
         if let Some(filt) = &mut self.cut {
             filt.process(std::slice::from_mut(y));
         }
-        if let Some(filt) = &mut self.shelf {
+        if !self.shelf_post
+            && let Some(filt) = &mut self.shelf
+        {
             filt.process(std::slice::from_mut(y));
         }
         for filt in self.body.iter_mut().flatten() {
@@ -623,8 +635,22 @@ impl ModDelay {
                 }
                 *v = flush(*v);
             }
-        } else {
-            *line = [flush(line[0]), flush(line[1])];
+        }
+        if !has_shape {
+            // Transparent headroom soft-ceiling above ±4.0 prevents runaway
+            // feedback loops from ever overflowing to Inf/NaN while remaining
+            // bit-exact identity for all normal signals.
+            let limit = |x: f32| -> f32 {
+                let ax = x.abs();
+                if ax <= 4.0 {
+                    flush(x)
+                } else if ax.is_finite() {
+                    x.signum() * (4.0 + (ax - 4.0).tanh())
+                } else {
+                    0.0
+                }
+            };
+            *line = [limit(line[0]), limit(line[1])];
         }
     }
     fn run_replika(&mut self, io: &mut [[f32; 2]]) -> f32 {
@@ -748,8 +774,16 @@ impl ModDelay {
                 Some(r) => (r.diffuse_frame(combined), r.duck_gain(dry)),
                 None => (combined, 1.0),
             };
-            let [ol, or] = apply(out_m, diffused);
-            *frame = [ol * duck + direct * dry[0], or * duck + direct * dry[1]];
+            let mut out = apply(out_m, diffused);
+            if self.shelf_post
+                && let Some(shelf) = &mut self.shelf
+            {
+                shelf.process(std::slice::from_mut(&mut out));
+            }
+            *frame = [
+                out[0] * duck + direct * dry[0],
+                out[1] * duck + direct * dry[1],
+            ];
         }
         (self.at, self.delay, self.cycle, self.lp, self.hp) = (at_a, Some(delay_a), cycle, lp, hp);
         if let Some(r) = &mut self.replika {

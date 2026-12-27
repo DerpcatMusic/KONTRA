@@ -9,6 +9,58 @@ const BATCH_CAP: usize = 16;
 const FLOOR: f32 = 1e-6;
 const SILENT: f32 = 1e-10;
 type Spectrum = Vec<Complex<f32>>;
+
+/// Touches one element per 4 KiB page off the audio thread so the OS commits
+/// physical pages at construction time instead of taking minor page faults in
+/// `Convolver::process`.
+fn prefault_f32(buf: &mut [f32]) {
+    let mut i = 0;
+    while i < buf.len() {
+        if let Some(slot) = buf.get_mut(i) {
+            *slot = 1.0;
+        }
+        i += 1024;
+    }
+    if let Some(last) = buf.last_mut() {
+        *last = 1.0;
+    }
+    std::hint::black_box(buf.as_ptr());
+    i = 0;
+    while i < buf.len() {
+        if let Some(slot) = buf.get_mut(i) {
+            *slot = 0.0;
+        }
+        i += 1024;
+    }
+    if let Some(last) = buf.last_mut() {
+        *last = 0.0;
+    }
+}
+
+fn prefault_complex(buf: &mut [Complex<f32>]) {
+    let mut i = 0;
+    while i < buf.len() {
+        if let Some(slot) = buf.get_mut(i) {
+            slot.re = 1.0;
+        }
+        i += 512;
+    }
+    if let Some(last) = buf.last_mut() {
+        last.re = 1.0;
+    }
+    std::hint::black_box(buf.as_ptr());
+    i = 0;
+    while i < buf.len() {
+        if let Some(slot) = buf.get_mut(i) {
+            slot.re = 0.0;
+        }
+        i += 512;
+    }
+    if let Some(last) = buf.last_mut() {
+        last.re = 0.0;
+    }
+}
+
 #[derive(Clone)]
 struct Split {
     data: Vec<f32>,
@@ -18,11 +70,9 @@ struct Split {
 impl Split {
     fn zeros(bins: usize) -> Self {
         let stride = (bins + 15) & !15;
-        Self {
-            data: vec![0.0; 2 * stride],
-            bins,
-            stride,
-        }
+        let mut data = vec![0.0; 2 * stride];
+        prefault_f32(&mut data);
+        Self { data, bins, stride }
     }
     fn of_scaled(spec: &[Complex<f32>], scale: f32) -> Self {
         let mut s = Self::zeros(spec.len());
@@ -171,7 +221,11 @@ fn build_parts(
 }
 struct Stage {
     block: usize,
+    init_fill: usize,
+    split_fft: bool,
     buf: Vec<f32>,
+    fwd_buf: Vec<f32>,
+    fwd_pending: bool,
     fill: usize,
     tail: Vec<f32>,
     parts: Vec<(usize, Split)>,
@@ -194,6 +248,7 @@ impl Stage {
         block: usize,
         from: usize,
         to: usize,
+        init_fill: usize,
         planner: &mut RealFftPlanner<f32>,
     ) -> Option<Self> {
         let fwd = planner.plan_fft_forward(2 * block);
@@ -203,25 +258,74 @@ impl Stage {
         let parts = build_parts(ir, block, from, to, fwd.as_ref(), &mut fft_in, &mut scratch)?;
         let count = parts.last()?.0 + 1;
         let bins = block + 1;
+        let split_fft = block >= 4 * CHUNK && parts.first().is_none_or(|(p, _)| *p > 0);
+        let init_fill = if split_fft { init_fill % block } else { 0 };
+        let mut buf = vec![0.0; 2 * block];
+        let mut fwd_buf = if split_fft {
+            vec![0.0; 2 * block]
+        } else {
+            Vec::new()
+        };
+        let mut tail = vec![0.0; block];
+        let mut spec = fwd.make_output_vec();
+        let mut inv_scratch = inv.make_scratch_vec();
+        prefault_f32(&mut buf);
+        prefault_f32(&mut fwd_buf);
+        prefault_f32(&mut tail);
+        prefault_f32(&mut fft_in);
+        prefault_complex(&mut spec);
+        prefault_complex(&mut scratch);
+        prefault_complex(&mut inv_scratch);
+        let slots = (0..count).map(|_| Split::zeros(bins)).collect();
         Some(Self {
             block,
-            buf: vec![0.0; 2 * block],
-            fill: 0,
-            tail: vec![0.0; block],
+            init_fill,
+            split_fft,
+            buf,
+            fwd_buf,
+            fwd_pending: false,
+            fill: init_fill,
+            tail,
             parts,
-            slots: vec![Split::zeros(bins); count],
+            slots,
             slot_nonzero: vec![false; count],
             slot: 0,
             acc: Split::zeros(bins),
             acc_nonzero: false,
             summed: 0,
-            spec: fwd.make_output_vec(),
+            spec,
             fft_in,
             fwd_scratch: scratch,
-            inv_scratch: inv.make_scratch_vec(),
+            inv_scratch,
             fwd,
             inv,
         })
+    }
+    fn set_phase_stagger(&mut self, stagger: usize) {
+        if self.split_fft {
+            self.init_fill = stagger % self.block;
+            self.reset();
+        }
+    }
+    fn run_split_fwd(&mut self) {
+        self.fwd_pending = false;
+        let n = self.slots.len();
+        self.slot = if self.slot + 1 == n { 0 } else { self.slot + 1 };
+        let buf_nonzero = self.fwd_buf.iter().any(|&v| v != 0.0);
+        if let Some(flag) = self.slot_nonzero.get_mut(self.slot) {
+            *flag = buf_nonzero;
+        }
+        if buf_nonzero {
+            self.fft_in.copy_from_slice(&self.fwd_buf);
+            let _ = self.fwd.process_with_scratch(
+                &mut self.fft_in,
+                &mut self.spec,
+                &mut self.fwd_scratch,
+            );
+            if let Some(x) = self.slots.get_mut(self.slot) {
+                x.set(&self.spec);
+            }
+        }
     }
     fn process(&mut self, x: &[f32], y: &mut [f32]) {
         let mut done = 0;
@@ -242,12 +346,32 @@ impl Stage {
                 *o += t;
             }
             (self.fill, done) = (to, done + take);
-            let raw_upto = self.acc.bins() * self.fill / self.block;
-            let aligned_upto = ((raw_upto + 15) & !15).min(self.acc.stride());
-            self.sum_to(aligned_upto);
-            if self.fill == self.block {
-                self.fill = 0;
-                self.block_done();
+            if self.split_fft {
+                // Separate the forward FFT (at fill >= CHUNK), CMAC accumulation
+                // (CHUNK..block-CHUNK), and inverse FFT (at fill == block) onto
+                // disjoint 128-frame blocks so no single block runs both FFTs.
+                if self.fwd_pending && self.fill >= CHUNK {
+                    self.run_split_fwd();
+                }
+                if !self.fwd_pending && self.fill > CHUNK && self.fill < self.block {
+                    let sum_span = self.block - 2 * CHUNK;
+                    let progress = (self.fill - CHUNK).min(sum_span);
+                    let raw_upto = self.acc.bins() * progress / sum_span;
+                    let aligned_upto = ((raw_upto + 15) & !15).min(self.acc.stride());
+                    self.sum_to(aligned_upto);
+                }
+                if self.fill == self.block {
+                    self.fill = 0;
+                    self.block_done_split();
+                }
+            } else {
+                let raw_upto = self.acc.bins() * self.fill / self.block;
+                let aligned_upto = ((raw_upto + 15) & !15).min(self.acc.stride());
+                self.sum_to(aligned_upto);
+                if self.fill == self.block {
+                    self.fill = 0;
+                    self.block_done();
+                }
             }
         }
     }
@@ -348,24 +472,59 @@ impl Stage {
         self.summed = 0;
         self.buf.copy_within(self.block..2 * self.block, 0);
     }
+    fn block_done_split(&mut self) {
+        if self.fwd_pending {
+            self.run_split_fwd();
+        }
+        self.sum_to(self.acc.stride());
+        if self.acc_nonzero {
+            self.acc.copy_to_spec(&mut self.spec);
+            let _ = self.inv.process_with_scratch(
+                &mut self.spec,
+                &mut self.fft_in,
+                &mut self.inv_scratch,
+            );
+            if let Some(valid) = self.fft_in.get(self.block..2 * self.block) {
+                self.tail.copy_from_slice(valid);
+            }
+            self.acc.clear();
+            self.acc_nonzero = false;
+        } else {
+            self.tail.fill(0.0);
+        }
+        self.summed = 0;
+        self.fwd_buf.copy_from_slice(&self.buf);
+        self.fwd_pending = true;
+        self.buf.copy_within(self.block..2 * self.block, 0);
+    }
     fn reset(&mut self) {
-        self.fill = 0;
+        self.fill = self.init_fill;
         self.slot = 0;
+        self.fwd_pending = false;
         self.acc.clear();
         self.acc_nonzero = false;
         self.summed = 0;
         self.buf.fill(0.0);
+        self.fwd_buf.fill(0.0);
         self.tail.fill(0.0);
         self.slot_nonzero.fill(false);
     }
 }
 struct DualStage {
     block: usize,
+    init_fill: usize,
+    split_fft: bool,
     buf_l: Vec<f32>,
     buf_r: Vec<f32>,
+    fwd_buf_l: Vec<f32>,
+    fwd_buf_r: Vec<f32>,
+    /// `0` = none pending, `2` = L+R fwd pending, `1` = R fwd pending.
+    fwd_state: u8,
     fill: usize,
     tail_l: Vec<f32>,
     tail_r: Vec<f32>,
+    next_tail_l: Vec<f32>,
+    inv_l_done: bool,
     parts: Vec<(usize, Split)>,
     slots_l: Vec<Split>,
     slots_r: Vec<Split>,
@@ -390,6 +549,7 @@ impl DualStage {
         block: usize,
         from: usize,
         to: usize,
+        init_fill: usize,
         planner: &mut RealFftPlanner<f32>,
     ) -> Option<Self> {
         let fwd = planner.plan_fft_forward(2 * block);
@@ -399,16 +559,59 @@ impl DualStage {
         let parts = build_parts(ir, block, from, to, fwd.as_ref(), &mut fft_in, &mut scratch)?;
         let count = parts.last()?.0 + 1;
         let bins = block + 1;
+        let split_fft = block >= 4 * CHUNK && parts.first().is_none_or(|(p, _)| *p > 0);
+        let init_fill = if split_fft { init_fill % block } else { 0 };
+        let mut buf_l = vec![0.0; 2 * block];
+        let mut buf_r = vec![0.0; 2 * block];
+        let mut fwd_buf_l = if split_fft {
+            vec![0.0; 2 * block]
+        } else {
+            Vec::new()
+        };
+        let mut fwd_buf_r = if split_fft {
+            vec![0.0; 2 * block]
+        } else {
+            Vec::new()
+        };
+        let mut tail_l = vec![0.0; block];
+        let mut tail_r = vec![0.0; block];
+        let mut next_tail_l = if split_fft {
+            vec![0.0; block]
+        } else {
+            Vec::new()
+        };
+        let mut spec = fwd.make_output_vec();
+        let mut inv_scratch = inv.make_scratch_vec();
+        prefault_f32(&mut buf_l);
+        prefault_f32(&mut buf_r);
+        prefault_f32(&mut fwd_buf_l);
+        prefault_f32(&mut fwd_buf_r);
+        prefault_f32(&mut tail_l);
+        prefault_f32(&mut tail_r);
+        prefault_f32(&mut next_tail_l);
+        prefault_f32(&mut fft_in);
+        prefault_complex(&mut spec);
+        prefault_complex(&mut scratch);
+        prefault_complex(&mut inv_scratch);
+        let slots_l = (0..count).map(|_| Split::zeros(bins)).collect();
+        let slots_r = (0..count).map(|_| Split::zeros(bins)).collect();
         Some(Self {
             block,
-            buf_l: vec![0.0; 2 * block],
-            buf_r: vec![0.0; 2 * block],
-            fill: 0,
-            tail_l: vec![0.0; block],
-            tail_r: vec![0.0; block],
+            init_fill,
+            split_fft,
+            buf_l,
+            buf_r,
+            fwd_buf_l,
+            fwd_buf_r,
+            fwd_state: 0,
+            fill: init_fill,
+            tail_l,
+            tail_r,
+            next_tail_l,
+            inv_l_done: false,
             parts,
-            slots_l: vec![Split::zeros(bins); count],
-            slots_r: vec![Split::zeros(bins); count],
+            slots_l,
+            slots_r,
             slot_nz_l: vec![false; count],
             slot_nz_r: vec![false; count],
             slot: 0,
@@ -417,13 +620,76 @@ impl DualStage {
             acc_nz_l: false,
             acc_nz_r: false,
             summed: 0,
-            spec: fwd.make_output_vec(),
+            spec,
             fft_in,
             fwd_scratch: scratch,
-            inv_scratch: inv.make_scratch_vec(),
+            inv_scratch,
             fwd,
             inv,
         })
+    }
+    fn set_phase_stagger(&mut self, stagger: usize) {
+        if self.split_fft {
+            self.init_fill = stagger % self.block;
+            self.reset();
+        }
+    }
+    fn run_split_fwd_l(&mut self) {
+        let n = self.slots_l.len();
+        self.slot = if self.slot + 1 == n { 0 } else { self.slot + 1 };
+        let nz_l = self.fwd_buf_l.iter().any(|&v| v != 0.0);
+        if let Some(flag) = self.slot_nz_l.get_mut(self.slot) {
+            *flag = nz_l;
+        }
+        if nz_l {
+            self.fft_in.copy_from_slice(&self.fwd_buf_l);
+            let _ = self.fwd.process_with_scratch(
+                &mut self.fft_in,
+                &mut self.spec,
+                &mut self.fwd_scratch,
+            );
+            if let Some(x) = self.slots_l.get_mut(self.slot) {
+                x.set(&self.spec);
+            }
+        }
+        self.fwd_state = 1;
+    }
+    fn run_split_fwd_r(&mut self) {
+        let nz_r = self.fwd_buf_r.iter().any(|&v| v != 0.0);
+        if let Some(flag) = self.slot_nz_r.get_mut(self.slot) {
+            *flag = nz_r;
+        }
+        if nz_r {
+            self.fft_in.copy_from_slice(&self.fwd_buf_r);
+            let _ = self.fwd.process_with_scratch(
+                &mut self.fft_in,
+                &mut self.spec,
+                &mut self.fwd_scratch,
+            );
+            if let Some(x) = self.slots_r.get_mut(self.slot) {
+                x.set(&self.spec);
+            }
+        }
+        self.fwd_state = 0;
+    }
+    fn run_split_inv_l(&mut self) {
+        self.sum_to(self.acc_l.stride());
+        if self.acc_nz_l {
+            self.acc_l.copy_to_spec(&mut self.spec);
+            let _ = self.inv.process_with_scratch(
+                &mut self.spec,
+                &mut self.fft_in,
+                &mut self.inv_scratch,
+            );
+            if let Some(valid) = self.fft_in.get(self.block..2 * self.block) {
+                self.next_tail_l.copy_from_slice(valid);
+            }
+            self.acc_l.clear();
+            self.acc_nz_l = false;
+        } else {
+            self.next_tail_l.fill(0.0);
+        }
+        self.inv_l_done = true;
     }
     fn process(&mut self, xl: &[f32], xr: &[f32], yl: &mut [f32], yr: &mut [f32]) {
         let mut done = 0;
@@ -458,12 +724,40 @@ impl DualStage {
                 *o += t;
             }
             (self.fill, done) = (to, done + take);
-            let raw_upto = self.acc_l.bins() * self.fill / self.block;
-            let aligned_upto = ((raw_upto + 15) & !15).min(self.acc_l.stride());
-            self.sum_to(aligned_upto);
-            if self.fill == self.block {
-                self.fill = 0;
-                self.block_done();
+            if self.split_fft {
+                // Separate fwd_l (128), fwd_r (256), CMACs (256..block-128),
+                // inv_l (block-128), and inv_r (block) onto disjoint 128-frame
+                // blocks so at most one FFT executes per block.
+                if self.fwd_state == 2 && self.fill >= CHUNK {
+                    self.run_split_fwd_l();
+                }
+                if self.fwd_state == 1 && self.fill >= 2 * CHUNK {
+                    self.run_split_fwd_r();
+                }
+                let inv_l_at = self.block - CHUNK;
+                if self.fwd_state == 0 && !self.inv_l_done {
+                    if self.fill >= inv_l_at {
+                        self.run_split_inv_l();
+                    } else if self.fill > 2 * CHUNK {
+                        let sum_span = (self.block - 3 * CHUNK).max(CHUNK);
+                        let progress = (self.fill - 2 * CHUNK).min(sum_span);
+                        let raw_upto = self.acc_l.bins() * progress / sum_span;
+                        let aligned_upto = ((raw_upto + 15) & !15).min(self.acc_l.stride());
+                        self.sum_to(aligned_upto);
+                    }
+                }
+                if self.fill == self.block {
+                    self.fill = 0;
+                    self.block_done_split();
+                }
+            } else {
+                let raw_upto = self.acc_l.bins() * self.fill / self.block;
+                let aligned_upto = ((raw_upto + 15) & !15).min(self.acc_l.stride());
+                self.sum_to(aligned_upto);
+                if self.fill == self.block {
+                    self.fill = 0;
+                    self.block_done();
+                }
             }
         }
     }
@@ -657,9 +951,45 @@ impl DualStage {
         self.buf_l.copy_within(self.block..2 * self.block, 0);
         self.buf_r.copy_within(self.block..2 * self.block, 0);
     }
+    fn block_done_split(&mut self) {
+        if self.fwd_state == 2 {
+            self.run_split_fwd_l();
+        }
+        if self.fwd_state == 1 {
+            self.run_split_fwd_r();
+        }
+        if !self.inv_l_done {
+            self.run_split_inv_l();
+        }
+        if self.acc_nz_r {
+            self.acc_r.copy_to_spec(&mut self.spec);
+            let _ = self.inv.process_with_scratch(
+                &mut self.spec,
+                &mut self.fft_in,
+                &mut self.inv_scratch,
+            );
+            if let Some(valid) = self.fft_in.get(self.block..2 * self.block) {
+                self.tail_r.copy_from_slice(valid);
+            }
+            self.acc_r.clear();
+            self.acc_nz_r = false;
+        } else {
+            self.tail_r.fill(0.0);
+        }
+        std::mem::swap(&mut self.tail_l, &mut self.next_tail_l);
+        self.inv_l_done = false;
+        self.summed = 0;
+        self.fwd_buf_l.copy_from_slice(&self.buf_l);
+        self.fwd_buf_r.copy_from_slice(&self.buf_r);
+        self.fwd_state = 2;
+        self.buf_l.copy_within(self.block..2 * self.block, 0);
+        self.buf_r.copy_within(self.block..2 * self.block, 0);
+    }
     fn reset(&mut self) {
-        self.fill = 0;
+        self.fill = self.init_fill;
         self.slot = 0;
+        self.fwd_state = 0;
+        self.inv_l_done = false;
         self.acc_l.clear();
         self.acc_r.clear();
         self.acc_nz_l = false;
@@ -667,8 +997,11 @@ impl DualStage {
         self.summed = 0;
         self.buf_l.fill(0.0);
         self.buf_r.fill(0.0);
+        self.fwd_buf_l.fill(0.0);
+        self.fwd_buf_r.fill(0.0);
         self.tail_l.fill(0.0);
         self.tail_r.fill(0.0);
+        self.next_tail_l.fill(0.0);
         self.slot_nz_l.fill(false);
         self.slot_nz_r.fill(false);
     }
@@ -679,21 +1012,27 @@ struct Mono {
     stages: Vec<Stage>,
 }
 impl Mono {
-    fn new(ir: &[f32], planner: &mut RealFftPlanner<f32>) -> Self {
+    fn new(ir: &[f32], base_stagger: usize, planner: &mut RealFftPlanner<f32>) -> Self {
         let mut head = [0.0; HEAD];
         for (h, t) in head.iter_mut().rev().zip(ir) {
             *h = *t;
         }
         let mut from = HEAD;
         let mut stages = Vec::new();
-        for (block, to) in STAGES {
-            stages.extend(Stage::new(ir, block, from, to, planner));
+        for (idx, (block, to)) in STAGES.into_iter().enumerate() {
+            let init_fill = base_stagger + idx * CHUNK;
+            stages.extend(Stage::new(ir, block, from, to, init_fill, planner));
             from = to;
         }
         Self {
             head,
             line: [0.0; HEAD - 1 + CHUNK],
             stages,
+        }
+    }
+    fn set_phase_stagger(&mut self, base_stagger: usize) {
+        for (idx, s) in self.stages.iter_mut().enumerate() {
+            s.set_phase_stagger(base_stagger + idx * CHUNK);
         }
     }
     fn process(&mut self, io: &mut [f32]) {
@@ -725,15 +1064,16 @@ struct DualMono {
     stages: Vec<DualStage>,
 }
 impl DualMono {
-    fn new(ir: &[f32], planner: &mut RealFftPlanner<f32>) -> Self {
+    fn new(ir: &[f32], base_stagger: usize, planner: &mut RealFftPlanner<f32>) -> Self {
         let mut head = [0.0; HEAD];
         for (h, t) in head.iter_mut().rev().zip(ir) {
             *h = *t;
         }
         let mut from = HEAD;
         let mut stages = Vec::new();
-        for (block, to) in STAGES {
-            stages.extend(DualStage::new(ir, block, from, to, planner));
+        for (idx, (block, to)) in STAGES.into_iter().enumerate() {
+            let init_fill = base_stagger + idx * CHUNK;
+            stages.extend(DualStage::new(ir, block, from, to, init_fill, planner));
             from = to;
         }
         Self {
@@ -741,6 +1081,11 @@ impl DualMono {
             line_l: [0.0; HEAD - 1 + CHUNK],
             line_r: [0.0; HEAD - 1 + CHUNK],
             stages,
+        }
+    }
+    fn set_phase_stagger(&mut self, base_stagger: usize) {
+        for (idx, s) in self.stages.iter_mut().enumerate() {
+            s.set_phase_stagger(base_stagger + idx * CHUNK);
         }
     }
     fn process(&mut self, io_l: &mut [f32], io_r: &mut [f32]) {
@@ -1139,11 +1484,11 @@ impl Convolver {
         } else {
             let mut planner = RealFftPlanner::<f32>::new();
             if left == right {
-                Channels::Shared(Box::new(DualMono::new(left, &mut planner)))
+                Channels::Shared(Box::new(DualMono::new(left, 0, &mut planner)))
             } else {
                 Channels::Stereo {
-                    left: Box::new(Mono::new(left, &mut planner)),
-                    right: Box::new(Mono::new(right, &mut planner)),
+                    left: Box::new(Mono::new(left, 0, &mut planner)),
+                    right: Box::new(Mono::new(right, CHUNK, &mut planner)),
                 }
             }
         };
@@ -1181,6 +1526,23 @@ impl Convolver {
     }
     pub fn set_srate(&mut self, srate: f32) {
         self.srate = srate.clamp(0.05, 1.0);
+    }
+    /// Deterministically staggers this convolver's partitioned-FFT stage phases
+    /// by `index` so multiple convolvers on parallel buses never align their
+    /// 2048/8192-sample FFTs on the same audio block.
+    pub fn set_phase_stagger(&mut self, index: usize) {
+        self.reset();
+        let base = index.wrapping_mul(4 * CHUNK);
+        match &mut self.channels {
+            Channels::Stereo { left, right } => {
+                left.set_phase_stagger(base);
+                // Offset by 2 * CHUNK so right's forward FFT never lands on left's
+                // inverse FFT (`base + CHUNK` collides with `t = -base`).
+                right.set_phase_stagger(base + 2 * CHUNK);
+            }
+            Channels::Shared(dual) => dual.set_phase_stagger(base),
+            Channels::Empty | Channels::Fir64(_) | Channels::Fir128(_) | Channels::Fir256(_) => {}
+        }
     }
     pub fn process(&mut self, io: &mut [[f32; 2]]) {
         for chunk in io.chunks_mut(CHUNK) {
@@ -1552,6 +1914,123 @@ mod tests {
                 4096,
             );
             assert!(lp.len() <= 4096 && rp.len() <= 4096);
+        }
+    }
+
+    #[test]
+    fn split_fft_and_stagger_match_naive_across_chunk_sizes() {
+        // Long enough to engage all 4 stages (128, 512, 2048, 8192) including split-FFT stages.
+        let ir_len = 18_000;
+        let ir_l: Vec<f32> = (0..ir_len)
+            .map(|i| {
+                let t = i as f32;
+                let env = (-t / 4000.0).exp();
+                env * (t * 0.17).sin() * 0.25
+            })
+            .collect();
+        let ir_r: Vec<f32> = (0..ir_len)
+            .map(|i| {
+                let t = i as f32;
+                let env = (-t / 3500.0).exp();
+                env * (t * 0.23 + 0.7).cos() * 0.25
+            })
+            .collect();
+
+        // Short burst input so naive reference convolution is fast and exact.
+        let total = 26_000;
+        let mut src = vec![[0.0f32; 2]; total];
+        for (i, frame) in src.iter_mut().take(1500).enumerate() {
+            let t = i as f32;
+            frame[0] = (t * 0.31).sin() * 0.6;
+            frame[1] = (t * 0.43 + 0.5).cos() * 0.5;
+        }
+
+        // Reference via un-staggered 128-frame blocks and direct check on first 2048 + late tail.
+        let mut ref_shared = Convolver::new(&ir_l, &ir_l);
+        let mut ref_shared_out = src.clone();
+        for chunk in ref_shared_out.chunks_mut(128) {
+            ref_shared.process(chunk);
+        }
+
+        let mut ref_stereo = Convolver::new(&ir_l, &ir_r);
+        let mut ref_stereo_out = src.clone();
+        for chunk in ref_stereo_out.chunks_mut(128) {
+            ref_stereo.process(chunk);
+        }
+
+        // Check spot-samples against direct time-domain convolution (including late 8192-stage taps).
+        for &n in &[0usize, 127, 512, 2048, 8192, 16384, 18500] {
+            let mut sum_l = 0.0f64;
+            let mut sum_r = 0.0f64;
+            let k_max = n.min(ir_len - 1);
+            for k in 0..=k_max {
+                sum_l += f64::from(src[n - k][0]) * f64::from(ir_l[k]);
+                sum_r += f64::from(src[n - k][1]) * f64::from(ir_r[k]);
+            }
+            assert!(
+                (f64::from(ref_stereo_out[n][0]) - sum_l).abs() < 2e-4,
+                "stereo L mismatch at {n}: got {} want {sum_l}",
+                ref_stereo_out[n][0]
+            );
+            assert!(
+                (f64::from(ref_stereo_out[n][1]) - sum_r).abs() < 2e-4,
+                "stereo R mismatch at {n}: got {} want {sum_r}",
+                ref_stereo_out[n][1]
+            );
+            assert!(
+                (f64::from(ref_shared_out[n][0]) - sum_l).abs() < 2e-4,
+                "shared L mismatch at {n}: got {} want {sum_l}",
+                ref_shared_out[n][0]
+            );
+        }
+
+        // Now verify arbitrary phase staggers and odd/large chunk sizes match bit-close to reference.
+        for &(stagger, chunks) in &[
+            (1usize, &[13usize, 64, 128, 7, 512, 1][..]),
+            (5usize, &[64usize, 64, 128, 257][..]),
+            (13usize, &[31usize, 128, 1024, 5][..]),
+        ] {
+            let mut conv_shared = Convolver::new(&ir_l, &ir_l);
+            conv_shared.set_phase_stagger(stagger);
+            let mut out_shared = src.clone();
+            let mut pos = 0;
+            let mut ci = 0;
+            while pos < total {
+                let n = chunks[ci % chunks.len()].min(total - pos);
+                conv_shared.process(&mut out_shared[pos..pos + n]);
+                pos += n;
+                ci += 1;
+            }
+            let max_err_shared = out_shared
+                .iter()
+                .zip(&ref_shared_out)
+                .map(|(a, b)| (a[0] - b[0]).abs().max((a[1] - b[1]).abs()))
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_err_shared < 5e-5,
+                "shared stagger={stagger} max_err={max_err_shared}"
+            );
+
+            let mut conv_stereo = Convolver::new(&ir_l, &ir_r);
+            conv_stereo.set_phase_stagger(stagger);
+            let mut out_stereo = src.clone();
+            pos = 0;
+            ci = 0;
+            while pos < total {
+                let n = chunks[ci % chunks.len()].min(total - pos);
+                conv_stereo.process(&mut out_stereo[pos..pos + n]);
+                pos += n;
+                ci += 1;
+            }
+            let max_err_stereo = out_stereo
+                .iter()
+                .zip(&ref_stereo_out)
+                .map(|(a, b)| (a[0] - b[0]).abs().max((a[1] - b[1]).abs()))
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_err_stereo < 5e-5,
+                "stereo stagger={stagger} max_err={max_err_stereo}"
+            );
         }
     }
 }

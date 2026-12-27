@@ -87,6 +87,145 @@ impl Huovilainen {
         flush(self.state.as_flattened_mut());
     }
 
+    /// Processes 4 independent stereo Huovilainen filters in lockstep via 8-lane AVX2+FMA.
+    pub fn process_4_batch(filters: [&mut Self; 4], io: [&mut [[f32; 2]]; 4], gains: [f64; 4]) {
+        let [f0, f1, f2, f3] = filters;
+        let params = [
+            kontra_dsp_core::simd::filter::HuovilainenParams {
+                g: f0.g,
+                feedback: f0.feedback,
+                fat: f0.fat,
+                weights: f0.weights,
+                gain: gains[0],
+            },
+            kontra_dsp_core::simd::filter::HuovilainenParams {
+                g: f1.g,
+                feedback: f1.feedback,
+                fat: f1.fat,
+                weights: f1.weights,
+                gain: gains[1],
+            },
+            kontra_dsp_core::simd::filter::HuovilainenParams {
+                g: f2.g,
+                feedback: f2.feedback,
+                fat: f2.fat,
+                weights: f2.weights,
+                gain: gains[2],
+            },
+            kontra_dsp_core::simd::filter::HuovilainenParams {
+                g: f3.g,
+                feedback: f3.feedback,
+                fat: f3.fat,
+                weights: f3.weights,
+                gain: gains[3],
+            },
+        ];
+        kontra_dsp_core::simd::filter::huovilainen_4voice_block(
+            io,
+            [&mut f0.state, &mut f1.state, &mut f2.state, &mut f3.state],
+            [
+                f0.halfband.as_mut(),
+                f1.halfband.as_mut(),
+                f2.halfband.as_mut(),
+                f3.halfband.as_mut(),
+            ],
+            &params,
+        );
+        for f in [f0, f1, f2, f3] {
+            flush(f.state.as_flattened_mut());
+        }
+    }
+
+    /// Processes 8 independent stereo Huovilainen filters in lockstep via 16-lane AVX-512F.
+    pub fn process_8_batch(filters: [&mut Self; 8], io: [&mut [[f32; 2]]; 8], gains: [f64; 8]) {
+        let [f0, f1, f2, f3, f4, f5, f6, f7] = filters;
+        let params = [
+            kontra_dsp_core::simd::filter::HuovilainenParams {
+                g: f0.g,
+                feedback: f0.feedback,
+                fat: f0.fat,
+                weights: f0.weights,
+                gain: gains[0],
+            },
+            kontra_dsp_core::simd::filter::HuovilainenParams {
+                g: f1.g,
+                feedback: f1.feedback,
+                fat: f1.fat,
+                weights: f1.weights,
+                gain: gains[1],
+            },
+            kontra_dsp_core::simd::filter::HuovilainenParams {
+                g: f2.g,
+                feedback: f2.feedback,
+                fat: f2.fat,
+                weights: f2.weights,
+                gain: gains[2],
+            },
+            kontra_dsp_core::simd::filter::HuovilainenParams {
+                g: f3.g,
+                feedback: f3.feedback,
+                fat: f3.fat,
+                weights: f3.weights,
+                gain: gains[3],
+            },
+            kontra_dsp_core::simd::filter::HuovilainenParams {
+                g: f4.g,
+                feedback: f4.feedback,
+                fat: f4.fat,
+                weights: f4.weights,
+                gain: gains[4],
+            },
+            kontra_dsp_core::simd::filter::HuovilainenParams {
+                g: f5.g,
+                feedback: f5.feedback,
+                fat: f5.fat,
+                weights: f5.weights,
+                gain: gains[5],
+            },
+            kontra_dsp_core::simd::filter::HuovilainenParams {
+                g: f6.g,
+                feedback: f6.feedback,
+                fat: f6.fat,
+                weights: f6.weights,
+                gain: gains[6],
+            },
+            kontra_dsp_core::simd::filter::HuovilainenParams {
+                g: f7.g,
+                feedback: f7.feedback,
+                fat: f7.fat,
+                weights: f7.weights,
+                gain: gains[7],
+            },
+        ];
+        kontra_dsp_core::simd::filter::huovilainen_8voice_block(
+            io,
+            [
+                &mut f0.state,
+                &mut f1.state,
+                &mut f2.state,
+                &mut f3.state,
+                &mut f4.state,
+                &mut f5.state,
+                &mut f6.state,
+                &mut f7.state,
+            ],
+            [
+                f0.halfband.as_mut(),
+                f1.halfband.as_mut(),
+                f2.halfband.as_mut(),
+                f3.halfband.as_mut(),
+                f4.halfband.as_mut(),
+                f5.halfband.as_mut(),
+                f6.halfband.as_mut(),
+                f7.halfband.as_mut(),
+            ],
+            &params,
+        );
+        for f in [f0, f1, f2, f3, f4, f5, f6, f7] {
+            flush(f.state.as_flattened_mut());
+        }
+    }
+
     #[must_use]
     pub fn is_silent(&self) -> bool {
         self.state.iter().flatten().all(|s| s.abs() < 1e-10)

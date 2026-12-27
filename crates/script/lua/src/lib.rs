@@ -11,7 +11,7 @@
 //! hijacks the embedder's global allocator by default.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use kontra_vm::{Action, CoId, Faults, Foreign, HostApi, HostCall, HostValue, Machine, Step, Text};
@@ -1006,6 +1006,13 @@ fn module_name(name: &str) -> String {
 fn sandbox() -> mlua::Result<(Lua, Arc<AtomicU32>, Arc<AtomicU32>)> {
     let libs = StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::COROUTINE | StdLib::BIT;
     let lua = Lua::new_with(libs, LuaOptions::new())?;
+    // `prelude.lua` overrides `ipairs` for UVI container tables (`mt.__list`),
+    // so mark it mutable to keep Luau's `FORGPREP_INEXT` from bypassing it.
+    lua.set_compiler(
+        mlua::chunk::Compiler::new()
+            .set_optimization_level(2)
+            .add_mutable_global("ipairs"),
+    );
     lua.set_memory_limit(MEMORY)?;
     // Luau seeds `math.random` from the clock; a fixed seed makes a program
     // play the same on every load, as KSP's `random` does (Behaviour's rng),
@@ -1090,6 +1097,8 @@ fn state(
         Arc::clone(modules),
     );
     let loaded = lua.create_table()?;
+    let runtime_safeenv = Arc::new(AtomicBool::new(true));
+    let req_safeenv = Arc::clone(&runtime_safeenv);
     globals.set(
         "require",
         lua.create_function(move |lua, name: String| {
@@ -1107,7 +1116,13 @@ fn state(
                 .ok_or_else(|| mlua::Error::runtime(format!("module {name} not found")))?;
             let value = match literal::read(lua, text) {
                 Some(value) => value,
-                None => lua.load(text.as_str()).set_name(&name).call(())?,
+                None => load_with_live_globals(
+                    lua,
+                    text.as_str(),
+                    &name,
+                    req_safeenv.load(Ordering::Relaxed),
+                )?
+                .call(())?,
             };
             let value = if value.is_nil() {
                 Value::Boolean(true)
@@ -1148,12 +1163,108 @@ fn state(
             Ok(out)
         })?,
     )?;
-    lua.load(PRELUDE).set_name("prelude").exec()?;
-    lua.load(WIDGETS).set_name("widgets").exec()?;
-    lua.load(source).set_name("script").exec()?;
+    let builtin_snapshot = snapshot_fastcall_builtins(&globals);
+    load_with_live_globals(&lua, PRELUDE, "prelude", true)?.call::<()>(())?;
+    load_with_live_globals(&lua, WIDGETS, "widgets", true)?.call::<()>(())?;
+    load_with_live_globals(&lua, source, "script", true)?.call::<()>(())?;
     globals.get::<Function>("__restore")?.call::<()>(())?;
+    // If a script monkey-patched any Luau fastcall builtin (as opposed to
+    // adding new helpers like `table.contains`), disable `safeenv` so runtime
+    // calls always honor the override instead of taking Luau's fastcall path.
+    if !fastcall_builtins_intact(&globals, &builtin_snapshot) {
+        runtime_safeenv.store(false, Ordering::Relaxed);
+        globals.set_safeenv(false);
+    }
     limit.store(UI_CHECKPOINTS, Ordering::Relaxed);
     Ok((lua, checkpoints))
+}
+
+/// Compiles and loads a Lua chunk with `safeenv = false` during `luau_load`
+/// so mutable thread globals are never frozen into `GETIMPORT` constant slots,
+/// then restores `safeenv` to `runtime_safeenv` so execution stays on Luau's
+/// native codegen and fastcall paths when all fastcall builtins are intact.
+fn load_with_live_globals(
+    lua: &Lua,
+    source: &str,
+    name: &str,
+    runtime_safeenv: bool,
+) -> mlua::Result<Function> {
+    let globals = lua.globals();
+    globals.set_safeenv(false);
+    let loaded = lua.load(source).set_name(name).into_function();
+    globals.set_safeenv(runtime_safeenv);
+    loaded
+}
+
+/// Luau global / stdlib fastcall builtins that `safeenv = true` accelerates
+/// directly (`ipairs` is already marked mutable in `Compiler`; `math.pow` is
+/// polyfilled identically to `a ^ b` by `prelude.lua`).
+const FASTCALL_GLOBALS: &[&str] = &[
+    "assert",
+    "getmetatable",
+    "next",
+    "pairs",
+    "pcall",
+    "rawequal",
+    "rawget",
+    "rawlen",
+    "rawset",
+    "select",
+    "setmetatable",
+    "tonumber",
+    "tostring",
+    "type",
+    "typeof",
+    "unpack",
+    "xpcall",
+];
+
+const FASTCALL_LIBS: &[(&str, &[&str])] = &[
+    (
+        "math",
+        &[
+            "abs", "acos", "asin", "atan", "atan2", "ceil", "clamp", "cos", "cosh", "deg", "exp",
+            "floor", "fmod", "frexp", "isfinite", "isinf", "isnan", "ldexp", "lerp", "log",
+            "log10", "max", "min", "modf", "rad", "round", "sign", "sin", "sinh", "sqrt", "tan",
+            "tanh",
+        ],
+    ),
+    ("string", &["byte", "char", "len", "sub"]),
+    ("table", &["insert", "unpack"]),
+    (
+        "bit32",
+        &[
+            "arshift", "band", "bnot", "bor", "btest", "bxor", "byteswap", "countlz", "countrz",
+            "extract", "lrotate", "lshift", "replace", "rrotate", "rshift",
+        ],
+    ),
+];
+
+fn snapshot_fastcall_builtins(globals: &Table) -> Vec<usize> {
+    let mut ptrs = Vec::with_capacity(FASTCALL_GLOBALS.len() + 64);
+    for &name in FASTCALL_GLOBALS {
+        ptrs.push(
+            globals
+                .raw_get::<Value>(name)
+                .map_or(0, |v| v.to_pointer() as usize),
+        );
+    }
+    for &(lib, members) in FASTCALL_LIBS {
+        let tbl = globals.raw_get::<Table>(lib).ok();
+        ptrs.push(tbl.as_ref().map_or(0, |t| t.to_pointer() as usize));
+        for &m in members {
+            ptrs.push(
+                tbl.as_ref()
+                    .and_then(|t| t.raw_get::<Value>(m).ok())
+                    .map_or(0, |v| v.to_pointer() as usize),
+            );
+        }
+    }
+    ptrs
+}
+
+fn fastcall_builtins_intact(globals: &Table, expected: &[usize]) -> bool {
+    snapshot_fastcall_builtins(globals) == expected
 }
 
 /// Ends a run's slice mode when it drops, however the run ends.
@@ -3740,8 +3851,51 @@ mod tests {
             local p = Part(42)
             assert(p.x == 42)
             assert(Program.parent:getParameter("Name") == "Part 1")
+
+            -- VWinds `hornScript3` extends `table` with custom helpers (`function table.contains(...)`);
+            -- stdlib tables must stay writable while `safeenv = true` enables Luau native codegen.
+            function table.contains(t, elem)
+                for i, v in ipairs(t) do
+                    if v == elem then return i end
+                end
+                return false
+            end
+            assert(table.contains({10, 20, 30}, 20) == 2)
         "#;
         compile(source, &[], &[]).expect("AsyncUpdater & Part contract");
+
+        // Monkey-patching a Luau fastcall builtin (`math.floor`) must automatically
+        // disable `safeenv` so callbacks always honor the custom override.
+        let patched = r#"
+            local orig_floor = math.floor
+            math.floor = function(x) return orig_floor(x) + 100 end
+            function onNote(e)
+                local v = math.floor(e.note + 0.7)
+                assert(v == e.note + 100, "expected patched math.floor, got " .. tostring(v))
+            end
+        "#;
+        let mut machine = compile(patched, &[], &[])
+            .expect("patched math.floor compile")
+            .machine();
+        struct NoteHost;
+        impl HostApi for NoteHost {
+            fn call(&mut self, call: HostCall<'_>) -> HostValue {
+                match call.action {
+                    Action::EventId => HostValue::Int(1),
+                    Action::EventNote => HostValue::Int(60),
+                    Action::EventVelocity => HostValue::Int(100),
+                    _ => HostValue::Int(0),
+                }
+            }
+        }
+        let co = machine.start(Callbacks::NOTE, 0).expect("start");
+        assert_eq!(finish!(machine, co, &mut NoteHost), Step::Done);
+        assert_eq!(
+            machine.faults().bad_code,
+            0,
+            "{}",
+            machine.faults().last_error.as_str()
+        );
     }
 
     #[test]

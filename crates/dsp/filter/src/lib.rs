@@ -1332,6 +1332,162 @@ impl Svf {
         }
         Self::finish_full_batch(&mut filters, &mut io, &ends, n, both);
     }
+
+    #[must_use]
+    #[inline]
+    pub fn is_one_pole_simd_eligible(&self) -> bool {
+        matches!(self.ladder, Some(Kernel::OnePole(_)))
+    }
+
+    #[inline]
+    fn process_n_one_pole_batch<const N: usize>(filters: [&mut Self; N], io: [&mut [[f32; 2]]; N]) {
+        for (f, buf) in filters.into_iter().zip(io) {
+            if buf.is_empty() {
+                continue;
+            }
+            if let Some(Kernel::OnePole(state)) = &mut f.ladder {
+                if *state == [0.0; 2] && buf.iter().all(|s| s[0] == 0.0 && s[1] == 0.0) {
+                    continue;
+                }
+                let gain = f64::from(f.shape.gain);
+                let one_minus_a = 1.0 - f.one_pole_a;
+                if f.shape.pass == Pass::High {
+                    run_one_pole::<true>(buf, state, one_minus_a, gain);
+                } else {
+                    run_one_pole::<false>(buf, state, one_minus_a, gain);
+                }
+            } else {
+                f.process(buf);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn process_4_one_pole_batch(filters: [&mut Self; 4], io: [&mut [[f32; 2]]; 4]) {
+        Self::process_n_one_pole_batch(filters, io);
+    }
+
+    #[inline]
+    pub fn process_8_one_pole_batch(filters: [&mut Self; 8], io: [&mut [[f32; 2]]; 8]) {
+        Self::process_n_one_pole_batch(filters, io);
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn is_huovilainen_simd_eligible(&self) -> bool {
+        matches!(self.ladder, Some(Kernel::Explicit(_)))
+    }
+
+    #[inline]
+    pub fn process_4_huovilainen_batch(mut filters: [&mut Self; 4], mut io: [&mut [[f32; 2]]; 4]) {
+        let mut gains = [1.0f64; 4];
+        for (gain, f) in gains.iter_mut().zip(filters.iter_mut()) {
+            let last = usize::from(f.shape.stages.clamp(1, 3) - 1);
+            let k = f.shape.damping.get(last).copied().unwrap_or(2.0);
+            *gain = f64::from(f.shape.gain);
+            if let Some(Kernel::Explicit(l)) = &mut f.ladder {
+                l.tune(f64::from(f.hz), f.rate, 1.0 - f64::from(k) / 2.0);
+            }
+        }
+        let [f0, f1, f2, f3] = filters;
+        if let (
+            Some(Kernel::Explicit(l0)),
+            Some(Kernel::Explicit(l1)),
+            Some(Kernel::Explicit(l2)),
+            Some(Kernel::Explicit(l3)),
+        ) = (
+            &mut f0.ladder,
+            &mut f1.ladder,
+            &mut f2.ladder,
+            &mut f3.ladder,
+        ) {
+            Huovilainen::process_4_batch([l0, l1, l2, l3], io, gains);
+        } else {
+            for (f, buf) in [f0, f1, f2, f3].into_iter().zip(io.iter_mut()) {
+                f.process(buf);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn process_8_huovilainen_batch(mut filters: [&mut Self; 8], mut io: [&mut [[f32; 2]]; 8]) {
+        let mut gains = [1.0f64; 8];
+        for (gain, f) in gains.iter_mut().zip(filters.iter_mut()) {
+            let last = usize::from(f.shape.stages.clamp(1, 3) - 1);
+            let k = f.shape.damping.get(last).copied().unwrap_or(2.0);
+            *gain = f64::from(f.shape.gain);
+            if let Some(Kernel::Explicit(l)) = &mut f.ladder {
+                l.tune(f64::from(f.hz), f.rate, 1.0 - f64::from(k) / 2.0);
+            }
+        }
+        let [f0, f1, f2, f3, f4, f5, f6, f7] = filters;
+        if let (
+            Some(Kernel::Explicit(l0)),
+            Some(Kernel::Explicit(l1)),
+            Some(Kernel::Explicit(l2)),
+            Some(Kernel::Explicit(l3)),
+            Some(Kernel::Explicit(l4)),
+            Some(Kernel::Explicit(l5)),
+            Some(Kernel::Explicit(l6)),
+            Some(Kernel::Explicit(l7)),
+        ) = (
+            &mut f0.ladder,
+            &mut f1.ladder,
+            &mut f2.ladder,
+            &mut f3.ladder,
+            &mut f4.ladder,
+            &mut f5.ladder,
+            &mut f6.ladder,
+            &mut f7.ladder,
+        ) {
+            Huovilainen::process_8_batch([l0, l1, l2, l3, l4, l5, l6, l7], io, gains);
+        } else {
+            for (f, buf) in [f0, f1, f2, f3, f4, f5, f6, f7]
+                .into_iter()
+                .zip(io.iter_mut())
+            {
+                f.process(buf);
+            }
+        }
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn is_zero_delay_simd_eligible(&self) -> bool {
+        matches!(self.ladder, Some(Kernel::ZeroDelay(_)))
+    }
+
+    #[inline]
+    fn process_n_zero_delay_batch<const N: usize>(
+        filters: [&mut Self; N],
+        io: [&mut [[f32; 2]]; N],
+    ) {
+        for (f, buf) in filters.into_iter().zip(io) {
+            if buf.is_empty() {
+                continue;
+            }
+            let last = usize::from(f.shape.stages.clamp(1, 3) - 1);
+            let k = f.shape.damping.get(last).copied().unwrap_or(2.0);
+            let (hz, r) = (f64::from(f.hz), 1.0 - f64::from(k) / 2.0);
+            let gain = f64::from(f.shape.gain);
+            if let Some(Kernel::ZeroDelay(l)) = &mut f.ladder {
+                l.tune(hz, f.rate, r);
+                l.process(buf, gain);
+            } else {
+                f.process(buf);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn process_4_zero_delay_batch(filters: [&mut Self; 4], io: [&mut [[f32; 2]]; 4]) {
+        Self::process_n_zero_delay_batch(filters, io);
+    }
+
+    #[inline]
+    pub fn process_8_zero_delay_batch(filters: [&mut Self; 8], io: [&mut [[f32; 2]]; 8]) {
+        Self::process_n_zero_delay_batch(filters, io);
+    }
 }
 
 #[cfg(test)]
@@ -2344,6 +2500,221 @@ mod tests {
             .map(|(a, b)| (a[0] - b[0]).abs().max((a[1] - b[1]).abs()))
             .fold(0.0f32, f32::max);
         assert!(batch_err < 1e-4, "band_2v1 batch4 err={batch_err:e}");
+    }
+
+    #[test]
+    fn one_pole_huovilainen_and_zero_delay_batches_match_scalar() {
+        enum BatchKind {
+            OnePole,
+            Huovilainen,
+            ZeroDelay,
+        }
+        let len = 64;
+        // Exercise 8-voice (AVX-512 / 2x AVX2) and 4-voice (AVX2) batches across
+        // heterogeneous per-voice params, non-LP4 taps, zero-resonance fast-path,
+        // and high sample rate (`96 kHz`, where Huovilainen disables 2x halfband).
+        let cases: &[(u32, BatchKind, [Shape; 8])] = &[
+            (
+                48_000,
+                BatchKind::OnePole,
+                std::array::from_fn(|v| Shape {
+                    pass: if v % 2 == 0 { Pass::Low } else { Pass::High },
+                    hz: 500.0 + v as f32 * 350.0,
+                    stages: 0,
+                    damping: [2.0; 3],
+                    gain: 0.8 + v as f32 * 0.03,
+                    band_2v1: false,
+                    ladder: Some(LadderKind::OnePole),
+                }),
+            ),
+            (
+                48_000,
+                BatchKind::Huovilainen,
+                std::array::from_fn(|v| Shape {
+                    pass: Pass::Low,
+                    hz: 900.0 + v as f32 * 320.0,
+                    stages: 1,
+                    damping: [0.7 + v as f32 * 0.14, 2.0, 2.0],
+                    gain: 1.0,
+                    band_2v1: false,
+                    ladder: Some(LadderKind::Explicit { taps: 4, fat: 0.5 }),
+                }),
+            ),
+            (
+                48_000,
+                BatchKind::Huovilainen,
+                std::array::from_fn(|v| Shape {
+                    pass: [Pass::Low, Pass::Band, Pass::High, Pass::Low][v % 4],
+                    hz: 1200.0 + v as f32 * 250.0,
+                    stages: 1,
+                    damping: [2.0, 2.0, 2.0], // zero-resonance fast-path (`any_resonant = false`)
+                    gain: 1.0,
+                    band_2v1: false,
+                    ladder: Some(LadderKind::Explicit {
+                        taps: if v % 2 == 0 { 2 } else { 4 },
+                        fat: 0.25,
+                    }),
+                }),
+            ),
+            (
+                96_000,
+                BatchKind::Huovilainen,
+                std::array::from_fn(|v| Shape {
+                    pass: Pass::Low,
+                    hz: 1500.0 + v as f32 * 400.0,
+                    stages: 1,
+                    damping: [0.9 + v as f32 * 0.1, 2.0, 2.0],
+                    gain: 1.0,
+                    band_2v1: false,
+                    ladder: Some(LadderKind::Explicit { taps: 4, fat: 0.4 }),
+                }),
+            ),
+            (
+                48_000,
+                BatchKind::ZeroDelay,
+                std::array::from_fn(|v| Shape {
+                    pass: Pass::Low,
+                    hz: 1400.0 + v as f32 * 280.0,
+                    stages: 1,
+                    damping: [0.75 + v as f32 * 0.12, 2.0, 2.0],
+                    gain: 1.0,
+                    band_2v1: false,
+                    ladder: Some(LadderKind::ZeroDelay(4)),
+                }),
+            ),
+        ];
+        for (rate, kind, shapes) in cases {
+            let src: Vec<Vec<[f32; 2]>> = (0..8)
+                .map(|v| {
+                    (0..len)
+                        .map(|i| {
+                            let t = i as f32 + v as f32 * 0.37;
+                            [(t * 0.21).sin() * 0.5, (t * 0.33 + 0.4).cos() * 0.4]
+                        })
+                        .collect()
+                })
+                .collect();
+            let make_filters = || -> [Svf; 8] {
+                std::array::from_fn(|v| {
+                    let mut f = Svf::new(shapes[v]);
+                    f.retune(shapes[v], *rate);
+                    f
+                })
+            };
+            let mut scalar_filters = make_filters();
+            let mut batch8_filters = make_filters();
+            let mut batch4_filters = make_filters();
+            let mut scalar_bufs = src.clone();
+            let mut batch8_bufs = src.clone();
+            let mut batch4_bufs = src;
+            for (f, b) in scalar_filters.iter_mut().zip(scalar_bufs.iter_mut()) {
+                f.process(b);
+            }
+            let [f0, f1, f2, f3, f4, f5, f6, f7] = &mut batch8_filters;
+            let [b0, b1, b2, b3, b4, b5, b6, b7] = &mut batch8_bufs[..] else {
+                panic!("expected 8 buffers");
+            };
+            let [g0, g1, g2, g3, _, _, _, _] = &mut batch4_filters;
+            let [c0, c1, c2, c3, _, _, _, _] = &mut batch4_bufs[..] else {
+                panic!("expected 8 buffers");
+            };
+            let tol = match kind {
+                BatchKind::OnePole => {
+                    assert!(f0.is_one_pole_simd_eligible());
+                    Svf::process_8_one_pole_batch(
+                        [f0, f1, f2, f3, f4, f5, f6, f7],
+                        [
+                            b0.as_mut_slice(),
+                            b1.as_mut_slice(),
+                            b2.as_mut_slice(),
+                            b3.as_mut_slice(),
+                            b4.as_mut_slice(),
+                            b5.as_mut_slice(),
+                            b6.as_mut_slice(),
+                            b7.as_mut_slice(),
+                        ],
+                    );
+                    Svf::process_4_one_pole_batch(
+                        [g0, g1, g2, g3],
+                        [
+                            c0.as_mut_slice(),
+                            c1.as_mut_slice(),
+                            c2.as_mut_slice(),
+                            c3.as_mut_slice(),
+                        ],
+                    );
+                    0.0
+                }
+                BatchKind::Huovilainen => {
+                    assert!(f0.is_huovilainen_simd_eligible());
+                    Svf::process_8_huovilainen_batch(
+                        [f0, f1, f2, f3, f4, f5, f6, f7],
+                        [
+                            b0.as_mut_slice(),
+                            b1.as_mut_slice(),
+                            b2.as_mut_slice(),
+                            b3.as_mut_slice(),
+                            b4.as_mut_slice(),
+                            b5.as_mut_slice(),
+                            b6.as_mut_slice(),
+                            b7.as_mut_slice(),
+                        ],
+                    );
+                    Svf::process_4_huovilainen_batch(
+                        [g0, g1, g2, g3],
+                        [
+                            c0.as_mut_slice(),
+                            c1.as_mut_slice(),
+                            c2.as_mut_slice(),
+                            c3.as_mut_slice(),
+                        ],
+                    );
+                    5e-4
+                }
+                BatchKind::ZeroDelay => {
+                    assert!(f0.is_zero_delay_simd_eligible());
+                    Svf::process_8_zero_delay_batch(
+                        [f0, f1, f2, f3, f4, f5, f6, f7],
+                        [
+                            b0.as_mut_slice(),
+                            b1.as_mut_slice(),
+                            b2.as_mut_slice(),
+                            b3.as_mut_slice(),
+                            b4.as_mut_slice(),
+                            b5.as_mut_slice(),
+                            b6.as_mut_slice(),
+                            b7.as_mut_slice(),
+                        ],
+                    );
+                    Svf::process_4_zero_delay_batch(
+                        [g0, g1, g2, g3],
+                        [
+                            c0.as_mut_slice(),
+                            c1.as_mut_slice(),
+                            c2.as_mut_slice(),
+                            c3.as_mut_slice(),
+                        ],
+                    );
+                    0.0
+                }
+            };
+            for (v, (sb, bb)) in scalar_bufs.iter().zip(&batch8_bufs).enumerate() {
+                let err = sb
+                    .iter()
+                    .zip(bb)
+                    .map(|(a, b)| (a[0] - b[0]).abs().max((a[1] - b[1]).abs()))
+                    .fold(0.0f32, f32::max);
+                assert!(err <= tol, "8v rate={rate} voice {v} err={err:e} > {tol:e}");
+            }
+            for (v, (sb, bb)) in scalar_bufs.iter().take(4).zip(&batch4_bufs).enumerate() {
+                let err = sb
+                    .iter()
+                    .zip(bb)
+                    .map(|(a, b)| (a[0] - b[0]).abs().max((a[1] - b[1]).abs()))
+                    .fold(0.0f32, f32::max);
+                assert!(err <= tol, "4v rate={rate} voice {v} err={err:e} > {tol:e}");
+            }
+        }
     }
 }
 

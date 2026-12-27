@@ -191,6 +191,14 @@ pub fn load(modules: &[(String, String)], entry: &str) -> Result<Page, Diagnosti
     let load = arena.load();
     let (lua, checkpoints, limit) =
         crate::sandbox().map_err(|e| Diagnostic::lua("native_ui", e))?;
+    // `PRELUDE` wraps `math.ceil` / `math.floor` to drop `-0.0` (Kontakt
+    // integer rounding); disable their compile-time builtin folding so
+    // `-O2` always calls the wrappers.
+    lua.set_compiler(
+        mlua::chunk::Compiler::new()
+            .set_optimization_level(2)
+            .set_disabled_builtins(["math.ceil", "math.floor"]),
+    );
     let require = (|| -> mlua::Result<Function> {
         lua.load(PRELUDE).set_name("native_ui").exec()?;
         let req = require(&lua, sources)?;

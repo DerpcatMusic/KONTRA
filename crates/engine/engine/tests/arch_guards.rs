@@ -1351,12 +1351,15 @@ fn dsp_primitives_are_not_duplicated_and_no_dead_oracle_cores() {
     //   zero-DC-step Kolor/Dirt saturation, monotonic CaptureRing silence advance, finite_clamp hardening,
     //   plus zero-resonance Huovilainen ladder fast-path and shared linked-compressor recurrence.
     // Parity Lane 2: O(1) Shifter::idle, Pair::idle & Network::idle fast paths (+139 lines in crates/dsp).
-    const DSP_CAP: usize = 43_220;
+    // UVI CPU/click wave: AVX-512/AVX2 8/4-voice Huovilainen/OnePole/ZeroDelay SIMD filter batching,
+    // split-FFT convolver scheduling + phase stagger, and post-feedback ModDelay boost shelf (44,519).
+    const DSP_CAP: usize = 44_535;
     // - `crates/engine/voice` (9,368): bounded continuous linear/cubic spans and cached extreme-pitch sinc coefficients.
     const VOICE_CAP: usize = 9_380;
     // Parity Lane 2: F4 $ALL_GROUPS batch purge/unpurge, H1 read-only par accessors + CSR follow_groups +
     // awake chain tracking, and H4 lock-free DiskIrPool off-thread disk IR staging (20,265).
-    const ENGINE_CAP: usize = 20_280;
+    // UVI CPU wave: SIMD batch dispatch for OnePole/Huovilainen/ZeroDelay & zero-gain UVI zone culling (20,292).
+    const ENGINE_CAP: usize = 20_300;
     assert!(
         dsp_prod <= DSP_CAP,
         "crates/dsp production lines regressed: {dsp_prod} > {DSP_CAP}"

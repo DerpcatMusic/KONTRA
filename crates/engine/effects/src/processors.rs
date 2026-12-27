@@ -330,6 +330,14 @@ impl DspUnit {
     }
 }
 
+impl Dsp {
+    pub fn set_phase_stagger(&mut self, index: usize) {
+        if let Self::Wet(DspUnit::Space(s), _) = self {
+            s.set_phase_stagger(index);
+        }
+    }
+}
+
 const PASS: ir::Compressor = ir::Compressor {
     threshold_db: 0.0,
     ratio: 1.0,

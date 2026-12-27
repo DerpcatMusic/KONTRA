@@ -89,7 +89,12 @@ impl Engine {
                 continue;
             }
             let vg = self.zone_voice_group(zone);
-            let selected = accept(zone.trigger)
+            // Zones with exact-zero static gain (e.g. bypassed UVI oscillators at
+            // `SILENT_OSC_DB = -1000 dB`) are skipped at note-on, matching Falcon
+            // `Bypass` (unmuting takes effect on subsequent notes rather than
+            // spawning silent streaming voices for every bypassed oscillator).
+            let selected = zone.gain != 0.0
+                && accept(zone.trigger)
                 && self.masks.allows(note.slot(), zone.group)
                 && self.groups.get(zone.group as usize).is_none_or(|g| {
                     !g.purged

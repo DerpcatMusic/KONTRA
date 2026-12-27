@@ -15,6 +15,9 @@ enum StageTag {
     Lp4,
     SvfFull1,
     SvfFull2,
+    OnePole,
+    Huovilainen,
+    ZeroDelay,
     SallenKey,
     ArLp,
     Eq,
@@ -1108,7 +1111,7 @@ fn split_8_mut<T>(
 }
 
 macro_rules! define_run_batch_stages {
-    ($fn_name:ident, $n:expr, $lp2:ident, $full:ident, $sk:ident, $ar:ident, $eq:ident, $od:ident, $sh:ident, [$($k:tt => $s:ident, $i:ident, $v:ident);+]) => {
+    ($fn_name:ident, $n:expr, $lp2:ident, $full:ident, $op:ident, $hv:ident, $zd:ident, $sk:ident, $ar:ident, $eq:ident, $od:ident, $sh:ident, [$($k:tt => $s:ident, $i:ident, $v:ident);+]) => {
         #[inline]
         fn $fn_name(
             slots: &mut [&mut crate::Slot; $n],
@@ -1151,6 +1154,21 @@ macro_rules! define_run_batch_stages {
                     StageTag::SvfFull1 | StageTag::SvfFull2 => {
                         if let ($(Some(crate::voice_rack::Kind::Filter($v))),+) = ($($s.rack.get_mut(uidxs[$k]).map(|u| &mut u.kind)),+) {
                             kontra_dsp::filter::Svf::$full([$($v),+], [$(&mut *$i),+]);
+                        }
+                    }
+                    StageTag::OnePole => {
+                        if let ($(Some(crate::voice_rack::Kind::Filter($v))),+) = ($($s.rack.get_mut(uidxs[$k]).map(|u| &mut u.kind)),+) {
+                            kontra_dsp::filter::Svf::$op([$($v),+], [$(&mut *$i),+]);
+                        }
+                    }
+                    StageTag::Huovilainen => {
+                        if let ($(Some(crate::voice_rack::Kind::Filter($v))),+) = ($($s.rack.get_mut(uidxs[$k]).map(|u| &mut u.kind)),+) {
+                            kontra_dsp::filter::Svf::$hv([$($v),+], [$(&mut *$i),+]);
+                        }
+                    }
+                    StageTag::ZeroDelay => {
+                        if let ($(Some(crate::voice_rack::Kind::Filter($v))),+) = ($($s.rack.get_mut(uidxs[$k]).map(|u| &mut u.kind)),+) {
+                            kontra_dsp::filter::Svf::$zd([$($v),+], [$(&mut *$i),+]);
                         }
                     }
                     StageTag::SallenKey => {
@@ -1203,14 +1221,16 @@ macro_rules! define_run_batch_stages {
 
 define_run_batch_stages!(
     run_batch_stages_4, 4,
-    process_4_lp2_batch, process_4_full_batch, process_4_sallen_key_batch, process_4_ar_lp_batch,
+    process_4_lp2_batch, process_4_full_batch, process_4_one_pole_batch, process_4_huovilainen_batch,
+    process_4_zero_delay_batch, process_4_sallen_key_batch, process_4_ar_lp_batch,
     process_4_batch, process_batch_4, process_batch_4,
     [0 => s0, i0, v0; 1 => s1, i1, v1; 2 => s2, i2, v2; 3 => s3, i3, v3]
 );
 
 define_run_batch_stages!(
     run_batch_stages_8, 8,
-    process_8_lp2_batch, process_8_full_batch, process_8_sallen_key_batch, process_8_ar_lp_batch,
+    process_8_lp2_batch, process_8_full_batch, process_8_one_pole_batch, process_8_huovilainen_batch,
+    process_8_zero_delay_batch, process_8_sallen_key_batch, process_8_ar_lp_batch,
     process_8_batch, process_batch_8, process_batch_8,
     [0 => s0, i0, v0; 1 => s1, i1, v1; 2 => s2, i2, v2; 3 => s3, i3, v3;
      4 => s4, i4, v4; 5 => s5, i5, v5; 6 => s6, i6, v6; 7 => s7, i7, v7]
@@ -1301,6 +1321,9 @@ fn classify_voice_batch_slot(
                 _ => match svf.full_simd_stages() {
                     1 => StageTag::SvfFull1,
                     2 => StageTag::SvfFull2,
+                    _ if svf.is_one_pole_simd_eligible() => StageTag::OnePole,
+                    _ if svf.is_huovilainen_simd_eligible() => StageTag::Huovilainen,
+                    _ if svf.is_zero_delay_simd_eligible() => StageTag::ZeroDelay,
                     _ if svf.is_sallen_key_simd_eligible() => StageTag::SallenKey,
                     _ if svf.is_ar_lp_simd_eligible() => StageTag::ArLp,
                     _ => return None,
