@@ -1,0 +1,2 @@
+# Crates and files over the size limits (cargo xtask size). Format: `crate <name>` or
+# `file <repo-relative path>`. Shrink this list as code splits; never grow it to pass a gate.

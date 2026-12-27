@@ -1,0 +1,28 @@
+[package]
+name = "kontra-format-kontakt"
+version = "0.0.0"
+edition.workspace = true
+license = "Apache-2.0"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+aes = "0.8"
+kontra-format = { path = "../common" }
+kontra-fastlz = { path = "../../base/fastlz" }
+kontra-ir = { path = "../../model/ir" }
+kontra-kontakt-effects = { path = "../kontakt-effects" }
+kontra-law = { path = "../../base/law" }
+kontra-params = { path = "../../model/params" }
+kontra-stream = { path = "../../engine/stream" }
+ncw = { path = "../../../vendor/ncw" }
+ni-file = { path = "../../../vendor/ni-file" }
+roxmltree = "=0.21.1"
+thiserror.workspace = true
+
+[dev-dependencies]
+kontra-effects = { path = "../../engine/effects" }
+kontra-engine = { path = "../../engine/engine" }
+kontra-ksp = { path = "../../script/ksp" }

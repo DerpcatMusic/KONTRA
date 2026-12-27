@@ -1,0 +1,7 @@
+[alias]
+xtask = "run -p xtask --"
+
+# Do NOT enable `[resolver] feature-unification = "workspace"` here: workspace-wide
+# unification silently re-enables `compat` from tools/tests (e.g. kontra-inspect, ui-shots)
+# even when building `kontra-plugin --no-default-features --features clap,vst3,matari`,
+# which would leak proprietary/DRM format crates into the zero-DRM open-source build.

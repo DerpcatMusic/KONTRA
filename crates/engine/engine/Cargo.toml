@@ -1,0 +1,39 @@
+[package]
+name = "kontra-engine"
+version = "0.0.0"
+edition.workspace = true
+license = "Apache-2.0"
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+trace = ["kontra-voice/trace", "dep:kontra-trace"]
+
+[dependencies]
+moose-dsp = { workspace = true, features = ["fft"] }
+kontra-events = { path = "../../model/events" }
+kontra-stream = { path = "../stream" }
+kontra-time = { path = "../../base/time" }
+kontra-vm = { path = "../vm" }
+kontra-behaviour = { path = "../behaviour" }
+kontra-ledger = { path = "../ledger" }
+kontra-racks = { path = "../racks" }
+kontra-plan = { path = "../plan" }
+kontra-script-ui = { path = "../script-ui" }
+kontra-ir = { path = "../../model/ir" }
+kontra-voice = { path = "../voice" }
+kontra-dsp = { path = "../../dsp/registry" }
+kontra-effects = { path = "../effects" }
+kontra-trace = { path = "../trace", optional = true }
+
+[dev-dependencies]
+kontra-kontakt-effects = { path = "../../format/kontakt-effects" }
+kontra-format-uvi = { path = "../../format/uvi" }
+kontra-prepare = { path = "../prepare" }
+kontra-ksp = { path = "../../script/ksp" }
+
+[[bench]]
+name = "engine_bench"
+harness = false

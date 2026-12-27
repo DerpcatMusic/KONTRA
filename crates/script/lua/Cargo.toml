@@ -1,0 +1,27 @@
+[package]
+name = "kontra-lua"
+version = "0.0.0"
+edition.workspace = true
+publish = false
+license = "Apache-2.0"
+
+[lints]
+workspace = true
+
+[dependencies]
+crossbeam-queue = { workspace = true }
+kontra-ui-model = { path = "../../model/ui-model" }
+kontra-vm = { path = "../../engine/vm" }
+mlua = { version = "=0.12.2", features = ["luau", "send"] }
+rlsf = "0.2.3"
+
+[features]
+# Opt-in routing global allocator for standalone binaries/cdylibs that want
+# Luau's allocations routed through `alloc::Routed` instead of installing their
+# own `#[global_allocator]`. Off by default so library embedders are never hijacked.
+routed-allocator = []
+# Legacy opt-out flag kept as a no-op for downstream feature wiring (e.g. heap-profile).
+system-allocator = []
+# Purely additive: counts allocations/deallocations on threads inside `alloc::audit`
+# while keeping `Routed` installed. Enabled only via dev-dependencies in test crates.
+alloc-audit = []

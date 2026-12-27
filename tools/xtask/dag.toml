@@ -1,0 +1,147 @@
+# Workspace -> workspace dependency edges that are allowed (cargo xtask deps-check).
+# Seeded from today's `cargo metadata` graph so the gate passes on v3. Target shape: 01-LAYOUT.md §2.
+# An edge not listed here fails the gate. Remove edges as the split lands; do not add one to pass a gate.
+
+[allowed]
+kontra-design = []
+kontra-dsp = ["kontra-dsp-core", "kontra-dsp-delay", "kontra-dsp-drive", "kontra-dsp-dynamics", "kontra-dsp-filter", "kontra-dsp-reverb", "kontra-dsp-spatial"]
+kontra-dsp-core = ["kontra-law", "kontra-time"]
+kontra-dsp-delay = ["kontra-dsp-core", "kontra-law", "kontra-params"]
+kontra-dsp-drive = ["kontra-dsp-core", "kontra-law", "kontra-params"]
+kontra-dsp-dynamics = ["kontra-dsp-core", "kontra-law", "kontra-params"]
+kontra-dsp-filter = ["kontra-dsp-core", "kontra-law", "kontra-params"]
+kontra-dsp-reverb = ["kontra-dsp-core", "kontra-law", "kontra-params"]
+kontra-dsp-spatial = ["kontra-dsp-core", "kontra-law", "kontra-params"]
+kontra-effects = ["kontra-dsp", "kontra-ir", "kontra-stream", "kontra-voice"]
+kontra-behaviour = ["kontra-ir", "kontra-plan", "kontra-stream", "kontra-voice"]
+kontra-engine = ["kontra-behaviour", "kontra-dsp", "kontra-effects", "kontra-events", "kontra-ir", "kontra-ledger", "kontra-plan", "kontra-racks", "kontra-script-ui", "kontra-stream", "kontra-time", "kontra-trace", "kontra-vm", "kontra-voice"]
+kontra-events = []
+kontra-ledger = ["kontra-behaviour", "kontra-events", "kontra-ir", "kontra-plan", "kontra-time", "kontra-vm", "kontra-voice"]
+kontra-racks = ["kontra-behaviour", "kontra-dsp", "kontra-effects", "kontra-ir", "kontra-ledger", "kontra-plan", "kontra-time"]
+kontra-trace = ["kontra-ir", "kontra-vm", "kontra-voice"]
+kontra-plan = ["kontra-effects", "kontra-ir", "kontra-script-ui", "kontra-vm", "kontra-voice"]
+kontra-prepare = ["kontra-engine", "kontra-ir", "kontra-stream", "kontra-voice"]
+kontra-ir = ["kontra-law", "kontra-params"]
+kontra-format = ["kontra-ir"]
+kontra-format-ample = ["kontra-format", "kontra-ir", "kontra-law", "kontra-params"]
+kontra-format-kontakt = ["kontra-fastlz", "kontra-format", "kontra-ir", "kontra-kontakt-effects", "kontra-law", "kontra-params", "kontra-stream", "ni-file"]
+kontra-kontakt-effects = ["kontra-ir", "kontra-law"]
+kontra-format-decentsampler = ["kontra-format", "kontra-ir", "kontra-law", "kontra-params"]
+kontra-format-hydrogen = ["kontra-format", "kontra-ir", "kontra-law", "kontra-params"]
+kontra-format-native = ["kontra-format", "kontra-ir", "kontra-law", "kontra-params"]
+kontra-format-sf2 = ["kontra-format", "kontra-ir", "kontra-law", "kontra-params"]
+kontra-format-sfz = ["kontra-format", "kontra-ir", "kontra-law", "kontra-params"]
+kontra-format-toontrack = ["kontra-format", "kontra-ir", "kontra-kontakt-effects", "kontra-law", "kontra-params"]
+kontra-format-uvi = ["kontra-format", "kontra-ir", "kontra-law", "kontra-params", "uvi-file"]
+kontra-face = ["kontra-engine", "kontra-format-decentsampler", "kontra-format-kontakt", "kontra-format-sfz", "kontra-format-toontrack", "kontra-format-uvi", "kontra-ksp", "kontra-lua", "kontra-protocol", "kontra-stream", "kontra-ui-model"]
+kontra-host = ["kontra-align", "kontra-engine", "kontra-face", "kontra-format", "kontra-format-ample", "kontra-format-decentsampler", "kontra-format-hydrogen", "kontra-format-kontakt", "kontra-format-native", "kontra-format-sf2", "kontra-format-sfz", "kontra-format-toontrack", "kontra-format-uvi", "kontra-ksp", "kontra-library", "kontra-lua", "kontra-prepare", "kontra-protocol", "kontra-stream", "kontra-ui-model"]
+kontra-ksp = ["kontra-events", "kontra-ui-model", "kontra-vm"]
+kontra-lua = ["kontra-events", "kontra-ui-model", "kontra-vm"]
+kontra-native-host = ["morf"]
+kontra-plugin = ["kontra-align", "kontra-design", "kontra-host", "kontra-library", "kontra-lua", "kontra-protocol", "kontra-ui", "kontra-ui-model", "moose-clap", "moose-vst3"]
+kontra-params = ["kontra-law", "kontra-macros"]
+kontra-inspect = ["kontra-engine", "kontra-format-kontakt", "kontra-format-uvi", "kontra-host", "kontra-ksp", "kontra-law", "kontra-library", "kontra-lua", "kontra-prepare", "kontra-stream", "kontra-ui-model"]
+kontra-library = ["kontra-format"]
+kontra-protocol = ["kontra-events", "kontra-ui-model"]
+kontra-script-ui = ["kontra-law", "kontra-vm"]
+kontra-stream = ["kontra-ir", "kontra-time"]
+kontra-ui = ["kontra-design", "kontra-protocol", "kontra-ui-model", "kontra-ui-pictures", "kontra-ui-view", "morf"]
+kontra-ui-pictures = ["kontra-library", "kontra-ui-model", "morf"]
+kontra-ui-view = ["kontra-design", "kontra-library", "kontra-ui-model", "kontra-ui-pictures", "morf"]
+kontra-ui-model = ["kontra-ir"] # TODO(hexagonal): remove kontra-ir
+kontra-vm = ["kontra-events", "kontra-time"]
+kontra-voice = ["kontra-dsp-core", "kontra-stream", "kontra-time"]
+moose-clap = ["moose-params"]
+moose-derive = ["moose-params"]
+moose-morf = ["kontra-native-host", "moose-params", "morf"]
+moose-vst3 = ["moose-params"]
+morf = ["morf-vello"]
+morf-vello = ["morf", "vello"]
+ni-file = ["ncw"]
+ui-shots = ["kontra-engine", "kontra-host", "kontra-lua", "kontra-stream", "kontra-ui", "kontra-ui-model", "morf"]
+kontra-window = ["kontra-host", "kontra-plugin"]
+
+# Target DAG (01-LAYOUT.md §2). Not enforced yet: P8.6 turns these into errors.
+# Parenthesised / optional arrows in §2 are listed. Names of crates not yet created (or moved later) are the target names.
+[target]
+kontra-align = []
+kontra-dsp = ["kontra-dsp-core", "kontra-dsp-delay", "kontra-dsp-drive", "kontra-dsp-dynamics", "kontra-dsp-filter", "kontra-dsp-reverb", "kontra-dsp-spatial"]
+kontra-dsp-core = ["kontra-law", "kontra-simd", "kontra-time"]
+kontra-dsp-delay = ["kontra-dsp-core", "kontra-law", "kontra-params", "kontra-simd"]
+kontra-dsp-drive = ["kontra-dsp-core", "kontra-law", "kontra-params", "kontra-simd"]
+kontra-dsp-dynamics = ["kontra-dsp-core", "kontra-law", "kontra-params", "kontra-simd"]
+kontra-dsp-filter = ["kontra-dsp-core", "kontra-law", "kontra-params", "kontra-simd"]
+kontra-dsp-reverb = ["kontra-dsp-core", "kontra-law", "kontra-params", "kontra-simd"]
+kontra-dsp-spatial = ["kontra-dsp-core", "kontra-law", "kontra-params", "kontra-simd"]
+kontra-effects = ["kontra-dsp", "kontra-ir", "kontra-stream", "kontra-voice"]
+kontra-behaviour = ["kontra-ir", "kontra-plan"]
+kontra-engine = ["kontra-behaviour", "kontra-dsp", "kontra-effects", "kontra-events", "kontra-ir", "kontra-plan", "kontra-pool", "kontra-script-ui", "kontra-stream", "kontra-time", "kontra-voice", "kontra-vm"]
+kontra-plan = ["kontra-effects", "kontra-ir", "kontra-script-ui", "kontra-vm", "kontra-voice"]
+kontra-events = ["kontra-time"]
+kontra-format = ["kontra-ir"]
+kontra-format-ample = ["kontra-format", "kontra-ir", "kontra-law", "kontra-params"]
+kontra-format-hydrogen = ["kontra-format", "kontra-ir", "kontra-law", "kontra-params"]
+kontra-format-ikmpak = ["kontra-format", "kontra-ir", "kontra-law", "kontra-params"]
+kontra-format-kontakt = ["kontra-fastlz", "kontra-format", "kontra-ir", "kontra-kontakt-effects", "kontra-law", "kontra-params"]
+kontra-kontakt-effects = ["kontra-ir", "kontra-law"]
+kontra-format-native = ["kontra-format", "kontra-ir", "kontra-law", "kontra-params"]
+kontra-format-sfz = ["kontra-format", "kontra-ir", "kontra-law", "kontra-params"]
+kontra-format-toontrack = ["kontra-format", "kontra-ir", "kontra-kontakt-effects", "kontra-law", "kontra-params"]
+kontra-format-uvi = ["kontra-format", "kontra-ir", "kontra-law", "kontra-params"]
+kontra-host = ["kontra-align", "kontra-engine", "kontra-format", "kontra-format-ample", "kontra-format-hydrogen", "kontra-format-ikmpak", "kontra-format-kontakt", "kontra-format-native", "kontra-format-sfz", "kontra-format-toontrack", "kontra-format-uvi", "kontra-ksp", "kontra-library", "kontra-lua", "kontra-protocol", "kontra-stream", "kontra-ui-model"]
+kontra-ir = ["kontra-law", "kontra-params", "kontra-time"]
+kontra-ksp = ["kontra-events", "kontra-ir", "kontra-ui-model", "kontra-vm"]
+kontra-fastlz = []
+kontra-law = []
+kontra-library = []
+kontra-lua = ["kontra-events", "kontra-ir", "kontra-ui-model", "kontra-vm"]
+kontra-macros = []
+kontra-params = ["kontra-law", "kontra-macros"]
+kontra-pool = []
+kontra-protocol = ["kontra-events", "kontra-ir", "kontra-ui-model"]
+kontra-script-ui = ["kontra-law", "kontra-vm"]
+kontra-simd = []
+kontra-stream = ["kontra-ir", "kontra-pool", "kontra-time"]
+kontra-time = []
+kontra-ui = ["kontra-protocol", "kontra-ui-model", "kontra-ui-pictures", "kontra-ui-view", "morf"]
+kontra-ui-pictures = ["kontra-library", "kontra-ui-model", "morf"]
+kontra-ui-view = ["kontra-ui-model", "kontra-ui-pictures", "morf"]
+kontra-ui-model = []
+kontra-vm = ["kontra-events", "kontra-pool", "kontra-time"]
+kontra-voice = ["kontra-dsp-core", "kontra-simd", "kontra-stream", "kontra-time"]
+
+[forbidden]
+# No GPU or windowing crate may be reachable (transitively) from these packages.
+# `roots`: package directories, relative to the repo root. `crates`: names; a trailing * is a prefix.
+roots = ["crates/base/**", "crates/model/**", "crates/dsp/**", "crates/engine/**", "crates/script/**", "crates/format/**"]
+crates = ["wgpu*", "naga", "ash", "x11rb", "zbus"]
+
+[zero_drm]
+# Zero-DRM open-source build profiles checked by `cargo xtask deps-check`.
+# None of these proprietary/DRM crates may appear anywhere in the resolved
+# normal dependency tree (`cargo tree --no-default-features ... --edges normal`).
+crates = [
+    "kontra-format-kontakt",
+    "kontra-format-uvi",
+    "kontra-format-ample",
+    "kontra-format-toontrack",
+    "kontra-kontakt-effects",
+    "kontra-ksp",
+    "ni-file",
+    "uvi-file",
+    "ncw",
+    "kontra-fastlz",
+    "aes",
+]
+
+[[zero_drm.checks]]
+package = "kontra-plugin"
+features = ["clap", "vst3", "matari"]
+
+[[zero_drm.checks]]
+package = "kontra-plugin"
+features = ["standalone", "matari"]
+
+[[zero_drm.checks]]
+package = "kontra-host"
+features = []

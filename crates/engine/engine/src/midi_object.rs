@@ -1,0 +1,478 @@
+//! KSP's MIDI object: one list of events every script slot shares, edited
+//! and navigated by `mf_*`, filled from and written to standard MIDI files.
+//!
+//! A buffer of inactive events is what a script inserts into (the manual's
+//! rule: inserting lowers the buffer size, removing raises it, a file does
+//! not touch it). Files are read and written off the audio thread through
+//! the file request queue; `mf_insert_file` in `on init` reads at once.
+
+use kontra_plan::files::{FileReply, FileRequest};
+use kontra_plan::midi_file::{self, Area, Event, MAX_EVENTS, Smf};
+use kontra_vm::{Action, HostCall, HostValue, Text, event};
+
+use crate::Engine;
+use crate::queue::Exit;
+use crate::script::{Kind, host_dispatch, text_val};
+
+/// Most export areas (the manual's limit).
+const AREAS: usize = 512;
+
+/// Tracks a file read in measures without allocating.
+const TRACKS: usize = 256;
+
+#[derive(Debug)]
+pub(crate) struct MidiObject {
+    events: Vec<Event>,
+    /// The id the position marker is on.
+    selected: Option<i32>,
+    /// Inactive events: what `mf_insert_event` can still activate.
+    buffer: usize,
+    next_id: i32,
+    tracks: i32,
+    division: u16,
+    /// Export area 0 is the edit buffer `save_midi_file` writes.
+    areas: Vec<(Area, Text)>,
+    filename: Text,
+    /// Scratch for [`Self::insert_file`]: per track, its first and last tick.
+    spans: Vec<(i32, i32, i32)>,
+}
+
+impl MidiObject {
+    pub(crate) fn new() -> Self {
+        let mut areas = Vec::with_capacity(AREAS + 1);
+        areas.push((Area::WHOLE, Text::EMPTY));
+        Self {
+            events: Vec::new(),
+            selected: None,
+            buffer: 0,
+            // Measured: the first event of a fresh object has id 2 (Kontakt 8.13).
+            next_id: 2,
+            tracks: 0,
+            division: 960,
+            areas,
+            filename: Text::EMPTY,
+            spans: Vec::with_capacity(TRACKS),
+        }
+    }
+}
+
+/// Which way the position marker moves.
+#[derive(Clone, Copy, PartialEq)]
+enum Move {
+    First,
+    Last,
+    Next,
+    Prev,
+    NextAt(i32),
+    PrevAt(i32),
+}
+
+/// Single source of truth for symmetric `Event` parameter get/set and `mf_get_*`/`mf_set_*` actions.
+macro_rules! midi_event_fields {
+    ($( $par:path => $field:ident : $get_act:ident / $set_act:ident ),* $(,)?) => {
+        fn get(e: &Event, par: i32) -> i32 {
+            match par {
+                0..=3 => e.custom.get(par as usize).copied().unwrap_or(0),
+                event::ID => e.id,
+                $( $par => e.$field, )*
+                _ => 0,
+            }
+        }
+
+        fn set(e: &mut Event, par: i32, value: i32) {
+            match par {
+                0..=3 => {
+                    if let Some(c) = e.custom.get_mut(par as usize) {
+                        *c = value;
+                    }
+                }
+                $( $par => e.$field = value, )*
+                // An id names an event for good.
+                _ => {}
+            }
+        }
+
+        /// Maps `MfGet*`/`MfSet*` field actions to `(event_par, is_set)`.
+        fn field_action(action: Action) -> Option<(i32, bool)> {
+            match action {
+                $( Action::$get_act => Some(($par, false)), )*
+                $( Action::$set_act => Some(($par, true)), )*
+                _ => None,
+            }
+        }
+    };
+}
+
+midi_event_fields! {
+    event::MIDI_CHANNEL => channel: MfGetChannel / MfSetChannel,
+    event::MIDI_COMMAND => command: MfGetCommand / MfSetCommand,
+    event::MIDI_BYTE_1 => byte1: MfGetByteOne / MfSetByteOne,
+    event::MIDI_BYTE_2 => byte2: MfGetByteTwo / MfSetByteTwo,
+    event::POS => pos: MfGetPos / MfSetPos,
+    event::NOTE_LENGTH => length: MfGetLength / MfSetLength,
+    event::TRACK_NR => track: MfGetTrackIdx / MfSetTrackIdx,
+}
+
+/// Whether `selector` (`$ALL_EVENTS`, `$CURRENT_EVENT`, `by_track`,
+/// `by_marks` or an event id) names `e`, the marker on `selected`.
+fn names(selected: Option<i32>, selector: i32, e: &Event) -> bool {
+    match selector {
+        event::ALL => true,
+        event::CURRENT => selected == Some(e.id),
+        s if s & event::BY_TRACK != 0 => e.track == s & !event::BY_TRACK,
+        s if s & event::BY_MARKS != 0 => e.marks & (s & !event::BY_MARKS) as u32 != 0,
+        id => e.id == id,
+    }
+}
+
+impl MidiObject {
+    fn first_named(&self, selector: i32) -> Option<&Event> {
+        self.events
+            .iter()
+            .find(|e| names(self.selected, selector, e))
+    }
+
+    /// The events `selector` names, to edit in place.
+    fn named_mut(&mut self, selector: i32) -> impl Iterator<Item = &mut Event> {
+        let selected = self.selected;
+        self.events
+            .iter_mut()
+            .filter(move |e| names(selected, selector, e))
+    }
+
+    /// Moves the marker among the events of `track` (-1: all) in time order.
+    fn step(&mut self, how: Move, track: i32) {
+        let key = |e: &Event| (e.pos, e.id);
+        let here = self
+            .selected
+            .and_then(|id| self.events.iter().find(|e| e.id == id))
+            .map(key);
+        let hits = self.events.iter().filter(|e| track < 0 || e.track == track);
+        let found = match how {
+            Move::First => hits.min_by_key(|e| key(e)),
+            Move::Last => hits.max_by_key(|e| key(e)),
+            Move::Next => hits
+                .filter(|e| here.is_some_and(|h| key(e) > h))
+                .min_by_key(|e| key(e)),
+            Move::Prev => hits
+                .filter(|e| here.is_some_and(|h| key(e) < h))
+                .max_by_key(|e| key(e)),
+            // Measured (the oracle's mf_at_edges probe): an event at `at` counts.
+            Move::NextAt(at) => hits.filter(|e| e.pos >= at).min_by_key(|e| key(e)),
+            Move::PrevAt(at) => hits.filter(|e| e.pos <= at).max_by_key(|e| key(e)),
+        };
+        self.selected = found.map(|e| e.id);
+    }
+
+    fn insert(&mut self, [track, pos, command, byte1, byte2]: [i32; 5]) -> i32 {
+        // Measured: a full (or never sized) buffer inserts nothing and answers 0.
+        if self.buffer == 0 {
+            return 0;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        self.buffer -= 1;
+        self.events.push(Event {
+            id,
+            track,
+            pos,
+            command,
+            byte1,
+            byte2,
+            // Measured: an inserted event's length reads -1 until a script sets one.
+            length: -1,
+            ..Event::default()
+        });
+        self.tracks = self.tracks.max(track.saturating_add(1));
+        id
+    }
+
+    fn remove(&mut self, selector: i32) {
+        let (before, selected) = (self.events.len(), self.selected);
+        self.events.retain(|e| !names(selected, selector, e));
+        self.buffer += before - self.events.len();
+        if self
+            .selected
+            .is_some_and(|id| !self.events.iter().any(|e| e.id == id))
+        {
+            self.selected = None;
+        }
+    }
+
+    fn reset(&mut self) {
+        self.events.clear();
+        self.selected = None;
+        self.buffer = 0;
+        self.tracks = 0;
+        self.division = 960;
+        self.areas.clear();
+        self.areas.push((Area::WHOLE, Text::EMPTY));
+        self.filename = Text::EMPTY;
+        self.spans.clear();
+    }
+
+    /// Takes a read file in: `mode` 0 replaces every event, 1 only those
+    /// inside the span the file covers on a track, 2 merges. File ticks are
+    /// converted from the file's division to Kontakt's fixed 960 per quarter.
+    fn insert_file(&mut self, smf: Smf, [track_by, pos_by, mode]: [i32; 3], name: Text) -> bool {
+        let division = i64::from(smf.division.max(1));
+        let to_kontakt = |ticks: i32| -> Option<i32> {
+            let scaled = (i64::from(ticks) * 960 + division / 2) / division;
+            i32::try_from(scaled).ok()
+        };
+        let offset = |v: i32| v.checked_add(pos_by);
+        if smf.events.iter().any(|e| {
+            e.track.checked_add(track_by).is_none()
+                || offset(e.pos).is_none()
+                || to_kontakt(e.pos).is_none()
+                || to_kontakt(e.pos).and_then(offset).is_none()
+                || to_kontakt(e.length.max(0)).is_none()
+        }) {
+            return false;
+        }
+        // Per track the file covers: its first and last tick, shifted.
+        let mut spans = std::mem::take(&mut self.spans);
+        spans.clear();
+        for e in &smf.events {
+            let pos = to_kontakt(e.pos).and_then(offset).unwrap_or(0);
+            let len = to_kontakt(e.length.max(0)).unwrap_or(0);
+            let (track, from, to) = (e.track + track_by, pos, pos.saturating_add(len));
+            match spans.iter_mut().find(|s| s.0 == track) {
+                Some(s) => (s.1, s.2) = (s.1.min(from), s.2.max(to)),
+                None => spans.push((track, from, to)),
+            }
+        }
+        let overlaps = |e: &Event| {
+            spans
+                .iter()
+                .any(|s| s.0 == e.track && (s.1..=s.2).contains(&e.pos))
+        };
+        match mode {
+            0 => self.events.clear(),
+            1 => self.events.retain(|e| !overlaps(e)),
+            _ => {}
+        }
+        self.spans = spans;
+        if self.events.len() + smf.events.len() > MAX_EVENTS {
+            return false;
+        }
+        // ponytail: allocates when the file outgrows the room
+        // `mf_set_buffer_size` reserved; a pool sized at load if that shows.
+        self.events.reserve(smf.events.len());
+        for e in smf.events {
+            let id = self.next_id;
+            self.next_id += 1;
+            let pos = to_kontakt(e.pos).and_then(offset).unwrap_or(0);
+            let length = to_kontakt(e.length.max(0)).unwrap_or(0);
+            self.events.push(Event {
+                id,
+                track: e.track + track_by,
+                pos,
+                length,
+                ..e
+            });
+        }
+        self.selected = None;
+        self.filename = name;
+        self.division = 960;
+        let tracks = smf.tracks.saturating_add(track_by);
+        self.tracks = if mode == 0 {
+            tracks
+        } else {
+            self.tracks.max(tracks)
+        };
+        true
+    }
+
+    /// The object as an export: events, resolution and `area_idx` (`0` for
+    /// `save_midi_file`, or a copied export area index), written into `room`'s
+    /// events when the control side sent room for them.
+    fn export(&self, room: Option<Smf>, area_idx: i32) -> Option<Smf> {
+        let area = usize::try_from(area_idx)
+            .ok()
+            .and_then(|i| self.areas.get(i))?
+            .0;
+        let mut events = room.map(|s| s.events).unwrap_or_default();
+        events.clear();
+        events.extend_from_slice(&self.events);
+        Some(Smf {
+            events,
+            division: self.division,
+            tracks: self.tracks,
+            area,
+        })
+    }
+
+    /// `mf_set_export_area`: area 0 becomes the given span; the answer is 0,
+    /// or the id of the first event in it that is not valid MIDI.
+    fn set_area(&mut self, name: Text, area: Area) -> i32 {
+        let ordered = |(a, b): (i32, i32)| {
+            if a >= 0 && b >= 0 && a > b {
+                (b, a)
+            } else {
+                (a, b)
+            }
+        };
+        let area = Area {
+            pos: ordered(area.pos),
+            tracks: ordered(area.tracks),
+        };
+        if let Some(first) = self.areas.first_mut() {
+            *first = (area, name);
+        }
+        let within = |v: i32, (a, b): (i32, i32)| (a < 0 || v >= a) && (b < 0 || v <= b);
+        self.events
+            .iter()
+            .filter(|e| within(e.pos, area.pos) && within(e.track, area.tracks))
+            .find(|e| !e.valid())
+            .map_or(0, |e| e.id)
+    }
+}
+
+impl Engine {
+    /// The MIDI object's builtins; None for any other action.
+    pub(crate) fn midi_call(&mut self, call: &mut HostCall<'_>) -> Option<HostValue> {
+        use Action::*;
+        let int = |i: usize| call.ints.get(i).map_or(0, |&v| v as i32);
+        let m = &mut self.midi;
+        if let Some((par, is_set)) = field_action(call.action) {
+            return Some(if is_set {
+                m.named_mut(event::CURRENT)
+                    .for_each(|e| set(e, par, int(0)));
+                HostValue::Nothing
+            } else {
+                HostValue::Int(m.first_named(event::CURRENT).map_or(0, |e| get(e, par)))
+            });
+        }
+        host_dispatch!(opt call.action, {
+            ByTrack => event::BY_TRACK | (int(0) & !event::BY_TRACK),
+            MfGetFirst => m.step(Move::First, int(0)),
+            MfGetLast => m.step(Move::Last, int(0)),
+            MfGetNext => m.step(Move::Next, int(0)),
+            MfGetPrev => m.step(Move::Prev, int(0)),
+            MfGetNextAt => m.step(Move::NextAt(int(1)), int(0)),
+            MfGetPrevAt => m.step(Move::PrevAt(int(1)), int(0)),
+            MfGetId => m.selected.unwrap_or(0),
+            MfGetEventPar => m.first_named(int(0)).map_or(0, |e| get(e, int(1))),
+            MfSetEventPar => m.named_mut(int(0)).for_each(|e| set(e, int(1), int(2))),
+            MfGetNumTracks => m.tracks,
+            MfGetBufferSize => m.buffer,
+            MfInsertEvent => m.insert([int(0), int(1), int(2), int(3), int(4)]),
+            MfRemoveEvent => m.remove(int(0)),
+            // Kontakt 8.13 answers 0 for every id, even right after the mark was set.
+            MfGetMark => 0,
+            MfSetMark => {
+                let (mark, on) = (int(1) as u32, int(2) != 0);
+                for e in m.named_mut(int(0)) {
+                    e.marks = if on { e.marks | mark } else { e.marks & !mark };
+                }
+            },
+            MfSetExportArea => {
+                let name = call.texts.first().copied().unwrap_or(Text::EMPTY);
+                let area = Area {
+                    pos: (int(0), int(1)),
+                    tracks: (int(2), int(3)),
+                };
+                m.set_area(name, area)
+            },
+            MfSetNumExportAreas => {
+                let n = usize::try_from(int(0)).unwrap_or(0).clamp(0, AREAS);
+                m.areas.resize(n + 1, (Area::WHOLE, Text::EMPTY));
+            },
+            MfCopyExportArea => {
+                let edit = m.areas.first().copied();
+                let slot = usize::try_from(int(0)).ok().and_then(|i| m.areas.get_mut(i));
+                if let (Some(edit), Some(slot)) = (edit, slot) {
+                    *slot = edit;
+                }
+            },
+            MfGetLastFilename => text_val(call.text_out, m.filename),
+            MfSetBufferSize => {
+                let wanted = usize::try_from(int(0)).unwrap_or(0);
+                let ok = m.events.len() + wanted <= MAX_EVENTS;
+                if ok {
+                    m.buffer = wanted;
+                    m.events.reserve(wanted);
+                }
+                self.start_async(Exit::from(ok))
+            },
+            MfReset => {
+                m.reset();
+                self.start_async(Exit::Done)
+            },
+            MfInsertFile | LoadMidiFile | SaveMidiFile => {
+                let path = call.texts.first().copied().unwrap_or(Text::EMPTY);
+                let save = call.action == SaveMidiFile;
+                let args = if call.action == MfInsertFile {
+                    [int(0), int(1), int(2)]
+                } else {
+                    [0; 3]
+                };
+                self.midi_file(path, args, save)
+            },
+        })
+    }
+
+    /// `mf_insert_file`, `load_midi_file` and `save_midi_file` of `path`: at
+    /// once in `on init`; otherwise the control side carries the file and
+    /// `on async_complete` follows.
+    fn midi_file(&mut self, path: Text, args: [i32; 3], save: bool) -> i32 {
+        let name = Text::from_str_cut(path.as_str().rsplit(['/', '\\']).next().unwrap_or("")).0;
+        if !save && (self.building || self.running.is(Kind::Init)) {
+            let bytes = self.script().and_then(|s| s.read_file(path.as_str()));
+            let ok = bytes
+                .and_then(|b| midi_file::read(&b))
+                .is_some_and(|smf| self.midi.insert_file(smf, args, name));
+            return self.start_async(Exit::from(ok));
+        }
+        let request = FileRequest {
+            len: if save {
+                u32::try_from(self.midi.events.len().max(1)).unwrap_or(u32::MAX)
+            } else {
+                1
+            },
+            path,
+            name,
+            save,
+            midi: Some(args),
+            ..self.base_file_request()
+        };
+        self.request_file(request)
+    }
+
+    /// The control side's answer to a MIDI file request: a load's parsed
+    /// file lands in the object; a save's room takes a copy of the object to
+    /// write. Returns whether the reply was a MIDI one.
+    pub(crate) fn midi_file_done(&mut self, reply: &mut FileReply) -> bool {
+        let r = reply.request;
+        let Some(args) = r.midi else { return false };
+        let [_, _, area_idx] = args;
+        let exit = match (r.save, reply.written, reply.midi.take()) {
+            (true, None, room) => {
+                reply.midi = self.midi.export(room, area_idx);
+                // MIDI drag-out exports are named by the chosen export area
+                // (or the last loaded MIDI file when that area has no name).
+                let named = usize::try_from(area_idx)
+                    .ok()
+                    .and_then(|i| self.midi.areas.get(i))
+                    .map_or(Text::EMPTY, |a| a.1);
+                let chosen = if named.as_str().trim().is_empty() {
+                    self.midi.filename
+                } else {
+                    named
+                };
+                if reply.midi.is_some() && !chosen.as_str().trim().is_empty() {
+                    reply.request.name = chosen;
+                }
+                return true;
+            }
+            (true, Some(written), _) => Exit::from(written),
+            (false, _, Some(smf)) => Exit::from(self.midi.insert_file(smf, args, r.name)),
+            (false, _, None) => Exit::Failed,
+        };
+        self.queue_async(r.slot, r.id, exit);
+        true
+    }
+}
+
+pub(crate) use MidiObject as Object;

@@ -1,0 +1,39 @@
+[package]
+name = "kontra-inspect"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "Apache-2.0"
+publish = false
+description = "Inspect v3 instrument loads and playback"
+
+[[bin]]
+name = "kontra-inspect"
+path = "src/main.rs"
+required-features = ["trace"]
+
+[features]
+default = ["trace"]
+trace = ["kontra-engine/trace"]
+
+[dependencies]
+anyhow = "1"
+libc = "0.2"
+hound = "3"
+kontra-engine = { path = "../../crates/engine/engine" }
+kontra-ksp = { path = "../../crates/script/ksp" }
+kontra-lua = { path = "../../crates/script/lua" }
+kontra-ui-model = { path = "../../crates/model/ui-model" }
+kontra-law = { path = "../../crates/base/law" }
+kontra-host = { path = "../../crates/app/host" }
+kontra-library = { path = "../../crates/app/library" }
+kontra-format-kontakt = { path = "../../crates/format/kontakt" }
+kontra-format-uvi = { path = "../../crates/format/uvi" }
+kontra-stream = { path = "../../crates/engine/stream" }
+kontra-prepare = { path = "../../crates/engine/prepare" }
+serde = { workspace = true }
+serde_json = "1"
+rustfft = "6"
+
+[lints]
+workspace = true
