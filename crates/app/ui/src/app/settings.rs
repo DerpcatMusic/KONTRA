@@ -597,9 +597,13 @@ pub fn page(
 }
 
 fn about(app: &App) -> AboutModal {
+    #[cfg(feature = "compat")]
+    const BRAND_NAME: &str = "KONTRA";
+    #[cfg(not(feature = "compat"))]
+    const BRAND_NAME: &str = "KONTRA Core";
     let build = &app.build;
     // The box leaves out a fact that this build does not know.
-    matari::about_unlisted("KONTRA", build.version, ABOUT_TAGLINE)
+    matari::about_unlisted(BRAND_NAME, build.version, ABOUT_TAGLINE)
         .revision(build.revision)
         .built_at(build.built)
         .target(build.target)

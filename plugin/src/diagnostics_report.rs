@@ -435,7 +435,7 @@ pub(crate) fn format_diagnostics_report(app: &App) -> String {
 
     let b = &app.build;
     let info = collect(&CollectOptions {
-        plugin_name: "KONTRA",
+        plugin_name: crate::NAME,
         version: b.version,
         git_sha: b.revision,
         build_date: b.built,

@@ -36,14 +36,25 @@ fn plugin_contract() {
 #[test]
 fn v3_has_its_own_identity() {
     let info = <crate::PluginShell as moose::core::plugin::PluginRuntime>::info();
-    assert_eq!(info.name, "KONTRA");
     assert_eq!(info.vendor, "Matari Audio");
     assert_eq!(info.url, "https://github.com/Matari-Audio");
-    assert_eq!(info.clap_id, "audio.matari.kontra-v3");
-    assert_eq!(info.vst3_id, "audio.matari.kontra-v3");
-    assert_eq!(&info.fourcc, b"Knt3");
     assert_eq!(crate::VENDOR, "Matari Audio");
-    assert_eq!(crate::NAME, "KONTRA");
+    if info.clap_id == "audio.matari.kontra-core" {
+        assert_eq!(info.name, "KONTRA Core");
+        assert_eq!(info.vst3_id, "audio.matari.kontra-core");
+        assert_eq!(&info.fourcc, b"KntC");
+        assert_eq!(crate::NAME, "KONTRA Core");
+    } else {
+        assert_eq!(info.name, "KONTRA");
+        assert_eq!(info.clap_id, "audio.matari.kontra-v3");
+        assert_eq!(info.vst3_id, "audio.matari.kontra-v3");
+        assert_eq!(&info.fourcc, b"Knt3");
+        if cfg!(feature = "compat") {
+            assert_eq!(crate::NAME, "KONTRA");
+        } else {
+            assert_eq!(crate::NAME, "KONTRA Core");
+        }
+    }
     if cfg!(any(feature = "matari", not(feature = "compat"))) {
         assert_eq!(crate::URL, "https://github.com/Matari-Audio/kontra-core");
     } else {

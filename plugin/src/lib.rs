@@ -38,8 +38,12 @@ use moose::prelude::*;
 /// Plugin vendor identity (matches `moose.toml` `[vendor]`).
 pub const VENDOR: &str = "Matari Audio";
 
-/// Plugin display name (matches `moose.toml` `[[plugin]].name`).
+/// Plugin display name (matches `moose.toml` `[[plugin]].name` for each edition).
+#[cfg(feature = "compat")]
 pub const NAME: &str = "KONTRA";
+/// Plugin display name for the zero-DRM open-source edition (`Matari-Audio/kontra-core`).
+#[cfg(not(feature = "compat"))]
+pub const NAME: &str = "KONTRA Core";
 
 /// Homepage URL for this build edition (`matari` / zero-DRM open-source vs default `compat`).
 #[cfg(any(feature = "matari", not(feature = "compat")))]

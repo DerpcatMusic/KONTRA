@@ -2503,7 +2503,7 @@ impl KontraView {
         bounds.set_user_scale_override(Some(pct as f32 / 100.));
         let mut kept = Kept::take(params);
         kept.app.surfaces = app::Surfaces::Host { over: false };
-        let surfaces = ShellWindows::new("KONTRA", wins, ShellHost::PLUGIN, Dialog::default());
+        let surfaces = ShellWindows::new(crate::NAME, wins, ShellHost::PLUGIN, Dialog::default());
         // The scale goes through the host, from KONTRA's own row.
         surfaces.shell().settings.common.ui_scale_choices.clear();
         let snapshot = params
@@ -3520,7 +3520,7 @@ pub(crate) fn build_plugin_editor(params: Arc<KontraParams>) -> moose_morf::Plug
     let scale_params = Arc::clone(&params);
     let close_params = Arc::clone(&params);
     let inner = moose_morf::PluginEditor::from_bounds_with_windows(
-        "KONTRA",
+        crate::NAME,
         host_bounds_for_scale(pct),
         move |ctx, wins| {
             KontraView::new_with_windows(&view_params, ctx, Arc::clone(&zoom), wins)
@@ -3543,7 +3543,7 @@ pub(crate) fn build_plugin_editor(params: Arc<KontraParams>) -> moose_morf::Plug
         shared.folder.set_owner(None);
     });
     if crate::single::active().is_none() {
-        inner.with_persisted_size("Matari Audio", "KONTRA")
+        inner.with_persisted_size("Matari Audio", crate::NAME)
     } else {
         inner
     }

@@ -1724,9 +1724,13 @@ fn header(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App, out: &mut Vec<Action
     if panic.changed {
         out.push(Action::Panic);
     }
+    #[cfg(feature = "compat")]
+    const BRAND_NAME: &str = "KONTRA";
+    #[cfg(not(feature = "compat"))]
+    const BRAND_NAME: &str = "KONTRA Core";
     let mut items = vec![
         side.el,
-        morf_kit::label(t, "KONTRA")
+        morf_kit::label(t, BRAND_NAME)
             .ty(morf_kit::Type::Label)
             .face(morf_kit::Face::Brand)
             .tone(Tone::Ink)
