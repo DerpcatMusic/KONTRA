@@ -565,7 +565,7 @@ impl EditorTaper {
                 _ => log(0.3, 12.0),
             },
             ("Console EQ", 0..=7) => {
-                if id % 2 == 0 {
+                if id.is_multiple_of(2) {
                     hz
                 } else {
                     gain
