@@ -2182,6 +2182,12 @@ mod callbacks {
         // Left out, so all 0: nothing to report.
         assert!(!placed_at(&[(0, 0, PASS_ON), (0, 0, gate)], vec![]).1);
         assert!(!placed_at(&scripts, vec![(0, 2), (1, 0)]).1);
+        // Only scripts that compile count, so many broken ones use up no slots.
+        let mut many = vec![(0, 0, "on init"); 255];
+        many.extend(scripts.map(|(of, _, source)| (of, 0, source)));
+        let mut e = placed_at(&many, vec![]).0;
+        level(&mut e, &[on(60)]);
+        assert_eq!((e.script_channel(0), e.script_channel(1)), (None, Some(5)));
     }
     #[test]
     fn a_channel_gate_on_an_empty_slot_is_not_kept() {

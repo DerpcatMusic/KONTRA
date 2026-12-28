@@ -526,7 +526,7 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
     }
     for (n, script) in instrument.scripts.iter().enumerate() {
         let place = (places.as_ref().and_then(|places| places.get(n).copied()))
-            .unwrap_or((0, u8::try_from(n).unwrap_or(u8::MAX)));
+            .unwrap_or((0, u8::try_from(plan.scripts.len()).unwrap_or(u8::MAX)));
         let display_name = if script.name.is_empty() {
             format!("Slot {}", n + 1)
         } else {
