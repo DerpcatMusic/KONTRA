@@ -179,8 +179,18 @@ pub struct ModeRenderCtx<'a> {
 // Shared zero-allocation DSP helpers
 // ---------------------------------------------------------------------------
 
+#[inline]
+fn effective_region_start(region: &Region, loops: &[Loop]) -> u64 {
+    loops
+        .iter()
+        .filter(|l| l.end > l.start)
+        .map(|l| l.start)
+        .fold(region.start, u64::min)
+}
+
 fn read_region_span(
     region: &Region,
+    start_floor: u64,
     client: &StreamClient,
     mix: Option<&Mix>,
     decoded: &mut Decoded,
@@ -197,7 +207,7 @@ fn read_region_span(
         .unwrap_or(0)
         .min(len)
     };
-    let (from, to) = (map(region.start), map(region.end));
+    let (from, to) = (map(start_floor), map(region.end));
     let (head, rest) = win.split_at_mut(from);
     head.fill([0.0; 2]);
     let (body, tail) = rest.split_at_mut(to.saturating_sub(from));
@@ -254,11 +264,20 @@ fn read_source_with_bank(
     let lo = pos.min(end_pos).floor() as i64 - before as i64;
     let hi = pos.max(end_pos).floor() as i64 + after as i64 + 2;
     let need = usize::try_from(hi - lo).unwrap_or(usize::MAX);
+    let start_floor = effective_region_start(ctx.region, ctx.loops);
     if need > 0
         && need <= win_len
         && let Some(sub) = ctx.win.get_mut(..need)
     {
-        let miss = read_region_span(ctx.region, ctx.client, ctx.mix, ctx.decoded, lo, sub);
+        let miss = read_region_span(
+            ctx.region,
+            start_floor,
+            ctx.client,
+            ctx.mix,
+            ctx.decoded,
+            lo,
+            sub,
+        );
         for (k, frame) in out.iter_mut().enumerate() {
             *frame = sample_at(sub, pos + stride * k as f64 - lo as f64);
         }
@@ -270,7 +289,15 @@ fn read_source_with_bank(
     for frame in out.iter_mut() {
         let first = p.floor() as i64 - before as i64;
         if let Some(sub) = ctx.win.get_mut(..span) {
-            miss += read_region_span(ctx.region, ctx.client, ctx.mix, ctx.decoded, first, sub);
+            miss += read_region_span(
+                ctx.region,
+                start_floor,
+                ctx.client,
+                ctx.mix,
+                ctx.decoded,
+                first,
+                sub,
+            );
             *frame = sample_at(sub, p - first as f64);
         }
         p += stride;
@@ -336,7 +363,8 @@ fn cepstral_envelope_512(
 /// so overlapping grains stay phase-aligned without destructive comb cancellation or splice clicks.
 fn snap_rising_zero(ctx: &mut ModeRenderCtx<'_>, target: f64) -> f64 {
     let mut buf = [[0.0f32; 2]; 128];
-    let start = (target.floor() - 64.0).max(ctx.region.start as f64);
+    let floor = effective_region_start(ctx.region, ctx.loops) as f64;
+    let start = (target.floor() - 64.0).max(floor);
     let _ = read_source_with_bank(ctx, start, 1.0, None, &mut buf);
     let mid = (target - start).round().clamp(1.0, 126.0) as usize;
     let mut best_dist = usize::MAX;
@@ -354,10 +382,7 @@ fn snap_rising_zero(ctx: &mut ModeRenderCtx<'_>, target: f64) -> f64 {
             }
         }
     }
-    best.clamp(
-        ctx.region.start as f64,
-        (ctx.region.end as f64 - 1.0).max(ctx.region.start as f64),
-    )
+    best.clamp(floor, (ctx.region.end as f64 - 1.0).max(floor))
 }
 
 /// 2nd-order TPT SVF peaking filter step (used by Tone Machine formant bank).
@@ -1783,6 +1808,39 @@ mod tests {
         assert!(
             diff_rms > 1e-3,
             "HQ vs standard TMPro should differ measurably (diff_rms={diff_rms})"
+        );
+    }
+
+    #[test]
+    fn effective_region_start_allows_loop_starting_before_region_start() {
+        let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+        let mut region = make_sine_region(&mut store, 4096, 220.0, 48_000);
+        region.start = 1500;
+        let loops = [Loop {
+            start: 400,
+            end: 2000,
+            ..Default::default()
+        }];
+        let start_floor = effective_region_start(&region, &loops);
+        assert_eq!(start_floor, 400);
+        assert_eq!(effective_region_start(&region, &[]), 1500);
+
+        let mut decoded = Decoded::new();
+        let mut buf = [[0.0f32; 2]; 128];
+        let missing = read_region_span(
+            &region,
+            start_floor,
+            &store.client(),
+            None,
+            &mut decoded,
+            400,
+            &mut buf,
+        );
+        assert_eq!(missing, 0);
+        let peak = buf.iter().map(|f| f[0].abs()).fold(0.0f32, f32::max);
+        assert!(
+            peak > 0.1,
+            "frames inside loop.start..region.start must not be zeroed (peak={peak})"
         );
     }
 }

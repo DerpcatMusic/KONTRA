@@ -189,6 +189,9 @@ pub struct Issue {
     pub protection: ProtectionStatus,
     /// The I/O error behind it, when there was one.
     pub kind: Option<std::io::ErrorKind>,
+    /// True when the file is a recognized container whose format version or
+    /// encoding is not supported (surfaced separately from corrupt parse errors).
+    pub unsupported: bool,
 }
 
 /// Structured health state of a scanned library root.
@@ -391,11 +394,13 @@ pub struct BankListing {
     pub protection: ProtectionStatus,
 }
 
-/// Failure inspecting a bank, separating DRM protection from corrupt/I/O errors.
+/// Failure inspecting a bank, separating DRM protection and unsupported format
+/// versions from corrupt/I/O errors.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BankError {
     pub reason: String,
     pub protection: ProtectionStatus,
+    pub unsupported: bool,
 }
 
 impl BankError {
@@ -403,7 +408,20 @@ impl BankError {
     pub fn failed(reason: impl Into<String>) -> Self {
         let reason = reason.into();
         let protection = infer_protection(&reason);
-        Self { reason, protection }
+        Self {
+            reason,
+            protection,
+            unsupported: false,
+        }
+    }
+
+    #[must_use]
+    pub fn unsupported(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            protection: ProtectionStatus::Open,
+            unsupported: true,
+        }
     }
 
     #[must_use]
@@ -411,6 +429,7 @@ impl BankError {
         Self {
             reason: status.to_string(),
             protection: status,
+            unsupported: false,
         }
     }
 }
@@ -651,12 +670,16 @@ pub fn scan_incremental(
                 ("other file types", other_now - other),
                 (
                     "unreadable",
-                    others(|i| i.kind.is_some() && !i.protection.is_protected()),
+                    others(|i| i.kind.is_some() && !i.protection.is_protected() && !i.unsupported),
                 ),
                 ("protected", others(|i| i.protection.is_protected())),
                 (
+                    "unsupported format",
+                    others(|i| i.unsupported && !i.protection.is_protected()),
+                ),
+                (
                     "parse error",
-                    others(|i| i.kind.is_none() && !i.protection.is_protected()),
+                    others(|i| i.kind.is_none() && !i.protection.is_protected() && !i.unsupported),
                 ),
                 ("duplicate", duplicates),
             ]
@@ -1360,6 +1383,7 @@ fn issue(path: &Path, reason: impl ToString) -> Issue {
         reason,
         protection,
         kind: None,
+        unsupported: false,
     }
 }
 
@@ -1387,6 +1411,7 @@ fn issue_with_protection(
         reason: reason.to_string(),
         protection,
         kind: None,
+        unsupported: false,
     }
 }
 
@@ -2125,12 +2150,15 @@ fn bank_presets(
 ) {
     let record = |prot: &ProtectionStatus,
                   reason: String,
+                  unsupported: bool,
                   issues: &mut Vec<Issue>,
                   dst: &mut ProtectionStatus| {
         if prot.is_protected() && dst.is_open() {
             *dst = prot.clone();
         }
-        issues.push(issue_with_protection(bank, reason, prot.clone()));
+        let mut issue = issue_with_protection(bank, reason, prot.clone());
+        issue.unsupported = unsupported;
+        issues.push(issue);
     };
     match cache.bank_listing(bank, inspect) {
         Ok(listing) => {
@@ -2141,10 +2169,22 @@ fn bank_presets(
             }));
             if listing.protection.is_protected() {
                 let reason = listing.protection.to_string();
-                record(&listing.protection, reason, issues, library_protection);
+                record(
+                    &listing.protection,
+                    reason,
+                    false,
+                    issues,
+                    library_protection,
+                );
             }
         }
-        Err(err) => record(&err.protection, err.reason, issues, library_protection),
+        Err(err) => record(
+            &err.protection,
+            err.reason,
+            err.unsupported,
+            issues,
+            library_protection,
+        ),
     }
 }
 

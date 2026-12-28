@@ -979,21 +979,27 @@ fn render_sampler_hqi(
         .as_deref()
         .and_then(|ls| ls.first())
         .filter(|l| l.end > l.start);
+    let start_floor_u64 = active_loop.map_or(region.start, |lp| region.start.min(lp.start));
+    let end_ceil_u64 = active_loop.map_or(region.end, |lp| {
+        region.end.max(lp.end).min(region.sample.frames())
+    });
+    let start_floor = start_floor_u64 as f64;
+    let end_ceil = end_ceil_u64 as f64;
     let mut pos = d[0];
     // Integral unity reads need no interpolation taps. Stay inside both
     // bounds so loop crossings and partial final blocks use the usual path.
     if step_inc == 0.0
         && step_start * spd == 1.0
         && pos.fract() == 0.0
-        && pos >= region.start as f64
-        && pos < region.end as f64
+        && pos >= start_floor
+        && pos < end_ceil
         && !out.is_empty()
     {
         let last = pos + dir * out.len().saturating_sub(1) as f64;
         let lo = pos.min(last);
         let hi = pos.max(last);
-        if lo >= region.start as f64
-            && hi < region.end as f64
+        if lo >= start_floor
+            && hi < end_ceil
             && active_loop.is_none_or(|lp| {
                 if region.reverse {
                     lo >= lp.start as f64
@@ -1038,8 +1044,8 @@ fn render_sampler_hqi(
     if (cfg.hqi != HqiMode::Perfect || peak <= 1.0)
         && out.len() <= 64
         && pos < (1u64 << 52) as f64
-        && pos >= region.start as f64
-        && pos < region.end as f64
+        && pos >= start_floor
+        && pos < end_ceil
     {
         let mut positions = [0.0; 64];
         let mut next = pos;
@@ -1055,8 +1061,8 @@ fn render_sampler_hqi(
             next += dir * ((step_start + step_inc * i as f64) * spd).max(1e-6);
         }
         let (lo, hi) = (pos.min(last), pos.max(last));
-        if lo >= region.start as f64
-            && hi < region.end as f64
+        if lo >= start_floor
+            && hi < end_ceil
             && lo >= (first + 4) as f64
             && hi < (first + win_len - 5) as f64
             && active_loop.is_none_or(|lp| {
@@ -1097,7 +1103,7 @@ fn render_sampler_hqi(
 
     for (i, frame) in out.iter_mut().enumerate() {
         wrap_loop(&mut pos, region);
-        if pos < region.start as f64 || pos >= region.end as f64 {
+        if pos < start_floor || pos >= end_ceil {
             ended = true;
             break;
         }
@@ -1154,6 +1160,7 @@ fn read_linear(buf: &[[f32; 2]], x: f64) -> [f32; 2] {
 
 fn fill_window(
     region: &Region,
+    (start_floor, end_ceil): (u64, u64),
     client: &StreamClient,
     mix: Option<&Mix>,
     decoded: &mut Decoded,
@@ -1170,7 +1177,7 @@ fn fill_window(
         .unwrap_or(0)
         .min(len)
     };
-    let (from, to) = (map(region.start), map(region.end));
+    let (from, to) = (map(start_floor), map(end_ceil));
     let (head, rest) = win.split_at_mut(from);
     head.fill([0.0; 2]);
     let (body, tail) = rest.split_at_mut(to.saturating_sub(from));
@@ -1198,8 +1205,20 @@ fn fill_window_looped(
     win: &mut [[f32; 2]],
 ) -> u32 {
     let Some(lp) = active_loop.filter(|lp| lp.end > lp.start && lp.end <= i64::MAX as u64) else {
-        return fill_window(region, client, mix, decoded, first, win);
+        return fill_window(
+            region,
+            (region.start, region.end),
+            client,
+            mix,
+            decoded,
+            first,
+            win,
+        );
     };
+    let bounds = (
+        region.start.min(lp.start),
+        region.end.max(lp.end).min(region.sample.frames()),
+    );
     let start = lp.start as i64;
     let end = lp.end as i64;
     let len = end - start;
@@ -1211,17 +1230,17 @@ fn fill_window_looped(
         (
             tail,
             0,
-            fill_window(region, client, mix, decoded, first, body),
+            fill_window(region, bounds, client, mix, decoded, first, body),
         )
     } else if region.reverse && first < start && start < last {
         let (head, body) = win.split_at_mut((start - first) as usize);
         (
             head,
             (first - start).rem_euclid(len),
-            fill_window(region, client, mix, decoded, start, body),
+            fill_window(region, bounds, client, mix, decoded, start, body),
         )
     } else {
-        return fill_window(region, client, mix, decoded, first, win);
+        return fill_window(region, bounds, client, mix, decoded, first, win);
     };
     while !wrapped.is_empty() {
         let n = usize::try_from(len - offset)
@@ -1655,6 +1674,146 @@ mod window_tests {
                 max_err < 1e-4,
                 "Lanczos-4 LUT max error {max_err} exceeded 1e-4 at step={step}"
             );
+        }
+    }
+
+    #[test]
+    fn hqi_starting_inside_loop_wraps_before_region_start_without_ending() {
+        let fmt = kontra_stream::SampleFmt {
+            encoding: kontra_stream::Encoding::F32,
+            channels: 1,
+        };
+        let frames = 2048u64;
+        let bytes: Vec<u8> = (0..frames)
+            .flat_map(|i| ((i as f32 + 100.0) / 4096.0).to_le_bytes())
+            .collect();
+        let mut store = kontra_stream::Store::new(kontra_stream::StoreConfig::DEFAULT).unwrap();
+        let key = kontra_stream::BlobKey {
+            file: "legato-loop".into(),
+            offset: 0,
+            fmt,
+        };
+        let sample = store
+            .load(
+                &key,
+                Arc::new(kontra_stream::MemSource::new(fmt, bytes)),
+                frames,
+                &[0..frames],
+            )
+            .unwrap();
+        // Playback starts inside the loop (region.start = 1000, loop = 200..1100):
+        // after 100 frames, wrap_loop sends pos to 200 (< region.start).
+        let region = Region {
+            sample,
+            start: 1000,
+            end: frames,
+            loops: Region::pack_loops(vec![kontra_voice::Loop {
+                start: 200,
+                end: 1100,
+                ..Default::default()
+            }]),
+            reverse: false,
+            mix: None,
+            table: None,
+        };
+        let mut decoded = Decoded::new();
+        for hqi in [HqiMode::Standard, HqiMode::High, HqiMode::Perfect] {
+            let cfg = SourceConfig {
+                hqi,
+                ..Default::default()
+            };
+            for step in [1.0_f64, 1.07_f64] {
+                let mut state = [0.0; 6];
+                state[0] = region.start as f64;
+                let mut win = [[0.0; 2]; 512];
+                for block in 0..8 {
+                    let mut out = [[0.0; 2]; 64];
+                    let (missing, rendered, ended) = render_sampler_hqi(
+                        &cfg,
+                        &mut state,
+                        &region,
+                        &store.client(),
+                        None,
+                        &mut decoded,
+                        &mut win,
+                        1.0,
+                        step,
+                        0.0,
+                        &mut out,
+                    );
+                    assert_eq!(missing, 0);
+                    assert_eq!(
+                        rendered, 64,
+                        "block {block} ended early (hqi={hqi:?}, step={step})"
+                    );
+                    assert!(
+                        !ended,
+                        "looping legato note must not end after wrap (block {block})"
+                    );
+                    // After block 2, playhead is in 200..1000 (< region.start); samples must be non-zero.
+                    if block >= 2 {
+                        let min_amp = out.iter().map(|f| f[0]).fold(f32::INFINITY, f32::min);
+                        assert!(
+                            min_amp > 0.05,
+                            "wrapped pre-region.start frames were zeroed (hqi={hqi:?}, step={step}, block={block}, min={min_amp})"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Reverse playback starting inside the loop (lp.start=200 < region.end=300 < lp.end=1100):
+        // after 100 frames backwards, wrap_loop wraps to ~1100 (> region.end).
+        let rev_region = Region {
+            sample: region.sample,
+            start: 0,
+            end: 300,
+            loops: Region::pack_loops(vec![kontra_voice::Loop {
+                start: 200,
+                end: 1100,
+                ..Default::default()
+            }]),
+            reverse: true,
+            mix: None,
+            table: None,
+        };
+        for hqi in [HqiMode::Standard, HqiMode::High, HqiMode::Perfect] {
+            let cfg = SourceConfig {
+                hqi,
+                ..Default::default()
+            };
+            let mut state = [0.0; 6];
+            state[0] = (rev_region.end - 1) as f64;
+            let mut win = [[0.0; 2]; 512];
+            for block in 0..8 {
+                let mut out = [[0.0; 2]; 64];
+                let (missing, rendered, ended) = render_sampler_hqi(
+                    &cfg,
+                    &mut state,
+                    &rev_region,
+                    &store.client(),
+                    None,
+                    &mut decoded,
+                    &mut win,
+                    1.0,
+                    1.07,
+                    0.0,
+                    &mut out,
+                );
+                assert_eq!(missing, 0);
+                assert_eq!(
+                    rendered, 64,
+                    "reverse block {block} ended early (hqi={hqi:?})"
+                );
+                assert!(!ended, "reverse looping note must not end after wrap");
+                if block >= 2 {
+                    let min_amp = out.iter().map(|f| f[0]).fold(f32::INFINITY, f32::min);
+                    assert!(
+                        min_amp > 0.05,
+                        "wrapped post-region.end frames were zeroed in reverse (hqi={hqi:?}, block={block}, min={min_amp})"
+                    );
+                }
+            }
         }
     }
 }

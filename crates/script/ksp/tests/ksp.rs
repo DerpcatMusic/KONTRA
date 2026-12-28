@@ -953,3 +953,24 @@ fn every_oracle_probe_compiles() {
     }
     assert!(seen >= 2);
 }
+
+#[test]
+fn ui_table_accepts_runtime_range_builtin_expression() {
+    let r = Run::new(
+        "on init
+            make_perfview
+            declare ui_table %out_routing[5](1, 1, $NUM_OUTPUT_CHANNELS)
+        end on",
+    );
+    assert_eq!(r.script.controls.len(), 1);
+    let set_max = r.host.calls.iter().find(|(action, ints)| {
+        *action == Action::SetControlPar
+            && ints.get(1).and_then(|&id| r.script.symbol(id as i32))
+                == Some("$CONTROL_PAR_MAX_VALUE")
+    });
+    assert!(
+        set_max.is_some(),
+        "runtime ui_table range must emit SetControlPar($CONTROL_PAR_MAX_VALUE), calls: {:?}",
+        r.host.calls
+    );
+}

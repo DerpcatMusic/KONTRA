@@ -116,7 +116,10 @@ fn control(bld: &Builder<'_>, first: usize, face: &Face, d: &Decl<'_>) -> Contro
     let (min, max) = match d.kind {
         ControlKind::Button | ControlKind::Switch => (0., 1.),
         ControlKind::Table => {
-            let r = d.params.get(2).copied().unwrap_or(100);
+            let r = props
+                .int("$CONTROL_PAR_MAX_VALUE")
+                .or_else(|| d.params.get(2).copied())
+                .unwrap_or(100);
             (
                 if r < 0 { f64::from(r) } else { 0.0 },
                 f64::from(r.unsigned_abs()),

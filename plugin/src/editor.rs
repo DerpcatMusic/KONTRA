@@ -2989,13 +2989,7 @@ impl morf::host::View for KontraView {
                     }
                 }
                 Action::LogFolder => open_log_folder(&p),
-                Action::RevealPath(path) => {
-                    let resolved = resolve_reveal_path(&path);
-                    if !moose_morf::kit::reveal_in_file_manager(&resolved) {
-                        p.shared
-                            .request(Request::Notice(format!("Could not reveal folder {path}.")));
-                    }
-                }
+                Action::RevealPath(path) => reveal_path_async(&p, path),
                 Action::Load {
                     library,
                     preset,
@@ -3611,6 +3605,21 @@ fn open_log_folder(params: &Arc<KontraParams>) {
                     "Could not open log folder {}.",
                     dir.display()
                 )));
+            }
+        });
+}
+
+/// Resolves and reveals a library/preset path in the OS file manager off the UI thread.
+fn reveal_path_async(params: &Arc<KontraParams>, path: String) {
+    let params = Arc::clone(params);
+    let _ = std::thread::Builder::new()
+        .name("kontra-reveal-path".into())
+        .spawn(move || {
+            let resolved = resolve_reveal_path(&path);
+            if !moose_morf::kit::reveal_in_file_manager(&resolved) {
+                params
+                    .shared
+                    .request(Request::Notice(format!("Could not reveal folder {path}.")));
             }
         });
 }

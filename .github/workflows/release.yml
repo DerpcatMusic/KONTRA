@@ -110,7 +110,8 @@ jobs:
           set -euo pipefail
           if [ "$RUNNER_OS" = macOS ]; then
             cargo moose build --clap --vst3 --au2 -p kontra-plugin --target ${{ matrix.target }} --target-cpu baseline
-            cargo build --release --locked -p kontra-plugin --features standalone --bin kontra-standalone --target ${{ matrix.target }}
+            MACOSX_DEPLOYMENT_TARGET=11.0 \
+              cargo build --release --locked -p kontra-plugin --features standalone --bin kontra-standalone --target ${{ matrix.target }}
             version=$(python3 tools/version.py current)
             python3 .github/scripts/package_macos.py \
               --write-app-bundle "target/bundles/${{ matrix.target }}/KONTRA.app" \

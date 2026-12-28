@@ -3,6 +3,7 @@
 //! (Shreddage keeps its archive in `Samples/`).
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -380,21 +381,35 @@ impl Resources {
 
     /// The picture an instrument names by its path from the preset
     /// (`../../Skin.png`), or, for a preset moved from where it was saved,
-    /// the nearest one of its name in the folders above.
+    /// the nearest one of its name in the folders above (matched
+    /// case-insensitively on Linux/macOS).
     fn wallpaper(&self, name: &str) -> Option<PathBuf> {
+        if !name.starts_with("../") {
+            return None;
+        }
         let image = Path::new(name).extension()?.to_str()?;
-        if !["png", "tga", "jpg", "jpeg"]
+        if !["png", "tga", "jpg", "jpeg", "webp"]
             .iter()
             .any(|ext| ext.eq_ignore_ascii_case(image))
-            || !name.starts_with("../")
         {
             return None;
         }
-        let saved = kontra_format::paths::lexical_clean(&self.instrument.parent()?.join(name));
+        let parent = self.instrument.parent()?;
+        // Resolve the saved relative path (and intermediate directories)
+        // case-insensitively, bounded to `DEPTH` ancestors above the instrument.
+        let boundary = parent.ancestors().take(DEPTH + 1).last().unwrap_or(parent);
+        if let Some(found) =
+            kontra_format::paths::resolve_case_insensitive_bounded(parent, boundary, name, None)
+            && found.is_file()
+        {
+            return Some(found);
+        }
         let file = Path::new(name).file_name()?;
-        std::iter::once(saved)
-            .chain((self.instrument.ancestors().skip(1).take(DEPTH)).map(|dir| dir.join(file)))
-            .find(|p| p.is_file())
+        self.instrument
+            .ancestors()
+            .skip(1)
+            .take(DEPTH)
+            .find_map(|dir| find_file_case_insensitive(dir, file))
     }
 
     /// `Resources/<name>` (`data/x.nka`), matched without case; `None` if absent.
@@ -650,6 +665,33 @@ pub(crate) fn known_root(path: &Path) -> Option<PathBuf> {
         }
     }
     root
+}
+
+/// Looks up `file` inside `dir`, matching exact case first and falling back
+/// to a deterministic ASCII case-insensitive directory scan for cross-platform presets.
+fn find_file_case_insensitive(dir: &Path, file: &OsStr) -> Option<PathBuf> {
+    let direct = dir.join(file);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let wanted = file.to_str()?;
+    let mut matches: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let ok = entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case(wanted));
+            if !ok {
+                return None;
+            }
+            let path = entry.path();
+            path.is_file().then_some(path)
+        })
+        .collect();
+    matches.sort();
+    matches.into_iter().next()
 }
 
 fn find_root(path: &Path) -> Option<PathBuf> {
@@ -1586,6 +1628,48 @@ fn resources_under_matches_both_resources_prefixed_and_leading_folder() {
     let under = res.under("native_ui");
     assert!(under.iter().any(|p| p == "a.nui"), "got {under:?}");
     assert!(under.iter().any(|p| p == "b.nui"), "got {under:?}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn wallpaper_resolves_k4_relative_and_mixed_case_paths() {
+    let base = std::env::temp_dir().join(format!(
+        "kontra_k4_wallpaper_test_{}_{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let inst_dir = base.join("Instruments");
+    let gfx_dir = base.join("graphics");
+    std::fs::create_dir_all(&inst_dir).unwrap();
+    std::fs::create_dir_all(&gfx_dir).unwrap();
+
+    let payload_tga = b"FAKE_TGA_WALLPAPER";
+    let payload_png = b"FAKE_PNG_WALLPAPER";
+    std::fs::write(base.join("alicia_skin.tga"), payload_tga).unwrap();
+    std::fs::write(gfx_dir.join("panel_bg.png"), payload_png).unwrap();
+    let nki = inst_dir.join("Alicia's Keys.nki");
+    std::fs::write(&nki, b"").unwrap();
+
+    let mut res = Resources::open_sharing_with_fallbacks(&nki, None, &mut |_| None, &[]);
+    // Relative K4 parent path with mismatched uppercase filename on Linux
+    assert_eq!(
+        res.read("pictures/../ALICIA_SKIN.TGA").as_deref(),
+        Some(payload_tga.as_slice())
+    );
+    // Relative intermediate folder with mismatched case
+    assert_eq!(
+        res.read("pictures/../Graphics/Panel_Bg.PNG").as_deref(),
+        Some(payload_png.as_slice())
+    );
+    // Moved preset with deeper relative path still finds ancestor wallpaper case-insensitively
+    assert_eq!(
+        res.read("pictures/../../../ALICIA_SKIN.TGA").as_deref(),
+        Some(payload_tga.as_slice())
+    );
+    // Bare resource-relative name does not escape Resources/
+    assert_eq!(res.read("pictures/alicia_skin.tga"), None);
 
     let _ = std::fs::remove_dir_all(&base);
 }

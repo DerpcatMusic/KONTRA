@@ -1365,3 +1365,50 @@ fn recursive_multi_format_parent_folder_scan_discovers_all_formats_with_exact_co
 
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn unsupported_bank_error_buckets_as_unsupported_format_not_parse_error() {
+    use kontra_library::{BankError, Cache, Progress, scan_with_inspector};
+
+    let dir = tree("unsupported_bucket", &[("Legacy.ufs", "UFS2_LEGACY")]);
+
+    let mut cache = Cache::default();
+    let inspect = |_path: &Path| {
+        Err(BankError::unsupported(
+            "unsupported UFS2 v2 legacy encryption",
+        ))
+    };
+    let catalog =
+        scan_with_inspector(&[root(&dir)], &Progress::default(), &mut cache, &inspect).unwrap();
+
+    let status = catalog.roots.first().expect("root status");
+    let skipped = |label: &str| {
+        status
+            .skipped
+            .iter()
+            .find(|(k, _)| *k == label)
+            .map(|(_, n)| *n)
+    };
+    assert_eq!(
+        skipped("unsupported format"),
+        Some(1),
+        "expected unsupported format bucket, got {:?}",
+        status.skipped
+    );
+    assert_eq!(
+        skipped("parse error"),
+        None,
+        "unsupported format must not be bucketed as parse error: {:?}",
+        status.skipped
+    );
+    assert!(
+        catalog
+            .issues
+            .iter()
+            .any(|i| i.unsupported && i.protection.is_open()),
+        "expected Issue with unsupported=true and open protection, got {:?}",
+        catalog.issues
+    );
+
+    std::fs::remove_dir_all(dir).unwrap();
+}

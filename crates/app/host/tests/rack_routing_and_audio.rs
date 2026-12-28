@@ -562,8 +562,58 @@ mod rack {
         );
     }
 
+    /// A `MemSource` whose reads can be held behind a barrier so deferred-head
+    /// tests deterministically exercise a cold miss on block 0 without racing
+    /// the background I/O worker.
+    struct GatedSource {
+        inner: MemSource,
+        gate: Option<Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>>,
+    }
+
+    impl kontra_stream::Source for GatedSource {
+        fn read(&self, first: u64, out: &mut [u8]) -> std::io::Result<()> {
+            if let Some(gate) = &self.gate {
+                let (lock, cvar) = &**gate;
+                let mut open = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                while !*open {
+                    open = cvar
+                        .wait(open)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+            }
+            self.inner.read(first, out)
+        }
+    }
+
+    /// RAII guard that opens a `GatedSource` on drop so `StoreCore::drop`
+    /// joining the I/O worker can never deadlock if the test panics early.
+    struct OpenGateOnDrop(Option<Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>>);
+
+    impl OpenGateOnDrop {
+        fn open(&mut self) {
+            if let Some(gate) = self.0.take() {
+                let (lock, cvar) = &*gate;
+                *lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+                cvar.notify_all();
+            }
+        }
+    }
+
+    impl Drop for OpenGateOnDrop {
+        fn drop(&mut self) {
+            self.open();
+        }
+    }
+
     /// A part whose one zone plays a ramp sample (frame `n` is `0.1 + n / 100_000`).
-    fn ramp_engine(store: &mut Store) -> Box<Engine> {
+    fn ramp_engine(
+        store: &mut Store,
+        gate: Option<Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>>,
+    ) -> Box<Engine> {
         let fmt = SampleFmt {
             encoding: Encoding::F32,
             channels: 1,
@@ -579,7 +629,10 @@ mod rack {
         };
         let sample = (store.load(
             &key,
-            Arc::new(MemSource::new(fmt, bytes)),
+            Arc::new(GatedSource {
+                inner: MemSource::new(fmt, bytes),
+                gate,
+            }),
             frames,
             std::slice::from_ref(&(0..frames)),
         ))
@@ -606,12 +659,17 @@ mod rack {
     fn ramp_output(defer: bool) -> Vec<f32> {
         let (mut rack, mut audio) = rack();
         rack.store_mut().defer_heads(defer);
-        let a = ramp_engine(rack.store_mut());
+        let gate =
+            defer.then(|| Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new())));
+        // Declared after `rack` so on panic/unwind the gate opens before `StoreCore::drop` joins I/O.
+        let mut gate_guard = OpenGateOnDrop(gate.clone());
+        let a = ramp_engine(rack.store_mut(), gate);
         // Left unread: the page the note needs has to come from the stream.
         let _heads = rack.store_mut().take_heads();
         rack.install(0, a, part("a"));
         audio.process(BLOCK, &[(0, note(0))]);
         let mut out: Vec<f32> = audio.output(0, BLOCK).iter().map(|s| s[0]).collect();
+        gate_guard.open();
         for _ in 0..40 {
             std::thread::sleep(std::time::Duration::from_millis(2));
             audio.process(BLOCK, &[]);

@@ -150,6 +150,7 @@ impl Cache {
                     Err(BankError {
                         reason: reason.clone(),
                         protection: protection.clone(),
+                        unsupported: false,
                     })
                 }
                 _ => inspect(bank),

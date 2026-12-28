@@ -425,12 +425,15 @@ impl Builder<'_> {
 
     fn resolve_picture_path(&self, name: &str) -> String {
         let normalized_raw = name.replace('\\', "/");
+        let mut leading_parents = 0usize;
         let mut parts: Vec<&str> = Vec::new();
         for seg in normalized_raw.split('/') {
             match seg {
                 "" | "." => {}
                 ".." => {
-                    parts.pop();
+                    if parts.pop().is_none() {
+                        leading_parents += 1;
+                    }
                 }
                 s => parts.push(s),
             }
@@ -443,6 +446,7 @@ impl Builder<'_> {
             && nkr_idx + 1 < parts.len()
         {
             parts.drain(..=nkr_idx);
+            leading_parents = 0;
         }
         let clean = parts.join("/");
         let lower = clean.to_ascii_lowercase();
@@ -464,6 +468,12 @@ impl Builder<'_> {
                 .and_then(|_| clean.get("pictures/".len()..))
             {
                 format!("Resources/pictures/{rest}")
+            } else if leading_parents > 0 {
+                // Preserve leading `../` segments for legacy loose relative
+                // wallpapers (e.g. `../Wallpaper.tga`, `../../Skin.png`) so the
+                // resource loader can resolve them relative to the instrument file.
+                let prefix = "../".repeat(leading_parents);
+                format!("Resources/pictures/{prefix}{clean}")
             } else {
                 format!("Resources/pictures/{clean}")
             };
@@ -1993,6 +2003,54 @@ end on
         assert_eq!(
             bld.resolve_picture_path("sub/../knob.png"),
             "Resources/pictures/knob.png"
+        );
+        assert_eq!(
+            bld.resolve_picture_path("../Wallpaper.tga"),
+            "Resources/pictures/../Wallpaper.tga"
+        );
+        assert_eq!(
+            bld.resolve_picture_path(r"..\..\Skin.png"),
+            "Resources/pictures/../../Skin.png"
+        );
+    }
+
+    #[test]
+    fn ui_table_prefers_runtime_control_par_max_value() {
+        let script = kontra_ksp::compile(
+            "on init\n  make_perfview\n  declare ui_table %outs[5](1, 1, $NUM_OUTPUT_CHANNELS)\nend on",
+            &[],
+        )
+        .expect("ui_table with runtime $NUM_OUTPUT_CHANNELS compiles");
+        let face = Face::of(&script, &[]);
+        let mut engine = MockLooks::default();
+        let ui_id = face.control_id("%outs").unwrap();
+        engine.set(ui_id, par_id(&face, "$CONTROL_PAR_MAX_VALUE"), 16);
+        let live = Live::new(&face, 0, &engine, &|_| None).expect("Live::new");
+        let w = live
+            .tree
+            .widgets
+            .iter()
+            .find(|w| w.name == "%outs")
+            .expect("%outs widget");
+        assert!(
+            matches!(w.kind, ui::Kind::Table { ref range, bipolar: false, .. } if range.min == 0.0 && range.max == 16.0),
+            "ui_table range should honor runtime $CONTROL_PAR_MAX_VALUE, got {:?}",
+            w.kind
+        );
+
+        // Negative runtime $CONTROL_PAR_MAX_VALUE produces a bipolar table range.
+        engine.set(ui_id, par_id(&face, "$CONTROL_PAR_MAX_VALUE"), -12);
+        let live_bipolar = Live::new(&face, 0, &engine, &|_| None).expect("Live::new bipolar");
+        let w_bipolar = live_bipolar
+            .tree
+            .widgets
+            .iter()
+            .find(|w| w.name == "%outs")
+            .expect("%outs bipolar widget");
+        assert!(
+            matches!(w_bipolar.kind, ui::Kind::Table { ref range, bipolar: true, .. } if range.min == -12.0 && range.max == 12.0),
+            "negative runtime $CONTROL_PAR_MAX_VALUE should produce bipolar range, got {:?}",
+            w_bipolar.kind
         );
     }
 

@@ -1082,12 +1082,15 @@ fn inspect_bank(b: &Path) -> Result<kontra_library::BankListing, kontra_library:
             })
             .map_err(|e| match e.protection() {
                 Some(status) => kontra_library::BankError::protected(status.clone()),
+                None if e.what == "unsupported" => {
+                    kontra_library::BankError::unsupported(e.to_string())
+                }
                 None => kontra_library::BankError::failed(e.to_string()),
             })
     }
     #[cfg(not(feature = "compat"))]
     {
-        Err(kontra_library::BankError::failed(format!(
+        Err(kontra_library::BankError::unsupported(format!(
             "{}: unsupported bank format in core mode",
             b.display()
         )))

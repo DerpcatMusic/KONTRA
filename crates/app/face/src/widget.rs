@@ -138,7 +138,12 @@ pub(super) fn widget(
         },
         ControlKind::Table => {
             // declare ui_table %t[columns](width, height, range); negative is bipolar.
-            let r = param(2).unwrap_or(100);
+            // Runtime `$CONTROL_PAR_MAX_VALUE` supplies non-constant declaration ranges
+            // such as `$NUM_OUTPUT_CHANNELS`.
+            let r = p
+                .int("$CONTROL_PAR_MAX_VALUE")
+                .or_else(|| param(2))
+                .unwrap_or(100);
             let (base, len) = array.unwrap_or((0, 0));
             let cells = (base..base + len)
                 .map(|c| engine.script_cell_in(slot, c as usize).unwrap_or(0) as f64)
