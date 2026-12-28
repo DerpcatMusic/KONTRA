@@ -548,6 +548,49 @@ impl Envelope {
         }
     }
 
+    /// Moving lag gains need the exact rounding of tick (including the
+    /// intermediate f32 level). Keep stage transitions on the scalar path.
+    pub(crate) fn fill_ticks(&mut self, out: &mut [f32]) -> (usize, bool) {
+        let stage = self.stage;
+        if let Some(gain) = self.held() {
+            self.skip_sustain(out.len());
+            out.fill(gain);
+            return (out.len(), false);
+        }
+        if self.wait == 0
+            && matches!(
+                stage,
+                Stage::Attack
+                    | Stage::RetriggerAttack
+                    | Stage::Decay
+                    | Stage::SustainGlide
+                    | Stage::Release
+            )
+            && out.len() < self.segment.left as usize
+        {
+            let seg = &mut self.segment;
+            seg.left -= out.len() as u32;
+            let direct = matches!(stage, Stage::Release | Stage::RetriggerAttack);
+            for v in out.iter_mut() {
+                seg.state *= seg.step;
+                self.level = (f64::from(seg.from) + seg.scale * (seg.state - 1.0)) as f32;
+                *v = if direct {
+                    self.level
+                } else {
+                    self.settings.floor + self.settings.depth * self.level
+                };
+            }
+            return (out.len(), false);
+        }
+        for (i, v) in out.iter_mut().enumerate() {
+            *v = self.tick();
+            if self.is_off() {
+                return (i + 1, true);
+            }
+        }
+        (out.len(), false)
+    }
+
     /// Fills `out` with up to `out.len()` consecutive gain frames (equivalent
     /// to calling [`Self::tick`] repeatedly, stopping right after the frame
     /// that transitions the envelope to `Stage::Off`). Returns `(written, ended)`.
@@ -727,6 +770,57 @@ fn mix_geom_4(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn moving_lag_ticks_match_scalar_at_stage_boundaries() {
+        for rate in [44_100, 48_000, 96_000, 192_000] {
+            for block in [1, 64, 128, 512] {
+                let settings = Ahdsr {
+                    delay: 3,
+                    lag: 13,
+                    attack: rate / 40,
+                    hold: 31,
+                    decay: rate / 36,
+                    sustain: 0.42,
+                    floor: 0.15,
+                    depth: 0.85,
+                    release_delay: 11,
+                    release: rate / 30,
+                    attack_shape: -0.7,
+                    release_shape: 5.0,
+                    ..Ahdsr::GATE
+                };
+                let mut env = Envelope::new(settings);
+                for phase in 0..3 {
+                    if phase == 1 {
+                        env.retrigger(settings);
+                    }
+                    if phase == 2 {
+                        env.release();
+                    }
+                    let mut reference = env;
+                    let mut levels = [0.0; 512];
+                    for chunk in (0..rate / 15).step_by(block) {
+                        let (written, ended) = env.fill_ticks(&mut levels[..block]);
+                        for &level in levels.iter().take(written) {
+                            assert_eq!(
+                                level.to_bits(),
+                                reference.tick().to_bits(),
+                                "{rate} {block} {chunk}"
+                            );
+                        }
+                        assert_eq!(ended, reference.is_off());
+                        assert_eq!(env.stage, reference.stage);
+                        assert_eq!(env.level, reference.level);
+                        if ended {
+                            break;
+                        }
+                        assert_eq!(written, block);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_linear_attack_reaches_full_level_on_its_last_frame() {

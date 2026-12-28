@@ -20,7 +20,28 @@ pub fn run(path: &Path, scenario_name: &str, oracle: bool) -> Result<(Value, Str
     } else {
         scenario::file(Path::new(scenario_name))?
     };
-    run_events(path, scenario_name, events, oracle, false)
+    let (initial, summary) = run_events(path, scenario_name, events, oracle, false)?;
+    let result = initial.get("result").context("missing play result")?;
+    if scenario_name != "user"
+        || result.get("render_complete").and_then(Value::as_bool) != Some(true)
+        || result.get("peak_voices").and_then(Value::as_u64) != Some(0)
+        || result.pointer("/metrics/rms").and_then(Value::as_f64) != Some(0.0)
+    {
+        return Ok((initial, summary));
+    }
+    let keys: Vec<u8> =
+        serde_json::from_value(result.get("playable_keys").cloned().unwrap_or_default())?;
+    if keys.is_empty() {
+        return Ok((initial, summary));
+    }
+    let (mut retry, text) = run_events(path, "mapped", scenario::mapped(&keys), oracle, false)?;
+    if let Some(fields) = retry.get_mut("result").and_then(Value::as_object_mut) {
+        fields.insert("initial_attempt".into(), initial);
+    }
+    Ok((
+        retry,
+        format!("{summary}  No voices or signal. Retrying mapped keys.\n{text}"),
+    ))
 }
 
 pub fn segment(path: &Path, part: u64, oracle: bool) -> Result<(Value, String)> {
@@ -353,8 +374,9 @@ fn run_events(
         std::fs::write(file, &times).context("writing KONTRA_INSPECT_TIMES")?;
     }
     let script_faults = faults(&engine.script_faults(), &sources);
-    let ui = ui_build(path, &loaded.faces, &loaded.pages, &engine);
-    let shown = ui_shown(path, &loaded.faces, &loaded.pages, &engine);
+    let preferred = loaded.preferred_container.as_deref();
+    let ui = ui_build(path, &loaded.faces, &loaded.pages, &engine, preferred);
+    let shown = ui_shown(path, &loaded.faces, &loaded.pages, &engine, preferred);
     let loudest_remaining = engine
         .inspect_voices()
         .map(|v| v.last_peak)
@@ -579,9 +601,17 @@ fn ui_shown(
     faces: &[Option<kontra_host::ui::Face>],
     pages: &[Option<kontra_lua::Ui>],
     engine: &Engine,
+    preferred: Option<&str>,
 ) -> Value {
     let shown = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        kontra_host::view::View::of(faces, pages, engine, Some(path))
+        kontra_host::view::View::of_with_diagnostics_preferring(
+            faces,
+            pages,
+            engine,
+            Some(path),
+            preferred,
+        )
+        .0
     }));
     let Ok(Some(view)) = shown else {
         return Value::Null;
@@ -636,8 +666,9 @@ fn ui_build(
     faces: &[Option<kontra_host::ui::Face>],
     pages: &[Option<kontra_lua::Ui>],
     engine: &Engine,
+    preferred: Option<&str>,
 ) -> Vec<Value> {
-    let library = std::cell::RefCell::new(kontra_host::ui::Library::open(path));
+    let library = std::cell::RefCell::new(super::library(path, preferred));
     let meta = |name: &str| library.borrow_mut().meta(name);
     let features = |tree: &kontra_ui_model::Interface| {
         let mut n = std::collections::BTreeMap::<&str, usize>::new();
@@ -959,7 +990,7 @@ fn faults(all: &[kontra_engine::Faults], sources: &[Option<KspSource>]) -> Vec<V
         .collect();
     let array =
         |slot: usize, base: u32, text: bool| cell_name(compiled.get(slot)?.as_ref()?, base, text);
-    let divisor = |slot: usize, pc: u32| -> Option<String> {
+    let window = |slot: usize, pc: u32| -> Option<String> {
         let script = compiled.get(slot)?.as_ref()?;
         disassemble_at_pc(script, pc)
     };
@@ -967,11 +998,12 @@ fn faults(all: &[kontra_engine::Faults], sources: &[Option<KspSource>]) -> Vec<V
         .filter(|(_, f)| has_faults(f))
         .map(|(slot, f)| {
             let first = f.first_out_of_range.map(
-                |(base, text, index)| json!({"array": array(slot, base, text), "index": index}),
+                |(base, text, index)| json!({"array": array(slot, base, text), "index": index,
+                    "pc": f.first_out_of_range_pc, "access": f.first_out_of_range_pc.and_then(|pc| window(slot, pc))}),
             );
             json!({"slot": slot, "out_of_range": f.out_of_range, "first_out_of_range": first,
                 "divide_by_zero": f.divide_by_zero, "first_divide_by_zero": f.first_divide_by_zero, "last_error": f.last_error.as_str(),
-                "divisor": f.first_divide_by_zero.and_then(|pc| divisor(slot, pc)),
+                "divisor": f.first_divide_by_zero.and_then(|pc| window(slot, pc)),
                 "stack_overflow": f.stack_overflow, "loop_limits": f.loop_limits,
                 "no_coroutine": f.no_coroutine, "bad_code": f.bad_code, "texts_cut": f.texts_cut})
         })

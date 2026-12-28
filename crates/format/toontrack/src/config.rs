@@ -900,7 +900,10 @@ pub fn instrument_groups(nodes: &[Node], unknown: &mut Unknowns) -> Vec<InstGrou
         if matches!(n.key(), "name" | "subname") && n.block.is_some() {
             groups.push(inst_group(n, unknown));
         } else {
-            // Anything else at the top level (e.g. a grading block) is reported, never dropped.
+            // Product and Id identify the library in the mapping editor.
+            if matches!(n.key(), "Product" | "Id") && n.block.is_none() && n.args().len() == 1 {
+                continue;
+            }
             unknown.add("instrumentgroups", n);
         }
     }
@@ -918,6 +921,16 @@ fn inst_group(n: &Node, unknown: &mut Unknowns) -> InstGroup {
             "mainkey" => g.mainkey = c.num(0).map(|v| v as u16),
             "note" => g.notes.extend(c.num(0).map(|v| v as u16)),
             "subname" => g.subs.push(inst_group(c, unknown)),
+            // Named articulation grades are editor metadata, distinct
+            // from the controller thresholds in the pad configuration.
+            "group"
+                if c.arg(0).is_some()
+                    && !c.children().is_empty()
+                    && c.children().iter().all(|grade| {
+                        grade.block.is_none()
+                            && grade.args().len() == 1
+                            && grade.num(0).is_some_and(|v| (0.0..=1.0).contains(&v))
+                    }) => {}
             _ => unknown.add("instrumentgroups", c),
         }
     }

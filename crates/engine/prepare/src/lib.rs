@@ -306,6 +306,8 @@ fn build_groups(
                 followers: g.followers.clone(),
                 routes: g.routes.clone(),
                 release_trigger: g.trigger == ir::Trigger::Release,
+                // Includes Group::set_interpolation: SourceConfig reads the
+                // saved quality from these same parameters at voice start.
                 held: g.held.clone(),
                 cycling: g.cycling,
                 bus: g.bus,
@@ -1817,6 +1819,81 @@ mod tests {
             0..4096
         );
         assert_eq!(head(DFD, false), DFD);
+    }
+
+    #[test]
+    fn interpolation_changes_prepared_sample_audio() {
+        use ir::Interpolation::{High, Perfect, Standard};
+        use kontra_engine::{Engine, Event, HostNote, SampleTime, Timed};
+
+        let render = |quality| {
+            let frames = 2048;
+            let fmt = SampleFmt {
+                encoding: Encoding::F32,
+                channels: 1,
+            };
+            let pcm: Vec<_> = (0..frames)
+                .flat_map(|i| (0.5 * (i as f32 * 1.7).sin()).to_le_bytes())
+                .collect();
+            let mut group = ir::Group {
+                zones: vec![ir::Zone {
+                    end: frames,
+                    ..at(0, 0)
+                }],
+                ..ir::Group::DEFAULT
+            };
+            group.set_interpolation(quality);
+            let inst = ir::Instrument {
+                samples: vec![ir::Sample {
+                    name: "tone".into(),
+                    file: "tone".into(),
+                    offset: 0,
+                    len: Some(pcm.len() as u64),
+                    frames,
+                    rate: 48_000,
+                    channels: 1,
+                    keystream: None,
+                    raw: None,
+                }],
+                groups: vec![group],
+                ..ir::Instrument::DEFAULT
+            };
+            let mut store = Store::new(kontra_stream::StoreConfig::DEFAULT).unwrap();
+            let (plan, diagnostics) = prepare(&inst, 48_000, &mut store, &|_| {
+                Ok((Arc::new(MemSource::new(fmt, pcm.clone())), fmt))
+            });
+            assert!(diagnostics.is_empty(), "{diagnostics:?}");
+            let mut engine = Engine::new(Arc::new(plan), store.client(), 48_000);
+            let mut out = [[0.0; 2]; 256];
+            engine.process(
+                &mut out,
+                &[Timed {
+                    at: SampleTime(0),
+                    body: Event::NoteOn {
+                        note: HostNote {
+                            port: 0,
+                            channel: 0,
+                            key: 55,
+                            id: -1,
+                            clap: false,
+                        },
+                        velocity: 1.0,
+                        tune: 0.0,
+                    },
+                }],
+            );
+            assert!(out.iter().flatten().any(|x| x.abs() > 0.01));
+            out
+        };
+        let [linear, cubic, sinc] = [Standard, High, Perfect].map(render);
+        for (a, b) in [(&linear, &cubic), (&cubic, &sinc), (&linear, &sinc)] {
+            let delta = a
+                .iter()
+                .zip(b)
+                .map(|(a, b)| (a[0] - b[0]).abs())
+                .sum::<f32>();
+            assert!(delta > 0.1, "mode delta {delta}");
+        }
     }
 
     #[test]

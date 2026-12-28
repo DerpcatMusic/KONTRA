@@ -243,7 +243,7 @@ end on
     /// `set_global_scale`, and `subscribe_async` have real observable behavioral effects:
     /// - `get_scale_name(idx, 0)` vs `(idx, 1)` produce distinct long and short names;
     /// - `set_global_key(2)` (D) + `set_global_scale(1)` (Major) drive `get_scale(-1, %m)`
-    ///   to emit the D Major pitch-class mask and `get_scale_name(-1, 1)` to emit `"Maj"`;
+    ///   to emit ordered D Major pitch classes and `get_scale_name(-1, 1)` to emit `"Maj"`;
     /// - `subscribe_async(0, 1, 1)` causes slot 1's `on async_complete` to fire when slot 0
     ///   completes an async operation (`purge_group`).
     #[test]
@@ -262,7 +262,7 @@ on init
     @long_n := get_scale_name(1, 0)
     @short_n := get_scale_name(1, 1)
     @glob_short := get_scale_name(-1, 1)
-    message(@long_n & "|" & @short_n & "|" & @glob_short & "|" & %c_maj[0] & %c_maj[1] & %c_maj[2] & %c_maj[4] & "|" & %d_maj[0] & %d_maj[1] & %d_maj[2] & %d_maj[6])
+    message(@long_n & "|" & @short_n & "|" & @glob_short & "|" & %c_maj[0] & %c_maj[1] & %c_maj[2] & %c_maj[4] & %c_maj[7] & "|" & %d_maj[0] & %d_maj[1] & %d_maj[2] & %d_maj[6] & %d_maj[11])
 end on
 on note
     set_voice_limit($NI_VL_TMPRO_STANDARD, 8)
@@ -287,11 +287,10 @@ end on
             "{:?}",
             eng.unhandled_actions()
         );
-        // C Major: C(0)=1, C#(1)=0, D(2)=1, E(4)=1.
-        // D Major (rotated +2): C(0)=0, C#(1)=1, D(2)=1, F#(6)=1.
+        // Both get_scale(1) and get_scale(-1) return root-relative intervals [0,2,4,5,7,9,11], then -1.
         assert_eq!(
             eng.last_message(),
-            "Major|Maj|Maj|1011|0111",
+            "Major|Maj|Maj|0247-1|02411-1",
             "unexpected scale output: {}",
             eng.last_message()
         );
@@ -2421,8 +2420,8 @@ end on
         plan.scripts = vec![compile_plan(src)];
         let mut eng = Engine::new(Arc::new(plan), store.client(), RATE);
 
-        // D Major scale (key=2, scale=1): D (2) is in scale (1), D# (3) is out of scale (0).
-        assert_eq!(eng.last_message(), "3:1:0");
+        // The ordered D Major list starts with C#, D, E, F#.
+        assert_eq!(eng.last_message(), "3:4:6");
         assert!(eng.note_in_global_scale(62));
         assert!(!eng.note_in_global_scale(63));
         assert!(eng.extras().exposed_controls);

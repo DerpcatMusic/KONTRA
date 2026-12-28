@@ -403,6 +403,14 @@ pub fn is_playing_mode_layer(db_name: &str) -> bool {
     lower.ends_with("fg") || lower.ends_with("pk") || lower.ends_with("st")
 }
 
+pub(crate) fn pickup(db_name: &str) -> Option<&'static str> {
+    match perspective_label(db_name) {
+        "Bridge" => Some("bridge"),
+        "Neck" => Some("neck"),
+        _ => None,
+    }
+}
+
 /// Infers a friendly mic/pickup perspective label from a `DBName` (e.g. `AGMCm` -> `Common`).
 #[must_use]
 pub fn perspective_label(db_name: &str) -> &'static str {

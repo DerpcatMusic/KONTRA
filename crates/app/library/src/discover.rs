@@ -189,6 +189,22 @@ fn program_files_child(parent: &Path, name: &str) -> bool {
 #[must_use]
 pub fn walk(starts: &[PathBuf], limits: Limits, progress: &Progress) -> Vec<Hit> {
     let seen = Mutex::new(HashSet::<PathBuf>::new());
+    // A non-symlink Unix directory keeps its basename when its ancestors
+    // are canonicalized. Only possible exclusion matches need realpath.
+    #[cfg(unix)]
+    let temp_id = crate::path_identity(&std::env::temp_dir());
+    let excluded_child = |path: &Path| {
+        #[cfg(unix)]
+        if let Some(name) = path.file_name()
+            && Some(name) != temp_id.file_name()
+            && !SYSTEM
+                .iter()
+                .any(|dir| dir.strip_prefix('/').is_some_and(|s| name == s))
+        {
+            return false;
+        }
+        is_excluded_system_or_temp(path)
+    };
     let hits = Mutex::new(Vec::new());
     let over = || {
         progress.canceled()
@@ -232,7 +248,7 @@ pub fn walk(starts: &[PathBuf], limits: Limits, progress: &Progress) -> Vec<Hit>
                 }
                 let path = entry.path();
                 if !JUNK.contains(&name.as_str())
-                    && !is_excluded_system_or_temp(&path)
+                    && !excluded_child(&path)
                     && program_files_child(&dir, &name)
                 {
                     folders.push(path);
@@ -251,10 +267,11 @@ pub fn walk(starts: &[PathBuf], limits: Limits, progress: &Progress) -> Vec<Hit>
                 presets += 1;
                 continue;
             }
-            match ext_of(&name).as_str() {
+            match name.rsplit_once('.').map_or("", |(_, ext)| ext) {
                 "nicnt" => nicnt = true,
                 "ascf" => ample_ascf = true,
                 e if MONOLITHS.contains(&e) => monolith = true,
+                "pak" if crate::unsupported_pack(&entry.path()) => banks += 1,
                 e if BANKS.contains(&e) => banks += 1,
                 e if is_preset_ext(e) => presets += 1,
                 e if AUDIO.contains(&e) => audio += 1,
@@ -2004,7 +2021,12 @@ fn has_library_marker(dir: &Path, max_depth: usize, budget: &mut ProbeBudget<'_>
                     return true;
                 }
                 let e = ext_of(&name);
-                if e == "nicnt" || e == "ascf" || BANKS.contains(&e.as_str()) || is_preset_ext(&e) {
+                if e == "nicnt"
+                    || e == "ascf"
+                    || (e == "pak" && crate::unsupported_pack(&entry.path()))
+                    || BANKS.contains(&e.as_str())
+                    || is_preset_ext(&e)
+                {
                     return true;
                 }
             }

@@ -704,6 +704,16 @@ pub fn build_with_libraries(
                 .filter(|(n, _)| *n == pd.name)
                 .flat_map(|(_, v)| v.iter().copied())
                 .collect();
+            // A virtual alias 128+c receives CC c by default. An explicit
+            // input list replaces it, including an intentionally empty list.
+            for &n in &internal {
+                if (128..256).contains(&n)
+                    && !preset.midi.iter().any(|(k, _)| *k == n)
+                    && !kit.controlled.iter().any(|(k, _)| *k == n)
+                {
+                    kit.controlled.push((n, (n - 128) as u8));
+                }
+            }
             let notes = midi_notes(&internal, preset);
             kit.pads.push(KitPad {
                 name: pd.name.clone(),

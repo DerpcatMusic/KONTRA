@@ -205,11 +205,10 @@ impl Space {
         );
     }
 
-    /// Resets internal delay/filter state where supported.
+    /// Resets internal delay/filter state without changing the current settings.
     pub fn reset(&mut self) {
-        space_dispatch!(self, Fdn, Plate, Convolver, Diffuser => |u| u.reset();
+        space_dispatch!(self, Fdn, Combs, Hadamard, Network, Plate, Convolver, Diffuser => |u| u.reset();
             Self::Hybrid { early, late, .. } => { early.reset(); late.reset(); }
-            Self::Combs(_) | Self::Hadamard(_) | Self::Network(_) => {},
         );
     }
 

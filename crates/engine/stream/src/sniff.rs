@@ -42,9 +42,21 @@ pub(crate) fn sniff(
     size: u64,
     read: impl Fn(u64, &mut [u8]) -> io::Result<()>,
 ) -> io::Result<Layout> {
+    // One positional read covers the common PCM chunk headers and codec probe.
+    let mut head = [0; 120];
+    let n = size.min(120) as usize;
+    read(0, head.get_mut(..n).unwrap_or_default())?;
     let read = |pos: u64, out: &mut [u8]| {
-        if pos + out.len() as u64 > size {
+        if pos.saturating_add(out.len() as u64) > size {
             return Err(invalid("header past the end of the sample"));
+        }
+        if let Some(src) = usize::try_from(pos)
+            .ok()
+            .and_then(|at| head.get(at..))
+            .and_then(|tail| tail.get(..out.len()))
+        {
+            out.copy_from_slice(src);
+            return Ok(());
         }
         read(pos, out)
     };
@@ -66,9 +78,6 @@ pub(crate) fn sniff(
             {
                 return Ok(layout);
             }
-            let mut head = [0; 120];
-            let n = size.min(120) as usize;
-            read(0, head.get_mut(..n).unwrap_or_default())?;
             if n >= 32
                 && head.get(..18) == Some(b"aswvPleaseDontHack".as_slice())
                 && let (Some(&channels), Some(&bytes_per_sample)) = (head.get(18), head.get(19))
@@ -449,7 +458,14 @@ mod tests {
             pcm,
             rate: 44_100,
         };
-        assert_eq!(of(&wav).unwrap(), layout);
+        let reads = std::cell::Cell::new(0);
+        let probed = sniff(wav.len() as u64, |pos, dest| {
+            reads.set(reads.get() + 1);
+            dest.copy_from_slice(&wav[pos as usize..pos as usize + dest.len()]);
+            Ok(())
+        });
+        assert_eq!(probed.unwrap(), layout);
+        assert_eq!(reads.get(), 1);
 
         let mut aiff = b"FORM\0\0\0\0AIFF".to_vec();
         aiff.extend(b"COMM\0\0\0\x12");

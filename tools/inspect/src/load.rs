@@ -12,7 +12,42 @@ use serde_json::{Value, json};
 
 use super::RATE;
 
-pub fn run(path: &Path) -> Result<(Value, String)> {
+/// Reuse the actual picture worker and keep only one asset resident at a time.
+fn decoder(
+    path: &Path,
+    preferred: Option<&str>,
+) -> impl FnMut(&kontra_ui_model::Asset) -> Result<Option<String>> {
+    use kontra_ui_model::{AssetKind, AssetRef};
+    let library = RefCell::new(super::library(path, preferred));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut pictures = kontra_ui_pictures::Pictures::with_wake(
+        Box::new(move |path| library.borrow_mut().read(path)),
+        Arc::new(move || {
+            let _ = tx.send(());
+        }),
+    );
+    move |asset| {
+        let id = AssetRef(0);
+        match asset.kind {
+            AssetKind::Image(meta) => {
+                pictures.frame(id, &asset.path, meta, 0, 1.0);
+            }
+            AssetKind::TrueTypeFont => {
+                pictures.outline_font(id, &asset.path);
+            }
+            AssetKind::BitmapFont => {
+                pictures.font(id, &asset.path);
+            }
+        }
+        while pictures.pending() > 0 {
+            rx.recv().context("picture worker stopped")?;
+            pictures.poll();
+        }
+        Ok(pictures.failures().first().map(|f| f.reason.clone()))
+    }
+}
+
+pub fn run(path: &Path, decode_assets: bool) -> Result<(Value, String)> {
     let (instrument, law_applications) =
         kontra_law::collect(|| kontra_host::instrument::read_timed(path));
     let (instrument, read_time, translate_time) =
@@ -191,45 +226,71 @@ pub fn run(path: &Path) -> Result<(Value, String)> {
     let started = std::time::Instant::now();
     let engine = Engine::new(Arc::clone(&plan), store.client(), RATE);
     let engine_init_time = started.elapsed();
-    let library = RefCell::new(kontra_host::ui::Library::open(path));
-    let asset_cache = RefCell::new(HashMap::<String, Option<usize>>::new());
+    let preferred = loaded.preferred_container.as_deref();
+    let library = RefCell::new(super::library(path, preferred));
+    let mut decode = decode_assets.then(|| decoder(path, preferred));
+    let mut asset_cache = HashMap::<String, Option<usize>>::new();
     let metadata = |name: &str| library.borrow_mut().meta(name);
-    let asset_size = |name: &str| {
-        if let Some(cached) = asset_cache.borrow().get(name) {
-            return *cached;
-        }
-        let size = library.borrow_mut().read(name).map(|bytes| bytes.len());
-        asset_cache.borrow_mut().insert(name.to_owned(), size);
-        size
-    };
-    let ui_time = std::cell::Cell::new(build_times.faces);
-    let ui: Vec<_> = loaded.faces.iter().zip(&loaded.pages).enumerate().map(|(slot, (face, page))| {
-        if let (Some(face), Ok(slot_id)) = (face, u8::try_from(slot)) {
-            let started = std::time::Instant::now();
-            let tree = kontra_host::ui::interface(face, slot_id, &engine, &metadata);
-            ui_time.set(ui_time.get() + started.elapsed());
-            match tree {
-                Ok(tree) => json!({"runtime_slot": slot, "original_slot": mapping.as_ref().and_then(|_| loaded.persist.get(slot)).map(|p| p.script), "widgets": tree.widgets.iter().map(|w| json!({"name": w.name, "source_id": w.source_id, "kind": format!("{:?}", w.kind), "hidden": w.hidden, "enabled": w.enabled, "text": w.text, "details": format!("{w:?}")})).collect::<Vec<_>>(), "assets": tree.assets.iter().map(|a| {
-                    let size = asset_size(&a.path);
-                    json!({"path": a.path, "kind": format!("{:?}", a.kind),
-                        "found": size.map(|_| true), "bytes": size,
-                        "read_status": if size.is_some() { "resolved" } else { "not_resolved" }})
-                }).collect::<Vec<_>>(), "unsupported": tree.unsupported.iter().map(|u| format!("{u:?}")).collect::<Vec<_>>()}),
-                Err(e) => json!({"runtime_slot": slot, "error": e.to_string()}),
-            }
+    let mut ui_time = build_times.faces;
+    let mut ui = Vec::new();
+    for (slot, (face, page)) in loaded.faces.iter().zip(&loaded.pages).enumerate() {
+        let started = std::time::Instant::now();
+        let tree = if let Some(face) = face {
+            kontra_host::ui::interface(face, u8::try_from(slot)?, &engine, &metadata)
+                .map_err(|e| e.to_string())
         } else if let Some(page) = page {
-            let started = std::time::Instant::now();
-            let tree = kontra_host::ui::lua::tree(page, &metadata);
-            ui_time.set(ui_time.get() + started.elapsed());
-            json!({"runtime_slot": slot, "original_slot": mapping.as_ref().and_then(|_| loaded.persist.get(slot)).map(|p| p.script), "widgets": tree.widgets.iter().map(|w| json!({"name": w.name, "source_id": w.source_id, "kind": format!("{:?}", w.kind), "hidden": w.hidden, "enabled": w.enabled, "text": w.text, "details": format!("{w:?}")})).collect::<Vec<_>>(), "assets": tree.assets.iter().map(|a| {
-                    let size = asset_size(&a.path);
-                    json!({"path": a.path, "kind": format!("{:?}", a.kind),
-                        "found": size.map(|_| true), "bytes": size,
-                        "read_status": if size.is_some() { "resolved" } else { "not_resolved" }})
-                }).collect::<Vec<_>>(), "unsupported": tree.unsupported.iter().map(|u| format!("{u:?}")).collect::<Vec<_>>()})
-        } else { json!({"runtime_slot": slot, "error": "no UI model"}) }
-    }).collect();
-    let ui_time = ui_time.get();
+            Ok(kontra_host::ui::lua::tree(page, &metadata))
+        } else {
+            Err("no UI model".to_owned())
+        };
+        ui_time += started.elapsed();
+        let tree = match tree {
+            Ok(tree) => tree,
+            Err(error) => {
+                ui.push(json!({"runtime_slot":slot, "error":error}));
+                continue;
+            }
+        };
+        let mut assets = Vec::new();
+        for a in &tree.assets {
+            let size = *asset_cache
+                .entry(a.path.clone())
+                .or_insert_with(|| library.borrow_mut().read(&a.path).map(|bytes| bytes.len()));
+            let mut asset = json!({"path": a.path, "kind": format!("{:?}", a.kind),
+                "found": size.map(|_| true), "bytes": size,
+                "read_status": if size.is_some() { "resolved" } else { "not_resolved" }});
+            if let Some(decode) = &mut decode {
+                let failure = decode(a)?;
+                if let Some(fields) = asset.as_object_mut() {
+                    fields.insert(
+                        "decode_status".into(),
+                        if failure.is_some() {
+                            "failed"
+                        } else {
+                            "decoded"
+                        }
+                        .into(),
+                    );
+                    fields.insert("decode_error".into(), failure.into());
+                }
+            }
+            assets.push(asset);
+        }
+        let widgets = tree
+            .widgets
+            .iter()
+            .map(|w| {
+                json!({"name":w.name,"source_id":w.source_id,
+            "kind":format!("{:?}",w.kind),"hidden":w.hidden,"enabled":w.enabled,"text":w.text,
+            "details":format!("{w:?}")})
+            })
+            .collect::<Vec<_>>();
+        ui.push(json!({"runtime_slot":slot,
+            "original_slot":mapping.as_ref().and_then(|_| loaded.persist.get(slot)).map(|p| p.script),
+            "widgets":widgets,"assets":assets,
+            "unsupported":tree.unsupported.iter().map(|u| format!("{u:?}")).collect::<Vec<_>>() }));
+    }
+
     let (resolved_assets, unresolved_assets) = ui
         .iter()
         .filter_map(|model| model.get("assets").and_then(Value::as_array))

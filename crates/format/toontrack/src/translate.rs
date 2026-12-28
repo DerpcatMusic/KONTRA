@@ -226,12 +226,31 @@ pub fn translate<'h>(
     b.mics = b.mic_names();
     b.buses();
     b.inst.voice_groups.clone_from(&b.chokes.voice_groups);
-    for pad in &kit.pads {
-        if pad.hit.is_some() && pad.laws.nosound != Some(true) && pad.laws.dummy != Some(true) {
-            b.pad(pad, pad, &pad.notes, None);
-        }
+    let sounding = || {
+        kit.pads.iter().filter(|pad| {
+            pad.hit.is_some() && pad.laws.nosound != Some(true) && pad.laws.dummy != Some(true)
+        })
+    };
+    for pad in sounding().filter(|p| !p.notes.is_empty()) {
+        b.pad(pad, pad, &pad.notes, None);
     }
-    b.distributions();
+    let routed = b.distributions();
+    for pad in sounding().filter(|p| p.notes.is_empty()) {
+        if routed.contains(&(pad.position, pad.name.as_str())) {
+            continue;
+        }
+        let (impact, reason) =
+            if pad.laws.soundsource.is_some() && b.relay_target_key(&pad.name).is_some() {
+                (ir::Impact::Cosmetic, "indirect relay pad")
+            } else if pad.internal.is_empty() {
+                (ir::Impact::Cosmetic, "kit pad without a MIDI alias")
+            } else if pad.internal.iter().all(|&n| n < 128) {
+                (ir::Impact::Cosmetic, "pad unmapped by preset MIDI routing")
+            } else {
+                (ir::Impact::Latent, "unresolved virtual pad")
+            };
+        b.notes.add(impact, reason, &pad.name);
+    }
     if let Some(v) = kit.mastervol {
         b.inst.output.volume_db = laws::db(v);
     }
@@ -906,11 +925,6 @@ impl<'a> Builder<'a, '_> {
     /// each layer cycles its own takes (B12), every mic of a layer in
     /// lockstep.
     fn pad(&mut self, pad: &KitPad, sound: &KitPad, keys: &[u8], extra: Option<ir::StartRule>) {
-        if keys.is_empty() {
-            self.notes
-                .add(ir::Impact::Latent, "pad no note reaches", &pad.name);
-            return;
-        }
         let (kit, src) = (self.kit, self.sound);
         let Some((hit, mut layers)) = layers_of(src, kit, self.notes, sound) else {
             self.notes.add(
@@ -1772,7 +1786,7 @@ impl<'a> Builder<'a, '_> {
         }
         if !borrows && pick.borrow {
             self.notes.add(
-                ir::Impact::Latent,
+                ir::Impact::Cosmetic,
                 "pad layer borrowing inactive",
                 format!(
                     "{}: too few main layers or too many takes (semimax)",
@@ -1787,7 +1801,8 @@ impl<'a> Builder<'a, '_> {
     /// decreasing thresholds on a controller pad). Higher CC selects earlier
     /// members (more closed): member `i` plays on `[map_i, map_{i-1} - 1]`,
     /// with `map_{-1} = 128` and the last member reaching down to `0`.
-    fn distributions(&mut self) {
+    fn distributions(&mut self) -> BTreeSet<(usize, &'a str)> {
+        let mut routed = BTreeSet::new();
         let kit = self.kit;
         let groups = &kit.groups;
         let pads: BTreeSet<String> = kit.pads.iter().map(|p| p.name.clone()).collect();
@@ -1808,6 +1823,18 @@ impl<'a> Builder<'a, '_> {
             let Some(map) = map else {
                 continue;
             };
+            let trig_pads: Vec<_> = chokes::resolve(&trig.name, groups, &pads)
+                .into_iter()
+                .filter_map(|n| kit.pads.iter().find(|p| p.name == n && !p.notes.is_empty()))
+                .collect();
+            if trig_pads.is_empty() {
+                self.notes.add(
+                    ir::Impact::Cosmetic,
+                    "distribution without a mapped trigger",
+                    &d.name,
+                );
+                continue;
+            }
             let ctrl_pads = chokes::resolve(&ctrl.name, groups, &pads);
             let ctrl_pad_objs: Vec<&KitPad> = kit
                 .pads
@@ -1902,25 +1929,16 @@ impl<'a> Builder<'a, '_> {
                     held_grab_threshold: GRAB_PRESSURE,
                 });
             }
-            let trig_pads: Vec<&KitPad> = trig
-                .members
-                .iter()
-                .flat_map(|m| chokes::resolve(m, groups, &pads))
-                .filter_map(|n| kit.pads.iter().find(|p| p.name == n))
-                .collect();
             let ranges = laws::map_ranges_transformed(&map.maps, transform.as_ref());
             for (member, cc_runs) in d.members.iter().zip(ranges) {
-                let mut seen_targets = BTreeSet::new();
                 for target_name in chokes::resolve(member, groups, &pads) {
-                    if !seen_targets.insert(target_name.clone()) {
-                        continue;
-                    }
                     let Some(target) = kit.pads.iter().find(|p| p.name == target_name) else {
                         continue;
                     };
                     if target.laws.nosound == Some(true) || target.laws.dummy == Some(true) {
                         continue;
                     }
+                    let before = self.inst.groups.len();
                     for t in &trig_pads {
                         for range in &cc_runs {
                             self.pad(
@@ -1934,9 +1952,13 @@ impl<'a> Builder<'a, '_> {
                             );
                         }
                     }
+                    if self.inst.groups.len() > before {
+                        routed.insert((target.position, target.name.as_str()));
+                    }
                 }
             }
         }
+        routed
     }
 }
 

@@ -17,6 +17,7 @@ pub(crate) fn execute(
     poly_defaults: &mut [i64],
     c: &mut Coroutine,
     faults: &mut Faults,
+    exposed_controls: &mut bool,
     host: &mut dyn HostApi,
 ) -> Step {
     // The position, stack depth, top value, and loop counters live in
@@ -156,7 +157,7 @@ pub(crate) fn execute(
             match element($base, $len, i) {
                 Some(at) => push!(cells.get(at).copied().unwrap_or(0)),
                 None => {
-                    record_oob(faults, $base, false, i);
+                    record_oob(faults, pc - 1, $base, false, i);
                     push!(0);
                 }
             }
@@ -167,7 +168,7 @@ pub(crate) fn execute(
             let (i, v): (i32, i64) = ($idx, $val);
             match element($base, $len, i).and_then(|at| cells.get_mut(at)) {
                 Some(cell) => *cell = v,
-                None => record_oob(faults, $base, false, i),
+                None => record_oob(faults, pc - 1, $base, false, i),
             }
         }};
     }
@@ -262,7 +263,7 @@ pub(crate) fn execute(
                 tos = match element(base, len, i) {
                     Some(at) => cells.get(at).copied().unwrap_or(0),
                     None => {
-                        record_oob(faults, base, false, i);
+                        record_oob(faults, pc - 1, base, false, i);
                         0
                     }
                 };
@@ -299,7 +300,7 @@ pub(crate) fn execute(
                 match element(base, len, i) {
                     Some(at) => push_text!(texts.get(at).copied().unwrap_or(Text::EMPTY)),
                     None => {
-                        record_oob(faults, base, true, i);
+                        record_oob(faults, pc - 1, base, true, i);
                         push_text!(Text::EMPTY);
                     }
                 }
@@ -309,7 +310,7 @@ pub(crate) fn execute(
                 let i = pop_int!();
                 match element(base, len, i).and_then(|at| texts.get_mut(at)) {
                     Some(cell) => *cell = t,
-                    None => record_oob(faults, base, true, i),
+                    None => record_oob(faults, pc - 1, base, true, i),
                 }
             }
             Op::TFromInt => {
@@ -461,7 +462,7 @@ pub(crate) fn execute(
                 tos = match element(base, len, idx) {
                     Some(at) => cells.get(at).copied().unwrap_or(0),
                     None => {
-                        record_oob(faults, base, false, idx);
+                        record_oob(faults, pc - 1, base, false, idx);
                         0
                     }
                 };
@@ -544,6 +545,9 @@ pub(crate) fn execute(
                 let (ints, text_args) = (usize::from(ints), usize::from(text_args));
                 if sp < ints || c.texts.len() < text_args {
                     trap_bad_code!();
+                }
+                if action == Action::ExposeControls {
+                    *exposed_controls = true;
                 }
                 let int_from = sp - ints;
                 let text_from = c.texts.len() - text_args;
@@ -651,8 +655,9 @@ fn compare(cmp: Cmp, o: std::cmp::Ordering) -> bool {
 
 #[cold]
 #[inline(never)]
-fn record_oob(faults: &mut Faults, base: u32, text: bool, index: i32) {
+fn record_oob(faults: &mut Faults, pc: u32, base: u32, text: bool, index: i32) {
     faults.out_of_range += 1;
+    faults.first_out_of_range_pc.get_or_insert(pc);
     faults.first_out_of_range.get_or_insert((base, text, index));
 }
 

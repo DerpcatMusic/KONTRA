@@ -110,8 +110,8 @@ pub struct Behaviour {
     pub channel: u8,
     global: Counter,
     keys: [Counter; 128],
-    /// (group, counter) for every group a round-robin zone names; built at prepare.
-    groups: Vec<(u32, Counter)>,
+    /// Dense group IDs index counters directly, including groups with no zones yet.
+    groups: Vec<Counter>,
     /// Per group, the microseconds its last two distinct starts came at
     /// (latest first; `u64::MAX`: none), for [`Atom::Recent`].
     started: Vec<[u64; 2]>,
@@ -158,7 +158,7 @@ impl Behaviour {
         // into a group that had none.
         let count = (plan.zones.iter().map(|z| z.group + 1).max().unwrap_or(0))
             .max(u32::try_from(plan.groups.len()).unwrap_or(u32::MAX));
-        let groups: Vec<(u32, Counter)> = (0..count).map(|g| (g, Counter::default())).collect();
+        let groups = vec![Counter::default(); count as usize];
         // Every controller reads 0 until a message sets it, as in a fresh
         // Kontakt 8 (measured: %CC 1, 2, 7, 10, 11, 21, 64, 100 all 0); a
         // source that starts elsewhere says so (`Source::ControllerFrom`).
@@ -470,11 +470,7 @@ impl Behaviour {
         match rr.counter {
             RrCounter::Global => Some(&mut self.global),
             RrCounter::Key => self.keys.get_mut(usize::from(key)),
-            RrCounter::Group => self
-                .groups
-                .iter_mut()
-                .find(|(g, _)| *g == group)
-                .map(|(_, c)| c),
+            RrCounter::Group => self.groups.get_mut(group as usize),
         }
     }
 
@@ -482,11 +478,7 @@ impl Behaviour {
         match rr.counter {
             RrCounter::Global => Some(&self.global),
             RrCounter::Key => self.keys.get(usize::from(key)),
-            RrCounter::Group => self
-                .groups
-                .iter()
-                .find(|(g, _)| *g == group)
-                .map(|(_, c)| c),
+            RrCounter::Group => self.groups.get(group as usize),
         }
     }
 
@@ -541,7 +533,7 @@ impl Behaviour {
         self.global.used = true;
         let all = std::iter::once(&mut self.global)
             .chain(self.keys.iter_mut())
-            .chain(self.groups.iter_mut().map(|(_, c)| c));
+            .chain(&mut self.groups);
         for counter in all.filter(|c| c.used) {
             counter.used = false;
             counter.count = counter.count.wrapping_add(1);
@@ -563,7 +555,33 @@ impl Behaviour {
 
 #[cfg(test)]
 mod tests {
-    use super::RrDraw;
+    use super::*;
+
+    #[test]
+    fn group_round_robin_steps_once_per_attack_and_reuses_on_release() {
+        let mut plan = Plan::new(Vec::new(), 4);
+        plan.groups.resize_with(3, kontra_plan::Group::standard);
+        let mut state = Behaviour::new(&plan);
+        let rr = RoundRobin {
+            counter: RrCounter::Group,
+            position: 0,
+            length: 3,
+            random: false,
+            no_repeat: false,
+            release_redraws: false,
+        };
+        let draw = state.draw(60);
+        let rule = [(Join::And, Atom::RoundRobin(rr))];
+        for _ in 0..4 {
+            assert!(state.starts_with_atoms(2, &rule, (0, 60, 0), draw, Step::Advance));
+        }
+        state.advance();
+        let step = |group, when| state.round_robin_step(&rr, group, 60, draw, when);
+        assert_eq!(step(2, Step::Advance), Some(1));
+        assert_eq!(step(2, Step::Reuse { release_random: 0 }), Some(0));
+        assert_eq!(step(1, Step::Advance), Some(0));
+        assert_eq!(step(3, Step::Advance), None);
+    }
 
     /// The random modulation sources' per-note value covers 0..1 evenly and
     /// does not follow the round-robin draw it is derived from.

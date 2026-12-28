@@ -98,6 +98,22 @@ impl Pair {
         }
     }
 
+    pub(crate) fn reset(&mut self) {
+        self.clear_history();
+        self.hw = 0;
+        self.lw = 0;
+        self.phase = 0;
+        self.head = 0;
+        self.fill = self.n;
+    }
+
+    fn clear_history(&mut self) {
+        self.hist.fill([0.0; 2]);
+        self.low_hist.fill([0.0; 2]);
+        self.fifo.fill([0.0; 2]);
+        self.clean = true;
+    }
+
     /// Advances the resampler by `len` silent host frames in O(1) without
     /// running the polyphase FIR filters, returning the number of low-rate frames.
     pub(crate) fn idle(&mut self, len: usize) -> usize {
@@ -105,10 +121,7 @@ impl Pair {
             return 0;
         }
         if !self.clean {
-            self.hist.fill([0.0; 2]);
-            self.low_hist.fill([0.0; 2]);
-            self.fifo.fill([0.0; 2]);
-            self.clean = true;
+            self.clear_history();
         }
         let total = self.phase + len;
         let low_frames = total / self.n;

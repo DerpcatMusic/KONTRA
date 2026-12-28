@@ -85,3 +85,15 @@ fn the_input_low_pass_is_a_two_pole_butterworth() {
     // Two octaves past the corner: −24 dB (a one-pole falls only −12).
     assert!((db(4_000.0) + 24.0).abs() < 1.0, "{}", db(4_000.0));
 }
+
+mod common;
+
+#[test]
+fn space_reset_clears_the_tail() {
+    for rate in [44_100, 192_000] {
+        common::check_reset(
+            kontra_dsp_reverb::Space::combs(&LAW, settings(2.0, 1.0), rate),
+            rate,
+        );
+    }
+}

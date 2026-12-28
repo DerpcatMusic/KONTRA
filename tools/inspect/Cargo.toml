@@ -24,6 +24,7 @@ kontra-engine = { path = "../../crates/engine/engine" }
 kontra-ksp = { path = "../../crates/script/ksp" }
 kontra-lua = { path = "../../crates/script/lua" }
 kontra-ui-model = { path = "../../crates/model/ui-model" }
+kontra-ui-pictures = { path = "../../crates/app/ui-pictures" }
 kontra-law = { path = "../../crates/base/law" }
 kontra-host = { path = "../../crates/app/host" }
 kontra-library = { path = "../../crates/app/library" }

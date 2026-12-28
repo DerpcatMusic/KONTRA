@@ -292,6 +292,28 @@ impl Hadamard {
         }
     }
 
+    pub fn reset(&mut self) {
+        self.w = 0;
+        self.rolled = [0.0; 2];
+        for line in self
+            .pre
+            .iter_mut()
+            .chain(self.diffusers.iter_mut().flatten())
+        {
+            line.reset();
+        }
+        for tap in &mut self.taps {
+            tap.line.reset();
+            tap.phase = 0.0;
+            tap.delay = tap.len;
+            tap.dc = 0.0;
+            for section in [&mut tap.low, &mut tap.high] {
+                section.x1 = 0.0;
+                section.y1 = 0.0;
+            }
+        }
+    }
+
     pub fn process(&mut self, io: &mut [[f32; 2]]) {
         for block in io.chunks_mut(BLOCK) {
             self.block(block);

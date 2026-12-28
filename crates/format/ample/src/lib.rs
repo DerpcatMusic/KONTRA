@@ -139,13 +139,22 @@ pub fn load_dbconfig(
     let siblings = discover_dbconfigs(dir).unwrap_or_default();
 
     // Unify multi-perspective directories into one coherent instrument while
-    // honoring the clicked file's playing mode (`fg`/`pk`/`st`) as default.
+    // honoring the clicked file's playing mode or pickup as default.
     if siblings.len() > 1 {
         let mut unified_opts = opts.clone();
-        if unified_opts.play_mode.is_none()
-            && let Some(mode) = playing_mode_from_dbconfig_path(cf_path)
-        {
-            unified_opts.play_mode = Some(mode.to_owned());
+        if let Some(name) = cf_path.file_name().and_then(|n| n.to_str()) {
+            let lower = name.to_ascii_lowercase();
+            if let Some(stem) = lower.strip_suffix("_dbconfig.cf") {
+                if unified_opts.play_mode.is_none() {
+                    unified_opts.play_mode = ["fg", "pk", "st"]
+                        .into_iter()
+                        .find(|suffix| stem.ends_with(suffix))
+                        .map(str::to_owned);
+                }
+                if unified_opts.pickup.is_none() {
+                    unified_opts.pickup = guitar::pickup(stem).map(str::to_owned);
+                }
+            }
         }
         let mut inst = load_library(dir, &unified_opts, notes)?;
         inst.source_path = Some(cf_path.to_path_buf());
@@ -664,20 +673,6 @@ fn is_common_only_dbconfig(path: &Path) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|n| n.to_ascii_lowercase().ends_with("cm_dbconfig.cf"))
-}
-
-fn playing_mode_from_dbconfig_path(path: &Path) -> Option<&'static str> {
-    let name = path.file_name()?.to_str()?.to_ascii_lowercase();
-    let stem = name.strip_suffix("_dbconfig.cf")?;
-    if stem.ends_with("fg") {
-        Some("fg")
-    } else if stem.ends_with("pk") {
-        Some("pk")
-    } else if stem.ends_with("st") {
-        Some("st")
-    } else {
-        None
-    }
 }
 
 fn select_primary_dbconfig(mut pitched: Vec<PathBuf>) -> Option<PathBuf> {

@@ -17,6 +17,8 @@ use kontra_ui_model as ui;
 /// metadata cache so repeated widgets sharing an image never re-read headers.
 pub struct Library {
     backing: LibraryBacking,
+    #[cfg(feature = "compat")]
+    tools: HashMap<String, Option<Resources>>,
     meta_cache: HashMap<String, Option<ui::ImageMeta>>,
 }
 
@@ -37,7 +39,50 @@ enum LibraryBacking {
     Empty,
 }
 
+#[cfg(feature = "compat")]
+pub(super) fn tool_name(container: &Path) -> Option<&str> {
+    let tool = container.parent()?;
+    (container.file_name()?.eq_ignore_ascii_case("Samples")
+        && tool.parent()?.file_name()?.eq_ignore_ascii_case("Tools"))
+    .then(|| tool.file_name()?.to_str())?
+}
+
+#[cfg(feature = "compat")]
+fn tool_asset(path: &str) -> Option<(&str, &str)> {
+    let (name, file) = path.split_once('/')?;
+    if !file.starts_with("native_ui/")
+        || path.contains(['\\', ':'])
+        || path.split('/').any(|s| matches!(s, "" | "." | ".."))
+    {
+        return None;
+    }
+    Some((name, file))
+}
+
 impl Library {
+    #[cfg(feature = "compat")]
+    fn tool<'a>(&mut self, path: &'a str) -> Option<(&mut Resources, &'a str)> {
+        let (name, file) = tool_asset(path)?;
+        let resource = self.tools.entry(name.to_owned()).or_insert_with(|| {
+            for install in kontra_library::kontakt::candidates() {
+                for parent in install.ancestors().skip(1) {
+                    let root = parent.join("Content/Tools");
+                    let folder = root.join(name).join("Samples");
+                    if folder.is_dir()
+                        && folder
+                            .canonicalize()
+                            .ok()?
+                            .starts_with(root.canonicalize().ok()?)
+                    {
+                        return Some(Resources::open(&folder));
+                    }
+                }
+            }
+            None
+        });
+        Some((resource.as_mut()?, file))
+    }
+
     /// The library the instrument at `path` belongs to.
     #[must_use]
     pub fn open(path: &Path) -> Self {
@@ -97,12 +142,21 @@ impl Library {
         };
         Self {
             backing,
+            #[cfg(feature = "compat")]
+            tools: HashMap::new(),
             meta_cache: HashMap::new(),
         }
     }
 
     /// The bytes of the file at a tree asset path.
     pub fn read(&mut self, path: &str) -> Option<Vec<u8>> {
+        #[cfg(feature = "compat")]
+        if let Some(path) = path.strip_prefix("@tool/")
+            && matches!(self.backing, LibraryBacking::Kontakt(_))
+        {
+            let (tool, file) = self.tool(path)?;
+            return tool.read(file);
+        }
         match &mut self.backing {
             #[cfg(feature = "compat")]
             LibraryBacking::Kontakt(r) => r.read(path.strip_prefix("Resources/").unwrap_or(path)),
@@ -141,6 +195,13 @@ impl Library {
     /// Reads at most `max_bytes` from the start of `path` (for header probes
     /// without decrypting or allocating multi-megabyte sprite strips).
     pub fn read_prefix(&mut self, path: &str, max_bytes: usize) -> Option<Vec<u8>> {
+        #[cfg(feature = "compat")]
+        if let Some(path) = path.strip_prefix("@tool/")
+            && matches!(self.backing, LibraryBacking::Kontakt(_))
+        {
+            let (tool, file) = self.tool(path)?;
+            return tool.read_prefix(file, max_bytes);
+        }
         match &mut self.backing {
             #[cfg(feature = "compat")]
             LibraryBacking::Kontakt(r) => {
@@ -554,6 +615,25 @@ pub fn meta(txt: &str) -> ui::ImageMeta {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "compat")]
+    #[test]
+    fn tool_assets_stay_within_the_native_page() {
+        assert_eq!(
+            super::tool_asset("Keys/native_ui/art/key.svg"),
+            Some(("Keys", "native_ui/art/key.svg"))
+        );
+        for path in [
+            "../native_ui/a",
+            "Keys/native_ui/../a",
+            "Keys/native_ui/..\\a",
+            "Keys/data/a",
+            "/native_ui/a",
+            "C:/native_ui/a",
+        ] {
+            assert_eq!(super::tool_asset(path), None);
+        }
+    }
+
     #[test]
     fn a_sidecar_says_frames_axis_and_stretch_and_the_header_sizes_one_frame() {
         let m = super::meta(
@@ -707,6 +787,7 @@ mod tests {
                 dir: main_lib,
                 extras: std::collections::BTreeMap::from([("sl-ext".to_owned(), ext_lib)]),
             },
+            tools: std::collections::HashMap::new(),
             meta_cache: std::collections::HashMap::new(),
         };
         assert_eq!(

@@ -401,6 +401,7 @@ struct Builder<'p> {
     styles: HashMap<StyleKey, ui::StyleRef>,
     picture: &'p dyn Fn(&str) -> Option<ui::ImageMeta>,
     nui: Vec<nui::Slot>,
+    tool: Option<&'p str>,
 }
 
 #[cfg(feature = "compat")]
@@ -440,10 +441,11 @@ impl Builder<'_> {
         }
         // Strip leading relative container prefixes such as
         // `../Atmoraffe.nkr/Resources/pictures/wallpaper.png`.
-        if let Some(nkr_idx) = parts
-            .iter()
-            .position(|s| s.len() > 4 && s[s.len() - 4..].eq_ignore_ascii_case(".nkr"))
-            && nkr_idx + 1 < parts.len()
+        if let Some(nkr_idx) = parts.iter().position(|s| {
+            s.len() > 4
+                && s.get(s.len() - 4..)
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case(".nkr"))
+        }) && nkr_idx + 1 < parts.len()
         {
             parts.drain(..=nkr_idx);
             leading_parents = 0;
@@ -455,6 +457,7 @@ impl Builder<'_> {
             || lower.ends_with(".jpg")
             || lower.ends_with(".jpeg")
             || lower.ends_with(".webp")
+            || lower.ends_with(".svg")
         {
             return if clean
                 .get(.."resources/".len())
@@ -714,6 +717,7 @@ pub struct Live {
     assets: HashMap<String, ui::AssetRef>,
     styles: HashMap<StyleKey, ui::StyleRef>,
     native: Option<nui::Shown>,
+    tool: Option<String>,
     by_id: HashMap<i32, usize>,
     own_layer: Vec<bool>,
     base_z: Vec<i32>,
@@ -766,6 +770,7 @@ impl Live {
             styles: HashMap::new(),
             picture,
             nui: Vec::new(),
+            tool: face.native.as_ref().and_then(|n| n.tool.as_deref()),
         };
         let (native, by_id, own_layer, base_z, auto_grid, nks) =
             build(&mut bld, face, slot, engine, &decls)?;
@@ -781,6 +786,7 @@ impl Live {
             assets: bld.assets,
             styles: bld.styles,
             native,
+            tool: bld.tool.map(str::to_owned),
             by_id,
             own_layer,
             base_z,
@@ -876,6 +882,7 @@ impl Live {
             styles: std::mem::take(&mut self.styles),
             picture,
             nui: Vec::new(),
+            tool: self.tool.as_deref(),
         };
         if let Some(page) = page {
             bld.ui.pages.clear();
@@ -1234,7 +1241,7 @@ fn build(
     let native = face
         .native
         .as_ref()
-        .and_then(|n| nui::face(bld, face, n, decls));
+        .and_then(|n| nui::face(bld, face, n, decls, engine));
     if face.native.is_some()
         && native.is_none()
         && let Some(page) = engine.page(slot)
@@ -1991,10 +1998,15 @@ end on
             styles: HashMap::new(),
             picture: &pic,
             nui: Vec::new(),
+            tool: None,
         };
         assert_eq!(
             bld.resolve_picture_path(r"..\Atmoraffe.nkr\Resources\pictures\wallpaper.PNG"),
             "Resources/pictures/wallpaper.PNG"
+        );
+        assert_eq!(
+            bld.resolve_picture_path("éabc/knob.svg"),
+            "Resources/pictures/éabc/knob.svg"
         );
         assert_eq!(
             bld.resolve_picture_path("../pictures/bg.png"),

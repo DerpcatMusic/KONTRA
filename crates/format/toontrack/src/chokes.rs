@@ -37,7 +37,9 @@ pub struct Chokes {
     pub off_by: BTreeMap<String, Vec<usize>>,
 }
 
-/// The pads `name` stands for (a pad of `pads`, or a group's members), in order.
+/// The pads a distribution can play or read, in order. Choke links
+/// in a bundle describe what to release, not additional strikes. The
+/// separate edge traversal below still follows those links.
 #[must_use]
 pub fn resolve(name: &str, groups: &[PadGroup], pads: &BTreeSet<String>) -> Vec<String> {
     let mut out = Vec::new();
@@ -58,6 +60,8 @@ fn resolve_into(
         }
     } else if depth < MAX_DEPTH
         && let Some(g) = groups.iter().find(|g| g.name == name)
+        && !inactive(g)
+        && !matches!(kind(g), "SENDER" | "RECEIVER" | "RELEASER")
     {
         for m in &g.members {
             resolve_into(m, groups, pads, out, depth + 1);

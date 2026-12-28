@@ -930,6 +930,31 @@ fn exclusive_playing_mode_libraries_mute_siblings_and_balance_multi_pickups() ->
     assert!(!bg.muted, "Bridge pickup must be active by default");
     assert!(nk.muted, "Neck pickup must default to muted on dry load");
     assert!(bg.volume_db.abs() < 0.05);
+    for (clicked, pickup, muted) in [
+        ("Bg", None, [false, true]),
+        ("Nk", None, [true, false]),
+        ("Nk", Some("bridge"), [false, true]),
+        ("Bg", Some("neck"), [true, false]),
+        ("Nk", Some("both"), [false, false]),
+    ] {
+        let opts = kontra_format_ample::translate::TranslateOptions {
+            pickup: pickup.map(str::to_owned),
+            ..Default::default()
+        };
+        let inst = kontra_format_ample::load_dbconfig(
+            &dir_pickups.join(format!("AGVC{clicked}_DBConfig.cf")),
+            &opts,
+            &mut Notes::default(),
+        )?;
+        for (name, expected) in ["AGVCBg", "AGVCNk"].into_iter().zip(muted) {
+            let bus = inst
+                .buses
+                .iter()
+                .find(|b| b.name.contains(name))
+                .ok_or("missing pickup")?;
+            assert_eq!(bus.muted, expected, "{clicked} {pickup:?} {name}");
+        }
+    }
     let _ = fs::remove_dir_all(&dir_pickups);
     Ok(())
 }

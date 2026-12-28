@@ -582,6 +582,32 @@ impl FlacSource {
     ) {
         let width = encoding.bytes();
         let frame = width * channels;
+        // Interleave the two planes in one pass with a compile-time frame stride.
+        if channels == 2 && buf.spec().channels.count() == 2 {
+            let left = buf.chan(0).get(skip..).unwrap_or_default();
+            let right = buf.chan(1).get(skip..).unwrap_or_default();
+            match encoding {
+                Encoding::I16 => {
+                    for ((d, &l), &r) in dest.as_chunks_mut::<4>().0.iter_mut().zip(left).zip(right)
+                    {
+                        let [_, _, a, b] = l.to_le_bytes();
+                        let [_, _, c, e] = r.to_le_bytes();
+                        *d = [a, b, c, e];
+                    }
+                    return;
+                }
+                Encoding::I24 => {
+                    for ((d, &l), &r) in dest.as_chunks_mut::<6>().0.iter_mut().zip(left).zip(right)
+                    {
+                        let [_, a, b, c] = l.to_le_bytes();
+                        let [_, e, f, g] = r.to_le_bytes();
+                        *d = [a, b, c, e, f, g];
+                    }
+                    return;
+                }
+                Encoding::F32 => {}
+            }
+        }
         for c in 0..channels.min(buf.spec().channels.count()) {
             let (values, at) = (buf.chan(c).get(skip..).unwrap_or_default(), c * width);
             match encoding {
@@ -1338,6 +1364,31 @@ mod tests {
         source.read(1, &mut out).unwrap();
         let v = f32::from_le_bytes([out[0], out[1], out[2], out[3]]);
         assert_eq!(v, -0.5);
+    }
+
+    #[test]
+    fn stereo_packet_packing_matches_scalar_channel_bytes() {
+        use symphonia::core::audio::{AudioBuffer, Channels, SignalSpec};
+        let spec = SignalSpec::new(48_000, Channels::FRONT_LEFT | Channels::FRONT_RIGHT);
+        let mut buf = AudioBuffer::<i32>::new(517, spec);
+        buf.render_reserved(None);
+        for c in 0..2 {
+            for (i, v) in buf.chan_mut(c).iter_mut().enumerate() {
+                *v = (i as i32).wrapping_mul(0x3141_5927).rotate_left(c as u32);
+            }
+        }
+        for encoding in [Encoding::I16, Encoding::I24] {
+            let width = encoding.bytes();
+            let mut expected = Vec::new();
+            for i in 3..517 {
+                for c in 0..2 {
+                    expected.extend_from_slice(&buf.chan(c)[i].to_le_bytes()[4 - width..]);
+                }
+            }
+            let mut actual = vec![0; expected.len()];
+            FlacSource::pack_s32(encoding, 2, &buf, 3, &mut actual);
+            assert_eq!(actual, expected);
+        }
     }
 
     /// A 10,000-frame stereo ramp (left `n`, right `-n`) in 1,024-frame FLAC

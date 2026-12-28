@@ -448,14 +448,10 @@ pub(super) fn reach(
                         ratio,
                     }
                 }
-                "VoiceModulator" => {
-                    // IR limitation (`kontra-ir/src/mods.rs:948-1018`): `ir::Source` has no
-                    // deterministic `VoiceIndex` / `PolyCount` / round-robin voice counter variant
-                    // yet. Use per-note held `Random { bipolar: false }` rather than dropping the
-                    // route or fabricating a deterministic source; revisit once `kontra-ir` adds
-                    // `Source::VoiceIndex`.
-                    Route::fixed(ir::Source::Random { bipolar: false }, ratio * sign)
-                }
+                // Source has no per-note voice ordinal or step count. Zone
+                // round robin only selects samples. Leave this connection
+                // uncarried so the report names the missing modulation.
+                "VoiceModulator" => return None,
                 "AHD" | "AttackDecayEnv" | "DAHDSR" | "AnalogADSR" | "MultiEnvelope"
                 | "DataEnvelope" | "StepEnvelope" => return None,
                 _ => {

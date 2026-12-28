@@ -229,6 +229,9 @@ fn out_of_range_and_divide_by_zero_are_counted_not_fatal() {
         (vm.faults().out_of_range, vm.faults().divide_by_zero),
         (2, 1)
     );
+    assert_eq!(vm.faults().first_out_of_range_pc, Some(1));
+    assert_eq!(vm.faults().first_out_of_range, Some((0, false, 9)));
+    assert_eq!(vm.faults().first_divide_by_zero, Some(8));
     assert_eq!(vm.cell(2), Some(11), "the in-range write landed");
 }
 

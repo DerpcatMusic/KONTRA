@@ -566,6 +566,7 @@ pub struct Rack {
 
 /// An instrument read and prepared, ready to install ([`Rack::build_part`]).
 pub(crate) struct Built {
+    tuning: Result<Option<kontra_engine::MicrotuningTable>, kontra_format::FormatError>,
     loaded: crate::instrument::Loaded,
     saved: Vec<Vec<String>>,
     source: Option<PathBuf>,
@@ -2627,6 +2628,7 @@ impl Rack {
             }
         }
         Built {
+            tuning: crate::microtuning::preset_table(source.as_deref()),
             loaded,
             saved,
             source,
@@ -2652,6 +2654,7 @@ impl Rack {
     ) -> Result<(), crate::Error> {
         check_part(part)?;
         let Built {
+            tuning,
             mut loaded,
             saved,
             source,
@@ -2664,6 +2667,7 @@ impl Rack {
             levels,
             offers,
         } = built;
+        let tuning = tuning?;
         self.offers.retain(|o| o.part != part);
         let missing_offers = match offers {
             Some(precomputed) => precomputed,
@@ -2702,6 +2706,9 @@ impl Rack {
             mixer: edits,
         } = recall::put_slots(&mut loaded.plan, edits, self.rate);
         let mut engine = Engine::new(Arc::new(loaded.plan), self.store.client(), self.rate);
+        if let Some(table) = tuning {
+            engine.set_microtuning(table);
+        }
         // The scripts have initialised: one that always sets a level on load
         // (a mic it starts silent) would otherwise undo the saved one.
         engine.restore_group_levels(&levels);

@@ -1292,6 +1292,18 @@ fn entry_kind(
     }
 }
 
+// The .pak extension is shared with unrelated software. Check only the
+// container signature, never read a multi-gigabyte pack into the scanner.
+#[cfg(feature = "compat")]
+fn unsupported_pack(path: &Path) -> bool {
+    use std::io::Read;
+    let mut signature = [0; 6];
+    std::fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut signature))
+        .is_ok()
+        && &signature == b"IKMPAK"
+}
+
 fn list(dir: &Path, issues: &mut Vec<Issue>) -> Listing {
     let mut out = Listing::default();
     let entries = match std::fs::read_dir(dir) {
@@ -1330,6 +1342,16 @@ fn list(dir: &Path, issues: &mut Vec<Issue>) -> Listing {
             continue;
         }
         out.files += 1;
+        #[cfg(feature = "compat")]
+        if name.ends_with(".pak") && unsupported_pack(&path) {
+            issues.push(Issue {
+                path,
+                reason: "Unsupported drum sample pack (.pak)".into(),
+                unsupported: true,
+                ..Issue::default()
+            });
+            continue;
+        }
         if name == "name" {
             out.sdx_hint.0 = true;
         }
@@ -2078,6 +2100,9 @@ fn walk(dir: &Path, state: &mut Walk<'_>, presets: &mut Vec<PathBuf>, art: &mut 
                 e if is_preset_ext(e) || BANKS.contains(&e) => {
                     record_best(&mut files, path, alias);
                 }
+                // Already reported by the directory listing.
+                #[cfg(feature = "compat")]
+                "pak" if unsupported_pack(&path) => {}
                 e if ART.contains(&e) => record_best(&mut artwork, path, alias),
                 e if AUDIO.contains(&e) => {}
                 e if !COMPANIONS.contains(&e) => {
@@ -2298,6 +2323,36 @@ mod tests {
             r_skin_logo > r_nkr,
             "UI skin sprites in Resources/pictures/ ({r_skin_logo}) must rank after containers ({r_nkr})"
         );
+    }
+
+    #[cfg(feature = "compat")]
+    #[test]
+    fn unsupported_packs_are_counted_once_and_never_catalogued() {
+        let dir = std::env::temp_dir().join(format!("kontra-pack-scan-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for file in ["one.pak", "two.PAK", "three.pak"] {
+            std::fs::write(dir.join(file), b"IKMPAK").unwrap();
+        }
+        std::fs::write(dir.join("other.pak"), b"other file").unwrap();
+        let catalog = scan(
+            &[Root {
+                path: dir.clone(),
+                single: false,
+                auto: false,
+            }],
+            &Progress::default(),
+            &mut Cache::default(),
+            &|_| Ok(Vec::new()),
+        )
+        .unwrap();
+        assert!(catalog.libraries.is_empty());
+        assert_eq!(catalog.issues.len(), 3);
+        assert!(catalog.issues.iter().all(|issue| issue.unsupported));
+        assert_eq!(
+            catalog.roots[0].skipped,
+            [("other file types", 1), ("unsupported format", 3)]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

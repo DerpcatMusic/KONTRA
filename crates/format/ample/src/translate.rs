@@ -368,35 +368,26 @@ pub fn translate_layers(
     // On multi-pickup electric libraries (e.g. AGVC Bridge + Neck), pick a single active
     // pickup by default (preset `Lib` or Bridge on dry loads) so dry loads don't sum
     // Bridge + Neck into phasey dual-DI, while keeping both buses available for live blending.
-    let has_bridge_and_neck = layers
-        .iter()
-        .any(|l| l.config.db_name.to_ascii_lowercase().ends_with("bg"))
-        && layers
+    let has = |pickup| {
+        layers
             .iter()
-            .any(|l| l.config.db_name.to_ascii_lowercase().ends_with("nk"));
-    if has_bridge_and_neck {
-        let wanted_pickup: Option<&str> = opts.pickup.as_deref().or_else(|| {
-            opts.preset
-                .as_ref()
-                .and_then(|p| p.lib_mode.as_deref())
-                .map(|m| m.trim())
-        });
-        let mute_suffix = match wanted_pickup.map(str::to_ascii_lowercase).as_deref() {
-            Some("both") => None,
-            Some("neck") => Some("bg"),
-            _ => Some("nk"), // Default to Bridge active, Neck muted (blending stays live in mixer)
-        };
-        if let Some(muted_suf) = mute_suffix {
-            for (idx, layer) in layers.iter().enumerate() {
-                if layer
-                    .config
-                    .db_name
-                    .to_ascii_lowercase()
-                    .ends_with(muted_suf)
-                    && let Some(slot) = muted_layers.get_mut(idx)
-                {
-                    *slot = true;
-                }
+            .any(|l| guitar::pickup(&l.config.db_name) == Some(pickup))
+    };
+    if has("bridge") && has("neck") {
+        let selected = opts
+            .pickup
+            .as_deref()
+            .or_else(|| opts.preset.as_ref()?.lib_mode.as_deref())
+            .unwrap_or("bridge")
+            .trim();
+        if !selected.eq_ignore_ascii_case("both") {
+            let muted = if selected.eq_ignore_ascii_case("neck") {
+                "bridge"
+            } else {
+                "neck"
+            };
+            for (layer, mute) in layers.iter().zip(&mut muted_layers) {
+                *mute |= guitar::pickup(&layer.config.db_name) == Some(muted);
             }
         }
     }
@@ -566,7 +557,7 @@ pub fn translate_layers(
     };
 
     for (idx, layer) in layers.iter().enumerate() {
-        let label = display_perspective_label(&layer.config.db_name);
+        let label = guitar::perspective_label(&layer.config.db_name);
         let mut bus = ir::Bus::new(format!("{} ({})", label, layer.config.db_name));
         bus.muted = muted_layers.get(idx).copied().unwrap_or(false);
         if !bus.muted && !guitar::is_common_layer(&layer.config.db_name) {
@@ -751,15 +742,6 @@ fn acoustic_ms_matrix(
             Some([[m1, m2], [m1, m2]])
         }
         SoundMode::Stereo => None,
-    }
-}
-
-fn display_perspective_label(db_name: &str) -> &'static str {
-    let lower = db_name.to_ascii_lowercase();
-    if lower.ends_with("st") && guitar::is_playing_mode_layer(db_name) {
-        "Strum"
-    } else {
-        guitar::perspective_label(db_name)
     }
 }
 

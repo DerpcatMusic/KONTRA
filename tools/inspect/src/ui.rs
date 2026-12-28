@@ -40,7 +40,10 @@ static WORST_BLOCK_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 /// The most entries of one menu a sweep moves to.
 const MENU_MOVES: usize = 16;
 
-fn targets(widget: &Widget) -> Option<Vec<f64>> {
+fn targets(widget: &Widget, include_disabled: bool) -> Option<Vec<f64>> {
+    if !widget.enabled && !include_disabled {
+        return None;
+    }
     let values = match &widget.kind {
         Kind::Knob { range, .. } | Kind::Slider { range, .. } | Kind::ValueEdit { range, .. } => {
             vec![range.min, range.max]
@@ -70,10 +73,11 @@ fn tree(
     loaded: &kontra_host::instrument::Loaded,
     engine: &Engine,
     slot: usize,
+    metadata: &dyn Fn(&str) -> Option<kontra_ui_model::ImageMeta>,
 ) -> Result<Option<Interface>> {
     let slot_id = u8::try_from(slot).context("too many script slots")?;
     if let Some(Some(face)) = loaded.faces.get(slot) {
-        return kontra_host::ui::interface(face, slot_id, engine, &|_| None)
+        return kontra_host::ui::interface(face, slot_id, engine, metadata)
             .map(Some)
             .map_err(|e| anyhow::anyhow!("building UI model for slot {slot}: {e}"));
     }
@@ -87,7 +91,7 @@ fn tree(
     else {
         return Ok(None);
     };
-    let mut tree = kontra_host::ui::lua::tree(page, &|_| None);
+    let mut tree = kontra_host::ui::lua::tree(page, metadata);
     let mut text = Text::EMPTY;
     for (index, _) in (0u32..).zip(0..tree.widgets.len()) {
         if let Some(look) = engine.widget(slot_id, index) {
@@ -461,7 +465,7 @@ fn sides(frames: &[[f32; 2]]) -> [f64; 2] {
     [(l / n).sqrt(), (r / n).sqrt()]
 }
 
-pub fn run(path: &Path) -> Result<(Json, String)> {
+pub fn run(path: &Path, include_disabled: bool) -> Result<(Json, String)> {
     let instrument = kontra_host::instrument::read(path)
         .map_err(|e| anyhow::anyhow!("reading {}: {e}", path.display()))?;
     // KONTRA_INSPECT_DUMP=DIR: each script's source and the modules it loads.
@@ -487,6 +491,9 @@ pub fn run(path: &Path) -> Result<(Json, String)> {
         .collect();
     let mut store = Store::new(StoreConfig::DEFAULT).context("creating sample store")?;
     let loaded = kontra_host::instrument::build(instrument, RATE, &mut store);
+    let library =
+        std::cell::RefCell::new(super::library(path, loaded.preferred_container.as_deref()));
+    let metadata = |name: &str| library.borrow_mut().meta(name);
     let plan = Arc::new(loaded.plan.clone());
     let zone_samples: Vec<_> = plan
         .zones
@@ -568,7 +575,7 @@ pub fn run(path: &Path) -> Result<(Json, String)> {
     let mut models = Vec::new();
     let mut model_errors = Vec::new();
     for slot in 0..loaded.faces.len().max(loaded.pages.len()) {
-        let model = match tree(&loaded, &engine, slot) {
+        let model = match tree(&loaded, &engine, slot, &metadata) {
             Ok(Some(model)) => model,
             Ok(None) => continue,
             Err(error) => {
@@ -581,10 +588,11 @@ pub fn run(path: &Path) -> Result<(Json, String)> {
         let slot_id = u8::try_from(slot).context("too many script slots")?;
         let mut seen = HashSet::new();
         let stride = sample.map_or(1, |n| {
-            let all = tree(&loaded, &engine, slot).ok().flatten();
-            let movable = all.map_or(0, |t| {
-                t.widgets.iter().filter(|w| targets(w).is_some()).count()
-            });
+            let movable = model
+                .widgets
+                .iter()
+                .filter(|w| only(&w.name) && targets(w, include_disabled).is_some())
+                .count();
             movable.div_ceil(n).max(1)
         });
         loop {
@@ -592,7 +600,7 @@ pub fn run(path: &Path) -> Result<(Json, String)> {
                 capped = true;
                 break;
             }
-            let current = match tree(&loaded, &engine, slot) {
+            let current = match tree(&loaded, &engine, slot, &metadata) {
                 Ok(Some(tree)) => tree,
                 Ok(None) => break,
                 Err(error) => {
@@ -610,8 +618,11 @@ pub fn run(path: &Path) -> Result<(Json, String)> {
                         widget.name.clone(),
                         widget.source_id.is_none().then_some(index),
                     );
-                    (!seen.contains(&key))
-                        .then(|| targets(widget).map(|values| (index, widget.clone(), key, values)))
+                    (only(&widget.name) && !seen.contains(&key))
+                        .then(|| {
+                            targets(widget, include_disabled)
+                                .map(|values| (index, widget.clone(), key, values))
+                        })
                         .flatten()
                 });
             let Some((widget_index, widget, key, values)) = next else {
@@ -624,7 +635,7 @@ pub fn run(path: &Path) -> Result<(Json, String)> {
                 break;
             }
             seen.insert(key);
-            if (seen.len() - 1) % stride != 0 || !only(&widget.name) {
+            if (seen.len() - 1) % stride != 0 {
                 continue;
             }
             // KONTRA_INSPECT_UI_LIST=1: each control and the values it would
@@ -683,7 +694,7 @@ pub fn run(path: &Path) -> Result<(Json, String)> {
                 settled &= ready_first && ready;
                 engine.clear_trace();
                 let panel = |engine: &Engine| -> Vec<String> {
-                    (tree(&loaded, engine, slot).ok().flatten())
+                    (tree(&loaded, engine, slot, &metadata).ok().flatten())
                         .map(|t| t.widgets.iter().map(|w| format!("{w:?}")).collect())
                         .unwrap_or_default()
                 };
@@ -764,7 +775,7 @@ pub fn run(path: &Path) -> Result<(Json, String)> {
                 let after_panel = panel(&engine);
                 // The value the control holds after the move: a script may
                 // clamp or reset it, or the move may not land.
-                let landed = (tree(&loaded, &engine, slot).ok().flatten())
+                let landed = (tree(&loaded, &engine, slot, &metadata).ok().flatten())
                     .and_then(|t| t.widgets.into_iter().find(|w| w.source_id == Some(id)))
                     .and_then(|w| w.value)
                     .map(|v| format!("{v:?}"));
@@ -909,7 +920,8 @@ pub fn run(path: &Path) -> Result<(Json, String)> {
     });
     let stats = engine.stats();
     let stream_stats = stream.stats();
-    let complete = model_errors.is_empty()
+    let complete = !capped
+        && model_errors.is_empty()
         && settled
         && engine.offline_wait_timeouts() == 0
         && stats.missing_frames == 0
@@ -968,7 +980,7 @@ pub fn run(path: &Path) -> Result<(Json, String)> {
         )
     };
     Ok((
-        json!({"schema_version":1,"command":"ui","instrument":path,"engine":"v3","result":{"models":models,"model_errors":model_errors,"controls":controls,"render_complete":complete,"calls":phases,"sampled":{"per_slot":sample,"time_capped":capped},"trace_truncated":truncated,"diagnostics":format!("{:?}",loaded.diagnostics),"unavailable":["foreign VM internal script variables", "complete engine parameter state"],"measurement":"sequential 80ms stereo RMS under held C4; time evolution can change output without a control effect"}}),
+        json!({"schema_version":1,"command":"ui","instrument":path,"engine":"v3","result":{"models":models,"model_errors":model_errors,"controls":controls,"render_complete":complete,"timed_out":capped || !settled || engine.offline_wait_timeouts() > 0,"failed_moves":failed,"include_disabled":include_disabled,"calls":phases,"sampled":{"per_slot":sample,"time_capped":capped},"trace_truncated":truncated,"diagnostics":format!("{:?}",loaded.diagnostics),"unavailable":["foreign VM internal script variables", "complete engine parameter state"],"measurement":"sequential 80ms stereo RMS under held C4; time evolution can change output without a control effect"}}),
         summary,
     ))
 }
@@ -995,7 +1007,13 @@ mod tests {
                 display: Display::default(),
             },
         );
-        assert_eq!(targets(&knob), Some(vec![-2.0, 3.0]));
+        assert_eq!(targets(&knob, false), Some(vec![-2.0, 3.0]));
+        let disabled = Widget {
+            enabled: false,
+            ..knob.clone()
+        };
+        assert_eq!(targets(&disabled, false), None);
+        assert_eq!(targets(&disabled, true), Some(vec![-2.0, 3.0]));
         let menu = Widget::new(
             "menu",
             PageRef(0),
@@ -1015,7 +1033,7 @@ mod tests {
                 ],
             },
         );
-        assert_eq!(targets(&menu), Some(vec![42.0]));
+        assert_eq!(targets(&menu, false), Some(vec![42.0]));
     }
 
     #[test]

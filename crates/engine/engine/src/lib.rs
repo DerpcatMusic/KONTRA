@@ -966,7 +966,11 @@ impl Engine {
             transport: transport::Transport::new(plan.scripts.len()),
             script_mods: ledger::script_ramps(&plan),
             ramping_until: 0,
-            queue: EventQueue::new(plan.queue),
+            // A key-up for each note plus both pedal releases on every channel.
+            queue: EventQueue::with_release_reserve(
+                plan.queue,
+                plan.notes + 2 * kontra_behaviour::CHANNELS,
+            ),
             hits: Vec::with_capacity(notes.capacity()),
             admission: vec![admit::Mark::default(); capacity].into_boxed_slice(),
             ended: Vec::with_capacity(notes.capacity()),

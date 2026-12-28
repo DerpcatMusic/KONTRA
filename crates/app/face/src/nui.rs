@@ -17,6 +17,51 @@ pub(super) use layout::Slot;
 pub struct Native {
     modules: Vec<(String, String)>,
     entry: String,
+    siblings: Vec<(u8, Face)>,
+    pub(super) tool: Option<String>,
+}
+
+impl Face {
+    /// Bind declarations in the same script scope. Only slots that actually
+    /// publish their controls at runtime participate in the page's lookup.
+    pub fn bind_native_page(
+        &mut self,
+        faces: &[Option<Self>],
+        scope_start: usize,
+        container: Option<&std::path::Path>,
+    ) {
+        let Some(native) = &mut self.native else {
+            return;
+        };
+        // A folded player has a separate resource archive from the instrument.
+        // Keep only the tool name, never a machine path, in the interface.
+        native.tool = container
+            .and_then(super::picture::tool_name)
+            .map(str::to_owned);
+        native.siblings = faces
+            .iter()
+            .enumerate()
+            .skip(scope_start)
+            .rev()
+            .filter_map(|(i, face)| {
+                let source = face.as_ref()?;
+                // Keep the declaration metadata only, never another page's modules or bindings.
+                Some((
+                    u8::try_from(i).ok()?,
+                    Self {
+                        controls: source.controls.clone(),
+                        symbols: source.symbols.clone(),
+                        view: source.view.clone(),
+                        native: None,
+                        wallpaper: None,
+                        shows: Vec::new(),
+                        picks: Vec::new(),
+                        player: source.player,
+                    },
+                ))
+            })
+            .collect();
+    }
 }
 
 impl Native {
@@ -32,6 +77,8 @@ impl Native {
             .collect();
         Some(Self {
             modules,
+            siblings: Vec::new(),
+            tool: None,
             entry: String::from_utf8_lossy(entry).into_owned(),
         })
     }
@@ -90,7 +137,7 @@ fn table_cells(bld: &Builder<'_>, first: usize, d: &Decl<'_>) -> Option<Vec<f64>
         })
 }
 
-fn control(bld: &Builder<'_>, first: usize, face: &Face, d: &Decl<'_>) -> Control {
+fn control(face: &Face, d: &Decl<'_>, table: Option<Vec<f64>>) -> Control {
     let range = matches!(
         d.kind,
         ControlKind::Knob | ControlKind::Slider | ControlKind::ValueEdit
@@ -150,7 +197,7 @@ fn control(bld: &Builder<'_>, first: usize, face: &Face, d: &Decl<'_>) -> Contro
         normalized: matches!(d.kind, ControlKind::Knob | ControlKind::Slider) && max > min,
         entries,
         text: d.text.map(str::to_owned),
-        table: table_cells(bld, first, d),
+        table,
     }
 }
 
@@ -219,7 +266,10 @@ fn read(
     face: &Face,
     decls: &[Decl<'_>],
 ) -> (Vec<Control>, Vec<(String, f64)>) {
-    let controls: Vec<_> = decls.iter().map(|d| control(bld, first, face, d)).collect();
+    let controls: Vec<_> = decls
+        .iter()
+        .map(|d| control(face, d, table_cells(bld, first, d)))
+        .collect();
     let values = decls
         .iter()
         .zip(&controls)
@@ -262,15 +312,43 @@ pub(super) fn face(
     face: &Face,
     native: &Native,
     decls: &[Decl<'_>],
+    engine: &dyn super::Looks,
 ) -> Option<Shown> {
     let first = bld.ui.widgets.len();
-    let (read, values) = read(bld, first, face, decls);
+    let (mut read, mut values) = read(bld, first, face, decls);
     let meters = meter_bindings(bld, first);
     let controls = decls
         .iter()
         .zip(&read)
         .map(|(d, c)| (d.id, c.name.clone()))
         .collect();
+    // Local names win. Sibling ids are slot-local, so never add them to
+    // the current slot's gesture write map.
+    let mut names: std::collections::HashSet<_> = read.iter().map(|c| c.name.clone()).collect();
+    for (slot, sibling) in &native.siblings {
+        if !engine.exposed_controls(*slot) {
+            continue;
+        }
+        for key in super::keys(sibling) {
+            let Some(d) = super::decl(sibling, *slot, engine, key) else {
+                continue;
+            };
+            let name = id(d.name);
+            if !names.insert(name.to_owned()) {
+                continue;
+            }
+            let table = match (d.kind, d.cells) {
+                (ControlKind::Table, kontra_ksp::Cells::Int { base, len }) => (base..base + len)
+                    .map(|n| engine.script_cell_in(*slot, n as usize).map(|v| v as f64))
+                    .collect(),
+                _ => None,
+            };
+            read.push(control(sibling, &d, table));
+            if let Some(value) = d.look.value {
+                values.push((name.to_owned(), value as f64));
+            }
+        }
+    }
     let rendered = nui::load(&native.modules, &native.entry).and_then(|mut page| {
         page.set_controls(&read)?;
         let root = page.render(&values)?;
@@ -687,6 +765,7 @@ impl super::Live {
             styles: std::mem::take(&mut self.styles),
             picture,
             nui: Vec::new(),
+            tool: self.tool.as_deref(),
         };
         let dirty = native.set_meters(&mut bld, levels);
         (self.tree, self.assets, self.styles) = (bld.ui, bld.assets, bld.styles);

@@ -15,6 +15,7 @@ compat = [
     "dep:kontra-format-toontrack",
     "dep:kontra-format-uvi",
     "dep:kontra-ksp",
+    "dep:kontra-library",
 ]
 test-util = []
 
@@ -26,6 +27,7 @@ kontra-format-sfz = { path = "../../format/sfz" }
 kontra-format-toontrack = { path = "../../format/toontrack", optional = true }
 kontra-format-uvi = { path = "../../format/uvi", optional = true }
 kontra-ksp = { path = "../../script/ksp", optional = true }
+kontra-library = { path = "../library", optional = true }
 kontra-lua = { path = "../../script/lua" }
 kontra-protocol = { path = "../../model/protocol" }
 kontra-stream = { path = "../../engine/stream" }

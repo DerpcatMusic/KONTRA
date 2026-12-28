@@ -75,6 +75,53 @@ impl Playing {
             recalling: None,
         }
     }
+
+    /// Append this part's full input, returning its last bank program change.
+    /// The rack reserves space for the host block plus all local events.
+    fn route_events(
+        &mut self,
+        events: &mut Vec<Timed<Event>>,
+        input: &[(u32, Event)],
+        played: &[Event],
+        panic: bool,
+        midi_ports: Option<&[u8; 64]>,
+        has_bank: bool,
+    ) -> Option<u8> {
+        let now = self.engine.now();
+        if panic {
+            self.held.clear();
+            events.extend(PANIC.map(|body| Timed { at: now, body }));
+            let held = SampleTime(now.0 + u64::from(self.held.hold.max()));
+            if held > now {
+                events.extend(PANIC.map(|body| Timed { at: held, body }));
+            }
+        }
+        if let Some(after) = self.release.take() {
+            self.held.clear();
+            let at = SampleTime(now.0 + u64::from(after));
+            events.extend(release().map(|body| Timed { at, body }));
+        }
+        if self.recalling.is_some() {
+            return None;
+        }
+        let channel = self.mix.channel;
+        let mut program = None;
+        let filtered = input
+            .iter()
+            .copied()
+            .filter(|(_, e)| listens_mapped(channel, e, midi_ports))
+            .inspect(|(_, e)| {
+                if has_bank && let Some(pc) = midi_program_change(e) {
+                    program = Some(pc);
+                }
+            });
+        let played = played.iter().enumerate().map(|(i, &body)| (i as u32, body));
+        events.extend(played.chain(filtered).map(|(at, body)| Timed {
+            at: SampleTime(self.held.due(now.0 + u64::from(at), &body)),
+            body,
+        }));
+        program
+    }
 }
 
 struct PendingRecall {
@@ -128,6 +175,8 @@ const MIX_SMOOTH_S: f64 = 0.006;
 const RETIRES: usize = 1;
 const CAPTURE_CELLS: usize = 128;
 const PLAYED: usize = 64;
+const RELEASE_EVENTS: usize = 18;
+const LOCAL_EVENTS: usize = 2 * PANIC.len() + RELEASE_EVENTS;
 const PANIC: [Event; 2] = [Event::Choke(wildcard(true)), Event::Choke(wildcard(false))];
 
 /// Allocates stereo scratch/output buffers sized for `block` frames.
@@ -755,6 +804,72 @@ const _: () = assert!(
 );
 
 impl RackAudio {
+    /// Maximum host inputs per block, before local keys and transport releases.
+    pub const INPUT_EVENTS: usize = 4096;
+
+    /// Preallocate temporary space for releases arriving after a full block.
+    #[must_use]
+    pub fn input_buffer() -> Vec<(u32, Event)> {
+        Vec::with_capacity(2 * Self::INPUT_EVENTS)
+    }
+
+    /// Collect into an [`Self::input_buffer`], preserving sample order. On
+    /// overflow keep releases ahead of ordinary events in priority only.
+    /// One stable compaction bounds work even for a block full of releases.
+    #[must_use]
+    pub fn collect_input(
+        input: &mut Vec<(u32, Event)>,
+        emit: impl FnOnce(&mut dyn FnMut(u32, Event)),
+    ) -> u64 {
+        input.clear();
+        let mut total = 0u64;
+        let mut exhausted = false;
+        emit(&mut |at, event| {
+            total += 1;
+            if input.len() < Self::INPUT_EVENTS || is_release(&event) {
+                if input.len() < input.capacity() {
+                    input.push((at, event));
+                } else {
+                    exhausted = true;
+                }
+            }
+        });
+        if input.len() > Self::INPUT_EVENTS {
+            let releases = input.iter().filter(|(_, e)| is_release(e)).count();
+            exhausted |= releases > Self::INPUT_EVENTS;
+            let mut ordinary = Self::INPUT_EVENTS.saturating_sub(releases);
+            input.retain(|(_, e)| {
+                if is_release(e) {
+                    true
+                } else if ordinary > 0 {
+                    ordinary -= 1;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+        if exhausted {
+            // Even the releases alone cannot fit. Cancel this block's
+            // attacks, lift pedals and end every outstanding note.
+            input.clear();
+            // Wildcard chokes reach every part. Pedal state is per cable
+            // and channel, so clear it across all four input ports too.
+            input.extend(PANIC.map(|e| (0, e)));
+            for channel in 0..64u32 {
+                for pedal in [64, 66] {
+                    let word = 0x20b0_0000
+                        | ((channel >> 4) << 24)
+                        | ((channel & 15) << 16)
+                        | (pedal << 8);
+                    input.push((0, Event::Ump([word, 0])));
+                }
+            }
+            return total;
+        }
+        total - input.len() as u64
+    }
+
     pub(super) fn new(
         channels: Arc<Channels>,
         stream: kontra_stream::StreamClient,
@@ -776,9 +891,9 @@ impl RackAudio {
             fade: (FADE * rate_f).max(1.0) as u32,
             emergency_fade: (EMERGENCY_FADE * rate_f).max(1.0) as u32,
             mix_smooth: mix_smooth_coef(rate_f),
-            events: Vec::with_capacity(4096),
+            events: Vec::with_capacity(Self::INPUT_EVENTS + PLAYED + LOCAL_EVENTS),
             multi: None,
-            routed: Vec::with_capacity(4096),
+            routed: Self::input_buffer(),
             master: 1.0,
             cur_master: 1.0,
             tempo: None,
@@ -1202,25 +1317,26 @@ impl RackAudio {
         let t_multi = profiling.then(std::time::Instant::now);
         let input = match self.multi.as_deref_mut() {
             Some(multi) => {
-                routed.clear();
                 let mut bridge = RackMultiBridge {
                     parts: &mut self.parts,
                     master: &mut self.master,
                 };
-                for &(at, event) in input {
-                    multi.midi_in_with_bridge(
-                        event,
-                        &mut |e| {
-                            if routed.len() < routed.capacity() {
-                                routed.push((at, e));
-                            }
-                        },
-                        &mut bridge,
-                    );
-                }
+                self.dropped += Self::collect_input(&mut routed, |push| {
+                    for &(at, event) in input {
+                        multi.midi_in_with_bridge(event, &mut |e| push(at, e), &mut bridge);
+                    }
+                });
                 if let Some(scratch) = self.scratch.get_mut(..frames) {
                     multi.process_with_bridge(scratch, &[], &mut bridge);
                 }
+                routed.as_slice()
+            }
+            None if input.len() > Self::INPUT_EVENTS => {
+                self.dropped += Self::collect_input(&mut routed, |push| {
+                    for &(at, event) in input {
+                        push(at, event);
+                    }
+                });
                 routed.as_slice()
             }
             None => input,
@@ -1242,7 +1358,13 @@ impl RackAudio {
                     parallel_mask |= 1u64 << n;
                 }
             }
-            if (parallel_mask.count_ones() as usize) < Engine::RT_PART_PARALLEL_THRESHOLD {
+            // Parallel parts share a single event arena. When the worst
+            // case does not fit, render serially and reuse it for each part.
+            let parts = parallel_mask.count_ones() as usize;
+            let per_part = input.len() + self.played.len() + LOCAL_EVENTS;
+            if parts < Engine::RT_PART_PARALLEL_THRESHOLD
+                || parts * per_part > self.events.capacity()
+            {
                 parallel_mask = 0;
             }
         }
@@ -1258,77 +1380,25 @@ impl RackAudio {
                 let t_mod = profiling.then(std::time::Instant::now);
                 let ev_start = self.events.len();
                 let now = p.engine.now();
-                let held = SampleTime(now.0 + u64::from(p.held.hold.max()));
-                let channel = p.mix.channel;
-                if self.panic {
-                    let room = self.events.capacity() - self.events.len();
-                    self.events.extend(
-                        PANIC
-                            .map(|body| Timed { at: now, body })
-                            .into_iter()
-                            .take(room),
+                let has_bank = self
+                    .channels
+                    .has_bank
+                    .get(n)
+                    .is_some_and(|b| b.load(Ordering::Relaxed));
+                if let Some(prog) = p.route_events(
+                    &mut self.events,
+                    input,
+                    &self.played,
+                    self.panic,
+                    self.midi_ports.as_ref(),
+                    has_bank,
+                ) {
+                    send_return_copy(
+                        &self.channels.program_changes,
+                        &self.channels.wake_tick,
+                        &mut self.dropped,
+                        (n, prog),
                     );
-                    if held > now {
-                        let room = self.events.capacity() - self.events.len();
-                        self.events.extend(
-                            PANIC
-                                .map(|body| Timed { at: held, body })
-                                .into_iter()
-                                .take(room),
-                        );
-                    }
-                }
-                if let Some(after) = p.release.take() {
-                    p.held.clear();
-                    let at = SampleTime(now.0 + u64::from(after));
-                    let room = self.events.capacity() - self.events.len();
-                    self.events.extend(
-                        release()
-                            .map(|body| Timed { at, body })
-                            .into_iter()
-                            .take(room),
-                    );
-                }
-                let room = self.events.capacity() - self.events.len();
-                if p.recalling.is_none() {
-                    let midi_ports = self.midi_ports.as_ref();
-                    let has_bank = self
-                        .channels
-                        .has_bank
-                        .get(n)
-                        .is_some_and(|b| b.load(Ordering::Relaxed));
-                    if has_bank {
-                        let mut last_pc = None;
-                        for &(_, e) in input {
-                            if listens_mapped(channel, &e, midi_ports)
-                                && let Some(prog) = midi_program_change(&e)
-                            {
-                                last_pc = Some(prog);
-                            }
-                        }
-                        if let Some(prog) = last_pc {
-                            send_return_copy(
-                                &self.channels.program_changes,
-                                &self.channels.wake_tick,
-                                &mut self.dropped,
-                                (n, prog),
-                            );
-                        }
-                    }
-                    let played = self
-                        .played
-                        .iter()
-                        .enumerate()
-                        .map(|(i, &body)| (i as u32, body));
-                    let filtered = input
-                        .iter()
-                        .copied()
-                        .filter(|(_, e)| listens_mapped(channel, e, midi_ports));
-                    self.events
-                        .extend(played.chain(filtered).take(room).map(|(at, body)| Timed {
-                            at: SampleTime(p.held.due(now.0 + u64::from(at), &body)),
-                            body,
-                        }));
                 }
                 let ev_end = self.events.len();
                 if let Some(bpm) = self.tempo {
@@ -1401,62 +1471,26 @@ impl RackAudio {
             } else {
                 let t_mod = profiling.then(std::time::Instant::now);
                 let now = p.engine.now();
-                let held = SampleTime(now.0 + u64::from(p.held.hold.max()));
-                let channel = p.mix.channel;
                 self.events.clear();
-                if self.panic {
-                    self.events
-                        .extend(PANIC.map(|body| Timed { at: now, body }));
-                    if held > now {
-                        self.events
-                            .extend(PANIC.map(|body| Timed { at: held, body }));
-                    }
-                }
-                if let Some(after) = p.release.take() {
-                    p.held.clear();
-                    let at = SampleTime(now.0 + u64::from(after));
-                    self.events.extend(release().map(|body| Timed { at, body }));
-                }
-                let room = self.events.capacity() - self.events.len();
-                if p.recalling.is_none() {
-                    let midi_ports = self.midi_ports.as_ref();
-                    let has_bank = self
-                        .channels
-                        .has_bank
-                        .get(n)
-                        .is_some_and(|b| b.load(Ordering::Relaxed));
-                    if has_bank {
-                        let mut last_pc = None;
-                        for &(_, e) in input {
-                            if listens_mapped(channel, &e, midi_ports)
-                                && let Some(prog) = midi_program_change(&e)
-                            {
-                                last_pc = Some(prog);
-                            }
-                        }
-                        if let Some(prog) = last_pc {
-                            send_return_copy(
-                                &self.channels.program_changes,
-                                &self.channels.wake_tick,
-                                &mut self.dropped,
-                                (n, prog),
-                            );
-                        }
-                    }
-                    let played = self
-                        .played
-                        .iter()
-                        .enumerate()
-                        .map(|(i, &body)| (i as u32, body));
-                    let filtered = input
-                        .iter()
-                        .copied()
-                        .filter(|(_, e)| listens_mapped(channel, e, midi_ports));
-                    self.events
-                        .extend(played.chain(filtered).take(room).map(|(at, body)| Timed {
-                            at: SampleTime(p.held.due(now.0 + u64::from(at), &body)),
-                            body,
-                        }));
+                let has_bank = self
+                    .channels
+                    .has_bank
+                    .get(n)
+                    .is_some_and(|b| b.load(Ordering::Relaxed));
+                if let Some(prog) = p.route_events(
+                    &mut self.events,
+                    input,
+                    &self.played,
+                    self.panic,
+                    self.midi_ports.as_ref(),
+                    has_bank,
+                ) {
+                    send_return_copy(
+                        &self.channels.program_changes,
+                        &self.channels.wake_tick,
+                        &mut self.dropped,
+                        (n, prog),
+                    );
                 }
                 if let Some(bpm) = self.tempo {
                     p.engine.set_tempo(bpm);
@@ -2491,6 +2525,16 @@ impl RackAudio {
             Command::Play(event) => {
                 if self.played.len() < self.played.capacity() {
                     self.played.push(event);
+                } else if is_release(&event) {
+                    if let Some(i) = self.played.iter().rposition(|e| !is_release(e)) {
+                        self.played.remove(i);
+                        self.played.push(event);
+                        self.dropped += 1;
+                    } else {
+                        self.dropped += self.played.len() as u64 + 1;
+                        self.panic();
+                        self.played.extend(release());
+                    }
                 } else {
                     self.dropped += 1;
                 }
@@ -2988,7 +3032,7 @@ const fn wildcard(clap: bool) -> HostPattern {
     }
 }
 
-fn release() -> [Event; 18] {
+fn release() -> [Event; RELEASE_EVENTS] {
     std::array::from_fn(|n| match u8::try_from(n) {
         Ok(ch @ 0..=15) => Event::midi1(0xB0 | ch, 64, 0),
         _ => Event::NoteOff(wildcard(n == 16)),
@@ -3050,6 +3094,23 @@ fn midi_program_change(e: &Event) -> Option<u8> {
     }
 }
 
+fn is_release(event: &Event) -> bool {
+    match event {
+        Event::NoteOff(_) | Event::NoteOffVelocity(..) | Event::Choke(_) => true,
+        Event::Ump([word, _]) => {
+            let [_, status, _, velocity] = word.to_be_bytes();
+            matches!(
+                (word >> 28, status >> 4, velocity),
+                (2 | 4, 8, _) | (2, 9, 0)
+            ) || matches!(
+                midi_control_change(event),
+                Some((_, 120 | 121 | 123..=127, _) | (_, 64 | 66, 0..=63))
+            )
+        }
+        _ => false,
+    }
+}
+
 /// Extracts `(channel, cc_number, cc_value_7bit)` from a MIDI 1.0 or MIDI 2.0 CC UMP.
 fn midi_control_change(e: &Event) -> Option<(u8, u8, u8)> {
     let Event::Ump([w0, w1]) = *e else {
@@ -3104,6 +3165,39 @@ fn edit_slot(
 #[cfg(test)]
 mod perf_gate_tests {
     use crate::rack::Rack;
+
+    #[test]
+    fn saturated_input_keeps_release_order_and_handles_release_only_overflow() {
+        use super::{Event, RackAudio, wildcard};
+        let mut input = RackAudio::input_buffer();
+        let protected = [
+            (1, Event::NoteOffVelocity(wildcard(true), 0.5)),
+            (2, Event::midi1(0xb3, 123, 0)),
+            (3, Event::midi1(0xb3, 64, 63)),
+            (4, Event::Ump([0x41b2_4000, 0])),
+        ];
+        let dropped = RackAudio::collect_input(&mut input, |push| {
+            for _ in 0..RackAudio::INPUT_EVENTS {
+                push(0, Event::midi1(0xb3, 11, 127));
+            }
+            for (at, event) in protected {
+                push(at, event);
+            }
+        });
+        assert_eq!(dropped, protected.len() as u64);
+        assert_eq!(input.len(), RackAudio::INPUT_EVENTS);
+        assert!(input.ends_with(&protected));
+
+        let dropped = RackAudio::collect_input(&mut input, |push| {
+            for _ in 0..=RackAudio::INPUT_EVENTS {
+                push(0, Event::NoteOff(wildcard(false)));
+            }
+        });
+        assert_eq!(dropped, RackAudio::INPUT_EVENTS as u64 + 1);
+        assert!(input.contains(&(0, Event::Choke(wildcard(false)))));
+        assert!(input.contains(&(0, Event::midi1(0xb3, 64, 0))));
+        assert!(input.contains(&(0, Event::Ump([0x23bf_4200, 0]))));
+    }
 
     #[test]
     fn audio_thread_profiling_is_disabled_by_default_and_opt_in() {
@@ -3701,6 +3795,21 @@ end on
             max_diff, 0.0,
             "multi-part parallel reduction must be 100% bit-exact with serial: max_diff={max_diff}"
         );
+
+        // An omni fan-out that exceeds the shared event arena must still
+        // deliver the last release to all four parts.
+        for part in audio_par.parts.iter_mut().flatten() {
+            assert_ne!(part.held.active_mask(), 0);
+            part.mix.channel = 0;
+        }
+        let mut dense = vec![(0, Event::midi1(0xb0, 11, 100)); 1200];
+        dense.push((32, Event::NoteOff(super::wildcard(true))));
+        let capacity = audio_par.events.capacity();
+        audio_par.process(BLOCK, &dense);
+        assert_eq!(audio_par.events.capacity(), capacity);
+        for part in audio_par.parts.iter().flatten() {
+            assert_eq!(part.held.active_mask(), 0);
+        }
     }
 
     #[cfg(feature = "compat")]

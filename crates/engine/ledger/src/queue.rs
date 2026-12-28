@@ -86,6 +86,35 @@ pub enum Work {
     },
 }
 
+// Only work that can end held notes may use the reserved slots.
+fn releases(work: &Work) -> bool {
+    match work {
+        Work::Release(..)
+        | Work::ParentUp(_)
+        | Work::Input(Event::NoteOff(_) | Event::NoteOffVelocity(..) | Event::Choke(_)) => true,
+        Work::Input(Event::Ump([word, data])) if matches!(word >> 28, 2 | 4) => {
+            let midi1 = word >> 28 == 2;
+            match (word >> 20) & 15 {
+                8 => true,
+                9 => midi1 && word & 127 == 0,
+                11 => match (word >> 8) & 127 {
+                    120 | 121 | 123 => true,
+                    64 | 66 => {
+                        if midi1 {
+                            word & 127 < 64
+                        } else {
+                            *data < 1 << 31
+                        }
+                    }
+                    _ => false,
+                },
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
 struct Entry {
     at: Due,
     seq: u64,
@@ -117,8 +146,14 @@ pub struct EventQueue {
 
 impl EventQueue {
     pub fn new(capacity: usize) -> Self {
+        Self::with_release_reserve(capacity, 0)
+    }
+
+    /// Reserve additional slots without changing the normal admission limit
+    /// or the arrival order of events at the same sample.
+    pub fn with_release_reserve(capacity: usize, reserve: usize) -> Self {
         Self {
-            heap: BinaryHeap::with_capacity(capacity),
+            heap: BinaryHeap::with_capacity(capacity + reserve),
             capacity,
             seq: 0,
         }
@@ -132,7 +167,9 @@ impl EventQueue {
 
     /// Admits `work` due at `at`; false (refused, never reordered) when full.
     pub fn push_due(&mut self, at: Due, work: Work) -> bool {
-        if self.heap.len() >= self.capacity {
+        if self.heap.len() >= self.capacity
+            && (self.heap.len() >= self.heap.capacity() || !releases(&work))
+        {
             return false;
         }
         self.seq += 1;

@@ -209,13 +209,15 @@ impl Engine {
                     usize::try_from(int(2)).unwrap_or(0),
                 );
                 let bits = if raw_idx < 0 {
-                    self.active_global_scale_bits()
+                    scale_bits(usize::try_from(self.global_scale).unwrap_or(0))
                 } else {
                     scale_bits(raw_idx as usize)
                 };
                 let cells = call.cells.get_mut(base..).unwrap_or_default();
-                for (i, dst) in cells.iter_mut().take(len.min(12)).enumerate() {
-                    *dst = i64::from((bits >> i) & 1);
+                // Scripts count nonnegative entries and index the result by degree.
+                let mut degrees = (0..12).filter(|i| bits & (1 << i) != 0);
+                for dst in cells.iter_mut().take(len.min(12)) {
+                    *dst = degrees.next().unwrap_or(-1);
                 }
             },
             Action::GetScaleName => {

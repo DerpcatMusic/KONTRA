@@ -416,7 +416,11 @@ pub(super) fn or_room((w, h): Size, r: ui::Rect) -> Size {
 
 pub(super) fn image(bld: &mut Builder<'_>, n: &Node) -> Option<(ui::AssetRef, Option<Size>)> {
     let file = text(n.prop("file"))?;
-    let asset = bld.file_asset(format!("native_ui/{file}"));
+    let path = match bld.tool {
+        Some(tool) => format!("@tool/{tool}/native_ui/{file}"),
+        None => format!("native_ui/{file}"),
+    };
+    let asset = bld.file_asset(path);
     let ui::AssetKind::Image(meta) = &mut bld.ui.assets.get_mut(asset.0)?.kind else {
         return None;
     };

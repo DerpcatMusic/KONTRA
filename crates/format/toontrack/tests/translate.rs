@@ -1742,7 +1742,8 @@ fn maxpoly_shared_voice_group_and_distribution_bundle_and_cc() {
          pad {\nname customTrig\nnosound\n}\n\
          alias customCtrl 135\n\
          alias customTrig 70\n\
-         group BUNDLE closedBundle {\nmember hatsCL\nmember hatsCL2\n}\n\
+         group RELEASER tails {\nmember hatsO1\n}\n\
+         group BUNDLE closedBundle {\nmember hatsCL\nmember hatsCL2\nmember tails\n}\n\
          group MAP customMap {\nmap 64\nmember customCtrl\n}\n\
          group customDistCtrl {\nmember customMap\n}\n\
          group customDistTrig {\nmember customTrig\n}\n\
@@ -1776,6 +1777,15 @@ fn maxpoly_shared_voice_group_and_distribution_bundle_and_cc() {
             .iter()
             .any(|g| g.name.starts_with("customTrig→hatsCL2 ")),
         "secondary BUNDLE pad dropped by .first()"
+    );
+    assert!(
+        trig_groups
+            .iter()
+            .filter(|g| g.name.starts_with("customTrig→hatsO1 "))
+            .all(|g| g.start.iter().any(
+                |(_, r)| matches!(r, ir::StartRule::Controller { range, .. } if range == &(0..=63))
+            )),
+        "the closed bundle releases the open pad without striking it"
     );
     for g in &trig_groups {
         let cc = g.start.iter().find_map(|(_, r)| match r {
@@ -2674,4 +2684,84 @@ fn tools_choose_the_takes_and_a_substitute_is_only_cosmetic() {
         .expect("the substitution is on record");
     assert_eq!(note.impact, ir::Impact::Cosmetic);
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn native_cc4_and_snare_position_drive_virtual_pads_without_a_preset_binding() {
+    let root = temp("native-controllers");
+    let lib = write_library(&root);
+    let uber = lib.join("uberconf");
+    let text = std::fs::read_to_string(&uber).unwrap().replace(
+        "hatsCtrl none Ctrl",
+        "hatsCtrl none Ctrl\nsnareCtrl none Pos\nsnareTrig none Hit\nsnareFO CL_R Edge\nsnareR O1_R Center",
+    );
+    std::fs::write(&uber, text).unwrap();
+    let config = lib.join("GM-padconf");
+    let mut text = std::fs::read_to_string(&config).unwrap();
+    text.push_str(
+        "alias snareCtrl 144\nalias snareTrig 6\nalias snareFO 33\nalias snareR 38\n\
+         group DISTRIBUTION distSnare {\nmember snareFO\nmember snareR\n}\n\
+         group snareTrigPads {\nmember snareTrig\n}\n\
+         group distSnareTrig {\nmember snareTrigPads\n}\n\
+         group MAP position {\nmap 64\nmember snareCtrl\n}\n\
+         group distSnareCtrl {\nmember position\n}\n",
+    );
+    std::fs::write(config, text).unwrap();
+    let preset = write_preset(&lib, "SL-TEST", "\"Hats\" \"Oh\" \"OhR\"\n");
+    let text = std::fs::read_to_string(&preset)
+        .unwrap()
+        .replace("n 132 132 CC1", "n 38 38 33");
+    std::fs::write(&preset, text).unwrap();
+    let inst = load(&preset, &[]).unwrap();
+    assert!(
+        groups_of(&inst, "snareFO").is_empty(),
+        "33 remapped to center"
+    );
+    for (cc, key, low, high) in [(4, 7, "hatsO1", "hatsCL"), (16, 6, "snareR", "snareFO")] {
+        for (value, target) in [(63, low), (64, high)] {
+            let mut player = play::Player::new(inst.clone(), 4800);
+            player.play(
+                &[
+                    kontra_engine::Event::midi1(0xb0, cc, value),
+                    play::note_on(key, 100),
+                ],
+                play::BLOCK,
+            );
+            let groups = player
+                .engine
+                .voices()
+                .map(|(zone, _, _)| {
+                    &player.plan.groups[player.plan.zones[zone].group as usize].name
+                })
+                .collect::<Vec<_>>();
+            assert!(
+                !groups.is_empty() && groups.iter().all(|g| g.contains(&format!("→{target} "))),
+                "CC{cc}={value}: {groups:?}"
+            );
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn alternate_takes_stay_in_lockstep_across_mics_after_an_aftertouch_choke() {
+    let (root, inst) = load_with(
+        "alternate-grab",
+        "pad kickR {\nalternate\nfade 1\nblocknoteoff 1\nfadetime 0.01\n}\n",
+        "",
+    );
+    let mut player = play::Player::new(inst, 48000);
+    for slot in [0, 1, 2, 0] {
+        player.play(&[play::note_on(36, 127)], 1024);
+        let slots: Vec<_> = player
+            .engine
+            .voices()
+            .map(|(i, _, _)| player.plan.zones[i].slot)
+            .collect();
+        assert_eq!(slots, [slot, slot]);
+        player.play(&[play::pressure(36, 100)], 1024);
+        assert_eq!(player.engine.active_voices(), 0);
+        player.play(&[play::pressure(36, 0)], 1024);
+    }
+    std::fs::remove_dir_all(root).unwrap();
 }

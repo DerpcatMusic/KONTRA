@@ -39,11 +39,13 @@ usage: kontra-inspect <command> [args]
   law [NAME]
   programs <bank.ufs|multi.nkm>
   script <instrument> [--slot N [--base CELL]]
-  load <instrument> [--json FILE|-]
-  ui <instrument> [--lean] [--seconds SEC] [--json FILE|-]
+  load <instrument> [--decode-assets] [--json FILE|-]
+  ui <instrument> [--include-disabled] [--lean] [--seconds SEC] [--json FILE|-]
   play <instrument> [--scenario user|FILE] [--fresh-state] [--oracle] [--lean] [--seconds SEC] [--json FILE|-]
   migrate-chunk <chunk.nkm> [--root DIR]... [--index FILE] [--out-state FILE]
   migrate-batch <manifest.json> [--root DIR]... [--index FILE]
+
+  --timeout SEC  wall-clock deadline for load, play or ui (exit 124)
 
 env:
   KONTRA_INSPECT_DUMP=DIR          dump loaded script sources & modules to DIR
@@ -58,7 +60,7 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("kontra-inspect: {e:#}");
-            ExitCode::from(2)
+            ExitCode::from(if timed_out(&e) { 124 } else { 2 })
         }
     }
 }
@@ -162,7 +164,9 @@ fn run() -> Result<()> {
             _ => {}
         }
     }
-    if let Some(secs) = opts.seconds {
+    if command == "ui"
+        && let Some(secs) = opts.seconds
+    {
         let rounded = secs.ceil().max(1.0) as u64;
         set_startup_env("KONTRA_INSPECT_UI_SECONDS", &rounded.to_string());
     }
@@ -171,19 +175,49 @@ fn run() -> Result<()> {
     let scenario = opts.scenario;
     let oracle = opts.oracle;
     let fresh = opts.fresh;
-    let (report, summary) = match command.as_str() {
-        "load" => load::run(&path)?,
-        "play" if fresh => fresh_play(&path, oracle)?,
-        "play" => play::run(&path, &scenario, oracle)?,
-        "ui" => ui::run(&path)?,
+    let timeout = opts
+        .timeout
+        .or_else(|| (command == "play").then_some(opts.seconds).flatten());
+    let input = path.clone();
+    let stage = command.clone();
+    let inspected = with_deadline(timeout, move || match stage.as_str() {
+        "load" => load::run(&input, opts.decode_assets),
+        "play" if fresh => fresh_play(&input, oracle),
+        "play" => play::run(&input, &scenario, oracle),
+        "ui" => ui::run(&input, opts.include_disabled),
         other => bail!("unknown command {other}\n{USAGE}"),
+    });
+    let (mut report, summary) = match inspected {
+        Ok(result) => result,
+        Err(error) => {
+            if let Some(dest) = json.as_deref() {
+                let status = if timed_out(&error) {
+                    "timeout"
+                } else {
+                    "failed"
+                };
+                let failure = serde_json::json!({"schema_version":1, "engine":"v3",
+                    "command":command, "instrument":path, "status":status, "error":format!("{error:#}")});
+                emit_output(&failure, "", Some(dest), &mut std::io::stdout().lock())?;
+            }
+            return Err(error);
+        }
     };
+    let status = outcome(&report);
+    if let Some(fields) = report.as_object_mut() {
+        fields.insert("status".into(), status.into());
+    }
     emit_output(
         &report,
         &summary,
         json.as_deref(),
         &mut std::io::stdout().lock(),
     )?;
+    if status == "timeout" {
+        return Err(
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "inspection timed out").into(),
+        );
+    }
     ensure!(
         report
             .get("result")
@@ -216,6 +250,87 @@ fn run() -> Result<()> {
     Ok(())
 }
 
+fn timed_out(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
+}
+
+fn outcome(report: &serde_json::Value) -> &'static str {
+    use serde_json::Value;
+    if report.pointer("/result/timed_out").and_then(Value::as_bool) == Some(true)
+        || report
+            .pointer("/result/settle_timeouts")
+            .and_then(Value::as_u64)
+            .is_some_and(|n| n > 0)
+        || report
+            .pointer("/result/segments")
+            .and_then(Value::as_array)
+            .is_some_and(|s| s.iter().any(|v| outcome(v) == "timeout"))
+    {
+        "timeout"
+    } else if report
+        .pointer("/result/render_complete")
+        .and_then(Value::as_bool)
+        == Some(false)
+        || report
+            .pointer("/result/oracle_complete")
+            .and_then(Value::as_bool)
+            == Some(false)
+        || report
+            .pointer("/result/oracle/status")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s != "ok")
+        || report
+            .pointer("/result/failed_moves")
+            .and_then(Value::as_u64)
+            .is_some_and(|n| n > 0)
+    {
+        "failed"
+    } else {
+        "ok"
+    }
+}
+
+// The CLI exits as soon as a deadline expires. Keep stdout and report file
+// ownership on the main thread, even for a move stuck inside the runtime.
+fn with_deadline<T: Send + 'static>(
+    seconds: Option<f64>,
+    inspect: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let Some(seconds) = seconds else {
+        return inspect();
+    };
+    let duration = std::time::Duration::try_from_secs_f64(seconds)?;
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .stack_size(8 << 20)
+        .spawn(move || {
+            let _ = tx.send(inspect());
+        })?;
+    match rx.recv_timeout(duration) {
+        Ok(result) => result,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("inspection exceeded {seconds}s"),
+        )
+        .into()),
+        Err(e) => Err(e).context("inspection worker stopped"),
+    }
+}
+
+fn library(path: &Path, preferred: Option<&str>) -> kontra_host::ui::Library {
+    let preset = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("nksn"))
+        .then(|| kontra_host::instrument::preset(path, &[]))
+        .flatten();
+    kontra_host::ui::Library::open_preferring(
+        preset.as_ref().map_or(path, |p| p.base.as_path()),
+        preferred,
+    )
+}
+
 /// Parsed CLI options for `load`, `ui`, and `play`.
 struct InstrumentOpts {
     path: Option<PathBuf>,
@@ -225,6 +340,9 @@ struct InstrumentOpts {
     fresh: bool,
     lean: bool,
     seconds: Option<f64>,
+    timeout: Option<f64>,
+    include_disabled: bool,
+    decode_assets: bool,
     show_help: bool,
 }
 
@@ -240,6 +358,9 @@ fn parse_instrument_opts(
         fresh: false,
         lean: false,
         seconds: None,
+        timeout: None,
+        include_disabled: false,
+        decode_assets: false,
         show_help: false,
     };
     while let Some(a) = args.next() {
@@ -247,16 +368,22 @@ fn parse_instrument_opts(
             "--oracle" => opts.oracle = true,
             "--fresh-state" => opts.fresh = true,
             "--lean" => opts.lean = true,
-            "--seconds" => {
-                let raw = args.next().context("--seconds needs a number")?;
+            "--include-disabled" if command == "ui" => opts.include_disabled = true,
+            "--decode-assets" if command == "load" => opts.decode_assets = true,
+            "--seconds" | "--timeout" => {
+                let raw = args.next().with_context(|| format!("{a} needs a number"))?;
                 let secs: f64 = raw
                     .parse()
-                    .with_context(|| format!("invalid --seconds value {raw:?}"))?;
+                    .with_context(|| format!("invalid {a} value {raw:?}"))?;
                 ensure!(
                     secs.is_finite() && secs > 0.0,
-                    "--seconds must be a positive finite number, got {raw:?}"
+                    "{a} must be a positive finite number, got {raw:?}"
                 );
-                opts.seconds = Some(secs);
+                if a == "--seconds" {
+                    opts.seconds = Some(secs);
+                } else {
+                    opts.timeout = Some(secs);
+                }
             }
             "--scenario" => opts.scenario = args.next().context("--scenario needs a value")?,
             "--json" => {
@@ -355,6 +482,28 @@ fn emit_output(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timeout_is_distinct_from_an_incomplete_render_or_move_error() {
+        use serde_json::json;
+        assert_eq!(
+            outcome(&json!({"result":{"render_complete":false,"settle_timeouts":1}})),
+            "timeout"
+        );
+        assert_eq!(
+            outcome(&json!({"result":{"render_complete":false,"settle_timeouts":0}})),
+            "failed"
+        );
+        assert_eq!(
+            outcome(&json!({"result":{"render_complete":true,"failed_moves":2}})),
+            "failed"
+        );
+        assert_eq!(
+            outcome(&json!({"result":{"oracle":{"status":"error"}}})),
+            "failed"
+        );
+        assert_eq!(outcome(&json!({"result":{"render_complete":true}})), "ok");
+    }
 
     #[test]
     fn json_dash_writes_clean_json_to_stdout_without_summary() {

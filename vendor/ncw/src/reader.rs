@@ -1,6 +1,6 @@
 use std::io::{Read, Seek, SeekFrom};
 
-use crate::bits::{BLOCK_BYTES, unpack_block};
+use crate::bits::unpack_block;
 use crate::block::{BlockHeader, ChannelEncoding, SAMPLES_PER_BLOCK, SampleFormat};
 use crate::block::{decode_mid_side, read_block};
 use crate::header::NcwHeader;
@@ -45,10 +45,16 @@ impl<R: Read + Seek> NcwReader<R> {
 
     /// Parse the file header and block offset table.
     pub fn read(mut reader: R) -> Result<Self, Error> {
+        let file_len = reader.seek(SeekFrom::End(0))?;
+        reader.rewind()?;
+        Self::read_with_len(reader, file_len)
+    }
+
+    /// Parse a bounded stream positioned at its start, with known byte length.
+    pub fn read_with_len(mut reader: R, file_len: u64) -> Result<Self, Error> {
         let header = NcwHeader::read(&mut reader)?;
         header.validate()?;
 
-        let file_len = reader.seek(SeekFrom::End(0))?;
         if u64::from(header.data_offset) + u64::from(header.data_size) > file_len {
             return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
         }
@@ -58,10 +64,12 @@ impl<R: Read + Seek> NcwReader<R> {
         // between the sentinel and `data_offset` is permitted.
         let num_blocks = header.num_samples.div_ceil(SAMPLES_PER_BLOCK as u32) as usize;
 
-        reader.seek(SeekFrom::Start(header.blocks_offset as u64))?;
-        // Not pre-sized: `num_blocks` comes from an untrusted header, and a
+        // Relative skips retain buffered bytes across the header, table and first block.
+        reader
+            .seek_relative(i64::from(header.blocks_offset) - crate::header::HEADER_SIZE as i64)?;
+        // Cap the initial allocation: `num_blocks` comes from an untrusted header, and a
         // short file will fail the reads long before the vector grows large.
-        let mut block_offsets = Vec::new();
+        let mut block_offsets = Vec::with_capacity(num_blocks.min(1024));
         for _ in 0..num_blocks {
             block_offsets.push(reader.read_u32_le()?);
         }
@@ -76,7 +84,9 @@ impl<R: Read + Seek> NcwReader<R> {
 
         let sample_format = match block_offsets.first() {
             Some(&offset) => {
-                reader.seek(SeekFrom::Start(header.data_offset as u64 + offset as u64))?;
+                let table_end = i64::from(header.blocks_offset) + 4 * (num_blocks as i64 + 1);
+                reader
+                    .seek_relative(i64::from(header.data_offset) + i64::from(offset) - table_end)?;
                 BlockHeader::read(&mut reader)?.sample_format()
             }
             None => SampleFormat::Pcm,
@@ -229,12 +239,12 @@ pub fn decode_group<R: Read>(
         }
         if channel_index % 2 == 0 {
             let mid_side = block_header.channel_encoding() == ChannelEncoding::MidSide;
-            if mid_side && (num_channels < 2 || !num_channels.is_multiple_of(2)) {
+            if mid_side && (num_channels < 2 || num_channels & 1 != 0) {
                 return Err(Error::InvalidHeader(
                     "mid/side encoding requires an even channel count",
                 ));
             }
-            if num_channels.is_multiple_of(2) {
+            if num_channels & 1 == 0 {
                 pair_mid_side.push(mid_side);
             }
         }
@@ -249,7 +259,7 @@ pub fn decode_group<R: Read>(
         }
     }
     let frames = (header.num_samples as usize)
-        .saturating_sub(index * SAMPLES_PER_BLOCK)
+        .saturating_sub(index.saturating_mul(SAMPLES_PER_BLOCK))
         .min(SAMPLES_PER_BLOCK);
     for channel in channels.iter_mut() {
         channel.truncate(frames);
@@ -293,6 +303,9 @@ pub fn decode_group_fixed(
             return Err(Error::UnsupportedBitDepth(block.bits));
         }
         if bits == 0 {
+            if !matches!(header.bits_per_sample, 8 | 16 | 24 | 32) {
+                return Err(Error::InvalidHeader("unsupported bits per sample"));
+            }
             let bytes_per_sample = header.bits_per_sample as usize / 8;
             let len = bytes_per_sample * SAMPLES_PER_BLOCK;
             let body = rest.get(..len).ok_or(Error::InvalidHeader("short block"))?;
@@ -305,11 +318,9 @@ pub fn decode_group_fixed(
         } else {
             let len = bits * SAMPLES_PER_BLOCK / 8;
             let body = rest.get(..len).ok_or(Error::InvalidHeader("short block"))?;
-            let mut data = [0; BLOCK_BYTES];
-            data[..len].copy_from_slice(body);
             rest = &rest[len..];
             unpack_block(
-                &data,
+                body,
                 bits,
                 (block.bits > 0).then_some(block.base_value),
                 values,
@@ -321,7 +332,7 @@ pub fn decode_group_fixed(
         decode_mid_side(mid, side, format);
     }
     Ok((header.num_samples as usize)
-        .saturating_sub(index * SAMPLES_PER_BLOCK)
+        .saturating_sub(index.saturating_mul(SAMPLES_PER_BLOCK))
         .min(SAMPLES_PER_BLOCK))
 }
 

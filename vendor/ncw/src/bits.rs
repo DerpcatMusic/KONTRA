@@ -36,17 +36,14 @@ impl Iterator for PackedValues<'_> {
     }
 }
 
-/// Bytes of the widest block body plus room for the unaligned word reads of
-/// [`unpack_block`].
-pub const BLOCK_BYTES: usize = 32 * crate::SAMPLES_PER_BLOCK / 8 + 8;
+/// Bytes of the widest block body.
+pub const BLOCK_BYTES: usize = 32 * crate::SAMPLES_PER_BLOCK / 8;
 
 /// Unpack one block body of `bits`-wide (1..=32) little-endian signed values
 /// into `out`. With `base`, the values are deltas: each is replaced by the
-/// running sum before it, starting at `base` (wrapping). Each value is read
-/// with one unaligned 64-bit load, so there is no per-bit loop; `data` past
-/// the body must be zero padding.
+/// running sum before it, starting at `base` (wrapping). The body needs no padding.
 pub fn unpack_block(
-    data: &[u8; BLOCK_BYTES],
+    data: &[u8],
     bits: usize,
     base: Option<i32>,
     out: &mut [i32; crate::SAMPLES_PER_BLOCK],
@@ -68,18 +65,21 @@ pub fn unpack_block(
 /// [`unpack_block`] at a fixed width: eight values fill exactly `B` bytes.
 /// Summing the deltas in the same pass keeps them in registers.
 fn unpack_fixed<const B: usize, const DELTA: bool>(
-    data: &[u8; BLOCK_BYTES],
+    data: &[u8],
     mut current: i32,
     out: &mut [i32; crate::SAMPLES_PER_BLOCK],
 ) {
-    let mask = (1u64 << B) - 1;
-    for (group, values) in out.chunks_exact_mut(8).enumerate() {
+    for (bytes, values) in data.chunks_exact(B).zip(out.chunks_exact_mut(8)) {
+        // Anchor the last word at the end of this group, so even the last
+        // sample needs no guard bytes. Both offsets fold at compile time.
         for (k, value) in values.iter_mut().enumerate() {
             let bit = k * B;
-            // Never clamps (at most 63 * 32 + 28); it drops the bounds check.
-            let byte = (group * B + bit / 8).min(BLOCK_BYTES - 8);
-            let word = u64::from_le_bytes(data[byte..byte + 8].try_into().unwrap_or_default());
-            let v = sign_extend(((word >> (bit % 8)) & mask) as u32, B);
+            let byte = (bit / 8).min(B.saturating_sub(8));
+            let mut word = [0u8; 8];
+            let n = B.min(8);
+            word[..n].copy_from_slice(&bytes[byte..byte + n]);
+            let raw = u64::from_le_bytes(word) >> (bit - byte * 8);
+            let v = sign_extend(raw as u32, B);
             *value = if DELTA {
                 let before = current;
                 current = current.wrapping_add(v);
@@ -133,7 +133,7 @@ mod tests {
             }
             let expected: Vec<_> = packed_values(&data[..len], bits).collect();
             let mut out = [0; crate::SAMPLES_PER_BLOCK];
-            unpack_block(&data, bits, None, &mut out);
+            unpack_block(&data[..len], bits, None, &mut out);
             assert_eq!(out.to_vec(), expected, "{bits} bits");
 
             let mut current = i32::MAX - 5;
@@ -145,7 +145,7 @@ mod tests {
                     before
                 })
                 .collect();
-            unpack_block(&data, bits, Some(i32::MAX - 5), &mut out);
+            unpack_block(&data[..len], bits, Some(i32::MAX - 5), &mut out);
             assert_eq!(out.to_vec(), deltas, "{bits} bits, delta");
         }
     }

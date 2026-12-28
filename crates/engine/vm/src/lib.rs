@@ -269,6 +269,8 @@ pub struct Faults {
     /// The first index out of range: the array's first cell, whether it
     /// holds texts, and the index, for diagnostics.
     pub first_out_of_range: Option<(u32, bool, i32)>,
+    /// Instruction that made the first invalid array access.
+    pub first_out_of_range_pc: Option<u32>,
     /// Where the first division by zero was, as a code position.
     pub first_divide_by_zero: Option<u32>,
     /// What the latest script error said, with its line (a foreign machine's).
@@ -403,6 +405,7 @@ pub struct Instance {
     poly_defaults: Box<[i64]>,
     starts: u64,
     faults: Faults,
+    exposed_controls: bool,
     /// Counts what may have written a cell (a run, a host's write),
     /// wrapping: unchanged, every cell is as it was.
     changes: u32,
@@ -446,10 +449,17 @@ impl Instance {
             poly_defaults: vec![0; program.poly_cells].into(),
             starts: 0,
             faults: Faults::default(),
+            exposed_controls: false,
             changes: 0,
             last_turns: 0,
             fuel: 0,
         }
+    }
+
+    /// Whether this instance has published its controls to sibling scripts.
+    #[must_use]
+    pub fn exposed_controls(&self) -> bool {
+        self.exposed_controls
     }
 
     #[must_use]
@@ -631,7 +641,17 @@ impl Instance {
         let poly = polys.cells_mut(c.poly);
         c.turns = 0;
         c.fuel = std::mem::take(fuel);
-        let step = execute::execute(program, cells, texts, poly, poly_defaults, c, faults, host);
+        let step = execute::execute(
+            program,
+            cells,
+            texts,
+            poly,
+            poly_defaults,
+            c,
+            faults,
+            &mut self.exposed_controls,
+            host,
+        );
         *last_turns = c.turns;
         if step == Step::Done {
             c.busy = false;

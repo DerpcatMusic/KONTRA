@@ -356,25 +356,28 @@ impl Store {
     }
 
     pub fn load_many(&mut self, requests: Vec<LoadRequest>) -> Vec<io::Result<Arc<Sample>>> {
+        if requests.len() <= 1 {
+            return self.load_unique(requests);
+        }
         let mut unique: Vec<LoadRequest> = Vec::with_capacity(requests.len());
-        let mut first: HashMap<(BlobKey, u64), usize> = HashMap::new();
-        let slots: Vec<usize> = requests
-            .into_iter()
-            .map(|r| match first.get(&(r.key.clone(), r.frames)) {
-                Some(&i) => {
-                    if let Some(u) = unique.get_mut(i) {
-                        u.pin.extend(r.pin);
-                    }
-                    i
-                }
-                None => {
-                    first.insert((r.key.clone(), r.frames), unique.len());
-                    unique.push(r);
-                    unique.len() - 1
-                }
-            })
-            .collect();
+        let mut first = HashMap::with_capacity(requests.len());
+        let mut slots = Vec::with_capacity(requests.len());
+        for request in requests {
+            let index = *first
+                .entry((request.key.clone(), request.frames))
+                .or_insert(unique.len());
+            if let Some(existing) = unique.get_mut(index) {
+                existing.pin.extend(request.pin);
+            } else {
+                unique.push(request);
+            }
+            slots.push(index);
+        }
+        drop(first);
         let loaded = self.load_unique(unique);
+        if loaded.len() == slots.len() {
+            return loaded;
+        }
         slots
             .iter()
             .map(|&i| match loaded.get(i) {

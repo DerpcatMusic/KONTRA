@@ -762,6 +762,8 @@ impl<L: Library> Translator<'_, '_, L> {
             velocity_fade: (0, 0),
         };
         let mut first_active = true;
+        let mut interpolation: Option<(ir::Interpolation, bool)> = None;
+        let mut explicit_interpolation = false;
         let mut any_tracking = false;
         let mut extra_groups = Vec::new();
         // A player's slot is its place among the keygroup's oscillators, of
@@ -809,6 +811,33 @@ impl<L: Library> Translator<'_, '_, L> {
                 });
             }
             if player.has_tag_name("SamplePlayer") {
+                let explicit = sample_interpolation(player, &mut self.notes);
+                explicit_interpolation |= explicit.is_some();
+                let mode = explicit.unwrap_or(ir::Interpolation::High);
+                // Scripts address all oscillator slots through one group.
+                // Prefer the first enabled player's interpolator (default High).
+                if let Some((selected, was_bypassed)) = interpolation
+                    && selected != mode
+                {
+                    let (impact, reason) = if bypassed || was_bypassed {
+                        (
+                            ir::Impact::Latent,
+                            "bypassed sample player shares the keygroup interpolator",
+                        )
+                    } else {
+                        (
+                            ir::Impact::Audible,
+                            "enabled sample players require different interpolators",
+                        )
+                    };
+                    self.notes
+                        .add(impact, reason, "per-slot interpolation unavailable");
+                }
+                if interpolation.is_none()
+                    || (!bypassed && matches!(interpolation, Some((_, true))))
+                {
+                    interpolation = Some((mode, bypassed));
+                }
                 self.player(player, placement, &span, &mut group, slot, bypassed)?;
             } else {
                 oscillators::translate(
@@ -822,6 +851,9 @@ impl<L: Library> Translator<'_, '_, L> {
                     bypassed,
                 )?;
             }
+        }
+        if explicit_interpolation && let Some((mode, _)) = interpolation {
+            group.set_interpolation(mode);
         }
         self.out.groups.push(group);
         self.out.groups.extend(extra_groups);
@@ -1364,6 +1396,23 @@ fn held_macro(connection: Node) -> bool {
             .flat_map(|c| c.children())
             .any(|m| m.has_tag_name("ConstantModulation") && m.attribute("Name") == name)
     })
+}
+
+fn sample_interpolation(player: Node, notes: &mut Notes) -> Option<ir::Interpolation> {
+    let raw = player.attribute("InterpolationMode")?;
+    match num(player, "InterpolationMode", 1.0) {
+        Ok(0.0) => Some(ir::Interpolation::Standard),
+        Ok(1.0) => Some(ir::Interpolation::High),
+        Ok(2.0) => Some(ir::Interpolation::Perfect),
+        _ => {
+            notes.add(
+                ir::Impact::Audible,
+                "unsupported SamplePlayer.InterpolationMode",
+                raw,
+            );
+            None
+        }
+    }
 }
 
 /// The owners and destinations [`modulation::route`] carries.

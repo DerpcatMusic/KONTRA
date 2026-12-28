@@ -36,7 +36,8 @@ impl NcwHeader {
     }
 
     pub fn read<R: Read>(reader: &mut R) -> Result<Self, Error> {
-        let buf = reader.read_bytes(HEADER_SIZE)?;
+        let mut buf = [0; HEADER_SIZE];
+        reader.read_exact(&mut buf)?;
         let mut reader = buf.as_slice();
 
         let magic = reader.read_u64_be()?;
@@ -82,7 +83,7 @@ impl NcwHeader {
         let required_bytes = expected_entries
             .checked_mul(4)
             .ok_or(Error::InvalidHeader("block table length overflow"))?;
-        if table_bytes < required_bytes || !table_bytes.is_multiple_of(4) {
+        if table_bytes < required_bytes || table_bytes & 3 != 0 {
             return Err(Error::InvalidHeader(
                 "block table length does not match frame count",
             ));

@@ -1643,6 +1643,34 @@ fn cc_ch(channel: u8, controller: u8, value: u8) -> Timed<Event> {
 }
 
 #[test]
+fn saturated_queue_still_releases_held_notes_and_pedals() {
+    let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+    for (pedal, release) in [
+        (None, off(60)),
+        (None, cc_ch(0, 120, 0)),
+        (None, cc_ch(0, 123, 0)),
+        (Some(64), cc_ch(0, 64, 0)),
+        (Some(66), cc_ch(0, 66, 63)),
+        (Some(64), cc_ch(0, 121, 0)),
+    ] {
+        let mut plan = Plan::new(vec![zone(&mut store, 0.5)], 8);
+        plan.queue = 2;
+        plan.groups[0].envelope.release = 16;
+        let mut e = engine(&store, plan);
+        level(&mut e, &[on(60, 1.0)]);
+        if let Some(pedal) = pedal {
+            level(&mut e, &[cc_ch(0, pedal, 127), off(60)]);
+        }
+        assert_eq!(e.active_voices(), 1);
+        let cc = cc_ch(0, 1, 100);
+        level(&mut e, &[cc, cc, cc, release]);
+        level(&mut e, &[]);
+        assert_eq!(e.stats().events_refused, 1, "{release:?}");
+        assert_eq!(e.active_voices(), 0, "{release:?}");
+    }
+}
+
+#[test]
 fn midi_cc120_all_sound_off_silences_only_its_channel_bypassing_sustain_and_release() {
     let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
     let mut plan = Plan::new(vec![zone(&mut store, 0.5)], 16);

@@ -102,6 +102,21 @@ pub fn user() -> Vec<Input> {
     out
 }
 
+/// Eight notes spanning the actual key set, including both ends and skipping gaps.
+pub fn mapped(keys: &[u8]) -> Vec<Input> {
+    let mut events: Vec<_> = [1, 7, 11].map(|n| cc(0, n, 115)).into();
+    let count = keys.len().min(8);
+    for n in 0..count {
+        let index = (n * (keys.len() - 1)).div_ceil((count - 1).max(1));
+        if let Some(&key) = keys.get(index) {
+            let frame = 10_000 + n as u64 * 31_000;
+            events.push(note(frame, key, true));
+            events.push(note(frame + 23_500, key, false));
+        }
+    }
+    events
+}
+
 /// One independent scenario part, with its input clock rebased to zero.
 pub fn user_segment(part: u64) -> Vec<Input> {
     let start = part * 2 * u64::from(RATE);
@@ -164,6 +179,16 @@ pub fn file(path: &Path) -> Result<Vec<Input>> {
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mapped_retry_pairs_notes_across_sparse_keys() {
+        let notes: Vec<_> = mapped(&[22, 56, 87])
+            .into_iter()
+            .filter_map(|e| e.description.get("key")?.as_u64())
+            .collect();
+        assert_eq!(notes, [22, 22, 56, 56, 87, 87]);
+        assert_eq!(mapped(&[74]).len(), 5);
+    }
 
     #[test]
     fn fresh_segments_rebase_all_events_without_carrying_prior_state() {

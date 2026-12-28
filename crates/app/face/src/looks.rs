@@ -5,6 +5,11 @@ use kontra_engine::{ControlLook, Engine, Page};
 /// What a [`super::Live`] reads of a running script: the engine itself, or a copy
 /// of those reads made on the audio thread (the host's `LookFrame`).
 pub trait Looks {
+    /// Whether this slot published its controls to other pages during init.
+    fn exposed_controls(&self, _slot: u8) -> bool {
+        false
+    }
+
     fn control_look(&self, slot: u8, id: i32) -> Option<ControlLook<'_>>;
     fn script_cell_in(&self, slot: u8, n: usize) -> Option<i64>;
     /// Text cell `n` of script `slot` (an `@` control's variable).
@@ -21,6 +26,10 @@ pub trait Looks {
 }
 
 impl Looks for Engine {
+    fn exposed_controls(&self, slot: u8) -> bool {
+        matches!(self.vm(slot), Some(kontra_engine::Vm::Code(vm)) if vm.exposed_controls())
+    }
+
     fn control_look(&self, slot: u8, id: i32) -> Option<ControlLook<'_>> {
         Engine::control_look(self, slot, id)
     }

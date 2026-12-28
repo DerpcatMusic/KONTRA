@@ -822,6 +822,9 @@ impl Pictures {
             }
             match done {
                 Done::Outline(asset, font) => {
+                    if font.is_none() {
+                        self.record_failure(path, "outline font missing or invalid".into());
+                    }
                     arrived |= font.is_some();
                     self.outlines.insert(asset, font);
                 }
@@ -832,18 +835,26 @@ impl Pictures {
                     self.vectors.insert(asset, Some(vector));
                 }
                 Done::Image(asset, _, scale, _, true, image, failure) => {
-                    if let Some(reason) = failure {
-                        self.record_failure(path, reason);
-                    }
                     let g = image
                         .as_ref()
                         .and_then(|(img, _)| glyphs_at_scale(img, scale));
+                    if g.is_none() {
+                        self.record_failure(
+                            path,
+                            failure.unwrap_or_else(|| {
+                                "bitmap font missing or invalid glyph markers".into()
+                            }),
+                        );
+                    }
                     arrived |= g.is_some();
                     self.fonts.insert(asset, g);
                 }
                 Done::Image(asset, n, scale, target_size, false, image, failure) => {
-                    if let Some(reason) = failure {
-                        self.record_failure(path, reason);
+                    if image.is_none() {
+                        self.record_failure(
+                            path,
+                            failure.unwrap_or_else(|| "image missing or frame unavailable".into()),
+                        );
                     }
                     let sb = scale.to_bits();
                     if let Some((img, density)) = &image {
@@ -2480,6 +2491,8 @@ mod tests {
         );
         assert!(pictures.outline_font(AssetRef(1), "missing.ttf").is_none());
         assert_eq!(pictures.pending(), 0);
+        assert_eq!(pictures.failures().len(), 1);
+        assert!(pictures.failures().iter().any(|f| f.path == "missing.ttf"));
     }
 
     #[test]

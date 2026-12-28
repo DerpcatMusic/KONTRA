@@ -3517,7 +3517,7 @@ fn feedback_machine_per_voice_fx_connection_mode_modulators_and_extra_fx_work() 
             .any(|e| matches!(e.kind, ir::EffectKind::AutoWah(_)))
     );
 
-    // PER_VOICE carries Drive + XpanderFilter (even with DistortionType=1), and AnalogADSR + Macro ConnectionMode=1 + Drunk + ParametricLFO + VoiceModulator all wired!
+    // PER_VOICE carries Drive + XpanderFilter (even with DistortionType=1), and AnalogADSR + Macro ConnectionMode=1 + Drunk + ParametricLFO are wired. Voice indexing is reported separately.
     let g = &out.groups[0];
     assert!(matches!(
         g.inserts[0].as_ref().map(|e| &e.kind),
@@ -3534,9 +3534,14 @@ fn feedback_machine_per_voice_fx_connection_mode_modulators_and_extra_fx_work() 
             && matches!(m.route.source, ir::Source::Shaped(_))
     ));
     assert!(
-        g.mods
+        !g.mods
             .iter()
             .any(|m| m.route.source == ir::Source::Random { bipolar: false })
+    );
+    assert!(
+        out.diagnostics
+            .iter()
+            .any(|d| d.feature == "VoiceModulator requires a deterministic voice index")
     );
 }
 
@@ -4434,7 +4439,6 @@ fn w11_ignored_rs_honestly_reports_unread_attrs_and_accepts_wired_attrs() {
         "ignored VoiceModulator.NumSteps",
         "ignored Drunk.TriggerMode",
         "ignored MultiEnvelope.Smooth",
-        "ignored SamplePlayer.InterpolationMode",
     ] {
         assert!(
             feats.contains(&expected),
@@ -4442,6 +4446,7 @@ fn w11_ignored_rs_honestly_reports_unread_attrs_and_accepts_wired_attrs() {
         );
     }
     for forbidden in [
+        "ignored SamplePlayer.InterpolationMode",
         "ignored SamplePlayer.SampleStartMillisecond",
         "ignored Point.Sustain",
     ] {
@@ -4450,4 +4455,58 @@ fn w11_ignored_rs_honestly_reports_unread_attrs_and_accepts_wired_attrs() {
             "wired attr should not be ignored: {forbidden:?}, got {feats:?}"
         );
     }
+}
+
+#[test]
+fn sample_player_interpolation_and_script_leaves_are_consumed_in_context() {
+    for (value, expected) in [
+        ("0", Some(ir::Interpolation::Standard)),
+        ("1", Some(ir::Interpolation::High)),
+        ("2", Some(ir::Interpolation::Perfect)),
+        ("3", None),
+    ] {
+        let xml = format!(
+            r#"<Program><Scripts><ScriptProcessor>
+            <script>function onInit() end</script><state>return {{}}</state>
+            </ScriptProcessor></Scripts><Layers><Layer><Keygroups><Keygroup><Oscillators>
+            <SamplePlayer SamplePath="./a.wav" InterpolationMode="{value}"/>
+            </Oscillators></Keygroup></Keygroups></Layer></Layers></Program>"#
+        );
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        let out = translate(doc.root_element(), "Presets", &Stub, &|_| Vec::new()).unwrap();
+        assert_eq!(out.groups[0].interpolation(), expected);
+        assert!(!out.diagnostics.iter().any(|d| matches!(
+            d.feature.as_str(),
+            "ignored element script"
+                | "ignored element state"
+                | "ignored SamplePlayer.InterpolationMode"
+        )));
+        assert_eq!(
+            out.diagnostics
+                .iter()
+                .any(|d| d.feature == "unsupported SamplePlayer.InterpolationMode"),
+            expected.is_none()
+        );
+    }
+}
+
+#[test]
+fn sample_player_interpolation_prefers_the_enabled_slot() {
+    let xml = r#"<Program><Layers><Layer><Keygroups><Keygroup><Oscillators>
+        <SamplePlayer Bypass="1" SamplePath="./a.wav" InterpolationMode="1"/>
+        <SamplePlayer Bypass="0" SamplePath="./b.wav" InterpolationMode="2"/>
+        <SamplePlayer Bypass="1" SamplePath="./c.wav" InterpolationMode="1"/>
+        </Oscillators></Keygroup></Keygroups></Layer></Layers></Program>"#;
+    let doc = roxmltree::Document::parse(xml).unwrap();
+    let out = translate(doc.root_element(), "Presets", &Stub, &|_| Vec::new()).unwrap();
+    assert_eq!(
+        out.groups[0].interpolation(),
+        Some(ir::Interpolation::Perfect)
+    );
+    assert!(
+        out.diagnostics
+            .iter()
+            .any(|d| d.impact == ir::Impact::Latent
+                && d.feature == "bypassed sample player shares the keygroup interpolator")
+    );
 }

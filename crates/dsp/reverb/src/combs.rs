@@ -90,6 +90,21 @@ impl Combs {
             c.pre.set_len(if pre > self.pre_mask { 0 } else { pre });
         }
     }
+    pub fn reset(&mut self) {
+        self.w = 0;
+        self.input.reset();
+        for channel in &mut self.channels {
+            channel.pre.reset();
+            for (line, memory) in &mut channel.combs {
+                line.reset();
+                *memory = 0.0;
+            }
+            for line in &mut channel.allpasses {
+                line.reset();
+            }
+        }
+    }
+
     pub fn process(&mut self, io: &mut [[f32; 2]]) {
         let (feedback, keep, g) = (self.feedback, self.keep, self.gain);
         let one_minus_keep = 1.0 - keep;

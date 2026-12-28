@@ -1698,7 +1698,7 @@ mod window_tests {
                 &key,
                 Arc::new(kontra_stream::MemSource::new(fmt, bytes)),
                 frames,
-                &[0..frames],
+                std::slice::from_ref(&(0..frames)),
             )
             .unwrap();
         // Playback starts inside the loop (region.start = 1000, loop = 200..1100):

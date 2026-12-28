@@ -279,3 +279,15 @@ fn hadamard_simd_matches_f64_oracle_and_block_size_invariance() {
         );
     }
 }
+
+mod common;
+
+#[test]
+fn space_reset_clears_the_tail() {
+    for rate in [44_100, 192_000] {
+        common::check_reset(
+            kontra_dsp_reverb::Space::hadamard(law(1.0), settings(2.0), rate),
+            rate,
+        );
+    }
+}

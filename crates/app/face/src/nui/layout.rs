@@ -1274,6 +1274,7 @@ mod tests {
             styles: std::collections::HashMap::new(),
             picture: &picture,
             nui: Vec::new(),
+            tool: None,
         };
         lower(
             &page,
@@ -1325,6 +1326,7 @@ mod tests {
             styles: std::collections::HashMap::new(),
             picture: &picture,
             nui: Vec::new(),
+            tool: None,
         };
         let room = ui::Size {
             width: 228.,
@@ -1374,6 +1376,7 @@ mod tests {
                 styles: std::collections::HashMap::new(),
                 picture: &picture,
                 nui: Vec::new(),
+                tool: None,
             };
             let room = ui::Size {
                 width: 100.,
@@ -1432,6 +1435,7 @@ mod tests {
             styles: std::collections::HashMap::new(),
             picture: &picture,
             nui: Vec::new(),
+            tool: None,
         };
         lower(&shut, room, &mut bld);
         splice(&mut bld, 0, room, "p", Some(&opened));
@@ -1476,6 +1480,7 @@ mod tests {
             styles: std::collections::HashMap::new(),
             picture: &picture,
             nui: Vec::new(),
+            tool: None,
         };
         let room = ui::Size {
             width: 100.,
@@ -1521,6 +1526,7 @@ mod tests {
             styles: std::collections::HashMap::new(),
             picture: &picture,
             nui: Vec::new(),
+            tool: None,
         };
         let env = Env {
             font: 12.,
@@ -1585,6 +1591,7 @@ mod tests {
                 styles: std::collections::HashMap::new(),
                 picture: &picture,
                 nui: Vec::new(),
+                tool: None,
             };
             lower(
                 &img,
@@ -1664,6 +1671,7 @@ mod tests {
             styles: std::collections::HashMap::new(),
             picture: &picture,
             nui: Vec::new(),
+            tool: None,
         };
         let mut hidden_edit = ui::Widget::new(
             "@macro_name",
@@ -1724,6 +1732,7 @@ mod tests {
             styles: std::collections::HashMap::new(),
             picture: &picture,
             nui: Vec::new(),
+            tool: None,
         };
         let effect_arg = Prop::Table(vec![
             (
@@ -1830,6 +1839,7 @@ mod tests {
             styles: std::collections::HashMap::new(),
             picture: &picture,
             nui: Vec::new(),
+            tool: None,
         };
         let shadowed = node(
             "Rectangle",
@@ -1917,6 +1927,7 @@ mod tests {
             styles: std::collections::HashMap::new(),
             picture: &picture,
             nui: Vec::new(),
+            tool: None,
         };
         let mut img = node(
             "Image",
@@ -1992,6 +2003,7 @@ mod tests {
             styles: std::collections::HashMap::new(),
             picture: &picture,
             nui: Vec::new(),
+            tool: None,
         };
         let page = ui::Size {
             width: 300.,
@@ -2088,6 +2100,7 @@ mod tests {
             styles: std::collections::HashMap::new(),
             picture: &picture,
             nui: Vec::new(),
+            tool: None,
         };
         let room = ui::Size {
             width: 200.,
@@ -2135,6 +2148,7 @@ mod tests {
             styles: std::collections::HashMap::new(),
             picture: &picture,
             nui: Vec::new(),
+            tool: None,
         };
         let mut long_text = node("Text", Vec::new(), Vec::new());
         long_text.props = vec![(
@@ -2196,6 +2210,7 @@ mod tests {
             styles: std::collections::HashMap::new(),
             picture: &picture,
             nui: Vec::new(),
+            tool: None,
         };
 
         // 1. Circle primitive produces full-radius rounded rect shape using foreground_color.
@@ -2473,6 +2488,7 @@ mod tests {
             styles: std::collections::HashMap::new(),
             picture: &picture,
             nui: Vec::new(),
+            tool: None,
         };
         lower(
             &root,
@@ -2574,6 +2590,7 @@ mod tests {
             styles: std::collections::HashMap::new(),
             picture: &picture,
             nui: Vec::new(),
+            tool: None,
         };
         lower(
             &outer_wheel,

@@ -180,7 +180,7 @@ fn active_outputs_mask(routing: &BusRouting, total_channels: usize) -> u16 {
 }
 
 /// Host events one block takes; more in one block are dropped and counted.
-const EVENTS: usize = 4096;
+const EVENTS: usize = RackAudio::INPUT_EVENTS;
 
 /// Frames rendered at once, well inside the engine's look-ahead.
 const CHUNK: usize = 1024;
@@ -937,6 +937,9 @@ pub struct Shared {
     /// The audio thread caught a panic in the rack's render: the block went
     /// silent. The tick tells the player, once per fault.
     fault: AtomicBool,
+    /// Events refused since the last control-side report.
+    dropped_inputs: AtomicU64,
+    dropped_moves: AtomicU64,
     /// Piano-roll note names of the loaded single kit, and the host's
     /// notifier for when they change.
     host_names: host_notes::Channel,
@@ -2013,6 +2016,11 @@ impl BackgroundTask for Tick {
         let had_pending_restore = rack.has_pending_restore();
         let requests = coalesce_queued_requests(raw_requests, rack);
         let mut report = Vec::new();
+        let inputs = p.shared.dropped_inputs.swap(0, Ordering::Relaxed);
+        let moves = p.shared.dropped_moves.swap(0, Ordering::Relaxed);
+        if inputs != 0 || moves != 0 {
+            report.push(format!("Host event queues full. Dropped {inputs} input events and {moves} automation or transport changes."));
+        }
         if p.shared.fault.swap(false, Ordering::AcqRel) {
             report.push(
                 "the audio engine hit an internal error and a block was silenced; if it repeats, reload the project"
@@ -2495,7 +2503,7 @@ impl Plugin for Kontra {
             audio,
             park: Arc::clone(&p.shared.parked),
             activated: Arc::clone(&p.shared.activated),
-            input: Vec::with_capacity(EVENTS),
+            input: RackAudio::input_buffer(),
             chunk: Vec::with_capacity(EVENTS),
             moves: Vec::with_capacity(EVENTS),
             gain: db_to_linear(p.volume.value()),
@@ -2544,7 +2552,6 @@ impl Plugin for Kontra {
             &cx.bus_routing,
             b.num_output_channels(),
         ));
-        s.input.clear();
         s.moves.clear();
         audio.set_render_mode(if cx.process_mode.is_offline() {
             RenderMode::Offline
@@ -2561,36 +2568,48 @@ impl Plugin for Kontra {
             (t.time_sig_num, t.time_sig_den),
         );
         let max_off = frames.saturating_sub(1) as u32;
-        for e in events.lossless_iter() {
-            let e = match e {
-                LosslessEventRef::Typed(e) => e,
-                LosslessEventRef::Exact(x) => {
-                    if let Some(event) = input::exact(x) {
-                        if s.input.len() < s.input.capacity() {
-                            s.input.push((x.sample_offset().min(max_off), event));
+        let mut dropped_moves = 0;
+        let dropped_inputs = RackAudio::collect_input(&mut s.input, |push| {
+            for e in events.lossless_iter() {
+                let e = match e {
+                    LosslessEventRef::Typed(e) => e,
+                    LosslessEventRef::Exact(x) => {
+                        if let Some(event) = input::exact(x) {
+                            push(x.sample_offset().min(max_off), event);
+                            continue;
                         }
-                        continue;
+                        // Else its typed form, when the host gave one.
+                        let Some(e) = x.fallback() else { continue };
+                        e
                     }
-                    // Else its typed form, when the host gave one.
-                    let Some(e) = x.fallback() else { continue };
-                    e
+                };
+                let change = match e.body {
+                    EventBody::ParamChange { id, value } => {
+                        macros::index(id).map(|n| Change::Macro(n, value))
+                    }
+                    EventBody::Transport(t) => Some(Change::Transport(t)),
+                    _ => None,
+                };
+                if let Some(change) = change {
+                    if s.moves.len() < s.moves.capacity() {
+                        s.moves.push((e.sample_offset, change));
+                    } else {
+                        dropped_moves += 1;
+                    }
+                } else if let Some(event) = input::event(e) {
+                    push(e.sample_offset.min(max_off), event);
                 }
-            };
-            let change = match e.body {
-                EventBody::ParamChange { id, value } => {
-                    macros::index(id).map(|n| Change::Macro(n, value))
-                }
-                EventBody::Transport(t) => Some(Change::Transport(t)),
-                _ => None,
-            };
-            if let Some(change) = change {
-                if s.moves.len() < s.moves.capacity() {
-                    s.moves.push((e.sample_offset, change));
-                }
-            } else if let Some(event) = input::event(e)
-                && s.input.len() < s.input.capacity()
-            {
-                s.input.push((e.sample_offset.min(max_off), event));
+            }
+        });
+        if dropped_inputs != 0 || dropped_moves != 0 {
+            p.shared
+                .dropped_inputs
+                .fetch_add(dropped_inputs, Ordering::Relaxed);
+            p.shared
+                .dropped_moves
+                .fetch_add(dropped_moves, Ordering::Relaxed);
+            if let Some(tasks) = cx.tasks::<Tick>() {
+                tasks.spawn_coalescing(Tick);
             }
         }
         // Sample-rate-invariant ~6 ms master gain smoother (invariant to DAW block
@@ -3186,6 +3205,93 @@ mod headless_restore_tests {
             blocks_to_first_active_tick <= 12,
             "idle->active transition must wake within ~50 ms (<=12 blocks), took {blocks_to_first_active_tick}"
         );
+    }
+
+    #[test]
+    fn saturated_host_queues_count_drops_and_release_a_sustained_note() {
+        let dir = std::env::temp_dir().join(format!("kontra-overflow-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sfz = dir.join("tone.sfz");
+        std::fs::write(&sfz, "<region> sample=*sine key=60 ampeg_release=0.01").unwrap();
+        let params = KontraParams::default();
+        let mut dsp = <Kontra as Plugin>::activate(
+            &params,
+            &AudioConfig::new(RATE, BLOCK),
+            &InitContext::new(None),
+        )
+        .unwrap();
+        *params.saved.write().unwrap() = Saved::new(vec![SavedPart::new(
+            0,
+            sfz,
+            kontra_host::rack::Mix::DEFAULT,
+        )])
+        .write();
+        params.restore();
+        Tick.run(&params);
+        let cc = |at, cc, value| {
+            Event::new(
+                at,
+                EventBody::ControlChange {
+                    group: 0,
+                    channel: 0,
+                    cc,
+                    value,
+                },
+            )
+        };
+        let loud = block(&params, &mut dsp, &[cc(0, 64, 127), note_on(60)]);
+        assert!(loud.iter().any(|x| x.abs() > 0.05));
+
+        let mut events = EventList::with_capacity(2 * crate::EVENTS + 3);
+        for i in 0..crate::EVENTS {
+            events.try_push(cc(0, 1, (i % 128) as u8)).unwrap();
+        }
+        for _ in 0..=crate::EVENTS {
+            events
+                .try_push(Event::new(
+                    32,
+                    EventBody::ParamChange {
+                        id: crate::macros::FIRST,
+                        value: 0.25,
+                    },
+                ))
+                .unwrap();
+        }
+        events
+            .try_push(Event::new(
+                48,
+                EventBody::NoteOff {
+                    group: 0,
+                    channel: 0,
+                    note: 60,
+                    velocity: 0,
+                },
+            ))
+            .unwrap();
+        events.try_push(cc(64, 64, 0)).unwrap();
+        let mut left = [0.0; BLOCK];
+        let mut right = [0.0; BLOCK];
+        let mut outs: [&mut [f32]; 2] = [&mut left, &mut right];
+        let mut buf = AudioBuffer::from_slices_checked(&[], &mut outs, BLOCK);
+        let transport = TransportInfo::default();
+        let mut out = EventList::with_capacity(4);
+        let mut cx = ProcessContext::new(&transport, RATE, BLOCK, &mut out);
+        <Kontra as Plugin>::process(&mut dsp, &params, &mut buf, &events, &mut cx);
+        assert_eq!(params.shared.dropped_inputs.load(Ordering::Relaxed), 2);
+        assert_eq!(params.shared.dropped_moves.load(Ordering::Relaxed), 1);
+        assert!(matches!(
+            dsp.input[crate::EVENTS - 2],
+            (48, crate::Event::NoteOff(_))
+        ));
+        assert_eq!(
+            dsp.input.last(),
+            Some(&(64, crate::Event::midi1(0xb0, 64, 0)))
+        );
+        for _ in 0..16 {
+            block(&params, &mut dsp, &[]);
+        }
+        assert!(block(&params, &mut dsp, &[]).iter().all(|x| x.abs() < 1e-4));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

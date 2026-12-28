@@ -42,7 +42,7 @@ impl SampleCodec for NcwCodec {
         // block of 512 frames); a 64 KiB buffer read 1.8 GB more on a
         // 28,000-sample load than the heads it pinned.
         let buffered = io::BufReader::with_capacity(4 << 10, region.reader());
-        let reader = ncw::NcwReader::read(buffered).map_err(invalid)?;
+        let reader = ncw::NcwReader::read_with_len(buffered, region.len()).map_err(invalid)?;
         let header = reader.header.clone();
         let (rate, frames) = (header.sample_rate, u64::from(header.num_samples));
         let float = reader.sample_format == ncw::SampleFormat::Float;

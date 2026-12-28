@@ -348,6 +348,30 @@ impl Network {
         self.width = c[WIDTH];
         self.wet = c[WET];
     }
+    pub fn reset(&mut self) {
+        self.w = 0;
+        self.written = 0.0;
+        self.phasor = (1.0, 0.0);
+        self.shelf = [[0.0; 2]; 2];
+        self.cuts = [0.0; 2];
+        for delay in &mut self.pre {
+            delay.reset();
+        }
+        for line in &mut self.lines {
+            line.ring.reset();
+            line.v = 0.0;
+        }
+        for unit in self.units.iter_mut().flatten() {
+            unit.z = [0.0; 3];
+            for ring in &mut unit.rings {
+                ring.reset();
+            }
+        }
+        if let Some(pair) = &mut self.pair {
+            pair.reset();
+        }
+    }
+
     pub fn process(&mut self, io: &mut [[f32; 2]]) {
         self.written = 0.0;
         match self.pair.take() {
@@ -536,12 +560,19 @@ impl Network {
         }
         self.phasor = (c, s);
         let at = w0.wrapping_sub(self.inject_offset);
+        // Every line uses one of two shared phasors. The affine delay is
+        // monotone in swing, so only its extrema can widen the tap range.
+        let bounds = swing.each_ref().map(|wave| {
+            wave.iter()
+                .take(n)
+                .fold((1.0f32, -1.0f32), |(lo, hi), &x| (lo.min(x), hi.max(x)))
+        });
         let mut v = [[0f32; MAX]; 32];
         for (line, read) in self.lines.iter_mut().zip(v.iter_mut()) {
             let sw_arr = &swing[usize::from(line.sin)];
             let x_arr = &input[usize::from(line.right)];
             if line.inject == 0.0 {
-                read_line_simd(line, w0, n, sw_arr, read);
+                read_line_simd(line, w0, n, sw_arr, bounds[usize::from(line.sin)], read);
             } else {
                 let sw_margin = line.depth.abs() * 1.01 + 1.0;
                 let farthest = (line.base + sw_margin).ceil() + 1.0;
@@ -562,7 +593,7 @@ impl Network {
                         line.ring.add_at(at.wrapping_add(f), xv * line.inject);
                     }
                 } else {
-                    read_line_simd(line, w0, n, sw_arr, read);
+                    read_line_simd(line, w0, n, sw_arr, bounds[usize::from(line.sin)], read);
                     line.ring
                         .add_slice_at(at, x_arr.get(..n).unwrap_or_default(), line.inject);
                 }
@@ -708,26 +739,37 @@ fn copy_run_simd(buf: &[f32], at: usize, out: &mut [f32]) {
     head.copy_from_slice(from.get(..head.len()).unwrap_or_default());
     tail.copy_from_slice(wrapped.get(..tail.len()).unwrap_or_default());
 }
-fn read_line_simd(line: &Line, w0: usize, n: usize, swing: &[f32; 64], out: &mut [f32; 64]) {
+fn read_line_simd(
+    line: &Line,
+    w0: usize,
+    n: usize,
+    swing: &[f32; 64],
+    (lo, hi): (f32, f32),
+    out: &mut [f32; 64],
+) {
     let (depth, base, mask) = (line.depth, line.base, line.ring.reach());
     let buf = line.ring.as_slice();
     let d = swing.map(|s| s * depth + base);
+    let tap = |x: f32| ((x * depth + base) as i32).max(0);
+    let first = tap(lo);
+    if first == tap(hi) {
+        let at = w0.wrapping_sub(first as usize) & mask;
+        if let Some(pair) = at.checked_sub(1).and_then(|start| buf.get(start..))
+            && let (Some(a), Some(b)) = (
+                pair.get(1..).and_then(|s| s.first_chunk()),
+                pair.first_chunk(),
+            )
+        {
+            kontra_dsp_core::simd::reverb::network_lerp_span(&d, &[first; 64], a, b, out, n);
+            return;
+        }
+    }
     let i = d.map(|dv| (dv as i32).max(0));
     let (mut x0, mut x1) = ([0f32; 64], [0f32; 64]);
-    let held = i.get(..n).and_then(|s| s.split_first());
-    match held {
-        Some((&first, rest)) if rest.iter().all(|&iv| iv == first) => {
-            let at = w0.wrapping_sub(first as usize);
-            copy_run_simd(buf, at, x0.get_mut(..n).unwrap_or_default());
-            copy_run_simd(buf, at.wrapping_sub(1), x1.get_mut(..n).unwrap_or_default());
-        }
-        _ => {
-            for (f, ((a, b), &iv)) in x0.iter_mut().zip(&mut x1).zip(&i).take(n).enumerate() {
-                let at = w0.wrapping_add(f).wrapping_sub(iv as usize);
-                *a = buf.get(at & mask).copied().unwrap_or(0.0);
-                *b = buf.get(at.wrapping_sub(1) & mask).copied().unwrap_or(0.0);
-            }
-        }
+    for (f, ((a, b), &iv)) in x0.iter_mut().zip(&mut x1).zip(&i).take(n).enumerate() {
+        let at = w0.wrapping_add(f).wrapping_sub(iv as usize);
+        *a = buf.get(at & mask).copied().unwrap_or(0.0);
+        *b = buf.get(at.wrapping_sub(1) & mask).copied().unwrap_or(0.0);
     }
     kontra_dsp_core::simd::reverb::network_lerp_span(&d, &i, &x0, &x1, out, n);
 }
@@ -798,6 +840,54 @@ fn run_unit_simd(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn modulated_taps_match_scalar_across_ring_and_integer_crossings() {
+        let mut line = Line {
+            ring: DelayLine::exact_pow2(256),
+            base: 87.25,
+            depth: 0.0,
+            sin: false,
+            a: 0.0,
+            b: 0.0,
+            v: 0.0,
+            right: false,
+            inject: 0.0,
+        };
+        for i in 0..=line.ring.reach() {
+            line.ring.write_at(i, (0.71 * i as f32).sin() * 3.0);
+        }
+        let mut max_error = 0.0_f32;
+        for rate in [44_100, 48_000, 96_000, 192_000] {
+            for block in [1usize, 64, 128, 512] {
+                for depth in [0.0, 0.125, 17.3] {
+                    line.depth = depth;
+                    for start in (0..1024).step_by(block) {
+                        for w in (start..start + block).step_by(64) {
+                            let n = block.min(64);
+                            let swing = std::array::from_fn(|i| {
+                                (2.0 * PI * 137.0 * (w + i) as f64 / rate as f64).sin() as f32
+                            });
+                            let mut out = [0.0; 64];
+                            let bounds = swing
+                                .iter()
+                                .take(n)
+                                .fold((1.0f32, -1.0f32), |(lo, hi), &x| (lo.min(x), hi.max(x)));
+                            read_line_simd(&line, w, n, &swing, bounds, &mut out);
+                            for (f, (&sample, x)) in out.iter().zip(swing).take(n).enumerate() {
+                                let expected =
+                                    line.ring.read_linear_at(w + f, x * depth + line.base);
+                                assert!(sample.is_finite());
+                                max_error = max_error.max((sample - expected).abs());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!("tap max abs error {max_error:e}");
+        assert!(max_error <= 1e-5);
+    }
 
     #[test]
     fn network_activates_resampler_pair_at_88_2khz_and_176_4khz() {

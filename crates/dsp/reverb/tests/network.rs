@@ -417,3 +417,15 @@ fn network_speed() {
         ns * 0.512
     );
 }
+
+mod common;
+
+#[test]
+fn space_reset_clears_the_tail() {
+    for rate in [44_100, 192_000] {
+        common::check_reset(
+            kontra_dsp_reverb::Space::network(law(), settings(0.5), rate),
+            rate,
+        );
+    }
+}

@@ -1920,6 +1920,14 @@ impl Voice {
                         let (w, ended) = self.env.fill_levels(lv);
                         alive &= !ended;
                         (w, self.fade.level() * self.lagged_product())
+                    } else if self.fade.settled() && !self.fade.ended() {
+                        let (w, ended) = self.env.fill_ticks(lv);
+                        alive &= !ended;
+                        let fade = self.fade.level();
+                        for level in lv.iter_mut().take(w) {
+                            *level = *level * fade * self.tick_lags();
+                        }
+                        (w, 1.0)
                     } else {
                         let mut w = 0usize;
                         for level in lv.iter_mut() {

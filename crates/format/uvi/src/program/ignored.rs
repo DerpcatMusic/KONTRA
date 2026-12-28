@@ -41,7 +41,7 @@ HarmonicResonators: BandEnable5 BandEnable6 KeyTracking
 Program: Bypass Gain Pan Polyphony Streaming TransposeOctaves TransposeSemiTones
 Layer: Bypass BypassInsertFX CustomPolyphony Gain GlideMode GlideTime LowKey HighKey LowVelocity HighVelocity Mute NotePolyphony NumVoices NumVoicesPerNote Pan PlayMode Polyphony PortamentoCurve PortamentoMode PortamentoTime Solo VelocityCurve
 Keygroup: Bypass CoarseTune ExclusiveGroup FadeCurve FadeIn FadeOut FineTune Gain HighKey HighKeyFade HighVelocity HighVelocityFade LowKey LowKeyFade LowVelocity LowVelocityFade Mute Pan ReleaseTrigger TriggerMode TriggerRule TriggerSync
-SamplePlayer: BaseNote Bypass CoarseTune FineTune Gain LoopCrossfade LoopEnd LoopMode LoopStart NoteTracking Pan Pitch Reverse SampleEnd SamplePath SampleStart SampleStartMillisecond UseLoop
+SamplePlayer: BaseNote Bypass CoarseTune FineTune Gain InterpolationMode LoopCrossfade LoopEnd LoopMode LoopStart NoteTracking Pan Pitch Reverse SampleEnd SamplePath SampleStart SampleStartMillisecond UseLoop
 PlaybackOptions: CrossFade End LinkLoopStart LoopEnd LoopMode LoopStart PlayDirection PlayRelease Start Stop
 Loop: End Start Type
 CrossFade: Length
@@ -185,9 +185,10 @@ pub(crate) fn report_element(node: Node, notes: &mut Notes) {
 pub(super) fn report(program: Node, notes: &mut Notes) {
     for node in program.descendants().filter(Node::is_element) {
         let tag = node.tag_name().name();
-        let listed = node
-            .parent()
-            .is_some_and(|p| has_word(CONTAINERS, p.tag_name().name()));
+        let listed = node.parent().is_some_and(|p| {
+            has_word(CONTAINERS, p.tag_name().name())
+                || (p.has_tag_name("ScriptProcessor") && matches!(tag, "script" | "state"))
+        });
         if !node.children().any(|c| c.is_element()) && !listed && !is_known_tag(tag) {
             notes.ignored(
                 &format!("element {tag}"),
