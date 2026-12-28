@@ -44,14 +44,28 @@ enum PartHeaderCtxAction {
 /// offering `Open File Location` (when `part.file_path` is known) plus part actions.
 pub(super) fn header_context_menu(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> Option<El> {
     for n in 0..app.parts.len() {
-        let hit = [
+        let slot = super::selection::slot_id_of(&app.parts, n);
+        let mut hit = [
             format!("part-{n}-band"),
             format!("part-{n}-fold"),
             format!("part-{n}-preset"),
             format!("part-{n}-more"),
+            format!("part-{n}-tab-Face"),
+            format!("part-{n}-tab-Play"),
+            format!("part-{n}-strip-views"),
+            format!("part-{n}-strip-edits"),
+            format!("ed-{n}-undo"),
+            format!("ed-{n}-redo"),
+            format!("ed-{n}-ab"),
+            format!("ed-{n}-save-delta"),
+            format!("parts-row-{slot}"),
+            format!("parts-row-{slot}-pick"),
         ]
         .iter()
         .any(|id| ui.clicked_with(id.as_str(), Button::Secondary));
+        if !hit {
+            hit = (0..8).any(|i| ui.clicked_with(format!("ed-{n}-tabs:{i}"), Button::Secondary));
+        }
         if hit {
             let pos = ui
                 .last_pointer()
@@ -86,7 +100,18 @@ pub(super) fn header_context_menu(ui: &mut Ui, app: &mut App, out: &mut Vec<Acti
         ));
         rows.push(separator());
     }
-    rows.push(item("Duplicate", PartHeaderCtxAction::Duplicate(part_idx)));
+    let rack_full = app.parts.len() >= kontra_protocol::MAX_PARTS;
+    rows.push(
+        item(
+            if rack_full {
+                "Duplicate (rack full)"
+            } else {
+                "Duplicate"
+            },
+            PartHeaderCtxAction::Duplicate(part_idx),
+        )
+        .disabled(rack_full),
+    );
     rows.push(item("Solo", PartHeaderCtxAction::Solo(part_idx, !p.solo)).toggle(p.solo));
     rows.push(item("Mute", PartHeaderCtxAction::Mute(part_idx, !p.mute)).toggle(p.mute));
     if !app.single {
@@ -237,7 +262,15 @@ impl Stage {
     pub(super) fn shows(self, p: &Part) -> bool {
         match self {
             Self::Face => p.face.is_some(),
-            Self::Play => !p.sounds.is_empty() || !p.articulations.is_empty() || !p.info.is_empty(),
+            Self::Play => {
+                !p.macros.is_empty()
+                    || !p.sounds.is_empty()
+                    || !p.articulations.is_empty()
+                    || !p.info.is_empty()
+                    || p.zone_count > 0
+                    || p.key_range.is_some()
+                    || p.editor.as_ref().is_some_and(|e| !e.macros.is_empty())
+            }
             Self::Edit => true,
         }
     }
@@ -1275,27 +1308,41 @@ pub(super) fn articulations(
         t,
         format!("part-{n}-keys"),
         SwitchKind::Plain,
-        "Keys",
+        "Show notes",
         &mut show_keys,
         true,
     );
     if keys.changed {
         v.keys_hidden = !show_keys;
     }
-    let head = ui::head(
-        t,
-        Plane::Panel,
+    let playable = p.articulations_playable || p.articulations.iter().any(|(_, key)| key.is_some());
+    let head_lead = if playable {
         strip_nowrap(
             t,
             [
                 ui::text(t, "Keyswitches", TextSize::Caption, TextTone::Secondary),
                 ui::num(t, p.articulations.len().to_string(), "0"),
             ],
-        ),
-        keys.el.tip("Show keyswitch notes"),
+        )
+    } else {
+        strip_nowrap(
+            t,
+            [
+                ui::text(t, "Articulations", TextSize::Caption, TextTone::Secondary),
+                ui::text(t, "Filter only", TextSize::Caption, TextTone::Secondary),
+            ],
+        )
+    };
+    let head = ui::head(
+        t,
+        Plane::Panel,
+        head_lead,
+        keys.el.tip("Show keyswitch note labels"),
     );
 
-    drag_articulations(ui, p, n, v, out);
+    if playable {
+        drag_articulations(ui, p, n, v, out);
+    }
     let mut picked = None;
     let mut rows: Vec<El> = Vec::new();
     let mut menus: Vec<El> = Vec::new();
@@ -1310,21 +1357,9 @@ pub(super) fn articulations(
         }
         let grip = grip_id(n, name);
         let more_id = format!("{id}-more");
-        let mut open = v.menu.as_deref() == Some(more_id.as_str());
-        let more = ui::press(
-            ui,
-            t,
-            more_id.clone(),
-            Some(Icon::More),
-            if open { "" } else { "More" },
-            PressTone::Quiet,
-        );
-        if more.changed {
-            open = !open;
-            v.menu = open.then(|| more_id.clone());
-        }
+        let mut open = playable && v.menu.as_deref() == Some(more_id.as_str());
         let mut end_items: Vec<El> = Vec::new();
-        if a == p.default_articulation {
+        if playable && a == p.default_articulation {
             end_items
                 .push(ui::text(t, "Default", TextSize::Caption, TextTone::Secondary).shrink(0));
         }
@@ -1333,37 +1368,69 @@ pub(super) fn articulations(
         {
             end_items.push(ui::num(t, note_name(*ks), "C#-2"));
         }
-        end_items.push(more.el);
-        if open {
-            let (menu_el, chosen) = action_menu_at(
+        if playable {
+            let more = ui::press(
                 ui,
-                &ui::menu(t),
-                &more_id,
-                MenuPlace::default(),
-                &mut open,
-                vec![item("Make default", ())],
+                t,
+                more_id.clone(),
+                Some(Icon::More),
+                if open { "" } else { "More" },
+                PressTone::Quiet,
             );
-            if chosen.is_some() {
-                p.default_articulation = a;
-                out.push(Action::DefaultArticulation(n, a));
+            if more.changed {
+                open = !open;
+                v.menu = open.then(|| more_id.clone());
             }
-            if !open {
-                v.menu = None;
+            end_items.push(more.el);
+            if open {
+                let (menu_el, chosen) = action_menu_at(
+                    ui,
+                    &ui::menu(t),
+                    &more_id,
+                    MenuPlace::default(),
+                    &mut open,
+                    vec![item("Make default", ())],
+                );
+                if chosen.is_some() {
+                    p.default_articulation = a;
+                    out.push(Action::DefaultArticulation(n, a));
+                }
+                if !open {
+                    v.menu = None;
+                }
+                menus.push(ui::frame_menu(t, menu_el));
             }
-            menus.push(ui::frame_menu(t, menu_el));
         }
 
-        let grip_el = stack![s2_glyph(t, S2Icon::DragHandle, t.tone(Tone::Dim), TEXT).centered()]
-            .size(CONTROL, CONTROL)
-            .shrink(0)
-            .cursor(Cursor::Grab)
-            .tip("Drag to reorder")
-            .id(grip);
-        let lead = strip_nowrap(
-            t,
-            [
-                grip_el,
-                ui::text(
+        let lead = if playable {
+            let grip_el =
+                stack![s2_glyph(t, S2Icon::DragHandle, t.tone(Tone::Dim), TEXT).centered()]
+                    .size(CONTROL, CONTROL)
+                    .shrink(0)
+                    .cursor(Cursor::Grab)
+                    .tip("Drag to reorder")
+                    .id(grip);
+            strip_nowrap(
+                t,
+                [
+                    grip_el,
+                    ui::text(
+                        t,
+                        name.as_str(),
+                        TextSize::Body,
+                        if selected {
+                            TextTone::Primary
+                        } else {
+                            TextTone::Secondary
+                        },
+                    )
+                    .tip(name.clone()),
+                ],
+            )
+        } else {
+            strip_nowrap(
+                t,
+                [ui::text(
                     t,
                     name.as_str(),
                     TextSize::Body,
@@ -1373,9 +1440,9 @@ pub(super) fn articulations(
                         TextTone::Secondary
                     },
                 )
-                .tip(name.clone()),
-            ],
-        )
+                .tip(name.clone())],
+            )
+        }
         .flex(1.0)
         .min_w(0);
         let row_el = ui::item(
@@ -1391,7 +1458,9 @@ pub(super) fn articulations(
     }
     if let Some(a) = picked {
         p.articulation = a;
-        out.push(Action::Articulation(n, a));
+        if playable {
+            out.push(Action::Articulation(n, a));
+        }
     }
 
     let list = col(rows)

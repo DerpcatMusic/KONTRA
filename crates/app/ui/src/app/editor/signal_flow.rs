@@ -20,7 +20,7 @@ use kontra_protocol::edit::{
 };
 use morf::geometry::{Point, Rect as GeomRect};
 use morf::prelude::*;
-use morf_kit::container::{block_of, group, strip, strip_nowrap};
+use morf_kit::container::{group, strip, strip_nowrap};
 use morf_kit::{Face, ScalarValue, Taper, Tokens, Tone, Type, Value, dot, label};
 use morf_kit_controls::{SignalGlyph, signal_glyph};
 use morf_kit_curve::{CurveConstraints, CurveModel, Knot, PointSpec, SegmentMode};
@@ -31,14 +31,12 @@ use super::super::mixer::strip::{
     PanSlot, SmSlot, StripSpec, fx_summary, output_label, render_channel_strip,
 };
 use super::bus_rows;
-use super::fx_chain;
-use super::mod_dock;
 use super::mod_link::{self, LinkCx, SourceFace};
 use super::mod_reach;
 use super::modulation::{LFO_SHAPES, is_shapeless, lfo_curve_value, lfo_value, random_sample};
 use super::widgets::{
     WorkbenchTab, WorkbenchUiState, bus_color, drag_tx_id, emit_edit, format_pan, hash_val,
-    is_spoken, leading_number, mod_ring_for_target, selected_group, shown_scale, source_color,
+    is_spoken, leading_number, mod_ring_for_target, resolve_group, shown_scale, source_color,
     strongest_mod_route, target_groups,
 };
 
@@ -159,11 +157,9 @@ const DEFAULT_SETUP_EFFECTS: &[EffectKind<'static>] = &[
     },
 ];
 
-/// Local view toggles for Setup kept in `ui.local`.
+/// Local view toggles for Sound kept in `ui.local`.
 #[derive(Default)]
 struct SetupLocalState {
-    /// Expands the full `mod_dock::view` inside a bounded scroll viewport.
-    full_mod_dock_open: bool,
     /// Anchor ID for the currently open `ui::effect_picker` (`+ Add` or a module's `Replace`).
     picker_anchor: String,
 }
@@ -248,10 +244,8 @@ pub(super) fn view(
         } => Some(bus),
         _ => None,
     };
-    let active_group = selected_group(selection).and_then(|grp| {
-        let here = snap.groups.iter().find(|g| g.index == grp);
-        here.or_else(|| snap.groups.first())
-    });
+    let active_group = resolve_group(snap, selection, state)
+        .and_then(|grp| snap.groups.iter().find(|g| g.index == grp));
 
     let mut bands = vec![path_line(
         ui,
@@ -274,18 +268,48 @@ pub(super) fn view(
         return ui::region(t, Plane::Stage, group(t, bands).pad(SPACE)).w(Len::Pct(100.0));
     }
     let Some(g) = active_group else {
-        bands.push(ui::section(
-            t,
-            "Signal Flow",
-            row([]),
-            row![ui::text(
+        if snap.groups.is_empty() {
+            bands.push(ui::section(
                 t,
-                "No groups in this instrument",
-                TextSize::Caption,
-                TextTone::Secondary,
-            )]
-            .pad(SPACE),
-        ));
+                "Sound",
+                row([]),
+                row![ui::text(
+                    t,
+                    "No groups in this instrument",
+                    TextSize::Caption,
+                    TextTone::Secondary,
+                )]
+                .pad(SPACE),
+            ));
+        } else {
+            let mut choices: Vec<El> = Vec::with_capacity(snap.groups.len());
+            for grp in &snap.groups {
+                let pick = ui::press(
+                    ui,
+                    t,
+                    format!("ed-{part}-sf-pick-grp-{}", grp.index),
+                    None,
+                    &grp.name,
+                    PressTone::Quiet,
+                );
+                if pick.changed {
+                    selection.scope = EditScope::Group {
+                        part: part_u8,
+                        group: grp.index,
+                    };
+                    selection.active_rack = EditorRack::Group(grp.index);
+                    state.last_valid_group = Some(grp.index);
+                    state.explicit_root = false;
+                }
+                choices.push(pick.el);
+            }
+            bands.push(ui::section(
+                t,
+                "Select a group to edit",
+                row([]),
+                strip(t, choices).pad(SPACE),
+            ));
+        }
         return ui::region(t, Plane::Stage, group(t, bands).pad(SPACE)).w(Len::Pct(100.0));
     };
 
@@ -327,10 +351,8 @@ pub(super) fn view(
     .shrink(0);
     bands.push(top_flow);
 
-    // Bottom Band: MODULATORS (draggable source handles, LFO cards, routes, and expandable mod_dock)
-    bands.push(modulators_band(
-        ui, t, link_cx, g, selection, state, &mut local, out,
-    ));
+    // Bottom Band: MODULATORS (draggable source handles, compact LFO cards, routes — no nested Full Dock)
+    bands.push(modulators_band(ui, t, link_cx, g, selection, state, out));
 
     *ui.local::<SetupLocalState>(local_id.as_str()) = local;
 
@@ -1145,27 +1167,19 @@ fn group_fx_stage(
     let occupied: BTreeSet<u8> = existing.iter().map(|e| e.slot).collect();
     let next_free_slot: Option<u8> = (0..MAX_GROUP_FX_SLOTS).find(|s| !occupied.contains(s));
 
-    let reorder = ui::switch(
-        ui,
-        t,
-        format!("ed-{part}-sf-fx-reorder"),
-        SwitchKind::Plain,
-        "Move",
-        &mut state.setup_fx_reorder_mode,
-        true,
-    );
     let rack = ui::press(
         ui,
         t,
         format!("ed-{part}-sf-fx-open-rack"),
         None,
-        "Rack",
+        "Mix FX",
         PressTone::Quiet,
     );
     if rack.changed {
         selection.active_rack = rack_kind;
+        selection.scope = scope;
         selection.pillar = EditorPillar::Processing;
-        state.sub_tab = WorkbenchTab::FxBuses;
+        state.sub_tab = WorkbenchTab::MixInspector;
         state.last_pillar = EditorPillar::Processing;
     }
 
@@ -1196,25 +1210,7 @@ fn group_fx_stage(
             ))
     };
 
-    let head_end = ui::across(t, [reorder.el, rack.el, add_el]);
-
-    // Optional slot-reorder mode reuses `fx_chain::group_fx_strip`.
-    if state.setup_fx_reorder_mode {
-        let strip = fx_chain::group_fx_strip(
-            ui,
-            t,
-            snap,
-            part,
-            g.index,
-            &mut selection.group_fx_slot,
-            state,
-            out,
-        );
-        return (
-            ui::section(t, "Group FX", head_end, strip),
-            row([]).overlay(),
-        );
-    }
+    let head_end = ui::across(t, [rack.el, add_el]);
 
     let id_prefix = format!("ed-{part}-sf-grpfx-{}", g.index);
     let mut modules: Vec<El> = Vec::with_capacity(existing.len());
@@ -1629,7 +1625,6 @@ fn modulators_band(
     g: &EditorGroup,
     selection: &mut EditorSelection,
     state: &mut WorkbenchUiState,
-    local: &mut SetupLocalState,
     out: &mut Vec<Action>,
 ) -> El {
     let part = cx.part;
@@ -1659,15 +1654,19 @@ fn modulators_band(
         }
     }
 
-    let dock_toggle = ui::switch(
+    let open_mod = ui::press(
         ui,
         t,
-        format!("ed-{part}-sf-mod-dock-toggle"),
-        SwitchKind::Plain,
-        "Full Dock",
-        &mut local.full_mod_dock_open,
-        true,
+        format!("ed-{part}-sf-open-mod"),
+        None,
+        "Mod",
+        PressTone::Quiet,
     );
+    if open_mod.changed {
+        selection.pillar = EditorPillar::Modulation;
+        state.sub_tab = WorkbenchTab::Mod;
+        state.last_pillar = EditorPillar::Modulation;
+    }
 
     let route_count = snap
         .mod_routes
@@ -1689,7 +1688,7 @@ fn modulators_band(
                 TextSize::Caption,
                 TextTone::Secondary,
             ),
-            ui::across(t, [add_lfo.el, dock_toggle.el]),
+            ui::across(t, [add_lfo.el, open_mod.el]),
         ],
     );
 
@@ -1907,15 +1906,6 @@ fn modulators_band(
     }
     if !route_bars.is_empty() {
         sections.push(ui::fields(t, CONTROL * 9.0, route_bars));
-    }
-
-    // Expandable full `mod_dock::view` inside a bounded scroll viewport (auto-adopts W12-3!)
-    if local.full_mod_dock_open {
-        let dock_el = mod_dock::view(ui, t, snap, part, selection, state, out)
-            .max_h(CONTROL * 14.0)
-            .scroll_y()
-            .id(format!("ed-{part}-sf-mod-dock-scroll"));
-        sections.push(block_of(t, [dock_el]).align(Align::Stretch));
     }
 
     ui::section(t, "Modulators", header_end, ui::down(t, sections))

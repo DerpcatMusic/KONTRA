@@ -142,6 +142,64 @@ fn distinct(crumbs: &mut Vec<String>) {
     }
 }
 
+const KNOWN_PATCH_EXTS: &[&str] = &[
+    "nki",
+    "nkm",
+    "nkb",
+    "nksn",
+    "uvip",
+    "uvim",
+    "m5p",
+    "sfz",
+    "sf2",
+    "sf3",
+    "sf2p",
+    "dspreset",
+    "h2drumkit",
+    "kontra",
+    "s20",
+    "sd3p",
+    "s3p",
+    "s3m",
+    "ezd",
+    "ezp",
+    "acpf",
+    "aspreset",
+    "amp",
+    "ascf",
+    "cf",
+    "wav",
+    "flac",
+    "aif",
+    "aiff",
+    "ogg",
+];
+
+/// Strips redundant preset/sample file extensions (and Ample `_DBConfig` suffixes)
+/// so search normalization, hit counts, and visible patch rows use the exact same
+/// human patch name.
+pub(super) fn clean_name(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .rsplit_once('.')
+        .and_then(|(stem, ext)| {
+            (!stem.is_empty()
+                && KNOWN_PATCH_EXTS
+                    .iter()
+                    .any(|&e| ext.eq_ignore_ascii_case(e)))
+            .then_some(stem)
+        })
+        .unwrap_or(trimmed);
+    let lower = stripped.to_ascii_lowercase();
+    if let Some(pos) = lower.strip_suffix("_dbconfig")
+        && !pos.is_empty()
+    {
+        stripped.get(..pos.len()).unwrap_or(stripped)
+    } else {
+        stripped
+    }
+}
+
 /// A preset's name alone, as a list of several libraries' shows it: its
 /// file name without its library's name in front.
 pub(super) fn name<'a>(library_name: &str, path: &'a str) -> &'a str {

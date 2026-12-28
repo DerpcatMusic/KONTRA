@@ -14,7 +14,7 @@ use kontra_design::icons::{Icon, glyph};
 use kontra_design::ui::{self, ParamKind, Plane, PressTone, SwitchKind, TextSize, TextTone};
 use kontra_design::{CONTROL, MICRO, SPACE, TIGHT, a11y_button};
 use kontra_protocol::edit::{
-    EditOp, EditorEnvelope, EditorLfo, EditorModRoute, EditorSelection, EditorSnapshot,
+    EditOp, EditorEnvelope, EditorLfo, EditorMacro, EditorModRoute, EditorSelection, EditorSnapshot,
 };
 use morf::prelude::*;
 use morf_kit::container::{cells, strip_nowrap};
@@ -24,6 +24,7 @@ use morf_kit_data::{ResponsePlotCanvas, guide_line};
 use morf_kit_overlay::{MenuItem, MenuPlace, action_menu_at, heading, item, separator};
 
 use super::super::Action;
+use super::macros_ui;
 use super::mod_link::{self, LinkCx, MAX_MOD_LFOS, SourceFace};
 use super::modulation::{
     CURVE_WASH, LFO_CURVE_PRESETS, LFO_MODE_LABELS, MOD_SOURCES, PLOT_STEPS, RANDOM,
@@ -34,7 +35,7 @@ use super::modulation::{
     typed,
 };
 use super::widgets::{
-    LfoCurveState, ModSelection, WorkbenchUiState, drag_tx_id, emit_edit, hash_val, selected_group,
+    LfoCurveState, ModSelection, WorkbenchUiState, drag_tx_id, emit_edit, hash_val, resolve_group,
     source_color, target_groups,
 };
 
@@ -95,8 +96,8 @@ impl<'a> DockCtx<'a> {
     }
 }
 
-/// Entry point mounted by Setup (Wave 12 lane W12-1) and reusable standalone.
-/// Signature is kept 100% intact for cross-lane compatibility.
+/// Reusable standalone view of the Modulator Dock + Selected Editor.
+#[allow(dead_code)]
 pub(super) fn view(
     ui: &mut Ui,
     t: &Tokens,
@@ -106,7 +107,7 @@ pub(super) fn view(
     state: &mut WorkbenchUiState,
     out: &mut Vec<Action>,
 ) -> El {
-    let Some(grp) = selected_group(selection) else {
+    let Some(grp) = resolve_group(snap, selection, state) else {
         return row![ui::text(
             t,
             "Select a group",
@@ -250,7 +251,7 @@ fn lfo_thumb_points(lfo: &EditorLfo, state: &WorkbenchUiState, grp: usize) -> Ve
     model_points(&model, THUMB_STEPS)
 }
 
-/// Zone 1: Compact Live-Thumbnail Modulator Dock (LFO tiles + Amp Env tile + Played/Macro strip).
+/// Zone 1: Single grouped horizontal Modulator Navigator (LFOs & Env | Played | Macros).
 fn dock_band(
     ui: &mut Ui,
     t: &Tokens,
@@ -263,10 +264,9 @@ fn dock_band(
     let active = active_source_name(cx, state);
     let link_cx = cx.link_cx();
 
-    // Header row: title + live drag hint / LFO count + [+ LFO] button on Plane::Panel.
-    state.mod_drag_source = state.mod_link.held_source().map(str::to_owned);
+    // Header row: title + live drag hint / LFO count + [+ LFO] & [+ Macro] on Plane::Panel.
     let lfo_count = cx.lfos.len().min(MAX_MOD_LFOS);
-    let hint = if let Some(held) = state.mod_drag_source.as_deref() {
+    let hint = if let Some(held) = state.mod_link.held_source() {
         ui::text(
             t,
             format!("{held}: drag to any highlighted parameter"),
@@ -296,6 +296,31 @@ fn dock_band(
     } else {
         add_btn.el.opacity(0.4).tip("Maximum 16 LFOs per group")
     };
+
+    let add_macro = ui::press(
+        ui,
+        t,
+        format!("ed-{part}-mod-macro-add"),
+        None,
+        "+ Macro",
+        PressTone::Quiet,
+    );
+    if add_macro.changed {
+        let next_idx = cx.snap.macros.len();
+        let name = format!("Macro {}", next_idx + 1);
+        state.selected_mod = ModSelection::Source(name.clone());
+        state.macro_selected = next_idx;
+        emit_edit(
+            out,
+            part,
+            0,
+            EditOp::AddMacro {
+                name,
+                default_value: 0.5,
+            },
+        );
+    }
+
     let header = ui::head(
         t,
         Plane::Panel,
@@ -306,11 +331,11 @@ fn dock_band(
                 hint,
             ],
         ),
-        add_el,
+        strip_nowrap(t, [add_el, add_macro.el]).align(Align::Center),
     );
 
-    // Tile strip: every active LFO (1..=16) + Amp Env (plus any extra Envelope N from routes).
-    let mut tiles: Vec<El> = Vec::with_capacity(lfo_count + 2);
+    // Unified horizontal navigator: LFOs & Env tiles | Played chips (2-row cluster) | Macro chips.
+    let mut nav_items: Vec<El> = Vec::with_capacity(lfo_count + 6);
     for (at, lfo) in cx.lfos.iter().take(MAX_MOD_LFOS).enumerate() {
         let name = format!("LFO {}", at + 1);
         let selected = active.eq_ignore_ascii_case(&name);
@@ -332,7 +357,7 @@ fn dock_band(
             (&handle_id(part, &name), &name),
             SourceFace::Plus,
         );
-        tiles.push(mod_tile(t, &tile_id, &name, ink, selected, grip, preview));
+        nav_items.push(mod_tile(t, &tile_id, &name, ink, selected, grip, preview));
     }
 
     // Amp Envelope tile (always present).
@@ -362,67 +387,84 @@ fn dock_band(
             (&handle_id(part, name), name),
             SourceFace::Plus,
         );
-        tiles.push(mod_tile(t, &tile_id, name, ink, selected, grip, preview));
+        nav_items.push(mod_tile(t, &tile_id, name, ink, selected, grip, preview));
     }
 
-    let tile_strip = ui::region(
+    // Group 2: Played Sources packed in a compact 2-row cluster aligned to `TILE_H`.
+    let played_names = played_sources(cx.routes);
+    if !played_names.is_empty() {
+        let mut played_chips: Vec<El> = Vec::with_capacity(played_names.len());
+        for name in played_names {
+            let selected = active.eq_ignore_ascii_case(&name);
+            let chip_id = format!("ed-{part}-mod-chip-{name}");
+            if activated(ui, &chip_id) {
+                state.selected_mod = ModSelection::Source(name.clone());
+            }
+            let grip = mod_link::source(
+                ui,
+                t,
+                link_cx,
+                (&handle_id(part, &name), &name),
+                SourceFace::Plus,
+            );
+            played_chips.push(played_chip(t, &chip_id, &name, selected, grip));
+        }
+        nav_items.push(chip_group_cluster(t, "Played", played_chips));
+    }
+
+    // Group 3: Macros packed in a compact 2-row cluster aligned to `TILE_H`.
+    if !cx.snap.macros.is_empty() {
+        let mut macro_chips: Vec<El> = Vec::with_capacity(cx.snap.macros.len());
+        for m in &cx.snap.macros {
+            let label = if m.name.trim().is_empty() {
+                format!("Macro {}", m.index + 1)
+            } else {
+                format!("Macro {}: {}", m.index + 1, m.name)
+            };
+            let key = format!("Macro {}", m.index + 1);
+            let selected = active.eq_ignore_ascii_case(&key);
+            let chip_id = format!("ed-{part}-mod-chip-macro-{}", m.index);
+            if activated(ui, &chip_id) {
+                state.selected_mod = ModSelection::Source(key.clone());
+                state.macro_selected = m.index;
+            }
+            let val_badge = ui::num(t, format!("{:.0}%", m.value * 100.0), "100%");
+            macro_chips.push(played_chip(t, &chip_id, &label, selected, val_badge));
+        }
+        nav_items.push(chip_group_cluster(t, "Macros", macro_chips));
+    }
+
+    let nav_strip = ui::region(
         t,
         Plane::Panel,
-        cells(t, tiles)
+        cells(t, nav_items)
+            .align(Align::Stretch)
             .pad((SPACE, TIGHT))
             .scroll_x()
             .id(format!("ed-{part}-mod-dock-scroll")),
     )
     .shrink(0);
 
-    // Performance / Played Sources & Macros compact horizontal strip.
-    let mut source_chips: Vec<El> = Vec::new();
-    for name in played_sources(cx.routes) {
-        let selected = active.eq_ignore_ascii_case(&name);
-        let chip_id = format!("ed-{part}-mod-chip-{name}");
-        if activated(ui, &chip_id) {
-            state.selected_mod = ModSelection::Source(name.clone());
-        }
-        let grip = mod_link::source(
-            ui,
-            t,
-            link_cx,
-            (&handle_id(part, &name), &name),
-            SourceFace::Plus,
-        );
-        source_chips.push(played_chip(t, &chip_id, &name, selected, grip));
-    }
-    for m in &cx.snap.macros {
-        let label = if m.name.trim().is_empty() {
-            format!("Macro {}", m.index + 1)
-        } else {
-            format!("Macro {}: {}", m.index + 1, m.name)
-        };
-        let key = format!("Macro {}", m.index + 1);
-        let selected = active.eq_ignore_ascii_case(&key);
-        let chip_id = format!("ed-{part}-mod-chip-macro-{}", m.index);
-        if activated(ui, &chip_id) {
-            state.selected_mod = ModSelection::Source(key.clone());
-        }
-        let val_badge = ui::num(t, format!("{:.0}%", m.value * 100.0), "100%");
-        source_chips.push(played_chip(t, &chip_id, &label, selected, val_badge));
-    }
-    let played_strip = ui::region(
-        t,
-        Plane::Panel,
-        cells(t, source_chips)
-            .pad((SPACE, TIGHT))
-            .scroll_x()
-            .id(format!("ed-{part}-mod-played-scroll")),
-    )
-    .shrink(0);
+    ui::region(t, Plane::Panel, ui::down(t, [header, nav_strip])).shrink(0)
+}
 
-    ui::region(
-        t,
-        Plane::Panel,
-        ui::down(t, [header, tile_strip, played_strip]),
-    )
-    .shrink(0)
+/// Packs compact chips into a two-row cluster matching `TILE_H` height inside the single navigator.
+fn chip_group_cluster(t: &Tokens, heading_text: &str, chips: Vec<El>) -> El {
+    let mid = chips.len().div_ceil(2);
+    let mut iter = chips.into_iter();
+    let row_a: Vec<El> = iter.by_ref().take(mid).collect();
+    let row_b: Vec<El> = iter.collect();
+    let mut rows = vec![
+        row![fact(t, heading_text)],
+        cells(t, row_a).align(Align::Center),
+    ];
+    if !row_b.is_empty() {
+        rows.push(cells(t, row_b).align(Align::Center));
+    }
+    let body = col(rows).align(Align::Start).shrink(0);
+    row![ui::vseam(t), body.pad((SPACE, 0.0))]
+        .align(Align::Stretch)
+        .shrink(0)
 }
 
 /// One compact live-thumbnail tile in the Modulator Dock.
@@ -499,17 +541,7 @@ fn selected_editor(
     if let Some(macro_idx) = macro_index(&active)
         && let Some(m) = cx.snap.macros.iter().find(|m| m.index == macro_idx)
     {
-        return macro_editor(
-            ui,
-            t,
-            cx,
-            m.index,
-            &m.name,
-            m.value,
-            &m.bindings,
-            state,
-            out,
-        );
+        return macro_editor(ui, t, cx, m, state, out);
     }
 
     played_editor(ui, t, cx, &active, state, out)
@@ -1338,28 +1370,26 @@ fn macro_editor(
     ui: &mut Ui,
     t: &Tokens,
     cx: DockCtx<'_>,
-    macro_index: usize,
-    name: &str,
-    value: f32,
-    bindings: &[kontra_protocol::edit::EditorMacroBinding],
+    m: &EditorMacro,
     state: &mut WorkbenchUiState,
     out: &mut Vec<Action>,
 ) -> El {
-    let title = if name.trim().is_empty() {
+    let macro_index = m.index;
+    let title = if m.name.trim().is_empty() {
         format!("Macro {}", macro_index + 1)
     } else {
-        format!("Macro {}: {name}", macro_index + 1)
+        format!("Macro {}: {}", macro_index + 1, m.name)
     };
     let live_val = state
         .macro_live_vals
         .get(&macro_index)
         .copied()
-        .unwrap_or(value);
+        .unwrap_or(m.value);
     let mut v_num = f64::from(live_val);
     let id = format!("ed-{}-mod-macro-val-{macro_index}", cx.part);
     let mut sv = ScalarValue::new(id, &mut v_num, 0.0..=1.0)
         .label("Value")
-        .default(0.5)
+        .default(f64::from(m.default_value))
         .format(|v| format!("{:.0}%", v * 100.0))
         .parse(|s| typed(s, 100.0))
         .widest_text("100%");
@@ -1406,11 +1436,18 @@ fn macro_editor(
     .max_h(EDITOR_CURVE_MAX_H)
     .flex(1.0);
 
-    let bound_text = if bindings.is_empty() {
-        "No macro bindings yet (add bindings in Macros tab)".to_owned()
+    let bound_text = if m.bindings.is_empty() {
+        "No bindings yet — pick a target below".to_owned()
     } else {
-        format!("{} binding(s) linked", bindings.len())
+        format!("{} binding(s) linked", m.bindings.len())
     };
     let params_row = ui::fields(t, CONTROL * 6.0, vec![slider.el, fact(t, &bound_text)]);
-    ui::section(t, &title, fact(t, "Macro"), ui::down(t, [well, params_row]))
+    let binding_panel =
+        macros_ui::macro_binding_editor(ui, t, cx.part, Some(cx.grp), m, state, out);
+    ui::section(
+        t,
+        &title,
+        fact(t, "Macro"),
+        ui::down(t, [well, params_row, binding_panel]),
+    )
 }

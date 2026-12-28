@@ -163,7 +163,9 @@ fn surface(color: Color, children: impl IntoIterator<Item = El>) -> El {
     plate(color, children).plane(PlaneRole::Page)
 }
 
-fn vseam(t: &Tokens) -> El {
+/// One 1 px vertical hairline seam between side-by-side regions or navigator groups.
+#[must_use]
+pub fn vseam(t: &Tokens) -> El {
     plate(t.tone(Tone::Hairline), []).w(HAIR).shrink(0)
 }
 
@@ -289,6 +291,80 @@ pub fn item(t: &Tokens, id: &str, selected: bool, mark: Option<Color>, lead: El,
         body
     };
     el.h(CONTROL).shrink(0).cursor(Cursor::Pointer).id(id)
+}
+
+/// A flush list or tree row like [`item`], adding a crisp focus frame distinct from hover when
+/// keyboard focus lands on `id`.
+#[must_use]
+pub fn item_focused(
+    ui: &Ui,
+    t: &Tokens,
+    id: &str,
+    selected: bool,
+    mark: Option<Color>,
+    lead: El,
+    end: El,
+) -> El {
+    let el = item(t, id, selected, mark, lead, end);
+    if ui.focus_visible(id) {
+        framed(t, el)
+    } else {
+        el
+    }
+}
+
+/// Quiet empty-slot insertion target (used for empty FX slots and quick-add rows): a faint `+`
+/// affordance with subtle hover wash and distinct keyboard focus frame, avoiding heavy blank boxes.
+pub fn empty_slot(
+    ui: &mut Ui,
+    t: &Tokens,
+    id: impl Into<Id>,
+    name: &str,
+    enabled: bool,
+) -> Response<bool> {
+    let id = id.into();
+    let changed = enabled && activated(ui, id);
+    let hover = if enabled {
+        morf_kit::hover(ui, t, id)
+    } else {
+        0.0
+    };
+    let press_w = if enabled {
+        morf_kit::press(ui, t, id)
+    } else {
+        0.0
+    };
+    let ink = if enabled && hover > 0.01 {
+        t.tone(Tone::Ink)
+    } else {
+        t.tone(Tone::Dim)
+    };
+    let plus = glyph_in(t, Icon::Plus, TEXT, ink, false);
+    let face = if name.is_empty() {
+        row([plus]).center()
+    } else {
+        container::strip_nowrap(t, [plus, word(t, name, ink)]).pad((SPACE, 0.0))
+    };
+    let wash = morf::theme::wash(hover, press_w);
+    let fill = if enabled {
+        ink.with_alpha(wash)
+    } else {
+        Color::TRANSPARENT
+    };
+    let said = A11y::new(if name.is_empty() { "Add" } else { name }, "button");
+    let mut el = plate(fill, [face.grow(1.0)])
+        .h(CONTROL)
+        .min_w(CONTROL)
+        .id(id);
+    if enabled {
+        el = el.cursor(Cursor::Pointer).control(said);
+        if ui.focus_visible(id) {
+            el = framed(t, el);
+        }
+    } else {
+        el = el.opacity(DISABLED).a11y(said);
+    }
+    Response { changed, el }
 }
 
 // ---------------------------------------------------------------------------
@@ -429,6 +505,12 @@ pub fn param<V: Value>(
             (r.changed, el.when(short, |e| e.tip(name.as_str())))
         }
     };
+    let focus_id = match kind {
+        ParamKind::Box => v.hit_id().join("value"),
+        ParamKind::Bar | ParamKind::Level => v.hit_id(),
+    };
+    let focused = ui.focus_visible(v.hit_id()) || ui.focus_visible(focus_id);
+    let el = if focused { framed(t, el) } else { el };
     Response {
         changed,
         el: el.min_w(0),
@@ -450,8 +532,12 @@ fn bar_name(t: &Tokens, name: &str, widest: &str) -> El {
         .shrink(0);
     container::cells(
         t,
-        [row([name]).align(Align::Center).flex(1.0).min_w(0), value],
+        [
+            row([name]).align(Align::Center).flex(1.0).min_w(0),
+            row([value]).align(Align::Center).shrink(0),
+        ],
     )
+    .align(Align::Center)
     .pad((t.space.s, 0.0))
     .full()
     .pass_through()
@@ -672,11 +758,17 @@ pub fn pick(
 ) -> Response<bool> {
     let r = morf_kit_overlay::select(ui, &menu(t), id, selected, options);
     let shown = options.get(*selected).copied().unwrap_or_default();
+    let el = frame_menu(t, r.el)
+        .radius(0)
+        .control(A11y::new(name, "combobox").value(shown));
+    let el = if ui.focus_visible(id) {
+        framed(t, el)
+    } else {
+        el
+    };
     Response {
         changed: r.changed,
-        el: frame_menu(t, r.el)
-            .radius(0)
-            .control(A11y::new(name, "combobox").value(shown)),
+        el,
     }
 }
 
@@ -743,6 +835,9 @@ pub struct StripView<'a> {
     pub solo: El,
     pub mute: El,
     pub route: El,
+    /// Whether the strip draws its own right hairline seam. Set `false` on the last strip before an
+    /// explicit `across` divider (e.g. beside Master) and on Master itself to prevent doubled seams.
+    pub trailing_seam: bool,
 }
 
 /// The one channel strip. Every kind has the same panel face and the same rows at the same heights;
@@ -804,9 +899,13 @@ pub fn strip(t: &Tokens, view: StripView<'_>) -> El {
     let bar = plate(view.color.unwrap_or_else(|| t.tone(Tone::Hairline)), [])
         .h(MARK)
         .shrink(0);
-    let body = row([rows.flex(1.0).min_w(0), vseam(t)])
-        .align(Align::Stretch)
-        .grow(1.0);
+    let body = if view.trailing_seam {
+        row([rows.flex(1.0).min_w(0), vseam(t)])
+    } else {
+        row([rows.flex(1.0).min_w(0)])
+    }
+    .align(Align::Stretch)
+    .grow(1.0);
     let face = surface(Plane::Panel.color(t), [bar, body]).full();
     // Over the rows, or a slot's own surface would cover the frame.
     let frame = (view.selected == Some(true)).then(|| framed(t, row([]).full().pass_through()));
@@ -864,6 +963,7 @@ mod tests {
                 solo: switch(ui, t, id("s"), SwitchKind::Solo, "Solo", &mut solo, !fixed).el,
                 mute: switch(ui, t, id("m"), SwitchKind::Mute, "Mute", &mut mute, !fixed).el,
                 route: text(t, kind, TextSize::Caption, TextTone::Secondary).id(id("route")),
+                trailing_seam: true,
             },
         );
         strip.w(CONTROL * 3.0)

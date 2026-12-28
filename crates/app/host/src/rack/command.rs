@@ -48,6 +48,7 @@ pub enum Command {
     Tempo(f32),
     Panic,
     Play(Event),
+    PlayPart(usize, Event),
     Hold {
         part: usize,
         generation: u64,

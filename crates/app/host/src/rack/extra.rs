@@ -102,6 +102,83 @@ impl Rack {
         self.build_editor_snapshot(part)
     }
 
+    /// Lightweight live Perform projection (macros, playable key range, group names,
+    /// and keyswitch-backed articulations) available immediately on load without
+    /// opening Edit or cloning every zone.
+    #[must_use]
+    pub fn perform_projection(&self, part: usize) -> Option<crate::state::PerformProjection> {
+        self.build_perform_projection(part)
+    }
+
+    /// Clones loaded `part` into the first free rack slot with independent state.
+    ///
+    /// # Errors
+    /// Returns [`crate::Error::NoFreePart`] when the rack is full or `part` is empty,
+    /// or propagates loader errors from restoring the cloned state.
+    pub fn duplicate_part(&mut self, part: usize) -> Result<usize, crate::Error> {
+        let dest = self.free().ok_or(crate::Error::NoFreePart)?;
+        let Some(mut saved) = self.save_part(part) else {
+            return Err(crate::Error::NoFreePart);
+        };
+        saved.part = dest;
+        saved.solo = false;
+        let ids: Vec<crate::state::SavedId> = std::iter::once(&saved.path)
+            .chain(saved.preset.as_ref())
+            .filter_map(|p| crate::relink::identify(&self.libraries, p))
+            .collect();
+        self.restore_part(&saved, &ids)?;
+        Ok(dest)
+    }
+
+    /// Triggers a keyswitch MIDI note on `part`'s listening channel and syncs any
+    /// radio-exclusive keyswitch widgets on the part's live view.
+    pub fn trigger_articulation(&mut self, part: usize, keyswitch: u8) -> bool {
+        let channel = {
+            let Some(p) = self.parts.get(part).and_then(Option::as_ref) else {
+                return false;
+            };
+            p.mix.channel
+        };
+        const EDITOR_PORT: u8 = 255;
+        let (port, ch) = if channel == 0 {
+            (EDITOR_PORT, 0u8)
+        } else {
+            let c = channel - 1;
+            (c / 16, c % 16)
+        };
+        let key = keyswitch.min(127);
+        self.play_part(
+            part,
+            Event::NoteOn {
+                note: HostNote {
+                    port,
+                    channel: ch,
+                    key,
+                    id: -1,
+                    clap: false,
+                },
+                velocity: 1.0,
+                tune: 0.0,
+            },
+        );
+        self.play_part(
+            part,
+            Event::NoteOff(HostPattern {
+                port: i32::from(port),
+                channel: i32::from(ch),
+                key: i32::from(key),
+                id: -1,
+                clap: false,
+            }),
+        );
+        if let Some(Some(p)) = self.parts.get_mut(part)
+            && let Some(view) = p.view.as_mut()
+        {
+            view.sync_active_keyswitch(key);
+        }
+        true
+    }
+
     /// Live per-slot FX gain-reduction telemetry (`<= 0.0 dB`) from the audio thread's
     /// latest zero-alloc `EditFrame` readback for `part`.
     #[must_use]

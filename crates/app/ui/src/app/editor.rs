@@ -7,22 +7,19 @@
 //! - Resizable Structure Tree (`tree.rs`) on `Plane::Sidebar` + Workbench Body (`splitter`).
 
 mod bus_rows;
-mod fx_chain;
-#[allow(dead_code, reason = "Wave 12 lane 12-2 mounts it")]
+pub(super) mod fx_chain;
 pub(super) mod fx_stack;
 pub(super) mod fx_visual;
-mod macros_ui;
+pub(super) mod macros_ui;
 mod mapping_wave;
-#[allow(dead_code, reason = "Wave 12 lane 12-3 mounts it")]
 pub(super) mod mod_dock;
-#[allow(dead_code, reason = "Wave 12 lanes 12-1 to 12-3 call it")]
 pub(super) mod mod_link;
 mod modulation;
-mod profiler;
+pub(super) mod profiler;
 mod scripting;
 mod signal_flow;
 mod tree;
-mod widgets;
+pub(super) mod widgets;
 
 use std::borrow::Cow;
 
@@ -38,7 +35,8 @@ use morf_kit::{ModReach, Tokens, Tone, dot};
 use morf_kit_data::splitter;
 
 use super::{Action, Part, View};
-use widgets::{ModSelection, WorkbenchTab, WorkbenchUiState};
+pub(in crate::app) use widgets::WorkbenchUiState;
+use widgets::{ModSelection, WorkbenchTab, derive_active_rack, selected_group};
 
 /// Equal-width columns separated by crisp 1 px seams (`ui::across`). A child with `grow > 1.0`
 /// keeps its flex share.
@@ -197,7 +195,7 @@ pub(super) fn strip(
     let mut tabs = Vec::with_capacity(WorkbenchTab::LABELS.len());
     let mut picked = None;
     for (i, name) in WorkbenchTab::LABELS.into_iter().enumerate() {
-        let mut active = i == at;
+        let mut active = at == Some(i);
         let tab = ui::switch(
             ui,
             &t,
@@ -214,10 +212,9 @@ pub(super) fn strip(
     }
     if let Some(i) = picked {
         state.sub_tab = WorkbenchTab::from_index(i);
-        if let Some(pillar) = state.sub_tab.to_pillar() {
-            v.editor_selection.pillar = pillar;
-            state.last_pillar = pillar;
-        }
+        let pillar = state.sub_tab.to_pillar();
+        v.editor_selection.pillar = pillar;
+        state.last_pillar = pillar;
     }
     *ui.local::<WorkbenchUiState>(state_id(n)) = state;
 
@@ -307,6 +304,20 @@ pub(super) fn view(
     }
     // Out of `ui.local` for the frame, so `ui` stays borrowable.
     let mut state = std::mem::take(ui.local::<WorkbenchUiState>(state_id(n)));
+    if !state.initialized || v.editor_selection.pillar != state.last_pillar {
+        state.sub_tab = WorkbenchTab::from_pillar(v.editor_selection.pillar);
+        state.last_pillar = v.editor_selection.pillar;
+        state.initialized = true;
+    }
+    if let Some(grp) = selected_group(&v.editor_selection)
+        && snap.groups.iter().any(|g| g.index == grp)
+    {
+        state.last_valid_group = Some(grp);
+        state.explicit_root = false;
+    }
+    if let Some(rack) = derive_active_rack(&snap, &v.editor_selection) {
+        v.editor_selection.active_rack = rack;
+    }
     let mut shell_items: Vec<El> = Vec::new();
 
     // Edits reach every group: say so, in every view.
@@ -351,42 +362,45 @@ pub(super) fn view(
     } else {
         CONTROL * 20.0
     };
-    let (_, split_handle) = splitter(
-        ui,
-        &t,
-        &format!("ed-{n}-tree-split"),
-        &mut state.tree_split,
-        body_w,
-        0.18,
-        true,
-    );
-
-    let tree_pane = ui::region(
-        &t,
-        Plane::Sidebar,
-        tree::view(
+    let show_tree = state.sub_tab.shows_tree() && state.tree_visible;
+    let tree_parts = if show_tree {
+        let (_, split_handle) = splitter(
             ui,
             &t,
-            p,
-            &snap,
-            n,
-            &mut v.editor_selection,
-            &mut v.tree_folds,
-            &mut state,
-            out,
-        ),
-    )
-    .w(Len::Pct(state.tree_split * 100.0))
-    .h(pane_h)
-    .shrink(0);
+            &format!("ed-{n}-tree-split"),
+            &mut state.tree_split,
+            body_w,
+            0.14,
+            true,
+        );
+        state.tree_split = state.tree_split.clamp(0.14, 0.34);
+        let tree_pane = ui::region(
+            &t,
+            Plane::Sidebar,
+            tree::view(
+                ui,
+                &t,
+                p,
+                &snap,
+                n,
+                &mut v.editor_selection,
+                &mut v.tree_folds,
+                &mut state,
+                out,
+            ),
+        )
+        .w(Len::Pct(state.tree_split * 100.0))
+        .h(pane_h)
+        .shrink(0);
+        Some((tree_pane, split_handle))
+    } else {
+        None
+    };
 
     // Before the views: it settles which parameter a pulled modulator is nearest to this frame.
     mod_link::begin(ui, n, &snap, &mut state.mod_link);
     let main_view = match state.sub_tab {
-        WorkbenchTab::SignalFlow => {
-            signal_flow::view(ui, &t, &snap, n, &mut v.editor_selection, &mut state, out)
-        }
-        WorkbenchTab::MapWave => mapping_wave::view(
+        WorkbenchTab::Map => mapping_wave::view(
             ui,
             &t,
             &snap,
@@ -396,15 +410,16 @@ pub(super) fn view(
             &mut state,
             out,
         ),
-        WorkbenchTab::FxBuses => fx_chain::view(ui, &t, &snap, p, v, n, &mut state, out),
-        WorkbenchTab::Modulation => {
+        WorkbenchTab::Sound => {
+            signal_flow::view(ui, &t, &snap, n, &mut v.editor_selection, &mut state, out)
+        }
+        WorkbenchTab::MixInspector => fx_chain::view(ui, &t, &snap, p, v, n, &mut state, out),
+        WorkbenchTab::Mod => {
             modulation::view(ui, &t, &snap, n, &mut v.editor_selection, &mut state, out)
         }
-        WorkbenchTab::MacrosUi => macros_ui::view(ui, &t, &snap, n, &mut state, out),
-        WorkbenchTab::Scripts => {
+        WorkbenchTab::Script => {
             scripting::view(ui, &t, &snap, n, &mut v.editor_selection, &mut state, out)
         }
-        WorkbenchTab::Profiler => profiler::view(ui, &t, p, &snap, n),
     };
 
     let main_pane = main_view
@@ -420,7 +435,13 @@ pub(super) fn view(
         state.selected_mod = ModSelection::Route { group, route };
     }
 
-    let split_body = row![tree_pane, split_handle, main_pane]
+    let mut body_cols: Vec<El> = Vec::with_capacity(3);
+    if let Some((tree_pane, split_handle)) = tree_parts {
+        body_cols.push(tree_pane);
+        body_cols.push(split_handle);
+    }
+    body_cols.push(main_pane);
+    let split_body = row(body_cols)
         .align(Align::Stretch)
         .w(Len::Fill)
         .id(&body_id);

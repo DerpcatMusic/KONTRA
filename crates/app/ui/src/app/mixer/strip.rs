@@ -94,6 +94,7 @@ pub(in crate::app) struct StripSpec {
     pub(in crate::app) sm: SmSlot,
     pub(in crate::app) mode: Option<ModeSlot>,
     pub(in crate::app) route_el: El,
+    pub(in crate::app) trailing_seam: bool,
 }
 
 /// What was done to a strip this frame. The caller applies it.
@@ -164,6 +165,7 @@ impl StripSpec {
             },
             mode: None,
             route_el: row([]),
+            trailing_seam: true,
         }
     }
 }
@@ -507,6 +509,7 @@ pub(in crate::app) fn render_channel_strip(
             solo: solo_el,
             mute: mute_el,
             route: route_row,
+            trailing_seam: spec.trailing_seam,
         },
     )
     .w(spec.width)
@@ -670,6 +673,7 @@ pub(super) fn master_channel(
             },
             mode: None,
             route_el: strip_chip(t, "1–2", false, true).grow(1),
+            trailing_seam: false,
         },
         overlays,
     );
@@ -709,12 +713,14 @@ pub(super) fn master_channel(
 }
 
 /// Parent instrument Part channel strip.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn part_channel(
     ui: &mut Ui,
     t: &Tokens,
     app: &mut App,
     n: usize,
     lay: Layout,
+    trailing_seam: bool,
     overlays: &mut Vec<El>,
     out: &mut Vec<Action>,
 ) -> El {
@@ -850,6 +856,7 @@ pub(super) fn part_channel(
             },
             mode: None,
             route_el,
+            trailing_seam,
         },
         overlays,
     );
@@ -864,6 +871,14 @@ pub(super) fn part_channel(
     if ev.mute_hit {
         p.mute = !p.mute;
         out.push(Action::Mute(n, p.mute));
+    }
+    if ev.head_hit {
+        let mut sel = std::mem::take(&mut app.view.selection);
+        sel.select_index(&app.parts, n);
+        sel.sync_to_legacy(&mut app.view, &mut app.parts, false);
+        app.view.selection = sel;
+        app.view.editor_selection.scope = EditScope::Part(u8::try_from(n).unwrap_or(0));
+        app.view.editor_selection.active_rack = EditorRack::Main;
     }
     if ev.solo_hit {
         if ui.mods().alt {
@@ -940,12 +955,14 @@ pub(super) fn part_channel(
 
 /// Inline child strips belonging to part `n` (multi-mic stems, buses, auxes, racks).
 /// Laid out in a plain `row` so the 3px `part_color(n)` bar runs unbroken across parent and children.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn patch_tray(
     ui: &mut Ui,
     t: &Tokens,
     app: &mut App,
     n: usize,
     lay: Layout,
+    trailing_seam: bool,
     overlays: &mut Vec<El>,
     out: &mut Vec<Action>,
 ) -> Option<El> {
@@ -956,9 +973,12 @@ pub(super) fn patch_tray(
         return None;
     }
     let (level, part_output, mixer) = (p.level.clone(), p.output.max(1), &mut p.mixer);
-    let mut inner: Vec<El> = Vec::with_capacity(mixer.strips.len());
+    let count = mixer.strips.len();
+    let mut inner: Vec<El> = Vec::with_capacity(count);
     let mut exclusive_idx: Option<usize> = None;
+    let mut picked_bus_strip = false;
     for (idx, strip) in mixer.strips.iter_mut().enumerate() {
+        let strip_seam = trailing_seam || idx + 1 < count;
         let (el, excl) = bus_channel(
             ui,
             t,
@@ -971,21 +991,46 @@ pub(super) fn patch_tray(
             &mixer.kinds,
             &level,
             lay,
+            strip_seam,
             overlays,
             out,
         );
         if excl {
             exclusive_idx = Some(idx);
         }
-        // The bus picked here is the one the editor shows.
-        if let Some(bus) = strip.bus.map(usize::from)
-            && activated(ui, format!("mix-{n}-bus-{idx}-title"))
-        {
-            selection.active_rack = EditorRack::Bus(bus);
-            selection.scope = EditScope::Bus {
-                part: u8::try_from(n).unwrap_or(0),
-                bus,
-            };
+        // Any strip picked here keeps editor scope and active FX rack in lockstep.
+        if activated(ui, format!("mix-{n}-bus-{idx}-title")) {
+            picked_bus_strip = true;
+            let part_u8 = u8::try_from(n).unwrap_or(0);
+            match strip.kind {
+                StripKind::Bus => {
+                    if let Some(bus) = strip.bus.map(usize::from) {
+                        selection.active_rack = EditorRack::Bus(bus);
+                        selection.scope = EditScope::Bus { part: part_u8, bus };
+                    }
+                }
+                StripKind::Main => {
+                    selection.active_rack = EditorRack::Main;
+                    selection.scope = EditScope::Rack {
+                        part: part_u8,
+                        rack: EditorRack::Main,
+                    };
+                }
+                StripKind::Aux => {
+                    selection.active_rack = EditorRack::Sends;
+                    selection.scope = EditScope::Rack {
+                        part: part_u8,
+                        rack: EditorRack::Sends,
+                    };
+                }
+                StripKind::Rack => {
+                    selection.active_rack = EditorRack::Inserts;
+                    selection.scope = EditScope::Rack {
+                        part: part_u8,
+                        rack: EditorRack::Inserts,
+                    };
+                }
+            }
         }
         inner.push(el);
     }
@@ -1006,6 +1051,14 @@ pub(super) fn patch_tray(
                 }
             },
         );
+    }
+    if picked_bus_strip {
+        let updated_ed = app.view.editor_selection;
+        let mut sel = std::mem::take(&mut app.view.selection);
+        sel.select_index(&app.parts, n);
+        sel.sync_to_legacy(&mut app.view, &mut app.parts, false);
+        app.view.selection = sel;
+        app.view.editor_selection = updated_ed;
     }
     Some(
         row(inner)
@@ -1028,6 +1081,7 @@ fn bus_channel(
     kinds: &[SlotChoice],
     level: &[[f64; 2]],
     lay: Layout,
+    trailing_seam: bool,
     overlays: &mut Vec<El>,
     out: &mut Vec<Action>,
 ) -> (El, bool) {
@@ -1162,6 +1216,7 @@ fn bus_channel(
                 stereo_tip: "Stereo. Click for Mono.",
             }),
             route_el,
+            trailing_seam,
         },
         overlays,
     );
@@ -1294,12 +1349,14 @@ fn bus_channel(
 }
 
 /// Rack-level stereo console channel strip (`Ch 1`..`Ch 16`).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn console_channel(
     ui: &mut Ui,
     t: &Tokens,
     app: &mut App,
     idx: usize,
     lay: Layout,
+    trailing_seam: bool,
     overlays: &mut Vec<El>,
     out: &mut Vec<Action>,
 ) -> El {
@@ -1445,6 +1502,7 @@ pub(super) fn console_channel(
                 stereo_tip: "Stereo. Click for Mono.",
             }),
             route_el,
+            trailing_seam,
         },
         overlays,
     );

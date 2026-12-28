@@ -285,6 +285,9 @@ pub fn effect_picker(
     let mut under = None;
     for (at, kind) in shown.iter().filter_map(|&i| Some((i, kinds.get(i)?))) {
         if grouped && under != Some(kind.family) {
+            if under.is_some() {
+                list.push(morf_kit::rule(t).shrink(0));
+            }
             under = Some(kind.family);
             let heading = row([quiet(kind.family)])
                 .align(Align::Center)
@@ -294,7 +297,9 @@ pub fn effect_picker(
         }
         let name = text(t, kind.name, TextSize::Body, TextTone::Primary);
         let end = if grouped { row([]) } else { quiet(kind.family) };
-        let el = list_item(t, &row_id(at), lit == Some(at), None, name, end);
+        let is_lit = lit == Some(at);
+        let el = list_item(t, &row_id(at), is_lit, None, name, end);
+        let el = if is_lit { crate::ui::framed(t, el) } else { el };
         list.push(el.control(A11y::new(kind.name, "option")));
     }
     if list.is_empty() {

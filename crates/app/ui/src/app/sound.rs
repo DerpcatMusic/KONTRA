@@ -498,7 +498,8 @@ fn group_mix_tx_id(part: usize, group: usize) -> u64 {
     ((part as u64 + 1) << 48) | (23u64 << 32) | ((group as u64) & 0xFFFF)
 }
 
-/// Left-packed performance macros deck (only rendered when non-empty).
+/// Left-packed performance macros deck (reads live Perform projection macros immediately
+/// on load without requiring Edit mode hydration, falling back to `p.editor.macros`).
 fn macro_performance_deck(
     ui: &mut Ui,
     t: &Tokens,
@@ -506,7 +507,11 @@ fn macro_performance_deck(
     n: usize,
     out: &mut Vec<Action>,
 ) -> Option<El> {
-    let macros = p.editor.as_ref().map(|e| e.macros.clone())?;
+    let macros = if !p.macros.is_empty() {
+        p.macros.clone()
+    } else {
+        p.editor.as_ref().map(|e| e.macros.clone())?
+    };
     if macros.is_empty() {
         return None;
     }
@@ -533,6 +538,9 @@ fn macro_performance_deck(
         if i < DIALS { &mut dials } else { &mut bars }.push(resp.el);
         if resp.changed {
             let next = value as f32;
+            if let Some(slot) = p.macros.iter_mut().find(|item| item.index == m.index) {
+                slot.value = next;
+            }
             if let Some(ed) = p.editor.as_mut()
                 && let Some(slot) = ed.macros.iter_mut().find(|item| item.index == m.index)
             {
@@ -578,16 +586,24 @@ fn articulation_strip(
     if p.articulations.is_empty() {
         return None;
     }
-    let manage = ui::switch(
-        ui,
-        t,
-        format!("part-{n}-play-art-manage"),
-        SwitchKind::Plain,
-        "Manage",
-        &mut state.manage_articulations,
-        true,
-    );
-    if state.manage_articulations {
+    let playable = p.articulations_playable || p.articulations.iter().any(|(_, key)| key.is_some());
+    let manage = playable.then(|| {
+        ui::switch(
+            ui,
+            t,
+            format!("part-{n}-play-art-manage"),
+            SwitchKind::Plain,
+            "Manage",
+            &mut state.manage_articulations,
+            true,
+        )
+    });
+    if !playable {
+        state.manage_articulations = false;
+    }
+    if state.manage_articulations
+        && let Some(manage) = manage
+    {
         return Some(ui::down(
             t,
             [
@@ -635,13 +651,19 @@ fn articulation_strip(
             .shrink(0)
             .cursor(Cursor::Pointer)
             .control(A11y::new(name.as_str(), "button"))
-            .tip(name.clone())
+            .tip(if playable {
+                name.clone()
+            } else {
+                format!("{name} (filter only)")
+            })
             .id(&id);
         pills.push(if selected { ui::framed(t, pill) } else { pill });
     }
     if let Some(a) = picked {
         p.articulation = a;
-        out.push(Action::Articulation(n, a));
+        if playable {
+            out.push(Action::Articulation(n, a));
+        }
     }
 
     let pill_strip = col([ui::fields(t, CONTROL * 6.0, pills)])
@@ -650,12 +672,17 @@ fn articulation_strip(
         .scroll_y()
         .id(format!("part-{n}-articulations-list"));
     let count = ui::num(t, format!("{}", p.articulations.len()), "00");
-    Some(ui::section(
-        t,
-        "Articulations",
-        strip_nowrap(t, [count, manage.el]),
-        pill_strip,
-    ))
+    let end = match manage {
+        Some(m) => strip_nowrap(t, [count, m.el]),
+        None => strip_nowrap(
+            t,
+            [
+                ui::text(t, "Filter only", TextSize::Caption, TextTone::Secondary),
+                count,
+            ],
+        ),
+    };
+    Some(ui::section(t, "Articulations", end, pill_strip))
 }
 
 /// Ordered Signal Chain: `GROUP [chips...] → BUS (<name>) [chips...] → OUTPUT [chips...] [+]`
@@ -1091,6 +1118,8 @@ pub(super) fn view(ui: &mut Ui, p: &mut Part, n: usize, v: &mut View, out: &mut 
         let (sound_bands, fx_picker_el) = group_sound(ui, &t, p, n, v, &mut state, out);
         bands.extend(sound_bands);
         overlays.push(fx_picker_el);
+    } else if p.zone_count > 0 || p.key_range.is_some() || !p.keys.is_empty() {
+        bands.push(mapping_summary_bar(ui, &t, p, n, 0, v));
     }
 
     // 3. Compact Info facts (only if non-empty)
@@ -1172,17 +1201,17 @@ fn group_sound(
     };
     v.sound_group = g;
 
-    let mut is_all = !v.sound_one;
+    let mut is_all = v.sound_all;
     let all = ui::switch(
         ui,
         t,
         format!("part-{n}-sound-all"),
         SwitchKind::Plain,
-        "All",
+        &format!("All {count}"),
         &mut is_all,
         true,
     );
-    let mut is_one = v.sound_one;
+    let mut is_one = !v.sound_all;
     let one = ui::switch(
         ui,
         t,
@@ -1193,7 +1222,7 @@ fn group_sound(
         true,
     );
     if all.changed || one.changed {
-        v.sound_one = one.changed;
+        v.sound_all = all.changed;
     }
     let name = p
         .groups
@@ -1259,8 +1288,8 @@ fn group_sound(
 
     let (signal_chain, picker_el) = signal_chain_section(ui, t, p, &sound, n, g, state, out);
 
-    // Apply Sound curve/param edits across target group range.
-    let range = if v.sound_one { g..g + 1 } else { 0..count };
+    // Apply Sound curve/param edits across target group range (default: One group only).
+    let range = if v.sound_all { 0..count } else { g..g + 1 };
     if let Some((fi, new_pass)) = pass_edit {
         for target in range.clone() {
             if let Some(f) = p.sounds.get_mut(target).and_then(|s| s.filters.get_mut(fi)) {
@@ -1276,7 +1305,7 @@ fn group_sound(
         }
         out.push(Action::Sound {
             part: n,
-            group: v.sound_one.then_some(g),
+            group: (!v.sound_all).then_some(g),
             param,
             value,
         });
@@ -1803,21 +1832,36 @@ fn mapping_summary_bar(
             .collect()
     };
 
+    let zone_count = if !boxes.is_empty() {
+        boxes.len()
+    } else {
+        p.zone_count
+    };
     let group_count = p
         .editor
         .as_ref()
         .map_or(p.groups.len(), |ed| ed.groups.len())
         .max(p.sounds.len());
-    let lo = boxes.iter().map(|b| b.key_lo).min();
-    let hi = boxes.iter().map(|b| b.key_hi).max();
-    let range_text = lo.zip(hi).map_or_else(
+    let live_range = boxes
+        .iter()
+        .map(|b| b.key_lo)
+        .min()
+        .zip(boxes.iter().map(|b| b.key_hi).max())
+        .or(p.key_range)
+        .or_else(|| {
+            p.keys
+                .iter()
+                .map(|&(lo, _)| lo)
+                .min()
+                .zip(p.keys.iter().map(|&(_, hi)| hi).max())
+        });
+    let range_text = live_range.map_or_else(
         || "No range".to_owned(),
         |(lo, hi)| format!("{}\u{2013}{}", note_name(lo), note_name(hi)),
     );
     let summary = format!(
-        "{} {} \u{b7} {range_text} \u{b7} {group_count} {}",
-        boxes.len(),
-        if boxes.len() == 1 { "zone" } else { "zones" },
+        "{zone_count} {} \u{b7} {range_text} \u{b7} {group_count} {}",
+        if zone_count == 1 { "zone" } else { "zones" },
         if group_count == 1 { "group" } else { "groups" },
     );
 
@@ -1831,6 +1875,7 @@ fn mapping_summary_bar(
     );
     if open_map.changed {
         p.tab = PartTab::Editor;
+        v.selection.set_workspace(super::Workspace::Edit);
         v.editor_selection.scope = EditScope::Group {
             part: u8::try_from(n).unwrap_or(0),
             group: g,

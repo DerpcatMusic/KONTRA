@@ -510,6 +510,10 @@ impl Player {
         self.0.commands.send(Command::Play(event)).is_ok()
     }
 
+    pub fn play_part(&self, part: usize, event: Event) -> bool {
+        self.0.commands.send(Command::PlayPart(part, event)).is_ok()
+    }
+
     pub fn panic(&self) -> bool {
         self.0.commands.send(Command::Panic).is_ok()
     }
@@ -994,7 +998,7 @@ fn is_note_off_event(event: &Event) -> bool {
 
 fn is_evictable_pending(cmd: &Command) -> bool {
     match cmd {
-        Command::Play(ev) => !is_note_off_event(ev),
+        Command::Play(ev) | Command::PlayPart(_, ev) => !is_note_off_event(ev),
         Command::Control { .. }
         | Command::ControlText { .. }
         | Command::Widget { .. }
@@ -4160,6 +4164,17 @@ impl Rack {
             }
         }
         self.send_coalesced(Command::Play(event));
+    }
+
+    pub fn play_part(&mut self, part: usize, event: Event) {
+        if let Some(Some(p)) = self.parts.get_mut(part)
+            && !p.script.statuses.is_empty()
+            && matches!(event, Event::NoteOn { .. } | Event::NoteOff(_))
+        {
+            p.script.look_needed = true;
+            p.script.play_follow_up = true;
+        }
+        self.send_coalesced(Command::PlayPart(part, event));
     }
 
     pub fn set_control(&mut self, part: usize, slot: u8, id: i32, value: i64) {

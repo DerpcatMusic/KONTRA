@@ -11,8 +11,8 @@ use std::collections::HashMap;
 use kontra_design::ui::{self, Plane, PressTone, SwitchKind, TextSize, TextTone};
 use kontra_design::{CONTROL, HAIR, Icon, activated, note_name, part_color};
 use kontra_protocol::edit::{
-    EditOp, EditScope, EditorBus, EditorGroup, EditorMacro, EditorPillar, EditorRack,
-    EditorScriptSlot, EditorSelection, EditorSnapshot, EditorZone,
+    EditOp, EditScope, EditorBus, EditorGroup, EditorPillar, EditorRack, EditorSelection,
+    EditorSnapshot, EditorZone,
 };
 use morf::geometry::Point;
 use morf::prelude::*;
@@ -23,7 +23,7 @@ use morf_kit_overlay::{MenuItem, context_menu, heading, item, separator, submenu
 use super::super::{Action, Part, TreeFolds};
 use super::widgets::{
     TreeContextTarget, WorkbenchTab, WorkbenchUiState, bus_color, emit_edit, hash_val,
-    selected_group,
+    resolve_group,
 };
 
 #[derive(Debug, Clone)]
@@ -200,10 +200,6 @@ enum TreeRow<'a> {
         open: bool,
     },
     Zone(&'a EditorZone),
-    ScriptHead,
-    Script(&'a EditorScriptSlot),
-    MacroHead,
-    Macro(&'a EditorMacro),
 }
 
 impl TreeRow<'_> {
@@ -341,12 +337,6 @@ pub(super) fn view(
     if !folds.groups || !filter.is_empty() {
         plan_groups(&mut rows, snap, &articulations, &filter, selection, state);
     }
-    if !snap.scripts.is_empty() {
-        rows.extend([TreeRow::Seam, TreeRow::ScriptHead]);
-        rows.extend(snap.scripts.iter().map(TreeRow::Script));
-    }
-    rows.extend([TreeRow::Seam, TreeRow::MacroHead]);
-    rows.extend(snap.macros.iter().map(TreeRow::Macro));
 
     // --- The window: only its rows become elements ---
     let scroll_id = format!("ed-{part}-tree-scroll");
@@ -380,16 +370,7 @@ pub(super) fn view(
             TreeRow::Group { group, open } => {
                 group_row(ui, &cx, group, open, selection, state, out)
             }
-            TreeRow::Zone(z) => zone_row(ui, &cx, z, selection, state),
-            TreeRow::ScriptHead => ui::head(
-                t,
-                Plane::Sidebar,
-                tier(t, "Scripts", snap.scripts.len()),
-                row([]),
-            ),
-            TreeRow::Script(s) => script_row(ui, &cx, s, selection, state),
-            TreeRow::MacroHead => macro_head(ui, &cx, state, out),
-            TreeRow::Macro(m) => macro_row(ui, &cx, m, state),
+            TreeRow::Zone(z) => zone_row(ui, &cx, z, selection, state, out),
         });
     }
     if below > 0.0 {
@@ -474,7 +455,7 @@ fn plan_groups<'a>(
         .tree_art_filter
         .and_then(|i| articulations.get(i))
         .filter(|art| snap.groups.iter().any(|g| group_matches_art(g, art)));
-    let current = selected_group(selection);
+    let current = resolve_group(snap, selection, state);
     for g in &snap.groups {
         if art.is_some_and(|art| !group_matches_art(g, art)) {
             continue;
@@ -517,13 +498,16 @@ fn instrument_row(
     if activated(ui, &id) {
         selection.scope = EditScope::Part(cx.part_u8);
         state.tree_art_filter = None;
+        state.explicit_root = true;
+        state.clear_zone_selection(None);
     }
     let name = if cx.snap.library_name.is_empty() {
         "Instrument"
     } else {
         cx.snap.library_name.as_str()
     };
-    ui::item(
+    ui::item_focused(
+        ui,
         cx.t,
         &id,
         matches!(selection.scope, EditScope::Part(_)),
@@ -630,6 +614,8 @@ fn bus_row(
             bus: b.index,
         };
         selection.active_rack = EditorRack::Bus(b.index);
+        state.explicit_root = false;
+        state.clear_zone_selection(None);
     }
     if ui.clicked_with(&id, Button::Secondary) {
         open_menu(ui, state, TreeContextTarget::Bus(b.index));
@@ -642,7 +628,7 @@ fn bus_row(
         (bus_color(b.index), TextTone::Primary)
     };
     let name = ui::text(t, &b.name, TextSize::Body, tone);
-    ui::item(t, &id, picked, Some(mark), name, ui::tight(switches))
+    ui::item_focused(ui, t, &id, picked, Some(mark), name, ui::tight(switches))
         .control(A11y::new(format!("Select bus {}", b.name), "button"))
 }
 
@@ -720,6 +706,11 @@ fn group_row(
     let row_id = format!("ed-{part}-tree-grp-{group}");
     if activated(ui, &row_id) {
         selection.scope = scope;
+        selection.active_rack = EditorRack::Group(group);
+        state.last_valid_group = Some(group);
+        state.explicit_root = false;
+        state.clear_zone_selection(Some(group));
+        state.last_zone_scope = Some(scope);
     }
     if ui.double_click(&row_id) {
         state.renaming_group = Some(group);
@@ -743,6 +734,11 @@ fn group_row(
         } else {
             state.tree_collapsed_groups.remove(&group);
             selection.scope = scope;
+            selection.active_rack = EditorRack::Group(group);
+            state.last_valid_group = Some(group);
+            state.explicit_root = false;
+            state.clear_zone_selection(Some(group));
+            state.last_zone_scope = Some(scope);
         }
     }
 
@@ -817,7 +813,7 @@ fn group_row(
         .flex(1.0)
         .min_w(0);
     let selected = picked || selection.edit_all_groups;
-    ui::item(t, &row_id, selected, Some(mark), lead, end)
+    ui::item_focused(ui, t, &row_id, selected, Some(mark), lead, end)
         .control(A11y::new(format!("Select group {}", g.name), "button"))
 }
 
@@ -827,17 +823,21 @@ fn zone_row(
     z: &EditorZone,
     selection: &mut EditorSelection,
     state: &mut WorkbenchUiState,
+    out: &mut Vec<Action>,
 ) -> El {
     let t = cx.t;
     let id = format!("ed-{}-tree-zone-{}-{}", cx.part, z.group, z.index);
     if activated(ui, &id) {
-        selection.scope = EditScope::Zone {
-            part: cx.part_u8,
-            group: z.group,
-            zone: z.index,
-        };
+        let ordered: Vec<usize> = cx
+            .snap
+            .zones
+            .iter()
+            .filter(|item| item.group == z.group)
+            .map(|item| item.index)
+            .collect();
+        state.select_zone_click(ui, cx.part_u8, z.group, z.index, &ordered, selection);
         selection.pillar = EditorPillar::Components;
-        state.sub_tab = WorkbenchTab::MapWave;
+        state.sub_tab = WorkbenchTab::Map;
         state.last_pillar = EditorPillar::Components;
     }
     if ui.clicked_with(&id, Button::Secondary) {
@@ -847,97 +847,83 @@ fn zone_row(
         };
         open_menu(ui, state, target);
     }
-    let picked = matches!(
-        selection.scope,
-        EditScope::Zone { group, zone, .. } if group == z.group && zone == z.index
+    let picked = (state.zone_selection_group == Some(z.group)
+        && state.selected_zones.contains(&z.index))
+        || matches!(
+            selection.scope,
+            EditScope::Zone { group, zone, .. } if group == z.group && zone == z.index
+        );
+    let mut purged = z.purged;
+    let purge_r = ui::switch(
+        ui,
+        t,
+        format!("{id}-p"),
+        SwitchKind::Plain,
+        "P",
+        &mut purged,
+        true,
     );
-    let key = hash_val(&(&z.sample_name, z.key_lo, z.key_hi, z.purged, picked));
-    ui.memo(cx.memo_id("zone", z.group, z.index), key, |_| {
-        let name = if z.sample_name.is_empty() {
-            format!("Zone {}", z.index + 1)
-        } else {
-            z.sample_name.clone()
-        };
-        let tone = if z.purged {
-            TextTone::Secondary
-        } else {
-            TextTone::Primary
-        };
-        let lead = row([ui::text(t, name, TextSize::Caption, tone)])
-            .pad((0.0, 0.0, 0.0, t.space.l))
-            .min_w(0);
-        let keys = format!("{} {}", note_name(z.key_lo), note_name(z.key_hi));
-        ui::item(t, &id, picked, None, lead, ui::num(t, keys, "C-2"))
-            .control(A11y::new(format!("Select zone {}", z.index + 1), "button"))
-    })
-}
-
-fn script_row(
-    ui: &mut Ui,
-    cx: &TreeCx<'_>,
-    s: &EditorScriptSlot,
-    selection: &mut EditorSelection,
-    state: &mut WorkbenchUiState,
-) -> El {
-    let t = cx.t;
-    let id = format!("ed-{}-tree-scr-{}", cx.part, s.slot);
-    if activated(ui, &id) {
-        selection.scope = EditScope::Script {
-            part: cx.part_u8,
-            slot: s.slot,
-        };
-        selection.script_slot = s.slot;
-        selection.pillar = EditorPillar::Scripting;
-        state.sub_tab = WorkbenchTab::Scripts;
-        state.last_pillar = EditorPillar::Scripting;
+    if purge_r.changed {
+        emit_edit(
+            out,
+            cx.part,
+            0,
+            EditOp::SetZonePurged {
+                group: z.group,
+                zone: z.index,
+                purged,
+            },
+        );
     }
-    let picked = matches!(selection.scope, EditScope::Script { slot, .. } if slot == s.slot)
-        && state.sub_tab == WorkbenchTab::Scripts;
-    let tone = if s.bypassed {
-        Tone::Dim
-    } else if s.faults > 0 {
-        Tone::Warning
+    let del_r = ui::press(
+        ui,
+        t,
+        format!("{id}-del"),
+        Some(Icon::Close),
+        "Remove zone",
+        PressTone::Danger,
+    );
+    if del_r.changed {
+        emit_edit(
+            out,
+            cx.part,
+            0,
+            EditOp::RemoveZone {
+                group: z.group,
+                zone: z.index,
+            },
+        );
+    }
+    let name = if z.sample_name.is_empty() {
+        format!("Zone {}", z.index + 1)
     } else {
-        Tone::Success
+        z.sample_name
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(&z.sample_name)
+            .to_owned()
     };
-    let name = ui::text(t, s.name.as_str(), TextSize::Caption, TextTone::Primary);
-    let lead = strip_nowrap(t, [dot(t, tone), name]);
-    let said = A11y::new(format!("Select script slot {}", s.slot + 1), "button");
-    ui::item(t, &id, picked, None, lead, ui::num(t, &s.language, "Luau")).control(said)
-}
-
-fn macro_head(
-    ui: &mut Ui,
-    cx: &TreeCx<'_>,
-    state: &mut WorkbenchUiState,
-    out: &mut Vec<Action>,
-) -> El {
-    let (t, part, count) = (cx.t, cx.part, cx.snap.macros.len());
-    let id = format!("ed-{part}-tree-add-macro");
-    let add = ui::press(ui, t, id, Some(Icon::Plus), "Add macro", PressTone::Quiet);
-    if add.changed {
-        let op = EditOp::AddMacro {
-            name: format!("Macro {}", count + 1),
-            default_value: 0.5,
-        };
-        emit_edit(out, part, 0, op);
-        state.sub_tab = WorkbenchTab::MacrosUi;
-    }
-    ui::head(t, Plane::Sidebar, tier(t, "Macros", count), add.el)
-}
-
-fn macro_row(ui: &mut Ui, cx: &TreeCx<'_>, m: &EditorMacro, state: &mut WorkbenchUiState) -> El {
-    let t = cx.t;
-    let id = format!("ed-{}-tree-macro-{}", cx.part, m.index);
-    if activated(ui, &id) {
-        state.macro_selected = m.index;
-        state.sub_tab = WorkbenchTab::MacrosUi;
-    }
-    let picked = state.sub_tab == WorkbenchTab::MacrosUi && state.macro_selected == m.index;
-    let name = ui::text(t, &m.name, TextSize::Caption, TextTone::Primary);
-    let bound = ui::num(t, m.bindings.len().to_string(), "0");
-    ui::item(t, &id, picked, None, name, bound)
-        .control(A11y::new(format!("Select macro {}", m.name), "button"))
+    let tone = if z.purged {
+        TextTone::Secondary
+    } else {
+        TextTone::Primary
+    };
+    let lead = row([ui::text(t, name, TextSize::Caption, tone)])
+        .pad((0.0, 0.0, 0.0, t.space.l))
+        .align(Align::Center)
+        .flex(1.0)
+        .min_w(0)
+        .tip(z.sample_name.clone());
+    let keys = format!("{} {}", note_name(z.key_lo), note_name(z.key_hi));
+    let end = strip_nowrap(
+        t,
+        [
+            ui::num(t, keys, "C-2"),
+            ui::tight([purge_r.el.tip("Purge sample"), del_r.el]),
+        ],
+    );
+    ui::item_focused(ui, t, &id, picked, None, lead, end)
+        .control(A11y::new(format!("Select zone {}", z.index + 1), "button"))
 }
 
 fn build_context_menu_items(
@@ -1058,7 +1044,7 @@ fn apply_context_action(
             selection.scope = EditScope::Bus { part: part_u8, bus };
             selection.active_rack = EditorRack::Bus(bus);
             selection.pillar = EditorPillar::Processing;
-            state.sub_tab = WorkbenchTab::FxBuses;
+            state.sub_tab = WorkbenchTab::MixInspector;
             state.last_pillar = EditorPillar::Processing;
         }
         TreeCtxAction::SetBusOutput(bus, output) => {
@@ -1107,21 +1093,21 @@ fn apply_context_action(
                 part: part_u8,
                 group,
             };
+            selection.active_rack = EditorRack::Group(group);
+            state.last_valid_group = Some(group);
+            state.explicit_root = false;
+            state.clear_zone_selection(Some(group));
             selection.pillar = EditorPillar::Components;
-            state.sub_tab = WorkbenchTab::MapWave;
+            state.sub_tab = WorkbenchTab::Map;
             state.last_pillar = EditorPillar::Components;
         }
         TreeCtxAction::RemoveGroup(group) => {
             emit_edit(out, part, 0, EditOp::RemoveGroup { group });
         }
         TreeCtxAction::EditZone(group, zone) => {
-            selection.scope = EditScope::Zone {
-                part: part_u8,
-                group,
-                zone,
-            };
+            state.select_zone_plain(part_u8, group, zone, selection);
             selection.pillar = EditorPillar::Components;
-            state.sub_tab = WorkbenchTab::MapWave;
+            state.sub_tab = WorkbenchTab::Map;
             state.last_pillar = EditorPillar::Components;
         }
         TreeCtxAction::RevealSample(path) => {

@@ -214,8 +214,8 @@ fn mapping_wave_crud_automap_modal_slices_and_os_file_drop() {
         } if path == "/samples/Violin_D4.wav"
     )));
 
-    // Purge emits SetZonePurged
-    let acts = click_id(&mut bench, &mut app, "ed-0-zone-0-purge");
+    // Purge emits SetZonePurged from the contextual tree's inline zone purge switch
+    let acts = click_id(&mut bench, &mut app, "ed-0-tree-zone-0-0-p");
     assert!(acts.iter().any(|a| matches!(
         a,
         Action::Edit {
@@ -242,6 +242,10 @@ fn mapping_wave_crud_automap_modal_slices_and_os_file_drop() {
             ..
         } if !paths.is_empty()
     )));
+
+    // Explicitly select Zone 0 in the contextual tree to open its Sample Bed (no silent zone-0 fallback)
+    let _ = click_id(&mut bench, &mut app, "ed-0-tree-zone-0-0");
+    settle(&mut bench, &mut app);
 
     // Scroll main workbench pane so the Wave/Loop/Slice toolbar is in view, then test LoopMode + 4 Slices
     if let (Some(sr), Some(btn_r)) = (
@@ -359,10 +363,8 @@ fn modulation_dual_mode_macros_and_explicit_script_compile() {
         } if source == "LFO 1" && target == "Filter Resonance"
     )));
 
-    // Switch to Macros & UI tab (index 4 in ed-0-tabs)
-    let _ = click_id(&mut bench, &mut app, "ed-0-tabs:4");
-    settle(&mut bench, &mut app);
-    let acts = click_id(&mut bench, &mut app, "ed-0-macro-add");
+    // Macros now live inside the unified Mod workspace (same tab: no separate Macros tab)
+    let acts = click_id(&mut bench, &mut app, "ed-0-mod-macro-add");
     assert!(acts.iter().any(|a| matches!(
         a,
         Action::Edit {
@@ -371,6 +373,9 @@ fn modulation_dual_mode_macros_and_explicit_script_compile() {
             ..
         }
     )));
+    // Select Macro 0 in the unified navigator to open its live value + binding editor
+    let _ = click_id(&mut bench, &mut app, "ed-0-mod-chip-macro-0");
+    settle(&mut bench, &mut app);
     let acts = click_id(&mut bench, &mut app, "ed-0-macro-bind-add");
     assert!(acts.iter().any(|a| matches!(
         a,
@@ -385,10 +390,10 @@ fn modulation_dual_mode_macros_and_explicit_script_compile() {
         } if target_id.starts_with("editor:")
     )));
 
-    // Dragging the live macro knob MUST emit EditOp::SetMacroValue (not only local UI state!)
-    let knob_r = bench.rect("ed-0-macro-live-0");
+    // Dragging the live macro slider inside Mod MUST emit EditOp::SetMacroValue
+    let knob_r = bench.rect("ed-0-mod-macro-val-0");
     let start = centre(knob_r);
-    let end = morf::Vec2::new(start.x, start.y - 40.0);
+    let end = morf::Vec2::new(start.x + 40.0, start.y);
     let mut drag_acts = Vec::new();
     bench.hover(start, &mut |ui| {
         let resp = app::view(ui, &mut app);
@@ -419,11 +424,11 @@ fn modulation_dual_mode_macros_and_explicit_script_compile() {
                 ..
             }
         )),
-        "dragging live macro knob must emit EditOp::SetMacroValue"
+        "dragging live macro control must emit EditOp::SetMacroValue"
     );
 
-    // Switch to Scripts tab (index 5): multi-line script editing preserves `\n` on Compile & Apply!
-    let _ = click_id(&mut bench, &mut app, "ed-0-tabs:5");
+    // Switch to Script tab (index 3 in 4-tool ed-0-tabs): multi-line script editing preserves `\n`
+    let _ = click_id(&mut bench, &mut app, "ed-0-tabs:3");
     settle(&mut bench, &mut app);
     // Insert a line via + Line and verify Compile & Apply preserves all newlines
     let _ = click_id(&mut bench, &mut app, "ed-0-scr-0-line-add");
@@ -446,10 +451,13 @@ fn modulation_dual_mode_macros_and_explicit_script_compile() {
         }
     )));
 
-    // Switch to Profiler tab (index 6) and verify real pixel render at two viewport sizes
-    let _ = click_id(&mut bench, &mut app, "ed-0-tabs:6");
+    // Profiler readings are folded into the unified Health tab (`app::Tab::Report`)
+    app.view.tab = app::Tab::Report;
     settle(&mut bench, &mut app);
-    assert!(bench.ui.rect("ed-0-prof-copy").is_some());
+    assert!(bench.ui.rect("health-scope-part-0").is_some());
+    let _ = click_id(&mut bench, &mut app, "health-scope-part-0");
+    settle(&mut bench, &mut app);
+    assert!(bench.ui.rect("health-part-readings-0").is_some());
     let pix = bench.render(1.0);
     assert!(pix.width() > 0 && pix.height() > 0);
 }
@@ -615,14 +623,14 @@ fn every_canvas_is_wider_than_its_param_rail() {
         let mut bench = Bench::new(size);
         let mut app = studio_app(None);
         settle(&mut bench, &mut app);
-        let _ = click_id(&mut bench, &mut app, "ed-0-tabs:3");
+        let _ = click_id(&mut bench, &mut app, "ed-0-tabs:2");
         settle(&mut bench, &mut app);
         let wider = |bench: &Bench, canvas: &str, param: &str| {
             let (canvas, param) = (bench.rect(canvas), bench.rect(param));
             assert!(canvas.w > param.w, "{size:?}: {canvas:?} beside {param:?}");
             canvas
         };
-        // Two LFO tiles and the Amp Env tile stand side by side inside the dock without scrolling.
+        // Two LFO tiles and the Amp Env tile stand side by side inside the unified navigator.
         let dock = bench.rect("ed-0-mod-dock-scroll");
         let lfo0_tile = bench.rect("ed-0-mod-tile-lfo-0");
         let lfo1_tile = bench.rect("ed-0-mod-tile-lfo-1");
@@ -646,7 +654,9 @@ fn every_canvas_is_wider_than_its_param_rail() {
         settle(&mut bench, &mut app);
         wider(&bench, "ed-0-mod-env-curve", "ed-0-mod-env-a");
 
-        let _ = click_id(&mut bench, &mut app, "ed-0-tabs:2");
+        // FX rack inspector lives under Processing / Mix scope rather than a redundant Edit tab
+        app.view.editor_selection.pillar = EditorPillar::Processing;
+        app.view.editor_selection.scope = EditScope::Group { part: 0, group: 0 };
         settle(&mut bench, &mut app);
         let (plot, rail) = (
             bench.rect("ed-0-fxc-rack-plot-0"),
@@ -685,8 +695,8 @@ fn an_equaliser_says_the_picked_band_under_its_curve() {
     if let Some(snap) = app.parts[0].editor.as_mut() {
         snap.effects[0].shape = EditorShape::Eq([EditorBandShape::Bell; 4]);
     }
-    settle(&mut bench, &mut app);
-    let _ = click_id(&mut bench, &mut app, "ed-0-tabs:2");
+    app.view.editor_selection.pillar = EditorPillar::Processing;
+    app.view.editor_selection.scope = EditScope::Group { part: 0, group: 0 };
     settle(&mut bench, &mut app);
     let plot = bench.rect("ed-0-fxc-rack-plot-0");
     let shown = |bench: &Bench| -> Vec<usize> {
@@ -705,18 +715,28 @@ fn an_equaliser_says_the_picked_band_under_its_curve() {
 }
 
 #[test]
-fn all_seven_tabs_render_cleanly_at_compact_and_wide_viewports() {
+fn all_four_tools_render_cleanly_with_contextual_tree_at_compact_and_wide_viewports() {
     for size in [(1280.0, 800.0), (960.0, 640.0)] {
         let mut bench = Bench::new(size);
         let mut app = editor_app();
         settle(&mut bench, &mut app);
-        for tab_i in 0..7 {
+        assert!(
+            bench.ui.rect("ed-0-tabs:4").is_none(),
+            "PR 4 consolidates the Edit workbench into 4 tools (Map, Sound, Mod, Script)"
+        );
+        for tab_i in 0..4 {
             let tab_id = format!("ed-0-tabs:{tab_i}");
             let _ = click_id(&mut bench, &mut app, &tab_id);
             settle(&mut bench, &mut app);
             assert!(
                 bench.ui.rect("ed-0-main-scroll").is_some(),
                 "tab {tab_i} at {size:?} must lay out main workbench pane"
+            );
+            let expects_tree = tab_i <= 1; // Map (0) & Sound (1) show contextual tree; Mod (2) & Script (3) reclaim full width
+            assert_eq!(
+                bench.ui.rect("ed-0-tree-scroll").is_some(),
+                expects_tree,
+                "contextual tree visibility mismatch on tab {tab_i} at {size:?}"
             );
             let pix = bench.render(1.0);
             assert!(pix.width() > 0 && pix.height() > 0);

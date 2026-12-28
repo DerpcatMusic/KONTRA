@@ -385,9 +385,260 @@ impl SnapshotSlot {
     }
 }
 
+/// Whether this plugin build declares a host MIDI output port (`moose.toml`: `midi_output = false`).
+pub(crate) const MIDI_OUTPUT_SUPPORTED: bool = false;
+
+/// Per-slot persisted & live articulation selection/order state keyed by stable keyswitch MIDI note.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PartArticulationState {
+    pub generation: u64,
+    pub active: Option<u8>,
+    pub default_key: Option<u8>,
+    pub order: Vec<u8>,
+}
+
 struct QueuedRequest {
     rev: u64,
     req: Request,
+}
+
+/// Stable host slot targeted by `req`, when the command operates on a specific part slot.
+fn target_slot_of(req: &Request) -> Option<usize> {
+    use kontra_ui::app::Action;
+    match req {
+        Request::Ui(edit) => edit.slot,
+        Request::Edit { part, .. }
+        | Request::UndoEdit(part)
+        | Request::RedoEdit(part)
+        | Request::ToggleAb(part)
+        | Request::SaveDelta(part) => Some(*part),
+        Request::Browse(
+            Action::Replace { part, .. }
+            | Action::Switch { part, .. }
+            | Action::Step { part, .. }
+            | Action::Preset { part, .. },
+        ) => Some(*part),
+        Request::Browse(Action::Load {
+            into: Some(part), ..
+        }) => Some(*part),
+        _ => None,
+    }
+}
+
+/// Resolves a part's Perform-projected articulations with persisted user order,
+/// default keyswitch, and currently active keyswitch. Non-playable (filter-only)
+/// derivations are returned verbatim without allowing mutations.
+pub(crate) fn resolve_articulations(
+    proj: &kontra_host::state::PerformProjection,
+    state: Option<&PartArticulationState>,
+) -> (Vec<(String, Option<u8>)>, usize, usize) {
+    if !proj.articulations_playable {
+        return (proj.articulations.clone(), 0, 0);
+    }
+    let mut ordered: Vec<(String, Option<u8>)> = Vec::with_capacity(proj.articulations.len());
+    if let Some(st) = state
+        && !st.order.is_empty()
+    {
+        for &ks in &st.order {
+            if let Some(entry) = proj.articulations.iter().find(|(_, k)| *k == Some(ks))
+                && !ordered.iter().any(|(_, k)| *k == Some(ks))
+            {
+                ordered.push(entry.clone());
+            }
+        }
+    }
+    for entry in &proj.articulations {
+        if !ordered
+            .iter()
+            .any(|(_, k)| *k == entry.1 && entry.1.is_some())
+        {
+            ordered.push(entry.clone());
+        }
+    }
+    let default_idx = state
+        .and_then(|st| st.default_key)
+        .and_then(|ks| ordered.iter().position(|(_, k)| *k == Some(ks)))
+        .unwrap_or_else(|| {
+            proj.default_articulation
+                .min(ordered.len().saturating_sub(1))
+        });
+    let active_idx = state
+        .and_then(|st| st.active)
+        .and_then(|ks| ordered.iter().position(|(_, k)| *k == Some(ks)))
+        .unwrap_or(default_idx);
+    (ordered, active_idx, default_idx)
+}
+
+/// Dispatches native UI actions that span rack state and plugin-level shared
+/// preferences (`Duplicate`, `Velocity`, `MidiThru`, and keyswitch-backed
+/// `Articulation` / `DefaultArticulation` / `MoveArticulation`), delegating
+/// all other edits to [`editor::apply`].
+pub(crate) fn dispatch_native_ui_action(
+    p: &KontraParams,
+    rack: &mut Rack,
+    edit: editor::Edit,
+    report: &mut Vec<String>,
+) {
+    use kontra_ui::app::Action;
+    match &edit.action {
+        Action::Duplicate(_) => {
+            let Some(slot) = edit.slot else {
+                return;
+            };
+            let src_gen = rack.part_generation(slot);
+            match rack.duplicate_part(slot) {
+                Ok(dest) => {
+                    if let (Some(old_gen), Some(new_gen)) = (src_gen, rack.part_generation(dest)) {
+                        let copied_vel = lock(&p.shared.part_velocity)
+                            .get(&slot)
+                            .copied()
+                            .filter(|&(g, _)| g == old_gen)
+                            .map(|(_, v)| v);
+                        if let Some(vel) = copied_vel {
+                            lock(&p.shared.part_velocity).insert(dest, (new_gen, vel));
+                        }
+                        let copied_art = lock(&p.shared.part_articulations)
+                            .get(&slot)
+                            .filter(|s| s.generation == old_gen)
+                            .cloned();
+                        if let Some(mut art) = copied_art {
+                            art.generation = new_gen;
+                            lock(&p.shared.part_articulations).insert(dest, art);
+                        }
+                    }
+                }
+                Err(err) => {
+                    report.push(format!("Could not duplicate part {}: {err}", slot + 1));
+                }
+            }
+        }
+        Action::Velocity(_, vel) => {
+            let Some(slot) = edit.slot else {
+                return;
+            };
+            if let Some(generation) = rack.part_generation(slot) {
+                lock(&p.shared.part_velocity).insert(slot, (generation, (*vel).min(127)));
+            }
+        }
+        Action::MidiThru(on) => {
+            if !MIDI_OUTPUT_SUPPORTED {
+                p.shared.midi_thru.store(false, Ordering::Release);
+                if *on {
+                    report.push(
+                        "MIDI Thru is unavailable: this KONTRA build does not expose a host MIDI output port."
+                            .to_string(),
+                    );
+                }
+            } else {
+                p.shared.midi_thru.store(*on, Ordering::Release);
+            }
+        }
+        Action::Articulation(_, idx) => {
+            let Some(slot) = edit.slot else {
+                return;
+            };
+            let Some(generation) = rack.part_generation(slot) else {
+                return;
+            };
+            let Some(proj) = rack.perform_projection(slot) else {
+                return;
+            };
+            if !proj.articulations_playable {
+                return;
+            }
+            let target_ks = {
+                let map = lock(&p.shared.part_articulations);
+                let existing = map.get(&slot).filter(|s| s.generation == generation);
+                let (items, _, _) = resolve_articulations(&proj, existing);
+                items.get(*idx).and_then(|&(_, k)| k)
+            };
+            if let Some(ks) = target_ks {
+                let _ = rack.trigger_articulation(slot, ks);
+                let mut map = lock(&p.shared.part_articulations);
+                let entry = map.entry(slot).or_default();
+                if entry.generation != generation {
+                    *entry = PartArticulationState {
+                        generation,
+                        ..Default::default()
+                    };
+                }
+                entry.active = Some(ks);
+            }
+        }
+        Action::DefaultArticulation(_, idx) => {
+            let Some(slot) = edit.slot else {
+                return;
+            };
+            let Some(generation) = rack.part_generation(slot) else {
+                return;
+            };
+            let Some(proj) = rack.perform_projection(slot) else {
+                return;
+            };
+            if !proj.articulations_playable {
+                return;
+            }
+            let mut map = lock(&p.shared.part_articulations);
+            let existing = map.get(&slot).filter(|s| s.generation == generation);
+            let (items, _, _) = resolve_articulations(&proj, existing);
+            if let Some(ks) = items.get(*idx).and_then(|&(_, k)| k) {
+                let entry = map.entry(slot).or_default();
+                if entry.generation != generation {
+                    *entry = PartArticulationState {
+                        generation,
+                        ..Default::default()
+                    };
+                }
+                entry.default_key = Some(ks);
+            }
+        }
+        Action::MoveArticulation { from, to, .. } => {
+            let Some(slot) = edit.slot else {
+                return;
+            };
+            let Some(generation) = rack.part_generation(slot) else {
+                return;
+            };
+            let Some(proj) = rack.perform_projection(slot) else {
+                return;
+            };
+            if !proj.articulations_playable {
+                return;
+            }
+            let mut map = lock(&p.shared.part_articulations);
+            let existing = map.get(&slot).filter(|s| s.generation == generation);
+            let (items, _, _) = resolve_articulations(&proj, existing);
+            let mut keys: Vec<u8> = items.iter().filter_map(|&(_, k)| k).collect();
+            if *from < keys.len() && *to < keys.len() && *from != *to {
+                let moved = keys.remove(*from);
+                keys.insert(*to, moved);
+                let entry = map.entry(slot).or_default();
+                if entry.generation != generation {
+                    *entry = PartArticulationState {
+                        generation,
+                        ..Default::default()
+                    };
+                }
+                entry.order = keys;
+            }
+        }
+        Action::Remove(_) => {
+            if let Some(slot) = edit.slot {
+                lock(&p.shared.part_velocity).remove(&slot);
+                lock(&p.shared.part_articulations).remove(&slot);
+            }
+            editor::apply(rack, edit);
+        }
+        _ => editor::apply(rack, edit),
+    }
+}
+
+/// Returns `true` when `expected_gen` no longer matches the current occupant of `target_slot`.
+fn is_stale_generation(rack: &Rack, req: &Request, expected_gen: Option<u64>) -> bool {
+    let (Some(expected), Some(slot)) = (expected_gen, target_slot_of(req)) else {
+        return false;
+    };
+    rack.part_generation(slot) != Some(expected)
 }
 
 #[derive(Clone)]
@@ -859,6 +1110,9 @@ pub struct Shared {
     /// Bumped whenever `player` is replaced so `KontraView` refreshes its cached clone.
     player_gen: AtomicU64,
     requests: Mutex<Vec<QueuedRequest>>,
+    /// Optional validated occupant generation per queued request `rev`.
+    /// Stored out-of-band so `QueuedRequest` stays structurally stable.
+    request_gens: Mutex<std::collections::HashMap<u64, u64>>,
     /// Always acquired *after* `requests` when taking both locks.
     state_journal: Mutex<StateJournal>,
     /// The editor's edits asked for and carried out, in order: the
@@ -881,6 +1135,12 @@ pub struct Shared {
     view: SnapshotSlot,
     /// Exported temp `.mid` path waiting for the open editor to hand to `ui.drag_files`.
     exported_midi: Mutex<Option<std::path::PathBuf>>,
+    /// Per-slot audition velocity override `(generation, velocity)` (`0` = Auto, `1..=127` = fixed).
+    pub(crate) part_velocity: Mutex<std::collections::HashMap<usize, (u64, u8)>>,
+    /// Per-slot articulation active/default/order state keyed by host slot ID.
+    pub(crate) part_articulations: Mutex<std::collections::HashMap<usize, PartArticulationState>>,
+    /// Effective MIDI Thru flag (always `false` when `!MIDI_OUTPUT_SUPPORTED`).
+    pub(crate) midi_thru: AtomicBool,
     dirty: AtomicBool,
     /// Coalesced wakeup slot for the currently open editor window.
     waker: moose_morf::WakeSlot,
@@ -1253,8 +1513,14 @@ impl Shared {
     }
 
     pub fn request(&self, r: Request) {
+        self.request_targeted(r, None);
+    }
+
+    /// Queues `r` tagged with an optional validated occupant `generation`; stale
+    /// commands whose slot was removed or replaced before execution are rejected.
+    pub fn request_targeted(&self, r: Request, generation: Option<u64>) {
         if let Request::Ui(edit) = r {
-            self.request_ui(edit);
+            self.request_ui_targeted(edit, generation, String::new());
             return;
         }
         if r.loads() {
@@ -1281,6 +1547,9 @@ impl Shared {
                 Request::ToggleAb(part) => journal.record(OverlayAction::ToggleAb(*part)),
                 _ => journal.next_rev(),
             };
+            if let Some(expected_gen) = generation {
+                lock(&self.request_gens).insert(rev, expected_gen);
+            }
             requests.push(QueuedRequest { rev, req: r });
         }
         self.wake_tick();
@@ -1305,7 +1574,16 @@ impl Shared {
         self.request_ui_with_widget_name(edit, widget_name)
     }
 
-    pub fn request_ui_with_widget_name(&self, mut edit: editor::Edit, widget_name: String) -> u64 {
+    pub fn request_ui_with_widget_name(&self, edit: editor::Edit, widget_name: String) -> u64 {
+        self.request_ui_targeted(edit, None, widget_name)
+    }
+
+    pub fn request_ui_targeted(
+        &self,
+        mut edit: editor::Edit,
+        generation: Option<u64>,
+        widget_name: String,
+    ) -> u64 {
         let seq = {
             let mut requests = lock(&self.requests);
             let mut journal = lock(&self.state_journal);
@@ -1316,6 +1594,9 @@ impl Shared {
                 action: edit.action.clone(),
                 widget_name,
             });
+            if let Some(expected_gen) = generation {
+                lock(&self.request_gens).insert(rev, expected_gen);
+            }
             requests.push(QueuedRequest {
                 rev,
                 req: Request::Ui(edit),
@@ -1464,6 +1745,7 @@ impl KontraParams {
                     let mut applied_revs = Vec::new();
                     let mut deferred = Vec::new();
                     let mut blocked = false;
+                    let mut req_gens = lock(&self.shared.request_gens);
                     for q in std::mem::take(&mut *requests) {
                         if blocked {
                             deferred.push(q);
@@ -1474,13 +1756,24 @@ impl KontraParams {
                                 blocked = true;
                                 deferred.push(q);
                             }
+                            Request::Ui(ref edit)
+                                if matches!(
+                                    edit.action,
+                                    kontra_ui::app::Action::Duplicate(_)
+                                        | kontra_ui::app::Action::MidiThru(true)
+                                ) =>
+                            {
+                                blocked = true;
+                                deferred.push(q);
+                            }
                             Request::Ui(_)
                             | Request::Edit { .. }
                             | Request::UndoEdit(_)
                             | Request::RedoEdit(_)
                             | Request::ToggleAb(_) => {
                                 applied_revs.push(q.rev);
-                                to_apply.push(q.req);
+                                let expected_gen = req_gens.remove(&q.rev);
+                                to_apply.push((expected_gen, q.req));
                             }
                             other => deferred.push(QueuedRequest {
                                 rev: q.rev,
@@ -1497,11 +1790,15 @@ impl KontraParams {
                 self.write_journal_if_dirty();
                 return;
             }
-            for req in to_apply {
+            for (expected_gen, req) in to_apply {
+                if is_stale_generation(rack, &req, expected_gen) {
+                    continue;
+                }
                 match req {
                     Request::Ui(edit) => {
                         let seq = edit.seq;
-                        editor::apply(rack, edit);
+                        let mut ignored = Vec::new();
+                        dispatch_native_ui_action(self, rack, edit, &mut ignored);
                         if seq > 0 {
                             self.shared.ui_applied.fetch_max(seq, Ordering::AcqRel);
                         }
@@ -1691,6 +1988,7 @@ impl KontraParams {
             journal.base_dirty = false;
             journal.restore_pending = true;
             journal.pending.clear();
+            lock(&self.shared.request_gens).clear();
             self.shared.base_gen.fetch_add(1, Ordering::AcqRel);
             let rev = journal.next_rev();
             requests.push(QueuedRequest {
@@ -2050,17 +2348,34 @@ impl BackgroundTask for Tick {
             .iter()
             .any(|(_, r)| matches!(r, Request::Restore(_)));
         for (revs, r) in requests {
+            let expected_gen = {
+                let mut req_gens = lock(&p.shared.request_gens);
+                let mut found = None;
+                for &rev in &revs {
+                    if let Some(g) = req_gens.remove(&rev) {
+                        found = Some(g);
+                    }
+                }
+                found
+            };
             if defer_rest && !matches!(r, Request::Restore(_) | Request::Notice(_)) {
                 if let Some((&last_rev, earlier)) = revs.split_last() {
                     // Earlier coalesced moves are strictly superseded by `last_rev`;
                     // prune them so they never leak in `StateJournal::pending` or
                     // overwrite `last_rev` on capture().
                     applied_revs.extend_from_slice(earlier);
+                    if let Some(g) = expected_gen {
+                        lock(&p.shared.request_gens).insert(last_rev, g);
+                    }
                     deferred_after_restore.push(QueuedRequest {
                         rev: last_rev,
                         req: r,
                     });
                 }
+                continue;
+            }
+            if is_stale_generation(rack, &r, expected_gen) {
+                applied_revs.extend(revs);
                 continue;
             }
             let loads = r.loads();
@@ -2121,7 +2436,7 @@ impl BackgroundTask for Tick {
                 Request::Notice(message) => report.push(message),
                 Request::Ui(edit) => {
                     let seq = edit.seq;
-                    editor::apply(rack, edit);
+                    dispatch_native_ui_action(p, rack, edit, &mut report);
                     if seq > 0 {
                         p.shared.ui_applied.fetch_max(seq, Ordering::AcqRel);
                     } else {
@@ -2360,9 +2675,18 @@ impl BackgroundTask for Tick {
             if lock(&p.shared.nui_meter_gate).should_update(&meters, std::time::Instant::now()) {
                 rack.update_nui_meters(&meters);
             }
+            let part_velocity = lock(&p.shared.part_velocity).clone();
+            let part_articulations = lock(&p.shared.part_articulations).clone();
             (
                 epoch,
-                editor::Snapshot::extract(&prev_snap, rack, meters, browser_gen),
+                editor::Snapshot::extract(
+                    &prev_snap,
+                    rack,
+                    meters,
+                    browser_gen,
+                    &part_velocity,
+                    &part_articulations,
+                ),
             )
         });
         // Release the rack lock BEFORE writing reports, reading browser metadata,
@@ -2922,14 +3246,23 @@ fn build_rack(
                 deferred.push(q);
                 continue;
             }
+            let expected_gen = lock(&p.shared.request_gens).remove(&q.rev);
+            if is_stale_generation(&r, &q.req, expected_gen) {
+                applied_revs.push(q.rev);
+                continue;
+            }
             match q.req {
                 Request::Restore(_) | Request::Load { .. } => {
+                    if let Some(g) = expected_gen {
+                        lock(&p.shared.request_gens).insert(q.rev, g);
+                    }
                     blocked_by_load = true;
                     deferred.push(q);
                 }
                 Request::Ui(edit) => {
                     let seq = edit.seq;
-                    editor::apply(&mut r, edit);
+                    let mut ignored = Vec::new();
+                    dispatch_native_ui_action(p, &mut r, edit, &mut ignored);
                     if seq > 0 {
                         p.shared.ui_applied.fetch_max(seq, Ordering::AcqRel);
                     } else {
@@ -2953,10 +3286,15 @@ fn build_rack(
                     let _ = r.toggle_ab(part);
                     applied_revs.push(q.rev);
                 }
-                other => deferred.push(QueuedRequest {
-                    rev: q.rev,
-                    req: other,
-                }),
+                other => {
+                    if let Some(g) = expected_gen {
+                        lock(&p.shared.request_gens).insert(q.rev, g);
+                    }
+                    deferred.push(QueuedRequest {
+                        rev: q.rev,
+                        req: other,
+                    });
+                }
             }
         }
         if !deferred.is_empty() {

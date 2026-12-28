@@ -308,6 +308,30 @@ pub(crate) fn live(at: SavedRack) -> RackAt {
     }
 }
 
+/// Lightweight live Perform projection for one rack part (macros, playable range,
+/// counts, group names, and keyswitch-backed articulations) built without hydrating
+/// or cloning the full [`kontra_protocol::edit::EditorSnapshot`] zone table.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PerformProjection {
+    /// Authorable / live performance macros on this part.
+    pub macros: Vec<kontra_protocol::edit::EditorMacro>,
+    /// Inclusive playable MIDI key range `(lo, hi)` across prepared zones, if any.
+    pub key_range: Option<(u8, u8)>,
+    /// Total zone count in the loaded plan.
+    pub zone_count: usize,
+    /// Total group count in the loaded plan.
+    pub group_count: usize,
+    /// Group display names in plan order.
+    pub group_names: Vec<String>,
+    /// Part articulations `(label, keyswitch_midi_note)`.
+    pub articulations: Vec<(String, Option<u8>)>,
+    /// Index of the instrument's default articulation.
+    pub default_articulation: usize,
+    /// `true` when articulations have real engine keyswitch triggers;
+    /// `false` when derived only for filtering/inspection.
+    pub articulations_playable: bool,
+}
+
 /// The editor's view as a project keeps it: its tab, panels and sizes,
 /// and how each part sits. The numbers index the editor's own lists.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -350,11 +374,27 @@ pub struct SavedView {
     /// Whether the structure tree's groups are folded away.
     #[serde(default)]
     pub groups_collapsed: bool,
+    /// Validated active host rack slot, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_slot: Option<usize>,
+    /// User display order of stable host slots (presentation only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub display_order: Vec<usize>,
+    /// Active top-level workspace: 0 Perform, 1 Edit, 2 Mix, 3 Health.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<u8>,
+    /// Active left rail: 0 None, 1 Browse, 2 Parts, 3 Structure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_rail: Option<u8>,
+    /// Explicit Perform-only multi-part comparison mode.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compare_parts: bool,
     pub parts: Vec<SavedPartView>,
 }
 
 /// One rack part in the editor: unfolded, and its tab.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SavedPartView {
     pub part: usize,
     pub open: bool,
@@ -362,6 +402,19 @@ pub struct SavedPartView {
     /// Its own look, 1 + the view's index; 0 follows the view's.
     #[serde(default)]
     pub look: u8,
+    /// Per-part audition velocity override: 0 = Auto (as played), 1..=127 = fixed.
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub velocity: u8,
+    /// Persisted default articulation keyswitch note (`0..=127`), if user-assigned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_articulation: Option<u8>,
+    /// Persisted display order of keyswitch MIDI notes for this part.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub articulation_order: Vec<u8>,
+}
+
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
 }
 
 impl SavedView {
@@ -499,56 +552,61 @@ impl Rack {
     /// The rack as a project saves it. In-memory scratch instruments are saved
     /// under [`SCRATCH_PATH_PREFIX`] with their full `editor_ops` so they reload
     /// losslessly.
+    /// Captures one loaded part as a [`SavedPart`] (shared by [`Self::save`] and
+    /// [`Self::duplicate_part`]).
+    #[must_use]
+    pub(crate) fn save_part(&self, part: usize) -> Option<SavedPart> {
+        let p = self.parts().get(part)?.as_ref()?;
+        // A preset (the player's, or an instrument's snapshot) saves
+        // its base as the part's file: a reopen loads that by path,
+        // with no library scan to find it, and names the preset.
+        let user =
+            (p.path.as_deref()).filter(|f| p.source.is_some() && crate::instrument::is_preset(f));
+        let file_path = if user.is_some() { &p.source } else { &p.path }.clone();
+        let path = match file_path {
+            Some(path) => path,
+            None if p.editor_state.format_tag == "KONTRA"
+                || !p.editor_state.history.committed_ops().is_empty() =>
+            {
+                PathBuf::from(format!("{SCRATCH_PATH_PREFIX}{}", p.name))
+            }
+            None => return None,
+        };
+        Some(SavedPart {
+            part,
+            path,
+            preset: user.map(std::path::Path::to_owned),
+            channel: p.mix.channel,
+            output: p.mix.output,
+            gain: p.mix.gain,
+            pan: p.mix.pan,
+            tune: p.editor_state.instrument_mix.2,
+            solo: p.solo,
+            mute: p.mute,
+            scripts: self.saved_scripts(part),
+            delays: p.delays.clone(),
+            slot_types: saved_slots(&p.slots()).0,
+            slot_responses: saved_slots(&p.slots()).1,
+            mixer: p.mixer.edits().to_vec(),
+            load_overrides: p.load_overrides.clone(),
+            modified: p.modified,
+            note_length: p.note_length,
+            sound_edits: p.editor_state.sound_edits.clone(),
+            editor_ops: p.editor_state.history.committed_ops(),
+            direct_controls: p.editor_state.direct_controls.clone(),
+            groups_purged: self.saved_purges(part),
+            group_levels: self.saved_levels(part),
+            group_cycles: self.saved_cycles(part),
+        })
+    }
+
     #[must_use]
     pub fn save(&self) -> Saved {
         if let Some(pending) = self.pending_restore() {
             return pending.clone();
         }
-        let parts = (self.parts().iter().enumerate())
-            .filter_map(|(part, p)| {
-                let p = p.as_ref()?;
-                // A preset (the player's, or an instrument's snapshot) saves
-                // its base as the part's file: a reopen loads that by path,
-                // with no library scan to find it, and names the preset.
-                let user = (p.path.as_deref())
-                    .filter(|f| p.source.is_some() && crate::instrument::is_preset(f));
-                let file_path = if user.is_some() { &p.source } else { &p.path }.clone();
-                let path = match file_path {
-                    Some(path) => path,
-                    None if p.editor_state.format_tag == "KONTRA"
-                        || !p.editor_state.history.committed_ops().is_empty() =>
-                    {
-                        PathBuf::from(format!("{SCRATCH_PATH_PREFIX}{}", p.name))
-                    }
-                    None => return None,
-                };
-                Some(SavedPart {
-                    part,
-                    path,
-                    preset: user.map(std::path::Path::to_owned),
-                    channel: p.mix.channel,
-                    output: p.mix.output,
-                    gain: p.mix.gain,
-                    pan: p.mix.pan,
-                    tune: p.editor_state.instrument_mix.2,
-                    solo: p.solo,
-                    mute: p.mute,
-                    scripts: self.saved_scripts(part),
-                    delays: p.delays.clone(),
-                    slot_types: saved_slots(&p.slots()).0,
-                    slot_responses: saved_slots(&p.slots()).1,
-                    mixer: p.mixer.edits().to_vec(),
-                    load_overrides: p.load_overrides.clone(),
-                    modified: p.modified,
-                    note_length: p.note_length,
-                    sound_edits: p.editor_state.sound_edits.clone(),
-                    editor_ops: p.editor_state.history.committed_ops(),
-                    direct_controls: p.editor_state.direct_controls.clone(),
-                    groups_purged: self.saved_purges(part),
-                    group_levels: self.saved_levels(part),
-                    group_cycles: self.saved_cycles(part),
-                })
-            })
+        let parts = (0..self.parts().len())
+            .filter_map(|part| self.save_part(part))
             // A part still loading saves as what it loads.
             .filter(|p: &SavedPart| !self.running().any(|r| r.part == p.part))
             .chain(self.running().cloned())

@@ -1,5 +1,6 @@
-//! The report: live CPU profiler & diagnostics graphs, plus what did not load
-//! or play as the source meant.
+//! Unified Health view: global CPU profiler & diagnostics graphs, scoped per-part voice/memory/
+//! zone/group telemetry (folded from `editor::profiler`), loaded instrument script health, and
+//! compatibility report log.
 
 use kontra_design::ui::{self, Plane, PressTone, SwitchKind, TextSize, TextTone};
 use kontra_design::{
@@ -9,9 +10,16 @@ use kontra_design::{
 use kontra_protocol::{PERF_HISTORY_LEN, PerfSnapshot, PerfStage};
 use morf::prelude::*;
 
-use super::{Action, App, Part, ScriptIssue};
+use super::{Action, App, Part, ScriptIssue, editor::profiler};
 use crate::theme::{CONTROL, HAIR, INSET, MARK, SPACE, TEXT, TIGHT, accent, secondary, warning};
 use morf_kit::{Face, label};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum HealthScope {
+    #[default]
+    All,
+    Part(usize),
+}
 
 fn stage_color(stage: PerfStage) -> Color {
     kontra_design::stage_color(match stage {
@@ -659,6 +667,99 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
             .scroll()
             .id("report-list")
     };
+    let mut scope = *ui.local::<HealthScope>("health-scope");
+    if let HealthScope::Part(idx) = scope
+        && idx >= app.parts.len()
+    {
+        scope = HealthScope::All;
+    }
+
+    let mut scope_chips: Vec<El> = Vec::with_capacity(app.parts.len() + 1);
+    let mut all_on = scope == HealthScope::All;
+    let all_chip = ui::switch(
+        ui,
+        &t,
+        "health-scope-all",
+        SwitchKind::Plain,
+        "All parts",
+        &mut all_on,
+        true,
+    );
+    if all_chip.changed {
+        scope = HealthScope::All;
+    }
+    scope_chips.push(all_chip.el);
+
+    for (idx, p) in app.parts.iter().enumerate() {
+        let mut on = scope == HealthScope::Part(idx);
+        let slot_num = super::selection::slot_id_of(&app.parts, idx) + 1;
+        let lbl = if p.name.trim().is_empty() {
+            format!("Part {slot_num:02}")
+        } else {
+            format!("Part {slot_num:02}: {}", p.name)
+        };
+        let chip = ui::switch(
+            ui,
+            &t,
+            format!("health-scope-part-{idx}"),
+            SwitchKind::Plain,
+            &lbl,
+            &mut on,
+            true,
+        );
+        if chip.changed {
+            scope = HealthScope::Part(idx);
+        }
+        scope_chips.push(chip.el);
+    }
+    *ui.local::<HealthScope>("health-scope") = scope;
+
+    let scope_bar = (!app.parts.is_empty()).then(|| {
+        ui::head(
+            &t,
+            Plane::Panel,
+            htight(scope_chips),
+            ui::text(
+                &t,
+                match scope {
+                    HealthScope::All => "Global + all instruments",
+                    HealthScope::Part(_) => "Part voices, memory, zones & groups",
+                },
+                TextSize::Caption,
+                TextTone::Secondary,
+            ),
+        )
+        .id("health-scope-bar")
+    });
+
+    let scoped_part_readings = match scope {
+        HealthScope::Part(idx) => app.parts.get(idx).map(|p| {
+            let body = if let Some(snap) = p.editor.as_ref() {
+                profiler::part_readings(ui, &t, p, snap, idx)
+            } else {
+                ui::text(
+                    &t,
+                    format!(
+                        "{} — {} zones, loading detailed readings…",
+                        if p.name.trim().is_empty() {
+                            "Part"
+                        } else {
+                            &p.name
+                        },
+                        p.zone_count,
+                    ),
+                    TextSize::Caption,
+                    TextTone::Secondary,
+                )
+            };
+            ui::region(&t, Plane::Panel, body)
+                .w(Len::Pct(100.))
+                .shrink(0)
+                .id(format!("health-part-readings-{idx}"))
+        }),
+        HealthScope::All => None,
+    };
+
     let toolbar = ui::head(&t, Plane::Panel, htight(tools), spacer());
     let filter_bar = ui::region(
         &t,
@@ -671,6 +772,12 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     )
     .shrink(0);
     let mut sections = vec![profiler_view(&t, &app.perf, app.stats.voices), toolbar];
+    if let Some(bar) = scope_bar {
+        sections.push(bar);
+    }
+    if let Some(readings) = scoped_part_readings {
+        sections.push(readings);
+    }
     if let Some(health_section) = parts_health_view(&t, &app.parts) {
         sections.push(health_section);
     }

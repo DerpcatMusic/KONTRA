@@ -1359,14 +1359,16 @@ fn unpictured(tree: &Interface, w: &Widget) -> bool {
         })
 }
 
-/// KONTRA sharp 0px-radius 8-plane achromatic graphite palette for `StockSkin::Minimal`.
+/// KONTRA sharp 0px-radius 8-plane achromatic graphite palette for `StockSkin::Minimal`,
+/// aligned with `kontra-design`'s OKLCH lightness ladder (`seam` L=0.340, `frame` L=0.543,
+/// `secondary` L=0.72 >= 4.5:1 WCAG AA on `Well` and `Panel`).
 const MINIMAL_WELL: u32 = 0x16_1616;
 const MINIMAL_PANEL: u32 = 0x26_2626;
 const MINIMAL_CONTROL: u32 = 0x35_3535;
-const MINIMAL_SEAM: u32 = 0x2E_2E2E;
-const MINIMAL_FRAME: u32 = 0x52_5252;
-const MINIMAL_INK: u32 = 0xEA_EAEA;
-const MINIMAL_MUTED: u32 = 0x9A_9A9A;
+const MINIMAL_SEAM: u32 = 0x39_3939;
+const MINIMAL_FRAME: u32 = 0x70_7070;
+const MINIMAL_INK: u32 = 0xE4_E4E4;
+const MINIMAL_MUTED: u32 = 0xA4_A4A4;
 
 fn minimal_button(
     wd: &Widget,
@@ -1399,7 +1401,7 @@ fn minimal_button(
                 .w(w.max(0.))
                 .h(h.max(0.))
                 .radius(0.0),
-            s.max(1.) as f32,
+            1.0,
             super::color(edge_rgba),
         ));
     }
@@ -1444,7 +1446,7 @@ fn minimal_field(
                 .w(w.max(0.))
                 .h(h.max(0.))
                 .radius(0.0),
-            s.max(1.) as f32,
+            1.0,
             edge,
         ));
     }
@@ -1462,13 +1464,15 @@ fn minimal_field(
         ));
     }
     if !wd.hide.value && !value.is_empty() {
-        parts.push(words_at(
+        parts.push(words_at_with_font(
             value,
             val_ink,
             model::Align::Right,
             (w, h, s),
             wd.value_y.or(wd.text_y),
             size,
+            None,
+            wd.text_min_scale.or(Some(0.7)),
         ));
     }
     parts
@@ -1492,7 +1496,7 @@ fn minimal_menu(
                 .w(w.max(0.))
                 .h(h.max(0.))
                 .radius(0.0),
-            s.max(1.) as f32,
+            1.0,
             edge,
         ));
     }

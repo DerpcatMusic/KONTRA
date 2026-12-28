@@ -28,7 +28,7 @@ use super::super::Action;
 use super::mod_dock::{self, DockCtx};
 use super::mod_link::{self, MAX_MOD_LFOS};
 use super::widgets::{
-    ModSelection, WorkbenchUiState, drag_tx_id, emit_edit, hash_val, selected_group, source_color,
+    ModSelection, WorkbenchUiState, drag_tx_id, emit_edit, hash_val, resolve_group, source_color,
     target_groups,
 };
 
@@ -433,7 +433,7 @@ pub(super) fn view(
     state: &mut WorkbenchUiState,
     out: &mut Vec<Action>,
 ) -> El {
-    let Some(grp) = selected_group(selection) else {
+    let Some(grp) = resolve_group(snap, selection, state) else {
         return row![fact(t, "Select a group")].center().h(CONTROL);
     };
     let targets = target_groups(snap, selection.edit_all_groups, grp);
@@ -803,7 +803,7 @@ fn routes_matrix(
     } else {
         cx.routes.to_vec()
     };
-    let picked = state.mod_selected_route;
+    let picked = state.selected_mod.selected_route_in(cx.grp);
     let mut rows: Vec<El> = Vec::with_capacity(filtered.len() + 1);
     if filtered.is_empty() {
         let msg = if mat_local.filter_selected == 1 {
@@ -931,7 +931,6 @@ fn route_row(
         .map(|cell| activated(ui, id(cell)))
         .contains(&true)
     {
-        state.mod_selected_route = Some(route);
         state.selected_mod = ModSelection::Route { group, route };
         ui.request_frame();
     }
@@ -952,7 +951,7 @@ fn route_row(
     let bar = ui::param(ui, t, ParamKind::Bar, &mut v, reach);
     drop(v);
     if bar.changed {
-        state.mod_selected_route = Some(route);
+        state.selected_mod = ModSelection::Route { group, route };
         emit_edit(
             out,
             part,

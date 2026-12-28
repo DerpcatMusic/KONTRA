@@ -1,32 +1,34 @@
 //! Mapping and sample/waveform editing: clear spatial split on exact `kontra_design::ui::Plane`
 //! surfaces following Falcon / Ableton Sampler / Kontakt clarity.
 //!
-//! - Toolbar (`Plane::Panel`): `Mapping | Lanes`, key zoom, zero-crossing `Snap`, and
-//!   `Auto-Map`; in `Lanes` also `[Sample path] [+ Zone]`.
+//! - Toolbar (`Plane::Panel`): `Mapping | Lanes`, key zoom, and `Auto-Map`; in `Lanes` also
+//!   `[Sample path] [+ Zone]`.
 //! - Top row — **Zone Mapping**:
 //!   - Left: 2D Key×Velocity mapping grid + 1:1 aligned octave piano on recessed `Plane::Well`
 //!     (or one row per zone in `Lanes` mode, see [`lanes`]).
 //!   - Right (`Plane::Sidebar`): explicit scope header (`Zone X of N · <sample>`,
-//!     `N Zones Selected (batch edit)`, or `No Zone Selected`), breathable `ui::fields` grid with
-//!     ONLY Zone Mapping parameters (`Vol` as left-to-right `ParamKind::Level`, `Pan`, `Tune`,
-//!     `Root`, `Key lo/hi`, `Vel lo/hi`, `Fade key/vel in/out`), and scrollable `Zones in Group`
-//!     list with single `[Sample path] [+ Zone]` entry (not in `Lanes`, which are the list).
-//! - Bottom row — **Waveform & Sample Editor** (full width):
+//!     `N Zones Selected (batch edit)`, or `No Zone Selected`) with inline purge/reveal/remove
+//!     actions, breathable `ui::fields` grid with ONLY Zone Mapping parameters (`Vol` as
+//!     left-to-right `ParamKind::Level`, `Pan`, `Tune`, `Root`, `Key lo/hi`, `Vel lo/hi`,
+//!     `Fade key/vel in/out`), and compact `[Sample path] [+ Zone]` footer (in Mapping mode).
+//!     The contextual left group/zone tree rail owns the zone list — no duplicate third list.
+//! - Bottom row — **Resizable & Expandable Sample Bed** (full width, collapses when no zone is
+//!   selected, or expands full-stage via `Expand` / `Esc`):
 //!   - Sample Header Bar (`Plane::Panel`): `Sample · <filename>`, sample length metadata, Loop
-//!     Mode segmented selector (`Off | Fwd | Ping | 1-Shot`), `Rev` toggle, and slice actions.
+//!     Mode segmented selector (`Off | Fwd | Ping | 1-Shot`), `Rev`, zero-crossing `Snap`, slice
+//!     actions, and `Expand`.
 //!   - Recessed Waveform Canvas (`Plane::Well`): interactive start/end/loop handles & zoom/pan.
 //!   - Sample / Loop Footer Bar (`ui::fields` on `Plane::Panel`): `Start`, `End`, `Loop start`,
 //!     `Loop end`, `Xfade`, and `Slice %`, visually attached directly beneath the waveform.
-//! - Auto-Map preview: floating `Plane::Modal` + `ui::framed` over a 50% scrim.
+//! - Auto-Map preview: floating `Plane::Modal` over a 50% scrim.
 
 mod lanes;
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use kontra_design::ui::{
-    self, ParamKind, Plane, PressTone, SwitchKind, TextSize, TextTone, across, down, entry, framed,
-    item, menu, num, param, press, region, switch, text,
+    self, ParamKind, Plane, PressTone, SwitchKind, TextSize, TextTone, across, down, entry, menu,
+    num, param, press, region, switch, text,
 };
 use kontra_design::{
     CONTROL, HAIR, Icon, Keys, SPACE, TIGHT, ZoneBox, keyboard, mapping_grid_ranged, note_name,
@@ -38,7 +40,7 @@ use kontra_protocol::edit::{
 use morf::geometry::Point;
 use morf::prelude::*;
 use morf_kit::behavior::{Cx, PanZoom, Span as PanSpan, View as PanView};
-use morf_kit::container::{cells, strip, strip_nowrap};
+use morf_kit::container::strip_nowrap;
 use morf_kit::{AxisScale, Face, ScalarValue, Tokens, Tone, Type, activated, label};
 use morf_kit_controls::segmented;
 use morf_kit_data::signal_plot::{Plot, PlotSignal, PlotView, RULER, signal_plot};
@@ -52,7 +54,7 @@ use morf_kit_overlay::{
 use super::super::Action;
 use super::tree::existing_sample_path;
 use super::widgets::{
-    WorkbenchUiState, drag_tx_id, emit_edit, format_pan, plot_style, selected_group,
+    WorkbenchUiState, drag_tx_id, emit_edit, format_pan, plot_style, resolve_group,
 };
 
 /// Columns of the waveform of the open sample.
@@ -131,10 +133,6 @@ struct MappingWaveLocal {
     map_drag: Option<MapDragSession>,
     wave_drag: Option<WaveDragSession>,
     lanes: lanes::LaneState,
-    /// The zone last brought into view in the list.
-    followed: Option<usize>,
-    selected_zones: HashSet<usize>,
-    selected_zones_group: Option<usize>,
     piano_playing: Option<u8>,
 }
 
@@ -142,14 +140,11 @@ impl Default for MappingWaveLocal {
     fn default() -> Self {
         Self {
             mode: ViewMode::Mapping,
-            inspector_split: 0.66,
+            inspector_split: 0.745,
             map_zoom_mode: 0,
             map_drag: None,
             wave_drag: None,
             lanes: lanes::LaneState::default(),
-            followed: None,
-            selected_zones: HashSet::new(),
-            selected_zones_group: None,
             piano_playing: None,
         }
     }
@@ -241,33 +236,6 @@ fn format_sample_meta(frames: u32, rate: u32) -> String {
     }
 }
 
-fn select_zone_click(
-    ui: &Ui,
-    part_u8: u8,
-    grp: usize,
-    zone_index: usize,
-    selection: &mut EditorSelection,
-    local: &mut MappingWaveLocal,
-) {
-    let mods = ui.mods();
-    let multi = mods.ctrl || mods.meta || mods.shift;
-    if multi {
-        if local.selected_zones.contains(&zone_index) && local.selected_zones.len() > 1 {
-            local.selected_zones.remove(&zone_index);
-        } else {
-            local.selected_zones.insert(zone_index);
-        }
-    } else {
-        local.selected_zones.clear();
-        local.selected_zones.insert(zone_index);
-    }
-    selection.scope = EditScope::Zone {
-        part: part_u8,
-        group: grp,
-        zone: zone_index,
-    };
-}
-
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(super) fn view(
     ui: &mut Ui,
@@ -280,51 +248,64 @@ pub(super) fn view(
     out: &mut Vec<Action>,
 ) -> El {
     let part_u8 = u8::try_from(part).unwrap_or(0);
-    let Some(grp) = selected_group(selection) else {
-        return region(
-            t,
-            Plane::Stage,
+    let Some(grp) = resolve_group(snap, selection, state) else {
+        let mut group_buttons: Vec<El> = Vec::with_capacity(snap.groups.len());
+        for g in &snap.groups {
+            let pick = press(
+                ui,
+                t,
+                format!("ed-{part}-map-pick-grp-{}", g.index),
+                None,
+                &g.name,
+                PressTone::Quiet,
+            );
+            if pick.changed {
+                state.explicit_root = false;
+                state.last_valid_group = Some(g.index);
+                state.clear_zone_selection(Some(g.index));
+                selection.scope = EditScope::Group {
+                    part: part_u8,
+                    group: g.index,
+                };
+            }
+            group_buttons.push(pick.el);
+        }
+        let body = if group_buttons.is_empty() {
             row![text(
                 t,
-                "Select a group",
+                "No groups in instrument",
                 TextSize::Caption,
                 TextTone::Secondary
             )]
             .center()
-            .h(CONTROL),
-        );
+            .h(CONTROL * 2.0)
+        } else {
+            col([
+                text(
+                    t,
+                    "Select a group to edit zones and samples",
+                    TextSize::Caption,
+                    TextTone::Secondary,
+                ),
+                strip_nowrap(t, group_buttons).align(Align::Center),
+            ])
+            .align(Align::Center)
+            .pad(SPACE)
+        };
+        return region(t, Plane::Stage, body);
     };
     let group_zones: Vec<&EditorZone> = snap.zones.iter().filter(|z| z.group == grp).collect();
-    let selected_zone_idx = match selection.scope {
-        EditScope::Zone { group, zone, .. }
-            if group == grp && group_zones.iter().any(|z| z.index == zone) =>
-        {
-            Some(zone)
-        }
-        _ => group_zones.first().map(|z| z.index),
-    };
+
+    // Unify primary zone & multi-select set in `WorkbenchUiState` — zero silent fallback to zone 0
+    // and zero stale A+B batch set when the primary scope changed from the tree or elsewhere.
+    state.sync_zone_selection(part_u8, grp, &group_zones, selection);
+    let selected_zone_idx = state.primary_zone;
     let selected_zone =
         selected_zone_idx.and_then(|zi| group_zones.iter().copied().find(|z| z.index == zi));
 
     // Pull per-part local workbench view state out so `&mut Ui` stays freely borrowable.
     let local_id = Id::from(format!("ed-{part}-mw-local"));
     let mut local = std::mem::take(ui.local::<MappingWaveLocal>(local_id));
-
-    // Keep multi-select set coherent with the active group & primary selection.
-    if local.selected_zones_group != Some(grp) {
-        local.selected_zones.clear();
-        local.selected_zones_group = Some(grp);
-    }
-    local
-        .selected_zones
-        .retain(|zi| group_zones.iter().any(|z| z.index == *zi));
-    if let Some(zi) = selected_zone_idx {
-        if local.selected_zones.is_empty() {
-            local.selected_zones.insert(zi);
-        }
-    } else {
-        local.selected_zones.clear();
-    }
 
     // --- Inbound OS File Drop on Mapping Grid ---
     let drop_id = format!("ed-{part}-map-grid");
@@ -373,30 +354,35 @@ pub(super) fn view(
     .el();
     local.mode = ViewMode::from_index(mode_idx);
 
-    // Another sample starts unzoomed. The lanes share one view of time, so there it is another group.
-    if let Some(z) = selected_zone {
-        let shown = match local.mode {
-            ViewMode::Mapping => (grp, z.index),
-            ViewMode::LaneEdit => (grp, usize::MAX),
-        };
-        if state.wave_view_zone != Some(shown) {
-            state.wave_view = PanView::default();
-            state.wave_view_zone = Some(shown);
+    // Keep Map waveform and Lanes timeline pan/zoom completely independent.
+    match local.mode {
+        ViewMode::Mapping => {
+            if let Some(z) = selected_zone
+                && state.wave_view_map_zone != Some((grp, z.index))
+            {
+                state.wave_view_map = PanView::default();
+                state.wave_view_map_zone = Some((grp, z.index));
+            }
+        }
+        ViewMode::LaneEdit => {
+            if state.wave_view_lanes_group != Some(grp) {
+                state.wave_view_lanes = PanView::default();
+                state.wave_view_lanes_group = Some(grp);
+            }
         }
     }
 
-    let path_entry_id = format!("ed-{part}-zone-add-path");
-    let snap_r = switch(
-        ui,
-        t,
-        format!("ed-{part}-mw-snap"),
-        SwitchKind::Plain,
-        "Snap",
-        &mut state.wave_zero_cross_snap,
-        true,
-    );
-    let snap_toggled = snap_r.changed;
+    // Collapse full-stage sample bed if no zone is selected, leaving Mapping, or Escape is pressed.
+    if selected_zone.is_none()
+        || local.mode != ViewMode::Mapping
+        || (state.wave_expanded
+            && !state.automap_open
+            && ui.keys().iter().any(|k| k.key == Key::Escape))
+    {
+        state.wave_expanded = false;
+    }
 
+    let path_entry_id = format!("ed-{part}-zone-add-path");
     let automap_r = press(
         ui,
         t,
@@ -441,11 +427,6 @@ pub(super) fn view(
         }
         start.push(zoom.el);
     }
-    start.push(
-        snap_r
-            .el
-            .tip("Snap loop points and slices to zero crossings"),
-    );
     if local.mode == ViewMode::LaneEdit {
         let zones = group_zones.len();
         let (add, hint) = zone_add(ui, t, part, grp, &path_entry_id, zones, state, out);
@@ -461,19 +442,18 @@ pub(super) fn view(
         strip_nowrap(t, end).align(Align::Center),
     );
 
-    // --- 2. Optional Auto-Map preview modal (`Plane::Modal` + `ui::framed` over scrim) ---
+    // --- 2. Optional Auto-Map preview modal (`Plane::Modal` over scrim) ---
     let automap_el_opt = state
         .automap_open
         .then(|| automap_modal(ui, t, part, grp, state, out))
         // `Map` and `Cancel` close it: leave this frame's layout without it.
         .filter(|_| state.automap_open);
 
-    // --- 3. Spatial Height Split: Top Row (Zone Mapping) vs Bottom Row (Sample & Waveform) ---
+    // --- 3. Spatial Height Split: Top Row (Zone Mapping) vs Resizable Sample Bed ---
     let stage_h = stage_height(ui, part);
     let show_waveform_canvas = local.mode == ViewMode::Mapping && selected_zone.is_some();
-    let wave_h = (stage_h * 0.17).clamp(CONTROL * 3.2, CONTROL * 4.5);
     let has_slices = selected_zone.is_some_and(|z| !z.slices.is_empty());
-    let bottom_chrome_est = if selected_zone.is_some() {
+    let sample_chrome_est = if selected_zone.is_some() {
         let hdr = CONTROL + HAIR * 2.0;
         let chips = if has_slices {
             CONTROL + TIGHT * 2.0 + HAIR
@@ -483,7 +463,7 @@ pub(super) fn view(
         let footer = CONTROL + SPACE * 2.0 + HAIR;
         hdr + chips + footer
     } else {
-        CONTROL + HAIR
+        0.0
     };
     let measured_non_wave = selected_zone.and_then(|z| {
         let head_r = ui.rect(format!("ed-{part}-sample-head"))?;
@@ -491,18 +471,48 @@ pub(super) fn view(
         let total = (foot_r.y + foot_r.h - head_r.y).max(CONTROL);
         let prev_wave = ui
             .rect(format!("ed-{part}-wave-plot-{}", z.index))
-            // In the lanes the plot is not down here.
             .filter(|_| show_waveform_canvas)
             .map_or(0.0, |w| w.h);
         Some((total - prev_wave).max(CONTROL))
     });
-    let bottom_h = if selected_zone.is_some() {
-        measured_non_wave.unwrap_or(bottom_chrome_est)
-            + if show_waveform_canvas { wave_h } else { 0.0 }
+    let non_wave_h = measured_non_wave.unwrap_or(sample_chrome_est);
+
+    let wave_split_handle = if show_waveform_canvas && !state.wave_expanded {
+        let mut top_share = (1.0 - state.wave_split).clamp(0.32, 0.78);
+        let (_, handle) = splitter(
+            ui,
+            t,
+            &format!("ed-{part}-wave-split"),
+            &mut top_share,
+            stage_h.max(CONTROL * 10.0),
+            0.22,
+            false,
+        );
+        state.wave_split = (1.0 - top_share).clamp(0.22, 0.68);
+        Some(handle)
     } else {
-        CONTROL + HAIR
+        None
     };
-    let top_h = (stage_h - bottom_h - HAIR * 2.0 - TIGHT).max(CONTROL * 12.5);
+
+    let (top_h, wave_h) = if selected_zone.is_none() {
+        (stage_h.max(CONTROL * 12.5), 0.0)
+    } else if state.wave_expanded && show_waveform_canvas {
+        let wh = (stage_h - non_wave_h - HAIR * 2.0).max(CONTROL * 5.0);
+        (0.0, wh)
+    } else if show_waveform_canvas {
+        let target_bottom = (stage_h * state.wave_split).clamp(
+            non_wave_h + CONTROL * 3.0,
+            (stage_h - CONTROL * 10.0).max(non_wave_h + CONTROL * 3.0),
+        );
+        let wh =
+            (target_bottom - non_wave_h).clamp(CONTROL * 3.0, (stage_h * 0.62).max(CONTROL * 4.5));
+        let th = (stage_h - (non_wave_h + wh) - t.space.s - HAIR * 2.0).max(CONTROL * 10.0);
+        (th, wh)
+    } else {
+        // Lanes mode: compact sample header + fields at bottom (lanes themselves draw waveforms).
+        let th = (stage_h - non_wave_h - HAIR * 2.0 - TIGHT).max(CONTROL * 12.5);
+        (th, 0.0)
+    };
 
     // --- 4. Top Row: 2D Mapping Grid (Left) | Zone Mapping Inspector (Right) ---
     let split_body_id = format!("ed-{part}-mw-split-body");
@@ -513,110 +523,122 @@ pub(super) fn view(
         &format!("ed-{part}-mw-split"),
         &mut local.inspector_split,
         body_w,
-        0.26,
+        0.24,
         true,
     );
 
     let ctx_state_key = format!("ed-{part}-zone-ctx-state");
 
-    let center_view = match local.mode {
-        ViewMode::Mapping => {
-            let open = selected_zone.map(|z| z.index);
-            snap.peak_wants.show(open, open);
-            build_mapping_stage(
+    let split_body_opt = if state.wave_expanded && show_waveform_canvas {
+        None
+    } else {
+        let center_view = match local.mode {
+            ViewMode::Mapping => {
+                let open = selected_zone.map(|z| z.index);
+                snap.peak_wants.show(open, open);
+                build_mapping_stage(
+                    ui,
+                    t,
+                    part,
+                    part_u8,
+                    grp,
+                    &drop_id,
+                    &group_zones,
+                    selected_zone,
+                    (view_lo, view_hi),
+                    &keyswitches,
+                    top_h,
+                    selection,
+                    state,
+                    &mut local,
+                    out,
+                )
+            }
+            ViewMode::LaneEdit => lanes::view(
                 ui,
                 t,
-                part,
-                part_u8,
-                grp,
-                &drop_id,
+                snap,
+                (part, grp),
+                playing,
                 &group_zones,
                 selected_zone,
                 (view_lo, view_hi),
                 &keyswitches,
+                &ctx_state_key,
                 top_h,
                 selection,
+                state,
                 &mut local,
                 out,
-            )
-        }
-        ViewMode::LaneEdit => lanes::view(
+            ),
+        };
+
+        let right_inspector = build_zone_mapping_inspector(
             ui,
             t,
-            snap,
-            (part, grp),
-            playing,
+            part,
+            grp,
+            &path_entry_id,
             &group_zones,
             selected_zone,
-            (view_lo, view_hi),
-            &keyswitches,
-            &ctx_state_key,
-            top_h,
-            selection,
+            state,
+            &local,
+            out,
+        );
+
+        let center_pane = center_view.grow(1.0).min_w(0);
+        let right_pane = region(t, Plane::Sidebar, right_inspector)
+            .w(Len::Pct(
+                ((1.0 - local.inspector_split) * 100.0).clamp(24.0, 42.0),
+            ))
+            .min_w(CONTROL * 10.0)
+            .h(top_h)
+            .shrink(0)
+            .id(format!("ed-{part}-mw-inspector"));
+
+        Some(
+            row![center_pane, split_handle, right_pane]
+                .align(Align::Stretch)
+                .h(top_h)
+                .shrink(0)
+                .id(&split_body_id),
+        )
+    };
+
+    // --- 5. Bottom Row: Resizable/Expandable Sample & Waveform Bed ---
+    let sample_editor_opt = selected_zone.map(|zone| {
+        build_sample_waveform_editor(
+            ui,
+            t,
+            part,
+            grp,
+            snap.revision,
+            zone,
+            show_waveform_canvas,
+            wave_h,
             state,
             &mut local,
             out,
-        ),
-    };
+        )
+    });
 
-    let right_inspector = build_zone_mapping_inspector(
-        ui,
-        t,
-        part,
-        part_u8,
-        grp,
-        &path_entry_id,
-        &ctx_state_key,
-        &group_zones,
-        selected_zone,
-        top_h,
-        selection,
-        state,
-        &mut local,
-        out,
-    );
-
-    // --- 5. Bottom Row: Full-Width Sample & Waveform Editor (`Plane::Panel` + `Plane::Well`) ---
-    let sample_editor = build_sample_waveform_editor(
-        ui,
-        t,
-        part,
-        grp,
-        selected_zone,
-        show_waveform_canvas,
-        wave_h,
-        snap_toggled,
-        state,
-        &mut local,
-        out,
-    );
-
-    // Shared right-click context menu for Zone List & Lane Edit headers ("Open Sample Location").
+    // Shared right-click context menu for Lane Edit headers ("Open Sample Location").
     let zone_menu_el = build_zone_context_menu(ui, t, part, grp, &ctx_state_key, &group_zones, out);
-
-    let center_pane = center_view.grow(1.0).min_w(0);
-    let right_pane = region(t, Plane::Sidebar, right_inspector)
-        .w(Len::Pct(
-            ((1.0 - local.inspector_split) * 100.0).clamp(28.0, 44.0),
-        ))
-        .min_w(CONTROL * 11.5)
-        .h(top_h)
-        .shrink(0);
-
-    let split_body = row![center_pane, split_handle, right_pane]
-        .align(Align::Stretch)
-        .h(top_h)
-        .shrink(0)
-        .id(&split_body_id);
 
     // Persist local workbench state back into `ui.local`.
     *ui.local::<MappingWaveLocal>(local_id) = local;
 
-    let base = region(
-        t,
-        Plane::Stage,
-        down(t, [toolbar, split_body, sample_editor]),
-    );
+    let mut stage_rows: Vec<El> = vec![toolbar];
+    if let Some(split_body) = split_body_opt {
+        stage_rows.push(split_body);
+    }
+    if let Some(handle) = wave_split_handle {
+        stage_rows.push(handle);
+    }
+    if let Some(sample_editor) = sample_editor_opt {
+        stage_rows.push(sample_editor);
+    }
+    let base = region(t, Plane::Stage, down(t, stage_rows));
 
     let mut layers: Vec<El> = vec![base];
     if let Some(modal) = automap_el_opt {
@@ -734,6 +756,7 @@ fn build_mapping_stage(
     keyswitches: &[KeyswitchInfo],
     top_h: f32,
     selection: &mut EditorSelection,
+    state: &mut WorkbenchUiState,
     local: &mut MappingWaveLocal,
     out: &mut Vec<Action>,
 ) -> El {
@@ -748,7 +771,7 @@ fn build_mapping_stage(
         .map(|z| {
             let tint = t.tone(if z.purged { Tone::Dim } else { Tone::Accent });
             let is_selected =
-                Some(z.index) == selected_idx || local.selected_zones.contains(&z.index);
+                Some(z.index) == selected_idx || state.selected_zones.contains(&z.index);
             let tint = if is_selected {
                 tint
             } else {
@@ -776,7 +799,8 @@ fn build_mapping_stage(
         grid_h,
     );
     if let Some(hit) = clicked_zone {
-        select_zone_click(ui, part_u8, grp, hit, selection, local);
+        let ordered: Vec<usize> = zones.iter().map(|z| z.index).collect();
+        state.select_zone_click(ui, part_u8, grp, hit, &ordered, selection);
     }
 
     // Live drag-to-resize (edges) or reposition (body) zones directly on the Mapping Grid.
@@ -797,15 +821,20 @@ fn build_mapping_stage(
                 && let Some((z, mode)) =
                     hit_test_map_zone(zones, selected_idx, (view_lo, view_hi), rect, ptr, edge_px)
             {
-                if !(ui.mods().ctrl || ui.mods().meta || ui.mods().shift) {
-                    local.selected_zones.clear();
-                    local.selected_zones.insert(z.index);
+                let mods = ui.mods();
+                if !(mods.ctrl || mods.meta || mods.shift) {
+                    state.select_zone_plain(part_u8, grp, z.index, selection);
+                } else {
+                    state.zone_selection_group = Some(grp);
+                    state.selected_zones.insert(z.index);
+                    state.primary_zone = Some(z.index);
+                    selection.scope = EditScope::Zone {
+                        part: part_u8,
+                        group: grp,
+                        zone: z.index,
+                    };
+                    state.last_zone_scope = Some(selection.scope);
                 }
-                selection.scope = EditScope::Zone {
-                    part: part_u8,
-                    group: grp,
-                    zone: z.index,
-                };
                 local.map_drag = Some(MapDragSession {
                     zone: z.index,
                     mode,
@@ -1022,6 +1051,7 @@ fn build_mapping_stage(
         part_u8,
         grp,
         selection,
+        state,
         local,
         piano_h,
     );
@@ -1120,6 +1150,7 @@ fn build_aligned_piano(
     part_u8: u8,
     grp: usize,
     selection: &mut EditorSelection,
+    state: &mut WorkbenchUiState,
     local: &mut MappingWaveLocal,
     height: f32,
 ) -> El {
@@ -1172,13 +1203,7 @@ fn build_aligned_piano(
     let resp = keyboard(ui, id, &keys, &mut local.piano_playing, height);
     for (note, down) in resp.changed {
         if down && let Some(hit) = zones.iter().find(|z| note >= z.key_lo && note <= z.key_hi) {
-            local.selected_zones.clear();
-            local.selected_zones.insert(hit.index);
-            selection.scope = EditScope::Zone {
-                part: part_u8,
-                group: grp,
-                zone: hit.index,
-            };
+            state.select_zone_plain(part_u8, grp, hit.index, selection);
         }
     }
     resp.el.h(height).shrink(0)
@@ -1192,37 +1217,23 @@ fn build_sample_waveform_editor(
     t: &Tokens,
     part: usize,
     grp: usize,
-    selected_zone: Option<&EditorZone>,
+    revision: u64,
+    zone: &EditorZone,
     show_canvas: bool,
     plot_h: f32,
-    snap_toggled: bool,
     state: &mut WorkbenchUiState,
     local: &mut MappingWaveLocal,
     out: &mut Vec<Action>,
 ) -> El {
-    let Some(zone) = selected_zone else {
-        return ui::head(
-            t,
-            Plane::Panel,
-            text(
-                t,
-                "Sample · No zone selected",
-                TextSize::Caption,
-                TextTone::Secondary,
-            ),
-            row![],
-        )
-        .id(format!("ed-{part}-sample-head"));
-    };
-
     let z = zone.index;
     let frames = sample_frames(zone);
     let frames_f = f64::from(frames);
 
-    // 1. Sample Header Bar: `"Sample · <filename>"` + metadata + Loop Mode + Rev + Slice triggers.
-    if state.wave_loop_zone != Some((grp, z)) {
+    // 1. Sample Header Bar: `"Sample · <filename>"` + metadata + Loop Mode + Rev + Snap + Slice + Expand.
+    let loop_sync_key = (grp, z, revision, zone.loop_mode);
+    if state.wave_loop_sync != Some(loop_sync_key) {
         state.wave_loop_mode = zone.loop_mode.index();
-        state.wave_loop_zone = Some((grp, z));
+        state.wave_loop_sync = Some(loop_sync_key);
     }
     let prev_mode = state.wave_loop_mode;
     let mode_seg = segmented(
@@ -1261,6 +1272,16 @@ fn build_sample_waveform_editor(
         );
     }
 
+    let snap_r = switch(
+        ui,
+        t,
+        format!("ed-{part}-mw-snap"),
+        SwitchKind::Plain,
+        "Snap",
+        &mut state.wave_zero_cross_snap,
+        true,
+    );
+
     let (slice_actions, slice_chips) =
         build_slice_controls(ui, t, part, grp, zone, frames, state, out);
 
@@ -1268,8 +1289,8 @@ fn build_sample_waveform_editor(
     let plot_id = format!("ed-{part}-wave-plot-{z}");
     let active_handle = if show_canvas {
         let pan_zoom = PanZoom::timeline(PanSpan::UNIT).min_span(0.02);
-        let _ = Cx::new(ui).run(plot_id.as_str(), &pan_zoom, &mut state.wave_view);
-        let view_range = wave_window(state);
+        let _ = Cx::new(ui).run(plot_id.as_str(), &pan_zoom, &mut state.wave_view_map);
+        let view_range = wave_window_for(&state.wave_view_map);
         drive_wave_handle_drag(
             ui, t, part, grp, &plot_id, zone, view_range, state, local, out,
         )
@@ -1277,9 +1298,9 @@ fn build_sample_waveform_editor(
         None
     };
 
-    let [lo, hi] = wave_window(state);
+    let [lo, hi] = wave_window_for(&state.wave_view_map);
     let zoom = 1.0 / (hi - lo).max(0.02);
-    let mut header_end: Vec<El> = Vec::with_capacity(slice_actions.len() + 3);
+    let mut header_end: Vec<El> = Vec::with_capacity(slice_actions.len() + 5);
     if zoom > 1.02 {
         let fit_r = press(
             ui,
@@ -1290,13 +1311,45 @@ fn build_sample_waveform_editor(
             PressTone::Quiet,
         );
         if fit_r.changed {
-            state.wave_view = PanView::default();
+            state.wave_view_map = PanView::default();
         }
         header_end.push(fit_r.el);
     }
     header_end.push(mode_seg);
     header_end.push(rev_r.el.tip("Play the sample in reverse"));
+    header_end.push(
+        snap_r
+            .el
+            .tip("Snap loop points and slices to zero crossings"),
+    );
     header_end.extend(slice_actions);
+    if show_canvas {
+        let expand_lbl = if state.wave_expanded {
+            "Collapse"
+        } else {
+            "Expand"
+        };
+        let expand_r = press(
+            ui,
+            t,
+            format!("ed-{part}-wave-expand"),
+            None,
+            expand_lbl,
+            if state.wave_expanded {
+                PressTone::Primary
+            } else {
+                PressTone::Quiet
+            },
+        );
+        if expand_r.changed {
+            state.wave_expanded = !state.wave_expanded;
+        }
+        header_end.push(expand_r.el.tip(if state.wave_expanded {
+            "Return to split Mapping + Sample view (Esc)"
+        } else {
+            "Expand sample editor to full stage"
+        }));
+    }
 
     let short = short_sample_name(&zone.sample_name, z);
     let meta = format_sample_meta(frames, sample_rate(zone));
@@ -1424,12 +1477,7 @@ fn build_sample_waveform_editor(
         None,
     );
 
-    if ls_r.changed
-        || le_r.changed
-        || lx_r.changed
-        || snap_toggled
-        || state.wave_loop_mode != prev_mode
-    {
+    if ls_r.changed || le_r.changed || lx_r.changed || state.wave_loop_mode != prev_mode {
         let mode = LoopMode::from_index(state.wave_loop_mode);
         let (ls, le) = match mode {
             LoopMode::Off | LoopMode::OneShot => (0u32, 0u32),
@@ -1494,7 +1542,7 @@ fn build_sample_waveform_editor(
 
     let mut rows: Vec<El> = vec![sample_head];
     if show_canvas {
-        let view_range = wave_window(state);
+        let view_range = wave_window_for(&state.wave_view_map);
         let plot_el = build_zone_waveform_plot(
             t,
             &plot_id,
@@ -1510,7 +1558,10 @@ fn build_sample_waveform_editor(
         rows.push(region(
             t,
             Plane::Panel,
-            strip(t, slice_chips).pad((SPACE, TIGHT)),
+            strip_nowrap(t, slice_chips)
+                .align(Align::Center)
+                .pad((SPACE, TIGHT))
+                .scroll_x(),
         ));
     }
     rows.push(sample_footer);
@@ -1711,29 +1762,31 @@ fn drive_wave_handle_drag(
     None
 }
 
-/// The visible part of the sample, `0..=1`.
-fn wave_window(state: &WorkbenchUiState) -> [f32; 2] {
-    let lo = state.wave_view.x.lo.clamp(0.0, 1.0);
-    let hi = state.wave_view.x.hi.clamp(lo + 1e-4, 1.0);
+/// The visible part of a sample pan/zoom viewport, `0..=1`.
+fn wave_window_for(view: &PanView) -> [f32; 2] {
+    let lo = view.x.lo.clamp(0.0, 1.0);
+    let hi = view.x.hi.clamp(lo + 1e-4, 1.0);
     [lo as f32, hi as f32]
 }
 
-/// The clicks on the row `id` of `z`, in the zone list and in the lanes: the left button selects, the
+/// The clicks on the row `id` of `z` in the lanes: the left button selects, the
 /// right one also opens the menu.
+#[allow(clippy::too_many_arguments)]
 fn zone_row_input(
     ui: &mut Ui,
     id: &str,
     z: &EditorZone,
     (part, grp): (u8, usize),
+    ordered_zones: &[usize],
     ctx_state_key: &str,
     selection: &mut EditorSelection,
-    local: &mut MappingWaveLocal,
+    state: &mut WorkbenchUiState,
 ) {
     if activated(ui, id) {
-        select_zone_click(ui, part, grp, z.index, selection, local);
+        state.select_zone_click(ui, part, grp, z.index, ordered_zones, selection);
     }
     if ui.clicked_with(id, Button::Secondary) {
-        select_zone_click(ui, part, grp, z.index, selection, local);
+        state.select_zone_click(ui, part, grp, z.index, ordered_zones, selection);
         let pos = ui
             .last_pointer()
             .map_or(Point::new(0.0, 0.0), |p| Point::new(p.x, p.y));
@@ -2165,28 +2218,24 @@ fn build_slice_controls(
     )
 }
 
-/// Right-hand **Zone Mapping Inspector** attached exclusively to the 2D Mapping Grid:
-/// explicit scope header + breathable `ui::fields` of ONLY Zone Mapping controls + scrollable
-/// `Zones in Group` list.
+/// Right-hand **Zone Mapping Inspector** attached to the Mapping / Lanes stage:
+/// explicit scope header with inline zone actions + breathable `ui::fields` of ONLY Zone Mapping
+/// controls + compact `[Sample path] [+ Zone]` footer in Mapping mode.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn build_zone_mapping_inspector(
     ui: &mut Ui,
     t: &Tokens,
     part: usize,
-    part_u8: u8,
     grp: usize,
     path_entry_id: &str,
-    ctx_state_key: &str,
     zones: &[&EditorZone],
     selected_zone: Option<&EditorZone>,
-    top_h: f32,
-    selection: &mut EditorSelection,
     state: &mut WorkbenchUiState,
-    local: &mut MappingWaveLocal,
+    local: &MappingWaveLocal,
     out: &mut Vec<Action>,
 ) -> El {
     let mut blocks: Vec<El> = Vec::new();
-    let multi_count = local.selected_zones.len();
+    let multi_count = state.selected_zones.len();
 
     if let Some(zone) = selected_zone {
         let z = zone.index;
@@ -2204,13 +2253,78 @@ fn build_zone_mapping_inspector(
             zones
                 .iter()
                 .copied()
-                .filter(|item| local.selected_zones.contains(&item.index))
+                .filter(|item| state.selected_zones.contains(&item.index))
                 .collect()
         } else {
             vec![zone]
         };
 
-        // --- A. Explicit Scope Header ---
+        // --- A. Explicit Scope Header with inline purge / reveal / remove actions ---
+        let mut head_actions: Vec<El> = Vec::new();
+        let mut purged = zone.purged;
+        let purge_r = switch(
+            ui,
+            t,
+            format!("ed-{part}-zone-{z}-purge"),
+            SwitchKind::Plain,
+            "P",
+            &mut purged,
+            true,
+        );
+        if purge_r.changed {
+            for tz in &target_zones {
+                emit_edit(
+                    out,
+                    part,
+                    0,
+                    EditOp::SetZonePurged {
+                        group: grp,
+                        zone: tz.index,
+                        purged,
+                    },
+                );
+            }
+        }
+        head_actions.push(purge_r.el.tip("Purge sample from RAM"));
+        if multi_count <= 1
+            && let Some(path) = existing_sample_path(&zone.sample_name)
+        {
+            let reveal_r = press(
+                ui,
+                t,
+                format!("ed-{part}-zone-{z}-reveal"),
+                None,
+                "Reveal",
+                PressTone::Quiet,
+            );
+            if reveal_r.changed {
+                out.push(Action::RevealPath(path));
+            }
+            head_actions.push(reveal_r.el.tip("Open sample location"));
+        }
+        let del_r = press(
+            ui,
+            t,
+            format!("ed-{part}-zone-{z}-remove"),
+            Some(Icon::Close),
+            "Remove zone",
+            PressTone::Danger,
+        );
+        if del_r.changed {
+            for tz in &target_zones {
+                emit_edit(
+                    out,
+                    part,
+                    0,
+                    EditOp::RemoveZone {
+                        group: grp,
+                        zone: tz.index,
+                    },
+                );
+            }
+        }
+        head_actions.push(del_r.el);
+
         blocks.push(
             ui::head(
                 t,
@@ -2218,7 +2332,7 @@ fn build_zone_mapping_inspector(
                 text(t, scope_title, TextSize::Body, TextTone::Primary)
                     .shrink(1.0)
                     .tip(zone.sample_name.clone()),
-                row![],
+                strip_nowrap(t, head_actions).align(Align::Center),
             )
             .id(format!("ed-{part}-zone-scope-head")),
         );
@@ -2522,149 +2636,13 @@ fn build_zone_mapping_inspector(
         ));
     }
 
-    // The lanes are the list themselves.
-    if local.mode == ViewMode::LaneEdit {
-        return down(t, blocks);
+    // The lanes toolbar already carries the Add Zone bar; in Mapping mode place it cleanly below fields.
+    if local.mode == ViewMode::Mapping {
+        let (add, hint) = zone_add(ui, t, part, grp, path_entry_id, zones.len(), state, out);
+        blocks.push(add);
+        blocks.extend(hint);
     }
 
-    // --- C. Zones in Group: single clean `[Sample path] [+ Zone]` + scrollable zone list ---
-    blocks.push(ui::head(
-        t,
-        Plane::Sidebar,
-        text(
-            t,
-            format!("Zones in Group ({})", zones.len()),
-            TextSize::Caption,
-            TextTone::Secondary,
-        ),
-        row![],
-    ));
-    let (add, hint) = zone_add(ui, t, part, grp, path_entry_id, zones.len(), state, out);
-    blocks.push(add);
-    blocks.extend(hint);
-
-    // Reserve exact height above the scrollable list (scope header + fields + list header + add row).
-    let fields_h_est = if selected_zone.is_some() {
-        CONTROL * 6.0 + TIGHT * 5.0 + SPACE * 2.0 + HAIR
-    } else {
-        CONTROL + SPACE * 2.0 + HAIR
-    };
-    let fields_h = ui
-        .rect(format!("ed-{part}-zone-mapping-fields"))
-        .map_or(fields_h_est, |r| r.h + HAIR);
-    let chrome_above = (CONTROL + HAIR) * 3.0 + fields_h;
-    let list_max_h = (top_h - chrome_above).max(CONTROL * 2.0);
-
-    let selected_idx = selected_zone.map(|z| z.index);
-    let scroll_id = format!("ed-{part}-zone-list-scroll");
-    if local.followed != selected_idx {
-        local.followed = selected_idx;
-        if let Some(at) = zones.iter().position(|z| Some(z.index) == selected_idx) {
-            let top = at as f32 * CONTROL;
-            lanes::bring_into_view(ui, &scroll_id, top, CONTROL, list_max_h);
-        }
-    }
-    let scrolled = ui.scroll_y(scroll_id.as_str());
-    let slice = lanes::in_view(zones.len(), None, CONTROL, scrolled, list_max_h);
-    let mut zone_rows: Vec<El> = Vec::with_capacity(slice.rows.len() + 2);
-    zone_rows.push(row![].h(slice.above).shrink(0));
-    for z in zones.iter().skip(slice.rows.start).take(slice.rows.len()) {
-        let row_id = format!("ed-{part}-zone-row-{}", z.index);
-        zone_row_input(
-            ui,
-            &row_id,
-            z,
-            (part_u8, grp),
-            ctx_state_key,
-            selection,
-            local,
-        );
-
-        let mut purged = z.purged;
-        let purge_r = switch(
-            ui,
-            t,
-            format!("ed-{part}-zone-{}-purge", z.index),
-            SwitchKind::Plain,
-            "P",
-            &mut purged,
-            true,
-        );
-        if purge_r.changed {
-            emit_edit(
-                out,
-                part,
-                0,
-                EditOp::SetZonePurged {
-                    group: grp,
-                    zone: z.index,
-                    purged,
-                },
-            );
-        }
-
-        let del_r = press(
-            ui,
-            t,
-            format!("ed-{part}-zone-{}-remove", z.index),
-            Some(Icon::Close),
-            "Remove zone",
-            PressTone::Danger,
-        );
-        if del_r.changed {
-            emit_edit(
-                out,
-                part,
-                0,
-                EditOp::RemoveZone {
-                    group: grp,
-                    zone: z.index,
-                },
-            );
-        }
-
-        let name = short_sample_name(&z.sample_name, z.index);
-        let is_sel = selected_idx == Some(z.index) || local.selected_zones.contains(&z.index);
-        let lead = cells(
-            t,
-            [
-                text(
-                    t,
-                    name,
-                    TextSize::Caption,
-                    if z.purged {
-                        TextTone::Secondary
-                    } else {
-                        TextTone::Primary
-                    },
-                )
-                .shrink(1.0)
-                .grow(1.0),
-                num(
-                    t,
-                    format!("{}–{}", note_name(z.key_lo), note_name(z.key_hi)),
-                    "G#2–G#2",
-                ),
-                num(t, format!("{}–{}", z.vel_lo, z.vel_hi), "127–127"),
-            ],
-        )
-        .align(Align::Center);
-        let end = strip_nowrap(t, [purge_r.el, del_r.el]).align(Align::Center);
-        zone_rows.push(
-            item(t, &row_id, is_sel, None, lead, end)
-                .control(A11y::new(format!("Select zone {}", z.index + 1), "button"))
-                .tip(z.sample_name.clone()),
-        );
-    }
-
-    zone_rows.push(row![].h(slice.below).shrink(0));
-    blocks.push(
-        col(zone_rows)
-            .align(Align::Stretch)
-            .max_h(list_max_h)
-            .scroll_y()
-            .id(scroll_id),
-    );
     down(t, blocks)
 }
 
@@ -2860,7 +2838,7 @@ fn automap_modal(
                 .scroll_y(),
         );
     }
-    framed(t, region(t, Plane::Modal, down(t, rows)))
+    region(t, Plane::Modal, down(t, rows))
         .w(clamp_len(CONTROL * 16.0, 62.0, CONTROL * 28.0))
         .id(format!("ed-{part}-automap-pane"))
 }
@@ -2984,16 +2962,14 @@ mod tests {
             let px = bench.render(1.0);
             let well = Plane::Well.color(&t).to_srgb_rgba8();
             let sidebar = Plane::Sidebar.color(&t).to_srgb_rgba8();
-            let control = Plane::Control.color(&t).to_srgb_rgba8();
             let grid_r = bench.rect("ed-0-map-grid");
             let wave_r = bench.rect("ed-0-wave-plot-0");
-            let list_r = bench.rect("ed-0-zone-list-scroll");
+            let insp_r = bench.rect("ed-0-mw-inspector");
             // Unoccupied right corner of the mapping grid (key 83, past key_hi=72), waveform corner,
-            // selected zone row, and inspector sidebar ground below the list.
+            // and inspector sidebar ground in the bottom-right corner of the right inspector pane.
             let grid_bg = pixel(&px, grid_r.x + grid_r.w - 4.0, grid_r.y + 4.0);
             let wave_bg = pixel(&px, wave_r.x + wave_r.w - 3.0, wave_r.y + wave_r.h - 3.0);
-            let sel_row_bg = pixel(&px, list_r.x + 2.0, list_r.y + list_r.h * 0.5);
-            let side_bg = pixel(&px, list_r.x + 2.0, list_r.y + list_r.h + 4.0);
+            let side_bg = pixel(&px, insp_r.x + insp_r.w - 4.0, insp_r.y + insp_r.h - 4.0);
             assert!(
                 close(grid_bg, well),
                 "mapping grid bg {grid_bg:?} != Well {well:?} at {size:?}"
@@ -3001,10 +2977,6 @@ mod tests {
             assert!(
                 close(wave_bg, well),
                 "waveform plot bg {wave_bg:?} != Well {well:?} at {size:?}"
-            );
-            assert!(
-                close(sel_row_bg, control),
-                "selected zone row {sel_row_bg:?} != Control {control:?} at {size:?}"
             );
             assert!(
                 close(side_bg, sidebar),

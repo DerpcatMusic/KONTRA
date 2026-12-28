@@ -11,12 +11,14 @@ mod pick;
 mod preset;
 mod rack;
 mod report;
+pub mod selection;
 mod settings;
 mod sound;
 mod tidy;
 
 pub use kontra_ui_model::Presentation;
 pub use preset::{PresetEdit, USER};
+pub use selection::{LeftRail, PerformMode, SelectionState, SlotTarget, Workspace};
 pub use settings::{Release, changelog, mirror, page};
 pub use sound::{Envelope, Filter, Param, Pass, Sound};
 
@@ -89,6 +91,8 @@ pub struct App {
     pub report: Vec<String>,
     pub report_latent: Vec<String>,
     pub midi_thru: bool,
+    /// True when the plugin build/format exposes a real MIDI output port to the host.
+    pub midi_thru_supported: bool,
     pub next_channel: bool,
     pub own_output: bool,
     pub build: Build,
@@ -336,6 +340,10 @@ impl PartHealth {
 
 #[derive(Debug, Default)]
 pub struct Part {
+    /// Stable host rack slot ID (`0..MAX_PARTS`), independent of visual display order.
+    pub slot: usize,
+    /// Monotonic load generation of the instrument occupying [`Self::slot`].
+    pub generation: u64,
     pub name: String,
     pub library: String,
     pub file_path: Option<String>,
@@ -354,6 +362,15 @@ pub struct Part {
     pub articulations: Vec<(String, Option<u8>)>,
     pub articulation: usize,
     pub default_articulation: usize,
+    /// True when [`Self::articulations`] map to real engine keyswitches (playable &
+    /// orderable); false when derived for inspection/filtering only.
+    pub articulations_playable: bool,
+    /// Lightweight live Perform macros projected immediately on load (no Edit visit needed).
+    pub macros: Vec<kontra_protocol::edit::EditorMacro>,
+    /// Inclusive playable MIDI key range `(lo, hi)` projected immediately on load.
+    pub key_range: Option<(u8, u8)>,
+    /// Total prepared/translated zone count projected immediately on load.
+    pub zone_count: usize,
     pub keys: Vec<(u8, u8)>,
     pub needs: Vec<String>,
     pub info: Vec<(String, String)>,
@@ -722,7 +739,8 @@ pub struct View {
     pub picked: Option<(usize, usize)>,
     pub clicked: Option<std::time::Instant>,
     pub sound_group: usize,
-    pub sound_one: bool,
+    /// Explicit multi-group scope in Perform → Controls (`false` = One group by default).
+    pub sound_all: bool,
     pub sound_grab: Option<(usize, usize, f64)>,
     pub sound_focus: [usize; 2],
     pub keys_hidden: bool,
@@ -737,6 +755,8 @@ pub struct View {
     /// Which sections of the editor's structure tree are folded away.
     pub tree_folds: TreeFolds,
     pub editor_selection: kontra_protocol::edit::EditorSelection,
+    /// Authoritative window selection, active slot/generation, display order, and workspace.
+    pub selection: SelectionState,
 }
 
 /// The sections of the editor's structure tree that are folded away, for every part.
@@ -1107,33 +1127,82 @@ fn view_inner(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
     }
     if app.single {
         app.view.tab = Tab::Rack;
+        app.view.selection.workspace = Workspace::Perform;
+        app.view.selection.left_rail = LeftRail::None;
         for p in &mut app.parts {
             p.open = true;
             if p.face.is_some() {
                 p.tab = PartTab::Interface;
             }
         }
+    } else {
+        let mut sel = std::mem::take(&mut app.view.selection);
+        sel.sync_from_legacy(&mut app.view, &mut app.parts);
+        sel.sync_to_legacy(&mut app.view, &mut app.parts, false);
+        app.view.selection = sel;
     }
     let t = app.look.kit();
     let header = (!app.single).then(|| header(ui, &t, app, &mut out));
-    let browser_hidden = app.view.browser_hidden || app.single;
+    if !app.single {
+        let mut sel = std::mem::take(&mut app.view.selection);
+        sel.sync_to_legacy(&mut app.view, &mut app.parts, false);
+        app.view.selection = sel;
+    }
+    let ws = app.view.selection.workspace;
+    let rail = if app.single || ws == Workspace::Health {
+        LeftRail::None
+    } else {
+        app.view.selection.left_rail
+    };
+    let browser_hidden = rail != LeftRail::Browse;
     let shown = ui.tween("browser-shown", if browser_hidden { 0. } else { 1. });
     let (width, browser_splitter) = browser_edge(ui, &t, app);
-    let width = f64::from(shown) * width;
+    let browser_w = f64::from(shown) * width;
     let mut middle = Vec::new();
-    if width > 0.5 {
+    let mut active_part = app.view.selection.active_index(&app.parts);
+    let left_w = if browser_w > 0.5 && rail == LeftRail::Browse {
         middle.push(
             ui::region(
                 &t,
                 Plane::Sidebar,
-                browser::view(ui, app, &mut out).w(Len::Pct(100.)),
+                browser::view_with(
+                    ui,
+                    app,
+                    browser::BrowserContext::docked(active_part),
+                    &mut out,
+                )
+                .w(Len::Pct(100.)),
             )
-            .w(width)
+            .w(browser_w)
             .shrink(0)
             .clip(),
         );
         middle.push(browser_splitter);
-    }
+        browser_w
+    } else if rail == LeftRail::Parts {
+        let parts_w = f64::from(SIDEBAR) * 0.82;
+        let prev_active_slot = app.view.selection.active_slot;
+        middle.push(
+            ui::region(
+                &t,
+                Plane::Sidebar,
+                rack::parts_rail(ui, &t, app, &mut out).w(Len::Pct(100.)),
+            )
+            .w(parts_w)
+            .shrink(0)
+            .clip(),
+        );
+        if app.view.selection.active_slot != prev_active_slot {
+            let mut sel = std::mem::take(&mut app.view.selection);
+            sel.sync_to_legacy(&mut app.view, &mut app.parts, false);
+            app.view.selection = sel;
+            active_part = app.view.selection.active_index(&app.parts);
+        }
+        middle.push(morf_kit::rule(&t));
+        parts_w
+    } else {
+        0.
+    };
     let surface = match app.surfaces {
         Surfaces::Here => app.shell.is_open(),
         Surfaces::Host { over } => over,
@@ -1141,14 +1210,62 @@ fn view_inner(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
     let modal = app.pick.is_some() || app.view.sheet.is_some() || surface;
     let prev_open_fx = app.view.open_fx;
     let had_menu = app.view.menu.is_some() || std::mem::take(&mut app.view.esc_consumed);
-    let rack_w = app.width - width;
-    let work = main(ui, app, &mut out).grow(1).min_w(0).min_h(0);
-    let mut column = vec![work];
+    let rack_w = (app.width - left_w).max(0.);
+    let mut column = Vec::new();
     let mut mixer_overlays = Vec::new();
-    if let Some((edge, dock, extras)) = mixer::dock(ui, app, &mut out) {
-        column.push(edge);
-        column.push(dock);
+    if !app.single && app.view.selection.workspace == Workspace::Mix {
+        app.view.mixer_open = true;
+        let back = ui::press(
+            ui,
+            &t,
+            "mix-back-perform",
+            Some(Icon::Left),
+            "Perform",
+            PressTone::Quiet,
+        );
+        if back.changed {
+            let mut sel = std::mem::take(&mut app.view.selection);
+            sel.apply_workspace_switch(&mut app.view, Workspace::Perform);
+            app.view.selection = sel;
+        }
+        let active_name = active_part
+            .and_then(|i| app.parts.get(i).map(|p| (i, p)))
+            .map(|(i, p)| {
+                let slot_num = selection::slot_id_of(&app.parts, i) + 1;
+                format!("{slot_num:02} {}", p.name)
+            })
+            .unwrap_or_else(|| "Console".to_owned());
+        let bar_head = ui::head(
+            &t,
+            Plane::Sidebar,
+            htight([
+                ui::text(&t, "Mix", TextSize::Caption, TextTone::Secondary),
+                ui::text(&t, active_name, TextSize::Caption, TextTone::Primary),
+            ]),
+            back.el,
+        )
+        .shrink(0);
+        column.push(bar_head);
+        column.push(morf_kit::rule(&t));
+        let (mix_body, extras) = mixer::workspace(ui, app, &mut out);
+        column.push(mix_body.grow(1).min_w(0).min_h(0));
         mixer_overlays = extras;
+        // If user clicked the mixer close button, return cleanly to Perform.
+        if !app.view.mixer_open {
+            let mut sel = std::mem::take(&mut app.view.selection);
+            sel.set_workspace(Workspace::Perform);
+            app.view.selection = sel;
+        }
+    } else {
+        let work = main(ui, app, &mut out).grow(1).min_w(0).min_h(0);
+        column.push(work);
+        if app.view.selection.workspace != Workspace::Health
+            && let Some((edge, dock, extras)) = mixer::dock(ui, app, &mut out)
+        {
+            column.push(edge);
+            column.push(dock);
+            mixer_overlays = extras;
+        }
     }
     let fx_just_opened = app.view.open_fx.is_some() && app.view.open_fx != prev_open_fx;
     let fx_floating = if modal {
@@ -1183,7 +1300,6 @@ fn view_inner(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
         if let Some(header) = header {
             col![
                 ui::region(&t, Plane::Shell, header.shrink(0)).shrink(0),
-                morf_kit::rule(&t),
                 loading_bar(&t, app),
                 row(middle).grow(1).min_h(0).align(Align::Stretch),
             ]
@@ -1225,7 +1341,7 @@ fn view_inner(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
             }
         }
         layers.extend(mixer_overlays);
-        if let Some(menu) = browser::context_menu_overlay(ui, app, &mut out) {
+        if let Some(menu) = browser::context_menu_overlay_with(ui, app, active_part, &mut out) {
             layers.push(menu);
         }
         if let Some(menu) = part::header_context_menu(ui, app, &mut out) {
@@ -1480,26 +1596,53 @@ fn main(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     if app.single {
         return rack::view(ui, app, out).w(Len::Pct(100.)).h(Len::Pct(100.));
     }
-    match app.view.tab {
-        Tab::Rack => rack::view(ui, app, out),
-        Tab::Report => report::view(ui, app, out),
+    match app.view.selection.workspace {
+        Workspace::Perform | Workspace::Edit | Workspace::Mix => rack::view(ui, app, out),
+        Workspace::Health => {
+            let t = app.look.kit();
+            let back_label = format!("Back to {}", app.view.selection.previous_workspace.label());
+            let back = ui::press(
+                ui,
+                &t,
+                "health-back",
+                Some(Icon::Left),
+                &back_label,
+                PressTone::Quiet,
+            );
+            if back.changed {
+                app.view.selection.leave_health();
+                app.view.tab = Tab::Rack;
+            }
+            let head = ui::head(
+                &t,
+                Plane::Sidebar,
+                ui::text(&t, "Health & Report", TextSize::Caption, TextTone::Primary),
+                back.el,
+            )
+            .shrink(0);
+            col![
+                head,
+                morf_kit::rule(&t),
+                report::view(ui, app, out).grow(1).min_h(0),
+            ]
+            .align(Align::Stretch)
+        }
     }
     .w(Len::Pct(100.))
     .h(Len::Pct(100.))
 }
 
-/// The work area's pages, standing on the header's bottom seam.
+/// Primary musical destinations (`Perform · Edit · Mix`), standing on the header's bottom seam.
 fn pages(ui: &mut Ui, app: &mut App) -> El {
-    let tabs = [
-        (Tab::Rack, "Rack", "tab-Rack"),
-        (Tab::Report, "Report", "tab-Report"),
-    ]
-    .map(|(which, label, id)| {
-        let t = tab(ui, id, label, app.view.tab == which);
-        if t.changed {
-            app.view.tab = which;
+    let current = app.view.selection.workspace;
+    let tabs = Workspace::PRIMARY.map(|(which, label, id)| {
+        let r = tab(ui, id, label, current == which);
+        if r.changed {
+            let mut sel = std::mem::take(&mut app.view.selection);
+            sel.apply_workspace_switch(&mut app.view, which);
+            app.view.selection = sel;
         }
-        t.el.h(BAR)
+        r.el.h(BAR)
     });
     row(tabs).shrink(0)
 }
@@ -1586,99 +1729,112 @@ pub(crate) fn tempo(ui: &mut Ui, app: &mut App, id: &str, out: &mut Vec<Action>)
 }
 
 fn header(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App, out: &mut Vec<Action>) -> El {
-    let side = icon_button(
+    let browse_on = app.view.selection.left_rail == LeftRail::Browse;
+    let mut browse_state = browse_on;
+    let side = ui::switch(
         ui,
+        t,
         "browser",
-        Icon::Sidebar,
-        "Browser",
-        !app.view.browser_hidden,
+        SwitchKind::Plain,
+        "Browse",
+        &mut browse_state,
+        true,
     );
     if side.changed {
-        app.view.browser_hidden = !app.view.browser_hidden;
+        app.view.selection.toggle_left_rail(LeftRail::Browse);
+        app.view.browser_hidden = app.view.selection.left_rail != LeftRail::Browse;
     }
+
+    let parts_on = app.view.selection.left_rail == LeftRail::Parts;
+    let mut parts_state = parts_on;
+    let parts_label = if app.parts.is_empty() {
+        "Parts".to_owned()
+    } else {
+        format!("Parts {}", app.parts.len())
+    };
+    let parts_btn = ui::switch(
+        ui,
+        t,
+        "parts-rail",
+        SwitchKind::Plain,
+        &parts_label,
+        &mut parts_state,
+        true,
+    );
+    if parts_btn.changed {
+        app.view.selection.toggle_left_rail(LeftRail::Parts);
+        app.view.browser_hidden = app.view.selection.left_rail != LeftRail::Browse;
+    }
+
+    // Active part switcher `[02 Part ▾]` using stable slot numbers in user display order.
+    let part_picker = (!app.parts.is_empty()).then(|| {
+        let order = app.view.selection.ordered_indices(&app.parts);
+        let active_idx = app.view.selection.active_index(&app.parts);
+        let labels: Vec<String> = order
+            .iter()
+            .filter_map(|&idx| {
+                let p = app.parts.get(idx)?;
+                let slot_num = selection::slot_id_of(&app.parts, idx) + 1;
+                Some(format!("{slot_num:02} {}", p.name))
+            })
+            .collect();
+        let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+        let selected = active_idx.and_then(|ai| order.iter().position(|&idx| idx == ai));
+        let shown = selected
+            .and_then(|i| refs.get(i).copied())
+            .unwrap_or("No part");
+        let drop = dropdown(
+            ui,
+            t,
+            &mut app.view.menu,
+            "active-part-picker",
+            (None, shown, "Active part"),
+            &refs,
+            selected,
+        );
+        if let Some(&idx) = drop.changed.and_then(|k| order.get(k)) {
+            app.view.selection.select_index(&app.parts, idx);
+        }
+        drop.el
+    });
+
     let s = app.stats;
     let ram = if s.ram_mb > 0 { s.ram_mb } else { s.samples_mb };
-    let stats_key = {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        (
-            s.cpu.round() as i64,
-            s.peak.round() as i64,
-            s.voices,
-            ram,
-            s.samples_mb,
-            (s.disk_mbs * 10.0).round() as i64,
-            s.cache_mb,
-        )
-            .hash(&mut h);
-        h.finish()
+    let has_warnings = !app.report.is_empty() || app.parts.iter().any(Part::has_health_warning);
+    let health_open = app.view.selection.workspace == Workspace::Health;
+    let health_label = if has_warnings {
+        let count = app.report.len() + app.parts.iter().filter(|p| p.has_health_warning()).count();
+        format!("{:.0}% · !{count}", s.cpu)
+    } else {
+        format!("{:.0}% · {}v", s.cpu, s.voices)
     };
-    const HEADER_STATS_MEMO: u64 = 0x6b6f_6e74_7261_0001;
-    let load = ui.memo(HEADER_STATS_MEMO, stats_key, |_| {
-        let stat = |label: &str, value: String, widest: &str, tip: String| {
-            htight([section(label), mono_cap(value).lines(1).reserve(widest)])
-                .shrink(0)
-                .tip(tip)
-                .id(format!("stat-{label}"))
-        };
-        let cpu = || {
-            stat(
-                "CPU",
-                format!("{:.0}%", s.cpu),
-                "100%",
-                "The audio thread's time spent rendering".into(),
-            )
-        };
-        let voices = || stat("Voices", s.voices.to_string(), "000", "Voices playing".into());
-        let memory = || {
-            stat(
-                "RAM",
-                format!("{ram} MB"),
-                "00000 MB",
-                format!("{} MB of samples in memory, of {ram} MB in all", s.samples_mb),
-            )
-        };
-        let full = hstrip([
-            cpu(),
-            stat(
-                "Peak",
-                format!("{:.0}%", s.peak),
-                "100%",
-                "The slowest block of the last half second, in percent of its real time: past 100% the host hears a dropout".into(),
-            ),
-            voices(),
-            memory(),
-            stat(
-                "Disk",
-                format!("{:.1} MB/s", s.disk_mbs),
-                "000.0 MB/s",
-                format!("Streamed from disk, through a {} MB cache", s.cache_mb),
-            ),
-        ]);
-        fits![
-            full.justify(Justify::End).w(Len::Pct(100.)),
-            hstrip([
-                cpu().id("stat-CPU-short"),
-                voices().id("stat-Voices-short"),
-                memory().id("stat-RAM-short"),
-            ])
-            .justify(Justify::End)
-            .w(Len::Pct(100.)),
-            hstrip([
-                cpu().id("stat-CPU-slim"),
-                voices().id("stat-Voices-slim"),
-            ])
-            .justify(Justify::End)
-            .w(Len::Pct(100.)),
-            hstrip([cpu().id("stat-CPU-only")])
-                .justify(Justify::End)
-                .w(Len::Pct(100.)),
-            spacer(),
-        ]
-        .grow(1)
-        .min_w(0)
-        .id("load")
-    });
+    let health_tip = format!(
+        "Health & Performance — CPU {:.0}% (Peak {:.0}%), {} voices, {ram} MB RAM, {:.1} MB/s disk",
+        s.cpu, s.peak, s.voices, s.disk_mbs
+    );
+    let mut health_active = health_open;
+    let health_btn = ui::switch(
+        ui,
+        t,
+        if has_warnings {
+            "warnings"
+        } else {
+            "shell-health"
+        },
+        SwitchKind::Plain,
+        &health_label,
+        &mut health_active,
+        true,
+    );
+    if health_btn.changed {
+        let mut sel = std::mem::take(&mut app.view.selection);
+        if health_open {
+            sel.leave_health();
+        } else {
+            sel.apply_workspace_switch(&mut app.view, Workspace::Health);
+        }
+        app.view.selection = sel;
+    }
 
     let mut master = app.master;
     let gain = kontra_design::wedge(
@@ -1692,10 +1848,6 @@ fn header(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App, out: &mut Vec<Action
         app.master = master;
         out.push(Action::Master(master));
     }
-    let mixer = icon_button(ui, "mixer", Icon::Mixer, "Mixer", app.view.mixer_open);
-    if mixer.changed {
-        app.view.mixer_open = !app.view.mixer_open;
-    }
     let keyboard = icon_button(
         ui,
         "keyboard",
@@ -1706,20 +1858,6 @@ fn header(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App, out: &mut Vec<Action
     if keyboard.changed {
         app.view.keyboard_hidden = !app.view.keyboard_hidden;
     }
-    let mut thru_on = app.midi_thru;
-    let thru = ui::switch(
-        ui,
-        t,
-        "midi-thru",
-        SwitchKind::Plain,
-        "Thru",
-        &mut thru_on,
-        true,
-    );
-    if thru.changed {
-        app.midi_thru = thru_on;
-        out.push(Action::MidiThru(app.midi_thru));
-    }
     let panic = ui::press(ui, t, "panic", None, "Panic", PressTone::Quiet);
     if panic.changed {
         out.push(Action::Panic);
@@ -1728,48 +1866,41 @@ fn header(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App, out: &mut Vec<Action
     const BRAND_NAME: &str = "KONTRA";
     #[cfg(not(feature = "compat"))]
     const BRAND_NAME: &str = "KONTRA Core";
+    let (brand, brand_hit) = morf_kit_shell::matari::title(ui, t, "about-brand", BRAND_NAME);
+    if brand_hit {
+        app.shell.open(ShellModal::About);
+    }
     let mut items = vec![
-        side.el,
-        morf_kit::label(t, BRAND_NAME)
-            .ty(morf_kit::Type::Label)
-            .face(morf_kit::Face::Brand)
-            .tone(Tone::Ink)
-            .weight(kontra_design::WEIGHT_SEMIBOLD)
-            .el()
-            .text_size(TEXT + HAIR)
-            .lines(1)
-            .shrink(0),
-        pages(ui, app),
-        load,
-        seam(),
-        tempo(ui, app, "tempo", out),
+        brand,
+        side.el.tip("Toggle browser"),
+        parts_btn.el.tip("Toggle parts list"),
+    ];
+    if let Some(picker) = part_picker {
+        items.push(picker.max_w(TEXT * 13.).shrink(1));
+    }
+    items.push(spacer());
+    items.push(pages(ui, app));
+    items.push(spacer());
+    items.push(health_btn.el.tip(health_tip));
+    items.push(
+        fits![
+            hstrip([seam(), tempo(ui, app, "tempo", out)]).shrink(0),
+            spacer(),
+        ]
+        .shrink(1)
+        .min_w(0)
+        .id("load"),
+    );
+    items.extend([
         seam(),
         section("Master").shrink(0),
         gain.el,
         tally(db(app.master), "-88.8 dB", Tone::Ink),
         master_level_bar(t, app.level as f32).shrink(0),
         seam(),
-        mixer.el,
         keyboard.el,
-        thru.el.tip("Pass MIDI through to the host"),
         panic.el.tip("Stop every note"),
-    ];
-    if !app.report.is_empty() {
-        let warn = icon_button(
-            ui,
-            "warnings",
-            Icon::Warning,
-            &format!(
-                "{} things did not load as written: open the report",
-                app.report.len()
-            ),
-            false,
-        );
-        if warn.changed {
-            app.view.tab = Tab::Report;
-        }
-        items.push(warn.el);
-    }
+    ]);
     let hit = activated(ui, "app-menu");
     let open = toggle_menu(&mut app.view.menu, "app-menu", hit);
     let more = icon_button(
@@ -1794,17 +1925,20 @@ fn header(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App, out: &mut Vec<Action
             t,
             &mut app.view.menu,
             "app-menu",
-            &["Settings", "About", "Diagnostics"],
+            &["Settings", "About", "Diagnostics", "Health & Report"],
             None,
         );
         if let Some(n) = picked.changed {
-            let surfaces = [
-                ShellModal::Settings,
-                ShellModal::About,
-                ShellModal::Diagnostics,
-            ];
-            if let Some(&modal) = surfaces.get(n) {
-                app.shell.open(modal);
+            match n {
+                0 => app.shell.open(ShellModal::Settings),
+                1 => app.shell.open(ShellModal::About),
+                2 => app.shell.open(ShellModal::Diagnostics),
+                3 => {
+                    let mut sel = std::mem::take(&mut app.view.selection);
+                    sel.apply_workspace_switch(&mut app.view, Workspace::Health);
+                    app.view.selection = sel;
+                }
+                _ => {}
             }
         }
         header.push(picked.el);
@@ -1843,13 +1977,18 @@ fn keys(
     }
     let range = keyboard_range(v.octave, octaves);
     let span = format!("{} – {}", note_name(range.0), note_name(range.1));
-    let focused = browser::focused(&app.parts).and_then(|n| app.parts.get(n));
+    let active_idx = v.selection.active_index(&app.parts);
+    let focused = active_idx.and_then(|n| app.parts.get(n));
     let face = focused.and_then(|p| p.face.as_ref());
     let note = match face.map(|f| &f.tree.message).filter(|m| !m.is_empty()) {
         Some(m) => dim(m.clone()).tip(m.clone()),
-        None => dim(span.clone()).tip(format!(
-            "{span} · every part · the keys play channel 1 or Omni · click a part to focus it"
-        )),
+        None => {
+            let target_tip = match focused {
+                Some(p) => format!("{span} · active part: {}", p.name),
+                None => format!("{span} · no active part"),
+            };
+            dim(span.clone()).tip(target_tip)
+        }
     };
     let controls = match fold {
         Some(fold) => row![down.el, up.el, fold.el],
@@ -1933,8 +2072,19 @@ fn keys(
         v.modulation = modulation;
         out.push(Action::Modulation(modulation));
     }
-    let bed = kontra_design::keyboard(ui, "keybed", &shown, &mut app.view.playing, height);
-    out.extend(bed.changed.into_iter().map(|(n, on)| Action::Note(n, on)));
+    let keybed_active = ui.active("keybed");
+    let mut playing = if keybed_active {
+        app.view.playing
+    } else {
+        None
+    };
+    let bed = kontra_design::keyboard(ui, "keybed", &shown, &mut playing, height);
+    if keybed_active {
+        app.view.playing = playing;
+        out.extend(bed.changed.into_iter().map(|(n, on)| Action::Note(n, on)));
+    } else if let Some(prev) = app.view.playing.take() {
+        out.push(Action::Note(prev, false));
+    }
     hhair([bend.el, wheel.el, bed.el, side])
 }
 

@@ -43,6 +43,13 @@ struct Playing {
     recalling: Option<PendingRecall>,
 }
 
+struct RouteBlock<'a> {
+    input: &'a [(u32, Event)],
+    played: &'a [(Option<usize>, Event)],
+    panic: bool,
+    midi_ports: Option<&'a [u8; 64]>,
+}
+
 impl Playing {
     fn new(
         engine: Box<Engine>,
@@ -80,15 +87,13 @@ impl Playing {
     /// The rack reserves space for the host block plus all local events.
     fn route_events(
         &mut self,
+        part_idx: usize,
         events: &mut Vec<Timed<Event>>,
-        input: &[(u32, Event)],
-        played: &[Event],
-        panic: bool,
-        midi_ports: Option<&[u8; 64]>,
+        block: &RouteBlock<'_>,
         has_bank: bool,
     ) -> Option<u8> {
         let now = self.engine.now();
-        if panic {
+        if block.panic {
             self.held.clear();
             events.extend(PANIC.map(|body| Timed { at: now, body }));
             let held = SampleTime(now.0 + u64::from(self.held.hold.max()));
@@ -106,16 +111,22 @@ impl Playing {
         }
         let channel = self.mix.channel;
         let mut program = None;
-        let filtered = input
+        let filtered = block
+            .input
             .iter()
             .copied()
-            .filter(|(_, e)| listens_mapped(channel, e, midi_ports))
+            .filter(|(_, e)| listens_mapped(channel, e, block.midi_ports))
             .inspect(|(_, e)| {
                 if has_bank && let Some(pc) = midi_program_change(e) {
                     program = Some(pc);
                 }
             });
-        let played = played.iter().enumerate().map(|(i, &body)| (i as u32, body));
+        let played = block
+            .played
+            .iter()
+            .enumerate()
+            .filter(|(_, (target, _))| target.is_none_or(|t| t == part_idx))
+            .map(|(i, &(_, body))| (i as u32, body));
         events.extend(played.chain(filtered).map(|(at, body)| Timed {
             at: SampleTime(self.held.due(now.0 + u64::from(at), &body)),
             body,
@@ -751,7 +762,7 @@ pub struct RackAudio {
     rate: f64,
     transport: Option<(Play, f64, (u8, u8))>,
     panic: bool,
-    played: Vec<Event>,
+    played: Vec<(Option<usize>, Event)>,
     meters: Meters,
     dropped: u64,
     busy_ns: u64,
@@ -1094,6 +1105,24 @@ impl RackAudio {
         self.played.clear();
     }
 
+    fn push_played(&mut self, target: Option<usize>, event: Event) {
+        if self.played.len() < self.played.capacity() {
+            self.played.push((target, event));
+        } else if is_release(&event) {
+            if let Some(i) = self.played.iter().rposition(|(_, e)| !is_release(e)) {
+                self.played.remove(i);
+                self.played.push((target, event));
+                self.dropped += 1;
+            } else {
+                self.dropped += self.played.len() as u64 + 1;
+                self.panic();
+                self.played.extend(release().map(|e| (None, e)));
+            }
+        } else {
+            self.dropped += 1;
+        }
+    }
+
     /// Switches live vs offline render mode on all active and fading engines.
     pub fn set_render_mode(&mut self, mode: RenderMode) {
         if self.mode == mode {
@@ -1385,14 +1414,13 @@ impl RackAudio {
                     .has_bank
                     .get(n)
                     .is_some_and(|b| b.load(Ordering::Relaxed));
-                if let Some(prog) = p.route_events(
-                    &mut self.events,
+                let route = RouteBlock {
                     input,
-                    &self.played,
-                    self.panic,
-                    self.midi_ports.as_ref(),
-                    has_bank,
-                ) {
+                    played: &self.played,
+                    panic: self.panic,
+                    midi_ports: self.midi_ports.as_ref(),
+                };
+                if let Some(prog) = p.route_events(n, &mut self.events, &route, has_bank) {
                     send_return_copy(
                         &self.channels.program_changes,
                         &self.channels.wake_tick,
@@ -1477,14 +1505,13 @@ impl RackAudio {
                     .has_bank
                     .get(n)
                     .is_some_and(|b| b.load(Ordering::Relaxed));
-                if let Some(prog) = p.route_events(
-                    &mut self.events,
+                let route = RouteBlock {
                     input,
-                    &self.played,
-                    self.panic,
-                    self.midi_ports.as_ref(),
-                    has_bank,
-                ) {
+                    played: &self.played,
+                    panic: self.panic,
+                    midi_ports: self.midi_ports.as_ref(),
+                };
+                if let Some(prog) = p.route_events(n, &mut self.events, &route, has_bank) {
                     send_return_copy(
                         &self.channels.program_changes,
                         &self.channels.wake_tick,
@@ -2105,6 +2132,7 @@ impl RackAudio {
             | Command::Tempo(_)
             | Command::Panic
             | Command::Play(_)
+            | Command::PlayPart(_, _)
             | Command::Capture(_)
             | Command::Look(_)
             | Command::ReadEdit(_)
@@ -2193,6 +2221,7 @@ impl RackAudio {
             | Command::Tempo(_)
             | Command::Panic
             | Command::Play(_)
+            | Command::PlayPart(_, _)
             | Command::Macro { .. }
             | Command::Unpurged { .. }
             | Command::OutputGains(_)
@@ -2523,21 +2552,10 @@ impl RackAudio {
             Command::Tempo(bpm) => self.set_tempo(bpm),
             Command::Panic => self.panic(),
             Command::Play(event) => {
-                if self.played.len() < self.played.capacity() {
-                    self.played.push(event);
-                } else if is_release(&event) {
-                    if let Some(i) = self.played.iter().rposition(|e| !is_release(e)) {
-                        self.played.remove(i);
-                        self.played.push(event);
-                        self.dropped += 1;
-                    } else {
-                        self.dropped += self.played.len() as u64 + 1;
-                        self.panic();
-                        self.played.extend(release());
-                    }
-                } else {
-                    self.dropped += 1;
-                }
+                self.push_played(None, event);
+            }
+            Command::PlayPart(part, event) => {
+                self.push_played(Some(part), event);
             }
             Command::Capture(c) => match self.capturing.get_mut(c.part) {
                 Some(slot @ None) => *slot = Some(c),

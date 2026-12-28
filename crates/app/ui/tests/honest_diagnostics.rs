@@ -309,3 +309,55 @@ fn multi_slot_perfview_selector_emits_select_perf_slot() {
         "Single-slot PerfView must not render a tab strip"
     );
 }
+
+#[test]
+fn unified_health_view_folds_part_and_group_profiler_readings() {
+    use kontra_protocol::edit::{EditorGroup, EditorSnapshot, EditorZone};
+
+    let mut ui = kontra_ui::ui();
+    let mut app = App::default();
+    let mut part = Part::default();
+    part.name = "Chamber Strings".into();
+    part.editor = Some(EditorSnapshot {
+        library_name: "Chamber Strings".into(),
+        active_voices: 14,
+        ram_bytes: 256 * 1024 * 1024,
+        groups: vec![EditorGroup {
+            index: 0,
+            name: "1st Violins".into(),
+            active_voices: 8,
+            zone_count: 12,
+            ram_bytes: 128 * 1024 * 1024,
+            ..EditorGroup::default()
+        }],
+        zones: vec![EditorZone {
+            index: 0,
+            group: 0,
+            sample_name: "Vln_C4.wav".into(),
+            ..EditorZone::default()
+        }],
+        ..EditorSnapshot::default()
+    });
+    app.parts.push(part);
+    app.view.tab = Tab::Report;
+    settle(&mut ui, &mut app);
+
+    assert!(ui.rect("health-scope-bar").is_some());
+    assert!(ui.rect("health-scope-all").is_some());
+    assert!(ui.rect("health-scope-part-0").is_some());
+    assert!(ui.rect("health-part-readings-0").is_none());
+
+    // Selecting Part 0 in the unified Health scope bar folds in the part/group profiler readings.
+    let _ = click(&mut ui, &mut app, "health-scope-part-0");
+    settle(&mut ui, &mut app);
+    assert!(
+        ui.rect("health-part-readings-0").is_some(),
+        "selecting Part 0 scope must mount folded part/group profiler readings"
+    );
+    assert!(ui.rect("ed-0-prof-copy").is_some());
+    let texts = render_texts(&mut ui, &mut app);
+    assert!(
+        texts.iter().any(|t| t.contains("1st Violins")),
+        "folded Health view must list per-group telemetry: {texts:?}"
+    );
+}

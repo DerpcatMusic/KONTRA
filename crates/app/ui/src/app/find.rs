@@ -57,6 +57,53 @@ fn anchored(word: &[u8], raw: &[u8], lower: &[u8]) -> Option<(usize, Range<usize
     best
 }
 
+/// A pre-tokenized, lowercased search query for scoring many presets without
+/// re-splitting and re-allocating query words on every item.
+#[derive(Clone, Debug, Default)]
+pub(super) struct PreparedQuery {
+    words: Vec<Vec<u8>>,
+}
+
+impl PreparedQuery {
+    pub(super) fn new(query: &str) -> Self {
+        let words = query
+            .split_whitespace()
+            .map(|w| w.to_ascii_lowercase().into_bytes())
+            .collect();
+        Self { words }
+    }
+
+    #[must_use]
+    pub(super) fn is_empty(&self) -> bool {
+        self.words.is_empty()
+    }
+
+    /// Relevance score when every word of this query matches one of `texts`;
+    /// `None` when any word misses. An empty query matches with score `0`.
+    pub(super) fn score(&self, texts: &[&str]) -> Option<usize> {
+        if self.words.is_empty() {
+            return Some(0);
+        }
+        let lowered: Vec<String> = texts.iter().map(|t| t.to_ascii_lowercase()).collect();
+        let mut total = 0usize;
+        for w in &self.words {
+            let best = texts
+                .iter()
+                .zip(&lowered)
+                .filter_map(|(raw, lower)| anchored(w, raw.as_bytes(), lower.as_bytes()))
+                .map(|(s, _)| s)
+                .max()?;
+            total = total.saturating_add(best);
+        }
+        Some(total)
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn found(&self, texts: &[&str]) -> bool {
+        self.score(texts).is_some()
+    }
+}
+
 /// A query's words, lower case.
 fn words(query: &str) -> impl Iterator<Item = String> + '_ {
     query.split_whitespace().map(str::to_ascii_lowercase)
@@ -64,23 +111,14 @@ fn words(query: &str) -> impl Iterator<Item = String> + '_ {
 
 /// Relevance score when every word of `query` matches one of `texts`; `None`
 /// when any word misses. An empty query matches everything with score `0`.
+#[allow(dead_code)]
 pub(super) fn score(texts: &[&str], query: &str) -> Option<usize> {
-    let lowered: Vec<String> = texts.iter().map(|t| t.to_ascii_lowercase()).collect();
-    let mut total = 0usize;
-    for w in words(query) {
-        let best = texts
-            .iter()
-            .zip(&lowered)
-            .filter_map(|(raw, lower)| anchored(w.as_bytes(), raw.as_bytes(), lower.as_bytes()))
-            .map(|(s, _)| s)
-            .max()?;
-        total = total.saturating_add(best);
-    }
-    Some(total)
+    PreparedQuery::new(query).score(texts)
 }
 
 /// Whether every word of `query` is in one of `texts` (no query finds
 /// everything).
+#[allow(dead_code)]
 pub(super) fn found(texts: &[&str], query: &str) -> bool {
     score(texts, query).is_some()
 }

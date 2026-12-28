@@ -537,3 +537,33 @@ fn all_six_mixer_strip_kinds_resolve_to_neutral_panel_plane() {
         }
     }
 }
+
+#[test]
+fn mixer_drops_trailing_seam_before_master_and_syncs_strip_scope() {
+    let mut bench = Bench::new((1280.0, 820.0));
+    let mut app = multi_mic_session();
+    let mut build = |ui: &mut morf::Ui| kontra_ui::app::view(ui, &mut app).el;
+    bench.frame(Input::default(), &mut build);
+    bench.frame(Input::default(), &mut build);
+
+    // Master strip is at right edge and immediately follows the `ui::across` divider.
+    let master_r = bench.rect("mix-master");
+    let last_r = bench.rect("mix-ch-0-strip");
+    assert!(
+        last_r.x + last_r.w <= master_r.x + 0.5,
+        "last strip {last_r:?} must not overlap master {master_r:?}"
+    );
+
+    // Clicking a patch bus strip ("Kick", bus 1) syncs `editor_selection.scope` and `active_rack`.
+    let title_pos = morf_kit::testing::centre(bench.rect("mix-0-bus-1-title"));
+    bench.click(title_pos, &mut build);
+    bench.frame(Input::default(), &mut build);
+    assert_eq!(
+        app.view.editor_selection.active_rack,
+        kontra_protocol::edit::EditorRack::Bus(1)
+    );
+    assert_eq!(
+        app.view.editor_selection.scope,
+        kontra_protocol::edit::EditScope::Bus { part: 0, bus: 1 }
+    );
+}

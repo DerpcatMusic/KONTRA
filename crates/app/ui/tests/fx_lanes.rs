@@ -526,50 +526,36 @@ fn the_buses_stand_in_one_mixer_at_a_time() {
         app.view.mixer_open = open;
         app.parts[0].mixer_expanded = expanded;
         settle(&mut bench, &mut app);
-        let shelf = bench.ui.rect("ed-0-fxc-shelf").is_some();
-        let dock = bench.ui.rect("mix-0-bus-1-strip").is_some();
+        // Duplicate conditional bus shelf in `fx_chain.rs` is eliminated — mixer owns bus faders.
         assert!(
-            shelf != dock,
-            "open {open}, expanded {expanded}: {shelf} {dock}"
+            bench.ui.rect("ed-0-fxc-shelf").is_none(),
+            "duplicate fx_chain bus shelf must never appear (open={open}, expanded={expanded})"
         );
+        let dock = bench.ui.rect("mix-0-bus-1-strip").is_some();
         assert_eq!(dock, open && expanded);
     }
-    // A bus picked in the dock is the one the page shows.
+    // A bus picked in the dock syncs both editor scope and active FX rack cleanly.
     click_id(&mut bench, &mut app, "mix-0-bus-1-title");
     assert_eq!(app.view.editor_selection.active_rack, EditorRack::Bus(1));
+    assert_eq!(
+        app.view.editor_selection.scope,
+        EditScope::Bus { part: 0, bus: 1 }
+    );
 }
 
 #[test]
-fn the_shelf_builds_the_strips_in_view() {
+fn fx_scope_derives_active_rack_without_stale_drift() {
     let (mut bench, mut app) = fx_page();
-    let count = 64;
-    if let Some(snap) = app.parts[0].editor.as_mut() {
-        snap.buses = (0..count)
-            .map(|index| EditorBus {
-                index,
-                ..EditorBus::default()
-            })
-            .collect();
-    }
-    let built = |bench: &Bench| -> Vec<usize> {
-        (0..count)
-            .filter(|b| bench.ui.rect(format!("ed-0-fxc-ch-{b}-strip")).is_some())
-            .collect()
-    };
+    // Inject a stale `active_rack` pointing to a nonexistent Bus(99) while scope is Group(0).
+    app.view.editor_selection.scope = EditScope::Group { part: 0, group: 0 };
+    app.view.editor_selection.active_rack = EditorRack::Bus(99);
     settle(&mut bench, &mut app);
-    let first = built(&bench);
-    let shelf = bench.rect("ed-0-fxc-shelf");
-    let strip = bench.rect("ed-0-fxc-ch-0-strip");
-    let most = (shelf.w / strip.w).ceil() as usize + 3;
-    assert!(first.len() <= most, "{} strips for {most}", first.len());
-    // Another picked bus comes into view.
-    app.view.editor_selection.active_rack = EditorRack::Bus(count - 1);
-    settle(&mut bench, &mut app);
-    let last = built(&bench);
-    assert!(
-        last.contains(&(count - 1)) && !last.contains(&0),
-        "{last:?}"
+    assert_eq!(
+        app.view.editor_selection.active_rack,
+        EditorRack::Group(0),
+        "stale active_rack must be cleanly derived from current EditScope"
     );
+    assert!(bench.ui.rect("ed-0-fxc-shelf").is_none());
 }
 
 /// The lanes that were built.
@@ -602,9 +588,15 @@ fn lanes_build_a_screenful_of_a_group_however_large() {
                 count = snap.zones.len();
             }
             a.view.editor_selection.pillar = EditorPillar::Components;
+            a.view.editor_selection.scope = EditScope::Zone {
+                part: 0,
+                group: 0,
+                zone: 0,
+            };
             settle(&mut bench, &mut a);
+            // Redundant third zone list is deleted; tree rail owns the zone rows in Map mode.
             let rows = (0..count)
-                .filter(|z| bench.ui.rect(format!("ed-0-zone-row-{z}")).is_some())
+                .filter(|z| bench.ui.rect(format!("ed-0-tree-z-0-{z}")).is_some())
                 .count();
             open_lanes(&mut bench, &mut a);
             let list = bench.rect("ed-0-lanes-scroll");
@@ -698,6 +690,10 @@ fn effects_draw_what_is_known_of_them_and_no_more() -> Result<(), Box<dyn std::e
         Look::GRAPHITE.sync(&mut bench.ui);
         let mut a = app();
         a.view.editor_selection.pillar = EditorPillar::Processing;
+        a.view.editor_selection.scope = EditScope::Rack {
+            part: 0,
+            rack: EditorRack::Inserts,
+        };
         a.view.editor_selection.active_rack = EditorRack::Inserts;
         if let Some(snap) = a.parts[0].editor.as_mut() {
             snap.effects = (0u8..)

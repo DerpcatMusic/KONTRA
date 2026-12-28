@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 use kontra_design::Look;
 use kontra_protocol::edit::{
-    EditOp, EditorBus, EditorEffectSlot, EditorFilterShape, EditorGroup, EditorModRoute,
+    EditOp, EditScope, EditorBus, EditorEffectSlot, EditorFilterShape, EditorGroup, EditorModRoute,
     EditorParam, EditorPillar, EditorRack, EditorShape, EditorSnapshot, EditorTaper,
 };
 use kontra_protocol::mixer::{
@@ -323,23 +323,13 @@ fn edit_fx_renders_stacked_active_cards_breadcrumb_and_reusable_strip_at_both_si
         let m_crumb = bench.rect("ed-0-fxc-crumb-main");
         assert!(g_crumb.x < b_crumb.x && b_crumb.x < m_crumb.x, "{size:?}");
 
-        // Every bus is one compact strip on the shelf under the stack.
-        let stack_scroll = bench.rect("ed-0-fxc-scroll");
-        let (main, close) = (
-            bench.rect("ed-0-fxc-ch-0-strip"),
-            bench.rect("ed-0-fxc-ch-1-strip"),
-        );
-        assert!(main.w > 40.0 && main.w < 120.0, "compact strip: {main:?}");
-        assert!(main.x + main.w <= close.x + 1.0, "{main:?} over {close:?}");
-        assert_eq!((main.y, main.w, main.h), (close.y, close.w, close.h));
+        // Duplicate conditional bus shelf is eliminated — FX stack gets full vertical room.
         assert!(
-            stack_scroll.y + stack_scroll.h <= main.y,
-            "{main:?} over the stack {stack_scroll:?}"
+            bench.ui.rect("ed-0-fxc-shelf").is_none(),
+            "duplicate fx_chain bus shelf must be removed"
         );
-        assert!(
-            main.y + main.h <= size.1 + 0.5,
-            "{main:?} ends below {size:?}"
-        );
+        assert!(bench.ui.rect("ed-0-fxc-ch-0-strip").is_none());
+        let _stack_scroll = bench.rect("ed-0-fxc-scroll");
 
         // ONLY active slots (0 and 1) render cards; empty slots 2..8 produce zero cards.
         let card0 = bench.rect("ed-0-fxc-rack-card-0");
@@ -380,8 +370,18 @@ fn edit_fx_channel_strip_has_zero_fake_voice_count_meters() {
         let mut bench = Bench::new((1280.0, 820.0));
         Look::GRAPHITE.sync(&mut bench.ui);
         let mut app = fx_editor_app(voices);
+        app.view.mixer_open = true;
+        app.parts[0].mixer_expanded = true;
+        app.parts[0].mixer = MixerModel {
+            strips: vec![MixerStrip {
+                name: "Main".into(),
+                bus: Some(0),
+                ..MixerStrip::default()
+            }],
+            ..MixerModel::default()
+        };
         settle(&mut bench, &mut app);
-        let vol = bench.rect("ed-0-fxc-ch-0-volume");
+        let vol = bench.rect("mix-0-bus-0-volume");
         let pix = bench.render(1.0);
         let mut samples = Vec::new();
         for sy in (vol.y as u32 + 2)..((vol.y + vol.h) as u32 - 2) {
@@ -531,6 +531,7 @@ fn edit_fx_empty_stage_and_eight_slot_full_guard() {
     assert!(bench.ui.rect("ed-0-fxc-rack-add").is_some());
 
     // Populate all 8 slots on Group 0 -> + Add Effect disables and never opens picker.
+    app.view.editor_selection.scope = EditScope::Group { part: 0, group: 0 };
     app.view.editor_selection.active_rack = EditorRack::Group(0);
     if let Some(snap) = app.parts[0].editor.as_mut() {
         snap.effects.retain(|e| e.rack != EditorRack::Group(0));

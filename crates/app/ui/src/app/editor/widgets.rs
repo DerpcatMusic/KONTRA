@@ -1,13 +1,14 @@
 //! What the workbench keeps between frames, and the readings and edits its views share. Everything it
 //! draws comes from `kontra_design::ui`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 
 use kontra_design::part_color;
 use kontra_design::ui::PickerState;
 use kontra_protocol::edit::{
     EditOp, EditScope, EditorModRoute, EditorPillar, EditorRack, EditorSelection, EditorSnapshot,
+    EditorZone, LoopMode,
 };
 use morf::geometry::Point;
 use morf::prelude::*;
@@ -21,70 +22,71 @@ use morf_kit_mod::{ModMode, ModPolarity, ModRouteSample, ModTargetSummary};
 use super::super::Action;
 use super::mod_link::ModLinkState;
 
-/// Progressive-disclosure top-level workbench tabs.
+/// Four-tool Edit workbench navigation (`Map · Sound · Mod · Script`).
+///
+/// Full FX routing and bus mixing live in Mix; [`WorkbenchTab::MixInspector`] handles direct
+/// `EditorPillar::Processing` entry without adding a fifth tab to the Edit strip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub(super) enum WorkbenchTab {
+    Map,
     #[default]
-    SignalFlow,
-    MapWave,
-    FxBuses,
-    Modulation,
-    MacrosUi,
-    Scripts,
-    Profiler,
+    Sound,
+    Mod,
+    Script,
+    MixInspector,
 }
 
 impl WorkbenchTab {
-    pub(super) const LABELS: [&'static str; 7] =
-        ["Setup", "Map", "FX", "Mod", "Macros", "Script", "Perf"];
+    pub(super) const LABELS: [&'static str; 4] = ["Map", "Sound", "Mod", "Script"];
 
     #[must_use]
-    pub(super) const fn index(self) -> usize {
+    pub(super) const fn index(self) -> Option<usize> {
         match self {
-            Self::SignalFlow => 0,
-            Self::MapWave => 1,
-            Self::FxBuses => 2,
-            Self::Modulation => 3,
-            Self::MacrosUi => 4,
-            Self::Scripts => 5,
-            Self::Profiler => 6,
+            Self::Map => Some(0),
+            Self::Sound => Some(1),
+            Self::Mod => Some(2),
+            Self::Script => Some(3),
+            Self::MixInspector => None,
         }
     }
 
     #[must_use]
     pub(super) const fn from_index(i: usize) -> Self {
         match i {
-            1 => Self::MapWave,
-            2 => Self::FxBuses,
-            3 => Self::Modulation,
-            4 => Self::MacrosUi,
-            5 => Self::Scripts,
-            6 => Self::Profiler,
-            _ => Self::SignalFlow,
+            0 => Self::Map,
+            1 => Self::Sound,
+            2 => Self::Mod,
+            3 => Self::Script,
+            _ => Self::Sound,
         }
     }
 
     #[must_use]
     pub(super) const fn from_pillar(pillar: EditorPillar) -> Self {
         match pillar {
-            EditorPillar::SignalFlow => Self::SignalFlow,
-            EditorPillar::Components => Self::MapWave,
-            EditorPillar::Processing => Self::FxBuses,
-            EditorPillar::Modulation => Self::Modulation,
-            EditorPillar::Scripting => Self::Scripts,
+            EditorPillar::Components => Self::Map,
+            EditorPillar::SignalFlow => Self::Sound,
+            EditorPillar::Processing => Self::MixInspector,
+            EditorPillar::Modulation => Self::Mod,
+            EditorPillar::Scripting => Self::Script,
         }
     }
 
     #[must_use]
-    pub(super) const fn to_pillar(self) -> Option<EditorPillar> {
+    pub(super) const fn to_pillar(self) -> EditorPillar {
         match self {
-            Self::SignalFlow => Some(EditorPillar::SignalFlow),
-            Self::MapWave => Some(EditorPillar::Components),
-            Self::FxBuses => Some(EditorPillar::Processing),
-            Self::Modulation => Some(EditorPillar::Modulation),
-            Self::Scripts => Some(EditorPillar::Scripting),
-            Self::MacrosUi | Self::Profiler => None,
+            Self::Map => EditorPillar::Components,
+            Self::Sound => EditorPillar::SignalFlow,
+            Self::MixInspector => EditorPillar::Processing,
+            Self::Mod => EditorPillar::Modulation,
+            Self::Script => EditorPillar::Scripting,
         }
+    }
+
+    /// Contextual structure rail mounts only on group/zone tools (`Map` and `Sound`).
+    #[must_use]
+    pub(super) const fn shows_tree(self) -> bool {
+        matches!(self, Self::Map | Self::Sound)
     }
 }
 
@@ -116,23 +118,37 @@ impl LfoCurveState {
 }
 
 /// The one modulation object the modulation page shows in full.
+///
+/// Single source of truth for source tiles, badges, precision editor, and route matrix highlight.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-#[allow(dead_code, reason = "Wave 12 lane 12-3 picks a source by its name")]
 pub(super) enum ModSelection {
     #[default]
     None,
-    /// A modulator, by the name its routes carry (`LFO 1`, `Amp Env`).
+    /// A modulator, by the name its routes carry (`LFO 1`, `Amp Env`, `Macro 1`).
     Source(String),
     /// A route, by its [`EditorModRoute::index`].
     Route { group: usize, route: usize },
 }
 
+impl ModSelection {
+    #[must_use]
+    pub(super) const fn selected_route_in(&self, group: usize) -> Option<usize> {
+        match *self {
+            Self::Route { group: g, route } if g == group => Some(route),
+            _ => None,
+        }
+    }
+}
+
 /// Transient UI state owned per part via `ui.local::<WorkbenchUiState>(id)`.
-pub(super) struct WorkbenchUiState {
+pub(in crate::app) struct WorkbenchUiState {
     pub(super) initialized: bool,
     pub(super) sub_tab: WorkbenchTab,
     pub(super) last_pillar: EditorPillar,
     pub(super) tree_split: f32,
+    pub(super) tree_visible: bool,
+    pub(super) last_valid_group: Option<usize>,
+    pub(super) explicit_root: bool,
 
     // Tree inline rename, filter, articulation filter & context menu
     pub(super) renaming_group: Option<usize>,
@@ -144,9 +160,15 @@ pub(super) struct WorkbenchUiState {
     pub(super) tree_menu_open: bool,
     pub(super) tree_menu_pos: Point,
 
-    // Setup view
+    // Sound view
     pub(super) setup_master_open: bool,
-    pub(super) setup_fx_reorder_mode: bool,
+
+    // Unified Zone Selection (shared across Tree, Map Grid, and Lanes)
+    pub(super) zone_selection_group: Option<usize>,
+    pub(super) selected_zones: BTreeSet<usize>,
+    pub(super) primary_zone: Option<usize>,
+    pub(super) zone_anchor: Option<usize>,
+    pub(super) last_zone_scope: Option<EditScope>,
 
     // Mapping & Wave workbench
     pub(super) automap_open: bool,
@@ -156,20 +178,24 @@ pub(super) struct WorkbenchUiState {
     pub(super) add_zone_hint: Option<String>,
     pub(super) wave_zero_cross_snap: bool,
     pub(super) wave_loop_mode: usize,
-    pub(super) wave_loop_zone: Option<(usize, usize)>,
+    pub(super) wave_loop_sync: Option<(usize, usize, u64, LoopMode)>,
     pub(super) wave_slice_norm: f32,
-    pub(super) wave_view: PanView,
-    pub(super) wave_view_zone: Option<(usize, usize)>,
+    /// Independent pan/zoom viewports for Map sample bed vs Lanes view.
+    pub(super) wave_view_map: PanView,
+    pub(super) wave_view_map_zone: Option<(usize, usize)>,
+    pub(super) wave_view_lanes: PanView,
+    pub(super) wave_view_lanes_group: Option<usize>,
+    /// Resizable bottom Sample Bed share (`0.22..=0.65`, default `0.35`) and full-stage Expand flag.
+    pub(super) wave_split: f32,
+    pub(super) wave_expanded: bool,
 
     // FX chain picker & reorder
     pub(super) fx_picker_target: Option<(EditScope, u8)>,
     pub(super) fx_picker_open: bool,
     pub(super) fx_reorder_from: Option<(EditScope, usize)>,
     /// The searchable `+` list; `fx_picker_target` says which slot it fills.
-    #[allow(dead_code, reason = "Wave 12 lane 12-2 opens it")]
     pub(super) fx_picker: PickerState,
     /// The effect of the rack that stands open.
-    #[allow(dead_code, reason = "Wave 12 lane 12-2 reads it")]
     pub(super) selected_fx_slot: Option<usize>,
 
     // Amp AHDSR interactive CurveSurface
@@ -178,10 +204,8 @@ pub(super) struct WorkbenchUiState {
     pub(super) amp_env_hash: u64,
 
     // Modulation matrix, shaper curve & per-LFO MSEG curves
-    pub(super) mod_drag_source: Option<String>,
     pub(super) mod_add_src_idx: usize,
     pub(super) mod_add_tgt_idx: usize,
-    pub(super) mod_selected_route: Option<usize>,
     pub(super) selected_mod: ModSelection,
     /// The pull of a modulator onto a parameter, on every page.
     pub(super) mod_link: ModLinkState,
@@ -190,7 +214,7 @@ pub(super) struct WorkbenchUiState {
     pub(super) mod_shaper_init: bool,
     pub(super) lfo_curves: HashMap<(usize, usize), LfoCurveState>,
 
-    // Macros & UI builder
+    // Macro binding inspector (inside Mod)
     pub(super) macro_new_name: String,
     pub(super) macro_selected: usize,
     pub(super) macro_bind_target_idx: usize,
@@ -202,10 +226,13 @@ pub(super) struct WorkbenchUiState {
     pub(super) script_drafts: HashMap<u8, String>,
     pub(super) script_synced_rev: HashMap<u8, u64>,
     pub(super) script_dirty: HashMap<u8, bool>,
+    /// `(snapshot_revision_at_send, compiled_source)` awaiting host ack before clearing dirty.
+    pub(super) script_pending_compile: HashMap<u8, (u64, String)>,
     pub(super) script_active_line: HashMap<u8, usize>,
-    /// The line the caret is on, by script slot.
-    #[allow(dead_code, reason = "Wave 12 lane 12-4 reads it")]
     pub(super) script_cursor_line: HashMap<u8, usize>,
+    pub(super) script_insert_open: bool,
+    pub(super) script_inspector_open: bool,
+    pub(super) script_slot_full_notice: bool,
 }
 
 impl Default for WorkbenchUiState {
@@ -216,9 +243,12 @@ impl Default for WorkbenchUiState {
         shaper_state.ruler_height = 0.0;
         Self {
             initialized: false,
-            sub_tab: WorkbenchTab::SignalFlow,
+            sub_tab: WorkbenchTab::Sound,
             last_pillar: EditorPillar::SignalFlow,
-            tree_split: 0.24,
+            tree_split: 0.175,
+            tree_visible: true,
+            last_valid_group: None,
+            explicit_root: false,
             renaming_group: None,
             rename_buf: String::new(),
             tree_filter: String::new(),
@@ -228,7 +258,11 @@ impl Default for WorkbenchUiState {
             tree_menu_open: false,
             tree_menu_pos: Point::new(0.0, 0.0),
             setup_master_open: false,
-            setup_fx_reorder_mode: false,
+            zone_selection_group: None,
+            selected_zones: BTreeSet::new(),
+            primary_zone: None,
+            zone_anchor: None,
+            last_zone_scope: None,
             automap_open: false,
             automap_paths: Vec::new(),
             automap_draft: String::new(),
@@ -236,10 +270,14 @@ impl Default for WorkbenchUiState {
             add_zone_hint: None,
             wave_zero_cross_snap: true,
             wave_loop_mode: 1,
-            wave_loop_zone: None,
+            wave_loop_sync: None,
             wave_slice_norm: 0.5,
-            wave_view: PanView::default(),
-            wave_view_zone: None,
+            wave_view_map: PanView::default(),
+            wave_view_map_zone: None,
+            wave_view_lanes: PanView::default(),
+            wave_view_lanes_group: None,
+            wave_split: 0.35,
+            wave_expanded: false,
             fx_picker_target: None,
             fx_picker_open: false,
             fx_reorder_from: None,
@@ -248,10 +286,8 @@ impl Default for WorkbenchUiState {
             amp_env_surface: CurveSurface::new(amp_state, 0),
             amp_env_model: default_env_curve(),
             amp_env_hash: 0,
-            mod_drag_source: None,
             mod_add_src_idx: 0,
             mod_add_tgt_idx: 0,
-            mod_selected_route: None,
             selected_mod: ModSelection::None,
             mod_link: ModLinkState::default(),
             mod_shaper_surface: CurveSurface::new(shaper_state, 0),
@@ -267,9 +303,214 @@ impl Default for WorkbenchUiState {
             script_drafts: HashMap::new(),
             script_synced_rev: HashMap::new(),
             script_dirty: HashMap::new(),
+            script_pending_compile: HashMap::new(),
             script_active_line: HashMap::new(),
             script_cursor_line: HashMap::new(),
+            script_insert_open: false,
+            script_inspector_open: true,
+            script_slot_full_notice: false,
         }
+    }
+}
+
+impl WorkbenchUiState {
+    /// Clears zone selection (e.g. when selecting a group directly without a zone).
+    pub(super) fn clear_zone_selection(&mut self, grp: Option<usize>) {
+        self.zone_selection_group = grp;
+        self.selected_zones.clear();
+        self.primary_zone = None;
+        self.zone_anchor = None;
+    }
+
+    /// Plain selection of a single zone from any surface (Tree, Grid, or Lanes): replaces BOTH
+    /// primary and the multi-select set together so batch fields and waveform always target the
+    /// exact same zone.
+    pub(super) fn select_zone_plain(
+        &mut self,
+        part_u8: u8,
+        grp: usize,
+        zone_index: usize,
+        selection: &mut EditorSelection,
+    ) {
+        self.zone_selection_group = Some(grp);
+        self.selected_zones.clear();
+        self.selected_zones.insert(zone_index);
+        self.primary_zone = Some(zone_index);
+        self.zone_anchor = Some(zone_index);
+        self.last_valid_group = Some(grp);
+        self.explicit_root = false;
+        let scope = EditScope::Zone {
+            part: part_u8,
+            group: grp,
+            zone: zone_index,
+        };
+        selection.scope = scope;
+        selection.active_rack = EditorRack::Group(grp);
+        self.last_zone_scope = Some(scope);
+    }
+
+    /// Unified zone click handler (plain, Shift-range, Ctrl/Cmd-toggle) shared by Tree, Grid, and
+    /// Lanes. Guarantees `primary_zone` is ALWAYS a member of `selected_zones` (or `None` when the
+    /// selection set is empty).
+    pub(super) fn select_zone_click(
+        &mut self,
+        ui: &Ui,
+        part_u8: u8,
+        grp: usize,
+        zone_index: usize,
+        ordered_zones: &[usize],
+        selection: &mut EditorSelection,
+    ) {
+        let mods = ui.mods();
+        if self.zone_selection_group != Some(grp) {
+            self.select_zone_plain(part_u8, grp, zone_index, selection);
+            return;
+        }
+        if mods.shift {
+            let anchor = self.zone_anchor.or(self.primary_zone).unwrap_or(zone_index);
+            let a_pos = ordered_zones.iter().position(|&z| z == anchor);
+            let b_pos = ordered_zones.iter().position(|&z| z == zone_index);
+            self.selected_zones.clear();
+            if let (Some(a), Some(b)) = (a_pos, b_pos) {
+                let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                for &z in ordered_zones.get(lo..=hi).unwrap_or_default() {
+                    self.selected_zones.insert(z);
+                }
+            } else {
+                self.selected_zones.insert(anchor);
+                self.selected_zones.insert(zone_index);
+            }
+            self.primary_zone = Some(zone_index);
+            self.zone_anchor = Some(anchor);
+            let scope = EditScope::Zone {
+                part: part_u8,
+                group: grp,
+                zone: zone_index,
+            };
+            selection.scope = scope;
+            selection.active_rack = EditorRack::Group(grp);
+            self.last_zone_scope = Some(scope);
+            return;
+        }
+        if mods.ctrl || mods.meta {
+            if self.selected_zones.contains(&zone_index) {
+                self.selected_zones.remove(&zone_index);
+                if self.primary_zone == Some(zone_index) {
+                    // Pick nearest remaining member in visible order, or clear.
+                    let removed_pos = ordered_zones.iter().position(|&z| z == zone_index);
+                    let next_primary = if let Some(pos) = removed_pos {
+                        ordered_zones
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, z)| self.selected_zones.contains(z))
+                            .min_by_key(|(idx, _)| idx.abs_diff(pos))
+                            .map(|(_, &z)| z)
+                    } else {
+                        self.selected_zones.iter().next().copied()
+                    };
+                    self.primary_zone = next_primary;
+                }
+            } else {
+                self.selected_zones.insert(zone_index);
+                self.primary_zone = Some(zone_index);
+                self.zone_anchor = Some(zone_index);
+            }
+            let scope = if let Some(primary) = self.primary_zone {
+                EditScope::Zone {
+                    part: part_u8,
+                    group: grp,
+                    zone: primary,
+                }
+            } else {
+                self.zone_anchor = None;
+                EditScope::Group {
+                    part: part_u8,
+                    group: grp,
+                }
+            };
+            selection.scope = scope;
+            selection.active_rack = EditorRack::Group(grp);
+            self.last_zone_scope = Some(scope);
+            return;
+        }
+        self.select_zone_plain(part_u8, grp, zone_index, selection);
+    }
+
+    /// Reconciles `selected_zones` and `primary_zone` with `selection.scope` and the live
+    /// `group_zones` slice. Never falls back silently to zone 0 when no zone is selected!
+    pub(super) fn sync_zone_selection(
+        &mut self,
+        part_u8: u8,
+        grp: usize,
+        group_zones: &[&EditorZone],
+        selection: &mut EditorSelection,
+    ) {
+        let scope_changed = self.last_zone_scope != Some(selection.scope);
+        let group_changed = self.zone_selection_group != Some(grp);
+        if group_changed {
+            self.clear_zone_selection(Some(grp));
+        }
+
+        if scope_changed || group_changed {
+            match selection.scope {
+                EditScope::Zone { group, zone, .. }
+                    if group == grp && group_zones.iter().any(|z| z.index == zone) =>
+                {
+                    // External scope change to a zone (e.g. tree click or restored scope):
+                    // replace BOTH primary and set together unless already matching our primary.
+                    if self.primary_zone != Some(zone) || !self.selected_zones.contains(&zone) {
+                        self.selected_zones.clear();
+                        self.selected_zones.insert(zone);
+                        self.primary_zone = Some(zone);
+                        self.zone_anchor = Some(zone);
+                    }
+                }
+                EditScope::Zone { group, .. } if group == grp => {
+                    // Deleted zone: invalidate without silently jumping to zone 0.
+                    self.clear_zone_selection(Some(grp));
+                    selection.scope = EditScope::Group {
+                        part: part_u8,
+                        group: grp,
+                    };
+                }
+                EditScope::Group { .. } | EditScope::Part(_) => {
+                    // Group or part selected: no implicit primary sample until chosen.
+                    self.clear_zone_selection(Some(grp));
+                }
+                _ => {}
+            }
+        }
+
+        // Retain only zones still present in `group_zones`.
+        self.selected_zones
+            .retain(|zi| group_zones.iter().any(|z| z.index == *zi));
+        if let Some(p) = self.primary_zone
+            && !self.selected_zones.contains(&p)
+        {
+            self.primary_zone = group_zones
+                .iter()
+                .map(|z| z.index)
+                .find(|zi| self.selected_zones.contains(zi));
+            if let Some(next) = self.primary_zone {
+                selection.scope = EditScope::Zone {
+                    part: part_u8,
+                    group: grp,
+                    zone: next,
+                };
+            } else {
+                self.zone_anchor = None;
+                if matches!(selection.scope, EditScope::Zone { .. }) {
+                    selection.scope = EditScope::Group {
+                        part: part_u8,
+                        group: grp,
+                    };
+                }
+            }
+        }
+        if self.primary_zone.is_none() && !self.selected_zones.is_empty() {
+            self.selected_zones.clear();
+        }
+        self.last_zone_scope = Some(selection.scope);
     }
 }
 
@@ -390,8 +631,8 @@ pub(super) fn emit_edit(out: &mut Vec<Action>, part: usize, tx_id: u64, op: Edit
     out.push(Action::Edit { part, tx_id, op });
 }
 
-/// The group an edit goes to. `None` while a bus is selected: a bus has no group parameters, and
-/// showing another group's in their place would edit it unseen.
+/// The group an edit explicitly addresses. `None` while a bus is selected or when no explicit
+/// group scope is active.
 #[must_use]
 pub(super) fn selected_group(sel: &EditorSelection) -> Option<usize> {
     match sel.scope {
@@ -406,7 +647,95 @@ pub(super) fn selected_group(sel: &EditorSelection) -> Option<usize> {
             rack: EditorRack::Bus(_),
             ..
         } => None,
-        _ => Some(0),
+        _ => None,
+    }
+}
+
+/// Resolves the active group for group-scoped tools (`Map`, `Sound`, `Mod`):
+/// 1. Explicit `Group` / `Zone` / `Rack(Group)` if present in `snap.groups`.
+/// 2. `None` when a Bus is selected (a bus never impersonates a group).
+/// 3. Restores `state.last_valid_group` (when returning from Script or instrument racks) rather
+///    than silently snapping to group 0.
+/// 4. If the user explicitly clicked the Instrument root (`state.explicit_root`), returns `None`.
+/// 5. On fresh default state (`EditScope::Part` before any explicit selection), falls back to the
+///    first group only if one exists.
+#[must_use]
+pub(super) fn resolve_group(
+    snap: &EditorSnapshot,
+    sel: &EditorSelection,
+    state: &WorkbenchUiState,
+) -> Option<usize> {
+    match sel.scope {
+        EditScope::Group { group, .. }
+        | EditScope::Zone { group, .. }
+        | EditScope::Rack {
+            rack: EditorRack::Group(group),
+            ..
+        } => snap
+            .groups
+            .iter()
+            .any(|g| g.index == group)
+            .then_some(group),
+        EditScope::Bus { .. }
+        | EditScope::Rack {
+            rack: EditorRack::Bus(_),
+            ..
+        } => None,
+        EditScope::Part(_) if state.explicit_root => None,
+        _ => state
+            .last_valid_group
+            .filter(|&g| snap.groups.iter().any(|item| item.index == g))
+            .or_else(|| {
+                (!state.explicit_root)
+                    .then(|| snap.groups.first().map(|g| g.index))
+                    .flatten()
+            }),
+    }
+}
+
+/// Derives the authoritative [`EditorRack`] strictly from `sel.scope`, validated against `snap`.
+/// Eliminates stale `active_rack` drift across parts, groups, and buses.
+#[must_use]
+pub(super) fn derive_active_rack(
+    snap: &EditorSnapshot,
+    sel: &EditorSelection,
+) -> Option<EditorRack> {
+    match sel.scope {
+        EditScope::Group { group, .. } | EditScope::Zone { group, .. } => snap
+            .groups
+            .iter()
+            .any(|g| g.index == group)
+            .then_some(EditorRack::Group(group)),
+        EditScope::Bus { bus, .. } => snap
+            .buses
+            .iter()
+            .any(|b| b.index == bus)
+            .then_some(EditorRack::Bus(bus)),
+        EditScope::Rack { rack, .. } => match rack {
+            EditorRack::Group(g) => snap
+                .groups
+                .iter()
+                .any(|item| item.index == g)
+                .then_some(rack),
+            EditorRack::Bus(b) => snap
+                .buses
+                .iter()
+                .any(|item| item.index == b)
+                .then_some(rack),
+            EditorRack::Inserts | EditorRack::Sends | EditorRack::Main => Some(rack),
+        },
+        EditScope::Part(_) | EditScope::Script { .. } | EditScope::GraphNode { .. } => {
+            match sel.active_rack {
+                EditorRack::Inserts | EditorRack::Sends | EditorRack::Main => Some(sel.active_rack),
+                EditorRack::Group(g) if snap.groups.iter().any(|item| item.index == g) => {
+                    Some(EditorRack::Group(g))
+                }
+                EditorRack::Bus(b) if snap.buses.iter().any(|item| item.index == b) => {
+                    Some(EditorRack::Bus(b))
+                }
+                _ => Some(EditorRack::Inserts),
+            }
+        }
     }
 }
 
@@ -664,6 +993,6 @@ mod tests {
         assert_eq!(of(rack(EditorRack::Bus(2))), None);
         assert_eq!(of(rack(EditorRack::Group(3))), Some(3));
         assert_eq!(of(EditScope::Group { part: 0, group: 3 }), Some(3));
-        assert_eq!(of(EditScope::Part(0)), Some(0));
+        assert_eq!(of(EditScope::Part(0)), None);
     }
 }

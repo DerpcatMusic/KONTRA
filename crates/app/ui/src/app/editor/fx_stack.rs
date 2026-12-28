@@ -9,9 +9,7 @@ use std::collections::HashSet;
 use kontra_design::icons::Icon;
 use kontra_design::ui::{self, EffectKind, Plane, PressTone, SwitchKind, TextSize, TextTone};
 use kontra_design::{CONTROL, SPACE, TIGHT, a11y_button};
-use kontra_protocol::edit::{
-    EditOp, EditScope, EditorEffectSlot, EditorRack, EditorSelection, EditorSnapshot,
-};
+use kontra_protocol::edit::{EditOp, EditScope, EditorEffectSlot, EditorRack, EditorSnapshot};
 use morf::prelude::*;
 use morf_kit::behavior::{Cx, Edit, Reorder, Target};
 use morf_kit::container::strip_nowrap;
@@ -87,37 +85,6 @@ fn categorized_kinds<'a>(names: &'a [String]) -> Vec<EffectKind<'a>> {
         }
     }
     out
-}
-
-/// Canonical entry point for mounting the active FX stack on `Edit → Setup` (`W12-1`) or anywhere
-/// a rack stack is embedded. Signature preserved verbatim for `W12-1`.
-pub(super) fn view(
-    ui: &mut Ui,
-    t: &Tokens,
-    snap: &EditorSnapshot,
-    part: usize,
-    selection: &mut EditorSelection,
-    state: &mut WorkbenchUiState,
-    out: &mut Vec<Action>,
-) -> El {
-    let scope = EditScope::Rack {
-        part: u8::try_from(part).unwrap_or(0),
-        rack: selection.active_rack,
-    };
-    let (body, picker) = render_rack_stack(
-        ui,
-        t,
-        snap,
-        part,
-        selection.active_rack,
-        scope,
-        &format!("ed-{part}-fxc-rack"),
-        &mut selection.rack_fx_slot,
-        selection.edit_all_groups,
-        state,
-        out,
-    );
-    stack([body, picker])
 }
 
 /// Renders the vertical Phase Plant / Falcon stack of active FX module cards and returns
@@ -532,17 +499,20 @@ fn add_effect_footer(
             state.fx_picker.close();
             state.fx_picker_target = None;
         }
-        let disabled_lbl = ui::text(t, "+ Add effect", TextSize::Body, TextTone::Secondary)
+        let bar = ui::empty_slot(ui, t, &add_id, "8 / 8 slots full", false)
+            .el
             .opacity(DISABLED)
-            .id(&add_id);
-        let full_hint = fact(t, "8 / 8 slots full");
-        let bar = ui::head(t, Plane::Panel, disabled_lbl, full_hint)
             .shrink(0)
             .tip("All 8 effect slots are occupied");
         return (bar, row([]).overlay());
     };
 
-    let add = ui::press(ui, t, &add_id, None, "+ Add effect", PressTone::Quiet);
+    let slot_label = if active_count > 0 {
+        format!("Add effect  ({active_count}/{MAX_SLOTS})")
+    } else {
+        "Add effect".to_owned()
+    };
+    let add = ui::empty_slot(ui, t, &add_id, &slot_label, true);
     if add.changed {
         let same_open =
             state.fx_picker.open && state.fx_picker_target.is_some_and(|(s, _)| s == scope);
@@ -592,17 +562,11 @@ fn add_effect_footer(
         }
     }
 
-    let count = if active_count > 0 {
-        fact(t, &format!("{active_count} / {MAX_SLOTS}"))
-    } else {
-        row([])
-    };
-    let bar = ui::head(t, Plane::Panel, add.el, count).shrink(0);
+    let bar = add
+        .el
+        .shrink(0)
+        .tip("Insert an effect into the next open slot");
     (bar, overlay)
-}
-
-fn fact(t: &Tokens, s: &str) -> El {
-    ui::text(t, s, TextSize::Caption, TextTone::Secondary)
 }
 
 /// Slot index badge (`01`, `02`, ...; with `pre` / `post` side of the amp for Group slots).

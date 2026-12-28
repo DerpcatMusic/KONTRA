@@ -14,6 +14,7 @@ use morf::prelude::*;
 
 use super::browser::Carried;
 use super::part::Stage;
+use super::selection::{LeftRail, PerformMode, Workspace, slot_id_of};
 use super::{Action, App, Part, Presentation, ScriptIssue, Tab, db, part};
 use crate::theme::{CONTROL, HAIR, MARK, SMALL, SPACE, TEXT, TIGHT, ink, part_color};
 
@@ -36,6 +37,207 @@ fn flat_swatch(t: &morf_kit::Tokens, color: Color) -> El {
     let mut flat = t.clone();
     flat.stroke.hairline = 0.0;
     morf_kit::swatch(&flat, color).radius(0)
+}
+
+/// Compact left-rail rack list: stable slot numbers, name, mini activity, S/M,
+/// and display-only reorder controls (never altering host slot, MIDI, or automation identity).
+pub(super) fn parts_rail(
+    ui: &mut Ui,
+    t: &morf_kit::Tokens,
+    app: &mut App,
+    out: &mut Vec<Action>,
+) -> El {
+    let add = ui::press(
+        ui,
+        t,
+        "parts-rail-add",
+        Some(Icon::Plus),
+        "Add instrument",
+        PressTone::Quiet,
+    );
+    if add.changed {
+        app.view.selection.toggle_left_rail(LeftRail::Browse);
+        app.view.browser_hidden = false;
+        ui.focus("search");
+    }
+    let compare_btn = (app.parts.len() > 1 && app.view.selection.workspace == Workspace::Perform)
+        .then(|| {
+            let mut cmp = app.view.selection.compare_parts;
+            let btn = ui::switch(
+                ui,
+                t,
+                "parts-rail-compare",
+                SwitchKind::Plain,
+                "Compare",
+                &mut cmp,
+                true,
+            );
+            if btn.changed {
+                app.view.selection.compare_parts = cmp;
+                if cmp {
+                    for p in &mut app.parts {
+                        p.open = true;
+                    }
+                }
+            }
+            btn.el
+                .tip("Show all open instrument faces together in Perform")
+        });
+    let mut head_end = Vec::new();
+    if let Some(cmp) = compare_btn {
+        head_end.push(cmp);
+    }
+    head_end.push(add.el);
+    let head = ui::head(
+        t,
+        Plane::Sidebar,
+        htight([
+            ui::text(t, "Parts", TextSize::Caption, TextTone::Primary),
+            ui::num(t, app.parts.len().to_string(), "00"),
+        ]),
+        htight(head_end),
+    )
+    .shrink(0);
+
+    let ordered = app.view.selection.ordered_indices(&app.parts);
+    let active_slot = app.view.selection.active_slot;
+    let total = ordered.len();
+    let mut rows = Vec::with_capacity(total);
+    let mut select_slot: Option<usize> = None;
+    let mut move_slot: Option<(usize, isize)> = None;
+
+    for (pos, &n) in ordered.iter().enumerate() {
+        let slot = slot_id_of(&app.parts, n);
+        let row_id = format!("parts-row-{slot}");
+        if let Some(Carried { library, preset }) = ui.dropped_on::<Carried>(row_id.as_str()) {
+            out.push(Action::Replace {
+                part: n,
+                library,
+                preset,
+            });
+        }
+        let over = ui.group_hovered(row_id.as_str()) && ui.dragging::<Carried>().is_some();
+        let selected = active_slot == Some(slot);
+        let Some(p) = app.parts.get_mut(n) else {
+            continue;
+        };
+        let playing = p.level.first().is_some_and(|l| l.iter().any(|&l| l > 0.));
+        let dot = if playing {
+            flat_swatch(t, part_color(slot)).size(MARK * 2., MARK * 2.)
+        } else {
+            morf_kit::dot(t, Tone::Raised).size(MARK * 2., MARK * 2.)
+        }
+        .pill()
+        .shrink(0);
+        let sm = solo_mute(ui, t, p, n, &format!("parts-row-{slot}-sm"), out);
+        let up = (pos > 0).then(|| {
+            let r = ui::press(
+                ui,
+                t,
+                format!("parts-row-{slot}-up"),
+                Some(Icon::Up),
+                "Move up in list",
+                PressTone::Quiet,
+            );
+            if r.changed {
+                move_slot = Some((slot, -1));
+            }
+            r.el
+        });
+        let down = (pos + 1 < total).then(|| {
+            let r = ui::press(
+                ui,
+                t,
+                format!("parts-row-{slot}-down"),
+                Some(Icon::Down),
+                "Move down in list",
+                PressTone::Quiet,
+            );
+            if r.changed {
+                move_slot = Some((slot, 1));
+            }
+            r.el
+        });
+        let name_id = format!("parts-row-{slot}-pick");
+        if activated(ui, &name_id) {
+            select_slot = Some(slot);
+        }
+        let slot_tag = ui::num(t, format!("{:02}", slot + 1), "00");
+        let name_el = ui::text(
+            t,
+            p.name.as_str(),
+            TextSize::Caption,
+            if selected {
+                TextTone::Primary
+            } else {
+                TextTone::Secondary
+            },
+        )
+        .grow(1)
+        .min_w(0)
+        .tip(format!("{:02} {} · {}", slot + 1, p.name, p.library));
+        let pick_area = htight([slot_tag, name_el, dot])
+            .grow(1)
+            .min_w(0)
+            .h(ROW)
+            .cursor(Cursor::Pointer)
+            .control(a11y_button(format!(
+                "Select part {:02} {}",
+                slot + 1,
+                p.name
+            )))
+            .id(&name_id);
+        let mut end = Vec::with_capacity(3);
+        if let Some(u) = up {
+            end.push(u);
+        }
+        if let Some(d) = down {
+            end.push(d);
+        }
+        end.push(sm);
+        let edge = flat_swatch(t, part_color(slot)).w(MARK).h(ROW).shrink(0);
+        let plane = if selected {
+            Plane::Control
+        } else {
+            Plane::Sidebar
+        };
+        let row_el = ui::region(
+            t,
+            plane,
+            htight([edge, pick_area, htight(end).shrink(0)])
+                .pad(edges(0., TIGHT, 0., 0.))
+                .h(ROW),
+        )
+        .when(over, |e| ui::framed(t, e))
+        .shrink(0)
+        .id(&row_id);
+        rows.push(row_el);
+    }
+
+    if let Some(slot) = select_slot {
+        app.view.selection.select_slot(&app.parts, slot);
+    }
+    if let Some((slot, delta)) = move_slot {
+        app.view.selection.move_display(slot, delta);
+    }
+
+    let drop_foot = foot(ui, t, app);
+    dropped_on_rack(ui, out);
+    col![
+        head,
+        morf_kit::rule(t),
+        col(rows)
+            .align(Align::Stretch)
+            .scroll_y()
+            .grow(1)
+            .min_h(0)
+            .id("parts-rail-list"),
+        morf_kit::rule(t),
+        drop_foot,
+    ]
+    .align(Align::Stretch)
+    .h(Len::Pct(100.))
+    .id("parts-rail-panel")
 }
 
 pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
@@ -61,24 +263,62 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
             .id("rack");
         }
         dropped_on_rack(ui, out);
-        return vgroup([
+        let open_browse = (app.view.selection.left_rail != LeftRail::Browse).then(|| {
+            let btn = ui::press(
+                ui,
+                &t,
+                "rack-open-browse",
+                Some(Icon::Search),
+                "Browse instruments",
+                PressTone::Primary,
+            );
+            if btn.changed {
+                app.view.selection.toggle_left_rail(LeftRail::Browse);
+                app.view.browser_hidden = false;
+                ui.focus("search");
+            }
+            btn.el
+        });
+        let mut empty_items = vec![
             spacer(),
             title("Pick an instrument"),
             dim("Choose one in the browser and it plays here."),
-            spacer(),
-        ])
-        .align(Align::Center)
-        .w(Len::Pct(100.))
-        .h(Len::Pct(100.))
-        .id("rack");
+        ];
+        if let Some(btn) = open_browse {
+            empty_items.push(btn);
+        }
+        empty_items.push(spacer());
+        return vgroup(empty_items)
+            .align(Align::Center)
+            .w(Len::Pct(100.))
+            .h(Len::Pct(100.))
+            .id("rack");
     }
     let room = ui
         .rect("rack")
         .map_or(0., |r| (f64::from(r.w) - 2. * f64::from(SPACE)).max(0.));
     let rack_h = ui.rect("rack").map_or(0., |r| r.h);
+
+    // Configured single-instrument mode keeps its dedicated standalone presentation untouched.
+    // Normal mode renders one active canvas (or explicit Perform-only comparison when opted in).
+    let visible_indices: Vec<usize> = if app.single {
+        (0..app.parts.len()).collect()
+    } else if app.view.selection.workspace == Workspace::Perform && app.view.selection.compare_parts
+    {
+        app.view.selection.ordered_indices(&app.parts)
+    } else {
+        app.view
+            .selection
+            .active_index(&app.parts)
+            .into_iter()
+            .collect()
+    };
+    let in_edit = !app.single && app.view.selection.workspace == Workspace::Edit;
+    let compare = !app.single && visible_indices.len() > 1;
     let mut strips = Vec::new();
-    for n in 0..app.parts.len() {
-        let cover = art(app, n);
+    for n in visible_indices {
+        let slot = slot_id_of(&app.parts, n);
+        let cover = if in_edit { None } else { art(app, n) };
         let id = format!("part-{n}-band");
         if let Some(Carried { library, preset }) = ui.dropped_on::<Carried>(id.as_str()) {
             out.push(Action::Replace {
@@ -88,8 +328,7 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
             });
         }
         let over = ui.group_hovered(id.as_str()) && ui.dragging::<Carried>().is_some();
-        let open = app.parts.get(n).is_some_and(|p| p.open);
-        let head = header(ui, &t, app, n, out).h(ROW).shrink(1).min_w(0);
+        let open = app.single || compare || app.parts.get(n).is_some_and(|p| p.open);
         if let Some(p) = app.parts.get_mut(n) {
             part::open_in_editor(p, &mut app.view);
         }
@@ -99,33 +338,54 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
             .is_some_and(|p| Stage::of(p) == Stage::Face);
         // A lone instrument's face is all there is; without one its stages still need their strip.
         let shows_tabs = open && !(app.single && faced);
-        let head = if shows_tabs {
-            let tab_bar = ui::region(
-                &t,
-                Plane::Sidebar,
-                tabs(ui, &t, app, n, out).h(TABS).shrink(1).min_w(0),
-            )
-            .h(TABS)
-            .shrink(0);
-            col![head, tab_bar]
-        } else {
-            head
-        };
-        let edge = flat_swatch(&t, part_color(n))
+        let edge = flat_swatch(&t, part_color(slot))
             .w(MARK)
             .h(Len::Pct(100.))
             .shrink(0);
-        let tall = if shows_tabs { ROW + TABS } else { ROW };
-        strips.push(
-            band(
-                &t,
-                htight([edge, head.grow(1).min_w(0)]).align(Align::Stretch),
-                cover,
-                tall,
-            )
-            .when(over, |e| ui::framed(&t, e))
-            .id(id),
-        );
+        let tall = if in_edit {
+            TABS
+        } else if shows_tabs {
+            ROW + TABS
+        } else {
+            ROW
+        };
+        if in_edit {
+            let tab_bar = tabs(ui, &t, app, n, out).h(TABS).shrink(1).min_w(0);
+            strips.push(
+                band(
+                    &t,
+                    htight([edge, tab_bar.grow(1).min_w(0)]).align(Align::Stretch),
+                    None,
+                    TABS,
+                )
+                .when(over, |e| ui::framed(&t, e))
+                .id(id),
+            );
+        } else {
+            let head = header(ui, &t, app, n, out).h(ROW).shrink(1).min_w(0);
+            let head = if shows_tabs {
+                let tab_bar = ui::region(
+                    &t,
+                    Plane::Sidebar,
+                    tabs(ui, &t, app, n, out).h(TABS).shrink(1).min_w(0),
+                )
+                .h(TABS)
+                .shrink(0);
+                col![head, tab_bar]
+            } else {
+                head
+            };
+            strips.push(
+                band(
+                    &t,
+                    htight([edge, head.grow(1).min_w(0)]).align(Align::Stretch),
+                    cover,
+                    tall,
+                )
+                .when(over, |e| ui::framed(&t, e))
+                .id(id),
+            );
+        }
         let has_warning = app.parts.get(n).is_some_and(Part::has_health_warning);
         let banner_h = if has_warning {
             strips.push(morf_kit::rule(&t));
@@ -135,10 +395,13 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
             0.
         };
         if open && let Some(p) = app.parts.get_mut(n) {
-            // The next part's header, or the row that adds one, stays in view.
-            let next = if app.single { 0. } else { ROW + HAIR };
-            let below = (rack_h - tall - banner_h - HAIR - next).max(0.);
-            strips.push(part::view(
+            let below = if compare {
+                let next = ROW + HAIR;
+                (rack_h - tall - banner_h - HAIR - next).max(0.)
+            } else {
+                (rack_h - tall - banner_h - HAIR).max(0.)
+            };
+            let body = part::view(
                 ui,
                 p,
                 n,
@@ -146,9 +409,16 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
                 app.single,
                 &mut app.view,
                 out,
-            ));
+            );
+            if compare || app.single {
+                strips.push(body);
+            } else {
+                strips.push(body.grow(1).min_h(0));
+            }
         }
-        strips.push(morf_kit::rule(&t));
+        if compare {
+            strips.push(morf_kit::rule(&t));
+        }
     }
     dropped_on_rack(ui, out);
     if app.loading == Some(super::Loading::New) {
@@ -164,10 +434,16 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
         ));
         strips.push(morf_kit::rule(&t));
     }
-    if !app.single {
-        strips.push(foot(ui, &t, app));
+    if compare {
+        col(strips).scroll().min_h(0).w(Len::Pct(100.)).id("rack")
+    } else {
+        col(strips)
+            .align(Align::Stretch)
+            .min_h(0)
+            .w(Len::Pct(100.))
+            .h(Len::Pct(100.))
+            .id("rack")
     }
-    col(strips).scroll().min_h(0).w(Len::Pct(100.)).id("rack")
 }
 
 fn chip(t: &morf_kit::Tokens, progress: kontra_protocol::LoadSnapshot) -> El {
@@ -284,7 +560,8 @@ pub(super) fn outputs(parts: &[Part]) -> Vec<String> {
         .collect()
 }
 
-/// A part's output dropdown.
+/// A part's output dropdown with honest 1-based stereo pair labels (`st.1`..`st.16`),
+/// avoiding the false `Automatic` vs `st.1` split (both encode to host pair 0).
 pub(super) fn output(
     ui: &mut Ui,
     t: &morf_kit::Tokens,
@@ -293,16 +570,25 @@ pub(super) fn output(
     id: String,
     out: &mut Vec<Action>,
 ) -> El {
-    let labels = outputs(&app.parts);
+    let on = |k: u8| {
+        app.parts
+            .iter()
+            .filter(|p| p.output.max(1) == k)
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let labels: Vec<String> = (1..=16u8)
+        .map(|k| match on(k) {
+            names if names.is_empty() => format!("st.{k}"),
+            names => format!("st.{k} · {names}"),
+        })
+        .collect();
     let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-    let Some(k) = app.parts.get(n).map(|p| p.output) else {
+    let Some(k) = app.parts.get(n).map(|p| p.output.max(1)) else {
         return spacer();
     };
-    let label = if k == 0 {
-        "Auto".into()
-    } else {
-        format!("st.{k}")
-    };
+    let label = format!("st.{k}");
     let d = super::dropdown(
         ui,
         t,
@@ -310,12 +596,12 @@ pub(super) fn output(
         &id,
         (Some(Icon::Output), &label, "Output"),
         &refs,
-        Some(usize::from(k)),
+        Some(usize::from(k - 1)),
     );
-    if let Some(k) = d.changed.and_then(|k| u8::try_from(k).ok()) {
-        out.push(Action::Output(n, k));
+    if let Some(pair) = d.changed.and_then(|idx| u8::try_from(idx + 1).ok()) {
+        out.push(Action::Output(n, pair));
         if let Some(p) = app.parts.get_mut(n) {
-            p.output = k;
+            p.output = pair;
         }
     }
     d.el
@@ -410,20 +696,13 @@ fn header(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App, n: usize, out: &mut 
         )
     };
 
+    let slot = slot_id_of(&app.parts, n);
+    let rack_full = app.parts.len() >= kontra_protocol::MAX_PARTS;
     let menu = &mut app.view.menu;
     let Some(p) = app.parts.get_mut(n) else {
         return spacer();
     };
-    let fold = icon_button(
-        ui,
-        id("fold"),
-        if p.open { Icon::Down } else { Icon::Right },
-        if p.open { "Fold" } else { "Unfold" },
-        false,
-    );
-    if fold.changed {
-        p.open = !p.open;
-    }
+    let slot_badge = ui::num(t, format!("{:02}", slot + 1), "00").pad(edges(0., 0., 0., TIGHT));
     let name = txt(title)
         .text_size(TEXT + HAIR)
         .axes(&[("wght", kontra_design::WEIGHT_SEMIBOLD)])
@@ -431,7 +710,7 @@ fn header(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App, n: usize, out: &mut 
         .min_w(TEXT * 6.)
         .shrink(1)
         .grow(1)
-        .tip(format!("{}\n{}", p.name, p.library));
+        .tip(format!("{:02} {}\n{}", slot + 1, p.name, p.library));
     let name = if loading {
         hstrip([name, chip(t, progress)]).grow(1).min_w(0)
     } else {
@@ -528,7 +807,7 @@ fn header(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App, n: usize, out: &mut 
     let solo_mute = solo_mute(ui, t, p, n, &id("sm"), out);
     let playing = p.level.first().is_some_and(|l| l.iter().any(|&l| l > 0.));
     let dot = if playing {
-        flat_swatch(t, part_color(n)).size(MARK * 2., MARK * 2.)
+        flat_swatch(t, part_color(slot)).size(MARK * 2., MARK * 2.)
     } else {
         morf_kit::dot(t, Tone::Raised).size(MARK * 2., MARK * 2.)
     }
@@ -543,10 +822,6 @@ fn header(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App, n: usize, out: &mut 
         if open { "" } else { "More" },
         false,
     );
-    let close = icon_button(ui, id("remove"), Icon::Close, "Remove", false);
-    if close.changed {
-        out.push(Action::Remove(n));
-    }
     let bank_selector = (!p.bank_programs.is_empty()).then(|| {
         let labels: Vec<String> = p
             .bank_programs
@@ -585,7 +860,7 @@ fn header(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App, n: usize, out: &mut 
         if app.single {
             block(CONTROL, 0).shrink(0)
         } else {
-            fold.el
+            slot_badge
         },
         name,
     ];
@@ -640,18 +915,24 @@ fn header(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App, n: usize, out: &mut 
         ]
         .shrink(1)
         .min_w(0);
-        items.extend([secondary, vol_pair, solo_mute, dot, more.el, close.el]);
+        items.extend([secondary, vol_pair, solo_mute, dot, more.el]);
     }
     if !app.single && toggle_menu(menu, &id("more"), more.changed) {
+        let dup_label = if rack_full {
+            "Duplicate (rack full)"
+        } else {
+            "Duplicate"
+        };
         let mut more_items: Vec<&str> = edits.to_vec();
         if !p.cc_bindings.is_empty() {
             more_items.push("Clear MIDI CCs");
         }
-        more_items.extend(["Duplicate", "Remove"]);
+        more_items.extend([dup_label, "Remove"]);
         let m = super::framed_menu(ui, t, menu, &id("more"), &more_items, None);
         match m.changed.and_then(|i| more_items.get(i)).copied() {
             Some("Clear MIDI CCs") => out.push(Action::CcClearAll(n)),
-            Some("Duplicate") => out.push(Action::Duplicate(n)),
+            Some("Duplicate") if !rack_full => out.push(Action::Duplicate(n)),
+            Some("Duplicate (rack full)") => {}
             Some("Remove") => out.push(Action::Remove(n)),
             Some(pick) => edit = Some((pick, named.as_deref().unwrap_or(&p.name).to_owned())),
             None => {}
@@ -669,28 +950,80 @@ fn header(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App, n: usize, out: &mut 
     htight(items).pad(edges(0., SPACE, 0., 0.)).shrink(0)
 }
 
-/// The one row under a part's header: its stages, then the open stage's own controls.
+/// The context bar under a part's header (Perform: Interface/Controls switcher + play options;
+/// Edit: breadcrumb + editor tool strip + history/save actions).
 fn tabs(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App, n: usize, out: &mut Vec<Action>) -> El {
+    let slot = slot_id_of(&app.parts, n);
+    let single = app.single;
     let view = &mut app.view;
     let Some(p) = app.parts.get_mut(n) else {
         return spacer();
     };
-    // Lines the first tab's label up with the part's name.
-    let mut items = vec![block(CONTROL - SPACE, 0).shrink(0)];
+    let mut items = Vec::new();
     let stage = Stage::of(p);
-    for (which, label, tab_of) in Stage::ALL {
-        if which.shows(p) {
-            let tab_r = tab(ui, format!("part-{n}-tab-{label}"), label, stage == which);
-            if tab_r.changed {
-                p.tab = tab_of;
+    if single {
+        items.push(block(CONTROL - SPACE, 0).shrink(0));
+        for (which, label, tab_of) in Stage::ALL {
+            if which.shows(p) {
+                let tab_r = tab(ui, format!("part-{n}-tab-{label}"), label, stage == which);
+                if tab_r.changed {
+                    p.tab = tab_of;
+                }
+                items.push(tab_r.el);
             }
-            items.push(tab_r.el);
+        }
+    } else if stage == Stage::Edit {
+        let crumb = format!("{:02} {}", slot + 1, p.name);
+        items.push(
+            ui::text(t, crumb, TextSize::Caption, TextTone::Primary)
+                .pad((SPACE, 0.))
+                .shrink(0),
+        );
+    } else {
+        // Perform workspace: show Interface / Controls presentation toggle only when both exist.
+        let has_face = Stage::Face.shows(p);
+        let has_controls = Stage::Play.shows(p);
+        if has_face && has_controls {
+            let face_tab = tab(
+                ui,
+                format!("part-{n}-tab-Face"),
+                "Interface",
+                stage == Stage::Face,
+            );
+            if face_tab.changed {
+                p.tab = super::PartTab::Interface;
+                view.selection.set_perform_mode(PerformMode::Interface);
+            }
+            let ctrl_tab = tab(
+                ui,
+                format!("part-{n}-tab-Play"),
+                "Controls",
+                stage == Stage::Play,
+            );
+            if ctrl_tab.changed {
+                p.tab = super::PartTab::Sound;
+                view.selection.set_perform_mode(PerformMode::Controls);
+            }
+            items.push(block(TIGHT, 0).shrink(0));
+            items.push(face_tab.el);
+            items.push(ctrl_tab.el);
+        } else {
+            items.push(block(TIGHT, 0).shrink(0));
+            let label = if stage == Stage::Face {
+                "Interface"
+            } else {
+                "Controls"
+            };
+            items.push(ui::text(t, label, TextSize::Caption, TextTone::Secondary).shrink(0));
         }
     }
     let editing = (stage == Stage::Edit).then(|| super::editor::strip(ui, p, n, view, out));
     let (views, edits) = editing.unzip();
     if let Some(views) = views {
-        items.extend([row![seam()].h(CONTROL).shrink(0), views.shrink(0)]);
+        items.extend([
+            row![seam()].h(CONTROL).shrink(0),
+            views.shrink(0).id(format!("part-{n}-strip-views")),
+        ]);
     }
     let menu = &mut view.menu;
     if stage == Stage::Face {
@@ -813,7 +1146,7 @@ fn tabs(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App, n: usize, out: &mut Ve
         }
     }
     if let Some(edits) = edits {
-        items.push(edits);
+        items.push(edits.id(format!("part-{n}-strip-edits")));
         return htight(items).pad(edges(0., SPACE, 0., 0.)).shrink(0);
     }
     let nl = ui::switch(
@@ -840,7 +1173,7 @@ fn tabs(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App, n: usize, out: &mut Ve
         (
             None,
             at.and_then(|a| labels.get(a)).copied().unwrap_or("Auto"),
-            "Velocity: as played, or fixed",
+            "Audition velocity: as played, or fixed",
         ),
         &["Auto: as played", "64", "127"],
         at,

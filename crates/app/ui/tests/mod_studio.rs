@@ -409,3 +409,118 @@ fn add_lfo_button_and_routes_filter_toggle_work() {
     assert!(bench.ui.rect("ed-0-mod-r-0-row").is_some());
     assert!(bench.ui.rect("ed-0-mod-r-1-row").is_none());
 }
+
+#[test]
+fn mod_unified_navigator_route_badge_sync_and_active_group_macro_binding() {
+    use kontra_design::Look as KontraLook;
+    use kontra_design::ui::Plane;
+    use kontra_protocol::edit::{EditScope, EditorGroup, EditorMacro};
+    use morf_kit::testing::pixel;
+
+    let mut bench = Bench::new((1280.0, 820.0));
+    KontraLook::GRAPHITE.sync(&mut bench.ui);
+    let mut app = mod_studio_app(
+        2,
+        &[("LFO 1", "Filter Cutoff", 0.5), ("LFO 2", "Pan", -0.3)],
+    );
+    // Add Group 1 & Group 2, put routes on Group 2, and add a Macro so we test active-group binding!
+    if let Some(snap) = app.parts[0].editor.as_mut() {
+        snap.groups.push(EditorGroup {
+            index: 1,
+            name: "Violas".into(),
+            ..EditorGroup::default()
+        });
+        snap.groups.push(EditorGroup {
+            index: 2,
+            name: "Cellos".into(),
+            ..EditorGroup::default()
+        });
+        snap.mod_routes.push(EditorModRoute {
+            index: 0,
+            group: 2,
+            source: "LFO 1".into(),
+            target: "Filter Cutoff".into(),
+            depth: 0.45,
+            bypassed: false,
+            script_driven: false,
+            telemetry_slot: None,
+        });
+        snap.macros.push(EditorMacro {
+            index: 0,
+            name: "Dynamics".into(),
+            value: 0.6,
+            default_value: 0.5,
+            bindings: Vec::new(),
+        });
+    }
+    app.view.editor_selection.scope = EditScope::Group { part: 0, group: 2 };
+    settle(&mut bench, &mut app);
+
+    // 1. Two horizontal source bands merged into ONE unified navigator (`ed-0-mod-played-scroll` gone).
+    assert!(bench.ui.rect("ed-0-mod-dock-scroll").is_some());
+    assert!(
+        bench.ui.rect("ed-0-mod-played-scroll").is_none(),
+        "second horizontal played/macro strip must be merged into single navigator"
+    );
+
+    // 2. Clicking a matrix row highlights it; clicking another tile clears the stale route highlight!
+    let _ = click_id(&mut bench, &mut app, "ed-0-mod-r-0");
+    settle(&mut bench, &mut app);
+    let t = KontraLook::GRAPHITE.kit();
+    let control = Plane::Control.color(&t).to_srgb_rgba8();
+    let panel = Plane::Panel.color(&t).to_srgb_rgba8();
+    let r0 = bench.rect("ed-0-mod-r-0-row");
+    let px_sel = bench.render(1.0);
+    // Selected route row highlights on Plane::Control across the row body.
+    let row_sel_px = pixel(&px_sel, r0.x + 8.0, r0.y + r0.h * 0.5);
+    assert!(
+        row_sel_px
+            .iter()
+            .zip(control)
+            .all(|(a, b)| a.abs_diff(b) <= 3),
+        "clicked route row must highlight Control {control:?}, got {row_sel_px:?}"
+    );
+
+    // Clicking the Amp Env tile must clear the route highlight on route 0 immediately.
+    let _ = click_id(&mut bench, &mut app, "ed-0-mod-tile-env");
+    settle(&mut bench, &mut app);
+    let px_clr = bench.render(1.0);
+    let row_clr_px = pixel(&px_clr, r0.x + 8.0, r0.y + r0.h * 0.5);
+    assert!(
+        row_clr_px
+            .iter()
+            .zip(panel)
+            .all(|(a, b)| a.abs_diff(b) <= 3),
+        "clicking tile must clear stale route highlight back to Panel {panel:?}, got {row_clr_px:?}"
+    );
+
+    // 3. Selecting Macro 1 in the unified navigator opens the Macro Binding Inspector directly in Mod.
+    if let Some(chip) = bench.ui.rect("ed-0-mod-chip-macro-0") {
+        let dock = bench.rect("ed-0-mod-dock-scroll");
+        if chip.x + chip.w > dock.x + dock.w {
+            bench
+                .ui
+                .set_scroll_x("ed-0-mod-dock-scroll", (chip.x - dock.x).max(0.0));
+            settle(&mut bench, &mut app);
+        }
+    }
+    let _ = click_id(&mut bench, &mut app, "ed-0-mod-chip-macro-0");
+    settle(&mut bench, &mut app);
+    assert!(
+        bench.ui.rect("ed-0-macro-bind-add").is_some(),
+        "selecting Macro chip in Mod must mount the unified Macro Binding Inspector"
+    );
+    // Binding from Group 2 scope offers active-group targets without hardcoding group 0.
+    let acts = click_id(&mut bench, &mut app, "ed-0-macro-bind-add");
+    assert!(
+        acts.iter().any(|a| matches!(
+            a,
+            kontra_ui::app::Action::Edit {
+                part: 0,
+                op: kontra_protocol::edit::EditOp::BindMacro { macro_index: 0, .. },
+                ..
+            }
+        )),
+        "Macro Binding Inspector inside Mod must emit BindMacro: {acts:?}"
+    );
+}

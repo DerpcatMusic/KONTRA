@@ -59,13 +59,15 @@ fn clicks_drive_the_editor_and_idle_costs_no_frames() {
     assert_eq!(app.view.menu, None, "a pick closes the menu");
     click(&mut ui, &mut app, "part-0-output");
     assert_eq!(
-        click(&mut ui, &mut app, "part-0-output:2"),
-        vec![Action::Output(0, 2)]
+        click(&mut ui, &mut app, "part-0-output:1"),
+        vec![Action::Output(0, 2)],
+        "honest 1-based output list: index 1 is st.2"
     );
-    click(&mut ui, &mut app, "mixer");
+    click(&mut ui, &mut app, "tab-Mix");
+    assert_eq!(app.view.selection.workspace, app::Workspace::Mix);
     assert!(
         app.view.mixer_open,
-        "the header button opens the docked mixer"
+        "the Mix workspace opens the console mixer"
     );
     assert_eq!(
         click(&mut ui, &mut app, "mix-0-sm-mute"),
@@ -79,7 +81,7 @@ fn clicks_drive_the_editor_and_idle_costs_no_frames() {
 }
 
 #[test]
-fn a_dragged_envelope_handle_sets_every_group() {
+fn a_dragged_envelope_handle_defaults_to_one_group_and_sets_every_group_when_all_armed() {
     let mut ui = kontra_ui::ui();
     let sound = Sound {
         envelope: Some(Envelope {
@@ -91,23 +93,28 @@ fn a_dragged_envelope_handle_sets_every_group() {
         }),
         ..Sound::default()
     };
-    let mut app = App {
-        parts: vec![Part {
-            name: "Violins".into(),
-            groups: vec!["Long".into(), "Short".into()],
-            sounds: vec![sound.clone(), sound],
-            open: true,
-            tab: PartTab::Sound,
-            ..Part::default()
-        }],
-        ..App::default()
+    let make_app = |sound_all: bool| {
+        let mut app = App {
+            parts: vec![Part {
+                name: "Violins".into(),
+                groups: vec!["Long".into(), "Short".into()],
+                sounds: vec![sound.clone(), sound.clone()],
+                open: true,
+                tab: PartTab::Sound,
+                ..Part::default()
+            }],
+            ..App::default()
+        };
+        app.view.sound_all = sound_all;
+        app
     };
-    settle(&mut ui, &mut app);
-    let f = ui.rect("part-0-envelope");
-    assert!(f.is_some(), "the envelope graph is on screen");
-    let Some(f) = f else { return };
-    // The decay handle: 0.6 s of a 1.25 s span, at the sustain; the graph
-    // is inset by 8 points.
+
+    // 1. Default scope is One (group 0 only) so users never silently mutate every group.
+    let mut app_one = make_app(false);
+    settle(&mut ui, &mut app_one);
+    let f = ui
+        .rect("part-0-envelope")
+        .expect("envelope graph on screen");
     let (w, h) = (f.w - 16., f.h - 16.);
     let at = |x: f32, y: f32| pt(f.x + 8. + x * w, f.y + 8. + (1. - y) * h);
     let press = |pos: Vec2, buttons| Input {
@@ -119,6 +126,38 @@ fn a_dragged_envelope_handle_sets_every_group() {
         ..Default::default()
     };
     let start = at(0.6 / 1.25, 0.5);
+    let mut out_one = Vec::new();
+    for (pos, b) in [
+        (start, Buttons::PRIMARY),
+        (at(0.8 / 1.25, 0.25), Buttons::PRIMARY),
+        (at(0.8 / 1.25, 0.25), Buttons::PRIMARY),
+        (at(0.8 / 1.25, 0.25), Buttons::default()),
+    ] {
+        out_one.extend(frame(&mut ui, &mut app_one, press(pos, b)).0);
+    }
+    out_one.extend(settle(&mut ui, &mut app_one));
+    assert!(
+        out_one.iter().any(|a| matches!(
+            a,
+            Action::Sound { group: Some(0), param: Param::Decay, value, .. } if (value - 0.7).abs() < 0.02
+        )),
+        "default edit scope must target group 0 only: {out_one:?}"
+    );
+    let s0 = app_one.parts[0].sounds[0].envelope.unwrap().sustain;
+    let s1 = app_one.parts[0].sounds[1].envelope.unwrap().sustain;
+    assert!((s0 - 0.25).abs() < 0.02);
+    assert!((s1 - 0.5).abs() < 0.02, "untouched group 1 stayed at 0.5");
+
+    // 2. When the user explicitly arms All groups, every group moves together.
+    let mut ui_all = kontra_ui::ui();
+    let mut app = make_app(true);
+    settle(&mut ui_all, &mut app);
+    let f = ui_all
+        .rect("part-0-envelope")
+        .expect("the envelope graph is on screen");
+    let (w, h) = (f.w - 16., f.h - 16.);
+    let at = |x: f32, y: f32| pt(f.x + 8. + x * w, f.y + 8. + (1. - y) * h);
+    let start = at(0.6 / 1.25, 0.5);
     let mut out = Vec::new();
     for (pos, b) in [
         (start, Buttons::PRIMARY),
@@ -126,9 +165,9 @@ fn a_dragged_envelope_handle_sets_every_group() {
         (at(0.8 / 1.25, 0.25), Buttons::PRIMARY),
         (at(0.8 / 1.25, 0.25), Buttons::default()),
     ] {
-        out.extend(frame(&mut ui, &mut app, press(pos, b)).0);
+        out.extend(frame(&mut ui_all, &mut app, press(pos, b)).0);
     }
-    out.extend(settle(&mut ui, &mut app));
+    out.extend(settle(&mut ui_all, &mut app));
     let sustain = |g: usize| {
         app.parts
             .first()
@@ -186,6 +225,7 @@ fn two_open_faces_lay_out_side_by_side() {
         parts: vec![part(), part()],
         ..App::default()
     };
+    app.view.selection.compare_parts = true;
     frame_at(
         &mut ui,
         &mut app,
@@ -358,50 +398,40 @@ fn a_preset_dragged_onto_a_part_replaces_it_and_onto_free_space_adds_one() {
     );
 }
 
-/// The edge between the libraries and the presets drags: down gives the
-/// libraries more of the browser's height, and the view keeps the share.
+/// The single-flow browser has no vertical split edge between libraries and
+/// presets: drilling into a library replaces the list in-place instead of
+/// cramming two stacked scroll regions into one column.
 #[test]
 fn the_browser_split_drags_and_keeps_its_share() {
     let mut ui = kontra_ui::ui();
-    let mut app = App::default();
-    // The first frame has no column to share out; the second fits it.
-    settle(&mut ui, &mut app);
-    settle(&mut ui, &mut app);
-    let at = ui.rect("browser-split");
-    assert!(at.is_some(), "the browser has a split edge");
-    let Some(f) = at else { return };
-    // At rest the libraries hold only what they need: the drag starts there.
-    let Some(column) = ui.rect("browser-column") else {
-        return;
+    let mut app = App {
+        libraries: vec![Library {
+            name: "Strings".into(),
+            format: Format::Kontakt,
+            presets: vec!["Legato".into(), "Staccato".into()],
+            ..Library::default()
+        }],
+        ..App::default()
     };
-    let start = f64::from((f.y - column.y) / column.h);
-    let (x, y) = (f.x + f.w / 2., f.y + f.h / 2.);
-    for k in 0..=10 {
-        let pointer = PointerInput {
-            pos: Some(pt(x, y + (k.min(9) as f32) * 10.)),
-            down: if k < 10 {
-                Buttons::PRIMARY
-            } else {
-                Buttons::default()
-            },
-            ..Default::default()
-        };
-        let input = Input {
-            pointer,
-            ..Default::default()
-        };
-        frame(&mut ui, &mut app, input);
-    }
-    let moved = 90. / f64::from(column.h);
+    settle(&mut ui, &mut app);
+    settle(&mut ui, &mut app);
     assert!(
-        (app.view.split - (start + moved).min(0.7)).abs() < 0.02,
-        "dragged down from {start}: {}",
-        app.view.split
+        ui.rect("browser-split").is_none(),
+        "single-flow browser removes the legacy vertical splitter"
+    );
+    let column = ui.rect("browser-column").expect("browser column exists");
+    assert!(
+        column.h > 400.0,
+        "browser column keeps full height: {column:?}"
+    );
+    click(&mut ui, &mut app, "library-0");
+    assert!(
+        ui.rect("preset-0").is_some(),
+        "drilling into library shows presets in the same full-height column"
     );
     assert!(
-        app.view.split <= 0.7,
-        "held to v2's bound: {}",
-        app.view.split
+        ui.rect("browser-split").is_none(),
+        "drilling in still uses single-flow layout without a vertical splitter"
     );
 }
 
@@ -441,9 +471,20 @@ fn a_double_click_names_the_focused_part() {
     );
     click(&mut ui, &mut app, "folder-up");
     click(&mut ui, &mut app, "preset-1");
+    // Default intent adds new instruments without overwriting the active part.
     assert_eq!(
         clicks(&mut ui, &mut app, "preset-1", 2),
-        vec![load(1, Some(0))]
+        vec![load(1, None)]
+    );
+    // Explicit Replace preference targets the active part.
+    click(&mut ui, &mut app, "browser-intent-mode");
+    assert_eq!(
+        clicks(&mut ui, &mut app, "preset-1", 2),
+        vec![Action::Replace {
+            part: 0,
+            library: 0,
+            preset: 1,
+        }]
     );
 }
 
@@ -480,7 +521,7 @@ fn the_presets_walk_and_load_by_keys() {
     };
     settle(&mut ui, &mut app);
     click(&mut ui, &mut app, "library-0");
-    ui.focus("preset-search");
+    ui.focus("search");
     key(&mut ui, &mut app, Key::Down);
     key(&mut ui, &mut app, Key::Down);
     assert_eq!(app.view.picked, Some((0, 1)));
@@ -508,9 +549,9 @@ fn the_presets_walk_and_load_by_keys() {
         },
     );
     settle(&mut ui, &mut app);
-    assert_eq!(app.view.preset_search, "stac");
+    assert_eq!(app.view.search, "stac");
     key(&mut ui, &mut app, Key::Escape);
-    assert_eq!(app.view.preset_search, "");
+    assert_eq!(app.view.search, "");
 }
 
 #[cfg(any())] // MORF2-GAP: no layout/a11y audit in MORF 2
@@ -1451,7 +1492,7 @@ fn a_wider_window_reflows_and_keeps_the_text_size() {
         let per_row = (0..8)
             .take_while(|n| (rect(&format!("library-{n}")).y - rect("library-0").y).abs() < 0.5)
             .count();
-        (rect("tab-Rack").h, rect("browser-column").w, per_row)
+        (rect("tab-Perform").h, rect("browser-column").w, per_row)
     };
     let (text, browser, per_row) = at(1180.);
     let (text2, browser2, per_row2) = at(2360.);
@@ -1515,7 +1556,7 @@ fn a_library_drills_down_folder_by_folder() {
     // A search lists its hits at any depth, flat, with no folders.
     app.view.preset_search = "Horns".into();
     settle(&mut ui, &mut app);
-    assert!(surface(&ui, "preset-0").is_some());
+    assert!(surface(&ui, "search-hit-0-0").is_some());
     assert!(surface(&ui, "folder-Instruments").is_none());
 }
 
@@ -1614,40 +1655,37 @@ fn the_rack_mixer_docks_above_the_keyboard_and_resizes() {
         ..App::default()
     };
     settle(&mut ui, &mut app);
-    assert!(surface(&ui, "tab-Rack").is_some());
-    assert!(surface(&ui, "tab-Report").is_some());
+    assert!(surface(&ui, "tab-Perform").is_some());
+    assert!(surface(&ui, "tab-Edit").is_some());
+    assert!(surface(&ui, "tab-Mix").is_some());
     assert!(
-        surface(&ui, "tab-Mixer").is_none(),
-        "Mixer is no longer a tab"
+        surface(&ui, "tab-Report").is_none(),
+        "Health/Report moved out of primary musical tabs"
     );
+    assert!(surface(&ui, "shell-health").is_some());
     assert!(
-        surface(&ui, "mixer-dock").is_none(),
-        "dock starts collapsed"
+        surface(&ui, "mix-workspace").is_none(),
+        "Mix workspace starts inactive"
     );
 
-    // Toggle open from the header.
-    click(&mut ui, &mut app, "mixer");
+    // Switch to Mix workspace from the masthead.
+    click(&mut ui, &mut app, "tab-Mix");
+    assert_eq!(app.view.selection.workspace, app::Workspace::Mix);
     assert!(app.view.mixer_open);
-    let rack = surface(&ui, "rack").expect("rack visible above dock");
-    let dock = surface(&ui, "mixer-dock").expect("mixer dock visible");
-    let keys = surface(&ui, "keyboard-bar").expect("keyboard visible below dock");
+    let dock = surface(&ui, "mix-workspace").expect("mixer workspace visible");
+    let keys = surface(&ui, "keyboard-bar").expect("keyboard visible below mixer");
     let browser = surface(&ui, "browser-column").expect("browser column visible");
     assert!(
-        rack.1 + rack.3 <= dock.1 + 1.,
-        "rack {rack:?} sits above mixer dock {dock:?}"
-    );
-    assert!(
         dock.1 + dock.3 <= keys.1 + 1.,
-        "mixer dock {dock:?} sits above keyboard {keys:?}"
+        "mixer workspace {dock:?} sits above keyboard {keys:?}"
     );
     assert!(
         dock.0 >= browser.0 + browser.2 - 1.,
-        "mixer dock {dock:?} sits beside full-height browser {browser:?}"
+        "mixer workspace {dock:?} sits beside full-height browser {browser:?}"
     );
-    let default_h = dock.3;
-    assert!(default_h > 0., "content-derived dock height");
+    assert!(dock.3 > 0., "full-stage mixer workspace fills stage height");
 
-    // Master strip sits at the right end of the dock and binds the same master gain.
+    // Master strip sits at the right end of the console and binds the same master gain.
     let part1_vol = surface(&ui, "mix-1-volume").expect("part 1 fader visible");
     let master = surface(&ui, "mix-master").expect("master strip visible at right of dock");
     let master_vol = surface(&ui, "mix-master-volume").expect("master fader visible");
@@ -1661,7 +1699,7 @@ fn the_rack_mixer_docks_above_the_keyboard_and_resizes() {
     );
     assert!(
         (part1_vol.3 - master_vol.3).abs() < 0.5,
-        "all strips share dock-wide FX bay height so part fader {part1_vol:?} matches master {master_vol:?}"
+        "all strips share console FX bay height so part fader {part1_vol:?} matches master {master_vol:?}"
     );
     app.master = -6.0;
     settle(&mut ui, &mut app);
@@ -1674,50 +1712,11 @@ fn the_rack_mixer_docks_above_the_keyboard_and_resizes() {
     );
     assert!(app.master.abs() < 1e-6);
 
-    // Drag the top edge up to make the dock taller, then double-click to reset.
-    let edge = surface(&ui, "mixer-edge").expect("mixer resize edge visible");
-    let (x, y) = (edge.0 + edge.2 / 2., edge.1 + edge.3 / 2.);
-    for k in 0..=6 {
-        let pointer = PointerInput {
-            pos: Some(pt(x, y - (k.min(5) as f32) * 12.)),
-            down: if k < 6 {
-                Buttons::PRIMARY
-            } else {
-                Buttons::default()
-            },
-            ..Default::default()
-        };
-        frame(
-            &mut ui,
-            &mut app,
-            Input {
-                pointer,
-                ..Default::default()
-            },
-        );
-    }
-    settle(&mut ui, &mut app);
-    let grown = surface(&ui, "mixer-dock").expect("resized mixer dock");
-    assert!(
-        grown.3 > default_h + 30.,
-        "dragging edge up grows dock: before={default_h} after={}",
-        grown.3
-    );
-
-    // Double-click resets to content-derived height.
-    clicks(&mut ui, &mut app, "mixer-edge", 2);
-    assert_eq!(app.view.mixer_height, 0.);
-    let reset = surface(&ui, "mixer-dock").expect("reset mixer dock");
-    assert!(
-        (reset.3 - default_h).abs() < 1.5,
-        "double-click restores default height: before={default_h} reset={}",
-        reset.3
-    );
-
-    // Header button closes the dock again.
-    click(&mut ui, &mut app, "mixer");
+    // Returning to Perform workspace closes the console view cleanly.
+    click(&mut ui, &mut app, "tab-Perform");
+    assert_eq!(app.view.selection.workspace, app::Workspace::Perform);
     assert!(!app.view.mixer_open);
-    assert!(surface(&ui, "mixer-dock").is_none());
+    assert!(surface(&ui, "mix-workspace").is_none());
 }
 
 /// Clicking a part strip's chevron expands its internal `MixerModel` strips
@@ -2811,12 +2810,10 @@ fn rack_header_never_clips_remove_button_at_940px() {
             );
         }
         for id in [
-            "part-0-fold",
             "part-0-preset",
             "part-0-sm-solo",
             "part-0-sm-mute",
             "part-0-more",
-            "part-0-remove",
         ] {
             let r = ui.rect(id).unwrap_or_else(|| {
                 panic!("{id} missing at 940px (browser_hidden={browser_hidden})")
@@ -2826,6 +2823,10 @@ fn rack_header_never_clips_remove_button_at_940px() {
                 "{id} {r:?} clips outside 940px (browser_hidden={browser_hidden})"
             );
         }
+        assert!(
+            ui.rect("part-0-remove").is_none(),
+            "inline header remove X removed in favor of Parts rail / overflow menu"
+        );
     }
 }
 
@@ -2959,13 +2960,13 @@ fn right_click_open_file_location_works_for_library_folder_preset_part_and_sampl
     };
     settle(&mut ui, &mut app);
 
-    // 1. Right-click library -> Open File Location (index 1 after heading at index 0).
+    // 1. Right-click library -> Open File Location (0=heading, 1=Search in Areia, 2=Open File Location).
     right_click(&mut ui, &mut app, "library-0");
     assert!(
-        ui.rect("browser-ctx-menu:1").is_some(),
+        ui.rect("browser-ctx-menu:2").is_some(),
         "library right-click must open browser-ctx-menu"
     );
-    let actions = click(&mut ui, &mut app, "browser-ctx-menu:1");
+    let actions = click(&mut ui, &mut app, "browser-ctx-menu:2");
     assert_eq!(actions, vec![Action::RevealPath(lib_dir_str)]);
 
     // 2. Right-click folder row -> Open Folder Location (0=heading, 1=Open Folder, 2=Open Folder Location).
@@ -2983,7 +2984,7 @@ fn right_click_open_file_location_works_for_library_folder_preset_part_and_sampl
     assert_eq!(actions, vec![Action::RevealPath(folder_dir_str)]);
 
     // 3. Drill into Strings folder, right-click preset -> Open File Location
-    // (0=heading, 1=Load Preset, 2=Star Preset, 3=separator, 4=Open File Location).
+    // (0=heading, 1=Add part, 2=Replace -> 01 ..., 3=Star Preset, 4=separator, 5=Open File Location).
     click(&mut ui, &mut app, "folder-Strings");
     assert!(
         ui.rect("preset-0").is_some(),
@@ -2991,10 +2992,10 @@ fn right_click_open_file_location_works_for_library_folder_preset_part_and_sampl
     );
     right_click(&mut ui, &mut app, "preset-0");
     assert!(
-        ui.rect("browser-ctx-menu:4").is_some(),
+        ui.rect("browser-ctx-menu:5").is_some(),
         "preset right-click must offer Open File Location"
     );
-    let actions = click(&mut ui, &mut app, "browser-ctx-menu:4");
+    let actions = click(&mut ui, &mut app, "browser-ctx-menu:5");
     assert_eq!(actions, vec![Action::RevealPath(preset_file_str.clone())]);
 
     // 4. Right-click loaded Part header -> Open File Location (0=heading, 1=Open File Location).
@@ -3070,11 +3071,13 @@ fn right_click_open_file_location_works_for_library_folder_preset_part_and_sampl
     let actions = click_big(&mut ui, &mut app, "ed-0-tree-ctx:2", false);
     assert_eq!(actions, vec![Action::RevealPath(sample_file_str.clone())]);
 
+    // Switch Map to Lane Edit where each zone lane header exposes the same context menu.
+    click_big(&mut ui, &mut app, "ed-0-mw-mode:1", false);
     assert!(
-        ui.rect("ed-0-zone-row-0").is_some(),
-        "zone row must be visible in Map & Wave zone list"
+        ui.rect("ed-0-lane-hdr-0").is_some(),
+        "zone header must be visible in Map & Wave Lane Edit"
     );
-    click_big(&mut ui, &mut app, "ed-0-zone-row-0", true);
+    click_big(&mut ui, &mut app, "ed-0-lane-hdr-0", true);
     // 0=heading, 1=Open Sample Location
     assert!(
         ui.rect("ed-0-zone-ctx-menu:1").is_some(),
@@ -3102,6 +3105,7 @@ fn rack_columns_and_header_telemetry_hold_their_places() {
         parts: vec![part("Horns", 1, 1), part("Felt Piano", 48, 16)],
         ..App::default()
     };
+    app.view.selection.compare_parts = true;
     let window = Size::new(1280., 820.);
     for _ in 0..3 {
         frame_at(&mut ui, &mut app, window, Input::default(), 1. / 60.);
@@ -3118,15 +3122,10 @@ fn rack_columns_and_header_telemetry_hold_their_places() {
     for _ in 0..3 {
         frame_at(&mut ui, &mut app, small, Input::default(), 1. / 60.);
     }
-    let shown = [
-        "stat-CPU",
-        "stat-CPU-short",
-        "stat-CPU-slim",
-        "stat-CPU-only",
-    ]
-    .iter()
-    .any(|id| ui.rect(*id).is_some_and(|r| r.w > 0.));
-    assert!(shown, "no telemetry at {small:?}");
+    assert!(
+        ui.rect("shell-health").is_some_and(|r| r.w > 0.),
+        "no telemetry pill at {small:?}"
+    );
 }
 
 /// Browser top toolbar opens Settings directly on the Library tab via Folder
@@ -3227,4 +3226,99 @@ fn browser_and_settings_library_folder_overhaul_actions_and_layout() {
     assert!(actions.contains(&Action::ReplaceFolder(0)), "{actions:?}");
     let actions = click(&mut ui_empty, &mut app_empty, "empty-folder-remove-0");
     assert!(actions.contains(&Action::RemoveFolder(0)), "{actions:?}");
+}
+
+#[test]
+fn parts_rail_switches_single_canvas_and_reorders_display_without_mutating_slot_numbers() {
+    let mut ui = kontra_ui::ui();
+    let mut app = App {
+        parts: vec![
+            Part {
+                slot: 0,
+                generation: 10,
+                name: "Strings".into(),
+                channel: 1,
+                ..Part::default()
+            },
+            Part {
+                slot: 3,
+                generation: 20,
+                name: "Horns".into(),
+                channel: 2,
+                ..Part::default()
+            },
+        ],
+        ..App::default()
+    };
+    app.view.selection.left_rail = app::LeftRail::Parts;
+    settle(&mut ui, &mut app);
+
+    // Single active canvas shows active part (index 0) and hides inactive part (index 1).
+    assert!(surface(&ui, "parts-rail").is_some());
+    assert!(surface(&ui, "part-0-preset").is_some());
+    assert!(surface(&ui, "part-1-preset").is_none());
+
+    // Selecting row for stable slot 3 in Parts rail switches active slot to 3.
+    click(&mut ui, &mut app, "parts-row-3-pick");
+    assert_eq!(app.view.selection.active_slot, Some(3));
+    assert!(surface(&ui, "part-1-preset").is_some());
+    assert!(surface(&ui, "part-0-preset").is_none());
+
+    // Moving slot 3 up reorders display_order only — part.slot and part.channel stay intact.
+    click(&mut ui, &mut app, "parts-row-3-up");
+    assert_eq!(app.view.selection.display_order, vec![3, 0]);
+    assert_eq!(app.parts[0].slot, 0);
+    assert_eq!(app.parts[1].slot, 3);
+    assert_eq!(app.parts[1].channel, 2);
+}
+
+#[test]
+fn perform_controls_renders_live_macros_and_key_range_without_editor_snapshot() {
+    let mut ui = kontra_ui::ui();
+    let mut app = App {
+        parts: vec![Part {
+            slot: 0,
+            name: "Synth".into(),
+            tab: PartTab::Sound,
+            editor: None,
+            zone_count: 12,
+            key_range: Some((36, 84)),
+            groups: vec!["Main".into()],
+            sounds: vec![Sound::default()],
+            macros: vec![kontra_protocol::edit::EditorMacro {
+                index: 0,
+                name: "Cutoff".into(),
+                value: 0.72,
+                default_value: 0.5,
+                bindings: Vec::new(),
+            }],
+            ..Part::default()
+        }],
+        ..App::default()
+    };
+    app.view.selection.left_rail = app::LeftRail::None;
+    settle(&mut ui, &mut app);
+    assert!(
+        surface(&ui, "part-0-stage-macro-0").is_some(),
+        "live Perform projection renders macro knob without opening Edit"
+    );
+    assert!(
+        surface(&ui, "part-0-play-open-map").is_some(),
+        "mapping summary renders from live zone_count/key_range"
+    );
+}
+
+#[test]
+fn masthead_has_single_top_separator_without_doubled_rule() {
+    let mut ui = kontra_ui::ui();
+    let mut app = one_part();
+    settle(&mut ui, &mut app);
+    let head = surface(&ui, "tab-Perform").expect("masthead tabs visible");
+    let rack = surface(&ui, "rack").expect("rack visible");
+    // Top bar (<= 44px) plus single 1px loading_bar lane — no extra doubled separator gap.
+    let seam_gap = rack.1 - (head.1 + head.3);
+    assert!(
+        seam_gap >= 0.0 && seam_gap <= 14.0,
+        "unexpected gap between masthead and stage: head={head:?} rack={rack:?} gap={seam_gap}"
+    );
 }

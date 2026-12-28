@@ -1,17 +1,17 @@
-//! Macros and parameters: live macro controls over two tables that share one set of columns.
+//! Macros and parameters: live macro controls, binding inspector, and active-group engine routes.
 //!
-//! - Strip: machined dials (or switches) per macro, wired to `EditOp::SetMacroValue`.
-//! - Bind row: maps the selected macro to one more target (`EditOp::BindMacro`).
-//! - Parameters: every macro with its type, target, host visibility, range and value.
-//! - Engine parameters: the MIDI and MPE controllers with their live route (`EditOp::AddModRoute`).
+//! - Binding inspector (`macro_binding_editor`): maps a macro to instrument or active-group targets
+//!   via `EditOp::BindMacro`. Mounted directly inside the unified `Mod` tool when a macro is active.
+//! - Parameters & Engine routes (`view`): live macro controls, honest parameter bindings table, and
+//!   MIDI/MPE engine routes respecting the active group scope (never hardcoded to group 0).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use kontra_design::ui::{
     self, ParamKind, Plane, PressTone, SwitchKind, TextSize, TextTone, across, dial, down, entry,
-    item, num, param, pick, press, region, switch, text,
+    item_focused, num, param, pick, press, region, switch, text,
 };
-use kontra_design::{CONTROL, HAIR, Icon, KnobSize, MARK, SPACE};
+use kontra_design::{CONTROL, HAIR, KnobSize, MARK, SPACE};
 use kontra_protocol::edit::{EditOp, EditorMacro, EditorSnapshot};
 use morf::prelude::*;
 use morf_kit::container::strip_nowrap;
@@ -20,31 +20,56 @@ use morf_kit::{Face, ScalarValue, Tokens, Tone, Type, activated, label};
 use super::super::Action;
 use super::widgets::{WorkbenchUiState, drag_tx_id, emit_edit};
 
-const MACRO_TARGET_LABELS: [&str; 10] = [
-    "Instrument Volume (dB)",
-    "Instrument Pan",
-    "Instrument Tune (st)",
-    "Group 1 Volume (dB)",
-    "Group 1 Tune (st)",
-    "Group 1 Env Attack (ms)",
-    "Group 1 Env Release (ms)",
-    "Group 1 FX 1 Cutoff / P1",
-    "Group 1 FX 1 Reso / P2",
-    "Insert FX 1 Mix / P1",
-];
-
-const MACRO_TARGET_IDS: [&str; 10] = [
-    "editor:instrument.volume_db",
-    "editor:instrument.pan",
-    "editor:instrument.tune",
-    "editor:group.0.volume_db",
-    "editor:group.0.tune",
-    "editor:group.0.env.attack_ms",
-    "editor:group.0.env.release_ms",
-    "editor:fx.group.0.0.param.0",
-    "editor:fx.group.0.0.param.1",
-    "editor:fx.inserts.0.param.0",
-];
+fn macro_target_options(active_group: Option<usize>) -> Vec<(String, String)> {
+    let mut opts = vec![
+        (
+            "Instrument Volume (dB)".to_owned(),
+            "editor:instrument.volume_db".to_owned(),
+        ),
+        (
+            "Instrument Pan".to_owned(),
+            "editor:instrument.pan".to_owned(),
+        ),
+        (
+            "Instrument Tune (st)".to_owned(),
+            "editor:instrument.tune".to_owned(),
+        ),
+    ];
+    if let Some(g) = active_group {
+        let g_num = g + 1;
+        opts.extend([
+            (
+                format!("Group {g_num} Volume (dB)"),
+                format!("editor:group.{g}.volume_db"),
+            ),
+            (
+                format!("Group {g_num} Tune (st)"),
+                format!("editor:group.{g}.tune"),
+            ),
+            (
+                format!("Group {g_num} Env Attack (ms)"),
+                format!("editor:group.{g}.env.attack_ms"),
+            ),
+            (
+                format!("Group {g_num} Env Release (ms)"),
+                format!("editor:group.{g}.env.release_ms"),
+            ),
+            (
+                format!("Group {g_num} FX 1 Cutoff / P1"),
+                format!("editor:fx.group.{g}.0.param.0"),
+            ),
+            (
+                format!("Group {g_num} FX 1 Reso / P2"),
+                format!("editor:fx.group.{g}.0.param.1"),
+            ),
+        ]);
+    }
+    opts.push((
+        "Insert FX 1 Mix / P1".to_owned(),
+        "editor:fx.inserts.0.param.0".to_owned(),
+    ));
+    opts
+}
 
 struct EngineParamSpec {
     name: &'static str,
@@ -127,17 +152,47 @@ const MAX_DIALS: usize = 8;
 struct ParamsTableState {
     filter: String,
     toggle_mode: HashSet<usize>,
-    host_exposed: HashMap<usize, bool>,
-    hidden: HashSet<usize>,
 }
 
 fn display_macro_target(target_id: &str) -> String {
-    if let Some(lbl) = MACRO_TARGET_IDS
-        .iter()
-        .position(|&id| id == target_id)
-        .and_then(|idx| MACRO_TARGET_LABELS.get(idx).copied())
-    {
-        return lbl.to_owned();
+    match target_id {
+        "editor:instrument.volume_db" => return "Instrument Volume (dB)".to_owned(),
+        "editor:instrument.pan" => return "Instrument Pan".to_owned(),
+        "editor:instrument.tune" => return "Instrument Tune (st)".to_owned(),
+        "editor:fx.inserts.0.param.0" => return "Insert FX 1 Mix / P1".to_owned(),
+        _ => {}
+    }
+    if let Some(rest) = target_id.strip_prefix("editor:group.") {
+        let mut parts = rest.splitn(2, '.');
+        if let (Some(idx_s), Some(field)) = (parts.next(), parts.next())
+            && let Ok(g) = idx_s.parse::<usize>()
+        {
+            let label = match field {
+                "volume_db" => "Volume (dB)",
+                "tune" => "Tune (st)",
+                "env.attack_ms" => "Env Attack (ms)",
+                "env.release_ms" => "Env Release (ms)",
+                other => other,
+            };
+            return format!("Group {} {label}", g + 1);
+        }
+    }
+    if let Some(rest) = target_id.strip_prefix("editor:fx.group.") {
+        let segs: Vec<&str> = rest.split('.').collect();
+        if let [g_s, slot_s, _, p_s, ..] = segs.as_slice()
+            && let (Ok(g), Ok(slot), Ok(param_i)) = (
+                g_s.parse::<usize>(),
+                slot_s.parse::<usize>(),
+                p_s.parse::<usize>(),
+            )
+        {
+            let p_lbl = match param_i {
+                0 => "Cutoff / P1".to_owned(),
+                1 => "Reso / P2".to_owned(),
+                n => format!("P{}", n + 1),
+            };
+            return format!("Group {} FX {} {p_lbl}", g + 1, slot + 1);
+        }
     }
     let trimmed = target_id
         .trim_start_matches("editor:")
@@ -177,12 +232,13 @@ fn format_percent(v: f64) -> String {
     format!("{:.0}%", v * 100.0)
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, dead_code)]
 pub(super) fn view(
     ui: &mut Ui,
     t: &Tokens,
     snap: &EditorSnapshot,
     part: usize,
+    active_group: Option<usize>,
     state: &mut WorkbenchUiState,
     out: &mut Vec<Action>,
 ) -> El {
@@ -226,13 +282,7 @@ pub(super) fn view(
     let visible_selected = snap
         .macros
         .iter()
-        .filter(|m| !local.hidden.contains(&m.index))
         .find(|m| m.index == state.macro_selected)
-        .or_else(|| {
-            snap.macros
-                .iter()
-                .find(|m| !local.hidden.contains(&m.index))
-        })
         .or_else(|| snap.macros.first());
     if let Some(m) = visible_selected {
         state.macro_selected = m.index;
@@ -254,7 +304,6 @@ pub(super) fn view(
         PressTone::Quiet,
     );
     if resync_r.changed {
-        local.hidden.clear();
         local.filter.clear();
         state.macro_live_vals.clear();
     }
@@ -270,20 +319,35 @@ pub(super) fn view(
                 filter_r.el.flex(1.0).min_w(0),
                 resync_r
                     .el
-                    .tip("Show hidden parameters and drop local values"),
+                    .tip("Clear filter and refresh local macro readouts"),
             ],
         ),
     );
 
     let mut page = vec![top_bar];
     page.extend(macro_strip(ui, t, snap, part, state, &local, out));
-    if let Some(m) = visible_selected.filter(|m| !local.hidden.contains(&m.index)) {
-        page.push(macro_binding_editor(ui, t, part, m, state, out));
+    if let Some(m) = visible_selected {
+        page.push(macro_binding_editor(
+            ui,
+            t,
+            part,
+            active_group,
+            m,
+            state,
+            out,
+        ));
     }
     page.push(instrument_parameters_table(
         ui, t, snap, part, state, &mut local, out,
     ));
-    page.push(engine_parameters_table(ui, t, snap, part, out));
+    page.push(engine_parameters_table(
+        ui,
+        t,
+        snap,
+        part,
+        active_group,
+        out,
+    ));
 
     *ui.local::<ParamsTableState>(local_id) = local;
     region(t, Plane::Stage, down(t, page))
@@ -382,11 +446,7 @@ fn macro_strip(
     local: &ParamsTableState,
     out: &mut Vec<Action>,
 ) -> Option<El> {
-    let visible: Vec<&EditorMacro> = snap
-        .macros
-        .iter()
-        .filter(|m| !local.hidden.contains(&m.index))
-        .collect();
+    let visible: Vec<&EditorMacro> = snap.macros.iter().collect();
     if visible.is_empty() {
         return None;
     }
@@ -505,7 +565,6 @@ fn instrument_parameters_table(
     let filtered: Vec<&EditorMacro> = snap
         .macros
         .iter()
-        .filter(|m| !local.hidden.contains(&m.index))
         .filter(|m| {
             query.is_empty()
                 || m.name.to_ascii_lowercase().contains(&query)
@@ -553,19 +612,7 @@ fn instrument_parameters_table(
         )
         .tip(summary);
 
-        let mut host_on = *local.host_exposed.get(&m.index).unwrap_or(&true);
-        let host_r = switch(
-            ui,
-            t,
-            format!("ed-{part}-param-host-{}", m.index),
-            SwitchKind::Plain,
-            if host_on { "Host" } else { "Off" },
-            &mut host_on,
-            true,
-        );
-        if host_r.changed {
-            local.host_exposed.insert(m.index, host_on);
-        }
+        let bindings_el = num(t, m.bindings.len().to_string(), "99");
 
         let (min_v, max_v) = binding_bounds(m);
         let cur = state
@@ -588,35 +635,13 @@ fn instrument_parameters_table(
             );
         }
 
-        let rm_r = press(
-            ui,
-            t,
-            format!("ed-{part}-param-rm-{}", m.index),
-            Some(Icon::Close),
-            "Hide and reset. Re-Sync brings it back",
-            PressTone::Danger,
-        );
-        if rm_r.changed {
-            local.hidden.insert(m.index);
-            state.macro_live_vals.insert(m.index, m.default_value);
-            emit_edit(
-                out,
-                part,
-                0,
-                EditOp::SetMacroValue {
-                    macro_index: m.index,
-                    value: m.default_value,
-                },
-            );
-        }
-
         let (lead, end) = table_columns(
             t,
             [
                 name_el,
                 row![type_r.el.tip("Bar or toggle")],
                 target_el,
-                row![host_r.el],
+                bindings_el,
                 dim_num(t, min_v),
                 dim_num(t, max_v),
                 dim_num(t, m.default_value),
@@ -625,34 +650,40 @@ fn instrument_parameters_table(
                     .cursor(Cursor::Pointer)
                     .control(A11y::new(format!("Reset {}", m.name), "button"))
                     .tip("Reset to default"),
-                rm_r.el,
+                row![],
             ],
         );
         rows.push(
-            item(t, &row_id, is_sel, None, lead, end)
+            item_focused(ui, t, &row_id, is_sel, None, lead, end)
                 .control(A11y::new(format!("Select parameter {}", m.name), "button")),
         );
     }
 
-    let header = table_header(t, "Instrument parameters", ["Type", "Target", "Host"]);
+    let header = table_header(t, "Instrument parameters", ["Type", "Target", "Links"]);
     region(t, Plane::Panel, down(t, [header, down(t, rows)]))
 }
 
-fn macro_binding_editor(
+pub(super) fn macro_binding_editor(
     ui: &mut Ui,
     t: &Tokens,
     part: usize,
+    active_group: Option<usize>,
     m: &EditorMacro,
     state: &mut WorkbenchUiState,
     out: &mut Vec<Action>,
 ) -> El {
+    let options = macro_target_options(active_group);
+    let labels: Vec<&str> = options.iter().map(|(l, _)| l.as_str()).collect();
+    if state.macro_bind_target_idx >= labels.len() {
+        state.macro_bind_target_idx = 0;
+    }
     let tgt_r = pick(
         ui,
         t,
         &format!("ed-{part}-macro-bind-tgt"),
         "Macro target",
         &mut state.macro_bind_target_idx,
-        &MACRO_TARGET_LABELS,
+        &labels,
     );
 
     let mut min_val = f64::from(state.macro_bind_min);
@@ -698,11 +729,10 @@ fn macro_binding_editor(
         PressTone::Primary,
     );
     if bind_r.changed {
-        let target_id = MACRO_TARGET_IDS
-            .get(state.macro_bind_target_idx)
-            .copied()
-            .unwrap_or("editor:instrument.volume_db")
-            .to_owned();
+        let target_id = options.get(state.macro_bind_target_idx).map_or_else(
+            || "editor:instrument.volume_db".to_owned(),
+            |(_, id)| id.clone(),
+        );
         emit_edit(
             out,
             part,
@@ -735,8 +765,7 @@ fn macro_binding_editor(
             ],
         ),
     );
-    // The table already shows a single binding.
-    if m.bindings.len() < 2 {
+    if m.bindings.is_empty() {
         return bind_row;
     }
     let bound: Vec<El> = m
@@ -767,19 +796,24 @@ fn macro_binding_editor(
     down(t, [bind_row, region(t, Plane::Panel, down(t, bound))])
 }
 
-fn engine_parameters_table(
+#[allow(dead_code)]
+pub(super) fn engine_parameters_table(
     ui: &mut Ui,
     t: &Tokens,
     snap: &EditorSnapshot,
     part: usize,
+    active_group: Option<usize>,
     out: &mut Vec<Action>,
 ) -> El {
     let mut rows: Vec<El> = Vec::with_capacity(ENGINE_PARAMS.len());
     for (idx, ep) in ENGINE_PARAMS.iter().enumerate() {
-        let matched_route = snap
-            .mod_routes
-            .iter()
-            .find(|r| !r.bypassed && r.source.to_ascii_lowercase().contains(ep.route_match));
+        let matched_route = active_group.and_then(|grp| {
+            snap.mod_routes.iter().find(|r| {
+                r.group == grp
+                    && !r.bypassed
+                    && r.source.to_ascii_lowercase().contains(ep.route_match)
+            })
+        });
         let live_text = if ep.name == "MPE Slide" {
             let mid = snap.mpe_curve.get(2).copied().unwrap_or(ep.default_val);
             format!("{mid:.2}")
@@ -791,7 +825,7 @@ fn engine_parameters_table(
 
         let route_el = if let Some(r) = matched_route {
             text(t, r.target.as_str(), TextSize::Caption, TextTone::Primary)
-        } else {
+        } else if let Some(grp) = active_group {
             let route_r = press(
                 ui,
                 t,
@@ -806,14 +840,20 @@ fn engine_parameters_table(
                     part,
                     0,
                     EditOp::AddModRoute {
-                        group: 0,
+                        group: grp,
                         source: ep.route_source.to_owned(),
                         target: ep.route_target.to_owned(),
                         depth: 0.5,
                     },
                 );
             }
-            row![route_r.el.tip(format!("Route {}", ep.name))]
+            row![
+                route_r
+                    .el
+                    .tip(format!("Route {} in Group {}", ep.name, grp + 1))
+            ]
+        } else {
+            text(t, "Select group", TextSize::Caption, TextTone::Secondary)
         };
 
         let map_el = label(t, ep.map_label)
@@ -883,7 +923,7 @@ mod tests {
             let mut bench = Bench::new(size);
             Look::GRAPHITE.sync(&mut bench.ui);
             let mut build = |ui: &mut Ui| {
-                view(ui, &t, &snap, 0, &mut state, &mut out)
+                view(ui, &t, &snap, 0, Some(0), &mut state, &mut out)
                     .w(size.0)
                     .h(size.1)
             };
@@ -937,5 +977,55 @@ mod tests {
             max: 0.95,
         });
         assert_eq!(binding_summary(&m), "Instrument Volume (dB) (+1)");
+    }
+
+    #[test]
+    fn engine_parameters_route_respects_active_group_and_drops_fake_host_toggle() {
+        let t = Look::GRAPHITE.kit();
+        let snap = EditorSnapshot::default();
+        let mut out = Vec::new();
+        let mut bench = Bench::new((1000.0, 520.0));
+        Look::GRAPHITE.sync(&mut bench.ui);
+
+        let mut build = |ui: &mut Ui| {
+            engine_parameters_table(ui, &t, &snap, 0, Some(3), &mut out)
+                .w(1000.0)
+                .h(520.0)
+        };
+        bench.frame(Input::default(), &mut build);
+        bench.frame(Input::default(), &mut build);
+
+        assert!(
+            bench.ui.rect("ed-0-param-host-0").is_none(),
+            "misleading local Host toggle must be removed"
+        );
+        let btn = bench.rect("ed-0-eng-route-0");
+        bench.click(morf_kit::testing::centre(btn), &mut build);
+        assert!(
+            out.iter().any(|a| matches!(
+                a,
+                Action::Edit {
+                    part: 0,
+                    op: EditOp::AddModRoute { group: 3, .. },
+                    ..
+                }
+            )),
+            "+ Route must target active group 3, never hardcoded group 0: {out:?}"
+        );
+
+        // With no active group, + Route is not offered.
+        let mut none_out = Vec::new();
+        let mut bench_none = Bench::new((1000.0, 520.0));
+        Look::GRAPHITE.sync(&mut bench_none.ui);
+        let mut build_none = |ui: &mut Ui| {
+            engine_parameters_table(ui, &t, &snap, 0, None, &mut none_out)
+                .w(1000.0)
+                .h(520.0)
+        };
+        bench_none.frame(Input::default(), &mut build_none);
+        assert!(
+            bench_none.ui.rect("ed-0-eng-route-0").is_none(),
+            "with no active group, + Route must not silently fall back to group 0"
+        );
     }
 }

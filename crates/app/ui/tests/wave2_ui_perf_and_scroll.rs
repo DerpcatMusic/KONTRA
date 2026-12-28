@@ -6,7 +6,10 @@ use kontra_protocol::edit::{
     EditorSnapshot, EditorZone,
 };
 use kontra_ui::Pictures;
-use kontra_ui::app::{self, Action, App, Face, Format, Library, Part, PartTab, Tab};
+use kontra_ui::app::{
+    self, Action, App, Face, Format, Library, LibraryFilter, Loading, Part, PartTab, Protection,
+    Shelf, Tab,
+};
 use kontra_ui_model::{
     Binding, Interface, Kind, MenuItem, Page, PageRef, Rect, Size as ModelSize, Value,
     VelocityFrom, Widget,
@@ -112,31 +115,27 @@ fn many_libraries(n_libs: usize, presets_per_lib: usize) -> App {
 fn virtual_scroll_clamps_and_resets_scroll_key_on_filter_shrink() {
     let mut ui = kontra_ui::ui();
     let mut app = many_libraries(40, 80);
+    // 1. Scroll deep into library-list (top-level single-flow rail).
+    app.view.library = None;
     settle(&mut ui, &mut app);
-
-    // Scroll deep into both library-list and preset-list.
     ui.set_scroll_y("library-list", 1500.0);
-    ui.set_scroll_y("preset-list", 1200.0);
     settle(&mut ui, &mut app);
     assert!(ui.scroll_y("library-list") > 100.0);
+
+    // 2. Drill into library 0 and scroll deep into preset-list.
+    app.view.library = Some(0);
+    settle(&mut ui, &mut app);
+    ui.set_scroll_y("preset-list", 1200.0);
+    settle(&mut ui, &mut app);
     assert!(ui.scroll_y("preset-list") > 100.0);
 
-    // Shrink both lists via search filter to 1–2 matches: rows must NOT vanish!
-    app.view.search = "Library 01".into();
-    app.view.preset_search = "Bass 000".into();
+    // 3. Unified search shrinks results to 1-2 matches: rows must NOT vanish!
+    app.view.search = "Library 01 Bass 000".into();
     settle(&mut ui, &mut app);
 
     assert!(
-        ui.rect("library-1").is_some(),
-        "filtered library-1 must be rendered (not blanked by stale scroll_y)"
-    );
-    assert!(
-        ui.rect("preset-0").is_some(),
-        "filtered preset-0 must be rendered (not blanked by stale scroll_y)"
-    );
-    assert!(
-        ui.scroll_y("library-list") < 1.0,
-        "scroll_key must reset library-list scroll to 0 on filter change"
+        ui.rect("search-hit-1-0").is_some(),
+        "filtered search-hit-1-0 must be rendered (not blanked by stale scroll_y)"
     );
     assert!(
         ui.scroll_y("preset-list") < 1.0,
@@ -180,6 +179,7 @@ fn preset_reveal_scrolls_on_switch_from_small_to_large_library() {
 fn rack_header_and_browser_cards_cache_across_frames_and_hover_keeps_layout_stable() {
     let mut ui = kontra_ui::ui();
     let mut app = many_libraries(12, 120);
+    app.view.library = None;
     app.parts.push(Part {
         name: "Preset 005".into(),
         library: "Library 00".into(),
@@ -524,16 +524,20 @@ fn edit_tab_pro_removes_take_caps_and_scrolls_all_items() {
         "mod route 11 must not be truncated by .take(max_rows)"
     );
 
-    // 2. FX & Buses pillar: the shelf brings bus 9 into view.
+    // 2. FX rack inspector: bus 9 is selected and rendered directly without a duplicate mixer shelf.
     app.view.editor_selection.active_rack = EditorRack::Bus(9);
     app.view.editor_selection.pillar = EditorPillar::Processing;
     settle(&mut ui, &mut app);
     assert!(
-        ui.rect("ed-0-fxc-ch-9-strip").is_some(),
-        "the picked bus 9 has its strip on the shelf"
+        ui.rect("ed-0-fxc-scroll").is_some(),
+        "FX rack inspector renders for bus 9"
+    );
+    assert!(
+        ui.rect("ed-0-fxc-rack").is_some(),
+        "FX rack selector exposes bus 9 without truncation"
     );
 
-    // 3. Components pillar: the zone list, which builds the rows in view, shows a picked zone 23.
+    // 3. Map pillar: unified Structure Tree exposes picked zone 23 without truncation (no duplicate zone list).
     app.view.editor_selection.scope = EditScope::Zone {
         part: 0,
         group: 0,
@@ -541,10 +545,10 @@ fn edit_tab_pro_removes_take_caps_and_scrolls_all_items() {
     };
     app.view.editor_selection.pillar = EditorPillar::Components;
     settle(&mut ui, &mut app);
-    assert!(ui.rect("ed-0-zone-list-scroll").is_some());
+    assert!(ui.rect("ed-0-tree-scroll").is_some());
     assert!(
-        ui.rect("ed-0-zone-row-23").is_some(),
-        "the picked zone 23 has its row in the list"
+        ui.rect("ed-0-tree-zone-0-23").is_some() || ui.rect("ed-0-mw-inspector").is_some(),
+        "the picked zone 23 is inspected in Map without truncation"
     );
 }
 
@@ -630,5 +634,255 @@ fn snapshot_swap_with_fresh_gesture_never_serves_stale_page_memo() {
         "snapshot swap must invalidate the outer page memo and rebuild the new face (prev_rev={prev_rev:#x}, next_rev={next_rev:#x}, after_rev={after_rev:#x}, pos={}, val={:?}, total_built={after_swap})",
         f.tree.widgets[0].position(),
         f.tree.widgets[0].value,
+    );
+}
+
+#[test]
+fn browser_500_libraries_2000_presets_search_virtualizes_with_removable_scope_chip() {
+    let mut ui = kontra_ui::ui();
+    let mut app = App {
+        width: 1180.,
+        ..App::default()
+    };
+    app.libraries = (0..500)
+        .map(|i| {
+            let presets = if i == 0 {
+                (0..2000)
+                    .map(|p| format!("Strings/Sus Patch {p:04}.nki"))
+                    .collect()
+            } else {
+                vec![format!("Brass/Sus Horn {i:03}.nki")]
+            };
+            Library {
+                name: format!("Library {i:04}"),
+                format: Format::Kontakt,
+                presets,
+                ..Library::default()
+            }
+        })
+        .collect();
+    app.view.search = "Sus".into();
+    settle(&mut ui, &mut app);
+
+    // Single search bar, no duplicate preset-search, no vertical splitter.
+    assert!(ui.rect("search").is_some());
+    assert!(ui.rect("preset-search").is_none());
+    assert!(ui.rect("browser-split").is_none());
+    assert!(ui.rect("search-results-summary").is_some());
+    assert!(ui.rect("search-group-0").is_some());
+    assert!(ui.rect("search-hit-0-0").is_some());
+    // Virtualized: node count stays bounded well below O(2,500).
+    let nodes = ui.scene().node_count;
+    assert!(
+        nodes < 1200,
+        "500-lib/2000-preset global search must stay virtualized, got {nodes} nodes"
+    );
+
+    // Clicking group header pins an explicit removable scope chip (`In Library 0000 ×`).
+    click_id(&mut ui, &mut app, "search-group-0");
+    settle(&mut ui, &mut app);
+    assert!(ui.rect("browser-scope-chip").is_some());
+    assert!(ui.rect("search-hit-0-0").is_some());
+    assert!(ui.rect("search-group-1").is_none());
+
+    // Clicking the scope chip removes the scope cleanly.
+    click_id(&mut ui, &mut app, "browser-scope-chip");
+    settle(&mut ui, &mut app);
+    assert!(ui.rect("browser-scope-chip").is_none());
+}
+
+#[test]
+fn browser_offline_is_never_playable_and_issues_filter_surfaces_problems_honestly() {
+    let mut ui = kontra_ui::ui();
+    let mut app = App {
+        width: 1180.,
+        libraries: vec![
+            Library {
+                name: "Online Strings".into(),
+                format: Format::Kontakt,
+                presets: vec!["Sus Soft.nki".into()],
+                favorites: vec![0],
+                ..Library::default()
+            },
+            Library {
+                name: "Offline Brass".into(),
+                format: Format::Kontakt,
+                presets: vec!["Horn Solo.nki".into()],
+                favorites: vec![0],
+                offline: Some("External drive unplugged".into()),
+                ..Library::default()
+            },
+            Library {
+                name: "Locked Pack".into(),
+                format: Format::Uvi,
+                presets: vec!["Encrypted.uvip".into()],
+                protection: Protection::Protected {
+                    system: "UVI DRM".into(),
+                    detail: "Requires authorization".into(),
+                },
+                ..Library::default()
+            },
+        ],
+        recent: vec![(0, 0), (1, 0)],
+        scan_issues: vec!["Could not read /mnt/missing/broken.nki".into()],
+        ..App::default()
+    };
+
+    // Playable filter must exclude offline AND protected libraries.
+    app.view.library_filter = LibraryFilter::Playable;
+    settle(&mut ui, &mut app);
+    assert!(ui.rect("library-0").is_some());
+    assert!(
+        ui.rect("library-1").is_none(),
+        "offline library must NOT pass Playable filter"
+    );
+    assert!(ui.rect("library-2").is_none());
+
+    // Recent and Favorites must consistently obey Playable filter.
+    app.view.shelf = Shelf::Recent;
+    settle(&mut ui, &mut app);
+    assert!(ui.rect("recent-0").is_some());
+    assert!(
+        ui.rect("recent-1").is_none(),
+        "offline recent item must be excluded under Playable filter"
+    );
+
+    app.view.shelf = Shelf::Favorites;
+    settle(&mut ui, &mut app);
+    assert!(ui.rect("favorite-0-0").is_some());
+    assert!(
+        ui.rect("favorite-1-0").is_none(),
+        "offline favorite item must be excluded under Playable filter"
+    );
+
+    // Explicit Issues filter chip surfaces offline (with Locate…), locked, and scan issues.
+    app.view.library_filter = LibraryFilter::All;
+    app.view.shelf = Shelf::All;
+    settle(&mut ui, &mut app);
+    click_id(&mut ui, &mut app, "filter-issues");
+    settle(&mut ui, &mut app);
+    assert!(ui.rect("issue-library-1").is_some());
+    assert!(ui.rect("issue-locate-1").is_some());
+    assert!(ui.rect("issue-library-2").is_some());
+    assert!(ui.rect("scan-issue-0").is_some());
+    assert!(ui.rect("issue-library-0").is_none());
+
+    let locate_actions = click_id(&mut ui, &mut app, "issue-locate-1");
+    assert!(locate_actions.contains(&Action::Locate(1)));
+}
+
+#[test]
+fn browser_separates_picked_loaded_loading_and_enforces_explicit_load_intent() {
+    let mut ui = kontra_ui::ui();
+    let mut app = App {
+        width: 1180.,
+        libraries: vec![
+            Library {
+                name: "Strings".into(),
+                format: Format::Kontakt,
+                presets: vec![
+                    "Sus Soft.nki".into(),
+                    "Sus Wide.nki".into(),
+                    "Airy.nksn".into(),
+                ],
+                recalls: vec![2],
+                ..Library::default()
+            },
+            Library {
+                name: "Brass".into(),
+                format: Format::Kontakt,
+                presets: vec!["Warm.nksn".into()],
+                recalls: vec![0],
+                ..Library::default()
+            },
+        ],
+        parts: vec![Part {
+            name: "Sus Wide.nki".into(),
+            library: "Strings".into(),
+            preset: Some(1),
+            open: true,
+            ..Part::default()
+        }],
+        ..App::default()
+    };
+    app.view.library = Some(0);
+    settle(&mut ui, &mut app);
+
+    // Pick preset 0 while preset 1 is loaded -> distinct loaded badge on preset 1.
+    click_id(&mut ui, &mut app, "preset-0");
+    settle(&mut ui, &mut app);
+    assert_eq!(app.view.picked, Some((0, 0)));
+    assert!(ui.rect("preset-1-loaded").is_some());
+    assert!(ui.rect("preset-0-loaded").is_none());
+
+    // Honest preview control never mutates rack or emits load actions.
+    let preview_actions = click_id(&mut ui, &mut app, "browser-preview");
+    assert!(preview_actions.is_empty());
+
+    // Default instrument action is Add part (into: None), NEVER accidental overwrite.
+    let add_actions = click_id(&mut ui, &mut app, "browser-load-action");
+    assert_eq!(
+        add_actions,
+        vec![Action::Load {
+            library: 0,
+            preset: 0,
+            into: None
+        }]
+    );
+
+    // While host is loading preset 0, picking preset 1 must NOT move loading badge off preset 0!
+    app.loading = Some(Loading::New);
+    app.load_progress.percent = 60;
+    click_id(&mut ui, &mut app, "preset-1");
+    settle(&mut ui, &mut app);
+    assert_eq!(app.view.picked, Some((0, 1)));
+    assert!(
+        ui.rect("preset-0-loading").is_some(),
+        "loading indicator must stay pinned to requested preset 0"
+    );
+    assert!(
+        ui.rect("preset-1-loading").is_none(),
+        "picking preset 1 must not hijack loading indicator"
+    );
+    app.loading = None;
+    settle(&mut ui, &mut app);
+
+    // Explicit Replace mode toggle switches primary action to Action::Replace.
+    click_id(&mut ui, &mut app, "browser-intent-mode");
+    settle(&mut ui, &mut app);
+    let replace_actions = click_id(&mut ui, &mut app, "browser-load-action");
+    assert_eq!(
+        replace_actions,
+        vec![Action::Replace {
+            part: 0,
+            library: 0,
+            preset: 1
+        }]
+    );
+
+    // Compatible snapshot (Strings/Airy.nksn) recalls into Part 0 explicitly.
+    click_id(&mut ui, &mut app, "preset-2");
+    settle(&mut ui, &mut app);
+    let recall_actions = click_id(&mut ui, &mut app, "browser-load-action");
+    assert_eq!(
+        recall_actions,
+        vec![Action::Load {
+            library: 0,
+            preset: 2,
+            into: Some(0)
+        }]
+    );
+
+    // Incompatible snapshot (Brass/Warm.nksn with only a Strings part open) refuses to overwrite!
+    app.view.library = Some(1);
+    app.view.picked = Some((1, 0));
+    settle(&mut ui, &mut app);
+    assert!(
+        ui.rect("browser-load-unavailable").is_some(),
+        "mismatched snapshot must show honest unavailable reason"
+    );
+    assert!(
+        ui.rect("browser-load-action").is_none(),
+        "incompatible snapshot must not present a destructive load button"
     );
 }

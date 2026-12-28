@@ -4348,6 +4348,80 @@ impl Rack {
         }
     }
 
+    /// Projects a lightweight live Perform snapshot (macros, playable key range,
+    /// counts, group names, and keyswitch-backed articulations) for `part` without
+    /// hydrating or cloning the full zone table.
+    #[must_use]
+    pub(super) fn build_perform_projection(
+        &self,
+        part: usize,
+    ) -> Option<crate::state::PerformProjection> {
+        let p = self.parts.get(part)?.as_ref()?;
+        let mut proj = crate::state::PerformProjection {
+            macros: p.editor_state.macros.clone(),
+            ..crate::state::PerformProjection::default()
+        };
+        let keys = p.played_keys();
+        if let (Some(first), Some(last)) = (keys.first(), keys.last()) {
+            proj.key_range = Some((first.0, last.1));
+        }
+        if let Some(plan) = p.plan.as_deref() {
+            proj.zone_count = plan.zones.len();
+            proj.group_count = plan.groups.len();
+            proj.group_names = plan
+                .groups
+                .iter()
+                .enumerate()
+                .map(|(gi, g)| {
+                    if g.name.is_empty() {
+                        format!("Group {}", gi + 1)
+                    } else {
+                        g.name.clone()
+                    }
+                })
+                .collect();
+
+            // Extract real engine keyswitch-backed articulations from `plan.switches`.
+            if !plan.switches.is_empty() {
+                let mut entries: Vec<(String, Option<u8>)> =
+                    Vec::with_capacity(plan.switches.len());
+                let mut default_idx = 0usize;
+                for (sw_idx, range) in plan.switches.iter().enumerate() {
+                    let ks = *range.start();
+                    let label = plan
+                        .groups
+                        .iter()
+                        .enumerate()
+                        .find_map(|(gi, g)| {
+                            let matches_sw = g.zones.start.iter().any(|(_, atom)| {
+                                matches!(atom, kontra_engine::Atom::Switch(idx) if usize::from(*idx) == sw_idx)
+                            });
+                            if matches_sw {
+                                Some(if g.name.is_empty() {
+                                    format!("Group {}", gi + 1)
+                                } else {
+                                    g.name.clone()
+                                })
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or_else(|| format!("Keyswitch {}", sw_idx + 1));
+                    if plan.default_keyswitch == Some(ks) {
+                        default_idx = entries.len();
+                    }
+                    entries.push((label, Some(ks)));
+                }
+                if !entries.is_empty() {
+                    proj.articulations = entries;
+                    proj.default_articulation = default_idx;
+                    proj.articulations_playable = true;
+                }
+            }
+        }
+        Some(proj)
+    }
+
     /// Projects the full, live, script-connected [`EditorSnapshot`] for `part`.
     #[must_use]
     pub(super) fn build_editor_snapshot(&self, part: usize) -> Option<EditorSnapshot> {

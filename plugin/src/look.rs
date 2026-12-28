@@ -3,8 +3,8 @@
 
 use kontra_host::state::{SavedPartView, SavedView};
 use kontra_ui::app::{
-    App, Format, LibraryFilter, LibrarySort, LibraryView, PartTab, Presentation, Shelf, Tab, Tiles,
-    TreeFolds, View,
+    App, Format, LeftRail, LibraryFilter, LibrarySort, LibraryView, PartTab, Presentation,
+    SelectionState, Shelf, Tab, Tiles, TreeFolds, View, Workspace,
 };
 
 /// A tab as saved: Report keeps index 2 beside the retired Mixer tab (1), so
@@ -88,9 +88,58 @@ pub fn scale_of(saved: u8) -> u32 {
     }
 }
 
+fn workspace_index(ws: Workspace) -> u8 {
+    match ws {
+        Workspace::Perform => 0,
+        Workspace::Edit => 1,
+        Workspace::Mix => 2,
+        Workspace::Health => 3,
+    }
+}
+
+fn workspace_of(n: u8) -> Workspace {
+    match n {
+        1 => Workspace::Edit,
+        2 => Workspace::Mix,
+        3 => Workspace::Health,
+        _ => Workspace::Perform,
+    }
+}
+
+fn rail_index(rail: LeftRail) -> u8 {
+    match rail {
+        LeftRail::None => 0,
+        LeftRail::Browse => 1,
+        LeftRail::Parts => 2,
+        LeftRail::Structure => 3,
+    }
+}
+
+fn rail_of(n: u8) -> LeftRail {
+    match n {
+        1 => LeftRail::Browse,
+        2 => LeftRail::Parts,
+        3 => LeftRail::Structure,
+        _ => LeftRail::None,
+    }
+}
+
 /// What `app` shows, its parts in rack `slots`.
 pub fn saved(app: &App, slots: &[usize]) -> SavedView {
     let v = &app.view;
+    let sel = &v.selection;
+    let effective_workspace = if v.tab == Tab::Report {
+        Workspace::Health
+    } else if sel.workspace == Workspace::Health {
+        Workspace::Perform
+    } else {
+        sel.workspace
+    };
+    let effective_rail = if v.browser_hidden && sel.left_rail == LeftRail::Browse {
+        LeftRail::None
+    } else {
+        sel.left_rail
+    };
     SavedView {
         tab: tab_index(v.tab),
         browser_hidden: v.browser_hidden,
@@ -114,12 +163,27 @@ pub fn saved(app: &App, slots: &[usize]) -> SavedView {
         look: look_index(v.face_look),
         buses_collapsed: v.tree_folds.buses,
         groups_collapsed: v.tree_folds.groups,
+        active_slot: sel.active_slot,
+        display_order: sel.display_order.clone(),
+        workspace: Some(workspace_index(effective_workspace)),
+        left_rail: Some(rail_index(effective_rail)),
+        compare_parts: sel.compare_parts,
         parts: (app.parts.iter().zip(slots))
             .map(|(p, &part)| SavedPartView {
                 part,
                 open: p.open,
                 tab: index(&PART_TABS, &p.tab),
                 look: p.look.map_or(0, |l| look_index(l) + 1),
+                velocity: p.velocity,
+                default_articulation: p
+                    .articulations
+                    .get(p.default_articulation)
+                    .and_then(|&(_, key)| key),
+                articulation_order: if p.articulations_playable {
+                    p.articulations.iter().filter_map(|&(_, k)| k).collect()
+                } else {
+                    Vec::new()
+                },
             })
             .collect(),
     }
@@ -128,12 +192,51 @@ pub fn saved(app: &App, slots: &[usize]) -> SavedView {
 /// `app`'s view as `s` saved it; the parts are put back by [`parts`] as
 /// they load.
 pub fn apply(app: &mut App, s: &SavedView) {
+    let tab = tab_of(s.tab);
+    let mixer_open = s.mixer_open || s.tab == 1;
+    let workspace = match s.workspace {
+        Some(w) => workspace_of(w),
+        None => match s.tab {
+            2 => Workspace::Health,
+            1 => Workspace::Mix,
+            _ => Workspace::Perform,
+        },
+    };
+    let left_rail = match s.left_rail {
+        Some(r) => rail_of(r),
+        None => {
+            if s.browser_hidden {
+                LeftRail::None
+            } else {
+                LeftRail::Browse
+            }
+        }
+    };
+    let mut selection = SelectionState::default();
+    selection.active_slot = s.active_slot;
+    selection.display_order = s.display_order.clone();
+    selection.workspace = workspace;
+    selection.previous_workspace = if workspace.is_musical() {
+        workspace
+    } else {
+        Workspace::Perform
+    };
+    selection.left_rail = left_rail;
+    selection.last_non_browse_rail = if left_rail == LeftRail::Browse {
+        LeftRail::None
+    } else {
+        left_rail
+    };
+    selection.compare_parts = s.compare_parts;
+    if !app.parts.is_empty() {
+        selection.reconcile(&app.parts);
+    }
     app.view = View {
-        tab: tab_of(s.tab),
-        browser_hidden: s.browser_hidden,
+        tab,
+        browser_hidden: s.browser_hidden || left_rail != LeftRail::Browse,
         keyboard_hidden: s.keyboard_hidden,
         keys_hidden: s.keys_hidden,
-        mixer_open: s.mixer_open || s.tab == 1,
+        mixer_open,
         mixer_height: f64::from(s.mixer_height),
         mixer_wide: s.mixer_wide,
         octave: s.octave,
@@ -160,13 +263,20 @@ pub fn apply(app: &mut App, s: &SavedView) {
             buses: s.buses_collapsed,
             groups: s.groups_collapsed,
         },
+        selection,
         ..View::default()
     };
 }
 
 /// Puts back how each part in `waiting` sat, once it is in `app` (in rack
-/// `slots`); what was put back leaves `waiting`.
-pub fn parts(app: &mut App, slots: &[usize], waiting: &mut Vec<SavedPartView>) {
+/// `slots`); what was put back leaves `waiting` and is returned so the plugin
+/// can hydrate per-slot shared state (velocity, articulation default/order).
+pub fn parts(
+    app: &mut App,
+    slots: &[usize],
+    waiting: &mut Vec<SavedPartView>,
+) -> Vec<SavedPartView> {
+    let mut restored = Vec::new();
     waiting.retain(|w| {
         let Some(p) = (slots.iter().position(|&s| s == w.part)).and_then(|n| app.parts.get_mut(n))
         else {
@@ -175,8 +285,13 @@ pub fn parts(app: &mut App, slots: &[usize], waiting: &mut Vec<SavedPartView>) {
         p.open = w.open;
         p.tab = pick(&PART_TABS, w.tab);
         p.look = w.look.checked_sub(1).map(look_of);
+        if w.velocity > 0 {
+            p.velocity = w.velocity.min(127);
+        }
+        restored.push(w.clone());
         false
     });
+    restored
 }
 
 #[cfg(test)]
@@ -292,5 +407,76 @@ mod tests {
         assert_eq!(again.look, 2);
         let own: Vec<_> = again.parts.iter().map(|p| p.look).collect();
         assert_eq!(own, [3, 3, 1, 0]);
+    }
+
+    #[test]
+    fn workspace_selection_display_order_and_part_prefs_round_trip_and_migrate_legacy() {
+        // Legacy tab=0 -> Perform, tab=1 -> Mix, tab=2 -> Health.
+        for (json, expected_ws, expected_rail) in [
+            (r#"{"tab":0}"#, Workspace::Perform, LeftRail::Browse),
+            (
+                r#"{"tab":1,"browser_hidden":true}"#,
+                Workspace::Mix,
+                LeftRail::None,
+            ),
+            (r#"{"tab":2}"#, Workspace::Health, LeftRail::Browse),
+        ] {
+            let mut app = App::default();
+            apply(&mut app, &SavedView::read(json));
+            assert_eq!(app.view.selection.workspace, expected_ws, "json={json}");
+            assert_eq!(app.view.selection.left_rail, expected_rail, "json={json}");
+        }
+
+        // Modern SavedView round-trips active_slot, display_order, workspace,
+        // left_rail, compare_parts, velocity, default_articulation, and articulation_order.
+        let mut app = App::default();
+        app.view.selection.workspace = Workspace::Edit;
+        app.view.selection.left_rail = LeftRail::Parts;
+        app.view.selection.active_slot = Some(2);
+        app.view.selection.display_order = vec![2, 0];
+        app.view.selection.compare_parts = true;
+        app.parts = vec![
+            kontra_ui::app::Part {
+                slot: 0,
+                velocity: 96,
+                articulations_playable: true,
+                articulations: vec![("Stacc".into(), Some(25)), ("Legato".into(), Some(24))],
+                default_articulation: 1,
+                ..Default::default()
+            },
+            kontra_ui::app::Part {
+                slot: 2,
+                velocity: 64,
+                ..Default::default()
+            },
+        ];
+        let encoded = saved(&app, &[0, 2]).write();
+        let decoded = SavedView::read(&encoded);
+        let mut restored = App::default();
+        apply(&mut restored, &decoded);
+        assert_eq!(restored.view.selection.workspace, Workspace::Edit);
+        assert_eq!(restored.view.selection.left_rail, LeftRail::Parts);
+        assert_eq!(restored.view.selection.active_slot, Some(2));
+        assert_eq!(restored.view.selection.display_order, vec![2, 0]);
+        assert!(restored.view.selection.compare_parts);
+
+        restored.parts = vec![
+            kontra_ui::app::Part {
+                slot: 0,
+                ..Default::default()
+            },
+            kontra_ui::app::Part {
+                slot: 2,
+                ..Default::default()
+            },
+        ];
+        let mut waiting = decoded.parts.clone();
+        let applied = parts(&mut restored, &[0, 2], &mut waiting);
+        assert!(waiting.is_empty());
+        assert_eq!(applied.len(), 2);
+        assert_eq!(restored.parts[0].velocity, 96);
+        assert_eq!(restored.parts[1].velocity, 64);
+        assert_eq!(applied[0].default_articulation, Some(24));
+        assert_eq!(applied[0].articulation_order, vec![25, 24]);
     }
 }

@@ -326,14 +326,6 @@ fn view(
         htight([section("Outputs"), layout.el, fold.el]),
     );
 
-    let mut strips: Vec<El> = Vec::with_capacity(app.parts.len() + app.console.channels.len());
-    for n in 0..app.parts.len() {
-        strips.push(strip::part_channel(ui, t, app, n, lay, overlays, out));
-        if let Some(tray) = strip::patch_tray(ui, t, app, n, lay, overlays, out) {
-            strips.push(tray);
-        }
-    }
-
     let visible: Vec<usize> = app
         .console
         .channels
@@ -342,8 +334,49 @@ fn view(
         .filter(|(_, c)| c.visible)
         .map(|(i, _)| i)
         .collect();
-    for idx in visible {
-        strips.push(strip::console_channel(ui, t, app, idx, lay, overlays, out));
+    let has_console = !visible.is_empty();
+    let part_count = app.parts.len();
+
+    let mut strips: Vec<El> = Vec::with_capacity(part_count + visible.len());
+    for n in 0..part_count {
+        let has_tray = app
+            .parts
+            .get(n)
+            .is_some_and(|p| p.mixer_expanded && !p.mixer.is_empty());
+        let more_after_part = has_tray || n + 1 < part_count || has_console;
+        strips.push(strip::part_channel(
+            ui,
+            t,
+            app,
+            n,
+            lay,
+            more_after_part,
+            overlays,
+            out,
+        ));
+        if has_tray {
+            let more_after_tray = n + 1 < part_count || has_console;
+            if let Some(tray) =
+                strip::patch_tray(ui, t, app, n, lay, more_after_tray, overlays, out)
+            {
+                strips.push(tray);
+            }
+        }
+    }
+
+    let vis_count = visible.len();
+    for (pos, idx) in visible.into_iter().enumerate() {
+        let trailing_seam = pos + 1 < vis_count;
+        strips.push(strip::console_channel(
+            ui,
+            t,
+            app,
+            idx,
+            lay,
+            trailing_seam,
+            overlays,
+            out,
+        ));
     }
 
     // Strips draw their own right seam below the top colour bar, so they stand in a plain `row`.
@@ -373,6 +406,102 @@ fn view(
     let floor = ui::across(t, [left, master]).w(Len::Pct(100.));
 
     ui::down(t, [toolbar, floor])
+}
+
+/// Consolidated full-stage **Mix** workspace: console strips + pinned Master on the left and the
+/// anchored FX Stack inspector (`fx_chain::rack_inspector`) on the right for the active part.
+/// Returns `(workspace_body, overlays)` so top-level `app.rs` paints strip/FX popups above floating FX cards.
+pub(in crate::app) fn workspace(
+    ui: &mut Ui,
+    app: &mut App,
+    out: &mut Vec<Action>,
+) -> (El, Vec<El>) {
+    let t = app.look.kit();
+    let patch_max = app
+        .parts
+        .iter()
+        .filter(|p| p.mixer_expanded)
+        .flat_map(|p| {
+            p.mixer
+                .strips
+                .iter()
+                .map(|s| fx_bay::patch_fx_rows(s, &p.mixer.kinds))
+        })
+        .max()
+        .unwrap_or(0);
+    let console_max = app
+        .console
+        .channels
+        .iter()
+        .filter(|c| c.visible)
+        .chain(std::iter::once(&app.console.master))
+        .map(|c| fx_bay::console_fx_rows(c, &app.console.kinds))
+        .max()
+        .unwrap_or(0);
+    let max_fx_h = fx_height(patch_max.max(console_max).clamp(1, FX_MAX_ROWS));
+    let avail_h = ui
+        .rect("mix-workspace")
+        .map(|r| r.h)
+        .filter(|&h| h > CONTROL * 8.0)
+        .unwrap_or(CONTROL * 24.0);
+    let content_h = (avail_h - CHROME_BASE).max(max_fx_h + METER_MIN_H);
+    let lay = Layout::new(app.view.mixer_wide, content_h, max_fx_h, 0.0);
+
+    let mut overlays = Vec::new();
+    let console_el = ui::region(&t, Plane::Stage, view(ui, &t, app, lay, &mut overlays, out))
+        .grow(1.0)
+        .min_w(0);
+
+    let part_idx = app
+        .view
+        .selection
+        .active_index(&app.parts)
+        .unwrap_or_else(|| {
+            let active_part = usize::from(match app.view.editor_selection.scope {
+                kontra_protocol::edit::EditScope::Part(p)
+                | kontra_protocol::edit::EditScope::Group { part: p, .. }
+                | kontra_protocol::edit::EditScope::Zone { part: p, .. }
+                | kontra_protocol::edit::EditScope::Bus { part: p, .. }
+                | kontra_protocol::edit::EditScope::Rack { part: p, .. }
+                | kontra_protocol::edit::EditScope::Script { part: p, .. }
+                | kontra_protocol::edit::EditScope::GraphNode { part: p, .. } => p,
+            });
+            if active_part < app.parts.len() {
+                active_part
+            } else {
+                0
+            }
+        });
+    let body = if let Some(snap) = app
+        .parts
+        .get(part_idx)
+        .and_then(|p| p.editor.as_ref())
+        .cloned()
+    {
+        let wb_id = format!("ed-{part_idx}-wb-state");
+        let mut wb = std::mem::take(ui.local::<super::editor::WorkbenchUiState>(&wb_id));
+        let (insp, picker) = super::editor::fx_chain::rack_inspector(
+            ui,
+            &t,
+            &snap,
+            part_idx,
+            &mut app.view.editor_selection,
+            &mut wb,
+            avail_h,
+            out,
+        );
+        *ui.local::<super::editor::WorkbenchUiState>(&wb_id) = wb;
+        overlays.push(picker);
+        let insp_pane = ui::region(&t, Plane::Sidebar, insp)
+            .w(Len::Pct(36.0))
+            .min_w(CONTROL * 13.0)
+            .shrink(0)
+            .id("mix-fx-inspector");
+        ui::across(&t, [console_el, insp_pane]).w(Len::Pct(100.))
+    } else {
+        console_el
+    };
+    (body.id("mix-workspace").w(Len::Pct(100.)), overlays)
 }
 
 /// Calibrated `-60..=+12 dB` tick rail aligned to [`meter::db_scale_y`] beside Master's meter.

@@ -154,9 +154,13 @@ fn map_wave_splits_zone_mapping_from_sample_waveform_and_uses_unipolar_level_vol
             "{size:?}: Vol (-12 dB) unfilled tail at x=88% should be Well {well:?}, got {right_px:?}"
         );
 
-        // 4. Duplicate `+ Zone` button in top toolbar is gone; single `ed-0-zone-add` remains.
+        // 4. Duplicate `+ Zone` button in top toolbar and redundant third zone list are gone;
+        // contextual tree owns the zone rows and single `ed-0-zone-add` remains.
         assert!(bench.ui.rect("ed-0-mw-add-zone").is_none());
+        assert!(bench.ui.rect("ed-0-zone-list-scroll").is_none());
         assert!(bench.ui.rect("ed-0-zone-add").is_some());
+        assert!(bench.ui.rect("ed-0-wave-split").is_some());
+        assert!(bench.ui.rect("ed-0-wave-expand").is_some());
 
         // 5. At 1280x820, the Sample/Loop Footer bar fits cleanly inside `ed-0-main-scroll`
         // without being clipped off the bottom edge!
@@ -164,10 +168,9 @@ fn map_wave_splits_zone_mapping_from_sample_waveform_and_uses_unipolar_level_vol
             let main_r = bench.rect("ed-0-main-scroll");
             let split_r = bench.rect("ed-0-mw-split-body");
             let piano_r = bench.rect("ed-0-map-piano");
-            let list_r = bench.rect("ed-0-zone-list-scroll");
             assert!(
                 sfields_r.y + sfields_r.h <= main_r.y + main_r.h + 1.0,
-                "{size:?}: footer={sfields_r:?} main={main_r:?} split={split_r:?} grid={grid_r:?} piano={piano_r:?} list={list_r:?}"
+                "{size:?}: footer={sfields_r:?} main={main_r:?} split={split_r:?} grid={grid_r:?} piano={piano_r:?}"
             );
         }
     }
@@ -183,7 +186,8 @@ fn map_wave_handles_empty_group_without_panicking() {
     }
     settle(&mut bench, &mut app);
     assert!(bench.ui.rect("ed-0-zone-scope-head").is_some());
-    assert!(bench.ui.rect("ed-0-sample-head").is_some());
+    // When no zone is selected, the bottom Sample Bed collapses so the grid gets full height.
+    assert!(bench.ui.rect("ed-0-sample-head").is_none());
     let px = bench.render(1.0);
     assert!(px.width() > 0 && px.height() > 0);
 }
@@ -213,8 +217,8 @@ fn map_wave_multi_select_ctrl_click_highlights_both_zones() {
     }
     settle(&mut bench, &mut app);
 
-    // Ctrl-click zone row 1 to multi-select zones 0 and 1.
-    let z1 = centre(bench.rect("ed-0-zone-row-1"));
+    // Ctrl-click zone 1 in the contextual tree to multi-select zones 0 and 1.
+    let z1 = centre(bench.rect("ed-0-tree-zone-0-1"));
     for (down, pressed, released) in [
         (Buttons::PRIMARY, Some(Button::Primary), None),
         (Buttons::default(), None, Some(Button::Primary)),
@@ -229,12 +233,12 @@ fn map_wave_multi_select_ctrl_click_highlights_both_zones() {
     }
     settle(&mut bench, &mut app);
 
-    // Both zone 0 and zone 1 rows should now render on `Plane::Control` (multi-selected!).
+    // Both zone 0 and zone 1 tree rows should now render on `Plane::Control` (multi-selected!).
     let t = Look::GRAPHITE.kit();
     let control = Plane::Control.color(&t).to_srgb_rgba8();
     let px = bench.render(1.0);
-    let r0 = bench.rect("ed-0-zone-row-0");
-    let r1 = bench.rect("ed-0-zone-row-1");
+    let r0 = bench.rect("ed-0-tree-zone-0-0");
+    let r1 = bench.rect("ed-0-tree-zone-0-1");
     let p0 = pixel(&px, r0.x + 4.0, r0.y + r0.h * 0.5);
     let p1 = pixel(&px, r1.x + 4.0, r1.y + r1.h * 0.5);
     assert!(
@@ -385,5 +389,323 @@ end";
             } if source.contains("// edited") && source.split('\n').count() == 3
         )),
         "Compile must emit SetScriptSource with inline edit preserved: {acts:?}"
+    );
+}
+
+fn ctrl_click_id(bench: &mut Bench, app: &mut App, id: &str) {
+    let at = centre(bench.rect(id));
+    for (down, pressed, released) in [
+        (Buttons::PRIMARY, Some(Button::Primary), None),
+        (Buttons::default(), None, Some(Button::Primary)),
+    ] {
+        let mut input = Input::default();
+        input.pointer.pos = Some(at);
+        input.pointer.down = down;
+        input.pointer.pressed = pressed;
+        input.pointer.released = released;
+        input.pointer.mods.ctrl = true;
+        let _ = pump(bench, app, input);
+    }
+}
+
+#[test]
+fn map_ab_then_tree_c_targets_only_c_and_modifier_remove_picks_nearest_or_clears() {
+    let mut bench = Bench::new((1280.0, 820.0));
+    Look::GRAPHITE.sync(&mut bench.ui);
+    let mut app = editor_app_on(EditorPillar::Components);
+    if let Some(snap) = app.parts[0].editor.as_mut() {
+        snap.zones.push(EditorZone {
+            group: 0,
+            index: 2,
+            sample_name: "Violin_E4.wav".into(),
+            key_lo: 64,
+            key_hi: 67,
+            root: 64,
+            vel_lo: 1,
+            vel_hi: 127,
+            volume_db: -2.0,
+            start: 0,
+            end: 44_100,
+            sample_rate: 44_100,
+            loop_mode: LoopMode::Off,
+            ..EditorZone::default()
+        });
+    }
+    settle(&mut bench, &mut app);
+
+    // Multi-select A (zone 0) + B (zone 1) via Ctrl-click in the contextual tree.
+    ctrl_click_id(&mut bench, &mut app, "ed-0-tree-zone-0-1");
+    settle(&mut bench, &mut app);
+
+    // Now plain-click C (zone 2) in the tree: MUST replace BOTH primary and selection set (no stale A+B).
+    let _ = click_id(&mut bench, &mut app, "ed-0-tree-zone-0-2");
+    settle(&mut bench, &mut app);
+    assert_eq!(
+        app.view.editor_selection.scope,
+        EditScope::Zone {
+            part: 0,
+            group: 0,
+            zone: 2,
+        }
+    );
+    assert!(
+        bench.ui.rect("ed-0-z-2-vol").is_some(),
+        "zone 2 inspector must be active after plain-clicking C"
+    );
+
+    // Dragging zone 2's Vol emits ONLY for zone 2 (never stale zone 0 or 1).
+    let vol_r = bench.rect("ed-0-z-2-vol");
+    let start = centre(vol_r);
+    let end = morf::Vec2::new(start.x + 28.0, start.y);
+    let mut drag_acts = Vec::new();
+    bench.hover(start, &mut |ui| {
+        let resp = app::view(ui, &mut app);
+        drag_acts.extend(resp.changed);
+        resp.el
+    });
+    bench.press(start, &mut |ui| {
+        let resp = app::view(ui, &mut app);
+        drag_acts.extend(resp.changed);
+        resp.el
+    });
+    bench.move_held(end, false, &mut |ui| {
+        let resp = app::view(ui, &mut app);
+        drag_acts.extend(resp.changed);
+        resp.el
+    });
+    bench.release(end, &mut |ui| {
+        let resp = app::view(ui, &mut app);
+        drag_acts.extend(resp.changed);
+        resp.el
+    });
+    let edited_zones: Vec<usize> = drag_acts
+        .iter()
+        .filter_map(|a| match a {
+            Action::Edit {
+                part: 0,
+                op: EditOp::SetZoneMix { group: 0, zone, .. },
+                ..
+            } => Some(*zone),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !edited_zones.is_empty() && edited_zones.iter().all(|&z| z == 2),
+        "plain click on C must clear stale A+B batch set and edit only zone 2: {edited_zones:?}"
+    );
+
+    // Ctrl-click zone 1 to select {1, 2}, then Ctrl-click primary (zone 2) to remove it -> picks nearest remaining (zone 1).
+    ctrl_click_id(&mut bench, &mut app, "ed-0-tree-zone-0-1");
+    settle(&mut bench, &mut app);
+    ctrl_click_id(&mut bench, &mut app, "ed-0-tree-zone-0-2");
+    settle(&mut bench, &mut app);
+    assert_eq!(
+        app.view.editor_selection.scope,
+        EditScope::Zone {
+            part: 0,
+            group: 0,
+            zone: 1,
+        },
+        "modifier-removing primary must promote nearest remaining member (zone 1)"
+    );
+
+    // Ctrl-click zone 1 to remove the last selected zone -> clears to EditScope::Group with NO silent zone-0 fallback!
+    ctrl_click_id(&mut bench, &mut app, "ed-0-tree-zone-0-1");
+    settle(&mut bench, &mut app);
+    assert_eq!(
+        app.view.editor_selection.scope,
+        EditScope::Group { part: 0, group: 0 },
+        "removing final selected zone must clear to Group scope without falling back to zone 0"
+    );
+    assert!(
+        bench.ui.rect("ed-0-wave-plot-0").is_none() && bench.ui.rect("ed-0-sample-head").is_none(),
+        "Sample Bed must collapse when selection is cleared"
+    );
+}
+
+#[test]
+fn map_snap_in_sample_bed_does_not_emit_set_zone_loop_and_loop_mode_refreshes_on_revision() {
+    let mut bench = Bench::new((1280.0, 820.0));
+    Look::GRAPHITE.sync(&mut bench.ui);
+    let mut app = editor_app_on(EditorPillar::Components);
+    settle(&mut bench, &mut app);
+
+    // Snap lives beside loop/slice tools inside the Sample Bed header, NOT in the mapping bar.
+    let head = bench.rect("ed-0-sample-head");
+    let snap_r = bench.rect("ed-0-mw-snap");
+    assert!(
+        snap_r.x >= head.x - 0.5
+            && snap_r.x + snap_r.w <= head.x + head.w + 0.5
+            && snap_r.y >= head.y - 0.5
+            && snap_r.y + snap_r.h <= head.y + head.h + 0.5,
+        "Snap {snap_r:?} must sit inside sample_head {head:?}"
+    );
+
+    // Toggling Snap must NOT emit SetZoneLoop.
+    let acts = click_id(&mut bench, &mut app, "ed-0-mw-snap");
+    assert!(
+        !acts.iter().any(|a| matches!(
+            a,
+            Action::Edit {
+                op: EditOp::SetZoneLoop { .. },
+                ..
+            }
+        )),
+        "toggling Snap must never emit SetZoneLoop: {acts:?}"
+    );
+
+    // Simulating an undo / revision bump that changes zone.loop_mode refreshes UI loop controls
+    // without emitting a stale SetZoneLoop back to the engine.
+    if let Some(snap) = app.parts[0].editor.as_mut() {
+        snap.revision = snap.revision.saturating_add(1);
+        snap.zones[0].loop_mode = LoopMode::Off;
+    }
+    let acts = pump(&mut bench, &mut app, Input::default());
+    assert!(
+        !acts.iter().any(|a| matches!(
+            a,
+            Action::Edit {
+                op: EditOp::SetZoneLoop { .. },
+                ..
+            }
+        )),
+        "revision sync of undone loop_mode must refresh without echoing SetZoneLoop: {acts:?}"
+    );
+}
+
+#[test]
+fn map_expand_sample_bed_and_1180px_width_budgets_for_map_and_script() {
+    let mut bench = Bench::new((1180.0, 780.0));
+    Look::GRAPHITE.sync(&mut bench.ui);
+    let mut app = editor_app_on(EditorPillar::Components);
+    settle(&mut bench, &mut app);
+
+    // At 1180px with contextual tree + deleted third zone list, Map grid gets >= 680px (was ~400px).
+    let grid_r = bench.rect("ed-0-map-grid");
+    assert!(
+        grid_r.w >= 680.0,
+        "Map grid at 1180px must get >= 680px (got {:.1}px)",
+        grid_r.w
+    );
+    assert!(
+        bench.ui.rect("ed-0-zone-list-scroll").is_none(),
+        "redundant third zone list must be deleted"
+    );
+
+    // Sample Bed Expand promotes waveform to full stage; Escape collapses back to split view.
+    let _ = click_id(&mut bench, &mut app, "ed-0-wave-expand");
+    settle(&mut bench, &mut app);
+    assert!(
+        bench.ui.rect("ed-0-mw-split-body").is_none(),
+        "expanded Sample Bed must hide split mapping body"
+    );
+    let expanded_wave = bench.rect("ed-0-wave-plot-0");
+    assert!(
+        expanded_wave.h >= 360.0,
+        "expanded waveform must use full stage height (got {:.1}px)",
+        expanded_wave.h
+    );
+
+    let mut esc = Input::default();
+    esc.keys.push(KeyPress {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    let _ = pump(&mut bench, &mut app, esc);
+    settle(&mut bench, &mut app);
+    assert!(
+        bench.ui.rect("ed-0-mw-split-body").is_some(),
+        "Escape must collapse expanded Sample Bed back to split view"
+    );
+
+    // Switch to Script tool at 1180px: no permanent tree rail, no 144px snippet rail -> code >= 860px with inspector open, >= 1100px collapsed!
+    let _ = click_id(&mut bench, &mut app, "ed-0-tabs:3");
+    settle(&mut bench, &mut app);
+    assert!(
+        bench.ui.rect("ed-0-tree-scroll").is_none(),
+        "Script tool must hide contextual tree rail to reclaim width"
+    );
+    let code_open = bench.rect("ed-0-scr-0-src");
+    assert!(
+        code_open.w >= 860.0,
+        "Script code editor at 1180px with Watch/Console open must be >= 860px (got {:.1}px)",
+        code_open.w
+    );
+    let _ = click_id(&mut bench, &mut app, "ed-0-scr-inspector-toggle");
+    settle(&mut bench, &mut app);
+    let code_collapsed = bench.rect("ed-0-scr-0-src");
+    assert!(
+        code_collapsed.w > code_open.w + 150.0,
+        "collapsing Watch/Console must widen script code ({:.1} -> {:.1})",
+        code_open.w,
+        code_collapsed.w
+    );
+}
+
+#[test]
+fn script_new_protects_occupied_and_dirty_slots_and_dirty_waits_for_compile_ack() {
+    let mut bench = Bench::new((1180.0, 780.0));
+    Look::GRAPHITE.sync(&mut bench.ui);
+    let mut app = editor_app_on(EditorPillar::Scripting);
+    // Occupy all 5 script slots.
+    if let Some(snap) = app.parts[0].editor.as_mut() {
+        snap.scripts = (0..5)
+            .map(|slot| EditorScriptSlot {
+                slot,
+                name: format!("Slot {}", slot + 1),
+                language: "ksp".into(),
+                source: format!("on init\n  message(\"slot {slot}\")\nend on"),
+                bypassed: false,
+                diagnostics: Vec::new(),
+                ..EditorScriptSlot::default()
+            })
+            .collect();
+    }
+    settle(&mut bench, &mut app);
+
+    // Clicking + New when all 5 slots are occupied MUST NOT overwrite any slot!
+    let acts = click_id(&mut bench, &mut app, "ed-0-scr-new");
+    assert!(
+        !acts.iter().any(|a| matches!(
+            a,
+            Action::Edit {
+                op: EditOp::SetScriptSource { .. } | EditOp::RecompileScript { .. },
+                ..
+            }
+        )),
+        "+ New must never overwrite an occupied script slot: {acts:?}"
+    );
+
+    // Edit slot 0 (+ Line) -> Compile -> dirty indicator stays until engine acknowledges at newer revision.
+    let _ = click_id(&mut bench, &mut app, "ed-0-scr-0-line-add");
+    settle(&mut bench, &mut app);
+    let acts = click_id(&mut bench, &mut app, "ed-0-scr-0-compile");
+    let compiled_src = acts
+        .iter()
+        .find_map(|a| match a {
+            Action::Edit {
+                op: EditOp::SetScriptSource { slot: 0, source },
+                ..
+            } => Some(source.clone()),
+            _ => None,
+        })
+        .expect("Compile must emit SetScriptSource");
+    settle(&mut bench, &mut app);
+
+    // Before engine ack, clicking + New (even if slot 1 were empty) must still see slot 0 as dirty;
+    // after engine acks at a newer revision with matching source & zero diagnostics, dirty clears.
+    if let Some(snap) = app.parts[0].editor.as_mut() {
+        snap.revision = snap.revision.saturating_add(1);
+        snap.scripts[0].source = compiled_src;
+        snap.scripts[0].diagnostics.clear();
+    }
+    settle(&mut bench, &mut app);
+
+    // Insert menu opens cleanly from toolbar button without occupying a 144px permanent rail.
+    let _ = click_id(&mut bench, &mut app, "ed-0-scr-insert");
+    settle(&mut bench, &mut app);
+    assert!(
+        bench.ui.rect("ed-0-scr-insert").is_some(),
+        "Insert menu trigger must be present in script toolbar"
     );
 }

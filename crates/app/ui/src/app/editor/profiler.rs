@@ -1,5 +1,6 @@
-//! The Perf page: voices, memory, scripts and the groups they come from, read from
-//! [`EditorSnapshot`]. `Copy report` puts the same numbers on the clipboard as text.
+//! Scoped per-part Health telemetry: voices, memory, zones, disk, scripts, and per-group
+//! breakdown read from [`EditorSnapshot`]. Folded directly into [`crate::app::report`] so global
+//! and per-part health live in one unified view.
 
 use kontra_design::ui::{self, Plane, PressTone, TextSize, TextTone};
 use kontra_design::{CONTROL, SPACE};
@@ -39,7 +40,13 @@ fn reading(t: &Tokens, name: &str, value: impl Into<String>, widest: &str, dange
     .h(CONTROL)
 }
 
-pub(super) fn view(ui: &mut Ui, t: &Tokens, p: &Part, snap: &EditorSnapshot, part: usize) -> El {
+pub(in crate::app) fn part_readings(
+    ui: &mut Ui,
+    t: &Tokens,
+    p: &Part,
+    snap: &EditorSnapshot,
+    part: usize,
+) -> El {
     let purged_zones = snap.zones.iter().filter(|z| z.purged).count();
     let loaded_zones = snap.zones.len() - purged_zones;
     let purged_groups = snap.groups.iter().filter(|g| g.purged).count();

@@ -1,21 +1,21 @@
-//! Script editor: callbacks and API | syntax-highlighted inline-editable code | console and watch,
-//! as three flush panes on exact `kontra_design::ui::Plane` surfaces.
+//! Script editor: syntax-highlighted inline-editable code | collapsible Watch & Console inspector,
+//! with callbacks & API snippets cleanly available from the toolbar `Insert ▾` menu.
 //!
 //! - Renders KSP and Luau/UVIScript lines in recessed `Plane::Well` using the stateful multi-line
 //!   lexer in `syntax.rs` mapped onto [`kontra_design::SyntaxPalette`].
 //! - Clicking any code line selects it and turns that row itself into the live inline `entry`
 //!   editor (Enter commits and advances to the next line, Esc exits inline edit back to full
 //!   syntax highlighting).
-//! - Edits go to a draft per slot. `Compile` sends it (`SetScriptSource` + `RecompileScript`);
-//!   `Revert` drops it.
+//! - `+ New` never overwrites an occupied or dirty slot; `Compile` keeps dirty status until the
+//!   engine acknowledges the compiled source without errors.
 
 #[path = "syntax.rs"]
 mod syntax;
 
 use kontra_design::SyntaxPalette;
 use kontra_design::ui::{
-    Plane, PressTone, SwitchKind, TextSize, TextTone, across, down, framed, head, item, press,
-    region, switch, text,
+    self, Plane, PressTone, SwitchKind, TextSize, TextTone, across, down, framed, head, item,
+    item_focused, press, region, switch, text,
 };
 use kontra_design::{CONTROL, HAIR, SPACE, TIGHT};
 use kontra_protocol::edit::{EditOp, EditScope, EditorSelection, EditorSnapshot};
@@ -24,10 +24,17 @@ use morf_kit::container::strip_nowrap;
 use morf_kit::{Face, Tokens, Tone, Type, activated, ink_text, label};
 use morf_kit_controls::segmented;
 use morf_kit_entry::{EntryOpts, entry};
+use morf_kit_overlay::{MenuItem, action_menu, heading, item as menu_item, separator};
 
 use self::syntax::{ScriptLang, Span, tokenize_lines};
 use super::super::Action;
 use super::widgets::{WorkbenchUiState, emit_edit};
+
+#[derive(Clone, Copy, Debug)]
+enum InsertSnippetAction {
+    Callback(usize),
+    Api(usize),
+}
 
 const SLOT_LABELS: [&str; 5] = ["1", "2", "3", "4", "5"];
 #[cfg(feature = "compat")]
@@ -264,6 +271,24 @@ pub(super) fn view(
         local.editing = None;
     }
 
+    let slot_occupied = |s: u8| -> bool {
+        let in_snap = snap
+            .scripts
+            .iter()
+            .find(|item| item.slot == s)
+            .is_some_and(|item| !item.source.trim().is_empty());
+        let is_dirty = state.script_dirty.get(&s).copied().unwrap_or(false);
+        let has_draft = state
+            .script_drafts
+            .get(&s)
+            .is_some_and(|draft| !draft.trim().is_empty());
+        in_snap || is_dirty || has_draft
+    };
+    let first_empty_slot = (0u8..5).find(|&s| !slot_occupied(s));
+    if first_empty_slot.is_some() {
+        state.script_slot_full_notice = false;
+    }
+
     let new_scr = press(
         ui,
         t,
@@ -273,34 +298,40 @@ pub(super) fn view(
         PressTone::Quiet,
     );
     if new_scr.changed {
-        let target_slot = (0u8..5)
-            .find(|&s| {
-                snap.scripts
-                    .iter()
-                    .find(|item| item.slot == s)
-                    .is_none_or(|item| item.source.trim().is_empty())
-            })
-            .unwrap_or_else(|| selection.script_slot.min(4));
-        selection.script_slot = target_slot;
-        selection.scope = EditScope::Script {
-            part: part_u8,
-            slot: target_slot,
-        };
-        let default_lang = ScriptLang::detect(default_script_language(), "");
-        let starter = match default_lang {
-            ScriptLang::Luau => {
-                "function on_init()\n  message(\"New Luau script\")\nend\n\nfunction on_note(e)\n  play_note(e.note, e.velocity, 0, -1)\nend"
-            }
-            ScriptLang::Ksp => {
-                "on init\n  message(\"New KSP script\")\nend on\n\non note\n  play_note($EVENT_NOTE, $EVENT_VELOCITY, 0, -1)\nend on"
-            }
-        };
-        state.script_drafts.insert(target_slot, starter.to_owned());
-        state.script_dirty.insert(target_slot, true);
-        state.script_active_line.insert(target_slot, 0);
-        state.script_cursor_line.insert(target_slot, 0);
-        local.editing = None;
+        if let Some(target_slot) = first_empty_slot {
+            selection.script_slot = target_slot;
+            selection.scope = EditScope::Script {
+                part: part_u8,
+                slot: target_slot,
+            };
+            let default_lang = ScriptLang::detect(default_script_language(), "");
+            let starter = match default_lang {
+                ScriptLang::Luau => {
+                    "function on_init()\n  message(\"New Luau script\")\nend\n\nfunction on_note(e)\n  play_note(e.note, e.velocity, 0, -1)\nend"
+                }
+                ScriptLang::Ksp => {
+                    "on init\n  message(\"New KSP script\")\nend on\n\non note\n  play_note($EVENT_NOTE, $EVENT_VELOCITY, 0, -1)\nend on"
+                }
+            };
+            state.script_drafts.insert(target_slot, starter.to_owned());
+            state.script_dirty.insert(target_slot, true);
+            state.script_pending_compile.remove(&target_slot);
+            state.script_active_line.insert(target_slot, 0);
+            state.script_cursor_line.insert(target_slot, 0);
+            state.script_slot_full_notice = false;
+            local.editing = None;
+        } else {
+            state.script_slot_full_notice = true;
+        }
     }
+    let new_scr_el = if first_empty_slot.is_some() {
+        new_scr.el.tip("Create a new script in the next empty slot")
+    } else {
+        new_scr
+            .el
+            .opacity(0.4)
+            .tip("All 5 script slots are occupied")
+    };
 
     let slot_u8 = selection.script_slot.min(4);
     let active_script = snap.scripts.iter().find(|s| s.slot == slot_u8);
@@ -318,10 +349,25 @@ pub(super) fn view(
         }
     });
 
+    // Clear dirty ONLY once the engine acknowledges the compiled source at a newer revision
+    // without diagnostics.
+    if let Some((sent_rev, sent_source)) = state.script_pending_compile.get(&slot_u8).cloned()
+        && snap.revision != sent_rev
+        && snap_source == sent_source.as_str()
+    {
+        state.script_pending_compile.remove(&slot_u8);
+        let has_errors = active_script.is_some_and(|s| !s.diagnostics.is_empty());
+        if !has_errors {
+            state.script_dirty.insert(slot_u8, false);
+            state.script_synced_rev.insert(slot_u8, snap.revision);
+        }
+    }
+
     // Sync local draft from snapshot only if not dirty or on first open / snapshot revision change.
     let dirty = state.script_dirty.get(&slot_u8).copied().unwrap_or(false);
+    let pending_compile = state.script_pending_compile.contains_key(&slot_u8);
     let synced_rev = state.script_synced_rev.get(&slot_u8).copied();
-    if !dirty && synced_rev != Some(snap.revision) {
+    if !dirty && !pending_compile && synced_rev != Some(snap.revision) {
         state.script_drafts.insert(slot_u8, snap_source.to_owned());
         state.script_synced_rev.insert(slot_u8, snap.revision);
     }
@@ -367,11 +413,12 @@ pub(super) fn view(
     if revert.changed {
         *draft = snap_source.to_owned();
         state.script_dirty.insert(slot_u8, false);
+        state.script_pending_compile.remove(&slot_u8);
         state.script_synced_rev.insert(slot_u8, snap.revision);
         local.editing = None;
     }
 
-    // Lit only while the draft has something to send.
+    // Lit while the draft has unacknowledged edits.
     let compile = press(
         ui,
         t,
@@ -395,9 +442,53 @@ pub(super) fn view(
             },
         );
         emit_edit(out, part, 0, EditOp::RecompileScript { slot: slot_u8 });
-        state.script_dirty.insert(slot_u8, false);
+        // Keep dirty = true until the engine snapshot acknowledges the compiled source.
+        state
+            .script_pending_compile
+            .insert(slot_u8, (snap.revision, draft.clone()));
+        state.script_dirty.insert(slot_u8, true);
         local.editing = None;
     }
+
+    // Toolbar `Insert ▾` popup menu (replaces the permanent 144px left snippet rail).
+    let insert_anchor = format!("ed-{part}-scr-insert");
+    let insert_btn = press(ui, t, &insert_anchor, None, "Insert ▾", PressTone::Quiet);
+    if insert_btn.changed {
+        state.script_insert_open = !state.script_insert_open;
+    }
+    let mut insert_items: Vec<MenuItem<InsertSnippetAction>> =
+        Vec::with_capacity(CALLBACK_TEMPLATES.len() + API_SNIPPETS.len() + 3);
+    insert_items.push(heading("Callbacks"));
+    for (i, cb) in CALLBACK_TEMPLATES.iter().enumerate() {
+        insert_items.push(menu_item(cb.name, InsertSnippetAction::Callback(i)));
+    }
+    insert_items.push(separator());
+    insert_items.push(heading("API"));
+    for (i, api) in API_SNIPPETS.iter().enumerate() {
+        insert_items.push(menu_item(api.label, InsertSnippetAction::Api(i)));
+    }
+    let menu_t = ui::menu(t);
+    let (insert_menu_raw, picked_snippet) = action_menu(
+        ui,
+        &menu_t,
+        &insert_anchor,
+        &mut state.script_insert_open,
+        insert_items,
+    );
+    let insert_menu_opt = state
+        .script_insert_open
+        .then(|| ui::frame_menu(t, insert_menu_raw));
+
+    // Collapsible Watch / Console inspector toggle.
+    let insp_toggle = switch(
+        ui,
+        t,
+        format!("ed-{part}-scr-inspector-toggle"),
+        SwitchKind::Plain,
+        "Watch",
+        &mut state.script_inspector_open,
+        true,
+    );
 
     #[cfg(feature = "compat")]
     let lang_el = {
@@ -453,75 +544,36 @@ pub(super) fn view(
         editing_line = None;
     }
 
-    // Left sidebar: Callback templates + API snippets.
-    let mut cb_buttons: Vec<El> = Vec::with_capacity(CALLBACK_TEMPLATES.len());
-    for cb in &CALLBACK_TEMPLATES {
-        let (row_el, hit) = insert_row(
-            ui,
-            t,
-            format!("ed-{part}-scr-{slot_u8}-cb-{}", cb.name),
-            cb.name,
-        );
-        if hit {
-            let snippet = if luau_mode { cb.luau } else { cb.ksp };
-            if lines.len() == 1 && lines.first().is_some_and(|l| l.trim().is_empty()) {
-                lines.clear();
-            } else {
-                lines.push(String::new());
+    // Apply snippet chosen from the toolbar `Insert ▾` menu.
+    if let Some(action) = picked_snippet {
+        match action {
+            InsertSnippetAction::Callback(idx) => {
+                if let Some(cb) = CALLBACK_TEMPLATES.get(idx) {
+                    let snippet = if luau_mode { cb.luau } else { cb.ksp };
+                    if lines.len() == 1 && lines.first().is_some_and(|l| l.trim().is_empty()) {
+                        lines.clear();
+                    } else {
+                        lines.push(String::new());
+                    }
+                    let start_idx = lines.len();
+                    lines.extend(snippet.split('\n').map(str::to_owned));
+                    active_line = start_idx;
+                    editing_line = None;
+                    draft_mutated = true;
+                }
             }
-            let start_idx = lines.len();
-            lines.extend(snippet.split('\n').map(str::to_owned));
-            active_line = start_idx;
-            editing_line = None;
-            draft_mutated = true;
+            InsertSnippetAction::Api(idx) => {
+                if let Some(api) = API_SNIPPETS.get(idx) {
+                    let snippet = if luau_mode { api.luau } else { api.ksp };
+                    let insert_at = (active_line + 1).min(lines.len());
+                    lines.insert(insert_at, snippet.to_owned());
+                    active_line = insert_at;
+                    editing_line = None;
+                    draft_mutated = true;
+                }
+            }
         }
-        cb_buttons.push(row_el);
     }
-
-    let mut api_buttons: Vec<El> = Vec::with_capacity(API_SNIPPETS.len());
-    for api in &API_SNIPPETS {
-        let (row_el, hit) = insert_row(
-            ui,
-            t,
-            format!("ed-{part}-scr-{slot_u8}-api-{}", api.label),
-            api.label,
-        );
-        if hit {
-            let snippet = if luau_mode { api.luau } else { api.ksp };
-            let insert_at = (active_line + 1).min(lines.len());
-            lines.insert(insert_at, snippet.to_owned());
-            active_line = insert_at;
-            editing_line = None;
-            draft_mutated = true;
-        }
-        api_buttons.push(row_el);
-    }
-
-    let left_pane = region(
-        t,
-        Plane::Sidebar,
-        down(
-            t,
-            [
-                head(
-                    t,
-                    Plane::Sidebar,
-                    text(t, "Callbacks", TextSize::Caption, TextTone::Secondary),
-                    row![],
-                ),
-                col(cb_buttons).align(Align::Stretch),
-                head(
-                    t,
-                    Plane::Sidebar,
-                    text(t, "API", TextSize::Caption, TextTone::Secondary),
-                    row![],
-                ),
-                col(api_buttons).align(Align::Stretch),
-            ],
-        ),
-    )
-    .w(CONTROL * 6.0)
-    .shrink(0);
 
     // Compact code status bar actions (+ Line / Del — no clunky separate top edit box!).
     let add_line = press(
@@ -640,11 +692,11 @@ pub(super) fn view(
             editing_line = Some(next_idx);
             ui.focus(format!("ed-{part}-scr-{slot_u8}-inline-{next_idx}"));
         } else {
-            let well = region(t, Plane::Well, r.el).h(CONTROL);
+            let edit_surface = region(t, Plane::Control, r.el).h(CONTROL);
             let field = if ui.focused(&inline_id) {
-                framed(t, well)
+                framed(t, edit_surface)
             } else {
-                well
+                edit_surface
             };
             inline_widget = Some((edit_idx, field));
         }
@@ -693,7 +745,7 @@ pub(super) fn view(
         let highlighted = render_highlighted_spans(t, &syntax_palette, spans);
         let lead =
             strip_nowrap(t, [line_number(t, idx + 1, num_tone), highlighted]).align(Align::Center);
-        let mut styled_row = item(t, &line_id, is_cur, mark, lead, row![])
+        let mut styled_row = item_focused(ui, t, &line_id, is_cur, mark, lead, row![])
             .control(A11y::new(format!("Edit script line {}", idx + 1), "button"));
         if let Some(msg) = diag_for_line {
             styled_row = styled_row.tip(msg.to_owned());
@@ -709,6 +761,7 @@ pub(super) fn view(
     if draft_mutated {
         *draft = lines.join("\n");
         state.script_dirty.insert(slot_u8, true);
+        state.script_pending_compile.remove(&slot_u8);
     }
 
     let watch_vars = extract_watch_vars(draft);
@@ -721,33 +774,35 @@ pub(super) fn view(
         watch_rows.push(watch_row(t, &m.name, &value));
     }
 
-    // Compact language badge + line/col indicator + line actions via `ui::head` (NO top text box!).
+    // Compact code status bar (single language indicator stays in toolbar — no duplicate badge).
     let col_pos = lines
         .get(active_line)
         .map_or(1, |l| l.chars().count().saturating_add(1));
-    let mut status_items: Vec<El> = vec![
-        region(
-            t,
-            Plane::Control,
-            row![mono_text(t, detected_lang.badge(), Tone::Ink)]
-                .align(Align::Center)
-                .pad((SPACE, 0.0))
-                .h(CONTROL - TIGHT),
-        )
-        .id(format!("ed-{part}-scr-{slot_u8}-lang-badge")),
-        mono_text(
-            t,
-            format!(
-                "Ln {}, Col {} · {} lines",
-                active_line + 1,
-                col_pos,
-                lines.len()
-            ),
-            Tone::Dim,
+    let mut status_items: Vec<El> = vec![mono_text(
+        t,
+        format!(
+            "Ln {}, Col {} · {} lines",
+            active_line + 1,
+            col_pos,
+            lines.len()
         ),
-    ];
+        Tone::Dim,
+    )];
     if dirty {
-        status_items.push(text(t, "Modified", TextSize::Caption, TextTone::Warning));
+        let status_lbl = if pending_compile {
+            "Compiling…"
+        } else {
+            "Modified"
+        };
+        status_items.push(text(t, status_lbl, TextSize::Caption, TextTone::Warning));
+    }
+    if state.script_slot_full_notice {
+        status_items.push(text(
+            t,
+            "All 5 script slots are occupied",
+            TextSize::Caption,
+            TextTone::Danger,
+        ));
     }
     let code_head = head(
         t,
@@ -781,38 +836,43 @@ pub(super) fn view(
     .grow(1.0)
     .min_w(0);
 
-    let fault_tone = if faults > 0 { Tone::Danger } else { Tone::Ink };
-    let mut right = vec![
-        across(
-            t,
-            [
-                stat(t, "Runs", runs.to_string(), Tone::Ink).flex(1.0),
-                stat(t, "Faults", faults.to_string(), fault_tone).flex(1.0),
-            ],
-        ),
-        stat(t, "CPU", format!("{cpu_us:.1} µs"), Tone::Ink),
-        head(
+    let mut panes: Vec<El> = vec![center_pane];
+    if state.script_inspector_open {
+        let fault_tone = if faults > 0 { Tone::Danger } else { Tone::Ink };
+        let mut right = vec![
+            across(
+                t,
+                [
+                    stat(t, "Runs", runs.to_string(), Tone::Ink).flex(1.0),
+                    stat(t, "Faults", faults.to_string(), fault_tone).flex(1.0),
+                ],
+            ),
+            stat(t, "CPU", format!("{cpu_us:.1} µs"), Tone::Ink),
+            head(
+                t,
+                Plane::Sidebar,
+                text(t, "Console", TextSize::Caption, TextTone::Secondary),
+                row![],
+            ),
+        ];
+        if !diag_rows.is_empty() {
+            right.push(col(diag_rows).align(Align::Stretch));
+        }
+        right.push(head(
             t,
             Plane::Sidebar,
-            text(t, "Console", TextSize::Caption, TextTone::Secondary),
+            text(t, "Watch", TextSize::Caption, TextTone::Secondary),
             row![],
-        ),
-    ];
-    if !diag_rows.is_empty() {
-        right.push(col(diag_rows).align(Align::Stretch));
+        ));
+        if !watch_rows.is_empty() {
+            right.push(down(t, watch_rows));
+        }
+        let right_pane = region(t, Plane::Sidebar, down(t, right))
+            .w(CONTROL * 11.0)
+            .shrink(0)
+            .id(format!("ed-{part}-scr-inspector"));
+        panes.push(right_pane);
     }
-    right.push(head(
-        t,
-        Plane::Sidebar,
-        text(t, "Watch", TextSize::Caption, TextTone::Secondary),
-        row![],
-    ));
-    if !watch_rows.is_empty() {
-        right.push(down(t, watch_rows));
-    }
-    let right_pane = region(t, Plane::Sidebar, down(t, right))
-        .w(CONTROL * 9.0)
-        .shrink(0);
 
     let toolbar = head(
         t,
@@ -823,7 +883,8 @@ pub(super) fn view(
                 slot_seg.el(),
                 text(t, script_name, TextSize::Body, TextTone::Primary)
                     .tip(detected_lang.badge().to_owned()),
-                new_scr.el,
+                new_scr_el,
+                insert_btn.el.tip("Insert callback or API snippet"),
             ],
         )
         .align(Align::Center),
@@ -831,6 +892,7 @@ pub(super) fn view(
             t,
             [
                 lang_el,
+                insp_toggle.el.tip("Show or hide Watch & Console inspector"),
                 byp.el.tip("Run this script"),
                 revert.el,
                 compile.el,
@@ -839,32 +901,16 @@ pub(super) fn view(
         .align(Align::Center),
     );
 
-    region(
+    let base = region(
         t,
         Plane::Stage,
-        down(
-            t,
-            [
-                toolbar,
-                across(t, [left_pane, center_pane, right_pane]).min_h(body_h),
-            ],
-        ),
-    )
-}
-
-/// A list line that inserts a snippet, lit on `Plane::Control` under the pointer.
-fn insert_row(ui: &mut Ui, t: &Tokens, id: String, name: &str) -> (El, bool) {
-    let hit = activated(ui, &id);
-    let line = item(
-        t,
-        &id,
-        ui.hovered(&id),
-        None,
-        mono_text(t, name, Tone::Ink),
-        row![],
-    )
-    .control(A11y::new(format!("Insert {name}"), "button"));
-    (line, hit)
+        down(t, [toolbar, across(t, panes).min_h(body_h)]),
+    );
+    if let Some(menu_el) = insert_menu_opt {
+        stack([base, menu_el])
+    } else {
+        base
+    }
 }
 
 fn console_line(t: &Tokens, message: &str, tone: Tone) -> El {
@@ -942,10 +988,10 @@ mod tests {
             let px = bench.render(1.0);
             let line0 = bench.rect("ed-0-scr-0-line-0");
             let line1 = bench.rect("ed-0-scr-0-line-1");
-            let cb = bench.rect("ed-0-scr-0-cb-on_init");
+            let insp = bench.rect("ed-0-scr-inspector");
             let sel_px = pixel(&px, line0.x + 1.0, line0.y + line0.h * 0.5);
             let unsel_px = pixel(&px, line1.x + 1.0, line1.y + line1.h * 0.5);
-            let side_px = pixel(&px, cb.x + 1.0, cb.y + cb.h * 0.5);
+            let side_px = pixel(&px, insp.x + 1.0, insp.y + insp.h - 4.0);
             let control = Plane::Control.color(&t).to_srgb_rgba8();
             let well = Plane::Well.color(&t).to_srgb_rgba8();
             let sidebar = Plane::Sidebar.color(&t).to_srgb_rgba8();
@@ -959,7 +1005,7 @@ mod tests {
             );
             assert!(
                 close(side_px, sidebar),
-                "left sidebar row {side_px:?} != Sidebar {sidebar:?} at {size:?}"
+                "watch/console inspector {side_px:?} != Sidebar {sidebar:?} at {size:?}"
             );
         }
     }

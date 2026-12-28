@@ -23,7 +23,7 @@ use super::super::beside_thumb;
 use super::super::widgets::{WorkbenchUiState, emit_edit};
 use super::{
     KeyswitchInfo, MappingWaveLocal, build_aligned_piano, build_zone_waveform_plot,
-    drive_wave_handle_drag, sample_frames, sample_rate, short_sample_name, wave_window,
+    drive_wave_handle_drag, sample_frames, sample_rate, short_sample_name, wave_window_for,
     zone_row_input, zone_wave,
 };
 
@@ -475,12 +475,12 @@ pub(super) fn view(
 
     let plot_id = selected.map(|z| format!("ed-{part}-wave-plot-{}", z.index));
     let ruler_id = format!("ed-{part}-lanes-ruler");
-    // One view of time for every lane, moved on the ruler or on the open one.
+    // Independent Lanes viewport pan/zoom (preserved separately from Map sample bed!).
     let pan_zoom = PanZoom::timeline(PanSpan::UNIT).min_span(0.02);
     for id in plot_id.iter().chain([&ruler_id]) {
-        let _ = Cx::new(ui).run(id.as_str(), &pan_zoom, &mut state.wave_view);
+        let _ = Cx::new(ui).run(id.as_str(), &pan_zoom, &mut state.wave_view_lanes);
     }
-    let window = wave_window(state);
+    let window = wave_window_for(&state.wave_view_lanes);
 
     let width = ui
         .rect(format!("ed-{part}-lanes"))
@@ -556,6 +556,14 @@ pub(super) fn view(
         room,
     );
 
+    let ordered_zones: Vec<usize> = list
+        .rows
+        .iter()
+        .filter_map(|r| match r {
+            LaneRow::Zone(i) => zones.get(*i).map(|z| z.index),
+            LaneRow::Heading(_) => None,
+        })
+        .collect();
     let mut shown = Vec::new();
     let mut els = Vec::with_capacity(slice.rows.len() + 2);
     els.push(row([]).h(slice.above).shrink(0));
@@ -579,10 +587,19 @@ pub(super) fn view(
         };
         shown.push(z.index);
         let id = rows.id(z);
-        zone_row_input(ui, &id, z, (part_u8, grp), ctx_state_key, selection, local);
+        zone_row_input(
+            ui,
+            &id,
+            z,
+            (part_u8, grp),
+            &ordered_zones,
+            ctx_state_key,
+            selection,
+            state,
+        );
         let view = zone_view(z, window, list.seconds);
         if Some(at) != open {
-            let picked = local.selected_zones.contains(&z.index);
+            let picked = state.selected_zones.contains(&z.index);
             let key = hash_of((
                 (&z.sample_name, z.key_lo, z.key_hi, z.vel_lo, z.vel_hi),
                 (z.purged, picked, rows.prefix, rows.track.to_bits()),
@@ -664,6 +681,7 @@ pub(super) fn view(
         part_u8,
         grp,
         selection,
+        state,
         local,
         piano_h,
     );

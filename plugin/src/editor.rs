@@ -111,6 +111,20 @@ pub(crate) struct PartView {
         Option<(u64, usize)>,
         Option<Arc<kontra_protocol::edit::EditorSnapshot>>,
     ),
+    /// Lightweight live Perform projection (macros, playable key range, group
+    /// names, and keyswitch-backed articulations), available on initial load
+    /// without opening Edit.
+    perform: (
+        Option<(u64, usize)>,
+        Option<crate::PartArticulationState>,
+        Arc<kontra_host::state::PerformProjection>,
+    ),
+    /// Per-part audition velocity override (`0` = Played, `1..=127` = fixed).
+    velocity: u8,
+    /// Active playable articulation index after persisted order resolution.
+    articulation: usize,
+    /// Default playable articulation index after persisted order resolution.
+    default_articulation: usize,
     bank_program: Option<u8>,
     bank_programs: Arc<Vec<(u8, String)>>,
     cc_learn_armed: Option<(String, Option<usize>)>,
@@ -653,6 +667,8 @@ impl Snapshot {
         rack: &Rack,
         meters: kontra_host::rack::Meters,
         browser_generation: u64,
+        part_velocity: &HashMap<usize, (u64, u8)>,
+        part_articulations: &HashMap<usize, crate::PartArticulationState>,
     ) -> RackExtract {
         let rescanned = prev.libraries.0 != browser_generation;
         let level = |slot: usize| {
@@ -768,7 +784,37 @@ impl Snapshot {
                     }
                     _ => ((editor_key, rack.editor_snapshot(slot).map(Arc::new)), true),
                 };
-                editor_changed |= ed_changed;
+                let velocity = part_velocity
+                    .get(&slot)
+                    .copied()
+                    .filter(|&(g, _)| g == generation)
+                    .map_or(0, |(_, v)| v);
+                let art_state = part_articulations
+                    .get(&slot)
+                    .filter(|s| s.generation == generation)
+                    .cloned();
+                let (perform, articulation, default_articulation, perf_changed) = match same {
+                    Some(v) if v.perform.0 == editor_key && v.perform.1 == art_state => (
+                        v.perform.clone(),
+                        v.articulation,
+                        v.default_articulation,
+                        false,
+                    ),
+                    _ => {
+                        let mut proj = rack.perform_projection(slot).unwrap_or_default();
+                        let (ordered, active_idx, default_idx) =
+                            crate::resolve_articulations(&proj, art_state.as_ref());
+                        proj.articulations = ordered;
+                        proj.default_articulation = default_idx;
+                        (
+                            (editor_key, art_state, Arc::new(proj)),
+                            active_idx,
+                            default_idx,
+                            true,
+                        )
+                    }
+                };
+                editor_changed |= ed_changed || perf_changed;
                 Some((
                     PartView {
                         slot,
@@ -801,6 +847,10 @@ impl Snapshot {
                         script_issues,
                         health_summary,
                         editor,
+                        perform,
+                        velocity,
+                        articulation,
+                        default_articulation,
                         bank_program: rack.bank(slot).map(|b| b.active),
                         bank_programs: Arc::new(
                             rack.bank(slot)
@@ -927,7 +977,16 @@ impl Snapshot {
         browser: &Browser,
         report: Vec<String>,
     ) -> bool {
-        let mut extract = Self::extract(self, rack, meters, browser.generation);
+        let empty_vel = HashMap::new();
+        let empty_art = HashMap::new();
+        let mut extract = Self::extract(
+            self,
+            rack,
+            meters,
+            browser.generation,
+            &empty_vel,
+            &empty_art,
+        );
         Self::resolve_part_libraries_readonly(&mut extract, browser);
         let browser_extract = BrowserExtract::from_browser(self, browser);
         self.apply_extract(extract, browser_extract, report)
@@ -975,6 +1034,20 @@ impl Snapshot {
                 p.mixer.0,
             )
                 .hash(&mut h);
+            (
+                p.perform.0,
+                p.velocity,
+                p.articulation,
+                p.default_articulation,
+                p.perform.2.articulations.len(),
+                p.perform.2.macros.len(),
+                p.perform.2.key_range,
+                p.perform.2.zone_count,
+            )
+                .hash(&mut h);
+            if let Some(st) = &p.perform.1 {
+                (st.active, st.default_key, &st.order).hash(&mut h);
+            }
             (p.script_issues.as_ref(), p.health_summary.as_deref()).hash(&mut h);
             (
                 p.diag_count,
@@ -1041,8 +1114,12 @@ impl Snapshot {
         wake: Option<&Arc<dyn Fn() + Send + Sync>>,
     ) -> bool {
         let snap_hash = self.shown_hash();
+        let ws_needs_editor = matches!(
+            app.view.selection.workspace,
+            app::Workspace::Edit | app::Workspace::Mix | app::Workspace::Health
+        );
         let needs_editor_hydrate = app.parts.iter().enumerate().any(|(i, part)| {
-            part.tab == app::PartTab::Editor
+            (part.tab == app::PartTab::Editor || ws_needs_editor)
                 && part.editor.is_none()
                 && self.parts.get(i).is_some_and(|pv| pv.editor.1.is_some())
         });
@@ -1161,7 +1238,7 @@ impl Snapshot {
                 _ => p.mixer.1.as_ref().clone(),
             };
             let editor_now = (p.generation, p.editor.0);
-            let editor = if tab == app::PartTab::Editor {
+            let editor = if tab == app::PartTab::Editor || ws_needs_editor {
                 match old.as_mut() {
                     Some(old)
                         if prev_editors.get(&p.slot) == Some(&editor_now)
@@ -1259,7 +1336,23 @@ impl Snapshot {
                     p.note_length,
                 )
             };
+            let proj = &p.perform.2;
+            let velocity = match &old {
+                Some(old) if held => old.velocity,
+                _ => p.velocity,
+            };
+            let art_len = proj.articulations.len();
+            let articulation = match &old {
+                Some(old) if held => old.articulation.min(art_len.saturating_sub(1)),
+                _ => p.articulation.min(art_len.saturating_sub(1)),
+            };
+            let default_articulation = match &old {
+                Some(old) if held => old.default_articulation.min(art_len.saturating_sub(1)),
+                _ => p.default_articulation.min(art_len.saturating_sub(1)),
+            };
             Part {
+                slot: p.slot,
+                generation: p.generation,
                 face,
                 name: p.name.clone(),
                 library: p.library.clone(),
@@ -1272,6 +1365,7 @@ impl Snapshot {
                 modified: p.modified,
                 channel,
                 output,
+                velocity,
                 volume: own(|o| o.volume, f64::from(linear_to_db(p.mix.gain))),
                 pan: own(|o| o.pan, f64::from(p.mix.pan)),
                 tune: own(|o| o.tune, f64::from(p.tune)),
@@ -1280,6 +1374,14 @@ impl Snapshot {
                 mute,
                 note_length,
                 keys: p.keys.1.as_ref().clone(),
+                groups: proj.group_names.clone(),
+                articulations: proj.articulations.clone(),
+                articulations_playable: proj.articulations_playable,
+                articulation,
+                default_articulation,
+                macros: proj.macros.clone(),
+                key_range: proj.key_range,
+                zone_count: proj.zone_count,
                 needs: p.needs.as_ref().clone(),
                 open,
                 tab,
@@ -1298,6 +1400,11 @@ impl Snapshot {
             }
         });
         app.parts = parts.collect();
+        app.midi_thru_supported = crate::MIDI_OUTPUT_SUPPORTED;
+        if !crate::MIDI_OUTPUT_SUPPORTED {
+            app.midi_thru = false;
+        }
+        app.view.selection.reconcile(&app.parts);
         // What the picture workers decoded since the last frame.
         for face in app.parts.iter_mut().filter_map(|p| p.face.as_mut()) {
             face.pictures.poll();
@@ -2128,9 +2235,14 @@ fn part_of(action: &Action) -> Option<usize> {
         | Action::Tune(n, _)
         | Action::Channel(n, _)
         | Action::Output(n, _)
+        | Action::Velocity(n, _)
         | Action::Solo(n, _)
         | Action::Mute(n, _)
         | Action::NoteLength(n, _)
+        | Action::Duplicate(n)
+        | Action::Articulation(n, _)
+        | Action::DefaultArticulation(n, _)
+        | Action::MoveArticulation { part: n, .. }
         | Action::BankProgram { part: n, .. }
         | Action::CcLearnArm { part: n, .. }
         | Action::CcUnlearn { part: n, .. }
@@ -2503,6 +2615,7 @@ impl KontraView {
         bounds.set_user_scale_override(Some(pct as f32 / 100.));
         let mut kept = Kept::take(params);
         kept.app.surfaces = app::Surfaces::Host { over: false };
+        kept.app.midi_thru_supported = crate::MIDI_OUTPUT_SUPPORTED;
         let surfaces = ShellWindows::new(crate::NAME, wins, ShellHost::PLUGIN, Dialog::default());
         // The scale goes through the host, from KONTRA's own row.
         surfaces.shell().settings.common.ui_scale_choices.clear();
@@ -2710,20 +2823,12 @@ impl morf::host::View for KontraView {
                     }
                 }
                 EditorCommand::Undo if !self.surfaces.covers() && !self.confirm_close => {
-                    if let Some(idx) = self.kept.app.parts.iter().position(|part| {
-                        part.open
-                            && part.tab == app::PartTab::Editor
-                            && part.editor.as_ref().is_some_and(|ed| ed.can_undo)
-                    }) {
+                    if let Some(idx) = active_edit_shortcut_target(&self.kept.app, false) {
                         shortcut_actions.push(Action::Undo(idx));
                     }
                 }
                 EditorCommand::Redo if !self.surfaces.covers() && !self.confirm_close => {
-                    if let Some(idx) = self.kept.app.parts.iter().position(|part| {
-                        part.open
-                            && part.tab == app::PartTab::Editor
-                            && part.editor.as_ref().is_some_and(|ed| ed.can_redo)
-                    }) {
+                    if let Some(idx) = active_edit_shortcut_target(&self.kept.app, true) {
                         shortcut_actions.push(Action::Redo(idx));
                     }
                 }
@@ -2837,7 +2942,40 @@ impl morf::host::View for KontraView {
         if let Some(midi_path) = exported_midi {
             ui.drag_files([midi_path]);
         }
-        crate::look::parts(app, &slots, &mut self.waiting);
+        let restored_parts = crate::look::parts(app, &slots, &mut self.waiting);
+        let restored_any = !restored_parts.is_empty();
+        for w in restored_parts {
+            let Some(&(_, generation)) = slot_gens.iter().find(|&&(s, _)| s == w.part) else {
+                continue;
+            };
+            if w.velocity > 0 {
+                crate::lock(&p.shared.part_velocity)
+                    .insert(w.part, (generation, w.velocity.min(127)));
+            }
+            if w.default_articulation.is_some() || !w.articulation_order.is_empty() {
+                crate::lock(&p.shared.part_articulations).insert(
+                    w.part,
+                    crate::PartArticulationState {
+                        generation,
+                        active: w.default_articulation,
+                        default_key: w.default_articulation,
+                        order: w.articulation_order,
+                    },
+                );
+            }
+        }
+        if restored_any {
+            if !self.look.display_order.is_empty() {
+                app.view
+                    .selection
+                    .display_order
+                    .clone_from(&self.look.display_order);
+            }
+            if let Some(slot) = self.look.active_slot {
+                let _ = app.view.selection.select_slot(&app.parts, slot);
+            }
+        }
+        app.view.selection.reconcile(&app.parts);
         app.master = f64::from(p.volume.value());
         app.bpm_editable = p.shared.standalone.load(Ordering::Relaxed);
         app.bpm = f64::from(if app.bpm_editable {
@@ -2862,18 +3000,22 @@ impl morf::host::View for KontraView {
         let response = crate::frames::time("view", || kontra_ui::app::view(ui, app));
         app.view.files = None;
         app.view.pointer = None;
-        // Enable detailed 12-stage audio profiling only while the Report tab is open
+        // Enable detailed 12-stage audio profiling only while the Health/Report surface is open
         // (preserving KONTRA_PERF_AUDIT=1 override in Tick::run).
-        let report_open = app.view.tab == app::Tab::Report;
+        let report_open = app.view.selection.workspace == app::Workspace::Health
+            || app.view.tab == app::Tab::Report;
         if p.shared.report_open.swap(report_open, Ordering::AcqRel) != report_open {
             p.shared.wake_tick();
         }
-        // Enable `Command::ReadEdit` snapshots only while at least one part's Edit tab is open.
-        let edit_open = app.view.tab == app::Tab::Rack
-            && app
-                .parts
-                .iter()
-                .any(|part| part.tab == app::PartTab::Editor);
+        // Enable `Command::ReadEdit` snapshots while Edit, Mix (FX inspector), Health (part readings),
+        // or a part's Edit tab is open.
+        let edit_open = matches!(
+            app.view.selection.workspace,
+            app::Workspace::Edit | app::Workspace::Mix | app::Workspace::Health
+        ) || app
+            .parts
+            .iter()
+            .any(|part| part.tab == app::PartTab::Editor && part.open);
         if p.shared.edit_open.swap(edit_open, Ordering::AcqRel) != edit_open {
             p.shared.wake_tick();
         }
@@ -2897,7 +3039,7 @@ impl morf::host::View for KontraView {
                 p.shared.wake_tick();
             }
         };
-        let row = |n: usize| slots.get(n).copied();
+        let row_target = |n: usize| slot_gens.get(n).copied();
         for action in all_actions {
             let asked = match &action {
                 Action::Load {
@@ -2921,7 +3063,7 @@ impl morf::host::View for KontraView {
                 self.target = t;
                 p.shared.wake_editor();
             }
-            if let Some(event) = played(&action) {
+            if let Some(event) = played_for_app(&action, app) {
                 let gen_now = p.shared.player_gen.load(Ordering::Acquire);
                 if (self.player.is_none() || self.player_gen != gen_now)
                     && let Ok(guard) = p.shared.player.try_lock()
@@ -2930,7 +3072,21 @@ impl morf::host::View for KontraView {
                     self.player_gen = gen_now;
                 }
                 if let Some(player) = self.player.as_ref() {
-                    player.play(event);
+                    let target_slot = match action {
+                        Action::PartNote { part, .. } => row_target(part).map(|(slot, _)| slot),
+                        Action::Note(..) | Action::Pitch(_) | Action::Modulation(_) => app
+                            .view
+                            .selection
+                            .active_index(&app.parts)
+                            .and_then(row_target)
+                            .map(|(slot, _)| slot),
+                        _ => None,
+                    };
+                    if let Some(slot) = target_slot {
+                        player.play_part(slot, event);
+                    } else {
+                        player.play(event);
+                    }
                 }
                 continue;
             }
@@ -2995,12 +3151,18 @@ impl morf::host::View for KontraView {
                     preset,
                     into,
                 } => {
-                    let into = into.and_then(row);
-                    p.shared.request(Request::Browse(Action::Load {
-                        library,
-                        preset,
-                        into,
-                    }));
+                    let target = into.and_then(row_target);
+                    if into.is_some() && target.is_none() {
+                        continue;
+                    }
+                    p.shared.request_targeted(
+                        Request::Browse(Action::Load {
+                            library,
+                            preset,
+                            into: target.map(|(s, _)| s),
+                        }),
+                        target.map(|(_, g)| g),
+                    );
                 }
                 a @ (Action::Star(..)
                 | Action::StarPreset(..)
@@ -3015,45 +3177,57 @@ impl morf::host::View for KontraView {
                 | Action::Theme(_)
                 | Action::Picked(_)) => p.shared.request(Request::Browse(a)),
                 Action::Edit { part, tx_id, op } => {
-                    if let Some(part) = row(part) {
-                        p.shared.request(Request::Edit { part, tx_id, op });
+                    if let Some((part, generation)) = row_target(part) {
+                        p.shared
+                            .request_targeted(Request::Edit { part, tx_id, op }, Some(generation));
                     }
                 }
                 Action::Undo(part) => {
-                    if let Some(part) = row(part) {
-                        p.shared.request(Request::UndoEdit(part));
+                    if let Some((part, generation)) = row_target(part) {
+                        p.shared
+                            .request_targeted(Request::UndoEdit(part), Some(generation));
                     }
                 }
                 Action::Redo(part) => {
-                    if let Some(part) = row(part) {
-                        p.shared.request(Request::RedoEdit(part));
+                    if let Some((part, generation)) = row_target(part) {
+                        p.shared
+                            .request_targeted(Request::RedoEdit(part), Some(generation));
                     }
                 }
                 Action::ToggleAB(part) => {
-                    if let Some(part) = row(part) {
-                        p.shared.request(Request::ToggleAb(part));
+                    if let Some((part, generation)) = row_target(part) {
+                        p.shared
+                            .request_targeted(Request::ToggleAb(part), Some(generation));
                     }
                 }
                 Action::SaveDelta(part) => {
-                    if let Some(part) = row(part) {
-                        p.shared.request(Request::SaveDelta(part));
+                    if let Some((part, generation)) = row_target(part) {
+                        p.shared
+                            .request_targeted(Request::SaveDelta(part), Some(generation));
                     }
                 }
                 Action::Switch { part, preset } => {
-                    if let Some(part) = row(part) {
-                        p.shared
-                            .request(Request::Browse(Action::Switch { part, preset }));
+                    if let Some((part, generation)) = row_target(part) {
+                        p.shared.request_targeted(
+                            Request::Browse(Action::Switch { part, preset }),
+                            Some(generation),
+                        );
                     }
                 }
                 Action::Step { part, by } => {
-                    if let Some(part) = row(part) {
-                        p.shared.request(Request::Browse(Action::Step { part, by }));
+                    if let Some((part, generation)) = row_target(part) {
+                        p.shared.request_targeted(
+                            Request::Browse(Action::Step { part, by }),
+                            Some(generation),
+                        );
                     }
                 }
                 Action::Preset { part, edit } => {
-                    if let Some(part) = row(part) {
-                        p.shared
-                            .request(Request::Browse(Action::Preset { part, edit }));
+                    if let Some((part, generation)) = row_target(part) {
+                        p.shared.request_targeted(
+                            Request::Browse(Action::Preset { part, edit }),
+                            Some(generation),
+                        );
                     }
                 }
                 Action::Replace {
@@ -3061,16 +3235,28 @@ impl morf::host::View for KontraView {
                     library,
                     preset,
                 } => {
-                    if let Some(part) = row(part) {
-                        p.shared.request(Request::Browse(Action::Replace {
-                            part,
-                            library,
-                            preset,
-                        }));
+                    if let Some((part, generation)) = row_target(part) {
+                        p.shared.request_targeted(
+                            Request::Browse(Action::Replace {
+                                part,
+                                library,
+                                preset,
+                            }),
+                            Some(generation),
+                        );
                     }
                 }
                 action => {
-                    let slot = part_of(&action).and_then(row);
+                    if matches!(action, Action::MidiThru(_)) && !crate::MIDI_OUTPUT_SUPPORTED {
+                        app.midi_thru = false;
+                    }
+                    let part_idx = part_of(&action);
+                    let target = part_idx.and_then(row_target);
+                    if part_idx.is_some() && target.is_none() {
+                        continue;
+                    }
+                    let slot = target.map(|(s, _)| s);
+                    let expected_gen = target.map(|(_, g)| g);
                     // A panel control moved: its host macro records the move,
                     // taking the next free one the first time.
                     let mut widget_name = String::new();
@@ -3128,22 +3314,20 @@ impl morf::host::View for KontraView {
                             | Action::ConsoleFxParam { .. }
                     );
                     let noted = slot.map(|s| (s, action.clone()));
-                    let seq = p.shared.request_ui_with_widget_name(
+                    let seq = p.shared.request_ui_targeted(
                         Edit {
                             slot,
                             action,
                             seq: 0,
                         },
+                        expected_gen,
                         widget_name,
                     );
                     if is_console {
                         mine.console_sent = mine.console_sent.max(seq);
                     }
                     if let Some((slot, action)) = noted {
-                        let generation = slot_gens
-                            .iter()
-                            .find(|&&(s, _)| s == slot)
-                            .map_or(0, |&(_, g)| g);
+                        let generation = expected_gen.unwrap_or(0);
                         let audio_epoch = p.shared.audio_epoch.load(Ordering::Acquire);
                         mine.note(slot, generation, seq, audio_epoch, &action);
                     }
@@ -3628,7 +3812,88 @@ fn reveal_path_async(params: &Arc<KontraParams>, path: String) {
 /// never ends a key the editor holds, nor the other way round.
 const EDITOR_PORT: u8 = 255;
 
+/// Resolves the validated active part for global Undo/Redo keyboard shortcuts.
+/// Never falls back to the first open part when another part is active.
+fn active_edit_shortcut_target(app: &App, redo: bool) -> Option<usize> {
+    let idx = app.view.selection.active_index(&app.parts)?;
+    let part = app.parts.get(idx)?;
+    let in_edit =
+        app.view.selection.workspace == app::Workspace::Edit || part.tab == app::PartTab::Editor;
+    if !in_edit {
+        return None;
+    }
+    let ed = part.editor.as_ref()?;
+    let allowed = if redo { ed.can_redo } else { ed.can_undo };
+    allowed.then_some(idx)
+}
+
+/// What the editor's keyboard and wheels play, applying the receiving/active
+/// part's MIDI channel and fixed velocity override (`0` = Played, `1..=127` = fixed).
+pub(crate) fn played_for_app(action: &Action, app: &App) -> Option<Event> {
+    let part = match *action {
+        Action::PartNote { part, .. } => app.parts.get(part),
+        Action::Note(..) | Action::Pitch(_) | Action::Modulation(_) => app
+            .view
+            .selection
+            .active_index(&app.parts)
+            .and_then(|idx| app.parts.get(idx)),
+        _ => return None,
+    };
+    let channel = part
+        .map(|p| p.channel)
+        .filter(|&ch| (1..=16).contains(&ch))
+        .map_or(0, |ch| ch - 1);
+    let fixed_velocity = part.map(|p| p.velocity).filter(|&v| v > 0);
+    let resolve_vel = |played: u8| fixed_velocity.unwrap_or(played).clamp(1, 127);
+    let note_on = |key: u8, vel: u8| Event::NoteOn {
+        note: HostNote {
+            port: EDITOR_PORT,
+            channel,
+            key,
+            id: -1,
+            clap: false,
+        },
+        velocity: f64::from(resolve_vel(vel)) / 127.0,
+        tune: 0.0,
+    };
+    let note_off = |key: u8| {
+        Event::NoteOff(HostPattern {
+            port: i32::from(EDITOR_PORT),
+            channel: i32::from(channel),
+            key: i32::from(key),
+            id: -1,
+            clap: false,
+        })
+    };
+    Some(match *action {
+        Action::Note(key, true) => note_on(key, 100),
+        Action::Note(key, false) | Action::PartNote { key, on: false, .. } => note_off(key),
+        Action::PartNote {
+            key,
+            velocity,
+            on: true,
+            ..
+        } => note_on(key, velocity),
+        Action::Pitch(x) => {
+            let x = x.clamp(-1.0, 1.0);
+            let bend = (8192.0 + x * if x < 0.0 { 8192.0 } else { 8191.0 }).round() as u16;
+            Event::midi1(
+                0xE0 | (channel & 0x0F),
+                (bend & 127) as u8,
+                (bend >> 7) as u8,
+            )
+        }
+        Action::Modulation(x) => Event::midi1(
+            0xB0 | (channel & 0x0F),
+            1,
+            (x.clamp(0.0, 1.0) * 127.0).round() as u8,
+        ),
+        _ => return None,
+    })
+}
+
 /// What the editor's keyboard and wheels play, on channel 1 of every part.
+#[cfg(test)]
 pub(crate) fn played(action: &Action) -> Option<Event> {
     let note_on = |key: u8, vel: u8| Event::NoteOn {
         note: HostNote {
@@ -3782,6 +4047,10 @@ mod tests {
             bank_programs: Default::default(),
             cc_learn_armed: None,
             cc_bindings: Arc::new(Vec::new()),
+            perform: Default::default(),
+            velocity: 0,
+            articulation: 0,
+            default_articulation: 0,
         });
         snap.fill(&mut kept.app, &mut kept.shown, &kept.mine);
         assert!(kept.app.parts.first().is_some_and(|p| p.face.is_some()));
@@ -3861,6 +4130,10 @@ mod tests {
             bank_programs: Default::default(),
             cc_learn_armed: None,
             cc_bindings: Arc::new(Vec::new()),
+            perform: Default::default(),
+            velocity: 0,
+            articulation: 0,
+            default_articulation: 0,
         });
         snap.fill(&mut kept.app, &mut kept.shown, &kept.mine);
         assert!(
@@ -3972,6 +4245,10 @@ mod tests {
             bank_programs: Arc::default(),
             cc_learn_armed: None,
             cc_bindings: Arc::default(),
+            perform: Default::default(),
+            velocity: 0,
+            articulation: 0,
+            default_articulation: 0,
         };
         let mut view = Snapshot {
             parts: vec![part(1.)],
@@ -4043,6 +4320,10 @@ mod tests {
             bank_programs: Arc::default(),
             cc_learn_armed: None,
             cc_bindings: Arc::default(),
+            perform: Default::default(),
+            velocity: 0,
+            articulation: 0,
+            default_articulation: 0,
         }]
     }
 
@@ -4326,6 +4607,10 @@ mod tests {
                 bank_programs: Arc::default(),
                 cc_learn_armed: None,
                 cc_bindings: Arc::default(),
+                perform: Default::default(),
+                velocity: 0,
+                articulation: 0,
+                default_articulation: 0,
             }
         };
         let mut snap = Snapshot {
@@ -4758,6 +5043,10 @@ mod tests {
                 bank_programs: Arc::default(),
                 cc_learn_armed: None,
                 cc_bindings: Arc::default(),
+                perform: Default::default(),
+                velocity: 0,
+                articulation: 0,
+                default_articulation: 0,
             }],
             report: Arc::new(vec!["line 1".into()]),
             snapshot_seq: 1,
@@ -5276,6 +5565,10 @@ mod tests {
             bank_programs: Arc::default(),
             cc_learn_armed: None,
             cc_bindings: Arc::default(),
+            perform: Default::default(),
+            velocity: 0,
+            articulation: 0,
+            default_articulation: 0,
         };
 
         // Append 70 value-only incremental patches (exceeding MAX_SNAPSHOT_PATCHES = 64).
@@ -5998,6 +6291,289 @@ mod tests {
                 < 1e-4,
             "restored engine instrument_tune_semitones must match SavedPart::tune"
         );
+    }
+
+    #[test]
+    fn active_edit_shortcut_target_never_falls_back_to_first_open_part() {
+        let mut ed_a = kontra_protocol::edit::EditorSnapshot::default();
+        ed_a.can_undo = true;
+        ed_a.can_redo = true;
+        let mut ed_b = kontra_protocol::edit::EditorSnapshot::default();
+        ed_b.can_undo = false;
+        ed_b.can_redo = true;
+
+        let mut app = App {
+            parts: vec![
+                app::Part {
+                    slot: 0,
+                    generation: 1,
+                    open: true,
+                    tab: app::PartTab::Editor,
+                    editor: Some(ed_a),
+                    ..app::Part::default()
+                },
+                app::Part {
+                    slot: 1,
+                    generation: 2,
+                    open: true,
+                    tab: app::PartTab::Editor,
+                    editor: Some(ed_b),
+                    ..app::Part::default()
+                },
+            ],
+            ..App::default()
+        };
+        app.view.selection.workspace = app::Workspace::Edit;
+        app.view.selection.select_slot(&app.parts, 1);
+
+        // Active part B cannot undo -> Ctrl+Z MUST be a no-op (never steal part A!).
+        assert_eq!(active_edit_shortcut_target(&app, false), None);
+        // Active part B can redo -> Ctrl+Shift+Z targets part B (index 1).
+        assert_eq!(active_edit_shortcut_target(&app, true), Some(1));
+        // Switching back to Perform without part tab in Editor disables Edit undo/redo.
+        app.view.selection.workspace = app::Workspace::Perform;
+        app.parts[1].tab = app::PartTab::Interface;
+        assert_eq!(active_edit_shortcut_target(&app, true), None);
+    }
+
+    #[test]
+    fn stale_generation_and_perform_projection_without_edit_open() {
+        let store =
+            kontra_host::rack::Store::new(kontra_host::rack::StoreConfig::DEFAULT).expect("store");
+        let (mut rack, mut audio) = Rack::new(48_000, store, 256);
+        rack.create_empty_instrument(0, "LivePad")
+            .expect("create instrument");
+        let _ = rack.apply_editor_op(
+            0,
+            1,
+            kontra_protocol::edit::EditOp::AddMacro {
+                name: "Brightness".into(),
+                default_value: 0.65,
+            },
+        );
+        audio.process(64, &[]);
+        rack.tick();
+
+        // Keep edit_open = false: Perform projection must still expose live macros and counts!
+        rack.set_edit_open(false);
+        let gen0 = rack.part_generation(0).expect("generation 0");
+        let browser = Browser::open(None, None);
+        let mut snap = Snapshot::default();
+        snap.refresh(&rack, &browser, Vec::new());
+
+        let (mut app, mut shown, mine) = (App::default(), Shown::default(), Mine::default());
+        snap.fill(&mut app, &mut shown, &mine);
+        assert_eq!(app.parts.len(), 1);
+        assert_eq!(app.parts[0].slot, 0);
+        assert_eq!(app.parts[0].generation, gen0);
+        assert!(
+            app.parts[0].editor.is_none(),
+            "Edit snapshot should not be hydrated in Perform"
+        );
+        assert_eq!(
+            app.parts[0].macros.len(),
+            1,
+            "live macro projected without Edit"
+        );
+        assert_eq!(app.parts[0].macros[0].name, "Brightness");
+        assert!((app.parts[0].macros[0].value - 0.65).abs() < 1e-4);
+
+        // Stale generation check: replacing slot 0 invalidates queued commands for gen0.
+        let params = Arc::new(KontraParams::new());
+        params.shared.request_targeted(
+            crate::Request::Ui(Edit {
+                slot: Some(0),
+                action: Action::Mute(0, true),
+                seq: 0,
+            }),
+            Some(gen0),
+        );
+        rack.remove(0);
+        rack.create_empty_instrument(0, "Replacement")
+            .expect("replace instrument");
+        let gen1 = rack.part_generation(0).expect("generation 1");
+        assert_ne!(gen0, gen1);
+        assert!(
+            crate::is_stale_generation(
+                &rack,
+                &crate::Request::Ui(Edit {
+                    slot: Some(0),
+                    action: Action::Mute(0, true),
+                    seq: 0,
+                }),
+                Some(gen0),
+            ),
+            "command stamped with old generation must be rejected"
+        );
+    }
+
+    #[test]
+    fn native_ui_actions_duplicate_velocity_midi_thru_and_articulations() {
+        let store =
+            kontra_host::rack::Store::new(kontra_host::rack::StoreConfig::DEFAULT).expect("store");
+        let (mut rack, mut audio) = Rack::new(48_000, store, 256);
+        rack.create_empty_instrument(0, "Lead")
+            .expect("create instrument");
+        audio.process(64, &[]);
+        rack.tick();
+
+        let params = Arc::new(KontraParams::new());
+        let mut report = Vec::new();
+
+        // 1. Velocity override persists across snapshot refresh and changes played NoteOn velocity.
+        crate::dispatch_native_ui_action(
+            &params,
+            &mut rack,
+            Edit {
+                slot: Some(0),
+                action: Action::Velocity(0, 64),
+                seq: 1,
+            },
+            &mut report,
+        );
+        let browser = Browser::open(None, None);
+        let mut snap = Snapshot::default();
+        let vel_map = crate::lock(&params.shared.part_velocity).clone();
+        let art_map = crate::lock(&params.shared.part_articulations).clone();
+        let mut ext = Snapshot::extract(
+            &snap,
+            &rack,
+            rack.meters(),
+            browser.generation,
+            &vel_map,
+            &art_map,
+        );
+        Snapshot::resolve_part_libraries_readonly(&mut ext, &browser);
+        let be = BrowserExtract::from_browser(&snap, &browser);
+        snap.apply_extract(ext, be, Vec::new());
+
+        let (mut app, mut shown, mine) = (App::default(), Shown::default(), Mine::default());
+        snap.fill(&mut app, &mut shown, &mine);
+        assert_eq!(app.parts[0].velocity, 64);
+        let ev64 = played_for_app(&Action::Note(60, true), &app).expect("note on");
+        let v64 = match ev64 {
+            Event::NoteOn { velocity, .. } => velocity,
+            other => panic!("expected NoteOn, got {other:?}"),
+        };
+        assert!((v64 - (64.0 / 127.0)).abs() < 1e-5, "fixed vel 64: {v64}");
+
+        crate::dispatch_native_ui_action(
+            &params,
+            &mut rack,
+            Edit {
+                slot: Some(0),
+                action: Action::Velocity(0, 127),
+                seq: 2,
+            },
+            &mut report,
+        );
+        let vel_map = crate::lock(&params.shared.part_velocity).clone();
+        let mut ext = Snapshot::extract(
+            &snap,
+            &rack,
+            rack.meters(),
+            browser.generation,
+            &vel_map,
+            &art_map,
+        );
+        Snapshot::resolve_part_libraries_readonly(&mut ext, &browser);
+        let be = BrowserExtract::from_browser(&snap, &browser);
+        snap.apply_extract(ext, be, Vec::new());
+        snap.fill(&mut app, &mut shown, &mine);
+        assert_eq!(app.parts[0].velocity, 127);
+        let v127 = match played_for_app(&Action::Note(60, true), &app).expect("note on") {
+            Event::NoteOn { velocity, .. } => velocity,
+            other => panic!("expected NoteOn, got {other:?}"),
+        };
+        assert!((v127 - 1.0).abs() < 1e-5, "fixed vel 127: {v127}");
+
+        // 2. Duplicate creates an independent part in the next free slot.
+        crate::dispatch_native_ui_action(
+            &params,
+            &mut rack,
+            Edit {
+                slot: Some(0),
+                action: Action::Duplicate(0),
+                seq: 3,
+            },
+            &mut report,
+        );
+        audio.process(64, &[]);
+        rack.tick();
+        assert!(rack.parts()[0].is_some() && rack.parts()[1].is_some());
+        // Mutating original's velocity does not mutate the duplicate.
+        crate::dispatch_native_ui_action(
+            &params,
+            &mut rack,
+            Edit {
+                slot: Some(0),
+                action: Action::Velocity(0, 40),
+                seq: 4,
+            },
+            &mut report,
+        );
+        let vmap = crate::lock(&params.shared.part_velocity);
+        assert_eq!(vmap.get(&0).map(|&(_, v)| v), Some(40));
+        assert_eq!(vmap.get(&1).map(|&(_, v)| v), Some(127));
+        drop(vmap);
+
+        // 3. MIDI Thru is honestly rejected when plugin build has midi_output = false.
+        report.clear();
+        crate::dispatch_native_ui_action(
+            &params,
+            &mut rack,
+            Edit {
+                slot: None,
+                action: Action::MidiThru(true),
+                seq: 5,
+            },
+            &mut report,
+        );
+        assert!(!params.shared.midi_thru.load(Ordering::Acquire));
+        assert!(
+            report.iter().any(|m| m.contains("MIDI Thru")),
+            "expected honest capability report: {report:?}"
+        );
+
+        // 4. Articulation resolution: playable keyswitches reorder & resolve defaults;
+        //    filter-only projections stay non-editable.
+        let playable_proj = kontra_host::state::PerformProjection {
+            articulations: vec![
+                ("Legato".into(), Some(24)),
+                ("Staccato".into(), Some(25)),
+                ("Pizz".into(), Some(26)),
+            ],
+            articulations_playable: true,
+            default_articulation: 0,
+            ..Default::default()
+        };
+        let state = crate::PartArticulationState {
+            generation: 1,
+            active: Some(26),
+            default_key: Some(25),
+            order: vec![26, 24, 25],
+        };
+        let (ordered, active, default) = crate::resolve_articulations(&playable_proj, Some(&state));
+        assert_eq!(
+            ordered,
+            vec![
+                ("Pizz".into(), Some(26)),
+                ("Legato".into(), Some(24)),
+                ("Staccato".into(), Some(25)),
+            ]
+        );
+        assert_eq!(active, 0);
+        assert_eq!(default, 2);
+
+        let filter_only = kontra_host::state::PerformProjection {
+            articulations: vec![("Group A".into(), None), ("Group B".into(), None)],
+            articulations_playable: false,
+            default_articulation: 0,
+            ..Default::default()
+        };
+        let (f_ord, f_act, f_def) = crate::resolve_articulations(&filter_only, Some(&state));
+        assert_eq!(f_ord, filter_only.articulations);
+        assert_eq!((f_act, f_def), (0, 0));
     }
 
     moose_morf::ui_contract!(|| {
