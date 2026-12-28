@@ -266,6 +266,17 @@ impl Engine {
 
     fn play_note(&mut self, key: i32, velocity: i32, offset: i32, duration: i32) -> i32 {
         let parent = self.running.event();
+        let parent_up = parent
+            .and_then(|p| self.notes.get(p))
+            .is_some_and(|n| n.released);
+        let in_release = self.running.is(Kind::Release);
+        // A `-1` note started after its parent's key is already up (e.g. from
+        // a wait in `on note`) has nothing left to end it, so it is refused,
+        // as Kontakt does (play_note returns 0). A release callback is exempt.
+        if duration == -1 && parent_up && !in_release {
+            self.stats.notes_refused += 1;
+            return 0;
+        }
         let key = key.clamp(0, 127) as u8;
         let host = parent.and_then(|p| self.notes.get(p)).map_or(
             HostNote {
@@ -288,10 +299,7 @@ impl Engine {
         note.offset = offset.max(0) as u32;
         // -1 ends with the note that started the callback; 0 plays the whole
         // sample; a positive duration is a note-off after that long.
-        let ending = self.running.is(Kind::Release)
-            || parent
-                .and_then(|p| self.notes.get(p))
-                .is_some_and(|n| n.released);
+        let ending = in_release || parent_up;
         note.releases = match (ending, duration > 0) {
             (false, _) => Releases::OnRelease,
             (true, false) => Releases::AtStart,

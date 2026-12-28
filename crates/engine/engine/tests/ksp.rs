@@ -378,6 +378,31 @@ end on
             "ignore_event + play_note must sound: {r_play}"
         );
     }
+
+    /// `play_note(.., -1)` from `on note` after a wait, once the parent key is
+    /// already up, is refused (Kontakt returns 0) so it cannot sound to the end
+    /// of the sample. With the key still held, the same note sounds.
+    #[test]
+    fn ksp_play_note_minus_one_after_key_up_plays_nothing() {
+        let src = "on note\n  if ($EVENT_NOTE = 60)\n    ignore_event($EVENT_ID)\n    wait(100000)\n    play_note(72, 100, 0, -1)\n  end if\nend on";
+        // Key up at 50 ms, before the 100 ms wait ends.
+        let (_s0, mut released) = build_engine(src, 1);
+        let r_released = render_rms(
+            &mut released,
+            &[note_on(0, 60), note_off(2400, 60)],
+            240,
+        );
+        let (_s1, mut held) = build_engine(src, 1);
+        let r_held = render_rms(&mut held, &[note_on(0, 60)], 240);
+        assert!(
+            r_held > 0.05,
+            "held key: play_note(.., -1) must sound: {r_held}"
+        );
+        assert!(
+            r_released < 1e-6,
+            "play_note(.., -1) after key up must play nothing: {r_released}"
+        );
+    }
 }
 
 mod mir_mpe_and_meters {
