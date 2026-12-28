@@ -17,6 +17,12 @@ How a change gets from a pull request into the notes:
 [CONTRIBUTING.md](CONTRIBUTING.md#pull-requests-commits-and-releases).
 The hand-written notes of the 0.3 series (the previous engine) live in git history (`docs/history/CHANGELOG-0.3.md`).
 
+## 1.5.0 (2026-12-28)
+
+- feat: Redesigned the KONTRA interface around a single active part and three dedicated workspaces (Perform, Edit, and Mix) with a compact Parts rail, unified single-flow browser with explicit Add/Replace/Recall targets, streamlined 4-tool editor (Map, Sound, Mod, Script) with a resizable and expandable sample editor, live Perform macros on initial load, wired Duplicate/Velocity/MIDI Thru/Articulation controls, unified Health diagnostics, and cleaner visual hierarchy across native chrome and instrument views.
+- improvement: Eliminated multi-mic drum onset CPU spikes (up to 20x faster block peaks on dense drum kits), cut average playback CPU up to 18% and worst-case spikes up to 32%, accelerated compressed sample decoding, preset loading, and library scanning, fixed Ample Guitar Neck pickup selection, honored UVI sample interpolation quality settings, restored drum hi-hat/snare CC controller routing, fixed Conflux native UI and scale queries, cleared reverb tails cleanly across all topologies on reset, protected note-off and pedal releases under heavy MIDI bursts, wired native Scala microtuning on preset load, and surfaced unsupported MODO Drum packs during library scanning.
+- fix: Fixed seek, gapless playback, and preload boundary accuracy across FLAC, Ogg Vorbis, MP3, WAV, AIFF, NCW, and Toontrack decoders, added library-scoped application-data script lookup (fixing missing library .nka settings files), wired live cross-slot native UI control updates and gesture routing, enabled per-slot sample interpolation quality, reduced audio-callback page faults up to 98%, and accelerated instrument loading and drum sample decoding.
+
 ## 1.4.1 (2026-12-28)
 
 - fix: Fix KSP ui_table declarations with runtime channel-count ranges, continuous looping when playback starts inside a loop, relative and case-insensitive legacy wallpaper loading, separate unsupported-format reporting for legacy encrypted UFS v2 banks, macOS 11+ standalone compatibility, and background file-manager reveal.
