@@ -241,18 +241,33 @@ static VINTAGE: [[ir::Section; 1]; 2] = [
 const ANALOGUE_NOISE: [f32; 2] = [1.84e-3, 0.5];
 const TAPE_NOISE: [f32; 2] = [8.2e-3, 1.0];
 
-static SAT_MILD: [f32; 17] = [
+/// `curve` scaled to a slope of 1 at 0, so it bends loud sound and leaves quiet sound alone.
+#[allow(
+    clippy::indexing_slicing,
+    reason = "runs at compile time over a fixed-size table"
+)]
+const fn unit_slope(mut curve: [f32; 17]) -> [f32; 17] {
+    let gain = 1.0 / (8.0 * curve[9]);
+    let mut i = 0;
+    while i < curve.len() {
+        curve[i] *= gain;
+        i += 1;
+    }
+    curve
+}
+
+const SAT_MILD: [f32; 17] = unit_slope([
     -1.0000, -0.9672, -0.9199, -0.8543, -0.7662, -0.6524, -0.5117, -0.3465, 0.0000, 0.3465, 0.5117,
     0.6524, 0.7662, 0.8543, 0.9199, 0.9672, 1.0000,
-];
-static SAT_MED: [f32; 17] = [
+]);
+const SAT_MED: [f32; 17] = unit_slope([
     -1.0000, -0.9942, -0.9806, -0.9539, -0.9052, -0.8224, -0.6924, -0.4932, 0.0000, 0.4932, 0.6924,
     0.8224, 0.9052, 0.9539, 0.9806, 0.9942, 1.0000,
-];
-static SAT_HARD: [f32; 17] = [
+]);
+const SAT_HARD: [f32; 17] = unit_slope([
     -1.0000, -0.9990, -0.9960, -0.9873, -0.9640, -0.9051, -0.7779, -0.5563, 0.0000, 0.5563, 0.7779,
     0.9051, 0.9640, 0.9873, 0.9960, 0.9990, 1.0000,
-];
+]);
 
 #[rustfmt::skip]
 static ANALOGUE_SHAPE: [f32; 97] = [
@@ -287,7 +302,7 @@ static VINTAGE_SHAPE: [f32; 97] = [
     0.5061,
 ];
 #[rustfmt::skip]
-static TAPE_SHAPE: [f32; 97] = [
+const TAPE_SHAPE: [f32; 97] = [
     -0.7215, -0.7106, -0.7050, -0.6973, -0.6898, -0.6812, -0.6733, -0.6641,
     -0.6551, -0.6456, -0.6358, -0.6258, -0.6148, -0.6039, -0.5919, -0.5805,
     -0.5683, -0.5555, -0.5432, -0.5291, -0.5155, -0.5012, -0.4869, -0.4710,
@@ -361,16 +376,87 @@ fn modulation(r: Replika) -> (f32, f32, Option<f32>) {
     }
 }
 
-/// Saturation curve on what is written into the delay line.
+/// Steps of the SATURATION knob the blended curves are laid out for.
+const SAT_STEPS: usize = 200;
+
+/// Curves for every knob step, blended between those at `anchors` so no step jumps.
+#[allow(
+    clippy::indexing_slicing,
+    reason = "runs at compile time over fixed-size tables"
+)]
+const fn blended<const N: usize>(anchors: [(f32, [f32; N]); 4]) -> [[f32; N]; SAT_STEPS + 1] {
+    let mut out = [anchors[0].1; SAT_STEPS + 1];
+    let mut step = 0;
+    while step <= SAT_STEPS {
+        let sat = step as f32 / SAT_STEPS as f32;
+        let mut n = 1;
+        while n < anchors.len() {
+            let ((from, a), (to, b)) = (anchors[n - 1], anchors[n]);
+            if sat > from {
+                let t = if sat < to {
+                    (sat - from) / (to - from)
+                } else {
+                    1.0
+                };
+                let mut i = 0;
+                while i < N {
+                    out[step][i] = a[i] + (b[i] - a[i]) * t;
+                    i += 1;
+                }
+            }
+            n += 1;
+        }
+        step += 1;
+    }
+    out
+}
+
+/// `curve` on the measured curves' grid, six points for one.
+#[allow(
+    clippy::indexing_slicing,
+    reason = "runs at compile time over fixed-size tables"
+)]
+const fn fine(curve: [f32; 17]) -> [f32; 97] {
+    let mut out = [curve[16]; 97];
+    let mut i = 0;
+    while i < 96 {
+        let (a, b) = (curve[i / 6], curve[i / 6 + 1]);
+        out[i] = a + (b - a) * (i % 6) as f32 / 6.0;
+        i += 1;
+    }
+    out
+}
+
+const STRAIGHT: [f32; 17] = [
+    -1.0, -0.875, -0.75, -0.625, -0.5, -0.375, -0.25, -0.125, 0.0, 0.125, 0.25, 0.375, 0.5, 0.625,
+    0.75, 0.875, 1.0,
+];
+
+static MODERN_SAT: [[f32; 17]; SAT_STEPS + 1] = blended([
+    (0.15, STRAIGHT),
+    (0.265, SAT_MILD),
+    (0.54, SAT_MED),
+    (0.85, SAT_HARD),
+]);
+static TAPE_SAT: [[f32; 97]; SAT_STEPS + 1] = blended([
+    (0.35, TAPE_SHAPE),
+    (0.54, fine(SAT_MED)),
+    (0.85, fine(SAT_HARD)),
+    (1.0, fine(SAT_HARD)),
+]);
+
+/// Saturation curve on what is written into the delay line. Kontakt's manual
+/// gives only Modern and Tape a SATURATION control, and calls Diffusion clean.
 fn shape_curve(r: Replika) -> &'static [f32] {
     let sat = r.saturation.clamp(0.0, 1.0);
+    let step = (sat * SAT_STEPS as f32).round() as usize;
     match r.mode {
-        1 if sat <= 0.35 => &ANALOGUE_SHAPE,
+        1 => &ANALOGUE_SHAPE,
         2 if sat <= 0.35 => &TAPE_SHAPE,
-        3 if sat <= 0.35 => &VINTAGE_SHAPE,
-        _ if sat >= 0.70 => &SAT_HARD,
-        _ if sat >= 0.38 => &SAT_MED,
-        _ if sat > 0.15 => &SAT_MILD,
+        2 => TAPE_SAT.get(step).map_or(&[], |curve| curve),
+        3 => &VINTAGE_SHAPE,
+        4 => &[],
+        _ if sat > 0.15 => MODERN_SAT.get(step).map_or(&[], |curve| curve),
         _ => &[],
     }
 }
@@ -778,6 +864,44 @@ mod tests {
     #[test]
     fn the_init_record_reads_as_kontakts_defaults() {
         assert_eq!(saved(0x12, &bytes(INIT_RECORD)), Some(INIT));
+    }
+
+    #[test]
+    fn saturation_bends_loud_sound_without_a_jump_on_the_knob() {
+        for (mode, start) in [(0, 0.15), (2, 0.35)] {
+            let bent = |saturation: f32| -> [f32; 97] {
+                let curve = shape_curve(Replika {
+                    mode,
+                    saturation,
+                    ..INIT
+                });
+                std::array::from_fn(|i| {
+                    let x = i as f32 / 48.0 - 1.0;
+                    let at = i as f32 / 96.0 * curve.len().saturating_sub(1) as f32;
+                    let n = (at as usize).min(curve.len().saturating_sub(2));
+                    match curve.get(n..n + 2) {
+                        Some(&[a, b]) => a + (b - a) * (at - n as f32),
+                        _ => x,
+                    }
+                })
+            };
+            for step in 0..200u8 {
+                let at = f32::from(step) / 200.0;
+                for (a, b) in bent(at).into_iter().zip(bent(at + 0.005)) {
+                    assert!((a - b).abs() < 0.03, "mode {mode} at {at}: {a} then {b}");
+                }
+            }
+            // Where the blend starts, its first step is no larger than its second.
+            let [a, b, c] = [0.0, 0.005, 0.01].map(|d| bent(start + d));
+            for i in 0..97 {
+                let (first, second) = (b[i] - a[i], c[i] - b[i]);
+                assert!(
+                    (first - second).abs() < 1e-5,
+                    "mode {mode} point {i}: {first} then {second}"
+                );
+            }
+            assert!(bent(1.0)[96] < 0.5 * bent(0.0)[96], "mode {mode}");
+        }
     }
 
     #[test]
