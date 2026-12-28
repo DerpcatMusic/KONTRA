@@ -17,6 +17,11 @@ How a change gets from a pull request into the notes:
 [CONTRIBUTING.md](CONTRIBUTING.md#pull-requests-commits-and-releases).
 The hand-written notes of the 0.3 series (the previous engine) live in git history (`docs/history/CHANGELOG-0.3.md`).
 
+## 1.4.1 (2026-12-28)
+
+- fix: Fix KSP ui_table declarations with runtime channel-count ranges, continuous looping when playback starts inside a loop, relative and case-insensitive legacy wallpaper loading, separate unsupported-format reporting for legacy encrypted UFS v2 banks, macOS 11+ standalone compatibility, and background file-manager reveal.
+- optimization: Eliminated audio clicks, feedback runaway, and real-time CPU spikes when playing UVI / Falcon soundbanks by skipping muted layers and inactive convolution sends, spreading convolution FFT work across blocks, accelerating multi-voice filters, enabling native script execution, and stabilizing high-feedback delay shelving.
+
 ## 1.4.0 (2026-12-27)
 
 - feat: The FX page has a mixer of all buses with real meters under the effects. Effects show what they do and you drag the curve: a four-band EQ with numbered points (drag for frequency and gain, wheel for Q, double-click for 0 dB), filter, compressor, limiter, gate, multiband, transient, reverb, delay, stereo and drive. The same editors open on the Play page and in the mixer. One undo takes back a whole drag. Map > Lanes shows one line per sample with search, key and velocity filters, sorting and a time ruler, and stays fast with thousands of samples. Waveforms no longer stay blank or get read again in large instruments.
