@@ -2071,6 +2071,16 @@ mod callbacks {
 
     /// An instrument of KSP scripts, each at (instrument of the chain, slot).
     fn placed(scripts: &[(usize, usize, &str)], folded: bool) -> Engine {
+        let places = (scripts.iter().filter(|_| folded))
+            .map(|&(of, slot, _)| (of, slot))
+            .collect();
+        placed_at(scripts, places).0
+    }
+    /// The same with the places given apart, and whether they were reported.
+    fn placed_at(
+        scripts: &[(usize, usize, &str)],
+        script_places: Vec<(usize, usize)>,
+    ) -> (Engine, bool) {
         use kontra_engine::ir;
         let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
         let instrument = ir::Instrument {
@@ -2088,13 +2098,13 @@ mod callbacks {
                     midi_channel: None,
                 })
                 .collect(),
-            script_places: (scripts.iter().filter(|_| folded))
-                .map(|&(of, slot, _)| (of, slot))
-                .collect(),
+            script_places,
             ..ir::Instrument::DEFAULT
         };
         let loaded = kontra_host::instrument::build(instrument, RATE, &mut store);
-        Engine::new(Arc::new(loaded.plan), store.client(), RATE)
+        let reported = (loaded.diagnostics.iter()).any(|d| d.feature == "script places");
+        let engine = Engine::new(Arc::new(loaded.plan), store.client(), RATE);
+        (engine, reported)
     }
     const PASS_ON: &str = "on note
             ignore_event($EVENT_ID)
@@ -2143,6 +2153,33 @@ mod callbacks {
         level(&mut e, &[on(60)]);
         assert_eq!(e.last_message(), "5");
         assert_eq!((e.script_channel(0), e.script_channel(1)), (None, Some(5)));
+    }
+    /// Places that repeat, are missing or are too large are reported, and the
+    /// scripts count in order.
+    #[test]
+    fn unusable_script_places_are_reported_and_counted_in_order() {
+        let gate = "on note
+            set_engine_par($ENGINE_PAR_MIDI_CHANNEL, 5, -1, $CURRENT_SCRIPT_SLOT, -1)
+            message($CURRENT_SCRIPT_SLOT)
+        end on";
+        let scripts = [(0, 0, PASS_ON), (0, 1, gate)];
+        for places in [
+            vec![(0, 0), (0, 0)],
+            vec![(0, 1)],
+            vec![(256, 0), (255, 0)],
+            vec![(0, 0), (0, 1), (0, 2)],
+        ] {
+            let (mut e, reported) = placed_at(&scripts, places.clone());
+            level(&mut e, &[on(60)]);
+            assert_eq!(e.last_message(), "1", "{places:?}");
+            let gates = (e.script_channel(0), e.script_channel(1));
+            assert_eq!(gates, (None, Some(5)), "{places:?}");
+            assert!(reported, "{places:?}");
+        }
+        let (mut e, reported) = placed_at(&[(0, 300, PASS_ON), (0, 400, gate)], vec![]);
+        level(&mut e, &[on(60)]);
+        assert_eq!((e.last_message(), reported), ("1", false));
+        assert!(!placed_at(&scripts, vec![(0, 2), (1, 0)]).1);
     }
     #[test]
     fn a_channel_gate_on_an_empty_slot_is_not_kept() {

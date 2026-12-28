@@ -1647,12 +1647,15 @@ impl Plan {
             .unwrap_or(u8::MAX)
     }
 
-    /// Adds a script after the last one, in its instrument's next slot.
+    /// Adds a script after the last one, in its instrument's next free slot.
     pub fn push_script(&mut self, script: ScriptPlan) {
         let count = u8::try_from(self.scripts.len()).unwrap_or(u8::MAX);
         let next = count.checked_sub(1).map_or((0, 0), |last| {
-            let (of, slot) = self.script_place(last);
-            (of, slot.saturating_add(1))
+            let of = self.script_place(last).0;
+            let used = |slot| (0..count).any(|i| self.script_place(i) == (of, slot));
+            let top = (0..=u8::MAX).rev().find(|&slot| used(slot)).unwrap_or(0);
+            let free = (top..=u8::MAX).chain(0..top).find(|&slot| !used(slot));
+            (of, free.unwrap_or(u8::MAX))
         });
         self.script_places = (0..count)
             .map(|i| self.script_place(i))

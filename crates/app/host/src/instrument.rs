@@ -451,6 +451,22 @@ fn compile_ksp(
     Ok(script)
 }
 
+/// Each script's (instrument of the chain, slot there); none if the file's
+/// numbers do not tell the scripts apart, as when it leaves the slots out.
+fn script_places(instrument: &ir::Instrument) -> Option<Vec<(u8, u8)>> {
+    let given = &instrument.script_places;
+    let places: Vec<(usize, usize)> = if given.is_empty() {
+        instrument.scripts.iter().map(|s| (0, s.slot)).collect()
+    } else {
+        given.clone()
+    };
+    let places = (places.into_iter())
+        .map(|(of, slot)| Some((u8::try_from(of).ok()?, u8::try_from(slot).ok()?)))
+        .collect::<Option<Vec<_>>>()?;
+    let distinct: std::collections::HashSet<_> = places.iter().collect();
+    (places.len() == instrument.scripts.len() && distinct.len() == places.len()).then_some(places)
+}
+
 /// Builds the plan for an instrument already read into the IR.
 #[must_use]
 pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded {
@@ -484,6 +500,7 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
             kontra_format_kontakt::Resources::open_preferring(p, preferred_container.as_deref()),
         ))
     });
+    let places = script_places(&instrument);
     diagnostics.extend(instrument.diagnostics);
     plan.knob_blends = instrument.knob_blends.clone();
     plan.knob_lfos = instrument.knob_lfos.clone();
@@ -498,17 +515,16 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
 
     #[cfg(feature = "compat")]
     let mut scope_start = 0;
-    // A native file may leave slots out: numbers that repeat are no slots.
-    let mut slots: Vec<usize> = instrument.scripts.iter().map(|s| s.slot).collect();
-    slots.sort_unstable();
-    let numbered = slots.is_sorted_by(|a, b| a < b);
+    if places.is_none() && !instrument.script_places.is_empty() {
+        diagnostics.push(ir::Diagnostic {
+            impact: ir::Impact::Audible,
+            feature: "script places".into(),
+            detail: "missing, repeated or too large; the scripts are counted in order".into(),
+        });
+    }
     for (n, script) in instrument.scripts.iter().enumerate() {
-        let own = if numbered { script.slot } else { n };
-        let (of, slot) = (instrument.script_places.get(n).copied()).unwrap_or((0, own));
-        let place = (
-            u8::try_from(of).unwrap_or(u8::MAX),
-            u8::try_from(slot).unwrap_or(u8::MAX),
-        );
+        let place = (places.as_ref().and_then(|places| places.get(n).copied()))
+            .unwrap_or((0, u8::try_from(n).unwrap_or(u8::MAX)));
         let display_name = if script.name.is_empty() {
             format!("Slot {}", n + 1)
         } else {

@@ -6354,32 +6354,41 @@ mod lane_d_tests {
     }
 
     /// A script added after imported ones belongs to the last one's
-    /// instrument, in the slot after it.
+    /// instrument, in a slot no other script there has.
     #[test]
     fn an_added_script_gets_a_slot_of_its_own() {
-        let (mut rack, mut audio) = build_rack_with_sine("added_script_place");
-        let part = rack.parts[0].as_mut().unwrap();
-        let mut plan = part.plan.as_deref().cloned().unwrap();
-        plan.scripts = vec![empty_inert_script_plan()];
-        plan.script_places = vec![(1, 3)];
-        part.plan = Some(Arc::new(plan));
-        for op in [
-            EditOp::SetScriptLanguage {
-                slot: 1,
-                language: "Luau".to_owned(),
-            },
-            EditOp::SetScriptSource {
-                slot: 1,
-                source: "function onNote(e) end".to_owned(),
-            },
-            EditOp::RecompileScript { slot: 1 },
+        for (places, added) in [
+            (vec![(1, 3)], (1, 4)),
+            (vec![(0, 7), (1, 3), (1, 0)], (1, 4)),
+            (vec![(1, 0), (1, 255)], (1, 1)),
         ] {
-            assert!(rack.apply_editor_op(0, 0, op).is_some());
+            let (mut rack, mut audio) = build_rack_with_sine("added_script_place");
+            let slot = places.len();
+            let id = u8::try_from(slot).unwrap();
+            let part = rack.parts[0].as_mut().unwrap();
+            let mut plan = part.plan.as_deref().cloned().unwrap();
+            plan.scripts = (0..slot).map(|_| empty_inert_script_plan()).collect();
+            plan.script_places.clone_from(&places);
+            part.plan = Some(Arc::new(plan));
+            for op in [
+                EditOp::SetScriptLanguage {
+                    slot: id,
+                    language: "Luau".to_owned(),
+                },
+                EditOp::SetScriptSource {
+                    slot: id,
+                    source: "function onNote(e) end".to_owned(),
+                },
+                EditOp::RecompileScript { slot: id },
+            ] {
+                assert!(rack.apply_editor_op(0, 0, op).is_some());
+            }
+            pump(&mut rack, &mut audio, 2);
+            let plan = rack.parts[0].as_ref().unwrap().plan.as_ref().unwrap();
+            assert_eq!(plan.scripts.len(), slot + 1);
+            assert_eq!(plan.script_places[..slot], places);
+            assert_eq!(plan.script_places[slot], added);
         }
-        pump(&mut rack, &mut audio, 2);
-        let plan = rack.parts[0].as_ref().unwrap().plan.as_ref().unwrap();
-        assert_eq!(plan.scripts.len(), 2);
-        assert_eq!(plan.script_places, [(1, 3), (1, 4)]);
     }
 
     #[test]
