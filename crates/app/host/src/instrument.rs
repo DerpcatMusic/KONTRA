@@ -515,7 +515,9 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
 
     #[cfg(feature = "compat")]
     let mut scope_start = 0;
-    if places.is_none() && !instrument.script_places.is_empty() {
+    let too_large = |s: &ir::Script| u8::try_from(s.slot).is_err();
+    let stated = !instrument.script_places.is_empty() || instrument.scripts.iter().any(too_large);
+    if places.is_none() && stated {
         diagnostics.push(ir::Diagnostic {
             impact: ir::Impact::Audible,
             feature: "script places".into(),

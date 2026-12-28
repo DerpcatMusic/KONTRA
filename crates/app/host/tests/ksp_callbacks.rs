@@ -2178,7 +2178,9 @@ mod callbacks {
         }
         let (mut e, reported) = placed_at(&[(0, 300, PASS_ON), (0, 400, gate)], vec![]);
         level(&mut e, &[on(60)]);
-        assert_eq!((e.last_message(), reported), ("1", false));
+        assert_eq!((e.last_message(), reported), ("1", true));
+        // Left out, so all 0: nothing to report.
+        assert!(!placed_at(&[(0, 0, PASS_ON), (0, 0, gate)], vec![]).1);
         assert!(!placed_at(&scripts, vec![(0, 2), (1, 0)]).1);
     }
     #[test]
