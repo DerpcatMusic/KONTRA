@@ -327,6 +327,9 @@ pub fn decode_group_fixed(
             );
         }
     }
+    if !rest.is_empty() {
+        return Err(Error::InvalidHeader("unconsumed block bytes"));
+    }
     if mid_side && channels == 2 {
         let [mid, side] = out;
         decode_mid_side(mid, side, format);
@@ -423,6 +426,13 @@ mod fixed_tests {
                 let end = header.data_offset as usize
                     + offsets.get(index + 1).copied().unwrap_or(header.data_size) as usize;
                 let mut out = [[0; SAMPLES_PER_BLOCK]; 2];
+                let mut stale = data[start..end].to_vec();
+                stale.push(0);
+                assert!(decode_group_fixed(&stale, &header, format, index, &mut out).is_err());
+                assert!(
+                    decode_group_fixed(&data[start..end - 1], &header, format, index, &mut out)
+                        .is_err()
+                );
                 let frames =
                     decode_group_fixed(&data[start..end], &header, format, index, &mut out)
                         .unwrap();

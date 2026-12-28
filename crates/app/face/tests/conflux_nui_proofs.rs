@@ -153,7 +153,7 @@ fn bug6_indexed_ui_table_read_refresh_and_write_roundtrip() {
         .position(|w| !w.hidden && w.name.starts_with("native_ui tap"))
         .expect("tap area emitted");
     let writes = live.tap_writes(tap_idx, 1.0).expect("tap_writes");
-    assert_eq!(writes, vec![(tbl_id, 2, -40)]);
+    assert_eq!(writes, vec![(0, tbl_id, 2, -40)]);
 }
 
 /// Bug #7: Named-arg `.overlay(node, alignment = ...)` and
@@ -552,7 +552,7 @@ fn bug10_lua_on_drag_gesture_and_double_tap_dispatch() {
             },
         )
         .expect("drag update");
-    assert_eq!(w_update, vec![(tbl_id, 3, 50)]);
+    assert_eq!(w_update, vec![(0, tbl_id, 3, 50)]);
     let _ = live.refresh(&face, 0, &mock, &|_| None);
     assert_eq!(label(&live).as_deref(), Some("fine:2"));
 
@@ -586,7 +586,7 @@ fn bug10_lua_on_drag_gesture_and_double_tap_dispatch() {
     let dbl_writes = live
         .double_tap(tap_idx, [80.0, 40.0], Modifiers::default())
         .expect("double_tap");
-    assert_eq!(dbl_writes, vec![(reset_id, 0, 500)]);
+    assert_eq!(dbl_writes, vec![(0, reset_id, 0, 500)]);
 }
 
 /// Bug #11: Live audio peak levels feed `__meters`, triggering incremental
@@ -743,7 +743,7 @@ fn bug12_control_par_default_value_exposed_for_double_click_reset() {
     let writes = live
         .double_tap(tap_idx, [10.0, 10.0], Modifiers::default())
         .expect("double_tap reset");
-    assert_eq!(writes, vec![(bip_id, 0, 500_000)]);
+    assert_eq!(writes, vec![(0, bip_id, 0, 500_000)]);
 }
 
 /// Kontakt 8 `native_ui` replaces the legacy KSP/`.nckp` performance view

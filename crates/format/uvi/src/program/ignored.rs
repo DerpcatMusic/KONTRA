@@ -3,6 +3,8 @@
 //! Explicit per-tag consumption tables derived from [`super::models::ALL`]
 //! and the translator's per-element schemas.
 
+use std::{collections::HashMap, sync::LazyLock};
+
 use kontra_format::Notes;
 use kontra_ir as ir;
 use roxmltree::Node;
@@ -115,11 +117,13 @@ fn has_word(list: &str, needle: &str) -> bool {
 }
 
 fn tag_attrs(tag: &str) -> Option<&'static str> {
-    TAG_ATTRS.lines().find_map(|line| {
-        line.split_once(": ")
-            .filter(|&(t, _)| t == tag)
-            .map(|(_, a)| a)
-    })
+    static BY_TAG: LazyLock<HashMap<&str, &str>> = LazyLock::new(|| {
+        TAG_ATTRS
+            .lines()
+            .filter_map(|line| line.split_once(": "))
+            .collect()
+    });
+    BY_TAG.get(tag).copied()
 }
 
 fn is_known_tag(tag: &str) -> bool {

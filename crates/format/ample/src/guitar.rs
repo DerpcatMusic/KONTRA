@@ -435,8 +435,13 @@ pub fn perspective_label(db_name: &str) -> &'static str {
 }
 
 /// Computes the base MIDI keyswitch note (`C0 = 24` when playable notes stay >= 40,
-/// or `C-1 = 12` for extended-range instruments reaching below MIDI 40).
+/// `C-1 = 12` for extended-range instruments, or MIDI 0 when a dropped
+/// string would overlap the final articulation switch at MIDI 24).
 #[must_use]
 pub fn keyswitch_base_note(min_pitched_note: u8) -> u8 {
-    if min_pitched_note < 40 { 12 } else { 24 }
+    match min_pitched_note {
+        0..=24 => 0,
+        25..=39 => 12,
+        _ => 24,
+    }
 }

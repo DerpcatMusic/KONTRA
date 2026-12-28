@@ -10,7 +10,7 @@ use std::fmt;
 use symphonia_core::codecs::{
     CODEC_TYPE_PCM_ALAW, CODEC_TYPE_PCM_F32BE, CODEC_TYPE_PCM_F64BE, CODEC_TYPE_PCM_MULAW,
     CODEC_TYPE_PCM_S16BE, CODEC_TYPE_PCM_S16LE, CODEC_TYPE_PCM_S24BE, CODEC_TYPE_PCM_S32BE,
-    CODEC_TYPE_PCM_S8,
+    CODEC_TYPE_PCM_S8, CODEC_TYPE_PCM_S24LE, CODEC_TYPE_PCM_S32LE,
 };
 use symphonia_core::errors::{decode_error, unsupported_error, Result};
 use symphonia_core::io::{MediaSourceStream, ReadBytes};
@@ -48,7 +48,7 @@ impl CommonChunk {
         // Data is left justified, with the remaining bits zeroed. Currently not supported.
         //
         // Select the appropriate codec using bits per sample. Samples are always interleaved and
-        // little-endian encoded for the PCM format.
+        // big-endian encoded for the PCM format.
         let codec = match bits_per_sample {
             8 => CODEC_TYPE_PCM_S8,
             16 => CODEC_TYPE_PCM_S16BE,
@@ -73,7 +73,7 @@ impl CommonChunk {
 
     fn read_ieee_fmt(bits_per_sample: u16, n_channels: u16) -> Result<FormatData> {
         // Select the appropriate codec using bits per sample. Samples are always interleaved and
-        // little-endian encoded for the IEEE Float format.
+        // big-endian encoded for the IEEE Float format.
         let codec = match bits_per_sample {
             32 => CODEC_TYPE_PCM_F32BE,
             64 => CODEC_TYPE_PCM_F64BE,
@@ -86,20 +86,12 @@ impl CommonChunk {
 
     fn read_sowt_fmt(bits_per_sample: u16, n_channels: u16) -> Result<FormatData> {
         let codec = match bits_per_sample {
+            8 => CODEC_TYPE_PCM_S8,
             16 => CODEC_TYPE_PCM_S16LE,
-            _ => return decode_error("aiff: bits per sample for sowt must be 16 bits"),
+            24 => CODEC_TYPE_PCM_S24LE,
+            32 => CODEC_TYPE_PCM_S32LE,
+            _ => return decode_error("aifc: unsupported sowt width"),
         };
-
-        let channels = try_channel_count_to_mask(n_channels)?;
-        Ok(FormatData::Pcm(FormatPcm { bits_per_sample, channels, codec }))
-    }
-
-    fn read_twos_fmt(bits_per_sample: u16, n_channels: u16) -> Result<FormatData> {
-        let codec = match bits_per_sample {
-            16 => CODEC_TYPE_PCM_S16BE,
-            _ => return decode_error("aiff: bits per sample for twos must be 16 bits"),
-        };
-
         let channels = try_channel_count_to_mask(n_channels)?;
         Ok(FormatData::Pcm(FormatPcm { bits_per_sample, channels, codec }))
     }
@@ -207,6 +199,9 @@ impl CommonChunkParser for ChunkParser<CommonChunk> {
     }
 
     fn parse_aifc(self, source: &mut MediaSourceStream) -> Result<CommonChunk> {
+        if self.len < 23 {
+            return decode_error("aifc: incomplete common chunk");
+        }
         let n_channels = source.read_be_i16()?;
         let n_sample_frames = source.read_be_u32()?;
         let sample_size = source.read_be_i16()?;
@@ -219,21 +214,21 @@ impl CommonChunkParser for ChunkParser<CommonChunk> {
 
         let compression_type = source.read_quad_bytes()?;
 
-        // Ignore pascal string containing compression_name
-        let str_len = source.read_byte()?;
-        source.ignore_bytes(str_len as u64)?;
-        // Total number of bytes in pascal string must be even, since len is excluded from our var, we add 1
-        if (str_len + 1) % 2 != 0 {
-            source.ignore_bytes(1)?;
+        // A Pascal name may use all 255 bytes. Bound the name and
+        // its even-byte padding to COMM before skipping the remainder.
+        let str_len = u32::from(source.read_byte()?);
+        if 23 + str_len + ((str_len + 1) & 1) > self.len {
+            return decode_error("aifc: compression name exceeds common chunk");
         }
+        source.ignore_bytes(u64::from(self.len - 23))?;
 
         let format_data = match &compression_type {
-            b"none" | b"NONE" => CommonChunk::read_pcm_fmt(sample_size as u16, n_channels as u16),
+            b"none" | b"NONE" | b"twos" | b"TWOS" => CommonChunk::read_pcm_fmt(sample_size as u16, n_channels as u16),
             b"alaw" | b"ALAW" => CommonChunk::read_alaw_pcm_fmt(n_channels as u16),
             b"ulaw" | b"ULAW" => CommonChunk::read_mulaw_pcm_fmt(n_channels as u16),
-            b"fl32" | b"fl64" => CommonChunk::read_ieee_fmt(sample_size as u16, n_channels as u16),
+            b"fl32" | b"FL32" if sample_size == 32 => CommonChunk::read_ieee_fmt(32, n_channels as u16),
+            b"fl64" | b"FL64" if sample_size == 64 => CommonChunk::read_ieee_fmt(64, n_channels as u16),
             b"sowt" | b"SOWT" => CommonChunk::read_sowt_fmt(sample_size as u16, n_channels as u16),
-            b"twos" | b"TWOS" => CommonChunk::read_twos_fmt(sample_size as u16, n_channels as u16),
             _ => return unsupported_error("aifc: Compression type not implemented"),
         };
 
@@ -296,6 +291,21 @@ impl ParseChunkTag for RiffAiffChunks {
 mod sound_chunk_tests {
     use super::*;
     use symphonia_core::io::BufReader;
+
+    #[test]
+    fn aifc_pascal_name_stays_inside_comm_at_maximum_length() {
+        for (tag, expected) in [(*b"sowt", CODEC_TYPE_PCM_S24LE), (*b"twos", CODEC_TYPE_PCM_S24BE)] {
+            let mut bytes = vec![0; 278];
+            bytes[1] = 1;
+            bytes[7] = 24;
+            bytes[18..22].copy_from_slice(&tag);
+            bytes[22] = 255;
+            let mut reader = MediaSourceStream::new(Box::new(std::io::Cursor::new(bytes)), Default::default());
+            let parsed = ChunkParser::<CommonChunk>::new(*b"COMM", 278).parse_aifc(&mut reader).unwrap();
+            assert!(matches!(parsed.format_data, FormatData::Pcm(p) if p.codec == expected));
+            assert_eq!(reader.pos(), 278);
+        }
+    }
 
     #[test]
     fn ssnd_prefix_is_excluded_from_pcm_length_before_demux_admission() {

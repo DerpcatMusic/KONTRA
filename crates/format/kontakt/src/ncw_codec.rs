@@ -178,6 +178,12 @@ impl Source for NcwSource {
                 .unwrap_or_default();
             ncw::decode_group(&mut group, &self.header, self.format, index, &mut decoded)
                 .map_err(invalid)?;
+            if !group.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unconsumed block bytes",
+                ));
+            }
             // The part of this block the caller asked for, interleaved into `out`.
             let block_first = index as u64 * per_block;
             let skip = first.saturating_sub(block_first) as usize;

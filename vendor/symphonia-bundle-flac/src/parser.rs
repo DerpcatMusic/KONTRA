@@ -297,7 +297,7 @@ pub struct PacketParser {
 
 impl PacketParser {
     /// Perform a soft reset of the parser. Call this after a discontinuity in the stream.
-    fn soft_reset(&mut self) {
+    pub(crate) fn soft_reset(&mut self) {
         self.builder.reset();
         self.fsma.reset();
     }

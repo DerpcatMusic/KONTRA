@@ -152,6 +152,9 @@ fn guitar_classification_and_keyswitch_rules() {
 
     assert_eq!(guitar::keyswitch_base_note(40), 24);
     assert_eq!(guitar::keyswitch_base_note(25), 12);
+    for low in [23, 24] {
+        assert!(guitar::keyswitch_base_note(low) + KeyswitchSlot::LegatoMute.offset() < low);
+    }
 }
 
 #[test]
@@ -320,6 +323,26 @@ fn installed_ample_corpus_loads_validates_and_streams_pcm() -> TestResult {
             .iter()
             .all(|e| !e.path.to_string_lossy().contains("AGMCm_DBConfig")),
         "raw noise-only AGMCm_DBConfig must not be surfaced as a standalone instrument"
+    );
+
+    // The ninth string starts at MIDI 25. Dropping it two semitones
+    // must not turn its low notes into Pop and LegatoMute switches.
+    let mut opts = LoadOptions::default();
+    opts.overrides.insert("str_9_tuner".into(), "-2".into());
+    let mut notes = Notes::default();
+    let mut cx = LoadCx::new(&mut notes, &opts);
+    let dropped = Ample.load(
+        &EntryRef::new(&corpus_root.join("AMH_Library/AMHBg_DBConfig.cf")),
+        &mut cx,
+    )?;
+    assert!(dropped.groups.iter().any(|g| g.name.contains(":Sus9")
+        && g.zones.iter().any(|z| z.keys.contains(&23) && z.root == 25)));
+    assert!(
+        dropped
+            .groups
+            .iter()
+            .flat_map(|g| &g.start)
+            .all(|(_, rule)| !matches!(rule,ir::StartRule::Keyswitch{range} if *range.end()>=23))
     );
 
     // 2. Load each of the 3 full library directories + all 7 individual DBConfigs.

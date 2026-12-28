@@ -625,7 +625,8 @@ pub(crate) fn instrument(
         .find_first(ZONE_LIST)
         .ok_or_else(|| Error::new(path, "zone list", "missing"))
         .and_then(|c| ZoneList::try_from(c).map_err(decode("zone list")))?;
-    let mut sample_of: HashMap<u32, Option<usize>> = HashMap::new();
+    let mut sample_of: HashMap<u32, Option<usize>> =
+        HashMap::with_capacity(table.len().min(zones.zones().len()));
     drop(phase);
     let phase = span("warm zones");
     resolver.warm_zones(&zones, &table);
@@ -717,8 +718,12 @@ pub(crate) fn instrument(
         let frames = out.samples.get(sample).map_or(0, |s| s.frames);
         let loops = zone_loops(zone.0.find_first(LOOPS), g.muted, &mut notes)
             .map_err(decode("zone loops"))?;
-        let reverse =
-            g.zones.first().is_some_and(|z| z.reverse) || criteria_reverse(group, &groups);
+        // Reverse is group-wide. Reuse the first zone for both values so
+        // forward playback doesn't decode the group for every sample.
+        let reverse = g
+            .zones
+            .first()
+            .map_or_else(|| criteria_reverse(group, &groups), |z| z.reverse);
         let streaming = g.stream.is_some();
         if let Some(mut translated) = translate_zone(
             &z,
@@ -1032,13 +1037,19 @@ fn voice_group(v: &VoiceLimit) -> ir::VoiceGroup {
 /// ASCII case-insensitive substring check (KSP identifiers and keywords are case-insensitive).
 fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
     let n = needle.len();
-    if n == 0 {
+    let Some(first) = needle.as_bytes().first().copied() else {
         return true;
-    }
-    haystack
-        .as_bytes()
-        .windows(n)
-        .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+    };
+    let starts = [
+        first.to_ascii_lowercase() as char,
+        first.to_ascii_uppercase() as char,
+    ];
+    haystack.match_indices(starts).any(|(at, _)| {
+        haystack
+            .as_bytes()
+            .get(at..at + n)
+            .is_some_and(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+    })
 }
 
 /// Split `source` on ASCII case-insensitive occurrences of `needle`, returning
@@ -1081,6 +1092,13 @@ fn data_files(
         if let Some(bytes) = found {
             files.push((stem, bytes));
         }
+    }
+    // Large performance scripts often load no view at all. Only strip
+    // comments when a view call could actually be present.
+    if !contains_ascii_ci(source, "load_performance_view(")
+        && !contains_ascii_ci(source, "load_native_ui(")
+    {
+        return files;
     }
     // Strip `{ ... }` KSP comments (preserving `"..."` strings) so commented
     // calls never hijack `load_performance_view(...)` or `load_native_ui(...)`.

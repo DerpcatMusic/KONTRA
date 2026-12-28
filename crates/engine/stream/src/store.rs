@@ -146,7 +146,9 @@ impl StreamClient {
     }
 }
 
-type PinnedPages = HashMap<(BlobKey, usize), (Weak<[u8]>, bool)>;
+// A short view can end halfway through a page. Its truncated payload
+// cannot satisfy a longer view at the same file offset.
+type PinnedPages = HashMap<(BlobKey, u64, usize), (Weak<[u8]>, bool)>;
 type SharedPages = Arc<Mutex<PinnedPages>>;
 type HeadJob = (Arc<Sample>, Arc<dyn Source>, Range<usize>, BlobKey);
 type Registration = (SampleId, Weak<Sample>, Arc<InstanceStats>);
@@ -390,12 +392,25 @@ impl Store {
 
     fn load_unique(&mut self, requests: Vec<LoadRequest>) -> Vec<io::Result<Arc<Sample>>> {
         let shared = Arc::clone(&self.pinned);
-        lock(&shared).retain(|_, (page, _)| page.strong_count() > 0);
+        let cold = {
+            let mut pinned = lock(&shared);
+            pinned.retain(|_, (page, _)| page.strong_count() > 0);
+            pinned.is_empty()
+        };
         let mut plans: Vec<_> = requests
             .iter()
-            .map(|r| plan_request(r, self.shift(&r.key.fmt), &shared))
+            .map(|r| plan_request(r, self.shift(&r.key.fmt), (!cold).then_some(&shared)))
             .collect();
 
+        // Reserve once before inserting a batch. Growing the table repeatedly
+        // rehashes long sample paths for every previously inserted page.
+        let additional = plans
+            .iter()
+            .flatten()
+            .flat_map(|(_, runs)| runs)
+            .map(Range::len)
+            .sum();
+        lock(&shared).reserve(additional);
         if self.defer {
             return plans
                 .into_iter()
@@ -458,7 +473,7 @@ impl Store {
             match result {
                 Ok(read_pages) => {
                     for (page, shared_page) in run.zip(read_pages) {
-                        insert_pinned(&self.pinned, &r.key, page, &shared_page);
+                        insert_pinned(&self.pinned, &r.key, r.frames, page, &shared_page);
                         if let Some(cell) = pages.get_mut(page) {
                             *cell = Some(shared_page);
                         }
@@ -560,7 +575,7 @@ fn parallel_for<T: Sync, R: Send>(items: &[T], lanes: usize, f: impl Fn(&T) -> R
 fn plan_request(
     r: &LoadRequest,
     shift: u32,
-    shared: &SharedPages,
+    shared: Option<&SharedPages>,
 ) -> io::Result<(Vec<Option<Page>>, Vec<Range<usize>>)> {
     let channels = usize::from(r.key.fmt.channels);
     if channels == 0 || channels > MAX_CHANNELS {
@@ -591,18 +606,20 @@ fn plan_request(
             }
         }
     }
-    {
+    if let Some(shared) = shared {
         let map = lock(shared);
         for (page, cell) in pages.iter_mut().enumerate() {
             if wanted.get(page).copied().unwrap_or(false) {
-                *cell = map.get(&(r.key.clone(), page)).and_then(|(b, blocks)| {
-                    let b = b.upgrade()?;
-                    Some(if *blocks {
-                        Page::Blocks(b)
-                    } else {
-                        Page::Pcm(b)
-                    })
-                });
+                *cell = map
+                    .get(&(r.key.clone(), r.frames, page))
+                    .and_then(|(b, blocks)| {
+                        let b = b.upgrade()?;
+                        Some(if *blocks {
+                            Page::Blocks(b)
+                        } else {
+                            Page::Pcm(b)
+                        })
+                    });
             }
         }
     }
@@ -644,9 +661,12 @@ fn estimate_run_bytes(r: &LoadRequest, run: &Range<usize>, max_frame_bytes: usiz
     }
 }
 
-fn insert_pinned(shared: &SharedPages, key: &BlobKey, page: usize, data: &Page) {
+fn insert_pinned(shared: &SharedPages, key: &BlobKey, frames: u64, page: usize, data: &Page) {
     let blocks = matches!(data, Page::Blocks(_));
-    lock(shared).insert((key.clone(), page), (Arc::downgrade(data.bytes()), blocks));
+    lock(shared).insert(
+        (key.clone(), frames, page),
+        (Arc::downgrade(data.bytes()), blocks),
+    );
 }
 
 static PINNED_READ: AtomicU64 = AtomicU64::new(0);
@@ -715,7 +735,7 @@ impl Heads {
                 if let Some(cell) = sample.pinned.get(page)
                     && cell.set(data).is_ok()
                 {
-                    lock(&self.shared).insert((key.clone(), page), (weak, blocks));
+                    lock(&self.shared).insert((key.clone(), sample.frames, page), (weak, blocks));
                 }
             }
             sample.heads_due.fetch_sub(1, Ordering::Release);

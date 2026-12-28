@@ -581,6 +581,13 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
             let scope = (script.player, script.container.clone());
             if origin.as_ref() != Some(&scope) {
                 conditions.clear();
+                if let Some((_, container)) = origin.take() {
+                    crate::ui::Face::bind_native_pages(
+                        &mut faces,
+                        scope_start,
+                        container.as_deref(),
+                    );
+                }
                 origin = Some(scope);
                 scope_start = faces.len();
             }
@@ -655,7 +662,6 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
                     let start = Instant::now();
                     let mut face = crate::ui::Face::of(&compiled, &script.data);
                     face.player = script.player;
-                    face.bind_native_page(&faces, scope_start, script.container.as_deref());
                     let has_ui =
                         face.has_view() || face.has_native() || !compiled.controls.is_empty();
                     faces.push(Some(face));
@@ -714,6 +720,9 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
     }
     #[cfg(feature = "compat")]
     {
+        if let Some((_, container)) = origin {
+            crate::ui::Face::bind_native_pages(&mut faces, scope_start, container.as_deref());
+        }
         let declares = |part: &str| sys_conditions.iter().any(|c| c.eq_ignore_ascii_case(part));
         if declares("NO_SYS_SCRIPT_RLS_TRIG") {
             plan.release_zones = kontra_engine::ReleaseZones::WithNote;
@@ -938,11 +947,11 @@ mod tests {
     fn native_page_reads_only_exposed_controls_in_its_scope() {
         use super::ir::{Dialect, Instrument, Script};
         use kontra_stream::{Store, StoreConfig};
-        let render = |publish: bool, other_player: bool| {
+        let render = |publish: bool, other_player: bool, forward: bool| {
             let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
             let table = Script {
                 name: "Table".into(),
-                slot: 0,
+                slot: usize::from(forward),
                 dialect: Dialect::Ksp,
                 source: format!(
                     "on init\ndeclare ui_table %Palette[2](2,2,25)\n%Palette[1] := 13\nif ({} = 1)\nexpose_controls\nend if\nend on",
@@ -957,7 +966,7 @@ mod tests {
             };
             let page = Script {
                 name: "Page".into(),
-                slot: 1,
+                slot: usize::from(!forward),
                 player: false,
                 source: "on init\nmake_perfview\nload_native_ui(\"main\")\nend on".into(),
                 data: vec![
@@ -970,6 +979,7 @@ mod tests {
                         return function()
                             local tbl = host.connect_parameter("Palette")
                             return @ui.Text { text = tostring(tbl:value(1)) }
+                            .on_tap_gesture(start = function() tbl:set_value(21, 1) end)
                         end
                     "#
                         .to_vec(),
@@ -979,22 +989,66 @@ mod tests {
             };
             let loaded = super::build(
                 Instrument {
-                    scripts: vec![table, page],
+                    scripts: if forward {
+                        vec![page, table]
+                    } else {
+                        vec![table, page]
+                    },
                     ..Instrument::DEFAULT
                 },
                 48000,
                 &mut store,
             );
-            let engine =
+            let mut engine =
                 kontra_engine::Engine::new(std::sync::Arc::new(loaded.plan), store.client(), 48000);
-            let face = loaded.faces.get(1).and_then(Option::as_ref).unwrap();
-            let tree = crate::ui::interface(face, 1, &engine, &|_| None).unwrap();
-            assert!(tree.unsupported.is_empty(), "{:?}", tree.unsupported);
-            tree.widgets.into_iter().find(|w| !w.hidden).unwrap().text
+            let mut view =
+                crate::view::View::of(&loaded.faces, &loaded.pages, &engine, None).unwrap();
+            let text = |view: &crate::view::View| {
+                view.tree()
+                    .widgets
+                    .iter()
+                    .find(|w| !w.hidden && !w.text.is_empty())
+                    .unwrap()
+                    .text
+                    .clone()
+            };
+            assert!(
+                view.tree().unsupported.is_empty(),
+                "{:?}",
+                view.tree().unsupported
+            );
+            let tap = view
+                .tree()
+                .widgets
+                .iter()
+                .position(|w| w.name.starts_with("native_ui tap"))
+                .unwrap();
+            let writes = view.tap_writes(tap, 1.).unwrap();
+            if !publish || other_player {
+                assert_eq!(text(&view), "0");
+                assert!(writes.is_empty());
+                return;
+            }
+            assert_eq!(text(&view), "13");
+            let [(slot, id, cell, value)] = writes[..] else {
+                panic!("{writes:?}")
+            };
+            assert_eq!((slot, cell, value), (u8::from(forward), 1, 21));
+            for next in [value, 8] {
+                engine.set_click(slot, id, [false; 3], cell);
+                engine.set_control(slot, id, next);
+                let mut frame = view.frame.take().unwrap();
+                frame.fill(&engine);
+                assert!(frame.is_whole());
+                view.refresh(&loaded.faces, None, frame);
+                assert_eq!(text(&view), next.to_string());
+            }
         };
-        assert_eq!(render(true, false), "13");
-        assert_eq!(render(false, false), "0");
-        assert_eq!(render(true, true), "0");
+        for forward in [false, true] {
+            render(true, false, forward);
+            render(false, false, forward);
+            render(true, true, forward);
+        }
     }
 
     /// A slot's `SET_CONDITION` reaches the slots after it and Kontakt's own

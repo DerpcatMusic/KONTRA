@@ -4503,10 +4503,20 @@ fn sample_player_interpolation_prefers_the_enabled_slot() {
         out.groups[0].interpolation(),
         Some(ir::Interpolation::Perfect)
     );
+    assert_eq!(
+        out.groups[0].slot_interpolation(0),
+        Some(ir::Interpolation::High)
+    );
+    assert_eq!(out.groups[0].slot_interpolation(1), None);
+    assert_eq!(
+        out.groups[0].slot_interpolation(2),
+        Some(ir::Interpolation::High)
+    );
     assert!(
-        out.diagnostics
+        !out.diagnostics
             .iter()
-            .any(|d| d.impact == ir::Impact::Latent
-                && d.feature == "bypassed sample player shares the keygroup interpolator")
+            .any(|d| d.feature.contains("interpolator")),
+        "per-slot overrides should resolve mixed keygroups without diagnostics: {:?}",
+        out.diagnostics
     );
 }

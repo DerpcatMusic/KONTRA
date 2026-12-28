@@ -226,6 +226,9 @@ impl FormatReader for FlacReader {
         // If the reader supports seeking, coarsely seek to the nearest packet with a timestamp
         // lower than the desired timestamp using a binary search.
         if self.reader.is_seekable() {
+            // A seek can land exactly on a frame header. In that case resync
+            // moves no bytes and cannot detect the discontinuity itself.
+            self.parser.soft_reset();
             // The range formed by start_byte_offset..end_byte_offset defines an area where the
             // binary search for the packet containing the desired timestamp will be performed. The
             // lower bound is set to the byte offset of the first frame, while the upper bound is

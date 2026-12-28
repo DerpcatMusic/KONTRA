@@ -649,3 +649,25 @@ fn a_request_wakes_the_idle_io_thread_at_once() {
         "median wake latency {median:?}"
     );
 }
+
+#[test]
+fn a_short_view_cannot_truncate_a_longer_views_pinned_head() {
+    let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+    let client = store.client();
+    let (key, source) = ramp(PAGE_FRAMES + 1);
+    let mut held = Vec::new();
+    for frames in [PAGE_FRAMES - 1, PAGE_FRAMES, PAGE_FRAMES + 1] {
+        let sample = store
+            .load(&key, source.clone(), frames, &[0..PAGE_FRAMES])
+            .unwrap();
+        sample.prefetch(&client, PAGE_FRAMES, 1, 0, 1.0, false);
+        assert!(client.settle(Duration::from_secs(5)));
+        let mut out = [[0.; 2]; 3];
+        assert_eq!(sample.read(&client, PAGE_FRAMES - 2, &mut out).missing, 0);
+        for (i, got) in out.into_iter().enumerate() {
+            let at = PAGE_FRAMES - 2 + i as u64;
+            assert_eq!(got, [if at < frames { value(at) } else { 0. }; 2]);
+        }
+        held.push(sample);
+    }
+}

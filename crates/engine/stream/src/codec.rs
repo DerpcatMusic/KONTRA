@@ -70,7 +70,7 @@ impl ByteRegion {
         Self {
             file: Arc::clone(&self.file),
             base: self.base.saturating_add(offset),
-            len,
+            len: len.min(self.len.saturating_sub(offset)),
             transform: self.transform.clone(),
         }
     }
@@ -83,17 +83,26 @@ impl ByteRegion {
         let available = usize::try_from(self.len.saturating_sub(at)).unwrap_or(usize::MAX);
         let (head, tail) = out.split_at_mut(available.min(out.len()));
         tail.fill(0);
+        if head.is_empty() {
+            return Ok(());
+        }
+        let start = self
+            .base
+            .checked_add(at)
+            .filter(|&start| start.checked_add(head.len() as u64).is_some())
+            .ok_or(io::ErrorKind::InvalidInput)?;
         let mut done = 0;
         while let Some(rest) = head.get_mut(done..).filter(|r| !r.is_empty()) {
-            let n = read_file_at(&self.file, rest, self.base + at + done as u64)?;
+            let n = read_file_at(&self.file, rest, start + done as u64)?;
             if n == 0 {
-                rest.fill(0);
-                break;
+                // Zero padding is only valid outside the logical sample.
+                // Transforming fabricated bytes here would produce noise.
+                return Err(io::ErrorKind::UnexpectedEof.into());
             }
             done += n;
         }
         if let Some(transform) = &self.transform {
-            transform.apply(self.base + at, head);
+            transform.apply(start, head);
         }
         Ok(())
     }

@@ -66,9 +66,11 @@ pub(crate) fn sniff(
         Some(b"RIFF") if magic.get(8..12) == Some(b"ttpw") => {
             crate::ttpw::parse(size, read).map(Layout::Ttpw)
         }
-        Some(b"RIFF") => wav(size, false, read),
+        Some(b"RIFF") if magic.get(8..12) == Some(b"WAVE") => wav(size, false, read),
         Some(b"RF64") if magic.get(8..12) == Some(b"WAVE") => wav(size, true, read),
-        Some(b"FORM") => aiff(size, magic.get(8..12) == Some(b"AIFC"), read),
+        Some(b"FORM") if matches!(magic.get(8..12), Some(b"AIFF" | b"AIFC")) => {
+            aiff(size, magic.get(8..12) == Some(b"AIFC"), read)
+        }
         Some(b"fLaC") => Ok(Layout::Flac),
         Some(b"OggS") => Ok(Layout::Ogg),
         _ if magic.get(..3) == Some(b"ID3".as_slice()) => mp3(size, &read),
@@ -126,8 +128,24 @@ fn wav(
                 read(pos + 8, f.get_mut(..n).unwrap_or_default())?;
                 let u16le = |i: usize| u16::from_le_bytes(at_n(&f, i));
                 let mut tag = u16le(0);
-                if tag == 0xFFFE && n >= 26 {
+                if n < 16 || raw_len == 17 {
+                    return Err(invalid("incomplete WAV format"));
+                }
+                if tag == 0xFFFE {
+                    // Match the complete subtype GUID, not just its low word.
+                    if n < 40
+                        || u16le(16) < 22
+                        || u16le(18) > u16le(14)
+                        || f.get(26..)
+                            != Some(&[0, 0, 0, 0, 16, 0, 128, 0, 0, 170, 0, 56, 155, 113])
+                    {
+                        return Err(invalid("invalid extensible WAV format"));
+                    }
                     tag = u16le(24);
+                }
+                if u16le(12) != 0 && u16le(2).checked_mul(u16le(14).div_ceil(8)) != Some(u16le(12))
+                {
+                    return Err(invalid("WAV block alignment disagrees with frame size"));
                 }
                 let rate = u32::from_le_bytes(at_n(&f, 4));
                 format = Some((tag, u16le(2), u16le(14), rate));
@@ -179,6 +197,9 @@ fn aiff(
         let len = u64::from(u32::from_be_bytes(at_n(&head, 4)));
         match head.get(..4) {
             Some(b"COMM") => {
+                if len < if aifc { 22 } else { 18 } {
+                    return Err(invalid("incomplete AIFF common chunk"));
+                }
                 let mut c = [0; 22];
                 read(
                     pos + 8,
@@ -188,23 +209,31 @@ fn aiff(
                 let bits = u16::from_be_bytes(at_n(&c, 6));
                 let (float, big_endian) = match c.get(18..22).unwrap_or_default() {
                     _ if !aifc => (false, true),
-                    b"NONE" | b"twos" => (false, true),
-                    b"sowt" => (false, false),
-                    b"fl32" | b"FL32" => (true, true),
+                    b"NONE" | b"none" | b"twos" | b"TWOS" => (false, true),
+                    // Eight-bit AIFF is signed even for little-endian AIFC.
+                    b"sowt" | b"SOWT" => (false, bits == 8),
+                    b"fl32" | b"FL32" if bits == 32 => (true, true),
+                    b"fl64" | b"FL64" if bits == 64 => (true, true),
                     kind => {
                         let kind = String::from_utf8_lossy(kind);
                         return Err(unsupported(&format!("AIFC {kind}")));
                     }
                 };
-                comm = Some((channels, bits, float, big_endian, extended(&c)));
+                let frames = u64::from(u32::from_be_bytes(at_n(&c, 2)));
+                comm = Some((channels, bits, float, big_endian, extended(&c), frames));
             }
             Some(b"SSND") => {
-                let (channels, bits, float, big_endian, rate) =
+                let (channels, bits, float, big_endian, rate, frames) =
                     comm.ok_or_else(|| invalid("AIFF sound before its format"))?;
                 let mut o = [0; 4];
                 read(pos + 8, &mut o)?;
                 let start = pos + 16 + u64::from(u32::from_be_bytes(o));
-                let len = (pos + 8 + len).min(size).saturating_sub(start);
+                let limit = (pos + 8 + len).min(size);
+                let available = limit
+                    .checked_sub(start)
+                    .ok_or_else(|| invalid("invalid AIFF sound offset"))?;
+                // SSND can contain block padding after the last declared frame.
+                let len = available.min(frames * u64::from(channels) * u64::from(bits.div_ceil(8)));
                 return pcm((start, len), channels, bits, (float, big_endian), rate);
             }
             _ => {}

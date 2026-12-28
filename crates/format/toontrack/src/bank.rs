@@ -280,8 +280,40 @@ pub struct Head {
 /// # Errors
 /// `InvalidData` when there is no RIFF or no usable `fmt `.
 pub fn head(file: &impl ReadAt, offset: u64, size: u64) -> io::Result<Head> {
+    // A normal take fits RIFF, fmt and the data chunk header in one read.
+    // Skip long ancillary chunks by offset without fetching their payload.
+    let mut prefix = [0; 128];
+    let count = size.min(prefix.len() as u64) as usize;
+    let prefix = prefix
+        .get_mut(..count)
+        .ok_or_else(|| invalid("take prefix size"))?;
+    // An index can include padding after the RIFF. Only require bytes
+    // actually used by the parser, even if the lookahead reads short.
+    let count = match file.read_at(offset, prefix) {
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => 0,
+        result => result?,
+    };
+    let read = |at: u64, dst: &mut [u8]| {
+        let end = at
+            .checked_add(dst.len() as u64)
+            .filter(|&end| end <= size)
+            .ok_or_else(|| invalid("truncated take header"))?;
+        if end <= count as u64
+            && let Some(bytes) = prefix.get(at as usize..end as usize)
+        {
+            dst.copy_from_slice(bytes);
+            Ok(())
+        } else {
+            file.read_exact_at(
+                offset
+                    .checked_add(at)
+                    .ok_or_else(|| invalid("take offset overflow"))?,
+                dst,
+            )
+        }
+    };
     let mut riff = [0; 12];
-    file.read_exact_at(offset, &mut riff)?;
+    read(0, &mut riff)?;
     if riff.get(..4) != Some(b"RIFF") {
         return Err(invalid("take is not a RIFF"));
     }
@@ -292,13 +324,13 @@ pub fn head(file: &impl ReadAt, offset: u64, size: u64) -> io::Result<Head> {
     let mut data_end = 0u64;
     while pos + 8 <= size {
         let mut chunk = [0; 8];
-        file.read_exact_at(offset + pos, &mut chunk)?;
+        read(pos, &mut chunk)?;
         let len = u64::from(le32(&chunk, 4));
         match chunk.get(..4) {
             Some(b"fmt ") => {
                 let mut f = [0; 20];
                 let n = usize::try_from(len.min(20)).unwrap_or(0);
-                file.read_exact_at(offset + pos + 8, f.get_mut(..n).unwrap_or_default())?;
+                read(pos + 8, f.get_mut(..n).unwrap_or_default())?;
                 fmt = Some(f);
             }
             Some(b"data") => {

@@ -331,6 +331,17 @@ impl SourceConfig {
     /// Builds a `SourceConfig` from `(slot, key, value)` held-parameter entries.
     #[must_use]
     pub fn from_held(out_rate: f32, slice_frames: u64, held: &[(i8, u32, i32)]) -> Self {
+        Self::for_slot(out_rate, slice_frames, held, None)
+    }
+
+    fn for_slot(
+        out_rate: f32,
+        slice_frames: u64,
+        held: &[(i8, u32, i32)],
+        player: Option<u16>,
+    ) -> Self {
+        let mut quality = None;
+        let mut group_quality = None;
         let mut cfg = Self {
             out_rate,
             slice_frames,
@@ -338,6 +349,9 @@ impl SourceConfig {
         };
         let norm = |v: i32| (v as f32 / 1_000_000.0).clamp(0.0, 1.0);
         for &(slot, key, val) in held {
+            if slot == kontra_ir::SLOT_INTERPOLATION && player.map(u32::from) == Some(key) {
+                quality = Some(val);
+            }
             if slot == SOURCE_META_SLOT {
                 match key {
                     META_SAVED_SPEED => {
@@ -365,17 +379,7 @@ impl SourceConfig {
             }
             match key {
                 KEY_SOURCE_MODE => cfg.mode = SourceMode::from_id(val),
-                KEY_HQI_MODE => {
-                    cfg.hqi_explicit = true;
-                    cfg.hqi = match val {
-                        0 => HqiMode::Standard,
-                        1 => HqiMode::High,
-                        2 => HqiMode::Perfect,
-                        _ if val > 750_000 => HqiMode::Perfect,
-                        _ if val > 250_000 => HqiMode::High,
-                        _ => HqiMode::Standard,
-                    };
-                }
+                KEY_HQI_MODE => group_quality = Some(val),
                 KEY_TM_LEGATO => cfg.legato = val != 0,
                 KEY_TMPRO_KEEP_FORMANTS => cfg.keep_formants = val != 0,
                 KEY_SMOOTH => cfg.smooth = norm(val),
@@ -389,6 +393,10 @@ impl SourceConfig {
                 KEY_TRANSIENT_SIZE => cfg.transient_size = norm(val),
                 _ => {}
             }
+        }
+        if let Some(raw) = quality.or(group_quality) {
+            cfg.hqi_explicit = true;
+            cfg.hqi = HqiMode::from_id(kontra_ir::Interpolation::from_raw(raw).as_raw());
         }
         cfg
     }
@@ -710,9 +718,6 @@ fn apply_to_voice_ex(
         return;
     }
     voice.set_linear_interp(false);
-    if cfg.hqi == HqiMode::Perfect {
-        let _ = lanczos4_lut();
-    }
     if let Some((_, f, u)) = voice.source_hook_mut() {
         let init = (u[2] & (1 << 26)) != 0;
         write_cfg(&cfg, f, u, init);
@@ -723,6 +728,11 @@ fn apply_to_voice_ex(
     let mut u = [0u64; 3];
     write_cfg(&cfg, &mut f, &mut u, false);
     voice.set_source_hook(Some((render_hook as SourceHookFn, (d, f, u))));
+}
+
+/// Build the sinc table off the audio thread, including for initially bypassed players.
+pub fn prepare_interpolation() {
+    let _ = lanczos4_lut();
 }
 
 /// Current custom-mode OLA grain phase (`0.0..1.0`), if attached.
@@ -762,6 +772,7 @@ pub fn attach_group_mode(
         region_start,
         region_end,
         held,
+        None,
         prev_phase,
         tempo_bpm,
         live_update,
@@ -778,6 +789,7 @@ pub fn attach_group_mode_with_mods(
     region_start: u64,
     region_end: u64,
     held: &[(i8, u32, i32)],
+    player: Option<u16>,
     prev_phase: Option<f64>,
     tempo_bpm: f64,
     live_update: bool,
@@ -785,7 +797,7 @@ pub fn attach_group_mode_with_mods(
     deltas: SourceModDeltas,
 ) {
     let slice_frames = region_end.saturating_sub(region_start);
-    let mut cfg = SourceConfig::from_held(rate as f32, slice_frames, held);
+    let mut cfg = SourceConfig::for_slot(rate as f32, slice_frames, held, player);
     cfg.formant_shift = (cfg.formant_shift + deltas.formant_shift).clamp(0.0, 1.0);
     cfg.formant = (cfg.formant + deltas.formant_shift).clamp(0.0, 1.0);
     cfg.smooth = (cfg.smooth + deltas.overlap).clamp(0.0, 1.0);
@@ -1400,6 +1412,41 @@ mod window_tests {
     use super::*;
     use kontra_stream::{BlobKey, Encoding, MemSource, SampleFmt, Store, StoreConfig};
     use std::sync::Arc;
+
+    #[test]
+    fn live_source_refresh_keeps_the_selected_player_quality() {
+        use kontra_ir::Interpolation::{High, Perfect, Standard};
+        let mut group = kontra_ir::Group::DEFAULT;
+        group.set_interpolation(Perfect);
+        group.set_slot_interpolation(1, High);
+        group.set_slot_interpolation(2, Standard);
+        let mut voice = Voice::allocate();
+        for (slot, live, expected) in [
+            (1, false, Some(HqiMode::High)),
+            (1, true, Some(HqiMode::High)),
+            (2, false, None),
+            (2, true, None),
+            (0, false, Some(HqiMode::Perfect)),
+        ] {
+            attach_group_mode_with_mods(
+                &mut voice,
+                48_000,
+                0,
+                48_000,
+                &group.held,
+                Some(slot),
+                None,
+                120.0,
+                live,
+                false,
+                SourceModDeltas::default(),
+            );
+            let mode = voice
+                .source_hook()
+                .map(|(_, f, u)| unpack_config(f, u).0.hqi);
+            assert_eq!(mode, expected);
+        }
+    }
 
     #[test]
     fn loops_do_not_read_discarded_pages() {

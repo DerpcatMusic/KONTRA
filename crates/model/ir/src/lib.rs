@@ -686,6 +686,18 @@ impl Group {
         self.meta(-1, META_INTERP_KEY).map(Interpolation::from_raw)
     }
 
+    /// Overrides sampler quality for all zones sharing this player slot.
+    pub fn set_slot_interpolation(&mut self, slot: u16, quality: Interpolation) {
+        self.set_meta(SLOT_INTERPOLATION, u32::from(slot), quality.as_raw());
+    }
+
+    /// Explicit player override. Missing entries inherit the group quality.
+    #[must_use]
+    pub fn slot_interpolation(&self, slot: u16) -> Option<Interpolation> {
+        self.meta(SLOT_INTERPOLATION, u32::from(slot))
+            .map(Interpolation::from_raw)
+    }
+
     /// Restricts this group to a 0-based MIDI channel (`0..=63`), or `None` for omni.
     pub fn set_midi_channel(&mut self, channel: Option<u8>) {
         self.set_meta(-2, META_GROUP_MIDI_CH, channel.map_or(-1, i32::from));
@@ -870,6 +882,10 @@ const fn meta_hash(mut parts: &[&[u8]]) -> u32 {
     }
     h
 }
+
+/// Held metadata namespace keyed by the full unsigned Zone::slot.
+/// Separate from source metadata (-2) and beat-slice ranges (-3, -4).
+pub const SLOT_INTERPOLATION: i8 = -5;
 
 const META_INTERP_KEY: u32 = meta_hash(&[b"$ENG", b"INE_", b"PAR_HQI_MODE"]);
 const META_GROUP_MIDI_CH: u32 = meta_hash(&[b"GROUP_MIDI_CHANNEL"]);

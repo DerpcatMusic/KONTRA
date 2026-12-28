@@ -1826,7 +1826,7 @@ mod tests {
         use ir::Interpolation::{High, Perfect, Standard};
         use kontra_engine::{Engine, Event, HostNote, SampleTime, Timed};
 
-        let render = |quality| {
+        let render = |quality, override_quality| {
             let frames = 2048;
             let fmt = SampleFmt {
                 encoding: Encoding::F32,
@@ -1842,6 +1842,13 @@ mod tests {
                 }],
                 ..ir::Group::DEFAULT
             };
+            group.zones[0].slot = u16::MAX;
+            if let Some(mode) = override_quality {
+                group.set_slot_interpolation(u16::MAX, Standard);
+                group.set_slot_interpolation(u16::MAX, mode);
+                assert_eq!(group.slot_interpolation(u16::MAX), Some(mode));
+            }
+            group.set_slot_interpolation(255, Perfect);
             group.set_interpolation(quality);
             let inst = ir::Instrument {
                 samples: vec![ir::Sample {
@@ -1885,7 +1892,10 @@ mod tests {
             assert!(out.iter().flatten().any(|x| x.abs() > 0.01));
             out
         };
-        let [linear, cubic, sinc] = [Standard, High, Perfect].map(render);
+        let [linear, cubic, sinc] = [Standard, High, Perfect].map(|mode| render(mode, None));
+        assert_eq!(render(Standard, Some(Perfect)), sinc);
+        assert_eq!(render(Perfect, Some(High)), cubic);
+        assert_eq!(render(High, Some(Standard)), linear);
         for (a, b) in [(&linear, &cubic), (&cubic, &sinc), (&linear, &sinc)] {
             let delta = a
                 .iter()

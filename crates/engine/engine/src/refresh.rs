@@ -282,6 +282,7 @@ impl Engine {
                         zone.region.start,
                         zone.region.end,
                         &g.held,
+                        Some(zone.slot),
                         None,
                         tempo_now,
                         true,

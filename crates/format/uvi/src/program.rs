@@ -764,6 +764,7 @@ impl<L: Library> Translator<'_, '_, L> {
         let mut first_active = true;
         let mut interpolation: Option<(ir::Interpolation, bool)> = None;
         let mut explicit_interpolation = false;
+        let mut slot_modes: Vec<(u16, ir::Interpolation)> = Vec::new();
         let mut any_tracking = false;
         let mut extra_groups = Vec::new();
         // A player's slot is its place among the keygroup's oscillators, of
@@ -814,25 +815,10 @@ impl<L: Library> Translator<'_, '_, L> {
                 let explicit = sample_interpolation(player, &mut self.notes);
                 explicit_interpolation |= explicit.is_some();
                 let mode = explicit.unwrap_or(ir::Interpolation::High);
+                slot_modes.push((slot, mode));
                 // Scripts address all oscillator slots through one group.
-                // Prefer the first enabled player's interpolator (default High).
-                if let Some((selected, was_bypassed)) = interpolation
-                    && selected != mode
-                {
-                    let (impact, reason) = if bypassed || was_bypassed {
-                        (
-                            ir::Impact::Latent,
-                            "bypassed sample player shares the keygroup interpolator",
-                        )
-                    } else {
-                        (
-                            ir::Impact::Audible,
-                            "enabled sample players require different interpolators",
-                        )
-                    };
-                    self.notes
-                        .add(impact, reason, "per-slot interpolation unavailable");
-                }
+                // Use the first enabled player as the group default and store
+                // explicit per-slot overrides for any differing players.
                 if interpolation.is_none()
                     || (!bypassed && matches!(interpolation, Some((_, true))))
                 {
@@ -854,6 +840,11 @@ impl<L: Library> Translator<'_, '_, L> {
         }
         if explicit_interpolation && let Some((mode, _)) = interpolation {
             group.set_interpolation(mode);
+            for (slot, quality) in slot_modes {
+                if quality != mode {
+                    group.set_slot_interpolation(slot, quality);
+                }
+            }
         }
         self.out.groups.push(group);
         self.out.groups.extend(extra_groups);

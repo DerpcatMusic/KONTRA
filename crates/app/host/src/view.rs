@@ -1066,18 +1066,13 @@ impl View {
             let Shown::Ksp(live) = &mut self.shown else {
                 return None;
             };
-            let slot = self.slot;
             let set = live.tap_writes(widget, value)?;
             if let Some(w) = live.tree.widgets.get(widget).cloned() {
                 self.bump_single_widget(widget, w);
             } else {
                 self.revision += 1;
             }
-            Some(
-                set.into_iter()
-                    .map(|(id, cell, v)| (slot, id, cell, v))
-                    .collect(),
-            )
+            Some(set)
         }
         #[cfg(not(feature = "compat"))]
         {
@@ -1097,13 +1092,7 @@ impl View {
             let Shown::Ksp(live) = &mut self.shown else {
                 return None;
             };
-            let slot = self.slot;
-            let set = live.double_tap(widget, position, nui_modifiers(keys))?;
-            Some(
-                set.into_iter()
-                    .map(|(id, cell, v)| (slot, id, cell, v))
-                    .collect(),
-            )
+            live.double_tap(widget, position, nui_modifiers(keys))
         }
         #[cfg(not(feature = "compat"))]
         {
@@ -1126,19 +1115,13 @@ impl View {
             let Shown::Ksp(live) = &mut self.shown else {
                 return None;
             };
-            let slot = self.slot;
-            let set = live.drag(
+            live.drag(
                 widget,
                 phase,
                 position,
                 start_position,
                 delta,
                 nui_modifiers(keys),
-            )?;
-            Some(
-                set.into_iter()
-                    .map(|(id, cell, v)| (slot, id, cell, v))
-                    .collect(),
             )
         }
         #[cfg(not(feature = "compat"))]
@@ -1616,7 +1599,7 @@ impl View {
 }
 
 struct Look {
-    id: i32,
+    id: (u8, i32),
     present: bool,
     value: Option<i64>,
     generation: u32,
@@ -1624,6 +1607,8 @@ struct Look {
     texts: Vec<(i32, Text)>,
     menu: Vec<MenuItem>,
 }
+
+type CellRead<T> = ((u8, u32), T);
 
 type ArrayRead = (u32, bool, Box<[f64]>);
 
@@ -1643,8 +1628,8 @@ pub struct LookFrame {
     pub(crate) ui_epoch: u64,
     slot: u8,
     looks: Box<[Look]>,
-    cells: Box<[(u32, Option<i64>)]>,
-    strings: Box<[(u32, Text)]>,
+    cells: Box<[CellRead<Option<i64>>]>,
+    strings: Box<[CellRead<Text>]>,
     page: Option<Page>,
     widgets: Box<[Option<WidgetLook>]>,
     geoms: Box<[Option<WidgetGeom>]>,
@@ -1741,14 +1726,27 @@ impl LookFrame {
 
     #[cfg(feature = "compat")]
     fn new(slot: u8, live: &Live, face: &Face, now: &dyn Looks) -> Box<Self> {
-        let (mut ids, mut cells, mut strings) = live.reads(face);
+        let (ids, cells, strings) = live.reads(face);
+        let mut ids: Vec<_> = ids.into_iter().map(|id| (slot, id)).collect();
+        let mut cells: Vec<_> = cells.into_iter().map(|c| (slot, c)).collect();
+        let mut strings: Vec<_> = strings.into_iter().map(|c| (slot, c)).collect();
+        for (owner, id, storage) in live.sibling_reads(face) {
+            ids.push((owner, id));
+            match storage {
+                kontra_ksp::Cells::Int { base, len } | kontra_ksp::Cells::Real { base, len } => {
+                    cells.extend((base..base + len).map(|c| (owner, c)))
+                }
+                kontra_ksp::Cells::Text { base, .. } => strings.push((owner, base)),
+                _ => {}
+            }
+        }
         sort_dedup(&mut ids);
         sort_dedup(&mut cells);
         sort_dedup(&mut strings);
         let looks = ids
             .into_iter()
             .map(|id| {
-                let l = now.control_look(slot, id);
+                let l = now.control_look(id.0, id.1);
                 let cap = |n: usize| (n * ROOM).max(MIN_ROOM);
                 Look {
                     id,
@@ -1923,7 +1921,7 @@ impl LookFrame {
     pub(crate) fn fill(&mut self, engine: &Engine) {
         let mut whole = true;
         for l in &mut *self.looks {
-            let Some(c) = engine.control_look(self.slot, l.id) else {
+            let Some(c) = engine.control_look(l.id.0, l.id.1) else {
                 l.present = false;
                 continue;
             };
@@ -1945,16 +1943,17 @@ impl LookFrame {
             l.generation = c.generation;
         }
         for (cell, value) in &mut *self.cells {
-            *value = engine.script_cell_in(self.slot, *cell as usize);
+            *value = engine.script_cell_in(cell.0, cell.1 as usize);
         }
-        let vm = engine.vm(self.slot);
         for (cell, text) in &mut *self.strings {
-            *text = vm
-                .and_then(|vm| vm.text(*cell as usize))
+            *text = engine
+                .vm(cell.0)
+                .and_then(|vm| vm.text(cell.1 as usize))
                 .copied()
                 .unwrap_or(Text::EMPTY);
         }
         self.page = engine.page(self.slot).copied();
+        let vm = engine.vm(self.slot);
         whole &= copy(&mut self.keys, engine.keys());
         self.pressed_support = engine.key_pressed_support();
         self.message = Text::from_str_cut(engine.last_message()).0;
@@ -2128,8 +2127,8 @@ impl LookFrame {
     }
 
     #[cfg(feature = "compat")]
-    fn lookup<'a, T>(&self, slot: u8, list: &'a [(u32, T)], n: usize) -> Option<&'a T> {
-        let key = u32::try_from(n).ok().filter(|_| slot == self.slot)?;
+    fn lookup<'a, T>(&self, slot: u8, list: &'a [CellRead<T>], n: usize) -> Option<&'a T> {
+        let key = (slot, u32::try_from(n).ok()?);
         let at = list.binary_search_by_key(&key, |c| c.0).ok()?;
         Some(&list.get(at)?.1)
     }
@@ -2164,11 +2163,15 @@ fn copy<T: Copy>(to: &mut Vec<T>, from: &[T]) -> bool {
 
 #[cfg(feature = "compat")]
 impl Looks for LookFrame {
+    fn exposed_controls(&self, slot: u8) -> bool {
+        slot != self.slot && self.looks.binary_search_by_key(&slot, |l| l.id.0).is_ok()
+    }
+
     fn control_look(&self, slot: u8, id: i32) -> Option<ControlLook<'_>> {
-        if slot != self.slot {
-            return None;
-        }
-        let n = self.looks.binary_search_by_key(&id, |l| l.id).ok()?;
+        let n = self
+            .looks
+            .binary_search_by_key(&(slot, id), |l| l.id)
+            .ok()?;
         let l = self.looks.get(n).filter(|l| l.present)?;
         Some(ControlLook {
             value: l.value,
@@ -2231,6 +2234,76 @@ mod tests {
         assert_eq!(candidates(6, |s| ranks[s]), [4, 3, 0, 1, 2, 5]);
     }
 
+    #[cfg(feature = "compat")]
+    #[test]
+    #[ignore = "set KONTRA_NATIVE_MULTI to the installed multi's instrument slot"]
+    fn installed_native_page_copies_exposed_controls() {
+        use kontra_stream::{Store, StoreConfig};
+        let path = std::path::PathBuf::from(std::env::var_os("KONTRA_NATIVE_MULTI").unwrap());
+        let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+        let loaded = crate::instrument::load(&path, 48000, &mut store).unwrap();
+        let mut engine = Engine::new(std::sync::Arc::new(loaded.plan), store.client(), 48000);
+        let mut view = View::of(&loaded.faces, &loaded.pages, &engine, Some(&path)).unwrap();
+        let slot = loaded
+            .faces
+            .iter()
+            .position(|f| f.as_ref().is_some_and(Face::has_native))
+            .unwrap();
+        if view.active_perf_slot() != slot {
+            assert!(view.set_perf_slot(slot));
+        }
+        assert!(
+            view.tree().unsupported.is_empty(),
+            "{:?}",
+            view.tree().unsupported
+        );
+        let mut frame = view.frame.take().unwrap();
+        frame.fill(&engine);
+        assert!(frame.is_whole());
+        let mut checked = 0;
+        for look in &frame.looks {
+            let (owner, id) = look.id;
+            if owner == frame.slot {
+                continue;
+            }
+            assert!(frame.exposed_controls(owner));
+            assert_eq!(
+                frame.control_look(owner, id).unwrap().value,
+                engine.control_look(owner, id).unwrap().value
+            );
+            checked += 1;
+        }
+        assert!(checked > 0);
+        view.refresh(&loaded.faces, Some(&path), frame);
+        let taps: Vec<_> = view
+            .tree()
+            .widgets
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| !w.hidden && w.name.starts_with("native_ui tap"))
+            .map(|(i, _)| i)
+            .collect();
+        let mut routed = 0;
+        for tap in taps {
+            for press in [1., 0.] {
+                for (owner, id, cell, value) in view.tap_writes(tap, press).unwrap_or_default() {
+                    if usize::from(owner) == slot {
+                        continue;
+                    }
+                    engine.set_click(owner, id, [false; 3], cell);
+                    engine.set_control(owner, id, value);
+                    routed += 1;
+                }
+            }
+        }
+        let mut frame = view.frame.take().unwrap();
+        frame.fill(&engine);
+        assert!(frame.is_whole());
+        view.refresh(&loaded.faces, Some(&path), frame);
+        eprintln!("page {slot}, {checked} exposed controls, {routed} sibling writes");
+        assert!(routed > 0);
+    }
+
     #[test]
     fn copied_table_cells_update_the_live_tree() {
         let page = kontra_lua::compile(r#"Table{"curve", 2, 0, 0, 1, false}"#, &[], &[])
@@ -2252,7 +2325,7 @@ mod tests {
     fn an_outgrown_ksp_frame_grows_buffers_and_forgets_partial_looks() {
         let mut frame = LookFrame::empty(0);
         frame.looks = vec![Look {
-            id: 1,
+            id: (0, 1),
             present: true,
             value: Some(1),
             generation: 3,

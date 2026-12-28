@@ -406,13 +406,13 @@ pub fn translate_layers(
 
     // 3. Determine pitched note bounds (accounting for capo + per-string detunes)
     //    to choose non-colliding low keyswitch octave (`24` or `12`) and high-octave FX base.
-    let min_pitched_root = layers
+    let min_pitched_note = layers
         .iter()
         .flat_map(|l| l.config.samples.iter())
         .filter(|s| s.root_note > 0)
         .map(|s| {
             let tuner = string_tuner_for_group(&s.group_name, &string_tuners);
-            shift_note(s.root_note, capo + tuner)
+            shift_note(s.note_range_left.min(s.note_range_right), capo + tuner)
         })
         .min()
         .unwrap_or(40);
@@ -426,7 +426,7 @@ pub fn translate_layers(
         })
         .max()
         .unwrap_or(88);
-    let ks_base = guitar::keyswitch_base_note(min_pitched_root);
+    let ks_base = guitar::keyswitch_base_note(min_pitched_note);
     let fx_base = max_pitched_note.saturating_add(1).clamp(89, 127);
 
     // 4. Collect distinct keyswitch slots used across all layers.

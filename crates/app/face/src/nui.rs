@@ -24,31 +24,53 @@ pub struct Native {
 impl Face {
     /// Bind declarations in the same script scope. Only slots that actually
     /// publish their controls at runtime participate in the page's lookup.
-    pub fn bind_native_page(
-        &mut self,
-        faces: &[Option<Self>],
+    pub fn bind_native_pages(
+        faces: &mut [Option<Self>],
         scope_start: usize,
         container: Option<&std::path::Path>,
     ) {
-        let Some(native) = &mut self.native else {
-            return;
-        };
+        // Finish a scope before resolving either direction. Temporarily
+        // detach each page so it can borrow the declaration list.
+        for index in scope_start..faces.len() {
+            let Some(page) = faces.get_mut(index).and_then(Option::as_mut) else {
+                continue;
+            };
+            let Some(mut native) = page.native.take() else {
+                continue;
+            };
+            native.bind(faces, index, scope_start, container);
+            if let Some(page) = faces.get_mut(index).and_then(Option::as_mut) {
+                page.native = Some(native);
+            }
+        }
+    }
+}
+
+impl Native {
+    fn bind(
+        &mut self,
+        faces: &[Option<Face>],
+        owner: usize,
+        scope_start: usize,
+        container: Option<&std::path::Path>,
+    ) {
         // A folded player has a separate resource archive from the instrument.
         // Keep only the tool name, never a machine path, in the interface.
-        native.tool = container
+        self.tool = container
             .and_then(super::picture::tool_name)
             .map(str::to_owned);
-        native.siblings = faces
+        self.siblings = faces
             .iter()
             .enumerate()
             .skip(scope_start)
+            .filter(|(index, _)| *index != owner)
             .rev()
             .filter_map(|(i, face)| {
                 let source = face.as_ref()?;
                 // Keep the declaration metadata only, never another page's modules or bindings.
                 Some((
                     u8::try_from(i).ok()?,
-                    Self {
+                    Face {
                         controls: source.controls.clone(),
                         symbols: source.symbols.clone(),
                         view: source.view.clone(),
@@ -62,9 +84,7 @@ impl Face {
             })
             .collect();
     }
-}
 
-impl Native {
     /// The page among a script's library files, if it loads one.
     pub(super) fn of(data: &[(String, Vec<u8>)]) -> Option<Self> {
         let (_, entry) = data.iter().find(|(n, _)| n == "native_ui.entry")?;
@@ -209,12 +229,20 @@ struct MeterBinding {
     channel: usize,
 }
 
+struct Sibling {
+    index: usize,
+    key: super::Key,
+    seen: super::Seen,
+}
+
 /// A page shown: its state, where its widgets start in the tree, its size
 /// and where its instances were placed.
 pub(crate) struct Shown {
     page: nui::Page,
     /// Each control's UI id, by the page's id.
-    controls: Vec<(i32, String)>,
+    controls: Vec<(u8, i32, String)>,
+    siblings: Vec<Sibling>,
+    owner: u8,
     /// Each KSP level meter's NUI name and engine bus/channel.
     meters: Vec<MeterBinding>,
     first: usize,
@@ -311,21 +339,22 @@ pub(super) fn face(
     bld: &mut Builder<'_>,
     face: &Face,
     native: &Native,
+    owner: u8,
     decls: &[Decl<'_>],
     engine: &dyn super::Looks,
 ) -> Option<Shown> {
     let first = bld.ui.widgets.len();
     let (mut read, mut values) = read(bld, first, face, decls);
     let meters = meter_bindings(bld, first);
-    let controls = decls
+    let mut controls: Vec<_> = decls
         .iter()
         .zip(&read)
-        .map(|(d, c)| (d.id, c.name.clone()))
+        .map(|(d, c)| (owner, d.id, c.name.clone()))
         .collect();
-    // Local names win. Sibling ids are slot-local, so never add them to
-    // the current slot's gesture write map.
+    // Resolve names once for both reads and writes. Local names win.
+    let mut siblings = Vec::new();
     let mut names: std::collections::HashSet<_> = read.iter().map(|c| c.name.clone()).collect();
-    for (slot, sibling) in &native.siblings {
+    for (index, (slot, sibling)) in native.siblings.iter().enumerate() {
         if !engine.exposed_controls(*slot) {
             continue;
         }
@@ -337,13 +366,13 @@ pub(super) fn face(
             if !names.insert(name.to_owned()) {
                 continue;
             }
-            let table = match (d.kind, d.cells) {
-                (ControlKind::Table, kontra_ksp::Cells::Int { base, len }) => (base..base + len)
-                    .map(|n| engine.script_cell_in(*slot, n as usize).map(|v| v as f64))
-                    .collect(),
-                _ => None,
-            };
-            read.push(control(sibling, &d, table));
+            controls.push((*slot, d.id, name.to_owned()));
+            siblings.push(Sibling {
+                index,
+                key,
+                seen: super::Seen::of(&d, *slot, engine),
+            });
+            read.push(sibling_control(sibling, &d, *slot, engine));
             if let Some(value) = d.look.value {
                 values.push((name.to_owned(), value as f64));
             }
@@ -385,6 +414,8 @@ pub(super) fn face(
     Some(Shown {
         page,
         controls,
+        siblings,
+        owner,
         meters,
         first,
         size,
@@ -393,26 +424,59 @@ pub(super) fn face(
     })
 }
 
+fn sibling_control(face: &Face, d: &Decl<'_>, slot: u8, engine: &dyn super::Looks) -> Control {
+    let table = match (d.kind, d.cells) {
+        (ControlKind::Table, kontra_ksp::Cells::Int { base, len }) => (base..base + len)
+            .map(|n| engine.script_cell_in(slot, n as usize).map(|v| v as f64))
+            .collect(),
+        _ => None,
+    };
+    control(face, d, table)
+}
+
 impl Shown {
+    pub(super) fn changes(
+        &mut self,
+        face: &Face,
+        engine: &dyn super::Looks,
+    ) -> Vec<(Control, Option<i64>)> {
+        let Some(native) = &face.native else {
+            return Vec::new();
+        };
+        self.siblings
+            .iter_mut()
+            .filter_map(|binding| {
+                let (slot, source) = native.siblings.get(binding.index)?;
+                let d = super::decl(source, *slot, engine, binding.key)?;
+                let now = super::Seen::of(&d, *slot, engine);
+                if binding.seen == now {
+                    return None;
+                }
+                binding.seen = now;
+                Some((sibling_control(source, &d, *slot, engine), d.look.value))
+            })
+            .collect()
+    }
+
     /// Whether a state the page keeps changed: [`Shown::refresh`] has
     /// something to render again even when no control moved.
     pub(super) fn dirty(&self) -> bool {
         self.page.dirty()
     }
 
-    fn map_writes(&self, writes: Vec<nui::Write>) -> Vec<(i32, u32, i64)> {
+    fn map_writes(&self, writes: Vec<nui::Write>) -> Vec<(u8, i32, u32, i64)> {
         writes
             .into_iter()
             .filter_map(|w| {
-                let (ui_id, _) = self.controls.iter().find(|(_, name)| *name == w.id)?;
-                Some((*ui_id, w.index.unwrap_or(0), w.value.round() as i64))
+                let (slot, ui_id, _) = self.controls.iter().find(|(_, _, name)| *name == w.id)?;
+                Some((*slot, *ui_id, w.index.unwrap_or(0), w.value.round() as i64))
             })
             .collect()
     }
 
     /// The user pressed (`value` 1) or let go (0) of tap or drag area `w`:
-    /// runs `start` or `complete` and returns `(UI id, cell index, raw value)`.
-    pub(super) fn tap_writes(&mut self, w: &ui::Widget, value: f64) -> Vec<(i32, u32, i64)> {
+    /// runs `start` or `complete` and returns `(slot, UI id, cell index, raw value)`.
+    pub(super) fn tap_writes(&mut self, w: &ui::Widget, value: f64) -> Vec<(u8, i32, u32, i64)> {
         let n = if let Some(rest) = w.name.strip_prefix(TAP) {
             let mut words = rest.split_whitespace();
             let (start, complete) = (words.next(), words.next());
@@ -449,7 +513,7 @@ impl Shown {
     pub(super) fn tap(&mut self, w: &ui::Widget, value: f64) -> Vec<(i32, i64)> {
         self.tap_writes(w, value)
             .into_iter()
-            .map(|(ui_id, _cell, raw)| (ui_id, raw))
+            .filter_map(|(slot, ui_id, _cell, raw)| (slot == self.owner).then_some((ui_id, raw)))
             .collect()
     }
 
@@ -459,7 +523,7 @@ impl Shown {
         w: &ui::Widget,
         position: [f64; 2],
         modifiers: nui::Modifiers,
-    ) -> Vec<(i32, u32, i64)> {
+    ) -> Vec<(u8, i32, u32, i64)> {
         let mut words = w
             .name
             .strip_prefix(TAP)
@@ -489,7 +553,7 @@ impl Shown {
         w: &ui::Widget,
         phase: nui::DragPhase,
         event: nui::Event,
-    ) -> Vec<(i32, u32, i64)> {
+    ) -> Vec<(u8, i32, u32, i64)> {
         let mut words = w
             .name
             .strip_prefix(DRAG)
@@ -595,8 +659,15 @@ impl Shown {
         bld: &mut Builder<'_>,
         face: &Face,
         decls: &[Decl<'_>],
+        siblings: Vec<(Control, Option<i64>)>,
     ) -> Vec<ui::WidgetRef> {
-        let (controls, values) = read(bld, self.first, face, decls);
+        let (mut controls, mut values) = read(bld, self.first, face, decls);
+        for (control, value) in siblings {
+            if let Some(v) = value {
+                values.push((control.name.clone(), v as f64));
+            }
+            controls.push(control);
+        }
         let out = match self.page.update(&values, &controls) {
             Ok(out) => out,
             Err(e) => {
@@ -678,6 +749,21 @@ const PAGE: ui::Size = ui::Size {
 };
 
 impl super::Live {
+    /// Winning exposed controls and their backing cells, resolved during page construction.
+    pub fn sibling_reads(&self, face: &Face) -> impl Iterator<Item = (u8, i32, kontra_ksp::Cells)> {
+        self.native
+            .iter()
+            .flat_map(|shown| &shown.siblings)
+            .filter_map(|binding| {
+                let (slot, source) = face.native.as_ref()?.siblings.get(binding.index)?;
+                Some((
+                    *slot,
+                    binding.key.id,
+                    source.controls.get(binding.key.control?)?.2,
+                ))
+            })
+    }
+
     /// The user pressed (`value` 1) or let go (0) of `widget`, a native_ui
     /// page's tap or drag area: the controls the page set, as (UI id, value);
     /// `None` for any other widget.
@@ -692,8 +778,8 @@ impl super::Live {
     }
 
     /// Like [`Self::tap`], preserving 0-based table cell indices for `ui_table`
-    /// writes (`(UI id, cell index, raw value)`).
-    pub fn tap_writes(&mut self, widget: usize, value: f64) -> Option<Vec<(i32, u32, i64)>> {
+    /// writes (`(slot, UI id, cell index, raw value)`).
+    pub fn tap_writes(&mut self, widget: usize, value: f64) -> Option<Vec<(u8, i32, u32, i64)>> {
         let w = self.tree.widgets.get_mut(widget).filter(|w| {
             w.name.starts_with(TAP) || w.name.starts_with(DRAG) || w.name.starts_with(WHEEL)
         })?;
@@ -702,13 +788,13 @@ impl super::Live {
     }
 
     /// Dispatches a double-click (`on_tap_gesture(double = ...)`) on a native_ui
-    /// tap area, returning `(UI id, cell index, raw value)` writes.
+    /// tap area, returning `(slot, UI id, cell index, raw value)` writes.
     pub fn double_tap(
         &mut self,
         widget: usize,
         position: [f64; 2],
         modifiers: nui::Modifiers,
-    ) -> Option<Vec<(i32, u32, i64)>> {
+    ) -> Option<Vec<(u8, i32, u32, i64)>> {
         let w = self
             .tree
             .widgets
@@ -718,7 +804,7 @@ impl super::Live {
     }
 
     /// Dispatches a Lua `on_drag_gesture` (`start`, `update`, or `complete`) on
-    /// a native_ui drag area, returning `(UI id, cell index, raw value)` writes.
+    /// a native_ui drag area, returning `(slot, UI id, cell index, raw value)` writes.
     pub fn drag(
         &mut self,
         widget: usize,
@@ -727,7 +813,7 @@ impl super::Live {
         start_position: [f64; 2],
         delta: [f64; 2],
         modifiers: nui::Modifiers,
-    ) -> Option<Vec<(i32, u32, i64)>> {
+    ) -> Option<Vec<(u8, i32, u32, i64)>> {
         let w = self
             .tree
             .widgets

@@ -68,7 +68,7 @@ fn export_file_name(raw: &str) -> String {
 pub(crate) struct DiskFiles {
     pub(crate) saves: Option<PathBuf>,
     pub(crate) rc: Option<Text>,
-    pub(crate) data: Option<PathBuf>,
+    pub(crate) data: Option<Arc<[PathBuf]>>,
     #[cfg(feature = "compat")]
     pub(crate) resources: Option<Arc<Mutex<kontra_format_kontakt::Resources>>>,
     pub(crate) missing: Arc<Mutex<Vec<String>>>,
@@ -129,22 +129,90 @@ impl files::Files for DiskFiles {
     }
 }
 
-/// The library's `Data` folder (KSP `load_array`/`save_array` mode 1): the
-/// `Samples/Data` beside the instrument or its resource container, or a
-/// `Data` folder beside the instrument.
-pub(crate) fn data_folder(source: Option<&Path>) -> Option<PathBuf> {
-    let parent = source?.parent()?;
-    for dir in parent.ancestors().take(4) {
-        let candidate = dir.join("Samples").join("Data");
-        if candidate.is_dir() {
-            return Some(candidate);
+/// Keep all existing roots. A library can ship only some of its files
+/// locally and install the rest in the user's application data directory.
+pub(crate) fn data_folder(source: Option<&Path>) -> Option<Arc<[PathBuf]>> {
+    #[cfg(target_os = "macos")]
+    let bases = [
+        dirs::data_dir(),
+        Some(PathBuf::from("/Library/Application Support")),
+        #[cfg(feature = "compat")]
+        dirs::home_dir().map(|p| p.join("Documents/Native Instruments")),
+    ];
+    #[cfg(windows)]
+    let bases = [
+        dirs::data_local_dir(),
+        dirs::data_dir(),
+        std::env::var_os("PUBLIC").map(|p| PathBuf::from(p).join("Documents")),
+    ];
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let bases = [dirs::data_dir()];
+    data_folders(source?, bases.into_iter().flatten())
+}
+
+fn data_folders(source: &Path, bases: impl Iterator<Item = PathBuf>) -> Option<Arc<[PathBuf]>> {
+    use kontra_format::paths::resolve_case_insensitive_bounded as resolve;
+    let parent = source.parent()?;
+    let root = parent
+        .ancestors()
+        .find(|dir| {
+            dir.file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case("Instruments"))
+        })
+        .and_then(Path::parent);
+    // Unmarked bundles historically allow patches up to three folders
+    // below Data. Stop at the first such bundle, never at a sibling.
+    let mut library = root.unwrap_or(parent);
+    let mut folders = Vec::new();
+    for (depth, dir) in parent.ancestors().enumerate() {
+        for rel in ["Samples/Data", "Data"] {
+            if let Some(folder) = resolve(dir, dir, rel, None).filter(|p| p.is_dir()) {
+                folders.push(folder);
+            }
         }
-        let candidate = dir.join("Data");
-        if candidate.is_dir() {
-            return Some(candidate);
+        if root.is_none() && !folders.is_empty() {
+            library = dir;
+            break;
+        }
+        if Some(dir) == root || (root.is_none() && depth == 3) {
+            break;
         }
     }
-    None
+    // Never search other libraries by filename. Dots in a library's
+    // directory name are significant, so keep the complete component.
+    if let Some(name) = library.file_name().and_then(|n| n.to_str())
+        && !name.contains(['|', '\\'])
+        && name.trim() == name
+    {
+        let rel = format!("{name}/Data");
+        for base in bases {
+            if let Some(folder) = resolve(&base, &base, &rel, None).filter(|p| p.is_dir()) {
+                folders.push(folder);
+            }
+        }
+    }
+    (!folders.is_empty()).then(|| folders.into())
+}
+
+fn read_data(folders: &[PathBuf], name: &str) -> Option<Vec<u8>> {
+    let mut parts = name
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .peekable();
+    while parts.next_if_eq(&"..").is_some() {}
+    let _ = parts.next_if(|p| p.eq_ignore_ascii_case("Samples"));
+    let stripped = parts
+        .next_if(|p| p.eq_ignore_ascii_case("Data"))
+        .map(|_| parts.collect::<Vec<_>>().join("/"));
+    folders.iter().find_map(|dir| {
+        std::iter::once(name)
+            .chain(stripped.as_deref())
+            .find_map(|rel| {
+                let file =
+                    kontra_format::paths::resolve_case_insensitive_bounded(dir, dir, rel, None)?;
+                bounded(&file)
+            })
+    })
 }
 
 /// The user's own save folder for scripts' arrays, for the plugin's rack.
@@ -193,7 +261,7 @@ pub(super) fn saved(saves: Option<&Path>, path: &Path) -> Option<PathBuf> {
 fn read(
     saves: Option<&Path>,
     rc: Option<&str>,
-    data: Option<&Path>,
+    data: Option<&[PathBuf]>,
     path: &str,
 ) -> Option<Vec<u8>> {
     read_with_resources(saves, rc, data, None, None, path)
@@ -235,7 +303,7 @@ fn read_from_resources(
 fn read_with_resources(
     saves: Option<&Path>,
     rc: Option<&str>,
-    data: Option<&Path>,
+    data: Option<&[PathBuf]>,
     #[cfg(feature = "compat")] resources: Option<&Mutex<kontra_format_kontakt::Resources>>,
     #[cfg(not(feature = "compat"))] _resources: Option<&()>,
     missing: Option<&Mutex<Vec<String>>>,
@@ -246,22 +314,14 @@ fn read_with_resources(
     let rc_norm = rc.map(normalize_separators);
     let found = saved(saves, path)
         .and_then(|s| bounded(&s))
-        .or_else(|| bounded(path))
         .or_else(|| {
-            let data = data?;
-            let name = path.to_str()?;
-            let found =
-                kontra_format::paths::resolve_case_insensitive_bounded(data, data, name, None)
-                    .or_else(|| {
-                        let stripped = name
-                            .strip_prefix("Data/")
-                            .or_else(|| name.strip_prefix("data/"))?;
-                        kontra_format::paths::resolve_case_insensitive_bounded(
-                            data, data, stripped, None,
-                        )
-                    })?;
-            bounded(&found)
+            if path.is_absolute() || data.is_none() {
+                bounded(path)
+            } else {
+                None
+            }
         })
+        .or_else(|| read_data(data?, norm.as_ref()))
         .or_else(|| {
             let rc = Path::new(rc_norm.as_deref()?);
             let rest = path.strip_prefix(rc).ok()?.to_str()?;
@@ -453,7 +513,7 @@ impl Rack {
 pub(super) fn answer(
     saves: Option<&Path>,
     rc: Option<&str>,
-    data: Option<&Path>,
+    data: Option<&[PathBuf]>,
     request: FileRequest,
 ) -> FileReply {
     answer_with_resources(saves, rc, data, None, None, request)
@@ -462,7 +522,7 @@ pub(super) fn answer(
 fn answer_with_resources(
     saves: Option<&Path>,
     rc: Option<&str>,
-    data: Option<&Path>,
+    data: Option<&[PathBuf]>,
     #[cfg(feature = "compat")] resources: Option<&Mutex<kontra_format_kontakt::Resources>>,
     #[cfg(not(feature = "compat"))] resources: Option<&()>,
     missing: Option<&Mutex<Vec<String>>>,
@@ -556,7 +616,9 @@ mod tests {
         std::fs::write(lib.join("Samples/Data/StoreKit.nka"), b"%StoreKit\n3\n4\n").unwrap();
         let data = super::data_folder(Some(&lib.join("Instruments/Kit.nki")));
         let saves = root.join("saves");
-        assert_eq!(data.as_deref(), Some(lib.join("Samples/Data").as_path()));
+        assert_eq!(data.as_deref(), Some([lib.join("Samples/Data")].as_slice()));
+        let nested = super::data_folders(&lib.join("Patches/Section/Kit.nki"), std::iter::empty());
+        assert_eq!(nested, data);
         assert_eq!(
             super::read(None, None, data.as_deref(), "storekit.nka").as_deref(),
             Some(&b"%StoreKit\n3\n4\n"[..])
@@ -568,6 +630,51 @@ mod tests {
             Some(&b"%StoreKit\n7\n"[..])
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn application_data_is_scoped_to_the_instruments_library() {
+        use kontra_engine::files::Files as _;
+        let root = std::env::temp_dir().join(format!("kontra-scoped-{}", std::process::id()));
+        let base = root.join("Application Support");
+        let local = root.join("Library Alpha");
+        let installed = base.join("library alpha/dAtA");
+        let sibling = base.join("Library Beta/Data");
+        for dir in [
+            &sibling,
+            &installed,
+            &local.join("Samples/Data"),
+            &local.join("Data"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let name = "Engine__Settings.nka";
+        std::fs::write(sibling.join(name), b"wrong").unwrap();
+        std::fs::write(installed.join(name), b"right").unwrap();
+        std::fs::write(local.join("Data/Test.mid"), b"MThd").unwrap();
+        let disk = super::DiskFiles {
+            data: super::data_folders(
+                &local.join("INSTRUMENTS/Section/Patch.nki"),
+                std::iter::once(base),
+            ),
+            ..super::DiskFiles::default()
+        };
+        for path in [
+            name,
+            r"..\DATA\engine__settings.NKA",
+            "Samples/Data/Engine__Settings.nka",
+        ] {
+            assert_eq!(disk.read(path).as_deref(), Some(b"right".as_slice()));
+        }
+        assert_eq!(
+            disk.read("../Data/test.mid").as_deref(),
+            Some(b"MThd".as_slice())
+        );
+        assert!(disk.missing_files().is_empty());
+        std::fs::remove_file(installed.join(name)).unwrap();
+        assert!(disk.read(name).is_none());
+        assert_eq!(disk.missing_files(), [name]);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// Windows backslash paths like `"Data\\mappings.nka"` normalize to `/`

@@ -7,8 +7,8 @@ before editing. Published archive SHA256:
 Its `.cargo_vcs_info.json` records upstream commit
 `6d533f26150953a882a6a111ebd13f0abf7129d5`, path `symphonia-bundle-flac`.
 The normalized Cargo manifest, original manifest, README, upstream lock and
-all original source files are retained. Only `src/decoder.rs` and
-`src/validate.rs` are modified;
+all original source files are retained. The modified sources are `src/decoder.rs`, `src/validate.rs`,
+`src/parser.rs` and `src/demuxer.rs`;
 this document and the full `LICENSE-MPL-2.0` are added. All original source
 copyright/MPL headers are retained. This is a local path source override of
 the existing version, not a registry-cache edit, replacement parser, alternate
@@ -66,3 +66,10 @@ substituting the original crates.io archive.
 The full MPL text was obtained from upstream's v0.5.5 LICENSE:
 <https://raw.githubusercontent.com/pdeljanov/Symphonia/v0.5.5/LICENSE>, SHA256
 `c76f740d1521b9bed9ca7a04ad526c310493c62621b1341d623b431736533b30`.
+
+
+The demuxer resets parser history before repositioning a seekable stream.
+An exact frame boundary leaves resync at the same byte offset. Without an
+explicit reset, a backward seek can retain the previous sequence number and
+reject subsequent frame headers as out of order. The stream regression reads
+the final frame, then crosses the first frame boundary on a backward seek.

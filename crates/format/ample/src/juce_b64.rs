@@ -133,8 +133,18 @@ pub fn decode(input: &[u8]) -> Result<Vec<u8>, DecodeError> {
         .get(dot + 1..)
         .ok_or(DecodeError::MissingLengthPrefix)?;
 
-    let mut out = Vec::with_capacity(declared);
+    // The body bounds the allocation even if the length field is corrupt.
+    let mut out = Vec::with_capacity(declared.min(body.len()));
     for (chunk_idx, chunk) in body.chunks(4).enumerate() {
+        if let [a, b, c, d] = *chunk {
+            let [x, y, z, w] =
+                [a, b, c, d].map(|byte| LUT.get(usize::from(byte)).copied().unwrap_or(0xff));
+            if (x | y | z | w) < 64 {
+                out.extend_from_slice(&[x | y << 6, y >> 2 | z << 4, z >> 4 | w << 2]);
+                continue;
+            }
+            // Decode individually below to preserve the exact error offset.
+        }
         if chunk.len() == 1 {
             return Err(DecodeError::TrailingSingleChar);
         }

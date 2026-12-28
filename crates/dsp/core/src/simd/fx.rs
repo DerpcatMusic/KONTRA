@@ -1817,6 +1817,34 @@ pub fn sine_4_f64(cycles: [f64; 4]) -> [f64; 4] {
     vectorize(Work(cycles))
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn sine_4_span_avx2_auto(phases: &mut [[f64; 4]]) {
+    for p in phases {
+        *p = sine_4_f64_inner(*p);
+    }
+}
+
+/// Evaluate four phase offsets per frame, dispatching once per span.
+pub fn sine_4_span(phases: &mut [[f64; 4]]) {
+    #[cfg(target_arch = "x86_64")]
+    if moose_simd::tier() >= Tier::Avx2 {
+        // SAFETY: `moose_simd::tier() >= Tier::Avx2` verified AVX2 at runtime.
+        return unsafe { sine_4_span_avx2_auto(phases) };
+    }
+    struct Work<'a>(&'a mut [[f64; 4]]);
+    impl Vectorize for Work<'_> {
+        type Output = ();
+        #[inline(always)]
+        fn run(self) {
+            for phases in self.0 {
+                *phases = sine_4_f64_inner(*phases);
+            }
+        }
+    }
+    vectorize(Work(phases));
+}
+
 /// Bit-exact stereo first-order allpass cascade for `Phaser` (AVX2 `__m128` register stages, no FMA).
 #[inline]
 #[allow(clippy::too_many_arguments)]

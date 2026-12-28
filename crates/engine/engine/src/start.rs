@@ -417,6 +417,7 @@ impl Engine {
                         zone.region.start,
                         zone.region.end,
                         &g.held,
+                        Some(zone.slot),
                         prev_ph,
                         f64::from(self.tempo),
                         false,

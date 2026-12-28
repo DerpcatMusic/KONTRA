@@ -212,7 +212,7 @@ fn opened_in(sample: &ir::Sample, file: Arc<File>) -> io::Result<Opened> {
                     ..
                 }
                 | Pcm {
-                    bits: 32,
+                    bits: 32 | 64,
                     float: true,
                     ..
                 } => (Encoding::F32, Some(pcm)),
@@ -332,6 +332,9 @@ fn opened_in(sample: &ir::Sample, file: Arc<File>) -> io::Result<Opened> {
             )
         }
     };
+    if !(1..=crate::MAX_CHANNELS).contains(&usize::from(opened.fmt.channels)) {
+        return Err(unsupported(format!("{} channels", opened.fmt.channels)));
+    }
     if opened.rate == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -370,6 +373,13 @@ fn unsupported(what: String) -> io::Error {
 
 impl Pcm {
     fn value(self, b: &[u8]) -> f32 {
+        if let Ok(bytes) = <[u8; 8]>::try_from(b) {
+            return if self.big_endian {
+                f64::from_be_bytes(bytes)
+            } else {
+                f64::from_le_bytes(bytes)
+            } as f32;
+        }
         let mut raw = [0u8; 4];
         let width = usize::from(self.bits / 8);
         for (i, byte) in b.iter().take(width).enumerate() {
@@ -407,11 +417,23 @@ impl Source for PcmSource {
     fn read(&self, first: u64, out: &mut [u8]) -> io::Result<()> {
         let frame = (self.width * self.channels) as u64;
         let Some(pcm) = self.convert else {
-            return self.region.read_at(first * frame, out);
+            return self.region.read_at(first.saturating_mul(frame), out);
         };
-        let values = out.len() / 4;
+        // Zero-fill outside the file after conversion. A raw 0 byte is
+        // negative full scale in unsigned 8-bit WAV.
+        let available = self
+            .region
+            .len()
+            .saturating_sub(first.saturating_mul(frame));
+        let values = (out.len() / 4).min((available / self.width as u64) as usize);
+        if let Some(tail) = out.get_mut(values * 4..) {
+            tail.fill(0);
+        }
+        if values == 0 {
+            return Ok(());
+        }
         let mut raw = vec![0; values * self.width];
-        self.region.read_at(first * frame, &mut raw)?;
+        self.region.read_at(first.saturating_mul(frame), &mut raw)?;
         for (dest, src) in out
             .as_chunks_mut::<4>()
             .0
@@ -449,6 +471,9 @@ impl Source for TtpwSource {
             return Ok(());
         };
         let end = first.saturating_add(count).min(t.frames);
+        if first >= end {
+            return Ok(());
+        }
         let Some((word0, word_end)) = t.words_of(first, end) else {
             // At or past the end: the tail stays silent.
             return Ok(());
@@ -701,6 +726,13 @@ impl Source for FlacSource {
                 Err(symphonia::core::errors::Error::IoError(e))
                     if e.kind() == io::ErrorKind::UnexpectedEof =>
                 {
+                    if pos < self.frames {
+                        *guard = None;
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "FLAC ended before its declared frame count",
+                        ));
+                    }
                     // FlacReader's PacketParser can be left exhausted at EOF;
                     // drop the cursor so a subsequent backward read re-opens cleanly.
                     *guard = None;
@@ -716,20 +748,6 @@ impl Source for FlacSource {
             }
             let decoded = match c.decoder.decode(&packet) {
                 Ok(buf) => buf,
-                Err(symphonia::core::errors::Error::DecodeError(_)) => {
-                    // Per Symphonia's decoder contract, single-packet `DecodeError`s are
-                    // recoverable (including Symphonia 0.5.5's `mpa: invalid main_data offset`
-                    // when a silent trailing granule has `part2_3_length == 0` at the exact
-                    // end of `main_data`). Conceal that packet as silence (`out` is zeroed)
-                    // and advance the stream timeline.
-                    c.buf_frames = 0;
-                    let pkt_end = packet.ts.saturating_add(packet.dur.max(1));
-                    c.next_ts = pkt_end;
-                    if pkt_end > pos {
-                        pos = pkt_end;
-                    }
-                    continue;
-                }
                 Err(e) => {
                     *guard = None;
                     return Err(symphonia_err(e));
@@ -740,6 +758,13 @@ impl Source for FlacSource {
             };
             let pkt_frames = buf.frames() as u64;
             let pkt_ts = packet.ts;
+            if pkt_ts > pos {
+                *guard = None;
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "gap in FLAC packet timeline",
+                ));
+            }
             let pkt_end = pkt_ts.saturating_add(pkt_frames);
             c.next_ts = pkt_end;
             if pkt_end <= pos {
@@ -788,26 +813,69 @@ struct OggCursor {
 
 /// Ogg/Vorbis, as UVI banks store it in `.ogg` members. Keeps a persistent
 /// reader + decoder cursor like [`FlacSource`].
+/// Returns `true` if the first Ogg audio page (`absgp > 0`) is NOT marked EOS,
+/// distinguishing multi-page Vorbis beginning-of-stream pre-skip (`delay > 0`)
+/// from single-page end truncation (Vorbis I §A.2).
+fn ogg_has_multiple_audio_pages(region: &Region) -> bool {
+    let mut off = 0u64;
+    let len = region.len();
+    let mut hdr = [0u8; 27];
+    let mut segs = [0u8; 255];
+    // Scan at most 16 pages (header pages + first audio page).
+    for _ in 0..16 {
+        if off.saturating_add(27) > len {
+            return false;
+        }
+        if region.read_at(off, &mut hdr).is_err() || &hdr[0..4] != b"OggS" {
+            return false;
+        }
+        let header_type = hdr[5];
+        let absgp = i64::from_le_bytes(hdr[6..14].try_into().unwrap_or([0; 8]));
+        let n_segs = usize::from(hdr[26]);
+        let seg_off = off.saturating_add(27);
+        if seg_off.saturating_add(n_segs as u64) > len {
+            return false;
+        }
+        let Some(table) = segs.get_mut(..n_segs) else {
+            return false;
+        };
+        if !table.is_empty() && region.read_at(seg_off, table).is_err() {
+            return false;
+        }
+        if absgp > 0 {
+            // EOS (0x04) on the very first audio page => single audio page.
+            return (header_type & 0x04) == 0;
+        }
+        let body_len: u64 = table.iter().map(|&b| u64::from(b)).sum();
+        off = seg_off
+            .saturating_add(n_segs as u64)
+            .saturating_add(body_len);
+    }
+    false
+}
+
 struct OggSource {
     region: Region,
     channels: usize,
     frames: u64,
+    delay: u64,
     cursor: Mutex<Option<OggCursor>>,
 }
 
 impl OggSource {
     fn new(region: Region) -> io::Result<(Self, u32, u64)> {
-        let (cursor, channels, rate, frames) = Self::open_cursor(&region)?;
+        let (cursor, channels, rate, frames, delay) = Self::open_cursor(&region)?;
         let source = Self {
             region,
             channels,
             frames,
+            delay,
             cursor: Mutex::new(Some(cursor)),
         };
         Ok((source, rate, frames))
     }
 
-    fn open_cursor(region: &Region) -> io::Result<(OggCursor, usize, u32, u64)> {
+    fn open_cursor(region: &Region) -> io::Result<(OggCursor, usize, u32, u64, u64)> {
         let stream = MediaSourceStream::new(Box::new(region.reader()), Default::default());
         let reader =
             OggReader::try_new(stream, &FormatOptions::default()).map_err(symphonia_err)?;
@@ -817,9 +885,19 @@ impl OggSource {
         let track = track_ref.id;
         let params = track_ref.codec_params.clone();
         let channels = params.channels.map_or(0, |c| c.count());
+        let raw_delay = u64::from(params.delay.unwrap_or(0));
+        let delay = if raw_delay > 0 && ogg_has_multiple_audio_pages(region) {
+            raw_delay
+        } else {
+            0
+        };
         let (rate, frames) = (
             params.sample_rate.unwrap_or(0),
-            params.n_frames.unwrap_or(0),
+            params
+                .n_frames
+                .unwrap_or(0)
+                .saturating_sub(raw_delay)
+                .saturating_sub(u64::from(params.padding.unwrap_or(0))),
         );
         let decoder =
             VorbisDecoder::try_new(&params, &DecoderOptions::default()).map_err(symphonia_err)?;
@@ -832,7 +910,7 @@ impl OggSource {
             buf_frames: 0,
             buf: Vec::new(),
         };
-        Ok((cursor, channels, rate, frames))
+        Ok((cursor, channels, rate, frames, delay))
     }
 }
 
@@ -865,10 +943,16 @@ impl Source for OggSource {
         out.fill(0);
         let frame = 4 * self.channels;
         let count = (out.len() / frame.max(1)) as u64;
+        let count = if self.frames == 0 {
+            count
+        } else {
+            count.min(self.frames.saturating_sub(first))
+        };
         if count == 0 {
             return Ok(());
         }
-        let end = first + count;
+        let first = first.saturating_add(self.delay);
+        let end = first.saturating_add(count);
         let mut guard = self.cursor.lock().unwrap_or_else(PoisonError::into_inner);
         if guard.is_none() {
             let (cursor, ..) = Self::open_cursor(&self.region)?;
@@ -900,12 +984,13 @@ impl Source for OggSource {
                 *c = cursor;
             } else {
                 c.decoder.reset();
+                c.next_ts = 0;
                 let to = SeekTo::TimeStamp {
                     ts: pos.saturating_sub(16_384),
                     track_id: c.track,
                 };
                 if let Err(seek_err) = c.reader.seek(SeekMode::Accurate, to) {
-                    if self.frames > 0 && pos >= self.frames {
+                    if self.frames > 0 && pos >= self.frames.saturating_add(self.delay) {
                         *guard = None;
                         return Ok(());
                     }
@@ -944,20 +1029,6 @@ impl Source for OggSource {
             }
             let decoded = match c.decoder.decode(&packet) {
                 Ok(buf) => buf,
-                Err(symphonia::core::errors::Error::DecodeError(_)) => {
-                    // Per Symphonia's decoder contract, single-packet `DecodeError`s are
-                    // recoverable (including Symphonia 0.5.5's `mpa: invalid main_data offset`
-                    // when a silent trailing granule has `part2_3_length == 0` at the exact
-                    // end of `main_data`). Conceal that packet as silence (`out` is zeroed)
-                    // and advance the stream timeline.
-                    c.buf_frames = 0;
-                    let pkt_end = packet.ts.saturating_add(packet.dur.max(1));
-                    c.next_ts = pkt_end;
-                    if pkt_end > pos {
-                        pos = pkt_end;
-                    }
-                    continue;
-                }
                 Err(e) => {
                     *guard = None;
                     return Err(symphonia_err(e));
@@ -973,7 +1044,10 @@ impl Source for OggSource {
                 continue;
             }
             let pkt_frames = valid_frames as u64;
-            let pkt_ts = packet.ts;
+            // A single audio page can have a final granule shorter than
+            // the sum of packet durations. Its first timestamps then overlap
+            // at zero. Preserve decoded order and trim only at the file end.
+            let pkt_ts = packet.ts.max(c.next_ts);
             let pkt_end = pkt_ts.saturating_add(pkt_frames);
             c.next_ts = pkt_end;
             if pkt_end <= pos {
@@ -996,8 +1070,6 @@ impl Source for OggSource {
                 break;
             }
             c.buf_frames = 0;
-            // Use `first.max(pkt_ts)` so if OggReader emits a pre-skip packet
-            // followed by the real packet at `ts = 0`, the real packet wins.
             let write_from = first.max(pkt_ts);
             let skip = trim_start + (write_from - pkt_ts) as usize;
             let limit = (pkt_end - write_from) as usize;
@@ -1031,6 +1103,7 @@ struct Mp3Source {
     region: Region,
     channels: usize,
     frames: u64,
+    delay: u64,
     cursor: Mutex<Option<Mp3Cursor>>,
 }
 
@@ -1040,7 +1113,16 @@ impl Mp3Source {
         if frames == 0 {
             frames = Self::count_exact_frames(&region)?;
         }
+        // Keep the decoder and seeks on the encoded timeline. Validate the
+        // tagged trim before subtraction, then expose only playable frames.
+        let params = cursor.decoder.codec_params();
+        let delay = u64::from(params.delay.unwrap_or(0));
+        let padding = u64::from(params.padding.unwrap_or(0));
+        frames = frames.checked_sub(delay + padding).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "MP3 trim exceeds duration")
+        })?;
         let source = Self {
+            delay,
             region,
             channels,
             frames,
@@ -1116,11 +1198,12 @@ impl Source for Mp3Source {
     fn read(&self, first: u64, out: &mut [u8]) -> io::Result<()> {
         out.fill(0);
         let frame = 4 * self.channels;
-        let count = (out.len() / frame.max(1)) as u64;
+        let count = ((out.len() / frame.max(1)) as u64).min(self.frames.saturating_sub(first));
         if count == 0 {
             return Ok(());
         }
-        let end = first.saturating_add(count);
+        let first = first + self.delay;
+        let end = first + count;
         let mut guard = self.cursor.lock().unwrap_or_else(PoisonError::into_inner);
         if guard.is_none() {
             let (cursor, ..) = Self::open_cursor(&self.region)?;
@@ -1151,10 +1234,6 @@ impl Source for Mp3Source {
                     track_id: c.track,
                 };
                 if let Err(seek_err) = c.reader.seek(SeekMode::Accurate, to) {
-                    if self.frames > 0 && pos >= self.frames {
-                        *guard = None;
-                        return Ok(());
-                    }
                     if pos > MAX_SEQUENTIAL_SEEK_FALLBACK_FRAMES {
                         *guard = None;
                         return Err(symphonia_err(seek_err));
@@ -1344,6 +1423,74 @@ mod tests {
     }
 
     #[test]
+    fn bank_slices_never_read_the_next_sample_or_transform_missing_bytes() {
+        let file = Arc::new(File::open(temp("short.bank", b"abcd")).unwrap());
+        let region = ByteRegion::new(file.clone(), 0, 2, None);
+        let mut bytes = [0; 3];
+        region.slice(1, 3).read_at(0, &mut bytes).unwrap();
+        assert_eq!(bytes, [b'b', 0, 0]);
+        let short = ByteRegion::new(file, 2, 3, None);
+        assert_eq!(
+            short.read_at(0, &mut bytes).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
+
+    #[test]
+    fn wav_unsigned_bias_stops_at_eof_and_double_precision_preserves_level() {
+        for (tag, bits, data, expected) in [
+            (1u16, 8u16, vec![0, 128, 255], [-1., 0., 127. / 128.]),
+            (
+                3,
+                64,
+                [-0.5f64, 0.125, 1.25]
+                    .into_iter()
+                    .flat_map(f64::to_le_bytes)
+                    .collect(),
+                [-0.5, 0.125, 1.25],
+            ),
+        ] {
+            let mut wav = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0".to_vec();
+            wav.extend(tag.to_le_bytes());
+            wav.extend(1u16.to_le_bytes());
+            wav.extend(48000u32.to_le_bytes());
+            wav.extend((48000 * u32::from(bits / 8)).to_le_bytes());
+            wav.extend((bits / 8).to_le_bytes());
+            wav.extend(bits.to_le_bytes());
+            wav.extend(b"data");
+            wav.extend((data.len() as u32).to_le_bytes());
+            wav.extend(data);
+            let (src, _) = open(&describe(&temp("level.wav", &wav)).unwrap()).unwrap();
+            let mut out = [0xaa; 16];
+            src.read(0, &mut out).unwrap();
+            assert_eq!(
+                out.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(f32::from_le_bytes)
+                    .collect::<Vec<_>>(),
+                [expected[0], expected[1], expected[2], 0.]
+            );
+        }
+    }
+
+    #[test]
+    fn signed_eight_bit_aifc_excludes_ssnd_offset_and_padding() {
+        let mut data = b"FORM\0\0\0\0AIFCCOMM\0\0\0\x16".to_vec();
+        data.extend(1u16.to_be_bytes());
+        data.extend(2u32.to_be_bytes());
+        data.extend(8u16.to_be_bytes());
+        data.extend([0; 10]);
+        data.extend(b"sowtSSND\0\0\0\x0c");
+        data.extend(1u32.to_be_bytes());
+        data.extend(0u32.to_be_bytes());
+        data.extend([42, 128, 0, 77]);
+        let s = sample(temp("signed.aifc", &data), 0, None, 2);
+        assert_eq!(decode(&s, 2).unwrap().1, [[-1.; 2], [0.; 2]]);
+    }
+
+    #[test]
     fn big_endian_aiff_is_converted_to_float() {
         let mut aiff = b"FORM\0\0\0\0AIFF".to_vec();
         aiff.extend(b"COMM\0\0\0\x12");
@@ -1388,6 +1535,35 @@ mod tests {
             let mut actual = vec![0; expected.len()];
             FlacSource::pack_s32(encoding, 2, &buf, 3, &mut actual);
             assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn backward_reads_after_eof_match_one_pass_at_packet_boundaries() {
+        for (name, frames, stride) in [
+            ("ramp-16-stereo.flac", 10_000, 4),
+            ("sine-stereo.ogg", 12_000, 8),
+            ("sine-stereo.mp3", 13_230, 8),
+        ] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/data")
+                .join(name);
+            let s = describe(&path).unwrap();
+            assert_eq!(s.frames as usize, frames);
+            let (source, _) = open(&s).unwrap();
+            let mut full = vec![0; frames * stride];
+            source.read(0, &mut full).unwrap();
+            for first in [frames - 1, 997, 1, 7, 511, 512, 513, frames / 2, 0] {
+                let mut got = vec![0; stride * 257];
+                source.read(first as u64, &mut got).unwrap();
+                let n = stride * (frames - first).min(257);
+                assert_eq!(
+                    got[..n],
+                    full[first * stride..first * stride + n],
+                    "{name} at {first}"
+                );
+                assert!(got[n..].iter().all(|&b| b == 0));
+            }
         }
     }
 

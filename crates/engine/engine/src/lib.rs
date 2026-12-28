@@ -745,6 +745,7 @@ impl Engine {
         // Standalone callers use the global fallback. First access reads
         // the environment and may start threads, so do it before playback.
         let _ = racks::pool::RtPool::global();
+        kontra_behaviour::source_mode::prepare_interpolation();
         let out = plan.output;
         let mut shared: Box<[Group]> = plan.groups.clone().into();
         // Pre-reserve envelope breakpoints (max 31 stages) and stepped tables
@@ -770,9 +771,8 @@ impl Engine {
             .iter()
             .map(|slot| racks::Rack::new(std::slice::from_ref(slot), rate, &[]))
             .collect();
-        let taps = (0..sends.len())
-            .map(|_| vec![[0.0; 2]; MAX_SPAN as usize].into())
-            .collect();
+        let stereo_span = || kontra_dsp::core::delay::zeroed_ring::<[f32; 2]>(MAX_SPAN as usize);
+        let taps = (0..sends.len()).map(|_| stereo_span()).collect();
         let main = racks::Rack::new(&plan.main, rate, &[]);
         let knobs = racks::Rack::reader(&plan.knob_blends, &plan.knob_lfos, rate);
         let mut indices = std::collections::HashMap::new();
@@ -922,9 +922,7 @@ impl Engine {
             None => (lowered(), None),
         };
         let group_mix: Box<[Box<[[f32; 2]]>]> = if graph.has_group_inputs() {
-            (0..groups)
-                .map(|_| vec![[0.0; 2]; MAX_SPAN as usize].into_boxed_slice())
-                .collect()
+            (0..groups).map(|_| stereo_span()).collect()
         } else {
             Box::new([])
         };
@@ -933,15 +931,14 @@ impl Engine {
         let bus_dirty_len: Box<[usize]> = vec![0; plan.buses.len()].into_boxed_slice();
         let dirty_buses = Vec::with_capacity(plan.buses.len());
         let has_followers = max_followers > 0;
-        let follower_scratch = vec![[0.0; 2]; MAX_SPAN as usize].into_boxed_slice();
+        let follower_scratch = stereo_span();
         let has_direct_out = shared.iter().any(|g| g.direct_out.is_some());
-        let direct_bypass_mix = vec![[0.0; 2]; MAX_SPAN as usize].into_boxed_slice();
+        let direct_bypass_mix = stereo_span();
         // Scripts may route a group to any output stem after init (`Out 2`…
         // `Out 16`), so keep every direct-output lane preallocated.
         let max_direct_stem = usize::from(Plan::STEMS) - 1;
-        let direct_stem_mix: Box<[Box<[[f32; 2]]>]> = (0..max_direct_stem)
-            .map(|_| vec![[0.0; 2]; MAX_SPAN as usize].into_boxed_slice())
-            .collect();
+        let direct_stem_mix: Box<[Box<[[f32; 2]]>]> =
+            (0..max_direct_stem).map(|_| stereo_span()).collect();
         let direct_stem_dirty = vec![0usize; max_direct_stem].into_boxed_slice();
         let lp_batch_bufs = vec![[[0.0f32; 2]; MAX_SPAN as usize]; 8];
         let lp_amp_bufs = vec![[[0.0f32; 2]; MAX_SPAN as usize]; 8];
@@ -1115,7 +1112,7 @@ impl Engine {
             mod_name_index,
             voice_units: Box::new([]),
             group_split: Box::new([]),
-            scratch: vec![[0.0; 2]; MAX_SPAN as usize].into(),
+            scratch: stereo_span(),
             graph,
             graph_error,
             reroute: None,
@@ -1133,7 +1130,7 @@ impl Engine {
             async_subs: Vec::with_capacity(16),
             group_voice_group: vec![None; groups].into(),
             script_channels,
-            aux_mix: std::array::from_fn(|_| vec![[0.0; 2]; MAX_SPAN as usize].into()),
+            aux_mix: std::array::from_fn(|_| stereo_span()),
             aux_dirty: [0; AUX_CHANNELS],
             aux_peaks: [[0.0; 2]; AUX_CHANNELS],
             tick_pos: 0.0,

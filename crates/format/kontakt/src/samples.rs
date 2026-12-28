@@ -640,11 +640,9 @@ impl Resolver {
         let used: std::collections::BTreeSet<u32> = zones
             .zones()
             .iter()
-            .filter_map(|zone| {
-                let z = zone.params().ok()?;
-                z.sample_present
-                    .then(|| u32::try_from(z.filename_id).unwrap_or(u32::MAX))
-            })
+            // Only the common sample reference is needed for prefetch.
+            // Translation still validates every field and reports errors.
+            .filter_map(|zone| u32::try_from(zone.filename_id().ok()?).ok())
             .collect();
         self.warm(
             used.iter()

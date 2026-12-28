@@ -869,8 +869,13 @@ impl Live {
                 }
             }
         }
+        let siblings = self
+            .native
+            .as_mut()
+            .map(|n| n.changes(face, engine))
+            .unwrap_or_default();
         let dirty = self.native.as_ref().is_some_and(nui::Shown::dirty);
-        if changed.is_empty() && page.is_none() && !dirty {
+        if changed.is_empty() && page.is_none() && !dirty && siblings.is_empty() {
             return Changes {
                 keys,
                 ..Changes::default()
@@ -999,7 +1004,7 @@ impl Live {
         }
         if let Some(native) = &mut self.native {
             let decls: Vec<_> = changed.into_iter().map(|(_, d)| d).collect();
-            out.extend(native.refresh(&mut bld, face, &decls));
+            out.extend(native.refresh(&mut bld, face, &decls, siblings));
         } else {
             expand_bottom_clipping(&mut bld.ui);
         }
@@ -1241,7 +1246,7 @@ fn build(
     let native = face
         .native
         .as_ref()
-        .and_then(|n| nui::face(bld, face, n, decls, engine));
+        .and_then(|n| nui::face(bld, face, n, slot, decls, engine));
     if face.native.is_some()
         && native.is_none()
         && let Some(page) = engine.page(slot)

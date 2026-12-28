@@ -4,6 +4,22 @@
 
 use crate::flush_f32;
 
+/// Allocate zeroed delay storage and commit writable pages before playback.
+/// Reading alone can leave a shared zero page that faults on the first write.
+#[must_use]
+pub fn zeroed_ring<T: Copy + Default>(len: usize) -> Box<[T]> {
+    let mut ring = vec![T::default(); len].into_boxed_slice();
+    let stride = 4096 / size_of::<T>().clamp(1, 4096);
+    for sample in ring.iter_mut().step_by(stride) {
+        *std::hint::black_box(sample) = T::default();
+    }
+    // An unaligned allocation may straddle one more page.
+    if let Some(last) = ring.last_mut() {
+        *std::hint::black_box(last) = T::default();
+    }
+    ring
+}
+
 /// 4-point cubic Hermite (Catmull-Rom) interpolation at `t in [0, 1]` between `y0` and `y1`.
 #[inline]
 #[must_use]
@@ -35,7 +51,7 @@ impl DelayLine {
         let max = min_frames.max(1);
         let cap = (max + 2).max(4).next_power_of_two();
         Self {
-            buf: vec![0.0_f32; cap].into_boxed_slice(),
+            buf: zeroed_ring(cap),
             mask: cap - 1,
             write: 0,
             len: max,
@@ -48,7 +64,7 @@ impl DelayLine {
     pub fn exact_pow2(min_len: usize) -> Self {
         let cap = min_len.next_power_of_two().max(2);
         Self {
-            buf: vec![0.0_f32; cap].into_boxed_slice(),
+            buf: zeroed_ring(cap),
             mask: cap - 1,
             write: 0,
             len: min_len.min(cap - 1),
@@ -260,7 +276,7 @@ impl FixedRing {
     #[must_use]
     pub fn new(len: usize) -> Self {
         Self {
-            buf: vec![0.0_f32; len.max(1)].into_boxed_slice(),
+            buf: zeroed_ring(len.max(1)),
             pos: 0,
         }
     }

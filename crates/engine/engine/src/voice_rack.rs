@@ -148,7 +148,20 @@ impl Engine {
         let lines = self.voice_units.iter().map(|u| combs(u)).max().unwrap_or(0) * comb_line(rate);
         for slot in &mut self.voices {
             slot.rack = Vec::with_capacity(most);
+            // Reserve alone leaves large inline units demand-paged until note-on.
+            // Keep the vector empty while committing its backing storage.
+            slot.rack
+                .spare_capacity_mut()
+                .fill_with(std::mem::MaybeUninit::zeroed);
+            std::hint::black_box(slot.rack.spare_capacity_mut());
             slot.comb_lines = vec![[0.0; 2]; lines];
+            // Commit physical pages off-RT (glibc calloc returns zero-filled demand-paged memory).
+            for chunk in slot.comb_lines.chunks_mut(512) {
+                if let Some(first) = chunk.first_mut() {
+                    *first = [0.0; 2];
+                }
+            }
+            std::hint::black_box(slot.comb_lines.as_mut_slice());
             if slot.voice.is_active()
                 && let Some(units) = self
                     .plan

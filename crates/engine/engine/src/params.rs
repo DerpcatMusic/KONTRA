@@ -798,15 +798,18 @@ impl Engine {
                                 .get(s.zone)
                                 .filter(|z| z.group as usize == gi)
                             {
-                                kontra_behaviour::source_mode::attach_group_mode(
+                                kontra_behaviour::source_mode::attach_group_mode_with_mods(
                                     &mut s.voice,
                                     self.rate,
                                     z.region.start,
                                     z.region.end,
                                     &g.held,
+                                    Some(z.slot),
                                     None,
                                     f64::from(self.tempo),
                                     true,
+                                    z.region.reverse,
+                                    Default::default(),
                                 );
                             }
                         }
@@ -856,6 +859,7 @@ impl Engine {
                                 z.region.start,
                                 z.region.end,
                                 &g.held,
+                                Some(z.slot),
                                 None,
                                 f64::from(self.tempo),
                                 true,

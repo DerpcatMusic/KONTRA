@@ -7,6 +7,8 @@ use roxmltree::{Node, NodeId};
 use super::routing::Fx;
 use super::{Library, Translator, flag, matrix, modulation, num};
 
+type Copies = HashMap<(NodeId, modulation::Slot), Vec<(usize, i32)>>;
+
 impl<L: Library> Translator<'_, '_, L> {
     /// The program tree as a Lua module for the script runtime: each element's
     /// attributes as `params`, its children by container (`layers`,
@@ -72,7 +74,27 @@ impl<L: Library> Translator<'_, '_, L> {
             out.push_str("},");
         }
         out.push_str("}\nreturn ");
-        self.lua_node(self.program, &links, &mut out);
+        // Invert the group index once. Looking through every routed slot
+        // twice per XML element is quadratic on layered programs.
+        let mut copies = Copies::new();
+        for (&(group, node, kind), &slot) in &self.slots {
+            if matches!(kind, modulation::Slot::Envelope | modulation::Slot::Lfo) {
+                copies
+                    .entry((node, kind))
+                    .or_default()
+                    .push((group, i32::from(slot)));
+            }
+        }
+        for (&node, envs) in &self.envelopes {
+            copies
+                .entry((node, modulation::Slot::Envelope))
+                .or_default()
+                .extend(envs);
+        }
+        for entries in copies.values_mut() {
+            entries.sort_unstable();
+        }
+        self.lua_node(self.program, &links, &copies, &mut out);
         // Close the program's table with what only it carries.
         out.pop();
         out.push_str(&format!(
@@ -84,16 +106,22 @@ impl<L: Library> Translator<'_, '_, L> {
         out
     }
 
-    fn lua_node(&self, node: Node, links: &HashMap<NodeId, usize>, out: &mut String) {
+    fn lua_node(
+        &self,
+        node: Node,
+        links: &HashMap<NodeId, usize>,
+        copies: &Copies,
+        out: &mut String,
+    ) {
         out.push_str("{kind=");
         out.push_str(&lua_string(node.tag_name().name()));
         out.push_str(",params={");
         for a in node.attributes() {
-            out.push_str(&format!(
-                "[{}]={},",
-                lua_string(a.name()),
-                lua_string(a.value())
-            ));
+            out.push('[');
+            push_lua_string(out, a.name());
+            out.push_str("]=");
+            push_lua_string(out, a.value());
+            out.push(',');
         }
         out.push('}');
         if let Some(group) = self.made.get(&node.id()) {
@@ -143,31 +171,22 @@ impl<L: Library> Translator<'_, '_, L> {
         }
         // The envelope or LFO copies a script sets: `env`/`lfo` = `{tag,
         // {group, index}, ...}`, envelope −1 a group's amplitude one.
-        let tag = lua_string(node.tag_name().name());
-        let copies = |kind| {
-            let mut at: Vec<(usize, i32)> = (self.slots.iter())
-                .filter(|((_, n, k), _)| *n == node.id() && *k == kind)
-                .map(|(&(g, _, _), &i)| (g, i32::from(i)))
-                .collect();
-            if kind == modulation::Slot::Envelope {
-                at.extend(self.envelopes.get(&node.id()).into_iter().flatten());
-            }
-            at.sort_unstable();
-            at.iter()
-                .map(|(g, i)| format!("{{{g},{i}}}"))
-                .collect::<Vec<_>>()
-        };
         for (key, kind) in [
             ("env", modulation::Slot::Envelope),
             ("lfo", modulation::Slot::Lfo),
         ] {
-            let at = copies(kind);
-            // A user-table LFO's wave is its table.
-            let fixed = num(node, "WaveFormType", 0.0).is_ok_and(|w| w == 9.0);
-            if !at.is_empty() {
-                let fixed = if fixed { ",fixed=true" } else { "" };
-                out.push_str(&format!(",{key}={{{tag},{}{fixed}}}", at.join(",")));
+            let Some(at) = copies.get(&(node.id(), kind)).filter(|at| !at.is_empty()) else {
+                continue;
+            };
+            let tag = lua_string(node.tag_name().name());
+            out.push_str(&format!(",{key}={{{tag}"));
+            for (g, i) in at {
+                out.push_str(&format!(",{{{g},{i}}}"));
             }
+            if num(node, "WaveFormType", 0.0).is_ok_and(|w| w == 9.0) {
+                out.push_str(",fixed=true");
+            }
+            out.push('}');
         }
         if let Some(id) = matrix::live_macro(self.program, node) {
             let channel = kontra_ir::Source::Macro(id)
@@ -195,7 +214,7 @@ impl<L: Library> Translator<'_, '_, L> {
             };
             out.push_str(&format!(",{key}={{"));
             for child in container.children().filter(Node::is_element) {
-                self.lua_node(child, links, out);
+                self.lua_node(child, links, copies, out);
                 out.push(',');
             }
             out.push('}');
@@ -221,6 +240,11 @@ const CONTAINERS: [(&str, &str); 9] = [
 /// `text` as a Lua string literal.
 fn lua_string(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 2);
+    push_lua_string(&mut out, text);
+    out
+}
+
+fn push_lua_string(out: &mut String, text: &str) {
     out.push('"');
     for c in text.chars() {
         match c {
@@ -232,5 +256,4 @@ fn lua_string(text: &str) -> String {
         }
     }
     out.push('"');
-    out
 }

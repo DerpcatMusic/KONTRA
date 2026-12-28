@@ -240,3 +240,36 @@ fn stereo_ncw_fast_path_applies_each_channels_own_gain() {
     }
     let _ = std::fs::remove_file(path);
 }
+
+#[test]
+fn streamed_read_rejects_a_group_that_extends_into_the_next_block() {
+    kontra_format_kontakt::register_codecs();
+    let spec = ncw::PcmSpec {
+        channels: 1,
+        bits_per_sample: 16,
+        sample_rate: 48000,
+    };
+    let pcm: Vec<_> = (0..1024).collect();
+    let mut data = ncw::encode_pcm(&pcm, spec, ncw::StereoMode::Direct).unwrap();
+    let header = ncw::NcwHeader::read(&mut data.as_slice()).unwrap();
+    let at = header.blocks_offset as usize + 4;
+    let second = u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+    data[at..at + 4].copy_from_slice(&(second + 1).to_le_bytes());
+    let path = std::env::temp_dir().join(format!("kontra-stale-group-{}.ncw", std::process::id()));
+    std::fs::write(&path, data).unwrap();
+    let sample = kontra_ir::Sample {
+        name: "stale".into(),
+        file: path.clone(),
+        offset: 0,
+        len: None,
+        channels: 1,
+        frames: 1024,
+        rate: 48000,
+        keystream: None,
+        raw: None,
+    };
+    let (source, _) = kontra_stream::open(&sample).unwrap();
+    let err = source.read(0, &mut [0; 2]).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    let _ = std::fs::remove_file(path);
+}

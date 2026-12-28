@@ -118,19 +118,23 @@ pub fn parse(text: &str) -> Result<Stats, StatsError> {
             continue;
         }
         let n = stats.mics.len();
-        let values: Vec<&str> = line.split_ascii_whitespace().collect();
-        if values.len() < 2 + n {
-            return Err(err("row shorter than its mic columns"));
-        }
-        let num = |i: usize| values.get(i).and_then(|v| v.parse::<f64>().ok());
-        let rr = num(0)
+        // Only the first mic columns carry lengths. Avoid tokenising and
+        // allocating the remaining peak and analysis columns for each take.
+        let mut values = line.split_ascii_whitespace();
+        let mut num = || {
+            values
+                .next()
+                .ok_or(err("row shorter than its mic columns"))
+                .map(|v| v.parse::<f64>().ok())
+        };
+        let rr = num()?
             .and_then(|v| u8::try_from(v as i64).ok())
             .ok_or(err("bad round robin"))?;
-        let intensity = num(1).ok_or(err("bad intensity"))? as f32;
-        let lengths = (2..2 + n)
-            .map(|i| num(i).map(|v| v.max(0.0) as u32))
-            .collect::<Option<Vec<_>>>()
-            .ok_or(err("bad length"))?;
+        let intensity = num()?.ok_or(err("bad intensity"))? as f32;
+        let mut lengths = Vec::with_capacity(n);
+        for _ in 0..n {
+            lengths.push(num()?.ok_or(err("bad length"))?.max(0.0) as u32);
+        }
         stats
             .layers
             .last_mut()

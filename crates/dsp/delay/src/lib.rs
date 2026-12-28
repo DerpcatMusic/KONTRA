@@ -159,7 +159,7 @@ impl ReplikaState {
             duck_env: 0.0,
             duck_att: 1.0 - (-1.0 / (0.003 * rate)).exp(),
             duck_rel: 0.0,
-            ring_b: vec![[0.0; 2]; frames].into(),
+            ring_b: kontra_dsp_core::delay::zeroed_ring(frames),
             at_b: 0,
             delay_b: None,
             diff_l: DIFF_L_MS.map(|ms| DelayLine::new(f(ms * 2.2))),
@@ -231,25 +231,47 @@ impl ReplikaState {
         }
         x
     }
-    #[inline(always)]
-    fn read_b(&self, at: usize, c: usize, d: f32) -> f32 {
-        let n = self.ring_b.len();
-        let d = d.max(2.0).min(n.saturating_sub(3) as f32);
-        let whole = d as usize;
-        let t = d - whole as f32;
-        let get = |back: usize| {
-            let i = (at + n - back) % n;
-            self.ring_b
-                .get(i)
+}
+#[inline(always)]
+fn read_ring(ring: &[[f32; 2]], at: usize, c: usize, d: f32) -> f32 {
+    let n = ring.len();
+    let d = d.max(2.0).min(n.saturating_sub(3) as f32);
+    let whole = d as usize;
+    let t = d - whole as f32;
+    let base_raw = at + n - whole;
+    let base = if base_raw >= n {
+        base_raw - n
+    } else {
+        base_raw
+    };
+    let [ym1, y0, y1, y2] = if let Some(win) =
+        base.checked_sub(2).and_then(|lo| ring.get(lo..lo + 4))
+        && let &[f3, f2, f1, f0] = win
+    {
+        if c == 0 {
+            [f0[0], f1[0], f2[0], f3[0]]
+        } else {
+            [f0[1], f1[1], f2[1], f3[1]]
+        }
+    } else {
+        let at_back = |back: usize| {
+            let i = at + n - back;
+            ring.get(if i >= n { i - n } else { i })
                 .map_or(0.0, |f| if c == 0 { f[0] } else { f[1] })
         };
-        let (ym1, y0, y1, y2) = (get(whole - 1), get(whole), get(whole + 1), get(whole + 2));
-        let a = -0.5 * ym1 + 1.5 * y0 - 1.5 * y1 + 0.5 * y2;
-        let b = ym1 - 2.5 * y0 + 2.0 * y1 - 0.5 * y2;
-        let k = -0.5 * ym1 + 0.5 * y1;
-        ((a * t + b) * t + k) * t + y0
-    }
+        [
+            at_back(whole - 1),
+            at_back(whole),
+            at_back(whole + 1),
+            at_back(whole + 2),
+        ]
+    };
+    let a = -0.5 * ym1 + 1.5 * y0 - 1.5 * y1 + 0.5 * y2;
+    let b = ym1 - 2.5 * y0 + 2.0 * y1 - 0.5 * y2;
+    let k = -0.5 * ym1 + 0.5 * y1;
+    ((a * t + b) * t + k) * t + y0
 }
+
 #[derive(Debug)]
 pub struct ModDelay {
     s: Settings,
@@ -284,7 +306,7 @@ impl ModDelay {
         let mut d = Self {
             s: s.clone(),
             rate,
-            ring: vec![[0.0; 2]; frames].into(),
+            ring: kontra_dsp_core::delay::zeroed_ring(frames),
             at: 0,
             delay: None,
             glide: coeff(GLIDE_S * rate),
@@ -341,46 +363,6 @@ impl ModDelay {
                 (old, new) => *old = new,
             }
         }
-    }
-    #[inline(always)]
-    fn read(&self, at: usize, c: usize, d: f32) -> f32 {
-        let n = self.ring.len();
-        let d = d.max(2.0).min(n.saturating_sub(3) as f32);
-        let whole = d as usize;
-        let t = d - whole as f32;
-        let base_raw = at + n - whole;
-        let base = if base_raw >= n {
-            base_raw - n
-        } else {
-            base_raw
-        };
-        let [ym1, y0, y1, y2] = if let Some(win) =
-            base.checked_sub(2).and_then(|lo| self.ring.get(lo..lo + 4))
-            && let &[f3, f2, f1, f0] = win
-        {
-            if c == 0 {
-                [f0[0], f1[0], f2[0], f3[0]]
-            } else {
-                [f0[1], f1[1], f2[1], f3[1]]
-            }
-        } else {
-            let at_back = |back: usize| {
-                let i = at + n - back;
-                self.ring
-                    .get(if i >= n { i - n } else { i })
-                    .map_or(0.0, |f| if c == 0 { f[0] } else { f[1] })
-            };
-            [
-                at_back(whole - 1),
-                at_back(whole),
-                at_back(whole + 1),
-                at_back(whole + 2),
-            ]
-        };
-        let a = -0.5 * ym1 + 1.5 * y0 - 1.5 * y1 + 0.5 * y2;
-        let b = ym1 - 2.5 * y0 + 2.0 * y1 - 0.5 * y2;
-        let k = -0.5 * ym1 + 0.5 * y1;
-        ((a * t + b) * t + k) * t + y0
     }
     #[must_use]
     pub fn deaf(&self) -> bool {
@@ -478,14 +460,20 @@ impl ModDelay {
                 cycle = fract(cycle + step);
             }
         } else if window.is_none() && H == 2 {
-            for f in 0..n {
-                delay += (target - delay) * self.glide;
-                let s4 = kontra_dsp_core::simd::fx::sine_4_f64([
+            let mut phases = [[0.0; 4]; SPAN];
+            let phases = &mut phases[..n];
+            for phase in &mut *phases {
+                *phase = [
                     cycle,
                     cycle + phase_r,
                     cycle + SECOND_AHEAD,
                     cycle + phase_r + SECOND_AHEAD,
-                ]);
+                ];
+                cycle = fract(cycle + step);
+            }
+            kontra_dsp_core::simd::fx::sine_4_span(phases);
+            for (f, s4) in phases.iter().enumerate() {
+                delay += (target - delay) * self.glide;
                 let b0 = delay;
                 let b1 = delay * 0.5;
                 let v00 = (b0 + spread[0] - swing * (-s4[0] as f32))
@@ -505,7 +493,6 @@ impl ModDelay {
                 d[0][1][f] = v01;
                 d[1][0][f] = v10;
                 d[1][1][f] = v11;
-                cycle = fract(cycle + step);
             }
         } else {
             let offsets = [0.0, phase_r];
@@ -535,8 +522,12 @@ impl ModDelay {
                 for c in 0..2 {
                     for f in 0..n {
                         let ai = at0 + f;
-                        x[h][c][f] =
-                            self.read(if ai >= len { ai - len } else { ai }, c, d[h][c][f]);
+                        x[h][c][f] = read_ring(
+                            &self.ring,
+                            if ai >= len { ai - len } else { ai },
+                            c,
+                            d[h][c][f],
+                        );
                     }
                 }
             }
@@ -560,12 +551,12 @@ impl ModDelay {
                 let xl = if ahead {
                     x[h][0][f]
                 } else {
-                    self.read(at_idx, 0, d[h][0][f])
+                    read_ring(&self.ring, at_idx, 0, d[h][0][f])
                 };
                 let xr = if ahead {
                     x[h][1][f]
                 } else {
-                    self.read(at_idx, 1, d[h][1][f])
+                    read_ring(&self.ring, at_idx, 1, d[h][1][f])
                 };
                 let l0 = flush(lp[h][0] + (xl - lp[h][0]) * damping);
                 let h0 = flush(hp[h][0] + (l0 - hp[h][0]) * low_cut);
@@ -710,8 +701,18 @@ impl ModDelay {
             delay_b += (target_b - delay_b) * self.glide;
             let (sway_l, sway_r) = (lfo_at(cycle), lfo_at(cycle + phase_r));
             cycle = fract(cycle + step);
-            let xl = self.read(at_a, 0, (delay_a + spread[0] - sway_l).clamp(2.0, longest));
-            let xr = self.read(at_a, 1, (delay_a + spread[1] - sway_r).clamp(2.0, longest));
+            let xl = read_ring(
+                &self.ring,
+                at_a,
+                0,
+                (delay_a + spread[0] - sway_l).clamp(2.0, longest),
+            );
+            let xr = read_ring(
+                &self.ring,
+                at_a,
+                1,
+                (delay_a + spread[1] - sway_r).clamp(2.0, longest),
+            );
             lp[0] = [
                 flush(lp[0][0] + (xl - lp[0][0]) * damping),
                 flush(lp[0][1] + (xr - lp[0][1]) * damping),
@@ -725,7 +726,10 @@ impl ModDelay {
             let db_l = (delay_b + spread[0] - sway_l).clamp(2.0, longest);
             let db_r = (delay_b + spread[1] - sway_r).clamp(2.0, longest);
             let (bl, br) = self.replika.as_ref().map_or((0.0, 0.0), |r| {
-                (r.read_b(at_b, 0, db_l), r.read_b(at_b, 1, db_r))
+                (
+                    read_ring(&r.ring_b, at_b, 0, db_l),
+                    read_ring(&r.ring_b, at_b, 1, db_r),
+                )
             });
             lp[1] = [
                 flush(lp[1][0] + (bl - lp[1][0]) * damping),
@@ -956,6 +960,55 @@ impl Phaser {
 #[cfg(test)]
 mod tests {
     use super::{ModDelay, Settings, averaged_triangle, fract, round, sine, triangle, trunc};
+
+    #[test]
+    fn modulated_taps_match_scalar_at_wrap_and_across_spans() {
+        moose_dsp::simd::initialize();
+        for rate in [44_100, 48_000, 96_000, 192_000] {
+            let ring: Vec<_> = (0..(rate / 100 + 3))
+                .map(|i| [(i as f32 * 0.61).sin(), (i as f32 * 0.37).cos()])
+                .collect();
+            let n = ring.len();
+            for len in [1, 7, 16, 64, 128, 512] {
+                let mut phase = 0.99999;
+                let mut waves = vec![[0.0; 4]; len];
+                for frame in &mut waves {
+                    let right = phase - 0.67;
+                    *frame = [
+                        phase,
+                        right,
+                        phase + super::SECOND_AHEAD,
+                        right + super::SECOND_AHEAD,
+                    ];
+                    phase = fract(phase + 19.0 / f64::from(rate));
+                }
+                let reference = waves.clone();
+                for block in waves.chunks_mut(super::SPAN) {
+                    kontra_dsp_core::simd::fx::sine_4_span(block);
+                }
+                for (i, (got, phases)) in waves.into_iter().zip(reference).enumerate() {
+                    assert_eq!(got, phases.map(sine));
+                    for (lane, wave) in got.into_iter().enumerate() {
+                        let c = lane % 2;
+                        let delay =
+                            (n as f32 * (0.5 + wave as f32 * 0.47)).clamp(2.0, (n - 3) as f32);
+                        let whole = delay as usize;
+                        let t = delay - whole as f32;
+                        for at in [i % n, whole - 1, whole, whole + 1] {
+                            let tap = |back: usize| ring[(at + n - back) % n][c];
+                            let (m, a, b, z) =
+                                (tap(whole - 1), tap(whole), tap(whole + 1), tap(whole + 2));
+                            let p = -0.5 * m + 1.5 * a - 1.5 * b + 0.5 * z;
+                            let q = m - 2.5 * a + 2.0 * b - 0.5 * z;
+                            let r = -0.5 * m + 0.5 * b;
+                            let expected = ((p * t + q) * t + r) * t + a;
+                            assert_eq!(super::read_ring(&ring, at, c, delay), expected);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_delay_is_deaf_only_when_every_input_gain_is_zero() {

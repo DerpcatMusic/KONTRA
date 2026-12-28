@@ -209,6 +209,9 @@ fn format(f: &[u8], data: (u64, u64)) -> io::Result<Ttpw> {
             .filter(|b| *b <= 32)
             .ok_or_else(|| invalid(&format!("ttpw segment of {bits} bits")))?;
         let bit = u64::from(offset) * 32;
+        if segs.last().is_some_and(|prev: &Seg| bit < prev.bit) {
+            return Err(invalid("ttpw segment offsets run backwards"));
+        }
         let last = bit + u64::from(end.saturating_sub(start)) * u64::from(bits);
         if end <= start || last > u64::from(words) * 32 {
             return Err(invalid(&format!(
@@ -331,17 +334,23 @@ impl Ttpw {
                 f = run_end;
                 continue;
             }
-            for _ in f..run_end {
-                let (j, bi) = (bit / 32, (bit % 32) as u32);
-                for c in 0..ch {
-                    // Stream word `j` of channel `c` is data word `j·ch + c`.
-                    let window = (w32(j * ch + c) << 32) | w32((j + 1) * ch + c);
-                    let raw = (window << bi) >> (64 - b);
-                    // Sign-extend the `b`-bit value.
-                    let v = ((raw << (64 - b)) as i64 >> (64 - b)) as i32;
-                    put(c as usize, v);
+            // Specialize the two channel layouts outside the frame loop.
+            // Casting before the right shift sign-extends the top b bits.
+            let mut run = |channels: u64| {
+                for _ in f..run_end {
+                    let j = bit / 32 * channels;
+                    let bi = (bit % 32) as u32;
+                    for c in 0..channels {
+                        let window = (w32(j + c) << 32) | w32(j + channels + c);
+                        put(c as usize, ((window << bi) as i64 >> (64 - b)) as i32);
+                    }
+                    bit += u64::from(b);
                 }
-                bit += u64::from(b);
+            };
+            if ch == 1 {
+                run(1);
+            } else {
+                run(2);
             }
             f = run_end;
         }
@@ -360,39 +369,29 @@ impl Ttpw {
     ) {
         let shift = 24 - u32::from(self.source_bits);
         let end = first.saturating_add(count).min(self.frames);
+        let Some(checkpoints) = &self.sums else {
+            self.values(words, word0, first, end, |_, v| put(v << shift));
+            return;
+        };
         // From the last filled checkpoint: never before the one
         // `words_of` saw, as checkpoints only fill in.
-        let (k, mut acc) = self
-            .sums
-            .as_ref()
-            .map_or((0, [0; 2]), |s| s.before((first / CHECKPOINT) as usize));
-        let start = if self.sums.is_some() {
-            k as u32 * CHECKPOINT
-        } else {
-            first
-        };
+        let (k, mut acc) = checkpoints.before((first / CHECKPOINT) as usize);
+        let start = k as u32 * CHECKPOINT;
         // Words that miss part of the run would cache wrong sums.
-        let sums = self
-            .sums
-            .as_ref()
-            .filter(|_| self.covers(words, word0, start, end));
+        let sums = self.covers(words, word0, start, end).then_some(checkpoints);
         let last = usize::from(self.channels) - 1;
         let mut f = start;
         self.values(words, word0, start, end, |c, v| {
-            let x = if self.sums.is_some() {
-                if c == 0
-                    && f.is_multiple_of(CHECKPOINT)
-                    && let Some(s) = sums
-                {
-                    s.fill((f / CHECKPOINT) as usize, acc);
-                }
-                acc.get_mut(c).map_or(0, |a| {
-                    *a = a.wrapping_add(v);
-                    *a
-                })
-            } else {
-                v
-            };
+            if c == 0
+                && f.is_multiple_of(CHECKPOINT)
+                && let Some(s) = sums
+            {
+                s.fill((f / CHECKPOINT) as usize, acc);
+            }
+            let x = acc.get_mut(c).map_or(0, |a| {
+                *a = a.wrapping_add(v);
+                *a
+            });
             if f >= first {
                 put(x << shift);
             }
@@ -638,6 +637,15 @@ mod tests {
         let mut riff = build(1, 1, 18, &[(5, vec![vec![1], vec![-2]])]);
         // fmt body starts at 20; frames sit at body offset 12.
         riff[32..36].copy_from_slice(&3u32.to_le_bytes());
+        assert!(of(&riff).is_err());
+    }
+
+    #[test]
+    fn backwards_segment_offsets_cannot_invert_a_read_range() {
+        let mut riff = build(1, 1, 18, &[(8, vec![vec![1]; 16]), (8, vec![vec![2]; 16])]);
+        // Each run takes four words. Reverse their offsets without going out of bounds.
+        riff[44..48].copy_from_slice(&4u32.to_le_bytes());
+        riff[56..60].copy_from_slice(&0u32.to_le_bytes());
         assert!(of(&riff).is_err());
     }
 
