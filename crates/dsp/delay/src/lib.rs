@@ -686,7 +686,8 @@ impl ModDelay {
         let (inp_m, fb_m, out_m, direct) =
             (self.s.input, self.s.feedback, self.s.output, self.s.direct);
         // FEEDBACK is the whole loop's gain, so the curve's lift comes off what passes it again.
-        let unlift = 1.0 / quiet_gain(&self.s.shape).max(1.0);
+        let [below, above] = quiet_gains(&self.s.shape).map(|gain| 1.0 / gain.max(1.0));
+        let unlift = |x: f32| x * if x < 0.0 { below } else { above };
         let mut at_a = self.at;
         let mut at_b = self.replika.as_ref().map_or(0, |r| r.at_b);
         let mut written = 0.0f32;
@@ -748,7 +749,7 @@ impl ModDelay {
                 apply(fb_m, ya)
             };
             let [in_a, in_b] = apply(inp_m, dry);
-            let mut line_a = [in_a + unlift * feed_back[0], in_b + unlift * feed_back[1]];
+            let mut line_a = [in_a + unlift(feed_back[0]), in_b + unlift(feed_back[1])];
             self.shape_and_noise(&mut line_a);
             written = written.max(line_a[0].abs()).max(line_a[1].abs());
             if let Some(slot) = self.ring.get_mut(at_a) {
@@ -802,12 +803,12 @@ impl ModDelay {
         self.written
     }
 }
-/// A curve's gain on quiet sound: its slope at 0.
-fn quiet_gain(curve: &[f32]) -> f32 {
+/// A curve's gain on quiet sound: its slopes just below and just above 0.
+fn quiet_gains(curve: &[f32]) -> [f32; 2] {
     let mid = curve.len() / 2;
-    match (curve.get(mid.wrapping_sub(1)), curve.get(mid + 1)) {
-        (Some(below), Some(above)) => (above - below) * 0.5 * mid as f32,
-        _ => 1.0,
+    match curve.get(mid.wrapping_sub(1)..mid + 2) {
+        Some(&[below, at, above]) => [at - below, above - at].map(|rise| rise * mid as f32),
+        _ => [1.0; 2],
     }
 }
 fn shaped(points: &[f32], x: f32) -> f32 {

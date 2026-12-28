@@ -576,3 +576,34 @@ fn replika_positive_high_shelf_applies_post_feedback_without_runaway() {
         rms(&buf_shelf)
     );
 }
+
+#[test]
+fn a_lopsided_curve_keeps_both_signs_at_full_feedback() {
+    let ext = kontra_dsp_delay::ReplikaSettings {
+        duck_amount: 0.0,
+        duck_sense: 0.0,
+        duck_release: 0.0,
+        shuffle: 0.0,
+        feel: 0.5,
+        accent: 0.5,
+        diffuse: false,
+        diffuse_size: 0.0,
+        diffuse_amount: 0.0,
+        diffuse_dense: false,
+    };
+    let s = Settings {
+        feedback: IDENTITY,
+        shape: std::borrow::Cow::Borrowed(&[-1.0, -0.6, 0.0, 0.55, 1.0]),
+        ..echo()
+    };
+    let mut io = vec![[0.0; 2]; 480 * 21];
+    io[0] = [0.01, -0.01];
+    ModDelay::new_replika(s, ext, RATE, 10.0).process(&mut io);
+    for c in 0..2 {
+        let (first, last) = (io[480][c], io[480 * 20][c]);
+        assert!(
+            first != 0.0 && (last / first - 1.0).abs() < 1e-3,
+            "channel {c}: {first} then {last}"
+        );
+    }
+}
