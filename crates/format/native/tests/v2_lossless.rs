@@ -2074,6 +2074,7 @@ fn round_trips_full_groups_zones_loops_mods_scripts_impulses_and_hat_control() {
         ..ir::Instrument::DEFAULT
     };
     inst.set_sustain_mode(ir::SustainMode::NoRetrigger);
+    inst.script_places = vec![(1, 3)];
     inst.set_accept_all_notes_off(false);
 
     let (spec, report) = from_ir_with_report(&inst, Some(&dir)).unwrap();
@@ -2093,6 +2094,7 @@ fn round_trips_full_groups_zones_loops_mods_scripts_impulses_and_hat_control() {
         assert_eq!(rt.buses, inst.buses);
         assert_eq!(rt.voice_groups, inst.voice_groups);
         assert_eq!(rt.scripts, inst.scripts);
+        assert_eq!(rt.script_places, inst.script_places);
         assert_eq!(rt.impulses, inst.impulses);
         assert_eq!(rt.responses, inst.responses);
         assert_eq!(rt.knob_mods, inst.knob_mods);

@@ -498,7 +498,17 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
 
     #[cfg(feature = "compat")]
     let mut scope_start = 0;
+    // A native file may leave slots out: numbers that repeat are no slots.
+    let mut slots: Vec<usize> = instrument.scripts.iter().map(|s| s.slot).collect();
+    slots.sort_unstable();
+    let numbered = slots.is_sorted_by(|a, b| a < b);
     for (n, script) in instrument.scripts.iter().enumerate() {
+        let own = if numbered { script.slot } else { n };
+        let (of, slot) = (instrument.script_places.get(n).copied()).unwrap_or((0, own));
+        let place = (
+            u8::try_from(of).unwrap_or(u8::MAX),
+            u8::try_from(slot).unwrap_or(u8::MAX),
+        );
         let display_name = if script.name.is_empty() {
             format!("Slot {}", n + 1)
         } else {
@@ -540,6 +550,7 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
                     let mut planned = crate::script::lua_plan(compiled);
                     planned.midi_channel = script.midi_channel;
                     plan.scripts.push(planned);
+                    plan.script_places.push(place);
                     script_meta.push((
                         display_name.clone(),
                         "Luau".to_owned(),
@@ -657,6 +668,7 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
                         }
                     }
                     plan.scripts.push(planned);
+                    plan.script_places.push(place);
                     script_meta.push((display_name.clone(), "KSP".to_owned(), source.into_owned()));
                     symbols.push(compiled.symbols.clone().into_boxed_slice());
                     let start = Instant::now();
