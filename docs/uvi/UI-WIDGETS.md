@@ -1,6 +1,6 @@
 # UVIScript UI: every widget, property and function
 
-Source: the UVI script reference, <https://lua.uvi.net/group___u_i.html> and one page per class (read 2026-11-14). The probe `crates/script/lua/tests/uvi_ui/probe.lua` checks each member below in one line (`Class.member: ok|FAIL`); `probe.expected` is what KONTRA answers, and `crates/script/lua/tests/uvi_ui.rs` fails when it changes. The same file runs in UVI Workstation (print goes to its console): diff the two when the user's iLok works there. Until then the reference text and the binary are the oracle.
+Source: the UVI script reference, <https://lua.uvi.net/group___u_i.html> and one page per class (read 2026-11-14). The probe `crates/script/lua/tests/uvi_ui/probe.lua` checks each member below in one line (`Class.member: ok|FAIL`); `probe.expected` is what KONTRA answers, and `crates/script/lua/tests/integration/uvi_ui.rs` fails when it changes. The same file runs in UVI Workstation (print goes to its console): diff the two when the user's iLok works there. Until then the reference text and the binary are the oracle.
 
 Two columns of status per row.
 

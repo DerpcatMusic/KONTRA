@@ -3,7 +3,7 @@
 //!
 //! Every parameter grid uses `ui::section` + `ui::fields` (`4 px` gutters, `8 px` padding — zero
 //! touching black brick walls), `ParamKind::Level` for dB levels, `mod_link::target` for
-//! KURV-style right-edge depth badges and drag-to-modulate highlights, `ui::effect_picker` for
+//! Right-edge modulation depth badges and drag-to-modulate highlights, `ui::effect_picker` for
 //! searchable effect insertion, and KONTRA's real reusable `mixer::strip::render_channel_strip`
 //! for the Output channel.
 

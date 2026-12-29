@@ -2,7 +2,7 @@
 //! the `Mod` and `Setup` pages (Wave 12 lane W12-3).
 //!
 //! Top band: compact live-thumbnail tiles for up to 16 LFOs + Envelopes + `[+ LFO]`, plus a compact
-//! horizontal strip of Played Sources and Macros — every source carrying an identical KURV-style
+//! horizontal strip of Played Sources and Macros — every source carrying a unified
 //! draggable `+` handle via [`super::mod_link::source`].
 //!
 //! Main stage: ONE spacious `ui::section` showing only the currently selected modulator
@@ -1432,6 +1432,7 @@ fn macro_editor(
             .align(Align::Stretch)
             .pad(SPACE),
     )
+    .id(format!("ed-{}-mod-macro-curve-{macro_index}", cx.part))
     .min_h(EDITOR_CURVE_MIN_H)
     .max_h(EDITOR_CURVE_MAX_H)
     .flex(1.0);

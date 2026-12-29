@@ -245,7 +245,7 @@ impl Default for WorkbenchUiState {
             initialized: false,
             sub_tab: WorkbenchTab::Sound,
             last_pillar: EditorPillar::SignalFlow,
-            tree_split: 0.175,
+            tree_split: 0.20,
             tree_visible: true,
             last_valid_group: None,
             explicit_root: false,

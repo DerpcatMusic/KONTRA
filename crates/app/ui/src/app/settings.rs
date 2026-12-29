@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use kontra_design::ui::{self, Plane, PressTone, SwitchKind, TextSize, TextTone};
+use kontra_design::ui::{self, Plane, PressTone, TextSize, TextTone};
 use kontra_design::{
     Icon, Response, a11y_role, activated, color_picker_popup, color_swatch, hstrip, htight,
     scrim_backdrop, vhair,
@@ -11,7 +11,7 @@ use morf::prelude::*;
 use morf_kit_overlay::{FilePathAction, FilePathMenuActions, file_path_menu};
 use morf_kit_shell::{
     AboutModal, ActivityItem, ActivitySeverity, DiagnosticsMetrics, DiagnosticsModal, ReportTarget,
-    SettingsSpec, SettingsTab, ShellModal, ShellPage, matari, settings_row,
+    SettingsSpec, ShellModal, ShellPage, matari, settings_row, settings_toggle,
 };
 
 use super::{Action, App, Presentation, SCALES, Sheet};
@@ -43,15 +43,6 @@ const SNAPSHOT_FOLDER_TIP: &str = "Choose the User Content folder Kontakt saves 
 #[cfg(not(feature = "compat"))]
 const SNAPSHOT_FOLDER_TIP: &str = "Choose the folder where instrument snapshots are saved";
 
-fn line(t: &morf_kit::Tokens, label_text: &str, control: El) -> El {
-    settings_row(t, label_text, control)
-}
-
-fn group(t: &morf_kit::Tokens, title: &str, rows: Vec<El>) -> El {
-    let heading = kontra_design::container::item_heading(t, title, "");
-    kontra_design::container::group(t, std::iter::once(heading).chain(rows))
-}
-
 #[allow(clippy::too_many_arguments)]
 fn setting_dropdown(
     ui: &mut Ui,
@@ -72,17 +63,51 @@ fn setting_dropdown(
     (el, changed)
 }
 
-fn settings(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> SettingsSpec<'static> {
+#[derive(Default)]
+struct ActiveSettingsTab(usize);
+
+fn settings<'a>(ui: &mut Ui, app: &'a mut App, out: &'a mut Vec<Action>) -> SettingsSpec<'a> {
     let t = app.look.kit();
+    let tab = {
+        let next = if activated(ui, "settings.tab.common") {
+            Some(0)
+        } else if activated(ui, "settings.tab.library") {
+            Some(1)
+        } else if activated(ui, "settings.tab.midi") {
+            Some(2)
+        } else {
+            None
+        };
+        let slot = ui.local::<ActiveSettingsTab>("kontra.settings.tab");
+        if slot.0 >= 3 {
+            slot.0 = 0;
+        }
+        if let Some(next) = next
+            && next != slot.0
+        {
+            slot.0 = next;
+            app.view.menu = None;
+        }
+        slot.0
+    };
     let mut popup = None;
-    let mut spec = SettingsSpec::new("settings")
-        .welded_sidebar(true)
-        .section("Size and look", interface(ui, &t, app, out, &mut popup))
-        .section("Appearance", appearance(ui, &t, app, out, &mut popup));
-    spec.custom_tabs = vec![
-        SettingsTab::new("library", "Library", library(ui, &t, app, out, &mut popup)),
-        SettingsTab::new("midi", "MIDI & Output", midi(ui, &t, app, out)),
-    ];
+    let mut spec = SettingsSpec::tabs("settings").links();
+    if tab == 0 {
+        let size_and_look = interface(ui, &t, app, out, &mut popup);
+        let look_fields = appearance(ui, &t, app, out, &mut popup);
+        spec =
+            spec.fields(&t, "Size and look", size_and_look)
+                .fields(&t, "Appearance", look_fields);
+    }
+    let lib_body = (tab == 1).then(|| library(ui, &t, app, out, &mut popup));
+    let midi_body = (tab == 2).then(|| midi(ui, &t, app, out));
+    spec = spec
+        .tab("library", "Library", move |_, _| {
+            lib_body.unwrap_or_else(El::empty)
+        })
+        .tab("midi", "MIDI & Output", move |_, _| {
+            midi_body.unwrap_or_else(El::empty)
+        });
     spec.popup = popup;
     spec
 }
@@ -230,8 +255,6 @@ fn library(
         Plane::Well,
         vhair(folder_rows).align(Align::Stretch).pad(SPACE * 0.5),
     )
-    .max_h(CONTROL * 9.0)
-    .scroll_y()
     .align(Align::Stretch)
     .id("settings-folder-list");
 
@@ -262,7 +285,7 @@ fn library(
             SNAPSHOT_FOLDER_TIP.to_owned(),
         ),
     };
-    rows.push(line(
+    rows.push(settings_row(
         t,
         SNAPSHOT_FOLDER_LABEL,
         hstrip([
@@ -271,7 +294,7 @@ fn library(
             reset_snap.el,
         ]),
     ));
-    group(t, "Library", rows)
+    kontra_design::container::group(t, rows)
 }
 
 fn interface(
@@ -280,7 +303,7 @@ fn interface(
     app: &mut App,
     out: &mut Vec<Action>,
     floating: &mut Option<El>,
-) -> Vec<El> {
+) -> Vec<(&'static str, El)> {
     let labels: Vec<String> = SCALES.iter().map(|s| format!("{s}%")).collect();
     let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
     let percent = if app.view.scale == 0 {
@@ -346,9 +369,9 @@ fn interface(
         app.view.face_look = l;
     }
     vec![
-        line(t, "Interface scale", size_el),
-        line(t, "Library view size", face_el),
-        line(t, "Library look", look_el),
+        ("Interface scale", size_el),
+        ("Library view size", face_el),
+        ("Library look", look_el),
     ]
 }
 
@@ -358,7 +381,7 @@ fn appearance(
     app: &mut App,
     out: &mut Vec<Action>,
     floating: &mut Option<El>,
-) -> Vec<El> {
+) -> Vec<(&'static str, El)> {
     let before = app.look;
     let mut look = before;
     let names: Vec<&str> = Look::PRESETS.iter().map(|(n, _)| *n).collect();
@@ -400,8 +423,8 @@ fn appearance(
         look = Look::GRAPHITE;
     }
     let mut rows = vec![
-        line(t, "Theme", hstrip([preset_el, reset.el])),
-        line(t, "Tint", htight([tint_well, tint_readout])),
+        ("Theme", hstrip([preset_el, reset.el])),
+        ("Tint", htight([tint_well, tint_readout])),
     ];
     let menu_t = ui::menu(t);
     for (key, label_text) in TOKENS {
@@ -422,75 +445,67 @@ fn appearance(
         } else if was_open {
             app.view.menu = None;
         }
-        rows.push(line(t, label_text, swatch));
+        rows.push((label_text, swatch));
     }
     if look != before {
         app.look = look;
         look.sync(ui);
-        out.push(Action::Theme(look.tokens()));
+        let tokens = if preset_changed.is_some() || reset.changed {
+            look.tokens()
+        } else {
+            let prev = before.tokens();
+            look.tokens()
+                .into_iter()
+                .filter(|(k, v)| prev.get(k) != Some(v))
+                .collect()
+        };
+        if !tokens.is_empty() {
+            out.push(Action::Theme(tokens));
+        }
     }
     rows
 }
 
-fn switch_toggle(
-    ui: &mut Ui,
-    t: &morf_kit::Tokens,
-    id: &str,
-    label_text: &str,
-    name: &str,
-    on: bool,
-) -> (El, bool) {
-    let mut val = on;
-    let r = ui::switch(ui, t, id, SwitchKind::Plain, label_text, &mut val, true);
-    let el = r.el.w(CONTROL * 2.0).tip(name.to_owned()).shrink(0);
-    (el, r.changed)
-}
-
 fn midi(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App, out: &mut Vec<Action>) -> El {
-    let on = |b: bool| if b { "On" } else { "Off" };
-    let (thru_el, thru_hit) = switch_toggle(
+    let (thru_el, thru_hit) = settings_toggle(
         ui,
         t,
         "settings-thru",
-        on(app.midi_thru),
-        "Pass MIDI through to the host",
-        app.midi_thru,
+        "MIDI thru",
+        &mut app.midi_thru,
+        false,
     );
     if thru_hit {
-        app.midi_thru = !app.midi_thru;
         out.push(Action::MidiThru(app.midi_thru));
     }
-    let (next_el, next_hit) = switch_toggle(
+    let (next_el, next_hit) = settings_toggle(
         ui,
         t,
         "settings-next-channel",
-        on(app.next_channel),
-        "A new part listens on the lowest MIDI channel no other part has",
-        app.next_channel,
+        "New parts: next free channel",
+        &mut app.next_channel,
+        false,
     );
-    let (own_el, own_hit) = switch_toggle(
+    let (own_el, own_hit) = settings_toggle(
         ui,
         t,
         "settings-own-output",
-        on(app.own_output),
-        "A new part plays into its own output pair",
-        app.own_output,
+        "New parts: own output",
+        &mut app.own_output,
+        false,
     );
     if next_hit || own_hit {
-        app.next_channel ^= next_hit;
-        app.own_output ^= own_hit;
         out.push(Action::NewParts {
             next_channel: app.next_channel,
             own_output: app.own_output,
         });
     }
-    group(
+    kontra_design::container::group(
         t,
-        "MIDI & Output",
-        vec![
-            line(t, "MIDI thru", thru_el),
-            line(t, "New parts: next free channel", next_el),
-            line(t, "New parts: own output", own_el),
+        [
+            thru_el.tip("Pass MIDI through to the host"),
+            next_el.tip("A new part listens on the lowest MIDI channel no other part has"),
+            own_el.tip("A new part plays into its own output pair"),
         ],
     )
 }
@@ -570,13 +585,13 @@ pub fn mirror(dst: &mut App, src: &App) {
 }
 
 /// What `modal` shows. `parts` is how many parts are loaded: a [`mirror`] does not have them.
-pub fn page(
+pub fn page<'a>(
     ui: &mut Ui,
-    app: &mut App,
+    app: &'a mut App,
     parts: usize,
     modal: ShellModal,
-    out: &mut Vec<Action>,
-) -> ShellPage<'static> {
+    out: &'a mut Vec<Action>,
+) -> ShellPage<'a> {
     kontra_design::with_look(app.look, || {
         app.look.sync(ui);
         if ui.keys().iter().any(|k| k.key == Key::Escape) && app.view.menu.take().is_some() {
@@ -644,6 +659,7 @@ fn diagnostics(app: &App, parts: usize) -> DiagnosticsModal<'static> {
 pub(super) fn surface(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> Option<El> {
     let mut shell = std::mem::take(&mut app.shell);
     shell.settings.common.ui_scale_choices.clear();
+    ui.local::<ActiveSettingsTab>("kontra.settings.tab").0 = shell.settings.active_tab;
     let parts = app.parts.len();
     let t = app.look.kit();
     let el = shell.show(ui, &ui::dialog(&t), |ui, modal| {

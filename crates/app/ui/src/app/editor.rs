@@ -390,6 +390,7 @@ pub(super) fn view(
             ),
         )
         .w(Len::Pct(state.tree_split * 100.0))
+        .min_w(CONTROL * 10.0)
         .h(pane_h)
         .shrink(0);
         Some((tree_pane, split_handle))

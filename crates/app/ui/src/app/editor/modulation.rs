@@ -1,7 +1,7 @@
 //! Modulation Studio: Vital / Serum 2 / Modulith 3-zone workspace.
 //!
 //! 1. **Top Band (`mod_dock`)**: Compact live-thumbnail LFO (up to 16) + Envelope tiles and a
-//!    compact Played Sources / Macros strip — every source equipped with a KURV draggable `+`
+//!    compact Played Sources / Macros strip — every source equipped with a draggable `+`
 //!    handle via [`super::mod_link::source`].
 //! 2. **Center Stage (`mod_dock`)**: ONE spacious `ui::section` showing only the currently selected
 //!    modulator (`state.selected_mod`) at full precision, with breathable `ui::fields` beneath.
@@ -703,7 +703,7 @@ fn group_fx_targets(cx: DockCtx<'_>) -> Vec<(String, String)> {
     out
 }
 
-/// Zone 3: Modulation Routes Matrix (`All` / `Selected` filter, KURV drop targets, routes table,
+/// Zone 3: Modulation Routes Matrix (`All` / `Selected` filter, modulation drop targets, routes table,
 /// and quick `[+ Route]` footer).
 fn routes_matrix(
     ui: &mut Ui,

@@ -16,6 +16,13 @@
 //!    hand-written builder, and `format/uvi` production lines only fall.
 #![allow(clippy::expect_used, clippy::indexing_slicing)]
 
+// Keep the suites that require Kontakt in a target excluded from the core export.
+mod common;
+#[path = "compat/ksp.rs"]
+mod ksp;
+#[path = "compat/routing_and_fx.rs"]
+mod routing_and_fx;
+
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

@@ -9,9 +9,9 @@ use morf_kit::{Ink, Role, Shape, Tone, Type, art, plate};
 
 use crate::layout::{Response, a11y_role, hhair, on_plane, place_at, pointer_local, tinted};
 use crate::tokens::{
-    CONTROL, HAIR, KEY_BLACK_HELD, KEY_LABEL_LIGHT, LookSet, MARK, NOTCH, Palette, SMALL, SPACE,
-    TIGHT, edges, fade_color, key_black_border, key_tint, kit, linear_alpha, palette, resolve_fill,
-    tint_key,
+    CONTROL, HAIR, LookSet, MARK, NOTCH, Palette, SMALL, SPACE, TIGHT, edges, fade_color,
+    key_black_border, key_black_held, key_label_on, key_tint, kit, linear_alpha, palette,
+    resolve_fill, tint_key,
 };
 
 const BLACK: [bool; 12] = [
@@ -224,7 +224,11 @@ fn build_keybed_layers(
     let key_face = |note: u8, black: bool| -> Color {
         let idx = usize::from(note.min(127));
         if held_lut.get(idx).copied().unwrap_or(false) {
-            return if black { KEY_BLACK_HELD } else { pal.key_held };
+            return if black {
+                key_black_held(pal)
+            } else {
+                pal.key_held
+            };
         }
         if let Some(c) = script_lut.get(idx).copied().flatten() {
             return tint_key(c, black);
@@ -316,11 +320,7 @@ fn build_keybed_layers(
     let octaves: Vec<El> = (keys.range.0..=keys.range.1)
         .step_by(12)
         .map(|n| {
-            let ink = if key_face(n, false).0.l > 0.55 {
-                pal.key_label
-            } else {
-                KEY_LABEL_LIGHT
-            };
+            let ink = key_label_on(pal, key_face(n, false));
             col![
                 spacer(),
                 tinted(note_name(n), Type::Micro, ink)
@@ -349,7 +349,7 @@ fn build_keybed_layers(
         .pass_through(),
     );
 
-    let (black_h, black_border) = (key_h * 0.62, key_black_border());
+    let (black_h, black_border) = (key_h * 0.62, key_black_border(pal));
     for &(n, x, kw) in all.iter().filter(|k| is_black(k.0)) {
         let key_el = filled_outline_box(
             kw.max(NOTCH),

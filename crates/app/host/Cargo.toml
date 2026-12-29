@@ -86,51 +86,7 @@ name = "uvi_programs"
 required-features = ["compat"]
 
 [[test]]
-name = "formats"
-required-features = ["compat"]
-
-[[test]]
-name = "ksp_callbacks"
-required-features = ["compat"]
-
-[[test]]
-name = "ksp_dsp_parity"
-required-features = ["compat"]
-
-[[test]]
-name = "ksp_objects_and_recall"
-required-features = ["compat"]
-
-[[test]]
-name = "ksp_params"
-required-features = ["compat"]
-
-[[test]]
-name = "rack_routing_and_audio"
-required-features = ["compat"]
-
-[[test]]
-name = "rack_state_and_presets"
-required-features = ["compat"]
-
-[[test]]
-name = "reference_oracle"
-required-features = ["compat"]
-
-[[test]]
-name = "ui_and_edit_tab"
-required-features = ["compat"]
-
-[[test]]
-name = "uvi_format_and_swap"
-required-features = ["compat"]
-
-[[test]]
-name = "uvi_lua_core"
-required-features = ["compat"]
-
-[[test]]
-name = "uvi_lua_rack"
+name = "integration"
 required-features = ["compat"]
 
 [dev-dependencies]

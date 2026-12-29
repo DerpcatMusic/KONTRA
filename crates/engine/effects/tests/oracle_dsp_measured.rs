@@ -4,6 +4,14 @@
 //! Every test renders actual stereo audio through the production DSP processor
 //! and verifies frequency response, dynamics, and modulation invariants.
 
+// Keep the suites that require Kontakt in a target excluded from the core export.
+#[path = "compat/legacy_chorus_measured.rs"]
+mod legacy_chorus_measured;
+#[path = "compat/legacy_delay_measured.rs"]
+mod legacy_delay_measured;
+#[path = "compat/legacy_reverb_measured.rs"]
+mod legacy_reverb_measured;
+
 use std::f64::consts::TAU;
 
 use kontra_effects::processors::{Dsp, Responses, processor};

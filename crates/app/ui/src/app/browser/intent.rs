@@ -712,7 +712,7 @@ mod tests {
 
     #[test]
     fn loaded_slots_and_badge_distinguish_duplicate_paths_and_format_slots() {
-        let libs = vec![
+        let libs = [
             Library {
                 name: "Strings".into(),
                 presets: vec!["FolderA/Init.nki".into(), "FolderB/Init.nki".into()],

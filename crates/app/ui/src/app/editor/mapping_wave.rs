@@ -140,7 +140,7 @@ impl Default for MappingWaveLocal {
     fn default() -> Self {
         Self {
             mode: ViewMode::Mapping,
-            inspector_split: 0.745,
+            inspector_split: 0.77,
             map_zoom_mode: 0,
             map_drag: None,
             wave_drag: None,
@@ -589,9 +589,9 @@ pub(super) fn view(
         let center_pane = center_view.grow(1.0).min_w(0);
         let right_pane = region(t, Plane::Sidebar, right_inspector)
             .w(Len::Pct(
-                ((1.0 - local.inspector_split) * 100.0).clamp(24.0, 42.0),
+                ((1.0 - local.inspector_split) * 100.0).clamp(22.0, 42.0),
             ))
-            .min_w(CONTROL * 10.0)
+            .min_w(CONTROL * 9.0)
             .h(top_h)
             .shrink(0)
             .id(format!("ed-{part}-mw-inspector"));

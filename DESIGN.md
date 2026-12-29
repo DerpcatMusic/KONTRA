@@ -231,7 +231,7 @@ does. Library colours tint a key; they do not replace it.
 ## 8. What enforces this
 
 - `python3 tools/check-design-system.py`: no raw drawing, colours or sizes; the counts stay at 0.
-- `crates/app/ui/tests/tokens.rs`: every size at a call site comes from a token.
+- `crates/app/ui/tests/integration/tokens.rs`: every size at a call site comes from a token.
 - `editor/widgets.rs` and `part.rs` tests: a selected bus stands for no group; a part opens on a
   stage that has something to show; mapping and scripts open inside the editor.
 - `ui-shots --app`: look at every picture, at both sizes, before you call it done.

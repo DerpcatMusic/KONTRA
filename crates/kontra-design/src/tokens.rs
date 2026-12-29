@@ -15,8 +15,10 @@ use crate::ui::Plane as Region;
 use morf::geometry::vector::{ColorStop, Gradient};
 use morf::prelude::*;
 use morf::theme::contrast::{AA_TEXT, QUANTUM};
-use morf::theme::{
-    AccentScope, ColorTokens, Plane, ThemeSpec, derive as derive_theme, ink_on, readable,
+use morf::theme::{ColorTokens, Plane, ThemeSpec, derive as derive_theme, readable};
+use morf_kit::tokens::{
+    ColorThemeSpec, ResolvedTheme, ThemeOverrides, ensure_contrast, ensure_ink_on,
+    srgb8_contrast_ratio,
 };
 
 // ---------------------------------------------------------------------------
@@ -148,6 +150,8 @@ pub(crate) const MUTE: Color = Color::oklch(0.62, 0.16, 22.0);
 const SERIES_HUE: f32 = 150.0;
 /// Below this chroma a colour is grey and its hue means nothing.
 const ACHROMATIC: f32 = 0.005;
+/// Pure opaque black anchor used for dark keybed floors and scrims.
+const BLACK: Color = Color::oklch(0.0, 0.0, 0.0);
 impl Look {
     /// The default KONTRA look: neutral graphite with an achromatic steel accent. No hue in the
     /// chrome, so every colour on screen is an identity or a status.
@@ -254,6 +258,60 @@ impl Look {
         ThemeSpec::new(Color::oklch(l, g.c, g.h), self.accent)
     }
 
+    /// Converts this look into a unified WCAG [`ColorThemeSpec`], routing
+    /// KONTRA's tonal plane ladder, accent, secondary-text (`dim`), `warning`,
+    /// `hairline`, and mute `danger` through [`ThemeOverrides`] *before*
+    /// resolution so the final emitted `morf_kit::Palette` needs zero post-audit
+    /// overwrites and passes [`morf_kit::Palette::audit_wcag`] directly.
+    #[must_use]
+    pub fn color_theme(&self) -> ColorThemeSpec {
+        let derived = derive_theme(&self.spec());
+        let light = derived.light;
+        let base_stage = stage(&derived);
+        let ink_l = if light { INK.1 } else { INK.0 };
+        let accent = if self.accent.0.c < ACHROMATIC {
+            // Shows as the same grey; `Palette::series` starts from this hue.
+            Color::oklch(self.accent.0.l, 0.0, SERIES_HUE)
+        } else {
+            self.accent
+        };
+        let mut overrides = ThemeOverrides::EMPTY;
+        overrides.well = Some(lifted(base_stage, Region::Well.lift(), light));
+        overrides.canvas = Some(lifted(
+            base_stage,
+            Region::Well.lift() + morf_kit::tokens::SAFE_LADDER_STEP,
+            light,
+        ));
+        overrides.surface = Some(lifted(base_stage, Region::Panel.lift(), light));
+        overrides.raised = Some(lifted(base_stage, Region::Popup.lift(), light));
+        overrides.overlay = Some(lifted(
+            base_stage,
+            Region::Popup.lift() + (Region::Popup.lift() - Region::Panel.lift()),
+            light,
+        ));
+        overrides.hairline = Some(lifted(base_stage, SEAM, light));
+        overrides.ink = Some(Color::oklch(ink_l, 0.0, self.ground.0.h));
+        overrides.dim = Some(self.secondary);
+        overrides.accent = Some(accent);
+        overrides.warning = Some(self.warning);
+        overrides.danger = Some(MUTE);
+        ColorThemeSpec::new(self.spec()).with_overrides(overrides)
+    }
+
+    /// High-contrast variant of [`Self::color_theme`] (`>= 3:1` opaque borders and
+    /// strengthened foreground contrast across every plane).
+    #[must_use]
+    pub fn color_theme_high_contrast(&self) -> ColorThemeSpec {
+        self.color_theme().with_high_contrast(true)
+    }
+
+    /// Resolves the WCAG-verified [`ResolvedTheme`] for this instance look
+    /// (thread-local cached by value).
+    #[must_use]
+    pub fn resolved(self) -> ResolvedTheme {
+        cached_for(self, |c| c.resolved)
+    }
+
     /// The tokens as `#rrggbb`, for the host to save.
     #[must_use]
     pub fn tokens(&self) -> BTreeMap<String, String> {
@@ -282,9 +340,23 @@ impl Look {
     }
 
     /// Resolves the semantic [`Palette`] for this instance look under `set`.
+    ///
+    /// Piano-key chrome and accents derive directly from the WCAG-verified
+    /// [`ResolvedTheme`] and tonal ladder (`well`, `raised`, `ink`) so every
+    /// preset and user ground harmonizes cleanly in both dark and light modes.
     #[must_use]
     pub fn palette_for(self, set: LookSet) -> Palette {
-        let c = cached_for(self, |cache| cache.kit.color);
+        let (c, r) = cached_for(self, |cache| (cache.kit.color, cache.resolved));
+        let (dark_pole, light_pole) = if r.light {
+            (c.ink, c.well)
+        } else {
+            (c.well, c.ink)
+        };
+        let key_white = dark_pole.mix(light_pole, 0.61);
+        let key_white_unplayed = dark_pole.mix(light_pole, 0.28);
+        let key_black = dark_pole;
+        let key_black_unplayed = dark_pole.mix(BLACK, 0.40);
+        let key_label = ensure_key_ink(dark_pole.mix(light_pole, 0.21), key_white);
         Palette {
             ground: c.canvas,
             surface: c.surface,
@@ -292,8 +364,8 @@ impl Look {
             well: c.well,
             ink: c.ink,
             secondary: c.dim,
-            accent: self.accent,
-            warning: self.warning,
+            accent: c.accent,
+            warning: c.warning,
             danger: c.danger,
             ok: c.success,
             hairline: c.hairline,
@@ -301,15 +373,15 @@ impl Look {
                 LookSet::Kontra => RADIUS_NONE,
                 LookSet::Original => RADIUS_NOTCH,
             },
-            key_white: Color::oklch(0.64, 0.0, 0.0),
-            key_white_unplayed: Color::oklch(0.40, 0.0, 0.0),
-            key_black: Color::oklch(0.20, 0.0, 0.0),
-            key_black_unplayed: Color::oklch(0.12, 0.0, 0.0),
-            key_label: Color::oklch(0.35, 0.0, 0.0),
-            key_held: self.accent,
-            star: Color::oklch(0.80, 0.14, 80.0),
-            hit: Color::oklch(0.80, 0.13, 235.0),
-            card_pill: Color::from_rgba8(20, 20, 26, 210),
+            key_white,
+            key_white_unplayed,
+            key_black,
+            key_black_unplayed,
+            key_label,
+            key_held: r.accent.fill,
+            star: r.warning.text,
+            hit: r.info.text,
+            card_pill: c.well.with_alpha(0.82),
         }
     }
 
@@ -369,6 +441,7 @@ pub struct Palette {
 
 struct LookCache {
     look: Look,
+    resolved: ResolvedTheme,
     derived: ColorTokens,
     kit: morf_kit::Tokens,
 }
@@ -388,8 +461,9 @@ fn lifted(stage: Color, lift: f32, light: bool) -> Color {
 
 /// `lift` over the stage of `t`.
 pub(crate) fn over_stage(t: &morf_kit::Tokens, lift: f32) -> Color {
-    let stage = t.color.canvas;
-    lifted(stage, lift, stage.0.l > t.color.ink.0.l)
+    let light = t.color.well.0.l > t.color.ink.0.l;
+    let stage = lifted(t.color.well, -Region::Well.lift(), light);
+    lifted(stage, lift, light)
 }
 
 /// The 1 px frame of a selection, the keyboard focus, a menu or a dialog.
@@ -397,41 +471,49 @@ pub(crate) fn frame(t: &morf_kit::Tokens) -> Color {
     over_stage(t, FRAME)
 }
 
+/// How far over its overlay `morf_kit_controls::bar_slider` fills a neutral resting bar.
+const BAR_STEP: f32 = 0.035;
+
+/// The resting fill painted by a `ParamKind::Bar` or `ParamKind::Level` control under
+/// [`crate::ui::bar_tokens`]: `BAR_STEP` over [`morf_kit::Tone::Overlay`] toward the ink for
+/// neutral accents.
+#[must_use]
+pub fn bar_fill(t: &morf_kit::Tokens) -> Color {
+    let well = t.tone(morf_kit::Tone::Well);
+    let accent = t.tone(morf_kit::Tone::Dim);
+    let dark_well = well.0.l < 0.5;
+    let l = if accent.0.c < 0.02 {
+        let top = t.tone(morf_kit::Tone::Overlay).0.l;
+        if dark_well {
+            top + BAR_STEP
+        } else {
+            top - BAR_STEP
+        }
+    } else if dark_well {
+        accent.0.l.clamp(0.42, 0.50)
+    } else {
+        accent.0.l.clamp(0.68, 0.78)
+    };
+    Color::oklch(l, accent.0.c, accent.0.h)
+}
+
 /// The stage under MORF's page: the look's ground, moved only where no text could be read on it.
 fn stage(d: &ColorTokens) -> Color {
     lifted(d.plane(Plane::Page), -PAGE, d.light)
 }
 
-/// KONTRA's text and lines in place of the derived ones. Secondary text is the look's own, moved only
-/// as far as 4.5:1 on every plane needs.
-fn calm(look: Look, mut d: ColorTokens) -> ColorTokens {
-    let stage = stage(&d);
-    let planes = Region::ALL.map(|p| lifted(stage, p.lift(), d.light));
-    let reads = |c: Color| readable(c, &planes, AA_TEXT + QUANTUM);
-    let l = if d.light { INK.1 } else { INK.0 };
-    d.ink = reads(Color::oklch(l, d.ink.0.c, d.ink.0.h));
-    d.dim = reads(look.secondary);
-    d.hairline = lifted(stage, SEAM, d.light);
-    d.edge = lifted(stage, FRAME, d.light);
+/// Aligns the emitter [`ColorTokens`] text and seam roles with the WCAG-verified [`ResolvedTheme`].
+fn sync_derived(resolved: &ResolvedTheme, mut d: ColorTokens) -> ColorTokens {
+    d.ink = resolved.palette.ink;
+    d.dim = resolved.palette.dim;
+    d.hairline = resolved.palette.hairline;
+    d.edge = resolved.edge;
     d
 }
 
-fn build_kit_tokens(look: Look, d: &ColorTokens) -> morf_kit::Tokens {
+fn build_kit_tokens(resolved: &ResolvedTheme) -> morf_kit::Tokens {
     let mut t = morf_kit::Tokens::for_family(morf_kit::Family::Graphite);
-    t.color = morf_kit::Palette::from_color_tokens(d, AccentScope::Primary);
-    t.color.canvas = stage(d);
-    t.color.well = Region::Well.color(&t);
-    t.color.surface = Region::Panel.color(&t);
-    t.color.raised = Region::Control.color(&t);
-    let planes = Region::ALL.map(|p| p.color(&t));
-    t.color.danger = readable(MUTE, &planes, AA_TEXT + QUANTUM);
-    t.color.accent = look.accent;
-    if look.accent.0.c < ACHROMATIC {
-        // Shows as the same grey; `Palette::series` starts from this hue.
-        t.color.accent = Color::oklch(look.accent.0.l, 0.0, SERIES_HUE);
-    }
-    t.color.on_accent = ink_on(look.accent);
-    t.color.warning = look.warning;
+    resolved.apply_to(&mut t);
     t.text = morf_kit::TypeScale {
         micro: MICRO,
         caption: SMALL,
@@ -466,9 +548,15 @@ fn cached_for<R>(look: Look, f: impl FnOnce(&LookCache) -> R) -> R {
             *slot = None;
         }
         let cache = slot.get_or_insert_with(|| {
-            let derived = calm(look, derive_theme(&look.spec()));
-            let kit = build_kit_tokens(look, &derived);
-            LookCache { look, derived, kit }
+            let resolved = look.color_theme().resolve();
+            let derived = sync_derived(&resolved, derive_theme(&look.spec()));
+            let kit = build_kit_tokens(&resolved);
+            LookCache {
+                look,
+                resolved,
+                derived,
+                kit,
+            }
         });
         f(cache)
     })
@@ -761,18 +849,17 @@ fn color_stop(offset: f32, c: Color) -> ColorStop {
 /// Smooth 180° vertical dark scrim gradient token rising from a library card's foot.
 #[must_use]
 pub(crate) fn card_scrim_gradient(foot: f32) -> Gradient {
-    let black = Color::from_rgba8(0, 0, 0, 255);
     Gradient::box_linear(
         180.0,
         [
-            color_stop(0.0, Color::from_rgba8(0, 0, 0, 0)),
+            color_stop(0.0, Color::TRANSPARENT),
             color_stop(
                 0.45,
-                black.with_alpha(srgb_alpha_to_linear(foot * 0.35, 0.0, false)),
+                BLACK.with_alpha(srgb_alpha_to_linear(foot * 0.35, 0.0, false)),
             ),
             color_stop(
                 1.0,
-                black.with_alpha(srgb_alpha_to_linear(foot, 0.0, false)),
+                BLACK.with_alpha(srgb_alpha_to_linear(foot, 0.0, false)),
             ),
         ],
     )
@@ -781,8 +868,7 @@ pub(crate) fn card_scrim_gradient(foot: f32) -> Gradient {
 /// Half black over the whole editor, behind a dialog.
 #[must_use]
 pub(crate) fn scrim() -> Color {
-    let black = Color::from_rgba8(0, 0, 0, 255);
-    black.with_alpha(srgb_alpha_to_linear(0.5, 0.0, false))
+    BLACK.with_alpha(srgb_alpha_to_linear(0.5, 0.0, false))
 }
 
 /// Smooth 90° horizontal fade-out wash gradient token over a part header banner.
@@ -802,12 +888,45 @@ pub fn banner_wash_gradient() -> Gradient {
     )
 }
 
-pub(crate) const KEY_BLACK_HELD: Color = Color::oklch(0.60, 0.0, 0.0);
-pub(crate) const KEY_LABEL_LIGHT: Color = Color::oklch(0.88, 0.0, 0.0);
+#[must_use]
+pub(crate) fn key_black_held(pal: &Palette) -> Color {
+    pal.key_black.mix(pal.key_held, 0.72)
+}
+
+/// Guarantees `>= 4.5:1` 8-bit sRGB text contrast for a piano key label on `face`.
+#[must_use]
+fn ensure_key_ink(preferred: Color, face: Color) -> Color {
+    let candidate = ensure_contrast(preferred, &[face], AA_TEXT);
+    if srgb8_contrast_ratio(candidate, face) >= f64::from(AA_TEXT) {
+        candidate
+    } else {
+        ensure_ink_on(face)
+    }
+}
 
 #[must_use]
-pub(crate) fn key_black_border() -> Color {
-    Color::from_rgba8(0, 0, 0, 210)
+fn key_label_light(pal: &Palette) -> Color {
+    if pal.ink.0.l > pal.well.0.l {
+        pal.ink
+    } else {
+        pal.well
+    }
+}
+
+/// WCAG AA (`>= 4.5:1`) octave label ink derived against the actual painted piano key `face`.
+#[must_use]
+pub(crate) fn key_label_on(pal: &Palette, face: Color) -> Color {
+    let preferred = if face.0.l > 0.55 {
+        pal.key_label
+    } else {
+        key_label_light(pal)
+    };
+    ensure_key_ink(preferred, face)
+}
+
+#[must_use]
+pub(crate) fn key_black_border(pal: &Palette) -> Color {
+    pal.well.mix(BLACK, 0.65).with_alpha(0.82)
 }
 
 #[must_use]
@@ -1058,5 +1177,104 @@ mod tests {
             "UI sans and mono faces must be distinct (Google Sans Flex vs Geist Mono)"
         );
         assert!(fb.face.is_some());
+    }
+
+    #[test]
+    fn all_looks_and_adversarial_seeds_pass_wcag_and_derive_keybed_chrome() {
+        let neutral_light = Look {
+            ground: Color::oklch(0.92, 0.0, 0.0),
+            secondary: Color::oklch(0.42, 0.0, 0.0),
+            ..Look::GRAPHITE
+        };
+        let dark_on_dark = Look {
+            ground: Color::oklch(0.18, 0.01, 240.0),
+            accent: Color::oklch(0.18, 0.02, 240.0),
+            secondary: Color::oklch(0.20, 0.0, 0.0),
+            warning: Color::oklch(0.20, 0.05, 82.0),
+        };
+        let light_on_light = Look {
+            ground: Color::oklch(0.94, 0.01, 90.0),
+            accent: Color::oklch(0.92, 0.02, 90.0),
+            secondary: Color::oklch(0.90, 0.0, 0.0),
+            warning: Color::oklch(0.90, 0.05, 82.0),
+        };
+        let cases = Look::PRESETS.into_iter().map(|(_, l)| l).chain([
+            Look::ORIGINAL,
+            neutral_light,
+            dark_on_dark,
+            light_on_light,
+        ]);
+        for look in cases {
+            let resolved = look.resolved();
+            assert!(
+                resolved.audit_wcag().is_ok(),
+                "ResolvedTheme WCAG audit failed for {look:?}: {:?}",
+                resolved.audit_wcag()
+            );
+            // Final emitted `morf_kit::Palette` (base, dialog, and menu) must pass `audit_wcag()` directly.
+            let kit = look.kit();
+            assert!(
+                kit.color.audit_wcag().is_ok(),
+                "Final emitted Palette WCAG audit failed for {look:?}: {:?}",
+                kit.color.audit_wcag()
+            );
+            let dialog = crate::ui::dialog(&kit);
+            assert!(
+                dialog.color.audit_wcag().is_ok(),
+                "Dialog Palette WCAG audit failed for {look:?}: {:?}",
+                dialog.color.audit_wcag()
+            );
+            let menu = crate::ui::menu(&kit);
+            assert!(
+                menu.color.audit_wcag().is_ok(),
+                "Menu Palette WCAG audit failed for {look:?}: {:?}",
+                menu.color.audit_wcag()
+            );
+            // High-contrast variant (including dialog/menu palettes) must also pass WCAG.
+            let hc = look.color_theme_high_contrast().resolve();
+            assert!(
+                hc.audit_wcag().is_ok(),
+                "High-contrast WCAG audit failed for {look:?}: {:?}",
+                hc.audit_wcag()
+            );
+            let hc_kit = build_kit_tokens(&hc);
+            assert!(
+                crate::ui::dialog(&hc_kit).color.audit_wcag().is_ok()
+                    && crate::ui::menu(&hc_kit).color.audit_wcag().is_ok(),
+                "High-contrast dialog/menu WCAG audit failed for {look:?}"
+            );
+            let p = look.palette();
+            assert!(
+                p.key_white.0.l > p.key_white_unplayed.0.l
+                    && p.key_white_unplayed.0.l > p.key_black.0.l
+                    && p.key_black.0.l > p.key_black_unplayed.0.l,
+                "keybed hierarchy broken for {look:?}: w={} wu={} b={} bu={}",
+                p.key_white.0.l,
+                p.key_white_unplayed.0.l,
+                p.key_black.0.l,
+                p.key_black_unplayed.0.l
+            );
+            // Octave labels must achieve >= 4.5:1 8-bit sRGB contrast on every key face.
+            let label_on_white = srgb8_contrast_ratio(p.key_label, p.key_white);
+            assert!(
+                label_on_white >= f64::from(AA_TEXT),
+                "pal.key_label on key_white contrast {label_on_white:.2} < 4.5 for {look:?}"
+            );
+            for (name, face) in [
+                ("key_white", p.key_white),
+                ("key_white_unplayed", p.key_white_unplayed),
+                ("key_black", p.key_black),
+                ("key_black_unplayed", p.key_black_unplayed),
+                ("key_held", p.key_held),
+                ("key_black_held", key_black_held(&p)),
+            ] {
+                let ink = key_label_on(&p, face);
+                let ratio = srgb8_contrast_ratio(ink, face);
+                assert!(
+                    ratio >= f64::from(AA_TEXT),
+                    "key_label_on({name}) contrast {ratio:.2} < 4.5 for {look:?}"
+                );
+            }
+        }
     }
 }

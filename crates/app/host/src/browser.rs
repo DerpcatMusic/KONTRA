@@ -131,6 +131,7 @@ pub struct ScanSummary {
 
 pub struct Browser {
     pub prefs: Prefs,
+    saved_prefs: Prefs,
     pub catalog: Catalog,
     pub generation: u64,
     scan: Option<Running>,
@@ -178,11 +179,8 @@ impl Browser {
                 roots: config.map(v2_roots).unwrap_or_default(),
                 ..Prefs::default()
             });
-        if prefs.normalize_roots()
-            && let Some(path) = prefs_path.as_deref()
-        {
-            save(path, &prefs);
-        }
+        let saved_prefs = prefs.clone();
+        let normalized = prefs.normalize_roots();
         let index_path = config.map(|c| c.join(FOLDER).join("library-index.json"));
         let libraries = index_path
             .as_deref()
@@ -191,8 +189,9 @@ impl Browser {
         let needs_initial_scan =
             config.is_some() || !prefs.roots.is_empty() || !prefs.found.is_empty();
         let now = Instant::now();
-        Self {
+        let mut browser = Self {
             prefs,
+            saved_prefs,
             catalog: Catalog {
                 libraries,
                 ..Catalog::default()
@@ -221,7 +220,11 @@ impl Browser {
             notices: Vec::new(),
             user: None,
             on_ready: None,
+        };
+        if normalized {
+            browser.persist_prefs();
         }
+        browser
     }
 
     /// Total background `kontra-scan` worker threads spawned by this [`Browser`].
@@ -837,7 +840,9 @@ impl Browser {
             }
         };
         self.prefs.recent.iter_mut().for_each(follow);
+        dedup_paths_keep_first(&mut self.prefs.recent);
         self.prefs.starred.iter_mut().for_each(follow);
+        dedup_paths_keep_first(&mut self.prefs.starred);
         self.prefs.moved.retain(|(f, _)| *f != from);
         self.prefs.moved.push((from, to));
         self.changed();
@@ -1033,21 +1038,63 @@ impl Browser {
             .unwrap_or_default()
     }
 
-    pub fn set_theme(&self, tokens: &BTreeMap<String, String>) {
-        if let Some(path) = self.theme_path() {
-            save(&path, tokens);
+    pub fn set_theme(&mut self, tokens: &BTreeMap<String, String>) {
+        let Some(path) = self.theme_path() else {
+            return;
+        };
+        let lock = match lock_prefs(&path) {
+            Ok(lock) => lock,
+            Err(err) => {
+                self.record_save_error(&path, &err);
+                return;
+            }
+        };
+        let mut merged = read_json::<BTreeMap<String, String>>(&path).unwrap_or_default();
+        for (k, v) in tokens {
+            merged.insert(k.clone(), v.clone());
         }
+        if let Err(err) = save(&path, &merged) {
+            self.record_save_error(&path, &err);
+        }
+        drop(lock);
     }
 
     fn theme_path(&self) -> Option<PathBuf> {
         Some(self.prefs_path.as_ref()?.with_file_name("theme.json"))
     }
 
+    fn record_save_error(&mut self, path: &Path, err: &str) {
+        let msg = format!("Could not save {}: {err}", path.display());
+        eprintln!("kontra: {msg}");
+        self.notices.push(msg);
+    }
+
+    fn persist_prefs(&mut self) {
+        let Some(path) = self.prefs_path.clone() else {
+            return;
+        };
+        let lock = match lock_prefs(&path) {
+            Ok(lock) => lock,
+            Err(err) => {
+                self.record_save_error(&path, &err);
+                return;
+            }
+        };
+        let mut merged = read_json::<Prefs>(&path).unwrap_or_else(|| self.prefs.clone());
+        merge_changed_prefs(&self.saved_prefs, &self.prefs, &mut merged);
+        match save(&path, &merged) {
+            Ok(()) => {
+                self.prefs = merged;
+                self.saved_prefs = self.prefs.clone();
+            }
+            Err(err) => self.record_save_error(&path, &err),
+        }
+        drop(lock);
+    }
+
     fn changed(&mut self) {
         self.generation += 1;
-        if let Some(path) = &self.prefs_path {
-            save(path, &self.prefs);
-        }
+        self.persist_prefs();
     }
 }
 
@@ -1097,9 +1144,274 @@ fn inspect_bank(b: &Path) -> Result<kontra_library::BankListing, kontra_library:
     }
 }
 
-fn save(path: &Path, value: &impl serde::Serialize) {
-    if let Ok(json) = serde_json::to_vec_pretty(value) {
-        let _ = moose_core::file::write(path, json);
+fn save(path: &Path, value: &impl serde::Serialize) -> Result<(), String> {
+    let json = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
+    moose_core::file::write(path, json).map_err(|e| e.to_string())
+}
+
+fn lock_prefs(path: &Path) -> Result<std::fs::File, String> {
+    let lock_path = path.with_file_name("prefs.lock");
+    let file = open_lock_file(&lock_path)
+        .map_err(|e| format!("could not open lock {}: {e}", lock_path.display()))?;
+    file.lock()
+        .map_err(|e| format!("could not lock {}: {e}", lock_path.display()))?;
+    Ok(file)
+}
+
+/// 3-way set merge by canonical path identity: applies additions and removals
+/// between `base` and `local` onto `disk` without clobbering concurrent edits.
+fn merge_paths_3way(base: &[PathBuf], local: &[PathBuf], disk: &mut Vec<PathBuf>) {
+    if local == base {
+        return;
+    }
+    let local_ids: HashSet<PathBuf> = local.iter().map(|p| path_identity(p)).collect();
+    let base_ids: HashSet<PathBuf> = base.iter().map(|p| path_identity(p)).collect();
+    let removed: HashSet<PathBuf> = base_ids.difference(&local_ids).cloned().collect();
+    disk.retain(|p| !removed.contains(&path_identity(p)));
+    let mut disk_ids: HashSet<PathBuf> = disk.iter().map(|p| path_identity(p)).collect();
+    for p in local {
+        let id = path_identity(p);
+        if !base_ids.contains(&id) && disk_ids.insert(id) {
+            disk.push(p.clone());
+        }
+    }
+}
+
+/// 3-way root-list merge by canonical path identity: preserves local slot order
+/// when `disk` matches `base`, otherwise applies per-root add/update/remove deltas.
+fn merge_roots_3way(base: &[Root], local: &[Root], disk: &mut Vec<Root>) {
+    if local == base {
+        return;
+    }
+    if disk.as_slice() == base {
+        disk.clear();
+        disk.extend_from_slice(local);
+        return;
+    }
+    let local_ids: HashSet<PathBuf> = local.iter().map(|r| path_identity(&r.path)).collect();
+    let base_by_id: BTreeMap<PathBuf, &Root> =
+        base.iter().map(|r| (path_identity(&r.path), r)).collect();
+    let removed: HashSet<PathBuf> = base_by_id
+        .keys()
+        .filter(|id| !local_ids.contains(*id))
+        .cloned()
+        .collect();
+    disk.retain(|r| !removed.contains(&path_identity(&r.path)));
+    for r in local {
+        let id = path_identity(&r.path);
+        let unchanged = base_by_id.get(&id).is_some_and(|b| *b == r);
+        if unchanged {
+            continue;
+        }
+        if let Some(existing) = disk.iter_mut().find(|d| path_identity(&d.path) == id) {
+            *existing = r.clone();
+        } else {
+            disk.push(r.clone());
+        }
+    }
+}
+
+/// Deduplicates `paths` in place by canonical [`path_identity`], retaining the first occurrence.
+fn dedup_paths_keep_first(paths: &mut Vec<PathBuf>) {
+    let mut seen: HashSet<PathBuf> = HashSet::with_capacity(paths.len());
+    paths.retain(|p| seen.insert(path_identity(p)));
+}
+
+/// Rewrites `paths` in place for newly added/changed `(from, to)` library relinks,
+/// deduplicating by canonical identity while keeping the first (most recent) occurrence.
+fn apply_moved_relinks(paths: &mut Vec<PathBuf>, moves: &[&(PathBuf, PathBuf)]) {
+    for p in paths.iter_mut() {
+        for &(from, to) in moves {
+            if let Ok(rest) = p.strip_prefix(from) {
+                *p = to.join(rest);
+            }
+        }
+    }
+    dedup_paths_keep_first(paths);
+}
+
+/// 3-way MRU merge for `recent` (newest-first, capped at 32 entries):
+/// - Preserves in-place MRU ordering across library relinks (`[A, old/B, C] -> [A, new/B, C]`).
+/// - Deduplicates `base`, `local`, and `disk` by canonical identity (retaining the first
+///   occurrence) before promotion detection so relink destination collisions never trigger
+///   false head promotions.
+/// - Distinguishes tail capacity eviction (`local.len() >= RECENT_CAP` past the last
+///   non-promoted `base` entry) from explicit removal so a stale instance never drops an
+///   entry concurrently promoted on disk.
+fn merge_recent_3way(
+    base: &[PathBuf],
+    local: &[PathBuf],
+    disk: &mut Vec<PathBuf>,
+    moved_deltas: &[&(PathBuf, PathBuf)],
+) {
+    const RECENT_CAP: usize = 32;
+    let mut base_eff = base.to_vec();
+    apply_moved_relinks(&mut base_eff, moved_deltas);
+    apply_moved_relinks(disk, moved_deltas);
+    let mut local_eff = local.to_vec();
+    dedup_paths_keep_first(&mut local_eff);
+    let local = local_eff.as_slice();
+    if local == base_eff.as_slice() {
+        disk.truncate(RECENT_CAP);
+        return;
+    }
+
+    let base_pos: BTreeMap<PathBuf, usize> = base_eff
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (path_identity(p), i))
+        .collect();
+    let local_base_idx: Vec<Option<usize>> = local
+        .iter()
+        .map(|p| base_pos.get(&path_identity(p)).copied())
+        .collect();
+
+    // Walk backwards to split `local` into:
+    // - `promoted_head = local[..split]`: entries loaded/promoted at the MRU head;
+    // - `body = local[split..]`: remaining entries in original `base` relative order
+    //   (including any in-place relink replacements sitting between surviving `base` entries).
+    let mut min_base_idx = usize::MAX;
+    let mut max_body_base_idx: Option<usize> = None;
+    let mut split = local.len();
+    for (i, &bi) in local_base_idx.iter().enumerate().rev() {
+        if let Some(bi) = bi {
+            if bi < min_base_idx {
+                min_base_idx = bi;
+                max_body_base_idx = Some(max_body_base_idx.map_or(bi, |m| m.max(bi)));
+                split = i;
+            } else {
+                break;
+            }
+        }
+    }
+    let (promoted_head, body) = local.split_at_checked(split).unwrap_or((local, &[]));
+    let body_base_idx = local_base_idx.get(split..).unwrap_or_default();
+
+    // Remove only explicitly deleted `base` entries; entries past `max_body_base_idx` when
+    // `local` hit `RECENT_CAP` were tail-evicted by local capacity truncation, not deleted.
+    let local_ids: HashSet<PathBuf> = local.iter().map(|p| path_identity(p)).collect();
+    let mut removed: HashSet<PathBuf> = HashSet::new();
+    for (bi, p) in base_eff.iter().enumerate() {
+        let id = path_identity(p);
+        if !local_ids.contains(&id) {
+            let capacity_evicted =
+                local.len() >= RECENT_CAP && max_body_base_idx.is_none_or(|max_bi| bi > max_bi);
+            if !capacity_evicted {
+                removed.insert(id);
+            }
+        }
+    }
+    disk.retain(|p| !removed.contains(&path_identity(p)));
+
+    // Apply any in-place body replacements (e.g. relinks without `moved`) adjacent to their
+    // surviving anchor so they keep their original MRU rank instead of jumping to index 0.
+    for (offset, p) in body.iter().enumerate() {
+        if body_base_idx.get(offset).copied().flatten().is_some() {
+            continue;
+        }
+        let id = path_identity(p);
+        if disk.iter().any(|d| path_identity(d) == id) {
+            continue;
+        }
+        let prev_slice = body.get(..offset).unwrap_or_default();
+        let next_slice = body.get(offset + 1..).unwrap_or_default();
+        let insert_at = prev_slice
+            .iter()
+            .rev()
+            .find_map(|prev| {
+                let prev_id = path_identity(prev);
+                disk.iter()
+                    .position(|d| path_identity(d) == prev_id)
+                    .map(|idx| idx + 1)
+            })
+            .or_else(|| {
+                next_slice.iter().find_map(|next| {
+                    let next_id = path_identity(next);
+                    disk.iter().position(|d| path_identity(d) == next_id)
+                })
+            })
+            .unwrap_or(disk.len());
+        disk.insert(insert_at, p.clone());
+    }
+
+    // Prepend locally-promoted/loaded head items in newest-first order.
+    for p in promoted_head.iter().rev() {
+        let id = path_identity(p);
+        disk.retain(|d| path_identity(d) != id);
+        disk.insert(0, p.clone());
+    }
+    disk.truncate(RECENT_CAP);
+}
+
+/// 3-way merge for `(old, new)` library relink pairs keyed by `path_identity(&old)`.
+fn merge_moved_3way(
+    base: &[(PathBuf, PathBuf)],
+    local: &[(PathBuf, PathBuf)],
+    disk: &mut Vec<(PathBuf, PathBuf)>,
+) {
+    if local == base {
+        return;
+    }
+    let local_keys: HashSet<PathBuf> = local.iter().map(|(o, _)| path_identity(o)).collect();
+    let base_map: BTreeMap<PathBuf, &PathBuf> =
+        base.iter().map(|(o, n)| (path_identity(o), n)).collect();
+    let removed: HashSet<PathBuf> = base_map
+        .keys()
+        .filter(|k| !local_keys.contains(*k))
+        .cloned()
+        .collect();
+    disk.retain(|(o, _)| !removed.contains(&path_identity(o)));
+    for (old, new) in local {
+        let key = path_identity(old);
+        if base_map.get(&key).is_some_and(|b| *b == new) {
+            continue;
+        }
+        if let Some((_, dst)) = disk.iter_mut().find(|(o, _)| path_identity(o) == key) {
+            dst.clone_from(new);
+        } else {
+            disk.push((old.clone(), new.clone()));
+        }
+    }
+}
+
+/// Applies 3-way deltas (`base` -> `local`) onto locked `disk` state so
+/// concurrent KONTRA instances never clobber each other's unrelated edits or
+/// independent additions to collections (`roots`, `starred`, `recent`, `hidden`, etc.).
+fn merge_changed_prefs(base: &Prefs, local: &Prefs, disk: &mut Prefs) {
+    let roots_changed = local.roots != base.roots;
+    let found_changed = local.found != base.found;
+    let hidden_changed = local.hidden != base.hidden;
+    let base_moved: BTreeMap<PathBuf, &PathBuf> = base
+        .moved
+        .iter()
+        .map(|(o, n)| (path_identity(o), n))
+        .collect();
+    let new_moves: Vec<&(PathBuf, PathBuf)> = local
+        .moved
+        .iter()
+        .filter(|(o, n)| {
+            base_moved
+                .get(&path_identity(o))
+                .is_none_or(|prev| *prev != n)
+        })
+        .collect();
+    merge_roots_3way(&base.roots, &local.roots, &mut disk.roots);
+    merge_paths_3way(&base.starred, &local.starred, &mut disk.starred);
+    merge_recent_3way(&base.recent, &local.recent, &mut disk.recent, &new_moves);
+    if local.next_channel != base.next_channel {
+        disk.next_channel = local.next_channel;
+    }
+    if local.own_output != base.own_output {
+        disk.own_output = local.own_output;
+    }
+    if local.kontakt_snapshots != base.kontakt_snapshots {
+        disk.kontakt_snapshots.clone_from(&local.kontakt_snapshots);
+    }
+    merge_moved_3way(&base.moved, &local.moved, &mut disk.moved);
+    merge_roots_3way(&base.found, &local.found, &mut disk.found);
+    merge_paths_3way(&base.hidden, &local.hidden, &mut disk.hidden);
+    if roots_changed || found_changed || hidden_changed {
+        disk.normalize_roots();
     }
 }
 
@@ -1201,7 +1513,7 @@ mod tests {
         assert_eq!(roots[0].path, Path::new("/nowhere/UVI"));
         // Kontakt's snapshot folder, once chosen, is the one read from then on.
         b.set_kontakt("/nowhere/User Content".into());
-        let again = Browser::open(Some(&dir), None);
+        let mut again = Browser::open(Some(&dir), None);
         assert_eq!(
             again.kontakt().as_deref(),
             Some(Path::new("/nowhere/User Content"))
@@ -1816,6 +2128,275 @@ mod tests {
                 .any(|h| path_identity(h) == path_identity(&shared))
         );
         b.cancel();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_instances_merge_disjoint_prefs_theme_keys_and_surface_write_errors() {
+        let dir = std::env::temp_dir().join(format!(
+            "kontra-browser-concurrent-prefs-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut inst_a = Browser::open(Some(&dir), None);
+        let mut inst_b = Browser::open(Some(&dir), None);
+
+        // Instance A changes MIDI/output prefs while Instance B changes snapshot folder.
+        inst_a.new_parts(true, true);
+        inst_b.set_kontakt(PathBuf::from("/nowhere/PeerSnapshots"));
+
+        let reloaded = Browser::open(Some(&dir), None);
+        assert!(
+            reloaded.prefs.next_channel && reloaded.prefs.own_output,
+            "Instance B save must not clobber Instance A's MIDI/output prefs"
+        );
+        assert_eq!(
+            reloaded.kontakt().as_deref(),
+            Some(Path::new("/nowhere/PeerSnapshots")),
+            "Instance B's snapshot folder must persist alongside Instance A's prefs"
+        );
+
+        // Theme saves merge keys rather than dropping unrelated peer keys.
+        inst_a.set_theme(&BTreeMap::from([("accent".into(), "#112233".into())]));
+        inst_b.set_theme(&BTreeMap::from([("warning".into(), "#ffaa00".into())]));
+        let theme = Browser::open(Some(&dir), None).theme();
+        assert_eq!(theme.get("accent").map(String::as_str), Some("#112233"));
+        assert_eq!(theme.get("warning").map(String::as_str), Some("#ffaa00"));
+
+        // Two stale instances independently starring different items must preserve BOTH stars.
+        let mut star_a = Browser::open(Some(&dir), None);
+        let mut star_b = Browser::open(Some(&dir), None);
+        let lib_a = PathBuf::from("/nowhere/StarredLibA");
+        let lib_b = PathBuf::from("/nowhere/StarredLibB");
+        star_a.prefs.star(&lib_a, true);
+        star_a.changed();
+        star_b.prefs.star(&lib_b, true);
+        star_b.changed();
+        let after_stars = Browser::open(Some(&dir), None);
+        assert!(
+            after_stars.prefs.starred(&lib_a) && after_stars.prefs.starred(&lib_b),
+            "concurrent starring must preserve both items: {:?}",
+            after_stars.prefs.starred
+        );
+
+        // Two stale instances independently adding different roots must preserve BOTH roots.
+        let mut root_a = Browser::open(Some(&dir), None);
+        let mut root_b = Browser::open(Some(&dir), None);
+        root_a.add_root(PathBuf::from("/nowhere/RootA"));
+        root_b.add_root(PathBuf::from("/nowhere/RootB"));
+        let after_roots = Browser::open(Some(&dir), None);
+        let root_paths: Vec<&Path> = after_roots
+            .prefs
+            .roots
+            .iter()
+            .map(|r| r.path.as_path())
+            .collect();
+        assert!(
+            root_paths.contains(&Path::new("/nowhere/RootA"))
+                && root_paths.contains(&Path::new("/nowhere/RootB")),
+            "concurrent add_root must preserve both roots: {root_paths:?}"
+        );
+
+        // Lock failure (prefs.lock occupied by a directory) must NOT fall back to unlocked writes.
+        let locked_dir = dir.join("lock-blocked");
+        let lock_as_dir = locked_dir.join(FOLDER).join("prefs.lock");
+        std::fs::create_dir_all(&lock_as_dir).unwrap();
+        let mut blocked = Browser::open(Some(&locked_dir), None);
+        blocked.new_parts(true, true);
+        blocked.set_theme(&BTreeMap::from([("accent".into(), "#445566".into())]));
+        assert!(
+            !locked_dir.join(FOLDER).join("prefs.json").exists(),
+            "prefs.json must not be written when lock acquisition fails"
+        );
+        assert!(
+            !locked_dir.join(FOLDER).join("theme.json").exists(),
+            "theme.json must not be written when lock acquisition fails"
+        );
+        assert!(
+            blocked
+                .notices
+                .iter()
+                .any(|n| n.contains("Could not save") && n.contains("lock")),
+            "lock failure must surface notice, got {:?}",
+            blocked.notices
+        );
+
+        // Write failure (target path occupied by a directory) surfaces a notice instead of failing silently.
+        let bad_dir = dir.join("unwritable");
+        let prefs_as_dir = bad_dir.join(FOLDER).join("prefs.json");
+        std::fs::create_dir_all(&prefs_as_dir).unwrap();
+        let mut broken = Browser::open(Some(&bad_dir), None);
+        broken.new_parts(true, false);
+        assert!(
+            broken
+                .notices
+                .iter()
+                .any(|n| n.contains("Could not save") && n.contains("prefs.json")),
+            "expected write failure notice, got {:?}",
+            broken.notices
+        );
+
+        drop((
+            inst_a,
+            inst_b,
+            reloaded,
+            star_a,
+            star_b,
+            after_stars,
+            root_a,
+            root_b,
+            after_roots,
+            blocked,
+            broken,
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prefs_recent_merge_preserves_relink_order_and_ignores_stale_capacity_eviction() {
+        let dir =
+            std::env::temp_dir().join(format!("kontra-recent-merge-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // (a) Relinking `[A, old/B, C]` -> `[A, new/B, C]` must preserve in-place order
+        //     without promoting `new/B` ahead of `A` (both solo and with a concurrent peer load).
+        let a = PathBuf::from("/nowhere/LibA/a.nki");
+        let old_root = PathBuf::from("/nowhere/OldB");
+        let new_root = PathBuf::from("/nowhere/NewB");
+        let old_b = old_root.join("b.nki");
+        let new_b = new_root.join("b.nki");
+        let c = PathBuf::from("/nowhere/LibC/c.nki");
+        let peer_x = PathBuf::from("/nowhere/LibX/x.nki");
+
+        let mut seed = Browser::open(Some(&dir), None);
+        seed.prefs.loaded(&c);
+        seed.prefs.loaded(&old_b);
+        seed.prefs.loaded(&a);
+        seed.changed();
+        assert_eq!(seed.prefs.recent, vec![a.clone(), old_b.clone(), c.clone()]);
+
+        // Solo relink: `[A, old/B, C]` -> `[A, new/B, C]`
+        let mut solo = Browser::open(Some(&dir), None);
+        solo.relink(old_root.clone(), new_root.clone());
+        let after_solo = Browser::open(Some(&dir), None);
+        assert_eq!(
+            after_solo.prefs.recent,
+            vec![a.clone(), new_b.clone(), c.clone()],
+            "relinking must preserve in-place MRU order [A, new/B, C]"
+        );
+
+        // Concurrent relink: peer loads `X` while stale instance relinks `NewB -> NewerB`.
+        let newer_root = PathBuf::from("/nowhere/NewerB");
+        let newer_b = newer_root.join("b.nki");
+        let mut relinker = Browser::open(Some(&dir), None);
+        let mut peer = Browser::open(Some(&dir), None);
+        peer.prefs.loaded(&peer_x);
+        peer.changed();
+        relinker.relink(new_root.clone(), newer_root.clone());
+        let after_concurrent_relink = Browser::open(Some(&dir), None);
+        assert_eq!(
+            after_concurrent_relink.prefs.recent,
+            vec![peer_x.clone(), a.clone(), newer_b.clone(), c.clone()],
+            "concurrent relink must keep peer head X and preserve [A, newer/B, C] order"
+        );
+
+        // (b) Stale local capacity eviction must NOT delete an entry concurrently promoted on disk.
+        let cap_dir = dir.join("cap");
+        std::fs::create_dir_all(&cap_dir).unwrap();
+        let mut full = Browser::open(Some(&cap_dir), None);
+        // Load 32 items so `recent = [item_0, item_1, ..., item_31]` (item_31 at the tail).
+        let items: Vec<PathBuf> = (0..32)
+            .map(|i| PathBuf::from(format!("/nowhere/Cap/item_{i:02}.nki")))
+            .collect();
+        for p in items.iter().rev() {
+            full.prefs.loaded(p);
+        }
+        full.changed();
+        let tail_item = items.last().unwrap().clone();
+        assert_eq!(full.prefs.recent.len(), 32);
+        assert_eq!(full.prefs.recent.last(), Some(&tail_item));
+
+        let mut stale_a = Browser::open(Some(&cap_dir), None);
+        let mut peer_b = Browser::open(Some(&cap_dir), None);
+        // Peer B promotes the tail entry (`tail_item`) to index 0 on disk.
+        peer_b.prefs.loaded(&tail_item);
+        peer_b.changed();
+        // Stale A loads a brand-new preset, locally evicting `tail_item` off its 32-item tail.
+        let brand_new = PathBuf::from("/nowhere/Cap/brand_new.nki");
+        stale_a.prefs.loaded(&brand_new);
+        assert!(!stale_a.prefs.recent.contains(&tail_item));
+        stale_a.changed();
+
+        let merged = Browser::open(Some(&cap_dir), None);
+        assert_eq!(merged.prefs.recent.len(), 32);
+        assert_eq!(
+            merged.prefs.recent.first(),
+            Some(&brand_new),
+            "local newly loaded entry must sit at the MRU head"
+        );
+        assert_eq!(
+            merged.prefs.recent.get(1),
+            Some(&tail_item),
+            "stale capacity eviction must not delete concurrently promoted tail entry"
+        );
+
+        // (c) Concurrent relink destination collision: base `[A, old/B, new/B]`, disk
+        //     `[X, A, old/B, new/B]`, stale instance relinks `old -> new` -> `[X, A, new/B]`.
+        let col_dir = dir.join("collision");
+        std::fs::create_dir_all(&col_dir).unwrap();
+        let mut col_seed = Browser::open(Some(&col_dir), None);
+        col_seed.prefs.loaded(&new_b);
+        col_seed.prefs.loaded(&old_b);
+        col_seed.prefs.loaded(&a);
+        col_seed.changed();
+        assert_eq!(
+            col_seed.prefs.recent,
+            vec![a.clone(), old_b.clone(), new_b.clone()]
+        );
+
+        let mut col_relinker = Browser::open(Some(&col_dir), None);
+        let mut col_peer = Browser::open(Some(&col_dir), None);
+        col_peer.prefs.loaded(&peer_x);
+        col_peer.changed();
+        col_relinker.relink(old_root.clone(), new_root.clone());
+        let after_collision = Browser::open(Some(&col_dir), None);
+        assert_eq!(
+            after_collision.prefs.recent,
+            vec![peer_x.clone(), a.clone(), new_b.clone()],
+            "relink destination collision must not promote [A, new/B] ahead of peer head X"
+        );
+
+        // Direct merge_recent_3way defense-in-depth with duplicate entries in `local`.
+        let mv = (old_root, new_root);
+        let base_dup = vec![a.clone(), old_b.clone(), new_b.clone()];
+        let local_dup = vec![a.clone(), new_b.clone(), new_b.clone()];
+        let mut disk_dup = vec![peer_x.clone(), a.clone(), old_b, new_b.clone()];
+        merge_recent_3way(&base_dup, &local_dup, &mut disk_dup, &[&mv]);
+        assert_eq!(
+            disk_dup,
+            vec![peer_x, a, new_b],
+            "merge_recent_3way must deduplicate local before promotion detection"
+        );
+
+        drop((
+            seed,
+            solo,
+            after_solo,
+            relinker,
+            peer,
+            after_concurrent_relink,
+            full,
+            stale_a,
+            peer_b,
+            merged,
+            col_seed,
+            col_relinker,
+            col_peer,
+            after_collision,
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

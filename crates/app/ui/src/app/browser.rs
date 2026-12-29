@@ -3605,8 +3605,7 @@ mod tests {
 
     fn render_browser(ui: &mut morf::Ui, app: &mut App, ctx: BrowserContext) -> Vec<super::Action> {
         let mut actions = Vec::new();
-        let size = Some(ViewSize::new(1180., 780.));
-        ui.begin_frame(Input::default(), size.unwrap(), 1. / 60.);
+        ui.begin_frame(Input::default(), ViewSize::new(1180., 780.), 1. / 60.);
         let el = view_with(ui, app, ctx, &mut actions);
         let _ = ui.end_frame(el);
         actions

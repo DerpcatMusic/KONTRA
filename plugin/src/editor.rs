@@ -3606,6 +3606,7 @@ impl<E: Editor> Editor for KontraEditor<E> {
     }
     forward_editor_mut! {
         fn set_size(&mut self, w: u32, h: u32) -> bool;
+        fn set_view_size(&mut self, logical: (u32, u32), pixels: (u32, u32)) -> bool;
         fn set_scale_factor(&mut self, scale: f64);
         fn set_uses_system_scale(&mut self, yes: bool);
         fn set_floating_title(&mut self, title: &str);
@@ -6295,12 +6296,16 @@ mod tests {
 
     #[test]
     fn active_edit_shortcut_target_never_falls_back_to_first_open_part() {
-        let mut ed_a = kontra_protocol::edit::EditorSnapshot::default();
-        ed_a.can_undo = true;
-        ed_a.can_redo = true;
-        let mut ed_b = kontra_protocol::edit::EditorSnapshot::default();
-        ed_b.can_undo = false;
-        ed_b.can_redo = true;
+        let ed_a = kontra_protocol::edit::EditorSnapshot {
+            can_undo: true,
+            can_redo: true,
+            ..kontra_protocol::edit::EditorSnapshot::default()
+        };
+        let ed_b = kontra_protocol::edit::EditorSnapshot {
+            can_undo: false,
+            can_redo: true,
+            ..kontra_protocol::edit::EditorSnapshot::default()
+        };
 
         let mut app = App {
             parts: vec![

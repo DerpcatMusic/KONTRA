@@ -102,16 +102,8 @@ pub fn render_gallery(
         let file = out_dir.join("02-editor-signal-flow.png");
         summaries.push(render_shot(&mut ui, &mut app, opts, &file)?);
 
-        // 3. Mega-Patcher Editor Workbench — Map & Wave tab (tab index 1).
-        click_widget(&mut ui, &mut app, opts, "ed-0-tabs:1")?;
-        let file = out_dir.join("03-editor-mapping-wave.png");
-        summaries.push(render_shot(&mut ui, &mut app, opts, &file)?);
-        if ui.rect("ed-0-map-grid").is_none() {
-            return Err("Map & Wave tab did not activate (`ed-0-map-grid` missing)".into());
-        }
-
-        // 6. Mega-Patcher Editor Workbench — FX & Buses tab (tab index 2).
-        click_widget(&mut ui, &mut app, opts, "ed-0-tabs:2")?;
+        // 6. Mega-Patcher Editor Workbench — FX & Buses inspector via "Mix FX" button in Sound.
+        click_widget(&mut ui, &mut app, opts, "ed-0-sf-fx-open-rack")?;
         let file = out_dir.join("06-editor-fx-buses.png");
         let fx_summary = render_shot(&mut ui, &mut app, opts, &file)?;
         if !any_rect_present(
@@ -126,8 +118,16 @@ pub fn render_gallery(
             return Err("FX & Buses tab did not activate (no `ed-0-fxc-*` sentinel found)".into());
         }
 
-        // 4. Mega-Patcher Editor Workbench — Modulation tab (tab index 3).
-        click_widget(&mut ui, &mut app, opts, "ed-0-tabs:3")?;
+        // 3. Mega-Patcher Editor Workbench — Map & Wave tab (tab index 0 in 4-tool strip).
+        click_widget(&mut ui, &mut app, opts, "ed-0-tabs:0")?;
+        let file = out_dir.join("03-editor-mapping-wave.png");
+        summaries.push(render_shot(&mut ui, &mut app, opts, &file)?);
+        if ui.rect("ed-0-map-grid").is_none() {
+            return Err("Map & Wave tab did not activate (`ed-0-map-grid` missing)".into());
+        }
+
+        // 4. Mega-Patcher Editor Workbench — Modulation tab (tab index 2 in 4-tool strip).
+        click_widget(&mut ui, &mut app, opts, "ed-0-tabs:2")?;
         let file = out_dir.join("04-editor-modulation.png");
         summaries.push(render_shot(&mut ui, &mut app, opts, &file)?);
         if !any_rect_present(
@@ -146,24 +146,25 @@ pub fn render_gallery(
             return Err("Modulation tab did not activate (no `ed-0-mod-*` sentinel found)".into());
         }
 
-        // 7. Mega-Patcher Editor Workbench — Macros tab (tab index 4).
-        click_widget(&mut ui, &mut app, opts, "ed-0-tabs:4")?;
+        // 7. Mega-Patcher Editor Workbench — Macro precision editor & bindings inside Mod.
+        click_widget(&mut ui, &mut app, opts, "ed-0-mod-chip-macro-0")?;
         let file = out_dir.join("07-editor-macros.png");
         let macros_summary = render_shot(&mut ui, &mut app, opts, &file)?;
-        if !any_rect_present(
-            &ui,
-            &[
-                "ed-0-macro-add",
-                "ed-0-macro-strip",
-                "ed-0-params-filter",
-                "ed-0-macro-new-name",
-            ],
-        ) {
-            return Err("Macros tab did not activate (no `ed-0-macro-*` sentinel found)".into());
+        for sentinel in [
+            "ed-0-mod-macro-val-0",
+            "ed-0-macro-bind-tgt",
+            "ed-0-macro-bind-add",
+        ] {
+            if ui.rect(sentinel).is_none() {
+                return Err(format!(
+                    "Macro editor inside Mod did not activate (missing `{sentinel}`)"
+                )
+                .into());
+            }
         }
 
-        // 8. Mega-Patcher Editor Workbench — Scripts tab (tab index 5).
-        click_widget(&mut ui, &mut app, opts, "ed-0-tabs:5")?;
+        // 8. Mega-Patcher Editor Workbench — Scripts tab (tab index 3 in 4-tool strip).
+        click_widget(&mut ui, &mut app, opts, "ed-0-tabs:3")?;
         let file = out_dir.join("08-editor-scripts.png");
         let scripts_summary = render_shot(&mut ui, &mut app, opts, &file)?;
         if !any_rect_present(&ui, &["ed-0-scr-slots", "ed-0-scr-new", "ed-0-scr-0-src"]) {

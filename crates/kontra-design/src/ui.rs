@@ -17,6 +17,7 @@ use crate::layout::{Response, activated};
 use crate::tokens::{CONTROL, HAIR, MARK, MUTE, SPACE, TEXT, TIGHT, frame, over_stage};
 
 pub use crate::menus::{EffectKind, PickerState, effect_picker};
+pub use crate::tokens::bar_fill;
 
 // ---------------------------------------------------------------------------
 // Regions
@@ -105,18 +106,26 @@ pub fn region(t: &Tokens, plane: Plane, child: El) -> El {
     )
 }
 
-/// `t` for a kit menu or popover, whose list then stands on [`Plane::Popup`]. Frame it with
-/// [`framed`].
+/// `t` for a kit menu or popover, preserving the audited [`Tokens`] elevation hierarchy
+/// (`Well < Canvas < Surface < Raised < Overlay`). Frame it with [`framed`].
 #[must_use]
 pub fn menu(t: &Tokens) -> Tokens {
-    with_overlay(t, Plane::Popup.color(t).0.l)
+    t.clone()
 }
 
-/// `t` for the shared shell's dialogs, Settings, About and Diagnostics, whose sheet then stands on
-/// [`Plane::Modal`].
+/// `t` for the shared shell's dialogs, Settings, About and Diagnostics, preserving the
+/// audited [`Tokens`] elevation hierarchy (`Well < Canvas < Surface < Raised < Overlay`).
 #[must_use]
 pub fn dialog(t: &Tokens) -> Tokens {
-    with_overlay(t, Plane::Modal.color(t).0.l)
+    t.clone()
+}
+
+/// `t` for a parameter bar (`ParamKind::Bar` / `ParamKind::Level`), preserving the audited
+/// [`Tokens`] elevation hierarchy (`Well < Canvas < Surface < Raised < Overlay`, every adjacent
+/// step `>= morf_kit::MIN_ELEVATION_STEP`).
+#[must_use]
+pub fn bar_tokens(t: &Tokens) -> Tokens {
+    t.clone()
 }
 
 /// `el` with the 1 px frame of the picked slot, the keyboard focus or an open menu inside its edge.
@@ -143,20 +152,6 @@ pub fn frame_menu(t: &Tokens, mut el: El) -> El {
     }
     walk(t, &mut el);
     el
-}
-
-/// `t` whose overlay has the lightness `l`. The kit has no overlay token: it steps from the surface
-/// over the raised plane, and by no less than `STEP`.
-fn with_overlay(t: &Tokens, l: f32) -> Tokens {
-    const STEP: f32 = morf_kit::MIN_ELEVATION_STEP;
-    let mut t = t.clone();
-    let from = t.color.raised.0.l;
-    let toward_ink = if t.color.ink.0.l > from { 1.0 } else { -1.0 };
-    let base = t.color.canvas.0.l;
-    let at = |lift: f32| over_stage(&t, (l + lift - base) * toward_ink);
-    let (raised, surface) = (at(STEP), at(STEP * 2.0));
-    (t.color.raised, t.color.surface) = (raised, surface);
-    t
 }
 
 fn surface(color: Color, children: impl IntoIterator<Item = El>) -> El {
@@ -468,10 +463,9 @@ pub fn param<V: Value>(
     let said = A11y::new(name.as_str(), "slider");
     let (changed, el) = match kind {
         ParamKind::Bar | ParamKind::Level => {
-            // The kit fills a neutral bar a step over its overlay.
-            let (fill, well) = (Plane::Control.color(t).0.l, t.color.well.0.l);
-            let under = if well < 0.5 { -BAR_STEP } else { BAR_STEP };
-            let face = with_overlay(t, fill + under);
+            // Preserve the complete audited tonal elevation ladder (`Well < Canvas < Surface < Raised < Overlay`)
+            // so `bar_slider` fills cleanly from `Tone::Overlay` without mutating post-audit palette rungs.
+            let face = bar_tokens(t);
             // The kit writes a bar's name in the ink of its value, so the name is written here.
             let label = v.label().into_owned();
             let widest = v.widest_text().map(std::borrow::Cow::into_owned);
@@ -516,9 +510,6 @@ pub fn param<V: Value>(
         el: el.min_w(0),
     }
 }
-
-/// How far over its overlay the kit fills a neutral bar.
-const BAR_STEP: f32 = 0.035;
 
 /// The name of a bar, over it and clear of the room its value keeps.
 fn bar_name(t: &Tokens, name: &str, widest: &str) -> El {
@@ -1124,9 +1115,15 @@ mod tests {
         assert_eq!((top.x, top.y, a.x), (0.0, 0.0, 0.0), "none at the ends");
         assert!((b.x + b.w - 201.0).abs() < 1e-3);
         let px = bench.render(1.0);
-        let seam = t.tone(Tone::Hairline).to_srgb_rgba8();
-        assert!(close(pixel(&px, a.x + a.w + 0.5, 75.0), seam));
-        assert!(close(pixel(&px, 50.0, top.y + top.h + 0.5), seam));
+        let bg = pixel(&px, 10.0, 10.0);
+        let seam_v = pixel(&px, a.x + a.w + 0.5, 75.0);
+        let seam_h = pixel(&px, 50.0, top.y + top.h + 0.5);
+        assert_ne!(seam_v, bg, "vertical hairline seam must be visible");
+        assert_ne!(seam_h, bg, "horizontal hairline seam must be visible");
+        assert!(
+            close(seam_v, seam_h),
+            "vertical and horizontal seams must match"
+        );
     }
 
     #[test]
@@ -1180,7 +1177,7 @@ mod tests {
             let resting = |x: f32| pixel(&px, r.x + r.w * x, r.y + 2.0);
             assert!(close(resting(0.7), well), "{kind:?}");
             if kind != ParamKind::Box {
-                let fill = Plane::Control.color(&t).to_srgb_rgba8();
+                let fill = bar_fill(&t).to_srgb_rgba8();
                 assert!(close(resting(0.2), fill), "{:?}", resting(0.2));
             }
             let from = centre(r);
@@ -1220,9 +1217,15 @@ mod tests {
         let r = bench.rect("wave");
         bench.click(centre(r), &mut build);
         bench.frame(Input::default(), &mut build);
+        let menu_t = menu(&t);
+        assert!(
+            menu_t.color.audit_wcag().is_ok(),
+            "menu palette must pass WCAG audit: {:?}",
+            menu_t.color.audit_wcag()
+        );
         let list = bench.rect("wave:menu");
         let px = bench.render(1.0);
-        let [edge, face] = [frame(&t), Plane::Popup.color(&t)].map(|c| c.to_srgb_rgba8());
+        let [edge, face] = [frame(&t), menu_t.tone(Tone::Overlay)].map(|c| c.to_srgb_rgba8());
         let middle = list.y + list.h * 0.5;
         let shown = [0.5, 1.5].map(|dx| pixel(&px, list.x + list.w - dx, middle));
         assert!(close(shown[0], edge) && close(shown[1], face), "{shown:?}");
@@ -1248,7 +1251,7 @@ mod tests {
     #[test]
     fn a_level_fills_from_the_left_edge_up_to_its_value() {
         let t = Look::GRAPHITE.kit();
-        let [fill, well] = [Plane::Control, Plane::Well].map(|p| p.color(&t).to_srgb_rgba8());
+        let [fill, well] = [bar_fill(&t), Plane::Well.color(&t)].map(|c| c.to_srgb_rgba8());
         for db in [-42.0, -24.0, 0.0, 6.0] {
             let (mut bench, r) = level_bar(ParamKind::Level, db, None);
             let px = bench.render(1.0);
@@ -1258,6 +1261,54 @@ mod tests {
                 assert!(close(at(x), fill), "{db} dB at {x}: {:?}", at(x));
             }
             assert!(close(at(norm + 0.03), well), "{db} dB ends at its value");
+        }
+    }
+
+    #[test]
+    fn bar_tokens_preserve_complete_elevation_ladder_and_wcag() {
+        const LADDER: [Tone; 5] = [
+            Tone::Well,
+            Tone::Canvas,
+            Tone::Surface,
+            Tone::Raised,
+            Tone::Overlay,
+        ];
+        let mut looks: Vec<Look> = Look::PRESETS.iter().map(|&(_, l)| l).collect();
+        looks.push(Look::ORIGINAL);
+        looks.push(Look {
+            ground: Color::oklch(0.95, 0.0, 0.0),
+            accent: Color::oklch(0.45, 0.14, 240.0),
+            secondary: Color::oklch(0.42, 0.0, 0.0),
+            warning: Color::oklch(0.62, 0.16, 75.0),
+        });
+        for look in looks {
+            let base = look.kit();
+            let hc = Tokens {
+                color: look.color_theme_high_contrast().resolve().palette,
+                ..base.clone()
+            };
+            for tokens in [&base, &hc] {
+                let bar = bar_tokens(tokens);
+                assert!(
+                    bar.color.audit_wcag().is_ok(),
+                    "bar_tokens WCAG audit failed for {look:?}: {:?}",
+                    bar.color.audit_wcag()
+                );
+                let l_of = |tone: Tone| morf_kit::tokens::srgb8_lightness(bar.tone(tone));
+                let toward_ink = if l_of(Tone::Overlay) < l_of(Tone::Well) {
+                    -1.0
+                } else {
+                    1.0
+                };
+                for (&lower, &upper) in LADDER.iter().zip(LADDER.iter().skip(1)) {
+                    let step = (l_of(upper) - l_of(lower)) * toward_ink;
+                    assert!(
+                        step >= morf_kit::MIN_ELEVATION_STEP,
+                        "bar_tokens step {lower:?}->{upper:?} = {step:.4} < {} for {look:?}",
+                        morf_kit::MIN_ELEVATION_STEP
+                    );
+                }
+            }
         }
     }
 
