@@ -333,7 +333,9 @@ impl<'a> Compiler<'a> {
         }
         match b {
             Builtin::Exit => {
-                self.emit(Op::Exit);
+                // `exit` inside a `function` returns to its caller; at top level
+                // `Op::Ret` finds an empty call stack and ends the callback.
+                self.emit(Op::Ret);
                 return Ok(None);
             }
             Builtin::Continue => {

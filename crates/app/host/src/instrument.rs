@@ -122,6 +122,10 @@ pub struct Loaded {
     pub preferred_container: Option<String>,
     pub lua_runtimes: Vec<(Arc<kontra_lua::RuntimeChannel>, String)>,
     pub lua_slot_samples: HashMap<(u32, u16), (PathBuf, u64)>,
+    /// Per-group reload provenance captured before any runtime purge can evict
+    /// resident zones from `plan`, so `purge_group(g, 0)` followed by
+    /// `purge_group(g, 1)` can always wake the group back from disk.
+    pub reload_dormant: HashMap<u32, kontra_engine::Dormant>,
 }
 
 pub fn read(path: &Path) -> Result<ir::Instrument, Error> {
@@ -464,6 +468,18 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
     let (mut plan, mut diagnostics) = prepare(&instrument, rate, store, &|s| files.open(s));
     let prepare_time = start.elapsed();
     let load_summary = summarize_load(&instrument, &plan, &diagnostics);
+    let mut reload_dormant = HashMap::new();
+    for (g, group) in instrument.groups.iter().enumerate() {
+        if group.zones.is_empty() {
+            continue;
+        }
+        if let Ok(group_id) = u32::try_from(g) {
+            reload_dormant.insert(
+                group_id,
+                kontra_prepare::dormant_of(&instrument, group, group_id),
+            );
+        }
+    }
     if let Some(progress) = store.progress() {
         progress.set_stage(kontra_protocol::LoadStage::Scripts as u8);
     }
@@ -773,6 +789,7 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
         preferred_container,
         lua_runtimes,
         lua_slot_samples,
+        reload_dormant,
     }
 }
 

@@ -517,6 +517,10 @@ impl Envelope {
         self.stage == Stage::Off
     }
 
+    pub(crate) fn is_releasing(&self) -> bool {
+        self.stage == Stage::Release
+    }
+
     /// The gain for the next frame: `floor + depth·level` while held/decaying,
     /// smooth direct ramp to `0.0` during release, silent once off.
     #[inline]

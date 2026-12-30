@@ -700,19 +700,128 @@ fn silent_tail_culls_releasing_voice_but_not_held_voice() {
         region,
         1.0,
         Ahdsr {
-            release: 48_000,
+            release: 48_000 * 10,
+            release_shape: -0.99,
             ..Ahdsr::GATE
         },
     ));
     // Held voice stays alive even through >512 silent frames.
     render(&mut voice, &client, 1024);
     assert!(voice.is_active(), "held silent voice must not be culled");
-    // Once released, 512+ consecutive silent frames cull the voice early.
+    // Once released with a steep exponential decay, the voice culls early once
+    // its envelope gain itself drops below -120 dBFS (long before 10 seconds).
     voice.release();
-    render(&mut voice, &client, 640);
+    render(&mut voice, &client, 48_000 * 3);
     assert!(
         !voice.is_active(),
-        "releasing silent tail should cull early"
+        "ultra-long exponential release tail should cull early once gain < -120 dBFS"
+    );
+}
+
+#[test]
+fn releasing_voice_survives_quiet_gap_during_fade_out_and_release() {
+    let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+    let client = store.client();
+    let sr = 44_100usize;
+    let total_frames = sr * 3; // 3 seconds: 0.3s 440Hz sine + 0.2s digital silence repeating
+    let mut samples = Vec::with_capacity(total_frames * 4);
+    for i in 0..total_frames {
+        let phase_in_half_sec = i % (sr / 2);
+        let v = if phase_in_half_sec < (sr * 3) / 10 {
+            0.25 * (std::f32::consts::TAU * 440.0 * i as f32 / sr as f32).sin()
+        } else {
+            0.0
+        };
+        samples.extend_from_slice(&v.to_le_bytes());
+    }
+    let key = BlobKey {
+        file: "gapped-beeps-1655".into(),
+        offset: 0,
+        fmt: FMT,
+    };
+    let sample = store
+        .load(
+            &key,
+            Arc::new(MemSource::new(FMT, samples)),
+            total_frames as u64,
+            std::slice::from_ref(&(0..total_frames as u64)),
+        )
+        .unwrap();
+
+    // Case 1: fade_out(..., 2s, stop=1) across multiple 0.2s silence gaps.
+    let region_fade = Region {
+        mix: None,
+        table: None,
+        sample: Arc::clone(&sample),
+        start: 0,
+        end: total_frames as u64,
+        loops: Default::default(),
+        reverse: false,
+    };
+    let mut voice_fade = Voice::allocate();
+    voice_fade.start(start(region_fade, 1.0, Ahdsr::GATE));
+    let _ = render(&mut voice_fade, &client, (sr * 6) / 10); // 0.6s
+    voice_fade.fade(FadeTarget::End, (sr * 2) as u32); // 2.0s stopping fade
+    let after_fade_start = render(&mut voice_fade, &client, sr * 2);
+    // At t = 1.1s (0.5s after fade start, after the 0.8s..1.0s digital silence gap),
+    // the next beep MUST still play!
+    let beep_after_gap = &after_fade_start[(sr * 45) / 100..(sr * 65) / 100];
+    let peak_after_gap = beep_after_gap
+        .iter()
+        .map(|f| f.abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        peak_after_gap > 0.05,
+        "stopping fade must survive 0.2s digital-silence gaps: peak_after_gap={peak_after_gap}"
+    );
+    assert!(
+        !voice_fade.is_active(),
+        "stopping fade must still terminate cleanly when the fade completes"
+    );
+
+    // Case 2: long linear release across multiple 0.2s silence gaps (with PostAmp FX too).
+    let region_rel = Region {
+        mix: None,
+        table: None,
+        sample,
+        start: 0,
+        end: total_frames as u64,
+        loops: Default::default(),
+        reverse: false,
+    };
+    let mut voice_rel = Voice::allocate();
+    voice_rel.start(start(
+        region_rel,
+        1.0,
+        Ahdsr {
+            release: (sr * 2) as u32,
+            ..Ahdsr::GATE
+        },
+    ));
+    let _ = render(&mut voice_rel, &client, (sr * 6) / 10);
+    voice_rel.release();
+    let mut scratch = Scratch::allocate();
+    let mut after_rel = vec![[0.0f32; 2]; sr * 2 + 256];
+    let mut now = ((sr * 6) / 10) as u64;
+    for chunk in after_rel.chunks_mut(256) {
+        voice_rel.render_through_stages(&mut scratch, &client, now, chunk, |stage, buf| {
+            if stage == kontra_voice::VoiceStage::PostAmp {
+                let _ = buf;
+            }
+        });
+        now += chunk.len() as u64;
+    }
+    let rel_peak = after_rel[(sr * 45) / 100..(sr * 65) / 100]
+        .iter()
+        .map(|f| f[0].abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        rel_peak > 0.05,
+        "releasing voice with post-amp stage must survive 0.2s silence gap: rel_peak={rel_peak}"
+    );
+    assert!(
+        !voice_rel.is_active(),
+        "releasing voice must still finish cleanly when its release envelope ends"
     );
 }
 

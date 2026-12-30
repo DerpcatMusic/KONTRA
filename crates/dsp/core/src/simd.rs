@@ -209,7 +209,8 @@ pub fn mix_env_chunk<const PRE_AMP: bool>(
             }
         }
         let [sl, sr] = src.map_or([1.0, 1.0], |s| s[k]);
-        let (in_l, in_r) = (sl * e * scale, sr * e * scale);
+        let env_scale = e * scale;
+        let (in_l, in_r) = (sl * env_scale, sr * env_scale);
         let [[ll, lr], [rl, rr]] = *gain;
         let (l, r) = (ll * in_l + lr * in_r, rl * in_l + rr * in_r);
         let mag = l.abs().max(r.abs());
@@ -221,10 +222,18 @@ pub fn mix_env_chunk<const PRE_AMP: bool>(
             slot[1] += r;
         }
         written += 1;
-        if check_tail && mag < tail_silence {
-            *silent_tail += 1;
-            if *silent_tail >= tail_frames {
-                return (written, true, peak);
+        if check_tail {
+            // Cull only when the voice's own gain ceiling (not instantaneous sample
+            // amplitude) has decayed below `tail_silence`, so quiet gaps in a sample
+            // during release or fade-out never cut off subsequent audio.
+            let gain_ceiling = env_scale.abs() * (ll.abs() + lr.abs()).max(rl.abs() + rr.abs());
+            if gain_ceiling < tail_silence {
+                *silent_tail += 1;
+                if *silent_tail >= tail_frames {
+                    return (written, true, peak);
+                }
+            } else {
+                *silent_tail = 0;
             }
         } else {
             *silent_tail = 0;

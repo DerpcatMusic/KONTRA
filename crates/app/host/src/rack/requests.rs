@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 use kontra_engine::{
     Dormant, Engine, Loop, Prepared, PreparedRacks, Purge, Region, Zone, ZoneEdit, ZoneIndex,
-    drain_retired, evict_group_from_plan, ir,
+    drain_retired, evict_group_from_plan, group_has_evicted_zones, ir,
 };
 #[allow(unused_imports)]
 use kontra_format::io::{ReadAt, SliceReader, TransformedReader};
@@ -837,25 +837,9 @@ impl Rack {
                 // Also evict the purged group from `base_plans[part]` so the snapshot
                 // recall base never keeps evicted `Arc<Sample>` head buffers pinned in RAM.
                 if let Some(Some((_, base_plan))) = self.base_plans.get_mut(part) {
-                    let base_mut = Arc::make_mut(base_plan);
-                    evict_group_from_plan(base_mut, purge.group);
-                    if let Some(rt) = self.lua_runtime.get(part)
-                        && let Some(dormant) = rt.woken_dormant.get(&purge.group)
-                        && !base_mut.dormant.iter().any(|d| d.group == purge.group)
-                    {
-                        let mut next = (*base_mut.dormant).clone();
-                        next.push(dormant.clone());
-                        base_mut.dormant = Arc::new(next);
-                    }
+                    evict_group_from_plan(Arc::make_mut(base_plan), purge.group);
                 }
                 if let Some(rt) = self.lua_runtime.get_mut(part) {
-                    if let Some(dormant) = rt.woken_dormant.get(&purge.group)
-                        && !plan.dormant.iter().any(|d| d.group == purge.group)
-                    {
-                        let mut next = (*plan.dormant).clone();
-                        next.push(dormant.clone());
-                        plan.dormant = Arc::new(next);
-                    }
                     let mut evicted_keys: HashSet<(PathBuf, u64)> = HashSet::new();
                     for ((g, _), key) in &rt.slot_sample {
                         if *g == purge.group {
@@ -1007,33 +991,90 @@ impl Rack {
                 .iter()
                 .filter(|d| wanted_groups.binary_search(&d.group).is_ok())
                 .flat_map(|d| d.samples.iter())
+                .chain(
+                    self.reload_dormant
+                        .get(part)
+                        .into_iter()
+                        .flat_map(|m| m.values())
+                        .filter(|d| wanted_groups.binary_search(&d.group).is_ok())
+                        .flat_map(|d| d.samples.iter()),
+                )
                 .collect();
             let files = Files::new(samples.iter().map(|s| s.file.as_path()));
 
             let (mut grown_plan, mut woken_groups) = (None::<Plan>, Vec::new());
-            let (mut pending_woken, mut ready_now) = (Vec::new(), Vec::new());
+            let (mut pending_woken, mut ready_now, mut failed_now) =
+                (Vec::new(), Vec::new(), Vec::new());
             let mut new_diags = Vec::new();
             let mut reloaded_lua = false;
             for u in requests {
-                let dormant_src = grown_plan
+                let plan_dormant = grown_plan
                     .as_ref()
                     .unwrap_or(base_plan.as_ref())
                     .dormant
                     .iter()
                     .find(|d| d.group == u.group)
                     .cloned();
-                if let Some(d_src) = dormant_src {
+                let mut try_wake = plan_dormant;
+                if try_wake.is_none() && !woken_groups.contains(&u.group) {
+                    let mut candidate = grown_plan.take().unwrap_or_else(|| (*base_plan).clone());
+                    if self.reload_evicted_lua_group(part, u.group, &mut candidate)
+                        && !group_has_evicted_zones(&candidate, u.group)
+                    {
+                        grown_plan = Some(candidate);
+                        reloaded_lua = true;
+                        ready_now.push(u);
+                        continue;
+                    }
+                    let still_evicted = group_has_evicted_zones(&candidate, u.group);
+                    if reloaded_lua || !woken_groups.is_empty() {
+                        grown_plan = Some(candidate);
+                    }
+                    if still_evicted {
+                        try_wake = self
+                            .reload_dormant
+                            .get(part)
+                            .and_then(|m| m.get(&u.group))
+                            .or_else(|| {
+                                self.lua_runtime
+                                    .get(part)
+                                    .and_then(|rt| rt.woken_dormant.get(&u.group))
+                            })
+                            .cloned();
+                        if try_wake.is_none() {
+                            failed_now.push(u);
+                            continue;
+                        }
+                    } else {
+                        ready_now.push(u);
+                        continue;
+                    }
+                }
+                if let Some(d_src) = try_wake {
+                    if let Some(reload) = self.reload_dormant.get_mut(part) {
+                        reload.entry(u.group).or_insert_with(|| d_src.clone());
+                    }
                     if let Some(rt) = self.lua_runtime.get_mut(part) {
-                        rt.woken_dormant.entry(u.group).or_insert(d_src);
+                        rt.woken_dormant
+                            .entry(u.group)
+                            .or_insert_with(|| d_src.clone());
                     }
                     let mut current_clean =
-                        grown_plan.take().unwrap_or_else(|| (*base_plan).clone());
+                        grown_plan.clone().unwrap_or_else(|| (*base_plan).clone());
+                    if !current_clean.dormant.iter().any(|d| d.group == u.group) {
+                        let mut next = (*current_clean.dormant).clone();
+                        next.push(d_src.clone());
+                        current_clean.dormant = Arc::new(next);
+                    }
                     // Strip any in-place evicted sentinel zones for this group before waking.
                     current_clean.zones.retain(|z| z.group != u.group);
+                    let expect_zones = !d_src.source.zones.is_empty();
                     if let Some((grown, diagnostics, _)) =
                         kontra_prepare::wake(&current_clean, u.group, &mut self.store, &|s| {
                             files.open(s)
                         })
+                        && !group_has_evicted_zones(&grown, u.group)
+                        && (!expect_zones || grown.zones.iter().any(|z| z.group == u.group))
                     {
                         self.notices.extend(
                             diagnostics
@@ -1054,20 +1095,10 @@ impl Rack {
                         woken_groups.push(u.group);
                         pending_woken.push(u);
                     } else {
-                        grown_plan = Some(current_clean);
-                        ready_now.push(u);
+                        failed_now.push(u);
                     }
                 } else if woken_groups.contains(&u.group) {
                     pending_woken.push(u);
-                } else {
-                    let mut candidate = grown_plan.take().unwrap_or_else(|| (*base_plan).clone());
-                    if self.reload_evicted_lua_group(part, u.group, &mut candidate) {
-                        grown_plan = Some(candidate);
-                        reloaded_lua = true;
-                    } else if reloaded_lua || !woken_groups.is_empty() {
-                        grown_plan = Some(candidate);
-                    }
-                    ready_now.push(u);
                 }
             }
 
@@ -1081,23 +1112,26 @@ impl Rack {
                     p.plan = Some(Arc::clone(&grown));
                     self.send_plan_swap(part, generation, grown, Box::default(), None);
                     if !pending_woken.is_empty() {
-                        let (done, heads) = (self.woken.0.clone(), self.store.take_heads());
-                        let lanes = std::thread::available_parallelism().map_or(4, |n| n.get() * 3);
-                        let fallback = pending_woken.clone();
-                        let spawn = std::thread::Builder::new()
-                            .name("kontra-unpurge".into())
-                            .spawn(move || {
-                                if let Some(heads) = heads {
+                        if let Some(heads) = self.store.take_heads() {
+                            let done = self.woken.0.clone();
+                            let lanes =
+                                std::thread::available_parallelism().map_or(4, |n| n.get() * 3);
+                            let fallback = pending_woken.clone();
+                            let spawn = std::thread::Builder::new()
+                                .name("kontra-unpurge".into())
+                                .spawn(move || {
                                     heads.load(lanes);
-                                }
-                                let _ = done.send(Woken {
-                                    part,
-                                    generation,
-                                    unpurges: pending_woken,
+                                    let _ = done.send(Woken {
+                                        part,
+                                        generation,
+                                        unpurges: pending_woken,
+                                    });
                                 });
-                            });
-                        if spawn.is_err() {
-                            ready_now.extend(fallback);
+                            if spawn.is_err() {
+                                failed_now.extend(fallback);
+                            }
+                        } else {
+                            ready_now.extend(pending_woken);
                         }
                     }
                 }
@@ -1108,6 +1142,14 @@ impl Rack {
                     generation,
                     unpurge,
                     took: true,
+                });
+            }
+            for unpurge in failed_now {
+                self.send(Command::Unpurged {
+                    part,
+                    generation,
+                    unpurge,
+                    took: false,
                 });
             }
         }

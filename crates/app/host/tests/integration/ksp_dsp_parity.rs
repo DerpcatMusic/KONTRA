@@ -2225,6 +2225,60 @@ mod ksp_convolution {
         let l = level(&mut e, &[on(60)]);
         assert!((l - 0.25).abs() < 1e-3, "{l}");
         assert_eq!(e.stats().actions_unhandled, 0);
+
+        // Reloading a resource IR that is already loaded and playing outside
+        // `on init` must still return a non-zero async id and fire
+        // `on async_complete` exactly once without queueing a redundant load (#1653).
+        let already = kontra_ksp::compile(
+            "on init
+                declare $x
+                declare $n
+                load_ir_sample(\"Half.ncw\", 0, $NI_INSERT_BUS)
+            end on
+            on async_complete
+                inc($n)
+                message($n & \" \" & $x & \" \" & $NI_ASYNC_ID & \" \" & $NI_ASYNC_EXIT_STATUS)
+            end on
+            on note
+                $x := load_ir_sample(\"Half.ncw\", 0, $NI_INSERT_BUS)
+            end on",
+            &[],
+        )
+        .unwrap();
+        let mut already_plan = Plan::clone(&resumed);
+        already_plan.scripts = vec![kontra_host::script::plan(&already, &[], &[])];
+        let mut e = Engine::new(Arc::new(already_plan), store.client(), RATE);
+        assert_eq!(
+            e.last_message(),
+            "",
+            "on init must not trigger async_complete"
+        );
+        let l = level(&mut e, &[on(60)]);
+        assert!(
+            (l - 0.25).abs() < 1e-3,
+            "already-playing IR stays intact: {l}"
+        );
+        let mut redundant = Vec::new();
+        e.drain_requests(|r| redundant.push(r));
+        assert!(
+            redundant.is_empty(),
+            "already-playing IR must not queue a redundant host decode"
+        );
+        let parts: Vec<i32> = e
+            .last_message()
+            .split_whitespace()
+            .filter_map(|s| s.parse().ok())
+            .collect();
+        assert_eq!(
+            parts.len(),
+            4,
+            "async_complete must fire for already-playing IR, got {:?}",
+            e.last_message()
+        );
+        assert_eq!(parts[0], 1, "async_complete must fire exactly once");
+        assert!(parts[1] > 0, "async id must be non-zero");
+        assert_eq!(parts[1], parts[2], "$NI_ASYNC_ID must match returned id");
+        assert_eq!(parts[3], 1, "$NI_ASYNC_EXIT_STATUS must report success");
     }
     /// A seat change: `loadImpulse` then `Time` in one callback. Neither is
     /// installed when the next runs, so the knob builds on the requested file,

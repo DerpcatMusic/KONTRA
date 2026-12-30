@@ -646,10 +646,22 @@ pub(crate) fn root(path: &Path) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// Whether `dir` is a filesystem or drive root (e.g. `/` or `C:\`).
+/// A drive root is never a Kontakt library root even if a top-level `Samples`
+/// or `Resources` folder exists on that drive.
+pub(crate) fn is_drive_root(dir: &Path) -> bool {
+    dir.parent().is_none()
+}
+
 /// A library root supported by one unambiguous NICNT ancestor.
 pub(crate) fn known_root(path: &Path) -> Option<PathBuf> {
     let mut root = None;
-    for dir in path.ancestors().skip(1).take(DEPTH) {
+    for dir in path
+        .ancestors()
+        .skip(1)
+        .take(DEPTH)
+        .filter(|dir| !is_drive_root(dir))
+    {
         let count = entries(dir)
             .iter()
             .filter(|p| {
@@ -695,7 +707,12 @@ fn find_file_case_insensitive(dir: &Path, file: &OsStr) -> Option<PathBuf> {
 }
 
 fn find_root(path: &Path) -> Option<PathBuf> {
-    let ancestors: Vec<&Path> = path.ancestors().skip(1).take(DEPTH).collect();
+    let ancestors: Vec<&Path> = path
+        .ancestors()
+        .skip(1)
+        .take(DEPTH)
+        .filter(|dir| !is_drive_root(dir))
+        .collect();
     // 1. Walk nearest-first: prefer the nearest `.nicnt` registration file so
     //    libraries with nested `Instruments/Sub/Samples` folders still resolve
     //    their root `.nicnt` and `Resources/`, unless a nearer ancestor is
@@ -1672,4 +1689,19 @@ fn wallpaper_resolves_k4_relative_and_mixed_case_paths() {
     assert_eq!(res.read("pictures/alicia_skin.tga"), None);
 
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn drive_root_is_never_treated_as_library_root() {
+    let fs_root = Path::new(std::path::MAIN_SEPARATOR_STR);
+    assert!(is_drive_root(fs_root));
+    assert!(!is_drive_root(&fs_root.join("kontra_not_a_root")));
+    // Even if a top-level `Samples` or `Resources` folder existed at the
+    // filesystem root, an instrument inside a direct child folder must never
+    // resolve the drive root as its Kontakt library root.
+    let preset = fs_root
+        .join("kontra_nonexistent_library_1644")
+        .join("Patch.nki");
+    assert_ne!(find_root(&preset).as_deref(), Some(fs_root));
+    assert_ne!(known_root(&preset).as_deref(), Some(fs_root));
 }

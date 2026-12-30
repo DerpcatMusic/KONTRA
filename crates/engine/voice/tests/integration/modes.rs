@@ -934,6 +934,80 @@ fn time_machine_pro_nearest_peak_phase_lock_has_low_ripple_and_drains_tail() {
 }
 
 #[test]
+fn time_machine_pro_honors_active_loop_wrap_and_until_release() {
+    let sr = 44_100u32;
+    let len = sr as usize; // 1.0 s steady 440 Hz sine
+    let sig: Vec<f32> = (0..len)
+        .map(|i| 0.5 * (TAU * 440.0 * i as f64 / f64::from(sr)).sin() as f32)
+        .collect();
+    let mut store = Store::new(StoreConfig::DEFAULT).expect("store");
+    let client = store.client();
+    let mut region = make_region(&mut store, "tm_pro_loop_1649", &sig);
+    region.loops = Some(std::sync::Arc::from([Loop {
+        start: 11_025, // 0.25 s
+        end: 33_075,   // 0.75 s
+        crossfade: 0,
+        count: 0,
+        alternating: false,
+        until_release: true,
+        tune_ratio: 1.0,
+    }]));
+
+    let mut voice = Voice::allocate();
+    voice.set_sample_rate(sr);
+    voice.start(start(
+        region,
+        1.0,
+        Ahdsr {
+            release: 44_100,
+            ..Ahdsr::GATE
+        },
+    ));
+    voice.set_rate_ratio(1.0);
+    voice.configure_source_mode(Some(&SourceModeSpec::TimeMachinePro(TimeMachineProSpec {
+        speed: 1.0,
+        keep_formants: false,
+        formant_shift: 0.0,
+        envelope_order: 0.5,
+        out_rate: sr,
+    })));
+
+    // Hold for 4 seconds (4x sample length): voice must keep looping and stay audible.
+    let mut scratch = Scratch::allocate();
+    let mut out = vec![[0.0f32; 2]; len * 4];
+    let mut now = 0u64;
+    for chunk in out.chunks_mut(256) {
+        voice.render(&mut scratch, &client, now, chunk);
+        now += chunk.len() as u64;
+    }
+    assert!(
+        voice.is_active(),
+        "held looped TM Pro voice must stay active past region end"
+    );
+    for sec in 0..4 {
+        let slice = &out[sec * len + 4096..(sec + 1) * len - 4096];
+        let rms = (slice.iter().map(|f| f[0] * f[0]).sum::<f32>() / slice.len() as f32).sqrt();
+        assert!(
+            rms > 0.15,
+            "TM Pro loop must keep sounding in second {}: rms={rms:.4}",
+            sec + 1
+        );
+    }
+
+    // Releasing an `until_release` loop lets the cursor exit past loop_end to region end.
+    voice.release();
+    let mut tail = vec![[0.0f32; 2]; 256];
+    for _ in 0..240 {
+        voice.render(&mut scratch, &client, now, &mut tail);
+        now += tail.len() as u64;
+    }
+    assert!(
+        !voice.is_active(),
+        "released until_release TM Pro voice must finish cleanly after exiting the loop"
+    );
+}
+
+#[test]
 fn odd_grain_length_at_44100_resets_grain_1_in_tm1_tm2_and_tone() {
     let sr = 44_100u32;
     let len = 32_768usize;
@@ -1149,5 +1223,419 @@ fn beat_machine_live_bpm_change_is_monotonic_and_loops() {
     assert!(
         second_pass_energy > 1.0,
         "Looped Beat Machine zone should wrap and continue playing: energy={second_pass_energy:.4}"
+    );
+}
+
+/// A short finite loop (`end - start < STFT_N = 512`) must exhaust after the exact
+/// repeat count inside the 512-frame STFT analysis window instead of wrapping
+/// indefinitely: rendering `[0..64)` with `count = 2` + silent tail must match an
+/// unlooped 2-copy reference `[0..64, 0..64, 0...]` sample-for-sample (#1649).
+#[test]
+fn time_machine_pro_finite_short_loop_exhausts_without_extra_wraps_in_stft_window() {
+    let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+    let sample_fn = |i: u64| {
+        if i < 64 {
+            0.8 * (TAU * 750.0 * i as f64 / f64::from(RATE)).sin() as f32
+        } else {
+            0.0
+        }
+    };
+    let mut looped_region = region_fn(&mut store, "tmpro-short-finite", 2048, 2048, sample_fn)
+        .expect("short finite region");
+    looped_region.loops = Some(std::sync::Arc::from(vec![Loop {
+        start: 0,
+        end: 64,
+        count: 2, // 2 passes total = 128 frames, far shorter than the 512-frame STFT window
+        crossfade: 0,
+        until_release: false,
+        ..Loop::default()
+    }]));
+
+    // Exact unrolled oracle: 2 copies of [0..64) followed by silence.
+    let oracle_region = region_fn(&mut store, "tmpro-short-oracle", 2048, 2048, |i| {
+        if i < 128 { sample_fn(i % 64) } else { 0.0 }
+    })
+    .expect("unlooped oracle region");
+
+    let client = store.client();
+    let spec = SourceModeSpec::TimeMachinePro(TimeMachineProSpec {
+        speed: 1.0,
+        keep_formants: false,
+        formant_shift: 0.0,
+        envelope_order: 0.5,
+        out_rate: RATE,
+    });
+    let run = |region: Region| {
+        let mut voice = Voice::allocate();
+        voice.set_sample_rate(RATE);
+        voice.start(start(region, 1.0, gate_env()));
+        voice.set_rate_ratio(1.0);
+        voice.configure_source_mode(Some(&spec));
+        let mut scratch = Scratch::allocate();
+        let mut out = vec![[0.0f32; 2]; 1024];
+        for (idx, chunk) in out.chunks_mut(128).enumerate() {
+            voice.render(&mut scratch, &client, (idx * 128) as u64, chunk);
+        }
+        out
+    };
+
+    let looped = run(looped_region);
+    let oracle = run(oracle_region);
+    let max_err = looped
+        .iter()
+        .zip(&oracle)
+        .map(|(a, b)| (a[0] - b[0]).abs().max((a[1] - b[1]).abs()))
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_err < 1e-5,
+        "finite short loop must match exact 2-pass unrolled oracle (no extra STFT wraps), max_err={max_err}"
+    );
+    let tail_peak = looped[512..]
+        .iter()
+        .map(|f| f[0].abs().max(f[1].abs()))
+        .fold(0.0f32, f32::max);
+    assert!(
+        tail_peak < 1e-5,
+        "post-exhaustion tail must stay silent, peak={tail_peak}"
+    );
+}
+
+/// After wrapping around a loop seam, negative lookbehind (`cursor - STFT_HALF < loop_start`)
+/// must stay inside the loop tail rather than rereading pre-loop attack material — even at
+/// fractional speed where Hermite interpolation straddles sample boundaries (#1649).
+#[test]
+fn time_machine_pro_post_wrap_lookbehind_never_rereads_pre_loop_material() {
+    let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+    for (name, loop_end) in [("long-loop", 1200u64), ("short-loop", 760u64)] {
+        let mut region = region_fn(&mut store, name, 2048, 2048, move |i| {
+            if i < 600 || i >= loop_end {
+                // Loud pre-loop attack and post-loop marker outside the loop body.
+                0.9 * (TAU * 1500.0 * i as f64 / f64::from(RATE)).sin() as f32
+            } else {
+                // Silent loop body: any non-zero energy after wrap proves pre/post-loop bleed.
+                0.0
+            }
+        })
+        .expect("region");
+        region.loops = Some(std::sync::Arc::from(vec![Loop {
+            start: 600,
+            end: loop_end,
+            count: 0,
+            crossfade: 0,
+            until_release: false,
+            ..Loop::default()
+        }]));
+
+        let client = store.client();
+        let mut voice = Voice::allocate();
+        voice.set_sample_rate(RATE);
+        voice.start(start(region, 1.0, gate_env()));
+        voice.set_rate_ratio(1.0);
+        let spec = SourceModeSpec::TimeMachinePro(TimeMachineProSpec {
+            speed: 0.73, // fractional speed so read_pos straddles sample boundaries
+            keep_formants: false,
+            formant_shift: 0.0,
+            envelope_order: 0.5,
+            out_rate: RATE,
+        });
+        voice.configure_source_mode(Some(&spec));
+
+        let mut scratch = Scratch::allocate();
+        let mut out = vec![[0.0f32; 2]; 4096];
+        for (idx, chunk) in out.chunks_mut(128).enumerate() {
+            voice.render(&mut scratch, &client, (idx * 128) as u64, chunk);
+        }
+
+        let attack_peak = out[..800]
+            .iter()
+            .map(|f| f[0].abs().max(f[1].abs()))
+            .fold(0.0f32, f32::max);
+        assert!(
+            attack_peak > 0.3,
+            "{name}: pre-loop attack must play initially (peak={attack_peak})"
+        );
+
+        // Past the initial transition (600 + 256 source frames / 0.73 speed ~= 1173 output frames),
+        // multiple loop wraps occur across 1800..4096 and must stay strictly silent.
+        let post_wrap_peak = out[1800..]
+            .iter()
+            .map(|f| f[0].abs().max(f[1].abs()))
+            .fold(0.0f32, f32::max);
+        assert!(
+            post_wrap_peak < 1e-5,
+            "{name}: post-wrap lookbehind reread pre-loop or post-loop material (peak={post_wrap_peak})"
+        );
+    }
+}
+
+/// After note release exits an `until_release` loop, cursor and STFT analysis must
+/// agree on a subsequent active loop (preserving exit lookbehind for the first loop,
+/// resetting repeats cleanly for the second loop, and wrapping seamlessly across the
+/// second loop's boundaries without leaking into post-loop silence) (#1649).
+#[test]
+fn time_machine_pro_transitions_from_until_release_loop_to_second_loop_coherently() {
+    let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+    let make_region_with_second_loop = |store: &mut Store, name: &str, loop2_count: u32| {
+        let mut region = region_fn(store, name, 3072, 3072, |i| match i {
+            // Exact integer cycles per 500-frame loop at 48 kHz (96 Hz fundamental) so
+            // loop wraps stay phase-continuous without spectral splitting.
+            0..600 => 0.9 * (TAU * 2016.0 * i as f64 / f64::from(RATE)).sin() as f32,
+            600..1100 => 0.7 * (TAU * 480.0 * i as f64 / f64::from(RATE)).sin() as f32,
+            1600..2100 => 0.7 * (TAU * 1152.0 * i as f64 / f64::from(RATE)).sin() as f32,
+            _ => 0.0,
+        })
+        .expect("two-loop region");
+        region.loops = Some(std::sync::Arc::from(vec![
+            Loop {
+                start: 600,
+                end: 1100,
+                count: 0,
+                crossfade: 0,
+                until_release: true,
+                ..Loop::default()
+            },
+            Loop {
+                start: 1600,
+                end: 2100,
+                count: loop2_count,
+                crossfade: 0,
+                until_release: false,
+                ..Loop::default()
+            },
+        ]));
+        region
+    };
+
+    let mut env = gate_env();
+    env.release = 48_000; // long release so the voice stays audible across the second loop
+    let spec = SourceModeSpec::TimeMachinePro(TimeMachineProSpec {
+        speed: 1.0,
+        keep_formants: false,
+        formant_shift: 0.0,
+        envelope_order: 0.5,
+        out_rate: RATE,
+    });
+
+    // (a) Infinite second loop after release: cursor and STFT must loop coherently at 1100 Hz
+    // without dipping into the silent [2100..3072) tail or rereading the 2000 Hz attack.
+    let region_inf = make_region_with_second_loop(&mut store, "tmpro-two-loops-inf", 0);
+    let client = store.client();
+    let mut voice = Voice::allocate();
+    voice.set_sample_rate(RATE);
+    voice.start(start(region_inf, 1.0, env));
+    voice.set_rate_ratio(1.0);
+    voice.configure_source_mode(Some(&spec));
+    let mut scratch = Scratch::allocate();
+    let mut out = vec![[0.0f32; 2]; 7680];
+    for (idx, chunk) in out.chunks_mut(128).enumerate() {
+        let now = (idx * 128) as u64;
+        if now == 2560 {
+            voice.release();
+        }
+        voice.render(&mut scratch, &client, now, chunk);
+    }
+    assert!(
+        voice.is_active(),
+        "infinite second loop must keep voice active well past release"
+    );
+    assert!(
+        goertzel_power(&out[1536..2560], RATE, 480.0)
+            > goertzel_power(&out[1536..2560], RATE, 2016.0) * 100.0,
+        "held phase must stay in 480 Hz loop 0 with no 2016 Hz attack bleed"
+    );
+    let loop2_steady = &out[5120..7680];
+    let p1152 = goertzel_power(loop2_steady, RATE, 1152.0);
+    let p480 = goertzel_power(loop2_steady, RATE, 480.0);
+    let p2016 = goertzel_power(loop2_steady, RATE, 2016.0);
+    // Every 256-frame slice inside the sustained second loop must stay audible (no silent gaps from STFT reading past 2100).
+    let min_rms = loop2_steady
+        .chunks(256)
+        .map(|c| (c.iter().map(|f| f[0] * f[0]).sum::<f32>() / c.len() as f32).sqrt())
+        .fold(f32::INFINITY, f32::min);
+    assert!(
+        p1152 > 0.005 && p1152 > p480 * 50.0 && p1152 > p2016 * 50.0,
+        "post-release second loop must sustain 1152 Hz cleanly (p1152={p1152:.6}, p480={p480:.6}, p2016={p2016:.6}, min_rms={min_rms:.4})"
+    );
+    assert!(
+        min_rms > 0.10,
+        "STFT window must wrap across second loop boundaries without dipping into post-loop silence (min_rms={min_rms:.4})"
+    );
+
+    // (b) Finite second loop (`count = 3`) after >= 3 wraps of loop 0: repeat counter must reset
+    // for loop 1 so all 3 passes (1500 frames) play before exhausting cleanly to silence.
+    let region_fin = make_region_with_second_loop(&mut store, "tmpro-two-loops-fin", 3);
+    let client = store.client();
+    let mut voice_fin = Voice::allocate();
+    voice_fin.set_sample_rate(RATE);
+    voice_fin.start(start(region_fin, 1.0, env));
+    voice_fin.set_rate_ratio(1.0);
+    voice_fin.configure_source_mode(Some(&spec));
+    let mut out_fin = vec![[0.0f32; 2]; 7680];
+    for (idx, chunk) in out_fin.chunks_mut(128).enumerate() {
+        let now = (idx * 128) as u64;
+        if now == 2560 {
+            voice_fin.release();
+        }
+        voice_fin.render(&mut scratch, &client, now, chunk);
+    }
+    let fin_l1_power = goertzel_power(&out_fin[4096..5120], RATE, 1152.0);
+    assert!(
+        fin_l1_power > 0.005,
+        "finite second loop must get its own 3 passes after loop 0 repeats (power={fin_l1_power:.6})"
+    );
+    let fin_tail_peak = out_fin[6400..]
+        .iter()
+        .map(|f| f[0].abs().max(f[1].abs()))
+        .fold(0.0f32, f32::max);
+    assert!(
+        fin_tail_peak < 1e-4,
+        "finite second loop must exhaust cleanly after 3 passes (tail_peak={fin_tail_peak})"
+    );
+}
+
+/// When two tight loops (`A = [512, 768)` `until_release`, `B = [784, 864)`) fall inside the
+/// same 512-frame STFT window right after release (`cursor = 640`, window `[384, 896)`),
+/// samples left of `A.start` must still wrap through A's history (zero pre-loop bleed) while
+/// samples at/past `B.end` simultaneously wrap through B respecting B's repeat limit (#1649).
+#[test]
+fn time_machine_pro_close_loop_spanning_window_preserves_exit_history_and_next_loop() {
+    let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+    let make_tight_region =
+        |store: &mut Store, name: &str, loop_b_tone: bool, loop_b_count: u32| {
+            let mut region = region_fn(store, name, 2048, 2048, |i| match i {
+                // Loud pre-loop material in [0, 512); must never bleed after loop A wraps.
+                0..512 => 0.95 * (TAU * 3000.0 * i as f64 / f64::from(RATE)).sin() as f32,
+                // Loop A [512, 768) and gap [768, 784): strictly silent.
+                512..784 => 0.0,
+                // Loop B [784, 864) (80 frames): optional 1200 Hz (exact 2 cycles in 80 frames).
+                784..864 if loop_b_tone => {
+                    0.7 * (TAU * 1200.0 * i as f64 / f64::from(RATE)).sin() as f32
+                }
+                _ => 0.0,
+            })
+            .expect("tight two-loop region");
+            region.loops = Some(std::sync::Arc::from(vec![
+                Loop {
+                    start: 512,
+                    end: 768,
+                    count: 0,
+                    crossfade: 0,
+                    until_release: true,
+                    ..Loop::default()
+                },
+                Loop {
+                    start: 784,
+                    end: 864,
+                    count: loop_b_count,
+                    crossfade: 0,
+                    until_release: false,
+                    ..Loop::default()
+                },
+            ]));
+            region
+        };
+
+    let mut env = gate_env();
+    env.release = 48_000;
+    let spec = SourceModeSpec::TimeMachinePro(TimeMachineProSpec {
+        speed: 1.0,
+        keep_formants: false,
+        formant_shift: 0.0,
+        envelope_order: 0.5,
+        out_rate: RATE,
+    });
+    let mut scratch = Scratch::allocate();
+
+    // (a) Silent A + silent B: release at frame 1152 (cursor = 640 after 2 wraps of A,
+    // STFT window [384, 896) spans both A.start and B.end). Any pre-loop leak would
+    // produce a non-zero spike; output after release must stay strictly silent.
+    let region_zero = make_tight_region(&mut store, "tmpro-tight-zero-bleed", false, 0);
+    let client = store.client();
+    let mut voice_zero = Voice::allocate();
+    voice_zero.set_sample_rate(RATE);
+    voice_zero.start(start(region_zero, 1.0, env));
+    voice_zero.set_rate_ratio(1.0);
+    voice_zero.configure_source_mode(Some(&spec));
+    let mut out_zero = vec![[0.0f32; 2]; 3072];
+    for (idx, chunk) in out_zero.chunks_mut(128).enumerate() {
+        let now = (idx * 128) as u64;
+        if now == 1152 {
+            voice_zero.release();
+        }
+        voice_zero.render(&mut scratch, &client, now, chunk);
+    }
+    let post_release_bleed = out_zero[1152..]
+        .iter()
+        .map(|f| f[0].abs().max(f[1].abs()))
+        .fold(0.0f32, f32::max);
+    assert!(
+        post_release_bleed < 1e-5,
+        "spanning transition window must map < A.start through A's tail, never pre-loop attack (peak={post_release_bleed})"
+    );
+
+    // (b) Loud 3000 Hz pre-loop, silent A, 1200 Hz infinite B: zero 3000 Hz bleed during
+    // transition AND clean sustained 1200 Hz wrap inside B.
+    let region_inf = make_tight_region(&mut store, "tmpro-tight-inf-b", true, 0);
+    let client = store.client();
+    let mut voice_inf = Voice::allocate();
+    voice_inf.set_sample_rate(RATE);
+    voice_inf.start(start(region_inf, 1.0, env));
+    voice_inf.set_rate_ratio(1.0);
+    voice_inf.configure_source_mode(Some(&spec));
+    let mut out_inf = vec![[0.0f32; 2]; 4096];
+    for (idx, chunk) in out_inf.chunks_mut(128).enumerate() {
+        let now = (idx * 128) as u64;
+        if now == 1152 {
+            voice_inf.release();
+        }
+        voice_inf.render(&mut scratch, &client, now, chunk);
+    }
+    assert!(voice_inf.is_active(), "infinite tight loop B must sustain");
+    let trans_p3000 = goertzel_power(&out_inf[1152..2048], RATE, 3000.0);
+    assert!(
+        trans_p3000 < 1e-5,
+        "transition spanning window must not leak 3000 Hz pre-loop attack (p3000={trans_p3000:.8})"
+    );
+    let b_steady = &out_inf[2048..4096];
+    let p1200 = goertzel_power(b_steady, RATE, 1200.0);
+    let p3000 = goertzel_power(b_steady, RATE, 3000.0);
+    let min_rms = b_steady
+        .chunks(256)
+        .map(|c| (c.iter().map(|f| f[0] * f[0]).sum::<f32>() / c.len() as f32).sqrt())
+        .fold(f32::INFINITY, f32::min);
+    assert!(
+        p1200 > 0.01 && p1200 > p3000 * 100.0 && min_rms > 0.10,
+        "tight loop B must wrap cleanly at 1200 Hz (p1200={p1200:.6}, p3000={p3000:.8}, min_rms={min_rms:.4})"
+    );
+
+    // (c) Finite B (`count = 4`, 4 * 80 = 320 frames): must play B cleanly without extra wraps
+    // past the limit and exhaust to silence in the post-B tail.
+    let region_fin = make_tight_region(&mut store, "tmpro-tight-fin-b", true, 4);
+    let client = store.client();
+    let mut voice_fin = Voice::allocate();
+    voice_fin.set_sample_rate(RATE);
+    voice_fin.start(start(region_fin, 1.0, env));
+    voice_fin.set_rate_ratio(1.0);
+    voice_fin.configure_source_mode(Some(&spec));
+    let mut out_fin = vec![[0.0f32; 2]; 3584];
+    for (idx, chunk) in out_fin.chunks_mut(128).enumerate() {
+        let now = (idx * 128) as u64;
+        if now == 1152 {
+            voice_fin.release();
+        }
+        voice_fin.render(&mut scratch, &client, now, chunk);
+    }
+    let fin_b_power = goertzel_power(&out_fin[1408..1920], RATE, 1200.0);
+    assert!(
+        fin_b_power > 0.005,
+        "finite tight loop B must play its 4 passes (p1200={fin_b_power:.6})"
+    );
+    let fin_tail_peak = out_fin[2560..]
+        .iter()
+        .map(|f| f[0].abs().max(f[1].abs()))
+        .fold(0.0f32, f32::max);
+    assert!(
+        fin_tail_peak < 1e-4,
+        "finite tight loop B must exhaust cleanly to silence (tail_peak={fin_tail_peak})"
     );
 }

@@ -59,6 +59,16 @@ pub fn evict_group_from_plan(plan: &mut Plan, group: u32) -> usize {
     n
 }
 
+/// Returns `true` if any zone in `group` still references the purge sentinel.
+#[must_use]
+pub fn group_has_evicted_zones(plan: &Plan, group: u32) -> bool {
+    EMPTY_SAMPLE.as_ref().is_some_and(|empty| {
+        plan.zones
+            .iter()
+            .any(|z| z.group == group && Arc::ptr_eq(&z.region.sample, empty))
+    })
+}
+
 /// Edits waiting for the host, at most (Conflux sets 297 per selection).
 pub(crate) const ZONE_EDITS: usize = 1024;
 
@@ -442,11 +452,7 @@ impl Engine {
         }
     }
 
-    /// Hands each waiting un-purge to `f`; any item `f` cannot take yet
-    /// (for example because the RT->host ring is temporarily full during a
-    /// large `purge_group($ALL_GROUPS, 1)` burst) stays queued and is offered
-    /// again on the next block so script waiters complete instead of failing.
-    /// Audio thread, between blocks.
+    /// Hands waiting unpurges to `f`, keeping any rejected entries queued for the next block.
     pub fn drain_unpurges(&mut self, mut f: impl FnMut(Unpurge) -> bool) {
         let mut waiting = std::mem::take(&mut self.unpurges);
         waiting.retain(|&u| !f(u));
@@ -459,21 +465,19 @@ impl Engine {
         self.unpurges = waiting;
     }
 
-    /// The host loaded `group` (or could not): it plays from the next note
-    /// and the script's async completes. A load no script waited on leaves
-    /// the purge flag as the script last set it.
+    /// Completes a host unpurge; never acknowledges success while evicted zones remain.
     pub fn unpurged(&mut self, u: Unpurge, took: bool) {
-        if took {
+        let resident = took && !group_has_evicted_zones(&self.plan, u.group);
+        if resident {
             self.set_group_evicted(u.group, false);
         }
-        let Some((script, id)) = u.waiter else {
-            return;
-        };
-        if took && let Some(g) = self.groups.get_mut(u.group as usize) {
-            g.purged = false;
-        }
-        if id > 0 {
-            self.queue_async(script, id, Exit::from(took));
+        if let Some((script, id)) = u.waiter {
+            if resident && let Some(g) = self.groups.get_mut(u.group as usize) {
+                g.purged = false;
+            }
+            if id > 0 {
+                self.queue_async(script, id, Exit::from(resident));
+            }
         }
     }
 
@@ -485,11 +489,6 @@ impl Engine {
             ZonePar::StartRange | ZonePar::SampleRate | ZonePar::Selected | ZonePar::Bpm
         );
         if self.building {
-            // The engine under construction (`on init`, its first
-            // `persistence_changed`) runs on the control thread, before it
-            // plays: the edit lands at once. A zone the instrument lacks is
-            // the script's no-op, not a gap. Every other run queues, a
-            // recall's too (it runs on the audio thread).
             if writable && Arc::make_mut(&mut self.plan).edit_zone(zone, par, value) {
                 self.zones_edited = true;
                 self.group_slots.invalidate();
@@ -588,11 +587,7 @@ impl Engine {
         }
     }
 
-    /// Indexes the zones again after edits landed at once, while the
-    /// engine was built or recalled: notes start from the zones as the
-    /// scripts left them (Conflux snapshots move a bank zone into the
-    /// playing group in `on init`; read from the index built before it, no
-    /// voice started). Not real-time.
+    /// Re-indexes zones after `on init` / recall edits landed in place. Not real-time.
     pub(crate) fn zones_moved(&mut self) {
         if std::mem::take(&mut self.zones_edited) {
             self.zone_index = Arc::new(crate::plan::ZoneIndex::new(&self.plan.zones));

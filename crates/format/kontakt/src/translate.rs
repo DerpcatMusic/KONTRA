@@ -408,8 +408,7 @@ pub(crate) fn instrument(
     let (links, host_links) = crate::links::links(&program.0.private_data);
     for (slot, script) in program.scripts().into_iter().enumerate() {
         let script = script.and_then(|s| s.params()).map_err(decode("script"))?;
-        let inline = script.text.filter(|t| !t.trim().is_empty());
-        let linked = if !script.bypass && inline.is_none() {
+        let linked = if !script.bypass {
             script
                 .textfile_name
                 .as_deref()
@@ -418,18 +417,12 @@ pub(crate) fn instrument(
                     let res = resources.get_or_insert_with(|| {
                         Resources::open_preferring(path, preferred_container.as_deref())
                     });
-                    let clean = file.replace('\\', "/");
-                    let clean = clean.trim_start_matches('/');
-                    let bytes = res
-                        .read(&format!("scripts/{clean}"))
-                        .or_else(|| res.read(&format!("scripts/{clean}.txt")))
-                        .or_else(|| res.read(clean))?;
-                    Some(BParScript::decode_source(bytes))
+                    read_linked_script(file, res)
                 })
         } else {
             None
         };
-        match inline.or(linked) {
+        match select_script_source(script.text, linked) {
             _ if script.bypass => {}
             Some(text) if !text.trim().is_empty() => {
                 let mut data =
@@ -2148,6 +2141,32 @@ fn translate_zone(
     })
 }
 
+/// Chooses the script source for a Kontakt script slot: prefers a readable,
+/// multi-line linked script file over stale inline text saved in the preset,
+/// falling back to inline text if the linked file is absent, unreadable, or a
+/// single-line stub.
+pub(crate) fn select_script_source(
+    inline: Option<String>,
+    linked: Option<String>,
+) -> Option<String> {
+    let inline = inline.filter(|t| !t.trim().is_empty());
+    let linked = linked.filter(|t| {
+        let trimmed = t.trim();
+        !trimmed.is_empty() && (inline.is_none() || trimmed.lines().count() >= 2)
+    });
+    linked.or(inline)
+}
+
+fn read_linked_script(file: &str, res: &mut Resources) -> Option<String> {
+    let clean = file.replace('\\', "/");
+    let clean = clean.trim_start_matches('/');
+    let bytes = res
+        .read(&format!("scripts/{clean}"))
+        .or_else(|| res.read(&format!("scripts/{clean}.txt")))
+        .or_else(|| res.read(clean))?;
+    Some(BParScript::decode_source(bytes))
+}
+
 #[cfg(test)]
 mod tests {
     use kontra_ir as ir;
@@ -2858,6 +2877,42 @@ end on
                 .iter()
                 .any(|(k, v)| k == "native_ui/main.nui" && v == b"NUI_MAIN")
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn linked_script_file_takes_precedence_over_stale_inline_text() {
+        let dir = std::env::temp_dir().join(format!(
+            "kontra-translate-linked-1645-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Resources/scripts")).unwrap();
+        let linked_path = dir.join("Resources/scripts/main.txt");
+        std::fs::write(&linked_path, "on init\n  message(\"new file\")\nend on\n").unwrap();
+        let nki = dir.join("Empty.nki");
+        std::fs::write(&nki, b"").unwrap();
+
+        let inline = Some("on init\n  message(\"old inline\")\nend on\n".to_owned());
+        let mut res = crate::Resources::open_preferring(&nki, None);
+        let linked = super::read_linked_script("main", &mut res);
+        let chosen = super::select_script_source(inline.clone(), linked).unwrap();
+        assert!(chosen.contains("new file"));
+
+        // Single-line linked file falls back to inline text.
+        std::fs::write(&linked_path, "{ stub }").unwrap();
+        let mut res = crate::Resources::open_preferring(&nki, None);
+        let linked = super::read_linked_script("main", &mut res);
+        let chosen = super::select_script_source(inline.clone(), linked).unwrap();
+        assert!(chosen.contains("old inline"));
+
+        // Missing linked file falls back to inline text.
+        std::fs::remove_file(&linked_path).unwrap();
+        let mut res = crate::Resources::open_preferring(&nki, None);
+        let linked = super::read_linked_script("main", &mut res);
+        let chosen = super::select_script_source(inline, linked).unwrap();
+        assert!(chosen.contains("old inline"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

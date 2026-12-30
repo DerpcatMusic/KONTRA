@@ -4612,3 +4612,44 @@ fn bypassed_amp_envelope_is_excluded_from_keygroup_gain() {
     assert!((out2.groups[0].envelope.release - 0.34).abs() < 1e-4);
     assert!((out2.groups[0].envelope.sustain - 0.6).abs() < 1e-4);
 }
+
+#[test]
+fn bypassed_script_event_modulation_source_is_ignored() {
+    let make_xml = |bypass: &str| {
+        format!(
+            r#"<Program Gain="1">
+      <ControlSignalSources>
+        <ScriptEventModulation Name="Script Event Modulation 1" Bypass="{bypass}" EventId="2" Bipolar="0"/>
+      </ControlSignalSources>
+      <Layers><Layer Gain="1"><Keygroups><Keygroup>
+        <Connections>
+          <SignalConnection Ratio="1" Source="$Program/Script Event Modulation 1" Destination="Gain" Bypass="0" Inverted="0"/>
+          <SignalConnection Ratio="12" Source="$Program/Script Event Modulation 1" Destination="Pitch" Bypass="0" Inverted="0"/>
+        </Connections>
+        <Oscillators><SamplePlayer Bypass="0" SamplePath="./a.wav"/></Oscillators>
+      </Keygroup></Keygroups></Layer></Layers>
+    </Program>"#
+        )
+    };
+    let xml_bypassed = make_xml("1");
+    let doc_bypassed = roxmltree::Document::parse(&xml_bypassed).unwrap();
+    let out_bypassed = translate(doc_bypassed.root_element(), "Presets", &Stub, &|_| {
+        Vec::new()
+    })
+    .unwrap();
+    assert!(
+        out_bypassed.groups[0].mods.is_empty(),
+        "bypassed ScriptEventModulation source must emit no modulation routes: {:?}",
+        out_bypassed.groups[0].mods
+    );
+
+    let xml_active = make_xml("0");
+    let doc_active = roxmltree::Document::parse(&xml_active).unwrap();
+    let out_active =
+        translate(doc_active.root_element(), "Presets", &Stub, &|_| Vec::new()).unwrap();
+    assert_eq!(
+        out_active.groups[0].mods.len(),
+        2,
+        "active ScriptEventModulation source must emit Gain and Pitch routes"
+    );
+}

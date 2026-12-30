@@ -299,21 +299,14 @@ impl Engine {
         curve: FadeCurve,
     ) {
         for &note in notes {
-            let mut ends = false;
-            if let Some(n) = self.notes.get_mut(note) {
-                let ending = matches!(n.fade, Some((FadeTarget::End, ..)));
-                n.released |= target == FadeTarget::End && n.started;
-                if !matches!(n.fade, Some((FadeTarget::End, left, _)) if target != FadeTarget::End || frames >= left)
-                {
-                    n.fade = Some((target, frames, curve));
-                }
-                ends = target == FadeTarget::End && !ending;
+            // Stopping fades end voices only; physical key state and children stay live until release.
+            if let Some(n) = self.notes.get_mut(note)
+                && !matches!(n.fade, Some((FadeTarget::End, left, _)) if target != FadeTarget::End || frames >= left)
+            {
+                n.fade = Some((target, frames, curve));
             }
             for slot in self.voices.iter_mut().filter(|s| s.note == Some(note)) {
                 slot.voice.fade_along(target, frames, curve);
-            }
-            if ends {
-                self.end_children(note);
             }
         }
     }
@@ -343,12 +336,8 @@ impl Engine {
             s.note
         });
         mark_notes(&self.notes, sounding, &mut self.admission);
-        let release_triggers = self.release_zones
-            || self
-                .plan
-                .scripts
-                .iter()
-                .any(|s| s.callbacks.release.is_some());
+        let has_scripts = !self.plan.scripts.is_empty();
+        let keep_held = self.release_zones || has_scripts;
         let mut hits = std::mem::take(&mut self.hits);
         self.notes.select(&mut hits, |_| true);
         for &note in &hits {
@@ -358,10 +347,14 @@ impl Engine {
             if mark.playing || mark.children != 0 {
                 continue;
             }
-            let waiting = release_triggers
-                && self.notes.get(note).is_some_and(|n| {
-                    n.origin == Origin::Host && (!n.is_up() || n.pedal_held || n.sostenuto_held)
-                });
+            let held = |n: &crate::ledger::Note| !n.is_up() || n.pedal_held || n.sostenuto_held;
+            let waiting = self.notes.get(note).is_some_and(|n| match n.origin {
+                Origin::Host => keep_held && held(n),
+                Origin::Child(p) => {
+                    has_scripts && !n.is_up() && !n.ignored && self.notes.get(p).is_some_and(held)
+                }
+                Origin::Script => false,
+            });
             if !waiting
                 && !self.has_callback(note)
                 && !self.waits_in_line(note)

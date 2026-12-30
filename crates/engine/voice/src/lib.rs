@@ -1776,9 +1776,13 @@ impl Voice {
             } else if POST {
                 let raw = scratch.raw.get_mut(..limit).unwrap_or_default();
                 let mut amp_frames = 0usize;
+                let mut max_gc = 0.0f32;
                 for sample in raw.iter_mut() {
                     let level = self.env.tick() * self.fade.next() * self.tick_lags();
                     smooth_gain_matrix(&mut self.gain, self.target, self.gain_smooth);
+                    let [[ll, lr], [rl, rr]] = self.gain;
+                    max_gc =
+                        max_gc.max(level.abs() * (ll.abs() + lr.abs()).max(rl.abs() + rr.abs()));
                     let (left, right) =
                         apply_matrix(self.gain, sample[0] * level, sample[1] * level);
                     *sample = [left, right];
@@ -1792,7 +1796,8 @@ impl Voice {
                 if !post.is_empty() {
                     insert(VoiceStage::PostAmp, post);
                 }
-                let check_tail = releasing && !chunk_missing;
+                let decaying = self.fade.is_ending() || self.env.is_releasing();
+                let check_tail = releasing && !chunk_missing && decaying && max_gc < TAIL_SILENCE;
                 for (frame, &[left, right]) in out.iter_mut().skip(done).zip(post.iter()) {
                     record_peak!(self, left, right);
                     frame[0] += left;
@@ -1906,7 +1911,10 @@ impl Voice {
                 if PRE_AMP {
                     promote_amp(&mut gain_mode, amp_out, done);
                 }
-                let (fixed, tail) = (self.gain == self.target, releasing && !chunk_missing);
+                let tail = releasing
+                    && !chunk_missing
+                    && (self.fade.is_ending() || self.env.is_releasing());
+                let fixed = self.gain == self.target;
                 let settled = self.fade_and_lags_settled();
                 let (mut silent_tail, mut gain, mut levels, mut off) =
                     (self.silent_tail, self.gain, [0f32; 64], 0usize);

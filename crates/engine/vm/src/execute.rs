@@ -422,7 +422,10 @@ pub(crate) fn execute(
                 pc = to;
             }
             Op::Ret => match c.frames.pop() {
-                Some(back) => pc = back,
+                Some(back) => {
+                    c.loop_hash = 0;
+                    pc = back;
+                }
                 None => leave!(Step::Done),
             },
             Op::Exit => leave!(Step::Done),

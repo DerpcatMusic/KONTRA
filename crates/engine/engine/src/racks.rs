@@ -149,7 +149,7 @@ impl Engine {
         if !init {
             if let Some(fi) = find_plan_response(&plan.responses, name) {
                 if playing.map(usize::from) == Some(fi) && !self.pending(slot, generic) {
-                    return Some(0);
+                    return Some(self.start_async(crate::queue::Exit::Done));
                 }
                 return self.ask(slot, generic, u16::try_from(fi).ok()?, law);
             }

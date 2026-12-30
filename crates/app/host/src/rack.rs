@@ -535,6 +535,7 @@ pub struct Rack {
     #[cfg(feature = "compat")]
     snapshot_bases: Vec<Option<Arc<kontra_format_kontakt::SnapshotBase>>>,
     base_plans: Vec<Option<(Option<PathBuf>, Arc<Plan>)>>,
+    reload_dormant: Vec<std::collections::HashMap<u32, kontra_engine::Dormant>>,
     lua_runtime: Vec<requests::PartLuaRuntime>,
     known: (u64, Arc<Vec<PathBuf>>),
     multi: Option<PathBuf>,
@@ -1209,6 +1210,9 @@ impl Rack {
             #[cfg(feature = "compat")]
             snapshot_bases: (0..MAX_PARTS).map(|_| None).collect(),
             base_plans: (0..MAX_PARTS).map(|_| None).collect(),
+            reload_dormant: (0..MAX_PARTS)
+                .map(|_| std::collections::HashMap::new())
+                .collect(),
             lua_runtime: (0..MAX_PARTS)
                 .map(|_| requests::PartLuaRuntime::default())
                 .collect(),
@@ -2773,6 +2777,7 @@ impl Rack {
         let mixer = crate::mixer::Mixer::with_edits(engine.plan(), edits);
         let lua_runtimes = std::mem::take(&mut loaded.lua_runtimes);
         let lua_slot_samples = std::mem::take(&mut loaded.lua_slot_samples);
+        let reload_dormant = std::mem::take(&mut loaded.reload_dormant);
         let format_tag =
             edit_bridge::detect_format_tag(path.as_deref().or(source.as_deref()), engine.plan());
         // Refine script `has_ui` with post-init `make_perfview` page state and
@@ -2858,6 +2863,7 @@ impl Rack {
             part_info,
             lua_runtimes,
             lua_slot_samples,
+            reload_dormant,
         );
         if let Some(landed) = landed_path {
             let mut pending = self
@@ -2891,6 +2897,7 @@ impl Rack {
             info,
             Vec::new(),
             std::collections::HashMap::new(),
+            std::collections::HashMap::new(),
         );
     }
 
@@ -2901,6 +2908,7 @@ impl Rack {
         mut info: Part,
         lua_runtimes: Vec<(Arc<kontra_lua::RuntimeChannel>, String)>,
         lua_slot_samples: std::collections::HashMap<(u32, u16), (PathBuf, u64)>,
+        reload_dormant: std::collections::HashMap<u32, kontra_engine::Dormant>,
     ) {
         let Some(slot) = self.parts.get_mut(part) else {
             return;
@@ -2929,6 +2937,9 @@ impl Rack {
             if !keep {
                 *base_slot = Some((info.source.clone(), Arc::clone(engine.plan())));
             }
+        }
+        if let Some(reload) = self.reload_dormant.get_mut(part) {
+            *reload = reload_dormant;
         }
         if let Some(rt) = self.lua_runtime.get_mut(part) {
             if lua_runtimes.is_empty() {
@@ -3038,6 +3049,9 @@ impl Rack {
             }
             if let Some(base) = self.base_plans.get_mut(part) {
                 *base = None;
+            }
+            if let Some(reload) = self.reload_dormant.get_mut(part) {
+                reload.clear();
             }
             if let Some(slot_bank) = self.banks.get_mut(part) {
                 *slot_bank = None;

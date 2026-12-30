@@ -287,6 +287,7 @@ pub fn compile<'a>(
                 let f = c.function_names.get(&name.to_ascii_lowercase()).copied();
                 c.current = f;
                 c.block(body)?;
+                c.current = None;
                 c.emit(Op::Ret);
                 if let Some(f) = f.and_then(|f| c.functions.get_mut(f)) {
                     f.entry = Some(entry);

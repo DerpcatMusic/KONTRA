@@ -1710,6 +1710,282 @@ mod rack {
         }
     }
 
+    /// A group that started loaded (not originally dormant) can be purged at
+    /// runtime (`purge_group(0, 0)`) and then unpurged (`purge_group(0, 1)`)
+    /// back to audible playback via preserved reload provenance, and an engine
+    /// never falsely reports `took = true` while sentinel zones remain (#1647).
+    #[test]
+    fn runtime_purge_then_unpurge_reloads_initially_loaded_group_and_guards_false_success() {
+        use kontra_engine::{
+            HostPattern, Timed, evict_group_from_plan, group_has_evicted_zones, ir,
+        };
+        use kontra_stream::StoreConfig;
+
+        let dir =
+            std::env::temp_dir().join(format!("kontra-purge-reload-1647-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav_path = dir.join("tone.wav");
+        let frames = 4096usize;
+        let samples: Vec<f32> = (0..frames)
+            .map(|i| 0.5 * (std::f32::consts::TAU * 440.0 * i as f32 / RATE as f32).sin())
+            .collect();
+        super::support::write_wav_mono(&wav_path, &samples, &[]);
+
+        let ksp = "on init
+            declare $id
+            declare $s0
+            declare $s1
+        end on
+        on controller
+            if ($CC_NUM = 1)
+                $id := purge_group(0, 0)
+                wait_async($id)
+                $s0 := get_purge_state(0)
+                message(\"P:\" & $s0 & \":\" & $NI_ASYNC_EXIT_STATUS)
+            end if
+            if ($CC_NUM = 2)
+                $id := purge_group(0, 1)
+                wait_async($id)
+                $s1 := get_purge_state(0)
+                message(\"U:\" & $s1 & \":\" & $NI_ASYNC_EXIT_STATUS)
+            end if
+        end on";
+
+        let mut group = ir::Group::DEFAULT;
+        group.name = "LoadedFromStart".into();
+        group.purged = false;
+        group.zones.push(ir::Zone {
+            id: 0,
+            sample: 0,
+            keys: 0..=127,
+            velocities: 1..=127,
+            velocity_fade: (0, 0),
+            key_fade: (0, 0),
+            crossfades: Vec::new(),
+            root: 60,
+            tune: 0.0,
+            volume_db: 0.0,
+            pan: 0.0,
+            start: 0,
+            end: frames as u64,
+            start_mod: 0,
+            loops: Vec::new(),
+            one_shot: false,
+            reverse: false,
+            mix: Vec::new(),
+            slot: 0,
+            envelopes: Vec::new(),
+        });
+        let instrument = ir::Instrument {
+            name: "PurgeReload1647".into(),
+            samples: vec![ir::Sample {
+                name: "tone.wav".into(),
+                file: wav_path.clone(),
+                offset: 0,
+                len: None,
+                channels: 1,
+                frames: frames as u64,
+                rate: RATE,
+                keystream: None,
+                raw: None,
+            }],
+            groups: vec![group],
+            scripts: vec![ir::Script {
+                name: "PurgeReload".into(),
+                slot: 0,
+                dialect: ir::Dialect::Ksp,
+                source: ksp.into(),
+                saved: Vec::new(),
+                data: Vec::new(),
+                links: Vec::new(),
+                container: None,
+                player: false,
+                midi_channel: None,
+            }],
+            ..ir::Instrument::DEFAULT
+        };
+
+        let note_on = |key: u8| Event::NoteOn {
+            note: HostNote {
+                port: 0,
+                channel: 0,
+                key,
+                id: -1,
+                clap: true,
+            },
+            velocity: 1.0,
+            tune: 0.0,
+        };
+        let note_off = |key: u8| {
+            Event::NoteOff(HostPattern {
+                port: 0,
+                channel: 0,
+                key: i32::from(key),
+                id: -1,
+                clap: true,
+            })
+        };
+        let cc_ev = |num: u32, val: u32| {
+            Event::Ump([(0x20u32 << 24) | (0xB0u32 << 16) | (num << 8) | val, 0])
+        };
+
+        let (mut rack, mut audio) = rack();
+        rack.load_ir(0, instrument, Some(dir.join("patch.nki")))
+            .expect("load_ir");
+        for _ in 0..8 {
+            audio.process(BLOCK, &[]);
+            rack.tick();
+        }
+
+        let peak = |audio: &RackAudio| {
+            audio
+                .output(0, BLOCK)
+                .iter()
+                .map(|s| s[0].abs().max(s[1].abs()))
+                .fold(0.0f32, f32::max)
+        };
+
+        // 1. Initially loaded group plays audibly.
+        audio.process(BLOCK, &[(0, note_on(60))]);
+        assert!(
+            peak(&audio) > 0.1,
+            "initially loaded group must play before purge"
+        );
+        audio.process(BLOCK, &[(0, note_off(60))]);
+        for _ in 0..8 {
+            audio.process(BLOCK, &[]);
+        }
+
+        // 2. Runtime purge via CC 1 -> evicted & silent.
+        audio.process(BLOCK, &[(0, cc_ev(1, 127))]);
+        for _ in 0..32 {
+            audio.process(BLOCK, &[]);
+            rack.tick();
+        }
+        audio.process(BLOCK, &[(0, note_on(60))]);
+        assert!(peak(&audio) < 1e-6, "purged group must be silent");
+        audio.process(BLOCK, &[(0, note_off(60))]);
+
+        // 3. Runtime unpurge via CC 2 -> reloads real sample from disk and plays again!
+        audio.process(BLOCK, &[(0, cc_ev(2, 127))]);
+        for _ in 0..48 {
+            audio.process(BLOCK, &[]);
+            rack.tick();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        audio.process(BLOCK, &[(0, note_on(60))]);
+        let reloaded_peak = peak(&audio);
+        assert!(
+            reloaded_peak > 0.1,
+            "unpurged initially-loaded group must play audio again, got {reloaded_peak}"
+        );
+
+        // 4. Engine-level false-success guard: calling `unpurged(u, true)` while
+        //    evicted sentinel zones remain in the active plan must NOT clear
+        //    eviction or report async success.
+        let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+        let sample = store
+            .load(
+                &BlobKey {
+                    file: "<guard-1647>".into(),
+                    offset: 0,
+                    fmt: SampleFmt {
+                        encoding: Encoding::F32,
+                        channels: 1,
+                    },
+                },
+                Arc::new(MemSource::new(
+                    SampleFmt {
+                        encoding: Encoding::F32,
+                        channels: 1,
+                    },
+                    [0.5f32; 512].iter().flat_map(|s| s.to_le_bytes()).collect(),
+                )),
+                512,
+                std::slice::from_ref(&(0..512)),
+            )
+            .unwrap();
+        let mut z = Zone::new(
+            Region {
+                sample,
+                start: 0,
+                end: 512,
+                loops: None,
+                mix: None,
+                table: None,
+                reverse: false,
+            },
+            60,
+            RATE,
+        );
+        z.group = 0;
+        let guard_ksp = kontra_ksp::compile(
+            "on init
+                declare $id
+            end on
+            on controller
+                if ($CC_NUM = 1)
+                    $id := purge_group(0, 0)
+                end if
+                if ($CC_NUM = 2)
+                    $id := purge_group(0, 1)
+                    wait_async($id)
+                    message(get_purge_state(0) & \" \" & $NI_ASYNC_EXIT_STATUS)
+                end if
+            end on",
+            &[],
+        )
+        .unwrap();
+        let mut plan = Plan::new(vec![z], 8);
+        plan.groups = vec![kontra_engine::Group::standard()];
+        plan.scripts = vec![kontra_host::script::plan(&guard_ksp, &[], &[])];
+        let mut eng = Engine::new(Arc::new(plan), store.client(), RATE);
+        let mut buf = [[0.0f32; 2]; 256];
+        eng.process(
+            &mut buf,
+            &[Timed {
+                at: kontra_engine::SampleTime(0),
+                body: cc_ev(1, 127),
+            }],
+        );
+        let mut purged = None;
+        eng.drain_purges(|p| {
+            purged = Some(p);
+            true
+        });
+        let p = purged.expect("purge queued");
+        let mut evicted_plan = (**eng.plan()).clone();
+        assert_eq!(evict_group_from_plan(&mut evicted_plan, 0), 1);
+        assert!(group_has_evicted_zones(&evicted_plan, 0));
+        let mut swap = Arc::new(evicted_plan);
+        eng.complete_purge(&mut swap, p, true);
+
+        eng.process(
+            &mut buf,
+            &[Timed {
+                at: kontra_engine::SampleTime(0),
+                body: cc_ev(2, 127),
+            }],
+        );
+        let mut unpurge_req = None;
+        eng.drain_unpurges(|u| {
+            unpurge_req = Some(u);
+            true
+        });
+        let u = unpurge_req.expect("unpurge queued");
+        // Host mistakenly passes took=true without swapping resident samples in:
+        eng.unpurged(u, true);
+        eng.process(&mut buf, &[]);
+        assert_eq!(
+            eng.last_message(),
+            "0 0",
+            "engine must not report purge_state=1 or exit_status=1 while sentinel zones remain"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn off_thread_zone_index_swap_and_tick_drains_retired_voices() {
         use kontra_engine::Group;

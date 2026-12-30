@@ -266,6 +266,16 @@ impl Engine {
 
     fn play_note(&mut self, key: i32, velocity: i32, offset: i32, duration: i32) -> i32 {
         let parent = self.running.event();
+        if duration == -1
+            && self.running.is(Kind::Note)
+            && parent.is_none_or(|p| {
+                self.notes
+                    .get(p)
+                    .is_none_or(|n| n.released || (n.key_up && !n.pedal_held && !n.sostenuto_held))
+            })
+        {
+            return 0;
+        }
         let key = key.clamp(0, 127) as u8;
         let host = parent.and_then(|p| self.notes.get(p)).map_or(
             HostNote {

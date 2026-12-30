@@ -162,6 +162,10 @@ impl Fade {
         self.left == 0
     }
 
+    pub(crate) fn is_ending(&self) -> bool {
+        self.stop
+    }
+
     /// Whether a stopping fade has reached silence.
     #[inline(always)]
     pub(crate) fn ended(&self) -> bool {

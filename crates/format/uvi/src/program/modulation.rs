@@ -1104,6 +1104,7 @@ pub(super) fn script_route<'a, 'input>(
     let owner = connection.parent()?.parent()?;
     let source = source_node(program, connection)?;
     (owners.iter().any(|tag| owner.has_tag_name(*tag))
-        && source.has_tag_name("ScriptEventModulation"))
+        && source.has_tag_name("ScriptEventModulation")
+        && !flag(source, "Bypass"))
     .then_some((owner, source))
 }

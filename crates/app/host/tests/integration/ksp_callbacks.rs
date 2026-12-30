@@ -1551,22 +1551,223 @@ mod callbacks {
         let mut e = engine(&store, zones, script);
         assert_eq!(level(&mut e, &[on(64)]), 0.0);
     }
-    /// A stopping fade ends the note, and with it the notes played for its length.
+    /// A stopping fade (`fade_out(..., 1)`) silences the target note's voices
+    /// without releasing its physical key state, ending `-1` child notes, or
+    /// cancelling the child's `on release` callback when the key goes up (#1646).
     #[test]
-    fn a_stopping_fade_ends_the_notes_played_for_its_length() {
+    fn a_stopping_fade_preserves_physical_key_state_and_child_lifecycle() {
         let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+
+        // 1. `%KEY_DOWN` and `$NOTE_HELD` stay 1 after `fade_out($EVENT_ID, 1000, 1)`
+        //    while the key is held, even after the 1 ms fade has silenced the voice.
+        let zones = vec![zone(&mut store, 0.5, 0)];
+        let mut e = engine(
+            &store,
+            zones,
+            "on init
+                declare %r[2]
+            end on
+            on note
+                fade_out($EVENT_ID, 1000, 1)
+                wait(100000)
+                %r[0] := %KEY_DOWN[$EVENT_NOTE]
+                %r[1] := $NOTE_HELD
+                message(%r[0] & \" \" & %r[1])
+            end on",
+        );
+        let mut out = [[0.0f32; 2]; 512];
+        e.process(&mut out, &[on(60)]);
+        for _ in 0..15 {
+            e.process(&mut out, &[]);
+        }
+        assert_eq!(
+            e.last_message(),
+            "1 1",
+            "held key must stay down after fade_out"
+        );
+        let tail_peak = out.iter().map(|f| f[0].abs()).fold(0.0f32, f32::max);
+        assert!(
+            tail_peak < 1e-6,
+            "voice itself must be silenced: {tail_peak}"
+        );
+
+        // 2. A `-1` child note faded with `fade_out($id, 1000, 1)` keeps
+        //    `event_status($id) = 1` while the parent key is held and runs its
+        //    `on release` callback when the parent key is released.
+        let zones = vec![zone(&mut store, 0.5, 0)];
+        let mut e = engine(
+            &store,
+            zones,
+            "on init
+                declare $id
+                declare %r[2]
+            end on
+            on note
+                if ($EVENT_NOTE = 60)
+                    $id := play_note(72, 100, 0, -1)
+                    fade_out($id, 1000, 1)
+                    wait(100000)
+                    %r[0] := event_status($id)
+                end if
+            end on
+            on release
+                if ($EVENT_NOTE = 72)
+                    %r[1] := 1
+                    message(%r[0] & \" \" & %r[1])
+                end if
+            end on",
+        );
+        e.process(&mut out, &[on(60)]);
+        for _ in 0..15 {
+            e.process(&mut out, &[]);
+        }
+        e.process(&mut out, &[off(60)]);
+        e.process(&mut out, &[]);
+        assert_eq!(
+            e.last_message(),
+            "1 1",
+            "faded -1 child must stay active until parent release and fire on release"
+        );
+
+        // 3. Fading the parent with `fade_out($EVENT_ID, 1000, 1)` does not kill
+        //    a `-1` child note while the parent key stays held; releasing the key stops it.
         let zones = vec![zone(&mut store, 0.5, 0)];
         let mut e = engine(
             &store,
             zones,
             "on note
-            if ($EVENT_NOTE = 60)
-                play_note(72, 100, 0, -1)
-                fade_out($EVENT_ID, 1000, 1)
-            end if
-        end on",
+                if ($EVENT_NOTE = 60)
+                    play_note(72, 100, 0, -1)
+                    fade_out($EVENT_ID, 1000, 1)
+                end if
+            end on",
         );
-        assert_eq!(level(&mut e, &[on(60)]), 0.0);
+        assert!(
+            level(&mut e, &[on(60)]) > 0.1,
+            "child note played for key length must keep sounding while key is held"
+        );
+        assert_eq!(
+            level(&mut e, &[off(60)]),
+            0.0,
+            "releasing the parent key must stop the child note"
+        );
+    }
+
+    /// `play_note(..., -1)` called from `on note` after a `wait(...)` when the
+    /// triggering key is already up must return 0 and spawn no stuck note (#1648),
+    /// whereas `play_note(..., -1)` from `on release` still sounds.
+    #[test]
+    fn delayed_minus_one_play_note_after_key_release_does_not_stick() {
+        let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+        let zones = vec![zone(&mut store, 0.5, 0)];
+        let mut e = engine(
+            &store,
+            zones,
+            "on init
+                declare $id := 999
+            end on
+            on note
+                if ($EVENT_NOTE = 60)
+                    ignore_event($EVENT_ID)
+                    wait(200000)
+                    $id := play_note(72, 100, 0, -1)
+                    message($id)
+                end if
+            end on",
+        );
+        let mut out = [[0.0f32; 2]; 512];
+        // Tap key 60 and release it after ~50 ms (well before the 200 ms wait).
+        e.process(&mut out, &[on(60)]);
+        for _ in 0..5 {
+            e.process(&mut out, &[]);
+        }
+        e.process(&mut out, &[off(60)]);
+        // Advance past the 200 ms wait (~25 blocks of 512 @ 48 kHz ≈ 266 ms).
+        let mut peak = 0.0f32;
+        for _ in 0..30 {
+            e.process(&mut out, &[]);
+            for f in &out {
+                peak = peak.max(f[0].abs()).max(f[1].abs());
+            }
+        }
+        assert_eq!(
+            e.last_message(),
+            "0",
+            "play_note(-1) after key-up must return 0"
+        );
+        assert!(
+            peak < 1e-6,
+            "no stuck note may sound after key-up: peak={peak}"
+        );
+        assert_eq!(e.active_voices(), 0, "zero voices must remain active");
+
+        // Starting a `-1` note from `on release` still plays as expected.
+        let zones = vec![zone(&mut store, 0.5, 0)];
+        let mut e_rel = engine(
+            &store,
+            zones,
+            "on note
+                if ($EVENT_NOTE = 60)
+                    ignore_event($EVENT_ID)
+                end if
+            end on
+            on release
+                if ($EVENT_NOTE = 60)
+                    play_note(72, 100, 0, -1)
+                end if
+            end on",
+        );
+        e_rel.process(&mut out, &[on(60)]);
+        e_rel.process(&mut out, &[off(60)]);
+        let rel_peak = out.iter().map(|f| f[0].abs()).fold(0.0f32, f32::max);
+        assert!(
+            rel_peak > 0.1,
+            "play_note(-1) from on release must still sound: rel_peak={rel_peak}"
+        );
+    }
+
+    /// `exit` inside a KSP `function` returns only from that function so the
+    /// caller continues; `exit` at top level of a callback ends the callback (#1652).
+    #[test]
+    fn exit_inside_function_returns_to_caller_not_whole_callback() {
+        let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+        let zones = vec![zone(&mut store, 0.5, 0)];
+        let mut e = engine(
+            &store,
+            zones,
+            "on init
+                declare %r[3]
+            end on
+            function leave_early
+                if (1 = 1)
+                    exit
+                end if
+                %r[0] := 1
+            end function
+            on note
+                if ($EVENT_NOTE = 60)
+                    call leave_early
+                    %r[1] := 1
+                    message(%r[0] & \" \" & %r[1])
+                else
+                    exit
+                    %r[2] := 1
+                    message(\"unreachable\")
+                end if
+            end on",
+        );
+        level(&mut e, &[on(60)]);
+        assert_eq!(
+            e.last_message(),
+            "0 1",
+            "exit in function must return to caller and execute code after call"
+        );
+        level(&mut e, &[on(62)]);
+        assert_eq!(
+            e.last_message(),
+            "0 1",
+            "top-level exit in callback must still abort the callback"
+        );
     }
     /// KSP manual (`set_snapshot_type`): "Loading a snapshot always resets
     /// Kontakt's audio engine". A reset fades every voice and ends every

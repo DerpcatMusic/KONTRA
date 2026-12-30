@@ -105,7 +105,9 @@ pub use script::{
 pub use trace::{RouteUnit, RouteValue, TraceEvent, VoiceEvent};
 pub use transport::Play;
 pub use zone_commands::detect_sample;
-pub use zone_edits::{Edit, Purge, Unpurge, ZoneEdit, evict_group_from_plan};
+pub use zone_edits::{
+    Edit, Purge, Unpurge, ZoneEdit, evict_group_from_plan, group_has_evicted_zones,
+};
 
 use buses::{BusState, Reroute};
 use group_masks::GroupMasks;

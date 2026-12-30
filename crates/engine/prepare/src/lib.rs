@@ -631,7 +631,9 @@ pub fn effects(
     }
 }
 
-fn dormant_of(instrument: &ir::Instrument, group: &ir::Group, id: u32) -> Dormant {
+/// Captures a group's zone and sample metadata so a host can reload it after a runtime purge.
+#[must_use]
+pub fn dormant_of(instrument: &ir::Instrument, group: &ir::Group, id: u32) -> Dormant {
     let mut source = group.clone();
     let (mut samples, mut local) = (Vec::new(), HashMap::new());
     for z in &mut source.zones {

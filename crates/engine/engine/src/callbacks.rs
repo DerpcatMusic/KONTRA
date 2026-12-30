@@ -7,7 +7,6 @@ use std::sync::Arc;
 
 use kontra_time::SampleTime;
 use kontra_vm::{HostValue, Step, Vm};
-use kontra_voice::FadeTarget;
 
 use crate::ledger::{NoteRef, Releases};
 use crate::queue::{Due, Exit, Work};
@@ -819,7 +818,6 @@ impl Engine {
             let Some(n) = self.notes.get_mut(note) else {
                 continue;
             };
-            n.released |= n.fade.is_some_and(|(target, ..)| target == FadeTarget::End);
             if !scripted && n.releases == Releases::AtStart {
                 self.start_zones(note, false, |trigger| trigger == Trigger::Release);
             }

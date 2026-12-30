@@ -863,6 +863,11 @@ impl Resolver {
         let root = &self.root;
         let loose = self.loose.get_or_insert_with(|| {
             let mut index = HashMap::<String, Vec<PathBuf>>::new();
+            // Never recursively index an entire drive/filesystem root on a
+            // missing sample lookup (e.g. an instrument directly under `/` or `C:\`).
+            if crate::resources::is_drive_root(root) {
+                return index;
+            }
             walk(root, &mut |file| {
                 let key = file
                     .file_name()
@@ -1517,5 +1522,21 @@ mod tests {
         assert_eq!(&raw, v100_plain);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn by_name_never_walks_filesystem_root() {
+        let fs_root = PathBuf::from(std::path::MAIN_SEPARATOR_STR);
+        let inst = fs_root.join("kontra_nonexistent_patch_1644.nki");
+        let mut resolver = Resolver::new(&inst, None).unwrap();
+        assert_eq!(resolver.root, fs_root);
+        let found = resolver
+            .by_name("definitely_missing_kontra_sample_1644.wav")
+            .unwrap();
+        assert_eq!(found, None);
+        assert!(
+            resolver.loose.as_ref().is_some_and(HashMap::is_empty),
+            "by_name must refuse to index a drive/filesystem root"
+        );
     }
 }
