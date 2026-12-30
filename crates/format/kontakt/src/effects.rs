@@ -1811,7 +1811,16 @@ pub(crate) struct Slots {
     pub held: Vec<(ir::RackAt, u8, u32, i32)>,
 }
 
-pub(crate) fn program(program: &Program, impulses: &mut Impulses, notes: &mut Notes) -> Racks {
+pub(crate) fn program(
+    program: &Program,
+    decoded_racks: Vec<BParamArrayBParFX8>,
+    impulses: &mut Impulses,
+    notes: &mut Notes,
+) -> Racks {
+    // replace_racks overlays the first N racks by ordinal. Only the remaining
+    // base racks need decoding. Buses never consume a snapshot rack.
+    let saved_count = decoded_racks.len();
+    let mut saved = decoded_racks.into_iter();
     let names = ["instrument insert", "instrument send", "instrument main"];
     let mut racks = 0;
     let mut instrument = [Vec::new(), Vec::new(), Vec::new()];
@@ -1825,7 +1834,11 @@ pub(crate) fn program(program: &Program, impulses: &mut Impulses, notes: &mut No
                 let at = names
                     .get(racks - 1)
                     .map_or_else(|| format!("rack {racks}"), |n| (*n).into());
-                (at, BParamArrayBParFX8::try_from(child))
+                let array = match saved.next() {
+                    Some(array) => Ok(array),
+                    None => BParamArrayBParFX8::try_from(child),
+                };
+                (at, array)
             }
             BUS => {
                 let at = format!("bus {}", buses.len());
@@ -1902,6 +1915,11 @@ pub(crate) fn program(program: &Program, impulses: &mut Impulses, notes: &mut No
                     _ => None,
                 };
                 let to = to.map(|at| (at, &mut laws));
+                impulses.snapshot = if child.id == BUS {
+                    saved_count > 0 && buses.len() <= 16
+                } else {
+                    racks <= saved_count
+                };
                 let effects = rack(&array, &at, impulses, notes, to);
                 match (child.id, buses.last_mut()) {
                     (BUS, Some(bus)) => {
@@ -2084,6 +2102,31 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn snapshot_rack_with_ambiguous_slot_words_uses_the_decoded_array() {
+        // Eight absent slots. Without the words this also looks like a
+        // 26-byte effect in slot 1, consuming the entire rack either way.
+        let mut data = vec![0, 0x11, 0, 0, 1, 0x25, 0, 26];
+        data.resize(43, 0);
+        let decoded = BParamArrayBParFX8::read_snapshot(std::io::Cursor::new(&data), 8).unwrap();
+        assert!(decoded.is_empty());
+        let raw = Chunk { id: RACK, data };
+        assert!(BParamArrayBParFX8::try_from(&raw).is_err());
+        let base = Program(ni_file::kontakt::StructuredObject {
+            version: 0x10,
+            private_data: vec![],
+            public_data: vec![],
+            children: vec![raw],
+        });
+        let path = std::path::Path::new(".");
+        let mut resolver = crate::samples::Resolver::new(path, None).unwrap();
+        let mut impulses = Impulses::new(Default::default(), &mut resolver, path, None, None);
+        let mut notes = Notes::default();
+        let racks = program(&base, vec![decoded], &mut impulses, &mut notes);
+        assert!(racks.inserts.iter().all(Option::is_none));
+        assert!(notes.finish().is_empty());
+    }
 
     #[test]
     fn a_snapshots_racks_replace_the_programs_by_kind_and_add_what_it_lacks() {
@@ -2419,7 +2462,12 @@ mod tests {
         // Phase invert + L/R swap enabled, output = -1 (default): no Audible diagnostic,
         // slot 8 carries EffectKind::Invert { phase: true, swap: true }.
         let mut notes = Notes::default();
-        let r = program(&make_program(-1, &[1, 1, 0, 0]), &mut impulses, &mut notes);
+        let r = program(
+            &make_program(-1, &[1, 1, 0, 0]),
+            vec![],
+            &mut impulses,
+            &mut notes,
+        );
         assert!(
             notes.finish().is_empty(),
             "phase/swap should not emit a loss diagnostic"
@@ -2441,12 +2489,22 @@ mod tests {
         // Output n > 0 is stem n, which skips the instrument racks as the
         // reference does: encoded, nothing lost.
         let mut notes2 = Notes::default();
-        let routed = program(&make_program(2, &[0, 0, 0, 0]), &mut impulses, &mut notes2);
+        let routed = program(
+            &make_program(2, &[0, 0, 0, 0]),
+            vec![],
+            &mut impulses,
+            &mut notes2,
+        );
         assert!(notes2.finish().is_empty());
         assert_eq!(routed.buses[0].output, 2);
         // Output 0 is direct host stem 0 (`Bus::DIRECT_MAIN`), skipping instrument racks with no loss.
         let mut notes3 = Notes::default();
-        let main = program(&make_program(0, &[0, 0, 0, 0]), &mut impulses, &mut notes3);
+        let main = program(
+            &make_program(0, &[0, 0, 0, 0]),
+            vec![],
+            &mut impulses,
+            &mut notes3,
+        );
         assert_eq!(main.buses[0].output, ir::Bus::DIRECT_MAIN);
         assert!(!main.buses[0].to_main);
         assert!(notes3.finish().is_empty());
@@ -3200,6 +3258,7 @@ mod tests {
                 None,
                 None,
             ],
+            slot_words: Vec::new(),
         };
         let mut slots = Slots::default();
         let effects = rack(
@@ -3671,6 +3730,7 @@ mod tests {
         // slot 7: truncated payload -> Audible `convolution parameters unreadable`
         let array = BParamArrayBParFX8 {
             version: 0x51,
+            slot_words: Vec::new(),
             items: vec![
                 Some(fx_slot(
                     19,

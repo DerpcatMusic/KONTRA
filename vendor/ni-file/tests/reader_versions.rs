@@ -228,7 +228,10 @@ fn reader_versions_ahdsr_v10_uses_four_float_metadata_tail() {
 
 fn empty_array(bytes: &mut Vec<u8>, count: usize) {
     bytes.extend([0, 0x11, 0]);
-    bytes.extend(vec![0; count]);
+    for _ in 0..count {
+        bytes.push(0); // Absent slots still carry a v0x11 snapshot word.
+        bytes.extend(0u32.to_le_bytes());
+    }
 }
 fn group(version: u16, source_version: u16, mode: u32) -> Vec<u8> {
     let mut data = vec![0];
@@ -273,6 +276,7 @@ fn reader_versions_compact_groups_chain_all_four_versions_and_source_lengths() {
                     version: 1,
                     group_count: 2,
                     effect_children: vec![],
+                    decoded_racks: vec![],
                     persistent: vec![vec![]; 5],
                 };
                 let groups = saved.group_snapshots().unwrap();

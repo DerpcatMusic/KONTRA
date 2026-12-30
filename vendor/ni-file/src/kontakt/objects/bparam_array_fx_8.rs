@@ -18,11 +18,28 @@ use super::BParFX;
 pub struct BParamArrayBParFX8 {
     pub version: u16,
     pub items: Vec<Option<Chunk>>,
+    /// Opaque per-slot words stored by v0x11 snapshot arrays; empty otherwise.
+    pub slot_words: Vec<u32>,
 }
 
 impl BParamArrayBParFX8 {
-    // ponytail: inline arrays lack serializer context; v11 slot-word framing needs a bounded chunk.
-    pub fn read<R: ReadBytesExt>(mut reader: R, num_items: u32) -> Result<Self, Error> {
+    // Inline instrument arrays omit the v11 slot word; snapshot readers use
+    // `read_snapshot` instead because their context carries the slot word.
+    pub fn read<R: ReadBytesExt>(reader: R, num_items: u32) -> Result<Self, Error> {
+        Self::read_with(reader, num_items, false)
+    }
+
+    /// Reads an array inside a snapshot: the snapshot reader's context makes
+    /// version v11 store an opaque u32 slot word after each presence byte.
+    pub fn read_snapshot<R: ReadBytesExt>(reader: R, num_items: u32) -> Result<Self, Error> {
+        Self::read_with(reader, num_items, true)
+    }
+
+    fn read_with<R: ReadBytesExt>(
+        mut reader: R,
+        num_items: u32,
+        snapshot: bool,
+    ) -> Result<Self, Error> {
         let is_structured_data = reader.read_bool()?;
         let version = reader.read_u16_le()?;
         if is_structured_data || !matches!(version, 0x0..=0x15) {
@@ -37,8 +54,12 @@ impl BParamArrayBParFX8 {
             ));
         }
         let mut items = Vec::with_capacity(num_items as usize);
+        let mut slot_words = Vec::new();
         for _ in 0..num_items {
             let flag = reader.read_u8()?;
+            if snapshot && version == 0x11 {
+                slot_words.push(reader.read_u32_le()?);
+            }
             items.push(match flag {
                 0 => None,
                 1 => Some(Chunk::read(&mut reader)?),
@@ -49,7 +70,11 @@ impl BParamArrayBParFX8 {
                 }
             });
         }
-        Ok(Self { version, items })
+        Ok(Self {
+            version,
+            items,
+            slot_words,
+        })
     }
 
     pub fn fx_items(&self) -> Result<Vec<BParFX>, Error> {
@@ -91,6 +116,7 @@ impl std::convert::TryFrom<&Chunk> for BParamArrayBParFX8 {
             return Ok(Self {
                 version: object.version,
                 items,
+                slot_words: Vec::new(),
             });
         }
         let reader = Cursor::new(&chunk.data);
@@ -124,5 +150,46 @@ mod tests {
 
         assert_eq!(arr.items.len(), 8);
         Ok(())
+    }
+
+    #[test]
+    fn snapshot_v11_reads_inline_slot_words() {
+        let mut data = vec![0, 0x11, 0];
+        for slot in 0..8u32 {
+            let present = slot == 3;
+            data.push(u8::from(present));
+            data.extend((0xdead_0000 + slot).to_le_bytes());
+            if present {
+                Chunk {
+                    id: 0x25,
+                    data: b"authored".to_vec(),
+                }
+                .write(&mut data)
+                .unwrap();
+            }
+        }
+        let used = data.len();
+        data.extend([0xa5; 4]);
+        let mut reader = Cursor::new(data.as_slice());
+        let arr = BParamArrayBParFX8::read_snapshot(&mut reader, 8).unwrap();
+        assert_eq!(reader.position(), used as u64);
+        assert_eq!(arr.len(), 1);
+        assert!(arr.items[3].is_some());
+        assert_eq!(
+            arr.slot_words,
+            (0..8u32).map(|slot| 0xdead_0000 + slot).collect::<Vec<_>>()
+        );
+
+        // All-empty v11 snapshot arrays still consume one u32 word per slot.
+        let mut empty = vec![0, 0x11, 0];
+        empty.resize(3 + 8 * 5, 0);
+        let mut reader = Cursor::new(empty.as_slice());
+        assert_eq!(
+            BParamArrayBParFX8::read_snapshot(&mut reader, 8)
+                .unwrap()
+                .len(),
+            0
+        );
+        assert_eq!(reader.position(), empty.len() as u64);
     }
 }
