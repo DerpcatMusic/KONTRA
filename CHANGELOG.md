@@ -17,6 +17,14 @@ How a change gets from a pull request into the notes:
 [CONTRIBUTING.md](CONTRIBUTING.md#pull-requests-commits-and-releases).
 The hand-written notes of the 0.3 series (the previous engine) live in git history (`docs/history/CHANGELOG-0.3.md`).
 
+## 1.5.1 (2026-12-30)
+
+- improvement: Streamlined Settings with top tabs, aligned preference rows, a single Library scroll view, About/Diagnostics links, clickable wordmark, and automatic theme contrast.
+- fix: Keep the editor aligned with the host window at fractional display scales.
+- fix: Fix UVI VoiceModulator per-voice stepping and consistent script array out-of-bounds reporting.
+- fix: Keep Editor structure tree group names legible on compact windows while preserving full-width mapping canvas spacing.
+- fix: Fixed root Samples drive scans, linked script loading, Time Machine Pro loops, quiet-gap release cutoffs, runtime group reload, KSP parity edge cases, and UVI script bypass.
+
 ## 1.5.0 (2026-12-28)
 
 - feat: Redesigned the KONTRA interface around a single active part and three dedicated workspaces (Perform, Edit, and Mix) with a compact Parts rail, unified single-flow browser with explicit Add/Replace/Recall targets, streamlined 4-tool editor (Map, Sound, Mod, Script) with a resizable and expandable sample editor, live Perform macros on initial load, wired Duplicate/Velocity/MIDI Thru/Articulation controls, unified Health diagnostics, and cleaner visual hierarchy across native chrome and instrument views.
