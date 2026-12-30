@@ -236,6 +236,76 @@ fn out_of_range_and_divide_by_zero_are_counted_not_fatal() {
 }
 
 #[test]
+fn fused_oob_reports_same_pc_as_plain_code() {
+    let cases: [(&str, Vec<Op>, u32); 4] = [
+        (
+            "StoreAtSrc",
+            vec![
+                Op::Int(7),
+                Op::Int(9),
+                Op::StoreAt { base: 0, len: 3 },
+                Op::Exit,
+            ],
+            2,
+        ),
+        (
+            "LoadAtCell",
+            vec![
+                Op::Int(7),
+                Op::Store(4),
+                Op::Load(4),
+                Op::LoadAt { base: 0, len: 3 },
+                Op::Pop,
+                Op::Exit,
+            ],
+            3,
+        ),
+        (
+            "LoadAtBin",
+            vec![
+                Op::Int(5),
+                Op::Int(2),
+                Op::IAdd,
+                Op::LoadAt { base: 0, len: 3 },
+                Op::Pop,
+                Op::Exit,
+            ],
+            3,
+        ),
+        (
+            "LoadAtTop",
+            vec![
+                Op::Int(5),
+                Op::Int(2),
+                Op::IMul,
+                Op::Int(1),
+                Op::IAdd,
+                Op::LoadAt { base: 0, len: 3 },
+                Op::Pop,
+                Op::Exit,
+            ],
+            5,
+        ),
+    ];
+    for (name, code, expected_pc) in cases {
+        let plain = program(code.clone());
+        let fused = program(kontra_vm::fuse(&code));
+        let (vm_plain, _) = run(&plain, &mut Host::default());
+        let (vm_fused, _) = run(&fused, &mut Host::default());
+        assert_eq!(
+            vm_plain.faults().first_out_of_range_pc,
+            Some(expected_pc),
+            "{name}: plain pc"
+        );
+        assert_eq!(
+            vm_fused.faults(),
+            vm_plain.faults(),
+            "{name}: fused faults must match plain"
+        );
+    }
+}
+
+#[test]
 fn calls_return_and_exit_ends_from_any_depth() {
     let p = program(vec![
         Op::Call(4),

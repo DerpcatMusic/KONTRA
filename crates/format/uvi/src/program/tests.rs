@@ -3538,11 +3538,13 @@ fn feedback_machine_per_voice_fx_connection_mode_modulators_and_extra_fx_work() 
             .iter()
             .any(|m| m.route.source == ir::Source::Random { bipolar: false })
     );
-    assert!(
-        out.diagnostics
-            .iter()
-            .any(|d| d.feature == "VoiceModulator requires a deterministic voice index")
-    );
+    assert!(g.mods.iter().any(|m| {
+        m.route.source
+            == ir::Source::VoiceStep {
+                steps: 8,
+                legato: false,
+            }
+    }));
 }
 
 #[test]
@@ -4435,17 +4437,14 @@ fn w11_ignored_rs_honestly_reports_unread_attrs_and_accepts_wired_attrs() {
     let doc = roxmltree::Document::parse(xml).unwrap();
     let out = translate(doc.root_element(), "Presets", &Stub, &|_| Vec::new()).unwrap();
     let feats: Vec<&str> = out.diagnostics.iter().map(|d| d.feature.as_str()).collect();
-    for expected in [
-        "ignored VoiceModulator.NumSteps",
-        "ignored Drunk.TriggerMode",
-        "ignored MultiEnvelope.Smooth",
-    ] {
+    for expected in ["ignored Drunk.TriggerMode", "ignored MultiEnvelope.Smooth"] {
         assert!(
             feats.contains(&expected),
             "expected honest diagnostic {expected:?}, got {feats:?}"
         );
     }
     for forbidden in [
+        "ignored VoiceModulator.NumSteps",
         "ignored SamplePlayer.InterpolationMode",
         "ignored SamplePlayer.SampleStartMillisecond",
         "ignored Point.Sustain",
@@ -4519,4 +4518,97 @@ fn sample_player_interpolation_prefers_the_enabled_slot() {
         "per-slot overrides should resolve mixed keygroups without diagnostics: {:?}",
         out.diagnostics
     );
+}
+
+#[test]
+fn voice_modulator_routes_steps_legato_and_honors_bypass() {
+    let build = |bypass: u8, legato: u8| {
+        let xml = format!(
+            r#"<Program Gain="1">
+              <Modulators><VoiceModulator Name="VM1" Bypass="{bypass}" Legato="{legato}" NumSteps="4"/></Modulators>
+              <Layers><Layer Gain="1"><Keygroups><Keygroup>
+                <Oscillators><SamplePlayer Bypass="0" SamplePath="./a.wav">
+                  <Connections><SignalConnection Ratio="7" Source="$Program/VM1" Destination="Pitch" ConnectionMode="0" Bypass="0" Inverted="0"/></Connections>
+                </SamplePlayer></Oscillators>
+              </Keygroup></Keygroups></Layer></Layers>
+            </Program>"#
+        );
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        translate(doc.root_element(), "Presets", &Stub, &|_| Vec::new()).unwrap()
+    };
+
+    let active = build(0, 1);
+    assert!(
+        active.groups[0].mods.iter().any(|m| {
+            !m.bypass
+                && m.route.source
+                    == ir::Source::VoiceStep {
+                        steps: 4,
+                        legato: true,
+                    }
+                && m.route.target == ir::ParamAddr::Pitch
+                && (m.route.span - 7.0).abs() < 1e-6
+        }),
+        "active VoiceModulator must emit a VoiceStep pitch route: {:?}",
+        active.groups[0].mods
+    );
+
+    let bypassed = build(1, 0);
+    assert!(
+        !bypassed.groups[0]
+            .mods
+            .iter()
+            .any(|m| matches!(m.route.source, ir::Source::VoiceStep { .. })),
+        "bypassed VoiceModulator must not emit an active VoiceStep route: {:?}",
+        bypassed.groups[0].mods
+    );
+    assert!(
+        !bypassed
+            .diagnostics
+            .iter()
+            .any(|d| d.impact != ir::Impact::Latent),
+        "bypassed VoiceModulator should only emit latent diagnostics: {:?}",
+        bypassed.diagnostics
+    );
+}
+
+#[test]
+fn bypassed_amp_envelope_is_excluded_from_keygroup_gain() {
+    let bypassed_only = r#"<Program Gain="1">
+      <Modulators>
+        <DAHDSR Name="Env1" Bypass="1" AttackTime="0.5" DecayTime="0.2" SustainLevel="0.2" ReleaseTime="0.8"/>
+      </Modulators>
+      <Layers><Layer Gain="1"><Keygroups><Keygroup>
+        <Connections>
+          <SignalConnection Ratio="1" Source="$Program/Env1" Destination="Gain" ConnectionMode="0" Bypass="0" Inverted="0"/>
+        </Connections>
+        <Oscillators><SamplePlayer Bypass="0" SamplePath="./a.wav"/></Oscillators>
+      </Keygroup></Keygroups></Layer></Layers>
+    </Program>"#;
+    let doc = roxmltree::Document::parse(bypassed_only).unwrap();
+    let out = translate(doc.root_element(), "Presets", &Stub, &|_| Vec::new()).unwrap();
+    assert_eq!(
+        out.groups[0].envelope,
+        ir::Envelope::GATE,
+        "bypassed DAHDSR feeding Gain must be excluded and fall back to GATE"
+    );
+
+    let bypassed_then_active = r#"<Program Gain="1">
+      <Modulators>
+        <DAHDSR Name="Env1" Bypass="1" AttackTime="0.5" DecayTime="0.2" SustainLevel="0.2" ReleaseTime="0.8"/>
+        <DAHDSR Name="Env2" Bypass="0" AttackTime="0.12" DecayTime="0.25" SustainLevel="0.6" ReleaseTime="0.34"/>
+      </Modulators>
+      <Layers><Layer Gain="1"><Keygroups><Keygroup>
+        <Connections>
+          <SignalConnection Ratio="1" Source="$Program/Env1" Destination="Gain" ConnectionMode="0" Bypass="0" Inverted="0"/>
+          <SignalConnection Ratio="1" Source="$Program/Env2" Destination="Gain" ConnectionMode="0" Bypass="0" Inverted="0"/>
+        </Connections>
+        <Oscillators><SamplePlayer Bypass="0" SamplePath="./a.wav"/></Oscillators>
+      </Keygroup></Keygroups></Layer></Layers>
+    </Program>"#;
+    let doc2 = roxmltree::Document::parse(bypassed_then_active).unwrap();
+    let out2 = translate(doc2.root_element(), "Presets", &Stub, &|_| Vec::new()).unwrap();
+    assert!((out2.groups[0].envelope.attack - 0.12).abs() < 1e-4);
+    assert!((out2.groups[0].envelope.release - 0.34).abs() < 1e-4);
+    assert!((out2.groups[0].envelope.sustain - 0.6).abs() < 1e-4);
 }

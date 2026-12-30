@@ -566,6 +566,29 @@ impl Engine {
         self.script_mod(index) as f32 / 1_000_000.0
     }
 
+    fn dispatch_array_file(
+        &mut self,
+        name: Text,
+        at: (u32, u32),
+        kind: i64,
+        save: bool,
+        cells: (&mut [i64], &mut [Text]),
+    ) -> i32 {
+        let slot = self.running.slot;
+        let request = self
+            .script()
+            .map(|s| s.file_request(slot, name, at, kind, save));
+        if let Some(request) = request.filter(|_| save || !self.building) {
+            self.request_file(request)
+        } else {
+            let loaded = self
+                .script()
+                .zip(request)
+                .is_some_and(|(s, r)| s.load(&r, cells));
+            self.start_async(Exit::from(loaded))
+        }
+    }
+
     fn random(&mut self, low: i32, high: i32) -> i32 {
         let (low, high) = (low.min(high), low.max(high));
         let span = (i64::from(high) - i64::from(low) + 1) as u64;
@@ -1600,11 +1623,11 @@ impl Engine {
             action @ (Action::LoadArray | Action::SaveArray) if int(2) == 1 => {
                 // Mode 1: direct NKI / Data folder load/save using the array's own name (`<name>.nka`).
                 let save = action == Action::SaveArray;
-                let (slot, at) = (self.running.slot, (int(0) as u32, int(1) as u32));
+                let at = (int(0) as u32, int(1) as u32);
                 let kind = i64::from(int(3));
                 let is_text = kind == 2;
-                let script = self.script();
-                let name = script
+                let name = self
+                    .script()
                     .and_then(|s| {
                         s.arrays
                             .iter()
@@ -1620,14 +1643,7 @@ impl Engine {
                         t
                     })
                     .unwrap_or(Text::EMPTY);
-                let request = script.map(|s| s.file_request(slot, name, at, kind, save));
-                if let Some(request) = request.filter(|_| save || !self.building) {
-                    self.request_file(request)
-                } else {
-                    let cells = (call.cells, call.text_cells);
-                    let loaded = script.zip(request).is_some_and(|(s, r)| s.load(&r, cells));
-                    self.start_async(Exit::from(loaded))
-                }
+                self.dispatch_array_file(name, at, kind, save, (call.cells, call.text_cells))
             },
             Action::LoadArray | Action::SaveArray if int(2) < 1 => {
                 self.start_async(Exit::Failed)
@@ -1646,16 +1662,7 @@ impl Engine {
             action @ (Action::LoadArrayStr | Action::SaveArrayStr) => {
                 let (at, kind) = ((int(0) as u32, int(1) as u32), i64::from(int(2)));
                 let save = action == Action::SaveArrayStr;
-                let slot = self.running.slot;
-                let script = self.script();
-                let request = script.map(|s| s.file_request(slot, text0(), at, kind, save));
-                if let Some(request) = request.filter(|_| save || !self.building) {
-                    self.request_file(request)
-                } else {
-                    let cells = (call.cells, call.text_cells);
-                    let loaded = script.zip(request).is_some_and(|(s, r)| s.load(&r, cells));
-                    self.start_async(Exit::from(loaded))
-                }
+                self.dispatch_array_file(text0(), at, kind, save, (call.cells, call.text_cells))
             },
             Action::PickFile => {
                 let request = FileRequest {

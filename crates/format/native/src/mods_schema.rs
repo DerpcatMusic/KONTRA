@@ -125,6 +125,11 @@ pub enum SourceSpec {
     EnvelopeFollower {
         index: u8,
     },
+    VoiceStep {
+        steps: u8,
+        #[serde(default)]
+        legato: bool,
+    },
 }
 
 pub(crate) const fn map_source(v: SourceSpec) -> ir::Source {
@@ -152,6 +157,7 @@ pub(crate) const fn map_source(v: SourceSpec) -> ir::Source {
         SourceSpec::Random { bipolar } => ir::Source::Random { bipolar },
         SourceSpec::ZoneEnvelope { slot } => ir::Source::ZoneEnvelope(slot),
         SourceSpec::EnvelopeFollower { index } => ir::Source::EnvelopeFollower(index),
+        SourceSpec::VoiceStep { steps, legato } => ir::Source::VoiceStep { steps, legato },
     }
 }
 
@@ -182,6 +188,7 @@ pub(crate) const fn unmap_source(v: ir::Source) -> SourceSpec {
         ir::Source::Random { bipolar } => SourceSpec::Random { bipolar },
         ir::Source::ZoneEnvelope(slot) => SourceSpec::ZoneEnvelope { slot },
         ir::Source::EnvelopeFollower(index) => SourceSpec::EnvelopeFollower { index },
+        ir::Source::VoiceStep { steps, legato } => SourceSpec::VoiceStep { steps, legato },
     }
 }
 

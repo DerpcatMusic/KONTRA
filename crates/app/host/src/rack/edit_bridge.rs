@@ -731,6 +731,7 @@ fn format_mod_source(src: &ir::Source) -> String {
         ir::Source::Envelope(0) => "Amp Env".to_owned(),
         ir::Source::Envelope(n) => format!("Envelope {}", n + 1),
         ir::Source::Random { .. } => "Random".to_owned(),
+        ir::Source::VoiceStep { .. } => "Voice Step".to_owned(),
         ir::Source::Script(n) => format!("Script Mod {}", n + 1),
         ir::Source::Shaped(n) => format!("Mod Shaper {}", n + 1),
         ir::Source::Blend(n) => format!("Macro Blend {}", n + 1),

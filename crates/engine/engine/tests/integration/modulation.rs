@@ -3932,4 +3932,70 @@ mod advanced_modulators {
             "LfoParam::Division must modulate ir::Rate::Steps speed: base={base_crossings}, mod={mod_crossings}"
         );
     }
+
+    #[test]
+    fn voice_step_cycles_deterministically_and_respects_legato_reset() {
+        let sample = super::sine_sample(0, 440.0, 0.7, 24_000);
+        let build = |legato: bool| {
+            let group = ir::Group {
+                mods: vec![ir::Mod {
+                    name: "VM".into(),
+                    slot: 0,
+                    target: 0,
+                    bypass: false,
+                    route: ir::ModRoute::new(
+                        ir::Source::VoiceStep { steps: 3, legato },
+                        ir::ParamAddr::Pitch,
+                        1.0,
+                    )
+                    .span(6.0),
+                }],
+                zones: vec![zone_for(0, 0..=127, 60, 24_000)],
+                ..ir::Group::DEFAULT
+            };
+            let inst = ir::Instrument {
+                samples: vec![sample.ir.clone()],
+                groups: vec![group],
+                ..ir::Instrument::DEFAULT
+            };
+            build_engine(&inst, std::slice::from_ref(&sample.source))
+        };
+        let render_one = |eng: &mut kontra_engine::Engine| -> Vec<[f32; 2]> {
+            let mut out = vec![[0.0f32; 2]; 2048];
+            eng.process(&mut out[..1024], &[note_on(0, 0, 60, 1.0)]);
+            eng.process(&mut out[1024..], &[note_off(0, 0, 60)]);
+            // Drain release tail completely so no voice remains held.
+            let mut tail = vec![[0.0f32; 2]; 4096];
+            for _ in 0..4 {
+                eng.process(&mut tail, &[]);
+            }
+            out[..1024].to_vec()
+        };
+        let rms_diff = |a: &[[f32; 2]], b: &[[f32; 2]]| -> f32 {
+            let s: f32 = a.iter().zip(b).map(|(x, y)| (x[0] - y[0]).powi(2)).sum();
+            (s / a.len() as f32).sqrt()
+        };
+
+        // Non-legato: steps 0, 1, 2 differ; step 3 wraps back to step 0 identically.
+        let (mut eng, _store) = build(false);
+        let n0 = render_one(&mut eng);
+        let n1 = render_one(&mut eng);
+        let n2 = render_one(&mut eng);
+        let n3 = render_one(&mut eng);
+        assert!(rms_diff(&n0, &n1) > 0.1, "step 0 and step 1 must differ");
+        assert!(rms_diff(&n1, &n2) > 0.1, "step 1 and step 2 must differ");
+        assert!(
+            rms_diff(&n0, &n3) < 1e-4,
+            "step 3 must wrap back to step 0 deterministically"
+        );
+
+        // Legato: released notes reset to step 0, so separated notes produce identical pitch.
+        let (mut leg_eng, _store2) = build(true);
+        let l0 = render_one(&mut leg_eng);
+        let l1 = render_one(&mut leg_eng);
+        assert!(
+            rms_diff(&l0, &l1) < 1e-4,
+            "legato VoiceStep must reset to step 0 after release"
+        );
+    }
 }

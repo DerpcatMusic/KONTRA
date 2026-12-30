@@ -2418,8 +2418,8 @@ end on
         plan.scripts = vec![compile_plan(src)];
         let mut eng = Engine::new(Arc::new(plan), store.client(), RATE);
 
-        // The ordered D Major list starts with C#, D, E, F#.
-        assert_eq!(eng.last_message(), "3:4:6");
+        // Both get_scale(1) and get_scale(-1) return root-relative intervals [0,2,4,5,7,9,11], then -1.
+        assert_eq!(eng.last_message(), "3:4:5");
         assert!(eng.note_in_global_scale(62));
         assert!(!eng.note_in_global_scale(63));
         assert!(eng.extras().exposed_controls);

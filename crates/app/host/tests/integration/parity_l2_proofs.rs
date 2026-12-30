@@ -1249,8 +1249,10 @@ mod uvi_falcon_osc_mod_fx {
         );
 
         // 5. VoiceModulator: per-voice random pitch offset across successive notes
-        let vm_xml = r#"<UVI4><Program Gain="1">
-          <Modulators><VoiceModulator Name="VM1" Bypass="0" Legato="0" NumSteps="4"/></Modulators>
+        let vm_xml = |bypass: u8| {
+            format!(
+                r#"<UVI4><Program Gain="1">
+          <Modulators><VoiceModulator Name="VM1" Bypass="{bypass}" Legato="0" NumSteps="4"/></Modulators>
           <Layers><Layer Gain="1" Pan="0"><Keygroups>
             <Keygroup LowKey="0" HighKey="127">
               <Oscillators><SamplePlayer Bypass="0" BaseNote="60" SamplePath="./sine.wav">
@@ -1258,12 +1260,20 @@ mod uvi_falcon_osc_mod_fx {
               </SamplePlayer></Oscillators>
             </Keygroup>
           </Keygroups></Layer></Layers>
-        </Program></UVI4>"#;
-        let (mut rvm, mut avm) = load_uvip_rack(dir.path(), vm_xml);
+        </Program></UVI4>"#
+            )
+        };
+        let (mut rvm, mut avm) = load_uvip_rack(dir.path(), &vm_xml(0));
         let vm1 = render_stereo_held(&mut rvm, &mut avm, 60, 127, 16);
         assert!(
             diff_rms_stereo(&dry[512..3584], &vm1[512..3584]) > 0.05,
             "VoiceModulator must offset voice pitch vs unmodulated"
+        );
+        let (mut rvm_off, mut avm_off) = load_uvip_rack(dir.path(), &vm_xml(1));
+        let vm_off = render_stereo_held(&mut rvm_off, &mut avm_off, 60, 127, 16);
+        assert!(
+            diff_rms_stereo(&dry[512..3584], &vm_off[512..3584]) < 1e-6,
+            "bypassed VoiceModulator must produce zero pitch offset vs unmodulated"
         );
     }
 

@@ -137,6 +137,23 @@ fn children<'a, 'input>(
 }
 
 impl<L: Library> Translator<'_, '_, L> {
+    fn collect_send_buses<'a>(
+        &mut self,
+        owner: Node<'a, '_>,
+        aux_names: &HashSet<&str>,
+        send_buses: &mut std::collections::HashMap<roxmltree::NodeId, usize>,
+    ) {
+        for send in children(owner, "BusRouters", "BusRouter") {
+            let target = send
+                .attribute("Destination")
+                .and_then(|d| d.rsplit('/').next())
+                .unwrap_or_default();
+            if aux_names.contains(target) {
+                send_buses.insert(send.id(), self.push(send));
+            }
+        }
+    }
+
     /// Every bus, the program's inserts, and each layer's and aux's strips.
     pub(super) fn buses(&mut self) -> Result<(), String> {
         let program = self.program;
@@ -165,15 +182,7 @@ impl<L: Library> Translator<'_, '_, L> {
         let mut send_buses = std::collections::HashMap::new();
         if scripted {
             for &layer in &layers {
-                for send in children(layer, "BusRouters", "BusRouter") {
-                    let target = send
-                        .attribute("Destination")
-                        .and_then(|d| d.rsplit('/').next())
-                        .unwrap_or_default();
-                    if aux_names.contains(target) {
-                        send_buses.insert(send.id(), self.push(send));
-                    }
-                }
+                self.collect_send_buses(layer, &aux_names, &mut send_buses);
             }
         }
         let prog_inserts: Vec<Node> = children(program, "Inserts", "").collect();
@@ -195,15 +204,7 @@ impl<L: Library> Translator<'_, '_, L> {
                 let end = self.lay(aux, entry)?;
                 self.strip(aux, end)?;
                 if scripted {
-                    for send in children(aux, "BusRouters", "BusRouter") {
-                        let target = send
-                            .attribute("Destination")
-                            .and_then(|d| d.rsplit('/').next())
-                            .unwrap_or_default();
-                        if aux_names.contains(target) {
-                            send_buses.insert(send.id(), self.push(send));
-                        }
-                    }
+                    self.collect_send_buses(aux, &aux_names, &mut send_buses);
                 }
                 pre_ends.push(end);
             }
@@ -228,15 +229,7 @@ impl<L: Library> Translator<'_, '_, L> {
                 let end = self.lay(aux, entry)?;
                 self.strip(aux, end)?;
                 if scripted {
-                    for send in children(aux, "BusRouters", "BusRouter") {
-                        let target = send
-                            .attribute("Destination")
-                            .and_then(|d| d.rsplit('/').next())
-                            .unwrap_or_default();
-                        if aux_names.contains(target) {
-                            send_buses.insert(send.id(), self.push(send));
-                        }
-                    }
+                    self.collect_send_buses(aux, &aux_names, &mut send_buses);
                 }
             }
             self.out.inserts = Vec::new();
@@ -247,15 +240,7 @@ impl<L: Library> Translator<'_, '_, L> {
                 let end = self.lay(aux, entry)?;
                 self.strip(aux, end)?;
                 if scripted {
-                    for send in children(aux, "BusRouters", "BusRouter") {
-                        let target = send
-                            .attribute("Destination")
-                            .and_then(|d| d.rsplit('/').next())
-                            .unwrap_or_default();
-                        if aux_names.contains(target) {
-                            send_buses.insert(send.id(), self.push(send));
-                        }
-                    }
+                    self.collect_send_buses(aux, &aux_names, &mut send_buses);
                 }
             }
             self.out.inserts = Vec::new();

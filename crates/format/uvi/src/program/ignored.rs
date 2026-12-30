@@ -98,7 +98,7 @@ StdRandom: Bipolar Bypass Depth Rate
 InterpolationRandom: Bipolar Bypass Depth Rate
 DataEnvelope: Bypass Depth LoopEnd LoopMode LoopStart Speed SustainIndex SustainPoint
 MultiEnvelope: Bipolar Bypass LoopEnd LoopMode LoopStart Speed SustainIndex SustainPoint
-VoiceModulator: Bypass
+VoiceModulator: Bypass Legato NumSteps
 ConstantModulation: Bipolar Bypass Style Value
 ScriptEventModulation: Bipolar Bypass EventId Name
 SignalConnection: Bypass ConnectionMode Destination Inverted Mapper Ratio Source

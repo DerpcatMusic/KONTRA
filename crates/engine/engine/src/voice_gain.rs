@@ -1143,6 +1143,15 @@ impl Engine {
             ir::Source::EnvelopeFollower(idx) => {
                 Some(age.followers.get(usize::from(idx)).copied().unwrap_or(0.0))
             }
+            ir::Source::VoiceStep { steps, legato } => {
+                let n = u32::from(steps.max(1));
+                let ord = if legato {
+                    note.legato_ordinal
+                } else {
+                    note.voice_ordinal
+                };
+                Some((ord % n + 1) as f32 / n as f32)
+            }
         }
     }
 
@@ -1687,22 +1696,22 @@ impl Engine {
         zone.crossfades.iter().any(|x| x.control == Control::Cc(cc))
     }
 
+    fn zone_cc_masks(&self, zone: &Zone) -> (u128, u128) {
+        let gi = zone.group as usize;
+        let Some(g) = self.groups.get(gi) else {
+            return (0, 0);
+        };
+        match self.group_mod_index(gi, g) {
+            Some(idx) => (idx.cc_follows, idx.cc_pitch_follows),
+            None => group_cc_masks(g),
+        }
+    }
+
     pub(crate) fn follows_any_cc(&self, zone: &Zone, cc_mask: u128) -> bool {
-        if zone.crossfades.iter().any(|x| match x.control {
+        zone.crossfades.iter().any(|x| match x.control {
             Control::Cc(cc) if cc < 128 => (cc_mask >> cc) & 1 != 0,
             _ => false,
-        }) {
-            return true;
-        }
-        let group_idx = zone.group as usize;
-        let Some(g) = self.groups.get(group_idx) else {
-            return false;
-        };
-        let mask = match self.group_mod_index(group_idx, g) {
-            Some(idx) => idx.cc_follows,
-            None => group_cc_masks(g).0,
-        };
-        (mask & cc_mask) != 0
+        }) || (self.zone_cc_masks(zone).0 & cc_mask) != 0
     }
 
     pub(crate) fn pitch_follows(&self, zone: &Zone, cc: u8) -> bool {
@@ -1710,15 +1719,7 @@ impl Engine {
     }
 
     pub(crate) fn pitch_follows_any_cc(&self, zone: &Zone, cc_mask: u128) -> bool {
-        let group_idx = zone.group as usize;
-        let Some(g) = self.groups.get(group_idx) else {
-            return false;
-        };
-        let mask = match self.group_mod_index(group_idx, g) {
-            Some(idx) => idx.cc_pitch_follows,
-            None => group_cc_masks(g).1,
-        };
-        (mask & cc_mask) != 0
+        (self.zone_cc_masks(zone).1 & cc_mask) != 0
     }
 
     pub(crate) fn source_mod_deltas(

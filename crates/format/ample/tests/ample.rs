@@ -332,7 +332,7 @@ fn installed_ample_corpus_loads_validates_and_streams_pcm() -> TestResult {
     let mut notes = Notes::default();
     let mut cx = LoadCx::new(&mut notes, &opts);
     let dropped = Ample.load(
-        &EntryRef::new(&corpus_root.join("AMH_Library/AMHBg_DBConfig.cf")),
+        &EntryRef::new(corpus_root.join("AMH_Library/AMHBg_DBConfig.cf")),
         &mut cx,
     )?;
     assert!(dropped.groups.iter().any(|g| g.name.contains(":Sus9")

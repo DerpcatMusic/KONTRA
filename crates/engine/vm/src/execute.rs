@@ -152,23 +152,23 @@ pub(crate) fn execute(
         }};
     }
     macro_rules! load_at {
-        ($base:expr, $len:expr, $idx:expr) => {{
+        ($base:expr, $len:expr, $idx:expr, $fault_pc:expr) => {{
             let i: i32 = $idx;
             match element($base, $len, i) {
                 Some(at) => push!(cells.get(at).copied().unwrap_or(0)),
                 None => {
-                    record_oob(faults, pc - 1, $base, false, i);
+                    record_oob(faults, $fault_pc, $base, false, i);
                     push!(0);
                 }
             }
         }};
     }
     macro_rules! store_at {
-        ($base:expr, $len:expr, $idx:expr, $val:expr) => {{
+        ($base:expr, $len:expr, $idx:expr, $val:expr, $fault_pc:expr) => {{
             let (i, v): (i32, i64) = ($idx, $val);
             match element($base, $len, i).and_then(|at| cells.get_mut(at)) {
                 Some(cell) => *cell = v,
-                None => record_oob(faults, pc - 1, $base, false, i),
+                None => record_oob(faults, $fault_pc, $base, false, i),
             }
         }};
     }
@@ -270,7 +270,7 @@ pub(crate) fn execute(
             }
             Op::StoreAt { base, len } => {
                 let v = pop!();
-                store_at!(base, len, pop_int!(), v);
+                store_at!(base, len, pop_int!(), v, pc - 1);
             }
             Op::LoadPoly(n) => push!(poly.get(usize::from(n)).copied().unwrap_or(0)),
             Op::StorePoly(n) => {
@@ -441,7 +441,7 @@ pub(crate) fn execute(
                 pc += 1;
             }
             Op::LoadAtCell { base, len, i } => {
-                load_at!(base, len, src!(Src::Cell(i)));
+                load_at!(base, len, src!(Src::Cell(i)), pc);
                 pc += 1;
             }
             Op::LoadAtBin {
@@ -451,7 +451,7 @@ pub(crate) fn execute(
                 a,
                 b,
             } => {
-                load_at!(base, len, bin.apply(src!(a), src!(b)));
+                load_at!(base, len, bin.apply(src!(a), src!(b)), pc + 2);
                 pc += 3;
             }
             Op::LoadAtTop { base, len, bin, b } => {
@@ -462,7 +462,7 @@ pub(crate) fn execute(
                 tos = match element(base, len, idx) {
                     Some(at) => cells.get(at).copied().unwrap_or(0),
                     None => {
-                        record_oob(faults, pc - 1, base, false, idx);
+                        record_oob(faults, pc + 1, base, false, idx);
                         0
                     }
                 };
@@ -519,7 +519,7 @@ pub(crate) fn execute(
             }
             Op::StoreAtSrc { base, len, v } => {
                 let v = slot!(v);
-                store_at!(base, len, pop_int!(), v);
+                store_at!(base, len, pop_int!(), v, pc);
                 pc += 1;
             }
             Op::Wait => {

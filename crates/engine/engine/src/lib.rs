@@ -555,6 +555,9 @@ pub struct Engine {
     pending_multi_pars: Vec<(u8, EnginePar, i32, i32, i32, i32)>,
     /// Consolidated auxiliary state (group start criteria, aux levels, control bindings, flags).
     pub(crate) extras: kontra_behaviour::ScriptExtras,
+    /// Monotonic and legato voice step counters for deterministic `Source::VoiceStep`.
+    pub(crate) voice_ordinal: u32,
+    pub(crate) legato_ordinal: u32,
 }
 
 impl Engine {
@@ -1127,6 +1130,8 @@ impl Engine {
             dispatch_ns: None,
             global_key: 0,
             global_scale: 0,
+            voice_ordinal: 0,
+            legato_ordinal: 0,
             async_subs: Vec::with_capacity(16),
             group_voice_group: vec![None; groups].into(),
             script_channels,

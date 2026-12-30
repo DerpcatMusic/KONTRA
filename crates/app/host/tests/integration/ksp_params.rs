@@ -9,7 +9,7 @@
 
 use crate::support;
 
-mod ksp_params {
+mod suite {
     use std::sync::Arc;
 
     use kontra_engine::{Engine, Event, Plan, Region, SampleTime, Timed, Zone};

@@ -106,22 +106,32 @@ fn victim(
 }
 
 impl Engine {
-    pub(crate) fn admit(&mut self, note: Note) -> Option<NoteRef> {
-        if let Some(r) = self.notes.insert(note) {
-            return Some(r);
-        }
-        let playing = self
-            .voices
-            .iter()
-            .filter(|s| s.voice.is_active() && !s.voice.is_ending())
-            .filter_map(|s| s.note);
-        let victim = victim(&self.notes, playing, &mut self.admission)?;
-        let fade = self.fade_frames();
-        self.steal_where(fade, |s| s.note == Some(victim));
-        if let Some(n) = self.notes.remove(victim) {
-            self.ended.push(n.host);
-        }
-        self.notes.insert(note)
+    pub(crate) fn admit(&mut self, mut note: Note) -> Option<NoteRef> {
+        let any_held = self.notes.any(|n| !n.is_up() && !n.ignored);
+        let next_legato = if any_held {
+            self.legato_ordinal.wrapping_add(1)
+        } else {
+            0
+        };
+        note.voice_ordinal = self.voice_ordinal;
+        note.legato_ordinal = next_legato;
+        let inserted = self.notes.insert(note).or_else(|| {
+            let playing = self
+                .voices
+                .iter()
+                .filter(|s| s.voice.is_active() && !s.voice.is_ending())
+                .filter_map(|s| s.note);
+            let victim = victim(&self.notes, playing, &mut self.admission)?;
+            let fade = self.fade_frames();
+            self.steal_where(fade, |s| s.note == Some(victim));
+            if let Some(n) = self.notes.remove(victim) {
+                self.ended.push(n.host);
+            }
+            self.notes.insert(note)
+        })?;
+        self.voice_ordinal = self.voice_ordinal.wrapping_add(1);
+        self.legato_ordinal = next_legato;
+        Some(inserted)
     }
 
     #[must_use]
@@ -426,5 +436,60 @@ mod tests {
                 .map(|(r, _)| r);
             assert_eq!(victim(&notes, playing.into_iter(), &mut marks), expected);
         }
+    }
+
+    #[test]
+    fn voice_step_ordinals_do_not_advance_on_refused_admission()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+
+        let store = kontra_stream::Store::new(kontra_stream::StoreConfig::DEFAULT)?;
+        let mut plan = crate::Plan::new(Vec::new(), 4);
+        plan.notes = 0;
+        let mut zero_cap = Engine::new(Arc::new(plan), store.client(), 48_000);
+        let host = crate::HostNote {
+            port: 0,
+            channel: 0,
+            key: 60,
+            id: -1,
+            clap: true,
+        };
+        let note = Note::new(host, 1.0, 0.0, crate::SampleTime(0), Default::default());
+        assert!(zero_cap.admit(note).is_none());
+        assert_eq!((zero_cap.voice_ordinal, zero_cap.legato_ordinal), (0, 0));
+
+        let mut plan2 = crate::Plan::new(Vec::new(), 4);
+        plan2.notes = 2;
+        let mut eng = Engine::new(Arc::new(plan2), store.client(), 48_000);
+        let r0 = eng.admit(note).expect("first note admitted");
+        assert_eq!(eng.notes.get(r0).unwrap().voice_ordinal, 0);
+        assert_eq!(eng.notes.get(r0).unwrap().legato_ordinal, 0);
+        assert_eq!((eng.voice_ordinal, eng.legato_ordinal), (1, 0));
+
+        let r1 = eng.admit(note).expect("second note admitted");
+        assert_eq!(eng.notes.get(r1).unwrap().voice_ordinal, 1);
+        assert_eq!(eng.notes.get(r1).unwrap().legato_ordinal, 1);
+        assert_eq!((eng.voice_ordinal, eng.legato_ordinal), (2, 1));
+
+        // Mutually-parented live notes make `victim()` return None, refusing admission.
+        eng.notes.get_mut(r0).unwrap().origin = Origin::Child(r1);
+        eng.notes.get_mut(r1).unwrap().origin = Origin::Child(r0);
+        assert!(
+            eng.admit(note).is_none(),
+            "full non-stealable table must refuse"
+        );
+        assert_eq!(
+            (eng.voice_ordinal, eng.legato_ordinal),
+            (2, 1),
+            "refused admission must not advance VoiceStep ordinals"
+        );
+
+        // Once replacement can succeed, the newly admitted note takes the unconsumed step.
+        eng.notes.get_mut(r1).unwrap().origin = Origin::Host;
+        let r2 = eng.admit(note).expect("replacement admission succeeds");
+        assert_eq!(eng.notes.get(r2).unwrap().voice_ordinal, 2);
+        assert_eq!(eng.notes.get(r2).unwrap().legato_ordinal, 2);
+        assert_eq!((eng.voice_ordinal, eng.legato_ordinal), (3, 2));
+        Ok(())
     }
 }

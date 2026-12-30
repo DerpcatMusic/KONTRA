@@ -21,7 +21,8 @@ impl<L: Library> Translator<'_, '_, L> {
                 && c.attribute("Destination") == Some("Gain")
                 && num(*c, "Ratio", 0.0).is_ok_and(|r| r != 0.0)
                 && !flag(*c, "Bypass")
-                && source_node(self.program, *c).is_some_and(is_amp_env)
+                && source_node(self.program, *c)
+                    .is_some_and(|n| is_amp_env(n) && !flag(n, "Bypass"))
         }) else {
             return Ok(None);
         };
@@ -368,6 +369,9 @@ pub(super) fn reach(
         }
         s if s.starts_with('$') => {
             let node = source_node(program, connection)?;
+            if flag(node, "Bypass") {
+                return None;
+            }
             match node.tag_name().name() {
                 "AHD" if sign > 0.0 => Route::timed(Timed::Envelope(ahd(node)?), ratio),
                 "AttackDecayEnv" if sign > 0.0 => {
@@ -448,10 +452,11 @@ pub(super) fn reach(
                         ratio,
                     }
                 }
-                // Source has no per-note voice ordinal or step count. Zone
-                // round robin only selects samples. Leave this connection
-                // uncarried so the report names the missing modulation.
-                "VoiceModulator" => return None,
+                "VoiceModulator" => {
+                    let steps = num(node, "NumSteps", 8.0).ok()?.round().clamp(1.0, 16.0) as u8;
+                    let legato = flag(node, "Legato");
+                    Route::fixed(ir::Source::VoiceStep { steps, legato }, ratio * sign)
+                }
                 "AHD" | "AttackDecayEnv" | "DAHDSR" | "AnalogADSR" | "MultiEnvelope"
                 | "DataEnvelope" | "StepEnvelope" => return None,
                 _ => {

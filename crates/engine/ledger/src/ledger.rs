@@ -153,6 +153,10 @@ pub struct Note {
     /// Seconds the key had been held when the note's zones last started:
     /// the release-trigger counter's input.
     pub held: f32,
+    /// Monotonic per-note voice ordinal assigned on admission.
+    pub voice_ordinal: u32,
+    /// Per-phrase voice ordinal (resets when no note is currently held).
+    pub legato_ordinal: u32,
 }
 
 impl Note {
@@ -204,6 +208,8 @@ impl Note {
             output_index: 0,
             end_epoch: 0,
             held: 0.0,
+            voice_ordinal: 0,
+            legato_ordinal: 0,
         }
     }
 
