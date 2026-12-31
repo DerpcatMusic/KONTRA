@@ -234,32 +234,6 @@ impl Format {
             Self::Ample => "Ample",
         }
     }
-
-    /// Short compact pill tag for unified library rows/cards.
-    #[must_use]
-    pub const fn tag(self) -> &'static str {
-        match self {
-            Self::Kontra => "KTR",
-            Self::Sfz => "SFZ",
-            Self::Sf2 => "SF2",
-            Self::DecentSampler => "DS",
-            Self::Hydrogen => "H2",
-            Self::Samples => "WAV",
-            Self::Kontakt => "NK",
-            Self::Uvi => "UVI",
-            Self::Toontrack => "SD",
-            Self::Ample => "AMP",
-        }
-    }
-
-    /// Compact inline format badge code for Library Folder rows (`NK`, `UVI`, `SFZ`, `AMP`, `TT`, ...).
-    #[must_use]
-    pub const fn folder_tag(self) -> &'static str {
-        match self {
-            Self::Toontrack => "TT",
-            other => other.tag(),
-        }
-    }
 }
 
 /// Counters already transferred by the rack. No per-block logging.
@@ -321,6 +295,8 @@ impl ScriptIssue {
 /// banner, Report tab, multi-slot PerfView selector, and exported diagnostics report.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct PartHealth {
+    /// Resolved source leaf, including the base NKI behind a snapshot.
+    pub source_file: Option<String>,
     /// Detected instrument format label (e.g. `"Kontakt NKI"`, `"UVI"`, `"SFZ"`).
     pub format_label: String,
     /// Total groups in the loaded instrument.
@@ -1795,7 +1771,7 @@ fn header(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App, out: &mut Vec<Action
     }
 
     // Active part switcher `[02 Part ▾]` using stable slot numbers in user display order.
-    let part_picker = (!app.parts.is_empty()).then(|| {
+    let part_picker = (app.parts.len() > 1).then(|| {
         let order = app.view.selection.ordered_indices(&app.parts);
         let active_idx = app.view.selection.active_index(&app.parts);
         let labels: Vec<String> = order
@@ -1898,7 +1874,22 @@ fn header(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App, out: &mut Vec<Action
     const BRAND_NAME: &str = "KONTRA";
     #[cfg(not(feature = "compat"))]
     const BRAND_NAME: &str = "KONTRA Core";
+    #[cfg(not(feature = "compat"))]
     let (brand, brand_hit) = morf_kit_shell::matari::title(ui, t, "about-brand", BRAND_NAME);
+    #[cfg(feature = "compat")]
+    let (brand, brand_hit) = {
+        let word = morf_kit::label(t, BRAND_NAME)
+            .ty(kontra_design::Type::Title)
+            .face(morf_kit::Face::Brand)
+            .el()
+            .pass_through();
+        let button = kontra_design::kit_button(ui, t, "about-brand", "About KONTRA")
+            .content(word)
+            .variant(kontra_design::Variant::Ghost)
+            .inline();
+        let hit = button.clicked();
+        (button.el().fixed(), hit)
+    };
     if brand_hit {
         app.shell.open(ShellModal::About);
     }

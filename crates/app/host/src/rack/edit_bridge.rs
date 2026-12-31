@@ -23,8 +23,8 @@ use kontra_engine::{
 use kontra_protocol::edit::{
     EditOp, EditScope, EditorBandShape, EditorBus, EditorCurveKnot, EditorEffectSlot,
     EditorEnvelope, EditorFilterShape, EditorGroup, EditorLfo, EditorMacro, EditorMacroBinding,
-    EditorModRoute, EditorParam, EditorPass, EditorRack, EditorScriptSlot, EditorShape,
-    EditorSnapshot, EditorTaper, EditorZone, EffectMeterSample, LoopMode,
+    EditorModEnvelope, EditorModRoute, EditorParam, EditorPass, EditorRack, EditorScriptSlot,
+    EditorShape, EditorSnapshot, EditorTaper, EditorZone, EffectMeterSample, LoopMode,
 };
 use kontra_stream::BlobKey;
 
@@ -35,6 +35,8 @@ use crate::edit::{
 
 use super::command::{Command, GroupSwap, ScriptSwap};
 use super::{Mix, Part, Plan, Rack, ScriptState};
+
+const MAX_GROUP_ENVELOPES: usize = 16;
 
 const LFO_WAVE_NAMES: [&str; 10] = [
     "Sine",
@@ -48,6 +50,293 @@ const LFO_WAVE_NAMES: [&str; 10] = [
     "Curve",
     "Smooth Rnd",
 ];
+
+fn ahdsr_ms_to_breakpoints(
+    attack_ms: f32,
+    hold_ms: f32,
+    decay_ms: f32,
+    sustain: f32,
+    release_ms: f32,
+) -> ir::Breakpoints {
+    let clamp_ms = |ms: f32, max: f32| {
+        if ms.is_finite() {
+            ms.clamp(0.0, max)
+        } else {
+            0.0
+        }
+    };
+    let sus = if sustain.is_finite() {
+        sustain.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    ir::Breakpoints {
+        start: 0.0,
+        points: vec![
+            ir::Breakpoint {
+                ms: clamp_ms(attack_ms, 5000.0),
+                level: 1.0,
+                curve: 0.0,
+            },
+            ir::Breakpoint {
+                ms: clamp_ms(hold_ms, 5000.0),
+                level: 1.0,
+                curve: 0.0,
+            },
+            ir::Breakpoint {
+                ms: clamp_ms(decay_ms, 8000.0),
+                level: sus,
+                curve: 0.0,
+            },
+            ir::Breakpoint {
+                ms: clamp_ms(release_ms, 8000.0),
+                level: 0.0,
+                curve: 0.0,
+            },
+        ],
+        sustain: Some(2),
+        loop_from: None,
+        stages: true,
+    }
+}
+
+fn ahdsr_frames_to_breakpoints(env: Ahdsr, rate: u32) -> ir::Breakpoints {
+    let sr = rate.max(1) as f32;
+    let to_ms = |frames: u32| (frames as f32 / sr) * 1000.0;
+    ahdsr_ms_to_breakpoints(
+        to_ms(env.attack),
+        to_ms(env.hold),
+        to_ms(env.decay),
+        env.sustain,
+        to_ms(env.release),
+    )
+}
+
+fn is_editable_ahdsr(bp: &ir::Breakpoints) -> bool {
+    bp.stages && bp.points.len() == 4 && bp.sustain == Some(2) && bp.loop_from.is_none()
+}
+
+fn breakpoints_matches_ahdsr(bp: &ir::Breakpoints, env: Ahdsr, rate: u32) -> bool {
+    if !is_editable_ahdsr(bp) {
+        return false;
+    }
+    let [a, h, d, r] = bp.points.as_slice() else {
+        return false;
+    };
+    let sr = rate.max(1) as f32;
+    let to_ms = |frames: u32| (frames as f32 / sr) * 1000.0;
+    (a.ms - to_ms(env.attack)).abs() <= 1.5
+        && (h.ms - to_ms(env.hold)).abs() <= 1.5
+        && (d.ms - to_ms(env.decay)).abs() <= 1.5
+        && (d.level - env.sustain).abs() <= 2e-3
+        && (r.ms - to_ms(env.release)).abs() <= 1.5
+}
+
+fn breakpoints_to_editor_mod_env(index: usize, bp: &ir::Breakpoints) -> EditorModEnvelope {
+    let editable = is_editable_ahdsr(bp);
+    let kind_label = if editable {
+        "AHDSR".to_owned()
+    } else if bp.loop_from.is_some() {
+        "Looped".to_owned()
+    } else if !bp.stages && bp.sustain.is_none() && bp.points.len() == 2 {
+        "DBD".to_owned()
+    } else if bp.stages && bp.sustain.is_none() {
+        "AHD".to_owned()
+    } else {
+        format!("Flex ({} pts)", bp.points.len())
+    };
+    let envelope = if editable && let [a, h, d, r] = bp.points.as_slice() {
+        EditorEnvelope {
+            attack_ms: a.ms.max(0.0),
+            hold_ms: h.ms.max(0.0),
+            decay_ms: d.ms.max(0.0),
+            sustain: d.level.clamp(0.0, 1.0),
+            release_ms: r.ms.max(0.0),
+        }
+    } else {
+        let attack_ms = bp.points.first().map_or(0.0, |p| p.ms.max(0.0));
+        let hold_ms = bp.points.get(1).map_or(0.0, |p| p.ms.max(0.0));
+        let sustain_idx = bp
+            .sustain
+            .unwrap_or_else(|| bp.points.len().saturating_sub(1));
+        let decay_ms = bp.points.get(sustain_idx).map_or(0.0, |p| p.ms.max(0.0));
+        let sustain = bp
+            .sustain
+            .and_then(|s| bp.points.get(s))
+            .map_or(0.0, |p| p.level.clamp(0.0, 1.0));
+        let release_ms = bp
+            .sustain
+            .and_then(|s| bp.points.get(s + 1))
+            .map_or(0.0, |p| p.ms.max(0.0));
+        EditorEnvelope {
+            attack_ms,
+            hold_ms,
+            decay_ms,
+            sustain,
+            release_ms,
+        }
+    };
+    EditorModEnvelope {
+        index,
+        envelope,
+        editable_ahdsr: editable,
+        kind_label,
+    }
+}
+
+fn shift_bitmask_remove(mask: u32, idx: usize) -> u32 {
+    if idx >= 32 {
+        return mask;
+    }
+    let low_mask = if idx == 0 { 0 } else { (1u32 << idx) - 1 };
+    let lo = mask & low_mask;
+    let hi = (mask >> 1) & !low_mask;
+    lo | hi
+}
+
+fn remap_source_for_removed_lfo(src: &mut ir::Source, removed: u8, dead_shapers: &[bool]) -> bool {
+    match src {
+        ir::Source::Lfo(n) if *n == removed => false,
+        ir::Source::Lfo(n) if *n > removed => {
+            *n -= 1;
+            true
+        }
+        ir::Source::Shaped(s) if dead_shapers.get(usize::from(*s)).copied().unwrap_or(false) => {
+            false
+        }
+        _ => true,
+    }
+}
+
+fn remap_source_for_removed_env(src: &mut ir::Source, removed: u8, dead_shapers: &[bool]) -> bool {
+    match src {
+        ir::Source::Envelope(n) if *n == removed => false,
+        ir::Source::Envelope(n) if *n > removed => {
+            *n -= 1;
+            true
+        }
+        ir::Source::Shaped(s) if dead_shapers.get(usize::from(*s)).copied().unwrap_or(false) => {
+            false
+        }
+        _ => true,
+    }
+}
+
+/// Removes `g.lfos[lfo]`, shifts `lfo_oneshot_mask`, prunes routes referencing the deleted LFO,
+/// and shifts higher LFO indices down by 1 across `mods` and `shapers`.
+/// Returns whether any removed route targeted `ParamAddr::SampleStart`.
+fn remove_lfo_and_remap_group(g: &mut kontra_engine::Group, lfo: usize) -> bool {
+    if lfo >= g.lfos.len() {
+        return false;
+    }
+    let Ok(removed) = u8::try_from(lfo) else {
+        return false;
+    };
+    g.lfos.remove(lfo);
+    g.lfo_oneshot_mask = shift_bitmask_remove(g.lfo_oneshot_mask, lfo);
+
+    let dead_shapers: Vec<bool> = g
+        .shapers
+        .iter_mut()
+        .map(|sh| match &mut sh.source {
+            ir::Source::Lfo(n) if *n == removed => true,
+            ir::Source::Lfo(n) if *n > removed => {
+                *n -= 1;
+                false
+            }
+            _ => false,
+        })
+        .collect();
+
+    let mut touches_start = false;
+    g.mods.retain_mut(|m| {
+        let keep_src = remap_source_for_removed_lfo(&mut m.route.source, removed, &dead_shapers);
+        let keep_tgt = match &mut m.route.target {
+            ir::ParamAddr::LfoParam { lfo: n, .. } if *n == removed => false,
+            ir::ParamAddr::LfoParam { lfo: n, .. } if *n > removed => {
+                *n -= 1;
+                true
+            }
+            ir::ParamAddr::RouteIntensity { of } | ir::ParamAddr::LegacyAddIntensity { of } => {
+                remap_source_for_removed_lfo(of, removed, &dead_shapers)
+            }
+            _ => true,
+        };
+        let keep = keep_src && keep_tgt;
+        if !keep && m.route.target == ir::ParamAddr::SampleStart {
+            touches_start = true;
+        }
+        keep
+    });
+    g.refresh_mod_mask();
+    touches_start
+}
+
+/// Removes `g.envelopes[env]` (`env >= 1`), shifts `env_tempo_sync_mask`, prunes routes
+/// referencing the deleted envelope, and shifts higher envelope indices down by 1.
+/// Returns whether any removed route targeted `ParamAddr::SampleStart`.
+fn remove_env_and_remap_group(g: &mut kontra_engine::Group, env: usize) -> bool {
+    if env == 0 || env >= g.envelopes.len() {
+        return false;
+    }
+    let Ok(removed) = u8::try_from(env) else {
+        return false;
+    };
+    g.envelopes.remove(env);
+    g.env_tempo_sync_mask = shift_bitmask_remove(g.env_tempo_sync_mask, env);
+
+    let dead_shapers: Vec<bool> = g
+        .shapers
+        .iter_mut()
+        .map(|sh| match &mut sh.source {
+            ir::Source::Envelope(n) if *n == removed => true,
+            ir::Source::Envelope(n) if *n > removed => {
+                *n -= 1;
+                false
+            }
+            _ => false,
+        })
+        .collect();
+
+    let mut touches_start = false;
+    g.mods.retain_mut(|m| {
+        let keep_src = remap_source_for_removed_env(&mut m.route.source, removed, &dead_shapers);
+        let keep_tgt = match &mut m.route.target {
+            ir::ParamAddr::EnvelopeStage {
+                envelope: Some(n), ..
+            }
+            | ir::ParamAddr::FlexStageLevel { envelope: n, .. }
+            | ir::ParamAddr::FlexStageTime { envelope: n, .. }
+            | ir::ParamAddr::FlexStageSlope { envelope: n, .. }
+                if *n == removed =>
+            {
+                false
+            }
+            ir::ParamAddr::EnvelopeStage {
+                envelope: Some(n), ..
+            }
+            | ir::ParamAddr::FlexStageLevel { envelope: n, .. }
+            | ir::ParamAddr::FlexStageTime { envelope: n, .. }
+            | ir::ParamAddr::FlexStageSlope { envelope: n, .. }
+                if *n > removed =>
+            {
+                *n -= 1;
+                true
+            }
+            ir::ParamAddr::RouteIntensity { of } | ir::ParamAddr::LegacyAddIntensity { of } => {
+                remap_source_for_removed_env(of, removed, &dead_shapers)
+            }
+            _ => true,
+        };
+        let keep = keep_src && keep_tgt;
+        if !keep && m.route.target == ir::ParamAddr::SampleStart {
+            touches_start = true;
+        }
+        keep
+    });
+    g.refresh_mod_mask();
+    touches_start
+}
 
 fn mseg_curve_to_editor_knots(curve: &ir::MsegCurve) -> Vec<EditorCurveKnot> {
     curve
@@ -340,7 +629,10 @@ fn parse_mod_source(name: &str) -> Option<ir::Source> {
                 let n: u8 = rest.trim().parse().ok()?;
                 return n.checked_sub(1).map(ir::Source::Lfo);
             }
-            if let Some(rest) = trimmed.strip_prefix("Envelope ") {
+            if let Some(rest) = trimmed
+                .strip_prefix("Envelope ")
+                .or_else(|| trimmed.strip_prefix("Env "))
+            {
                 let n: u8 = rest.trim().parse().ok()?;
                 return n.checked_sub(1).map(ir::Source::Envelope);
             }
@@ -709,6 +1001,24 @@ fn parse_mod_target(
     }
 
     None
+}
+
+fn route_source(g: &kontra_engine::Group, src: ir::Source) -> ir::Source {
+    if let ir::Source::Shaped(n) = src
+        && let Some(sh) = g.shapers.get(usize::from(n))
+    {
+        sh.source
+    } else {
+        src
+    }
+}
+
+fn source_available(g: &kontra_engine::Group, src: ir::Source) -> bool {
+    match src {
+        ir::Source::Lfo(n) => usize::from(n) < g.lfos.len(),
+        ir::Source::Envelope(n) => n == 0 || usize::from(n) < g.envelopes.len(),
+        _ => true,
+    }
 }
 
 fn format_mod_source(src: &ir::Source) -> String {
@@ -1444,6 +1754,41 @@ impl Rack {
                     },
                 )
             }
+            EditOp::AddModEnvelope { group, .. } => BeforeSnapshot::AddedModEnvelope {
+                group: *group,
+                prev_len: plan.groups.get(*group).map_or(0, |g| g.envelopes.len()),
+            },
+            EditOp::SetModEnvelope {
+                group, envelope, ..
+            } => plan
+                .groups
+                .get(*group)
+                .and_then(|g| g.envelopes.get(*envelope))
+                .cloned()
+                .map_or_else(
+                    || BeforeSnapshot::Op(forward.clone()),
+                    |prev| BeforeSnapshot::GroupModEnvelope {
+                        group: *group,
+                        envelope_index: *envelope,
+                        envelope: prev,
+                    },
+                ),
+            EditOp::RemoveModEnvelope { group, envelope } => plan
+                .groups
+                .get(*group)
+                .and_then(|g| {
+                    g.envelopes.get(*envelope).cloned().map(|prev| {
+                        BeforeSnapshot::RemovedModEnvelope {
+                            group: *group,
+                            envelope_index: *envelope,
+                            envelope: prev,
+                            prev_mods: g.mods.clone(),
+                            prev_shapers: g.shapers.clone(),
+                            prev_tempo_sync_mask: g.env_tempo_sync_mask,
+                        }
+                    })
+                })
+                .unwrap_or_else(|| BeforeSnapshot::Op(forward.clone())),
             EditOp::SetGroupLfo { group, lfo, .. }
             | EditOp::SetGroupLfoCurve { group, lfo, .. } => plan
                 .groups
@@ -1465,16 +1810,20 @@ impl Rack {
             EditOp::RemoveLfo { group, lfo } => plan
                 .groups
                 .get(*group)
-                .and_then(|g| g.lfos.get(*lfo))
-                .copied()
-                .map_or_else(
-                    || BeforeSnapshot::Op(forward.clone()),
-                    |prev| BeforeSnapshot::RemovedLfo {
-                        group: *group,
-                        lfo_index: *lfo,
-                        lfo: prev,
-                    },
-                ),
+                .and_then(|g| {
+                    g.lfos
+                        .get(*lfo)
+                        .copied()
+                        .map(|prev| BeforeSnapshot::RemovedLfo {
+                            group: *group,
+                            lfo_index: *lfo,
+                            lfo: prev,
+                            prev_mods: g.mods.clone(),
+                            prev_shapers: g.shapers.clone(),
+                            prev_oneshot_mask: g.lfo_oneshot_mask,
+                        })
+                })
+                .unwrap_or_else(|| BeforeSnapshot::Op(forward.clone())),
             EditOp::AddZone { .. } => BeforeSnapshot::AddedZone {
                 zone_index: plan.zones.len(),
             },
@@ -1693,9 +2042,39 @@ impl Rack {
                     bypassed: prev,
                 })
             }
-            EditOp::AddModRoute { group, .. } => BeforeSnapshot::AddedModRoute {
+            EditOp::SetModRoute {
+                group,
+                route,
+                source,
+                ..
+            } => {
+                let seeded_env0 = parse_mod_source(source) == Some(ir::Source::Envelope(0))
+                    && plan
+                        .groups
+                        .get(*group)
+                        .is_some_and(|g| g.envelopes.is_empty());
+                plan.groups
+                    .get(*group)
+                    .and_then(|g| g.mods.get(*route))
+                    .cloned()
+                    .map_or_else(
+                        || BeforeSnapshot::Op(forward.clone()),
+                        |prev| BeforeSnapshot::ModRoute {
+                            group: *group,
+                            route_index: *route,
+                            route: prev,
+                            seeded_env0,
+                        },
+                    )
+            }
+            EditOp::AddModRoute { group, source, .. } => BeforeSnapshot::AddedModRoute {
                 group: *group,
                 route_index: plan.groups.get(*group).map_or(0, |g| g.mods.len()),
+                seeded_env0: parse_mod_source(source) == Some(ir::Source::Envelope(0))
+                    && plan
+                        .groups
+                        .get(*group)
+                        .is_some_and(|g| g.envelopes.is_empty()),
             },
             EditOp::RemoveModRoute { group, route } => plan
                 .groups
@@ -1721,6 +2100,15 @@ impl Rack {
             EditOp::AddMacro { .. } => BeforeSnapshot::AddedMacro {
                 macro_index: es.macros.len(),
             },
+            EditOp::RemoveMacro { macro_index } => {
+                es.macros.get(*macro_index).cloned().map_or_else(
+                    || BeforeSnapshot::Op(forward.clone()),
+                    |previous| BeforeSnapshot::RemovedMacro {
+                        macro_index: *macro_index,
+                        previous,
+                    },
+                )
+            }
             EditOp::BindMacro { macro_index, .. } => {
                 es.macros.get(*macro_index).cloned().map_or_else(
                     || BeforeSnapshot::Op(forward.clone()),
@@ -1878,13 +2266,44 @@ impl Rack {
                     }
                 }
             }
-            BeforeSnapshot::AddedModRoute { group, route_index } => {
+            BeforeSnapshot::AddedModRoute {
+                group,
+                route_index,
+                seeded_env0,
+            } => {
                 let mut touches_start = false;
                 self.mutate_group_structural(part, generation, *group, |g| {
                     if *route_index < g.mods.len() {
                         touches_start =
                             g.mods.remove(*route_index).route.target == ir::ParamAddr::SampleStart;
                         g.refresh_mod_mask();
+                    }
+                    if *seeded_env0 && g.envelopes.len() == 1 {
+                        g.envelopes.clear();
+                    }
+                });
+                if touches_start {
+                    self.invalidate_delays(part);
+                }
+            }
+            BeforeSnapshot::ModRoute {
+                group,
+                route_index,
+                route,
+                seeded_env0,
+            } => {
+                let prev = route.clone();
+                let mut touches_start = prev.route.target == ir::ParamAddr::SampleStart;
+                self.mutate_group_structural(part, generation, *group, |g| {
+                    if let Some(cell) = g.mods.get_mut(*route_index) {
+                        if cell.route.target == ir::ParamAddr::SampleStart {
+                            touches_start = true;
+                        }
+                        *cell = prev;
+                        g.refresh_mod_mask();
+                    }
+                    if *seeded_env0 && g.envelopes.len() == 1 {
+                        g.envelopes.clear();
                     }
                 });
                 if touches_start {
@@ -2162,18 +2581,88 @@ impl Rack {
                 group,
                 lfo_index,
                 lfo,
+                prev_mods,
+                prev_shapers,
+                prev_oneshot_mask,
             } => {
                 let restored = *lfo;
+                let restored_mods = prev_mods.clone();
+                let restored_shapers = prev_shapers.clone();
+                let touches_start = restored_mods
+                    .iter()
+                    .any(|m| m.route.target == ir::ParamAddr::SampleStart);
                 self.mutate_group_structural(part, generation, *group, |g| {
                     let pos = (*lfo_index).min(g.lfos.len());
                     g.lfos.insert(pos, restored);
+                    g.mods = restored_mods;
+                    g.shapers = restored_shapers;
+                    g.lfo_oneshot_mask = *prev_oneshot_mask;
+                    g.refresh_mod_mask();
                 });
+                if touches_start {
+                    self.invalidate_delays(part);
+                }
+            }
+            BeforeSnapshot::AddedModEnvelope { group, prev_len } => {
+                self.mutate_group_structural(part, generation, *group, |g| {
+                    g.envelopes.truncate(*prev_len);
+                });
+            }
+            BeforeSnapshot::GroupModEnvelope {
+                group,
+                envelope_index,
+                envelope,
+            } => {
+                let restored = envelope.clone();
+                self.mutate_group_structural(part, generation, *group, |g| {
+                    if let Some(slot) = g.envelopes.get_mut(*envelope_index) {
+                        *slot = restored;
+                    }
+                });
+            }
+            BeforeSnapshot::RemovedModEnvelope {
+                group,
+                envelope_index,
+                envelope,
+                prev_mods,
+                prev_shapers,
+                prev_tempo_sync_mask,
+            } => {
+                let restored = envelope.clone();
+                let restored_mods = prev_mods.clone();
+                let restored_shapers = prev_shapers.clone();
+                let touches_start = restored_mods
+                    .iter()
+                    .any(|m| m.route.target == ir::ParamAddr::SampleStart);
+                self.mutate_group_structural(part, generation, *group, |g| {
+                    let pos = (*envelope_index).min(g.envelopes.len());
+                    g.envelopes.insert(pos, restored);
+                    g.mods = restored_mods;
+                    g.shapers = restored_shapers;
+                    g.env_tempo_sync_mask = *prev_tempo_sync_mask;
+                    g.refresh_mod_mask();
+                });
+                if touches_start {
+                    self.invalidate_delays(part);
+                }
             }
             BeforeSnapshot::AddedMacro { macro_index } => {
                 if let Some(Some(p)) = self.parts.get_mut(part)
                     && *macro_index < p.editor_state.macros.len()
                 {
                     p.editor_state.macros.remove(*macro_index);
+                    for (i, m) in p.editor_state.macros.iter_mut().enumerate() {
+                        m.index = i;
+                    }
+                }
+            }
+            BeforeSnapshot::RemovedMacro {
+                macro_index,
+                previous,
+            } => {
+                if let Some(Some(p)) = self.parts.get_mut(part) {
+                    let pos = (*macro_index).min(p.editor_state.macros.len());
+                    p.editor_state.macros.insert(pos, previous.clone());
                     for (i, m) in p.editor_state.macros.iter_mut().enumerate() {
                         m.index = i;
                     }
@@ -2941,6 +3430,15 @@ impl Rack {
             } => {
                 let to_frames =
                     |ms: f32| ((ms.max(0.0) * 0.001) * rate as f32).round().max(0.0) as u32;
+                let mirror_env0 = self
+                    .part(part)
+                    .and_then(|p| p.plan.as_deref())
+                    .and_then(|pl| pl.groups.get(group))
+                    .is_some_and(|g| {
+                        g.envelopes
+                            .first()
+                            .is_some_and(|bp| breakpoints_matches_ahdsr(bp, g.envelope, rate))
+                    });
                 let envelope = Ahdsr {
                     attack: to_frames(attack_ms),
                     hold: to_frames(hold_ms),
@@ -2960,6 +3458,92 @@ impl Rack {
                     generation,
                     edit,
                 });
+                if mirror_env0 {
+                    let bp = ahdsr_frames_to_breakpoints(envelope, rate);
+                    self.mutate_group_structural(part, generation, group, |g| {
+                        if let Some(slot0) = g.envelopes.first_mut() {
+                            *slot0 = bp;
+                        }
+                    });
+                }
+            }
+            EditOp::AddModEnvelope {
+                group,
+                attack_ms,
+                hold_ms,
+                decay_ms,
+                sustain,
+                release_ms,
+            } => {
+                let can_add = self
+                    .part(part)
+                    .and_then(|p| p.plan.as_deref())
+                    .and_then(|pl| pl.groups.get(group))
+                    .is_some_and(|g| {
+                        let needed = if g.envelopes.is_empty() { 2 } else { 1 };
+                        g.envelopes.len() + needed <= MAX_GROUP_ENVELOPES
+                    });
+                if !can_add {
+                    return false;
+                }
+                let bp = ahdsr_ms_to_breakpoints(attack_ms, hold_ms, decay_ms, sustain, release_ms);
+                self.mutate_group_structural(part, generation, group, |g| {
+                    if g.envelopes.is_empty() {
+                        g.envelopes
+                            .push(ahdsr_frames_to_breakpoints(g.envelope, rate));
+                    }
+                    if g.envelopes.len() < MAX_GROUP_ENVELOPES {
+                        g.envelopes.push(bp);
+                    }
+                });
+            }
+            EditOp::SetModEnvelope {
+                group,
+                envelope,
+                attack_ms,
+                hold_ms,
+                decay_ms,
+                sustain,
+                release_ms,
+            } => {
+                let editable = self
+                    .part(part)
+                    .and_then(|p| p.plan.as_deref())
+                    .and_then(|pl| pl.groups.get(group))
+                    .and_then(|g| g.envelopes.get(envelope))
+                    .is_some_and(is_editable_ahdsr);
+                if !editable {
+                    return false;
+                }
+                let next =
+                    ahdsr_ms_to_breakpoints(attack_ms, hold_ms, decay_ms, sustain, release_ms);
+                self.mutate_group_structural(part, generation, group, |g| {
+                    if let Some(slot) = g.envelopes.get_mut(envelope)
+                        && is_editable_ahdsr(slot)
+                    {
+                        for (dst, src) in slot.points.iter_mut().zip(next.points.iter()) {
+                            dst.ms = src.ms;
+                            dst.level = src.level;
+                        }
+                    }
+                });
+            }
+            EditOp::RemoveModEnvelope { group, envelope } => {
+                let valid = self
+                    .part(part)
+                    .and_then(|p| p.plan.as_deref())
+                    .and_then(|pl| pl.groups.get(group))
+                    .is_some_and(|g| envelope >= 1 && envelope < g.envelopes.len());
+                if !valid {
+                    return false;
+                }
+                let mut touches_start = false;
+                self.mutate_group_structural(part, generation, group, |g| {
+                    touches_start = remove_env_and_remap_group(g, envelope);
+                });
+                if touches_start {
+                    self.invalidate_delays(part);
+                }
             }
             EditOp::SetGroupLfo {
                 group,
@@ -2987,6 +3571,14 @@ impl Rack {
                 });
             }
             EditOp::SetGroupLfoCurve { group, lfo, knots } => {
+                let valid = self
+                    .part(part)
+                    .and_then(|p| p.plan.as_deref())
+                    .and_then(|pl| pl.groups.get(group))
+                    .is_some_and(|g| lfo < g.lfos.len());
+                if !valid {
+                    return false;
+                }
                 let curve = editor_knots_to_mseg_curve(&knots);
                 self.mutate_group_structural(part, generation, group, |g| {
                     if let Some(slot) = g.lfos.get_mut(lfo) {
@@ -3021,11 +3613,21 @@ impl Rack {
                 });
             }
             EditOp::RemoveLfo { group, lfo } => {
+                let valid = self
+                    .part(part)
+                    .and_then(|p| p.plan.as_deref())
+                    .and_then(|pl| pl.groups.get(group))
+                    .is_some_and(|g| lfo < g.lfos.len());
+                if !valid {
+                    return false;
+                }
+                let mut touches_start = false;
                 self.mutate_group_structural(part, generation, group, |g| {
-                    if lfo < g.lfos.len() {
-                        g.lfos.remove(lfo);
-                    }
+                    touches_start = remove_lfo_and_remap_group(g, lfo);
                 });
+                if touches_start {
+                    self.invalidate_delays(part);
+                }
             }
             EditOp::SetEffectBypass {
                 scope,
@@ -3149,6 +3751,73 @@ impl Rack {
                     self.invalidate_delays(part);
                 }
             }
+            EditOp::SetModRoute {
+                group,
+                route,
+                source,
+                target,
+            } => {
+                let Some(src) = parse_mod_source(&source) else {
+                    return false;
+                };
+                let Some(g) = self
+                    .part(part)
+                    .and_then(|p| p.plan.as_deref())
+                    .and_then(|pl| pl.groups.get(group))
+                else {
+                    return false;
+                };
+                let Some(existing) = g.mods.get(route) else {
+                    return false;
+                };
+                let visible = route_source(g, existing.route.source);
+                if matches!(
+                    visible,
+                    ir::Source::Script(_) | ir::Source::ScriptBipolar(_)
+                ) || !source_available(g, src)
+                {
+                    return false;
+                }
+                let final_src = if format_mod_source(&visible).eq_ignore_ascii_case(source.trim()) {
+                    existing.route.source
+                } else {
+                    src
+                };
+                let prev_target = existing.route.target;
+                let (addr, law, span) =
+                    if format_mod_target(&prev_target).eq_ignore_ascii_case(target.trim()) {
+                        (prev_target, existing.route.law, existing.route.span)
+                    } else if let Some(parsed) = parse_mod_target(&target, Some(&g.inserts)) {
+                        parsed
+                    } else {
+                        return false;
+                    };
+                if matches!(addr, ir::ParamAddr::LfoParam { lfo, .. } if usize::from(lfo) >= g.lfos.len())
+                {
+                    return false;
+                }
+                let touches_start =
+                    prev_target == ir::ParamAddr::SampleStart || addr == ir::ParamAddr::SampleStart;
+                self.mutate_group_structural(part, generation, group, |g| {
+                    if final_src == ir::Source::Envelope(0) && g.envelopes.is_empty() {
+                        g.envelopes
+                            .push(ahdsr_frames_to_breakpoints(g.envelope, rate));
+                    }
+                    if let Some(m) = g.mods.get_mut(route) {
+                        m.name = format!("{source} -> {target}");
+                        m.route.source = final_src;
+                        if m.route.target != addr {
+                            m.route.target = addr;
+                            m.route.law = law;
+                            m.route.span = span;
+                        }
+                        g.refresh_mod_mask();
+                    }
+                });
+                if touches_start {
+                    self.invalidate_delays(part);
+                }
+            }
             EditOp::AddModRoute {
                 group,
                 source,
@@ -3158,15 +3827,26 @@ impl Rack {
                 let Some(src) = parse_mod_source(&source) else {
                     return false;
                 };
-                let inserts: Option<Vec<Option<ir::Effect>>> = self
+                let Some(g) = self
                     .part(part)
                     .and_then(|p| p.plan.as_deref())
                     .and_then(|pl| pl.groups.get(group))
-                    .map(|g| g.inserts.clone());
-                let Some((addr, law, span)) = parse_mod_target(&target, inserts.as_deref()) else {
+                else {
                     return false;
                 };
+                let Some((addr, law, span)) = parse_mod_target(&target, Some(&g.inserts)) else {
+                    return false;
+                };
+                if !source_available(g, src)
+                    || matches!(addr, ir::ParamAddr::LfoParam { lfo, .. } if usize::from(lfo) >= g.lfos.len())
+                {
+                    return false;
+                }
                 self.mutate_group_structural(part, generation, group, |g| {
+                    if src == ir::Source::Envelope(0) && g.envelopes.is_empty() {
+                        g.envelopes
+                            .push(ahdsr_frames_to_breakpoints(g.envelope, rate));
+                    }
                     let slot = g.mods.len() as u16;
                     g.mods.push(ir::Mod {
                         name: format!("{source} -> {target}"),
@@ -3189,6 +3869,14 @@ impl Rack {
                 }
             }
             EditOp::RemoveModRoute { group, route } => {
+                let valid = self
+                    .part(part)
+                    .and_then(|p| p.plan.as_deref())
+                    .and_then(|pl| pl.groups.get(group))
+                    .is_some_and(|g| route < g.mods.len());
+                if !valid {
+                    return false;
+                }
                 let mut touches_start = false;
                 self.mutate_group_structural(part, generation, group, |g| {
                     if route < g.mods.len() {
@@ -3713,6 +4401,18 @@ impl Rack {
                         default_value: v,
                         bindings: Vec::new(),
                     });
+                }
+            }
+            EditOp::RemoveMacro { macro_index } => {
+                if let Some(Some(p)) = self.parts.get_mut(part)
+                    && macro_index < p.editor_state.macros.len()
+                {
+                    p.editor_state.macros.remove(macro_index);
+                    for (i, m) in p.editor_state.macros.iter_mut().enumerate() {
+                        m.index = i;
+                    }
+                } else {
+                    return false;
                 }
             }
             EditOp::BindMacro {
@@ -4661,6 +5361,12 @@ impl Rack {
                         fired_last_note: live.is_some_and(|l| l.active_voices > 0),
                         ram_bytes: 0,
                         envelope,
+                        mod_envelopes: g
+                            .envelopes
+                            .iter()
+                            .enumerate()
+                            .map(|(ei, bp)| breakpoints_to_editor_mod_env(ei, bp))
+                            .collect(),
                         lfos,
                     }
                 })
@@ -4829,18 +5535,15 @@ impl Rack {
                     snap.mod_routes.push(EditorModRoute {
                         index: ri,
                         group: gi,
-                        source: match m.route.source {
-                            ir::Source::Shaped(n) => g.shapers.get(usize::from(n)).map_or_else(
-                                || format_mod_source(&m.route.source),
-                                |sh| format_mod_source(&sh.source),
-                            ),
-                            other => format_mod_source(&other),
-                        },
+                        source: format_mod_source(&route_source(g, m.route.source)),
                         target: format_mod_target(&m.route.target),
                         depth: live.map_or(m.route.depth, |l| l.depth),
                         bypassed: live.map_or(m.bypass, |l| l.bypassed),
                         telemetry_slot: None,
-                        script_driven: matches!(m.route.source, ir::Source::Script(_)),
+                        script_driven: matches!(
+                            route_source(g, m.route.source),
+                            ir::Source::Script(_) | ir::Source::ScriptBipolar(_)
+                        ),
                     });
                 }
             }
@@ -5949,6 +6652,18 @@ mod lane_d_tests {
         let (mut rack, mut audio) = build_rack_with_sine("mod_16");
         pump(&mut rack, &mut audio, 2);
 
+        assert!(
+            rack.apply_editor_op(
+                0,
+                0,
+                EditOp::AddLfo {
+                    group: 0,
+                    wave: 1,
+                    rate_hz: 2.0
+                }
+            )
+            .is_some()
+        );
         let ui_sources: [(&str, ir::Source); 8] = [
             ("LFO 1", ir::Source::Lfo(0)),
             ("LFO 2", ir::Source::Lfo(1)),
@@ -8087,5 +8802,394 @@ mod lane_d_tests {
             rack.editor_snapshot(0).expect("snap").mod_routes.len(),
             before
         );
+    }
+
+    #[test]
+    fn mod_envelope_crud_audio_routing_undo_redo_and_non_ahdsr_readonly() {
+        let (mut rack, mut audio) = build_rack_with_sine("mod_env_crud");
+        pump(&mut rack, &mut audio, 2);
+
+        // 1. Adding a mod envelope seeds slot 0 (Amp Env mirror) and creates slot 1 (Envelope 2).
+        assert!(
+            rack.apply_editor_op(
+                0,
+                0,
+                EditOp::AddModEnvelope {
+                    group: 0,
+                    attack_ms: 15.0,
+                    hold_ms: 0.0,
+                    decay_ms: 300.0,
+                    sustain: 0.2,
+                    release_ms: 180.0,
+                },
+            )
+            .is_some()
+        );
+        pump(&mut rack, &mut audio, 2);
+        let snap = rack.editor_snapshot(0).expect("snap after add env");
+        assert_eq!(snap.groups[0].mod_envelopes.len(), 2);
+        assert!(snap.groups[0].mod_envelopes[1].editable_ahdsr);
+        assert_eq!(snap.groups[0].mod_envelopes[1].kind_label, "AHDSR");
+        assert!((snap.groups[0].mod_envelopes[1].envelope.decay_ms - 300.0).abs() < 1e-3);
+
+        // 2. Editing Envelope 2 updates both Plan and snapshot.
+        assert!(
+            rack.apply_editor_op(
+                0,
+                0,
+                EditOp::SetModEnvelope {
+                    group: 0,
+                    envelope: 1,
+                    attack_ms: 40.0,
+                    hold_ms: 10.0,
+                    decay_ms: 500.0,
+                    sustain: 0.65,
+                    release_ms: 250.0,
+                },
+            )
+            .is_some()
+        );
+        pump(&mut rack, &mut audio, 2);
+        let snap = rack.editor_snapshot(0).expect("snap after set env");
+        assert!((snap.groups[0].mod_envelopes[1].envelope.attack_ms - 40.0).abs() < 1e-3);
+        assert!((snap.groups[0].mod_envelopes[1].envelope.sustain - 0.65).abs() < 1e-3);
+
+        // 3. Add a third envelope (Envelope 3) and routes from Envelope 2 and Envelope 3.
+        assert!(
+            rack.apply_editor_op(
+                0,
+                0,
+                EditOp::AddModEnvelope {
+                    group: 0,
+                    attack_ms: 5.0,
+                    hold_ms: 0.0,
+                    decay_ms: 120.0,
+                    sustain: 0.0,
+                    release_ms: 90.0,
+                },
+            )
+            .is_some()
+        );
+        assert!(
+            rack.apply_editor_op(
+                0,
+                0,
+                EditOp::AddModRoute {
+                    group: 0,
+                    source: "Envelope 2".to_owned(),
+                    target: "Pitch".to_owned(),
+                    depth: 0.5,
+                },
+            )
+            .is_some()
+        );
+        assert!(
+            rack.apply_editor_op(
+                0,
+                0,
+                EditOp::AddModRoute {
+                    group: 0,
+                    source: "Envelope 3".to_owned(),
+                    target: "Pan".to_owned(),
+                    depth: -0.4,
+                },
+            )
+            .is_some()
+        );
+
+        // 4. Removing Envelope 2 drops its Pitch route and shifts Envelope 3's Pan route to Envelope 2.
+        assert!(
+            rack.apply_editor_op(
+                0,
+                0,
+                EditOp::RemoveModEnvelope {
+                    group: 0,
+                    envelope: 1,
+                },
+            )
+            .is_some()
+        );
+        pump(&mut rack, &mut audio, 2);
+        let snap = rack.editor_snapshot(0).expect("snap after remove env 2");
+        assert_eq!(snap.groups[0].mod_envelopes.len(), 2);
+        assert_eq!(snap.mod_routes.len(), 1);
+        assert_eq!(snap.mod_routes[0].source, "Envelope 2");
+        assert_eq!(snap.mod_routes[0].target, "Pan");
+
+        // 5. Undo restores Envelope 2 and BOTH routes at their original indices!
+        assert!(rack.undo_edit(0).is_some());
+        pump(&mut rack, &mut audio, 2);
+        let snap = rack.editor_snapshot(0).expect("snap after undo remove env");
+        assert_eq!(snap.groups[0].mod_envelopes.len(), 3);
+        assert_eq!(snap.mod_routes.len(), 2);
+        assert_eq!(snap.mod_routes[0].source, "Envelope 2");
+        assert_eq!(snap.mod_routes[0].target, "Pitch");
+        assert_eq!(snap.mod_routes[1].source, "Envelope 3");
+        assert_eq!(snap.mod_routes[1].target, "Pan");
+
+        // 6. Removing slot 0 (Amp Env) is rejected cleanly without pushing undo.
+        let deltas = snap.delta_count;
+        assert!(
+            rack.apply_editor_op(
+                0,
+                0,
+                EditOp::RemoveModEnvelope {
+                    group: 0,
+                    envelope: 0,
+                },
+            )
+            .is_none()
+        );
+        assert_eq!(rack.editor_snapshot(0).expect("snap").delta_count, deltas);
+
+        // 7. Non-AHDSR envelope (DBD) is reported read-only and rejects SetModEnvelope.
+        let generation = rack.part_generation(0).expect("generation");
+        rack.mutate_group_structural(0, generation, 0, |g| {
+            g.envelopes.push(ir::Breakpoints {
+                start: 1.0,
+                points: vec![
+                    ir::Breakpoint {
+                        ms: 50.0,
+                        level: 0.4,
+                        curve: 0.0,
+                    },
+                    ir::Breakpoint {
+                        ms: 200.0,
+                        level: 0.0,
+                        curve: 0.0,
+                    },
+                ],
+                sustain: None,
+                loop_from: None,
+                stages: false,
+            });
+        });
+        pump(&mut rack, &mut audio, 2);
+        let snap = rack.editor_snapshot(0).expect("snap with DBD");
+        let dbd_idx = snap.groups[0].mod_envelopes.len() - 1;
+        assert!(!snap.groups[0].mod_envelopes[dbd_idx].editable_ahdsr);
+        assert_eq!(snap.groups[0].mod_envelopes[dbd_idx].kind_label, "DBD");
+        assert!(
+            rack.apply_editor_op(
+                0,
+                0,
+                EditOp::SetModEnvelope {
+                    group: 0,
+                    envelope: dbd_idx,
+                    attack_ms: 1.0,
+                    hold_ms: 0.0,
+                    decay_ms: 10.0,
+                    sustain: 0.5,
+                    release_ms: 20.0,
+                },
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn remove_lfo_remaps_routes_and_restores_losslessly_on_undo() {
+        let (mut rack, mut audio) = build_rack_with_sine("remove_lfo_remap");
+        pump(&mut rack, &mut audio, 2);
+
+        assert!(
+            rack.apply_editor_op(
+                0,
+                0,
+                EditOp::AddModRoute {
+                    group: 0,
+                    source: "LFO 2".into(),
+                    target: "Volume".into(),
+                    depth: 0.4
+                }
+            )
+            .is_none()
+        );
+        assert!(
+            rack.apply_editor_op(
+                0,
+                0,
+                EditOp::AddLfo {
+                    group: 0,
+                    wave: 1,
+                    rate_hz: 2.0
+                }
+            )
+            .is_some()
+        );
+        assert!(
+            rack.apply_editor_op(
+                0,
+                0,
+                EditOp::AddModRoute {
+                    group: 0,
+                    source: "LFO 1".to_owned(),
+                    target: "Volume".to_owned(),
+                    depth: 0.4,
+                },
+            )
+            .is_some()
+        );
+        assert!(
+            rack.apply_editor_op(
+                0,
+                0,
+                EditOp::AddModRoute {
+                    group: 0,
+                    source: "LFO 2".to_owned(),
+                    target: "Pitch".to_owned(),
+                    depth: 0.6,
+                },
+            )
+            .is_some()
+        );
+        assert!(
+            rack.apply_editor_op(
+                0,
+                0,
+                EditOp::AddModRoute {
+                    group: 0,
+                    source: "Velocity".to_owned(),
+                    target: "LFO 2 Rate".to_owned(),
+                    depth: 0.3,
+                },
+            )
+            .is_some()
+        );
+
+        // Removing LFO 1 drops LFO 1 -> Volume and shifts LFO 2 routes down to LFO 1.
+        assert!(
+            rack.apply_editor_op(0, 0, EditOp::RemoveLfo { group: 0, lfo: 0 })
+                .is_some()
+        );
+        pump(&mut rack, &mut audio, 2);
+        let snap = rack.editor_snapshot(0).expect("snap after remove lfo 1");
+        assert_eq!(snap.groups[0].lfos.len(), 1);
+        assert_eq!(snap.mod_routes.len(), 2);
+        assert_eq!(snap.mod_routes[0].source, "LFO 1");
+        assert_eq!(snap.mod_routes[0].target, "Pitch");
+        assert_eq!(snap.mod_routes[1].source, "Velocity");
+        assert_eq!(snap.mod_routes[1].target, "LFO Rate");
+
+        // Undo restores both LFOs and all 3 routes identically.
+        assert!(rack.undo_edit(0).is_some());
+        pump(&mut rack, &mut audio, 2);
+        let snap = rack.editor_snapshot(0).expect("snap after undo remove lfo");
+        assert_eq!(snap.groups[0].lfos.len(), 2);
+        assert_eq!(snap.mod_routes.len(), 3);
+        assert_eq!(snap.mod_routes[0].source, "LFO 1");
+        assert_eq!(snap.mod_routes[1].source, "LFO 2");
+        assert_eq!(snap.mod_routes[2].target, "LFO 2 Rate");
+        assert!(rack.redo_edit(0).is_some());
+        pump(&mut rack, &mut audio, 2);
+        let snap_redo = rack.editor_snapshot(0).expect("snap after redo remove lfo");
+        assert_eq!(snap_redo.groups[0].lfos.len(), 1);
+        assert_eq!(snap_redo.mod_routes.len(), 2);
+        assert_eq!(snap_redo.mod_routes[0].source, "LFO 1");
+    }
+
+    #[test]
+    fn set_mod_route_and_amp_env_seeding_update_engine_and_undo_cleanly() {
+        let (mut rack, mut audio) = build_rack_with_sine("set_mod_route_and_amp_env");
+        pump(&mut rack, &mut audio, 2);
+
+        // Adding an Amp Env route seeds g.envelopes[0] so the engine actually evaluates it!
+        assert!(
+            rack.apply_editor_op(
+                0,
+                0,
+                EditOp::AddModRoute {
+                    group: 0,
+                    source: "Amp Env".to_owned(),
+                    target: "Pitch".to_owned(),
+                    depth: 0.5,
+                },
+            )
+            .is_some()
+        );
+        {
+            let plan = rack.parts[0].as_ref().unwrap().plan.as_ref().unwrap();
+            assert_eq!(plan.groups[0].envelopes.len(), 1);
+        }
+
+        // Re-targeting in place via SetModRoute preserves depth and updates target & law.
+        assert!(
+            rack.apply_editor_op(
+                0,
+                0,
+                EditOp::SetModRoute {
+                    group: 0,
+                    route: 0,
+                    source: "Velocity".to_owned(),
+                    target: "Volume".to_owned(),
+                },
+            )
+            .is_some()
+        );
+        pump(&mut rack, &mut audio, 2);
+        let snap = rack.editor_snapshot(0).expect("snap after SetModRoute");
+        assert_eq!(snap.mod_routes[0].source, "Velocity");
+        assert_eq!(snap.mod_routes[0].target, "Volume");
+        assert!((snap.mod_routes[0].depth - 0.5).abs() < 1e-6);
+
+        // Undo SetModRoute restores Amp Env -> Pitch; second Undo removes route AND seeded env0.
+        assert!(rack.undo_edit(0).is_some());
+        pump(&mut rack, &mut audio, 2);
+        let snap = rack
+            .editor_snapshot(0)
+            .expect("snap after undo SetModRoute");
+        assert_eq!(snap.mod_routes[0].source, "Amp Env");
+        assert_eq!(snap.mod_routes[0].target, "Pitch");
+
+        assert!(rack.undo_edit(0).is_some());
+        pump(&mut rack, &mut audio, 2);
+        let plan = rack.parts[0].as_ref().unwrap().plan.as_ref().unwrap();
+        assert!(plan.groups[0].mods.is_empty());
+        assert!(plan.groups[0].envelopes.is_empty());
+    }
+
+    #[test]
+    fn remove_macro_reindexes_and_restores_on_undo() {
+        let (mut rack, mut audio) = build_rack_with_sine("remove_macro");
+        pump(&mut rack, &mut audio, 2);
+
+        assert!(
+            rack.apply_editor_op(
+                0,
+                0,
+                EditOp::AddMacro {
+                    name: "Cutoff".to_owned(),
+                    default_value: 0.4,
+                },
+            )
+            .is_some()
+        );
+        assert!(
+            rack.apply_editor_op(
+                0,
+                0,
+                EditOp::AddMacro {
+                    name: "Drive".to_owned(),
+                    default_value: 0.7,
+                },
+            )
+            .is_some()
+        );
+        assert!(
+            rack.apply_editor_op(0, 0, EditOp::RemoveMacro { macro_index: 0 })
+                .is_some()
+        );
+        let snap = rack.editor_snapshot(0).expect("snap after remove macro");
+        assert_eq!(snap.macros.len(), 1);
+        assert_eq!(snap.macros[0].index, 0);
+        assert_eq!(snap.macros[0].name, "Drive");
+
+        assert!(rack.undo_edit(0).is_some());
+        let snap = rack
+            .editor_snapshot(0)
+            .expect("snap after undo remove macro");
+        assert_eq!(snap.macros.len(), 2);
+        assert_eq!(snap.macros[0].name, "Cutoff");
+        assert_eq!(snap.macros[1].name, "Drive");
     }
 }

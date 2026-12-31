@@ -218,6 +218,27 @@ pub enum EditOp {
         sustain: f32,
         release_ms: f32,
     },
+    AddModEnvelope {
+        group: usize,
+        attack_ms: f32,
+        hold_ms: f32,
+        decay_ms: f32,
+        sustain: f32,
+        release_ms: f32,
+    },
+    SetModEnvelope {
+        group: usize,
+        envelope: usize,
+        attack_ms: f32,
+        hold_ms: f32,
+        decay_ms: f32,
+        sustain: f32,
+        release_ms: f32,
+    },
+    RemoveModEnvelope {
+        group: usize,
+        envelope: usize,
+    },
     SetGroupLfo {
         group: usize,
         lfo: usize,
@@ -366,6 +387,12 @@ pub enum EditOp {
         route: usize,
         bypassed: bool,
     },
+    SetModRoute {
+        group: usize,
+        route: usize,
+        source: String,
+        target: String,
+    },
     AddModRoute {
         group: usize,
         source: String,
@@ -382,6 +409,9 @@ pub enum EditOp {
     AddMacro {
         name: String,
         default_value: f32,
+    },
+    RemoveMacro {
+        macro_index: usize,
     },
     BindMacro {
         macro_index: usize,
@@ -440,6 +470,9 @@ impl EditOp {
             Self::SetGroupGainPanTune { .. } => "Group Mix",
             Self::SetGroupSource { .. } => "Group Source",
             Self::SetGroupEnvelope { .. } => "Amp Envelope",
+            Self::AddModEnvelope { .. } => "Add Mod Envelope",
+            Self::SetModEnvelope { .. } => "Mod Envelope",
+            Self::RemoveModEnvelope { .. } => "Remove Mod Envelope",
             Self::SetGroupLfo { .. } => "LFO",
             Self::SetGroupLfoCurve { .. } => "LFO Curve",
             Self::AddLfo { .. } => "Add LFO",
@@ -462,10 +495,12 @@ impl EditOp {
             Self::MoveEffect { .. } => "Reorder Effect",
             Self::SetModRouteDepth { .. } => "Modulation Depth",
             Self::SetModRouteBypass { .. } => "Bypass Modulation",
+            Self::SetModRoute { .. } => "Edit Modulation Route",
             Self::AddModRoute { .. } => "Add Modulation",
             Self::RemoveModRoute { .. } => "Remove Modulation",
             Self::SetMpeCurve { .. } => "MPE Curve",
             Self::AddMacro { .. } => "Add Macro",
+            Self::RemoveMacro { .. } => "Remove Macro",
             Self::BindMacro { .. } => "Bind Macro",
             Self::SetMacroValue { .. } => "Macro Value",
             Self::SetScriptSource { .. } => "Edit Script",
@@ -993,6 +1028,19 @@ pub struct EditorBus {
     pub sends: Vec<(u8, String, f32)>,
 }
 
+/// Modulation envelope entry (`Group::envelopes[index]`) in [`EditorGroup`].
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct EditorModEnvelope {
+    pub index: usize,
+    pub envelope: EditorEnvelope,
+    /// Whether this envelope is a standard 4-stage AHDSR editable in the Mod tab.
+    /// Non-AHDSR envelopes (DBD, multi-stage Flex, looped) are marked `false` so
+    /// the UI renders an explicit read-only state instead of flattening them.
+    pub editable_ahdsr: bool,
+    /// Human-readable kind label (`"AHDSR"`, `"DBD"`, `"Looped"`, `"Flex (N pts)"`).
+    pub kind_label: String,
+}
+
 /// Group entry in the typed `EditorSnapshot` hierarchy.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct EditorGroup {
@@ -1014,6 +1062,7 @@ pub struct EditorGroup {
     pub fired_last_note: bool,
     pub ram_bytes: u64,
     pub envelope: EditorEnvelope,
+    pub mod_envelopes: Vec<EditorModEnvelope>,
     pub lfos: Vec<EditorLfo>,
 }
 
@@ -1414,6 +1463,53 @@ mod tests {
         assert_eq!(parsed, patch);
         assert!(parsed.ops.get(1).is_some_and(EditOp::is_rt_param_lane));
         assert!(!parsed.ops.first().is_some_and(EditOp::is_rt_param_lane));
+    }
+
+    #[test]
+    fn modulation_envelope_route_and_macro_ops_roundtrip_through_delta_toml() {
+        let patch = DeltaPatch::new(
+            "/libs/synth.nki",
+            "hash-mod",
+            vec![
+                EditOp::AddModEnvelope {
+                    group: 0,
+                    attack_ms: 12.0,
+                    hold_ms: 5.0,
+                    decay_ms: 280.0,
+                    sustain: 0.25,
+                    release_ms: 190.0,
+                },
+                EditOp::SetModEnvelope {
+                    group: 0,
+                    envelope: 1,
+                    attack_ms: 20.0,
+                    hold_ms: 0.0,
+                    decay_ms: 400.0,
+                    sustain: 0.5,
+                    release_ms: 250.0,
+                },
+                EditOp::SetModRoute {
+                    group: 0,
+                    route: 0,
+                    source: "Envelope 2".to_owned(),
+                    target: "Filter Cutoff".to_owned(),
+                },
+                EditOp::RemoveModEnvelope {
+                    group: 0,
+                    envelope: 1,
+                },
+                EditOp::RemoveMacro { macro_index: 0 },
+            ],
+        );
+        let text = patch.to_toml().expect("serialize mod delta");
+        let parsed = DeltaPatch::from_toml(&text).expect("parse mod delta");
+        assert_eq!(parsed, patch);
+        assert!(parsed.ops.iter().all(|op| !op.is_rt_param_lane()));
+        assert_eq!(parsed.ops[0].label(), "Add Mod Envelope");
+        assert_eq!(parsed.ops[1].label(), "Mod Envelope");
+        assert_eq!(parsed.ops[2].label(), "Edit Modulation Route");
+        assert_eq!(parsed.ops[3].label(), "Remove Mod Envelope");
+        assert_eq!(parsed.ops[4].label(), "Remove Macro");
     }
 
     #[test]

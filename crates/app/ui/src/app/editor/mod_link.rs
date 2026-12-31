@@ -94,6 +94,8 @@ pub(super) enum SourceFace {
 
 /// Maximum LFO count mirrored from `kontra_plan::edit::MAX_GROUP_LFOS`.
 pub(super) const MAX_MOD_LFOS: usize = 16;
+/// Maximum modulation envelope count mirrored from `kontra_plan::modulation::INDEXED_MODS`.
+pub(super) const MAX_MOD_ENVELOPES: usize = 16;
 
 fn normalize_fx_slug(name: &str) -> String {
     name.trim()
@@ -268,7 +270,20 @@ fn can_drive(source: &str) -> bool {
             | "Constant"
     ) || numbered("LFO ", 1..=u8::MAX)
         || numbered("Envelope ", 1..=u8::MAX)
+        || numbered("Env ", 1..=u8::MAX)
         || numbered("CC ", 0..=127)
+}
+
+/// Whether `source` can be chosen as a route source in the Modulation Matrix.
+#[must_use]
+pub(super) fn is_routable_source(source: &str) -> bool {
+    can_drive(source)
+}
+
+/// Whether `target` can be chosen as a route destination in the Modulation Matrix.
+#[must_use]
+pub(super) fn is_routable_target(target: &str) -> bool {
+    routable(target).is_some()
 }
 
 /// Whether `group` can take a new route from `source`: one that is not there yet.

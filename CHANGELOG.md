@@ -7,14 +7,8 @@ About box shows this file, embedded when the plugin is built.
 - **Versions** follow SemVer (`MAJOR.MINOR.PATCH`). Every release raises PATCH;
   MINOR rises for major features; MAJOR marks milestone releases. "v3" names
   the engine architecture, not the version.
-- **Releases are cut** via `matari release cut kontra` from the monorepo root
-  (consuming `.changes/kontra/*.toml` fragments), which raises the version in
-  `plugin/Cargo.toml` and writes the release's user-facing section here.
-  `tools/version.py current` and `tools/version.py notes` read the version and
-  its section for GitHub releases.
 
-How a change gets from a pull request into the notes:
-[CONTRIBUTING.md](CONTRIBUTING.md#pull-requests-commits-and-releases).
+See [how changes reach the release notes](CONTRIBUTING.md#pull-requests-commits-and-releases).
 The hand-written notes of the 0.3 series (the previous engine) live in git history (`docs/history/CHANGELOG-0.3.md`).
 
 ## 1.5.1 (2026-12-30)
@@ -186,7 +180,7 @@ The hand-written notes of the 0.3 series (the previous engine) live in git histo
 
 ## 0.7.1 — 2026-12-11
 
-- Unified MORF 1 and MORF 2 dependency resolution onto the single `Matari-Audio/MORF` repository (`v1`/`v2` branches)
+- Unified MORF 1 and MORF 2 dependency resolution onto a single repository (`v1`/`v2` branches)
 - Faster parity-board identifier indexing (46.8s -> 9.3s, 5.0x speedup)
 - Updated release and verification workflows to Rust 1.100.1 for MORF 2 compatibility
 
@@ -288,7 +282,6 @@ The hand-written notes of the 0.3 series (the previous engine) live in git histo
 
 ## 0.6.23 — 2026-11-24
 
-- matari: unified compiler/workflow guards, matari build/doctor, rt-paranoid gate & agent verification (#141)
 - kontra: Kontakt StepMod/GroupDynamics translation, ni-file hardening, and #132/L4 parity (Wave 1B) (#144)
 - kontra: unified library UI IR (U1-U3), protection lock badge, and Conflux UX fixes (#145)
 - ci,docs: move mirrors & moose-conformance to self-hosted runner, sync stack plan (#136)
@@ -302,8 +295,6 @@ The hand-written notes of the 0.3 series (the previous engine) live in git histo
 
 ## 0.6.21 — 2026-11-22
 
-- matari: index both plans, define done; keep Gemini's blueprint and fundamentals audits verbatim (#118)
-- matari: per-project branches, PR titles and plans; kontra plan is IR vNext (#117)
 - fix(kontra-decentsampler): carry every documented effect type with its documented defaults (#116)
 - kontra: audit and fix Kontakt translation stack (ni-file, effects, translator) (#115)
 - feat(kontra-host): multi-stem AudioGraph output routing in RackAudio and lock-free Rack::set_param(ParamAddr) (#114)

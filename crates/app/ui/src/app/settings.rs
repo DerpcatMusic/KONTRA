@@ -11,25 +11,25 @@ use morf::prelude::*;
 use morf_kit_overlay::{FilePathAction, FilePathMenuActions, file_path_menu};
 use morf_kit_shell::{
     AboutModal, ActivityItem, ActivitySeverity, DiagnosticsMetrics, DiagnosticsModal, ReportTarget,
-    SettingsSpec, ShellModal, ShellPage, matari, settings_row, settings_toggle,
+    SettingsSpec, ShellModal, ShellPage, settings_row, settings_toggle,
 };
 
 use super::{Action, App, Presentation, SCALES, Sheet};
 use crate::theme::{CONTROL, INSET, Look, SPACE, TEXT, TIGHT, TOKENS};
 
-#[cfg(any(feature = "matari", not(feature = "compat")))]
+#[cfg(not(feature = "compat"))]
 const REPO_URL: &str = "https://github.com/Matari-Audio/kontra-core";
-#[cfg(all(feature = "compat", not(feature = "matari")))]
+#[cfg(feature = "compat")]
 const REPO_URL: &str = "https://github.com/DerpcatMusic/KONTRA";
 
-#[cfg(any(feature = "matari", not(feature = "compat")))]
+#[cfg(not(feature = "compat"))]
 const CHANGELOG_URL: &str = "https://github.com/Matari-Audio/kontra-core/blob/main/CHANGELOG.md";
-#[cfg(all(feature = "compat", not(feature = "matari")))]
+#[cfg(feature = "compat")]
 const CHANGELOG_URL: &str = "https://github.com/DerpcatMusic/KONTRA/blob/main/CHANGELOG.md";
 
 #[cfg(feature = "compat")]
 const ABOUT_TAGLINE: &str =
-    "One engine that plays Kontakt, UVI and SFZ libraries as they were written.";
+    "Independent sampler by DerpcatMusic for Kontakt, UVI and SFZ libraries.";
 #[cfg(not(feature = "compat"))]
 const ABOUT_TAGLINE: &str = "Open-source Matari Audio sampler for .kontra, SFZ, DecentSampler, SoundFont, and Hydrogen instruments.";
 
@@ -611,15 +611,21 @@ pub fn page<'a>(
     })
 }
 
+#[cfg(feature = "compat")]
+const BRAND_NAME: &str = "KONTRA";
+#[cfg(not(feature = "compat"))]
+const BRAND_NAME: &str = "KONTRA Core";
+
 fn about(app: &App) -> AboutModal {
-    #[cfg(feature = "compat")]
-    const BRAND_NAME: &str = "KONTRA";
-    #[cfg(not(feature = "compat"))]
-    const BRAND_NAME: &str = "KONTRA Core";
     let build = &app.build;
     // The box leaves out a fact that this build does not know.
-    matari::about_unlisted(BRAND_NAME, build.version, ABOUT_TAGLINE)
-        .revision(build.revision)
+    #[cfg(not(feature = "compat"))]
+    let page = morf_kit_shell::matari::about_unlisted(BRAND_NAME, build.version, ABOUT_TAGLINE);
+    #[cfg(feature = "compat")]
+    let page = AboutModal::new(BRAND_NAME, build.version, ABOUT_TAGLINE)
+        .link("Website", "https://derpcatmusic.github.io/KONTRA/")
+        .link("Support", format!("{REPO_URL}/issues"));
+    page.revision(build.revision)
         .built_at(build.built)
         .target(build.target)
         .formats(build.formats)
@@ -639,7 +645,7 @@ fn diagnostics(app: &App, parts: usize) -> DiagnosticsModal<'static> {
         .id("diagnostics.panel")
         .card_id("diagnostics")
         .sys_info(format!(
-            "KONTRA {} ({}) | {} | {} | Parts: {parts} | RAM: {} MB",
+            "{BRAND_NAME} {} ({}) | {} | {} | Parts: {parts} | RAM: {} MB",
             build.version, build.revision, build.target, build.formats, app.stats.ram_mb,
         ))
         .metrics(DiagnosticsMetrics {

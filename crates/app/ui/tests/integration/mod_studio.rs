@@ -521,3 +521,122 @@ fn mod_unified_navigator_route_badge_sync_and_active_group_macro_binding() {
         "Macro Binding Inspector inside Mod must emit BindMacro: {acts:?}"
     );
 }
+
+#[test]
+fn mod_studio_env_creation_route_editing_group_picker_and_macro_removal() {
+    use kontra_protocol::edit::{EditorEnvelope, EditorGroup, EditorMacro, EditorModEnvelope};
+
+    let mut bench = Bench::new((1280.0, 820.0));
+    let mut app = mod_studio_app(
+        1,
+        &[
+            ("LFO 1", "Volume", 0.5),
+            ("Envelope 2", "Filter Cutoff", 0.3),
+        ],
+    );
+    if let Some(snap) = app.parts[0].editor.as_mut() {
+        snap.groups[0].mod_envelopes = vec![
+            EditorModEnvelope {
+                index: 0,
+                envelope: snap.groups[0].envelope,
+                editable_ahdsr: true,
+                kind_label: "AHDSR".into(),
+            },
+            EditorModEnvelope {
+                index: 1,
+                envelope: EditorEnvelope {
+                    attack_ms: 10.0,
+                    hold_ms: 0.0,
+                    decay_ms: 250.0,
+                    sustain: 0.25,
+                    release_ms: 180.0,
+                },
+                editable_ahdsr: true,
+                kind_label: "AHDSR".into(),
+            },
+        ];
+        snap.groups.push(EditorGroup {
+            index: 1,
+            name: "Brass".into(),
+            ..EditorGroup::default()
+        });
+        snap.macros.push(EditorMacro {
+            index: 0,
+            name: "Tone".into(),
+            value: 0.5,
+            default_value: 0.5,
+            bindings: Vec::new(),
+        });
+    }
+    settle(&mut bench, &mut app);
+
+    // Group switcher mounts on Mod tab when multiple groups exist.
+    assert!(bench.ui.rect("ed-0-mod-group-pick").is_some());
+
+    // [+ Env] emits AddModEnvelope.
+    let acts = click_id(&mut bench, &mut app, "ed-0-mod-env-add");
+    assert!(acts.iter().any(|a| matches!(
+        a,
+        Action::Edit {
+            part: 0,
+            op: EditOp::AddModEnvelope { group: 0, .. },
+            ..
+        }
+    )));
+
+    // Envelope 2 tile exists, opens its own AHDSR editor, and Remove emits RemoveModEnvelope.
+    let _ = click_id(&mut bench, &mut app, "ed-0-mod-tile-modenv-1");
+    settle(&mut bench, &mut app);
+    assert!(bench.ui.rect("ed-0-mod-modenv-1-curve").is_some());
+    assert!(bench.ui.rect("ed-0-mod-modenv-1-d").is_some());
+    let acts = click_id(&mut bench, &mut app, "ed-0-mod-modenv-1-del");
+    assert!(acts.iter().any(|a| matches!(
+        a,
+        Action::Edit {
+            part: 0,
+            op: EditOp::RemoveModEnvelope {
+                group: 0,
+                envelope: 1,
+            },
+            ..
+        }
+    )));
+
+    // Clicking [+ Route] for an already-existing LFO 1 -> Volume selects it without duplicating.
+    let _ = click_id(&mut bench, &mut app, "ed-0-mod-tile-lfo-0");
+    settle(&mut bench, &mut app);
+    let dup_acts = click_id(&mut bench, &mut app, "ed-0-mod-add-commit");
+    assert!(
+        !dup_acts.iter().any(|a| matches!(
+            a,
+            Action::Edit {
+                op: EditOp::AddModRoute { .. },
+                ..
+            }
+        )),
+        "quick-add must not duplicate existing LFO 1 -> Volume route: {dup_acts:?}"
+    );
+    assert!(bench.ui.rect("ed-0-mod-edit-bar").is_some());
+
+    // Selecting Macro 1 and clicking Remove emits EditOp::RemoveMacro.
+    if let Some(chip) = bench.ui.rect("ed-0-mod-chip-macro-0") {
+        let dock = bench.rect("ed-0-mod-dock-scroll");
+        if chip.x + chip.w > dock.x + dock.w {
+            bench
+                .ui
+                .set_scroll_x("ed-0-mod-dock-scroll", (chip.x - dock.x).max(0.0));
+            settle(&mut bench, &mut app);
+        }
+    }
+    let _ = click_id(&mut bench, &mut app, "ed-0-mod-chip-macro-0");
+    settle(&mut bench, &mut app);
+    let acts = click_id(&mut bench, &mut app, "ed-0-mod-macro-del-0");
+    assert!(acts.iter().any(|a| matches!(
+        a,
+        Action::Edit {
+            part: 0,
+            op: EditOp::RemoveMacro { macro_index: 0 },
+            ..
+        }
+    )));
+}

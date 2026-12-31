@@ -29,7 +29,7 @@ use super::mod_dock::{self, DockCtx};
 use super::mod_link::{self, MAX_MOD_LFOS};
 use super::widgets::{
     ModSelection, WorkbenchUiState, drag_tx_id, emit_edit, hash_val, resolve_group, source_color,
-    target_groups,
+    target_groups, target_key,
 };
 
 pub(super) const MOD_SOURCES: [&str; 10] = [
@@ -47,7 +47,7 @@ pub(super) const MOD_SOURCES: [&str; 10] = [
 /// The first of [`MOD_SOURCES`] without an editor of its own.
 const FIRST_PLAYED: usize = 3;
 
-const MOD_TARGETS: [&str; 8] = [
+const MOD_TARGETS: [&str; 10] = [
     "Volume",
     "Pan",
     "Pitch",
@@ -56,6 +56,8 @@ const MOD_TARGETS: [&str; 8] = [
     "Sample Start",
     "Attack Time",
     "LFO Rate",
+    "Decay Time",
+    "Release Time",
 ];
 
 /// A flex share that leaves nothing for a spacer beside it.
@@ -417,11 +419,27 @@ pub(super) fn lfo_value(wave: u8, phase: f32, x: f32) -> Option<f32> {
     lfo_points(wave).map(|m| m.eval_raw(at))
 }
 
-/// Lane-local state for the Modulation Routes Matrix filter.
-#[derive(Default)]
+/// Lane-local state for the Modulation Routes Matrix filter and quick-add bar.
 struct MatrixLocal {
     /// `0` = All routes, `1` = Selected modulator only.
     filter_selected: usize,
+    /// Initial depth for newly created routes (`-1.0..=1.0`).
+    add_depth: f32,
+    /// Last active modulator name synced into `state.mod_add_src_idx`.
+    synced_source: String,
+    /// Transient notice when `+ Route` selects an existing duplicate route.
+    notice: Option<String>,
+}
+
+impl Default for MatrixLocal {
+    fn default() -> Self {
+        Self {
+            filter_selected: 0,
+            add_depth: NEW_DEPTH,
+            synced_source: String::new(),
+            notice: None,
+        }
+    }
 }
 
 pub(super) fn view(
@@ -446,6 +464,7 @@ pub(super) fn view(
         targets: &targets,
         routes: &routes,
         lfos: group.map_or(&[], |g| g.lfos.as_slice()),
+        mod_envelopes: group.map_or(&[], |g| g.mod_envelopes.as_slice()),
         snap,
     };
 
@@ -454,7 +473,7 @@ pub(super) fn view(
         .map_or(CONTROL * 22.0, |r| r.h);
 
     let (dock_el, editor_el, popups) =
-        mod_dock::render_dock_and_editor(ui, t, cx, &env, state, out);
+        mod_dock::render_dock_and_editor(ui, t, cx, &env, selection, state, out);
     let active_source = mod_dock::active_source_name(cx, state);
 
     let matrix_id = format!("kontra-mod-matrix-{part}");
@@ -494,6 +513,7 @@ pub(super) fn played_sources(routes: &[&EditorModRoute]) -> Vec<String> {
     for r in routes {
         let known = |n: &str| r.source.eq_ignore_ascii_case(n);
         if lfo_index(&r.source).is_none()
+            && mod_dock::mod_env_index(&r.source).is_none()
             && !MOD_SOURCES.iter().any(|&n| known(n))
             && !names.iter().any(|n| known(n))
         {
@@ -663,7 +683,7 @@ fn fact(t: &Tokens, s: &str) -> El {
     ui::text(t, s, TextSize::Caption, TextTone::Secondary)
 }
 
-fn add_route(cx: DockCtx<'_>, source: &str, target: &str, out: &mut Vec<Action>) {
+fn add_route(cx: DockCtx<'_>, source: &str, target: &str, depth: f32, out: &mut Vec<Action>) {
     for &group in cx.targets {
         emit_edit(
             out,
@@ -673,10 +693,43 @@ fn add_route(cx: DockCtx<'_>, source: &str, target: &str, out: &mut Vec<Action>)
                 group,
                 source: source.to_owned(),
                 target: target.to_owned(),
-                depth: NEW_DEPTH,
+                depth: depth.clamp(-1.0, 1.0),
             },
         );
     }
+}
+
+/// All routable sources currently present in `cx`: active LFOs, Amp Env, active Mod Envelopes,
+/// and Played Sources.
+fn available_sources(cx: DockCtx<'_>) -> Vec<String> {
+    let mut src_names: Vec<String> = Vec::new();
+    let lfo_n = cx.lfos.len().min(MAX_MOD_LFOS);
+    for i in 1..=lfo_n {
+        src_names.push(format!("LFO {i}"));
+    }
+    src_names.push(MOD_SOURCES[2].to_owned());
+    for env in cx.mod_envelopes.iter().filter(|e| e.index >= 1) {
+        src_names.push(format!("Envelope {}", env.index + 1));
+    }
+    for name in MOD_SOURCES.iter().skip(FIRST_PLAYED) {
+        src_names.push((*name).to_owned());
+    }
+    src_names
+}
+
+/// All routable destinations in `cx`: standard targets, active `LFO 2..N Rate`, and active Group FX.
+fn available_targets(cx: DockCtx<'_>, fx_targets: &[(String, String)]) -> Vec<(String, String)> {
+    let mut tgt_pairs: Vec<(String, String)> = MOD_TARGETS
+        .iter()
+        .map(|&s| (s.to_owned(), s.to_owned()))
+        .collect();
+    let lfo_n = cx.lfos.len().min(MAX_MOD_LFOS);
+    for i in 2..=lfo_n {
+        let name = format!("LFO {i} Rate");
+        tgt_pairs.push((name.clone(), name));
+    }
+    tgt_pairs.extend(fx_targets.iter().cloned());
+    tgt_pairs
 }
 
 /// Active Group FX parameter targets (`(display_label, canonical_target)`), synced with `mod_link`.
@@ -705,6 +758,7 @@ fn group_fx_targets(cx: DockCtx<'_>) -> Vec<(String, String)> {
 
 /// Zone 3: Modulation Routes Matrix (`All` / `Selected` filter, modulation drop targets, routes table,
 /// and quick `[+ Route]` footer).
+#[allow(clippy::too_many_lines)]
 fn routes_matrix(
     ui: &mut Ui,
     t: &Tokens,
@@ -804,7 +858,8 @@ fn routes_matrix(
         cx.routes.to_vec()
     };
     let picked = state.selected_mod.selected_route_in(cx.grp);
-    let mut rows: Vec<El> = Vec::with_capacity(filtered.len() + 1);
+    let visible_count = filtered.len();
+    let mut rows: Vec<El> = Vec::with_capacity(visible_count + 1);
     if filtered.is_empty() {
         let msg = if mat_local.filter_selected == 1 {
             format!("No routes from {active_source} yet — drag + onto any highlighted target")
@@ -823,26 +878,32 @@ fn routes_matrix(
         }
     }
 
-    // Quick-add bar supporting all active LFOs (up to 16), Amp Env, Played Sources, and FX targets.
-    let mut src_names: Vec<String> = Vec::new();
-    let lfo_n = cx.lfos.len().clamp(1, MAX_MOD_LFOS);
-    for i in 1..=lfo_n {
-        src_names.push(format!("LFO {i}"));
+    // Complete source & destination lists (active LFOs, Amp Env, Mod Envelopes, Played, LFO Rates, FX).
+    let src_names = available_sources(cx);
+    let tgt_pairs = available_targets(cx, &fx_targets);
+
+    // Inline editor bar for the currently selected route (re-source, re-target, invert, or explicit read-only).
+    let selected_bar = picked
+        .and_then(|idx| cx.routes.iter().copied().find(|r| r.index == idx))
+        .map(|sel| selected_route_bar(ui, t, cx, sel, &src_names, &tgt_pairs, out));
+
+    // Sync quick-add source automatically when the user picks a different routable modulator tile.
+    if !active_source.is_empty() && !mat_local.synced_source.eq_ignore_ascii_case(active_source) {
+        if let Some(pos) = src_names
+            .iter()
+            .position(|s| s.eq_ignore_ascii_case(active_source))
+        {
+            state.mod_add_src_idx = pos;
+        }
+        mat_local.synced_source = active_source.to_owned();
+        mat_local.notice = None;
     }
-    src_names.push(MOD_SOURCES[2].to_owned());
-    for name in MOD_SOURCES.iter().skip(FIRST_PLAYED) {
-        src_names.push((*name).to_owned());
-    }
+
     let src_refs: Vec<&str> = src_names.iter().map(String::as_str).collect();
     if state.mod_add_src_idx >= src_refs.len() {
         state.mod_add_src_idx = 0;
     }
 
-    let mut tgt_pairs: Vec<(String, String)> = MOD_TARGETS
-        .iter()
-        .map(|&s| (s.to_owned(), s.to_owned()))
-        .collect();
-    tgt_pairs.extend(fx_targets);
     let tgt_labels: Vec<&str> = tgt_pairs.iter().map(|(label, _)| label.as_str()).collect();
     if state.mod_add_tgt_idx >= tgt_labels.len() {
         state.mod_add_tgt_idx = 0;
@@ -865,6 +926,24 @@ fn routes_matrix(
         &mut state.mod_add_tgt_idx,
         &tgt_labels,
     );
+    if source_pick.changed || target_pick.changed {
+        mat_local.notice = None;
+    }
+    let mut add_depth = f64::from(mat_local.add_depth);
+    let mut depth_val = ScalarValue::new(id("depth"), &mut add_depth, -1.0..=1.0)
+        .label("")
+        .description("New route depth")
+        .default(f64::from(NEW_DEPTH))
+        .bipolar(true)
+        .format(|v| format_depth_percent(v as f32, ModPolarity::Bipolar))
+        .parse(|s| typed(s, 100.0))
+        .widest_text("-100%");
+    let depth_box = ui::param(ui, t, ParamKind::Box, &mut depth_val, None);
+    drop(depth_val);
+    if depth_box.changed {
+        mat_local.add_depth = (add_depth as f32).clamp(-1.0, 1.0);
+    }
+
     let add = ui::press(ui, t, id("commit"), None, "+ Route", PressTone::Primary);
     if add.changed
         && let (Some(src), Some((_, tgt))) = (
@@ -872,27 +951,200 @@ fn routes_matrix(
             tgt_pairs.get(state.mod_add_tgt_idx),
         )
     {
-        add_route(cx, src, tgt, out);
+        let tgt_k = target_key(tgt);
+        if let Some(existing) = cx
+            .routes
+            .iter()
+            .find(|r| r.source.eq_ignore_ascii_case(src) && target_key(&r.target) == tgt_k)
+        {
+            state.selected_mod = ModSelection::Route {
+                group: cx.grp,
+                route: existing.index,
+            };
+            mat_local.notice = Some(format!(
+                "{src} to {} already exists — selected above",
+                mod_link::format_target_label(&existing.target)
+            ));
+        } else {
+            add_route(cx, src, tgt, mat_local.add_depth, out);
+            state.selected_mod = ModSelection::Route {
+                group: cx.grp,
+                route: cx.routes.len(),
+            };
+            mat_local.notice = None;
+        }
     }
-    let add_bar = strip_nowrap(t, [add.el, source_pick.el, fact(t, "to"), target_pick.el])
+    let mut add_items = vec![
+        add.el,
+        source_pick.el,
+        fact(t, "to"),
+        target_pick.el,
+        depth_box.el,
+    ];
+    if let Some(msg) = &mat_local.notice {
+        add_items.push(fact(t, msg).min_w(0).shrink(1));
+    }
+    let add_bar = strip_nowrap(t, add_items)
         .pad((SPACE, 0.0))
         .h(CONTROL)
         .shrink(0);
 
-    let visible_rows = rows.len().clamp(1, 5) as f32;
+    let visible_rows = rows.len().clamp(1, 6) as f32;
     let routes_scroll = ui::down(t, rows)
         .min_h(CONTROL * visible_rows + TIGHT)
-        .max_h(CONTROL * 7.0)
+        .max_h(CONTROL * 10.0)
         .scroll_y()
         .id(format!("ed-{part}-mod-routes-scroll"));
 
-    let title = format!("Modulation Routes ({})", cx.routes.len());
-    ui::section(
+    let mut sections = vec![quick_targets, heads, routes_scroll];
+    if let Some(bar) = selected_bar {
+        sections.push(bar);
+    }
+    sections.push(add_bar);
+
+    let title = if mat_local.filter_selected == 1 && visible_count != cx.routes.len() {
+        format!("Modulation Routes ({visible_count} / {})", cx.routes.len())
+    } else {
+        format!("Modulation Routes ({})", cx.routes.len())
+    };
+    ui::section(t, &title, filter_el.w(CONTROL * 5.0), ui::down(t, sections))
+}
+
+/// Inline endpoint editor for the selected matrix route, or an explicit read-only banner when
+/// the route is script-driven or targets/reads an engine-only modulator.
+#[allow(clippy::too_many_lines)]
+fn selected_route_bar(
+    ui: &mut Ui,
+    t: &Tokens,
+    cx: DockCtx<'_>,
+    r: &EditorModRoute,
+    base_sources: &[String],
+    base_targets: &[(String, String)],
+    out: &mut Vec<Action>,
+) -> El {
+    let part = cx.part;
+    let tgt_label = mod_link::format_target_label(&r.target);
+    if r.script_driven
+        || !mod_link::is_routable_source(&r.source)
+        || !mod_link::is_routable_target(&r.target)
+    {
+        let reason = if r.script_driven {
+            "script-driven route"
+        } else {
+            "engine-specific route"
+        };
+        let msg = format!(
+            "{} to {tgt_label}: {reason} (endpoints read-only; depth, bypass and remove stay live)",
+            r.source
+        );
+        return ui::region(
+            t,
+            Plane::Panel,
+            row![fact(t, &msg)]
+                .align(Align::Center)
+                .pad((SPACE, 0.0))
+                .h(CONTROL),
+        )
+        .id(format!("ed-{part}-mod-edit-readonly"))
+        .shrink(0);
+    }
+
+    let mut src_opts: Vec<String> = base_sources.to_vec();
+    let mut src_idx = if let Some(pos) = src_opts
+        .iter()
+        .position(|s| s.eq_ignore_ascii_case(&r.source))
+    {
+        pos
+    } else {
+        src_opts.push(r.source.clone());
+        src_opts.len() - 1
+    };
+    let src_refs: Vec<&str> = src_opts.iter().map(String::as_str).collect();
+
+    let mut tgt_opts: Vec<(String, String)> = base_targets.to_vec();
+    let cur_tgt_key = target_key(&r.target);
+    let mut tgt_idx = if let Some(pos) = tgt_opts
+        .iter()
+        .position(|(_, raw)| target_key(raw) == cur_tgt_key)
+    {
+        pos
+    } else {
+        tgt_opts.push((tgt_label.clone(), r.target.clone()));
+        tgt_opts.len() - 1
+    };
+    let tgt_labels: Vec<&str> = tgt_opts.iter().map(|(l, _)| l.as_str()).collect();
+
+    let src_pick = ui::pick(
+        ui,
         t,
-        &title,
-        filter_el.w(CONTROL * 5.0),
-        ui::down(t, [quick_targets, heads, routes_scroll, add_bar]),
+        &format!("ed-{part}-mod-edit-src"),
+        "Selected route source",
+        &mut src_idx,
+        &src_refs,
+    );
+    let tgt_pick = ui::pick(
+        ui,
+        t,
+        &format!("ed-{part}-mod-edit-tgt"),
+        "Selected route destination",
+        &mut tgt_idx,
+        &tgt_labels,
+    );
+    if (src_pick.changed || tgt_pick.changed)
+        && let (Some(new_src), Some((_, new_tgt))) = (src_opts.get(src_idx), tgt_opts.get(tgt_idx))
+    {
+        emit_edit(
+            out,
+            part,
+            0,
+            EditOp::SetModRoute {
+                group: cx.grp,
+                route: r.index,
+                source: new_src.clone(),
+                target: new_tgt.clone(),
+            },
+        );
+    }
+
+    let inv = ui::press(
+        ui,
+        t,
+        format!("ed-{part}-mod-edit-inv"),
+        None,
+        "Invert",
+        PressTone::Quiet,
+    );
+    if inv.changed {
+        emit_edit(
+            out,
+            part,
+            0,
+            EditOp::SetModRouteDepth {
+                group: cx.grp,
+                route: r.index,
+                depth: (-r.depth).clamp(-1.0, 1.0),
+            },
+        );
+    }
+
+    ui::region(
+        t,
+        Plane::Panel,
+        strip_nowrap(
+            t,
+            [
+                fact(t, "Edit route"),
+                src_pick.el,
+                fact(t, "to"),
+                tgt_pick.el,
+                inv.el,
+            ],
+        )
+        .pad((SPACE, 0.0))
+        .h(CONTROL),
     )
+    .id(format!("ed-{part}-mod-edit-bar"))
+    .shrink(0)
 }
 
 /// A line of the matrix, its heads included: every one shares these columns.
@@ -1003,8 +1255,13 @@ fn route_row(
             .control(a11y_button(says))
     };
     let target_label = mod_link::format_target_label(&r.target);
+    let source_display = if r.script_driven {
+        format!("{} (Script)", r.source)
+    } else {
+        r.source.clone()
+    };
     let source = cell(
-        &r.source,
+        &source_display,
         id(""),
         format!("Route {} to {target_label}", r.source),
     );
@@ -1292,5 +1549,107 @@ mod tests {
             let back = model_to_editor_knots(&model);
             assert_eq!(back.len(), knots.len());
         }
+    }
+
+    #[test]
+    fn mod_envelope_and_last_lfo_crud_and_route_edit_bar_work() {
+        use kontra_protocol::edit::EditorModEnvelope;
+
+        let mut rig = Rig::new(
+            &[
+                ("LFO 1", "Filter Cutoff", 0.4),
+                ("Script Mod 1", "Volume", 0.25),
+            ],
+            1,
+        );
+        rig.snap.mod_routes[1].script_driven = true;
+        rig.snap.groups[0].mod_envelopes = vec![
+            EditorModEnvelope {
+                index: 0,
+                envelope: EditorEnvelope::default(),
+                editable_ahdsr: true,
+                kind_label: "AHDSR".into(),
+            },
+            EditorModEnvelope {
+                index: 1,
+                envelope: EditorEnvelope {
+                    attack_ms: 15.0,
+                    hold_ms: 0.0,
+                    decay_ms: 300.0,
+                    sustain: 0.2,
+                    release_ms: 200.0,
+                },
+                editable_ahdsr: true,
+                kind_label: "AHDSR".into(),
+            },
+            EditorModEnvelope {
+                index: 2,
+                envelope: EditorEnvelope::default(),
+                editable_ahdsr: false,
+                kind_label: "DBD".into(),
+            },
+        ];
+        rig.step(|b, build| b.frame(Input::default(), build));
+        rig.step(|b, build| b.frame(Input::default(), build));
+
+        // 1. + Env emits AddModEnvelope.
+        let ops = rig.click("ed-0-mod-env-add");
+        assert!(
+            ops.iter()
+                .any(|op| matches!(op, EditOp::AddModEnvelope { group: 0, .. })),
+            "expected AddModEnvelope: {ops:?}"
+        );
+
+        // 2. Selecting Envelope 2 opens editable AHDSR editor (not Amp Env) and Remove emits RemoveModEnvelope.
+        let _ = rig.click("ed-0-mod-tile-modenv-1");
+        assert!(rig.bench.ui.rect("ed-0-mod-modenv-1-curve").is_some());
+        assert!(rig.bench.ui.rect("ed-0-mod-modenv-1-a").is_some());
+        assert!(rig.bench.ui.rect("ed-0-mod-env-a").is_none());
+        let ops = rig.click("ed-0-mod-modenv-1-del");
+        assert!(
+            ops.iter().any(|op| matches!(
+                op,
+                EditOp::RemoveModEnvelope {
+                    group: 0,
+                    envelope: 1
+                }
+            )),
+            "expected RemoveModEnvelope(1): {ops:?}"
+        );
+
+        // 3. Selecting non-AHDSR Envelope 3 shows read-only preview with zero fake AHDSR param boxes.
+        let _ = rig.click("ed-0-mod-tile-modenv-2");
+        assert!(rig.bench.ui.rect("ed-0-mod-modenv-2-curve").is_some());
+        assert!(rig.bench.ui.rect("ed-0-mod-modenv-2-a").is_none());
+
+        // 4. Removing the last LFO is allowed and emits RemoveLfo(0).
+        let _ = rig.click("ed-0-mod-tile-lfo-0");
+        let ops = rig.click("ed-0-mod-lfo-0-del");
+        assert!(
+            ops.iter()
+                .any(|op| matches!(op, EditOp::RemoveLfo { group: 0, lfo: 0 })),
+            "expected RemoveLfo(0): {ops:?}"
+        );
+
+        // 5. Selecting regular route 0 shows edit bar and Invert flips depth; script route 1 shows read-only bar.
+        let _ = rig.click("ed-0-mod-r-0");
+        assert!(rig.bench.ui.rect("ed-0-mod-edit-bar").is_some());
+        assert!(rig.bench.ui.rect("ed-0-mod-edit-readonly").is_none());
+        let ops = rig.click("ed-0-mod-edit-inv");
+        assert!(
+            ops.iter().any(|op| matches!(
+                op,
+                EditOp::SetModRouteDepth {
+                    group: 0,
+                    route: 0,
+                    depth
+                } if (*depth + 0.4).abs() < 1e-5
+            )),
+            "expected inverted depth -0.4: {ops:?}"
+        );
+
+        let _ = rig.click("ed-0-mod-r-1");
+        assert!(rig.bench.ui.rect("ed-0-mod-edit-readonly").is_some());
+        assert!(rig.bench.ui.rect("ed-0-mod-edit-bar").is_none());
     }
 }

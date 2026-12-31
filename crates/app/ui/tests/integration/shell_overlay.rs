@@ -93,7 +93,7 @@ fn surfaces_stay_inside_a_small_window() {
 #[test]
 fn settings_tabs_are_lazy_aligned_and_linked() {
     let (mut ui, mut app) = (kontra_ui::ui(), about_app());
-    // Clicking the Matari wordmark in the header opens About directly.
+    // Clicking the product wordmark in the header opens About directly.
     settle(&mut ui, &mut app);
     click(&mut ui, &mut app, "about-brand");
     assert_eq!(app.shell.active(), ShellModal::About);
@@ -266,7 +266,7 @@ fn scrolled_library_folder_menu_hoists_above_scroll_viewport_and_dismisses_clean
 }
 
 #[test]
-fn about_modal_uses_unlisted_home_urls_without_broken_product_slugs() {
+fn about_modal_links_belong_to_the_build_edition() {
     let (mut ui, mut app) = (kontra_ui::ui(), about_app());
     let mut actions = Vec::new();
     let page = kontra_ui::app::page(&mut ui, &mut app, 0, ShellModal::About, &mut actions);
@@ -274,35 +274,36 @@ fn about_modal_uses_unlisted_home_urls_without_broken_product_slugs() {
         panic!("expected ShellPage::About");
     };
     let debug = format!("{about:?}");
-    let baseline = format!(
-        "{:?}",
-        morf_kit_shell::matari::about_unlisted("KONTRA", "0.0.0", "")
-    );
-    // Extract the canonical unlisted home URL from the shared shell helper so
-    // the test verifies parity without hardcoding any mirrored-out domain string.
-    let home_url = baseline
-        .split("label: \"Website\", url: \"")
-        .nth(1)
-        .and_then(|rest| rest.split('"').next())
-        .expect("about_unlisted must define a Website link URL");
-    assert!(
-        home_url.starts_with("https://"),
-        "expected HTTPS home URL from about_unlisted: {home_url}"
-    );
-    assert!(
-        debug.contains(&format!("label: \"Website\", url: \"{home_url}\"")),
-        "About Website link must match unlisted home URL: {debug}"
-    );
-    assert!(
-        debug.contains(&format!("label: \"Support\", url: \"{home_url}/support\"")),
-        "About Support link must match unlisted support URL: {debug}"
-    );
-    assert!(
-        !debug.contains(&format!("{home_url}/kontra")) && !debug.contains("utm_source="),
-        "About must not emit broken product-slug URLs: {debug}"
-    );
+    if cfg!(feature = "compat") {
+        assert!(debug.contains("https://derpcatmusic.github.io/KONTRA/"));
+        assert!(debug.contains("https://github.com/DerpcatMusic/KONTRA/issues"));
+        assert!(!debug.to_ascii_lowercase().contains("matari"), "{debug}");
+        assert!(!debug.contains("discord.gg"), "{debug}");
+    } else {
+        assert!(debug.contains("Matari Audio"));
+        assert!(debug.contains("https://github.com/Matari-Audio/kontra-core"));
+        assert!(!debug.contains("DerpcatMusic"));
+    }
     assert!(
         debug.contains("label: \"GitHub\"") && debug.contains("github.com"),
         "expected explicit GitHub link: {debug}"
     );
+}
+
+#[test]
+fn part_picker_requires_a_choice() {
+    let (mut ui, mut app) = (kontra_ui::ui(), about_app());
+    app.parts = vec![kontra_ui::app::Part {
+        name: "Strings".into(),
+        ..Default::default()
+    }];
+    settle(&mut ui, &mut app);
+    assert!(ui.rect("active-part-picker").is_none());
+    app.parts.push(kontra_ui::app::Part {
+        name: "Brass".into(),
+        slot: 1,
+        ..Default::default()
+    });
+    settle(&mut ui, &mut app);
+    assert!(ui.rect("active-part-picker").is_some());
 }

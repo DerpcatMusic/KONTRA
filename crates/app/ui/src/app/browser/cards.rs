@@ -8,7 +8,7 @@
 use super::super::*;
 use super::intent::{LoadPlan, LoadingTarget, emit_load_plan, format_loaded_badge};
 use super::*;
-use kontra_design::{Type, dim, edges, hstrip, htight, mono_cap, tinted, txt, vtight};
+use kontra_design::{Type, dim, edges, hstrip, htight, tinted, txt, vtight};
 
 pub(super) fn amber() -> Color {
     palette(LookSet::Kontra).star
@@ -112,7 +112,7 @@ pub(super) fn clean_patch_name(raw: &str) -> &str {
 }
 
 /// Compact horizontal library row with cover thumbnail, highlighted name,
-/// honest offline/locked status, optional format badge, and patch count.
+/// honest offline/locked status, and patch count.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn compact_library_row(
     t: &morf_kit::Tokens,
@@ -120,7 +120,6 @@ pub(super) fn compact_library_row(
     (name, count): (&str, &str),
     protection: &super::super::Protection,
     offline: Option<&str>,
-    format_badge: Option<&str>,
     image: Option<Arc<kontra_ui_pictures::Image>>,
     chosen: bool,
     query: &str,
@@ -154,9 +153,6 @@ pub(super) fn compact_library_row(
     }
     if protection.is_protected() {
         end_parts.push(glyph(Icon::Lock, SMALL, Fill::from(amber()), false).shrink(0));
-    }
-    if let Some(tag) = format_badge {
-        end_parts.push(tally(tag, "WAV", Tone::Dim).text_size(MICRO));
     }
     if offline.is_none() {
         end_parts.push(tally(count, "0000", Tone::Dim));
@@ -193,7 +189,7 @@ pub(super) struct CardState {
     pub(super) height: f64,
 }
 
-/// A library tile with cover, scrim, name/count, and optional badges (all >= 10 px).
+/// A library tile with cover, scrim, name/count, and optional offline/locked status badges.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn card(
     t: &morf_kit::Tokens,
@@ -201,7 +197,6 @@ pub(super) fn card(
     (name, count): (&str, &str),
     protection: &super::super::Protection,
     offline: Option<&str>,
-    format_badge: Option<&str>,
     image: Option<Arc<kontra_ui_pictures::Image>>,
     state: CardState,
     query: &str,
@@ -224,9 +219,6 @@ pub(super) fn card(
             t,
             ui::text(t, "Offline", TextSize::Caption, TextTone::Warning),
         ));
-    }
-    if let Some(tag) = format_badge {
-        top_badges.push(card_pill(t, mono_cap(tag).text_size(MICRO).lines(1)));
     }
     if protection.is_protected() {
         let icon_size = if small { SMALL } else { TEXT };
@@ -626,8 +618,114 @@ pub(super) fn cover_thumb_art(
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::{App, Library, Part};
+    use super::super::super::{App, Library, Part, Protection};
     use super::super::intent::loaded_slots;
+    use super::{CardState, card, compact_library_row};
+    use morf::prelude::{El, ElKind};
+
+    fn collect_texts(el: &El, out: &mut Vec<String>) {
+        if let ElKind::Text(text) = &el.kind {
+            out.push(text.as_str().to_owned());
+        }
+        for child in &el.children {
+            collect_texts(child, out);
+        }
+    }
+
+    #[test]
+    fn library_rows_and_cards_omit_format_badges_while_preserving_counts_and_status() {
+        let t = kontra_design::Look::GRAPHITE.kit();
+        let forbidden_tags = [
+            "KTR", "SFZ", "SF2", "DS", "H2", "WAV", "NK", "UVI", "SD", "AMP",
+        ];
+
+        for (label, el) in [
+            (
+                "compact open",
+                compact_library_row(
+                    &t,
+                    "library-0",
+                    ("Strings", "42"),
+                    &Protection::Open,
+                    None,
+                    None,
+                    false,
+                    "",
+                ),
+            ),
+            (
+                "compact offline",
+                compact_library_row(
+                    &t,
+                    "library-1",
+                    ("Guitar", "18"),
+                    &Protection::Open,
+                    Some("Folder moved"),
+                    None,
+                    false,
+                    "",
+                ),
+            ),
+            (
+                "tile open",
+                card(
+                    &t,
+                    "library-2",
+                    ("Brass", "15"),
+                    &Protection::Open,
+                    None,
+                    None,
+                    CardState {
+                        chosen: false,
+                        height: 96.0,
+                    },
+                    "",
+                ),
+            ),
+            (
+                "tile offline locked",
+                card(
+                    &t,
+                    "library-3",
+                    ("Drums", "9"),
+                    &Protection::Protected {
+                        system: "NKX".into(),
+                        detail: "Encrypted".into(),
+                    },
+                    Some("Missing"),
+                    None,
+                    CardState {
+                        chosen: true,
+                        height: 96.0,
+                    },
+                    "",
+                ),
+            ),
+        ] {
+            let mut texts = Vec::new();
+            collect_texts(&el, &mut texts);
+            for tag in &forbidden_tags {
+                assert!(
+                    !texts.iter().any(|txt| txt == tag),
+                    "{label}: format badge {tag:?} must not render on library tiles/rows, got {texts:?}"
+                );
+            }
+            if label == "compact open" {
+                assert!(texts.iter().any(|txt| txt == "Strings"));
+                assert!(texts.iter().any(|txt| txt == "42"));
+            }
+            if label == "compact offline" {
+                assert!(texts.iter().any(|txt| txt == "Offline"));
+            }
+            if label == "tile open" {
+                assert!(texts.iter().any(|txt| txt == "Brass"));
+                assert!(texts.iter().any(|txt| txt == "15"));
+            }
+            if label == "tile offline locked" {
+                assert!(texts.iter().any(|txt| txt == "Offline"));
+            }
+        }
+    }
 
     #[test]
     fn loaded_preset_matching_distinguishes_duplicate_filenames_across_paths_and_libraries() {

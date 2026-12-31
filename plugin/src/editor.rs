@@ -3749,7 +3749,7 @@ pub(crate) fn build_plugin_editor(params: Arc<KontraParams>) -> moose_morf::Plug
         shared.folder.set_owner(None);
     });
     if crate::single::active().is_none() {
-        inner.with_persisted_size("Matari Audio", crate::NAME)
+        inner.with_persisted_size(crate::VENDOR, crate::NAME)
     } else {
         inner
     }

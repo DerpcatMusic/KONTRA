@@ -1,7 +1,8 @@
 [vendor]
-name = "Matari Audio"
+name = "DerpcatMusic"
+# Keep the original host namespace and AU code for saved sessions.
 id = "audio.matari"
-url = "https://github.com/Matari-Audio"
+url = "https://github.com/DerpcatMusic/KONTRA"
 au_manufacturer = "Mtri"
 
 [[plugin]]
@@ -9,6 +10,8 @@ name = "KONTRA"
 bundle_id = "kontra-v3"
 crate = "kontra-plugin"
 category = "instrument"
+clap_manual_url = "https://derpcatmusic.github.io/KONTRA/"
+clap_support_url = "https://github.com/DerpcatMusic/KONTRA/issues"
 fourcc = "Knt3"
 vst3_subcategory = "Sampler"
 

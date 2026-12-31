@@ -36,6 +36,9 @@ use moose::core::{BusActivation, BusRouting, LosslessEventRef};
 use moose::prelude::*;
 
 /// Plugin vendor identity (matches `moose.toml` `[vendor]`).
+#[cfg(feature = "compat")]
+pub const VENDOR: &str = "DerpcatMusic";
+#[cfg(not(feature = "compat"))]
 pub const VENDOR: &str = "Matari Audio";
 
 /// Plugin display name (matches `moose.toml` `[[plugin]].name` for each edition).
@@ -46,10 +49,10 @@ pub const NAME: &str = "KONTRA";
 pub const NAME: &str = "KONTRA Core";
 
 /// Homepage URL for this build edition (`matari` / zero-DRM open-source vs default `compat`).
-#[cfg(any(feature = "matari", not(feature = "compat")))]
+#[cfg(not(feature = "compat"))]
 pub const URL: &str = "https://github.com/Matari-Audio/kontra-core";
 /// Homepage URL for this build edition (`matari` / zero-DRM open-source vs default `compat`).
-#[cfg(all(feature = "compat", not(feature = "matari")))]
+#[cfg(feature = "compat")]
 pub const URL: &str = "https://github.com/DerpcatMusic/KONTRA";
 
 /// Human-readable edition label (`Matari Audio Open Source` when built without `compat`).
@@ -2020,10 +2023,6 @@ fn browse(shared: &Shared) -> kontra_host::browser::Browser {
         {
             browser.add_root(library.clone());
         }
-    } else if config.is_some() {
-        // Library folders found on their own (not in tests): NI/UVI
-        // registrations, default folders, a brief walk of home and the drives.
-        browser.discover();
     }
     // The player's own presets, listed with their libraries' (not in tests).
     if let Some(user) = config.and_then(|_| kontra_host::presets::folder()) {

@@ -877,12 +877,14 @@ fn browser_separates_picked_loaded_loading_and_enforces_explicit_load_intent() {
     app.view.library = Some(1);
     app.view.picked = Some((1, 0));
     settle(&mut ui, &mut app);
-    assert!(
-        ui.rect("browser-load-unavailable").is_some(),
-        "mismatched snapshot must show honest unavailable reason"
-    );
-    assert!(
-        ui.rect("browser-load-action").is_none(),
-        "incompatible snapshot must not present a destructive load button"
+    let actions = click_id(&mut ui, &mut app, "browser-load-action");
+    assert_eq!(
+        actions,
+        [Action::Load {
+            library: 1,
+            preset: 0,
+            into: None
+        }],
+        "load the snapshot in a fresh part while leaving Strings alone"
     );
 }

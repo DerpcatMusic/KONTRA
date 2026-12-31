@@ -46,18 +46,18 @@ pub(super) use cards::{Carried, cover};
 #[allow(unused_imports)]
 pub(crate) use intent::{
     BrowserContext, BrowserMode, BrowserUiState, LoadKind, LoadPlan, LoadPreference,
-    LoadUnavailable, LoadingTarget, PresetKind, ResultFilter, compatible_parts, emit_load_plan,
-    format_loaded_badge, in_format_scope, is_library_issue, is_library_playable,
-    library_passes_filter, loaded_slots, part_slot_label, preset_kind, preset_passes_filters,
-    resolve_load_intent,
+    LoadUnavailable, LoadingTarget, PresetKind, ResultFilter, emit_load_plan, format_loaded_badge,
+    in_format_scope, is_library_issue, is_library_playable, library_passes_filter, loaded_slots,
+    part_slot_label, preset_kind, preset_passes_filters, resolve_load_intent,
 };
 
 const CARD_RATIO: f64 = 4.;
 const TILE_RATIO: f64 = 2.;
 const GRID_PAD: f32 = NOTCH;
 const GRID_GAP: f32 = HAIR;
-const MAX_INLINE_FORMATS_DOCKED: usize = 3;
-const MAX_INLINE_FORMATS_FULL: usize = 4;
+const FORMAT_BAR_ID: &str = "format-bar";
+const FORMAT_BAR_ITEMS_ID: &str = "format-bar-items";
+const FORMAT_BAR_FOCUS_KEY: &str = "kontra-browser-format-focus";
 
 const SORTS: [LibrarySort; 4] = [
     LibrarySort::NameAsc,
@@ -268,6 +268,22 @@ fn follow(ui: &mut Ui, list: &str, top: f64, h: f64) {
     ui.set_scroll_y(list, y.max(0.) as f32);
 }
 
+/// Keeps `item` in view of horizontal scroll area `list`.
+fn follow_x(ui: &mut Ui, list: &str, item: &str) {
+    let (Some(bar), Some(r)) = (ui.rect(list), ui.rect(item)) else {
+        return;
+    };
+    let at = ui.scroll_x(list);
+    let next = if r.x < bar.x {
+        (at - (bar.x - r.x)).max(0.0)
+    } else if r.x + r.w > bar.x + bar.w {
+        (at + ((r.x + r.w) - (bar.x + bar.w))).max(0.0)
+    } else {
+        return;
+    };
+    ui.set_scroll_x(list, next);
+}
+
 fn hash_key<T: Hash>(v: &T) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     v.hash(&mut h);
@@ -298,10 +314,6 @@ fn type_into(ui: &mut Ui, field_id: &str, search: &mut String, typed: &str) {
         search.push_str(typed);
         ui.focus(field_id);
     }
-}
-
-const fn format_tag(format: Format) -> &'static str {
-    format.tag()
 }
 
 fn libraries_fingerprint(libraries: &[super::Library]) -> u64 {
@@ -757,19 +769,17 @@ pub(crate) fn context_menu_overlay_with(
                         LoadPreference::Auto,
                         recall_override,
                     );
-                    if let LoadPlan::Ready {
-                        kind: LoadKind::Recall { part },
-                        label,
-                        ..
-                    } = plan
-                    {
-                        rows.push(
-                            item(
-                                label,
-                                BrowserCtxAction::RecallPreset(part, *library, *preset),
-                            )
-                            .disabled(loading),
-                        );
+                    if let LoadPlan::Ready { kind, label, .. } = plan {
+                        let action = match kind {
+                            LoadKind::Recall { part } => {
+                                BrowserCtxAction::RecallPreset(part, *library, *preset)
+                            }
+                            LoadKind::Add => BrowserCtxAction::AddPreset(*library, *preset),
+                            LoadKind::Replace { part } => {
+                                BrowserCtxAction::ReplacePreset(part, *library, *preset)
+                            }
+                        };
+                        rows.push(item(label, action).disabled(loading));
                     }
                 } else {
                     rows.push(
@@ -989,16 +999,21 @@ fn format_chip(
     parts.extend(count.map(count_badge));
     let named = count.map_or_else(|| label_text.to_owned(), |n| format!("{label_text} ({n})"));
     let body = htight(parts).pad((TIGHT * 1.5, NOTCH)).shrink(0);
-    let el = if current {
+    let mut el = if current {
         ui::region(t, Plane::Control, body)
     } else if ui.hovered(id) {
         ui::region(t, Plane::Panel, body)
     } else {
         body
+    };
+    if ui.focus_visible(id) {
+        el = ui::framed(t, el);
     }
-    .cursor(Cursor::Pointer)
-    .control(a11y_button(named))
-    .id(id.to_owned());
+    let el = el
+        .cursor(Cursor::Pointer)
+        .control(A11y::new(named, "tab").value(if current { "selected" } else { "" }))
+        .id(id.to_owned())
+        .shrink(0);
     (el, hit)
 }
 
@@ -1389,8 +1404,8 @@ fn top_chrome(
     }
     shelf_row.extend([spacer(), options.el]);
 
-    // Format facet bar: All + top present formats + `More ▾` overflow (always
-    // keeping any selected overflow format visible inline).
+    // Format facet bar: one horizontally scrollable list of All + every present format
+    // (no truncation or `More` popup).
     let present_formats: Vec<(Format, usize)> = Format::ALL
         .into_iter()
         .filter_map(|fmt| {
@@ -1399,99 +1414,95 @@ fn top_chrome(
             keep.then_some((fmt, count))
         })
         .collect();
-    let max_inline = match ctx.mode {
-        BrowserMode::Docked => MAX_INLINE_FORMATS_DOCKED,
-        BrowserMode::FullCanvas => MAX_INLINE_FORMATS_FULL,
-    };
     let format_bar =
         (present_formats.len() > 1 || v.library_view == LibraryView::Separated).then(|| {
             let unified = v.library_view == LibraryView::Unified;
+            let mut chip_ids = Vec::with_capacity(present_formats.len() + 1);
+            let mut chips = Vec::with_capacity(present_formats.len() + 1);
+            let mut scroll_to: Option<String> = None;
+
             let (all, hit) = format_chip(ui, t, "format-All", "All", None, unified);
             if hit {
                 v.library_view = LibraryView::Unified;
+                scroll_to = Some("format-All".to_owned());
             }
-            let mut inline: Vec<(Format, usize)> =
-                present_formats.iter().take(max_inline).copied().collect();
-            let mut overflow: Vec<(Format, usize)> =
-                present_formats.iter().skip(max_inline).copied().collect();
+            chip_ids.push("format-All".to_owned());
+            chips.push(all);
 
-            if !unified
-                && !inline.iter().any(|&(f, _)| f == v.format)
-                && let Some(pos) = overflow.iter().position(|&(f, _)| f == v.format)
-            {
-                let selected_pair = overflow.remove(pos);
-                if let Some(evicted) = inline.pop() {
-                    overflow.insert(0, evicted);
-                }
-                inline.push(selected_pair);
-            }
-
-            let mut chips = vec![all];
-            for (fmt, count) in inline {
+            for (fmt, count) in present_formats {
                 let lbl = fmt.label();
+                let id = format!("format-{lbl}");
                 let current = !unified && v.format == fmt;
-                let (chip, hit) =
-                    format_chip(ui, t, &format!("format-{lbl}"), lbl, Some(count), current);
-                if hit && !current {
-                    (v.library_view, v.format, v.library) = (LibraryView::Separated, fmt, None);
-                    local.scope_library = None;
-                }
-                chips.push(chip);
-            }
-
-            if !overflow.is_empty() {
-                let more_id = "format-more";
-                let hit = activated(ui, more_id);
-                let is_open = toggle_menu(&mut v.menu, more_id, hit);
-                let label_el = htight([
-                    ui::text(t, "More", TextSize::Caption, TextTone::Secondary),
-                    glyph(Icon::Down, SMALL, secondary(), false),
-                ])
-                .pad((TIGHT * 1.5, NOTCH));
-                let trigger = if is_open {
-                    ui::region(t, Plane::Control, label_el)
-                } else if ui.hovered(more_id) {
-                    ui::region(t, Plane::Panel, label_el)
-                } else {
-                    label_el
-                }
-                .cursor(Cursor::Pointer)
-                .control(a11y_button("More formats"))
-                .id(more_id)
-                .shrink(0);
-
-                let more_el = if is_open {
-                    let rows: Vec<MenuItem<Format>> = overflow
-                        .iter()
-                        .map(|&(fmt, count)| {
-                            item(format!("{} ({count})", fmt.label()), fmt)
-                                .selected(!unified && v.format == fmt)
-                        })
-                        .collect();
-                    let mut shown = true;
-                    let (menu_el, picked_fmt) = action_menu_at(
-                        ui,
-                        &ui::menu(t),
-                        more_id,
-                        MenuPlace::default().max_height(TEXT * 16.0),
-                        &mut shown,
-                        rows,
-                    );
-                    if !shown {
-                        v.menu = None;
-                    }
-                    if let Some(fmt) = picked_fmt {
+                let (chip, hit) = format_chip(ui, t, &id, lbl, Some(count), current);
+                if hit {
+                    if !current {
                         (v.library_view, v.format, v.library) = (LibraryView::Separated, fmt, None);
                         local.scope_library = None;
                     }
-                    stack![trigger, ui::frame_menu(t, menu_el)].shrink(0)
-                } else {
-                    trigger
-                };
-                chips.push(more_el);
+                    scroll_to = Some(id.clone());
+                }
+                chip_ids.push(id);
+                chips.push(chip);
             }
 
-            container::strip(t, chips)
+            let mut focused_id: Option<String> = None;
+            let mut nav_target: Option<usize> = None;
+            for (idx, id) in chip_ids.iter().enumerate() {
+                if ui.focused(id.as_str()) {
+                    focused_id = Some(id.clone());
+                }
+                for key in focused_keys(ui, id.as_str()) {
+                    if key.mods.ctrl || key.mods.alt || key.mods.meta {
+                        continue;
+                    }
+                    match key.key {
+                        Key::Right => {
+                            nav_target = Some((idx + 1).min(chip_ids.len().saturating_sub(1)));
+                        }
+                        Key::Left => nav_target = Some(idx.saturating_sub(1)),
+                        Key::Home => nav_target = Some(0),
+                        Key::End => nav_target = Some(chip_ids.len().saturating_sub(1)),
+                        _ => {}
+                    }
+                }
+            }
+
+            if let Some(target_idx) = nav_target
+                && let Some(target_id) = chip_ids.get(target_idx)
+            {
+                ui.focus(target_id.as_str());
+                *ui.local::<Option<String>>(FORMAT_BAR_FOCUS_KEY) = Some(target_id.clone());
+                follow_x(ui, FORMAT_BAR_ID, target_id);
+            } else {
+                let prev_focus = ui.local::<Option<String>>(FORMAT_BAR_FOCUS_KEY).clone();
+                if focused_id != prev_focus {
+                    *ui.local::<Option<String>>(FORMAT_BAR_FOCUS_KEY) = focused_id.clone();
+                    if let Some(id) = focused_id.as_deref()
+                        && ui.focus_visible(id)
+                    {
+                        follow_x(ui, FORMAT_BAR_ID, id);
+                    }
+                } else if let Some(id) = scroll_to {
+                    follow_x(ui, FORMAT_BAR_ID, &id);
+                }
+            }
+
+            let overflows = ui
+                .rect(FORMAT_BAR_ITEMS_ID)
+                .zip(ui.rect(FORMAT_BAR_ID))
+                .is_some_and(|(items, bar)| items.w > bar.w + 0.5);
+            let bottom_pad = if overflows { SPACE + NOTCH } else { 0.0 };
+            let items = container::cells(t, chips)
+                .align(Align::Center)
+                .shrink(0)
+                .id(FORMAT_BAR_ITEMS_ID);
+            row![items]
+                .align(Align::Center)
+                .pad(edges(0., 0., bottom_pad, 0.))
+                .w(Len::Pct(100.))
+                .min_w(0)
+                .scroll_x()
+                .id(FORMAT_BAR_ID)
         });
 
     let scan_banner = app
@@ -2735,12 +2746,6 @@ fn libraries_view(
         .w(Len::Pct(100.))
 }
 
-fn has_multiple_formats(libraries: &[super::Library]) -> bool {
-    libraries
-        .first()
-        .is_some_and(|first| libraries.iter().any(|l| l.format != first.format))
-}
-
 #[allow(clippy::too_many_arguments)]
 fn library_grid_content(
     ui: &mut Ui,
@@ -2751,8 +2756,6 @@ fn library_grid_content(
     starred_only: bool,
     force_compact: bool,
 ) -> Option<(El, u64)> {
-    let show_format_badge =
-        app.view.library_view == LibraryView::Unified && has_multiple_formats(&app.libraries);
     let query = app.view.search.trim().to_owned();
     let (library_view, format, filter, sort, chosen_lib) = (
         app.view.library_view,
@@ -2914,12 +2917,10 @@ fn library_grid_content(
             .and_then(|c| cover_thumb_art(c, n, &l.art));
         let count = l.presets.len().to_string();
         let name = tidy::library(&l.name);
-        let format_badge = show_format_badge.then(|| format_tag(l.format));
         let card_key = hash_key(&(
             tiles_mode as u8,
             name,
             count.as_str(),
-            format_badge,
             l.protection.is_protected(),
             l.offline.as_deref(),
             image.as_ref().map(|img| img.id()),
@@ -2938,7 +2939,6 @@ fn library_grid_content(
                     (name, &count),
                     &l.protection,
                     l.offline.as_deref(),
-                    format_badge,
                     image,
                     chosen,
                     &query,
@@ -2951,7 +2951,6 @@ fn library_grid_content(
                     (name, &count),
                     &l.protection,
                     l.offline.as_deref(),
-                    format_badge,
                     image,
                     CardState { chosen, height },
                     &query,
@@ -3484,7 +3483,7 @@ fn format_count_badge(t: &morf_kit::Tokens, format: Format, libs: usize, patches
         Plane::Control,
         ui::text(
             t,
-            format!("{} {libs}", format.folder_tag()),
+            format!("{} {libs}", format.label()),
             TextSize::Caption,
             TextTone::Primary,
         )
@@ -3594,21 +3593,34 @@ pub(super) fn scan_folder(
 #[cfg(test)]
 mod tests {
     use super::super::{
-        App, Format, Library, LibraryFilter, Loading, Part, Protection, Shelf, view,
+        App, Format, Library, LibraryFilter, LibraryView, Loading, Part, Protection, Shelf, view,
     };
     use super::{
-        BrowserContext, FlatSearchRow, LoadPreference, LoadingTarget, ResultFilter,
-        compute_global_search, scan_line, set_load_preference, set_loading_target,
-        set_result_filter, set_search_scope, view_full, view_with,
+        BrowserContext, FORMAT_BAR_ID, FORMAT_BAR_ITEMS_ID, FlatSearchRow, LoadPreference,
+        LoadingTarget, ResultFilter, compute_global_search, scan_line, set_load_preference,
+        set_loading_target, set_result_filter, set_search_scope, view_full, view_with,
     };
-    use morf::{Button, Buttons, Input, PointerInput, Size as ViewSize, Vec2};
+    use crate::theme::{CONTROL, SIDEBAR};
+    use morf::{
+        A11yRole, Button, Buttons, Input, Key, KeyPress, Mods, PointerInput, Size as ViewSize, Vec2,
+    };
 
-    fn render_browser(ui: &mut morf::Ui, app: &mut App, ctx: BrowserContext) -> Vec<super::Action> {
+    fn render_browser_with_size(
+        ui: &mut morf::Ui,
+        app: &mut App,
+        ctx: BrowserContext,
+        size: ViewSize,
+        input: Input,
+    ) -> Vec<super::Action> {
         let mut actions = Vec::new();
-        ui.begin_frame(Input::default(), ViewSize::new(1180., 780.), 1. / 60.);
+        ui.begin_frame(input, size, 1. / 60.);
         let el = view_with(ui, app, ctx, &mut actions);
         let _ = ui.end_frame(el);
         actions
+    }
+
+    fn render_browser(ui: &mut morf::Ui, app: &mut App, ctx: BrowserContext) -> Vec<super::Action> {
+        render_browser_with_size(ui, app, ctx, ViewSize::new(1180., 780.), Input::default())
     }
 
     fn click_surface(
@@ -4060,5 +4072,218 @@ mod tests {
             ui.rect("recent-1").is_none(),
             "offline recent preset must be excluded under Playable filter"
         );
+    }
+
+    fn multi_format_app() -> App {
+        let formats = [
+            (Format::Kontakt, "Kontakt Pack A"),
+            (Format::Kontakt, "Kontakt Pack B"),
+            (Format::Uvi, "UVI Pack"),
+            (Format::Ample, "Ample Guitar"),
+            (Format::Toontrack, "Toontrack Kit"),
+            (Format::Kontra, "KONTRA Bank"),
+            (Format::Sfz, "SFZ Choir"),
+            (Format::Sf2, "SoundFont Keys"),
+            (Format::Hydrogen, "Hydrogen Drums"),
+        ];
+        App {
+            width: f64::from(SIDEBAR),
+            libraries: formats
+                .into_iter()
+                .map(|(format, name)| Library {
+                    name: name.into(),
+                    format,
+                    presets: vec![format!("{name}.nki")],
+                    ..Library::default()
+                })
+                .collect(),
+            ..App::default()
+        }
+    }
+
+    #[test]
+    fn format_bar_replaces_more_popup_with_genuinely_scrollable_list_in_narrow_layout() {
+        let mut ui = crate::ui();
+        let mut app = multi_format_app();
+        let narrow = ViewSize::new(SIDEBAR, 780.);
+        let ctx = BrowserContext::docked(None);
+        for _ in 0..3 {
+            render_browser_with_size(&mut ui, &mut app, ctx, narrow, Input::default());
+        }
+
+        assert!(
+            ui.rect("format-more").is_none(),
+            "format More popup trigger must be removed"
+        );
+        let bar = ui.rect(FORMAT_BAR_ID).expect("format-bar mounted");
+        let items = ui
+            .rect(FORMAT_BAR_ITEMS_ID)
+            .expect("format-bar-items mounted");
+        assert!(
+            bar.x >= 0.0 && bar.x + bar.w <= SIDEBAR + 0.5,
+            "format-bar must stay within narrow sidebar ({SIDEBAR}px): {bar:?}"
+        );
+        assert!(
+            bar.h <= CONTROL * 2.0,
+            "format-bar must stay single-row without multi-line wrapping: {bar:?}"
+        );
+        assert!(
+            items.w > bar.w + 20.0,
+            "all present formats must exceed narrow viewport width to overflow: items={items:?} bar={bar:?}"
+        );
+
+        for present in [
+            "format-All",
+            "format-Kontakt",
+            "format-UVI",
+            "format-Ample",
+            "format-Toontrack",
+            "format-KONTRA",
+            "format-SFZ",
+            "format-SoundFont",
+            "format-Hydrogen",
+        ] {
+            assert!(
+                ui.rect(present).is_some(),
+                "expected present chip {present}"
+            );
+        }
+        for absent in ["format-Decent Sampler", "format-Samples"] {
+            assert!(
+                ui.rect(absent).is_none(),
+                "zero-count format chip {absent} must stay hidden"
+            );
+        }
+
+        // Plain vertical mouse wheel over the horizontal-only strip genuinely scrolls it right.
+        let wheel_pos = Vec2::new(bar.x + bar.w * 0.5, bar.y + bar.h * 0.25);
+        render_browser_with_size(
+            &mut ui,
+            &mut app,
+            ctx,
+            narrow,
+            Input {
+                pointer: PointerInput {
+                    pos: Some(wheel_pos),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        render_browser_with_size(
+            &mut ui,
+            &mut app,
+            ctx,
+            narrow,
+            Input {
+                pointer: PointerInput {
+                    pos: Some(wheel_pos),
+                    ..Default::default()
+                },
+                wheel: Vec2::new(0.0, 120.0),
+                ..Default::default()
+            },
+        );
+        assert!(
+            ui.scroll_x(FORMAT_BAR_ID) > 0.0,
+            "wheel over format-bar must advance horizontal scroll"
+        );
+    }
+
+    #[test]
+    fn format_bar_supports_keyboard_navigation_auto_scroll_and_accessible_selection() {
+        let mut ui = crate::ui();
+        ui.set_accessibility(true);
+        let mut app = multi_format_app();
+        let narrow = ViewSize::new(SIDEBAR, 780.);
+        let ctx = BrowserContext::docked(None);
+        for _ in 0..3 {
+            render_browser_with_size(&mut ui, &mut app, ctx, narrow, Input::default());
+        }
+
+        // Accessible role, focusability, counts, and selected state on initial unified view.
+        let nodes = ui.access_nodes();
+        let all_node = nodes
+            .iter()
+            .find(|n| n.id.as_str() == "format-All")
+            .expect("format-All a11y node");
+        assert_eq!(all_node.a11y.role, A11yRole::Tab);
+        assert_eq!(all_node.a11y.value.as_deref(), Some("selected"));
+        assert!(all_node.focusable);
+
+        let kontakt_node = nodes
+            .iter()
+            .find(|n| n.id.as_str() == "format-Kontakt")
+            .expect("format-Kontakt a11y node");
+        assert_eq!(kontakt_node.a11y.role, A11yRole::Tab);
+        assert_eq!(kontakt_node.a11y.name, "Kontakt (2)");
+        assert_eq!(kontakt_node.a11y.value.as_deref(), Some(""));
+        assert!(kontakt_node.focusable);
+
+        let send_key = |ui: &mut morf::Ui, app: &mut App, key: Key| {
+            render_browser_with_size(
+                ui,
+                app,
+                ctx,
+                narrow,
+                Input {
+                    keys: vec![KeyPress {
+                        key,
+                        mods: Mods::default(),
+                    }],
+                    ..Default::default()
+                },
+            );
+            render_browser_with_size(ui, app, ctx, narrow, Input::default());
+        };
+
+        // Focus All, jump to End (Hydrogen) -> focus moves and strip scrolls Hydrogen into view.
+        ui.focus("format-All");
+        render_browser_with_size(&mut ui, &mut app, ctx, narrow, Input::default());
+        send_key(&mut ui, &mut app, Key::End);
+        assert!(ui.focused("format-Hydrogen"));
+        let bar = ui.rect(FORMAT_BAR_ID).expect("format-bar");
+        let hydro = ui.rect("format-Hydrogen").expect("format-Hydrogen");
+        assert!(
+            ui.scroll_x(FORMAT_BAR_ID) > 0.0,
+            "jumping to offscreen format must scroll format-bar"
+        );
+        assert!(
+            hydro.x >= bar.x - 0.5 && hydro.x + hydro.w <= bar.x + bar.w + 0.5,
+            "focused format-Hydrogen {hydro:?} must be scrolled into view of {bar:?}"
+        );
+
+        // Enter activates Hydrogen filter and updates accessible selected state.
+        send_key(&mut ui, &mut app, Key::Enter);
+        assert_eq!(app.view.library_view, LibraryView::Separated);
+        assert_eq!(app.view.format, Format::Hydrogen);
+        assert!(ui.rect("library-8").is_some());
+        assert!(ui.rect("library-0").is_none());
+
+        let nodes_after = ui.access_nodes();
+        let hydro_node = nodes_after
+            .iter()
+            .find(|n| n.id.as_str() == "format-Hydrogen")
+            .expect("format-Hydrogen a11y node");
+        assert_eq!(hydro_node.a11y.value.as_deref(), Some("selected"));
+        let all_after = nodes_after
+            .iter()
+            .find(|n| n.id.as_str() == "format-All")
+            .expect("format-All a11y node");
+        assert_eq!(all_after.a11y.value.as_deref(), Some(""));
+
+        // Left moves to SoundFont; Home returns to All and scrolls back to start; Enter restores Unified.
+        send_key(&mut ui, &mut app, Key::Left);
+        assert!(ui.focused("format-SoundFont"));
+        send_key(&mut ui, &mut app, Key::Home);
+        assert!(ui.focused("format-All"));
+        assert!(
+            ui.scroll_x(FORMAT_BAR_ID) <= 0.5,
+            "Home must scroll format-bar back to start, got {}",
+            ui.scroll_x(FORMAT_BAR_ID)
+        );
+        send_key(&mut ui, &mut app, Key::Enter);
+        assert_eq!(app.view.library_view, LibraryView::Unified);
+        assert!(ui.rect("library-0").is_some());
     }
 }

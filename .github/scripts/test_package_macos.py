@@ -14,7 +14,7 @@ class PackageTests(unittest.TestCase):
         self.assertEqual(json.loads(json.dumps(info)), info)
         self.assertEqual(info['CFBundlePackageType'], 'APPL')
         self.assertEqual(info['CFBundleExecutable'], 'KONTRA')
-        self.assertEqual(info['CFBundleIdentifier'], 'audio.matari.kontra-v3.standalone')
+        self.assertEqual(info['CFBundleIdentifier'], 'com.derpcatmusic.kontra.standalone')
         self.assertEqual(info['CFBundleShortVersionString'], '0.3.115')
         self.assertEqual(info['CFBundleVersion'], '0.3.115')
         self.assertEqual(info['KONTRAVersion'], '0.3.115-nightly.preflight')

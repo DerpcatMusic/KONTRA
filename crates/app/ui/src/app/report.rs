@@ -4,11 +4,12 @@
 
 use kontra_design::ui::{self, Plane, PressTone, SwitchKind, TextSize, TextTone};
 use kontra_design::{
-    Icon, LookSet, Tone, Type, a11y_button, activated, edges, glyph, hhair, hstrip, htight,
-    palette, section, vhair, vtight,
+    Icon, LookSet, Tone, Type, a11y_button, activated, edges, glyph, hstrip, htight, palette,
+    section, vhair, vtight,
 };
 use kontra_protocol::{PERF_HISTORY_LEN, PerfSnapshot, PerfStage};
 use morf::prelude::*;
+use morf_kit_data::guide_line;
 
 use super::{Action, App, Part, ScriptIssue, editor::profiler};
 use crate::theme::{CONTROL, HAIR, INSET, MARK, SPACE, TEXT, TIGHT, accent, secondary, warning};
@@ -59,6 +60,29 @@ fn counter_pill(t: &morf_kit::Tokens, label_text: &str, value: String, alert: bo
         htight([section(label_text), val]).pad((SPACE, TIGHT)),
     )
     .shrink(0)
+}
+
+fn history_scale_ceiling(max_pct: f32) -> f32 {
+    let peak = if max_pct.is_finite() {
+        max_pct.max(0.0)
+    } else {
+        0.0
+    };
+    if peak <= 8.5 {
+        10.0
+    } else if peak <= 22.0 {
+        25.0
+    } else if peak <= 45.0 {
+        50.0
+    } else if peak <= 95.0 {
+        100.0
+    } else if peak <= 120.0 {
+        125.0
+    } else if peak <= 145.0 {
+        150.0
+    } else {
+        ((peak / 50.0).ceil() * 50.0).max(200.0)
+    }
 }
 
 fn profiler_view(t: &morf_kit::Tokens, perf: &PerfSnapshot, fallback_voices: u32) -> El {
@@ -144,65 +168,71 @@ fn profiler_view(t: &morf_kit::Tokens, perf: &PerfSnapshot, fallback_voices: u32
         })
         .collect();
 
+    // Keep the original history footprint. Missing seconds stay blank at the left.
     let len = usize::from(perf.history_len).min(PERF_HISTORY_LEN);
-    let empty_slots = PERF_HISTORY_LEN.saturating_sub(len);
-    let mut hist_bars = Vec::with_capacity(PERF_HISTORY_LEN);
-    for _ in 0..empty_slots {
-        hist_bars.push(
-            col![spacer(), morf_kit::rule(t)]
-                .grow(1)
-                .min_w(0)
-                .h(Len::Pct(100.)),
-        );
+    let peak = perf.history_window_max_pct();
+    let ceiling = history_scale_ceiling(peak);
+    let mut layers = Vec::new();
+    let y = |pct: f32| 1. - (pct / ceiling).clamp(0., 1.);
+    if ceiling > 100. {
+        layers.push(guide_line(
+            [(0., y(100.)), (1., y(100.))].into(),
+            palette(LookSet::Kontra).danger,
+            t.stroke.hairline,
+            true,
+        ));
     }
-    let danger = palette(LookSet::Kontra).danger;
-    for i in 0..len {
-        let pct = perf.history_cpu_at(i).max(0.);
-        let h_pct = pct.clamp(2., 100.);
-        let color = if pct >= 100. {
-            danger
-        } else if pct >= 75. {
-            warning()
+    if len > 0 {
+        let mut averages = Vec::with_capacity(len + 1);
+        let mut peaks = Vec::with_capacity(len + 1);
+        for i in 0..len {
+            let bucket = perf.history_bucket_at(i);
+            let x = 1. - (len - i) as f32 / PERF_HISTORY_LEN as f32;
+            averages.push((x, y(bucket.avg_cpu_pct)));
+            peaks.push((x, y(bucket.peak_cpu_pct)));
+            if i + 1 == len {
+                averages.push((1., y(bucket.avg_cpu_pct)));
+                peaks.push((1., y(bucket.peak_cpu_pct)));
+            }
+        }
+        let peak_color = if peak >= 100. {
+            palette(LookSet::Kontra).danger
         } else {
-            accent()
+            warning()
         };
-        hist_bars.push(
-            col![
-                spacer(),
-                flat_swatch(t, color)
-                    .w(Len::Pct(100.))
-                    .h(Len::Pct(h_pct))
-                    .tip(format!("Block -{}: {:.1}% CPU", len - i, pct))
-            ]
-            .grow(1)
-            .min_w(0)
-            .h(Len::Pct(100.)),
-        );
+        layers.push(guide_line(
+            peaks.into(),
+            peak_color,
+            t.stroke.hairline,
+            false,
+        ));
+        layers.push(guide_line(averages.into(), accent(), t.stroke.bold, false));
     }
+    let summary = if len == 0 {
+        "Waiting for audio".to_owned()
+    } else {
+        format!("0–{ceiling:.0}%  ·  peak {peak:.1}%")
+    };
     let history_graph = vtight([
         row![
-            section("64-block CPU history"),
+            section("CPU · last 60s"),
             spacer(),
-            mono_tone(
-                t,
-                format!(
-                    "avg {:.1} µs ({:.1}%) · peak {:.1} µs ({:.1}%)",
-                    perf.total_avg_us, perf.total_cpu_pct, perf.total_peak_us, perf.peak_cpu_pct
-                ),
-                Tone::Dim,
-            ),
+            mono_tone(t, summary, Tone::Dim)
         ]
         .align(Align::Center)
         .w(Len::Pct(100.)),
-        ui::region(
-            t,
-            Plane::Well,
-            hhair(hist_bars).w(Len::Pct(100.)).h(CONTROL * 2.).pad(MARK),
-        )
-        .w(Len::Pct(100.))
-        .a11y(kontra_design::a11y_role("CPU history graph", "group", None)),
+        ui::region(t, Plane::Well, stack(layers).full().pad(MARK))
+            .w(Len::Pct(100.))
+            .h(CONTROL * 2.)
+            .shrink(0)
+            .tip(format!(
+                "Average and peak CPU per second, newest at right · {} missed deadlines",
+                perf.history_window_xruns()
+            ))
+            .a11y(kontra_design::a11y_role("CPU history graph", "group", None)),
     ])
-    .w(Len::Pct(100.));
+    .w(Len::Pct(100.))
+    .shrink(0);
 
     let head = ui::head(
         t,
@@ -293,7 +323,7 @@ fn format_script_status_line(issue: &ScriptIssue) -> (String, TextTone) {
         (msg, TextTone::Warning)
     } else {
         (
-            format!("Slot {slot_num} ({name}, {dialect}): OK"),
+            format!("Slot {slot_num} ({name}, {dialect}): Compiled"),
             TextTone::Secondary,
         )
     }
@@ -301,7 +331,7 @@ fn format_script_status_line(issue: &ScriptIssue) -> (String, TextTone) {
 
 fn part_health_card(t: &morf_kit::Tokens, idx: usize, part: &Part) -> El {
     let mut rows = Vec::new();
-    let title = if part.library.is_empty() {
+    let title = if part.library.is_empty() || part.name.eq_ignore_ascii_case(&part.library) {
         format!("{}. {}", idx + 1, part.name)
     } else {
         format!("{}. {} ({})", idx + 1, part.name, part.library)
@@ -365,6 +395,33 @@ fn part_health_card(t: &morf_kit::Tokens, idx: usize, part: &Part) -> El {
     );
 
     if let Some(h) = &part.health_summary {
+        if let Some(base) = &h.source_file {
+            let requested = part
+                .file_path
+                .as_deref()
+                .and_then(|path| path.rsplit(['/', '\\']).next());
+            let source = match requested {
+                Some(file) if file != base => format!("Loaded {file} using {base}"),
+                _ => format!("Source · {base}"),
+            };
+            rows.push(
+                ui::text(t, source, TextSize::Caption, TextTone::Secondary)
+                    .wrap_text()
+                    .w(Len::Pct(100.)),
+            );
+        }
+        if h.zones_dormant > 0 {
+            rows.push(
+                ui::text(
+                    t,
+                    "Dormant zones wait for their group to activate.",
+                    TextSize::Caption,
+                    TextTone::Secondary,
+                )
+                .wrap_text()
+                .w(Len::Pct(100.)),
+            );
+        }
         for gap in h.runtime_gaps.iter().chain(&h.unsupported_ui) {
             rows.push(
                 ui::text(t, gap.clone(), TextSize::Caption, TextTone::Warning)
@@ -387,6 +444,16 @@ fn part_health_card(t: &morf_kit::Tokens, idx: usize, part: &Part) -> El {
     }
 
     if !part.script_issues.is_empty() {
+        rows.push(
+            ui::text(
+                t,
+                "Runtime issues appear as scripts run. Unplayed events remain untested.",
+                TextSize::Caption,
+                TextTone::Secondary,
+            )
+            .wrap_text()
+            .w(Len::Pct(100.)),
+        );
         for issue in &part.script_issues {
             let (line, tone) = format_script_status_line(issue);
             rows.push(
@@ -869,6 +936,42 @@ mod tests {
                 face.is_some_and(|f| f.contains("Mono")),
                 "µs readout {t:?} must use Geist Mono face, got {face:?}"
             );
+        }
+    }
+
+    #[test]
+    fn history_scale_ceiling_zooms_low_usage_and_exposes_overload_above_budget() {
+        assert_eq!(history_scale_ceiling(0.0), 10.0);
+        assert_eq!(history_scale_ceiling(5.2), 10.0);
+        assert_eq!(history_scale_ceiling(15.0), 25.0);
+        assert_eq!(history_scale_ceiling(35.0), 50.0);
+        assert_eq!(history_scale_ceiling(80.0), 100.0);
+        assert_eq!(history_scale_ceiling(110.0), 125.0);
+        assert_eq!(history_scale_ceiling(135.0), 150.0);
+        assert_eq!(history_scale_ceiling(180.0), 200.0);
+    }
+
+    #[test]
+    fn history_uses_one_compact_heading_and_keeps_the_stage_readings() {
+        let mut collector = kontra_protocol::PerfCollector::new();
+        collector.record_block(
+            [0; kontra_protocol::PERF_STAGES],
+            13_333_333,
+            512,
+            48_000.,
+            4,
+        );
+        let tree = profiler_view(
+            &kontra_design::Look::GRAPHITE.kit(),
+            collector.snapshot(),
+            4,
+        );
+        let mut texts = Vec::new();
+        collect_texts(&tree, &mut texts);
+        assert!(texts.iter().any(|(t, _)| *t == "CPU · last 60s"));
+        assert!(texts.iter().any(|(t, _)| t.contains("peak 125.0%")));
+        for stage in PerfStage::ALL {
+            assert!(texts.iter().any(|(t, _)| *t == stage.name()));
         }
     }
 }

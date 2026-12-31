@@ -153,17 +153,16 @@ pub(super) enum LexState {
     LuauLongString { eq_count: u8 },
 }
 
-/// Tokenizes all lines in `lines`, propagating [`LexState`] across line boundaries.
+/// Computes the outgoing cross-line [`LexState`] for `line` without allocating token spans.
+///
+/// Always agrees with `tokenize_line(lang, state, line).1`, allowing huge scripts to maintain
+/// per-line lexer checkpoints in a single allocation-free pass and tokenize only visible rows.
 #[must_use]
-pub(super) fn tokenize_lines<'a>(lang: ScriptLang, lines: &'a [String]) -> Vec<Vec<Span<'a>>> {
-    let mut state = LexState::default();
-    let mut out = Vec::with_capacity(lines.len());
-    for line in lines {
-        let (spans, next_state) = tokenize_line(lang, state, line);
-        state = next_state;
-        out.push(spans);
+pub(super) fn advance_lex_state(lang: ScriptLang, state: LexState, line: &str) -> LexState {
+    match lang {
+        ScriptLang::Ksp => advance_ksp_state(state, line),
+        ScriptLang::Luau => advance_luau_state(state, line),
     }
-    out
 }
 
 /// Tokenizes a single `line` starting from `state`, returning `(spans, next_state)`.
@@ -402,6 +401,82 @@ fn is_ksp_builtin_const(ident: &str) -> bool {
         }
     }
     upper_count >= 2
+}
+
+fn advance_ksp_state(mut state: LexState, line: &str) -> LexState {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    while let Some(b) = byte_at(bytes, i) {
+        if let LexState::KspBlockComment { mut depth } = state {
+            while let Some(cb) = byte_at(bytes, i) {
+                match cb {
+                    b'{' => {
+                        depth = depth.saturating_add(1);
+                        i += 1;
+                    }
+                    b'}' => {
+                        depth = depth.saturating_sub(1);
+                        i += 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => i += 1,
+                }
+            }
+            state = if depth == 0 {
+                LexState::Normal
+            } else {
+                LexState::KspBlockComment { depth }
+            };
+            continue;
+        }
+
+        match b {
+            b'{' => {
+                let mut depth = 1u16;
+                i += 1;
+                while depth > 0
+                    && let Some(cb) = byte_at(bytes, i)
+                {
+                    match cb {
+                        b'{' => {
+                            depth = depth.saturating_add(1);
+                            i += 1;
+                        }
+                        b'}' => {
+                            depth = depth.saturating_sub(1);
+                            i += 1;
+                        }
+                        _ => i += 1,
+                    }
+                }
+                if depth > 0 {
+                    state = LexState::KspBlockComment { depth };
+                }
+            }
+            b'/' if byte_at(bytes, i + 1) == Some(b'/') => break,
+            b'"' => {
+                i += 1;
+                while let Some(cb) = byte_at(bytes, i) {
+                    if cb == b'\\' && i + 1 < len {
+                        i += 1;
+                        i += char_len_at(line, i);
+                    } else if cb == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+
+    state
 }
 
 fn tokenize_ksp_line<'a>(mut state: LexState, line: &'a str) -> (Vec<Span<'a>>, LexState) {
@@ -742,6 +817,75 @@ fn find_luau_long_close(bytes: &[u8], start: usize, eq_count: u8) -> Option<usiz
         j += 1;
     }
     None
+}
+
+fn advance_luau_state(mut state: LexState, line: &str) -> LexState {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    while let Some(b) = byte_at(bytes, i) {
+        if let LexState::LuauBlockComment { eq_count } = state {
+            if let Some(close_end) = find_luau_long_close(bytes, i, eq_count) {
+                i = close_end;
+                state = LexState::Normal;
+                continue;
+            }
+            break;
+        }
+        if let LexState::LuauLongString { eq_count } = state {
+            if let Some(close_end) = find_luau_long_close(bytes, i, eq_count) {
+                i = close_end;
+                state = LexState::Normal;
+                continue;
+            }
+            break;
+        }
+
+        match b {
+            b'-' if byte_at(bytes, i + 1) == Some(b'-') => {
+                if let Some((eq_count, open_len)) = match_luau_long_open(bytes, i + 2) {
+                    let body_start = i + 2 + open_len;
+                    if let Some(close_end) = find_luau_long_close(bytes, body_start, eq_count) {
+                        i = close_end;
+                        continue;
+                    }
+                    state = LexState::LuauBlockComment { eq_count };
+                }
+                break;
+            }
+            b'[' => {
+                if let Some((eq_count, open_len)) = match_luau_long_open(bytes, i) {
+                    let body_start = i + open_len;
+                    if let Some(close_end) = find_luau_long_close(bytes, body_start, eq_count) {
+                        i = close_end;
+                        continue;
+                    }
+                    state = LexState::LuauLongString { eq_count };
+                    break;
+                }
+                i += 1;
+            }
+            b'"' | b'\'' => {
+                let quote = b;
+                i += 1;
+                while let Some(cb) = byte_at(bytes, i) {
+                    if cb == b'\\' && i + 1 < len {
+                        i += 1;
+                        i += char_len_at(line, i);
+                    } else if cb == quote {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+
+    state
 }
 
 fn tokenize_luau_line<'a>(mut state: LexState, line: &'a str) -> (Vec<Span<'a>>, LexState) {
@@ -1266,5 +1410,40 @@ end";
         let _ = round_trip_check(ScriptLang::Ksp, weird);
         let weird_lua = "local s = 'café unclosed\n--[[ unclosed — 🎻";
         let _ = round_trip_check(ScriptLang::Luau, weird_lua);
+    }
+
+    #[test]
+    fn advance_lex_state_matches_full_tokenizer_across_ksp_and_luau_constructs() {
+        let ksp = "\
+{ outer { nested
+  still nested } still outer
+} on init // { not a block comment
+  message(\"brace { and \\\"quote\\\" inside string\")
+  { inline } { multi
+  日本語 🎵 } declare $x := 1
+  { unclosed";
+        let mut st = LexState::default();
+        for line in ksp.split('\n') {
+            let (_, full_next) = tokenize_line(ScriptLang::Ksp, st, line);
+            let fast_next = advance_lex_state(ScriptLang::Ksp, st, line);
+            assert_eq!(fast_next, full_next, "KSP state mismatch on {line:?}");
+            st = full_next;
+        }
+
+        let luau = "\
+--[=[ multi-line comment
+  with ]] fake close and UTF-8 🎻
+]=] local a = \"[=[not long\" -- [[not comment
+local b = [==[ long string
+  with ]=] fake close
+]==]
+local c = 'escaped \\' quote' --[[ unclosed";
+        let mut st = LexState::default();
+        for line in luau.split('\n') {
+            let (_, full_next) = tokenize_line(ScriptLang::Luau, st, line);
+            let fast_next = advance_lex_state(ScriptLang::Luau, st, line);
+            assert_eq!(fast_next, full_next, "Luau state mismatch on {line:?}");
+            st = full_next;
+        }
     }
 }

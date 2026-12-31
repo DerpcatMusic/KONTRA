@@ -16,7 +16,6 @@ const KEEP: Duration = Duration::from_secs(10);
 const PEER_POLL: Duration = Duration::from_millis(20);
 const MAX_PEER_POLLS: usize = 1_500;
 const FOLDER: &str = "kontra-v3";
-const INDEX_VERSION: u32 = 1;
 
 fn nki(path: &Path) -> bool {
     path.extension()
@@ -42,36 +41,24 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
     serde_json::from_slice(&bytes).ok()
 }
 
-fn under_dir(dir: &Path, rel: &Path) -> PathBuf {
-    if rel.as_os_str().is_empty() {
-        dir.to_path_buf()
-    } else {
-        dir.join(rel)
-    }
+fn load_index_shared(path: &Path) -> Option<index::IndexSnapshot> {
+    use std::io::Read as _;
+    let mut file = open_read_shared(path).ok()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    index::decode_snapshot(&bytes)
 }
 
-fn load_index_shared(path: &Path) -> Option<Vec<Library>> {
-    #[derive(serde::Deserialize)]
-    struct IndexFile {
-        version: u32,
-        libraries: Vec<Library>,
-    }
-    let file = read_json::<IndexFile>(path).filter(|f| f.version == INDEX_VERSION)?;
-    Some(
-        file.libraries
-            .into_iter()
-            .map(|mut l| {
-                let dir = l.dir.clone();
-                for p in l.presets.iter_mut().chain(&mut l.art) {
-                    *p = under_dir(&dir, p);
-                }
-                for (p, _) in &mut l.stamps {
-                    *p = under_dir(&dir, p);
-                }
-                l
-            })
-            .collect(),
-    )
+fn explicit_roots(roots: &[Root]) -> Vec<Root> {
+    let mut out: Vec<Root> = roots
+        .iter()
+        .map(|r| Root {
+            auto: false,
+            ..r.clone()
+        })
+        .collect();
+    kontra_library::normalize_roots(&mut out);
+    out
 }
 
 /// What the scan thread does before the catalog scan.
@@ -92,9 +79,8 @@ enum ScanTurn {
 
 struct Scanned {
     catalog: Catalog,
-    auto: Option<Vec<Root>>,
-    found: Option<Vec<Root>>,
-    auto_detected: bool,
+    detected: Option<Vec<Root>>,
+    root_stamps: Vec<index::RootStamp>,
     moved: Vec<(PathBuf, PathBuf)>,
 }
 
@@ -136,9 +122,7 @@ pub struct Browser {
     pub generation: u64,
     scan: Option<Running>,
     pending_scan: Option<Find>,
-    discovering: bool,
-    quick_due: bool,
-    auto: Vec<Root>,
+    root_stamps: Vec<index::RootStamp>,
     flatpak: Option<String>,
     prefs_path: Option<PathBuf>,
     cache_path: Option<PathBuf>,
@@ -166,9 +150,10 @@ impl Drop for Browser {
 }
 
 impl Browser {
-    /// Opens prefs from `config` (falling back to v2's roots on first run) and
-    /// schedules an initial scan (launched on the first [`Self::poll`] or merged
-    /// into an immediate [`Self::discover`] / [`Self::add_root`] without double-spawning).
+    /// Opens prefs from `config` (falling back to v2's manual roots on first run),
+    /// loads cached index entries strictly within explicit `prefs.roots` (ignoring
+    /// legacy `prefs.found` auto roots), and schedules an initial scan only when
+    /// explicit roots are not already covered by a fresh warm index.
     #[must_use]
     pub fn open(config: Option<&Path>, cache: Option<&Path>) -> Self {
         let prefs_path = config.map(|c| c.join(FOLDER).join("prefs.json"));
@@ -181,13 +166,21 @@ impl Browser {
             });
         let saved_prefs = prefs.clone();
         let normalized = prefs.normalize_roots();
+        let active_roots = explicit_roots(&prefs.roots);
         let index_path = config.map(|c| c.join(FOLDER).join("library-index.json"));
-        let libraries = index_path
-            .as_deref()
-            .and_then(load_index_shared)
+        let snapshot = index_path.as_deref().and_then(load_index_shared);
+        let libraries = snapshot
+            .as_ref()
+            .map(|s| index::in_scope(&s.libraries, &active_roots))
             .unwrap_or_default();
-        let needs_initial_scan =
-            config.is_some() || !prefs.roots.is_empty() || !prefs.found.is_empty();
+        let root_stamps = snapshot
+            .as_ref()
+            .map(|s| index::roots_in_scope(&s.roots, &active_roots))
+            .unwrap_or_default();
+        let needs_initial_scan = !active_roots.is_empty()
+            && !snapshot
+                .as_ref()
+                .is_some_and(|s| index::is_fresh_for_roots(&active_roots, s, &libraries));
         let now = Instant::now();
         let mut browser = Self {
             prefs,
@@ -199,9 +192,7 @@ impl Browser {
             generation: 1,
             scan: None,
             pending_scan: needs_initial_scan.then_some(Find::Nothing),
-            discovering: false,
-            quick_due: false,
-            auto: Vec::new(),
+            root_stamps,
             flatpak: discover::flatpak_app(),
             prefs_path,
             cache_path: cache.map(|c| c.join(FOLDER).join("bank-cache.json")),
@@ -242,28 +233,25 @@ impl Browser {
         self.on_ready = Some(Arc::new(ready));
     }
 
+    /// Rescans the user's explicit configured roots without broad discovery.
+    ///
+    /// Use [`Self::auto_detect`] for explicit opt-in folder auto-detection.
     pub fn discover(&mut self) {
-        self.discovering = true;
-        self.quick_due = true;
         self.rescan();
     }
 
+    /// Manually rescans the user's configured roots without broad discovery.
     pub fn refresh(&mut self) {
-        self.quick_due = self.discovering;
         self.rescan();
     }
 
+    /// Opt-in bounded library folder auto-detection (routes to [`Self::auto_detect`]).
     pub fn scan_machine(&mut self) {
-        self.start(Find::Machine);
+        self.auto_detect();
     }
 
-    /// Runs fast cross-platform staged auto-detection (`discover::auto_detect`),
-    /// clearing hidden roots so previously removed folders are re-evaluated cleanly.
+    /// Search on request, respecting folders the user has removed.
     pub fn auto_detect(&mut self) {
-        if !self.prefs.hidden.is_empty() {
-            self.prefs.hidden.clear();
-            self.changed();
-        }
         self.start(Find::AutoDetect);
     }
 
@@ -306,9 +294,7 @@ impl Browser {
 
     #[must_use]
     pub fn roots(&self) -> Vec<Root> {
-        let mut auto = self.auto.clone();
-        auto.extend(self.prefs.found.iter().cloned());
-        discover::merge(&self.prefs.roots, &auto, &self.prefs.hidden)
+        explicit_roots(&self.prefs.roots)
     }
 
     #[must_use]
@@ -351,7 +337,7 @@ impl Browser {
                         .catalog
                         .libraries
                         .iter()
-                        .filter(|l| path_identity(&l.dir).starts_with(&root_id))
+                        .filter(|l| root.contains_path(&l.dir))
                         .cloned()
                         .collect();
                     let formats = kontra_library::format_counts(&matching);
@@ -379,12 +365,7 @@ impl Browser {
     }
 
     pub fn rescan(&mut self) {
-        let find = if std::mem::take(&mut self.quick_due) {
-            Find::Quick
-        } else {
-            Find::Nothing
-        };
-        self.start(find);
+        self.start(Find::Nothing);
     }
 
     fn start(&mut self, find: Find) {
@@ -395,12 +376,7 @@ impl Browser {
         let progress = Arc::new(Progress::default());
         progress.pause(self.paused);
         let (send, receive) = mpsc::channel();
-        let (user, known, hidden, found) = (
-            self.prefs.roots.clone(),
-            self.auto.clone(),
-            self.prefs.hidden.clone(),
-            self.prefs.found.clone(),
-        );
+        let (user, hidden) = (self.roots(), self.prefs.hidden.clone());
         let (cache_path, index_path) = (self.cache_path.clone(), self.index_path.clone());
         let mut previous = self.catalog.libraries.clone();
         let (scanning, on_ready) = (Arc::clone(&progress), self.on_ready.clone());
@@ -408,6 +384,7 @@ impl Browser {
         let (scan, saved) = (self.scans, Arc::clone(&self.saved));
         let (worker_gate, busy_waits) =
             (Arc::clone(&self.worker_gate), Arc::clone(&self.busy_waits));
+        let run_auto_detect = matches!(find, Find::AutoDetect | Find::Machine);
         let spawned = std::thread::Builder::new()
             .name("kontra-scan".into())
             .spawn(move || {
@@ -441,32 +418,22 @@ impl Browser {
                             ScanTurn::Busy => {
                                 busy_exhausted = true;
                                 busy_waits.fetch_add(1, Ordering::Release);
-                                let peer_libs = wait_for_peer_scan(path, &scanning);
+                                let peer_snapshot = wait_for_peer_scan(path, &scanning);
                                 if scanning.cancel.load(Ordering::Relaxed) {
                                     return;
                                 }
-                                if !matches!(find, Find::Machine | Find::AutoDetect)
-                                    && let Some(libraries) = peer_libs
-                                {
-                                    let idx_mtime =
-                                        std::fs::metadata(path).and_then(|m| m.modified()).ok();
-                                    let uncovered_newer_root = user.iter().any(|r| {
-                                        !libraries.iter().any(|l| l.dir.starts_with(&r.path))
-                                            && idx_mtime.is_some_and(|im| {
-                                                std::fs::metadata(&r.path)
-                                                    .and_then(|m| m.modified())
-                                                    .is_ok_and(|rm| rm > im)
-                                            })
-                                    });
-                                    if !uncovered_newer_root {
+                                if !run_auto_detect && let Some(snapshot) = peer_snapshot {
+                                    let libraries = index::in_scope(&snapshot.libraries, &user);
+                                    if index::is_fresh_for_roots(&user, &snapshot, &libraries) {
+                                        let root_stamps =
+                                            index::roots_in_scope(&snapshot.roots, &user);
                                         let _ = send.send(Scanned {
                                             catalog: Catalog {
                                                 libraries,
                                                 ..Catalog::default()
                                             },
-                                            auto: None,
-                                            found: None,
-                                            auto_detected: false,
+                                            detected: None,
+                                            root_stamps,
                                             moved: Vec::new(),
                                         });
                                         if let Some(ready) = &on_ready {
@@ -482,44 +449,30 @@ impl Browser {
                         return;
                     }
                 }
-                if let Some(saved_libs) = index_path.as_deref().and_then(load_index_shared)
-                    && !saved_libs.is_empty()
+                if let Some(saved_snapshot) = index_path.as_deref().and_then(load_index_shared)
+                    && !saved_snapshot.libraries.is_empty()
                 {
-                    previous = saved_libs;
+                    previous = saved_snapshot.libraries;
                 }
-                let (mut auto, mut found_now, mut auto_detected, mut all) =
-                    (None, None, false, known);
-                match find {
-                    Find::Nothing => all.extend(found),
-                    Find::Quick => {
-                        let quick = discover::quick(&scanning);
-                        all = quick.clone();
-                        all.extend(found);
-                        auto = Some(quick);
+                let (detected_now, roots) = if run_auto_detect {
+                    let detected = discover::auto_detect(&user, &scanning);
+                    if scanning.cancel.load(Ordering::Relaxed) {
+                        return;
                     }
-                    Find::AutoDetect => {
-                        let detected = discover::auto_detect(&user, &scanning);
-                        if scanning.cancel.load(Ordering::Relaxed) {
-                            return;
-                        }
-                        all.extend(found.iter().cloned());
-                        all.extend(detected.iter().cloned());
-                        found_now = Some(detected);
-                        auto_detected = true;
+                    let mut merged = discover::merge(&user, &detected, &hidden);
+                    let accepted = merged.iter().filter(|r| r.auto).cloned().collect();
+                    for root in &mut merged {
+                        root.auto = false;
                     }
-                    Find::Machine => {
-                        let machine = discover::machine(&scanning);
-                        if scanning.cancel.load(Ordering::Relaxed) {
-                            return;
-                        }
-                        all.extend(machine.iter().cloned());
-                        found_now = Some(machine);
-                    }
-                }
+                    (Some(accepted), merged)
+                } else {
+                    (None, user)
+                };
+                index::retain_in_scope(&mut previous, &roots);
                 scanning.folders.store(0, Ordering::Relaxed);
                 scanning.found.store(0, Ordering::Relaxed);
-                let roots = discover::merge(&user, &all, &hidden);
                 let mut cache = cache_path.as_deref().map(Cache::load).unwrap_or_default();
+                cache.retain_in_scope(&roots);
                 #[cfg(feature = "compat")]
                 cache.invalidate_protected(kontra_format_uvi::has_cached_key);
                 let Some(mut catalog) = kontra_library::scan_incremental(
@@ -535,19 +488,26 @@ impl Browser {
                     return;
                 }
                 let moved = index::reconcile(&previous, &mut catalog, &roots);
+                let root_stamps: Vec<index::RootStamp> = catalog
+                    .roots
+                    .iter()
+                    .map(|r| index::RootStamp {
+                        path: r.path.clone(),
+                        stamp: r.stamp,
+                    })
+                    .collect();
                 if let Some(path) = &cache_path {
                     let _ = path.parent().map(std::fs::create_dir_all);
                     let _ = cache.save(path);
                 }
                 if let Some(path) = &index_path {
-                    save_index(&saved, (scan, true), path, &catalog.libraries);
+                    save_index(&saved, (scan, true), path, &catalog.libraries, &root_stamps);
                 }
                 drop(guard);
                 let _ = send.send(Scanned {
                     catalog,
-                    auto,
-                    found: found_now,
-                    auto_detected,
+                    detected: detected_now,
+                    root_stamps,
                     moved,
                 });
                 if let Some(ready) = &on_ready {
@@ -574,7 +534,11 @@ impl Browser {
         let scanned = match running.result.try_recv() {
             Ok(scanned) => scanned,
             Err(t) => {
-                let partial = running.progress.take_partial();
+                // An opt-in search only gains new roots after successful completion.
+                let mut partial = running.progress.take_partial();
+                if matches!(running.find, Find::AutoDetect | Find::Machine) {
+                    index::retain_in_scope(&mut partial, &self.roots());
+                }
                 for library in &partial {
                     match self
                         .catalog
@@ -610,39 +574,43 @@ impl Browser {
                 l.name
             ));
         }
-        let before_ids: HashSet<PathBuf> = self
-            .roots()
-            .into_iter()
-            .map(|r| path_identity(&r.path))
-            .collect();
-        if let Some(auto) = scanned.auto {
-            self.auto = auto;
-        }
-        if let Some(found) = scanned.found {
-            if scanned.auto_detected {
-                self.prefs.found.extend(found);
-            } else {
-                self.prefs.found = found;
+        self.root_stamps = scanned.root_stamps;
+        if let Some(detected) = scanned.detected {
+            let before_ids: HashSet<PathBuf> = self
+                .roots()
+                .into_iter()
+                .map(|r| path_identity(&r.path))
+                .collect();
+            for mut root in detected {
+                root.auto = false;
+                self.prefs.unhide_root(&root.path);
+                let id = path_identity(&root.path);
+                if !self
+                    .prefs
+                    .roots
+                    .iter()
+                    .any(|r| path_identity(&r.path) == id)
+                {
+                    self.prefs.roots.push(root);
+                }
             }
             self.prefs.normalize_roots();
             self.changed();
-            if scanned.auto_detected {
-                let after_ids: HashSet<PathBuf> = self
-                    .roots()
-                    .into_iter()
-                    .map(|r| path_identity(&r.path))
-                    .collect();
-                let added = after_ids.difference(&before_ids).count();
-                let notice = match added {
-                    0 if after_ids.is_empty() => {
-                        "No library folders were detected; use Add Folder… to pick one.".to_owned()
-                    }
-                    0 => "All detected library folders are already added".to_owned(),
-                    1 => "Added 1 folder".to_owned(),
-                    n => format!("Added {n} folders"),
-                };
-                self.notices.push(notice);
-            }
+            let after_ids: HashSet<PathBuf> = self
+                .roots()
+                .into_iter()
+                .map(|r| path_identity(&r.path))
+                .collect();
+            let added = after_ids.difference(&before_ids).count();
+            let notice = match added {
+                0 if after_ids.is_empty() => {
+                    "No library folders were detected; use Add Folder… to pick one.".to_owned()
+                }
+                0 => "All detected library folders are already added".to_owned(),
+                1 => "Added 1 folder".to_owned(),
+                n => format!("Added {n} folders"),
+            };
+            self.notices.push(notice);
         }
         let mut catalog = scanned.catalog;
         self.with_user(&mut catalog);
@@ -727,7 +695,7 @@ impl Browser {
                     ScanTurn::Unlocked => None,
                     ScanTurn::Busy => return,
                 };
-                save_index(&saved, (scan, false), &path, &libraries);
+                save_index(&saved, (scan, false), &path, &libraries, &[]);
                 drop(guard);
             });
     }
@@ -867,7 +835,7 @@ impl Browser {
             .first()
             .and_then(|p| p.strip_prefix(&l.dir).ok())
             .is_some_and(|rel| folder.join(rel).exists());
-        if self.roots().iter().any(|r| folder.starts_with(&r.path)) {
+        if self.roots().iter().any(|r| r.contains_path(&folder)) {
             self.rescan();
         } else {
             self.push_root(folder, single);
@@ -899,6 +867,21 @@ impl Browser {
             return;
         }
         self.watch.1 = Instant::now();
+        let roots = if !self.catalog.roots.is_empty() {
+            self.catalog.roots.clone()
+        } else {
+            self.root_stamps
+                .iter()
+                .map(|r| kontra_library::RootStatus {
+                    path: r.path.clone(),
+                    stamp: r.stamp,
+                    ..kontra_library::RootStatus::default()
+                })
+                .collect()
+        };
+        if self.catalog.libraries.is_empty() && roots.is_empty() {
+            return;
+        }
         let seen = Catalog {
             libraries: self
                 .catalog
@@ -912,7 +895,7 @@ impl Browser {
                 })
                 .collect(),
             issues: Vec::new(),
-            roots: self.catalog.roots.clone(),
+            roots,
         };
         let (send, receive) = mpsc::channel();
         if std::thread::Builder::new()
@@ -946,28 +929,23 @@ impl Browser {
         // Always record in `hidden` so matching auto/registered roots never resurrect on refresh.
         self.prefs.hide_root(root.path);
         self.prefs.normalize_roots();
+        let active = self.roots();
+        index::retain_in_scope(&mut self.catalog.libraries, &active);
+        self.root_stamps = index::roots_in_scope(&self.root_stamps, &active);
         self.changed();
         self.rescan();
     }
 
     /// Atomically replaces the folder at unified slot `index` with `new_path`:
-    /// preserves slot order for user roots, promotes auto roots to user roots,
-    /// un-hides `new_path`, hides the old path if it was auto/registered, and
-    /// relinks moved libraries when the old folder is missing so starred/recent
-    /// presets survive moves.
+    /// preserves slot order for user roots, un-hides `new_path`, hides the old
+    /// path so it stays excluded after normalization, and relinks moved libraries
+    /// when the old folder is missing so starred/recent presets survive moves.
     pub fn replace_root(&mut self, index: usize, new_path: PathBuf) {
         let Some(old) = self.roots().into_iter().nth(index) else {
             return;
         };
         let old_id = path_identity(&old.path);
         let new_id = path_identity(&new_path);
-        let was_auto_or_found = old.auto
-            || self.auto.iter().any(|r| path_identity(&r.path) == old_id)
-            || self
-                .prefs
-                .found
-                .iter()
-                .any(|r| path_identity(&r.path) == old_id);
         self.prefs.unhide_root(&new_path);
         if let Some(pos) = self
             .prefs
@@ -986,13 +964,16 @@ impl Browser {
         self.prefs
             .found
             .retain(|r| path_identity(&r.path) != old_id);
-        if was_auto_or_found && old_id != new_id {
+        if old_id != new_id {
             self.prefs.hide_root(old.path.clone());
         }
         self.prefs.normalize_roots();
         if old_id != new_id && !old.path.exists() {
             self.relink(old.path, new_path.clone());
         }
+        let active = self.roots();
+        index::retain_in_scope(&mut self.catalog.libraries, &active);
+        self.root_stamps = index::roots_in_scope(&self.root_stamps, &active);
         self.last_added_root = Some(new_path);
         self.changed();
         self.rescan();
@@ -1415,10 +1396,16 @@ fn merge_changed_prefs(base: &Prefs, local: &Prefs, disk: &mut Prefs) {
     }
 }
 
-fn save_index(saved: &Mutex<(u64, bool)>, at: (u64, bool), path: &Path, libraries: &[Library]) {
+fn save_index(
+    saved: &Mutex<(u64, bool)>,
+    at: (u64, bool),
+    path: &Path,
+    libraries: &[Library],
+    roots: &[index::RootStamp],
+) {
     let mut last = saved.lock().unwrap_or_else(PoisonError::into_inner);
     if at >= *last {
-        let _ = index::save(path, libraries);
+        let _ = index::save_with_roots(path, libraries, roots);
         *last = at;
     }
 }
@@ -1447,7 +1434,7 @@ fn turn(index: &Path) -> ScanTurn {
     }
 }
 
-fn wait_for_peer_scan(index: &Path, scanning: &Progress) -> Option<Vec<Library>> {
+fn wait_for_peer_scan(index: &Path, scanning: &Progress) -> Option<index::IndexSnapshot> {
     let lock_path = index.with_file_name("scan.lock");
     for _ in 0..MAX_PEER_POLLS {
         if scanning.cancel.load(Ordering::Relaxed) {
@@ -1456,9 +1443,9 @@ fn wait_for_peer_scan(index: &Path, scanning: &Progress) -> Option<Vec<Library>>
         if let Ok(file) = open_lock_file(&lock_path)
             && file.try_lock_shared().is_ok()
         {
-            let libraries = load_index_shared(index);
+            let snapshot = load_index_shared(index);
             let _ = file.unlock();
-            return libraries;
+            return snapshot;
         }
         std::thread::sleep(PEER_POLL);
     }
@@ -1528,16 +1515,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A root a machine scan found is listed as auto with how its scan went;
-    /// removing it hides it for good, and adding it back unhides it.
+    /// Legacy `prefs.found` auto roots are ignored on launch; explicit roots
+    /// report their status (including missing) and removing/re-adding updates hidden state.
     #[test]
-    fn auto_roots_show_their_status_and_removing_one_hides_it() {
+    fn legacy_found_roots_ignored_on_launch_and_explicit_missing_root_removable() {
         let dir = std::env::temp_dir().join(format!("kontra-browser-auto-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let prefs = dir.join(FOLDER);
         std::fs::create_dir_all(&prefs).unwrap();
         let gone = dir.join("unmounted");
-        let json = serde_json::json!({ "found": [{ "path": gone }] });
+        let legacy_auto = dir.join("legacy-auto");
+        std::fs::create_dir_all(&legacy_auto).unwrap();
+        let json = serde_json::json!({
+            "roots": [{ "path": gone }],
+            "found": [{ "path": legacy_auto }]
+        });
         std::fs::write(prefs.join("prefs.json"), json.to_string()).unwrap();
         let mut b = Browser::open(Some(&dir), None);
         for _ in 0..5000 {
@@ -1547,12 +1539,13 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         let folders = b.folders();
-        assert_eq!(folders.len(), 1);
-        assert!(folders[0].auto && folders[0].problem);
+        assert_eq!(folders.len(), 1, "only explicit roots are active on launch");
+        assert_eq!(folders[0].path, gone);
+        assert!(!folders[0].auto && folders[0].problem);
         assert_eq!(folders[0].summary, "not found");
         b.remove_root(0);
         let again = Browser::open(Some(&dir), None);
-        assert!(again.roots().is_empty(), "a hidden auto root stays hidden");
+        assert!(again.roots().is_empty(), "a removed folder stays removed");
         assert_eq!(again.prefs.hidden, std::slice::from_ref(&gone));
         b.add_root(gone.clone());
         assert!(b.prefs.hidden.is_empty(), "adding a folder unhides it");
@@ -1575,11 +1568,11 @@ mod tests {
                 ..Library::default()
             }]
         };
-        let landed = || load_index_shared(&path).unwrap().remove(0).name;
-        save_index(&saved, (1, true), &path, &named("Final"));
-        save_index(&saved, (1, false), &path, &named("Partial"));
+        let landed = || load_index_shared(&path).unwrap().libraries.remove(0).name;
+        save_index(&saved, (1, true), &path, &named("Final"), &[]);
+        save_index(&saved, (1, false), &path, &named("Partial"), &[]);
         assert_eq!(landed(), "Final");
-        save_index(&saved, (2, false), &path, &named("Next"));
+        save_index(&saved, (2, false), &path, &named("Next"), &[]);
         assert_eq!(landed(), "Next");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1681,13 +1674,22 @@ mod tests {
         }
         assert_eq!(follower.busy_waits(), 1, "follower observed ScanTurn::Busy");
 
-        let peer_libs = vec![Library {
-            id: "peer:1".into(),
-            name: "PeerIndexedLibrary".into(),
-            dir: PathBuf::from("/peer/PeerIndexedLibrary"),
-            presets: vec![PathBuf::from("/peer/PeerIndexedLibrary/Lead.sfz")],
-            ..Library::default()
-        }];
+        let peer_libs = vec![
+            Library {
+                id: "peer:1".into(),
+                name: "PeerIndexedLibrary".into(),
+                dir: dir.join("PeerIndexedLibrary"),
+                presets: vec![dir.join("PeerIndexedLibrary/Lead.sfz")],
+                ..Library::default()
+            },
+            Library {
+                id: "peer:unrelated".into(),
+                name: "UnrelatedOutsideScope".into(),
+                dir: PathBuf::from("/unrelated/OutsideScope"),
+                presets: vec![PathBuf::from("/unrelated/OutsideScope/Leak.sfz")],
+                ..Library::default()
+            },
+        ];
         index::save(&index_path, &peer_libs).unwrap();
         drop(peer_lock);
 
@@ -1710,7 +1712,7 @@ mod tests {
         assert_eq!(
             names,
             ["PeerIndexedLibrary"],
-            "Busy follower must adopt peer's saved index instead of running an unlocked disk scan"
+            "Busy follower must adopt in-scope peer libraries without unlocked disk walk or leaking unrelated libraries"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1982,7 +1984,7 @@ mod tests {
     }
 
     #[test]
-    fn replace_root_preserves_order_promotes_auto_hides_old_and_relinks_moved() {
+    fn replace_root_preserves_order_unhides_and_relinks_moved() {
         let dir = std::env::temp_dir().join(format!(
             "kontra-browser-replace-{}-{:?}",
             std::process::id(),
@@ -1994,9 +1996,8 @@ mod tests {
         let old_b = dir.join("B_missing");
         let new_b = dir.join("B_moved");
         let c = dir.join("C");
-        let auto_old = dir.join("AutoOld");
-        let auto_new = dir.join("AutoNew");
-        for d in [&a, &new_b, &c, &auto_new] {
+        let c_new = dir.join("C_new");
+        for d in [&a, &new_b, &c, &c_new] {
             std::fs::create_dir_all(d).unwrap();
         }
 
@@ -2018,8 +2019,8 @@ mod tests {
                 auto: false,
             },
         ];
-        b.auto = vec![Root {
-            path: auto_old.clone(),
+        b.prefs.found = vec![Root {
+            path: c.clone(),
             single: false,
             auto: true,
         }];
@@ -2053,26 +2054,26 @@ mod tests {
             "recent preset must relink when old root is missing"
         );
 
-        // Replace auto root at slot 3: promotes to user root and hides auto_old so it never returns.
-        b.replace_root(3, auto_new.clone());
+        // Replacing a root that also existed in legacy `prefs.found` prunes and hides the old path.
+        b.replace_root(2, c_new.clone());
         assert!(
             b.roots()
                 .iter()
-                .any(|r| path_identity(&r.path) == path_identity(&auto_new) && !r.auto),
-            "replaced auto root must be promoted to user root"
+                .any(|r| path_identity(&r.path) == path_identity(&c_new) && !r.auto),
+            "replaced root must remain an explicit user root"
         );
         assert!(
             !b.roots()
                 .iter()
-                .any(|r| path_identity(&r.path) == path_identity(&auto_old)),
-            "old auto root must stay hidden"
+                .any(|r| path_identity(&r.path) == path_identity(&c)),
+            "old root must stay removed"
         );
         assert!(
             b.prefs
                 .hidden
                 .iter()
-                .any(|h| path_identity(h) == path_identity(&auto_old)),
-            "old auto path must be recorded in prefs.hidden"
+                .any(|h| path_identity(h) == path_identity(&c)),
+            "old path matching legacy found must be recorded in prefs.hidden"
         );
 
         // Clear Kontakt snapshot override works cleanly.
@@ -2086,7 +2087,7 @@ mod tests {
     }
 
     #[test]
-    fn remove_root_never_resurrects_ghost_matching_auto_root() {
+    fn remove_root_never_resurrects_ghost_matching_legacy_found_root() {
         let dir = std::env::temp_dir().join(format!(
             "kontra-browser-no-ghost-{}-{:?}",
             std::process::id(),
@@ -2107,17 +2108,12 @@ mod tests {
             single: false,
             auto: true,
         }];
-        b.auto = vec![Root {
-            path: shared.clone(),
-            single: false,
-            auto: true,
-        }];
 
-        // Removing the user root that also exists in `auto` and `found` must hide it so no ghost returns.
+        // Removing the user root that also exists in legacy `found` must prune and hide it.
         b.remove_root(0);
         assert!(
             b.roots().is_empty(),
-            "removed root must not resurrect from auto/found: {:?}",
+            "removed root must not resurrect from legacy found: {:?}",
             b.roots()
         );
         assert!(b.prefs.found.is_empty());
@@ -2397,6 +2393,351 @@ mod tests {
             col_peer,
             after_collision,
         ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_uses_explicit_roots_only_and_skips_startup_scan_with_warm_legacy_index() {
+        let dir = std::env::temp_dir().join(format!(
+            "kontra-browser-explicit-warm-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = dir.join("cfg");
+        let cache = dir.join("cache");
+        let prefs_dir = cfg.join(FOLDER);
+        std::fs::create_dir_all(&prefs_dir).unwrap();
+
+        let explicit = dir.join("ExplicitRoot");
+        let in_scope_lib = explicit.join("Strings");
+        std::fs::create_dir_all(&in_scope_lib).unwrap();
+        std::fs::write(in_scope_lib.join("Violin.sfz"), "<region> sample=*sine\n").unwrap();
+
+        let legacy_roots: Vec<PathBuf> = (0..5)
+            .map(|i| {
+                let p = dir.join(format!("LegacyAuto{i}"));
+                let lib = p.join(format!("LeakLib{i}"));
+                std::fs::create_dir_all(&lib).unwrap();
+                std::fs::write(lib.join("Leak.sfz"), "<region> sample=*sine\n").unwrap();
+                p
+            })
+            .collect();
+
+        std::fs::write(
+            prefs_dir.join("prefs.json"),
+            serde_json::json!({
+                "roots": [{ "path": explicit, "single": false }],
+                "found": legacy_roots
+                    .iter()
+                    .map(|p| serde_json::json!({ "path": p, "single": false }))
+                    .collect::<Vec<_>>(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Build a legacy v1 library-index.json (no `roots` field) containing both the
+        // in-scope library (with real mtime stamp), a cached offline library inside the
+        // explicit root, and unrelated libraries from all 5 legacy auto roots.
+        let stamp = index::mtime(&in_scope_lib).unwrap();
+        let mut legacy_libs = vec![
+            Library {
+                id: "dir:strings".into(),
+                dir: in_scope_lib.clone(),
+                name: "Strings".into(),
+                presets: vec![in_scope_lib.join("Violin.sfz")],
+                stamps: vec![(in_scope_lib.clone(), stamp)],
+                ..Library::default()
+            },
+            Library {
+                id: "dir:offline".into(),
+                dir: explicit.join("OfflineDriveLib"),
+                name: "OfflineDriveLib".into(),
+                offline: Some("not found".into()),
+                presets: vec![explicit.join("OfflineDriveLib/Pad.sfz")],
+                ..Library::default()
+            },
+        ];
+        for (i, lr) in legacy_roots.iter().enumerate() {
+            let lib = lr.join(format!("LeakLib{i}"));
+            let s = index::mtime(&lib).unwrap();
+            legacy_libs.push(Library {
+                id: format!("dir:leak{i}"),
+                dir: lib.clone(),
+                name: format!("LeakLib{i}"),
+                presets: vec![lib.join("Leak.sfz")],
+                stamps: vec![(lib, s)],
+                ..Library::default()
+            });
+        }
+        let index_path = prefs_dir.join("library-index.json");
+        index::save(&index_path, &legacy_libs).unwrap();
+
+        // Launch with warm legacy index: ONLY explicit root active, ONLY in-scope libraries
+        // (including cached offline info) visible, ZERO startup scans!
+        let mut b = Browser::open(Some(&cfg), Some(&cache));
+        assert_eq!(b.roots().len(), 1);
+        assert_eq!(b.roots()[0].path, explicit);
+        assert_eq!(b.folders().len(), 1);
+        assert!(!b.scanning(), "warm index must not schedule a startup scan");
+        assert!(!b.poll());
+        assert_eq!(
+            b.scan_spawns(),
+            0,
+            "warm launch must spawn zero scan threads"
+        );
+        let mut names: Vec<&str> = b
+            .catalog
+            .libraries
+            .iter()
+            .map(|l| l.name.as_str())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            ["OfflineDriveLib", "Strings"],
+            "cached out-of-scope rows must not leak into catalog; cached offline info stays"
+        );
+        let offline = b
+            .catalog
+            .libraries
+            .iter()
+            .find(|l| l.name == "OfflineDriveLib")
+            .unwrap();
+        assert_eq!(offline.offline.as_deref(), Some("not found"));
+
+        // Manual refresh scans ONLY the explicit root (never legacy prefs.found) and
+        // prunes out-of-scope rows from the saved index.
+        b.refresh();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while b.scanning() && Instant::now() < deadline {
+            b.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        b.poll();
+        assert!(!b.scanning());
+        let mut after_refresh: Vec<&str> = b
+            .catalog
+            .libraries
+            .iter()
+            .map(|l| l.name.as_str())
+            .collect();
+        after_refresh.sort_unstable();
+        assert_eq!(after_refresh, ["OfflineDriveLib", "Strings"]);
+        let saved_snap = load_index_shared(&index_path).unwrap();
+        assert_eq!(saved_snap.libraries.len(), 2);
+        assert_eq!(saved_snap.roots.len(), 1);
+        assert_eq!(saved_snap.roots[0].path, explicit);
+
+        // Second launch with pruned stamped index also spawns zero startup scans.
+        let mut relaunched = Browser::open(Some(&cfg), Some(&cache));
+        assert!(!relaunched.scanning());
+        assert!(!relaunched.poll());
+        assert_eq!(relaunched.scan_spawns(), 0);
+        assert_eq!(relaunched.catalog.libraries.len(), 2);
+
+        drop((b, relaunched));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_with_no_explicit_roots_does_not_scan_or_leak_cached_libraries() {
+        let dir = std::env::temp_dir().join(format!(
+            "kontra-browser-empty-explicit-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = dir.join("cfg");
+        let prefs_dir = cfg.join(FOLDER);
+        std::fs::create_dir_all(&prefs_dir).unwrap();
+        let legacy = dir.join("LegacyAuto");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(
+            prefs_dir.join("prefs.json"),
+            serde_json::json!({
+                "roots": [],
+                "found": [{ "path": legacy, "single": false }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        index::save(
+            &prefs_dir.join("library-index.json"),
+            &[Library {
+                id: "dir:leak".into(),
+                dir: legacy.join("Leak"),
+                name: "Leak".into(),
+                ..Library::default()
+            }],
+        )
+        .unwrap();
+
+        let mut b = Browser::open(Some(&cfg), None);
+        assert!(b.roots().is_empty());
+        assert!(b.folders().is_empty());
+        assert!(b.catalog.libraries.is_empty());
+        assert!(!b.scanning());
+        assert!(!b.poll());
+        assert_eq!(b.scan_spawns(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn busy_follower_ignores_unrelated_peer_index_and_scans_own_explicit_root() {
+        let dir = std::env::temp_dir().join(format!(
+            "kontra-browser-peer-scope-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = dir.join("cfg");
+        let own_root = dir.join("OwnRoot");
+        let own_lib = own_root.join("OwnLib");
+        std::fs::create_dir_all(&own_lib).unwrap();
+        std::fs::write(own_lib.join("Lead.sfz"), "<region> sample=*sine\n").unwrap();
+
+        let prefs_dir = cfg.join(FOLDER);
+        std::fs::create_dir_all(&prefs_dir).unwrap();
+        std::fs::write(
+            prefs_dir.join("prefs.json"),
+            serde_json::json!({
+                "roots": [{ "path": own_root, "single": false }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let index_path = prefs_dir.join("library-index.json");
+        let ScanTurn::Guard(peer_lock) = turn(&index_path) else {
+            panic!("expected peer ScanTurn::Guard");
+        };
+
+        let mut follower = Browser::open(Some(&cfg), None);
+        follower.rescan();
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while follower.busy_waits() == 0 && Instant::now() < wait_deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(follower.busy_waits(), 1);
+
+        // Peer writes ONLY an unrelated library outside `own_root`, then unlocks.
+        index::save_with_roots(
+            &index_path,
+            &[Library {
+                id: "peer:other".into(),
+                dir: PathBuf::from("/unrelated/OtherLib"),
+                name: "OtherLib".into(),
+                presets: vec![PathBuf::from("/unrelated/OtherLib/Other.sfz")],
+                ..Library::default()
+            }],
+            &[index::RootStamp {
+                path: PathBuf::from("/unrelated"),
+                stamp: None,
+            }],
+        )
+        .unwrap();
+        drop(peer_lock);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while follower.scanning() && Instant::now() < deadline {
+            follower.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        follower.poll();
+        assert!(!follower.scanning());
+        let names: Vec<&str> = follower
+            .catalog
+            .libraries
+            .iter()
+            .map(|l| l.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            ["OwnLib"],
+            "follower must not leak unrelated peer index and must scan its own uncovered explicit root"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_detect_completion_adds_detected_folders_to_explicit_roots_and_persists() {
+        let dir = std::env::temp_dir().join(format!(
+            "kontra-browser-autodetect-optin-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = dir.join("cfg");
+        let detected_root = dir.join("DetectedLibs");
+        let detected_lib = detected_root.join("Brass");
+        std::fs::create_dir_all(&detected_lib).unwrap();
+        std::fs::write(detected_lib.join("Horn.sfz"), "<region> sample=*sine\n").unwrap();
+
+        let mut b = Browser::open(Some(&cfg), None);
+        assert!(b.roots().is_empty());
+
+        let (send, recv) = mpsc::channel();
+        let progress = Arc::new(Progress::default());
+        b.scan = Some(Running {
+            progress,
+            find: Find::AutoDetect,
+            result: recv,
+        });
+        let stamp = index::mtime(&detected_lib).unwrap();
+        let root_stamp = index::mtime(&detected_root);
+        let lib = Library {
+            id: "dir:brass".into(),
+            dir: detected_lib.clone(),
+            name: "Brass".into(),
+            presets: vec![detected_lib.join("Horn.sfz")],
+            stamps: vec![(detected_lib, stamp)],
+            ..Library::default()
+        };
+        index::save_with_roots(
+            &cfg.join(FOLDER).join("library-index.json"),
+            std::slice::from_ref(&lib),
+            &[index::RootStamp {
+                path: detected_root.clone(),
+                stamp: root_stamp,
+            }],
+        )
+        .unwrap();
+        send.send(Scanned {
+            catalog: Catalog {
+                libraries: vec![lib],
+                ..Catalog::default()
+            },
+            detected: Some(vec![Root {
+                path: detected_root.clone(),
+                single: false,
+                auto: false,
+            }]),
+            root_stamps: vec![index::RootStamp {
+                path: detected_root.clone(),
+                stamp: root_stamp,
+            }],
+            moved: Vec::new(),
+        })
+        .unwrap();
+
+        assert!(b.poll());
+        assert_eq!(b.roots().len(), 1);
+        assert_eq!(b.roots()[0].path, detected_root);
+        assert!(!b.roots()[0].auto);
+        assert!(b.notices.iter().any(|n| n == "Added 1 folder"));
+
+        // Persists across restart as an explicit root with warm index (zero startup scan).
+        let mut reloaded = Browser::open(Some(&cfg), None);
+        assert_eq!(reloaded.roots().len(), 1);
+        assert_eq!(reloaded.roots()[0].path, detected_root);
+        assert_eq!(reloaded.catalog.libraries.len(), 1);
+        assert!(!reloaded.scanning());
+        assert!(!reloaded.poll());
+        assert_eq!(reloaded.scan_spawns(), 0);
+
+        drop((b, reloaded));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

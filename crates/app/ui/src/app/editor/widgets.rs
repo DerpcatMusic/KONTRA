@@ -142,6 +142,7 @@ impl ModSelection {
 
 /// Transient UI state owned per part via `ui.local::<WorkbenchUiState>(id)`.
 pub(in crate::app) struct WorkbenchUiState {
+    pub(super) instrument: Option<(usize, u64)>,
     pub(super) initialized: bool,
     pub(super) sub_tab: WorkbenchTab,
     pub(super) last_pillar: EditorPillar,
@@ -242,6 +243,7 @@ impl Default for WorkbenchUiState {
         let mut shaper_state = CurveState::new();
         shaper_state.ruler_height = 0.0;
         Self {
+            instrument: None,
             initialized: false,
             sub_tab: WorkbenchTab::Sound,
             last_pillar: EditorPillar::SignalFlow,

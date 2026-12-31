@@ -37,6 +37,19 @@ pub struct Root {
     pub auto: bool,
 }
 
+impl Root {
+    /// Returns `true` when library directory `dir` falls within this root's scope.
+    ///
+    /// Single-library roots match only the exact root path; folder roots match
+    /// component-wise descendants. Checks lexically normalized components first
+    /// (preserving offline/missing paths and symlinked children without per-entry
+    /// syscalls) and falls back to the root's canonical identity for symlinked roots.
+    #[must_use]
+    pub fn contains_path(&self, dir: &Path) -> bool {
+        index::root_contains_library(self, dir)
+    }
+}
+
 /// Which format family a discovered library belongs to.
 #[non_exhaustive]
 #[derive(
@@ -539,6 +552,13 @@ pub(crate) fn unescape_xml(s: &str) -> String {
         .replace("&gt;", ">")
 }
 
+/// Lexically normalized path components (stripping trailing separators and
+/// redundant `.` segments) without touching the filesystem.
+#[must_use]
+pub(crate) fn lexical_path(path: &Path) -> PathBuf {
+    path.components().collect()
+}
+
 /// Canonical path identity for deduplication and containment checks.
 ///
 /// Uses [`Path::canonicalize`] when the path exists on disk and falls back to
@@ -546,8 +566,7 @@ pub(crate) fn unescape_xml(s: &str) -> String {
 /// `.` segments) for missing/unmounted paths.
 #[must_use]
 pub fn path_identity(path: &Path) -> PathBuf {
-    path.canonicalize()
-        .unwrap_or_else(|_| path.components().collect())
+    path.canonicalize().unwrap_or_else(|_| lexical_path(path))
 }
 
 fn is_symlink(path: &Path) -> bool {

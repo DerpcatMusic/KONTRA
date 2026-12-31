@@ -36,29 +36,31 @@ fn plugin_contract() {
 #[test]
 fn v3_has_its_own_identity() {
     let info = <crate::PluginShell as moose::core::plugin::PluginRuntime>::info();
-    assert_eq!(info.vendor, "Matari Audio");
-    assert_eq!(info.url, "https://github.com/Matari-Audio");
-    assert_eq!(crate::VENDOR, "Matari Audio");
+    // Core's exporter replaces the manifest. A local feature-only check
+    // still compiles against the personal checkout's manifest.
     if info.clap_id == "audio.matari.kontra-core" {
         assert_eq!(info.name, "KONTRA Core");
+        assert_eq!(info.vendor, "Matari Audio");
+        assert_eq!(info.url, "https://github.com/Matari-Audio/kontra-core");
         assert_eq!(info.vst3_id, "audio.matari.kontra-core");
         assert_eq!(&info.fourcc, b"KntC");
         assert_eq!(crate::NAME, "KONTRA Core");
     } else {
         assert_eq!(info.name, "KONTRA");
+        assert_eq!(info.vendor, "DerpcatMusic");
+        assert_eq!(info.url, "https://github.com/DerpcatMusic/KONTRA");
         assert_eq!(info.clap_id, "audio.matari.kontra-v3");
         assert_eq!(info.vst3_id, "audio.matari.kontra-v3");
         assert_eq!(&info.fourcc, b"Knt3");
-        if cfg!(feature = "compat") {
-            assert_eq!(crate::NAME, "KONTRA");
-        } else {
-            assert_eq!(crate::NAME, "KONTRA Core");
-        }
     }
-    if cfg!(any(feature = "matari", not(feature = "compat"))) {
-        assert_eq!(crate::URL, "https://github.com/Matari-Audio/kontra-core");
-    } else {
+    if cfg!(feature = "compat") {
+        assert_eq!(crate::VENDOR, "DerpcatMusic");
+        assert_eq!(crate::NAME, "KONTRA");
         assert_eq!(crate::URL, "https://github.com/DerpcatMusic/KONTRA");
+    } else {
+        assert_eq!(crate::VENDOR, "Matari Audio");
+        assert_eq!(crate::NAME, "KONTRA Core");
+        assert_eq!(crate::URL, "https://github.com/Matari-Audio/kontra-core");
     }
     if cfg!(feature = "compat") {
         assert_eq!(crate::EDITION, "Compat");
@@ -2984,6 +2986,53 @@ fn a_conflux_patch_opens_one_part_named_after_it() {
     settle(&params, &mut dsp);
     assert_eq!(part_names(&params), vec![(0, "Airy Soul".to_owned())]);
     let rms = play(&params, &mut dsp);
+    assert!(rms > 1e-4, "silent: rms {rms}");
+}
+
+/// Exercise the browser's add-to-empty-rack path with a real nested snapshot.
+#[cfg(feature = "compat")]
+#[test]
+#[ignore = "requires KONTRA_KONTAKT_DIR with ANALOG STRINGS installed"]
+fn browser_opens_child_snapshot_and_reports_its_base() {
+    let snapshot = library("ANALOG STRINGS/Snapshots/ANALOG STRINGS/Factory/5STRNGCharge.nksn")
+        .expect("KONTRA_KONTAKT_DIR must include the factory snapshot");
+    let (params, mut dsp) = activate(&Saved::new(Vec::new()).write());
+    crate::lock(&params.shared.browser)
+        .as_mut()
+        .unwrap()
+        .catalog
+        .libraries
+        .push(kontra_library::Library {
+            name: "ANALOG STRINGS".into(),
+            dir: snapshot.ancestors().nth(4).unwrap().to_owned(),
+            presets: vec![snapshot.clone()],
+            ..Default::default()
+        });
+    params
+        .shared
+        .request(crate::Request::Browse(kontra_ui::app::Action::Load {
+            library: 0,
+            preset: 0,
+            into: None,
+        }));
+    settle(&params, &mut dsp);
+    let mut part = kontra_ui::app::Part::default();
+    {
+        let guard = crate::lock(&params.shared.rack);
+        let rack = guard.as_ref().unwrap();
+        let loaded = rack.parts()[0]
+            .as_ref()
+            .expect("snapshot should open a new part");
+        assert_eq!(loaded.path.as_ref(), Some(&snapshot));
+        crate::diagnostics_report::populate_part_health(rack, 0, &mut part);
+    }
+    let h = part.health_summary.as_ref().unwrap();
+    assert_eq!(h.source_file.as_deref(), Some("ANALOG STRINGS.nki"));
+    assert_eq!(h.dropped_zones(), 0);
+    assert!(h.zones_prepared > 0);
+    assert_eq!(part.script_issues.len(), 3);
+    let rms = play(&params, &mut dsp);
+    println!("snapshot health {h:?}, rms {rms}");
     assert!(rms > 1e-4, "silent: rms {rms}");
 }
 

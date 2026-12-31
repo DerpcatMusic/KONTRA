@@ -158,20 +158,9 @@ pub enum LoadKind {
 /// Honest reason a picked preset cannot currently be loaded.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LoadUnavailable {
-    Offline {
-        reason: String,
-    },
-    Protected {
-        system: String,
-        detail: String,
-    },
-    IncompatibleRecall {
-        library: String,
-        active_part_name: Option<String>,
-    },
-    NoCompatiblePart {
-        library: String,
-    },
+    Offline { reason: String },
+    Protected { system: String, detail: String },
+    NoCompatiblePart { library: String },
 }
 
 /// Resolved load intent for a `(library, preset)` pair against the current rack.
@@ -377,18 +366,37 @@ pub fn format_loaded_badge(slots: &[usize]) -> Option<String> {
     Some(format!("\u{2713} {joined}"))
 }
 
-/// Returns all 0-based part indices compatible with recalling a snapshot/user preset
-/// belonging to `library`.
-#[must_use]
-pub fn compatible_parts(library: &Library, parts: &[Part]) -> Vec<usize> {
-    if library.name.is_empty() {
-        return Vec::new();
+/// The folder immediately below Snapshots identifies the base even when
+/// several category folders separate it from the selected patch.
+fn snapshot_parent(path: &str) -> Option<&str> {
+    let mut components = path.rsplit(['/', '\\']).skip(1);
+    let mut child = components.next()?;
+    for parent in components {
+        if parent.eq_ignore_ascii_case("Snapshots") || parent.eq_ignore_ascii_case("Kontakt") {
+            return Some(child);
+        }
+        child = parent;
     }
-    parts
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, part)| (part.library == library.name).then_some(idx))
-        .collect()
+    None
+}
+
+fn compatible_part(lib: &Library, part: &Part, parent: Option<&str>) -> bool {
+    if lib.name.is_empty() || part.library != lib.name {
+        return false;
+    }
+    let Some(parent) = parent else { return true };
+    let Some(file) = part
+        .health_summary
+        .as_ref()
+        .and_then(|h| h.source_file.as_deref())
+        .or(part.file_path.as_deref())
+    else {
+        return false;
+    };
+    let stem = std::path::Path::new(file)
+        .file_stem()
+        .and_then(|s| s.to_str());
+    stem.is_some_and(|stem| stem.eq_ignore_ascii_case(parent))
 }
 
 /// Resolves the explicit, named load operation for `(library, preset)`.
@@ -445,11 +453,24 @@ pub fn resolve_load_intent(
         .map_or("", |p| tidy::clean_name(tidy::name(&lib.name, p)));
 
     if kind.is_recall() {
-        let compat = compatible_parts(lib, parts);
+        let path = lib
+            .preset_paths
+            .get(preset)
+            .or_else(|| lib.presets.get(preset));
+        let parent = path.and_then(|p| snapshot_parent(p));
+        let unknown_base = kind == PresetKind::Snapshot
+            && parent.is_none()
+            && lib.preset_paths.get(preset).is_some_and(|p| !p.is_empty());
+        let matches = |idx: &usize| {
+            !unknown_base
+                && parts
+                    .get(*idx)
+                    .is_some_and(|part| compatible_part(lib, part, parent))
+        };
         let chosen = recall_part
-            .filter(|p| compat.contains(p))
-            .or_else(|| active_part.filter(|p| compat.contains(p)))
-            .or_else(|| compat.first().copied());
+            .filter(matches)
+            .or_else(|| active_part.filter(matches))
+            .or_else(|| (0..parts.len()).find(matches));
         if let Some(part_idx) = chosen
             && let Some(part) = parts.get(part_idx)
         {
@@ -460,30 +481,17 @@ pub fn resolve_load_intent(
                 detail: format!("Recall \"{patch_name}\" into compatible part {target}"),
             };
         }
-        if let Some(active_idx) = active_part
-            && let Some(active) = parts.get(active_idx)
-        {
-            let active_label =
-                part_slot_label(crate::app::selection::slot_id_of(parts, active_idx), active);
-            return LoadPlan::Unavailable {
-                reason: LoadUnavailable::IncompatibleRecall {
-                    library: lib_title.clone(),
-                    active_part_name: Some(active_label.clone()),
-                },
-                label: "Incompatible snapshot".to_owned(),
-                detail: format!(
-                    "\"{patch_name}\" belongs to {lib_title}; {active_label} is incompatible. Load a {lib_title} instrument first."
-                ),
-            };
-        }
-        return LoadPlan::Unavailable {
-            reason: LoadUnavailable::NoCompatiblePart {
-                library: lib_title.clone(),
-            },
-            label: "Needs base instrument".to_owned(),
-            detail: format!(
-                "Load an instrument from {lib_title} before recalling \"{patch_name}\"."
-            ),
+        // The loader resolves the actual base using the snapshot folder,
+        // metadata and known instruments. Never replace an unrelated part.
+        return LoadPlan::Ready {
+            kind: LoadKind::Add,
+            label: if kind == PresetKind::Snapshot {
+                "Load snapshot"
+            } else {
+                "Load preset"
+            }
+            .to_owned(),
+            detail: format!("Open {patch_name} with its base instrument in a new part"),
         };
     }
 
@@ -698,16 +706,58 @@ mod tests {
             LoadPreference::Auto,
             None,
         );
-        assert!(!blocked.is_ready());
-        assert_eq!(blocked.label(), "Incompatible snapshot");
-        let mut blocked_actions = Vec::new();
-        assert!(!emit_load_plan(&blocked, 0, 1, &mut blocked_actions));
-        assert!(blocked_actions.is_empty());
+        let mut actions = Vec::new();
+        assert!(emit_load_plan(&blocked, 0, 1, &mut actions));
+        assert_eq!(
+            actions,
+            [Action::Load {
+                library: 0,
+                preset: 1,
+                into: None
+            }]
+        );
 
         // Offline library returns honest offline reason.
         let offline = resolve_load_intent(&libs, &parts, Some(0), 1, 0, LoadPreference::Auto, None);
         assert!(!offline.is_ready());
         assert!(offline.label().contains("Offline"));
+    }
+
+    #[test]
+    fn nested_snapshot_opens_its_parent_and_never_replaces_a_sibling() {
+        assert_eq!(
+            snapshot_parent(r"C:\User Content\Kontakt\Viola\Pad.nksn"),
+            Some("Viola")
+        );
+        let mut libs = sample_libraries();
+        libs[0].preset_paths = vec![
+            String::new(),
+            r"C:\Pack\Snapshots\Viola\Factory\Soft\Airy.nksn".into(),
+        ];
+        let part = |name: &str| Part {
+            library: "Strings".into(),
+            file_path: Some(format!("/Pack/{name}.nki")),
+            ..Part::default()
+        };
+        let plan = |parts: &[Part]| {
+            resolve_load_intent(&libs, parts, Some(0), 0, 1, LoadPreference::Replace, None)
+        };
+        for parts in [vec![], vec![part("Cello")]] {
+            assert!(matches!(
+                plan(&parts),
+                LoadPlan::Ready {
+                    kind: LoadKind::Add,
+                    ..
+                }
+            ));
+        }
+        assert!(matches!(
+            plan(&[part("Cello"), part("Viola")]),
+            LoadPlan::Ready {
+                kind: LoadKind::Recall { part: 1 },
+                ..
+            }
+        ));
     }
 
     #[test]

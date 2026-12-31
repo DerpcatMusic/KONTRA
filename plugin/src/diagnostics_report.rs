@@ -53,6 +53,12 @@ pub(crate) fn populate_part_health(rack: &Rack, part_idx: usize, ui_part: &mut P
 
     use kontra_host::rack::ir::{DiagnosticKind, Impact};
     let mut health = PartHealth {
+        source_file: part
+            .source
+            .as_deref()
+            .or(part.path.as_deref())
+            .and_then(Path::file_name)
+            .map(|s| s.to_string_lossy().into_owned()),
         format_label,
         groups,
         zones_translated: zones_prepared,
@@ -525,6 +531,9 @@ pub(crate) fn format_diagnostics_report(app: &App) -> String {
                 h.dropped_zones(),
                 h.zones_translated
             );
+            if let Some(source) = &h.source_file {
+                let _ = write!(inventory, " · source {source}");
+            }
             for (reason, count) in &h.unprepared_reasons {
                 findings.add(
                     0,

@@ -72,6 +72,7 @@ pub fn sample_snapshot() -> EditorSnapshot {
                     sustain: 0.8,
                     release_ms: 400.0,
                 },
+                mod_envelopes: Vec::new(),
                 lfos: vec![EditorLfo {
                     index: 0,
                     wave: 0,
@@ -103,6 +104,7 @@ pub fn sample_snapshot() -> EditorSnapshot {
                 fired_last_note: false,
                 ram_bytes: 4 * 1024 * 1024,
                 envelope: EditorEnvelope::default(),
+                mod_envelopes: Vec::new(),
                 lfos: Vec::new(),
             },
         ],

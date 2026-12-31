@@ -105,7 +105,20 @@ pub enum BeforeSnapshot {
         prev_groups: Vec<(Vec<ir::Transfer>, Vec<ir::Mod>)>,
     },
     /// Index of a newly appended modulation route before `AddModRoute`.
-    AddedModRoute { group: usize, route_index: usize },
+    AddedModRoute {
+        group: usize,
+        route_index: usize,
+        /// Whether adding the route auto-seeded `Group::envelopes[0]` from `Group::envelope`.
+        seeded_env0: bool,
+    },
+    /// Exact previous modulation route before `SetModRoute`.
+    ModRoute {
+        group: usize,
+        route_index: usize,
+        route: ir::Mod,
+        /// Whether updating the route auto-seeded `Group::envelopes[0]` from `Group::envelope`.
+        seeded_env0: bool,
+    },
     /// Exact removed modulation route and its original index before `RemoveModRoute`.
     RemovedModRoute {
         group: usize,
@@ -155,14 +168,39 @@ pub enum BeforeSnapshot {
     },
     /// Index of a newly appended LFO before `AddLfo`.
     AddedLfo { group: usize, lfo_index: usize },
-    /// Removed LFO and its original index before `RemoveLfo`.
+    /// Removed LFO, its original index, and full prior modulation/shaper tables before `RemoveLfo`.
     RemovedLfo {
         group: usize,
         lfo_index: usize,
         lfo: ir::Lfo,
+        prev_mods: Vec<ir::Mod>,
+        prev_shapers: Vec<ir::Transfer>,
+        prev_oneshot_mask: u32,
+    },
+    /// Prior modulation envelope count before `AddModEnvelope`.
+    AddedModEnvelope { group: usize, prev_len: usize },
+    /// Exact prior modulation envelope before `SetModEnvelope`.
+    GroupModEnvelope {
+        group: usize,
+        envelope_index: usize,
+        envelope: ir::Breakpoints,
+    },
+    /// Removed modulation envelope and full prior modulation/shaper tables before `RemoveModEnvelope`.
+    RemovedModEnvelope {
+        group: usize,
+        envelope_index: usize,
+        envelope: ir::Breakpoints,
+        prev_mods: Vec<ir::Mod>,
+        prev_shapers: Vec<ir::Transfer>,
+        prev_tempo_sync_mask: u32,
     },
     /// Index of a newly appended macro before `AddMacro`.
     AddedMacro { macro_index: usize },
+    /// Removed macro and its original index before `RemoveMacro`.
+    RemovedMacro {
+        macro_index: usize,
+        previous: EditorMacro,
+    },
     /// Previous macro state before `BindMacro`.
     MacroState {
         macro_index: usize,
@@ -217,10 +255,26 @@ impl fmt::Debug for BeforeSnapshot {
                 .field("prev_curve", prev_curve)
                 .field("groups", &prev_groups.len())
                 .finish(),
-            Self::AddedModRoute { group, route_index } => f
+            Self::AddedModRoute {
+                group,
+                route_index,
+                seeded_env0,
+            } => f
                 .debug_struct("AddedModRoute")
                 .field("group", group)
                 .field("route_index", route_index)
+                .field("seeded_env0", seeded_env0)
+                .finish(),
+            Self::ModRoute {
+                group,
+                route_index,
+                seeded_env0,
+                ..
+            } => f
+                .debug_struct("ModRoute")
+                .field("group", group)
+                .field("route_index", route_index)
+                .field("seeded_env0", seeded_env0)
                 .finish(),
             Self::RemovedModRoute {
                 group, route_index, ..
@@ -271,14 +325,47 @@ impl fmt::Debug for BeforeSnapshot {
                 .field("lfo_index", lfo_index)
                 .finish(),
             Self::RemovedLfo {
-                group, lfo_index, ..
+                group,
+                lfo_index,
+                prev_mods,
+                ..
             } => f
                 .debug_struct("RemovedLfo")
                 .field("group", group)
                 .field("lfo_index", lfo_index)
+                .field("prev_mods", &prev_mods.len())
+                .finish(),
+            Self::AddedModEnvelope { group, prev_len } => f
+                .debug_struct("AddedModEnvelope")
+                .field("group", group)
+                .field("prev_len", prev_len)
+                .finish(),
+            Self::GroupModEnvelope {
+                group,
+                envelope_index,
+                ..
+            } => f
+                .debug_struct("GroupModEnvelope")
+                .field("group", group)
+                .field("envelope_index", envelope_index)
+                .finish(),
+            Self::RemovedModEnvelope {
+                group,
+                envelope_index,
+                prev_mods,
+                ..
+            } => f
+                .debug_struct("RemovedModEnvelope")
+                .field("group", group)
+                .field("envelope_index", envelope_index)
+                .field("prev_mods", &prev_mods.len())
                 .finish(),
             Self::AddedMacro { macro_index } => f
                 .debug_struct("AddedMacro")
+                .field("macro_index", macro_index)
+                .finish(),
+            Self::RemovedMacro { macro_index, .. } => f
+                .debug_struct("RemovedMacro")
                 .field("macro_index", macro_index)
                 .finish(),
             Self::MacroState { macro_index, .. } => f
@@ -300,6 +387,7 @@ impl BeforeSnapshot {
             | Self::AddedZone { .. }
             | Self::AddedBus { .. }
             | Self::AddedLfo { .. }
+            | Self::AddedModEnvelope { .. }
             | Self::AddedMacro { .. } => base,
             Self::EffectSlot { orphaned_mods, .. } => {
                 base + orphaned_mods.len() * size_of::<(usize, usize, ir::Mod)>()
@@ -315,8 +403,36 @@ impl BeforeSnapshot {
                     .as_ref()
                     .map_or(0, |l| l.len() * size_of::<kontra_engine::Loop>())
             }
-            Self::GroupLfo { .. } | Self::RemovedModRoute { .. } | Self::RemovedLfo { .. } => {
+            Self::GroupLfo { .. } | Self::ModRoute { .. } | Self::RemovedModRoute { .. } => {
+                base + size_of::<ir::Mod>()
+            }
+            Self::GroupModEnvelope { envelope, .. } => {
+                base + envelope.points.len() * size_of::<ir::Breakpoint>()
+            }
+            Self::RemovedLfo {
+                prev_mods,
+                prev_shapers,
+                ..
+            } => {
                 base + size_of::<ir::Lfo>()
+                    + prev_mods.len() * size_of::<ir::Mod>()
+                    + prev_shapers
+                        .iter()
+                        .map(|s| size_of::<ir::Transfer>() + s.table.len() * size_of::<f32>())
+                        .sum::<usize>()
+            }
+            Self::RemovedModEnvelope {
+                envelope,
+                prev_mods,
+                prev_shapers,
+                ..
+            } => {
+                base + envelope.points.len() * size_of::<ir::Breakpoint>()
+                    + prev_mods.len() * size_of::<ir::Mod>()
+                    + prev_shapers
+                        .iter()
+                        .map(|s| size_of::<ir::Transfer>() + s.table.len() * size_of::<f32>())
+                        .sum::<usize>()
             }
             Self::MpeCurve { prev_groups, .. } => {
                 base + prev_groups
@@ -361,7 +477,7 @@ impl BeforeSnapshot {
                         .map(|s| s.len() * size_of::<ir::BusSend>())
                         .sum::<usize>()
             }
-            Self::MacroState { previous, .. } => {
+            Self::MacroState { previous, .. } | Self::RemovedMacro { previous, .. } => {
                 base + previous.name.len() + previous.bindings.len() * 64
             }
         }

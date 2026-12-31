@@ -174,6 +174,20 @@ fn state_id(n: usize) -> Id {
     Id::from(format!("ed-{n}-wb-state"))
 }
 
+/// A visual row can be reused for another instrument with the same script revision.
+fn take_state(ui: &mut Ui, p: &Part, n: usize) -> WorkbenchUiState {
+    let mut state = std::mem::take(ui.local::<WorkbenchUiState>(state_id(n)));
+    let instrument = Some((p.slot, p.generation));
+    if state.instrument != instrument {
+        state = WorkbenchUiState {
+            instrument,
+            ..Default::default()
+        };
+        scripting::clear_local(ui, n);
+    }
+    state
+}
+
 /// The editor's share of the part's strip: its views, then what acts on every edit, sitting on
 /// `Plane::Sidebar` (`#1c1c1c`) via [`ui::head`].
 pub(super) fn strip(
@@ -184,7 +198,7 @@ pub(super) fn strip(
     out: &mut Vec<Action>,
 ) -> (El, El) {
     let t: Tokens = kit();
-    let mut state = std::mem::take(ui.local::<WorkbenchUiState>(state_id(n)));
+    let mut state = take_state(ui, p, n);
     // The selection's pillar may have moved since: a tree jump, a restored tab, a test.
     if !state.initialized || v.editor_selection.pillar != state.last_pillar {
         state.sub_tab = WorkbenchTab::from_pillar(v.editor_selection.pillar);
@@ -303,7 +317,7 @@ pub(super) fn view(
         v.editor_selection.scope = EditScope::Part(part_u8);
     }
     // Out of `ui.local` for the frame, so `ui` stays borrowable.
-    let mut state = std::mem::take(ui.local::<WorkbenchUiState>(state_id(n)));
+    let mut state = take_state(ui, p, n);
     if !state.initialized || v.editor_selection.pillar != state.last_pillar {
         state.sub_tab = WorkbenchTab::from_pillar(v.editor_selection.pillar);
         state.last_pillar = v.editor_selection.pillar;
