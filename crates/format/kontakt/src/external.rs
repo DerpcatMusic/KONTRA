@@ -417,6 +417,14 @@ pub(crate) fn common_route(
             });
             result?
         }
+        (param, Some(insert)) if param.starts_with("sendLevel") => {
+            // The summed rack follows MIDI changes at span boundaries. Do not
+            // silently accept routes that additionally require a smoothing ramp.
+            if t.lag_ms > 0 {
+                return None;
+            }
+            crate::modulation::group_send_route(source, raw_source, insert, param, intensity)?
+        }
         (param, Some(insert)) => crate::drive::route(source, insert, param, intensity)?,
         (param, None) => crate::modulation::bus_route(source, param, intensity)?,
     };
@@ -997,6 +1005,87 @@ mod tests {
             );
         }
         assert_eq!(poly_expression_source(99), None);
+    }
+
+    #[test]
+    fn group_send_levels_preserve_the_insert_cc_depth_and_rerouted_send_numbers() {
+        use ni_file::kontakt::{Chunk, StructuredObject};
+        // Native external modulation array, including both CC orders seen in
+        // user reports. The insert number must not become the send number.
+        for order in [[1, 2, 3, 4], [2, 3, 0, 1]] {
+            let mut array = vec![0, 0x12, 0];
+            for (cc, send) in (100u8..).zip(order) {
+                let name = format!("sendLevel{send}");
+                let mut fields = 1u32.to_le_bytes().to_vec();
+                fields.extend((name.len() as u32).to_le_bytes());
+                fields.extend(name.bytes());
+                fields.extend(0.75f32.to_le_bytes());
+                fields.extend((-1i16).to_le_bytes());
+                fields.push(0x12); // Negative depth.
+                fields.extend(0i16.to_le_bytes()); // No lag.
+                fields.extend(0u32.to_le_bytes()); // No target name.
+                fields.extend([6, 0]); // Insert 6, table closed.
+                if cc == 103 {
+                    fields.extend([1, 1]); // Enabled 128-point shaper.
+                    for step in 0..128 {
+                        fields.extend((step as f32 / 127.).powi(2).to_le_bytes());
+                    }
+                } else {
+                    fields.push(0);
+                }
+                fields.extend(0u32.to_le_bytes()); // No assignment name.
+                fields.extend(1u32.to_le_bytes());
+                fields.extend(4u32.to_le_bytes()); // MIDI CC.
+                fields.extend([cc, 80, 0, 0, 0]); // Starts at 80, enabled.
+                fields.extend(0u32.to_le_bytes());
+                let mut data = vec![1, 0, 1];
+                data.extend((fields.len() as u32).to_le_bytes());
+                data.extend(fields);
+                data.extend([0; 8]);
+                array.push(1);
+                Chunk { id: 0x0c, data }
+                    .write(&mut array)
+                    .expect("assignment");
+            }
+            array.extend([0; 28]);
+            let group = Group(StructuredObject {
+                version: 0x90,
+                private_data: vec![],
+                public_data: vec![],
+                children: vec![Chunk {
+                    id: EXTERNAL_MODS,
+                    data: array,
+                }],
+            });
+            let mut out = ir::Group::DEFAULT;
+            let mut notes = Notes::default();
+            external(&group, 0, &[], ir::Source::Constant, &mut out, &mut notes).expect("group");
+            assert!(notes.finish().is_empty());
+            assert_eq!(out.mods.len(), 4);
+            for ((cc, send), m) in (100u8..).zip(order).zip(&out.mods) {
+                let raw = ir::Source::ControllerFrom { cc, start: 80 };
+                if cc == 103 {
+                    assert_eq!(m.route.source, ir::Source::Shaped(0));
+                    assert_eq!(out.shapers[0].source, raw);
+                    let x = 80.0f32 / 127.;
+                    assert!((out.shapers[0].apply(x) - x * x).abs() < 1e-5);
+                } else {
+                    assert_eq!(m.route.source, raw);
+                }
+                assert_eq!(
+                    m.route.target,
+                    ir::ParamAddr::EffectParam {
+                        insert: 6,
+                        param: ir::EffectParam::SendLevel(send),
+                    }
+                );
+                assert_eq!(m.route.depth, -0.75);
+                assert_eq!(
+                    m.route.law,
+                    ir::RouteLaw::Gain(ir::Curve::Depth { power: 1 })
+                );
+            }
+        }
     }
 
     #[test]

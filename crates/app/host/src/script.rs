@@ -680,7 +680,7 @@ pub fn lua_plan(compiled: kontra_lua::Compiled) -> ScriptPlan {
             nrpn: None,
             poly_at: entry(defined.poly_at, kontra_lua::Callbacks::POLY_AT),
             note_controller: None,
-            midi_in: None,
+            midi_in: entry(defined.midi_in, kontra_lua::Callbacks::MIDI_IN),
             persistence_changed: None,
             listener: entry(defined.transport, kontra_lua::Callbacks::TRANSPORT),
             pgs_changed: None,

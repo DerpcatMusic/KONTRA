@@ -28,6 +28,7 @@ const BEAT_SLICE_END_SLOT: i8 = -4;
 /// (must match `kontra_voice::MAX_BEAT_SLICES`).
 const MAX_ENCODED_BEAT_SLICES: usize = 256;
 
+const META_STANDARD_LAGRANGE: u32 = ir::held_key("SRC_META_STANDARD_LAGRANGE");
 const META_SAVED_SPEED: u32 = ir::held_key("SRC_META_SAVED_SPEED");
 const META_TM2_GRAIN_MS: u32 = ir::held_key("SRC_META_TM2_GRAIN_MS");
 const META_TM2_TRANSIENT_COPY: u32 = ir::held_key("SRC_META_TM2_TRANSIENT_COPY");
@@ -359,7 +360,8 @@ pub(crate) fn is_beat_machine_held(held: &[(i8, u32, i32)]) -> bool {
         .any(|&(slot, k, v)| slot == -1 && k == key && v == 5)
 }
 
-/// What a script reads of `group`'s source controls: `(−1, key, value)`.
+/// Script-visible source controls plus the Standard interpolation law.
+/// The law survives live quality changes, including a return to Standard.
 pub(crate) fn held(record: &BParSrcMode, params: &GroupParams) -> Vec<(i8, u32, i32)> {
     let float = |name: &str| get_float(record, name);
     let flag = |name: &str| get_flag(record, name).map(i32::from);
@@ -434,6 +436,7 @@ pub(crate) fn held(record: &BParSrcMode, params: &GroupParams) -> Vec<(i8, u32, 
     }
     out.into_iter()
         .filter_map(|(name, v)| Some((-1, ir::held_key(name), v?)))
+        .chain([(SOURCE_META_SLOT, META_STANDARD_LAGRANGE, 1)])
         .collect()
 }
 
@@ -477,6 +480,25 @@ mod tests {
                 unknown_tail: Vec::new(),
             },
             unknown_tail: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn standard_interpolation_law_is_independent_of_the_saved_quality() {
+        let mut params = dummy_group_params();
+        for mode in [0, 3] {
+            let rec = BParSrcMode {
+                version: 0x106,
+                mode,
+                fields: Vec::new(),
+                bytes: 0,
+            };
+            for quality in 0..=2 {
+                params.interp_quality = quality;
+                let controls = held(&rec, &params);
+                assert!(controls.contains(&(-1, ir::held_key("$ENGINE_PAR_HQI_MODE"), quality)));
+                assert!(controls.contains(&(SOURCE_META_SLOT, META_STANDARD_LAGRANGE, 1)));
+            }
         }
     }
 

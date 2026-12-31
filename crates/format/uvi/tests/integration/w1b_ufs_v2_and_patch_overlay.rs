@@ -223,6 +223,85 @@ fn build_ufs2_container(
 }
 
 #[test]
+fn plain_bank_resolves_layer_scales_relative_to_program_and_root() {
+    let tmp = Scratch::new("sidecars");
+    let bank = tmp.0.join("Scales.ufs");
+    let wav = pcm_wav(320, 0.15);
+    let uvip = br#"<UVI4><Program><Layers>
+        <Layer>
+          <EventProcessors><MicroTuner Path="" ScalePath="" File="./scale.scl"/></EventProcessors>
+          <Keygroups><Keygroup LowKey="61" HighKey="61"><Oscillators>
+            <SamplePlayer SamplePath="$/Samples/note.wav" BaseNote="60"/>
+          </Oscillators></Keygroup></Keygroups>
+        </Layer>
+        <Layer>
+          <EventProcessors><MicroTuner ScalePath="$/Scales/scale.scl"/></EventProcessors>
+          <Keygroups><Keygroup LowKey="61" HighKey="61"><Oscillators>
+            <SamplePlayer SamplePath="$/Samples/note.wav" BaseNote="60"/>
+          </Oscillators></Keygroup></Keygroups>
+        </Layer>
+        <Layer>
+          <EventProcessors><MicroTuner File="./large.scl"/></EventProcessors>
+          <Keygroups><Keygroup LowKey="61" HighKey="61"><Oscillators>
+            <SamplePlayer SamplePath="$/Samples/note.wav" BaseNote="60"/>
+          </Oscillators></Keygroup></Keygroups>
+        </Layer>
+    </Layers></Program></UVI4>"#;
+    // A valid prefix must not be mistaken for a complete oversized file.
+    let mut large = b"scale\n1\n400.0\n!".to_vec();
+    large.resize((256 << 10) + 1, b'x');
+    build_ufs2_container(
+        &bank,
+        2,
+        "Scales",
+        false,
+        &[
+            MemberSpec {
+                folder: Some("Presets"),
+                name: "Layered.uvip",
+                bytes: uvip,
+                mode: 0,
+            },
+            MemberSpec {
+                folder: Some("Presets"),
+                name: "scale.scl",
+                bytes: b"! scale\n\n1\n200.0\n",
+                mode: 0,
+            },
+            MemberSpec {
+                folder: Some("Presets"),
+                name: "large.scl",
+                bytes: &large,
+                mode: 0,
+            },
+            MemberSpec {
+                folder: Some("Scales"),
+                name: "scale.scl",
+                bytes: b"scale\n1\n300.0\n",
+                mode: 0,
+            },
+            MemberSpec {
+                folder: Some("Samples"),
+                name: "note.wav",
+                bytes: &wav,
+                mode: 0,
+            },
+        ],
+        None,
+    );
+    let inst = kontra_format_uvi::load(&bank.join("Presets/Layered.uvip")).unwrap();
+    let tuning: Vec<_> = inst.groups.iter().map(|g| g.zones[0].tune).collect();
+    assert_eq!(tuning, [1.0, 2.0, 0.0]);
+    assert_eq!(
+        inst.diagnostics
+            .iter()
+            .filter(|d| d.feature == "MicroTuner scale data")
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn unencrypted_ufs2_v2_compact_records_scan_and_load_end_to_end() {
     let tmp = Scratch::new("woodboxes-v2");
     let bank = tmp.0.join("WoodBoxes.ufs");

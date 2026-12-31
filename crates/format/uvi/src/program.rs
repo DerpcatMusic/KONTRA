@@ -54,6 +54,10 @@ pub(crate) trait Library {
     fn data(&self) -> Vec<(String, Option<Vec<u8>>)> {
         Vec::new()
     }
+    /// One processor sidecar, resolved at translation time only.
+    fn processor_file(&self, _program_dir: &str, _path: &str) -> Option<Vec<u8>> {
+        None
+    }
     /// The member path of the sample `reference` names.
     fn path_of(&self, _program_dir: &str, _reference: &str) -> Option<String> {
         None

@@ -408,6 +408,7 @@ impl Rack {
         info.sounds = crate::sound::Sounds::new(self.rate, engine.group_sounds());
         info.sounds.revision = revision;
         info.editor_state.clear_for_recall();
+        info.script.level_overrides.clear();
         let mixer_rev = info.mixer.revision + 1;
         // The recalled plan holds what the part loaded with: the player's
         // mixer edits since go over it again.
@@ -427,7 +428,7 @@ impl Rack {
             return;
         };
         let Started {
-            engine,
+            mut engine,
             slots:
                 crate::state::LiveSlots {
                     types: slot_types,
@@ -459,6 +460,7 @@ impl Rack {
             view.map(|v| v.with_waves(waves.unwrap_or_default()))
         };
         old.editor_state.clear_for_recall();
+        old.script.restore_controls(&mut engine);
         let info = Part {
             recall: engine.recall_law(),
             sounds: crate::sound::Sounds::new(self.rate, engine.group_sounds()),
@@ -473,6 +475,8 @@ impl Rack {
             slot_types,
             slot_responses,
             script: ScriptState {
+                tuning: old.script.tuning,
+                direct_macros: old.script.direct_macros,
                 vars: old.script.vars,
                 loaded,
                 slots: old.script.slots,

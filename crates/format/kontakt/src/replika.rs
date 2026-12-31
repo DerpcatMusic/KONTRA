@@ -241,19 +241,6 @@ static VINTAGE: [[ir::Section; 1]; 2] = [
 const ANALOGUE_NOISE: [f32; 2] = [1.84e-3, 0.5];
 const TAPE_NOISE: [f32; 2] = [8.2e-3, 1.0];
 
-static SAT_MILD: [f32; 17] = [
-    -1.0000, -0.9672, -0.9199, -0.8543, -0.7662, -0.6524, -0.5117, -0.3465, 0.0000, 0.3465, 0.5117,
-    0.6524, 0.7662, 0.8543, 0.9199, 0.9672, 1.0000,
-];
-static SAT_MED: [f32; 17] = [
-    -1.0000, -0.9942, -0.9806, -0.9539, -0.9052, -0.8224, -0.6924, -0.4932, 0.0000, 0.4932, 0.6924,
-    0.8224, 0.9052, 0.9539, 0.9806, 0.9942, 1.0000,
-];
-static SAT_HARD: [f32; 17] = [
-    -1.0000, -0.9990, -0.9960, -0.9873, -0.9640, -0.9051, -0.7779, -0.5563, 0.0000, 0.5563, 0.7779,
-    0.9051, 0.9640, 0.9873, 0.9960, 0.9990, 1.0000,
-];
-
 #[rustfmt::skip]
 static ANALOGUE_SHAPE: [f32; 97] = [
     -0.9650, -0.9429, -0.9312, -0.9160, -0.9011, -0.8863, -0.8719, -0.8563,
@@ -287,7 +274,7 @@ static VINTAGE_SHAPE: [f32; 97] = [
     0.5061,
 ];
 #[rustfmt::skip]
-static TAPE_SHAPE: [f32; 97] = [
+const TAPE_SHAPE: [f32; 97] = [
     -0.7215, -0.7106, -0.7050, -0.6973, -0.6898, -0.6812, -0.6733, -0.6641,
     -0.6551, -0.6456, -0.6358, -0.6258, -0.6148, -0.6039, -0.5919, -0.5805,
     -0.5683, -0.5555, -0.5432, -0.5291, -0.5155, -0.5012, -0.4869, -0.4710,
@@ -361,16 +348,51 @@ fn modulation(r: Replika) -> (f32, f32, Option<f32>) {
     }
 }
 
-/// Saturation curve on what is written into the delay line.
+// A one-point shape carries the input saturator amount, distinct from a
+// sampled input curve. Borrow at 0.1% resolution on live knob rebuilds.
+static INPUT_SATURATION: [[f32; 1]; 1001] = {
+    let mut values = [[0.0]; 1001];
+    let mut rest = values.as_mut_slice();
+    while let Some((value, tail)) = rest.split_first_mut() {
+        *value = [(1000 - tail.len()) as f32 / 1000.0];
+        rest = tail;
+    }
+    values
+};
+
+// Tape's 1 kHz burst response [ref] at nine knob settings. Quiet gain
+// follows 1 + 2s (1.2 at INIT). Fit the loud roll-off around the measured
+// asymmetric curve, tabulated every 0.5% so a live rebuild only borrows it.
+static TAPE_INPUT: [[f32; 97]; 201] = {
+    let mut curves = [TAPE_SHAPE; 201];
+    let mut rest = curves.as_mut_slice();
+    while let Some((curve, tail)) = rest.split_first_mut() {
+        let s = (200 - tail.len()) as f32 / 200.0;
+        let gain = (1.0 + 2.0 * s) / 1.2;
+        let bend = 18.8 * s * s * s * s - 0.2;
+        let mut points = curve.as_mut_slice();
+        while let Some((y, remaining)) = points.split_first_mut() {
+            let x = 1.0 - remaining.len() as f32 / 48.0;
+            *y *= gain / (1.0 + bend * x * x);
+            points = remaining;
+        }
+        rest = tail;
+    }
+    curves
+};
+
 fn shape_curve(r: Replika) -> &'static [f32] {
     let sat = r.saturation.clamp(0.0, 1.0);
     match r.mode {
-        1 if sat <= 0.35 => &ANALOGUE_SHAPE,
-        2 if sat <= 0.35 => &TAPE_SHAPE,
-        3 if sat <= 0.35 => &VINTAGE_SHAPE,
-        _ if sat >= 0.70 => &SAT_HARD,
-        _ if sat >= 0.38 => &SAT_MED,
-        _ if sat > 0.15 => &SAT_MILD,
+        0 if sat == 0.0 => &[],
+        0 => INPUT_SATURATION
+            .get((sat * 1000.0).round() as usize)
+            .map_or(&[], |v| v.as_slice()),
+        1 => &ANALOGUE_SHAPE,
+        2 => TAPE_INPUT
+            .get((sat * 200.0).round() as usize)
+            .map_or(&[], |v| v.as_slice()),
+        3 => &VINTAGE_SHAPE,
         _ => &[],
     }
 }
@@ -410,7 +432,14 @@ pub(crate) fn delay(r: Replika) -> Option<ir::Delay> {
             ([[0.5, 0.5], [0.0, 0.0]], [[0.0, g], [1.0, 0.0]], 0.0)
         }
     } else if !r.stereo {
-        ([[0.5, 0.5], [0.5, 0.5]], [[g, 0.0], [0.0, g]], 0.0)
+        // Modern keeps a one-sided input on its original channel with
+        // STEREO off [ref]. Only ping-pong sums the driven pair.
+        let input = if r.mode == 0 {
+            ir::IDENTITY
+        } else {
+            [[0.5; 2]; 2]
+        };
+        (input, [[g, 0.0], [0.0, g]], 0.0)
     } else {
         (
             [[1.0, 0.0], [0.0, 1.0]],
@@ -778,6 +807,53 @@ mod tests {
     #[test]
     fn the_init_record_reads_as_kontakts_defaults() {
         assert_eq!(saved(0x12, &bytes(INIT_RECORD)), Some(INIT));
+    }
+
+    #[test]
+    fn modern_live_saturation_keeps_the_init_feedback_decay() {
+        use kontra_effects::processors::{Dsp, Responses, processor};
+
+        // #1651: change only SATURATION on a saved INIT insert. Kontakt 8.13.1
+        // RMS of the first and eighth echoes of a 120 ms, 1 kHz burst [ref].
+        let init = saved(0x12, &bytes(INIT_RECORD)).unwrap();
+        let m = model(init);
+        let slot = ir::Effect {
+            kind: m.build(&m.saved).unwrap(),
+            bypass: false,
+            output: 1.0,
+            dry: 0.0,
+        };
+        for (sat, first, eighth) in [(0.15, 0.15011, 0.00234), (0.85, 0.24191, 0.00376)] {
+            let mut knobs = m.saved.to_vec();
+            knobs[18] = sat;
+            let updated = m.build_effect(&knobs, &slot).unwrap();
+            let Dsp::Wet(mut unit, _) = processor(Some(&updated), 44_100, &Responses(&[], &[]))
+            else {
+                panic!("Replika processor");
+            };
+            let mut io = vec![[0.0; 2]; 9 * 22_050];
+            for (i, frame) in io[..5292].iter_mut().enumerate() {
+                *frame = [0.20727 * (std::f32::consts::TAU * i as f32 / 44.1).sin(); 2];
+            }
+            for block in io.chunks_mut(256) {
+                unit.process(block);
+            }
+            for (n, expected) in [(1, first), (8, eighth)] {
+                // 40..80 ms into each burst excludes both stereo offset edges.
+                let start = n * 22_050 + 1764;
+                for ch in 0..2 {
+                    let energy = io[start..start + 1764]
+                        .iter()
+                        .map(|f| f[ch].powi(2))
+                        .sum::<f32>();
+                    let rms = (energy / 1764.0).sqrt();
+                    assert!(
+                        (rms / expected - 1.0).abs() < 0.04,
+                        "sat={sat} echo={n} ch={ch} rms={rms}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

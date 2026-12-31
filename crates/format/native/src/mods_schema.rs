@@ -372,7 +372,7 @@ define_effect_param_spec! {
         BellOctaves, BellHz, BellQ, BellGain,
         FilterDamping,
         CascadeShift, CascadeQ, CascadeLimit, CascadePeak, CascadeMorph, CascadeWet,
-        DelayInput, DelayLoop,
+        DelayInput, DelayLoop, SendLevel,
     ]
 }
 

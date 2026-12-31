@@ -2498,6 +2498,173 @@ mod tests {
         10.0 * ms.max(1e-18).log10()
     }
 
+    // Kontakt 8.13.1, 80 ms bursts, 0 dB instrument fader. Measure 20..70 ms
+    // into each echo to avoid onset and release transients.
+    fn replika_burst(
+        r: crate::replika::Replika,
+        hz: f64,
+        amp: f32,
+        channel: Option<usize>,
+    ) -> Vec<[f32; 2]> {
+        let d = crate::replika::delay(crate::replika::Replika {
+            ms: 100.0,
+            high_cut: 1.0,
+            offset: 0.0,
+            flutter: 0.0,
+            modulation: 0.0,
+            ..r
+        })
+        .unwrap();
+        let mut burst = sine_48k(hz, amp, 3840);
+        if let Some(c) = channel {
+            for frame in &mut burst {
+                frame[1 - c] = 0.0;
+            }
+        }
+        burst.resize(7 * 4800, [0.0; 2]);
+        render_slot(ir::EffectKind::Delay(d), 1.0, 0.0, &burst)
+    }
+
+    fn echo_rms(wet: &[[f32; 2]], ms: usize, ch: usize) -> f32 {
+        let start = (ms + 20) * 48;
+        let sum = wet[start..start + 2400]
+            .iter()
+            .map(|f| f[ch].powi(2))
+            .sum::<f32>();
+        (sum / 2400.0).sqrt()
+    }
+
+    // Albatros-88 (#1651) and PopcornPanda (#1659) reported growing repeats.
+    // Modern and Tape first-echo RMS ratios at four measured input levels.
+    #[test]
+    fn replika_modern_and_tape_saturate_the_input_once() {
+        use crate::replika::{INIT, Replika};
+        for (mode, saturation, first_gains) in [
+            (0, 0.50, [1.3880, 1.2915, 1.0389, 0.8860]),
+            (0, 0.85, [2.3968, 1.6501, 0.8841, 0.6326]),
+            (0, 1.00, [3.1212, 1.6882, 0.7564, 0.4940]),
+            (2, 0.00, [0.9404, 0.9580, 0.9507, 0.9318]),
+            (2, 0.10, [1.1289, 1.1523, 1.1313, 1.0950]),
+            (2, 0.25, [1.4117, 1.4336, 1.3707, 1.2569]),
+            (2, 0.35, [1.6012, 1.6141, 1.4781, 1.2815]),
+            (2, 0.50, [1.8888, 1.8484, 1.4953, 1.1170]),
+            (2, 0.65, [2.1839, 1.9972, 1.2692, 0.7639]),
+            (2, 0.85, [2.5944, 1.9596, 0.8000, 0.4776]),
+            (2, 0.95, [2.7845, 1.8124, 0.6433, 0.3867]),
+            (2, 1.00, [2.8722, 1.7042, 0.5820, 0.3510]),
+        ] {
+            let r = Replika {
+                mode,
+                saturation,
+                ..INIT
+            };
+            for (amp, gain) in [0.02073, 0.20727, 0.53736, 0.84443]
+                .into_iter()
+                .zip(first_gains)
+            {
+                let wet = replika_burst(r, 1000.0, amp, None);
+                let mut previous = amp * std::f32::consts::FRAC_1_SQRT_2;
+                for n in 1..=6 {
+                    let rms = echo_rms(&wet, 100 * n, 0);
+                    // Tape's filters colour the repeats (0.49..0.53 measured).
+                    let (ratio, tolerance) = match (mode, n) {
+                        (0, 1) => (gain, 0.35),
+                        (0, _) => (0.552, 0.01),
+                        (_, 1) => (gain, 1.0),
+                        _ => (0.52, 0.6),
+                    };
+                    let error = 20.0 * (rms / (previous * ratio)).log10();
+                    assert!(
+                        error.abs() < tolerance,
+                        "mode={mode} sat={saturation} amp={amp} echo={n} error={error:.3} dB"
+                    );
+                    previous = rms;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn replika_one_sided_modern_drive_precedes_ping_pong_and_shuffle() {
+        use crate::replika::{INIT, Replika};
+        let base = Replika {
+            saturation: 0.85,
+            ..INIT
+        };
+        for ch in 0..2 {
+            let render = |r| replika_burst(r, 1000.0, 0.20727, Some(ch));
+            let stereo_off = render(Replika {
+                stereo: false,
+                ..base
+            });
+            assert!((echo_rms(&stereo_off, 100, ch) - 0.24184).abs() < 0.01);
+            assert_eq!(echo_rms(&stereo_off, 100, 1 - ch), 0.0);
+            let ping = render(Replika {
+                pingpong: true,
+                flip: ch == 1,
+                ..base
+            });
+            for (ms, c, rms) in [
+                (100, ch, 0.12084),
+                (200, 1 - ch, 0.12084),
+                (300, ch, 0.06671),
+            ] {
+                assert!((echo_rms(&ping, ms, c) / rms - 1.0).abs() < 0.04);
+            }
+            let groove = render(Replika {
+                shuffle: 0.8,
+                ..base
+            });
+            assert!((echo_rms(&groove, 128, ch) - 0.24184).abs() < 0.01);
+            assert!((echo_rms(&groove, 200, ch) - 0.13350).abs() < 0.006);
+        }
+    }
+
+    #[test]
+    fn replika_fixed_voicings_ignore_saturation_and_decay_at_high_feedback() {
+        use crate::replika::{INIT, Replika};
+        // First-echo RMS at 0 and 85% saturation differed by <0.25 dB [ref].
+        for mode in [1, 3, 4] {
+            let r = Replika {
+                mode,
+                saturation: 0.85,
+                ..INIT
+            };
+            let off = Replika {
+                saturation: 0.0,
+                ..r
+            };
+            let render = |r| replika_burst(r, 1000.0, 0.20727, None);
+            let wet = render(r);
+            assert!(wet == render(off), "saturation changed mode={mode}");
+            let early = rms_db_from(&wet[..3 * 4800], 4800);
+            let late = rms_db_from(&wet, 5 * 4800);
+            assert!(late < early, "mode={mode} early={early} dB late={late} dB");
+        }
+        // 200 Hz burst, 80% feedback. Compare echo 3 to echo 1 on the
+        // originating channel for both parallel and ping-pong feedback.
+        for (mode, pingpong, ratio) in [
+            (1, false, 0.865),
+            (1, true, 0.914),
+            (3, false, 0.922),
+            (3, true, 0.963),
+        ] {
+            let r = Replika {
+                mode,
+                pingpong,
+                feedback: 0.8,
+                saturation: 0.85,
+                ..INIT
+            };
+            let wet = replika_burst(r, 200.0, 0.02073, None);
+            let gain = echo_rms(&wet, 300, 0) / echo_rms(&wet, 100, 0);
+            assert!(
+                gain < 1.0 && (gain - ratio).abs() < 0.04,
+                "mode={mode} pingpong={pingpong} gain={gain}"
+            );
+        }
+    }
+
     /// Replika (0x5a) mode verification:
     /// Modern `1.2 * FEEDBACK` echo gains (-18.42, -5.35, -0.35 dB at 0.1, 0.45, 0.8),
     /// LOWCUT `10 * 100^x` Hz, and Tape/Vintage body rolloff.
@@ -2535,7 +2702,8 @@ mod tests {
                 "Replika fb={fb}: got {ratio_db:.2} dB, want {want_db:.2} dB"
             );
         }
-        // Tape (TAPEAGE 1) rolls off 8 kHz ~17.5 dB vs Vintage (QUALITY 1) ~3.2 dB.
+        // Tape (TAPEAGE 1) 8 kHz gain: 0.1055 at zero saturation and 0.1270
+        // at factory 10%. Vintage (QUALITY 1) rolls off ~3.2 dB.
         let s8k = sine_48k(8000.0, 0.1, 12_000);
         let in_db = rms_db_from(&s8k, 6000);
         let tape = crate::replika::Replika {
@@ -2554,28 +2722,26 @@ mod tests {
             quality: 1.0,
             ..tape
         };
-        let tape_db = rms_db_from(
-            &render_slot(
-                ir::EffectKind::Delay(crate::replika::delay(tape).unwrap()),
-                1.0,
-                0.0,
-                &s8k,
+        for (r, expected) in [
+            (tape, -19.54),
+            (
+                crate::replika::Replika {
+                    saturation: 0.1,
+                    ..tape
+                },
+                -17.92,
             ),
-            6000,
-        ) - in_db;
-        let vint_db = rms_db_from(
-            &render_slot(
-                ir::EffectKind::Delay(crate::replika::delay(vintage).unwrap()),
-                1.0,
-                0.0,
-                &s8k,
-            ),
-            6000,
-        ) - in_db;
-        assert!(
-            (tape_db - (-17.5)).abs() < 0.8 && (vint_db - (-3.2)).abs() < 0.8,
-            "Replika 8kHz bodies: tape={tape_db:.2} dB, vintage={vint_db:.2} dB"
-        );
+            (vintage, -3.2),
+        ] {
+            let kind = ir::EffectKind::Delay(crate::replika::delay(r).unwrap());
+            let db = rms_db_from(&render_slot(kind, 1.0, 0.0, &s8k), 6000) - in_db;
+            assert!(
+                (db - expected).abs() < 0.8,
+                "Replika 8kHz mode={} sat={} gain={db:.2} dB",
+                r.mode,
+                r.saturation
+            );
+        }
     }
 
     /// Distortion (0x1e) verification:

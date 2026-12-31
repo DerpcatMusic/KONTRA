@@ -240,28 +240,18 @@ fn read_span_slice(
     first: i64,
     dst: std::ops::Range<usize>,
 ) -> u32 {
-    let len = dst.len();
     let Some(win) = ctx.win.get_mut(dst) else {
         return 0;
     };
-    let map = |f: u64| {
-        usize::try_from(i64::try_from(f).unwrap_or(i64::MAX).saturating_sub(first))
-            .unwrap_or(0)
-            .min(len)
-    };
-    let (from, to) = (map(bounds.0), map(bounds.1));
-    let (head, rest) = win.split_at_mut(from);
-    head.fill([0.0; 2]);
-    let (body, tail) = rest.split_at_mut(to.saturating_sub(from));
-    tail.fill([0.0; 2]);
-    if body.is_empty() {
-        return 0;
-    }
-    let source = u64::try_from(first.saturating_add(from as i64)).unwrap_or(0);
-    ctx.region
-        .sample
-        .read_cached(ctx.client, source, body, ctx.mix, Some(ctx.decoded))
-        .missing
+    crate::granular::fill_source(
+        ctx.region,
+        ctx.client,
+        ctx.mix,
+        ctx.decoded,
+        bounds,
+        first,
+        win,
+    )
 }
 
 fn read_region_span(

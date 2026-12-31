@@ -3269,3 +3269,59 @@ fn multiband_ott_upward_fields_roundtrip_and_default_compatibly_in_kontra_v2() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn group_send_levels_round_trip_independent_insert_and_send_indices() {
+    let mut group = ir::Group::DEFAULT;
+    group.inserts = vec![
+        None,
+        Some(ir::Effect {
+            bypass: false,
+            output: 1.0,
+            dry: 0.0,
+            kind: ir::EffectKind::Sends([0., 0.125, 0.25, 0.5, 0.625, 0.75, 0.875, 1.]),
+        }),
+    ];
+    group.shapers.push(ir::Transfer {
+        source: ir::Source::ControllerFrom { cc: 103, start: 80 },
+        table: vec![0., 0.25, 1.],
+        smooth_s: 0.,
+        stepped: false,
+    });
+    for send in 0..8 {
+        let param = ir::EffectParam::SendLevel(send);
+        assert_eq!(
+            ir::EffectParam::from_code(param.code().unwrap()),
+            Some(param)
+        );
+        group.mods.push(ir::Mod {
+            name: format!("Send {send}"),
+            slot: u16::from(send) + 16,
+            target: 0,
+            bypass: send == 3,
+            route: ir::ModRoute::new(
+                ir::Source::Shaped(0),
+                ir::ParamAddr::EffectParam { insert: 1, param },
+                -0.75,
+            )
+            .law(ir::RouteLaw::Gain(ir::Curve::Depth { power: 1 })),
+        });
+    }
+    let inst = ir::Instrument {
+        name: "Send level routes".into(),
+        groups: vec![group],
+        ..ir::Instrument::DEFAULT
+    };
+    let spec = from_ir(&inst, None).expect("export routes");
+    let base = Path::new(".");
+    for restored in [
+        parse_toml(&to_toml(&spec).unwrap(), base).unwrap(),
+        parse_json(&to_json(&spec).unwrap(), base).unwrap(),
+        parse_bytes(&to_binary(&spec).unwrap(), base).unwrap(),
+    ] {
+        let got = &restored.groups[0];
+        assert_eq!(got.inserts, inst.groups[0].inserts);
+        assert_eq!(got.shapers, inst.groups[0].shapers);
+        assert_eq!(got.mods, inst.groups[0].mods);
+    }
+}

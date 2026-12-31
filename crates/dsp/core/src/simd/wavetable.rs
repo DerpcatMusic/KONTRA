@@ -11,7 +11,7 @@
 //! the <=5% speed gate across AVX2 and AVX-512 at block sizes 64..512):
 //! 3. Banked windowed-sinc stereo resamplers (`sinc_const_stereo_fast`,
 //!    `sinc_ramped_bank_stereo_fast`)
-//! 4. Stereo 4-point Hermite resamplers (`hermite_const_stereo_fast`,
+//! 4. Stereo 4-point Hermite and Lagrange resamplers (`hermite_const_stereo_fast`,
 //!    `hermite_ramped_stereo_fast`)
 //! 5. Full warped + ModOsc + SSB quadrature wavetable renderer
 //!    (`wavetable_warped_mod_simd`)
@@ -1643,17 +1643,56 @@ unsafe fn sinc_ramped_8x_avx512<const CHUNKS: usize>(
 }
 
 // ---------------------------------------------------------------------------
-// 2b. Constant & Ramped Stereo 4-Point Hermite (AVX-512 8-wide + AVX2 4-wide)
+// 2b. Constant & Ramped Stereo 4-Point Cubic (AVX-512 8-wide + AVX2 4-wide)
 // ---------------------------------------------------------------------------
 
 #[inline(always)]
-fn hermite_stereo_scalar(
+fn lagrange_stereo(a: [f32; 2], b: [f32; 2], c: [f32; 2], d: [f32; 2], t: f32) -> [f32; 2] {
+    // Newton form on nodes 0, 1, -1, 2. The correction to linear vanishes
+    // at both integer endpoints, including on upward transpositions.
+    std::array::from_fn(|i| {
+        let delta = c[i] - b[i];
+        let second = a[i] - b[i] + delta;
+        let third = fnmadd(3.0, delta, d[i] - a[i]);
+        let q = fmadd((t + 1.0) * (1.0 / 6.0), third, second * 0.5);
+        fmadd(t * (t - 1.0), q, fmadd(t, delta, b[i]))
+    })
+}
+
+/// Four-point Lagrange at any pitch, sharing the Hermite tap loads, ramp
+/// and scalar tail. Select the polynomial once per span.
+#[inline]
+pub fn lagrange_stereo_fast(
+    window: &[[f32; 2]],
+    raw: &mut [[f32; 2]],
+    base: f64,
+    lo: i64,
+    start_frame: u64,
+    first_step: f64,
+    (per_frame, ramp_frames): (f64, u64),
+) -> usize {
+    CubicSpan {
+        base,
+        lo: lo as f64,
+        start: start_frame,
+        step: first_step,
+        per_frame,
+        ramp_frames,
+    }
+    .render::<true, true>(window, raw)
+}
+
+#[inline]
+fn cubic_stereo_scalar<const LAGRANGE: bool>(
     y0: [f32; 2],
     y1: [f32; 2],
     y2: [f32; 2],
     y3: [f32; 2],
     t: f32,
 ) -> [f32; 2] {
+    if LAGRANGE {
+        return lagrange_stereo(y0, y1, y2, y3, t);
+    }
     let eval = |a: f32, b: f32, c: f32, d: f32| {
         let c1 = 0.5 * (c - a);
         let c2 = a - 2.5 * b + 2.0 * c - 0.5 * d;
@@ -1669,13 +1708,16 @@ fn hermite_stereo_scalar(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[inline]
-unsafe fn hermite_stereo_fma(
+unsafe fn cubic_stereo_fma<const LAGRANGE: bool>(
     y0: [f32; 2],
     y1: [f32; 2],
     y2: [f32; 2],
     y3: [f32; 2],
     t: f32,
 ) -> [f32; 2] {
+    if LAGRANGE {
+        return lagrange_stereo(y0, y1, y2, y3, t);
+    }
     let eval = |a: f32, b: f32, c: f32, d: f32| {
         let c1 = 0.5 * (c - a);
         let c2 = (-0.5f32).mul_add(d, 2.0f32.mul_add(c, (-2.5f32).mul_add(b, a)));
@@ -1700,44 +1742,15 @@ pub fn hermite_const_stereo_fast(
     start_frame: u64,
     first_step: f64,
 ) -> usize {
-    if raw.is_empty() {
-        return 0;
+    CubicSpan {
+        base,
+        lo: lo as f64,
+        start: start_frame,
+        step: first_step,
+        per_frame: 0.,
+        ramp_frames: 0,
     }
-    let p_first = (base + first_step * start_frame as f64) - lo as f64;
-    let p_last = (base + first_step * (start_frame + (raw.len() - 1) as u64) as f64) - lo as f64;
-    let p_min = p_first.min(p_last);
-    let p_max = p_first.max(p_last);
-    #[cfg(target_arch = "x86_64")]
-    if detect_tier() >= 2
-        && p_min.is_finite()
-        && p_max.is_finite()
-        && p_min >= 1.0
-        && (p_max.floor() as usize).saturating_add(3) <= window.len()
-    {
-        // SAFETY: runtime CPU features verified; `b - 1 .. b + 3` proved in bounds for all frames.
-        unsafe {
-            if has_avx512() {
-                hermite_const_stereo_avx512(window, raw, base, lo, start_frame, first_step);
-            } else {
-                hermite_const_stereo_avx2(window, raw, base, lo, start_frame, first_step);
-            }
-        }
-        return raw.len();
-    }
-    let mut filled = 0;
-    for (i, frame) in raw.iter_mut().enumerate() {
-        let x = (base + first_step * (start_frame + i as u64) as f64) - lo as f64;
-        if !x.is_finite() || x < 1.0 {
-            break;
-        }
-        let b = x.floor() as usize;
-        let Some(&[y0, y1, y2, y3]) = b.checked_sub(1).and_then(|s| window.get(s..b + 3)) else {
-            break;
-        };
-        *frame = hermite_stereo_scalar(y0, y1, y2, y3, (x - b as f64) as f32);
-        filled += 1;
-    }
-    filled
+    .render::<false, true>(window, raw)
 }
 
 /// Ramped-step stereo 4-point Hermite resampler for pitch-modulated voices with
@@ -1753,70 +1766,96 @@ pub fn hermite_ramped_stereo_fast(
     ramp_frames: u64,
     start_k: u64,
 ) -> usize {
-    if raw.is_empty() {
-        return 0;
+    CubicSpan {
+        base: base_minus_lo,
+        lo: 0.,
+        start: start_k,
+        step: first_step,
+        per_frame,
+        ramp_frames,
     }
-    let travel_at = |k: u64| {
-        let r = k.min(ramp_frames) as f64;
-        let held = k.saturating_sub(ramp_frames) as f64;
-        base_minus_lo
-            + first_step * k as f64
-            + per_frame * (r * (r - 1.0) * 0.5 + held * ramp_frames as f64)
-    };
-    let end_k = start_k + (raw.len() - 1) as u64;
-    let step_start = first_step + per_frame * start_k.min(ramp_frames) as f64;
-    let step_end = first_step + per_frame * end_k.min(ramp_frames) as f64;
-    #[cfg(target_arch = "x86_64")]
-    if detect_tier() >= 2 && step_start >= 0.0 && step_end >= 0.0 {
-        // Non-negative step throughout `[start_k, end_k]` guarantees monotonic `pos`.
-        let p_first = travel_at(start_k);
-        let p_last = travel_at(end_k);
-        if p_first.is_finite()
-            && p_last.is_finite()
-            && p_first >= 1.0
-            && (p_last.floor() as usize).saturating_add(3) <= window.len()
-        {
-            // SAFETY: runtime CPU features verified; `b - 1 .. b + 3` proved in bounds for all frames.
-            unsafe {
-                if has_avx512() {
-                    hermite_ramped_stereo_avx512(
-                        window,
-                        raw,
-                        base_minus_lo,
-                        first_step,
-                        per_frame,
-                        ramp_frames,
-                        start_k,
-                    );
+    .render::<false, true>(window, raw)
+}
+
+#[derive(Clone, Copy)]
+struct CubicSpan {
+    base: f64,
+    lo: f64,
+    start: u64,
+    step: f64,
+    per_frame: f64,
+    ramp_frames: u64,
+}
+
+impl CubicSpan {
+    #[inline]
+    fn render<const LAGRANGE: bool, const WIDE: bool>(
+        self,
+        window: &[[f32; 2]],
+        raw: &mut [[f32; 2]],
+    ) -> usize {
+        if self.per_frame == 0.0 {
+            self.fill::<LAGRANGE, WIDE, false>(window, raw)
+        } else {
+            self.fill::<LAGRANGE, WIDE, true>(window, raw)
+        }
+    }
+
+    #[inline]
+    fn fill<const LAGRANGE: bool, const WIDE: bool, const RAMP: bool>(
+        self,
+        window: &[[f32; 2]],
+        raw: &mut [[f32; 2]],
+    ) -> usize {
+        if raw.is_empty() || self.start.checked_add((raw.len() - 1) as u64).is_none() {
+            return 0;
+        }
+        let mut filled = 0;
+        #[cfg(target_arch = "x86_64")]
+        let simd = detect_tier() >= 2 && window.len() <= i32::MAX as usize;
+        #[cfg(target_arch = "x86_64")]
+        if simd {
+            // SAFETY: CPU features checked. Every vector validates its tap
+            // positions and returns the completed prefix for scalar cleanup.
+            filled = unsafe {
+                if WIDE && has_avx512() {
+                    cubic_stereo_avx512::<LAGRANGE, RAMP>(window, raw, self)
                 } else {
-                    hermite_ramped_stereo_avx2(
-                        window,
-                        raw,
-                        base_minus_lo,
-                        first_step,
-                        per_frame,
-                        ramp_frames,
-                        start_k,
-                    );
+                    cubic_stereo_avx2::<LAGRANGE, RAMP>(window, raw, self)
                 }
+            };
+        }
+        for frame in &mut raw[filled..] {
+            let k = self.start + filled as u64;
+            let x = if RAMP {
+                let r = k.min(self.ramp_frames) as f64;
+                let held = k.saturating_sub(self.ramp_frames) as f64;
+                (self.base - self.lo)
+                    + self.step * k as f64
+                    + self.per_frame * (r * (r - 1.) * 0.5 + held * self.ramp_frames as f64)
+            } else {
+                (self.base + self.step * k as f64) - self.lo
+            };
+            if !x.is_finite() || x < 1.0 {
+                break;
             }
-            return raw.len();
+            let b = x.floor() as usize;
+            let Some([a, b0, c, d]) = window.get(b - 1..b.saturating_add(3)) else {
+                break;
+            };
+            let t = (x - b as f64) as f32;
+            #[cfg(target_arch = "x86_64")]
+            if !RAMP && simd {
+                // SAFETY: simd includes AVX2 and FMA.
+                *frame = unsafe { cubic_stereo_fma::<LAGRANGE>(*a, *b0, *c, *d, t) };
+                filled += 1;
+                continue;
+            }
+            *frame = cubic_stereo_scalar::<LAGRANGE>(*a, *b0, *c, *d, t);
+            filled += 1;
         }
+        filled
     }
-    let mut filled = 0;
-    for (i, frame) in raw.iter_mut().enumerate() {
-        let x = travel_at(start_k + i as u64);
-        if !x.is_finite() || x < 1.0 {
-            break;
-        }
-        let b = x.floor() as usize;
-        let Some(&[y0, y1, y2, y3]) = b.checked_sub(1).and_then(|s| window.get(s..b + 3)) else {
-            break;
-        };
-        *frame = hermite_stereo_scalar(y0, y1, y2, y3, (x - b as f64) as f32);
-        filled += 1;
-    }
-    filled
 }
 
 /// Loads 4 stereo 4-tap windows (`window[b-1..b+3]`) and 4×4-transposes the 64-bit
@@ -1858,7 +1897,7 @@ unsafe fn load_hermite_stereo4_avx2(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[inline]
-unsafe fn hermite_eval4_from_pos_avx2(
+unsafe fn cubic_eval4_from_pos_avx2<const LAGRANGE: bool>(
     win_base: *const f32,
     v_pos: std::arch::x86_64::__m256d,
     dst: &mut [f32; 8],
@@ -1871,27 +1910,44 @@ unsafe fn hermite_eval4_from_pos_avx2(
     // SAFETY: `__m128i` and `[i32; 4]` have identical 16-byte layout.
     let b: [i32; 4] = unsafe { std::mem::transmute(v_b_i) };
     let (vy0, vy1, vy2, vy3) = unsafe { load_hermite_stereo4_avx2(win_base, b) };
-    let v_half = _mm256_set1_ps(0.5);
-    let v_nhalf = _mm256_set1_ps(-0.5);
-    let v_1p5 = _mm256_set1_ps(1.5);
-    let v_2p0 = _mm256_set1_ps(2.0);
-    let v_n2p5 = _mm256_set1_ps(-2.5);
-    let c1 = _mm256_mul_ps(v_half, _mm256_sub_ps(vy2, vy0));
-    let c2 = _mm256_fmadd_ps(
-        v_nhalf,
-        vy3,
-        _mm256_fmadd_ps(v_2p0, vy2, _mm256_fmadd_ps(v_n2p5, vy1, vy0)),
-    );
-    let c3 = _mm256_fmadd_ps(
-        v_1p5,
-        _mm256_sub_ps(vy1, vy2),
-        _mm256_mul_ps(v_half, _mm256_sub_ps(vy3, vy0)),
-    );
-    let res = _mm256_fmadd_ps(
-        _mm256_fmadd_ps(_mm256_fmadd_ps(c3, vt, c2), vt, c1),
-        vt,
-        vy1,
-    );
+    let res = if LAGRANGE {
+        let delta = _mm256_sub_ps(vy2, vy1);
+        let second = _mm256_add_ps(_mm256_sub_ps(vy0, vy1), delta);
+        let third = _mm256_fnmadd_ps(_mm256_set1_ps(3.0), delta, _mm256_sub_ps(vy3, vy0));
+        let t1 = _mm256_add_ps(vt, _mm256_set1_ps(1.0));
+        let q = _mm256_fmadd_ps(
+            _mm256_mul_ps(t1, _mm256_set1_ps(1.0 / 6.0)),
+            third,
+            _mm256_mul_ps(second, _mm256_set1_ps(0.5)),
+        );
+        _mm256_fmadd_ps(
+            _mm256_fmsub_ps(vt, vt, vt),
+            q,
+            _mm256_fmadd_ps(vt, delta, vy1),
+        )
+    } else {
+        let v_half = _mm256_set1_ps(0.5);
+        let v_nhalf = _mm256_set1_ps(-0.5);
+        let v_1p5 = _mm256_set1_ps(1.5);
+        let v_2p0 = _mm256_set1_ps(2.0);
+        let v_n2p5 = _mm256_set1_ps(-2.5);
+        let c1 = _mm256_mul_ps(v_half, _mm256_sub_ps(vy2, vy0));
+        let c2 = _mm256_fmadd_ps(
+            v_nhalf,
+            vy3,
+            _mm256_fmadd_ps(v_2p0, vy2, _mm256_fmadd_ps(v_n2p5, vy1, vy0)),
+        );
+        let c3 = _mm256_fmadd_ps(
+            v_1p5,
+            _mm256_sub_ps(vy1, vy2),
+            _mm256_mul_ps(v_half, _mm256_sub_ps(vy3, vy0)),
+        );
+        _mm256_fmadd_ps(
+            _mm256_fmadd_ps(_mm256_fmadd_ps(c3, vt, c2), vt, c1),
+            vt,
+            vy1,
+        )
+    };
     // SAFETY: `dst` is 8 contiguous `f32` values.
     unsafe { _mm256_storeu_ps(dst.as_mut_ptr(), res) };
 }
@@ -1899,7 +1955,7 @@ unsafe fn hermite_eval4_from_pos_avx2(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
 #[inline]
-unsafe fn hermite_eval8_from_pos_avx512(
+unsafe fn cubic_eval8_from_pos_avx512<const LAGRANGE: bool>(
     win_base: *const f32,
     v_pos: std::arch::x86_64::__m512d,
     v_dup_idx: std::arch::x86_64::__m512i,
@@ -1920,133 +1976,65 @@ unsafe fn hermite_eval8_from_pos_avx512(
     let vy2 = _mm512_insertf32x8::<1>(_mm512_castps256_ps512(a2), c2_h);
     let vy3 = _mm512_insertf32x8::<1>(_mm512_castps256_ps512(a3), c3_h);
 
-    let v_half = _mm512_set1_ps(0.5);
-    let v_nhalf = _mm512_set1_ps(-0.5);
-    let v_1p5 = _mm512_set1_ps(1.5);
-    let v_2p0 = _mm512_set1_ps(2.0);
-    let v_n2p5 = _mm512_set1_ps(-2.5);
-    let c1 = _mm512_mul_ps(v_half, _mm512_sub_ps(vy2, vy0));
-    let c2 = _mm512_fmadd_ps(
-        v_nhalf,
-        vy3,
-        _mm512_fmadd_ps(v_2p0, vy2, _mm512_fmadd_ps(v_n2p5, vy1, vy0)),
-    );
-    let c3 = _mm512_fmadd_ps(
-        v_1p5,
-        _mm512_sub_ps(vy1, vy2),
-        _mm512_mul_ps(v_half, _mm512_sub_ps(vy3, vy0)),
-    );
-    let res = _mm512_fmadd_ps(
-        _mm512_fmadd_ps(_mm512_fmadd_ps(c3, vt, c2), vt, c1),
-        vt,
-        vy1,
-    );
+    let res = if LAGRANGE {
+        let delta = _mm512_sub_ps(vy2, vy1);
+        let second = _mm512_add_ps(_mm512_sub_ps(vy0, vy1), delta);
+        let third = _mm512_fnmadd_ps(_mm512_set1_ps(3.0), delta, _mm512_sub_ps(vy3, vy0));
+        let t1 = _mm512_add_ps(vt, _mm512_set1_ps(1.0));
+        let q = _mm512_fmadd_ps(
+            _mm512_mul_ps(t1, _mm512_set1_ps(1.0 / 6.0)),
+            third,
+            _mm512_mul_ps(second, _mm512_set1_ps(0.5)),
+        );
+        _mm512_fmadd_ps(
+            _mm512_fmsub_ps(vt, vt, vt),
+            q,
+            _mm512_fmadd_ps(vt, delta, vy1),
+        )
+    } else {
+        let v_half = _mm512_set1_ps(0.5);
+        let v_nhalf = _mm512_set1_ps(-0.5);
+        let v_1p5 = _mm512_set1_ps(1.5);
+        let v_2p0 = _mm512_set1_ps(2.0);
+        let v_n2p5 = _mm512_set1_ps(-2.5);
+        let c1 = _mm512_mul_ps(v_half, _mm512_sub_ps(vy2, vy0));
+        let c2 = _mm512_fmadd_ps(
+            v_nhalf,
+            vy3,
+            _mm512_fmadd_ps(v_2p0, vy2, _mm512_fmadd_ps(v_n2p5, vy1, vy0)),
+        );
+        let c3 = _mm512_fmadd_ps(
+            v_1p5,
+            _mm512_sub_ps(vy1, vy2),
+            _mm512_mul_ps(v_half, _mm512_sub_ps(vy3, vy0)),
+        );
+        _mm512_fmadd_ps(
+            _mm512_fmadd_ps(_mm512_fmadd_ps(c3, vt, c2), vt, c1),
+            vt,
+            vy1,
+        )
+    };
     // SAFETY: `dst` is 16 contiguous `f32` values.
     unsafe { _mm512_storeu_ps(dst.as_mut_ptr(), res) };
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn hermite_const_stereo_avx2(
+unsafe fn cubic_stereo_avx2<const LAGRANGE: bool, const RAMP: bool>(
     window: &[[f32; 2]],
     raw: &mut [[f32; 2]],
-    base: f64,
-    lo: i64,
-    start_frame: u64,
-    first_step: f64,
-) {
-    use std::arch::x86_64::*;
-    let win_base = window.as_ptr().cast::<f32>();
-    let v_base = _mm256_set1_pd(base);
-    let v_lo = _mm256_set1_pd(lo as f64);
-    let v_step = _mm256_set1_pd(first_step);
-    let v_four = _mm256_set1_pd(4.0);
-    let k0 = start_frame as f64;
-    let mut v_idx = _mm256_setr_pd(k0, k0 + 1.0, k0 + 2.0, k0 + 3.0);
-
-    let (dst_chunks, dst_rem) = raw.as_flattened_mut().as_chunks_mut::<8>();
-    for dst in dst_chunks.iter_mut() {
-        let v_pos = _mm256_sub_pd(_mm256_add_pd(v_base, _mm256_mul_pd(v_step, v_idx)), v_lo);
-        v_idx = _mm256_add_pd(v_idx, v_four);
-        // SAFETY: Caller proved bounds for every frame in `raw`.
-        unsafe { hermite_eval4_from_pos_avx2(win_base, v_pos, dst) };
-    }
-    let done = dst_chunks.len() * 4;
-    let (rem_frames, _) = dst_rem.as_chunks_mut::<2>();
-    for (j, frame) in rem_frames.iter_mut().enumerate() {
-        let pos = (base + first_step * (start_frame + (done + j) as u64) as f64) - lo as f64;
-        let b = pos.floor() as usize;
-        let t = (pos - b as f64) as f32;
-        // SAFETY: Caller proved `b - 1 .. b + 3` in bounds for every frame.
-        unsafe {
-            let p = window.as_ptr().add(b - 1);
-            *frame = hermite_stereo_fma(*p, *p.add(1), *p.add(2), *p.add(3), t);
-        }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
-unsafe fn hermite_const_stereo_avx512(
-    window: &[[f32; 2]],
-    raw: &mut [[f32; 2]],
-    base: f64,
-    lo: i64,
-    start_frame: u64,
-    first_step: f64,
-) {
-    use std::arch::x86_64::*;
-    let win_base = window.as_ptr().cast::<f32>();
-    let v_base = _mm512_set1_pd(base);
-    let v_lo = _mm512_set1_pd(lo as f64);
-    let v_step = _mm512_set1_pd(first_step);
-    let v_eight = _mm512_set1_pd(8.0);
-    let v_dup_idx = _mm512_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7);
-    let k0 = start_frame as f64;
-    let mut v_idx = _mm512_setr_pd(
-        k0,
-        k0 + 1.0,
-        k0 + 2.0,
-        k0 + 3.0,
-        k0 + 4.0,
-        k0 + 5.0,
-        k0 + 6.0,
-        k0 + 7.0,
-    );
-
-    let (dst_chunks, dst_rem) = raw.as_flattened_mut().as_chunks_mut::<16>();
-    for dst in dst_chunks.iter_mut() {
-        let v_pos = _mm512_sub_pd(_mm512_add_pd(v_base, _mm512_mul_pd(v_step, v_idx)), v_lo);
-        v_idx = _mm512_add_pd(v_idx, v_eight);
-        // SAFETY: Caller proved bounds for every frame in `raw`.
-        unsafe { hermite_eval8_from_pos_avx512(win_base, v_pos, v_dup_idx, dst) };
-    }
-    let done = dst_chunks.len() * 8;
-    let (rem_frames, _) = dst_rem.as_chunks_mut::<2>();
-    for (j, frame) in rem_frames.iter_mut().enumerate() {
-        let pos = (base + first_step * (start_frame + (done + j) as u64) as f64) - lo as f64;
-        let b = pos.floor() as usize;
-        let t = (pos - b as f64) as f32;
-        // SAFETY: Caller proved `b - 1 .. b + 3` in bounds for every frame.
-        unsafe {
-            let p = window.as_ptr().add(b - 1);
-            *frame = hermite_stereo_fma(*p, *p.add(1), *p.add(2), *p.add(3), t);
-        }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn hermite_ramped_stereo_avx2(
-    window: &[[f32; 2]],
-    raw: &mut [[f32; 2]],
-    base_minus_lo: f64,
-    first_step: f64,
-    per_frame: f64,
-    ramp_frames: u64,
-    start_k: u64,
-) {
+    span: CubicSpan,
+) -> usize {
+    let CubicSpan {
+        base,
+        lo,
+        start: start_k,
+        step: first_step,
+        per_frame,
+        ramp_frames,
+    } = span;
+    let base_minus_lo = if RAMP { base - lo } else { base };
+    let v_lo = _mm256_set1_pd(lo);
     use std::arch::x86_64::*;
     let win_base = window.as_ptr().cast::<f32>();
     let v_base = _mm256_set1_pd(base_minus_lo);
@@ -2060,51 +2048,54 @@ unsafe fn hermite_ramped_stereo_avx2(
     let k0 = start_k as f64;
     let mut v_k = _mm256_setr_pd(k0, k0 + 1.0, k0 + 2.0, k0 + 3.0);
 
-    let (dst_chunks, dst_rem) = raw.as_flattened_mut().as_chunks_mut::<8>();
-    for dst in dst_chunks.iter_mut() {
-        let v_r = _mm256_min_pd(v_k, v_rf);
-        let v_held = _mm256_max_pd(_mm256_sub_pd(v_k, v_rf), v_zero);
-        let v_quad = _mm256_fmadd_pd(
-            v_held,
-            v_rf,
-            _mm256_mul_pd(_mm256_mul_pd(v_r, _mm256_sub_pd(v_r, v_one)), v_half),
-        );
-        let v_pos = _mm256_fmadd_pd(v_pf, v_quad, _mm256_fmadd_pd(v_step, v_k, v_base));
+    let (dst_chunks, _) = raw.as_flattened_mut().as_chunks_mut::<8>();
+    // The fused vector position can round across a tap boundary
+    // even when a separately evaluated scalar endpoint fits.
+    let limit = _mm256_set1_pd(window.len().saturating_sub(2) as f64);
+    for (chunk, dst) in dst_chunks.iter_mut().enumerate() {
+        let v_pos = if RAMP {
+            let v_r = _mm256_min_pd(v_k, v_rf);
+            let v_held = _mm256_max_pd(_mm256_sub_pd(v_k, v_rf), v_zero);
+            let v_quad = _mm256_fmadd_pd(
+                v_held,
+                v_rf,
+                _mm256_mul_pd(_mm256_mul_pd(v_r, _mm256_sub_pd(v_r, v_one)), v_half),
+            );
+            _mm256_fmadd_pd(v_pf, v_quad, _mm256_fmadd_pd(v_step, v_k, v_base))
+        } else {
+            _mm256_sub_pd(_mm256_add_pd(v_base, _mm256_mul_pd(v_step, v_k)), v_lo)
+        };
         v_k = _mm256_add_pd(v_k, v_four);
-        // SAFETY: Caller proved bounds for every frame in `raw`.
-        unsafe { hermite_eval4_from_pos_avx2(win_base, v_pos, dst) };
-    }
-    let rf_f = ramp_frames as f64;
-    let done = dst_chunks.len() * 4;
-    let (rem_frames, _) = dst_rem.as_chunks_mut::<2>();
-    for (j, frame) in rem_frames.iter_mut().enumerate() {
-        let k = start_k + (done + j) as u64;
-        let r = k.min(ramp_frames) as f64;
-        let held = k.saturating_sub(ramp_frames) as f64;
-        let pos =
-            base_minus_lo + first_step * k as f64 + per_frame * (r * (r - 1.0) * 0.5 + held * rf_f);
-        let b = pos.floor() as usize;
-        let t = (pos - b as f64) as f32;
-        // SAFETY: Caller proved `b - 1 .. b + 3` in bounds for every frame.
-        unsafe {
-            let p = window.as_ptr().add(b - 1);
-            *frame = hermite_stereo_fma(*p, *p.add(1), *p.add(2), *p.add(3), t);
+        let valid = _mm256_and_pd(
+            _mm256_cmp_pd::<_CMP_GE_OQ>(v_pos, v_one),
+            _mm256_cmp_pd::<_CMP_LT_OQ>(v_pos, limit),
+        );
+        if _mm256_movemask_pd(valid) != 0xf {
+            return chunk * 4;
         }
+        // SAFETY: all lanes have four readable taps and fit signed indices.
+        unsafe { cubic_eval4_from_pos_avx2::<LAGRANGE>(win_base, v_pos, dst) };
     }
+    dst_chunks.len() * 4
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn hermite_ramped_stereo_avx512(
+unsafe fn cubic_stereo_avx512<const LAGRANGE: bool, const RAMP: bool>(
     window: &[[f32; 2]],
     raw: &mut [[f32; 2]],
-    base_minus_lo: f64,
-    first_step: f64,
-    per_frame: f64,
-    ramp_frames: u64,
-    start_k: u64,
-) {
+    span: CubicSpan,
+) -> usize {
+    let CubicSpan {
+        base,
+        lo,
+        start: start_k,
+        step: first_step,
+        per_frame,
+        ramp_frames,
+    } = span;
+    let base_minus_lo = if RAMP { base - lo } else { base };
+    let v_lo = _mm512_set1_pd(lo);
     use std::arch::x86_64::*;
     let win_base = window.as_ptr().cast::<f32>();
     let v_base = _mm512_set1_pd(base_minus_lo);
@@ -2128,37 +2119,33 @@ unsafe fn hermite_ramped_stereo_avx512(
         k0 + 7.0,
     );
 
-    let (dst_chunks, dst_rem) = raw.as_flattened_mut().as_chunks_mut::<16>();
-    for dst in dst_chunks.iter_mut() {
-        let v_r = _mm512_min_pd(v_k, v_rf);
-        let v_held = _mm512_max_pd(_mm512_sub_pd(v_k, v_rf), v_zero);
-        let v_quad = _mm512_fmadd_pd(
-            v_held,
-            v_rf,
-            _mm512_mul_pd(_mm512_mul_pd(v_r, _mm512_sub_pd(v_r, v_one)), v_half),
-        );
-        let v_pos = _mm512_fmadd_pd(v_pf, v_quad, _mm512_fmadd_pd(v_step, v_k, v_base));
+    let (dst_chunks, _) = raw.as_flattened_mut().as_chunks_mut::<16>();
+    // The fused vector position can round across a tap boundary
+    // even when a separately evaluated scalar endpoint fits.
+    let limit = _mm512_set1_pd(window.len().saturating_sub(2) as f64);
+    for (chunk, dst) in dst_chunks.iter_mut().enumerate() {
+        let v_pos = if RAMP {
+            let v_r = _mm512_min_pd(v_k, v_rf);
+            let v_held = _mm512_max_pd(_mm512_sub_pd(v_k, v_rf), v_zero);
+            let v_quad = _mm512_fmadd_pd(
+                v_held,
+                v_rf,
+                _mm512_mul_pd(_mm512_mul_pd(v_r, _mm512_sub_pd(v_r, v_one)), v_half),
+            );
+            _mm512_fmadd_pd(v_pf, v_quad, _mm512_fmadd_pd(v_step, v_k, v_base))
+        } else {
+            _mm512_sub_pd(_mm512_add_pd(v_base, _mm512_mul_pd(v_step, v_k)), v_lo)
+        };
         v_k = _mm512_add_pd(v_k, v_eight);
-        // SAFETY: Caller proved bounds for every frame in `raw`.
-        unsafe { hermite_eval8_from_pos_avx512(win_base, v_pos, v_dup_idx, dst) };
-    }
-    let rf_f = ramp_frames as f64;
-    let done = dst_chunks.len() * 8;
-    let (rem_frames, _) = dst_rem.as_chunks_mut::<2>();
-    for (j, frame) in rem_frames.iter_mut().enumerate() {
-        let k = start_k + (done + j) as u64;
-        let r = k.min(ramp_frames) as f64;
-        let held = k.saturating_sub(ramp_frames) as f64;
-        let pos =
-            base_minus_lo + first_step * k as f64 + per_frame * (r * (r - 1.0) * 0.5 + held * rf_f);
-        let b = pos.floor() as usize;
-        let t = (pos - b as f64) as f32;
-        // SAFETY: Caller proved `b - 1 .. b + 3` in bounds for every frame.
-        unsafe {
-            let p = window.as_ptr().add(b - 1);
-            *frame = hermite_stereo_fma(*p, *p.add(1), *p.add(2), *p.add(3), t);
+        let valid = _mm512_cmp_pd_mask::<_CMP_GE_OQ>(v_pos, v_one)
+            & _mm512_cmp_pd_mask::<_CMP_LT_OQ>(v_pos, limit);
+        if valid != 0xff {
+            return chunk * 8;
         }
+        // SAFETY: all lanes have four readable taps and fit signed indices.
+        unsafe { cubic_eval8_from_pos_avx512::<LAGRANGE>(win_base, v_pos, v_dup_idx, dst) };
     }
+    dst_chunks.len() * 8
 }
 
 // ---------------------------------------------------------------------------
@@ -5390,6 +5377,88 @@ mod tests {
     }
 
     #[test]
+    fn lagrange_ramp_checks_fused_positions_at_last_tap() {
+        let window = std::array::from_fn::<_, 101, _>(|i| [i as f32; 2]);
+        // k=127 rounds to 99 with FMA and just below 99 without it.
+        let span = CubicSpan {
+            base: 0.1,
+            lo: 0.,
+            start: 120,
+            step: 0.7,
+            per_frame: 0.0012498437695288096,
+            ramp_frames: 128,
+        };
+        for (len, count) in [(101, 8), (100, 6)] {
+            for render in [
+                CubicSpan::render::<true, true>,
+                CubicSpan::render::<true, false>,
+                CubicSpan::render::<false, false>,
+            ] {
+                let mut out = [[f32::NAN; 2]; 8];
+                assert_eq!(render(span, &window[..len], &mut out), count);
+                assert!(out[..count].iter().flatten().all(|x| x.is_finite()));
+                assert!(out[count..].iter().flatten().all(|x| x.is_nan()));
+                if count == 8 {
+                    assert_eq!(out[7], [99.0; 2]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lagrange_stereo_matches_f64_basis_through_unity_and_ramp_end() {
+        let win: Vec<_> = (0..320)
+            .map(|i| [(i as f32 * 2.61).sin(), (i as f32 * 1.67).cos()])
+            .collect();
+        for (step, inc) in [(1.4983, 0.0), (0.55, 0.011), (1.62, -0.013)] {
+            let mut out = [[0.0; 2]; 139];
+            let got = lagrange_stereo_fast(&win, &mut out, 2.4, 0, 10, step, (inc, 75));
+            assert_eq!(got, out.len());
+            let check = |audio: &[[f32; 2]]| {
+                let mut x = 2.4;
+                for k in 0..audio.len() + 10 {
+                    if k >= 10 {
+                        let b = x as usize;
+                        let t = x - b as f64;
+                        let weights = [
+                            -t * (t - 1.0) * (t - 2.0) / 6.0,
+                            (t + 1.0) * (t - 1.0) * (t - 2.0) / 2.0,
+                            -(t + 1.0) * t * (t - 2.0) / 2.0,
+                            (t + 1.0) * t * (t - 1.0) / 6.0,
+                        ];
+                        let taps = &win[b - 1..b + 3];
+                        for ch in 0..2 {
+                            let expected: f64 = taps
+                                .iter()
+                                .zip(weights)
+                                .map(|(y, w)| f64::from(y[ch]) * w)
+                                .sum();
+                            let actual = audio[k - 10][ch];
+                            assert!((f64::from(actual) - expected).abs() < 1e-6, "k={k} x={x}");
+                        }
+                    }
+                    x += step + inc * k.min(75) as f64;
+                }
+            };
+            check(&out);
+            #[cfg(target_arch = "x86_64")]
+            if has_avx512() {
+                out.fill([f32::NAN; 2]);
+                let span = CubicSpan {
+                    base: 2.4,
+                    lo: 0.,
+                    start: 10,
+                    step,
+                    per_frame: inc,
+                    ramp_frames: 75,
+                };
+                assert_eq!(span.render::<true, false>(&win, &mut out), out.len());
+                check(&out);
+            }
+        }
+    }
+
+    #[test]
     fn hermite_const_and_ramped_avx2_avx512_match_scalar() {
         let win: Vec<[f32; 2]> = (0..512)
             .map(|i| {
@@ -5405,7 +5474,8 @@ mod tests {
             let pos = 3.25 + 0.731 * i as f64;
             let b = pos.floor() as usize;
             let t = (pos - b as f64) as f32;
-            let expected = hermite_stereo_scalar(win[b - 1], win[b], win[b + 1], win[b + 2], t);
+            let expected =
+                cubic_stereo_scalar::<false>(win[b - 1], win[b], win[b + 1], win[b + 2], t);
             let err = (actual[0] - expected[0])
                 .abs()
                 .max((actual[1] - expected[1]).abs());
@@ -5427,20 +5497,19 @@ mod tests {
         );
         assert_eq!(got_r, 139);
         #[cfg(target_arch = "x86_64")]
-        let mut out_avx2 = vec![[0.0f32; 2]; 139];
+        let mut out_avx2 = vec![[f32::NAN; 2]; 139];
         #[cfg(target_arch = "x86_64")]
         if detect_tier() >= 2 {
-            unsafe {
-                hermite_ramped_stereo_avx2(
-                    &win,
-                    &mut out_avx2,
-                    base_minus_lo,
-                    first_step,
-                    per_frame,
-                    ramp_frames,
-                    start_k,
-                );
-            }
+            let span = CubicSpan {
+                base: base_minus_lo,
+                lo: 0.,
+                start: start_k,
+                step: first_step,
+                per_frame,
+                ramp_frames,
+            };
+            let filled = span.render::<false, false>(&win, &mut out_avx2);
+            assert_eq!(filled, out_avx2.len());
         }
         for (i, &actual) in out_ramped.iter().enumerate() {
             let k = start_k + i as u64;
@@ -5451,7 +5520,8 @@ mod tests {
                 + per_frame * (r * (r - 1.0) * 0.5 + held * ramp_frames as f64);
             let b = pos.floor() as usize;
             let t = (pos - b as f64) as f32;
-            let expected = hermite_stereo_scalar(win[b - 1], win[b], win[b + 1], win[b + 2], t);
+            let expected =
+                cubic_stereo_scalar::<false>(win[b - 1], win[b], win[b + 1], win[b + 2], t);
             let err = (actual[0] - expected[0])
                 .abs()
                 .max((actual[1] - expected[1]).abs());
@@ -5856,7 +5926,8 @@ mod tests {
                 let x = 2.5 + 0.65 * k as f64 + 0.001 * (r * (r - 1.0) * 0.5);
                 let b = x.floor() as usize;
                 let t = (x - b as f64) as f32;
-                *frame = hermite_stereo_scalar(win[b - 1], win[b], win[b + 1], win[b + 2], t);
+                *frame =
+                    cubic_stereo_scalar::<false>(win[b - 1], win[b], win[b + 1], win[b + 2], t);
             }
             black_box(&out);
         }

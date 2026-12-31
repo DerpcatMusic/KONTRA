@@ -30,6 +30,257 @@ mod format_dsp {
     }
 
     #[test]
+    fn layer_processor_posts_in_its_own_layer() {
+        let dir = TempDir::new("scope");
+        write_wav_stereo(&dir.path().join("left.wav"), &[[0.5, 0.0]; 4096]);
+        write_wav_stereo(&dir.path().join("right.wav"), &[[0.0, 0.5]; 4096]);
+        let pass = r#"<EventProcessors><ScriptProcessor><script>
+             function onNote(e) postEvent(e) end
+             function onRelease(e) playNote(60, 127, 20) end
+           </script></ScriptProcessor></EventProcessors>"#;
+        // The left layer plays the original key, with or without its own script.
+        // Only the right layer receives the transposed note. A forwarded left
+        // child must not enter the right script again and double its level.
+        for left_script in ["", pass] {
+            let xml = format!(
+                r#"<UVI4><Program><Layers>
+              <Layer>{left_script}<Keygroups><Keygroup><Oscillators>
+                <SamplePlayer BaseNote="60" SamplePath="./left.wav"/>
+              </Oscillators></Keygroup></Keygroups></Layer>
+              <Layer>
+                <EventProcessors><ScriptProcessor><script><![CDATA[
+                  function onNote(e) e.note = e.note + 2 postEvent(e) end
+                  function onRelease(e) playNote(62, 127, 20) end
+                ]]></script></ScriptProcessor></EventProcessors>
+                <Keygroups><Keygroup LowKey="62" HighKey="62"><Oscillators>
+                  <SamplePlayer BaseNote="62" SamplePath="./right.wav"/>
+                </Oscillators></Keygroup></Keygroups>
+              </Layer>
+            </Layers></Program></UVI4>"#
+            );
+            let (mut rack, mut audio) = load_rack(dir.path(), &xml);
+            let stereo = rms_lr(&render_stereo_held(&mut rack, &mut audio, 60, 8));
+            assert_eq!(stereo, (0.5, 0.5), "left script {left_script:?}");
+            pump(&mut rack, &mut audio, 10);
+            let released = support::pump_events(
+                &mut rack,
+                &mut audio,
+                &[(0, support::note_off_midi(-1, 60))],
+                2,
+            );
+            let expected_left = if left_script.is_empty() { 0.0 } else { 0.5 };
+            assert_eq!(rms_lr(&released), (expected_left, 0.5), "each release once");
+            pump(&mut rack, &mut audio, 20);
+            // At 62 the right layer's raw input would sound, but its posted
+            // note (64) falls outside the map. Left must still play.
+            let (left, right) = rms_lr(&render_stereo_held(&mut rack, &mut audio, 62, 8));
+            assert!((left - 0.5).abs() < 1e-4 && right < 1e-6, "{left}, {right}");
+        }
+    }
+
+    #[test]
+    fn scoped_post_event_explicitly_targets_all_layers() {
+        let dir = TempDir::new("scope-all");
+        write_wav_stereo(&dir.path().join("left.wav"), &[[0.5, 0.0]; 1024]);
+        write_wav_stereo(&dir.path().join("right.wav"), &[[0.0, 0.5]; 1024]);
+        let xml = r#"<UVI4><Program><Layers>
+          <Layer><Keygroups><Keygroup LowKey="64" HighKey="64"><Oscillators>
+            <SamplePlayer BaseNote="64" SamplePath="./left.wav"/>
+          </Oscillators></Keygroup></Keygroups></Layer>
+          <Layer>
+            <EventProcessors><ScriptProcessor><script><![CDATA[
+              function onNote(e)
+                postEvent({type=Event.NoteOn, note=64, velocity=127, layer=60-e.note})
+              end
+            ]]></script></ScriptProcessor></EventProcessors>
+            <Keygroups><Keygroup LowKey="64" HighKey="64"><Oscillators>
+              <SamplePlayer BaseNote="64" SamplePath="./right.wav"/>
+            </Oscillators></Keygroup></Keygroups>
+          </Layer>
+        </Layers></Program></UVI4>"#;
+        let (mut rack, mut audio) = load_rack(dir.path(), xml);
+        for key in [60, 61] {
+            let frames = render_stereo_held(&mut rack, &mut audio, key, 2);
+            assert_eq!(rms_lr(&frames), (0.5, 0.5), "key {key}");
+            release_key(&mut rack, &mut audio, key);
+        }
+    }
+
+    #[test]
+    fn empty_routing_layer_receives_host_events_once() {
+        let dir = TempDir::new("scope-empty");
+        write_wav_stereo(&dir.path().join("hit.wav"), &[[0.5; 2]; 512]);
+        let xml = r#"<UVI4><Program><Layers>
+          <Layer>
+            <EventProcessors><ScriptProcessor><script>
+              function onNote(e) postEvent(e) end
+            </script></ScriptProcessor></EventProcessors>
+            <Keygroups><Keygroup LowKey="64" HighKey="64"><Oscillators>
+              <SamplePlayer BaseNote="64" SamplePath="./hit.wav"/>
+            </Oscillators></Keygroup></Keygroups>
+          </Layer>
+          <Layer><Keygroups/>
+            <EventProcessors><ScriptProcessor><script>
+              function onNote(e) playNote(64, 127, 20, 1) end
+              function onRelease(e) playNote(64, 127, 20, 1) end
+            </script></ScriptProcessor></EventProcessors>
+          </Layer>
+        </Layers></Program></UVI4>"#;
+        let (mut rack, mut audio) = load_rack(dir.path(), xml);
+        assert_eq!(
+            rms_lr(&render_stereo_held(&mut rack, &mut audio, 60, 2)),
+            (0.5, 0.5)
+        );
+        pump(&mut rack, &mut audio, 4);
+        let released = support::pump_events(
+            &mut rack,
+            &mut audio,
+            &[(0, support::note_off_midi(-1, 60))],
+            2,
+        );
+        assert_eq!(rms_lr(&released), (0.5, 0.5));
+    }
+
+    #[test]
+    fn midi_player_loops_after_the_end_of_track_rest() {
+        let dir = TempDir::new("sequence");
+        // 96 PPQN. One note at tick 0, off at tick 12, then rest to tick 48.
+        let midi = b"MThd\0\0\0\x06\0\0\0\x01\0\x60MTrk\0\0\0\x0c\0\x90\x40\x7f\x0c\x80\x40\0\x24\xff\x2f\0";
+        std::fs::write(dir.path().join("phrase.mid"), midi).unwrap();
+        write_wav_stereo(&dir.path().join("hit.wav"), &[[0.5; 2]; 512]);
+        let xml = r#"<UVI4><Program>
+          <EventProcessors><MidiPlayer File="./phrase.mid" Loop="1" BaseNote="60"/></EventProcessors>
+          <Layers><Layer><Keygroups><Keygroup LowKey="64" HighKey="64"><Oscillators>
+            <SamplePlayer BaseNote="64" SamplePath="./hit.wav"/>
+          </Oscillators></Keygroup></Keygroups></Layer></Layers>
+        </Program></UVI4>"#;
+        let (mut rack, mut audio) = load_rack(dir.path(), xml);
+        let mut frames = render_stereo_held(&mut rack, &mut audio, 60, 12);
+        audio.set_transport(true, 1.0, (4, 4));
+        // Starting transport must not invalidate this key-triggered sequence.
+        frames.extend(pump(&mut rack, &mut audio, 92));
+        // At 120 BPM the half-beat pattern must restart every 12,000 frames.
+        let hits: Vec<_> = frames
+            .iter()
+            .enumerate()
+            .filter_map(|(i, f)| (f[0] > 0.1 && (i == 0 || frames[i - 1][0] <= 0.1)).then_some(i))
+            .collect();
+        assert_eq!(hits, [0, 12000, 24000]);
+        release_key(&mut rack, &mut audio, 60);
+        assert_eq!(rms_lr(&pump(&mut rack, &mut audio, 52)), (0.0, 0.0));
+
+        // Release and press again before the old loop wakes. Only the
+        // new sequence may sound, even though the same key is held again.
+        let _ = render_stereo_held(&mut rack, &mut audio, 60, 12);
+        release_key(&mut rack, &mut audio, 60);
+        let retrigger = render_stereo_held(&mut rack, &mut audio, 60, 52);
+        assert_eq!(first_peak_index(&retrigger, 512, 0.1), Some(12000));
+        release_key(&mut rack, &mut audio, 60);
+
+        // The other held key owns its own loop. Releasing the first key
+        // must not cancel the second one or revive the released pattern.
+        let _ = render_stereo_held(&mut rack, &mut audio, 61, 12);
+        let _ = render_stereo_held(&mut rack, &mut audio, 60, 8);
+        release_key(&mut rack, &mut audio, 61);
+        let overlap = pump(&mut rack, &mut audio, 48);
+        assert_eq!(
+            first_peak_index(&overlap, 0, 0.1),
+            Some(12000 - 12 * support::BLOCK)
+        );
+        release_key(&mut rack, &mut audio, 60);
+
+        // RackAudio sends key-ups on transport stop, which must still end it.
+        let frames = render_stereo_held(&mut rack, &mut audio, 60, 12);
+        assert_eq!(first_peak_index(&frames, 0, 0.1), Some(0));
+        audio.set_transport(false, 1.0, (4, 4));
+        assert_eq!(rms_lr(&pump(&mut rack, &mut audio, 52)), (0.0, 0.0));
+    }
+
+    #[test]
+    fn midi_player_handles_transport_restarts_and_filtered_tracks() {
+        let dir = TempDir::new("transport");
+        // Type 1 with an extra chunk, a conductor track and a note without
+        // key-up at tick 12. Both tracks end at tick 48 (one half beat).
+        let midi = b"MThd\0\0\0\x06\0\x01\0\x02\0\x60\
+                    JUNK\0\0\0\x02abMTrk\0\0\0\x04\x30\xff\x2f\0\
+                    MTrk\0\0\0\x08\x0c\x91\x40\x7f\x24\xff\x2f\0";
+        let file = dir.path().join("phrase.mid");
+        std::fs::write(&file, midi).unwrap();
+        write_wav_stereo(&dir.path().join("hit.wav"), &[[0.5; 2]; 512]);
+        let xml = r#"<UVI4><Program>
+          <Layers><Layer>
+            <EventProcessors><MidiPlayer Path="./PHRASE.mid" Loop="1" AutoPlay="1"/></EventProcessors>
+            <Keygroups><Keygroup LowKey="64" HighKey="64"><Oscillators>
+              <SamplePlayer BaseNote="64" SamplePath="./hit.wav"/>
+            </Oscillators></Keygroup></Keygroups>
+          </Layer></Layers>
+        </Program></UVI4>"#;
+        let (mut rack, mut audio) = load_rack(dir.path(), xml);
+        audio.set_transport(true, 0.0, (4, 4));
+        let frames = pump(&mut rack, &mut audio, 20);
+        assert_eq!(first_peak_index(&frames, 0, 0.1), Some(3000));
+        audio.set_transport(false, 0.0, (4, 4));
+        assert_eq!(rms_lr(&pump(&mut rack, &mut audio, 4)), (0.0, 0.0));
+        audio.set_transport(true, 0.0, (4, 4));
+        let frames = pump(&mut rack, &mut audio, 64);
+        assert_eq!(first_peak_index(&frames, 0, 0.1), Some(3000));
+        assert_eq!(first_peak_index(&frames, 4000, 0.1), Some(15000));
+
+        // When no sequence notes remain, preserve the live, untransposed key.
+        let filtered = xml.replace("AutoPlay=\"1\"", "ChannelBypass1=\"1\"");
+        let (mut rack, mut audio) = load_rack(dir.path(), &filtered);
+        let frames = render_stereo_held(&mut rack, &mut audio, 64, 16);
+        assert_eq!(first_peak_index(&frames, 0, 0.1), Some(0));
+        assert_eq!(first_peak_index(&frames, 600, 0.1), None);
+        std::fs::write(
+            &file,
+            b"MThd\0\0\0\x06\0\0\0\x01\0\x60MTrk\0\0\0\x04\x30\xff\x2f\0",
+        )
+        .unwrap();
+        let (mut rack, mut audio) = load_rack(dir.path(), &xml.replace("AutoPlay=\"1\"", ""));
+        let frames = render_stereo_held(&mut rack, &mut audio, 64, 4);
+        assert_eq!(first_peak_index(&frames, 0, 0.1), Some(0));
+        let (mut rack, mut audio) = load_rack(dir.path(), xml);
+        audio.set_transport(true, 0.0, (4, 4));
+        assert_eq!(rms_lr(&pump(&mut rack, &mut audio, 52)), (0.0, 0.0));
+        let frames = render_stereo_held(&mut rack, &mut audio, 64, 4);
+        assert_eq!(first_peak_index(&frames, 0, 0.1), Some(0));
+    }
+
+    #[test]
+    fn microtuner_reads_standalone_scala_file_and_reports_truncation() {
+        let dir = TempDir::new("tuning");
+        let scale = dir.path().join("test.scl");
+        let program = dir.path().join("scale.uvip");
+        write_wav_stereo(&dir.path().join("hit.wav"), &[[0.5; 2]; 512]);
+        std::fs::write(&scale, "Two steps\n2\n3/2\n2\n").unwrap();
+        std::fs::write(
+            &program,
+            r#"<UVI4><Program>
+          <EventProcessors><MicroTuner File="./test.scl"/></EventProcessors>
+          <Layers><Layer><Keygroups><Keygroup LowKey="60" HighKey="62"><Oscillators>
+            <SamplePlayer BaseNote="60" SamplePath="./hit.wav"/>
+          </Oscillators></Keygroup></Keygroups></Layer></Layers>
+        </Program></UVI4>"#,
+        )
+        .unwrap();
+        let inst = kontra_format_uvi::load(&program).unwrap();
+        let zones = &inst.groups[0].zones;
+        assert_eq!(zones.len(), 3);
+        assert!((zones[1].tune + 1.0 - 12.0 * 1.5f64.log2()).abs() < 1e-5);
+        assert_eq!(zones[2].tune, 10.0);
+
+        std::fs::write(&scale, "Two steps\n2\n3/2\n").unwrap();
+        let inst = kontra_format_uvi::load(&program).unwrap();
+        assert!(
+            inst.diagnostics
+                .iter()
+                .any(|d| d.feature == "MicroTuner scale data")
+        );
+        assert_eq!(inst.groups[0].zones.len(), 1);
+    }
+
+    #[test]
     fn l2_feedback_machine_delay_time_seconds_and_loop_topology() {
         let dir = TempDir::new("fb");
         let mut impulse = vec![[0.0f32; 2]; 4096];

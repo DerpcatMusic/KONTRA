@@ -29,12 +29,84 @@ use kontra_protocol::edit::{
 use kontra_stream::BlobKey;
 
 use crate::edit::{
-    AbSnapshot, BeforeSnapshot, SavedZoneSnapshot, auto_map_filenames, default_delta_path,
-    read_delta_patch, snap_to_zero_crossing, write_delta_patch,
+    AbSnapshot, BeforeSnapshot, SavedZoneSnapshot, ScriptBindings, auto_map_filenames,
+    default_delta_path, read_delta_patch, snap_to_zero_crossing, write_delta_patch,
 };
 
 use super::command::{Command, GroupSwap, ScriptSwap};
 use super::{Mix, Part, Plan, Rack, ScriptState};
+
+// Structural deletion renumbers bus/group racks and each affected bus's sends.
+// Remap from the old plan before applying any edits to the replacement.
+fn mixer_after_removal(
+    p: &Part,
+    group: Option<usize>,
+    bus: Option<usize>,
+) -> Vec<crate::state::MixerEdit> {
+    use crate::state::{MixerEdit as E, SavedRack};
+    let mut edits = p.mixer.edits().to_vec();
+    edits.retain_mut(|edit| {
+        if let (
+            Some(removed),
+            E::BusSend {
+                bus: source, send, ..
+            },
+        ) = (bus, &mut *edit)
+        {
+            let Some(b) = p
+                .plan
+                .as_ref()
+                .and_then(|plan| plan.buses.get(usize::from(*source)))
+            else {
+                return false;
+            };
+            if b.sends
+                .get(usize::from(*send))
+                .is_none_or(|s| s.bus == removed)
+            {
+                return false;
+            }
+            *send = b
+                .sends
+                .iter()
+                .take(usize::from(*send))
+                .filter(|s| s.bus != removed)
+                .count() as u8;
+        }
+        match edit {
+            E::Volume { bus: i, .. }
+            | E::Pan { bus: i, .. }
+            | E::BusSend { bus: i, .. }
+            | E::Mute { bus: i, .. }
+            | E::Solo { bus: i, .. }
+            | E::Output { bus: i, .. }
+            | E::Mode { bus: i, .. } => {
+                let Some(removed) = bus else { return true };
+                let old = usize::from(*i);
+                *i -= u16::from(old > removed);
+                old != removed
+            }
+            E::Bypass { rack, .. }
+            | E::SlotSend { rack, .. }
+            | E::SlotParam { rack, .. }
+            | E::Empty { rack, .. }
+            | E::Kind { rack, .. } => match (rack, group, bus) {
+                (SavedRack::Group(i), Some(removed), _) => {
+                    let old = *i as usize;
+                    *i -= u32::from(old > removed);
+                    old != removed
+                }
+                (SavedRack::Bus(i), _, Some(removed)) => {
+                    let old = usize::from(*i) + 1; // Rack zero is IR bus one.
+                    *i -= u8::from(old > removed);
+                    old != removed
+                }
+                _ => true,
+            },
+        }
+    });
+    edits
+}
 
 const MAX_GROUP_ENVELOPES: usize = 16;
 
@@ -1341,7 +1413,12 @@ impl Rack {
         let plan = Arc::clone(p.plan.as_ref()?);
         let es = &p.editor_state;
         Some(AbSnapshot {
+            mixer_edits: p.mixer.edits().to_vec(),
+            level_overrides: p.script.level_overrides.clone(),
             plan,
+            script_names: es.script_names.clone(),
+            script_vars: p.script.vars.clone(),
+            script_symbols: p.script.symbols.clone(),
             script_channels: self.lua_runtime.get(part)?.channels().to_vec(),
             script_languages: es.script_languages.clone(),
             script_diagnostics: es.script_diagnostics.clone(),
@@ -1364,10 +1441,14 @@ impl Rack {
         let plan = snap.plan;
         if let Some(Some(p)) = self.parts.get_mut(part) {
             let es = &mut p.editor_state;
+            p.script.level_overrides = snap.level_overrides;
             es.instrument_mix = snap.instrument_mix;
             es.group_mutes = snap.group_mutes;
             es.group_solos = snap.group_solos;
             es.mpe_curve = snap.mpe_curve;
+            es.script_names = snap.script_names;
+            p.script.vars = snap.script_vars;
+            p.script.symbols = snap.script_symbols;
             es.script_sources = snap.script_sources;
             es.script_languages = snap.script_languages;
             es.script_diagnostics = snap.script_diagnostics;
@@ -1383,25 +1464,52 @@ impl Rack {
         ) {
             rt.restore_channels(snap.script_channels, Arc::clone(flags));
         }
-        self.reinstall_part_plan(part, plan);
+        self.reinstall_with_mixer(part, plan, &snap.mixer_edits);
     }
 
     /// Rebuilds the audio-thread `Engine` off-thread from `plan`, syncs live
     /// instrument mix, group/bus mutes, script bypasses, and `EditFrame`, and
     /// swaps it onto the audio thread via `Command::Install` (zero RT allocs).
     fn reinstall_part_plan(&mut self, part: usize, plan: Arc<Plan>) {
-        let mut engine = Engine::new(Arc::clone(&plan), self.store.client(), self.rate);
-        let (inst_mix, script_bypassed, mix, note_length) = {
-            let Some(Some(p)) = self.parts.get(part) else {
-                return;
-            };
-            (
-                p.editor_state.instrument_mix,
-                p.editor_state.script_bypassed.clone(),
-                p.mix,
-                p.note_length,
-            )
+        let Some(p) = self.part(part) else { return };
+        let edits = p.mixer.edits().to_vec();
+        self.reinstall_with_mixer(part, plan, &edits);
+    }
+
+    fn reinstall_with_mixer(
+        &mut self,
+        part: usize,
+        mut plan: Arc<Plan>,
+        edits: &[crate::state::MixerEdit],
+    ) {
+        let Some(p) = self.part(part) else { return };
+        let edits = if edits.is_empty() {
+            Vec::new()
+        } else {
+            crate::mixer::put(Arc::make_mut(&mut plan), edits)
         };
+        let mut engine = Engine::new(Arc::clone(&plan), self.store.client(), self.rate);
+        if p.script.level_overrides.contains(&true) {
+            let mut levels = engine.group_levels().collect::<Vec<_>>();
+            for ((level, group), &edited) in levels
+                .iter_mut()
+                .zip(&plan.groups)
+                .zip(&p.script.level_overrides)
+            {
+                if edited {
+                    *level = group.level;
+                }
+            }
+            engine.restore_group_levels(&levels);
+        }
+        super::requests::init_tables(&mut engine, &self.store.client());
+        p.script.restore_controls(&mut engine);
+        let plan = Arc::clone(engine.plan());
+        let inst_mix = p.editor_state.instrument_mix;
+        let script_bypassed = &p.editor_state.script_bypassed;
+        let mix = p.mix;
+        let note_length = p.note_length;
+        let mixer_revision = p.mixer.revision.wrapping_add(1);
         let _ = engine.apply_live_edit(kontra_engine::edit::LiveEdit::InstrumentMix {
             gain: inst_mix.0,
             pan: inst_mix.1,
@@ -1422,7 +1530,6 @@ impl Rack {
             self.rate,
             engine.plan(),
         ));
-        engine.fill_edit_frame(&mut initial_frame);
         let spare_frame = Box::new(kontra_engine::edit::EditFrame::for_plan(
             part,
             generation,
@@ -1430,24 +1537,9 @@ impl Rack {
             engine.plan(),
         ));
         let group_sounds = engine.group_sounds();
-        let bus_solos: Vec<(usize, bool, bool)> = plan
-            .buses
-            .iter()
-            .enumerate()
-            .map(|(bi, b)| (bi, b.muted, b.solo))
-            .collect();
         let sounds = crate::sound::Sounds::new(self.rate, group_sounds);
-        let mut mixer = crate::mixer::Mixer::with_edits(&plan, Vec::new());
-        for (bi, muted, solo) in bus_solos {
-            if let Ok(b) = u16::try_from(bi) {
-                if muted {
-                    let _ = mixer.set_mute(b, true);
-                }
-                if solo {
-                    let _ = mixer.set_solo(b, true);
-                }
-            }
-        }
+        let mut mixer = crate::mixer::Mixer::with_edits(&plan, edits);
+        mixer.revision = mixer_revision;
         let muted_buses = mixer.muted();
         let telemetry_seen = self
             .channels
@@ -1460,9 +1552,20 @@ impl Rack {
             p.sounds = sounds;
             p.mixer = mixer;
             p.script.generation = generation;
+            // Replies to the previous generation are discarded by drain_captures.
+            // Its pending flag and cell addresses cannot be reused either.
+            p.script.asked = false;
+            p.script.latest = None;
+            p.script.spare = None;
+            p.script.ui_epoch_seen = 0;
+            p.script.persist_epoch_seen = 0;
+            p.script.play_follow_up = false;
+            p.script.mark_dirty();
             p.script.telemetry_epoch_seen = telemetry_seen;
             p.script.telemetry_needed = false;
             super::notify_slot_load(&mut engine, part, &mut p.script);
+            engine.fill_edit_frame(&mut initial_frame);
+            p.editor_state.instrument_mix = initial_frame.instrument.into();
             super::sync_runtime_evidence(&mut p.script, &engine);
             if let Some(view) = p.view.as_mut()
                 && let Some(frame) = view.frame.as_mut()
@@ -1657,6 +1760,7 @@ impl Rack {
                     BeforeSnapshot::RemovedBus {
                         bus_index: *bus,
                         bus: Box::new(removed),
+                        mixer_edits: p.mixer.edits().to_vec(),
                         group_buses,
                         bus_sends,
                     }
@@ -1692,6 +1796,13 @@ impl Rack {
                     BeforeSnapshot::RemovedGroup {
                         group_index: *group,
                         group: Box::new(removed),
+                        mixer_edits: p.mixer.edits().to_vec(),
+                        level_override: p
+                            .script
+                            .level_overrides
+                            .get(*group)
+                            .copied()
+                            .unwrap_or(false),
                         zones,
                         mute: es.group_mutes.get(*group).copied().unwrap_or(false),
                         solo: es.group_solos.get(*group).copied().unwrap_or(false),
@@ -1728,13 +1839,15 @@ impl Rack {
             }),
             EditOp::SetGroupGainPanTune { group, .. } => plan.groups.get(*group).map_or_else(
                 || BeforeSnapshot::Op(forward.clone()),
-                |g| {
-                    BeforeSnapshot::Op(EditOp::SetGroupGainPanTune {
-                        group: *group,
-                        volume_db: gain_to_db(g.level.gain),
-                        pan: g.level.pan,
-                        tune_semitones: g.level.tune as f32,
-                    })
+                |g| BeforeSnapshot::GroupMix {
+                    group: *group,
+                    level: g.level,
+                    overridden: p
+                        .script
+                        .level_overrides
+                        .get(*group)
+                        .copied()
+                        .unwrap_or(false),
                 },
             ),
             EditOp::SetGroupSource { group, .. } => plan.groups.get(*group).map_or_else(
@@ -2171,6 +2284,17 @@ impl Rack {
                     .get(part)
                     .and_then(|rt| rt.slot_channel(plan, usize::from(*slot)))
                     .cloned(),
+                prev_bindings: p
+                    .script
+                    .vars
+                    .get(usize::from(*slot))
+                    .zip(p.script.symbols.get(usize::from(*slot)))
+                    .map(|(vars, symbols)| {
+                        Box::new(ScriptBindings {
+                            vars: vars.clone(),
+                            symbols: symbols.clone(),
+                        })
+                    }),
                 prev_diagnostics: es
                     .script_diagnostics
                     .get(usize::from(*slot))
@@ -2194,6 +2318,29 @@ impl Rack {
         match before {
             BeforeSnapshot::Op(op) => {
                 let _ = self.execute_edit_op(part, op);
+            }
+            BeforeSnapshot::GroupMix {
+                group,
+                level,
+                overridden,
+            } => {
+                let edit = kontra_engine::edit::LiveEdit::GroupMix {
+                    group: *group,
+                    gain: level.gain,
+                    pan: level.pan,
+                    tune: level.tune,
+                };
+                self.sync_group_live_edit_to_plan(part, edit);
+                if let Some(Some(p)) = self.parts.get_mut(part)
+                    && let Some(flag) = p.script.level_overrides.get_mut(*group)
+                {
+                    *flag = *overridden;
+                }
+                self.send(Command::LiveEdit {
+                    part,
+                    generation,
+                    edit,
+                });
             }
             BeforeSnapshot::EffectSlot {
                 at,
@@ -2349,6 +2496,7 @@ impl Rack {
                 prev_len,
                 prev_channel,
                 prev_diagnostics,
+                prev_bindings,
             } => {
                 let idx = usize::from(*slot);
                 let Some(Some(p)) = self.parts.get_mut(part) else {
@@ -2374,7 +2522,14 @@ impl Rack {
                     }
                     plan.scripts.truncate(*prev_len);
                 }
-                self.publish_script(part, generation, *slot, plan, prev_channel.clone());
+                self.publish_script(
+                    part,
+                    generation,
+                    *slot,
+                    plan,
+                    prev_channel.clone(),
+                    prev_bindings.as_deref().cloned(),
+                );
             }
             BeforeSnapshot::AutoMappedZones {
                 prev_zone_count,
@@ -2409,6 +2564,7 @@ impl Rack {
                     plan.groups.remove(*group_index);
                 }
                 if let Some(Some(p)) = self.parts.get_mut(part) {
+                    p.script.level_overrides.truncate(*group_index);
                     if *group_index < p.editor_state.group_mutes.len() {
                         p.editor_state.group_mutes.remove(*group_index);
                     }
@@ -2421,6 +2577,8 @@ impl Rack {
             BeforeSnapshot::RemovedGroup {
                 group_index,
                 group,
+                mixer_edits,
+                level_override,
                 zones,
                 mute,
                 solo,
@@ -2445,6 +2603,10 @@ impl Rack {
                 sorted_zones.sort_by_key(|z| z.index);
                 if let Some(Some(p)) = self.parts.get_mut(part) {
                     let es = &mut p.editor_state;
+                    p.script
+                        .level_overrides
+                        .resize(plan.groups.len() - 1, false);
+                    p.script.level_overrides.insert(gi, *level_override);
                     let mpos = gi.min(es.group_mutes.len());
                     es.group_mutes.insert(mpos, *mute);
                     let spos = gi.min(es.group_solos.len());
@@ -2466,7 +2628,7 @@ impl Rack {
                         es.zone_slices.insert(zpos, saved.slices);
                     }
                 }
-                self.reinstall_part_plan(part, Arc::new(plan));
+                self.reinstall_with_mixer(part, Arc::new(plan), mixer_edits);
             }
             BeforeSnapshot::AddedZone { zone_index } => {
                 let Some(mut plan) = self
@@ -2551,6 +2713,7 @@ impl Rack {
             BeforeSnapshot::RemovedBus {
                 bus_index,
                 bus,
+                mixer_edits,
                 group_buses,
                 bus_sends,
             } => {
@@ -2570,7 +2733,7 @@ impl Rack {
                 for (b, prev_sends) in plan.buses.iter_mut().zip(bus_sends) {
                     b.sends = prev_sends.clone();
                 }
-                self.reinstall_part_plan(part, Arc::new(plan));
+                self.reinstall_with_mixer(part, Arc::new(plan), mixer_edits);
             }
             BeforeSnapshot::AddedLfo { group, lfo_index } => {
                 self.mutate_group_structural(part, generation, *group, |g| {
@@ -2714,6 +2877,27 @@ impl Rack {
             let _ = self.toggle_ab_live(part);
         }
 
+        if let Some(Some(p)) = self.parts.get_mut(part)
+            && let Some(plan) = p.plan.as_mut()
+        {
+            let mut prepare = |scope, slot| {
+                if let Some(at) = scope_to_rack_at(scope) {
+                    p.mixer.prepare_editor_slot(plan, at, slot);
+                }
+            };
+            match &forward {
+                EditOp::SetEffectParam { scope, slot, .. }
+                | EditOp::SetEffectParams { scope, slot, .. }
+                | EditOp::SetEffectBypass { scope, slot, .. }
+                | EditOp::InsertEffect { scope, slot, .. }
+                | EditOp::RemoveEffect { scope, slot } => prepare(*scope, *slot),
+                EditOp::MoveEffect { scope, from, to } => {
+                    prepare(*scope, *from);
+                    prepare(*scope, *to);
+                }
+                _ => {}
+            }
+        }
         let before = self.capture_before_snapshot(part, &forward);
         if !self.execute_edit_op(part, &forward) {
             return None;
@@ -3118,6 +3302,13 @@ impl Rack {
                         .and_then(|b| b.sends.get_mut(usize::from(send)))
                     {
                         s.level = level;
+                        if let Ok(id) = u16::try_from(bus) {
+                            p.mixer.note_param(
+                                ir::Scope::Bus(id),
+                                ir::ParamAddr::BusSend { send },
+                                level,
+                            );
+                        }
                     }
                 }
                 self.send(Command::LiveEdit {
@@ -3194,7 +3385,11 @@ impl Rack {
                         }
                     }
                 }
-                self.reinstall_part_plan(part, Arc::new(plan));
+                let Some(p) = self.part(part) else {
+                    return false;
+                };
+                let edits = mixer_after_removal(p, None, Some(bus));
+                self.reinstall_with_mixer(part, Arc::new(plan), &edits);
             }
             EditOp::SetBusOutput { bus, output } => {
                 let max_out = (super::OUTPUTS as u8).saturating_sub(1);
@@ -3282,6 +3477,9 @@ impl Rack {
                 plan.zones = new_zones;
                 if let Some(Some(p)) = self.parts.get_mut(part) {
                     let es = &mut p.editor_state;
+                    if group < p.script.level_overrides.len() {
+                        p.script.level_overrides.remove(group);
+                    }
                     if group < es.group_mutes.len() {
                         es.group_mutes.remove(group);
                     }
@@ -3301,7 +3499,11 @@ impl Rack {
                         .map(|&zi| es.zone_slices.get(zi).cloned().unwrap_or_default())
                         .collect();
                 }
-                self.reinstall_part_plan(part, Arc::new(plan));
+                let Some(p) = self.part(part) else {
+                    return false;
+                };
+                let edits = mixer_after_removal(p, Some(group), None);
+                self.reinstall_with_mixer(part, Arc::new(plan), &edits);
             }
             EditOp::SetGroupMute { group, muted } => {
                 let updates: Vec<(usize, bool)> = if let Some(Some(p)) = self.parts.get_mut(part) {
@@ -3645,6 +3847,11 @@ impl Rack {
                     let plan = Arc::make_mut(plan_arc);
                     if let Some(Some(eff)) = plan.slot_mut(at, slot) {
                         eff.bypass = bypassed;
+                        p.mixer.editor_control(
+                            at,
+                            slot,
+                            kontra_protocol::mixer::SlotEdit::Bypass(bypassed),
+                        );
                     }
                 }
                 self.send(Command::LiveEdit {
@@ -4536,7 +4743,14 @@ impl Rack {
         {
             let plan = Arc::make_mut(plan_arc);
             let bus_count = plan.buses.len();
-            let _ = apply_group_live_edit(&mut plan.groups, bus_count, rate, edit);
+            if apply_group_live_edit(&mut plan.groups, bus_count, rate, edit).0
+                && let kontra_engine::edit::LiveEdit::GroupMix { group, .. } = edit
+            {
+                p.script.level_overrides.resize(plan.groups.len(), false);
+                if let Some(flag) = p.script.level_overrides.get_mut(group) {
+                    *flag = true;
+                }
+            }
         }
     }
 
@@ -4570,6 +4784,9 @@ impl Rack {
             slots.resize(needed, None);
         }
         slots.swap(a, b);
+        if let Some(Some(p)) = self.parts.get_mut(part) {
+            p.mixer.editor_slots_changed(&plan, at, from, Some(to));
+        }
         if remap_mods
             && let ir::RackAt::Group(g) = at
             && let Some(gr) = plan.groups.get_mut(g as usize)
@@ -4672,6 +4889,7 @@ impl Rack {
             return;
         };
         *cell = effect.clone();
+        p.mixer.editor_slots_changed(&plan, at, slot, None);
 
         if let ir::RackAt::Group(g) = at {
             let group = g as usize;
@@ -4793,6 +5011,7 @@ impl Rack {
         slot: u8,
         plan: Plan,
         channel: Option<(Arc<kontra_lua::RuntimeChannel>, String)>,
+        bindings: Option<ScriptBindings>,
     ) {
         let idx = usize::from(slot);
         let Some(Some(p)) = self.parts.get_mut(part) else {
@@ -4816,7 +5035,16 @@ impl Rack {
             rt.update_slot_channel(old, idx, channel, Arc::clone(flags));
         }
         // Initialization and persistence callbacks run only on a prepared engine.
-        let reinstall = !plan.can_swap_script(old, idx);
+        let mut reinstall = !plan.can_swap_script(old, idx);
+        if let Some(next) = bindings
+            && let (Some(vars), Some(symbols)) =
+                (p.script.vars.get_mut(idx), p.script.symbols.get_mut(idx))
+        {
+            // Changing the capture layout needs a fresh generation too.
+            reinstall |= *vars != next.vars;
+            *vars = next.vars;
+            *symbols = next.symbols;
+        }
         let plan = Arc::new(plan);
         p.plan = Some(Arc::clone(&plan));
         if reinstall {
@@ -4848,60 +5076,75 @@ impl Rack {
 
     fn recompile_script_slot(&mut self, part: usize, generation: u64, slot: u8) {
         let idx = usize::from(slot);
-        let (lang, source, mut plan) = {
-            let Some(Some(p)) = self.parts.get_mut(part) else {
-                return;
-            };
-            let Some(plan) = p.plan.as_deref().cloned() else {
-                return;
-            };
-            if p.editor_state.script_diagnostics.len() <= idx {
-                p.editor_state
-                    .script_diagnostics
-                    .resize_with(idx + 1, Vec::new);
-            }
-            let lang = p
-                .editor_state
-                .script_languages
-                .get(idx)
-                .cloned()
-                .unwrap_or_else(|| default_script_language().to_owned());
-            let source = p
-                .editor_state
-                .script_sources
-                .get(idx)
-                .cloned()
-                .unwrap_or_default();
-            (lang, source, plan)
+        let saved = self.saved_scripts(part);
+        let Some(p) = self.parts.get_mut(part).and_then(Option::as_mut) else {
+            return;
         };
-
-        let mut compiled_lua_runtime: Option<Arc<kontra_lua::RuntimeChannel>> = None;
-        let compiled_result: Result<kontra_engine::ScriptPlan, Vec<(u32, String)>> =
-            if lang.eq_ignore_ascii_case("Luau") || lang.eq_ignore_ascii_case("Lua") {
-                match kontra_lua::compile(&source, &[], &[]) {
-                    Ok(mut compiled) => {
-                        let rt_ch = compiled.enable_runtime();
-                        rt_ch.set_sample_rate(self.rate);
-                        let wants_midi_in = compiled.callbacks.midi_in;
-                        let mut planned = crate::script::lua_plan(compiled);
-                        if wants_midi_in {
-                            planned.callbacks.midi_in = Some(kontra_lua::Callbacks::MIDI_IN);
-                        }
-                        compiled_lua_runtime = Some(rt_ch);
-                        Ok(planned)
-                    }
-                    Err(e) => Err(vec![(1, e.to_string())]),
-                }
-            } else {
+        let Some(previous) = p.plan.as_deref() else {
+            return;
+        };
+        let es = &mut p.editor_state;
+        if es.script_diagnostics.len() <= idx {
+            es.script_diagnostics.resize_with(idx + 1, Vec::new);
+        }
+        let lang = es
+            .script_languages
+            .get(idx)
+            .map_or(default_script_language(), String::as_str);
+        let dialect = if lang.eq_ignore_ascii_case("Luau") || lang.eq_ignore_ascii_case("Lua") {
+            ir::Dialect::Lua
+        } else {
+            ir::Dialect::Ksp
+        };
+        let source = es.script_sources.get(idx).map_or("", String::as_str);
+        let old = previous.scripts.get(idx);
+        #[cfg(feature = "compat")]
+        if let (Some(import), Some(old)) = (es.script_contexts.get_mut(idx), old) {
+            import.remember_files(old);
+        }
+        let origin = es.script_contexts.get(idx).map(|c| c.index);
+        // A new or deliberately converted slot has no imported assets in this
+        // dialect. Never feed another slot's saved values into a sparse edit.
+        let scratch =
+            crate::instrument::ScriptContext::empty(idx, dialect, old.and_then(|s| s.midi_channel));
+        let (context, values) = es
+            .script_contexts
+            .get(idx)
+            .filter(|c| c.dialect == dialect)
+            .map_or((&scratch, &[][..]), |c| {
+                (c, saved.get(c.index).map_or(&[][..], Vec::as_slice))
+            });
+        let compiled_result = match dialect {
+            ir::Dialect::Lua => context
+                .lua(source, values, self.rate)
+                .map(|prepared| {
+                    let bindings = origin.map(|index| ScriptBindings {
+                        vars: crate::persist::Vars::lua(index, &prepared.ui),
+                        symbols: Box::default(),
+                    });
+                    (
+                        prepared.plan,
+                        Some((prepared.channel, prepared.dir)),
+                        bindings,
+                    )
+                })
+                .map_err(|e| vec![(1, e)]),
+            ir::Dialect::Ksp => {
                 #[cfg(feature = "compat")]
                 {
-                    match kontra_ksp::compile(&source, &[]) {
-                        Ok(compiled) => Ok(crate::script::plan(&compiled, &[], &[])),
-                        Err(e) => {
-                            let line = line_of_offset(&source, e.span.start as usize);
-                            Err(vec![(line, e.message)])
-                        }
-                    }
+                    let source = crate::instrument::script_source_fixup(source);
+                    context
+                        .ksp(&source, values)
+                        .map(|(compiled, planned)| {
+                            let bindings = origin.map(|index| ScriptBindings {
+                                vars: crate::persist::Vars::of(index, &compiled),
+                                symbols: compiled.symbols.clone().into_boxed_slice(),
+                            });
+                            (planned, None, bindings)
+                        })
+                        .map_err(|e| {
+                            vec![(line_of_offset(&source, e.span.start as usize), e.message)]
+                        })
                 }
                 #[cfg(not(feature = "compat"))]
                 {
@@ -4910,18 +5153,12 @@ impl Rack {
                         "KSP scripts require the `compat` feature".to_owned(),
                     )])
                 }
-            };
+            }
+        };
 
         match compiled_result {
-            Ok(planned) => {
-                let runtime = compiled_lua_runtime.map(|channel| {
-                    let dir = self
-                        .lua_runtime
-                        .get(part)
-                        .and_then(|rt| rt.slot_channel(&plan, idx))
-                        .map_or_else(String::new, |(_, dir)| dir.clone());
-                    (channel, dir)
-                });
+            Ok((planned, runtime, bindings)) => {
+                let mut plan = previous.clone();
                 if let Some(cell) = plan.scripts.get_mut(idx) {
                     *cell = planned;
                 } else {
@@ -4936,7 +5173,7 @@ impl Rack {
                     }
                     p.editor_state.revision = p.editor_state.revision.wrapping_add(1);
                 }
-                self.publish_script(part, generation, slot, plan, runtime);
+                self.publish_script(part, generation, slot, plan, runtime, bindings);
             }
             Err(diags) => {
                 if let Some(Some(p)) = self.parts.get_mut(part) {
@@ -4983,7 +5220,13 @@ impl Rack {
             let plan = Arc::make_mut(plan_arc);
             if let Some(Some(eff)) = plan.slot_mut(at, slot) {
                 for &(param, norm) in values {
-                    let _ = apply_effect_param_norm(eff, param, norm);
+                    if apply_effect_param_norm(eff, param, norm).is_some() {
+                        p.mixer.editor_control(
+                            at,
+                            slot,
+                            kontra_protocol::mixer::SlotEdit::Param { param, norm },
+                        );
+                    }
                 }
             }
         }
@@ -6335,6 +6578,245 @@ mod lane_d_tests {
             (rack.parts[0].as_ref().unwrap().plan.as_ref().unwrap().zones[0].gain - 0.42).abs()
                 < 1e-6
         );
+    }
+
+    #[test]
+    fn recall_restarts_with_part_controls_and_drops_old_level_overrides() {
+        let (mut rack, mut audio) = build_rack_with_sine("recall_controls");
+        pump(&mut rack, &mut audio, 3);
+        let p = rack.parts[0].as_mut().unwrap();
+        let mut table = Box::new(kontra_engine::MicrotuningTable::default());
+        table.active = true;
+        table.cent_offsets[60] = 37.0;
+        p.script.tuning = Some(table);
+        p.script.direct_macros.insert(128, 0.625);
+        let started = crate::rack::recall::started(
+            p.plan.as_deref().unwrap().clone(),
+            &crate::state::LiveSlots::default(),
+            Vec::new(),
+            (rack.store.client(), rack.rate),
+            #[cfg(feature = "compat")]
+            (&[], None),
+            #[cfg(not(feature = "compat"))]
+            None,
+        );
+        rack.restarted(0, started, Vec::new());
+        let engine = std::iter::from_fn(|| rack.channels.commands.recv())
+            .find_map(|cmd| match cmd {
+                Command::Install { engine, .. } => Some(engine),
+                _ => None,
+            })
+            .expect("restarted engine");
+        assert_eq!(engine.microtuning().cent_offsets[60], 37.0);
+        assert_eq!(engine.macro_value(128), 0.625);
+        let p = rack.parts[0].as_mut().unwrap();
+        p.script.level_overrides = vec![true];
+        let generation = p.script.generation;
+        rack.recalled(crate::rack::command::Recalling {
+            part: 0,
+            generation,
+            saved: Box::default(),
+            engine: Some(engine),
+        });
+        assert!(rack.part(0).unwrap().script.level_overrides.is_empty());
+    }
+
+    #[test]
+    fn reinstall_keeps_mixer_levels_tuning_and_macro_through_undo() {
+        let (mut rack, mut audio) = build_rack_with_sine("reinstall_mix");
+        pump(&mut rack, &mut audio, 3);
+        let p = rack.parts[0].as_mut().unwrap();
+        let mut table = Box::new(kontra_engine::MicrotuningTable::default());
+        table.active = true;
+        table.cent_offsets[60] = 37.0;
+        p.script.tuning = Some(table);
+        p.script.direct_macros.insert(128, 0.625);
+        rack.apply_editor_op(
+            0,
+            0,
+            EditOp::SetGroupGainPanTune {
+                group: 0,
+                volume_db: -6.0,
+                pan: 0.25,
+                tune_semitones: 7.0,
+            },
+        );
+        rack.set_param(0, ir::Scope::Bus(0), ir::ParamAddr::Volume, 0.375);
+        rack.set_bus_mute(0, 1, true);
+        rack.apply_editor_op(
+            0,
+            0,
+            EditOp::AddBus {
+                name: "Spare".into(),
+            },
+        );
+        for expected in [3, 2] {
+            if expected == 2 {
+                rack.undo_edit(0);
+            }
+            let engine = std::iter::from_fn(|| rack.channels.commands.recv())
+                .find_map(|cmd| match cmd {
+                    Command::Install { engine, .. } => Some(engine),
+                    _ => None,
+                })
+                .expect("replacement engine");
+            assert_eq!(engine.plan().buses.len(), expected);
+            assert_eq!(engine.plan().buses[0].gain, 0.375);
+            assert_eq!(engine.group_levels().next().unwrap().tune, 7.0);
+            assert_eq!(engine.microtuning().cent_offsets[60], 37.0);
+            assert_eq!(engine.macro_value(128), 0.625);
+            let p = rack.part(0).unwrap();
+            assert_eq!(p.mixer.muted(), vec![(1, true)]);
+            assert_eq!(p.mixer.edits().len(), 2);
+        }
+        assert_eq!(rack.toggle_ab(0), Some(true));
+        assert!(rack.part(0).unwrap().mixer.edits().is_empty());
+        assert_eq!(rack.toggle_ab(0), Some(false));
+        assert_eq!(rack.part(0).unwrap().mixer.edits().len(), 2);
+    }
+
+    fn mixer_kind(name: &str) -> u16 {
+        crate::kinds::all()
+            .iter()
+            .position(|k| k.name == name)
+            .unwrap() as u16
+    }
+
+    #[test]
+    fn reinstall_keeps_mixer_and_editor_slot_changes_in_order() {
+        use kontra_protocol::mixer::{MixerRack, SlotEdit};
+        let (mut rack, mut audio) = build_rack_with_sine("mixed_slots");
+        let scope = EditScope::Bus { part: 0, bus: 1 };
+        let bus = MixerRack::Bus(1);
+        rack.swap_slot(0, bus, 0, Some(mixer_kind("Filter")));
+        rack.swap_slot(0, bus, 0, Some(mixer_kind("Gain")));
+        rack.edit_slot(0, bus, 0, SlotEdit::Bypass(true), 0);
+        rack.edit_slot(
+            0,
+            bus,
+            0,
+            SlotEdit::Param {
+                param: 0,
+                norm: 0.2,
+            },
+            0,
+        );
+        rack.apply_editor_op(
+            0,
+            0,
+            EditOp::SetEffectParam {
+                scope,
+                slot: 0,
+                param: 0,
+                value: 0.7,
+            },
+        );
+        rack.apply_editor_op(
+            0,
+            0,
+            EditOp::SetEffectBypass {
+                scope,
+                slot: 0,
+                bypassed: false,
+            },
+        );
+        rack.apply_editor_op(
+            0,
+            0,
+            EditOp::MoveEffect {
+                scope,
+                from: 0,
+                to: 1,
+            },
+        );
+        let mut expected = crate::kinds::unit("Gain", ir::RackAt::Bus(0)).unwrap();
+        apply_effect_param_norm(&mut expected, 0, 0.7).unwrap();
+        let mut check = |rack: &mut Rack, value: Option<ir::Effect>| {
+            rack.apply_editor_op(
+                0,
+                0,
+                EditOp::AddBus {
+                    name: "Rebuild".into(),
+                },
+            );
+            pump(rack, &mut audio, 3);
+            let slots = &rack.part(0).unwrap().plan.as_ref().unwrap().buses[1].inserts;
+            assert_eq!(slots, &[None, value]);
+        };
+        check(&mut rack, Some(expected));
+        rack.apply_editor_op(
+            0,
+            0,
+            EditOp::InsertEffect {
+                scope,
+                slot: 1,
+                effect_kind: "Filter".into(),
+            },
+        );
+        check(&mut rack, crate::kinds::unit("Filter", ir::RackAt::Bus(0)));
+        rack.swap_slot(0, bus, 1, Some(mixer_kind("Gain")));
+        rack.apply_editor_op(0, 0, EditOp::RemoveEffect { scope, slot: 1 });
+        check(&mut rack, None);
+    }
+
+    #[test]
+    fn reinstall_keeps_mixer_group_override_flag_only_when_previously_set() {
+        let (mut rack, mut audio) = build_rack_with_sine("undo_level");
+        pump(&mut rack, &mut audio, 3);
+        for previous in [false, true] {
+            rack.parts[0].as_mut().unwrap().script.level_overrides = vec![previous];
+            rack.apply_editor_op(
+                0,
+                0,
+                EditOp::SetGroupGainPanTune {
+                    group: 0,
+                    volume_db: -6.0,
+                    pan: 0.25,
+                    tune_semitones: 7.0,
+                },
+            );
+            assert_eq!(rack.part(0).unwrap().script.level_overrides, [true]);
+            rack.undo_edit(0);
+            assert_eq!(rack.part(0).unwrap().script.level_overrides, [previous]);
+        }
+    }
+
+    #[test]
+    fn reinstall_keeps_mixer_edits_on_their_bus_after_remove_and_undo() {
+        let (mut rack, mut audio) = build_rack_with_sine("reinstall_remove");
+        pump(&mut rack, &mut audio, 3);
+        rack.apply_editor_op(
+            0,
+            0,
+            EditOp::AddBus {
+                name: "Spare".into(),
+            },
+        );
+        use kontra_protocol::mixer::MixerRack;
+        rack.swap_slot(0, MixerRack::Bus(1), 0, Some(mixer_kind("Filter")));
+        rack.swap_slot(0, MixerRack::Bus(2), 0, Some(mixer_kind("Gain")));
+        rack.set_param(0, ir::Scope::Bus(1), ir::ParamAddr::Volume, 0.125);
+        rack.set_param(0, ir::Scope::Bus(2), ir::ParamAddr::Volume, 0.75);
+        rack.set_bus_mute(0, 2, true);
+        rack.apply_editor_op(0, 0, EditOp::RemoveBus { bus: 1 });
+        pump(&mut rack, &mut audio, 3);
+        let p = rack.part(0).unwrap();
+        assert_eq!(p.plan.as_ref().unwrap().buses[1].gain, 0.75);
+        let has_kind = |p: &Part, bus, name: &str| {
+            p.mixer.edits().iter().any(|e| matches!(e, crate::state::MixerEdit::Kind { rack: crate::state::SavedRack::Bus(i), kind, .. } if *i == bus && kind == name))
+        };
+        assert!(has_kind(p, 0, "Gain"));
+        assert!(!has_kind(p, 0, "Filter"));
+        assert!(!has_kind(p, 1, "Gain"));
+        assert_eq!(p.mixer.muted(), vec![(1, true)]);
+        rack.undo_edit(0);
+        pump(&mut rack, &mut audio, 3);
+        let p = rack.part(0).unwrap();
+        assert_eq!(p.plan.as_ref().unwrap().buses[1].gain, 0.125);
+        assert_eq!(p.plan.as_ref().unwrap().buses[2].gain, 0.75);
+        assert!(has_kind(p, 0, "Filter"));
+        assert!(has_kind(p, 1, "Gain"));
+        assert_eq!(p.mixer.muted(), vec![(2, true)]);
     }
 
     #[test]
@@ -9214,6 +9696,208 @@ mod lane_d_tests {
         assert_eq!(snap.macros[1].name, "Drive");
     }
 
+    fn imported_script(source: &str, dialect: ir::Dialect, slot: usize) -> ir::Script {
+        ir::Script {
+            slot,
+            dialect,
+            source: source.into(),
+            name: format!("Script {slot}"),
+            midi_channel: Some(3),
+            data: Vec::new(),
+            saved: Vec::new(),
+            links: Vec::new(),
+            container: None,
+            player: false,
+        }
+    }
+
+    #[test]
+    fn script_recompile_uses_lua_module_saved_state_and_original_index_after_failure() {
+        let (mut rack, mut audio) =
+            Rack::new(RATE, Store::new(StoreConfig::DEFAULT).unwrap(), BLOCK);
+        let wrong = imported_script("function broken(", ir::Dialect::Lua, 0);
+        let mut lua = imported_script(
+            r#"
+            local want = require("expected")
+            assert(want == 7)
+            local amount = Knob("Amount", 0, 0, 10)
+            function onLoadIntoSlot(n) enable_rpn_as_cc(amount.value == want) end
+            function onProgramChange(e) end
+        "#,
+            ir::Dialect::Lua,
+            3,
+        );
+        lua.saved.push("Amount=7".into());
+        lua.data.push(("expected.lua".into(), b"return 7".to_vec()));
+        lua.data
+            .push(("__dir.lua".into(), br#"return "MySamples""#.to_vec()));
+        rack.load_ir(
+            0,
+            ir::Instrument {
+                scripts: vec![wrong, lua],
+                ..ir::Instrument::DEFAULT
+            },
+            None,
+        )
+        .unwrap();
+        pump(&mut rack, &mut audio, 3);
+        let check = |rack: &Rack| {
+            let p = rack.part(0).unwrap();
+            let plan = p.plan.as_deref().unwrap();
+            assert_eq!(plan.scripts.len(), 1, "{:?}", p.script.statuses);
+            let successful = &plan.scripts[0];
+            assert_eq!(successful.midi_channel, Some(3));
+            assert_eq!(
+                successful.callbacks.midi_in,
+                Some(kontra_lua::Callbacks::MIDI_IN)
+            );
+            let (channel, dir) = rack.lua_runtime[0].slot_channel(plan, 0).unwrap();
+            assert_eq!(dir, "MySamples");
+            assert!(channel.midi_flags().rpn_as_cc, "saved widget not restored");
+            assert!(p.editor_state.script_diagnostics[0].is_empty());
+            successful.executable.clone()
+        };
+        let original = check(&rack);
+        let state = &mut rack.parts[0].as_mut().unwrap().script;
+        state.asked = true;
+        state.latest = Some(crate::persist::Capture::new(
+            0,
+            state.generation,
+            &state.vars,
+        ));
+        state.spare = Some(crate::persist::Capture::new(
+            0,
+            state.generation,
+            &state.vars,
+        ));
+        state.ui_epoch_seen = u64::MAX;
+        state.persist_epoch_seen = u64::MAX;
+        assert!(
+            rack.apply_editor_op(0, 0, EditOp::RecompileScript { slot: 0 })
+                .is_some()
+        );
+        let state = &rack.part(0).unwrap().script;
+        assert!(!state.asked);
+        assert!(state.latest.is_none() && state.spare.is_none());
+        assert_eq!((state.ui_epoch_seen, state.persist_epoch_seen), (0, 0));
+        assert!(state.capture_needed);
+        pump(&mut rack, &mut audio, 3);
+        let replacement = check(&rack);
+        assert!(!original.ptr_eq(&replacement));
+        assert!(rack.undo_edit(0).is_some());
+        pump(&mut rack, &mut audio, 3);
+        assert!(original.ptr_eq(&check(&rack)));
+    }
+
+    #[cfg(feature = "compat")]
+    #[test]
+    fn script_recompile_keeps_ksp_previous_conditions_data_and_links() {
+        let (mut rack, mut audio) =
+            Rack::new(RATE, Store::new(StoreConfig::DEFAULT).unwrap(), BLOCK);
+        let first = imported_script(
+            "on init\nSET_CONDITION(HAS_LEVEL)\nend on",
+            ir::Dialect::Ksp,
+            0,
+        );
+        let mut second = imported_script(
+            "on init
+            USE_CODE_IF(HAS_LEVEL)
+            declare ui_knob $level (0, 100, 1)
+            make_persistent($level)
+            END_USE_CODE
+            declare %steps[2]
+            end on",
+            ir::Dialect::Ksp,
+            1,
+        );
+        second.saved.push("$level 42".into());
+        second
+            .data
+            .push(("steps".into(), b"%steps\n19\n23\n".to_vec()));
+        second.links.push(ir::CcLink {
+            cc: 11,
+            control: ir::Linked::Knob(0),
+            from: 0.,
+            to: 1.,
+        });
+        rack.load_ir(
+            0,
+            ir::Instrument {
+                scripts: vec![first, second],
+                library_path: Some("TestLibrary".into()),
+                ..ir::Instrument::DEFAULT
+            },
+            None,
+        )
+        .unwrap();
+        pump(&mut rack, &mut audio, 3);
+        let check = |rack: &Rack| {
+            let p = rack.part(0).unwrap();
+            let plan = p.plan.as_deref().unwrap();
+            assert_eq!(plan.scripts.len(), 2, "{:?}", p.script.statuses);
+            let s = &plan.scripts[1];
+            assert_eq!(s.links[0].cc, 11);
+            assert_eq!(s.midi_channel, Some(3));
+            assert_eq!(s.data[0].1, [19, 23]);
+            assert!(s.restore.iter().any(|(_, n)| *n == 42));
+            assert!(s.library_folder.is_some());
+            assert!(s.files.is_some());
+            assert!(p.editor_state.script_diagnostics[1].is_empty());
+            s.executable.clone()
+        };
+        let original = check(&rack);
+        assert!(
+            rack.apply_editor_op(0, 0, EditOp::RecompileScript { slot: 1 })
+                .is_some()
+        );
+        pump(&mut rack, &mut audio, 3);
+        assert!(!original.ptr_eq(&check(&rack)));
+        let p = rack.part(0).unwrap();
+        let ksp = p.editor_state.script_sources[1].clone();
+        let vars = p.script.vars[1].clone();
+        let symbols = p.script.symbols[1].clone();
+        let files = p.plan.as_ref().unwrap().scripts[1].files.clone().unwrap();
+        let compile = |rack: &mut Rack, language: &str, source: &str| {
+            for op in [
+                EditOp::SetScriptLanguage {
+                    slot: 1,
+                    language: language.into(),
+                },
+                EditOp::SetScriptSource {
+                    slot: 1,
+                    source: source.into(),
+                },
+                EditOp::RecompileScript { slot: 1 },
+            ] {
+                assert!(rack.apply_editor_op(0, 0, op).is_some());
+            }
+        };
+        compile(&mut rack, "Luau", "local volume = Knob('volume', 0, 0, 1)");
+        pump(&mut rack, &mut audio, 3);
+        let luau = rack.part(0).unwrap();
+        assert!(luau.plan.as_ref().unwrap().scripts[1].is_foreign());
+        assert_eq!(luau.script.vars[1].widgets[0].0.as_ref(), "volume");
+        assert!(luau.script.symbols[1].is_empty());
+        compile(&mut rack, "KSP", &ksp);
+        pump(&mut rack, &mut audio, 3);
+        check(&rack);
+        let restored = rack.part(0).unwrap();
+        assert!(Arc::ptr_eq(
+            &files,
+            restored.plan.as_ref().unwrap().scripts[1]
+                .files
+                .as_ref()
+                .unwrap()
+        ));
+        assert_eq!(restored.script.vars[1], vars);
+        assert_eq!(restored.script.symbols[1], symbols);
+        assert!(rack.undo_edit(0).is_some());
+        let previous = rack.part(0).unwrap();
+        assert!(previous.plan.as_ref().unwrap().scripts[1].is_foreign());
+        assert_eq!(previous.script.vars[1].widgets[0].0.as_ref(), "volume");
+        assert!(previous.script.symbols[1].is_empty());
+    }
+
     #[test]
     fn script_executable_shared_across_initial_load_recompile_and_undo() {
         let (mut rack, mut audio) = build_rack_with_sine("exec_share_undo");
@@ -9278,13 +9962,17 @@ mod lane_d_tests {
         let original = channel_at(&rack, 0).unwrap();
         assert!(original.is_connected());
         assert_eq!(original.sample_rate(), rack.rate);
+        let names = rack.part(0).unwrap().editor_state.script_names.clone();
+        assert_eq!(names.len(), 3);
         assert_eq!(rack.toggle_ab_live(0), Some(true));
         pump(&mut rack, &mut audio, 3);
         assert!(!original.is_connected() && !later.is_connected());
+        assert!(rack.part(0).unwrap().editor_state.script_names.is_empty());
         later.set_midi_flags(kontra_lua::MidiFlags::default());
         assert_eq!(rack.toggle_ab_live(0), Some(false));
         pump(&mut rack, &mut audio, 3);
         assert!(original.is_connected() && later.is_connected());
+        assert_eq!(rack.part(0).unwrap().editor_state.script_names, names);
         assert!(
             later.midi_flags().rpn_as_cc,
             "A/B must notify all restored slots"

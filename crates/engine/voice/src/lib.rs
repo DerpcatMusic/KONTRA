@@ -22,6 +22,7 @@ use std::sync::LazyLock;
 
 use crossbeam_queue::ArrayQueue;
 
+pub use window::SampleInterpolation;
 use window::{
     Ramp, WindowBuf, fill_window, interpolate_window, window_frames, window_span_with_bank,
 };
@@ -345,7 +346,7 @@ pub struct Voice {
     osc: Option<Oscillator>,
     granular_state: Option<Box<Granular>>,
     granular_active: bool,
-    linear_interp: bool,
+    interpolation: SampleInterpolation,
     /// Position at `elapsed == 0`; moved only when the step changes, so the
     /// cursor is the same whatever block sizes rendered it (rule 3).
     anchor: f64,
@@ -539,7 +540,7 @@ impl Voice {
             granular_state: with_granular
                 .then(|| Box::new(Granular::new(GranularSpec::default(), DEFAULT_RATE))),
             granular_active: false,
-            linear_interp: false,
+            interpolation: SampleInterpolation::Native,
             anchor: 0.0,
             elapsed: 0,
             step: 1.0,
@@ -673,7 +674,7 @@ impl Voice {
         self.heads = [0.0; 2];
         self.grain = 0;
         self.source_hook = None;
-        self.linear_interp = false;
+        self.interpolation = SampleInterpolation::Native;
         self.source_engine.deactivate();
         #[cfg(feature = "trace")]
         {
@@ -781,7 +782,7 @@ impl Voice {
         }
         self.osc = None;
         self.granular_active = false;
-        self.linear_interp = false;
+        self.interpolation = SampleInterpolation::Native;
     }
 
     /// Stops at once, without a release. Routes any active [`Region`] and
@@ -837,8 +838,8 @@ impl Voice {
     pub fn set_source_hook(&mut self, hook: Option<(SourceHookFn, HookState)>) {
         self.source_hook = hook;
     }
-    pub fn set_linear_interp(&mut self, linear: bool) {
-        self.linear_interp = linear;
+    pub fn set_sample_interpolation(&mut self, interpolation: SampleInterpolation) {
+        self.interpolation = interpolation;
     }
 
     pub fn source_hook(&self) -> Option<&HookState> {
@@ -1542,7 +1543,7 @@ impl Voice {
                     n
                 } else {
                     let (cursor, ramp) = self.scaled_cursor_ramp();
-                    window_frames(scratch, n, cursor, ramp, self.linear_interp)
+                    window_frames(scratch, n, cursor, ramp, self.interpolation)
                 }
             } else if let Some(mut osc) = self.osc.take() {
                 let raw = Self::raw_dst::<PRE_AMP>(out, &mut scratch.raw, done, n);
@@ -2224,7 +2225,7 @@ impl Voice {
     ) -> Option<(WindowBuf, i64, usize)> {
         let released = self.released;
         let cur = (base, frames, first_step);
-        let (lo, span) = window_span_with_bank(n, cur, ramp, bank, self.linear_interp);
+        let (lo, span) = window_span_with_bank(n, cur, ramp, bank, self.interpolation);
         let span = span.min(SCRATCH);
         let key = released;
         if self.ahead_len > 0
@@ -2288,7 +2289,9 @@ impl Voice {
         ramp: Ramp,
         raw_dst: Option<&mut [[f32; 2]]>,
     ) -> usize {
-        let bank = (!self.linear_interp && ramp.per_frame == 0.0 && cursor.2 > 1.0)
+        let bank = (self.interpolation == SampleInterpolation::Native
+            && ramp.per_frame == 0.0
+            && cursor.2 > 1.0)
             .then(|| resample::SincBank::of(cursor.2))
             .flatten();
         let Some((buf, lo, span)) =
@@ -2307,7 +2310,7 @@ impl Voice {
             ramp,
             bank,
             &mut scratch.exact_rows,
-            self.linear_interp,
+            self.interpolation,
         )
     }
 }

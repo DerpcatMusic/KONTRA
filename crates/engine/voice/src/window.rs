@@ -8,6 +8,16 @@ use crate::resample::{
 use crate::zone::{Loops, Region};
 use crate::{SCRATCH, Scratch};
 
+/// Resampling law for ordinary sample voices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SampleInterpolation {
+    /// Hermite at or below unity, band-limited sinc above it.
+    Native,
+    Linear,
+    /// Four-point cubic in both pitch directions, without a low-pass filter.
+    Lagrange,
+}
+
 /// Which pre-decoded window buffer holds the source frames for the current chunk.
 #[derive(Clone, Copy)]
 pub(crate) enum WindowBuf {
@@ -126,7 +136,7 @@ pub(crate) fn window_span_with_bank(
     (base, frames, first_step): (f64, u64, f64),
     ramp: Ramp,
     bank: Option<&'static SincBank>,
-    linear: bool,
+    interp: SampleInterpolation,
 ) -> (i64, usize) {
     let (p0, p_last) = if ramp.per_frame == 0.0 {
         let start = base + first_step * frames as f64;
@@ -142,9 +152,9 @@ pub(crate) fn window_span_with_bank(
     } else {
         ramp.peak(first_step)
     };
-    let (left_pad, right_pad) = if linear {
+    let (left_pad, right_pad) = if interp == SampleInterpolation::Linear {
         (1, 3)
-    } else if peak > 1.0 {
+    } else if interp == SampleInterpolation::Native && peak > 1.0 {
         let h = bank.map_or_else(|| sinc_half_for(peak), |b| b.half) as i64 + 1;
         (h + 1, h + 5)
     } else {
@@ -157,13 +167,14 @@ pub(crate) fn window_span_with_bank(
 
 /// Whether the interpolator has every frame it needs at window position `x`.
 #[inline]
-pub(crate) fn reads(window: usize, x: f64, step: f64, linear: bool) -> bool {
-    if !x.is_finite() || x < if linear { 0.0 } else { 1.0 } {
+pub(crate) fn reads(window: usize, x: f64, step: f64, interp: SampleInterpolation) -> bool {
+    if interp == SampleInterpolation::Linear {
+        return x.is_finite() && x >= 0.0 && (x.floor() as usize) + 2 <= window;
+    }
+    if !x.is_finite() || x < 1.0 {
         return false;
     }
-    if linear {
-        (x.floor() as usize) + 2 <= window
-    } else if step > 1.0 {
+    if interp == SampleInterpolation::Native && step > 1.0 {
         if let Some(bank) = SincBank::of(step) {
             usize::try_from(x.round() as isize)
                 .is_ok_and(|c| c >= bank.half && c - bank.half + bank.padded_frames <= window)
@@ -183,17 +194,17 @@ pub(crate) fn window_frames(
     n: usize,
     cursor: (f64, u64, f64),
     ramp: Ramp,
-    linear: bool,
+    interp: SampleInterpolation,
 ) -> usize {
     let (base, frames, first_step) = cursor;
-    let (lo, span) = window_span_with_bank(n, cursor, ramp, None, linear);
+    let (lo, span) = window_span_with_bank(n, cursor, ramp, None, interp);
     let Some(window) = scratch.window.get(..span.min(SCRATCH)).map(<[_]>::len) else {
         return 0;
     };
     (0..n.min(scratch.raw.len()) as u64)
         .take_while(|&i| {
             let x = base + ramp.travel(first_step, frames + i) - lo as f64;
-            reads(window, x, ramp.step_at(first_step, frames + i), linear)
+            reads(window, x, ramp.step_at(first_step, frames + i), interp)
         })
         .count()
 }
@@ -210,24 +221,38 @@ pub(crate) fn interpolate_window(
     ramp: Ramp,
     cached_bank: Option<&'static SincBank>,
     rows: &mut [ExactRow],
-    linear: bool,
+    interp: SampleInterpolation,
 ) -> usize {
-    // Constant-step fast paths: unity copy, linear, Hermite, or banked sinc.
+    // Integer unity playback is a direct copy for all three laws.
+    let n = n.min(raw_buf.len());
+    let raw = raw_buf.split_at_mut(n).0;
+    if n == 0 {
+        return 0;
+    }
     if ramp.per_frame == 0.0
-        && n > 0
-        && let Some(raw) = raw_buf.get_mut(..n)
+        && first_step == 1.0
+        && base.fract() == 0.0
+        && let Ok(start) = usize::try_from(base as i64 + frames as i64 - lo)
+        && start >= 1
+        && start + n + 2 <= window.len()
+        && let Some(src) = window.get(start..start + n)
     {
-        if first_step == 1.0
-            && base.fract() == 0.0
-            && let Ok(start) = usize::try_from(base as i64 + frames as i64 - lo)
-            && start >= 1
-            && start + n + 2 <= window.len()
-            && let Some(src) = window.get(start..start + n)
-        {
-            raw.copy_from_slice(src);
-            return n;
-        }
-        if linear {
+        raw.copy_from_slice(src);
+        return n;
+    }
+    if interp == SampleInterpolation::Lagrange {
+        return kontra_dsp_core::simd::wavetable::lagrange_stereo_fast(
+            window,
+            raw,
+            base,
+            lo,
+            frames,
+            first_step,
+            (ramp.per_frame, ramp.frames),
+        );
+    }
+    if ramp.per_frame == 0.0 {
+        if interp == SampleInterpolation::Linear {
             return kontra_stream::Sample::resample_linear_const_stereo(
                 window, raw, base, lo, frames, first_step,
             );
@@ -269,7 +294,7 @@ pub(crate) fn interpolate_window(
             );
         }
     }
-    if linear {
+    if interp == SampleInterpolation::Linear {
         return kontra_stream::Sample::resample_linear_ramp_stereo(
             window,
             raw_buf,
@@ -421,29 +446,19 @@ mod tests {
                 for (base, first, n) in [(0.0, 0, 64), (0.0, 1, 64), (0.0, 33, 64), (7.0, 1, 17)] {
                     for chunk in 0..4_000 {
                         let cursor = (base, first + chunk * n as u64, step);
-                        let (lo, span) = window_span_with_bank(n, cursor, ramp, None, false);
-                        let window = vec![[0.5; 2]; span];
-                        let got = interpolate_window(
-                            &window, &mut raw, lo, n, cursor, ramp, None, &mut rows, false,
-                        );
-                        if got != n {
-                            short.push((key, ramp.frames, cursor, n, got));
-                        }
-                        let (lo_lin, span_lin) = window_span_with_bank(n, cursor, ramp, None, true);
-                        let window_lin = vec![[0.5; 2]; span_lin];
-                        let got_lin = interpolate_window(
-                            &window_lin,
-                            &mut raw,
-                            lo_lin,
-                            n,
-                            cursor,
-                            ramp,
-                            None,
-                            &mut rows,
-                            true,
-                        );
-                        if got_lin != n {
-                            short.push((key, ramp.frames, cursor, n, got_lin));
+                        for interp in [
+                            SampleInterpolation::Native,
+                            SampleInterpolation::Linear,
+                            SampleInterpolation::Lagrange,
+                        ] {
+                            let (lo, span) = window_span_with_bank(n, cursor, ramp, None, interp);
+                            let window = vec![[0.5; 2]; span];
+                            let got = interpolate_window(
+                                &window, &mut raw, lo, n, cursor, ramp, None, &mut rows, interp,
+                            );
+                            if got != n {
+                                short.push((key, ramp.frames, cursor, interp, n, got));
+                            }
                         }
                     }
                 }

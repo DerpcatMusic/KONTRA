@@ -71,6 +71,11 @@ pub struct SavedZoneSnapshot {
 pub enum BeforeSnapshot {
     /// Pure self-invertible parameter/metadata edit whose inverse is an `EditOp`.
     Op(EditOp),
+    GroupMix {
+        group: usize,
+        level: kontra_engine::Level,
+        overridden: bool,
+    },
     /// Previous effect slot state (including all params & bypass) plus any
     /// group modulation routes orphaned when an effect was removed.
     EffectSlot {
@@ -132,6 +137,7 @@ pub enum BeforeSnapshot {
         prev_len: usize,
         prev_channel: Option<(Arc<kontra_lua::RuntimeChannel>, String)>,
         prev_diagnostics: Vec<(u32, String)>,
+        prev_bindings: Option<Box<ScriptBindings>>,
     },
     /// Zone count and sample names before `AutoMapZones`.
     AutoMappedZones {
@@ -144,6 +150,8 @@ pub enum BeforeSnapshot {
     RemovedGroup {
         group_index: usize,
         group: Box<kontra_engine::Group>,
+        level_override: bool,
+        mixer_edits: Vec<crate::state::MixerEdit>,
         zones: Vec<SavedZoneSnapshot>,
         mute: bool,
         solo: bool,
@@ -165,6 +173,7 @@ pub enum BeforeSnapshot {
     RemovedBus {
         bus_index: usize,
         bus: Box<kontra_engine::Bus>,
+        mixer_edits: Vec<crate::state::MixerEdit>,
         group_buses: Vec<usize>,
         bus_sends: Vec<Vec<ir::BusSend>>,
     },
@@ -213,6 +222,16 @@ pub enum BeforeSnapshot {
 impl fmt::Debug for BeforeSnapshot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::GroupMix {
+                group,
+                level,
+                overridden,
+            } => f
+                .debug_tuple("GroupMix")
+                .field(group)
+                .field(level)
+                .field(overridden)
+                .finish(),
             Self::Op(op) => f.debug_tuple("Op").field(op).finish(),
             Self::EffectSlot {
                 at,
@@ -384,6 +403,7 @@ impl BeforeSnapshot {
         let base = size_of::<Self>();
         match self {
             Self::Op(_)
+            | Self::GroupMix { .. }
             | Self::AddedModRoute { .. }
             | Self::AddedGroup { .. }
             | Self::AddedZone { .. }
@@ -454,8 +474,11 @@ impl BeforeSnapshot {
             Self::AutoMappedZones {
                 prev_sample_names, ..
             } => base + prev_sample_names.iter().map(String::len).sum::<usize>(),
-            Self::RemovedGroup { zones, .. } => {
+            Self::RemovedGroup {
+                zones, mixer_edits, ..
+            } => {
                 base + size_of::<kontra_engine::Group>()
+                    + mixer_edits.len() * size_of::<crate::state::MixerEdit>()
                     + zones.len() * (size_of::<kontra_engine::Zone>() + 64)
             }
             Self::RemovedZone {
@@ -470,9 +493,11 @@ impl BeforeSnapshot {
             Self::RemovedBus {
                 group_buses,
                 bus_sends,
+                mixer_edits,
                 ..
             } => {
                 base + size_of::<kontra_engine::Bus>()
+                    + mixer_edits.len() * size_of::<crate::state::MixerEdit>()
                     + group_buses.len() * size_of::<usize>()
                     + bus_sends
                         .iter()
@@ -777,10 +802,22 @@ impl EditHistory {
     }
 }
 
+/// Compiled addresses belong to the executable that declared them.
+#[derive(Clone)]
+pub struct ScriptBindings {
+    pub vars: crate::persist::Vars,
+    pub symbols: Box<[Box<str>]>,
+}
+
 /// Complete patch state swapped by [`moose_core::compare::Compare`] on A/B toggle.
 #[derive(Clone)]
 pub struct AbSnapshot {
+    pub mixer_edits: Vec<crate::state::MixerEdit>,
+    pub level_overrides: Vec<bool>,
     pub plan: Arc<Plan>,
+    pub script_names: Vec<String>,
+    pub script_vars: Vec<crate::persist::Vars>,
+    pub script_symbols: Vec<Box<[Box<str>]>>,
     pub script_channels: Vec<(Arc<kontra_lua::RuntimeChannel>, String)>,
     pub script_languages: Vec<String>,
     pub script_diagnostics: Vec<Vec<(u32, String)>>,
@@ -1300,6 +1337,7 @@ pub struct PartEditorState {
     pub open_peaks: PeakCache,
     /// The zones whose waveform the editor shows; every snapshot carries a clone.
     pub peak_wants: PeakWants,
+    pub(crate) script_contexts: Vec<crate::instrument::ScriptContext>,
     pub script_names: Vec<String>,
     pub script_languages: Vec<String>,
     pub script_sources: Vec<String>,
@@ -1344,6 +1382,7 @@ impl Default for PartEditorState {
             peak_cache: PeakCache::new(PeakDetail::ROW),
             open_peaks: PeakCache::new(PeakDetail::OPEN),
             peak_wants: PeakWants::default(),
+            script_contexts: Vec::new(),
             script_names: Vec::new(),
             script_languages: Vec::new(),
             script_sources: Vec::new(),
@@ -1438,6 +1477,7 @@ impl PartEditorState {
         self.format_tag = format_tag;
         self.group_mutes = vec![false; group_count];
         self.group_solos = vec![false; group_count];
+        self.script_contexts.clear();
         self.script_names.clear();
         self.script_languages.clear();
         self.script_sources.clear();

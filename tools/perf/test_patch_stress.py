@@ -5,6 +5,19 @@ from patch_stress import check_audio, schedule, summarize
 
 
 class PatchStressTests(unittest.TestCase):
+    def test_frame_scores_cover_eight_seconds_without_overlapping_a_key(self):
+        self.assertEqual(schedule("idle")["KONTRA_SCORE"], "")
+        for case, period, hold in (("glide", 480, 720), ("repeat", 480, 336), ("normal", 12000, 9600)):
+            notes = schedule(case)["KONTRA_SCORE"].split(",")
+            self.assertEqual(len(notes) * period, 8 * 48000)
+            last_off = {}
+            for i, note in enumerate(notes):
+                key, at, length = map(int, note.split(":"))
+                self.assertEqual((at, length), (i * period, hold))
+                self.assertGreater(at, last_off.get(key, -1))
+                last_off[key] = at + length
+            self.assertEqual(set(last_off), {60} if case == "repeat" else set(range(60, 73)))
+
     def test_screen_is_a_prefix_of_dense(self):
         case = schedule("screen")
         self.assertEqual(case["KONTRA_PHRASE"].split(","),
@@ -25,9 +38,18 @@ callback_us block events voices script_us mod_us voice_us voice_fx_us group_us b
 1350 0 8 37 1100 50 80 0 0 100
 1000 1 0 40 0 0 900 0 0 100
 callbacks 2
+script arena spills: 2, memory after render: 1
 """
         result = summarize(log, 64)
+        self.assertEqual(result["script_arena_spills"], 2)
         self.assertEqual(result["over_budget"], 1)
+        thread = summarize("thread_ns 0 130000\nthread_ns 1 150000\n" + log, 64)
+        self.assertEqual(thread["thread_cpu"]["mean_deadline_pct"], 10.5)
+        self.assertEqual(thread["thread_cpu"]["over_ten_pct"], 1)
+        self.assertEqual(thread["thread_cpu"]["over_budget"], 0)
+        self.assertEqual(thread["mean_deadline_pct"], 88.125)
+        with self.assertRaises(ValueError):
+            summarize("thread_ns 0 130000\n" + log, 64)
         self.assertEqual(summarize(log, 128)["over_budget"], 0)
         self.assertEqual(result["max_voices"], 40)
         self.assertEqual(result["worst_voices"], 37)

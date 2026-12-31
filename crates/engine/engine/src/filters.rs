@@ -972,7 +972,12 @@ impl Engine {
             };
             if let Some((owner_g, rack)) = &mut chain.group {
                 let g = *owner_g;
-                kontra_racks::group_racks::sync_group_cc_eq(&self.groups, &self.behaviour, g, rack);
+                kontra_racks::group_racks::sync_group_cc_inserts(
+                    &self.groups,
+                    &self.behaviour,
+                    g,
+                    rack,
+                );
                 rack.process(mix, &mut self.taps, tempo);
             }
             if let Some(direct) = chain.direct_out {

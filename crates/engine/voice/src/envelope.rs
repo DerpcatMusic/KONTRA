@@ -153,9 +153,9 @@ macro_rules! drive_envelope {
      geom: |$w_g:ident, $n_g:ident, $base:ident, $scale:ident, $step:ident, $state:ident| $on_geom:expr,
      single: |$w_s:ident, $e_s:ident| $on_single:expr $(,)?) => {{
         let total: usize = $total;
-        let s = $self.settings;
         let mut written = 0;
         while written < total {
+            let s = &$self.settings;
             let rem_len = total - written;
             match $self.stage {
                 Stage::Off => {
@@ -172,6 +172,13 @@ macro_rules! drive_envelope {
                         0 => $self.enter_attack(),
                         rem => $self.stage = Stage::Delay(rem),
                     }
+                }
+                Stage::Attack if $self.wait > 0 => {
+                    let $t_c = ($self.wait as usize).min(rem_len);
+                    let ($w_c, $e_c) = (written, s.floor + s.depth * $self.level);
+                    $on_const;
+                    written += $t_c;
+                    $self.wait -= $t_c as u32;
                 }
                 Stage::Sustain if $self.wait == 0 => {
                     $self.level = s.sustain;
@@ -365,6 +372,7 @@ impl Envelope {
         }
     }
 
+    #[inline(never)]
     fn enter_attack(&mut self) {
         let s = self.settings;
         if s.attack == 0 {
@@ -390,6 +398,7 @@ impl Envelope {
         self.stage = if one_shot { Stage::Off } else { Stage::Sustain };
     }
 
+    #[inline(never)]
     fn enter_decay(&mut self) {
         let s = self.settings;
         let target = if s.one_shot { 0.0 } else { s.sustain };
@@ -464,6 +473,7 @@ impl Envelope {
         }
     }
 
+    #[inline(never)]
     fn start_release(&mut self) {
         let s = self.settings;
         self.wait = 0;
@@ -666,8 +676,8 @@ impl Envelope {
     }
 
     /// The next frame's envelope level.
+    #[inline(always)]
     fn step(&mut self) -> f32 {
-        let s = self.settings;
         if self.wait > 0 && self.stage != Stage::Release {
             self.wait -= 1;
             return self.level;
@@ -681,22 +691,7 @@ impl Envelope {
                 let (level, ended) = self.segment.next();
                 self.level = level;
                 if ended {
-                    match self.stage {
-                        Stage::Attack => self.enter_after_attack(),
-                        Stage::RetriggerAttack => {
-                            self.level = 1.0;
-                            self.enter_after_attack();
-                        }
-                        Stage::Decay => {
-                            self.stage = if s.one_shot {
-                                Stage::Off
-                            } else {
-                                Stage::Sustain
-                            };
-                        }
-                        Stage::SustainGlide => self.stage = Stage::Sustain,
-                        _ => self.stage = Stage::Off,
-                    }
+                    self.finish_segment();
                 }
             }
             Stage::Hold(left) => {
@@ -714,10 +709,26 @@ impl Envelope {
                     self.start_release();
                 }
             }
-            Stage::Sustain => self.level = s.sustain,
+            Stage::Sustain => self.level = self.settings.sustain,
             Stage::Off | Stage::Delay(_) => self.level = 0.0,
         }
         self.level
+    }
+
+    // Stage changes construct the next curve. Keep that work out of the
+    // per-sample recurrence, especially during a fade or a moving gain.
+    #[inline(never)]
+    fn finish_segment(&mut self) {
+        match self.stage {
+            Stage::Attack => self.enter_after_attack(),
+            Stage::RetriggerAttack => {
+                self.level = 1.0;
+                self.enter_after_attack();
+            }
+            Stage::Decay if self.settings.one_shot => self.stage = Stage::Off,
+            Stage::Decay | Stage::SustainGlide => self.stage = Stage::Sustain,
+            _ => self.stage = Stage::Off,
+        }
     }
 }
 
@@ -728,7 +739,17 @@ impl Envelope {
 #[inline]
 fn fill_geom_4(chunk: &mut [f32], base: f64, scale: f64, step: f64, state: &mut f64) {
     let mut st = *state;
-    for d in chunk {
+    // Keep the recurrence serial, but expose four independent gain
+    // conversions to the vectorizer without changing any rounding.
+    let (quads, tail) = chunk.as_chunks_mut::<4>();
+    for quad in quads {
+        let a = st * step;
+        let b = a * step;
+        let c = b * step;
+        st = c * step;
+        *quad = [a, b, c, st].map(|v| (base + scale * v) as f32);
+    }
+    for d in tail {
         st *= step;
         *d = (base + scale * st) as f32;
     }
@@ -1249,6 +1270,43 @@ mod tests {
         assert_eq!(delayed.tick(), 0.0);
         delayed.release();
         assert!(delayed.is_off());
+    }
+
+    #[test]
+    fn lagged_attack_and_release_keep_exact_levels_across_quad_boundaries() {
+        let mut bulk = Envelope::new(Ahdsr {
+            lag: 13,
+            attack: 347,
+            attack_shape: -2.16,
+            floor: 0.15,
+            depth: 0.85,
+            release: 419,
+            release_shape: -5.,
+            ..Ahdsr::GATE
+        });
+        let mut single = bulk;
+        for release in [false, true] {
+            if release {
+                bulk.release();
+                single.release();
+            }
+            for n in [7, 9, 32, 64, 17, 1, 128, 65, 128] {
+                let mut values = [0.; 128];
+                let (written, ended) = bulk.fill_levels(&mut values[..n]);
+                for &value in values.iter().take(written) {
+                    let mut expected = 0.;
+                    single.fill_levels(std::slice::from_mut(&mut expected));
+                    assert_eq!(value.to_bits(), expected.to_bits());
+                }
+                assert_eq!(bulk.stage, single.stage);
+                assert_eq!(bulk.level.to_bits(), single.level.to_bits());
+                assert_eq!(ended, single.is_off());
+                if ended {
+                    break;
+                }
+            }
+        }
+        assert!(bulk.is_off());
     }
 
     #[test]

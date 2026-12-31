@@ -28,77 +28,62 @@ pub(super) fn scope_module(layer: Option<usize>) -> (String, Vec<u8>) {
 
 /// Translates one active non-script, script-generating event processor
 /// (`Arpeggiator`, `MidiPlayer`, `MidiOut`) in exact XML declaration order.
-/// Returns `true` if handled (`MicroTuner` is deferred to [`apply_tuners`]).
 pub(super) fn push_script_processor<L: Library>(
     tr: &mut Translator<'_, '_, L>,
     proc: Node,
     layer: Option<usize>,
-) -> bool {
+) {
     match proc.tag_name().name() {
-        "Arpeggiator" => {
-            arpeggiator(tr, proc, layer);
-            true
-        }
-        "MidiPlayer" => {
-            midi_player(tr, proc, layer);
-            true
-        }
-        "MidiOut" => {
-            midi_out(tr, proc, layer);
-            true
-        }
-        "MicroTuner" => true,
-        other => {
-            tr.notes
-                .add(ir::Impact::Broken, &format!("event processor {other}"), "");
-            true
-        }
+        "Arpeggiator" => arpeggiator(tr, proc, layer),
+        "MidiPlayer" => midi_player(tr, proc, layer),
+        "MidiOut" => midi_out(tr, proc, layer),
+        "MicroTuner" => {} // Applied once groups exist.
+        other => tr
+            .notes
+            .add(ir::Impact::Broken, &format!("event processor {other}"), ""),
     }
 }
 
 /// Applies all active `<MicroTuner>` nodes once `out.groups` have been built,
 /// scoping layer-level tuners to their owning layer's groups.
 pub(super) fn apply_tuners<L: Library>(tr: &mut Translator<'_, '_, L>) {
-    let tuners: Vec<(Node, Option<usize>)> = tr
-        .program
-        .descendants()
-        .filter(|n| {
-            n.is_element()
-                && n.has_tag_name("MicroTuner")
-                && n.parent()
-                    .is_some_and(|p| p.has_tag_name("EventProcessors"))
-                && !flag(*n, "Bypass")
-        })
-        .map(|n| (n, layer_scope(tr.program, n)))
-        .collect();
-    for (proc, layer) in tuners {
-        micro_tuner(tr, proc, layer);
+    for proc in tr.program.descendants().filter(|n| {
+        n.has_tag_name("MicroTuner")
+            && n.parent()
+                .is_some_and(|p| p.has_tag_name("EventProcessors"))
+            && !flag(*n, "Bypass")
+    }) {
+        micro_tuner(tr, proc);
     }
 }
 
 fn parse_scl(text: &str) -> Option<Vec<f64>> {
-    let mut lines = text
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.starts_with('!') && !l.is_empty());
-    let _desc = lines.next()?;
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.starts_with('!'));
+    // The first non-comment line is the description, which may be blank.
+    lines.next()?;
+    let mut lines = lines.filter(|l| !l.is_empty());
     let count: usize = lines.next()?.split_whitespace().next()?.parse().ok()?;
-    let mut cents = Vec::with_capacity(count.max(1));
+    let mut cents = Vec::new();
     for line in lines.take(count) {
         let tok = line.split_whitespace().next().unwrap_or("");
-        let c = if let Some((n, d)) = tok.split_once('/') {
+        // Scala treats integers as ratios (2 is an octave), decimals as cents.
+        let c = if tok.contains('.') && !tok.contains('/') {
+            tok.parse::<f64>().ok()?
+        } else {
+            let (n, d) = tok.split_once('/').unwrap_or((tok, "1"));
             let num: f64 = n.parse().ok()?;
             let den: f64 = d.parse().ok()?;
             if num <= 0.0 || den <= 0.0 {
                 return None;
             }
             1200.0 * (num / den).log2()
-        } else {
-            tok.parse::<f64>().ok()?
         };
+        if !c.is_finite() {
+            return None;
+        }
         cents.push(c);
     }
-    (!cents.is_empty()).then_some(cents)
+    (count != 0 && cents.len() == count).then_some(cents)
 }
 
 fn scl_table(cents: &[f64], root: u8) -> [f32; 128] {
@@ -119,16 +104,6 @@ fn scl_table(cents: &[f64], root: u8) -> [f32; 128] {
         *slot = ((target_cents - eq_cents) / 100.0) as f32;
     }
     table
-}
-
-fn find_member<'a>(data: &'a [(String, Option<Vec<u8>>)], path: &str) -> Option<&'a [u8]> {
-    let needle = path.trim_start_matches("./").to_ascii_lowercase();
-    let base = needle.rsplit('/').next().unwrap_or(&needle);
-    data.iter().find_map(|(name, bytes)| {
-        let low = name.to_ascii_lowercase();
-        let hit = low == needle || low.ends_with(&format!("/{needle}")) || low.ends_with(base);
-        hit.then_some(bytes.as_deref()).flatten()
-    })
 }
 
 fn apply_tuning_to_group(group: &mut ir::Group, table: &[f32; 128]) {
@@ -158,17 +133,18 @@ fn apply_tuning_to_group(group: &mut ir::Group, table: &[f32; 128]) {
     group.zones = next;
 }
 
-fn micro_tuner<L: Library>(tr: &mut Translator<'_, '_, L>, proc: Node, layer: Option<usize>) {
+fn micro_tuner<L: Library>(tr: &mut Translator<'_, '_, L>, proc: Node) {
     let text_inline = proc.text().unwrap_or_default().trim();
     let cents = if !text_inline.is_empty() {
         parse_scl(text_inline)
-    } else if let Some(path) = proc
-        .attribute("Path")
-        .or_else(|| proc.attribute("ScalePath"))
-        .or_else(|| proc.attribute("File"))
+    } else if let Some(path) = ["Path", "ScalePath", "File"]
+        .into_iter()
+        .filter_map(|attr| proc.attribute(attr))
+        .find(|path| !path.trim().is_empty())
     {
-        let data = tr.library.data();
-        find_member(&data, path)
+        tr.library
+            .processor_file(tr.program_dir, path)
+            .as_deref()
             .and_then(|b| std::str::from_utf8(b).ok())
             .and_then(parse_scl)
     } else {
@@ -180,25 +156,15 @@ fn micro_tuner<L: Library>(tr: &mut Translator<'_, '_, L>, proc: Node, layer: Op
         return;
     };
     let table = scl_table(&cents, 60);
-    if let Some(layer_idx) = layer {
-        let target_layer = tr
-            .program
-            .descendants()
-            .filter(|n| n.has_tag_name("Layer"))
-            .nth(layer_idx - 1);
-        if let Some(layer_node) = target_layer {
-            for kg in layer_node
-                .descendants()
-                .filter(|n| n.has_tag_name("Keygroup"))
+    if let Some(layer) = proc.ancestors().find(|n| n.has_tag_name("Layer")) {
+        for kg in layer.descendants().filter(|n| n.has_tag_name("Keygroup")) {
+            if let Some(&g_idx) = tr.made.get(&kg.id())
+                && let Some(g) = tr.out.groups.get_mut(g_idx)
             {
-                if let Some(&g_idx) = tr.made.get(&kg.id())
-                    && let Some(g) = tr.out.groups.get_mut(g_idx)
-                {
-                    apply_tuning_to_group(g, &table);
-                }
+                apply_tuning_to_group(g, &table);
             }
-            return;
         }
+        return;
     }
     for g in &mut tr.out.groups {
         apply_tuning_to_group(g, &table);
@@ -248,12 +214,13 @@ fn arpeggiator<L: Library>(tr: &mut Translator<'_, '_, L>, proc: Node, layer: Op
         .clamp(0.0, 1.0);
     let mut trigger_mode = num(proc, "TriggerMode", 0.0).unwrap_or(0.0) as i32;
 
-    let data = tr.library.data();
-    if let Some(path) = proc.attribute("Path")
-        && let Some(bytes) = find_member(&data, path)
-        && let Ok(text) = std::str::from_utf8(bytes)
-        && let Ok(doc) = Document::parse(text)
-    {
+    let preset = proc.attribute("Path").filter(|p| !p.is_empty());
+    let bytes = preset.and_then(|path| tr.library.processor_file(tr.program_dir, path));
+    let doc = bytes
+        .as_deref()
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .and_then(|s| Document::parse(s).ok());
+    if let Some(doc) = doc {
         let root = doc.root_element();
         mode = num(root, "Mode", f64::from(mode)).unwrap_or(f64::from(mode)) as i32;
         resolution = num(root, "Resolution", resolution)
@@ -276,6 +243,12 @@ fn arpeggiator<L: Library>(tr: &mut Translator<'_, '_, L>, proc: Node, layer: Op
             .clamp(0.0, 1.0);
         trigger_mode = num(root, "TriggerMode", f64::from(trigger_mode))
             .unwrap_or(f64::from(trigger_mode)) as i32;
+    } else if let Some(path) = preset {
+        tr.notes.add(
+            ir::Impact::Audible,
+            "missing or invalid arpeggiator preset",
+            path,
+        );
     }
 
     let mut steps_lua = String::from("local STEPS = {");
@@ -391,112 +364,112 @@ end"#
     );
 }
 
-fn read_vlq(bytes: &[u8], pos: &mut usize) -> Option<u32> {
-    let mut val = 0u32;
+fn read_vlq(bytes: &mut &[u8]) -> Option<u32> {
+    let mut val = 0;
     for _ in 0..4 {
-        let b = *bytes.get(*pos)?;
-        *pos += 1;
+        let b = *bytes.split_off_first()?;
         val = (val << 7) | u32::from(b & 0x7f);
         if b & 0x80 == 0 {
             return Some(val);
         }
     }
-    Some(val)
+    None
 }
 
 type SmfNote = (f64, u8, u8, f64, u8);
 
-/// Parses SMF Type 0/1 notes into `(start_beats, note, velocity, dur_beats, channel)`.
-fn parse_smf_notes(bytes: &[u8]) -> Option<Vec<SmfNote>> {
-    if bytes.get(0..4) != Some(b"MThd") || bytes.len() < 14 {
-        return None;
+/// Keep each track bounded and preserve the rest up to the last End of Track.
+fn parse_smf_notes(mut bytes: &[u8]) -> Option<(Vec<SmfNote>, f64)> {
+    fn chunk<'a>(bytes: &mut &'a [u8], tag: &[u8; 4]) -> Option<&'a [u8]> {
+        loop {
+            let id = bytes.split_off(..4)?;
+            let len = u32::from_be_bytes(bytes.split_off(..4)?.try_into().ok()?);
+            let payload = bytes.split_off(..len as usize)?;
+            if id == tag {
+                return Some(payload);
+            }
+            if tag == b"MThd" {
+                return None;
+            }
+        }
     }
-    let tracks = u16::from_be_bytes([*bytes.get(10)?, *bytes.get(11)?]) as usize;
-    let div = u16::from_be_bytes([*bytes.get(12)?, *bytes.get(13)?]);
+    let header = chunk(&mut bytes, b"MThd")?;
+    let [0, 0 | 1, hi, lo, a, b, ..] = *header else {
+        return None;
+    };
+    let div = u16::from_be_bytes([a, b]);
     if div == 0 || div & 0x8000 != 0 {
         return None;
     }
     let tpq = f64::from(div);
-    let mut pos = 8 + u32::from_be_bytes([
-        *bytes.get(4)?,
-        *bytes.get(5)?,
-        *bytes.get(6)?,
-        *bytes.get(7)?,
-    ]) as usize;
     let mut out = Vec::new();
-    for _ in 0..tracks {
-        if bytes.get(pos..pos + 4) != Some(b"MTrk") {
-            break;
-        }
-        let len = u32::from_be_bytes([
-            *bytes.get(pos + 4)?,
-            *bytes.get(pos + 5)?,
-            *bytes.get(pos + 6)?,
-            *bytes.get(pos + 7)?,
-        ]) as usize;
-        pos += 8;
-        let end = pos.saturating_add(len).min(bytes.len());
+    let mut end = 0;
+    for _ in 0..u16::from_be_bytes([hi, lo]) {
+        let mut track = chunk(&mut bytes, b"MTrk")?;
         let mut tick = 0u64;
-        let mut running = 0u8;
-        let mut open: std::collections::HashMap<(u8, u8), (u64, u8)> =
-            std::collections::HashMap::new();
-        while pos < end {
-            let delta = read_vlq(bytes, &mut pos)?;
-            tick += u64::from(delta);
-            let b = *bytes.get(pos)?;
-            let status = if b & 0x80 != 0 {
-                pos += 1;
-                if b < 0xf0 {
-                    running = b;
-                }
-                b
-            } else {
-                running
-            };
-            let ch = status & 0x0f;
-            match status & 0xf0 {
-                0x90 => {
-                    let note = *bytes.get(pos)? & 0x7f;
-                    let vel = *bytes.get(pos + 1)? & 0x7f;
-                    pos += 2;
-                    if vel > 0 {
-                        open.insert((ch, note), (tick, vel));
-                    } else if let Some((st, v)) = open.remove(&(ch, note)) {
-                        let dur = ((tick.saturating_sub(st)) as f64 / tpq).max(0.05);
+        let mut running = 0;
+        let mut open = std::collections::BTreeMap::new();
+        while !track.is_empty() {
+            tick += u64::from(read_vlq(&mut track)?);
+            if *track.first()? >= 0x80 {
+                running = *track.split_off_first()?;
+            }
+            let ch = running & 15;
+            match running {
+                0x80..=0x9f => {
+                    let note = *track.split_off_first()? & 127;
+                    let vel = *track.split_off_first()? & 127;
+                    // A same-key retrigger ends the previous note at the new onset.
+                    let previous = if running >= 0x90 && vel > 0 {
+                        open.insert((ch, note), (tick, vel))
+                    } else {
+                        open.remove(&(ch, note))
+                    };
+                    if let Some((st, v)) = previous {
+                        let dur = (tick - st).max(1) as f64 / tpq;
                         out.push((st as f64 / tpq, note, v, dur, ch));
                     }
                 }
-                0x80 => {
-                    let note = *bytes.get(pos)? & 0x7f;
-                    pos += 2;
-                    if let Some((st, v)) = open.remove(&(ch, note)) {
-                        let dur = ((tick.saturating_sub(st)) as f64 / tpq).max(0.05);
-                        out.push((st as f64 / tpq, note, v, dur, ch));
+                0xa0..=0xbf | 0xe0..=0xef => {
+                    track.split_off(..2)?;
+                }
+                0xc0..=0xdf => {
+                    track.split_off_first()?;
+                }
+                0xff | 0xf0 | 0xf7 => {
+                    let eot = running == 0xff && *track.split_off_first()? == 0x2f;
+                    let len = read_vlq(&mut track)? as usize;
+                    track.split_off(..len)?;
+                    if eot {
+                        break;
                     }
+                    running = 0;
                 }
-                0xa0 | 0xb0 | 0xe0 => pos += 2,
-                0xc0 | 0xd0 => pos += 1,
-                0xff => {
-                    let _meta = *bytes.get(pos)?;
-                    pos += 1;
-                    let mlen = read_vlq(bytes, &mut pos)? as usize;
-                    pos = pos.saturating_add(mlen);
-                }
-                0xf0 | 0xf7 => {
-                    let slen = read_vlq(bytes, &mut pos)? as usize;
-                    pos = pos.saturating_add(slen);
-                }
-                _ => break,
+                _ => return None,
             }
         }
-        pos = end;
+        // End of track terminates notes whose explicit key-up is absent.
+        for ((ch, note), (st, v)) in open {
+            out.push((
+                st as f64 / tpq,
+                note,
+                v,
+                (tick - st).max(1) as f64 / tpq,
+                ch,
+            ));
+        }
+        end = end.max(tick);
     }
     out.sort_by(|a, b| a.0.total_cmp(&b.0));
-    Some(out)
+    Some((out, end.max(1) as f64 / tpq))
 }
 
 fn midi_player<L: Library>(tr: &mut Translator<'_, '_, L>, proc: Node, layer: Option<usize>) {
-    let path = proc.attribute("Path").unwrap_or_default();
+    let path = proc
+        .attribute("Path")
+        .filter(|p| !p.is_empty())
+        .or_else(|| proc.attribute("File"))
+        .unwrap_or_default();
     let auto_play = flag(proc, "AutoPlay");
     let loop_on = flag(proc, "Loop");
     let transpose = num(proc, "Transpose", 0.0).unwrap_or(0.0) as i32;
@@ -506,17 +479,16 @@ fn midi_player<L: Library>(tr: &mut Translator<'_, '_, L>, proc: Node, layer: Op
         *slot = flag(proc, &format!("ChannelBypass{ch}"));
     }
 
-    let data = tr.library.data();
-    let notes = if !path.is_empty()
-        && let Some(bytes) = find_member(&data, path)
-        && let Some(ev) = parse_smf_notes(bytes)
-    {
-        ev
+    let (notes, period) = if path.is_empty() {
+        (Vec::new(), 0.0)
+    } else if let Some(bytes) = tr.library.processor_file(tr.program_dir, path) {
+        parse_smf_notes(&bytes).unwrap_or_else(|| {
+            tr.notes.add(ir::Impact::Audible, "invalid midi file", path);
+            (Vec::new(), 0.0)
+        })
     } else {
-        if !path.is_empty() {
-            tr.notes.add(ir::Impact::Audible, "missing midi file", path);
-        }
-        Vec::new()
+        tr.notes.add(ir::Impact::Audible, "missing midi file", path);
+        (Vec::new(), 0.0)
     };
     let mut table = String::from("local SEQ = {");
     for &(b, k, v, d, ch) in &notes {
@@ -524,42 +496,43 @@ fn midi_player<L: Library>(tr: &mut Translator<'_, '_, L>, proc: Node, layer: Op
             continue;
         }
         use std::fmt::Write;
-        let _ = write!(table, "{{{b:.4},{k},{v},{d:.4}}},");
+        let _ = write!(table, "{{{b},{k},{v},{d}}},");
     }
     table.push_str("}\n");
     let preamble = layer_preamble(layer);
     let source = format!(
-        r#"{preamble}{table}local playing = false
+        r#"{preamble}{table}local generation = 0
 local AUTO_PLAY, LOOP_ON, TRANSPOSE, BASE_NOTE = {auto_play}, {loop_on}, {transpose}, {base_note}
 local function play_seq(shift)
   if #SEQ == 0 then return end
+  local token = generation
+  local function stopped()
+    return token ~= generation or (not AUTO_PLAY and not isNoteHeld())
+  end
   spawn(function()
     repeat
       local cur = 0
       for _, ev in ipairs(SEQ) do
-        if not playing then return end
         if ev[1] > cur then waitBeat(ev[1] - cur); cur = ev[1] end
-        if not playing then return end
+        if stopped() then return end
         local n = math.max(0, math.min(127, ev[2] + TRANSPOSE + shift))
         playNote(n, ev[3], beat2ms(ev[4]), __LAYER)
       end
-    until not LOOP_ON or not playing
+      if LOOP_ON then waitBeat({period} - cur) end
+    until not LOOP_ON or stopped()
   end)
 end
 function onTransport(on)
-  playing = on
-  if on and AUTO_PLAY then play_seq(0) end
+  if not AUTO_PLAY then return end
+  generation = generation + 1
+  if on then play_seq(0) end
 end
 function onNote(e)
   if not AUTO_PLAY and #SEQ > 0 then
-    playing = true
     play_seq(e.note - BASE_NOTE)
   else
     playNote(math.max(0, math.min(127, e.note + TRANSPOSE)), e.velocity, -1, __LAYER)
   end
-end
-function onRelease(e)
-  if not AUTO_PLAY then playing = false end
 end"#
     );
     push_script(
@@ -589,4 +562,45 @@ end"#
     );
     tr.notes
         .add(ir::Impact::Audible, "MidiOut external port", "");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn type_one_loop_uses_longest_track_and_running_status() {
+        // Conductor track ends at tick 192. Music track uses running status
+        // with velocity zero as note-off, from tick 12 through tick 24.
+        let smf = b"MThd\0\0\0\x06\0\x01\0\x02\0\x60\
+                    MTrk\0\0\0\x05\x81\x40\xff\x2f\0\
+                    MTrk\0\0\0\x0b\x0c\x92\x40\x64\x0c\x40\0\0\xff\x2f\0";
+        assert_eq!(
+            parse_smf_notes(smf),
+            Some((vec![(0.125, 64, 100, 0.125, 2)], 2.0))
+        );
+        let mut truncated = smf.to_vec();
+        truncated.pop();
+        assert!(parse_smf_notes(&truncated).is_none());
+    }
+
+    #[test]
+    fn same_key_retrigger_preserves_both_onsets() {
+        let smf = b"MThd\0\0\0\x06\0\0\0\x01\0\x60\
+                    MTrk\0\0\0\x0e\0\x90\x40\x64\x0c\x40\x50\x18\x40\0\0\xff\x2f\0";
+        assert_eq!(
+            parse_smf_notes(smf),
+            Some((
+                vec![(0.0, 64, 100, 0.125, 0), (0.125, 64, 80, 0.25, 0)],
+                0.375
+            ))
+        );
+    }
+
+    #[test]
+    fn scala_only_accepts_complete_scales_and_integer_intervals_are_ratios() {
+        assert_eq!(parse_scl("scale\n2\n700.0\n2"), Some(vec![700.0, 1200.0]));
+        assert!(parse_scl("scale\n1000000000\n2").is_none());
+        assert!(parse_scl("scale\n1\n1/0").is_none());
+    }
 }

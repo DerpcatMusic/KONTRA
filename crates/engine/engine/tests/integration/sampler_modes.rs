@@ -870,6 +870,75 @@ mod hqi_interpolation {
     use kontra_engine::ir;
 
     #[test]
+    fn standard_source_law_matches_measured_clicks_without_changing_native_linear() {
+        use super::{make_tone_sample, render_mode, source_mode};
+        use kontra_stream::{Store, StoreConfig};
+
+        // Kontakt 8.13.1 Sampler and DFD, HQI 0, 48 kHz. Click every 256 source
+        // frames from 512. First click relative to unity gain, aligned to
+        // note start. Quarter speed distinguishes Lagrange from Hermite.
+        let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+        let clicks = make_tone_sample(&mut store, 12_288, |i| {
+            if i >= 512 && i % 256 == 0 { 0.5 } else { 0.0 }
+        });
+        let render = |key, mode, lagrange| {
+            let mut held = vec![
+                (-1, source_mode::KEY_SOURCE_MODE, mode),
+                (-1, source_mode::KEY_HQI_MODE, 0),
+            ];
+            if lagrange {
+                held.push((
+                    source_mode::SOURCE_META_SLOT,
+                    ir::held_key("SRC_META_STANDARD_LAGRANGE"),
+                    1,
+                ));
+            }
+            render_mode(clicks.clone(), 2_304, key, 60, held)
+        };
+        let unity = render(60, 0, true)[512];
+        assert!(unity > 0.1);
+        for (key, start, reference) in [
+            (
+                36,
+                2048,
+                &[
+                    1.0, 0.8203125, 0.5625, 0.2734375, 0.0, -0.0546875, -0.0625, -0.0390625,
+                ][..],
+            ),
+            (48, 1024, &[1.0, 0.5625, 0.0, -0.0625]),
+            (
+                55,
+                681,
+                &[
+                    -0.028114, -0.022751, 0.746316, 0.649126, -0.043136, -0.013294,
+                ],
+            ),
+            (60, 511, &[0.0, 1.0, 0.0]),
+            (67, 341, &[-0.022579, 0.648412, -0.013186]),
+            (72, 255, &[0.0, 1.0, 0.0]),
+        ] {
+            // Fractional ratios differ from ideal equal temperament by
+            // up to 0.00114 on this first click. Octave ratios match exactly.
+            let tolerance = if matches!(key, 55 | 67) { 0.0015 } else { 1e-6 };
+            for mode in [0, 4] {
+                let audio = render(key, mode, true);
+                for (i, &expected) in reference.iter().enumerate() {
+                    let actual = audio[start + i] / unity;
+                    assert!(
+                        (actual - expected).abs() < tolerance,
+                        "key {key} mode {mode} tap {i}: {actual} vs {expected}"
+                    );
+                }
+            }
+        }
+        let linear = render(36, 0, false);
+        assert_eq!(
+            &linear[2048..2053],
+            &[unity, unity * 0.75, unity * 0.5, unity * 0.25, 0.0]
+        );
+    }
+
+    #[test]
     fn hqi_selector_produces_distinct_standard_high_perfect_interpolation() {
         let frames = 4096usize;
         // 7 kHz sine transposed up +7 semitones (~10.5 kHz, well below Nyquist so

@@ -2,7 +2,7 @@
 //! placement, grid page heights and stock control sizes, and a picture's
 //! own size on the axes it does not stretch (ported from v2's `ir_view`).
 
-use kontra_ui_model::{AssetKind, Interface, Kind, Orientation, PictureSizing, Placement, Role};
+use kontra_ui_model::{Interface, Kind, Orientation, PictureSizing, Placement};
 
 /// Kontakt's layout grid (`move_control`): column and row pitch, and the
 /// first cell's corner; `set_ui_height` rows are [`GRID_ROW_HEIGHT`] tall.
@@ -64,6 +64,10 @@ pub fn resolve(tree: &mut Interface, changed: impl IntoIterator<Item = usize>) {
             w.rect.y = f64::from((row as i32 - 1) * GRID.1 + oy);
             w.placement = Placement::Pixels;
         }
+        let meta = match tree.picture_sizing {
+            PictureSizing::PreserveAuthoredRect => None,
+            PictureSizing::IntrinsicWhenUnstretched => w.layout_picture(&tree.assets),
+        };
         // The axes that took a stock size because the source never set one.
         let mut stock = [false; 2];
         if w.auto_size {
@@ -84,38 +88,25 @@ pub fn resolve(tree: &mut Interface, changed: impl IntoIterator<Item = usize>) {
             w.auto_size = false;
             w.default_axes = [false; 2];
         }
-        if tree.picture_sizing == PictureSizing::PreserveAuthoredRect {
-            continue;
-        }
-        let meta = w
-            .images
-            .iter()
-            .filter(|i| i.role != Role::Handle)
-            .find_map(|i| match &tree.assets.get(i.asset.0)?.kind {
-                AssetKind::Image(m) => m.size.map(|s| (s, m.stretch, i.inset)),
-                AssetKind::BitmapFont | AssetKind::TrueTypeFont => None,
-            });
         // An XY pad keeps its own size over a smaller picture: its cursors
         // travel the whole pad (Kontakt 8 oracle, probe/xy2.ksp).
-        if let Some((size, stretch, inset)) = meta.filter(|_| !matches!(w.kind, Kind::Xy { .. })) {
-            let pic_w = size.width + f64::from(inset[0]);
-            let pic_h = size.height + f64::from(inset[1]);
+        if let Some((size, stretch)) = meta.filter(|_| !matches!(w.kind, Kind::Xy { .. })) {
             // A resizable picture stretches only over a size the script set;
             // on a stock-sized axis the control takes the picture's frame, as
             // Kontakt sizes a pictured slider it never sized (Piano in Blue's
             // dials and faders are resizable 127-frame strips, drawn whole).
             if (!stretch[0] || stock[0]) && !explicit_axes[0] {
                 w.rect.width = if matches!(w.kind, Kind::Label) && has_visible_label_text {
-                    w.rect.width.max(pic_w)
+                    w.rect.width.max(size.width)
                 } else {
-                    pic_w
+                    size.width
                 };
             }
             if (!stretch[1] || stock[1]) && !explicit_axes[1] {
                 w.rect.height = if matches!(w.kind, Kind::Label) && has_visible_label_text {
-                    w.rect.height.max(pic_h)
+                    w.rect.height.max(size.height)
                 } else {
-                    pic_h
+                    size.height
                 };
             }
         }
@@ -124,7 +115,7 @@ pub fn resolve(tree: &mut Interface, changed: impl IntoIterator<Item = usize>) {
 
 #[cfg(test)]
 mod tests {
-    use kontra_ui_model::{Page, PageRef, Rect, Widget};
+    use kontra_ui_model::{AssetKind, Page, PageRef, Rect, Role, Widget};
 
     use super::*;
 
@@ -290,6 +281,80 @@ mod tests {
         resolve(&mut tree, 0..2);
         assert_eq!(tree.widgets[0].rect, Rect::new(10, 20, 50, 50));
         assert_eq!(tree.widgets[1].rect, Rect::new(0, 0, 120, 30));
+    }
+
+    #[test]
+    fn kontakt_overlay_respects_scripted_tab_bounds_above_other_controls() {
+        use kontra_ui_model::{Asset, AssetRef, ImageMeta, ImageUse, Size};
+        let resolve_tab = |kind, frames, alpha, rect: Rect, axes| {
+            let mut tab = Widget::new("$tab", PageRef(0), rect, kind);
+            tab.default_axes = axes;
+            tab.auto_size = axes != [false; 2];
+            let mut strip = ImageUse::new(AssetRef(0), Role::Strip);
+            strip.strip_mode = kontra_ui_model::StripMode::SixStateKontakt;
+            strip.inset = [1., 1.];
+            tab.images.push(strip);
+            let mut tree = Interface {
+                widgets: vec![tab],
+                assets: vec![Asset {
+                    path: "Resources/pictures/tab.png".into(),
+                    kind: AssetKind::Image(ImageMeta {
+                        size: Some(Size {
+                            width: 89.,
+                            height: 114.,
+                        }),
+                        frames,
+                        alpha,
+                        ..Default::default()
+                    }),
+                }],
+                ..Interface::default()
+            };
+            resolve(&mut tree, 0..1);
+            tree.widgets[0].rect
+        };
+        let tab = Rect::new(12, 10, 92, 22);
+        let art = Rect::new(12, 10, 90, 115);
+        for kind in [Kind::Switch, Kind::Button { momentary: false }] {
+            assert_eq!(resolve_tab(kind, 1, false, tab, [false; 2]), tab);
+        }
+        assert_eq!(resolve_tab(Kind::Switch, 6, false, tab, [false; 2]), art);
+        assert_eq!(resolve_tab(Kind::Switch, 1, true, tab, [false; 2]), art);
+        assert_eq!(
+            resolve_tab(
+                Kind::Switch,
+                1,
+                false,
+                Rect::new(12, 10, 92, 0),
+                [false, true]
+            ),
+            art
+        );
+        // A matching frame gains its normal one-pixel inset.
+        assert_eq!(
+            resolve_tab(
+                Kind::Switch,
+                1,
+                false,
+                Rect::new(12, 10, 89, 114),
+                [false; 2]
+            ),
+            art
+        );
+        assert_eq!(
+            resolve_tab(Kind::Switch, 1, false, Rect::new(12, 10, 0, 0), [true; 2]),
+            art
+        );
+        assert_eq!(
+            resolve_tab(
+                Kind::Switch,
+                1,
+                false,
+                Rect::new(12, 10, 0, 22),
+                [true, false]
+            ),
+            Rect::new(12, 10, 90, 22)
+        );
     }
 
     #[test]

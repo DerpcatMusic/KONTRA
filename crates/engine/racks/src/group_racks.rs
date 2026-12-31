@@ -202,10 +202,9 @@ fn eval_group_cc_source(
     }
 }
 
-/// Evaluates group-invariant CC-modulated `Eq`/`EqPass` slots promoted to a
-/// group's summed rack so live MIDI CC changes and KSP `set_engine_par` edits
-/// stay identical to per-voice evaluation.
-pub fn sync_group_cc_eq(
+/// Apply CC routes once on each active summed group. Read the current unmodulated
+/// slot on every span so script edits and CC changes never compound the gain.
+pub fn sync_group_cc_inserts(
     groups: &[Group],
     behaviour: &kontra_behaviour::Behaviour,
     owner: usize,
@@ -224,6 +223,34 @@ pub fn sync_group_cc_eq(
         let Some(base) = group.inserts.get(slot_idx).and_then(Option::as_ref) else {
             continue;
         };
+        if let (
+            ir::EffectKind::Sends(levels),
+            Some(ir::Effect {
+                kind: ir::EffectKind::Sends(active),
+                ..
+            }),
+        ) = (&base.kind, slot.as_mut())
+        {
+            *active = *levels;
+            for m in &group.mods {
+                if m.bypass {
+                    continue;
+                }
+                let r = m.route;
+                if let ir::ParamAddr::EffectParam {
+                    insert,
+                    param: ir::EffectParam::SendLevel(send),
+                } = r.target
+                    && usize::from(insert) == slot_idx
+                    && let ir::RouteLaw::Gain(curve) = r.law
+                    && let Some(level) = active.get_mut(usize::from(send))
+                    && let Some(x) = eval_group_cc_source(group, behaviour, r.source)
+                {
+                    *level *= curve.gain(r.depth, x);
+                }
+            }
+            continue;
+        }
         if !is_promoted_mod_eq(group, slot_idx, base) {
             continue;
         }

@@ -476,7 +476,20 @@ impl Builder<'_> {
                 // wallpapers (e.g. `../Wallpaper.tga`, `../../Skin.png`) so the
                 // resource loader can resolve them relative to the instrument file.
                 let prefix = "../".repeat(leading_parents);
-                format!("Resources/pictures/{prefix}{clean}")
+                let loose = format!("Resources/pictures/{prefix}{clean}");
+                // Some saved wallpapers refer to an unpacked Samples tree.
+                // A .txt sidecar alone does not establish that a picture exists.
+                const BASE: &str = "samples/resources/pictures/";
+                if lower.starts_with(BASE)
+                    && let Some(relative) = clean.get(BASE.len()..)
+                    && (self.picture)(&loose).is_none_or(|meta| meta.size.is_none())
+                {
+                    let packed = format!("Resources/pictures/{relative}");
+                    if (self.picture)(&packed).is_some_and(|meta| meta.size.is_some()) {
+                        return packed;
+                    }
+                }
+                loose
             } else {
                 format!("Resources/pictures/{clean}")
             };
@@ -1340,14 +1353,7 @@ fn effective_control_size(ui: &ui::Interface, w: &ui::Widget, r: ui::Rect) -> (f
         ui::Kind::Xy { .. } => (87.0, 30.0),
         _ => (85.0, 18.0),
     };
-    let pic = w
-        .images
-        .iter()
-        .filter(|i| i.role != ui::Role::Handle)
-        .find_map(|i| match &ui.assets.get(i.asset.0)?.kind {
-            ui::AssetKind::Image(m) => m.size.map(|s| (s, m.stretch, i.inset)),
-            ui::AssetKind::BitmapFont | ui::AssetKind::TrueTypeFont => None,
-        });
+    let pic = w.layout_picture(&ui.assets);
     let mut stock = [false; 2];
     if w.auto_size {
         let axes = if w.default_axes == [false; 2] {
@@ -1364,12 +1370,12 @@ fn effective_control_size(ui: &ui::Interface, w: &ui::Widget, r: ui::Rect) -> (f
             stock[1] = true;
         }
     }
-    if let Some((size, stretch, inset)) = pic.filter(|_| !matches!(w.kind, ui::Kind::Xy { .. })) {
+    if let Some((size, stretch)) = pic.filter(|_| !matches!(w.kind, ui::Kind::Xy { .. })) {
         if !stretch[0] || stock[0] {
-            ew = size.width + f64::from(inset[0]);
+            ew = size.width;
         }
         if !stretch[1] || stock[1] {
-            eh = size.height + f64::from(inset[1]);
+            eh = size.height;
         }
     }
     (ew, eh)
@@ -1959,6 +1965,90 @@ end on
             live2.tree.pages[0].size.height, 185.0,
             "off-screen/hidden/>16px controls must not expand page height"
         );
+    }
+
+    // Resource paths and dimensions reported in KONTRA #1641, also covered by PR #1666.
+    #[test]
+    fn kontakt_overlay_prefers_readable_loose_wallpaper_then_packed_picture() {
+        let loose = "Resources/pictures/../Samples/Resources/pictures/skins/room.png";
+        let packed = "Resources/pictures/skins/room.png";
+        let resolve = |has_loose: Option<bool>, has_packed: bool| {
+            let lookup = |path: &str| {
+                let present = match path {
+                    p if p == loose => has_loose?,
+                    p if p == packed => has_packed,
+                    _ => return None,
+                };
+                Some(ui::ImageMeta {
+                    size: present.then_some(ui::Size {
+                        width: 632.,
+                        height: 2898.,
+                    }),
+                    ..Default::default()
+                })
+            };
+            Builder {
+                ui: ui::Interface::default(),
+                assets: HashMap::new(),
+                styles: HashMap::new(),
+                picture: &lookup,
+                nui: Vec::new(),
+                tool: None,
+            }
+            .resolve_picture_path(r"..\Samples\Resources\pictures\skins\room.png")
+        };
+        assert_eq!(resolve(Some(true), true), loose);
+        assert_eq!(resolve(Some(false), true), packed);
+        assert_eq!(resolve(None, true), packed);
+        assert_eq!(resolve(Some(false), false), loose);
+    }
+
+    #[test]
+    fn kontakt_overlay_near_bottom_keeps_authored_page_height() {
+        let mut tab = ui::Widget::new(
+            "$tab",
+            ui::PageRef(0),
+            ui::Rect::new(12, 80, 92, 22),
+            ui::Kind::Switch,
+        );
+        tab.placement = ui::Placement::Pixels;
+        tab.default_axes = [false; 2];
+        let mut strip = ui::ImageUse::new(ui::AssetRef(0), ui::Role::Strip);
+        strip.strip_mode = ui::StripMode::SixStateKontakt;
+        strip.inset = [1., 1.];
+        tab.images.push(strip);
+        let mut tree = ui::Interface {
+            source: ui::Source::Ksp { slot: 0 },
+            pages: vec![ui::Page {
+                size: ui::Size {
+                    width: 633.,
+                    height: 185.,
+                },
+                ..Default::default()
+            }],
+            widgets: vec![tab],
+            assets: vec![ui::Asset {
+                path: "tab.png".into(),
+                kind: ui::AssetKind::Image(ui::ImageMeta {
+                    size: Some(ui::Size {
+                        width: 89.,
+                        height: 114.,
+                    }),
+                    frames: 1,
+                    alpha: false,
+                    ..Default::default()
+                }),
+            }],
+            ..Default::default()
+        };
+        expand_bottom_clipping(&mut tree);
+        assert_eq!(tree.pages[0].size.height, 185.);
+        // With no authored height, the same picture must expand the page.
+        tree.widgets[0].default_axes[1] = true;
+        tree.widgets[0].auto_size = true;
+        tree.widgets[0].rect.height = 0.;
+        expand_bottom_clipping(&mut tree);
+        assert_eq!(tree.pages[0].size.height, 195.);
     }
 
     #[test]

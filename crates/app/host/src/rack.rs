@@ -445,6 +445,11 @@ fn format_diagnostic(part: usize, name: &str, d: &ir::Diagnostic) -> String {
 /// What the rack keeps to save a part's scripts and report honest health telemetry.
 #[derive(Default)]
 pub struct ScriptState {
+    // Prepared once on load. Recompiling a script must not re-open the source.
+    tuning: Option<Box<kontra_engine::MicrotuningTable>>,
+    direct_macros: BTreeMap<u16, f32>,
+    // Only saved or explicitly edited levels take precedence over script init.
+    level_overrides: Vec<bool>,
     pub vars: Vec<crate::persist::Vars>,
     pub loaded: Vec<Vec<String>>,
     pub slots: Vec<usize>,
@@ -655,6 +660,16 @@ pub(crate) fn sync_runtime_evidence(script: &mut ScriptState, engine: &Engine) {
 }
 
 impl ScriptState {
+    /// Reapply part-local controls after a replacement engine has run its init scripts.
+    fn restore_controls(&self, engine: &mut Engine) {
+        if let Some(table) = self.tuning.as_deref() {
+            engine.set_microtuning(*table);
+        }
+        for (&id, &value) in &self.direct_macros {
+            engine.set_macro(id, value);
+        }
+    }
+
     #[must_use]
     pub fn generation(&self) -> u64 {
         self.generation
@@ -2818,14 +2833,7 @@ impl Rack {
         if let Some(progress) = store.progress() {
             progress.set_stage(kontra_protocol::LoadStage::Interface as u8);
         }
-        let mut lua_rt_iter = loaded.lua_runtimes.iter();
         for s in &mut loaded.plan.scripts {
-            if s.is_foreign()
-                && let Some((ch, _)) = lua_rt_iter.next()
-                && ch.wants_midi_in()
-            {
-                s.callbacks.midi_in = Some(kontra_lua::Callbacks::MIDI_IN);
-            }
             if s.files.is_some() {
                 s.files = Some(Arc::new(DiskFiles {
                     saves: saves.map(Path::to_owned),
@@ -2915,6 +2923,13 @@ impl Rack {
             responses: slot_responses,
             mixer: edits,
         } = recall::put_slots(&mut loaded.plan, edits, self.rate);
+        let saved_levels = levels.len() == loaded.plan.groups.len();
+        let level_overrides = vec![saved_levels; loaded.plan.groups.len()];
+        if saved_levels {
+            for (group, &level) in loaded.plan.groups.iter_mut().zip(&levels) {
+                group.level = level;
+            }
+        }
         let mut engine = Engine::new(Arc::new(loaded.plan), self.store.client(), self.rate);
         if let Some(table) = tuning {
             engine.set_microtuning(table);
@@ -2951,6 +2966,8 @@ impl Rack {
             }
         }
         #[cfg(feature = "compat")]
+        let mut direct_macros = BTreeMap::new();
+        #[cfg(feature = "compat")]
         let view = base_view
             .map(|view| view.with_waves(waves))
             .or_else(|| {
@@ -2964,6 +2981,7 @@ impl Rack {
                 let mp = kontra_format_uvi::load_macro_page(preset)?;
                 for ctrl in &mp.controls {
                     if let Ok(id) = u16::try_from(ctrl.index) {
+                        direct_macros.insert(id, ctrl.value as f32);
                         engine.set_macro(id, ctrl.value as f32);
                     }
                 }
@@ -3005,6 +3023,7 @@ impl Rack {
         .then(|| crate::view::LookFrame::faults_only(engine.plan().scripts.len()));
         let mut editor_state = crate::edit::PartEditorState::default();
         editor_state.init_for_load(format_tag, engine.plan().groups.len(), loaded.script_meta);
+        editor_state.script_contexts = loaded.script_contexts;
         let part_info = Part {
             source,
             preferred_container: loaded.preferred_container,
@@ -3030,6 +3049,10 @@ impl Rack {
             mute: false,
             note_length: false,
             script: ScriptState {
+                tuning: tuning.map(Box::new),
+                level_overrides,
+                #[cfg(feature = "compat")]
+                direct_macros,
                 vars: loaded.persist,
                 loaded: saved,
                 slots,
@@ -3174,6 +3197,8 @@ impl Rack {
             engine.plan(),
         ));
         engine.fill_edit_frame(&mut initial_frame);
+        // Recompilation and undo restore this mix, including preset and load-script changes.
+        info.editor_state.instrument_mix = initial_frame.instrument.into();
         let spare_frame = Box::new(kontra_engine::edit::EditFrame::for_plan(
             part,
             self.generation,
@@ -3424,6 +3449,7 @@ impl Rack {
             p.modified = true;
             p.editor_state
                 .record_direct_control(widget_name, widget, value);
+            p.script.direct_macros.insert(macro_id, macro_val);
             self.send_coalesced(Command::SetMacro {
                 part,
                 generation,

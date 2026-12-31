@@ -195,6 +195,43 @@ impl Face {
     }
 }
 
+/// KONTRA #1641. The tab artwork extends downward across a knob, but its
+/// authored switch covers only the top row.
+#[test]
+fn kontakt_overlay_tab_does_not_intercept_the_knob_below() {
+    let mut f = Face::new();
+    f.tree.widgets.truncate(2);
+    f.tree.widgets[0].rect = Rect::new(10, 40, 85, 52);
+    let tab = &mut f.tree.widgets[1];
+    tab.rect = Rect::new(10, 10, 92, 22);
+    let mut strip = model::ImageUse::new(model::AssetRef(0), model::Role::Strip);
+    strip.strip_mode = model::StripMode::SixStateKontakt;
+    strip.inset = [1., 1.];
+    tab.images.push(strip);
+    f.tree.assets.push(model::Asset {
+        path: "Resources/pictures/tab.png".into(),
+        kind: model::AssetKind::Image(model::ImageMeta {
+            size: Some(Size {
+                width: 89.,
+                height: 114.,
+            }),
+            alpha: false,
+            ..Default::default()
+        }),
+    });
+    kontra_ui::layout::resolve(&mut f.tree, 0..2);
+    f.frame(Input::default());
+    let start = f.at(&input::surface(0, 0));
+    let end = pt(start.x, start.y - 20.);
+    f.pointer(start, true, Mods::default());
+    f.pointer(end, true, Mods::default());
+    f.pointer(end, false, Mods::default());
+    assert_eq!(f.value(0), 10.);
+    assert_eq!(f.value(1), 0.);
+    f.click(&input::surface(0, 1), Mods::default());
+    assert_eq!(f.value(1), 1.);
+}
+
 #[test]
 fn library_controls_answer_the_pointer_as_kontakt_plays_them() {
     let mut f = Face::new();

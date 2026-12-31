@@ -1584,8 +1584,8 @@ fn translate_group(
         out.held
             .extend(crate::source_pars::encode_source_meta(decoded));
     }
-    // Only emit explicit interpolation metadata when High/Perfect is selected;
-    // default Standard (0) stays on `Voice`'s native path with full loops/crossfades/SIMD.
+    // A decoded source already carries the quality (including Standard)
+    // and its interpolation law. Preserve explicit High/Perfect without a source record.
     if v.interp_quality > 0 {
         out.set_interpolation(ir::Interpolation::from_raw(v.interp_quality));
     }

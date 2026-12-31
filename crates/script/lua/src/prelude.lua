@@ -1094,6 +1094,7 @@ __PLAYER__ = "Falcon"
 -- The engine's event ids (kontra_vm::action::event).
 local ALL_GROUPS = -1
 local ALL_EVENTS = -1
+local EVENT_SOURCE = 8
 local ALLOW_GROUP = 10
 local MOD_VALUE = 30
 local ZONE_SLOT = 15
@@ -2964,8 +2965,26 @@ local function layer_groups(layer)
 	return groups
 end
 
-local function set_layer_groups(id, layer, allow)
+local function set_layer_groups(id, layer, allow, check_input)
 	local groups = layer_groups(layer)
+	-- A note posted by a sibling is forwarded through later script slots.
+	-- It belongs here only if the sender included this layer in its mask.
+	if check_input then
+		-- A routing-only layer has no group bits. Receive external notes once,
+		-- without echoing children already posted by other script slots.
+		local included = #groups == 0 and host_call_id(ACT.GetEventPar, id, EVENT_SOURCE) == -1
+		for _, group in ipairs(groups) do
+			if host_call_id(ACT.GetEventParArr, id, ALLOW_GROUP, group) ~= 0 then
+				included = true
+				break
+			end
+		end
+		if not included or allow == nil then
+			table.clear(groups)
+			group_scratch = groups
+			return included
+		end
+	end
 	local batch = __host and __group_run and type(id) == "number"
 		and id >= -2147483648 and id <= 2147483647 and id % 1 == 0
 	local i = 1
@@ -2985,6 +3004,7 @@ local function set_layer_groups(id, layer, allow)
 	end
 	table.clear(groups)
 	group_scratch = groups
+	return true
 end
 
 -- Moves script modulation `id` to `value` over `ramp` ms, for one voice or all.
@@ -3334,9 +3354,15 @@ function playNote(note, velocity, duration, layer, channel, input, vol, pan, tun
 		if not (li ~= nil and inactive_layers[li]) then
 			set_layer_groups(id, layer, 1)
 		end
-	elseif has_inactive_layers then
-		for li in pairs(inactive_layers) do
-			set_layer_groups(id, li, 0)
+	else
+		if _rt.scoped_layer() then
+			-- An explicit 0 or -1 requests every layer, including our own.
+			host_call_id(ACT.SetEventParArr, id, ALLOW_GROUP, 1, ALL_GROUPS)
+		end
+		if has_inactive_layers then
+			for li in pairs(inactive_layers) do
+				set_layer_groups(id, li, 0)
+			end
 		end
 	end
 	if vol and vol ~= 1 then
@@ -3474,6 +3500,7 @@ function __reset_runtime()
 	table.clear(_rt.voice_gain)
 	_rt.voice_gain_count = 0
 	table.clear(waiting_release)
+	table.clear(_rt.layer_inputs)
 	table.clear(_rt.woke_from_release)
 	_rt.beat_acc, _rt.beat_last_ms = 0, nil
 	_rt.note_cb_epoch = 0
@@ -3618,19 +3645,9 @@ end
 
 local function post_note_event(e)
 	if e.type == Event.NoteOn then
-		local eff_layer = e.layer
-		if eff_layer == nil then
-			eff_layer = _rt.scoped_layer()
-		end
-		if (eff_layer ~= nil and eff_layer ~= -1 and eff_layer ~= 0) or has_inactive_layers or e.vol ~= nil or e.pan ~= nil or e.tune ~= nil or e.oscIndex ~= nil or e.slice ~= nil or e.duration ~= nil or e.channel ~= nil or e.input ~= nil then
-			return playNote(e.note, e.velocity, e.duration or -1, eff_layer, e.channel, e.input, e.vol, e.pan, e.tune, e.slice, e.oscIndex)
-		end
-		local cur_ch = (host_midi_ch_inp())
-		local id = host_call_id(ACT.PlayNote, e.note, e.velocity, 0, -1)
-		if id and id > 0 then
-			record_voice_channel(id, cur_ch)
-		end
-		return id
+		-- Share playNote's layer defaults and explicit all-layer mask reset.
+		return playNote(e.note, e.velocity, e.duration, e.layer, e.channel, e.input,
+			e.vol, e.pan, e.tune, e.slice, e.oscIndex)
 	elseif e.type == Event.NoteOff then
 		local id = e.id
 		if type(id) == "number" and id > 0 then
@@ -3893,13 +3910,17 @@ local function event(kind)
 		velocity = kind == Event.NoteOff and host_call("GetEventPar", id, 27) or host_call("EventVelocity"),
 		channel = ch,
 		input = inp,
-		layer = 0,
+		layer = _rt.scoped_layer() or 0,
 	}
 end
 
 -- Whether init (and the saved state's onLoad) is running: it runs while
 -- the engine is built, off the audio thread.
 local initializing = false
+
+-- A layer removes its groups from the shared input, so remember the
+-- original recipients for key-up even after the group mask has changed.
+_rt.layer_inputs = {}
 
 -- Entries by the engine's callback number: init, note, release, controller.
 __entries = {
@@ -3943,8 +3964,13 @@ __entries = {
 		end
 		_rt.note_cb_epoch = _rt.note_cb_epoch + 1
 		local e = event(Event.NoteOn)
-		-- A UVI note sounds only when the script posts it.
-		host_call("IgnoreEvent", e.id)
+		if e.layer == 0 then
+			host_call("IgnoreEvent", e.id)
+		else
+			-- Leave the original event alive for the other layers.
+			if not set_layer_groups(e.id, e.layer, 0, true) then return end
+			_rt.layer_inputs[e.id] = true
+		end
 		local handler = onNote or onEvent
 		if handler then
 			handler(e)
@@ -3955,7 +3981,14 @@ __entries = {
 		local e = event(Event.NoteOff)
 		local handler = onRelease or onEvent
 		local waiters = waiting_release[e.id]
-		if handler then
+		if e.layer ~= 0 then
+			if onNote or onEvent then
+				if not _rt.layer_inputs[e.id] then return end
+				_rt.layer_inputs[e.id] = nil
+			elseif not set_layer_groups(e.id, e.layer, nil, true) then
+				return
+			end
+		elseif handler then
 			host_call("IgnoreEvent", e.id)
 		end
 		if waiters then

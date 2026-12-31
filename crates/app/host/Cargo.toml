@@ -90,5 +90,6 @@ name = "integration"
 required-features = ["compat"]
 
 [dev-dependencies]
+libc = "0.2"
 kontra-kontakt-effects = { path = "../../format/kontakt-effects" }
 backtrace = "0.3"

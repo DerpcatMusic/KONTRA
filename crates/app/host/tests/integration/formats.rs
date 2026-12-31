@@ -302,6 +302,9 @@ root = 69
         for (file, multi, slot, want_name, hz_range, peak_range) in cases {
             let bank = dir.join(file);
             write_sf2_bank(&bank, multi);
+            if !multi {
+                crate::support::script_transform::check_script_transform(&bank, 60, 12);
+            }
             let load_path = if let Some((sub, b, p)) = slot {
                 let sp = bank.join(sub);
                 assert_eq!(
@@ -760,6 +763,7 @@ velocities = [1, 127]
         )
         .expect("write acpf");
 
+        crate::support::script_transform::check_script_transform(&acpf_path, 60, 12);
         rack.load(0, &acpf_path).expect("load ample acpf");
         let _ = pump(&mut rack, &mut audio, 2);
         let ample_frames = pump_events(&mut rack, &mut audio, &[(0, note_on_midi(0, 64, 110))], 6);
@@ -843,6 +847,10 @@ mod toontrack_kit {
     }
 
     fn write_synthetic_sdx(root: &Path) -> PathBuf {
+        write_sdx_at_level(root, 1)
+    }
+
+    fn write_sdx_at_level(root: &Path, level: i32) -> PathBuf {
         let lib = root.join("SL-SwapTest");
         std::fs::create_dir_all(lib.join("Sounds")).unwrap();
         std::fs::create_dir_all(lib.join("SampleProjs")).unwrap();
@@ -911,7 +919,7 @@ positions {
             let takes = vec![TakeBytes {
                 layer: b'A',
                 rr: 1,
-                riff: ttpw(1, frames, seed),
+                riff: ttpw(1, frames, seed * level),
             }];
             groups.push((hit, vec![(mic, takes)]));
         }
@@ -982,6 +990,15 @@ Position "Snare" 1 {
             .filter(|z| z.keys.contains(&key))
             .map(|z| z.region.end)
             .collect()
+    }
+
+    #[test]
+    fn cross_format_script_edit_on_drum_preset() {
+        let _guard = IO_METER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = crate::support::TempDir::new("script-drum");
+        // 20-bit source. Use clearly audible peaks for both kit pieces.
+        let preset = write_sdx_at_level(&root.join("kit"), 4000);
+        crate::support::script_transform::check_script_transform(&preset, 36, 2);
     }
 
     #[test]

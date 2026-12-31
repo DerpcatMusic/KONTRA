@@ -3385,14 +3385,16 @@ fn event_processors_microtuner_arpeggiator_midi_player_and_midi_out_translate() 
         fn modules(&self) -> Vec<(String, Vec<u8>)> {
             Vec::new()
         }
-        fn data(&self) -> Vec<(String, Option<Vec<u8>>)> {
-            self.0.clone()
+        fn processor_file(&self, _dir: &str, path: &str) -> Option<Vec<u8>> {
+            self.0
+                .iter()
+                .find_map(|(p, bytes)| (p == path).then(|| bytes.clone()).flatten())
         }
     }
     // Minimal Type-0 MIDI file: MThd (ppqn=480), MTrk with NoteOn(64,100) @0, NoteOff @240.
     let mid: Vec<u8> = vec![
         b'M', b'T', b'h', b'd', 0, 0, 0, 6, 0, 0, 0, 1, 0x01, 0xe0, b'M', b'T', b'r', b'k', 0, 0,
-        0, 12, 0x00, 0x90, 64, 100, 0x81, 0x70, 0x80, 64, 0, 0x00, 0xff, 0x2f, 0x00,
+        0, 13, 0x00, 0x90, 64, 100, 0x81, 0x70, 0x80, 64, 0, 0x00, 0xff, 0x2f, 0x00,
     ];
     let scl = b"! Custom 12\nJust test\n 12\n 100.0\n 200.0\n 350.0\n 400.0\n 500.0\n 600.0\n 700.0\n 800.0\n 900.0\n 1000.0\n 1100.0\n 2/1\n".to_vec();
     let lib = DataStub(vec![
@@ -3432,7 +3434,7 @@ fn event_processors_microtuner_arpeggiator_midi_player_and_midi_out_translate() 
             .contains("HOLD, NUM_STEPS = 1, 0, true")
     );
     assert_eq!(out.scripts[1].name, "UserScript");
-    assert!(out.scripts[2].source.contains("{0.0000,64,100,0.5000}"));
+    assert!(out.scripts[2].source.contains("{0,64,100,0.5}"));
     assert!(out.scripts[3].source.contains("channel = 3"));
     assert!(out.scripts[3].source.contains("Event.NoteOff"));
 }

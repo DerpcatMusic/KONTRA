@@ -154,7 +154,7 @@ pub fn mix_env_matrix_stereo(
 }
 
 /// Applies envelope-modulated 2×2 matrix gain to a stereo chunk (SIMD when
-/// gain is fixed and tail-check/trace are off; scalar smoothing/tail fallback otherwise).
+/// the gain is stationary and tracing is off, scalar at quiet tail boundaries).
 #[inline]
 pub fn mix_env_chunk<const PRE_AMP: bool>(
     dst: &mut [[f32; 2]],
@@ -198,6 +198,43 @@ pub fn mix_env_chunk<const PRE_AMP: bool>(
         .len()
         .min(lv.len())
         .min(src.map_or(usize::MAX, |s| s.len()));
+    // A release usually spends many spans above the silence threshold. With
+    // stationary gain, test all the levels together, then mix without a
+    // loop-carried tail counter. Keep the scalar path for any quiet frame.
+    // Smoothing can round back to the same gain before reaching its target.
+    if !PRE_AMP
+        && check_tail
+        && allow_simd
+        && n != 0
+        && let Some(s) = src
+    {
+        let stationary = fixed_gain
+            || gain
+                .as_flattened()
+                .iter()
+                .zip(target.as_flattened())
+                .all(|(&g, &t)| (g + (t - g) * coef).to_bits() == g.to_bits());
+        if stationary {
+            let [[ll, lr], [rl, rr]] = *gain;
+            let ceiling = (ll.abs() + lr.abs()).max(rl.abs() + rr.abs());
+            let quiet = lv[..n].iter().fold(false, |any, &e| {
+                any | ((e * scale).abs() * ceiling < tail_silence)
+            });
+            if !quiet {
+                *silent_tail = 0;
+                // Preserve the scalar multiplication order, including scale.
+                for ((d, &[sl, sr]), &e) in dst[..n].iter_mut().zip(&s[..n]).zip(&lv[..n]) {
+                    let level = e * scale;
+                    let (l, r) = (sl * level, sr * level);
+                    let (left, right) = (ll * l + lr * r, rl * l + rr * r);
+                    d[0] += left;
+                    d[1] += right;
+                    peak = peak.max(left.abs().max(right.abs()));
+                }
+                return (n, false, peak);
+            }
+        }
+    }
     for (k, (slot, &e)) in dst[..n].iter_mut().zip(&lv[..n]).enumerate() {
         if !fixed_gain {
             for (g, t) in gain
@@ -1385,6 +1422,38 @@ pub use dynamics::{compressor_ff_linked_block, limiter_process_block, transient_
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_mix_matches_scalar_through_threshold_and_stop() {
+        let src: [[f32; 2]; 64] = std::array::from_fn(|i| {
+            let x = i as f32 * 0.21;
+            [x.sin(), x.cos()]
+        });
+        let gain = [[0.75_f32, -0.25], [0.125, 0.375]];
+        let next = gain[0][0].next_up();
+        for target in [gain, [[next, -0.25], gain[1]], [[0.25, 0.0], gain[1]]] {
+            for quiet_at in [0, 29, 64] {
+                let mut levels = [0.5; 64];
+                levels[quiet_at..].fill(0.0);
+                let render = |simd| {
+                    let mut out = [[0.03, -0.07]; 64];
+                    let mut matrix = gain;
+                    let mut tail = 510;
+                    let stats = mix_env_chunk::<false>(
+                        &mut out,
+                        Some(&src),
+                        &levels,
+                        &mut matrix,
+                        target,
+                        (0.01, 0.87, gain == target, simd),
+                        (&mut tail, true, 1e-6, 512),
+                    );
+                    (out, matrix, tail, stats)
+                };
+                assert_eq!(render(true), render(false));
+            }
+        }
+    }
 
     fn osc_sine_const_scalar(mut phase: f64, dt: f64, out: &mut [[f32; 2]]) -> f64 {
         for frame in out {

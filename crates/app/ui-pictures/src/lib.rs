@@ -1452,7 +1452,19 @@ fn decode_sized(
     target_size: Option<(u32, u32)>,
 ) -> Option<(Image, f32)> {
     let (img, density) = decode_raw(bytes, meta, n, scale, target_size)?;
-    Some((apply_alpha_policy(img, meta.alpha), density))
+    // A static, transparent-white PNG is a blank interaction layer in
+    // some Kontakt libraries, despite a sidecar declaring no alpha (#1641).
+    // Check before forcing opacity, never on a frame cut from a strip.
+    let blank_layer = !meta.alpha
+        && meta.frames == 1
+        && bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        && img
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|px| *px == [255, 255, 255, 0]);
+    Some((apply_alpha_policy(img, meta.alpha || blank_layer), density))
 }
 
 /// Slices frame `n` out of a decoded RGBA8 sheet according to `meta.frames` and `meta.axis`.
@@ -2990,6 +3002,40 @@ mod tests {
         );
         let b1 = wait_ready(&mut pictures, Some(202), AssetRef(0), "s.png", meta, 1, 1.0);
         assert_eq!(&*b1.rgba, &[0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn kontakt_overlay_preserves_only_a_blank_white_single_frame_png() {
+        let white = [255, 255, 255, 0];
+        let opaque = ImageMeta {
+            alpha: false,
+            ..Default::default()
+        };
+        let pixels = |bytes: &[u8], meta: ImageMeta| {
+            let (image, _) = decode(&png(1, 2, bytes), meta, 0, 1.).expect("PNG frame");
+            image.rgba.to_vec()
+        };
+        assert_eq!(pixels(&white.repeat(2), opaque), white.repeat(2));
+        assert_eq!(
+            pixels(
+                &white.repeat(2),
+                ImageMeta {
+                    frames: 2,
+                    ..opaque
+                }
+            ),
+            vec![255; 4]
+        );
+        for other in [[255, 255, 255, 128], [1, 2, 3, 0]] {
+            let result = pixels(&[white, other].concat(), opaque);
+            assert!(
+                result
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|pixel| pixel.last() == Some(&255))
+            );
+        }
     }
 
     #[test]

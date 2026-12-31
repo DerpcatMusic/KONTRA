@@ -10,6 +10,8 @@
     clippy::cast_sign_loss
 )]
 
+pub mod script_transform;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};

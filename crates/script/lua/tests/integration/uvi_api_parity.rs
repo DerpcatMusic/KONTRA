@@ -65,6 +65,7 @@ impl HostApi for MockHost {
             Action::PolyAtNum => HostValue::Int(62),
             Action::PolyAt => HostValue::Int(77),
             Action::EventId => HostValue::Int(42),
+            Action::GetEventParArr if call.ints.get(1) == Some(&10) => HostValue::Int(1),
             Action::EventNote => HostValue::Int(60),
             Action::EventVelocity => HostValue::Int(100),
             Action::PlayNote => HostValue::Int(99),

@@ -459,7 +459,7 @@ define_effect_params! {
         BellOctaves, BellHz, BellQ, BellGain,
         FilterDamping,
         CascadeShift, CascadeQ, CascadeLimit, CascadePeak, CascadeMorph, CascadeWet,
-        DelayInput, DelayLoop,
+        DelayInput, DelayLoop, SendLevel,
     ],
     uncoded: [ModBeats, SecondaryCutoffOctaves, EqPassHpOctaves, EqPassLpOctaves]
 }
@@ -497,6 +497,10 @@ impl EffectParam {
     /// This control of `kind`; `None` when `kind` has none.
     pub fn field_mut(self, kind: &mut EffectKind) -> Option<&mut f32> {
         Some(match kind {
+            EffectKind::Sends(levels) => match self {
+                Self::SendLevel(n) => levels.get_mut(usize::from(n))?,
+                _ => return None,
+            },
             EffectKind::Formant(f) => match self {
                 Self::FormantTalk => &mut f.talk,
                 Self::FormantSharp => &mut f.sharp,
