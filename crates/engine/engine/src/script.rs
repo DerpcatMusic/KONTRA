@@ -10,7 +10,7 @@ use kontra_voice::{FadeCurve, FadeTarget};
 
 use crate::ledger::{Note, NoteRef, Origin, Releases};
 use crate::queue::{Exit, Work};
-use crate::{Engine, EnginePar};
+use crate::{Engine, EnginePar, ParGapKind};
 
 pub(crate) use kontra_ledger::running::{CallbackContext, CallbackFrame, Kind, Running};
 pub use kontra_plan::{
@@ -615,7 +615,7 @@ impl Engine {
             .flatten();
         if set {
             if par.is_some_and(|p| p.role() == crate::ir::ParRole::HeldOnly) {
-                self.count_par([int(0), int(2), int(3), int(4)]);
+                self.count_par([int(0), int(2), int(3), int(4)], ParGapKind::HeldOnly);
             }
         } else if loaded.is_none()
             && !self
@@ -624,7 +624,7 @@ impl Engine {
             && !self.absent(int(0), int(2), int(3), int(4))
         {
             self.count_unhandled(Action::SetEnginePar);
-            self.count_par([int(0), int(2), int(3), int(4)]);
+            self.count_par([int(0), int(2), int(3), int(4)], ParGapKind::Unanswered);
         }
         match loaded {
             Some(answer) => answer,
@@ -708,23 +708,17 @@ impl Engine {
 
     /// Counts a call the engine does not carry.
     pub(crate) fn count_unhandled(&mut self, action: Action) {
-        self.stats.actions_unhandled += 1;
-        if let Some(n) = self.unhandled.get_mut(usize::from(action.id())) {
-            *n += 1;
-        }
+        self.stats.actions_unhandled = self.stats.actions_unhandled.saturating_add(1);
+        self.diagnostics
+            .unhandled(action, self.running.context.map(|_| self.running.slot));
     }
 
-    /// Counts an engine-parameter address left unanswered (par, group, slot,
-    /// generic), in the first free entry when it is new; none when full.
-    fn count_par(&mut self, address: [i32; 4]) {
-        let entry = self
-            .unanswered_pars
-            .iter()
-            .position(|(a, n)| *n == 0 || *a == address);
-        if let Some((a, n)) = entry.and_then(|i| self.unanswered_pars.get_mut(i)) {
-            *a = address;
-            *n += 1;
-        }
+    fn count_par(&mut self, address: [i32; 4], kind: ParGapKind) {
+        self.diagnostics.parameter(
+            address,
+            kind,
+            self.running.context.map(|_| self.running.slot),
+        );
     }
 }
 
@@ -883,9 +877,7 @@ impl Engine {
             }
             _ => return None,
         };
-        if let Some(n) = self.called.get_mut(usize::from(action.id())) {
-            *n += 1;
-        }
+        self.diagnostics.called(action, 1);
         Some(value)
     }
 }
@@ -945,13 +937,9 @@ impl HostApi for EngineHost<'_, '_, '_> {
         if self.engine.notes.get(note).is_none() {
             return false;
         }
-        if let Some(n) = self
-            .engine
-            .called
-            .get_mut(usize::from(Action::SetEventParArr.id()))
-        {
-            *n += u32::from(count);
-        }
+        self.engine
+            .diagnostics
+            .called(Action::SetEventParArr, u32::from(count));
         self.engine
             .masks
             .set_run(note.slot(), first as usize, usize::from(count), allow);
@@ -1102,9 +1090,7 @@ impl Engine {
                 trace.text(call_id, index, value.as_str());
             }
         }
-        if let Some(n) = self.called.get_mut(usize::from(call.action.id())) {
-            *n += 1;
-        }
+        self.diagnostics.called(call.action, 1);
         // Direct dispatch in frequency order (avoids indirect fn-pointer calls).
         if let Some(value) = self
             .ui_call(&mut call)
@@ -1447,6 +1433,10 @@ impl Engine {
                 Some(value) => HostValue::Int(value),
                 None => {
                     self.count_unhandled(Action::GetEnginePar);
+                    self.count_par(
+                        [int(0), int(1), int(2), int(3)],
+                        ParGapKind::Unanswered,
+                    );
                     HostValue::Nothing
                 }
             },
@@ -1714,8 +1704,14 @@ impl Engine {
             other => {
                 self.count_unhandled(other);
                 match other {
-                    Action::GetEngineParDisp => self.count_par([int(0), int(1), int(2), int(3)]),
-                    Action::GetEngineParDispExt => self.count_par([int(0), int(2), int(3), int(4)]),
+                    Action::GetEngineParDisp => self.count_par(
+                        [int(0), int(1), int(2), int(3)],
+                        ParGapKind::Unanswered,
+                    ),
+                    Action::GetEngineParDispExt => self.count_par(
+                        [int(0), int(2), int(3), int(4)],
+                        ParGapKind::Unanswered,
+                    ),
                     _ => {}
                 }
             },

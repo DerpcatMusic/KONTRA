@@ -110,7 +110,7 @@ pub(crate) fn external(
             notes.add(
                 ir::Impact::Cosmetic,
                 "unassigned external modulator",
-                &p.name,
+                external_mod_detail(group_index, &out.name, n, &p.name, None),
             );
             continue;
         }
@@ -295,12 +295,36 @@ pub(crate) fn external(
                 notes.add(
                     ir::Impact::Audible,
                     &format!("external modulator {:?} -> {to}{}", p.source, t.param),
-                    &p.name,
+                    external_mod_detail(group_index, &out.name, n, &p.name, t.slot),
                 );
             }
         }
     }
     Ok(())
+}
+
+fn external_mod_detail(
+    group_index: usize,
+    group_name: &str,
+    mod_slot: usize,
+    mod_name: &str,
+    target_slot: Option<u8>,
+) -> String {
+    use std::fmt::Write;
+    let mut detail = if group_name.is_empty() {
+        format!("group {group_index}")
+    } else {
+        format!("group {group_index} ({group_name})")
+    };
+    if let Some(at) = target_slot {
+        let _ = write!(detail, " target slot {at}");
+    }
+    if mod_name.is_empty() {
+        let _ = write!(detail, " mod slot {mod_slot}");
+    } else {
+        let _ = write!(detail, " mod slot {mod_slot} ({mod_name})");
+    }
+    detail
 }
 
 fn key_bipolar(shapers: &mut Vec<ir::Transfer>) -> Option<ir::Source> {
@@ -973,5 +997,89 @@ mod tests {
             );
         }
         assert_eq!(poly_expression_source(99), None);
+    }
+
+    #[test]
+    fn missing_external_modulator_target_reports_group_and_target_slot_context() {
+        let xml = r#"<?xml version="1.0"?>
+<K2_Container index="0" type="single_program" version="0.50"><Programs>
+<K2_Program index="0" name="ModDiag" version="0.80">
+<Parameters/><Scripts/><Polyphony/><ProgramInsertFX/><ProgramSendFX/>
+<Groups>
+<K2_Group index="0" name="Brass" version="0.90">
+<Parameters/><GroupStart/><PlaybackMode version="1.0"><V name="type" value="sampler"/></PlaybackMode>
+<GroupInsertFX/><IntModulators/>
+<ExtModulators>
+<K2_ExtMod index="0" version="1.0">
+<Targets>
+<Target index="0"><V name="target" value="frequency"/><V name="targetObjIdx" value="3"/><V name="intensity" value="0.5"/></Target>
+</Targets>
+<V name="type" value="extMod"/><V name="source" value="midiCC"/><V name="ccNumber" value="1"/><V name="name" value="CC1_MOD"/>
+</K2_ExtMod>
+<K2_ExtMod index="1" version="1.0">
+<Targets>
+<Target index="0"><V name="target" value="loopStart"/><V name="intensity" value="0.5"/></Target>
+</Targets>
+<V name="type" value="extMod"/><V name="source" value="rlsTrigCounter"/><V name="name" value="REL_LOOP"/>
+</K2_ExtMod>
+</ExtModulators>
+</K2_Group>
+</Groups>
+<Zones/>
+</K2_Program></Programs></K2_Container>"#;
+        let bytes = crate::legacy_xml::chunk_stream(xml).expect("xml chunks");
+        let chunks = ni_file::kontakt::KontaktChunks::read(std::io::Cursor::new(bytes))
+            .expect("kontakt chunks");
+        let program = chunks.program().unwrap().expect("program");
+        let groups = ni_file::kontakt::objects::GroupList::try_from(
+            program.0.find_first(0x33).expect("group list"),
+        )
+        .expect("group list");
+
+        let mut notes = Notes::default();
+        let mut out = ir::Group {
+            name: "Brass".into(),
+            ..ir::Group::DEFAULT
+        };
+        external(
+            &groups.groups[0],
+            2,
+            &[],
+            ir::Source::HeldTime { span_ms: 1000 },
+            &mut out,
+            &mut notes,
+        )
+        .expect("external mods");
+
+        let diags = notes.finish();
+        let find = |feature: &str| {
+            diags
+                .iter()
+                .find(|d| d.feature == feature)
+                .unwrap_or_else(|| panic!("missing diagnostic {feature}: {diags:?}"))
+        };
+        let slot_diag = find("external modulator MidiCc(1) -> module frequency");
+        assert_eq!(slot_diag.impact, ir::Impact::Audible);
+        assert!(
+            slot_diag.detail.contains("group 2 (Brass)"),
+            "{slot_diag:?}"
+        );
+        assert!(slot_diag.detail.contains("target slot 3"), "{slot_diag:?}");
+        assert!(
+            slot_diag.detail.contains("mod slot 16 (CC1_MOD)"),
+            "{slot_diag:?}"
+        );
+
+        let param_diag = find("external modulator ReleaseTriggerCounter -> loopStart");
+        assert_eq!(param_diag.impact, ir::Impact::Audible);
+        assert!(
+            param_diag.detail.contains("group 2 (Brass)"),
+            "{param_diag:?}"
+        );
+        assert!(!param_diag.detail.contains("target slot"), "{param_diag:?}");
+        assert!(
+            param_diag.detail.contains("mod slot 17 (REL_LOOP)"),
+            "{param_diag:?}"
+        );
     }
 }

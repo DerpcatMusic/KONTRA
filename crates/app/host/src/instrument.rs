@@ -11,7 +11,7 @@ use kontra_engine::{Plan, ir};
 #[cfg(feature = "compat")]
 use kontra_format::FormatId;
 use kontra_format::{EntryRef, FormatError, LoadCx, LoadOptions, Notes, Registry};
-use kontra_prepare::prepare;
+use kontra_prepare::prepare_with_summary;
 use kontra_stream::Store;
 
 use crate::Error;
@@ -91,7 +91,8 @@ pub struct PartLoadSummary {
     pub groups: usize,
     pub zones_translated: usize,
     pub zones_prepared: usize,
-    pub unprepared_reasons: Vec<String>,
+    pub zones_dormant: usize,
+    pub unprepared_reasons: Vec<(String, usize)>,
     pub missing_samples: usize,
     pub perfview_slots: Vec<usize>,
 }
@@ -465,9 +466,10 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
     let files = kontra_stream::Files::new(instrument.samples.iter().map(|s| s.file.as_path()));
     let files_time = start.elapsed();
     let start = Instant::now();
-    let (mut plan, mut diagnostics) = prepare(&instrument, rate, store, &|s| files.open(s));
+    let (mut plan, mut diagnostics, preparation) =
+        prepare_with_summary(&instrument, rate, store, &|s| files.open(s));
     let prepare_time = start.elapsed();
-    let load_summary = summarize_load(&instrument, &plan, &diagnostics);
+    let load_summary = summarize_load(&instrument, &plan, preparation);
     let mut reload_dormant = HashMap::new();
     for (g, group) in instrument.groups.iter().enumerate() {
         if group.zones.is_empty() {
@@ -514,9 +516,16 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
 
     #[cfg(feature = "compat")]
     let mut scope_start = 0;
+    // Source slots count bypassed and empty slots. A folded multi can contain
+    // several independent slot namespaces, so keep rack order in that case.
+    let distinct_slots = instrument
+        .scripts
+        .array_windows()
+        .all(|[a, b]| a.slot < b.slot);
     for (n, script) in instrument.scripts.iter().enumerate() {
+        let slot_id = if distinct_slots { script.slot } else { n };
         let display_name = if script.name.is_empty() {
-            format!("Slot {}", n + 1)
+            format!("Slot {}", slot_id + 1)
         } else {
             script.name.clone()
         };
@@ -562,7 +571,7 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
                         script.source.clone(),
                     ));
                     script_statuses.push(ScriptSlotStatus {
-                        slot: n,
+                        slot: slot_id,
                         name: display_name,
                         dialect: "Luau".to_owned(),
                         compiled: true,
@@ -578,10 +587,10 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
                     diagnostics.push(ir::Diagnostic {
                         impact: ir::Impact::Broken,
                         feature: "script compile".into(),
-                        detail: format!("slot {} ({display_name}): {err_text}", n + 1),
+                        detail: format!("slot {} ({display_name}): {err_text}", slot_id + 1),
                     });
                     script_statuses.push(ScriptSlotStatus {
-                        slot: n,
+                        slot: slot_id,
                         name: display_name,
                         dialect: "Luau".to_owned(),
                         compiled: false,
@@ -685,7 +694,7 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
                     pages.push(None);
                     persist.push(crate::persist::Vars::of(n, &compiled));
                     script_statuses.push(ScriptSlotStatus {
-                        slot: n,
+                        slot: slot_id,
                         name: display_name,
                         dialect: "KSP".to_owned(),
                         compiled: true,
@@ -694,19 +703,14 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
                     });
                 }
                 Err(e) => {
-                    let snippet = line_at(&script.source, e.span.start as usize).trim();
-                    let err_msg = if snippet.is_empty() {
-                        e.message.clone()
-                    } else {
-                        format!("{} at `{snippet}`", e.message)
-                    };
+                    let err_msg = ksp_failure(&source, &e);
                     diagnostics.push(ir::Diagnostic {
                         impact: ir::Impact::Broken,
                         feature: "script compile".into(),
-                        detail: format!("slot {} ({display_name}): {err_msg}", n + 1),
+                        detail: format!("slot {} ({display_name}): {err_msg}", slot_id + 1),
                     });
                     script_statuses.push(ScriptSlotStatus {
-                        slot: n,
+                        slot: slot_id,
                         name: display_name,
                         dialect: "KSP".to_owned(),
                         compiled: false,
@@ -722,10 +726,10 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
             diagnostics.push(ir::Diagnostic {
                 impact: ir::Impact::Audible,
                 feature: err_msg.clone(),
-                detail: format!("slot {} ({display_name})", n + 1),
+                detail: format!("slot {} ({display_name})", slot_id + 1),
             });
             script_statuses.push(ScriptSlotStatus {
-                slot: n,
+                slot: slot_id,
                 name: display_name,
                 dialect: "KSP".to_owned(),
                 compiled: false,
@@ -796,71 +800,11 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
 fn summarize_load(
     instrument: &ir::Instrument,
     plan: &Plan,
-    prepare_diagnostics: &[ir::Diagnostic],
+    preparation: kontra_prepare::Preparation,
 ) -> PartLoadSummary {
     let groups = instrument.groups.len();
     let zones_translated: usize = instrument.groups.iter().map(|g| g.zones.len()).sum();
     let zones_prepared = plan.zones.len();
-    let purged_zones: usize = instrument
-        .groups
-        .iter()
-        .filter(|g| g.purged)
-        .map(|g| g.zones.len())
-        .sum();
-    let mut missing_samples = 0usize;
-    let mut unprepared_reasons = Vec::new();
-    let mut push_reason = |reason: String| {
-        if !reason.is_empty() && !unprepared_reasons.contains(&reason) {
-            unprepared_reasons.push(reason);
-        }
-    };
-    if purged_zones > 0 {
-        push_reason(format!("{purged_zones} zone(s) in purged groups (dormant)"));
-    }
-    let mut bad_sample_ref = 0usize;
-    for group in instrument.groups.iter().filter(|g| !g.purged) {
-        let is_synth = group
-            .generator
-            .as_ref()
-            .is_some_and(ir::Generator::is_synth_without_sample);
-        if is_synth {
-            continue;
-        }
-        for z in &group.zones {
-            if z.sample >= instrument.samples.len() {
-                bad_sample_ref += 1;
-            }
-        }
-    }
-    if bad_sample_ref > 0 {
-        push_reason(format!(
-            "{bad_sample_ref} zone(s) with invalid sample index"
-        ));
-    }
-    for d in prepare_diagnostics {
-        if d.feature == "samples not found" {
-            let count = d
-                .detail
-                .split_whitespace()
-                .next()
-                .and_then(|tok| tok.parse::<usize>().ok())
-                .unwrap_or(1);
-            missing_samples = missing_samples.saturating_add(count);
-        } else if d.feature == "sample-open" || d.feature == "sample-load" {
-            let first = d.detail.lines().next().unwrap_or("").trim();
-            push_reason(format!("{}: {first}", d.feature));
-        }
-    }
-    if missing_samples > 0 {
-        push_reason(format!("{missing_samples} sample file(s) not found"));
-    }
-    drop(push_reason);
-    let unaccounted = zones_translated.saturating_sub(zones_prepared.saturating_add(purged_zones));
-    if unaccounted > 0 && unprepared_reasons.is_empty() {
-        unprepared_reasons.push(format!(
-            "{unaccounted} zone(s) skipped during preparation (missing or unreadable samples)"
-        ));
-    }
     let format = instrument
         .source_path
         .as_deref()
@@ -884,8 +828,9 @@ fn summarize_load(
         groups,
         zones_translated,
         zones_prepared,
-        unprepared_reasons,
-        missing_samples,
+        zones_dormant: preparation.dormant,
+        unprepared_reasons: preparation.failures,
+        missing_samples: preparation.missing_samples,
         perfview_slots: Vec::new(),
     }
 }
@@ -925,17 +870,21 @@ fn lua_modules(script: &ir::Script) -> Vec<(String, String)> {
 }
 
 #[cfg(feature = "compat")]
-fn line_at(source: &str, at: usize) -> &str {
-    let at = at.min(source.len());
-    let start = source
-        .get(..at)
-        .and_then(|s| s.rfind('\n'))
-        .map_or(0, |i| i + 1);
-    let end = source
-        .get(at..)
-        .and_then(|s| s.find('\n'))
-        .map_or(source.len(), |i| at + i);
-    source.get(start..end).unwrap_or_default()
+fn ksp_failure(source: &str, error: &kontra_ksp::Error) -> String {
+    let (line, column) = error.line_column(source);
+    let span = error.span.start as usize..error.span.end as usize;
+    // Never attach the offending line. It can be a whole minified script.
+    let token = match source.get(span.clone()) {
+        Some("") if span.start == source.len() => "end of input".to_owned(),
+        Some(t) if !t.is_empty() && t.len() <= 48 && !t.contains(['"', '\n', '\r', '/', '\\']) => {
+            format!("token {t:?}")
+        }
+        _ => format!("bytes {}..{}", span.start, span.end),
+    };
+    format!(
+        "{} failed at line {line}, byte column {column} ({token}) — {}",
+        error.stage, error.message
+    )
 }
 
 #[cfg(feature = "compat")]

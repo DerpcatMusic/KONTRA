@@ -160,6 +160,7 @@ pub struct Page {
     root: Function,
     last_controls: HashMap<String, Control>,
     last_meters: HashMap<String, f64>,
+    reported_warnings: usize,
     // Declared last: dropped after the state.
     _arena: crate::alloc::Claim,
 }
@@ -217,6 +218,7 @@ pub fn load(modules: &[(String, String)], entry: &str) -> Result<Page, Diagnosti
         root,
         last_controls: HashMap::new(),
         last_meters: HashMap::new(),
+        reported_warnings: 0,
         _arena: arena,
     })
 }
@@ -389,6 +391,25 @@ impl Page {
                 message,
             })
             .collect()
+    }
+
+    /// Transfer each newly encountered fallback once, including ones that first
+    /// appear on a later gesture. Leave the page's own warning list intact.
+    pub fn take_new_warnings(&mut self) -> Vec<Diagnostic> {
+        let Ok(table) = self.lua.globals().get::<Table>("__warnings") else {
+            return Vec::new();
+        };
+        let count = table.raw_len();
+        if count <= self.reported_warnings {
+            return Vec::new();
+        }
+        let items = self
+            .warnings()
+            .into_iter()
+            .skip(self.reported_warnings)
+            .collect();
+        self.reported_warnings = count;
+        items
     }
 
     /// Runs the page's callback `n` (a gesture's) with `event`; returns every
@@ -1172,6 +1193,8 @@ mod tests {
         );
 
         let warnings: Vec<String> = page.warnings().into_iter().map(|d| d.message).collect();
+        assert_eq!(page.take_new_warnings().len(), warnings.len());
+        assert!(page.take_new_warnings().is_empty());
         assert!(
             warnings
                 .iter()

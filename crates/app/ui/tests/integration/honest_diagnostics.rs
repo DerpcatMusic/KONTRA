@@ -60,6 +60,7 @@ fn report_tab_renders_copy_and_save_buttons_and_never_hides_script_issues() {
                 missing_files: vec!["Choir_C4.ncw".into()],
                 perf_slots: Vec::new(),
                 active_perf_slot: 0,
+                ..PartHealth::default()
             }),
             ..Part::default()
         }],
@@ -100,8 +101,8 @@ fn report_tab_renders_copy_and_save_buttons_and_never_hides_script_issues() {
         "Report tab must list missing assets:\n{joined}"
     );
     assert!(
-        !joined.contains("Everything loaded as written."),
-        "Report tab must NEVER say 'Everything loaded as written.' when script issues exist:\n{joined}"
+        !joined.contains("No known loading issues detected."),
+        "Report tab must NEVER say 'No known loading issues detected.' when script issues exist:\n{joined}"
     );
 
     let copy_actions = click(&mut ui, &mut app, "report-copy");
@@ -134,18 +135,20 @@ fn report_tab_renders_copy_and_save_buttons_and_never_hides_script_issues() {
                 format_label: "Kontakt NKI".into(),
                 groups: 2,
                 zones_translated: 88,
-                zones_prepared: 88,
+                zones_prepared: 8,
+                zones_dormant: 80,
                 ..PartHealth::default()
             }),
             ..Part::default()
         }],
         ..App::default()
     };
+    assert!(!clean_app.parts[0].has_health_warning());
     clean_app.view.tab = Tab::Report;
     settle(&mut clean_ui, &mut clean_app);
     let clean_joined = render_texts(&mut clean_ui, &mut clean_app).join("\n");
     assert!(
-        clean_joined.contains("Everything loaded as written."),
+        clean_joined.contains("No known loading issues detected."),
         "Clean healthy instrument should show clean status:\n{clean_joined}"
     );
 }

@@ -30,7 +30,7 @@ mod multi;
 mod ncw_codec;
 pub use multi::{
     Multi, OutputStrip, Slot, is_multi, load as multi_load, scripts as multi_scripts,
-    slots as multi,
+    scripts_with_diagnostics as multi_scripts_with_diagnostics, slots as multi,
 };
 pub use ncw_codec::register_codecs;
 #[cfg(test)]

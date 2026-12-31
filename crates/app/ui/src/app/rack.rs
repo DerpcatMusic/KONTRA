@@ -1083,6 +1083,13 @@ fn tabs(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App, n: usize, out: &mut Ve
                         health.zones_prepared, health.zones_translated
                     ));
                 }
+                popup_lines.extend(
+                    health
+                        .runtime_gaps
+                        .iter()
+                        .chain(&health.unsupported_ui)
+                        .cloned(),
+                );
                 for (reason, count) in &health.unprepared_reasons {
                     popup_lines.push(format!("Unprepared ({count}): {reason}"));
                 }

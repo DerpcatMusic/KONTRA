@@ -54,7 +54,9 @@ cargo run -p kontra-plugin --features standalone --bin kontra-standalone
 
 ## Something is wrong?
 
-[Open an issue](https://github.com/DerpcatMusic/KONTRA/issues/new/choose) with the library, what you did and what you heard or saw. Questions and ideas go in [Discussions](https://github.com/DerpcatMusic/KONTRA/discussions).
+Reproduce the problem and leave the instrument loaded. Open **Health** and choose **Copy Report** or **Export…**. Review the report before sharing it. It includes system details, instrument names and asset filenames. KONTRA does not send it automatically.
+
+[Open an issue](https://github.com/DerpcatMusic/KONTRA/issues/new/choose) with the report, the notes or controls you used, what you expected and what you heard or saw. Include the steps even if Health shows no warnings. A script can run successfully and still produce the wrong sound. Questions and ideas go in [Discussions](https://github.com/DerpcatMusic/KONTRA/discussions).
 
 ## How it is built
 

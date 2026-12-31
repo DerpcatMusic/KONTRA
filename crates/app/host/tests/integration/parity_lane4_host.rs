@@ -562,3 +562,315 @@ end on
     );
     assert_eq!(summary.perfview_slots, vec![0]);
 }
+
+#[test]
+fn runtime_evidence_gaps_refresh_during_playback_without_open_view_or_manual_refresh() {
+    let mut inst = ir::Instrument {
+        name: "HiddenGaps".into(),
+        source_path: Some(PathBuf::from("/virtual/HiddenGaps.nki")),
+        ..ir::Instrument::DEFAULT
+    };
+    inst.groups.push(ir::Group {
+        name: "Main".into(),
+        ..ir::Group::DEFAULT
+    });
+    // A known parameter on an absent effect slot legitimately returns zero.
+    // Unknown IDs exercise the unanswered path independently of that fallback.
+    inst.scripts.push(ir::Script {
+        name: "HeadlessScript".into(),
+        slot: 0,
+        dialect: ir::Dialect::Ksp,
+        source: r#"on init
+            declare $x := 0
+            load_performance_view("missing_view.nckp")
+            $x := get_engine_par($ENGINE_PAR_IRC_FREQ_HIGHPASS_ER, 0, 0, -1)
+            $x := get_engine_par(99001, 0, 0, -1)
+        end on
+        on note
+            $x := get_engine_par(99001, 0, 0, -1)
+            set_engine_par(99002, 250000, 0, 1, -1)
+            $x := 1 / 0
+        end on"#
+            .into(),
+        saved: Vec::new(),
+        data: Vec::new(),
+        links: Vec::new(),
+        container: None,
+        player: false,
+        midi_channel: None,
+    });
+
+    let store = Store::new(StoreConfig::DEFAULT).unwrap();
+    let (mut rack, mut audio) = Rack::new(48_000, store, 512);
+    // Interfaces explicitly hidden — no open script view and no manual refresh call.
+    rack.show_interfaces(Interfaces::Hidden);
+    rack.load_ir(0, inst, Some(PathBuf::from("/virtual/HiddenGaps.nki")))
+        .expect("load_ir");
+
+    assert!(
+        rack.perf_slots(0).is_empty(),
+        "the script must have no performance page"
+    );
+
+    // Init-time gaps are immediately visible before any audio block runs.
+    let init_gaps = rack.part_runtime_gaps(0);
+    assert!(
+        !init_gaps
+            .iter()
+            .any(|g| g.contains("$ENGINE_PAR_IRC_FREQ_HIGHPASS_ER")),
+        "{init_gaps:?}"
+    );
+    assert!(
+        init_gaps.iter().any(|g| g.contains("HeadlessScript")
+            && g.contains("LoadPerformanceView")
+            && g.contains("(1×)")),
+        "init unhandled action must be reported: {init_gaps:?}"
+    );
+    assert!(
+        init_gaps
+            .iter()
+            .any(|g| g.contains("unanswered engine parameter")
+                && g.contains("par#99001")
+                && g.contains("group=0, slot=0, generic=-1")
+                && g.contains("(1×)")),
+        "init GetEnginePar miss address must be reported: {init_gaps:?}"
+    );
+
+    // Settle initial Command::Install onto the audio thread.
+    pump_blocks(&mut rack, &mut audio, 2);
+
+    // Deliver NoteOn directly on the audio thread (simulating DAW MIDI input)
+    // with Interfaces::Hidden and WITHOUT calling request_telemetry_refresh.
+    let note_on = Event::NoteOn {
+        note: HostNote {
+            port: 0,
+            channel: 0,
+            key: 60,
+            id: 1,
+            clap: false,
+        },
+        velocity: 1.0,
+        tune: 0.0,
+    };
+    audio.process(512, &[(0, note_on)]);
+    rack.tick();
+    audio.process(512, &[]);
+    rack.tick();
+
+    let live_gaps = rack.part_runtime_gaps(0);
+    assert!(
+        live_gaps
+            .iter()
+            .any(|g| g.contains("par#99001") && g.contains("(2×)")),
+        "playback GetEnginePar miss count must refresh automatically while hidden: {live_gaps:?}"
+    );
+    assert!(
+        live_gaps
+            .iter()
+            .any(|g| g.contains("unanswered engine parameter")
+                && g.contains("par#99002")
+                && g.contains("group=0, slot=1, generic=-1")
+                && g.contains("(1×)")),
+        "playback SetEnginePar miss must refresh automatically while hidden: {live_gaps:?}"
+    );
+    let live_faults = rack.part_runtime_faults(0);
+    assert!(
+        live_faults
+            .iter()
+            .any(|(slot, name, f)| *slot == 0 && name == "HeadlessScript" && f.divide_by_zero == 1),
+        "playback divide_by_zero fault must refresh automatically while hidden: {live_faults:?}"
+    );
+
+    // Subsequent idle blocks must send zero LookFrames while hidden.
+    let looks_after = rack.looks_sent();
+    for _ in 0..8 {
+        audio.process(512, &[]);
+        rack.tick();
+    }
+    assert_eq!(
+        rack.looks_sent(),
+        looks_after,
+        "idle hidden blocks must not poll telemetry"
+    );
+}
+
+#[test]
+fn runtime_faults_and_gaps_preserve_sparse_slot_identity_after_bypassed_and_failed_slots() {
+    let mut inst = ir::Instrument {
+        name: "SparseSlots".into(),
+        source_path: Some(PathBuf::from("/virtual/SparseSlots.nki")),
+        ..ir::Instrument::DEFAULT
+    };
+    inst.groups.push(ir::Group {
+        name: "G0".into(),
+        ..ir::Group::DEFAULT
+    });
+    // Slot 0 bypassed (omitted), Slot 1 compile failure, Slot 2 bypassed (omitted),
+    // Slot 3 compiled runtime script -> VM index 0 must still report source slot 3!
+    inst.scripts.push(ir::Script {
+        name: "BrokenSlot2".into(),
+        slot: 1,
+        dialect: ir::Dialect::Ksp,
+        source: "on init\n  declare $broken := (\nend on".into(),
+        saved: Vec::new(),
+        data: Vec::new(),
+        links: Vec::new(),
+        container: None,
+        player: false,
+        midi_channel: None,
+    });
+    inst.scripts.push(ir::Script {
+        name: "SparseLive".into(),
+        slot: 3,
+        dialect: ir::Dialect::Ksp,
+        source: r#"on init
+            declare $x := 1 / 0
+            load_performance_view("missing.nckp")
+        end on
+        on note
+            $x := 1 / 0
+            $x := get_engine_par(99003, 0, 2, -1)
+        end on"#
+            .into(),
+        saved: Vec::new(),
+        data: Vec::new(),
+        links: Vec::new(),
+        container: None,
+        player: false,
+        midi_channel: None,
+    });
+
+    let store = Store::new(StoreConfig::DEFAULT).unwrap();
+    let (mut rack, mut audio) = Rack::new(48_000, store, 512);
+    rack.show_interfaces(Interfaces::Hidden);
+    rack.load_ir(0, inst, Some(PathBuf::from("/virtual/SparseSlots.nki")))
+        .expect("load_ir");
+
+    let init_faults = rack.part_runtime_faults(0);
+    assert_eq!(init_faults.len(), 1);
+    assert_eq!(
+        init_faults[0].0, 3,
+        "init fault must preserve actual sparse slot 3 after bypassed/failed slots"
+    );
+    assert_eq!(init_faults[0].1, "SparseLive");
+    assert_eq!(init_faults[0].2.divide_by_zero, 1);
+
+    let init_gaps = rack.part_runtime_gaps(0);
+    assert!(
+        init_gaps
+            .iter()
+            .any(|g| g
+                .starts_with("slot 4 (SparseLive): unhandled script action LoadPerformanceView")),
+        "init gap must attribute to 1-based slot 4 (SparseLive): {init_gaps:?}"
+    );
+
+    pump_blocks(&mut rack, &mut audio, 2);
+    audio.process(
+        512,
+        &[(
+            0,
+            Event::NoteOn {
+                note: HostNote {
+                    port: 0,
+                    channel: 0,
+                    key: 60,
+                    id: 1,
+                    clap: false,
+                },
+                velocity: 1.0,
+                tune: 0.0,
+            },
+        )],
+    );
+    pump_blocks(&mut rack, &mut audio, 3);
+
+    let live_faults = rack.part_runtime_faults(0);
+    assert_eq!(live_faults.len(), 1);
+    assert_eq!(
+        live_faults[0].0, 3,
+        "live fault must keep sparse slot 3 after LookFrame refresh"
+    );
+    assert_eq!(live_faults[0].1, "SparseLive");
+    assert_eq!(live_faults[0].2.divide_by_zero, 2);
+
+    let live_gaps = rack.part_runtime_gaps(0);
+    assert!(
+        live_gaps.iter().any(
+            |g| g.starts_with("slot 4 (SparseLive): unanswered engine parameter")
+                && g.contains("par#99003")
+                && g.contains("group=0, slot=2, generic=-1")
+        ),
+        "live gap must keep sparse slot 4 (SparseLive): {live_gaps:?}"
+    );
+
+    // Reload a clean instrument in part 0 -> generation guard prevents stale gaps/faults.
+    let clean = ir::Instrument {
+        name: "CleanReplacement".into(),
+        source_path: Some(PathBuf::from("/virtual/CleanReplacement.nki")),
+        ..ir::Instrument::DEFAULT
+    };
+    rack.load_ir(
+        0,
+        clean,
+        Some(PathBuf::from("/virtual/CleanReplacement.nki")),
+    )
+    .expect("reload clean");
+    pump_blocks(&mut rack, &mut audio, 3);
+    assert!(
+        rack.part_runtime_gaps(0).is_empty(),
+        "stale generation gaps must not leak after reload: {:?}",
+        rack.part_runtime_gaps(0)
+    );
+    assert!(
+        rack.part_runtime_faults(0).is_empty(),
+        "stale generation faults must not leak after reload: {:?}",
+        rack.part_runtime_faults(0)
+    );
+}
+
+#[test]
+fn runtime_gaps_reports_explicit_bounded_overflow() {
+    let mut inst = ir::Instrument {
+        name: "OverflowGaps".into(),
+        source_path: Some(PathBuf::from("/virtual/OverflowGaps.nki")),
+        ..ir::Instrument::DEFAULT
+    };
+    inst.groups.push(ir::Group {
+        name: "G0".into(),
+        ..ir::Group::DEFAULT
+    });
+    inst.scripts.push(ir::Script {
+        name: "OverflowScript".into(),
+        slot: 0,
+        dialect: ir::Dialect::Ksp,
+        source: r#"on init
+            declare $i := 0
+            declare $v := 0
+            while ($i < 70)
+                $v := get_engine_par(99004, 0, $i, -1)
+                inc($i)
+            end while
+        end on"#
+            .into(),
+        saved: Vec::new(),
+        data: Vec::new(),
+        links: Vec::new(),
+        container: None,
+        player: false,
+        midi_channel: None,
+    });
+
+    let store = Store::new(StoreConfig::DEFAULT).unwrap();
+    let (mut rack, _audio) = Rack::new(48_000, store, 512);
+    rack.load_ir(0, inst, Some(PathBuf::from("/virtual/OverflowGaps.nki")))
+        .expect("load_ir");
+
+    let gaps = rack.part_runtime_gaps(0);
+    assert!(
+        gaps.iter().any(
+            |g| g.contains("omitted 6 additional engine parameter gap call(s)")
+                && g.contains("64-entry limit")
+        ),
+        "overflow beyond 64 distinct parameter addresses must be reported explicitly: {gaps:?}"
+    );
+}

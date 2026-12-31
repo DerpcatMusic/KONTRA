@@ -2508,4 +2508,42 @@ mod rt_pool {
             "64-voice parallel SIMD VFx output exceeded 1e-5 vs serial: max_diff={max_diff}"
         );
     }
+
+    #[test]
+    fn runtime_gap_tracking_and_snapshot_fill_allocate_zero_bytes() {
+        use crate::measure_zero_alloc;
+        use kontra_vm::{Action, HostApi, HostCall, Text};
+
+        let store = Store::new(StoreConfig::DEFAULT).expect("store");
+        let plan = Plan::new(Vec::new(), 4);
+        let mut engine = Engine::new(Arc::new(plan), store.client(), 48_000);
+        let mut snap = kontra_engine::RuntimeGapSnapshot::default();
+        let mut cells = [0i64; 8];
+        let mut text_out = Text::EMPTY;
+
+        measure_zero_alloc("runtime_gap_overflow_and_fill", || {
+            for i in 0..(kontra_engine::MAX_RUNTIME_GAP_PARS + 12) {
+                let ints = [95_000 + i as i64, 0, 0, -1];
+                let _ = engine.call(HostCall {
+                    action: Action::GetEnginePar,
+                    context: 0,
+                    ints: &ints,
+                    texts: &[Text::EMPTY; 2],
+                    cells: &mut cells,
+                    text_cells: &mut [],
+                    text_out: &mut text_out,
+                });
+            }
+            snap.clone_from(engine.runtime_gaps());
+        });
+
+        assert_eq!(snap.par_gaps().len(), kontra_engine::MAX_RUNTIME_GAP_PARS);
+        assert_eq!(snap.par_gaps_overflow_calls, 12);
+        assert_eq!(snap.unhandled_actions().len(), 1);
+        assert_eq!(snap.unhandled_actions()[0].action, Action::GetEnginePar);
+        assert_eq!(
+            snap.unhandled_actions()[0].calls as usize,
+            kontra_engine::MAX_RUNTIME_GAP_PARS + 12
+        );
+    }
 }

@@ -521,6 +521,8 @@ pub struct Snapshot {
     stats: Stats,
     readout: Readout,
     report: Arc<Vec<String>>,
+    report_notice: Option<String>,
+    playback: app::PlaybackHealth,
     /// A file a part's script asks the player to pick, by the part's row.
     pick: Option<app::FilePick>,
     /// How many of the editor's edits ([`crate::Shared::request_ui`]) the
@@ -897,7 +899,12 @@ impl Snapshot {
     fn resolve_part_libraries_readonly(extract: &mut RackExtract, browser: &Browser) {
         for (part, need_lookup) in &mut extract.parts {
             if *need_lookup {
-                let found = part.path.as_deref().and_then(|path| browser.find(path));
+                let found = part.path.as_deref().and_then(|path| {
+                    browser.find(path).or_else(|| {
+                        crate::diagnostics_report::multi_parent(path)
+                            .and_then(|parent| browser.find(parent))
+                    })
+                });
                 let library = found.and_then(|(l, _)| browser.catalog.libraries.get(l));
                 part.library = library.map(|l| l.name.clone()).unwrap_or_default();
                 part.preset = found.map(|(_, n)| n);
@@ -957,6 +964,15 @@ impl Snapshot {
             self.readout.peak(&s, extract.rate);
             self.stats = s;
         }
+        self.playback = app::PlaybackHealth {
+            rate: extract.rate,
+            voices_stolen: self.stats.voices_stolen,
+            voices_cut: self.stats.voices_cut,
+            notes_refused: self.stats.notes_refused,
+            events_refused: self.stats.events_refused,
+            missing_frames: self.stats.missing_frames,
+            dropped: self.stats.dropped,
+        };
         self.perf_profiling = extract.perf_profiling;
         self.readout
             .sample_stats(&self.stats, extract.stream_stats, extract.pinned_bytes);
@@ -997,7 +1013,15 @@ impl Snapshot {
         let reported = !report.is_empty();
         if reported {
             let list = Arc::make_mut(&mut self.report);
-            list.extend(report);
+            for message in report {
+                if message.starts_with("Exported diagnostics report to ")
+                    || message.starts_with("Saved diagnostics report to ")
+                {
+                    self.report_notice = Some(message);
+                } else {
+                    list.push(message);
+                }
+            }
             let over = list.len().saturating_sub(REPORT);
             list.drain(..over);
             self.snapshot_seq = self.snapshot_seq.wrapping_add(1).max(1);
@@ -1017,7 +1041,7 @@ impl Snapshot {
         use std::hash::{Hash, Hasher};
 
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        (self.libraries.0, self.parts.len()).hash(&mut h);
+        (self.libraries.0, self.parts.len(), self.playback).hash(&mut h);
         for p in &self.parts {
             (
                 p.slot,
@@ -1458,6 +1482,9 @@ impl Snapshot {
             cache_mb: r.cache_mb,
         };
         app.perf = self.stats.perf;
+        app.playback = self.playback;
+        app.report_notice.clone_from(&self.report_notice);
+        app.rack_notice_count = self.report.len();
         app.report.clear();
         app.report.extend(self.report.iter().cloned());
         app.report.extend(
@@ -4436,6 +4463,176 @@ mod tests {
         assert!(!is_instrument(std::path::Path::new("/a/b.wav")));
     }
 
+    #[cfg(feature = "compat")]
+    #[test]
+    fn report_preserves_source_slots_and_failure_context_once() {
+        use kontra_host::rack::{Rack, Store, StoreConfig, ir};
+        let script = |slot, name: &str, source: &str| ir::Script {
+            name: name.into(),
+            slot,
+            dialect: ir::Dialect::Ksp,
+            source: source.into(),
+            saved: Vec::new(),
+            data: Vec::new(),
+            links: Vec::new(),
+            container: None,
+            player: false,
+            midi_channel: None,
+        };
+        let mut rack = Rack::new(48_000, Store::new(StoreConfig::DEFAULT).unwrap(), 256);
+        let inst = ir::Instrument {
+            name: "Choir".into(),
+            scripts: vec![
+                script(
+                    1,
+                    "Tenors",
+                    "{private library source}\r\n  85 {hidden context}",
+                ),
+                script(
+                    3,
+                    "Controls",
+                    "on init\nmake_perfview\ndeclare ui_knob $a (0,100,1)\ndeclare $zero := 0\ndeclare $x\n$x := 1 / $zero\nend on",
+                ),
+                script(4, "Missing", "on init\ncall not_declared\nend on"),
+                script(
+                    5,
+                    "Mixer",
+                    "on init\nmake_perfview\ndeclare ui_knob $b (0,100,1)\nend on",
+                ),
+            ],
+            ..ir::Instrument::DEFAULT
+        };
+        rack.0.load_ir(2, inst, None).unwrap();
+        let mut snap = Snapshot::default();
+        snap.refresh(
+            &rack.0,
+            &Browser::open(None, None),
+            vec![
+                "Exported diagnostics report to /mnt/private volume/older.txt".into(),
+                "Saved diagnostics report to /home/name/success.txt".into(),
+                "Could not load /run/media/name/Private Drive/Broken.nki: invalid chunk".into(),
+            ],
+        );
+        let mut app = App::default();
+        snap.fill(&mut app, &mut Shown::default(), &Mine::default());
+        let txt = format_diagnostics_report(&app);
+        assert!(txt.contains("[3] Choir"), "{txt}");
+        assert!(txt.contains("PerfView 4 active of [4, 6]"), "{txt}");
+        assert_eq!(
+            app.parts[0].health_summary.as_ref().unwrap().perf_slots,
+            [(0, "Controls".to_owned()), (1, "Mixer".to_owned())]
+        );
+        assert!(txt.contains("Slot 2 (Tenors, KSP): compile error"), "{txt}");
+        assert!(
+            txt.contains("parse failed at line 2, byte column 3"),
+            "{txt}"
+        );
+        assert_eq!(
+            txt.matches("expected a callback or function").count(),
+            1,
+            "{txt}"
+        );
+        assert!(
+            txt.contains("Slot 4 (Controls, KSP): recovered [divide_by_zero=1]"),
+            "{txt}"
+        );
+        assert!(
+            txt.contains("zero divisor at PC") && txt.contains("first event in init"),
+            "{txt}"
+        );
+        assert!(txt.contains("compile failed at line 2"), "{txt}");
+        assert!(txt.contains("Broken.nki: invalid chunk"), "{txt}");
+        assert!(app.report_notice.is_some());
+        for private in [
+            "private library source",
+            "hidden context",
+            "older.txt",
+            "success.txt",
+            "Private Drive",
+        ] {
+            assert!(!txt.contains(private), "{txt}");
+        }
+    }
+
+    /// Feed host MIDI and exercise the same rack → snapshot → editor report path as a user.
+    #[cfg(feature = "compat")]
+    #[test]
+    #[ignore = "requires KONTRA_REPORT_INSTRUMENTS with installed library paths"]
+    fn export_real_instrument_reports() {
+        use kontra_host::rack::{Rack, Store, StoreConfig};
+        let paths = std::env::var_os("KONTRA_REPORT_INSTRUMENTS").expect("instrument paths");
+        for path in std::env::split_paths(&paths) {
+            let (mut rack, mut audio) =
+                Rack::new(48_000, Store::new(StoreConfig::DEFAULT).unwrap(), 256);
+            rack.show_interfaces(kontra_host::view::Interfaces::Shown);
+            rack.load(0, &path).unwrap();
+            let mut peak = 0.0_f32;
+            for i in 0..96 {
+                rack.tick();
+                // The editor's private port bypasses normal MIDI routing only
+                // on the command ring. RackAudio's input listens on port A.
+                let event = match i {
+                    1 => Some((
+                        0,
+                        Event::NoteOn {
+                            note: HostNote {
+                                port: 0,
+                                channel: 0,
+                                key: 60,
+                                id: 1,
+                                clap: false,
+                            },
+                            velocity: 100.0 / 127.0,
+                            tune: 0.0,
+                        },
+                    )),
+                    24 => Some((0, Event::midi1(0xb0, 1, 95))),
+                    72 => Some((
+                        0,
+                        Event::NoteOff(HostPattern {
+                            port: 0,
+                            channel: 0,
+                            key: 60,
+                            id: 1,
+                            clap: false,
+                        }),
+                    )),
+                    _ => None,
+                };
+                audio.process(256, event.as_slice());
+                for value in audio.output(0, 256).iter().flatten() {
+                    assert!(value.is_finite());
+                    peak = peak.max(value.abs());
+                }
+            }
+            println!("MIDI probe key=60 peak={peak}");
+            rack.tick();
+            let mut snap = Snapshot::default();
+            snap.refresh(&rack, &Browser::open(None, None), Vec::new());
+            let mut app = App {
+                build: crate::BUILD,
+                ..App::default()
+            };
+            snap.fill(&mut app, &mut Shown::default(), &Mine::default());
+            let report = format_diagnostics_report(&app);
+            assert!(
+                !app.parts.is_empty() && report.contains("translated"),
+                "{report}"
+            );
+            assert!(!report.contains(path.to_string_lossy().as_ref()));
+            for part in &app.parts {
+                let h = part.health_summary.as_ref().unwrap();
+                assert_eq!(
+                    h.zones_translated,
+                    h.zones_prepared
+                        + h.zones_dormant
+                        + h.unprepared_reasons.iter().map(|(_, n)| *n).sum::<usize>()
+                );
+            }
+            println!("{report}");
+        }
+    }
+
     #[test]
     fn snapshot_wires_part_needs_and_splits_latent_diagnostics() {
         use kontra_host::rack::{Mix, Rack, Store, StoreConfig};
@@ -4544,9 +4741,9 @@ mod tests {
         };
         let txt = format_diagnostics_report(&app);
         assert!(txt.contains("Library scan (2 folders):"), "{txt}");
-        assert!(txt.contains("/mnt/hdd/Kontakt [auto]: can't read: permission denied"));
-        assert!(txt.contains("flatpak override --user --filesystem=/mnt/hdd/Kontakt x"));
-        assert!(txt.contains("~/Libs: 2 libraries found"), "{txt}");
+        assert!(txt.contains("Folder 1 [auto]: can't read: permission denied"));
+        assert!(txt.contains("flatpak override --user --filesystem=<path>/Kontakt x"));
+        assert!(txt.contains("Folder 2: 2 libraries found"), "{txt}");
         assert!(!txt.contains("/home/u/Libs"), "{txt}");
         assert!(txt.contains("Could not read (1):"));
         let none = format_diagnostics_report(&App::default());

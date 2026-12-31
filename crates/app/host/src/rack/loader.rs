@@ -302,6 +302,9 @@ fn read_multi(
 ) -> Result<PreparedMulti, crate::Error> {
     let mut loaded =
         kontra_format_kontakt::multi_load(&resolved, None, &kontra_library::kontakt::candidates())?;
+    loaded
+        .failed
+        .extend(Rack::multi_script_notices(loaded.script_diagnostics));
     if loaded.slots.is_empty() {
         return Err(crate::Error::Multi(loaded.failed.join("; ")));
     }
@@ -580,14 +583,7 @@ fn run_job(job: &mut Job, rate: u32, store: &mut super::Store) -> Outcome {
             #[cfg(feature = "compat")]
             let (multi_engine, multi_notices) = if multi_changed {
                 if let Some(ref mp) = resolved.multi {
-                    let (scripts, mut notices) = match kontra_format_kontakt::multi_scripts(mp) {
-                        Ok(scripts) => (scripts, Vec::new()),
-                        Err(e) => (Vec::new(), vec![format!("multi script: {e}")]),
-                    };
-                    let (engine, mut build_notices) =
-                        Rack::build_multi_engine(rate, store, scripts);
-                    notices.append(&mut build_notices);
-                    (engine, notices)
+                    Rack::read_multi_engine(rate, store, mp)
                 } else {
                     (None, Vec::new())
                 }
@@ -609,12 +605,7 @@ fn run_job(job: &mut Job, rate: u32, store: &mut super::Store) -> Outcome {
         #[cfg(feature = "compat")]
         JobKind::MultiScripts { multi_gen } => {
             let resolved = crate::relink::resolve(&job.libraries, &job.path, &[]);
-            let (scripts, mut notices) = match kontra_format_kontakt::multi_scripts(&resolved) {
-                Ok(scripts) => (scripts, Vec::new()),
-                Err(e) => (Vec::new(), vec![format!("multi script: {e}")]),
-            };
-            let (engine, mut build_notices) = Rack::build_multi_engine(rate, store, scripts);
-            notices.append(&mut build_notices);
+            let (engine, notices) = Rack::read_multi_engine(rate, store, &resolved);
             Outcome::MultiScripts {
                 multi_gen,
                 path: resolved,

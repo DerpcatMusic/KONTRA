@@ -71,9 +71,37 @@ pub fn prepare(
     store: &mut Store,
     open: &Open<'_>,
 ) -> (Plan, Vec<ir::Diagnostic>) {
+    let (plan, diagnostics, _) = prepare_with_summary(instrument, rate, store, open);
+    (plan, diagnostics)
+}
+
+/// Load-time accounting. Purged zones remain addressable and are not failures.
+#[derive(Default)]
+pub struct Preparation {
+    pub dormant: usize,
+    pub missing_samples: usize,
+    /// Each count is a number of mappings, not a number of unique error strings.
+    pub failures: Vec<(String, usize)>,
+}
+
+#[derive(Default)]
+struct SampleFailures {
+    missing: usize,
+    by_index: HashMap<usize, &'static str>,
+}
+
+/// Same conversion as [`prepare`], with per-zone evidence from the actual load decisions.
+pub fn prepare_with_summary(
+    instrument: &ir::Instrument,
+    rate: u32,
+    store: &mut Store,
+    open: &Open<'_>,
+) -> (Plan, Vec<ir::Diagnostic>, Preparation) {
+    let mut failed = SampleFailures::default();
+    let mut losses = std::collections::BTreeMap::new();
     kontra_voice::drain_retired();
     let mut diagnostics = ir::validate(instrument);
-    let loaded = load_samples(instrument, store, open, &mut diagnostics);
+    let loaded = load_samples(instrument, store, open, &mut diagnostics, &mut failed);
     keep_heads(instrument, &loaded);
     let has_osc = instrument.groups.iter().any(|g| {
         !g.purged
@@ -125,6 +153,30 @@ pub fn prepare(
             switch_ids.get(&(*range.start(), *range.end())).copied()
         });
         for (member, z) in group.zones.iter().enumerate() {
+            let mut skipped = |reason: &'static str, sample: Option<usize>| {
+                if group.purged {
+                    return;
+                }
+                let (count, sites) = losses.entry(reason).or_insert_with(|| (0usize, Vec::new()));
+                *count += 1;
+                if sites.len() < 3 {
+                    let mut site = format!(
+                        "group {index} zone {member} keys {}–{} velocity {}–{}",
+                        z.keys.start(),
+                        z.keys.end(),
+                        z.velocities.start(),
+                        z.velocities.end()
+                    );
+                    if let Some(id) = sample {
+                        site.push_str(&format!(" sample {id}"));
+                        if let Some(s) = instrument.samples.get(id) {
+                            let name = s.name.rsplit(['/', '\\']).next().unwrap_or_default();
+                            site.push_str(&format!(" {name} at offset {}", s.offset));
+                        }
+                    }
+                    sites.push(site);
+                }
+            };
             let member = u16::try_from(member).unwrap_or(u16::MAX);
             if let Some((_, tune_semitones)) = osc_info {
                 let name = if group.name.is_empty() {
@@ -146,6 +198,8 @@ pub fn prepare(
                     let mut out = osc_zone((group, group_id, &rules), z, sentinel, tune_semitones);
                     out.member = member;
                     zones.push(out);
+                } else if !group.purged {
+                    skipped("generator backing sample unavailable", None);
                 }
                 continue;
             }
@@ -171,11 +225,14 @@ pub fn prepare(
                     out.sample_rate = rate;
                     out.member = member;
                     zones.push(out);
+                } else if !group.purged {
+                    skipped("generator backing sample unavailable", None);
                 }
                 continue;
             }
             let sample_idx = granular_info.and_then(|(s, _)| s).unwrap_or(z.sample);
             let Some(source) = instrument.samples.get(sample_idx) else {
+                skipped("invalid sample index", Some(sample_idx));
                 continue;
             };
             zone_table.push_saved(saved_zone_desc(
@@ -190,6 +247,14 @@ pub fn prepare(
                 continue;
             }
             let Some(Some(sample)) = loaded.get(sample_idx) else {
+                skipped(
+                    failed
+                        .by_index
+                        .get(&sample_idx)
+                        .copied()
+                        .unwrap_or("sample unavailable during preparation"),
+                    Some(sample_idx),
+                );
                 continue;
             };
             let z_end = if granular_info.is_some() && z.end == 0 {
@@ -251,7 +316,26 @@ pub fn prepare(
     }
     plan.hat_control = instrument.hat_control;
     plan.initial_ccs.clone_from(&instrument.initial_ccs);
-    (plan, diagnostics)
+    let failures = losses
+        .into_iter()
+        .map(|(reason, (count, sites))| {
+            let more = count - sites.len();
+            let mut detail = format!("{reason} — {}", sites.join(" • "));
+            if more > 0 {
+                detail.push_str(&format!(" (+{more} more zones)"));
+            }
+            (detail, count)
+        })
+        .collect();
+    (
+        plan,
+        diagnostics,
+        Preparation {
+            dormant: total_zones - resident_zones,
+            missing_samples: failed.missing,
+            failures,
+        },
+    )
 }
 
 fn build_groups(
@@ -586,7 +670,8 @@ pub fn effects(
     plan.impulses = instrument
         .impulses
         .iter()
-        .map(|i| {
+        .enumerate()
+        .map(|(index, i)| {
             match instrument
                 .samples
                 .get(i.sample)
@@ -595,7 +680,15 @@ pub fn effects(
             {
                 Ok(r) => Some(r),
                 Err(e) => {
-                    diagnostics.push(broken("impulse-open", e));
+                    let name = instrument
+                        .samples
+                        .get(i.sample)
+                        .and_then(|s| s.name.rsplit(['/', '\\']).next())
+                        .unwrap_or("unknown");
+                    diagnostics.push(broken(
+                        "impulse-open",
+                        format!("response {index} sample {} ({name}): {e}", i.sample),
+                    ));
                     None
                 }
             }
@@ -699,7 +792,13 @@ pub fn wake(
             }
             0
         } else {
-            let loaded = load_samples(&instrument, store, open, &mut diagnostics);
+            let loaded = load_samples(
+                &instrument,
+                store,
+                open,
+                &mut diagnostics,
+                &mut SampleFailures::default(),
+            );
             let client = store.client();
             for (member, z) in source.zones.iter().enumerate() {
                 let sample_idx = granular_info.and_then(|(s, _)| s).unwrap_or(z.sample);
@@ -790,7 +889,13 @@ pub fn user_zones(
         ..ir::Instrument::DEFAULT
     };
     let mut diagnostics = Vec::new();
-    let loaded = load_samples(&instrument, store, open, &mut diagnostics);
+    let loaded = load_samples(
+        &instrument,
+        store,
+        open,
+        &mut diagnostics,
+        &mut SampleFailures::default(),
+    );
     let (client, mut out) = (store.client(), plan.clone());
     let [group] = instrument.groups.as_slice() else {
         return None;
@@ -985,6 +1090,7 @@ fn load_samples(
     store: &mut Store,
     open: &Open<'_>,
     diagnostics: &mut Vec<ir::Diagnostic>,
+    failed: &mut SampleFailures,
 ) -> Vec<Option<Arc<Sample>>> {
     let resident_zones: usize = instrument
         .groups
@@ -1080,6 +1186,13 @@ fn load_samples(
         let (source, fmt) = match result {
             Ok(opened) => opened,
             Err(e) => {
+                let reason = if e.kind() == io::ErrorKind::NotFound {
+                    failed.missing += 1;
+                    "sample not found"
+                } else {
+                    "sample-open"
+                };
+                failed.by_index.insert(*index, reason);
                 match instrument.samples.get(*index) {
                     Some(s) if e.kind() == io::ErrorKind::NotFound => {
                         missing
@@ -1161,13 +1274,22 @@ fn load_samples(
                     }
                 }
                 Err(e) => {
-                    let (name, file) = instrument
-                        .samples
-                        .get(index)
-                        .map_or((String::new(), Path::new("")), |s| {
-                            (s.name.clone(), s.file.as_path())
-                        });
-                    if told.insert((file, e.to_string())) {
+                    failed.by_index.insert(index, "sample-load");
+                    let (name, file) =
+                        instrument
+                            .samples
+                            .get(index)
+                            .map_or((String::new(), Path::new("")), |s| {
+                                (
+                                    s.name
+                                        .rsplit(['/', '\\'])
+                                        .next()
+                                        .unwrap_or_default()
+                                        .to_owned(),
+                                    s.file.as_path(),
+                                )
+                            });
+                    if told.insert((file, format!("load {e}"))) {
                         diagnostics.push(broken(
                             "sample-load",
                             format!("{} ({name}) is damaged: {e}", file.display()),
@@ -2176,6 +2298,58 @@ mod tests {
         };
         assert_eq!(default_of(Some(26)), Some(26));
         assert_eq!(default_of(None), Some(24));
+    }
+
+    #[test]
+    fn one_missing_sample_can_drop_several_zones_but_purged_mappings_are_dormant() {
+        let mut store = Store::new(kontra_stream::StoreConfig::DEFAULT).unwrap();
+        let inst = ir::Instrument {
+            samples: vec![ir::Sample {
+                file: "absent.wav".into(),
+                name: "absent.wav".into(),
+                offset: 0,
+                len: None,
+                channels: 1,
+                frames: 48_000,
+                rate: 48_000,
+                keystream: None,
+                raw: None,
+            }],
+            groups: vec![
+                ir::Group {
+                    zones: vec![at(0, 0); 5],
+                    ..ir::Group::DEFAULT
+                },
+                ir::Group {
+                    purged: true,
+                    zones: vec![at(0, 0); 7],
+                    ..ir::Group::DEFAULT
+                },
+                ir::Group {
+                    zones: vec![ir::Zone {
+                        sample: 9,
+                        ..at(0, 0)
+                    }],
+                    ..ir::Group::DEFAULT
+                },
+            ],
+            ..ir::Instrument::DEFAULT
+        };
+        let files = kontra_stream::Files::new(inst.samples.iter().map(|s| s.file.as_path()));
+        let (plan, _, report) = prepare_with_summary(&inst, 48_000, &mut store, &|s| files.open(s));
+        assert!(plan.zones.is_empty());
+        assert_eq!((report.dormant, report.missing_samples), (7, 1));
+        assert_eq!(report.failures.len(), 2);
+        assert!(report.failures.iter().any(|(msg, count)| *count == 5
+            && msg.contains("group 0 zone 0 keys 0–127")
+            && msg.contains("absent.wav")
+            && msg.contains("+2 more")));
+        assert!(
+            report
+                .failures
+                .iter()
+                .any(|(msg, count)| *count == 1 && msg.contains("invalid sample index"))
+        );
     }
 
     #[test]

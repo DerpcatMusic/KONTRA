@@ -89,6 +89,11 @@ pub struct App {
     /// Per-channel stereo peak meters (`Ch 1`..`Ch 16`, `0.0..=1.0`).
     pub channel_levels: [[f64; 2]; kontra_protocol::MIXER_CHANNELS],
     pub report: Vec<String>,
+    /// Local save feedback, never included in support evidence.
+    pub report_notice: Option<String>,
+    /// Session entries before the per-part diagnostics in the report.
+    pub rack_notice_count: usize,
+    pub playback: PlaybackHealth,
     pub report_latent: Vec<String>,
     pub midi_thru: bool,
     /// True when the plugin build/format exposes a real MIDI output port to the host.
@@ -257,6 +262,18 @@ impl Format {
     }
 }
 
+/// Counters already transferred by the rack. No per-block logging.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct PlaybackHealth {
+    pub rate: u32,
+    pub voices_stolen: u64,
+    pub voices_cut: u64,
+    pub notes_refused: u64,
+    pub events_refused: u64,
+    pub missing_frames: u64,
+    pub dropped: u64,
+}
+
 /// Per-slot script compilation or runtime fault status surfaced in the plugin UI
 /// and 1-click compatibility report.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -294,9 +311,9 @@ impl ScriptIssue {
     /// or any non-`"ok"` non-empty status).
     #[must_use]
     pub fn is_problem(&self) -> bool {
-        self.is_compile_error()
-            || self.is_runtime_fault()
-            || (!self.status.is_empty() && !self.status.eq_ignore_ascii_case("ok"))
+        self.status != "recovered"
+            && (self.is_runtime_fault()
+                || (!self.status.is_empty() && !self.status.eq_ignore_ascii_case("ok")))
     }
 }
 
@@ -312,6 +329,9 @@ pub struct PartHealth {
     pub zones_translated: usize,
     /// Total zones successfully prepared for audio playback.
     pub zones_prepared: usize,
+    pub zones_dormant: usize,
+    pub runtime_gaps: Vec<String>,
+    pub unsupported_ui: Vec<String>,
     /// Reasons zones were dropped or unprepared: `(reason, count)`.
     pub unprepared_reasons: Vec<(String, usize)>,
     /// Missing audio samples, convolution IRs, or unresolved UI assets.
@@ -326,7 +346,9 @@ impl PartHealth {
     /// Number of translated zones that were not prepared for playback.
     #[must_use]
     pub fn dropped_zones(&self) -> usize {
-        self.zones_translated.saturating_sub(self.zones_prepared)
+        self.zones_translated
+            .saturating_sub(self.zones_prepared)
+            .saturating_sub(self.zones_dormant)
     }
 
     /// True when this part has dropped/unprepared zones or missing files/assets.
@@ -335,6 +357,8 @@ impl PartHealth {
         self.dropped_zones() > 0
             || !self.unprepared_reasons.is_empty()
             || !self.missing_files.is_empty()
+            || !self.runtime_gaps.is_empty()
+            || !self.unsupported_ui.is_empty()
     }
 }
 
@@ -440,7 +464,7 @@ impl Part {
         let runtime_faults: u64 = self
             .script_issues
             .iter()
-            .filter(|s| s.is_runtime_fault())
+            .filter(|s| s.is_runtime_fault() && s.is_problem())
             .map(|s| s.fault_count.max(1))
             .sum();
         if runtime_faults == 1 {
@@ -449,6 +473,10 @@ impl Part {
             parts.push(format!("{runtime_faults} runtime faults"));
         }
         if let Some(health) = &self.health_summary {
+            let gaps = health.runtime_gaps.len() + health.unsupported_ui.len();
+            if gaps > 0 {
+                parts.push(format!("{gaps} unsupported"));
+            }
             let missing = health.missing_files.len();
             if missing == 1 {
                 parts.push("1 missing asset".to_owned());
@@ -1800,10 +1828,14 @@ fn header(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App, out: &mut Vec<Action
 
     let s = app.stats;
     let ram = if s.ram_mb > 0 { s.ram_mb } else { s.samples_mb };
-    let has_warnings = !app.report.is_empty() || app.parts.iter().any(Part::has_health_warning);
+    // Part diagnostics already contribute via the owning part. Only count
+    // independent rack notices in addition to those parts.
+    let part_warnings = app.parts.iter().filter(|p| p.has_health_warning()).count();
+    let notices = app.rack_notice_count;
+    let has_warnings = part_warnings + notices > 0;
     let health_open = app.view.selection.workspace == Workspace::Health;
     let health_label = if has_warnings {
-        let count = app.report.len() + app.parts.iter().filter(|p| p.has_health_warning()).count();
+        let count = part_warnings + notices;
         format!("{:.0}% · !{count}", s.cpu)
     } else {
         format!("{:.0}% · {}v", s.cpu, s.voices)

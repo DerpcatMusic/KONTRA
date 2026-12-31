@@ -693,12 +693,14 @@ fn rack(
         .map(|(slot, chunk)| {
             let chunk = chunk.as_ref()?;
             let (mut knobs, mut model, mut held) = (Vec::new(), None, Vec::new());
-            let effect = slot_effect(
+            let mut diagnosed = false;
+            let effect = slot_effect_inner(
                 chunk,
                 impulses,
                 &format!("{at} slot {slot}"),
                 notes,
                 (&mut knobs, &mut model, &mut held),
+                &mut diagnosed,
             );
             if let (Some((rack_at, laws)), Ok(slot)) = (laws.as_mut(), u8::try_from(slot)) {
                 (laws.held).extend(held.into_iter().map(|(k, v)| (*rack_at, slot, k, v)));
@@ -751,10 +753,12 @@ fn rack(
             if module == 0x18 && kind == 0 {
                 return None;
             }
-            if matches!(
-                effect.kind,
-                ir::EffectKind::Other | ir::EffectKind::OtherWet
-            ) {
+            if !diagnosed
+                && matches!(
+                    effect.kind,
+                    ir::EffectKind::Other | ir::EffectKind::OtherWet
+                )
+            {
                 // A parallel one whose wet output is 0 plays its dry level
                 // alone in Kontakt too (Areia's empty convolutions).
                 let silent = effect.kind == ir::EffectKind::OtherWet && effect.output <= 0.0;
@@ -905,6 +909,11 @@ struct Slot<'a, 'i> {
     /// the Reverb's room.
     kind_id: Option<i32>,
     bypass: bool,
+    /// True for parallel wet/dry slots whose wet output gain is zero (silent wet path).
+    silent: bool,
+    /// Set by module mappers that already emitted a precise diagnostic for a failed slot
+    /// so `rack()` does not emit a redundant generic `Other`/`OtherWet` fallback diagnostic.
+    diagnosed: bool,
     at: &'a str,
     notes: &'a mut Notes,
     impulses: &'a mut Impulses<'i>,
@@ -957,11 +966,27 @@ fn slot_effect(
     impulses: &mut Impulses,
     at: &str,
     notes: &mut Notes,
+    out: (
+        &mut Vec<crate::script_knobs::SlotKnob>,
+        &mut Option<ir::KnobModel>,
+        &mut Vec<(u32, i32)>,
+    ),
+) -> Option<(ir::Effect, u16, u16, i32)> {
+    let mut diagnosed = false;
+    slot_effect_inner(chunk, impulses, at, notes, out, &mut diagnosed)
+}
+
+fn slot_effect_inner(
+    chunk: &Chunk,
+    impulses: &mut Impulses,
+    at: &str,
+    notes: &mut Notes,
     (knobs, model, held): (
         &mut Vec<crate::script_knobs::SlotKnob>,
         &mut Option<ir::KnobModel>,
         &mut Vec<(u32, i32)>,
     ),
+    diagnosed: &mut bool,
 ) -> Option<(ir::Effect, u16, u16, i32)> {
     let fx = BParFX::try_from(chunk).ok()?;
     let params = fx.params().ok()?;
@@ -973,12 +998,15 @@ fn slot_effect(
         .get(..4)
         .and_then(|b| b.try_into().ok())
         .map(i32::from_le_bytes);
+    let parallel = is_parallel(effect.id, object.version);
     let mut slot = Slot {
         id: effect.id,
         version: object.version,
         public: &public,
         kind_id,
         bypass: params.bypass,
+        silent: parallel && params.output_gain <= 0.0,
+        diagnosed: false,
         at,
         notes,
         impulses,
@@ -997,7 +1025,7 @@ fn slot_effect(
             kind
         }),
     };
-    let parallel = is_parallel(effect.id, object.version);
+    *diagnosed = slot.diagnosed;
     // Legacy 1/2/3-band EQ (Filter 0x18 kinds 22..=24) has no Output control:
     // ANALOG STRINGS stores 0 on one that plays in Kontakt (v2 sampler-kontakt
     // effects/mod.rs, corpus of 12,918 EQ slots). Solid G-EQ (0x44) and other
@@ -1408,9 +1436,20 @@ fn transient_model(s: &mut Slot) -> Option<ir::KnobModel> {
 }
 
 fn convolution(s: &mut Slot) -> Option<ir::EffectKind> {
-    s.impulses
-        .convolution(s.version, s.public, s.at, s.notes)
-        .map(|impulse| ir::EffectKind::Convolution { impulse })
+    let state = if s.bypass {
+        crate::impulse::ConvolutionState::Bypassed
+    } else if s.silent {
+        crate::impulse::ConvolutionState::Silent
+    } else {
+        crate::impulse::ConvolutionState::Active
+    };
+    let impulse = s
+        .impulses
+        .convolution(s.version, s.public, s.at, state, s.notes);
+    if impulse.is_none() {
+        s.diagnosed = true;
+    }
+    impulse.map(|impulse| ir::EffectKind::Convolution { impulse })
 }
 
 /// The room type (i32), then nine floats.
@@ -3375,5 +3414,211 @@ mod tests {
         assert_eq!(diags.len(), 1, "expected exactly 1 diagnostic: {diags:?}");
         assert_eq!(diags[0].impact, ir::Impact::Audible);
         assert!(diags[0].detail.contains("slot 1"), "{diags:?}");
+    }
+
+    fn convolution_public(file_index: i32) -> Vec<u8> {
+        let mut pub_bytes = Vec::new();
+        pub_bytes.extend(1.0f32.to_le_bytes()); // S.Rate
+        pub_bytes.extend(1024i32.to_le_bytes()); // block size
+        for v in [0.0f32, 1.0, 20.0, 20_000.0, 1.0, 20.0, 20_000.0, -1.0] {
+            pub_bytes.extend(v.to_le_bytes());
+        }
+        pub_bytes.extend([0u8, 1, 1, 0, 0]); // flags
+        pub_bytes.extend(0u32.to_le_bytes()); // x curve len
+        pub_bytes.extend(0u32.to_le_bytes()); // db curve len
+        pub_bytes.extend(file_index.to_le_bytes());
+        pub_bytes
+    }
+
+    #[test]
+    fn convolution_failures_report_precise_reasons_without_generic_duplicate() {
+        let dir =
+            std::env::temp_dir().join(format!("kontra-effects-conv-diag-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let nki = dir.join("ConvTest.nki");
+        std::fs::write(&nki, b"").unwrap();
+
+        let files = std::collections::HashMap::from([(
+            0u32,
+            "C:\\Users\\Alice\\IRs\\Hall_Large.wav".to_owned(),
+        )]);
+        let mut resolver = crate::samples::Resolver::new(&nki, None).unwrap();
+        let mut impulses = crate::impulse::Impulses::new(files, &mut resolver, &nki, None, None);
+
+        // Build an 8-slot rack exercising:
+        // slot 0: active missing IR -> Audible `missing impulse response`, NO generic duplicate
+        // slot 1: bypassed missing IR -> Cosmetic `missing impulse response`, NO generic duplicate
+        // slot 2: silent (wet=0) missing IR -> Cosmetic `missing impulse response`, NO generic duplicate
+        // slot 3: active unassigned IR (-1) -> Audible `convolution without impulse response`
+        // slot 4: silent unassigned IR (-1) -> Cosmetic `convolution without impulse response`
+        // slot 5: out-of-range table index -> Audible `missing impulse response table entry`
+        // slot 6: unsupported version -> Audible `convolution parameters unsupported`
+        // slot 7: truncated payload -> Audible `convolution parameters unreadable`
+        let array = BParamArrayBParFX8 {
+            version: 0x51,
+            items: vec![
+                Some(fx_slot(
+                    19,
+                    false,
+                    0.8,
+                    0.4,
+                    0x16,
+                    0x70,
+                    convolution_public(0),
+                )),
+                Some(fx_slot(
+                    19,
+                    true,
+                    0.8,
+                    0.4,
+                    0x16,
+                    0x70,
+                    convolution_public(0),
+                )),
+                Some(fx_slot(
+                    19,
+                    false,
+                    0.0,
+                    0.7,
+                    0x16,
+                    0x70,
+                    convolution_public(0),
+                )),
+                Some(fx_slot(
+                    19,
+                    false,
+                    0.6,
+                    0.5,
+                    0x16,
+                    0x70,
+                    convolution_public(-1),
+                )),
+                Some(fx_slot(
+                    19,
+                    false,
+                    0.0,
+                    1.0,
+                    0x16,
+                    0x70,
+                    convolution_public(-1),
+                )),
+                Some(fx_slot(
+                    19,
+                    false,
+                    0.5,
+                    0.5,
+                    0x16,
+                    0x70,
+                    convolution_public(9),
+                )),
+                Some(fx_slot(19, false, 0.5, 0.5, 0x16, 0x99, vec![0; 16])),
+                Some(fx_slot(19, false, 0.5, 0.5, 0x16, 0x70, vec![0; 8])),
+            ],
+        };
+        let mut notes = Notes::default();
+        let mut slots = Slots::default();
+        let built = rack(
+            &array,
+            "inserts",
+            &mut impulses,
+            &mut notes,
+            Some((ir::RackAt::Inserts, &mut slots)),
+        );
+        // Compatibility behavior preserved: failed convolution slots stay OtherWet with dry/wet gains.
+        assert_eq!(built.len(), 8);
+        let s0 = built[0].as_ref().expect("slot 0 effect");
+        assert_eq!(s0.kind, ir::EffectKind::OtherWet);
+        assert!(!s0.bypass && (s0.output - 0.8).abs() < 1e-6 && (s0.dry - 0.4).abs() < 1e-6);
+        let s1 = built[1].as_ref().expect("slot 1 effect");
+        assert!(s1.bypass && s1.kind == ir::EffectKind::OtherWet);
+        let s2 = built[2].as_ref().expect("slot 2 effect");
+        assert!(!s2.bypass && s2.output == 0.0 && (s2.dry - 0.7).abs() < 1e-6);
+
+        let diags = notes.finish();
+        assert!(
+            !diags
+                .iter()
+                .any(|d| d.feature.contains("effect Convolution")),
+            "generic duplicate Convolution diagnostic must not be emitted: {diags:?}"
+        );
+
+        let has = |impact: ir::Impact, feature: &str, needle: &str| {
+            diags
+                .iter()
+                .any(|d| d.impact == impact && d.feature == feature && d.detail.contains(needle))
+        };
+        // Missing IR: active is Audible, bypassed & silent are Cosmetic; leaf filename only (no local path).
+        assert!(
+            has(
+                ir::Impact::Audible,
+                "missing impulse response",
+                "inserts slot 0: Hall_Large.wav"
+            ),
+            "{diags:?}"
+        );
+        assert!(
+            !diags.iter().any(|d| d.detail.contains("Users")),
+            "raw local path must not leak into impulse diagnostics: {diags:?}"
+        );
+        assert!(
+            has(
+                ir::Impact::Cosmetic,
+                "missing impulse response",
+                "inserts slot 1 (bypassed): Hall_Large.wav"
+            ),
+            "{diags:?}"
+        );
+        assert!(
+            has(
+                ir::Impact::Cosmetic,
+                "missing impulse response",
+                "inserts slot 2 (silent): Hall_Large.wav"
+            ),
+            "{diags:?}"
+        );
+        // Early exits: precise reasons and slots with bypass/silent severity.
+        assert!(
+            has(
+                ir::Impact::Audible,
+                "convolution without impulse response",
+                "inserts slot 3: no impulse response assigned (file index -1)"
+            ),
+            "{diags:?}"
+        );
+        assert!(
+            has(
+                ir::Impact::Cosmetic,
+                "convolution without impulse response",
+                "inserts slot 4 (silent): no impulse response assigned (file index -1)"
+            ),
+            "{diags:?}"
+        );
+        assert!(
+            has(
+                ir::Impact::Audible,
+                "missing impulse response table entry",
+                "inserts slot 5: other-file index 9 not found"
+            ),
+            "{diags:?}"
+        );
+        assert!(
+            has(
+                ir::Impact::Audible,
+                "convolution parameters unsupported",
+                "inserts slot 6: unsupported version 0x99"
+            ),
+            "{diags:?}"
+        );
+        assert!(
+            has(
+                ir::Impact::Audible,
+                "convolution parameters unreadable",
+                "inserts slot 7: v0x70:"
+            ),
+            "{diags:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -8,6 +8,7 @@
 //! Nothing allocates after [`Instance::new`].
 
 mod action;
+pub mod diagnostics;
 mod execute;
 mod fuse;
 mod host;
@@ -266,6 +267,8 @@ pub struct Faults {
     pub no_coroutine: u64,
     /// Ill-formed bytecode (a front-end bug): the callback ended.
     pub bad_code: u64,
+    /// Entry of the first callback with an observed VM event. Survives waits and nested calls.
+    pub first_callback_entry: Option<u32>,
     /// The first index out of range: the array's first cell, whether it
     /// holds texts, and the index, for diagnostics.
     pub first_out_of_range: Option<(u32, bool, i32)>,
@@ -367,6 +370,7 @@ struct Coroutine {
     busy: bool,
     generation: u16,
     pc: u32,
+    entry: u32,
     context: u64,
     /// Value stack: value `k` of `sp` in slot `k + 1` (see `execute`).
     stack: Box<[i64]>,
@@ -423,6 +427,7 @@ impl Instance {
                 busy: false,
                 generation: 0,
                 pc: 0,
+                entry: 0,
                 context: 0,
                 stack: vec![0; stack + 1].into(),
                 sp: 0,
@@ -514,6 +519,7 @@ impl Instance {
             .enumerate()
             .find(|(_, c)| !c.busy)
         else {
+            self.faults.first_callback_entry.get_or_insert(entry);
             self.faults.no_coroutine += 1;
             return None;
         };
@@ -524,6 +530,7 @@ impl Instance {
         co.busy = true;
         co.generation = co.generation.wrapping_add(1);
         co.pc = entry;
+        co.entry = entry;
         co.context = context;
         co.sp = 0;
         co.texts.clear();

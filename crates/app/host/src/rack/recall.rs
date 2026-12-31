@@ -476,6 +476,12 @@ impl Rack {
                 vars: old.script.vars,
                 loaded,
                 slots: old.script.slots,
+                symbols: old.script.symbols,
+                statuses: old.script.statuses,
+                load_summary: old.script.load_summary,
+                missing_files: old.script.missing_files,
+                #[cfg(feature = "compat")]
+                resources: old.script.resources,
                 ..ScriptState::default()
             },
             ..old

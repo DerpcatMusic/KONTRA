@@ -55,6 +55,7 @@ pub(crate) fn execute(
     macro_rules! trap_bad_code {
         () => {{
             cold_path();
+            faults.first_callback_entry.get_or_insert(c.entry);
             faults.bad_code += 1;
             leave!(Step::Done);
         }};
@@ -62,6 +63,7 @@ pub(crate) fn execute(
     macro_rules! trap_overflow {
         () => {{
             cold_path();
+            faults.first_callback_entry.get_or_insert(c.entry);
             faults.stack_overflow += 1;
             leave!(Step::Done);
         }};
@@ -157,7 +159,7 @@ pub(crate) fn execute(
             match element($base, $len, i) {
                 Some(at) => push!(cells.get(at).copied().unwrap_or(0)),
                 None => {
-                    record_oob(faults, $fault_pc, $base, false, i);
+                    record_oob(faults, c.entry, $fault_pc, $base, false, i);
                     push!(0);
                 }
             }
@@ -168,7 +170,7 @@ pub(crate) fn execute(
             let (i, v): (i32, i64) = ($idx, $val);
             match element($base, $len, i).and_then(|at| cells.get_mut(at)) {
                 Some(cell) => *cell = v,
-                None => record_oob(faults, $fault_pc, $base, false, i),
+                None => record_oob(faults, c.entry, $fault_pc, $base, false, i),
             }
         }};
     }
@@ -203,9 +205,11 @@ pub(crate) fn execute(
                     };
                 }
                 if loop_count >= LOOP_LIMIT {
+                    faults.first_callback_entry.get_or_insert(c.entry);
                     faults.loop_limits += 1;
                     pc = exit;
                 } else if stuck {
+                    faults.first_callback_entry.get_or_insert(c.entry);
                     faults.loop_limits += 1;
                     loop_count = 0;
                     pc = exit;
@@ -263,7 +267,7 @@ pub(crate) fn execute(
                 tos = match element(base, len, i) {
                     Some(at) => cells.get(at).copied().unwrap_or(0),
                     None => {
-                        record_oob(faults, pc - 1, base, false, i);
+                        record_oob(faults, c.entry, pc - 1, base, false, i);
                         0
                     }
                 };
@@ -300,7 +304,7 @@ pub(crate) fn execute(
                 match element(base, len, i) {
                     Some(at) => push_text!(texts.get(at).copied().unwrap_or(Text::EMPTY)),
                     None => {
-                        record_oob(faults, pc - 1, base, true, i);
+                        record_oob(faults, c.entry, pc - 1, base, true, i);
                         push_text!(Text::EMPTY);
                     }
                 }
@@ -310,7 +314,7 @@ pub(crate) fn execute(
                 let i = pop_int!();
                 match element(base, len, i).and_then(|at| texts.get_mut(at)) {
                     Some(cell) => *cell = t,
-                    None => record_oob(faults, pc - 1, base, true, i),
+                    None => record_oob(faults, c.entry, pc - 1, base, true, i),
                 }
             }
             Op::TFromInt => {
@@ -328,6 +332,7 @@ pub(crate) fn execute(
                 let mut a = pop_text!();
                 if !a.push(b.as_str()) {
                     cold_path();
+                    faults.first_callback_entry.get_or_insert(c.entry);
                     faults.texts_cut += 1;
                 }
                 push_text!(a);
@@ -352,7 +357,7 @@ pub(crate) fn execute(
                 let a = tos as i32;
                 let v = match op {
                     Op::IDiv | Op::IMod if b == 0 => {
-                        record_div_zero(faults, pc - 1);
+                        record_div_zero(faults, c.entry, pc - 1);
                         0
                     }
                     Op::IDiv => a.wrapping_div(b),
@@ -465,7 +470,7 @@ pub(crate) fn execute(
                 tos = match element(base, len, idx) {
                     Some(at) => cells.get(at).copied().unwrap_or(0),
                     None => {
-                        record_oob(faults, pc + 1, base, false, idx);
+                        record_oob(faults, c.entry, pc + 1, base, false, idx);
                         0
                     }
                 };
@@ -658,7 +663,8 @@ fn compare(cmp: Cmp, o: std::cmp::Ordering) -> bool {
 
 #[cold]
 #[inline(never)]
-fn record_oob(faults: &mut Faults, pc: u32, base: u32, text: bool, index: i32) {
+fn record_oob(faults: &mut Faults, entry: u32, pc: u32, base: u32, text: bool, index: i32) {
+    faults.first_callback_entry.get_or_insert(entry);
     faults.out_of_range += 1;
     faults.first_out_of_range_pc.get_or_insert(pc);
     faults.first_out_of_range.get_or_insert((base, text, index));
@@ -666,7 +672,8 @@ fn record_oob(faults: &mut Faults, pc: u32, base: u32, text: bool, index: i32) {
 
 #[cold]
 #[inline(never)]
-fn record_div_zero(faults: &mut Faults, pc: u32) {
+fn record_div_zero(faults: &mut Faults, entry: u32, pc: u32) {
+    faults.first_callback_entry.get_or_insert(entry);
     faults.divide_by_zero += 1;
     faults.first_divide_by_zero.get_or_insert(pc);
 }

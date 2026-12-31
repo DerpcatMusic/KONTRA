@@ -84,6 +84,9 @@ pub use kontra_racks::rack::Rack as EffectRack;
 pub use kontra_script_ui::{ControlLook, Key, KeyRange, MenuItem, Page};
 pub use kontra_script_ui::{ENTRY, FIRST_FONT};
 pub use kontra_time::SampleTime;
+pub use kontra_vm::diagnostics::{
+    MAX_RUNTIME_GAP_ACTIONS, MAX_RUNTIME_GAP_PARS, ParGapKind, RuntimeGapSnapshot,
+};
 pub use kontra_vm::{
     Action, Faults, Foreign, Op, PageGeom, Program, Text, Vm, WidgetGeom, WidgetLook,
 };
@@ -168,6 +171,8 @@ pub struct Stats {
     /// Script callbacks started, and waits resumed.
     pub script_starts: u64,
     pub script_resumes: u64,
+    /// Failed callback starts can change VM faults without running any instructions.
+    pub script_start_failures: u64,
     /// Script loop turns run, a measure of the work a script did.
     pub script_turns: u64,
     /// Controllers (and aftertouch) a script kept from the instrument, and
@@ -390,12 +395,7 @@ pub struct Engine {
     /// The editor's answers to picks (`PickFile`): slot, async id, and the
     /// file name, none when cancelled; until the script reads them.
     picked: Vec<(u8, i32, Option<kontra_vm::Text>)>,
-    /// Calls per action the engine does not implement yet, by action id.
-    unhandled: Box<[u32]>,
-    /// The engine-parameter addresses behind those calls (par, group, slot,
-    /// generic) and their counts; fixed size, the first ones seen.
-    unanswered_pars: Box<[([i32; 4], u32)]>,
-    called: Box<[u32]>,
+    diagnostics: kontra_vm::diagnostics::HostDiagnostics,
     memo: modulators::Memo,
     evaluation: voice_gain::Evaluation,
     /// The instrument's level, pan and tune (a script's group -1); level and
@@ -1078,9 +1078,7 @@ impl Engine {
             midi: midi_object::Object::new(),
             files: Vec::with_capacity(script_files::FILES),
             picked: Vec::with_capacity(script_files::FILES),
-            unhandled: vec![0; kontra_vm::Action::all().len()].into(),
-            unanswered_pars: vec![([0; 4], 0); 64].into(),
-            called: vec![0; kontra_vm::Action::all().len()].into(),
+            diagnostics: Default::default(),
             memo: Default::default(),
             evaluation: Default::default(),
             ui,

@@ -49,10 +49,10 @@ fn compile_plain<'a>(
     conditions: &[&str],
     view: &[(&'a str, ControlKind, &'a [i32])],
 ) -> Result<Script, Error> {
-    let mut tokens = lex::lex(source)?;
+    let mut tokens = lex::lex(source).map_err(|e| e.at_stage("lex"))?;
     let mut set = conditions.iter().map(|&c| c.to_owned()).collect();
-    lex::preprocess(&mut tokens, &mut set)?;
-    let items = parse::parse(&tokens)?;
+    lex::preprocess(&mut tokens, &mut set).map_err(|e| e.at_stage("preprocess"))?;
+    let items = parse::parse(&tokens).map_err(|e| e.at_stage("parse"))?;
     let views = tokens.iter().any(
         |t| matches!(t.tok, lex::Tok::Word(w) if w.eq_ignore_ascii_case("load_performance_view")),
     );
@@ -254,6 +254,8 @@ impl Span {
 /// A compile error at a source span.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Error {
+    /// First failing step in the front end.
+    pub stage: &'static str,
     pub span: Span,
     pub message: String,
 }
@@ -261,12 +263,18 @@ pub struct Error {
 impl Error {
     fn new(span: Span, message: impl Into<String>) -> Self {
         Self {
+            stage: "compile",
             span,
             message: message.into(),
         }
     }
 
-    /// 1-based line and column of the error in `source`.
+    fn at_stage(mut self, stage: &'static str) -> Self {
+        self.stage = stage;
+        self
+    }
+
+    /// 1-based line and byte column of the error in `source`.
     #[must_use]
     pub fn line_column(&self, source: &str) -> (usize, usize) {
         let before = source.get(..self.span.start as usize).unwrap_or(source);

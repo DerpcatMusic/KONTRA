@@ -203,6 +203,9 @@ impl Engine {
                 #[cfg(feature = "trace")]
                 self.trace_callback(slot, running, false);
                 self.step_script_with_bridge(slot, &mut vm, co, Due::at(self.now), bridge);
+            } else {
+                self.stats.script_start_failures =
+                    self.stats.script_start_failures.saturating_add(1);
             }
             self.put_vm(slot, vm);
         }

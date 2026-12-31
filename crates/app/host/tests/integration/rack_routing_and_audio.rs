@@ -949,6 +949,7 @@ mod rack {
         // snapshots pick their sample group in `on persistence_changed`).
         unpurged_plays(Unpurged::ByControl);
         unpurged_plays(Unpurged::AtLoad);
+        unpurged_plays(Unpurged::Missing);
     }
 
     /// When the script un-purges the purged group.
@@ -956,6 +957,7 @@ mod rack {
     enum Unpurged {
         ByControl,
         AtLoad,
+        Missing,
     }
 
     fn unpurged_plays(when: Unpurged) {
@@ -1004,8 +1006,31 @@ mod rack {
             player: false,
             midi_channel: None,
         }];
+        if when == Unpurged::Missing {
+            std::fs::remove_file(dir.join("b.wav")).unwrap();
+        }
         let (mut rack, mut audio) = rack();
         rack.load_ir(0, instrument, Some(sfz)).unwrap();
+        if when == Unpurged::Missing {
+            for _ in 0..8 {
+                audio.process(BLOCK, &[]);
+                rack.tick();
+            }
+            let diags = &rack.parts()[0].as_ref().unwrap().diagnostics;
+            assert!(
+                diags
+                    .iter()
+                    .any(|d| d.feature == "group reload"
+                        && d.detail.contains("group 1 prepared 0/1")),
+                "{diags:?}"
+            );
+            assert!(
+                diags.iter().any(|d| d.detail.contains("b.wav")),
+                "{diags:?}"
+            );
+            std::fs::remove_dir_all(&dir).unwrap();
+            return;
+        }
         let loudest = |audio: &mut RackAudio, key: u8| {
             // The sample's 0.1 s tail of the last note, gone.
             for _ in 0..400 {

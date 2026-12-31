@@ -30,12 +30,6 @@ pub use kontra_plan::edit::{
     VoiceEffectObservation,
 };
 
-fn ranked_desc<K: Copy>(items: impl Iterator<Item = (K, u32)>) -> Vec<(K, u32)> {
-    let mut out: Vec<_> = items.filter(|&(_, n)| n > 0).collect();
-    out.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
-    out
-}
-
 impl Engine {
     #[must_use]
     pub fn pgs_budget(&self) -> crate::PgsBudget {
@@ -116,31 +110,26 @@ impl Engine {
 
     #[must_use]
     pub fn unhandled_actions(&self) -> Vec<(Action, u32)> {
-        ranked_desc(
-            Action::all()
-                .iter()
-                .copied()
-                .zip(self.unhandled.iter().copied()),
-        )
+        self.diagnostics.unhandled_actions()
     }
 
     #[must_use]
     pub fn unanswered_pars(&self) -> Vec<([i32; 4], u32)> {
-        ranked_desc(self.unanswered_pars.iter().copied())
+        self.runtime_gaps().unanswered_pars()
+    }
+
+    #[must_use]
+    pub fn runtime_gaps(&self) -> &crate::RuntimeGapSnapshot {
+        self.diagnostics.snapshot()
     }
 
     #[must_use]
     pub fn action_calls(&self) -> Vec<(Action, u32)> {
-        ranked_desc(
-            Action::all()
-                .iter()
-                .copied()
-                .zip(self.called.iter().copied()),
-        )
+        self.diagnostics.action_calls()
     }
 
     pub fn answers(&mut self, action: Action) -> bool {
-        let before = self.unhandled.get(usize::from(action.id())).copied();
+        let before = self.diagnostics.unhandled_count(action);
         let (mut cells, mut text_out) = ([0i64; 64], Text::EMPTY);
         self.call(HostCall {
             action,
@@ -151,7 +140,7 @@ impl Engine {
             text_cells: &mut [],
             text_out: &mut text_out,
         });
-        self.unhandled.get(usize::from(action.id())).copied() == before
+        self.diagnostics.unhandled_count(action) == before
     }
 
     #[must_use]
@@ -160,6 +149,16 @@ impl Engine {
             .iter()
             .flatten()
             .map(kontra_vm::Vm::faults)
+            .collect()
+    }
+
+    /// Fault counters indexed by compiled runtime script slot, preserving slot
+    /// indices even when an earlier slot has no active VM.
+    #[must_use]
+    pub fn script_slot_faults(&self) -> Vec<Option<kontra_vm::Faults>> {
+        self.vms
+            .iter()
+            .map(|vm| vm.as_ref().map(kontra_vm::Vm::faults))
             .collect()
     }
 
@@ -396,5 +395,192 @@ impl Engine {
             add("bus", owner, &bus.rack);
         }
         out
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::indexing_slicing)]
+mod runtime_gap_tests {
+    use std::sync::Arc;
+
+    use kontra_stream::{Store, StoreConfig};
+    use kontra_vm::{Action, HostApi, HostCall, Text};
+
+    use crate::{
+        Callbacks, Controls, Engine, EnginePar, EnginePars, Group, MAX_RUNTIME_GAP_ACTIONS,
+        MAX_RUNTIME_GAP_PARS, ParGapKind, Plan, Program, RuntimeGapSnapshot, ScriptPlan, ir,
+    };
+
+    fn empty_script_plan(module_pars: EnginePars) -> ScriptPlan {
+        ScriptPlan {
+            program: Program::default(),
+            callbacks: Callbacks::default(),
+            coroutines: 4,
+            data: Vec::new(),
+            text_data: Vec::new(),
+            source_folder: None,
+            library_folder: None,
+            rc_folder: None,
+            factory_folder: None,
+            restore: Vec::new(),
+            restore_texts: Vec::new(),
+            controls: Controls::default(),
+            module_pars,
+            view: None,
+            reverb_laws: ir::ReverbControls::from_fn(|_| ir::Law::Linear { lo: 0.0, hi: 1.0 }),
+            reverb_networks: Vec::new(),
+            lfo_units: Vec::new(),
+            warp_modes: Vec::new(),
+            mod_kinds: Vec::new(),
+            knobs: Vec::new(),
+            foreign: None,
+            files: None,
+            arrays: Vec::new(),
+            hears_own_releases: false,
+            held_release_ends_children: false,
+            links: Vec::new(),
+            midi_channel: None,
+        }
+    }
+
+    fn call_action(engine: &mut Engine, action: Action, ints: &[i64]) {
+        let mut cells = [0i64; 8];
+        let mut text_out = Text::EMPTY;
+        let _ = engine.call(HostCall {
+            action,
+            context: 0,
+            ints,
+            texts: &[Text::EMPTY; 2],
+            cells: &mut cells,
+            text_cells: &mut [],
+            text_out: &mut text_out,
+        });
+    }
+
+    #[test]
+    fn get_par_miss_records_unanswered_address_and_distinguishes_held_only() {
+        let store = Store::new(StoreConfig::DEFAULT).expect("store");
+        let mut plan = Plan::new(Vec::new(), 4);
+        let held_key = ir::held_key("test_held_par");
+        let mut group = Group::standard();
+        group.held.push((-1, held_key, 0));
+        plan.groups.push(group);
+
+        let pars = EnginePars {
+            first: 7001,
+            by_id: vec![Some(EnginePar::GroupHeld {
+                key: held_key,
+                set: ir::HeldSet::Keep,
+            })]
+            .into(),
+            readouts: Box::default(),
+            owners: Box::default(),
+            accepts: Box::default(),
+        };
+        plan.scripts.push(empty_script_plan(pars));
+
+        let mut engine = Engine::new(Arc::new(plan), store.client(), 48_000);
+
+        // Unanswered GetEnginePar miss must record both action and parameter address.
+        call_action(&mut engine, Action::GetEnginePar, &[99_001, 0, 1, -1]);
+        call_action(&mut engine, Action::GetEnginePar, &[99_001, 0, 1, -1]);
+
+        // HeldOnly SetEnginePar succeeds for readback (not an unhandled action)
+        // and is classified separately as ParGapKind::HeldOnly.
+        call_action(
+            &mut engine,
+            Action::SetEnginePar,
+            &[7001, 500_000, 0, -1, -1],
+        );
+
+        let snap = engine.runtime_gaps();
+        assert_eq!(snap.unhandled_actions().len(), 1);
+        assert_eq!(snap.unhandled_actions()[0].action, Action::GetEnginePar);
+        assert_eq!(snap.unhandled_actions()[0].calls, 2);
+
+        assert_eq!(snap.par_gaps().len(), 2);
+        let unanswered = snap
+            .par_gaps()
+            .iter()
+            .find(|g| g.address == [99_001, 0, 1, -1])
+            .expect("GetEnginePar miss address recorded");
+        assert_eq!(unanswered.kind, ParGapKind::Unanswered);
+        assert_eq!(unanswered.calls, 2);
+
+        let held = snap
+            .par_gaps()
+            .iter()
+            .find(|g| g.address == [7001, 0, -1, -1])
+            .expect("HeldOnly parameter address recorded");
+        assert_eq!(held.kind, ParGapKind::HeldOnly);
+        assert_eq!(held.calls, 1);
+
+        assert!(engine.unanswered_pars().contains(&([99_001, 0, 1, -1], 2)));
+        assert_eq!(engine.runtime_gaps().par_calls, 3);
+    }
+
+    #[test]
+    fn bounded_overflow_tracks_omitted_actions_and_par_calls_explicitly() {
+        let store = Store::new(StoreConfig::DEFAULT).expect("store");
+        let plan = Plan::new(Vec::new(), 4);
+        let mut engine = Engine::new(Arc::new(plan), store.client(), 48_000);
+
+        let total_actions = MAX_RUNTIME_GAP_ACTIONS + 5;
+        // Parameter misses below also count as GetEnginePar. Include it in
+        // the retained set regardless of the action table's declaration order.
+        let actions = std::iter::once(Action::GetEnginePar).chain(
+            Action::all()
+                .iter()
+                .copied()
+                .filter(|a| *a != Action::GetEnginePar),
+        );
+        for (i, action) in actions.take(total_actions).enumerate() {
+            let calls = if i < MAX_RUNTIME_GAP_ACTIONS { 1 } else { 2 };
+            for _ in 0..calls {
+                engine.count_unhandled(action);
+            }
+        }
+
+        let total_pars = MAX_RUNTIME_GAP_PARS + 7;
+        for i in 0..total_pars {
+            call_action(
+                &mut engine,
+                Action::GetEnginePar,
+                &[80_000 + i as i64, 0, 0, -1],
+            );
+        }
+
+        let mut snap = RuntimeGapSnapshot::default();
+        snap.clone_from(engine.runtime_gaps());
+
+        assert_eq!(snap.unhandled_actions().len(), MAX_RUNTIME_GAP_ACTIONS);
+        assert_eq!(snap.unhandled_actions_omitted_kinds, 5);
+        assert_eq!(snap.unhandled_actions_omitted_calls, 10);
+
+        assert_eq!(snap.par_gaps().len(), MAX_RUNTIME_GAP_PARS);
+        assert_eq!(snap.par_gaps_overflow_calls, 7);
+        assert_eq!(engine.runtime_gaps().par_calls, total_pars as u64);
+    }
+
+    #[test]
+    fn script_slot_faults_preserves_slot_indices_across_vacant_vm_slots() {
+        let store = Store::new(StoreConfig::DEFAULT).expect("store");
+        let mut plan = Plan::new(Vec::new(), 4);
+        plan.scripts.push(empty_script_plan(EnginePars::default()));
+        plan.scripts.push(empty_script_plan(EnginePars::default()));
+        let plan = Arc::new(plan);
+        let mut engine = Engine::new(Arc::clone(&plan), store.client(), 48_000);
+
+        let mut swap_plan = Arc::clone(&plan);
+        let mut empty_vm = None;
+        assert!(engine.swap_script(0, &mut swap_plan, &mut empty_vm));
+
+        let by_slot = engine.script_slot_faults();
+        assert_eq!(by_slot.len(), 2);
+        assert!(by_slot[0].is_none(), "vacated slot 0 must remain None");
+        assert!(
+            by_slot[1].is_some(),
+            "slot 1 must keep index 1 instead of shifting to 0"
+        );
     }
 }

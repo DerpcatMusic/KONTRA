@@ -753,6 +753,31 @@ impl View {
         Self::build(0, Shown::Direct(Box::new(tree)), None)
     }
 
+    #[must_use]
+    pub(crate) fn is_direct(&self) -> bool {
+        matches!(self.shown, Shown::Direct(_))
+    }
+
+    /// Returns a borrowed [`LookFrame`] (e.g. after a hidden-UI telemetry-only
+    /// snapshot) to its owning slot without diffing or mutating the UI tree.
+    pub(crate) fn return_frame(&mut self, mut frame: Box<LookFrame>) {
+        frame.telemetry_only = false;
+        if frame.slot == self.slot {
+            if self.frame.is_none() {
+                self.frame = Some(frame);
+            }
+            return;
+        }
+        if let Some(alt) = self
+            .alt_slots
+            .iter_mut()
+            .find(|s| u8::try_from(s.slot).ok() == Some(frame.slot))
+            && alt.frame.is_none()
+        {
+            alt.frame = Some(frame);
+        }
+    }
+
     fn build(slot: u8, shown: Shown, frame: Option<Box<LookFrame>>) -> Self {
         Self {
             slot,
@@ -1626,6 +1651,10 @@ pub struct LookFrame {
     pub(crate) generation: u64,
     pub(crate) applied_seq: u64,
     pub(crate) ui_epoch: u64,
+    pub(crate) telemetry_epoch: u64,
+    pub(crate) telemetry_only: bool,
+    /// A headless frame has no UI buffers. Never recycle it as a view frame.
+    pub(crate) faults_only: bool,
     slot: u8,
     looks: Box<[Look]>,
     cells: Box<[CellRead<Option<i64>>]>,
@@ -1651,6 +1680,7 @@ pub struct LookFrame {
     pub(crate) native_ui_generation: u32,
     pub(crate) native_ui_request: Text,
     pub(crate) script_faults: Box<[Option<Faults>]>,
+    pub(crate) runtime_gaps: kontra_engine::RuntimeGapSnapshot,
     state: Filled,
 }
 
@@ -1673,6 +1703,9 @@ impl LookFrame {
             generation: 0,
             applied_seq: 0,
             ui_epoch: 0,
+            telemetry_epoch: 0,
+            telemetry_only: false,
+            faults_only: false,
             slot,
             looks: Box::default(),
             cells: Box::default(),
@@ -1698,6 +1731,7 @@ impl LookFrame {
             native_ui_generation: 0,
             native_ui_request: Text::EMPTY,
             script_faults: Box::default(),
+            runtime_gaps: kontra_engine::RuntimeGapSnapshot::default(),
             state: Filled::No,
         }
     }
@@ -1713,9 +1747,19 @@ impl LookFrame {
     }
 
     /// Pre-allocated frame for a part with scripts but no UI view, carrying
-    /// only live `script_faults()` back from the audio thread.
+    /// live `script_faults()` and `runtime_gaps()` back from the audio thread.
     pub(crate) fn faults_only(script_count: usize) -> Box<Self> {
-        Self::for_komplete_ui(0, script_count)
+        let mut frame = Self::for_komplete_ui(0, script_count);
+        frame.telemetry_only = true;
+        frame.faults_only = true;
+        frame
+    }
+
+    /// Control-thread helper to grow `script_faults` storage after hot-adding a script slot.
+    pub(crate) fn ensure_script_slots(&mut self, script_count: usize) {
+        if self.script_faults.len() != script_count {
+            self.script_faults = vec![None; script_count].into_boxed_slice();
+        }
     }
 
     /// Whether the last [`Self::fill`] completed without overflowing any buffer.
@@ -1919,6 +1963,17 @@ impl LookFrame {
 
     /// Copies the reads out of `engine`; on the audio thread, in place.
     pub(crate) fn fill(&mut self, engine: &Engine) {
+        for (i, dst) in self.script_faults.iter_mut().enumerate() {
+            *dst = u8::try_from(i)
+                .ok()
+                .and_then(|s| engine.vm(s))
+                .map(kontra_engine::Vm::faults);
+        }
+        self.runtime_gaps.clone_from(engine.runtime_gaps());
+        if self.telemetry_only {
+            self.state = Filled::Whole;
+            return;
+        }
         let mut whole = true;
         for l in &mut *self.looks {
             let Some(c) = engine.control_look(l.id.0, l.id.1) else {
@@ -1961,12 +2016,6 @@ impl LookFrame {
         self.komplete_ui_request = Text::from_str_cut(engine.komplete_ui_request().unwrap_or("")).0;
         self.native_ui_generation = engine.native_ui_generation();
         self.native_ui_request = Text::from_str_cut(engine.native_ui_request().unwrap_or("")).0;
-        for (i, dst) in self.script_faults.iter_mut().enumerate() {
-            *dst = u8::try_from(i)
-                .ok()
-                .and_then(|s| engine.vm(s))
-                .map(kontra_engine::Vm::faults);
-        }
         let (lua_rev, lua_geom_rev, lua_page_rev) =
             vm.map_or((0, 0, 0), kontra_engine::Vm::ui_revisions);
         let mut geom_changed = false;
@@ -2117,13 +2166,22 @@ impl LookFrame {
                 keys
             },
             script_faults: self.script_faults.clone(),
+            runtime_gaps: self.runtime_gaps.clone(),
+            telemetry_epoch: 0,
+            telemetry_only: false,
+            faults_only: false,
             state: Filled::No,
             ..*self
         })
     }
 
     pub(crate) fn unfilled(&mut self) {
-        (self.applied_seq, self.ui_epoch, self.state) = (0, 0, Filled::No);
+        (
+            self.applied_seq,
+            self.ui_epoch,
+            self.telemetry_epoch,
+            self.state,
+        ) = (0, 0, 0, Filled::No);
     }
 
     #[cfg(feature = "compat")]

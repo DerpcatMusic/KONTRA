@@ -125,7 +125,7 @@ fn run_events(
     let diagnostics: Vec<_> = loaded
         .diagnostics
         .iter()
-        .map(|d| json!({"impact":format!("{:?}",d.impact), "feature":d.feature, "detail":d.detail}))
+        .map(|d| json!({"impact":format!("{:?}",d.impact), "feature":d.feature, "kind":format!("{:?}", d.kind()), "detail":d.detail}))
         .collect();
     let plan = Arc::new(loaded.plan);
     let zone_samples: Vec<_> = plan

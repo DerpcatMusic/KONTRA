@@ -973,13 +973,13 @@ impl Rack {
     /// head-reading job instead of one-by-one roundtrips.
     fn unpurges(&mut self) {
         for (part, generation, requests) in drain_by_part(&self.channels.unpurges, |u| u) {
-            let Some((base_plan, part_name)) = self.parts.get(part).and_then(|slot| {
+            let Some(base_plan) = self.parts.get(part).and_then(|slot| {
                 let p = slot.as_ref()?;
                 let plan = p
                     .plan
                     .as_ref()
                     .filter(|_| p.script.generation == generation)?;
-                Some((Arc::clone(plan), p.name.clone()))
+                Some(Arc::clone(plan))
             }) else {
                 continue;
             };
@@ -1042,6 +1042,14 @@ impl Rack {
                             })
                             .cloned();
                         if try_wake.is_none() {
+                            new_diags.push(ir::Diagnostic {
+                                impact: ir::Impact::Broken,
+                                feature: "group reload".into(),
+                                detail: format!(
+                                    "group {} has no retained source for reloading",
+                                    u.group
+                                ),
+                            });
                             failed_now.push(u);
                             continue;
                         }
@@ -1068,29 +1076,35 @@ impl Rack {
                     }
                     // Strip any in-place evicted sentinel zones for this group before waking.
                     current_clean.zones.retain(|z| z.group != u.group);
-                    let expect_zones = !d_src.source.zones.is_empty();
-                    if let Some((grown, diagnostics, _)) =
+                    let expected = d_src.source.zones.len();
+                    let wake =
                         kontra_prepare::wake(&current_clean, u.group, &mut self.store, &|s| {
                             files.open(s)
-                        })
+                        });
+                    let grown = wake.map(|(grown, diagnostics, _)| {
+                        new_diags.extend(diagnostics.into_iter().map(|mut d| {
+                            d.detail = format!("reload group {} — {}", u.group, d.detail);
+                            d
+                        }));
+                        grown
+                    });
+                    let ready = grown.as_ref().map_or(0, |plan| {
+                        plan.zones.iter().filter(|z| z.group == u.group).count()
+                    });
+                    if ready < expected || grown.is_none() {
+                        new_diags.push(ir::Diagnostic {
+                            impact: ir::Impact::Broken,
+                            feature: "group reload".into(),
+                            detail: format!(
+                                "group {} prepared {ready}/{expected} requested zones",
+                                u.group
+                            ),
+                        });
+                    }
+                    if let Some(grown) = grown
                         && !group_has_evicted_zones(&grown, u.group)
-                        && (!expect_zones || grown.zones.iter().any(|z| z.group == u.group))
+                        && (expected == 0 || ready > 0)
                     {
-                        self.notices.extend(
-                            diagnostics
-                                .iter()
-                                .filter(|d| d.impact != ir::Impact::Latent)
-                                .map(|d| {
-                                    format!(
-                                        "part {} ({}): {}: {}",
-                                        part + 1,
-                                        part_name,
-                                        d.feature,
-                                        d.detail
-                                    )
-                                }),
-                        );
-                        new_diags.extend(diagnostics);
                         grown_plan = Some(grown);
                         woken_groups.push(u.group);
                         pending_woken.push(u);
@@ -1103,7 +1117,11 @@ impl Rack {
             }
 
             if let Some(Some(p)) = self.parts.get_mut(part) {
-                p.diagnostics.extend(new_diags);
+                for d in new_diags {
+                    if !p.diagnostics.contains(&d) {
+                        p.diagnostics.push(d);
+                    }
+                }
                 // A group that loads changes what the part saves: read it again
                 // once the load lands (the script that asked has already run).
                 p.script.capture_needed = true;
@@ -1127,7 +1145,17 @@ impl Rack {
                                         unpurges: pending_woken,
                                     });
                                 });
-                            if spawn.is_err() {
+                            if let Err(e) = spawn {
+                                if let Some(Some(p)) = self.parts.get_mut(part) {
+                                    p.diagnostics.push(ir::Diagnostic {
+                                        impact: ir::Impact::Broken,
+                                        feature: "group reload".into(),
+                                        detail: format!(
+                                            "cannot start sample preload worker for {} groups: {e}",
+                                            fallback.len()
+                                        ),
+                                    });
+                                }
                                 failed_now.extend(fallback);
                             }
                         } else {

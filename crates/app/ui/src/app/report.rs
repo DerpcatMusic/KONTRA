@@ -242,6 +242,14 @@ fn format_script_status_line(issue: &ScriptIssue) -> (String, TextTone) {
             )
         };
         (msg, TextTone::Danger)
+    } else if issue.status == "recovered" {
+        (
+            format!(
+                "Slot {slot_num} ({name}, {dialect}) · continued after {} events — {}",
+                issue.fault_count, issue.detail
+            ),
+            TextTone::Secondary,
+        )
     } else if issue.is_runtime_fault() {
         let count = issue.fault_count.max(1);
         let noun = if count == 1 {
@@ -314,7 +322,12 @@ fn part_health_card(t: &morf_kit::Tokens, idx: usize, part: &Part) -> El {
         }
         meta_chunks.push(format!("{} groups", h.groups));
         dropped_zones = h.dropped_zones();
-        if dropped_zones > 0 {
+        if h.zones_dormant > 0 {
+            meta_chunks.push(format!(
+                "{} ready · {} dormant · {dropped_zones} failed",
+                h.zones_prepared, h.zones_dormant
+            ));
+        } else if dropped_zones > 0 {
             meta_chunks.push(format!(
                 "{} / {} zones ({dropped_zones} dropped)",
                 h.zones_prepared, h.zones_translated
@@ -352,6 +365,13 @@ fn part_health_card(t: &morf_kit::Tokens, idx: usize, part: &Part) -> El {
     );
 
     if let Some(h) = &part.health_summary {
+        for gap in h.runtime_gaps.iter().chain(&h.unsupported_ui) {
+            rows.push(
+                ui::text(t, gap.clone(), TextSize::Caption, TextTone::Warning)
+                    .wrap_text()
+                    .w(Len::Pct(100.)),
+            );
+        }
         for (reason, count) in &h.unprepared_reasons {
             rows.push(
                 ui::text(
@@ -455,7 +475,7 @@ fn parts_health_view(t: &morf_kit::Tokens, parts: &[Part]) -> Option<El> {
     let summary = if issues_count > 0 {
         format!("{} loaded · {} with issues", parts.len(), issues_count)
     } else {
-        format!("{} loaded · all OK", parts.len())
+        format!("{} loaded · no warnings", parts.len())
     };
     let head = ui::head(
         t,
@@ -653,10 +673,10 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
                 TextTone::Warning,
             )
         } else if app.report_latent.is_empty() {
-            ("Everything loaded as written.", TextTone::Secondary)
+            ("No known loading issues detected.", TextTone::Secondary)
         } else {
             (
-                "Everything loaded as written. Enable Developer to inspect latent details.",
+                "No known loading issues detected. Enable Developer to inspect latent details.",
                 TextTone::Secondary,
             )
         };
@@ -772,6 +792,13 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     )
     .shrink(0);
     let mut sections = vec![profiler_view(&t, &app.perf, app.stats.voices), toolbar];
+    if let Some(notice) = &app.report_notice {
+        sections.push(
+            ui::text(&t, notice.clone(), TextSize::Caption, TextTone::Secondary)
+                .wrap_text()
+                .w(Len::Pct(100.)),
+        );
+    }
     if let Some(bar) = scope_bar {
         sections.push(bar);
     }

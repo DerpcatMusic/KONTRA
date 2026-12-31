@@ -612,7 +612,7 @@ mod tests {
         assert!(noted(3, 3).is_empty());
         assert_eq!(
             noted(5, 3),
-            ["snapshot group effects without a group: 2× (first: 3)"]
+            ["snapshot group effects without a group: 2× (examples: 3; 4)"]
         );
         assert_eq!(
             noted(2, 3),

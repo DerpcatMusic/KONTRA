@@ -408,52 +408,49 @@ pub(crate) fn instrument(
     let (links, host_links) = crate::links::links(&program.0.private_data);
     for (slot, script) in program.scripts().into_iter().enumerate() {
         let script = script.and_then(|s| s.params()).map_err(decode("script"))?;
-        let linked = if !script.bypass {
-            script
-                .textfile_name
-                .as_deref()
-                .filter(|n| !n.is_empty())
-                .and_then(|file| {
-                    let res = resources.get_or_insert_with(|| {
-                        Resources::open_preferring(path, preferred_container.as_deref())
-                    });
-                    read_linked_script(file, res)
-                })
-        } else {
-            None
-        };
-        match select_script_source(script.text, linked) {
-            _ if script.bypass => {}
-            Some(text) if !text.trim().is_empty() => {
-                let mut data =
-                    data_files(&text, path, preferred_container.as_deref(), &mut resources);
-                if let Some(wp) = &program_wallpaper {
-                    data.push(("program.wallpaper".into(), wp.as_bytes().to_vec()));
-                }
-                out.scripts.push(ir::Script {
-                    name: script.description.unwrap_or_default(),
-                    slot,
-                    dialect: ir::Dialect::Ksp,
-                    data,
-                    source: text,
-                    saved: crate::snapshot::over(
-                        script.persistent,
-                        saved.get(slot).map_or(&[], Vec::as_slice),
-                    ),
-                    links: (links.iter())
-                        .filter(|(s, _)| usize::from(*s) == slot)
-                        .map(|&(_, l)| l)
-                        .collect(),
-                    container: None,
-                    player: false,
-                    midi_channel: None,
-                });
+        if script.bypass {
+            continue;
+        }
+        let linked_name = script
+            .textfile_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty());
+        let linked_outcome = linked_name.map(|file| {
+            let res = resources.get_or_insert_with(|| {
+                Resources::open_preferring(path, preferred_container.as_deref())
+            });
+            read_linked_script(file, res)
+        });
+        if let Some(text) = resolve_script_source(
+            slot,
+            script.description.as_deref(),
+            script.text,
+            linked_name.zip(linked_outcome),
+            &mut notes,
+        ) {
+            let mut data = data_files(&text, path, preferred_container.as_deref(), &mut resources);
+            if let Some(wp) = &program_wallpaper {
+                data.push(("program.wallpaper".into(), wp.as_bytes().to_vec()));
             }
-            _ => {
-                if let Some(file) = script.textfile_name.filter(|n| !n.is_empty()) {
-                    notes.add(ir::Impact::Broken, "linked script file", file);
-                }
-            }
+            out.scripts.push(ir::Script {
+                name: script.description.unwrap_or_default(),
+                slot,
+                dialect: ir::Dialect::Ksp,
+                data,
+                source: text,
+                saved: crate::snapshot::over(
+                    script.persistent,
+                    saved.get(slot).map_or(&[], Vec::as_slice),
+                ),
+                links: (links.iter())
+                    .filter(|(s, _)| usize::from(*s) == slot)
+                    .map(|&(_, l)| l)
+                    .collect(),
+                container: None,
+                player: false,
+                midi_channel: None,
+            });
         }
     }
     for why in resources.iter().flat_map(|r| &r.unreadable) {
@@ -651,6 +648,22 @@ pub(crate) fn instrument(
             continue;
         }
         let id = u32::try_from(z.filename_id).unwrap_or(u32::MAX);
+        let group_idx = group as usize;
+        if group_idx >= out.groups.len() {
+            notes.add(
+                ir::Impact::Broken,
+                "zone skipped (invalid group)",
+                zone_rejection_detail(
+                    group,
+                    None,
+                    Some(out.groups.len()),
+                    zone_id,
+                    &z,
+                    table.get(&id).map(String::as_str),
+                ),
+            );
+            continue;
+        }
         let sample = *sample_of.entry(id).or_insert_with(|| {
             let Some(name) = table.get(&id) else {
                 notes.add(
@@ -697,7 +710,27 @@ pub(crate) fn instrument(
                 }
             }
         });
-        let (Some(sample), Some(g)) = (sample, out.groups.get_mut(group as usize)) else {
+        let Some(sample) = sample else {
+            let group_name = out
+                .groups
+                .get(group_idx)
+                .map(|g| g.name.as_str())
+                .filter(|n| !n.is_empty());
+            notes.add(
+                ir::Impact::Broken,
+                "zone skipped (unresolved sample)",
+                zone_rejection_detail(
+                    group,
+                    group_name,
+                    None,
+                    zone_id,
+                    &z,
+                    table.get(&id).map(String::as_str),
+                ),
+            );
+            continue;
+        };
+        let Some(g) = out.groups.get_mut(group_idx) else {
             continue;
         };
         if let Some(zs) = parsed_slices
@@ -2157,14 +2190,149 @@ pub(crate) fn select_script_source(
     linked.or(inline)
 }
 
-fn read_linked_script(file: &str, res: &mut Resources) -> Option<String> {
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LinkedScript {
+    Loaded(String),
+    Missing,
+    Unreadable(String),
+}
+
+#[cfg(test)]
+impl LinkedScript {
+    pub(crate) fn into_source(self) -> Option<String> {
+        match self {
+            Self::Loaded(text) => Some(text),
+            Self::Missing | Self::Unreadable(_) => None,
+        }
+    }
+}
+
+pub(crate) fn read_linked_script(file: &str, res: &mut Resources) -> LinkedScript {
     let clean = file.replace('\\', "/");
     let clean = clean.trim_start_matches('/');
-    let bytes = res
-        .read(&format!("scripts/{clean}"))
-        .or_else(|| res.read(&format!("scripts/{clean}.txt")))
-        .or_else(|| res.read(clean))?;
-    Some(BParScript::decode_source(bytes))
+    let candidates = [
+        format!("scripts/{clean}"),
+        format!("scripts/{clean}.txt"),
+        clean.to_owned(),
+    ];
+    let mut first_error: Option<String> = None;
+    let mut saw_empty = false;
+    for candidate in &candidates {
+        match res.read_checked(candidate) {
+            Ok(Some(bytes)) => {
+                let text = BParScript::decode_source(bytes);
+                if text.trim().is_empty() {
+                    saw_empty = true;
+                    continue;
+                }
+                return LinkedScript::Loaded(text);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                first_error.get_or_insert(err);
+            }
+        }
+    }
+    if let Some(err) = first_error {
+        return LinkedScript::Unreadable(err);
+    }
+    if saw_empty {
+        return LinkedScript::Unreadable("empty script file".into());
+    }
+    if !res.unreadable.is_empty() {
+        return LinkedScript::Unreadable("resource archive unreadable".into());
+    }
+    LinkedScript::Missing
+}
+
+fn leaf_name(raw: &str) -> &str {
+    raw.rsplit(['/', '\\', '|'])
+        .find(|part| !part.is_empty())
+        .unwrap_or(raw)
+}
+
+fn sanitize_linked_script_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let norm = trimmed.replace(['\\', '|'], "/");
+    let has_drive = norm.as_bytes().get(1) == Some(&b':')
+        && norm.as_bytes().first().is_some_and(u8::is_ascii_alphabetic);
+    if norm.starts_with('/') || has_drive || norm.contains("..") {
+        return leaf_name(&norm).to_owned();
+    }
+    norm.trim_start_matches('/').to_owned()
+}
+
+fn script_slot_detail(
+    slot: usize,
+    description: Option<&str>,
+    file: &str,
+    reason: Option<&str>,
+) -> String {
+    let name = description.map(str::trim).filter(|s| !s.is_empty());
+    let file = sanitize_linked_script_name(file);
+    match (name, reason) {
+        (Some(name), Some(reason)) => format!("slot {slot} ({name}): {file} ({reason})"),
+        (Some(name), None) => format!("slot {slot} ({name}): {file}"),
+        (None, Some(reason)) => format!("slot {slot}: {file} ({reason})"),
+        (None, None) => format!("slot {slot}: {file}"),
+    }
+}
+
+/// Slots in exported messages are one-based, including empty and bypassed slots.
+pub(crate) fn resolve_script_source(
+    slot: usize,
+    description: Option<&str>,
+    inline: Option<String>,
+    linked: Option<(&str, LinkedScript)>,
+    notes: &mut Notes,
+) -> Option<String> {
+    let Some((file, outcome)) = linked else {
+        return select_script_source(inline, None);
+    };
+    if let LinkedScript::Loaded(text) = outcome {
+        return select_script_source(inline, Some(text));
+    }
+    if let Some(text) = select_script_source(inline, None) {
+        return Some(text);
+    }
+    let slot = slot + 1;
+    match outcome {
+        LinkedScript::Missing => notes.add(
+            ir::Impact::Broken,
+            "script linked file missing",
+            script_slot_detail(slot, description, file, None),
+        ),
+        LinkedScript::Unreadable(reason) => notes.add(
+            ir::Impact::Broken,
+            "script linked file unreadable",
+            script_slot_detail(slot, description, file, Some(&reason)),
+        ),
+        LinkedScript::Loaded(_) => {}
+    }
+    None
+}
+
+fn zone_rejection_detail(
+    group: u32,
+    group_name: Option<&str>,
+    group_count: Option<usize>,
+    zone_id: u32,
+    z: &ni_file::kontakt::objects::ZoneParams,
+    file: Option<&str>,
+) -> String {
+    use std::fmt::Write;
+    let mut out = match (group_name, group_count) {
+        (Some(name), _) if !name.is_empty() => format!("group {group} ({name})"),
+        (_, Some(count)) => format!("group {group} (of {count})"),
+        _ => format!("group {group}"),
+    };
+    let _ = write!(out, " zone {zone_id} keys {}..={}", z.low_key, z.high_key);
+    if let Some(name) = file.map(leaf_name).filter(|s| !s.is_empty()) {
+        let _ = write!(out, " file {name}");
+    } else {
+        let _ = write!(out, " filename_id {}", z.filename_id);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -2268,7 +2436,7 @@ mod tests {
                 (
                     ir::Impact::Audible,
                     "empty loop".into(),
-                    "2× (first: 10+0)".into()
+                    "2× (examples: 10+0; -5+20)".into()
                 ),
                 (
                     ir::Impact::Audible,
@@ -2896,23 +3064,270 @@ end on
 
         let inline = Some("on init\n  message(\"old inline\")\nend on\n".to_owned());
         let mut res = crate::Resources::open_preferring(&nki, None);
-        let linked = super::read_linked_script("main", &mut res);
+        let linked = super::read_linked_script("main", &mut res).into_source();
         let chosen = super::select_script_source(inline.clone(), linked).unwrap();
         assert!(chosen.contains("new file"));
 
         // Single-line linked file falls back to inline text.
         std::fs::write(&linked_path, "{ stub }").unwrap();
         let mut res = crate::Resources::open_preferring(&nki, None);
-        let linked = super::read_linked_script("main", &mut res);
+        let linked = super::read_linked_script("main", &mut res).into_source();
         let chosen = super::select_script_source(inline.clone(), linked).unwrap();
         assert!(chosen.contains("old inline"));
 
         // Missing linked file falls back to inline text.
         std::fs::remove_file(&linked_path).unwrap();
         let mut res = crate::Resources::open_preferring(&nki, None);
-        let linked = super::read_linked_script("main", &mut res);
+        let linked = super::read_linked_script("main", &mut res).into_source();
         let chosen = super::select_script_source(inline, linked).unwrap();
         assert!(chosen.contains("old inline"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn script_slot_chunk(
+        text: Option<&str>,
+        bypass: bool,
+        description: Option<&str>,
+        textfile_name: Option<&str>,
+    ) -> ni_file::kontakt::Chunk {
+        let mut pub_data = Vec::new();
+        match text {
+            Some(s) => {
+                pub_data.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                pub_data.extend_from_slice(s.as_bytes());
+            }
+            None => pub_data.extend_from_slice(&(-1i32).to_le_bytes()),
+        }
+        pub_data.extend_from_slice(&[0, 0, u8::from(bypass)]);
+        pub_data.extend_from_slice(&0u32.to_le_bytes()); // password_hash len
+        match description {
+            Some(s) => {
+                pub_data.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                pub_data.extend_from_slice(s.as_bytes());
+            }
+            None => pub_data.extend_from_slice(&(-1i32).to_le_bytes()),
+        }
+        match textfile_name {
+            Some(s) => {
+                pub_data.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                pub_data.extend_from_slice(s.as_bytes());
+            }
+            None => pub_data.extend_from_slice(&(-1i32).to_le_bytes()),
+        }
+        pub_data.extend_from_slice(&0u32.to_le_bytes()); // persistent count
+
+        let mut data = vec![0]; // unstructured StructuredObject
+        data.extend_from_slice(&0x60u16.to_le_bytes());
+        data.extend_from_slice(&pub_data);
+        ni_file::kontakt::Chunk {
+            id: super::SCRIPT,
+            data,
+        }
+    }
+
+    #[test]
+    fn rejected_zones_count_per_mapping_for_unresolved_sample_and_bad_group() {
+        let dir = std::env::temp_dir().join(format!(
+            "kontra-translate-zone-reject-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let nki = dir.join("Zones.nki");
+        std::fs::write(&nki, b"").unwrap();
+
+        // 1 group ("Strings"), 4 zones with the same missing sample (cached filename_id 0)
+        // plus 2 zones targeting invalid group index 4 (out of 1 group).
+        let xml = r#"<?xml version="1.0"?>
+<K2_Container index="0" type="single_program" version="0.50"><Programs>
+<K2_Program index="0" name="ZoneDiag" version="0.80">
+<Parameters/><Scripts/><Polyphony/><ProgramInsertFX/><ProgramSendFX/>
+<Groups>
+<K2_Group index="0" name="Strings" version="0.90">
+<Parameters/><GroupStart/><PlaybackMode version="1.0"><V name="type" value="sampler"/></PlaybackMode>
+<GroupInsertFX/><IntModulators/><ExtModulators/>
+</K2_Group>
+</Groups>
+<Zones>
+<K2_Zone index="0" groupIdx="0" version="0.92"><Parameters><V name="lowKey" value="36"/><V name="highKey" value="47"/><V name="rootKey" value="36"/></Parameters><Loops/><Sample><V name="file_ex2" value="@bbd007SamplesF00000015000Str_C2_Long.wav"/><V name="numChannels" value="2"/><V name="numFrames" value="1000"/></Sample><ZLEs/></K2_Zone>
+<K2_Zone index="1" groupIdx="0" version="0.92"><Parameters><V name="lowKey" value="48"/><V name="highKey" value="59"/><V name="rootKey" value="48"/></Parameters><Loops/><Sample><V name="file_ex2" value="@bbd007SamplesF00000015000Str_C2_Long.wav"/><V name="numChannels" value="2"/><V name="numFrames" value="1000"/></Sample><ZLEs/></K2_Zone>
+<K2_Zone index="2" groupIdx="0" version="0.92"><Parameters><V name="lowKey" value="60"/><V name="highKey" value="71"/><V name="rootKey" value="60"/></Parameters><Loops/><Sample><V name="file_ex2" value="@bbd007SamplesF00000015000Str_C2_Long.wav"/><V name="numChannels" value="2"/><V name="numFrames" value="1000"/></Sample><ZLEs/></K2_Zone>
+<K2_Zone index="3" groupIdx="0" version="0.92"><Parameters><V name="lowKey" value="72"/><V name="highKey" value="83"/><V name="rootKey" value="72"/></Parameters><Loops/><Sample><V name="file_ex2" value="@bbd007SamplesF00000015000Str_C2_Long.wav"/><V name="numChannels" value="2"/><V name="numFrames" value="1000"/></Sample><ZLEs/></K2_Zone>
+<K2_Zone index="4" groupIdx="4" version="0.92"><Parameters><V name="lowKey" value="84"/><V name="highKey" value="95"/><V name="rootKey" value="84"/></Parameters><Loops/><Sample><V name="file_ex2" value="@bbd007SamplesF00000015000Str_C2_Long.wav"/><V name="numChannels" value="2"/><V name="numFrames" value="1000"/></Sample><ZLEs/></K2_Zone>
+<K2_Zone index="5" groupIdx="4" version="0.92"><Parameters><V name="lowKey" value="96"/><V name="highKey" value="107"/><V name="rootKey" value="96"/></Parameters><Loops/><Sample><V name="file_ex2" value="@bbd007SamplesF00000015000Str_C2_Long.wav"/><V name="numChannels" value="2"/><V name="numFrames" value="1000"/></Sample><ZLEs/></K2_Zone>
+</Zones>
+</K2_Program></Programs></K2_Container>"#;
+        let bytes = crate::legacy_xml::chunk_stream(xml).expect("xml chunks");
+        let chunks =
+            ni_file::kontakt::KontaktChunks::read(std::io::Cursor::new(bytes)).expect("chunks");
+        let inst = super::instrument(&nki, &chunks, None, &[], None, None).expect("instrument");
+        assert!(inst.groups[0].zones.is_empty());
+
+        let unresolved = inst
+            .diagnostics
+            .iter()
+            .find(|d| d.feature == "zone skipped (unresolved sample)")
+            .expect("unresolved sample zone diagnostic");
+        assert_eq!(unresolved.impact, ir::Impact::Broken);
+        assert!(
+            unresolved.detail.starts_with("4× (examples: "),
+            "all 4 zones sharing cached filename_id must be counted: {}",
+            unresolved.detail
+        );
+        assert!(
+            unresolved
+                .detail
+                .contains("group 0 (Strings) zone 0 keys 36..=47 file Str_C2_Long.wav"),
+            "{}",
+            unresolved.detail
+        );
+        assert!(
+            unresolved.detail.contains("+1 more)"),
+            "bounded to 3 examples with omission count: {}",
+            unresolved.detail
+        );
+
+        let bad_group = inst
+            .diagnostics
+            .iter()
+            .find(|d| d.feature == "zone skipped (invalid group)")
+            .expect("invalid group zone diagnostic");
+        assert_eq!(bad_group.impact, ir::Impact::Broken);
+        assert!(
+            bad_group.detail.starts_with("2× (examples: "),
+            "{}",
+            bad_group.detail
+        );
+        assert!(
+            bad_group
+                .detail
+                .contains("group 4 (of 1) zone 4 keys 84..=95 file Str_C2_Long.wav"),
+            "{}",
+            bad_group.detail
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn linked_script_diagnostics_distinguish_missing_unreadable_and_ignore_empty_bypassed() {
+        let dir = std::env::temp_dir().join(format!(
+            "kontra-translate-script-diag-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Resources/scripts")).unwrap();
+        // Empty linked script file -> unreadable ("empty script file").
+        std::fs::write(dir.join("Resources/scripts/blank.txt"), "   \n").unwrap();
+        let nki = dir.join("Scripts.nki");
+        std::fs::write(&nki, b"").unwrap();
+
+        let base_xml = r#"<?xml version="1.0"?>
+<K2_Container index="0" type="single_program" version="0.50"><Programs>
+<K2_Program index="0" name="ScriptDiag" version="0.80">
+<Parameters/><Scripts/><Polyphony/><ProgramInsertFX/><ProgramSendFX/>
+<Groups>
+<K2_Group index="0" name="Main" version="0.90">
+<Parameters/><GroupStart/><PlaybackMode version="1.0"><V name="type" value="sampler"/></PlaybackMode>
+<GroupInsertFX/><IntModulators/><ExtModulators/>
+</K2_Group>
+</Groups>
+<Zones/>
+</K2_Program></Programs></K2_Container>"#;
+        let bytes = crate::legacy_xml::chunk_stream(base_xml).expect("xml chunks");
+        let mut chunks =
+            ni_file::kontakt::KontaktChunks::read(std::io::Cursor::new(bytes)).expect("chunks");
+
+        // Replace program children to include 5 script slots:
+        // slot 0: missing linked file, no inline source -> Broken `script linked file missing`
+        // slot 1: unreadable (empty) linked file, no inline source -> Broken `script linked file unreadable`
+        // slot 2: missing linked file WITH usable inline fallback -> loads inline, NO diagnostic
+        // slot 3: bypassed slot with missing linked file -> NO diagnostic
+        // slot 4: empty slot (no inline, whitespace linked name) -> NO diagnostic
+        let prog_chunk = chunks
+            .0
+            .iter_mut()
+            .find(|c| c.id == 0x28)
+            .expect("program chunk");
+        let mut prog = ni_file::kontakt::StructuredObject::try_from(&*prog_chunk).expect("prog");
+        prog.children.retain(|c| c.id != super::SCRIPT);
+        prog.children.extend([
+            script_slot_chunk(
+                None,
+                false,
+                Some("Engine"),
+                Some("/secret/local/missing.ksp"),
+            ),
+            script_slot_chunk(None, false, Some("EmptyFile"), Some("blank")),
+            script_slot_chunk(
+                Some("on init\n  message(\"SECRET_INLINE_BODY\")\nend on"),
+                false,
+                Some("Fallback"),
+                Some("absent_with_inline.ksp"),
+            ),
+            script_slot_chunk(None, true, Some("Bypassed"), Some("bypassed_missing.ksp")),
+            script_slot_chunk(Some("   "), false, None, Some("   ")),
+        ]);
+        let mut encoded = Vec::new();
+        encoded.push(1);
+        encoded.extend_from_slice(&prog.version.to_le_bytes());
+        encoded.extend_from_slice(&(prog.private_data.len() as u32).to_le_bytes());
+        encoded.extend_from_slice(&prog.private_data);
+        encoded.extend_from_slice(&(prog.public_data.len() as u32).to_le_bytes());
+        encoded.extend_from_slice(&prog.public_data);
+        let mut children_bytes = Vec::new();
+        for child in &prog.children {
+            child.write(&mut children_bytes).unwrap();
+        }
+        encoded.extend_from_slice(&(children_bytes.len() as u32).to_le_bytes());
+        encoded.extend_from_slice(&children_bytes);
+        prog_chunk.data = encoded;
+
+        let inst = super::instrument(&nki, &chunks, None, &[], None, None).expect("instrument");
+        assert_eq!(inst.scripts.len(), 1);
+        assert_eq!(inst.scripts[0].slot, 2);
+
+        let missing = inst
+            .diagnostics
+            .iter()
+            .find(|d| d.feature == "script linked file missing")
+            .expect("missing linked script diagnostic");
+        assert_eq!(missing.impact, ir::Impact::Broken);
+        assert_eq!(missing.detail, "1× (first: slot 1 (Engine): missing.ksp)");
+        assert!(
+            !missing.detail.contains("/secret/local/"),
+            "raw local path must not leak: {}",
+            missing.detail
+        );
+
+        let unreadable = inst
+            .diagnostics
+            .iter()
+            .find(|d| d.feature == "script linked file unreadable")
+            .expect("unreadable linked script diagnostic");
+        assert_eq!(unreadable.impact, ir::Impact::Broken);
+        assert_eq!(
+            unreadable.detail,
+            "1× (first: slot 2 (EmptyFile): blank (empty script file))"
+        );
+
+        // No raw script text and no false errors for slots 2, 3, 4.
+        for d in &inst.diagnostics {
+            assert!(!d.detail.contains("SECRET_INLINE_BODY"), "{d:?}");
+            assert!(!d.detail.contains("absent_with_inline"), "{d:?}");
+            assert!(!d.detail.contains("bypassed_missing"), "{d:?}");
+        }
+
+        // Corrupt `.nkr` archive also classifies an unfound linked script as unreadable.
+        std::fs::remove_file(dir.join("Resources/scripts/blank.txt")).unwrap();
+        std::fs::write(dir.join("Scripts.nkr"), b"not a valid nkr archive").unwrap();
+        let mut res = crate::Resources::open_preferring(&nki, None);
+        assert!(!res.unreadable.is_empty());
+        assert_eq!(
+            super::read_linked_script("from_corrupt_archive", &mut res),
+            super::LinkedScript::Unreadable("resource archive unreadable".into())
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

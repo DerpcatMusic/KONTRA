@@ -1129,11 +1129,31 @@ impl Rack {
             }
         }
         let muted_buses = mixer.muted();
+        let telemetry_seen = self
+            .channels
+            .telemetry_epochs
+            .get(part)
+            .map_or(0, |c| c.load(Ordering::Acquire));
         if let Some(Some(p)) = self.parts.get_mut(part) {
+            let scripts = plan.scripts.len();
             p.plan = Some(Arc::clone(&plan));
             p.sounds = sounds;
             p.mixer = mixer;
             p.script.generation = generation;
+            p.script.telemetry_epoch_seen = telemetry_seen;
+            p.script.telemetry_needed = false;
+            super::sync_runtime_evidence(&mut p.script, &engine);
+            if let Some(view) = p.view.as_mut()
+                && let Some(frame) = view.frame.as_mut()
+            {
+                frame.ensure_script_slots(scripts);
+            } else if scripts > 0 {
+                if let Some(frame) = p.script.faults_frame.as_mut() {
+                    frame.ensure_script_slots(scripts);
+                } else if p.view.as_ref().is_none_or(crate::view::View::is_direct) {
+                    p.script.faults_frame = Some(crate::view::LookFrame::faults_only(scripts));
+                }
+            }
             p.editor_state.edit_frame = Some(initial_frame);
             p.editor_state.edit_spare = Some(spare_frame);
             p.editor_state.edit_epoch_seen = 0;

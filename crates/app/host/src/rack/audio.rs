@@ -33,8 +33,10 @@ struct Playing {
     last_ui_seq: u64,
     last_script_fp: u64,
     last_ui_fp: u64,
+    last_telemetry_fp: u64,
     ui_epoch: u64,
     persist_epoch: u64,
+    telemetry_epoch: u64,
     audible: bool,
     /// Set by async plan/zone replies (`Command::Zones`) so the post-process
     /// script state (e.g. Lua `onSave()`) is guaranteed to trigger persistence capture.
@@ -59,6 +61,7 @@ impl Playing {
         epoch: u64,
     ) -> Self {
         let last_ui_fp = ui_state_fingerprint(&engine);
+        let last_telemetry_fp = telemetry_fingerprint(&engine);
         let (cur_l, cur_r) = if mix.silent {
             (0.0, 0.0)
         } else {
@@ -75,8 +78,10 @@ impl Playing {
             last_ui_seq: 0,
             last_script_fp,
             last_ui_fp,
+            last_telemetry_fp,
             ui_epoch: epoch,
             persist_epoch: epoch,
+            telemetry_epoch: epoch,
             audible: false,
             persist_after_process: false,
             recalling: None,
@@ -1055,12 +1060,22 @@ impl RackAudio {
 
     fn mark_part_dirty(&mut self, part: usize) {
         let epoch = self.alloc_epoch();
+        let mut telemetry_changed = false;
         if let Some(Some(p)) = self.parts.get_mut(part) {
             (p.ui_epoch, p.persist_epoch) = (epoch, epoch);
             p.last_script_fp = script_fingerprint(&p.engine);
             p.last_ui_fp = ui_state_fingerprint(&p.engine);
+            let tel_fp = telemetry_fingerprint(&p.engine);
+            if tel_fp != p.last_telemetry_fp {
+                p.last_telemetry_fp = tel_fp;
+                p.telemetry_epoch = epoch;
+                telemetry_changed = true;
+            }
         }
         self.publish_epochs(part, epoch);
+        if telemetry_changed && let Some(cell) = self.channels.telemetry_epochs.get(part) {
+            cell.store(epoch, Ordering::Release);
+        }
         self.channels.wake_tick.store(true, Ordering::Release);
     }
 
@@ -1643,6 +1658,21 @@ impl RackAudio {
             let script_ran = fp != p.last_script_fp;
             if script_ran {
                 p.last_script_fp = fp;
+                let tel_fp = telemetry_fingerprint(&p.engine);
+                if tel_fp != p.last_telemetry_fp {
+                    p.last_telemetry_fp = tel_fp;
+                    let epoch = self.next_epoch;
+                    self.next_epoch = self.next_epoch.wrapping_add(1).max(1);
+                    p.telemetry_epoch = epoch;
+                    if let Some(cell) = self.channels.telemetry_epochs.get(n) {
+                        cell.store(epoch, Ordering::Release);
+                    }
+                    p.ui_epoch = epoch;
+                    if let Some(cell) = self.channels.ui_epochs.get(n) {
+                        cell.store(epoch, Ordering::Release);
+                    }
+                    wake = true;
+                }
             }
             let ui_visible = self.channels.interfaces_shown.load(Ordering::Relaxed);
             let edit_open = self.channels.edit_open.load(Ordering::Relaxed);
@@ -2568,6 +2598,7 @@ impl RackAudio {
                     Some(Some(p)) if p.generation == frame.generation => {
                         frame.applied_seq = p.last_ui_seq;
                         frame.ui_epoch = p.ui_epoch;
+                        frame.telemetry_epoch = p.telemetry_epoch;
                         frame.fill(&p.engine);
                         overflowed = !frame.is_whole();
                     }
@@ -2932,14 +2963,59 @@ fn script_fingerprint(engine: &Engine) -> u64 {
     let s = engine.stats();
     let mut h = s
         .script_starts
+        .wrapping_add(s.script_start_failures.wrapping_mul(17))
         .wrapping_add(s.script_resumes.wrapping_mul(31))
         .wrapping_add(s.script_turns.wrapping_mul(131))
         .wrapping_add(s.messages.wrapping_mul(1009))
+        .wrapping_add(s.actions_unhandled.wrapping_mul(4099))
+        .wrapping_add(engine.runtime_gaps().par_calls.wrapping_mul(16_381))
         ^ (u64::from(engine.komplete_ui_generation()) << 32)
         ^ u64::from(engine.native_ui_generation());
     for slot in 0..8u8 {
         if let Some(vm) = engine.vm(slot) {
             h = h.wrapping_mul(1_099_511_628_211) ^ u64::from(vm.runs());
+        }
+    }
+    h
+}
+
+/// Fast, allocation-free fingerprint of live runtime diagnostic telemetry
+/// (VM faults, unhandled script actions, and unanswered/held-only parameter calls).
+///
+/// Runs only when [`script_fingerprint`] moved and never scans UI controls or
+/// action tables, so runtime evidence stays fresh even when interfaces are hidden.
+fn telemetry_fingerprint(engine: &Engine) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    #[inline]
+    fn mix(h: &mut u64, v: u64) {
+        *h ^= v;
+        *h = h.wrapping_mul(FNV_PRIME);
+    }
+    #[inline]
+    fn mix_bytes(h: &mut u64, bytes: &[u8]) {
+        mix(h, bytes.len() as u64);
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(FNV_PRIME);
+        }
+    }
+
+    let mut h = FNV_OFFSET;
+    mix(&mut h, engine.stats().actions_unhandled);
+    mix(&mut h, engine.runtime_gaps().par_calls);
+    for s in 0..engine.plan().scripts.len() {
+        let Ok(slot) = u8::try_from(s) else { break };
+        if let Some(vm) = engine.vm(slot) {
+            let faults = vm.faults();
+            mix(&mut h, faults.bad_code);
+            mix(&mut h, faults.out_of_range);
+            mix(&mut h, faults.divide_by_zero);
+            mix(&mut h, faults.loop_limits);
+            mix(&mut h, faults.stack_overflow);
+            mix(&mut h, faults.no_coroutine);
+            mix(&mut h, faults.texts_cut);
+            mix_bytes(&mut h, faults.last_error.as_str().as_bytes());
         }
     }
     h
@@ -2970,6 +3046,8 @@ fn ui_state_fingerprint(engine: &Engine) -> u64 {
 
     let mut h = FNV_OFFSET;
     mix(&mut h, engine.stats().messages);
+    mix(&mut h, engine.stats().actions_unhandled);
+    mix(&mut h, engine.runtime_gaps().par_calls);
     mix_bytes(&mut h, engine.last_message().as_bytes());
     mix(&mut h, u64::from(engine.komplete_ui_generation()));
     mix(&mut h, u64::from(engine.native_ui_generation()));

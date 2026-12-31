@@ -138,6 +138,10 @@ pub fn run(path: &Path, decode_assets: bool) -> Result<(Value, String)> {
         let compiled = runtime.and_then(|slot| loaded.plan.scripts.get(slot));
         if let Some(fields) = row.as_object_mut() {
             fields.insert("runtime_slot".into(), json!(runtime));
+            if let Some(status) = loaded.script_statuses.get(original) {
+                fields.insert("source_slot".into(), json!(status.slot));
+                fields.insert("compile_error".into(), json!(status.error));
+            }
             fields.insert(
                 "compile_status".into(),
                 json!(if compiled.is_some() {
@@ -188,6 +192,7 @@ pub fn run(path: &Path, decode_assets: bool) -> Result<(Value, String)> {
     let mut input_zones = 0usize;
     let mut unprepared_reasons: BTreeMap<&str, usize> = BTreeMap::new();
     for (group_id, group) in groups.iter_mut().enumerate() {
+        let dormant = group.get("purged").and_then(Value::as_bool) == Some(true);
         if let Some(items) = group.get_mut("zones").and_then(Value::as_array_mut) {
             input_zones += items.len();
             for (member, zone) in items.iter_mut().enumerate() {
@@ -196,6 +201,7 @@ pub fn run(path: &Path, decode_assets: bool) -> Result<(Value, String)> {
                         .then(|| prepared.contains(&(group_id, member)));
                     let reason = match present {
                         Some(true) => None,
+                        _ if dormant => Some("purged_group"),
                         Some(false) => fields
                             .get("sample")
                             .and_then(Value::as_u64)
@@ -218,7 +224,7 @@ pub fn run(path: &Path, decode_assets: bool) -> Result<(Value, String)> {
         .iter()
         .map(|d| {
             json!({
-                "impact": format!("{:?}", d.impact), "feature": d.feature, "detail": d.detail,
+                "impact": format!("{:?}", d.impact), "feature": d.feature, "kind": format!("{:?}", d.kind()), "detail": d.detail,
             })
         })
         .collect();
@@ -361,7 +367,7 @@ pub fn run(path: &Path, decode_assets: bool) -> Result<(Value, String)> {
     Ok((
         json!({"timings": timings, "schema_version": 1, "command": "load", "instrument": path,
         "engine": "v3", "result": {"name": loaded.name, "samples": samples, "groups": groups,
-        "translated_zones": input_zones, "prepared_zones": zones, "unprepared_reasons": unprepared_reasons, "effects": effects, "slot_parameter_laws": parameter_laws, "scripts": scripts, "ui": ui,
+        "dormant_zones":loaded.load_summary.zones_dormant, "failed_zone_reasons":loaded.load_summary.unprepared_reasons, "translated_zones": input_zones, "prepared_zones": zones, "unprepared_reasons": unprepared_reasons, "effects": effects, "slot_parameter_laws": parameter_laws, "scripts": scripts, "ui": ui,
         "diagnostics": diagnostics, "init_unanswered": unanswered, "init_unanswered_pars": unanswered_pars, "script_faults": faults,
         "laws": null, "law_applications": law_applications.iter().map(|a| json!({"law_id":a.id.0, "location":a.location, "input":a.input, "output":a.output})).collect::<Vec<_>>(), "law_coverage":"partial: Kontakt group/zone gain-pan-tune, group envelopes/release counter, timed envelopes/LFO/flex gate/EQ, external volume/lag/EQ/LFO rate/shapers saved EQ/filters, compressor/limiter, time floor, stream and filter lookups; UVI keygroup/zone gain-pan-tune, amplitude/AHD envelopes, LFO shape, matrix cell, filter and key/velocity fades", "compiled_callback_count": callback_count, "script_mapping_available": mapping.is_some(), "unavailable": unavailable}}),
         summary,

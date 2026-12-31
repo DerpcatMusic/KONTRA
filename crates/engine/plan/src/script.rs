@@ -270,6 +270,42 @@ pub struct Callbacks {
     pub widget: Option<u32>,
 }
 
+impl Callbacks {
+    /// Resolve a captured callback entry off the audio thread.
+    #[must_use]
+    pub fn entry_name(&self, entry: u32) -> String {
+        for (at, name) in [
+            (self.init, "init"),
+            (self.note, "note"),
+            (self.release, "release"),
+            (self.controller, "controller"),
+            (self.rpn, "rpn"),
+            (self.nrpn, "nrpn"),
+            (self.poly_at, "poly_at"),
+            (self.note_controller, "note_controller"),
+            (self.midi_in, "midi_in"),
+            (self.persistence_changed, "persistence_changed"),
+            (self.listener, "listener"),
+            (self.pgs_changed, "pgs_changed"),
+            (self.ui_controls, "ui_controls"),
+            (self.ui_update, "ui_update"),
+            (self.async_complete, "async_complete"),
+            (self.widget, "widget"),
+        ] {
+            if at == Some(entry) {
+                return name.into();
+            }
+        }
+        self.ui_control
+            .iter()
+            .find(|(_, at)| *at == Some(entry))
+            .map_or_else(
+                || format!("entry {entry}"),
+                |(id, _)| format!("ui_control {id}"),
+            )
+    }
+}
+
 /// What recalling saved values (a preset of the loaded instrument) does to
 /// its scripts (KSP `set_snapshot_type(0..=3)`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

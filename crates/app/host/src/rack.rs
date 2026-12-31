@@ -24,6 +24,8 @@ pub(crate) use files::DiskFiles;
 #[cfg(feature = "compat")]
 pub(crate) use files::data_folder;
 pub use files::user_saves;
+/// Number of distinct script file misses retained for each part.
+pub const MISSING_FILE_LIMIT: usize = files::MAX_MISSING_FILES;
 pub use picks::Pick;
 
 mod audio;
@@ -300,6 +302,7 @@ pub struct Channels {
     pub stats: StatCells,
     pub ui_epochs: [AtomicU64; MAX_PARTS],
     pub persist_epochs: [AtomicU64; MAX_PARTS],
+    pub telemetry_epochs: [AtomicU64; MAX_PARTS],
     pub wake_tick: AtomicBool,
     /// Opt-in diagnostic flag gating audio-thread `Instant::now()` stage timing
     /// and click scanning (default `false` in production; perf audit P0-1).
@@ -445,12 +448,17 @@ pub struct ScriptState {
     pub vars: Vec<crate::persist::Vars>,
     pub loaded: Vec<Vec<String>>,
     pub slots: Vec<usize>,
+    /// Per-compiled-script symbol tables (aligned with `plan.scripts`) for
+    /// resolving unanswered parameter IDs to human-readable names.
+    pub(crate) symbols: Vec<Box<[Box<str>]>>,
     /// Per-script-slot load & compile status (includes both compiled and failed scripts).
     pub statuses: Vec<ScriptSlotStatus>,
     /// Honest load summary counters (format, groups, translated vs prepared zones, missing samples).
     pub load_summary: Option<PartLoadSummary>,
     /// Latest runtime VM faults per compiled script slot `(slot, name, faults)`.
     pub runtime_faults: Vec<(usize, String, kontra_engine::Faults)>,
+    /// Latest bounded snapshot of observed unhandled actions and parameter gaps.
+    pub(crate) runtime_gaps: kontra_engine::RuntimeGapSnapshot,
     /// Deduplicated missing `.nka`/`.mid` file lookups recorded by [`DiskFiles`].
     pub missing_files: Arc<std::sync::Mutex<Vec<String>>>,
     /// Shared Kontakt resource container for off-RT `.nkr` array/MIDI fallback reads.
@@ -463,30 +471,164 @@ pub struct ScriptState {
     spare: Option<Box<Capture>>,
     asked: bool,
     look_needed: bool,
+    telemetry_needed: bool,
     play_follow_up: bool,
     ui_epoch_seen: u64,
+    telemetry_epoch_seen: u64,
     capture_needed: bool,
     persist_epoch_seen: u64,
 }
 
-fn update_runtime_faults(script: &mut ScriptState, latest: &[Option<kontra_engine::Faults>]) {
-    let compiled_names: Vec<(usize, String)> = script
+fn compiled_slot_names(script: &ScriptState) -> Vec<(usize, String)> {
+    script
         .statuses
         .iter()
         .filter(|s| s.compiled)
         .map(|s| (s.slot, s.name.clone()))
-        .collect();
+        .collect()
+}
+
+fn compiled_slot_info(
+    compiled: &[(usize, String)],
+    slots: &[usize],
+    vm_slot: usize,
+) -> (usize, String) {
+    compiled.get(vm_slot).cloned().unwrap_or_else(|| {
+        let slot = slots.get(vm_slot).copied().unwrap_or(vm_slot);
+        (slot, format!("Slot {}", slot + 1))
+    })
+}
+
+fn format_slot_label(slot: usize, name: &str) -> String {
+    let default_name = format!("Slot {}", slot + 1);
+    if name.is_empty() || name == default_name {
+        format!("slot {}", slot + 1)
+    } else {
+        format!("slot {} ({name})", slot + 1)
+    }
+}
+
+fn resolve_par_name(par_id: i32, script: Option<u8>, symbols: &[Box<[Box<str>]>]) -> String {
+    #[cfg(feature = "compat")]
+    if let Some(idx) = par_id
+        .checked_sub(kontra_ksp::SYMBOL_BASE)
+        .and_then(|d| usize::try_from(d).ok())
+    {
+        if let Some(table) = script.and_then(|s| symbols.get(usize::from(s)))
+            && let Some(name) = table.get(idx)
+            && !name.is_empty()
+        {
+            return name.to_string();
+        }
+        for table in symbols {
+            if let Some(name) = table.get(idx)
+                && name.to_ascii_uppercase().starts_with("$ENGINE_PAR_")
+            {
+                return name.to_string();
+            }
+        }
+        for table in symbols {
+            if let Some(name) = table.get(idx)
+                && !name.is_empty()
+            {
+                return name.to_string();
+            }
+        }
+    }
+    let _ = (script, symbols);
+    format!("par#{par_id}")
+}
+
+fn format_runtime_gaps(script: &ScriptState) -> Vec<String> {
+    let snap = &script.runtime_gaps;
+    if snap.is_empty() {
+        return Vec::new();
+    }
+    let compiled = compiled_slot_names(script);
+    let mut out = Vec::new();
+
+    let mut actions = snap.unhandled_actions().to_vec();
+    actions.sort_by_key(|g| (std::cmp::Reverse(g.calls), g.action.id()));
+    for g in actions {
+        let mut matched: Vec<(usize, String)> = Vec::new();
+        let mut mask = g.slot_mask;
+        while mask != 0 {
+            let vm_slot = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            matched.push(compiled_slot_info(&compiled, &script.slots, vm_slot));
+        }
+        matched.sort_by_key(|(slot, _)| *slot);
+        let prefix = match matched.as_slice() {
+            [] => String::new(),
+            [(slot, name)] => format!("{}: ", format_slot_label(*slot, name)),
+            many => {
+                let ids: Vec<String> = many.iter().map(|(s, _)| (s + 1).to_string()).collect();
+                format!("slots {}: ", ids.join(", "))
+            }
+        };
+        out.push(format!(
+            "{prefix}unhandled script action {:?} ({}×)",
+            g.action, g.calls
+        ));
+    }
+    if snap.unhandled_actions_omitted_kinds > 0 {
+        out.push(format!(
+            "omitted {} additional unhandled script action kind(s) ({}×; {}-entry limit)",
+            snap.unhandled_actions_omitted_kinds,
+            snap.unhandled_actions_omitted_calls,
+            kontra_engine::MAX_RUNTIME_GAP_ACTIONS,
+        ));
+    }
+
+    let mut pars = snap.par_gaps().to_vec();
+    pars.sort_by_key(|g| (g.kind, std::cmp::Reverse(g.calls), g.script, g.address));
+    for g in pars {
+        let prefix = g.script.map_or_else(String::new, |vm_slot| {
+            let (slot, name) = compiled_slot_info(&compiled, &script.slots, usize::from(vm_slot));
+            format!("{}: ", format_slot_label(slot, &name))
+        });
+        let par_name = resolve_par_name(g.address[0], g.script, &script.symbols);
+        let [_, group, slot, generic] = g.address;
+        match g.kind {
+            kontra_engine::ParGapKind::Unanswered => out.push(format!(
+                "{prefix}unanswered engine parameter {par_name} (group={group}, slot={slot}, generic={generic}) ({}×)",
+                g.calls
+            )),
+            kontra_engine::ParGapKind::HeldOnly => out.push(format!(
+                "{prefix}held-only engine parameter {par_name} (group={group}, slot={slot}, generic={generic}) ({}×, stored without DSP effect)",
+                g.calls
+            )),
+        }
+    }
+    if snap.par_gaps_overflow_calls > 0 {
+        out.push(format!(
+            "omitted {} additional engine parameter gap call(s) ({}-entry limit)",
+            snap.par_gaps_overflow_calls,
+            kontra_engine::MAX_RUNTIME_GAP_PARS,
+        ));
+    }
+
+    out
+}
+
+pub(crate) fn update_runtime_faults(
+    script: &mut ScriptState,
+    latest: &[Option<kontra_engine::Faults>],
+) {
+    let compiled = compiled_slot_names(script);
     script.runtime_faults.clear();
     for (i, faults) in latest.iter().enumerate() {
         let Some(faults) = *faults else {
             continue;
         };
-        let (slot, name) = compiled_names
-            .get(i)
-            .cloned()
-            .unwrap_or_else(|| (i, format!("Slot {}", i + 1)));
+        let (slot, name) = compiled_slot_info(&compiled, &script.slots, i);
         script.runtime_faults.push((slot, name, faults));
     }
+}
+
+pub(crate) fn sync_runtime_evidence(script: &mut ScriptState, engine: &Engine) {
+    update_runtime_faults(script, &engine.script_slot_faults());
+    script.runtime_gaps.clone_from(engine.runtime_gaps());
 }
 
 impl ScriptState {
@@ -1186,6 +1328,7 @@ impl Rack {
             stats: StatCells::default(),
             ui_epochs: std::array::from_fn(|_| AtomicU64::new(0)),
             persist_epochs: std::array::from_fn(|_| AtomicU64::new(0)),
+            telemetry_epochs: std::array::from_fn(|_| AtomicU64::new(0)),
             wake_tick: AtomicBool::new(false),
             perf_profiling: AtomicBool::new(
                 std::env::var_os("KONTRA_PERF_AUDIT").is_some_and(|v| v == "1"),
@@ -1300,11 +1443,21 @@ impl Rack {
             .map_or_else(Vec::new, |p| p.script.runtime_faults.clone())
     }
 
+    /// Actionable observed runtime script gaps for `part` (unhandled script actions,
+    /// unanswered and held-only engine parameter addresses/counts, and bounded
+    /// overflow summaries) captured at init and refreshed during playback.
+    #[must_use]
+    pub fn part_runtime_gaps(&self, part: usize) -> Vec<String> {
+        self.part(part)
+            .map_or_else(Vec::new, |p| format_runtime_gaps(&p.script))
+    }
+
     /// Requests a one-shot live telemetry / `script_faults()` refresh for `part`
     /// on the next [`Rack::tick`] (zero idle polling overhead).
     pub fn request_telemetry_refresh(&mut self, part: usize) {
         if let Some(p) = self.part_mut(part) {
             p.script.look_needed = true;
+            p.script.telemetry_needed = true;
         }
     }
 
@@ -1336,6 +1489,7 @@ impl Rack {
                 groups: plan.groups.len(),
                 zones_translated: plan.zones.len(),
                 zones_prepared: plan.zones.len(),
+                zones_dormant: 0,
                 unprepared_reasons: Vec::new(),
                 missing_samples: 0,
                 perfview_slots: Vec::new(),
@@ -1538,6 +1692,9 @@ impl Rack {
     fn load_multi(&mut self, part: usize, path: &Path) -> Result<(), crate::Error> {
         let mut loaded =
             kontra_format_kontakt::multi_load(path, None, &kontra_library::kontakt::candidates())?;
+        loaded
+            .failed
+            .extend(Rack::multi_script_notices(loaded.script_diagnostics));
         if loaded.slots.is_empty() {
             return Err(crate::Error::Multi(loaded.failed.join("; ")));
         }
@@ -2157,16 +2314,12 @@ impl Rack {
                 let _ = self.post_multi_scripts(p.to_owned());
                 return;
             }
-            let scripts = match path.map(kontra_format_kontakt::multi_scripts) {
-                Some(Ok(scripts)) => scripts,
-                Some(Err(e)) => {
-                    self.notices.push(format!("multi script: {e}"));
-                    Vec::new()
-                }
-                None => Vec::new(),
-            };
+            let (engine, notices) = path.map_or_else(
+                || (None, Vec::new()),
+                |p| Self::read_multi_engine(self.rate, &mut self.store, p),
+            );
             let _ = self.next_multi_gen();
-            self.install_multi_scripts(path, scripts);
+            self.install_built_multi_scripts(path, engine, notices);
         }
         #[cfg(not(feature = "compat"))]
         {
@@ -2196,6 +2349,32 @@ impl Rack {
             })
             .collect();
         self.install_multi_scripts(None, scripts);
+    }
+
+    #[cfg(feature = "compat")]
+    fn multi_script_notices(diagnostics: Vec<ir::Diagnostic>) -> impl Iterator<Item = String> {
+        diagnostics
+            .into_iter()
+            .map(|d| format!("multi {}: {}", d.feature, d.detail))
+    }
+
+    #[cfg(feature = "compat")]
+    fn read_multi_engine(
+        rate: u32,
+        store: &mut Store,
+        path: &Path,
+    ) -> (Option<Box<Engine>>, Vec<String>) {
+        match kontra_format_kontakt::multi_scripts_with_diagnostics(path) {
+            Ok((scripts, diagnostics)) => {
+                let (engine, mut notices) = Self::build_multi_engine(rate, store, scripts);
+                notices.extend(
+                    Self::multi_script_notices(diagnostics)
+                        .map(|msg| format!("{}: {msg}", path.display())),
+                );
+                (engine, notices)
+            }
+            Err(e) => (None, vec![format!("multi script: {e}")]),
+        }
     }
 
     #[cfg(feature = "compat")]
@@ -2780,10 +2959,8 @@ impl Rack {
         let reload_dormant = std::mem::take(&mut loaded.reload_dormant);
         let format_tag =
             edit_bridge::detect_format_tag(path.as_deref().or(source.as_deref()), engine.plan());
-        // Refine script `has_ui` with post-init `make_perfview` page state and
-        // capture initial runtime faults from `on init`.
+        // Refine script `has_ui` with post-init `make_perfview` page state.
         let mut compiled_idx = 0usize;
-        let mut compiled_names: Vec<(usize, String)> = Vec::new();
         for st in &mut loaded.script_statuses {
             if st.compiled {
                 if let Ok(at) = u8::try_from(compiled_idx)
@@ -2791,30 +2968,18 @@ impl Rack {
                 {
                     st.has_ui = true;
                 }
-                compiled_names.push((st.slot, st.name.clone()));
                 compiled_idx += 1;
             }
         }
-        let runtime_faults: Vec<(usize, String, kontra_engine::Faults)> = engine
-            .script_faults()
-            .into_iter()
-            .enumerate()
-            .map(|(i, faults)| {
-                let (slot, name) = compiled_names
-                    .get(i)
-                    .cloned()
-                    .unwrap_or_else(|| (i, format!("Slot {}", i + 1)));
-                (slot, name, faults)
-            })
-            .collect();
         let mut load_summary = loaded.load_summary;
         load_summary.format = format_tag.clone();
         load_summary.perfview_slots = view
             .as_ref()
             .map(|v| v.perf_slots().to_vec())
             .unwrap_or_default();
-        let faults_frame = (view.is_none() && !engine.plan().scripts.is_empty())
-            .then(|| crate::view::LookFrame::faults_only(engine.plan().scripts.len()));
+        let faults_frame = (view.as_ref().is_none_or(crate::view::View::is_direct)
+            && !engine.plan().scripts.is_empty())
+        .then(|| crate::view::LookFrame::faults_only(engine.plan().scripts.len()));
         let mut editor_state = crate::edit::PartEditorState::default();
         editor_state.init_for_load(format_tag, engine.plan().groups.len(), loaded.script_meta);
         let part_info = Part {
@@ -2845,9 +3010,9 @@ impl Rack {
                 vars: loaded.persist,
                 loaded: saved,
                 slots,
+                symbols: loaded.symbols,
                 statuses: loaded.script_statuses,
                 load_summary: Some(load_summary),
-                runtime_faults,
                 missing_files: loaded.missing_files,
                 #[cfg(feature = "compat")]
                 resources: loaded.resources,
@@ -2951,7 +3116,13 @@ impl Rack {
         self.generation += 1;
         info.script.generation = self.generation;
         info.script.mark_dirty();
+        info.script.telemetry_needed = false;
         (info.script.ui_epoch_seen, info.script.persist_epoch_seen) = (0, 0);
+        info.script.telemetry_epoch_seen = self
+            .channels
+            .telemetry_epochs
+            .get(part)
+            .map_or(0, |c| c.load(Ordering::Acquire));
         if info.editor_state.format_tag.is_empty() {
             info.editor_state.format_tag =
                 edit_bridge::detect_format_tag(info.path.as_deref(), engine.plan());
@@ -2981,6 +3152,13 @@ impl Rack {
                 );
                 info.script.look_needed = true;
             }
+        }
+        sync_runtime_evidence(&mut info.script, &engine);
+        if info.view.as_ref().is_none_or(crate::view::View::is_direct)
+            && script_count > 0
+            && info.script.faults_frame.is_none()
+        {
+            info.script.faults_frame = Some(crate::view::LookFrame::faults_only(script_count));
         }
         let mut initial_frame = Box::new(kontra_engine::edit::EditFrame::for_plan(
             part,
@@ -4260,26 +4438,57 @@ impl Rack {
         self.native_ready();
         self.script_requests();
         self.pump_edit_frames();
-        while let Some(frame) = self.channels.looks.recv() {
+        let show_ui = self.interfaces == Interfaces::Shown;
+        while let Some(mut frame) = self.channels.looks.recv() {
             let Some(p) = self.part_mut(frame.part) else {
                 continue;
             };
-            if p.script.generation == frame.generation && !frame.script_faults.is_empty() {
-                update_runtime_faults(&mut p.script, &frame.script_faults);
+            let current_gen = p.script.generation == frame.generation;
+            if current_gen {
+                if !frame.script_faults.is_empty() {
+                    update_runtime_faults(&mut p.script, &frame.script_faults);
+                }
+                p.script.runtime_gaps = frame.runtime_gaps.clone();
+                p.script.telemetry_epoch_seen =
+                    p.script.telemetry_epoch_seen.max(frame.telemetry_epoch);
             }
-            let Some(view) = p.view.as_mut() else {
-                if p.script.generation == frame.generation {
-                    p.script.ui_epoch_seen = p.script.ui_epoch_seen.max(frame.ui_epoch);
-                    if std::mem::take(&mut p.script.play_follow_up) {
-                        p.script.look_needed = true;
+            let viewless = p.view.as_ref().is_none_or(crate::view::View::is_direct);
+            if viewless {
+                if current_gen {
+                    if show_ui {
+                        p.script.ui_epoch_seen = p.script.ui_epoch_seen.max(frame.ui_epoch);
+                        if std::mem::take(&mut p.script.play_follow_up) {
+                            p.script.look_needed = true;
+                        }
                     }
                     p.script.faults_frame = Some(frame);
                 } else if p.script.faults_frame.is_none() {
+                    let scripts = p.plan.as_ref().map_or(0, |pl| pl.scripts.len());
+                    frame.ensure_script_slots(scripts);
+                    frame.telemetry_only = true;
                     p.script.faults_frame = Some(frame);
                 }
                 continue;
+            }
+            if frame.faults_only {
+                // The newly loaded instrument owns a complete view and its
+                // own frame, possibly already in flight on the audio thread.
+                continue;
+            }
+            if frame.telemetry_only {
+                let scripts = p.plan.as_ref().map_or(0, |pl| pl.scripts.len());
+                if !current_gen {
+                    frame.ensure_script_slots(scripts);
+                }
+                if let Some(view) = p.view.as_mut() {
+                    view.return_frame(frame);
+                }
+                continue;
+            }
+            let Some(view) = p.view.as_mut() else {
+                continue;
             };
-            if p.script.generation == frame.generation {
+            if current_gen {
                 let whole = frame.is_whole();
                 let ui_epoch = frame.ui_epoch;
                 #[cfg(feature = "compat")]
@@ -4301,31 +4510,43 @@ impl Rack {
                 }
                 p.named.look(view.tree());
             } else if view.frame.is_none() {
+                let scripts = p.plan.as_ref().map_or(0, |pl| pl.scripts.len());
+                frame.ensure_script_slots(scripts);
                 view.frame = Some(frame);
             }
         }
-        let looked = match self.interfaces {
-            Interfaces::Shown => self.parts.len(),
-            Interfaces::Hidden => 0,
-        };
-        for n in 0..looked {
+        for n in 0..self.parts.len() {
             let Some(Some(p)) = self.parts.get_mut(n) else {
                 continue;
             };
-            let needed = p.script.look_needed
-                || epoch_advanced(&self.channels.ui_epochs, n, p.script.ui_epoch_seen);
-            if !needed {
+            let telemetry_needed = p.script.telemetry_needed
+                || epoch_advanced(
+                    &self.channels.telemetry_epochs,
+                    n,
+                    p.script.telemetry_epoch_seen,
+                );
+            let ui_needed = show_ui
+                && (p.script.look_needed
+                    || epoch_advanced(&self.channels.ui_epochs, n, p.script.ui_epoch_seen));
+            if !telemetry_needed && !ui_needed {
                 continue;
             }
-            let Some(mut frame) = p
-                .view
-                .as_mut()
-                .and_then(|v| v.frame.take())
-                .or_else(|| p.script.faults_frame.take())
-            else {
+            let viewless = p.view.as_ref().is_none_or(crate::view::View::is_direct);
+            let Some(mut frame) = (if viewless {
+                p.script.faults_frame.take()
+            } else {
+                p.view
+                    .as_mut()
+                    .and_then(|v| v.frame.take())
+                    .or_else(|| p.script.faults_frame.take())
+            }) else {
                 continue;
             };
-            p.script.look_needed = false;
+            if ui_needed {
+                p.script.look_needed = false;
+            }
+            p.script.telemetry_needed = false;
+            frame.telemetry_only = viewless || !ui_needed;
             (frame.part, frame.generation) = (n, p.script.generation);
             self.looks_sent += 1;
             self.send(Command::Look(frame));

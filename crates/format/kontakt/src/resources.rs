@@ -288,6 +288,12 @@ impl Resources {
         self.read_direct_bounded(name, None)
     }
 
+    /// Reads `Resources/<name>` while distinguishing absence (`Ok(None)`) from
+    /// a present resource whose file or archive member failed to read (`Err`).
+    pub(crate) fn read_checked(&mut self, name: &str) -> Result<Option<Vec<u8>>, String> {
+        self.read_direct_bounded_checked(name, None)
+    }
+
     /// Reads at most `max_bytes` from `Resources/<name>` without decrypting or
     /// allocating the rest of large archive members (e.g. PNG/SVG headers).
     pub fn read_prefix(&mut self, name: &str, max_bytes: usize) -> Option<Vec<u8>> {
@@ -295,6 +301,16 @@ impl Resources {
     }
 
     fn read_direct_bounded(&mut self, name: &str, max_bytes: Option<usize>) -> Option<Vec<u8>> {
+        self.read_direct_bounded_checked(name, max_bytes)
+            .ok()
+            .flatten()
+    }
+
+    fn read_direct_bounded_checked(
+        &mut self,
+        name: &str,
+        max_bytes: Option<usize>,
+    ) -> Result<Option<Vec<u8>>, String> {
         let normalized = kontra_format::paths::normalize_separators(name);
         let want = format!(
             "/{}",
@@ -304,35 +320,66 @@ impl Resources {
             format!("/{}", stored.replace(['|', '\\'], "/").to_ascii_lowercase()).ends_with(&want)
         };
         let cap_u64 = max_bytes.map_or(LIMIT, |m| (m as u64).min(LIMIT));
+        let mut first_error: Option<String> = None;
         for i in 0..self.sources.len() {
-            let found = match self.sources.get_mut(i)? {
-                Source::Loose(dir) => loose_file_or_image_leaf(dir, &normalized)
-                    .and_then(|path| File::open(path).ok())
-                    .and_then(|f| {
-                        let mut bytes = Vec::new();
-                        f.take(cap_u64).read_to_end(&mut bytes).ok()?;
-                        Some(bytes)
-                    }),
-                Source::Nicnt(file, table, _) => table
-                    .items
-                    .iter()
-                    .find(|item| matches(&item.filename))
-                    .and_then(|item| {
-                        let mut bytes = table.read_item(&mut *file, item, LIMIT).ok()?;
-                        if let Some(max) = max_bytes {
-                            bytes.truncate(max);
+            let Some(source) = self.sources.get_mut(i) else {
+                break;
+            };
+            match source {
+                Source::Loose(dir) => {
+                    let Some(path) = loose_file_or_image_leaf(dir, &normalized) else {
+                        continue;
+                    };
+                    match File::open(&path) {
+                        Ok(f) => {
+                            let mut bytes = Vec::new();
+                            match f.take(cap_u64).read_to_end(&mut bytes) {
+                                Ok(_) => return Ok(Some(bytes)),
+                                Err(e) => {
+                                    first_error.get_or_insert_with(|| format!("read failed: {e}"));
+                                }
+                            }
                         }
-                        Some(bytes)
-                    }),
-                Source::RawNicnt(_) => None,
+                        Err(e) => {
+                            first_error.get_or_insert_with(|| format!("open failed: {e}"));
+                        }
+                    }
+                }
+                Source::Nicnt(file, table, _) => {
+                    let Some(item) = table.items.iter().find(|item| matches(&item.filename)) else {
+                        continue;
+                    };
+                    match table.read_item(&mut *file, item, LIMIT) {
+                        Ok(mut bytes) => {
+                            if let Some(max) = max_bytes {
+                                bytes.truncate(max);
+                            }
+                            return Ok(Some(bytes));
+                        }
+                        Err(e) => {
+                            first_error
+                                .get_or_insert_with(|| format!("container read failed: {e}"));
+                        }
+                    }
+                }
+                Source::RawNicnt(_) => {}
                 Source::Nkr(file, archive, index, _) => {
                     let Some(entry_name) = index.find(&want).map(str::to_owned) else {
                         continue;
                     };
-                    let Ok(Some(entry)) = archive.member(&mut *file, &entry_name) else {
-                        continue;
+                    let entry = match archive.member(&mut *file, &entry_name) {
+                        Ok(Some(entry)) => entry,
+                        Ok(None) => continue,
+                        Err(e) => {
+                            first_error
+                                .get_or_insert_with(|| format!("archive member unreadable: {e}"));
+                            continue;
+                        }
                     };
                     if max_bytes.is_none() && entry.size > LIMIT {
+                        first_error.get_or_insert_with(|| {
+                            format!("exceeds {LIMIT}-byte limit ({} bytes)", entry.size)
+                        });
                         continue;
                     }
                     let needs_builtin_v100 = entry.header_version == 0x100
@@ -342,41 +389,54 @@ impl Resources {
                         self.key = crate::access::library_key(&self.instrument).ok();
                     }
                     let max_read = cap_u64 as usize;
-                    let found = archive
-                        .read_entry_prefix_with_key(
-                            &mut *file,
-                            &entry.name,
-                            max_read,
-                            self.key.as_deref(),
-                        )
-                        .ok();
-                    // An encrypted archive need not flag its members
-                    // (Afflatus, Dolce): a failed read fetches the key once.
-                    if found.is_none() && !self.keyed {
-                        self.keyed = true;
-                        self.key = crate::access::library_key(&self.instrument).ok();
-                        archive
-                            .read_entry_prefix_with_key(
-                                &mut *file,
-                                &entry.name,
-                                max_read,
-                                self.key.as_deref(),
-                            )
-                            .ok()
-                    } else {
-                        found
+                    match archive.read_entry_prefix_with_key(
+                        &mut *file,
+                        &entry.name,
+                        max_read,
+                        self.key.as_deref(),
+                    ) {
+                        Ok(bytes) => return Ok(Some(bytes)),
+                        Err(first_err) => {
+                            // An encrypted archive need not flag its members
+                            // (Afflatus, Dolce): a failed read fetches the key once.
+                            if !self.keyed {
+                                self.keyed = true;
+                                self.key = crate::access::library_key(&self.instrument).ok();
+                                match archive.read_entry_prefix_with_key(
+                                    &mut *file,
+                                    &entry.name,
+                                    max_read,
+                                    self.key.as_deref(),
+                                ) {
+                                    Ok(bytes) => return Ok(Some(bytes)),
+                                    Err(retry_err) => {
+                                        first_error.get_or_insert_with(|| {
+                                            format!("archive read failed: {retry_err}")
+                                        });
+                                    }
+                                }
+                            } else {
+                                first_error.get_or_insert_with(|| {
+                                    format!("archive read failed: {first_err}")
+                                });
+                            }
+                        }
                     }
                 }
-            };
-            if found.is_some() {
-                return found;
             }
         }
-        let wallpaper = self.wallpaper(normalized.strip_prefix("pictures/")?)?;
+        let Some(wallpaper) = normalized
+            .strip_prefix("pictures/")
+            .and_then(|rel| self.wallpaper(rel))
+        else {
+            return first_error.map_or(Ok(None), Err);
+        };
         let mut bytes = Vec::new();
-        let file = File::open(wallpaper).ok()?;
-        file.take(cap_u64).read_to_end(&mut bytes).ok()?;
-        Some(bytes)
+        let file = File::open(wallpaper).map_err(|e| format!("open failed: {e}"))?;
+        file.take(cap_u64)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("read failed: {e}"))?;
+        Ok(Some(bytes))
     }
 
     /// The picture an instrument names by its path from the preset

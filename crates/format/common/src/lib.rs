@@ -122,21 +122,46 @@ fn strip_prefix_ascii_ci<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
     }
 }
 
-/// Diagnostics folded by feature: one entry with a count and the first detail.
+/// Maximum number of distinct examples retained per folded diagnostic feature.
+const MAX_NOTE_EXAMPLES: usize = 3;
+
+#[derive(Default)]
+struct NoteEntry {
+    count: usize,
+    examples: Vec<String>,
+}
+
+fn compact_note_detail(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if !trimmed.contains(['\n', '\r']) {
+        return trimmed.to_owned();
+    }
+    trimmed
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Diagnostics folded by feature: one entry with a count and bounded distinct examples.
 #[derive(Default)]
 pub struct Notes(
-    BTreeMap<(ir::Impact, String), (usize, String)>,
+    BTreeMap<(ir::Impact, String), NoteEntry>,
     /// Sample files not found: per folder, a count and the first file.
     BTreeMap<PathBuf, (usize, PathBuf)>,
 );
 
 impl Notes {
     pub fn add(&mut self, impact: ir::Impact, feature: &str, detail: impl ToString) {
-        let entry = self
-            .0
-            .entry((impact, feature.into()))
-            .or_insert((0, detail.to_string()));
-        entry.0 += 1;
+        let entry = self.0.entry((impact, feature.into())).or_default();
+        entry.count += 1;
+        if entry.examples.len() < MAX_NOTE_EXAMPLES {
+            let detail = compact_note_detail(&detail.to_string());
+            if !detail.is_empty() && !entry.examples.iter().any(|existing| existing == &detail) {
+                entry.examples.push(detail);
+            }
+        }
     }
 
     /// Forwards already-constructed [`ir::Diagnostic`] items into this accumulator.
@@ -222,10 +247,28 @@ impl Notes {
         self.0
             .into_iter()
             .rev()
-            .map(|((impact, feature), (count, first))| ir::Diagnostic {
-                impact,
-                detail: format!("{count}× (first: {first})"),
-                feature,
+            .map(|((impact, feature), entry)| {
+                let count = entry.count;
+                let detail = match entry.examples.as_slice() {
+                    [] => format!("{count}×"),
+                    [only] => format!("{count}× (first: {only})"),
+                    examples => {
+                        let omitted = count.saturating_sub(examples.len());
+                        if omitted == 0 {
+                            format!("{count}× (examples: {})", examples.join("; "))
+                        } else {
+                            format!(
+                                "{count}× (examples: {}; +{omitted} more)",
+                                examples.join("; ")
+                            )
+                        }
+                    }
+                };
+                ir::Diagnostic {
+                    impact,
+                    detail,
+                    feature,
+                }
             })
             .chain(missing)
             .collect()
@@ -308,5 +351,54 @@ mod tests {
         assert_eq!(diags[0].impact, ir::Impact::Broken);
         assert_eq!(diags[0].feature, "protected container");
         assert!(diags[0].detail.contains("PACE / iLok"));
+    }
+
+    #[test]
+    fn notes_aggregates_bounded_distinct_examples_with_omission_counts() {
+        let mut notes = Notes::default();
+        // Single occurrence preserves exact `1× (first: ...)` format.
+        notes.add(ir::Impact::Audible, "single", "slot 0");
+        // Identical duplicates stay compact without false omission noise.
+        for _ in 0..3 {
+            notes.add(ir::Impact::Audible, "same", "group 0");
+        }
+        // Two distinct examples list both without omission suffix.
+        notes.add(ir::Impact::Audible, "two", "a");
+        notes.add(ir::Impact::Audible, "two", "b");
+        // Five distinct occurrences cap at 3 examples and report +2 more.
+        for i in 0..5 {
+            notes.add(ir::Impact::Broken, "many", format!("item {i}"));
+        }
+        // Empty detail before non-empty detail still captures the useful example;
+        // multiline detail is compacted onto one line.
+        notes.add(ir::Impact::Cosmetic, "multiline", "");
+        notes.add(
+            ir::Impact::Cosmetic,
+            "multiline",
+            "line one\n  line two\r\n",
+        );
+        // Missing sample folder keeps `\nfirst: ` contract for host relink.
+        notes.add_missing(Path::new("/lib/Samples/A.wav"));
+        notes.add_missing(Path::new("/lib/Samples/B.wav"));
+
+        let diags = notes.finish();
+        let find = |feature: &str| {
+            diags
+                .iter()
+                .find(|d| d.feature == feature)
+                .unwrap_or_else(|| panic!("missing diagnostic {feature}: {diags:?}"))
+        };
+        assert_eq!(find("single").detail, "1× (first: slot 0)");
+        assert_eq!(find("same").detail, "3× (first: group 0)");
+        assert_eq!(find("two").detail, "2× (examples: a; b)");
+        assert_eq!(
+            find("many").detail,
+            "5× (examples: item 0; item 1; item 2; +2 more)"
+        );
+        assert_eq!(find("multiline").detail, "2× (first: line one line two)");
+        assert_eq!(
+            find("samples not found").detail,
+            "2 samples not found in /lib/Samples\nfirst: /lib/Samples/A.wav"
+        );
     }
 }
