@@ -626,6 +626,29 @@ pub(crate) fn update_runtime_faults(
     }
 }
 
+/// Every freshly constructed Luau machine sees its rack slot once, including
+/// siblings rebuilt by undo, A/B or a structural edit.
+fn notify_slot_load(engine: &mut Engine, part: usize, script: &mut ScriptState) {
+    let script_count = engine.plan().scripts.len();
+    for script_slot in 0..script_count {
+        if let Ok(s) = u8::try_from(script_slot)
+            && engine
+                .plan()
+                .scripts
+                .get(script_slot)
+                .is_some_and(kontra_engine::ScriptPlan::is_foreign)
+        {
+            engine.set_widget(
+                s,
+                kontra_lua::LOAD_INTO_SLOT_WIDGET,
+                (part + 1) as f64,
+                None,
+            );
+            script.look_needed = true;
+        }
+    }
+}
+
 pub(crate) fn sync_runtime_evidence(script: &mut ScriptState, engine: &Engine) {
     update_runtime_faults(script, &engine.script_slot_faults());
     script.runtime_gaps.clone_from(engine.runtime_gaps());
@@ -2797,7 +2820,7 @@ impl Rack {
         }
         let mut lua_rt_iter = loaded.lua_runtimes.iter();
         for s in &mut loaded.plan.scripts {
-            if s.foreign.is_some()
+            if s.is_foreign()
                 && let Some((ch, _)) = lua_rt_iter.next()
                 && ch.wants_midi_in()
             {
@@ -3136,23 +3159,7 @@ impl Rack {
                 .resize(engine.plan().groups.len(), false);
         }
         let script_count = engine.plan().scripts.len();
-        for script_slot in 0..script_count {
-            if let Ok(s) = u8::try_from(script_slot)
-                && engine
-                    .plan()
-                    .scripts
-                    .get(script_slot)
-                    .is_some_and(|sp| sp.foreign.is_some())
-            {
-                engine.set_widget(
-                    s,
-                    kontra_lua::LOAD_INTO_SLOT_WIDGET,
-                    (part + 1) as f64,
-                    None,
-                );
-                info.script.look_needed = true;
-            }
-        }
+        notify_slot_load(&mut engine, part, &mut info.script);
         sync_runtime_evidence(&mut info.script, &engine);
         if info.view.as_ref().is_none_or(crate::view::View::is_direct)
             && script_count > 0

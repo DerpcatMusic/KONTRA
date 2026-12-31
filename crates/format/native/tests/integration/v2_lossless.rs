@@ -2790,6 +2790,7 @@ fn preflight_linter_catches_all_broken_and_hostile_patch_conditions() {
         groups: vec![kontra_format_native::GroupSpec {
             name: "Main".into(),
             zones: vec![kontra_format_native::ZoneSpec {
+                tags: Default::default(),
                 id: Some(0),
                 sample: "samples/note.wav".into(),
                 sample_offset: None,
@@ -2927,6 +2928,7 @@ fn preflight_linter_catches_all_broken_and_hostile_patch_conditions() {
             }],
             zones: vec![
                 kontra_format_native::ZoneSpec {
+                    tags: Default::default(),
                     id: Some(0),
                     sample: "samples/Kick.WAV".into(), // case mismatch!
                     sample_offset: None,
@@ -2960,6 +2962,7 @@ fn preflight_linter_catches_all_broken_and_hostile_patch_conditions() {
                     envelopes: vec![],
                 },
                 kontra_format_native::ZoneSpec {
+                    tags: Default::default(),
                     id: Some(1),
                     sample: "samples/missing_file.wav".into(),
                     sample_offset: None,
@@ -2985,6 +2988,7 @@ fn preflight_linter_catches_all_broken_and_hostile_patch_conditions() {
                     envelopes: vec![],
                 },
                 kontra_format_native::ZoneSpec {
+                    tags: Default::default(),
                     id: Some(2),
                     sample: "samples/dup_a.wav".into(),
                     sample_offset: None,
@@ -3010,6 +3014,7 @@ fn preflight_linter_catches_all_broken_and_hostile_patch_conditions() {
                     envelopes: vec![],
                 },
                 kontra_format_native::ZoneSpec {
+                    tags: Default::default(),
                     id: Some(3),
                     sample: "samples/dup_b.wav".into(),
                     sample_offset: None,

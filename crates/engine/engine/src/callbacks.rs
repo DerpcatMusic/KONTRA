@@ -350,7 +350,7 @@ impl Engine {
         let Some(script) = self.plan.scripts.get(usize::from(slot)) else {
             return;
         };
-        if script.foreign.is_some() {
+        if script.is_foreign() {
             let val = f64::from_bits(value as u64);
             if !val.is_finite() {
                 return;
@@ -585,10 +585,9 @@ impl Engine {
         now: Due,
         bridge: Option<&mut (dyn MultiBridge + 'b)>,
     ) {
-        let plan = Arc::clone(&self.plan);
-        let Some(script) = plan.scripts.get(usize::from(slot)) else {
+        if usize::from(slot) >= self.plan.scripts.len() {
             return;
-        };
+        }
         vm.set_fuel(std::mem::take(&mut self.fuel));
         let prev_co = self.running_co.replace(co);
         let started = self.dispatch_ns.is_some().then(std::time::Instant::now);
@@ -597,7 +596,7 @@ impl Engine {
                 engine: self,
                 bridge,
             };
-            vm.run(&script.program, co, &mut host)
+            vm.run(co, &mut host)
         };
         if let Some(times) = &mut self.dispatch_ns {
             crate::filters::add_ns(&mut times[0], started);

@@ -1680,12 +1680,12 @@ impl kontra_vm::Machine for KnobMachine {
 /// moves once per change of the sums and not while they hold still.
 #[test]
 fn routes_onto_one_script_knob_move_it_once_with_their_sums() {
-    use kontra_engine::{Callbacks, Controls, EnginePars, KnobModPlan, Program, ScriptPlan};
+    use kontra_engine::{Callbacks, Controls, EnginePars, Executable, KnobModPlan, ScriptPlan};
     let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
     let mut plan = Plan::new(vec![zone(&mut store, 0.5)], 8);
     let (sender, moves) = std::sync::mpsc::channel();
     plan.scripts.push(ScriptPlan {
-        program: Program::default(),
+        executable: Executable::Foreign(Arc::new(Knobbed(sender))),
         callbacks: Callbacks::default(),
         coroutines: 4,
         data: vec![],
@@ -1706,7 +1706,6 @@ fn routes_onto_one_script_knob_move_it_once_with_their_sums() {
         warp_modes: vec![],
         mod_kinds: vec![],
         knobs: vec![],
-        foreign: Some(Arc::new(Knobbed(sender))),
         files: None,
         arrays: Vec::new(),
         hears_own_releases: false,

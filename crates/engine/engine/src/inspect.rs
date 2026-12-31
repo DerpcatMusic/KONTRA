@@ -408,12 +408,13 @@ mod runtime_gap_tests {
 
     use crate::{
         Callbacks, Controls, Engine, EnginePar, EnginePars, Group, MAX_RUNTIME_GAP_ACTIONS,
-        MAX_RUNTIME_GAP_PARS, ParGapKind, Plan, Program, RuntimeGapSnapshot, ScriptPlan, ir,
+        MAX_RUNTIME_GAP_PARS, ParGapKind, Plan, RuntimeGapSnapshot, ScriptPlan, ir,
     };
+    use kontra_vm::Executable;
 
     fn empty_script_plan(module_pars: EnginePars) -> ScriptPlan {
         ScriptPlan {
-            program: Program::default(),
+            executable: Executable::default(),
             callbacks: Callbacks::default(),
             coroutines: 4,
             data: Vec::new(),
@@ -433,7 +434,6 @@ mod runtime_gap_tests {
             warp_modes: Vec::new(),
             mod_kinds: Vec::new(),
             knobs: Vec::new(),
-            foreign: None,
             files: None,
             arrays: Vec::new(),
             hears_own_releases: false,
@@ -582,5 +582,72 @@ mod runtime_gap_tests {
             by_slot[1].is_some(),
             "slot 1 must keep index 1 instead of shifting to 0"
         );
+    }
+
+    #[test]
+    fn swap_script_rejects_mismatched_vm_and_accepts_bound_vm() {
+        let store = Store::new(StoreConfig::DEFAULT).expect("store");
+        let mut plan_a = Plan::new(Vec::new(), 4);
+        plan_a
+            .scripts
+            .push(empty_script_plan(EnginePars::default()));
+        plan_a
+            .scripts
+            .push(empty_script_plan(EnginePars::default()));
+        let exec_a = plan_a.scripts[0].executable.clone();
+        let plan_a = Arc::new(plan_a);
+        let mut engine = Engine::new(Arc::clone(&plan_a), store.client(), 48_000);
+        assert!(engine.vm(0).expect("slot 0 vm").is_bound_to(&exec_a));
+
+        let mut plan_b = Plan::new(Vec::new(), 4);
+        plan_b
+            .scripts
+            .push(empty_script_plan(EnginePars::default()));
+        plan_b.scripts.push(plan_a.scripts[1].clone());
+        plan_b.scripts[0].midi_channel = Some(3);
+        let exec_b = plan_b.scripts[0].executable.clone();
+        assert!(!exec_a.ptr_eq(&exec_b));
+        let mut swap_plan_b = Arc::new(plan_b);
+
+        engine.picked.push((0, 7, None));
+        engine.picked.push((1, 8, None));
+        assert!(engine.set_script_bypass(0, true));
+        let co = kontra_vm::CoId::new(0, 1);
+        for slot in [0, 1] {
+            assert!(
+                engine
+                    .queue
+                    .push(engine.now, crate::Work::Resume(slot, co, 1))
+            );
+        }
+
+        // A VM bound to exec_a must be rejected when swapping in plan_b.
+        let mut wrong_vm = Some(plan_a.scripts[0].build_vm());
+        assert!(!engine.swap_script(0, &mut swap_plan_b, &mut wrong_vm));
+        assert!(engine.vm(0).expect("slot 0 vm").is_bound_to(&exec_a));
+
+        let mut wrong_capacity = Some(kontra_vm::Vm::new(
+            &exec_b,
+            swap_plan_b.scripts[0].coroutine_capacity() + 1,
+        ));
+        assert!(!engine.swap_script(0, &mut swap_plan_b, &mut wrong_capacity));
+
+        // A VM bound to exec_b succeeds and returns the retired VM bound to exec_a.
+        let mut right_vm = Some(swap_plan_b.scripts[0].build_vm());
+        let mut unrelated = (*swap_plan_b).clone();
+        unrelated.scripts[1] = empty_script_plan(EnginePars::default());
+        assert!(!engine.swap_script(0, &mut Arc::new(unrelated), &mut right_vm));
+        assert!(engine.swap_script(0, &mut swap_plan_b, &mut right_vm));
+        assert!(engine.vm(0).expect("slot 0 vm").is_bound_to(&exec_b));
+        assert!(right_vm.expect("retired vm").is_bound_to(&exec_a));
+        assert!(engine.is_script_bypassed(0));
+        assert_eq!(engine.script_channel(0), Some(3));
+        assert_eq!(engine.picked.len(), 1);
+        assert_eq!(engine.picked[0].0, 1);
+        assert!(matches!(
+            engine.queue.pop_due(engine.now),
+            Some((_, crate::Work::Resume(1, ..)))
+        ));
+        assert!(engine.queue.pop_due(engine.now).is_none());
     }
 }

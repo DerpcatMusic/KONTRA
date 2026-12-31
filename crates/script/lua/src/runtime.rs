@@ -286,6 +286,7 @@ pub struct RuntimeChannel {
     wants_midi_in: AtomicBool,
     midi_flags: AtomicU8,
     midi_flags_sink: OnceLock<Arc<AtomicU8>>,
+    direct_midi_flags: AtomicBool,
     sample_rate: AtomicU32,
     next_id: AtomicU32,
     requests: ArrayQueue<RuntimeRequest>,
@@ -311,6 +312,7 @@ impl RuntimeChannel {
             wants_midi_in: AtomicBool::new(false),
             midi_flags: AtomicU8::new(0),
             midi_flags_sink: OnceLock::new(),
+            direct_midi_flags: AtomicBool::new(false),
             sample_rate: AtomicU32::new(0),
             next_id: AtomicU32::new(1),
             requests: ArrayQueue::new(RUNTIME_RING_CAP),
@@ -321,7 +323,9 @@ impl RuntimeChannel {
     /// Publishes the latest UVI Lua [`MidiFlags`] snapshot (RT-safe, wait-free).
     pub fn set_midi_flags(&self, flags: MidiFlags) {
         self.midi_flags.store(flags.to_bits(), Ordering::Release);
-        if let Some(sink) = self.midi_flags_sink.get() {
+        if self.direct_midi_flags.load(Ordering::Acquire)
+            && let Some(sink) = self.midi_flags_sink.get()
+        {
             sink.store(flags.encode_active(), Ordering::Release);
         }
     }
@@ -338,6 +342,12 @@ impl RuntimeChannel {
         let bits = self.midi_flags().encode_active();
         sink.store(bits, Ordering::Release);
         let _ = self.midi_flags_sink.set(sink);
+        self.direct_midi_flags.store(true, Ordering::Release);
+    }
+
+    /// Multi-script parts publish a combined flag mask on the control thread.
+    pub fn detach_midi_flags_sink(&self) {
+        self.direct_midi_flags.store(false, Ordering::Release);
     }
 
     /// Records whether this Lua script defines `onProgramChange` / `onEvent` (`midi_in`).
@@ -372,6 +382,7 @@ impl RuntimeChannel {
 
     /// Marks the control-thread handler disconnected.
     pub fn disconnect(&self) {
+        self.detach_midi_flags_sink();
         self.connected.store(false, Ordering::Release);
     }
 

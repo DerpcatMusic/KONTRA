@@ -129,6 +129,8 @@ pub enum BeforeSnapshot {
     ScriptCompile {
         slot: u8,
         prev_plan: Option<Box<kontra_engine::ScriptPlan>>,
+        prev_len: usize,
+        prev_channel: Option<(Arc<kontra_lua::RuntimeChannel>, String)>,
         prev_diagnostics: Vec<(u32, String)>,
     },
     /// Zone count and sample names before `AutoMapZones`.
@@ -779,6 +781,9 @@ impl EditHistory {
 #[derive(Clone)]
 pub struct AbSnapshot {
     pub plan: Arc<Plan>,
+    pub script_channels: Vec<(Arc<kontra_lua::RuntimeChannel>, String)>,
+    pub script_languages: Vec<String>,
+    pub script_diagnostics: Vec<Vec<(u32, String)>>,
     /// `(gain, pan, tune_semitones)`.
     pub instrument_mix: (f32, f32, f32),
     pub group_mutes: Vec<bool>,

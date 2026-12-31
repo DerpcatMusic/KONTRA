@@ -1,7 +1,8 @@
 //! Unpacked creator folder (`*.kontra.d/`) reader and writer.
 //!
 //! Layout:
-//! - `instrument.toml` — human-readable v2 [`InstrumentSpec`]
+//! - `instrument.toml` — human-readable [`InstrumentSpec`]
+//! - `instrument.luau` — optional v3 native declarations
 //! - `ui.toml` — optional declarative [`NativeUiSpec`]
 //! - `scripts/<slot>_<name>.luau` (or `.ksp`) — externalized script sources
 //! - `samples/` — referenced zone/generator audio samples
@@ -11,6 +12,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use kontra_ir as ir;
@@ -154,7 +156,16 @@ pub fn write_folder(
     fs::create_dir_all(dir)?;
 
     let mut manifest = spec.clone();
-    manifest.version = crate::FORMAT_VERSION;
+    crate::validate_version(&manifest)?;
+    manifest.version = manifest.version.max(crate::schema::DATA_VERSION);
+    read_builder(&mut manifest, source_base.unwrap_or(dir))?;
+    if let Some(crate::BuilderSpec::Source(source)) = &manifest.builder {
+        if source.len() > crate::builder::MAX_SOURCE_BYTES {
+            return Err(Error::Builder("source exceeds 256 KiB".into()));
+        }
+        fs::write(dir.join("instrument.luau"), source)?;
+        manifest.builder = Some(crate::BuilderSpec::Entry("instrument.luau".into()));
+    }
 
     let effective_ui = ui.cloned().or_else(|| manifest.ui.take());
     if let Some(ui_spec) = &effective_ui {
@@ -238,13 +249,38 @@ pub fn write_folder(
     Ok(())
 }
 
-/// Reads an unpacked `*.kontra.d/` creator folder, resolving external script
-/// sources, optional `ui.toml`, and all referenced samples/impulses into an
-/// [`ir::Instrument`].
-pub fn read_folder(dir: &Path) -> Result<LoadedFolder, Error> {
+pub(crate) fn read_builder(spec: &mut InstrumentSpec, dir: &Path) -> Result<(), Error> {
+    if let Some(crate::BuilderSpec::Entry(name)) = &spec.builder {
+        if name != "instrument.luau" {
+            return Err(Error::Builder("expected entry = instrument.luau".into()));
+        }
+        let path = dir.join(name);
+        if !path.symlink_metadata()?.is_file() {
+            return Err(Error::Builder(
+                "entry must be a regular project file".into(),
+            ));
+        }
+        let mut source = Vec::new();
+        fs::File::open(path)?
+            .take(crate::builder::MAX_SOURCE_BYTES as u64 + 1)
+            .read_to_end(&mut source)?;
+        if source.len() > crate::builder::MAX_SOURCE_BYTES {
+            return Err(Error::Builder("source exceeds 256 KiB".into()));
+        }
+        let source =
+            String::from_utf8(source).map_err(|_| Error::Builder("entry must be UTF-8".into()))?;
+        spec.builder = Some(crate::BuilderSpec::Source(source));
+    }
+
+    Ok(())
+}
+
+pub(crate) fn read_manifest(dir: &Path) -> Result<(InstrumentSpec, Option<NativeUiSpec>), Error> {
     let manifest_path = dir.join("instrument.toml");
     let raw = fs::read_to_string(&manifest_path)?;
     let mut spec: InstrumentSpec = check_version(toml::from_str(&raw)?)?;
+
+    read_builder(&mut spec, dir)?;
 
     // Resolve externalized scripts back into inline `source`.
     for script in &mut spec.scripts {
@@ -265,6 +301,14 @@ pub fn read_folder(dir: &Path) -> Result<LoadedFolder, Error> {
         spec.ui.clone()
     };
 
+    Ok((spec, ui))
+}
+
+/// Reads an unpacked `*.kontra.d/` creator folder, resolving external script
+/// sources, optional `ui.toml`, and all referenced samples/impulses into an
+/// [`ir::Instrument`].
+pub fn read_folder(dir: &Path) -> Result<LoadedFolder, Error> {
+    let (spec, ui) = read_manifest(dir)?;
     let mut instrument = to_ir(&spec, dir)?;
     if instrument.name.is_empty()
         && let Some(stem) = dir.file_name()

@@ -228,6 +228,10 @@ pub(crate) fn read_key_with_roots(
     overrides: &BTreeMap<String, String>,
 ) -> Option<ReadKey> {
     let meta = path.ancestors().find_map(|p| std::fs::metadata(p).ok())?;
+    // Rewriting a linked script in place does not change directory mtime.
+    if meta.is_dir() && kontra_format_native::is_kontra_folder(path) {
+        return None;
+    }
     Some((
         path.to_owned(),
         meta.modified().ok(),

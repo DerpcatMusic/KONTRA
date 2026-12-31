@@ -324,7 +324,7 @@ mod model_spike {
     use kontra_kontakt_effects::tape;
     use kontra_plan::{EnginePar, EnginePars, ScriptPlan};
     use kontra_stream::{Store, StoreConfig};
-    use kontra_vm::Program;
+    use kontra_vm::Executable;
 
     /// wired to KSP-style `SetEnginePar` knobs `0..=3` through `tape::MODULE`.
     fn tape_engine() -> (Engine, Store) {
@@ -345,7 +345,7 @@ mod model_spike {
         })];
         plan.slot_models = vec![(ir::RackAt::Inserts, 0, model)];
         let script = ScriptPlan {
-            program: Program::default(),
+            executable: Executable::default(),
             callbacks: kontra_plan::Callbacks::default(),
             coroutines: 4,
             data: Vec::new(),
@@ -380,7 +380,6 @@ mod model_spike {
                 .into_iter()
                 .map(|(_, target, law)| (target, law))
                 .collect(),
-            foreign: None,
             files: None,
             arrays: Vec::new(),
             hears_own_releases: false,
@@ -623,8 +622,8 @@ mod pgs {
     #[test]
     fn note_controller_and_ui_callbacks_do_not_allocate_for_pgs() {
         use kontra_engine::{
-            Callbacks, Controls, EnginePars, Event, HostNote, Op, Program, SampleTime, ScriptPlan,
-            Timed, ir,
+            Callbacks, Controls, EnginePars, Event, Executable, HostNote, Op, Program, SampleTime,
+            ScriptPlan, Timed, ir,
         };
         use kontra_vm::Returns;
         let store = Store::new(StoreConfig::DEFAULT).unwrap();
@@ -670,13 +669,13 @@ mod pgs {
             Op::Exit,
         ]);
         plan.scripts.push(ScriptPlan {
-            program: Program {
+            executable: Executable::bytecode(Program {
                 texts,
                 code,
                 cells: 1,
                 max_stack: 8,
                 ..Program::default()
-            },
+            }),
             callbacks: Callbacks {
                 init: Some(0),
                 note: Some(entry),
@@ -707,7 +706,6 @@ mod pgs {
             warp_modes: vec![],
             mod_kinds: vec![],
             knobs: vec![],
-            foreign: None,
             files: None,
             arrays: vec![],
             hears_own_releases: false,

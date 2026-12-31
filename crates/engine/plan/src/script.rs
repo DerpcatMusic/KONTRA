@@ -1,14 +1,16 @@
-//! A compiled script as the engine runs it: its program, where its
-//! callbacks start, and where its controls' values live.
+//! A compiled script as the engine runs it: its immutable [`Executable`],
+//! where its callbacks start, and where its controls' values live.
 
-use kontra_vm::{Program, Text};
+pub use kontra_vm::Executable;
+use kontra_vm::{Text, Vm};
 
-use crate::{EnginePar, EnginePars};
+use crate::{EnginePar, EnginePars, Plan};
 
 /// A compiled script and where its callbacks start.
 #[derive(Clone, Debug)]
 pub struct ScriptPlan {
-    pub program: Program,
+    /// Compiled executable code for this slot (bytecode or foreign machine).
+    pub executable: Executable,
     pub callbacks: Callbacks,
     /// Callbacks that may run or wait at once.
     pub coroutines: usize,
@@ -50,8 +52,6 @@ pub struct ScriptPlan {
     pub mod_kinds: Vec<Option<kontra_voice::ModOscKind>>,
     /// What each [`EnginePar::Knob`] sets, through the translator's law.
     pub knobs: Vec<(kontra_ir::KnobTarget, kontra_ir::Law)>,
-    /// Code in another language, run by its own machine instead of `program`.
-    pub foreign: Option<std::sync::Arc<dyn kontra_vm::Foreign>>,
     /// Reads the array files the script names by path while it initialises.
     pub files: Option<std::sync::Arc<dyn crate::files::Files>>,
     /// The script's arrays: first cell, whether they are text cells, and
@@ -71,7 +71,105 @@ pub struct ScriptPlan {
     pub midi_channel: Option<u8>,
 }
 
+impl Plan {
+    /// Replacing one script must not change any sibling's executable or the
+    /// storage allocated to the slot. Checked again at audio-thread delivery.
+    #[must_use]
+    pub fn accepts_script_swap(
+        &self,
+        old: &Self,
+        slot: usize,
+        vms: &[Option<Vm>],
+        next: Option<&Vm>,
+    ) -> bool {
+        if self.scripts.len() != vms.len() || !self.same_slot_layout(old, slot) {
+            return false;
+        }
+        self.scripts
+            .iter()
+            .zip(vms)
+            .enumerate()
+            .all(|(i, (script, current))| {
+                let candidate = if i == slot { next } else { current.as_ref() };
+                candidate.is_none_or(|vm| {
+                    vm.is_bound_to(&script.executable)
+                        && vm.coroutine_capacity() == script.coroutine_capacity()
+                })
+            })
+    }
+
+    fn same_slot_layout(&self, old: &Self, slot: usize) -> bool {
+        self.scripts.len() == old.scripts.len()
+            && self
+                .scripts
+                .get(slot)
+                .zip(old.scripts.get(slot))
+                .is_some_and(|(a, b)| a.can_replace_in_place(b))
+    }
+
+    /// Checks prepared slot storage and output routing before a live edit.
+    /// The routing check scans bytecode, so call this on the control thread.
+    #[must_use]
+    pub fn can_swap_script(&self, old: &Self, slot: usize) -> bool {
+        self.same_slot_layout(old, slot) && self.redirects_output() == old.redirects_output()
+    }
+
+    #[must_use]
+    pub fn redirects_output(&self) -> bool {
+        self.scripts.iter().any(ScriptPlan::redirects_output)
+    }
+}
+
 impl ScriptPlan {
+    /// Builds a runtime [`kontra_vm::Vm`] permanently bound to this slot's
+    /// immutable [`Executable`]. Not real-time.
+    #[must_use]
+    pub fn build_vm(&self) -> kontra_vm::Vm {
+        kontra_vm::Vm::new(&self.executable, self.coroutines)
+    }
+
+    /// Coroutine frame capacity required for this slot's [`Executable`].
+    #[must_use]
+    pub fn coroutine_capacity(&self) -> usize {
+        self.executable.coroutine_capacity(self.coroutines)
+    }
+
+    /// The rack builder needs redirect-capable output chains for this slot.
+    /// Scan bytecode only on the control thread.
+    #[must_use]
+    fn redirects_output(&self) -> bool {
+        self.executable.as_program().is_some_and(|program| {
+            program.code.iter().any(|op| {
+                matches!(
+                    op,
+                    kontra_vm::Op::Host {
+                        action: kontra_vm::Action::RedirectOutput,
+                        ..
+                    }
+                )
+            })
+        })
+    }
+
+    /// In-place replacement keeps the existing callback storage and UI store.
+    /// A new initializer or a change to controls needs an off-thread rebuild.
+    #[must_use]
+    fn can_replace_in_place(&self, old: &Self) -> bool {
+        self.coroutine_capacity() == old.coroutine_capacity()
+            && self.callbacks.init.is_none()
+            && self.callbacks.persistence_changed.is_none()
+            && self.controls.cells.is_empty()
+            && self.controls.entries.is_empty()
+            && old.controls.cells.is_empty()
+            && old.controls.entries.is_empty()
+    }
+
+    /// Whether this slot executes a foreign-language [`kontra_vm::Machine`].
+    #[must_use]
+    pub fn is_foreign(&self) -> bool {
+        self.executable.is_foreign()
+    }
+
     /// A prepared folder by script path kind. Unset library/patch/factory/rc
     /// folders answer an empty path.
     #[must_use]

@@ -58,6 +58,10 @@ Reproduce the problem and leave the instrument loaded. Open **Health** and choos
 
 [Open an issue](https://github.com/DerpcatMusic/KONTRA/issues/new/choose) with the report, the notes or controls you used, what you expected and what you heard or saw. Include the steps even if Health shows no warnings. A script can run successfully and still produce the wrong sound. Questions and ideas go in [Discussions](https://github.com/DerpcatMusic/KONTRA/discussions).
 
+## Creating instruments
+
+[Build a native instrument with Luau](docs/native-scripting.md) using tagged recordings, microphone trims and MIDI-controlled layers.
+
 ## How it is built
 
 One engine plays everything: each format front end translates a library's zones, modulation, effects, scripts, and interface into a shared instrument model, and a single audio engine and UI layer render it.

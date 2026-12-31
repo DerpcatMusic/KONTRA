@@ -23,7 +23,7 @@ pub mod universal;
 pub use action::{Action, control, event};
 pub use fuse::fuse;
 pub use host::{HostApi, HostCall, HostValue};
-pub use machine::Vm;
+pub use machine::{Executable, Vm};
 use poly::PolyTable;
 pub use program::{Bin, Cmp, Op, Program, Returns, Src};
 pub use text::{TEXT_CAPACITY, Text};

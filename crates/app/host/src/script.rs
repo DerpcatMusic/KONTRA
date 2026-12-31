@@ -1,6 +1,6 @@
 //! A compiled KSP script as the engine's [`ScriptPlan`].
 
-use kontra_engine::{Callbacks, Controls, EnginePars, ScriptPlan, ir};
+use kontra_engine::{Callbacks, Controls, EnginePars, Executable, ScriptPlan, ir};
 #[cfg(feature = "compat")]
 use kontra_engine::{EnginePar, LookPars, ParLaw, ParRead, ParWrite, Text};
 #[cfg(feature = "compat")]
@@ -86,7 +86,7 @@ pub fn plan(script: &Script, saved: &[String], data: &[(String, Vec<u8>)]) -> Sc
         .map(|n| engine_par(&pars, n))
         .collect();
     ScriptPlan {
-        program: script.program.clone(),
+        executable: Executable::bytecode(script.program.clone()),
         callbacks: Callbacks {
             init: entry(CallbackKind::Init),
             note: entry(CallbackKind::Note),
@@ -113,7 +113,6 @@ pub fn plan(script: &Script, saved: &[String], data: &[(String, Vec<u8>)]) -> Sc
             widget: None,
         },
         coroutines: COROUTINES,
-        foreign: None,
         files: None,
         arrays: arrays(script),
         hears_own_releases: true,
@@ -664,14 +663,14 @@ use ksp_support::{controls, data_array, text_data_array};
 #[cfg(feature = "compat")]
 pub use ksp_support::{linked, links};
 
-/// The engine's view of a UVI (Lua) script: its own machine runs it, so the
-/// bytecode program stays empty.
+/// The engine's view of a UVI (Lua) script backed directly by its compiled
+/// foreign executable (no dummy bytecode program).
 #[must_use]
 pub fn lua_plan(compiled: kontra_lua::Compiled) -> ScriptPlan {
     let defined = compiled.callbacks;
     let entry = |on: bool, n: u32| on.then_some(n);
     ScriptPlan {
-        program: kontra_engine::Program::default(),
+        executable: Executable::Foreign(std::sync::Arc::new(compiled)),
         callbacks: Callbacks {
             init: entry(defined.init, kontra_lua::Callbacks::INIT),
             note: entry(defined.note, kontra_lua::Callbacks::NOTE),
@@ -713,7 +712,6 @@ pub fn lua_plan(compiled: kontra_lua::Compiled) -> ScriptPlan {
         factory_folder: None,
         restore: Vec::new(),
         restore_texts: Vec::new(),
-        foreign: Some(std::sync::Arc::new(compiled)),
         files: None,
         arrays: Vec::new(),
         // A UVI script never sees the notes it plays. In UVIWorkstation's

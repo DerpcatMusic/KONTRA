@@ -13,7 +13,7 @@ use kontra_format_native::{
 };
 use kontra_ir as ir;
 
-fn write_wav(path: &Path, frames: u32) {
+pub(super) fn write_wav(path: &Path, frames: u32) {
     let rate = 48_000u32;
     let mut wav = b"RIFF\0\0\0\0WAVEfmt ".to_vec();
     for field in [16u32, 1 | (1 << 16), rate, rate * 2, 2 | (16 << 16)] {

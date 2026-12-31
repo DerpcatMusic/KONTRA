@@ -13,6 +13,7 @@ kontra-format = { path = "../common" }
 kontra-ir = { path = "../../model/ir" }
 kontra-law = { path = "../../base/law" }
 kontra-params = { path = "../../model/params" }
+mlua = { version = "=0.12.2", features = ["luau-jit", "send"] }
 serde.workspace = true
 serde_json = "1"
 thiserror.workspace = true

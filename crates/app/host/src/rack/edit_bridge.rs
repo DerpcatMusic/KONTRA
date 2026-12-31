@@ -17,8 +17,8 @@ use kontra_engine::edit::{
     follows_tempo, gain_to_db, reflect_effect_params, wave_to_code,
 };
 use kontra_engine::{
-    Ahdsr, Callbacks, Controls, EffectRequest, Engine, EnginePars, Prepared, PreparedRacks,
-    Program, Region, ScriptPlan, Vm, Zone, ir,
+    Ahdsr, Callbacks, Controls, EffectRequest, Engine, EnginePars, Executable, Prepared,
+    PreparedRacks, Region, ScriptPlan, Zone, ir,
 };
 use kontra_protocol::edit::{
     EditOp, EditScope, EditorBandShape, EditorBus, EditorCurveKnot, EditorEffectSlot,
@@ -561,7 +561,7 @@ const fn default_script_language() -> &'static str {
 
 fn empty_inert_script_plan() -> ScriptPlan {
     ScriptPlan {
-        program: Program::default(),
+        executable: Executable::default(),
         callbacks: Callbacks::default(),
         coroutines: 0,
         data: Vec::new(),
@@ -581,7 +581,6 @@ fn empty_inert_script_plan() -> ScriptPlan {
         warp_modes: Vec::new(),
         mod_kinds: Vec::new(),
         knobs: Vec::new(),
-        foreign: None,
         files: None,
         arrays: Vec::new(),
         hears_own_releases: false,
@@ -1141,7 +1140,7 @@ pub(super) fn detect_format_tag(path: Option<&Path>, plan: &Plan) -> String {
             };
         }
     }
-    if plan.scripts.iter().any(|s| s.foreign.is_some()) {
+    if plan.scripts.iter().any(ScriptPlan::is_foreign) {
         "UVI".to_owned()
     } else if !plan.scripts.is_empty() {
         "Kontakt".to_owned()
@@ -1343,6 +1342,9 @@ impl Rack {
         let es = &p.editor_state;
         Some(AbSnapshot {
             plan,
+            script_channels: self.lua_runtime.get(part)?.channels().to_vec(),
+            script_languages: es.script_languages.clone(),
+            script_diagnostics: es.script_diagnostics.clone(),
             instrument_mix: es.instrument_mix,
             group_mutes: es.group_mutes.clone(),
             group_solos: es.group_solos.clone(),
@@ -1367,11 +1369,19 @@ impl Rack {
             es.group_solos = snap.group_solos;
             es.mpe_curve = snap.mpe_curve;
             es.script_sources = snap.script_sources;
+            es.script_languages = snap.script_languages;
+            es.script_diagnostics = snap.script_diagnostics;
             es.script_bypassed = snap.script_bypassed;
             es.zone_purged = snap.zone_purged;
             es.zone_slices = snap.zone_slices;
             es.zone_sample_names = snap.zone_sample_names;
             es.macros = snap.macros;
+        }
+        if let (Some(rt), Some(flags)) = (
+            self.lua_runtime.get_mut(part),
+            self.channels.lua_midi_flags.get(part),
+        ) {
+            rt.restore_channels(snap.script_channels, Arc::clone(flags));
         }
         self.reinstall_part_plan(part, plan);
     }
@@ -1452,6 +1462,7 @@ impl Rack {
             p.script.generation = generation;
             p.script.telemetry_epoch_seen = telemetry_seen;
             p.script.telemetry_needed = false;
+            super::notify_slot_load(&mut engine, part, &mut p.script);
             super::sync_runtime_evidence(&mut p.script, &engine);
             if let Some(view) = p.view.as_mut()
                 && let Some(frame) = view.frame.as_mut()
@@ -2154,6 +2165,12 @@ impl Rack {
             EditOp::RecompileScript { slot } => BeforeSnapshot::ScriptCompile {
                 slot: *slot,
                 prev_plan: plan.scripts.get(usize::from(*slot)).cloned().map(Box::new),
+                prev_len: plan.scripts.len(),
+                prev_channel: self
+                    .lua_runtime
+                    .get(part)
+                    .and_then(|rt| rt.slot_channel(plan, usize::from(*slot)))
+                    .cloned(),
                 prev_diagnostics: es
                     .script_diagnostics
                     .get(usize::from(*slot))
@@ -2329,50 +2346,35 @@ impl Rack {
             BeforeSnapshot::ScriptCompile {
                 slot,
                 prev_plan,
+                prev_len,
+                prev_channel,
                 prev_diagnostics,
             } => {
                 let idx = usize::from(*slot);
-                let mut plan_opt = self
-                    .parts
-                    .get(part)
-                    .and_then(Option::as_ref)
-                    .and_then(|p| p.plan.as_deref().cloned());
-                if let Some(mut plan) = plan_opt.take() {
-                    let prev_len = plan.scripts.len();
-                    let vm = if let Some(sp) = prev_plan.as_deref().cloned() {
-                        let vm = Vm::new(&sp.program, sp.coroutines, sp.foreign.as_ref());
-                        if let Some(cell) = plan.scripts.get_mut(idx) {
-                            *cell = sp;
-                        } else {
-                            plan.scripts.push(sp);
-                        }
-                        Some(vm)
-                    } else {
-                        if idx < plan.scripts.len() {
-                            plan.scripts.truncate(idx);
-                        }
-                        None
-                    };
-                    let len_changed = plan.scripts.len() != prev_len;
-                    let plan_arc = Arc::new(plan);
-                    if let Some(Some(p)) = self.parts.get_mut(part) {
-                        p.plan = Some(Arc::clone(&plan_arc));
-                        if let Some(d) = p.editor_state.script_diagnostics.get_mut(idx) {
-                            *d = prev_diagnostics.clone();
-                        }
-                    }
-                    if len_changed {
-                        self.reinstall_part_plan(part, plan_arc);
-                    } else {
-                        self.send(Command::SwapScript(Box::new(ScriptSwap {
-                            part,
-                            generation,
-                            slot: *slot,
-                            plan: plan_arc,
-                            vm,
-                        })));
-                    }
+                let Some(Some(p)) = self.parts.get_mut(part) else {
+                    return;
+                };
+                if let Some(d) = p.editor_state.script_diagnostics.get_mut(idx) {
+                    d.clone_from(prev_diagnostics);
                 }
+                let Some(mut plan) = p.plan.as_deref().cloned() else {
+                    return;
+                };
+                if let Some(sp) = prev_plan.as_deref() {
+                    if let Some(cell) = plan.scripts.get_mut(idx) {
+                        // A failed compile changed only diagnostics.
+                        if cell.executable.ptr_eq(&sp.executable) {
+                            return;
+                        }
+                        cell.clone_from(sp);
+                    }
+                } else {
+                    if plan.scripts.len() == *prev_len {
+                        return;
+                    }
+                    plan.scripts.truncate(*prev_len);
+                }
+                self.publish_script(part, generation, *slot, plan, prev_channel.clone());
             }
             BeforeSnapshot::AutoMappedZones {
                 prev_zone_count,
@@ -4782,6 +4784,68 @@ impl Rack {
         self.send_plan_swap(part, generation, plan_arc, Box::default(), None);
     }
 
+    /// Recompilation and undo must publish the same executable, host channel
+    /// and callback storage together. Frame arrays are sized at engine creation.
+    fn publish_script(
+        &mut self,
+        part: usize,
+        generation: u64,
+        slot: u8,
+        plan: Plan,
+        channel: Option<(Arc<kontra_lua::RuntimeChannel>, String)>,
+    ) {
+        let idx = usize::from(slot);
+        let Some(Some(p)) = self.parts.get_mut(part) else {
+            return;
+        };
+        let Some(old) = p.plan.as_deref() else { return };
+        let has_channel = channel.is_some();
+        if let (Some(rt), Some(flags)) = (
+            self.lua_runtime.get_mut(part),
+            self.channels.lua_midi_flags.get(part),
+        ) {
+            if old.scripts.iter().filter(|s| s.is_foreign()).count() != rt.channels().len() {
+                if let Some(d) = p.editor_state.script_diagnostics.get_mut(idx) {
+                    *d = vec![(
+                        1,
+                        "Script channel state is out of sync. Reload the instrument.".into(),
+                    )];
+                }
+                return;
+            }
+            rt.update_slot_channel(old, idx, channel, Arc::clone(flags));
+        }
+        // Initialization and persistence callbacks run only on a prepared engine.
+        let reinstall = !plan.can_swap_script(old, idx);
+        let plan = Arc::new(plan);
+        p.plan = Some(Arc::clone(&plan));
+        if reinstall {
+            self.reinstall_part_plan(part, plan);
+        } else {
+            let vm = plan.scripts.get(idx).map(ScriptPlan::build_vm);
+            self.send(Command::SwapScript(Box::new(ScriptSwap {
+                part,
+                generation,
+                slot,
+                plan,
+                vm,
+            })));
+        }
+        if has_channel && !reinstall {
+            self.send(Command::Widget {
+                part,
+                generation: self.part_generation(part).unwrap_or(generation),
+                ui_seq: 0,
+                slot,
+                n: kontra_lua::LOAD_INTO_SLOT_WIDGET,
+                value: (part + 1) as f64,
+                cell: None,
+                continuous: false,
+                mouse: 0,
+            });
+        }
+    }
+
     fn recompile_script_slot(&mut self, part: usize, generation: u64, slot: u8) {
         let idx = usize::from(slot);
         let (lang, source, mut plan) = {
@@ -4791,6 +4855,11 @@ impl Rack {
             let Some(plan) = p.plan.as_deref().cloned() else {
                 return;
             };
+            if p.editor_state.script_diagnostics.len() <= idx {
+                p.editor_state
+                    .script_diagnostics
+                    .resize_with(idx + 1, Vec::new);
+            }
             let lang = p
                 .editor_state
                 .script_languages
@@ -4807,23 +4876,19 @@ impl Rack {
         };
 
         let mut compiled_lua_runtime: Option<Arc<kontra_lua::RuntimeChannel>> = None;
-        let compiled_result: Result<(kontra_engine::ScriptPlan, Vm), Vec<(u32, String)>> =
+        let compiled_result: Result<kontra_engine::ScriptPlan, Vec<(u32, String)>> =
             if lang.eq_ignore_ascii_case("Luau") || lang.eq_ignore_ascii_case("Lua") {
                 match kontra_lua::compile(&source, &[], &[]) {
                     Ok(mut compiled) => {
                         let rt_ch = compiled.enable_runtime();
+                        rt_ch.set_sample_rate(self.rate);
                         let wants_midi_in = compiled.callbacks.midi_in;
                         let mut planned = crate::script::lua_plan(compiled);
                         if wants_midi_in {
                             planned.callbacks.midi_in = Some(kontra_lua::Callbacks::MIDI_IN);
                         }
-                        let vm = Vm::new(
-                            &planned.program,
-                            planned.coroutines,
-                            planned.foreign.as_ref(),
-                        );
                         compiled_lua_runtime = Some(rt_ch);
-                        Ok((planned, vm))
+                        Ok(planned)
                     }
                     Err(e) => Err(vec![(1, e.to_string())]),
                 }
@@ -4831,11 +4896,7 @@ impl Rack {
                 #[cfg(feature = "compat")]
                 {
                     match kontra_ksp::compile(&source, &[]) {
-                        Ok(compiled) => {
-                            let planned = crate::script::plan(&compiled, &[], &[]);
-                            let vm = Vm::new(&planned.program, planned.coroutines, None);
-                            Ok((planned, vm))
-                        }
+                        Ok(compiled) => Ok(crate::script::plan(&compiled, &[], &[])),
                         Err(e) => {
                             let line = line_of_offset(&source, e.span.start as usize);
                             Err(vec![(line, e.message)])
@@ -4852,8 +4913,15 @@ impl Rack {
             };
 
         match compiled_result {
-            Ok((planned, vm)) => {
-                let is_new_slot = idx >= plan.scripts.len();
+            Ok(planned) => {
+                let runtime = compiled_lua_runtime.map(|channel| {
+                    let dir = self
+                        .lua_runtime
+                        .get(part)
+                        .and_then(|rt| rt.slot_channel(&plan, idx))
+                        .map_or_else(String::new, |(_, dir)| dir.clone());
+                    (channel, dir)
+                });
                 if let Some(cell) = plan.scripts.get_mut(idx) {
                     *cell = planned;
                 } else {
@@ -4862,60 +4930,13 @@ impl Rack {
                     }
                     plan.scripts.push(planned);
                 }
-                let plan_arc = Arc::new(plan);
                 if let Some(Some(p)) = self.parts.get_mut(part) {
-                    p.plan = Some(Arc::clone(&plan_arc));
                     if let Some(d) = p.editor_state.script_diagnostics.get_mut(idx) {
                         d.clear();
                     }
                     p.editor_state.revision = p.editor_state.revision.wrapping_add(1);
                 }
-                if let Some(rt_ch) = compiled_lua_runtime {
-                    if let (Some(rt), Some(flags)) = (
-                        self.lua_runtime.get_mut(part),
-                        self.channels.lua_midi_flags.get(part),
-                    ) {
-                        rt.replace_slot_channel(usize::from(slot), rt_ch, Arc::clone(flags));
-                    }
-                    if is_new_slot {
-                        self.reinstall_part_plan(part, plan_arc);
-                    } else {
-                        self.send(Command::SwapScript(Box::new(ScriptSwap {
-                            part,
-                            generation,
-                            slot,
-                            plan: plan_arc,
-                            vm: Some(vm),
-                        })));
-                    }
-                    let next_gen = self.part_generation(part).unwrap_or(generation);
-                    self.send(Command::Widget {
-                        part,
-                        generation: next_gen,
-                        ui_seq: 0,
-                        slot,
-                        n: kontra_lua::LOAD_INTO_SLOT_WIDGET,
-                        value: (part + 1) as f64,
-                        cell: None,
-                        continuous: false,
-                        mouse: 0,
-                    });
-                } else {
-                    if let Some(rt) = self.lua_runtime.get_mut(part) {
-                        rt.remove_slot_channel(usize::from(slot));
-                    }
-                    if is_new_slot {
-                        self.reinstall_part_plan(part, plan_arc);
-                    } else {
-                        self.send(Command::SwapScript(Box::new(ScriptSwap {
-                            part,
-                            generation,
-                            slot,
-                            plan: plan_arc,
-                            vm: Some(vm),
-                        })));
-                    }
-                }
+                self.publish_script(part, generation, slot, plan, runtime);
             }
             Err(diags) => {
                 if let Some(Some(p)) = self.parts.get_mut(part) {
@@ -5553,7 +5574,7 @@ impl Rack {
             for si in 0..script_len {
                 let live = frame.and_then(|f| f.scripts.get(si));
                 let default_lang = plan.scripts.get(si).map_or(default_script_language(), |s| {
-                    if s.foreign.is_some() {
+                    if s.is_foreign() {
                         "Luau"
                     } else {
                         default_script_language()
@@ -7027,15 +7048,15 @@ mod lane_d_tests {
             let plan = rack.parts[0].as_ref().unwrap().plan.as_ref().unwrap();
             assert_eq!(plan.scripts.len(), 3);
             assert!(
-                plan.scripts[0].foreign.is_none() && plan.scripts[0].callbacks.note.is_none(),
+                !plan.scripts[0].is_foreign() && plan.scripts[0].callbacks.note.is_none(),
                 "gap slot 0 must be inert, not cloned from slot 2"
             );
             assert!(
-                plan.scripts[1].foreign.is_none() && plan.scripts[1].callbacks.note.is_none(),
+                !plan.scripts[1].is_foreign() && plan.scripts[1].callbacks.note.is_none(),
                 "gap slot 1 must be inert, not cloned from slot 2"
             );
             assert!(
-                plan.scripts[2].foreign.is_some() && plan.scripts[2].callbacks.note.is_some(),
+                plan.scripts[2].is_foreign() && plan.scripts[2].callbacks.note.is_some(),
                 "slot 2 must hold the compiled Luau script"
             );
         }
@@ -9191,5 +9212,106 @@ mod lane_d_tests {
         assert_eq!(snap.macros.len(), 2);
         assert_eq!(snap.macros[0].name, "Cutoff");
         assert_eq!(snap.macros[1].name, "Drive");
+    }
+
+    #[test]
+    fn script_executable_shared_across_initial_load_recompile_and_undo() {
+        let (mut rack, mut audio) = build_rack_with_sine("exec_share_undo");
+        pump(&mut rack, &mut audio, 2);
+
+        let compile =
+            |rack: &mut Rack, audio: &mut RackAudio, slot: u8, language: &str, source: &str| {
+                for op in [
+                    EditOp::SetScriptLanguage {
+                        slot,
+                        language: language.into(),
+                    },
+                    EditOp::SetScriptSource {
+                        slot,
+                        source: source.into(),
+                    },
+                    EditOp::RecompileScript { slot },
+                ] {
+                    assert!(rack.apply_editor_op(0, 0, op).is_some());
+                }
+                pump(rack, audio, 3);
+            };
+        let current = |rack: &Rack| {
+            let part = rack.parts[0].as_ref().unwrap();
+            assert!(part.editor_state.script_diagnostics[0].is_empty());
+            part.plan.as_ref().unwrap().scripts[0].executable.clone()
+        };
+        let channel_at = |rack: &Rack, slot| {
+            let plan = rack.parts[0].as_ref().unwrap().plan.as_deref().unwrap();
+            rack.lua_runtime[0]
+                .slot_channel(plan, slot)
+                .map(|(channel, _)| Arc::clone(channel))
+        };
+        let pass = "function onLoadIntoSlot(n) enable_rpn_as_cc(n == 1) end
+                    function onNote(e) postEvent(e) end";
+        compile(&mut rack, &mut audio, 2, "Luau", pass);
+        let gap = channel_at(&rack, 2).unwrap();
+        assert!(rack.undo_edit(0).is_some());
+        pump(&mut rack, &mut audio, 3);
+        assert!(!gap.is_connected());
+        assert!(
+            rack.parts[0]
+                .as_ref()
+                .unwrap()
+                .plan
+                .as_ref()
+                .unwrap()
+                .scripts
+                .is_empty()
+        );
+        compile(&mut rack, &mut audio, 2, "Luau", pass);
+        let later = channel_at(&rack, 2).unwrap();
+        assert!(later.midi_flags().rpn_as_cc);
+        later.set_midi_flags(kontra_lua::MidiFlags::default());
+        compile(&mut rack, &mut audio, 0, "Luau", pass);
+        assert!(
+            later.midi_flags().rpn_as_cc,
+            "rebuilt sibling must see the slot"
+        );
+        let first = current(&rack);
+        assert!(first.is_foreign());
+        let original = channel_at(&rack, 0).unwrap();
+        assert!(original.is_connected());
+        assert_eq!(original.sample_rate(), rack.rate);
+        assert_eq!(rack.toggle_ab_live(0), Some(true));
+        pump(&mut rack, &mut audio, 3);
+        assert!(!original.is_connected() && !later.is_connected());
+        later.set_midi_flags(kontra_lua::MidiFlags::default());
+        assert_eq!(rack.toggle_ab_live(0), Some(false));
+        pump(&mut rack, &mut audio, 3);
+        assert!(original.is_connected() && later.is_connected());
+        assert!(
+            later.midi_flags().rpn_as_cc,
+            "A/B must notify all restored slots"
+        );
+        assert!(current(&rack).ptr_eq(&first));
+        let alternatives = [
+            (
+                "Luau",
+                "function onInit() x = 12 end function onNote(e) playNote(e.note + x) end",
+            ),
+            ("Luau", "function onNote(e) playNote(e.note + 12) end"),
+            #[cfg(feature = "compat")]
+            ("KSP", "on init\nend on\n"),
+        ];
+        for (language, source) in alternatives {
+            compile(&mut rack, &mut audio, 0, language, source);
+            let next = current(&rack);
+            assert_eq!(next.is_foreign(), language == "Luau");
+            assert!(!next.ptr_eq(&first));
+            assert!(!original.is_connected());
+            assert!(later.is_connected());
+            assert!(Arc::ptr_eq(&channel_at(&rack, 2).unwrap(), &later));
+            assert!(rack.undo_edit(0).is_some());
+            pump(&mut rack, &mut audio, 3);
+            assert!(current(&rack).ptr_eq(&first));
+            assert!(original.is_connected());
+            assert!(Arc::ptr_eq(&channel_at(&rack, 0).unwrap(), &original));
+        }
     }
 }

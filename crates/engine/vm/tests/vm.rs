@@ -421,3 +421,18 @@ fn fused_compare_and_mask_runs_match_the_plain_ops() {
     assert_eq!(b.cell(4), Some(1));
     assert_eq!(b.cell(5), Some(9));
 }
+
+#[test]
+fn executable_bytecode_binds_vm_to_immutable_program() {
+    use kontra_vm::{Executable, Vm};
+    for value in [41, 99] {
+        let executable =
+            Executable::bytecode(program(vec![Op::Int(value), Op::Store(0), Op::Exit]));
+        let mut vm = Vm::new(&executable, 4);
+        assert!(vm.is_bound_to(&executable));
+        drop(executable);
+        let co = vm.start(0, 1).expect("start");
+        assert_eq!(vm.run(co, &mut Host::default()), Step::Done);
+        assert_eq!(vm.cell(0), Some(i64::from(value)));
+    }
+}

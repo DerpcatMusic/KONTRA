@@ -1603,6 +1603,7 @@ dependencies = [
  "kontra-ir",
  "kontra-law",
  "kontra-params",
+ "mlua",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

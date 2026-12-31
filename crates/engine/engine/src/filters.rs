@@ -266,24 +266,13 @@ impl Engine {
         self.build_voice_racks();
         let guarded =
             kontra_racks::group_racks::groups_with_zone_pan_guard(&self.groups, &self.plan.zones);
-        let has_redirect_output = self.plan.scripts.iter().any(|s| {
-            s.program.code.iter().any(|op| {
-                matches!(
-                    op,
-                    kontra_vm::Op::Host {
-                        action: kontra_vm::Action::RedirectOutput,
-                        ..
-                    }
-                )
-            })
-        });
         let b = build_chains_for_with_redirects(
             &guarded,
             &self.voice_units,
             &self.plan.impulses,
             self.buses.len(),
             self.graph_groups(),
-            has_redirect_output,
+            self.plan.redirects_output(),
             self.rate,
         );
         (

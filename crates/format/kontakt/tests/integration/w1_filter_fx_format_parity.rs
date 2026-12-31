@@ -91,7 +91,7 @@ fn compile_ksp_real_pars(src: &str) -> ScriptPlan {
         })
         .collect();
     ScriptPlan {
-        program: script.program.clone(),
+        executable: kontra_engine::Executable::bytecode(script.program.clone()),
         callbacks: Callbacks {
             init: entry(CallbackKind::Init),
             note: entry(CallbackKind::Note),
@@ -135,7 +135,6 @@ fn compile_ksp_real_pars(src: &str) -> ScriptPlan {
         warp_modes: vec![],
         mod_kinds: vec![],
         knobs,
-        foreign: None,
         files: None,
         arrays: vec![],
         data: vec![],

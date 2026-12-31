@@ -840,7 +840,7 @@ fn control(
         .enumerate()
         .find_map(|(n, (script, ir))| {
             let slot = u8::try_from(n).ok()?;
-            if let Some(foreign) = &script.foreign {
+            if let Some(foreign) = script.executable.as_foreign() {
                 let id = foreign.controls().iter().rposition(|c| c == name)?;
                 let value = value.parse::<f64>().ok()?.to_bits() as i64;
                 return Some((slot, i32::try_from(id).ok()?, value));

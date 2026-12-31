@@ -2251,7 +2251,7 @@ mod click_audit {
     /// smoothly after `aux_dirty[aux]` drops to 0.
     #[test]
     fn mix_out_multi_aux_out_no_double_process_and_smooth_tail_c2_n4() {
-        use kontra_engine::{Callbacks, Controls, EnginePars, LookPars, ScriptPlan};
+        use kontra_engine::{Callbacks, Controls, EnginePars, Executable, LookPars, ScriptPlan};
         use kontra_ksp::{CallbackKind, FIRST_UI_ID, SYMBOL_BASE};
 
         let src = r#"
@@ -2262,7 +2262,7 @@ end on
         let compiled = kontra_ksp::compile(src, &[]).expect("compile aux redirect script");
         let entry = |kind| compiled.callback(kind, None);
         let script_plan = ScriptPlan {
-            program: compiled.program.clone(),
+            executable: Executable::bytecode(compiled.program.clone()),
             callbacks: Callbacks {
                 init: entry(CallbackKind::Init),
                 note: entry(CallbackKind::Note),
@@ -2305,7 +2305,6 @@ end on
             warp_modes: vec![],
             mod_kinds: vec![],
             knobs: vec![],
-            foreign: None,
             files: None,
             arrays: vec![],
             data: vec![],

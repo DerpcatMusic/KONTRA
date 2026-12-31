@@ -235,3 +235,167 @@ fn proprietary_nki_and_ufs_return_clean_format_error_in_core_mode() {
         );
     }
 }
+
+#[test]
+fn native_and_compatibility_scripts_play_the_same_octave() {
+    let dir = TempDir::new("script_ir_octave");
+    write_sine_wav(&dir.join("tone.wav"), 220.0, 0.7, 24_000, &[]);
+    let render = |header: &str, key| {
+        let path = dir.join(format!("patch-{}-{key}.kontra", header.len()));
+        std::fs::write(
+            &path,
+            format!(
+                r#"version = 3
+{header}
+[[groups]]
+[[groups.zones]]
+sample = "tone.wav"
+root = 60
+tags = {{ section = "strings" }}
+"#
+            ),
+        )
+        .unwrap();
+        let (mut rack, mut audio) = new_offline_rack();
+        rack.load(0, &path).unwrap();
+        pump(&mut rack, &mut audio, 4);
+        render_stereo_note(&mut rack, &mut audio, key, 110, 12)
+    };
+    let reference = render("", 72);
+    assert!(peak_stereo(&reference) > 0.05);
+    let check = |header: &str| {
+        let out = render(header, 60);
+        assert!(peak_stereo(&out) > 0.05);
+        let difference = reference
+            .iter()
+            .zip(&out)
+            .flat_map(|(a, b)| [a[0] - b[0], a[1] - b[1]])
+            .map(f32::abs)
+            .fold(0.0, f32::max);
+        assert!(
+            difference < 1e-5,
+            "octave mismatch {difference} for {header}"
+        );
+    };
+    check(
+        r#"[builder]
+source = '''
+local K = require("@kontra/v1")
+local bank = K.zones { section = "strings" }
+return K.instrument {
+    id = "octave", source = bank,
+    bindings = { K.bind { target = bank, property = "tune", value = 12 } },
+}
+'''"#,
+    );
+    check(
+        r#"[[scripts]]
+dialect = "lua"
+source = "function onNote(e) e.note = e.note + 12 postEvent(e) end""#,
+    );
+    #[cfg(feature = "compat")]
+    check(
+        r#"[[scripts]]
+dialect = "ksp"
+source = '''
+on note
+    change_note($EVENT_ID, $EVENT_NOTE + 12)
+end on
+'''"#,
+    );
+}
+
+#[test]
+fn native_blend_moves_a_sounding_note_without_a_script_vm() {
+    use crate::support::{note_on_midi, pump_events, timed_cc};
+    let dir = TempDir::new("native_blend");
+    write_sine_wav(&dir.join("tone.wav"), 440.0, 0.7, 48_000, &[]);
+    let path = dir.join("blend.kontra");
+    std::fs::write(
+        &path,
+        r#"version = 3
+[builder]
+source = '''
+local K = require("@kontra/v1")
+return K.instrument {
+    id = "wheel", source = K.zones {},
+    dynamics = K.blend { input = K.cc(1), layers = { "soft", "loud" } },
+    morph = K.morph { input = K.cc(74), tag = "color", stops = { "reed", "glass" }, law = "linear" },
+}
+'''
+[[groups]]
+[[groups.zones]]
+sample = "tone.wav"
+volume_db = -20.0
+tags = { layer = "soft", color = "reed" }
+[[groups.zones]]
+sample = "tone.wav"
+tags = { layer = "loud", color = "reed" }
+[[groups.zones]]
+sample = "tone.wav"
+volume_db = -26.0
+tags = { layer = "soft", color = "glass" }
+[[groups.zones]]
+sample = "tone.wav"
+volume_db = -6.0
+tags = { layer = "loud", color = "glass" }
+"#,
+    )
+    .unwrap();
+    let (mut rack, mut audio) = new_offline_rack();
+    rack.load(0, &path).unwrap();
+    pump(&mut rack, &mut audio, 4);
+    assert!(rack.part_script_statuses(0).is_empty());
+    pump_events(
+        &mut rack,
+        &mut audio,
+        &[(0, timed_cc(1, 0).body), (1, note_on_midi(0, 60, 110))],
+        12,
+    );
+    let soft = peak_stereo(&pump(&mut rack, &mut audio, 4));
+    pump_events(&mut rack, &mut audio, &[(0, timed_cc(1, 127).body)], 12);
+    let loud = peak_stereo(&pump(&mut rack, &mut audio, 4));
+    assert!(
+        soft > 0.001 && (9.8..10.2).contains(&(loud / soft)),
+        "soft {soft}, loud {loud}"
+    );
+    pump_events(&mut rack, &mut audio, &[(0, timed_cc(74, 127).body)], 12);
+    let glass = peak_stereo(&pump(&mut rack, &mut audio, 4));
+    assert!(
+        (0.49..0.51).contains(&(glass / loud)),
+        "loud {loud}, glass {glass}"
+    );
+    pump_events(&mut rack, &mut audio, &[(0, timed_cc(1, 0).body)], 12);
+    let quiet = peak_stereo(&pump(&mut rack, &mut audio, 4));
+    assert!(
+        (0.49..0.51).contains(&(quiet / soft)),
+        "soft {soft}, quiet {quiet}"
+    );
+}
+
+#[test]
+fn native_project_reload_rebuilds_when_only_the_entry_changes() {
+    let dir = TempDir::new("native_reload");
+    let path = dir.join("reload.kontra.d");
+    std::fs::create_dir_all(&path).unwrap();
+    write_sine_wav(&path.join("tone.wav"), 440.0, 0.7, 24_000, &[]);
+    std::fs::write(
+        path.join("instrument.toml"),
+        r#"version = 3
+builder = { entry = "instrument.luau" }
+[[groups]]
+[[groups.zones]]
+sample = "tone.wav"
+tags = { mic = "main" }
+"#,
+    )
+    .unwrap();
+    let entry = path.join("instrument.luau");
+    let source = r#"local K = require("@kontra/v1")
+return K.instrument { id = "live", source = K.zones { mic = "main" } }"#;
+    std::fs::write(&entry, source).unwrap();
+    kontra_host::instrument::read(&path).unwrap();
+    std::fs::write(&entry, source.replace("main", "room")).unwrap();
+    let err = kontra_host::instrument::read(&path).unwrap_err();
+    assert!(err.to_string().contains("matched nothing"), "{err}");
+}

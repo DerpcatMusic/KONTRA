@@ -142,47 +142,95 @@ impl PartLuaRuntime {
         midi_flags: Arc<AtomicU8>,
     ) {
         self.reset();
-        let single = channels.len() == 1;
-        for (ch, _) in &channels {
-            ch.connect();
-            if single {
-                ch.attach_midi_flags_sink(Arc::clone(&midi_flags));
-            }
-        }
-        self.midi_flags = Some(midi_flags);
-        self.channels = channels;
         self.slot_sample = slot_samples;
-        self.refresh_midi_flags();
+        self.restore_channels(channels, midi_flags);
     }
 
-    pub(super) fn replace_slot_channel(
+    pub(super) fn channels(&self) -> &[(Arc<RuntimeChannel>, String)] {
+        &self.channels
+    }
+
+    pub(super) fn restore_channels(
         &mut self,
-        slot: usize,
-        channel: Arc<RuntimeChannel>,
+        channels: Vec<(Arc<RuntimeChannel>, String)>,
         midi_flags: Arc<AtomicU8>,
     ) {
-        channel.connect();
-        self.midi_flags = Some(Arc::clone(&midi_flags));
-        if let Some((old, _dir)) = self.channels.get_mut(slot) {
-            old.disconnect();
-            *old = channel;
-        } else {
-            self.channels.push((channel, String::new()));
+        for (ch, _) in &self.channels {
+            ch.disconnect();
         }
-        if self.channels.len() == 1
-            && let Some((ch, _)) = self.channels.first()
-        {
+        self.pending_replies.clear();
+        self.channels = channels;
+        for (ch, _) in &self.channels {
+            ch.connect();
+        }
+        self.route_midi_flags(midi_flags);
+    }
+
+    fn route_midi_flags(&mut self, midi_flags: Arc<AtomicU8>) {
+        self.midi_flags = Some(Arc::clone(&midi_flags));
+        if let [(ch, _)] = self.channels.as_slice() {
             ch.attach_midi_flags_sink(midi_flags);
+        } else {
+            for (ch, _) in &self.channels {
+                ch.detach_midi_flags_sink();
+            }
         }
         self.refresh_midi_flags();
     }
 
-    pub(super) fn remove_slot_channel(&mut self, slot: usize) {
-        if slot < self.channels.len() {
-            let (old, _) = self.channels.remove(slot);
-            old.disconnect();
+    // The loader stores only successful Luau channels, in executable order.
+    // Empty slots and bytecode programs have no entry in this dense list.
+    fn channel_index(plan: &Plan, slot: usize) -> usize {
+        plan.scripts
+            .iter()
+            .take(slot)
+            .filter(|s| s.is_foreign())
+            .count()
+    }
+
+    pub(super) fn slot_channel(
+        &self,
+        plan: &Plan,
+        slot: usize,
+    ) -> Option<&(Arc<RuntimeChannel>, String)> {
+        if !plan.scripts.get(slot)?.is_foreign() {
+            return None;
         }
-        self.refresh_midi_flags();
+        self.channels.get(Self::channel_index(plan, slot))
+    }
+
+    pub(super) fn update_slot_channel(
+        &mut self,
+        previous: &Plan,
+        slot: usize,
+        next: Option<(Arc<RuntimeChannel>, String)>,
+        midi_flags: Arc<AtomicU8>,
+    ) {
+        let idx = Self::channel_index(previous, slot);
+        let remove = self.slot_channel(previous, slot).is_some();
+        let insert = next.is_some();
+        if !remove && !insert {
+            return;
+        }
+        // Undelivered replies belong to their original machine, even when a
+        // neighboring language change shifts their channel index.
+        self.pending_replies.retain_mut(|(at, _)| {
+            if remove && *at == idx {
+                return false;
+            }
+            if *at >= idx {
+                *at = *at + usize::from(insert) - usize::from(remove);
+            }
+            true
+        });
+        if remove {
+            self.channels.remove(idx).0.disconnect();
+        }
+        if let Some((channel, dir)) = next {
+            channel.connect();
+            self.channels.insert(idx, (channel, dir));
+        }
+        self.route_midi_flags(midi_flags);
     }
 
     fn script_dir(&self, rt_idx: usize) -> &str {

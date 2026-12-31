@@ -1,44 +1,128 @@
-//! A script slot's machine: the bytecode interpreter, or a front end that
-//! runs its own language against the same host calls.
+//! A script slot's immutable [`Executable`] and its bound runtime [`Vm`]:
+//! either the bytecode interpreter bound to an [`Arc<Program>`] or a
+//! foreign-language machine bound to an [`Arc<dyn Foreign>`].
 
 use std::sync::Arc;
 
 use crate::{
-    CoId, ExternalSync, Faults, Foreign, HostApi, Instance, Machine, PageGeom, Program, Step, Text,
-    WidgetGeom, WidgetLook,
+    CoId, ExternalSync, Faults, Foreign, HostApi, Instance, Machine, PageGeom, Program, Step,
+    TASKS, Text, WidgetGeom, WidgetLook,
 };
 
-/// One script slot's machine.
+/// Compiled executable code for one script slot: either bytecode for the
+/// built-in VM interpreter or a foreign-language compiled unit.
+///
+/// Both variants share immutable compiled state via [`Arc`], so initial load,
+/// hot-swaps, undo snapshots, and bound [`Vm`] instances share the same
+/// underlying executable without copying bytecode or recompiling.
+#[derive(Clone, Debug)]
+pub enum Executable {
+    /// Compiled bytecode executed by [`Instance`].
+    Bytecode(Arc<Program>),
+    /// Compiled foreign-language code executed by its own [`Machine`].
+    Foreign(Arc<dyn Foreign>),
+}
+
+impl Default for Executable {
+    fn default() -> Self {
+        Self::Bytecode(Arc::default())
+    }
+}
+
+impl Executable {
+    /// Wraps bytecode into a shared immutable [`Executable::Bytecode`].
+    #[must_use]
+    pub fn bytecode(program: impl Into<Arc<Program>>) -> Self {
+        Self::Bytecode(program.into())
+    }
+
+    /// Whether this executable runs on a foreign-language [`Machine`].
+    #[must_use]
+    pub fn is_foreign(&self) -> bool {
+        matches!(self, Self::Foreign(_))
+    }
+
+    /// Borrows the underlying bytecode [`Program`], if this is [`Self::Bytecode`].
+    #[must_use]
+    pub fn as_program(&self) -> Option<&Program> {
+        match self {
+            Self::Bytecode(program) => Some(program),
+            Self::Foreign(_) => None,
+        }
+    }
+
+    /// Borrows the underlying [`Foreign`] compiled unit, if this is [`Self::Foreign`].
+    #[must_use]
+    pub fn as_foreign(&self) -> Option<&dyn Foreign> {
+        match self {
+            Self::Bytecode(_) => None,
+            Self::Foreign(code) => Some(code.as_ref()),
+        }
+    }
+
+    /// Coroutine frame capacity required by a [`Vm`] executing this slot.
+    #[must_use]
+    pub fn coroutine_capacity(&self, coroutines: usize) -> usize {
+        match self {
+            Self::Bytecode(_) => coroutines.max(1),
+            Self::Foreign(_) => TASKS,
+        }
+    }
+
+    /// Whether `self` and `other` share the exact same underlying immutable executable.
+    #[must_use]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Bytecode(a), Self::Bytecode(b)) => Arc::ptr_eq(a, b),
+            (Self::Foreign(a), Self::Foreign(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+/// A bytecode interpreter [`Instance`] permanently bound to its immutable [`Program`].
+pub struct CodeVm {
+    program: Arc<Program>,
+    instance: Instance,
+}
+
+/// A foreign-language [`Machine`] permanently bound to its immutable [`Foreign`] unit.
+pub struct ForeignVm {
+    executable: Arc<dyn Foreign>,
+    machine: Box<dyn Machine>,
+}
+
+/// One script slot's runtime machine, permanently bound to its immutable [`Executable`].
 pub enum Vm {
-    Code(Box<Instance>),
-    Foreign(Box<dyn Machine>),
+    Code(Box<CodeVm>),
+    Foreign(ForeignVm),
 }
 
 /// Generates forwarding methods on [`Vm`] across `Code` and `Foreign` variants.
 macro_rules! delegate_vm {
     (@body both $self:ident $name:ident ($($arg:ident),*)) => {
         match $self {
-            Self::Code(vm) => vm.$name($($arg),*),
-            Self::Foreign(m) => m.$name($($arg),*),
+            Self::Code(vm) => vm.instance.$name($($arg),*),
+            Self::Foreign(m) => m.machine.$name($($arg),*),
         }
     };
     (@body code $self:ident $name:ident ($($arg:ident),*) = $default:expr) => {
         match $self {
-            Self::Code(vm) => vm.$name($($arg),*),
+            Self::Code(vm) => vm.instance.$name($($arg),*),
             Self::Foreign(_) => $default,
         }
     };
     (@body code $self:ident $name:ident ($($arg:ident),*)) => {
-        if let Self::Code(vm) = $self { vm.$name($($arg),*); }
+        if let Self::Code(vm) = $self { vm.instance.$name($($arg),*); }
     };
     (@body foreign $self:ident $name:ident ($($arg:ident),*) = $default:expr) => {
         match $self {
             Self::Code(_) => $default,
-            Self::Foreign(m) => m.$name($($arg),*),
+            Self::Foreign(m) => m.machine.$name($($arg),*),
         }
     };
     (@body foreign $self:ident $name:ident ($($arg:ident),*)) => {
-        if let Self::Foreign(m) = $self { m.$name($($arg),*); }
+        if let Self::Foreign(m) = $self { m.machine.$name($($arg),*); }
     };
     () => {};
     ($(#[$meta:meta])* $route:ident fn $name:ident(&mut self $(, $arg:ident: $ty:ty)*) $(-> $ret:ty)? $(= $default:expr)?; $($rest:tt)*) => {
@@ -60,20 +144,46 @@ macro_rules! delegate_vm {
 }
 
 impl Vm {
-    /// `foreign`'s machine, else the interpreter with `coroutines` slots. Not real-time.
+    /// Builds a runtime machine permanently bound to `executable`. Not real-time.
     #[must_use]
-    pub fn new(program: &Program, coroutines: usize, foreign: Option<&Arc<dyn Foreign>>) -> Self {
-        match foreign {
-            Some(code) => Self::Foreign(code.machine()),
-            None => Self::Code(Box::new(Instance::new(program, coroutines.max(1)))),
+    pub fn new(executable: &Executable, coroutines: usize) -> Self {
+        match executable {
+            Executable::Bytecode(program) => Self::Code(Box::new(CodeVm {
+                instance: Instance::new(program, coroutines.max(1)),
+                program: Arc::clone(program),
+            })),
+            Executable::Foreign(code) => Self::Foreign(ForeignVm {
+                machine: code.machine(),
+                executable: Arc::clone(code),
+            }),
         }
     }
 
+    /// Runs `co` against the immutable [`Executable`] bound at construction.
     #[inline]
-    pub fn run(&mut self, program: &Program, co: CoId, host: &mut dyn HostApi) -> Step {
+    pub fn run(&mut self, co: CoId, host: &mut dyn HostApi) -> Step {
         match self {
-            Self::Code(vm) => vm.run(program, co, host),
-            Self::Foreign(m) => m.run(co, host),
+            Self::Code(vm) => vm.instance.run(&vm.program, co, host),
+            Self::Foreign(m) => m.machine.run(co, host),
+        }
+    }
+
+    /// Number of concurrent callback slots allocated by this machine.
+    #[must_use]
+    pub fn coroutine_capacity(&self) -> usize {
+        match self {
+            Self::Code(vm) => vm.instance.coroutines.len(),
+            Self::Foreign(_) => TASKS,
+        }
+    }
+
+    /// Whether this VM is bound to the exact same immutable [`Executable`].
+    #[must_use]
+    pub fn is_bound_to(&self, executable: &Executable) -> bool {
+        match (self, executable) {
+            (Self::Code(vm), Executable::Bytecode(program)) => Arc::ptr_eq(&vm.program, program),
+            (Self::Foreign(vm), Executable::Foreign(code)) => Arc::ptr_eq(&vm.executable, code),
+            _ => false,
         }
     }
 
@@ -81,8 +191,8 @@ impl Vm {
     #[must_use]
     pub fn is_running(&self, matches: impl Fn(u64) -> bool) -> bool {
         match self {
-            Self::Code(vm) => vm.find(matches).is_some(),
-            Self::Foreign(m) => m.is_running(&matches),
+            Self::Code(vm) => vm.instance.find(matches).is_some(),
+            Self::Foreign(m) => m.machine.is_running(&matches),
         }
     }
 
@@ -90,10 +200,10 @@ impl Vm {
     pub fn stop_wait(&mut self, matches: impl Fn(u64) -> bool, rest: bool) -> Option<(CoId, u32)> {
         match self {
             Self::Code(vm) => {
-                let co = vm.find(matches)?;
-                Some((co, vm.stop_wait(co, rest)?))
+                let co = vm.instance.find(matches)?;
+                Some((co, vm.instance.stop_wait(co, rest)?))
             }
-            Self::Foreign(m) => m.stop_wait(&matches, rest),
+            Self::Foreign(m) => m.machine.stop_wait(&matches, rest),
         }
     }
 
@@ -101,8 +211,8 @@ impl Vm {
     #[must_use]
     pub fn runs(&self) -> u32 {
         match self {
-            Self::Code(vm) => vm.changes,
-            Self::Foreign(m) => m.runs(),
+            Self::Code(vm) => vm.instance.changes,
+            Self::Foreign(m) => m.machine.runs(),
         }
     }
 
@@ -110,7 +220,7 @@ impl Vm {
     #[must_use]
     pub fn cells(&self, range: std::ops::Range<usize>) -> Option<&[i64]> {
         match self {
-            Self::Code(vm) => vm.cells.get(range),
+            Self::Code(vm) => vm.instance.cells.get(range),
             Self::Foreign(_) => None,
         }
     }
@@ -119,7 +229,7 @@ impl Vm {
     #[must_use]
     pub fn texts(&self, range: std::ops::Range<usize>) -> Option<&[Text]> {
         match self {
-            Self::Code(vm) => vm.texts.get(range),
+            Self::Code(vm) => vm.instance.texts.get(range),
             Self::Foreign(_) => None,
         }
     }
@@ -130,6 +240,8 @@ impl Vm {
         #[must_use] both fn context(&self, co: CoId) -> Option<u64>;
         #[must_use] both fn faults(&self) -> Faults;
 
+        /// Whether the interpreter has published its controls to sibling scripts.
+        #[must_use] code fn exposed_controls(&self) -> bool = false;
         /// The next run yields after `turns` loop turns (the interpreter only).
         code fn set_fuel(&mut self, turns: u32);
         /// Loop turns the last [`Vm::run`] made (the interpreter's; 0 for a foreign machine).

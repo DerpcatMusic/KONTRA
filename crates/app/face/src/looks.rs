@@ -27,7 +27,8 @@ pub trait Looks {
 
 impl Looks for Engine {
     fn exposed_controls(&self, slot: u8) -> bool {
-        matches!(self.vm(slot), Some(kontra_engine::Vm::Code(vm)) if vm.exposed_controls())
+        self.vm(slot)
+            .is_some_and(kontra_engine::Vm::exposed_controls)
     }
 
     fn control_look(&self, slot: u8, id: i32) -> Option<ControlLook<'_>> {

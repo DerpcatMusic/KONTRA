@@ -88,7 +88,7 @@ pub use kontra_vm::diagnostics::{
     MAX_RUNTIME_GAP_ACTIONS, MAX_RUNTIME_GAP_PARS, ParGapKind, RuntimeGapSnapshot,
 };
 pub use kontra_vm::{
-    Action, Faults, Foreign, Op, PageGeom, Program, Text, Vm, WidgetGeom, WidgetLook,
+    Action, Executable, Faults, Foreign, Op, PageGeom, Program, Text, Vm, WidgetGeom, WidgetLook,
 };
 pub use kontra_voice::{Ahdsr, Envelope, Loop, Region, RenderMode, drain_retired, retired_len};
 pub use ledger::NoteRef;
@@ -863,28 +863,11 @@ impl Engine {
             .unwrap_or(0)
             .max(plan.groups.len());
         let script_count = plan.scripts.len();
-        let vms = plan
-            .scripts
-            .iter()
-            .map(|s| {
-                Some(kontra_vm::Vm::new(
-                    &s.program,
-                    s.coroutines,
-                    s.foreign.as_ref(),
-                ))
-            })
-            .collect();
+        let vms = plan.scripts.iter().map(|s| Some(s.build_vm())).collect();
         let co_frames: Box<[Box<[Option<CallbackFrame>]>]> = plan
             .scripts
             .iter()
-            .map(|s| {
-                let cap = if s.foreign.is_some() {
-                    kontra_vm::TASKS
-                } else {
-                    s.coroutines.max(1)
-                };
-                vec![None; cap].into_boxed_slice()
-            })
+            .map(|s| vec![None; s.coroutine_capacity()].into_boxed_slice())
             .collect();
         let co_wait_streak: Box<[Box<[u32]>]> = co_frames
             .iter()
@@ -2095,7 +2078,7 @@ mod release_regression {
             max_stack: 4,
         };
         let script = ScriptPlan {
-            program,
+            executable: Executable::bytecode(program),
             callbacks: Callbacks {
                 init: Some(0),
                 ..Callbacks::default()
@@ -2118,7 +2101,6 @@ mod release_regression {
             warp_modes: Vec::new(),
             mod_kinds: Vec::new(),
             knobs: Vec::new(),
-            foreign: None,
             files: None,
             arrays: Vec::new(),
             hears_own_releases: true,

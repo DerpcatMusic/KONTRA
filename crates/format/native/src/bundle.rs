@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use kontra_ir as ir;
 use serde::{Deserialize, Serialize};
 
-use crate::folder::{normalize_rel_str, read_folder, safe_relative_path, write_folder};
+use crate::folder::{normalize_rel_str, read_manifest, safe_relative_path, write_folder};
 use crate::schema::{BUNDLE_MAGIC, InstrumentSpec, NativeUiSpec};
 use crate::sha256::Sha256;
 use crate::{Error, check_version, to_ir_with_sample_resolver};
@@ -529,8 +529,17 @@ pub fn pack_bundle(
         fs::create_dir_all(parent)?;
     }
 
-    let mut manifest = spec.clone();
-    manifest.version = crate::FORMAT_VERSION;
+    // Ship resolved data, never the author's builder text.
+    let mut linked;
+    let spec = if matches!(spec.builder, Some(crate::BuilderSpec::Entry(_))) {
+        linked = spec.clone();
+        crate::folder::read_builder(&mut linked, base_dir)?;
+        &linked
+    } else {
+        spec
+    };
+    let mut manifest = crate::builder::resolve(spec)?.into_owned();
+    manifest.version = crate::schema::DATA_VERSION;
     let effective_ui = ui.cloned().or_else(|| manifest.ui.take());
 
     // Materialize any external script sources into manifest so the bundle is self-contained.
@@ -665,7 +674,7 @@ pub fn pack_bundle(
     };
 
     let toc = BundleToc {
-        version: crate::FORMAT_VERSION,
+        version: crate::schema::DATA_VERSION,
         entries,
     };
     let toc_bytes = serde_json::to_vec(&toc)?;
@@ -694,8 +703,8 @@ pub fn pack_bundle(
 /// Packs an unpacked `*.kontra.d/` creator folder into a single seekable
 /// `.kontra` v2 bundle.
 pub fn pack_folder_to_bundle(folder_dir: &Path, out_path: &Path) -> Result<BundleToc, Error> {
-    let loaded = read_folder(folder_dir)?;
-    pack_bundle(out_path, &loaded.spec, loaded.ui.as_ref(), folder_dir)
+    let (spec, ui) = read_manifest(folder_dir)?;
+    pack_bundle(out_path, &spec, ui.as_ref(), folder_dir)
 }
 
 /// Unpacks a `.kontra` v2 bundle back into a human-editable `*.kontra.d/` folder.

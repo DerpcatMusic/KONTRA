@@ -370,7 +370,7 @@ fn onset_route_trace_records_sample_and_envelope_values() {
 #[test]
 fn script_controller_callback_links_indirect_route_evaluations() {
     use kontra_engine::{
-        Action, Callbacks, Controls, EnginePars, Op, Program, RouteUnit, ScriptPlan,
+        Action, Callbacks, Controls, EnginePars, Executable, Op, Program, RouteUnit, ScriptPlan,
     };
     use kontra_vm::Returns;
     let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
@@ -384,7 +384,7 @@ fn script_controller_callback_links_indirect_route_evaluations() {
             .law(ir::RouteLaw::Gain(ir::Curve::Depth { power: 1 })),
     }];
     plan.scripts.push(ScriptPlan {
-        program: Program {
+        executable: Executable::bytecode(Program {
             code: vec![
                 Op::Int(0),
                 Op::Int(-6000),
@@ -398,7 +398,7 @@ fn script_controller_callback_links_indirect_route_evaluations() {
             ],
             max_stack: 4,
             ..Program::default()
-        },
+        }),
         callbacks: Callbacks {
             controller: Some(0),
             ..Callbacks::default()
@@ -422,7 +422,6 @@ fn script_controller_callback_links_indirect_route_evaluations() {
         warp_modes: vec![],
         mod_kinds: vec![],
         knobs: vec![],
-        foreign: None,
         files: None,
         arrays: Vec::new(),
         hears_own_releases: false,

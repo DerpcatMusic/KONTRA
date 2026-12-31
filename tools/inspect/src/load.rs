@@ -173,7 +173,7 @@ pub fn run(path: &Path, decode_assets: bool) -> Result<(Value, String)> {
                 );
                 fields.insert(
                     "callback_entry_kind".into(),
-                    json!(if script.foreign.is_some() {
+                    json!(if script.is_foreign() {
                         "foreign_dispatch"
                     } else {
                         "bytecode_offset"
