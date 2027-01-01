@@ -381,15 +381,13 @@ fn advance_smooth(mut cur: f32, tgt: f32, alpha: f32, frames: usize) -> f32 {
 }
 
 /// Accumulates a fading outgoing engine's rendered stem `src` into `out` at its
-/// frozen stereo gains `(cur_l, cur_r)`, smoothed master `(m0 -> tgt_m)`, and
+/// frozen stereo gains `(cur_l, cur_r)` and
 /// linear fade envelope `(start_left.. -> 0) / total`.
 #[inline]
 fn mix_fading_out(
     out: &mut [[f32; 2]],
     src: &[[f32; 2]],
     (cur_l, cur_r): (f32, f32),
-    (m0, tgt_m): (f32, f32),
-    alpha: f32,
     start_left: u32,
     total: f32,
 ) {
@@ -401,16 +399,11 @@ fn mix_fading_out(
     let step_l = cur_l * inv_total;
     let step_r = cur_r * inv_total;
     let mut rem = start_left;
-    let master_settled = (m0 - tgt_m).abs() <= 1e-6;
-    let mut m = if master_settled { tgt_m } else { m0 };
     for (o, s) in out.iter_mut().take(n).zip(src.iter()) {
-        if !master_settled {
-            m += (tgt_m - m) * alpha;
-        }
         let f = rem as f32;
         rem -= 1;
-        o[0] = o[0].algebraic_add(s[0].algebraic_mul(f.algebraic_mul(step_l)).algebraic_mul(m));
-        o[1] = o[1].algebraic_add(s[1].algebraic_mul(f.algebraic_mul(step_r)).algebraic_mul(m));
+        o[0] = o[0].algebraic_add(s[0].algebraic_mul(f.algebraic_mul(step_l)));
+        o[1] = o[1].algebraic_add(s[1].algebraic_mul(f.algebraic_mul(step_r)));
     }
 }
 
@@ -458,7 +451,7 @@ fn stereo_peak(buf: &[[f32; 2]], peak: &mut [f32; 2]) {
     *peak = [l, r];
 }
 
-/// Smoothly glides stereo part gains and master across `out` using a fixed-time
+/// Smoothly glides stereo part gains across `out` using a fixed-time
 /// sample-rate-invariant one-pole smoother (~6 ms), invariant to block size and
 /// 1-sample automation chunk splits. Returns the final `(l, r)` gain values.
 #[inline]
@@ -467,7 +460,6 @@ fn mix_into_ramped(
     src: &[[f32; 2]],
     (l0, l1): (f32, f32),
     (r0, r1): (f32, f32),
-    (m0, m1): (f32, f32),
     alpha: f32,
     peak: &mut [f32; 2],
 ) -> (f32, f32) {
@@ -475,18 +467,17 @@ fn mix_into_ramped(
     if n == 0 {
         return (l0, r0);
     }
-    let (mut l, mut r, mut m) = (l0, r0, m0);
+    let (mut l, mut r) = (l0, r0);
     let (mut max_l, mut max_r) = (peak[0], peak[1]);
     for (o, s) in out.iter_mut().take(n).zip(src.iter()) {
         l += (l1 - l) * alpha;
         r += (r1 - r) * alpha;
-        m += (m1 - m) * alpha;
         let a = s[0].algebraic_mul(l);
         let b = s[1].algebraic_mul(r);
         max_l = max_l.max(a.abs());
         max_r = max_r.max(b.abs());
-        o[0] = o[0].algebraic_add(a.algebraic_mul(m));
-        o[1] = o[1].algebraic_add(b.algebraic_mul(m));
+        o[0] = o[0].algebraic_add(a);
+        o[1] = o[1].algebraic_add(b);
     }
     *peak = [max_l, max_r];
     let end_l = if (l - l1).abs() <= 1e-6 { l1 } else { l };
@@ -494,16 +485,9 @@ fn mix_into_ramped(
     (end_l, end_r)
 }
 
-/// Accumulates panned `src` into `out` scaled by `master`, updating stereo `peak`.
+/// Accumulates panned `src` into `out`, updating stereo `peak` before master gain.
 #[inline]
-fn mix_into(
-    out: &mut [[f32; 2]],
-    src: &[[f32; 2]],
-    l: f32,
-    r: f32,
-    master: f32,
-    peak: &mut [f32; 2],
-) {
+fn mix_into(out: &mut [[f32; 2]], src: &[[f32; 2]], l: f32, r: f32, peak: &mut [f32; 2]) {
     let n = out.len().min(src.len());
     let (Some(out), Some(src)) = (out.get_mut(..n), src.get(..n)) else {
         return;
@@ -512,67 +496,35 @@ fn mix_into(
     let mut pk_r = [peak[1]; 4];
     let (o_chunks, o_rem) = out.as_chunks_mut::<4>();
     let (s_chunks, s_rem) = src.as_chunks::<4>();
-    if master == 1.0 {
-        for (oc, sc) in o_chunks.iter_mut().zip(s_chunks.iter()) {
-            for (((o, s), pl), pr) in oc
-                .iter_mut()
-                .zip(sc.iter())
-                .zip(pk_l.iter_mut())
-                .zip(pk_r.iter_mut())
-            {
-                let a = s[0].algebraic_mul(l);
-                let b = s[1].algebraic_mul(r);
-                *pl = pl.max(a.abs());
-                *pr = pr.max(b.abs());
-                o[0] = o[0].algebraic_add(a);
-                o[1] = o[1].algebraic_add(b);
-            }
-        }
-        let (mut max_l, mut max_r) = (peak[0], peak[1]);
-        for (pl, pr) in pk_l.into_iter().zip(pk_r) {
-            max_l = max_l.max(pl);
-            max_r = max_r.max(pr);
-        }
-        for (o, s) in o_rem.iter_mut().zip(s_rem.iter()) {
+    for (oc, sc) in o_chunks.iter_mut().zip(s_chunks.iter()) {
+        for (((o, s), pl), pr) in oc
+            .iter_mut()
+            .zip(sc.iter())
+            .zip(pk_l.iter_mut())
+            .zip(pk_r.iter_mut())
+        {
             let a = s[0].algebraic_mul(l);
             let b = s[1].algebraic_mul(r);
-            max_l = max_l.max(a.abs());
-            max_r = max_r.max(b.abs());
+            *pl = pl.max(a.abs());
+            *pr = pr.max(b.abs());
             o[0] = o[0].algebraic_add(a);
             o[1] = o[1].algebraic_add(b);
         }
-        *peak = [max_l, max_r];
-    } else {
-        for (oc, sc) in o_chunks.iter_mut().zip(s_chunks.iter()) {
-            for (((o, s), pl), pr) in oc
-                .iter_mut()
-                .zip(sc.iter())
-                .zip(pk_l.iter_mut())
-                .zip(pk_r.iter_mut())
-            {
-                let a = s[0].algebraic_mul(l);
-                let b = s[1].algebraic_mul(r);
-                *pl = pl.max(a.abs());
-                *pr = pr.max(b.abs());
-                o[0] = o[0].algebraic_add(a.algebraic_mul(master));
-                o[1] = o[1].algebraic_add(b.algebraic_mul(master));
-            }
-        }
-        let (mut max_l, mut max_r) = (peak[0], peak[1]);
-        for (pl, pr) in pk_l.into_iter().zip(pk_r) {
-            max_l = max_l.max(pl);
-            max_r = max_r.max(pr);
-        }
-        for (o, s) in o_rem.iter_mut().zip(s_rem.iter()) {
-            let a = s[0].algebraic_mul(l);
-            let b = s[1].algebraic_mul(r);
-            max_l = max_l.max(a.abs());
-            max_r = max_r.max(b.abs());
-            o[0] = o[0].algebraic_add(a.algebraic_mul(master));
-            o[1] = o[1].algebraic_add(b.algebraic_mul(master));
-        }
-        *peak = [max_l, max_r];
     }
+    let (mut max_l, mut max_r) = (peak[0], peak[1]);
+    for (pl, pr) in pk_l.into_iter().zip(pk_r) {
+        max_l = max_l.max(pl);
+        max_r = max_r.max(pr);
+    }
+    for (o, s) in o_rem.iter_mut().zip(s_rem.iter()) {
+        let a = s[0].algebraic_mul(l);
+        let b = s[1].algebraic_mul(r);
+        max_l = max_l.max(a.abs());
+        max_r = max_r.max(b.abs());
+        o[0] = o[0].algebraic_add(a);
+        o[1] = o[1].algebraic_add(b);
+    }
+    *peak = [max_l, max_r];
 }
 
 /// Rack-scoped [`MultiBridge`] connecting `.nkm` multi-script `*_m` commands
@@ -1412,17 +1364,10 @@ impl RackAudio {
                 parallel_mask = 0;
             }
         }
-        if parallel_mask != 0 {
-            self.events.clear();
-            for (n, slot) in self.parts.iter_mut().enumerate().take(MAX_PARTS) {
-                if (parallel_mask & (1u64 << n)) == 0 {
-                    continue;
-                }
-                let Some(p) = slot else {
-                    continue;
-                };
-                let t_mod = profiling.then(std::time::Instant::now);
-                let ev_start = self.events.len();
+        // Both render paths route events and compensate transport on the
+        // audio thread. Only the lifetime of the shared event arena differs.
+        let prepare_part =
+            |n: usize, p: &mut Playing, events: &mut Vec<Timed<Event>>, dropped: &mut u64| {
                 let now = p.engine.now();
                 let has_bank = self
                     .channels
@@ -1435,15 +1380,14 @@ impl RackAudio {
                     panic: self.panic,
                     midi_ports: self.midi_ports.as_ref(),
                 };
-                if let Some(prog) = p.route_events(n, &mut self.events, &route, has_bank) {
+                if let Some(prog) = p.route_events(n, events, &route, has_bank) {
                     send_return_copy(
                         &self.channels.program_changes,
                         &self.channels.wake_tick,
-                        &mut self.dropped,
+                        dropped,
                         (n, prog),
                     );
                 }
-                let ev_end = self.events.len();
                 if let Some(bpm) = self.tempo {
                     p.engine.set_tempo(bpm);
                 }
@@ -1454,6 +1398,20 @@ impl RackAudio {
                     let play = p.held.heard(play, now.0, frames as u64);
                     p.engine.set_transport(play, quarters - late, signature);
                 }
+            };
+        if parallel_mask != 0 {
+            self.events.clear();
+            for (n, slot) in self.parts.iter_mut().enumerate().take(MAX_PARTS) {
+                if (parallel_mask & (1u64 << n)) == 0 {
+                    continue;
+                }
+                let Some(p) = slot else {
+                    continue;
+                };
+                let t_mod = profiling.then(std::time::Instant::now);
+                let ev_start = self.events.len();
+                prepare_part(n, p, &mut self.events, &mut self.dropped);
+                let ev_end = self.events.len();
                 p.engine.set_stage_timing(profiling);
                 if let Some(ps) = self.part_scratch.get_mut(n) {
                     ps.event_range = (ev_start, ev_end);
@@ -1513,37 +1471,8 @@ impl RackAudio {
                 )
             } else {
                 let t_mod = profiling.then(std::time::Instant::now);
-                let now = p.engine.now();
                 self.events.clear();
-                let has_bank = self
-                    .channels
-                    .has_bank
-                    .get(n)
-                    .is_some_and(|b| b.load(Ordering::Relaxed));
-                let route = RouteBlock {
-                    input,
-                    played: &self.played,
-                    panic: self.panic,
-                    midi_ports: self.midi_ports.as_ref(),
-                };
-                if let Some(prog) = p.route_events(n, &mut self.events, &route, has_bank) {
-                    send_return_copy(
-                        &self.channels.program_changes,
-                        &self.channels.wake_tick,
-                        &mut self.dropped,
-                        (n, prog),
-                    );
-                }
-                if let Some(bpm) = self.tempo {
-                    p.engine.set_tempo(bpm);
-                }
-                if let Some((play, quarters, signature)) = self.transport {
-                    let late = self.tempo.map_or(0.0, |bpm| {
-                        f64::from(p.held.hold.max()) / self.rate * f64::from(bpm) / 60.0
-                    });
-                    let play = p.held.heard(play, now.0, frames as u64);
-                    p.engine.set_transport(play, quarters - late, signature);
-                }
+                prepare_part(n, p, &mut self.events, &mut self.dropped);
                 if profiling {
                     add_stage(&mut stage_ns, PerfStage::ModControl, ns_since_opt(t_mod));
                 }
@@ -1761,64 +1690,35 @@ impl RackAudio {
             let mut end_lr = None;
             if active_gain {
                 let base_out = usize::from(p.mix.output);
-                let single_src = if was_parallel {
-                    self.part_scratch
-                        .get(n)
-                        .and_then(|ps| ps.scratch.get(..frames))
-                } else {
-                    self.scratch.get(..frames)
+                let mut mix_output = |index: usize, src: &[[f32; 2]]| {
+                    let Some(out) = self
+                        .outputs
+                        .get_mut(index)
+                        .and_then(|o| o.get_mut(..frames))
+                    else {
+                        return;
+                    };
+                    let Some(src) = src.get(..frames) else { return };
+                    end_lr = Some(if settled {
+                        mix_into(out, src, tgt_l, tgt_r, peak);
+                        (tgt_l, tgt_r)
+                    } else {
+                        mix_into_ramped(out, src, (l0, tgt_l), (r0, tgt_r), alpha, peak)
+                    });
+                    if index < OUTPUTS {
+                        written_outputs |= 1u16 << index;
+                    }
                 };
                 if multi_stem {
-                    for (idx, stem_buf) in self.stem_scratch.iter().take(stems).enumerate() {
-                        let out_idx = base_out + idx;
-                        if let (Some(out), Some(src)) = (
-                            self.outputs
-                                .get_mut(out_idx)
-                                .and_then(|o| o.get_mut(..frames)),
-                            stem_buf.get(..frames),
-                        ) {
-                            if settled {
-                                mix_into(out, src, tgt_l, tgt_r, 1.0, peak);
-                                end_lr = Some((tgt_l, tgt_r));
-                            } else {
-                                end_lr = Some(mix_into_ramped(
-                                    out,
-                                    src,
-                                    (l0, tgt_l),
-                                    (r0, tgt_r),
-                                    (1.0, 1.0),
-                                    alpha,
-                                    peak,
-                                ));
-                            }
-                            if out_idx < OUTPUTS {
-                                written_outputs |= 1u16 << out_idx;
-                            }
-                        }
+                    for (idx, stem) in self.stem_scratch.iter().take(stems).enumerate() {
+                        mix_output(base_out + idx, stem);
                     }
-                } else if let (Some(out), Some(src)) = (
-                    self.outputs
-                        .get_mut(base_out)
-                        .and_then(|o| o.get_mut(..frames)),
-                    single_src,
-                ) {
-                    if settled {
-                        mix_into(out, src, tgt_l, tgt_r, 1.0, peak);
-                        end_lr = Some((tgt_l, tgt_r));
-                    } else {
-                        end_lr = Some(mix_into_ramped(
-                            out,
-                            src,
-                            (l0, tgt_l),
-                            (r0, tgt_r),
-                            (1.0, 1.0),
-                            alpha,
-                            peak,
-                        ));
+                } else if was_parallel {
+                    if let Some(ps) = self.part_scratch.get(n) {
+                        mix_output(base_out, &ps.scratch);
                     }
-                    if base_out < OUTPUTS {
-                        written_outputs |= 1u16 << base_out;
-                    }
+                } else {
+                    mix_output(base_out, &self.scratch);
                 }
             }
             (p.cur_l, p.cur_r) = end_lr.unwrap_or_else(|| {
@@ -1853,79 +1753,48 @@ impl RackAudio {
         let alpha = self.mix_smooth;
         for f_slot in &mut self.fading {
             let Some(f) = f_slot.as_mut() else { continue };
-            if f.left == 0 {
-                if let Some(done) = f_slot.take() {
-                    match self.channels.retired.send(done.engine) {
-                        Ok(()) => self.channels.wake_tick.store(true, Ordering::Release),
-                        Err(engine) => {
-                            *f_slot = Some(FadingOut { engine, ..done });
+            if f.left != 0 {
+                let stems = f.stems.clamp(1, OUTPUTS);
+                let start_left = f.left;
+                let total = f.total.max(1) as f32;
+                let base_out = usize::from(f.output);
+                let mut mix_fade = |index: usize, src: &[[f32; 2]]| {
+                    let Some(out) = self
+                        .outputs
+                        .get_mut(index)
+                        .and_then(|o| o.get_mut(..frames))
+                    else {
+                        return;
+                    };
+                    let Some(src) = src.get(..frames) else { return };
+                    mix_fading_out(out, src, (f.cur_l, f.cur_r), start_left, total);
+                    if index < OUTPUTS {
+                        written_outputs |= 1u16 << index;
+                    }
+                };
+                if stems > 1 {
+                    let mut stem_slices: [&mut [[f32; 2]]; OUTPUTS] =
+                        std::array::from_fn(|_| &mut [][..]);
+                    for (dst, buf) in stem_slices
+                        .iter_mut()
+                        .zip(self.stem_scratch.iter_mut().take(stems))
+                    {
+                        if let Some(slice) = buf.get_mut(..frames) {
+                            *dst = slice;
                         }
                     }
+                    if let Some(active) = stem_slices.get_mut(..stems) {
+                        f.engine.process_multi(active, &[]);
+                    }
+                    for (idx, stem) in self.stem_scratch.iter().take(stems).enumerate() {
+                        mix_fade(base_out + idx, stem);
+                    }
+                } else if let Some(tail) = self.tail.get_mut(..frames) {
+                    f.engine.process(tail, &[]);
+                    mix_fade(base_out, tail);
                 }
-                continue;
+                f.left = start_left.saturating_sub(frames as u32);
             }
-            let stems = f.stems.clamp(1, OUTPUTS);
-            let start_left = f.left;
-            let total = f.total.max(1) as f32;
-            let base_out = usize::from(f.output);
-            if stems > 1 {
-                let mut stem_slices: [&mut [[f32; 2]]; OUTPUTS] =
-                    std::array::from_fn(|_| &mut [][..]);
-                for (dst, buf) in stem_slices
-                    .iter_mut()
-                    .zip(self.stem_scratch.iter_mut().take(stems))
-                {
-                    if let Some(slice) = buf.get_mut(..frames) {
-                        *dst = slice;
-                    }
-                }
-                if let Some(active) = stem_slices.get_mut(..stems) {
-                    f.engine.process_multi(active, &[]);
-                }
-                for (idx, stem_buf) in self.stem_scratch.iter().take(stems).enumerate() {
-                    let out_idx = base_out + idx;
-                    if let (Some(out), Some(src)) = (
-                        self.outputs
-                            .get_mut(out_idx)
-                            .and_then(|o| o.get_mut(..frames)),
-                        stem_buf.get(..frames),
-                    ) {
-                        mix_fading_out(
-                            out,
-                            src,
-                            (f.cur_l, f.cur_r),
-                            (1.0, 1.0),
-                            alpha,
-                            start_left,
-                            total,
-                        );
-                        if out_idx < OUTPUTS {
-                            written_outputs |= 1u16 << out_idx;
-                        }
-                    }
-                }
-            } else if let Some(tail) = self.tail.get_mut(..frames) {
-                f.engine.process(tail, &[]);
-                if let Some(out) = self
-                    .outputs
-                    .get_mut(base_out)
-                    .and_then(|o| o.get_mut(..frames))
-                {
-                    mix_fading_out(
-                        out,
-                        tail,
-                        (f.cur_l, f.cur_r),
-                        (1.0, 1.0),
-                        alpha,
-                        start_left,
-                        total,
-                    );
-                    if base_out < OUTPUTS {
-                        written_outputs |= 1u16 << base_out;
-                    }
-                }
-            }
-            f.left = start_left.saturating_sub(frames as u32);
             if f.left == 0
                 && let Some(done) = f_slot.take()
             {
@@ -2958,6 +2827,21 @@ impl RackAudio {
     }
 }
 
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+#[inline]
+fn mix(h: &mut u64, v: u64) {
+    *h ^= v;
+    *h = h.wrapping_mul(FNV_PRIME);
+}
+#[inline]
+fn mix_bytes(h: &mut u64, bytes: &[u8]) {
+    mix(h, bytes.len() as u64);
+    for &b in bytes {
+        mix(h, u64::from(b));
+    }
+}
+
 /// Fast, allocation-free fingerprint of an engine's script execution counters.
 fn script_fingerprint(engine: &Engine) -> u64 {
     let s = engine.stats();
@@ -2985,22 +2869,6 @@ fn script_fingerprint(engine: &Engine) -> u64 {
 /// Runs only when [`script_fingerprint`] moved and never scans UI controls or
 /// action tables, so runtime evidence stays fresh even when interfaces are hidden.
 fn telemetry_fingerprint(engine: &Engine) -> u64 {
-    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
-    #[inline]
-    fn mix(h: &mut u64, v: u64) {
-        *h ^= v;
-        *h = h.wrapping_mul(FNV_PRIME);
-    }
-    #[inline]
-    fn mix_bytes(h: &mut u64, bytes: &[u8]) {
-        mix(h, bytes.len() as u64);
-        for &b in bytes {
-            *h ^= u64::from(b);
-            *h = h.wrapping_mul(FNV_PRIME);
-        }
-    }
-
     let mut h = FNV_OFFSET;
     mix(&mut h, engine.stats().actions_unhandled);
     mix(&mut h, engine.runtime_gaps().par_calls);
@@ -3028,22 +2896,6 @@ fn telemetry_fingerprint(engine: &Engine) -> u64 {
 /// table cell, page property, keybed state, or message produce zero `ui_epochs` /
 /// `persist_epochs` churn and zero background `Tick` wakes.
 fn ui_state_fingerprint(engine: &Engine) -> u64 {
-    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
-    #[inline]
-    fn mix(h: &mut u64, v: u64) {
-        *h ^= v;
-        *h = h.wrapping_mul(FNV_PRIME);
-    }
-    #[inline]
-    fn mix_bytes(h: &mut u64, bytes: &[u8]) {
-        mix(h, bytes.len() as u64);
-        for &b in bytes {
-            *h ^= u64::from(b);
-            *h = h.wrapping_mul(FNV_PRIME);
-        }
-    }
-
     let mut h = FNV_OFFSET;
     mix(&mut h, engine.stats().messages);
     mix(&mut h, engine.stats().actions_unhandled);

@@ -17,7 +17,7 @@
 #[path = "syntax.rs"]
 mod syntax;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 
 use kontra_design::SyntaxPalette;
 use kontra_design::ui::{
@@ -937,39 +937,35 @@ pub(super) fn view(
         }
     }
 
-    // Sync local draft from snapshot only if not dirty or on first open / snapshot revision change.
+    // A revision covers the whole editor. Preserve the index and search results
+    // when the host changes unrelated parameters or reports new diagnostics.
     let dirty = state.script_dirty.get(&slot_u8).copied().unwrap_or(false);
     let pending_compile = state.script_pending_compile.contains_key(&slot_u8);
-    let synced_rev = state.script_synced_rev.get(&slot_u8).copied();
-    if !dirty && !pending_compile && synced_rev != Some(snap.revision) {
-        state.script_drafts.insert(slot_u8, snap_source.to_owned());
+    let sync =
+        !dirty && !pending_compile && state.script_synced_rev.get(&slot_u8) != Some(&snap.revision);
+    if sync {
         state.script_synced_rev.insert(slot_u8, snap.revision);
-        local.docs.remove(&slot_u8);
-        local.search.cached_query.clear();
     }
-    let draft = state
-        .script_drafts
+    let draft = state.script_drafts.entry(slot_u8);
+    let source_changed = match &draft {
+        Entry::Vacant(_) => true,
+        Entry::Occupied(entry) => sync && entry.get() != snap_source,
+    };
+    let draft = draft.or_default();
+    if source_changed {
+        local.editing = None;
+        snap_source.clone_into(draft);
+    }
+    let doc = local
+        .docs
         .entry(slot_u8)
-        .or_insert_with(|| snap_source.to_owned());
-
-    // Ensure the per-slot cached document index matches `draft` & `lang_hint` in O(1).
-    let needs_rebuild = local
-        .docs
-        .get(&slot_u8)
-        .is_none_or(|doc| doc.lang_hint != lang_hint);
-    if needs_rebuild {
-        let next_gen = local
-            .docs
-            .get(&slot_u8)
-            .map_or(1, |doc| doc.doc_gen.wrapping_add(1));
-        local
-            .docs
-            .insert(slot_u8, CachedScriptDoc::build(draft, lang_hint, next_gen));
-    }
-    let detected_lang = local
-        .docs
-        .get(&slot_u8)
-        .map_or_else(|| ScriptLang::detect(lang_hint, draft), |doc| doc.lang);
+        .and_modify(|doc| {
+            if source_changed || doc.lang_hint != lang_hint {
+                doc.rebuild_in_place(draft, lang_hint);
+            }
+        })
+        .or_insert_with(|| CachedScriptDoc::build(draft, lang_hint, 1));
+    let detected_lang = doc.lang;
     let luau_mode = detected_lang == ScriptLang::Luau;
 
     // Toolbar controls
@@ -1005,8 +1001,8 @@ pub(super) fn view(
         PressTone::Quiet,
     );
     if revert.changed {
-        *draft = snap_source.to_owned();
-        if let Some(doc) = local.docs.get_mut(&slot_u8) {
+        if draft != snap_source {
+            snap_source.clone_into(draft);
             doc.rebuild_in_place(draft, lang_hint);
         }
         state.script_dirty.insert(slot_u8, false);
@@ -1127,10 +1123,7 @@ pub(super) fn view(
         TextTone::Secondary,
     );
 
-    let initial_line_count = local
-        .docs
-        .get(&slot_u8)
-        .map_or(1, CachedScriptDoc::line_count);
+    let initial_line_count = doc.line_count();
     let active_line_entry = state.script_active_line.entry(slot_u8).or_insert(0);
     if *active_line_entry >= initial_line_count {
         *active_line_entry = initial_line_count.saturating_sub(1);
@@ -1147,9 +1140,7 @@ pub(super) fn view(
     }
 
     // Apply snippet chosen from the toolbar `Insert ▾` menu.
-    if let Some(action) = picked_snippet
-        && let Some(doc) = local.docs.get_mut(&slot_u8)
-    {
+    if let Some(action) = picked_snippet {
         match action {
             InsertSnippetAction::Callback(idx) => {
                 if let Some(cb) = CALLBACK_TEMPLATES.get(idx) {
@@ -1185,8 +1176,7 @@ pub(super) fn view(
         ui.focus(&find_id);
     }
     let find_resp = ui::entry(ui, t, &find_id, "Find…", &mut local.search.query);
-    let doc_gen_now = local.docs.get(&slot_u8).map_or(0, |d| d.doc_gen);
-    local.search.ensure_fresh(slot_u8, doc_gen_now, draft);
+    local.search.ensure_fresh(slot_u8, doc.doc_gen, draft);
     if find_resp.changed
         && let Some(target) = local.search.jump_from(active_line)
     {
@@ -1264,9 +1254,7 @@ pub(super) fn view(
         "Del",
         PressTone::Danger,
     );
-    if add_line.changed
-        && let Some(doc) = local.docs.get_mut(&slot_u8)
-    {
+    if add_line.changed {
         let insert_at = (active_line + 1).min(doc.line_count());
         doc.insert_line(draft, lang_hint, insert_at, "");
         active_line = insert_at;
@@ -1274,9 +1262,7 @@ pub(super) fn view(
         ui.focus(format!("ed-{part}-scr-{slot_u8}-inline-{insert_at}"));
         draft_mutated = true;
         scroll_to_active = true;
-    } else if del_line.changed
-        && let Some(doc) = local.docs.get_mut(&slot_u8)
-    {
+    } else if del_line.changed {
         doc.remove_line(draft, lang_hint, active_line);
         active_line = active_line.min(doc.line_count().saturating_sub(1));
         editing_line = None;
@@ -1296,10 +1282,7 @@ pub(super) fn view(
 
     // Poll line clicks ONLY over the previously rendered visible window so huge scripts never
     // poll or intern IDs for off-screen lines.
-    let line_count_before_poll = local
-        .docs
-        .get(&slot_u8)
-        .map_or(1, CachedScriptDoc::line_count);
+    let line_count_before_poll = doc.line_count();
     let (prev_vis_start, prev_vis_end) =
         local
             .last_visible
@@ -1360,10 +1343,7 @@ pub(super) fn view(
         if !s.last_message.is_empty() {
             diag_rows.push(console_line(t, &s.last_message, Tone::Ink));
         }
-        let max_line = local
-            .docs
-            .get(&slot_u8)
-            .map_or(0, |d| d.line_count().saturating_sub(1));
+        let max_line = line_count_before_poll.saturating_sub(1);
         for (di, (line_no, msg)) in s
             .diagnostics
             .iter()
@@ -1408,7 +1388,6 @@ pub(super) fn view(
     // Drive inline editor for the currently edited row (if any) BEFORE tokenizing visible rows.
     let mut inline_widget: Option<(usize, El)> = None;
     if let Some(edit_idx) = editing_line
-        && let Some(doc) = local.docs.get_mut(&slot_u8)
         && edit_idx < doc.line_count()
     {
         let inline_id = format!("ed-{part}-scr-{slot_u8}-inline-{edit_idx}");
@@ -1451,15 +1430,11 @@ pub(super) fn view(
 
     // Keep cached search results aligned if an inline edit or +Line/Del mutated the draft.
     if draft_mutated {
-        let doc_gen_after = local.docs.get(&slot_u8).map_or(0, |d| d.doc_gen);
-        local.search.ensure_fresh(slot_u8, doc_gen_after, draft);
+        local.search.ensure_fresh(slot_u8, doc.doc_gen, draft);
     }
 
     // Compute exact scroll position & virtualized visible window `[vis_start..vis_end]`.
-    let line_count = local
-        .docs
-        .get(&slot_u8)
-        .map_or(1, CachedScriptDoc::line_count);
+    let line_count = doc.line_count();
     active_line = active_line.min(line_count.saturating_sub(1));
     let total_content_h = ((line_count as f64) * f64::from(row_h) + f64::from(TIGHT) * 2.0) as f32;
     let max_scroll = (total_content_h - view_h).max(0.0);
@@ -1498,70 +1473,68 @@ pub(super) fn view(
         code_lines.push(block(HAIR, top_pad).shrink(0));
     }
 
-    if let Some(doc) = local.docs.get(&slot_u8) {
-        let gutter_reserve = doc.gutter_reserve;
-        for idx in vis_start..vis_end {
-            let line_id = format!("ed-{part}-scr-{slot_u8}-line-{idx}");
-            let is_cur = idx == active_line;
-            let diag_for_line = active_script.and_then(|s| {
-                local
-                    .diag_cache
-                    .as_ref()
-                    .and_then(|dc| dc.by_line.get(&(idx + 1)).copied())
-                    .and_then(|di| s.diagnostics.get(di))
-                    .map(|(_, msg)| msg.as_str())
-            });
-            let diag_tone_opt = diag_for_line.map(diagnostic_tone);
-            let is_search_hit = local.search.is_match_line(idx);
-            let mark = diag_tone_opt
-                .map(|tone| t.tone(tone))
-                .or_else(|| is_search_hit.then(|| t.tone(Tone::Accent)));
-            let num_tone = if let Some(dt) = diag_tone_opt {
-                dt
-            } else if is_cur {
-                Tone::Ink
-            } else {
-                Tone::Dim
-            };
+    let gutter_reserve = doc.gutter_reserve;
+    for idx in vis_start..vis_end {
+        let line_id = format!("ed-{part}-scr-{slot_u8}-line-{idx}");
+        let is_cur = idx == active_line;
+        let diag_for_line = active_script.and_then(|s| {
+            local
+                .diag_cache
+                .as_ref()
+                .and_then(|dc| dc.by_line.get(&(idx + 1)).copied())
+                .and_then(|di| s.diagnostics.get(di))
+                .map(|(_, msg)| msg.as_str())
+        });
+        let diag_tone_opt = diag_for_line.map(diagnostic_tone);
+        let is_search_hit = local.search.is_match_line(idx);
+        let mark = diag_tone_opt
+            .map(|tone| t.tone(tone))
+            .or_else(|| is_search_hit.then(|| t.tone(Tone::Accent)));
+        let num_tone = if let Some(dt) = diag_tone_opt {
+            dt
+        } else if is_cur {
+            Tone::Ink
+        } else {
+            Tone::Dim
+        };
 
-            if let Some((_, field)) = inline_widget.take_if(|(ei, _)| *ei == idx) {
-                let lead = strip_nowrap(
-                    t,
-                    [
-                        line_number(t, idx + 1, num_tone, gutter_reserve),
-                        field.flex(1.0),
-                    ],
-                )
-                .align(Align::Center)
-                .flex(1.0)
-                .min_w(0);
-                let mut row_el = item(t, &line_id, true, mark, lead, row![]);
-                if let Some(msg) = diag_for_line {
-                    row_el = row_el.tip(msg.to_owned());
-                }
-                code_lines.push(row_el);
-                continue;
-            }
-
-            let raw_line = doc.line_str(draft, idx);
-            let start_state = doc.line_state(idx);
-            let highlighted =
-                render_highlighted_line(t, &syntax_palette, doc.lang, start_state, raw_line);
+        if let Some((_, field)) = inline_widget.take_if(|(ei, _)| *ei == idx) {
             let lead = strip_nowrap(
                 t,
                 [
                     line_number(t, idx + 1, num_tone, gutter_reserve),
-                    highlighted,
+                    field.flex(1.0),
                 ],
             )
-            .align(Align::Center);
-            let mut styled_row = item_focused(ui, t, &line_id, is_cur, mark, lead, row![])
-                .control(A11y::new(format!("Edit script line {}", idx + 1), "button"));
+            .align(Align::Center)
+            .flex(1.0)
+            .min_w(0);
+            let mut row_el = item(t, &line_id, true, mark, lead, row![]);
             if let Some(msg) = diag_for_line {
-                styled_row = styled_row.tip(msg.to_owned());
+                row_el = row_el.tip(msg.to_owned());
             }
-            code_lines.push(styled_row);
+            code_lines.push(row_el);
+            continue;
         }
+
+        let raw_line = doc.line_str(draft, idx);
+        let start_state = doc.line_state(idx);
+        let highlighted =
+            render_highlighted_line(t, &syntax_palette, doc.lang, start_state, raw_line);
+        let lead = strip_nowrap(
+            t,
+            [
+                line_number(t, idx + 1, num_tone, gutter_reserve),
+                highlighted,
+            ],
+        )
+        .align(Align::Center);
+        let mut styled_row = item_focused(ui, t, &line_id, is_cur, mark, lead, row![])
+            .control(A11y::new(format!("Edit script line {}", idx + 1), "button"));
+        if let Some(msg) = diag_for_line {
+            styled_row = styled_row.tip(msg.to_owned());
+        }
+        code_lines.push(styled_row);
     }
 
     let bot_pad = ((line_count.saturating_sub(vis_end) as f64) * f64::from(row_h)) as f32;
@@ -1570,15 +1543,11 @@ pub(super) fn view(
     }
 
     // Read status bar & Watch rows from cached doc before returning `local` to `ui.local`.
-    let col_pos = local.docs.get(&slot_u8).map_or(1, |doc| {
-        doc.line_str(draft, active_line).chars().count() + 1
-    });
+    let col_pos = doc.line_str(draft, active_line).chars().count() + 1;
     let mut watch_rows: Vec<El> = Vec::new();
     if state.script_inspector_open {
-        if let Some(doc) = local.docs.get(&slot_u8) {
-            for (v_name, v_val) in &doc.watch_vars {
-                watch_rows.push(watch_row(t, v_name, v_val));
-            }
+        for (v_name, v_val) in &doc.watch_vars {
+            watch_rows.push(watch_row(t, v_name, v_val));
         }
         for m in &snap.macros {
             let value = format!("{:.0}%", m.value * 100.0);
@@ -1994,7 +1963,7 @@ end on";
         // 20,000-line (~1.2 MB) Analog-Strings-scale KSP script with deep multi-line block comment.
         let deep_comment_line = 15_002usize;
         let huge_src = make_large_ksp_script(20_000, 14_500, deep_comment_line);
-        let snap = EditorSnapshot {
+        let mut snap = EditorSnapshot {
             scripts: vec![EditorScriptSlot {
                 slot: 0,
                 name: "Analog Strings Main".into(),
@@ -2009,7 +1978,14 @@ end on";
         let mut out = Vec::new();
         let mut bench = Bench::new(size);
         Look::GRAPHITE.sync(&mut bench.ui);
+        // Start empty so the first source update advances the cached generation.
+        let empty = EditorSnapshot::default();
+        bench.frame(Input::default(), &mut |ui| {
+            view(ui, &t, &empty, 0, &mut sel, &mut state, &mut out)
+        });
         let mut build = |ui: &mut Ui| {
+            // Simulate unrelated workbench edits during scrolling.
+            snap.revision += 1;
             view(ui, &t, &snap, 0, &mut sel, &mut state, &mut out)
                 .w(size.0)
                 .h(size.1)
@@ -2030,6 +2006,7 @@ end on";
             .get(&0)
             .map(|d| d.doc_gen);
 
+        assert_eq!(gen_after_open, Some(2));
         // Steady-state scroll + idle frames must not rebuild the cached doc and must stay fast.
         let t0 = Instant::now();
         for step in 1..=20 {
@@ -2095,6 +2072,47 @@ end on";
             saw_comment_px,
             "deep line 15002 inside multi-line block comment must render in comment color {comment_rgba:?}"
         );
+
+        // An unrelated revision retains the active search and edit session.
+        let id = Id::from("ed-0-scr-local");
+        bench.ui.local::<ScriptEditorLocal>(id).search.query = "declare".into();
+        bench.frame(Input::default(), &mut build);
+        let local = bench.ui.local::<ScriptEditorLocal>(id);
+        local.search.match_cursor = 1;
+        local.editing = Some((0, 1));
+        let matches = local.search.match_lines.clone();
+        let generation = local.search.cached_gen;
+        assert!(matches.len() > 1);
+        bench.frame(Input::default(), &mut build);
+        let local = bench.ui.local::<ScriptEditorLocal>(id);
+        assert_eq!(local.search.match_lines, matches);
+        assert_eq!(local.search.match_cursor, 1);
+        assert_eq!(local.search.cached_gen, generation);
+        assert_eq!(local.editing, Some((0, 1)));
+
+        // A real source change still refreshes the line index and scroll range.
+        snap.revision += 1;
+        snap.scripts[0].source = "on init\nend on".into();
+        bench.frame(Input::default(), &mut |ui| {
+            view(ui, &t, &snap, 0, &mut sel, &mut state, &mut out)
+        });
+        let local = bench
+            .ui
+            .local::<ScriptEditorLocal>(Id::from("ed-0-scr-local"));
+        assert_eq!(local.docs[&0].line_count(), 2);
+        assert_eq!(local.editing, None);
+        assert!(local.search.match_lines.is_empty());
+        assert_eq!(local.search.match_cursor, 0);
+        assert_ne!(local.search.cached_gen, generation);
+        assert_eq!(bench.ui.scroll_y("ed-0-scr-0-src"), 0.0);
+
+        // Recover a missing draft even when revision and dirty flags outlive it.
+        state.script_drafts.remove(&0);
+        state.script_dirty.insert(0, true);
+        bench.frame(Input::default(), &mut |ui| {
+            view(ui, &t, &snap, 0, &mut sel, &mut state, &mut out)
+        });
+        assert_eq!(state.script_drafts[&0], snap.scripts[0].source);
     }
 
     #[test]

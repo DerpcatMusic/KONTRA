@@ -235,43 +235,50 @@ pub fn mix_env_chunk<const PRE_AMP: bool>(
             }
         }
     }
-    // A diagonal gain that stays diagonal needs only two independent
-    // one-pole updates. Keep the scalar rounding order and tail boundary.
+    // When this chunk cannot exhaust the tail budget, only its final
+    // quiet suffix matters. A loud last frame erases the entire history.
+    // Use the general loop below whenever a stop is possible.
     if !PRE_AMP
         && allow_simd
+        && n > 0
+        && (!check_tail || n < tail_frames.saturating_sub(*silent_tail) as usize)
         && let Some(s) = src
         && gain[0][1] == 0.
         && gain[1][0] == 0.
         && target[0][1] == 0.
         && target[1][0] == 0.
     {
-        let [mut gl, mut gr] = [gain[0][0], gain[1][1]];
-        let [tl, tr] = [target[0][0], target[1][1]];
-        let mut ended = false;
-        for ((d, &[sl, sr]), &e) in dst[..n].iter_mut().zip(&s[..n]).zip(&lv[..n]) {
-            if !fixed_gain {
-                gl += (tl - gl) * coef;
-                gr += (tr - gr) * coef;
+        let initial = [gain[0][0], gain[1][1]];
+        let advance = |[l, r]: [f32; 2]| {
+            if fixed_gain {
+                [l, r]
+            } else {
+                [l + (target[0][0] - l) * coef, r + (target[1][1] - r) * coef]
             }
+        };
+        let mut g = initial;
+        for ((d, &[sl, sr]), &e) in dst[..n].iter_mut().zip(&s[..n]).zip(&lv[..n]) {
+            g = advance(g);
             let level = e * scale;
-            let (l, r) = (gl * (sl * level), gr * (sr * level));
+            let (l, r) = (g[0] * (sl * level), g[1] * (sr * level));
             d[0] += l;
             d[1] += r;
             peak = peak.max(l.abs().max(r.abs()));
-            written += 1;
-            if check_tail && level.abs() * gl.abs().max(gr.abs()) < tail_silence {
-                *silent_tail += 1;
-                if *silent_tail >= tail_frames {
-                    ended = true;
-                    break;
-                }
-            } else {
-                *silent_tail = 0;
-            }
         }
-        gain[0][0] = gl;
-        gain[1][1] = gr;
-        return (written, ended, peak);
+        let quiet =
+            |e: f32, [l, r]: [f32; 2]| (e * scale).abs() * l.abs().max(r.abs()) < tail_silence;
+        if check_tail && quiet(lv[n - 1], g) {
+            // Replay just the gain recurrence, with identical f32 rounding.
+            let mut probe = initial;
+            for &e in &lv[..n] {
+                probe = advance(probe);
+                *silent_tail = if quiet(e, probe) { *silent_tail + 1 } else { 0 };
+            }
+        } else {
+            *silent_tail = 0;
+        }
+        [gain[0][0], gain[1][1]] = g;
+        return (n, false, peak);
     }
     for (k, (slot, &e)) in dst[..n].iter_mut().zip(&lv[..n]).enumerate() {
         if !fixed_gain {
@@ -1478,17 +1485,23 @@ mod tests {
                 [[0.25, 0.0], gain[1]],
                 [[0.1, 0.0], [0.0, 0.4]],
             ] {
-                for quiet_at in [0, 1, 29, 64] {
-                    let mut levels = [0.5; 64];
-                    levels[quiet_at..].fill(0.0);
-                    let render = |simd, check_tail| {
+                for (start, end, len) in [
+                    (0, 0, 0),
+                    (0, 0, 64),
+                    (0, 1, 64),
+                    (0, 29, 64),
+                    (0, 64, 64),
+                    (7, 19, 33),
+                ] {
+                    let mut levels = [0.0; 64];
+                    levels[start..end].fill(0.5);
+                    let render = |simd, check_tail, mut tail| {
                         let mut out = [[0.03, -0.07]; 64];
                         let mut matrix = gain;
-                        let mut tail = 510;
                         let stats = mix_env_chunk::<false>(
                             &mut out,
                             Some(&src),
-                            &levels,
+                            &levels[..len],
                             &mut matrix,
                             target,
                             (0.01, 0.87, gain == target, simd),
@@ -1496,13 +1509,18 @@ mod tests {
                         );
                         (out, matrix, tail, stats)
                     };
-                    assert_eq!(render(true, true), render(false, true));
+                    for tail in [0, 447, 448, 510, 512] {
+                        assert_eq!(render(true, true, tail), render(false, true, tail));
+                    }
+                    if len != 64 {
+                        continue;
+                    }
                     if gain != target {
-                        assert_eq!(render(true, false), render(false, false));
+                        assert_eq!(render(true, false, 510), render(false, false, 510));
                     } else {
                         // The existing stationary path folds scale into the matrix,
                         // allows reassociation and deliberately omits peak metering.
-                        let (samples, matrix, tail, stats) = render(true, false);
+                        let (samples, matrix, tail, stats) = render(true, false, 510);
                         assert_eq!((matrix, tail, stats), (gain, 0, (64, false, 0.0)));
                         for (i, frame) in samples.iter().enumerate() {
                             for ch in 0..2 {

@@ -1282,22 +1282,70 @@ impl Voice {
         {
             self.last_peak = 0.0;
         }
+        let released = self.released;
+        let stretched = self.speed != 1.0;
+        let synth = self.table.is_some() || self.osc.is_some() || self.granular_active;
+        let custom_mode = !synth && (self.source_hook.is_some() || self.source_engine.is_active());
+        let unity =
+            !stretched && self.ramp.per_frame == 0.0 && self.step == 1.0 && self.loop_tune == 1.0;
+        // All streaming paths share the same request horizon and cursor.
+        // A failed direct read can fall through without another prefetch.
+        if !synth
+            && let Some(region) = &self.region
+            && !region.sample.is_all_pinned()
+        {
+            let sample = &region.sample;
+            let cur = if unity {
+                self.anchor + self.elapsed as f64
+            } else {
+                self.at(0)
+            };
+            // A stretching voice's heads trail or lead the cursor by up to a grain.
+            let from = if stretched {
+                self.heads.iter().fold(cur, |a, &h| a.min(h))
+            } else {
+                cur
+            };
+            let from_i64 = from as i64;
+            let need_prefetch = stretched
+                || self.mode == RenderMode::Offline
+                || self.last_prefetch_released != released
+                || from_i64 < self.last_prefetch_pos
+                || from_i64 >= self.last_prefetch_pos.saturating_add(512);
+            if need_prefetch {
+                let step = self.step() * self.speed;
+                // At slow pitches, reach the next 512-frame prefetch check
+                // plus interpolation and decode margin before advancing.
+                let urgent = AHEAD.max(512 + (step * 128.0).ceil() as usize);
+                let ahead = ((LOOKAHEAD * step) as usize)
+                    .min(client.lookahead_limit(sample))
+                    .max(urgent)
+                    + (cur - from) as usize;
+                let inv_step = 1.0 / step;
+                region.runs_with(&self.loops, from_i64, ahead, released, |offset, run| {
+                    // The voice reaches this run `offset` source frames from now.
+                    let due = if step == 1.0 {
+                        now + offset as u64
+                    } else {
+                        now + (offset as f64 * inv_step) as u64
+                    };
+                    prefetch_run(sample, client, run, due, step);
+                });
+                self.last_prefetch_pos = from_i64;
+                self.last_prefetch_released = released;
+            }
+        }
+
         // Fast straight-through unity-pitch sustain path: zero Region move,
-        // zero runs_with, zero scratch.window copy (fused decode+scale into out).
+        // no scratch.window copy (fused decode+scale into out).
         if cfg!(not(feature = "trace"))
             && PLAIN
             && !POST
             && !out.is_empty()
-            && self.table.is_none()
-            && self.osc.is_none()
-            && !self.granular_active
-            && self.source_hook.is_none()
-            && !self.source_engine.is_active()
-            && self.speed == 1.0
+            && !synth
+            && !custom_mode
+            && unity
             && !self.has_tuned_loop
-            && self.ramp.per_frame == 0.0
-            && self.step == 1.0
-            && self.loop_tune == 1.0
             && self.anchor.fract() == 0.0
             && self.mix.is_none()
             && self.mode == RenderMode::Live
@@ -1341,25 +1389,6 @@ impl Voice {
                     None
                 };
                 if let Some(sp) = sample_pos {
-                    if !region.sample.is_all_pinned()
-                        && (self.last_prefetch_released.is_some()
-                            || pos_i64 < self.last_prefetch_pos
-                            || pos_i64 >= self.last_prefetch_pos.saturating_add(512))
-                    {
-                        region.runs_with(
-                            &self.loops,
-                            pos_i64,
-                            (LOOKAHEAD as usize)
-                                .min(client.lookahead_limit(&region.sample))
-                                .max(AHEAD),
-                            None,
-                            |off, run| {
-                                prefetch_run(&region.sample, client, run, now + off as u64, 1.0);
-                            },
-                        );
-                        self.last_prefetch_pos = pos_i64;
-                        self.last_prefetch_released = None;
-                    }
                     let level = held * self.fade.level() * self.lagged_product();
                     let (gl, gr) = (self.gain[0][0] * level, self.gain[1][1] * level);
                     if PRE_AMP {
@@ -1390,52 +1419,6 @@ impl Voice {
             }
             return PreAmpGain::Const([0.0, 0.0]);
         };
-        let sample = &region.sample;
-        let released = self.released;
-        let stretched = self.speed != 1.0;
-        let custom_mode = (self.source_hook.is_some() || self.source_engine.is_active())
-            && self.table.is_none()
-            && self.osc.is_none()
-            && !self.granular_active;
-        let synth = self.table.is_some() || self.osc.is_some() || self.granular_active;
-        if !synth && !sample.is_all_pinned() {
-            let step = self.step() * self.speed;
-            let cur = self.at(0);
-            // A stretching voice's heads trail or lead the cursor by up to a grain.
-            let from = if stretched {
-                self.heads.iter().fold(cur, |a, &h| a.min(h))
-            } else {
-                cur
-            };
-            let from_i64 = from as i64;
-            let need_prefetch = stretched
-                || self.mode == RenderMode::Offline
-                || self.last_prefetch_released != released
-                || from_i64 < self.last_prefetch_pos
-                || from_i64 >= self.last_prefetch_pos.saturating_add(512);
-            if need_prefetch {
-                // At slow pitches, reach the next 512-frame prefetch check
-                // plus interpolation and decode margin before advancing.
-                let urgent = AHEAD.max(512 + (step * 128.0).ceil() as usize);
-                let ahead = ((LOOKAHEAD * step) as usize)
-                    .min(client.lookahead_limit(sample))
-                    .max(urgent)
-                    + (cur - from) as usize;
-                let inv_step = 1.0 / step;
-                region.runs_with(&self.loops, from_i64, ahead, released, |offset, run| {
-                    // The voice reaches this run `offset` source frames from now.
-                    let due = if step == 1.0 {
-                        now + offset as u64
-                    } else {
-                        now + (offset as f64 * inv_step) as u64
-                    };
-                    prefetch_run(sample, client, run, due, step);
-                });
-                self.last_prefetch_pos = from_i64;
-                self.last_prefetch_released = released;
-            }
-        }
-
         // A live voice never stalls waiting on storage (02-ENGINE.md §5): any
         // unresident frames render as silence while the cursor keeps exact time,
         // preserving phase alignment across multi-mic layers. Offline bounces
