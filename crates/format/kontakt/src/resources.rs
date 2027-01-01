@@ -376,9 +376,17 @@ impl Resources {
                             continue;
                         }
                     };
-                    if max_bytes.is_none() && entry.size > LIMIT {
+                    // Large animated wallpaper strips can exceed the general
+                    // resource budget. The picture decoder bounds decoded frames
+                    // separately and can read non-interlaced strips row by row.
+                    let member_limit = if want.starts_with("/pictures/") && want.ends_with(".png") {
+                        48 << 20
+                    } else {
+                        LIMIT
+                    };
+                    if max_bytes.is_none() && entry.size > member_limit {
                         first_error.get_or_insert_with(|| {
-                            format!("exceeds {LIMIT}-byte limit ({} bytes)", entry.size)
+                            format!("exceeds {member_limit}-byte limit ({} bytes)", entry.size)
                         });
                         continue;
                     }
@@ -388,7 +396,8 @@ impl Resources {
                         self.keyed = true;
                         self.key = crate::access::library_key(&self.instrument).ok();
                     }
-                    let max_read = cap_u64 as usize;
+                    let max_read =
+                        max_bytes.map_or(member_limit, |n| (n as u64).min(member_limit)) as usize;
                     match archive.read_entry_prefix_with_key(
                         &mut *file,
                         &entry.name,
@@ -1371,6 +1380,46 @@ fn make_plain_nkr_nested(segments: &[&str], payload: &[u8]) -> Vec<u8> {
     out.extend([0; 4]);
     out.extend(payload);
     out
+}
+
+#[cfg(test)]
+#[test]
+fn archived_picture_png_has_a_separate_bounded_read_budget() {
+    let dir = std::env::temp_dir().join(format!("kontra-picture-budget-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("Samples")).unwrap();
+    let instrument = dir.join("Patch.nki");
+    std::fs::write(&instrument, []).unwrap();
+    for (name, size, allowed) in [
+        ("picture.png", LIMIT + 1, true),
+        ("oversized.png", (48 << 20) + 1, false),
+        ("control.txt", LIMIT + 1, false),
+    ] {
+        let marker = b"fixture";
+        let mut bytes = make_plain_nkr_nested(&["Resources", "pictures", name], marker);
+        let size_offset = bytes.len() - marker.len() - 8;
+        bytes[size_offset..size_offset + 4].copy_from_slice(&(size as u32).to_le_bytes());
+        let archive = dir.join(format!("{name}.nkr"));
+        std::fs::write(&archive, &bytes).unwrap();
+        File::options()
+            .write(true)
+            .open(&archive)
+            .unwrap()
+            .set_len(bytes.len() as u64 - marker.len() as u64 + size)
+            .unwrap();
+        let mut resources = Resources::open(&instrument);
+        let path = format!("pictures/{name}");
+        assert_eq!(
+            resources.read_prefix(&path, marker.len()).as_deref(),
+            Some(marker.as_slice())
+        );
+        let full = resources.read_checked(&path);
+        if allowed {
+            assert_eq!(full.unwrap().unwrap().len() as u64, size);
+        } else {
+            assert!(full.unwrap_err().contains("exceeds"), "{name}");
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(test)]
