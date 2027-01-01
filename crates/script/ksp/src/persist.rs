@@ -17,12 +17,18 @@ pub struct Restore {
 
 impl Script {
     /// What `saved` writes into this script's variables. Arrays saved shorter
-    /// than declared repeat their last value.
+    /// than declared repeat their last value. An entry for one of
+    /// [`Script::file_arrays`] is skipped.
     #[must_use]
     pub fn restore(&self, saved: &[String]) -> Restore {
         restore(saved, |key| {
-            let var = self.variables.iter().find(|v| named(&v.name, key))?;
-            Some(var.cells)
+            let n = self.variables.iter().position(|v| named(&v.name, key))?;
+            if self.file_arrays.iter().any(|&f| f as usize == n) {
+                // Found but not writable, so the entry cannot fall through to
+                // another variable that shares the bare name.
+                return Some(Cells::Const);
+            }
+            self.variables.get(n).map(|v| v.cells)
         })
     }
 }
@@ -145,6 +151,33 @@ mod tests {
         assert!(r.ints.contains(&(cell("~c"), 0.5f64.to_bits() as i64)));
         assert_eq!(r.texts, [(cell("@d"), "hello world".to_owned())]);
         assert_eq!(r.skipped, ["$gone"]);
+    }
+
+    /// An older save's copy of a file's array is left out, and does not land
+    /// in another variable of the same bare name; the others restore.
+    #[test]
+    fn a_saved_copy_of_a_file_array_is_left_out() {
+        let script = crate::compile(
+            "on init
+                declare $names
+                declare !names[2]
+                declare !kept[2]
+                declare %plain[2]
+                declare $id
+                $id := load_array_str(!names, \"names.nka\")
+                $id := load_array_str(!kept, \"kept.nka\")
+                make_persistent(!kept)
+            end on",
+            &[],
+        )
+        .unwrap();
+        let saved = ["!names old\nold\n", "!kept a\nb\n", "%plain 1 2"].map(String::from);
+        let r = script.restore(&saved);
+        assert_eq!(r.skipped, ["!names"]);
+        let texts: Vec<&str> = r.texts.iter().map(|(_, t)| t.as_str()).collect();
+        assert_eq!(texts, ["a", "b"]);
+        let ints: Vec<i64> = r.ints.iter().map(|&(_, v)| v).collect();
+        assert_eq!(ints, [1, 2]);
     }
 
     /// Una Corda saves `$Tuning 0` and declares `%Tuning[128]` first: the

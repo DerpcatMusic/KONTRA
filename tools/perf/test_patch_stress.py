@@ -1,7 +1,9 @@
+import contextlib
+import io
 import unittest
 import struct
 
-from patch_stress import check_audio, schedule, summarize
+from patch_stress import budget_failures, check_audio, parse_args, schedule, summarize
 
 
 class PatchStressTests(unittest.TestCase):
@@ -31,6 +33,45 @@ class PatchStressTests(unittest.TestCase):
             check_audio(header + bytes(8), 2)
         with self.assertRaises(ValueError):
             check_audio(header + struct.pack("<ff", 0, float("nan")), 1)
+
+    def test_budget_requires_comparable_live_scores(self):
+        valid = ["new", "brass", "--live", "--callbacks-only", "--baseline=old",
+                 "--patterns=glide", "--max-thread-pct=10"]
+        self.assertEqual(parse_args(valid).max_thread_pct, 10)
+        bad = [valid[:i] + valid[i + 1:] for i in range(2, 6)]
+        bad.extend(valid + [option] for option in ["--workers=2", "--patterns=dense",
+                   "--max-thread-pct=nan", "--max-thread-pct=0", "--max-thread-pct=101"])
+        for args in bad:
+            with self.subTest(args=args), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as failure:
+                    parse_args(args)
+                self.assertEqual(failure.exception.code, 2)
+
+    def test_peak_cpu_can_disagree_with_wall_time_and_the_mean(self):
+        log = """peak 0.500, Stats { voices_stolen: 0, voices_cut: 0, notes_refused: 0, events_refused: 0, missing_frames: 0, actions_unhandled: 0 }
+thread_ns 0 10000
+thread_ns 1 150000
+callback_us block events voices
+1000 0 0 1
+160 1 2 40
+callbacks 2
+"""
+        run = summarize(log, 64)
+        self.assertLess(run["thread_cpu"]["mean_deadline_pct"], 10)
+        self.assertEqual(run["worst_block"], 0)
+        reordered = summarize(log.replace("1000 0", "120 0"), 64)
+        missing = summarize(log.replace("0 0 1", "0 0 0"), 64)
+        self.assertEqual(run["workload_sha256"], reordered["workload_sha256"])
+        self.assertNotEqual(run["workload_sha256"], missing["workload_sha256"])
+        self.assertEqual(run["thread_cpu"]["worst_block"], 1)
+        self.assertEqual(run["thread_cpu"]["worst_voices"], 40)
+        self.assertEqual(budget_failures(run, 10), ["thread_cpu_over_target"])
+        self.assertEqual(budget_failures(run, 11.25), [])
+        run.pop("thread_cpu")
+        run["over_budget"] = 1
+        self.assertEqual(budget_failures(run, 10), ["thread_cpu_unavailable", "elapsed_deadline_missed"])
+        with self.assertRaises(ValueError):
+            summarize(log.replace("160 1", "160 0"), 64)
 
     def test_tail_uses_coincident_stages_and_actual_deadline(self):
         log = """peak 0.500, Stats { voices_stolen: 3, voices_cut: 0, notes_refused: 0, events_refused: 0, missing_frames: 11, actions_unhandled: 0 }

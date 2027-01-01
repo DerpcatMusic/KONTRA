@@ -45,22 +45,26 @@ pub(super) fn apply(kg: Node, group: &mut ir::Group) -> Result<(), String> {
             &(source, curve, low, high, low_fade, high_fade),
             &table,
         );
-        let shaped = index_of(
-            &mut group.shapers,
-            ir::Transfer {
-                source,
-                table,
-                ..Default::default()
-            },
-        );
-        group.mods.push(ir::Mod {
-            name: String::new(),
-            slot: u16::MAX,
-            target: 0,
-            bypass: false,
-            route: ir::ModRoute::new(ir::Source::Shaped(shaped), ir::ParamAddr::Volume, 1.0)
-                .law(ir::RouteLaw::Gain(ir::Curve::Depth { power: 1 })),
-        });
+        shape_gain(group, source, table);
     }
     Ok(())
+}
+
+pub(super) fn shape_gain(group: &mut ir::Group, source: ir::Source, table: Vec<f32>) {
+    let shaped = index_of(
+        &mut group.shapers,
+        ir::Transfer {
+            source,
+            table,
+            ..Default::default()
+        },
+    );
+    group.mods.push(ir::Mod {
+        name: String::new(),
+        slot: u16::MAX,
+        target: 0,
+        bypass: false,
+        route: ir::ModRoute::new(ir::Source::Shaped(shaped), ir::ParamAddr::Volume, 1.0)
+            .law(ir::RouteLaw::Gain(ir::Curve::Depth { power: 1 })),
+    });
 }

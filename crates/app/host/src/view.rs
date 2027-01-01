@@ -209,6 +209,18 @@ pub struct View {
     last_cc4: Option<u8>,
 }
 
+/// The [`ir::Diagnostic::feature`] of an interface that failed to build.
+pub const NOT_BUILT: &str = "interface not built";
+
+/// An interface the instrument has and KONTRA could not build.
+fn interface_failure(detail: String) -> ir::Diagnostic {
+    ir::Diagnostic {
+        impact: ir::Impact::Cosmetic,
+        feature: NOT_BUILT.into(),
+        detail,
+    }
+}
+
 enum Shown {
     #[cfg(feature = "compat")]
     Ksp(Box<Live>),
@@ -216,6 +228,18 @@ enum Shown {
     KompleteUi(Box<crate::komplete_ui::KompleteUiSession>),
     Lua(Box<model::Interface>),
     Direct(Box<model::Interface>),
+}
+
+impl Shown {
+    fn tree(&self) -> &model::Interface {
+        match self {
+            #[cfg(feature = "compat")]
+            Self::Ksp(live) => &live.tree,
+            #[cfg(feature = "compat")]
+            Self::KompleteUi(session) => &session.tree,
+            Self::Lua(tree) | Self::Direct(tree) => tree,
+        }
+    }
 }
 
 #[cfg(feature = "compat")]
@@ -382,7 +406,7 @@ impl View {
             if !is_perf && (!built_perf.is_empty() || built_fallback.is_some()) {
                 continue;
             }
-            if let Some(sv) = Self::slot_view(slot, faces, pages, engine, &meta) {
+            if let Some(sv) = Self::slot_view(slot, faces, pages, engine, &meta, &mut diagnostics) {
                 if is_perf {
                     built_perf.push(sv);
                 } else if built_fallback.is_none() {
@@ -411,7 +435,7 @@ impl View {
             v.library = library.map(RefCell::into_inner);
             Some(v)
         } else {
-            path.and_then(|p| Self::direct_for_format(p, &meta))
+            path.and_then(|p| Self::direct_for_format(p, &meta, &mut diagnostics))
         };
 
         // Wire Kontakt 8 `load_komplete_ui(...)` and `load_native_ui(...)` requests.
@@ -539,6 +563,7 @@ impl View {
         engine: &Engine,
         path: Option<&Path>,
     ) -> (Option<Self>, Vec<ir::Diagnostic>) {
+        let mut diagnostics = Vec::new();
         let library = path.map(|p| RefCell::new(open_library(p, None)));
         let meta = |p: &str| library.as_ref()?.borrow_mut().meta(p);
         let order = candidates(pages.len(), |slot| rank(pages, engine, slot));
@@ -549,7 +574,7 @@ impl View {
             if !is_perf && (!built_perf.is_empty() || built_fallback.is_some()) {
                 continue;
             }
-            if let Some(sv) = Self::slot_view(slot, pages, engine, &meta) {
+            if let Some(sv) = Self::slot_view(slot, pages, engine, &meta, &mut diagnostics) {
                 if is_perf {
                     built_perf.push(sv);
                 } else if built_fallback.is_none() {
@@ -575,9 +600,9 @@ impl View {
             v.active_perf_slot = sv.slot;
             Some(v)
         } else {
-            path.and_then(|p| Self::direct_for_format(p, &meta))
+            path.and_then(|p| Self::direct_for_format(p, &meta, &mut diagnostics))
         };
-        (view, Vec::new())
+        (view, diagnostics)
     }
 
     /// Builds a direct format-owned [`View`] for formats without KSP/Lua scripts
@@ -585,25 +610,36 @@ impl View {
     fn direct_for_format(
         path: &Path,
         meta: &dyn Fn(&str) -> Option<model::ImageMeta>,
+        diagnostics: &mut Vec<ir::Diagnostic>,
     ) -> Option<Self> {
         if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
             return None;
         }
-        if kontra_format_decentsampler::is_dspreset(path)
-            && let Ok(Some(spec)) = kontra_format_decentsampler::load_ui(path)
-        {
-            let tree = Self::decentsampler_interface(&spec, meta);
-            return Some(Self::direct(tree));
+        let mut unreadable = |error: String| {
+            diagnostics.push(interface_failure(error));
+        };
+        if kontra_format_decentsampler::is_dspreset(path) {
+            match kontra_format_decentsampler::load_ui(path) {
+                Ok(Some(spec)) => {
+                    let tree = Self::decentsampler_interface(&spec, meta);
+                    return Some(Self::direct(tree));
+                }
+                Ok(None) => {}
+                Err(e) => unreadable(e.to_string()),
+            }
         }
-        if kontra_format_sfz::is_sfz(path)
-            && let Ok(controls) = kontra_format_sfz::load_controls(path)
-            && !controls.is_empty()
-        {
-            let title = path
-                .file_stem()
-                .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
-            let tree = Self::sfz_interface(&title, &controls);
-            return Some(Self::direct(tree));
+        if kontra_format_sfz::is_sfz(path) {
+            match kontra_format_sfz::load_controls(path) {
+                Ok(controls) if !controls.is_empty() => {
+                    let title = path
+                        .file_stem()
+                        .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
+                    let tree = Self::sfz_interface(&title, &controls);
+                    return Some(Self::direct(tree));
+                }
+                Ok(_) => {}
+                Err(e) => unreadable(e.to_string()),
+            }
         }
         None
     }
@@ -709,12 +745,21 @@ impl View {
         pages: &[Option<kontra_lua::Ui>],
         engine: &Engine,
         meta: &dyn Fn(&str) -> Option<model::ImageMeta>,
+        #[cfg_attr(not(feature = "compat"), allow(unused_variables))] diagnostics: &mut Vec<
+            ir::Diagnostic,
+        >,
     ) -> Option<SlotView> {
         let at = u8::try_from(slot).ok()?;
         let script_count = engine.plan().scripts.len();
         #[cfg(feature = "compat")]
         if let Some(Some(face)) = faces.get(slot) {
-            let live = Live::new(face, at, engine, meta).ok()?;
+            let live = match Live::new(face, at, engine, meta) {
+                Ok(live) => live,
+                Err(e) => {
+                    diagnostics.push(interface_failure(format!("slot {}: {e}", slot + 1)));
+                    return None;
+                }
+            };
             let mut frame = LookFrame::new(at, &live, face, engine);
             frame.script_faults = vec![None; script_count].into_boxed_slice();
             return Some(SlotView {
@@ -846,15 +891,17 @@ impl View {
         ));
     }
 
+    /// What every performance view of the part asks for and KONTRA cannot
+    /// show, with its script slot: the hidden views count too.
+    pub fn unsupported(&self) -> impl Iterator<Item = (usize, &model::Unsupported)> {
+        std::iter::once((self.active_perf_slot, &self.shown))
+            .chain(self.alt_slots.iter().map(|s| (s.slot, &s.shown)))
+            .flat_map(|(slot, shown)| shown.tree().unsupported.iter().map(move |u| (slot, u)))
+    }
+
     #[must_use]
     pub fn tree(&self) -> &model::Interface {
-        match &self.shown {
-            #[cfg(feature = "compat")]
-            Shown::Ksp(live) => &live.tree,
-            #[cfg(feature = "compat")]
-            Shown::KompleteUi(session) => &session.tree,
-            Shown::Lua(tree) | Shown::Direct(tree) => tree,
-        }
+        self.shown.tree()
     }
 
     fn tree_mut(&mut self) -> &mut model::Interface {

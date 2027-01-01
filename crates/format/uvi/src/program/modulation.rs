@@ -30,10 +30,8 @@ impl<L: Library> Translator<'_, '_, L> {
             return Ok(None);
         };
         let source = connection.attribute("Source").unwrap_or_default();
-        self.envelopes
-            .entry(env.id())
-            .or_default()
-            .push((self.out.groups.len(), -1));
+        self.slots
+            .insert((self.out.groups.len(), env.id(), Slot::Amp), 0);
         let ratio = num(connection, "Ratio", 1.0)?;
         let depth = ratio.abs().clamp(0.0, 1.0) as f32;
         let floor = (1.0 - depth).max(0.0);
@@ -147,16 +145,25 @@ impl<L: Library> Translator<'_, '_, L> {
                 .and_then(|s| s.rsplit('/').next())
                 .unwrap_or_default()
                 .into();
-            let scope = if owner.has_tag_name("SamplePlayer") {
+            let player = owner.has_tag_name("SamplePlayer");
+            let scope = if player {
                 owner.ancestors().find(|n| n.has_tag_name("Keygroup"))
             } else {
                 Some(owner)
             };
-            let groups: Vec<usize> = scope
+            let groups = scope
                 .iter()
                 .flat_map(|n| n.descendants())
-                .filter_map(|n| self.made.get(&n.id()).copied())
-                .collect();
+                .filter_map(|n| self.made.get(&n.id()))
+                // SamplePlayer zones stay in the first group. Its pitch
+                // connection must not leak into sibling generators.
+                .flat_map(|range| {
+                    if player {
+                        range.start..range.start + 1
+                    } else {
+                        range.clone()
+                    }
+                });
             for group in groups {
                 let Some(g) = self.out.groups.get_mut(group) else {
                     continue;
@@ -555,6 +562,7 @@ pub(super) fn factor(mut r: Route, connection: Node) -> Option<Route> {
 /// Which copy of a modulator a group holds ([`Slots`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Slot {
+    Amp,
     Envelope,
     Lfo,
     Rise,

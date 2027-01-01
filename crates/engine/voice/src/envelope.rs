@@ -145,6 +145,12 @@ fn rescale_left(left: u32, new_total: u32, old_total: u32) -> u32 {
     ((f64::from(left) * f64::from(new_total) / f64::from(old_total.max(1))).round() as u32).max(1)
 }
 
+/// Frames left of a wait resized mid-way from `old` to `new` frames.
+#[inline]
+fn resize_left(left: u32, new: u32, old: u32) -> u32 {
+    new.saturating_sub(old.saturating_sub(left))
+}
+
 macro_rules! drive_envelope {
     ($self:expr, $total:expr,
      off: |$w_off:ident| $on_off:expr,
@@ -270,12 +276,15 @@ impl Envelope {
             segment: Segment::IDLE,
             wait: 0,
         };
-        if settings.delay > 0 {
-            env.stage = Stage::Delay(settings.delay);
-        } else {
-            env.enter_attack();
-        }
+        env.begin();
         env
+    }
+
+    fn begin(&mut self) {
+        match self.settings.delay {
+            0 => self.enter_attack(),
+            delay => self.stage = Stage::Delay(delay),
+        }
     }
 
     /// Updates envelope parameters smoothly from the current level without clicks.
@@ -286,16 +295,10 @@ impl Envelope {
         let old = self.settings;
         self.settings = settings;
         match self.stage {
-            Stage::Delay(left) => {
-                let remaining = settings
-                    .delay
-                    .saturating_sub(old.delay.saturating_sub(left));
-                if remaining == 0 {
-                    self.enter_attack();
-                } else {
-                    self.stage = Stage::Delay(remaining);
-                }
-            }
+            Stage::Delay(left) => match resize_left(left, settings.delay, old.delay) {
+                0 => self.enter_attack(),
+                left => self.stage = Stage::Delay(left),
+            },
             Stage::Attack | Stage::RetriggerAttack if settings.attack == 0 => {
                 self.wait = 0;
                 self.level = 1.0;
@@ -318,14 +321,10 @@ impl Envelope {
                 let peak_gain = settings.floor + settings.depth;
                 self.segment = Segment::new(self.level, peak_gain, frames, settings.attack_shape);
             }
-            Stage::Hold(left) => {
-                let new_left = settings.hold.saturating_sub(old.hold.saturating_sub(left));
-                if new_left == 0 {
-                    self.enter_decay();
-                } else {
-                    self.stage = Stage::Hold(new_left);
-                }
-            }
+            Stage::Hold(left) => match resize_left(left, settings.hold, old.hold) {
+                0 => self.enter_decay(),
+                left => self.stage = Stage::Hold(left),
+            },
             Stage::Decay => {
                 let target = if settings.one_shot {
                     0.0
@@ -352,13 +351,9 @@ impl Envelope {
                 }
             }
             Stage::ReleaseDelay(left) => {
-                let new_left = settings
-                    .release_delay
-                    .saturating_sub(old.release_delay.saturating_sub(left));
-                if new_left == 0 {
-                    self.start_release();
-                } else {
-                    self.stage = Stage::ReleaseDelay(new_left);
+                match resize_left(left, settings.release_delay, old.release_delay) {
+                    0 => self.start_release(),
+                    left => self.stage = Stage::ReleaseDelay(left),
                 }
             }
             Stage::Release
@@ -445,11 +440,7 @@ impl Envelope {
         self.wait = 0;
         if current_gain <= 1e-4 {
             self.level = 0.0;
-            if settings.delay > 0 {
-                self.stage = Stage::Delay(settings.delay);
-            } else {
-                self.enter_attack();
-            }
+            self.begin();
             return;
         }
         if settings.attack == 0 {

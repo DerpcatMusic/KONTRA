@@ -403,7 +403,7 @@ pub(super) fn view(
     };
 
     // --- Right-click menu (`Plane::Popup` framed via `ui::menu` + `ui::framed`) ---
-    let menu_items = build_context_menu_items(snap, state.tree_menu_target);
+    let menu_items = build_context_menu_items(p, snap, state.tree_menu_target);
     let (menu_el, picked_action) = context_menu(
         ui,
         &ui::menu(t),
@@ -927,6 +927,7 @@ fn zone_row(
 }
 
 fn build_context_menu_items(
+    p: &super::Part,
     snap: &EditorSnapshot,
     target: Option<TreeContextTarget>,
 ) -> Vec<MenuItem<TreeCtxAction>> {
@@ -935,19 +936,17 @@ fn build_context_menu_items(
             let Some(bus) = snap.buses.iter().find(|b| b.index == bus_idx) else {
                 return Vec::new();
             };
-            let outs: Vec<MenuItem<TreeCtxAction>> = (0u8..16)
-                .map(|o| {
-                    item(
-                        format!("st.{}", u16::from(o) + 1),
-                        TreeCtxAction::SetBusOutput(bus_idx, o),
-                    )
-                    .selected(bus.output == o)
+            let outs: Vec<_> = super::signal_flow::mixer_rail::output_choices(p, bus)
+                .into_iter()
+                .enumerate()
+                .map(|(offset, name)| {
+                    item(name, TreeCtxAction::SetBusOutput(bus_idx, offset as u8))
+                        .selected(usize::from(bus.output) == offset)
                 })
                 .collect();
             let mut rows = vec![
                 heading(format!("Bus: {}", bus.name)),
                 item("Inspect Bus FX", TreeCtxAction::FocusBusFx(bus_idx)),
-                submenu("Output Pair", outs),
                 separator(),
                 item("Solo Bus", TreeCtxAction::ToggleBusSolo(bus_idx, !bus.solo)).toggle(bus.solo),
                 item(
@@ -956,6 +955,9 @@ fn build_context_menu_items(
                 )
                 .toggle(bus.muted),
             ];
+            if !outs.is_empty() {
+                rows.insert(2, submenu("Output Pair", outs));
+            }
             // The main bus stays.
             if bus_idx > 0 {
                 rows.push(separator());

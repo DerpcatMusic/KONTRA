@@ -3224,6 +3224,9 @@ fn new_rack_pair(
     // Reads and sample loads run on the rack's own thread, never on the
     // shared task pool or under the rack lock. Tests load where they ask.
     if !cfg!(test) {
+        if let Some(logs) = editor::log_dir() {
+            rack.journal_loads(logs.join("loads"));
+        }
         load_in_background(&p.shared, &mut rack);
     }
     if let Some(saves) = kontra_host::rack::user_saves() {

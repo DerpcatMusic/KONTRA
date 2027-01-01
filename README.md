@@ -18,6 +18,12 @@ KONTRA is a plugin that plays Kontakt and UVI / Falcon sample libraries, aiming 
 
 A new release most days · CLAP, VST3 and Standalone · [All releases and what changed in each](https://github.com/DerpcatMusic/KONTRA/releases)
 
+### Updates
+
+Opening the editor checks the [KONTRA release feed](https://derpcatmusic.github.io/KONTRA/updates/latest.json) at most once a day after a successful check. The request contains the product and release channel. Open **Settings → Updates** to check now or **About → Updates** for the latest download.
+
+Plug-in builds with a release verification key can install signed updates automatically. Turn this off in **Settings → Updates** if you prefer to approve installations. Restart your DAW to use a newly installed version. The standalone app and builds without a verification key offer a download.
+
 <!-- derpcat-support -->
 <p align="center">
   <a href="https://www.patreon.com/checkout/derpcatmusic?rid=9896858">

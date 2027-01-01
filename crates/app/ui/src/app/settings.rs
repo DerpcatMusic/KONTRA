@@ -75,11 +75,13 @@ fn settings<'a>(ui: &mut Ui, app: &'a mut App, out: &'a mut Vec<Action>) -> Sett
             Some(1)
         } else if activated(ui, "settings.tab.midi") {
             Some(2)
+        } else if app.updates.is_some() && activated(ui, "settings.tab.updates") {
+            Some(3)
         } else {
             None
         };
         let slot = ui.local::<ActiveSettingsTab>("kontra.settings.tab");
-        if slot.0 >= 3 {
+        if slot.0 >= 3 + usize::from(app.updates.is_some()) {
             slot.0 = 0;
         }
         if let Some(next) = next
@@ -108,6 +110,55 @@ fn settings<'a>(ui: &mut Ui, app: &'a mut App, out: &'a mut Vec<Action>) -> Sett
         .tab("midi", "MIDI & Output", move |_, _| {
             midi_body.unwrap_or_else(El::empty)
         });
+    if let Some(info) = &app.updates {
+        spec = spec.tab("updates", "Updates", move |ui, t| {
+            let button = ui::press(
+                ui,
+                t,
+                "updates-check",
+                None,
+                if info.checking {
+                    "Checking…"
+                } else {
+                    "Check now"
+                },
+                PressTone::Quiet,
+            );
+            if button.changed && !info.checking {
+                out.push(Action::CheckUpdates);
+            }
+            let mut rows = vec![settings_row(t, &info.status, button.el)];
+            if info.available {
+                let download = ui::press(
+                    ui,
+                    t,
+                    "updates-download",
+                    None,
+                    "Download",
+                    PressTone::Primary,
+                );
+                if download.changed {
+                    out.push(Action::DownloadUpdate);
+                }
+                rows.push(settings_row(t, "Release page", download.el));
+            }
+            if let Some(mut on) = info.automatic {
+                let (toggle, changed) = settings_toggle(
+                    ui,
+                    t,
+                    "updates-auto",
+                    "Install signed plug-in updates automatically",
+                    &mut on,
+                    true,
+                );
+                if changed {
+                    out.push(Action::AutomaticUpdates(on));
+                }
+                rows.push(toggle);
+            }
+            kontra_design::container::group(t, rows)
+        });
+    }
     spec.popup = popup;
     spec
 }
@@ -548,7 +599,12 @@ fn activity_items(app: &App) -> Vec<ActivityItem> {
             ActivityItem {
                 timestamp: format!("#{:>2}", idx + 1),
                 severity,
-                message: line.lines().next().unwrap_or_default().to_owned(),
+                message: app
+                    .report_line(line)
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned(),
             }
         })
         .collect()
@@ -579,6 +635,8 @@ pub fn mirror(dst: &mut App, src: &App) {
     if dst.report != src.report {
         dst.report.clone_from(&src.report);
     }
+    dst.report_repeats.clone_from(&src.report_repeats);
+    dst.report_omitted = src.report_omitted;
     if dst.report_latent != src.report_latent {
         dst.report_latent.clone_from(&src.report_latent);
     }
@@ -624,13 +682,26 @@ fn about(app: &App) -> AboutModal {
     #[cfg(feature = "compat")]
     let page = AboutModal::new(BRAND_NAME, build.version, ABOUT_TAGLINE)
         .link("Website", "https://derpcatmusic.github.io/KONTRA/")
+        .link("Updates", format!("{REPO_URL}/releases/latest"))
         .link("Support", format!("{REPO_URL}/issues"));
+    // Local Core builds share the source tree, but only the exported Core
+    // changelog describes that distribution. Always keep its own full link.
+    #[cfg(not(feature = "compat"))]
+    let page = if build.changelog.contains("github.com/DerpcatMusic/KONTRA") {
+        page.changelog(format!(
+            "## {}\n\n- See Full changelog for KONTRA Core releases.",
+            build.version
+        ))
+    } else {
+        page.changelog(build.changelog)
+    };
+    #[cfg(feature = "compat")]
+    let page = page.changelog(build.changelog);
     page.revision(build.revision)
         .built_at(build.built)
         .target(build.target)
         .formats(build.formats)
         .link("GitHub", REPO_URL)
-        .changelog(build.changelog)
         .full_changelog_url(CHANGELOG_URL)
 }
 

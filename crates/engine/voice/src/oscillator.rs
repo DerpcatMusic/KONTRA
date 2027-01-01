@@ -127,14 +127,12 @@ impl Oscillator {
         const INV_PERIOD: f64 = 1.0 / OSC_PERIOD;
         let dt = (step * INV_PERIOD).clamp(0.0, 0.49);
         match self.wave {
-            OscWave::Sine => {
-                self.phase = kontra_dsp_core::simd::osc_sine_const(self.phase, dt, out)
+            OscWave::Sine | OscWave::Synth(_) => {
+                self.phase = kontra_dsp_core::simd::osc_sine_const(self.phase, dt, out);
             }
-            OscWave::Saw => {
-                self.phase = kontra_dsp_core::simd::osc_saw_const(self.phase, dt, out, false)
-            }
-            OscWave::Ramp => {
-                self.phase = kontra_dsp_core::simd::osc_saw_const(self.phase, dt, out, true)
+            OscWave::Saw | OscWave::Ramp => {
+                let rising = self.wave == OscWave::Ramp;
+                self.phase = kontra_dsp_core::simd::osc_saw_const(self.phase, dt, out, rising);
             }
             OscWave::Square { width } => {
                 let (w, dt32) = (width.clamp(0.01, 0.99), dt as f32);
@@ -161,9 +159,6 @@ impl Oscillator {
                     *frame = [s, s];
                 }
                 self.phase = (self.phase + dt * out.len() as f64).rem_euclid(1.0);
-            }
-            _ => {
-                self.phase = kontra_dsp_core::simd::osc_sine_const(self.phase, dt, out);
             }
         }
     }
@@ -205,7 +200,9 @@ impl Oscillator {
     pub fn render(&mut self, step_at: impl Fn(u64) -> f64, out: &mut [[f32; 2]]) {
         let mut phase = self.phase;
         match self.wave {
-            OscWave::Sine => render_loop(&mut phase, step_at, out, |t, _| fast_sin_unit(t)),
+            OscWave::Sine | OscWave::Synth(_) => {
+                render_loop(&mut phase, step_at, out, |t, _| fast_sin_unit(t));
+            }
             OscWave::Ramp => render_loop(&mut phase, step_at, out, |t, dt| {
                 (2.0 * t - 1.0) - poly_blep(t, dt)
             }),
@@ -227,7 +224,6 @@ impl Oscillator {
                 self.tri_state = tri;
             }
             OscWave::Noise => render_loop(&mut phase, step_at, out, |_, _| self.next_noise()),
-            _ => render_loop(&mut phase, step_at, out, |t, _| fast_sin_unit(t)),
         }
         self.phase = phase;
     }

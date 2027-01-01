@@ -209,7 +209,7 @@ pub(super) fn strip(
     let mut tabs = Vec::with_capacity(WorkbenchTab::LABELS.len());
     let mut picked = None;
     for (i, name) in WorkbenchTab::LABELS.into_iter().enumerate() {
-        let mut active = at == Some(i);
+        let mut active = at == i;
         let tab = ui::switch(
             ui,
             &t,
@@ -300,6 +300,13 @@ pub(super) fn strip(
     (views, end)
 }
 
+fn scroll_pane(t: &Tokens, part: usize, view: El, height: f32) -> El {
+    view.pad((0.0, t.space.s, 0.0, 0.0))
+        .max_h(height)
+        .scroll_y()
+        .id(format!("ed-{part}-main-scroll"))
+}
+
 /// `room`: the height the rack leaves under the part's header, 0 while unknown.
 #[allow(clippy::too_many_lines)]
 pub(super) fn view(
@@ -376,7 +383,17 @@ pub(super) fn view(
     } else {
         CONTROL * 20.0
     };
-    let show_tree = state.sub_tab.shows_tree() && state.tree_visible;
+    let show_tree = match state.sub_tab {
+        WorkbenchTab::Map => true,
+        // The graph is itself a group navigator. Reclaim the tree's width for the signal paths.
+        WorkbenchTab::Sound => {
+            (!state.setup_graph_open && !*ui.local::<bool>(format!("ed-{n}-sf-max")))
+                || widgets::resolve_group(&snap, &v.editor_selection, &state).is_none()
+        }
+        // The in-dock group picker only exists once a valid group is selected.
+        WorkbenchTab::Mod => widgets::resolve_group(&snap, &v.editor_selection, &state).is_none(),
+        WorkbenchTab::Script | WorkbenchTab::MixInspector => false,
+    };
     let tree_parts = if show_tree {
         let (_, split_handle) = splitter(
             ui,
@@ -414,6 +431,7 @@ pub(super) fn view(
 
     // Before the views: it settles which parameter a pulled modulator is nearest to this frame.
     mod_link::begin(ui, n, &snap, &mut state.mod_link);
+    let sound = state.sub_tab == WorkbenchTab::Sound;
     let main_view = match state.sub_tab {
         WorkbenchTab::Map => mapping_wave::view(
             ui,
@@ -425,9 +443,17 @@ pub(super) fn view(
             &mut state,
             out,
         ),
-        WorkbenchTab::Sound => {
-            signal_flow::view(ui, &t, &snap, n, &mut v.editor_selection, &mut state, out)
-        }
+        WorkbenchTab::Sound => signal_flow::view(
+            ui,
+            &t,
+            &snap,
+            n,
+            &mut v.editor_selection,
+            &mut state,
+            out,
+            p,
+            pane_h,
+        ),
         WorkbenchTab::MixInspector => fx_chain::view(ui, &t, &snap, p, v, n, &mut state, out),
         WorkbenchTab::Mod => {
             modulation::view(ui, &t, &snap, n, &mut v.editor_selection, &mut state, out)
@@ -437,14 +463,13 @@ pub(super) fn view(
         }
     };
 
-    let main_pane = main_view
-        .flex(1.0)
-        .min_w(0)
-        // Clear of the scroll thumb.
-        .pad((0.0, t.space.s, 0.0, 0.0))
-        .max_h(pane_h)
-        .scroll_y()
-        .id(format!("ed-{n}-main-scroll"));
+    let main_pane = if sound {
+        main_view.h(pane_h)
+    } else {
+        scroll_pane(&t, n, main_view, pane_h)
+    }
+    .flex(1.0)
+    .min_w(0);
 
     if let Some((group, route)) = state.mod_link.take_inspected() {
         state.selected_mod = ModSelection::Route { group, route };

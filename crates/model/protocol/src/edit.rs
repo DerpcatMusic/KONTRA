@@ -38,7 +38,7 @@ pub enum EditorPillar {
 /// Which effect chain an FX slot belongs to.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum EditorRack {
-    /// Per-voice insert chain on `group`.
+    /// Inserts owned by `group`. The engine splits per-voice and summed stages.
     Group(usize),
     /// Instrument insert chain on the main mix.
     #[default]
@@ -1025,7 +1025,8 @@ pub struct EditorBus {
     pub solo: bool,
     /// Multi-out destination pair `0..16` (`st.1`..`st.16`).
     pub output: u8,
-    pub sends: Vec<(u8, String, f32)>,
+    /// Send slot, destination bus index, destination label and level in dB.
+    pub sends: Vec<(u8, usize, String, f32)>,
 }
 
 /// Modulation envelope entry (`Group::envelopes[index]`) in [`EditorGroup`].
@@ -1044,6 +1045,10 @@ pub struct EditorModEnvelope {
 /// Group entry in the typed `EditorSnapshot` hierarchy.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct EditorGroup {
+    /// Prepared per-voice units in the eight editable insert slots.
+    pub voice_inserts: u8,
+    /// Slots processed on the group sum, including shared filters.
+    pub sum_inserts: u8,
     pub index: usize,
     pub name: String,
     pub zone_count: usize,

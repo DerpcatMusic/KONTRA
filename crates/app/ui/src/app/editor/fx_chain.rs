@@ -353,7 +353,7 @@ fn bus_sends(
     out: &mut Vec<Action>,
 ) -> Vec<El> {
     let mut rows = Vec::with_capacity(bus.sends.len());
-    for &(send, ref name, level_db) in &bus.sends {
+    for &(send, _, ref name, level_db) in &bus.sends {
         let mut now = f64::from(level_db);
         let id = format!("ed-{part}-bus-{}-send-{send}", bus.index);
         let mut v = level(id, &mut now, 6.0, -60.0).label(name.clone());

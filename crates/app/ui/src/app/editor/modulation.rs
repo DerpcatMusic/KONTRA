@@ -78,17 +78,6 @@ pub(super) const SHAPER_PRESETS: [(&str, &str, [f32; 5]); 3] = [
 pub(super) const RANDOM: u8 = 5;
 pub(super) const SMOOTH_RANDOM: u8 = 9;
 
-/// The LFO shapes one can pick by name, and the engine's wave code for each.
-pub(super) const LFO_SHAPES: [(&str, u8); 7] = [
-    ("Sine", 0),
-    ("Triangle", 1),
-    ("Saw", 2),
-    ("Ramp", 3),
-    ("Square", 4),
-    ("Random", RANDOM),
-    ("Smooth Rnd", SMOOTH_RANDOM),
-];
-
 /// Whether the engine makes this wave up as it goes, so that no curve describes it.
 pub(super) const fn is_shapeless(wave: u8) -> bool {
     matches!(wave, RANDOM..=7 | SMOOTH_RANDOM)
@@ -381,18 +370,7 @@ pub(super) fn match_lfo_preset(model: &CurveModel) -> Option<usize> {
     })
 }
 
-/// Evaluates an editable MSEG knot list in bipolar `[-1, 1]` for previewing in Setup.
-#[must_use]
-pub(super) fn lfo_curve_value(knots: &[EditorCurveKnot], phase: f32, x: f32) -> Option<f32> {
-    if knots.len() < 2 {
-        return None;
-    }
-    let model = editor_knots_to_model(knots);
-    let at = (x + phase).rem_euclid(1.0);
-    Some((model.eval(at).clamp(0.0, 1.0) * 2.0 - 1.0).clamp(-1.0, 1.0))
-}
-
-/// The points of a shape in [`LFO_SHAPES`]; `None` for one that no fixed curve describes.
+/// Built-in waves start at the engine's phase origin, before any knots are edited.
 fn lfo_points(wave: u8) -> Option<CurveModel> {
     use SegmentMode::{Hold, Linear, SCurve};
     let knots: &[(f32, f32, SegmentMode)] = match wave {
@@ -414,9 +392,9 @@ const fn lfo_origin(wave: u8) -> f32 {
 }
 
 /// The LFO's value over one cycle from its start phase.
-pub(super) fn lfo_value(wave: u8, phase: f32, x: f32) -> Option<f32> {
-    let at = (x + phase + lfo_origin(wave)).rem_euclid(1.0);
-    lfo_points(wave).map(|m| m.eval_raw(at))
+pub(super) fn lfo_cycle(wave: u8) -> Option<impl Fn(f32) -> f32> {
+    let model = lfo_points(wave)?;
+    Some(move |x: f32| model.eval_raw((x + lfo_origin(wave)).rem_euclid(1.0)))
 }
 
 /// Lane-local state for the Modulation Routes Matrix filter and quick-add bar.
@@ -459,6 +437,7 @@ pub(super) fn view(
     let group = snap.groups.iter().find(|g| g.index == grp);
     let env = group.map(|g| g.envelope).unwrap_or_default();
     let cx = DockCtx {
+        compact: false,
         part,
         grp,
         targets: &targets,
@@ -1168,7 +1147,7 @@ fn matrix_line(
     ui::item(t, id, picked, mark, lead.flex(ALL_THE_ROOM), end)
 }
 
-fn route_row(
+pub(super) fn route_row(
     ui: &mut Ui,
     t: &Tokens,
     cx: DockCtx<'_>,
@@ -1178,7 +1157,13 @@ fn route_row(
     out: &mut Vec<Action>,
 ) -> El {
     let (part, group, route) = (cx.part, cx.grp, r.index);
-    let id = |what: &str| format!("ed-{part}-mod-r-{route}{what}");
+    let id = |what: &str| {
+        if cx.compact {
+            format!("ed-{part}-sf-mtx-{group}-r-{route}{what}")
+        } else {
+            format!("ed-{part}-mod-r-{route}{what}")
+        }
+    };
     if ["-row", "", "-tgt"]
         .map(|cell| activated(ui, id(cell)))
         .contains(&true)
@@ -1191,9 +1176,14 @@ fn route_row(
         let at = r.depth.mul_add(0.5, 0.5);
         ModReach::new(at.min(0.5), at.max(0.5)).with_color(color)
     });
+    let target_label = mod_link::format_target_label(&r.target);
     let mut depth = f64::from(r.depth);
     let mut v = ScalarValue::new(id("-depth"), &mut depth, -1.0..=1.0)
-        .label("")
+        .label(if cx.compact {
+            target_label.clone()
+        } else {
+            String::new()
+        })
         .description(format!("{} to {}", r.source, r.target))
         .default(0.0)
         .bipolar(true)
@@ -1215,10 +1205,15 @@ fn route_row(
             },
         );
     }
-    let mut on = !r.bypassed;
-    let shown = if on { "On" } else { "Off" };
-    let on_cell = ui::switch(ui, t, id("-byp"), SwitchKind::Plain, shown, &mut on, true);
-    if on_cell.changed {
+    let (on_cell, changed) = if cx.compact {
+        morf_kit_controls::power_toggle_btn(ui, t, id("-byp"), "Bypass route", !r.bypassed)
+    } else {
+        let mut on = !r.bypassed;
+        let shown = if on { "On" } else { "Off" };
+        let cell = ui::switch(ui, t, id("-byp"), SwitchKind::Plain, shown, &mut on, true);
+        (cell.el, cell.changed)
+    };
+    if changed {
         emit_edit(
             out,
             part,
@@ -1226,7 +1221,7 @@ fn route_row(
             EditOp::SetModRouteBypass {
                 group,
                 route,
-                bypassed: !on,
+                bypassed: !r.bypassed,
             },
         );
     }
@@ -1242,6 +1237,34 @@ fn route_row(
         emit_edit(out, part, 0, EditOp::RemoveModRoute { group, route });
     }
 
+    if cx.compact {
+        let tip = format!("{} modulates {target_label}", r.source);
+        let tag = r
+            .source
+            .strip_prefix("LFO ")
+            .or_else(|| r.source.strip_prefix("Envelope "))
+            .unwrap_or_else(|| r.source.get(..1).unwrap_or("·"));
+        let mark = morf_kit::ink_text(t, tag, morf_kit::Type::Caption, morf_kit::Face::Mono, color);
+        let inspect = row![mark]
+            .center()
+            .w(CONTROL * 0.8)
+            .h(CONTROL)
+            .id(id("-row"))
+            .control(a11y_button(&tip))
+            .tip(&tip);
+        return row![
+            inspect,
+            bar.el
+                .tip(tip)
+                .flex(1.0)
+                .min_w(0)
+                .opacity(if r.bypassed { 0.5 } else { 1.0 }),
+            ui::tight([on_cell, del.el]),
+        ]
+        .align(Align::Center)
+        .h(CONTROL)
+        .shrink(0);
+    }
     let tone = if r.bypassed {
         TextTone::Secondary
     } else {
@@ -1254,7 +1277,6 @@ fn route_row(
             .id(id)
             .control(a11y_button(says))
     };
-    let target_label = mod_link::format_target_label(&r.target);
     let source_display = if r.script_driven {
         format!("{} (Script)", r.source)
     } else {
@@ -1275,7 +1297,7 @@ fn route_row(
         &id("-row"),
         (picked, Some(color)),
         [source, bar.el, target],
-        [on_cell.el, del.el],
+        [on_cell, del.el],
     )
 }
 
@@ -1489,21 +1511,19 @@ mod tests {
     #[test]
     fn every_shapes_points_draw_what_the_engine_plays() {
         for code in 0..5u8 {
+            let cycle = lfo_cycle(code).expect("a preset has points");
             for i in 0..64 {
                 let p = (i as f32 + 0.5) / 64.0;
-                let drawn = lfo_value(code, 0.0, p).expect("a preset has points");
+                let drawn = cycle(p);
                 let played = engine_wave(code, p);
                 assert!(
                     (drawn - played).abs() < 1e-3,
                     "{} at {p}: {drawn} vs {played}",
-                    LFO_SHAPES[usize::from(code)].0
+                    LFO_CURVE_PRESETS[usize::from(code)].name
                 );
             }
         }
-        assert!(
-            lfo_value(5, 0.0, 0.5).is_none(),
-            "random has no fixed curve"
-        );
+        assert!(lfo_cycle(RANDOM).is_none(), "random has no fixed curve");
     }
 
     #[test]

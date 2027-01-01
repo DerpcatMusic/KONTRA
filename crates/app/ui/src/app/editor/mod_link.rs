@@ -49,6 +49,7 @@ struct Held {
 #[derive(Debug, Clone, PartialEq)]
 struct Socket {
     id: Id,
+    pane: Id,
     key: String,
     groups: Vec<usize>,
 }
@@ -56,6 +57,8 @@ struct Socket {
 /// What the pull keeps between frames, one for each part.
 #[derive(Default)]
 pub(super) struct ModLinkState {
+    /// Clip destinations to their own pane. Sound's bank stays outside the scrolling stages.
+    pub(super) pane: Id,
     /// The destinations drawn last frame, whose places are known, and those of this one.
     seen: Vec<Socket>,
     drawn: Vec<Socket>,
@@ -86,8 +89,10 @@ impl ModLinkState {
 pub(super) enum SourceFace {
     /// A `+`, where the modulator's name already stands beside it.
     Plus,
-    /// The modulator's name.
-    Named,
+    /// Next to a numbered selector, keep the count in the tooltip.
+    Numbered,
+    /// Short played-source label in the Sound bank.
+    Compact(&'static str),
 }
 
 // --- What may drive what ---
@@ -392,6 +397,7 @@ fn nearest(p: Vec2, places: impl IntoIterator<Item = (Id, Rect)>) -> Option<Id> 
 
 /// Reads the pull of this frame. Call it once a frame, before any [`source`] or [`target`].
 pub(super) fn begin(ui: &Ui, part: usize, snap: &EditorSnapshot, link: &mut ModLinkState) {
+    link.pane = Id::of(&format!("ed-{part}-main-scroll"));
     link.seen = std::mem::take(&mut link.drawn);
     link.landed = None;
     let now = carried::<Held>(ui)
@@ -405,17 +411,27 @@ pub(super) fn begin(ui: &Ui, part: usize, snap: &EditorSnapshot, link: &mut ModL
 
     let aim = link.held.as_ref().or(dropped.as_ref());
     link.snapped = aim.zip(ui.last_pointer()).and_then(|(held, p)| {
-        let pane = ui.rect(format!("ed-{part}-main-scroll"));
         let open = link.seen.iter().filter(|s| accepts(snap, part, s, held));
         nearest(
             p,
-            open.filter_map(|s| Some((s.id, visible(ui.rect(s.id)?, pane)?))),
+            open.filter_map(|s| Some((s.id, visible(ui.rect(s.id)?, ui.rect(s.pane))?))),
         )
     });
     link.landed = dropped.zip(link.snapped);
 }
 
 // --- The two ends ---
+
+/// Number buttons select on click. A drag from the same button can patch
+/// directly without arming click-to-connect on a selection.
+pub(super) fn drag_source(ui: &mut Ui, part: usize, id: &str, name: &str) {
+    let held = Held {
+        part,
+        name: name.to_owned(),
+        handle: Id::from(id),
+    };
+    morf_kit::behavior::lift(ui, id, held);
+}
 
 /// The handle of the modulator `name`: pull it onto a destination, or click it and then the
 /// destination. `Escape` lets go.
@@ -428,14 +444,20 @@ pub(super) fn source(
 ) -> El {
     let from_here = |r: &&EditorModRoute| r.group == cx.group && r.source == name;
     let routes = cx.snap.mod_routes.iter().filter(from_here).count();
-    let tip = format!("Pull {name} onto a control, or click it and then the control");
+    let tip = format!("Drag {name} onto a control, or click each in turn · {routes} routes");
     let label = match face {
-        SourceFace::Plus => "+",
-        SourceFace::Named => name,
+        SourceFace::Plus | SourceFace::Numbered => "+",
+        SourceFace::Compact(short) => short,
     };
     let spec = ModSourcePill::new(id, label)
         .tone_slot(source_slot(name))
-        .route_count(routes)
+        .route_count(
+            if matches!(face, SourceFace::Numbered | SourceFace::Compact(_)) {
+                0
+            } else {
+                routes
+            },
+        )
         .tooltip(Some(&tip));
     let held = Held {
         part: cx.part,
@@ -443,8 +465,12 @@ pub(super) fn source(
         handle: Id::from(id),
     };
     let (el, _) = mod_source_pill(ui, t, &spec, held);
+    let el = if matches!(face, SourceFace::Compact(_)) {
+        el.pad(0).min_w(0).justify(Justify::Center)
+    } else {
+        el.shrink(0)
+    };
     el.radius(0)
-        .shrink(0)
         .control(A11y::new(format!("Modulation source {name}"), "button"))
 }
 
@@ -470,6 +496,7 @@ pub(super) fn target(
     };
     let socket = Socket {
         id: Id::from(id),
+        pane: link.pane,
         key: key.clone(),
         groups: cx.groups.to_vec(),
     };

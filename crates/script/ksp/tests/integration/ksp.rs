@@ -8,6 +8,7 @@ use kontra_vm::{Action, HostApi, HostCall, HostValue, Instance, Step};
 struct Host {
     messages: Vec<String>,
     calls: Vec<(Action, Vec<i64>)>,
+    draws: usize,
     note: i32,
     velocity: i32,
 }
@@ -19,6 +20,17 @@ impl HostApi for Host {
             Action::Message => {
                 self.messages.push(call.texts[0].as_str().to_owned());
                 HostValue::Nothing
+            }
+            Action::Random => {
+                // Alternate the requested endpoints so a second draw changes the index.
+                let draw = self.draws;
+                self.draws += 1;
+                self.calls.push((b, call.ints.to_vec()));
+                HostValue::Int(call.ints[draw % 2] as i32)
+            }
+            Action::Cc => {
+                self.calls.push((b, call.ints.to_vec()));
+                HostValue::Int(64)
             }
             Action::EventNote => HostValue::Int(self.note),
             Action::EventVelocity => HostValue::Int(self.velocity),
@@ -111,6 +123,50 @@ impl Run {
             .as_str()
             .to_owned()
     }
+}
+
+#[test]
+fn inc_and_dec_read_and_write_the_same_index() {
+    for statement in [
+        "declare ~r\ninc(~r)",
+        "declare ?a[2]\ndec(?a[0])",
+        "declare @s\ninc(@s)",
+    ] {
+        let source = format!("on init\n{statement}\nend on");
+        assert_eq!(
+            compile(&source, &[]).unwrap_err().message,
+            "expected an integer variable"
+        );
+    }
+    // Kontakt 8.13.1, 100 random updates from (200, 1000) gave (249, 1051)
+    // for inc and (155, 945) for dec. The totals are independent of the RNG.
+    for (op, expected) in [("inc", [250, 1050]), ("dec", [150, 950])] {
+        let r = Run::new(&format!(
+            "on init
+                declare %a[2] := (200, 1000)
+                declare $i
+                while ($i < 100)
+                    {op}(%a[random(0, 1)])
+                    inc($i)
+                end while
+            end on"
+        ));
+        assert_eq!(r.ints("%a"), expected);
+        assert_eq!(r.host.draws, 100);
+    }
+
+    let mut r = Run::new("on note dec(%CC[random(1, 2)]) inc($EVENT_VELOCITY) end on");
+    r.host.velocity = 88;
+    assert_eq!(r.callback(CallbackKind::Note, None), Step::Done);
+    assert_eq!(
+        r.host.calls,
+        [
+            (Action::Random, vec![1, 2]),
+            (Action::Cc, vec![1]),
+            (Action::SetController, vec![1, 63]),
+            (Action::ChangeVelo, vec![1000, 89]),
+        ]
+    );
 }
 
 #[test]
@@ -876,16 +932,32 @@ fn view_controls_compile_nckp_xy_and_custom_length_table() {
     assert_eq!(vm.cell(base_of("$step")).unwrap(), 42);
 }
 
-/// An array loaded in `on init` is implicitly persistent (KSP manual,
-/// load_array); one loaded later is not.
+/// `load_array` in `on init` makes its array persistent, whatever the array's
+/// type; a later load does not, and `load_array_str` never does (KSP manual,
+/// remarks of both commands). An explicit `make_persistent` or
+/// `make_instr_persistent` holds on either side of the load.
 #[test]
-fn an_array_loaded_in_init_is_persistent() {
+fn only_load_array_in_init_makes_its_array_persistent() {
     let script = compile(
         "on init
-            declare !names[4]
+            declare %ints[4]
+            declare ?reals[4]
+            declare !texts[4]
             declare %later[4]
+            declare %by_path[4]
+            declare !names[4]
+            declare !kept[4]
+            declare !instrument[4]
             declare $id
+            $id := load_array(%ints, 1)
+            $id := load_array(?reals, 2)
+            $id := load_array(!texts, 2)
+            $id := load_array_str(%by_path, \"by_path.nka\")
             $id := load_array_str(!names, \"names.nka\")
+            make_persistent(!kept)
+            $id := load_array_str(!kept, \"kept.nka\")
+            $id := load_array_str(!instrument, \"instrument.nka\")
+            make_instr_persistent(!instrument)
         end on
         on persistence_changed
             $id := load_array(%later, 1)
@@ -901,8 +973,18 @@ fn an_array_loaded_in_init_is_persistent() {
             .unwrap()
             .persistence
     };
-    assert_eq!(persistence("!names"), Persistence::Snapshot);
-    assert_eq!(persistence("%later"), Persistence::None);
+    for (name, want) in [
+        ("%ints", Persistence::Snapshot),
+        ("?reals", Persistence::Snapshot),
+        ("!texts", Persistence::Snapshot),
+        ("%later", Persistence::None),
+        ("%by_path", Persistence::None),
+        ("!names", Persistence::None),
+        ("!kept", Persistence::Snapshot),
+        ("!instrument", Persistence::Instrument),
+    ] {
+        assert_eq!(persistence(name), want, "{name}");
+    }
 }
 
 /// Every oracle probe (`tools/kontakt-oracle/probes/ksp/*.kspp`) compiles with

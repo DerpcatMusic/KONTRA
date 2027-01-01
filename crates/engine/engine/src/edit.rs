@@ -240,7 +240,11 @@ impl Engine {
         }
         frame.effects.clear();
         for (gi, g) in self.groups.iter().enumerate() {
-            kontra_racks::rack::push_group_edit_slots(frame, gi, &g.inserts, &self.chains);
+            let active = self.group_chain.get(gi).copied().flatten();
+            let index = active.or_else(|| self.group_private.get(gi).copied().flatten());
+            let chain = index.and_then(|i| self.chains.get(usize::from(i)));
+            let units = self.voice_units.get(gi).map_or(&[][..], AsRef::as_ref);
+            kontra_racks::rack::push_group_edit_slots(frame, gi, &g.inserts, chain, units);
         }
         self.rack.push_edit_slots(frame, ir::RackAt::Inserts);
         for (s, sr) in self.sends.iter().enumerate().take(8) {

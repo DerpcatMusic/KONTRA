@@ -1,13 +1,14 @@
 //! The program tree as the Lua module scripts read.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use roxmltree::{Node, NodeId};
 
+use super::modulation::Slot;
 use super::routing::Fx;
-use super::{Library, Translator, flag, matrix, modulation, num};
+use super::{Library, Translator, flag, matrix, num};
 
-type Copies = HashMap<(NodeId, modulation::Slot), Vec<(usize, i32)>>;
+type Copies = HashMap<(NodeId, Slot), Vec<(usize, i32)>>;
 
 impl<L: Library> Translator<'_, '_, L> {
     /// The program tree as a Lua module for the script runtime: each element's
@@ -76,20 +77,39 @@ impl<L: Library> Translator<'_, '_, L> {
         out.push_str("}\nreturn ");
         // Invert the group index once. Looking through every routed slot
         // twice per XML element is quadratic on layered programs.
+        let splits: HashMap<_, _> = self
+            .made
+            .values()
+            .filter(|range| range.len() > 1)
+            .filter_map(|r| Some((r.start, self.out.groups.get(r.clone())?.split_first()?)))
+            .collect();
         let mut copies = Copies::new();
-        for (&(group, node, kind), &slot) in &self.slots {
-            if matches!(kind, modulation::Slot::Envelope | modulation::Slot::Lfo) {
-                copies
-                    .entry((node, kind))
-                    .or_default()
-                    .push((group, i32::from(slot)));
+        for (&(first, node, kind), &slot) in &self.slots {
+            let (key, index) = match kind {
+                Slot::Amp => (Slot::Envelope, -1),
+                Slot::Envelope | Slot::Lfo => (kind, i32::from(slot)),
+                _ => continue,
+            };
+            let targets = copies.entry((node, key)).or_default();
+            targets.push((first, index));
+            let Some(&(base, siblings)) = splits.get(&first) else {
+                continue;
+            };
+            fn same<T: PartialEq>(a: &[T], b: &[T], i: usize) -> bool {
+                a.get(i).is_some_and(|v| Some(v) == b.get(i))
             }
-        }
-        for (&node, envs) in &self.envelopes {
-            copies
-                .entry((node, modulation::Slot::Envelope))
-                .or_default()
-                .extend(envs);
+            let i = usize::from(slot);
+            for (group, copy) in (first + 1..).zip(siblings) {
+                // Later oscillators can add sources after a sibling was cloned.
+                let inherited = match kind {
+                    Slot::Envelope => same(&copy.envelopes, &base.envelopes, i),
+                    Slot::Lfo => same(&copy.lfos, &base.lfos, i),
+                    _ => true,
+                };
+                if inherited {
+                    targets.push((group, index));
+                }
+            }
         }
         for entries in copies.values_mut() {
             entries.sort_unstable();
@@ -124,8 +144,29 @@ impl<L: Library> Translator<'_, '_, L> {
             out.push(',');
         }
         out.push('}');
-        if let Some(group) = self.made.get(&node.id()) {
-            out.push_str(&format!(",group={group}"));
+        if let Some(groups) = self.made.get(&node.id()) {
+            out.push_str(&format!(",group={}", groups.start));
+            if groups.len() > 1 {
+                // A stack may span groups, or contribute several zones to one.
+                let mut owners = BTreeMap::<_, BTreeSet<_>>::new();
+                for (&slot, _) in self.empty_players.get(&groups.start).into_iter().flatten() {
+                    owners.entry(slot).or_default().insert(groups.start);
+                }
+                for id in groups.clone() {
+                    for zone in self.out.groups.get(id).into_iter().flat_map(|g| &g.zones) {
+                        owners.entry(zone.slot).or_default().insert(id);
+                    }
+                }
+                out.push_str(&format!(",group_last={},osc_groups={{", groups.end - 1));
+                for (slot, ids) in owners {
+                    out.push_str(&format!("[{slot}]={{"));
+                    for id in ids {
+                        out.push_str(&format!("{id},"));
+                    }
+                    out.push_str("},");
+                }
+                out.push('}');
+            }
         }
         if let Some(bus) = self.bus_of.get(&node.id()) {
             out.push_str(&format!(",bus={bus}"));
@@ -146,7 +187,7 @@ impl<L: Library> Translator<'_, '_, L> {
         // An insert's effect: `{0 keygroup's voices | 1 bus | 2 program, group
         // or bus, slot}`.
         let fx = self.fx_of.get(&node.id()).and_then(|&fx| match fx {
-            Fx::Voice(kg, slot) => Some((0, *self.made.get(&kg)?, slot)),
+            Fx::Voice(kg, slot) => Some((0, self.made.get(&kg)?.start, slot)),
             Fx::Bus(bus, slot) => Some((1, bus, slot)),
             Fx::Instrument(slot) => Some((2, 0, slot)),
         });
@@ -171,10 +212,7 @@ impl<L: Library> Translator<'_, '_, L> {
         }
         // The envelope or LFO copies a script sets: `env`/`lfo` = `{tag,
         // {group, index}, ...}`, envelope −1 a group's amplitude one.
-        for (key, kind) in [
-            ("env", modulation::Slot::Envelope),
-            ("lfo", modulation::Slot::Lfo),
-        ] {
+        for (key, kind) in [("env", Slot::Envelope), ("lfo", Slot::Lfo)] {
             let Some(at) = copies.get(&(node.id(), kind)).filter(|at| !at.is_empty()) else {
                 continue;
             };

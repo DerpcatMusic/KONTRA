@@ -58,8 +58,9 @@ jobs:
   bundle:
     needs: [check, licenses]
     if: needs.check.outputs.released == 'false'
-    # Public KONTRA builds stay offline (no Matari Audio endpoints compiled in;
-    # bug reports go through GitHub Issues).
+    # Only the independent release verification key belongs in distributed builds.
+    env:
+      MOOSE_DEFAULT_UPDATE_KEYS: ${{ vars.KONTRA_UPDATE_PUBLIC_KEY }}
     strategy:
       fail-fast: false
       matrix:
@@ -856,6 +857,11 @@ jobs:
           artifact-ids: ${{ format('{0},{1},{2},{3}', needs.freeze-release.outputs.linux, needs.freeze-release.outputs.windows, needs.freeze-release.outputs.macos, needs.freeze-release.outputs.legal) }}
           path: ${{ runner.temp }}/kontra-release
           merge-multiple: true
+      - name: Prepare personal update record from the validated archives
+        env:
+          KONTRA_UPDATE_PUBLIC_KEY: ${{ vars.KONTRA_UPDATE_PUBLIC_KEY }}
+          KONTRA_UPDATE_SIGNING_KEY: ${{ secrets.KONTRA_UPDATE_SIGNING_KEY }}
+        run: python3 website/update_feed.py "$(python3 tools/version.py current)" "$RUNNER_TEMP/kontra-release"
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
@@ -867,7 +873,7 @@ jobs:
             exit 0
           fi
           python3 tools/version.py notes "$version" > notes.md
-          assets=(KONTRA-linux-x86_64.zip KONTRA-windows-x86_64.zip KONTRA-macos-arm64.zip
+          assets=(KONTRA-update.json KONTRA-linux-x86_64.zip KONTRA-windows-x86_64.zip KONTRA-macos-arm64.zip
                   KONTRA-macos-universal.pkg KONTRA-macos-universal.notarization.json
                   KONTRA-covered-source.zip)
           for i in "${!assets[@]}"; do

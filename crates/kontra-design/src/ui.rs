@@ -164,7 +164,13 @@ pub fn vseam(t: &Tokens) -> El {
     plate(t.tone(Tone::Hairline), []).w(HAIR).shrink(0)
 }
 
-/// `items` with a `seam` between each two.
+/// A channel or modulation colour indicator, the width of a selected row's mark.
+#[must_use]
+pub fn color_mark(color: Color) -> El {
+    plate(color, []).w(MARK).shrink(0)
+}
+
+/// Separate neighboring controls with a single seam.
 fn seamed(items: impl IntoIterator<Item = El>, seam: impl Fn() -> El) -> Vec<El> {
     let mut out = Vec::new();
     for item in items {
@@ -274,7 +280,7 @@ pub fn fold(
 #[must_use]
 pub fn item(t: &Tokens, id: &str, selected: bool, mark: Option<Color>, lead: El, end: El) -> El {
     let mark = match mark {
-        Some(color) => plate(color, []),
+        Some(color) => color_mark(color),
         None => row([]),
     }
     .w(MARK)
@@ -440,6 +446,58 @@ fn full_name(v: &impl Value) -> String {
     } else {
         full.into_owned()
     }
+}
+
+/// Pan is displayed and entered in percent. The engine uses -1 to 1.
+fn parse_pan(text: &str) -> Option<f64> {
+    let s = text.trim();
+    if s.eq_ignore_ascii_case("C") {
+        return Some(0.0);
+    }
+    let (sign, amount) = match s.as_bytes().first()? {
+        b'L' | b'l' => (-1.0, s.get(1..)?),
+        b'R' | b'r' => (1.0, s.get(1..)?),
+        _ => (1.0, s),
+    };
+    let pct = amount
+        .trim()
+        .trim_end_matches('%')
+        .trim()
+        .parse::<f64>()
+        .ok()?;
+    (pct.is_finite() && (amount == s || pct >= 0.0)).then_some(sign * pct / 100.0)
+}
+
+pub fn pan_value(id: impl Into<Id>, pan: &mut f64) -> morf_kit::ScalarValue<'_> {
+    morf_kit::ScalarValue::new(id, pan, -1.0..=1.0)
+        .label("Pan")
+        .default(0.0)
+        .bipolar(true)
+        .format(crate::pan_text)
+        .parse(parse_pan)
+        .widest_text("L100")
+}
+
+pub fn tune_value(id: impl Into<Id>, tune: &mut f64) -> morf_kit::ScalarValue<'_> {
+    morf_kit::ScalarValue::new(id, tune, -24.0..=24.0)
+        .label("Tune")
+        .default(0.0)
+        .bipolar(true)
+        .unit(" st")
+        .format(|v| format!("{v:+.1} st"))
+        .widest_text("-24.0 st")
+}
+
+#[test]
+fn pan_entry_matches_display_and_signed_percentages() {
+    for n in -100..=100 {
+        let v = f64::from(n) / 100.;
+        assert_eq!(parse_pan(&crate::pan_text(v)), Some(v));
+    }
+    assert_eq!(parse_pan("-25%"), Some(-0.25));
+    assert_eq!(parse_pan("r 12.5"), Some(0.125));
+    assert_eq!(parse_pan("L-50"), None);
+    assert_eq!(parse_pan("NaN"), None);
 }
 
 /// The one parameter control: name left, value right, recessed in the panel. It drags, takes Shift for

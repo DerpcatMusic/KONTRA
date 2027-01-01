@@ -314,7 +314,13 @@ fn module_card(
     } else {
         TextTone::Primary
     };
-    let name_el = ui::text(t, &fx.kind, TextSize::Body, title_tone).shrink(0);
+    let name_el = ui::text(
+        t,
+        super::widgets::effect_title(snap, fx),
+        TextSize::Body,
+        title_tone,
+    )
+    .shrink(0);
     let title_hit = strip_nowrap(t, [idx_label, name_el])
         .shrink(0)
         .cursor(Cursor::Pointer)

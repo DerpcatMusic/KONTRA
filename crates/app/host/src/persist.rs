@@ -422,7 +422,7 @@ impl Capture {
             .zip(self.widgets.iter())
             .filter(|(_, w)| is_fresh(&self.fresh, w.0))
         {
-            *value = engine.widget(slot, n).map(|w| w.value);
+            *value = engine.vm(slot).and_then(|vm| vm.widget_saved_value(n));
         }
     }
 

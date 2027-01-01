@@ -128,6 +128,34 @@ fn reverse_plays_from_the_end() {
     assert_eq!(out[9], 990.0 / 65_536.0);
 }
 
+/// Frames read ahead do not outlive a change of direction.
+#[test]
+fn turning_around_drops_what_was_read_ahead() -> std::io::Result<()> {
+    let mut store = Store::new(StoreConfig::DEFAULT)?;
+    let client = store.client();
+    let frames = 4096u64;
+    for step in [1.0, 0.5] {
+        let mut voice = Voice::allocate();
+        voice.start(start(
+            ramp_region(&mut store, frames, frames)?,
+            step,
+            Ahdsr::GATE,
+        ));
+        render(&mut voice, &client, 1024);
+        voice.set_reverse(true);
+        let from = voice.position();
+        for (i, got) in render(&mut voice, &client, 256).into_iter().enumerate() {
+            let frame = (frames - 1) as f64 - from - step * i as f64;
+            let want = (frame / 65_536.0) as f32;
+            assert!(
+                (got - want).abs() < 1e-6,
+                "step {step}, {i}: {got} for {want}"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn release_ends_the_voice() {
     let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
@@ -1442,6 +1470,87 @@ mod silent_culling {
         );
     }
 
+    const MUTE: [Lag; kontra_voice::LAGS] = {
+        let mut lags = [Lag::NONE; kontra_voice::LAGS];
+        lags[1].gain = 0.0;
+        lags
+    };
+
+    /// A voice a route holds at zero skips its source. Played beside one that
+    /// renders in full, it must keep the same cursor, end on the same block
+    /// and come back at the same level, whatever moved while it was mute.
+    #[test]
+    fn a_muted_voice_keeps_time_with_full_rendering() -> std::io::Result<()> {
+        use kontra_voice::{FadeCurve, FadeTarget};
+        type Event = fn(&mut Voice);
+        // Back up over about a hundred frames, as a controller route glides.
+        let unmute: Event = |v| {
+            let mut lags = [Lag::NONE; kontra_voice::LAGS];
+            lags[1].coef = 0.01;
+            v.set_lag(lags);
+        };
+        let events: [(&str, usize, Event); 5] = [
+            ("nothing", 0, |_| {}),
+            ("release", 9, Voice::release),
+            ("gain", 9, |v| v.set_gain([[0.3, 0.0], [0.0, 1.1]])),
+            ("end", 9, |v| {
+                v.fade_along(FadeTarget::End, 5000, FadeCurve::Square);
+            }),
+            ("duck", 9, |v| {
+                v.fade_along(FadeTarget::Hold(0.25), 900, FadeCurve::InverseSquare);
+            }),
+        ];
+        let envelope = Ahdsr {
+            attack: 1500,
+            hold: 200,
+            decay: 900,
+            sustain: 0.5,
+            release: 4000,
+            ..Ahdsr::GATE
+        };
+        let mut store = Store::new(StoreConfig::DEFAULT)?;
+        let client = store.client();
+        for step in [1.0, 0.73, 1.37] {
+            for loops in [Vec::new(), crossfaded_loop()] {
+                for (name, when, event) in events {
+                    for back in [11, 30, usize::MAX] {
+                        let mut run = |full| {
+                            let region = region(&mut store, 20_000, 20_000, loops.clone())?;
+                            let gain = [[0.8, 0.0], [0.0, 0.6]];
+                            let mut muted = voice(region, step, gain, envelope);
+                            muted.set_lag(MUTE);
+                            // Coefficient 1 lands on the lag in one frame.
+                            muted.render(&mut Scratch::allocate(), &client, 0, &mut [[0.0; 2]]);
+                            std::io::Result::Ok(play(muted, &client, full, 60, |b, v| {
+                                if b == when {
+                                    event(v);
+                                }
+                                if b == back {
+                                    unmute(v);
+                                }
+                            }))
+                        };
+                        let (skip, full) = (run(false)?, run(true)?);
+                        let mut heard = false;
+                        for (b, (s, f)) in skip.iter().zip(&full).enumerate() {
+                            let case = format!("{name}, step {step}, back {back}, block {b}");
+                            assert_eq!((s.1, s.2), (f.1, f.2), "{case}");
+                            heard |= f.0.iter().any(|v| *v != 0.0);
+                            for (a, b) in s.0.iter().zip(&f.0) {
+                                assert!((a - b).abs() <= 1e-6, "{case}: {a} for {b}");
+                            }
+                        }
+                        // Muted since its release or fade, it may have ended first.
+                        let before = back.checked_sub(1).and_then(|b| full.get(b));
+                        let returns = before.is_some_and(|b| b.1);
+                        assert_eq!(heard, returns, "{name}, step {step}, back {back}");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The regression guard: a silent voice does not read its source. With its
     /// pages out of memory, the full render counts missing frames; the skipped
     /// one never asks.
@@ -1499,6 +1608,26 @@ mod silent_culling {
         assert!(full.missing_frames() > 0);
         assert_eq!(skipped.missing_frames(), 0);
         assert_eq!(skipped.position(), full.position());
+        // Nor does one a route holds at zero, released or not.
+        for release in [false, true] {
+            let mut muted = voice(
+                make_region(),
+                1.0,
+                UNITY,
+                Ahdsr {
+                    release: 99_999,
+                    ..Ahdsr::GATE
+                },
+            );
+            muted.set_lag(MUTE);
+            muted.render(&mut Scratch::allocate(), &client, 0, &mut [[0.0; 2]]);
+            if release {
+                muted.release();
+            }
+            muted.render(&mut Scratch::allocate(), &client, 1, &mut out);
+            assert_eq!(muted.missing_frames(), 0);
+            assert!(out.as_flattened().iter().all(|v| *v == 0.0));
+        }
     }
 
     /// A one-pole lowpass (about 100 frames) with its state in the closure.
@@ -1589,6 +1718,207 @@ mod silent_culling {
         }
         d[0] = pos;
         (0, written, false)
+    }
+
+    /// Pinned frames are not read either. They are NaN here, which survives
+    /// any gain, so one read shows in the output.
+    #[test]
+    fn a_muted_voice_does_not_read_pinned_frames() {
+        let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+        let client = store.client();
+        for step in [1.0, 0.73] {
+            for loops in [Vec::new(), crossfaded_loop()] {
+                let mut region = crate::common::make_region(&mut store, "nan", &[f32::NAN; 20_000]);
+                region.loops = Region::pack_loops(loops);
+                let mut muted = voice(region, step, [[0.8, 0.0], [0.0, 0.6]], Ahdsr::GATE);
+                muted.set_lag(MUTE);
+                let mut scratch = Scratch::allocate();
+                muted.render(&mut scratch, &client, 0, &mut [[0.0; 2]]);
+                for block in 0..8 {
+                    if block == 4 {
+                        muted.release();
+                    }
+                    let mut out = [[0.0f32; 2]; 64];
+                    muted.render(&mut scratch, &client, 1 + block * 64, &mut out);
+                    assert_eq!(out, [[0.0; 2]; 64], "step {step}, block {block}");
+                }
+            }
+        }
+    }
+
+    /// A fade in after missing frames runs out under a mute, not after it.
+    #[test]
+    fn a_declick_does_not_wait_for_a_muted_voice() {
+        let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+        let client = store.client();
+        let region = crate::common::region_fn(&mut store, "declick", 16_384, 0, |_| 0.8).unwrap();
+        let mut muted = voice(region, 1.0, [[1.0, 0.0], [0.0, 1.0]], Ahdsr::GATE);
+        let mut scratch = Scratch::allocate();
+        let mut now = 0;
+        let mut render = |voice: &mut Voice, frames: usize| {
+            let mut out = vec![[0.0f32; 2]; frames];
+            voice.render(&mut scratch, &client, now, &mut out);
+            now += frames as u64;
+            assert!(client.settle(std::time::Duration::from_secs(5)));
+            out
+        };
+        render(&mut muted, 64);
+        assert!(muted.missing_frames() > 0);
+        let rising = render(&mut muted, 32);
+        assert!(rising[31][0] > 0.0 && rising[31][0] < 0.7, "{rising:?}");
+        muted.set_lag(MUTE);
+        render(&mut muted, 1);
+        render(&mut muted, 512);
+        muted.set_lag([Lag::NONE; kontra_voice::LAGS]);
+        assert_eq!(render(&mut muted, 64), [[0.8; 2]; 64]);
+    }
+
+    /// The envelope keeps its rounding when a fade settles inside a chunk:
+    /// muted or heard, it is the same to the bit.
+    #[test]
+    fn a_fade_settling_mid_chunk_leaves_a_muted_envelope_exact() {
+        let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+        let client = store.client();
+        let envelope = Ahdsr {
+            attack: 300,
+            release: 3000,
+            release_shape: 0.37,
+            ..Ahdsr::GATE
+        };
+        let quiet = {
+            let mut lags = MUTE;
+            lags[1].gain = 0.9;
+            lags
+        };
+        for fade in 65..190 {
+            let [muted, heard] = [MUTE, quiet].map(|lags| {
+                let region = region(&mut store, 20_000, 20_000, Vec::new()).unwrap();
+                let mut voice = voice(region, 1.0, [[0.8, 0.0], [0.0, 0.6]], envelope);
+                let mut scratch = Scratch::allocate();
+                voice.set_lag(lags);
+                voice.render(&mut scratch, &client, 0, &mut [[0.0; 2]; 137]);
+                voice.release();
+                voice.fade(kontra_voice::FadeTarget::Hold(0.7), fade);
+                [200, 200].map(|n| {
+                    voice.render(&mut scratch, &client, 0, &mut vec![[0.0; 2]; n]);
+                    voice.envelope_level().to_bits()
+                })
+            });
+            assert_eq!(muted, heard, "fade {fade}");
+        }
+    }
+
+    /// A muted voice still asks for the pages ahead of its cursor, so it comes
+    /// back in the middle of a streamed sample with nothing missing.
+    #[test]
+    fn a_muted_voice_keeps_streaming_for_its_return() -> std::io::Result<()> {
+        let mut store = Store::new(StoreConfig::DEFAULT)?;
+        let client = store.client();
+        for step in [1.0, 0.73] {
+            let region = crate::common::ramp_region(&mut store, 8 * PAGE_FRAMES, PAGE_FRAMES)?;
+            let mut muted = voice(region, step, [[1.0, 0.0], [0.0, 1.0]], Ahdsr::GATE);
+            muted.set_lag(MUTE);
+            let mut scratch = Scratch::allocate();
+            let blocks = (4.0 * PAGE_FRAMES as f64 / step) as u64 / 128;
+            let mut out = [[0.0f32; 2]; 128];
+            for block in 0..blocks {
+                out.fill([0.0; 2]);
+                muted.render(&mut scratch, &client, block * 128, &mut out);
+                assert!(client.settle(std::time::Duration::from_secs(5)));
+            }
+            assert_eq!(out, [[0.0; 2]; 128]);
+            muted.set_lag([Lag::NONE; kontra_voice::LAGS]);
+            let from = muted.position();
+            muted.render(&mut scratch, &client, blocks * 128, &mut out);
+            assert_eq!(muted.missing_frames(), 0, "step {step}");
+            for (i, frame) in out.iter().enumerate() {
+                let want = ((from + step * i as f64) / 65_536.0) as f32;
+                assert!(
+                    (frame[0] - want).abs() < 1e-5,
+                    "step {step}, {i}: {} for {want}",
+                    frame[0]
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Anything with a state of its own hears every frame under a zero lag:
+    /// source modes, hooks, stretching and the voice's effects.
+    #[test]
+    fn a_zero_lag_never_skips_a_stateful_voice() -> std::io::Result<()> {
+        use kontra_voice::{
+            SourceModeSpec as Mode, TimeMachine1Spec, ToneMachineSpec, VintageDacSpec,
+        };
+        type VoiceSetup = (&'static str, fn(&mut Voice));
+        let setups: [VoiceSetup; 5] = [
+            ("hook", |v| {
+                v.set_source_hook(Some((dummy_hook, ([0.0; 6], [0.0; 20], [0; 3]))));
+            }),
+            ("stretch", |v| v.set_speed(0.8)),
+            ("tone machine", |v| {
+                v.configure_source_mode(Some(&Mode::ToneMachine(ToneMachineSpec {
+                    speed: 0.9,
+                    formant: 2.0,
+                    smooth: 0.5,
+                    dc_filter: true,
+                    out_rate: 48_000,
+                })));
+            }),
+            ("time machine", |v| {
+                v.configure_source_mode(Some(&Mode::TimeMachine1(TimeMachine1Spec {
+                    speed: 0.5,
+                    grain_ms: 32.0,
+                    smooth: 0.5,
+                    out_rate: 48_000,
+                })));
+            }),
+            ("vintage", |v| {
+                v.configure_source_mode(Some(&Mode::Vintage(VintageDacSpec {
+                    model: Default::default(),
+                    filter_mode: 2,
+                    out_rate: 48_000,
+                })));
+            }),
+        ];
+        let mut store = Store::new(StoreConfig::DEFAULT)?;
+        let client = store.client();
+        for (name, setup) in setups {
+            let mut run = |full| {
+                let region = region(&mut store, 20_000, 20_000, crossfaded_loop())?;
+                let mut muted = voice(region, 0.9, [[0.8, 0.0], [0.0, 0.6]], Ahdsr::GATE);
+                setup(&mut muted);
+                muted.set_lag(MUTE);
+                std::io::Result::Ok(play(muted, &client, full, 40, |b, v| {
+                    if b == 20 {
+                        v.set_lag([Lag::NONE; kontra_voice::LAGS]);
+                    }
+                }))
+            };
+            let (skip, full) = (run(false)?, run(true)?);
+            let mut heard = false;
+            for (b, (s, f)) in skip.iter().zip(&full).enumerate() {
+                assert_eq!((s.1, s.2), (f.1, f.2), "{name}, block {b}");
+                heard |= b >= 20 && f.0.iter().any(|v| *v != 0.0);
+                for (a, b) in s.0.iter().zip(&f.0) {
+                    assert!((a - b).abs() <= 1e-6, "{name}: {a} for {b}");
+                }
+            }
+            assert!(heard, "{name}");
+        }
+
+        let frames = std::cell::Cell::new(0);
+        let mut filter = lowpass(&frames);
+        let region = region(&mut store, 20_000, 20_000, Vec::new())?;
+        let mut filtered = voice(region, 1.0, UNITY, Ahdsr::GATE);
+        filtered.set_lag(MUTE);
+        let mut scratch = Scratch::allocate();
+        for block in 0..8 {
+            let mut out = [[0.0; 2]; 128];
+            filtered.render_through(&mut scratch, &client, block * 128, &mut out, &mut filter);
+        }
+        assert_eq!(frames.get(), 8 * 128);
+        Ok(())
     }
 
     #[test]

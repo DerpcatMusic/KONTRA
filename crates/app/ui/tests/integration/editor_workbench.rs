@@ -735,6 +735,21 @@ fn all_four_tools_render_cleanly_with_contextual_tree_at_compact_and_wide_viewpo
                 expects_tree,
                 "contextual tree visibility mismatch on tab {tab_i} at {size:?}"
             );
+            if tab_i == 2 {
+                app.view.editor_selection.scope = EditScope::Bus { part: 0, bus: 0 };
+                settle(&mut bench, &mut app);
+                assert!(bench.ui.rect("ed-0-tree-scroll").is_some());
+                let actions = click_id(&mut bench, &mut app, "ed-0-tree-grp-1-name");
+                assert!(!actions.iter().any(|a| matches!(a, Action::Edit { .. })));
+                settle(&mut bench, &mut app);
+                assert!(bench.ui.rect("ed-0-tree-scroll").is_none());
+                assert!(bench.ui.rect("ed-0-mod-group-pick").is_some());
+                assert_eq!(app.view.editor_selection.pillar, EditorPillar::Modulation);
+                assert_eq!(
+                    app.view.editor_selection.scope,
+                    EditScope::Group { part: 0, group: 1 }
+                );
+            }
             let pix = bench.render(1.0);
             assert!(pix.width() > 0 && pix.height() > 0);
         }

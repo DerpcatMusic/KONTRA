@@ -277,6 +277,7 @@ fn about_modal_links_belong_to_the_build_edition() {
     if cfg!(feature = "compat") {
         assert!(debug.contains("https://derpcatmusic.github.io/KONTRA/"));
         assert!(debug.contains("https://github.com/DerpcatMusic/KONTRA/issues"));
+        assert!(debug.contains("https://github.com/DerpcatMusic/KONTRA/releases/latest"));
         assert!(!debug.to_ascii_lowercase().contains("matari"), "{debug}");
         assert!(!debug.contains("discord.gg"), "{debug}");
     } else {
@@ -306,4 +307,29 @@ fn part_picker_requires_a_choice() {
     });
     settle(&mut ui, &mut app);
     assert!(ui.rect("active-part-picker").is_some());
+}
+
+#[test]
+fn update_settings_only_offer_automatic_install_when_supported() {
+    let (mut ui, mut app) = (kontra_ui::ui(), about_app());
+    app.shell.open(ShellModal::Settings);
+    settle(&mut ui, &mut app);
+    assert!(ui.rect("settings.tab.updates").is_none());
+    app.updates = Some(kontra_ui::app::UpdateInfo {
+        status: "Up to date".into(),
+        checking: false,
+        available: false,
+        automatic: None,
+    });
+    settle(&mut ui, &mut app);
+    click(&mut ui, &mut app, "settings.tab.updates");
+    settle(&mut ui, &mut app);
+    assert!(click(&mut ui, &mut app, "updates-check").contains(&Action::CheckUpdates));
+    assert!(ui.rect("updates-auto").is_none());
+    assert!(ui.rect("updates-download").is_none());
+    app.updates.as_mut().unwrap().available = true;
+    app.updates.as_mut().unwrap().automatic = Some(true);
+    settle(&mut ui, &mut app);
+    assert!(click(&mut ui, &mut app, "updates-download").contains(&Action::DownloadUpdate));
+    assert!(click(&mut ui, &mut app, "updates-auto").contains(&Action::AutomaticUpdates(false)));
 }

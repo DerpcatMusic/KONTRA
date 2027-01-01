@@ -411,7 +411,7 @@ pub(in crate::app) fn render_channel_strip(
         overlays.push(live_db_badge(t, &spec.vol_id, &db(vol_val)));
     }
     let fader_slot = if spec.show_db_scale {
-        htight([db_scale_rail(t, spec.fader_h), fader_el])
+        htight([db_scale_rail(t, spec.fader_h, &spec.strip_id), fader_el])
             .align(Align::Stretch)
             .justify(Justify::Center)
             .h(spec.fader_h)

@@ -175,8 +175,14 @@ impl PartView {
 
     /// Applies incremental patches from `prev_rev` to `self.revision` directly
     /// onto `tree`, resolving layout only on changed widgets (0 full-tree
-    /// clones and 0 full-tree resolves on single-slider drags).
-    fn update_tree(&self, tree: &mut Interface, prev_rev: u64) -> TreeUpdate {
+    /// clones and 0 full-tree resolves on single-slider drags). `touched` names
+    /// the widgets changed by an update that is not structural.
+    fn update_tree(
+        &self,
+        tree: &mut Interface,
+        prev_rev: u64,
+        touched: &mut Vec<usize>,
+    ) -> TreeUpdate {
         if prev_rev == self.revision {
             return TreeUpdate {
                 changed: false,
@@ -234,7 +240,8 @@ impl PartView {
             if !full && expected == self.revision {
                 changed.sort_unstable();
                 changed.dedup();
-                layout::resolve(tree, changed);
+                layout::resolve(tree, changed.iter().copied());
+                *touched = changed;
                 if !structural {
                     structural = before.iter().any(|(idx, prev_w)| {
                         tree.widgets
@@ -307,7 +314,12 @@ impl PartView {
 }
 
 fn widgets_structurally_same(a: &kontra_ui_model::Widget, b: &kontra_ui_model::Widget) -> bool {
+    // A picture-only label paints behind its neighbours (`draw_order`).
+    let wordless = |w: &kontra_ui_model::Widget| {
+        !w.hide.background && w.text.is_empty() && w.value_text.is_none()
+    };
     a.hidden == b.hidden
+        && (!matches!(a.kind, kontra_ui_model::Kind::Label) || wordless(a) == wordless(b))
         && a.enabled == b.enabled
         && a.intercepts_mouse == b.intercepts_mouse
         && a.parent == b.parent
@@ -511,6 +523,7 @@ pub struct Snapshot {
     scan_summary: Option<app::ScanSummary>,
     /// What the last scan could not read, for the report.
     scan_issues: Vec<String>,
+    scan_issues_omitted: usize,
     snapshot_folder: (String, Option<bool>),
     /// [`kontra_library::Prefs::next_channel`] and `own_output`.
     new_parts: (bool, bool),
@@ -521,6 +534,8 @@ pub struct Snapshot {
     stats: Stats,
     readout: Readout,
     report: Arc<Vec<String>>,
+    report_repeats: Arc<std::collections::BTreeMap<String, u32>>,
+    report_omitted: u64,
     report_notice: Option<String>,
     playback: app::PlaybackHealth,
     /// A file a part's script asks the player to pick, by the part's row.
@@ -560,6 +575,7 @@ pub(crate) struct BrowserExtract {
     folders: Vec<app::LibraryFolder>,
     scan_summary: Option<app::ScanSummary>,
     scan_issues: Vec<String>,
+    scan_issues_omitted: usize,
     new_parts: (bool, bool),
     snapshot_folder: (String, Option<bool>),
     scan: Option<app::ScanProgress>,
@@ -642,6 +658,7 @@ impl BrowserExtract {
             folders,
             scan_summary,
             scan_issues,
+            scan_issues_omitted: browser.catalog.issues.len().saturating_sub(SCAN_ISSUES),
             new_parts,
             snapshot_folder,
             scan,
@@ -938,6 +955,7 @@ impl Snapshot {
             self.folders = browser.folders;
             self.scan_summary = browser.scan_summary;
             self.scan_issues = browser.scan_issues;
+            self.scan_issues_omitted = browser.scan_issues_omitted;
             self.new_parts = browser.new_parts;
             self.snapshot_folder = browser.snapshot_folder;
         }
@@ -1019,11 +1037,24 @@ impl Snapshot {
                 {
                     self.report_notice = Some(message);
                 } else {
+                    // A notice that keeps coming must not push out the others.
+                    if let Some(at) = list.iter().position(|old| *old == message) {
+                        list.remove(at);
+                        let again = Arc::make_mut(&mut self.report_repeats)
+                            .entry(message.clone())
+                            .or_default();
+                        *again = again.saturating_add(1);
+                    }
                     list.push(message);
                 }
             }
             let over = list.len().saturating_sub(REPORT);
-            list.drain(..over);
+            self.report_omitted += over as u64;
+            for old in list.drain(..over) {
+                if self.report_repeats.contains_key(&old) {
+                    Arc::make_mut(&mut self.report_repeats).remove(&old);
+                }
+            }
             self.snapshot_seq = self.snapshot_seq.wrapping_add(1).max(1);
         }
         reported
@@ -1201,6 +1232,7 @@ impl Snapshot {
             app.folders.clone_from(&self.folders);
             app.scan_summary.clone_from(&self.scan_summary);
             app.scan_issues.clone_from(&self.scan_issues);
+            app.scan_issues_omitted = self.scan_issues_omitted;
             app.snapshot_folder.clone_from(&self.snapshot_folder);
             (app.next_channel, app.own_output) = self.new_parts;
             shown.browser = self.libraries.0;
@@ -1308,9 +1340,12 @@ impl Snapshot {
                 Some(old) if prev.is_some_and(|s| s.0 == p.generation) => {
                     let prev_rev = prev.map_or(0, |s| s.1);
                     old.face.take().map(|mut f| {
-                        let update = p.update_tree(&mut f.tree, prev_rev);
-                        if update.changed {
-                            f.note_tree_change(update.structural);
+                        let mut touched = Vec::new();
+                        let update = p.update_tree(&mut f.tree, prev_rev, &mut touched);
+                        if update.structural {
+                            f.note_tree_change(true);
+                        } else if update.changed {
+                            f.gesture.note_widgets_changed(touched);
                         }
                         f
                     })
@@ -1335,7 +1370,7 @@ impl Snapshot {
                 let held_edits = mine.held(p.slot, p.generation);
                 if !held_edits.is_empty() {
                     input::apply(&mut f.tree, &held_edits);
-                    f.note_tree_change(false);
+                    f.gesture.note_edits(&held_edits);
                 }
             }
             let own = |f: fn(&Part) -> f64, theirs: f64| match &old {
@@ -1485,6 +1520,8 @@ impl Snapshot {
         app.playback = self.playback;
         app.report_notice.clone_from(&self.report_notice);
         app.rack_notice_count = self.report.len();
+        app.report_repeats.clone_from(&self.report_repeats);
+        app.report_omitted = self.report_omitted;
         app.report.clear();
         app.report.extend(self.report.iter().cloned());
         app.report.extend(
@@ -2560,6 +2597,7 @@ impl Pages for Dialog {
 pub(crate) struct KontraView {
     p: Arc<KontraParams>,
     ctx: PluginContext,
+    updates: Option<Arc<moose::core::updates::UpdateChecker>>,
     // Faces, pictures and view state the last window left.
     kept: Kept,
     look: SavedView,
@@ -2654,6 +2692,11 @@ impl KontraView {
         Self {
             p: Arc::clone(params),
             ctx,
+            updates: moose::diagnostics::current_session().and_then(|session| {
+                let (id, version) = session.plugin_identity();
+                let checker = moose::core::updates::checker(&id, &version);
+                checker.is_enabled().then_some(checker)
+            }),
             kept,
             look: SavedView::default(),
             waiting: Vec::new(),
@@ -2771,9 +2814,39 @@ impl KontraView {
             app.shell.close();
         }
         let open = self.surfaces.active().is_open();
+        if self.surfaces.active() == ShellModal::Settings
+            && let Some(checker) = &self.updates
+        {
+            self.surfaces
+                .set_content_revision(ShellModal::Settings, u64::from(checker.revision()));
+        }
         {
             let mut dialog = self.surfaces.pages();
             app::mirror(&mut dialog.app, app);
+            if open {
+                dialog.app.updates = self.updates.as_ref().map(|checker| {
+                    use moose::core::updates::UpdateStatus;
+                    let state = checker.status();
+                    let checking = matches!(state, UpdateStatus::Checking);
+                    let available = matches!(state, UpdateStatus::Available(_));
+                    let status = match state {
+                        UpdateStatus::Idle => format!("{} {}", crate::NAME, crate::BUILD.version),
+                        UpdateStatus::Checking => "Checking for releases".into(),
+                        UpdateStatus::Current => "Up to date".into(),
+                        UpdateStatus::Available(r) => format!("Version {} available", r.version),
+                        UpdateStatus::Installed(r) => {
+                            format!("Version {} installed. Restart your host.", r.version)
+                        }
+                        UpdateStatus::Failed => "Update check failed".into(),
+                    };
+                    app::UpdateInfo {
+                        status,
+                        checking,
+                        available,
+                        automatic: checker.has_installer().then(|| checker.is_automatic()),
+                    }
+                });
+            }
             dialog.parts = app.parts.len();
             dialog.open = open;
             if !open {
@@ -3152,6 +3225,29 @@ impl morf::host::View for KontraView {
                 }
                 Action::Locate(n) => ask_folder(crate::folder::Wanted::Locate(n), None),
                 Action::ChooseSnapshotFolder => ask_folder(crate::folder::Wanted::Snapshots, None),
+                Action::CheckUpdates => {
+                    if let Some(checker) = &self.updates {
+                        let weak = Arc::downgrade(&p);
+                        checker.check_now(move || {
+                            if let Some(p) = weak.upgrade() {
+                                p.shared.wake_editor();
+                            }
+                        });
+                    }
+                }
+                Action::DownloadUpdate => {
+                    if let Some(checker) = &self.updates
+                        && let moose::core::updates::UpdateStatus::Available(release) =
+                            checker.status()
+                    {
+                        moose_morf::kit::open_url(&release.url);
+                    }
+                }
+                Action::AutomaticUpdates(on) => {
+                    if let Some(checker) = &self.updates {
+                        checker.set_automatic(on);
+                    }
+                }
                 Action::CopyDiagnostics => ui.set_clipboard(format_diagnostics_report(
                     app,
                     p.shared.diagnostic_host.get(),
@@ -3727,6 +3823,17 @@ impl<E: Editor> Drop for KontraEditor<E> {
 }
 
 pub(crate) fn build_plugin_editor(params: Arc<KontraParams>) -> moose_morf::PluginEditor {
+    // Cargo invoked with --manifest-path from another workspace can miss our
+    // local config. Never let one edition offer the other edition's binaries.
+    let personal_feed = option_env!("MOOSE_DEFAULT_UPDATE_ENDPOINT")
+        == Some("https://derpcatmusic.github.io/KONTRA/updates/latest.json");
+    let personal_identity = option_env!("MOOSE_UPDATE_NAMESPACE") == Some("DerpcatMusic/KONTRA");
+    if personal_feed != cfg!(feature = "compat")
+        || personal_identity != cfg!(feature = "compat")
+        || crate::single::active().is_some()
+    {
+        moose::core::updates::disable_for_store_build();
+    }
     // The interface scale: text and controls at this percent of their size,
     // laid out into whatever window the host gives (not zoomed to fit it).
     let pct = saved_scale_percent(&params);
@@ -3781,7 +3888,7 @@ pub fn editor(params: Arc<KontraParams>) -> Box<dyn Editor> {
 }
 
 /// Directory where KONTRA writes and exports diagnostic logs.
-fn log_dir() -> Option<PathBuf> {
+pub(crate) fn log_dir() -> Option<PathBuf> {
     dirs::data_local_dir()
         .or_else(dirs::cache_dir)
         .map(|base| base.join("kontra-v3").join("logs"))
@@ -4732,6 +4839,27 @@ mod tests {
         assert!(dev_txt.contains("ignored group.midi_channel"));
     }
 
+    /// A notice that repeats every tick used to push load failures out of the log.
+    #[test]
+    fn a_repeating_notice_is_counted_and_evicts_nothing() {
+        let mut snap = Snapshot::default();
+        snap.report(vec!["Broken.nki: invalid chunk".into()]);
+        for _ in 0..500 {
+            snap.report(vec!["block silenced".into()]);
+        }
+        let mut app = App::default();
+        snap.fill(&mut app, &mut Shown::default(), &Mine::default());
+        let txt = format_diagnostics_report(&app, None, None);
+        assert!(txt.contains("Broken.nki: invalid chunk"), "{txt}");
+        assert!(txt.contains("block silenced (×500)"), "{txt}");
+        assert!(!txt.contains("older entries dropped"), "{txt}");
+
+        snap.report((0..205).map(|n| format!("notice {n}")).collect());
+        snap.fill(&mut app, &mut Shown::default(), &Mine::default());
+        let txt = format_diagnostics_report(&app, None, None);
+        assert!(txt.contains("7 older entries dropped"), "{txt}");
+    }
+
     /// The exported report says how each library folder scanned, with its
     /// hint, and what could not be read.
     #[test]
@@ -4753,6 +4881,7 @@ mod tests {
                 },
             ],
             scan_issues: vec!["/mnt/hdd/Kontakt: Permission denied (os error 13)".into()],
+            scan_issues_omitted: 69,
             ..App::default()
         };
         let txt = format_diagnostics_report(&app, None, None);
@@ -4761,7 +4890,7 @@ mod tests {
         assert!(txt.contains("flatpak override --user --filesystem=<path>/Kontakt x"));
         assert!(txt.contains("Folder 2: 2 libraries found"), "{txt}");
         assert!(!txt.contains("/home/u/Libs"), "{txt}");
-        assert!(txt.contains("Could not read (1):"));
+        assert!(txt.contains("Could not read (70):"));
         let none = format_diagnostics_report(&App::default(), None, None);
         assert!(none.contains("No library folder: none added and none found."));
     }
@@ -5808,7 +5937,7 @@ mod tests {
                     "incremental patches up to window limit must not clone base Interface"
                 );
             }
-            let upd = pv.update_tree(&mut live_tree, step);
+            let upd = pv.update_tree(&mut live_tree, step, &mut Vec::new());
             assert_eq!(
                 upd,
                 TreeUpdate {
@@ -5851,7 +5980,7 @@ mod tests {
             widgets: WidgetPatch::InPlace(vec![(0, shown_panel)]),
         }));
         pv.revision = 72;
-        let upd = pv.update_tree(&mut live_tree, 71);
+        let upd = pv.update_tree(&mut live_tree, 71, &mut Vec::new());
         assert_eq!(
             upd,
             TreeUpdate {
@@ -5905,13 +6034,27 @@ mod tests {
         }));
         pv_grid.revision = 2;
         assert_eq!(
-            pv_grid.update_tree(&mut grid_resolved, 1),
+            pv_grid.update_tree(&mut grid_resolved, 1, &mut Vec::new()),
             TreeUpdate {
                 changed: true,
                 structural: false
             },
             "post-resolve comparison must not flag grid/auto-sized value edits as structural"
         );
+
+        // A picture-only label paints behind its neighbours; words lift it.
+        let mut label = kontra_ui_model::Widget::new(
+            "label",
+            kontra_ui_model::PageRef(0),
+            kontra_ui_model::Rect::new(0, 0, 9, 9),
+            kontra_ui_model::Kind::Label,
+        );
+        let wordless = label.clone();
+        label.text = "a".into();
+        assert!(!widgets_structurally_same(&wordless, &label));
+        let named = label.clone();
+        label.text = "b".into();
+        assert!(widgets_structurally_same(&named, &label));
 
         // Flipping `enabled` or `intercepts_mouse` must classify as structural.
         let mut disabled = grid_widget.clone();
@@ -5928,7 +6071,7 @@ mod tests {
         }));
         pv_grid.revision = 3;
         assert_eq!(
-            pv_grid.update_tree(&mut grid_resolved, 2),
+            pv_grid.update_tree(&mut grid_resolved, 2, &mut Vec::new()),
             TreeUpdate {
                 changed: true,
                 structural: true
@@ -5949,7 +6092,7 @@ mod tests {
         }));
         pv_grid.revision = 4;
         assert_eq!(
-            pv_grid.update_tree(&mut grid_resolved, 3),
+            pv_grid.update_tree(&mut grid_resolved, 3, &mut Vec::new()),
             TreeUpdate {
                 changed: true,
                 structural: true

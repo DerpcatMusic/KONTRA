@@ -1,14 +1,17 @@
 //! Fixed pool of streamed pages, shared by every sample of a store.
 //!
 //! The audio thread reads a slot while the I/O thread may be refilling it for
-//! another page, so each slot is a seqlock: the reader decodes, then checks that
-//! the generation and owner did not change. A torn read is reported as missing
-//! (silence), never as wrong audio. Bytes are relaxed atomics, which compile to
-//! plain loads, so the race is sound without `unsafe`.
+//! another page, so each slot is a seqlock: the reader copies words via relaxed
+//! atomic loads, decodes, then checks that the generation and owner did not
+//! change. A torn read is reported as missing (silence), never as wrong audio.
+//! Bytes are relaxed atomics (plain loads on hardware, race-free under the
+//! memory model); staging into a stack `MaybeUninit` prefix uses one local
+//! `unsafe` slice view over the initialized elements.
 
+use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 
-use crate::fmt::SampleFmt;
+use crate::fmt::{Mix, SampleFmt};
 
 pub(crate) struct Cache {
     slots: Box<[Slot]>,
@@ -98,41 +101,8 @@ impl Cache {
             return false;
         }
         let words = self.words(slot as usize);
-        // The frames' bytes onto the stack a chunk of words at a time, then
-        // decoded from there.
-        const SMALL_WORDS: usize = 66;
-        let frame = fmt.bytes_per_frame().max(1);
-        let total_bytes = out.len().saturating_mul(frame);
-        let start0 = first * frame;
-        let w0_first = start0 >> 3;
-        let w1_first = (start0 + total_bytes).div_ceil(8);
-        if w1_first.saturating_sub(w0_first) <= SMALL_WORDS {
-            let skip = start0 & 7;
-            let src = words
-                .get(w0_first..w1_first.min(words.len()))
-                .unwrap_or_default();
-            let filled = src.len() * 8;
-            let mut small = [[0u8; 8]; SMALL_WORDS];
-            for (dst, word) in small.iter_mut().zip(src) {
-                *dst = word.load(Ordering::Relaxed).to_le_bytes();
-            }
-            let bytes = small.as_flattened().get(skip..filled).unwrap_or_default();
-            fmt.decode(bytes, 0, out, mix);
-        } else {
-            let per_chunk = ((CHUNK_WORDS - 1) * 8 / frame).max(1);
-            let mut stack = [[0u8; 8]; CHUNK_WORDS];
-            for (k, out) in out.chunks_mut(per_chunk).enumerate() {
-                let start = (first + k * per_chunk) * frame;
-                let (w0, skip) = (start >> 3, start & 7);
-                let w1 = (start + out.len() * frame).div_ceil(8);
-                let src = words.get(w0..w1.min(words.len())).unwrap_or_default();
-                let filled = src.len() * 8;
-                for (dst, word) in stack.iter_mut().zip(src) {
-                    *dst = word.load(Ordering::Relaxed).to_le_bytes();
-                }
-                let bytes = stack.as_flattened().get(skip..filled).unwrap_or_default();
-                fmt.decode(bytes, 0, out, mix);
-            }
+        if !out.is_empty() {
+            read_buffered(words, fmt, first, out, mix);
         }
         fence(Ordering::Acquire);
         if s.generation.load(Ordering::Relaxed) != before {
@@ -201,6 +171,87 @@ impl Cache {
     }
 }
 
+/// Copies `words[w0..w1]` via relaxed atomic loads into an uninitialized stack
+/// buffer (zero `memset`, hoisted loop trip count) and decodes with `fmt`.
+/// Out-of-line so `Sample::read_page` never carries a large stack frame.
+#[inline(never)]
+fn read_buffered(
+    words: &[AtomicU64],
+    fmt: SampleFmt,
+    first: usize,
+    out: &mut [[f32; 2]],
+    mix: Option<&Mix>,
+) {
+    // 256 words (2 KiB) covers up to 341 frames of 24-bit stereo in a single
+    // pass (256-frame audio callbacks plus interpolator margin) with zero
+    // chunking overhead and well below the 4 KiB stack-probe threshold.
+    const FAST_WORDS: usize = 256;
+    let frame = fmt.bytes_per_frame().max(1);
+    let total_bytes = out.len().saturating_mul(frame);
+    let start0 = first.saturating_mul(frame);
+    let w0_first = start0 >> 3;
+    if w0_first >= words.len() {
+        fmt.decode(&[], 0, out, mix);
+        return;
+    }
+    let w1_first = start0.saturating_add(total_bytes).div_ceil(8);
+    if w1_first.saturating_sub(w0_first) <= FAST_WORDS {
+        copy_words_and_decode::<FAST_WORDS>(words, w0_first, w1_first, start0 & 7, fmt, out, mix);
+    } else {
+        read_buffered_large(words, fmt, first, out, mix);
+    }
+}
+
+#[inline(never)]
+fn read_buffered_large(
+    words: &[AtomicU64],
+    fmt: SampleFmt,
+    first: usize,
+    out: &mut [[f32; 2]],
+    mix: Option<&Mix>,
+) {
+    let frame = fmt.bytes_per_frame().max(1);
+    let per_chunk = ((CHUNK_WORDS - 1) * 8 / frame).max(1);
+    for (k, out_chunk) in out.chunks_mut(per_chunk).enumerate() {
+        let start = first
+            .saturating_add(k.saturating_mul(per_chunk))
+            .saturating_mul(frame);
+        let w0 = start >> 3;
+        let w1 = start
+            .saturating_add(out_chunk.len().saturating_mul(frame))
+            .div_ceil(8);
+        copy_words_and_decode::<CHUNK_WORDS>(words, w0, w1, start & 7, fmt, out_chunk, mix);
+    }
+}
+
+#[inline(always)]
+#[allow(unsafe_code)]
+fn copy_words_and_decode<const N: usize>(
+    words: &[AtomicU64],
+    w0: usize,
+    w1: usize,
+    skip: usize,
+    fmt: SampleFmt,
+    out: &mut [[f32; 2]],
+    mix: Option<&Mix>,
+) {
+    let src = words.get(w0..w1.min(words.len())).unwrap_or_default();
+    let len = src.len().min(N);
+    let mut buf = [MaybeUninit::<[u8; 8]>::uninit(); N];
+    let mut init = 0usize;
+    if let (Some(dst_slice), Some(src_slice)) = (buf.get_mut(..len), src.get(..len)) {
+        for (dst, word) in dst_slice.iter_mut().zip(src_slice) {
+            dst.write(word.load(Ordering::Relaxed).to_le_bytes());
+            init += 1;
+        }
+    }
+    // SAFETY: `init` counts the exact contiguous prefix `buf[..init]` written
+    // via `dst.write` above, and `dst_slice.len() <= N` guarantees `init <= N`.
+    let init_words = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<[u8; 8]>(), init) };
+    let bytes = init_words.as_flattened().get(skip..).unwrap_or_default();
+    fmt.decode(bytes, 0, out, mix);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -261,5 +312,90 @@ mod tests {
         let b = std::ptr::from_ref(&cache.slots[1]) as usize;
         assert_eq!(a % 128, 0);
         assert!(b - a >= 128, "slots {} bytes apart", b - a);
+    }
+
+    #[test]
+    #[allow(clippy::indexing_slicing)]
+    fn cache_read_matches_fmt_decode_bit_exact_across_alignments_and_lengths() {
+        use crate::fmt::MAX_CHANNELS;
+
+        let mut mix = [[0.0f32; 2]; MAX_CHANNELS];
+        mix[0] = [0.75, -0.25];
+        mix[1] = [0.5, 0.875];
+
+        let mut seed = 0xfeed_face_caf0_1234u64;
+        let mut next_u8 = || -> u8 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 56) as u8
+        };
+
+        let page_frames = 1024usize;
+        for fmt in [
+            SampleFmt {
+                encoding: Encoding::I24,
+                channels: 2,
+            },
+            SampleFmt {
+                encoding: Encoding::I16,
+                channels: 2,
+            },
+            SampleFmt {
+                encoding: Encoding::I24,
+                channels: 1,
+            },
+            SampleFmt {
+                encoding: Encoding::I16,
+                channels: 1,
+            },
+            SampleFmt {
+                encoding: Encoding::F32,
+                channels: 2,
+            },
+        ] {
+            let slot_bytes = page_frames * fmt.bytes_per_frame();
+            let data: Vec<u8> = (0..slot_bytes).map(|_| next_u8()).collect();
+            let cache = Cache::new(1, slot_bytes);
+            cache.write(0, tag(7, 3), &data);
+
+            // Include cross-page reads, empty tails and offsets past the buffer.
+            for first in [
+                0usize,
+                1,
+                2,
+                3,
+                4,
+                5,
+                6,
+                7,
+                13,
+                990,
+                1015,
+                1016,
+                1020,
+                1023,
+                1024,
+                usize::MAX,
+            ] {
+                for len in [
+                    0usize, 1, 3, 4, 7, 8, 9, 15, 16, 17, 25, 65, 280, 512, 700, 1000, 1024,
+                ] {
+                    for mx in [None, Some(&mix)] {
+                        let mut got = vec![[9.0f32; 2]; len];
+                        let mut want = got.clone();
+                        assert!(cache.read(0, tag(7, 3), fmt, first, &mut got, mx));
+                        fmt.decode(&data, first.min(page_frames), &mut want, mx);
+                        // Arbitrary F32 bytes include NaNs. Require equal payloads and signed zeros.
+                        for (i, (actual, expected)) in got.iter().zip(&want).enumerate() {
+                            assert_eq!(
+                                actual.map(f32::to_bits),
+                                expected.map(f32::to_bits),
+                                "{fmt:?} first={first} len={len} mix={} frame={i}",
+                                mx.is_some()
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

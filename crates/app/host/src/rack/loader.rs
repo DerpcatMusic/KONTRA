@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 
+use super::load_journal::LoadJournal;
 use super::recall::PresetHint;
 #[cfg(feature = "compat")]
 use super::{Bank, BankEntry};
@@ -131,8 +132,113 @@ pub(crate) enum Outcome {
     ResolvePending {
         ready: Vec<(SavedPart, Vec<SavedId>)>,
         still_awaiting: Vec<(SavedPart, Vec<SavedId>)>,
+        notices: Vec<String>,
     },
 }
+
+/// What a job still owes the rack when its load panics, kept from before it ran.
+enum Rescue {
+    Load(Option<Box<(SavedPart, Vec<SavedId>)>>),
+    Restore {
+        restore_gen: u64,
+        saved: Saved,
+    },
+    #[cfg(feature = "compat")]
+    MultiScripts(u64),
+    Resolve(Vec<(SavedPart, Vec<SavedId>)>),
+}
+
+impl Rescue {
+    fn of(kind: &JobKind) -> Self {
+        match kind {
+            JobKind::Load { restore, .. } => Self::Load(restore.clone()),
+            JobKind::LoadSaved { .. } => Self::Load(None),
+            JobKind::Restore {
+                restore_gen, saved, ..
+            } => Self::Restore {
+                restore_gen: *restore_gen,
+                saved: saved.clone(),
+            },
+            #[cfg(feature = "compat")]
+            JobKind::MultiScripts { multi_gen } => Self::MultiScripts(*multi_gen),
+            JobKind::ResolvePending { awaiting } => Self::Resolve(awaiting.clone()),
+        }
+    }
+
+    fn outcome(self, job: &mut Job, why: String) -> Outcome {
+        let error = crate::Error::Crashed(why);
+        match self {
+            Self::Load(restore) => {
+                job.kind = JobKind::Load {
+                    restore,
+                    #[cfg(feature = "compat")]
+                    bases: Vec::new(),
+                    preset_hint: None,
+                };
+                Outcome::Built(Box::new(Err(error)))
+            }
+            // The parts still load one by one; only the multi script is lost.
+            Self::Restore { restore_gen, saved } => Outcome::Restore(PreparedRestore {
+                restore_gen,
+                multi_changed: true,
+                multi_path: saved.multi.clone(),
+                multi_engine: None,
+                multi_notices: vec![format!("project restore: {error}")],
+                saved,
+            }),
+            #[cfg(feature = "compat")]
+            Self::MultiScripts(multi_gen) => Outcome::MultiScripts {
+                multi_gen,
+                path: job.path.clone(),
+                engine: None,
+                notices: vec![format!("multi script: {}: {error}", job.path.display())],
+            },
+            Self::Resolve(awaiting) => Outcome::ResolvePending {
+                ready: Vec::new(),
+                still_awaiting: awaiting,
+                notices: vec![format!("finding moved instruments: {error}")],
+            },
+        }
+    }
+}
+
+/// Runs `job` so that a panic in a reader costs that load and nothing else:
+/// the loader thread and the loads queued behind it go on.
+fn run_guarded(
+    job: &mut Job,
+    rate: u32,
+    store: &mut super::Store,
+    journal: Option<&LoadJournal>,
+) -> Outcome {
+    let rescue = Rescue::of(&job.kind);
+    let subject = match &rescue {
+        Rescue::Restore { saved, .. } => saved.multi.clone(),
+        _ => Some(job.path.clone()),
+    }
+    .filter(|p| !p.as_os_str().is_empty());
+    let running = journal
+        .zip(subject)
+        .and_then(|(journal, path)| Some((journal, journal.begin(&path)?)));
+    let mut why = String::new();
+    let outcome = moose_core::diagnostics::capture_panic_boundary_with(
+        "kontra_load",
+        None,
+        || Some(run_job(job, rate, store)),
+        |message| message.clone_into(&mut why),
+    );
+    if let Some((journal, running)) = running {
+        journal.end(running);
+    }
+    outcome.unwrap_or_else(|| {
+        // Leave behind whatever this load had half queued.
+        *store = store.loader();
+        rescue.outcome(job, why)
+    })
+}
+
+/// Aux sends of an instrument that a multi's aux strips can fill.
+#[cfg(feature = "compat")]
+const AUX_SENDS: usize = 8;
 
 type Done = (Job, Outcome);
 
@@ -146,6 +252,79 @@ pub(crate) struct Loads {
     pending_restore: Option<(u64, Saved)>,
     multi_gen: u64,
     pending_ops: usize,
+    journal: Option<Arc<LoadJournal>>,
+}
+
+/// What a multi holds that the rack cannot: its loader drops each of these.
+#[cfg(feature = "compat")]
+pub(super) fn multi_losses(
+    outputs: &[kontra_format_kontakt::OutputStrip],
+    slots: &[kontra_format_kontakt::Slot],
+    first_part: usize,
+) -> Vec<String> {
+    let mut lost = Vec::new();
+    let room = super::MAX_PARTS.saturating_sub(first_part);
+    for slot in slots.iter().skip(room) {
+        lost.push(format!(
+            "slot {} ({}): not loaded, the rack has no part left for it",
+            slot.index + 1,
+            slot.instrument.name
+        ));
+    }
+    let mains: Vec<_> = outputs.iter().filter(|o| o.routing < 0).collect();
+    for slot in slots.iter().take(room) {
+        let name = format!("slot {} ({})", slot.index + 1, slot.instrument.name);
+        let wanted = usize::from(slot.output);
+        let output = (mains.iter().position(|s| s.index == wanted)).unwrap_or(wanted);
+        if output >= super::OUTPUTS {
+            lost.push(format!(
+                "{name}: plays into output {} because output {} does not exist here",
+                super::OUTPUTS,
+                output + 1
+            ));
+        }
+        for (program, instrument) in slot.bank.iter().filter(|(p, _)| *p > 127) {
+            lost.push(format!(
+                "{name}: bank program {program} ({}) is past MIDI program 127 and was dropped",
+                instrument.name
+            ));
+        }
+    }
+    let mut taken = [false; AUX_SENDS];
+    for aux in outputs.iter().filter(|o| o.routing >= 0) {
+        let effects = aux.fx.iter().flatten().count();
+        if effects == 0 {
+            continue;
+        }
+        let name = format!("aux {} ({})", i32::from(aux.routing) + 1, aux.name);
+        let at = usize::try_from(aux.routing).unwrap_or(usize::MAX);
+        let Some(taken) = taken.get_mut(at) else {
+            lost.push(format!(
+                "{name}: {effects} effect(s) dropped, past the {AUX_SENDS} aux sends"
+            ));
+            continue;
+        };
+        if std::mem::replace(taken, true) {
+            lost.push(format!(
+                "{name}: {effects} effect(s) dropped, another aux uses this send"
+            ));
+            continue;
+        }
+        if effects > 1 {
+            lost.push(format!(
+                "{name}: only the first of {effects} effects is used"
+            ));
+        }
+        let own = (slots.iter().take(room))
+            .filter(|s| s.instrument.sends.get(at).is_some_and(Option::is_some))
+            .count();
+        if own > 0 {
+            lost.push(format!(
+                "{name}: not applied to {own} slot(s) whose instrument has its own effect on this send"
+            ));
+        }
+    }
+    lost
 }
 
 fn compute_offers(diagnostics: &[ir::Diagnostic], roots: &[PathBuf]) -> MissingOffers {
@@ -318,6 +497,9 @@ fn read_multi(
         }
         loaded.slots.retain(|s| s.sounds);
     }
+    loaded
+        .failed
+        .extend(multi_losses(&loaded.outputs, &loaded.slots, job.part));
     if let ([slot], Some(name)) = (loaded.slots.as_mut_slice(), resolved.file_stem()) {
         slot.instrument.name = name.to_string_lossy().into_owned();
     }
@@ -348,7 +530,7 @@ fn read_multi(
                 let Ok(aux_idx) = usize::try_from(aux.routing) else {
                     continue;
                 };
-                if aux_idx >= 8 {
+                if aux_idx >= AUX_SENDS {
                     continue;
                 }
                 if let Some(first_fx) = aux.fx.iter().flatten().next() {
@@ -453,6 +635,12 @@ fn resolve_saved(libraries: &[(String, PathBuf, bool)], saved: &Saved) -> Saved 
 }
 
 fn run_job(job: &mut Job, rate: u32, store: &mut super::Store) -> Outcome {
+    #[cfg(test)]
+    match job.path.file_name().and_then(|n| n.to_str()) {
+        Some("injected-panic.sfz") => panic!("injected reader panic"),
+        Some("injected-abort.sfz") => std::process::abort(),
+        _ => {}
+    }
     let kind = std::mem::replace(
         &mut job.kind,
         JobKind::Load {
@@ -634,30 +822,42 @@ fn run_job(job: &mut Job, rate: u32, store: &mut super::Store) -> Outcome {
             Outcome::ResolvePending {
                 ready,
                 still_awaiting,
+                notices: Vec::new(),
             }
         }
     }
 }
 
 impl Rack {
+    /// Records each load in `dir` while it runs, and reports the loads that an
+    /// earlier process did not survive. Call before [`Self::load_in_background`].
+    pub fn journal_loads(&mut self, dir: PathBuf) {
+        let (journal, interrupted) = LoadJournal::open(dir);
+        self.notices.extend(interrupted);
+        self.loads.journal = Some(Arc::new(journal));
+    }
+
     pub fn load_in_background(&mut self, ready: impl Fn() + Send + 'static) {
         let (jobs, take) = mpsc::channel::<Job>();
         let (give, done) = mpsc::channel();
         let (rate, mut store) = (self.rate, self.store.loader());
-        if std::thread::Builder::new()
+        let journal = self.loads.journal.clone();
+        let started = std::thread::Builder::new()
             .name("kontra-loader".into())
             .spawn(move || {
                 for mut job in take {
-                    let outcome = run_job(&mut job, rate, &mut store);
+                    let outcome = run_guarded(&mut job, rate, &mut store, journal.as_deref());
                     if give.send((job, outcome)).is_err() {
                         return;
                     }
                     ready();
                 }
-            })
-            .is_ok()
-        {
-            self.loads.thread = Some((jobs, done));
+            });
+        match started {
+            Ok(_) => self.loads.thread = Some((jobs, done)),
+            Err(e) => self.notices.push(format!(
+                "could not start the loading thread: {e}; loading blocks the rack instead"
+            )),
         }
     }
 
@@ -782,7 +982,8 @@ impl Rack {
             },
             None => job,
         };
-        let outcome = run_job(&mut job, self.rate, &mut self.store);
+        let journal = self.loads.journal.clone();
+        let outcome = run_guarded(&mut job, self.rate, &mut self.store, journal.as_deref());
         self.land_outcome(job, outcome)
     }
 
@@ -820,8 +1021,10 @@ impl Rack {
             Outcome::ResolvePending {
                 ready,
                 still_awaiting,
+                notices,
             } => {
                 self.loads.pending_ops = self.loads.pending_ops.saturating_sub(1);
+                self.notices.extend(notices);
                 self.awaiting.extend(still_awaiting);
                 for (p, ids) in ready {
                     if let Err(e) = self.restore_part(&p, &ids) {
@@ -992,5 +1195,112 @@ impl Rack {
 
     pub(crate) fn running(&self) -> impl Iterator<Item = &SavedPart> {
         self.loads.running.iter().map(|r| &r.2)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn settle(rack: &mut Rack, woken: &mpsc::Receiver<()>) -> Vec<String> {
+        let mut failed = Vec::new();
+        for _ in 0..200 {
+            if rack.in_flight() == 0 {
+                break;
+            }
+            let _ = woken.recv_timeout(Duration::from_millis(50));
+            failed.extend(rack.finish_loads().1);
+        }
+        assert_eq!(rack.in_flight(), 0, "a load never landed");
+        failed
+    }
+
+    /// The load queued behind the crashed one, and a restored part, still land.
+    #[test]
+    fn a_crashing_load_fails_with_its_reason_and_the_loader_goes_on() {
+        let dir = std::env::temp_dir().join(format!("kontra-load-panic-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (good, bad) = (dir.join("good.sfz"), dir.join("injected-panic.sfz"));
+        for path in [&good, &bad] {
+            std::fs::write(path, "<region> sample=*sine key=60\n").unwrap();
+        }
+        let (tx, woken) = mpsc::channel();
+        let mut rack = crate::rack::tests::rack();
+        rack.load_in_background(move || {
+            let _ = tx.send(());
+        });
+        rack.load(0, &bad).unwrap();
+        rack.load(1, &good).unwrap();
+        let failed = settle(&mut rack, &woken);
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert!(failed[0].contains("injected-panic.sfz"), "{failed:?}");
+        assert!(failed[0].contains("injected reader panic"), "{failed:?}");
+        assert!(rack.parts()[0].is_none() && rack.parts()[1].is_some());
+
+        let saved = Saved::new(vec![
+            SavedPart::new(0, bad, super::super::Mix::DEFAULT),
+            SavedPart::new(2, good, super::super::Mix::DEFAULT),
+        ]);
+        assert!(rack.restore(&saved).is_empty());
+        let failed = settle(&mut rack, &woken);
+        assert!(failed.iter().any(|f| f.contains("part 1: loading crashed")));
+        assert!(rack.parts()[2].is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "compat")]
+    #[test]
+    fn every_multi_slot_program_and_aux_effect_the_rack_drops_is_named() {
+        use kontra_format_kontakt::{OutputStrip, Slot};
+        let effect = || crate::kinds::unit("Gain", ir::RackAt::Inserts);
+        let slot = |index: u16| Slot {
+            index,
+            instrument: ir::Instrument {
+                name: format!("I{index}"),
+                ..ir::Instrument::DEFAULT
+            },
+            program: 0,
+            bank: Vec::new(),
+            channel: 0,
+            midi_flag: 0,
+            slot_values: Vec::new(),
+            output: 0,
+            sounds: true,
+            uninstalled_tool: None,
+        };
+        let aux = |routing, effects: usize| OutputStrip {
+            index: 0,
+            name: format!("A{routing}"),
+            channels: 2,
+            routing,
+            level: 1.0,
+            fx: (0..effects).map(|_| effect()).collect(),
+        };
+        let last = super::super::MAX_PARTS - 1;
+        let fits = multi_losses(&[aux(0, 1)], &[slot(0)], last);
+        assert!(fits.is_empty(), "{fits:?}");
+
+        let mut first = slot(0);
+        first.bank = vec![(127, slot(7).instrument), (128, slot(8).instrument)];
+        first.output = super::super::OUTPUTS as u16;
+        first.instrument.sends = vec![effect()];
+        let lost = multi_losses(
+            &[aux(0, 2), aux(0, 1), aux(AUX_SENDS as i16, 3)],
+            &[first, slot(1)],
+            last,
+        );
+        for part in [
+            "slot 2 (I1): not loaded",
+            "slot 1 (I0): plays into output",
+            "bank program 128 (I8)",
+            "only the first of 2 effects",
+            "another aux uses this send",
+            "3 effect(s) dropped, past the",
+            "not applied to 1 slot(s)",
+        ] {
+            assert!(lost.iter().any(|l| l.contains(part)), "{part}: {lost:?}");
+        }
+        assert_eq!(lost.len(), 7, "{lost:?}");
     }
 }

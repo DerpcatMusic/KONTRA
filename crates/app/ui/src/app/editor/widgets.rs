@@ -40,13 +40,12 @@ impl WorkbenchTab {
     pub(super) const LABELS: [&'static str; 4] = ["Map", "Sound", "Mod", "Script"];
 
     #[must_use]
-    pub(super) const fn index(self) -> Option<usize> {
+    pub(super) const fn index(self) -> usize {
         match self {
-            Self::Map => Some(0),
-            Self::Sound => Some(1),
-            Self::Mod => Some(2),
-            Self::Script => Some(3),
-            Self::MixInspector => None,
+            Self::Map => 0,
+            Self::Sound | Self::MixInspector => 1,
+            Self::Mod => 2,
+            Self::Script => 3,
         }
     }
 
@@ -82,12 +81,25 @@ impl WorkbenchTab {
             Self::Script => EditorPillar::Scripting,
         }
     }
+}
 
-    /// Contextual structure rail mounts only on group/zone tools (`Map` and `Sound`).
-    #[must_use]
-    pub(super) const fn shows_tree(self) -> bool {
-        matches!(self, Self::Map | Self::Sound)
+/// Report only processing sites confirmed by the prepared rack.
+pub(super) fn effect_title<'a>(
+    snap: &EditorSnapshot,
+    fx: &'a kontra_protocol::edit::EditorEffectSlot,
+) -> std::borrow::Cow<'a, str> {
+    if let EditorRack::Group(i) = fx.rack
+        && let Some(g) = snap.groups.iter().find(|g| g.index == i)
+        && let Some(bit) = 1u8.checked_shl(u32::from(fx.slot))
+    {
+        if g.voice_inserts & bit != 0 {
+            return format!("{} · Voice", fx.kind).into();
+        }
+        if g.sum_inserts & bit != 0 {
+            return format!("{} · Sum", fx.kind).into();
+        }
     }
+    fx.kind.as_str().into()
 }
 
 /// Target for the structure tree's right-click context menu.
@@ -147,7 +159,6 @@ pub(in crate::app) struct WorkbenchUiState {
     pub(super) sub_tab: WorkbenchTab,
     pub(super) last_pillar: EditorPillar,
     pub(super) tree_split: f32,
-    pub(super) tree_visible: bool,
     pub(super) last_valid_group: Option<usize>,
     pub(super) explicit_root: bool,
 
@@ -162,6 +173,7 @@ pub(in crate::app) struct WorkbenchUiState {
     pub(super) tree_menu_pos: Point,
 
     // Sound view
+    pub(super) setup_graph_open: bool,
     pub(super) setup_master_open: bool,
 
     // Unified Zone Selection (shared across Tree, Map Grid, and Lanes)
@@ -248,7 +260,6 @@ impl Default for WorkbenchUiState {
             sub_tab: WorkbenchTab::Sound,
             last_pillar: EditorPillar::SignalFlow,
             tree_split: 0.20,
-            tree_visible: true,
             last_valid_group: None,
             explicit_root: false,
             renaming_group: None,
@@ -259,6 +270,7 @@ impl Default for WorkbenchUiState {
             tree_menu_target: None,
             tree_menu_open: false,
             tree_menu_pos: Point::new(0.0, 0.0),
+            setup_graph_open: false,
             setup_master_open: false,
             zone_selection_group: None,
             selected_zones: BTreeSet::new(),
@@ -863,18 +875,6 @@ pub(super) fn mod_ring_for_target(
 #[must_use]
 pub(super) fn drag_tx_id(part: usize, kind: u64, a: usize, b: usize) -> u64 {
     ((part as u64 + 1) << 48) | (kind << 32) | (((a as u64) & 0xFFFF) << 16) | ((b as u64) & 0xFFFF)
-}
-
-#[must_use]
-pub(super) fn format_pan(pan: f64) -> String {
-    let pct = (pan * 100.0).round() as i32;
-    if pct.abs() <= 1 {
-        "C".to_owned()
-    } else if pct < 0 {
-        format!("L{}", -pct)
-    } else {
-        format!("R{pct}")
-    }
 }
 
 #[must_use]

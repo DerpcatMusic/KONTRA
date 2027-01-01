@@ -131,12 +131,12 @@ pub(crate) fn unfinished<'a, L: Library>(
         entry: HashMap::new(),
         script_dirs: Vec::new(),
         playback_overrides: HashSet::new(),
+        empty_players: HashMap::new(),
         carried: HashSet::new(),
         routed: HashMap::new(),
         units: HashMap::new(),
         glide_scopes: 0,
         lines: HashMap::new(),
-        envelopes: HashMap::new(),
         slots: HashMap::new(),
         base: Base {
             volume_db: db(num(program, "Gain", 1.0)?),
@@ -197,6 +197,7 @@ pub(crate) fn unfinished<'a, L: Library>(
         lookups: t.lookups,
         script_dirs: t.script_dirs,
         playback_overrides: t.playback_overrides,
+        empty_players: t.empty_players,
     })
 }
 
@@ -247,8 +248,8 @@ struct Translator<'a, 'input, L> {
     /// per file, however many zones share it.
     lookups: HashMap<String, Result<Sampled, String>>,
     base: Base,
-    /// The engine group each keygroup made, for scripts.
-    made: HashMap<roxmltree::NodeId, usize>,
+    /// The contiguous range of engine groups produced by each keygroup.
+    made: HashMap<roxmltree::NodeId, Range<usize>>,
     /// Each layer's and aux's fader bus (routing.rs).
     bus_of: HashMap<roxmltree::NodeId, usize>,
     /// Each insert's effect slot, for scripts (routing.rs).
@@ -271,6 +272,7 @@ struct Translator<'a, 'input, L> {
     /// Each script's folder in the bank, relative to the program's.
     script_dirs: Vec<String>,
     playback_overrides: HashSet<(usize, u16)>,
+    empty_players: HashMap<usize, HashMap<u16, ir::Zone>>,
     /// Matrix cell connections carried, held or live (matrix.rs).
     carried: HashSet<roxmltree::NodeId>,
     /// Each connection a route carries, to the route's key, for scripts.
@@ -282,9 +284,6 @@ struct Translator<'a, 'input, L> {
     /// Each layer a script may switch (`PlayMode`, `Portamento*`): its
     /// voice group, glide scope and own note limit, for the tree.
     lines: HashMap<roxmltree::NodeId, (usize, u16, u16)>,
-    /// What each AHD and DAHDSR became, for the tree: `(group, envelope)`,
-    /// envelope −1 the group's amplitude envelope, else its breakpoints.
-    envelopes: HashMap<roxmltree::NodeId, Vec<(usize, i32)>>,
     /// Each modulator's copy on a group: `(group, node, kind)` to its index
     /// in the group's envelopes or LFOs ([`modulation::Slots`]). Keyed by
     /// identity, not value: two alike modulators a script may set apart
@@ -492,39 +491,24 @@ impl<L: Library> Translator<'_, '_, L> {
         for keygroup in layer.descendants().filter(|n| n.has_tag_name("Keygroup")) {
             let before = self.out.groups.len();
             self.keygroup(keygroup, (1.0, pan), keys, layer_silent, voice_group)?;
-            if let Some(group) = self.out.groups.get_mut(before) {
+            if self.out.groups.len() == before {
+                continue;
+            }
+            self.made
+                .insert(keygroup.id(), before..self.out.groups.len());
+            // Different waveforms in one stack need separate engine groups,
+            // all playing through the same layer.
+            for group in self.out.groups.iter_mut().skip(before) {
                 group.bus = bus;
-                if group.voice_group.is_none() {
-                    group.voice_group = voice_group;
-                }
+                group.voice_group = group.voice_group.or(voice_group);
                 group.glide = glide;
                 if vel_curve != 0.0 {
                     let exp = 2.0f32.powf(vel_curve);
                     let table = (0..=127u8)
                         .map(|n| (f32::from(n) / 127.0).powf(exp))
                         .collect();
-                    let shaped = index_of(
-                        &mut group.shapers,
-                        ir::Transfer {
-                            source: ir::Source::Velocity,
-                            table,
-                            ..Default::default()
-                        },
-                    );
-                    group.mods.push(ir::Mod {
-                        name: String::new(),
-                        slot: u16::MAX,
-                        target: 0,
-                        bypass: false,
-                        route: ir::ModRoute::new(
-                            ir::Source::Shaped(shaped),
-                            ir::ParamAddr::Volume,
-                            1.0,
-                        )
-                        .law(ir::RouteLaw::Gain(ir::Curve::Depth { power: 1 })),
-                    });
+                    fade::shape_gain(group, ir::Source::Velocity, table);
                 }
-                self.made.insert(keygroup.id(), before);
             }
         }
         Ok(())
@@ -690,6 +674,7 @@ impl<L: Library> Translator<'_, '_, L> {
         } else {
             db(num(kg, "Gain", 1.0)?) + db(layer.0) + self.base.volume_db
         };
+        let models_start = self.out.slot_models.len();
         let mut group = ir::Group {
             name: kg.attribute("DisplayName").unwrap_or_default().into(),
             volume_db,
@@ -719,39 +704,11 @@ impl<L: Library> Translator<'_, '_, L> {
             &(layer, self.base.volume_db, self.base.pan, self.base.tune),
             &(group.volume_db, group.pan, group.tune),
         );
-        // Per-voice gain and shelves, else a carried keygroup filter, slot by slot.
-        let group_idx = u32::try_from(self.out.groups.len()).ok();
-        let filters = filters::keygroup(kg);
-        let len = group.inserts.len().max(filters.len());
-        let mut merged = Vec::with_capacity(len);
-        for n in 0..len {
-            let own = group.inserts.get(n).cloned().flatten();
-            if own.is_some() {
-                merged.push(own);
-            } else if let Some((filter_node, eff)) = filters.get(n).cloned().flatten() {
-                self.fx_of
-                    .insert(filter_node.id(), routing::Fx::Voice(kg.id(), n));
-                let place = group_idx
-                    .zip(u8::try_from(n).ok())
-                    .map(|(g, s)| (ir::RackAt::Group(g), s));
-                if let Some(set) = self.knobs(filter_node, 0, place) {
-                    self.knobs_of.insert(filter_node.id(), set);
-                }
-                merged.push(Some(eff));
-            } else {
-                merged.push(None);
-            }
-        }
-        group.inserts = merged;
         let program = self.program;
         self.cutoff_routes(&mut group, kg);
-        let pans = kg
-            .children()
-            .filter(|c| c.has_tag_name("Connections"))
-            .flat_map(|c| c.children())
-            .filter_map(|c| Some((c, modulation::route(program, c, PAN)?)))
-            .collect::<Vec<_>>();
-        for (c, r) in pans {
+        for (c, r) in
+            matrix::children(kg).filter_map(|c| Some((c, modulation::reach(program, c, PAN)?)))
+        {
             self.add_route(&mut group, c, r, |source, amount| {
                 ir::ModRoute::new(source, ir::ParamAddr::Pan, amount)
             });
@@ -774,12 +731,10 @@ impl<L: Library> Translator<'_, '_, L> {
         // A player's slot is its place among the keygroup's oscillators, of
         // any kind, as scripts index them. Keep initially bypassed oscillators
         // alive in IR (at SILENT_OSC_DB) so scripts can unbypass them at runtime.
-        for (slot, player) in kg
-            .children()
-            .filter(|n| n.has_tag_name("Oscillators"))
-            .flat_map(|o| o.children().filter(Node::is_element))
-            .enumerate()
-        {
+        let scripted_players = !self.out.scripts.is_empty()
+            && routing::children(kg, "Oscillators", "").any(routing::plain_player);
+        let mut empty = HashMap::new();
+        for (slot, player) in routing::children(kg, "Oscillators", "").enumerate() {
             let slot = u16::try_from(slot).unwrap_or(u16::MAX);
             let bypassed = flag(player, "Bypass");
             let track = num(player, "NoteTracking", 1.0)?;
@@ -804,23 +759,20 @@ impl<L: Library> Translator<'_, '_, L> {
             }
             // ponytail: an oscillator's pitch routes move its whole
             // keygroup; split groups when a keygroup's players differ.
-            let routes = player
-                .children()
-                .filter(|c| c.has_tag_name("Connections"))
-                .flat_map(|c| c.children())
-                .filter_map(|c| Some((c, modulation::route(program, c, PITCH)?)))
-                .collect::<Vec<_>>();
-            for (c, r) in routes {
+            for (c, r) in matrix::children(player)
+                .filter_map(|c| Some((c, modulation::reach(program, c, PITCH)?)))
+            {
                 self.add_route(&mut group, c, r, |source, semitones| {
                     ir::ModRoute::new(source, ir::ParamAddr::Pitch, 1.0).span(semitones)
                 });
             }
+            let before = group.zones.len();
             if player.has_tag_name("SamplePlayer") {
                 let explicit = sample_interpolation(player, &mut self.notes);
                 explicit_interpolation |= explicit.is_some();
                 let mode = explicit.unwrap_or(ir::Interpolation::High);
                 slot_modes.push((slot, mode));
-                // Scripts address all oscillator slots through one group.
+                // SamplePlayer slots share the keygroup's first group.
                 // Use the first enabled player as the group default and store
                 // explicit per-slot overrides for any differing players.
                 if interpolation.is_none()
@@ -830,6 +782,11 @@ impl<L: Library> Translator<'_, '_, L> {
                 }
                 self.player(player, placement, &span, &mut group, slot, bypassed)?;
             } else {
+                // Before the first sample (possibly loaded by script), keep
+                // the base group free and put the generator with its siblings.
+                let reserve = scripted_players && before == 0 && !routing::plain_player(player);
+                let sample_group = reserve.then(|| group.clone());
+                let first = extra_groups.len();
                 oscillators::translate(
                     self,
                     player,
@@ -840,6 +797,21 @@ impl<L: Library> Translator<'_, '_, L> {
                     slot,
                     bypassed,
                 )?;
+                if let Some(base) = sample_group
+                    && group.generator.is_some()
+                {
+                    extra_groups.insert(first, std::mem::replace(&mut group, base));
+                }
+            }
+            if scripted_players && group.zones.len() == before && routing::plain_player(player) {
+                let mut zone = span.sample_zone(player, slot, bypassed)?;
+                let playback = parse_playback_options(player)?;
+                if matches!(playback.loops, LoopSpec::Disabled) {
+                    self.playback_overrides
+                        .insert((self.out.groups.len(), slot));
+                }
+                zone.reverse = playback.reverse;
+                empty.insert(slot, zone);
             }
         }
         if explicit_interpolation && let Some((mode, _)) = interpolation {
@@ -850,8 +822,24 @@ impl<L: Library> Translator<'_, '_, L> {
                 }
             }
         }
+        // Plain sample players always use the base group. A script can
+        // populate an empty slot there even before any zones identify it.
+        if !empty.is_empty() {
+            self.empty_players.insert(self.out.groups.len(), empty);
+        }
         self.out.groups.push(group);
-        self.out.groups.extend(extra_groups);
+        // Inserts are cloned with the group, but the engine looks up their
+        // knob models separately by rack and slot.
+        let models = &mut self.out.slot_models;
+        let original = models_start..models.len();
+        for sibling in extra_groups {
+            let id = u32::try_from(self.out.groups.len()).map_err(|e| e.to_string())?;
+            models.extend_from_within(original.clone());
+            for (rack, ..) in models.iter_mut().rev().take(original.len()) {
+                *rack = ir::RackAt::Group(id);
+            }
+            self.out.groups.push(sibling);
+        }
         Ok(())
     }
 
@@ -927,7 +915,9 @@ impl<L: Library> Translator<'_, '_, L> {
         bypassed: bool,
     ) -> Result<(), String> {
         let reference = player.attribute("SamplePath").unwrap_or_default();
-        if bypassed && reference.is_empty() {
+        if reference.is_empty()
+            && (bypassed || (!self.out.scripts.is_empty() && routing::plain_player(player)))
+        {
             return Ok(());
         }
         let members: Vec<String> = match reference.split('*').collect::<Vec<_>>().as_slice() {
@@ -1033,34 +1023,14 @@ impl<L: Library> Translator<'_, '_, L> {
                     }
                 }
             };
-            // No UVI script addresses a zone by id.
             let translated = ir::Zone {
-                id: 0,
                 mix,
                 sample: index,
-                keys: span.keys.0..=span.keys.1,
-                velocities: span.velocities.0..=span.velocities.1,
-                velocity_fade: span.velocity_fade,
-                key_fade: span.key_fade,
-                crossfades: Vec::new(),
-                root: midi_or(player, "BaseNote", 60),
-                tune: num(player, "CoarseTune", 0.0)?
-                    + num(player, "FineTune", 0.0)? / 100.0
-                    + num(player, "Pitch", 0.0)?,
-                volume_db: if bypassed {
-                    SILENT_OSC_DB
-                } else {
-                    db(num(player, "Gain", 1.0)?)
-                },
-                pan: 0.0,
                 start: zone_start,
                 end: zone_end,
-                start_mod: 0,
                 loops: zone_loops,
-                one_shot: false,
                 reverse: playback.reverse,
-                slot,
-                envelopes: Vec::new(),
+                ..span.sample_zone(player, slot, bypassed)?
             };
             provenance::record(
                 "uvi.zone_gain_pan_tune.v1",
@@ -1280,19 +1250,13 @@ impl<L: Library> Translator<'_, '_, L> {
     /// LFO, inverted or mapped.
     fn knob_mods(&mut self, processor: Node) {
         let script = self.out.scripts.len().saturating_sub(1);
-        let connections = processor
-            .children()
-            .filter(|c| c.has_tag_name("Connections"))
-            .flat_map(|c| c.children())
-            .filter(|c| c.has_tag_name("SignalConnection"))
-            .collect::<Vec<_>>();
-        for c in connections {
+        for c in matrix::children(processor) {
             // The knob, by the parameter the processor saves for it.
             let name = c.attribute("Destination").unwrap_or_default();
             if processor.attribute(name).is_none() {
                 continue;
             }
-            if flag(c, "Bypass") || num(c, "Ratio", 0.0).ok() == Some(0.0) {
+            if num(c, "Ratio", 0.0).ok() == Some(0.0) {
                 continue;
             }
             let mut lfos = std::mem::take(&mut self.out.knob_lfos);
@@ -1349,6 +1313,48 @@ struct Span {
     velocities: (u8, u8),
     key_fade: (u8, u8),
     velocity_fade: (u8, u8),
+}
+
+impl Span {
+    fn sample_zone(&self, player: Node, slot: u16, bypassed: bool) -> Result<ir::Zone, String> {
+        Ok(ir::Zone {
+            tune: num(player, "CoarseTune", 0.0)?
+                + num(player, "FineTune", 0.0)? / 100.0
+                + num(player, "Pitch", 0.0)?,
+            volume_db: if bypassed {
+                SILENT_OSC_DB
+            } else {
+                db(num(player, "Gain", 1.0)?)
+            },
+            ..self.zone(player, slot)
+        })
+    }
+
+    fn zone(&self, player: Node, slot: u16) -> ir::Zone {
+        // No UVI script addresses a zone by id.
+        ir::Zone {
+            id: 0,
+            mix: Vec::new(),
+            sample: 0,
+            keys: self.keys.0..=self.keys.1,
+            velocities: self.velocities.0..=self.velocities.1,
+            velocity_fade: self.velocity_fade,
+            key_fade: self.key_fade,
+            crossfades: Vec::new(),
+            root: midi_or(player, "BaseNote", 60),
+            tune: 0.0,
+            volume_db: 0.0,
+            pan: 0.0,
+            start: 0,
+            end: 0,
+            start_mod: 0,
+            loops: Vec::new(),
+            one_shot: false,
+            reverse: false,
+            slot,
+            envelopes: Vec::new(),
+        }
+    }
 }
 
 /// The node a connection's `$Program/`, `$Layer/`, or relative `./` source names.
@@ -1425,10 +1431,7 @@ fn index_of<T: PartialEq>(items: &mut Vec<T>, item: T) -> u8 {
 
 /// A keygroup's GainMatrix: row `k` places member `k` as `[Gain_k_1, Gain_k_2]`.
 fn placement<'a, 'input>(kg: Node<'a, 'input>) -> Option<Node<'a, 'input>> {
-    kg.children()
-        .filter(|n| n.has_tag_name("Inserts"))
-        .flat_map(|n| n.children())
-        .find(|n| n.has_tag_name("GainMatrix") && !flag(*n, "Bypass"))
+    routing::children(kg, "Inserts", "GainMatrix").find(|n| !flag(*n, "Bypass"))
 }
 
 #[cfg(test)]

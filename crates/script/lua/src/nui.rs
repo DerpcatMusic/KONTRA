@@ -9,10 +9,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use kontra_ui_model::{Paint, Rgba, Seg};
+use kontra_ui_model::Paint;
+#[cfg(test)]
+use kontra_ui_model::{Rgba, Seg};
 use mlua::{Function, Lua, Table, Value};
 
-const PRELUDE: &str = include_str!("nui/prelude.lua");
+const PRELUDE: &str = concat!(include_str!("painter.lua"), include_str!("nui/prelude.lua"));
 
 /// Why a page shows nothing: the module, its line when known, the reason.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -553,34 +555,7 @@ impl Page {
     pub fn paint(&mut self, n: u32, [w, h]: [f64; 2]) -> Result<Vec<Paint>, Diagnostic> {
         self.run_lua(true, |lua| {
             let out: Table = lua.globals().get::<Function>("__paint")?.call((n, w, h))?;
-            let rgba = |t: &Table, k: &str| -> Option<Rgba> {
-                let c = t.get::<Table>(k).ok()?;
-                let ch =
-                    |k: &str, max: f64| (c.get::<f64>(k).unwrap_or(0.) * max).clamp(0., 255.) as u8;
-                Some(Rgba {
-                    r: ch("r", 1.),
-                    g: ch("g", 1.),
-                    b: ch("b", 1.),
-                    a: ch("a", 255.),
-                })
-            };
-            Ok(out
-                .sequence_values::<Table>()
-                .flatten()
-                .map(|t| Paint {
-                    path: t
-                        .get::<Table>("path")
-                        .map(|p| {
-                            p.sequence_values::<Table>()
-                                .flatten()
-                                .filter_map(seg)
-                                .collect()
-                        })
-                        .unwrap_or_default(),
-                    fill: rgba(&t, "fill"),
-                    stroke: rgba(&t, "stroke").map(|c| (c, t.get::<f64>("width").unwrap_or(1.))),
-                })
-                .collect())
+            Ok(crate::ui::paints(out))
         })
     }
 
@@ -636,19 +611,6 @@ impl Page {
         }
         Ok(updates)
     }
-}
-
-/// A path step the painter recorded: its op (M, L, C or Z), then its
-/// coordinates.
-fn seg(s: Table) -> Option<Seg> {
-    let v = |i: usize| s.get::<f64>(i + 2).unwrap_or(0.);
-    Some(match s.get::<String>(1).ok()?.as_str() {
-        "M" => Seg::Move([v(0), v(1)]),
-        "L" => Seg::Line([v(0), v(1)]),
-        "C" => Seg::Cubic([v(0), v(1), v(2), v(3), v(4), v(5)]),
-        "Z" => Seg::Close,
-        _ => return None,
-    })
 }
 
 fn node(v: &Value) -> Option<Node> {

@@ -267,6 +267,8 @@ impl Vm {
         /// As [`Machine::stage_widget_text`]; the interpreter has no own widgets.
         foreign fn stage_widget_text(&mut self, n: u32, text: &str);
         #[must_use] foreign fn widget(&self, n: u32) -> Option<WidgetLook> = None;
+        /// As [`Machine::widget_saved_value`].
+        #[must_use] foreign fn widget_saved_value(&self, n: u32) -> Option<f64> = None;
         /// Copy an own widget's array cells into preallocated storage.
         foreign fn widget_cells(&self, n: u32, out: &mut [f64]) -> bool = false;
         /// As [`Machine::begin_block`]; the interpreter has no slices.

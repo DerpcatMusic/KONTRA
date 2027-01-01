@@ -333,8 +333,10 @@ __mark_page_dirty = mark_page_dirty
 -- including echoes in changed. A write by another coroutine still counts.
 local function wrote(w, v)
 	local was = rawget(w, "__value")
-	rawset(w, "__value", v)
 	if was ~= v then
+		local position = rawget(w, "__position_indicator")
+		if position then position(v) end
+		rawset(w, "__value", v)
 		mark_dirty(w, false)
 	end
 	local co = coroutine.running()
@@ -838,7 +840,9 @@ end
 -- left the last selected (shape 20 over the saved 1, and its LFO preset over
 -- the program's), where every factory preset UVI saved keeps the first.
 __restore_errors = {}
+local building_ui = true
 function __restore()
+	building_ui = false
 	if __ui_built then
 		__ui_built()
 	end
@@ -1203,6 +1207,12 @@ end
 local function noop() end
 local function fields_of(e)
 	return getmetatable(e).__newindex
+end
+
+-- A script can redirect a keygroup after load. Only its original binding
+-- represents the imported stack of sibling oscillators.
+function _rt.last_group(fields)
+	return fields.group == fields.group_first and fields.group_last or fields.group
 end
 
 -- A layer's play law, `line` its `{voice group, glide scope, own note
@@ -1719,16 +1729,45 @@ local function to_param_number(value)
 	return tonumber(value)
 end
 
+-- Only translated zones identify which sibling groups own an oscillator.
+-- An unsupported insert is also a child of the keygroup, never a player.
+function _rt.osc_targets(el)
+	local f = fields_of(el)
+	local kg = f.parent and fields_of(f.parent)
+	if not kg or not kg.oscillators or kg.oscillators[f.index] ~= el then return end
+	if kg.group_last and kg.group == kg.group_first then
+		local owners = (kg.osc_groups or EMPTY)[f.index - 1]
+		return owners and owners[1], owners
+	end
+	return kg.group
+end
+
+-- Sample and mapping swaps complete via a single asynchronous task.
+function _rt.sample_group(el)
+	local group, owners = _rt.osc_targets(el)
+	if owners and #owners > 1 then return nil end
+	return group
+end
+
 local function effect_target_of(el)
 	local f = fields_of(el)
 	if type(f.group) == "number" then
-		return 0, f.group
+		return 0, f.group, _rt.last_group(f)
 	elseif type(f.bus) == "number" then
-		return 1, f.bus
+		return 1, f.bus, f.bus
 	elseif el == Program then
-		return 2, 0
+		return 2, 0, 0
 	end
 	return nil, nil
+end
+
+function _rt.last_effect(fields)
+	local fx = fields.fx
+	if fx[1] == 0 and fields.parent then
+		local kg = fields_of(fields.parent)
+		if kg.group == fx[2] then return _rt.last_group(kg) end
+	end
+	return fx[2]
 end
 
 function Element.setParameter(self, name, value)
@@ -1805,30 +1844,30 @@ function Element.setParameter(self, name, value)
 					if _rt.kg_impl[name] then
 						forwarded = true
 						if runtime_connected() then
-							__runtime_kg_param(fields.group, code, n)
+							for group = fields.group, _rt.last_group(fields) do
+								__runtime_kg_param(group, code, n)
+							end
 						end
 					end
 				end
 			end
 		else
-			local parent = fields.parent
-			local pg = parent and fields_of(parent).group
-			if type(pg) == "number" then
+			local group, owners = _rt.osc_targets(self)
+			if type(group) == "number" then
 				if name == "SamplePath" and type(value) == "string" then
-					forwarded = true
-					if runtime_connected() then
-						loadSample(self, value)
+					forwarded = not owners or #owners == 1
+					if forwarded and runtime_connected() then
+						local task = loadSample(self, value)
+						forwarded = task.__swap_id ~= nil or task.success
 					end
-				else
-					local code = OSC_PARAMS[name]
-					if code ~= nil then
-						local n = to_param_number(value)
-						if n ~= nil then
-							if _rt.osc_impl[name] then
-								forwarded = true
-								if runtime_connected() then
-									__runtime_osc_param(pg, (fields.index or 1) - 1, code, n)
-								end
+				elseif _rt.osc_impl[name] then
+					local n = to_param_number(value)
+					forwarded = n ~= nil
+					if forwarded and runtime_connected() then
+						for i = 1, owners and #owners or 1 do
+							local target = owners and owners[i] or group
+							if not __runtime_osc_param(target, fields.index - 1, OSC_PARAMS[name], n) then
+								forwarded = false
 							end
 						end
 					end
@@ -1840,32 +1879,35 @@ function Element.setParameter(self, name, value)
 		end
 		return
 	end
-	local forwarded = false
-	if name == "Bypass" then
-		local on = value == true or (type(value) == "number" and value ~= 0)
-		host_call("EffectBypass", fx[1], fx[2], fx[3], on and 1 or 0)
-		forwarded = true
-	elseif name == "Volume" and type(value) == "number" then
-		host_call("EffectGain", fx[1], fx[2], fx[3], math.floor(value * 1e6 + 0.5))
-		forwarded = true
-	end
-	-- A number its response is prepared by: prepared again off the audio thread.
-	local knob = (fields.impulse or EMPTY)[name]
-	if knob and tonumber(value) then
-		host_call("ImpulseKnob", fx[1], fx[2], fx[3], knob, math.floor(tonumber(value) * 1e6 + 0.5))
-		forwarded = true
-	end
-	if write_effect_knobs(fx[1], fx[2], fx[3], fields.knobs, name, value) then
-		forwarded = true
-	end
-	if (fields.dynamic or not forwarded) and runtime_connected() then
-		local n = to_param_number(value)
-		if n ~= nil then
-			__runtime_effect_param(fx[1], fx[2], fx[3], name, n)
+	local delivered = true
+	for target = fx[2], _rt.last_effect(fields) do
+		local forwarded = false
+		if name == "Bypass" then
+			local on = value == true or (type(value) == "number" and value ~= 0)
+			host_call("EffectBypass", fx[1], target, fx[3], on and 1 or 0)
+			forwarded = true
+		elseif name == "Volume" and type(value) == "number" then
+			host_call("EffectGain", fx[1], target, fx[3], math.floor(value * 1e6 + 0.5))
 			forwarded = true
 		end
+		-- A number its response is prepared by: prepared again off the audio thread.
+		local knob = (fields.impulse or EMPTY)[name]
+		if knob and tonumber(value) then
+			host_call("ImpulseKnob", fx[1], target, fx[3], knob, math.floor(tonumber(value) * 1e6 + 0.5))
+			forwarded = true
+		end
+		if write_effect_knobs(fx[1], target, fx[3], fields.knobs, name, value) then
+			forwarded = true
+		end
+		if (fields.dynamic or not forwarded) and runtime_connected() then
+			local n = to_param_number(value)
+			if n ~= nil then
+				forwarded = __runtime_effect_param(fx[1], target, fx[3], name, n)
+			end
+		end
+		delivered = delivered and forwarded
 	end
-	if not forwarded then
+	if not delivered then
 		record_dropped_param(self, name)
 	end
 end
@@ -1972,6 +2014,17 @@ local function make_task(cls, fields)
 end
 
 -- Dynamic effect chain mutations on an element's inserts container.
+function _rt.effect_op(parent, op, a, b, name)
+	if not runtime_connected() then return end
+	local kind, first, last = effect_target_of(parent)
+	if kind == nil then return end
+	for target = first, last do
+		if not __runtime_effect_op(kind, target, op, a, b, name) then
+			record_dropped_param(parent, "EffectChain")
+		end
+	end
+end
+
 local function reindex_inserts(list, parent)
 	local tk, ti = effect_target_of(parent)
 	for i, child in ipairs(list) do
@@ -2002,9 +2055,7 @@ function Element.insertEffect(self, effectType, index)
 		local f = fields_of(fx)
 		f.fx = { tk, ti, pos - 1 }
 		f.dynamic = true
-		if runtime_connected() then
-			__runtime_effect_op(tk, ti, 0, pos - 1, 0, name)
-		end
+		_rt.effect_op(self, 0, pos - 1, 0, name)
 	end
 	reindex_inserts(list, self)
 	return fx
@@ -2027,14 +2078,14 @@ function Element.removeEffect(self, target)
 		return false
 	end
 	local removed = table.remove(list, idx)
-	local fx = removed and fields_of(removed).fx
+	local fields = fields_of(removed)
+	local fx = fields.fx
 	if fx then
-		host_call("EffectBypass", fx[1], fx[2], fx[3], 1)
+		for target = fx[2], _rt.last_effect(fields) do
+			host_call("EffectBypass", fx[1], target, fx[3], 1)
+		end
 	end
-	local tk, ti = effect_target_of(self)
-	if tk ~= nil and runtime_connected() then
-		__runtime_effect_op(tk, ti, 1, idx - 1, 0, "")
-	end
+	_rt.effect_op(self, 1, idx - 1, 0, "")
 	reindex_inserts(list, self)
 	return true
 end
@@ -2049,10 +2100,7 @@ function Element.moveEffect(self, from, to)
 	if f ~= t then
 		local item = table.remove(list, f)
 		table.insert(list, t, item)
-		local tk, ti = effect_target_of(self)
-		if tk ~= nil and runtime_connected() then
-			__runtime_effect_op(tk, ti, 2, f - 1, t - 1, "")
-		end
+		_rt.effect_op(self, 2, f - 1, t - 1, "")
 		reindex_inserts(list, self)
 	end
 	return true
@@ -2193,36 +2241,58 @@ local function register_swap(id, target, kind, done)
 	return task
 end
 
-function Element.loadMapping(self, path, done)
-	local fields = fields_of(self)
-	fields.mappingPath = path
-	local parent = fields.parent
-	local g = fields.group or (parent and fields_of(parent).group)
-	if runtime_connected() and type(g) == "number" and type(path) == "string" then
-		local slot = (fields.index or 1) - 1
-		fields.loadingStatus = (fields.loadingStatus or 0) + 1
-		local id = __runtime_load_mapping(g, slot, path)
-		if id and id > 0 then
-			return register_swap(id, self, "mapping", done)
-		end
-		fields.loadingStatus = math.max(0, (fields.loadingStatus or 1) - 1)
-	end
-	fields.loadingStatus = 0
+function _rt.failed_task(done)
 	local task = make_task(AsyncTask, { success = false })
-	if type(done) == "function" then
-		done(task)
-	end
+	if type(done) == "function" then done(task) end
 	return task
 end
 
-local function set_element_purged(self, purged)
+function Element.loadMapping(self, path, done)
 	local fields = fields_of(self)
-	fields.purged = purged
-	local parent = fields.parent
-	local g = fields.group or (parent and fields_of(parent).group)
-	if type(g) == "number" then
-		host_call("PurgeGroup", g, purged and 0 or 1)
+	if fields.group and _rt.last_group(fields) ~= fields.group then return _rt.failed_task(done) end
+	local g = fields.group or _rt.sample_group(self)
+	if runtime_connected() and type(g) == "number" and type(path) == "string" then
+		local slot = (fields.index or 1) - 1
+		local id = __runtime_load_mapping(g, slot, path)
+		if id and id > 0 then
+			fields.mappingPath = path
+			fields.loadingStatus = (fields.loadingStatus or 0) + 1
+			return register_swap(id, self, "mapping", done)
+		end
 	end
+	return _rt.failed_task(done)
+end
+
+local function purge_groups(fields, mode)
+	if type(fields.group) ~= "number" then return false end
+	for group = fields.group, _rt.last_group(fields) do
+		host_call("PurgeGroup", group, mode)
+	end
+	return true
+end
+
+local function purge_targets(self, mode, zones)
+	local fields = fields_of(self)
+	local first, owners = _rt.osc_targets(self)
+	if fields.group then first = fields.group end
+	if type(first) ~= "number" then return end
+	local count = owners and #owners or ((_rt.last_group(fields) or first) - first + 1)
+	for i = 1, count do
+		local group = owners and owners[i] or first + i - 1
+		if zones then
+			for _, z in ipairs(zones) do
+				local idx = math.floor(tonumber(z) or 0)
+				if idx >= 1 then host_call("PurgeGroup", group, mode, idx - 1) end
+			end
+		else
+			host_call("PurgeGroup", group, mode)
+		end
+	end
+end
+
+local function set_element_purged(self, purged)
+	fields_of(self).purged = purged
+	purge_targets(self, purged and 0 or 1)
 end
 
 local function update_zone_purge(self, zones, purge)
@@ -2249,12 +2319,7 @@ local function update_zone_purge(self, zones, purge)
 				host_call("PurgeGroup", zg, mode)
 				dispatched_per_zone = true
 			elseif fields.keygroups and fields.keygroups[idx] then
-				local kg = fields.keygroups[idx]
-				local kgg = fields_of(kg).group
-				if type(kgg) == "number" then
-					host_call("PurgeGroup", kgg, mode)
-					dispatched_per_zone = true
-				end
+				dispatched_per_zone = purge_groups(fields_of(fields.keygroups[idx]), mode) or dispatched_per_zone
 			end
 		end
 	end
@@ -2270,16 +2335,7 @@ local function update_zone_purge(self, zones, purge)
 		count = count + 1
 	end
 	if not dispatched_per_zone then
-		local parent = fields.parent
-		local g = fields.group or (parent and fields_of(parent).group)
-		if type(g) == "number" then
-			for _, z in ipairs(zones) do
-				local idx = math.floor(tonumber(z) or 0)
-				if idx >= 1 then
-					host_call("PurgeGroup", g, mode, idx - 1)
-				end
-			end
-		end
+		purge_targets(self, mode, zones)
 	end
 	if count >= total then
 		fields.purged = true
@@ -2713,6 +2769,9 @@ function element(node, default_kind)
 	local fields = {
 		params = params,
 		group = node.group or false,
+		group_first = node.group_last and node.group,
+		group_last = node.group_last,
+		osc_groups = node.osc_groups,
 		bus = node.bus or false,
 		dry = node.dry or false,
 		name = params.Name,
@@ -2817,9 +2876,12 @@ local function push_group(lp, kg)
 	local kp = kg.params
 	local silent = lp.Mute or lp.Bypass or kp.Bypass or kp.Mute
 	local db = tree.db + decibels(kp.Gain or 1)
-	host_call("GroupVolume", kg.group, silent and -200000 or math.floor(db * 1000))
 	local pan = math.max(-1, math.min(1, tree.pan + (lp.Pan or 0) + (kp.Pan or 0)))
-	host_call("GroupPan", kg.group, math.floor(pan * 1000))
+	local gain, balance = silent and -200000 or math.floor(db * 1000), math.floor(pan * 1000)
+	for group = kg.group, _rt.last_group(fields_of(kg)) do
+		host_call("GroupVolume", group, gain)
+		host_call("GroupPan", group, balance)
+	end
 end
 
 -- Pushes every group's level when a callback can reach the host.
@@ -2882,7 +2944,9 @@ local function set_level(self, name, value)
 			if code ~= nil then
 				local n = to_param_number(value)
 				if n ~= nil then
-					__runtime_kg_param(f.group, code, n)
+					for group = f.group, _rt.last_group(f) do
+						__runtime_kg_param(group, code, n)
+					end
 				end
 			end
 		end
@@ -2951,15 +3015,12 @@ local function layer_groups(layer)
 	group_scratch = nil
 	for _, kg in ipairs(l and l.keygroups or EMPTY) do
 		local meta = getmetatable(kg)
-		local group
-		if meta and meta.__index == element_index and type(meta.__newindex) == "table" then
-			group = meta.__newindex.group
-			if group == nil then group = kg.group end
-		else
-			group = kg.group
-		end
-		if group then
-			groups[#groups + 1] = group
+		local fields = meta and meta.__index == element_index and type(meta.__newindex) == "table" and meta.__newindex
+		local first = fields and fields.group or kg.group
+		if first then
+			for group = first, (fields and _rt.last_group(fields)) or first do
+				groups[#groups + 1] = group
+			end
 		end
 	end
 	return groups
@@ -3808,10 +3869,12 @@ end
 -- the lock-free runtime channel and invokes `done(task)` once landed.
 local loads
 function loadSample(oscillator, path, done)
-	if loads and type(oscillator) == "userdata" and oscillator.parent then
-		table.insert(loads, { oscillator.parent.group, oscillator.index - 1, path, oscillator.params.BaseNote })
-	end
 	if type(oscillator) == "userdata" then
+		local g = _rt.sample_group(oscillator)
+		if type(g) ~= "number" then return _rt.failed_task(done) end
+		if loads then
+			table.insert(loads, { g, oscillator.index - 1, path, oscillator.params.BaseNote })
+		end
 		local f = fields_of(oscillator)
 		if f.params and type(path) == "string" then
 			f.params.SamplePath = path
@@ -3819,33 +3882,25 @@ function loadSample(oscillator, path, done)
 		f.sampleInfo = nil
 		f.slices = nil
 		if not loads and runtime_connected() and type(path) == "string" then
-			local parent = f.parent
-			local g = parent and fields_of(parent).group
-			if type(g) == "number" then
-				local p = f.params or EMPTY
-				local slot = (f.index or 1) - 1
-				f.loadingStatus = (f.loadingStatus or 0) + 1
-				local id = __runtime_load_sample(
-					g,
-					slot,
-					path,
-					tonumber(p.BaseNote),
-					tonumber(p.SampleStart),
-					p.Reverse,
-					tonumber(p.CoarseTune),
-					tonumber(p.FineTune),
-					tonumber(p.Gain)
-				)
-				if id and id > 0 then
-					return register_swap(id, oscillator, "sample", done)
-				end
-				f.loadingStatus = math.max(0, (f.loadingStatus or 1) - 1)
-				local fail = make_task(AsyncTask, { success = false })
-				if type(done) == "function" then
-					done(fail)
-				end
-				return fail
+			local p = f.params or EMPTY
+			local slot = (f.index or 1) - 1
+			f.loadingStatus = (f.loadingStatus or 0) + 1
+			local id = __runtime_load_sample(
+				g,
+				slot,
+				path,
+				tonumber(p.BaseNote),
+				tonumber(p.SampleStart),
+				p.Reverse,
+				tonumber(p.CoarseTune),
+				tonumber(p.FineTune),
+				tonumber(p.Gain)
+			)
+			if id and id > 0 then
+				return register_swap(id, oscillator, "sample", done)
 			end
+			f.loadingStatus = math.max(0, (f.loadingStatus or 1) - 1)
+			return _rt.failed_task(done)
 		end
 	end
 	local task = make_task(AsyncTask, { success = true })
@@ -4805,9 +4860,7 @@ local function walk_purge(el, purged)
 		return
 	end
 	local fields = fields_of(el)
-	if type(fields.group) == "number" then
-		host_call("PurgeGroup", fields.group, purged and 0 or 1)
-	end
+	purge_groups(fields, purged and 0 or 1)
 	for _, key in raw_ipairs(containers) do
 		for _, child in raw_ipairs(container_list(fields, key)) do
 			walk_purge(child, purged)
@@ -4860,6 +4913,8 @@ function setPlaybackOptions(oscillator, start, end_, loopType, loopStart, loopEn
 		done = callback
 	end
 	if type(oscillator) == "userdata" and type(options) == "table" then
+		local g = _rt.sample_group(oscillator)
+		if type(g) ~= "number" then return _rt.failed_task(done) end
 		local f = fields_of(oscillator)
 		local p = f.params
 		if p then
@@ -4868,25 +4923,22 @@ function setPlaybackOptions(oscillator, start, end_, loopType, loopStart, loopEn
 			end
 		end
 		if runtime_connected() then
-			local parent = f.parent
-			local g = parent and fields_of(parent).group
-			if type(g) == "number" then
-				local slot = (f.index or 1) - 1
-				local s_start = tonumber(options.SampleStart or options.StartOffset or options.start)
-				local l_start = tonumber(options.LoopStart or options.loopStart)
-				local l_end = tonumber(options.LoopEnd or options.loopEnd)
-				local l_mode = tonumber(options.LoopMode or options.loopMode)
-				local reverse = options.Reverse
-				if reverse == nil then
-					reverse = options.reverse
-				end
-				f.loadingStatus = (f.loadingStatus or 0) + 1
-				local id = __runtime_playback_opts(g, slot, s_start, l_start, l_end, l_mode, reverse)
-				if id and id > 0 then
-					return register_swap(id, oscillator, "playback", done)
-				end
-				f.loadingStatus = math.max(0, (f.loadingStatus or 1) - 1)
+			local slot = (f.index or 1) - 1
+			local s_start = tonumber(options.SampleStart or options.StartOffset or options.start)
+			local l_start = tonumber(options.LoopStart or options.loopStart)
+			local l_end = tonumber(options.LoopEnd or options.loopEnd)
+			local l_mode = tonumber(options.LoopMode or options.loopMode)
+			local reverse = options.Reverse
+			if reverse == nil then
+				reverse = options.reverse
 			end
+			f.loadingStatus = (f.loadingStatus or 0) + 1
+			local id = __runtime_playback_opts(g, slot, s_start, l_start, l_end, l_mode, reverse)
+			if id and id > 0 then
+				return register_swap(id, oscillator, "playback", done)
+			end
+			f.loadingStatus = math.max(0, (f.loadingStatus or 1) - 1)
+			return _rt.failed_task(done)
 		end
 	end
 	local task = make_task(AsyncTask, { success = type(oscillator) == "userdata" })

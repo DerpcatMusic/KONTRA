@@ -33,6 +33,13 @@ pub type Mix = [[f32; 2]; MAX_CHANNELS];
 const INV_I16: f32 = 1.0 / 32_768.0;
 const INV_I24: f32 = 1.0 / 8_388_608.0;
 
+/// Cached runtime x86_64 SIMD tier: 1 = scalar, 2 = AVX2, 3 = AVX-512F/VL/DQ/BW/VBMI + AVX2 + FMA.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(crate) fn simd_tier() -> u8 {
+    simd::detect_tier()
+}
+
 #[inline(always)]
 fn decode_i16(b: [u8; 2]) -> f32 {
     f32::from(i16::from_le_bytes(b)) * INV_I16
@@ -167,11 +174,20 @@ mod simd {
     /// vector shift per 8 or 16 samples.
     const INV_I24_SHIFT8: f32 = 1.0 / 2_147_483_648.0;
 
+    /// Byte permutation table for AVX-512 VBMI (`vpermb`) unpacking 16 packed
+    /// 24-bit LE samples (48 bytes) into 16 left-aligned `i32` lanes (`[0, a, b, c]`).
+    const PERM_I24_512: [i8; 64] = [
+        0, 0, 1, 2, 0, 3, 4, 5, 0, 6, 7, 8, 0, 9, 10, 11, 0, 12, 13, 14, 0, 15, 16, 17, 0, 18, 19,
+        20, 0, 21, 22, 23, 0, 24, 25, 26, 0, 27, 28, 29, 0, 30, 31, 32, 0, 33, 34, 35, 0, 36, 37,
+        38, 0, 39, 40, 41, 0, 42, 43, 44, 0, 45, 46, 47,
+    ];
+    const MASK_I24_512: u64 = 0xeeee_eeee_eeee_eeee;
+
     /// Cached runtime SIMD tier: 0 = uninit, 1 = scalar, 2 = AVX2, 3 = AVX-512 (Zen 4 / Ice Lake+).
     static TIER: AtomicU8 = AtomicU8::new(0);
 
     #[inline(always)]
-    fn detect_tier() -> u8 {
+    pub(super) fn detect_tier() -> u8 {
         let t = TIER.load(Ordering::Relaxed);
         if t != 0 {
             return t;
@@ -289,8 +305,7 @@ mod simd {
         let n = out.len();
         let mut s_ptr = src.as_ptr();
         let mut d_ptr = out.as_mut_ptr().cast::<f32>();
-        let shuf256 = unsafe { shuf_i24_256() };
-        let shuf512 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(shuf256), shuf256);
+        let perm512 = unsafe { _mm512_loadu_si512(PERM_I24_512.as_ptr().cast()) };
         let v_scale512 = _mm512_set1_ps(INV_I24_SHIFT8);
         let vg0_512 = _mm512_setr_ps(
             m[0][0], m[0][1], m[0][0], m[0][1], m[0][0], m[0][1], m[0][0], m[0][1], m[0][0],
@@ -302,20 +317,32 @@ mod simd {
         );
 
         let mut i = 0usize;
-        // 8 stereo frames = 16 I24 samples = 48 bytes -> 16 f32 (64 bytes), zero over-read.
-        while i + 8 <= n {
-            // SAFETY: `i + 8 <= n` guarantees `s_ptr[0..48]` and `d_ptr[0..16]` are in bounds.
+        // 8 stereo frames = 16 I24 samples = 48 bytes -> 16 f32 (64 bytes).
+        // Loop while `i + 11 <= n` so the 64-byte load (`s_ptr[0..64]`) is strictly
+        // within `src` (`11 * 6 = 66 >= 64`, zero over-read).
+        while i + 11 <= n {
+            // SAFETY: `i + 11 <= n` guarantees `s_ptr[0..64]` and `d_ptr[0..16]` are in bounds.
             unsafe {
-                let lo256 = _mm256_set_m128i(
-                    _mm_loadu_si128(s_ptr.add(8).cast::<__m128i>()),
-                    _mm_loadu_si128(s_ptr.cast::<__m128i>()),
-                );
-                let hi256 = _mm256_set_m128i(
-                    _mm_loadu_si128(s_ptr.add(32).cast::<__m128i>()),
-                    _mm_loadu_si128(s_ptr.add(24).cast::<__m128i>()),
-                );
-                let raw = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo256), hi256);
-                let i32s = _mm512_shuffle_epi8(raw, shuf512);
+                let raw = _mm512_loadu_si512(s_ptr.cast());
+                let i32s = _mm512_maskz_permutexvar_epi8(MASK_I24_512, perm512, raw);
+                let mut f = _mm512_mul_ps(_mm512_cvtepi32_ps(i32s), v_scale512);
+                if HAS_MIX {
+                    let vl = _mm512_moveldup_ps(f);
+                    let vr = _mm512_movehdup_ps(f);
+                    f = _mm512_add_ps(_mm512_mul_ps(vl, vg0_512), _mm512_mul_ps(vr, vg1_512));
+                }
+                _mm512_storeu_ps(d_ptr, f);
+                s_ptr = s_ptr.add(48);
+                d_ptr = d_ptr.add(16);
+            }
+            i += 8;
+        }
+        if i + 8 <= n {
+            // SAFETY: `i + 8 <= n` guarantees `s_ptr[0..48]` and `d_ptr[0..16]` are in bounds;
+            // hardware byte-masked load reads only bytes `0..48` (zero over-read).
+            unsafe {
+                let raw = _mm512_maskz_loadu_epi8(0x0000_ffff_ffff_ffff, s_ptr.cast());
+                let i32s = _mm512_maskz_permutexvar_epi8(MASK_I24_512, perm512, raw);
                 let mut f = _mm512_mul_ps(_mm512_cvtepi32_ps(i32s), v_scale512);
                 if HAS_MIX {
                     let vl = _mm512_moveldup_ps(f);
@@ -329,6 +356,7 @@ mod simd {
             i += 8;
         }
         if i + 4 <= n {
+            let shuf256 = unsafe { shuf_i24_256() };
             let v_scale256 = _mm256_set1_ps(INV_I24_SHIFT8);
             // SAFETY: `i + 4 <= n` guarantees `s_ptr[0..24]` and `d_ptr[0..8]` are in bounds.
             unsafe {

@@ -11,6 +11,13 @@ use kontra_ui::app::{App, Part, PartHealth, ScriptIssue};
 
 use crate::{KontraParams, Request};
 
+/// Interface gaps listed per part; the rest are counted.
+const UI_GAPS: usize = 64;
+
+/// What no part of the report can know, so that silence is not read as health.
+const NOT_RECORDED: &str = "Not recorded: script faults of a multi after it loads, \
+artwork never drawn, and sound differences KONTRA cannot detect itself.";
+
 /// Populates [`Part::script_issues`] and [`Part::health_summary`] for `part_idx`
 /// from the loaded part's plan, diagnostics, load summary, runtime script faults,
 /// missing asset log, and multi-slot PerfView metadata on [`Rack`].
@@ -68,22 +75,38 @@ pub(crate) fn populate_part_health(rack: &Rack, part_idx: usize, ui_part: &mut P
         ..PartHealth::default()
     };
     if let Some(view) = &part.view {
-        let gaps = &view.tree().unsupported;
-        for gap in gaps.iter().take(12) {
+        // A view counts compiled scripts; the report names source slots.
+        let source_slot = |compiled: usize| {
+            (rack.part_script_statuses(part_idx).iter())
+                .filter(|s| s.compiled)
+                .nth(compiled)
+                .map_or(compiled, |s| s.slot)
+        };
+        for (slot, gap) in view.unsupported().take(UI_GAPS) {
+            let view_slot = if view.perf_slots().len() > 1 {
+                format!(" slot {}", source_slot(slot) + 1)
+            } else {
+                String::new()
+            };
             let site = gap
                 .widget
                 .map_or_else(String::new, |w| format!(" widget {}", w.0));
-            health
-                .unsupported_ui
-                .push(format!("UI{site} · {} — {}", gap.feature, gap.value));
+            health.unsupported_ui.push(format!(
+                "UI{view_slot}{site} · {} — {}",
+                gap.feature, gap.value
+            ));
         }
-        if gaps.len() > 12 {
+        let more = view.unsupported().count().saturating_sub(UI_GAPS);
+        if more > 0 {
             health
                 .unsupported_ui
-                .push(format!("{} additional UI items omitted", gaps.len() - 12));
+                .push(format!("{more} additional UI items omitted"));
         }
     }
     for d in &part.diagnostics {
+        if d.feature == kontra_host::view::NOT_BUILT {
+            (health.unsupported_ui).push(format!("{}: {}", d.feature, d.detail));
+        }
         if !matches!(d.impact, Impact::Broken | Impact::Audible) {
             continue;
         }
@@ -173,20 +196,10 @@ pub(crate) fn populate_part_health(rack: &Rack, part_idx: usize, ui_part: &mut P
     }
 
     for (slot, name, fault) in rack.part_runtime_faults(part_idx) {
-        let mut breakdown: Vec<(String, u64)> = Vec::new();
-        for (kind, count) in [
-            ("bad_code", fault.bad_code),
-            ("out_of_range", fault.out_of_range),
-            ("divide_by_zero", fault.divide_by_zero),
-            ("loop_limits", fault.loop_limits),
-            ("stack_overflow", fault.stack_overflow),
-            ("no_coroutine", fault.no_coroutine),
-            ("texts_cut", fault.texts_cut),
-        ] {
-            if count > 0 {
-                breakdown.push((kind.to_owned(), count));
-            }
-        }
+        let breakdown: Vec<(String, u64)> = (kontra_host::rack::fault_counts(&fault))
+            .into_iter()
+            .map(|(kind, n)| (kind.to_owned(), n))
+            .collect();
         let total: u64 = breakdown.iter().map(|(_, c)| *c).sum();
         if total == 0 && fault.last_error.is_empty() {
             continue;
@@ -502,6 +515,13 @@ pub(crate) fn format_diagnostics_report(
         );
     }
     if let Some(runtime) = live {
+        if runtime.pending_reports + runtime.submitted_reports > 0 {
+            let _ = writeln!(
+                extra,
+                "Crash records on this machine: {} waiting, {} sent",
+                runtime.pending_reports, runtime.submitted_reports
+            );
+        }
         if !runtime.swapchain_mode.is_empty() {
             let _ = writeln!(extra, "Presentation: {}", runtime.swapchain_mode);
         }
@@ -612,6 +632,9 @@ pub(crate) fn format_diagnostics_report(
                 findings.add(1, slot, &format!("[Runtime] {gap}"));
             }
             for gap in &h.unsupported_ui {
+                if recorded.contains(gap.lines().next().unwrap_or_default()) {
+                    continue;
+                }
                 findings.add(2, slot, &format!("[Unsupported] {gap}"));
             }
             for file in &h.missing_files {
@@ -665,6 +688,23 @@ pub(crate) fn format_diagnostics_report(
             let _ = write!(inventory, " · scripts {}", part.scripts.join(", "));
         }
         inventory.push('\n');
+        if let Some(face) = &part.face {
+            let failures = face.pictures.failures();
+            for failure in failures {
+                findings.add(
+                    2,
+                    slot,
+                    &format!("[Artwork] {}: {}", failure.path, failure.reason),
+                );
+            }
+            if failures.len() >= kontra_ui::pictures::MAX_FAILURES {
+                findings.add(
+                    2,
+                    slot,
+                    "[Artwork] the failure list is full, more may be missing",
+                );
+            }
+        }
         for need in &part.needs {
             if !recorded.contains(need.as_str()) {
                 findings.add(1, slot, need);
@@ -681,12 +721,20 @@ pub(crate) fn format_diagnostics_report(
         );
         findings.write(&mut extra);
     }
-    let mut notices = std::collections::BTreeSet::new();
+    let mut notices = std::collections::HashSet::new();
     for entry in app.report.iter().chain(&app.report_latent) {
         if !seen.contains(entry) && notices.insert(entry) {
-            let _ = writeln!(extra, "  [Session] {entry}");
+            let _ = writeln!(extra, "  [Session] {}", app.report_line(entry));
         }
     }
+    if app.report_omitted > 0 {
+        let _ = writeln!(
+            extra,
+            "  [Session] {} older entries dropped",
+            app.report_omitted
+        );
+    }
+    let _ = writeln!(extra, "{NOT_RECORDED}");
     let _ = writeln!(extra, "\nLibrary scan ({} folders):", app.folders.len());
     if app.folders.is_empty() {
         let _ = writeln!(extra, "  No library folder: none added and none found.");
@@ -699,7 +747,8 @@ pub(crate) fn format_diagnostics_report(
         }
     }
     if !app.scan_issues.is_empty() {
-        let _ = writeln!(extra, "  Could not read ({}):", app.scan_issues.len());
+        let total = app.scan_issues.len() + app.scan_issues_omitted;
+        let _ = writeln!(extra, "  Could not read ({total}):");
         for issue in &app.scan_issues {
             let _ = writeln!(extra, "    - {issue}");
         }
@@ -909,6 +958,117 @@ mod tests {
             !report.contains("/mnt/hdd") && report.contains("Folder 4: 5 libraries found"),
             "scan statuses must survive without local paths:\n{report}"
         );
+    }
+
+    /// Both performance views count, hidden or not, under their source slots
+    /// (slot 1 does not compile), and what is not listed is counted.
+    #[cfg(feature = "compat")]
+    #[test]
+    fn interface_gaps_cover_every_view_by_source_slot() {
+        use kontra_host::rack::{Rack, Store, StoreConfig, ir};
+        const KNOBS: usize = 40;
+        let page = {
+            let mut text = String::from("on init\nmake_perfview\ndeclare ui_knob $host (0,1,1)\n");
+            for n in 0..KNOBS {
+                text += &format!(
+                    "declare ui_knob $k{n} (0,1,1)\nset_control_par(get_ui_id($k{n}), $CONTROL_PAR_PARENT_PANEL, get_ui_id($host))\n"
+                );
+            }
+            text + "end on"
+        };
+        let script = |slot, source: &str| ir::Script {
+            name: format!("S{slot}"),
+            slot,
+            dialect: ir::Dialect::Ksp,
+            source: source.into(),
+            saved: Vec::new(),
+            data: Vec::new(),
+            links: Vec::new(),
+            container: None,
+            player: false,
+            midi_channel: None,
+        };
+        let inst = ir::Instrument {
+            scripts: vec![
+                script(0, "on init\ncall not_declared\nend on"),
+                script(1, &page),
+                script(2, &page),
+            ],
+            ..ir::Instrument::DEFAULT
+        };
+        let store = Store::new(StoreConfig::DEFAULT).unwrap();
+        let (mut rack, _audio) = Rack::new(48_000, store, 64);
+        rack.load_ir(0, inst, None).unwrap();
+        let mut part = Part::default();
+        populate_part_health(&rack, 0, &mut part);
+        let gaps = part.health_summary.unwrap().unsupported_ui;
+        let in_slot = |n| {
+            gaps.iter()
+                .filter(|g| g.contains(&format!(" slot {n} ")))
+                .count()
+        };
+        assert_eq!((in_slot(1), in_slot(2)), (0, KNOBS), "{gaps:?}");
+        assert_eq!(in_slot(3), UI_GAPS - KNOBS, "{gaps:?}");
+        let more = 2 * KNOBS - UI_GAPS;
+        assert_eq!(
+            gaps.last().unwrap(),
+            &format!("{more} additional UI items omitted")
+        );
+    }
+
+    #[test]
+    fn missing_artwork_is_listed_until_the_failure_list_is_full() {
+        use kontra_ui_model::{AssetRef, ImageMeta, Interface};
+        let report = |images: usize| {
+            let mut pictures = kontra_ui::Pictures::new(Box::new(|_| None));
+            for n in 0..images {
+                pictures.frame(
+                    AssetRef(n),
+                    &format!("gone_{n}.png"),
+                    ImageMeta::default(),
+                    0,
+                    1.0,
+                );
+            }
+            while pictures.pending() > 0 {
+                pictures.poll();
+                std::thread::yield_now();
+            }
+            let app = App {
+                parts: vec![Part {
+                    name: "Keys".into(),
+                    face: Some(kontra_ui::app::Face {
+                        tree: Interface::default(),
+                        pictures,
+                        gesture: Default::default(),
+                        meters: Default::default(),
+                    }),
+                    ..Part::default()
+                }],
+                ..App::default()
+            };
+            format_diagnostics_report(&app, None, None)
+        };
+        let one = report(1);
+        assert!(one.contains("[1] [Artwork] gone_0.png: "), "{one}");
+        assert!(!one.contains("failure list is full"), "{one}");
+        assert!(report(kontra_ui::pictures::MAX_FAILURES + 1).contains("failure list is full"));
+    }
+
+    #[test]
+    fn a_crashed_load_is_exported_without_its_folder() {
+        let app = App {
+            report: vec![
+                "/mnt/Private Drive/Lib/Boom.nki: KONTRA stopped while loading this 2 hours ago (crash or forced quit)".into(),
+            ],
+            ..App::default()
+        };
+        let txt = format_diagnostics_report(&app, None, None);
+        assert!(
+            txt.contains("<path>/Boom.nki: KONTRA stopped while loading this 2 hours ago"),
+            "{txt}"
+        );
+        assert!(!txt.contains("Private Drive"), "{txt}");
     }
 
     #[test]

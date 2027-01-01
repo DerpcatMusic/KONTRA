@@ -79,6 +79,10 @@ impl BeatMachineSpec {
             out_rate: out_rate.max(8_000),
         }
     }
+    /// Slice `i`, or an empty one at beat 0 past the last.
+    fn slice(&self, i: usize) -> BeatSlice {
+        self.slices.get(i).copied().unwrap_or_default()
+    }
 }
 #[inline]
 fn grain_frames(ms: f32, lo: f32, hi: f32, rate: u32, min_f: f64) -> f64 {
@@ -379,9 +383,7 @@ fn read_source_bandlimited(
     stride: f64,
     out: &mut [[f32; 2]],
 ) -> u32 {
-    let bank = (stride.abs() > 1.0 + 1e-6)
-        .then(|| crate::resample::SincBank::of(stride.abs()))
-        .flatten();
+    let bank = crate::resample::SincBank::above_unity(stride.abs());
     read_source_with_bank(ctx, pos, stride, bank, None, out)
 }
 
@@ -392,9 +394,7 @@ fn read_source_bandlimited_looped(
     lp: LoopState,
     out: &mut [[f32; 2]],
 ) -> u32 {
-    let bank = (stride.abs() > 1.0 + 1e-6)
-        .then(|| crate::resample::SincBank::of(stride.abs()))
-        .flatten();
+    let bank = crate::resample::SincBank::above_unity(stride.abs());
     if out.is_empty() || stride <= 0.0 {
         return read_source_with_bank(ctx, pos, stride, bank, None, out);
     }
@@ -566,15 +566,9 @@ impl BeatMachineState {
         if count == 0 {
             return 0.0;
         }
-        let last = self.spec.slices.get(count - 1).copied().unwrap_or_default();
+        let last = self.spec.slice(count - 1);
         let step_beats = if count >= 2 {
-            (last.beat_offset
-                - self
-                    .spec
-                    .slices
-                    .get(count - 2)
-                    .map_or(0.0, |s| s.beat_offset))
-            .max(0.25)
+            (last.beat_offset - self.spec.slice(count - 2).beat_offset).max(0.25)
         } else {
             let bpm = self.spec.tempo_bpm.clamp(10.0, 960.0);
             ((last.end_frame.saturating_sub(last.start_frame) as f64 / sr) * (bpm / 60.0)).max(0.25)
@@ -600,12 +594,7 @@ impl BeatMachineState {
                 (self.beat_pos, self.next_slice) = (self.beat_pos - loop_end, 0);
             }
             while self.next_slice < self.spec.slice_count
-                && self.beat_pos
-                    >= self
-                        .spec
-                        .slices
-                        .get(self.next_slice)
-                        .map_or(0.0, |s| s.beat_offset.max(0.0))
+                && self.beat_pos >= self.spec.slice(self.next_slice).beat_offset.max(0.0)
             {
                 if let Some(cur_s) = self.active_slice.and_then(|c| self.spec.slices.get(c)) {
                     (self.prev_pos, self.prev_end, self.xfade_left) =
@@ -709,15 +698,6 @@ impl TimeMachineProState {
         }
     }
 
-    fn reset_in_place(&mut self, spec: TimeMachineProSpec) {
-        (self.spec, self.hq, self.read_pos, self.loop_state) =
-            (spec, true, 0.0, LoopState::default());
-        (self.started, self.tail_drained, self.done) = (false, false, false);
-        (self.ola_read, self.ready) = (0, 0);
-        self.prev_ana_phase.as_flattened_mut().fill(0.0);
-        self.synth_phase.as_flattened_mut().fill(0.0);
-        self.ola.fill([0.0; 2]);
-    }
     #[inline]
     fn wrap_loop(&mut self, loops: &[Loop], released: bool) {
         self.loop_state
@@ -1444,10 +1424,9 @@ impl SourceModeEngine {
                     ..Default::default()
                 });
             }
-            Some(S::TimeMachinePro(s)) => match &mut self.inner {
-                M::TimeMachinePro(st) => st.reset_in_place(*s),
-                _ => self.inner = M::TimeMachinePro(TimeMachineProState::new(*s)),
-            },
+            Some(S::TimeMachinePro(s)) => {
+                self.inner = M::TimeMachinePro(TimeMachineProState::new(*s));
+            }
             Some(S::ToneMachine(s)) => {
                 self.inner = M::ToneMachine(ToneMachineState {
                     spec: *s,
@@ -1588,18 +1567,12 @@ impl SourceModeEngine {
                     st.done = true;
                 } else if let Some(sel) = st.spec.selected_slice {
                     st.active_pos += delta_pos;
-                    st.done |= st.active_pos
-                        >= st.spec.slices.get(sel).map_or(0.0, |s| s.end_frame as f64);
+                    st.done |= st.active_pos >= st.spec.slice(sel).end_frame as f64;
                 } else if active_loop_entry(loops, released).is_none() {
                     let sr = f64::from(st.spec.out_rate).max(1.0);
                     let bps = st.spec.tempo_bpm.clamp(10.0, 960.0) / (60.0 * sr);
                     st.beat_pos += n * bps;
-                    let last = st
-                        .spec
-                        .slices
-                        .get(st.spec.slice_count - 1)
-                        .copied()
-                        .unwrap_or_default();
+                    let last = st.spec.slice(st.spec.slice_count - 1);
                     let last_end = last.beat_offset.max(0.0)
                         + last.end_frame.saturating_sub(last.start_frame) as f64 * bps;
                     st.done |= st.beat_pos >= st.loop_end_beats(sr).max(last_end);

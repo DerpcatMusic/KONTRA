@@ -323,7 +323,8 @@ pub(super) fn view(
                         ui.request_frame();
                     }
                     let pair: [view::Shown; 2] = shown.first().copied().unwrap_or_default();
-                    return ample::view(
+                    let sent = out.len();
+                    let el = ample::view(
                         ui,
                         &t,
                         &p.name,
@@ -333,8 +334,12 @@ pub(super) fn view(
                         &pair,
                         single,
                         out,
-                    )
-                    .w(Len::Pct(100.));
+                    );
+                    // It moves the controls behind its actions as it sends them.
+                    if out.len() != sent {
+                        face.gesture.note_tree_change(false);
+                    }
+                    return el.w(Len::Pct(100.));
                 }
                 return ample::view_original(ui, face, &p.level, n, room, single, v, out);
             }
@@ -464,7 +469,7 @@ pub(super) fn view(
             }
             if !edits.is_empty() {
                 input::apply(&mut face.tree, &edits);
-                face.gesture.note_tree_change(false);
+                face.gesture.note_edits(&edits);
             }
             let now_s = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -491,6 +496,7 @@ pub(super) fn view(
                 look,
                 flashed,
             );
+            let sent = out.len();
             let (dock, drum_menu) = match drum.selected(&face.tree, &drums) {
                 Some(m) => {
                     let mut bench = DrumBench {
@@ -506,6 +512,10 @@ pub(super) fn view(
                 }
                 None => (None, None),
             };
+            // The bench moves the controls behind its actions as it sends them.
+            if out.len() != sent {
+                face.gesture.note_tree_change(false);
+            }
             *ui.local::<DrumState>(state_id.as_str()) = drum;
             let learn_popup = build_cc_learn_menu(
                 ui,
@@ -1599,6 +1609,62 @@ mod tests {
             ui2.is_animating(),
             "face with a visible LevelMeter must request frames while meter decays"
         );
+    }
+
+    /// The KONTRA look of an Ample part edits the same controls, so the
+    /// Original look must hear of it before it is shown again.
+    #[test]
+    fn a_click_in_the_ample_kontra_look_is_noted() {
+        use super::super::{Face, Part, View};
+        use kontra_ui_model::{Interface, Kind, Page, PageRef, Presentation, Rect, Value, Widget};
+        use morf::prelude::{Input, stack};
+
+        let mut tree = Interface::default();
+        tree.pages.push(Page::default());
+        let button = Kind::Button { momentary: false };
+        for (name, kind) in [
+            ("ample_fretboard", Kind::Canvas(Vec::new())),
+            ("ample_play_mode_a", button.clone()),
+            ("ample_play_mode_b", button),
+        ] {
+            let mut w = Widget::new(name, PageRef(0), Rect::new(0, 0, 80, 30), kind);
+            w.value = Some(Value::Integer(i32::from(name.ends_with("_a"))));
+            w.binding = kontra_ui_model::Binding::Rebuild {
+                option: "mode".into(),
+                value: name.into(),
+            };
+            tree.widgets.push(w);
+        }
+        let mut part = Part {
+            look: Some(Presentation::Kontra),
+            open: true,
+            face: Some(Face {
+                tree,
+                pictures: crate::Pictures::new(Box::new(|_| None)),
+                gesture: Default::default(),
+                meters: Default::default(),
+            }),
+            ..Part::default()
+        };
+        let (mut state, mut out) = (View::default(), Vec::new());
+        let before = part.face.as_ref().map(|f| f.gesture.content_rev());
+        let mut bench = morf_kit::testing::Bench::new((1000., 700.));
+        let mut build = |ui: &mut morf::prelude::Ui| {
+            let room = (1000., 700.);
+            stack([super::view(
+                ui, &mut part, 0, room, true, &mut state, &mut out,
+            )])
+        };
+        bench.frame(Input::default(), &mut build);
+        bench.frame(Input::default(), &mut build);
+        let at = morf_kit::testing::centre(bench.rect("part-0-ample-mode-2"));
+        bench.hover(at, &mut build);
+        bench.press(at, &mut build);
+        bench.release(at, &mut build);
+        let face = part.face.as_ref().expect("the part has a face");
+        assert_eq!(face.tree.widgets[2].value, Some(Value::Integer(1)));
+        assert_eq!(out.len(), 1);
+        assert_eq!(Some(face.gesture.content_rev() - 1), before);
     }
 
     #[test]

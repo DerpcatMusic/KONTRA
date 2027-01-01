@@ -137,6 +137,50 @@ callback capacity rebuilds the part off the audio thread. That rebuild can
 end held notes. An in-place change cancels the previous slot's waits and
 keeps its bypass setting. Undo and A/B restore the associated Luau channel.
 
-Do not combine a builder and compatibility slots in one project. Version 1
-and 2 instruments keep their existing loading behavior. KSP requires a
-compatibility build.
+Version 3 map builders accept Luau performance slots. KSP needs a compatibility build and a project without a map builder. Versions 1 and 2 retain their existing loading behavior.
+
+## Build a custom control in Luau
+
+In the Script tab choose **Insert → Velocity controls · new Luau slot**, then **Compile**. This uses the first empty slot and preserves existing drafts. Turn Low or High and play a note to hear the change.
+
+To start from scratch, one line creates a labeled knob, scale and moving marker.
+
+```lua
+local depth = Kontra.knob("Depth")
+```
+
+Read `depth.value` in your note handler. The default range is 0 to 1. Set `min`, `max`, `value`, `integer` and `color` in an optional second argument. The initial value defaults to zero clamped to the range. Knobs lay themselves out four per row and size the page automatically.
+
+The [two-register velocity example](../assets/scripts/velocity.luau) uses two knobs. Each knob adjusts the next note’s velocity by up to 30 steps. Notes below middle C use Low and notes from middle C up use High.
+
+Paste the example into a Luau script slot or put `velocity.luau` beside `instrument.toml` and add this entry.
+
+```toml
+[[scripts]]
+name = "Velocity"
+dialect = "lua"
+source_path = "velocity.luau"
+```
+
+A version 3 project can use this slot alongside `builder = { entry = "instrument.luau" }`. The map builder receives zone tags. Performance controls and note callbacks live in the separate slot. Packing resolves the builder and keeps the performance script.
+
+### Draw a vector layer
+
+For full control of placement, see the [custom velocity component](../assets/scripts/custom-velocity.luau). Group standard inputs and vector layers in a function. The input handles interaction and saved values. Give the moving parts their own bounds so the renderer can reuse the rest.
+
+```lua
+local dot = Kontra.canvas({20, 16, 24, 24}, function(g, w, h)
+    g.fill_style = Kontra.rgba(73, 210, 184)
+    g.stroke_style = Kontra.rgba(255, 255, 255, 0.75)
+    g.line_width = 1
+    g:draw_circle(w / 2, h / 2, 10)
+end)
+```
+
+Create layers at the top level while the script loads. Bounds are `{x, y, width, height}` in page points. The callback receives a painter, width and height. Drawing coordinates start at the layer’s upper left. RGB channels range from 0 to 255 and optional alpha from 0 to 1.
+
+- Draw strokes with `draw_line(x1, y1, x2, y2)`. Set `dash_pattern` to a list of alternating dash and gap lengths.
+- For a path, use `move_to(x, y)`, `line_to(x, y)`, `cubic_to(ax, ay, bx, by, x, y)` and optionally `close_path()`. Finish with `draw_path()` to fill and stroke it.
+- Change `dot.x`, `dot.y`, `dot.visible` or `dot.alpha` from a control callback. The path is recorded once. Recompile to replace its geometry.
+
+Layers pass mouse input through by default. Keep one regular input control per action. The painter exposes vector commands only. Other samplers would need to implement the same Luau API to run these scripts.

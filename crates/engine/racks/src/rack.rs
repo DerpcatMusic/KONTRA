@@ -74,14 +74,34 @@ pub fn push_group_edit_slots(
     frame: &mut kontra_plan::edit::EditFrame,
     group_idx: usize,
     inserts: &[Option<ir::Effect>],
-    chains: &[crate::chain::Chain],
+    chain: Option<&crate::chain::Chain>,
+    units: &[crate::voice_rack::Unit],
 ) {
-    let group_rack = chains.iter().find_map(|c| {
+    let group_rack = chain.and_then(|c| {
         c.group
             .as_ref()
             .filter(|(owner, _)| *owner == group_idx)
             .map(|(_, r)| r)
     });
+    // The chain index is already resolved by the engine. Read only this group's
+    // eight editable slots, including filters shared with other groups.
+    if let Some(group) = frame.groups.get_mut(group_idx) {
+        for unit in units.iter().take_while(|u| u.insert < 8) {
+            group.voice_inserts |= 1 << unit.insert;
+        }
+        if let Some(chain) = chain {
+            for (slot, _) in chain.sections.iter().take_while(|(slot, _)| *slot < 8) {
+                group.sum_inserts |= 1 << *slot;
+            }
+        }
+        if let Some(rack) = group_rack {
+            for (slot, effect) in rack.slots.iter().take(8).enumerate() {
+                if effect.is_some() {
+                    group.sum_inserts |= 1 << slot;
+                }
+            }
+        }
+    }
     for (s, e) in inserts.iter().enumerate().take(8) {
         let (gr, bands, has_bands) =
             group_rack.map_or((0.0, [0.0; 3], false), |r| r.slot_gain_reduction(s));

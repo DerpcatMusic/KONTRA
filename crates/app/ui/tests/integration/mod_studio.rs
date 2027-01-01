@@ -142,11 +142,11 @@ fn click_id(bench: &mut Bench, app: &mut App, id: &str) -> Vec<Action> {
 }
 
 #[test]
-fn dock_displays_ten_lfos_without_crowding_and_switches_single_precision_editor() {
+fn dock_displays_sixteen_lfos_without_crowding_and_switches_single_precision_editor() {
     for size in [(1000.0, 700.0), (1280.0, 820.0)] {
         let mut bench = Bench::new(size);
         let mut app = mod_studio_app(
-            10,
+            16,
             &[
                 ("LFO 1", "Filter Cutoff", 0.45),
                 ("LFO 2", "fx:1:drive", -0.35),
@@ -158,17 +158,24 @@ fn dock_displays_ten_lfos_without_crowding_and_switches_single_precision_editor(
         let dock = bench.rect("ed-0-mod-dock-scroll");
         assert!(dock.w > 400.0 && dock.h >= 50.0, "{size:?}: {dock:?}");
 
-        // Every LFO tile exists cleanly inside the horizontal dock strip with identical height
-        // and non-overlapping x positions.
-        let mut prev_right = f32::NEG_INFINITY;
-        for i in 0..10 {
+        // Both rows must be usable without scrolling, including double-digit selectors.
+        let mut previous = Vec::<morf::Rect>::new();
+        for i in 0..16 {
             let tile = bench.rect(&format!("ed-0-mod-tile-lfo-{i}"));
             assert!(tile.w > 40.0 && tile.h > 0.0, "{size:?} LFO {i}: {tile:?}");
             assert!(
-                tile.x >= prev_right - 0.5,
-                "{size:?} LFO {i} overlaps previous tile: {tile:?} vs prev_right={prev_right}"
+                tile.x >= dock.x
+                    && tile.x + tile.w <= dock.x + dock.w + 0.5
+                    && tile.y >= dock.y
+                    && tile.y + tile.h <= dock.y + dock.h + 0.5,
+                "{tile:?} outside {dock:?}"
             );
-            prev_right = tile.x + tile.w;
+            assert!(
+                previous
+                    .iter()
+                    .all(|r| tile.x >= r.x + r.w - 0.5 || tile.y >= r.y + r.h - 0.5)
+            );
+            previous.push(tile);
         }
 
         // Only the selected modulator (LFO 1 by default) renders its full precision curve editor.
@@ -178,6 +185,11 @@ fn dock_displays_ten_lfos_without_crowding_and_switches_single_precision_editor(
             "{size:?} precision LFO 1 curve: {lfo0_curve:?}"
         );
         assert!(bench.ui.rect("ed-0-mod-lfo-3-curve").is_none());
+
+        let _ = click_id(&mut bench, &mut app, "ed-0-mod-tile-lfo-15");
+        settle(&mut bench, &mut app);
+        assert!(bench.ui.rect("ed-0-mod-lfo-15-curve").is_some());
+        assert!(bench.ui.rect("ed-0-mod-lfo-0-curve").is_none());
 
         // Clicking LFO 4 switches the single precision editor to LFO 4.
         let _ = click_id(&mut bench, &mut app, "ed-0-mod-tile-lfo-3");
@@ -220,12 +232,15 @@ fn dock_displays_ten_lfos_without_crowding_and_switches_single_precision_editor(
         if let Ok(dir) = std::env::var("KONTRA_W12_3_SHOTS") {
             let tag = format!("{}x{}", size.0 as u32, size.1 as u32);
             save_shot(&mut bench, &dir, &format!("w12-3-amp-env-{tag}.png"));
-            // Also capture LFO 1 selected with 10 LFOs visible in the dock.
+            // Also capture LFO 1 selected with 16 LFOs visible in the dock.
             bench.ui.set_scroll_x("ed-0-mod-dock-scroll", 0.0);
             settle(&mut bench, &mut app);
             let _ = click_id(&mut bench, &mut app, "ed-0-mod-tile-lfo-0");
             settle(&mut bench, &mut app);
-            save_shot(&mut bench, &dir, &format!("w12-3-10lfos-{tag}.png"));
+            save_shot(&mut bench, &dir, &format!("w12-3-16lfos-{tag}.png"));
+            let _ = click_id(&mut bench, &mut app, "ed-0-mod-lfo-0-wave");
+            settle(&mut bench, &mut app);
+            save_shot(&mut bench, &dir, &format!("shapes-{tag}.png"));
         }
     }
 }

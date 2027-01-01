@@ -89,6 +89,10 @@ pub struct Script {
     /// file by the control's value alone:
     /// `set_control_par_str(get_ui_id($name), $CONTROL_PAR_PICTURE, "label_" & $menu)`.
     pub picks: Vec<(u32, u32)>,
+    /// Variables `load_array_str` fills in `on init` that are not persistent:
+    /// their file is their only source, so [`Script::restore`] leaves out
+    /// values an older save holds for them.
+    pub file_arrays: Vec<u32>,
 }
 
 impl Script {

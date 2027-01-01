@@ -97,6 +97,10 @@ pub trait Machine: Send {
     fn widget(&self, _n: u32) -> Option<WidgetLook> {
         None
     }
+    /// Widget value to persist before any temporary modulation.
+    fn widget_saved_value(&self, n: u32) -> Option<f64> {
+        self.widget(n).map(|w| w.value)
+    }
     /// Copy widget `n`'s array cells into preallocated storage.
     fn widget_cells(&self, _n: u32, _out: &mut [f64]) -> bool {
         false

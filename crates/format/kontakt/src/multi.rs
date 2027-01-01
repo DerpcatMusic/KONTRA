@@ -174,7 +174,7 @@ pub(crate) fn from_chunks(
         Root::Container(_) => Vec::new(),
     };
     let meta = match &root {
-        Root::Bank(bank) => bank_metadata(bank),
+        Root::Bank(bank) => bank_metadata(bank, &mut notes),
         Root::Container(_) => BankMetadata::default(),
     };
     let (slots, failed) =
@@ -201,7 +201,7 @@ struct BankMetadata {
     session_state: Option<Vec<u8>>,
 }
 
-fn bank_metadata(bank: &Bank) -> BankMetadata {
+fn bank_metadata(bank: &Bank, notes: &mut kontra_format::Notes) -> BankMetadata {
     let master = bank
         .params()
         .map(|p| BankMaster {
@@ -227,6 +227,7 @@ fn bank_metadata(bank: &Bank) -> BankMetadata {
                                 crate::effects::translate_chunk(
                                     c,
                                     &format!("multi output {} slot {i}", p.name),
+                                    notes,
                                 )
                             })
                             .collect();

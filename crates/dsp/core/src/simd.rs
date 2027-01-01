@@ -155,6 +155,8 @@ pub fn mix_env_matrix_stereo(
 
 /// Applies envelope-modulated 2×2 matrix gain to a stereo chunk (SIMD when
 /// the gain is stationary and tracing is off, scalar at quiet tail boundaries).
+/// Returns the frames written, whether the tail ended the voice, and the peak,
+/// which is only metered with `allow_simd` off.
 #[inline]
 pub fn mix_env_chunk<const PRE_AMP: bool>(
     dst: &mut [[f32; 2]],
@@ -215,23 +217,10 @@ pub fn mix_env_chunk<const PRE_AMP: bool>(
                 .zip(target.as_flattened())
                 .all(|(&g, &t)| (g + (t - g) * coef).to_bits() == g.to_bits());
         if stationary {
-            let [[ll, lr], [rl, rr]] = *gain;
-            let ceiling = (ll.abs() + lr.abs()).max(rl.abs() + rr.abs());
-            let quiet = lv[..n].iter().fold(false, |any, &e| {
-                any | ((e * scale).abs() * ceiling < tail_silence)
-            });
-            if !quiet {
+            let limits = [scale, tail_silence];
+            if vectorize(LoudRelease(&mut dst[..n], &s[..n], &lv[..n], *gain, limits)) {
                 *silent_tail = 0;
-                // Preserve the scalar multiplication order, including scale.
-                for ((d, &[sl, sr]), &e) in dst[..n].iter_mut().zip(&s[..n]).zip(&lv[..n]) {
-                    let level = e * scale;
-                    let (l, r) = (sl * level, sr * level);
-                    let (left, right) = (ll * l + lr * r, rl * l + rr * r);
-                    d[0] += left;
-                    d[1] += right;
-                    peak = peak.max(left.abs().max(right.abs()));
-                }
-                return (n, false, peak);
+                return (n, false, 0.0);
             }
         }
     }
@@ -322,6 +311,37 @@ pub fn mix_env_chunk<const PRE_AMP: bool>(
         }
     }
     (written, false, peak)
+}
+
+/// Mixes a release whose gain stands still, unless the gain ceiling of any
+/// frame is under the silence threshold: then it mixes nothing and returns
+/// false. Keeps the scalar multiplication order, so every tier is bit-identical.
+/// Fields: output, source, levels, gain and `[scale, silence]`.
+struct LoudRelease<'a>(
+    &'a mut [[f32; 2]],
+    &'a [[f32; 2]],
+    &'a [f32],
+    [[f32; 2]; 2],
+    [f32; 2],
+);
+
+impl Vectorize for LoudRelease<'_> {
+    type Output = bool;
+    #[inline(always)]
+    fn run(self) -> bool {
+        let Self(dst, src, lv, [[ll, lr], [rl, rr]], [scale, silence]) = self;
+        let ceiling = (ll.abs() + lr.abs()).max(rl.abs() + rr.abs());
+        let quiet = |any, &e: &f32| any | ((e * scale).abs() * ceiling < silence);
+        if lv.iter().fold(false, quiet) {
+            return false;
+        }
+        for ((d, &[sl, sr]), &e) in dst.iter_mut().zip(src).zip(lv) {
+            let (l, r) = (sl * (e * scale), sr * (e * scale));
+            d[0] += ll * l + lr * r;
+            d[1] += rl * l + rr * r;
+        }
+        true
+    }
 }
 
 #[inline(always)]
@@ -1498,7 +1518,7 @@ mod tests {
                     let render = |simd, check_tail, mut tail| {
                         let mut out = [[0.03, -0.07]; 64];
                         let mut matrix = gain;
-                        let stats = mix_env_chunk::<false>(
+                        let (frames, stop, _) = mix_env_chunk::<false>(
                             &mut out,
                             Some(&src),
                             &levels[..len],
@@ -1507,7 +1527,9 @@ mod tests {
                             (0.01, 0.87, gain == target, simd),
                             (&mut tail, check_tail, 1e-6, 512),
                         );
-                        (out, matrix, tail, stats)
+                        // Only the traced (scalar) paths meter their peak.
+                        let bits = out.map(|frame| frame.map(f32::to_bits));
+                        (bits, matrix, tail, (frames, stop))
                     };
                     for tail in [0, 447, 448, 510, 512] {
                         assert_eq!(render(true, true, tail), render(false, true, tail));
@@ -1519,16 +1541,18 @@ mod tests {
                         assert_eq!(render(true, false, 510), render(false, false, 510));
                     } else {
                         // The existing stationary path folds scale into the matrix,
-                        // allows reassociation and deliberately omits peak metering.
+                        // and allows reassociation.
                         let (samples, matrix, tail, stats) = render(true, false, 510);
-                        assert_eq!((matrix, tail, stats), (gain, 0, (64, false, 0.0)));
+                        assert_eq!((matrix, tail, stats), (gain, 0, (64, false)));
                         for (i, frame) in samples.iter().enumerate() {
                             for ch in 0..2 {
                                 let [l, r] = gain[ch].map(f64::from);
                                 let [a, b] = src[i].map(f64::from);
                                 let expected = [0.03, -0.07][ch]
                                     + (l * a + r * b) * f64::from(levels[i]) * 0.87;
-                                assert!((f64::from(frame[ch]) - expected).abs() < 1e-7);
+                                assert!(
+                                    (f64::from(f32::from_bits(frame[ch])) - expected).abs() < 1e-7
+                                );
                             }
                         }
                     }

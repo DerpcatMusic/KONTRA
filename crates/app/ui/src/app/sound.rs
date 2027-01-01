@@ -281,17 +281,6 @@ fn format_sustain_db(db: f64) -> String {
     }
 }
 
-fn format_pan(pan: f64) -> String {
-    let pct = (pan * 100.0).round() as i32;
-    if pct.abs() <= 1 {
-        "C".to_owned()
-    } else if pct < 0 {
-        format!("L{}", -pct)
-    } else {
-        format!("R{pct}")
-    }
-}
-
 impl Param {
     fn slot(self, s: &mut Sound) -> Option<&mut f64> {
         let e = s.envelope.as_mut();
@@ -1679,7 +1668,7 @@ fn filter_and_amp_column(
         }
     }
 
-    // Amp: Volume (`ParamKind::Level`), Pan (`ParamKind::Bar`), Tune (`ParamKind::Box`)
+    // Amp: Volume (`ParamKind::Level`), Pan (`ParamKind::Bar`), Tune (`ParamKind::Bar`)
     let group_mix = p
         .editor
         .as_ref()
@@ -1709,25 +1698,14 @@ fn filter_and_amp_column(
         ui,
         t,
         ParamKind::Bar,
-        &mut ScalarValue::new(format!("part-{n}-play-pan"), &mut pan, -1.0..=1.0)
-            .label("Pan")
-            .default(0.0)
-            .bipolar(true)
-            .format(format_pan)
-            .no_parse()
-            .widest_text("L100"),
+        &mut ui::pan_value(format!("part-{n}-play-pan"), &mut pan),
         None,
     );
     let tune_r = ui::param(
         ui,
         t,
-        ParamKind::Box,
-        &mut ScalarValue::new(format!("part-{n}-play-tune"), &mut tune, -24.0..=24.0)
-            .label("Tune")
-            .default(0.0)
-            .unit(" st")
-            .format(|v| format!("{v:+.1} st"))
-            .widest_text("-24.0 st"),
+        ParamKind::Bar,
+        &mut ui::tune_value(format!("part-{n}-play-tune"), &mut tune),
         None,
     );
 

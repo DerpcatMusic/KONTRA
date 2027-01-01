@@ -1082,45 +1082,79 @@ mod rack {
         assert!(saved.contains(&"$status 0".to_owned()), "{saved:?}");
         assert!(!at.exists(), "nothing written next to the path");
     }
-    /// KSP manual (`load_array`): an array loaded in `on init` is implicitly
-    /// persistent, so it saves; a text array saves each value on a line ended
-    /// by a newline, as Kontakt writes it.
+    /// What an array loaded in `on init` holds after a save and a reload, its
+    /// files changed in between (KSP manual, `load_array`, `load_array_str`,
+    /// `read_persistent_var`): `load_array` makes its array persistent, so the
+    /// saved values win unless `read_persistent_var` came before the load;
+    /// `load_array_str` does not, so the file wins, even over a copy an older
+    /// KONTRA saved. A text array saves each value on a line ended by a newline.
     #[test]
-    fn an_array_loaded_in_init_saves_one_ended_line_per_value() {
+    fn arrays_loaded_in_init_reload_from_the_save_or_their_file() {
         use kontra_engine::ir;
         let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
-        std::fs::write(dir.join("init_names.nka"), "!names\nfirst\nsecond\n").unwrap();
         let source = format!(
             "on init
             declare !names[2]
+            declare %plain[2]
+            declare %shipped[2]
+            declare %fresh[2]
+            declare @seen
             declare $n
-            $n := load_array_str(!names, \"{}/init_names.nka\")
+            make_persistent(@seen)
+            make_persistent(!names)
+            $n := load_array_str(!names, \"{0}/reload_names.nka\")
+            $n := load_array_str(%plain, \"{0}/reload_plain.nka\")
+            $n := load_array(%shipped, 2)
+            read_persistent_var(%fresh)
+            $n := load_array(%fresh, 2)
+        end on
+        on persistence_changed
+            @seen := !names[0] & \" \" & !names[1] & \" \" & %plain[0] & \" \" & %plain[1]
+            @seen := @seen & \" \" & %shipped[0] & \" \" & %shipped[1]
+            @seen := @seen & \" \" & %fresh[0] & \" \" & %fresh[1]
         end on",
             dir.display()
         );
-        let instrument = ir::Instrument {
-            scripts: vec![ir::Script {
-                name: "s".into(),
-                slot: 0,
-                dialect: ir::Dialect::Ksp,
-                source,
-                saved: Vec::new(),
-                data: Vec::new(),
-                links: Vec::new(),
-                container: None,
-                player: false,
-                midi_channel: None,
-            }],
-            ..ir::Instrument::DEFAULT
+        let load = |names: &str, plain: &str, shipped: &str, fresh: &str, saved: Vec<String>| {
+            std::fs::write(dir.join("reload_names.nka"), format!("!names\n{names}\n")).unwrap();
+            std::fs::write(dir.join("reload_plain.nka"), format!("%plain\n{plain}\n")).unwrap();
+            let data = |name: &str, values: &str| {
+                let file = format!("%{name}\n{values}\n");
+                (name.to_owned(), file.into_bytes())
+            };
+            let instrument = ir::Instrument {
+                scripts: vec![ir::Script {
+                    name: "s".into(),
+                    slot: 0,
+                    dialect: ir::Dialect::Ksp,
+                    source: source.clone(),
+                    saved,
+                    data: vec![data("shipped", shipped), data("fresh", fresh)],
+                    links: Vec::new(),
+                    container: None,
+                    player: false,
+                    midi_channel: None,
+                }],
+                ..ir::Instrument::DEFAULT
+            };
+            let (mut rack, mut audio) = rack();
+            rack.load_ir(0, instrument, None).unwrap();
+            audio.process(BLOCK, &[]);
+            saved_now(&mut rack, &mut audio)
         };
-        let (mut rack, mut audio) = rack();
-        rack.load_ir(0, instrument, None).unwrap();
-        audio.process(BLOCK, &[]);
-        let saved = saved_now(&mut rack, &mut audio);
-        assert!(
-            saved.contains(&"!names first\nsecond\n".to_owned()),
-            "{saved:?}"
-        );
+        let has = |saved: &[String], entry: &str| {
+            assert!(saved.iter().any(|s| s == entry), "{entry:?} in {saved:?}");
+        };
+
+        let mut saved = load("first\nsecond", "3\n4", "5\n6", "7\n8", Vec::new());
+        has(&saved, "@seen first second 3 4 5 6 7 8");
+        has(&saved, "!names first\nsecond\n");
+        has(&saved, "%shipped 5 6");
+        assert!(saved.iter().all(|s| !s.starts_with("%plain ")), "{saved:?}");
+
+        saved.push("%plain 1 2".into());
+        let saved = load("new\nnewer", "30\n40", "50\n60", "70\n80", saved);
+        has(&saved, "@seen first second 30 40 5 6 70 80");
     }
 
     /// A callback's `set_zone_par` calls reach the control side as one batch,

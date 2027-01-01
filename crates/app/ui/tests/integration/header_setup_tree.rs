@@ -326,11 +326,12 @@ fn seventeen_bus_rows_edit_each_bus_on_its_own() {
 fn the_selected_bus_opens_under_its_row_and_its_output_is_a_list() {
     let mut snap = snapshot::sample_snapshot();
     snap.buses = buses();
-    snap.buses[5].sends = vec![(0, "Hall".into(), -12.0)];
+    snap.buses[5].sends = vec![(0, 1, "Hall".into(), -12.0)];
     let mut effect = snap.effects[0].clone();
     effect.rack = EditorRack::Bus(5);
     snap.effects.push(effect);
     let mut app = editor(snap, EditScope::Bus { part: 0, bus: 0 });
+    app.parts[0].mixer.stems = 16;
     let mut bench = Bench::new((1280.0, 1000.0));
     rest(&mut bench, &mut app);
     assert!(bench.ui.rect("ed-0-fxc-insp-fx-0").is_none());

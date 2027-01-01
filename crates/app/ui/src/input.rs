@@ -152,6 +152,33 @@ impl Gesture {
         }
     }
 
+    /// Like [`Self::note_tree_change`] without a structural edit, naming every
+    /// widget that changed so the next frame looks at no other.
+    pub fn note_widgets_changed(&mut self, widgets: impl IntoIterator<Item = usize>) {
+        let from = self.cache.content_rev;
+        self.note_tree_change(false);
+        if let Some(index) = &self.cache.index {
+            index.note_touched(
+                from,
+                self.cache.content_rev,
+                widgets.into_iter().map(WidgetRef),
+            );
+        }
+    }
+
+    /// Records that `edits` were [`apply`]'d to the tree.
+    pub fn note_edits(&mut self, edits: &[Edit]) {
+        // A radio note also lets its neighbours go.
+        if edits
+            .iter()
+            .any(|e| matches!(e.to, Set::Note { on: true, .. }))
+        {
+            self.note_tree_change(false);
+        } else {
+            self.note_widgets_changed(edits.iter().map(|e| e.widget.0));
+        }
+    }
+
     /// Current monotonic content revision of the face's [`Interface`].
     #[must_use]
     pub fn content_rev(&self) -> u64 {
@@ -2570,5 +2597,80 @@ mod tests {
         assert_eq!(direct_edits.len(), 1);
         assert_eq!(direct_edits[0].widget, sb_ref);
         assert_eq!(direct_edits[0].to, Set::Value(475_000.0));
+    }
+
+    /// Notes from the page say what changed: one control for a value, every
+    /// radio button for a note that lets its neighbours go.
+    #[test]
+    fn edits_redraw_every_control_they_change_and_no_other() {
+        let mut tree = Interface {
+            stock_skin: model::StockSkin::Classic,
+            ..Default::default()
+        };
+        tree.pages.push(model::Page {
+            size: model::Size {
+                width: 300.,
+                height: 300.,
+            },
+            ..Default::default()
+        });
+        for i in 0..6 {
+            let at = model::Rect::new(10, 10 + i * 40, 80, 30);
+            let kind = Kind::Button { momentary: false };
+            let mut w = model::Widget::new(format!("b{i}"), PageRef(0), at, kind);
+            w.text = format!("b{i}");
+            w.value = Some(model::Value::Integer(i32::from(i == 0)));
+            if i < 3 {
+                w.binding = model::Binding::Note {
+                    key: 60 + i as u8,
+                    velocity: model::VelocityFrom::Center,
+                };
+            }
+            tree.widgets.push(w);
+        }
+        let (mut ui, mut g) = (crate::ui(), Gesture::default());
+        let mut pics = crate::Pictures::new(Box::new(|_| None));
+        let mut frame = |tree: &Interface, g: &mut Gesture| {
+            let index = g.sync_index(0, tree, PageRef(0));
+            ui.begin_frame(Input::default(), Size::new(300., 300.), 1. / 60.);
+            let (page, built) = kontra_ui_view::page_as_flashed_exact_indexed(
+                &mut ui,
+                0,
+                tree,
+                &index,
+                g.content_rev(),
+                &mut pics,
+                (1., &[]),
+                model::Presentation::Original,
+                None,
+            );
+            let _ = ui.end_frame(page);
+            built
+        };
+        assert_eq!(frame(&tree, &mut g), 6);
+        let edit = |n, to| Edit {
+            widget: WidgetRef(n),
+            to,
+            keys: Default::default(),
+        };
+        for (edits, built) in [
+            (vec![edit(4, Set::Value(1.))], 1),
+            (
+                vec![edit(
+                    1,
+                    Set::Note {
+                        key: 61,
+                        velocity: 100,
+                        on: true,
+                    },
+                )],
+                2,
+            ),
+        ] {
+            apply(&mut tree, &edits);
+            g.note_edits(&edits);
+            assert_eq!(frame(&tree, &mut g), built, "{edits:?}");
+            assert_eq!(frame(&tree, &mut g), 0);
+        }
     }
 }

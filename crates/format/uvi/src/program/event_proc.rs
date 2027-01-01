@@ -158,10 +158,12 @@ fn micro_tuner<L: Library>(tr: &mut Translator<'_, '_, L>, proc: Node) {
     let table = scl_table(&cents, 60);
     if let Some(layer) = proc.ancestors().find(|n| n.has_tag_name("Layer")) {
         for kg in layer.descendants().filter(|n| n.has_tag_name("Keygroup")) {
-            if let Some(&g_idx) = tr.made.get(&kg.id())
-                && let Some(g) = tr.out.groups.get_mut(g_idx)
+            if let Some(range) = tr.made.get(&kg.id())
+                && let Some(groups) = tr.out.groups.get_mut(range.clone())
             {
-                apply_tuning_to_group(g, &table);
+                for group in groups {
+                    apply_tuning_to_group(group, &table);
+                }
             }
         }
         return;

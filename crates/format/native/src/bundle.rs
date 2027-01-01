@@ -542,16 +542,9 @@ pub fn pack_bundle(
     manifest.version = crate::schema::DATA_VERSION;
     let effective_ui = ui.cloned().or_else(|| manifest.ui.take());
 
-    // Materialize any external script sources into manifest so the bundle is self-contained.
+    crate::folder::read_scripts(&mut manifest, base_dir)?;
     for script in &mut manifest.scripts {
-        if script.source.is_empty()
-            && let Some(rel) = script.source_path.as_deref()
-        {
-            let src_file = resolve_source_asset(base_dir, rel);
-            if src_file.is_file() {
-                script.source = fs::read_to_string(&src_file)?;
-            }
-        }
+        script.source_path = None;
     }
 
     // Collect every unique asset reference `(virtual_path, kind, source_path)`.

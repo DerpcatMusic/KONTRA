@@ -1581,6 +1581,27 @@ fn translate_group(
         out.held.extend(crate::source_pars::held(record, &v));
     }
     if let Some(decoded) = &decoded_source {
+        match decoded.speed_unit {
+            Some(0) => {}
+            Some(unit) => out
+                .held
+                .push((-1, ir::held_key("$ENGINE_PAR_SPEED_UNIT"), unit)),
+            None => notes.add(
+                ir::Impact::Audible,
+                "Time Machine saved speed unit",
+                format!("{}: using the saved ratio without tempo sync", v.name),
+            ),
+        }
+        if matches!(decoded.raw_mode, 2 | 5 | 8) && saved_speed < 0.05 {
+            notes.add(
+                ir::Impact::Audible,
+                "Time Machine saved speed ratio",
+                format!(
+                    "{}: saved {saved_speed}×, minimum playback speed is 0.05×",
+                    v.name
+                ),
+            );
+        }
         out.held
             .extend(crate::source_pars::encode_source_meta(decoded));
     }

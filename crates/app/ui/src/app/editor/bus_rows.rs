@@ -9,13 +9,13 @@ use kontra_protocol::edit::{
 };
 use morf::prelude::*;
 use morf_kit::container::strip_nowrap;
-use morf_kit::{ScalarValue, Tokens, Tone};
+use morf_kit::{Tokens, Tone};
 
 use super::super::Action;
-use super::fx_chain::{OUT_LABELS, bus_inserts, level};
+use super::fx_chain::{bus_inserts, level};
 use super::fx_stack::is_loaded;
 use super::tree::bus_switches;
-use super::widgets::{WorkbenchUiState, bus_color, drag_tx_id, emit_edit, format_pan};
+use super::widgets::{WorkbenchUiState, bus_color, drag_tx_id, emit_edit};
 
 /// The least a bus's name keeps.
 const NAME_W: f32 = CONTROL * 3.0;
@@ -35,6 +35,7 @@ pub(super) fn view(
     selection: &mut EditorSelection,
     state: &mut WorkbenchUiState,
     out: &mut Vec<Action>,
+    p: &super::Part,
 ) -> El {
     let id = format!("ed-{part}-bus-add");
     let add = ui::press(ui, t, id, Some(Icon::Plus), "Add bus", PressTone::Quiet);
@@ -45,7 +46,7 @@ pub(super) fn view(
     let mut rows = Vec::with_capacity(snap.buses.len());
     for bus in &snap.buses {
         let open = bus.index == picked;
-        rows.push(bus_row(ui, t, snap, part, bus, open, selection, out));
+        rows.push(bus_row(ui, t, snap, part, bus, open, selection, out, p));
         if open {
             rows.extend(bus_inserts(ui, t, snap, part, bus, selection, state, out));
             rows.extend(sends(ui, t, part, bus, out));
@@ -64,6 +65,7 @@ fn bus_row(
     open: bool,
     selection: &mut EditorSelection,
     out: &mut Vec<Action>,
+    p: &super::Part,
 ) -> El {
     let part_u8 = u8::try_from(part).unwrap_or(0);
     let row_id = format!("ed-{part}-bus-{}", bus.index);
@@ -77,12 +79,7 @@ fn bus_row(
         select(index);
     }
 
-    let mut output = usize::from(bus.output).min(OUT_LABELS.len() - 1);
-    let pick = ui::pick(ui, t, &id("out-sel"), "Output", &mut output, &OUT_LABELS);
-    if pick.changed {
-        let output = u8::try_from(output).unwrap_or(0);
-        emit_edit(out, part, 0, EditOp::SetBusOutput { bus: index, output });
-    }
+    let pick = super::signal_flow::mixer_rail::output(ui, t, &id("out-sel"), part, p, bus, out);
 
     // The column says what a value is: a word in each row would say it once per bus.
     let mut volume = f64::from(bus.volume_db);
@@ -92,14 +89,9 @@ fn bus_row(
     let vol = ui::param(ui, t, ParamKind::Level, &mut v, None);
     drop(v);
     let mut pan = f64::from(bus.pan);
-    let mut v = ScalarValue::new(id("pan"), &mut pan, -1.0..=1.0)
+    let mut v = ui::pan_value(id("pan"), &mut pan)
         .label("")
-        .description("Pan")
-        .default(0.0)
-        .bipolar(true)
-        .format(format_pan)
-        .no_parse()
-        .widest_text("L100");
+        .description("Pan");
     let pan_bar = ui::param(ui, t, ParamKind::Bar, &mut v, None);
     drop(v);
     if vol.changed || pan_bar.changed {
@@ -150,7 +142,7 @@ fn bus_row(
         .filter(|e| e.rack == rack && is_loaded(e))
         .count();
     let effects = ui::num(t, format!("{loaded} FX"), "00 FX").id(id("fx-count"));
-    let output = pick.el.w(OUTPUT_W).shrink(0);
+    let output = pick.w(OUTPUT_W).shrink(0);
     let vol = vol.el.w(LEVEL_W).shrink(0);
     let pan = pan_bar.el.w(PAN_W).shrink(0);
     // Short of room the count leaves, then the output: the right-click menu has it too.
@@ -179,7 +171,7 @@ fn sends(ui: &mut Ui, t: &Tokens, part: usize, bus: &EditorBus, out: &mut Vec<Ac
     }
     let title = ui::text(t, "Sends", TextSize::Caption, TextTone::Secondary);
     let mut rows = vec![ui::head(t, ui::Plane::Sidebar, title, row([]))];
-    for &(send, ref name, level_db) in &bus.sends {
+    for &(send, _, ref name, level_db) in &bus.sends {
         let id = format!("ed-{part}-bus-{}-send-{send}", bus.index);
         let mut now = f64::from(level_db);
         let mut v = level(id, &mut now, 6.0, -60.0).label(name.clone());

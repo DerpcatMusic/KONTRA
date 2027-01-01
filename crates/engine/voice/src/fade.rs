@@ -21,7 +21,7 @@ pub enum FadeCurve {
 }
 
 impl FadeCurve {
-    #[inline]
+    #[inline(always)]
     #[must_use]
     pub fn at(self, t: f32) -> f32 {
         use std::f32::consts::{FRAC_PI_2, PI};
@@ -137,23 +137,57 @@ impl Fade {
         self.level
     }
 
+    /// The gain `frame` frames into the ramp, along `curve`.
+    #[inline(always)]
+    fn gain_at(&self, curve: FadeCurve, frame: u32) -> f32 {
+        let t = frame as f32 * self.inv_frames;
+        if self.to >= self.from {
+            self.from + (self.to - self.from) * curve.at(t)
+        } else {
+            self.to + (self.from - self.to) * curve.at(1.0 - t)
+        }
+    }
+
     /// The gain for the next frame.
     #[inline(always)]
     pub(crate) fn next(&mut self) -> f32 {
         if self.left > 0 {
             self.left -= 1;
-            if self.left == 0 {
-                self.level = self.to;
-            } else {
-                let t = (self.frames - self.left) as f32 * self.inv_frames;
-                self.level = if self.to >= self.from {
-                    self.from + (self.to - self.from) * self.curve.at(t)
-                } else {
-                    self.to + (self.from - self.to) * self.curve.at(1.0 - t)
-                };
-            }
+            self.level = match self.left {
+                0 => self.to,
+                left => self.gain_at(self.curve, self.frames - left),
+            };
         }
         self.level
+    }
+
+    /// Multiplies `levels` by the gains [`Self::next`] would return, in turn
+    /// and bit for bit. A loop per polynomial curve, so each vectorizes.
+    pub(crate) fn scale(&mut self, levels: &mut [f32]) {
+        match self.curve {
+            FadeCurve::Linear => self.scale_along(FadeCurve::Linear, levels),
+            FadeCurve::Square => self.scale_along(FadeCurve::Square, levels),
+            FadeCurve::InverseSquare => self.scale_along(FadeCurve::InverseSquare, levels),
+            curve => self.scale_along(curve, levels),
+        }
+    }
+
+    #[inline(always)]
+    fn scale_along(&mut self, curve: FadeCurve, levels: &mut [f32]) {
+        // The ramp's last frame is exactly `to`: that one and any after step.
+        let ramp = levels.len().min(self.left.saturating_sub(1) as usize);
+        let (head, tail) = levels.split_at_mut(ramp);
+        let (fade, played) = (*self, self.frames - self.left);
+        for (i, level) in head.iter_mut().enumerate() {
+            *level *= fade.gain_at(curve, played + 1 + i as u32);
+        }
+        if ramp > 0 {
+            self.left -= ramp as u32;
+            self.level = self.gain_at(curve, self.frames - self.left);
+        }
+        for level in tail {
+            *level *= self.next();
+        }
     }
 
     /// No ramp in flight: each frame returns the same level.
@@ -187,6 +221,44 @@ mod tests {
 
     fn run(fade: &mut Fade, frames: usize) -> Vec<f32> {
         (0..frames).map(|_| fade.next()).collect()
+    }
+
+    #[test]
+    fn scaling_a_block_matches_frame_by_frame_playback() {
+        use FadeCurve::{HalfCosine, InverseSquare, Linear, QuarterSine, Square};
+        for curve in [Linear, QuarterSine, HalfCosine, Square, InverseSquare] {
+            for target in [FadeTarget::End, FadeTarget::In, FadeTarget::Hold(0.3)] {
+                for frames in [2, 63, 64, 65, 997] {
+                    for block in [1, 7, 64] {
+                        let mut fast = Fade::NONE;
+                        fast.start(target, frames, curve);
+                        let mut slow = fast;
+                        for _ in 0..frames as usize / block + 2 {
+                            let mut got: Vec<f32> =
+                                (0..block).map(|i| 0.9 - i as f32 * 0.01).collect();
+                            let want: Vec<u32> = got
+                                .iter()
+                                .map(|level| (level * slow.next()).to_bits())
+                                .collect();
+                            fast.scale(&mut got);
+                            let got: Vec<u32> = got.iter().map(|v| v.to_bits()).collect();
+                            assert_eq!(got, want, "{curve:?} {target:?} {frames} {block}");
+                            assert_eq!(fast, slow);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scaling_by_a_settled_fade_of_any_length_holds_its_level() {
+        let mut fade = Fade::NONE;
+        fade.start(FadeTarget::Hold(0.5), u32::MAX, FadeCurve::Linear);
+        (fade.left, fade.level) = (0, fade.to);
+        let mut levels = [1.0; 3];
+        fade.scale(&mut levels);
+        assert_eq!(levels, [0.5; 3]);
     }
 
     #[test]

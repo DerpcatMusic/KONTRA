@@ -3958,16 +3958,6 @@ impl Rack {
                     return false;
                 };
                 self.replace_rack_effect(part, generation, at, slot, None);
-                if let ir::RackAt::Group(g) = at {
-                    self.mutate_group_structural(part, generation, g as usize, |gr| {
-                        let before_len = gr.mods.len();
-                        gr.mods
-                            .retain(|m| mod_addr_insert(&m.route.target) != Some(slot));
-                        if gr.mods.len() != before_len {
-                            gr.refresh_mod_mask();
-                        }
-                    });
-                }
             }
             EditOp::MoveEffect { scope, from, to } => {
                 let Some(at) = scope_to_rack_at(scope) else {
@@ -4960,6 +4950,13 @@ impl Rack {
 
         if let ir::RackAt::Group(g) = at {
             let group = g as usize;
+            if effect.is_none()
+                && let Some(gr) = plan.groups.get_mut(group)
+            {
+                gr.mods
+                    .retain(|m| mod_addr_insert(&m.route.target) != Some(slot));
+                gr.refresh_mod_mask();
+            }
             let group_copy = plan.groups.get(group).cloned();
             let racks = PreparedRacks::build(&plan, rate, false, &[], &[group]);
             let plan = Arc::new(plan);
@@ -5045,6 +5042,11 @@ impl Rack {
         };
         f(g);
         let group_copy = g.clone();
+        let racks = p
+            .plan
+            .as_ref()
+            .and_then(|old| old.groups.get(group))
+            .and_then(|old| PreparedRacks::for_group_edit(old, &plan, group, self.rate));
         let plan_arc = Arc::new(plan);
         p.plan = Some(Arc::clone(&plan_arc));
         self.send(Command::SwapGroup(Box::new(GroupSwap {
@@ -5053,7 +5055,7 @@ impl Rack {
             group,
             replacement: Some(Box::new(group_copy)),
         })));
-        self.send_plan_swap(part, generation, plan_arc, Box::default(), None);
+        self.send_plan_swap(part, generation, plan_arc, Box::default(), racks);
     }
 
     fn mutate_plan_structural(&mut self, part: usize, generation: u64, f: impl FnOnce(&mut Plan)) {
@@ -5120,7 +5122,12 @@ impl Rack {
                 .enumerate()
                 .any(|(i, (a, b))| i != idx && !a.executable.ptr_eq(&b.executable));
         bindings.install(p, reinstall);
-        let plan = Arc::new(plan);
+        let mut plan = Arc::new(plan);
+        if !reinstall {
+            // A previously inert slot can now compile. Refresh its diagnostic
+            // even when the VM layout permits an in-place swap.
+            p.rebind_knob_mods(&mut plan);
+        }
         p.plan = Some(Arc::clone(&plan));
         if reinstall {
             self.reinstall_part_plan(part, plan);
@@ -5428,7 +5435,7 @@ impl Rack {
                                 .buses
                                 .get(s.bus)
                                 .map_or_else(|| format!("Send {}", si + 1), |db| db.name.clone());
-                            (si as u8, dest_name, gain_to_db(lvl))
+                            (si as u8, s.bus, dest_name, gain_to_db(lvl))
                         })
                         .collect();
                     EditorBus {
@@ -5556,6 +5563,8 @@ impl Rack {
                             g.name.clone()
                         },
                         zone_count: zone_counts.get(gi).copied().unwrap_or(0),
+                        voice_inserts: live.map_or(0, |l| l.voice_inserts),
+                        sum_inserts: live.map_or(0, |l| l.sum_inserts),
                         active_voices: live.map_or(0, |l| l.active_voices),
                         bus: live.map_or(g.bus, |l| usize::from(l.bus)),
                         source_mode: mode.to_owned(),
@@ -8716,6 +8725,45 @@ mod lane_d_tests {
             gain_db,
         };
         ir::EffectKind::Eq(bands)
+    }
+
+    #[test]
+    fn editor_reports_prepared_group_insert_scope() {
+        for (name, voice, sum) in [("Compressor", 1, 0), ("Delay", 0, 1), ("Filter", 0, 1)] {
+            let fx = crate::kinds::unit(name, ir::RackAt::Group(0)).expect("effect available");
+            let (mut rack, mut audio) = build_rack(name, 440.0, Some(fx));
+            pump(&mut rack, &mut audio, 3);
+            let snap = rack.editor_snapshot(0).expect("live snapshot");
+            let group = &snap.groups[0];
+            assert_eq!(
+                (group.voice_inserts, group.sum_inserts & 1),
+                (voice, sum),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn filter_route_rebuilds_voice_scope_and_undo_restores_shared_filter() {
+        let fx = crate::kinds::unit("Filter", ir::RackAt::Group(0)).expect("filter");
+        let (mut rack, mut audio) = build_rack("filter_scope", 440.0, Some(fx));
+        let check = |rack: &mut Rack, audio: &mut RackAudio, voice, sum| {
+            pump(rack, audio, 4);
+            let snap = rack.editor_snapshot(0).expect("live snapshot");
+            let group = &snap.groups[0];
+            assert_eq!((group.voice_inserts, group.sum_inserts & 1), (voice, sum));
+        };
+        check(&mut rack, &mut audio, 0, 1);
+        let add = EditOp::AddModRoute {
+            group: 0,
+            source: "Velocity".into(),
+            target: "Filter Cutoff".into(),
+            depth: 0.5,
+        };
+        assert!(rack.apply_editor_op(0, 0, add).is_some());
+        check(&mut rack, &mut audio, 1, 0);
+        assert!(rack.undo_edit(0).is_some());
+        check(&mut rack, &mut audio, 0, 1);
     }
 
     fn group_effect(rack: &Rack) -> EditorEffectSlot {

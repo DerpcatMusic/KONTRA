@@ -36,6 +36,8 @@ pub(crate) struct Unfinished<'a, L> {
     pub(super) script_dirs: Vec<String>,
     /// Group and oscillator slots with authored playback geometry.
     pub(super) playback_overrides: HashSet<(usize, u16)>,
+    /// Authored zones waiting for a script to supply the sample.
+    pub(super) empty_players: HashMap<usize, HashMap<u16, ir::Zone>>,
 }
 
 impl<L: Library> Unfinished<'_, L> {
@@ -49,18 +51,11 @@ impl<L: Library> Unfinished<'_, L> {
     }
 
     fn swap_samples(&mut self, swaps: &dyn Fn(&ir::Script) -> Vec<Swap>) {
-        let runs: Vec<(String, Vec<Swap>)> = self
-            .out
-            .scripts
-            .iter()
-            .zip(&self.script_dirs)
-            .map(|(script, dir)| (dir.clone(), swaps(script)))
-            .collect();
-        for (dir, list) in runs {
+        for (script, dir) in self.out.scripts.iter().zip(&self.script_dirs) {
             let mut loaded = 0usize;
             let mut missing: Vec<(bool, String)> = Vec::new();
-            for swap in list {
-                let path = resolve_script_sample_path(self.program_dir, &dir, &swap.path);
+            for swap in swaps(script) {
+                let path = resolve_script_sample_path(self.program_dir, dir, &swap.path);
                 let Sampled { sample, loops } =
                     match lookup(&mut self.lookups, self.library, self.program_dir, &path) {
                         Ok(sampled) => sampled,
@@ -82,6 +77,13 @@ impl<L: Library> Unfinished<'_, L> {
                 let Some(group) = self.out.groups.get_mut(group_index) else {
                     continue;
                 };
+                if let Some(zone) = self
+                    .empty_players
+                    .get_mut(&group_index)
+                    .and_then(|m| m.remove(&swap.slot))
+                {
+                    group.zones.push(zone);
+                }
                 for zone in group.zones.iter_mut().filter(|z| z.slot == swap.slot) {
                     zone.sample = index;
                     zone.start = 0;

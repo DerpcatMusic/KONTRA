@@ -753,33 +753,14 @@ fn rack(
             if module == 0x18 && kind == 0 {
                 return None;
             }
-            if !diagnosed
-                && matches!(
-                    effect.kind,
-                    ir::EffectKind::Other | ir::EffectKind::OtherWet
-                )
-            {
-                // A parallel one whose wet output is 0 plays its dry level
-                // alone in Kontakt too (Areia's empty convolutions).
-                let silent = effect.kind == ir::EffectKind::OtherWet && effect.output <= 0.0;
-                let (impact, state) = if effect.bypass {
-                    (ir::Impact::Cosmetic, "bypassed effect")
-                } else if silent {
-                    (ir::Impact::Cosmetic, "silent effect")
-                } else {
-                    (ir::Impact::Audible, "effect")
-                };
-                let kind = if module == 0x18 {
-                    format!(" type {kind}")
-                } else {
-                    String::new()
-                };
-                notes.add(
-                    impact,
-                    &format!("{state} {}{kind}", name(module)),
-                    format!("{at} slot {slot}"),
-                );
-            }
+            report_unmapped(
+                &effect,
+                module,
+                kind,
+                diagnosed,
+                &format!("{at} slot {slot}"),
+                notes,
+            );
             Some(effect)
         })
         .collect();
@@ -959,6 +940,40 @@ impl Slot<'_, '_> {
     }
 }
 
+fn report_unmapped(
+    effect: &ir::Effect,
+    module: u16,
+    kind: i32,
+    diagnosed: bool,
+    at: &str,
+    notes: &mut Notes,
+) {
+    if !diagnosed
+        && matches!(
+            effect.kind,
+            ir::EffectKind::Other | ir::EffectKind::OtherWet
+        )
+    {
+        // A parallel one whose wet output is 0 plays its dry level
+        // alone in Kontakt too (Areia's empty convolutions).
+        let silent = effect.kind == ir::EffectKind::OtherWet && effect.output <= 0.0;
+        let (impact, state) = if effect.bypass {
+            (ir::Impact::Cosmetic, "bypassed effect")
+        } else if silent {
+            (ir::Impact::Cosmetic, "silent effect")
+        } else {
+            (ir::Impact::Audible, "effect")
+        };
+        let kind = if module == 0x18 {
+            format!(" type {kind}")
+        } else {
+            String::new()
+        };
+        notes.add(impact, &format!("{state} {}{kind}", name(module)), at);
+    }
+}
+
+#[cfg(test)]
 /// A slot's effect and module id. The saved records: reader layouts in
 /// ni-file's effect_parameters.rs; each module's row in [`MODULES`].
 fn slot_effect(
@@ -1077,7 +1092,7 @@ fn slot_effect_inner(
 }
 
 /// Translates one standalone `BParFX` chunk (e.g. a multi output strip insert).
-pub(crate) fn translate_chunk(chunk: &Chunk, at: &str) -> Option<ir::Effect> {
+pub(crate) fn translate_chunk(chunk: &Chunk, at: &str, notes: &mut Notes) -> Option<ir::Effect> {
     let mut resolver = crate::samples::Resolver::new(std::path::Path::new("."), None).ok()?;
     let mut impulses = Impulses::new(
         std::collections::HashMap::new(),
@@ -1086,18 +1101,26 @@ pub(crate) fn translate_chunk(chunk: &Chunk, at: &str) -> Option<ir::Effect> {
         None,
         None,
     );
-    let mut notes = Notes::default();
+    let mut diagnosed = false;
     let mut knobs = Vec::new();
     let mut model = None;
     let mut held = Vec::new();
-    slot_effect(
+    let Some((effect, module, _, kind)) = slot_effect_inner(
         chunk,
         &mut impulses,
         at,
-        &mut notes,
+        notes,
         (&mut knobs, &mut model, &mut held),
-    )
-    .map(|(effect, ..)| effect)
+        &mut diagnosed,
+    ) else {
+        notes.add(ir::Impact::Audible, "effect slot unreadable", at);
+        return None;
+    };
+    if module == 0x18 && kind == 0 {
+        return None;
+    }
+    report_unmapped(&effect, module, kind, diagnosed, at, notes);
+    Some(effect)
 }
 
 fn gainer_model(s: &mut Slot) -> Option<ir::KnobModel> {
@@ -3594,6 +3617,29 @@ mod tests {
         pub_bytes.extend(0u32.to_le_bytes()); // db curve len
         pub_bytes.extend(file_index.to_le_bytes());
         pub_bytes
+    }
+
+    #[test]
+    fn multi_output_reports_the_slot_and_distinguishes_bypass() {
+        for bypass in [true, false] {
+            let mut notes = Notes::default();
+            let slot = fx_slot(51, bypass, 1., 0.8, 0x65, 0xffff, vec![0; 16]);
+            let at = "multi output Room slot 3";
+            let fx = translate_chunk(&slot, at, &mut notes).unwrap();
+            assert_eq!(fx.bypass, bypass);
+            let diagnostics = notes.finish();
+            assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+            let reason = diagnostics.first().unwrap();
+            assert!(reason.detail.contains(at));
+            assert_eq!(
+                reason.impact,
+                if bypass {
+                    ir::Impact::Cosmetic
+                } else {
+                    ir::Impact::Audible
+                }
+            );
+        }
     }
 
     #[test]

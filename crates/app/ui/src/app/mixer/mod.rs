@@ -505,7 +505,14 @@ pub(in crate::app) fn workspace(
 }
 
 /// Calibrated `-60..=+12 dB` tick rail aligned to [`meter::db_scale_y`] beside Master's meter.
-pub(super) fn db_scale_rail(t: &Tokens, fader_h: f32) -> El {
+pub(super) fn db_scale_rail(t: &Tokens, fader_h: f32, strip: &str) -> El {
+    let tick_id = |id: &str| {
+        if strip == "mix-master" {
+            id.to_owned()
+        } else {
+            format!("{strip}-{id}")
+        }
+    };
     let dense = (fader_h - HAIR * 2.0).max(1.0) / 12.0 >= MICRO;
     let marks: &[(f64, &str, &str)] = if dense {
         &[
@@ -543,7 +550,7 @@ pub(super) fn db_scale_rail(t: &Tokens, fader_h: f32) -> El {
                 .w(DB_SCALE_W)
                 .h(MICRO)
                 .pass_through()
-                .id(id),
+                .id(tick_id(id)),
                 0.0,
                 y,
             )
@@ -555,7 +562,7 @@ pub(super) fn db_scale_rail(t: &Tokens, fader_h: f32) -> El {
         .h(fader_h)
         .shrink(0)
         .pass_through()
-        .id("mix-master-db-scale")
+        .id(format!("{strip}-db-scale"))
 }
 
 pub(super) fn mode_dots(t: &Tokens, mono: bool, lit: bool) -> El {

@@ -417,7 +417,10 @@ impl Store {
                 .zip(requests)
                 .map(|(plan, r)| {
                     let (pages, runs) = plan?;
-                    let sample = self.new_sample(&r, pages);
+                    let last_present = pages.iter().rposition(Option::is_some).map_or(0, |i| i + 1);
+                    let last_deferred = runs.iter().map(|run| run.end).max().unwrap_or(0);
+                    let pinned_len = last_present.max(last_deferred);
+                    let sample = self.new_sample(&r, pages, pinned_len);
                     sample.heads_due.store(runs.len() as u32, Ordering::Release);
                     for run in runs {
                         self.deferred.push((
@@ -491,14 +494,21 @@ impl Store {
             .zip(requests)
             .map(|(plan, r)| {
                 let (pages, _) = plan?;
+                let pinned_len = pages.iter().rposition(Option::is_some).map_or(0, |i| i + 1);
                 r.source.loaded();
-                Ok(self.new_sample(&r, pages))
+                Ok(self.new_sample(&r, pages, pinned_len))
             })
             .collect()
     }
 
-    fn new_sample(&self, r: &LoadRequest, pages: Vec<Option<Page>>) -> Arc<Sample> {
+    fn new_sample(
+        &self,
+        r: &LoadRequest,
+        pages: Vec<Option<Page>>,
+        pinned_len: usize,
+    ) -> Arc<Sample> {
         let id = SampleId(self.core.next_id.fetch_add(1, Ordering::Relaxed));
+        let total_pages = pages.len();
         let all_pinned = !self.defer && pages.iter().all(Option::is_some);
         let packing = r.source.packing().cloned();
         let sample = Arc::new(Sample {
@@ -509,10 +519,11 @@ impl Store {
             all_pinned,
             packing,
             source: Arc::clone(&r.source),
-            streamed: (0..pages.len()).map(|_| AtomicU32::new(ABSENT)).collect(),
+            streamed: (0..total_pages).map(|_| AtomicU32::new(ABSENT)).collect(),
             heads_due: AtomicU32::new(0),
             pinned: pages
                 .into_iter()
+                .take(pinned_len)
                 .map(|p| p.map_or_else(OnceLock::new, OnceLock::from))
                 .collect(),
         });

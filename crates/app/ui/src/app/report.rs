@@ -680,6 +680,11 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
     } else {
         format!("{} matching · {} retained", shown.len(), entries.len())
     };
+    let summary_text = if app.report_omitted > 0 {
+        format!("{summary_text} · {} older dropped", app.report_omitted)
+    } else {
+        summary_text
+    };
     let mut rows = Vec::new();
     let mut toggled = None;
     for &(n, entry) in &shown {
@@ -688,7 +693,11 @@ pub(super) fn view(ui: &mut Ui, app: &mut App, out: &mut Vec<Action>) -> El {
             toggled = Some(n);
         }
         let open = v.report_open == Some(n);
-        let first = entry.lines().next().unwrap_or_default().to_owned();
+        let first = entry.lines().next().unwrap_or_default();
+        let first = match app.report_repeats.get(entry) {
+            Some(again) => format!("{first} (×{})", again.saturating_add(1)),
+            None => first.to_owned(),
+        };
         let mut lines = vec![
             hstrip([
                 glyph(

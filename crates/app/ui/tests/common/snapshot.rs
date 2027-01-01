@@ -33,7 +33,7 @@ pub fn sample_snapshot() -> EditorSnapshot {
                 muted: false,
                 solo: false,
                 output: 0,
-                sends: vec![(0, "Hall".into(), -12.0)],
+                sends: vec![(0, 1, "Hall".into(), -12.0)],
             },
             EditorBus {
                 index: 1,
@@ -50,6 +50,8 @@ pub fn sample_snapshot() -> EditorSnapshot {
             EditorGroup {
                 index: 0,
                 name: "Strings Legato".into(),
+                voice_inserts: 1,
+                sum_inserts: 0xfe,
                 zone_count: 2,
                 active_voices: 4,
                 bus: 0,
@@ -90,6 +92,8 @@ pub fn sample_snapshot() -> EditorSnapshot {
                 name: "Strings Spiccato".into(),
                 zone_count: 1,
                 active_voices: 2,
+                voice_inserts: 0,
+                sum_inserts: 0,
                 bus: 1,
                 source_mode: "Sampler".into(),
                 keytrack: 1.0,

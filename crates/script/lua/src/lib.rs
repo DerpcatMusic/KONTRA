@@ -57,7 +57,12 @@ impl std::fmt::Display for AudioScriptTimeout {
 
 impl std::error::Error for AudioScriptTimeout {}
 
-const PRELUDE: &str = include_str!("prelude.lua");
+const PRELUDE: &str = concat!(
+    include_str!("prelude.lua"),
+    "\n",
+    include_str!("painter.lua"),
+    include_str!("surface.lua"),
+);
 /// The UI widget classes beyond the generic widget (`widgets.lua`).
 const WIDGETS: &str = include_str!("widgets.lua");
 /// Luau heap per script while it loads; after, three times what the load
@@ -1166,8 +1171,9 @@ fn state(
     let builtin_snapshot = snapshot_fastcall_builtins(&globals);
     load_with_live_globals(&lua, PRELUDE, "prelude", true)?.call::<()>(())?;
     load_with_live_globals(&lua, WIDGETS, "widgets", true)?.call::<()>(())?;
+    let finish_ui = globals.get::<Function>("__restore")?;
     load_with_live_globals(&lua, source, "script", true)?.call::<()>(())?;
-    globals.get::<Function>("__restore")?.call::<()>(())?;
+    finish_ui.call::<()>(())?;
     // If a script monkey-patched any Luau fastcall builtin (as opposed to
     // adding new helpers like `table.contains`), disable `safeenv` so runtime
     // calls always honor the override instead of taking Luau's fastcall path.
@@ -1969,6 +1975,10 @@ impl Machine for LuaMachine {
 
     fn widget(&self, n: u32) -> Option<kontra_vm::WidgetLook> {
         self.with_reads(None, |r| r.widget(n))
+    }
+
+    fn widget_saved_value(&self, n: u32) -> Option<f64> {
+        self.with_reads(None, |r| r.widget_saved_value(n))
     }
 
     fn widget_cells(&self, n: u32, out: &mut [f64]) -> bool {
@@ -3493,8 +3503,13 @@ mod tests {
         assert_eq!(finish!(m, co, &mut log), Step::Done);
         let co = m.control_mod(0, 0.0, 0.25, 0).expect("route");
         assert_eq!(finish!(m, co, &mut log), Step::Done);
+        assert_eq!(m.widget(0).unwrap().value, 0.5);
+        let _ = probe::take();
+        assert_eq!(m.widget_saved_value(0), Some(0.25));
+        assert_eq!(probe::take().allocs, 0);
         let co = m.control(1, 1.0, 0).expect("set");
         assert_eq!(finish!(m, co, &mut log), Step::Done);
+        assert_eq!(m.widget_saved_value(0), Some(0.5));
         let co = m.control_mod(0, 0.0, 0.0, 0).expect("rest");
         assert_eq!(finish!(m, co, &mut log), Step::Done);
         let co = m.control(2, 1.0, 0).expect("check");

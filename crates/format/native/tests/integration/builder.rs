@@ -49,6 +49,44 @@ tags = { section = "violas", mic = "room", layer = "f" }
 }
 
 #[test]
+fn builder_preserves_a_separate_performance_script_through_packing() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("controls.kontra.d");
+    std::fs::create_dir_all(&dir).unwrap();
+    super::native::write_wav(&dir.join("tone.wav"), 4800);
+    let mut spec = project();
+    let source = include_str!("../../../../../assets/scripts/velocity.luau");
+    let mut script: native::schema::ScriptSpec = toml::from_str("name = 'Velocity'").unwrap();
+    script.source = source.into();
+    spec.scripts.push(script);
+    native::write_folder(&dir, &spec, None, None).unwrap();
+    let folder = native::read_folder(&dir).unwrap();
+    assert_eq!(folder.instrument.scripts[0].source, source);
+    let packed = dir.with_extension("packed");
+    native::pack_folder_to_bundle(&dir, &packed).unwrap();
+    let result = native::load(&packed).unwrap();
+    assert_eq!(result.groups[0].zones.len(), 3);
+    assert_eq!(result.scripts.len(), 1);
+    assert_eq!(result.scripts[0].source, source);
+    let mut linked = folder.spec;
+    linked.builder = Some(BuilderSpec::Entry("instrument.luau".into()));
+    linked.scripts[0].source.clear();
+    native::pack_bundle(&packed, &linked, None, &dir).unwrap();
+    let flat = native::decode_bytes(&std::fs::read(&packed).unwrap()).unwrap();
+    assert_eq!(flat.scripts[0].source, source);
+    assert!(flat.scripts[0].source_path.is_none());
+    linked.scripts[0].source_path = Some("missing.luau".into());
+    let error = native::pack_bundle(&packed, &linked, None, &dir)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("Velocity") && error.contains("missing.luau"),
+        "{error}"
+    );
+    spec.scripts[0].dialect = native::schema::DialectSpec::Ksp;
+    assert!(native::to_ir(&spec, &dir).is_err());
+}
+
+#[test]
 fn declarations_lower_once_and_pack_without_author_source() {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("builder.kontra.d");
     std::fs::create_dir_all(&dir).unwrap();

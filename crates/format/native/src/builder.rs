@@ -28,11 +28,17 @@ pub(crate) fn resolve(spec: &InstrumentSpec) -> Result<Cow<'_, InstrumentSpec>, 
     if source.len() > MAX_SOURCE_BYTES {
         return Err(Error::Builder("source exceeds 256 KiB".into()));
     }
-    if !spec.scripts.is_empty() {
+    if spec
+        .scripts
+        .iter()
+        .any(|s| s.dialect != crate::schema::DialectSpec::Lua)
+    {
         return Err(Error::Builder(
-            "a native builder cannot own a patch with script slots".into(),
+            "native builders support only Luau performance slots".into(),
         ));
     }
+    // The declaration only sees zone tags. Explicit performance slots travel
+    // unchanged with the resolved map and run in their own machines.
     compile(spec, source)
         .map(Cow::Owned)
         .map_err(|e| Error::Builder(e.to_string()))

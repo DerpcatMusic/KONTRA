@@ -1151,7 +1151,8 @@ fn top_chrome(
         .iter()
         .filter(|l| in_format_scope(l, library_view, format) && is_library_issue(l))
         .count()
-        + app.scan_issues.len();
+        + app.scan_issues.len()
+        + app.scan_issues_omitted;
 
     let v = &mut app.view;
     let placeholder = match ctx.mode {
@@ -3269,6 +3270,16 @@ fn issues_view(
         );
     }
 
+    if app.scan_issues_omitted > 0 {
+        rows.push(
+            dim(format!(
+                "{} more scan issues not listed",
+                app.scan_issues_omitted
+            ))
+            .pad((SPACE, TIGHT))
+            .id("scan-issues-omitted"),
+        );
+    }
     if rows.is_empty() {
         return empty_filtered(ui, t, app, local, "No library or scan issues");
     }

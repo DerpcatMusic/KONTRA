@@ -53,9 +53,7 @@ use morf_kit_overlay::{
 
 use super::super::Action;
 use super::tree::existing_sample_path;
-use super::widgets::{
-    WorkbenchUiState, drag_tx_id, emit_edit, format_pan, plot_style, resolve_group,
-};
+use super::widgets::{WorkbenchUiState, drag_tx_id, emit_edit, plot_style, resolve_group};
 
 /// Columns of the waveform of the open sample.
 const WAVE_COLUMNS: usize = 1600;
@@ -201,10 +199,6 @@ fn format_st_int(v: f64) -> String {
 
 fn format_db(v: f64) -> String {
     format!("{v:+.1} dB")
-}
-
-fn format_st(v: f64) -> String {
-    format!("{v:+.1} st")
 }
 
 fn format_pct(v: f64) -> String {
@@ -1842,7 +1836,7 @@ fn zone_add(
 }
 
 /// The waveform of `zone` inside `[lo, hi]`, parts of its length. Empty where the sample is over.
-fn zone_wave(
+pub(super) fn zone_wave(
     t: &Tokens,
     id: &str,
     zone: &EditorZone,
@@ -2338,74 +2332,7 @@ fn build_zone_mapping_inspector(
         );
 
         // --- B. Breathable Zone Mapping Fields (`ui::fields` on `Plane::Panel`) ---
-        // `Vol` uses `ParamKind::Level` (fills cleanly left-to-right, NEVER bipolar from center!).
-        let mut vol_v = f64::from(zone.volume_db);
-        let vol_r = param(
-            ui,
-            t,
-            ParamKind::Level,
-            &mut ScalarValue::new(format!("ed-{part}-z-{z}-vol"), &mut vol_v, -60.0..=12.0)
-                .label("Vol")
-                .default(0.0)
-                .widest_text("-60.0 dB")
-                .format(format_db),
-            None,
-        );
-
-        let mut pan_v = f64::from(zone.pan);
-        let pan_r = param(
-            ui,
-            t,
-            ParamKind::Bar,
-            &mut ScalarValue::new(format!("ed-{part}-z-{z}-pan"), &mut pan_v, -1.0..=1.0)
-                .label("Pan")
-                .default(0.0)
-                .bipolar(true)
-                .widest_text("L100")
-                .format(format_pan)
-                .no_parse(),
-            None,
-        );
-
-        let mut tune_v = f64::from(zone.tune_semitones);
-        let tune_r = param(
-            ui,
-            t,
-            ParamKind::Box,
-            &mut ScalarValue::new(format!("ed-{part}-z-{z}-tune"), &mut tune_v, -24.0..=24.0)
-                .label("Tune")
-                .default(0.0)
-                .bipolar(true)
-                .widest_text("-24.0 st")
-                .format(format_st),
-            None,
-        );
-
-        if vol_r.changed || pan_r.changed || tune_r.changed {
-            for tz in &target_zones {
-                emit_edit(
-                    out,
-                    part,
-                    drag_tx_id(part, 14, grp, tz.index),
-                    EditOp::SetZoneMix {
-                        group: grp,
-                        zone: tz.index,
-                        volume_db: if vol_r.changed {
-                            vol_v as f32
-                        } else {
-                            tz.volume_db
-                        },
-                        pan: if pan_r.changed { pan_v as f32 } else { tz.pan },
-                        tune_semitones: if tune_r.changed {
-                            tune_v as f32
-                        } else {
-                            tz.tune_semitones
-                        },
-                        reverse: tz.reverse,
-                    },
-                );
-            }
-        }
+        let [volume, pan, tune] = zone_mix(ui, t, part, zone, &target_zones, out);
 
         let mut root_v = f64::from(zone.root);
         let root_r = param(
@@ -2607,8 +2534,8 @@ fn build_zone_mapping_inspector(
                 t,
                 CONTROL * 5.0,
                 vec![
-                    vol_r.el, pan_r.el, tune_r.el, root_r.el, klo_r.el, khi_r.el, vlo_r.el,
-                    vhi_r.el, ki_r.el, ko_r.el, vi_r.el, vo_r.el,
+                    volume, pan, tune, root_r.el, klo_r.el, khi_r.el, vlo_r.el, vhi_r.el, ki_r.el,
+                    ko_r.el, vi_r.el, vo_r.el,
                 ],
             )
             .id(format!("ed-{part}-zone-mapping-fields")),
@@ -2720,7 +2647,79 @@ fn build_zone_context_menu(
     menu_open.then_some(el)
 }
 
-fn short_sample_name(raw: &str, zone_index: usize) -> String {
+/// The Graph view edits one zone. Map can fan the same gesture out to a selection.
+pub(super) fn zone_mix(
+    ui: &mut Ui,
+    t: &Tokens,
+    part: usize,
+    zone: &EditorZone,
+    target_zones: &[&EditorZone],
+    out: &mut Vec<Action>,
+) -> [El; 3] {
+    let z = zone.index;
+    let grp = zone.group;
+    // `Vol` uses `ParamKind::Level` (fills cleanly left-to-right, NEVER bipolar from center!).
+    let mut vol_v = f64::from(zone.volume_db);
+    let vol_r = param(
+        ui,
+        t,
+        ParamKind::Level,
+        &mut ScalarValue::new(format!("ed-{part}-z-{z}-vol"), &mut vol_v, -60.0..=12.0)
+            .label("Vol")
+            .default(0.0)
+            .widest_text("-60.0 dB")
+            .format(format_db),
+        None,
+    );
+
+    let mut pan_v = f64::from(zone.pan);
+    let pan_r = param(
+        ui,
+        t,
+        ParamKind::Bar,
+        &mut ui::pan_value(format!("ed-{part}-z-{z}-pan"), &mut pan_v),
+        None,
+    );
+
+    let mut tune_v = f64::from(zone.tune_semitones);
+    let tune_r = param(
+        ui,
+        t,
+        ParamKind::Bar,
+        &mut ui::tune_value(format!("ed-{part}-z-{z}-tune"), &mut tune_v),
+        None,
+    );
+
+    if vol_r.changed || pan_r.changed || tune_r.changed {
+        for tz in target_zones {
+            emit_edit(
+                out,
+                part,
+                drag_tx_id(part, 14, grp, tz.index),
+                EditOp::SetZoneMix {
+                    group: grp,
+                    zone: tz.index,
+                    volume_db: if vol_r.changed {
+                        vol_v as f32
+                    } else {
+                        tz.volume_db
+                    },
+                    pan: if pan_r.changed { pan_v as f32 } else { tz.pan },
+                    tune_semitones: if tune_r.changed {
+                        tune_v as f32
+                    } else {
+                        tz.tune_semitones
+                    },
+                    reverse: tz.reverse,
+                },
+            );
+        }
+    }
+
+    [vol_r.el, pan_r.el, tune_r.el]
+}
+
+pub(super) fn short_sample_name(raw: &str, zone_index: usize) -> String {
     if raw.is_empty() {
         return format!("Zone {}", zone_index + 1);
     }

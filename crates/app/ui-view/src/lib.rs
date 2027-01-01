@@ -570,9 +570,11 @@ pub fn page_as_flashed_exact(
     )
 }
 
-/// Like [`page_as_flashed_exact`], reusing a persistent [`PageIndex`] and a
-/// two-level MORF 2 memo so idle frames short-circuit the whole page in O(1)
-/// while 1-widget changes rebuild only that widget's slot.
+/// Like [`page_as_flashed_exact`], reusing a persistent [`PageIndex`].
+///
+/// The page is cut into groups of neighbouring widgets, each under its own
+/// MORF memo. A change rebuilds the widget it touched, lays out and diffs that
+/// widget's group, and splices every other group; an idle frame splices all.
 #[allow(clippy::too_many_arguments)]
 pub fn page_as_flashed_exact_indexed(
     ui: &mut Ui,
@@ -593,74 +595,35 @@ pub fn page_as_flashed_exact_indexed(
     };
     let device = scale * dpr;
     pictures.begin_page(device);
-    let (pressed, hovered, hovered_alpha) = pointer_states_indexed(
-        ui,
+    let mode = plan::GeometryMode::Exact;
+    let (pressed, hovered, hovered_alpha) =
+        pointer_states_indexed(ui, face, tree, index, scale, pictures, flashed, mode);
+    let arrows = ui
+        .hovered_id()
+        .and_then(|id| index.value_edit_arrows.get(&id).copied());
+    let Some(source) = tree.pages.get(index.page.0) else {
+        return (block(0., 0.), 0);
+    };
+    let mut cache = (index.render_cache.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut page = IndexedPage {
         face,
         tree,
         index,
-        scale,
+        source,
+        bare: look == Presentation::Kontra,
+        pressed: &pressed,
+        hovered: &hovered,
+        arrows,
         pictures,
-        flashed,
-        plan::GeometryMode::Exact,
-    );
-    let hovered_value_edit = ui
-        .hovered_id()
-        .and_then(|id| index.value_edit_arrows.get(&id).copied());
-    let meters_hash = if index.has_meter && !level.is_empty() {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        for pair in level {
-            for ch in pair {
-                (
-                    ch.level.to_bits(),
-                    ch.peak.to_bits(),
-                    ch.over,
-                    ch.low.to_bits(),
-                    ch.trough.to_bits(),
-                )
-                    .hash(&mut h);
-            }
-        }
-        h.finish()
-    } else {
-        0
+        at: (scale, dpr, device, level),
+        policy_key: text_policy_key(&tree.text_policy),
+        mode,
+        cache: &mut cache,
+        built: 0,
     };
-    let page_memo_id = hash_u64(("kontra-page-memo", face, index.page.0));
-    let page_deps = hash_u64((
-        (face, index.page.0, content_rev, pictures.arrivals()),
-        (
-            scale.to_bits(),
-            dpr.to_bits(),
-            look as u8,
-            index.visible_order.len(),
-        ),
-        (
-            flashed,
-            &pressed,
-            &hovered,
-            hovered_alpha,
-            hovered_value_edit,
-            meters_hash,
-        ),
-    ));
-    let mut built = 0;
-    let el = ui.memo(page_memo_id, page_deps, |ui| {
-        let bare = look == Presentation::Kontra;
-        let (el, b) = render_indexed_page(
-            ui,
-            face,
-            tree,
-            index,
-            bare,
-            (&pressed, &hovered),
-            pictures,
-            (scale, dpr, device, level),
-            hovered_alpha,
-            plan::GeometryMode::Exact,
-        );
-        built = b;
-        el
-    });
-    (el, built)
+    page.sync(content_rev);
+    let el = page.draw(ui, hovered_alpha);
+    (el, page.built)
 }
 
 /// Like [`page_as_flashed`], explicitly decoding pictures/waveforms at `scale * device_pixel_ratio`.
@@ -899,6 +862,46 @@ type WidgetLit = (
     Option<(f64, f64, bool)>,
 );
 
+/// A scroll view over `children`, moved where its script last put it.
+#[allow(clippy::too_many_arguments)]
+fn scroll_region(
+    ui: &mut Ui,
+    face: usize,
+    tree: &Interface,
+    scale: f64,
+    v: model::WidgetRef,
+    (rw, rh): (f64, f64),
+    (w, h): (f64, f64),
+    children: Vec<El>,
+) -> El {
+    let content = stack(children).w(w).h(h);
+    let scroll_id = format!("kontra-v-{face}-{}", v.0);
+    if let Some([vx, vy]) = tree.widgets.get(v.0).and_then(|pw| pw.viewport) {
+        let scale_bits = (scale as f32).to_bits();
+        let tracked = ui.local::<Option<([i32; 2], u32)>>(format!("kontra-vp-{face}-{}", v.0));
+        let (sync_x, sync_y) = match *tracked {
+            Some(([px, py], ps)) => {
+                let rescaled = ps != scale_bits;
+                (
+                    px != vx || (rescaled && vx != 0),
+                    py != vy || (rescaled && vy != 0),
+                )
+            }
+            None => (vx != 0, vy != 0),
+        };
+        if sync_x || sync_y || tracked.is_none_or(|(_, ps)| ps != scale_bits) {
+            *tracked = Some(([vx, vy], scale_bits));
+        }
+        if sync_x {
+            ui.set_scroll_x(scroll_id.clone(), (f64::from(vx) * scale).max(0.0) as f32);
+        }
+        if sync_y {
+            ui.set_scroll_y(scroll_id.clone(), (f64::from(vy) * scale).max(0.0) as f32);
+        }
+    }
+    col![content].scroll_both().w(rw).h(rh).id(scroll_id)
+}
+
 fn finalize_page_regions(
     ui: &mut Ui,
     face: usize,
@@ -915,33 +918,8 @@ fn finalize_page_regions(
         }
         let el = if is_scroll {
             let size = tree.content(v);
-            let content = stack(children).w(size.width * scale).h(size.height * scale);
-            let scroll_id = format!("kontra-v-{face}-{}", v.0);
-            if let Some([vx, vy]) = tree.widgets.get(v.0).and_then(|pw| pw.viewport) {
-                let scale_bits = (scale as f32).to_bits();
-                let tracked =
-                    ui.local::<Option<([i32; 2], u32)>>(format!("kontra-vp-{face}-{}", v.0));
-                let (sync_x, sync_y) = match *tracked {
-                    Some(([px, py], ps)) => {
-                        let rescaled = ps != scale_bits;
-                        (
-                            px != vx || (rescaled && vx != 0),
-                            py != vy || (rescaled && vy != 0),
-                        )
-                    }
-                    None => (vx != 0, vy != 0),
-                };
-                if sync_x || sync_y || tracked.is_none_or(|(_, ps)| ps != scale_bits) {
-                    *tracked = Some(([vx, vy], scale_bits));
-                }
-                if sync_x {
-                    ui.set_scroll_x(scroll_id.clone(), (f64::from(vx) * scale).max(0.0) as f32);
-                }
-                if sync_y {
-                    ui.set_scroll_y(scroll_id.clone(), (f64::from(vy) * scale).max(0.0) as f32);
-                }
-            }
-            col![content].scroll_both().w(rw).h(rh).id(scroll_id)
+            let size = (size.width * scale, size.height * scale);
+            scroll_region(ui, face, tree, scale, v, (rw, rh), size, children)
         } else {
             clipped(children, rw, rh)
         };
@@ -1041,6 +1019,80 @@ fn hash_colors(c: &model::Colors, h: &mut impl Hasher) {
         .hash(h);
 }
 
+/// Everything a drawing reads from a widget's kind. The signature and the
+/// drawing's own memo share it, so neither can miss a field the other has.
+fn kind_key(wd: &model::Widget) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    kind_memo_key(&wd.kind, wd.rect.width).hash(&mut h);
+    std::mem::discriminant(&wd.kind).hash(&mut h);
+    let range =
+        |r: &model::Range| [r.min, r.max, r.default, r.step.unwrap_or(0.)].map(f64::to_bits);
+    // No catch-all: a new kind has to say what it draws from.
+    match &wd.kind {
+        Kind::Knob { range: r, display } => {
+            (range(r), display.ratio.to_bits()).hash(&mut h);
+            (&display.unit, display.format).hash(&mut h);
+        }
+        Kind::ValueEdit {
+            range: r,
+            display,
+            arrows,
+        } => {
+            (range(r), display.ratio.to_bits(), arrows).hash(&mut h);
+            (&display.unit, display.format).hash(&mut h);
+        }
+        Kind::Slider {
+            range: r,
+            orientation,
+        } => (range(r), *orientation as u8).hash(&mut h),
+        Kind::Table {
+            columns,
+            range: r,
+            bipolar,
+            cells,
+            steps_shown,
+        } => {
+            (range(r), columns, bipolar, steps_shown, cells.len()).hash(&mut h);
+            for c in cells {
+                c.to_bits().hash(&mut h);
+            }
+        }
+        Kind::Menu { items } => {
+            items.len().hash(&mut h);
+            for it in items {
+                (it.visible, it.value, it.text.as_str()).hash(&mut h);
+            }
+        }
+        Kind::FileSelector {
+            base_path,
+            files,
+            column_width,
+            tops,
+        } => {
+            (base_path.as_deref(), *files as u8, *column_width, tops).hash(&mut h);
+        }
+        Kind::Xy { cursors, .. } => cursors.hash(&mut h),
+        Kind::Wavetable { three_d, parallax } => (three_d, parallax).hash(&mut h),
+        // Hashed by `kind_memo_key` (drawings) or `widget_lit` (meters).
+        Kind::Shape(_) | Kind::Canvas(_) | Kind::LevelMeter { .. } => {}
+        Kind::Panel
+        | Kind::Button { .. }
+        | Kind::Switch
+        | Kind::Label
+        | Kind::Waveform
+        | Kind::TextEdit
+        | Kind::Image
+        | Kind::MouseArea { .. } => {}
+    }
+    h.finish()
+}
+
+fn colors_key(c: &model::Colors) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    hash_colors(c, &mut h);
+    h.finish()
+}
+
 fn uvi_widget_key(wd: &model::Widget) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     wd.meter_request.hash(&mut h);
@@ -1076,6 +1128,17 @@ fn uvi_widget_key(wd: &model::Widget) -> u64 {
     h.finish()
 }
 
+/// Where a widget stands, as far as drawing it goes.
+#[derive(Hash)]
+struct Place {
+    /// A hosted widget is placed in its host, so scrolling the host or moving
+    /// it leaves the widget as it was.
+    hosted: bool,
+    at: [u64; 2],
+    size: [u64; 2],
+    draws: bool,
+}
+
 /// Fast zero-allocation fingerprint of every mutable visual property of `wd`.
 /// When `state_sig` matches the cached slot on `PageIndex`, dragging another
 /// widget skips `plan_widget`, picture HashMap lookups, and `deps` assembly.
@@ -1083,11 +1146,14 @@ fn widget_state_sig(
     tree: &Interface,
     wd: &model::Widget,
     bare: bool,
-    held: bool,
-    over: bool,
+    (held, over, arrows): (bool, bool, bool),
+    place: Place,
     level: &[[Shown; 2]],
 ) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
+    place.hash(&mut h);
+    (wd.initial_value.to_bits(), wd.menu_hierarchy.is_some()).hash(&mut h);
+    (arrows, takes_input(wd), hovers(wd)).hash(&mut h);
     (
         held,
         over,
@@ -1172,38 +1238,10 @@ fn widget_state_sig(
         )
             .hash(&mut h);
     }
-    kind_memo_key(&wd.kind, wd.rect.width).hash(&mut h);
-    match &wd.kind {
-        Kind::Menu { items } => {
-            items.len().hash(&mut h);
-            for it in items {
-                (it.visible, it.value, it.text.as_str()).hash(&mut h);
-            }
-        }
-        Kind::FileSelector {
-            base_path,
-            files,
-            column_width,
-            tops,
-        } => {
-            (base_path.as_deref(), *files as u8, *column_width, tops).hash(&mut h);
-        }
-        Kind::Knob { range, .. }
-        | Kind::Slider { range, .. }
-        | Kind::ValueEdit { range, .. }
-        | Kind::Table { range, .. } => {
-            (
-                range.min.to_bits(),
-                range.max.to_bits(),
-                range.default.to_bits(),
-                range.step.map(f64::to_bits),
-            )
-                .hash(&mut h);
-        }
-        _ => {}
-    }
+    kind_key(wd).hash(&mut h);
     if let Some(v) = &wd.waveform {
         (&v.peaks, &v.density, &v.frames, v.frame, v.xray, v.alpha).hash(&mut h);
+        (v.cursor_us, v.length_us).hash(&mut h);
     }
     if let Some((o, (t, peak, over_m), r)) = widget_lit(wd, level) {
         (
@@ -1215,11 +1253,11 @@ fn widget_state_sig(
         )
             .hash(&mut h);
     }
-    if bare && let Some(c) = wd.shows {
-        let vis = tree.visible(c);
-        vis.hash(&mut h);
-        if vis && let Some(sp) = wd.spells.and_then(|m| tree.widgets.get(m.0)) {
-            caption(sp).hash(&mut h);
+    if let Some(menu) = plan::speller(tree, wd, bare) {
+        caption(menu).hash(&mut h);
+        let style = plan::resolve_style(menu, held, over);
+        if let Some(s) = style.and_then(|s| tree.styles.get(s.0)) {
+            hash_style_ref(s, &mut h);
         }
     }
     h.finish()
@@ -1268,225 +1306,357 @@ fn wrap_widget_surface(
     }
 }
 
-/// Incremental indexed renderer: skips `plan_widget`, picture HashMap lookups,
-/// and `deps` assembly for every widget whose `state_sig` matches the slot
-/// cached on `PageIndex`.
-#[allow(clippy::too_many_arguments)]
-fn render_indexed_page(
-    ui: &mut Ui,
+/// One frame of an indexed page.
+struct IndexedPage<'a> {
     face: usize,
-    tree: &Interface,
-    index: &PageIndex,
+    tree: &'a Interface,
+    index: &'a PageIndex,
+    source: &'a model::Page,
     bare: bool,
-    (pressed, hovered): (&[model::WidgetRef], &[model::WidgetRef]),
-    pictures: &mut Pictures,
-    (scale, dpr, device, level): (f64, f64, f64, &[[Shown; 2]]),
-    hovered_alpha: Option<model::WidgetRef>,
+    pressed: &'a [model::WidgetRef],
+    hovered: &'a [model::WidgetRef],
+    arrows: Option<model::WidgetRef>,
+    pictures: &'a mut Pictures,
+    at: (f64, f64, f64, &'a [[Shown; 2]]),
+    policy_key: TextPolicyKey,
     mode: plan::GeometryMode,
-) -> (El, usize) {
-    let Some(p) = tree.pages.get(index.page.0) else {
-        return (block(0., 0.), 0);
-    };
-    let above = f64::from(p.background.above);
-    let (w, h) = (p.size.width * scale, p.shown_height() * scale);
-    let layers = build_page_background(
-        ui,
-        face,
-        tree,
-        index.page,
-        p,
-        (w, h),
-        pictures,
-        (scale, dpr, device),
-        index.any_alpha,
-        hovered_alpha,
-    );
-    let mut groups = HashMap::from([(None, layers)]);
-    let mut regions = Vec::new();
-    let mut built = 0usize;
-    let policy_key = text_policy_key(&tree.text_policy);
-    let page_key = hash_u64((
-        (
-            scale.to_bits(),
-            dpr.to_bits(),
-            bare,
-            pictures.arrivals(),
-            policy_key,
-            mode as u8,
-        ),
-        (
-            tree.stock_skin,
-            tree.picture_sizing,
-            table_style_key(tree.table_style),
-            p.background.above,
-            p.size.width.to_bits(),
-            p.size.height.to_bits(),
-        ),
-    ));
+    cache: &'a mut index::WidgetRenderCache,
+    built: usize,
+}
 
-    let mut cache_guard = index
-        .render_cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if cache_guard.page_key != page_key || cache_guard.slots.len() != index.visible_order.len() {
-        cache_guard.page_key = page_key;
-        cache_guard.slots.clear();
-        cache_guard.slots.resize(index.visible_order.len(), None);
+impl IndexedPage<'_> {
+    /// Brings every signature and group key up to `content_rev`, looking only
+    /// at the widgets that may have changed when the last frame is known.
+    fn sync(&mut self, content_rev: u64) {
+        let (scale, dpr, ..) = self.at;
+        let (tree, p, n) = (self.tree, self.source, self.index.visible_order.len());
+        let page_key = hash_u64((
+            (
+                (scale.to_bits(), dpr.to_bits()),
+                (self.bare, self.mode as u8),
+                (self.pictures.arrivals(), self.index.asset_key),
+                self.policy_key,
+            ),
+            (
+                tree.stock_skin,
+                tree.picture_sizing,
+                table_style_key(tree.table_style),
+                p.background.above,
+                p.size.width.to_bits(),
+                p.size.height.to_bits(),
+            ),
+        ));
+        let mut full = self.cache.rev != Some(content_rev)
+            || self.cache.sigs.len() != n
+            || self.cache.group_keys.len() != self.index.groups.len();
+        if self.cache.page_key != page_key || self.cache.slots.len() != n {
+            self.cache.page_key = page_key;
+            self.cache.slots.clear();
+            self.cache.slots.resize(n, None);
+            full = true;
+        }
+        let pointed: Vec<u32> = (self.pressed.iter().chain(self.hovered).chain(&self.arrows))
+            .filter_map(|&w| self.index.slot_of(w))
+            .collect();
+        let was = std::mem::replace(&mut self.cache.pointed, pointed);
+        let touched = std::mem::take(&mut self.cache.touched);
+        self.cache.rev = Some(content_rev);
+        if full {
+            self.cache.sigs = (0..n).map(|slot| self.signature(slot)).collect();
+            self.cache.group_keys = (self.index.groups.iter())
+                .map(|g| self.group_key(g))
+                .collect();
+            return;
+        }
+        let mut stale: Vec<usize> = Vec::new();
+        // Another widget may spell a touched menu's words.
+        let spelling = (touched.iter().filter_map(|w| self.index.spelled_by.get(w))).flatten();
+        let look_at = (touched.iter().filter_map(|&w| self.index.slot_of(w)))
+            .chain(spelling.copied())
+            .chain(was)
+            .chain(self.cache.pointed.iter().copied())
+            .chain(self.index.meter_slots.iter().copied())
+            .map(|slot| slot as usize)
+            .collect::<std::collections::BTreeSet<_>>();
+        for slot in look_at {
+            let sig = self.signature(slot);
+            if let Some(old) = self.cache.sigs.get_mut(slot)
+                && *old != sig
+            {
+                *old = sig;
+                stale.extend(self.index.group_of.get(slot).map(|&g| g as usize));
+            }
+        }
+        stale.sort_unstable();
+        stale.dedup();
+        for g in stale {
+            let Some(key) = self.index.groups.get(g).map(|g| self.group_key(g)) else {
+                continue;
+            };
+            if let Some(old) = self.cache.group_keys.get_mut(g) {
+                *old = key;
+            }
+        }
     }
 
-    for (slot_idx, &n) in index.visible_order.iter().enumerate() {
-        let Some(wd) = tree.widgets.get(n.0) else {
-            continue;
-        };
-        let Some(&raw) = index.page_rects.get(slot_idx) else {
-            continue;
-        };
-        let Some(&memo_id) = index.memo_ids.get(slot_idx) else {
-            continue;
-        };
-        let Some(&host) = index.hosts.get(slot_idx) else {
-            continue;
-        };
-        let Some(&host_rel) = index.host_rel_rects.get(slot_idx) else {
-            continue;
-        };
-        let Some(&region_kind) = index.region_kinds.get(slot_idx) else {
-            continue;
-        };
-        let held = pressed.binary_search(&n).is_ok();
-        let over = hovered.binary_search(&n).is_ok();
-        let state_sig = widget_state_sig(tree, wd, bare, held, over, level);
+    /// `(pressed, hovered)` for widget `n`.
+    fn lit(&self, n: model::WidgetRef) -> (bool, bool) {
+        (
+            self.pressed.binary_search(&n).is_ok(),
+            self.hovered.binary_search(&n).is_ok(),
+        )
+    }
 
-        if let Some(cached) = cache_guard.slots.get(slot_idx).copied().flatten()
-            && cached.state_sig == state_sig
-        {
-            if cached.hidden {
-                continue;
+    fn signature(&self, slot: usize) -> u64 {
+        let index = self.index;
+        let (Some(&n), Some(&raw), Some(&rel)) = (
+            index.visible_order.get(slot),
+            index.page_rects.get(slot),
+            index.host_rel_rects.get(slot),
+        ) else {
+            return 0;
+        };
+        let Some(wd) = self.tree.widgets.get(n.0) else {
+            return 0;
+        };
+        let (held, over) = self.lit(n);
+        let lit = (held, over, self.arrows == Some(n));
+        let hosted = index.hosts.get(slot).is_some_and(Option::is_some);
+        let at = if hosted { rel } else { raw };
+        let place = Place {
+            hosted,
+            at: [at.x, at.y].map(f64::to_bits),
+            size: [raw.width, raw.height].map(f64::to_bits),
+            draws: self.draws(n, raw),
+        };
+        widget_state_sig(self.tree, wd, self.bare, lit, place, self.at.3)
+    }
+
+    fn draws(&self, n: model::WidgetRef, raw: model::Rect) -> bool {
+        let above = f64::from(self.source.background.above);
+        plan::draws(self.tree, self.source, above, n, raw, self.bare)
+    }
+
+    /// Everything a group draws: which widgets, as which surfaces, in which
+    /// state. The stable ids stand for the names read out to assistive tools.
+    fn group_key(&self, group: &index::Group) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.cache.page_key.hash(&mut h);
+        for &slot in &group.covers {
+            let slot = slot as usize;
+            (
+                self.index.visible_order.get(slot),
+                self.index.memo_ids.get(slot),
+                self.cache.sigs.get(slot),
+            )
+                .hash(&mut h);
+        }
+        h.finish()
+    }
+
+    fn draw(&mut self, ui: &mut Ui, hovered_alpha: Option<model::WidgetRef>) -> El {
+        let (scale, dpr, device, _) = self.at;
+        let (tree, p, b) = (self.tree, self.source, &self.source.background);
+        let (w, h) = (p.size.width * scale, p.shown_height() * scale);
+        let tip = (hovered_alpha.and_then(|n| tree.widgets.get(n.0))).map(|w| w.tooltip.as_str());
+        let id = hash_u64(("kontra-page-background", self.face, self.index.page.0));
+        let key = hash_u64((
+            (self.cache.page_key, self.index.any_alpha, tip),
+            (b.color, b.image, b.offset_y, b.origin_y, b.above, b.frame),
+        ));
+        let background = ui.memo(id, key, |ui| {
+            let layers = build_page_background(
+                ui,
+                self.face,
+                tree,
+                self.index.page,
+                p,
+                (w, h),
+                self.pictures,
+                (scale, dpr, device),
+                self.index.any_alpha,
+                hovered_alpha,
+            );
+            stack(layers).w(w).h(h)
+        });
+        let mut layers = vec![background];
+        self.layers(ui, None, (w, h), &mut layers);
+        clipped(layers, w, h)
+    }
+
+    /// The layers of the page (`None`) or of an unfolded region.
+    fn layers(
+        &mut self,
+        ui: &mut Ui,
+        host: Option<model::WidgetRef>,
+        (w, h): (f64, f64),
+        out: &mut Vec<El>,
+    ) {
+        let index = self.index;
+        for &layer in index.layers.get(&host).into_iter().flatten() {
+            match layer {
+                index::Layer::Group(g) => {
+                    let (Some(group), Some(&key)) = (
+                        index.groups.get(g as usize),
+                        self.cache.group_keys.get(g as usize),
+                    ) else {
+                        continue;
+                    };
+                    let id = hash_u64(("kontra-page-group", group.id));
+                    // The group is as large as its host, which may grow alone.
+                    let key = hash_u64((key, w.to_bits(), h.to_bits()));
+                    out.push(ui.memo(id, key, |ui| {
+                        let mut els = Vec::with_capacity(group.slots.len());
+                        for &slot in &group.slots {
+                            self.widget(ui, slot as usize, &mut els);
+                        }
+                        stack(els).w(w).h(h)
+                    }));
+                }
+                index::Layer::Region(slot) => {
+                    let slot = slot as usize;
+                    out.extend(self.region(ui, slot, |page, ui, host, size, els| {
+                        page.layers(ui, host, size, els);
+                    }));
+                }
             }
-            // Fast path: MORF memo hits without running `plan_widget` or picture
-            // lookups; fallback closure runs only if MORF evicted the memo slot.
-            let mut slow_built = 0usize;
-            let el = ui.memo(memo_id, cached.deps_key, |ui| {
-                let Some(item) = plan::plan_widget_indexed(
-                    tree,
-                    p,
-                    above,
-                    n,
-                    raw,
-                    bare,
-                    scale,
-                    (held, over),
-                    mode,
-                ) else {
+        }
+    }
+
+    /// The cached placement of `slot`, if it is of its present state.
+    fn placed(&self, slot: usize) -> Option<index::CachedWidgetSlot> {
+        let sig = self.cache.sigs.get(slot)?;
+        (self.cache.slots.get(slot).copied().flatten()).filter(|c| c.state_sig == *sig)
+    }
+
+    /// A panel or scroll view around what `fill` puts in it.
+    fn region(
+        &mut self,
+        ui: &mut Ui,
+        slot: usize,
+        fill: impl FnOnce(&mut Self, &mut Ui, Option<model::WidgetRef>, (f64, f64), &mut Vec<El>),
+    ) -> Option<El> {
+        let index = self.index;
+        let n = index.visible_order.get(slot).copied()?;
+        let raw = index.page_rects.get(slot).copied()?;
+        if !self.draws(n, raw) {
+            return None;
+        }
+        let (scale, dpr, ..) = self.at;
+        let (x, y) = match (index.hosts.get(slot)?, index.host_rel_rects.get(slot)?) {
+            (Some(_), rel) => (rel.x, rel.y),
+            (None, _) => (raw.x, raw.y + f64::from(self.source.background.above)),
+        };
+        let (x, y) = (snap_device(x * scale, dpr), snap_device(y * scale, dpr));
+        let (rw, rh) = (raw.width * scale, raw.height * scale);
+        let content = index.contents.get(&n);
+        let scrolls = content.is_some();
+        let size = content.map_or((rw, rh), |c| (c.width * scale, c.height * scale));
+        let mut children = Vec::new();
+        fill(self, ui, Some(n), size, &mut children);
+        let el = if scrolls {
+            scroll_region(ui, self.face, self.tree, scale, n, (rw, rh), size, children)
+        } else if children.is_empty() {
+            return None;
+        } else {
+            clipped(children, rw, rh)
+        };
+        Some(place_at(el, x as f32, y as f32))
+    }
+
+    /// Draws the widget at `slot`, and the panel it opens when that is folded
+    /// into the same group.
+    fn widget(&mut self, ui: &mut Ui, slot: usize, out: &mut Vec<El>) {
+        let (face, tree, index) = (self.face, self.tree, self.index);
+        let (Some(&n), Some(&raw), Some(&memo_id), Some(&host), Some(&rel), Some(&sig)) = (
+            index.visible_order.get(slot),
+            index.page_rects.get(slot),
+            index.memo_ids.get(slot),
+            index.hosts.get(slot),
+            index.host_rel_rects.get(slot),
+            self.cache.sigs.get(slot),
+        ) else {
+            return;
+        };
+        let Some(wd) = tree.widgets.get(n.0) else {
+            return;
+        };
+        let above = f64::from(self.source.background.above);
+        let (source, bare, mode, lit) = (self.source, self.bare, self.mode, self.lit(n));
+        let scale = self.at.0;
+        let plan =
+            move || plan::plan_widget_indexed(tree, source, above, n, raw, bare, scale, lit, mode);
+        let (at, policy_key, rel) = (self.at, self.policy_key, host.map(|_| rel));
+        let (el, placed) = if let Some(placed) = self.placed(slot) {
+            if placed.hidden {
+                return;
+            }
+            // Its state is the one last drawn: planned again only if MORF
+            // dropped the memo.
+            let pictures = &mut *self.pictures;
+            let mut built = 0;
+            let el = ui.memo(memo_id, placed.deps_key, |ui| {
+                let Some(item) = plan() else {
                     return block(0., 0.);
                 };
                 let (inner, _, b) = render_widget_body_inner(
+                    ui, tree, item, memo_id, rel, pictures, at, policy_key, mode,
+                );
+                built = b;
+                inner
+            });
+            self.built += built;
+            (el, placed)
+        } else {
+            let drawn = plan().map(|item| {
+                render_widget_memo(
                     ui,
                     tree,
                     item,
                     memo_id,
-                    host.map(|_| host_rel),
-                    pictures,
-                    (scale, dpr, device, level),
+                    rel,
+                    self.pictures,
+                    at,
                     policy_key,
                     mode,
-                );
-                slow_built = b;
-                inner
+                    sig,
+                )
             });
-            built += slow_built;
-            let el = wrap_widget_surface(
-                ui,
-                face,
-                n,
-                wd,
-                cached.rect,
-                scale,
-                (cached.shift_x, cached.shift_y, cached.box_w, cached.box_h),
-                el,
-            );
-            let group = groups.entry(host).or_default();
-            group.push(place_at(el, cached.place_x as f32, cached.place_y as f32));
-            if region_kind != 0 {
-                regions.push((
-                    n,
-                    host,
-                    group.len(),
-                    [cached.x, cached.y, cached.rect.width, cached.rect.height],
-                    region_kind == 2,
-                ));
-                group.push(block(0., 0.));
+            let (el, placed) = match drawn {
+                Some((el, placed, built)) => {
+                    self.built += built;
+                    (Some(el), placed)
+                }
+                None => (None, index::CachedWidgetSlot::hidden(sig)),
+            };
+            if let Some(entry) = self.cache.slots.get_mut(slot) {
+                *entry = Some(placed);
             }
-            continue;
-        }
-
-        // Slow path: widget state changed or cold cache.
-        let Some(item) =
-            plan::plan_widget_indexed(tree, p, above, n, raw, bare, scale, (held, over), mode)
-        else {
-            if let Some(slot_entry) = cache_guard.slots.get_mut(slot_idx) {
-                *slot_entry = Some(index::CachedWidgetSlot {
-                    state_sig,
-                    deps_key: 0,
-                    hidden: true,
-                    rect: model::Rect::default(),
-                    x: 0.0,
-                    y: 0.0,
-                    place_x: 0.0,
-                    place_y: 0.0,
-                    shift_x: 0.0,
-                    shift_y: 0.0,
-                    box_w: 0.0,
-                    box_h: 0.0,
-                });
-            }
-            continue;
+            let Some(el) = el else {
+                return;
+            };
+            (el, placed)
         };
-        let (el, slot, b) = render_widget_memo(
-            ui,
-            tree,
-            item,
-            memo_id,
-            host.map(|_| host_rel),
-            pictures,
-            (scale, dpr, device, level),
-            policy_key,
-            mode,
-            state_sig,
-        );
-        built += b;
-        if let Some(slot_entry) = cache_guard.slots.get_mut(slot_idx) {
-            *slot_entry = Some(slot);
-        }
         let el = wrap_widget_surface(
             ui,
             face,
             n,
             wd,
-            slot.rect,
+            placed.rect,
             scale,
-            (slot.shift_x, slot.shift_y, slot.box_w, slot.box_h),
+            (placed.shift_x, placed.shift_y, placed.box_w, placed.box_h),
             el,
         );
-        let group = groups.entry(host).or_default();
-        group.push(place_at(el, slot.place_x as f32, slot.place_y as f32));
-        if region_kind != 0 {
-            regions.push((
-                n,
-                host,
-                group.len(),
-                [slot.x, slot.y, slot.rect.width, slot.rect.height],
-                region_kind == 2,
-            ));
-            group.push(block(0., 0.));
+        out.push(place_at(el, placed.place_x as f32, placed.place_y as f32));
+        // An unfolded region has layers of its own, beside this group.
+        if index.region_kinds.get(slot) == Some(&1) && !index.layers.contains_key(&Some(n)) {
+            out.extend(self.region(ui, slot, |page, ui, host, _, els| {
+                for &child in index.children.get(&host).into_iter().flatten() {
+                    page.widget(ui, child as usize, els);
+                }
+            }));
         }
     }
-    drop(cache_guard);
-
-    (
-        finalize_page_regions(ui, face, tree, scale, (w, h), groups, regions),
-        built,
-    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1977,7 +2147,7 @@ fn render_widget_impl(
     let shift_y = pad_t;
     let box_w = (r.width + shift_x).max(max_x + shift_x);
     let box_h = (r.height + shift_y).max(max_y + shift_y);
-    let kind_key = kind_memo_key(&wd.kind, wd.rect.width);
+    let kind_key = kind_key(wd);
     let deps = (
         (
             lit.map(|(o, (t, peak, over), r)| {
@@ -2028,38 +2198,10 @@ fn render_widget_impl(
                 }
                 _ => None,
             },
+            (colors_key(&wd.colors), wd.meter_range),
             (
-                wd.colors.background,
-                wd.colors.off,
-                wd.colors.on,
-                wd.colors.peak,
-            ),
-            (
-                wd.colors.bar,
-                wd.colors.overload,
-                wd.colors.wave,
-                wd.colors.zero_line,
-                wd.meter_range,
-            ),
-            (
-                wd.table_inner_edge.map(|e| e.visible),
+                wd.table_inner_edge.map(|e| (e.visible, e.color)),
                 table_style_key(table_style),
-                match wd.kind {
-                    Kind::Table {
-                        columns,
-                        range,
-                        bipolar,
-                        steps_shown,
-                        ..
-                    } => Some((
-                        columns,
-                        range.min.to_bits(),
-                        range.max.to_bits(),
-                        bipolar,
-                        steps_shown,
-                    )),
-                    _ => None,
-                },
             ),
             wd.hide.background,
             bare,
@@ -3244,6 +3386,8 @@ fn carets(font: Option<&morf::Font>, text: &str, size: f64) -> Vec<(usize, f64)>
     out
 }
 
+#[cfg(test)]
+mod isolation_tests;
 #[cfg(test)]
 mod tests;
 

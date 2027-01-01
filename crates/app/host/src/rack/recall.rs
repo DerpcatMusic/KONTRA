@@ -450,8 +450,10 @@ impl Rack {
         let same = |d: &ir::Diagnostic, n: &ir::Diagnostic| {
             (d.impact, &d.feature) == (n.impact, &n.feature)
         };
-        old.diagnostics
-            .retain(|d| !diagnostics.iter().any(|n| same(d, n)));
+        // Its interface was built anew: an earlier failure no longer stands.
+        old.diagnostics.retain(|d| {
+            d.feature != crate::view::NOT_BUILT && !diagnostics.iter().any(|n| same(d, n))
+        });
         old.diagnostics.extend(diagnostics);
         // Its waveform displays keep the zone samples they show.
         #[cfg(feature = "compat")]
@@ -528,17 +530,17 @@ pub(super) fn started(
     let mut engine = Box::new(Engine::new(Arc::new(plan), client.clone(), rate));
     super::requests::init_tables(&mut engine, &client);
     #[cfg(feature = "compat")]
-    let view = {
+    let (view, diagnostics) = {
         let pages: Vec<Option<kontra_lua::Ui>> = faces.iter().map(|_| None).collect();
-        crate::view::View::of(faces, &pages, &engine, path)
+        crate::view::View::of_with_diagnostics(faces, &pages, &engine, path)
     };
     #[cfg(not(feature = "compat"))]
-    let view = crate::view::View::of(&[], &engine, path);
+    let (view, diagnostics) = crate::view::View::of_with_diagnostics(&[], &engine, path);
     Started {
         engine,
         slots,
         view,
-        diagnostics: Vec::new(),
+        diagnostics,
         #[cfg(feature = "compat")]
         snapshot_base: None,
     }

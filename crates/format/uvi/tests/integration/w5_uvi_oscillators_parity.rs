@@ -177,6 +177,7 @@ fn render_instrument_at_rate(
             tune: g.tune,
         };
         pg.keytrack = g.keytrack;
+        pg.bus = g.bus;
         pg.inserts = g.inserts.clone();
         let osc_tune = g
             .generator
@@ -223,6 +224,17 @@ fn render_instrument_at_rate(
 
     let mut plan = Plan::new(zones, 16);
     plan.groups = groups;
+    for bus in inst.buses.iter().skip(1) {
+        plan.buses.push(kontra_engine::Bus {
+            name: bus.name.clone(),
+            gain: db_to_lin(bus.volume_db),
+            pan: bus.pan,
+            inserts: bus.inserts.clone(),
+            sends: bus.sends.clone(),
+            to_main: bus.to_main,
+            ..plan.buses[0].clone()
+        });
+    }
     plan.inserts = inst.inserts.clone();
     let mut engine = Engine::new(Arc::new(plan), store.client(), out_rate);
     let mut out = vec![[0.0f32; 2]; frames];
@@ -421,6 +433,41 @@ fn uvi_omega_supervp_scrub_texture_l2_audio_parity_with_and_without_samples() {
     }
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn analog_stack_waveforms_share_the_layer_fader_and_play_settings() {
+    let load = |gain: f32| {
+        load_uvip_xml(&format!(
+            r#"<UVI4><Program><Layers>
+              <Layer Gain="{gain}" CustomPolyphony="2" PlayMode="1" PortamentoTime="0.125" VelocityCurve="1">
+                <Keygroups><Keygroup><Oscillators>
+                  <MinBlepGeneratorStack Waveform1="0" Gain1="1" Waveform2="3" Gain2="1" Octave2="1"/>
+                </Oscillators></Keygroup></Keygroups>
+              </Layer>
+            </Layers></Program></UVI4>"#
+        ))
+    };
+    let loud = load(1.0);
+    let quiet = load(0.25);
+    let full = render_instrument(&loud, 60, 4096);
+    let reduced = render_instrument(&quiet, 60, 4096);
+    assert!(rms(&full) > 1e-3);
+    let ratio = rms(&reduced) / rms(&full);
+    assert!((ratio - 0.25).abs() < 1e-4, "layer gain ratio {ratio}");
+
+    let [first, second] = loud.groups.as_slice() else {
+        panic!("the two waveforms must produce separate groups");
+    };
+    assert_ne!(first.bus, 0);
+    assert_eq!(second.bus, first.bus);
+    assert!(first.voice_group.is_some() && first.glide.is_some());
+    assert_eq!(second.voice_group, first.voice_group);
+    assert_eq!(second.glide, first.glide);
+    assert_eq!(first.shapers[0].source, ir::Source::Velocity);
+    assert_eq!(second.shapers, first.shapers);
+    assert!(!first.mods.is_empty());
+    assert_eq!(second.mods, first.mods);
 }
 
 #[test]

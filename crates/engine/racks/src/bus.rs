@@ -1165,12 +1165,14 @@ impl PreparedGroupRacks {
                 .iter()
                 .any(|n| matches!(n.kind, ir::GraphNodeKind::GroupInput { .. }))
         });
-        let built = build_chains_for(
-            groups,
+        let guarded = group_racks::groups_with_zone_pan_guard(groups, &plan.zones);
+        let built = build_chains_for_with_redirects(
+            &guarded,
             &voice_units,
             &plan.impulses,
             plan.buses.len(),
             has_graph,
+            plan.redirects_output(),
             rate,
         );
         let most_units = voice_units.iter().map(|u| u.len()).max().unwrap_or(0);
@@ -1215,6 +1217,41 @@ pub struct PreparedRacks {
 }
 
 impl PreparedRacks {
+    /// Only a change in execution sites needs new racks. The editor calls this
+    /// off the audio thread, before publishing the edited group.
+    #[must_use]
+    pub fn for_group_edit(
+        old: &plan::Group,
+        plan: &plan::Plan,
+        index: usize,
+        rate: u32,
+    ) -> Option<Self> {
+        let new = plan.groups.get(index)?;
+        if new.inserts.is_empty() {
+            return None;
+        }
+        let before = voice_rack::template(old, rate);
+        let after = voice_rack::template(new, rate);
+        if before
+            .iter()
+            .map(|u| u.insert)
+            .eq(after.iter().map(|u| u.insert))
+            && group_racks::split(old, &before) == group_racks::split(new, &after)
+        {
+            return None;
+        }
+        // A route edit replaces neither the slot definitions nor the script knobs.
+        Some(Self {
+            groups: Some(PreparedGroupRacks::build_from(
+                &plan.groups,
+                plan,
+                rate,
+                Vec::new(),
+            )),
+            ..Self::default()
+        })
+    }
+
     /// Builds replacement racks and chains from `plan` at `rate` for dirty targets. Not real-time.
     #[must_use]
     pub fn build(

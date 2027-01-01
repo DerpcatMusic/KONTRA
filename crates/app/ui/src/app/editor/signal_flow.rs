@@ -1,11 +1,5 @@
-//! The `Setup` tab: unmistakable left-to-right signal flow on `Plane::Stage`
-//! (`SOURCE & AMP → GROUP FX → OUTPUT`) with the `Modulators` dock cleanly below.
-//!
-//! Every parameter grid uses `ui::section` + `ui::fields` (`4 px` gutters, `8 px` padding — zero
-//! touching black brick walls), `ParamKind::Level` for dB levels, `mod_link::target` for
-//! Right-edge modulation depth badges and drag-to-modulate highlights, `ui::effect_picker` for
-//! searchable effect insertion, and KONTRA's real reusable `mixer::strip::render_channel_strip`
-//! for the Output channel.
+//! Sound shares the current group, modulation bank and mixer channel across
+//! the source editor and the signal graph. Only the central view scrolls.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -27,17 +21,14 @@ use morf_kit_curve::{CurveConstraints, CurveModel, Knot, PointSpec, SegmentMode}
 use morf_kit_data::{ResponsePlotCanvas, curve_filled, guide_line, response_plot_canvas};
 
 use super::super::Action;
-use super::super::mixer::strip::{
-    PanSlot, SmSlot, StripSpec, fx_summary, output_label, render_channel_strip,
-};
+use super::super::mixer::strip::{PanSlot, SmSlot, StripSpec, output_label, render_channel_strip};
 use super::bus_rows;
-use super::mod_link::{self, LinkCx, SourceFace};
+use super::mod_link::{self, LinkCx};
 use super::mod_reach;
-use super::modulation::{LFO_SHAPES, is_shapeless, lfo_curve_value, lfo_value, random_sample};
 use super::widgets::{
-    WorkbenchTab, WorkbenchUiState, bus_color, drag_tx_id, emit_edit, format_pan, hash_val,
-    is_spoken, leading_number, mod_ring_for_target, resolve_group, shown_scale, source_color,
-    strongest_mod_route, target_groups,
+    WorkbenchTab, WorkbenchUiState, bus_color, drag_tx_id, emit_edit, hash_val, is_spoken,
+    leading_number, mod_ring_for_target, resolve_group, shown_scale, strongest_mod_route,
+    target_groups,
 };
 
 /// Maximum group FX slots before `+ Add effect` disables cleanly.
@@ -47,15 +38,10 @@ const SUSTAIN_FLOOR_DB: f64 = -60.0;
 /// Opacity of a disabled `+` trigger when all 8 slots are occupied.
 const DISABLED_OPACITY: f32 = 0.42;
 
-const PLAYED_MOD_SOURCES: [&str; 7] = [
-    "Amp Env",
-    "Velocity",
-    "Mod Wheel (CC1)",
-    "Aftertouch",
-    "Key Position",
-    "Pitch Bend",
-    "Random",
-];
+// Keep the focused curve, sources and route controls usable beside the channel grid.
+const BANK_MIN_WIDTH: f32 = CONTROL * 22.5;
+mod bank;
+use bank::modulators_band;
 
 const DEFAULT_SETUP_EFFECTS: &[EffectKind<'static>] = &[
     EffectKind {
@@ -225,6 +211,9 @@ fn is_level_param(name: &str, readout: &str) -> bool {
             || lower.contains("sustain"))
 }
 
+mod graph;
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn view(
     ui: &mut Ui,
     t: &Tokens,
@@ -233,6 +222,8 @@ pub(super) fn view(
     selection: &mut EditorSelection,
     state: &mut WorkbenchUiState,
     out: &mut Vec<Action>,
+    p: &super::Part,
+    pane_h: f32,
 ) -> El {
     let part_u8 = u8::try_from(part).unwrap_or(0);
     // A bus is selected: show its own controls, never a group's.
@@ -263,9 +254,14 @@ pub(super) fn view(
     }
     if let Some(bus) = bus {
         bands.push(bus_rows::view(
-            ui, t, snap, part, bus, selection, state, out,
+            ui, t, snap, part, bus, selection, state, out, p,
         ));
-        return ui::region(t, Plane::Stage, group(t, bands).pad(SPACE)).w(Len::Pct(100.0));
+        return super::scroll_pane(
+            t,
+            part,
+            ui::region(t, Plane::Stage, group(t, bands).pad(SPACE)),
+            pane_h,
+        );
     }
     let Some(g) = active_group else {
         if snap.groups.is_empty() {
@@ -310,7 +306,12 @@ pub(super) fn view(
                 strip(t, choices).pad(SPACE),
             ));
         }
-        return ui::region(t, Plane::Stage, group(t, bands).pad(SPACE)).w(Len::Pct(100.0));
+        return super::scroll_pane(
+            t,
+            part,
+            ui::region(t, Plane::Stage, group(t, bands).pad(SPACE)),
+            pane_h,
+        );
     };
 
     let targets = target_groups(snap, selection.edit_all_groups, g.index);
@@ -325,39 +326,264 @@ pub(super) fn view(
     let mut local = std::mem::take(ui.local::<SetupLocalState>(local_id.as_str()));
     let mut overlays: Vec<El> = Vec::new();
 
-    // Stage 1: SOURCE & AMP (source mode, mix, and compact Amp Envelope with horizontal A H D S R)
-    let stage_source = source_and_amp_stage(ui, t, link_cx, g, state, out);
-    // Stage 2: GROUP FX (Phase Plant / Falcon vertical stack of active effects + searchable picker)
-    let (stage_fx, fx_picker_el) = group_fx_stage(
-        ui, t, link_cx, part_u8, g, selection, state, &mut local, out,
+    // The channel strip and modulation bank stay put while processing scrolls.
+    let samples =
+        sample_focus(ui, t, snap, part, selection, state, out).id(format!("ed-{part}-sf-samples"));
+    let center = if state.setup_graph_open {
+        let board = graph::view(ui, t, snap, part, selection, state, out, p.output);
+        let amp = amp_envelope_block(ui, t, link_cx, g, state, out);
+        group(t, [board.shrink(0), samples.shrink(0), amp.shrink(0)])
+    } else {
+        let source = source_and_amp_stage(ui, t, link_cx, g, state, out);
+        let (effects, picker) = group_fx_stage(
+            ui, t, link_cx, part_u8, g, selection, state, &mut local, out,
+        );
+        overlays.push(picker);
+        let processors = strip_nowrap(t, [source.flex(1.25).min_w(0), effects.flex(1.).min_w(0)])
+            .align(Align::Start);
+        group(t, [samples.shrink(0), processors.shrink(0)])
+    };
+    bands.push(
+        super::scroll_pane(t, part, center, pane_h)
+            .flex(1.0)
+            .min_h(0),
     );
-    overlays.push(fx_picker_el);
-    // Stage 3: OUTPUT (reusable KONTRA mixer channel strip for the active group's destination bus)
-    let stage_output =
-        output_strip_stage(ui, t, snap, part, part_u8, g, selection, &mut overlays, out);
+    let maximized = *ui.local::<bool>(format!("ed-{part}-sf-max"));
+    if !maximized {
+        let bank = modulators_band(ui, t, link_cx, g, selection, state, out);
+        let bank = bank
+            .min_w(BANK_MIN_WIDTH)
+            .shrink(0)
+            .id(format!("ed-{part}-sf-bank"));
+        let viewport = format!("ed-{part}-sf-bank-view");
+        let width = ui
+            .rect(&viewport)
+            .map_or(BANK_MIN_WIDTH, |r| r.w.max(BANK_MIN_WIDTH));
+        if ui
+            .rect(format!("ed-{part}-sf-bank"))
+            .is_none_or(|r| (r.w - width).abs() > 0.5)
+        {
+            ui.request_frame();
+        }
+        bands.push(
+            row([bank.w(width)])
+                .w(Len::Fill)
+                .scroll_x()
+                .shrink(0)
+                .id(viewport),
+        );
+    }
+    let before_rail = selection.pillar;
+    let hidden = *ui.local::<bool>(format!("ed-{part}-sf-hidden"));
+    let strip = if hidden || maximized {
+        row([])
+    } else {
+        mixer_rail::view(
+            ui,
+            t,
+            snap,
+            part,
+            part_u8,
+            g,
+            selection,
+            &mut overlays,
+            out,
+            p,
+            pane_h,
+        )
+    };
+    if before_rail != selection.pillar && selection.pillar == EditorPillar::Processing {
+        state.sub_tab = WorkbenchTab::MixInspector;
+        state.last_pillar = selection.pillar;
+        state.selected_fx_slot = Some(usize::from(selection.rack_fx_slot));
+        ui.request_frame();
+    }
+    *ui.local::<SetupLocalState>(local_id.as_str()) = local;
+    let workspace = group(t, bands).flex(1.0).min_w(0).h(Len::Fill);
+    let body = strip_nowrap(t, [workspace, strip.shrink(0)])
+        .align(Align::Stretch)
+        .h(pane_h)
+        .w(Len::Fill);
+    stack([body].into_iter().chain(overlays))
+        .w(Len::Fill)
+        .h(pane_h)
+        .id(format!("ed-{part}-sf-pane"))
+}
 
-    let flow_arrow = || row![mono(t, "→")].center().shrink(0);
-    let top_flow = strip_nowrap(
+/// Only a deliberate zone selection requests peaks. A group can have thousands
+/// of velocity layers, and the first one need not be the sample being edited.
+fn sample_focus(
+    ui: &mut Ui,
+    t: &Tokens,
+    snap: &EditorSnapshot,
+    part: usize,
+    selection: &mut EditorSelection,
+    state: &mut WorkbenchUiState,
+    out: &mut Vec<Action>,
+) -> El {
+    use super::mapping_wave::{short_sample_name, zone_wave};
+    let Some(grp) = resolve_group(snap, selection, state) else {
+        return row([]);
+    };
+    let count = snap
+        .groups
+        .iter()
+        .find(|g| g.index == grp)
+        .map_or(0, |g| g.zone_count);
+    let current = match selection.scope {
+        EditScope::Zone { group, zone, .. } if group == grp => snap
+            .zones
+            .iter()
+            .find(|z| z.index == zone && z.group == grp),
+        _ => None,
+    };
+    let open = current.map(|z| z.index);
+    snap.peak_wants.show(open, open);
+    let id = format!("ed-{part}-sf-sample");
+    let map = ui::press(
+        ui,
+        t,
+        format!("{id}-map"),
+        None,
+        "Edit map",
+        PressTone::Quiet,
+    );
+    if map.changed {
+        selection.pillar = EditorPillar::Components;
+        state.sub_tab = WorkbenchTab::Map;
+        state.last_pillar = selection.pillar;
+    }
+    let mut items = Vec::new();
+    for (icon, forward) in [(Icon::Left, false), (Icon::Right, true)] {
+        let action = if forward {
+            "Next sample"
+        } else {
+            "Previous sample"
+        };
+        let button = ui::press(
+            ui,
+            t,
+            format!("{id}-{}", if forward { "next" } else { "prev" }),
+            Some(icon),
+            action,
+            PressTone::Quiet,
+        );
+        if button.changed {
+            let mut zones = snap.zones.iter().filter(|z| z.group == grp);
+            let target = if forward {
+                zones
+                    .clone()
+                    .find(|z| open.is_none_or(|i| z.index > i))
+                    .or_else(|| zones.next())
+            } else {
+                zones
+                    .clone()
+                    .rev()
+                    .find(|z| open.is_none_or(|i| z.index < i))
+                    .or_else(|| zones.next_back())
+            };
+            if let Some(z) = target {
+                state.select_zone_plain(part as u8, grp, z.index, selection);
+                ui.request_frame();
+            }
+        }
+        items.push(button.el.tip(action));
+    }
+    let name = current.map_or_else(
+        || {
+            if count > 4 {
+                format!("Samples  1–4 of {count}")
+            } else {
+                "Samples".into()
+            }
+        },
+        |z| short_sample_name(&z.sample_name, z.index),
+    );
+    items.push(
+        ui::text(t, name, TextSize::Caption, TextTone::Primary)
+            .min_w(0)
+            .flex(1.0),
+    );
+    if let Some(z) = current {
+        items.push(mono(
+            t,
+            &format!(
+                "{}–{}  vel {}–{}",
+                kontra_design::note_name(z.key_lo),
+                kontra_design::note_name(z.key_hi),
+                z.vel_lo,
+                z.vel_hi
+            ),
+        ));
+    }
+    items.push(map.el);
+    let head = strip_nowrap(t, items).align(Align::Center).h(CONTROL);
+    let Some(zone) = current else {
+        // Enumerate only visible choices. Do not read a sample before it is selected.
+        let mut list = Vec::new();
+        for z in snap.zones.iter().filter(|z| z.group == grp).take(4) {
+            let key = format!("{id}-zone-{}", z.index);
+            if activated(ui, &key) {
+                state.select_zone_plain(part as u8, grp, z.index, selection);
+                ui.request_frame();
+            }
+            let name = short_sample_name(&z.sample_name, z.index);
+            let range = format!(
+                "{}–{}   vel {}–{}",
+                kontra_design::note_name(z.key_lo),
+                kontra_design::note_name(z.key_hi),
+                z.vel_lo,
+                z.vel_hi
+            );
+            let line = strip_nowrap(
+                t,
+                [
+                    ui::text(t, &name, TextSize::Body, TextTone::Primary)
+                        .flex(1.)
+                        .min_w(0),
+                    mono(t, &range),
+                ],
+            )
+            .align(Align::Center)
+            .pad((SPACE, 0.))
+            .h(CONTROL);
+            list.push(
+                ui::region(t, Plane::Well, line)
+                    .id(&key)
+                    .cursor(Cursor::Pointer)
+                    .tip(z.sample_name.clone())
+                    .control(A11y::new(name, "button")),
+            );
+        }
+        if list.is_empty() {
+            return row([]);
+        }
+        return ui::region(
+            t,
+            Plane::Panel,
+            ui::down(t, std::iter::once(head).chain(list)),
+        );
+    };
+    let wave = if zone.peaks.is_empty() {
+        ui::text(
+            t,
+            "No waveform available",
+            TextSize::Caption,
+            TextTone::Secondary,
+        )
+    } else {
+        zone_wave(t, &id, zone, [0., 1.], 512, Tone::Accent)
+    };
+    let mix = super::mapping_wave::zone_mix(ui, t, part, zone, &[zone], out);
+    let detail = strip_nowrap(
         t,
         [
-            stage_source.flex(1.35).min_w(0),
-            flow_arrow(),
-            stage_fx.flex(1.0).min_w(0),
-            flow_arrow(),
-            stage_output.shrink(0),
+            ui::region(t, Plane::Well, wave).flex(1.0).min_w(0),
+            group(t, mix).w(CONTROL * 7.).shrink(0),
         ],
     )
-    .align(Align::Stretch)
-    .shrink(0);
-    bands.push(top_flow);
-
-    // Bottom Band: MODULATORS (draggable source handles, compact LFO cards, routes — no nested Full Dock)
-    bands.push(modulators_band(ui, t, link_cx, g, selection, state, out));
-
-    *ui.local::<SetupLocalState>(local_id.as_str()) = local;
-
-    let body = ui::region(t, Plane::Stage, group(t, bands).pad(SPACE)).w(Len::Pct(100.0));
-    stack([body].into_iter().chain(overlays)).w(Len::Pct(100.0))
+    .align(Align::Stretch);
+    ui::region(t, Plane::Panel, ui::down(t, [head, detail]))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -387,6 +613,7 @@ fn path_line(
     );
     if inst.changed {
         selection.scope = EditScope::Part(part_u8);
+        state.explicit_root = true;
     }
     let mut crumbs: Vec<El> = vec![inst.el];
     let here = |name: &str| {
@@ -435,7 +662,66 @@ fn path_line(
         &mut state.setup_master_open,
         true,
     );
-    ui::head(t, Plane::Panel, strip_nowrap(t, crumbs), master.el)
+    let tools = if active_group.is_some() && bus.is_none() {
+        let graph = ui::switch(
+            ui,
+            t,
+            format!("ed-{part}-sf-graph"),
+            SwitchKind::Plain,
+            "Graph",
+            &mut state.setup_graph_open,
+            true,
+        );
+        let key = format!("ed-{part}-sf-hidden");
+        let mut visible =
+            !*ui.local::<bool>(&key) && !*ui.local::<bool>(format!("ed-{part}-sf-max"));
+        let mixer = ui::switch(
+            ui,
+            t,
+            format!("ed-{part}-sf-mixer"),
+            SwitchKind::Plain,
+            "Mixer",
+            &mut visible,
+            true,
+        );
+        if graph.changed || mixer.changed || master.changed {
+            ui.request_frame();
+        }
+        if mixer.changed {
+            *ui.local::<bool>(&key) = !visible;
+        }
+        let max_key = format!("ed-{part}-sf-max");
+        let mut full = *ui.local::<bool>(&max_key) && !mixer.changed;
+        let expand = ui::press(
+            ui,
+            t,
+            format!("ed-{part}-sf-expand"),
+            Some(if full { Icon::Down } else { Icon::Up }),
+            if full {
+                "Restore panels"
+            } else {
+                "Maximize editor"
+            },
+            PressTone::Quiet,
+        );
+        if expand.changed {
+            full = !full;
+            ui.request_frame();
+        }
+        *ui.local::<bool>(&max_key) = full;
+        ui::across(
+            t,
+            [
+                graph.el.tip("Show signal paths across groups"),
+                mixer.el.tip("Show or hide the channel strips"),
+                master.el,
+                expand.el,
+            ],
+        )
+    } else {
+        master.el
+    };
+    ui::head(t, Plane::Panel, strip_nowrap(t, crumbs).min_w(0), tools)
 }
 
 fn master_bars(
@@ -467,13 +753,7 @@ fn master_bars(
         ui,
         t,
         ParamKind::Bar,
-        &mut ScalarValue::new(format!("{prefix}-pan"), &mut pan, -1.0..=1.0)
-            .label("Pan")
-            .default(0.0)
-            .bipolar(true)
-            .format(format_pan)
-            .no_parse()
-            .widest_text("L100"),
+        &mut ui::pan_value(format!("{prefix}-pan"), &mut pan),
         None,
     );
 
@@ -481,12 +761,7 @@ fn master_bars(
         ui,
         t,
         ParamKind::Box,
-        &mut ScalarValue::new(format!("{prefix}-tune"), &mut tune, -24.0..=24.0)
-            .label("Tune")
-            .default(0.0)
-            .unit(" st")
-            .format(|v| format!("{v:+.1} st"))
-            .widest_text("-24.0 st"),
+        &mut ui::tune_value(format!("{prefix}-tune"), &mut tune),
         None,
     );
 
@@ -510,9 +785,99 @@ fn master_bars(
     )
 }
 
-/// Stage 1: `SOURCE & AMP` — playback source metadata, breathable `ui::fields` (`Volume` as
-/// `Level`, `Pan` as `Bar`, `Tune` as `Box`, `Keytrack`, `Speed`, `Bus`) wrapped in
-/// `mod_link::target`, and the compact Amp Envelope (`Plane::Well` + horizontal `A H D S R`).
+/// Share the same ranges, undo grouping and modulation targets across Sound and Graph.
+fn group_mix(
+    ui: &mut Ui,
+    t: &Tokens,
+    cx: LinkCx<'_>,
+    g: &EditorGroup,
+    state: &mut WorkbenchUiState,
+    out: &mut Vec<Action>,
+) -> [El; 3] {
+    let part = cx.part;
+    let targets = cx.groups;
+    let prefix = format!("ed-{part}-sf-grp-{}", g.index);
+    // Volume (`ParamKind::Level`, left-to-right fill) wrapped in `mod_link::target`
+    let mut vol = f64::from(g.volume_db);
+    let vol_r = ui::param(
+        ui,
+        t,
+        ParamKind::Level,
+        &mut ScalarValue::new(format!("{prefix}-vol"), &mut vol, -60.0..=12.0)
+            .label("Volume")
+            .default(0.0)
+            .unit(" dB")
+            .format(|v| format!("{v:+.1} dB"))
+            .widest_text("-60.0 dB"),
+        None,
+    );
+    let vol_el = mod_link::target(
+        ui,
+        t,
+        cx,
+        &mut state.mod_link,
+        (&format!("{prefix}-vol-mod"), "Volume"),
+        vol_r.el,
+        out,
+    );
+
+    // Pan (`ParamKind::Bar`, bipolar) wrapped in `mod_link::target`
+    let mut pan = f64::from(g.pan);
+    let pan_r = ui::param(
+        ui,
+        t,
+        ParamKind::Bar,
+        &mut ui::pan_value(format!("{prefix}-pan"), &mut pan),
+        None,
+    );
+    let pan_el = mod_link::target(
+        ui,
+        t,
+        cx,
+        &mut state.mod_link,
+        (&format!("{prefix}-pan-mod"), "Pan"),
+        pan_r.el,
+        out,
+    );
+
+    // Tune (`ParamKind::Bar`) wrapped in `mod_link::target`
+    let mut tune = f64::from(g.tune_semitones);
+    let tune_r = ui::param(
+        ui,
+        t,
+        ParamKind::Box,
+        &mut ui::tune_value(format!("{prefix}-tune"), &mut tune),
+        None,
+    );
+    let tune_el = mod_link::target(
+        ui,
+        t,
+        cx,
+        &mut state.mod_link,
+        (&format!("{prefix}-tune-mod"), "Pitch"),
+        tune_r.el,
+        out,
+    );
+
+    if vol_r.changed || pan_r.changed || tune_r.changed {
+        for &gid in targets {
+            emit_edit(
+                out,
+                part,
+                drag_tx_id(part, 2, gid, 0),
+                EditOp::SetGroupGainPanTune {
+                    group: gid,
+                    volume_db: vol as f32,
+                    pan: pan as f32,
+                    tune_semitones: tune as f32,
+                },
+            );
+        }
+    }
+
+    [vol_el, pan_el, tune_el]
+}
+
 #[allow(clippy::too_many_lines)]
 fn source_and_amp_stage(
     ui: &mut Ui,
@@ -620,94 +985,7 @@ fn source_and_amp_stage(
 
     let prefix = format!("ed-{part}-sf-grp-{}", g.index);
 
-    // Volume (`ParamKind::Level`, left-to-right fill) wrapped in `mod_link::target`
-    let mut vol = f64::from(g.volume_db);
-    let vol_r = ui::param(
-        ui,
-        t,
-        ParamKind::Level,
-        &mut ScalarValue::new(format!("{prefix}-vol"), &mut vol, -60.0..=12.0)
-            .label("Volume")
-            .default(0.0)
-            .unit(" dB")
-            .format(|v| format!("{v:+.1} dB"))
-            .widest_text("-60.0 dB"),
-        None,
-    );
-    let vol_el = mod_link::target(
-        ui,
-        t,
-        cx,
-        &mut state.mod_link,
-        (&format!("{prefix}-vol-mod"), "Volume"),
-        vol_r.el,
-        out,
-    );
-
-    // Pan (`ParamKind::Bar`, bipolar) wrapped in `mod_link::target`
-    let mut pan = f64::from(g.pan);
-    let pan_r = ui::param(
-        ui,
-        t,
-        ParamKind::Bar,
-        &mut ScalarValue::new(format!("{prefix}-pan"), &mut pan, -1.0..=1.0)
-            .label("Pan")
-            .default(0.0)
-            .bipolar(true)
-            .format(format_pan)
-            .no_parse()
-            .widest_text("L100"),
-        None,
-    );
-    let pan_el = mod_link::target(
-        ui,
-        t,
-        cx,
-        &mut state.mod_link,
-        (&format!("{prefix}-pan-mod"), "Pan"),
-        pan_r.el,
-        out,
-    );
-
-    // Tune (`ParamKind::Box`) wrapped in `mod_link::target`
-    let mut tune = f64::from(g.tune_semitones);
-    let tune_r = ui::param(
-        ui,
-        t,
-        ParamKind::Box,
-        &mut ScalarValue::new(format!("{prefix}-tune"), &mut tune, -24.0..=24.0)
-            .label("Tune")
-            .default(0.0)
-            .unit(" st")
-            .format(|v| format!("{v:+.1} st"))
-            .widest_text("-24.0 st"),
-        None,
-    );
-    let tune_el = mod_link::target(
-        ui,
-        t,
-        cx,
-        &mut state.mod_link,
-        (&format!("{prefix}-tune-mod"), "Pitch"),
-        tune_r.el,
-        out,
-    );
-
-    if vol_r.changed || pan_r.changed || tune_r.changed {
-        for &gid in targets {
-            emit_edit(
-                out,
-                part,
-                drag_tx_id(part, 2, gid, 0),
-                EditOp::SetGroupGainPanTune {
-                    group: gid,
-                    volume_db: vol as f32,
-                    pan: pan as f32,
-                    tune_semitones: tune as f32,
-                },
-            );
-        }
-    }
+    let [vol_el, pan_el, tune_el] = group_mix(ui, t, cx, g, state, out);
 
     let mut keytrack = f64::from(g.keytrack);
     let kt_r = ui::param(
@@ -1013,12 +1291,12 @@ fn amp_envelope_block(
         }
     }
 
+    let section_id = format!("{prefix}-section");
+    let height = plot_height(ui, part, &section_id, &curve_id, CONTROL * 3.5);
     let canvas = ui::region(
         t,
         Plane::Well,
-        stack![env_curve, note_off]
-            .h(CONTROL * 3.5)
-            .w(Len::Pct(100.0)),
+        stack![env_curve, note_off].h(height).w(Len::Pct(100.0)),
     );
     let fields = ui::fields(t, CONTROL * 3.5, vec![a_el, h_r.el, d_el, s_r.el, r_el]);
     ui::down(
@@ -1034,6 +1312,26 @@ fn amp_envelope_block(
             fields,
         ],
     )
+    .id(section_id)
+}
+
+/// The last plot can use spare space. Subtract the previous plot from the
+/// measurement so resizing is stable and scrolling never changes its height.
+fn plot_height(ui: &mut Ui, part: usize, section: &str, plot: &str, default: f32) -> f32 {
+    let Some((viewport, (end, curve))) = ui
+        .rect(format!("ed-{part}-main-scroll"))
+        .zip(ui.rect(section).zip(ui.rect(plot)))
+    else {
+        ui.request_frame();
+        return default;
+    };
+    let scrolled = ui.scroll_offset(format!("ed-{part}-main-scroll")).y;
+    let fixed = end.y - viewport.y + scrolled + end.h - curve.h;
+    let height = (viewport.h - fixed - TIGHT).clamp(CONTROL * 2., CONTROL * 12.);
+    if (height - curve.h).abs() > 0.5 {
+        ui.request_frame();
+    }
+    height
 }
 
 fn fx_signal_glyph(kind: &str) -> SignalGlyph {
@@ -1172,7 +1470,7 @@ fn group_fx_stage(
         t,
         format!("ed-{part}-sf-fx-open-rack"),
         None,
-        "Mix FX",
+        "Edit chain",
         PressTone::Quiet,
     );
     if rack.changed {
@@ -1271,6 +1569,7 @@ fn group_fx_stage(
             emit_edit(out, part, 0, EditOp::RemoveEffect { scope, slot });
         }
 
+        let title = super::widgets::effect_title(snap, fx);
         let mod_lead = strip_nowrap(
             t,
             [
@@ -1280,7 +1579,7 @@ fn group_fx_stage(
                     .shrink(0),
                 ui::text(
                     t,
-                    &fx.kind,
+                    title,
                     TextSize::Caption,
                     if fx.bypassed {
                         TextTone::Secondary
@@ -1311,10 +1610,16 @@ fn group_fx_stage(
                 .curve(pts)
                 .grid(vec![0.25, 0.5, 0.75], vec![0.2, 0.4, 0.6, 0.8])
                 .zero(0.5);
+            let plot_id = format!("{id_prefix}-s-{slot}-plot");
+            let height = if existing.len() == 1 {
+                plot_height(ui, part, &slot_id, &plot_id, CONTROL * 5.)
+            } else {
+                CONTROL * 2.5
+            };
             let canvas = response_plot_canvas(spec)
-                .h(CONTROL * 2.5)
+                .h(height)
                 .w(Len::Pct(100.0))
-                .id(format!("{id_prefix}-s-{slot}-plot"));
+                .id(plot_id);
             mod_rows.push(ui::region(t, Plane::Well, canvas));
         }
         if !param_cells.is_empty() {
@@ -1480,436 +1785,9 @@ fn mod_target_tooltip(t: &Tokens, cx: LinkCx<'_>, target_key: &str) -> Option<St
     ))
 }
 
-/// Stage 3: `OUTPUT` — reuses KONTRA's real channel strip (`render_channel_strip` +
-/// `StripSpec::channel`) for the selected group's destination bus (real fader, resting unmetered
-/// peaks — NEVER invented meters, real S/M, real routing label).
-#[allow(clippy::too_many_arguments)]
-fn output_strip_stage(
-    ui: &mut Ui,
-    t: &Tokens,
-    snap: &EditorSnapshot,
-    part: usize,
-    part_u8: u8,
-    g: &EditorGroup,
-    selection: &mut EditorSelection,
-    overlays: &mut Vec<El>,
-    out: &mut Vec<Action>,
-) -> El {
-    let strip_h = CONTROL * 12.5;
-    if let Some(bus) = snap.buses.iter().find(|b| b.index == g.bus) {
-        let prefix = format!("ed-{part}-sf-out-bus-{}", bus.index);
-        let kind = if bus.index == 0 { "Main" } else { "Bus" };
-        let bus_fx: Vec<(&str, bool)> = snap
-            .effects
-            .iter()
-            .filter(|fx| fx.rack == EditorRack::Bus(bus.index) && !fx.empty && !fx.kind.is_empty())
-            .map(|fx| (fx.kind.as_str(), fx.bypassed))
-            .collect();
-        let route_name = if bus.output == 0 {
-            "Master".to_owned()
-        } else {
-            format!("st.{}", bus.output)
-        };
-        let mut spec = StripSpec::channel(&prefix, &bus.name, kind, strip_h);
-        spec.color = Some(bus_color(bus.index));
-        spec.selected = Some(false);
-        spec.volume_db = f64::from(bus.volume_db);
-        // EditorSnapshot does not carry live audio-thread bus peak meters: keep resting (`None`).
-        spec.levels = None;
-        spec.fx_bay = fx_summary(t, &bus_fx);
-        spec.pan = PanSlot::Editable {
-            id: format!("{prefix}-pan"),
-            value: f64::from(bus.pan),
-        };
-        spec.sm = SmSlot::Toggles {
-            solo_id: format!("{prefix}-solo"),
-            mute_id: format!("{prefix}-mute"),
-            solo_tip: "Solo bus",
-            mute_tip: "Mute bus",
-            solo: bus.solo,
-            mute: bus.muted,
-            enabled: true,
-        };
-        spec.route_el = output_label(t, &route_name);
+pub(super) mod mixer_rail;
 
-        let (strip_el, ev) = render_channel_strip(ui, t, spec, overlays);
-        if ev.head_hit {
-            selection.scope = EditScope::Bus {
-                part: part_u8,
-                bus: bus.index,
-            };
-            selection.active_rack = EditorRack::Bus(bus.index);
-        }
-        if ev.volume.is_some() || ev.pan.is_some() {
-            emit_edit(
-                out,
-                part,
-                drag_tx_id(part, 10, bus.index, 0),
-                EditOp::SetBusMix {
-                    bus: bus.index,
-                    volume_db: ev.volume.unwrap_or_else(|| f64::from(bus.volume_db)) as f32,
-                    pan: ev.pan.unwrap_or_else(|| f64::from(bus.pan)) as f32,
-                },
-            );
-        }
-        if ev.solo_hit {
-            emit_edit(
-                out,
-                part,
-                0,
-                EditOp::SetBusSolo {
-                    bus: bus.index,
-                    solo: !bus.solo,
-                },
-            );
-        }
-        if ev.mute_hit {
-            emit_edit(
-                out,
-                part,
-                0,
-                EditOp::SetBusMute {
-                    bus: bus.index,
-                    muted: !bus.muted,
-                },
-            );
-        }
-        strip_el
-    } else {
-        let prefix = format!("ed-{part}-sf-out-main");
-        let mut spec = StripSpec::channel(&prefix, "Main", "Master", strip_h);
-        spec.volume_db = f64::from(snap.instrument_volume_db);
-        spec.levels = None;
-        spec.pan = PanSlot::Editable {
-            id: format!("{prefix}-pan"),
-            value: f64::from(snap.instrument_pan),
-        };
-        spec.sm = SmSlot::Toggles {
-            solo_id: format!("{prefix}-solo"),
-            mute_id: format!("{prefix}-mute"),
-            solo_tip: "Solo",
-            mute_tip: "Mute",
-            solo: false,
-            mute: false,
-            enabled: false,
-        };
-        spec.route_el = output_label(t, "1\u{2013}2");
-        let (strip_el, ev) = render_channel_strip(ui, t, spec, overlays);
-        if ev.volume.is_some() || ev.pan.is_some() {
-            emit_edit(
-                out,
-                part,
-                drag_tx_id(part, 1, 0, 0),
-                EditOp::SetInstrumentMix {
-                    volume_db: ev
-                        .volume
-                        .unwrap_or_else(|| f64::from(snap.instrument_volume_db))
-                        as f32,
-                    pan: ev.pan.unwrap_or_else(|| f64::from(snap.instrument_pan)) as f32,
-                    tune_semitones: snap.instrument_tune_semitones,
-                },
-            );
-        }
-        strip_el
-    }
-}
-
-/// Bottom Band: `MODULATORS` — draggable `mod_link::source` pills (LFOs + Amp Env + Played),
-/// compact LFO cards with live `Plane::Well` curves and breathable `ui::fields`, active routes,
-/// plus a bounded `mod_dock::view` expansion toggle.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-fn modulators_band(
-    ui: &mut Ui,
-    t: &Tokens,
-    cx: LinkCx<'_>,
-    g: &EditorGroup,
-    selection: &mut EditorSelection,
-    state: &mut WorkbenchUiState,
-    out: &mut Vec<Action>,
-) -> El {
-    let part = cx.part;
-    let snap = cx.snap;
-    let targets = cx.groups;
-
-    let add_lfo = ui::press(
-        ui,
-        t,
-        format!("ed-{part}-sf-lfo-add-{}", g.index),
-        Some(Icon::Plus),
-        "Add LFO",
-        PressTone::Quiet,
-    );
-    if add_lfo.changed {
-        for &gid in targets {
-            emit_edit(
-                out,
-                part,
-                0,
-                EditOp::AddLfo {
-                    group: gid,
-                    wave: 0,
-                    rate_hz: 2.0,
-                },
-            );
-        }
-    }
-
-    let open_mod = ui::press(
-        ui,
-        t,
-        format!("ed-{part}-sf-open-mod"),
-        None,
-        "Mod",
-        PressTone::Quiet,
-    );
-    if open_mod.changed {
-        selection.pillar = EditorPillar::Modulation;
-        state.sub_tab = WorkbenchTab::Mod;
-        state.last_pillar = EditorPillar::Modulation;
-    }
-
-    let route_count = snap
-        .mod_routes
-        .iter()
-        .filter(|r| r.group == g.index)
-        .count();
-    let header_end = strip_nowrap(
-        t,
-        [
-            ui::text(
-                t,
-                format!(
-                    "{} {} \u{b7} {} {}",
-                    g.lfos.len(),
-                    if g.lfos.len() == 1 { "LFO" } else { "LFOs" },
-                    route_count,
-                    if route_count == 1 { "route" } else { "routes" }
-                ),
-                TextSize::Caption,
-                TextTone::Secondary,
-            ),
-            ui::across(t, [add_lfo.el, open_mod.el]),
-        ],
-    );
-
-    // Draggable source pills row (`mod_link::source`) for immediate drag-to-modulate into Stage 1/2
-    let mut source_pills: Vec<El> = Vec::with_capacity(PLAYED_MOD_SOURCES.len());
-    for (idx, name) in PLAYED_MOD_SOURCES.into_iter().enumerate() {
-        let id = format!("ed-{part}-sf-modsrc-{}-{idx}", g.index);
-        source_pills.push(mod_link::source(ui, t, cx, (&id, name), SourceFace::Named));
-    }
-    let sources_row = strip(t, source_pills)
-        .justify(Justify::Start)
-        .pad((SPACE, TIGHT));
-
-    let mut sections: Vec<El> = vec![sources_row];
-
-    // Compact LFO cards with draggable `+` handles, live `Plane::Well` curves, and horizontal `ui::fields`
-    if !g.lfos.is_empty() {
-        let mut lfo_cards: Vec<El> = Vec::with_capacity(g.lfos.len());
-        for lfo in &g.lfos {
-            let prefix = format!("ed-{part}-sf-lfo-{}-{}", g.index, lfo.index);
-            let lfo_name = format!("LFO {}", lfo.index + 1);
-            let handle_id = format!("{prefix}-drag");
-            let handle = mod_link::source(ui, t, cx, (&handle_id, &lfo_name), SourceFace::Plus);
-
-            let mut names: Vec<&str> = LFO_SHAPES.iter().map(|&(name, _)| name).collect();
-            let known = LFO_SHAPES.iter().position(|&(_, code)| code == lfo.wave);
-            let mut at = known.unwrap_or(names.len());
-            if known.is_none() {
-                names.push(if lfo.wave_name.is_empty() {
-                    "Curve"
-                } else {
-                    &lfo.wave_name
-                });
-            }
-            let pick = ui::pick(
-                ui,
-                t,
-                &format!("{prefix}-wave"),
-                "LFO wave",
-                &mut at,
-                &names,
-            );
-            let wave_changed = pick.changed;
-            let wave = LFO_SHAPES.get(at).map_or(lfo.wave, |&(_, code)| code);
-
-            let mut rate = f64::from(lfo.rate_hz);
-            let rate_r = ui::param(
-                ui,
-                t,
-                ParamKind::Box,
-                &mut ScalarValue::new(format!("{prefix}-rate"), &mut rate, 0.05..=20.0)
-                    .label("Rate")
-                    .default(2.0)
-                    .unit(" Hz")
-                    .format(|v| format!("{v:.2} Hz"))
-                    .widest_text("20.00 Hz"),
-                None,
-            );
-
-            let mut fade = f64::from(lfo.fade_ms);
-            let fade_r = ui::param(
-                ui,
-                t,
-                ParamKind::Box,
-                &mut ScalarValue::new(format!("{prefix}-fade"), &mut fade, 0.0..=3000.0)
-                    .label("Fade")
-                    .default(0.0)
-                    .taper(Taper::CubeRoot)
-                    .format(|v| format!("{v:.0} ms"))
-                    .parse(leading_number)
-                    .widest_text("3000 ms"),
-                None,
-            );
-
-            let mut phase = f64::from(lfo.phase);
-            let phase_r = ui::param(
-                ui,
-                t,
-                ParamKind::Box,
-                &mut ScalarValue::new(format!("{prefix}-phase"), &mut phase, 0.0..=1.0)
-                    .label("Phase")
-                    .default(0.0)
-                    .format(|v| format!("{:.0}\u{b0}", v * 360.0))
-                    .parse(|s| leading_number(s).map(|n| n / 360.0))
-                    .widest_text("360\u{b0}"),
-                None,
-            );
-
-            let mut free_clock = lfo.free_clock;
-            let free_r = ui::switch(
-                ui,
-                t,
-                format!("{prefix}-free"),
-                SwitchKind::Plain,
-                if lfo.free_clock { "Free" } else { "Sync" },
-                &mut free_clock,
-                true,
-            );
-            let del_r = ui::press(
-                ui,
-                t,
-                format!("{prefix}-del"),
-                Some(Icon::Close),
-                "Remove LFO",
-                PressTone::Danger,
-            );
-
-            for &gid in targets {
-                if del_r.changed {
-                    emit_edit(
-                        out,
-                        part,
-                        0,
-                        EditOp::RemoveLfo {
-                            group: gid,
-                            lfo: lfo.index,
-                        },
-                    );
-                }
-                if wave_changed
-                    || rate_r.changed
-                    || fade_r.changed
-                    || phase_r.changed
-                    || free_r.changed
-                {
-                    emit_edit(
-                        out,
-                        part,
-                        drag_tx_id(part, 5, gid, lfo.index),
-                        EditOp::SetGroupLfo {
-                            group: gid,
-                            lfo: lfo.index,
-                            wave,
-                            rate_hz: rate as f32,
-                            fade_ms: fade as f32,
-                            phase: phase as f32,
-                            free_clock,
-                        },
-                    );
-                }
-            }
-
-            let shape = ui::region(
-                t,
-                Plane::Well,
-                guide_line(
-                    lfo_preview_points(lfo),
-                    source_color(t, "LFO"),
-                    t.stroke.regular,
-                    false,
-                )
-                .h(CONTROL * 2.5)
-                .w(Len::Pct(100.0))
-                .id(format!("{prefix}-curve")),
-            );
-            let lfo_head = ui::head(
-                t,
-                Plane::Panel,
-                strip_nowrap(
-                    t,
-                    [
-                        handle,
-                        ui::text(t, lfo_name, TextSize::Caption, TextTone::Primary),
-                        pick.el,
-                    ],
-                ),
-                ui::across(t, [free_r.el, del_r.el]),
-            );
-            let lfo_fields = ui::fields(t, CONTROL * 4.0, vec![rate_r.el, fade_r.el, phase_r.el]);
-            lfo_cards.push(
-                ui::region(t, Plane::Panel, ui::down(t, [lfo_head, shape, lfo_fields]))
-                    .grow(1.0)
-                    .shrink(1.0)
-                    .basis(CONTROL * 13.0)
-                    .min_w(0),
-            );
-        }
-        sections.push(strip(t, lfo_cards).align(Align::Stretch).pad(SPACE));
-    }
-
-    // Active Modulation Routes (breathable `ui::fields`, ZERO truncation)
-    let mut route_bars: Vec<El> = Vec::new();
-    for r in snap.mod_routes.iter().filter(|r| r.group == g.index) {
-        let mut depth = f64::from(r.depth);
-        let resp = ui::param(
-            ui,
-            t,
-            ParamKind::Bar,
-            &mut ScalarValue::new(
-                format!("ed-{part}-sf-mtx-{}-r-{}-depth", g.index, r.index),
-                &mut depth,
-                -1.0..=1.0,
-            )
-            .label(format!("{} to {}", r.source, r.target))
-            .default(0.0)
-            .bipolar(true)
-            .format(|v| format!("{:+.0}%", v * 100.0))
-            .parse(|s| leading_number(s).map(|n| n / 100.0))
-            .widest_text("+100%"),
-            None,
-        );
-        if resp.changed {
-            emit_edit(
-                out,
-                part,
-                drag_tx_id(part, 30, g.index, r.index),
-                EditOp::SetModRouteDepth {
-                    group: g.index,
-                    route: r.index,
-                    depth: depth as f32,
-                },
-            );
-        }
-        route_bars.push(resp.el);
-    }
-    if !route_bars.is_empty() {
-        sections.push(ui::fields(t, CONTROL * 9.0, route_bars));
-    }
-
-    ui::section(t, "Modulators", header_end, ui::down(t, sections))
-}
+use super::super::Part;
 
 fn env_to_curve(env: EditorEnvelope) -> CurveModel {
     let a = (env.attack_ms / 5000.0).clamp(0.02, 0.25);
@@ -1951,24 +1829,4 @@ fn curve_to_env(model: &CurveModel, fallback: EditorEnvelope) -> EditorEnvelope 
         sustain,
         release_ms: ((1.0 - x4).max(0.001) * 8000.0).clamp(1.0, 8000.0),
     }
-}
-
-/// One cycle as the engine plays it. Uses live MSEG knots when present; a random wave has no cycle,
-/// so it draws a sample of its kind.
-fn lfo_preview_points(lfo: &kontra_protocol::edit::EditorLfo) -> Arc<[(f32, f32)]> {
-    const STEPS: u32 = 96;
-    let use_curve = !is_shapeless(lfo.wave) && lfo.curve.len() >= 2;
-    (0..=STEPS)
-        .map(|i| {
-            let x = i as f32 / STEPS as f32;
-            let at = x.min(1.0 - f32::EPSILON);
-            let value = if use_curve {
-                lfo_curve_value(&lfo.curve, lfo.phase, at)
-            } else {
-                lfo_value(lfo.wave, lfo.phase, at)
-            }
-            .unwrap_or_else(|| random_sample(lfo.wave, x));
-            (x, 0.5 - value * 0.44)
-        })
-        .collect()
 }

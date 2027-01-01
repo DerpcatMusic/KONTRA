@@ -253,6 +253,129 @@ fn compile_ksp_real_pars(src: &str) -> ScriptPlan {
 }
 
 #[test]
+fn saved_time_machine_speed_drives_playback_without_a_script_write() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/source-pars.nki");
+    let (bytes, status) = kontra_format_kontakt::decode(&path).unwrap();
+    let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+    let zone = ramp_zone(&mut store, "saved_speed", 0, 24_000);
+
+    // Replay the Kontakt 8.13 SPEED sweep
+    // on the fixture's TM1, TM2 and Pro records, leaving their timing fields untouched.
+    for (group, mode) in [(3, 2), (4, 5), (5, 8)] {
+        // BParSrcMode v0x106, serialized mode, then the default ratio (1.0).
+        let prefix = [0, 6, 1, mode, 0, 0, 0, 0, 0, 128, 63];
+        let mut offsets = bytes
+            .array_windows::<11>()
+            .enumerate()
+            .filter(|(_, w)| **w == prefix);
+        let start = offsets.next().expect("fixture source record").0;
+        assert!(offsets.next().is_none(), "ambiguous source record");
+        let render = |ratio: f32| {
+            let mut saved = bytes.clone();
+            saved[start + 7..start + 11].copy_from_slice(&ratio.to_le_bytes());
+            let instrument = kontra_format_kontakt::load_chunks(&path, saved, status).unwrap();
+            let source = &instrument.groups[group];
+            assert_eq!(source.speed, Some(ratio), "mode {mode}");
+            assert!(
+                !instrument
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.feature == "Time Machine saved speed unit")
+            );
+            let mut plan = Plan::new(vec![zone.clone()], 8);
+            plan.groups[0].speed = source.speed;
+            plan.groups[0].held.clone_from(&source.held);
+            let mut engine = Engine::new(Arc::new(plan), store.client(), RATE);
+            let mut audio = vec![[0.0; 2]; 12_000];
+            engine.process(&mut audio, &[note_on(0, 60, 1.0)]);
+            rms(&audio[8_000..])
+        };
+        let slow = render(0.748_098_3);
+        let fast = render(1.321_268_6);
+        eprintln!("mode {mode}: late ramp RMS {slow:.5} -> {fast:.5}");
+        assert!(
+            slow > 0.0 && fast > slow * 1.3,
+            "mode {mode}: {slow} -> {fast}"
+        );
+        assert_eq!(render(8.0), 0.0, "mode {mode} should have finished");
+
+        // At unity speed, WHOLE at twice the tempo should match HALF.
+        let mut synced = bytes.clone();
+        synced[start + 17..start + 21].copy_from_slice(&4.0_f32.to_le_bytes());
+        synced[start + 21..start + 25].copy_from_slice(&1.0_f32.to_le_bytes());
+        let instrument = kontra_format_kontakt::load_chunks(&path, synced.clone(), status).unwrap();
+        let source = &instrument.groups[group];
+        assert_eq!(source.speed, Some(1.0));
+        assert!(
+            !instrument
+                .diagnostics
+                .iter()
+                .any(|d| d.feature == "Time Machine saved speed unit")
+        );
+        let synced_rms = |tempo, override_unit, speed| {
+            let mut plan = Plan::new(vec![zone.clone()], 8);
+            plan.groups[0].speed = speed;
+            plan.groups[0].held.clone_from(&source.held);
+            if override_unit {
+                plan.scripts.push(compile_ksp_real_pars(
+                    "on init\n  message(get_engine_par($ENGINE_PAR_SPEED_UNIT, 0, -1, -1))\n  set_engine_par($ENGINE_PAR_SPEED_UNIT, 7, 0, -1, -1)\nend on\n",
+                ));
+            }
+            let mut engine = Engine::new(Arc::new(plan), store.client(), RATE);
+            if override_unit {
+                assert_eq!(engine.last_message(), "5");
+            }
+            engine.set_tempo(tempo);
+            let mut audio = vec![[0.0; 2]; 12_000];
+            engine.process(&mut audio, &[note_on(0, 60, 1.0)]);
+            rms(&audio[8_000..])
+        };
+        let whole = synced_rms(120.0, false, source.speed);
+        let double = synced_rms(240.0, false, source.speed);
+        let half = synced_rms(120.0, true, source.speed);
+        eprintln!("mode {mode}: whole 120 {whole:.5}, whole 240 {double:.5}, half 120 {half:.5}");
+        assert!(whole > 0.0 && double > whole * 1.2);
+        assert!((half - double).abs() < 1e-6);
+        // KONTRA multiplies the saved ratio by the tempo scale. The source
+        // sweep measures the two controls separately, not their interaction.
+        let scaled = synced_rms(240.0, false, Some(0.5));
+        assert!((scaled - whole).abs() < 1e-6);
+
+        for (zone_flag, beats, unit) in [(1, -1.0_f32, 0.0_f32), (0, 4.0, 0.0), (0, 3.0, 1.0)] {
+            synced[start + 16] = zone_flag;
+            synced[start + 17..start + 21].copy_from_slice(&beats.to_le_bytes());
+            synced[start + 21..start + 25].copy_from_slice(&unit.to_le_bytes());
+            let instrument =
+                kontra_format_kontakt::load_chunks(&path, synced.clone(), status).unwrap();
+            assert!(
+                instrument
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.feature == "Time Machine saved speed unit"
+                        && d.impact == ir::Impact::Audible)
+            );
+            assert!(
+                !instrument.groups[group]
+                    .held
+                    .iter()
+                    .any(|h| h.1 == ir::held_key("$ENGINE_PAR_SPEED_UNIT"))
+            );
+        }
+        let mut stopped = bytes.clone();
+        stopped[start + 7..start + 11].copy_from_slice(&0.0_f32.to_le_bytes());
+        let instrument = kontra_format_kontakt::load_chunks(&path, stopped, status).unwrap();
+        assert_eq!(instrument.groups[group].speed, Some(0.0));
+        assert!(
+            instrument
+                .diagnostics
+                .iter()
+                .any(|d| d.feature == "Time Machine saved speed ratio"
+                    && d.impact == ir::Impact::Audible)
+        );
+    }
+}
+
+#[test]
 fn w4_source_mode_modulation_targets_produce_real_audio_deltas() {
     let mut store = Store::new(StoreConfig::DEFAULT).expect("store");
     let base_saw = saw_zone(&mut store, "w4_sm_saw", 0, 24_000);

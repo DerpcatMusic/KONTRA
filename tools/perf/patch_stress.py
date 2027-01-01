@@ -6,6 +6,8 @@ python3 tools/perf/patch_stress.py /path/to/render file.nki bank.ufs/preset.uvip
 For deadline measurements use --callbacks-only --patterns glide repeat normal idle.
 Top-level timing is elapsed wall time. On supported systems thread_cpu reports
 the calling thread alone, excluding work on any background RT pool workers.
+For a strict live glide check use --baseline OLD --patterns glide --live
+--callbacks-only --max-thread-pct 10. A slow baseline is allowed.
 """
 import argparse
 from array import array
@@ -85,9 +87,16 @@ def summarize(log, frames):
         values = list(map(float, line.split()))
         if len(values) != len(stages) + 3 or not all(map(math.isfinite, values)):
             raise ValueError("invalid timing row")
+        if values[1] != len(rows) or values[0] < 0 or any(n < 0 or not n.is_integer() for n in values[2:4]):
+            raise ValueError("missing, duplicated or invalid callback")
         rows.append(values + [max(0, values[0] - sum(values[4:]))])
     if not rows:
         raise ValueError("empty render")
+    # Audio alone cannot detect a missing silent layer. Preserve block order
+    # before sorting by wall time to compare event and active voice counts.
+    workload = hashlib.sha256()
+    for row in rows:
+        workload.update(f"{int(row[2])}:{int(row[3])}\n".encode("ascii"))
     rows.sort(key=lambda r: r[0])
     worst = rows[-1]
     tail = rows[-math.ceil(len(rows) / 100):]
@@ -100,6 +109,7 @@ def summarize(log, frames):
     deadline = frames * 1e6 / 48000
     result = {
         "callbacks": len(rows),
+        "workload_sha256": workload.hexdigest(),
         "events": int(sum(r[2] for r in rows)),
         **timings([r[0] for r in rows], deadline),
         "max_voices": int(max(r[3] for r in rows)),
@@ -117,7 +127,13 @@ def summarize(log, frames):
     if cpu:
         if [int(i) for i, _ in cpu] != list(range(len(rows))):
             raise ValueError("incomplete thread CPU timings")
-        result["thread_cpu"] = timings([int(ns) / 1000 for _, ns in cpu], deadline)
+        times = [int(ns) / 1000 for _, ns in cpu]
+        hot = max(rows, key=lambda row: times[int(row[1])])
+        result["thread_cpu"] = {
+            **timings(times, deadline),
+            "max_deadline_pct": 100 * max(times) / deadline,
+            "worst_block": int(hot[1]), "worst_events": int(hot[2]), "worst_voices": int(hot[3]),
+        }
     if workers := re.search(r"^render workers: (\d+)", header, re.M):
         result["workers"] = int(workers[1])
     if stream := re.search(r"^stream: StreamStats \{ (.*) \}", log, re.M):
@@ -225,13 +241,28 @@ def measure(renderer, path, wav, env, frames, timeout):
     return result
 
 
-def main():
+def budget_failures(result, limit):
+    # Score integrity and WAV equivalence are checked separately for every pair.
+    cpu = result.get("thread_cpu")
+    failures = []
+    if not cpu:
+        failures.append("thread_cpu_unavailable")
+    elif cpu["max_deadline_pct"] > limit:
+        failures.append("thread_cpu_over_target")
+    if result["over_budget"]:
+        failures.append("elapsed_deadline_missed")
+    return failures
+
+
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("renderer", type=Path)
     parser.add_argument("patches", nargs="+")
     parser.add_argument("--baseline", type=Path, help="compare with another instrumented renderer")
     parser.add_argument("--live", action="store_true", help="pace blocks in real time without settling the stream")
     parser.add_argument("--workers", type=int, default=0, choices=range(7), help="RT workers (default 0). Worker CPU is excluded from thread_cpu")
+    parser.add_argument("--max-thread-pct", type=float,
+                        help="fail if any candidate callback exceeds this CPU percentage or misses its wall deadline")
     timing = parser.add_mutually_exclusive_group()
     timing.add_argument("--callbacks-only", action="store_true", help="disable stage and per-voice timers")
     timing.add_argument("--detail", action="store_true", help="time VM, zone and allocation work and classify failed reads")
@@ -242,9 +273,20 @@ def main():
                         help="screen uses the first four dense attacks for a short library sweep")
     parser.add_argument("--timeout", type=float, default=120)
     parser.add_argument("--repeat", type=int, default=1, help="alternate baseline order across paired runs")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.repeat < 1:
         parser.error("--repeat must be positive")
+    if args.max_thread_pct is not None:
+        if not 0 < args.max_thread_pct <= 100:
+            parser.error("--max-thread-pct must be within (0, 100]")
+        if not (args.live and args.callbacks_only and args.baseline and args.workers == 0
+                and all(p in SCORES for p in args.patterns)):
+            parser.error("--max-thread-pct needs --live --callbacks-only --baseline, zero workers and frame scores")
+    return args
+
+
+def main():
+    args = parse_args()
     failed = False
     with tempfile.TemporaryDirectory() as tmp:
         wav = Path(tmp) / "render.wav"
@@ -274,8 +316,13 @@ def main():
                         if args.baseline:
                             before = result["baseline"]
                             result["wav_equal"] = before["wav_sha256"] == result["wav_sha256"]
+                            result["workload_equal"] = before["workload_sha256"] == result["workload_sha256"]
                             result["overrun_delta"] = result["over_budget"] - before["over_budget"]
-                            failed |= not result["wav_equal"]
+                            failed |= not (result["wav_equal"] and result["workload_equal"])
+                        if args.max_thread_pct is not None:
+                            result["max_thread_pct"] = args.max_thread_pct
+                            result["budget_failures"] = budget_failures(result, args.max_thread_pct)
+                            failed |= bool(result["budget_failures"])
                     except (OSError, ValueError, KeyError, subprocess.TimeoutExpired) as error:
                         failed = True
                         result["error"] = str(error)

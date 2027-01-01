@@ -2714,6 +2714,235 @@ fn a_layers_custom_polyphony_and_mono_play_mode_limit_its_notes() {
 }
 
 #[test]
+fn split_keygroup_tuning_and_script_routes_follow_their_owners() {
+    let xml = r#"<Program>
+      <ControlSignalSources>
+        <ScriptEventModulation Name="All" EventId="1"/>
+        <ScriptEventModulation Name="LayerPitch" EventId="2"/>
+        <ScriptEventModulation Name="Level" EventId="3"/>
+        <ScriptEventModulation Name="SamplePitch" EventId="4"/>
+      </ControlSignalSources>
+      <Connections><SignalConnection Source="$Program/All" Destination="Gain" Ratio="1"/></Connections>
+      <Layers><Layer>
+        <EventProcessors><MicroTuner>Quarter tone
+          2
+          150.0
+          200.0
+        </MicroTuner></EventProcessors>
+        <Connections><SignalConnection Source="$Program/LayerPitch" Destination="Pitch" Ratio="2"/></Connections>
+        <Keygroups><Keygroup LowKey="61" HighKey="61">
+          <Connections><SignalConnection Source="$Program/Level" Destination="Gain" Ratio="1"/></Connections>
+          <Oscillators>
+            <SamplePlayer SamplePath="./a.wav"><Connections>
+              <SignalConnection Source="$Program/SamplePitch" Destination="Pitch" Ratio="7"/>
+            </Connections></SamplePlayer>
+            <MinBlepGenerator Waveform="3"/>
+          </Oscillators>
+        </Keygroup></Keygroups>
+      </Layer><Layer><Keygroups><Keygroup LowKey="61" HighKey="61">
+        <Oscillators><MinBlepGenerator Waveform="0"/></Oscillators>
+      </Keygroup></Keygroups></Layer></Layers>
+    </Program>"#;
+    let doc = roxmltree::Document::parse(xml).unwrap();
+    let out = translate(doc.root_element(), "Presets", &Stub, &|_| Vec::new()).unwrap();
+    use ir::ParamAddr::{Pitch, Volume};
+    let expected = [(1, Volume), (2, Pitch), (3, Volume), (4, Pitch)];
+    let [sample, synth, other] = out.groups.as_slice() else {
+        panic!("expected a split keygroup and a separate layer");
+    };
+    for (group, tuning, scope) in [
+        (sample, 0.5, &expected[..]),
+        (synth, 0.5, &expected[..3]),
+        (other, 0.0, &expected[..1]),
+    ] {
+        assert_eq!(group.zones[0].tune, tuning);
+        let routes: Vec<_> = group
+            .mods
+            .iter()
+            .filter_map(|m| match m.route.source {
+                ir::Source::Script(id) => Some((id, m.route.target)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(routes, scope);
+    }
+}
+
+#[test]
+fn empty_sample_player_loads_its_own_settings_with_or_without_synth_siblings() {
+    let silent = r#"<SamplePlayer SamplePath="./a.wav" Bypass="1" CoarseTune="12"/>"#;
+    let empty = r#"<SamplePlayer SamplePath="" Gain="0.5" BaseNote="53" CoarseTune="-3" FineTune="25" Reverse="1" UseLoop="0"/>"#;
+    let synth = r#"<MinBlepGenerator Waveform="3"/>"#;
+    for (players, slot, siblings) in [
+        (format!("{silent}{empty}"), 1, 0),
+        (format!("{empty}{synth}{synth}"), 0, 2),
+        (format!("{synth}{empty}"), 1, 1),
+    ] {
+        let xml = format!(
+            r#"<Program>
+          <Scripts><ScriptProcessor><script>-- onLoad</script></ScriptProcessor></Scripts>
+          <Layers><Layer><Keygroups><Keygroup LowKey="37" HighKey="49"><Oscillators>
+            {players}
+          </Oscillators></Keygroup></Keygroups></Layer></Layers></Program>"#
+        );
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        let out = translate(doc.root_element(), "Presets", &Stub, &|script| {
+            if siblings > 0 {
+                let (_, module) = script
+                    .data
+                    .iter()
+                    .find(|(name, _)| name == "__program.lua")
+                    .unwrap();
+                let tree = std::str::from_utf8(module).unwrap();
+                assert!(tree.contains(&format!("[{slot}]={{0,}}")), "{tree}");
+            }
+            vec![Swap {
+                group: 0,
+                slot,
+                path: "new-looped.wav".into(),
+                root: None,
+            }]
+        })
+        .unwrap();
+        assert_eq!(out.groups.len(), siblings + 1, "{players}");
+        assert!(out.groups[0].generator.is_none());
+        let zone = out.groups[0].zones.iter().find(|z| z.slot == slot).unwrap();
+        assert_eq!(
+            (zone.keys.clone(), zone.root, zone.tune),
+            (37..=49, 53, -2.75)
+        );
+        assert_eq!(zone.volume_db, db(0.5));
+        assert!(zone.reverse && zone.loops.is_empty());
+        assert!(out.samples[zone.sample].name.ends_with("new-looped.wav"));
+        for group in &out.groups[1..] {
+            assert!(group.generator.is_some());
+            assert_eq!(group.zones.len(), 1);
+            assert_ne!(group.zones[0].slot, slot);
+        }
+    }
+}
+
+#[test]
+fn split_keygroup_empty_sample_slots_use_the_base_sample_group() {
+    let doc = roxmltree::Document::parse(
+        r#"<Program>
+      <Scripts><ScriptProcessor><script>-- onLoad</script></ScriptProcessor></Scripts>
+      <Layers><Layer><Keygroups><Keygroup LowKey="37" HighKey="49"><Oscillators>
+        <SamplePlayer SamplePath="./a.wav"/>
+        <SamplePlayer SamplePath="" Bypass="1"/>
+        <SampleMappingOscillator/>
+        <MinBlepGenerator Waveform="3"/>
+      </Oscillators></Keygroup></Keygroups></Layer></Layers></Program>"#,
+    )
+    .unwrap();
+    let out = translate(doc.root_element(), "Presets", &Stub, &|script| {
+        let (_, module) = script
+            .data
+            .iter()
+            .find(|(name, _)| name == "__program.lua")
+            .unwrap();
+        let tree = std::str::from_utf8(module).unwrap();
+        assert!(
+            tree.contains("osc_groups={[0]={0,},[1]={0,},[2]={0,},[3]={1,},}"),
+            "{tree}"
+        );
+        [1, 2]
+            .map(|slot| Swap {
+                group: 0,
+                slot,
+                path: format!("new{slot}.wav"),
+                root: Some(45),
+            })
+            .into()
+    })
+    .unwrap();
+    let [sample, synth] = out.groups.as_slice() else {
+        panic!("missing split groups")
+    };
+    assert_eq!(sample.zones.len(), 3);
+    for (slot, zone) in sample.zones.iter().enumerate().skip(1) {
+        assert_eq!(
+            (usize::from(zone.slot), zone.keys.clone(), zone.root),
+            (slot, 37..=49, 45)
+        );
+        assert!(
+            out.samples[zone.sample]
+                .name
+                .ends_with(&format!("new{slot}.wav"))
+        );
+        assert_eq!(zone.volume_db == SILENT_OSC_DB, slot == 1);
+    }
+    assert_eq!(synth.zones.len(), 1);
+    assert_eq!(synth.zones[0].slot, 3);
+}
+
+#[test]
+fn split_keygroup_lua_binds_modulators_inserts_and_oscillator_owners() {
+    let xml = r#"<Program>
+      <Scripts><ScriptProcessor><script>Program.layers[1].keygroups[2].inserts[1]:setParameter("Freq", 700)</script></ScriptProcessor></Scripts>
+      <Layers><Layer>
+        <ControlSignalSources>
+          <DAHDSR Name="Amp" AttackTime="0.1"/>
+          <AHD Name="Sweep" DecayTime="0.3"/>
+          <LFO Name="Motion" WaveFormType="3" Freq="2" Depth="1" Retrigger="1" Bipolar="1"/>
+        </ControlSignalSources>
+        <Keygroups>
+          <Keygroup><Oscillators><MinBlepGenerator Waveform="0"/></Oscillators></Keygroup>
+          <Keygroup>
+            <Connections>
+              <SignalConnection Source="$Layer/Amp" Destination="Gain" Ratio="1"/>
+              <SignalConnection Source="$Layer/Sweep" Destination="Pan" Ratio="1"/>
+              <SignalConnection Source="$Layer/Motion" Destination="Pan" Ratio="1"/>
+            </Connections>
+            <Inserts><OnePole Freq="1200"/></Inserts>
+            <Oscillators>
+              <MinBlepGeneratorStack Waveform1="0" Gain1="1" Waveform2="3" Gain2="1" Waveform3="0" Gain3="1"/>
+              <MinBlepGenerator Waveform="4"/>
+            </Oscillators>
+          </Keygroup>
+        </Keygroups>
+      </Layer></Layers></Program>"#;
+    let doc = roxmltree::Document::parse(xml).unwrap();
+    let out = translate(doc.root_element(), "Presets", &Stub, &|_| Vec::new()).unwrap();
+    let (_, bytes) = out.scripts[0]
+        .data
+        .iter()
+        .find(|(name, _)| name == "__program.lua")
+        .unwrap();
+    let tree = std::str::from_utf8(bytes).unwrap();
+    assert!(tree.contains(",group=0,oscillators="), "{tree}");
+    assert!(
+        tree.contains(",group=1,group_last=3,osc_groups={[0]={1,2,},[1]={3,},}"),
+        "{tree}"
+    );
+    assert_eq!(tree.matches("group_last=").count(), 1);
+    for copy in [
+        r#"env={"DAHDSR",{1,-1},{2,-1},{3,-1}}"#,
+        r#"env={"AHD",{1,0},{2,0},{3,0}}"#,
+        r#"lfo={"LFO",{1,0},{2,0},{3,0}}"#,
+    ] {
+        assert!(tree.contains(copy), "{copy} in {tree}");
+    }
+    assert!(tree.contains("fx={0,1,0},knobs=K[1]"), "{tree}");
+    assert!(tree.contains(r#"["Freq"]=0,"#), "{tree}");
+    assert_eq!(out.slot_models.len(), 3);
+    for (id, (rack, slot, model)) in (1..=3).zip(&out.slot_models) {
+        assert_eq!((*rack, *slot), (ir::RackAt::Group(id), 0));
+        let mut values = model.saved.clone();
+        values[0] = 700.0;
+        let Some(ir::EffectKind::Filter(filter)) = model.build(&values) else {
+            panic!("group {id} lacks its OnePole model");
+        };
+        assert!((filter.hz - 700.0).abs() < 0.01);
+    }
+    assert!(
+        !out.diagnostics
+            .iter()
+            .any(|d| d.feature.contains("oscillator and insert controls"))
+    );
+}
+
+#[test]
 fn the_tree_names_each_envelope_and_lfo_a_script_may_set() {
     // AO's Part.lua: `modulations["DAHDSR 1"]:setParameter("AttackTime", v)`
     // on the amplitude envelope, `"AHD 1"` on the pitch envelope.

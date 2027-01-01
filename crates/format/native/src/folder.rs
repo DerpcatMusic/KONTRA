@@ -275,6 +275,26 @@ pub(crate) fn read_builder(spec: &mut InstrumentSpec, dir: &Path) -> Result<(), 
     Ok(())
 }
 
+pub(crate) fn read_scripts(spec: &mut InstrumentSpec, dir: &Path) -> Result<(), Error> {
+    for script in &mut spec.scripts {
+        if script.source.is_empty()
+            && let Some(rel) = &script.source_path
+        {
+            script.source =
+                fs::read_to_string(dir.join(safe_relative_path(rel)?)).map_err(|e| {
+                    Error::Io(std::io::Error::new(
+                        e.kind(),
+                        format!(
+                            "script slot {} `{}` from `{rel}`: {e}",
+                            script.slot, script.name
+                        ),
+                    ))
+                })?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn read_manifest(dir: &Path) -> Result<(InstrumentSpec, Option<NativeUiSpec>), Error> {
     let manifest_path = dir.join("instrument.toml");
     let raw = fs::read_to_string(&manifest_path)?;
@@ -282,16 +302,7 @@ pub(crate) fn read_manifest(dir: &Path) -> Result<(InstrumentSpec, Option<Native
 
     read_builder(&mut spec, dir)?;
 
-    // Resolve externalized scripts back into inline `source`.
-    for script in &mut spec.scripts {
-        if script.source.is_empty()
-            && let Some(rel) = script.source_path.as_deref()
-        {
-            let safe = safe_relative_path(rel)?;
-            let script_bytes = fs::read_to_string(dir.join(safe))?;
-            script.source = script_bytes;
-        }
-    }
+    read_scripts(&mut spec, dir)?;
 
     let ui_path = dir.join("ui.toml");
     let ui = if ui_path.is_file() {

@@ -34,6 +34,7 @@ mod command;
 mod edit_bridge;
 mod files;
 mod hold;
+mod load_journal;
 pub(crate) mod loader;
 mod macros;
 mod named;
@@ -635,6 +636,23 @@ fn format_runtime_gaps(script: &ScriptState) -> Vec<String> {
     }
 
     out
+}
+
+/// The kinds of runtime error a script hit, with how often.
+#[must_use]
+pub fn fault_counts(faults: &kontra_engine::Faults) -> Vec<(&'static str, u64)> {
+    [
+        ("bad_code", faults.bad_code),
+        ("out_of_range", faults.out_of_range),
+        ("divide_by_zero", faults.divide_by_zero),
+        ("loop_limits", faults.loop_limits),
+        ("stack_overflow", faults.stack_overflow),
+        ("no_coroutine", faults.no_coroutine),
+        ("texts_cut", faults.texts_cut),
+    ]
+    .into_iter()
+    .filter(|&(_, n)| n > 0)
+    .collect()
 }
 
 pub(crate) fn update_runtime_faults(
@@ -1717,10 +1735,6 @@ impl Rack {
         if let Some(done) = self.load_preset(part, path) {
             return done;
         }
-        #[cfg(feature = "compat")]
-        if kontra_format_kontakt::is_multi(path) {
-            return self.load_multi(part, path);
-        }
         let mut job = loader::Job::new(part, path.to_owned());
         #[cfg(feature = "compat")]
         let bases = {
@@ -1752,145 +1766,6 @@ impl Rack {
             .chain(self.snapshot_bases.iter().flatten())
             .find(|b| b.path() == base)
             .map(Arc::clone)
-    }
-
-    #[cfg(feature = "compat")]
-    fn load_multi(&mut self, part: usize, path: &Path) -> Result<(), crate::Error> {
-        let mut loaded =
-            kontra_format_kontakt::multi_load(path, None, &kontra_library::kontakt::candidates())?;
-        loaded
-            .failed
-            .extend(Rack::multi_script_notices(loaded.script_diagnostics));
-        if loaded.slots.is_empty() {
-            return Err(crate::Error::Multi(loaded.failed.join("; ")));
-        }
-        if loaded.slots.iter().any(|s| s.sounds) {
-            for s in loaded.slots.iter().filter(|s| !s.sounds) {
-                loaded.failed.push(format!(
-                    "slot {} ({}): sounds nothing itself and no part is on its channel, so its notes reach nothing",
-                    s.index + 1,
-                    s.instrument.name
-                ));
-            }
-            loaded.slots.retain(|s| s.sounds);
-        }
-        if let ([slot], Some(name)) = (loaded.slots.as_mut_slice(), path.file_stem()) {
-            slot.instrument.name = name.to_string_lossy().into_owned();
-        }
-        self.install_multi_scripts(Some(path), loaded.scripts);
-        self.apply_multi_metadata(&loaded.outputs, loaded.midi_ports);
-        let main_strips: Vec<&kontra_format_kontakt::OutputStrip> =
-            loaded.outputs.iter().filter(|o| o.routing < 0).collect();
-        let aux_strips: Vec<&kontra_format_kontakt::OutputStrip> =
-            loaded.outputs.iter().filter(|o| o.routing >= 0).collect();
-        self.notices.extend(
-            loaded
-                .failed
-                .iter()
-                .map(|f| format!("{}: {f}", path.display())),
-        );
-        for (at, slot) in (part..MAX_PARTS).zip(loaded.slots) {
-            let own = path.join(slot.index.to_string());
-            let apply_strip_fx = |inst: &mut ir::Instrument, out_slot: u16| {
-                if let Some(strip) = main_strips
-                    .iter()
-                    .find(|s| s.index == usize::from(out_slot))
-                    .or_else(|| main_strips.get(usize::from(out_slot)))
-                {
-                    for fx in strip.fx.iter().flatten() {
-                        inst.main.push(Some(fx.clone()));
-                    }
-                }
-                for aux in &aux_strips {
-                    let Ok(aux_idx) = usize::try_from(aux.routing) else {
-                        continue;
-                    };
-                    if aux_idx >= 8 {
-                        continue;
-                    }
-                    if let Some(first_fx) = aux.fx.iter().flatten().next() {
-                        if inst.sends.len() <= aux_idx {
-                            inst.sends.resize(aux_idx + 1, None);
-                        }
-                        if let Some(slot_ref) = inst.sends.get_mut(aux_idx)
-                            && slot_ref.is_none()
-                        {
-                            *slot_ref = Some(first_fx.clone());
-                        }
-                    }
-                }
-            };
-            let mut instrument = slot.instrument;
-            instrument.source_path = Some(own.clone());
-            apply_strip_fx(&mut instrument, slot.output);
-            let initial_prog = u8::try_from(slot.program).unwrap_or(0).min(127);
-            let bank = if !slot.bank.is_empty() {
-                let mut programs = BTreeMap::new();
-                programs.insert(
-                    initial_prog,
-                    BankEntry {
-                        program: initial_prog,
-                        name: instrument.name.clone(),
-                        instrument: Arc::new(instrument.clone()),
-                        source_path: Some(own.clone()),
-                    },
-                );
-                for (prog_id, mut bank_inst) in slot.bank {
-                    if let Ok(prog) = u8::try_from(prog_id)
-                        && prog <= 127
-                    {
-                        let prog_path = own.join(format!("p{prog}"));
-                        bank_inst.source_path = Some(prog_path.clone());
-                        apply_strip_fx(&mut bank_inst, slot.output);
-                        programs.insert(
-                            prog,
-                            BankEntry {
-                                program: prog,
-                                name: bank_inst.name.clone(),
-                                instrument: Arc::new(bank_inst),
-                                source_path: Some(prog_path),
-                            },
-                        );
-                    }
-                }
-                Some(Bank {
-                    active: initial_prog,
-                    programs,
-                })
-            } else {
-                None
-            };
-            self.load_ir(at, instrument, Some(own))?;
-            if let Some(slot_bank) = self.banks.get_mut(at) {
-                *slot_bank = bank;
-            }
-            if let Some(flag) = self.channels.has_bank.get(at) {
-                flag.store(
-                    self.banks.get(at).is_some_and(Option::is_some),
-                    Ordering::Release,
-                );
-            }
-            let channel = u8::try_from(slot.channel)
-                .ok()
-                .filter(|&c| c <= 64)
-                .unwrap_or(0);
-            let resolved_out = main_strips
-                .iter()
-                .position(|s| s.index == usize::from(slot.output))
-                .unwrap_or(usize::from(slot.output));
-            let output = u8::try_from(resolved_out.min(OUTPUTS - 1)).unwrap_or(0);
-            if let Some(mix) = self.part(at).map(|p| p.mix) {
-                self.set_mix(
-                    at,
-                    Mix {
-                        channel,
-                        output,
-                        ..mix
-                    },
-                );
-            }
-        }
-        Ok(())
     }
 
     #[cfg(feature = "compat")]
@@ -2458,14 +2333,44 @@ impl Rack {
             ..ir::Instrument::DEFAULT
         };
         let loaded = crate::instrument::build(instrument, rate, store);
-        let notices = loaded
+        let mut notices: Vec<String> = loaded
             .diagnostics
             .iter()
-            .filter(|d| d.impact == ir::Impact::Broken)
+            .filter(|d| matches!(d.impact, ir::Impact::Broken | ir::Impact::Audible))
             .map(|d| format!("multi script: {}: {}", d.feature, d.detail))
             .collect();
         let mut engine = Engine::new(Arc::new(loaded.plan), store.client(), rate);
         requests::init_tables(&mut engine, &store.client());
+        // A multi script has no part to report through: what its init left
+        // undone is only known here.
+        let mut script = ScriptState {
+            vars: loaded.persist,
+            symbols: loaded.symbols,
+            statuses: loaded.script_statuses,
+            slots: (0..engine.plan().scripts.len()).collect(),
+            ..ScriptState::default()
+        };
+        sync_runtime_evidence(&mut script, &engine);
+        notices.extend(
+            format_runtime_gaps(&script)
+                .into_iter()
+                .map(|gap| format!("multi script: {gap}")),
+        );
+        notices.extend(script.runtime_faults.iter().filter_map(|(slot, name, f)| {
+            let mut what: Vec<String> = (fault_counts(f).iter())
+                .map(|(kind, n)| format!("{kind}={n}"))
+                .collect();
+            if !f.last_error.is_empty() {
+                what.push(f.last_error.as_str().to_owned());
+            }
+            (!what.is_empty()).then(|| {
+                format!(
+                    "multi script: {}: faults while starting: {}",
+                    format_slot_label(*slot, name),
+                    what.join(", ")
+                )
+            })
+        }));
         (Some(Box::new(engine)), notices)
     }
 
@@ -4793,9 +4698,27 @@ mod tests {
         assert!(!super::saves(&vars, 1, 1), "no such script");
     }
 
-    fn rack() -> super::Rack {
+    pub(super) fn rack() -> super::Rack {
         let store = kontra_stream::Store::new(kontra_stream::StoreConfig::DEFAULT).unwrap();
         super::Rack::new(48_000, store, 64).0
+    }
+
+    /// A multi has no part, so what its scripts fail at shows as rack notices.
+    #[cfg(feature = "compat")]
+    #[test]
+    fn a_multi_script_reports_its_compile_error_and_its_init_faults() {
+        let mut rack = rack();
+        rack.set_multi_ksp(&[
+            "on init\ndeclare $zero := 0\ndeclare $x\n$x := 1 / $zero\nend on",
+            "on init\ncall not_declared\nend on",
+        ]);
+        let notices = rack.take_notices();
+        assert_eq!(notices.len(), 2, "{notices:?}");
+        assert!(notices[0].contains("script compile"), "{notices:?}");
+        assert!(
+            notices[1].ends_with("faults while starting: divide_by_zero=1"),
+            "{notices:?}"
+        );
     }
 
     #[cfg(feature = "compat")]

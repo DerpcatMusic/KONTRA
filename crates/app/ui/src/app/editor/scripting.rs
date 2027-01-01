@@ -39,6 +39,7 @@ use super::widgets::{WorkbenchUiState, emit_edit};
 
 #[derive(Clone, Copy, Debug)]
 enum InsertSnippetAction {
+    VelocityControls,
     Callback(usize),
     Api(usize),
 }
@@ -494,6 +495,30 @@ struct ScriptEditorLocal {
     diag_cache: Option<CachedDiagnostics>,
 }
 
+impl ScriptEditorLocal {
+    fn start_draft(
+        &mut self,
+        state: &mut WorkbenchUiState,
+        selection: &mut EditorSelection,
+        part: u8,
+        slot: u8,
+        starter: &str,
+    ) {
+        selection.script_slot = slot;
+        selection.scope = EditScope::Script { part, slot };
+        state.script_drafts.insert(slot, starter.to_owned());
+        state.script_dirty.insert(slot, true);
+        state.script_pending_compile.remove(&slot);
+        state.script_active_line.insert(slot, 0);
+        state.script_cursor_line.insert(slot, 0);
+        state.script_slot_full_notice = false;
+        self.docs.remove(&slot);
+        self.search.cached_query.clear();
+        self.last_visible.remove(&slot);
+        self.editing = None;
+    }
+}
+
 pub(super) fn clear_local(ui: &mut Ui, part: usize) {
     *ui.local::<ScriptEditorLocal>(Id::from(format!("ed-{part}-scr-local"))) =
         ScriptEditorLocal::default();
@@ -861,11 +886,6 @@ pub(super) fn view(
     );
     if new_scr.changed {
         if let Some(target_slot) = first_empty_slot {
-            selection.script_slot = target_slot;
-            selection.scope = EditScope::Script {
-                part: part_u8,
-                slot: target_slot,
-            };
             let default_lang = ScriptLang::detect(default_script_language(), "");
             let starter = match default_lang {
                 ScriptLang::Luau => {
@@ -875,16 +895,7 @@ pub(super) fn view(
                     "on init\n  message(\"New KSP script\")\nend on\n\non note\n  play_note($EVENT_NOTE, $EVENT_VELOCITY, 0, -1)\nend on"
                 }
             };
-            state.script_drafts.insert(target_slot, starter.to_owned());
-            state.script_dirty.insert(target_slot, true);
-            state.script_pending_compile.remove(&target_slot);
-            state.script_active_line.insert(target_slot, 0);
-            state.script_cursor_line.insert(target_slot, 0);
-            state.script_slot_full_notice = false;
-            local.docs.remove(&target_slot);
-            local.search.cached_query.clear();
-            local.last_visible.remove(&target_slot);
-            local.editing = None;
+            local.start_draft(state, selection, part_u8, target_slot, starter);
         } else {
             state.script_slot_full_notice = true;
         }
@@ -1051,7 +1062,12 @@ pub(super) fn view(
         state.script_insert_open = !state.script_insert_open;
     }
     let mut insert_items: Vec<MenuItem<InsertSnippetAction>> =
-        Vec::with_capacity(CALLBACK_TEMPLATES.len() + API_SNIPPETS.len() + 3);
+        Vec::with_capacity(CALLBACK_TEMPLATES.len() + API_SNIPPETS.len() + 5);
+    insert_items.push(menu_item(
+        "Velocity controls · new Luau slot",
+        InsertSnippetAction::VelocityControls,
+    ));
+    insert_items.push(separator());
     insert_items.push(heading("Callbacks"));
     for (i, cb) in CALLBACK_TEMPLATES.iter().enumerate() {
         insert_items.push(menu_item(
@@ -1140,8 +1156,11 @@ pub(super) fn view(
     }
 
     // Apply snippet chosen from the toolbar `Insert ▾` menu.
+    let mut new_controls = false;
     if let Some(action) = picked_snippet {
         match action {
+            // A new slot needs the current draft borrow to end first.
+            InsertSnippetAction::VelocityControls => new_controls = true,
             InsertSnippetAction::Callback(idx) => {
                 if let Some(cb) = CALLBACK_TEMPLATES.get(idx) {
                     let snippet = if luau_mode { cb.luau } else { cb.ksp };
@@ -1559,6 +1578,23 @@ pub(super) fn view(
     state.script_active_line.insert(slot_u8, active_line);
     state.script_cursor_line.insert(slot_u8, active_line);
     local.editing = editing_line.map(|l| (slot_u8, l));
+    if new_controls {
+        if let Some(slot) = first_empty_slot {
+            let source = include_str!("../../../../../../assets/scripts/velocity.luau");
+            local.start_draft(state, selection, part_u8, slot, source);
+            emit_edit(
+                out,
+                part,
+                0,
+                EditOp::SetScriptLanguage {
+                    slot,
+                    language: "Luau".into(),
+                },
+            );
+        } else {
+            state.script_slot_full_notice = true;
+        }
+    }
     *ui.local::<ScriptEditorLocal>(local_id) = local;
     if draft_mutated {
         state.script_dirty.insert(slot_u8, true);
@@ -2113,6 +2149,49 @@ end on";
             view(ui, &t, &snap, 0, &mut sel, &mut state, &mut out)
         });
         assert_eq!(state.script_drafts[&0], snap.scripts[0].source);
+    }
+
+    #[test]
+    fn velocity_template_skips_existing_scripts_and_unsaved_drafts() {
+        let t = Look::GRAPHITE.kit();
+        let size = (1280.0, 820.0);
+        let snap = EditorSnapshot {
+            scripts: vec![EditorScriptSlot {
+                slot: 0,
+                language: "KSP".into(),
+                source: "on init\nend on".into(),
+                ..EditorScriptSlot::default()
+            }],
+            ..EditorSnapshot::default()
+        };
+        let mut sel = EditorSelection::default();
+        let mut state = WorkbenchUiState::default();
+        state.script_drafts.insert(1, "unfinished".into());
+        state.script_dirty.insert(1, true);
+        let mut out = Vec::new();
+        let mut bench = Bench::new(size);
+        Look::GRAPHITE.sync(&mut bench.ui);
+        {
+            let mut build = |ui: &mut Ui| {
+                view(ui, &t, &snap, 0, &mut sel, &mut state, &mut out)
+                    .w(size.0)
+                    .h(size.1)
+            };
+            bench.frame(Input::default(), &mut build);
+            for id in ["ed-0-scr-insert", "ed-0-scr-insert:0", "ed-0-scr-2-compile"] {
+                bench.frame(Input::default(), &mut build);
+                let pos = centre(bench.rect(id));
+                bench.click(pos, &mut build);
+            }
+        }
+        assert_eq!(sel.script_slot, 2);
+        assert_eq!(state.script_drafts[&1], "unfinished");
+        assert!(out.iter().any(|a| matches!(a, Action::Edit {
+            op: EditOp::SetScriptLanguage { slot: 2, language }, ..
+        } if language == "Luau")));
+        assert!(out.iter().any(|a| matches!(a, Action::Edit {
+            op: EditOp::SetScriptSource { slot: 2, source }, ..
+        } if source.contains("Kontra.knob") && source.contains("function onNote"))));
     }
 
     #[test]

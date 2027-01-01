@@ -380,6 +380,7 @@ impl Rack {
             active.inputs = values.as_slice().into();
             es.rebuild_script_view = true;
         }
+        p.rebind_knob_mods(plan);
     }
 
     pub(super) fn recompile_script_slot(
@@ -433,6 +434,20 @@ impl Rack {
 }
 
 impl Part {
+    pub(super) fn rebind_knob_mods(&mut self, plan: &mut Arc<Plan>) {
+        // An edit, undo or saved-state reload may change control order.
+        // Resolve against the final machines before the engine caches targets.
+        let routes = crate::instrument::bind_knob_mods(
+            &self.editor_state.script_contexts,
+            &self.script.statuses,
+            &plan.scripts,
+            &mut self.diagnostics,
+        );
+        if routes != plan.knob_mods {
+            Arc::make_mut(plan).knob_mods = routes;
+        }
+    }
+
     /// Regenerate the widget tree against the replacement VM. Old control IDs
     /// cannot be sent to the new slot, even when both pages have the same size.
     pub(super) fn refresh_script_view(&mut self, engine: &kontra_engine::Engine) {

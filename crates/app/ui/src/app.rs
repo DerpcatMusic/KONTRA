@@ -73,6 +73,15 @@ pub struct Build {
     pub changelog: &'static str,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdateInfo {
+    pub status: String,
+    pub checking: bool,
+    pub available: bool,
+    /// Only signed plug-in builds support unattended installation.
+    pub automatic: Option<bool>,
+}
+
 /// Everything the editor shows; `view` is editor-owned state.
 #[derive(Debug, Default)]
 pub struct App {
@@ -93,6 +102,10 @@ pub struct App {
     pub report_notice: Option<String>,
     /// Session entries before the per-part diagnostics in the report.
     pub rack_notice_count: usize,
+    /// How often a session entry came again after its first time.
+    pub report_repeats: std::sync::Arc<std::collections::BTreeMap<String, u32>>,
+    /// Session entries that scrolled out of `report`.
+    pub report_omitted: u64,
     pub playback: PlaybackHealth,
     pub report_latent: Vec<String>,
     pub midi_thru: bool,
@@ -101,10 +114,13 @@ pub struct App {
     pub next_channel: bool,
     pub own_output: bool,
     pub build: Build,
+    pub updates: Option<UpdateInfo>,
     pub folders: Vec<LibraryFolder>,
     pub scan: Option<ScanProgress>,
     pub scan_summary: Option<ScanSummary>,
     pub scan_issues: Vec<String>,
+    /// Scan issues past the ones `scan_issues` lists.
+    pub scan_issues_omitted: usize,
     pub snapshot_folder: (String, Option<bool>),
     pub width: f64,
     pub view: View,
@@ -246,6 +262,17 @@ pub struct PlaybackHealth {
     pub events_refused: u64,
     pub missing_frames: u64,
     pub dropped: u64,
+}
+
+impl App {
+    /// `entry` of the report, with how often it came when more than once.
+    #[must_use]
+    pub fn report_line(&self, entry: &str) -> String {
+        match self.report_repeats.get(entry) {
+            Some(again) => format!("{entry} (×{})", again.saturating_add(1)),
+            None => entry.to_owned(),
+        }
+    }
 }
 
 /// Per-slot script compilation or runtime fault status surfaced in the plugin UI
@@ -1058,6 +1085,9 @@ pub enum Action {
     ScanMachine,
     CancelScan,
     Scale(u32),
+    CheckUpdates,
+    DownloadUpdate,
+    AutomaticUpdates(bool),
     CopyDiagnostics,
     /// Saves the full sanitized compatibility report directly into KONTRA's log
     /// folder as `kontra-report-<timestamp>.txt` off the UI thread.
@@ -1116,6 +1146,7 @@ pub fn view(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
 
 fn view_inner(ui: &mut Ui, app: &mut App) -> Response<Vec<Action>> {
     let mut out = Vec::new();
+    kontra_design::use_fonts(ui);
     app.look.sync(ui);
     match ui
         .rect("kontra-root")
@@ -1882,6 +1913,8 @@ fn header(ui: &mut Ui, t: &morf_kit::Tokens, app: &mut App, out: &mut Vec<Action
             .ty(kontra_design::Type::Title)
             .face(morf_kit::Face::Brand)
             .el()
+            .axes(&[("opsz", 144.0)])
+            .features(&[("calt", true), ("ss03", true)])
             .pass_through();
         let button = kontra_design::kit_button(ui, t, "about-brand", "About KONTRA")
             .content(word)

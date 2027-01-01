@@ -489,6 +489,7 @@ pub(crate) struct ActiveKsp {
 #[derive(Debug)]
 pub(crate) struct ScriptContext {
     pub index: usize,
+    knob_mods: Vec<ir::KnobMod>,
     pub dialect: ir::Dialect,
     data: Vec<(String, Vec<u8>)>,
     pub midi_channel: Option<u8>,
@@ -509,6 +510,65 @@ pub(crate) struct ScriptContext {
     ksp_files: Option<Box<KspFiles>>,
 }
 
+/// Control IDs belong to an executable. Rebind by name after compilation,
+/// in engine order (failed imports are editable after the live slots).
+pub(crate) fn bind_knob_mods(
+    contexts: &[ScriptContext],
+    statuses: &[ScriptSlotStatus],
+    scripts: &[kontra_engine::ScriptPlan],
+    diagnostics: &mut Vec<ir::Diagnostic>,
+) -> Vec<kontra_engine::KnobModPlan> {
+    const FEATURE: &str = "unbound script knob route";
+    let mut routes = Vec::new();
+    if contexts.iter().all(|c| c.knob_mods.is_empty()) {
+        return routes;
+    }
+    diagnostics.retain(|d| d.feature != FEATURE);
+    for (i, context) in contexts.iter().enumerate() {
+        let status = statuses.get(context.index);
+        let target = scripts
+            .get(i)
+            .and_then(|script| script.executable.as_foreign());
+        for route in &context.knob_mods {
+            let reason = match (u8::try_from(i), target) {
+                (Err(_), _) => "engine slot exceeds the routing limit",
+                (_, None) if status.is_some_and(|s| !s.compiled) => "script did not compile",
+                (_, None) => "script does not support named knob modulation",
+                (Ok(slot), Some(machine)) => {
+                    // The last declaration wins when names repeat.
+                    if let Some(id) = machine
+                        .controls()
+                        .iter()
+                        .rposition(|c| *c == route.name)
+                        .and_then(|id| i32::try_from(id).ok())
+                    {
+                        routes.push(kontra_engine::KnobModPlan {
+                            slot,
+                            id,
+                            source: route.source,
+                            scale: route.scale,
+                        });
+                        continue;
+                    }
+                    "control not found"
+                }
+            };
+            let slot = status.map_or(context.index, |s| s.slot);
+            diagnostics.push(ir::Diagnostic {
+                impact: ir::Impact::Audible,
+                feature: FEATURE.into(),
+                detail: format!(
+                    "slot {} ({}): {} — {reason}",
+                    slot + 1,
+                    status.map_or("", |s| &s.name),
+                    route.name
+                ),
+            });
+        }
+    }
+    routes
+}
+
 pub(crate) struct PreparedLua {
     pub plan: kontra_engine::ScriptPlan,
     pub channel: Arc<kontra_lua::RuntimeChannel>,
@@ -520,6 +580,7 @@ impl ScriptContext {
     pub fn empty(index: usize, dialect: ir::Dialect, midi_channel: Option<u8>) -> Self {
         Self {
             index,
+            knob_mods: Vec::new(),
             dialect,
             midi_channel,
             data: Vec::new(),
@@ -705,6 +766,18 @@ pub(crate) fn build_with_saves(
         .scripts
         .array_windows()
         .all(|[a, b]| a.slot < b.slot);
+    let mut knob_mods = BTreeMap::<_, Vec<_>>::new();
+    for route in instrument.knob_mods {
+        if route.script < instrument.scripts.len() {
+            knob_mods.entry(route.script).or_default().push(route);
+        } else {
+            diagnostics.push(ir::Diagnostic {
+                impact: ir::Impact::Audible,
+                feature: "script knob route to a missing script".into(),
+                detail: format!("script index {}: {}", route.script, route.name),
+            });
+        }
+    }
     for (n, script) in instrument.scripts.into_iter().enumerate() {
         let slot_id = if distinct_slots { script.slot } else { n };
         let display_name = if script.name.is_empty() {
@@ -714,6 +787,7 @@ pub(crate) fn build_with_saves(
         };
         let mut context = ScriptContext::empty(n, script.dialect, script.midi_channel);
         context.data = script.data;
+        context.knob_mods = knob_mods.remove(&n).unwrap_or_default();
         if script.dialect == ir::Dialect::Lua {
             match context.lua(&script.source, &script.saved, rate) {
                 Ok(PreparedLua {
@@ -729,26 +803,6 @@ pub(crate) fn build_with_saves(
                     lua_runtimes.push((channel, dir));
                     persist.push(crate::persist::Vars::lua(n, &ui));
                     pages.push(Some(ui));
-                    let slot = u8::try_from(plan.scripts.len()).unwrap_or(u8::MAX);
-                    for k in instrument.knob_mods.iter().filter(|k| k.script == n) {
-                        let found = planned.executable.as_foreign().and_then(|machine| {
-                            machine.controls().iter().rposition(|c| *c == k.name)
-                        });
-                        if let Some(id) = found.and_then(|i| i32::try_from(i).ok()) {
-                            plan.knob_mods.push(kontra_engine::KnobModPlan {
-                                slot,
-                                id,
-                                source: k.source,
-                                scale: k.scale,
-                            });
-                        } else {
-                            diagnostics.push(ir::Diagnostic {
-                                impact: ir::Impact::Audible,
-                                feature: "script knob route to a missing control".into(),
-                                detail: format!("{display_name}: {}", k.name),
-                            });
-                        }
-                    }
                     plan.scripts.push(planned);
                     script_contexts.push(context);
                     script_meta.push((display_name.clone(), "Luau".to_owned(), script.source));
@@ -947,6 +1001,12 @@ pub(crate) fn build_with_saves(
         script_contexts.push(context);
         script_meta.push(meta);
     }
+    plan.knob_mods = bind_knob_mods(
+        &script_contexts,
+        &script_statuses,
+        &plan.scripts,
+        &mut diagnostics,
+    );
     let mut lua_slot_samples = HashMap::new();
     if !lua_runtimes.is_empty() {
         for (g, group) in instrument.groups.iter().enumerate() {

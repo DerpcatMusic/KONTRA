@@ -50,8 +50,8 @@ pub(crate) struct DecodedSourceMode {
     pub raw_mode: u32,
     pub ksp_mode: i32,
     pub speed_ratio: f32,
-    pub tempo_sync: bool,
-    pub sync_unit: f32,
+    /// Absolute (0), a standard beat division, or an unrepresented sync setting.
+    pub speed_unit: Option<i32>,
     pub legato: bool,
     pub smooth: f32,
     pub formant: f32,
@@ -125,15 +125,37 @@ pub(crate) fn decode_zone_slices(
     out
 }
 
-/// Decodes saved `Speed` ratio (`0.05..=8.0`) and tempo-sync flag from `BParSrcMode`.
-pub(crate) fn decode_speed(record: &BParSrcMode) -> (f32, bool, f32) {
+fn time_machine_unit(record: &BParSrcMode) -> Option<i32> {
+    // Zone needs the zone's own timing, even when a previous division remains.
+    if get_flag(record, "common_flag_16") == Some(true) {
+        return None;
+    }
+    let beats = get_float(record, "timing_value");
+    let unit = get_float(record, "timing_unit");
+    if beats.is_none_or(|b| b <= 0.0) && unit.unwrap_or_default() == 0.0 {
+        return Some(0);
+    }
+    // Every measured standard division sets +21 to 1. Older records only
+    // contain +17. Don't guess a division for conflicting or scaled fields.
+    if record.version >= 0x102 && unit != Some(1.0) {
+        return None;
+    }
+    let index = crate::psyche::beats_to_sync_unit(beats);
+    (index != 0).then_some(index)
+}
+
+fn decode_speed(record: &BParSrcMode) -> (f32, Option<i32>) {
+    // Kontakt 8.13 SPEED writes change only the ratio at +7 for Time Machine
+    // 1, 2 and Pro. SPEED_UNIT changes +17/+21 or the Zone flag at +16.
+    // Zero is a valid speed.
+    if matches!(record.mode, 2 | 5 | 8) {
+        let speed = get_float(record, "common_float_7")
+            .filter(|v| (0.0..=8.0).contains(v))
+            .unwrap_or(1.0);
+        return (speed, time_machine_unit(record));
+    }
+    // Keep the existing Tone Machine and Beat Machine timing interpretation.
     let tempo_sync = get_flag(record, "timing_flag").unwrap_or(false);
-    let sync_unit = get_float(record, "timing_unit")
-        .filter(|v| *v > 0.0)
-        .unwrap_or(1.0);
-    // In Kontakt's `BParSrcMode`, `timing_value` stores the saved Speed multiplier
-    // (percentage/100 or linear ratio in 0.05..=8.0) and `timing_free` stores the
-    // free-running fallback speed when tempo sync is disabled.
     let raw = if tempo_sync {
         get_float(record, "timing_value").or_else(|| get_float(record, "timing_free"))
     } else {
@@ -151,7 +173,7 @@ pub(crate) fn decode_speed(record: &BParSrcMode) -> (f32, bool, f32) {
             }
         })
         .unwrap_or(1.0);
-    (speed, tempo_sync, sync_unit)
+    (speed, Some(0))
 }
 
 /// Decodes all saved source-mode parameters from `record`, `params`, and optional
@@ -163,7 +185,7 @@ pub(crate) fn decode_source_mode(
     sample_rate: u32,
     original_bpm: f64,
 ) -> DecodedSourceMode {
-    let (speed_ratio, tempo_sync, sync_unit) = decode_speed(record);
+    let (speed_ratio, speed_unit) = decode_speed(record);
     let ksp_mode = KSP_MODE.get(record.mode as usize).copied().unwrap_or(0);
     let legato = get_flag(record, "common_flag_11").unwrap_or(false);
 
@@ -265,8 +287,7 @@ pub(crate) fn decode_source_mode(
         raw_mode: record.mode,
         ksp_mode,
         speed_ratio,
-        tempo_sync,
-        sync_unit,
+        speed_unit,
         legato,
         smooth,
         formant,
@@ -457,6 +478,21 @@ mod tests {
     use super::*;
     use ni_file::kontakt::objects::{SliceMarker as NiSliceMarker, SourceField};
 
+    #[test]
+    fn legacy_time_machine_triplet_needs_no_unit_field() {
+        let record = BParSrcMode {
+            version: 0x101,
+            mode: 2,
+            fields: vec![SourceField {
+                offset: 17,
+                name: "timing_value",
+                value: SourceValue::Float(2.666_666_7),
+            }],
+            bytes: 0,
+        };
+        assert_eq!(time_machine_unit(&record), Some(6));
+    }
+
     fn dummy_group_params() -> GroupParams {
         GroupParams {
             name: String::new(),
@@ -529,14 +565,14 @@ mod tests {
             mode: 5,
             fields: vec![
                 SourceField {
-                    offset: 0,
-                    name: "timing_free",
+                    offset: 7,
+                    name: "common_float_7",
                     value: SourceValue::Float(1.5),
                 },
                 SourceField {
-                    offset: 4,
-                    name: "timing_flag",
-                    value: SourceValue::Flag(false),
+                    offset: 25,
+                    name: "timing_free",
+                    value: SourceValue::Float(1.0),
                 },
                 SourceField {
                     offset: 8,

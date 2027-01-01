@@ -55,7 +55,7 @@ fn fx_editor_app(active_voices: u16) -> App {
                 muted: false,
                 solo: false,
                 output: 0,
-                sends: vec![(0, "Hall".into(), -12.0)],
+                sends: vec![(0, 1, "Hall".into(), -12.0)],
             },
             EditorBus {
                 index: 1,

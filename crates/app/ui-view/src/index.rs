@@ -5,7 +5,9 @@
 //! full-tree scans and `draw_order` allocations every frame.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use kontra_ui_model::{self as model, Interface, Kind, PageRef, Role, WidgetRef};
 use morf::dsl::Id;
@@ -43,11 +45,68 @@ pub(crate) struct CachedWidgetSlot {
     pub box_h: f64,
 }
 
+impl CachedWidgetSlot {
+    /// A widget that draws nothing in this state.
+    pub const fn hidden(state_sig: u64) -> Self {
+        Self {
+            state_sig,
+            deps_key: 0,
+            hidden: true,
+            rect: model::Rect::new(0, 0, 0, 0),
+            x: 0.0,
+            y: 0.0,
+            place_x: 0.0,
+            place_y: 0.0,
+            shift_x: 0.0,
+            shift_y: 0.0,
+            box_w: 0.0,
+            box_h: 0.0,
+        }
+    }
+}
+
+/// A group closes after this many widgets, counting those of folded panels.
+const GROUP_MAX: usize = 64;
+/// One widget in this many closes its group, picked by its own stable id: a
+/// widget added or removed then reshapes the group it is in and no other.
+const GROUP_MEAN: u64 = 24;
+
+/// Widgets next to each other in paint order, drawn under one memo. A change
+/// rebuilds, lays out and diffs its own group; the others are spliced.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Group {
+    pub id: u64,
+    /// Slots drawn straight into the group.
+    pub slots: Vec<u32>,
+    /// Every slot the group draws, with those inside its folded panels.
+    pub covers: Vec<u32>,
+}
+
+/// One layer of a page or of a panel, back to front.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Layer {
+    Group(u32),
+    /// A scroll view, or a panel too big to fold: its own layers go inside.
+    Region(u32),
+}
+
+/// What the last frame knew about every widget, so the next frame looks only
+/// at what moved since.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct WidgetRenderCache {
     pub page_key: u64,
     pub slots: Vec<Option<CachedWidgetSlot>>,
+    /// State of each slot, and the key of each group, both current at `rev`
+    /// once the `touched` widgets are looked at again.
+    pub sigs: Vec<u64>,
+    pub group_keys: Vec<u64>,
+    pub rev: Option<u64>,
+    pub touched: Vec<WidgetRef>,
+    /// Slots the pointer lit in the last frame.
+    pub pointed: Vec<u32>,
 }
+
+static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 /// Cached structural projection of a single page of an [`Interface`].
 #[derive(Debug)]
@@ -70,6 +129,24 @@ pub struct PageIndex {
     pub(crate) host_rel_rects: Vec<model::Rect>,
     /// `0` = normal, `1` = clip panel, `2` = scroll view; parallel to [`Self::visible_order`].
     pub(crate) region_kinds: Vec<u8>,
+    /// Direct children of each host (`None` = the page), as slots in paint order.
+    pub(crate) children: HashMap<Option<WidgetRef>, Vec<u32>>,
+    /// The layers of the page and of every unfolded region.
+    pub(crate) layers: HashMap<Option<WidgetRef>, Vec<Layer>>,
+    pub(crate) groups: Vec<Group>,
+    /// Group of each slot (`u32::MAX` = its host is not drawn).
+    pub(crate) group_of: Vec<u32>,
+    /// Slot of each visible widget.
+    slot_of: HashMap<WidgetRef, u32>,
+    pub(crate) meter_slots: Vec<u32>,
+    /// Slots that spell each menu's words (KONTRA's look).
+    pub(crate) spelled_by: HashMap<WidgetRef, Vec<u32>>,
+    /// How far each scroll view's content reaches.
+    pub(crate) contents: HashMap<WidgetRef, model::Size>,
+    /// Names this index and its asset table: equal asset numbers of another
+    /// instrument, or of another script slot, are other pictures.
+    pub(crate) asset_key: u64,
+    epoch: u64,
     /// All widgets on `page` matching `hovers(w)` (visible AND hidden so newly
     /// hidden hover targets still emit `Set::Value(0.)`).
     pub hover_watchers: Vec<WidgetRef>,
@@ -115,6 +192,16 @@ impl Clone for PageIndex {
             hosts: self.hosts.clone(),
             host_rel_rects: self.host_rel_rects.clone(),
             region_kinds: self.region_kinds.clone(),
+            children: self.children.clone(),
+            layers: self.layers.clone(),
+            groups: self.groups.clone(),
+            group_of: self.group_of.clone(),
+            slot_of: self.slot_of.clone(),
+            meter_slots: self.meter_slots.clone(),
+            spelled_by: self.spelled_by.clone(),
+            contents: self.contents.clone(),
+            asset_key: self.asset_key,
+            epoch: self.epoch,
             hover_watchers: self.hover_watchers.clone(),
             gesture_surfaces: self.gesture_surfaces.clone(),
             surface_to_widget: self.surface_to_widget.clone(),
@@ -146,6 +233,16 @@ impl Default for PageIndex {
             hosts: Vec::new(),
             host_rel_rects: Vec::new(),
             region_kinds: Vec::new(),
+            children: HashMap::new(),
+            layers: HashMap::new(),
+            groups: Vec::new(),
+            group_of: Vec::new(),
+            slot_of: HashMap::new(),
+            meter_slots: Vec::new(),
+            spelled_by: HashMap::new(),
+            contents: HashMap::new(),
+            asset_key: 0,
+            epoch: NEXT_EPOCH.fetch_add(1, Ordering::Relaxed),
             hover_watchers: Vec::new(),
             gesture_surfaces: Vec::new(),
             surface_to_widget: HashMap::new(),
@@ -197,10 +294,10 @@ impl PageIndex {
             (p.size.width.to_bits(), p.shown_height().to_bits())
         });
 
+        let old_ids = std::mem::take(&mut self.memo_ids);
         self.visible_order = tree.draw_order_visible(page);
         self.page_rects.clear();
         self.page_rects.reserve(self.visible_order.len());
-        self.memo_ids.clear();
         self.memo_ids.reserve(self.visible_order.len());
         self.hosts.clear();
         self.hosts.reserve(self.visible_order.len());
@@ -213,7 +310,18 @@ impl PageIndex {
         self.alpha_widgets_rev.clear();
         self.has_meter = false;
 
+        // Counted over hidden widgets too: showing one of several alike must
+        // not rename the others.
         let mut memo_seen = HashMap::<u64, u32>::new();
+        let ids: Vec<u64> = (tree.widgets.iter())
+            .map(|w| {
+                if w.page == page {
+                    stable_memo_id(face, w, &mut memo_seen)
+                } else {
+                    0
+                }
+            })
+            .collect();
         let mut clip_panels = HashSet::<WidgetRef>::new();
         for &n in &self.visible_order {
             let raw = tree.page_rect(n);
@@ -225,7 +333,7 @@ impl PageIndex {
                 self.region_kinds.push(0);
                 continue;
             };
-            self.memo_ids.push(stable_memo_id(face, w, &mut memo_seen));
+            self.memo_ids.push(ids.get(n.0).copied().unwrap_or(0));
             let host = {
                 let mut at = w.parent;
                 let mut found = None;
@@ -302,12 +410,181 @@ impl PageIndex {
         }
         self.tray_has_indicators = compute_tray_has_indicators(tree, &self.tray_menus);
         self.gesture_surfaces = compute_gesture_surfaces(tree, &self.visible_order);
-        if let Ok(mut cache) = self.render_cache.lock() {
-            cache.page_key = 0;
-            cache.slots.clear();
-        }
+        self.asset_key = asset_key(self.epoch, tree);
+        self.group_layers(tree);
+        self.carry_cache(&old_ids);
         self.built = true;
     }
+
+    /// Records that only `widgets` changed between content revisions `from`
+    /// and `to`. Without this (or after a gap) the next frame looks at every
+    /// widget again.
+    pub fn note_touched(&self, from: u64, to: u64, widgets: impl IntoIterator<Item = WidgetRef>) {
+        let Ok(mut cache) = self.render_cache.lock() else {
+            return;
+        };
+        if cache.rev != Some(from) {
+            return;
+        }
+        cache.touched.extend(widgets);
+        // A page that is not drawn must not collect its changes for ever.
+        cache.rev = (cache.touched.len() <= self.visible_order.len().max(GROUP_MAX)).then_some(to);
+    }
+
+    pub(crate) fn slot_of(&self, w: WidgetRef) -> Option<u32> {
+        self.slot_of.get(&w).copied()
+    }
+
+    /// Keeps what the last index knew of each widget, found by its stable id:
+    /// a signature covers the widget's place, so a moved one still redraws.
+    fn carry_cache(&mut self, old_ids: &[u64]) {
+        let cache =
+            (self.render_cache.get_mut()).unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut old: HashMap<u64, CachedWidgetSlot> = (old_ids.iter().copied())
+            .zip(cache.slots.drain(..))
+            .filter_map(|(id, slot)| Some((id, slot?)))
+            .collect();
+        cache
+            .slots
+            .extend(self.memo_ids.iter().map(|id| old.remove(id)));
+        cache.rev = None;
+        cache.touched.clear();
+        cache.pointed.clear();
+    }
+
+    /// Splits the page, and every region too big to fold, into groups.
+    fn group_layers(&mut self, tree: &Interface) {
+        self.children.clear();
+        self.slot_of.clear();
+        self.meter_slots.clear();
+        self.spelled_by.clear();
+        self.contents.clear();
+        for (i, (&n, &host)) in (0u32..).zip(self.visible_order.iter().zip(&self.hosts)) {
+            self.children.entry(host).or_default().push(i);
+            self.slot_of.insert(n, i);
+            let Some(w) = tree.widgets.get(n.0) else {
+                continue;
+            };
+            if matches!(w.kind, Kind::LevelMeter { .. }) {
+                self.meter_slots.push(i);
+            }
+            if let Some(menu) = w.spells {
+                self.spelled_by.entry(menu).or_default().push(i);
+            }
+            if w.viewport.is_some() {
+                self.contents.insert(n, tree.content(n));
+            }
+        }
+        self.layers.clear();
+        let mut groups = std::mem::take(&mut self.groups);
+        groups.clear();
+        let mut hosts = vec![None];
+        while let Some(host) = hosts.pop() {
+            let mut layers = Vec::new();
+            let mut group = Group::default();
+            let groups = &mut groups;
+            let mut metered = false;
+            for &slot in self.children.get(&host).map_or(&[][..], Vec::as_slice) {
+                let id = self.memo_ids.get(slot as usize).copied().unwrap_or(0);
+                let covers = self.cover(slot);
+                let meter = self.meter_slots.binary_search(&slot).is_ok();
+                let adds = covers.as_ref().map_or(1, Vec::len);
+                // Meters move on every frame, so they redraw without company.
+                if meter != metered || group.covers.len() + adds > GROUP_MAX {
+                    close(groups, &mut group, &mut layers);
+                }
+                metered = meter;
+                if group.slots.is_empty() {
+                    group.id = id;
+                }
+                group.slots.push(slot);
+                if let Some(covers) = covers {
+                    group.covers.extend(covers);
+                    if id.is_multiple_of(GROUP_MEAN) {
+                        close(groups, &mut group, &mut layers);
+                    }
+                } else {
+                    group.covers.push(slot);
+                    close(groups, &mut group, &mut layers);
+                    layers.push(Layer::Region(slot));
+                    hosts.push(self.visible_order.get(slot as usize).copied());
+                }
+            }
+            close(groups, &mut group, &mut layers);
+            self.layers.insert(host, layers);
+        }
+        self.groups = groups;
+        self.group_of.clear();
+        self.group_of.resize(self.visible_order.len(), u32::MAX);
+        for (g, group) in (0u32..).zip(&self.groups) {
+            for &slot in &group.covers {
+                if let Some(of) = self.group_of.get_mut(slot as usize) {
+                    *of = g;
+                }
+            }
+        }
+    }
+
+    /// `slot` and all it holds, or `None` if it must stand alone: a scroll
+    /// view moves by itself, a panel with a meter redraws often, and a big
+    /// panel is split further.
+    fn cover(&self, slot: u32) -> Option<Vec<u32>> {
+        let mut covers = Vec::new();
+        let mut next = vec![slot];
+        while let Some(s) = next.pop() {
+            covers.push(s);
+            let meter = s != slot && self.meter_slots.binary_search(&s).is_ok();
+            if covers.len() > GROUP_MAX || meter {
+                return None;
+            }
+            match self.region_kinds.get(s as usize) {
+                Some(0) => {}
+                Some(1) => {
+                    let n = self.visible_order.get(s as usize).copied();
+                    next.extend(self.children.get(&n).into_iter().flatten().copied());
+                }
+                _ => return None,
+            }
+        }
+        Some(covers)
+    }
+}
+
+/// Ends `group`, if it holds anything, as the next layer.
+fn close(groups: &mut Vec<Group>, group: &mut Group, layers: &mut Vec<Layer>) {
+    if !group.slots.is_empty() {
+        layers.push(Layer::Group(groups.len() as u32));
+        groups.push(std::mem::take(group));
+    }
+}
+
+/// Fingerprint of the pictures `tree`'s asset numbers stand for.
+fn asset_key(epoch: u64, tree: &Interface) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    epoch.hash(&mut h);
+    for a in &tree.assets {
+        a.path.hash(&mut h);
+        match a.kind {
+            model::AssetKind::Image(m) => {
+                let (size, edges) = (
+                    m.size.map(|s| [s.width, s.height].map(f64::to_bits)),
+                    m.margins,
+                );
+                (m.frames, m.axis as u8, m.alpha, size, m.stretch).hash(&mut h);
+                (edges.top, edges.bottom, edges.left, edges.right).hash(&mut h);
+            }
+            model::AssetKind::BitmapFont => 1u8.hash(&mut h),
+            model::AssetKind::TrueTypeFont => 2u8.hash(&mut h),
+        }
+    }
+    let mut fits: Vec<_> = tree
+        .image_fits
+        .iter()
+        .map(|(a, f)| (a.0, *f as u8))
+        .collect();
+    fits.sort_unstable();
+    fits.hash(&mut h);
+    h.finish()
 }
 
 /// Detects visible KSP virtualized lists on `page` (for non-indexed callers).
@@ -484,10 +761,12 @@ fn detect_virtual_lists(
 /// True if widget `w` changes visual appearance on pointer hover or press.
 #[inline]
 pub(crate) fn is_pointer_reactive(w: &model::Widget) -> bool {
-    let strip = w
-        .images
-        .iter()
-        .any(|i| i.strip_mode == model::StripMode::SixStateKontakt);
+    let strip = w.images.iter().any(|i| {
+        i.strip_mode == model::StripMode::SixStateKontakt
+            || (i.strip_mode == model::StripMode::Value
+                && i.role == Role::Strip
+                && matches!(w.kind, Kind::Menu { .. }))
+    });
     let state_font = w.state_styles[1..].iter().any(Option::is_some);
     let shifts = w.text_shift_on_press && matches!(w.kind, Kind::Button { .. } | Kind::Switch);
     let art = w

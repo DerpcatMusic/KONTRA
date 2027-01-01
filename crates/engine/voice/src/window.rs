@@ -138,19 +138,15 @@ pub(crate) fn window_span_with_bank(
     bank: Option<&'static SincBank>,
     interp: SampleInterpolation,
 ) -> (i64, usize) {
-    let (p0, p_last) = if ramp.per_frame == 0.0 {
+    let (p0, p_last, peak) = if ramp.per_frame == 0.0 {
         let start = base + first_step * frames as f64;
-        (start, start + first_step * (n - 1) as f64)
+        (start, start + first_step * (n - 1) as f64, first_step)
     } else {
         (
             base + ramp.travel(first_step, frames),
             base + ramp.travel(first_step, frames + (n as u64 - 1)),
+            ramp.peak(first_step),
         )
-    };
-    let peak = if ramp.per_frame == 0.0 {
-        first_step
-    } else {
-        ramp.peak(first_step)
     };
     let (left_pad, right_pad) = if interp == SampleInterpolation::Linear {
         (1, 3)

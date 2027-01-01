@@ -89,7 +89,7 @@ static PNG_DECODES: AtomicUsize = AtomicUsize::new(0);
 static DECODE_FAILURES: AtomicUsize = AtomicUsize::new(0);
 
 /// Maximum number of distinct decode failures retained per [`Pictures`] store.
-const MAX_FAILURES: usize = 256;
+pub const MAX_FAILURES: usize = 256;
 
 /// Whether a picture arrived since the last call.
 pub fn arrived() -> bool {

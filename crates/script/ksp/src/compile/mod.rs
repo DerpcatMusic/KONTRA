@@ -57,6 +57,12 @@ impl Ty {
     }
 }
 
+enum Assignment<'e, 'a> {
+    Set(&'e Expr<'a>),
+    /// Read the target and apply IAdd or ISub with 1.
+    Update(Op),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Value {
     Int(i32),
@@ -308,6 +314,8 @@ pub fn compile<'a>(
         .flat_map(|calls| calls.iter().map(|&f| depths.get(f).copied().unwrap_or(0)))
         .max()
         .unwrap_or(0);
+    c.file_arrays
+        .retain(|&v| (c.vars.get(v as usize)).is_some_and(|v| v.persistence == Persistence::None));
     let variables = c
         .vars
         .iter()
@@ -334,6 +342,7 @@ pub fn compile<'a>(
         conditions,
         shows: c.shows,
         picks: c.picks,
+        file_arrays: c.file_arrays,
     })
 }
 
@@ -417,6 +426,8 @@ struct Compiler<'a> {
     symbol_ids: HashMap<&'a str, i32>,
     shows: Vec<(u32, u32)>,
     picks: Vec<(u32, u32)>,
+    /// Variables `load_array_str` names in `on init`.
+    file_arrays: Vec<u32>,
 }
 
 impl<'a> Compiler<'a> {
@@ -630,7 +641,7 @@ impl<'a> Compiler<'a> {
     fn statement(&mut self, s: &Stmt<'a>) -> Result<(), Error> {
         match &s.kind {
             StmtKind::Declare(d) => self.declaration(d),
-            StmtKind::Assign(target, value) => self.assign(target, value),
+            StmtKind::Assign(target, value) => self.assign(target, Assignment::Set(value)),
             // Kontakt rejects `call` in on init however the function is written
             // or placed, and takes it in on note (conformance `call_init_*`, `call_note_after`).
             StmtKind::Call(_) if self.callback == Some(CallbackKind::Init) => {
@@ -776,25 +787,21 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    fn assign(&mut self, target: &Expr<'a>, value: &Expr<'a>) -> Result<(), Error> {
+    fn assign(&mut self, target: &Expr<'a>, rhs: Assignment<'_, 'a>) -> Result<(), Error> {
         let ExprKind::Var(name, index) = &target.kind else {
             return Err(Error::new(target.span, "expected a variable"));
         };
+        // For inc/dec the index is already on the stack for the store.
+        // Read through a copy so even random() selects just one element.
         let Ok(v) = self.lookup(name, target.span) else {
-            // Kontakt takes `%CC[n] := v` as set_controller and `$EVENT_VELOCITY := v`
-            // as `change_velo($EVENT_ID, v)`.
-            match (Builtin::from_name(name), index) {
+            let (read, write) = match (Builtin::from_name(name), index) {
                 (Some(Builtin::Cc), Some(i)) => {
                     self.expr_as(i, Ty::Int)?;
-                    self.expr_as(value, Ty::Int)?;
-                    self.host(Action::SetController, 2, 0, Returns::Nothing);
-                    return Ok(());
+                    (Action::Cc, Action::SetController)
                 }
                 (Some(Builtin::EventVelocity), None) => {
                     self.host(Action::EventId, 0, 0, Returns::Int);
-                    self.expr_as(value, Ty::Int)?;
-                    self.host(Action::ChangeVelo, 2, 0, Returns::Nothing);
-                    return Ok(());
+                    (Action::EventVelocity, Action::ChangeVelo)
                 }
                 (Some(_), _) => {
                     return Err(Error::new(target.span, format!("{name} is read-only")));
@@ -803,30 +810,53 @@ impl<'a> Compiler<'a> {
                     return Err(Error::new(target.span, format!("{name} is read-only")));
                 }
                 _ => return Err(Error::new(target.span, format!("{name} is not declared"))),
+            };
+            match rhs {
+                Assignment::Set(value) => self.expr_as(value, Ty::Int)?,
+                Assignment::Update(op) => {
+                    if index.is_some() {
+                        self.emit(Op::Dup);
+                    }
+                    self.host(read, usize::from(index.is_some()), 0, Returns::Int);
+                    self.emit_all([Op::Int(1), op]);
+                }
             }
+            self.host(write, 2, 0, Returns::Nothing);
+            return Ok(());
         };
         let var = self.var(v)?;
         let (ty, home) = (var.ty, var.home);
-        match (home, index) {
-            (Home::Const(_), _) => Err(Error::new(target.span, format!("{name} is a constant"))),
-            (h, Some(i)) if let Some(store) = h.array_store() => {
+        let (load, store) = match (home, index) {
+            (Home::Const(_), _) => {
+                return Err(Error::new(target.span, format!("{name} is a constant")));
+            }
+            (h, Some(i)) if let (Some(load), Some(store)) = (h.array_load(), h.array_store()) => {
                 self.expr_as(i, Ty::Int)?;
+                (load, store)
+            }
+            (_, Some(i)) => return Err(Error::new(i.span, format!("{name} is not an array"))),
+            (h, None) if let (Some(load), Some(store)) = (h.scalar_load(), h.scalar_store()) => {
+                (load, store)
+            }
+            (_, None) => return Err(Error::new(target.span, "an array needs an index")),
+        };
+        match rhs {
+            Assignment::Set(value) => {
                 let got = self.expr(value)?;
                 self.stored(got, ty, value.span)?;
-                self.emit(store);
-                Ok(())
             }
-            (Home::Cells { .. } | Home::Texts { .. }, None) => {
-                Err(Error::new(target.span, "an array needs an index"))
-            }
-            (_, Some(i)) => Err(Error::new(i.span, format!("{name} is not an array"))),
-            (_, None) => {
-                let got = self.expr(value)?;
-                self.stored(got, ty, value.span)?;
-                self.store_scalar(home);
-                Ok(())
+            Assignment::Update(op) => {
+                if ty != Ty::Int {
+                    return Err(Error::new(target.span, "expected an integer variable"));
+                }
+                if index.is_some() {
+                    self.emit(Op::Dup);
+                }
+                self.emit_all([load, Op::Int(1), op]);
             }
         }
+        self.emit(store);
+        Ok(())
     }
 
     /// [`Self::convert`] for an assignment: Kontakt rejects `$x := ($t = 1)`.

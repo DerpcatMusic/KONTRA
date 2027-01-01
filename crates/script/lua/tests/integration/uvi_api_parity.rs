@@ -482,6 +482,210 @@ fn param_widget_constructors_bind_and_update_target_parameters() {
 }
 
 #[test]
+fn split_keygroup_sample_swaps_and_zone_purges_report_rejected_requests() {
+    use kontra_lua::{RuntimeRequest, sample_loads};
+    let tree = r#"return {db=0,pan=0,layers={{keygroups={{
+        group=4,group_last=5,numZones=2,osc_groups={[0]={4,5},[1]={4},[2]={5}},
+        oscillators={{kind="SamplePlayer",numZones=2},{kind="SamplePlayer",params={SamplePath="",Bypass="1"}},{kind="MinBlepGenerator"}}
+    }}}}}"#;
+    let modules = [("__program.lua".into(), tree.into())];
+    let source = r#"
+        local kg = Program.layers[1].keygroups[1]
+        local osc = kg.oscillators[2]
+        function onInit() loadSample(osc, "./init.wav") end
+        function onNote()
+            assert(not kg:loadMapping("./ambiguous.xml").success)
+            kg:purgeZones({2})
+            local shared = kg.oscillators[1]
+            assert(not shared:loadMapping("ambiguous").success and shared.mappingPath ~= "ambiguous")
+            shared:purgeZones({1})
+            osc:setParameter("SamplePath", "./new.wav")
+            osc:loadMapping("./map.xml")
+            setPlaybackOptions(osc, { Reverse=true })
+            assert(__dropped_param_count == 0)
+        end
+        function onController()
+            local pending = osc:getLoadingStatus()
+            assert(pending > 0 and not osc:loadMapping("full").success)
+            assert(osc:getLoadingStatus() == pending and osc.mappingPath == "./map.xml")
+            osc:setParameter("SamplePath", "./full.wav")
+            assert(__dropped_param_count == 1)
+        end
+    "#;
+    let loads = sample_loads(source, &modules, &[]);
+    assert_eq!(loads.len(), 1);
+    assert_eq!(
+        (loads[0].group, loads[0].slot, loads[0].path.as_str()),
+        (4, 1, "./init.wav")
+    );
+    let mut compiled = compile(source, &modules, &[]).unwrap();
+    let rt = compiled.enable_runtime();
+    let mut machine = compiled.machine();
+    let mut host = MockHost::new();
+    let init = machine.start(Callbacks::INIT, 0).unwrap();
+    run_to_done(&mut machine, init, &mut host);
+    rt.connect();
+    let note = machine.start(Callbacks::NOTE, 1).unwrap();
+    run_to_done(&mut machine, note, &mut host);
+    assert_eq!(
+        host.actions(Action::PurgeGroup),
+        [[4, 0, 1], [5, 0, 1], [4, 0, 0], [5, 0, 0]]
+    );
+    assert!(matches!(
+        rt.pop_request(),
+        Some(RuntimeRequest::LoadSample {
+            group: 4,
+            slot: 1,
+            ..
+        })
+    ));
+    assert!(matches!(
+        rt.pop_request(),
+        Some(RuntimeRequest::LoadMapping {
+            group: 4,
+            slot: 1,
+            ..
+        })
+    ));
+    assert!(matches!(
+        rt.pop_request(),
+        Some(RuntimeRequest::PlaybackOptions {
+            group: 4,
+            slot: 1,
+            ..
+        })
+    ));
+    assert!(rt.pop_request().is_none());
+    for _ in 0..kontra_lua::runtime::RUNTIME_RING_CAP {
+        assert!(rt.push_request(RuntimeRequest::CancelTask { id: 0 }));
+    }
+    let cc = machine.start(Callbacks::CONTROLLER, 2).unwrap();
+    run_to_done(&mut machine, cc, &mut host);
+    assert_eq!(
+        machine.faults().bad_code,
+        0,
+        "{}",
+        machine.faults().last_error.as_str()
+    );
+}
+
+#[test]
+fn split_keygroup_writes_each_insert_copy_and_only_the_oscillators_zone_owners() {
+    use kontra_lua::{EffectOp, EffectTarget, OscParamKind, RuntimeRequest};
+
+    let tree = r#"return {db=0,pan=0,layers={{keygroups={{
+        group=1,group_last=3,osc_groups={[0]={1,2,},[1]={3,},},
+        oscillators={{kind="MinBlepGeneratorStack"},{kind="MinBlepGenerator"},{kind="Unknown"}},
+        inserts={{kind="OnePole",fx={0,1,0},knobs={Freq=0}},{kind="Unsupported"}}
+    }}}}}"#;
+    let source = r#"
+        function onNote()
+            local kg = Program.layers[1].keygroups[1]
+            kg.inserts[1]:setParameter("Freq", 700)
+            kg.inserts[1]:setBypassed(true)
+            kg.oscillators[1]:setMuted(true)
+            kg.oscillators[2]:setParameter("Pan", -0.25)
+            assert(__dropped_param_count == 0)
+            kg.oscillators[3]:setParameter("Gain", 0.7)
+            kg.inserts[2]:setParameter("Gain", 0.5)
+            kg.oscillators[1]:setParameter("SamplePath", "./invalid.wav")
+            assert(__dropped_param_count == 3)
+            assert(not loadSample(kg.oscillators[1], "./invalid.wav").success)
+            assert(not kg.oscillators[1]:loadMapping("./invalid.xml").success)
+            assert(not setPlaybackOptions(kg.oscillators[1], {Reverse=true}).success)
+            kg.oscillators[1]:purgeZones()
+            kg.oscillators[2]:unpurgeZones()
+            local fx = kg:insertEffect("OnePole", 1)
+            kg:moveEffect(1, 2)
+            fx:setParameter("Freq", 800)
+            kg:removeEffect(fx)
+            kg.group = 8
+            kg.oscillators[1]:setParameter("Pitch", 2)
+        end
+    "#;
+    let mut compiled = compile(source, &[("__program.lua".into(), tree.into())], &[]).unwrap();
+    let rt = compiled.enable_runtime();
+    let mut machine = compiled.machine();
+    let mut host = MockHost::new();
+    let init = machine.start(Callbacks::INIT, 0).unwrap();
+    run_to_done(&mut machine, init, &mut host);
+    rt.connect();
+    let note = machine.start(Callbacks::NOTE, 1).unwrap();
+    run_to_done(&mut machine, note, &mut host);
+    assert_eq!(
+        machine.faults().bad_code,
+        0,
+        "{}",
+        machine.faults().last_error.as_str()
+    );
+
+    assert_eq!(host.actions(Action::PurgeGroup), [[1, 0], [2, 0], [3, 1]]);
+    let hz = i64::from(700f32.to_bits());
+    assert_eq!(
+        host.actions(Action::EffectKnob),
+        [[0, 1, 0, 0, hz], [0, 2, 0, 0, hz], [0, 3, 0, 0, hz]]
+    );
+    assert_eq!(
+        host.actions(Action::EffectBypass),
+        [
+            [0, 1, 0, 1],
+            [0, 2, 0, 1],
+            [0, 3, 0, 1],
+            [0, 1, 1, 1],
+            [0, 2, 1, 1],
+            [0, 3, 1, 1],
+        ]
+    );
+    let mut oscillators = Vec::new();
+    let mut chain = Vec::new();
+    while let Some(request) = rt.pop_request() {
+        match request {
+            RuntimeRequest::OscParam {
+                group,
+                slot,
+                param,
+                value,
+            } => oscillators.push((group, slot, param, value)),
+            RuntimeRequest::EffectChain {
+                target: EffectTarget::Keygroup(group),
+                op,
+            } => {
+                let name = match op {
+                    EffectOp::Insert { index: 0, .. } => "insert",
+                    EffectOp::Move { from: 0, to: 1 } => "move",
+                    EffectOp::Remove { index: 1 } => "remove",
+                    _ => panic!("unexpected chain edit {op:?}"),
+                };
+                chain.push((name, group));
+            }
+            RuntimeRequest::EffectParam {
+                target: EffectTarget::Keygroup(group),
+                slot: 1,
+                name,
+                value: 800.0,
+            } if name.as_str() == "Freq" => chain.push(("freq", group)),
+            _ => panic!("unexpected request {request:?}"),
+        }
+    }
+    assert_eq!(
+        oscillators,
+        [
+            (1, 0, OscParamKind::Mute, 1.0),
+            (2, 0, OscParamKind::Mute, 1.0),
+            (3, 1, OscParamKind::Pan, -0.25),
+            (8, 0, OscParamKind::Pitch, 2.0),
+        ]
+    );
+    assert_eq!(
+        chain,
+        ["insert", "move", "freq", "remove"]
+            .into_iter()
+            .flat_map(|op| (1..=3).map(move |g| (op, g)))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn runtime_channel_emits_swaps_mapping_slices_params_and_effects_zero_alloc() {
     use kontra_lua::{
         EffectOp, EffectTarget, KeygroupParamKind, MAX_INLINE_SLICES, OscParamKind, RuntimeReply,
@@ -856,7 +1060,7 @@ fn layer_scoped_play_note_and_post_event_default_to_scope_layer() {
         params = {}, db = 0, pan = 0,
         layers = {
             { params = { Name = "L1" }, keygroups = { { params = { Name = "K1" }, group = 0 } } },
-            { params = { Name = "L2" }, keygroups = { { params = { Name = "K2" }, group = 1 } } },
+            { params = { Name = "L2" }, keygroups = { { params = { Name = "K2" }, group = 1, group_last = 2 } } },
         },
     }"#;
     let modules = vec![
@@ -864,6 +1068,13 @@ fn layer_scoped_play_note_and_post_event_default_to_scope_layer() {
         ("__scope.lua".to_owned(), "return { layer = 2 }".to_owned()),
     ];
     let source = r#"
+        function onInit()
+            local kg = Program.layers[2].keygroups[1]
+            kg:setParameter("Mute", true)
+            purge(kg)
+            kg:unpurgeZones()
+            Program.layers[2]:purgeZones({1})
+        end
         function onNote(e)
             playNote(60, 100)
             postEvent({ type = Event.NoteOn, note = 62, velocity = 90 })
@@ -875,11 +1086,30 @@ fn layer_scoped_play_note_and_post_event_default_to_scope_layer() {
     let mut m = compiled.machine();
     let mut host = MockHost::new();
 
+    let init = m.start(Callbacks::INIT, 0).unwrap();
+    run_to_done(&mut m, init, &mut host);
+    assert_eq!(
+        host.actions(Action::PurgeGroup),
+        [[1, 0], [2, 0], [1, 1], [2, 1], [1, 0], [2, 0]]
+    );
+    for group in [1, 2] {
+        assert!(
+            host.actions(Action::GroupVolume)
+                .contains(&&[group, -200000][..])
+        );
+    }
     let co = m.start(Callbacks::NOTE, 1).expect("note");
     run_to_done(&mut m, co, &mut host);
     assert_eq!(m.faults().bad_code, 0, "{}", m.faults().last_error.as_str());
 
     let group_sets = host.actions(Action::SetEventParArr);
+    assert_eq!(
+        group_sets
+            .iter()
+            .filter(|args| *args == &[99, 10, 1, 2])
+            .count(),
+        2
+    );
     let allow_group1_count = group_sets
         .iter()
         .filter(|args| *args == &[99, 10, 1, 1])

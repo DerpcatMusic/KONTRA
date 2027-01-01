@@ -46,16 +46,24 @@ const BUS_DIRECT_TAGS: [&str; 5] = [
     "FeedbackMachine",
 ];
 
+/// These oscillators add their zones directly to the base sample group.
+pub(super) fn plain_player(node: Node) -> bool {
+    matches!(
+        node.tag_name().name(),
+        "SamplePlayer"
+            | "SampleMappingOscillator"
+            | "TimeAndPitchOscillator"
+            | "PhaseVocoderOscillator"
+            | "LoopLabOscillator"
+    )
+}
+
 /// Whether `kg` has an oscillator whose zones consume its placement
 /// [`GainMatrix`](super::placement) via [`Translator::player`].
 fn uses_placement(kg: Node) -> bool {
     children(kg, "Oscillators", "").any(|o| match o.tag_name().name() {
-        "SamplePlayer"
-        | "SampleMappingOscillator"
-        | "TimeAndPitchOscillator"
-        | "PhaseVocoderOscillator"
-        | "LoopLabOscillator"
-        | "GranularOscillator"
+        _ if plain_player(o) => true,
+        "GranularOscillator"
         | "MultiGrainOscillator"
         | "NewGranularOscillator"
         | "OmegaOscillator"
@@ -124,7 +132,7 @@ pub(super) fn impact(program: Node, node: Node) -> ir::Impact {
     }
 }
 
-fn children<'a, 'input>(
+pub(super) fn children<'a, 'input>(
     owner: Node<'a, 'input>,
     container: &'static str,
     tag: &'static str,
@@ -310,18 +318,21 @@ impl<L: Library> Translator<'_, '_, L> {
             let place = group
                 .zip(u8::try_from(n).ok())
                 .map(|(g, s)| (ir::RackAt::Group(g), s));
-            let slot = if per_voice {
+            let mut slot = if per_voice {
                 self.slot(node, place)?
             } else {
                 None
             };
+            if slot.is_none() && super::filters::carried(node) {
+                slot = Some(super::filters::effect(node, n));
+                if let Some(set) = self.knobs(node, 0, place) {
+                    self.knobs_of.insert(node.id(), set);
+                }
+            }
             if slot.is_some() {
                 self.fx_of.insert(node.id(), Fx::Voice(kg.id(), n));
             }
             slots.push(slot);
-        }
-        if slots.iter().all(Option::is_none) {
-            slots.clear();
         }
         Ok(slots)
     }

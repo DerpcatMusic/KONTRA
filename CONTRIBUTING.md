@@ -158,6 +158,19 @@ that version's `CHANGELOG.md` section (`tools/version.py notes`). Write
 public changelog notes for a musician. Never move a published tag or replace
 its downloads.
 
+The personal release workflow uses an independent Ed25519 key pair. Configure
+the repository variable `KONTRA_UPDATE_PUBLIC_KEY` with the raw 32-byte public
+key in lowercase hex and the Actions secret `KONTRA_UPDATE_SIGNING_KEY` with
+its PEM private key. Keep the signing key out of source control and builds.
+For rotation, list both public keys separated by a comma before switching the signer.
+The active signer must match a listed key. With neither configured the release only offers a download.
+The first build with a trusted key must be installed manually.
+
+The Website job checks the signed archive digests against the published tag
+and hosts the files beside `updates/latest.json`. The universal macOS package
+is wrapped in a reproducible ZIP for the installer. Run
+`python3 website/test_update_feed.py` to exercise this handoff with throwaway keys.
+
 Mac publication needs the `APPLE_*` signing secrets listed in
 `.github/workflows/release.yml`; without them the release fails and the
 previous one stays the latest. There is no unsigned fallback.
