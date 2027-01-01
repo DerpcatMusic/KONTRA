@@ -20,6 +20,7 @@ use kontra_ui_model::UiModifiers;
 pub use crate::instrument::{PartLoadSummary, ScriptSlotStatus};
 use crate::persist::Capture;
 use crate::view::Interfaces;
+#[cfg(feature = "compat")]
 pub(crate) use files::DiskFiles;
 #[cfg(feature = "compat")]
 pub(crate) use files::data_folder;
@@ -464,7 +465,7 @@ pub struct ScriptState {
     pub runtime_faults: Vec<(usize, String, kontra_engine::Faults)>,
     /// Latest bounded snapshot of observed unhandled actions and parameter gaps.
     pub(crate) runtime_gaps: kontra_engine::RuntimeGapSnapshot,
-    /// Deduplicated missing `.nka`/`.mid` file lookups recorded by [`DiskFiles`].
+    /// Deduplicated missing `.nka`/`.mid` file lookups recorded during script execution.
     pub missing_files: Arc<std::sync::Mutex<Vec<String>>>,
     /// Shared Kontakt resource container for off-RT `.nkr` array/MIDI fallback reads.
     #[cfg(feature = "compat")]
@@ -484,12 +485,32 @@ pub struct ScriptState {
     persist_epoch_seen: u64,
 }
 
+/// The imported rows use source order. Editor-authored slots have no source
+/// row and receive stable identities above the highest imported slot number.
+pub(super) fn authored_slot(statuses: &[ScriptSlotStatus], imports: usize, index: usize) -> usize {
+    statuses
+        .iter()
+        .take(imports)
+        .map(|s| s.slot.saturating_add(1))
+        .max()
+        .unwrap_or(0)
+        .saturating_add(index.saturating_sub(imports))
+}
+
 fn compiled_slot_names(script: &ScriptState) -> Vec<(usize, String)> {
     script
-        .statuses
+        .vars
         .iter()
-        .filter(|s| s.compiled)
-        .map(|s| (s.slot, s.name.clone()))
+        .map(|v| {
+            let n = script.slots.len();
+            if v.script < n
+                && let Some(s) = script.statuses.get(v.script)
+            {
+                return (s.slot, s.name.clone());
+            }
+            let slot = authored_slot(&script.statuses, n, v.script);
+            (slot, format!("Slot {}", slot + 1))
+        })
         .collect()
 }
 
@@ -660,6 +681,13 @@ pub(crate) fn sync_runtime_evidence(script: &mut ScriptState, engine: &Engine) {
 }
 
 impl ScriptState {
+    fn saved(&self) -> Vec<Vec<String>> {
+        match &self.latest {
+            Some(capture) => crate::persist::saved(&self.loaded, &self.vars, capture),
+            None => self.loaded.clone(),
+        }
+    }
+
     /// Reapply part-local controls after a replacement engine has run its init scripts.
     fn restore_controls(&self, engine: &mut Engine) {
         if let Some(table) = self.tuning.as_deref() {
@@ -2645,11 +2673,7 @@ impl Rack {
         let Some(p) = self.part(part) else {
             return Vec::new();
         };
-        let s = &p.script;
-        match &s.latest {
-            Some(capture) => crate::persist::saved(&s.loaded, &s.vars, capture),
-            None => s.loaded.clone(),
-        }
+        p.script.saved()
     }
 
     /// Saves `part` as a Kontakt snapshot at `to`.
@@ -2797,7 +2821,6 @@ impl Rack {
         }
         let saved = instrument.scripts.iter().map(|s| s.saved.clone()).collect();
         let source = instrument.source_path.clone();
-        let data = files::data_folder(source.as_deref());
         let slots = instrument.scripts.iter().map(|s| s.slot).collect();
         #[cfg(feature = "compat")]
         let waves = crate::ui::Waves::of(&instrument);
@@ -2822,7 +2845,7 @@ impl Rack {
         .then(|| crate::ui::drum_kit::from_instrument(&instrument));
         #[cfg(not(feature = "compat"))]
         let _ = overrides;
-        let mut loaded = crate::instrument::build(instrument, rate, store);
+        let loaded = crate::instrument::build_with_saves(instrument, rate, store, saves);
         schedule_memory_trim();
         if let Some(heads) = store.take_heads() {
             let lanes = std::thread::available_parallelism().map_or(4, |n| n.get() * 3);
@@ -2832,18 +2855,6 @@ impl Rack {
         }
         if let Some(progress) = store.progress() {
             progress.set_stage(kontra_protocol::LoadStage::Interface as u8);
-        }
-        for s in &mut loaded.plan.scripts {
-            if s.files.is_some() {
-                s.files = Some(Arc::new(DiskFiles {
-                    saves: saves.map(Path::to_owned),
-                    rc: s.rc_folder,
-                    data: data.clone(),
-                    #[cfg(feature = "compat")]
-                    resources: loaded.resources.clone(),
-                    missing: Arc::clone(&loaded.missing_files),
-                }));
-            }
         }
         Built {
             tuning: crate::microtuning::preset_table(source.as_deref()),
@@ -2968,8 +2979,9 @@ impl Rack {
         #[cfg(feature = "compat")]
         let mut direct_macros = BTreeMap::new();
         #[cfg(feature = "compat")]
+        let mut waves = waves;
+        #[cfg(feature = "compat")]
         let view = base_view
-            .map(|view| view.with_waves(waves))
             .or_else(|| {
                 let preset = near.filter(|p| kontra_format_toontrack::format::is_preset(p))?;
                 let tree =
@@ -2990,7 +3002,8 @@ impl Rack {
                 Some(crate::view::View::direct(tree))
             })
             .or_else(|| ample_face.map(crate::view::View::direct))
-            .or_else(|| drum_kit_face.map(crate::view::View::direct));
+            .or_else(|| drum_kit_face.map(crate::view::View::direct))
+            .map(|v| v.with_waves(std::mem::take(&mut waves)));
         #[cfg(not(feature = "compat"))]
         let view = base_view.or_else(|| drum_kit_face.map(crate::view::View::direct));
         let sounds = crate::sound::Sounds::new(self.rate, engine.group_sounds());
@@ -3023,6 +3036,41 @@ impl Rack {
         .then(|| crate::view::LookFrame::faults_only(engine.plan().scripts.len()));
         let mut editor_state = crate::edit::PartEditorState::default();
         editor_state.init_for_load(format_tag, engine.plan().groups.len(), loaded.script_meta);
+        for (context, diagnostics) in loaded
+            .script_contexts
+            .iter()
+            .zip(&mut editor_state.script_diagnostics)
+        {
+            if let Some(error) = loaded
+                .script_statuses
+                .get(context.index)
+                .and_then(|s| s.error.as_ref())
+            {
+                diagnostics.push((context.error_line, error.clone()));
+            }
+        }
+        #[cfg(feature = "compat")]
+        {
+            editor_state.detached_waves = waves;
+            editor_state.base_pedal = loaded.base_pedal;
+            editor_state.active_ksp = loaded
+                .script_contexts
+                .iter_mut()
+                .map(|c| c.active.take())
+                .collect();
+        }
+        editor_state.active_lua = loaded
+            .script_contexts
+            .iter()
+            .zip(&editor_state.script_sources)
+            .zip(&engine.plan().scripts)
+            .map(|((ctx, source), script)| {
+                script.is_foreign().then(|| crate::edit::ActiveLua {
+                    source: source.as_str().into(),
+                    inputs: saved.get(ctx.index).map_or(&[][..], Vec::as_slice).into(),
+                })
+            })
+            .collect();
         editor_state.script_contexts = loaded.script_contexts;
         let part_info = Part {
             source,

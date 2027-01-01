@@ -36,6 +36,8 @@ use crate::edit::{
 use super::command::{Command, GroupSwap, ScriptSwap};
 use super::{Mix, Part, Plan, Rack, ScriptState};
 
+mod scripts;
+
 // Structural deletion renumbers bus/group racks and each affected bus's sends.
 // Remap from the old plan before applying any edits to the replacement.
 fn mixer_after_removal(
@@ -1408,7 +1410,8 @@ impl Rack {
     }
 
     /// Captures the complete current state of `part` for A/B compare.
-    fn capture_ab_snapshot(&self, part: usize) -> Option<AbSnapshot> {
+    fn capture_ab_snapshot(&mut self, part: usize) -> Option<AbSnapshot> {
+        self.drain_captures();
         let p = self.parts.get(part)?.as_ref()?;
         let plan = Arc::clone(p.plan.as_ref()?);
         let es = &p.editor_state;
@@ -1417,8 +1420,7 @@ impl Rack {
             level_overrides: p.script.level_overrides.clone(),
             plan,
             script_names: es.script_names.clone(),
-            script_vars: p.script.vars.clone(),
-            script_symbols: p.script.symbols.clone(),
+            script_bindings: ScriptBindings::capture(p),
             script_channels: self.lua_runtime.get(part)?.channels().to_vec(),
             script_languages: es.script_languages.clone(),
             script_diagnostics: es.script_diagnostics.clone(),
@@ -1440,6 +1442,7 @@ impl Rack {
     fn restore_ab_snapshot(&mut self, part: usize, snap: AbSnapshot) {
         let plan = snap.plan;
         if let Some(Some(p)) = self.parts.get_mut(part) {
+            snap.script_bindings.install(p, true);
             let es = &mut p.editor_state;
             p.script.level_overrides = snap.level_overrides;
             es.instrument_mix = snap.instrument_mix;
@@ -1447,8 +1450,6 @@ impl Rack {
             es.group_solos = snap.group_solos;
             es.mpe_curve = snap.mpe_curve;
             es.script_names = snap.script_names;
-            p.script.vars = snap.script_vars;
-            p.script.symbols = snap.script_symbols;
             es.script_sources = snap.script_sources;
             es.script_languages = snap.script_languages;
             es.script_diagnostics = snap.script_diagnostics;
@@ -1482,6 +1483,31 @@ impl Rack {
         mut plan: Arc<Plan>,
         edits: &[crate::state::MixerEdit],
     ) {
+        self.drain_captures();
+        let Some(p) = self.part_mut(part) else { return };
+        if p.script.latest.is_some() {
+            p.script.loaded = p.script.saved();
+        }
+        self.refresh_lua_inputs(part, &mut plan);
+        #[cfg(feature = "compat")]
+        let Some(p) = self.part(part) else { return };
+        #[cfg(feature = "compat")]
+        for (slot, vars) in p
+            .script
+            .vars
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| !v.vars.is_empty())
+        {
+            let Some(values) = p.script.loaded.get(vars.script).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let restore = vars.recall(values);
+            if let Some(script) = Arc::make_mut(&mut plan).scripts.get_mut(slot) {
+                script.restore = restore.ints;
+                script.restore_texts = restore.texts;
+            }
+        }
         let Some(p) = self.part(part) else { return };
         let edits = if edits.is_empty() {
             Vec::new()
@@ -1564,6 +1590,14 @@ impl Rack {
             p.script.telemetry_epoch_seen = telemetry_seen;
             p.script.telemetry_needed = false;
             super::notify_slot_load(&mut engine, part, &mut p.script);
+            if p.editor_state.rebuild_script_view {
+                p.script.loaded = crate::persist::Capture::initialized(
+                    &mut engine,
+                    &p.script.vars,
+                    &p.script.loaded,
+                );
+            }
+            p.refresh_script_view(&engine);
             engine.fill_edit_frame(&mut initial_frame);
             p.editor_state.instrument_mix = initial_frame.instrument.into();
             super::sync_runtime_evidence(&mut p.script, &engine);
@@ -2277,24 +2311,14 @@ impl Rack {
             }),
             EditOp::RecompileScript { slot } => BeforeSnapshot::ScriptCompile {
                 slot: *slot,
-                prev_plan: plan.scripts.get(usize::from(*slot)).cloned().map(Box::new),
+                prev_scripts: Vec::new(),
                 prev_len: plan.scripts.len(),
-                prev_channel: self
+                prev_channels: self
                     .lua_runtime
                     .get(part)
-                    .and_then(|rt| rt.slot_channel(plan, usize::from(*slot)))
-                    .cloned(),
-                prev_bindings: p
-                    .script
-                    .vars
-                    .get(usize::from(*slot))
-                    .zip(p.script.symbols.get(usize::from(*slot)))
-                    .map(|(vars, symbols)| {
-                        Box::new(ScriptBindings {
-                            vars: vars.clone(),
-                            symbols: symbols.clone(),
-                        })
-                    }),
+                    .map(|rt| rt.channels().to_vec())
+                    .unwrap_or_default(),
+                prev_bindings: Box::new(ScriptBindings::capture(p)),
                 prev_diagnostics: es
                     .script_diagnostics
                     .get(usize::from(*slot))
@@ -2492,9 +2516,9 @@ impl Rack {
             }
             BeforeSnapshot::ScriptCompile {
                 slot,
-                prev_plan,
+                prev_scripts,
                 prev_len,
-                prev_channel,
+                prev_channels,
                 prev_diagnostics,
                 prev_bindings,
             } => {
@@ -2508,28 +2532,28 @@ impl Rack {
                 let Some(mut plan) = p.plan.as_deref().cloned() else {
                     return;
                 };
-                if let Some(sp) = prev_plan.as_deref() {
-                    if let Some(cell) = plan.scripts.get_mut(idx) {
-                        // A failed compile changed only diagnostics.
-                        if cell.executable.ptr_eq(&sp.executable) {
-                            return;
-                        }
-                        cell.clone_from(sp);
-                    }
-                } else {
-                    if plan.scripts.len() == *prev_len {
-                        return;
-                    }
-                    plan.scripts.truncate(*prev_len);
+                // A rejected compile changed only diagnostics.
+                if plan.scripts.len() == *prev_len && prev_scripts.is_empty() {
+                    return;
                 }
-                self.publish_script(
-                    part,
-                    generation,
-                    *slot,
-                    plan,
-                    prev_channel.clone(),
-                    prev_bindings.as_deref().cloned(),
-                );
+                plan.scripts.truncate(*prev_len);
+                for (at, old) in prev_scripts {
+                    if let Some(current) = plan.scripts.get_mut(*at) {
+                        current.clone_from(old);
+                    }
+                }
+                // A sibling Lua machine may also have been rebound to its
+                // latest onSave table. Restore the matching channel set.
+                if let (Some(rt), Some(flags)) = (
+                    self.lua_runtime.get_mut(part),
+                    self.channels.lua_midi_flags.get(part),
+                ) {
+                    rt.restore_channels(prev_channels.clone(), Arc::clone(flags));
+                }
+                #[cfg(feature = "compat")]
+                let plan = prev_bindings.with_system_modes(p, plan);
+                prev_bindings.as_ref().clone().install(p, true);
+                self.reinstall_part_plan(part, Arc::new(plan));
             }
             BeforeSnapshot::AutoMappedZones {
                 prev_zone_count,
@@ -2856,6 +2880,19 @@ impl Rack {
         tx_id: u64,
         forward: EditOp,
     ) -> Option<(bool, Option<u64>)> {
+        self.apply_editor_op_with_saved(part, tx_id, forward, None)
+    }
+
+    pub(crate) fn apply_editor_op_with_saved(
+        &mut self,
+        part: usize,
+        tx_id: u64,
+        forward: EditOp,
+        saved: Option<&[Vec<String>]>,
+    ) -> Option<(bool, Option<u64>)> {
+        if matches!(forward, EditOp::RecompileScript { .. }) {
+            self.drain_captures();
+        }
         // Ensure unmodified baseline is captured BEFORE the first mutation.
         let needs_baseline = self
             .parts
@@ -2898,11 +2935,39 @@ impl Rack {
                 _ => {}
             }
         }
-        let before = self.capture_before_snapshot(part, &forward);
-        if !self.execute_edit_op(part, &forward) {
+        let mut before = self.capture_before_snapshot(part, &forward);
+        let original = if matches!(before, BeforeSnapshot::ScriptCompile { .. }) {
+            self.part(part)?.plan.clone()
+        } else {
+            None
+        };
+        if let (Some(saved), EditOp::RecompileScript { slot }) = (saved, &forward) {
+            self.recompile_script_slot(part, self.part_generation(part)?, *slot, Some(saved));
+        } else if !self.execute_edit_op(part, &forward) {
             return None;
         }
         let p = self.parts.get_mut(part)?.as_mut()?;
+        // Retain only changed programs. Unrelated slots can carry large sample
+        // tables that would otherwise be duplicated for every undo step.
+        if let BeforeSnapshot::ScriptCompile {
+            slot, prev_scripts, ..
+        } = &mut before
+            && let Some((old, new)) = original.as_ref().zip(p.plan.as_ref())
+            && !Arc::ptr_eq(old, new)
+            && p.editor_state
+                .script_diagnostics
+                .get(usize::from(*slot))
+                .is_none_or(Vec::is_empty)
+        {
+            for (i, (a, b)) in old.scripts.iter().zip(&new.scripts).enumerate() {
+                // A sibling Lua VM can be rebuilt after this edit. Undo restores
+                // all runtime channels, so keep their matching executables.
+                if i == usize::from(*slot) || a.is_foreign() || !a.executable.ptr_eq(&b.executable)
+                {
+                    prev_scripts.push((i, a.clone()));
+                }
+            }
+        }
         p.modified = true;
         p.editor_state.edit_dirty = true;
         let res = p.editor_state.record_delta(tx_id, forward, before);
@@ -2923,6 +2988,7 @@ impl Rack {
     }
 
     pub(super) fn undo_edit_live(&mut self, part: usize) -> Option<EditOp> {
+        self.drain_captures();
         let in_original = self.parts.get(part)?.as_ref()?.editor_state.ab.second();
         if in_original {
             let _ = self.toggle_ab_live(part);
@@ -2946,6 +3012,7 @@ impl Rack {
     }
 
     pub(super) fn redo_edit_live(&mut self, part: usize) -> Option<EditOp> {
+        self.drain_captures();
         let in_original = self.parts.get(part)?.as_ref()?.editor_state.ab.second();
         if in_original {
             let _ = self.toggle_ab_live(part);
@@ -4718,7 +4785,7 @@ impl Rack {
                 });
             }
             EditOp::RecompileScript { slot } => {
-                self.recompile_script_slot(part, generation, slot);
+                self.recompile_script_slot(part, generation, slot, None);
             }
             EditOp::PinOverride {
                 scope,
@@ -5011,7 +5078,7 @@ impl Rack {
         slot: u8,
         plan: Plan,
         channel: Option<(Arc<kontra_lua::RuntimeChannel>, String)>,
-        bindings: Option<ScriptBindings>,
+        bindings: ScriptBindings,
     ) {
         let idx = usize::from(slot);
         let Some(Some(p)) = self.parts.get_mut(part) else {
@@ -5035,16 +5102,24 @@ impl Rack {
             rt.update_slot_channel(old, idx, channel, Arc::clone(flags));
         }
         // Initialization and persistence callbacks run only on a prepared engine.
-        let mut reinstall = !plan.can_swap_script(old, idx);
-        if let Some(next) = bindings
-            && let (Some(vars), Some(symbols)) =
-                (p.script.vars.get_mut(idx), p.script.symbols.get_mut(idx))
-        {
-            // Changing the capture layout needs a fresh generation too.
-            reinstall |= *vars != next.vars;
-            *vars = next.vars;
-            *symbols = next.symbols;
-        }
+        #[cfg(feature = "compat")]
+        let plan = bindings.with_system_modes(p, plan);
+        // A Lua machine owns its UI and saved table even when the list of
+        // persistent widget names did not change. Start a new capture generation.
+        let reinstall = has_channel
+            || old.scripts.get(idx).is_some_and(ScriptPlan::is_foreign)
+            || !plan.can_swap_script(old, idx)
+            || p.script.vars != bindings.vars
+            || plan.sustain_pedal != old.sustain_pedal
+            || plan.release_zones != old.release_zones
+            || plan.group_start != old.group_start
+            || plan
+                .scripts
+                .iter()
+                .zip(&old.scripts)
+                .enumerate()
+                .any(|(i, (a, b))| i != idx && !a.executable.ptr_eq(&b.executable));
+        bindings.install(p, reinstall);
         let plan = Arc::new(plan);
         p.plan = Some(Arc::clone(&plan));
         if reinstall {
@@ -5058,131 +5133,6 @@ impl Rack {
                 plan,
                 vm,
             })));
-        }
-        if has_channel && !reinstall {
-            self.send(Command::Widget {
-                part,
-                generation: self.part_generation(part).unwrap_or(generation),
-                ui_seq: 0,
-                slot,
-                n: kontra_lua::LOAD_INTO_SLOT_WIDGET,
-                value: (part + 1) as f64,
-                cell: None,
-                continuous: false,
-                mouse: 0,
-            });
-        }
-    }
-
-    fn recompile_script_slot(&mut self, part: usize, generation: u64, slot: u8) {
-        let idx = usize::from(slot);
-        let saved = self.saved_scripts(part);
-        let Some(p) = self.parts.get_mut(part).and_then(Option::as_mut) else {
-            return;
-        };
-        let Some(previous) = p.plan.as_deref() else {
-            return;
-        };
-        let es = &mut p.editor_state;
-        if es.script_diagnostics.len() <= idx {
-            es.script_diagnostics.resize_with(idx + 1, Vec::new);
-        }
-        let lang = es
-            .script_languages
-            .get(idx)
-            .map_or(default_script_language(), String::as_str);
-        let dialect = if lang.eq_ignore_ascii_case("Luau") || lang.eq_ignore_ascii_case("Lua") {
-            ir::Dialect::Lua
-        } else {
-            ir::Dialect::Ksp
-        };
-        let source = es.script_sources.get(idx).map_or("", String::as_str);
-        let old = previous.scripts.get(idx);
-        #[cfg(feature = "compat")]
-        if let (Some(import), Some(old)) = (es.script_contexts.get_mut(idx), old) {
-            import.remember_files(old);
-        }
-        let origin = es.script_contexts.get(idx).map(|c| c.index);
-        // A new or deliberately converted slot has no imported assets in this
-        // dialect. Never feed another slot's saved values into a sparse edit.
-        let scratch =
-            crate::instrument::ScriptContext::empty(idx, dialect, old.and_then(|s| s.midi_channel));
-        let (context, values) = es
-            .script_contexts
-            .get(idx)
-            .filter(|c| c.dialect == dialect)
-            .map_or((&scratch, &[][..]), |c| {
-                (c, saved.get(c.index).map_or(&[][..], Vec::as_slice))
-            });
-        let compiled_result = match dialect {
-            ir::Dialect::Lua => context
-                .lua(source, values, self.rate)
-                .map(|prepared| {
-                    let bindings = origin.map(|index| ScriptBindings {
-                        vars: crate::persist::Vars::lua(index, &prepared.ui),
-                        symbols: Box::default(),
-                    });
-                    (
-                        prepared.plan,
-                        Some((prepared.channel, prepared.dir)),
-                        bindings,
-                    )
-                })
-                .map_err(|e| vec![(1, e)]),
-            ir::Dialect::Ksp => {
-                #[cfg(feature = "compat")]
-                {
-                    let source = crate::instrument::script_source_fixup(source);
-                    context
-                        .ksp(&source, values)
-                        .map(|(compiled, planned)| {
-                            let bindings = origin.map(|index| ScriptBindings {
-                                vars: crate::persist::Vars::of(index, &compiled),
-                                symbols: compiled.symbols.clone().into_boxed_slice(),
-                            });
-                            (planned, None, bindings)
-                        })
-                        .map_err(|e| {
-                            vec![(line_of_offset(&source, e.span.start as usize), e.message)]
-                        })
-                }
-                #[cfg(not(feature = "compat"))]
-                {
-                    Err(vec![(
-                        1,
-                        "KSP scripts require the `compat` feature".to_owned(),
-                    )])
-                }
-            }
-        };
-
-        match compiled_result {
-            Ok((planned, runtime, bindings)) => {
-                let mut plan = previous.clone();
-                if let Some(cell) = plan.scripts.get_mut(idx) {
-                    *cell = planned;
-                } else {
-                    while plan.scripts.len() < idx {
-                        plan.scripts.push(empty_inert_script_plan());
-                    }
-                    plan.scripts.push(planned);
-                }
-                if let Some(Some(p)) = self.parts.get_mut(part) {
-                    if let Some(d) = p.editor_state.script_diagnostics.get_mut(idx) {
-                        d.clear();
-                    }
-                    p.editor_state.revision = p.editor_state.revision.wrapping_add(1);
-                }
-                self.publish_script(part, generation, slot, plan, runtime, bindings);
-            }
-            Err(diags) => {
-                if let Some(Some(p)) = self.parts.get_mut(part) {
-                    if let Some(d) = p.editor_state.script_diagnostics.get_mut(idx) {
-                        *d = diags;
-                    }
-                    p.editor_state.revision = p.editor_state.revision.wrapping_add(1);
-                }
-            }
         }
     }
 
@@ -9709,6 +9659,619 @@ mod lane_d_tests {
             container: None,
             player: false,
         }
+    }
+
+    fn compile_slot(rack: &mut Rack, slot: u8, lang: &str, source: &str) {
+        for op in [
+            EditOp::SetScriptLanguage {
+                slot,
+                language: lang.into(),
+            },
+            EditOp::SetScriptSource {
+                slot,
+                source: source.into(),
+            },
+            EditOp::RecompileScript { slot },
+        ] {
+            rack.apply_editor_op(0, 0, op).unwrap();
+        }
+        let diags = &rack.part(0).unwrap().editor_state.script_diagnostics[usize::from(slot)];
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    #[cfg(feature = "compat")]
+    #[test]
+    fn script_in_place_swap_retains_group_capture_until_the_next_tick() {
+        let (mut rack, mut audio) =
+            Rack::new(RATE, Store::new(StoreConfig::DEFAULT).unwrap(), BLOCK);
+        rack.create_empty_instrument(0, "Groups").unwrap();
+        compile_slot(
+            &mut rack,
+            0,
+            "KSP",
+            "on note\nignore_event($EVENT_ID)\nend on",
+        );
+        pump(&mut rack, &mut audio, 8);
+        let state = &rack.part(0).unwrap().script;
+        let generation = state.generation;
+        let previous = std::ptr::from_ref(state.latest.as_deref().unwrap());
+        compile_slot(
+            &mut rack,
+            0,
+            "KSP",
+            "on note\nignore_event($EVENT_ID)\nend on\n",
+        );
+        let state = &rack.part(0).unwrap().script;
+        assert_eq!(generation, state.generation);
+        assert_eq!(
+            previous,
+            std::ptr::from_ref(state.latest.as_deref().unwrap())
+        );
+    }
+
+    #[test]
+    fn script_same_layout_lua_swap_refreshes_initialized_state() {
+        let (mut rack, mut audio) =
+            Rack::new(RATE, Store::new(StoreConfig::DEFAULT).unwrap(), BLOCK);
+        rack.create_empty_instrument(0, "Same layout").unwrap();
+        for value in [3, 7] {
+            let source = format!(
+                "local a = Knob('Amount', 0, 0, 10)\nfunction onLoadIntoSlot(n) a.value = {value} end"
+            );
+            compile_slot(&mut rack, 0, "Luau", &source);
+            let expected = [format!("Amount={value}")];
+            assert_eq!(rack.saved_scripts(0)[0], expected);
+            pump(&mut rack, &mut audio, 8);
+            assert_eq!(rack.saved_scripts(0)[0], expected);
+        }
+    }
+
+    #[test]
+    fn script_sibling_reinstall_preserves_custom_lua_state_and_ignores_drafts() {
+        let (mut rack, mut audio) =
+            Rack::new(RATE, Store::new(StoreConfig::DEFAULT).unwrap(), BLOCK);
+        rack.create_empty_instrument(0, "Custom").unwrap();
+        compile_slot(
+            &mut rack,
+            0,
+            "Luau",
+            r#"
+            local count = 0
+            function onSave() return {count = count} end
+            function onLoad(data) count = data.count end
+            function onNote(e) count = count + 7 postEvent(e) end
+        "#,
+        );
+        pump(&mut rack, &mut audio, 5);
+        rack.play(note_on(60));
+        pump(&mut rack, &mut audio, 12);
+        let before = rack.saved_scripts(0)[0].clone();
+        assert!(
+            before
+                .iter()
+                .any(|v| v.starts_with("__state=") && v.contains('7')),
+            "{before:?}"
+        );
+        rack.apply_editor_op(
+            0,
+            0,
+            EditOp::SetScriptSource {
+                slot: 0,
+                source: "function broken(".into(),
+            },
+        )
+        .unwrap();
+        compile_slot(&mut rack, 1, "Luau", "local b = Knob('B', 3, 0, 10)");
+        assert_eq!(rack.saved_scripts(0)[0], before);
+        pump(&mut rack, &mut audio, 10);
+        assert_eq!(rack.saved_scripts(0)[0], before);
+        rack.undo_edit(0).unwrap();
+        pump(&mut rack, &mut audio, 10);
+        assert_eq!(rack.saved_scripts(0)[0], before);
+    }
+
+    #[cfg(feature = "compat")]
+    #[test]
+    fn script_final_lua_values_survive_project_replay_of_previous_ksp() {
+        let make = || Rack::new(RATE, Store::new(StoreConfig::DEFAULT).unwrap(), BLOCK);
+        let (mut rack, mut audio) = make();
+        rack.create_empty_instrument(0, "Switched").unwrap();
+        compile_slot(
+            &mut rack,
+            0,
+            "KSP",
+            "on init\ndeclare $old\nmake_persistent($old)\nend on",
+        );
+        compile_slot(&mut rack, 0, "Luau", "local x = Knob('Amount', 2, 0, 10)");
+        pump(&mut rack, &mut audio, 8);
+        rack.control(0, 0, None, 6., Default::default());
+        pump(&mut rack, &mut audio, 8);
+        let saved = crate::state::Saved::parse(&rack.save().write()).unwrap();
+        assert_eq!(saved.parts[0].scripts[0], ["Amount=6"]);
+        let (mut second, mut audio) = make();
+        assert!(second.restore(&saved).is_empty());
+        assert_eq!(second.saved_scripts(0)[0], ["Amount=6"]);
+        pump(&mut second, &mut audio, 8);
+        assert_eq!(second.saved_scripts(0)[0], ["Amount=6"]);
+
+        rack.apply_editor_op(
+            0,
+            0,
+            EditOp::SetScriptSource {
+                slot: 0,
+                source: "function broken(".into(),
+            },
+        )
+        .unwrap();
+        rack.apply_editor_op(0, 0, EditOp::RecompileScript { slot: 0 })
+            .unwrap();
+        let saved = crate::state::Saved::parse(&rack.save().write()).unwrap();
+        let (mut third, mut audio) = make();
+        assert!(third.restore(&saved).is_empty());
+        pump(&mut third, &mut audio, 8);
+        assert_eq!(third.saved_scripts(0)[0], ["Amount=6"]);
+        assert!(!third.part(0).unwrap().editor_state.script_diagnostics[0].is_empty());
+    }
+
+    #[test]
+    fn script_view_and_authored_values_follow_the_live_program() {
+        let (mut rack, mut audio) =
+            Rack::new(RATE, Store::new(StoreConfig::DEFAULT).unwrap(), BLOCK);
+        rack.create_empty_instrument(0, "Live controls").unwrap();
+        compile_slot(
+            &mut rack,
+            0,
+            "Luau",
+            r#"
+            local amount = Knob("Amount", 2, 0, 10)
+            function onNote(e) amount.value = 8 postEvent(e) end
+        "#,
+        );
+        pump(&mut rack, &mut audio, 5);
+        let widget = |r: &Rack| {
+            r.part(0).unwrap().view.as_ref().unwrap().tree().widgets[0]
+                .name
+                .clone()
+        };
+        assert_eq!(widget(&rack), "Amount");
+        assert!(rack.part_script_statuses(0)[0].compiled);
+        rack.play(note_on(60));
+        pump(&mut rack, &mut audio, 12);
+        let value = |r: &Rack| {
+            assert!(
+                r.saved_scripts(0)[0].iter().any(|s| s == "Amount=8"),
+                "{:?}",
+                r.saved_scripts(0)
+            )
+        };
+        value(&rack);
+        compile_slot(&mut rack, 1, "Luau", "function onNote(e) postEvent(e) end");
+        assert!(
+            rack.save().parts[0].scripts[0]
+                .iter()
+                .any(|s| s == "Amount=8")
+        );
+        pump(&mut rack, &mut audio, 12);
+        value(&rack);
+        compile_slot(&mut rack, 0, "Luau", "local b = Knob('Second', 0, 0, 10)");
+        assert_eq!(widget(&rack), "Second");
+        rack.control(0, 0, None, 6., Default::default());
+        // Leave a real Second=6 reply in the ring. Undo must not decode
+        // it as Amount=6 against the incoming bindings.
+        rack.parts[0].as_mut().unwrap().script.mark_dirty();
+        let sent = rack.captures_sent();
+        rack.tick();
+        assert_eq!(rack.captures_sent(), sent + 1);
+        audio.process(BLOCK, &[]);
+        rack.undo_edit(0).unwrap();
+        value(&rack);
+        assert_eq!(widget(&rack), "Amount");
+        pump(&mut rack, &mut audio, 8);
+        value(&rack);
+        rack.redo_edit(0).unwrap();
+        assert_eq!(widget(&rack), "Second");
+        rack.toggle_ab(0).unwrap();
+        assert!(rack.part(0).unwrap().view.is_none());
+        rack.toggle_ab(0).unwrap();
+        assert_eq!(widget(&rack), "Second");
+    }
+
+    #[cfg(feature = "compat")]
+    #[test]
+    fn script_new_ksp_inherits_instrument_scope_after_a_player_or_lua() {
+        for dialect in [ir::Dialect::Ksp, ir::Dialect::Lua] {
+            let (mut rack, mut audio) =
+                Rack::new(RATE, Store::new(StoreConfig::DEFAULT).unwrap(), BLOCK);
+            let mut pre = imported_script(
+                if dialect == ir::Dialect::Lua {
+                    "-- helper"
+                } else {
+                    "on init\nSET_CONDITION(PLAYER)\nend on"
+                },
+                dialect,
+                0,
+            );
+            pre.player = true;
+            let mut base = imported_script(
+                "on init\nSET_CONDITION(PRESENT)\nSET_CONDITION(NO_SYS_SCRIPT_PEDAL)\nend on",
+                ir::Dialect::Ksp,
+                2,
+            );
+            base.container = None;
+            rack.load_ir(
+                0,
+                ir::Instrument {
+                    scripts: vec![pre, base],
+                    ..ir::Instrument::DEFAULT
+                },
+                None,
+            )
+            .unwrap();
+            pump(&mut rack, &mut audio, 3);
+            compile_slot(
+                &mut rack,
+                2,
+                "KSP",
+                "on init\nUSE_CODE_IF(PRESENT)\nmake_perfview\ndeclare ui_knob $active (0,100,1)\nEND_USE_CODE\nUSE_CODE_IF(PLAYER)\ndeclare $bad := (\nEND_USE_CODE\nend on",
+            );
+            let p = rack.part(0).unwrap();
+            assert_eq!(
+                p.plan.as_ref().unwrap().sustain_pedal,
+                kontra_engine::SustainPedal::ToScripts
+            );
+            assert!(
+                p.view
+                    .as_ref()
+                    .unwrap()
+                    .tree()
+                    .widgets
+                    .iter()
+                    .any(|w| w.name == "$active")
+            );
+            compile_slot(
+                &mut rack,
+                2,
+                "KSP",
+                "on init\nmake_perfview\ndeclare ui_knob $renamed (0,100,1)\nend on",
+            );
+            assert!(
+                rack.part(0)
+                    .unwrap()
+                    .view
+                    .as_ref()
+                    .unwrap()
+                    .tree()
+                    .widgets
+                    .iter()
+                    .any(|w| w.name == "$renamed")
+            );
+            rack.undo_edit(0).unwrap();
+            assert!(
+                rack.part(0)
+                    .unwrap()
+                    .view
+                    .as_ref()
+                    .unwrap()
+                    .tree()
+                    .widgets
+                    .iter()
+                    .any(|w| w.name == "$active")
+            );
+        }
+    }
+
+    #[cfg(feature = "compat")]
+    #[test]
+    fn script_repaired_native_player_rebinds_sibling_controls() {
+        let (mut rack, mut audio) =
+            Rack::new(RATE, Store::new(StoreConfig::DEFAULT).unwrap(), BLOCK);
+        let mut table = imported_script(
+            "on init\ndeclare ui_table %Palette[2](2,2,25)\n%Palette[1] := 13\nexpose_controls\nend on",
+            ir::Dialect::Ksp,
+            0,
+        );
+        table.player = true;
+        let mut page = imported_script("on init\ndeclare (\nend on", ir::Dialect::Ksp, 1);
+        page.player = true;
+        page.data = vec![
+            ("native_ui.entry".into(), b"main".to_vec()),
+            (
+                "native_ui/main.nui".into(),
+                br#"
+                local ui = require "native_ui"
+                local host = require "kontakt"
+                return function()
+                    local tbl = host.connect_parameter("Palette")
+                    return @ui.Text { text = tostring(tbl:value(1)) }
+                end
+            "#
+                .to_vec(),
+            ),
+        ];
+        rack.load_ir(
+            0,
+            ir::Instrument {
+                scripts: vec![table, page],
+                ..ir::Instrument::DEFAULT
+            },
+            None,
+        )
+        .unwrap();
+        pump(&mut rack, &mut audio, 3);
+        assert!(!rack.part(0).unwrap().script.statuses[1].compiled);
+        compile_slot(
+            &mut rack,
+            1,
+            "KSP",
+            "on init\nmake_perfview\nload_native_ui(\"main\")\nend on",
+        );
+        pump(&mut rack, &mut audio, 6);
+        let part = rack.part(0).unwrap();
+        assert!(part.faces[1].as_ref().unwrap().player);
+        assert!(
+            part.view
+                .as_ref()
+                .unwrap()
+                .tree()
+                .widgets
+                .iter()
+                .any(|w| w.text == "13")
+        );
+    }
+
+    #[test]
+    fn script_repair_retains_the_failed_source_modules_and_sparse_identity() {
+        let (mut rack, mut audio) =
+            Rack::new(RATE, Store::new(StoreConfig::DEFAULT).unwrap(), BLOCK);
+        let mut broken = imported_script("function broken(", ir::Dialect::Lua, 1);
+        broken
+            .data
+            .push(("expected.lua".into(), b"return 7".to_vec()));
+        broken.saved.push("Amount=7".into());
+        let good = imported_script("function onNote(e) postEvent(e) end", ir::Dialect::Lua, 3);
+        rack.load_ir(
+            0,
+            ir::Instrument {
+                scripts: vec![broken, good],
+                ..ir::Instrument::DEFAULT
+            },
+            None,
+        )
+        .unwrap();
+        pump(&mut rack, &mut audio, 3);
+        let check_failure = |rack: &Rack| {
+            let snap = rack.editor_snapshot(0).unwrap();
+            assert_eq!(snap.scripts[1].source, "function broken(");
+            assert!(!snap.scripts[1].diagnostics.is_empty());
+            assert!(!rack.part_script_statuses(0)[0].compiled);
+            assert_eq!(
+                rack.part(0).unwrap().plan.as_ref().unwrap().scripts.len(),
+                1
+            );
+        };
+        check_failure(&rack);
+        // Project files written before failed imports became editable use
+        // dense VM indices. Their slot zero must still address the good slot.
+        let mut legacy =
+            crate::state::SavedPart::new(0, "Legacy.kontra".into(), rack.part(0).unwrap().mix);
+        let active = "function onNote(e) e.note = e.note + 2 postEvent(e) end";
+        legacy.editor_ops = vec![
+            EditOp::SetScriptSource {
+                slot: 0,
+                source: active.into(),
+            },
+            EditOp::RecompileScript { slot: 0 },
+        ];
+        let decoded =
+            crate::state::Saved::parse(&crate::state::Saved::new(vec![legacy]).write()).unwrap();
+        rack.restored(&decoded.parts[0]);
+        pump(&mut rack, &mut audio, 3);
+        check_failure(&rack);
+        assert_eq!(rack.editor_snapshot(0).unwrap().scripts[0].source, active);
+
+        let first = rack.part(0).unwrap().plan.as_ref().unwrap().scripts[0]
+            .executable
+            .clone();
+        let source = r#"
+            local expected = require("expected")
+            local amount = Knob("Amount", 0, 0, 10)
+            function onLoadIntoSlot(n) enable_rpn_as_cc(amount.value == expected) end
+        "#;
+        rack.apply_editor_op(
+            0,
+            0,
+            EditOp::SetScriptSource {
+                slot: 1,
+                source: source.into(),
+            },
+        )
+        .unwrap();
+        rack.apply_editor_op(0, 0, EditOp::RecompileScript { slot: 1 })
+            .unwrap();
+        pump(&mut rack, &mut audio, 6);
+        let p = rack.part(0).unwrap();
+        let plan = p.plan.as_ref().unwrap();
+        assert_eq!(
+            plan.scripts.len(),
+            2,
+            "{:?}",
+            p.editor_state.script_diagnostics
+        );
+        // Preserve legacy callback order. Repairs append after the VM that
+        // already handled notes, even when their source slot came first.
+        assert!(first.ptr_eq(&plan.scripts[0].executable));
+        assert!(
+            rack.lua_runtime[0]
+                .slot_channel(plan, 1)
+                .unwrap()
+                .0
+                .midi_flags()
+                .rpn_as_cc
+        );
+        assert_eq!(p.script.vars[1].script, 0);
+        assert_eq!(p.script.vars[0].script, 1);
+        assert_eq!(p.script.statuses[0].slot, 1);
+        assert!(p.script.statuses[0].compiled);
+        assert!(p.editor_state.script_diagnostics[1].is_empty());
+        rack.undo_edit(0).unwrap();
+        rack.undo_edit(0).unwrap();
+        pump(&mut rack, &mut audio, 3);
+        check_failure(&rack);
+    }
+
+    #[test]
+    fn script_authored_sparse_values_survive_project_save_and_replay() {
+        let make = || Rack::new(RATE, Store::new(StoreConfig::DEFAULT).unwrap(), BLOCK);
+        let (mut rack, mut audio) = make();
+        rack.create_empty_instrument(0, "Authored").unwrap();
+        let source = r#"
+            local amount = Knob("Amount", 2, 0, 10)
+            function onLoadIntoSlot(n)
+                enable_rpn_as_cc(amount.value == 8)
+                amount.value = 8
+            end
+        "#;
+        for op in [
+            EditOp::SetScriptLanguage {
+                slot: 2,
+                language: "Luau".into(),
+            },
+            EditOp::SetScriptSource {
+                slot: 2,
+                source: source.into(),
+            },
+            EditOp::RecompileScript { slot: 2 },
+        ] {
+            rack.apply_editor_op(0, 0, op).unwrap();
+        }
+        assert_eq!(rack.save().parts[0].scripts[2], ["Amount=8"]);
+        pump(&mut rack, &mut audio, 12);
+        let saved = crate::state::Saved::parse(&rack.save().write()).unwrap();
+        assert_eq!(saved.parts[0].scripts.len(), 3);
+        assert!(saved.parts[0].scripts[..2].iter().all(Vec::is_empty));
+        assert!(
+            saved.parts[0].scripts[2].iter().any(|s| s == "Amount=8"),
+            "{:?}",
+            saved.parts[0].scripts
+        );
+        let (mut second, mut second_audio) = make();
+        assert!(second.restore(&saved).is_empty());
+        pump(&mut second, &mut second_audio, 12);
+        let plan = second.part(0).unwrap().plan.as_deref().unwrap();
+        assert!(
+            second.lua_runtime[0]
+                .slot_channel(plan, 2)
+                .unwrap()
+                .0
+                .midi_flags()
+                .rpn_as_cc
+        );
+    }
+
+    #[cfg(feature = "compat")]
+    #[test]
+    fn script_dialect_switch_does_not_feed_foreign_entries_to_a_lua_widget() {
+        let (mut rack, mut audio) =
+            Rack::new(RATE, Store::new(StoreConfig::DEFAULT).unwrap(), BLOCK);
+        let mut first = imported_script("on init\nend on", ir::Dialect::Ksp, 0);
+        first.saved.push("Amount=9".into());
+        rack.load_ir(
+            0,
+            ir::Instrument {
+                scripts: vec![first],
+                ..ir::Instrument::DEFAULT
+            },
+            None,
+        )
+        .unwrap();
+        pump(&mut rack, &mut audio, 3);
+        compile_slot(&mut rack, 0, "Luau", "local x = Knob('Amount', 2, 0, 10)");
+        pump(&mut rack, &mut audio, 8);
+        assert_eq!(rack.saved_scripts(0)[0], ["Amount=2"]);
+        rack.control(0, 0, None, 6., Default::default());
+        pump(&mut rack, &mut audio, 8);
+        compile_slot(&mut rack, 0, "Luau", "local x = Knob('Amount', 3, 0, 10)");
+        pump(&mut rack, &mut audio, 8);
+        assert_eq!(rack.saved_scripts(0)[0], ["Amount=6"]);
+    }
+
+    #[cfg(feature = "compat")]
+    #[test]
+    fn script_condition_recompile_is_transactional_and_uses_committed_sibling_sources() {
+        let (mut rack, mut audio) =
+            Rack::new(RATE, Store::new(StoreConfig::DEFAULT).unwrap(), BLOCK);
+        let first = imported_script("on init\nend on", ir::Dialect::Ksp, 0);
+        let second = imported_script(
+            "on init\nUSE_CODE_IF(LEVEL)\ndeclare ui_knob $level (0,100,1)\nmake_persistent($level)\nSET_CONDITION(NO_SYS_SCRIPT_PEDAL)\nEND_USE_CODE\nUSE_CODE_IF(BAD)\ndeclare $bad := (\nEND_USE_CODE\nend on",
+            ir::Dialect::Ksp,
+            5,
+        );
+        rack.load_ir(
+            0,
+            ir::Instrument {
+                scripts: vec![first, second],
+                ..ir::Instrument::DEFAULT
+            },
+            None,
+        )
+        .unwrap();
+        pump(&mut rack, &mut audio, 3);
+        let before = rack.part(0).unwrap().plan.as_ref().unwrap().clone();
+        assert_eq!(before.scripts.len(), 2);
+        rack.apply_editor_op(
+            0,
+            0,
+            EditOp::SetScriptSource {
+                slot: 1,
+                source: "invalid draft".into(),
+            },
+        )
+        .unwrap();
+        let compile = |rack: &mut Rack, condition: &str| {
+            let source = format!("on init\nSET_CONDITION({condition})\nend on");
+            rack.apply_editor_op(0, 0, EditOp::SetScriptSource { slot: 0, source })
+                .unwrap();
+            rack.apply_editor_op(0, 0, EditOp::RecompileScript { slot: 0 })
+                .unwrap();
+        };
+        compile(&mut rack, "LEVEL");
+        pump(&mut rack, &mut audio, 3);
+        let p = rack.part(0).unwrap();
+        let after = p.plan.as_ref().unwrap().clone();
+        assert_eq!(after.sustain_pedal, kontra_engine::SustainPedal::ToScripts);
+        assert_eq!(p.script.vars[1].vars[0].name.as_ref(), "$level");
+        assert_eq!(p.editor_state.script_sources[1], "invalid draft");
+        assert!(
+            !after.scripts[1]
+                .executable
+                .ptr_eq(&before.scripts[1].executable)
+        );
+        compile(&mut rack, "BAD");
+        let p = rack.part(0).unwrap();
+        assert!(
+            p.editor_state.script_diagnostics[0][0]
+                .1
+                .contains("Dependent slot 6 (editor 2)")
+        );
+        assert!(Arc::ptr_eq(p.plan.as_ref().unwrap(), &after));
+        for _ in 0..3 {
+            rack.undo_edit(0).unwrap();
+        }
+        pump(&mut rack, &mut audio, 3);
+        let p = rack.part(0).unwrap();
+        let restored = p.plan.as_ref().unwrap();
+        assert_eq!(restored.sustain_pedal, before.sustain_pedal);
+        assert!(
+            restored.scripts[1]
+                .executable
+                .ptr_eq(&before.scripts[1].executable)
+        );
+        assert!(p.script.vars[1].vars.is_empty());
+        rack.redo_edit(0).unwrap();
+        assert_eq!(
+            rack.part(0).unwrap().plan.as_ref().unwrap().sustain_pedal,
+            kontra_engine::SustainPedal::ToScripts
+        );
     }
 
     #[test]

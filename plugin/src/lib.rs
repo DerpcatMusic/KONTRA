@@ -1206,6 +1206,8 @@ pub struct Shared {
     /// Piano-roll note names of the loaded single kit, and the host's
     /// notifier for when they change.
     host_names: host_notes::Channel,
+    /// Per-instance wrapper identity, even if the host has other editors open.
+    diagnostic_host: std::sync::OnceLock<moose::core::HostIdentity>,
     /// Whether the runner is moose-standalone (owns its playback tempo).
     standalone: AtomicBool,
     /// Standalone MIDI-groove BPM, as f32 bits (0 means default 120).
@@ -2787,6 +2789,9 @@ impl Plugin for Kontra {
         c: &AudioConfig,
         cx: &InitContext,
     ) -> Result<Dsp, PreparationError> {
+        if let Some(host) = cx.host() {
+            p.shared.diagnostic_host.get_or_init(|| host.clone());
+        }
         let standalone = cx
             .host()
             .is_some_and(|h| h.format == moose::core::info::HostFormat::Standalone);

@@ -308,6 +308,21 @@ impl Capture {
         self
     }
 
+    /// Snapshot initialized values before the first audio tick. Leave queued
+    /// file writes for the normal control-thread persistence drain.
+    pub(crate) fn initialized(
+        engine: &mut Engine,
+        slots: &[Vars],
+        loaded: &[Vec<String>],
+    ) -> Vec<Vec<String>> {
+        let mut capture = Self::new(0, 0, slots);
+        capture.files = Box::default();
+        let mut budget = usize::MAX;
+        let complete = capture.read(engine, &mut budget);
+        debug_assert!(complete);
+        saved(loaded, slots, &capture)
+    }
+
     pub(crate) fn read(&mut self, engine: &mut Engine, budget: &mut usize) -> bool {
         if self.at == Cursor::Start {
             self.begin(engine);
@@ -576,6 +591,9 @@ pub fn saved(loaded: &[Vec<String>], slots: &[Vars], capture: &Capture) -> Vec<V
         )
         .collect();
     let mut out = loaded.to_vec();
+    if let Some(last) = slots.iter().map(|v| v.script).max() {
+        out.resize_with(out.len().max(last + 1), Vec::new);
+    }
     lua_saved(&mut out, slots, capture);
     for (slot, vars) in slots.iter().enumerate() {
         let (Ok(slot), Some(entries)) = (u8::try_from(slot), out.get_mut(vars.script)) else {

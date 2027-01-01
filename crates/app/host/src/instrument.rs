@@ -108,14 +108,16 @@ pub struct Loaded {
     pub pages: Vec<Option<kontra_lua::Ui>>,
     pub persist: Vec<crate::persist::Vars>,
     pub symbols: Vec<Box<[Box<str>]>>,
-    /// Per-compiled script slot metadata `(name, language, source)` for Editor Mode.
+    /// Live slots followed by failed imports available for repair. Editor metadata `(name, language, source)` for Editor Mode.
     pub script_meta: Vec<(String, String, String)>,
     pub(crate) script_contexts: Vec<ScriptContext>,
+    #[cfg(feature = "compat")]
+    pub(crate) base_pedal: kontra_engine::SustainPedal,
     /// Per-script-slot load & compile status (includes both compiled and failed slots).
     pub script_statuses: Vec<ScriptSlotStatus>,
     /// Honest load summary counters (groups, translated vs prepared zones, missing samples).
     pub load_summary: PartLoadSummary,
-    /// Shared missing-file log populated by [`crate::rack::DiskFiles`] during init/runtime.
+    /// Shared missing-file log populated by the script file provider during init/runtime.
     pub missing_files: Arc<Mutex<Vec<String>>>,
     /// Shared Kontakt resource container for `.nkr` array/MIDI fallback reads.
     #[cfg(feature = "compat")]
@@ -461,8 +463,8 @@ fn compile_ksp(
     Ok(script)
 }
 
-/// The rack installs its save-aware file provider after initial compilation.
-/// Keep that binding with the imported slot, independent of its live dialect.
+/// A failed import has no plan. Bind files before compilation so repairing it
+/// gets the same library and project paths as a successful initial load.
 #[cfg(feature = "compat")]
 #[derive(Debug)]
 struct KspFiles {
@@ -471,6 +473,15 @@ struct KspFiles {
     resources: Option<kontra_engine::Text>,
     factory: Option<kontra_engine::Text>,
     files: Option<Arc<dyn kontra_engine::files::Files>>,
+}
+
+/// Keep the input that produced the currently running code distinct from
+/// an uncompiled editor draft. A condition change must not activate a draft.
+#[cfg(feature = "compat")]
+#[derive(Clone, Debug)]
+pub(crate) struct ActiveKsp {
+    pub source: Arc<str>,
+    pub conditions: Arc<[String]>,
 }
 
 /// Immutable inputs from the instrument IR, in compiled-slot order. Source
@@ -484,7 +495,16 @@ pub(crate) struct ScriptContext {
     #[cfg(feature = "compat")]
     links: Vec<ir::CcLink>,
     #[cfg(feature = "compat")]
-    conditions: Vec<String>,
+    pub scope: usize,
+    #[cfg(feature = "compat")]
+    pub system: bool,
+    #[cfg(feature = "compat")]
+    pub player: bool,
+    #[cfg(feature = "compat")]
+    pub container: Option<std::path::PathBuf>,
+    #[cfg(feature = "compat")]
+    pub active: Option<ActiveKsp>,
+    pub error_line: u32,
     #[cfg(feature = "compat")]
     ksp_files: Option<Box<KspFiles>>,
 }
@@ -506,22 +526,18 @@ impl ScriptContext {
             #[cfg(feature = "compat")]
             links: Vec::new(),
             #[cfg(feature = "compat")]
-            conditions: Vec::new(),
+            scope: 0,
+            #[cfg(feature = "compat")]
+            system: true,
+            #[cfg(feature = "compat")]
+            player: false,
+            #[cfg(feature = "compat")]
+            container: None,
+            #[cfg(feature = "compat")]
+            active: None,
+            error_line: 1,
             #[cfg(feature = "compat")]
             ksp_files: None,
-        }
-    }
-
-    #[cfg(feature = "compat")]
-    pub fn remember_files(&mut self, plan: &kontra_engine::ScriptPlan) {
-        if self.dialect == ir::Dialect::Ksp && !plan.is_foreign() && self.ksp_files.is_none() {
-            self.ksp_files = Some(Box::new(KspFiles {
-                source: plan.source_folder,
-                library: plan.library_folder,
-                resources: plan.rc_folder,
-                factory: plan.factory_folder,
-                files: plan.files.clone(),
-            }));
         }
     }
 
@@ -542,12 +558,20 @@ impl ScriptContext {
     }
 
     #[cfg(feature = "compat")]
+    pub fn face(&self, script: &kontra_ksp::Script) -> crate::ui::Face {
+        let mut face = crate::ui::Face::of(script, &self.data);
+        face.player = self.player;
+        face
+    }
+
+    #[cfg(feature = "compat")]
     pub fn ksp(
         &self,
         source: &str,
         saved: &[String],
+        conditions: &[String],
     ) -> Result<(Arc<kontra_ksp::Script>, kontra_engine::ScriptPlan), kontra_ksp::Error> {
-        let set: Vec<_> = self.conditions.iter().map(String::as_str).collect();
+        let set: Vec<_> = conditions.iter().map(String::as_str).collect();
         let view = crate::perf_view::find(&self.data).map(|(_, v)| v);
         let view: Vec<_> = view
             .iter()
@@ -569,9 +593,41 @@ impl ScriptContext {
     }
 }
 
+#[cfg(feature = "compat")]
+pub(crate) fn apply_system_conditions(
+    plan: &mut Plan,
+    base_pedal: kontra_engine::SustainPedal,
+    conditions: &[String],
+) {
+    plan.release_zones = kontra_engine::ReleaseZones::AtRelease;
+    plan.sustain_pedal = base_pedal;
+    plan.group_start = kontra_engine::GroupStart::System;
+    let declares = |part: &str| conditions.iter().any(|c| c.eq_ignore_ascii_case(part));
+    if declares("NO_SYS_SCRIPT_RLS_TRIG") {
+        plan.release_zones = kontra_engine::ReleaseZones::WithNote;
+    }
+    if declares("NO_SYS_SCRIPT_PEDAL") {
+        plan.sustain_pedal = kontra_engine::SustainPedal::ToScripts;
+    }
+    if declares("NO_SYS_SCRIPT_GROUP_START") {
+        plan.group_start = kontra_engine::GroupStart::Scripted;
+    }
+}
+
 /// Builds the plan for an instrument already read into the IR.
 #[must_use]
 pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded {
+    build_with_saves(instrument, rate, store, None)
+}
+
+pub(crate) fn build_with_saves(
+    instrument: ir::Instrument,
+    rate: u32,
+    store: &mut Store,
+    saves: Option<&Path>,
+) -> Loaded {
+    #[cfg(not(feature = "compat"))]
+    let _ = saves;
     if let Some(progress) = store.progress() {
         progress.set_stage(kontra_protocol::LoadStage::Samples as u8);
     }
@@ -605,6 +661,9 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
     let faces_time = Duration::ZERO;
     let mut pages = Vec::new();
     let (mut persist, mut symbols, mut lua_runtimes) = (Vec::new(), Vec::new(), Vec::new());
+    // Keep existing executable and editor slot numbers stable. A failed
+    // import has no VM, but its source and resources must still be editable.
+    let mut repairs = Vec::new();
     let mut script_meta = Vec::new();
     let mut script_contexts = Vec::new();
     let mut script_statuses = Vec::with_capacity(instrument.scripts.len());
@@ -616,7 +675,13 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
             kontra_format_kontakt::Resources::open_preferring(p, preferred_container.as_deref()),
         ))
     });
-    diagnostics.extend(instrument.diagnostics);
+    // Readers and preparation can report the same missing sample group.
+    // Preserve differing counts, examples and severity, even in one directory.
+    for diagnostic in instrument.diagnostics {
+        if diagnostic.feature != "samples not found" || !diagnostics.contains(&diagnostic) {
+            diagnostics.push(diagnostic);
+        }
+    }
     plan.knob_blends = instrument.knob_blends.clone();
     plan.knob_lfos = instrument.knob_lfos.clone();
     #[cfg(feature = "compat")]
@@ -630,6 +695,10 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
 
     #[cfg(feature = "compat")]
     let mut scope_start = 0;
+    #[cfg(feature = "compat")]
+    let mut scope_id = 0;
+    #[cfg(feature = "compat")]
+    let base_pedal = plan.sustain_pedal;
     // Source slots count bypassed and empty slots. A folded multi can contain
     // several independent slot namespaces, so keep rack order in that case.
     let distinct_slots = instrument
@@ -696,6 +765,10 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
                     faces.push(None);
                 }
                 Err(e) => {
+                    repairs.push((
+                        context,
+                        (display_name.clone(), "Luau".to_owned(), script.source),
+                    ));
                     let err_text = e.to_string();
                     diagnostics.push(ir::Diagnostic {
                         impact: ir::Impact::Broken,
@@ -728,38 +801,49 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
                 }
                 origin = Some(scope);
                 scope_start = faces.len();
+                scope_id = n;
             }
-            context.conditions = conditions;
+            context.scope = scope_id;
+            context.player = script.player;
+            context.container.clone_from(&script.container);
+            context.system = !script.player && script.container.is_none();
             context.links = script.links;
+            let rc = if let Some(own) = &script.container {
+                crate::script::folder(Some(own))
+            } else if script.source.contains("GET_FOLDER_RC_DIR") {
+                resources.as_ref().and_then(|res| {
+                    let guard = res.lock().unwrap_or_else(PoisonError::into_inner);
+                    crate::script::folder(guard.container_folder().as_deref())
+                })
+            } else {
+                None
+            };
+            context.ksp_files = Some(Box::new(KspFiles {
+                source: crate::script::source_folder(instrument.source_path.as_deref()),
+                library: crate::script::folder(instrument.library_path.as_deref()),
+                resources: rc,
+                files: Some(Arc::new(crate::rack::DiskFiles {
+                    saves: saves.map(Path::to_owned),
+                    rc,
+                    data: crate::rack::data_folder(instrument.source_path.as_deref()),
+                    resources: resources.clone(),
+                    missing: Arc::clone(&missing_files),
+                })),
+                factory: *factory_folder.get_or_insert_with(|| {
+                    factory_folder_of(kontra_library::kontakt::candidates())
+                }),
+            }));
             let source = script_source_fixup(&script.source);
-            match context.ksp(&source, &script.saved) {
-                Ok((compiled, mut planned)) => {
+            match context.ksp(&source, &script.saved, &conditions) {
+                Ok((compiled, planned)) => {
                     conditions = compiled.conditions.clone();
+                    context.active = Some(ActiveKsp {
+                        source: Arc::from(source.as_ref()),
+                        conditions: Arc::from(conditions.as_slice()),
+                    });
                     if !script.player && script.container.is_none() {
                         sys_conditions.clone_from(&conditions);
                     }
-                    planned.source_folder =
-                        crate::script::source_folder(instrument.source_path.as_deref());
-                    planned.library_folder =
-                        crate::script::folder(instrument.library_path.as_deref());
-                    if let Some(own) = &script.container {
-                        planned.rc_folder = crate::script::folder(Some(own));
-                    } else if script.source.contains("GET_FOLDER_RC_DIR") {
-                        planned.rc_folder = resources.as_ref().and_then(|res| {
-                            let guard = res.lock().unwrap_or_else(PoisonError::into_inner);
-                            crate::script::folder(guard.container_folder().as_deref())
-                        });
-                    }
-                    planned.files = Some(Arc::new(crate::rack::DiskFiles {
-                        saves: None,
-                        rc: planned.rc_folder,
-                        data: crate::rack::data_folder(instrument.source_path.as_deref()),
-                        resources: resources.clone(),
-                        missing: Arc::clone(&missing_files),
-                    }));
-                    planned.factory_folder = *factory_folder.get_or_insert_with(|| {
-                        factory_folder_of(kontra_library::kontakt::candidates())
-                    });
                     let absent = context
                         .links
                         .iter()
@@ -790,9 +874,8 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
                     script_meta.push((display_name.clone(), "KSP".to_owned(), source.into_owned()));
                     symbols.push(compiled.symbols.clone().into_boxed_slice());
                     let start = Instant::now();
-                    let mut face = crate::ui::Face::of(&compiled, &context.data);
+                    let face = context.face(&compiled);
                     script_contexts.push(context);
-                    face.player = script.player;
                     let has_ui =
                         face.has_view() || face.has_native() || !compiled.controls.is_empty();
                     faces.push(Some(face));
@@ -809,8 +892,12 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
                     });
                 }
                 Err(e) => {
-                    conditions = context.conditions;
+                    context.error_line = e.line_column(&source).0 as u32;
                     let err_msg = ksp_failure(&source, &e);
+                    repairs.push((
+                        context,
+                        (display_name.clone(), "KSP".to_owned(), source.into_owned()),
+                    ));
                     diagnostics.push(ir::Diagnostic {
                         impact: ir::Impact::Broken,
                         feature: "script compile".into(),
@@ -829,6 +916,10 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
         }
         #[cfg(not(feature = "compat"))]
         {
+            repairs.push((
+                context,
+                (display_name.clone(), "KSP".to_owned(), script.source),
+            ));
             let err_msg = "KSP scripts require the `compat` feature".to_owned();
             diagnostics.push(ir::Diagnostic {
                 impact: ir::Impact::Audible,
@@ -850,16 +941,11 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
         if let Some((_, container)) = origin {
             crate::ui::Face::bind_native_pages(&mut faces, scope_start, container.as_deref());
         }
-        let declares = |part: &str| sys_conditions.iter().any(|c| c.eq_ignore_ascii_case(part));
-        if declares("NO_SYS_SCRIPT_RLS_TRIG") {
-            plan.release_zones = kontra_engine::ReleaseZones::WithNote;
-        }
-        if declares("NO_SYS_SCRIPT_PEDAL") {
-            plan.sustain_pedal = kontra_engine::SustainPedal::ToScripts;
-        }
-        if declares("NO_SYS_SCRIPT_GROUP_START") {
-            plan.group_start = kontra_engine::GroupStart::Scripted;
-        }
+        apply_system_conditions(&mut plan, base_pedal, &sys_conditions);
+    }
+    for (context, meta) in repairs {
+        script_contexts.push(context);
+        script_meta.push(meta);
     }
     let mut lua_slot_samples = HashMap::new();
     if !lua_runtimes.is_empty() {
@@ -893,6 +979,8 @@ pub fn build(instrument: ir::Instrument, rate: u32, store: &mut Store) -> Loaded
         symbols,
         script_meta,
         script_contexts,
+        #[cfg(feature = "compat")]
+        base_pedal,
         script_statuses,
         load_summary,
         missing_files,

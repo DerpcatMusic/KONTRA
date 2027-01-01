@@ -1929,25 +1929,19 @@ impl Voice {
                         let (w, ended) = self.env.fill_levels(lv);
                         alive &= !ended;
                         (w, self.fade.level() * self.lagged_product())
-                    } else if self.fade.settled() && !self.fade.ended() {
-                        let (w, ended) = self.env.fill_ticks(lv);
-                        alive &= !ended;
-                        let fade = self.fade.level();
-                        for level in lv.iter_mut().take(w) {
-                            *level = *level * fade * self.tick_lags();
-                        }
-                        (w, 1.0)
                     } else {
-                        let mut w = 0usize;
-                        for level in lv.iter_mut() {
-                            *level = self.env.tick() * self.fade.next() * self.tick_lags();
-                            w += 1;
-                            if self.env.is_off() || self.fade.ended() {
-                                alive = false;
-                                break;
-                            }
+                        // Preserve tick rounding during a fade. Do not advance
+                        // the envelope after a stopping fade's last sample.
+                        let span = self.fade.live_frames(lv.len());
+                        let (w, ended) =
+                            self.env.fill_ticks(lv.get_mut(..span).unwrap_or_default());
+                        let lag = self.lags_settled().then(|| self.lagged_product());
+                        for level in lv.iter_mut().take(w) {
+                            *level =
+                                *level * self.fade.next() * lag.unwrap_or_else(|| self.tick_lags());
                         }
-                        (w, 1.0f32)
+                        alive &= !ended && !self.fade.ended();
+                        (w, 1.0)
                     };
                     let dst = (if PRE_AMP { &mut *amp_out } else { &mut *out })
                         .get_mut(done + off..done + off + m)

@@ -29,13 +29,19 @@ pub fn fast_storage(file: &Path) -> bool {
     }
 }
 
-/// Extracts the mount source path for `dev_id` (`"major:minor"`) from
-/// `/proc/self/mountinfo` without per-line allocations.
+/// Btrfs subvolume device numbers can differ from the mount table.
+/// Match the mount ID when available, otherwise use the device number.
 #[cfg(target_os = "linux")]
-fn mountinfo_source<'a>(table: &'a str, dev_id: &str) -> Option<&'a str> {
+fn mountinfo_source<'a>(table: &'a str, dev_id: &str, mount_id: Option<u64>) -> Option<&'a str> {
     table.lines().find_map(|line| {
         let (head, tail) = line.split_once(" - ")?;
-        (head.split_whitespace().nth(2)? == dev_id).then(|| tail.split_whitespace().nth(1))?
+        let mut fields = head.split_whitespace();
+        let matches = match mount_id {
+            Some(id) => fields.next()?.parse::<u64>().ok()? == id,
+            None => fields.nth(2)? == dev_id,
+        };
+        let source = tail.split_whitespace().nth(1)?;
+        (matches && source.starts_with("/dev/")).then_some(source)
     })
 }
 
@@ -48,16 +54,32 @@ fn mountinfo_source<'a>(table: &'a str, dev_id: &str) -> Option<&'a str> {
 fn rotational(file: &Path) -> Option<bool> {
     let dev = rustix::fs::stat(file).ok()?.st_dev;
     let (major, minor) = (rustix::fs::major(dev), rustix::fs::minor(dev));
-    let node = if major == 0 {
+    let (major, minor) = if major == 0 {
         // btrfs and friends number their mounts anonymously: the mount table
         // names the device behind.
         let table = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
         let dev_id = format!("{major}:{minor}");
-        let source = mountinfo_source(&table, &dev_id)?;
-        format!("/sys/class/block/{}", source.rsplit('/').next()?)
+        use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
+        let mount_id = statx(CWD, file, AtFlags::empty(), StatxFlags::MNT_ID)
+            .ok()
+            .filter(|x| x.stx_mask & StatxFlags::MNT_ID.bits() != 0)
+            .map(|x| x.stx_mnt_id);
+        let source = mountinfo_source(&table, &dev_id, mount_id)?;
+        // Follow mapper and by-id symlinks. Only a real block device has a
+        // useful rdev. A network share named like a local disk must fall back.
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let meta = std::fs::metadata(source).ok()?;
+        if !meta.file_type().is_block_device() {
+            return None;
+        }
+        (
+            rustix::fs::major(meta.rdev()),
+            rustix::fs::minor(meta.rdev()),
+        )
     } else {
-        format!("/sys/dev/block/{major}:{minor}")
+        (major, minor)
     };
+    let node = format!("/sys/dev/block/{major}:{minor}");
     // A partition keeps the flag on its disk, one level up.
     let flag = ["queue/rotational", "../queue/rotational"]
         .iter()
@@ -113,6 +135,14 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn non_device_mount_sources_do_not_resolve_to_local_disks() {
+        let table = "22 1 0:21 / /data rw - nfs host:/sda rw";
+        assert_eq!(super::mountinfo_source(table, "0:21", Some(22)), None);
+        assert_eq!(super::mountinfo_source(table, "0:21", None), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn mountinfo_source_matches_major_minor_device() {
         let table = "\
 22 1 0:21 / /proc rw,nosuid - proc proc rw
@@ -120,10 +150,23 @@ mod tests {
 40 1 8:1 / /boot rw - ext4 /dev/sda1 rw
 ";
         assert_eq!(
-            super::mountinfo_source(table, "0:31"),
+            super::mountinfo_source(table, "0:31", None),
             Some("/dev/nvme0n1p2")
         );
-        assert_eq!(super::mountinfo_source(table, "8:1"), Some("/dev/sda1"));
-        assert_eq!(super::mountinfo_source(table, "0:99"), None);
+        assert_eq!(
+            super::mountinfo_source(table, "8:1", None),
+            Some("/dev/sda1")
+        );
+        assert_eq!(super::mountinfo_source(table, "0:99", None), None);
+        assert_eq!(
+            super::mountinfo_source(table, "0:99", Some(35)),
+            Some("/dev/nvme0n1p2")
+        );
+        // An unrelated entry with the same device number must not win.
+        assert_eq!(
+            super::mountinfo_source(table, "0:21", Some(35)),
+            Some("/dev/nvme0n1p2")
+        );
+        assert_eq!(super::mountinfo_source(table, "0:31", Some(24)), None);
     }
 }

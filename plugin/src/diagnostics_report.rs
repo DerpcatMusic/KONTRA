@@ -435,20 +435,84 @@ fn script_line(issue: &ScriptIssue) -> String {
 /// Includes system/build info, per-part format/groups/zones/script/missing-asset
 /// health, all visible diagnostics, and **always** includes skipped/latent
 /// diagnostics (`app.report_latent`) regardless of the UI Developer toggle.
-pub(crate) fn format_diagnostics_report(app: &App) -> String {
+pub(crate) fn format_diagnostics_report(
+    app: &App,
+    host: Option<&moose::core::HostIdentity>,
+    viewport: Option<&morf::ViewportState>,
+) -> String {
+    use moose::core::HostFormat;
     use moose::core::diagnostics::sysinfo::{CollectOptions, collect, format_bundle};
 
     let b = &app.build;
+    // The build stamp can list multiple wrappers, including for standalone.
+    // A live session may fall back to the process's latest editor, so reject
+    // unrelated plug-ins and conflicting wrapper formats.
+    let wrapper = host.and_then(|h| match h.format {
+        HostFormat::Clap => Some("CLAP"),
+        HostFormat::Vst3 => Some("VST3"),
+        HostFormat::Au => Some("AU"),
+        HostFormat::Aax => Some("AAX"),
+        HostFormat::Lv2 => Some("LV2"),
+        HostFormat::Standalone => Some("Standalone"),
+        _ => None,
+    });
+    let live = moose::core::diagnostics::live_snapshot().filter(|s| {
+        s.plugin_name == crate::NAME && wrapper.is_none_or(|w| s.format.eq_ignore_ascii_case(w))
+    });
+    let live = live.as_ref();
+    let renderer = live
+        .map(|s| {
+            [
+                s.gpu_backend.as_str(),
+                s.gpu_adapter.as_str(),
+                s.gpu_driver_version.as_str(),
+            ]
+            .into_iter()
+            .filter(|v| !v.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ")
+        })
+        .unwrap_or_default();
     let info = collect(&CollectOptions {
         plugin_name: crate::NAME,
         version: b.version,
         git_sha: b.revision,
         build_date: b.built,
-        format: b.formats,
-        host_daw: "",
-        gpu_renderer: "",
+        format: wrapper
+            .or_else(|| live.map(|s| s.format.as_str()))
+            .unwrap_or("unknown"),
+        host_daw: host
+            .and_then(|h| h.name.as_deref())
+            .or_else(|| live.map(|s| s.host_name.as_str()))
+            .unwrap_or_default(),
+        gpu_renderer: &renderer,
     });
     let mut extra = String::new();
+    if let Some(version) = host.and_then(|h| h.version.as_deref()) {
+        let _ = writeln!(extra, "Host version: {version}");
+    }
+    if let Some(v) = viewport {
+        let (width, height) = v.host_logical;
+        let resolved = v.resolve();
+        let (pw, ph) = resolved.phys_size;
+        let _ = writeln!(
+            extra,
+            "Report surface: {width}x{height} logical · {pw}x{ph} px · DPI {:.3} · zoom {:.3}",
+            resolved.dpi_scale, resolved.effective_zoom
+        );
+    }
+    if let Some(runtime) = live {
+        if !runtime.swapchain_mode.is_empty() {
+            let _ = writeln!(extra, "Presentation: {}", runtime.swapchain_mode);
+        }
+        if let Some(error) = &runtime.gpu_error {
+            let _ = writeln!(
+                extra,
+                "Last graphics error: {} · {} · code {} · {}",
+                error.stage, error.api_call, error.code, error.action
+            );
+        }
+    }
     let mut findings = Findings::default();
     let mut inventory = String::new();
     let mut seen = std::collections::HashSet::new();
@@ -703,6 +767,25 @@ mod tests {
     use kontra_ui::app::{LibraryFolder, Part, PartHealth, ScriptIssue};
 
     #[test]
+    fn diagnostics_distinguish_runtime_wrapper_from_multi_format_build() {
+        let mut app = App::default();
+        app.build.formats = "CLAP · VST3 · Standalone";
+        let host = moose::core::HostIdentity::new(moose::core::HostFormat::Clap)
+            .with_name("REAPER")
+            .with_version("7.86");
+        let mut viewport = morf::ViewportState::new((1180., 780.));
+        viewport.host_override = Some(1.5);
+        let report = format_diagnostics_report(&app, Some(&host), Some(&viewport));
+        assert!(
+            report.lines().any(|line| line == "Format: CLAP"),
+            "{report}"
+        );
+        assert!(report.contains("Host DAW: REAPER"));
+        assert!(report.contains("Host version: 7.86"));
+        assert!(report.contains("1180x780 logical · 1770x1170 px · DPI 1.500"));
+    }
+
+    #[test]
     fn report_includes_scripts_faults_unprepared_zones_missing_files_latent_and_sanitizes_homes() {
         let mut app = App {
             parts: vec![Part {
@@ -777,7 +860,7 @@ mod tests {
         // Developer toggle is OFF — latent diagnostics MUST STILL be included!
         app.view.report_developer = false;
 
-        let report = format_diagnostics_report(&app);
+        let report = format_diagnostics_report(&app, None, None);
 
         assert!(report.contains("Kontakt NKI"), "{report}");
         assert!(
@@ -869,7 +952,7 @@ mod tests {
                 ..Part::default()
             });
         }
-        let txt = format_diagnostics_report(&app);
+        let txt = format_diagnostics_report(&app, None, None);
         assert_eq!(txt.matches("unexpected EOF").count(), 1, "{txt}");
         assert!(
             txt.contains("[4,8] [Broken] sample-open: <path>/Mix 1.nkx"),

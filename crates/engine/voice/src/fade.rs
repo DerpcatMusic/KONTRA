@@ -166,6 +166,14 @@ impl Fade {
         self.stop
     }
 
+    pub(crate) fn live_frames(&self, requested: usize) -> usize {
+        if self.stop {
+            requested.min(self.left.max(1) as usize)
+        } else {
+            requested
+        }
+    }
+
     /// Whether a stopping fade has reached silence.
     #[inline(always)]
     pub(crate) fn ended(&self) -> bool {

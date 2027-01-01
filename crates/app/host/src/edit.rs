@@ -133,11 +133,11 @@ pub enum BeforeSnapshot {
     /// Exact compiled script plan & diagnostics before `RecompileScript`.
     ScriptCompile {
         slot: u8,
-        prev_plan: Option<Box<kontra_engine::ScriptPlan>>,
+        prev_scripts: Vec<(usize, kontra_engine::ScriptPlan)>,
         prev_len: usize,
-        prev_channel: Option<(Arc<kontra_lua::RuntimeChannel>, String)>,
+        prev_channels: Vec<(Arc<kontra_lua::RuntimeChannel>, String)>,
         prev_diagnostics: Vec<(u32, String)>,
-        prev_bindings: Option<Box<ScriptBindings>>,
+        prev_bindings: Box<ScriptBindings>,
     },
     /// Zone count and sample names before `AutoMapZones`.
     AutoMappedZones {
@@ -469,8 +469,20 @@ impl BeforeSnapshot {
                     .sum::<usize>()
             }
             Self::ScriptCompile {
-                prev_diagnostics, ..
-            } => base + 2048 + prev_diagnostics.len() * 64,
+                prev_diagnostics,
+                prev_scripts,
+                prev_bindings,
+                ..
+            } => {
+                base + 2048 * prev_scripts.len().max(1)
+                    + prev_diagnostics.len() * 64
+                    + prev_bindings
+                        .symbols
+                        .iter()
+                        .flatten()
+                        .map(|s| s.len())
+                        .sum::<usize>()
+            }
             Self::AutoMappedZones {
                 prev_sample_names, ..
             } => base + prev_sample_names.iter().map(String::len).sum::<usize>(),
@@ -802,11 +814,26 @@ impl EditHistory {
     }
 }
 
+/// Immutable inputs of a live Lua machine. Editor drafts may be invalid.
+#[derive(Clone, Debug)]
+pub(crate) struct ActiveLua {
+    pub source: Arc<str>,
+    pub inputs: Arc<[String]>,
+}
+
 /// Compiled addresses belong to the executable that declared them.
 #[derive(Clone)]
 pub struct ScriptBindings {
-    pub vars: crate::persist::Vars,
-    pub symbols: Box<[Box<str>]>,
+    pub saved: Vec<Vec<String>>,
+    pub(crate) active_lua: Vec<Option<ActiveLua>>,
+    pub(crate) alternate_values: HashMap<usize, Vec<String>>,
+    #[cfg(feature = "compat")]
+    pub faces: Vec<Option<crate::ui::Face>>,
+    pub vars: Vec<crate::persist::Vars>,
+    pub symbols: Vec<Box<[Box<str>]>>,
+    pub statuses: Vec<crate::ScriptSlotStatus>,
+    #[cfg(feature = "compat")]
+    pub(crate) active_ksp: Vec<Option<crate::instrument::ActiveKsp>>,
 }
 
 /// Complete patch state swapped by [`moose_core::compare::Compare`] on A/B toggle.
@@ -816,8 +843,7 @@ pub struct AbSnapshot {
     pub level_overrides: Vec<bool>,
     pub plan: Arc<Plan>,
     pub script_names: Vec<String>,
-    pub script_vars: Vec<crate::persist::Vars>,
-    pub script_symbols: Vec<Box<[Box<str>]>>,
+    pub script_bindings: ScriptBindings,
     pub script_channels: Vec<(Arc<kontra_lua::RuntimeChannel>, String)>,
     pub script_languages: Vec<String>,
     pub script_diagnostics: Vec<Vec<(u32, String)>>,
@@ -1338,6 +1364,16 @@ pub struct PartEditorState {
     /// The zones whose waveform the editor shows; every snapshot carries a clone.
     pub peak_wants: PeakWants,
     pub(crate) script_contexts: Vec<crate::instrument::ScriptContext>,
+    pub(crate) direct_fallback: Option<Box<kontra_ui_model::Interface>>,
+    #[cfg(feature = "compat")]
+    pub(crate) detached_waves: crate::ui::Waves,
+    pub(crate) rebuild_script_view: bool,
+    pub(crate) active_lua: Vec<Option<ActiveLua>>,
+    pub(crate) alternate_values: HashMap<usize, Vec<String>>,
+    #[cfg(feature = "compat")]
+    pub(crate) base_pedal: kontra_engine::SustainPedal,
+    #[cfg(feature = "compat")]
+    pub(crate) active_ksp: Vec<Option<crate::instrument::ActiveKsp>>,
     pub script_names: Vec<String>,
     pub script_languages: Vec<String>,
     pub script_sources: Vec<String>,
@@ -1383,6 +1419,16 @@ impl Default for PartEditorState {
             open_peaks: PeakCache::new(PeakDetail::OPEN),
             peak_wants: PeakWants::default(),
             script_contexts: Vec::new(),
+            direct_fallback: None,
+            #[cfg(feature = "compat")]
+            detached_waves: crate::ui::Waves::default(),
+            rebuild_script_view: false,
+            active_lua: Vec::new(),
+            alternate_values: HashMap::new(),
+            #[cfg(feature = "compat")]
+            base_pedal: kontra_engine::SustainPedal::default(),
+            #[cfg(feature = "compat")]
+            active_ksp: Vec::new(),
             script_names: Vec::new(),
             script_languages: Vec::new(),
             script_sources: Vec::new(),

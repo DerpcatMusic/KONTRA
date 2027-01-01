@@ -3152,12 +3152,28 @@ impl morf::host::View for KontraView {
                 }
                 Action::Locate(n) => ask_folder(crate::folder::Wanted::Locate(n), None),
                 Action::ChooseSnapshotFolder => ask_folder(crate::folder::Wanted::Snapshots, None),
-                Action::CopyDiagnostics => ui.set_clipboard(format_diagnostics_report(app)),
+                Action::CopyDiagnostics => ui.set_clipboard(format_diagnostics_report(
+                    app,
+                    p.shared.diagnostic_host.get(),
+                    Some(ui.viewport()),
+                )),
                 Action::SaveDiagnostics => {
-                    save_diagnostics_report(&p, log_dir(), format_diagnostics_report(app));
+                    save_diagnostics_report(
+                        &p,
+                        log_dir(),
+                        format_diagnostics_report(
+                            app,
+                            p.shared.diagnostic_host.get(),
+                            Some(ui.viewport()),
+                        ),
+                    );
                 }
                 Action::ExportReport => {
-                    let contents = format_diagnostics_report(app);
+                    let contents = format_diagnostics_report(
+                        app,
+                        p.shared.diagnostic_host.get(),
+                        Some(ui.viewport()),
+                    );
                     let dir = log_dir();
                     if let Some(d) = &dir {
                         let _ = std::fs::create_dir_all(d);
@@ -4515,7 +4531,7 @@ mod tests {
         );
         let mut app = App::default();
         snap.fill(&mut app, &mut Shown::default(), &Mine::default());
-        let txt = format_diagnostics_report(&app);
+        let txt = format_diagnostics_report(&app, None, None);
         assert!(txt.contains("[3] Choir"), "{txt}");
         assert!(txt.contains("PerfView 4 active of [4, 6]"), "{txt}");
         assert_eq!(
@@ -4614,7 +4630,7 @@ mod tests {
                 ..App::default()
             };
             snap.fill(&mut app, &mut Shown::default(), &Mine::default());
-            let report = format_diagnostics_report(&app);
+            let report = format_diagnostics_report(&app, None, None);
             assert!(
                 !app.parts.is_empty() && report.contains("translated"),
                 "{report}"
@@ -4703,7 +4719,7 @@ mod tests {
         assert_eq!(app.report_latent.len(), 1);
         assert!(app.report_latent[0].contains("ignored group.midi_channel"));
 
-        let default_txt = format_diagnostics_report(&app);
+        let default_txt = format_diagnostics_report(&app, None, None);
         assert!(default_txt.contains("samples not found"));
         assert!(
             default_txt.contains("Skipped / Latent Diagnostics (1):"),
@@ -4712,7 +4728,7 @@ mod tests {
         assert!(default_txt.contains("ignored group.midi_channel"));
 
         app.view.report_developer = true;
-        let dev_txt = format_diagnostics_report(&app);
+        let dev_txt = format_diagnostics_report(&app, None, None);
         assert!(dev_txt.contains("ignored group.midi_channel"));
     }
 
@@ -4739,14 +4755,14 @@ mod tests {
             scan_issues: vec!["/mnt/hdd/Kontakt: Permission denied (os error 13)".into()],
             ..App::default()
         };
-        let txt = format_diagnostics_report(&app);
+        let txt = format_diagnostics_report(&app, None, None);
         assert!(txt.contains("Library scan (2 folders):"), "{txt}");
         assert!(txt.contains("Folder 1 [auto]: can't read: permission denied"));
         assert!(txt.contains("flatpak override --user --filesystem=<path>/Kontakt x"));
         assert!(txt.contains("Folder 2: 2 libraries found"), "{txt}");
         assert!(!txt.contains("/home/u/Libs"), "{txt}");
         assert!(txt.contains("Could not read (1):"));
-        let none = format_diagnostics_report(&App::default());
+        let none = format_diagnostics_report(&App::default(), None, None);
         assert!(none.contains("No library folder: none added and none found."));
     }
 

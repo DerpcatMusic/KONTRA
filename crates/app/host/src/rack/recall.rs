@@ -456,8 +456,11 @@ impl Rack {
         // Its waveform displays keep the zone samples they show.
         #[cfg(feature = "compat")]
         let view = {
-            let waves = old.view.as_mut().map(|v| std::mem::take(&mut v.waves));
-            view.map(|v| v.with_waves(waves.unwrap_or_default()))
+            let waves = &mut old.editor_state.detached_waves;
+            if let Some(previous) = old.view.as_mut() {
+                *waves = std::mem::take(&mut previous.waves);
+            }
+            view.map(|v| v.with_waves(std::mem::take(waves)))
         };
         old.editor_state.clear_for_recall();
         old.script.restore_controls(&mut engine);

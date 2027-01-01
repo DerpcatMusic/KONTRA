@@ -719,6 +719,53 @@ fn silent_tail_culls_releasing_voice_but_not_held_voice() {
 }
 
 #[test]
+fn ending_fade_with_moving_gain_and_lag_matches_single_frame_playback() {
+    let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+    let client = store.client();
+    let region = crate::common::stereo_tone_region(&mut store, 4096, 4096, vec![]).unwrap();
+    for rate in [44_100, 48_000, 192_000] {
+        for moving in [false, true] {
+            let run = |block| {
+                let mut voice = Voice::allocate();
+                voice.set_sample_rate(rate);
+                voice.start(start(
+                    region.clone(),
+                    1.,
+                    Ahdsr {
+                        release: 512,
+                        release_shape: -2.2,
+                        ..Ahdsr::GATE
+                    },
+                ));
+                voice.release();
+                voice.set_gain([[0.35, 0.], [0., 0.7]]);
+                if moving {
+                    voice.set_lag([Lag::new(0.25, 4., rate); kontra_voice::LAGS]);
+                }
+                voice.fade(FadeTarget::End, 131);
+                let mut scratch = Scratch::allocate();
+                let mut out = vec![[0.; 2]; 4096];
+                for (i, dst) in out.chunks_mut(block).enumerate() {
+                    voice.render(&mut scratch, &client, (i * block) as u64, dst);
+                }
+                assert!(!voice.is_active());
+                assert_ne!(out[129], [0.; 2]);
+                assert!(out[130..].iter().all(|s| *s == [0.; 2]));
+                out
+            };
+            let reference = run(1);
+            for block in [64, 128, 4096] {
+                assert_eq!(
+                    run(block),
+                    reference,
+                    "rate={rate} moving={moving} block={block}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn releasing_voice_survives_quiet_gap_during_fade_out_and_release() {
     let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
     let client = store.client();
