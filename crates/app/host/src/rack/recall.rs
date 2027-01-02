@@ -409,6 +409,7 @@ impl Rack {
         info.sounds.revision = revision;
         info.editor_state.clear_for_recall();
         info.script.level_overrides.clear();
+        info.script.engine_pars.clear();
         let mixer_rev = info.mixer.revision + 1;
         // The recalled plan holds what the part loaded with: the player's
         // mixer edits since go over it again.
@@ -465,6 +466,8 @@ impl Rack {
             view.map(|v| v.with_waves(std::mem::take(waves)))
         };
         old.editor_state.clear_for_recall();
+        #[cfg(feature = "compat")]
+        super::keep_written_pars(&mut engine, &[], &old.script.symbols);
         old.script.restore_controls(&mut engine);
         let info = Part {
             recall: engine.recall_law(),

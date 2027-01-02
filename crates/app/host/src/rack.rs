@@ -463,6 +463,9 @@ pub struct ScriptState {
     direct_macros: BTreeMap<u16, f32>,
     // Only saved or explicitly edited levels take precedence over script init.
     level_overrides: Vec<bool>,
+    /// The engine parameters to save: those the part was restored with until
+    /// its scripts are first read, then those of the last read.
+    engine_pars: Vec<crate::state::SavedEnginePar>,
     pub vars: Vec<crate::persist::Vars>,
     pub loaded: Vec<Vec<String>>,
     pub slots: Vec<usize>,
@@ -544,6 +547,43 @@ fn format_slot_label(slot: usize, name: &str) -> String {
     } else {
         format!("slot {} ({name})", slot + 1)
     }
+}
+
+/// Has `engine` keep the parameters its scripts' controls set, beginning with
+/// the `saved` ones, by the ids this load's scripts gave their names. A name
+/// its script no longer uses is left out. Scripts without names of their own
+/// have none to save.
+#[cfg(feature = "compat")]
+pub(crate) fn keep_written_pars(
+    engine: &mut Engine,
+    saved: &[crate::state::SavedEnginePar],
+    symbols: &[Box<[Box<str>]>],
+) {
+    if symbols.iter().all(|s| s.is_empty()) {
+        return;
+    }
+    engine.keep_written_pars(saved.iter().filter_map(|p| {
+        let table = symbols.get(usize::from(p.script))?;
+        let n = table.iter().position(|s| s.eq_ignore_ascii_case(&p.name))?;
+        Some(kontra_engine::WrittenPar {
+            script: p.script,
+            par: kontra_ksp::SYMBOL_BASE.checked_add(i32::try_from(n).ok()?)?,
+            at: p.at,
+            value: p.value,
+            order: 0,
+        })
+    }));
+}
+
+/// The name of parameter `par` in its script's own symbols.
+#[cfg(feature = "compat")]
+fn written_name<'a>(
+    par: &kontra_engine::WrittenPar,
+    symbols: &'a [Box<[Box<str>]>],
+) -> Option<&'a str> {
+    let n = usize::try_from(par.par.checked_sub(kontra_ksp::SYMBOL_BASE)?).ok()?;
+    let name = symbols.get(usize::from(par.script))?.get(n)?;
+    (!name.is_empty()).then_some(name)
 }
 
 fn resolve_par_name(par_id: i32, script: Option<u8>, symbols: &[Box<[Box<str>]>]) -> String {
@@ -710,6 +750,27 @@ pub(crate) fn sync_runtime_evidence(script: &mut ScriptState, engine: &Engine) {
 }
 
 impl ScriptState {
+    /// Has the project save `pars`, by the names the scripts that set them
+    /// gave: a later edit of a script numbers its names anew.
+    #[cfg(feature = "compat")]
+    fn name_pars(&mut self, pars: &[kontra_engine::WrittenPar]) {
+        let named = || {
+            pars.iter()
+                .filter_map(|w| Some((w.script, written_name(w, &self.symbols)?, w.at, w.value)))
+        };
+        let kept = (self.engine_pars.iter()).map(|p| (p.script, p.name.as_str(), p.at, p.value));
+        if kept.eq(named()) {
+            return;
+        }
+        let pars = named().map(|(script, name, at, value)| crate::state::SavedEnginePar {
+            script,
+            name: name.to_owned(),
+            at,
+            value,
+        });
+        self.engine_pars = pars.collect();
+    }
+
     fn saved(&self) -> Vec<Vec<String>> {
         match &self.latest {
             Some(capture) => crate::persist::saved(&self.loaded, &self.vars, capture),
@@ -822,6 +883,8 @@ pub(crate) struct Built {
     drum_kit_face: Option<kontra_ui_model::Interface>,
     /// A saved project's group levels; empty for a fresh load.
     levels: Vec<kontra_engine::Level>,
+    /// A saved project's engine parameters; empty for a fresh load.
+    engine_pars: Vec<crate::state::SavedEnginePar>,
     /// Missing-sample relink offers precomputed off the rack lock by the loader thread.
     offers: Option<loader::MissingOffers>,
 }
@@ -2560,6 +2623,14 @@ impl Rack {
         }
     }
 
+    /// The engine parameters `part`'s scripts set after `on init`, as of the
+    /// last [`Rack::tick`].
+    #[must_use]
+    pub fn saved_engine_pars(&self, part: usize) -> Vec<crate::state::SavedEnginePar> {
+        self.part(part)
+            .map_or_else(Vec::new, |p| p.script.engine_pars.clone())
+    }
+
     /// Saved script values for `part` as of the last [`Rack::tick`].
     #[must_use]
     pub fn saved_scripts(&self, part: usize) -> Vec<Vec<String>> {
@@ -2756,6 +2827,7 @@ impl Rack {
             ample_face,
             drum_kit_face,
             levels: Vec::new(),
+            engine_pars: Vec::new(),
             offers: None,
         }
     }
@@ -2782,6 +2854,7 @@ impl Rack {
             ample_face,
             drum_kit_face,
             levels,
+            engine_pars,
             offers,
         } = built;
         let tuning = tuning?;
@@ -2836,6 +2909,8 @@ impl Rack {
         // The scripts have initialised: one that always sets a level on load
         // (a mic it starts silent) would otherwise undo the saved one.
         engine.restore_group_levels(&levels);
+        #[cfg(feature = "compat")]
+        keep_written_pars(&mut engine, &engine_pars, &loaded.symbols);
         requests::init_tables(&mut engine, &self.store.client());
         let near = source.as_deref().or(path.as_deref());
         #[cfg(feature = "compat")]
@@ -2987,6 +3062,7 @@ impl Rack {
             script: ScriptState {
                 tuning: tuning.map(Box::new),
                 level_overrides,
+                engine_pars,
                 #[cfg(feature = "compat")]
                 direct_macros,
                 vars: loaded.persist,
@@ -4081,7 +4157,7 @@ impl Rack {
         // The model shows the new slot and room for one more.
         p.mixer.refresh(&plan);
         p.plan = Some(Arc::clone(&plan));
-        self.send_plan_swap(part, generation, plan, Box::default(), Some(racks));
+        self.send_racks(part, generation, plan, Box::default(), Some(racks), true);
     }
 
     /// Group `g`'s chain is run by every voice of it, so it has no slot to
@@ -4562,7 +4638,6 @@ impl Rack {
             if let Some(Some(p)) = self.parts.get_mut(c.part)
                 && p.script.generation == c.generation
             {
-                p.script.persist_epoch_seen = p.script.persist_epoch_seen.max(c.persist_epoch);
                 let failed = picks::write_script_files(
                     self.saves.as_deref(),
                     p.source.as_deref(),
@@ -4575,6 +4650,16 @@ impl Rack {
                         detail,
                     }));
                 p.script.asked = false;
+                if c.make_room() {
+                    p.script.capture_needed = true;
+                    p.script.spare = Some(c);
+                    continue;
+                }
+                p.script.persist_epoch_seen = p.script.persist_epoch_seen.max(c.persist_epoch);
+                #[cfg(feature = "compat")]
+                if let Some(pars) = c.written_pars() {
+                    p.script.name_pars(&pars);
+                }
                 crate::persist::landed(c, &mut p.script.latest, &mut p.script.spare);
             }
         }

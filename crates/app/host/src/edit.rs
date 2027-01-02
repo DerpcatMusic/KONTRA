@@ -414,6 +414,7 @@ pub struct ScriptBindings {
 pub struct AbSnapshot {
     pub mixer_edits: Vec<crate::state::MixerEdit>,
     pub level_overrides: Vec<bool>,
+    pub engine_pars: Vec<crate::state::SavedEnginePar>,
     pub plan: Arc<Plan>,
     pub script_names: Vec<String>,
     pub script_bindings: ScriptBindings,

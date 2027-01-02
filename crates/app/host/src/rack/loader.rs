@@ -469,6 +469,11 @@ fn read_instrument(
     );
     built.offers = Some(compute_offers(&built.loaded.diagnostics, &job.roots));
     built.levels = restored;
+    if scripts_override.is_none()
+        && let Some((p, _)) = restore
+    {
+        built.engine_pars.clone_from(&p.engine_pars);
+    }
     Ok(built)
 }
 

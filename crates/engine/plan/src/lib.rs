@@ -1569,7 +1569,8 @@ impl Plan {
     pub const STEMS: u8 = 16;
 
     /// The plan bus `generic` addresses (`BUS_OFFSET + n` is bus `n + 1`).
-    fn bus_at(generic: i32) -> Option<usize> {
+    #[must_use]
+    pub fn bus_at(generic: i32) -> Option<usize> {
         generic
             .checked_sub(par_values::BUS_OFFSET - 1)
             .filter(|&b| b > 0)

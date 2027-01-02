@@ -252,6 +252,8 @@ pub struct ZoneSwap {
     /// Optional off-thread pre-built rack/chain replacements swapped in
     /// atomically alongside `plan`.
     pub racks: Option<PreparedRacks>,
+    /// Whether `racks` only add a slot: none there was is edited.
+    pub grown: bool,
     /// Optional runtime `purge_group(g, 0)` completion to finalize via
     /// [`Engine::complete_purge`].
     pub purge: Option<(Purge, bool)>,
@@ -394,12 +396,26 @@ impl Rack {
         edits: Box<[(ZoneEdit, bool)]>,
         racks: Option<PreparedRacks>,
     ) {
+        self.send_racks(part, generation, plan, edits, racks, false);
+    }
+
+    /// [`Self::send_plan_swap`], whose `racks` may only have `grown` a slot.
+    pub(super) fn send_racks(
+        &mut self,
+        part: usize,
+        generation: u64,
+        plan: Arc<Plan>,
+        edits: Box<[(ZoneEdit, bool)]>,
+        racks: Option<PreparedRacks>,
+        grown: bool,
+    ) {
         let zone_index = Some(Arc::new(ZoneIndex::new(&plan.zones)));
         let swap = Box::new(ZoneSwap {
             plan,
             zone_index,
             edits,
             racks,
+            grown,
             purge: None,
         });
         self.send(Command::Zones {
@@ -925,6 +941,7 @@ impl Rack {
                         zone_index: None,
                         edits: Box::default(),
                         racks: None,
+                        grown: false,
                         purge: Some((purge, true)),
                     }),
                 ));

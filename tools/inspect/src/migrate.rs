@@ -466,6 +466,7 @@ impl LibraryMatcher {
                             groups_purged: None,
                             group_levels: None,
                             group_cycles: None,
+                            engine_pars: Vec::new(),
                         });
                     }
                     slot_reports.push(SlotReport {
