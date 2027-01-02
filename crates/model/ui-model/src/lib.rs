@@ -652,6 +652,14 @@ impl Widget {
                 }
                 size.width += f64::from(image.inset[0]);
                 size.height += f64::from(image.inset[1]);
+                // A value edit wider than its picture keeps the room the script
+                // gave its title and value; the picture keeps its own size.
+                if matches!(self.kind, Kind::ValueEdit { .. })
+                    && !self.default_axes[0]
+                    && self.rect.width > size.width
+                {
+                    keep[0] = true;
+                }
                 Some((size, keep))
             })
     }

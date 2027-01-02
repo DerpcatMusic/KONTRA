@@ -239,6 +239,64 @@ mod tests {
     }
 
     #[test]
+    fn a_value_edit_keeps_its_scripted_width_over_a_narrower_picture() {
+        use kontra_ui_model::{Asset, AssetRef, Display, ImageMeta, ImageUse, Range, Size};
+        let resolved = |kind: Kind, width: u32, set: bool| {
+            let mut w = Widget::new("$w", PageRef(0), Rect::new(5, 6, width, 18), kind);
+            w.default_axes = [!set, false];
+            w.auto_size = !set;
+            w.images.push(ImageUse::new(AssetRef(0), Role::Background));
+            let mut tree = Interface {
+                widgets: vec![w],
+                assets: vec![Asset {
+                    path: "Resources/pictures/clear.png".into(),
+                    kind: AssetKind::Image(ImageMeta {
+                        size: Some(Size {
+                            width: 24.,
+                            height: 23.,
+                        }),
+                        ..Default::default()
+                    }),
+                }],
+                ..Interface::default()
+            };
+            resolve(&mut tree, 0..1);
+            let first = tree.widgets[0].rect;
+            // A refresh can lay out an already resolved widget again.
+            resolve(&mut tree, 0..1);
+            assert_eq!(tree.widgets[0].rect, first);
+            first
+        };
+        let (range, display) = (Range::default(), Display::default());
+        let edit = || Kind::ValueEdit {
+            range,
+            display: display.clone(),
+            arrows: false,
+        };
+        let pictured = Rect::new(5, 6, 24, 23);
+        assert_eq!(resolved(edit(), 75, true), Rect::new(5, 6, 75, 23));
+        // No wider than its picture, or never sized: the picture's own size.
+        assert_eq!(resolved(edit(), 20, true), pictured);
+        assert_eq!(resolved(edit(), 0, false), pictured);
+        // Every other control still takes its picture's size.
+        for kind in [
+            Kind::Button { momentary: false },
+            Kind::Switch,
+            Kind::Menu { items: Vec::new() },
+            Kind::Knob {
+                range,
+                display: display.clone(),
+            },
+            Kind::Slider {
+                range,
+                orientation: Orientation::Horizontal,
+            },
+        ] {
+            assert_eq!(resolved(kind, 75, true), pictured);
+        }
+    }
+
+    #[test]
     fn a_stock_sized_control_takes_its_resizable_pictures_frame() {
         let mut tree = Interface {
             pages: vec![Page::default()],

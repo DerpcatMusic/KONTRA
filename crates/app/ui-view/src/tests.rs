@@ -487,6 +487,136 @@ fn an_unpictured_script_control_draws_its_stock_field() {
     );
 }
 
+/// A value edit with a picture of its own shows its title and its value
+/// apart, as an unpictured one does: the value stands at the right, whole,
+/// however little room the title leaves it. Neither draws its words twice.
+#[test]
+fn a_pictured_value_edit_keeps_its_value_beside_its_title() {
+    let (mut tree, ..) = tree();
+    tree.stock_skin = model::StockSkin::Kontakt;
+    (tree.pages[0].size.width, tree.pages[0].size.height) = (75., 18.);
+    let image = tree.widgets[0].images[0];
+    let mut edit = Widget::new(
+        "$limit",
+        PageRef(0),
+        Rect::new(0, 0, 75, 18),
+        Kind::ValueEdit {
+            range: Range {
+                min: 1.,
+                max: 12.,
+                default: 1.,
+                step: Some(1.),
+            },
+            display: model::Display::default(),
+            arrows: false,
+        },
+    );
+    edit.value = Some(model::Value::Integer(12));
+    // One editor for all, so what it remembers of a widget is tested too.
+    let mut ui = crate::ui();
+    let mut pictures = Pictures::new(Box::new(|_| None));
+    // The words drawn, and where each starts and ends.
+    let mut words = |edit: &Widget| {
+        tree.widgets = vec![edit.clone()];
+        let (el, _) = page(&mut ui, 0, &tree, PageRef(0), &mut pictures, (1., &[]));
+        let frame = ui
+            .frame(
+                el,
+                Some(ViewSize::new(75., 18.)),
+                Input::default(),
+                1. / 60.,
+            )
+            .unwrap();
+        (frame.scene.commands.iter())
+            .filter_map(|c| match c {
+                morf::PaintCmd::Text {
+                    text, rect, color, ..
+                } => {
+                    let ink = color.to_srgb_rgba8();
+                    assert!(ink.iter().all(|&c| c > 250), "{text:?} is white: {ink:?}");
+                    Some((text.as_str().to_owned(), rect.x, rect.x + rect.w))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    edit.text = "Limit".into();
+    let [(title, ..), (value, ..)] = &words(&edit)[..] else {
+        panic!("an unpictured edit draws its title and its value once");
+    };
+    assert_eq!((title.as_str(), value.as_str()), ("Limit:", "12"));
+    edit.images.push(image);
+    // The arrows a hover draws take the right 14.5 points, clear of the value.
+    for (arrows_on, ends) in [(false, 75.), (true, 60.5)] {
+        if let Kind::ValueEdit { arrows, .. } = &mut edit.kind {
+            *arrows = arrows_on;
+        }
+        for title in ["Limit", "A title longer than its box"] {
+            edit.text = title.into();
+            let drawn = words(&edit);
+            let [(name, left, _), (value, start, end)] = &drawn[..] else {
+                panic!("a title and a value: {drawn:?}");
+            };
+            assert_eq!((name.as_str(), value.as_str()), (title, "12"));
+            assert!(*left < 4., "the title starts at the left: {drawn:?}");
+            assert!(*start > 40. && *end <= ends, "{drawn:?}");
+        }
+    }
+    // The same words, split elsewhere, are drawn anew.
+    for (title, value) in [("Low", "pass 4"), ("Low pass", "4")] {
+        (edit.text, edit.value_text) = (title.into(), Some(value.into()));
+        let drawn = words(&edit);
+        let drawn: Vec<_> = drawn.iter().map(|w| w.0.as_str()).collect();
+        assert_eq!(drawn, [title, value]);
+    }
+}
+
+/// The title gets all the room the value leaves at the size it is drawn in,
+/// which a stock face and a font's line height both make smaller.
+#[test]
+fn a_pictured_value_edit_measures_its_value_as_drawn() {
+    let font = crate::NOTO_FACE.as_ref().unwrap();
+    let edit = Widget::new("$v", PageRef(0), Rect::new(0, 0, 90, 18), Kind::Label);
+    let by_height = model::TextPolicy {
+        line_pitch: model::LinePitch::FontLineHeight,
+        ..model::TextPolicy::KONTAKT
+    };
+    let em = kontra_ui_pictures::em_per_height(font);
+    for (face, policy, drawn) in [
+        (model::Font::Stock(1), model::TextPolicy::KONTAKT, 11.),
+        (model::Font::File(AssetRef(0)), by_height, 16. * em),
+    ] {
+        let style = model::TextStyle {
+            font: face,
+            size: Some(16.),
+            inset: Some([0., 0.]),
+            color: Rgba::rgb(0xFF_FFFF),
+            ..model::TextStyle::default()
+        };
+        let wide = |s: &str| kontra_ui_pictures::line_width(font, s, drawn).unwrap();
+        // Just enough for both, and the gap of two points between them.
+        let width = wide("Cutoff") + wide("12345") + 3.;
+        let el = crate::field_el(
+            ("Cutoff", "12345"),
+            Some(&style),
+            &edit,
+            (width, 18.),
+            (1., 1.),
+            (None, Some(font)),
+            &policy,
+        );
+        let mut ui = crate::ui();
+        let size = Some(ViewSize::new(width as f32, 18.));
+        let frame = ui.frame(el, size, Input::default(), 1. / 60.).unwrap();
+        let title = frame.scene.commands.iter().find_map(|c| match c {
+            morf::PaintCmd::Text { text, rect, .. } if text.as_str() == "Cutoff" => Some(rect.w),
+            _ => None,
+        });
+        let title = f64::from(title.expect("the title is drawn"));
+        assert!(title > wide("Cutoff") - 1., "{title} of {}", wide("Cutoff"));
+    }
+}
+
 /// A value edit narrower than its arrows still lays out: its words get no
 /// room rather than less than none (Conflux's 6.6-point fine-tune fields,
 /// whose refusal froze the whole editor on the old frame).
