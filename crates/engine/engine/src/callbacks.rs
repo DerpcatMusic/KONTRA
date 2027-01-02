@@ -223,8 +223,13 @@ impl Engine {
             .and_then(|s| s.callbacks.widget);
         if let (Some(entry), Some(vm)) = (entry, self.vm_mut(slot)) {
             stage(vm);
-            let id = i32::try_from(n).unwrap_or(i32::MAX);
-            self.run_callback(slot, entry, Running::new(CallbackContext::UiControl { id }));
+            // No widget has a number past `i32`: that one tells of the load,
+            // and what it sets is no control's setting.
+            let context = i32::try_from(n)
+                .map_or(CallbackContext::UiUpdate { id: i32::MAX }, |id| {
+                    CallbackContext::UiControl { id }
+                });
+            self.run_callback(slot, entry, Running::new(context));
             return true;
         }
         false

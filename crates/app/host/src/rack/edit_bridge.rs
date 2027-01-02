@@ -8916,6 +8916,41 @@ mod lane_d_tests {
         assert_eq!(rack.saved_scripts(0), [["$dial 5"]]);
     }
 
+    /// An instrument made in the editor has its script from there, and its
+    /// dial's controller comes back with it. What the script sends when it
+    /// loads is no dial's.
+    #[test]
+    fn an_instrument_made_here_reopens_with_the_controller_its_dial_sent() {
+        let make = || Rack::new(RATE, Store::new(StoreConfig::DEFAULT).unwrap(), BLOCK);
+        let (mut rack, mut audio) = make();
+        rack.create_empty_instrument(0, "Made here").unwrap();
+        compile_slot(
+            &mut rack,
+            0,
+            "Luau",
+            r#"
+            local function send(cc, v, ms)
+                postEvent({type = Event.ControlChange, controller = cc, value = v}, ms)
+            end
+            local dial = Knob("Dial", 0, 0, 127, true)
+            dial.changed = function(self) send(100, self.value, 0) end
+            function onLoadIntoSlot(n) send(20, 9, 0) send(21, 9, 20) end
+        "#,
+        );
+        pump(&mut rack, &mut audio, 32);
+        assert_eq!(rack.saved_controllers(0), []);
+        rack.control(0, 0, None, 30.0, Default::default());
+        pump(&mut rack, &mut audio, 8);
+        assert_eq!(rack.saved_controllers(0), [(100, 30)]);
+        let saved = crate::state::Saved::parse(&rack.save().write()).unwrap();
+        let (mut again, mut audio) = make();
+        assert!(again.restore(&saved).is_empty());
+        assert_eq!(again.saved_controllers(0), [(100, 30)]);
+        pump(&mut again, &mut audio, 32);
+        assert!(again.part(0).unwrap().script.latest.is_some());
+        assert_eq!(again.saved_controllers(0), [(100, 30)]);
+    }
+
     /// A controller a dial's callback sends later is the dial's as one it
     /// sends at once; a note's is not.
     #[test]

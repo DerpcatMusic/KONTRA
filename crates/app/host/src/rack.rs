@@ -2573,6 +2573,14 @@ impl Rack {
         }
     }
 
+    /// Has the next build of `part` begin with the `saved` controllers: an
+    /// instrument made here has no scripts until its edits are done again.
+    pub(crate) fn restore_controllers(&mut self, part: usize, saved: &[(u8, u8)]) {
+        if let Some(p) = self.part_mut(part) {
+            p.script.controllers = saved.to_vec();
+        }
+    }
+
     /// The controllers `part`'s own controls set, with their values, as of the
     /// last [`Rack::tick`].
     #[must_use]

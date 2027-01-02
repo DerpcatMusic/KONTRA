@@ -788,6 +788,7 @@ impl Rack {
     ) -> Result<(), crate::Error> {
         if let Some(name) = scratch_name(&p.path) {
             self.create_empty_instrument(p.part, name)?;
+            self.restore_controllers(p.part, &p.controllers);
             self.restored(p);
             return Ok(());
         }
