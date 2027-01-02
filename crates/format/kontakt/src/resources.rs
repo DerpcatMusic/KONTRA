@@ -167,6 +167,15 @@ impl Resources {
             .map(|raw| {
                 let norm = kontra_format::paths::normalize_separators(raw);
                 if let Some(resolved) = resolve_preferred_container(&path, &root_canon, &norm) {
+                    // Some presets name the container's index (`.nkc`) in its place.
+                    let resolved = if resolved
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("nkc"))
+                    {
+                        container_of(&resolved).unwrap_or(resolved)
+                    } else {
+                        resolved
+                    };
                     let canon = resolved.canonicalize().unwrap_or_else(|_| resolved.clone());
                     if seen.insert(canon.clone()) {
                         if canon.is_dir() {
@@ -175,6 +184,11 @@ impl Resources {
                             .extension()
                             .is_some_and(|e| e.eq_ignore_ascii_case("nkr"))
                         {
+                            loose_sources.extend(
+                                folder_beside(&canon)
+                                    .filter(|p| seen.insert(p.clone()))
+                                    .map(Source::Loose),
+                            );
                             archive_sources.extend(open_nkr(&canon, shared, &mut unreadable));
                         }
                     }
@@ -227,6 +241,11 @@ impl Resources {
                 if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("nkr"))
                     && seen.insert(p.canonicalize().unwrap_or_else(|_| p.clone()))
                 {
+                    loose_sources.extend(
+                        folder_beside(&p)
+                            .filter(|p| seen.insert(p.clone()))
+                            .map(Source::Loose),
+                    );
                     archive_sources.extend(open_nkr(&p, shared, &mut unreadable));
                 }
             }
@@ -900,6 +919,20 @@ fn entries(dir: &Path) -> Vec<PathBuf> {
     found
 }
 
+/// The container (`.nkr`) that index file `nkc` belongs to.
+fn container_of(nkc: &Path) -> Option<PathBuf> {
+    find_file_case_insensitive(nkc.parent()?, nkc.with_extension("nkr").file_name()?)
+}
+
+/// The `Resources` folder beside container `nkr`, which Kontakt reads instead
+/// of the container for as long as it is there (KSP manual, Resource Container).
+fn folder_beside(nkr: &Path) -> Option<PathBuf> {
+    entries(nkr.parent()?)
+        .into_iter()
+        .find(|p| named(p, "Resources") && p.is_dir())
+        .map(|p| p.canonicalize().unwrap_or(p))
+}
+
 /// A loose resource name consists of normal components relative to Resources.
 fn resolve_preferred_container(
     instrument_path: &Path,
@@ -1270,6 +1303,45 @@ fn samples_split_by_microphone_outrank_an_archive_beside_the_preset() {
     assert_eq!(find_root(&preset), Some(main));
     std::fs::create_dir_all(dir.join("P1 Player/samples")).unwrap();
     assert_eq!(find_root(&preset), Some(dir.clone()));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A library still worked on, or unpacked, keeps its files in the `Resources`
+/// folder beside a container with nothing but folders in it.
+#[cfg(test)]
+#[test]
+fn the_resources_folder_beside_a_container_is_read_wherever_the_container_is() {
+    let dir = std::env::temp_dir().join(format!("kontra-kontakt-beside-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let instruments = dir.join("Instruments");
+    let pictures = dir.join("Samples/Resources/Resources/pictures");
+    for d in [&instruments, &pictures] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let nkr = make_plain_nkr_nested(&["Resources", "pictures", "Old.png"], b"old");
+    std::fs::write(dir.join("Samples/Resources/Pack.nkr"), nkr).unwrap();
+    std::fs::write(pictures.join("Dial.png"), b"dial").unwrap();
+    std::fs::write(pictures.join("Old.png"), b"new").unwrap();
+    let preset = instruments.join("Patch.nki");
+    std::fs::write(dir.join("Samples/Resources/Pack.nkc"), b"").unwrap();
+    // A preset may name the container by its index file.
+    for named in ["Pack.nkr", "Pack.nkc"] {
+        let named = format!("../Samples/Resources/{named}");
+        let mut res = Resources::open_preferring(&preset, Some(&named));
+        let mut read = |name: &str| res.read(name);
+        assert_eq!(read("pictures/dial.png").as_deref(), Some(&b"dial"[..]));
+        // The folder comes before the container.
+        assert_eq!(read("pictures/Old.png").as_deref(), Some(&b"new"[..]));
+    }
+
+    // The same for a container beside the preset, in a folder of its own.
+    let deep = instruments.join("Main");
+    std::fs::create_dir_all(deep.join("resources/pictures")).unwrap();
+    std::fs::write(deep.join("resources/pictures/Knob.png"), b"knob").unwrap();
+    let nkr = make_plain_nkr_nested(&["Resources", "pictures", "Other.png"], b"other");
+    std::fs::write(deep.join("Beside.nkr"), nkr).unwrap();
+    let mut res = Resources::open(&deep.join("Patch.nki"));
+    assert_eq!(res.read("pictures/Knob.png").as_deref(), Some(&b"knob"[..]));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
