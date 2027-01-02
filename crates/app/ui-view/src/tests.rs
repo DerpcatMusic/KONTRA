@@ -487,6 +487,81 @@ fn an_unpictured_script_control_draws_its_stock_field() {
     );
 }
 
+/// A value edit with a picture of its own shows its title and its value
+/// apart, as an unpictured one does: the value stands at the right, whole,
+/// however little room the title leaves it. Neither draws its words twice.
+#[test]
+fn a_pictured_value_edit_keeps_its_value_beside_its_title() {
+    let (mut tree, ..) = tree();
+    tree.stock_skin = model::StockSkin::Kontakt;
+    let image = tree.widgets[0].images[0];
+    let mut edit = Widget::new(
+        "$limit",
+        PageRef(0),
+        Rect::new(0, 0, 75, 18),
+        Kind::ValueEdit {
+            range: Range {
+                min: 1.,
+                max: 12.,
+                default: 1.,
+                step: Some(1.),
+            },
+            display: model::Display::default(),
+            arrows: false,
+        },
+    );
+    edit.value = Some(model::Value::Integer(12));
+    // The words drawn, and where each starts and ends.
+    let mut words = |edit: &Widget| {
+        tree.widgets = vec![edit.clone()];
+        let mut ui = crate::ui();
+        let mut pictures = Pictures::new(Box::new(|_| None));
+        let (el, _) = page(&mut ui, 0, &tree, PageRef(0), &mut pictures, (1., &[]));
+        let frame = ui
+            .frame(
+                el,
+                Some(ViewSize::new(75., 18.)),
+                Input::default(),
+                1. / 60.,
+            )
+            .unwrap();
+        (frame.scene.commands.iter())
+            .filter_map(|c| match c {
+                morf::PaintCmd::Text {
+                    text, rect, color, ..
+                } => {
+                    let ink = color.to_srgb_rgba8();
+                    assert!(ink.iter().all(|&c| c > 250), "{text:?} is white: {ink:?}");
+                    Some((text.as_str().to_owned(), rect.x, rect.x + rect.w))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    edit.text = "Limit".into();
+    let [(title, ..), (value, ..)] = &words(&edit)[..] else {
+        panic!("an unpictured edit draws its title and its value once");
+    };
+    assert_eq!((title.as_str(), value.as_str()), ("Limit:", "12"));
+    edit.images.push(image);
+    // The arrows a hover draws take the right 14.5 points, clear of the value.
+    for (arrows_on, ends) in [(false, 75.), (true, 60.5)] {
+        if let Kind::ValueEdit { arrows, .. } = &mut edit.kind {
+            *arrows = arrows_on;
+        }
+        for title in ["Limit", "A title longer than its box"] {
+            edit.text = title.into();
+            let drawn = words(&edit);
+            let [(name, left, _), (value, start, end)] = &drawn[..] else {
+                panic!("a title and a value: {drawn:?}");
+            };
+            assert_eq!((name.as_str(), value.as_str()), (title, "12"));
+            assert!(*left < 4., "the title starts at the left: {drawn:?}");
+            assert!(*start > 40. && *end <= ends, "{drawn:?}");
+        }
+    }
+}
+
 /// A value edit narrower than its arrows still lays out: its words get no
 /// room rather than less than none (Conflux's 6.6-point fine-tune fields,
 /// whose refusal froze the whole editor on the old frame).

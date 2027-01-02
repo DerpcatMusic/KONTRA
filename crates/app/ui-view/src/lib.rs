@@ -2467,7 +2467,19 @@ fn render_widget_impl(
                 snap_device(y, dpr) as f32,
             ));
         }
-        let text_layer = if let Some(glyphs) = &glyphs {
+        let text_layer = if !words.is_empty()
+            && let Some((title, value)) = plan::field(tree, wd)
+        {
+            Some(field_el(
+                (&title, &value),
+                style,
+                wd,
+                (w, h),
+                (scale, device),
+                (glyphs.as_ref(), outline.as_ref()),
+                &tree.text_policy,
+            ))
+        } else if let Some(glyphs) = &glyphs {
             Some(bitmap_words(&words, style, wd, (w, h), scale, glyphs))
         } else if !words.is_empty() {
             let insets = plan::text_insets(style, wd, (h, 1.), &tree.text_policy);
@@ -3146,6 +3158,67 @@ fn words_el(
         top_y as f32,
     );
     clipped(vec![el], width, height)
+}
+
+/// A pictured value edit's words: the title from the left, the value at the
+/// right. The value takes the room it needs first, as it is what the box is for.
+fn field_el(
+    (title, value): (&str, &str),
+    style: Option<&model::TextStyle>,
+    w: &model::Widget,
+    (width, height): (f64, f64),
+    (scale, device): (f64, f64),
+    (glyphs, font): (Option<&kontra_ui_pictures::Glyphs>, Option<&Font>),
+    policy: &model::TextPolicy,
+) -> El {
+    // Unstyled words are white, as `words_el` draws them.
+    let base = style.cloned().unwrap_or_else(|| model::TextStyle {
+        color: model::Rgba::rgb(0xff_ffff),
+        ..model::TextStyle::default()
+    });
+    let part = |words: &str, align, text_y, width: f64| {
+        let style = model::TextStyle {
+            align,
+            ..base.clone()
+        };
+        let w = model::Widget {
+            text_y,
+            ..w.clone()
+        };
+        let (size, style) = ((width, height), Some(&style));
+        match glyphs {
+            Some(glyphs) => bitmap_words(words, style, &w, size, scale, glyphs),
+            None => words_el(words, style, &w, size, (scale, device), font, policy),
+        }
+    };
+    let taken = match glyphs {
+        Some(glyphs) => value
+            .chars()
+            .filter_map(|c| glyphs.get(kontra_ui_pictures::glyph(c)))
+            .map(|g| f64::from(g.width) * scale)
+            .sum(),
+        None => {
+            let size = plan::text(value, style, w, (height, scale, 1.), policy).size;
+            font.or(NOTO_FACE.as_ref())
+                .and_then(|f| kontra_ui_pictures::line_width(f, value, size))
+                .unwrap_or(width / 2.)
+        }
+    };
+    // The arrows a hover shows stand right of the value, not over it.
+    let arrows = matches!(w.kind, Kind::ValueEdit { arrows: true, .. });
+    let value_room = (width - if arrows { 13. * scale } else { 0. }).max(0.);
+    let title_room = (value_room - taken - 2. * scale).max(0.);
+    stack([
+        part(title, model::Align::Left, w.text_y, title_room),
+        part(
+            value,
+            model::Align::Right,
+            w.value_y.or(w.text_y),
+            value_room,
+        ),
+    ])
+    .w(width)
+    .h(height)
 }
 
 fn sliced(

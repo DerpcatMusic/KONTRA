@@ -487,6 +487,21 @@ fn drawn_for(
     }
 }
 
+/// The title and value a Kontakt value edit shows apart, when it has both.
+pub(super) fn field(tree: &Interface, w: &model::Widget) -> Option<(String, String)> {
+    let Kind::ValueEdit { .. } = w.kind else {
+        return None;
+    };
+    let value = readout(w);
+    let title = w.text.trim();
+    (tree.stock_skin == model::StockSkin::Kontakt
+        && !w.hide.title
+        && !title.is_empty()
+        && !value.is_empty()
+        && !w.label_in_image())
+    .then(|| (title.to_owned(), value))
+}
+
 /// The words a widget shows: a label's or button's text, a menu's item,
 /// a value edit's title and value.
 pub(super) fn caption(w: &model::Widget) -> String {
