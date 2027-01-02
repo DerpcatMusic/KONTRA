@@ -12,6 +12,41 @@ pub struct CcLink {
     pub to: f32,
 }
 
+/// A MIDI controller that moves one knob of its group, as a hand on the
+/// knob would: what it sets stays until something sets the knob again.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct KnobLink {
+    pub cc: u8,
+    pub knob: GroupKnob,
+    /// The modulator or insert slot the knob is on.
+    pub slot: u8,
+    /// The part of the knob's travel the controller sweeps (0..1 each):
+    /// controller 0 sets `from`, 127 sets `to`.
+    pub from: f32,
+    pub to: f32,
+}
+
+impl KnobLink {
+    /// The knob's place (0..1) at controller value `v`.
+    #[must_use]
+    pub fn place(&self, v: u8) -> f64 {
+        let (from, to) = (f64::from(self.from), f64::from(self.to));
+        (from + (to - from) * f64::from(v) / 127.0).clamp(0.0, 1.0)
+    }
+}
+
+/// A group's knob a [`KnobLink`] moves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupKnob {
+    Attack,
+    Hold,
+    Decay,
+    Sustain,
+    Release,
+    /// The output gain of an insert effect.
+    InsertOutput,
+}
+
 /// A route a format makes to a script knob by name: the knob (range
 /// `lo..hi`) moves from its own value's place by `m` of its range, held
 /// within it, where `m`

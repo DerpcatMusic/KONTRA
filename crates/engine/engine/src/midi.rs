@@ -202,6 +202,7 @@ impl Engine {
             }
         }
         self.output_controller(controller, value);
+        self.move_linked_knobs(controller, value);
         let mut hits = std::mem::take(&mut self.hits);
         match controller {
             64 => {

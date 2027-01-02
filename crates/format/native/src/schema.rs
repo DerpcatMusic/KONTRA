@@ -675,6 +675,27 @@ pub struct CcLinkSpec {
     pub to: f32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupKnobSpec {
+    Attack,
+    Hold,
+    Decay,
+    Sustain,
+    Release,
+    InsertOutput,
+}
+
+/// A controller that moves a group's knob ([`kontra_ir::KnobLink`]).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct KnobLinkSpec {
+    pub cc: u8,
+    pub knob: GroupKnobSpec,
+    pub slot: u8,
+    pub from: f32,
+    pub to: f32,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScriptDataSpec {
     pub name: String,
@@ -1280,6 +1301,8 @@ pub struct GroupSpec {
     pub speed: Option<f32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub held: Vec<HeldMetaSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub knob_links: Vec<KnobLinkSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cycling: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1342,6 +1365,7 @@ impl Default for GroupSpec {
             wavetable: None,
             generator: None,
             speed: None,
+            knob_links: Vec::new(),
             held: Vec::new(),
             cycling: None,
             glide: None,

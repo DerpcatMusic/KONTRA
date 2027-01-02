@@ -24,6 +24,8 @@ pub(crate) struct HostLink {
     pub from: f32,
     pub to: f32,
     pub name: String,
+    /// The modulator or effect slot the parameter is on.
+    pub slot: i32,
 }
 
 /// The MIDI assignments in a program's private data: those on script
@@ -50,6 +52,38 @@ pub(crate) fn links(private: &[u8]) -> (Vec<(u8, ir::CcLink)>, Vec<HostLink>) {
     (links, others)
 }
 
+/// The knobs the MIDI assignments in a group's own private data move, and
+/// the names of those on a parameter KONTRA has no such knob for.
+pub(crate) fn group_links(private: &[u8]) -> (Vec<ir::KnobLink>, Vec<String>) {
+    use ir::GroupKnob as K;
+    let (mut knobs, mut others) = (Vec::new(), Vec::new());
+    for link in links(private).1 {
+        let knob = match link.name.as_str() {
+            "attack" => K::Attack,
+            "hold" => K::Hold,
+            "decay" => K::Decay,
+            "sustain" => K::Sustain,
+            "release" => K::Release,
+            "insert_effect_output_gain" => K::InsertOutput,
+            _ => {
+                others.push(link.name);
+                continue;
+            }
+        };
+        match u8::try_from(link.slot) {
+            Ok(slot) => knobs.push(ir::KnobLink {
+                cc: link.cc,
+                knob,
+                slot,
+                from: link.from,
+                to: link.to,
+            }),
+            Err(_) => others.push(link.name),
+        }
+    }
+    (knobs, others)
+}
+
 /// A MIDI assignment: on a script control (its slot and link), or a
 /// host/program parameter it moves.
 type Found = Result<(u8, ir::CcLink), HostLink>;
@@ -71,9 +105,9 @@ fn record(b: &[u8]) -> Option<(usize, Option<Found>)> {
         r.u8()?;
     }
     let cc = r.u16()?;
-    if version == 0x71 {
-        r.i32()?;
-    }
+    // Where the parameter is, as a script addresses it: its slot (0x71 on),
+    // then its generic index.
+    let slot = if version == 0x71 { r.i32()? } else { 0 };
     r.i32()?;
     let (from, to) = (r.f32()?, r.f32()?);
     let len = usize::try_from(r.u32()?).ok().filter(|&n| n <= 256)?;
@@ -103,6 +137,7 @@ fn record(b: &[u8]) -> Option<(usize, Option<Found>)> {
                     from,
                     to,
                     name: name.to_owned(),
+                    slot,
                 })
             })
         }
@@ -202,7 +237,45 @@ mod tests {
                 from: 0.0,
                 to: 0.793_7,
                 name: "volume".into(),
+                slot: 0,
             }]
         );
+    }
+
+    /// The records on a group of a choir library's Marcato, whose dials only
+    /// send the controllers: 82 on the attack knob, 83 on the output of the
+    /// effect in slot 5. A parameter with no such knob is named.
+    #[test]
+    fn a_groups_learnt_controllers_move_its_own_knobs() {
+        let mut b = vec![0x05, 0, 0, 0];
+        for (cc, slot, generic, from, name) in [
+            (82u8, 0i32, -1i32, 0.15f32, "attack"),
+            (83, 5, 1, 0.0, "insert_effect_output_gain"),
+            (1, 3, 1, 0.0, "tape_gain"),
+        ] {
+            b.extend([0, 0x71, 0, 1, 0, 0, 0, 0, cc, 0]);
+            b.extend(slot.to_le_bytes());
+            b.extend(generic.to_le_bytes());
+            b.extend(from.to_le_bytes());
+            b.extend(1f32.to_le_bytes());
+            b.extend(u32::try_from(name.len()).unwrap_or(0).to_le_bytes());
+            b.extend(name.bytes());
+        }
+        let link = |cc, knob, slot, from| kontra_ir::KnobLink {
+            cc,
+            knob,
+            slot,
+            from,
+            to: 1.0,
+        };
+        use kontra_ir::GroupKnob::{Attack, InsertOutput};
+        let (knobs, others) = super::group_links(&b);
+        assert_eq!(
+            knobs,
+            [link(82, Attack, 0, 0.15), link(83, InsertOutput, 5, 0.0)]
+        );
+        assert_eq!(others, ["tape_gain"]);
+        assert!((knobs[0].place(127) - 1.0).abs() < 1e-6);
+        assert!((knobs[0].place(0) - 0.15).abs() < 1e-6);
     }
 }

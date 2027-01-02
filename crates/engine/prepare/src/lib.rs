@@ -283,6 +283,7 @@ fn apply_plan_metadata(
     preserve_script_sustain: bool,
 ) {
     plan.relays = build_relays(&instrument.groups);
+    plan.knob_links = build_knob_links(&instrument.groups);
     plan.output = instrument.output;
     if !preserve_script_sustain || plan.sustain_pedal != kontra_engine::SustainPedal::ToScripts {
         plan.sustain_pedal = match instrument.sustain_mode() {
@@ -517,6 +518,16 @@ fn build_buses(buses: &[ir::Bus]) -> Vec<Bus> {
             lfos: b.lfos.clone(),
         })
         .collect()
+}
+
+/// Every group's knob links, those of one controller together.
+fn build_knob_links(groups: &[ir::Group]) -> Vec<(u32, ir::KnobLink)> {
+    let mut links: Vec<_> = (0u32..)
+        .zip(groups)
+        .flat_map(|(n, g)| g.knob_links.iter().map(move |l| (n, *l)))
+        .collect();
+    links.sort_by_key(|(_, l)| l.cc);
+    links
 }
 
 fn build_relays(groups: &[ir::Group]) -> Vec<kontra_engine::NoteRelay> {

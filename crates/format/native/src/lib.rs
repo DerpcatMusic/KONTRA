@@ -49,9 +49,9 @@ use mods_schema::{
 };
 use schema::{
     BusSendSpec, CcLinkSpec, GlideSpec, HatControlSpec, HatCurveSpec, HeldMetaSpec,
-    ImpulseCutsSpec, ImpulseSpec, KnobModSpec, NormalizeSpec, OutputControllersSpec, OutputSpec,
-    RelayOnSpec, RelaySpec, ResponseSpec, RoutesSpec, ScriptDataSpec, ScriptSpec, StreamSpec,
-    ZoneEnvelopeSpec, ZonePointSpec,
+    ImpulseCutsSpec, ImpulseSpec, KnobLinkSpec, KnobModSpec, NormalizeSpec, OutputControllersSpec,
+    OutputSpec, RelayOnSpec, RelaySpec, ResponseSpec, RoutesSpec, ScriptDataSpec, ScriptSpec,
+    StreamSpec, ZoneEnvelopeSpec, ZonePointSpec,
 };
 
 /// Native `.kontra` format implementation for [`kontra_format::Registry`].
@@ -488,6 +488,15 @@ where
             speed: g.speed,
             voice_group: g.voice_group,
             held: g.held.iter().map(|h| (h.slot, h.key, h.value)).collect(),
+            knob_links: (g.knob_links.iter())
+                .map(|l| ir::KnobLink {
+                    cc: l.cc,
+                    knob: map_group_knob(l.knob),
+                    slot: l.slot,
+                    from: l.from,
+                    to: l.to,
+                })
+                .collect(),
             cycling: g.cycling,
             glide: g.glide.map(|gl| ir::Glide {
                 scope: gl.scope,
@@ -882,6 +891,15 @@ pub fn from_ir_with_report(
             wavetable: g.wavetable.map(unmap_wavetable),
             generator,
             speed: g.speed,
+            knob_links: (g.knob_links.iter())
+                .map(|l| KnobLinkSpec {
+                    cc: l.cc,
+                    knob: unmap_group_knob(l.knob),
+                    slot: l.slot,
+                    from: l.from,
+                    to: l.to,
+                })
+                .collect(),
             held: g
                 .held
                 .iter()

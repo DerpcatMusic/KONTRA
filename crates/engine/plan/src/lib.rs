@@ -1478,6 +1478,8 @@ pub struct Plan {
     pub initial_ccs: Vec<(u8, u8)>,
     /// Deduplicated key-to-key event relays compiled from [`ir::Group::relays`].
     pub relays: Vec<NoteRelay>,
+    /// Each group's [`ir::Group::knob_links`] with the group, by controller.
+    pub knob_links: Vec<(u32, ir::KnobLink)>,
 }
 
 /// A compiled key-to-key event relay ([`ir::Group::relays`]).
@@ -1685,6 +1687,7 @@ impl Plan {
             hat_control: None,
             initial_ccs: Vec::new(),
             relays: Vec::new(),
+            knob_links: Vec::new(),
         }
     }
 }

@@ -2144,6 +2144,54 @@ fn negative_depth_on_volume_and_intensity_inverts_without_boosting() {
     assert!((at_max - 0.5).abs() < 1e-3, "{at_max}");
 }
 
+/// A controller learnt onto a group's Release knob: it sets the knob between
+/// its two ends, for the notes already held too, and the knob stays there.
+#[test]
+fn a_controller_tied_to_a_release_knob_sets_it_and_it_stays() {
+    use kontra_engine::ir::{GroupKnob, KnobLink, Mod, ModRoute};
+    let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+    let mut plan = Plan::new(vec![zone(&mut store, 0.5)], 8);
+    plan.groups[0].envelope.release = 48; // 1 ms
+    plan.groups[0].mods = vec![Mod {
+        name: "ENV_AHDSR".into(),
+        slot: 0,
+        target: 0,
+        bypass: false,
+        route: ModRoute::AMP_ENVELOPE,
+    }];
+    plan.knob_links = vec![(
+        0,
+        KnobLink {
+            cc: 83,
+            knob: GroupKnob::Release,
+            slot: 0,
+            from: 0.0,
+            to: 0.5,
+        },
+    )];
+    let mut e = Engine::new(Arc::new(plan), store.client(), RATE);
+    // How loud a note still is 8 ms after its key went up.
+    let mut tail = |before: &[Timed<Event>], held: &[Timed<Event>]| {
+        level(&mut e, before);
+        level(&mut e, &[on(60, 1.0)]);
+        level(&mut e, held);
+        level(&mut e, &[off(60)]);
+        let [left, _] = level(&mut e, &[]);
+        for _ in 0..1000 {
+            level(&mut e, &[]);
+        }
+        left
+    };
+    assert!(tail(&[], &[]) < 1e-3, "the saved 1 ms until it moves");
+    assert!(
+        tail(&[cc(83, 127)], &[]) > 0.1,
+        "half way up, set before the note"
+    );
+    assert!(tail(&[], &[]) > 0.1, "the knob stays where it was set");
+    assert!(tail(&[], &[cc(83, 0)]) < 1e-3, "set under a held note");
+    assert!(tail(&[cc(82, 127)], &[]) < 1e-3, "another controller");
+}
+
 #[test]
 fn live_release_modulation_reads_cc_and_release_velocity_at_note_off() {
     use kontra_engine::ir::{EnvStage, Mod, ModRoute, ParamAddr, RouteLaw, Source, TimeScale};
