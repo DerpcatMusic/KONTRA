@@ -321,7 +321,21 @@ pub fn translate_layers(
         });
 
     let trims = MechanicsTrims::from_opts(opts);
-    let keyboard_mode = opts.keyboard_mode.unwrap_or(true);
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum VoicePlayMode {
+        Instrument,
+        Keyboard,
+        Solo,
+    }
+    let voice_play_mode = match opts.keyboard_mode {
+        Some(true) => VoicePlayMode::Keyboard,
+        Some(false) => VoicePlayMode::Instrument,
+        None => match opts.preset.as_ref().filter(|p| p.play_mode_explicit) {
+            Some(p) if p.play_mode_index == 0 => VoicePlayMode::Instrument,
+            Some(p) if p.play_mode_index == 2 => VoicePlayMode::Solo,
+            _ => VoicePlayMode::Keyboard,
+        },
+    };
     let start_time_ms = opts
         .start_time_ms
         .or_else(|| opts.preset.as_ref().map(|p| p.start_time_ms))
@@ -337,18 +351,30 @@ pub fn translate_layers(
         .or_else(|| opts.preset.as_ref().map(|p| p.vibrato_depth))
         .unwrap_or(0.0)
         .clamp(0.0, 1.0);
-    let attack_time_s = opts
-        .preset
-        .as_ref()
-        .map(|p| (p.attack_time_ms / 1000.0).clamp(0.0, 0.5));
-    let release_time_s = opts.preset.as_ref().map_or(DEFAULT_SUSTAIN_RELEASE_S, |p| {
-        // Avoid choppy 50 ms default note-off cuts unless user intentionally goes ultra-short.
-        (p.release_time_ms / 1000.0).clamp(0.12, 5.0)
-    });
-    let res_release_s = opts
-        .preset
-        .as_ref()
-        .map_or(0.4, |p| p.res_release_s.clamp(0.05, 5.0));
+    let env_spec = EnvelopeSpec {
+        attack_s: opts
+            .preset
+            .as_ref()
+            .map(|p| (p.attack_time_ms / 1000.0).clamp(0.0, 0.5)),
+        decay_s: opts
+            .preset
+            .as_ref()
+            .filter(|p| p.sustain_db < -0.05)
+            .map(|p| (p.decay_time_ms / 1000.0).clamp(0.001, 10.0)),
+        sustain: opts
+            .preset
+            .as_ref()
+            .filter(|p| p.sustain_db < -0.05)
+            .map(|p| kontra_format::math::db_to_gain_floor(p.sustain_db, -90.0).clamp(0.0, 1.0)),
+        release_s: opts.preset.as_ref().map_or(DEFAULT_SUSTAIN_RELEASE_S, |p| {
+            // Avoid choppy 50 ms default note-off cuts unless user intentionally goes ultra-short.
+            (p.release_time_ms / 1000.0).clamp(0.12, 5.0)
+        }),
+        res_release_s: opts
+            .preset
+            .as_ref()
+            .map_or(0.4, |p| p.res_release_s.clamp(0.05, 5.0)),
+    };
 
     let has_active_amp = opts
         .preset
@@ -453,10 +479,10 @@ pub fn translate_layers(
         .unwrap_or(6);
     let string_stride = usize::from(max_string);
     let layer_count = layers.len().max(1);
-    for _layer in 0..layer_count {
+    for layer_idx in 0..layer_count {
         for _s in 1..=max_string {
-            inst.voice_groups.push(if keyboard_mode {
-                ir::VoiceGroup {
+            inst.voice_groups.push(match voice_play_mode {
+                VoicePlayMode::Keyboard => ir::VoiceGroup {
                     voices: 12,
                     steal: ir::Steal::Oldest,
                     prefer_released: true,
@@ -468,9 +494,8 @@ pub fn translate_layers(
                     per_key: Some(1),
                     quieter_only: false,
                     release: false,
-                }
-            } else {
-                ir::VoiceGroup {
+                },
+                VoicePlayMode::Instrument => ir::VoiceGroup {
                     voices: 1,
                     steal: ir::Steal::Oldest,
                     prefer_released: true,
@@ -482,7 +507,20 @@ pub fn translate_layers(
                     per_key: None,
                     quieter_only: false,
                     release: false,
-                }
+                },
+                VoicePlayMode::Solo => ir::VoiceGroup {
+                    voices: 1,
+                    steal: ir::Steal::Oldest,
+                    prefer_released: true,
+                    fade_ms: 5.0,
+                    exclusive: u8::try_from(layer_idx + 1).ok(),
+                    per_note: false,
+                    legato: true,
+                    returns: false,
+                    per_key: None,
+                    quieter_only: false,
+                    release: false,
+                },
             });
         }
     }
@@ -545,7 +583,7 @@ pub fn translate_layers(
         })
         .count();
     let multi_perspective_trim_db = if active_pitched_perspectives > 1 {
-        -20.0 * (active_pitched_perspectives as f32).log10()
+        -kontra_format::math::gain_to_db(active_pitched_perspectives as f32)
     } else {
         0.0
     };
@@ -608,9 +646,7 @@ pub fn translate_layers(
             choke_vg_idx,
             opts.skip_attack_transient,
             start_time_ms,
-            attack_time_s,
-            release_time_s,
-            res_release_s,
+            env_spec,
             bend_range,
             vibrato_depth,
             base_headroom_db,
@@ -752,6 +788,15 @@ fn string_tuner_for_group(group_name: &str, tuners: &[i8; MAX_STRINGS]) -> i8 {
         .unwrap_or(0)
 }
 
+#[derive(Clone, Copy, Debug)]
+struct EnvelopeSpec {
+    attack_s: Option<f32>,
+    decay_s: Option<f32>,
+    sustain: Option<f32>,
+    release_s: f32,
+    res_release_s: f32,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn translate_layer(
     layer: &ConfigLayer,
@@ -767,9 +812,7 @@ fn translate_layer(
     choke_vg_idx: usize,
     skip_attack_transient: bool,
     start_time_ms: f32,
-    attack_time_s: Option<f32>,
-    release_time_s: f32,
-    res_release_s: f32,
+    env_spec: EnvelopeSpec,
     bend_range: f32,
     vibrato_depth: f32,
     base_headroom_db: f32,
@@ -968,7 +1011,7 @@ fn translate_layer(
             }
 
             let volume_db = if s.gain > 0.0 && (s.gain - 1.0).abs() > 1e-6 {
-                20.0 * s.gain.log10()
+                kontra_format::math::gain_to_db(s.gain)
             } else {
                 0.0
             };
@@ -1008,13 +1051,7 @@ fn translate_layer(
             continue;
         }
 
-        let envelope = build_group_envelope(
-            meta,
-            class.articulation,
-            attack_time_s,
-            release_time_s,
-            res_release_s,
-        );
+        let envelope = build_group_envelope(meta, class.articulation, env_spec);
         let mut start_rules = Vec::new();
         if let Some(slot) = class.articulation.keyswitch() {
             let ks_note = ks_base + slot.offset();
@@ -1176,7 +1213,7 @@ fn translate_layer(
         let (group_volume_db, trim_muted) = match trims.trim_for(class.articulation) {
             Some(gain) if gain <= 1e-4 => (group_base_db, true),
             Some(gain) if (gain - 1.0).abs() > 1e-4 => (
-                (group_base_db + 20.0 * gain.log10()).clamp(-96.0, 12.0),
+                (group_base_db + kontra_format::math::gain_to_db(gain)).clamp(-96.0, 12.0),
                 false,
             ),
             _ => (group_base_db.clamp(-96.0, 12.0), false),
@@ -1263,18 +1300,20 @@ fn compute_sample_start(
 fn build_group_envelope(
     meta: Option<&GroupRecord>,
     art: Articulation,
-    attack_time_s: Option<f32>,
-    release_time_s: f32,
-    res_release_s: f32,
+    spec: EnvelopeSpec,
 ) -> ir::Envelope {
     let mut env = meta.map_or(ir::Envelope::GATE, group_envelope);
     if matches!(art, Articulation::Resonance) {
-        env.release = res_release_s.max(0.05);
+        env.release = spec.res_release_s.max(0.05);
         return env;
     }
     if art.uses_string_voice_group() {
-        if let Some(atk) = attack_time_s {
+        if let Some(atk) = spec.attack_s {
             env.attack = atk;
+        }
+        if let (Some(dec), Some(sus)) = (spec.decay_s, spec.sustain) {
+            env.decay = dec;
+            env.sustain = sus;
         }
         // Replace `DBConfig.cf`'s choppy 0.05 s release with `M-Release Time` (default 200 ms)
         // on sustaining pitched articulations (keeping Palm Mute crisp).
@@ -1282,19 +1321,17 @@ fn build_group_envelope(
             art,
             Articulation::PalmMute | Articulation::HammerMute | Articulation::PullMute
         ) {
-            env.release = release_time_s.max(env.release);
+            env.release = spec.release_s.max(env.release);
         }
     }
     env
 }
 
 fn group_envelope(rec: &GroupRecord) -> ir::Envelope {
-    let sustain = if rec.sustain_db <= -90.0 {
-        0.0
-    } else if rec.sustain_db >= 0.0 {
+    let sustain = if rec.sustain_db >= 0.0 {
         1.0
     } else {
-        10.0_f32.powf(rec.sustain_db / 20.0).clamp(0.0, 1.0)
+        kontra_format::math::db_to_gain_floor(rec.sustain_db, -90.0).clamp(0.0, 1.0)
     };
     ir::Envelope {
         attack: rec.attack.max(0.0),

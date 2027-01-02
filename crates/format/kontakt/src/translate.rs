@@ -1575,7 +1575,6 @@ fn translate_group(
         &mut out,
         notes,
     )?;
-    split_aftertouch_sources(group, &mut out);
     out.held = held(&v.start_criteria, v.voice_group_index);
     if let Some(record) = &source_record {
         out.held.extend(crate::source_pars::held(record, &v));
@@ -1800,75 +1799,6 @@ fn translate_step_mod_oneshot(
         });
     }
     Some(raw_source)
-}
-
-/// Splits legacy collapsed `ir::Source::Pressure` routes produced for external
-/// modulators into distinct `ir::Source::PolyPressure` (`ModSource::PolyAftertouch`)
-/// and `ir::Source::ChannelPressure` (`ModSource::MonoAftertouch`) sources.
-fn split_aftertouch_sources(group: &Group, out: &mut ir::Group) {
-    use ni_file::kontakt::objects::{ExternalModArray32, ModSource};
-    let Some(chunk) = group.0.find_first(0x3c) else {
-        return;
-    };
-    let Ok(list) = ExternalModArray32::try_from(chunk) else {
-        return;
-    };
-    let Ok(slots) = list.slots() else {
-        return;
-    };
-    let mut slot_map: Vec<(u16, ir::Source)> = Vec::new();
-    for (ext_idx, raw) in slots {
-        let Ok(p) = raw.params() else {
-            continue;
-        };
-        let replacement = match p.source {
-            ModSource::PolyAftertouch => ir::Source::PolyPressure,
-            ModSource::MonoAftertouch => ir::Source::ChannelPressure,
-            _ => continue,
-        };
-        let n = ext_idx.saturating_add(usize::from(laws::EXTERNAL_MOD_BASE));
-        if let Ok(slot) = u16::try_from(n) {
-            slot_map.push((slot, replacement));
-        }
-    }
-    if slot_map.is_empty() {
-        return;
-    }
-    let rewrite = |src: &mut ir::Source, to: ir::Source| {
-        if *src == ir::Source::Pressure {
-            *src = to;
-        }
-    };
-    for m in &mut out.mods {
-        let Some(&(_, to)) = slot_map.iter().find(|&&(s, _)| s == m.slot) else {
-            continue;
-        };
-        rewrite(&mut m.route.source, to);
-        if let ir::Source::Shaped(idx) = m.route.source
-            && let Some(sh) = out.shapers.get_mut(usize::from(idx))
-        {
-            rewrite(&mut sh.source, to);
-            if let ir::Source::Blend(b_idx) = sh.source
-                && let Some(b) = out.blends.get_mut(usize::from(b_idx))
-            {
-                for term in &mut b.terms {
-                    rewrite(&mut term.input.source, to);
-                    for f in &mut term.factors {
-                        rewrite(&mut f.input.source, to);
-                    }
-                }
-            }
-        } else if let ir::Source::Blend(b_idx) = m.route.source
-            && let Some(b) = out.blends.get_mut(usize::from(b_idx))
-        {
-            for term in &mut b.terms {
-                rewrite(&mut term.input.source, to);
-                for f in &mut term.factors {
-                    rewrite(&mut f.input.source, to);
-                }
-            }
-        }
-    }
 }
 
 /// What a script reads of a group's start criteria and voice group

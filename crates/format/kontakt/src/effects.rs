@@ -70,7 +70,7 @@ const fn model(
 }
 
 use Map::Read;
-use kontra_kontakt_effects::module::{KNOBS, MixMode, Module};
+use kontra_kontakt_effects::module::{KNOBS, MixMode, Module, bool_f, f32_le, flag_at, i32_le};
 
 /// Builds Stereo Modeller (`0x1f`) as `EffectKind::Stereo` when pseudo is off,
 /// or as a zero-feedback Haas delay (`10 * width^3` ms on the right channel)
@@ -223,12 +223,32 @@ static COMPRESSOR_EFFECT_MODEL: FnEffectModel = FnEffectModel {
         let &[mode, link, t, r, a, rel] = params else {
             return None;
         };
+        let (live_t, live_r, live_a, live_rel) = match &current.kind {
+            ir::EffectKind::Compressor(c) => {
+                const PRO_RBJ_STEP_SCALE: f32 = 2.025 / std::f32::consts::TAU;
+                let live_t = c.threshold_db / crate::laws::KONTAKT_DB;
+                let live_r = (1.0 / c.ratio.max(1.0)).clamp(0.0, 1.0);
+                let (live_a, live_rel) = match c.detector {
+                    ir::Detector::Trigger => {
+                        (c.attack_ms * 1.6f32.ln(), c.release_ms * 3.0f32.ln())
+                    }
+                    ir::Detector::Enhanced => (c.attack_ms, c.release_ms),
+                    ir::Detector::Input => (
+                        c.attack_ms / PRO_RBJ_STEP_SCALE,
+                        c.release_ms * std::f32::consts::LN_2,
+                    ),
+                    _ => (a, rel),
+                };
+                (live_t, live_r, live_a, live_rel)
+            }
+            _ => (t, r, a, rel),
+        };
         let kind = ir::EffectKind::Compressor(crate::laws::compressor(
             mode.round() as i32,
-            t,
-            r,
-            a,
-            rel,
+            live_t,
+            live_r,
+            live_a,
+            live_rel,
             link >= 0.5,
         ));
         Some(ir::Effect { kind, ..*current })
@@ -279,19 +299,18 @@ const ID_EQ1: ir::ModelId = ir::ModelId(ir::ModelId::KONTAKT_BASE + 66);
 const ID_EQ2: ir::ModelId = ir::ModelId(ir::ModelId::KONTAKT_BASE + 67);
 const ID_FORMANT1: ir::ModelId = ir::ModelId(ir::ModelId::KONTAKT_BASE + 68);
 const ID_FORMANT2: ir::ModelId = ir::ModelId(ir::ModelId::KONTAKT_BASE + 69);
+const ID_EQ3: ir::ModelId = ir::ModelId(ir::ModelId::KONTAKT_BASE + 70);
 
-const EQ1_KNOBS: [ir::SlotKnob; 3] = [
-    ir::SlotKnob::BandHz(0),
-    ir::SlotKnob::BandWidth(0),
-    ir::SlotKnob::BandGain(0),
-];
-const EQ2_KNOBS: [ir::SlotKnob; 6] = [
+const EQ3_KNOBS: [ir::SlotKnob; 9] = [
     ir::SlotKnob::BandHz(0),
     ir::SlotKnob::BandWidth(0),
     ir::SlotKnob::BandGain(0),
     ir::SlotKnob::BandHz(1),
     ir::SlotKnob::BandWidth(1),
     ir::SlotKnob::BandGain(1),
+    ir::SlotKnob::BandHz(2),
+    ir::SlotKnob::BandWidth(2),
+    ir::SlotKnob::BandGain(2),
 ];
 const FORMANT_KNOBS: [ir::SlotKnob; 2] = [ir::SlotKnob::Cutoff, ir::SlotKnob::Resonance];
 
@@ -352,6 +371,16 @@ static EQ2_EFFECT_MODEL: FnEffectModel = FnEffectModel {
     },
 };
 
+static EQ3_EFFECT_MODEL: FnEffectModel = FnEffectModel {
+    build_fn: |p| build_eq_bands(p, 3),
+    effect_fn: |p, current| {
+        Some(ir::Effect {
+            kind: build_eq_bands(p, 3)?,
+            ..*current
+        })
+    },
+};
+
 static FORMANT_EFFECT_MODEL: FnEffectModel = FnEffectModel {
     build_fn: build_formant,
     effect_fn: |params, current| {
@@ -381,11 +410,11 @@ static FORMANT_EFFECT_MODEL: FnEffectModel = FnEffectModel {
     },
 };
 
-/// 1-Band or 2-Band EQ (`22` / `23`) live [`ir::KnobModel`]: saved physical
-/// `[hz, octaves, db]` bands converted to normalized `0..=1` knob positions.
+/// 1-Band, 2-Band, or 3-Band EQ (`22` / `23` / `24`) live [`ir::KnobModel`]:
+/// saved physical `[hz, octaves, db]` bands converted to normalized `0..=1` knob positions.
 pub(crate) fn eq_init_model(saved: &[[f32; 3]]) -> ir::KnobModel {
-    let n = saved.len().min(2);
-    let mut norm = Vec::with_capacity(n * 3);
+    let n = saved.len().min(3);
+    let mut norm = Vec::with_capacity(n.max(1) * 3);
     for &[hz, octaves, db] in saved.iter().take(n) {
         norm.push(crate::script_knobs::EQ_SAVED[0].invert(hz).clamp(0.0, 1.0));
         norm.push(
@@ -395,23 +424,19 @@ pub(crate) fn eq_init_model(saved: &[[f32; 3]]) -> ir::KnobModel {
         );
         norm.push(crate::script_knobs::EQ_SAVED[2].invert(db).clamp(0.0, 1.0));
     }
-    if n <= 1 {
-        if norm.is_empty() {
-            norm.extend([0.5, 0.5, 0.5]);
-        }
-        ir::register_model(ID_EQ1, &EQ1_EFFECT_MODEL);
-        ir::KnobModel {
-            id: ID_EQ1,
-            knobs: EQ1_KNOBS.into(),
-            saved: norm.into(),
-        }
-    } else {
-        ir::register_model(ID_EQ2, &EQ2_EFFECT_MODEL);
-        ir::KnobModel {
-            id: ID_EQ2,
-            knobs: EQ2_KNOBS.into(),
-            saved: norm.into(),
-        }
+    if norm.is_empty() {
+        norm.extend([0.5, 0.5, 0.5]);
+    }
+    let (id, model_ref, knob_len): (ir::ModelId, &'static dyn ir::EffectModel, usize) = match n {
+        0 | 1 => (ID_EQ1, &EQ1_EFFECT_MODEL, 3),
+        2 => (ID_EQ2, &EQ2_EFFECT_MODEL, 6),
+        _ => (ID_EQ3, &EQ3_EFFECT_MODEL, 9),
+    };
+    ir::register_model(id, model_ref);
+    ir::KnobModel {
+        id,
+        knobs: EQ3_KNOBS.split_at(knob_len).0.into(),
+        saved: norm.into(),
     }
 }
 
@@ -1009,10 +1034,7 @@ fn slot_effect_inner(
     let object = StructuredObject::try_from(effect).ok()?;
     let public = object.public_data;
     *held = crate::held::saved(effect.id, object.version, &public);
-    let kind_id = public
-        .get(..4)
-        .and_then(|b| b.try_into().ok())
-        .map(i32::from_le_bytes);
+    let kind_id = i32_le(&public, 0);
     let parallel = is_parallel(effect.id, object.version);
     let mut slot = Slot {
         id: effect.id,
@@ -1130,7 +1152,7 @@ fn gainer_model(s: &mut Slot) -> Option<ir::KnobModel> {
 
 fn inverter_model(s: &mut Slot) -> Option<ir::KnobModel> {
     let (phase, swap) = s.byte(0).zip(s.byte(1))?;
-    Some(INVERTER_MODULE.knob_model(&[f32::from(u8::from(phase)), f32::from(u8::from(swap))]))
+    Some(INVERTER_MODULE.knob_model(&[bool_f(phase), bool_f(swap)]))
 }
 
 fn convolution_model(s: &mut Slot) -> Option<ir::KnobModel> {
@@ -1144,16 +1166,12 @@ fn filter_model(s: &mut Slot) -> Option<ir::KnobModel> {
     let kind = s.kind_id?;
     s.built = eq(s.public, kind, s.at, s.knobs).or_else(|| filter(s.public, kind, s.at, s.knobs));
     s.built.as_ref()?;
-    if matches!(kind, 22 | 23) {
+    if matches!(kind, 22..=24) {
         let count = usize::try_from(kind - 21).ok()?;
         let tail = s.public.get(s.public.len().checked_sub(count * 12)?..)?;
         let mut bands = Vec::with_capacity(count);
         for raw in tail.as_chunks::<12>().0 {
-            let f = |n: usize| {
-                let bytes = raw.get(n..n + 4)?.try_into().ok()?;
-                Some(f32::from_le_bytes(bytes)).filter(|v| v.is_finite())
-            };
-            bands.push([f(0)?, f(4)?, f(8)?]);
+            bands.push([f32_le(raw, 0)?, f32_le(raw, 4)?, f32_le(raw, 8)?]);
         }
         return Some(eq_init_model(&bands));
     }
@@ -1176,10 +1194,7 @@ fn filter_model(s: &mut Slot) -> Option<ir::KnobModel> {
             break;
         }
     }
-    let f = |n: usize| {
-        let bytes = rest.get(n..n + 4)?.try_into().ok()?;
-        Some(f32::from_le_bytes(bytes)).filter(|v| v.is_finite())
-    };
+    let f = |n: usize| f32_le(rest, n);
     let (lp, hp, res, gain) = if kind == 120 {
         (f(0).unwrap_or(1.0), f(4).unwrap_or(0.0), 0.0, 0.0)
     } else if kind == 130 {
@@ -1245,7 +1260,7 @@ pub(crate) fn stereo_init_model(width: f32, pan: f32, pseudo: bool) -> ir::KnobM
     ir::KnobModel {
         id: ID_STEREO,
         knobs: STEREO_MODULE.knobs.into(),
-        saved: vec![f32::from(u8::from(pseudo)), width, pan].into(),
+        saved: vec![bool_f(pseudo), width, pan].into(),
     }
 }
 
@@ -1265,7 +1280,7 @@ pub(crate) fn transparent_limiter_init_model(
 
 /// Inverter (`0x1a`) as an [`ir::KnobModel`]: `phase_invert`, `lr_swap`.
 pub(crate) fn inverter_init_model(phase: bool, swap: bool) -> ir::KnobModel {
-    INVERTER_MODULE.knob_model(&[f32::from(u8::from(phase)), f32::from(u8::from(swap))])
+    INVERTER_MODULE.knob_model(&[bool_f(phase), bool_f(swap)])
 }
 
 /// Gainer (`0x13`) as an [`ir::KnobModel`]: linear gain.
@@ -1304,7 +1319,7 @@ pub(crate) fn transient_init_model(
     ir::KnobModel {
         id: ID_TRANSIENT,
         knobs: TRANSIENT_MODULE.knobs.into(),
-        saved: vec![f32::from(u8::from(clip)), attack, sustain, gain].into(),
+        saved: vec![bool_f(clip), attack, sustain, gain].into(),
     }
 }
 
@@ -1312,7 +1327,7 @@ pub(crate) fn transient_init_model(
 /// runs a right-channel Haas decorrelation delay of `10 * width^3` ms).
 fn stereo_model(s: &mut Slot) -> Option<ir::KnobModel> {
     let (spread, pan) = s.f32_at(0).zip(s.f32_at(4))?;
-    let pseudo = f32::from(u8::from(s.byte(8).unwrap_or(false)));
+    let pseudo = bool_f(s.byte(8).unwrap_or(false));
     let width = (spread.clamp(-1.0, 1.0) + 1.0) * 0.5;
     ir::register_model(ID_STEREO, &STEREO_EFFECT_MODEL);
     Some(ir::KnobModel {
@@ -1342,7 +1357,7 @@ fn compressor_model(s: &mut Slot) -> Option<ir::KnobModel> {
     Some(ir::KnobModel {
         id: ID_COMPRESSOR,
         knobs: COMPRESSOR_MODULE.knobs.into(),
-        saved: vec![mode as f32, f32::from(u8::from(link)), t, r, a, rel].into(),
+        saved: vec![mode as f32, bool_f(link), t, r, a, rel].into(),
     })
 }
 
@@ -1454,7 +1469,7 @@ fn transient_model(s: &mut Slot) -> Option<ir::KnobModel> {
     Some(ir::KnobModel {
         id: ID_TRANSIENT,
         knobs: TRANSIENT_MODULE.knobs.into(),
-        saved: vec![f32::from(u8::from(clip)), a, sus, g].into(),
+        saved: vec![bool_f(clip), a, sus, g].into(),
     })
 }
 
@@ -1537,11 +1552,7 @@ fn eq(
     let mut bands = [ir::Bell::FLAT; 4];
     let mut saved = Vec::new();
     for (index, (band, raw)) in bands.iter_mut().zip(tail.as_chunks::<12>().0).enumerate() {
-        let f = |n: usize| {
-            let bytes = raw.get(n..n + 4)?.try_into().ok()?;
-            Some(f32::from_le_bytes(bytes)).filter(|v| v.is_finite())
-        };
-        let values = [f(0)?, f(4)?, f(8)?];
+        let values = [f32_le(raw, 0)?, f32_le(raw, 4)?, f32_le(raw, 8)?];
         let [hz, octaves, db] = values;
         let result = crate::laws::eq_band(hz, octaves, db);
         kontra_law::record(|| kontra_law::Application {
@@ -1567,11 +1578,8 @@ fn solid_eq(
     at: &str,
     _notes: &mut Notes,
 ) -> Option<ir::KnobModel> {
-    let f = |n: usize| {
-        let bytes = public.get(n..n + 4)?.try_into().ok()?;
-        Some(f32::from_le_bytes(bytes)).filter(|v| v.is_finite())
-    };
-    let flag = |n: usize| public.get(n).map(|&b| b != 0);
+    let f = |n: usize| f32_le(public, n);
+    let flag = |n: usize| flag_at(public, n);
     let bell = |on: bool, shelf| if on { ir::Shape::Peak } else { shelf };
     let saved = [0, 4, 9, 13, 17, 21, 25, 29, 33, 37].map(f);
     let [lg, lh, mg, mh, mq, hg, hh, hq, fg, fh] = saved;
@@ -1622,10 +1630,7 @@ fn filter(
             break;
         }
     }
-    let f = |n: usize| {
-        let bytes = rest.get(n..n + 4)?.try_into().ok()?;
-        Some(f32::from_le_bytes(bytes)).filter(|v| v.is_finite())
-    };
+    let f = |n: usize| f32_le(rest, n);
     // Formant I and II: talk, sharp, size (v2 sampler-kontakt
     // effects/filter.rs, its response checked against Kontakt within 0.1 dB).
     if let 90 | 91 = kind {
@@ -1669,10 +1674,7 @@ fn filter(
         if rest.len() >= 24 {
             let fm = f(16).unwrap_or(0.0).clamp(0.0, 1.0);
             let fb = f(20).unwrap_or(0.0).clamp(0.0, 1.0);
-            let fb_type = rest
-                .get(24..28)
-                .and_then(|b| b.try_into().ok())
-                .map(i32::from_le_bytes)
+            let fb_type = i32_le(rest, 24)
                 .map_or(if fb > 0.0 { 1.0 } else { 0.0 }, |t| (t.clamp(0, 2)) as f32);
             monark_extras = Some((fm, fb_type, fb));
             (f(12)?, f(4)?, f(8)?)
@@ -1721,12 +1723,12 @@ fn filter(
 /// Send Levels: a counted list of send levels, then one of outputs (v2
 /// sampler-kontakt effects/mod.rs reader 0x17).
 fn sends(public: &[u8]) -> Option<ir::EffectKind> {
-    let count = usize::try_from(u32::from_le_bytes(public.get(..4)?.try_into().ok()?)).ok()?;
+    let count = usize::try_from(i32_le(public, 0)?).ok()?;
     let mut levels = [0.0; 8];
     for (n, level) in levels.iter_mut().enumerate().take(count) {
         let at = 4 + n * 4;
-        let value = f32::from_le_bytes(public.get(at..at + 4)?.try_into().ok()?);
-        *level = if value.is_finite() { value } else { 0.0 };
+        let _ = public.get(at..at + 4)?;
+        *level = f32_le(public, at).unwrap_or(0.0);
     }
     Some(ir::EffectKind::Sends(levels))
 }
@@ -3832,5 +3834,53 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compressor_effect_model_preserves_live_threshold_ratio_attack_and_release() {
+        let km = compressor_init_model(-18.0, 0.25, 10.0, 100.0);
+        // Simulate live KSP updates to threshold, ratio, attack, release while in mode 0 (Trigger).
+        let live_comp = crate::laws::compressor(0, -30.0, 0.125, 25.0, 250.0, true);
+        let current = ir::Effect {
+            kind: ir::EffectKind::Compressor(live_comp),
+            bypass: false,
+            output: 1.0,
+            dry: 0.0,
+        };
+        // Now switch mode from 0 -> 1 (Enhanced) and link true -> false via the KnobModel.
+        let mut params = km.saved.to_vec();
+        params[0] = 1.0;
+        params[1] = 0.0;
+        let updated = ir::eval_model_effect(km.id, &params, &current).unwrap();
+        let ir::EffectKind::Compressor(c) = updated.kind else {
+            panic!("expected Compressor");
+        };
+        let expected = crate::laws::compressor(1, -30.0, 0.125, 25.0, 250.0, false);
+        assert_eq!(c.detector, ir::Detector::Enhanced);
+        assert!(!c.link);
+        assert!((c.threshold_db - expected.threshold_db).abs() < 1e-4);
+        assert!((c.ratio - expected.ratio).abs() < 1e-3);
+        assert!((c.attack_ms - expected.attack_ms).abs() < 1e-3);
+        assert!((c.release_ms - expected.release_ms).abs() < 1e-3);
+    }
+
+    #[test]
+    fn eq3_filter_model_uses_id_eq3_and_rebuilds_all_three_bands() {
+        let saved = [[120.0, 1.0, 3.0], [1000.0, 1.5, -4.5], [8000.0, 0.8, 2.5]];
+        let km = eq_init_model(&saved);
+        assert_eq!(km.id, ID_EQ3);
+        assert_eq!(km.knobs.len(), 9);
+        assert_eq!(km.saved.len(), 9);
+        let built = ir::eval_model(km.id, &km.saved).unwrap();
+        let ir::EffectKind::Eq(bands) = built else {
+            panic!("expected Eq");
+        };
+        for (idx, &[hz, octaves, db]) in saved.iter().enumerate() {
+            let expected = crate::laws::eq_band(hz, octaves, db).unwrap();
+            assert!((bands[idx].hz - expected.hz).abs() < 1.0);
+            assert!((bands[idx].q - expected.q).abs() < 1e-3);
+            assert!((bands[idx].gain_db - expected.gain_db).abs() < 1e-2);
+        }
+        assert_eq!(bands[3], ir::Bell::FLAT);
     }
 }

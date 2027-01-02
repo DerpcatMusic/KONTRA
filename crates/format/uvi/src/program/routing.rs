@@ -282,7 +282,7 @@ impl<L: Library> Translator<'_, '_, L> {
                 if node.has_tag_name("GateReverb") {
                     self.out.inserts.push(Some(models::gate_reverb_gate_effect(
                         num(node, "GateTime", 0.3)? as f32,
-                        f32::from(u8::from(flag(node, "SyncToHost"))),
+                        kontra_format::math::bool_to_f32(flag(node, "SyncToHost")),
                         flag(node, "Bypass"),
                     )));
                 }
@@ -492,7 +492,7 @@ impl<L: Library> Translator<'_, '_, L> {
                 .then(|| {
                     Ok::<_, String>(models::gate_reverb_gate_effect(
                         num(node, "GateTime", 0.3)? as f32,
-                        f32::from(u8::from(flag(node, "SyncToHost"))),
+                        kontra_format::math::bool_to_f32(flag(node, "SyncToHost")),
                         bypass,
                     ))
                 })
@@ -718,7 +718,7 @@ impl<L: Library> Translator<'_, '_, L> {
     fn routed_gate_reverb(&mut self, node: Node, at: usize, force_bypass: bool) -> Result<usize, String> {
         let bypass = force_bypass || flag(node, "Bypass");
         let mix = (num(node, "Mix", 0.4)? as f32).clamp(0.0, 1.0);
-        let (gate_time, sync) = (num(node, "GateTime", 0.3)? as f32, f32::from(u8::from(flag(node, "SyncToHost"))));
+        let (gate_time, sync) = (num(node, "GateTime", 0.3)? as f32, kontra_format::math::bool_to_f32(flag(node, "SyncToHost")));
         let Some(mut rev) = models::UviModule::load(node, &mut self.notes)? else { return Ok(at) };
         rev.bypass = bypass;
         let (target, next) = if mix < 1.0 - 1e-6 { rev.output = mix; rev.dry = 0.0; self.split_wet_dry_bus(node, at, 1.0 - mix) } else { (at, at) };

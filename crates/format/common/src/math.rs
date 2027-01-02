@@ -64,6 +64,25 @@ pub fn cents_to_semitones(cents: f32) -> f32 {
     cents / 100.0
 }
 
+/// Converts decibels to linear gain, returning `0.0` at or below `floor_db`
+/// or for non-finite inputs.
+#[must_use]
+#[inline]
+pub fn db_to_gain_floor(db: f32, floor_db: f32) -> f32 {
+    if !db.is_finite() || db <= floor_db {
+        0.0
+    } else {
+        db_to_gain(db)
+    }
+}
+
+/// Converts a boolean switch to `1.0` / `0.0`.
+#[must_use]
+#[inline]
+pub const fn bool_to_f32(b: bool) -> f32 {
+    if b { 1.0 } else { 0.0 }
+}
+
 /// Clamps a signed integer into the valid MIDI range `0..=127`.
 #[must_use]
 pub fn clamp_midi(v: i32) -> u8 {
@@ -111,6 +130,12 @@ mod tests {
         assert!(gain_to_db(0.0).is_infinite() && gain_to_db(0.0).is_sign_negative());
         assert!(gain_to_db(-1.0).is_infinite());
         assert_eq!(db_to_gain(f32::NEG_INFINITY), 0.0);
+        assert_eq!(db_to_gain_floor(-40.0, -40.0), 0.0);
+        assert_eq!(db_to_gain_floor(-45.0, -40.0), 0.0);
+        assert_eq!(db_to_gain_floor(f32::NAN, -40.0), 0.0);
+        assert!((db_to_gain_floor(0.0, -40.0) - 1.0).abs() < 1e-6);
+        assert_eq!(bool_to_f32(false), 0.0);
+        assert_eq!(bool_to_f32(true), 1.0);
     }
 
     #[test]

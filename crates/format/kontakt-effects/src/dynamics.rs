@@ -100,26 +100,25 @@ pub fn feedback_model(public: &[u8]) -> Option<ir::KnobModel> {
         p3,
         p4,
         p5,
-        f32::from(u8::from(link)),
-        f32::from(u8::from(hq)),
+        crate::module::bool_f(link),
+        crate::module::bool_f(hq),
     ]))
 }
 
 /// The Feedback Compressor's KSP names, each a knob of [`feedback_model`].
 pub fn feedback_rows() -> [(&'static str, ir::KnobTarget, ir::Law); 8] {
+    use crate::module::{RAW_LAW, UNIT_LAW};
     use ir::KnobTarget::Slot;
     use ir::SlotKnob::{Attack, Input, Knob, Makeup, Mix, Ratio, Release};
-    let unit = || ir::Law::Linear { lo: 0.0, hi: 1.0 };
-    let raw = || ir::Law::Linear { lo: 0.0, hi: 1e6 };
     [
-        ("$ENGINE_PAR_FCOMP_INPUT", Slot(Input), unit()),
-        ("$ENGINE_PAR_FCOMP_MAKEUP", Slot(Makeup), unit()),
-        ("$ENGINE_PAR_FCOMP_ATTACK", Slot(Attack), unit()),
-        ("$ENGINE_PAR_FCOMP_RELEASE", Slot(Release), unit()),
-        ("$ENGINE_PAR_FCOMP_RATIO", Slot(Ratio), unit()),
-        ("$ENGINE_PAR_FCOMP_MIX", Slot(Mix), unit()),
-        ("$ENGINE_PAR_FCOMP_LINK", Slot(Knob(6)), raw()),
-        ("$ENGINE_PAR_FCOMP_HQ_MODE", Slot(Knob(7)), raw()),
+        ("$ENGINE_PAR_FCOMP_INPUT", Slot(Input), UNIT_LAW),
+        ("$ENGINE_PAR_FCOMP_MAKEUP", Slot(Makeup), UNIT_LAW),
+        ("$ENGINE_PAR_FCOMP_ATTACK", Slot(Attack), UNIT_LAW),
+        ("$ENGINE_PAR_FCOMP_RELEASE", Slot(Release), UNIT_LAW),
+        ("$ENGINE_PAR_FCOMP_RATIO", Slot(Ratio), UNIT_LAW),
+        ("$ENGINE_PAR_FCOMP_MIX", Slot(Mix), UNIT_LAW),
+        ("$ENGINE_PAR_FCOMP_LINK", Slot(Knob(6)), RAW_LAW),
+        ("$ENGINE_PAR_FCOMP_HQ_MODE", Slot(Knob(7)), RAW_LAW),
     ]
 }
 

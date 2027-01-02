@@ -1208,18 +1208,21 @@ pub fn effect(slot: &EffectSlot) -> Option<(ir::Effect, Option<String>)> {
         (Class::Chorus, _) => chorus(id, &val),
         (Class::Flanger, _) => {
             let rate = if id == 37 && val(5) >= 0.5 {
-                let beats = ladder_pick(&SYNC_LFO_19, val(4));
-                let hz = (2.0 / beats).clamp(0.1, 10.0);
-                ((hz / 0.1).ln() / 100.0f32.ln()).clamp(0.0, 1.0)
+                ir::Rate::Beats(ladder_pick(&SYNC_LFO_19, val(4)))
             } else {
-                ((val(0) / 0.1).ln() / 100.0f32.ln()).clamp(0.0, 1.0)
+                ir::Rate::Hz(val(0).clamp(0.05, 20.0))
             };
             let depth = (val(1) / 100.0).clamp(0.0, 1.0);
-            let color = (val(2) / 100.0).clamp(0.0, 1.0);
+            let color_ms = (val(2) / 100.0).clamp(0.0, 1.0) * 5.0;
             let intensity = (val(3) / 100.0).clamp(0.0, 1.0);
-            let kind = delays::FLANGER
-                .build_kind(&[depth, intensity, rate, 0.5, color, 0.0])
-                .unwrap_or(ir::EffectKind::OtherWet);
+            let kind =
+                match delays::FLANGER.build_kind(&[depth, intensity, 1.0, 0.5, color_ms, 0.0]) {
+                    Some(ir::EffectKind::Delay(mut d)) => {
+                        d.rate = rate;
+                        ir::EffectKind::Delay(d)
+                    }
+                    other => other.unwrap_or(ir::EffectKind::OtherWet),
+                };
             let out = db_to_gain(val(6));
             (kind, 0.5 * out, out)
         }
@@ -1273,10 +1276,32 @@ fn placeholder(kind: ir::EffectKind, slot: &EffectSlot) -> ir::Effect {
 
 /// Converts decibels to linear gain, muting at or below -144 dB.
 fn db_to_gain(db: f32) -> f32 {
-    if db <= -144.0 {
-        0.0
-    } else {
-        10f32.powf(db / 20.0)
+    kontra_format::math::db_to_gain_floor(db, -144.0)
+}
+
+/// Builds a unity-input stereo delay line so 0% feedback produces an audible
+/// single slapback echo and L/R channels stay balanced.
+fn stereo_delay(time: ir::DelayTime, feedback: f32, damping_hz: f32) -> ir::Delay {
+    let fb = feedback.clamp(0.0, 0.98);
+    ir::Delay {
+        time,
+        depth_ms: 0.0,
+        second_head: false,
+        input: ir::IDENTITY,
+        feedback: [[fb, 0.0], [0.0, fb]],
+        output: ir::IDENTITY,
+        damping_hz,
+        low_cut_hz: 0.0,
+        steep_low_cut: false,
+        body: std::borrow::Cow::Borrowed(&[]),
+        triangle_s: None,
+        shape: std::borrow::Cow::Borrowed(&[]),
+        noise: [0.0; 2],
+        high_shelf: None,
+        spread_ms: 0.0,
+        rate: ir::Rate::Hz(0.0),
+        phase: 0.0,
+        direct: 0.0,
     }
 }
 
@@ -2157,11 +2182,10 @@ fn delay(id: u32, val: &dyn Fn(u32) -> f32) -> (ir::EffectKind, f32, f32) {
                 });
                 (kind, wet * lvl, dry * lvl)
             } else {
-                let ms = val(2) * 1000.0;
-                let damp = ((val(7) + 9.0) / 9.0).clamp(0.0, 1.0) * 0.8 + 0.1;
-                let mut d = delays::delay(ms, fb_l, 0.5, 1.0 - damp, 0.0);
-                d.time = time_l;
-                // Bass (-9..9) controls low cut: lower Bass raises low_cut_hz.
+                // Treble (-9..0 dB) controls HF damping; Bass (-9..9) controls low cut.
+                let treble_norm = ((val(7) + 9.0) / 9.0).clamp(0.0, 1.0);
+                let damping_hz = 1200.0 * (18_000.0f32 / 1200.0).powf(treble_norm);
+                let mut d = stereo_delay(time_l, fb_l, damping_hz);
                 let bass_norm = ((val(6) + 9.0) / 18.0).clamp(0.0, 1.0);
                 d.low_cut_hz = 400.0 * (1.0 - bass_norm) + 20.0;
                 (ir::EffectKind::Delay(d), wet * lvl, dry * lvl)
@@ -2171,8 +2195,7 @@ fn delay(id: u32, val: &dyn Fn(u32) -> f32) -> (ir::EffectKind, f32, f32) {
         26 => {
             let ms = val(0) * 1000.0;
             let fb = (val(1) / 100.0).clamp(0.0, 0.98);
-            let mut d = delays::delay(ms, fb, 0.5, 0.3, 0.0);
-            d.damping_hz = val(3).clamp(400.0, 18_000.0);
+            let mut d = stereo_delay(ir::DelayTime::Ms(ms), fb, val(3).clamp(400.0, 18_000.0));
             d.depth_ms = val(4) * 3.0;
             d.rate = if val(7) >= 0.5 {
                 ir::Rate::Beats(ladder_pick(&SYNC_DELAY_16, val(6)))
@@ -2185,12 +2208,13 @@ fn delay(id: u32, val: &dyn Fn(u32) -> f32) -> (ir::EffectKind, f32, f32) {
         }
         // 39: Tape Delay (Time/Sync, Repeat %, Spread, Wow/Flutter, Dist, Mix %, Level)
         _ => {
-            let ms = val(0) * 1000.0;
+            let time = if val(10) >= 0.5 {
+                ir::DelayTime::Beats(ladder_pick(&SYNC_DELAY_16, val(9)))
+            } else {
+                ir::DelayTime::Ms(val(0) * 1000.0)
+            };
             let fb = (val(1) / 100.0).clamp(0.0, 0.98);
-            let mut d = delays::delay(ms, fb, 0.5, 0.35, 0.0);
-            if val(10) >= 0.5 {
-                d.time = ir::DelayTime::Beats(ladder_pick(&SYNC_DELAY_16, val(9)));
-            }
+            let mut d = stereo_delay(time, fb, 6_000.0);
             d.spread_ms = val(2) * 1000.0;
             let wow = (val(3) / 100.0).clamp(0.0, 1.0);
             if wow > 0.0 {
@@ -2212,7 +2236,7 @@ fn chorus(id: u32, val: &dyn Fn(u32) -> f32) -> (ir::EffectKind, f32, f32) {
             let mix = (val(1) / 100.0).clamp(0.0, 1.0);
             (
                 (val(0) / 100.0).clamp(0.0, 1.0),
-                0.35,
+                ir::Rate::Hz(0.6),
                 0.5,
                 mix * lvl,
                 (1.0 - mix) * lvl,
@@ -2220,13 +2244,11 @@ fn chorus(id: u32, val: &dyn Fn(u32) -> f32) -> (ir::EffectKind, f32, f32) {
         }
         // 35: Chorus (LFO Speed 0.4..4 Hz, Depth %, Amount %, Stereo %, Synced Speed, Sync)
         35 => {
-            let hz = if val(5) >= 0.5 {
-                let beats = ladder_pick(&SYNC_LFO_19, val(4));
-                (2.0 / beats).clamp(0.4, 4.0)
+            let rate = if val(5) >= 0.5 {
+                ir::Rate::Beats(ladder_pick(&SYNC_LFO_19, val(4)))
             } else {
-                val(0)
+                ir::Rate::Hz(val(0).clamp(0.1, 8.0))
             };
-            let rate = ((hz / 0.4).ln() / 10.0f32.ln()).clamp(0.0, 1.0);
             let mix = (val(2) / 100.0).clamp(0.0, 1.0);
             let width = (val(3) / 100.0).clamp(0.0, 1.0);
             (
@@ -2239,13 +2261,11 @@ fn chorus(id: u32, val: &dyn Fn(u32) -> f32) -> (ir::EffectKind, f32, f32) {
         }
         // 36: Vibrato (LFO Speed 0.9..20 Hz, Depth %, Level %, Synced Speed, Sync)
         36 => {
-            let hz = if val(4) >= 0.5 {
-                let beats = ladder_pick(&SYNC_LFO_19, val(3));
-                (2.0 / beats).clamp(0.9, 20.0)
+            let rate = if val(4) >= 0.5 {
+                ir::Rate::Beats(ladder_pick(&SYNC_DELAY_16, val(3)))
             } else {
-                val(0)
+                ir::Rate::Hz(val(0).clamp(0.1, 20.0))
             };
-            let rate = ((hz / 0.9).ln() / (20.0f32 / 0.9).ln()).clamp(0.0, 1.0);
             let lvl = (val(2) / 100.0).clamp(0.0, 1.0);
             ((val(1) / 100.0).clamp(0.0, 1.0), rate, 0.5, lvl, 0.0)
         }
@@ -2253,15 +2273,25 @@ fn chorus(id: u32, val: &dyn Fn(u32) -> f32) -> (ir::EffectKind, f32, f32) {
         _ => {
             let active = (0..4u32).filter(|&i| val(i) >= 0.5).count() as f32;
             if active == 0.0 {
-                (0.0, 0.25, 0.5, 0.0, 1.0)
+                (0.0, ir::Rate::Hz(0.25), 0.5, 0.0, 1.0)
             } else {
-                ((active / 4.0).clamp(0.25, 1.0), 0.25, 0.85, 0.5, 1.0)
+                (
+                    (active / 4.0).clamp(0.25, 1.0),
+                    ir::Rate::Hz(0.45),
+                    0.85,
+                    0.5,
+                    1.0,
+                )
             }
         }
     };
-    let kind = delays::CHORUS
-        .build_kind(&[depth, rate, width, 0.0])
-        .unwrap_or(ir::EffectKind::OtherWet);
+    let kind = match delays::CHORUS.build_kind(&[depth, 1.0, width, 0.0]) {
+        Some(ir::EffectKind::Delay(mut d)) => {
+            d.rate = rate;
+            ir::EffectKind::Delay(d)
+        }
+        other => other.unwrap_or(ir::EffectKind::OtherWet),
+    };
     (kind, wet, dry)
 }
 
@@ -3230,5 +3260,75 @@ mod tests {
                 .filter_map(|(_, n)| n.as_ref())
                 .any(|n| n.contains("Comp 670"))
         );
+    }
+
+    #[test]
+    fn delays_preserve_slapback_at_zero_repeat_and_balanced_stereo() {
+        // 1981 Classic Echo (31), Filter Delay (26), Tape Delay (39) with 0% repeat must still have
+        // unity stereo input (`ir::IDENTITY`) so a single slapback echo is audible and L == R.
+        for (id, params) in [
+            (31u32, &[(3u32, 0.0f64), (5, 0.0)][..]),
+            (26, &[(1, 0.0)][..]),
+            (39, &[(1, 0.0)][..]),
+        ] {
+            let (fx, _) = effect(&slot(id, params)).unwrap();
+            let ir::EffectKind::Delay(d) = fx.kind else {
+                panic!("expected Delay for id {id}");
+            };
+            assert_eq!(d.input, ir::IDENTITY, "id {id} must not mute at 0% repeat");
+            assert_eq!(d.feedback, [[0.0, 0.0], [0.0, 0.0]]);
+        }
+    }
+
+    #[test]
+    fn chorus_vibrato_and_flanger_emit_exact_hz_beats_and_color_ms() {
+        // Chorus (35): speed at 0.0 -> 0.4 Hz, at 1.0 -> 4.0 Hz (never frozen at 0 Hz!).
+        let ir::EffectKind::Delay(ch_lo) = effect(&slot(35, &[(0, 0.0)])).unwrap().0.kind else {
+            panic!("expected Delay");
+        };
+        let ir::EffectKind::Delay(ch_hi) = effect(&slot(35, &[(0, 1.0)])).unwrap().0.kind else {
+            panic!("expected Delay");
+        };
+        assert!(matches!(ch_lo.rate, ir::Rate::Hz(hz) if (hz - 0.4).abs() < 1e-4));
+        assert!(matches!(ch_hi.rate, ir::Rate::Hz(hz) if (hz - 4.0).abs() < 1e-4));
+        // Chorus Sync=1 -> Rate::Beats.
+        let ir::EffectKind::Delay(ch_sync) = effect(&slot(35, &[(4, 10.0 / 18.0), (5, 1.0)]))
+            .unwrap()
+            .0
+            .kind
+        else {
+            panic!("expected Delay");
+        };
+        assert_eq!(ch_sync.rate, ir::Rate::Beats(1.0));
+
+        // Vibrato (36): speed at 1.0 -> 20.0 Hz; Sync=1 uses 16-entry SYNC_DELAY_16 (index 6 = 1.0 beat).
+        let ir::EffectKind::Delay(vib_hi) = effect(&slot(36, &[(0, 1.0)])).unwrap().0.kind else {
+            panic!("expected Delay");
+        };
+        assert!(matches!(vib_hi.rate, ir::Rate::Hz(hz) if (hz - 20.0).abs() < 1e-3));
+        let ir::EffectKind::Delay(vib_sync) = effect(&slot(36, &[(3, 6.0 / 15.0), (4, 1.0)]))
+            .unwrap()
+            .0
+            .kind
+        else {
+            panic!("expected Delay");
+        };
+        assert_eq!(vib_sync.rate, ir::Rate::Beats(1.0));
+
+        // Flanger (37): speed at 1.0 -> 10.0 Hz, color at 100% -> 5.0 ms delay time, Sync=1 -> Beats.
+        let ir::EffectKind::Delay(fl_hi) = effect(&slot(37, &[(0, 1.0), (2, 1.0)])).unwrap().0.kind
+        else {
+            panic!("expected Delay");
+        };
+        assert!(matches!(fl_hi.rate, ir::Rate::Hz(hz) if (hz - 10.0).abs() < 1e-3));
+        assert_eq!(fl_hi.time, ir::DelayTime::Ms(5.0));
+        let ir::EffectKind::Delay(fl_sync) = effect(&slot(37, &[(4, 13.0 / 18.0), (5, 1.0)]))
+            .unwrap()
+            .0
+            .kind
+        else {
+            panic!("expected Delay");
+        };
+        assert_eq!(fl_sync.rate, ir::Rate::Beats(0.5));
     }
 }

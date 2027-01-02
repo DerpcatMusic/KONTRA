@@ -39,106 +39,35 @@ fn build_delay(
     };
     eff(ir::EffectKind::Delay(d), cur, wet, dry)
 }
-fn chorus_report(node: Node, notes: &mut Notes) -> Result<(), String> {
-    if flag(node, "SyncToHost") {
-        notes.add(ir::Impact::Audible, "Chorus SyncToHost", "");
-    }
+fn no_report(_: Node, _: &mut Notes) -> Result<(), String> {
     Ok(())
 }
-fn white_chorus_report(node: Node, notes: &mut Notes) -> Result<(), String> {
-    if num(node, "Edge", 0.0)? != 0.0
-        || num(node, "Mode", 0.0)? != 0.0
-        || num(node, "LowGain", 0.0)? != 0.0
-    {
-        notes.add(ir::Impact::Audible, "WhiteChorus voicing approximation", "");
-    }
-    Ok(())
+
+macro_rules! report_if {
+    ($($fn_name:ident ($n:ident) => $cond:expr => $msg:literal;)*) => {
+        $(
+            fn $fn_name($n: Node, notes: &mut Notes) -> Result<(), String> {
+                if $cond {
+                    notes.add(ir::Impact::Audible, $msg, "");
+                }
+                Ok(())
+            }
+        )*
+    };
 }
-fn analog_chorus_report(node: Node, notes: &mut Notes) -> Result<(), String> {
-    if num(node, "TransientEnhancement", 0.0)? != 0.0 {
-        notes.add(ir::Impact::Audible, "AnalogChorus TransientEnhancement", "");
-    }
-    Ok(())
-}
-fn simple_delay_report(_node: Node, _notes: &mut Notes) -> Result<(), String> {
-    Ok(())
-}
-fn buzz_report(node: Node, notes: &mut Notes) -> Result<(), String> {
-    if num(node, "Trash", 0.0)? > 0.0 || num(node, "DistortionMode", 0.0)? != 0.0 {
-        notes.add(
-            ir::Impact::Audible,
-            "Buzz tape saturation approximation",
-            "",
-        );
-    }
-    Ok(())
-}
-fn delay_bbd_report(node: Node, notes: &mut Notes) -> Result<(), String> {
-    if num(node, "Drive", 0.0)? > 0.0
-        || num(node, "CompandRatio", 0.0)? != 0.0
-        || num(node, "BBDSize", 0.0)? != 0.0
-    {
-        notes.add(
-            ir::Impact::Audible,
-            "DelayBBD analog compander/clock approximation",
-            "",
-        );
-    }
-    Ok(())
-}
-fn rotary_report(node: Node, notes: &mut Notes) -> Result<(), String> {
-    if num(node, "BoxReverb", 0.0)? != 0.0 || num(node, "Drive", 0.0)? != 0.0 {
-        notes.add(
-            ir::Impact::Audible,
-            "Rotary BoxReverb/Drive approximation",
-            "",
-        );
-    }
-    Ok(())
-}
-fn redux_report(node: Node, notes: &mut Notes) -> Result<(), String> {
-    if num(node, "FilterMode", 0.0)? != 0.0 || num(node, "FilterRes", 0.707)? > 0.75 {
-        notes.add(
-            ir::Impact::Audible,
-            "Redux filter mode/resonance approximation",
-            "",
-        );
-    }
-    Ok(())
-}
-fn bit_crusher_report(node: Node, notes: &mut Notes) -> Result<(), String> {
-    if num(node, "Drive", 0.0)? != 0.0 || num(node, "Cutoff", 20_000.0)? < 19_999.0 {
-        notes.add(
-            ir::Impact::Audible,
-            "BitCrusher Drive/Cutoff approximation",
-            "",
-        );
-    }
-    Ok(())
-}
-fn auto_wah_report(node: Node, notes: &mut Notes) -> Result<(), String> {
-    if num(node, "Drive", 0.0)? != 0.0 {
-        notes.add(ir::Impact::Audible, "AutoWah Drive approximation", "");
-    }
-    Ok(())
-}
-fn ring_modulator_report(_node: Node, _notes: &mut Notes) -> Result<(), String> {
-    Ok(())
-}
-fn compressor_report(_node: Node, _notes: &mut Notes) -> Result<(), String> {
-    Ok(())
-}
-fn biquad_filter_report(node: Node, notes: &mut Notes) -> Result<(), String> {
-    if flag(node, "KeyTracking") {
-        notes.add(ir::Impact::Audible, "BiquadFilter KeyTracking on bus", "");
-    }
-    Ok(())
-}
-fn comp_exp_report(node: Node, notes: &mut Notes) -> Result<(), String> {
-    if num(node, "GateRatio", 1.0)? > 1.0 && num(node, "GateThreshold", -100.0)? > -90.0 {
-        notes.add(ir::Impact::Audible, "CompExp downward expander gate", "");
-    }
-    Ok(())
+
+report_if! {
+    chorus_report(n) => flag(n, "SyncToHost") => "Chorus SyncToHost";
+    white_chorus_report(n) => num(n, "Edge", 0.0)? != 0.0 || num(n, "Mode", 0.0)? != 0.0 || num(n, "LowGain", 0.0)? != 0.0 => "WhiteChorus voicing approximation";
+    analog_chorus_report(n) => num(n, "TransientEnhancement", 0.0)? != 0.0 => "AnalogChorus TransientEnhancement";
+    buzz_report(n) => num(n, "Trash", 0.0)? > 0.0 || num(n, "DistortionMode", 0.0)? != 0.0 => "Buzz tape saturation approximation";
+    delay_bbd_report(n) => num(n, "Drive", 0.0)? > 0.0 || num(n, "CompandRatio", 0.0)? != 0.0 || num(n, "BBDSize", 0.0)? != 0.0 => "DelayBBD analog compander/clock approximation";
+    rotary_report(n) => num(n, "BoxReverb", 0.0)? != 0.0 || num(n, "Drive", 0.0)? != 0.0 => "Rotary BoxReverb/Drive approximation";
+    redux_report(n) => num(n, "FilterMode", 0.0)? != 0.0 || num(n, "FilterRes", 0.707)? > 0.75 => "Redux filter mode/resonance approximation";
+    bit_crusher_report(n) => num(n, "Drive", 0.0)? != 0.0 || num(n, "Cutoff", 20_000.0)? < 19_999.0 => "BitCrusher Drive/Cutoff approximation";
+    auto_wah_report(n) => num(n, "Drive", 0.0)? != 0.0 => "AutoWah Drive approximation";
+    biquad_filter_report(n) => flag(n, "KeyTracking") => "BiquadFilter KeyTracking on bus";
+    comp_exp_report(n) => num(n, "GateRatio", 1.0)? > 1.0 && num(n, "GateThreshold", -100.0)? > -90.0 => "CompExp downward expander gate";
 }
 
 #[rustfmt::skip]
@@ -165,7 +94,7 @@ fn b_bit_crusher(v: &[f32], c: &ir::Effect) -> Option<ir::Effect> { Some(eff(ir:
 #[rustfmt::skip]
 fn b_auto_wah(v: &[f32], c: &ir::Effect) -> Option<ir::Effect> {
     let g = p(v, 3, 1.0);
-    let db = if g > 0.0 { 20.0 * g.log10() } else { -60.0 };
+    let db = if g > 0.0 { kontra_format::math::gain_to_db(g) } else { -60.0 };
     Some(eff(ir::EffectKind::AutoWah(ir::AutoWah::envelope(350.0, 0.75 + p(v, 2, 0.0).clamp(0.0, 1.0) * 0.25, p(v, 1, 0.5), 10.0, 120.0, p(v, 0, 2.5) / 10.0, db, ir::AutoWahMode::BandPass)), c, 1.0, 0.0))
 }
 #[rustfmt::skip]
@@ -193,7 +122,7 @@ pub static ANALOG_CHORUS: UviModule = UviModule { id: ids::ANALOG_CHORUS, tag: "
     attrs: &[Attr::num("Speed", 0.6), Attr::num("Intensity", 0.5), Attr::num("Width", 1.0), Attr::num("TransientEnhancement", 0.0)],
 };
 #[rustfmt::skip]
-pub static SIMPLE_DELAY: UviModule = UviModule { id: ids::SIMPLE_DELAY, tag: "SimpleDelay", report: simple_delay_report, build_effect: b_simple_delay,
+pub static SIMPLE_DELAY: UviModule = UviModule { id: ids::SIMPLE_DELAY, tag: "SimpleDelay", report: no_report, build_effect: b_simple_delay,
     attrs: &[Attr::num("DelayTime", 0.25), Attr::num("Feedback", 0.35), Attr::num("Cutoff", 12000.0), Attr::num("Mix", 0.5), Attr::flag("SyncToHost")],
 };
 #[rustfmt::skip]
@@ -221,7 +150,7 @@ pub static AUTO_WAH: UviModule = UviModule { id: ids::AUTO_WAH, tag: "AutoWah", 
     attrs: &[Attr::num("Q", 2.5), Attr::num("Sensitivity", 0.5), Attr::num("Drive", 0.0), Attr::num("Gain", 1.0)],
 };
 #[rustfmt::skip]
-pub static RING_MODULATOR: UviModule = UviModule { id: ids::RING_MODULATOR, tag: "RingModulator", report: ring_modulator_report, build_effect: b_ring_mod,
+pub static RING_MODULATOR: UviModule = UviModule { id: ids::RING_MODULATOR, tag: "RingModulator", report: no_report, build_effect: b_ring_mod,
     attrs: &[Attr::num("Freq", 100.0), Attr::num("Mix", 0.5)],
 };
 #[rustfmt::skip]
@@ -233,6 +162,6 @@ pub static COMP_EXP: UviModule = UviModule { id: ids::COMP_EXP, tag: "CompExp", 
     attrs: &[Attr::num("CompThreshold", 0.0), Attr::num("CompRatio", 2.0), Attr::num("CompAttack", 0.01), Attr::num("CompRelease", 0.1), Attr::num("MakeUpGain", 0.0), Attr::num("Mix", 1.0), Attr::flag("AutoMakeUp")],
 };
 #[rustfmt::skip]
-pub static COMPRESSOR: UviModule = UviModule { id: ids::COMPRESSOR, tag: "Compressor", report: compressor_report, build_effect: b_compressor,
+pub static COMPRESSOR: UviModule = UviModule { id: ids::COMPRESSOR, tag: "Compressor", report: no_report, build_effect: b_compressor,
     attrs: &[Attr::num("Threshold", 0.0), Attr::num("Ratio", 2.0), Attr::num("Attack", 0.01), Attr::num("Release", 0.1), Attr::num("MakeUp", 0.0), Attr::num("Mix", 1.0)],
 };

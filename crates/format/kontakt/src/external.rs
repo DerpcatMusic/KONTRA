@@ -121,7 +121,8 @@ pub(crate) fn external(
                 None => ir::Source::Controller(cc),
             }),
             ModSource::PitchBend => Some(ir::Source::PitchBend),
-            ModSource::PolyAftertouch | ModSource::MonoAftertouch => Some(ir::Source::Pressure),
+            ModSource::PolyAftertouch => Some(ir::Source::PolyPressure),
+            ModSource::MonoAftertouch => Some(ir::Source::ChannelPressure),
             ModSource::KeyPosition => Some(ir::Source::Key),
             ModSource::ReleaseVelocity => Some(ir::Source::ReleaseVelocity),
             ModSource::Constant => Some(ir::Source::Constant),
@@ -1169,6 +1170,91 @@ mod tests {
         assert!(
             param_diag.detail.contains("mod slot 17 (REL_LOOP)"),
             "{param_diag:?}"
+        );
+    }
+
+    #[test]
+    fn poly_and_channel_aftertouch_emit_distinct_sources_directly() {
+        use ni_file::kontakt::{Chunk, StructuredObject};
+        assert_eq!(
+            laws::volume(ir::Source::PolyPressure),
+            ir::Curve::Depth { power: 1 }
+        );
+        assert_eq!(
+            laws::volume(ir::Source::ChannelPressure),
+            ir::Curve::Depth { power: 1 }
+        );
+        for pressure in [ir::Source::PolyPressure, ir::Source::ChannelPressure] {
+            assert_eq!(
+                laws::time_scale(pressure, false),
+                ir::TimeScale::LogKnob {
+                    floor_ms: 2.0,
+                    power: 1
+                }
+            );
+        }
+
+        let mut array = vec![0, 0x12, 0];
+        for (source_code, target_name, target_slot) in
+            [(2u32, "volume", None), (3u32, "intensity", Some(0u8))]
+        {
+            let mut fields = 1u32.to_le_bytes().to_vec();
+            fields.extend((target_name.len() as u32).to_le_bytes());
+            fields.extend(target_name.bytes());
+            fields.extend(0.5f32.to_le_bytes());
+            fields.extend((-1i16).to_le_bytes());
+            fields.push(0x10); // Positive depth.
+            fields.extend(0i16.to_le_bytes());
+            fields.extend(0u32.to_le_bytes());
+            match target_slot {
+                Some(slot) => fields.extend([slot, 0]),
+                None => fields.push(0),
+            }
+            fields.push(0); // No shaper.
+            fields.extend(0u32.to_le_bytes());
+            fields.extend(1u32.to_le_bytes());
+            fields.extend(source_code.to_le_bytes());
+            fields.extend([0, 0, 0, 0]);
+            fields.extend(0u32.to_le_bytes());
+            let mut data = vec![1, 0, 1];
+            data.extend((fields.len() as u32).to_le_bytes());
+            data.extend(fields);
+            data.extend([0; 8]);
+            array.push(1);
+            Chunk { id: 0x0c, data }
+                .write(&mut array)
+                .expect("assignment");
+        }
+        array.extend([0; 30]);
+        let group = Group(StructuredObject {
+            version: 0x90,
+            private_data: vec![],
+            public_data: vec![],
+            children: vec![Chunk {
+                id: EXTERNAL_MODS,
+                data: array,
+            }],
+        });
+        let mut out = ir::Group::DEFAULT;
+        let mut notes = Notes::default();
+        let lfo = ir::Source::Lfo(0);
+        external(
+            &group,
+            0,
+            &[(0, lfo)],
+            ir::Source::Constant,
+            &mut out,
+            &mut notes,
+        )
+        .expect("external mods");
+        assert!(notes.finish().is_empty());
+        assert_eq!(out.mods.len(), 2);
+        assert_eq!(out.mods[0].route.source, ir::Source::PolyPressure);
+        assert_eq!(out.mods[0].route.target, ir::ParamAddr::Volume);
+        assert_eq!(out.mods[1].route.source, ir::Source::ChannelPressure);
+        assert_eq!(
+            out.mods[1].route.target,
+            ir::ParamAddr::RouteIntensity { of: lfo }
         );
     }
 }

@@ -3917,6 +3917,84 @@ fn digital_eq_q_attributes_translate_and_stay_parity_exact_with_knob_model() {
 }
 
 #[test]
+fn digital_eq_carries_overall_gain_transpose_bandpass_and_notch_with_knob_model_parity() {
+    let xml = r#"<Program Gain="1">
+      <Auxs>
+        <AuxEffect Name="Aux0" Bypass="0" Gain="1" Pan="0" PreInsert="1">
+          <Inserts>
+            <DigitalEq Bypass="0" GainScale="1" OverallGain="6" Transpose="12"
+              Enabled1="1" Type1="2" Slope1="1" Freq1="500" Q1="1.2"
+              Enabled2="1" Type2="3" Slope2="1" Freq2="1000" Q2="4.0"
+              Enabled3="1" Type3="6" Slope3="1" Freq3="2000" Gain3="3" Bandwidth3="1"
+              Enabled4="1" Type4="5" Slope4="1" Freq4="4000" Gain4="-2" Q4="0.70710677"/>
+          </Inserts>
+        </AuxEffect>
+      </Auxs>
+    </Program>"#;
+    let doc = roxmltree::Document::parse(xml).unwrap();
+    let out = translate(doc.root_element(), "Presets", &Stub, &|_| Vec::new()).unwrap();
+    assert!(
+        !out.diagnostics
+            .iter()
+            .any(|d| d.feature.contains("DigitalEq")),
+        "unexpected DigitalEq diagnostic: {:?}",
+        out.diagnostics
+    );
+    let aux = out.buses.last().unwrap();
+    // 5 bells total (BandPass=2 + Notch=1 + Peak=1 + HighShelf=1) -> 2 chained 4-band Eq slots.
+    assert_eq!(aux.inserts.len(), 2);
+    let fx0 = aux.inserts[0].as_ref().unwrap();
+    let fx1 = aux.inserts[1].as_ref().unwrap();
+    // OverallGain (+6 dB) applies ONCE on chunk 0, never doubled on chunk 1.
+    assert!(
+        (fx0.output - 10f32.powf(6.0 / 20.0)).abs() < 1e-4,
+        "{}",
+        fx0.output
+    );
+    assert!((fx1.output - 1.0).abs() < 1e-6, "{}", fx1.output);
+
+    let ir::EffectKind::Eq(b0) = fx0.kind else {
+        panic!("{fx0:?}");
+    };
+    let ir::EffectKind::Eq(b1) = fx1.kind else {
+        panic!("{fx1:?}");
+    };
+    // Transpose=+12 doubles every frequency; Type 2 = BandPass (HP + LP); Type 3 = Notch (-36 dB Peak).
+    assert_eq!(b0[0].shape, ir::Shape::HighPass);
+    assert!((b0[0].hz - 1000.0).abs() < 1e-3);
+    assert_eq!(b0[1].shape, ir::Shape::LowPass);
+    assert!((b0[1].hz - 1000.0).abs() < 1e-3);
+    assert_eq!(b0[2].shape, ir::Shape::Peak);
+    assert!((b0[2].hz - 2000.0).abs() < 1e-3);
+    assert!((b0[2].gain_db - (-36.0)).abs() < 1e-4);
+    assert!((b0[2].q - 4.0).abs() < 1e-4);
+    assert_eq!(b0[3].shape, ir::Shape::Peak);
+    assert!((b0[3].hz - 4000.0).abs() < 1e-3);
+    assert_eq!(b1[0].shape, ir::Shape::HighShelf);
+    assert!((b1[0].hz - 8000.0).abs() < 1e-3);
+
+    // KnobModel decode + build_effect matches both chunks bit-for-bit and exposes OverallGain/Transpose.
+    let eq_node = doc
+        .descendants()
+        .find(|n| n.has_tag_name("DigitalEq"))
+        .unwrap();
+    let stub_fx = ir::Effect {
+        kind: ir::EffectKind::Other,
+        bypass: false,
+        output: 1.0,
+        dry: 0.0,
+    };
+    for (chunk, expected) in [(0, fx0), (1, fx1)] {
+        let (km, map) = models::decode_model(eq_node, chunk, false).unwrap();
+        let built = km.build_effect(&km.saved, &stub_fx).unwrap();
+        assert!((built.output - expected.output).abs() < 1e-4);
+        assert_eq!(built.kind, expected.kind);
+        assert!(map.iter().any(|(n, _)| n == "Transpose"));
+        assert_eq!(map.iter().any(|(n, _)| n == "OverallGain"), chunk == 0);
+    }
+}
+
+#[test]
 fn sparkverb_mode_and_dual_delay_corpus_attrs_emit_zero_ignored_diagnostics() {
     let xml = r#"<Program Gain="1">
       <Auxs>
