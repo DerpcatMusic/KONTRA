@@ -2967,15 +2967,15 @@ fn stock_face_ppem(id: i32) -> Option<f32> {
     }
 }
 
-fn words_el(
+/// The style words are drawn in, its size as `font` draws it, and the font's em
+/// for the policy.
+fn drawn_style(
     words: &str,
     style: Option<&model::TextStyle>,
     w: &model::Widget,
-    (width, height): (f64, f64),
-    (scale, device): (f64, f64),
     font: Option<&Font>,
     policy: &model::TextPolicy,
-) -> El {
+) -> (Option<model::TextStyle>, f64) {
     let em = if policy.line_pitch == model::LinePitch::FontLineHeight {
         font.map_or(1., kontra_ui_pictures::em_per_height)
     } else {
@@ -2999,6 +2999,19 @@ fn words_el(
         style.size = style.size.map(|s| s * em as f32);
         style
     });
+    (native_style, em)
+}
+
+fn words_el(
+    words: &str,
+    style: Option<&model::TextStyle>,
+    w: &model::Widget,
+    (width, height): (f64, f64),
+    (scale, device): (f64, f64),
+    font: Option<&Font>,
+    policy: &model::TextPolicy,
+) -> El {
+    let (native_style, em) = drawn_style(words, style, w, font, policy);
     let wght = style.filter(|_| font.is_none()).and_then(|s| s.weight);
     let geometry = plan::text(words, native_style.as_ref(), w, (height, scale, em), policy);
     let (size, line, top, inset) = (geometry.size, geometry.line, geometry.top, geometry.inset);
@@ -3197,7 +3210,8 @@ fn field_el(
             .map(|g| f64::from(g.width) * scale)
             .sum(),
         None => {
-            let size = plan::text(value, style, w, (height, scale, 1.), policy).size;
+            let (style, em) = drawn_style(value, style, w, font, policy);
+            let size = plan::text(value, style.as_ref(), w, (height, scale, em), policy).size;
             font.or(NOTO_FACE.as_ref())
                 .and_then(|f| kontra_ui_pictures::line_width(f, value, size))
                 .unwrap_or(width / 2.)

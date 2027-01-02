@@ -571,6 +571,52 @@ fn a_pictured_value_edit_keeps_its_value_beside_its_title() {
     }
 }
 
+/// The title gets all the room the value leaves at the size it is drawn in,
+/// which a stock face and a font's line height both make smaller.
+#[test]
+fn a_pictured_value_edit_measures_its_value_as_drawn() {
+    let font = crate::NOTO_FACE.as_ref().unwrap();
+    let edit = Widget::new("$v", PageRef(0), Rect::new(0, 0, 90, 18), Kind::Label);
+    let by_height = model::TextPolicy {
+        line_pitch: model::LinePitch::FontLineHeight,
+        ..model::TextPolicy::KONTAKT
+    };
+    let em = kontra_ui_pictures::em_per_height(font);
+    for (face, policy, drawn) in [
+        (model::Font::Stock(1), model::TextPolicy::KONTAKT, 11.),
+        (model::Font::File(AssetRef(0)), by_height, 16. * em),
+    ] {
+        let style = model::TextStyle {
+            font: face,
+            size: Some(16.),
+            inset: Some([0., 0.]),
+            color: Rgba::rgb(0xFF_FFFF),
+            ..model::TextStyle::default()
+        };
+        let wide = |s: &str| kontra_ui_pictures::line_width(font, s, drawn).unwrap();
+        // Just enough for both, and the gap of two points between them.
+        let width = wide("Cutoff") + wide("12345") + 3.;
+        let el = crate::field_el(
+            ("Cutoff", "12345"),
+            Some(&style),
+            &edit,
+            (width, 18.),
+            (1., 1.),
+            (None, Some(font)),
+            &policy,
+        );
+        let mut ui = crate::ui();
+        let size = Some(ViewSize::new(width as f32, 18.));
+        let frame = ui.frame(el, size, Input::default(), 1. / 60.).unwrap();
+        let title = frame.scene.commands.iter().find_map(|c| match c {
+            morf::PaintCmd::Text { text, rect, .. } if text.as_str() == "Cutoff" => Some(rect.w),
+            _ => None,
+        });
+        let title = f64::from(title.expect("the title is drawn"));
+        assert!(title > wide("Cutoff") - 1., "{title} of {}", wide("Cutoff"));
+    }
+}
+
 /// A value edit narrower than its arrows still lays out: its words get no
 /// room rather than less than none (Conflux's 6.6-point fine-tune fields,
 /// whose refusal froze the whole editor on the old frame).
