@@ -29,13 +29,14 @@ fn array(reader: &mut Cursor<&[u8]>, count: u32, id: u16) -> Result<BParamArrayB
     if reader.get_ref().get(reader.position() as usize) != Some(&0) {
         return Err(Error::Static("Unsupported structured group snapshot array"));
     }
-    let array = BParamArrayBParFX8::read(reader, count)?;
+    let array = BParamArrayBParFX8::read_snapshot(reader, count)?;
     if array.items.iter().flatten().any(|c| c.id != id) {
         return Err(Error::Static("Incorrect group snapshot slot object"));
     }
     Ok(array)
 }
 
+/// Presence-only encoding used by native group modulator chunks (0x3B/0x3C).
 fn write_array(array: &BParamArrayBParFX8, writer: &mut impl Write) -> Result<(), Error> {
     writer.write_all(&[0])?;
     writer.write_all(&array.version.to_le_bytes())?;
@@ -45,6 +46,29 @@ fn write_array(array: &BParamArrayBParFX8, writer: &mut impl Write) -> Result<()
     for slot in &array.items {
         writer.write_all(&[u8::from(slot.is_some())])?;
         if let Some(chunk) = slot {
+            chunk.write(&mut *writer)?;
+        }
+    }
+    Ok(())
+}
+
+/// Snapshot-context encoding: v0x11 slots carry their opaque u32 slot word.
+fn write_snapshot_array(array: &BParamArrayBParFX8, writer: &mut impl Write) -> Result<(), Error> {
+    writer.write_all(&[0])?;
+    writer.write_all(&array.version.to_le_bytes())?;
+    if array.version == 0x13 {
+        writer.write_all(&(array.items.len() as u32).to_le_bytes())?;
+    }
+    for (slot, chunk) in array.items.iter().enumerate() {
+        writer.write_all(&[u8::from(chunk.is_some())])?;
+        if array.version == 0x11 {
+            let word = array
+                .slot_words
+                .get(slot)
+                .ok_or(Error::Static("Missing v0x11 snapshot slot word"))?;
+            writer.write_all(&word.to_le_bytes())?;
+        }
+        if let Some(chunk) = chunk {
             chunk.write(&mut *writer)?;
         }
     }
@@ -149,6 +173,7 @@ impl GroupSnapshot {
             if array.items.len() != count
                 || !matches!(array.version, 0x10..=0x13)
                 || array.items.iter().flatten().any(|c| c.id != id)
+                || array.version == 0x11 && array.slot_words.len() != count
             {
                 return Err(Error::Static("Invalid group snapshot slot shape"));
             }
@@ -165,10 +190,10 @@ impl GroupSnapshot {
         writer.write_all(&[0])?;
         writer.write_all(&self.version.to_le_bytes())?;
         writer.write_all(&self.public_data)?;
-        write_array(&self.fx, &mut writer)?;
+        write_snapshot_array(&self.fx, &mut writer)?;
         writer.write_all(&self.source_data)?;
-        write_array(&self.internal, &mut writer)?;
-        write_array(&self.external, &mut writer)?;
+        write_snapshot_array(&self.internal, &mut writer)?;
+        write_snapshot_array(&self.external, &mut writer)?;
         if self.version >= 2 {
             writer.write_all(&[self.trailing_flag])?;
         }
@@ -204,6 +229,7 @@ mod tests {
         let empty = |count| BParamArrayBParFX8 {
             version: 0x13,
             items: (0..count).map(|_| None).collect(),
+            slot_words: Vec::new(),
         };
         for (mode, length) in [(3u32, 32), (9, 99)] {
             let mut source_data = vec![0x42; length];
@@ -254,6 +280,7 @@ mod tests {
         let empty = |count| BParamArrayBParFX8 {
             version: 0x12,
             items: (0..count).map(|_| None).collect(),
+            slot_words: Vec::new(),
         };
         let mut record = GroupSnapshot {
             version: 2,
@@ -319,5 +346,93 @@ mod tests {
         let mut invalid = original;
         *invalid.last_mut().unwrap() = 2;
         assert!(GroupSnapshot::read(&mut Cursor::new(invalid.as_slice())).is_err());
+    }
+
+    #[test]
+    fn compact_v2_v11_roundtrip_preserves_slot_words() {
+        fn array(count: usize, word_base: u32, present: Option<(usize, Chunk)>) -> Vec<u8> {
+            let mut out = vec![0, 0x11, 0];
+            for slot in 0..count {
+                let chunk = present
+                    .as_ref()
+                    .filter(|(at, _)| *at == slot)
+                    .map(|(_, chunk)| chunk);
+                out.push(u8::from(chunk.is_some()));
+                out.extend((word_base + slot as u32).to_le_bytes());
+                if let Some(chunk) = chunk {
+                    chunk.write(&mut out).unwrap();
+                }
+            }
+            out
+        }
+        let mut record = vec![0, 2, 0];
+        record.extend([0x39; 24]);
+        record.extend(array(
+            8,
+            0x1100_0000,
+            Some((
+                2,
+                Chunk {
+                    id: 0x25,
+                    data: b"fx".to_vec(),
+                },
+            )),
+        ));
+        let mut source = vec![0x42; 32];
+        source[..3].copy_from_slice(&[0, 2, 1]);
+        source[3..7].copy_from_slice(&3u32.to_le_bytes());
+        for at in [11, 16, 29] {
+            source[at] = 0;
+        }
+        record.extend(&source);
+        record.extend(array(
+            16,
+            0x2200_0000,
+            Some((
+                5,
+                Chunk {
+                    id: 0x0d,
+                    data: b"mod".to_vec(),
+                },
+            )),
+        ));
+        record.extend(array(
+            32,
+            0x3300_0000,
+            Some((
+                31,
+                Chunk {
+                    id: 0x0c,
+                    data: b"ext".to_vec(),
+                },
+            )),
+        ));
+        record.push(1);
+
+        let decoded = GroupSnapshot::read(&mut Cursor::new(record.as_slice())).unwrap();
+        assert_eq!(decoded.fx.slot_words[0], 0x1100_0000);
+        assert_eq!(decoded.fx.slot_words[2], 0x1100_0002);
+        assert_eq!(decoded.internal.slot_words[5], 0x2200_0005);
+        assert_eq!(decoded.external.slot_words[31], 0x3300_001f);
+        let mut written = Vec::new();
+        decoded.write(&mut written).unwrap();
+        assert_eq!(written, record);
+        let again = GroupSnapshot::read(&mut Cursor::new(written.as_slice())).unwrap();
+        assert_eq!(again.fx.slot_words, decoded.fx.slot_words);
+        assert_eq!(again.internal.items[5].as_ref().unwrap().data, b"mod");
+
+        // Native modulator chunks keep presence-only v11 framing.
+        let chunks = decoded.modulator_chunks().unwrap();
+        for (chunk, count) in [(&chunks[0], 16u32), (&chunks[1], 32)] {
+            let mut reader = Cursor::new(chunk.data.as_slice());
+            let native = BParamArrayBParFX8::read(&mut reader, count).unwrap();
+            assert_eq!(native.version, 0x11);
+            assert!(native.slot_words.is_empty());
+            assert_eq!(reader.position(), chunk.data.len() as u64);
+        }
+
+        let mut missing = decoded;
+        missing.fx.slot_words.clear();
+        assert!(missing.write(Vec::new()).is_err());
     }
 }

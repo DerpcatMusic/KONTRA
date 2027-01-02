@@ -2,6 +2,7 @@
 //! does not hold. Read as its base instrument with those values, found the
 //! way Kontakt's library browser pairs them: by name, near the snapshot.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use kontra_ir as ir;
@@ -27,6 +28,8 @@ pub struct Preset {
 /// What a snapshot saves of the instrument besides its scripts.
 pub(crate) struct Native {
     pub racks: Vec<Chunk>,
+    pub files: Option<HashMap<u32, String>>,
+    pub decoded_racks: Vec<BParamArrayBParFX8>,
     pub groups: Vec<Option<Group>>,
 }
 
@@ -69,7 +72,7 @@ impl Group {
 }
 
 impl Native {
-    fn of(state: Snapshot) -> Result<Option<Self>, ni_file::Error> {
+    fn of(Decoded { state, files }: Decoded) -> Result<Option<Self>, ni_file::Error> {
         if state.groups.is_none() {
             return Ok(None);
         }
@@ -80,6 +83,8 @@ impl Native {
             .collect::<Result<_, _>>()?;
         Ok(Some(Self {
             racks: state.effect_children,
+            files,
+            decoded_racks: state.decoded_racks,
             groups,
         }))
     }
@@ -172,21 +177,26 @@ fn resaved(own: &[String], now: &[String]) -> Vec<String> {
         .collect()
 }
 
-fn read(path: &Path, known: &[PathBuf]) -> Result<(Preset, Snapshot), Error> {
-    let (mut state, names) = decode(path)?;
+struct Decoded {
+    state: Snapshot,
+    files: Option<HashMap<u32, String>>,
+}
+
+fn read(path: &Path, known: &[PathBuf]) -> Result<(Preset, Decoded), Error> {
+    let (mut decoded, names) = decode(path)?;
     let base = base(path, &names, known)?;
     let preset = Preset {
         name: path
             .file_stem()
             .map_or_else(String::new, |s| s.to_string_lossy().into_owned()),
         base: std::path::absolute(&base).unwrap_or(base),
-        saved: std::mem::take(&mut state.persistent),
-        effects: state.groups.is_some(),
+        saved: std::mem::take(&mut decoded.state.persistent),
+        effects: decoded.state.groups.is_some(),
     };
-    Ok((preset, state))
+    Ok((preset, decoded))
 }
 
-fn decode(path: &Path) -> Result<(Snapshot, (String, String)), Error> {
+fn decode(path: &Path) -> Result<(Decoded, (String, String)), Error> {
     let decode = |what| move |e: ni_file::Error| Error::new(path, what, e);
     let chunks = container::chunks(path)?;
     let state = chunks
@@ -197,7 +207,15 @@ fn decode(path: &Path) -> Result<(Snapshot, (String, String)), Error> {
         .find_first(METADATA)
         .ok_or_else(|| Error::new(path, "snapshot metadata", "missing"))?;
     let names = snapshot_metadata_names(names).map_err(decode("snapshot metadata"))?;
-    Ok((state, names))
+    let files = if state.groups.is_some() {
+        crate::impulse::file_tables(&chunks)
+            .transpose()
+            .map_err(decode("snapshot file table"))?
+            .map(|(_, files)| files)
+    } else {
+        None
+    };
+    Ok((Decoded { state, files }, names))
 }
 
 /// Decoded base instrument container retained across snapshot switches.
@@ -241,10 +259,10 @@ fn finish_load(
     encrypted: Option<bool>,
     container_notes: &[ir::Diagnostic],
     snap_path: &Path,
-    state: Snapshot,
+    decoded: Decoded,
     name: String,
 ) -> Result<ir::Instrument, Error> {
-    let native = Native::of(state).map_err(|e| Error::new(snap_path, "snapshot groups", e))?;
+    let native = Native::of(decoded).map_err(|e| Error::new(snap_path, "snapshot groups", e))?;
     let mut out = translate::instrument(base_path, chunks, monolith, saved, encrypted, native)?;
     out.diagnostics.extend(container_notes.iter().cloned());
     if !name.is_empty() {
@@ -258,8 +276,8 @@ fn finish_load(
 /// Applies the snapshot at `path` onto an already-opened [`Base`].
 pub fn load_onto(base: &Base, path: &Path, _known: &[PathBuf]) -> Result<ir::Instrument, Error> {
     crate::register_codecs();
-    let (mut state, _) = decode(path)?;
-    let saved = std::mem::take(&mut state.persistent);
+    let (mut decoded, _) = decode(path)?;
+    let saved = std::mem::take(&mut decoded.state.persistent);
     let name = path
         .file_stem()
         .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
@@ -271,7 +289,7 @@ pub fn load_onto(base: &Base, path: &Path, _known: &[PathBuf]) -> Result<ir::Ins
         base.encrypted,
         &base.container_notes,
         path,
-        state,
+        decoded,
         name,
     )
 }
@@ -537,7 +555,7 @@ mod tests {
                 meta.extend(ch.to_le_bytes());
             }
         }
-        let chunks = KontaktChunks(vec![
+        let mut chunks = KontaktChunks(vec![
             Chunk {
                 id: SNAPSHOT,
                 data: state,
@@ -547,20 +565,30 @@ mod tests {
                 data: meta,
             },
         ]);
-        let mut bytes = Vec::new();
-        chunks.write(&mut bytes).unwrap();
-        container.set_preset_chunk(&bytes, None).unwrap();
         let dir =
             std::env::temp_dir().join(format!("kontra-snapshot-open-base-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("Detached.nksn");
-        let mut file = std::fs::File::create(&path).unwrap();
-        container.write(&mut file).unwrap();
-        drop(file);
-        assert!(preset(&path, &[]).is_err());
-        let loaded = load_onto(&opened, &path, &[]).unwrap();
-        assert_eq!(loaded.name, "Detached");
-        assert_eq!(loaded.source_path, std::path::absolute(&fixture).ok());
+        for extra_table in [false, true] {
+            if extra_table {
+                // Script-only snapshots inherit all effects from the base.
+                // An unsupported v4 file table must not prevent recall.
+                chunks.0.push(Chunk {
+                    id: 0x4b,
+                    data: vec![4, 0],
+                });
+            }
+            let mut bytes = Vec::new();
+            chunks.write(&mut bytes).unwrap();
+            container.set_preset_chunk(&bytes, None).unwrap();
+            let mut file = std::fs::File::create(&path).unwrap();
+            container.write(&mut file).unwrap();
+            drop(file);
+            assert!(preset(&path, &[]).is_err());
+            let loaded = load_onto(&opened, &path, &[]).unwrap();
+            assert_eq!(loaded.name, "Detached");
+            assert_eq!(loaded.source_path, std::path::absolute(&fixture).ok());
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -622,12 +650,16 @@ mod tests {
 
     #[test]
     fn a_snapshots_group_effects_that_do_not_decode_are_an_error_not_none() {
-        let state = |groups: Option<Vec<u8>>| Snapshot {
-            groups: groups.map(|data| Chunk { id: 0x50, data }),
-            version: 1,
-            group_count: 2,
-            effect_children: Vec::new(),
-            persistent: Vec::new(),
+        let state = |groups: Option<Vec<u8>>| Decoded {
+            files: None,
+            state: Snapshot {
+                groups: groups.map(|data| Chunk { id: 0x50, data }),
+                version: 1,
+                group_count: 2,
+                effect_children: Vec::new(),
+                decoded_racks: Vec::new(),
+                persistent: Vec::new(),
+            },
         };
         assert!(matches!(Native::of(state(None)), Ok(None)), "script-only");
         // It says two groups and holds none of them.

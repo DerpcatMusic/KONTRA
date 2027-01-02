@@ -474,10 +474,12 @@ pub(crate) fn instrument(
     let mut slots = crate::effects::Slots::default();
     // A snapshot's racks and group effects stand in for the base's.
     let mut group_fx = Vec::new();
-    let snapshot_racks = native.is_some();
+    let mut decoded_racks = Vec::new();
     if let Some(native) = native {
         crate::effects::replace_racks(&mut program.0.children, native.racks);
         crate::snapshot::unmatched(native.groups.len(), groups.groups.len(), &mut notes);
+        impulses.snapshot_files = native.files;
+        decoded_racks = native.decoded_racks;
         group_fx = native.groups;
     }
     drop(phase);
@@ -523,8 +525,7 @@ pub(crate) fn instrument(
     }
     drop(phase);
     let phase = span("program racks");
-    impulses.snapshot = snapshot_racks;
-    let racks = crate::effects::program(&program, &mut impulses, &mut notes);
+    let racks = crate::effects::program(&program, decoded_racks, &mut impulses, &mut notes);
     let mut buses = racks.buses;
     (out.inserts, out.sends, out.main) = (racks.inserts, racks.sends, racks.main);
     if let Some(fp) = &prog_aet_fp {

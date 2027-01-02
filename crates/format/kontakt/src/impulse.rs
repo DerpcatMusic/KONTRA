@@ -70,6 +70,7 @@ pub(crate) struct Impulses<'a> {
     pub(crate) samples: Vec<ir::Sample>,
     /// The records read now are a snapshot's ([`Self::file`]).
     pub(crate) snapshot: bool,
+    pub(crate) snapshot_files: Option<HashMap<u32, String>>,
 }
 
 impl<'a> Impulses<'a> {
@@ -94,6 +95,7 @@ impl<'a> Impulses<'a> {
             out: Vec::new(),
             samples: Vec::new(),
             snapshot: false,
+            snapshot_files: None,
         }
     }
 
@@ -257,7 +259,7 @@ impl<'a> Impulses<'a> {
         }
     }
 
-    /// The other-file `index` a Convolution record names. A snapshot's
+    /// Snapshot indices refer to the snapshot’s own table. Without one, its
     /// records count the base's other files without the instrument's own
     /// (entry 0 of ANALOG STRINGS' and Una Corda's tables): every snapshot
     /// of both names index `n − 1` where the base record names `n`, and
@@ -265,6 +267,9 @@ impl<'a> Impulses<'a> {
     fn file(&self, index: u32) -> Option<String> {
         if !self.snapshot {
             return self.files.get(&index).cloned();
+        }
+        if let Some(files) = &self.snapshot_files {
+            return files.get(&index).cloned();
         }
         let own = self.path.file_name().map(|n| n.to_string_lossy());
         let mut others: Vec<_> = (self.files.iter())
@@ -488,6 +493,21 @@ fn resources_relative(path: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_impulses_use_their_own_file_ids() {
+        let path = Path::new("Base.nki");
+        let mut resolver = Resolver::new(path, None).unwrap();
+        let files = HashMap::from([(0, "Base.nki".into()), (1, "base.wav".into())]);
+        let mut ir = Impulses::new(files, &mut resolver, path, None, None);
+        ir.snapshot = true;
+        assert_eq!(ir.file(0).as_deref(), Some("base.wav"));
+        ir.snapshot_files = Some(HashMap::from([(1, "cabinet.ncw".into())]));
+        assert_eq!(ir.file(1).as_deref(), Some("cabinet.ncw"));
+        assert_eq!(ir.file(0), None);
+        ir.snapshot = false;
+        assert_eq!(ir.file(1).as_deref(), Some("base.wav"));
+    }
 
     #[test]
     fn resource_suffix_keeps_components_that_only_end_in_resources() {

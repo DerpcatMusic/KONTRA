@@ -18,6 +18,9 @@ pub struct Snapshot {
     pub version: u16,
     pub group_count: u32,
     pub effect_children: Vec<Chunk>,
+    /// Decoded 0x3a children in rack order (insert, send, optional main).
+    /// Keep the raw children for inspection and the original bus ordering.
+    pub decoded_racks: Vec<BParamArrayBParFX8>,
     /// All five Kontakt script slots, including empty/bypassed slots.
     pub persistent: Vec<Vec<String>>,
 }
@@ -135,6 +138,7 @@ impl TryFrom<&Chunk> for Snapshot {
         } else {
             false
         };
+        let mut decoded_racks = Vec::new();
         let (groups, group_count, mut effect_children) = if script_only {
             (None, 0, Vec::new())
         } else {
@@ -150,7 +154,7 @@ impl TryFrom<&Chunk> for Snapshot {
             // Snapshot v1/v2/v3 serialize instrument inserts, sends, then 16 buses.
             for _ in 0..2 {
                 let start = reader.position() as usize;
-                BParamArrayBParFX8::read(&mut reader, 8)?;
+                decoded_racks.push(BParamArrayBParFX8::read_snapshot(&mut reader, 8)?);
                 let end = reader.position() as usize;
                 effect_children.push(Chunk {
                     id: 0x3a,
@@ -171,7 +175,7 @@ impl TryFrom<&Chunk> for Snapshot {
             }
             if object.version == 3 {
                 let start = reader.position() as usize;
-                BParamArrayBParFX8::read(&mut reader, 8)?;
+                decoded_racks.push(BParamArrayBParFX8::read_snapshot(&mut reader, 8)?);
                 let end = reader.position() as usize;
                 effect_children.push(Chunk {
                     id: 0x3a,
@@ -201,7 +205,7 @@ impl TryFrom<&Chunk> for Snapshot {
         // Native [ref]: v2 places the main FX rack after the 5 script slots.
         if object.version == 2 {
             let start = reader.position() as usize;
-            BParamArrayBParFX8::read(&mut reader, 8)?;
+            decoded_racks.push(BParamArrayBParFX8::read_snapshot(&mut reader, 8)?);
             let end = reader.position() as usize;
             effect_children.push(Chunk {
                 id: 0x3a,
@@ -216,6 +220,7 @@ impl TryFrom<&Chunk> for Snapshot {
             groups,
             group_count,
             effect_children,
+            decoded_racks,
             persistent,
         })
     }
@@ -347,6 +352,82 @@ mod tests {
         let count_offset = 3 + 10 + 22 + 16 * 15 + 8;
         chunk.data[count_offset..count_offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(Snapshot::try_from(&chunk).is_err());
+    }
+
+    #[test]
+    fn reads_snapshot_v11_slot_word_racks_and_groups() {
+        // Compact group snapshot v2: v11 slot-word fx/internal/external arrays.
+        let mut group = vec![0, 2, 0];
+        group.extend([0u8; 24]);
+        group.extend([0, 0x11, 0]);
+        group.extend([0u8; 8 * 5]);
+        // BParSrcMode v0x102 mode 3 plus the two bytes a snapshot group keeps after it.
+        let mut source = vec![0x42; 32];
+        source[..3].copy_from_slice(&[0, 2, 1]);
+        source[3..7].copy_from_slice(&3u32.to_le_bytes());
+        for at in [11, 16, 29] {
+            source[at] = 0;
+        }
+        group.extend(&source);
+        group.extend([0, 0x11, 0]);
+        group.extend([0u8; 16 * 5]);
+        group.extend([0, 0x11, 0]);
+        group.extend([0u8; 32 * 5]);
+        group.push(1);
+        let mut groups = 1u32.to_le_bytes().to_vec();
+        groups.extend(group);
+
+        let mut public = Vec::new();
+        Chunk {
+            id: 0x33,
+            data: groups,
+        }
+        .write(&mut public)
+        .unwrap();
+        for rack in 0..2u32 {
+            public.extend([0, 0x11, 0]);
+            for slot in 0..8u32 {
+                let present = rack == 0 && slot == 1;
+                public.push(u8::from(present));
+                public.extend((0x100 + slot).to_le_bytes());
+                if present {
+                    Chunk {
+                        id: 0x25,
+                        data: b"authored".to_vec(),
+                    }
+                    .write(&mut public)
+                    .unwrap();
+                }
+            }
+        }
+        for _ in 0..16 {
+            public.extend([1, 0x11, 0]);
+            public.extend([0u8; 12]);
+        }
+        for _ in 0..5 {
+            public.extend(0u32.to_le_bytes());
+        }
+        let mut data = vec![0, 1, 0];
+        data.extend(public);
+        let saved = Snapshot::try_from(&Chunk { id: 0x4f, data }).unwrap();
+        assert_eq!(saved.group_count, 1);
+        assert_eq!(saved.effect_children.len(), 18);
+        assert_eq!(saved.effect_children[0].id, 0x3a);
+        assert_eq!(saved.decoded_racks.len(), 2);
+        assert_eq!(saved.decoded_racks[0].slot_words[1], 0x101);
+        assert_eq!(
+            saved.decoded_racks[0].items[1].as_ref().unwrap().data,
+            b"authored"
+        );
+        assert!(saved.decoded_racks[1].is_empty());
+        let groups = saved.group_snapshots().unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].1.fx.items.len(), 8);
+        assert_eq!(groups[0].1.fx.slot_words, [0; 8]);
+        assert_eq!(groups[0].1.internal.items.len(), 16);
+        assert_eq!(groups[0].1.internal.slot_words, [0; 16]);
+        assert_eq!(groups[0].1.external.items.len(), 32);
+        assert_eq!(groups[0].1.external.slot_words, [0; 32]);
     }
 
     #[test]
