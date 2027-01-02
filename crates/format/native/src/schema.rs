@@ -1280,6 +1280,9 @@ pub struct GroupSpec {
     pub speed: Option<f32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub held: Vec<HeldMetaSpec>,
+    /// The saved tempo of each zone's sample, as (zone id, quarter notes per minute).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub zone_tempos: Vec<(u32, f32)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cycling: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1342,6 +1345,7 @@ impl Default for GroupSpec {
             wavetable: None,
             generator: None,
             speed: None,
+            zone_tempos: Vec::new(),
             held: Vec::new(),
             cycling: None,
             glide: None,

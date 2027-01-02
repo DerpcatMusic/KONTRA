@@ -475,6 +475,10 @@ pub struct Group {
     /// Event-driven note triggers: when an event happens on a key this group
     /// covers, trigger another key with a fixed or inherited velocity.
     pub relays: Vec<Relay>,
+    /// The tempo in quarter notes per minute each zone's sample was recorded
+    /// at, as (zone id, tempo) sorted by id: what the Zone speed unit
+    /// stretches from. A zone without one is given a guess by its length.
+    pub zone_tempos: Vec<(u32, f32)>,
     pub zones: Vec<Zone>,
 }
 
@@ -640,6 +644,7 @@ impl Group {
         followers: Vec::new(),
         routes: Vec::new(),
         relays: Vec::new(),
+        zone_tempos: Vec::new(),
         zones: Vec::new(),
     };
 
@@ -647,6 +652,13 @@ impl Group {
     #[must_use]
     pub fn amp_split_index(&self) -> usize {
         usize::from(self.amp_split).min(self.inserts.len())
+    }
+
+    /// The saved tempo of zone `id` ([`Self::zone_tempos`]).
+    #[must_use]
+    pub fn zone_tempo(&self, id: u32) -> Option<f32> {
+        let at = self.zone_tempos.binary_search_by_key(&id, |t| t.0).ok()?;
+        self.zone_tempos.get(at).map(|t| t.1)
     }
 
     /// Effective wavetable descriptor: prefers [`Self::generator`] when it holds

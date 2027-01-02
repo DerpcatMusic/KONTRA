@@ -488,6 +488,12 @@ where
             speed: g.speed,
             voice_group: g.voice_group,
             held: g.held.iter().map(|h| (h.slot, h.key, h.value)).collect(),
+            zone_tempos: {
+                let mut tempos = g.zone_tempos.clone();
+                tempos.retain(|t| t.1.is_finite() && t.1 > 0.0);
+                tempos.sort_by_key(|t| t.0);
+                tempos
+            },
             cycling: g.cycling,
             glide: g.glide.map(|gl| ir::Glide {
                 scope: gl.scope,
@@ -882,6 +888,7 @@ pub fn from_ir_with_report(
             wavetable: g.wavetable.map(unmap_wavetable),
             generator,
             speed: g.speed,
+            zone_tempos: g.zone_tempos.clone(),
             held: g
                 .held
                 .iter()

@@ -119,7 +119,10 @@ impl ScriptExtras {
                 let key = ir::held_key("$ENGINE_PAR_SPEED_UNIT");
                 if let Some(unit) = crate::mod_pars::group_held(held, key, -1)
                     .and_then(|h| u8::try_from(h.2).ok())
-                    .filter(|&u| crate::source_mode::speed_unit_beats(u).is_some())
+                    .filter(|&u| {
+                        u == crate::source_mode::SPEED_UNIT_ZONE
+                            || crate::source_mode::speed_unit_beats(u).is_some()
+                    })
                 {
                     *speed_unit = unit;
                 }

@@ -52,13 +52,7 @@ pub(crate) fn apply_slot_source_mode_with(
         .copied()
         .unwrap_or(0);
     if unit >= 5 {
-        kontra_behaviour::source_mode::apply_speed_unit(
-            &mut deltas,
-            unit,
-            f64::from(tempo),
-            zone.region.end.saturating_sub(zone.region.start),
-            rate,
-        );
+        kontra_behaviour::source_mode::apply_speed_unit(&mut deltas, unit, f64::from(tempo), zone);
     }
     kontra_behaviour::source_mode::attach_group_mode_with_mods(
         &mut slot.voice,

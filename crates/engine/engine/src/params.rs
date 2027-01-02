@@ -769,8 +769,7 @@ impl Engine {
                         &mut deltas,
                         unit,
                         f64::from(self.tempo),
-                        z.region.end.saturating_sub(z.region.start),
-                        self.rate,
+                        z,
                     );
                 }
                 kontra_behaviour::source_mode::attach_group_mode_with_mods(

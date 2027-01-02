@@ -2,6 +2,7 @@
 //! beat-slice shaping, tone synthesis, and time/formant OLA engines).
 //! All processing is zero-allocation and real-time safe.
 
+use kontra_plan::Zone;
 use kontra_stream::{Decoded, Mix, StreamClient};
 use kontra_voice::{
     BeatMachineSpec, BeatSlice, HookCtx, HookState, Region, SampleInterpolation, SourceHookFn,
@@ -219,8 +220,11 @@ impl Default for SourceModDeltas {
     }
 }
 
-/// Maps Kontakt `$ENGINE_PAR_SPEED_UNIT` (`$NI_SYNC_UNIT_*`, `5..=22`) to beats per cycle.
-/// Returns `None` for `$NI_SYNC_UNIT_ABS` (`0`) or unrecognized values.
+/// `$NI_SYNC_UNIT_ZONE`: the speed follows the tempo each zone was saved with.
+pub const SPEED_UNIT_ZONE: u8 = 22;
+
+/// Maps Kontakt `$ENGINE_PAR_SPEED_UNIT` (`$NI_SYNC_UNIT_*`, `5..=21`) to beats per cycle.
+/// Returns `None` for `$NI_SYNC_UNIT_ABS` (`0`), [`SPEED_UNIT_ZONE`] or unrecognized values.
 #[must_use]
 pub const fn speed_unit_beats(unit: u8) -> Option<f64> {
     match unit {
@@ -241,26 +245,31 @@ pub const fn speed_unit_beats(unit: u8) -> Option<f64> {
         19 => Some(0.0625),     // 64TH
         20 => Some(1.0 / 24.0), // 64TH_TRIPLET
         21 => Some(0.015625),   // 256TH
-        22 => Some(1.0),        // ZONE (1 beat reference)
         _ => None,
     }
 }
 
-/// Applies `$ENGINE_PAR_SPEED_UNIT` tempo-sync scaling onto `deltas` using the
-/// zone's natural duration (`slice_frames / rate`) and host `tempo_bpm`.
-pub fn apply_speed_unit(
-    deltas: &mut SourceModDeltas,
-    unit: u8,
-    tempo_bpm: f64,
-    slice_frames: u64,
-    rate: u32,
-) {
-    if let Some(beats) = speed_unit_beats(unit) {
-        let target_sec = (beats * 60.0 / tempo_bpm.max(1.0)).max(1e-4);
-        let natural_sec = (slice_frames.max(1) as f64) / f64::from(rate.max(1));
-        deltas.speed_unit_scale = (natural_sec / target_sec).clamp(0.05, 4.0);
-        deltas.has_grain_speed = true;
-    }
+/// Applies `$ENGINE_PAR_SPEED_UNIT` tempo-sync scaling onto `deltas` at the host's
+/// `tempo_bpm`: a note unit fits the zone's played length to that note,
+/// [`SPEED_UNIT_ZONE`] moves the zone from its own tempo to the host's.
+pub fn apply_speed_unit(deltas: &mut SourceModDeltas, unit: u8, tempo_bpm: f64, zone: &Zone) {
+    let tempo = tempo_bpm.max(1.0);
+    let scale = if unit == SPEED_UNIT_ZONE {
+        let own = zone.tempo();
+        if own <= 0.0 {
+            return;
+        }
+        tempo / own
+    } else if let Some(beats) = speed_unit_beats(unit) {
+        let frames = zone.region.end.saturating_sub(zone.region.start).max(1);
+        // Speed 1 plays the sample at its own rate, whatever the engine's.
+        let natural_sec = frames as f64 / f64::from(zone.sample_rate.max(1));
+        natural_sec / (beats * 60.0 / tempo).max(1e-4)
+    } else {
+        return;
+    };
+    deltas.speed_unit_scale = scale.clamp(0.05, 4.0);
+    deltas.has_grain_speed = true;
 }
 
 /// Group/voice source-mode DSP parameters (normalized `0.0..=1.0` where continuous).

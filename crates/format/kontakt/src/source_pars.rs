@@ -125,10 +125,29 @@ pub(crate) fn decode_zone_slices(
     out
 }
 
-fn time_machine_unit(record: &BParSrcMode) -> Option<i32> {
-    // Zone needs the zone's own timing, even when a previous division remains.
-    if get_flag(record, "common_flag_16") == Some(true) {
+/// `$NI_SYNC_UNIT_ZONE`.
+const SPEED_UNIT_ZONE: i32 = 22;
+
+/// The tempo a zone's sample was recorded at. The zone saves its time
+/// signature and, as a float, how many bars the whole sample lasts (a trimmed
+/// zone still saves the whole sample's bars).
+pub(crate) fn zone_tempo(private: &[u8], frames: u64, rate: u32) -> Option<f32> {
+    let &[beats, division] = private.get(10..12)? else {
         return None;
+    };
+    let bars = f32::from_le_bytes(private.get(12..16)?.try_into().ok()?);
+    if beats == 0 || division == 0 || frames == 0 || rate == 0 || !bars.is_finite() {
+        return None;
+    }
+    let quarters = f64::from(bars) * f64::from(beats) * 4.0 / f64::from(division);
+    let tempo = quarters * 60.0 * f64::from(rate) / frames as f64;
+    (1.0..=10_000.0).contains(&tempo).then_some(tempo as f32)
+}
+
+fn time_machine_unit(record: &BParSrcMode) -> Option<i32> {
+    // Zone wins even when a previous division remains.
+    if get_flag(record, "common_flag_16") == Some(true) {
+        return Some(SPEED_UNIT_ZONE);
     }
     let beats = get_float(record, "timing_value");
     let unit = get_float(record, "timing_unit");
@@ -477,6 +496,30 @@ fn s1200_filter_mode(record: &BParSrcMode) -> Option<i32> {
 mod tests {
     use super::*;
     use ni_file::kontakt::objects::{SliceMarker as NiSliceMarker, SourceField};
+
+    #[test]
+    fn a_zones_tempo_comes_from_the_bars_its_whole_sample_lasts() {
+        let saved = |beats, division, bars: f32| {
+            let mut private = vec![0; 56];
+            private[10] = beats;
+            private[11] = division;
+            private[12..16].copy_from_slice(&bars.to_le_bytes());
+            private
+        };
+        // Two bars of 4/4 in 4 s are 8 quarter notes: 120.
+        assert_eq!(zone_tempo(&saved(4, 4, 2.0), 176_400, 44_100), Some(120.0));
+        // Two bars of 6/8 are 6 quarter notes.
+        assert_eq!(zone_tempo(&saved(6, 8, 2.0), 176_400, 44_100), Some(90.0));
+        for private in [
+            saved(4, 4, 0.0),
+            saved(4, 4, f32::NAN),
+            saved(0, 0, 2.0),
+            vec![0; 12],
+        ] {
+            assert_eq!(zone_tempo(&private, 176_400, 44_100), None);
+        }
+        assert_eq!(zone_tempo(&saved(4, 4, 2.0), 0, 44_100), None);
+    }
 
     #[test]
     fn legacy_time_machine_triplet_needs_no_unit_field() {
