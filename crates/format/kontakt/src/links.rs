@@ -4,8 +4,9 @@
 //! Each assignment is a BAutomationObject in the program's private data.
 //! Its reader (Kontakt 8.13 [ref]) takes, after the object's
 //! structured flag and version: the source kind ([ref], 0..=2), a
-//! byte, (0x70 only: a byte), the controller (u16), (0x71 only: an i32),
-//! an i32, the range's from and to (f32), and the parameter's name, which for a script control is
+//! byte, (0x70 only: a byte), the controller (u16), the slot (i32),
+//! (0x71 only: an i32), the range's from and to (f32), and the parameter's
+//! name, which for a script control is
 //! `pts_script_<knob|slider|switch|xy>_<slot>_<n>`: the slot's `n`th
 //! declared control of that kind. Dolce's Legato ties CC 1 to
 //! `pts_script_slider_2_40` (its Dynamics, slot 2's 41st slider) and
@@ -105,10 +106,12 @@ fn record(b: &[u8]) -> Option<(usize, Option<Found>)> {
         r.u8()?;
     }
     let cc = r.u16()?;
-    // Where the parameter is, as a script addresses it: its slot (0x71 on),
-    // then its generic index.
-    let slot = if version == 0x71 { r.i32()? } else { 0 };
-    r.i32()?;
+    // Where the parameter is, as a script addresses it: its slot, then (0x71
+    // on) its generic index.
+    let slot = r.i32()?;
+    if version == 0x71 {
+        r.i32()?;
+    }
     let (from, to) = (r.f32()?, r.f32()?);
     let len = usize::try_from(r.u32()?).ok().filter(|&n| n <= 256)?;
     let name = std::str::from_utf8(r.bytes(len)?).ok()?;
@@ -277,5 +280,15 @@ mod tests {
         assert_eq!(others, ["tape_gain"]);
         assert!((knobs[0].place(127) - 1.0).abs() < 1e-6);
         assert!((knobs[0].place(0) - 0.15).abs() < 1e-6);
+
+        // An older record has one byte more and no generic index.
+        let mut b = vec![0, 0x70, 0, 1, 0, 0, 0, 0, 0, 83, 0];
+        b.extend(5i32.to_le_bytes());
+        b.extend(0f32.to_le_bytes());
+        b.extend(1f32.to_le_bytes());
+        b.extend(25u32.to_le_bytes());
+        b.extend(b"insert_effect_output_gain");
+        let (knobs, _) = super::group_links(&b);
+        assert_eq!(knobs, [link(83, InsertOutput, 5, 0.0)]);
     }
 }

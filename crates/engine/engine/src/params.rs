@@ -1316,6 +1316,8 @@ impl Engine {
     }
 
     fn refresh_group_envelopes(&mut self, group_id: u32) {
+        // What a key-up modulates again, so before modulation.
+        let release = (self.groups.get(group_id as usize)).map(|g| g.envelope.release);
         let mut next = self.first_group_slot(group_id as usize);
         while next < self.live_end {
             let i = next;
@@ -1333,6 +1335,7 @@ impl Engine {
             });
             if let (Some(env), Some(slot)) = (target, self.voices.get_mut(i)) {
                 slot.voice.update_envelope(env);
+                slot.release_base = release.unwrap_or(slot.release_base);
             }
         }
     }
