@@ -44,7 +44,7 @@ pub use engine_par::{
 pub use generator::Generator;
 pub use graph::{AudioGraph, ChannelLayout, EffectId, GraphEdge, GraphNode, GraphNodeKind, NodeId};
 pub use kontra_law::{FormulaId, Section, Sections, Stage, common};
-pub use link::{CcLink, KnobMod, Linked};
+pub use link::{CcLink, GroupKnob, KnobLink, KnobMod, Linked};
 pub use model::{
     EffectModel, ModelId, eval_model, eval_model_effect, model, register_model, register_test_model,
 };
@@ -475,6 +475,8 @@ pub struct Group {
     /// Event-driven note triggers: when an event happens on a key this group
     /// covers, trigger another key with a fixed or inherited velocity.
     pub relays: Vec<Relay>,
+    /// Controllers that move this group's knobs.
+    pub knob_links: Vec<KnobLink>,
     pub zones: Vec<Zone>,
 }
 
@@ -640,6 +642,7 @@ impl Group {
         followers: Vec::new(),
         routes: Vec::new(),
         relays: Vec::new(),
+        knob_links: Vec::new(),
         zones: Vec::new(),
     };
 

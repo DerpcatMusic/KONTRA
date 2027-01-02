@@ -1300,6 +1300,14 @@ fn translate_group(
             None
         }
     };
+    let (knob_links, other_links) = crate::links::group_links(&group.0.private_data);
+    for name in other_links {
+        notes.add(
+            ir::Impact::Audible,
+            &format!("MIDI automation of {name}"),
+            &v.name,
+        );
+    }
     let stream_mode = source_identity.map_or(0, |s| s.mode);
     if !is_supported_source_mode(stream_mode) {
         notes.add(
@@ -1332,6 +1340,7 @@ fn translate_group(
         // the zone's S.Mod is ignored and no offset applies.
         offset_limited: stream_mode == 3,
         purged: source_identity.is_some_and(|s| s.flag == 1),
+        knob_links,
         stream: laws::stream(stream_mode, base.preload),
         // Tone Machine (1) and Time Machine 1/2/Pro (2/5/8) read `g.speed` via
         // `VoiceStart.speed`; Beat Machine (4) carries saved speed in source metadata.
@@ -2751,12 +2760,14 @@ mod tests {
                 from: 1.0,
                 to: 0.0,
                 name: "volume".into(),
+                slot: -1,
             },
             crate::links::HostLink {
                 cc: 7,
                 from: 0.0,
                 to: 1.0,
                 name: "volume".into(),
+                slot: -1,
             },
         ];
         super::apply_host_links(&mut groups, &links, &mut notes);
@@ -2879,18 +2890,21 @@ mod tests {
                 from: 0.0,
                 to: 0.793_7,
                 name: "volume".into(),
+                slot: -1,
             },
             crate::links::HostLink {
                 cc: 10,
                 from: -1.0,
                 to: 1.0,
                 name: "pan".into(),
+                slot: -1,
             },
             crate::links::HostLink {
                 cc: 21,
                 from: 0.0,
                 to: 1.0,
                 name: "unknownTarget".into(),
+                slot: -1,
             },
         ];
         super::apply_host_links(&mut groups, &links, &mut notes);

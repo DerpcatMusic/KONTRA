@@ -1697,6 +1697,13 @@ fn round_trips_full_groups_zones_loops_mods_scripts_impulses_and_hat_control() {
             names: vec!["cutoff".into()],
             depths: vec![0.6],
         }],
+        knob_links: vec![ir::KnobLink {
+            cc: 83,
+            knob: ir::GroupKnob::InsertOutput,
+            slot: 5,
+            from: 0.25,
+            to: 1.0,
+        }],
         relays: vec![
             ir::Relay {
                 on: ir::RelayOn::NoteOff,

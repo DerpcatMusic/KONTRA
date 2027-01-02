@@ -7,8 +7,8 @@ use crate::Error;
 use crate::effects_schema::{map_effect, unmap_effect};
 use crate::schema::{
     AudioGraphSpec, BalanceSpec, ChannelLayoutSpec, CrossfadeControlSpec, CrossfadeLawSpec,
-    DialectSpec, EnergyChannelsSpec, Exp2Spec, GraphEdgeSpec, GraphNodeSpec, JoinSpec, LinkedSpec,
-    RrScopeSpec, StealSpec, TriggerSpec,
+    DialectSpec, EnergyChannelsSpec, Exp2Spec, GraphEdgeSpec, GraphNodeSpec, GroupKnobSpec,
+    JoinSpec, LinkedSpec, RrScopeSpec, StealSpec, TriggerSpec,
 };
 
 /// Generates a bidirectional pair of `const fn` mappers from a single variant table.
@@ -53,6 +53,9 @@ bidi_enum!(unit map_balance / unmap_balance : BalanceSpec => ir::Balance {
 });
 bidi_enum!(unit map_energy_channels / unmap_energy_channels : EnergyChannelsSpec => ir::EnergyChannels {
     Loudest, Mean
+});
+bidi_enum!(unit map_group_knob / unmap_group_knob : GroupKnobSpec => ir::GroupKnob {
+    Attack, Hold, Decay, Sustain, Release, InsertOutput
 });
 bidi_enum!(unit map_dialect / unmap_dialect : DialectSpec => ir::Dialect {
     Lua, Ksp

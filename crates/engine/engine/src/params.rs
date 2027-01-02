@@ -746,6 +746,25 @@ impl Engine {
         self.apply_resolved_engine_par(None, par, value, group, slot, generic)
     }
 
+    /// Moves the group knobs tied to controller `cc` ([`ir::KnobLink`]).
+    pub(crate) fn move_linked_knobs(&mut self, cc: u8, value: u8) {
+        let mut at = (self.plan.knob_links).partition_point(|(_, l)| l.cc < cc);
+        while let Some(&(group, link)) = self.plan.knob_links.get(at).filter(|(_, l)| l.cc == cc) {
+            let par = match link.knob {
+                ir::GroupKnob::Attack => EnginePar::Attack,
+                ir::GroupKnob::Hold => EnginePar::Hold,
+                ir::GroupKnob::Decay => EnginePar::Decay,
+                ir::GroupKnob::Sustain => EnginePar::Sustain,
+                ir::GroupKnob::Release => EnginePar::Release,
+                ir::GroupKnob::InsertOutput => EnginePar::EffectOutput,
+            };
+            let place = (link.place(value) * 1e6).round() as i32;
+            let group = i32::try_from(group).unwrap_or(i32::MAX);
+            self.apply_resolved_engine_par(None, par, place, group, link.slot.into(), -1);
+            at += 1;
+        }
+    }
+
     fn reattach_group_source_mode(&mut self, gi: usize, speed_unit: Option<u8>) {
         let Some(g) = self.groups.get(gi) else {
             return;
@@ -1297,6 +1316,8 @@ impl Engine {
     }
 
     fn refresh_group_envelopes(&mut self, group_id: u32) {
+        // What a key-up modulates again, so before modulation.
+        let release = (self.groups.get(group_id as usize)).map(|g| g.envelope.release);
         let mut next = self.first_group_slot(group_id as usize);
         while next < self.live_end {
             let i = next;
@@ -1314,6 +1335,7 @@ impl Engine {
             });
             if let (Some(env), Some(slot)) = (target, self.voices.get_mut(i)) {
                 slot.voice.update_envelope(env);
+                slot.release_base = release.unwrap_or(slot.release_base);
             }
         }
     }
@@ -1391,6 +1413,7 @@ impl Engine {
             for ch in (0u8..).take(kontra_behaviour::CHANNELS) {
                 self.behaviour.set_cc(ch, cc, value);
             }
+            self.move_linked_knobs(cc, value);
             self.refresh_all(Some(cc));
         }
     }
