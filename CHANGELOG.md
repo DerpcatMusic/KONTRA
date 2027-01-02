@@ -11,6 +11,35 @@ About box shows this file, embedded when the plugin is built.
 See [how changes reach the release notes](CONTRIBUTING.md#pull-requests-commits-and-releases).
 The hand-written notes of the 0.3 series (the previous engine) live in git history (`docs/history/CHANGELOG-0.3.md`).
 
+## 1.6.2 (2027-01-02)
+
+> Major release delivering a 50%+ audio-thread CPU overhaul (sub-1 ms worst-case callbacks), a unified Perform/Sound/Mod/FX redesign, signed in-app auto-updates, custom Luau UI layers, and broad format parity fixes.
+
+### Features
+- feat: **Signed in-app auto-updates** — KONTRA now checks its own DerpcatMusic releases with embedded Ed25519 signature verification (open Settings or About -> Updates).
+- feat: **Native instruments & Luau UI** — Tagged recording rules with mic trims and MIDI-controlled dynamic blends, plus custom Luau controls with vector layers alongside native maps.
+- feat: **Signal graph, mixer rail & Health** — Trace groups to mixer channels, compare bus effects side-by-side, inspect 1-minute CPU history, and separate dormant samples from real load errors.
+
+### Performance
+- optimization: **Polyphonic playback & latency tails** — Cut audio-thread median time up to 54% and worst-case callback spikes by 88–93% across dense multi-mic, brass, wavetable, and voice-steal workloads.
+- optimization: **Voice & filter engine** — Accelerated unity-pitch playback, sine oscillators, granular clouds, wavetables, envelopes, fades, and resonant/ladder/one-pole filters across portable x86-64 and AVX2/AVX-512 CPUs.
+- optimization: **Compressed samples & streaming** — Over 2× faster NCW decoding, up to 4.8× faster 24-bit PCM mixdown, direct cross-block cache hits, and 1.5× faster wavetable prep.
+- optimization: **Scripted instruments** — Over 2× faster Luau callbacks with zero audio-thread allocations, plus faster KSP execution, event handling, and host queries.
+- optimization: **Effect racks & editor speed** — Skip silent buses, effect chains, and idle meters during playback; partial UI redraws and cached styling cut per-frame rendering overhead.
+
+### Interface & Workflow
+- improvement: **Unified bottom Modulators dock** — Persistent LFO, Env, Play, and Macro bank shared across Sound and Mod with high-contrast active keycaps across all 16 slots and dim vacant positions.
+- improvement: **Welded Perform & Sound layout** — Replaced floating cards with hairline-welded bands, thinned Macros into a top strip, and tucked Amp Env and filter titles inside their curve plots.
+- improvement: **Compact horizontal FX chains** — Redesigned group and bus inserts into wrapping ~1/3-size cards with aligned signal arrows and horizontal drag-reordering.
+- improvement: **Mod indicators, Browser & Settings** — Compact top-half mod depth pies, vector script menu chevrons, folder-scoped browsing with direct snapshot loading, and crisp fractional-scale alignment.
+
+### Format Compatibility & Fixes
+- fix: **Kontakt effects & modulation** — Fixed tempo-sync decoding and unsyncing (EP Preamps, Reverb Delight, Ring Mod), live compressor retention, 3-band EQ scripting, and poly/channel aftertouch separation.
+- fix: **Kontakt libraries & scripts** — Added support for older wavetable presets, large archived wallpapers (up to 48 MiB), `_pgs_changed` callbacks, trailing-point reals, and reliable Time Machine / array recall.
+- fix: **Toontrack effects** — Fixed silent 0%-repeat slapback and stereo balance on delays, plus accurate rate scaling, tempo-sync divisions, and color range on chorus, vibrato, and flanger.
+- fix: **UVI instruments** — Full static and live Digital EQ support (overall gain, transpose, band-pass, notch), stacked oscillator layer settings, and accurate control-to-insert routing.
+- fix: **Ample instruments & portable builds** — Wired explicit play modes (Instrument/Keyboard/Solo), envelope decay/sustain, pedal tone stack, multi-tap stereo delay, and portable x86-64 release compilation.
+
 ## 1.6.1 (2027-01-02)
 
 > Massive audio-thread CPU overhaul (50%+ faster polyphonic playback, sub-1 ms worst-case callbacks), principled UI redesign across Perform/Sound/Mod/FX, and broad Kontakt, UVI, Toontrack, and Ample format parity fixes.
