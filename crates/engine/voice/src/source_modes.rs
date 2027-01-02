@@ -182,6 +182,28 @@ fn effective_region_start(region: &Region, loops: &[Loop]) -> u64 {
         .map(|l| l.start)
         .fold(region.start, u64::min)
 }
+/// Calls `f(offset, first, frames)` for the source frames a cursor moving
+/// forward from `low` reads over the next `len` frames, through the loop it
+/// plays; `offset` counts from `low`.
+pub(crate) fn forward_runs(
+    region: &Region,
+    loops: &[Loop],
+    released: bool,
+    (low, len): (u64, u64),
+    mut f: impl FnMut(u64, u64, u64),
+) {
+    let looped = active_loop_entry(loops, released).map(|(_, l)| l);
+    let end = looped.map_or(region.end, |l| l.end);
+    let first = end.saturating_sub(low).min(len);
+    if first > 0 {
+        f(0, low, first);
+    }
+    if let Some(l) = looped.filter(|_| first < len) {
+        // The crossfade at the loop's end reads the frames before its start.
+        let from = l.start.saturating_sub(l.crossfade);
+        f(first, from, (len - first).min(l.end - from));
+    }
+}
 #[inline]
 fn wrap_in(p: f64, ls: f64, le: f64) -> f64 {
     ls + (p - ls).rem_euclid(le - ls)
@@ -1477,6 +1499,40 @@ impl SourceModeEngine {
             ModeInner::ToneMachine(_) => 512.0,
             _ => 1.0,
         }
+    }
+    /// The source frames a time-stretching mode reads around its own cursor:
+    /// (lowest frame, frames from there it may read before it moves, source
+    /// frames it moves per output frame). `None` for the modes that keep to
+    /// the voice's cursor.
+    pub(crate) fn stretch_reads(
+        &self,
+        start: u64,
+        (step, speed, rate_ratio): (f64, f64, f64),
+    ) -> Option<(u64, f64, f64)> {
+        let start = start as f64;
+        let moves = |own: f64| (own * speed).clamp(0.05, 8.0) * rate_ratio;
+        let grain = self.ola_grain_len() * step;
+        // (cursors, own speed, frames read before them, frames read after them)
+        let (ola, own, before, after) = match &self.inner {
+            ModeInner::TimeMachinePro(s) => {
+                let half = STFT_HALF as f64 * step.max(rate_ratio);
+                let low = (s.read_pos.max(start) - half).max(0.0);
+                return Some((low as u64, 2.0 * half, moves(s.spec.speed)));
+            }
+            ModeInner::TimeMachine1(s) => (&s.ola, s.spec.speed, 0.0, grain),
+            // A grain restarts up to this far either side of the cursor.
+            ModeInner::TimeMachine2(s) => {
+                let search = (WSOLA_SEARCH * WSOLA_MAX_SCALE) as f64 * step;
+                (&s.ola, s.spec.speed, search, grain + search)
+            }
+            // At most 2048 steps, at up to four times the formant.
+            ModeInner::ToneMachine(s) => (&s.ola, s.spec.speed, 0.0, 8192.0 * rate_ratio),
+            ModeInner::None | ModeInner::BeatMachine(_) | ModeInner::Vintage(_) => return None,
+        };
+        let (cursor, [a, b]) = (ola.cursor.max(start), ola.grain_pos.map(|g| g.max(start)));
+        let low = (cursor.min(a).min(b) - before).max(0.0);
+        let high = cursor.max(a).max(b) + after;
+        Some((low as u64, high - low, moves(own)))
     }
     #[must_use]
     pub fn grain_phase(&self) -> f64 {

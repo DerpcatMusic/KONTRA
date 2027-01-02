@@ -1362,7 +1362,8 @@ fn dsp_primitives_are_not_duplicated_and_no_dead_oracle_cores() {
     // split-FFT convolver scheduling + phase stagger, and post-feedback ModDelay boost shelf (44,519).
     const DSP_CAP: usize = 44_535;
     // - `crates/engine/voice` (9,368): bounded continuous linear/cubic spans and cached extreme-pitch sinc coefficients.
-    const VOICE_CAP: usize = 9_380;
+    //   Stretching source modes stream around their own cursor and loop (9,471).
+    const VOICE_CAP: usize = 9_475;
     // Parity Lane 2: F4 $ALL_GROUPS batch purge/unpurge, H1 read-only par accessors + CSR follow_groups +
     // awake chain tracking, and H4 lock-free DiskIrPool off-thread disk IR staging (20,265).
     // UVI CPU wave: SIMD batch dispatch for OnePole/Huovilainen/ZeroDelay & zero-gain UVI zone culling (20,292).

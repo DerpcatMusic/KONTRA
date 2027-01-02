@@ -1049,6 +1049,39 @@ impl VoiceCore {
         alive
     }
 
+    /// Asks for the frames a stretching source mode reads: it moves through the
+    /// sample at its own speed, so the voice's own cursor ends up elsewhere.
+    fn prefetch_stretch(
+        &mut self,
+        region: &Region,
+        client: &StreamClient,
+        now: u64,
+        (low, span, moves): (u64, f64, f64),
+    ) {
+        let at = low as i64;
+        if self.mode != RenderMode::Offline
+            && self.last_prefetch_released == self.released
+            && at >= self.last_prefetch_pos
+            && at < self.last_prefetch_pos.saturating_add(512)
+        {
+            return;
+        }
+        let sample = &region.sample;
+        let ahead = ((LOOKAHEAD * moves) as usize)
+            .min(client.lookahead_limit(sample))
+            .max(AHEAD.max(512 + (moves * 128.0).ceil() as usize));
+        let reads = (low, ahead as u64 + span.ceil() as u64);
+        let released = self.released_opt().is_some();
+        let fetch = |offset: u64, first, count| {
+            // The mode may read the first `span` frames right away.
+            let due = now + ((offset as f64 - span).max(0.0) / moves) as u64;
+            sample.prefetch(client, first, count, due, moves, false);
+        };
+        source_modes::forward_runs(region, self.loops_slice(), released, reads, fetch);
+        self.last_prefetch_pos = at;
+        self.last_prefetch_released = self.released;
+    }
+
     fn render_with_region<const POST: bool, const PLAIN: bool, const PRE_AMP: bool>(
         &mut self,
         region: &Region,
@@ -1068,7 +1101,17 @@ impl VoiceCore {
         let custom_mode = !synth && (self.flags & CUSTOM_MODE_MASK) != 0;
         let unity =
             !stretched && self.ramp.per_frame == 0.0 && self.step == 1.0 && self.loop_tune == 1.0;
-        if !synth && !region.sample.is_all_pinned() {
+        let streamed = !synth && !region.sample.is_all_pinned();
+        if streamed
+            && !region.reverse
+            && self.has_flag(FLAG_SOURCE_ENGINE)
+            && let Some(reads) = (self.cold.source_engine).stretch_reads(
+                region.start,
+                (self.step(), self.speed, self.cold.rate_ratio),
+            )
+        {
+            self.prefetch_stretch(region, client, now, reads);
+        } else if streamed {
             let cur = if unity {
                 self.anchor + self.elapsed as f64
             } else {

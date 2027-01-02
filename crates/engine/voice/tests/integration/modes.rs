@@ -1639,3 +1639,64 @@ fn time_machine_pro_close_loop_spanning_window_preserves_exit_history_and_next_l
         "finite tight loop B must exhaust cleanly to silence (tail_peak={fin_tail_peak})"
     );
 }
+
+/// A Time Machine voice moves through its sample at its own speed, and the
+/// disk stream follows it: nothing is missing far past the pinned head, in
+/// a loop or out of one.
+#[test]
+fn a_streamed_time_machine_voice_finds_its_sample_at_any_speed() {
+    const SECOND: u64 = RATE as u64;
+    let engines = |speed| {
+        [
+            SourceModeSpec::TimeMachine1(TimeMachine1Spec {
+                speed,
+                ..Default::default()
+            }),
+            SourceModeSpec::TimeMachine2(TimeMachine2Spec {
+                speed,
+                ..Default::default()
+            }),
+            SourceModeSpec::TimeMachinePro(TimeMachineProSpec {
+                speed,
+                keep_formants: true,
+                formant_shift: 0.0,
+                envelope_order: 0.5,
+                out_rate: RATE,
+            }),
+        ]
+    };
+    for (speed, loops) in [(2.0, false), (1.4, true), (0.5, false)] {
+        for (i, spec) in engines(speed).into_iter().enumerate() {
+            let mut store = Store::new(StoreConfig::DEFAULT).unwrap();
+            let client = store.client();
+            let name = format!("streamed-tm{i}-{speed}");
+            let mut region = region_fn(&mut store, &name, 20 * SECOND, SECOND / 4, |n| {
+                0.5 * noise(n)
+            })
+            .unwrap();
+            if loops {
+                region.loops = Region::pack_loops([Loop {
+                    start: 2 * SECOND,
+                    end: 4 * SECOND,
+                    crossfade: 4_800,
+                    count: 0,
+                    alternating: false,
+                    until_release: false,
+                    tune_ratio: 1.0,
+                }]);
+            }
+            // Resampled as a transposed note is, so the pitch and the speed differ.
+            let mut voice = Voice::allocate();
+            voice.start(start(region, 1.2, Ahdsr::GATE));
+            voice.configure_source_mode(Some(&spec));
+            let mut scratch = Scratch::allocate();
+            for block in 0..8 * SECOND / 512 {
+                let mut out = [[0.0; 2]; 512];
+                voice.render(&mut scratch, &client, block * 512, &mut out);
+                assert!(client.settle(std::time::Duration::from_secs(5)));
+            }
+            assert!(voice.is_active(), "{name}: ended early");
+            assert_eq!(voice.missing_frames(), 0, "{name}: missing frames");
+        }
+    }
+}
