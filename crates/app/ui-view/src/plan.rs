@@ -627,7 +627,8 @@ pub(super) fn text_insets(
 
 /// How a widget's words align across it, and where their first line's top
 /// sits: a label's at its top when `label_from_top` (Kontakt), explicit
-/// lines always at the top, anything else in its middle.
+/// lines always at the top, anything else in its middle. Where a label may
+/// sit at its top, its line never starts above it.
 fn placed(
     words: &str,
     style: Option<&model::TextStyle>,
@@ -654,11 +655,15 @@ fn placed(
         && height > line * 1.5;
     let from_top = words.contains('\n')
         || (label && label_from_top && widget.images.is_empty() && !centered_pill_label);
-    let top = widget
-        .text_y
-        .map_or(if from_top { 0. } else { (height - line) / 2. }, |y| {
-            f64::from(y) * scale
-        });
+    let middle = (height - line) / 2.;
+    let top = match widget.text_y {
+        Some(y) => f64::from(y) * scale,
+        None if from_top => 0.,
+        // A pictured label shorter than its line keeps the line's top: a
+        // picture font's rows are often taller than the label (Noire).
+        None if label && label_from_top => middle.max(0.),
+        None => middle,
+    };
     (align, top)
 }
 
@@ -862,6 +867,51 @@ mod tests {
             )
             .top > 0.
         );
+    }
+
+    /// Noire's labels are 20 high with a transparent picture behind them, in
+    /// a picture font whose rows are 35 high: centred, the row started 7.5
+    /// above the label and lost the top of every letter.
+    #[test]
+    fn a_pictured_label_shorter_than_its_picture_font_keeps_the_top_of_its_letters() {
+        let mut label = model::Widget::new(
+            "$label",
+            PageRef(0),
+            model::Rect::new(0, 0, 90, 20),
+            model::Kind::Label,
+        );
+        label.images.push(model::ImageUse::new(
+            model::AssetRef(0),
+            model::Role::Background,
+        ));
+        let top = |label: &model::Widget, line| {
+            glyphs("Color", None, label, (90., 20.), (1., line), |_| Some(7))
+                .first()
+                .map(|g| g.y)
+        };
+        assert_eq!(top(&label, 35.), Some(0.));
+        assert_eq!(top(&label, 10.), Some(5.), "a line that fits stays centred");
+        label.text_y = Some(-3);
+        assert_eq!(top(&label, 35.), Some(-3.), "an authored offset is kept");
+    }
+
+    /// A Falcon label's line is taller than a short label on purpose: centred,
+    /// it starts above the label and its words sit in the middle.
+    #[test]
+    fn a_short_falcon_label_keeps_its_words_in_its_middle() {
+        let label = model::Widget::new(
+            "label",
+            PageRef(0),
+            model::Rect::new(0, 0, 90, 14),
+            model::Kind::Label,
+        );
+        let style = model::TextStyle {
+            size: Some(12.),
+            ..Default::default()
+        };
+        let policy = model::TextPolicy::FALCON_LUA;
+        let text = text("Color", Some(&style), &label, (14., 1., 1.), &policy);
+        assert_eq!((text.line, text.top), (18., -2.));
     }
 
     #[test]
