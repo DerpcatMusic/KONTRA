@@ -1049,6 +1049,25 @@ impl VoiceCore {
         alive
     }
 
+    /// Asks for the frames a stretching source mode reads: it moves through the
+    /// sample at its own speed, so the voice's own cursor ends up elsewhere.
+    fn prefetch_stretch(
+        &self,
+        region: &Region,
+        client: &StreamClient,
+        now: u64,
+        reads: &source_modes::StretchReads,
+    ) {
+        let (sample, moves) = (&region.sample, reads.moves);
+        let ahead = ((LOOKAHEAD * moves) as usize)
+            .min(client.lookahead_limit(sample))
+            .max(AHEAD.max(512 + (moves * 128.0).ceil() as usize));
+        let playing = (region, self.loops_slice(), self.released_opt().is_some());
+        reads.requests(playing, ahead as u64, |first, frames, due, pace| {
+            sample.prefetch(client, first, frames, now + due, pace, false);
+        });
+    }
+
     fn render_with_region<const POST: bool, const PLAIN: bool, const PRE_AMP: bool>(
         &mut self,
         region: &Region,
@@ -1068,7 +1087,17 @@ impl VoiceCore {
         let custom_mode = !synth && (self.flags & CUSTOM_MODE_MASK) != 0;
         let unity =
             !stretched && self.ramp.per_frame == 0.0 && self.step == 1.0 && self.loop_tune == 1.0;
-        if !synth && !region.sample.is_all_pinned() {
+        let streamed = !synth && !region.sample.is_all_pinned();
+        if streamed
+            && !region.reverse
+            && self.has_flag(FLAG_SOURCE_ENGINE)
+            && let Some(reads) = (self.cold.source_engine).stretch_reads(
+                region.start,
+                (self.step(), self.speed, self.cold.rate_ratio),
+            )
+        {
+            self.prefetch_stretch(region, client, now, &reads);
+        } else if streamed {
             let cur = if unity {
                 self.anchor + self.elapsed as f64
             } else {

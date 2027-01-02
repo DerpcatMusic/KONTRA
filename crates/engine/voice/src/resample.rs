@@ -7,7 +7,7 @@ const SINC_CUTOFF: f64 = 0.90;
 /// Kaiser window beta parameter (~67 dB stopband attenuation).
 const KAISER_BETA: f64 = 6.5;
 /// Maximum source tap radius per side (limits work at high ratios).
-const MAX_SINC_HALF: usize = 32;
+pub(crate) const MAX_SINC_HALF: usize = 32;
 /// Lookup table resolution over `[0, SINC_LOBES]`.
 pub(crate) const SINC_TABLE_LEN: usize = 2048;
 /// The table's stored length: zeros past [`SINC_TABLE_LEN`], a power of two
