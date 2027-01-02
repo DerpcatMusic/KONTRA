@@ -331,12 +331,16 @@ fn edit_fx_renders_stacked_active_cards_breadcrumb_and_reusable_strip_at_both_si
         assert!(bench.ui.rect("ed-0-fxc-ch-0-strip").is_none());
         let _stack_scroll = bench.rect("ed-0-fxc-scroll");
 
-        // ONLY active slots (0 and 1) render cards; empty slots 2..8 produce zero cards.
+        // ONLY active slots (0 and 1) render compact horizontal chain cards; empty slots 2..8 produce zero cards.
         let card0 = bench.rect("ed-0-fxc-rack-card-0");
         let card1 = bench.rect("ed-0-fxc-rack-card-1");
         assert!(
-            card0.y + card0.h < card1.y,
-            "vertical stack order at {size:?}"
+            card0.w < size.0 * 0.35 && card1.w < size.0 * 0.35,
+            "compact FX chain devices must stay ~1/3 pane width at {size:?}: {card0:?} {card1:?}"
+        );
+        assert!(
+            card0.x + card0.w < card1.x,
+            "horizontal left-to-right chain order at {size:?}: {card0:?} -> {card1:?}"
         );
         for empty_slot in 2..8 {
             assert!(
@@ -352,11 +356,11 @@ fn edit_fx_renders_stacked_active_cards_breadcrumb_and_reusable_strip_at_both_si
         assert!(bench.ui.rect("ed-0-fxc-rack-s-0-p-0-mod").is_some());
         assert!(bench.ui.rect("ed-0-fxc-rack-s-0-p-0-mod-mod-0").is_some());
 
-        // Single + Add Effect trigger at bottom of stack.
+        // Single + Add Effect trigger sits immediately after the last device in the chain.
         let add_btn = bench.rect("ed-0-fxc-rack-add");
         assert!(
-            add_btn.y >= card1.y + card1.h,
-            "add trigger below active cards"
+            add_btn.x >= card1.x + card1.w || add_btn.y >= card1.y + card1.h,
+            "add trigger follows active cards at {size:?}: {card1:?} {add_btn:?}"
         );
 
         let pix = bench.render(1.0);

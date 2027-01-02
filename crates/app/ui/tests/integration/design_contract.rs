@@ -280,7 +280,7 @@ const PAGES: [PageSpec; 4] = [
         false,
         &[
             ("ed-0-mod-lfo-add", Plane::Panel),
-            ("ed-0-mod-env-curve", Plane::Well),
+            ("ed-0-mod-lfo-0-curve", Plane::Well),
         ],
     ),
     (

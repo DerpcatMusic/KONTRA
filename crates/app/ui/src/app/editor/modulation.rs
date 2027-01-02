@@ -1,13 +1,11 @@
-//! Modulation Studio: Vital / Serum 2 / Modulith 3-zone workspace.
+//! Modulation Studio: unified two-stage workspace matching `Sound`'s bottom modulator dock.
 //!
-//! 1. **Top Band (`mod_dock`)**: Compact live-thumbnail LFO (up to 16) + Envelope tiles and a
-//!    compact Played Sources / Macros strip — every source equipped with a draggable `+`
-//!    handle via [`super::mod_link::source`].
-//! 2. **Center Stage (`mod_dock`)**: ONE spacious `ui::section` showing only the currently selected
-//!    modulator (`state.selected_mod`) at full precision, with breathable `ui::fields` beneath.
-//! 3. **Bottom Stage (`modulation`)**: Modulation Routes Matrix with `All` / `Selected` source
-//!    filter, `mod_link::target` quick destinations (standard + active Group FX params), bipolar
-//!    Depth sliders (`EditOp::SetModRouteDepth`), On/Off bypass, Remove `×`, and `[+ Route]`.
+//! 1. **Upper Stage (`modulation`)**: Action header (`+ LFO`, `+ Env`, `+ Macro`, optional Group
+//!    picker) over the scrollable Modulation Routes Matrix with `All` / `Selected` source filter,
+//!    `mod_link::target` quick destinations (standard + active Group FX params), bipolar Depth
+//!    sliders (`EditOp::SetModRouteDepth`), On/Off bypass, Remove `×`, and `[+ Route]`.
+//! 2. **Bottom Dock (`mod_dock`)**: Shared bottom modulator bank (`LFO`, `Env`, `Play`, `Mac`
+//!    keycaps with drag-to-connect) beside the single precision editor for `state.selected_mod`.
 
 use kontra_design::icons::Icon;
 use kontra_design::ui::{self, ParamKind, Plane, PressTone, SwitchKind, TextSize, TextTone};
@@ -63,7 +61,7 @@ const MOD_TARGETS: [&str; 10] = [
 /// A flex share that leaves nothing for a spacer beside it.
 const ALL_THE_ROOM: f32 = 1e4;
 /// How much of a curve's ink its area gets. The blend is linear, so it reads about twice as strong.
-pub(super) const CURVE_WASH: f32 = 0.06;
+const CURVE_WASH: f32 = 0.06;
 /// What a new route starts at.
 const NEW_DEPTH: f32 = 0.5;
 
@@ -432,7 +430,10 @@ pub(super) fn view(
     out: &mut Vec<Action>,
 ) -> El {
     let Some(grp) = resolve_group(snap, selection, state) else {
-        return row![fact(t, "Select a group")].center().h(CONTROL);
+        return row![fact(t, "Select a group")]
+            .center()
+            .h(CONTROL)
+            .id(format!("ed-{part}-main-scroll"));
     };
     let targets = target_groups(snap, selection.edit_all_groups, grp);
     let routes: Vec<&EditorModRoute> = snap.mod_routes.iter().filter(|r| r.group == grp).collect();
@@ -451,8 +452,8 @@ pub(super) fn view(
 
     let pane = pane_h;
 
-    let (dock_el, editor_el, popups) =
-        mod_dock::render_dock_and_editor(ui, t, cx, &env, selection, state, out);
+    let (top_bar, bottom_dock, popups) =
+        mod_dock::render_unified_bottom_dock(ui, t, cx, &env, selection, state, out);
     let active_source = mod_dock::active_source_name(cx, state);
 
     let matrix_id = format!("kontra-mod-matrix-{part}");
@@ -460,46 +461,37 @@ pub(super) fn view(
     let routes_el = routes_matrix(ui, t, cx, &active_source, state, &mut mat_local, out);
     *ui.local::<MatrixLocal>(&matrix_id) = mat_local;
 
+    let dock_h = if active_source.starts_with("Macro ") {
+        CONTROL * 10.5
+    } else {
+        CONTROL * 9.5
+    };
     let page = ui::region(
         t,
         Plane::Stage,
         ui::down(
             t,
             [
-                dock_el.id(format!("ed-{part}-mod-dock")),
-                editor_el.shrink(0),
-                routes_el.grow(1.0).min_h(CONTROL * 8.0),
+                top_bar.shrink(0),
+                routes_el.flex(1.0).min_h(0),
+                bottom_dock
+                    .h(dock_h)
+                    .shrink(0)
+                    .id(format!("ed-{part}-mod-dock")),
             ],
         )
-        .grow(1.0),
-    );
+        .grow(1.0)
+        .min_h(0),
+    )
+    .h(pane)
+    .id(format!("ed-{part}-main-scroll"));
 
-    let mut layers = vec![page.w(Len::Fill).min_h(pane)];
+    let mut layers = vec![page.w(Len::Fill).h(pane)];
     layers.extend(popups);
-    let body = stack(layers)
-        .shrink(0)
-        .id(format!("ed-{part}-mod-patchbay"));
-    col![body].align(Align::Stretch)
-}
-
-/// The modulators that only pass on what is played, and any other that a route already uses.
-pub(super) fn played_sources(routes: &[&EditorModRoute]) -> Vec<String> {
-    let mut names: Vec<String> = MOD_SOURCES
-        .iter()
-        .skip(FIRST_PLAYED)
-        .map(|&s| s.to_owned())
-        .collect();
-    for r in routes {
-        let known = |n: &str| r.source.eq_ignore_ascii_case(n);
-        if lfo_index(&r.source).is_none()
-            && mod_dock::mod_env_index(&r.source).is_none()
-            && !MOD_SOURCES.iter().any(|&n| known(n))
-            && !names.iter().any(|n| known(n))
-        {
-            names.push(r.source.clone());
-        }
-    }
-    names
+    stack(layers)
+        .w(Len::Fill)
+        .h(pane)
+        .id(format!("ed-{part}-mod-patchbay"))
 }
 
 /// The element id of a modulator's handle: [`MOD_SOURCES`] by their place, the others by name.
@@ -963,10 +955,9 @@ fn routes_matrix(
         .h(CONTROL)
         .shrink(0);
 
-    let visible_rows = rows.len().clamp(1, 6) as f32;
     let routes_scroll = ui::down(t, rows)
-        .min_h(CONTROL * visible_rows + TIGHT)
-        .max_h(CONTROL * 10.0)
+        .flex(1.0)
+        .min_h(CONTROL)
         .scroll_y()
         .id(format!("ed-{part}-mod-routes-scroll"));
 
@@ -981,7 +972,7 @@ fn routes_matrix(
     } else {
         format!("Modulation Routes ({})", cx.routes.len())
     };
-    ui::section(t, &title, filter_el.w(CONTROL * 5.0), ui::down(t, sections))
+    mod_dock::filled_section(t, &title, filter_el.w(CONTROL * 5.0), ui::down(t, sections))
 }
 
 /// Inline endpoint editor for the selected matrix route, or an explicit read-only banner when

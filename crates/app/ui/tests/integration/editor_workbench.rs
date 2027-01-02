@@ -627,15 +627,16 @@ fn every_canvas_is_wider_than_its_param_rail() {
             assert!(canvas.w > param.w, "{size:?}: {canvas:?} beside {param:?}");
             canvas
         };
-        // Two LFO tiles and the Amp Env tile stand side by side inside the unified navigator.
+        // Two LFO buttons stand side by side above the Amp Env lane inside the unified bottom bank.
         let dock = bench.rect("ed-0-mod-dock-scroll");
         let lfo0_tile = bench.rect("ed-0-mod-tile-lfo-0");
         let lfo1_tile = bench.rect("ed-0-mod-tile-lfo-1");
         let env_tile = bench.rect("ed-0-mod-tile-env");
         assert!(lfo0_tile.x + lfo0_tile.w <= lfo1_tile.x + 0.5);
-        assert!(lfo1_tile.x + lfo1_tile.w <= env_tile.x + 0.5);
+        assert!(lfo1_tile.y + lfo1_tile.h <= env_tile.y + 0.5);
         assert!(
-            env_tile.x + env_tile.w <= dock.x + dock.w + 0.5,
+            env_tile.x + env_tile.w <= dock.x + dock.w + 0.5
+                && env_tile.y + env_tile.h <= dock.y + dock.h + 0.5,
             "{size:?}: {env_tile:?} ends outside {dock:?}"
         );
         // Selecting each modulator opens its precision curve wider than its parameter fields.

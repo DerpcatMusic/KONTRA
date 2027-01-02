@@ -224,8 +224,8 @@ struct FxLocal {
 const NODE_KEY: u16 = 0x80;
 const WHEEL_KEY: u16 = 0x40;
 
-/// The narrowest a parameter gets.
-const CELL_W: f32 = CONTROL * 5.75;
+/// The narrowest a parameter gets inside compact horizontal FX chain devices.
+const CELL_W: f32 = CONTROL * 5.0;
 const CURVE_SAMPLES: usize = 240;
 const HZ: (f64, f64) = (20.0, 20_000.0);
 const EQ_DB: f64 = 24.0;

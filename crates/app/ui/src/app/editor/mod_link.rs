@@ -7,16 +7,16 @@
 //! The kit owns the gesture (`morf-kit-mod`). This module owns what is legal, which target is nearest,
 //! and the edits. The editor calls [`begin`] once a frame before its views, and draws [`cable`] over them.
 
-use kontra_design::ui;
-use kontra_design::{CONTROL, HAIR, SPACE};
+use kontra_design::ui::{self, Plane};
+use kontra_design::{CONTROL, HAIR, NOTCH, SPACE};
 use kontra_protocol::edit::{EditOp, EditorModRoute, EditorSnapshot};
 use morf::geometry::Point;
 use morf::prelude::*;
 use morf_kit::Tokens;
 use morf_kit::behavior::carried;
 use morf_kit_mod::{
-    CablePreview, ModBadgeAction, ModDepthBadge, ModPolarity, ModSourcePill, cable_overlay,
-    format_depth_percent, mod_depth_badge, mod_drop_target, mod_source_pill,
+    CablePreview, ModBadgeAction, ModDepthBadge, ModPolarity, ModSourcePill, active_mod_source,
+    cable_overlay, format_depth_percent, mod_depth_badge, mod_drop_target, mod_source_pill,
 };
 
 use super::super::Action;
@@ -24,6 +24,8 @@ use super::widgets::{drag_tx_id, emit_edit, routes_into, source_slot, target_key
 
 /// How far from a destination a drop still lands on it.
 const SNAP_REACH: f32 = CONTROL;
+/// Compact pie badge diameter sitting in the top half of a parameter cell (`12 px`).
+const BADGE_SIDE: f32 = CONTROL * 0.5;
 /// What a new route starts at.
 const NEW_DEPTH: f32 = 0.5;
 
@@ -91,8 +93,8 @@ pub(super) enum SourceFace {
     Plus,
     /// Next to a numbered selector, keep the count in the tooltip.
     Numbered,
-    /// Short played-source label in the Sound bank.
-    Compact(&'static str),
+    /// Short played-source keycap in the unified bottom modulator bank `(label, selected)`.
+    Compact(&'static str, bool),
 }
 
 // --- What may drive what ---
@@ -475,12 +477,12 @@ pub(super) fn source(
     let tip = format!("Drag {name} onto a control, or click each in turn · {routes} routes");
     let label = match face {
         SourceFace::Plus | SourceFace::Numbered => "+",
-        SourceFace::Compact(short) => short,
+        SourceFace::Compact(short, _) => short,
     };
     let spec = ModSourcePill::new(id, label)
         .tone_slot(source_slot(name))
         .route_count(
-            if matches!(face, SourceFace::Numbered | SourceFace::Compact(_)) {
+            if matches!(face, SourceFace::Numbered | SourceFace::Compact(..)) {
                 0
             } else {
                 routes
@@ -493,10 +495,25 @@ pub(super) fn source(
         handle: Id::from(id),
     };
     let (el, _) = mod_source_pill(ui, t, &spec, held);
-    let el = if matches!(face, SourceFace::Compact(_)) {
-        el.pad(0).min_w(0).justify(Justify::Center)
-    } else {
-        el.shrink(0)
+    let el = match face {
+        SourceFace::Compact(_, selected) => {
+            let active = active_mod_source::<Held>(ui).is_some_and(|h| h.handle == Id::from(id));
+            let el = el.pad(0).min_w(0).justify(Justify::Center);
+            if active {
+                el
+            } else {
+                ui::reface(
+                    t,
+                    if selected {
+                        Plane::Control
+                    } else {
+                        Plane::Well
+                    },
+                    el,
+                )
+            }
+        }
+        SourceFace::Plus | SourceFace::Numbered => el.shrink(0),
     };
     el.radius(0)
         .control(A11y::new(format!("Modulation source {name}"), "button"))
@@ -543,12 +560,34 @@ fn target_with(
     out: &mut Vec<Action>,
 ) -> El {
     let badge = depth_badge(ui, t, cx, link, (id, target), out);
-    let body = if fill {
-        row([el.grow(1.0).min_w(0)].into_iter().chain(badge))
+    let body = match badge {
+        Some(pie) => {
+            let top_pie = col([pie])
+                .align(Align::Center)
+                .justify(Justify::Start)
+                .h(CONTROL)
+                .pad((NOTCH, 0.0, 0.0, NOTCH))
+                .shrink(0);
+            if fill {
+                ui::region(
+                    t,
+                    Plane::Well,
+                    row([el.grow(1.0).min_w(0), top_pie])
+                        .align(Align::Center)
+                        .w(Len::Fill),
+                )
+            } else {
+                ui::region(
+                    t,
+                    Plane::Well,
+                    row([el.shrink(0), top_pie]).align(Align::Center),
+                )
+            }
+        }
+        None if fill => row([el.grow(1.0).min_w(0)])
             .align(Align::Center)
-            .w(Len::Fill)
-    } else {
-        row([el.shrink(0)].into_iter().chain(badge)).align(Align::Center)
+            .w(Len::Fill),
+        None => row([el.shrink(0)]).align(Align::Center),
     };
     let Some(key) = routable(target) else {
         return body.min_w(0);
@@ -675,7 +714,7 @@ fn depth_badge(
         }
         ModBadgeAction::None => {}
     }
-    Some(badge.shrink(0))
+    Some(badge.size(BADGE_SIDE, BADGE_SIDE).shrink(0))
 }
 
 /// The cable in the hand, from the pulled handle to the pointer or the destination it snaps to. It lies

@@ -184,9 +184,8 @@ pub(super) fn view(
             ui, t, link_cx, part_u8, g, selection, state, &mut local, out,
         );
         overlays.push(picker);
-        let processors = strip_nowrap(t, [source.flex(1.25).min_w(0), effects.flex(1.).min_w(0)])
-            .align(Align::Start);
-        group(t, [samples.shrink(0), processors.shrink(0)])
+        let processors = ui::across(t, [source.flex(1.25).min_w(0), effects.flex(1.).min_w(0)]);
+        ui::down(t, [samples.shrink(0), processors.shrink(0)])
     };
     bands.push(
         super::scroll_pane(t, part, center, pane_h)
@@ -244,11 +243,14 @@ pub(super) fn view(
         ui.request_frame();
     }
     *ui.local::<SetupLocalState>(local_id.as_str()) = local;
-    let workspace = group(t, bands).flex(1.0).min_w(0).h(Len::Fill);
-    let body = strip_nowrap(t, [workspace, strip.shrink(0)])
-        .align(Align::Stretch)
-        .h(pane_h)
-        .w(Len::Fill);
+    let workspace = ui::down(t, bands).flex(1.0).min_w(0).h(Len::Fill);
+    let body = if hidden || maximized {
+        workspace.h(pane_h).w(Len::Fill)
+    } else {
+        ui::across(t, [workspace, strip.shrink(0)])
+            .h(pane_h)
+            .w(Len::Fill)
+    };
     stack([body].into_iter().chain(overlays))
         .w(Len::Fill)
         .h(pane_h)
@@ -1138,26 +1140,19 @@ fn amp_envelope_block(
 
     let section_id = format!("{prefix}-section");
     let height = plot_height(ui, part, &section_id, &curve_id, CONTROL * 3.5);
+    let corner_tag = ui::text(t, "Amp Env", TextSize::Caption, TextTone::Secondary)
+        .pad((SPACE, TIGHT))
+        .anchor_xy(Align::End, Align::Start)
+        .pass_through();
     let canvas = ui::region(
         t,
         Plane::Well,
-        stack![env_curve, note_off].h(height).w(Len::Pct(100.0)),
+        stack![env_curve, note_off, corner_tag]
+            .h(height)
+            .w(Len::Pct(100.0)),
     );
     let fields = ui::fields(t, CONTROL * 3.5, vec![a_el, h_r.el, d_el, s_r.el, r_el]);
-    ui::down(
-        t,
-        [
-            ui::head(
-                t,
-                Plane::Panel,
-                ui::text(t, "Amp Envelope", TextSize::Caption, TextTone::Secondary),
-                row([]),
-            ),
-            canvas,
-            fields,
-        ],
-    )
-    .id(section_id)
+    ui::down(t, [canvas, fields]).id(section_id)
 }
 
 /// The last plot can use spare space. Subtract the previous plot from the

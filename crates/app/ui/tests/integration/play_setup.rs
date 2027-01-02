@@ -23,6 +23,21 @@ fn close(a: [u8; 4], b: [u8; 4]) -> bool {
     a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= 2)
 }
 
+fn maybe_save_shot(px: &morf::Pixmap, name: &str) {
+    let Ok(dir) = std::env::var("KONTRA_PLAY_SETUP_SHOTS") else {
+        return;
+    };
+    let path = std::path::PathBuf::from(dir).join(name);
+    if let Ok(file) = std::fs::File::create(path) {
+        let mut enc = png::Encoder::new(std::io::BufWriter::new(file), px.width(), px.height());
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        if let Ok(mut w) = enc.write_header() {
+            let _ = w.write_image_data(px.data());
+        }
+    }
+}
+
 fn play_app() -> App {
     let mut app = App::default();
     app.view.browser_hidden = true;
@@ -194,6 +209,10 @@ fn play_view_renders_cleanly_at_both_viewports_with_horizontal_ahdsr_and_breatha
 
         let px = bench.render(1.0);
         assert!(px.width() > 0 && px.height() > 0);
+        maybe_save_shot(
+            &px,
+            &format!("play-{}x{}.png", size.0 as u32, size.1 as u32),
+        );
     }
 }
 
@@ -396,6 +415,10 @@ fn setup_view_three_stage_flow_reusable_output_strip_level_fill_and_mod_link() {
 
         // Zero touching black brick walls: `ui::fields` separates vol and pan by a >=3px Panel gutter.
         let px = bench.render(1.0);
+        maybe_save_shot(
+            &px,
+            &format!("setup-{}x{}.png", size.0 as u32, size.1 as u32),
+        );
         if (vol.y - pan.y).abs() < 1.0 {
             let gutter = pan.x - (vol.x + vol.w);
             assert!(

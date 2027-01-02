@@ -155,14 +155,22 @@ fn dock_displays_sixteen_lfos_without_crowding_and_switches_single_precision_edi
         );
         settle(&mut bench, &mut app);
 
-        let dock = bench.rect("ed-0-mod-dock-scroll");
-        assert!(dock.w > 400.0 && dock.h >= 50.0, "{size:?}: {dock:?}");
+        // Unified bottom modulators dock sits below the routes matrix, matching `Sound`.
+        let routes = bench.rect("ed-0-mod-routes-scroll");
+        let bottom_dock = bench.rect("ed-0-mod-dock");
+        assert!(
+            bottom_dock.y >= routes.y + routes.h - 1.0,
+            "{size:?} unified dock ({bottom_dock:?}) must sit beneath routes ({routes:?})"
+        );
 
-        // Both rows must be usable without scrolling, including double-digit selectors.
+        let dock = bench.rect("ed-0-mod-dock-scroll");
+        assert!(dock.w > 160.0 && dock.h >= 120.0, "{size:?}: {dock:?}");
+
+        // Both LFO rows must be visible and clickable without scrolling.
         let mut previous = Vec::<morf::Rect>::new();
         for i in 0..16 {
             let tile = bench.rect(&format!("ed-0-mod-tile-lfo-{i}"));
-            assert!(tile.w > 40.0 && tile.h > 0.0, "{size:?} LFO {i}: {tile:?}");
+            assert!(tile.w > 16.0 && tile.h > 16.0, "{size:?} LFO {i}: {tile:?}");
             assert!(
                 tile.x >= dock.x
                     && tile.x + tile.w <= dock.x + dock.w + 0.5
@@ -181,7 +189,7 @@ fn dock_displays_sixteen_lfos_without_crowding_and_switches_single_precision_edi
         // Only the selected modulator (LFO 1 by default) renders its full precision curve editor.
         let lfo0_curve = bench.rect("ed-0-mod-lfo-0-curve");
         assert!(
-            lfo0_curve.w > 300.0 && lfo0_curve.h >= 120.0,
+            lfo0_curve.w > 300.0 && lfo0_curve.h >= 80.0,
             "{size:?} precision LFO 1 curve: {lfo0_curve:?}"
         );
         assert!(bench.ui.rect("ed-0-mod-lfo-3-curve").is_none());
@@ -196,26 +204,17 @@ fn dock_displays_sixteen_lfos_without_crowding_and_switches_single_precision_edi
         settle(&mut bench, &mut app);
         let lfo3_curve = bench.rect("ed-0-mod-lfo-3-curve");
         assert!(
-            lfo3_curve.w > 300.0 && lfo3_curve.h >= 120.0,
+            lfo3_curve.w > 300.0 && lfo3_curve.h >= 80.0,
             "{size:?} precision LFO 4 curve: {lfo3_curve:?}"
         );
         assert!(bench.ui.rect("ed-0-mod-lfo-0-curve").is_none());
 
-        // Clicking Amp Env tile opens the precision AHDSR editor with all 5 fields on one clean band.
-        // Scroll the tile strip right if Amp Env tile is past the right edge of the viewport.
-        if let Some(env_tile) = bench.ui.rect("ed-0-mod-tile-env")
-            && env_tile.x + env_tile.w > dock.x + dock.w
-        {
-            bench
-                .ui
-                .set_scroll_x("ed-0-mod-dock-scroll", env_tile.x - dock.x);
-            settle(&mut bench, &mut app);
-        }
+        // Clicking Amp Env opens the precision AHDSR editor with all 5 fields on one clean band.
         let _ = click_id(&mut bench, &mut app, "ed-0-mod-tile-env");
         settle(&mut bench, &mut app);
         let env_curve = bench.rect("ed-0-mod-env-curve");
         assert!(
-            env_curve.w > 300.0 && env_curve.h >= 120.0,
+            env_curve.w > 300.0 && env_curve.h >= 80.0,
             "{size:?} precision Env curve: {env_curve:?}"
         );
         for field in ["a", "h", "d", "s", "r"] {

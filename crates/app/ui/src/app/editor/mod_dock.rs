@@ -5,43 +5,62 @@ use std::sync::Arc;
 
 use kontra_design::icons::{Icon, glyph};
 use kontra_design::ui::{self, ParamKind, Plane, PressTone, SwitchKind, TextSize, TextTone};
-use kontra_design::{CONTROL, MICRO, SPACE, TIGHT, a11y_button};
+use kontra_design::{CONTROL, HAIR, MICRO, NOTCH, SPACE, TIGHT, a11y_button};
 use kontra_protocol::edit::{
     EditOp, EditScope, EditorEnvelope, EditorLfo, EditorMacro, EditorModEnvelope, EditorModRoute,
     EditorSelection, EditorSnapshot,
 };
 use morf::prelude::*;
-use morf_kit::container::{cells, strip_nowrap};
+use morf_kit::container::strip_nowrap;
 use morf_kit::{ScalarValue, Taper, Tokens, Tone, activated};
 use morf_kit_curve::{CurveConstraints, CurveModel, CurveState, CurveSurface, Knot, SegmentMode};
-use morf_kit_data::{ResponsePlotCanvas, guide_line};
+use morf_kit_data::guide_line;
 use morf_kit_overlay::{MenuItem, MenuPlace, action_menu_at, heading, item, separator};
 
 use super::super::Action;
 use super::macros_ui;
 use super::mod_link::{self, LinkCx, MAX_MOD_ENVELOPES, MAX_MOD_LFOS, SourceFace};
 use super::modulation::{
-    CURVE_WASH, LFO_CURVE_PRESETS, LFO_MODE_LABELS, MOD_SOURCES, PLOT_STEPS, RANDOM,
-    RESPONSE_STEPS, SHAPER_PRESETS, SMOOTH_RANDOM, choice, editor_knots_to_model, env_outline,
-    handle_id, hash_lfo_curve, is_expression, is_shapeless, lfo_fallback_knots, lfo_index,
-    match_lfo_preset, model_nodes, model_points, model_to_editor_knots, mpe_to_curve,
-    next_lfo_segment_mode, played_sources, plot, pointer_in, random_sample, sample_mpe_5, time,
-    typed,
+    LFO_CURVE_PRESETS, LFO_MODE_LABELS, MOD_SOURCES, PLOT_STEPS, RANDOM, RESPONSE_STEPS,
+    SHAPER_PRESETS, SMOOTH_RANDOM, choice, editor_knots_to_model, env_outline, handle_id,
+    hash_lfo_curve, is_expression, is_shapeless, lfo_fallback_knots, lfo_index, match_lfo_preset,
+    model_nodes, model_points, model_to_editor_knots, mpe_to_curve, next_lfo_segment_mode, plot,
+    pointer_in, random_sample, sample_mpe_5, time, typed,
 };
 use super::widgets::{
     LfoCurveState, ModSelection, WorkbenchUiState, drag_tx_id, emit_edit, fact, hash_val,
     source_color,
 };
 
-/// Compact tile dimensions (token-scaled, never raw pixels).
-const TILE_W: f32 = CONTROL * 5.0;
-const TILE_H: f32 = CONTROL * 2.6;
-/// Thumbnail sample count: light enough for 16 live tiles at 60 fps, crisp at 2x DPR.
-const THUMB_STEPS: usize = 64;
+/// Number of columns per bank row in the unified bottom modulator dock.
+const BANK_COLUMNS: usize = 8;
 /// Minimum height of the precision curve canvas in the Selected Modulator Editor.
-const EDITOR_CURVE_MIN_H: f32 = CONTROL * 6.0;
-/// Maximum height of the precision curve canvas so the routes matrix stays visible above the fold.
-const EDITOR_CURVE_MAX_H: f32 = CONTROL * 8.0;
+const EDITOR_CURVE_MIN_H: f32 = CONTROL * 3.5;
+
+/// A [`ui::section`] whose body fills whatever height its parent allocates (for pinned panes
+/// and bottom docks containing flex canvases or scrollable lists).
+pub(super) fn filled_section(t: &Tokens, title: &str, end: El, body: El) -> El {
+    let head = ui::head(
+        t,
+        Plane::Panel,
+        ui::text(t, title, TextSize::Body, TextTone::Primary),
+        end,
+    );
+    ui::region(
+        t,
+        Plane::Panel,
+        ui::down(t, [head, body.flex(1.0).min_h(0)])
+            .grow(1.0)
+            .min_h(0),
+    )
+}
+
+/// ID namespace for the shared bottom modulator bank (`Sound` vs `Mod` tabs).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum BankIds {
+    Sound,
+    Mod,
+}
 
 /// Lane-local transient state for the modulator dock and precision editor.
 pub(super) struct ModDockLocal {
@@ -97,13 +116,15 @@ impl<'a> DockCtx<'a> {
             Plane::Well,
             col![canvas.grow(1.0).min_h(0)]
                 .align(Align::Stretch)
-                .pad(SPACE),
+                .pad(TIGHT)
+                .grow(1.0)
+                .min_h(0),
         )
         .flex(1.0);
         if self.compact {
-            well.min_h(CONTROL * 4.0)
+            well.min_h(CONTROL * 3.5)
         } else {
-            well.min_h(EDITOR_CURVE_MIN_H).max_h(EDITOR_CURVE_MAX_H)
+            well.min_h(EDITOR_CURVE_MIN_H)
         }
     }
 
@@ -128,8 +149,8 @@ impl<'a> DockCtx<'a> {
                 .min_h(0);
             return ui::down(t, [header, body]).full_h();
         }
-        let params = ui::fields(t, min_col, fields);
-        ui::section(t, title, end, ui::down(t, [self.well(t, canvas), params]))
+        let params = ui::fields(t, min_col, fields).shrink(0);
+        filled_section(t, title, end, ui::down(t, [self.well(t, canvas), params]))
     }
 
     #[must_use]
@@ -177,13 +198,14 @@ pub(super) fn mod_env_index(source: &str) -> Option<usize> {
     (n >= 2).then_some(n - 1)
 }
 
-/// Renders the two core Vital / Serum 2 / Modulith zones:
+/// Renders the unified Mod tab chrome:
 ///
-/// 1. Numbered LFOs, amp envelope, modulation envelopes, played sources and macros,
-/// 2. Selected Modulator Editor (ONE spacious `ui::section` on `Plane::Panel`).
+/// 1. Compact top bar (group picker, drag hint, `+ LFO`, `+ Env`, `+ Macro`),
+/// 2. Unified bottom Modulators Dock (`source_bank` left + `selected_editor` right), matching the
+///    exact bottom-dock spatial model used in `Sound`.
 ///
-/// Returns `(dock, editor, popups)` where `popups` holds any hoisted preset menus.
-pub(super) fn render_dock_and_editor(
+/// Returns `(top_bar, bottom_dock, popups)` where `popups` holds any hoisted preset menus.
+pub(super) fn render_unified_bottom_dock(
     ui: &mut Ui,
     t: &Tokens,
     cx: DockCtx<'_>,
@@ -196,11 +218,32 @@ pub(super) fn render_dock_and_editor(
     let mut local = std::mem::take(ui.local::<ModDockLocal>(&local_id));
     let mut popups = Vec::new();
 
-    let dock_el = dock_band(ui, t, cx, env, selection, state, out);
-    let editor_el = selected_editor(ui, t, cx, env, state, &mut local, &mut popups, out);
+    let header = top_bar(ui, t, cx, selection, state, out);
+    let before = active_source_name(cx, state);
+    let bank = source_bank(ui, t, cx, &before, BankIds::Mod, state, out);
+    let active = active_source_name(cx, state);
+    if active != before {
+        local.lfo_preset_menu = None;
+        ui.request_frame();
+    }
+    let editor = selected_editor(ui, t, cx, env, state, &mut local, &mut popups, out);
+    let bottom_dock = ui::region(
+        t,
+        Plane::Panel,
+        ui::across(
+            t,
+            [
+                bank.w(clamp_len(CONTROL * 8.25, 28.0, CONTROL * 13.5))
+                    .shrink(0),
+                editor.flex(1.0).min_w(0),
+            ],
+        )
+        .grow(1.0)
+        .min_h(0),
+    );
 
     *ui.local::<ModDockLocal>(&local_id) = local;
-    (dock_el, editor_el, popups)
+    (header, bottom_dock, popups)
 }
 
 pub(super) fn add_lfo(cx: DockCtx<'_>, wave: u8, out: &mut Vec<Action>) {
@@ -252,43 +295,16 @@ pub(super) fn create_macro(cx: DockCtx<'_>, state: &mut WorkbenchUiState, out: &
     );
 }
 
-/// Compact live thumbnail plot: clean trace + subtle wash on `Plane::Well`, zero grid clutter.
-fn thumb_plot(t: &Tokens, ink: Color, curve: Vec<(f64, f64)>, zero: f32) -> El {
-    let well = Plane::Well.color(t);
-    let wash = ink.with_alpha(CURVE_WASH);
-    ResponsePlotCanvas::from_tokens(t)
-        .backdrop(well, well)
-        .fill(Color::TRANSPARENT, Color::TRANSPARENT)
-        .glow(0, 0, 0.0, 0)
-        .strokes(
-            t.stroke.hairline,
-            t.stroke.hairline,
-            t.stroke.regular,
-            t.stroke.hairline,
-        )
-        .fill_gradient(wash, wash)
-        .plot_ink(ink)
-        .curve(curve)
-        .zero(zero)
-        .el()
-}
-
-/// Zone 1: Single grouped horizontal Modulator Navigator (LFOs & Envs | Played | Macros).
-#[allow(clippy::too_many_lines)]
-fn dock_band(
+/// Compact 1-line header for the `Mod` tab: title + group picker + drag hint + `+ LFO / + Env / + Macro`.
+fn top_bar(
     ui: &mut Ui,
     t: &Tokens,
     cx: DockCtx<'_>,
-    env: &EditorEnvelope,
     selection: &mut EditorSelection,
     state: &mut WorkbenchUiState,
     out: &mut Vec<Action>,
 ) -> El {
     let part = cx.part;
-    let active = active_source_name(cx, state);
-    let link_cx = cx.link_cx();
-
-    // Header row: title + optional Group switcher + live drag hint + [+ LFO], [+ Env], [+ Macro].
     let lfo_count = cx.lfos.len().min(MAX_MOD_LFOS);
     let extra_env_count = cx.mod_envelopes.iter().filter(|e| e.index >= 1).count();
     let hint = if let Some(held) = state.mod_link.held_source() {
@@ -368,7 +384,7 @@ fn dock_band(
     }
 
     let mut head_start =
-        vec![ui::text(t, "Modulators", TextSize::Body, TextTone::Primary).shrink(0)];
+        vec![ui::text(t, "Modulation", TextSize::Body, TextTone::Primary).shrink(0)];
     if cx.snap.groups.len() > 1 {
         let group_names: Vec<std::borrow::Cow<'_, str>> = cx
             .snap
@@ -416,225 +432,238 @@ fn dock_band(
     }
     head_start.push(hint);
 
-    let header = ui::head(
+    ui::head(
         t,
         Plane::Panel,
         strip_nowrap(t, head_start),
         strip_nowrap(t, [add_el, add_env_el, add_macro.el]).align(Align::Center),
-    );
+    )
+}
 
-    let mut nav_items = Vec::with_capacity(5);
-    let mut bank = |heading: &str,
-                    prefix: &str,
-                    key: &str,
-                    leading_seam: bool,
-                    indices: &mut dyn Iterator<Item = usize>| {
-        let mut chips = Vec::with_capacity(indices.size_hint().0);
-        for at in indices {
-            let number = (at + 1).to_string();
-            let name = format!("{prefix} {number}");
-            let id = format!("ed-{part}-mod-tile-{key}-{at}");
-            if activated(ui, &id) {
+/// Shared 4-row bottom modulator selector bank (`LFO`, `Env`, `Play`, `Mac`) used by both `Sound`
+/// and `Mod`. Populated slots sit on recessed `Plane::Well` keycaps separated by 1px Panel
+/// hairlines (clearly distinct from the `Plane::Panel` dock ground), the selected slot rises to
+/// `Plane::Control`, and empty uncreated positions remain quiet dim numerals.
+#[allow(clippy::too_many_lines)]
+pub(super) fn source_bank(
+    ui: &mut Ui,
+    t: &Tokens,
+    cx: DockCtx<'_>,
+    active: &str,
+    ids: BankIds,
+    state: &mut WorkbenchUiState,
+    out: &mut Vec<Action>,
+) -> El {
+    let (part, group) = (cx.part, cx.grp);
+    let mut rows = Vec::new();
+    let mut lane = |label: &str, columns, buttons: Vec<El>| {
+        let label = row![ui::text(t, label, TextSize::Caption, TextTone::Secondary)]
+            .align(Align::Center)
+            .h(CONTROL)
+            .w(CONTROL * 1.25);
+        let cells = grid(columns, buttons).flex(1.0).min_w(0);
+        rows.push(row![label, cells].align(Align::Start).shrink(0));
+    };
+
+    for (label, key, count, limit) in [
+        ("LFO", "lfo", cx.lfos.len(), MAX_MOD_LFOS),
+        (
+            "Env",
+            "env",
+            cx.mod_envelopes.len().max(1),
+            MAX_MOD_ENVELOPES,
+        ),
+        ("Mac", "macro", cx.snap.macros.len(), usize::MAX),
+    ] {
+        let mut buttons = Vec::new();
+        let mut seen_macros = Vec::new();
+        for at in 0..count {
+            let m_idx = if key == "macro" {
+                let Some(item) = cx.snap.macros.get(at) else {
+                    continue;
+                };
+                if seen_macros.contains(&item.index) {
+                    continue;
+                }
+                seen_macros.push(item.index);
+                Some(item.index)
+            } else {
+                None
+            };
+            let number = (m_idx.unwrap_or(at) + 1).to_string();
+            let name = match key {
+                "env" if at == 0 => MOD_SOURCES[2].to_owned(),
+                "env" => format!("Envelope {number}"),
+                "macro" => format!("Macro {number}"),
+                _ => format!("LFO {number}"),
+            };
+            let id = match (ids, key) {
+                (BankIds::Sound, _) => format!("ed-{part}-sf-{key}-{group}-{at}-select"),
+                (BankIds::Mod, "lfo") => format!("ed-{part}-mod-tile-lfo-{at}"),
+                (BankIds::Mod, "env") if at == 0 => format!("ed-{part}-mod-tile-env"),
+                (BankIds::Mod, "env") => {
+                    let env_idx = cx.mod_envelopes.get(at).map_or(at, |e| e.index);
+                    format!("ed-{part}-mod-tile-modenv-{env_idx}")
+                }
+                (BankIds::Mod, _) => {
+                    let idx = m_idx.unwrap_or(at);
+                    format!("ed-{part}-mod-chip-macro-{idx}")
+                }
+            };
+            let mut selected = active.eq_ignore_ascii_case(&name);
+            let face = if key == "env" && at == 0 {
+                "A"
+            } else {
+                &number
+            };
+            let button = ui::switch(ui, t, &id, SwitchKind::Plain, face, &mut selected, true);
+            if button.changed {
                 state.selected_mod = ModSelection::Source(name.clone());
+                if let Some(idx) = m_idx {
+                    state.macro_selected = idx;
+                }
             }
-            let grip = mod_link::source(
+            if key != "macro" {
+                mod_link::drag_source(ui, part, &id, &name);
+            }
+            let (tip, routed) = if key == "macro" {
+                let Some(item) = cx.snap.macros.get(at) else {
+                    continue;
+                };
+                (format!("{name} · {}", item.name), !item.bindings.is_empty())
+            } else {
+                let route_n = cx
+                    .routes
+                    .iter()
+                    .filter(|r| r.source.eq_ignore_ascii_case(&name))
+                    .count();
+                (
+                    format!("{name} · {route_n} routes · Drag to connect"),
+                    route_n != 0,
+                )
+            };
+            let inner_h = CONTROL - HAIR * 2.0;
+            // Populated buttons sit on recessed `Plane::Well` keycaps with a 1px Panel border so
+            // they are unmistakable from the background; selected rises to `Plane::Control`.
+            let keycap = ui::region(
+                t,
+                Plane::Well,
+                button
+                    .el
+                    .h(inner_h)
+                    .grow(1.0)
+                    .min_w(0)
+                    .tip(tip)
+                    .control(a11y_button(format!("Edit {name}"))),
+            );
+            let keycap = if selected {
+                ui::framed(t, keycap)
+            } else {
+                keycap
+            };
+            let cell = if routed {
+                let mark = ui::color_mark(source_color(t, &name))
+                    .w(Len::Pct(60.0))
+                    .h(NOTCH)
+                    .anchor_xy(Align::Center, Align::End)
+                    .pass_through();
+                stack![keycap.full(), mark]
+            } else {
+                keycap
+            };
+            buttons.push(row([cell.full()]).h(CONTROL).pad(HAIR));
+        }
+        if count < limit {
+            let id = match ids {
+                BankIds::Sound => format!("ed-{part}-sf-{key}-add-{group}"),
+                BankIds::Mod => format!("ed-{part}-mod-{key}-slot-add"),
+            };
+            let add = ui::press(
                 ui,
                 t,
-                link_cx,
-                (&handle_id(part, &name), &name),
-                SourceFace::Numbered,
+                id,
+                Some(Icon::Plus),
+                &format!("Add {label} {}", count + 1),
+                PressTone::Quiet,
             );
-            let selected = active.eq_ignore_ascii_case(&name);
-            let ink = source_color(t, &name);
-            let label = ui::text(t, number, TextSize::Caption, TextTone::Primary);
-            // Separate hit boxes: selecting a number must never arm a drag.
-            let select = ui::item(t, &id, selected, selected.then_some(ink), label, row([]))
-                .w(CONTROL * 1.75)
-                .tip(&name)
-                .control(a11y_button(format!("Edit {name}")));
-            chips.push(row![select, grip].align(Align::Center).shrink(0));
+            if add.changed {
+                let next = count + 1;
+                match key {
+                    "lfo" => {
+                        add_lfo(cx, 0, out);
+                        state.selected_mod = ModSelection::Source(format!("LFO {next}"));
+                    }
+                    "env" => {
+                        add_mod_env(cx, out);
+                        state.selected_mod = ModSelection::Source(format!("Envelope {next}"));
+                    }
+                    _ => create_macro(cx, state, out),
+                }
+            }
+            let inner_h = CONTROL - HAIR * 2.0;
+            let add_cap = ui::region(t, Plane::Well, add.el.h(inner_h).min_w(0));
+            buttons.push(row([add_cap.full()]).h(CONTROL).pad(HAIR));
         }
-        chip_group_cluster(t, heading, chips, 4, leading_seam)
-    };
-    if lfo_count > 0 {
-        nav_items.push(bank("LFO", "LFO", "lfo", false, &mut (0..lfo_count)));
+        let positions = if key == "macro" { BANK_COLUMNS } else { limit };
+        for n in buttons.len() + 1..=positions {
+            let num_el = ui::text(t, n.to_string(), TextSize::Caption, TextTone::Secondary);
+            buttons.push(
+                row![num_el]
+                    .center()
+                    .h(CONTROL)
+                    .opacity(0.28)
+                    .pass_through(),
+            );
+        }
+        lane(label, BANK_COLUMNS, buttons);
     }
-    let mut envs = cx
-        .mod_envelopes
-        .iter()
-        .map(|e| e.index)
-        .filter(|&i| i > 0)
-        .take(MAX_MOD_ENVELOPES.saturating_sub(1))
-        .peekable();
-    let envelopes = envs
-        .peek()
-        .is_some()
-        .then(|| bank("Env", "Envelope", "modenv", true, &mut envs));
 
-    // Amp Envelope tile (always present).
+    let mut played = Vec::new();
+    for (idx, (name, short)) in [
+        (MOD_SOURCES[3], "Vel"),
+        (MOD_SOURCES[4], "Whl"),
+        (MOD_SOURCES[5], "AT"),
+        (MOD_SOURCES[6], "Key"),
+        (MOD_SOURCES[9], "Bnd"),
+        (MOD_SOURCES[8], "Rnd"),
+        (MOD_SOURCES[7], "MPE"),
+        ("Release Vel", "Rel"),
+    ]
+    .into_iter()
+    .enumerate()
     {
-        let name = MOD_SOURCES[2];
-        let selected = active.eq_ignore_ascii_case(name);
-        let tile_id = format!("ed-{part}-mod-tile-env");
-        // When Amp Env is not the open precision editor, the thumbnail holds `ed-{part}-mod-env-curve`
-        // on `Plane::Well` so its live preview is always inspectable on the Mod tab.
-        let thumb_id = if selected {
-            format!("ed-{part}-mod-tile-env-curve")
-        } else {
-            format!("ed-{part}-mod-env-curve")
+        let id = match ids {
+            BankIds::Sound => format!("ed-{part}-sf-modsrc-{group}-{}", idx + 1),
+            BankIds::Mod => handle_id(part, name),
         };
-        if activated(ui, &tile_id) || activated(ui, &thumb_id) {
+        let selected = active.eq_ignore_ascii_case(name);
+        if activated(ui, &id) {
             state.selected_mod = ModSelection::Source(name.to_owned());
         }
-        let ink = source_color(t, name);
-        let preview = thumb_plot(t, ink, env_outline(env), 0.96)
-            .id(&thumb_id)
-            .cursor(Cursor::Pointer)
-            .control(a11y_button("Select Amp Env"));
-        let grip = mod_link::source(
+        let inner_h = CONTROL - HAIR * 2.0;
+        let chip = mod_link::source(
             ui,
             t,
-            link_cx,
-            (&handle_id(part, name), name),
-            SourceFace::Plus,
-        );
-        nav_items.push(mod_tile(t, &tile_id, name, ink, selected, grip, preview));
+            cx.link_cx(),
+            (&id, name),
+            SourceFace::Compact(short, selected),
+        )
+        .h(inner_h);
+        let chip = if selected { ui::framed(t, chip) } else { chip };
+        played.push(row([chip.full()]).h(CONTROL).pad(HAIR));
     }
-
-    nav_items.extend(envelopes);
-
-    // Group 2: Played Sources packed in a compact 2-row cluster aligned to `TILE_H`.
-    let played_names = played_sources(cx.routes);
-    if !played_names.is_empty() {
-        let mut played_chips: Vec<El> = Vec::with_capacity(played_names.len());
-        for name in played_names {
-            let selected = active.eq_ignore_ascii_case(&name);
-            let chip_id = format!("ed-{part}-mod-chip-{name}");
-            if activated(ui, &chip_id) {
-                state.selected_mod = ModSelection::Source(name.clone());
-            }
-            let grip = mod_link::source(
-                ui,
-                t,
-                link_cx,
-                (&handle_id(part, &name), &name),
-                SourceFace::Plus,
-            );
-            played_chips.push(played_chip(t, &chip_id, &name, selected, grip));
-        }
-        nav_items.push(chip_group_cluster(t, "Played", played_chips, 4, true));
-    }
-
-    // Group 3: Macros packed in a compact 2-row cluster aligned to `TILE_H`.
-    if !cx.snap.macros.is_empty() {
-        let mut macro_chips: Vec<El> = Vec::with_capacity(cx.snap.macros.len());
-        for m in &cx.snap.macros {
-            let label = if m.name.trim().is_empty() {
-                format!("Macro {}", m.index + 1)
-            } else {
-                format!("Macro {}: {}", m.index + 1, m.name)
-            };
-            let key = format!("Macro {}", m.index + 1);
-            let selected = active.eq_ignore_ascii_case(&key);
-            let chip_id = format!("ed-{part}-mod-chip-macro-{}", m.index);
-            if activated(ui, &chip_id) {
-                state.selected_mod = ModSelection::Source(key.clone());
-                state.macro_selected = m.index;
-            }
-            let val_badge = ui::num(t, format!("{:.0}%", m.value * 100.0), "100%");
-            macro_chips.push(played_chip(t, &chip_id, &label, selected, val_badge));
-        }
-        nav_items.push(chip_group_cluster(t, "Macros", macro_chips, 2, true));
-    }
-
-    let nav_strip = ui::region(
-        t,
-        Plane::Panel,
-        cells(t, nav_items)
-            .wrap()
-            .align(Align::Stretch)
-            .pad((SPACE, TIGHT))
-            .id(format!("ed-{part}-mod-dock-scroll")),
-    )
-    .shrink(0);
-
-    ui::region(t, Plane::Panel, ui::down(t, [header, nav_strip])).shrink(0)
-}
-
-/// Packs compact chips into a two-row cluster matching `TILE_H` height inside the single navigator.
-fn chip_group_cluster(
-    t: &Tokens,
-    heading_text: &str,
-    chips: Vec<El>,
-    max_single_row: usize,
-    leading_seam: bool,
-) -> El {
-    let mid = if chips.len() <= max_single_row {
-        chips.len()
-    } else {
-        chips.len().div_ceil(2)
+    lane("Play", BANK_COLUMNS / 2, played);
+    rows.swap(2, 3);
+    let scroll_id = match ids {
+        BankIds::Sound => format!("ed-{part}-sf-sources"),
+        BankIds::Mod => format!("ed-{part}-mod-dock-scroll"),
     };
-    let mut iter = chips.into_iter();
-    let row_a: Vec<El> = iter.by_ref().take(mid).collect();
-    let row_b: Vec<El> = iter.collect();
-    let mut rows = vec![
-        row![fact(t, heading_text)],
-        cells(t, row_a).align(Align::Center),
-    ];
-    if !row_b.is_empty() {
-        rows.push(cells(t, row_b).align(Align::Center));
-    }
-    let body = col(rows).align(Align::Start).shrink(0);
-    if leading_seam {
-        row![ui::vseam(t), body.pad((SPACE, 0.0))]
-            .align(Align::Stretch)
-            .shrink(0)
-    } else {
-        body
-    }
-}
-
-/// One compact live-thumbnail tile in the Modulator Dock.
-fn mod_tile(
-    t: &Tokens,
-    select_id: &str,
-    name: &str,
-    ink: Color,
-    selected: bool,
-    grip: El,
-    preview: El,
-) -> El {
-    let title = ui::text(t, name, TextSize::Caption, TextTone::Primary);
-    let top = ui::item(t, select_id, selected, selected.then_some(ink), title, grip)
-        .control(a11y_button(format!("Edit {name}")));
-    let well = ui::region(t, Plane::Well, preview.grow(1.0).min_h(0))
-        .flex(1.0)
-        .min_h(0);
-    let tile = ui::down(t, [top, well]).w(TILE_W).h(TILE_H).shrink(0);
-    if selected { ui::framed(t, tile) } else { tile }
-}
-
-/// One compact chip in the Played Sources / Macros horizontal strip.
-fn played_chip(t: &Tokens, select_id: &str, name: &str, selected: bool, end: El) -> El {
-    let plane = if selected {
-        Plane::Control
-    } else {
-        Plane::Well
-    };
-    let label = row![ui::text(t, name, TextSize::Caption, TextTone::Primary)]
-        .align(Align::Center)
-        .pad((SPACE, 0.0))
-        .h(CONTROL)
-        .id(select_id)
-        .cursor(Cursor::Pointer)
-        .control(a11y_button(format!("Inspect {name}")));
-    let chip = ui::region(
-        t,
-        plane,
-        row![label, end.shrink(0)].align(Align::Center).h(CONTROL),
-    )
-    .shrink(0);
-    if selected { ui::framed(t, chip) } else { chip }
+    col(rows)
+        .align(Align::Stretch)
+        .justify(Justify::SpaceEvenly)
+        .pad((TIGHT, TIGHT))
+        .scroll_y()
+        .id(scroll_id)
 }
 
 /// Zone 2: Single precision editor for the currently selected modulator.
@@ -721,13 +750,20 @@ fn random_points(wave: u8, steps: usize) -> Vec<(f64, f64)> {
 }
 
 fn preset_wave(t: &Tokens, idx: usize) -> Option<El> {
+    const PRESET_STEPS: usize = 36;
     let points = if let Some(preset) = LFO_CURVE_PRESETS.get(idx) {
-        model_points(&editor_knots_to_model(&preset.knots()), THUMB_STEPS)
+        model_points(&editor_knots_to_model(&preset.knots()), PRESET_STEPS)
     } else {
         let wave = *[RANDOM, SMOOTH_RANDOM].get(idx.checked_sub(LFO_CURVE_PRESETS.len())?)?;
-        random_points(wave, THUMB_STEPS)
+        random_points(wave, PRESET_STEPS)
     };
-    Some(thumb_plot(t, source_color(t, "LFO"), points, 0.5).size(CONTROL * 1.4, CONTROL * 0.55))
+    Some(
+        plot(t, source_color(t, "LFO"))
+            .curve(points)
+            .zero(0.5)
+            .el()
+            .size(CONTROL * 1.4, CONTROL * 0.55),
+    )
 }
 
 fn lfo_preset_menu_items(t: &Tokens, selected: usize) -> Vec<MenuItem<usize>> {
@@ -1153,17 +1189,16 @@ fn lfo_editor(
         fields.push(row![fact(t, note)].align(Align::Center).h(CONTROL));
     }
 
+    let drag_id = if cx.compact {
+        id("drag")
+    } else {
+        handle_id(part, &name)
+    };
+    head_end.insert(
+        1,
+        mod_link::source(ui, t, cx.link_cx(), (&drag_id, &name), SourceFace::Numbered),
+    );
     let title = if cx.compact {
-        head_end.insert(
-            1,
-            mod_link::source(
-                ui,
-                t,
-                cx.link_cx(),
-                (&id("drag"), &name),
-                SourceFace::Numbered,
-            ),
-        );
         name
     } else {
         format!("{name} — {shown}")
@@ -1486,12 +1521,18 @@ fn env_editor(
     local: &mut ModDockLocal,
     out: &mut Vec<Action>,
 ) -> El {
-    let end = if cx.compact {
-        let id = format!("ed-{}-sf-modsrc-{}-0", cx.part, cx.grp);
-        mod_link::source(ui, t, cx.link_cx(), (&id, MOD_SOURCES[2]), SourceFace::Plus)
+    let drag_id = if cx.compact {
+        format!("ed-{}-sf-modsrc-{}-0", cx.part, cx.grp)
     } else {
-        fact(t, "AHDSR")
+        handle_id(cx.part, MOD_SOURCES[2])
     };
+    let end = mod_link::source(
+        ui,
+        t,
+        cx.link_cx(),
+        (&drag_id, MOD_SOURCES[2]),
+        SourceFace::Plus,
+    );
     ahdsr_editor(
         ui,
         t,
@@ -1555,12 +1596,13 @@ fn mod_env_editor(
     } else {
         mod_env.kind_label.as_str()
     };
-    let kind = if cx.compact {
-        let id = format!("ed-{part}-sf-env-{}-{idx}-drag", cx.grp);
-        mod_link::source(ui, t, cx.link_cx(), (&id, &title), SourceFace::Plus).tip(kind_text)
+    let drag_id = if cx.compact {
+        format!("ed-{part}-sf-env-{}-{idx}-drag", cx.grp)
     } else {
-        fact(t, kind_text)
+        handle_id(part, &title)
     };
+    let kind =
+        mod_link::source(ui, t, cx.link_cx(), (&drag_id, &title), SourceFace::Plus).tip(kind_text);
     let head_end = strip_nowrap(t, [kind, del.el]).align(Align::Center);
 
     if !mod_env.editable_ahdsr {
@@ -1582,7 +1624,7 @@ fn mod_env_editor(
                 ),
             )],
         );
-        return ui::section(t, &title, head_end, ui::down(t, [well, note]));
+        return filled_section(t, &title, head_end, ui::down(t, [well, note.shrink(0)]));
     }
 
     ahdsr_editor(
@@ -1676,11 +1718,11 @@ fn played_editor(
         let well = cx.well(t, canvas);
 
         if cx.compact {
-            return ui::section(
+            return filled_section(
                 t,
                 source,
                 row([]),
-                ui::down(t, [well, ui::across(t, presets)]),
+                ui::down(t, [well, ui::across(t, presets).shrink(0)]),
             );
         }
         let info = ui::fields(
@@ -1690,8 +1732,9 @@ fn played_editor(
                 fact(t, &format!("Expression response curve ({count} routes)")),
                 fact(t, "Drag knots to shape Aftertouch and MPE Slide response"),
             ],
-        );
-        return ui::section(t, source, ui::across(t, presets), ui::down(t, [well, info]));
+        )
+        .shrink(0);
+        return filled_section(t, source, ui::across(t, presets), ui::down(t, [well, info]));
     }
 
     let (pts, zero, desc, kind_tag) = if !mod_link::is_routable_source(source) {
@@ -1738,7 +1781,7 @@ fn played_editor(
         .el();
     let well = cx.well(t, plot_el);
     if cx.compact {
-        return ui::section(t, source, row([]), well.tip(desc));
+        return filled_section(t, source, row([]), well.tip(desc));
     }
     let info = ui::fields(
         t,
@@ -1754,8 +1797,9 @@ fn played_editor(
                 },
             ),
         ],
-    );
-    ui::section(t, source, fact(t, kind_tag), ui::down(t, [well, info]))
+    )
+    .shrink(0);
+    filled_section(t, source, fact(t, kind_tag), ui::down(t, [well, info]))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1818,9 +1862,22 @@ fn macro_editor(
         false,
     )
     .pass_through();
-    let well = cx
-        .well(t, stack![plot_el, marker])
-        .id(format!("ed-{}-mod-macro-curve-{macro_index}", cx.part));
+    let well = if cx.compact {
+        cx.well(t, stack![plot_el, marker])
+    } else {
+        ui::region(
+            t,
+            Plane::Well,
+            col![stack![plot_el, marker].grow(1.0).min_h(0)]
+                .align(Align::Stretch)
+                .pad(TIGHT)
+                .grow(1.0)
+                .min_h(0),
+        )
+        .h(CONTROL * 2.0)
+        .shrink(0)
+    }
+    .id(format!("ed-{}-mod-macro-curve-{macro_index}", cx.part));
 
     let bound_text = match m.bindings.len() {
         0 => "No bindings yet — pick a target below".to_owned(),
@@ -1847,12 +1904,20 @@ fn macro_editor(
     }
     let head_end = strip_nowrap(t, [fact(t, "Macro"), del.el]).align(Align::Center);
     if cx.compact {
-        return ui::section(t, &title, head_end, ui::down(t, [well, slider.el]));
+        return filled_section(
+            t,
+            &title,
+            head_end,
+            ui::down(t, [well, slider.el.shrink(0)]),
+        );
     }
-    let params_row = ui::fields(t, CONTROL * 6.0, vec![slider.el, fact(t, &bound_text)]);
+    let params_row = ui::fields(t, CONTROL * 6.0, vec![slider.el, fact(t, &bound_text)]).shrink(0);
     let binding_panel =
-        macros_ui::macro_binding_editor(ui, t, cx.part, Some(cx.grp), m, state, out);
-    ui::section(
+        macros_ui::macro_binding_editor(ui, t, cx.part, Some(cx.grp), m, state, out)
+            .flex(1.0)
+            .min_h(0)
+            .scroll_y();
+    filled_section(
         t,
         &title,
         head_end,

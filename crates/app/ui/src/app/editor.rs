@@ -431,7 +431,7 @@ pub(super) fn view(
 
     // Before the views: it settles which parameter a pulled modulator is nearest to this frame.
     mod_link::begin(ui, n, &snap, &mut state.mod_link);
-    let sound = state.sub_tab == WorkbenchTab::Sound;
+    let pinned_dock = matches!(state.sub_tab, WorkbenchTab::Sound | WorkbenchTab::Mod);
     let main_view = match state.sub_tab {
         WorkbenchTab::Map => mapping_wave::view(
             ui,
@@ -480,7 +480,7 @@ pub(super) fn view(
         ),
     };
 
-    let main_pane = if sound {
+    let main_pane = if pinned_dock {
         main_view.h(pane_h)
     } else {
         scroll_pane(t, n, main_view, pane_h)

@@ -128,6 +128,22 @@ pub fn bar_tokens(t: &Tokens) -> Tokens {
     t.clone()
 }
 
+/// `el` with its background replaced by `plane`'s colour in `t`.
+#[must_use]
+pub fn reface(t: &Tokens, plane: Plane, el: El) -> El {
+    let flat = Surface {
+        fill: Some(plane.color(t)),
+        ramp: None,
+        edge: None,
+        lift: Elevation::Flat,
+        radius: 0.0,
+        ink: t.tone(Tone::Ink),
+        muted: t.tone(Tone::Dim),
+        ring: None,
+    };
+    apply(el, &flat)
+}
+
 /// `el` with the 1 px frame of the picked slot, the keyboard focus or an open menu inside its edge.
 #[must_use]
 pub fn framed(t: &Tokens, el: El) -> El {

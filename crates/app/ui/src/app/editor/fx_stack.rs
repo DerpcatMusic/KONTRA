@@ -1,8 +1,8 @@
-//! The vertical stack of a rack's effects, shared by `Edit → FX` and `Edit → Setup`.
+//! The horizontal signal chain of a rack's effects, shared by `Edit → FX` and `Edit → Setup`.
 //!
-//! Only loaded slots are drawn, as `Plane::Panel` cards on `Plane::Stage` in the order they run,
-//! each with the shared [`fx_visual::effect_editor`]. The searchable `+ Add effect` stands at the
-//! foot. The parameters of a group's effects take a pulled modulator (`mod_link::target`).
+//! Only loaded slots are drawn, as compact `Plane::Panel` devices on `Plane::Stage` in signal
+//! order (`01 → 02 → + Add effect`), each with the shared [`fx_visual::effect_editor`]. The
+//! parameters of a group's effects take a pulled modulator (`mod_link::target`).
 
 use std::collections::HashSet;
 
@@ -12,7 +12,7 @@ use kontra_design::{CONTROL, SPACE, TIGHT, a11y_button};
 use kontra_protocol::edit::{EditOp, EditScope, EditorEffectSlot, EditorRack, EditorSnapshot};
 use morf::prelude::*;
 use morf_kit::behavior::{Cx, Edit, Reorder, Target};
-use morf_kit::container::strip_nowrap;
+use morf_kit::container::{cells, strip_nowrap};
 use morf_kit::{Face, Ink, Tokens, Tone, Type, activated, insertion_bar, label};
 
 use super::super::Action;
@@ -48,8 +48,12 @@ pub(super) const DEFAULT_EFFECTS: [&str; 16] = [
     "Stereo Modeler",
 ];
 
-/// The height of an effect's plot.
-const PLOT_H: f32 = CONTROL * 6.0;
+/// Compact response-plot height inside each horizontal FX chain device (`78 px`).
+const PLOT_H: f32 = CONTROL * 3.25;
+/// Compact device card width so 3–4 effects fit side-by-side in a left-to-right signal chain.
+const CARD_W: f32 = CONTROL * 11.5;
+/// Collapsed device strip width.
+const COLLAPSED_W: f32 = CONTROL * 8.0;
 /// Opacity of a bypassed effect body.
 const BYPASSED: f32 = 0.62;
 /// Opacity of disabled controls (`8 / 8 slots full`, boundary reorder arrows).
@@ -87,7 +91,7 @@ fn categorized_kinds<'a>(names: &'a [String]) -> Vec<EffectKind<'a>> {
     out
 }
 
-/// Renders the vertical Phase Plant / Falcon stack of active FX module cards and returns
+/// Renders the compact horizontal wrapping chain of active FX module cards and returns
 /// `(stack_body, picker_overlay)` so callers inside scroll containers can hoist `picker_overlay`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_rack_stack(
@@ -113,7 +117,7 @@ pub(super) fn render_rack_stack(
     let collapse_key = format!("ed-{part}-fx-collapsed");
     let mut collapsed = std::mem::take(ui.local::<HashSet<(EditorRack, u8)>>(&collapse_key));
 
-    // Vertical drag-to-reorder across active module cards via shared `morf_kit::behavior::Reorder`.
+    // Horizontal drag-to-reorder across active FX chain devices via `morf_kit::behavior::Reorder`.
     let card_ids: Vec<Id> = active
         .iter()
         .map(|fx| Id::from(format!("{prefix}-card-{}", fx.slot)))
@@ -127,7 +131,7 @@ pub(super) fn render_rack_stack(
         let mut cx = Cx::new(ui);
         let rects = cx.rects(&card_ids);
         let target = Target::new(reorder_id).handles(&handle_ids);
-        let drag = cx.run(target, &Reorder::vertical(&rects), &mut ());
+        let drag = cx.run(target, &Reorder::horizontal(&rects), &mut ());
         for edit in drag.out {
             match edit {
                 Edit::Begin { before } => state.fx_reorder_from = Some((scope, before)),
@@ -203,10 +207,6 @@ pub(super) fn render_rack_stack(
     }
     *ui.local::<HashSet<(EditorRack, u8)>>(&collapse_key) = collapsed;
 
-    if !active.is_empty() {
-        stack_items.push(row([]).h(SPACE).shrink(0));
-    }
-
     let first_free = (0u8..MAX_SLOTS).find(|s| !active.iter().any(|e| e.slot == *s));
     let (footer, picker_overlay) = add_effect_footer(
         ui,
@@ -221,15 +221,24 @@ pub(super) fn render_rack_stack(
         state,
         out,
     );
-    stack_items.push(footer);
+    if !active.is_empty() {
+        stack_items.push(flow_connector(t));
+        stack_items.push(ui::region(t, Plane::Panel, footer.w(CONTROL * 8.0)).shrink(0));
+    } else {
+        stack_items.push(footer);
+    }
 
     let container_rect = ui.rect(prefix);
-    let body = col(stack_items).align(Align::Stretch).pad(SPACE).id(prefix);
+    let body = cells(t, stack_items)
+        .wrap()
+        .align(Align::Start)
+        .pad(SPACE)
+        .id(prefix);
     let body = match (insertion, container_rect) {
         (Some(at), Some(bounds)) => {
             let marker = insertion_bar(
                 t,
-                morf::prelude::Axis::Y,
+                morf::prelude::Axis::X,
                 Ink::Tone(Tone::Accent),
                 bounds,
                 &card_rects,
@@ -245,16 +254,21 @@ pub(super) fn render_rack_stack(
     (body, picker_overlay)
 }
 
-/// Subtle serial-flow connector between stacked FX module cards on `Plane::Stage`.
+/// Subtle left-to-right signal-flow connector aligned to the device header row.
 fn flow_connector(t: &Tokens) -> El {
-    let arrow = label(t, "\u{2193}")
-        .ty(Type::Micro)
+    let arrow = label(t, "\u{2192}")
+        .ty(Type::Caption)
         .face(Face::Mono)
         .tone(Tone::Dim)
         .el()
         .lines(1)
         .shrink(0);
-    row([arrow]).center().h(SPACE + TIGHT).shrink(0)
+    row([arrow])
+        .align(Align::Center)
+        .justify(Justify::Center)
+        .w(SPACE + TIGHT)
+        .h(CONTROL)
+        .shrink(0)
 }
 
 /// Renders one active FX module card (`Plane::Panel`) with power toggle, slot index, reorder
@@ -320,9 +334,11 @@ fn module_card(
         TextSize::Body,
         title_tone,
     )
-    .shrink(0);
+    .min_w(0)
+    .shrink(1);
     let title_hit = strip_nowrap(t, [idx_label, name_el])
-        .shrink(0)
+        .min_w(0)
+        .flex(1.0)
         .cursor(Cursor::Pointer)
         .control(a11y_button(format!(
             "Select {} in slot {}",
@@ -340,7 +356,9 @@ fn module_card(
             }),
             title_hit,
         ],
-    );
+    )
+    .min_w(0)
+    .flex(1.0);
 
     // Header: Move Up / Move Down / Collapse / Remove
     let can_up = slot > 0;
@@ -350,7 +368,14 @@ fn module_card(
     let fold_id = format!("{prefix}-fold-{slot}");
     let rem_id = format!("{prefix}-rem-{slot}");
 
-    let up = ui::press(ui, t, &up_id, Some(Icon::Up), "Move up", PressTone::Quiet);
+    let up = ui::press(
+        ui,
+        t,
+        &up_id,
+        Some(Icon::Left),
+        "Move left",
+        PressTone::Quiet,
+    );
     if up.changed && can_up {
         let to = prev_active.unwrap_or_else(|| slot.saturating_sub(1));
         emit_edit(
@@ -370,8 +395,8 @@ fn module_card(
         ui,
         t,
         &down_id,
-        Some(Icon::Down),
-        "Move down",
+        Some(Icon::Right),
+        "Move right",
         PressTone::Quiet,
     );
     if down.changed && can_down {
@@ -432,6 +457,7 @@ fn module_card(
 
     if is_collapsed {
         let card = ui::region(t, Plane::Panel, head)
+            .w(COLLAPSED_W)
             .shrink(0)
             .id(format!("{prefix}-card-{slot}"));
         let card = if *picked == slot && state.selected_fx_slot == Some(usize::from(slot)) {
@@ -479,6 +505,7 @@ fn module_card(
     };
 
     let card = ui::region(t, Plane::Panel, ui::down(t, [head, body]))
+        .w(CARD_W)
         .shrink(0)
         .id(format!("{prefix}-card-{slot}"));
     (card, fold.changed)
