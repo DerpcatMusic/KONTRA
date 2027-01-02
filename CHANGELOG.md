@@ -19,7 +19,7 @@ The hand-written notes of the 0.3 series (the previous engine) live in git histo
 - improvement: Browse only selected folders, scroll through every format, and open snapshots directly. Edit modulation routes, add or remove LFOs and envelopes, scroll large scripts, and review a minute of CPU use in Health.
 - improvement: Health reports now distinguish dormant samples from loading failures and include script locations, unsupported operations and affected mappings.
 - improvement: Improve rapid-note playback, script editing across formats, Kontakt sample playback and delay feedback, UVI event routing, and instrument artwork.
-- improvement: Serve self-hosted Matari Sans 1.0.0 (Body and Brand cuts) with OpenType pair interlocks on the KONTRA website.
+- improvement: Serve self-hosted body and display fonts with OpenType pair interlocks on the KONTRA website.
 - improvement: KONTRA checks its own releases and offers signed plug-in updates from DerpcatMusic. Check manually in Settings or open Updates in About.
 - fix: Keep knob modulation connected after script edits, update the intended Kontakt array element and route UVI controls to the correct oscillators and inserts.
 - fix: Repair failed imported scripts, keep new script values after reopening, and refresh dependent scripts together. Improve dense-note playback and include host and renderer details in diagnostics.
