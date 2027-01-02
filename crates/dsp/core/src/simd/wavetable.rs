@@ -869,7 +869,7 @@ pub fn sinc_ramped_bank_stereo_fast(
 /// transpose reduction across 4 frames with zero register spills.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-#[inline(always)]
+#[inline]
 unsafe fn sinc_frame_blended_avx2<const CHUNKS: usize>(
     win_ptr: *const f32,
     row_ptr: *const f32,
@@ -968,7 +968,7 @@ unsafe fn sinc_frame_blended_avx2<const CHUNKS: usize>(
 /// Horizontally reduces 4 stereo-pair `__m256` accumulators into `[L0,R0, L1,R1, L2,R2, L3,R3]`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-#[inline(always)]
+#[inline]
 fn hsum_stereo4_avx2(
     r0: std::arch::x86_64::__m256,
     r1: std::arch::x86_64::__m256,
@@ -997,7 +997,7 @@ fn hsum_stereo4_avx2(
 /// in the exact `((p0+p2) + (p1+p3))` order used by `hsum_stereo4_avx2`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-#[inline(always)]
+#[inline]
 fn hsum_stereo1_avx2(r: std::arch::x86_64::__m256) -> [f32; 2] {
     use std::arch::x86_64::{
         _mm_add_ps, _mm_movehl_ps, _mm256_castps256_ps128, _mm256_extractf128_ps,
@@ -1012,7 +1012,7 @@ fn hsum_stereo1_avx2(r: std::arch::x86_64::__m256) -> [f32; 2] {
 /// a single 32-byte (`4 × [f32; 2]`) chunk.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-#[inline(always)]
+#[inline]
 unsafe fn sinc_eval4_from_pos_avx2<const CHUNKS: usize>(
     win_base: *const f32,
     rows_base: *const f32,
@@ -1246,7 +1246,7 @@ unsafe fn sinc_ramped_4x_avx2<const CHUNKS: usize>(
 /// under matching AVX-512 target features (zero `vzeroupper` / ABI transitions).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
-#[inline(always)]
+#[inline]
 fn hsum_stereo4_avx512(
     r0: std::arch::x86_64::__m256,
     r1: std::arch::x86_64::__m256,
@@ -1273,7 +1273,7 @@ fn hsum_stereo4_avx512(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
-#[inline(always)]
+#[inline]
 fn hsum_stereo1_avx512(r: std::arch::x86_64::__m256) -> [f32; 2] {
     use std::arch::x86_64::{
         _mm_add_ps, _mm_movehl_ps, _mm256_castps256_ps128, _mm256_extractf128_ps,
@@ -1289,7 +1289,7 @@ fn hsum_stereo1_avx512(r: std::arch::x86_64::__m256) -> [f32; 2] {
 /// folding `512 -> 256` once.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
-#[inline(always)]
+#[inline]
 unsafe fn sinc_frame_blended_avx512<const CHUNKS: usize>(
     win_ptr: *const f32,
     row_ptr: *const f32,
@@ -1390,7 +1390,7 @@ unsafe fn sinc_frame_blended_avx512<const CHUNKS: usize>(
 /// a single 64-byte (`8 × [f32; 2]`) chunk in two 4-frame groups (zero register spills).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
-#[inline(always)]
+#[inline]
 unsafe fn sinc_eval8_from_pos_avx512<const CHUNKS: usize>(
     win_base: *const f32,
     rows_base: *const f32,
@@ -1877,7 +1877,7 @@ impl CubicSpan {
 /// stereo pairs into `(vy0, vy1, vy2, vy3)`, each holding `[L0,R0, L1,R1, L2,R2, L3,R3]`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-#[inline(always)]
+#[inline]
 unsafe fn load_hermite_stereo4_avx2(
     win_base: *const f32,
     b: [i32; 4],
@@ -1911,7 +1911,7 @@ unsafe fn load_hermite_stereo4_avx2(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
-#[inline(always)]
+#[inline]
 unsafe fn load_hermite_stereo4_avx512(
     win_base: *const f32,
     b: [i32; 4],
@@ -1945,7 +1945,7 @@ unsafe fn load_hermite_stereo4_avx512(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-#[inline(always)]
+#[inline]
 unsafe fn cubic_eval4_from_pos_avx2<const LAGRANGE: bool>(
     win_base: *const f32,
     v_pos: std::arch::x86_64::__m256d,
@@ -2003,7 +2003,7 @@ unsafe fn cubic_eval4_from_pos_avx2<const LAGRANGE: bool>(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
-#[inline(always)]
+#[inline]
 unsafe fn cubic_eval8_from_pos_avx512<const LAGRANGE: bool>(
     win_base: *const f32,
     v_pos: std::arch::x86_64::__m512d,
@@ -2384,7 +2384,7 @@ pub fn wavetable_ramped_const_simd(
 /// Uses a single 64-bit load + `pmovsxwd` + `cvtdq2ps` when not wrapping the ring seam.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-#[inline(always)]
+#[inline]
 unsafe fn load4_taps_m128(ptr: *const i16, mask: usize, i: usize) -> std::arch::x86_64::__m128 {
     use std::arch::x86_64::{
         __m128i, _mm_cvtepi16_epi32, _mm_cvtepi32_ps, _mm_loadl_epi64, _mm_setr_ps,
@@ -2409,7 +2409,7 @@ unsafe fn load4_taps_m128(ptr: *const i16, mask: usize, i: usize) -> std::arch::
 /// and an in-register AVX2 4x4 dual-lane transpose (zero stack spills).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-#[inline(always)]
+#[inline]
 unsafe fn load_hermite_taps8(
     ptr: *const i16,
     mask: usize,
@@ -2458,7 +2458,7 @@ unsafe fn load_hermite_taps8(
 /// Evaluates 8 frames of 4-point cubic Hermite interpolation in AVX2+FMA.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-#[inline(always)]
+#[inline]
 fn hermite8_avx2(
     y0: std::arch::x86_64::__m256,
     y1: std::arch::x86_64::__m256,
@@ -2489,7 +2489,7 @@ fn hermite8_avx2(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-#[inline(always)]
+#[inline]
 unsafe fn eval_wt_level8<const HAS_MORPH: bool>(
     p0: *const i16,
     p1: *const i16,
@@ -2521,7 +2521,7 @@ unsafe fn eval_wt_level8<const HAS_MORPH: bool>(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
-#[inline(always)]
+#[inline]
 fn hermite16_avx512(
     y0: std::arch::x86_64::__m512,
     y1: std::arch::x86_64::__m512,
@@ -2551,7 +2551,7 @@ fn hermite16_avx512(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
-#[inline(always)]
+#[inline]
 unsafe fn load4_taps_m128_avx512(
     ptr: *const i16,
     mask: usize,
@@ -2578,7 +2578,7 @@ unsafe fn load4_taps_m128_avx512(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
-#[inline(always)]
+#[inline]
 unsafe fn load_hermite_taps8_avx512(
     ptr: *const i16,
     mask: usize,
@@ -2625,7 +2625,7 @@ unsafe fn load_hermite_taps8_avx512(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
-#[inline(always)]
+#[inline]
 unsafe fn load_hermite_taps16(
     ptr: *const i16,
     mask: usize,
@@ -2651,7 +2651,7 @@ unsafe fn load_hermite_taps16(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
-#[inline(always)]
+#[inline]
 unsafe fn eval_wt_level16<const HAS_MORPH: bool>(
     p0: *const i16,
     p1: *const i16,
@@ -2678,7 +2678,7 @@ unsafe fn eval_wt_level16<const HAS_MORPH: bool>(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
-#[inline(always)]
+#[inline]
 unsafe fn apply_fir16_avx512(
     vs: std::arch::x86_64::__m512,
     v_fa: std::arch::x86_64::__m512,
@@ -2712,7 +2712,7 @@ unsafe fn apply_fir16_avx512(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
-#[inline(always)]
+#[inline]
 unsafe fn store_stereo16_avx512(
     vy: std::arch::x86_64::__m512,
     v_lo_idx: std::arch::x86_64::__m512i,
@@ -2865,7 +2865,7 @@ const ASIN_Q7: f32 = -3.937_508_8e-4;
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-#[inline(always)]
+#[inline]
 fn exp2_8_avx2(x: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
     use std::arch::x86_64::*;
     let v_lo = _mm256_set1_ps(-126.0);
@@ -2888,7 +2888,7 @@ fn exp2_8_avx2(x: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-#[inline(always)]
+#[inline]
 fn log2_8_avx2(x: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
     use std::arch::x86_64::*;
     let x = _mm256_max_ps(x, _mm256_set1_ps(f32::MIN_POSITIVE));
@@ -2913,7 +2913,7 @@ fn log2_8_avx2(x: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-#[inline(always)]
+#[inline]
 fn pow_unit_8_avx2(
     x: std::arch::x86_64::__m256,
     y: std::arch::x86_64::__m256,
@@ -2926,7 +2926,7 @@ fn pow_unit_8_avx2(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-#[inline(always)]
+#[inline]
 fn arcsine_norm_8_avx2(p: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
     use std::arch::x86_64::*;
     let v_half = _mm256_set1_ps(0.5);
@@ -2955,7 +2955,7 @@ fn arcsine_norm_8_avx2(p: std::arch::x86_64::__m256) -> std::arch::x86_64::__m25
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
-#[inline(always)]
+#[inline]
 fn exp2_16_avx512(x: std::arch::x86_64::__m512) -> std::arch::x86_64::__m512 {
     use std::arch::x86_64::*;
     let v_lo = _mm512_set1_ps(-126.0);
@@ -2978,7 +2978,7 @@ fn exp2_16_avx512(x: std::arch::x86_64::__m512) -> std::arch::x86_64::__m512 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
-#[inline(always)]
+#[inline]
 fn log2_16_avx512(x: std::arch::x86_64::__m512) -> std::arch::x86_64::__m512 {
     use std::arch::x86_64::*;
     let x = _mm512_max_ps(x, _mm512_set1_ps(f32::MIN_POSITIVE));
@@ -3003,7 +3003,7 @@ fn log2_16_avx512(x: std::arch::x86_64::__m512) -> std::arch::x86_64::__m512 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
-#[inline(always)]
+#[inline]
 fn pow_unit_16_avx512(
     x: std::arch::x86_64::__m512,
     y: std::arch::x86_64::__m512,
@@ -3016,7 +3016,7 @@ fn pow_unit_16_avx512(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
-#[inline(always)]
+#[inline]
 fn arcsine_norm_16_avx512(p: std::arch::x86_64::__m512) -> std::arch::x86_64::__m512 {
     use std::arch::x86_64::*;
     let v_half = _mm512_set1_ps(0.5);
@@ -3048,7 +3048,7 @@ fn arcsine_norm_16_avx512(p: std::arch::x86_64::__m512) -> std::arch::x86_64::__
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
-#[inline(always)]
+#[inline]
 fn sin_turns16_avx512(u: std::arch::x86_64::__m512) -> std::arch::x86_64::__m512 {
     use std::arch::x86_64::*;
     let u = _mm512_sub_ps(u, _mm512_roundscale_ps::<0x09>(u));
@@ -3084,7 +3084,7 @@ fn sin_turns16_avx512(u: std::arch::x86_64::__m512) -> std::arch::x86_64::__m512
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
-#[inline(always)]
+#[inline]
 unsafe fn eval_mod_wave16_avx512(
     wave_table: Option<&[i16]>,
     vp_mod: std::arch::x86_64::__m512,
@@ -3115,7 +3115,7 @@ unsafe fn eval_mod_wave16_avx512(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-#[inline(always)]
+#[inline]
 unsafe fn apply_fir8_avx2(
     vs: std::arch::x86_64::__m256,
     v_fa: std::arch::x86_64::__m256,
@@ -3150,7 +3150,7 @@ unsafe fn apply_fir8_avx2(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-#[inline(always)]
+#[inline]
 unsafe fn store_stereo8_avx2(vy: std::arch::x86_64::__m256, dst8: &mut [[f32; 2]; 8]) {
     use std::arch::x86_64::*;
     let (lo, hi) = (_mm256_unpacklo_ps(vy, vy), _mm256_unpackhi_ps(vy, vy));
@@ -3167,7 +3167,7 @@ unsafe fn store_stereo8_avx2(vy: std::arch::x86_64::__m256, dst8: &mut [[f32; 2]
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-#[inline(always)]
+#[inline]
 fn sin_turns8_avx2(u: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
     use std::arch::x86_64::*;
     let u = _mm256_sub_ps(u, _mm256_floor_ps(u));
@@ -3203,7 +3203,7 @@ fn sin_turns8_avx2(u: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-#[inline(always)]
+#[inline]
 unsafe fn eval_mod_wave8_avx2(
     wave_table: Option<&[i16]>,
     vp_mod: std::arch::x86_64::__m256,
@@ -3234,7 +3234,7 @@ unsafe fn eval_mod_wave8_avx2(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-#[inline(always)]
+#[inline]
 fn warp8_avx2(
     shape: u8,
     reach: f32,
@@ -3406,7 +3406,7 @@ fn warp8_avx2(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-#[inline(always)]
+#[inline]
 fn shape8_avx2(
     shaper: u8,
     param: u8,
@@ -3495,7 +3495,7 @@ fn shape8_avx2(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
-#[inline(always)]
+#[inline]
 fn warp16_avx512(
     shape: u8,
     reach: f32,
@@ -3673,7 +3673,7 @@ fn warp16_avx512(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,avx512vbmi,avx2,fma")]
-#[inline(always)]
+#[inline]
 fn shape16_avx512(
     shaper: u8,
     param: u8,
